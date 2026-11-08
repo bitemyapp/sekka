@@ -65,6 +65,16 @@ let
       )
     ];
   });
+  # X11 apps run through xwayland-satellite, patched for drag and drop
+  # between X11 and Wayland windows and between X11 windows: upstream's open
+  # pull request 534, then Sekka's own patch. See
+  # docs/compositor-custom-patches.md.
+  xwayland-satellite = pkgs.xwayland-satellite.overrideAttrs (old: {
+    patches = (old.patches or [ ]) ++ [
+      ./xwayland-satellite-wayland-to-x11-dnd.patch
+      ./xwayland-satellite-x11-drags.patch
+    ];
+  });
   # Another desktop on the system (sway, say) may enable NixOS's own
   # xdg.portal.wlr, which installs nixpkgs' portal and sets its ExecStart.
   # Then that package provides the unit and the portal files (installing
@@ -556,7 +566,7 @@ in
     environment.systemPackages = [
       cfg.package
       pkgs.foot
-      pkgs.xwayland-satellite
+      xwayland-satellite
       pkgs.wl-clipboard
       pkgs.xdg-utils
       pkgs.adwaita-icon-theme
