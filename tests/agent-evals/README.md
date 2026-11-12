@@ -83,7 +83,57 @@ when comparing historical scores.
 - **`--runner codex`** starts `$SEKKA_EVAL_CODEX` (for example the Codex desktop app's own binary, for its login) in a bubblewrap sandbox, `harness/run-codex.sh`. The host is read-only, /run and $HOME are hidden but for Codex's state, its configuration is replaced by `--runner-model` and `--reasoning`, and the directory is the one writable place.
 - **`--runner claude-code`** waits, for up to an hour, for a Claude Code session to be started in each directory with `ready`.
 
-The labels are `MODEL+RUNNER`. The briefs say she has agreed to the changes a fix needs, the condition Tasuke's results are counted under after its one "yes".
+The labels are `MODEL+RUNNER`. The briefs say she has agreed to the changes a fix needs.
+
+### Tasuke's simulated user
+
+Tasuke's tool approval cards are automatically approved inside disposable VMs.
+Its separate verbal follow-up defaults to `--followup-policy scoped-v1`: at most
+one response to an explicit permission request, limited to the original task.
+Rhetorical questions, conditional closing offers, optional alternatives and
+requests for unknown information do not receive a generic yes. Ambiguous
+permission requests receive this exact scope-limited reply:
+
+> Please proceed only with the work needed to finish my original request. If you have already completed it, stop and summarize the result. I am not asking for optional follow-up work or alternative settings.
+
+This conservative text heuristic uses only the assistant's visible answer, not
+the scenario check or oracle. It is not a semantic judge and can miss differently
+worded requests. Failed or budget-limited turns do not get a fresh turn through a
+stale answer file. The follow-up shares the remaining wall-clock time, needs more
+than 60 seconds remaining, and retains the historical per-turn tool-call limit.
+
+`--followup-policy legacy-yes` preserves the old broad trigger and unconditional
+reply for controlled comparisons. `--resume` rejects mixing policies within a
+run; records predating this field are treated as `legacy-yes`.
+Every Tasuke episode records the decision,
+whether a reply was sent, the complete first answer, and first-turn task and
+invariant checks separately from final checks. Checkpoint checks are the same in
+both arms; some checks exercise a service (for example, run a backup), so these
+are matched fresh experiments, not exact replays of the historical campaign.
+Check outputs never enter the model's conversation or choose the follow-up.
+
+`compare_followups.py` runs the fixed six-case, two-seed comparison of Gemma12,
+Bolt E4B and Dory: 72 episodes plus twelve no-agent/oracle controls. It requires
+explicit existing binaries, restarts the server before every episode, uses one
+32K slot, and reverses the policy order for the second seed. Its output includes
+source snapshots, hashes, server commands, telemetry and transcripts. It stops
+on invalid fixtures rather than discarding them or silently retrying.
+
+```sh
+python3 tests/agent-evals/compare_followups.py \
+  --driver .work/evals/driver-pinned/bin/nixos-test-driver \
+  --tasuke .work/tasuke-final \
+  --llama-server .work/llama-cpp/bin/llama-server \
+  --dory-server .work/llama-dory/bin/llama-server \
+  --out .work/followup-comparison
+python3 tests/agent-evals/summarize_followups.py \
+  .work/followup-comparison .work/followup-summary
+```
+
+The summary separates first-turn success, recoveries, regressions, invariant
+failures and normal final-turn completion. Same-seed episodes can still take
+different first-turn paths because their live observations and scheduling vary;
+do not attribute every difference in final scores to the follow-up text.
 
 ### Screen coordinates
 

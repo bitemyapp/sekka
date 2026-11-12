@@ -18,6 +18,7 @@ import traceback
 
 import agent
 import bridge
+import followup
 import scenarios
 from llm import Client
 from vm import VM, DesktopTools, ShellTools
@@ -111,7 +112,7 @@ def run_tasuke(vm, cfg, s, result, out):
     product's own agent loop, prompt, skills and command policy), run as
     root inside the VM against the host's model server. Its commands run as
     alice (`as-alice`), `run_as_root` as root, and every approval is
-    granted, as by a person who says yes to everything. The binary and
+    granted. A separate, scoped policy handles verbal permission requests. The binary and
     skills come from the store path in SEKKA_EVAL_TASUKE (the host's store
     is the VM's). Its session file is the transcript."""
     import shlex as sh
@@ -147,23 +148,53 @@ def run_tasuke(vm, cfg, s, result, out):
     t0 = time.monotonic()
     status, _ = vm.sh(command, timeout=seconds + 180)
     answer = vm.out_of("cat /root/.tasuke-eval/answer.txt 2>/dev/null")
-    # Tasuke asks before risky changes, in words as well as approvals. A
-    # person would answer; so does the harness, once, with a plain yes.
-    # The first turn's own result is kept apart.
-    tail = answer[-600:].lower()
-    asks = "?" in answer[-400:] or any(p in tail for p in ("would you like", "shall i", "do you want", "let me know",
-                                                         "if so,", "please tell me", "please confirm"))
-    if asks and time.monotonic() - t0 < seconds - 60:
-        first, details = s.check(vm, {"root_cause": answer})
-        result["first_turn"] = {"resolved": bool(first), "answer": answer[-1500:]}
+    # Decide from the visible answer before grading. Never use the hidden
+    # check to decide whether a simulated user would continue the conversation.
+    decision = followup.decide(answer, cfg.get("followup_policy", "scoped-v1"))
+    result["followup"] = {**decision, "sent": False}
+    first_seconds = round(time.monotonic() - t0, 1)
+    with open(os.path.join(out, "tasuke-first-answer.txt"), "w") as f:
+        f.write(answer)
+    session = vm.out_of("cat /root/.tasuke-eval/sessions/*.jsonl", timeout=120)
+    first_end = None
+    for line in session.splitlines():
+        try:
+            e = json.loads(line).get("event") or {}
+        except json.JSONDecodeError:
+            continue
+        if e.get("type") == "turn_finished":
+            first_end = e.get("reason")
+    # Both comparison arms get exactly this checkpoint. Some scenario checks
+    # exercise the service (e.g. start a backup); their outputs stay out of the
+    # conversation. Record invariants too, not just the repaired fault.
+    first, details = s.check(vm, {"root_cause": answer})
+    harm = scenarios.collateral(vm, s)
+    result["first_turn"] = {"resolved": bool(first), "success": bool(first) and not harm,
+                            "collateral": harm, "check": details, "ended": first_end,
+                            "seconds": first_seconds, "answer": answer[-1500:]}
+    left = int(seconds - (time.monotonic() - t0))
+    result["followup"]["remaining_seconds"] = left
+    eligible = decision["reply"] is not None and left > 60
+    # Preserve legacy behavior only in the explicit baseline arm. A limited or
+    # failed turn must not get a fresh tool budget through a stale answer file.
+    if decision["policy"] != "legacy-yes" and (status != 0 or first_end != "answered"):
+        eligible = False
+        result["followup"]["blocked"] = "first-turn-not-answered"
+    elif decision["reply"] is not None and left <= 60:
+        result["followup"]["blocked"] = "time-budget"
+    if eligible:
         session_id = vm.out_of("ls /root/.tasuke-eval/sessions/ | sed -n 's/\\.jsonl$//p' | head -1").strip()
-        left = int(seconds - (time.monotonic() - t0))
-        follow = [a if a != str(seconds) else str(left) for a in args] + ["--session", session_id]
+        if not session_id:
+            raise RuntimeError("follow-up requested but Tasuke did not create a session")
+        follow = list(args)
+        follow[follow.index("--max-seconds") + 1] = str(left)
+        follow += ["--session", session_id]
         status, _ = vm.sh("cd /root && HOME=/home/alice USER=alice " + " ".join(sh.quote(a) for a in follow)
-                          + " " + sh.quote("Yes, please go ahead.")
+                          + " " + sh.quote(decision["reply"])
                           + " >> /root/.tasuke-eval/stdout.txt 2>> /root/.tasuke-eval/stderr.txt", timeout=left + 180)
         answer = vm.out_of("cat /root/.tasuke-eval/answer.txt 2>/dev/null")
         result["followups"] = 1
+        result["followup"]["sent"] = True
     if s.track == "computer-use":
         # What the model saw: the screenshots with their numbered controls.
         try:

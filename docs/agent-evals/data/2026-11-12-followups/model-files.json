@@ -1,0 +1,22 @@
+[
+  {
+    "path": "/home/callen/.cache/sekka-models/gemma-4-12b/gemma-4-12b-it-IQ4_XS.gguf",
+    "bytes": 6375734080,
+    "sha256": "b0037d0e0de0290177045ca214b2a0fb1079d18bde57842b3ca32f5b0cd76774"
+  },
+  {
+    "path": "/home/callen/.cache/sekka-models/gemma-4-12b/mmproj-F16.gguf",
+    "bytes": 175115840,
+    "sha256": "91f086971e56d7a7d8d39e271873fccdb49541bd259d6e02c401a4f1cb7a219e"
+  },
+  {
+    "path": "/home/callen/.cache/sekka-models/nemotron-3.5-bolt-e4b/NVIDIA-Nemotron-3.5-Bolt-E4B-UD-Q4_K_XL.gguf",
+    "bytes": 5060482240,
+    "sha256": "84ff34f5834b929043f5ae74799e8d562d4056998f6a5923ceb44831e8ad84d6"
+  },
+  {
+    "path": "/home/callen/.cache/sekka-models/nemotron-dory-4b/NVIDIA-Nemotron-Labs-Dory1.0-4B-Q5_K_M.gguf",
+    "bytes": 3673288864,
+    "sha256": "96080be49ffd67b916018b7bdef8c484762576fb52780e10ab98ac4978a660e0"
+  }
+]

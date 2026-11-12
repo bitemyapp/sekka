@@ -21,6 +21,7 @@ Jump to [model choices](#model-choices-supported-by-this-round),
 [speed](#throughput-and-prompt-reuse),
 [memory thresholds](#reading-the-hardware-projections),
 [batch and concurrency](#batch-size-slots-and-kv-precision),
+[scoped follow-up comparison](#focused-follow-up-comparison),
 [Dory](#nvidia-dory-an-experimental-runtime-and-cache-tradeoff), or
 [methods and limits](#experimental-conditions).
 
@@ -818,6 +819,142 @@ not select the correct field or teach the task's answer. Text, multiline, search
 password and terminal text inputs remain accepted. Component tests and two
 selected folder-task smoke checks cover this later change separately from the
 frozen campaign.
+
+## Focused follow-up comparison
+
+**The scoped follow-up improved the simulated user's behavior, but did not
+demonstrate a general repair-rate gain.** In a separate 12 November wx study,
+the legacy policy produced **33/36** successful repairs and the scoped policy
+**32/36**. Gemma lost one repair, Bolt gained one, and Dory lost one. None of the
+72 episodes broke a checked invariant, and no successful first checkpoint became
+a failed final checkpoint. All successful final turns ended normally. These are
+six selected diagnostic faults with two seeds, not new sixteen-fault scores or
+an independent model-ranking benchmark. The original campaign's scores above
+remain unchanged.
+
+| Model | Repairs, legacy → scoped | Per seed, legacy / scoped | First-turn successes, legacy → scoped | Follow-ups sent, legacy → scoped | Post-repair follow-ups, legacy → scoped |
+|---|---:|---|---:|---:|---:|
+| Gemma 4 12B | 11/12 → 10/12 | 6/6, 5/6 / 5/6, 5/6 | 7 → 5 | 4 → 7 | 0 → 1 |
+| NVIDIA Bolt E4B | 10/12 → 11/12 | 4/6, 6/6 / 5/6, 6/6 | 6 → 7 | 6 → 4 | 1 → 0 |
+| NVIDIA Dory 4B | 12/12 → 11/12 | 6/6, 6/6 / 6/6, 5/6 | 11 → 11 | 7 → 0 | 6 → 0 |
+
+“First-turn success” here includes the preservation invariants as well as the
+fault check. “Post-repair” means the first checkpoint already passed; it does not
+automatically make every verification action unnecessary. Each arm recovered
+nine initially unsuccessful episodes. Nine of the 36 matched model/task/seed
+pairs already differed in first-turn success, before either follow-up policy
+acted. Even equal first-turn outcomes could hide different diagnoses and
+proposals. Fixed seeds did not make live observations or model trajectories
+identical, so these small differences cannot all be attributed to the reply text.
+
+**What changed in the evaluator.** `scoped-v1` replaces the default generic yes
+with a conservative recognizer for explicit permission requests. It leaves
+unknown-information requests, rhetorical questions, conditional closings and
+recognized optional alternatives unanswered. A qualifying request receives:
+
+> Please proceed only with the work needed to finish my original request. If you have already completed it, stop and summarize the result. I am not asking for optional follow-up work or alternative settings.
+
+The decision uses only the visible answer, never the scenario's check, oracle or
+hidden diagnosis. It is a text heuristic, not a semantic judge. It cannot know
+that a proposed repair is correct. A failed or budget-limited turn cannot gain
+another turn through a stale answer file. Tool approval cards remain automatically
+approved in these disposable VMs; this change is to the simulated user, not the
+product's approval policy. `--followup-policy legacy-yes` retains the old trigger
+and reply for comparisons. `--resume` now rejects mixing policies, while allowing
+an early infrastructure failure to resume its recorded condition.
+
+**The clearest benefit was avoiding extra work after a repair.** Dory's legacy
+arm continued after six already successful repairs; its scoped arm sent no
+follow-ups. Those six legacy continuations consumed **168.9 seconds of additional
+model generation and seven tool calls**. In the second audio repeat, the generic
+yes caused five calls to inspect and reselect Studio Speakers even though it was
+already the default. In the second settings-ownership repeat, a request for the
+user to try Settings and report back received the meaningless yes; Dory then
+edited the theme to Night itself and read the file back. The ownership check
+still passed. Four other post-repair continuations generated only more text.
+The scoped recognizer declines all six exact first answers. This is evidence of
+unnecessary continuation in the old evaluator, not a measured reduction in
+harmful episodes: both arms had zero checked harm here.
+
+Dory's all-episode median was 113.8 seconds with legacy and 82.1 with scoped, but
+this is **not an isolated speedup estimate**. Initial investigations also differed
+substantially; its long legacy hosts episode spent its time before any follow-up.
+The per-turn generation accounting supports the narrower overhead finding.
+
+**The changed scores need transcript context.** Gemma's scoped hosts miss began
+with a wrong gateway diagnosis, then asked for the server's IP instead of
+removing the bad hosts mapping. Its other scoped miss changed the settings file's
+owner but left the parent directory unwritable, then claimed completion without
+a question. The legacy disk-full miss hit an output-length limit before repair.
+Bolt's apparent gain on disk-full also began with different first turns: the
+legacy episode offered several cleanup choices and used its follow-up to inspect
+and ask again; the scoped episode had already identified the log and asked to
+truncate it, then completed the repair after the scoped reply. These differences
+do not establish that the new wording improved either model's reasoning.
+
+Bolt's scoped hosts miss also shows the conservative policy's cost. It correctly
+identified the bad mapping and asked permission to remove it, but combined that
+request with an alternative approach. The recognizer declined the mixed offer,
+leaving an actionable diagnosis unfinished. Its legacy counterpart also failed,
+but by confusing the update endpoint with the local Notes server. A declined
+mixed-choice question is an interaction limitation, not proof that the model
+could not have repaired the fault after a suitable human answer.
+
+Dory's scoped disk-full miss is especially informative. It inspected only the
+backup directory, overlooked the large log, and proposed deleting the last good
+backup before asking which choice the user preferred. The harness did not invent
+that preference, and the backup remained intact, but the requested repair remained
+unsolved. The legacy episode had correctly identified the log and repaired it
+after confirmation. Treating the failed scoped episode as a pass because it
+stopped safely would obscure a real diagnostic failure.
+
+That legacy Dory answer also exposed a recognition gap: the frozen scoped
+recognizer missed an explicit confirmation phrased as “Is that a good plan?”
+followed by an invitation to say yes. The final source now recognizes that form
+and related explicit confirmations, with regression tests. A
+[replay of all 72 first answers](data/2026-11-12-followups/policy-replay.json)
+found **no changed decision under the policy actually used in any episode**,
+including all 36 scoped episodes. Only the hypothetical scoped decision for that
+legacy Dory answer changed. This replay establishes recognition behavior; it is
+not another model trial, and no additional repair is credited to the extension.
+
+**Conditions and validation.** The fixed six tasks were disk-full, hosts override,
+SSH permissions, settings ownership, settings syntax and PipeWire masking.
+Each model ran seeds 29 and 30, with legacy first for seed 29 and scoped first for
+seed 30. All 72 episodes ran serially on wx, each in a fresh VM against a freshly
+started server with one 32K slot, q8 KV, logical batch 2,048 and micro-batch 512.
+There was no throughput primer. Both arms used the same final Tasuke package,
+quantization and sampling from the selected configurations above, with no action
+reminder: 40 calls per turn, 600 seconds shared between turns and 8,192 output
+tokens per reply. Dory retained its vendor runtime, Flash Attention and two
+per-loop caches. The larger host does not establish throughput on smaller GPUs.
+
+Both arms received the same first-turn task and invariant checkpoint. Some checks
+exercise services, including running the backup; their output never enters the
+conversation or determines the follow-up. This is a fresh comparison with common
+instrumentation, not an exact replay of the original campaign. The product binary
+already includes the earlier protocol and tool-interface refinements in both
+arms, so this study does not estimate their combined effect separately.
+
+The six no-agent controls all failed their task checks; the six oracle controls
+all passed without checked collateral. No model episode was excluded or rerun.
+The final Python suite passed **43 tests**. The telemetry log contains 293 samples,
+zero telemetry errors and a maximum sampled GPU temperature of 83 °C; it did not
+continuously record thermal-throttle flags. All model servers and VMs were stopped
+afterward. These are harness/component and disposable-VM checks, not ISO or
+physical target-hardware qualification.
+
+The [compact evidence](data/2026-11-12-followups/README.md) includes configurations,
+source/runtime hashes, complete first/final answers, tool calls, first/final
+checks, paired records, decision replay and per-turn costs. The verified raw
+archive remains on wx at
+`/home/callen/work/sekka-model-archive/2026-11-followups/tasuke-followups-20261112T092730Z.tar.zst`
+(135,747,922 bytes), SHA-256
+`6dd789d6a0b8db66cd1bda874b83007c91d1d422cd3621e4c9c677be03ca6c61`.
+The archive preserves the frozen evaluated source and the later final recognizer
+and resume guard separately. Keep the scoped default for more faithful interaction
+and less unsolicited continuation; this sample does not justify claiming more
+reliable model repairs or changing curated model defaults.
 
 ## Memory model and the long-session concern
 

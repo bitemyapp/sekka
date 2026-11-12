@@ -153,6 +153,8 @@ def run_batch(args, drv, run_dir, label, model_cfg, chosen, results):
                    "execution_host": socket.gethostname(),
                    "max_steps": args.max_steps or (40 if s.track == "diagnostics" else 35),
                    "max_seconds": args.max_seconds, "ctx": args.ctx}
+            if args.agent == "tasuke":
+                cfg["followup_policy"] = args.followup_policy
             if model_cfg:
                 cfg["model"] = model_cfg
                 if args.seed is not None:
@@ -166,6 +168,14 @@ def run_batch(args, drv, run_dir, label, model_cfg, chosen, results):
                 cfg["skills"] = BRIDGE_SKILLS
             if args.resume and (out / "result.json").exists():
                 prev = json.loads((out / "result.json").read_text())
+                if args.agent == "tasuke":
+                    saved_config = out / "config.json"
+                    saved_policy = (json.loads(saved_config.read_text()).get("followup_policy")
+                                    if saved_config.exists() else None)
+                    previous_policy = (prev.get("followup") or {}).get("policy") or saved_policy or "legacy-yes"
+                    if previous_policy != args.followup_policy:
+                        raise ValueError(f"cannot resume {out}: existing follow-up policy is {previous_policy}, "
+                                         f"requested {args.followup_policy}; use a new --run for a different condition")
                 if not prev.get("harness_error"):
                     continue
             cfg["out"] = str(out)
@@ -221,6 +231,8 @@ def main():
                     help="override a request parameter (repeatable); recorded in each episode's config")
     ap.add_argument("--seed", type=int, help="base sampling seed, incremented per repeat (overrides --param seed)")
     ap.add_argument("--tasuke-note", help="Tasuke environment note for an explicit prompt experiment; never a scenario hint")
+    ap.add_argument("--followup-policy", choices=["scoped-v1", "legacy-yes"], default="scoped-v1",
+                    help="Tasuke simulated user: scoped permission reply (default), or the old generic yes for comparisons")
     ap.add_argument("--max-seconds", type=int, default=2400,
                     help="a safety net per episode; the step budget is the real limit")
     ap.add_argument("--out", default=str(REPO / ".work/evals/runs"))

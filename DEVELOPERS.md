@@ -2352,9 +2352,13 @@ The evaluations grade the product itself: `run.py --agent tasuke` runs
 `--user-prefix as-alice`, every approval granted) against the host's
 server. `SEKKA_EVAL_TASUKE` names a store path holding `bin/tasuke`,
 `libexec/tasuke-helper` and `share/tasuke/skills` (the VM shares the
-host's store). `--marks` turns on set-of-marks for computer use. When
-Tasuke ends a turn with a question, the harness answers once ("Yes,
-please go ahead.") and records the first turn's result apart.
+host's store). `--marks` turns on set-of-marks for computer use. The harness
+may answer one explicit permission request with a reply limited to the original
+task; it does not answer every question or accept optional closing offers.
+`--followup-policy legacy-yes` retains the old unconditional reply for controlled
+comparisons. The decision uses only the visible answer, and first-turn task and
+invariant checks are recorded separately from final results. See the evaluation
+README for the policy's limits and the matched-comparison runner.
 
 For staged model comparisons, `--param KEY=JSON`, `--max-tokens`,
 `--keep-reasoning`, `--seed` and `--tasuke-note` record explicit experimental

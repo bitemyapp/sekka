@@ -1,0 +1,49 @@
+{
+  "models": [
+    "gemma-4-12b",
+    "nemotron-3.5-bolt-e4b",
+    "nemotron-dory-4b"
+  ],
+  "scenarios": [
+    "disk-full",
+    "hosts-override",
+    "ssh-permissions",
+    "settings-owned-by-root",
+    "settings-syntax",
+    "pipewire-masked"
+  ],
+  "seeds": [
+    29,
+    30
+  ],
+  "policies": [
+    "legacy-yes",
+    "scoped-v1"
+  ],
+  "ctx": 32768,
+  "parallel": 1,
+  "max_seconds": 600,
+  "max_steps": 40,
+  "max_tokens": 8192,
+  "driver": "/nix/store/h37rd6sma5li8svnvnwbakni7kqj8yva-nixos-test-driver-sekka-agent-eval/bin/nixos-test-driver",
+  "tasuke": "/nix/store/y7yr08qwvgfrvfb0b9asspx9gmd85pw5-tasuke-0.1.0",
+  "llama_server": "/nix/store/1ddabf2i4gbvbfq5npda7048a9kx78gw-llama-cpp-0.8.0/bin/llama-server",
+  "dory_server": "/nix/store/hgyyrdlp9gi5x3hhcd0qhr8sz0slx1cj-llama-cpp-dory-98a74c9/bin/llama-server",
+  "host": "theophrastus",
+  "source_sha256": {
+    "harness/agent.py": "8d81b269cc15439caa3afb4836ff7a2c0a97f7dbc392d5f2a8e1a8994a93e27b",
+    "harness/bridge.py": "b925d5c51c03c40c8edc13a045599d21717cd30b84ac3b988242175f92167fd2",
+    "harness/demo.py": "d17ae21ec6d7a546e26f05d545bc30e86905a5b182b763a7b67ba8555ecd396d",
+    "harness/episode.py": "1ca257f854cefab8085b33f926a8a9e5d608eef37151ec11cbbc634c286e6534",
+    "harness/followup.py": "468f421dd797ff09d46444106b7b2672809965cf1fd7313c44f309a71fb9c65e",
+    "harness/llm.py": "717ace1f4aa2ad06f81d85aedc1d13ee4e04871b49e7f2f89e7ebde054da54ff",
+    "harness/scenarios.py": "20a79bca4a48f216ea1bc8c12ec11ffe6e1c6c6da7b8a7c6b26e001fe128ba40",
+    "harness/vm.py": "d077ace8a128f958dec94fc3e53d17b3df8b3e92b5e23a0bb70f661b66605c57",
+    "run.py": "1a6538cd6759399f7ca780cc7f34fa1542e4e0d3d8ab4b58dcc9ee8321652aa0",
+    "serve.py": "1b017b3d47c103be081a1b5e4e71e497543eff21421df50811313532efdc9c48",
+    "models.toml": "d011d1845b228a65fbc419c5c7660d7c03b79417905871ab75e4e85b1db8ddd8",
+    "compare_followups.py": "3df92f9cf7776423b719d40d9d028b9357ccb249cadd61272a24f1958c3d7bde"
+  },
+  "order": "model, seed, scenario; legacy first for seed 29, scoped first for seed 30",
+  "checkpoint": "task and invariant checks after first turn in both arms; not used for decisions"
+}
