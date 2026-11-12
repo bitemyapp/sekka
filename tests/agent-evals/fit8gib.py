@@ -1,13 +1,13 @@
-"""The 8 GiB round's single-user servers, measured: each model as a person
-with an 8 GiB GPU would run it (its `args_8gib`, one slot, 32K context,
-q8_0 KV), its peak GPU memory with the context full and, for vision
-models, an image decoded, and its decode speed.
+"""Reproduce the historical 8 GiB round's single-user allocation recipes:
+`args_8gib`, one slot, 32K context and q8_0 KV, with an image where supported.
+These recipes do not reserve display memory or budget host checkpoints.
+Use capacity.py and the November 11 report for current deployment planning.
 
     fit8gib.py gemma-4-12b qwen3.5-9b … [--port 8099] [--image PNG]
 
 Prints one JSON line per model. Speeds are on whatever GPU this runs on
-(the evaluations' RTX 5090 or RTX PRO 6000), not on an 8 GiB card, whose
-memory bandwidth is several times lower; peak memory is what carries over.
+(the evaluations' RTX 5090 or RTX PRO 6000), not on an unmeasured 8 GiB card.
+Memory allocations also need a target-backend check and application headroom.
 """
 
 import argparse

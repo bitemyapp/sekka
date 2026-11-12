@@ -137,6 +137,11 @@ pub struct Entry {
     /// Whether Sekka's agent evaluations have run it (scores are measured).
     pub evaluated: bool,
     pub architecture: Architecture,
+    /// Routed-expert tensors in block order, read from the pinned GGUF.
+    /// Required for interleaved or unevenly quantized MoEs; an empty layout
+    /// retains the older uniform, contiguous-layer estimate.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub expert_layout: Vec<ExpertLayer>,
     pub context: ContextSpec,
     pub kv: KvSpec,
     /// llama.cpp's compute buffer at the default context and batch, measured.
@@ -182,14 +187,23 @@ fn placeholder_id() -> ModelId {
     ModelId(String::new())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExpertLayer {
+    /// Zero-based transformer/hybrid block index, not its MoE ordinal.
+    pub block: u32,
+    /// Sum of routed-expert tensor bytes in this block, excluding shared experts.
+    pub bytes: Bytes,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub enum Architecture {
     Dense {
         params: BillionParams,
     },
-    /// A mixture of experts. `expert_layers` layers hold routed experts,
-    /// `expert_bytes` in all: `-ncmoe N` keeps N layers' experts in RAM.
+    /// A mixture of experts. `expert_layers` blocks hold routed experts,
+    /// `expert_bytes` in all. The entry's exact layout, when present, supplies
+    /// their individual sizes and positions for llama.cpp's `-ncmoe` boundary.
     Moe {
         total: BillionParams,
         active: BillionParams,
@@ -294,6 +308,10 @@ pub struct Draft {
     /// cache and its compute buffer.
     #[serde(rename = "mib", with = "mib")]
     pub memory: Bytes,
+    /// Additional cache/workspace bytes per token beyond the default context.
+    /// Keep the measured default allowance at shorter contexts too.
+    #[serde(default)]
+    pub growth_per_token: BytesPerToken,
     /// Single-stream decode with the draft over without, on the reference GPU.
     pub speedup: f64,
 }
@@ -450,6 +468,20 @@ impl Catalog {
             if !e.id.is_valid() {
                 return bad(&e.id, "the id must be letters, digits, '-', '.' or '_'".into());
             }
+            if !e.expert_layout.is_empty() {
+                let Architecture::Moe { expert_layers, .. } = e.architecture else {
+                    return bad(&e.id, "expert_layout requires a mixture of experts".into());
+                };
+                if e.expert_layout.len() != expert_layers as usize
+                    || e.expert_layout.iter().any(|layer| layer.bytes == Bytes::ZERO || layer.block == u32::MAX)
+                    || e.expert_layout.windows(2).any(|pair| pair[0].block >= pair[1].block)
+                {
+                    return bad(
+                        &e.id,
+                        "expert_layout needs one positive size per expert layer, in increasing block order".into(),
+                    );
+                }
+            }
             if e.files.iter().filter(|f| f.kind == FileKind::Weights).count() == 0 {
                 return bad(&e.id, "no weights file".into());
             }
@@ -498,6 +530,27 @@ impl Catalog {
 }
 
 impl Entry {
+    /// Bytes moved by offloading the first `layers` routed-expert blocks.
+    pub fn expert_bytes_for(&self, layers: u32) -> Bytes {
+        if !self.expert_layout.is_empty() {
+            return self.expert_layout.iter().take(layers as usize).map(|layer| layer.bytes).sum();
+        }
+        match self.architecture {
+            Architecture::Moe { expert_layers, expert_bytes, .. } if expert_layers > 0 => {
+                Bytes(expert_bytes.0 / u64::from(expert_layers) * u64::from(layers.min(expert_layers)))
+            }
+            _ => Bytes::ZERO,
+        }
+    }
+
+    /// llama.cpp's first-N-block boundary for a count of actual MoE layers.
+    pub fn cpu_moe_boundary(&self, layers: u32) -> u32 {
+        layers
+            .checked_sub(1)
+            .and_then(|last| self.expert_layout.get(last as usize))
+            .map_or(layers, |layer| layer.block + 1)
+    }
+
     pub fn weights_size(&self) -> Bytes {
         self.files.iter().filter(|f| f.kind == FileKind::Weights).map(|f| f.size).sum()
     }
@@ -606,5 +659,46 @@ pub(crate) mod gib {
 
     pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Bytes, D::Error> {
         Ok(Bytes::gib_f64(f64::deserialize(d)?))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn interleaved_experts_map_to_real_block_boundaries() {
+        let catalog = Catalog::load_default();
+        let e = catalog.get(&ModelId::new("nemotron-3.5-lightning")).unwrap();
+        // GGUF blocks 1, 3, ..., 38: --n-cpu-moe 40 moves 17 MoE layers.
+        assert_eq!(e.cpu_moe_boundary(0), 0);
+        assert_eq!(e.cpu_moe_boundary(1), 2);
+        assert_eq!(e.cpu_moe_boundary(17), 39);
+        assert_eq!(e.cpu_moe_boundary(23), 52);
+        assert_eq!(e.expert_bytes_for(17), Bytes(17 * 718_405_632));
+        let lfm = catalog.get(&ModelId::new("lfm2.5-24b-a2b")).unwrap();
+        assert_eq!(lfm.cpu_moe_boundary(1), 3, "two leading dense blocks");
+    }
+
+    #[test]
+    fn malformed_expert_layouts_are_rejected_and_old_catalogs_still_load() {
+        let original = Catalog::load_default();
+        for kind in ["count", "order", "size"] {
+            let mut catalog = original.clone();
+            let e = catalog.models.iter_mut().find(|e| e.id.0 == "nemotron-3.5-lightning").unwrap();
+            match kind {
+                "count" => {
+                    e.expert_layout.pop();
+                }
+                "order" => e.expert_layout[1].block = e.expert_layout[0].block,
+                _ => e.expert_layout[0].bytes = Bytes::ZERO,
+            }
+            assert!(catalog.validate().is_err(), "{kind}");
+        }
+        let mut catalog = original;
+        for e in &mut catalog.models {
+            e.expert_layout.clear();
+        }
+        assert!(catalog.validate().is_ok());
     }
 }

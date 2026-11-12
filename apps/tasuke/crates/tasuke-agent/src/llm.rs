@@ -706,7 +706,12 @@ pub(crate) fn request_body(
 ) -> Value {
     let mut body = Map::new();
     body.insert("model".into(), json!(model));
-    body.insert("messages".into(), Value::Array(messages.iter().map(|m| wire_message(m, keep_reasoning)).collect()));
+    body.insert(
+        "messages".into(),
+        Value::Array(
+            crate::context::coalesce_users(messages).iter().map(|m| wire_message(m, keep_reasoning)).collect(),
+        ),
+    );
     body.insert("stream".into(), json!(true));
     body.insert("stream_options".into(), json!({"include_usage": true}));
     body.insert("cache_prompt".into(), json!(true));

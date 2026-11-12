@@ -118,6 +118,7 @@ def run_tasuke(vm, cfg, s, result, out):
 
     m = cfg["model"]
     tasuke = os.environ["SEKKA_EVAL_TASUKE"]
+    result["tasuke_store_path"] = tasuke
     seconds = cfg.get("max_seconds", 1800)
     args = [f"{tasuke}/bin/tasuke", "ask", "--approve", "all",
             "--base-url", m["omp_base_url"] + "/v1", "--model", m["name"],
@@ -136,6 +137,8 @@ def run_tasuke(vm, cfg, s, result, out):
             args.append("--desktop-only")
     if m.get("keep_reasoning"):
         args.append("--keep-reasoning")
+    if m.get("tasuke_note"):
+        args += ["--env-note", m["tasuke_note"]]
     for k, v in (m.get("params") or {}).items():
         args += ["--param", f"{k}={json.dumps(v)}"]
     command = ("mkdir -p /root/.tasuke-eval && cd /root && HOME=/home/alice USER=alice "

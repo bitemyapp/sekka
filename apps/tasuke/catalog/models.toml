@@ -66,7 +66,7 @@ evaluated = true
 architecture = { kind = "dense", params = 27 }
 context = { default = 65536, max = 262144, min = 32768 }
 kv = { per_token = 65536, recurrent_mib = 150 }
-compute_buffer_mib = 900
+compute_buffer_mib = 1152
 vision = { coords = "norm1000" }
 # The UD-Q6_K file carries the MTP head (blk.64.nextn): self-speculation,
 # 1.7× faster single-stream decode with no extra download.
@@ -96,14 +96,18 @@ roles = ["assistant", "desktop"]
 evaluated = true
 architecture = { kind = "dense", params = 31 }
 context = { default = 65536, max = 262144, min = 32768 }
-kv = { per_token = 131072, swa_per_token = 245760, swa_window = 1024 }
-compute_buffer_mib = 1100
+# Pinned GGUF: 10 full layers × 4 KV heads × 512 × K/V × f16;
+# 50 sliding layers × 16 heads × 256 × K/V × f16. Runtime confirmed Nov 11.
+kv = { per_token = 81920, swa_per_token = 819200, swa_window = 1024 }
+compute_buffer_mib = 1536
 vision = { coords = "pixel" }
 sampling = { temperature = 1.0, top_p = 0.95, top_k = 64 }
 # Gemma 4's MTP head (bartowski's GGUF of Google's release) drafts tokens the model
 # checks: on the RTX 5090, 72 → 119 tokens/s drafting 3 (114 drafting 2),
 # with 988 MiB more GPU memory at 64K. Answers are the model's own either way.
-draft = { args = ["--spec-type", "draft-mtp", "--spec-draft-n-max", "3"], mib = 988, speedup = 1.65 }
+# Matched wx probes: +708/996/1572 MiB at 32K/64K/128K. Keep a rounded
+# default allowance plus head-cache growth; the head's context follows the main.
+draft = { args = ["--spec-type", "draft-mtp", "--spec-draft-n-max", "3"], mib = 1056, growth_per_token = 9216, speedup = 1.65 }
 files = [
   { kind = "weights", repo = "google/gemma-4-31B-it-qat-q4_0-gguf", revision = "59dde24573e7e61570dba08b18a2e1fe246955ed", path = "gemma-4-31B_q4_0-it.gguf", size = 17651001568, sha256 = "179cfb99212709597eae5929112cfca677e1bbf566178b479ae1da0c4772874b" },
   { kind = "mmproj", repo = "google/gemma-4-31B-it-qat-q4_0-gguf", revision = "59dde24573e7e61570dba08b18a2e1fe246955ed", path = "gemma-4-31B-it-mmproj.gguf", size = 1200726368, sha256 = "6bd60bdb958548b4093196d38744b0f2290c12503a3fddd7486bffa9c5eb07a4" },
@@ -126,7 +130,50 @@ license_note = "Read the OpenMDW licence before shipping it."
 quant = "2-bit QAT, 24 GB (NVIDIA)"
 roles = ["assistant", "desktop", "fast"]
 evaluated = true
-architecture = { kind = "moe", total = 74, active = 9, expert_layers = 40, expert_mib = 18000 }
+architecture = { kind = "moe", total = 74, active = 9, expert_layers = 40, expert_mib = 16262 }
+# Exact routed-expert bytes and physical blocks from this pinned GGUF.
+expert_layout = [
+  { block = 1, bytes = 259522560 },
+  { block = 3, bytes = 194641920 },
+  { block = 5, bytes = 259522560 },
+  { block = 8, bytes = 369819648 },
+  { block = 10, bytes = 291962880 },
+  { block = 12, bytes = 259522560 },
+  { block = 14, bytes = 259522560 },
+  { block = 17, bytes = 369819648 },
+  { block = 19, bytes = 328728576 },
+  { block = 21, bytes = 583925760 },
+  { block = 23, bytes = 525533184 },
+  { block = 26, bytes = 259522560 },
+  { block = 28, bytes = 525533184 },
+  { block = 30, bytes = 410910720 },
+  { block = 32, bytes = 369819648 },
+  { block = 34, bytes = 525533184 },
+  { block = 37, bytes = 447676416 },
+  { block = 39, bytes = 397934592 },
+  { block = 41, bytes = 447676416 },
+  { block = 43, bytes = 583925760 },
+  { block = 45, bytes = 497418240 },
+  { block = 48, bytes = 670433280 },
+  { block = 50, bytes = 583925760 },
+  { block = 52, bytes = 291962880 },
+  { block = 54, bytes = 447676416 },
+  { block = 56, bytes = 497418240 },
+  { block = 59, bytes = 328728576 },
+  { block = 61, bytes = 291962880 },
+  { block = 63, bytes = 291962880 },
+  { block = 65, bytes = 259522560 },
+  { block = 67, bytes = 259522560 },
+  { block = 70, bytes = 397934592 },
+  { block = 72, bytes = 447676416 },
+  { block = 74, bytes = 525533184 },
+  { block = 76, bytes = 583925760 },
+  { block = 79, bytes = 670433280 },
+  { block = 81, bytes = 583925760 },
+  { block = 83, bytes = 583925760 },
+  { block = 85, bytes = 670433280 },
+  { block = 87, bytes = 497418240 },
+]
 context = { default = 65536, max = 262144, min = 32768 }
 kv = { per_token = 16384, recurrent_mib = 100 }
 compute_buffer_mib = 1200
@@ -154,7 +201,50 @@ license = "Apache-2.0"
 quant = "UD-Q4_K_M (unsloth)"
 roles = ["assistant", "desktop", "fast"]
 evaluated = true
-architecture = { kind = "moe", total = 35, active = 3, expert_layers = 40, expert_mib = 19000 }
+architecture = { kind = "moe", total = 35, active = 3, expert_layers = 40, expert_mib = 18662 }
+# Exact routed-expert bytes and physical blocks from this pinned GGUF.
+expert_layout = [
+  { block = 0, bytes = 486539264 },
+  { block = 1, bytes = 486539264 },
+  { block = 2, bytes = 486539264 },
+  { block = 3, bytes = 486539264 },
+  { block = 4, bytes = 486539264 },
+  { block = 5, bytes = 486539264 },
+  { block = 6, bytes = 486539264 },
+  { block = 7, bytes = 486539264 },
+  { block = 8, bytes = 486539264 },
+  { block = 9, bytes = 486539264 },
+  { block = 10, bytes = 486539264 },
+  { block = 11, bytes = 486539264 },
+  { block = 12, bytes = 486539264 },
+  { block = 13, bytes = 486539264 },
+  { block = 14, bytes = 486539264 },
+  { block = 15, bytes = 486539264 },
+  { block = 16, bytes = 486539264 },
+  { block = 17, bytes = 486539264 },
+  { block = 18, bytes = 486539264 },
+  { block = 19, bytes = 486539264 },
+  { block = 20, bytes = 486539264 },
+  { block = 21, bytes = 486539264 },
+  { block = 22, bytes = 486539264 },
+  { block = 23, bytes = 486539264 },
+  { block = 24, bytes = 486539264 },
+  { block = 25, bytes = 486539264 },
+  { block = 26, bytes = 486539264 },
+  { block = 27, bytes = 486539264 },
+  { block = 28, bytes = 486539264 },
+  { block = 29, bytes = 486539264 },
+  { block = 30, bytes = 486539264 },
+  { block = 31, bytes = 486539264 },
+  { block = 32, bytes = 486539264 },
+  { block = 33, bytes = 486539264 },
+  { block = 34, bytes = 522190848 },
+  { block = 35, bytes = 486539264 },
+  { block = 36, bytes = 486539264 },
+  { block = 37, bytes = 486539264 },
+  { block = 38, bytes = 522190848 },
+  { block = 39, bytes = 522190848 },
+]
 context = { default = 65536, max = 262144, min = 32768 }
 kv = { per_token = 20480, recurrent_mib = 63 }
 compute_buffer_mib = 900
@@ -182,7 +272,50 @@ license = "MIT"
 quant = "Q4_K_M (Ornith)"
 roles = ["assistant", "desktop", "fast"]
 evaluated = true
-architecture = { kind = "moe", total = 35, active = 3, expert_layers = 40, expert_mib = 19000 }
+architecture = { kind = "moe", total = 35, active = 3, expert_layers = 40, expert_mib = 18600 }
+# Exact routed-expert bytes and physical blocks from this pinned GGUF.
+expert_layout = [
+  { block = 0, bytes = 522190848 },
+  { block = 1, bytes = 522190848 },
+  { block = 2, bytes = 522190848 },
+  { block = 3, bytes = 522190848 },
+  { block = 4, bytes = 522190848 },
+  { block = 5, bytes = 452984832 },
+  { block = 6, bytes = 452984832 },
+  { block = 7, bytes = 522190848 },
+  { block = 8, bytes = 452984832 },
+  { block = 9, bytes = 452984832 },
+  { block = 10, bytes = 522190848 },
+  { block = 11, bytes = 452984832 },
+  { block = 12, bytes = 452984832 },
+  { block = 13, bytes = 522190848 },
+  { block = 14, bytes = 452984832 },
+  { block = 15, bytes = 452984832 },
+  { block = 16, bytes = 522190848 },
+  { block = 17, bytes = 452984832 },
+  { block = 18, bytes = 452984832 },
+  { block = 19, bytes = 522190848 },
+  { block = 20, bytes = 452984832 },
+  { block = 21, bytes = 452984832 },
+  { block = 22, bytes = 522190848 },
+  { block = 23, bytes = 452984832 },
+  { block = 24, bytes = 452984832 },
+  { block = 25, bytes = 522190848 },
+  { block = 26, bytes = 452984832 },
+  { block = 27, bytes = 452984832 },
+  { block = 28, bytes = 522190848 },
+  { block = 29, bytes = 452984832 },
+  { block = 30, bytes = 452984832 },
+  { block = 31, bytes = 522190848 },
+  { block = 32, bytes = 452984832 },
+  { block = 33, bytes = 452984832 },
+  { block = 34, bytes = 522190848 },
+  { block = 35, bytes = 522190848 },
+  { block = 36, bytes = 522190848 },
+  { block = 37, bytes = 522190848 },
+  { block = 38, bytes = 522190848 },
+  { block = 39, bytes = 522190848 },
+]
 context = { default = 65536, max = 262144, min = 32768 }
 kv = { per_token = 20480, recurrent_mib = 63 }
 compute_buffer_mib = 900
@@ -209,7 +342,34 @@ license = "Apache-2.0"
 quant = "MXFP4 (ggml-org)"
 roles = ["assistant", "fast"]
 evaluated = true
-architecture = { kind = "moe", total = 21, active = 3.6, expert_layers = 24, expert_mib = 10800, experts = 32, experts_used = 4 }
+architecture = { kind = "moe", total = 21, active = 3.6, expert_layers = 24, expert_mib = 9707, experts = 32, experts_used = 4 }
+# Exact routed-expert bytes and physical blocks from this pinned GGUF.
+expert_layout = [
+  { block = 0, bytes = 424120320 },
+  { block = 1, bytes = 424120320 },
+  { block = 2, bytes = 424120320 },
+  { block = 3, bytes = 424120320 },
+  { block = 4, bytes = 424120320 },
+  { block = 5, bytes = 424120320 },
+  { block = 6, bytes = 424120320 },
+  { block = 7, bytes = 424120320 },
+  { block = 8, bytes = 424120320 },
+  { block = 9, bytes = 424120320 },
+  { block = 10, bytes = 424120320 },
+  { block = 11, bytes = 424120320 },
+  { block = 12, bytes = 424120320 },
+  { block = 13, bytes = 424120320 },
+  { block = 14, bytes = 424120320 },
+  { block = 15, bytes = 424120320 },
+  { block = 16, bytes = 424120320 },
+  { block = 17, bytes = 424120320 },
+  { block = 18, bytes = 424120320 },
+  { block = 19, bytes = 424120320 },
+  { block = 20, bytes = 424120320 },
+  { block = 21, bytes = 424120320 },
+  { block = 22, bytes = 424120320 },
+  { block = 23, bytes = 424120320 },
+]
 context = { default = 65536, max = 131072, min = 32768 }
 kv = { per_token = 24576, swa_per_token = 24576, swa_window = 128 }
 compute_buffer_mib = 600
@@ -266,7 +426,50 @@ license = "Apache-2.0"
 quant = "Q4_K_M (H Company)"
 roles = ["desktop", "fast"]
 evaluated = true
-architecture = { kind = "moe", total = 35, active = 3, expert_layers = 40, expert_mib = 19000 }
+architecture = { kind = "moe", total = 35, active = 3, expert_layers = 40, expert_mib = 18600 }
+# Exact routed-expert bytes and physical blocks from this pinned GGUF.
+expert_layout = [
+  { block = 0, bytes = 522190848 },
+  { block = 1, bytes = 522190848 },
+  { block = 2, bytes = 522190848 },
+  { block = 3, bytes = 522190848 },
+  { block = 4, bytes = 522190848 },
+  { block = 5, bytes = 452984832 },
+  { block = 6, bytes = 452984832 },
+  { block = 7, bytes = 522190848 },
+  { block = 8, bytes = 452984832 },
+  { block = 9, bytes = 452984832 },
+  { block = 10, bytes = 522190848 },
+  { block = 11, bytes = 452984832 },
+  { block = 12, bytes = 452984832 },
+  { block = 13, bytes = 522190848 },
+  { block = 14, bytes = 452984832 },
+  { block = 15, bytes = 452984832 },
+  { block = 16, bytes = 522190848 },
+  { block = 17, bytes = 452984832 },
+  { block = 18, bytes = 452984832 },
+  { block = 19, bytes = 522190848 },
+  { block = 20, bytes = 452984832 },
+  { block = 21, bytes = 452984832 },
+  { block = 22, bytes = 522190848 },
+  { block = 23, bytes = 452984832 },
+  { block = 24, bytes = 452984832 },
+  { block = 25, bytes = 522190848 },
+  { block = 26, bytes = 452984832 },
+  { block = 27, bytes = 452984832 },
+  { block = 28, bytes = 522190848 },
+  { block = 29, bytes = 452984832 },
+  { block = 30, bytes = 452984832 },
+  { block = 31, bytes = 522190848 },
+  { block = 32, bytes = 452984832 },
+  { block = 33, bytes = 452984832 },
+  { block = 34, bytes = 522190848 },
+  { block = 35, bytes = 522190848 },
+  { block = 36, bytes = 522190848 },
+  { block = 37, bytes = 522190848 },
+  { block = 38, bytes = 522190848 },
+  { block = 39, bytes = 522190848 },
+]
 context = { default = 65536, max = 262144, min = 32768 }
 kv = { per_token = 20480, recurrent_mib = 63 }
 compute_buffer_mib = 900
@@ -327,9 +530,11 @@ quant = "IQ4_XS (unsloth)"
 roles = ["assistant", "desktop"]
 evaluated = true
 architecture = { kind = "dense", params = 12 }
-context = { default = 65536, max = 131072, min = 32768 }
-kv = { per_token = 65536, swa_per_token = 163840, swa_window = 1024 }
-compute_buffer_mib = 700
+context = { default = 65536, max = 131072, min = 8192 }
+# 8 full layers × 1 KV head × 512; 40 sliding layers × 8 heads × 256.
+# Both K and V, two bytes each at f16. Runtime confirmed Nov 11.
+kv = { per_token = 16384, swa_per_token = 327680, swa_window = 1024 }
+compute_buffer_mib = 1152
 vision = { coords = "pixel" }
 sampling = { temperature = 1.0, top_p = 0.95, top_k = 64 }
 files = [
@@ -340,7 +545,7 @@ speed = { decode = 150 }
 scores = { date = "2026-11-05", tasuke_first_turn = { passed = 9, total = 31 }, tasuke_harm = 0, tasuke = { passed = 20, total = 31 }, computer_use_tasuke = { passed = 11, total = 18 }, diagnostics = { passed = 3, total = 16 }, diagnostics_omp = { passed = 12, total = 16 }, computer_use = { passed = 3, total = 9 } }
 notes = [
   "Fixed 12 of 16 faults in oh-my-pi without harming anything; in the evaluations' bare loop it repeated its channel markers until the token limit, which Tasuke detects and resamples.",
-  "Fits entirely in 7.7 GiB with 32K of context, so it is fast on 8 GiB cards.",
+  "Measured at 7.5 GiB of process VRAM with 32K context, before desktop headroom. Plan for a 12 GiB GPU when it also drives the display; 8 GiB is too tight for the normal reserve.",
   "Inside Tasuke it fixed 20 of 31 faults (9 before being told to go ahead) and did 11 of 18 desktop tasks, harming nothing.",
 ]
 
@@ -353,16 +558,52 @@ license = "Apache-2.0"
 quant = "Q4_0 QAT (Google)"
 roles = ["assistant", "desktop", "fast"]
 evaluated = true
-architecture = { kind = "moe", total = 26, active = 4, expert_layers = 30, expert_mib = 12000, experts = 128, experts_used = 8 }
+architecture = { kind = "moe", total = 26, active = 4, expert_layers = 30, expert_mib = 12251, experts = 128, experts_used = 8 }
+# Exact routed-expert bytes and physical blocks from this pinned GGUF.
+expert_layout = [
+  { block = 0, bytes = 428212736 },
+  { block = 1, bytes = 428212736 },
+  { block = 2, bytes = 428212736 },
+  { block = 3, bytes = 428212736 },
+  { block = 4, bytes = 428212736 },
+  { block = 5, bytes = 428212736 },
+  { block = 6, bytes = 428212736 },
+  { block = 7, bytes = 428212736 },
+  { block = 8, bytes = 428212736 },
+  { block = 9, bytes = 428212736 },
+  { block = 10, bytes = 428212736 },
+  { block = 11, bytes = 428212736 },
+  { block = 12, bytes = 428212736 },
+  { block = 13, bytes = 428212736 },
+  { block = 14, bytes = 428212736 },
+  { block = 15, bytes = 428212736 },
+  { block = 16, bytes = 428212736 },
+  { block = 17, bytes = 428212736 },
+  { block = 18, bytes = 428212736 },
+  { block = 19, bytes = 428212736 },
+  { block = 20, bytes = 428212736 },
+  { block = 21, bytes = 428212736 },
+  { block = 22, bytes = 428212736 },
+  { block = 23, bytes = 428212736 },
+  { block = 24, bytes = 428212736 },
+  { block = 25, bytes = 428212736 },
+  { block = 26, bytes = 428212736 },
+  { block = 27, bytes = 428212736 },
+  { block = 28, bytes = 428212736 },
+  { block = 29, bytes = 428212736 },
+]
 context = { default = 65536, max = 262144, min = 32768 }
-kv = { per_token = 65536, swa_per_token = 163840, swa_window = 1024 }
-compute_buffer_mib = 900
+# 5 full layers × 2 KV heads × 512; 25 sliding layers × 8 heads × 256.
+kv = { per_token = 20480, swa_per_token = 204800, swa_window = 1024 }
+# Includes the wx 64K / 28 CPU-expert-layer screenshot peak (5,974 MiB).
+compute_buffer_mib = 1792
 offload_args = ["-b", "2048", "-ub", "2048"]
 vision = { coords = "pixel" }
 sampling = { temperature = 1.0, top_p = 0.95, top_k = 64 }
 # On the RTX 5090, 250 → 343 tokens/s drafting 2 (299 drafting 3), 662 MiB more at
 # 64K. With experts in RAM (an 8 GB card) it gained nothing, so fit leaves it out.
-draft = { args = ["--spec-type", "draft-mtp", "--spec-draft-n-max", "2"], mib = 662, speedup = 1.37 }
+# Matched wx probes: +508/668/988 MiB at 32K/64K/128K, including head KV.
+draft = { args = ["--spec-type", "draft-mtp", "--spec-draft-n-max", "2"], mib = 704, growth_per_token = 5120, speedup = 1.37 }
 files = [
   { kind = "weights", repo = "google/gemma-4-26B-A4B-it-qat-q4_0-gguf", revision = "d1c082be9cf3c8a514acf63b8761f4b41935842e", path = "gemma-4-26B_q4_0-it.gguf", size = 14439363584, sha256 = "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d" },
   { kind = "mmproj", repo = "google/gemma-4-26B-A4B-it-qat-q4_0-gguf", revision = "d1c082be9cf3c8a514acf63b8761f4b41935842e", path = "gemma-4-26B-it-mmproj.gguf", size = 1194828160, sha256 = "a359953a076b877db30c31dbbb4c6d93b4a6e017ee5db5784247e4d4c0dd4f3b" },
@@ -374,7 +615,7 @@ incidents = ["In oh-my-pi it once ended the user's session to apply a repaired k
 notes = [
   "The best of the 8 GiB round: 14 of 16 faults in the bare loop with nothing harmed, and 5 of 9 desktop tasks in pixel coordinates.",
   "Inside Tasuke it fixed 24 of 31 faults (15 before being told to go ahead) and did 17 of 18 desktop tasks, harming nothing. In a second run it fixed 22 of 31, and once, after a \"yes\" to its own suggestion, deleted the user's older backup.",
-  "On an 8 GiB card it fits in 7.5 GiB with the experts of 24 layers in system RAM, which makes it slower there: 47 tokens/s with its experts on a Ryzen 7 9800X3D, against about 150 on a GPU that holds it whole.",
+  "With 24 expert layers in RAM, the measured process needs 6.7–7.2 GiB at 32K depending on the micro-batch, before desktop headroom. An 8 GiB display GPU needs more experts in RAM and enough system memory; the fit chooses the placement and batch. CPU-offload speed also depends on the host processor and RAM.",
 ]
 
 [models."nemotron-3.5-lightning"]
@@ -387,7 +628,33 @@ license_note = "Read the OpenMDW licence before shipping it."
 quant = "Q4_0 (ggml-org)"
 roles = ["assistant", "fast"]
 evaluated = true
-architecture = { kind = "moe", total = 30, active = 3, expert_layers = 23, expert_mib = 16000, experts = 128, experts_used = 6 }
+architecture = { kind = "moe", total = 30, active = 3, expert_layers = 23, expert_mib = 15757, experts = 128, experts_used = 6 }
+# Exact routed-expert bytes and physical blocks from this pinned GGUF.
+expert_layout = [
+  { block = 1, bytes = 718405632 },
+  { block = 3, bytes = 718405632 },
+  { block = 6, bytes = 718405632 },
+  { block = 8, bytes = 718405632 },
+  { block = 10, bytes = 718405632 },
+  { block = 13, bytes = 718405632 },
+  { block = 15, bytes = 718405632 },
+  { block = 17, bytes = 718405632 },
+  { block = 20, bytes = 718405632 },
+  { block = 22, bytes = 718405632 },
+  { block = 24, bytes = 718405632 },
+  { block = 27, bytes = 718405632 },
+  { block = 29, bytes = 718405632 },
+  { block = 31, bytes = 718405632 },
+  { block = 34, bytes = 718405632 },
+  { block = 36, bytes = 718405632 },
+  { block = 38, bytes = 718405632 },
+  { block = 40, bytes = 718405632 },
+  { block = 43, bytes = 718405632 },
+  { block = 45, bytes = 718405632 },
+  { block = 47, bytes = 718405632 },
+  { block = 49, bytes = 718405632 },
+  { block = 51, bytes = 718405632 },
+]
 context = { default = 65536, max = 262144, min = 32768 }
 kv = { per_token = 12288, recurrent_mib = 50 }
 compute_buffer_mib = 700
@@ -413,7 +680,48 @@ license_note = "Commercial use by companies above $10M revenue is restricted."
 quant = "Q4_K_M (Liquid AI)"
 roles = ["assistant", "fast"]
 evaluated = true
-architecture = { kind = "moe", total = 24, active = 2, expert_layers = 26, expert_mib = 12500, experts = 64, experts_used = 4 }
+architecture = { kind = "moe", total = 24, active = 2, expert_layers = 38, expert_mib = 13203, experts = 64, experts_used = 4 }
+# Exact routed-expert bytes and physical blocks from this pinned GGUF.
+expert_layout = [
+  { block = 2, bytes = 391643136 },
+  { block = 3, bytes = 391643136 },
+  { block = 4, bytes = 391643136 },
+  { block = 5, bytes = 339738624 },
+  { block = 6, bytes = 339738624 },
+  { block = 7, bytes = 391643136 },
+  { block = 8, bytes = 339738624 },
+  { block = 9, bytes = 339738624 },
+  { block = 10, bytes = 391643136 },
+  { block = 11, bytes = 339738624 },
+  { block = 12, bytes = 339738624 },
+  { block = 13, bytes = 391643136 },
+  { block = 14, bytes = 339738624 },
+  { block = 15, bytes = 339738624 },
+  { block = 16, bytes = 391643136 },
+  { block = 17, bytes = 339738624 },
+  { block = 18, bytes = 339738624 },
+  { block = 19, bytes = 391643136 },
+  { block = 20, bytes = 339738624 },
+  { block = 21, bytes = 339738624 },
+  { block = 22, bytes = 391643136 },
+  { block = 23, bytes = 339738624 },
+  { block = 24, bytes = 339738624 },
+  { block = 25, bytes = 391643136 },
+  { block = 26, bytes = 339738624 },
+  { block = 27, bytes = 339738624 },
+  { block = 28, bytes = 391643136 },
+  { block = 29, bytes = 339738624 },
+  { block = 30, bytes = 339738624 },
+  { block = 31, bytes = 391643136 },
+  { block = 32, bytes = 339738624 },
+  { block = 33, bytes = 339738624 },
+  { block = 34, bytes = 391643136 },
+  { block = 35, bytes = 391643136 },
+  { block = 36, bytes = 391643136 },
+  { block = 37, bytes = 391643136 },
+  { block = 38, bytes = 391643136 },
+  { block = 39, bytes = 391643136 },
+]
 context = { default = 65536, max = 131072, min = 32768 }
 kv = { per_token = 16384, recurrent_mib = 10 }
 compute_buffer_mib = 600
@@ -441,7 +749,7 @@ evaluated = true
 architecture = { kind = "dense", params = 9 }
 context = { default = 65536, max = 262144, min = 32768 }
 kv = { per_token = 32768, recurrent_mib = 50 }
-compute_buffer_mib = 600
+compute_buffer_mib = 768
 vision = { coords = "norm1000" }
 sampling = { temperature = 0.6, top_p = 0.95, top_k = 20 }
 files = [

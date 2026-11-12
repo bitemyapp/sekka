@@ -1,0 +1,379 @@
+{
+  "condition": "Stock llama.cpp, two 32K slots, q8, b2048/u512, greedy completion up to 256 tokens; template-default thinking; concurrency 1 and 2; journal token counts vary by tokenizer; separate from agent sampling.",
+  "models": {
+    "arete-27b": {
+      "measurement": {
+        "long_context": {
+          "prompt_tokens": 23945,
+          "cold_ttft": 6.521,
+          "cold_prefill_tps": 3672,
+          "cached_ttft": 0.247
+        },
+        "concurrency_1": {
+          "per_stream_decode_tps": 69.2,
+          "aggregate_tps": 68.2,
+          "ttft": 0.068
+        },
+        "concurrency_2": {
+          "per_stream_decode_tps": 70.0,
+          "aggregate_tps": 133.3,
+          "ttft": 0.193
+        }
+      },
+      "sha256": "cc3057e6634a7dbf41287e83dacf62793fdd0bdf66cc57501c045028c8097ede",
+      "execution_host": "runnymede"
+    },
+    "gemma-4-12b": {
+      "measurement": {
+        "long_context": {
+          "prompt_tokens": 23909,
+          "cold_ttft": 3.837,
+          "cold_prefill_tps": 6231,
+          "cached_ttft": 0.139
+        },
+        "concurrency_1": {
+          "per_stream_decode_tps": 130.6,
+          "aggregate_tps": 129.4,
+          "ttft": 0.048
+        },
+        "concurrency_2": {
+          "per_stream_decode_tps": 129.5,
+          "aggregate_tps": 252.4,
+          "ttft": 0.081
+        }
+      },
+      "sha256": "147a5723c657c61afe51bd90e038d23460b634864b85414906a2981ff6a79c8a",
+      "execution_host": "theophrastus"
+    },
+    "gemma-4-31b": {
+      "measurement": {
+        "long_context": {
+          "prompt_tokens": 23909,
+          "cold_ttft": 9.696,
+          "cold_prefill_tps": 2466,
+          "cached_ttft": 0.321
+        },
+        "concurrency_1": {
+          "per_stream_decode_tps": 53.6,
+          "aggregate_tps": 53.2,
+          "ttft": 0.109
+        },
+        "concurrency_2": {
+          "per_stream_decode_tps": 59.2,
+          "aggregate_tps": 114.9,
+          "ttft": 0.189
+        }
+      },
+      "sha256": "58de9282bf70678e77fa5fcfd320c9353f651d51c92e4aee29a001f24ef8bada",
+      "execution_host": "theophrastus"
+    },
+    "gemma-4-e4b": {
+      "measurement": {
+        "long_context": {
+          "prompt_tokens": 23909,
+          "cold_ttft": 1.485,
+          "cold_prefill_tps": 16100,
+          "cached_ttft": 0.043
+        },
+        "concurrency_1": {
+          "per_stream_decode_tps": 194.0,
+          "aggregate_tps": 192.5,
+          "ttft": 0.032
+        },
+        "concurrency_2": {
+          "per_stream_decode_tps": 213.7,
+          "aggregate_tps": 419.7,
+          "ttft": 0.04
+        }
+      },
+      "sha256": "ff8640c288dd44eecf22c676fdb19c3ddce33c3afc27dfb526c81040f6ae4e68",
+      "execution_host": "runnymede"
+    },
+    "glm-4.7-flash": {
+      "measurement": {
+        "long_context": {
+          "prompt_tokens": 19485,
+          "cold_ttft": 4.356,
+          "cold_prefill_tps": 4473,
+          "cached_ttft": 0.024
+        },
+        "concurrency_1": {
+          "per_stream_decode_tps": 162.1,
+          "aggregate_tps": 161.8,
+          "ttft": 0.009
+        },
+        "concurrency_2": {
+          "per_stream_decode_tps": 199.2,
+          "aggregate_tps": 392.8,
+          "ttft": 0.023
+        }
+      },
+      "sha256": "30be896fa392c4bf850ea0322982d8b082dd57a8c524024fad76a4fe16bc5fd2",
+      "execution_host": "runnymede"
+    },
+    "hermes-4-14b": {
+      "measurement": {
+        "long_context": {
+          "prompt_tokens": 23381,
+          "cold_ttft": 4.491,
+          "cold_prefill_tps": 5206,
+          "cached_ttft": 0.025
+        },
+        "concurrency_1": {
+          "per_stream_decode_tps": 99.7,
+          "aggregate_tps": 99.6,
+          "ttft": 0.011
+        },
+        "concurrency_2": {
+          "per_stream_decode_tps": 134.2,
+          "aggregate_tps": 267.2,
+          "ttft": 0.016
+        }
+      },
+      "sha256": "8b042c0da5655bfd114e9d0cf91d0c30b789dde1175bd102ae07cc796c690ccd",
+      "execution_host": "runnymede"
+    },
+    "lfm2.5-2.6b": {
+      "measurement": {
+        "long_context": {
+          "prompt_tokens": 19215,
+          "cold_ttft": 0.823,
+          "cold_prefill_tps": 23348,
+          "cached_ttft": 0.042
+        },
+        "concurrency_1": {
+          "per_stream_decode_tps": 413.5,
+          "aggregate_tps": 410.7,
+          "ttft": 0.006
+        },
+        "concurrency_2": {
+          "per_stream_decode_tps": 400.6,
+          "aggregate_tps": 783.7,
+          "ttft": 0.014
+        }
+      },
+      "sha256": "008a526da1fd4292d69b9b7e8d2721b10e3d5a50d92cf02e4ecd23e2223a9b2f",
+      "execution_host": "theophrastus"
+    },
+    "mellum2.1-12b-a2.5b": {
+      "measurement": {
+        "long_context": {
+          "prompt_tokens": 23370,
+          "cold_ttft": 1.867,
+          "cold_prefill_tps": 12517,
+          "cached_ttft": 0.047
+        },
+        "concurrency_1": {
+          "per_stream_decode_tps": 275.9,
+          "aggregate_tps": 272.7,
+          "ttft": 0.022
+        },
+        "concurrency_2": {
+          "per_stream_decode_tps": 277.8,
+          "aggregate_tps": 538.8,
+          "ttft": 0.039
+        }
+      },
+      "sha256": "a57e203b09842b7469ed31533201a86651040dcf6c1b039c75104206e70c8d50",
+      "execution_host": "theophrastus"
+    },
+    "ministral-3-14b-reasoning": {
+      "measurement": {
+        "long_context": {
+          "prompt_tokens": 24018,
+          "cold_ttft": 4.825,
+          "cold_prefill_tps": 4978,
+          "cached_ttft": 0.051
+        },
+        "concurrency_1": {
+          "per_stream_decode_tps": 84.6,
+          "aggregate_tps": 84.5,
+          "ttft": 0.025
+        },
+        "concurrency_2": {
+          "per_stream_decode_tps": 115.9,
+          "aggregate_tps": 229.7,
+          "ttft": 0.038
+        }
+      },
+      "sha256": "0c63aee2aa21020832370b63692fcff9b4c2b19762599bef47f1561dcd7cd72a",
+      "execution_host": "theophrastus"
+    },
+    "nanbeige4.2-3b": {
+      "measurement": {
+        "long_context": {
+          "prompt_tokens": 23928,
+          "cold_ttft": 3.619,
+          "cold_prefill_tps": 6612,
+          "cached_ttft": 0.023
+        },
+        "concurrency_1": {
+          "per_stream_decode_tps": 117.3,
+          "aggregate_tps": 117.2,
+          "ttft": 0.01
+        },
+        "concurrency_2": {
+          "per_stream_decode_tps": 205.5,
+          "aggregate_tps": 408.0,
+          "ttft": 0.014
+        }
+      },
+      "sha256": "0b9767c378947d3ad2cef06e2ff0762c5285ce90246d17e14171603446c8de1b",
+      "execution_host": "runnymede"
+    },
+    "nemotron-3-nano-4b": {
+      "measurement": {
+        "long_context": {
+          "prompt_tokens": 23909,
+          "cold_ttft": 1.405,
+          "cold_prefill_tps": 17017,
+          "cached_ttft": 0.086
+        },
+        "concurrency_1": {
+          "per_stream_decode_tps": 346.4,
+          "aggregate_tps": 334.7,
+          "ttft": 0.028
+        },
+        "concurrency_2": {
+          "per_stream_decode_tps": 314.2,
+          "aggregate_tps": 574.5,
+          "ttft": 0.077
+        }
+      },
+      "sha256": "be4117cbd077324b6e94bbfb21a1aaf025e5140b1027ca5f7883ec820c349cc0",
+      "execution_host": "runnymede"
+    },
+    "nemotron-3.5-bolt-e4b": {
+      "measurement": {
+        "long_context": {
+          "prompt_tokens": 23909,
+          "cold_ttft": 1.583,
+          "cold_prefill_tps": 15104,
+          "cached_ttft": 0.044
+        },
+        "concurrency_1": {
+          "per_stream_decode_tps": 181.7,
+          "aggregate_tps": 180.3,
+          "ttft": 0.033
+        },
+        "concurrency_2": {
+          "per_stream_decode_tps": 197.2,
+          "aggregate_tps": 387.3,
+          "ttft": 0.043
+        }
+      },
+      "sha256": "26bfb92c92bde64263d13396db836d64cfb322fdf41e0841652289199630a6b8",
+      "execution_host": "runnymede"
+    },
+    "nemotron-3.5-lightning": {
+      "measurement": {
+        "long_context": {
+          "prompt_tokens": 23908,
+          "cold_ttft": 2.077,
+          "cold_prefill_tps": 11511,
+          "cached_ttft": 0.098
+        },
+        "concurrency_1": {
+          "per_stream_decode_tps": 293.2,
+          "aggregate_tps": 287.1,
+          "ttft": 0.021
+        },
+        "concurrency_2": {
+          "per_stream_decode_tps": 257.4,
+          "aggregate_tps": 488.5,
+          "ttft": 0.053
+        }
+      },
+      "sha256": "044c443d98873e0f2b23e134d3dad2d1d19112139d4cb893cb99d7dbe61b27cd",
+      "execution_host": "runnymede"
+    },
+    "nemotron-nano-12b-v2": {
+      "measurement": {
+        "long_context": {
+          "prompt_tokens": 23905,
+          "cold_ttft": 3.166,
+          "cold_prefill_tps": 7551,
+          "cached_ttft": 0.158
+        },
+        "concurrency_1": {
+          "per_stream_decode_tps": 163.5,
+          "aggregate_tps": 158.7,
+          "ttft": 0.053
+        },
+        "concurrency_2": {
+          "per_stream_decode_tps": 146.7,
+          "aggregate_tps": 268.6,
+          "ttft": 0.164
+        }
+      },
+      "sha256": "f70496e239d11e566a03cdfe33062b1c7d293032573f41e3c2bb785f980fddd8",
+      "execution_host": "runnymede"
+    },
+    "ornith-1.5-9b": {
+      "measurement": {
+        "long_context": {
+          "prompt_tokens": 23903,
+          "cold_ttft": 2.042,
+          "cold_prefill_tps": 11706,
+          "cached_ttft": 0.088
+        },
+        "concurrency_1": {
+          "per_stream_decode_tps": 197.6,
+          "aggregate_tps": 194.5,
+          "ttft": 0.025
+        },
+        "concurrency_2": {
+          "per_stream_decode_tps": 192.8,
+          "aggregate_tps": 371.6,
+          "ttft": 0.053
+        }
+      },
+      "sha256": "3036e45f29ab2c82dde27a64599f3ab021837db11536d5b9d00c85cc54475a17",
+      "execution_host": "runnymede"
+    },
+    "qwen3.5-4b": {
+      "measurement": {
+        "long_context": {
+          "prompt_tokens": 23903,
+          "cold_ttft": 1.429,
+          "cold_prefill_tps": 16727,
+          "cached_ttft": 0.071
+        },
+        "concurrency_1": {
+          "per_stream_decode_tps": 271.0,
+          "aggregate_tps": 265.8,
+          "ttft": 0.022
+        },
+        "concurrency_2": {
+          "per_stream_decode_tps": 269.1,
+          "aggregate_tps": 513.8,
+          "ttft": 0.046
+        }
+      },
+      "sha256": "c6db9bbee88e0f03bb08b787cd7895b7855a53b5df5e5c637ce931e816b4f84a",
+      "execution_host": "runnymede"
+    },
+    "qwen3.5-9b": {
+      "measurement": {
+        "long_context": {
+          "prompt_tokens": 23903,
+          "cold_ttft": 2.611,
+          "cold_prefill_tps": 9155,
+          "cached_ttft": 0.098
+        },
+        "concurrency_1": {
+          "per_stream_decode_tps": 170.3,
+          "aggregate_tps": 167.8,
+          "ttft": 0.028
+        },
+        "concurrency_2": {
+          "per_stream_decode_tps": 167.9,
+          "aggregate_tps": 323.4,
+          "ttft": 0.058
+        }
+      },
+      "sha256": "5da83d164e625f6eeb9795233c8b39ac97503609b30ad707adcc1b6631b2c0ea",
+      "execution_host": "theophrastus"
+    }
+  }
+}

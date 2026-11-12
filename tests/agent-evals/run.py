@@ -24,6 +24,7 @@ import json
 import os
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -149,10 +150,13 @@ def run_batch(args, drv, run_dir, label, model_cfg, chosen, results):
                 # The screenshot and the controls' centers, like Tasuke's marks.
                 observe = "both"
             cfg = {"scenario": s.id, "agent": args.agent, "repeat": r, "observe": observe,
+                   "execution_host": socket.gethostname(),
                    "max_steps": args.max_steps or (40 if s.track == "diagnostics" else 35),
                    "max_seconds": args.max_seconds, "ctx": args.ctx}
             if model_cfg:
                 cfg["model"] = model_cfg
+                if args.seed is not None:
+                    cfg["model"] = {**model_cfg, "params": {**model_cfg.get("params", {}), "seed": args.seed + r}}
             if args.skill and s.track == "diagnostics":
                 cfg["skill"] = SKILL.read_text()
             tag = f"{s.id}-r{r}" + ("-skill" if cfg.get("skill") else "") + (f"-{observe}" if s.track == "computer-use" else "")
@@ -210,6 +214,13 @@ def main():
                     help="override the model's coordinate convention (grounding.py measures it): pixel, norm1000, norm1, "
                          "or for tasuke affine:XSCALE,XOFFSET,YSCALE,YOFFSET")
     ap.add_argument("--max-steps", type=int)
+    ap.add_argument("--max-tokens", type=int, help="override the model's output budget for a controlled experiment")
+    ap.add_argument("--keep-reasoning", action=argparse.BooleanOptionalAction, default=None,
+                    help="override whether reasoning is replayed between tool calls")
+    ap.add_argument("--param", action="append", default=[], metavar="KEY=JSON",
+                    help="override a request parameter (repeatable); recorded in each episode's config")
+    ap.add_argument("--seed", type=int, help="base sampling seed, incremented per repeat (overrides --param seed)")
+    ap.add_argument("--tasuke-note", help="Tasuke environment note for an explicit prompt experiment; never a scenario hint")
     ap.add_argument("--max-seconds", type=int, default=2400,
                     help="a safety net per episode; the step budget is the real limit")
     ap.add_argument("--out", default=str(REPO / ".work/evals/runs"))
@@ -220,6 +231,17 @@ def main():
     ap.add_argument("--port", type=int, default=8080)
     ap.add_argument("--ctx", type=int, default=49152, help="context per episode, in tokens")
     args = ap.parse_args()
+    overrides = {}
+    for value in args.param:
+        try:
+            key, raw = value.split("=", 1)
+            overrides[key] = json.loads(raw)
+        except (ValueError, json.JSONDecodeError):
+            ap.error("--param must be KEY=JSON")
+    if args.max_tokens is not None and args.max_tokens < 1:
+        ap.error("--max-tokens must be positive")
+    if args.tasuke_note and args.agent != "tasuke":
+        ap.error("--tasuke-note requires --agent tasuke")
 
     run_dir = Path(args.out) / (args.run or time.strftime("%Y%m%d-%H%M%S"))
     run_dir.mkdir(parents=True, exist_ok=True)
@@ -240,10 +262,13 @@ def main():
     for name in [m for m in args.models.split(",") if m]:
         m = registry[name]
         base = args.base_url or f"http://127.0.0.1:{args.port}/v1"
-        model_cfg = {"name": name, "base_url": base, "params": m.get("params", {}),
+        model_cfg = {"name": name, "base_url": base, "params": {**m.get("params", {}), **overrides},
+                     "repo": m.get("repo"), "revision": m.get("revision"), "file": m.get("file"),
                      "coords": args.coords or m.get("coords", "pixel"),
-                     "vision": m.get("vision", False), "keep_reasoning": m.get("keep_reasoning", False),
-                     "max_tokens": m.get("max_tokens", 6144), "engine": m["engine"],
+                     "vision": m.get("vision", False),
+                     "keep_reasoning": (m.get("keep_reasoning", False) if args.keep_reasoning is None else args.keep_reasoning),
+                     "max_tokens": args.max_tokens or m.get("max_tokens", 6144), "engine": m["engine"],
+                     "tasuke_note": args.tasuke_note,
                      # Where the VM reaches the host's server (omp runs in the VM).
                      "omp_base_url": f"http://10.0.2.2:{args.port}", "marks": args.marks, "desktop_only": args.desktop_only}
         if not args.no_serve:

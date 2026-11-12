@@ -246,14 +246,17 @@ impl FitBar {
         };
         match *f {
             Fit::Gpu { gpu, ctx, need, budget, .. } | Fit::Unified { gpu, ctx, need, budget } => {
-                let n = fit::need(entry, ctx, KvCacheType::Q8_0);
+                let mut n = fit::need(entry, ctx, KvCacheType::Q8_0);
                 let unified = matches!(f, Fit::Unified { .. });
+                if unified {
+                    n.compute += fit::host_checkpoint_budget(entry, ctx, KvCacheType::Q8_0);
+                }
                 let mut p = parts(n, n.weights);
                 // A draft head, when it drafts here, works beside the compute buffer.
-                if let (Fit::Gpu { draft: true, .. }, Some(d)) = (f, &entry.draft)
+                if matches!(f, Fit::Gpu { draft: true, .. })
                     && let Some((_, working)) = p.iter_mut().find(|(part, _)| *part == Part::Working)
                 {
-                    *working += d.memory;
+                    *working += fit::draft_need(entry, ctx).unwrap_or_default();
                 }
                 FitBar {
                     parts: with_spare(p, need, budget),
@@ -269,8 +272,8 @@ impl FitBar {
                     ram_budget: None,
                 }
             }
-            Fit::GpuWithExpertOffload { gpu, ctx, gpu_need, gpu_budget, ram_need, ram_budget, .. } => {
-                let n = fit::need(entry, ctx, KvCacheType::Q8_0);
+            Fit::GpuWithExpertOffload { gpu, ctx, ubatch, gpu_need, gpu_budget, ram_need, ram_budget, .. } => {
+                let n = fit::need_with_batch(entry, ctx, KvCacheType::Q8_0, ubatch);
                 let on_gpu = gpu_need.saturating_sub(n.kv + n.compute + n.mmproj);
                 FitBar {
                     parts: with_spare(parts(n, on_gpu), gpu_need, gpu_budget),
@@ -283,7 +286,8 @@ impl FitBar {
                 }
             }
             Fit::Cpu { ctx, need, budget } => {
-                let n = fit::need(entry, ctx, KvCacheType::Q8_0);
+                let mut n = fit::need(entry, ctx, KvCacheType::Q8_0);
+                n.compute += fit::host_checkpoint_budget(entry, ctx, KvCacheType::Q8_0);
                 FitBar {
                     parts: with_spare(parts(n, n.weights), need, budget),
                     budget,
@@ -295,7 +299,10 @@ impl FitBar {
                 }
             }
             Fit::TooLarge { needed, available } => {
-                let n = fit::need(entry, entry.context.min, KvCacheType::Q8_0);
+                let mut n = fit::need(entry, entry.context.min, KvCacheType::Q8_0);
+                // The fit may describe a shared-memory/CPU budget, which
+                // includes host checkpoints as well as the resident model.
+                n.compute += needed.saturating_sub(n.total());
                 FitBar {
                     parts: with_spare(parts(n, n.weights), needed, available),
                     budget: available,
@@ -552,7 +559,30 @@ fn card(
             .curated_default
             .then(|| catalog.defaults.iter().find(|d| d.role == rec.role && d.model == entry.id).map(|d| d.why.clone()))
             .flatten(),
-        notes: entry.notes.clone(),
+        notes: {
+            let mut notes = entry.notes.clone();
+            match rec.fit {
+                Fit::Gpu { budget, .. } | Fit::Unified { budget, .. } => {
+                    let extra = |ctx| if matches!(rec.fit, Fit::Gpu { draft: true, .. }) {
+                        fit::draft_need(entry, ctx).unwrap_or_default()
+                    } else if matches!(rec.fit, Fit::Unified { .. }) {
+                        fit::host_checkpoint_budget(entry, ctx, KvCacheType::Q8_0)
+                    } else {
+                        Bytes::ZERO
+                    };
+                    if let Some(limit) =
+                        fit::resident_context_limit(entry, budget, KvCacheType::Q8_0, fit::UBATCH, extra)
+                    {
+                        notes.push(format!("Estimated memory ceiling: {limit} context with q8 KV and a {}-token prefill micro-batch, one chat at a time. Longer contexts can decode more slowly even while they fit.", fit::UBATCH));
+                    }
+                }
+                Fit::GpuWithExpertOffload { ctx, ubatch, .. } => notes.push(format!(
+                    "Planned for {ctx} context with q8 KV and a {ubatch}-token prefill micro-batch, one chat at a time. Part of the weights is in system memory from startup."
+                )),
+                _ => {}
+            }
+            notes
+        },
         incidents: entry.incidents.clone(),
         evaluated: entry.evaluated,
         curated: rec.curated_default,
@@ -695,6 +725,21 @@ mod tests {
         assert_eq!(bar.verdict, Verdict::TooLarge);
         assert!(bar.parts.iter().any(|(p, _)| *p == Part::Over));
         assert!(bar.budget_mark() < 1.0);
+    }
+
+    #[test]
+    fn a_ram_limit_includes_checkpoints_in_the_displayed_working_memory() {
+        let catalog = Catalog::load_default();
+        let mut hw = fixture::laptop_8gb();
+        hw.gpus.clear();
+        hw.ram.total = Bytes::gib(16);
+        let e = catalog.get(&ModelId::new("gemma-4-12b")).unwrap();
+        let f = fit::fit(e, &hw, fit::FitOptions::default());
+        let Fit::TooLarge { needed, available } = f else { panic!("{f:?}") };
+        let bar = FitBar::of(e, &f, &hw);
+        assert_eq!(bar.used(), needed);
+        assert_eq!(bar.budget, available);
+        assert!(bar.used() > fit::need(e, e.context.min, KvCacheType::Q8_0).total());
     }
 
     #[test]

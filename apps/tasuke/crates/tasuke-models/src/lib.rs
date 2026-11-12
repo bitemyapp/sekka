@@ -27,7 +27,7 @@ pub mod speeds;
 pub mod store;
 pub mod units;
 
-pub use catalog::{Architecture, Catalog, Coords, Entry, FileKind, ModelFile, Role, Scores, Tally};
+pub use catalog::{Architecture, Catalog, Coords, Entry, ExpertLayer, FileKind, ModelFile, Role, Scores, Tally};
 pub use cloud::{ApiKey, CheckError, CloudModelInfo, CloudModelRef, CloudProvider};
 pub use config::{Config, Paths};
 pub use download::{Download, DownloadError, DownloadEvent, DownloadHandle, DownloadOptions, Progress};

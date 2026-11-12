@@ -1,5 +1,7 @@
 # Open models as Sekka agents
 
+[The November 11 small-model comparison](small-models-2026-11.md) expands the candidates, including NVIDIA and Nous, and measures context, KV and micro-batch limits. Its hardware thresholds supersede the earlier unreserved “fits in 8 GiB” shorthand; historical task scores below retain their original conditions.
+
 Can a model that runs on one RTX 5090 fix a broken Sekka machine, or use the Aizome desktop for someone? This records what was run on 2026-11-04, how, and what came of it. The harness, machine and scenarios are described in [tests/agent-evals](../../tests/agent-evals/README.md); the runtimes and the choice of models in [local-models.md](../local-models.md). Every table here comes from `report.py` over the results in [data/2026-11-04.jsonl](data/2026-11-04.jsonl); the full tables, per scenario, are in [results-2026-11-04.md](results-2026-11-04.md).
 
 ## Results

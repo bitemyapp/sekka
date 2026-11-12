@@ -51,7 +51,8 @@ pub(crate) fn schemas(o: &Options, screen: (u32, u32)) -> Vec<Value> {
             t.push(function(
             "run_as_root",
             "Run a bash command as root (administrator): for system services, system files and logs only root can \
-             read. The person approves it and then enters their password.",
+             read. It starts in / with HOME=/root; use absolute paths for the person's files. \
+             The person approves it and then enters their password.",
             json!({"command": {"type": "string", "description": "The bash command line."}, "purpose": purpose, "timeout": timeout}),
             &["command", "purpose"],
         ));
@@ -356,6 +357,16 @@ pub(crate) fn parse(name: &str, arguments: &str, offered: &[String], desktop: &D
             }
             "type_into" => {
                 let (mark, label, at) = mark("mark")?;
+                let control = desktop.mark(mark).expect("mark was resolved above");
+                if !matches!(
+                    control.role.as_str(),
+                    "textinput" | "multilinetextinput" | "searchinput" | "passwordinput"
+                ) {
+                    return Err(format!(
+                        "control [{mark}] {label:?} is a {}, not a text field; choose a text field from the latest ui_elements",
+                        control.role
+                    ));
+                }
                 ToolCall::TypeInto { mark, label, at, text: need("text")? }
             }
             "wait" => ToolCall::Wait { seconds: number_arg(&args, "seconds").unwrap_or(1.0).clamp(0.0, 10.0) },
@@ -722,6 +733,33 @@ mod tests {
         let home = home_dir();
         let c = parse("read_file", r#"{"path":"~/x.txt","limit":9000}"#, &offered, &d);
         assert_eq!(c, ToolCall::ReadFile { path: home.join("x.txt"), offset: None, limit: Some(400) });
+    }
+
+    #[test]
+    fn typing_requires_a_text_control_including_terminal_and_multiline_editors() {
+        let mut o = opts();
+        o.desktop_control = true;
+        o.set_of_marks = true;
+        let cancel = AtomicBool::new(false);
+        let mut d = Desktop::new(&o, &cancel, std::env::temp_dir());
+        let offered = names(&schemas(&o, (1440, 900)));
+        for role in ["list", "button", "textinput", "multilinetextinput", "searchinput", "passwordinput"] {
+            d.marks = vec![crate::desktop::Mark {
+                id: MarkId(1),
+                role: role.into(),
+                label: "control".into(),
+                state: String::new(),
+                area: crate::desktop::Area { x: 0.0, y: 0.0, w: 100.0, h: 20.0 },
+                place: "window".into(),
+            }];
+            let typed = parse("type_into", r#"{"mark":1,"text":"hello"}"#, &offered, &d);
+            if matches!(role, "list" | "button") {
+                assert!(matches!(typed, ToolCall::Invalid { .. }), "{role}: {typed:?}");
+            } else {
+                assert!(matches!(typed, ToolCall::TypeInto { .. }), "{role}: {typed:?}");
+            }
+            assert!(matches!(parse("click_element", r#"{"mark":1}"#, &offered, &d), ToolCall::ClickElement { .. }));
+        }
     }
 
     #[test]

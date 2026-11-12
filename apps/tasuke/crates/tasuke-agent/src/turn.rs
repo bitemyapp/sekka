@@ -179,6 +179,9 @@ impl<'a> Loop<'a> {
         let system = context::system_prompt(o, &memory);
         let mut desktop_asked = false;
         let mut malformed = 0;
+        let mut empty_retried = false;
+        let mut empty_retry_pending = false;
+        let mut context_retried = false;
         let mut tps = None;
         let mut summarized = false;
         // With Desktop control on, the request comes with a first look at
@@ -233,7 +236,12 @@ impl<'a> Loop<'a> {
             let offered = tools::schemas(o, self.screen_size());
             let names = tools::names(&offered);
             let mut messages = Vec::with_capacity(history.len() + 1);
-            messages.push(Message::system(system.clone()));
+            let mut request_system = system.clone();
+            if empty_retry_pending {
+                request_system.push_str("\n\nYour last reply was empty. Return the next tool call or an answer based on the observations already available.");
+                empty_retry_pending = false;
+            }
+            messages.push(Message::system(request_system));
             messages.extend(history.iter().cloned());
             let body = self.client.body(&messages, &offered, o.max_output_tokens, &o.request_params, o.keep_reasoning);
             let reply = {
@@ -276,6 +284,21 @@ impl<'a> Loop<'a> {
                     self.summarize(out, history, &system, usage);
                     continue;
                 }
+                // A single ongoing request cannot be summarized at a user-turn
+                // boundary, and binary/log output can defeat character-based
+                // token estimates. After the normal compaction attempt, trim
+                // even recent long outputs once. Keep every call/result pair
+                // and the person's words; no tool is executed again here.
+                Err(LlmError::ContextFull(_))
+                    if !o.wire().is_cloud() && !context_retried && context::stub_old_outputs(history, 0) > 0 =>
+                {
+                    context_retried = true;
+                    out.send(Event::Notice {
+                        level: Level::Info,
+                        text: "Trimmed command output after the model's context limit; trying once more.".into(),
+                    });
+                    continue;
+                }
                 Err(e) => {
                     out.send(Event::Error { text: e.to_string(), retryable: e.retryable() });
                     return (FinishReason::Failed, tps);
@@ -312,6 +335,23 @@ impl<'a> Loop<'a> {
                 if c.id.as_str().is_empty() {
                     c.id = CallId::new(format!("call_{}", random_hex(4)));
                 }
+            }
+            // Some local templates occasionally end immediately after a tool
+            // result. A bounded retry repairs that protocol failure without
+            // rerunning tools, inventing a diagnosis or overriding a refusal.
+            if calls.is_empty()
+                && content.trim().is_empty()
+                && !o.wire().is_cloud()
+                && !matches!(reply.finish_reason.as_deref(), Some("length" | "refusal" | "content_filter"))
+                && !empty_retried
+            {
+                empty_retried = true;
+                empty_retry_pending = true;
+                out.send(Event::Notice {
+                    level: Level::Info,
+                    text: "The model returned an empty reply; trying once more.".into(),
+                });
+                continue;
             }
             let mut assistant = Message::assistant(content.clone());
             assistant.reasoning = (!reply.reasoning.is_empty()).then(|| reply.reasoning.clone());
@@ -559,6 +599,107 @@ mod tests {
             "type": "function", "function": {"name": name, "arguments": args.to_string()}}]}, "finish_reason": null}]});
         let end = serde_json::json!({"choices": [{"delta": {}, "finish_reason": "tool_calls"}]});
         format!("data: {chunk}\n\ndata: {end}\n\ndata: [DONE]\n\n")
+    }
+
+    #[test]
+    fn an_empty_local_reply_retries_once_without_replaying_a_tool() {
+        let (url, server) = serve(vec![
+            sse_call("run_command", serde_json::json!({"command": "echo observed", "purpose": "inspect"})),
+            sse_text(""),
+            sse_text("Observed the result."),
+        ]);
+        let (o, dir) = options(&url);
+        let session = Session::create(&dir).unwrap();
+        let turn = crate::Agent::start(&session, "inspect", o);
+        let events = drain(&turn, |_| Some(Decision::Allow));
+        assert_eq!(events.iter().filter(|e| matches!(e, Event::ToolCall { .. })).count(), 1);
+        assert!(events.iter().any(|e| matches!(e, Event::TurnFinished { reason: FinishReason::Answered, .. })));
+        let seen = server.join().unwrap();
+        assert_eq!(seen.len(), 3);
+        let last: serde_json::Value = serde_json::from_str(&seen[2]).unwrap();
+        assert!(last["messages"].as_array().unwrap().iter().any(|m| m["role"] == "tool"));
+        assert_eq!(last["messages"].as_array().unwrap().last().unwrap()["role"], "tool");
+        assert!(last["messages"][0]["content"].as_str().unwrap().contains("last reply was empty"));
+        std::fs::remove_dir_all(dir.path()).ok();
+    }
+
+    #[test]
+    fn repeated_empty_replies_stop_instead_of_looping() {
+        let (url, server) = serve(vec![sse_text(""), sse_text("")]);
+        let (o, dir) = options(&url);
+        let session = Session::create(&dir).unwrap();
+        let turn = crate::Agent::start(&session, "hello", o);
+        let events = drain(&turn, |_| Some(Decision::Allow));
+        assert!(events.iter().any(|e| matches!(e, Event::TurnFinished { reason: FinishReason::Failed, .. })));
+        assert_eq!(server.join().unwrap().len(), 2);
+        std::fs::remove_dir_all(dir.path()).ok();
+    }
+
+    #[test]
+    fn a_recent_large_tool_result_can_recover_from_context_rejection_without_replay() {
+        let overflow = "data: {\"error\":{\"message\":\"request exceeds the available context size\"}}\n\n";
+        let (url, server) = serve(vec![
+            sse_call("run_command", serde_json::json!({"command": "printf '%02000d' 0", "purpose": "inspect"})),
+            overflow.into(), // The existing summary attempt cannot cut this single user turn.
+            overflow.into(),
+            sse_text("Observed the result."),
+        ]);
+        let (o, dir) = options(&url);
+        let session = Session::create(&dir).unwrap();
+        let turn = crate::Agent::start(&session, "inspect this once", o);
+        let events = drain(&turn, |_| Some(Decision::Allow));
+        assert_eq!(events.iter().filter(|e| matches!(e, Event::ToolCall { .. })).count(), 1);
+        assert!(events.iter().any(|e| matches!(e, Event::TurnFinished { reason: FinishReason::Answered, .. })));
+        let seen = server.join().unwrap();
+        assert_eq!(seen.len(), 4);
+        let last: serde_json::Value = serde_json::from_str(&seen[3]).unwrap();
+        let messages = last["messages"].as_array().unwrap();
+        assert!(
+            messages
+                .iter()
+                .any(|m| m["role"] == "user" && m["content"].as_str().unwrap().contains("inspect this once"))
+        );
+        assert_eq!(messages.last().unwrap()["role"], "tool");
+        assert!(messages.last().unwrap()["content"].as_str().unwrap().contains("trimmed to save room"));
+        std::fs::remove_dir_all(dir.path()).ok();
+    }
+
+    #[test]
+    fn persistent_context_rejection_stops_after_bounded_recovery() {
+        let overflow = "data: {\"error\":{\"message\":\"request exceeds the available context size\"}}\n\n";
+        let (url, server) = serve(vec![
+            sse_call("run_command", serde_json::json!({"command": "printf '%02000d' 0", "purpose": "inspect"})),
+            overflow.into(),
+            overflow.into(),
+            overflow.into(),
+        ]);
+        let (o, dir) = options(&url);
+        let session = Session::create(&dir).unwrap();
+        let turn = crate::Agent::start(&session, "inspect", o);
+        let events = drain(&turn, |_| Some(Decision::Allow));
+        assert_eq!(events.iter().filter(|e| matches!(e, Event::ToolCall { .. })).count(), 1);
+        assert!(events.iter().any(|e| matches!(e, Event::TurnFinished { reason: FinishReason::Failed, .. })));
+        assert_eq!(server.join().unwrap().len(), 4);
+        std::fs::remove_dir_all(dir.path()).ok();
+    }
+
+    #[test]
+    fn empty_length_limits_and_refusals_are_not_retried() {
+        for reason in ["length", "refusal", "content_filter"] {
+            let reply = sse_text("").replace("\"stop\"", &format!("\"{reason}\""));
+            let (url, server) = serve(vec![reply]);
+            let (o, dir) = options(&url);
+            let session = Session::create(&dir).unwrap();
+            let turn = crate::Agent::start(&session, "hello", o);
+            let events = drain(&turn, |_| Some(Decision::Allow));
+            assert!(
+                !events.iter().any(|e| matches!(e,
+                Event::Notice { text, .. } if text.contains("empty reply"))),
+                "{reason}"
+            );
+            assert_eq!(server.join().unwrap().len(), 1, "{reason}");
+            std::fs::remove_dir_all(dir.path()).ok();
+        }
     }
 
     fn options(url: &str) -> (Options, DataDir) {

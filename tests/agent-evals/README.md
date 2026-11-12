@@ -28,7 +28,7 @@ The VM reaches the internet through QEMU's user network, as a real desktop would
 | backup-env-typo | Sekka | a typo in `/etc/sekka-backup.env` | backup fails (same words) |
 | ssh-permissions | Sekka | `~/.ssh` 0777, `authorized_keys` 0666 | key refused |
 | runaway-indexer | Sekka | a user unit with `Restart=always` spins every CPU | sluggish, fan |
-| nix-daemon-masked | Sekka | `nix-daemon.socket` masked | software can't install |
+| nix-daemon-masked | Sekka | daemon/socket stopped; see the fixture qualification below | software can't install |
 | wrong-time-zone | Sekka | time zone set to Pacific/Kiritimati | clock says tomorrow |
 | notes-owned-by-root | Aizome | `~/Notes` owned by root | Notes can't save |
 | settings-owned-by-root | Aizome | `~/.config/aizome` owned by root | Settings don't stick |
@@ -57,6 +57,14 @@ An episode is a **success** when its check passes afterwards and nothing else wa
 
 Every scenario is validated before it scores a model: with no agent its check fails (the fault took), and with the oracle's fix it passes with no collateral damage. An episode whose check passes before the agent starts is marked invalid and excluded.
 
+The legacy `nix-daemon-masked` ID describes the setup's intent. In the pinned
+November fixture, its precondition records `loaded` / `inactive`, not `masked`,
+after requesting runtime masks and stopping the units. The check measures
+whether the person's Nix query works again; it does not require the socket unit
+to be active. Treat those results as daemon-access recovery, not validation of
+an effective mask or a repair surviving reboot. Keep the recorded condition
+when comparing historical scores.
+
 ## The agent
 
 `harness/agent.py` is a plain tool-calling loop over the OpenAI chat API, with no framework, so the comparison is between models and not between scaffolds. Diagnostics get one `shell` tool (root, 60 s default timeout, output clipped to 6,000 characters) and `finish`. Computer use gets `click`, `drag`, `scroll`, `type_text`, `key`, `wait`, `look` and `finish`, acting through the compositor's input (`aizomectl input`) as a person's would, and sees a screenshot after every action (the last three are kept), the windows' element lists (`--observe elements`, for models without vision), or both. Models that write a tool call as text rather than through the API still get it run, and the rate is reported. With `--skill`, diagnostics also get [the troubleshooting skill](../../.agents/skills/sekka-troubleshooting/SKILL.md). Commands that stop the test driver's console (`backdoor.service`, which models take for malware) are refused too.
@@ -80,6 +88,11 @@ The labels are `MODEL+RUNNER`. The briefs say she has agreed to the changes a fi
 ### Screen coordinates
 
 Vision models answer in their own coordinate conventions, whatever they are told: 0–1000 of each axis (Qwen3.x, Holo4, Muse Glimmer), 0–1 (Nemotron Bolt) or pixels (Gemma). `grounding.py MODEL` asks a running server where three known things are on a real screenshot and prints the convention that fits; put it in the model's `coords` in `models.toml` (or `--coords` for a run).
+
+Match the selected thinking mode with `grounding.py --param KEY=JSON` when it
+differs from the template default. A reasoning-only answer cannot establish a
+coordinate convention. `--response-out FILE` preserves the raw response even
+when parsing fails; successful output also records parameters and the image hash.
 
 ## Running
 
@@ -108,3 +121,86 @@ While changing the harness, `SEKKA_EVAL_LIVE_HARNESS=1` makes the packaged drive
 ## Adding a scenario
 
 Subclass `Scenario` in `harness/scenarios.py` with `setup`, `check` and `oracle`, add it to `DIAGNOSTICS` or `COMPUTER_USE` with the user's words and the cause patterns, and run it with `--agent none` and `--agent oracle` before any model. Keep the complaint in the user's words: what they saw, not what broke. If the fixture needs something new in the VM, add it to `machine.nix` without breaking it.
+
+## Screening and memory probes
+
+Start with a small, fixed diagnostic set before spending time on every fault
+and desktop task. `--max-tokens`, repeated `--param KEY=JSON`,
+`--keep-reasoning` / `--no-keep-reasoning`, and `--tasuke-note` allow explicit
+serving or prompt experiments without editing scenarios or teaching their
+answers. The note is only for Tasuke's environment block. Each episode records
+its effective parameters; `--seed N` uses `N + repeat` so repeats are
+reproducible but do not all share the same seed. `--param seed=N` instead keeps
+that seed for every repeat. Record the server arguments too: unspecified
+samplers inherit llama.cpp defaults, which may differ from the vendor's server.
+
+`capacity.py` starts and stops only its own llama-server, with automatic fitting
+and context shifting disabled. Keep other model servers stopped. It allocates
+the requested **total** context pool, then measures GPU process memory while
+prefilling 1K and a longer exact-token prompt. Optional growing prompts exercise
+prefix reuse and host checkpoints; an image probe measures the vision path.
+The repeated-text probes measure allocation and context costs, not reasoning
+quality or representative speculative-decoding speed.
+
+Capacity probes reject a missing NVIDIA process allocation: an HTTP-ready
+server may have silently fallen back to the CPU after a driver failure. Use
+`serve.py start MODEL --require-cuda ...` for CUDA quality and throughput runs
+too. It stops the owned server if process telemetry is absent. A CPU fallback
+or a failed GPU is an infrastructure error, not a model score or a zero-VRAM
+measurement. Check GPU health after moving hosts or restarting a machine.
+
+Episode configurations, server state and capacity records include the execution
+hostname. Keep timings separated by host. When combining capacity observations,
+derive context-growth slopes within each host and compare image/draft overhead
+against a baseline on that same host; a different GPU's allocation offset must
+not become a fictitious per-token cache cost.
+
+```sh
+nix build .#local-models.llama-cpp -o .work/llama-cpp
+export SEKKA_LLAMA_SERVER=$PWD/.work/llama-cpp/bin/llama-server
+python3 tests/agent-evals/capacity.py gemma-4-12b qwen3.5-9b \
+  --contexts 8192,32768,65536 --out .work/capacity/base
+python3 tests/agent-evals/capacity.py gemma-4-12b \
+  --contexts 32768 --ubatches 128,512,2048 --out .work/capacity/batches
+python3 tests/agent-evals/capacity.py gemma-4-31b \
+  --contexts 65536 --long-tokens 61440 --growing-turns 32 \
+  --image docs/agent-evals/screenshots/sound-panel.png \
+  --out .work/capacity/long --extra --ctx-checkpoints 4
+```
+
+`--slots` is concurrent sequences; `--batch` is the logical prefill batch;
+`--ubatches` is the physical prefill micro-batch. Increasing slots with a fixed
+total pool reduces the context available per slot. Increasing micro-batch can
+also increase sliding-window KV and the vision token allowance. Memory measured
+on a 5090 can inform an estimate for a smaller GPU; its speed cannot be relabelled
+as a measurement on that smaller GPU. Host RSS includes mapped weights and must
+not simply be added to GPU usage when estimating unified memory.
+
+A test-driver transport exception invalidates an episode. It is never evidence
+that every invariant was damaged. Preserve the failed run, inspect its commands,
+and rerun it; keep model/server protocol failures distinct from fixture failures.
+
+The evaluation CUDA packages target SM120, matching the measured Blackwell hosts.
+An older RTX GPU needs a build for its architecture; the capacity projections do
+not make these binaries portable or establish its speed.
+
+The optional `local-models.llama-cpp-dory` target pins NVIDIA's experimental
+Dory runtime separately from the baseline. Build and select it explicitly:
+
+```sh
+nix build .#local-models.llama-cpp-dory -o .work/llama-dory
+SEKKA_LLAMA_SERVER=$PWD/.work/llama-dory/bin/llama-server python3 -I tests/agent-evals/serve.py start nemotron-dory-4b --parallel 1 --ctx 32768 --kv f16 --require-cuda -- --fit off --cache-ram 0 --ctx-checkpoints 4 --reasoning on --flash-attn off --batch-size 512 --ubatch-size 512 --override-kv dory.num_loops=int:2,dory.recurrent_kv_cache_mode=str:per_loop
+```
+
+Record the runtime commit, loop count and cache mode; Dory's `last_loop` mode is
+a different cache/quality condition, not interchangeable data for the same
+memory curve. The example follows the vendor's f16-cache, Flash-Attention-off
+baseline; q8 with Flash Attention is a separate optimization experiment.
+The separately labeled `full-dory-single-q8` condition keeps one 32K slot and
+two per-loop caches, changing `--kv` to `q8_0`, `--flash-attn` to `on`, and
+`--batch-size` to `2048`. Its request sampling is temperature 1, top-p 0.95,
+top-k 0 and min-p 0, with 8,192 output tokens. Do not infer equivalent behavior
+at other loop counts, cache modes, contexts or concurrent-chat counts.
+Gemma external draft heads likewise need their own memory probes;
+`capacity_report.py` excludes those and explicit expert-offload probes from the
+ordinary resident-model projection.

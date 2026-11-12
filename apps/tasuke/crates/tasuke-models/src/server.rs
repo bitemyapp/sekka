@@ -75,6 +75,13 @@ impl Presets {
             ("jinja".to_owned(), "true".to_owned()),
             ("flash-attn".to_owned(), "on".to_owned()),
             ("parallel".to_owned(), "1".to_owned()),
+            ("batch-size".to_owned(), fit::BATCH.to_string()),
+            ("ubatch-size".to_owned(), fit::UBATCH.to_string()),
+            // One active chat already retains its prefix in its slot. Avoid
+            // the separate default 8 GiB host prompt cache, and bound partial
+            // state checkpoints (otherwise up to 32 per slot).
+            ("cache-ram".to_owned(), "0".to_owned()),
+            ("ctx-checkpoints".to_owned(), fit::CONTEXT_CHECKPOINTS.to_string()),
             ("cache-type-k".to_owned(), kv.llama_name().to_owned()),
             ("cache-type-v".to_owned(), kv.llama_name().to_owned()),
             // Our placement is the plan: llama.cpp shouldn't second-guess it.
@@ -135,7 +142,7 @@ pub fn preset_args(entry: &Entry, installed: &Installed, fit: &Fit, hw: &Hardwar
         Fit::Gpu { .. } | Fit::Unified { .. } => set("n-gpu-layers", "999".into()),
         Fit::GpuWithExpertOffload { cpu_expert_layers, .. } => {
             set("n-gpu-layers", "999".into());
-            set("n-cpu-moe", cpu_expert_layers.0.to_string());
+            set("n-cpu-moe", entry.cpu_moe_boundary(cpu_expert_layers.0).to_string());
             set("threads", hw.cpu.llama_threads().to_string());
         }
         Fit::Cpu { .. } => {
@@ -152,10 +159,14 @@ pub fn preset_args(entry: &Entry, installed: &Installed, fit: &Fit, hw: &Hardwar
     for (k, v) in cli_args_to_ini(&entry.args) {
         set(&k, v);
     }
-    if matches!(fit, Fit::GpuWithExpertOffload { .. }) {
+    if let Fit::GpuWithExpertOffload { ubatch, .. } = fit {
         for (k, v) in cli_args_to_ini(&entry.offload_args) {
-            set(&k, v);
+            // Emit a single canonical batch key, matching the actual plan.
+            if k != "ub" && k != "ubatch-size" {
+                set(&k, v);
+            }
         }
+        set("ubatch-size", ubatch.to_string());
     }
     // The fit planned room for the draft; a model downloaded before its draft
     // was catalogued runs without one.
@@ -674,6 +685,34 @@ mod tests {
         assert_eq!(get("spec-draft-model"), installed.draft().and_then(|p| p.to_str()));
         assert_eq!(get("spec-type"), Some("draft-mtp"));
         assert_eq!(get("spec-draft-n-max"), Some("2"));
+        // A small card must launch exactly the micro-batch the fit costed,
+        // even when the catalog's preferred offload batch is larger.
+        let mut small = hw.clone();
+        small.gpus[0].memory = GpuMemory::Dedicated { total: Bytes::gib(8), free: Bytes::gib(8) };
+        let fit = fit::fit(entry, &small, FitOptions::default());
+        let Fit::GpuWithExpertOffload { ubatch, gpu_need, gpu_budget, .. } = fit else {
+            panic!("expected expert offload: {fit:?}");
+        };
+        assert!(gpu_need <= gpu_budget);
+        let args = preset_args(entry, &installed, &fit, &small);
+        assert_eq!(args.iter().filter(|(k, _)| k == "ubatch-size" || k == "ub").count(), 1);
+        assert!(args.contains(&("ubatch-size".into(), ubatch.to_string())));
+        let presets = Presets::build(&catalog, &store, &small, &Config::default());
+        assert!(presets.global.contains(&("cache-ram".into(), "0".into())));
+        assert!(presets.global.contains(&("ctx-checkpoints".into(), "4".into())));
+        // Interleaved MoEs use physical block boundaries at the runtime,
+        // although the planner and GUI count only blocks holding experts.
+        let lightning = catalog.get(&ModelId::new("nemotron-3.5-lightning")).unwrap();
+        fs::create_dir_all(store.model_dir(&lightning.id)).unwrap();
+        for f in &lightning.files {
+            fs::File::create(store.file_path(&lightning.id, f)).unwrap().set_len(f.size.0).unwrap();
+        }
+        let mut interleaved = fit;
+        if let Fit::GpuWithExpertOffload { cpu_expert_layers, .. } = &mut interleaved {
+            *cpu_expert_layers = fit::ExpertLayers(17);
+        }
+        let args = preset_args(lightning, &store.installed(lightning).unwrap(), &interleaved, &small);
+        assert!(args.contains(&("n-cpu-moe".into(), "39".into())), "{args:?}");
         fs::remove_dir_all(&root).unwrap();
     }
 

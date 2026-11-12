@@ -1,0 +1,112 @@
+{
+  "host": "runnymede",
+  "verified_archived_bytes_absent_locally": 77620423296,
+  "restored_files_are_excluded": true,
+  "current_free_bytes": 95965016064,
+  "records": [
+    {
+      "source": "/home/callen/.cache/sekka-models/quant/sekka-26b-IQ3_XXS.gguf",
+      "destination": "wx-workstation:/home/callen/work/sekka-model-archive/2026-11-small-models/sekka-26b-IQ3_XXS.gguf",
+      "sha256": "37a0d76cce6f50a8082072943463c6cf48541498d4a56563a4ecf25b626c7c84",
+      "bytes": 11325695840,
+      "verified": true,
+      "timestamp": 1794430271.8372378,
+      "present_locally_at_report": false
+    },
+    {
+      "source": "/home/callen/.cache/sekka-models/lfm2.5-2.6b/LFM2.5-2.6B-Q4_K_M.gguf",
+      "destination": "wx-workstation:/home/callen/work/sekka-model-archive/2026-11-small-models/lfm2.5-2.6b/LFM2.5-2.6B-Q4_K_M.gguf",
+      "sha256": "02a8b7e17487d326e46d68ce0ba24211e1b80a14c4cd0597fa73c1cd697f52ed",
+      "bytes": 1674455040,
+      "verified": true,
+      "timestamp": 1794431914.5524232,
+      "present_locally_at_report": true
+    },
+    {
+      "source": "/home/callen/.cache/sekka-models/phi-4-mini-instruct/microsoft_Phi-4-mini-instruct-Q4_K_M.gguf",
+      "destination": "wx-workstation:/home/callen/work/sekka-model-archive/2026-11-small-models/phi-4-mini-instruct/microsoft_Phi-4-mini-instruct-Q4_K_M.gguf",
+      "sha256": "01999f17c39cc3074afae5e9c539bc82d45f2dd7faa3917c66cbef76fce8c0c2",
+      "bytes": 2491874688,
+      "verified": true,
+      "timestamp": 1794431950.8490078,
+      "present_locally_at_report": false
+    },
+    {
+      "source": "/home/callen/.cache/sekka-models/granite-4.0-h-tiny/granite-4.0-h-tiny-Q4_K_M.gguf",
+      "destination": "wx-workstation:/home/callen/work/sekka-model-archive/2026-11-small-models/granite-4.0-h-tiny/granite-4.0-h-tiny-Q4_K_M.gguf",
+      "sha256": "5a38b08c441ae1adbafb1d2b8a7167e0d48734d83af68b268cefea1eec553dcd",
+      "bytes": 4230976352,
+      "verified": true,
+      "timestamp": 1794433170.6737897,
+      "present_locally_at_report": false
+    },
+    {
+      "source": "/home/callen/.cache/sekka-models/ministral-3-8b-instruct/Ministral-3-8B-Instruct-2512-Q4_K_M.gguf",
+      "destination": "wx-workstation:/home/callen/work/sekka-model-archive/2026-11-small-models/ministral-3-8b-instruct/Ministral-3-8B-Instruct-2512-Q4_K_M.gguf",
+      "sha256": "5dbc3647eb563b9f8d3c70ec3d906cce84b86bb35c5e0b8a36e7df3937ab7174",
+      "bytes": 5198386720,
+      "verified": true,
+      "timestamp": 1794433292.6914513,
+      "present_locally_at_report": false
+    },
+    {
+      "source": "/home/callen/.cache/sekka-models/ministral-3-8b-instruct/mmproj-F16.gguf",
+      "destination": "wx-workstation:/home/callen/work/sekka-model-archive/2026-11-small-models/ministral-3-8b-instruct/mmproj-F16.gguf",
+      "sha256": "35f84351450a8935b4bb8f683c123f9a4949699baaf9e206db7816cd7b78f74d",
+      "bytes": 857077920,
+      "verified": true,
+      "timestamp": 1794433302.241711,
+      "present_locally_at_report": false
+    },
+    {
+      "source": "/home/callen/.cache/sekka-models/glm-4.7-flash/GLM-4.7-Flash-Q4_K_M.gguf",
+      "destination": "wx-workstation:/home/callen/work/sekka-model-archive/2026-11-small-models/glm-4.7-flash/GLM-4.7-Flash-Q4_K_M.gguf",
+      "sha256": "29837ed2c0fc5f51981adf8ac8083fcf80743c598381f13e9f06cbad0498b174",
+      "bytes": 18312339808,
+      "verified": true,
+      "timestamp": 1794449332.2000132,
+      "method": "remote cache copied to archive; both local source and remote archive SHA-256 checked",
+      "present_locally_at_report": false
+    },
+    {
+      "source": "/home/callen/.cache/sekka-models/hermes-4-14b/NousResearch_Hermes-4-14B-Q4_K_M.gguf",
+      "destination": "wx-workstation:/home/callen/work/sekka-model-archive/2026-11-small-models/hermes-4-14b/NousResearch_Hermes-4-14B-Q4_K_M.gguf",
+      "sha256": "7ad9be1e446e3da0c149fdf55284c90be666d3e13c6e2581587853f4f9538073",
+      "bytes": 9001753536,
+      "verified": true,
+      "timestamp": 1794449343.4857094,
+      "method": "remote cache copied to archive; both local source and remote archive SHA-256 checked",
+      "present_locally_at_report": false
+    },
+    {
+      "source": "/home/callen/.cache/sekka-models/arete-27b/NousResearch_Arete-27B-Q4_K_M.gguf",
+      "destination": "wx-workstation:/home/callen/work/sekka-model-archive/2026-11-small-models/arete-27b/NousResearch_Arete-27B-Q4_K_M.gguf",
+      "sha256": "6f186a1fe0c4f741acb3a35b5df96bc2fc7279651f48500246e56079418f091b",
+      "bytes": 17203416064,
+      "verified": true,
+      "timestamp": 1794449363.1450999,
+      "method": "remote cache copied to archive; both local source and remote archive SHA-256 checked",
+      "present_locally_at_report": false
+    },
+    {
+      "source": "/home/callen/.cache/sekka-models/arete-27b/mmproj-NousResearch_Arete-27B-f16.gguf",
+      "destination": "wx-workstation:/home/callen/work/sekka-model-archive/2026-11-small-models/arete-27b/mmproj-NousResearch_Arete-27B-f16.gguf",
+      "sha256": "0c9844f4193e2d25642dc62c5921aef23fd71855b8283cb2b2543a77934966f8",
+      "bytes": 927607104,
+      "verified": true,
+      "timestamp": 1794449364.675742,
+      "method": "remote cache copied to archive; both local source and remote archive SHA-256 checked",
+      "present_locally_at_report": false
+    },
+    {
+      "source": "/home/callen/.cache/sekka-models/mellum2.1-12b-a2.5b/Mellum2.1-12B-A2.5B-Thinking-Q4_K_M.gguf",
+      "destination": "wx-workstation:/home/callen/work/sekka-model-archive/2026-11-small-models/mellum2.1-12b-a2.5b/Mellum2.1-12B-A2.5B-Thinking-Q4_K_M.gguf",
+      "sha256": "ecc4d5b8107fc219e23c494b2d107552137637b6c6002ee713e0ba8af7fa2755",
+      "bytes": 8071295264,
+      "verified": true,
+      "timestamp": 1794449374.0326989,
+      "method": "remote cache copied to archive; both local source and remote archive SHA-256 checked",
+      "present_locally_at_report": false
+    }
+  ]
+}

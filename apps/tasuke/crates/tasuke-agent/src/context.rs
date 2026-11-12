@@ -294,6 +294,40 @@ pub(crate) fn summary_message(text: &str) -> String {
     format!("{SUMMARY_HEADER}\n{}", text.trim())
 }
 
+/// Local chat templates such as Ministral require alternating roles. A
+/// summary and the retained user request are adjacent user messages in the
+/// session log; combine them on the wire without editing that history or
+/// losing images. Tool-call/result boundaries must stay intact.
+pub(crate) fn coalesce_users(messages: &[Message]) -> Vec<Message> {
+    let mut out: Vec<Message> = Vec::with_capacity(messages.len());
+    for message in messages {
+        if message.role == Role::User
+            && let Some(last) = out.last_mut().filter(|m| m.role == Role::User)
+        {
+            match (&mut last.content, &message.content) {
+                (Content::Text(a), Content::Text(b)) => {
+                    a.push_str("\n\n");
+                    a.push_str(b);
+                }
+                (a, b) => {
+                    let mut parts = match std::mem::take(a) {
+                        Content::Text(text) => vec![Part::Text { text }],
+                        Content::Parts(parts) => parts,
+                    };
+                    match b {
+                        Content::Text(text) => parts.push(Part::Text { text: text.clone() }),
+                        Content::Parts(more) => parts.extend(more.iter().cloned()),
+                    }
+                    *a = Content::Parts(parts);
+                }
+            }
+        } else {
+            out.push(message.clone());
+        }
+    }
+    out
+}
+
 /// A summary built without the model, for when its summary fails: the
 /// person's requests word for word, the steps taken, and the last answer.
 pub(crate) fn fallback_summary(messages: &[Message]) -> String {
@@ -329,6 +363,32 @@ pub(crate) fn fallback_summary(messages: &[Message]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn adjacent_summary_and_request_preserve_images_and_tool_boundaries() {
+        let user = Message::new(
+            Role::User,
+            Content::Parts(vec![
+                Part::Text { text: "Continue with this screen".into() },
+                Part::Image { path: "/tmp/screen.png".into() },
+            ]),
+        );
+        let messages = vec![
+            Message::system("rules"),
+            Message::user(summary_message("earlier")),
+            user,
+            Message::assistant("working"),
+            Message::tool(crate::ids::CallId::new("c1"), "result"),
+            Message::user("next"),
+        ];
+        let merged = coalesce_users(&messages);
+        assert_eq!(merged.len(), 5);
+        assert!(merged[1].content.text().contains("earlier"));
+        assert!(merged[1].content.text().contains("Continue with this screen"));
+        assert_eq!(merged[1].content.images(), 1);
+        assert_eq!(merged[2..], messages[3..]);
+        assert_eq!(messages.len(), 6, "the session history stays unchanged");
+    }
     use crate::ids::CallId;
     use std::path::PathBuf;
 

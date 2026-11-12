@@ -1,5 +1,6 @@
-# Open models for the agent evaluations, and how to serve each on one
-# RTX 5090 (32 GB). Revisions are pinned; sizes are the Hugging Face API's.
+# Open models and native serving profiles for the agent evaluations.
+# Revisions are pinned; sizes are the Hugging Face API's. Record the actual
+# host, context pool and placement rather than assuming a 32 GB RTX 5090.
 # serve.py downloads to ${SEKKA_MODELS:-~/.cache/sekka-models}/<name>/.
 #
 # engine: llama.cpp (llama-server from nix/local-models.nix), vllm or
@@ -11,6 +12,59 @@
 # args: extra server arguments.
 # total_ctx: llama.cpp KV tokens shared by all slots (q8_0), when the
 #   default (slots × context) wouldn't fit beside the weights.
+
+# November 11 screening candidates. These are not product recommendations;
+# quality, tool protocol and memory must be measured before catalog promotion.
+[models."ministral-3-14b-reasoning"]
+repo = "unsloth/Ministral-3-14B-Reasoning-2512-GGUF"
+revision = "2d687ca0523d4d87469835433b53642dfae83152"
+file = "Ministral-3-14B-Reasoning-2512-Q4_K_M.gguf"
+mmproj = "mmproj-F16.gguf"
+size_gb = 9.117
+engine = "llama.cpp"
+vision = true
+# Not grounded yet: run diagnostics only until grounding.py measures this.
+coords = "pixel"
+license = "Apache-2.0"
+lineage = "Mistral"
+params = { temperature = 1.0, top_p = 0.95 }
+
+[models."mellum2.1-12b-a2.5b"]
+repo = "JetBrains/Mellum2.1-12B-A2.5B-Thinking-GGUF"
+revision = "4159d684ffdb09ba89dc2a58feb3e75c54eef036"
+file = "Mellum2.1-12B-A2.5B-Thinking-Q4_K_M.gguf"
+size_gb = 8.071
+engine = "llama.cpp"
+vision = false
+coords = "pixel"
+license = "Apache-2.0"
+lineage = "JetBrains"
+params = { temperature = 1.0, top_p = 0.95 }
+
+[models."glm-4.7-flash"]
+repo = "unsloth/GLM-4.7-Flash-GGUF"
+revision = "0d32489ecb9db6d2a4fc93bd27ef01519f95474d"
+file = "GLM-4.7-Flash-Q4_K_M.gguf"
+size_gb = 18.312
+engine = "llama.cpp"
+vision = false
+coords = "pixel"
+license = "MIT"
+lineage = "Z.ai"
+params = { temperature = 1.0, top_p = 0.95 }
+
+[models."nanbeige4.2-3b"]
+repo = "bartowski/Nanbeige_Nanbeige4.2-3B-GGUF"
+revision = "17562eefe9752007209148d5f7a6e275fc8d8077"
+file = "Nanbeige_Nanbeige4.2-3B-Q4_K_M.gguf"
+size_gb = 2.684
+engine = "llama.cpp"
+vision = false
+coords = "pixel"
+license = "Apache-2.0"
+lineage = "Nanbeige"
+keep_reasoning = true
+params = { temperature = 0.6, top_p = 0.95, top_k = 20, chat_template_kwargs = { preserve_thinking = true } }
 
 [models."qwen3.8-27b"]
 # KV for all slots together: what fits beside the weights in 32 GB.
@@ -181,11 +235,12 @@ args = ["--kv-cache-dtype", "fp8_e4m3", "--mem-fraction-static", "0.88", "--tool
         "--reasoning-parser", "qwen3"]
 params = { temperature = 0.6, top_p = 0.95, top_k = 20 }
 
-# Models for an 8 GiB GPU (docs/agent-evals: the 8 GiB round). Quality is
-# the same at any slot count, so the episodes run with more slots on a
-# bigger GPU; `args_8gib` is the single-user server that fits in 8 GiB of
-# VRAM with 32K of context (q8_0 KV), measured on its own. Mixture-of-
-# experts models keep some experts in system RAM there (-ncmoe).
+# Historical 8 GiB round (docs/agent-evals). Keep `args_8gib` to reproduce
+# those single-slot, 32K, q8 measurements; they did not reserve display
+# memory and are not current 8 GiB deployment recommendations. See the
+# November 11 capacity report and Tasuke's calibrated planner. Concurrent
+# slots can change scheduling and budgeted task outcomes. `-ncmoe` is a
+# physical block boundary, not a count of expert-bearing blocks.
 
 [models."gemma-4-26b-a4b"]
 repo = "google/gemma-4-26B-A4B-it-qat-q4_0-gguf"
@@ -209,7 +264,9 @@ mmproj = "mmproj-F16.gguf"
 size_gb = 6.5
 engine = "llama.cpp"
 vision = true
-coords = "pixel"
+# November 12 greedy probe on wx preferred norm1000; earlier runs used pixels.
+# Calibrate per serving setup instead of inheriting a family-wide convention.
+coords = "norm1000"
 license = "Apache-2.0"
 lineage = "Google"
 params = { temperature = 1.0, top_p = 0.95, top_k = 64 }
@@ -268,3 +325,177 @@ license = "Apache-2.0"
 lineage = "H Company (Qwen3.5 fine-tune)"
 params = { temperature = 0.6, top_p = 0.95, top_k = 20 }
 args_8gib = []
+
+# November 11 screen: coordinate convention unmeasured; diagnostics first.
+[models."nemotron-3-nano-4b"]
+repo = "nvidia/NVIDIA-Nemotron-3-Nano-4B-GGUF"
+revision = "ba223d14e45525f7fae81db77ea8cabeb2fc6c25"
+file = "NVIDIA-Nemotron3-Nano-4B-Q4_K_M.gguf"
+# Vendor limit; the GGUF's 1M training-length field is not a supported ceiling.
+context_limit = 262144
+size_gb = 2.837
+engine = "llama.cpp"
+vision = false
+coords = "pixel"
+license = "NVIDIA Nemotron Open Model License"
+lineage = "NVIDIA"
+params = { temperature = 0.6, top_p = 0.95 }
+
+# November 11 screen: coordinate convention unmeasured; diagnostics first.
+[models."nemotron-nano-12b-v2"]
+repo = "bartowski/nvidia_NVIDIA-Nemotron-Nano-12B-v2-GGUF"
+revision = "3b29fb40f461e365c311e2cc3f27e42972e25457"
+file = "nvidia_NVIDIA-Nemotron-Nano-12B-v2-Q4_K_M.gguf"
+context_limit = 131072
+size_gb = 7.494
+engine = "llama.cpp"
+vision = false
+coords = "pixel"
+license = "NVIDIA Nemotron Open Model License"
+lineage = "NVIDIA"
+params = { temperature = 0.6, top_p = 0.95 }
+
+# November 12 desktop probe: pixel coordinates (4 px mean anchor error).
+[models."arete-27b"]
+repo = "bartowski/NousResearch_Arete-27B-GGUF"
+revision = "9762c8502a79bd2b8634735d75f426b9febe092c"
+file = "NousResearch_Arete-27B-Q4_K_M.gguf"
+mmproj = "mmproj-NousResearch_Arete-27B-f16.gguf"
+size_gb = 18.131
+engine = "llama.cpp"
+vision = true
+coords = "pixel"
+license = "Apache-2.0"
+lineage = "Nous Research (Qwen3.8; Inkling teacher)"
+params = { temperature = 0.6, top_p = 0.95, top_k = 20 }
+
+# November 11 screen: coordinate convention unmeasured; diagnostics first.
+[models."lfm2.5-2.6b"]
+repo = "LiquidAI/LFM2.5-2.6B-GGUF"
+revision = "e7caca5d835a3901a8e0d63e94009429bafafdfc"
+file = "LFM2.5-2.6B-Q4_K_M.gguf"
+size_gb = 1.674
+engine = "llama.cpp"
+vision = false
+coords = "pixel"
+license = "LFM Open 1.0"
+lineage = "Liquid AI"
+params = { temperature = 0.1, top_k = 50, repeat_penalty = 1.1 }
+
+# November 12 desktop probe: pixel coordinates (62 px mean anchor error).
+[models."gemma-4-e4b"]
+repo = "unsloth/gemma-4-E4B-it-GGUF"
+revision = "bfc15c382204943c3a8fff0c750b94ae2364d7a3"
+file = "gemma-4-E4B-it-Q4_K_M.gguf"
+mmproj = "mmproj-F16.gguf"
+size_gb = 5.968
+engine = "llama.cpp"
+vision = true
+coords = "pixel"
+license = "Apache-2.0"
+lineage = "Google"
+params = { temperature = 1.0, top_p = 0.95, top_k = 64 }
+
+# November 12 non-thinking desktop probe: norm1000 (130 px mean anchor error).
+# Recheck grounding when changing the thinking mode.
+[models."qwen3.5-4b"]
+repo = "unsloth/Qwen3.5-4B-GGUF"
+revision = "e87f176479d0855a907a41277aca2f8ee7a09523"
+file = "Qwen3.5-4B-Q4_K_M.gguf"
+mmproj = "mmproj-F16.gguf"
+size_gb = 3.413
+engine = "llama.cpp"
+vision = true
+coords = "norm1000"
+license = "Apache-2.0"
+lineage = "Alibaba"
+params = { temperature = 0.6, top_p = 0.95, top_k = 20 }
+
+# November 11 screen: coordinate convention unmeasured; diagnostics first.
+[models."ministral-3-8b-instruct"]
+repo = "unsloth/Ministral-3-8B-Instruct-2512-GGUF"
+revision = "3731507ec3e867db16d620f73e14d689125758f4"
+file = "Ministral-3-8B-Instruct-2512-Q4_K_M.gguf"
+mmproj = "mmproj-F16.gguf"
+size_gb = 6.055
+engine = "llama.cpp"
+vision = true
+coords = "pixel"
+license = "Apache-2.0"
+lineage = "Mistral"
+params = { temperature = 0.0 }
+
+# Additional small tool-use families found during the November screen.
+[models.hermes-4-14b]
+repo = "bartowski/NousResearch_Hermes-4-14B-GGUF"
+revision = "0693c8f45031215d6734406947e6b43d1b3ee0de"
+file = "NousResearch_Hermes-4-14B-Q4_K_M.gguf"
+engine = "llama.cpp"
+vision = false
+size_gb = 9.002
+license = "Apache-2.0"
+lineage = "Nous Research from Qwen3-14B"
+params = { temperature = 0.6, top_p = 0.95, top_k = 20 }
+
+[models."granite-4.0-h-tiny"]
+repo = "ibm-granite/granite-4.0-h-tiny-GGUF"
+revision = "08d5a8a9741dd5c1a95d2d39e25253226aa1464e"
+file = "granite-4.0-h-tiny-Q4_K_M.gguf"
+context_limit = 131072
+engine = "llama.cpp"
+vision = false
+size_gb = 4.231
+license = "Apache-2.0"
+lineage = "IBM Granite"
+# Vendor examples use greedy generation.
+params = { temperature = 0.0 }
+
+[models.phi-4-mini-instruct]
+repo = "bartowski/microsoft_Phi-4-mini-instruct-GGUF"
+revision = "7ff82c2aaa4dde30121698a973765f39be5288c0"
+file = "microsoft_Phi-4-mini-instruct-Q4_K_M.gguf"
+engine = "llama.cpp"
+vision = false
+size_gb = 2.492
+license = "MIT"
+lineage = "Microsoft Phi"
+params = { temperature = 0.0 }
+
+[models."nemotron-3.5-bolt-e4b"]
+repo = "unsloth/NVIDIA-Nemotron-3.5-Bolt-E4B-GGUF"
+revision = "b738967d6da3441a7d1c71fcec15e49e32e16ecd"
+file = "NVIDIA-Nemotron-3.5-Bolt-E4B-UD-Q4_K_XL.gguf"
+size_gb = 5.06
+# NVIDIA's post-train card specifies 64K; this GGUF retains the base's 128K metadata.
+context_limit = 65536
+engine = "llama.cpp"
+# NVIDIA presents this post-train as a text model; do not assume its base's vision quality.
+vision = false
+license = "OpenMDW-1.1"
+params = { temperature = 1.0, top_p = 0.95, top_k = 0, min_p = 0.0 }
+
+[models."ornith-1.5-9b"]
+repo = "ornith-ai/Ornith-1.5-9B-GGUF"
+revision = "abdd624b12ebf020b767fff532ff44fe552b28c3"
+file = "Ornith-1.5-9B-Q4_K_M.gguf"
+mmproj = "mmproj-Ornith-1.5-9B-BF16.gguf"
+size_gb = 6.70
+engine = "llama.cpp"
+vision = true
+# November 12 desktop probe confirmed pixels (16 px mean anchor error).
+coords = "pixel"
+license = "MIT"
+# Vendor's precise coding settings; no implicit min-p filtering.
+params = { temperature = 0.6, top_p = 0.95, top_k = 20, min_p = 0.0, presence_penalty = 0.0, repeat_penalty = 1.0 }
+
+[models."nemotron-dory-4b"]
+repo = "nvidia/NVIDIA-Nemotron-Labs-Dory1.0-4B-GGUF"
+revision = "df53755cb8741843af8e019e088819fbef17e29b"
+file = "NVIDIA-Nemotron-Labs-Dory1.0-4B-Q5_K_M.gguf"
+size_gb = 3.67
+engine = "llama.cpp"
+vision = false
+license = "OpenMDW-1.1"
+# Requires NVIDIA's Dory-enabled runtime; the root flake's stock runtime lacks this architecture.
+# Loop count/cache mode must be recorded with each experiment's server arguments.
+params = { temperature = 1.0, top_p = 0.95, top_k = 0, min_p = 0.0 }
