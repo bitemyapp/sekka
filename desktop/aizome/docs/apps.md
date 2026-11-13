@@ -256,10 +256,17 @@ As built, beyond the above:
   BlueZ's adapters off, and those back on after.
 - **Bluetooth**: a pairing sheet closes when BlueZ cancels it, when our
   pairing ends (a code only shown included), and a device that asked to
-  pair (Authorize) leaves no spinner once answered. Privacy switched waits
-  for Restart Bluetooth, which is offered only while it would change
-  something. `aizome-checks.bluetooth-privacy` runs the helper through
-  polkit and pkexec on BlueZ's virtual controllers.
+  pair (Authorize) leaves no spinner once answered. Off (here or from the
+  menu bar) also blocks the adapter's own radio switch through
+  `/dev/rfkill`, so it stays off after a restart when BlueZ would
+  otherwise switch it on again (across reboots, persistence relies on
+  `systemd-rfkill`'s state files, which are keyed per device where the
+  hardware has a stable bus path and fall back to type-level state for
+  virtual controllers, and are written after a short delay); airplane mode
+  ending leaves it off too. Privacy switched waits for Restart Bluetooth,
+  which is offered only while it would change something.
+  `aizome-checks.bluetooth-privacy` runs the helper through polkit and
+  pkexec on BlueZ's virtual controllers.
 - **Displays** previews mirroring live under "Keep these display
   settings?" as it does the other risky changes, and follows `[[outputs]]`
   changed elsewhere while it's open (panes hear when `settings.toml`
