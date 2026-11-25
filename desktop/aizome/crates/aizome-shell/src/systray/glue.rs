@@ -144,26 +144,10 @@ impl Shell {
                 if let Some(u) = &self.sys.upower {
                     let s = u.snapshot();
                     if let Some(d) = &s.display {
-                        use aizome_sys::power::BatteryState as B;
+                        let (state, time) = super::tips::battery_state(d);
                         p.percent = d.percentage as f32;
-                        p.state = match d.state {
-                            B::Charging => "Charging",
-                            B::Discharging => "On battery",
-                            B::FullyCharged => "Charged",
-                            B::PendingCharge => "Not charging",
-                            B::Empty => "Empty",
-                            _ => "",
-                        }
-                        .into();
-                        let left = match d.state {
-                            B::Charging => d.time_to_full.map(|t| (t, "until full")),
-                            B::Discharging => d.time_to_empty.map(|t| (t, "left")),
-                            _ => None,
-                        };
-                        p.time = left.map(|(t, what)| {
-                            let m = t.as_secs() / 60;
-                            format!("{}:{:02} {what}", m / 60, m % 60)
-                        });
+                        p.state = state.into();
+                        p.time = time;
                     }
                 }
                 if let Some(pp) = &self.sys.profiles {

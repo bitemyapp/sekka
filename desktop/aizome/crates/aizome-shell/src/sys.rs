@@ -17,6 +17,7 @@ use aizome_sys::statusnotifier::StatusNotifier;
 
 use crate::menubar::{NetGlyph, Tray};
 use crate::systray::panels::{Media, MediaVerb};
+use crate::systray::tips;
 
 /// The services, when the shell runs for real (none in tests).
 #[derive(Default)]
@@ -112,6 +113,7 @@ impl Sys {
         {
             let s = n.snapshot();
             t.network = Some(net_glyph(&s));
+            t.tips.network = tips::network(&s);
         }
         if cfg.shows("sound")
             && let Some(a) = &self.audio
@@ -120,6 +122,7 @@ impl Sys {
             let s = a.snapshot();
             if let Some(out) = s.default_output() {
                 t.sound = Some((out.volume, out.muted));
+                t.tips.output = out.description.clone();
             }
         }
         if cfg.shows("bluetooth")
@@ -129,6 +132,7 @@ impl Sys {
             let s = b.snapshot();
             if s.default_adapter().is_some() {
                 t.bluetooth = Some((s.powered(), s.connected()));
+                t.tips.bluetooth = tips::bluetooth(&s);
             }
         }
         if cfg.shows("display")
@@ -150,6 +154,7 @@ impl Sys {
                 let charging = matches!(d.state, BatteryState::Charging | BatteryState::FullyCharged)
                     || (!s.on_battery && s.plugged_in());
                 t.battery = Some((d.percentage as f32, charging));
+                t.tips.battery = tips::battery(d);
             }
         }
         t
