@@ -631,6 +631,22 @@ in
       wantedBy = [ "paths.target" ];
       pathConfig.PathChanged = "/var/lib/aizome/tv-account.toml";
     };
+    # Battery charge limits set in Settings › Battery & Power: many laptops'
+    # embedded controllers reset thresholds across reboots, so reapply any
+    # saved limit once the battery's sysfs control is present. A no-op when
+    # no limit has been saved.
+    systemd.services.aizome-charge-limit = {
+      description = "Restore battery charge limits set in Aizome Settings";
+      wantedBy = [ "multi-user.target" ];
+      unitConfig.ConditionPathExists = "/var/lib/aizome/charge-limit.toml";
+      serviceConfig = {
+        Type = "oneshot";
+        ExecStart = "${cfg.package}/libexec/aizome-charge-limit restore";
+      };
+    };
+    services.udev.extraRules = ''
+      ACTION=="add", SUBSYSTEM=="power_supply", TEST=="charge_control_end_threshold", TAG+="systemd", ENV{SYSTEMD_WANTS}+="aizome-charge-limit.service"
+    '';
     # A television: Chanoma with every session, and again after a crash.
     # Leaving it with the PIN ends it for the session.
     systemd.user.services.aizome-chanoma = lib.mkIf (cfg.chanoma.enable && cfg.chanoma.autostart) {
@@ -999,6 +1015,7 @@ in
             "org.freedesktop.hostname1.set-machine-info",
             "org.freedesktop.locale1.set-locale",
             "org.freedesktop.locale1.set-keyboard",
+            "org.aizome.Settei.charge-limit",
           ];
           if (subject.local && subject.active && subject.isInGroup("wheel") &&
               (settings.indexOf(action.id) >= 0 ||

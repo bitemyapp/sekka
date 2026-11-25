@@ -367,6 +367,10 @@ rustPlatform.buildRustPackage (
       mv $out/bin/aizome-tv-account $out/libexec/
       substitute apps/settei/data/org.aizome.TvAccount.policy.in $out/share/polkit-1/actions/org.aizome.TvAccount.policy \
         --subst-var-by helper $out/libexec/aizome-tv-account
+      # Battery charge limit helper (Settings › Battery & Power), likewise.
+      mv $out/bin/aizome-charge-limit $out/libexec/
+      substitute apps/settei/data/org.aizome.ChargeLimit.policy.in $out/share/polkit-1/actions/org.aizome.ChargeLimit.policy \
+        --subst-var-by helper $out/libexec/aizome-charge-limit
       install -Dm644 apps/hotaru/data/org.aizome.Hotaru.svg $out/share/icons/hicolor/scalable/apps/org.aizome.Hotaru.svg
       install -Dm644 ${ghosttyLicense} $out/share/licenses/hotaru/Ghostty-MIT.txt
       install -m644 crates/hotaru-link-regex/vendor/oniguruma/LICENSE $out/share/licenses/hotaru/Oniguruma-BSD-2-Clause.txt
