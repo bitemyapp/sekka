@@ -150,6 +150,10 @@ pub enum Msg {
     CueTick,
     /// The desktop's media controls (a media key) ask something of the film.
     Mpris(aizome_mpris::Action),
+    /// The sound server changed (the grown-ups' Sound section).
+    Sound,
+    /// What the sound server said to a change asked of it.
+    SoundDone(&'static str, Result<(), String>),
     Bluetooth(u64),
     /// Which pairing list was on screen when the pointer went down.
     PairingClick {
@@ -516,6 +520,9 @@ pub struct Chanoma {
     pub art_agent: Option<ureq::Agent>,
     pub sender: Option<MsgSender<Msg>>,
     pub pairing: Option<grownups::Pairing>,
+    /// The sound server, for the grown-ups' Sound section: connected while
+    /// the settings show.
+    pub audio: Option<aizome_sys::audio::Audio>,
     pairing_session: u64,
     /// Passive couch-TV Bluetooth watcher (keeps adapter on, kicks stuck ACL).
     pub bt_watch: Option<grownups::CouchBt>,
@@ -646,6 +653,7 @@ impl Chanoma {
             art_agent: None,
             sender: None,
             pairing: None,
+            audio: None,
             pairing_session: 0,
             bt_watch: None,
             picker: None,
@@ -2515,6 +2523,8 @@ impl Chanoma {
             Msg::Film(e) => self.film_event(e, cx),
             Msg::CueTick => self.schedule_cues(cx),
             Msg::Mpris(a) => self.on_mpris(a, cx),
+            Msg::Sound => {}
+            Msg::SoundDone(what, result) => self.sound_done(what, result, cx),
             Msg::Bluetooth(session) => self.bluetooth_changed(session),
             Msg::BluetoothDone { session, device, name, op, result } => {
                 self.bluetooth_done(session, device, name, op, result, cx);
