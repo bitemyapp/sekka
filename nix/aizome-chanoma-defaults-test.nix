@@ -109,6 +109,10 @@ assert (bluetooth on).JustWorksRepairing == "always" && (bluetooth on).FastConne
 # So does a controller that pairs without bonding (8BitDo's Switch-only
 # pads): decided on purpose too, and fails here if taken out.
 assert !(bondedOnly on);
+# And it reconnects once switched off: its key kept by Linux's bluetooth
+# module, rebuilt alone with chanoma-bluetooth-keys.patch.
+assert lib.any (p: lib.hasPrefix "linux-bluetooth-controller-keys" p.name) on.boot.extraModulePackages;
+assert off.boot.extraModulePackages == [ ];
 assert (bluetooth on).Experimental;
 assert (bluetoothBr on).PageScanType == 1;
 assert
@@ -124,6 +128,7 @@ assert lib.hasInfix "KERNEL==\"*player*\"" on.services.udev.extraRules;
 assert xpadneo on true;
 # With Chanoma still installed, keep each Bluetooth and driver opt-out.
 assert !noBluetooth.hardware.bluetooth.enable && xpadneo noBluetooth false && bondedOnly noBluetooth;
+assert noBluetooth.boot.extraModulePackages == [ ];
 assert !(noBluetooth.environment.etc ? "bluetooth/main.conf");
 assert !(builtins.elem "uhid" noBluetooth.boot.kernelModules);
 assert !(lib.hasInfix "options btusb enable_autosuspend=0" noBluetooth.boot.extraModprobeConfig);

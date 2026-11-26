@@ -470,6 +470,21 @@ in
           (`--password-store=basic`).
         '';
       };
+      keepControllerKeys = lib.mkOption {
+        type = lib.types.bool;
+        default = true;
+        description = ''
+          Keep a Bluetooth game controller's pairing key even when it
+          asks not to bond, so it reconnects when switched on again.
+          8BitDo's controllers in Switch mode ask that, as a Switch
+          ignores it; Linux honours it and forgets the key when the
+          controller switches off, which then never reconnects. A
+          one-line change to Linux's `bluetooth` module, rebuilt alone
+          from the kernel's own source and configuration (the kernel and
+          every other module stay the cached build). Only joysticks and
+          gamepads, by their class of device.
+        '';
+      };
       shareTvDrives = lib.mkOption {
         type = lib.types.bool;
         default = true;
@@ -661,7 +676,13 @@ in
     boot.kernelModules = lib.mkIf bluetoothControllers (
       [ "uhid" ] ++ lib.optional defaultXpadneo "hid_xpadneo"
     );
-    boot.extraModulePackages = lib.mkIf defaultXpadneo [ config.boot.kernelPackages.xpadneo ];
+    # Include xpadneo and Linux's patched bluetooth module so controllers
+    # that ask not to bond keep their pairing keys (chanoma.keepControllerKeys).
+    boot.extraModulePackages =
+      lib.optional defaultXpadneo config.boot.kernelPackages.xpadneo
+      ++ lib.optional (bluetoothControllers && cfg.chanoma.keepControllerKeys) (
+        pkgs.callPackage ./chanoma-bluetooth.nix { kernel = config.boot.kernelPackages.kernel; }
+      );
     # Keep USB Bluetooth adapters from autosuspending mid-handshake.
     boot.extraModprobeConfig = lib.mkIf bluetoothControllers ''
       options btusb enable_autosuspend=0
