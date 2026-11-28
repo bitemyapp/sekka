@@ -196,6 +196,23 @@ fn multiple_open_navigates_one_folder_and_can_choose_several_folders() {
 }
 
 #[test]
+fn directory_picker_double_click_enters_folder_and_open_chooses_it() {
+    let dir = fixture("panel-directory-double-click");
+    let (mut h, w) = harness(dir.clone());
+    h.send(Msg::OpenDirectories);
+
+    let at = h.find(w, "projects").unwrap().center();
+    h.press(w, at, PointerButton::Left, 2);
+    h.release(w, at, PointerButton::Left);
+
+    assert!(h.program().opened.is_empty(), "entering a folder must keep the panel open");
+    assert!(h.texts(w).iter().any(|t| t == "aizome"), "the child folder listing should be shown");
+    assert!(!h.texts(w).iter().any(|t| t == "plan.md"), "folder mode should continue hiding files");
+    assert!(h.click_text(w, "Open"));
+    assert_eq!(h.program().opened, [Some(vec![dir.join("projects")])]);
+}
+
+#[test]
 fn single_open_still_selects_one_and_multiple_cancel_returns_nothing() {
     let dir = fixture("panel-selection-modes");
     let (mut h, w) = harness(dir.clone());

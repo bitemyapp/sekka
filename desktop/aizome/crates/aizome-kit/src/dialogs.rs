@@ -281,6 +281,7 @@ pub(crate) enum PanelMsg {
     Up,
     Select(Vec<usize>),
     Activate(usize),
+    DoubleClick(usize),
     Name(String),
     Hidden(bool),
     Confirm,
@@ -418,6 +419,16 @@ impl PanelState {
     }
 }
 
+fn activate(p: &mut PanelState, i: usize) -> Option<Vec<PathBuf>> {
+    // Return activates the list cursor, which can be a row just toggled off.
+    // Multiple-open must use the selection, even empty. A pointer activation
+    // sends Select before Activate when needed.
+    if !p.dialog.multiple || p.save {
+        p.selected = vec![i];
+    }
+    p.chosen()
+}
+
 pub(crate) fn show_panel(
     core: &mut Core,
     window: WindowKey,
@@ -485,13 +496,14 @@ pub(crate) fn panel_message(core: &mut Core, panel: u64, msg: PanelMsg, platform
             }
         }
         PanelMsg::Activate(i) => {
-            // Return activates the list cursor, which can be a row just
-            // toggled off. Multiple-open must use the selection, even empty.
-            // A pointer activation sends Select before Activate when needed.
-            if !p.dialog.multiple || p.save {
-                p.selected = vec![i];
+            result = activate(p, i).map(Some);
+        }
+        PanelMsg::DoubleClick(i) => {
+            if p.entries[i].dir {
+                p.go(p.dir.join(&p.entries[i].name));
+            } else {
+                result = activate(p, i).map(Some);
             }
-            result = p.chosen().map(Some);
         }
         PanelMsg::Name(n) => p.name = n,
         PanelMsg::Hidden(h) => {
@@ -580,6 +592,7 @@ pub(crate) fn panel_element(core: &Core, id: u64) -> Option<RawElement> {
         list.selected(p.selected.iter().copied())
             .on_select(move |s| m(PanelMsg::Select(s)))
             .on_activate(move |i| KitMsg::Panel { panel: id, msg: PanelMsg::Activate(i) })
+            .on_double_click(move |i| KitMsg::Panel { panel: id, msg: PanelMsg::DoubleClick(i) })
             .type_select(move |i| names[i].name.clone())
             .id("panel-files")
             .into()
