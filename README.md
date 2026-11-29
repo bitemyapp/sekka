@@ -85,8 +85,11 @@ through emulator cores, kept just where they were left: cartridge
 consoles, and the PlayStation, Saturn, Dreamcast and PlayStation 2 from
 their discs, each told apart by what's on it. Drives plugged
 in are opened by themselves, as it starts and as they come, and it says
-once if one can't be. Add a folder, or one it suggests on a drive (a
-`roms`, a `Movies`), and it finds the games, films and shows inside
+once if one can't be. Before unplugging a drive, a grown-up can open
+*Settings › Folders › Connected drives* and choose *Unmount* for its
+volume. Chanoma remembers its folders for the next connection.
+Add a folder, or one it suggests on a drive (a `roms`, a `Movies`),
+and it finds the games, films and shows inside
 however deep, zipped sets
 included; it shows each game once, in your region's release, says when it
 came out and how many can play, and offers the games two can play when a

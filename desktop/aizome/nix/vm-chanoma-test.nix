@@ -231,7 +231,7 @@ pkgs.testers.runNixOSTest {
           "-device virtio-gpu-pci,xres=1280,yres=800"
           "-device qemu-xhci,id=xhci"
           "-drive if=none,id=stick,format=raw,readonly=on,file=${sticks}/stick.img"
-          "-device usb-storage,bus=xhci.0,drive=stick,removable=on"
+          "-device usb-storage,bus=xhci.0,id=games-stick,drive=stick,removable=on"
           "-drive if=none,id=broken,format=raw,readonly=on,file=${sticks}/broken.img"
           "-device usb-storage,bus=xhci.0,drive=broken,removable=on"
         ];
@@ -255,5 +255,5 @@ pkgs.testers.runNixOSTest {
       environment.etc."chanoma-games".source = game;
       environment.etc."chanoma-pad".source = pad;
     };
-  testScript = builtins.readFile ./vm-chanoma-test.py;
+  testScript = "stick_image = '${sticks}/stick.img'\n" + builtins.readFile ./vm-chanoma-test.py;
 }

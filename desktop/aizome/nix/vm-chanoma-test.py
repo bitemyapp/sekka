@@ -519,3 +519,75 @@ with subtest("a saved games folder follows the USB filesystem when its old mount
     until("the approved game launches from the remounted stick", lambda: count("chanoma: Playing") > plays)
     recent = json.loads(machine.succeed("cat /home/alice/.local/state/aizome/chanoma/recent.json"))
     assert recent["items"][0]["key"] == key, recent["items"]
+
+
+with subtest("grown-ups can safely unmount a games drive and use it again after replugging"):
+    # Stop playing and unlock Settings with the controller.
+    homes = count("chanoma: Home")
+    pad("tap guide")
+    for button in ("down", "down", "south"):
+        pad(f"tap {button}")
+    until("back at Home", lambda: count("chanoma: Home") > homes)
+    panels = count("chanoma: GrownUps")
+    for _ in range(4):
+        pad("tap down")
+    pad("tap south")
+    for button in ("down", "right", "rb", "x"):
+        pad(f"tap {button}")
+    pad("tap south")
+    until("the grown-ups' settings", lambda: count("chanoma: GrownUps") > panels)
+
+    # Folders, the saved folder, then its Unmount row below Look again.
+    for _ in range(4):
+        pad("tap down")
+    for button in ("right", "south", "down", "down", "south"):
+        pad(f"tap {button}")
+    # Keep mounted is the default confirmation.
+    pad("tap south")
+    machine.succeed(f"mountpoint -q {mounted}")
+    failures = count("couldn't unmount")
+    machine.succeed(f"systemd-run --unit hold-games-drive --working-directory={mounted} sleep infinity")
+    machine.wait_until_succeeds(
+        f"test \"$(readlink /proc/$(systemctl show -p MainPID --value hold-games-drive)/cwd)\" = {mounted}"
+    )
+
+    def confirm_unmount():
+        pad("tap south")
+        pad("tap down")
+        pad("tap south")
+
+    confirm_unmount()
+    until("the busy drive's unmount failed", lambda: count("couldn't unmount") > failures)
+    assert any("couldn't unmount STICK" in line and "busy" in line.lower() for line in journal().splitlines())
+    machine.succeed(f"mountpoint -q {mounted}")
+    user(f"test -r {shlex.quote(mounted + '/gb/Stick Test (World).gb')}")
+    machine.succeed("systemctl stop hold-games-drive.service")
+    empty = "of 0 games found in the databases"
+    scans = count(empty)
+    confirm_unmount()
+    machine.wait_until_fails(f"mountpoint -q {mounted}")
+    until("the unmounted drive's games leave the library", lambda: count(empty) > scans)
+    machine.succeed("udevadm settle")
+    machine.succeed("test -b /dev/disk/by-uuid/5717-C000")
+    assert json.loads(machine.succeed(f"cat {config}"))["folder_volumes"][folder] == binding
+
+    # Re-enter the folder detail and explicitly rescan with the device
+    # still plugged in. It must stay unmounted.
+    scans = count(empty)
+    for button in ("east", "south", "down", "south"):
+        pad(f"tap {button}")
+    until("the rescan finishes while the drive is unmounted", lambda: count(empty) > scans)
+    machine.fail("findmnt -rn --source /dev/disk/by-uuid/5717-C000")
+
+    # Removing and reattaching the emulated USB device starts a new
+    # connection; the same read-only FAT image has the same identity.
+    scans = count(found)
+    machine.send_monitor_command("device_del games-stick")
+    machine.wait_until_fails("test -e /dev/disk/by-uuid/5717-C000")
+    machine.succeed("udevadm settle")
+    machine.send_monitor_command(f"drive_add 0 if=none,id=returning,format=raw,readonly=on,file={stick_image}")
+    machine.send_monitor_command("device_add usb-storage,bus=xhci.0,drive=returning,removable=on")
+    machine.wait_until_succeeds("findmnt -rn --source /dev/disk/by-uuid/5717-C000")
+    until("all three games return automatically", lambda: count(found) > scans)
+    restored = json.loads(machine.succeed(f"cat {config}"))
+    assert restored["folders"] == [folder] and restored["folder_volumes"][folder] == binding
