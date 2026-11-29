@@ -43,7 +43,7 @@ const USUAL: &[&str] = &["Games", "ROMs", "roms", "Videos", "Movies", "Downloads
 /// whole computer. An empty folder there is a drive's place while it's
 /// out, and is left out.
 pub fn places(home: &Path, mounts: &[PathBuf]) -> Vec<Place> {
-    let detached = aizome_index::volume::detached_mounts().unwrap_or_default();
+    let detached = aizome_index::volume::detached_mounts(mounts).unwrap_or_default();
     let mut out = vec![Place { name: "Home".into(), path: home.to_path_buf(), kind: PlaceKind::Home }];
     for name in USUAL {
         let path = home.join(name);

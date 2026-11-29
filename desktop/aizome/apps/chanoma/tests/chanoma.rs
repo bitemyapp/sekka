@@ -1296,6 +1296,25 @@ fn every_system_tab_stays_in_sight_and_all_games_comes_first() {
 }
 
 #[test]
+fn look_again_recovers_a_game_missing_from_an_unchanged_directory_listing() {
+    let (dirs, cores) = household("look-again", |_| {});
+    let folder = cores.parent().unwrap().join("Games/snes");
+    let dir = std::fs::File::open(&folder).unwrap();
+    let stamp = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    dir.set_modified(stamp).unwrap();
+    let mut h = harness(config(dirs, cores, ManualClock::at(2026, 10, 31, 17, 0)));
+    assert_eq!(h.program().library.games.len(), 1);
+
+    std::fs::write(folder.join("Recovered.sfc"), b"game").unwrap();
+    dir.set_modified(stamp).unwrap();
+    into_settings(&mut h);
+    to_section(&mut h, aizome_chanoma::app::grownups::FOLDERS);
+    to_row(&mut h, "Look again");
+    input(&mut h, Input::Ok);
+    until(&mut h, |app| app.library.games.iter().any(|game| game.key == "snes/snes/Recovered.sfc"));
+}
+
+#[test]
 fn checking_a_folder_shows_quietly_on_home_how_far_it_got_then_what_it_found() {
     let (dirs, cores) = household("reading", |_| {});
     let games = cores.parent().unwrap().join("Games");
@@ -2631,6 +2650,48 @@ fn films_cannot_be_opened_from_stale_episode_lists_after_locking() {
     h.program_mut().settings.films_allowed.insert(key);
     input(&mut h, Input::Ok);
     until(&mut h, |a| a.screen == Screen::Film && a.film.as_ref().is_some_and(|f| f.info.is_some()));
+    h.program_mut().shutdown();
+}
+
+#[test]
+fn drive_changes_keep_episode_pages_search_and_playback_on_the_same_show() {
+    let videos = temp("shelf-reconnect-videos");
+    for name in ["A", "B", "C"] {
+        for episode in ["S01E01", "S01E02"] {
+            std::fs::copy(fixture("clip.mp4"), videos.join(format!("{name}/{name} {episode}.mp4")).tap_parent())
+                .unwrap();
+        }
+    }
+    let (dirs, cores) = household("shelf-reconnect", |s| s.video_folders = vec![videos]);
+    let mut h = harness(config(dirs, cores, ManualClock::at(2026, 10, 31, 17, 0)));
+    let all = h.program().library.clone();
+    assert_eq!(all.shelves.iter().map(|s| s.title.as_str()).collect::<Vec<_>>(), ["A", "B", "C"]);
+    h.program_mut().settings.films_allowed.insert(all.shelves[1].key.clone());
+    let generation = h.program().scan_generation;
+    let mut without_a = all.clone();
+    Arc::make_mut(&mut without_a).shelves.remove(0);
+    let mut only_c = without_a.clone();
+    Arc::make_mut(&mut only_c).shelves.remove(0);
+
+    h.program_mut().screen = Screen::Episodes(1);
+    h.send(Msg::Scanned(generation, without_a.clone(), true));
+    assert_eq!(h.program().screen, Screen::Episodes(0), "B moved; C is off limits");
+    input(&mut h, Input::Alt);
+    h.send(Msg::Scanned(generation, all.clone(), true));
+    input(&mut h, Input::Back);
+    assert_eq!(h.program().screen, Screen::Episodes(1), "search returns to B");
+    h.send(Msg::Scanned(generation, only_c.clone(), true));
+    assert_eq!(h.program().screen, Screen::Episodes(usize::MAX), "B is gone");
+    assert!(h.program().episodes_view(usize::MAX).tiles.is_empty());
+
+    h.send(Msg::Scanned(generation, all.clone(), true));
+    h.program_mut().screen = Screen::Episodes(1);
+    input(&mut h, Input::Ok);
+    assert_eq!(h.program().film.as_ref().unwrap().shelf, Some(1));
+    h.send(Msg::Scanned(generation, without_a, true));
+    assert_eq!(h.program().film.as_ref().unwrap().shelf, Some(0), "Next still follows the playing episode");
+    h.send(Msg::Scanned(generation, only_c, true));
+    assert_eq!(h.program().film.as_ref().unwrap().shelf, None);
     h.program_mut().shutdown();
 }
 

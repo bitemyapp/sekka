@@ -2341,7 +2341,7 @@ impl Chanoma {
                 if fresh && self.look_shown {
                     self.say_look(&lib, cx);
                 }
-                self.library = lib;
+                self.replace_library(lib);
                 if fresh {
                     self.looking = None;
                     self.look_shown = false;
@@ -2534,15 +2534,21 @@ impl Chanoma {
             s.scan_due = true;
         }
         let folders = self.settings.folders.clone();
-        let mut bindings = self.settings.folder_volumes.clone();
+        let previous_bindings = self.settings.folder_volumes.clone();
         let mounts = self.config.mounts.clone();
         let disks = self.drives.disks.as_ref().map(|d| d.snapshot()).unwrap_or_default();
         let cores = self.config.core_dirs.clone();
         let metadata = self.config.metadata.clone();
         let dirs = self.config.dirs.clone();
         let tx = cx.stream();
-        cx.spawn(move || {
+        // A large USB scan can take minutes. Keep it off the kit's small
+        // shared pool so the folder picker and PIN prompt stay responsive.
+        let worker = std::thread::Builder::new().name("chanoma-scan".into()).spawn(move || {
+            let mut bindings = previous_bindings.clone();
             let paths = crate::volumes::resolve(&folders, &mut bindings, &mounts, &disks);
+            // A path-only setting may come with a partial index from a
+            // previous version. Verify the entries on the identified drive.
+            let mode = if bindings != previous_bindings { ScanMode::Full } else { mode };
             let folders: Vec<_> = folders.into_iter().zip(paths).collect();
             tx.send(Msg::FoldersResolved(generation, bindings, folders.clone()));
             let mut index = dirs.open_index();
@@ -2562,8 +2568,42 @@ impl Chanoma {
             let tell = |l: &crate::library::Look| {
                 tx.send(Msg::Looking(generation, l.clone()));
             };
-            Msg::Scanned(generation, scan(mode, &tell), true)
+            tx.send(Msg::Scanned(generation, scan(mode, &tell), true));
         });
+        if let Err(err) = worker {
+            log::error!("chanoma: couldn't start the folder scan: {err}");
+            self.toast("Couldn't start checking your folders", cx);
+        }
+    }
+
+    /// Episode pages and the active film use shelf indices. A drive coming
+    /// or going can change what those indices refer to between two frames.
+    fn replace_library(&mut self, library: Arc<Library>) {
+        let grownup = self.is_grownup();
+        let remap = |screen: &mut Screen| {
+            let Screen::Episodes(index) = screen else { return false };
+            if *index == usize::MAX {
+                return false; // The whole films and shows grid.
+            }
+            let next = self.library.shelves.get(*index).and_then(|old| {
+                library.shelves.iter().position(|s| s.key == old.key && (grownup || self.settings.film_allowed(&s.key)))
+            });
+            *index = next.unwrap_or(usize::MAX);
+            next.is_none()
+        };
+        if remap(&mut self.screen) {
+            self.focus = Focus::default();
+            self.episode_focus = 0;
+        }
+        if let Some(search) = &mut self.search
+            && remap(&mut search.from)
+        {
+            self.episode_focus = 0;
+        }
+        if let Some(film) = &mut self.film {
+            film.shelf = library.shelves.iter().position(|s| s.videos.iter().any(|v| v.path == film.path));
+        }
+        self.library = library;
     }
 
     /// A known volume may be absent while its old directory still exists.
