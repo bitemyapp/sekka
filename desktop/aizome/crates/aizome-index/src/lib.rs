@@ -126,6 +126,8 @@ impl Kind {
 /// How to refresh.
 #[derive(Default)]
 pub struct Refresh<'a> {
+    /// List every folder, even when its modified time matches the index.
+    pub force_list: bool,
     /// Read each file's size and modified time (one `stat` a file, even in
     /// a folder that didn't change, where a file may have).
     pub stat: bool,
@@ -361,9 +363,9 @@ impl Index {
             let (listed, checked): (Option<i64>, Option<i64>) =
                 tx.query_row("SELECT listed, checked FROM node WHERE id = ?1", [id], |r| Ok((r.get(0)?, r.get(1)?)))?;
             let unchanged = listed == Some(mtime) && checked.is_some_and(|c| c - mtime > racy);
-            if unchanged {
+            if unchanged && !how.force_list {
                 walk_known(&tx, &path, id, how.stat, &mut stack, &mut report)?;
-            } else if list(&tx, vid, &path, id, how.stat, &mut stack, &mut report)? {
+            } else if list(&tx, vid, std::fs::read_dir(&path), id, how.stat, &mut stack, &mut report)? {
                 tx.execute("UPDATE node SET listed = ?1, checked = ?2 WHERE id = ?3", params![mtime, now_ns(), id])?;
             }
             if since.elapsed() >= BATCH {
@@ -584,45 +586,58 @@ fn walk_known(
 fn list(
     tx: &Transaction,
     vid: i64,
-    path: &Path,
+    entries: std::io::Result<impl Iterator<Item = std::io::Result<std::fs::DirEntry>>>,
     id: i64,
     stat: bool,
     stack: &mut Vec<(PathBuf, i64)>,
     report: &mut Report,
 ) -> Result<bool> {
+    // A directory can open and then disappear halfway through readdir, or
+    // before a filesystem without d_type tells us an entry's kind. Only a
+    // complete listing can establish which of the old children disappeared.
+    let entries = entries.and_then(|rd| {
+        rd.map(|entry| {
+            let e = entry?;
+            let kind = Kind::of(e.file_type()?);
+            Ok((e, kind))
+        })
+        .collect::<std::io::Result<Vec<_>>>()
+    });
+    let entries = match entries {
+        Ok(entries) => entries,
+        Err(error) => {
+            log::warn!("files index: reading {}: {error}", report.at.display());
+            tx.execute("UPDATE node SET listed = NULL, checked = NULL WHERE id = ?1", [id])?;
+            return Ok(false);
+        }
+    };
     let mut known: HashMap<Vec<u8>, Known> = {
         let mut q = tx.prepare_cached("SELECT id, name, kind, size, mtime FROM node WHERE parent = ?1")?;
         q.query_map([id], |r| Ok((r.get::<_, Vec<u8>>(1)?, (r.get(0)?, r.get(2)?, r.get(3)?, r.get(4)?))))?
             .collect::<std::result::Result<_, _>>()?
     };
-    let entries: Vec<std::fs::DirEntry> = match std::fs::read_dir(path) {
-        Ok(rd) => rd.flatten().collect(),
-        Err(_) => return Ok(false),
-    };
     report.listed += 1;
     // A cache's folder (with CACHEDIR.TAG) is kept empty.
-    let cache = entries.iter().any(|e| e.file_name() == "CACHEDIR.TAG");
+    let cache = entries.iter().any(|(e, _)| e.file_name() == "CACHEDIR.TAG");
     let mut insert = tx.prepare_cached(
         "INSERT INTO node (volume, parent, name, kind, ext, size, mtime) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
     )?;
-    for e in entries {
+    for (e, kind) in entries {
         let name = e.file_name();
-        let Ok(t) = e.file_type() else { continue };
-        let kind = Kind::of(t);
         if cache || (kind == Kind::Folder && skipped(&name)) {
             continue;
         }
         if kind == Kind::File {
             report.files += 1;
         }
-        let child = path.join(&name);
+        let child = e.path();
         let (size, mtime) = match (stat, kind) {
             (true, Kind::File) => e.metadata().map_or((None, None), |m| (Some(m.len() as i64), Some(mtime_ns(&m)))),
             _ => (None, None),
         };
         match known.remove(name.as_bytes()) {
             Some((cid, k, s, m)) if k == kind as i64 => {
-                if stat && kind == Kind::File && (s != size || m != mtime) {
+                if size.is_some() && (s != size || m != mtime) {
                     tx.execute("UPDATE node SET size = ?1, mtime = ?2 WHERE id = ?3", params![size, mtime, cid])?;
                     if s.is_some() {
                         report.changed += 1;

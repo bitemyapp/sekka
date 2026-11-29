@@ -36,6 +36,7 @@ pub mod services;
 pub mod signals;
 pub mod store;
 pub mod ui;
+pub mod volumes;
 pub mod watch;
 pub use aizome_sofa::webos;
 pub mod zip;

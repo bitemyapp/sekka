@@ -130,7 +130,7 @@ impl Chanoma {
         let Some(p) = &self.picker else { return };
         let places = p.places.clone();
         let (home, mounts) = (self.config.home.clone(), self.config.mounts.clone());
-        let added = self.settings.folders.clone();
+        let added = self.physical_folders();
         cx.spawn(move || {
             let skip = |d: &Path| added.iter().any(|f| d.starts_with(f));
             Msg::Suggested(folders::suggest(&places, &home, &mounts, &skip))
@@ -383,8 +383,10 @@ impl Chanoma {
     }
 
     /// Whether `dir` is one of the folders, or inside one: that folder.
-    fn looked_through(&self, dir: &Path) -> Option<&PathBuf> {
-        self.settings.folders.iter().find(|f| dir.starts_with(f))
+    pub(super) fn looked_through(&self, dir: &Path) -> Option<&PathBuf> {
+        self.settings.folders.iter().find(|f| {
+            self.folder_at(f).is_some_and(|p| dir.starts_with(p) || p.canonicalize().is_ok_and(|c| dir.starts_with(c)))
+        })
     }
 
     /// What the picker draws.
@@ -439,7 +441,7 @@ impl Chanoma {
             (None, None) => None,
         };
         let choice = match self.looked_through(&p.dir) {
-            Some(f) if *f == p.dir => picker::Choice::Already,
+            Some(f) if self.folder_at(f) == Some(&p.dir) => picker::Choice::Already,
             Some(f) => picker::Choice::Inside(self.said(f).0),
             None => picker::Choice::Add,
         };

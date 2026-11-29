@@ -51,6 +51,9 @@ pub struct Drives {
     pub elsewhere: HashSet<String>,
     /// UDisks's drives looked at once (those to open are being opened).
     pub looked: bool,
+    /// Mounted blocks, their UUIDs and locations. Changes in free space or
+    /// UDisks job progress need no new scan.
+    mounted: Vec<(String, String, String)>,
     path: std::path::PathBuf,
 }
 
@@ -124,16 +127,32 @@ impl Chanoma {
     pub fn drives_changed(&mut self, cx: &mut Cx<Msg>) {
         let Some(disks) = &self.drives.disks else { return };
         let mut outcomes = self.drives.automount.update(disks);
-        outcomes.extend(elsewhere(&disks.snapshot(), &mut self.drives.elsewhere));
+        let state = disks.snapshot();
+        outcomes.extend(elsewhere(&state, &mut self.drives.elsewhere));
         self.drives.looked |= disks.available();
-        self.opened(outcomes, cx);
+        let roots = &self.config.mounts;
+        let mut mounted = Vec::new();
+        for b in &state.blocks {
+            if let Some(fs) = &b.filesystem {
+                for at in &fs.mount_points {
+                    if roots.iter().any(|r| Path::new(at).starts_with(r)) {
+                        mounted.push((b.path.clone(), b.id_uuid.clone(), at.clone()));
+                    }
+                }
+            }
+        }
+        mounted.sort();
+        let changed = self.drives.mounted != mounted;
+        self.drives.mounted = mounted;
+        let media_folders = self.settings.folders.iter().any(|f| roots.iter().any(|r| f.starts_with(r)));
+        self.opened(outcomes, changed && media_folders, cx);
         self.splash_check();
     }
 
     /// Drives that finished opening: their folders come back, and those
     /// that couldn't be opened are said (each once).
-    pub fn opened(&mut self, outcomes: Vec<Outcome>, cx: &mut Cx<Msg>) {
-        let mut any = false;
+    pub fn opened(&mut self, outcomes: Vec<Outcome>, mounts_changed: bool, cx: &mut Cx<Msg>) {
+        let mut any = mounts_changed;
         let mut said = Vec::new();
         let mut changed = false;
         for o in outcomes {
