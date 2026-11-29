@@ -54,7 +54,10 @@ pub struct Page {
 
 /// A film or episode playing.
 pub struct Film {
+    /// Where playback history and language preferences keep it.
     pub path: PathBuf,
+    /// The file the player opened.
+    pub source: PathBuf,
     pub title: String,
     pub player: Player,
     /// The episodes it's among (none: a film), and which it is.
@@ -170,7 +173,7 @@ impl Chanoma {
         if self.config.free_bios {
             return (self.config.dirs.free_system(), Vec::new());
         }
-        let near = crate::retro::bios::near(&g.path, &self.settings.folders);
+        let near = crate::retro::bios::near(&g.path, &self.physical_folders());
         (self.config.dirs.system(), crate::retro::bios::wanted(&near))
     }
 
@@ -683,13 +686,14 @@ impl Chanoma {
         if !self.may_start(cx) {
             return;
         }
-        let title = shelf
+        let (title, source) = shelf
             .and_then(|i| {
                 let s = &self.library.shelves[i];
                 let v = s.videos.iter().find(|v| v.path == path)?;
-                Some(if s.videos.len() > 1 { format!("{} · {}", s.title, v.title) } else { s.title.clone() })
+                let title = if s.videos.len() > 1 { format!("{} · {}", s.title, v.title) } else { s.title.clone() };
+                Some((title, v.source.clone()))
             })
-            .unwrap_or_else(|| crate::library::title_of(path));
+            .unwrap_or_else(|| (crate::library::title_of(path), path.to_owned()));
         let player = match self.film.take() {
             Some(f) => {
                 let pos = f.player.position();
@@ -723,7 +727,7 @@ impl Chanoma {
             }
         };
         let start = self.recent.resume_at(path).unwrap_or(0.0);
-        player.open(path.to_string_lossy().into_owned(), start, true);
+        player.open(source.to_string_lossy().into_owned(), start, true);
         let duration = self.recent.positions.get(path).map_or(0.0, |p| p.1);
         self.recent.touch(Item::Video { path: path.to_owned(), position: start, duration });
         self.recent.save(&self.config.dirs);
@@ -737,6 +741,7 @@ impl Chanoma {
         self.film_items += 1;
         self.film = Some(Film {
             path: path.to_owned(),
+            source,
             title,
             player,
             shelf,
@@ -997,7 +1002,7 @@ impl Chanoma {
         m.publish(aizome_mpris::State {
             item: f.item,
             title: f.title.clone(),
-            url: Some(aizome_mpris::url_of(&f.path)),
+            url: Some(aizome_mpris::url_of(&f.source)),
             art: poster.as_deref().map(aizome_mpris::url_of),
             status: if f.playing { "Playing" } else { "Paused" },
             position: f.player.position(),

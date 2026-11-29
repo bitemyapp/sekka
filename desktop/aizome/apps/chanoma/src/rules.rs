@@ -229,6 +229,9 @@ pub struct Settings {
     /// The folders Chanoma looks through, for games, films and shows
     /// alike, each to any depth.
     pub folders: Vec<PathBuf>,
+    /// Where to find removable folders whose mount points can change.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub folder_volumes: crate::volumes::Bindings,
     /// Games and videos folders, as they were kept apart before: read, and
     /// moved into `folders` ([`Settings::merge_folders`]).
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -274,6 +277,7 @@ impl Default for Settings {
             services: vec!["pbs-kids".into(), "youtube-kids".into()],
             custom_services: Vec::new(),
             folders: Vec::new(),
+            folder_volumes: Default::default(),
             game_folders: Vec::new(),
             video_folders: Vec::new(),
             games_allowed: BTreeSet::new(),

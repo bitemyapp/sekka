@@ -47,7 +47,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
 pub use volume::Volume;
 
@@ -126,6 +126,8 @@ impl Kind {
 /// How to refresh.
 #[derive(Default)]
 pub struct Refresh<'a> {
+    /// List every folder, even when its modified time matches the index.
+    pub force_list: bool,
     /// Read each file's size and modified time (one `stat` a file, even in
     /// a folder that didn't change, where a file may have).
     pub stat: bool,
@@ -212,18 +214,42 @@ impl Index {
     pub fn open_at(path: &Path) -> Result<Index> {
         let dir = path.parent().map_or_else(|| PathBuf::from("."), Path::to_path_buf);
         std::fs::create_dir_all(&dir)?;
-        let db = Connection::open(path)?;
+        let mut db = Connection::open(path)?;
         // Others may be writing: wait for them rather than fail.
         db.busy_timeout(Duration::from_secs(30))?;
-        db.pragma_update(None, "journal_mode", "WAL")?;
+        let journal: String = db.pragma_query_value(None, "journal_mode", |r| r.get(0))?;
+        if journal != "wal" {
+            // Changing journal mode needs an exclusive lock and cannot run
+            // inside a transaction. Serialize simultaneous first openers.
+            let init = std::fs::File::create(path.with_added_extension("init.lock"))?;
+            init.lock()?;
+            db.pragma_update(None, "journal_mode", "WAL")?;
+        }
         db.pragma_update(None, "synchronous", "NORMAL")?;
         db.pragma_update(None, "foreign_keys", "ON")?;
+        // Writers reserve their SQLite transaction before reading rows they
+        // may change. A deferred read snapshot cannot be upgraded if
+        // another writer committed in the meantime (SQLITE_BUSY_SNAPSHOT).
+        // Cached reads use no write transaction.
+        db.set_transaction_behavior(TransactionBehavior::Immediate);
         let version: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
         if version != SCHEMA {
-            // A cache: one of another shape is made again.
-            db.execute_batch("DROP TABLE IF EXISTS fact; DROP TABLE IF EXISTS node; DROP TABLE IF EXISTS volume;")?;
+            let tx = db.transaction()?;
+            Self::init_schema(&tx)?;
+            tx.commit()?;
         }
-        db.execute_batch(
+        Ok(Index { db, dir })
+    }
+
+    fn init_schema(tx: &Transaction) -> Result<()> {
+        // Another opener may already have initialized the cache while
+        // this one waited for the write transaction.
+        let version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        if version == SCHEMA {
+            return Ok(());
+        }
+        tx.execute_batch("DROP TABLE IF EXISTS fact; DROP TABLE IF EXISTS node; DROP TABLE IF EXISTS volume;")?;
+        tx.execute_batch(
             "CREATE TABLE IF NOT EXISTS volume (
                 id INTEGER PRIMARY KEY,
                 key TEXT NOT NULL UNIQUE,
@@ -255,8 +281,8 @@ impl Index {
                 PRIMARY KEY (node, key)
             );",
         )?;
-        db.pragma_update(None, "user_version", SCHEMA)?;
-        Ok(Index { db, dir })
+        tx.pragma_update(None, "user_version", SCHEMA)?;
+        Ok(())
     }
 
     /// The row of `vol`, made if it's new, its mount kept current.
@@ -333,9 +359,14 @@ impl Index {
     pub fn refresh(&mut self, root: &Path, how: &Refresh) -> Result<Report> {
         let began = Instant::now();
         let root = root.canonicalize()?;
+        // Volume and folder rows can be created by another refresh or by
+        // set_fact. In particular SQLite permits multiple NULL parents in
+        // a UNIQUE index; make the lookup and creation one write transaction.
+        let tx = self.db.unchecked_transaction()?;
         let Some((vol, vid, top)) = self.locate(&root, true)? else {
             return Err(Error::Io(std::io::Error::other(format!("{} can't be indexed", root.display()))));
         };
+        tx.commit()?;
         // One refresher a drive at a time: another waits, then has little
         // left to do.
         let lock = std::fs::File::create(self.dir.join(format!("refresh-{vid}.lock")))?;
@@ -361,9 +392,9 @@ impl Index {
             let (listed, checked): (Option<i64>, Option<i64>) =
                 tx.query_row("SELECT listed, checked FROM node WHERE id = ?1", [id], |r| Ok((r.get(0)?, r.get(1)?)))?;
             let unchanged = listed == Some(mtime) && checked.is_some_and(|c| c - mtime > racy);
-            if unchanged {
+            if unchanged && !how.force_list {
                 walk_known(&tx, &path, id, how.stat, &mut stack, &mut report)?;
-            } else if list(&tx, vid, &path, id, how.stat, &mut stack, &mut report)? {
+            } else if list(&tx, vid, std::fs::read_dir(&path), id, how.stat, &mut stack, &mut report)? {
                 tx.execute("UPDATE node SET listed = ?1, checked = ?2 WHERE id = ?3", params![mtime, now_ns(), id])?;
             }
             if since.elapsed() >= BATCH {
@@ -503,12 +534,14 @@ impl Index {
     /// while it stays as it is now. The file is indexed if it wasn't.
     pub fn set_fact(&self, path: &Path, key: &str, value: &[u8]) -> Result<()> {
         let md = std::fs::metadata(path)?;
+        let tx = self.db.unchecked_transaction()?;
         let Some(id) = self.file_id(path, true)? else { return Ok(()) };
-        self.db.execute(
+        tx.execute(
             "INSERT INTO fact (node, key, size, mtime, value) VALUES (?1, ?2, ?3, ?4, ?5)
              ON CONFLICT(node, key) DO UPDATE SET size = excluded.size, mtime = excluded.mtime, value = excluded.value",
             params![id, key, md.len() as i64, mtime_ns(&md), value],
         )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -584,45 +617,58 @@ fn walk_known(
 fn list(
     tx: &Transaction,
     vid: i64,
-    path: &Path,
+    entries: std::io::Result<impl Iterator<Item = std::io::Result<std::fs::DirEntry>>>,
     id: i64,
     stat: bool,
     stack: &mut Vec<(PathBuf, i64)>,
     report: &mut Report,
 ) -> Result<bool> {
+    // A directory can open and then disappear halfway through readdir, or
+    // before a filesystem without d_type tells us an entry's kind. Only a
+    // complete listing can establish which of the old children disappeared.
+    let entries = entries.and_then(|rd| {
+        rd.map(|entry| {
+            let e = entry?;
+            let kind = Kind::of(e.file_type()?);
+            Ok((e, kind))
+        })
+        .collect::<std::io::Result<Vec<_>>>()
+    });
+    let entries = match entries {
+        Ok(entries) => entries,
+        Err(error) => {
+            log::warn!("files index: reading {}: {error}", report.at.display());
+            tx.execute("UPDATE node SET listed = NULL, checked = NULL WHERE id = ?1", [id])?;
+            return Ok(false);
+        }
+    };
     let mut known: HashMap<Vec<u8>, Known> = {
         let mut q = tx.prepare_cached("SELECT id, name, kind, size, mtime FROM node WHERE parent = ?1")?;
         q.query_map([id], |r| Ok((r.get::<_, Vec<u8>>(1)?, (r.get(0)?, r.get(2)?, r.get(3)?, r.get(4)?))))?
             .collect::<std::result::Result<_, _>>()?
     };
-    let entries: Vec<std::fs::DirEntry> = match std::fs::read_dir(path) {
-        Ok(rd) => rd.flatten().collect(),
-        Err(_) => return Ok(false),
-    };
     report.listed += 1;
     // A cache's folder (with CACHEDIR.TAG) is kept empty.
-    let cache = entries.iter().any(|e| e.file_name() == "CACHEDIR.TAG");
+    let cache = entries.iter().any(|(e, _)| e.file_name() == "CACHEDIR.TAG");
     let mut insert = tx.prepare_cached(
         "INSERT INTO node (volume, parent, name, kind, ext, size, mtime) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
     )?;
-    for e in entries {
+    for (e, kind) in entries {
         let name = e.file_name();
-        let Ok(t) = e.file_type() else { continue };
-        let kind = Kind::of(t);
         if cache || (kind == Kind::Folder && skipped(&name)) {
             continue;
         }
         if kind == Kind::File {
             report.files += 1;
         }
-        let child = path.join(&name);
+        let child = e.path();
         let (size, mtime) = match (stat, kind) {
             (true, Kind::File) => e.metadata().map_or((None, None), |m| (Some(m.len() as i64), Some(mtime_ns(&m)))),
             _ => (None, None),
         };
         match known.remove(name.as_bytes()) {
             Some((cid, k, s, m)) if k == kind as i64 => {
-                if stat && kind == Kind::File && (s != size || m != mtime) {
+                if size.is_some() && (s != size || m != mtime) {
                     tx.execute("UPDATE node SET size = ?1, mtime = ?2 WHERE id = ?3", params![size, mtime, cid])?;
                     if s.is_some() {
                         report.changed += 1;

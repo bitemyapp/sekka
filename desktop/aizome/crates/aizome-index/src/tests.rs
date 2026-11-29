@@ -125,6 +125,64 @@ fn a_second_look_lists_only_what_changed() {
 }
 
 #[test]
+fn an_incomplete_listing_preserves_cached_children_and_retries_even_with_the_same_mtime() {
+    let t = Tree::new("incomplete");
+    let mut index = Index::open_at(&t.db).unwrap();
+    index.refresh(&t.root, &Refresh::default()).unwrap();
+    let snes = t.root.join("snes");
+    let known = t.names(&index);
+    let old_time = std::fs::metadata(&snes).unwrap().modified().unwrap();
+    let kirby = snes.join("Kirby (USA).sfc");
+    index.set_fact(&kirby, "crc32", b"kirby").unwrap();
+    std::fs::remove_file(snes.join("Mario (USA).sfc")).unwrap();
+    std::fs::write(snes.join("New.sfc"), b"new").unwrap();
+    std::fs::File::open(&snes).unwrap().set_modified(old_time).unwrap();
+
+    // Drop the drive during readdir, after one entry has arrived. Inject
+    // the I/O error at the listing boundary, without a physical drive.
+    let entries = std::fs::read_dir(&snes)
+        .unwrap()
+        .take(1)
+        .chain(std::iter::once(Err(std::io::Error::from_raw_os_error(libc::EIO))));
+    let (_, vid, id) = index.locate(&snes, false).unwrap().unwrap();
+    let tx = index.db.transaction().unwrap();
+    let mut report = Report { at: snes, ..Default::default() };
+    assert!(!list(&tx, vid, Ok(entries), id, false, &mut Vec::new(), &mut report).unwrap());
+    tx.commit().unwrap();
+    assert_eq!(report.listed, 0);
+    assert!(!report.any());
+    assert_eq!(t.names(&index), known);
+
+    // A normal refresh after reconnect repairs the affected folder alone.
+    drop(index);
+    let mut index = Index::open_at(&t.db).unwrap();
+    let retry = index.refresh(&t.root, &Refresh::default()).unwrap();
+    assert_eq!((retry.listed, retry.added, retry.removed), (1, 1, 1));
+    let names = t.names(&index);
+    assert!(names.iter().any(|n| n == "snes/New.sfc"));
+    assert!(!names.iter().any(|n| n.contains("Mario")));
+    assert_eq!(index.fact(&kirby, "crc32").unwrap().as_deref(), Some(&b"kirby"[..]));
+}
+
+#[test]
+fn a_forced_listing_repairs_a_folder_with_a_stale_listing_and_unchanged_mtime() {
+    let t = Tree::new("force");
+    let mut index = Index::open_at(&t.db).unwrap();
+    index.refresh(&t.root, &Refresh::default()).unwrap();
+    let snes = t.root.join("snes");
+    let old_time = std::fs::metadata(&snes).unwrap().modified().unwrap();
+    std::fs::write(snes.join("New.sfc"), b"new").unwrap();
+    std::fs::File::open(&snes).unwrap().set_modified(old_time).unwrap();
+    assert_eq!(index.refresh(&t.root, &Refresh::default()).unwrap().listed, 0);
+    assert!(!t.names(&index).iter().any(|n| n == "snes/New.sfc"));
+
+    let forced = index.refresh(&t.root, &Refresh { force_list: true, ..Default::default() }).unwrap();
+    assert_eq!((forced.listed, forced.added), (5, 1));
+    assert!(t.names(&index).iter().any(|n| n == "snes/New.sfc"));
+    assert_eq!(index.refresh(&t.root, &Refresh::default()).unwrap().listed, 0);
+}
+
+#[test]
 fn sizes_are_read_when_asked_and_a_file_changed_in_place_is_seen() {
     let t = Tree::new("stat");
     let mut index = Index::open_at(&t.db).unwrap();
@@ -205,6 +263,32 @@ fn apps_share_the_index() {
     let part = a.refresh(&t.root.join("snes"), &Refresh::default()).unwrap();
     assert_eq!((part.folders, part.listed), (1, 0), "{part:?}");
     assert_eq!(a.entries(&t.root.join("snes")).unwrap().len(), 2);
+}
+
+#[test]
+fn concurrent_first_open_and_refresh_share_one_root_and_keep_each_writers_fact() {
+    let tree = Tree::new("concurrent");
+    let rom = tree.root.join("snes/Kirby (USA).sfc");
+    let writers = 8;
+    let start = std::sync::Barrier::new(writers);
+    std::thread::scope(|scope| {
+        for i in 0..writers {
+            let (tree, rom, start) = (&tree, &rom, &start);
+            scope.spawn(move || {
+                start.wait();
+                let mut index = Index::open_at(&tree.db).unwrap();
+                index.set_fact(rom, &format!("writer-{i}"), b"seen").unwrap();
+                index.refresh(&tree.root, &Refresh::default()).unwrap();
+            });
+        }
+    });
+    let index = Index::open_at(&tree.db).unwrap();
+    let roots: i64 = index.db.query_row("SELECT count(*) FROM node WHERE parent IS NULL", [], |r| r.get(0)).unwrap();
+    assert_eq!(roots, 1);
+    assert_eq!(tree.names(&index).len(), 9);
+    for i in 0..writers {
+        assert_eq!(index.fact(&rom, &format!("writer-{i}")).unwrap().as_deref(), Some(b"seen".as_slice()));
+    }
 }
 
 #[test]

@@ -469,3 +469,125 @@ with subtest("a crash starts Chanoma again, saying so, with no core dump"):
     until("Home from the page", lambda: count("chanoma: Home") > homes)
     dumps = machine.succeed("journalctl --no-pager -o cat | grep -c 'dumped core' || true").strip()
     assert dumps == "0", f"{dumps} core dumps"
+
+
+with subtest("a saved games folder follows the USB filesystem when its old mount point is occupied"):
+    old = "/run/media/alice/STICK"
+    folder = old + "/gb"
+    key = "gb/Stick Test (World).gb"
+    config = "/home/alice/.config/aizome/chanoma.json"
+    device = machine.succeed("readlink -e /dev/disk/by-uuid/5717-C000").strip()
+    assert machine.succeed(f"findmnt -rn -o TARGET --source {device}").strip() == old
+
+    # Start with the path-only settings written by previous versions.
+    # Only the stick's test game may be played from the kids' Home.
+    user("systemctl --user stop aizome-chanoma")
+    selected = {
+        "pin": settings["pin"],
+        "pin_length": 4,
+        "setup_done": True,
+        "services": [],
+        "folders": [folder],
+        "games_allowed": [key],
+    }
+    user(f"printf '%s\\n' {shlex.quote(json.dumps(selected))} > {config}")
+    user("systemctl --user start aizome-chanoma")
+    binding = until(
+        "the saved folder has a filesystem identity",
+        lambda: json.loads(machine.succeed(f"cat {config}")).get("folder_volumes", {}).get(folder),
+    )
+    assert binding["uuid"].upper() == "5717-C000", binding
+    found = "of 3 games found in the databases"
+    until("all three games on the stick are indexed", lambda: logged(found))
+    user("systemctl --user stop aizome-chanoma")
+
+    # UDisks chooses a new mount point when the old name is taken. Leave
+    # a readable but smaller collection there, as on the affected HTPC.
+    user(f"udisksctl unmount -b {device} --no-user-interaction")
+    machine.succeed(f"mkdir -p {folder} && touch {folder}/Decoy.gb")
+    user(f"test -f {folder}/Decoy.gb")
+    homes, scans, pads = count("after starting"), count(found), count("is player 1")
+    user("systemctl --user start aizome-chanoma")
+    machine.wait_until_succeeds(f"findmnt -rn --source {device}")
+    mounted = machine.succeed(f"findmnt -rn -o TARGET --source {device}").strip()
+    assert mounted != old, mounted
+    user(f"test -f {shlex.quote(mounted + '/gb/Stick Test (World).gb')}")
+    until("Chanoma reads the three real games at the new mount", lambda: count(found) > scans)
+    until("the controller is ready at Home", lambda: count("after starting") > homes and count("is player 1") > pads)
+    plays = count("chanoma: Playing")
+    pad("tap south")
+    until("the approved game launches from the remounted stick", lambda: count("chanoma: Playing") > plays)
+    recent = json.loads(machine.succeed("cat /home/alice/.local/state/aizome/chanoma/recent.json"))
+    assert recent["items"][0]["key"] == key, recent["items"]
+
+
+with subtest("grown-ups can safely unmount a games drive and use it again after replugging"):
+    # Stop playing and unlock Settings with the controller.
+    homes = count("chanoma: Home")
+    pad("tap guide")
+    for button in ("down", "down", "south"):
+        pad(f"tap {button}")
+    until("back at Home", lambda: count("chanoma: Home") > homes)
+    panels = count("chanoma: GrownUps")
+    for _ in range(4):
+        pad("tap down")
+    pad("tap south")
+    for button in ("down", "right", "rb", "x"):
+        pad(f"tap {button}")
+    pad("tap south")
+    until("the grown-ups' settings", lambda: count("chanoma: GrownUps") > panels)
+
+    # Folders, the saved folder, then its Unmount row below Look again.
+    for _ in range(4):
+        pad("tap down")
+    for button in ("right", "south", "down", "down", "south"):
+        pad(f"tap {button}")
+    # Keep mounted is the default confirmation.
+    pad("tap south")
+    machine.succeed(f"mountpoint -q {mounted}")
+    failures = count("couldn't unmount")
+    machine.succeed(f"systemd-run --unit hold-games-drive --working-directory={mounted} sleep infinity")
+    machine.wait_until_succeeds(
+        f"test \"$(readlink /proc/$(systemctl show -p MainPID --value hold-games-drive)/cwd)\" = {mounted}"
+    )
+
+    def confirm_unmount():
+        pad("tap south")
+        pad("tap down")
+        pad("tap south")
+
+    confirm_unmount()
+    until("the busy drive's unmount failed", lambda: count("couldn't unmount") > failures)
+    assert any("couldn't unmount STICK" in line and "busy" in line.lower() for line in journal().splitlines())
+    machine.succeed(f"mountpoint -q {mounted}")
+    user(f"test -r {shlex.quote(mounted + '/gb/Stick Test (World).gb')}")
+    machine.succeed("systemctl stop hold-games-drive.service")
+    empty = "of 0 games found in the databases"
+    scans = count(empty)
+    confirm_unmount()
+    machine.wait_until_fails(f"mountpoint -q {mounted}")
+    until("the unmounted drive's games leave the library", lambda: count(empty) > scans)
+    machine.succeed("udevadm settle")
+    machine.succeed("test -b /dev/disk/by-uuid/5717-C000")
+    assert json.loads(machine.succeed(f"cat {config}"))["folder_volumes"][folder] == binding
+
+    # Re-enter the folder detail and explicitly rescan with the device
+    # still plugged in. It must stay unmounted.
+    scans = count(empty)
+    for button in ("east", "south", "down", "south"):
+        pad(f"tap {button}")
+    until("the rescan finishes while the drive is unmounted", lambda: count(empty) > scans)
+    machine.fail("findmnt -rn --source /dev/disk/by-uuid/5717-C000")
+
+    # Removing and reattaching the emulated USB device starts a new
+    # connection; the same read-only FAT image has the same identity.
+    scans = count(found)
+    machine.send_monitor_command("device_del games-stick")
+    machine.wait_until_fails("test -e /dev/disk/by-uuid/5717-C000")
+    machine.succeed("udevadm settle")
+    machine.send_monitor_command(f"drive_add 0 if=none,id=returning,format=raw,readonly=on,file={stick_image}")
+    machine.send_monitor_command("device_add usb-storage,bus=xhci.0,drive=returning,removable=on")
+    machine.wait_until_succeeds("findmnt -rn --source /dev/disk/by-uuid/5717-C000")
+    until("all three games return automatically", lambda: count(found) > scans)
+    restored = json.loads(machine.succeed(f"cat {config}"))
+    assert restored["folders"] == [folder] and restored["folder_volumes"][folder] == binding

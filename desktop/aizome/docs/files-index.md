@@ -21,7 +21,7 @@ again, nothing else.
 
 ## How a look works
 
-`Index::refresh(root, &Refresh { stat, progress, stop })` walks `root`
+`Index::refresh(root, &Refresh::default())` walks `root`
 and brings the index in line with it:
 
 - **A folder is listed again only when its modified time has changed**
@@ -29,7 +29,8 @@ and brings the index in line with it:
   folder changes the folder's time; a change deeper down doesn't change
   the folders above it, so every folder is still looked at (one `stat`
   each), but an unchanged folder's files aren't read, and the index walks
-  on into its folders as it knew them.
+  on into its folders as it knew them. Set `force_list` to verify every
+  directory listing even when its timestamp matches.
 - **A change in the same tick as a listing** could hide behind an
   unchanged time. A folder listed within a tick of its time is listed
   again next time, as Git does with its index; the tick is two seconds on
@@ -49,8 +50,9 @@ and brings the index in line with it:
   caches, `.git`, the Trash), folders holding a `CACHEDIR.TAG`, and the
   folders other systems keep on drives (`$RECYCLE.BIN`, `RECYCLER`,
   `System Volume Information`, `lost+found`), and `node_modules`.
-- **A folder that can't be read** (permissions, a drive pulled out) keeps
-  what was known of it, and is tried again next time.
+- **An interrupted directory listing** keeps its previous children and
+  their facts. The index retries the directory on the next refresh, even
+  when the interruption occurred halfway through a forced listing.
 - **Stopping**: `stop` is checked between folders; what was read is kept,
   and the report says it stopped.
 

@@ -48,6 +48,8 @@ pub enum Do {
     LookAgain,
     /// A drive opened again.
     TryAgain,
+    /// Disconnect a mounted volume after confirmation.
+    Unmount,
     /// After asking.
     Remove,
     /// For kids: those waiting, or a whole list.
@@ -73,6 +75,7 @@ impl Do {
         match self {
             Do::Add => Icon::CirclePlus,
             Do::LookAgain | Do::TryAgain => Icon::RefreshCw,
+            Do::Unmount => Icon::Eject,
             Do::Remove => Icon::Trash,
             // As the headings say: which games kids see.
             Do::Allow => Icon::Eye,
@@ -94,6 +97,7 @@ impl Do {
             Do::Add => "Add",
             Do::LookAgain => "Look again",
             Do::TryAgain => "Try again",
+            Do::Unmount => "Unmount",
             Do::Remove => "Remove",
             Do::Allow => "Allow",
             Do::KeepFromKids => "Keep from kids",
