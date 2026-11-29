@@ -805,6 +805,8 @@ nothing, so starting Chanoma doesn't flash it. A folder opens
 a page to look again or remove it (which asks first, *Keep it* ready to
 press, as removing a website does; nothing on the disk is deleted).
 Games and Films and shows have *Your folders* and *Add a folder…* too.
+*Look again* lists every directory in the saved folders. It can repair an
+older, incomplete listing even when the directory timestamps haven't changed.
 
 **Drives are opened as Chanoma starts and as they're plugged in**
 (`app/drives.rs`, over `aizome_sys::disks::Automount`): a television's
@@ -830,6 +832,14 @@ it, then the TV account logged in): it's said the same way, once, with
 what to do (eject it there, or unplug it and plug it back in). The TV
 account's drives are the exception: every account may read them (under
 The TV account).
+
+Chanoma remembers a removable folder by its filesystem UUID, the mounted
+subvolume or root, and the folder's path within it. If the drive returns
+under a different mount point, its games, approvals, saves and playback
+positions follow it. An old path-only setting gains that identity when
+Chanoma sees the mount. If Btrfs still exposes a disconnected mount at the
+old path, Chanoma can also recover the identity from that mount. A volume
+label alone cannot identify a drive.
 
 *Add a folder…*, and Home's *Add games*, open a picker of Chanoma's own
 (`folders.rs`, `app/picker.rs`, `ui/picker.rs`), as the kit's file panel
@@ -1208,10 +1218,8 @@ NTFS drive, which has no owners of its own, every file is the TV
 account's, so others may read and not write; a Linux filesystem's own
 owners and permissions apply as they would anywhere. A drive stays open
 after the account logs out, so a grown-up's account can read it then
-without unplugging it. Chanoma keeps its folders by their paths, though:
-one a grown-up's Chanoma added while the drive was open in their own
-account (`/run/media/USER/…`) isn't found while it's open in the TV
-account's.
+without unplugging it. Each account's Chanoma looks for its saved drives
+in that account's media locations.
 
 The account is made and changed by `aizome-tv-account`, Settings' helper,
 run as root through pkexec under the polkit action

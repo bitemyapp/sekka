@@ -498,7 +498,7 @@ impl Chanoma {
                 }
                 rows.push((Row::new("Add a folder…", Value::Do(Do::Add)).detail(ADD_DETAIL), Act::AddFolder));
                 rows.push((
-                    Row::new("Look again", Value::Do(Do::LookAgain)).detail("Reads what's changed since"),
+                    Row::new("Look again", Value::Do(Do::LookAgain)).detail("Checks every folder on disk"),
                     Act::Rescan,
                 ));
                 if !self.drives.unopened.is_empty() {
@@ -686,7 +686,7 @@ impl Chanoma {
                         found.folder.iter().rev().take(2).map(|p| p.to_string_lossy().into_owned()).collect();
                     let at: Vec<&str> = parts.iter().rev().map(String::as_str).collect();
                     // One of the folders, or in one.
-                    let added = s.folders.iter().any(|g| g.canonicalize().is_ok_and(|g| found.folder.starts_with(g)));
+                    let added = self.looked_through(&found.folder).is_some();
                     rows.push((
                         Row::new(found.system.name, Value::Switch(added)).detail(format!(
                             "{} in {}",
@@ -704,9 +704,10 @@ impl Chanoma {
                 let Some(f) = s.folders.get(*i) else { return rows };
                 let (name, place) = self.said(f);
                 rows.push((Row::heading(place), Act::None));
-                rows.push((Row::new(f.display().to_string(), Value::None).detail(self.folder_state(f)), Act::None));
+                let at = self.folder_at(f).unwrap_or(f);
+                rows.push((Row::new(at.display().to_string(), Value::None).detail(self.folder_state(f)), Act::None));
                 rows.push((
-                    Row::new("Look again", Value::Do(Do::LookAgain)).detail("Reads what's changed in it since"),
+                    Row::new("Look again", Value::Do(Do::LookAgain)).detail("Checks every folder on disk"),
                     Act::Rescan,
                 ));
                 rows.push((
@@ -1015,10 +1016,11 @@ impl Chanoma {
                 self.open_sub(Sub::Found);
             }
             Act::UseFolder(folder) => {
-                let s = &mut self.settings;
-                match s.folders.iter().position(|g| g.canonicalize().ok().as_ref() == Some(&folder)) {
+                match self.settings.folders.iter().position(|f| {
+                    self.folder_at(f).is_some_and(|p| p == &folder || p.canonicalize().is_ok_and(|p| p == folder))
+                }) {
                     Some(i) => {
-                        s.folders.remove(i);
+                        self.remove_folder(i);
                         self.save_settings();
                         self.rescan(cx);
                     }
@@ -1074,7 +1076,7 @@ impl Chanoma {
                 self.grownups.row = self.grownups_page().first_row();
             }
             Act::Rescan => {
-                self.rescan(cx);
+                self.scan_folders(super::ScanMode::Full, cx);
                 self.toast("Looking…", cx);
             }
             Act::TryDrive(i) => self.try_drive_again(i, cx),
@@ -1097,7 +1099,7 @@ impl Chanoma {
     pub fn remove(&mut self, what: super::Removal, cx: &mut Cx<Msg>) {
         match what {
             super::Removal::Folder(i) if i < self.settings.folders.len() => {
-                let f = self.settings.folders.remove(i);
+                let f = self.remove_folder(i);
                 self.save_settings();
                 self.rescan(cx);
                 self.close_sub();
@@ -1116,6 +1118,13 @@ impl Chanoma {
         self.focus = self.grownups.focus();
     }
 
+    fn remove_folder(&mut self, i: usize) -> PathBuf {
+        let saved = self.settings.folders.remove(i);
+        self.settings.folder_volumes.remove(&saved);
+        self.resolved_folders.remove(&saved);
+        saved
+    }
+
     /// Add `dir` to the folders, unless it's one or in one already (a toast
     /// says which), and look through it: whether it was added. A folder
     /// holding some already is added beside them: each file is the nearer
@@ -1123,17 +1132,11 @@ impl Chanoma {
     /// left.
     pub fn add_folder(&mut self, dir: PathBuf, cx: &mut Cx<Msg>) -> bool {
         let (name, _) = self.said(&dir);
-        let covering = self
-            .settings
-            .folders
-            .iter()
-            .find(|f| dir.starts_with(f) || f.canonicalize().is_ok_and(|c| dir.starts_with(c)))
-            .cloned();
-        if let Some(f) = covering {
-            let msg = if f == dir {
+        if let Some(f) = self.settings.folders.iter().find(|f| *f == &dir).or_else(|| self.looked_through(&dir)) {
+            let msg = if f == &dir || self.folder_at(f) == Some(&dir) {
                 format!("{name} is one of your folders already")
             } else {
-                format!("{name} is looked through already, as part of {}", self.said(&f).0)
+                format!("{name} is looked through already, as part of {}", self.said(f).0)
             };
             self.toast(msg, cx);
             return false;

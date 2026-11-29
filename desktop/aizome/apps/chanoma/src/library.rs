@@ -7,6 +7,7 @@
 //! changed, and what was found shows before it does. The result is one
 //! [`Library`].
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
@@ -292,8 +293,12 @@ const OWN_DISCS: &[&str] = &["gdi", "cdi", "pbp"];
 /// extension when only one system uses it, else (a disc any of several
 /// systems' could be) what `discs` says is on it.
 pub fn system_of(path: &Path, root: &Path, discs: Discs) -> Option<&'static System> {
+    system_for(path, folder_system(path, root, root), discs)
+}
+
+fn system_for(path: &Path, named: Option<&'static System>, discs: Discs) -> Option<&'static System> {
     let ext = path.extension()?.to_string_lossy().to_ascii_lowercase();
-    if let Some(s) = folder_system(path, root) {
+    if let Some(s) = named {
         // A system's folder holds its games; other files there aren't.
         return s.takes(&ext).then_some(s);
     }
@@ -306,11 +311,13 @@ pub fn system_of(path: &Path, root: &Path, discs: Discs) -> Option<&'static Syst
     SYSTEMS.iter().find(|s| s.id == id && s.extensions.contains(&ext.as_str()))
 }
 
-/// The system `path`'s nearest folder under `root` names.
-fn folder_system(path: &Path, root: &Path) -> Option<&'static System> {
+/// The system named by the nearest folder. If the whole drive was selected,
+/// its original mount name can itself be a system ("SNES", now "SNES1").
+fn folder_system(path: &Path, root: &Path, saved_root: &Path) -> Option<&'static System> {
     path.ancestors()
         .skip(1)
         .take_while(|d| d.starts_with(root))
+        .map(|d| if d == root { saved_root } else { d })
         .find_map(|d| d.file_name().and_then(|n| system_named(&n.to_string_lossy())))
 }
 
@@ -324,7 +331,8 @@ fn folder_system(path: &Path, root: &Path) -> Option<&'static System> {
 fn system_found(path: &Path, root: &Path, discs: Discs) -> Option<&'static System> {
     let system = system_of(path, root, discs)?;
     let ext = path.extension()?.to_string_lossy().to_ascii_lowercase();
-    let told = !crate::disc::shared(&ext) || folder_system(path, root).is_some() || discs(path) == Some(system.id);
+    let told =
+        !crate::disc::shared(&ext) || folder_system(path, root, root).is_some() || discs(path) == Some(system.id);
     told.then_some(system)
 }
 
@@ -406,7 +414,10 @@ impl Game {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Video {
     pub title: String,
+    /// Its saved identity, used for recent items and playback positions.
     pub path: PathBuf,
+    /// The file to open at the drive's current mount point.
+    pub source: PathBuf,
 }
 
 /// A film, or a show's folder of episodes.
@@ -533,10 +544,39 @@ const ART_SUFFIXES: &[&str] = &["", "-thumb", "-boxart", "-box", "-cover", "-ima
 /// that isn't there (its drive is out) has nothing.
 pub struct Read {
     pub root: PathBuf,
+    /// The canonical root as it was named when the folder was added.
+    key_root: PathBuf,
     pub files: Vec<PathBuf>,
     pub pictures: HashSet<PathBuf>,
     /// The pictures' names without their extensions.
     pub picture_names: HashSet<std::ffi::OsString>,
+}
+
+impl Read {
+    fn saved_path<'a>(&self, path: &'a Path) -> Cow<'a, Path> {
+        if self.root != self.key_root
+            && let Ok(rel) = path.strip_prefix(&self.root)
+        {
+            Cow::Owned(self.key_root.join(rel))
+        } else {
+            Cow::Borrowed(path)
+        }
+    }
+}
+
+/// How much of the index to refresh for a library scan.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScanMode {
+    Cached,
+    Changed,
+    /// An explicit rescan verifies listings even when directory timestamps match.
+    Full,
+}
+
+impl ScanMode {
+    fn from_refresh(refresh: bool) -> Self {
+        if refresh { Self::Changed } else { Self::Cached }
+    }
 }
 
 /// How a look at the folders goes, for the screens that show it.
@@ -561,8 +601,12 @@ pub type Progress<'a> = &'a dyn Fn(&Look);
 
 /// `progress` hears how far the look at `root` has got.
 pub fn read(index: &mut Index, root: &Path, refresh: bool, progress: Progress) -> Read {
-    let given = root.to_path_buf();
-    let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    read_at(index, root, root, ScanMode::from_refresh(refresh), progress)
+}
+
+fn read_at(index: &mut Index, given: &Path, source: &Path, mode: ScanMode, progress: Progress) -> Read {
+    let root = source.canonicalize().unwrap_or_else(|_| source.to_path_buf());
+    let key_root = saved_root(given, source, &root);
     // Its own folders, as the index will read them (not hidden ones).
     let parts = std::fs::read_dir(&root)
         .map(|rd| {
@@ -583,15 +627,17 @@ pub fn read(index: &mut Index, root: &Path, refresh: bool, progress: Progress) -
         // The one being read isn't done yet.
         let done = if over { parts } else { seen.len().saturating_sub(1).min(parts) };
         progress(&Look {
-            folder: Some(given.clone()),
+            folder: Some(given.to_path_buf()),
             folders: r.folders,
             files: r.files,
             parts: (parts > 0).then_some((done, parts)),
             over,
         });
     };
-    let how = Refresh { progress: Some(&tell), ..Refresh::default() };
-    if refresh && let Err(e) = index.refresh(&root, &how) {
+    let how = Refresh { progress: Some(&tell), force_list: mode == ScanMode::Full, ..Refresh::default() };
+    if mode != ScanMode::Cached
+        && let Err(e) = index.refresh(&root, &how)
+    {
         log::warn!("chanoma: reading {}: {e}", root.display());
     }
     let mut files: Vec<PathBuf> = Vec::new();
@@ -610,7 +656,27 @@ pub fn read(index: &mut Index, root: &Path, refresh: bool, progress: Progress) -
         files.push(e.path);
     }
     files.sort();
-    Read { root, files, pictures, picture_names }
+    Read { root, key_root, files, pictures, picture_names }
+}
+
+/// Older film keys used the canonical path. If the chosen folder is a link,
+/// translate its target back through the same change of mount point.
+fn saved_root(given: &Path, source: &Path, canonical: &Path) -> PathBuf {
+    if given == source {
+        return canonical.to_path_buf();
+    }
+    if source == canonical {
+        return given.to_path_buf();
+    }
+    let (mut saved_mount, mut live_mount) = (given, source);
+    while saved_mount.file_name().is_some() && saved_mount.file_name() == live_mount.file_name() {
+        saved_mount = saved_mount.parent().unwrap();
+        live_mount = live_mount.parent().unwrap();
+    }
+    match canonical.strip_prefix(live_mount) {
+        Ok(target) => saved_mount.join(target),
+        Err(_) => canonical.to_path_buf(),
+    }
 }
 
 /// A picture for `path`'s stem in its own folder or a pictures folder
@@ -657,27 +723,29 @@ fn art_for(path: &Path, root: &Path, read: &Read) -> Option<PathBuf> {
 /// in `folders`: the deepest first, so a file in two (a folder added inside
 /// another) is the nearer one's alone, and keeps the key it had there.
 pub fn read_all(index: &mut Index, folders: &[PathBuf], refresh: bool, progress: Progress) -> Vec<(usize, Read)> {
-    let depth = |p: &PathBuf| p.canonicalize().unwrap_or_else(|_| p.clone()).components().count();
-    let mut order: Vec<usize> = (0..folders.len()).collect();
-    order.sort_by_key(|&i| std::cmp::Reverse(depth(&folders[i])));
+    let sources = folders.iter().enumerate().map(|(i, f)| (i, f.as_path(), f.as_path()));
+    read_folders(index, sources, ScanMode::from_refresh(refresh), progress)
+}
+
+fn read_folders<'a>(
+    index: &mut Index,
+    sources: impl Iterator<Item = (usize, &'a Path, &'a Path)>,
+    mode: ScanMode,
+    progress: Progress,
+) -> Vec<(usize, Read)> {
+    let mut order: Vec<_> = sources.collect();
+    order.sort_by_cached_key(|(_, _, source)| {
+        std::cmp::Reverse(source.canonicalize().as_deref().unwrap_or(source).components().count())
+    });
     let mut seen = HashSet::new();
     order
         .into_iter()
-        .map(|i| {
-            let mut r = read(index, &folders[i], refresh, progress);
+        .map(|(i, given, source)| {
+            let mut r = read_at(index, given, source, mode, progress);
             r.files.retain(|f| seen.insert(f.clone()));
             (i, r)
         })
         .collect()
-}
-
-/// Whether `path` is in a system's folder under `root` (or `root` is one):
-/// a collection of games, whose videos are its games' clips, not films.
-fn in_system_folder(path: &Path, root: &Path) -> bool {
-    path.ancestors()
-        .skip(1)
-        .take_while(|d| d.starts_with(root))
-        .any(|d| d.file_name().is_some_and(|n| system_named(&n.to_string_lossy()).is_some()))
 }
 
 /// What a disc's sheet may name: its tracks' images, or (a playlist) its
@@ -712,10 +780,11 @@ fn games_of(reads: &[(usize, Read)], cores: &Cores, held: &mut [Held], discs: Di
             if listed.contains(path.as_path()) {
                 continue;
             }
-            let Some(system) = system_of(path, root, discs) else { continue };
+            let named = folder_system(path, root, &read.key_root);
+            let Some(system) = system_for(path, named, discs) else { continue };
             // A sheet known only by its extension is a disc's if it names
             // one: an album's names its music, a playlist its videos.
-            if !in_system_folder(path, root)
+            if named.is_none()
                 && let Some((_, parts)) = sheets.iter().find(|(s, _)| *s == path)
                 && !parts.iter().any(|p| {
                     p.extension()
@@ -772,8 +841,8 @@ fn games_of(reads: &[(usize, Read)], cores: &Cores, held: &mut [Held], discs: Di
 }
 
 /// What each folder read holds, found by `games_of` and `shelves_of`.
-fn held_of(folders: &[PathBuf], reads: &[(usize, Read)]) -> Vec<Held> {
-    let mut held: Vec<Held> = folders.iter().map(|f| Held { folder: f.clone(), ..Held::default() }).collect();
+fn held_of<'a>(folders: impl IntoIterator<Item = &'a PathBuf>, reads: &[(usize, Read)]) -> Vec<Held> {
+    let mut held: Vec<Held> = folders.into_iter().map(|f| Held { folder: f.clone(), ..Held::default() }).collect();
     for (i, r) in reads {
         held[*i].here = r.root.is_dir();
     }
@@ -947,7 +1016,10 @@ fn shelves_of(reads: &[(usize, Read)], held: &mut [Held]) -> Vec<Shelf> {
     let mut shelves: Vec<Shelf> = Vec::new();
     for (i, read) in reads {
         let Read { root, files, pictures, .. } = read;
-        let videos = files.iter().filter(|p| aizome_media::is_video(p) && !in_system_folder(p, root)).cloned();
+        let videos = files
+            .iter()
+            .filter(|p| aizome_media::is_video(p) && folder_system(p, root, &read.key_root).is_none())
+            .cloned();
         let mut groups: std::collections::BTreeMap<PathBuf, Vec<PathBuf>> = Default::default();
         for v in videos {
             groups.entry(shelf_of(&v, root)).or_default().push(v);
@@ -976,10 +1048,14 @@ fn shelves_of(reads: &[(usize, Read)], held: &mut [Held]) -> Vec<Shelf> {
                 .iter()
                 .map(|p| {
                     let t = title_of(p);
-                    Video { title: if several { episode_title(&title, &t) } else { t }, path: p.clone() }
+                    Video {
+                        title: if several { episode_title(&title, &t) } else { t },
+                        path: read.saved_path(p).into_owned(),
+                        source: p.clone(),
+                    }
                 })
                 .collect();
-            shelves.push(Shelf { key: key.to_string_lossy().into_owned(), title, videos, poster });
+            shelves.push(Shelf { key: read.saved_path(&key).to_string_lossy().into_owned(), title, videos, poster });
         }
     }
     shelves.sort_by(|a, b| natural(&a.title.to_lowercase(), &b.title.to_lowercase()));
@@ -1086,6 +1162,22 @@ pub fn scan(
     refresh: bool,
     progress: Progress,
 ) -> Library {
+    let folders: Vec<_> = folders.iter().map(|f| (f.clone(), Some(f.clone()))).collect();
+    scan_resolved(index, &folders, core_dirs, metadata, catalogs, ScanMode::from_refresh(refresh), progress)
+}
+
+/// Scan saved folders at their current locations. An absent drive keeps its
+/// settings row but contributes no files, even if its old mount is readable.
+pub fn scan_resolved(
+    index: &mut Index,
+    folders: &[(PathBuf, Option<PathBuf>)],
+    core_dirs: &[PathBuf],
+    metadata: Option<&Path>,
+    catalogs: &mut crate::metadata::Catalogs,
+    mode: ScanMode,
+    progress: Progress,
+) -> Library {
+    let refresh = mode != ScanMode::Cached;
     let began = std::time::Instant::now();
     let cores = Cores::scan(core_dirs);
     // Whether a read took long enough to be shown going (an unfinished
@@ -1095,9 +1187,11 @@ pub fn scan(
         shown.set(shown.get() || !l.over);
         progress(l);
     };
-    let reads = read_all(index, folders, refresh, &tell);
+    let sources =
+        folders.iter().enumerate().filter_map(|(i, (saved, source))| Some((i, saved.as_path(), source.as_deref()?)));
+    let reads = read_folders(index, sources, mode, &tell);
     let read = began.elapsed();
-    let mut held = held_of(folders, &reads);
+    let mut held = held_of(folders.iter().map(|(saved, _)| saved), &reads);
     // A disc whose folder doesn't say its system is read for it once, at a
     // look after refreshing; the index keeps what it is.
     let mut facts = crate::metadata::Facts::new(index, refresh);
@@ -1140,6 +1234,11 @@ mod tests {
     fn systems_by_folder_then_by_extension_then_by_whats_on_a_disc() {
         let root = Path::new("/games");
         let of = |p: &str| system_of(Path::new(p), root, &mut |_| None).map(|s| s.id);
+        // A whole drive can be the selected system folder. Its cartridge
+        // archives are still recognised if UDisks adds a numeric suffix.
+        let zip = Path::new("/media/SNES1/Kirby.zip");
+        let named = folder_system(zip, zip.parent().unwrap(), Path::new("/media/SNES"));
+        assert_eq!(system_for(zip, named, &mut |_| None).map(|s| s.id), Some("snes"));
         assert_eq!(of("/games/Super Nintendo/Kirby.sfc"), Some("snes"));
         assert_eq!(of("/games/whatever/Tetris.gb"), Some("gb"));
         assert_eq!(of("/games/GBC/Pokemon.gbc"), Some("gbc"));
@@ -1317,6 +1416,69 @@ mod tests {
         let held = |folder: &Path| lib.held.iter().find(|h| h.folder == folder).unwrap();
         assert_eq!(held(&stick).shared, 0);
         let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn a_remounted_collection_keeps_keys_and_reads_only_its_live_files() {
+        let d = tmp("remounted");
+        let saved = d.join("Stick");
+        let live = d.join("Stick1");
+        let cores = d.join("cores");
+        std::fs::create_dir_all(&cores).unwrap();
+        std::fs::write(cores.join("gambatte_libretro.so"), b"").unwrap();
+        for name in ["roms/gb/Tetris.gb", "roms/gb/Tetris.png", "Movies/Show/Episode.mkv", "Movies/Show/poster.jpg"] {
+            let path = saved.join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, b"original").unwrap();
+        }
+
+        // The picker accepts a folder reached by a link. Its old video keys
+        // contain the link's target, as returned by the files index.
+        std::os::unix::fs::symlink("Movies", saved.join("Film Link")).unwrap();
+        let folders = [saved.clone(), saved.join("roms"), saved.join("Film Link")];
+        let mut index = index(&d);
+        let mut catalogs = Default::default();
+        let cores = [cores];
+        let before = scan(&mut index, &folders, &cores, None, &mut catalogs, true, &|_| {});
+        assert_eq!(before.games[0].key, "gb/gb/Tetris.gb", "the nested folder owns the game");
+        let key = before.games[0].file_key();
+        let shelf = &before.shelves[0];
+        assert_eq!(shelf.key, saved.join("Movies/Show").to_string_lossy());
+        std::fs::rename(&saved, &live).unwrap();
+        std::fs::create_dir_all(saved.join("roms/gb")).unwrap();
+        std::fs::write(saved.join("roms/gb/Wrong.gb"), b"stale").unwrap();
+
+        let offline: Vec<_> = folders.iter().map(|f| (f.clone(), None)).collect();
+        let absent = scan_resolved(&mut index, &offline, &cores, None, &mut catalogs, ScanMode::Full, &|_| {});
+        assert!(absent.games.is_empty() && absent.shelves.is_empty());
+        assert!(absent.held.iter().all(|h| !h.here));
+
+        let mounted = [
+            (saved.clone(), Some(live.clone())),
+            (saved.join("roms"), Some(live.join("roms"))),
+            (saved.join("Film Link"), Some(live.join("Film Link"))),
+        ];
+        let looks = std::cell::RefCell::new(Vec::new());
+        let after = scan_resolved(&mut index, &mounted, &cores, None, &mut catalogs, ScanMode::Full, &|progress| {
+            if let Some(folder) = &progress.folder {
+                looks.borrow_mut().push(folder.clone());
+            }
+        });
+        assert!(folders.iter().all(|f| looks.borrow().contains(f)));
+        assert!(looks.borrow().iter().all(|f| folders.contains(f)));
+        assert_eq!(after.held, before.held);
+        assert_eq!(after.games.len(), 1);
+        let game = &after.games[0];
+        assert_eq!(game.file_key(), key);
+        assert_eq!(game.path, live.join("roms/gb/Tetris.gb"));
+        assert_eq!(game.art, Some(live.join("roms/gb/Tetris.png")));
+        assert_eq!(after.shelves.len(), 1);
+        let film = &after.shelves[0];
+        assert_eq!(film.key, shelf.key, "keep film permissions");
+        assert_eq!(film.poster, Some(live.join("Movies/Show/poster.jpg")));
+        assert_eq!(film.videos[0].path, shelf.videos[0].path, "keep playback history");
+        assert_eq!(film.videos[0].source, live.join("Movies/Show/Episode.mkv"));
+        std::fs::remove_dir_all(d).unwrap();
     }
 
     /// Issue 437: *Search every drive for games* listed a package's notes

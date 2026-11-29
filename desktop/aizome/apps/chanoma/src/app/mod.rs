@@ -38,7 +38,7 @@ use aizome_kit::widget::{Event as WEvent, FocusRing};
 use aizome_kit::{Anchors, KeyboardInteractivity, Layer, LayerOptions, WindowState, over_video};
 
 use crate::clock::{Clock, Local, SystemClock};
-use crate::library::Library;
+use crate::library::{Library, ScanMode};
 use crate::pad::mapping::{Database, Mapping};
 use crate::pad::{Button, Dir, Family, PadEvent, PadInfo, Pads, Shared};
 use crate::rules::{Gate, Lockout, Settings, Usage};
@@ -127,6 +127,8 @@ pub enum Msg {
     /// What the folders hold: as the files index knew it, or (`true`) read
     /// again.
     Scanned(u64, Arc<Library>, bool),
+    /// The mounts this scan uses for the saved folders.
+    FoldersResolved(u64, crate::volumes::Bindings, Vec<(PathBuf, Option<PathBuf>)>),
     /// What a look found has been in the header long enough.
     LookSaid(u64),
     /// Starting has shown long enough ([`splash`]).
@@ -417,6 +419,7 @@ pub struct Chanoma {
     pub scanned: bool,
     /// Only the latest scan may update the library and its progress.
     pub scan_generation: u64,
+    resolved_folders: HashMap<PathBuf, Option<PathBuf>>,
     /// Starting, Chanoma's name up until Home has its games.
     pub splash: Option<splash::Splash>,
     pub pads: Option<Pads>,
@@ -567,6 +570,7 @@ impl Chanoma {
             shown: Vec::new(),
             scanned: false,
             scan_generation: 0,
+            resolved_folders: HashMap::new(),
             splash: None,
             pads: None,
             shared: Arc::new(Shared::default()),
@@ -2320,6 +2324,16 @@ impl Chanoma {
             }
             Msg::Edge => self.edge_reached(cx),
             Msg::Tick => self.tick(cx),
+            Msg::FoldersResolved(generation, bindings, folders) => {
+                if generation != self.scan_generation {
+                    return;
+                }
+                self.resolved_folders = folders.into_iter().collect();
+                if self.settings.folder_volumes != bindings {
+                    self.settings.folder_volumes = bindings;
+                    self.save_settings();
+                }
+            }
             Msg::Scanned(generation, lib, fresh) => {
                 if generation != self.scan_generation {
                     return;
@@ -2390,7 +2404,7 @@ impl Chanoma {
             Msg::Searching(session, r) => self.searching(session, r),
             Msg::Paired(session, device, r) => self.paired(session, device, r, cx),
             Msg::Drives => self.drives_changed(cx),
-            Msg::Opened(outcomes) => self.opened(outcomes, cx),
+            Msg::Opened(outcomes) => self.opened(outcomes, false, cx),
             Msg::Listed(reading, listing, inside) => self.listed(reading, listing, inside),
             Msg::Known(reading, known) => self.known(reading, known),
             Msg::Suggested(s) => self.suggested(s, cx),
@@ -2507,6 +2521,10 @@ impl Chanoma {
     /// index knows at once, then what's there now (only folders that
     /// changed are read again).
     pub fn rescan(&mut self, cx: &mut Cx<Msg>) {
+        self.scan_folders(ScanMode::Changed, cx);
+    }
+
+    fn scan_folders(&mut self, mode: ScanMode, cx: &mut Cx<Msg>) {
         self.scan_generation += 1;
         let generation = self.scan_generation;
         self.looking = None;
@@ -2516,34 +2534,49 @@ impl Chanoma {
             s.scan_due = true;
         }
         let folders = self.settings.folders.clone();
+        let mut bindings = self.settings.folder_volumes.clone();
+        let mounts = self.config.mounts.clone();
+        let disks = self.drives.disks.as_ref().map(|d| d.snapshot()).unwrap_or_default();
         let cores = self.config.core_dirs.clone();
         let metadata = self.config.metadata.clone();
         let dirs = self.config.dirs.clone();
-        let scan = move |index: &mut aizome_index::Index,
-                         catalogs: &mut crate::metadata::Catalogs,
-                         refresh: bool,
-                         progress: crate::library::Progress| {
-            Arc::new(crate::library::scan(index, &folders, &cores, metadata.as_deref(), catalogs, refresh, progress))
-        };
-        match self.sender.clone() {
-            Some(tx) => {
-                let _ = std::thread::Builder::new().name("chanoma-scan".into()).spawn(move || {
-                    let mut index = dirs.open_index();
-                    // The databases read once, for both looks.
-                    let mut catalogs = crate::metadata::Catalogs::default();
-                    tx.send(Msg::Scanned(generation, scan(&mut index, &mut catalogs, false, &|_| {}), false));
-                    // How far the look has got, for Home and the settings.
-                    let tell = |l: &crate::library::Look| {
-                        tx.send(Msg::Looking(generation, l.clone()));
-                    };
-                    tx.send(Msg::Scanned(generation, scan(&mut index, &mut catalogs, true, &tell), true));
-                });
-            }
-            None => cx.spawn(move || {
-                let mut catalogs = crate::metadata::Catalogs::default();
-                Msg::Scanned(generation, scan(&mut dirs.open_index(), &mut catalogs, true, &|_| {}), true)
-            }),
+        let tx = cx.stream();
+        cx.spawn(move || {
+            let paths = crate::volumes::resolve(&folders, &mut bindings, &mounts, &disks);
+            let folders: Vec<_> = folders.into_iter().zip(paths).collect();
+            tx.send(Msg::FoldersResolved(generation, bindings, folders.clone()));
+            let mut index = dirs.open_index();
+            let mut catalogs = crate::metadata::Catalogs::default();
+            let mut scan = |how, progress: crate::library::Progress| {
+                Arc::new(crate::library::scan_resolved(
+                    &mut index,
+                    &folders,
+                    &cores,
+                    metadata.as_deref(),
+                    &mut catalogs,
+                    how,
+                    progress,
+                ))
+            };
+            tx.send(Msg::Scanned(generation, scan(ScanMode::Cached, &|_| {}), false));
+            let tell = |l: &crate::library::Look| {
+                tx.send(Msg::Looking(generation, l.clone()));
+            };
+            Msg::Scanned(generation, scan(mode, &tell), true)
+        });
+    }
+
+    /// A known volume may be absent while its old directory still exists.
+    fn folder_at<'a>(&'a self, saved: &'a PathBuf) -> Option<&'a PathBuf> {
+        match self.resolved_folders.get(saved) {
+            Some(at) => at.as_ref(),
+            None if self.settings.folder_volumes.contains_key(saved) => None,
+            None => Some(saved),
         }
+    }
+
+    fn physical_folders(&self) -> Vec<PathBuf> {
+        self.settings.folders.iter().filter_map(|f| self.folder_at(f).cloned()).collect()
     }
 
     /// Work out again which games show ([`crate::collection`]), after the
