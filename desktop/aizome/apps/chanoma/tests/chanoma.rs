@@ -2846,6 +2846,40 @@ fn toast(h: &Harness<Chanoma>) -> Option<&str> {
 }
 
 #[test]
+fn an_unmount_confirmation_expires_when_the_drive_leaves_or_grownup_mode_locks() {
+    use aizome_chanoma::app::drives::MountedDrive;
+    use aizome_chanoma::ui::menu::Menu;
+
+    let (dirs, cores) = household("unmount-relock", |_| {});
+    let mut h = harness(config(dirs, cores, ManualClock::at(2026, 10, 31, 17, 0)));
+    into_settings(&mut h);
+    // A confirmation opened for this mount before it disappeared.
+    let dialog = Modal::Menu {
+        menu: Menu::new("Unmount Games?", &["Keep mounted", "Unmount volume"]),
+        kind: MenuKind::Unmount(MountedDrive {
+            block: "sdb1".into(),
+            uuid: "games-uuid".into(),
+            at: "/run/media/ann/Games".into(),
+            name: "Games".into(),
+            drive_id: "usb-games".into(),
+            mount_id: 42,
+        }),
+    };
+    let folders = h.program().settings.folders.clone();
+    h.program_mut().modal = Some(dialog.clone());
+    h.program_mut().modal_focus = 1;
+    input(&mut h, Input::Ok);
+    assert_eq!(toast(&h), Some("That drive is no longer mounted there"));
+    assert_eq!(h.program().settings.folders, folders);
+
+    h.program_mut().modal = Some(dialog);
+    h.program_mut().grownup = Some(Instant::now() - Duration::from_secs(16 * 60));
+    h.send(Msg::Tick);
+    assert_eq!(h.program().modal, None);
+    assert_eq!(h.program().screen, Screen::Home);
+}
+
+#[test]
 fn a_drive_that_wont_open_is_said_once_and_its_folder_comes_back_when_it_opens() {
     // Drives plugged in are opened as Chanoma starts and as they come
     // (UDisks; here what it answers). One that couldn't be opened is said

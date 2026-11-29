@@ -841,6 +841,15 @@ Chanoma sees the mount. If Btrfs still exposes a disconnected mount at the
 old path, Chanoma can also recover the identity from that mount. A volume
 label alone cannot identify a drive.
 
+To disconnect removable storage from the TV, open the grown-ups' **Settings
+› Folders**. Under **Connected drives**, choose **Unmount** beside the
+volume name. A saved folder on that volume offers the same action. The
+confirmation names the volume so you can check which one you're closing.
+Wait for the unmount to finish before unplugging. If a volume is busy,
+close the game or app using it and try again. If the drive has several
+mounted volumes, unmount each one. Chanoma keeps the folder selections,
+children's approvals and saved games for the next connection.
+
 *Add a folder…*, and Home's *Add games*, open a picker of Chanoma's own
 (`folders.rs`, `app/picker.rs`, `ui/picker.rs`), as the kit's file panel
 wants a pointer and a keyboard. It's laid out as the settings are:

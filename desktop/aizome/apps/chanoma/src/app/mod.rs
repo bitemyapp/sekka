@@ -261,12 +261,12 @@ impl Modal {
     fn grown_ups(&self) -> bool {
         match self {
             Modal::Pin { pin, after } => pin.new || *after == AfterPin::NewPin,
-            Modal::Menu { kind, .. } => matches!(kind, MenuKind::Time | MenuKind::Remove(_)),
+            Modal::Menu { kind, .. } => kind.grown_ups(),
         }
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MenuKind {
     /// Over a game: keep playing, start again, stop.
     Game,
@@ -283,8 +283,16 @@ pub enum MenuKind {
     NoController,
     /// A grown-up asked to remove something: asked again.
     Remove(Removal),
+    /// Confirm unmounting the particular volume shown in Folders.
+    Unmount(drives::MountedDrive),
     /// A game is taking a long time to start: stop it, or keep waiting.
     Slow,
+}
+
+impl MenuKind {
+    fn grown_ups(&self) -> bool {
+        matches!(self, Self::Time | Self::Remove(_) | Self::Unmount(_))
+    }
 }
 
 /// What a grown-up may remove from the settings.
@@ -1261,6 +1269,9 @@ impl Chanoma {
                 };
                 Menu::new(format!("Remove {name}?"), &["Keep it", "Remove it from Chanoma"]).with_subtitle(note)
             }
+            MenuKind::Unmount(ref drive) => {
+                Menu::new(format!("Unmount {}?", drive.name), &["Keep mounted", "Unmount volume"])
+            }
             // A start this long is more likely stuck than slow: stopping
             // comes first. The game's name beside, where it fits.
             MenuKind::Slow => {
@@ -1326,7 +1337,7 @@ impl Chanoma {
     fn menu_chosen(&mut self, kind: MenuKind, choice: usize, cx: &mut Cx<Msg>) {
         // A grown-up's menu answers to a grown-up only, however it came to
         // be showing.
-        if matches!(kind, MenuKind::Time | MenuKind::Remove(_)) && !self.is_grownup() {
+        if kind.grown_ups() && !self.is_grownup() {
             return self.close_modal(cx);
         }
         match (kind, choice) {
@@ -1350,6 +1361,13 @@ impl Chanoma {
             (MenuKind::Remove(what), _) => {
                 self.close_modal(cx);
                 self.remove(what, cx);
+            }
+            (MenuKind::Unmount(drive), choice) => {
+                self.close_modal(cx);
+                self.focus = self.grownups.focus();
+                if choice == 1 {
+                    self.unmount_drive(drive, cx);
+                }
             }
             (MenuKind::Slow, 0) => {
                 self.modal = None;

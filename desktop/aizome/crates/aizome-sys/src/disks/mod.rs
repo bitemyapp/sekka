@@ -322,6 +322,23 @@ impl Disks {
         self.task(move |bus| unmount(bus, &block, force))
     }
 
+    /// Unmount normally only if the selected mount is still eligible in
+    /// UDisks's current object tree. A confirmation may have been open
+    /// while a device was disconnected or its block path reused.
+    pub fn unmount_if(
+        &self,
+        block: &str,
+        still_mounted: impl FnOnce(&DisksState) -> bool + Send + 'static,
+    ) -> Task<()> {
+        let block = block.to_owned();
+        self.task(move |bus| {
+            if !still_mounted(&Disks::refreshed(bus)) {
+                return Err(Error::InvalidArgument("the selected drive is no longer mounted there".into()));
+            }
+            unmount(bus, &block, false)
+        })
+    }
+
     /// Unlock an encrypted volume; the result is its unlocked device.
     pub fn unlock(&self, block: &str, passphrase: &str) -> Task<String> {
         let block = block.to_owned();

@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 
 use aizome_kit::prelude::*;
 
+use super::drives::MountedDrive;
 use super::{Chanoma, Input, Msg, Screen};
 use crate::clock::minute_label;
 use crate::pad::mapping::{Input as PadInput, Mapping, Output, Source};
@@ -154,6 +155,7 @@ enum Act {
     Rescan,
     /// A drive that couldn't be opened, tried again.
     TryDrive(usize),
+    Unmount(MountedDrive),
     Pair,
     SetUp(u32),
     Confirm,
@@ -501,6 +503,11 @@ impl Chanoma {
                     Row::new("Look again", Value::Do(Do::LookAgain)).detail("Checks every folder on disk"),
                     Act::Rescan,
                 ));
+                let mounted = self.mounted_drives();
+                if !mounted.is_empty() {
+                    rows.push((Row::heading("Connected drives"), Act::None));
+                    rows.extend(mounted.into_iter().map(|d| self.unmount_row(d)));
+                }
                 if !self.drives.unopened.is_empty() {
                     rows.push((Row::heading("Drives that couldn't be opened"), Act::None));
                     for (i, u) in self.drives.unopened.iter().enumerate() {
@@ -594,6 +601,14 @@ impl Chanoma {
             );
         }
         rows
+    }
+
+    fn unmount_row(&self, drive: MountedDrive) -> (Row, Act) {
+        if self.unmounting(&drive) {
+            return (Row::new(format!("Unmounting {}…", drive.name), Value::None), Act::None);
+        }
+        let detail = format!("{} · Reconnect to use its saved folders again", drive.at.display());
+        (Row::new(format!("Unmount {}…", drive.name), Value::Do(Do::Unmount)).detail(detail), Act::Unmount(drive))
     }
 
     /// What the confirm and back buttons do where the focus is.
@@ -710,6 +725,15 @@ impl Chanoma {
                     Row::new("Look again", Value::Do(Do::LookAgain)).detail("Checks every folder on disk"),
                     Act::Rescan,
                 ));
+                if let Some(mounted) = self.folder_at(f)
+                    && let Some(drive) = self
+                        .mounted_drives()
+                        .into_iter()
+                        .filter(|d| mounted.starts_with(&d.at))
+                        .max_by_key(|d| d.at.components().count())
+                {
+                    rows.push(self.unmount_row(drive));
+                }
                 rows.push((
                     Row::new(format!("Remove {name}"), Value::Do(Do::Remove))
                         .detail("Its games, films and shows leave Chanoma; nothing is deleted"),
@@ -1080,6 +1104,7 @@ impl Chanoma {
                 self.toast("Looking…", cx);
             }
             Act::TryDrive(i) => self.try_drive_again(i, cx),
+            Act::Unmount(drive) => self.open_menu(super::MenuKind::Unmount(drive), cx),
             Act::Pair => self.start_pairing(cx),
             Act::SetUp(id) => self.start_setup(id, cx),
             // The PIN there is comes first: grown-up mode left on mustn't
