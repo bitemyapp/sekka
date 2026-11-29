@@ -424,7 +424,13 @@ pausing, saving and leaving are Chanoma's.
   their cores' stand-ins. Flycast's memory cards and settings are in the
   system folder, so the Dreamcast's saves are kept apart in this mode. Flycast draws at twice the console's 640 by 480
   (`reicast_internal_resolution`: its options keep Reicast's names), for
-  a television.
+  a television. It sorts translucent polygons a pixel at a time
+  (`reicast_alpha_sorting`), as the console does, not by the triangle,
+  its default: only that renderer has the console's second accumulation
+  buffer, which bump-mapped games draw through. Without it the Doom 64
+  port's guns are flat boxes. It asks for OpenGL 4.3, and where Chanoma
+  can't make that, the core goes back to OpenGL 3 and sorting by the
+  triangle, as before.
 - **Picture**: each frame is converted to XRGB8888 and enlarged by a whole
   number with nearest-neighbour into a memfd of three frames, then shown
   through the window's video sink (`docs/kit.md`, Video); the compositor
@@ -526,8 +532,36 @@ passes through (`Service::sites`: Google's sign-in for YouTube Kids,
 which goes through it as it opens, and for YouTube; `max.com` and
 `hbomax.com` for Max, whose address now leads to HBO Max). The lists
 come from following each address in Google Chrome 156 on 2026-11-01,
-signed out. A website a grown-up added stays on its own host's site.
-Everything else on the web is outside, including the rest of Google.
+signed out (YouTube TV's and Fubo's in Chromium 156 on 2026-11-23). A
+website a grown-up added stays on its own host's site. Everything else
+on the web is outside, including the rest of Google.
+
+YouTube TV's site is `tv.youtube.com` alone, so the rest of YouTube is
+outside it. Signed out, its address stays there; its *Sign in* goes
+through Google's sign-in and back through `m.youtube.com`, which
+grown-up mode doesn't refuse (below). Fubo's home leads to its own
+sign-in, on `fubo.tv`. Neither has been opened signed in: if a signed-in
+page of YouTube TV's turns out to pass through Google's sign-in as it
+opens, as YouTube Kids' does, kids' mode will say *That's outside …*
+until `Service::sites` names it.
+
+Under a service that needs an account and isn't made for kids, the
+Watch settings say what it has for them (`Service::for_kids`). Most
+say *choose a kids' profile in it*. The two live television services
+have none, and say so:
+
+- **YouTube TV** has a filter by rating (its *Settings › Filter*), which
+  its help says is set for each account on each device. Its row says
+  *set its ratings filter in it, on this computer*: one set on a phone
+  doesn't hold here.
+- **Fubo**'s profiles are each person's favourite channels, series and
+  recordings, and its help names no filter or lock. Its row says *has
+  no kids' profile, so kids see all of it*.
+
+Both were read from the providers' help pages on 2026-11-25. Neither
+line makes anything safe by itself: a filter set in a service can be
+turned off in it. The other services' rows are as they were, and
+weren't checked against their providers.
 
 The browser starts blank with `--remote-debugging-pipe`, and
 `devtools.rs` steers it over the pipe on its descriptors 3 and 4, put
@@ -877,7 +911,10 @@ wants a pointer and a keyboard. It's laid out as the settings are:
   more than 400). A folder is looked through to the bottom once it's
   added, in the background, and nothing goes into the files index for a
   folder passed by. Before, the choice counted what Chanoma would find,
-  which read all of a drive just to show its top.
+  which read all of a drive just to show its top. Of the files
+  themselves, only the header of one whose extension other files go by
+  too is read (a `.md`, to tell a Mega Drive cartridge from Markdown:
+  *A big collection*, below).
 - **Adding** a folder inside one already is refused, with a toast saying
   which holds it. One holding some already is added beside them, and a
   file in both is the nearer folder's (`library::read_all` reads the
@@ -972,6 +1009,22 @@ drive beside its backups. Games' settings handle that a system at a time
   switch: on adds it as a folder, off takes it away. Files are counted
   by name, so a disc both in a playlist and on its own counts twice here
   (not on Home).
+- **A folder of notes isn't a folder of games.** Some cartridges'
+  extensions are other files' too, and far more of them: Markdown is
+  `.md`, a Mega Drive's; a Mac's disk image is `.dmg`, a Game Boy's.
+  Before, the search listed every folder of three Markdown files as Sega
+  Genesis games (a package's `docs`, folder after folder: issue 437), and
+  the picker counted them as games and suggested the folder. Now, where
+  games are looked for rather than chosen (the search, the picker's
+  counts and *Suggested*: `library::system_found`), such a file outside a
+  folder named for its system is a game only if its header says so
+  (`disc::CARTRIDGES`, the first 272 bytes): `SEGA` at 0x100 or a byte
+  later, where the console looks before starting a cartridge; Nintendo's
+  logo at 0x104. The search reads it on its refreshing look and keeps it
+  in the files index as a disc's is (`chanoma.disc`); the picker reads it
+  each time. In a folder named for the system (`roms/Mega Drive`) a file
+  counts by its name as before, and so does every file in a folder that
+  was added: a cartridge that says nothing still plays there.
 - **Which games show**, before kids' rules, from the tags No-Intro's and
   Redump's names carry (`(USA)`, `(Rev 1)`, `(Beta)`, `[!]`), so a
   well-named set needs no database:
@@ -1794,6 +1847,18 @@ for the first three, a test named with each of the others.
   No-Intro or Redump name them (or a game renamed by hand) shows each
   file as a game of its own, and a name that doesn't say its region is
   ranked after those that do.
+- A folder that was added still takes every `.md` in it as a Mega Drive
+  game and every `.dmg` as a Game Boy's, outside a folder named for
+  another system: a `README.md` beside the games shows as one, and the
+  picker's "as of the last look" counts them so. Only the search and the
+  picker's own counts read the header. Other extensions that files of
+  another kind sometimes go by (`.gb`, `.gen`, `.gg`, `.ws`, `.bs`,
+  `.fig`, `.sms`) count by name everywhere. So does a system's file, or
+  a zip, in a folder that happens to go by the system's name (`md`,
+  `gb`, `nintendo`, `atari`), where the search lists even one. The
+  picker's own counts take any disc image (`.iso`, `.cue`, `.chd`,
+  `.m3u`) as a game unread, so *Suggested* can offer a folder of three
+  installers; the search reads what's on each.
 - Zips are read only in a folder named for their system, stored or
   deflated, under 4 GiB; 7-Zip and RAR aren't read, nor zipped discs.
   Only the NES's header is taken off for a CRC: a renamed game in
