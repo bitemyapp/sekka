@@ -266,6 +266,32 @@ fn apps_share_the_index() {
 }
 
 #[test]
+fn concurrent_first_open_and_refresh_share_one_root_and_keep_each_writers_fact() {
+    let tree = Tree::new("concurrent");
+    let rom = tree.root.join("snes/Kirby (USA).sfc");
+    let writers = 8;
+    let start = std::sync::Barrier::new(writers);
+    std::thread::scope(|scope| {
+        for i in 0..writers {
+            let (tree, rom, start) = (&tree, &rom, &start);
+            scope.spawn(move || {
+                start.wait();
+                let mut index = Index::open_at(&tree.db).unwrap();
+                index.set_fact(rom, &format!("writer-{i}"), b"seen").unwrap();
+                index.refresh(&tree.root, &Refresh::default()).unwrap();
+            });
+        }
+    });
+    let index = Index::open_at(&tree.db).unwrap();
+    let roots: i64 = index.db.query_row("SELECT count(*) FROM node WHERE parent IS NULL", [], |r| r.get(0)).unwrap();
+    assert_eq!(roots, 1);
+    assert_eq!(tree.names(&index).len(), 9);
+    for i in 0..writers {
+        assert_eq!(index.fact(&rom, &format!("writer-{i}")).unwrap().as_deref(), Some(b"seen".as_slice()));
+    }
+}
+
+#[test]
 fn a_refresh_stops_when_asked_and_keeps_what_it_read() {
     let t = Tree::new("stop");
     let mut index = Index::open_at(&t.db).unwrap();

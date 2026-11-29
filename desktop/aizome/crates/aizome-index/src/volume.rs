@@ -3,6 +3,7 @@
 //! mount starts (a Btrfs subvolume, a bind mount).
 
 use std::collections::HashSet;
+use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
@@ -31,7 +32,7 @@ pub struct Volume {
 impl Volume {
     /// A Btrfs mount can outlive its backing device and still expose cached entries.
     pub fn detached(&self) -> bool {
-        detached(&self.fstype, &self.source)
+        detached(&self.fstype, &self.source, dev_of)
     }
 
     /// How close a folder's modified time may come to when it was listed
@@ -45,30 +46,39 @@ impl Volume {
     }
 }
 
-fn detached(fstype: &str, source: &str) -> bool {
-    fstype == "btrfs" && matches!(source, "<missing disk>" | r"<missing\040disk>")
+fn dev_of(path: &Path) -> io::Result<u64> {
+    Ok(std::fs::metadata(path)?.dev())
 }
 
-/// Visible mount points whose drives were unplugged. A drive picker can
-/// check one mount table without doing a UUID lookup for each place.
-pub fn detached_mounts() -> std::io::Result<HashSet<PathBuf>> {
+fn detached(fstype: &str, source: &str, stat: impl Fn(&Path) -> io::Result<u64>) -> bool {
+    // Depending on the kernel, an unplugged Btrfs mount names either a
+    // missing disk or its former device node. An unreadable node may be live.
+    fstype == "btrfs"
+        && (source == "<missing disk>"
+            || (source.starts_with("/dev/")
+                && stat(source.as_ref()).is_err_and(|e| e.kind() == io::ErrorKind::NotFound)))
+}
+
+/// Visible detached mount points directly in the picker's media directories.
+/// Only Btrfs sources there need a stat; no place needs a UUID lookup.
+pub fn detached_mounts(roots: &[PathBuf]) -> io::Result<HashSet<PathBuf>> {
     let mounts = std::fs::read_to_string("/proc/self/mountinfo")?;
-    Ok(detached_in(&mounts, |p| std::fs::metadata(p).ok().map(|md| md.dev())))
+    Ok(detached_in(&mounts, roots, dev_of))
 }
 
-fn detached_in(mounts: &str, dev_of: impl Fn(&Path) -> Option<u64>) -> HashSet<PathBuf> {
+fn detached_in(mounts: &str, roots: &[PathBuf], stat: impl Fn(&Path) -> io::Result<u64>) -> HashSet<PathBuf> {
     mounts
         .lines()
         .filter_map(|line| {
             let (fields, fs) = line.split_once(" - ")?;
-            let mut fs = fs.split(' ');
-            if !detached(fs.next()?, fs.next()?) {
+            let source = fs.strip_prefix("btrfs ")?.split(' ').next()?;
+            let at = PathBuf::from(unescape(fields.split(' ').nth(4)?));
+            if !roots.iter().any(|r| Some(r.as_path()) == at.parent()) || !detached("btrfs", &unescape(source), &stat) {
                 return None;
             }
-            let at = PathBuf::from(unescape(fields.split(' ').nth(4)?));
             // A valid filesystem may already have been mounted over the stale one.
-            let visible = mount_of(mounts, &at, dev_of(&at)?, &dev_of)?;
-            (visible.mount == at && detached(&visible.fstype, &visible.source)).then_some(at)
+            let visible = mount_of(mounts, &at, stat(&at).ok()?, |p| stat(p).ok())?;
+            (visible.mount == at && detached(&visible.fstype, &visible.source, &stat)).then_some(at)
         })
         .collect()
 }
@@ -191,13 +201,22 @@ mod tests {
         let mounts = r"21 1 0:40 / /media/Old\040Drive rw - btrfs <missing\040disk> rw
 22 1 0:41 / /media/Stick rw - btrfs <missing\040disk> rw
 23 1 8:3 / /media/Stick rw - exfat /dev/sdc1 rw
-24 1 0:42 / /media/Stick1 rw - btrfs /dev/sda1 rw";
-        let detached = detached_in(mounts, |at| match at.to_str()? {
-            "/media/Old Drive" => Some(libc::makedev(0, 43)), // Btrfs subvolume device
-            "/media/Stick" => Some(libc::makedev(8, 3)),
-            _ => panic!("only a missing disk needs a stat"),
+24 1 0:42 / /media/Stick1 rw - btrfs /dev/sda1 rw
+25 1 0:44 / /media/BTR rw - btrfs /dev/sdc rw
+26 1 0:45 / /media/BTR1 rw - btrfs /dev/sdd rw
+27 1 0:46 / /media/Unknown rw - btrfs /dev/denied rw
+28 1 0:47 / /other rw - btrfs /dev/unrelated rw
+29 1 0:48 / /media/Virtual rw - btrfs other rw";
+        let detached = detached_in(mounts, &[PathBuf::from("/media")], |at| match at.to_str().unwrap() {
+            "/media/Old Drive" => Ok(libc::makedev(0, 43)), // Btrfs subvolume device
+            "/media/Stick" => Ok(libc::makedev(8, 3)),
+            "/media/BTR" => Ok(libc::makedev(0, 54)),
+            "/dev/sdc" => Err(io::ErrorKind::NotFound.into()),
+            "/dev/denied" => Err(io::ErrorKind::PermissionDenied.into()),
+            "/dev/sda1" | "/dev/sdd" => Ok(libc::makedev(0, 5)),
+            _ => panic!("unexpected stat of {at:?}"),
         });
-        assert_eq!(detached, HashSet::from([PathBuf::from("/media/Old Drive")]));
+        assert_eq!(detached, HashSet::from([PathBuf::from("/media/Old Drive"), PathBuf::from("/media/BTR")]));
     }
 
     #[test]

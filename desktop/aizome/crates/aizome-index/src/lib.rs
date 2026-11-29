@@ -47,7 +47,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
 pub use volume::Volume;
 
@@ -214,18 +214,42 @@ impl Index {
     pub fn open_at(path: &Path) -> Result<Index> {
         let dir = path.parent().map_or_else(|| PathBuf::from("."), Path::to_path_buf);
         std::fs::create_dir_all(&dir)?;
-        let db = Connection::open(path)?;
+        let mut db = Connection::open(path)?;
         // Others may be writing: wait for them rather than fail.
         db.busy_timeout(Duration::from_secs(30))?;
-        db.pragma_update(None, "journal_mode", "WAL")?;
+        let journal: String = db.pragma_query_value(None, "journal_mode", |r| r.get(0))?;
+        if journal != "wal" {
+            // Changing journal mode needs an exclusive lock and cannot run
+            // inside a transaction. Serialize simultaneous first openers.
+            let init = std::fs::File::create(path.with_added_extension("init.lock"))?;
+            init.lock()?;
+            db.pragma_update(None, "journal_mode", "WAL")?;
+        }
         db.pragma_update(None, "synchronous", "NORMAL")?;
         db.pragma_update(None, "foreign_keys", "ON")?;
+        // Writers reserve their SQLite transaction before reading rows they
+        // may change. A deferred read snapshot cannot be upgraded if
+        // another writer committed in the meantime (SQLITE_BUSY_SNAPSHOT).
+        // Cached reads use no write transaction.
+        db.set_transaction_behavior(TransactionBehavior::Immediate);
         let version: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
         if version != SCHEMA {
-            // A cache: one of another shape is made again.
-            db.execute_batch("DROP TABLE IF EXISTS fact; DROP TABLE IF EXISTS node; DROP TABLE IF EXISTS volume;")?;
+            let tx = db.transaction()?;
+            Self::init_schema(&tx)?;
+            tx.commit()?;
         }
-        db.execute_batch(
+        Ok(Index { db, dir })
+    }
+
+    fn init_schema(tx: &Transaction) -> Result<()> {
+        // Another opener may already have initialized the cache while
+        // this one waited for the write transaction.
+        let version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        if version == SCHEMA {
+            return Ok(());
+        }
+        tx.execute_batch("DROP TABLE IF EXISTS fact; DROP TABLE IF EXISTS node; DROP TABLE IF EXISTS volume;")?;
+        tx.execute_batch(
             "CREATE TABLE IF NOT EXISTS volume (
                 id INTEGER PRIMARY KEY,
                 key TEXT NOT NULL UNIQUE,
@@ -257,8 +281,8 @@ impl Index {
                 PRIMARY KEY (node, key)
             );",
         )?;
-        db.pragma_update(None, "user_version", SCHEMA)?;
-        Ok(Index { db, dir })
+        tx.pragma_update(None, "user_version", SCHEMA)?;
+        Ok(())
     }
 
     /// The row of `vol`, made if it's new, its mount kept current.
@@ -335,9 +359,14 @@ impl Index {
     pub fn refresh(&mut self, root: &Path, how: &Refresh) -> Result<Report> {
         let began = Instant::now();
         let root = root.canonicalize()?;
+        // Volume and folder rows can be created by another refresh or by
+        // set_fact. In particular SQLite permits multiple NULL parents in
+        // a UNIQUE index; make the lookup and creation one write transaction.
+        let tx = self.db.unchecked_transaction()?;
         let Some((vol, vid, top)) = self.locate(&root, true)? else {
             return Err(Error::Io(std::io::Error::other(format!("{} can't be indexed", root.display()))));
         };
+        tx.commit()?;
         // One refresher a drive at a time: another waits, then has little
         // left to do.
         let lock = std::fs::File::create(self.dir.join(format!("refresh-{vid}.lock")))?;
@@ -505,12 +534,14 @@ impl Index {
     /// while it stays as it is now. The file is indexed if it wasn't.
     pub fn set_fact(&self, path: &Path, key: &str, value: &[u8]) -> Result<()> {
         let md = std::fs::metadata(path)?;
+        let tx = self.db.unchecked_transaction()?;
         let Some(id) = self.file_id(path, true)? else { return Ok(()) };
-        self.db.execute(
+        tx.execute(
             "INSERT INTO fact (node, key, size, mtime, value) VALUES (?1, ?2, ?3, ?4, ?5)
              ON CONFLICT(node, key) DO UPDATE SET size = excluded.size, mtime = excluded.mtime, value = excluded.value",
             params![id, key, md.len() as i64, mtime_ns(&md), value],
         )?;
+        tx.commit()?;
         Ok(())
     }
 
