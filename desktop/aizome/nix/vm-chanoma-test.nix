@@ -51,7 +51,7 @@ let
     EOF
   '';
   # Two USB sticks plugged in from the start, as a television's disks are:
-  # STICK (FAT) holds a game; BROKEN is exFAT, whose kernel module the
+  # STICK (FAT) holds games; BROKEN is exFAT, whose kernel module the
   # machine doesn't load, so it can't be opened.
   sticks =
     pkgs.runCommand "chanoma-test-sticks"
@@ -67,7 +67,9 @@ let
         truncate -s 32M "$out/stick.img"
         mkfs.vfat -n STICK -i 5717C000 "$out/stick.img"
         mmd -i "$out/stick.img" ::/gb
-        mcopy -i "$out/stick.img" "${game}/gb/Tetris (World) (Rev 1).gb" "::/gb/Stick Test (World).gb"
+        for title in 'Stick Test (World)' 'Second Game' 'Third Game'; do
+          mcopy -i "$out/stick.img" "${game}/gb/Tetris (World) (Rev 1).gb" "::/gb/$title.gb"
+        done
         truncate -s 32M "$out/broken.img"
         mkfs.exfat -L BROKEN "$out/broken.img"
       '';

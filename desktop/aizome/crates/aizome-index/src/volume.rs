@@ -2,6 +2,7 @@
 //! when a drive comes back somewhere else: its UUID, and where in it the
 //! mount starts (a Btrfs subvolume, a bind mount).
 
+use std::collections::HashSet;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
@@ -13,6 +14,13 @@ pub struct Volume {
     pub key: String,
     /// Where it's mounted.
     pub mount: PathBuf,
+    /// Which part of the filesystem is mounted here (a subvolume or bind mount).
+    pub root: PathBuf,
+    /// The kernel's mount source (for example a device node, or Btrfs's
+    /// `<missing disk>` after an unplug).
+    pub source: String,
+    /// The filesystem UUID from the device's udev links, when it has one.
+    pub uuid: Option<String>,
     pub fstype: String,
     pub label: Option<String>,
     /// Its device number, which other filesystems mounted inside it don't
@@ -21,6 +29,11 @@ pub struct Volume {
 }
 
 impl Volume {
+    /// A Btrfs mount can outlive its backing device and still expose cached entries.
+    pub fn detached(&self) -> bool {
+        detached(&self.fstype, &self.source)
+    }
+
     /// How close a folder's modified time may come to when it was listed
     /// before a change in the same tick could hide behind it: FAT and
     /// exFAT keep times to two seconds, others to a clock tick.
@@ -32,6 +45,34 @@ impl Volume {
     }
 }
 
+fn detached(fstype: &str, source: &str) -> bool {
+    fstype == "btrfs" && matches!(source, "<missing disk>" | r"<missing\040disk>")
+}
+
+/// Visible mount points whose drives were unplugged. A drive picker can
+/// check one mount table without doing a UUID lookup for each place.
+pub fn detached_mounts() -> std::io::Result<HashSet<PathBuf>> {
+    let mounts = std::fs::read_to_string("/proc/self/mountinfo")?;
+    Ok(detached_in(&mounts, |p| std::fs::metadata(p).ok().map(|md| md.dev())))
+}
+
+fn detached_in(mounts: &str, dev_of: impl Fn(&Path) -> Option<u64>) -> HashSet<PathBuf> {
+    mounts
+        .lines()
+        .filter_map(|line| {
+            let (fields, fs) = line.split_once(" - ")?;
+            let mut fs = fs.split(' ');
+            if !detached(fs.next()?, fs.next()?) {
+                return None;
+            }
+            let at = PathBuf::from(unescape(fields.split(' ').nth(4)?));
+            // A valid filesystem may already have been mounted over the stale one.
+            let visible = mount_of(mounts, &at, dev_of(&at)?, &dev_of)?;
+            (visible.mount == at && detached(&visible.fstype, &visible.source)).then_some(at)
+        })
+        .collect()
+}
+
 /// The filesystem `path` (canonical) is on.
 pub fn of(path: &Path) -> std::io::Result<Volume> {
     let dev = std::fs::metadata(path)?.dev();
@@ -39,7 +80,7 @@ pub fn of(path: &Path) -> std::io::Result<Volume> {
     let Some(m) = mount_of(&mountinfo, path, dev, |p| std::fs::metadata(p).ok().map(|m| m.dev())) else {
         return Err(std::io::Error::other(format!("{} isn't on a mounted filesystem", path.display())));
     };
-    let root = if m.root == "/" { String::new() } else { m.root };
+    let root = if m.root == "/" { "" } else { &m.root };
     let by = |dir: &str| -> Option<String> {
         let device = std::fs::canonicalize(&m.source).ok()?;
         std::fs::read_dir(dir).ok()?.flatten().find_map(|e| {
@@ -48,11 +89,11 @@ pub fn of(path: &Path) -> std::io::Result<Volume> {
     };
     let (uuid, label) =
         if m.source.starts_with("/dev/") { (by("/dev/disk/by-uuid"), by("/dev/disk/by-label")) } else { (None, None) };
-    let key = match uuid {
+    let key = match &uuid {
         Some(u) => format!("uuid:{u}{root}"),
         None => format!("dev:{}:{}:{}{root}", libc::major(dev), libc::minor(dev), m.source),
     };
-    Ok(Volume { key, mount: m.mount, fstype: m.fstype, label, dev })
+    Ok(Volume { key, mount: m.mount, root: m.root.into(), source: m.source, uuid, fstype: m.fstype, label, dev })
 }
 
 /// A line of mountinfo.
@@ -144,6 +185,20 @@ fn unescape(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_visible_detached_mounts_are_hidden_from_drive_pickers() {
+        let mounts = r"21 1 0:40 / /media/Old\040Drive rw - btrfs <missing\040disk> rw
+22 1 0:41 / /media/Stick rw - btrfs <missing\040disk> rw
+23 1 8:3 / /media/Stick rw - exfat /dev/sdc1 rw
+24 1 0:42 / /media/Stick1 rw - btrfs /dev/sda1 rw";
+        let detached = detached_in(mounts, |at| match at.to_str()? {
+            "/media/Old Drive" => Some(libc::makedev(0, 43)), // Btrfs subvolume device
+            "/media/Stick" => Some(libc::makedev(8, 3)),
+            _ => panic!("only a missing disk needs a stat"),
+        });
+        assert_eq!(detached, HashSet::from([PathBuf::from("/media/Old Drive")]));
+    }
 
     #[test]
     fn escapes_are_undone_and_a_path_has_a_volume() {

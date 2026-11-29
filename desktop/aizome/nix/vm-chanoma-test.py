@@ -469,3 +469,53 @@ with subtest("a crash starts Chanoma again, saying so, with no core dump"):
     until("Home from the page", lambda: count("chanoma: Home") > homes)
     dumps = machine.succeed("journalctl --no-pager -o cat | grep -c 'dumped core' || true").strip()
     assert dumps == "0", f"{dumps} core dumps"
+
+
+with subtest("a saved games folder follows the USB filesystem when its old mount point is occupied"):
+    old = "/run/media/alice/STICK"
+    folder = old + "/gb"
+    key = "gb/Stick Test (World).gb"
+    config = "/home/alice/.config/aizome/chanoma.json"
+    device = machine.succeed("readlink -e /dev/disk/by-uuid/5717-C000").strip()
+    assert machine.succeed(f"findmnt -rn -o TARGET --source {device}").strip() == old
+
+    # Start with the path-only settings written by previous versions.
+    # Only the stick's test game may be played from the kids' Home.
+    user("systemctl --user stop aizome-chanoma")
+    selected = {
+        "pin": settings["pin"],
+        "pin_length": 4,
+        "setup_done": True,
+        "services": [],
+        "folders": [folder],
+        "games_allowed": [key],
+    }
+    user(f"printf '%s\\n' {shlex.quote(json.dumps(selected))} > {config}")
+    user("systemctl --user start aizome-chanoma")
+    binding = until(
+        "the saved folder has a filesystem identity",
+        lambda: json.loads(machine.succeed(f"cat {config}")).get("folder_volumes", {}).get(folder),
+    )
+    assert binding["uuid"].upper() == "5717-C000", binding
+    found = "of 3 games found in the databases"
+    until("all three games on the stick are indexed", lambda: logged(found))
+    user("systemctl --user stop aizome-chanoma")
+
+    # UDisks chooses a new mount point when the old name is taken. Leave
+    # a readable but smaller collection there, as on the affected HTPC.
+    user(f"udisksctl unmount -b {device} --no-user-interaction")
+    machine.succeed(f"mkdir -p {folder} && touch {folder}/Decoy.gb")
+    user(f"test -f {folder}/Decoy.gb")
+    homes, scans, pads = count("after starting"), count(found), count("is player 1")
+    user("systemctl --user start aizome-chanoma")
+    machine.wait_until_succeeds(f"findmnt -rn --source {device}")
+    mounted = machine.succeed(f"findmnt -rn -o TARGET --source {device}").strip()
+    assert mounted != old, mounted
+    user(f"test -f {shlex.quote(mounted + '/gb/Stick Test (World).gb')}")
+    until("Chanoma reads the three real games at the new mount", lambda: count(found) > scans)
+    until("the controller is ready at Home", lambda: count("after starting") > homes and count("is player 1") > pads)
+    plays = count("chanoma: Playing")
+    pad("tap south")
+    until("the approved game launches from the remounted stick", lambda: count("chanoma: Playing") > plays)
+    recent = json.loads(machine.succeed("cat /home/alice/.local/state/aizome/chanoma/recent.json"))
+    assert recent["items"][0]["key"] == key, recent["items"]
