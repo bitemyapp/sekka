@@ -303,19 +303,12 @@ impl Modal {
     fn grown_ups(&self) -> bool {
         match self {
             Modal::Pin { pin, after } => pin.new || *after == AfterPin::NewPin,
-            Modal::Menu { kind, .. } => matches!(
-                kind,
-                MenuKind::Time
-                    | MenuKind::Remove(_)
-                    | MenuKind::BluetoothDevice
-                    | MenuKind::SetupPause
-                    | MenuKind::KeepDisplay
-            ),
+            Modal::Menu { kind, .. } => kind.grown_ups(),
         }
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MenuKind {
     /// Over a game: keep playing, start again, stop.
     Game,
@@ -336,11 +329,27 @@ pub enum MenuKind {
     BluetoothDevice,
     /// Idle pause while remapping a controller's buttons (cancel, skip, or keep waiting).
     SetupPause,
+    /// Confirm unmounting the particular volume shown in Folders.
+    Unmount(drives::MountedDrive),
     /// A game is taking a long time to start: stop it, or keep waiting.
     Slow,
     /// A display's new resolution or refresh rate: keep it, or go back
     /// (by itself, unanswered).
     KeepDisplay,
+}
+
+impl MenuKind {
+    fn grown_ups(&self) -> bool {
+        matches!(
+            self,
+            Self::Time
+                | Self::Remove(_)
+                | Self::BluetoothDevice
+                | Self::SetupPause
+                | Self::Unmount(_)
+                | Self::KeepDisplay
+        )
+    }
 }
 
 /// What a grown-up may remove from the settings.
@@ -1499,6 +1508,9 @@ impl Chanoma {
                 let (title, subtitle, items) = self.setup_pause_menu();
                 Menu::new(title, &items).with_subtitle(subtitle)
             }
+            MenuKind::Unmount(ref drive) => {
+                Menu::new(format!("Unmount {}?", drive.name), &["Keep mounted", "Unmount volume"])
+            }
             // A start this long is more likely stuck than slow: stopping
             // comes first. The game's name beside, where it fits.
             MenuKind::Slow => {
@@ -1576,15 +1588,7 @@ impl Chanoma {
     fn menu_chosen(&mut self, kind: MenuKind, choice: usize, cx: &mut Cx<Msg>) {
         // A grown-up's menu answers to a grown-up only, however it came to
         // be showing.
-        if matches!(
-            kind,
-            MenuKind::Time
-                | MenuKind::Remove(_)
-                | MenuKind::BluetoothDevice
-                | MenuKind::SetupPause
-                | MenuKind::KeepDisplay
-        ) && !self.is_grownup()
-        {
+        if kind.grown_ups() && !self.is_grownup() {
             return self.close_modal(cx);
         }
         match (kind, choice) {
@@ -1616,6 +1620,13 @@ impl Chanoma {
             (MenuKind::SetupPause, c) => {
                 self.close_modal(cx);
                 self.setup_pause_chosen(c, cx);
+            }
+            (MenuKind::Unmount(drive), choice) => {
+                self.close_modal(cx);
+                self.focus = self.grownups.focus();
+                if choice == 1 {
+                    self.unmount_drive(drive, cx);
+                }
             }
             (MenuKind::Slow, 0) => {
                 self.modal = None;
