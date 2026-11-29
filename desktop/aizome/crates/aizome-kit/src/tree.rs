@@ -289,8 +289,8 @@ impl Tree {
     /// The content widgets scrolled since `before` was taken, split into
     /// regions whose pixels can move (window coordinates) and damage: the
     /// regions that can't move (the widget moved, something else draws
-    /// over them, a scroll inside a scroll; all, unless `can_move`), and
-    /// what stays put over each.
+    /// over them, a scroll inside a scroll; all, unless `can_move`), what
+    /// stays put over each, and the edges under each that the move crosses.
     pub fn take_scrolls(&mut self, before: &Snapshot, can_move: bool) -> (Vec<Moved>, Vec<Rect>) {
         let scrolls = std::mem::take(&mut self.scrolls);
         let mut moved: Vec<Moved> = Vec::new();
@@ -316,7 +316,43 @@ impl Tree {
                 None => moved.push(Moved { node: s.node, rect, delta: s.delta }),
             }
         }
+        // Edges stay put as the content moves over them, but the move takes
+        // a copy of them along: drawn again where they are and where that
+        // landed. (What stays put over the content is drawn again where it
+        // is, above; its widget invalidated it before the move, and that
+        // went along with the pixels.)
+        for m in &moved {
+            for e in self.edges_crossed(m) {
+                push_rect(&mut damage, e);
+                push_rect(&mut damage, m.carried(e));
+            }
+        }
         (moved, damage)
+    }
+
+    /// The edges drawn under the region `m` moves (by its widget and those
+    /// around it, see [`Widget::edges`]) that the move crosses, where they
+    /// are within it. An edge the move runs along lands on itself; where
+    /// another meets it, that one is crossed.
+    fn edges_crossed(&self, m: &Moved) -> Vec<Rect> {
+        let mut out = Vec::new();
+        let mut at = Some(m.node);
+        while let Some(i) = at {
+            let n = &self.nodes[i];
+            let (e, r) = (n.widget.edges(), n.rect);
+            let mut bands = Vec::new();
+            if m.delta.y != 0.0 {
+                bands.push(Rect::new(r.x0, r.y0, r.x1, r.y0 + e.top));
+                bands.push(Rect::new(r.x0, r.y1 - e.bottom, r.x1, r.y1));
+            }
+            if m.delta.x != 0.0 {
+                bands.push(Rect::new(r.x0, r.y0, r.x0 + e.left, r.y1));
+                bands.push(Rect::new(r.x1 - e.right, r.y0, r.x1, r.y1));
+            }
+            out.extend(bands.into_iter().map(|b| b.intersect(m.rect)).filter(|b| b.area() > 0.0));
+            at = n.parent;
+        }
+        out
     }
 
     /// Whether `a` is an ancestor of `b`.

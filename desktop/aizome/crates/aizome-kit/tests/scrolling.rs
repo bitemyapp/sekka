@@ -17,6 +17,8 @@ enum Page {
     Tree,
     Editor,
     Covered,
+    Well,
+    Framed,
 }
 
 struct Pages {
@@ -142,6 +144,46 @@ impl Program for Pages {
                 container(text("Over the list")).padding(8.0).fill(Tone::Raised).border(Edge::Line).center(),
             ]
             .into(),
+            // Rows with nothing under them but the well's fill, flush
+            // against its edge (as Tansu's SMART attributes are), wider
+            // than the well.
+            Page::Well => container(
+                scroll(
+                    column(
+                        (0..80)
+                            .map(|i| {
+                                text(format!("Attribute {i}: a reading wide enough that the well scrolls sideways as well as down"))
+                                    .into()
+                            })
+                            .collect::<Vec<_>>(),
+                    )
+                    .spacing(5.0)
+                    .padding(10.0),
+                )
+                .both()
+                .id("view"),
+            )
+            .fill(Tone::Sunk)
+            .border(Edge::Line)
+            .bevel()
+            .into(),
+            // A table between edges above and below it (as the file
+            // chooser's is).
+            Page::Framed => container(
+                table(
+                    vec![Column::new("Name").width(240.0), Column::new("Size").width(120.0).align_end()],
+                    5_000,
+                    |r, c| -> Element<Msg> {
+                        match c {
+                            0 => text(format!("file-{r:05}.md")).into(),
+                            _ => text(format!("{} KB", r * 13 % 9000)).mono().into(),
+                        }
+                    },
+                )
+                .id("view"),
+            )
+            .edges(Edge::Line, Sides { top: true, right: false, bottom: true, left: false })
+            .into(),
         }
     }
 }
@@ -239,4 +281,55 @@ fn something_drawn_over_a_list_has_it_drawn_whole() {
     let c = scroll_by(&mut h, w, Vec2::new(0.0, 40.0));
     assert_eq!(c.differs, 0.0, "{c:?}");
     assert_eq!(c.moves, 0, "nothing moved under what's over it: {c:?}");
+}
+
+#[test]
+fn a_well_keeps_its_edges_where_they_are() {
+    // The well's edges and highlight lie under the rows' first and last
+    // points: moved with them, each frame would leave a copy across the
+    // rows, a line further in for every step of the scroll.
+    let (mut h, w) = harness(Page::Well);
+    for d in [40.0, 40.0, 13.0, -27.0, -40.0] {
+        moved(scroll_by(&mut h, w, Vec2::new(0.0, d)), 400.0 * (f64::abs(d) + 40.0));
+    }
+    // Sideways, the edges at the sides; and the bars, showing now, stay
+    // over the rows that move under them, as the edges do.
+    for d in [30.0, -12.0] {
+        moved(scroll_by(&mut h, w, Vec2::new(d, 0.0)), 300.0 * (f64::abs(d) + 40.0));
+    }
+    moved(scroll_by(&mut h, w, Vec2::new(0.0, 40.0)), 400.0 * 80.0);
+}
+
+#[test]
+fn a_table_between_edges_keeps_them_where_they_are() {
+    let (mut h, w) = harness(Page::Framed);
+    for d in [40.0, 24.0, 13.0, -27.0] {
+        moved(scroll_by(&mut h, w, Vec2::new(0.0, d)), 400.0 * (f64::abs(d) + 40.0));
+    }
+}
+
+#[test]
+fn edges_stay_put_pixel_for_pixel_at_each_scale() {
+    // Each frame drawn over the last one as it was composed, as a
+    // compositor's buffer is, so that a copy left behind stays and the
+    // next step adds another. (At a fractional scale Sidestep draws a move
+    // that isn't whole pixels again rather than moving it; the testing
+    // platform moves it regardless, so whole scales only.)
+    for scale in [1.0, 2.0] {
+        for page in [Page::Well, Page::Framed] {
+            let mut h = Harness::new(Pages::new(page));
+            let w = h.window();
+            h.focus_window(w, true);
+            h.check_frame_exact(w, scale);
+            let at = h.find_id(w, "view").unwrap().center();
+            for d in [(0.0, 40.0), (0.0, 13.0), (0.0, -27.0), (30.0, 0.0), (0.0, 24.0)] {
+                h.scroll(w, at, Vec2::new(d.0, d.1));
+                let c = h.check_frame_exact(w, scale);
+                assert_eq!(c.differing_pixels, 0, "{page:?} at {scale}, after {d:?}: {c:?}");
+                if scale == 2.0 && d.1 != 0.0 {
+                    assert!(c.moves > 0, "{page:?} at {scale}, after {d:?}: pixels moved: {c:?}");
+                }
+            }
+        }
+    }
 }

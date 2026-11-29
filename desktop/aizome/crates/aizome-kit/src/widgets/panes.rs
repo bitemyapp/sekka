@@ -507,6 +507,10 @@ impl Widget for Toolbar {
         true
     }
 
+    fn edges(&self) -> Padding {
+        Padding { top: 1.0, bottom: 1.0, ..Padding::ZERO }
+    }
+
     fn semantics(&self) -> Option<Semantics> {
         Some(Semantics { role: SemanticRole::Toolbar, ..Default::default() })
     }
@@ -585,6 +589,10 @@ impl Widget for StatusBar {
         true
     }
 
+    fn edges(&self) -> Padding {
+        Padding { top: 1.0, ..Padding::ZERO }
+    }
+
     fn semantics(&self) -> Option<Semantics> {
         Some(Semantics { role: SemanticRole::StatusBar, ..Default::default() })
     }
@@ -643,6 +651,11 @@ impl Widget for FormBox {
         cx.canvas.fill_rect(r, t.chrome());
         draw::border(cx.canvas, r, t.line(), 1.0);
         draw::top(cx.canvas, r.inset(-1.0), t.bevel_hi(), 1.0);
+    }
+
+    fn edges(&self) -> Padding {
+        // An edge all round, the highlight inside the top one.
+        Padding { top: 2.0, ..Padding::all(1.0) }
     }
 
     fn paint_over(&self, cx: &mut PaintCx) {

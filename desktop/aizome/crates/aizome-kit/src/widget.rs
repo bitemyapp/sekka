@@ -17,7 +17,7 @@ use sidestep_ui::{Canvas, Cursor, Ime, KeyEvent, Modifiers, PointerButton, Scrol
 
 use crate::element::{AnyMsg, Common, MsgFn, RawElement};
 use crate::hash::{FxHashMap, PaintHasher};
-use crate::layout::{Align, Constraints, Point, Rect, Size, Vec2};
+use crate::layout::{Align, Constraints, Padding, Point, Rect, Size, Vec2};
 use crate::menu::MenuSpec;
 use crate::platform::Platform;
 use crate::text::{TextCache, TextSpec};
@@ -282,6 +282,17 @@ pub trait Widget: std::any::Any {
     /// How far outside its rectangle it draws (a shadow).
     fn overflow(&self) -> f64 {
         0.0
+    }
+
+    /// How far in from each side of its rectangle it draws edges (borders,
+    /// bevels, a rail): lines of one colour along a side, the whole side
+    /// long. Content that scrolls as pixels moves over what its parents
+    /// drew (flat fills, which move unchanged) and over these, which don't:
+    /// where a move crosses an edge, the kit draws it again where it is and
+    /// where its pixels went. A widget whose children may scroll flush
+    /// against its edges says what they are.
+    fn edges(&self) -> Padding {
+        Padding::ZERO
     }
 
     /// The pointer's shape over it.

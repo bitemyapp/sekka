@@ -416,6 +416,12 @@ stays put over the content, such as bars or a header, drawn again). The
 kit then has Sidestep move those pixels and draws only the strips they
 uncover and what changed; such a widget leaves its scroll offset out of its
 `hash`. The kit's scroll views, lists, tables, outlines and editor do this.
+What lies under the moving content is its parents' drawing, which must move
+unchanged: flat fills do, edges don't. A widget that draws lines along its
+sides inside its rectangle (a border, a bevel) and may hold content flush
+against them says how thick they are with `edges` (the kit's containers,
+sheets, popovers, toolbars, status bars and form boxes do), and the kit
+draws those it crosses again, where they are and where their pixels went.
 
 A widget that lies over others and takes only drags says so with
 `drags_only` (the shell's `drawn(..).drags_only()`, such as the Deskbar's
@@ -573,10 +579,11 @@ The budget is 4 ms from an event to its frame drawn, at 2880 × 1800 (scale 2).
   keep their cached layout) and diffs.
 - Scrolling moves pixels (Sidestep's `Window::scroll`): what was drawn
   moves, and only the strips scrolled into view are drawn, with what
-  changed and what stays put over the content (bars, a table's header). A
-  region isn't moved, and is drawn again, when its widget moved or
-  resized, when something else draws over it (an overlay in a `stack!`, a
-  sheet), or inside another region moving in the same frame.
+  changed and what stays put over the content (bars, a table's header,
+  the edges of what it's in), where it is and where the move took its
+  pixels. A region isn't moved, and is drawn again, when its widget moved
+  or resized, when something else draws over it (an overlay in a
+  `stack!`, a sheet), or inside another region moving in the same frame.
   `AIZOME_NO_PIXEL_SCROLL=1` draws everything again, to compare.
 - A picture drawn at another size than its own is scaled once (the second
   time it's drawn at that size) and copied one to one after; smooth
