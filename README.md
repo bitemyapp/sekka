@@ -12,7 +12,7 @@ Sekka is NixOS with a desktop of its own: **Aizome**, written in Rust from the c
 
 - **Installation takes a whole disk.** Genkan erases the disk you choose. There is no dual boot, manual partitioning, or option to keep an existing operating system, so keep your files elsewhere.
 - **Installing needs an internet connection.** RAID, LVM and offline installation aren't offered.
-- **Choose the image for your processor and turn Secure Boot off.** The PC ISO boots x86_64 machines. The ARM64 installer candidate is for computers with 64-bit Arm UEFI firmware and hardware supported by the shipped Linux kernel. Testing on Snapdragon X2 Elite mini PCs is pending.
+- **Choose the image for your processor and turn Secure Boot off.** The PC ISO boots x86_64 machines. The ARM64 installer candidate is for computers with 64-bit Arm UEFI firmware and hardware supported by the shipped Linux kernel. ASUS Ascent QN10 owners can try an experimental boot entry. Physical testing is pending.
 - **Generations aren't backups.** They return you to an earlier system, not to earlier documents. Btrfs is available without automatic filesystem snapshots.
 
 Googlebook images are temporarily unavailable. The PC ISO does not support
@@ -260,10 +260,12 @@ Sekka ships as nightly ISOs for x86_64 PCs. An ISO is published only after that 
 
 For the ARM64 candidate, open Kakehashi, choose the downloaded `.iso` file
 and select the USB drive. Kakehashi writes the whole image and reads it back
-to verify it. Boot the USB entry in the mini PC's UEFI menu. In the live
-desktop, check the display, keyboard, network and internal drive before
-allowing Genkan to erase a disk. The generic installer relies on the firmware
-to describe the board to Linux. Apple Silicon Macs need their own boot chain.
+to verify it. Boot the USB entry in the mini PC's UEFI menu. If the model
+label says **ASUS Ascent QN10**, choose the QN10 entry in Sekka's boot menu.
+On other ARM64 machines choose the default entry. In the live desktop, check the display, keyboard, network and internal drive before
+allowing Genkan to erase a disk. Keep a copy of your factory recovery
+media and firmware. Audio and compute accelerators on the QN10 can need
+additional ASUS firmware. Apple Silicon Macs need their own boot chain.
 See [the ARM64 build and hardware notes](DEVELOPERS.md#arm64-uefi-install-media).
 
 To put a nightly on a USB drive, [Kakehashi](apps/kakehashi/README.md) lists them, downloads and checks the one you pick, writes it, and reads every byte back, on Linux, macOS or Windows. On Sekka, install it from **Yukimi → Discover**; its macOS and Windows builds are GitHub workflow artifacts. Any tool that writes a raw disk image also works.

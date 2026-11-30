@@ -5,7 +5,8 @@
   pkgs,
   source,
   fonts,
-  applicationIds,
+  applicationCatalog,
+  cacheApplications ? true,
 }:
 let
   # Import through a path when the source is one (this checkout's
@@ -15,5 +16,9 @@ let
   root = source.outPath or source;
 in
 import (if builtins.isPath root then root + "/nix/package.nix" else "${root}/nix/package.nix") {
-  inherit pkgs fonts applicationIds;
+  inherit pkgs fonts;
+  applicationIds = map (app: app.id) applicationCatalog.catalog;
+  preloadedApplicationIds = map (app: app.id) (
+    pkgs.lib.optionals cacheApplications applicationCatalog.preloaded
+  );
 }

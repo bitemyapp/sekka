@@ -1,5 +1,6 @@
 """Verify the USB partition layout and optical boot record on the finished ISO."""
 
+import filecmp
 import json
 from pathlib import Path
 import struct
@@ -15,7 +16,7 @@ def require(condition, message):
         raise ValueError(message)
 
 
-def verify(path, label):
+def verify(path, label, *board_files):
     with path.open("rb") as image:
         def read_at(offset, size):
             image.seek(offset)
@@ -75,6 +76,23 @@ def verify(path, label):
         subprocess.run(["mcopy", "-i", f"{path}@@{esp_start * 512}",
                         "::/EFI/BOOT/BOOTAA64.EFI", loader], check=True)
         data = loader.read_bytes()
+        if board_files:
+            kernel, initrd = board_files
+            root = Path(tmp)
+            # Compare the final ISO's board kernel, stage 1 and GRUB configs
+            # with the selected specialisation and the removable-media ESP.
+            subprocess.run(["xorriso", "-osirrox", "on", "-indev", path,
+                            "-extract", "/EFI/BOOT/grub.cfg", root / "iso.cfg",
+                            "-extract", "/boot/dtb/qcom/glymur-asus-ascent-qn10.dtb", root / "board.dtb",
+                            "-extract", f"/boot/{kernel}", root / "kernel",
+                            "-extract", f"/boot/{initrd}", root / "initrd"], check=True)
+            subprocess.run(["mcopy", "-i", f"{path}@@{esp_start * 512}",
+                            "::/EFI/BOOT/grub.cfg", root / "esp.cfg"], check=True)
+            for actual, expected in [("iso.cfg", root / "esp.cfg"), ("kernel", kernel), ("initrd", initrd)]:
+                require(filecmp.cmp(root / actual, expected, shallow=False),
+                        f"ASUS boot file mismatch: {actual}")
+            compatible = subprocess.check_output(["fdtget", root / "board.dtb", "/", "compatible"], text=True)
+            require(compatible.split() == ["asus,ascent-qn10", "qcom,glymur"], "unexpected ASUS DTB")
     require(data[:2] == b"MZ", "invalid EFI executable")
     pe, = struct.unpack_from("<I", data, 0x3C)
     require(data[pe:pe + 4] == b"PE\0\0", "invalid PE signature")
@@ -87,4 +105,4 @@ def verify(path, label):
 
 
 if __name__ == "__main__":
-    print(json.dumps(verify(Path(sys.argv[1]), sys.argv[2])))
+    print(json.dumps(verify(Path(sys.argv[1]), *sys.argv[2:])))

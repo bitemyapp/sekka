@@ -14,7 +14,8 @@ let
   calamares = import ../nix/calamares.nix {
     inherit pkgs;
     source = inputs.calamares;
-    applicationIds = map (app: app.id) applicationCatalog.catalog;
+    inherit applicationCatalog;
+    inherit (config.respin) cacheApplications;
     fonts = inputs.aizome.packages.${pkgs.stdenv.hostPlatform.system}.fonts;
   };
   diagnostics = import ../nix/live-diagnostics.nix { inherit pkgs; };
@@ -26,6 +27,7 @@ let
   applicationCatalog = import ../nix/applications.nix { inherit inputs system; };
   references = import ../nix/reference-systems.nix {
     inherit inputs applicationCatalog system;
+    redistributable = pkgs.stdenv.hostPlatform.isAarch64;
     desktops = config.respin.referenceDesktops;
   };
   settings =
@@ -40,6 +42,7 @@ let
 in
 {
   imports = [
+    ./asus-ascent-qn10.nix
     ./cargo-geiger-fix.nix
     ./discord-fix.nix
     ./portal-fixes.nix
@@ -193,7 +196,6 @@ in
       # preserved, as installed systems do (calamares.nvidia).
       powerManagement.enable = true;
     };
-    nixpkgs.config.allowUnfree = true;
     services.libinput.enable = true;
     # Compressed RAM swap for the live session, with CachyOS's zram values.
     # Evaluating a desktop system needs a few GiB, and the live store itself
@@ -254,6 +256,15 @@ in
     isoImage.prependToMenuLabel = "${config.boot.kernelPackages.kernel.version} Aizome (default) | ";
     isoImage.appendToMenuLabel = lib.mkForce "";
     isoImage.configurationName = lib.mkForce null;
+    # Only this entry supplies the ASUS Ascent's device tree. The public ARM
+    # builder installs it in every GRUB variant of this specialisation.
+    specialisation.asus_ascent_qn10 = lib.mkIf pkgs.stdenv.hostPlatform.isAarch64 {
+      configuration = { config, lib, ... }: {
+        calamares.asusAscentQn10.enable = true;
+        isoImage.prependToMenuLabel = lib.mkForce "ASUS Ascent QN10 | ${config.boot.kernelPackages.kernel.version} Aizome | ";
+        boot.kernelParams = [ "sekka.board=asus-ascent-qn10" ];
+      };
+    };
     specialisation.lts_kernel.configuration =
       {
         config,

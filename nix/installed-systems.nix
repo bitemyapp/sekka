@@ -28,19 +28,10 @@ let
       // arguments
     );
   desktops = reference installer.config.respin.referenceDesktops { };
-  # The catalog's `unfree` flag says what is unfree: a package with
-  # no licence (Superluminal) tells nothing. An unfree application
-  # comes only when each of its packages names licences that all
-  # let anyone redistribute it (Steam; not Chrome or VS Code).
-  redistributes = import ./redistributable.nix { inherit lib; };
-  redistributable =
-    app:
-    !(app.unfree or false)
-    || builtins.all (package: (package.meta.license or [ ]) != [ ] && redistributes package) (
-      applicationCatalog.packageList app
-    );
   applications = reference [ "plasma" ] {
-    applications = map (app: app.id) (builtins.filter redistributable applicationCatalog.catalog);
+    applications = map (app: app.id) (
+      builtins.filter applicationCatalog.redistributable applicationCatalog.catalog
+    );
   };
   first = builtins.head installer.config.respin.referenceDesktops;
   nvidia =
