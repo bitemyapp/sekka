@@ -369,7 +369,9 @@ Notes for client authors:
   doesn't change stays blank until it does. The session check
   (`nix/vm-test.nix`) makes that pause land while Aizome holds a
   session's first frame (`aizomectl debug-hold-copy`), reads live, and
-  times a still window's change after a 3 s pause. A
+  times a still window's change after a 3 s pause. Where each of the
+  patch's commits stands upstream is in `docs/upstream/xdg-desktop-portal-wlr`
+  at the repository's root. A
   session that has shown frames for a
   second is a share (reported then, from a timer: an IPC event at the
   first frame, while the portal and the app's PipeWire stream were still
