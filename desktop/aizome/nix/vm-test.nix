@@ -407,7 +407,12 @@ pkgs.testers.runNixOSTest {
         # A window that doesn't change, the frame held released while the
         # stream is paused: Aizome copies a session's later frames only
         # once its source changes, so the reader sees this one or nothing.
-        machine.succeed(alice("aizomectl spawn -- foot --app-id=still sh -c 'echo still; exec sleep 600'"))
+        # It changes only when told to, through a FIFO.
+        repaint = "/run/user/1000/still-repaint"
+        machine.succeed(alice(f"mkfifo {repaint}"))
+        machine.succeed(alice(
+            f"aizomectl spawn -- foot --app-id=still sh -c 'echo still; cat {repaint}; exec sleep 600'"
+        ))
         until("the still window", lambda: any(w["app_id"] == "still" for w in ipc("windows")["windows"]))
         machine.sleep(1)
         still = next(w for w in ipc("windows")["windows"] if w["app_id"] == "still")
@@ -419,6 +424,17 @@ pkgs.testers.runNixOSTest {
 
         text = share("live-still-window", 2, click_still, seconds=5, least=1, flags="--live --pause-first paused")
         assert "exit 0" in text and "first frame held" in text, text
+        no_shares()
+
+        # The same, paused 3 s after the release, then the window changes
+        # once its frame came: a reader that waits on the clock must show
+        # the change at once, not hold it for as long as the pause lasted
+        # (the frame kept over the pause goes out stamped as it's queued).
+        # Under WirePlumber's 5 s: a stream idle that long is suspended,
+        # its buffers removed, and the kept frame with them.
+        flags = f'--live --pause-first paused --pause-seconds 3 --repaint "echo changed > {repaint}"'
+        text = share("live-still-repaint", 2, click_still, seconds=5, least=2, flags=flags)
+        assert "exit 0" in text and "repainted: the next frame" in text, text
         machine.succeed(f"kill {still['pid']}")
         no_shares()
 

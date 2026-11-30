@@ -56,7 +56,13 @@ let
   # 0.9 series only, lets a capture in flight finish through the pause and
   # queues its frame on resuming: cancelled, a frame Aizome had already
   # copied was lost, and as Aizome sends a session's later frames only on
-  # a change, a static window stayed blank. The 0.8 series stays for a
+  # a change, a static window stayed blank. A fifth stops the callers that
+  # queue a buffer from using the cast when queuing it destroyed the cast
+  # (a y-inverted wlr-screencopy frame). A sixth stamps a frame kept over a
+  # pause as it's queued: stamped when it was copied, a consumer syncing to
+  # the stamps held the next frame back as long as the pause lasted. A
+  # pause of WirePlumber's suspend timeout (5 s) or longer still loses the
+  # kept frame with its buffer. The 0.8 series stays for a
   # Nixpkgs that still has 0.8 (main's lock until the nightly moves it),
   # and goes once nothing does.
   xdg-desktop-portal-wlr = pkgs.xdg-desktop-portal-wlr.overrideAttrs (old: {

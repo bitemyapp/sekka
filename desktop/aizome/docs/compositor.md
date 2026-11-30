@@ -357,14 +357,19 @@ Notes for client authors:
   capture's buffer, where 0.8 and 0.9.0 queue that buffer unfilled with a
   timestamp of zero, after which a reader syncing to the timestamps
   (GStreamer's `pipewiresrc`) stalled after one frame. With 0.9 a capture
-  in flight then runs on, and its frame is queued as the stream resumes
-  (a buffer not yet captured into is captured into then). The 0.8 series
+  in flight then runs on, and its frame is queued as the stream resumes,
+  stamped then (a buffer not yet captured into is captured into then).
+  Stamped when Aizome copied it, such a reader would hold the next frame
+  back for as long as the pause lasted. A pause of 5 s or more (WirePlumber
+  suspends a stream idle that long, removing its buffers) still loses the
+  kept frame. The 0.8 series
   cancels that capture instead: if Aizome had already copied the frame,
   its `ready` is lost, the portal captures again on the same session, and
   as only a session's first frame comes at once, a window or screen that
   doesn't change stays blank until it does. The session check
   (`nix/vm-test.nix`) makes that pause land while Aizome holds a
-  session's first frame (`aizomectl debug-hold-copy`), and reads live. A
+  session's first frame (`aizomectl debug-hold-copy`), reads live, and
+  times a still window's change after a 3 s pause. A
   session that has shown frames for a
   second is a share (reported then, from a timer: an IPC event at the
   first frame, while the portal and the app's PipeWire stream were still
