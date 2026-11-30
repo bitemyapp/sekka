@@ -2,11 +2,14 @@
 # SPDX-License-Identifier: MIT
 [[ $- == *i* && -z ${_hotaru_bash_loaded-} ]] || return
 _hotaru_bash_loaded=1
+_hotaru_last_pwd=
 
 _hotaru_prompt() {
     builtin local "result=$?" "path=${PWD-}" "host=${HOSTNAME-}"
-    builtin local LC_ALL=C encoded= char hex index
-    if [[ $path == /* && $path != "${_hotaru_last_pwd-}" && ${#path} -le 4096 && $host != *[!a-zA-Z0-9.-]* && -n $host ]]; then
+    builtin local LC_ALL=C
+    [[ $path == /* && ${#path} -le 4096 && $host != *[!a-zA-Z0-9.-]* && -n $host ]] || return "$result"
+    if [[ $path != "$_hotaru_last_pwd" ]]; then
+        builtin local encoded= char hex index
         # Percent-encode bytes, including '%' and control bytes. URI text can
         # never terminate OSC or inject another terminal control sequence.
         for ((index=0; index<${#path}; index++)); do
@@ -16,9 +19,11 @@ _hotaru_prompt() {
                 *) builtin printf -v hex '%%%02X' "'$char"; encoded+=$hex ;;
             esac
         done
-        builtin printf '\033]7;file://%s%s\007' "$host" "$encoded" > /dev/tty
+        _hotaru_encoded_pwd=$encoded
         _hotaru_last_pwd=$path
     fi
+    # A nested shell may have reported a different cwd since our last prompt.
+    builtin printf '\033]7;file://%s%s\007' "$host" "$_hotaru_encoded_pwd" > /dev/tty
     return "$result"
 }
 

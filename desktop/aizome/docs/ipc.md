@@ -337,7 +337,7 @@ Handled by the compositor:
 | ❖⇧[, ❖⇧] | `previous-tab`, `next-tab` (in tab order, wrapping round) |
 | ⌃⇧❖[, ⌃⇧❖] | `move-tab-left`, `move-tab-right` (the showing tab, stopping at the ends) |
 | ⌃❖F | `fullscreen` |
-| ❖Return | `terminal` (the default terminal, Hotaru unless Settei's Default Apps names another, in the Desk's folder) |
+| ❖Return | `terminal` (open the default terminal in the Desk's folder, or a tab in the active pane's directory when Hotaru is the default and is already running) |
 | ❖⇧3 | `screenshot-screen` |
 | ❖⇧4, Print | `screenshot-area` (a rubber band; Space picks a window; Esc cancels) |
 | XF86Switch_VT_N | `vt-N` |

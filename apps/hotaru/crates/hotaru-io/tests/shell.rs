@@ -30,8 +30,8 @@ fn actual_shell_startup() {
     let fish = std::env::var_os("HOTARU_TEST_FISH")
         .expect("HOTARU_TEST_FISH must name the real Fish binary");
     let shells = [
-        ("bash", "/usr/bin/bash".into()),
-        ("zsh", "/usr/bin/zsh".into()),
+        ("bash", "bash".into()),
+        ("zsh", "zsh".into()),
         ("fish", fish),
     ];
     for (name, shell) in shells {
@@ -81,10 +81,18 @@ fn actual_shell_startup() {
             )
             .unwrap();
             let script = home.join("commands");
-            let text = format!(
-                "cd '{}'\nfalse\nprintf 'FINAL_TERM:%s:%s:%s\\n' \"$TERM\" \"$TERM_PROGRAM\" \"$TERM_PROGRAM_VERSION\"\nprintf 'HOOK:%s\\n' \"$_hotaru_{name}_loaded\"\nprintf 'PRESERVED:%s:%s\\n' \"$ENV\" \"$BASH_ENV\"\nexit 0\n",
+            let mut text = format!(
+                "cd '{}'\nfalse\nprintf 'FINAL_TERM:%s:%s:%s\\n' \"$TERM\" \"$TERM_PROGRAM\" \"$TERM_PROGRAM_VERSION\"\nprintf 'HOOK:%s\\n' \"$_hotaru_{name}_loaded\"\nprintf 'PRESERVED:%s:%s\\n' \"$ENV\" \"$BASH_ENV\"\n",
                 cwd.display()
             );
+            if mode == "integrated" {
+                // A child shell reports its own directory, then exits. The
+                // parent is still in the directory it reported before that.
+                text.push_str(
+                    "sh -c 'cd / && printf \"\\033]7;file://localhost%s\\007\" \"$PWD\"'\n",
+                );
+            }
+            text.push_str("exit 0\n");
             std::fs::write(&script, text).unwrap();
             let output = Command::new(std::env::current_exe().unwrap())
                 .args(["--ignored", "--exact", "shell_child", "--nocapture"])
@@ -132,6 +140,15 @@ fn actual_shell_startup() {
                 assert!(text.contains("HOOK:1\r\n"), "{name} hook absent: {text}");
                 assert!(text.contains("\x1b]7;file://"), "{name}: {text}");
                 assert!(text.contains("/a%20b%25%C3%A9\x07"), "{name}: {text}");
+                if mode == "integrated" {
+                    let (_, after_child) = text
+                        .split_once("\x1b]7;file://localhost/\x07")
+                        .expect("child should report its working directory");
+                    assert!(
+                        after_child.contains("/a%20b%25%C3%A9\x07"),
+                        "{name} left the child's directory active at the parent prompt: {after_child}"
+                    );
+                }
                 if name != "fish" {
                     assert!(text.contains("USER_PROMPT:1"), "{name} status: {text}");
                 }
