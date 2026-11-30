@@ -353,11 +353,19 @@ Notes for client authors:
   over (and the older is never answered) instead of a `duplicate_frame`
   error ending its connection. The NixOS module's portal is patched not
   to (`nix/xdg-desktop-portal-wlr-captures.patch`, and its `-0.8` series
-  for a Nixpkgs still on 0.8): it cancels a capture when its stream pauses
-  and captures into the same buffer on resuming, where 0.8 and 0.9.0 queue
-  that buffer unfilled with a timestamp of zero, after
-  which a reader syncing to the timestamps (GStreamer's `pipewiresrc`)
-  stalled after one frame. A session that has shown frames for a
+  for a Nixpkgs still on 0.8). When its stream pauses it keeps the
+  capture's buffer, where 0.8 and 0.9.0 queue that buffer unfilled with a
+  timestamp of zero, after which a reader syncing to the timestamps
+  (GStreamer's `pipewiresrc`) stalled after one frame. With 0.9 a capture
+  in flight then runs on, and its frame is queued as the stream resumes
+  (a buffer not yet captured into is captured into then). The 0.8 series
+  cancels that capture instead: if Aizome had already copied the frame,
+  its `ready` is lost, the portal captures again on the same session, and
+  as only a session's first frame comes at once, a window or screen that
+  doesn't change stays blank until it does. The session check
+  (`nix/vm-test.nix`) makes that pause land while Aizome holds a
+  session's first frame (`aizomectl debug-hold-copy`), and reads live. A
+  session that has shown frames for a
   second is a share (reported then, from a timer: an IPC event at the
   first frame, while the portal and the app's PipeWire stream were still
   starting, left the stream stuck after one frame in the VM): IPC `shares`
@@ -655,8 +663,10 @@ nix develop .#aizome --command cargo test -p aizome-comp
   several changes and none without one, into wl_shm under pixman and GLES
   and into a dmabuf on the render node; a window's content alone, new
   constraints on a resize and a stop when it closes; a second frame
-  taking over from the first; shares reported (`shares`,
-  `shares-changed`) and stopped (`stop-share`).
+  taking over from the first; a first frame held (`debug-hold-copy`)
+  until released, and one destroyed while held never answered, the
+  session's next frame then waiting for a change; shares reported
+  (`shares`, `shares-changed`) and stopped (`stop-share`).
 - `tests/focus.rs`: a shell-like wayland-client (layer surfaces and their
   popups): exclusive and on-demand keyboard interactivity, grabbing menus
   getting the keys and giving them back, menus closing for an exclusive

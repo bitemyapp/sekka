@@ -45,16 +45,20 @@ let
     chooser_type=dmenu
     chooser_cmd=${cfg.package}/bin/aizome-share-picker
   '';
-  # The portal's captures, patched: one in flight when the stream pauses
-  # (as it does once while a consumer links) is cancelled and its buffer
+  # The portal's captures, patched: when the stream pauses (as it does once
+  # while a consumer links, often during the first capture) its buffer is
   # kept, rather than queued unfilled with a timestamp of zero, after which
   # a consumer that syncs to the timestamps stalls; a frame's late events no
   # longer land on the capture after it; and closing a stalled share no
   # longer frees the retry timer twice. 0.9.0 cancels a frame in flight
   # only once its buffer is back with PipeWire, and still has the other
-  # two, so the same three changes are rebased onto it. The 0.8 series
-  # stays for a Nixpkgs that still has 0.8 (main's lock until the nightly
-  # moves it), and goes once nothing does.
+  # two, so the same three changes are rebased onto it. A fourth, in the
+  # 0.9 series only, lets a capture in flight finish through the pause and
+  # queues its frame on resuming: cancelled, a frame Aizome had already
+  # copied was lost, and as Aizome sends a session's later frames only on
+  # a change, a static window stayed blank. The 0.8 series stays for a
+  # Nixpkgs that still has 0.8 (main's lock until the nightly moves it),
+  # and goes once nothing does.
   xdg-desktop-portal-wlr = pkgs.xdg-desktop-portal-wlr.overrideAttrs (old: {
     patches = (old.patches or [ ]) ++ [
       (

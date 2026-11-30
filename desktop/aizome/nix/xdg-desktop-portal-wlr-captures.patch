@@ -1,7 +1,7 @@
 From c582871051e851e70b882679387b610f34c5b5cb Mon Sep 17 00:00:00 2001
 From: Chris Allen <callen.23dc@gmail.com>
 Date: Tue, 20 Oct 2026 15:04:34 -0500
-Subject: [PATCH 1/3] screencast: forget the retry timer when destroying the
+Subject: [PATCH 1/4] screencast: forget the retry timer when destroying the
  cast
 
 xdpw_screencast_instance_destroy() frees every timer of the cast,
@@ -35,7 +35,7 @@ index 567bcac..9b5d78d 100644
 From 76a8bde7925a3c3f63a48daefd4e8e3b7bd19a8b Mon Sep 17 00:00:00 2001
 From: Chris Allen <callen.23dc@gmail.com>
 Date: Tue, 20 Oct 2026 15:05:12 -0500
-Subject: [PATCH 2/3] screencast: cancel a capture before its buffer goes back
+Subject: [PATCH 2/4] screencast: cancel a capture before its buffer goes back
  to PipeWire
 
 0.9.0 cancels the frame in flight once its buffer has gone back to
@@ -190,7 +190,7 @@ index d109f8c..b94223d 100644
 From c93244f77bb33d178bd7ebbdc69fde10747fbd33 Mon Sep 17 00:00:00 2001
 From: Chris Allen <callen.23dc@gmail.com>
 Date: Tue, 20 Oct 2026 15:05:44 -0500
-Subject: [PATCH 3/3] screencast: keep a paused capture's buffer instead of
+Subject: [PATCH 3/4] screencast: keep a paused capture's buffer instead of
  queuing it
 
 When the stream pauses in the middle of a capture, the PAUSED handler
@@ -245,6 +245,186 @@ index a74fa48..c9018e6 100644
  		break;
  	}
  }
+-- 
+2.56.0
+
+
+From c1a3c5b51027322662bcae157c26fe35f8ec1a1f Mon Sep 17 00:00:00 2001
+From: Chris Allen <cma@bitemyapp.com>
+Date: Mon, 30 Nov 2026 12:15:55 -0600
+Subject: [PATCH 4/4] screencast: let a pause keep a capture in flight
+
+A pause cancelled the capture in flight, frame and all. The compositor
+may have copied that frame already, and its ready then never reaches
+us: a destroyed frame's events are dropped. On resuming, the stream
+captures again into the same buffer, on the same capture session. An
+ext-image-copy-capture compositor owes a session's later frames only
+once its source changes, so for a static window or screen that capture
+waits, and the consumer sees nothing until something repaints. The
+pause usually comes as a consumer links, while the first frame is in
+flight.
+
+Let a pause drop only a capture scheduled for later (the frame rate's
+timer). A capture in flight runs to its end: ready or failed while the
+stream is paused, its frame is destroyed and the buffer kept, filled or
+not, with nothing queued and no cycle triggered. When the stream
+resumes, a filled buffer is queued and the graph triggered; a buffer
+still being captured is left to its ready, which queues it as usual;
+a buffer with no capture is captured into, as before.
+
+completed still starts false for each capture: a buffer is only
+captured into fresh from the stream, or kept unfilled. A buffer
+PipeWire removes while kept goes with its capture, as before.
+---
+ include/wlr_screencast.h             |  2 ++
+ src/screencast/ext_image_copy.c      | 14 ++++++++++++--
+ src/screencast/pipewire_screencast.c | 21 ++++++++++++++++-----
+ src/screencast/wlr_screencast.c      | 20 ++++++++++++++++++--
+ src/screencast/wlr_screencopy.c      |  6 ++++++
+ 5 files changed, 54 insertions(+), 9 deletions(-)
+
+diff --git a/include/wlr_screencast.h b/include/wlr_screencast.h
+index 24f7ca1..ab1b8ec 100644
+--- a/include/wlr_screencast.h
++++ b/include/wlr_screencast.h
+@@ -25,6 +25,8 @@ bool xdpw_wlr_target_from_data(struct xdpw_screencast_context *ctx, struct xdpw_
+ 		struct xdpw_screencast_restore_data *data);
+ 
+ void xdpw_wlr_frame_capture(struct xdpw_screencast_instance *cast);
++void xdpw_wlr_frame_unschedule(struct xdpw_screencast_instance *cast);
++bool xdpw_wlr_frame_pending(struct xdpw_screencast_instance *cast);
+ void xdpw_wlr_frame_cancel(struct xdpw_screencast_instance *cast);
+ int xdpw_wlr_session_init(struct xdpw_screencast_instance *cast);
+ void xdpw_wlr_session_close(struct xdpw_screencast_instance *cast);
+diff --git a/src/screencast/ext_image_copy.c b/src/screencast/ext_image_copy.c
+index 8b2c256..f04d9a1 100644
+--- a/src/screencast/ext_image_copy.c
++++ b/src/screencast/ext_image_copy.c
+@@ -209,11 +209,17 @@ static void ext_frame_ready(void *data,
+ 
+ 	struct xdpw_buffer *buffer = cast->current_frame.xdpw_buffer;
+ 	cast->current_frame.completed = true;
+-	xdpw_pwr_enqueue_buffer(cast);
+ 	if (buffer) {
+-		// Clear damage for the buffer that was just submitted
++		// Clear damage for the buffer that now holds the frame
+ 		buffer->damage.size = 0;
+ 	}
++	if (!cast->pwr_stream_state) {
++		// The stream paused while the frame was in flight: keep the buffer,
++		// and queue it when the stream resumes
++		logprint(DEBUG, "ext: frame ready while paused, kept for resuming");
++		return;
++	}
++	xdpw_pwr_enqueue_buffer(cast);
+ 	cast->current_frame.damage.size = 0;
+ 	pw_stream_trigger_process(cast->stream);
+ }
+@@ -235,6 +241,10 @@ static void ext_frame_failed(void *data,
+ 		return;
+ 	case EXT_IMAGE_COPY_CAPTURE_FRAME_V1_FAILURE_REASON_BUFFER_CONSTRAINTS:
+ 		logprint(ERROR, "ext: frame capture failed: buffer constraint mismatch");
++		if (!cast->pwr_stream_state) {
++			// Paused: keep the buffer, to capture into on resuming
++			return;
++		}
+ 		xdpw_pwr_enqueue_buffer(cast);
+ 		return;
+ 	case EXT_IMAGE_COPY_CAPTURE_FRAME_V1_FAILURE_REASON_STOPPED:
+diff --git a/src/screencast/pipewire_screencast.c b/src/screencast/pipewire_screencast.c
+index c9018e6..46bfbb6 100644
+--- a/src/screencast/pipewire_screencast.c
++++ b/src/screencast/pipewire_screencast.c
+@@ -390,12 +390,18 @@ static void pwr_handle_stream_state_changed(void *data,
+ 	switch (state) {
+ 	case PW_STREAM_STATE_STREAMING:
+ 		cast->pwr_stream_state = true;
+-		if (cast->current_frame.pw_buffer) {
+-			// Kept from before a pause, which cancelled its capture
+-			xdpw_wlr_frame_capture(cast);
+-		} else {
++		if (!cast->current_frame.pw_buffer) {
++			pw_stream_trigger_process(cast->stream);
++		} else if (cast->current_frame.completed) {
++			// Kept from before a pause: captured while the stream was paused
++			xdpw_pwr_enqueue_buffer(cast);
++			cast->current_frame.damage.size = 0;
+ 			pw_stream_trigger_process(cast->stream);
++		} else if (!xdpw_wlr_frame_pending(cast)) {
++			// Kept from before a pause, which came before its capture began
++			xdpw_wlr_frame_capture(cast);
+ 		}
++		// Otherwise its capture is still in flight, and queues it when ready
+ 		break;
+ 	default:
+ 		cast->pwr_stream_state = false;
+@@ -404,7 +410,12 @@ static void pwr_handle_stream_state_changed(void *data,
+ 		// would go out flagged corrupted and stamped with the last frame's
+ 		// time, zero before the first frame, and a consumer that syncs to
+ 		// the stamps would then wait as long as the clock has run.
+-		xdpw_wlr_frame_cancel(cast);
++		// A capture in flight runs to the end: the compositor may have
++		// copied it already, and then owes the session no other frame until
++		// its source changes. Destroyed, it would lose that frame's ready,
++		// and a static window would stay blank. Only a capture scheduled
++		// for later is dropped.
++		xdpw_wlr_frame_unschedule(cast);
+ 		break;
+ 	}
+ }
+diff --git a/src/screencast/wlr_screencast.c b/src/screencast/wlr_screencast.c
+index 1f89f2c..d2ccf6f 100644
+--- a/src/screencast/wlr_screencast.c
++++ b/src/screencast/wlr_screencast.c
+@@ -53,12 +53,28 @@ void xdpw_wlr_frame_capture(struct xdpw_screencast_instance *cast) {
+ 	}
+ }
+ 
++// Drops a capture scheduled for later, and leaves one in flight alone.
++void xdpw_wlr_frame_unschedule(struct xdpw_screencast_instance *cast) {
++	xdpw_destroy_timer(cast->capture_timer);
++	cast->capture_timer = NULL;
++}
++
++// Whether a capture into the current buffer waits on the compositor.
++bool xdpw_wlr_frame_pending(struct xdpw_screencast_instance *cast) {
++	if (cast->ctx->ext_image_copy_capture_manager
++			&& cast->ctx->ext_output_image_capture_source_manager) {
++		return cast->ext_session.frame != NULL;
++	} else if (cast->ctx->screencopy_manager) {
++		return cast->wlr_session.wlr_frame != NULL;
++	}
++	return false;
++}
++
+ // Stops the capture into the current buffer, scheduled or in flight, so that
+ // the buffer can go back to PipeWire. A destroyed frame's events are never
+ // dispatched, so a late ready or failed can't act on the next capture.
+ void xdpw_wlr_frame_cancel(struct xdpw_screencast_instance *cast) {
+-	xdpw_destroy_timer(cast->capture_timer);
+-	cast->capture_timer = NULL;
++	xdpw_wlr_frame_unschedule(cast);
+ 
+ 	if (cast->ctx->ext_image_copy_capture_manager
+ 			&& cast->ctx->ext_output_image_capture_source_manager) {
+diff --git a/src/screencast/wlr_screencopy.c b/src/screencast/wlr_screencopy.c
+index b94223d..a52d8f5 100644
+--- a/src/screencast/wlr_screencopy.c
++++ b/src/screencast/wlr_screencopy.c
+@@ -34,7 +34,13 @@ static void wlr_frame_finish(struct xdpw_screencast_instance *cast) {
+ 
+ // Ends the current capture cycle: hand the buffer back to PipeWire and drop
+ // the wlr frame. We drive the graph, so ask for the next cycle ourselves.
++// While the stream is paused, keep the buffer instead: the stream queues it,
++// or captures into it again, when it resumes.
+ static void wlr_frame_done(struct xdpw_screencast_instance *cast) {
++	if (!cast->pwr_stream_state) {
++		wlr_frame_finish(cast);
++		return;
++	}
+ 	xdpw_pwr_enqueue_buffer(cast);
+ 	wlr_frame_finish(cast);
+ 	pw_stream_trigger_process(cast->stream);
 -- 
 2.56.0
 
