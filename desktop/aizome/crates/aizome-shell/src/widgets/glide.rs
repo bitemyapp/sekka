@@ -105,6 +105,13 @@ impl Track {
     pub fn done(&self, now: Instant) -> bool {
         self.from == self.to || now.saturating_duration_since(self.start) >= self.length
     }
+
+    /// Keep text on device pixels in flight. The endpoints use their exact
+    /// logical positions so adjacent rows share a hit-test boundary at every scale.
+    fn shown(&self, now: Instant, scale: f64) -> f64 {
+        let y = self.at(now);
+        if y == self.from || y == self.to { y } else { (y * scale).round() / scale }
+    }
 }
 
 /// What a glide remembers of each child: how it's moving, and the last
@@ -139,7 +146,7 @@ fn next(
             (track, Some(generation))
         }
         Way::Drop { .. } | Way::Ease => match old {
-            Some((t, _)) if t.to == y => (t, dropped),
+            Some((t, _)) if t.to == y && !length.is_zero() => (t, dropped),
             Some((t, _)) if ease && !length.is_zero() => {
                 (Track { from: t.at(now), to: y, start: now, length }, dropped)
             }
@@ -173,8 +180,7 @@ impl Widget for GlideWidget {
         let mut kept = HashMap::with_capacity(self.places.len());
         for &(id, y, way) in &self.places {
             let (track, dropped) = next(tracks.by_id.get(&id).copied(), y, way, ease, length, now);
-            // Whole device pixels, so text stays sharp on the way.
-            shown.push((track.at(now) * scale).round() / scale);
+            shown.push(track.shown(now, scale));
             kept.insert(id, (track, dropped));
         }
         let on_the_way = kept.values().any(|(t, _)| !t.done(now));
@@ -293,6 +299,18 @@ mod tests {
         assert_eq!(t.at(t0 + MS), 40.0);
         assert!(t.done(t0 + MS));
         assert!(Track::at_rest(5.0, t0).done(t0));
+    }
+
+    #[test]
+    fn fractional_scales_preserve_the_exact_ends_of_a_move() {
+        let now = Instant::now();
+        let track = Track { from: 26.0, to: 78.0, start: now, length: MS };
+        assert_eq!(track.shown(now, 1.25), 26.0);
+        assert_eq!(track.shown(now + MS, 1.25), 78.0);
+        assert_eq!(track.shown(now + MS / 2, 1.25), 71.2);
+        // Disabling motion while the destination is unchanged finishes the track immediately.
+        let (still, _) = next(Some((track, None)), 78.0, Way::Ease, true, Duration::ZERO, now + MS / 2);
+        assert_eq!(still.shown(now + MS / 2, 1.25), 78.0);
     }
 
     #[test]

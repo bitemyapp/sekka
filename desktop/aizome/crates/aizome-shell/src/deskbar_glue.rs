@@ -409,6 +409,16 @@ impl Shell {
                     self.arm_deskbar_hide(cx);
                 }
             },
+            DeskbarMsg::AppScrolled(dy) => {
+                // The header moved up by dy. A stationary pointer is now
+                // that much farther down in its coordinates, just as on release.
+                if let Some(lift) = &mut self.deskbar_lift {
+                    lift.at.y += dy;
+                }
+                if let Some(k) = self.deskbar {
+                    cx.refresh_window(k);
+                }
+            }
             DeskbarMsg::Settled(generation) => {
                 if self.deskbar_settle.as_ref().is_some_and(|s| s.generation == generation) {
                     self.deskbar_settle = None;

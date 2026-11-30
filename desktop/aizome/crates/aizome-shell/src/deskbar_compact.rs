@@ -252,18 +252,17 @@ fn slim_app(a: &AppRow, w: f64, part: Part) -> Element<DeskbarMsg> {
         .text(label, SemanticRole::ListItem)
         .key(("app", a.app_id.as_str()))
         .into();
-    if unread == 0 {
-        return row;
+    // Keep the header under the same parent when notifications arrive or
+    // disappear, so it retains the pointer capture of an ongoing drag.
+    let mut targets = vec![row];
+    if unread > 0 {
+        let count = drawn(SLIM_COUNT, SLIM_APP, "count", |_cx| {})
+            .on_click(DeskbarMsg::ShowNotes(a.app_id.clone()))
+            .text(format!("{unread} new"), SemanticRole::Button)
+            .key(("count", a.app_id.as_str()));
+        targets.push(aizome_kit::container(count).padding([0.0, 0.0, 0.0, w - SLIM_COUNT]).into());
     }
-    // The red count, a target of its own as the full Deskbar's is: it
-    // shows every notification, and again marks them read.
-    let count = drawn(SLIM_COUNT, SLIM_APP, "count", |_cx| {})
-        .on_click(DeskbarMsg::ShowNotes(a.app_id.clone()))
-        .text(format!("{unread} new"), SemanticRole::Button)
-        .key(("count", a.app_id.as_str()));
-    aizome_kit::stack(vec![row, aizome_kit::container(count).padding([0.0, 0.0, 0.0, w - SLIM_COUNT]).into()])
-        .key(("head", a.app_id.as_str()))
-        .into()
+    aizome_kit::stack(targets).key(("head", a.app_id.as_str())).into()
 }
 
 fn slim_window(win: &WindowRow, w: f64, part: Part) -> Element<DeskbarMsg> {

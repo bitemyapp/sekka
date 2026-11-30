@@ -869,7 +869,8 @@ impl EventCx<'_, '_> {
         self.out.focus = Some(FocusRequest::Previous);
     }
 
-    /// Keep getting the pointer's moves and its release, wherever it goes.
+    /// Keep getting the pointer's moves and its release wherever it goes,
+    /// until the compositor takes the pointer away from the window.
     pub fn capture_pointer(&mut self) {
         self.out.capture = Some(true);
     }

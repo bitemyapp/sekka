@@ -112,6 +112,8 @@ pub enum DeskbarMsg {
     /// (it stays where it was, drawing nothing) and take in any scrolling
     /// since the press.
     AppDrag(String, DragPhase),
+    /// The list scrolled under the pointer while an app was lifted.
+    AppScrolled(f64),
     /// A group let go (or moved from its menu) has come to its place.
     Settled(u64),
     AutoHide(u64),
@@ -809,6 +811,7 @@ pub fn view(m: &DeskbarModel) -> Element<DeskbarMsg> {
     };
     let h = m.height();
     let list = aizome_kit::scroll(column(rows).width(width)).width(width).height((h - SHADOW - GRIP).max(1.0));
+    let list = if m.lift.is_some() { list.on_scroll_by(|d| DeskbarMsg::AppScrolled(d.y)) } else { list };
     let content = column(vec![grip(width, m.moving), list.into()]).width(width);
     let side = m.side;
     let face_x = m.face_x();

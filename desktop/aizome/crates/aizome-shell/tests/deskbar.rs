@@ -311,6 +311,90 @@ fn row(h: &Shell, db: WindowKey, text: &str) -> Rect {
 }
 
 #[test]
+fn scrolling_under_a_stationary_drag_previews_the_slot_that_is_saved() {
+    use aizome_kit::sidestep_ui::PointerButton;
+    let (mut h, db) = deskbar_for_drags(aizome_shell::deskbar::WIDTH, false);
+    let mut small = output();
+    small.frame.y1 = 240.0;
+    h.set_outputs(vec![small]);
+    h.resize(db, aizome_shell::deskbar::size(&h.program().deskbar_model()));
+    let from = row(&h, db, "Editor").center();
+    let at = from + Vec2::new(0.0, 8.0);
+    h.press(db, from, PointerButton::Left, 1);
+    h.move_to(db, at);
+    let picture = h.find_id(db, "deskbar-lifted").unwrap();
+    // Reach both scroll limits, then let go partway down without moving the mouse.
+    for dy in [2000.0, 2000.0, -2000.0, 100.0] {
+        h.scroll(db, at, Vec2::new(0.0, dy));
+        assert_eq!(h.find_id(db, "deskbar-lifted"), Some(picture), "the app stays under the pointer");
+    }
+    let slot = h.program().deskbar_model().arrangement().unwrap().slot;
+    assert_eq!(slot, 2, "the gap is after Hako");
+    h.release(db, at, PointerButton::Left);
+    assert_eq!(h.program().settings.deskbar_settings().order[slot], "org.aizome.Sumi");
+}
+
+#[test]
+fn losing_the_pointer_before_the_drag_threshold_preserves_the_next_click() {
+    use aizome_kit::sidestep_ui::PointerButton;
+    let (mut h, db) = deskbar_for_drags(150.0, false);
+    with_mail_and_shelf(&mut h);
+    h.resize(db, aizome_shell::deskbar::size(&h.program().deskbar_model()));
+    let before = app_order(&h);
+    let from = row(&h, db, "Editor").center();
+    let badge = row(&h, db, "3 new").center();
+    h.enter(db, from);
+    h.press(db, from, PointerButton::Left, 1);
+    h.leave(db); // The compositor takes the pointer and receives the release.
+    h.enter(db, badge);
+    assert!(h.program().deskbar_model().lift.is_none());
+    h.click(db, badge);
+    assert!(h.find(db, "Build passed").is_some(), "the badge opens the older mail");
+    assert_eq!(app_order(&h), before);
+}
+
+#[test]
+fn a_slim_drag_keeps_capture_when_the_app_receives_its_first_notification() {
+    use aizome_kit::sidestep_ui::PointerButton;
+    use aizome_shell::notifications::{server::NoteEvent, store::Incoming};
+    let (mut h, db) = deskbar_for_drags(150.0, false);
+    let from = row(&h, db, "Editor").center();
+    let dy = row(&h, db, "Hako").y0 - row(&h, db, "Foot").y0;
+    let to = from + Vec2::new(0.0, dy);
+    h.press(db, from, PointerButton::Left, 1);
+    h.move_to(db, to);
+    assert_eq!(h.program().deskbar_model().arrangement().unwrap().slot, 1);
+    let note = Incoming {
+        app_name: "Editor".into(),
+        desktop_entry: Some("org.aizome.Sumi".into()),
+        summary: "File saved".into(),
+        ..Default::default()
+    };
+    h.send(Msg::Note(NoteEvent::Notify(71, Box::new(note))));
+    h.release(db, to, PointerButton::Left);
+    assert!(h.program().deskbar_model().lift.is_none());
+    assert_eq!(app_order(&h)[..2], ["foot", "org.aizome.Sumi"]);
+    assert!(h.find(db, "1 new").is_some());
+}
+
+#[test]
+fn idle_groups_meet_at_their_hit_boundary_at_fractional_scale() {
+    use aizome_kit::sidestep_ui::PointerButton;
+    let (mut h, db) = deskbar_for_drags(aizome_shell::deskbar::WIDTH, false);
+    h.output_scale(db, 1.25);
+    let last_window = row(&h, db, "roadmap.md");
+    let foot = row(&h, db, "Foot");
+    assert_eq!(foot.y0, last_window.y1);
+    let at = Point::new(foot.center().x, last_window.y1 + 0.2);
+    h.press(db, at, PointerButton::Left, 1);
+    let to = at + Vec2::new(0.0, 8.0);
+    h.move_to(db, to);
+    assert_eq!(h.program().deskbar_model().lift.unwrap().app_id, "foot");
+    h.release(db, to, PointerButton::Left);
+    assert_eq!(row(&h, db, "Foot").y0, last_window.y1);
+}
+
+#[test]
 fn a_lifted_app_follows_the_pointer_and_the_others_part_for_it() {
     use aizome_kit::sidestep_ui::PointerButton;
     let (mut h, db) = deskbar_for_drags(aizome_shell::deskbar::WIDTH, false);
