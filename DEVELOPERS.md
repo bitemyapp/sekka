@@ -1165,7 +1165,9 @@ package; review any patch failure rather than skipping it.
 
 Hyprtoolkit 0.6.0 assumes its first advertised DMA-BUF format can be allocated
 and dereferences a null buffer when it cannot. This crashes Hyprlauncher on
-software graphics. `nix/patches/hyprtoolkit-buffer-allocation.patch` preserves
+software graphics; 0.7.0 skips a buffer it can't allocate instead, and then
+has nothing to draw into. `nix/patches/hyprtoolkit-buffer-allocation.patch` (and its `-0.6` copy
+for a Nixpkgs still on 0.6) preserves
 successful allocations, retries with advertised ARGB8888, and can use the same
 device's primary DRM node when its render node cannot allocate software GBM
 buffers. The renderer keeps its original device. Failed allocation never becomes

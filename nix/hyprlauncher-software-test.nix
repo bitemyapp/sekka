@@ -10,9 +10,15 @@ let
   # Keep the compositor/Aquamarine dependencies identical. The control removes
   # only this Hyprtoolkit patch and rebuilds its launcher against that library.
   unpatchedToolkit = pkgs.hyprtoolkit.overrideAttrs (old: {
-    patches = pkgs.lib.remove ./patches/hyprtoolkit-buffer-allocation.patch (old.patches or [ ]);
+    patches = pkgs.lib.subtractLists [
+      ./patches/hyprtoolkit-buffer-allocation.patch
+      ./patches/hyprtoolkit-buffer-allocation-0.6.patch
+    ] (old.patches or [ ]);
   });
   unpatchedLauncher = pkgs.hyprlauncher.override { hyprtoolkit = unpatchedToolkit; };
+  # Unpatched, 0.6 wraps the null buffer it couldn't allocate and crashes;
+  # 0.7 leaves it out (upstream #155) and has nothing to draw into.
+  unpatchedCrashes = pkgs.lib.versionOlder unpatchedToolkit.version "0.7";
   node = kernelPackages: launcher: {
     imports = [ (pkgs.path + "/nixos/tests/common/user-account.nix") ];
     boot.kernelPackages = kernelPackages;
@@ -63,6 +69,7 @@ pkgs.testers.runNixOSTest {
     import time
 
     os.environ["OMP_THREAD_LIMIT"] = "1"
+    unpatched_crashes = ${if unpatchedCrashes then "True" else "False"}
 
     def user(command):
         return "su - alice -c " + shlex.quote(
@@ -195,13 +202,17 @@ pkgs.testers.runNixOSTest {
             collect(machine)
         machine.shutdown()
 
-    with subtest("the same software graphics reproduces the unpatched toolkit crash"):
+    with subtest("the same software graphics fails the unpatched toolkit's allocation"):
         start(original)
         original.send_key("meta_l-r")
-        original.wait_until_succeeds("coredumpctl --no-pager info hyprlauncher > /tmp/original-core.txt", timeout=30)
-        core = original.succeed("cat /tmp/original-core.txt")
-        assert "Signal: 11 (SEGV)" in core and "CWaylandBuffer" in core, core
-        original.copy_from_machine("/tmp/original-core.txt", "original")
+        if unpatched_crashes:
+            original.wait_until_succeeds("coredumpctl --no-pager info hyprlauncher > /tmp/original-core.txt", timeout=30)
+            core = original.succeed("cat /tmp/original-core.txt")
+            assert "Signal: 11 (SEGV)" in core and "CWaylandBuffer" in core, core
+            original.copy_from_machine("/tmp/original-core.txt", "original")
+        else:
+            original.wait_until_succeeds("grep -q 'swapchain could not allocate a buffer' /tmp/launcher.log", timeout=30)
+            original.succeed("test -z \"$(coredumpctl --no-pager --no-legend list hyprlauncher 2>/dev/null)\"")
         collect(original)
         original.shutdown()
   '';

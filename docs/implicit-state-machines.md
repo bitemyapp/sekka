@@ -1272,7 +1272,7 @@ Every in-scope file was audited.
 | INX-24 | Avahi startup SIGHUP window (patched) | Low |  | implicit | `nix/patches/avahi-startup-sighup.patch:11` |
 | INX-25 | Hyprland cursor-free capture image and its per-frame zoom snapshot (patched) | Medium |  | implicit | `nix/patches/hyprland-capture-cursor-0.57.patch:116` |
 | [INX-26](implicit-state-machines/infra-nix.md#inx-26) | Hyprland managed screencopy session lifecycle (patched) | High |  | implicit | `nix/patches/hyprland-screenshare-sessions-0.57.patch:173` |
-| INX-27 | Hyprtoolkit window buffer allocation fallback ladder (patched) | Medium |  | implicit | `nix/patches/hyprtoolkit-buffer-allocation.patch:44` |
+| INX-27 | Hyprtoolkit window buffer allocation fallback ladder (patched) | Medium |  | implicit | `nix/patches/hyprtoolkit-buffer-allocation.patch:93` |
 | INX-28 | IBus Wayland input-method commit serial (patched) | Low |  | implicit | `nix/patches/ibus-wayland-serial.patch:17` |
 | [INX-29](implicit-state-machines/infra-nix.md#inx-29) | IBus Wayland frontend keymaps, seat and system-keymap mode (patched) | High | [partly](implicit-state-machines/reproductions.md#inx-29) | implicit | `nix/patches/ibus-wayland-system-keymap.patch:68` |
 | INX-30 | PipeWire X11 bell module display/source teardown (patched) | Low |  | implicit | `nix/patches/pipewire-x11-bell-disconnect.patch:10` |

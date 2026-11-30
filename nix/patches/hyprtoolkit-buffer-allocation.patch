@@ -1,15 +1,69 @@
+--- a/src/core/platforms/WaylandPlatform.cpp
++++ b/src/core/platforms/WaylandPlatform.cpp
+@@ -561,6 +561,33 @@ std::string CWaylandPlatform::readClipboard() {
+     return out;
+ }
+ 
++SP<Aquamarine::CGBMAllocator> CWaylandPlatform::primaryAllocator() {
++    if (m_primaryAllocator)
++        return m_primaryAllocator;
++
++    // Software GBM may use dumb buffers, whose allocation ioctl is unavailable
++    // on render nodes. Try the matching primary node only after allocation on
++    // the original node failed; keep the renderer's original fd and allocator.
++    if (drmGetNodeTypeFromFd(m_drmState.fd) != DRM_NODE_RENDER)
++        return nullptr;
++
++    auto name = drmGetPrimaryDeviceNameFromFd(m_drmState.fd);
++    if (!name)
++        return nullptr;
++    const int FD = open(name, O_RDWR | O_NONBLOCK | O_CLOEXEC);
++    free(name);
++    if (FD < 0)
++        return nullptr;
++
++    m_primaryAllocator = Aquamarine::CGBMAllocator::create(FD, g_waylandBackend->m_aqBackend);
++    if (!m_primaryAllocator) {
++        close(FD);
++        return nullptr;
++    }
++    g_logger->log(HT_LOG_WARNING, "wayland: retrying buffer allocation on the matching primary DRM node");
++    return m_primaryAllocator;
++}
++
+ bool CWaylandPlatform::initDmabuf() {
+     m_waylandState.dmabufFeedback = makeShared<CCZwpLinuxDmabufFeedbackV1>(m_waylandState.dmabuf->sendGetDefaultFeedback());
+     if (!m_waylandState.dmabufFeedback) {
+--- a/src/core/platforms/WaylandPlatform.hpp
++++ b/src/core/platforms/WaylandPlatform.hpp
+@@ -78,10 +78,14 @@ namespace Hyprtoolkit {
+ 
+         SP<CWaylandSessionLockState> aquireSessionLock();
+ 
++        // Allocation fallback; the renderer retains the original DRM device.
++        SP<Aquamarine::CGBMAllocator> primaryAllocator();
++
+         // dmabuf formats
+         std::vector<Aquamarine::SDRMFormat> m_dmabufFormats;
+ 
+         SP<Aquamarine::CGBMAllocator>       m_allocator;
++        SP<Aquamarine::CGBMAllocator>       m_primaryAllocator;
+ 
+         struct {
+             wl_display* display = nullptr;
 --- a/src/window/IWaylandWindow.cpp
 +++ b/src/window/IWaylandWindow.cpp
-@@ -1,5 +1,8 @@
+@@ -1,6 +1,9 @@
  #include "IWaylandWindow.hpp"
  #include "WaylandPopup.hpp"
-+
+ 
 +#include <algorithm>
 +#include <drm_fourcc.h>
- 
++
  #include <hyprtoolkit/element/Null.hpp>
  
-@@ -17,6 +20,9 @@
+ #include "../element/Element.hpp"
+@@ -18,6 +21,9 @@ using namespace Hyprtoolkit;
  using namespace Hyprutils::Math;
  
  CWaylandBuffer::CWaylandBuffer(SP<Aquamarine::IBuffer> buffer) : m_buffer(buffer) {
@@ -19,28 +73,23 @@
      auto params = makeShared<CCZwpLinuxBufferParamsV1>(g_waylandPlatform->m_waylandState.dmabuf->sendCreateParams());
  
      if (!params) {
-@@ -71,18 +77,62 @@
+@@ -75,27 +81,62 @@ void IWaylandWindow::configure(const Vector2D& size, uint32_t serial) {
  void IWaylandWindow::resizeSwapchain(const Vector2D& pixelSize) {
      m_damageRing.setSize(pixelSize);
  
 -    if (!m_waylandState.swapchain)
 -        m_waylandState.swapchain = Aquamarine::CSwapchain::create(g_waylandPlatform->m_allocator, g_waylandBackend->m_aqBackend->getImplementations().at(0));
--
--    m_waylandState.swapchain->reconfigure(Aquamarine::SSwapchainOptions{
--        .length = 2,
--        .size   = pixelSize,
--        .format = g_waylandPlatform->m_dmabufFormats.at(0).drmFormat,
--    });
--
--    for (size_t i = 0; i < m_waylandState.wlBuffers.size(); ++i) {
--        m_waylandState.wlBuffers[i] = makeShared<CWaylandBuffer>(m_waylandState.swapchain->next(nullptr));
--    }
 +    if (g_waylandPlatform->m_dmabufFormats.empty()) {
 +        g_logger->log(HT_LOG_ERROR, "wayland: compositor advertised no dmabuf formats");
 +        m_waylandState.wlBuffers = {};
 +        return;
 +    }
-+
+ 
+-    m_waylandState.swapchain->reconfigure(Aquamarine::SSwapchainOptions{
+-        .length = 2,
+-        .size   = pixelSize,
+-        .format = g_waylandPlatform->m_dmabufFormats.at(0).drmFormat,
+-    });
 +    auto swapchain = m_waylandState.swapchain;
 +    if (!swapchain ||
 +        !swapchain->reconfigure(Aquamarine::SSwapchainOptions{
@@ -79,7 +128,16 @@
 +        m_waylandState.wlBuffers = {};
 +        return;
 +    }
-+
+ 
+-    for (size_t i = 0; i < m_waylandState.wlBuffers.size(); ++i) {
+-        // next() is null when the swapchain can't allocate (e.g. a software renderer with no dmabuf).
+-        // wrapping that in a CWaylandBuffer dereferences null; leave the slot empty instead, onPreRender
+-        // and render both already bail when a buffer is missing.
+-        auto buf = m_waylandState.swapchain->next(nullptr);
+-        if (!buf) {
+-            g_logger->log(HT_LOG_ERROR, "resizeSwapchain: swapchain could not allocate a buffer");
+-            m_waylandState.wlBuffers[i].reset();
+-            continue;
 +    decltype(m_waylandState.wlBuffers) buffers;
 +    for (auto& buffer : buffers) {
 +        buffer = makeShared<CWaylandBuffer>(swapchain->next(nullptr));
@@ -87,63 +145,11 @@
 +            g_logger->log(HT_LOG_ERROR, "wayland: failed to create window wl_buffer");
 +            m_waylandState.wlBuffers = {};
 +            return;
-+        }
-+    }
+         }
+-        m_waylandState.wlBuffers[i] = makeShared<CWaylandBuffer>(buf);
+     }
 +    m_waylandState.swapchain = std::move(swapchain);
 +    m_waylandState.wlBuffers = std::move(buffers);
  }
  
  void IWaylandWindow::onPreRender() {
---- a/src/core/platforms/WaylandPlatform.cpp
-+++ b/src/core/platforms/WaylandPlatform.cpp
-@@ -522,6 +522,33 @@
-     return out;
- }
- 
-+SP<Aquamarine::CGBMAllocator> CWaylandPlatform::primaryAllocator() {
-+    if (m_primaryAllocator)
-+        return m_primaryAllocator;
-+
-+    // Software GBM may use dumb buffers, whose allocation ioctl is unavailable
-+    // on render nodes. Try the matching primary node only after allocation on
-+    // the original node failed; keep the renderer's original fd and allocator.
-+    if (drmGetNodeTypeFromFd(m_drmState.fd) != DRM_NODE_RENDER)
-+        return nullptr;
-+
-+    auto name = drmGetPrimaryDeviceNameFromFd(m_drmState.fd);
-+    if (!name)
-+        return nullptr;
-+    const int FD = open(name, O_RDWR | O_NONBLOCK | O_CLOEXEC);
-+    free(name);
-+    if (FD < 0)
-+        return nullptr;
-+
-+    m_primaryAllocator = Aquamarine::CGBMAllocator::create(FD, g_waylandBackend->m_aqBackend);
-+    if (!m_primaryAllocator) {
-+        close(FD);
-+        return nullptr;
-+    }
-+    g_logger->log(HT_LOG_WARNING, "wayland: retrying buffer allocation on the matching primary DRM node");
-+    return m_primaryAllocator;
-+}
-+
- bool CWaylandPlatform::initDmabuf() {
-     m_waylandState.dmabufFeedback = makeShared<CCZwpLinuxDmabufFeedbackV1>(m_waylandState.dmabuf->sendGetDefaultFeedback());
-     if (!m_waylandState.dmabufFeedback) {
---- a/src/core/platforms/WaylandPlatform.hpp
-+++ b/src/core/platforms/WaylandPlatform.hpp
-@@ -72,10 +72,14 @@
- 
-         SP<CWaylandSessionLockState> aquireSessionLock();
- 
-+        // Allocation fallback; the renderer retains the original DRM device.
-+        SP<Aquamarine::CGBMAllocator> primaryAllocator();
-+
-         // dmabuf formats
-         std::vector<Aquamarine::SDRMFormat> m_dmabufFormats;
- 
-         SP<Aquamarine::CGBMAllocator>       m_allocator;
-+        SP<Aquamarine::CGBMAllocator>       m_primaryAllocator;
- 
-         struct {
-             wl_display* display = nullptr;
