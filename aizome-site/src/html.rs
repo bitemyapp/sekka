@@ -25,7 +25,7 @@ pub const SOURCE: &str = "https://github.com/bitemyapp/sekka/tree/main/desktop/a
 pub const SEKKA: &str = "https://sekka.computer/";
 pub const SEKKA_DOWNLOAD: &str = "https://sekka.computer/download/";
 /// An invite to the Sekka Community Discord server.
-pub const DISCORD: &str = "https://discord.gg/baTc5rfqs";
+pub const DISCORD: &str = "https://discord.gg/sekka";
 
 /// The bar's menus: the site's sections, as an app's menus sit in the bar.
 #[derive(Clone, Copy, PartialEq, Eq)]
