@@ -1178,7 +1178,9 @@ cancels on software graphics with both supported kernel variants.
 The test asserts the applied monitor scale and actual buffer sizes, reads the
 visible launcher/result text within its mapped layer, and preserves full-screen
 captures. Its negative control rebuilds the launcher with only this toolkit
-patch removed and must reproduce the original null-buffer crash. The package
+patch removed. On 0.6 it must reproduce the original null-buffer crash; on 0.7
+the allocation must fail and the launcher must keep running without ever
+mapping its layer. The package
 selection check covers Hyprtoolkit and Hyprlauncher in ISO references, installed
 systems and standalone desktop modules. These component checks do not certify
 an ISO or accelerated graphics. Remove the patch after an upstream update

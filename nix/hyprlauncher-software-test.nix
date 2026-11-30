@@ -211,7 +211,17 @@ pkgs.testers.runNixOSTest {
             assert "Signal: 11 (SEGV)" in core and "CWaylandBuffer" in core, core
             original.copy_from_machine("/tmp/original-core.txt", "original")
         else:
+            # 0.7 skips the buffer it can't allocate: no crash, but the
+            # launcher keeps running with nothing to draw into, so its layer
+            # never maps. A later configure that drew it, or a daemon that
+            # quit, would not be this failure.
             original.wait_until_succeeds("grep -q 'swapchain could not allocate a buffer' /tmp/launcher.log", timeout=30)
+            daemon_pid = original.succeed("pgrep -u alice -x hyprlauncher").strip()
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                assert layer(original) is None, "the unpatched launcher mapped its layer"
+                time.sleep(0.5)
+            assert original.succeed("pgrep -u alice -x hyprlauncher").strip() == daemon_pid
             original.succeed("test -z \"$(coredumpctl --no-pager --no-legend list hyprlauncher 2>/dev/null)\"")
         collect(original)
         original.shutdown()
