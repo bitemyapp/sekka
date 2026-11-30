@@ -9,8 +9,9 @@ reaching for `dd`.
 
 ## Using it
 
-1. **Image.** Kakehashi lists Sekka's recent nightly builds, newest first,
-   with when each was built and from which revision. Download one and
+1. **Image.** Choose **PC (x86-64)** or **ARM64 UEFI** for the computer
+   that will boot the drive. Kakehashi lists that target’s published nightly
+   builds, newest first, with the date and revision. Download one and
    Kakehashi checks it against its published SHA-256 as it arrives; an
    interrupted download picks up where it stopped. Or choose an image you
    already have, or drop it on the window. If a `.sha256` file or

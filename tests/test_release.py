@@ -44,7 +44,8 @@ class ReleaseAssets(unittest.TestCase):
             source = root / 'source'
             source.mkdir()
             (source / 'sekka-test-aarch64-linux.iso').write_bytes(b'ARM candidate')
-            release.prepare(source, root / 'output', 'v1', 5)
+            with patch.object(release.subprocess, 'check_output', return_value='a' * 40):
+                release.prepare(source, root / 'output', 'v1', 5)
             assets = root / 'output/assets'
             manifest = json.loads((assets / 'manifest-aarch64-linux.json').read_text())
             self.assertEqual(manifest['system'], 'aarch64-linux')

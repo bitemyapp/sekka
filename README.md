@@ -258,8 +258,7 @@ Plasma, GNOME and Xfce are available too. Multiple installed desktops share your
 
 Sekka ships as nightly ISOs for x86_64 PCs. An ISO is published only after that exact image has been installed and used in UEFI and BIOS virtual machines: installing, booting the installed system, logging in and using its desktops. That doesn't happen every night, so the newest ISO can be older than the newest update, and an installation catches up with its first update. Each published PC ISO joins the last seven on [sekka.computer/download](https://sekka.computer/download/), with its checksum and the source revision it came from. GitHub's “Source code” archives are not bootable images.
 
-For the ARM64 candidate, open Kakehashi, choose the downloaded `.iso` file
-and select the USB drive. Kakehashi writes the whole image and reads it back
+For the ARM64 candidate, keep the downloaded `.iso` and `SHA256SUMS` together. Open Kakehashi, choose the local ISO and select the USB drive. Kakehashi writes the whole image and reads it back
 to verify it. Boot the USB entry in the mini PC's UEFI menu. If the model
 label says **ASUS Ascent QN10**, choose the QN10 entry in Sekka's boot menu.
 On other ARM64 machines choose the default entry. In the live desktop, check the display, keyboard, network and internal drive before

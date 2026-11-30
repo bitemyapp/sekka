@@ -605,7 +605,7 @@ attribute alone does not give an x86_64 daemon that capability.
 ```sh
 nix build --no-update-lock-file .#packages.aarch64-linux.iso --out-link result-iso-arm64
 ls -lh result-iso-arm64/iso/
-(cd result-iso-arm64/iso && sha256sum *.iso)
+(cd result-iso-arm64/iso && sha256sum -c SHA256SUMS)
 cat result-iso-arm64/nix-support/aarch64-boot-layout.json
 ```
 
@@ -621,8 +621,11 @@ scripts/build-aarch64-iso.sh "$HOME/sekka-arm-build" --max-jobs 6 --cores 12
 
 The helper obtains static QEMU from the locked Nixpkgs, registers it inside
 a private namespace and uses sandboxed builds. Reusing the build directory
-reuses realized dependencies. Chanoma's free PlayStation firmware has the same MIPS binary and license on both hosts. The helper builds its hash-pinned output natively on x86 and copies it into the ARM store, avoiding an emulated MIPS cross-compiler bootstrap. The ISO is available in the directory's
-`iso/` link. Keep the isolated store and its GC root through qualification. The
+reuses realized dependencies. Chanoma's free PlayStation firmware contains the
+same MIPS binary and license on both hosts. The helper builds its hash-pinned
+output natively on x86 and copies it into the ARM store, avoiding an emulated
+MIPS cross-compiler bootstrap. The directory's `iso/` link contains the ISO
+and its `SHA256SUMS`. Keep the isolated store and its GC root through qualification. The
 workstation publisher resolves files in its normal Nix store. When staging
 for publication, copy the tested output from the private store with
 `nix copy --from "local?root=$HOME/sekka-arm-build/store" "$(readlink "$HOME/sekka-arm-build/iso-root")"`
@@ -675,8 +678,9 @@ assets can accompany a PC release at the same revision. Both share `flake.lock`.
 The workstation publisher's `validate --system aarch64-linux ISO_DIRECTORY QUALIFICATION_DIRECTORY`
 binds evidence to the clean ARM output. After review, the corresponding
 `publish --system aarch64-linux` command uses `nightly/aarch64/builds.json`,
-with its own immutable assets and seven-build retention. The download page
-reads that index. Writing a locally built image in Kakehashi uses **Choose a
+with its own immutable assets and seven-build retention. The download page and
+Kakehashi's **ARM64 UEFI** choice use that index and download prefix. For a
+local build, put the ISO and its `SHA256SUMS` together and use **Choose a
 file…**. The regular nightly jobs and release dispatch still target the PC.
 
 ### Aizome media defaults
