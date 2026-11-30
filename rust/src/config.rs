@@ -20,7 +20,7 @@ fn settings(text: &str, kernel: &str) -> Result<()> {
         "Unpinned timezone database"
     );
     ensure!(
-        matches!(value["state_version"].as_str(), Some("26.05" | "26.11")),
+        matches!(value["state_version"].as_str(), Some("26.05" | "26.11" | "27.05")),
         "Unsupported state version"
     );
     Ok(())
@@ -103,9 +103,14 @@ mod tests {
         let good = serde_json::json!({"kernel":"lts","test_diagnostics":false,"template_dir":"/etc/calamares-nixos","zoneinfo":"/nix/store/test-tzdata/share/zoneinfo","state_version":"26.11"});
         assert!(settings(&good.to_string(), "lts").is_ok());
         assert!(settings(&good.to_string(), "latest").is_err());
+        // Nixpkgs unstable's release since 26.11 branched off.
+        let mut next = good.clone();
+        next["state_version"] = Value::String("27.05".into());
+        assert!(settings(&next.to_string(), "lts").is_ok());
         for (key, replacement) in [
             ("test_diagnostics", Value::Bool(true)),
             ("zoneinfo", Value::String("/tmp/zones".into())),
+            ("state_version", Value::String("25.11".into())),
         ] {
             let mut bad = good.clone();
             bad[key] = replacement;

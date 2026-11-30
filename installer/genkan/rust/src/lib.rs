@@ -151,7 +151,7 @@ impl Settings {
     pub fn load() -> Result<Self> {
         let settings: Self = serde_json::from_slice(&read_trusted(Path::new(SETTINGS))?)?;
         ensure!(
-            matches!(settings.state_version.as_str(), "26.05" | "26.11"),
+            matches!(settings.state_version.as_str(), "26.05" | "26.11" | "27.05"),
             "Unsupported state version"
         );
         ensure!(
