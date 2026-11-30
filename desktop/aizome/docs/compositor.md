@@ -334,21 +334,20 @@ Notes for client authors:
   stream pauses and resumes as a consumer links: the newer frame takes
   over (and the older is never answered) instead of a `duplicate_frame`
   error ending its connection. The NixOS module's portal is patched not
-  to (`nix/xdg-desktop-portal-wlr-captures.patch`, and its `-0.8` series
-  for a Nixpkgs still on 0.8). When its stream pauses it keeps the
-  capture's buffer, where 0.8 and 0.9.0 queue that buffer unfilled with a
-  timestamp of zero, after which a reader syncing to the timestamps
-  (GStreamer's `pipewiresrc`) stalled after one frame. With 0.9 a capture
-  in flight then runs on, and its frame is queued as the stream resumes,
-  stamped then (a buffer not yet captured into is captured into then).
-  Stamped when Aizome copied it, such a reader would hold the next frame
-  back for as long as the pause lasted. A pause of 5 s or more (WirePlumber
-  suspends a stream idle that long, removing its buffers) still loses the
-  kept frame. The 0.8 series
-  cancels that capture instead: if Aizome had already copied the frame,
-  its `ready` is lost, the portal captures again on the same session, and
-  as only a session's first frame comes at once, a window or screen that
-  doesn't change stays blank until it does. The session check
+  to (`nix/xdg-desktop-portal-wlr-captures.patch`, against 0.9). When
+  its stream pauses it keeps the capture's buffer, where 0.9.0 queues that
+  buffer unfilled with a timestamp of zero, after which a reader syncing
+  to the timestamps (GStreamer's `pipewiresrc`) stalled after one frame.
+  A capture in flight then runs on, and its frame is queued as the stream
+  resumes, stamped then (a buffer not yet captured into is captured into
+  then). Cancelled at the pause, as 0.9.0 does, a frame Aizome had
+  already copied lost its `ready`, the portal captured again on the same session, and as
+  only a session's first frame comes at once, a window or screen that
+  doesn't change stayed blank until it did. Stamped when Aizome copied
+  it, such a reader would hold the next frame back for as long as the
+  pause lasted. A pause of 5 s or more (WirePlumber suspends a stream
+  idle that long, removing its buffers) still loses the kept frame. The
+  session check
   (`nix/vm-test.nix`) makes that pause land while Aizome holds a
   session's first frame (`aizomectl debug-hold-copy`), reads live, and
   times a still window's change after a 3 s pause. Where each of the
