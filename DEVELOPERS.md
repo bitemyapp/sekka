@@ -670,7 +670,23 @@ hardware support claim. [Qualcomm's X2 Linux preview](https://www.qualcomm.com/d
 
 **Release preparation.** The installer pins its build commit. Subsequent updates
 follow `nightly`, so a preview built from this PR needs a nightly containing
-the ARM changes before the installed update path can be qualified. The ARM cache roots are available through `.#packages.aarch64-linux.installed-systems`. A native ARM maintainer can populate the signed binary cache with the existing `.#push-cache` procedure. Verify both ARM Uta and its corresponding source in the cache before qualifying that catalog choice.
+the ARM changes before the installed update path can be qualified. On native
+ARM, `nix run .#push-cache` builds and signs the ARM package set. An x86 cache
+client with an ARM-capable Nix builder can plan both targets without credentials:
+
+```sh
+SEKKA_CACHE_AARCH64=true nix run .#push-cache -- --dry-run
+```
+
+For ongoing official ARM updates, configure that builder and set
+`SEKKA_CACHE_AARCH64=true` in the GitHub `nightly` environment. The main-cache
+and nightly jobs then cache both architectures. Before moving `nightly`, the
+workflow checks coverage of the ARM installed systems, Uta, its corresponding
+source and cargo-geiger. An unset switch keeps the existing PC schedule.
+The same read-only coverage check is available through
+`SEKKA_CACHE_AARCH64=true nix run .#push-cache -- --check-coverage`.
+Verify ARM Uta and its source before qualifying its installer choice.
+
 For a tagged preview, `scripts/prepare-release.py` reads the target from the
 image filename. It emits ARM-specific checksum and manifest filenames so the
 assets can accompany a PC release at the same revision. Both share `flake.lock`.
@@ -681,7 +697,7 @@ binds evidence to the clean ARM output. After review, the corresponding
 with its own immutable assets and seven-build retention. The download page and
 Kakehashi's **ARM64 UEFI** choice use that index and download prefix. For a
 local build, put the ISO and its `SHA256SUMS` together and use **Choose a
-file…**. The regular nightly jobs and release dispatch still target the PC.
+file…**. The routine CI ISO build and release dispatch still target the PC.
 
 ### Aizome media defaults
 

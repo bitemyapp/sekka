@@ -34,6 +34,8 @@ jobs:
       # Avoid repeated full-heap GC in the large NixOS evaluations. The job
       # container has 64 GiB; start Nix's heap at 32 GiB (DEVELOPERS.md).
       GC_INITIAL_HEAP_SIZE: "34359738368"
+      # Set true in the nightly environment once the daemon can build ARM.
+      SEKKA_CACHE_AARCH64: ${{ vars.SEKKA_CACHE_AARCH64 }}
     steps:
       - name: Check the cache secrets
         shell: bash
@@ -105,4 +107,4 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          nix run --inputs-from . nixpkgs#python3 -- scripts/check_cache_coverage.py .#uta .#cargo-geiger .#installed-systems
+          nix run --no-update-lock-file .#push-cache -- --check-coverage
