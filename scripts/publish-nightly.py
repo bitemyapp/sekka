@@ -22,6 +22,9 @@ import tempfile
 BUCKET = 'sekka-downloads'
 ENDPOINT = 'https://c408b91e58b3aa56c4f71046fcd416b6.r2.cloudflarestorage.com'
 FOREVER = 'public, max-age=31536000, immutable'
+# Keep the original PC index and all its immutable paths for existing clients.
+CHANNELS = {'x86_64-linux': 'nightly', 'aarch64-linux': 'nightly/aarch64'}
+BIOS_CHECKS = {'Q1.bios-usb', 'Q2.gui-bios'}
 CORE = {
     'Q0': ['provenance', 'capability'],
     'Q1': ['uefi-usb', 'bios-usb', 'uefi-optical', 'boot-entries', 'live-functionality'],
@@ -101,7 +104,7 @@ def command(*args):
     return subprocess.check_output(args, text=True).strip()
 
 
-def local_candidate(source):
+def local_candidate(source, system='x86_64-linux'):
     for name in CI_VARIABLES:
         require(not os.environ.get(name), f'publication is workstation-only ({name} is set)')
     require(not command('git', 'status', '--porcelain', '--untracked-files=no'),
@@ -111,7 +114,8 @@ def local_candidate(source):
     checkout = command('git', 'rev-parse', '--show-toplevel')
     # Pin evaluation to the commit, including if someone edits/switches the
     # worktree while the long ISO hash or upload is running.
-    flake = f'git+{Path(checkout).as_uri()}?rev={revision}#iso.outPath'
+    require(system in CHANNELS, f'unsupported ISO system: {system}')
+    flake = f'git+{Path(checkout).as_uri()}?rev={revision}#packages.{system}.iso.outPath'
     output = Path(command('nix', 'eval', '--raw', '--no-update-lock-file', flake))
     images = sorted(source.glob('*.iso'))
     require(len(images) == 1, 'expected exactly one ISO in ISO_DIRECTORY')
@@ -130,6 +134,8 @@ def local_candidate(source):
         'sekka_revision': revision, 'flake_lock_sha256': digest(lock_path),
         'iso_store_path': str(output),
     }
+    if system == 'aarch64-linux':
+        candidate['system'] = system
     require(candidate['iso_bytes'] > 0, 'empty ISO')
     return iso, candidate
 
@@ -178,6 +184,9 @@ def validate_report(root, candidate, hostname=None, now=None):
         references(check['evidence'])
         by_id[ident] = check
     required = FOCUSED_IDS if focused else CORE_IDS
+    if candidate.get('system') == 'aarch64-linux':
+        required = (required - BIOS_CHECKS) | {'Q1.uefi-optical'}
+        require(not BIOS_CHECKS.intersection(by_id), 'ARM64 cannot report a passing BIOS test')
     require(required <= by_id.keys(), f'missing core checks: {sorted(required - by_id.keys())}')
     if focused:
         scope = report['scope']
@@ -227,7 +236,7 @@ def validate_report(root, candidate, hostname=None, now=None):
     require(completed <= timestamp(audit['completed_at']) <= (now or datetime.now(timezone.utc)), 'invalid audit time')
     require(set(audit['reviewed_checks']) == set(by_id), 'audit must account for every check')
     reproduced = set(audit['reproduced_checks'])
-    require((FOCUSED_IDS if focused else REPRODUCE) <= reproduced <= set(by_id),
+    require((required if focused else REPRODUCE) <= reproduced <= set(by_id),
             'audit lacks critical reproduced checks')
     references(audit['evidence'])
     require(referenced == files.keys(), f'unreferenced evidence would be uploaded: {sorted(files.keys() - referenced)}')
@@ -246,9 +255,9 @@ class R2:
             raise RuntimeError(f'R2 {operation} failed: {result.stderr.strip()}')
         return json.loads(result.stdout or '{}')
 
-    def index(self, path):
+    def index(self, path, channel='nightly'):
         try:
-            response = self.api('get-object', '--key', 'nightly/builds.json', path)
+            response = self.api('get-object', '--key', f'{channel}/builds.json', path)
         except RuntimeError as error:
             if '(NoSuchKey)' not in str(error):
                 raise
@@ -278,7 +287,7 @@ class R2:
         self.api('delete-object', '--key', key)
 
 
-def indexed_objects(build):
+def indexed_objects(build, channel='nightly'):
     """Only exact indexed paths, confined to this build; never discover deletions."""
     ident = build['id']
     require(isinstance(ident, str) and re.fullmatch(r'[0-9]{8}-[0-9a-f]{7,40}', ident), 'invalid indexed build ID')
@@ -290,30 +299,31 @@ def indexed_objects(build):
         relative_path(name)
         require(name.startswith(prefix) and name != prefix, f'indexed object escapes build: {name}')
     require(len(names) == len(set(names)), 'duplicate indexed objects')
-    return ['nightly/' + name for name in names]
+    return [f'{channel}/{name}' for name in names]
 
 
 def write_json(path, value):
     path.write_text(json.dumps(value, indent=2, ensure_ascii=False) + '\n')
 
 
-def publish(source, root, *, remote=None):
-    iso, candidate = local_candidate(source)
+def publish(source, root, *, system='x86_64-linux', remote=None):
+    channel = CHANNELS[system]
+    iso, candidate = local_candidate(source, system)
     report = validate_report(root, candidate)
     remote = remote or R2()
     with tempfile.TemporaryDirectory(prefix='sekka-publish-') as directory:
         stage = Path(directory)
-        current, etag = remote.index(stage / 'current.json')
+        current, etag = remote.index(stage / 'current.json', channel)
         require(isinstance(current.get('builds'), list), 'invalid current build index')
         require(len({build['id'] for build in current['builds']}) == len(current['builds']), 'duplicate indexed build IDs')
         # Validate all retention inputs before any mutation.
         for build in current['builds']:
-            indexed_objects(build)
+            indexed_objects(build, channel)
         ident = datetime.now(timezone.utc).strftime('%Y%m%d') + '-' + candidate['sekka_revision'][:7]
         prefix = f'builds/{ident}/'
         require(all(build['id'] != ident for build in current['builds']) and
-                not remote.occupied('nightly/' + prefix), f'immutable build path already exists: {ident}')
-        name = f'sekka-nightly-{ident}-x86_64-linux.iso'
+                not remote.occupied(f'{channel}/{prefix}'), f'immutable build path already exists: {ident}')
+        name = f'sekka-nightly-{ident}-{system}.iso'
         payloads = {name: (iso, candidate['iso_sha256'])}
         # Snapshot only validated evidence, then verify the copied bytes. Edits
         # during upload cannot silently replace reviewed report/evidence.
@@ -336,7 +346,7 @@ def publish(source, root, *, remote=None):
             'id': ident, 'revision': candidate['sekka_revision'],
             'committed': command('git', 'show', '-s', '--format=%cI', candidate['sekka_revision']),
             'uploaded': datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'),
-            'system': 'x86_64-linux', 'iso': prefix + name,
+            'system': system, 'iso': prefix + name,
             'sha256sums': prefix + 'SHA256SUMS', 'manifest': prefix + 'manifest.json',
             'flake_lock': prefix + 'flake.lock', 'bytes': candidate['iso_bytes'],
             'sha256': candidate['iso_sha256'], 'qualification': prefix + 'qualification/report.json',
@@ -349,20 +359,20 @@ def publish(source, root, *, remote=None):
         # Atomically reserve the immutable namespace. Failed/uncertain runs stay
         # occupied for review: retry never overwrites or auto-cleans a prefix.
         write_json(stage / 'publication.json', {'candidate': candidate, 'report_sha256': digest(snapshot / 'report.json')})
-        remote.put_small(stage / 'publication.json', 'nightly/' + prefix + 'publication.json')
+        remote.put_small(stage / 'publication.json', f'{channel}/{prefix}publication.json')
         require(digest(iso) == candidate['iso_sha256'], 'ISO changed before upload')
         for filename, (path, checksum) in payloads.items():
-            remote.upload(path, 'nightly/' + prefix + filename, checksum)
+            remote.upload(path, f'{channel}/{prefix}{filename}', checksum)
         retained = [manifest, *current['builds']][:7]
         write_json(stage / 'builds.json', {'builds': retained})
         # Compare-and-swap prevents concurrent publication/pruning from losing
         # index changes. An error exposes no partial new build.
-        remote.put_small(stage / 'builds.json', 'nightly/builds.json', etag=etag,
+        remote.put_small(stage / 'builds.json', f'{channel}/builds.json', etag=etag,
                          new=etag is None, cache='no-cache')
         for build in current['builds'][6:]:
-            for key in indexed_objects(build):
+            for key in indexed_objects(build, channel):
                 remote.delete(key)
-        print(f'Published {ident}: https://downloads.sekka.computer/nightly/{prefix}{name}')
+        print(f'Published {ident}: https://downloads.sekka.computer/{channel}/{prefix}{name}')
         print('Now independently download/hash the public ISO and verify the page and Kakehashi (Q8).')
 
 
@@ -371,6 +381,7 @@ def main():
     commands = parser.add_subparsers(dest='operation', required=True)
     for name in ('validate', 'publish'):
         sub = commands.add_parser(name)
+        sub.add_argument('--system', choices=CHANNELS, default='x86_64-linux')
         sub.add_argument('iso_directory', type=Path)
         sub.add_argument('qualification_directory', type=Path)
     sub = commands.add_parser('audit-digest')
@@ -380,11 +391,11 @@ def main():
         report = json.loads(evidence_path(args.qualification_directory, 'report.json').read_text())
         print(audit_digest(report))
     elif args.operation == 'validate':
-        _, candidate = local_candidate(args.iso_directory)
+        _, candidate = local_candidate(args.iso_directory, args.system)
         validate_report(args.qualification_directory, candidate)
         print('Qualification structure, exact-image binding and evidence hashes pass; review remains required.')
     else:
-        publish(args.iso_directory, args.qualification_directory)
+        publish(args.iso_directory, args.qualification_directory, system=args.system)
 
 
 if __name__ == '__main__':

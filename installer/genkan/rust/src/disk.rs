@@ -121,7 +121,7 @@ fn discover_with_mappings(mappings: &[String]) -> Result<Vec<Disk>> {
         30,
     )?;
     let mut disks = parse(&text)?;
-    let firmware = crate::Firmware::current();
+    let firmware = crate::Firmware::current()?;
     for disk in &mut disks {
         let p = Path::new(&disk.identity.path);
         let meta = fs::metadata(p)?;
@@ -434,7 +434,7 @@ mod tests {
     #[test]
     #[ignore = "requires the marked disposable disks in the storage VM"]
     fn real_bios_sector_discovery_and_revalidation() {
-        assert_eq!(crate::Firmware::current(), crate::Firmware::Bios);
+        assert_eq!(crate::Firmware::current().unwrap(), crate::Firmware::Bios);
         let disks = discover().unwrap();
         let native = disks
             .iter()

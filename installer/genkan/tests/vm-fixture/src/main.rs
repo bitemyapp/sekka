@@ -219,7 +219,7 @@ fn flag(name: &str) -> bool {
 fn request() -> Result<RawRequest> {
     Ok(RawRequest {
         disk: disk::vm_test_disk()?,
-        firmware: Firmware::current(),
+        firmware: Firmware::current()?,
         filesystem: selected_filesystem()?,
         encrypt: std::env::var("CALAMARES_TEST_ENCRYPT").as_deref() == Ok("1"),
         encryption_password: if std::env::var("CALAMARES_TEST_ENCRYPT").as_deref() == Ok("1") {
@@ -283,7 +283,7 @@ fn seed_previous_filesystem(device: &str) -> Result<()> {
         return Ok(());
     }
     let filesystem: Filesystem = serde_json::from_value(serde_json::Value::String(previous))?;
-    let uefi = Firmware::current() == Firmware::Uefi;
+    let uefi = Firmware::current()? == Firmware::Uefi;
     let start = if uefi { "1025MiB" } else { "3MiB" };
     output(
         "parted",

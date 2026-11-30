@@ -6,11 +6,14 @@
 {
   pkgs,
   fonts,
+  applicationIds,
 }:
 let
   inherit (pkgs) lib;
   # What the backend reads at build time, in the window and the helper alike.
   env = {
+    # The same platform-resolved choices the ISO offers and caches.
+    GENKAN_APPLICATION_IDS = lib.concatStringsSep " " applicationIds;
     CALAMARES_CA_FILE = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
     # Privileged children use only this build-time path, never the invoking user's.
     CALAMARES_TOOL_PATH =
@@ -144,7 +147,10 @@ pkgs.rustPlatform.buildRustPackage (
     meta = {
       description = "Genkan, Sekka's installer, with its window on Aizome's kit";
       license = lib.licenses.gpl3Plus;
-      platforms = [ "x86_64-linux" ];
+      platforms = [
+        "x86_64-linux"
+        "aarch64-linux"
+      ];
       mainProgram = "calamares-nixos";
     };
   }

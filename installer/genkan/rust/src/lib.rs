@@ -62,12 +62,15 @@ pub enum Firmware {
     Bios,
 }
 impl Firmware {
-    pub fn current() -> Self {
+    pub fn current() -> Result<Self> {
         if Path::new("/sys/firmware/efi").exists() {
-            Self::Uefi
-        } else {
-            Self::Bios
+            return Ok(Self::Uefi);
         }
+        ensure!(
+            cfg!(target_arch = "x86_64"),
+            "Start the aarch64 installation media in UEFI mode to install Sekka"
+        );
+        Ok(Self::Bios)
     }
 }
 

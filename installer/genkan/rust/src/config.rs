@@ -76,7 +76,12 @@ impl Template {
             ensure!(locked(node), "Unlocked input: sekka/{name}");
         }
         Ok(Self {
-            flake: template.replace("@HOSTNAME@", &nix_string(hostname.as_str())),
+            flake: template
+                .replace("@HOSTNAME@", &nix_string(hostname.as_str()))
+                .replace(
+                    "@SYSTEM@",
+                    &nix_string(&format!("{}-linux", std::env::consts::ARCH)),
+                ),
             lock,
         })
     }
@@ -200,7 +205,7 @@ pub fn configuration(request: &InstallPlan, ids: &Identities) -> Result<String> 
 {super_key}  console.useXkbConfig = true;
   services.printing.enable = true;
   security.rtkit.enable = true;
-  services.pipewire = {{ enable = true; alsa.enable = true; alsa.support32Bit = true; pulse.enable = true; }};
+  services.pipewire = {{ enable = true; alsa.enable = true; alsa.support32Bit = pkgs.stdenv.hostPlatform.isx86_64; pulse.enable = true; }};
   users.mutableUsers = true;
   users.users.root.initialHashedPassword = "!";
   users.users.{username} = {{
@@ -367,13 +372,15 @@ mod tests {
             "n":{"locked":{"narHash":"sha256-n"}},"d":{"locked":{"narHash":"sha256-d"}},
             "f":{"locked":{"narHash":"sha256-f"}},"a":{"locked":{"narHash":"sha256-a"}},
             "i":{"locked":{"narHash":"sha256-i"}},"o":{"locked":{"narHash":"sha256-o"}}}}"#;
-        assert!(
-            Template::parse(
-                "@HOSTNAME@".into(),
-                following.as_bytes().to_vec(),
-                &hostname
-            )
-            .is_ok()
+        let rendered = Template::parse(
+            "@HOSTNAME@ @SYSTEM@".into(),
+            following.as_bytes().to_vec(),
+            &hostname,
+        )
+        .unwrap();
+        assert_eq!(
+            rendered.flake,
+            format!(r#""test" "{}-linux""#, std::env::consts::ARCH)
         );
         let own = following.replace(r#""nixpkgs":["sekka","nixpkgs"]"#, r#""nixpkgs":"n""#);
         assert!(Template::parse("@HOSTNAME@".into(), own.into_bytes(), &hostname).is_err());
@@ -462,7 +469,7 @@ mod tests {
             "console.useXkbConfig=true;",
             "services.printing.enable=true;",
             "security.rtkit.enable=true;",
-            "enable=true;alsa.enable=true;alsa.support32Bit=true;pulse.enable=true;",
+            "enable=true;alsa.enable=true;alsa.support32Bit=pkgs.stdenv.hostPlatform.isx86_64;pulse.enable=true;",
             "users.mutableUsers=true;",
             "users.users.root.initialHashedPassword=\"!\";",
             "extraGroups=[\"networkmanager\"\"wheel\"];",

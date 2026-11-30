@@ -1,12 +1,14 @@
 # Resolve the catalog against maintained, locked application sources.
-{ inputs }:
+{
+  inputs,
+  system ? "x86_64-linux",
+}:
 let
   inherit (inputs.nixpkgs) lib;
-  system = "x86_64-linux";
   # Genkan's source as a path: reading through it needs no store copy (see
   # nix/calamares.nix).
   genkan = inputs.calamares.outPath;
-  catalog = builtins.fromJSON (builtins.readFile (genkan + "/rust/src/applications.json"));
+  entries = builtins.fromJSON (builtins.readFile (genkan + "/rust/src/applications.json"));
   specialArgs = {
     applicationPkgs = import inputs.applications {
       inherit system;
@@ -21,6 +23,17 @@ let
     ai = import ./ai-packages.nix specialArgs.aiPackages;
     sekka = inputs.catalog.packages.${system};
   };
+  # Genkan and the ISO preload only applications available on this system.
+  # Resolve them with the same metadata and platform lists as installed Yukimi.
+  catalog = builtins.filter (app: app.unavailable == null) (
+    import ../apps/yukimi/nix/catalog.nix {
+      inherit lib;
+      inherit (specialArgs.applicationPkgs) config;
+      inherit (specialArgs.applicationPkgs.stdenv) hostPlatform;
+      listed = app: (app.source or "nixpkgs") != "nixpkgs";
+      packagesFor = app: map (name: specialArgs.applicationPkgs.${name} or null) app.packages;
+    } entries
+  );
   evaluate =
     ids:
     inputs.nixpkgs.lib.nixosSystem {
