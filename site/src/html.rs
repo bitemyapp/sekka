@@ -43,7 +43,7 @@ pub const ORIGIN: &str = "https://sekka.computer";
 pub const AIZOME: &str = "https://aizome.computer";
 
 /// An invite to the Sekka Community Discord server.
-pub const DISCORD: &str = "https://discord.gg/baTc5rfqs";
+pub const DISCORD: &str = "https://discord.gg/sekka";
 
 /// The bar's theme switch shows the theme in use: a moon for Night, a sun
 /// for Day, in the text colour.
