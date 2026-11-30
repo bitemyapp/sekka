@@ -4,7 +4,9 @@ PipeWire stream read through the remote the portal opens; then counts
 the frames that came. It fails with fewer than MIN_FRAMES (the stream
 that froze after one).
 
-    aizome-screencast-check [--live] [--pause-first RELEASE] SECONDS MIN_FRAMES [TYPES]
+    aizome-screencast-check [--live] [--pause-first RELEASE [--pause-seconds S]]
+                            [--repaint COMMAND [--repaint-within S]]
+                            SECONDS MIN_FRAMES [TYPES]
 
 TYPES is the portal's source types: 1 a display (the default), 2 a
 window, 3 either. A share the person refuses exits with the portal's
@@ -21,6 +23,14 @@ the session's first frame, copied but not yet said to be ready
 RELEASE says when the frame goes on its way: `paused`, while the stream
 is paused, or `resumed`, once it streams again. Frames are then counted
 for SECONDS from the resume, and the first must come within them.
+--pause-seconds is how long the stream stays paused after a release
+while paused (1 by default).
+
+--repaint (with --live) runs COMMAND, which should change what is shared,
+once a frame has come, and the frame that shows the change must come
+within --repaint-within seconds (1 by default). A frame held over a
+pause, stamped when it was copied, can make a live reader wait about as
+long as the pause before showing the next.
 """
 
 import argparse
@@ -40,12 +50,15 @@ from gi.repository import GLib, Gst
 parser = argparse.ArgumentParser()
 parser.add_argument("--live", action="store_true")
 parser.add_argument("--pause-first", choices=["paused", "resumed"])
+parser.add_argument("--pause-seconds", type=float, default=1)
+parser.add_argument("--repaint")
+parser.add_argument("--repaint-within", type=float, default=1)
 parser.add_argument("seconds", type=int)
 parser.add_argument("least", type=int)
 parser.add_argument("types", type=int, nargs="?", default=1)
 args = parser.parse_args()
-if args.pause_first and not args.live:
-    sys.exit("--pause-first reads live")
+if (args.pause_first or args.repaint) and not args.live:
+    sys.exit("--pause-first and --repaint read live")
 seconds, least, types = args.seconds, args.least, args.types
 
 
@@ -166,8 +179,15 @@ if args.pause_first:
     print(f"stream {node_state()}", flush=True)
     if args.pause_first == "paused":
         hold("release")
-        # For the portal to hear of it while paused.
-        time.sleep(1)
+        # For the portal to hear of it while paused; and what the stream
+        # went through meanwhile.
+        went = []
+        end = time.monotonic() + args.pause_seconds
+        while time.monotonic() < end:
+            if (now := node_state()) not in went[-1:]:
+                went.append(now)
+            time.sleep(0.2)
+        print(f"while paused: {' then '.join(map(str, went))}", flush=True)
     # Counted from here: a frame kept over the pause can come at once.
     came.clear()
     started = time.monotonic()
@@ -177,6 +197,19 @@ if args.pause_first:
     if args.pause_first == "resumed":
         hold("release")
     assert hold("state") == "off"
+repainted = None
+if args.repaint:
+    until("a frame to repaint over", lambda: came, timeout=seconds)
+    shown = len(came)
+    asked = time.monotonic()
+    subprocess.run(args.repaint, shell=True, check=True)
+    # Waits past the bound, to say how late a late frame came.
+    deadline = asked + args.repaint_within + args.pause_seconds + 5
+    while len(came) <= shown and time.monotonic() < deadline:
+        time.sleep(0.01)
+    if len(came) > shown:
+        repainted = came[shown] - asked
+    print("repainted: " + (f"the next frame {repainted:.2f} s after" if repainted is not None else "no frame after"))
 time.sleep(max(0, started + seconds - time.monotonic()))
 frames = [t - started for t in list(came) if t - started <= seconds]
 caps = pipeline.get_by_name("sink").get_static_pad("sink").get_current_caps()
@@ -186,3 +219,5 @@ pipeline.set_state(Gst.State.NULL)
 print(f"frames: {len(frames)} in {seconds} s" + (f", the first after {frames[0]:.2f} s" if frames else ""))
 if len(frames) < least:
     sys.exit(f"only {len(frames)} frames in {seconds} s (at least {least} expected)")
+if args.repaint and (repainted is None or repainted > args.repaint_within):
+    sys.exit(f"the repaint wasn't shown within {args.repaint_within} s")

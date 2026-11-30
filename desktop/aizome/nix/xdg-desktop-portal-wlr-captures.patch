@@ -1,7 +1,7 @@
 From c582871051e851e70b882679387b610f34c5b5cb Mon Sep 17 00:00:00 2001
 From: Chris Allen <callen.23dc@gmail.com>
 Date: Tue, 20 Oct 2026 15:04:34 -0500
-Subject: [PATCH 1/4] screencast: forget the retry timer when destroying the
+Subject: [PATCH 1/6] screencast: forget the retry timer when destroying the
  cast
 
 xdpw_screencast_instance_destroy() frees every timer of the cast,
@@ -35,7 +35,7 @@ index 567bcac..9b5d78d 100644
 From 76a8bde7925a3c3f63a48daefd4e8e3b7bd19a8b Mon Sep 17 00:00:00 2001
 From: Chris Allen <callen.23dc@gmail.com>
 Date: Tue, 20 Oct 2026 15:05:12 -0500
-Subject: [PATCH 2/4] screencast: cancel a capture before its buffer goes back
+Subject: [PATCH 2/6] screencast: cancel a capture before its buffer goes back
  to PipeWire
 
 0.9.0 cancels the frame in flight once its buffer has gone back to
@@ -190,7 +190,7 @@ index d109f8c..b94223d 100644
 From c93244f77bb33d178bd7ebbdc69fde10747fbd33 Mon Sep 17 00:00:00 2001
 From: Chris Allen <callen.23dc@gmail.com>
 Date: Tue, 20 Oct 2026 15:05:44 -0500
-Subject: [PATCH 3/4] screencast: keep a paused capture's buffer instead of
+Subject: [PATCH 3/6] screencast: keep a paused capture's buffer instead of
  queuing it
 
 When the stream pauses in the middle of a capture, the PAUSED handler
@@ -252,7 +252,7 @@ index a74fa48..c9018e6 100644
 From c1a3c5b51027322662bcae157c26fe35f8ec1a1f Mon Sep 17 00:00:00 2001
 From: Chris Allen <cma@bitemyapp.com>
 Date: Mon, 30 Nov 2026 12:15:55 -0600
-Subject: [PATCH 4/4] screencast: let a pause keep a capture in flight
+Subject: [PATCH 4/6] screencast: let a pause keep a capture in flight
 
 A pause cancelled the capture in flight, frame and all. The compositor
 may have copied that frame already, and its ready then never reaches
@@ -425,6 +425,186 @@ index b94223d..a52d8f5 100644
  	xdpw_pwr_enqueue_buffer(cast);
  	wlr_frame_finish(cast);
  	pw_stream_trigger_process(cast->stream);
+-- 
+2.56.0
+
+
+From 0511e990de0220b2c7e73a8742940103c7fe2ab8 Mon Sep 17 00:00:00 2001
+From: Chris Allen <cma@bitemyapp.com>
+Date: Mon, 30 Nov 2026 14:03:40 -0600
+Subject: [PATCH 5/6] screencast: stop when queuing a buffer destroyed the cast
+
+xdpw_pwr_enqueue_buffer destroys and frees the cast when the frame is
+flagged y-invert, which only wlr-screencopy reports. Its callers went
+on to use the cast: wlr_frame_done finished the frame and triggered the
+stream, and ext_frame_ready and the resume in the stream's state
+handler cleared the damage and triggered the stream, all through the
+freed pointer.
+
+Have it return false when it destroyed the cast, and stop every caller
+then. ext_frame_failed already returns right after it. Destroying the
+cast closes the capture session, which destroys a frame in flight, so
+wlr_frame_done has nothing left to finish.
+
+The resume path can now destroy the cast from within the stream's own
+state callback, as add_buffer's error paths already do.
+ext-image-copy-capture never sets y-invert, so a session on that
+protocol can't reach this path.
+---
+ include/pipewire_screencast.h        |  2 +-
+ src/screencast/ext_image_copy.c      |  5 ++++-
+ src/screencast/pipewire_screencast.c | 10 +++++++---
+ src/screencast/wlr_screencopy.c      |  5 ++++-
+ 4 files changed, 16 insertions(+), 6 deletions(-)
+
+diff --git a/include/pipewire_screencast.h b/include/pipewire_screencast.h
+index f8cd88e..1bfb4dc 100644
+--- a/include/pipewire_screencast.h
++++ b/include/pipewire_screencast.h
+@@ -7,7 +7,7 @@
+ #define XDPW_PWR_BUFFERS_MIN 2
+ #define XDPW_PWR_ALIGN 16
+ 
+-void xdpw_pwr_enqueue_buffer(struct xdpw_screencast_instance *cast);
++bool xdpw_pwr_enqueue_buffer(struct xdpw_screencast_instance *cast);
+ void pwr_update_stream_param(struct xdpw_screencast_instance *cast);
+ void xdpw_pwr_stream_create(struct xdpw_screencast_instance *cast);
+ void xdpw_pwr_stream_destroy(struct xdpw_screencast_instance *cast);
+diff --git a/src/screencast/ext_image_copy.c b/src/screencast/ext_image_copy.c
+index f04d9a1..f3ffbf4 100644
+--- a/src/screencast/ext_image_copy.c
++++ b/src/screencast/ext_image_copy.c
+@@ -219,7 +219,9 @@ static void ext_frame_ready(void *data,
+ 		logprint(DEBUG, "ext: frame ready while paused, kept for resuming");
+ 		return;
+ 	}
+-	xdpw_pwr_enqueue_buffer(cast);
++	if (!xdpw_pwr_enqueue_buffer(cast)) {
++		return;
++	}
+ 	cast->current_frame.damage.size = 0;
+ 	pw_stream_trigger_process(cast->stream);
+ }
+@@ -245,6 +247,7 @@ static void ext_frame_failed(void *data,
+ 			// Paused: keep the buffer, to capture into on resuming
+ 			return;
+ 		}
++		// Nothing may follow: the cast can be gone
+ 		xdpw_pwr_enqueue_buffer(cast);
+ 		return;
+ 	case EXT_IMAGE_COPY_CAPTURE_FRAME_V1_FAILURE_REASON_STOPPED:
+diff --git a/src/screencast/pipewire_screencast.c b/src/screencast/pipewire_screencast.c
+index 46bfbb6..d092882 100644
+--- a/src/screencast/pipewire_screencast.c
++++ b/src/screencast/pipewire_screencast.c
+@@ -222,7 +222,8 @@ static bool xdpw_pwr_dequeue_buffer(struct xdpw_screencast_instance *cast) {
+ 	return true;
+ }
+ 
+-void xdpw_pwr_enqueue_buffer(struct xdpw_screencast_instance *cast) {
++// Returns false when it destroyed the cast: the caller must not touch it then.
++bool xdpw_pwr_enqueue_buffer(struct xdpw_screencast_instance *cast) {
+ 	logprint(TRACE, "pipewire: enqueueing buffer");
+ 
+ 	if (!cast->current_frame.pw_buffer) {
+@@ -239,7 +240,7 @@ void xdpw_pwr_enqueue_buffer(struct xdpw_screencast_instance *cast) {
+ 		//TODO: Flip buffer or set stride negative
+ 		logprint(ERROR, "pipewire: Y-invert flag is not supported");
+ 		xdpw_screencast_instance_destroy(cast);
+-		return;
++		return false;
+ 	}
+ 
+ 	logprint(TRACE, "********************");
+@@ -332,6 +333,7 @@ done:
+ 	cast->current_frame.xdpw_buffer = NULL;
+ 	cast->current_frame.pw_buffer = NULL;
+ 	xdpw_wlr_frame_cancel(cast);
++	return true;
+ }
+ 
+ void pwr_update_stream_param(struct xdpw_screencast_instance *cast) {
+@@ -394,7 +396,9 @@ static void pwr_handle_stream_state_changed(void *data,
+ 			pw_stream_trigger_process(cast->stream);
+ 		} else if (cast->current_frame.completed) {
+ 			// Kept from before a pause: captured while the stream was paused
+-			xdpw_pwr_enqueue_buffer(cast);
++			if (!xdpw_pwr_enqueue_buffer(cast)) {
++				return;
++			}
+ 			cast->current_frame.damage.size = 0;
+ 			pw_stream_trigger_process(cast->stream);
+ 		} else if (!xdpw_wlr_frame_pending(cast)) {
+diff --git a/src/screencast/wlr_screencopy.c b/src/screencast/wlr_screencopy.c
+index a52d8f5..1fcf54f 100644
+--- a/src/screencast/wlr_screencopy.c
++++ b/src/screencast/wlr_screencopy.c
+@@ -41,7 +41,10 @@ static void wlr_frame_done(struct xdpw_screencast_instance *cast) {
+ 		wlr_frame_finish(cast);
+ 		return;
+ 	}
+-	xdpw_pwr_enqueue_buffer(cast);
++	if (!xdpw_pwr_enqueue_buffer(cast)) {
++		// Destroying the cast destroyed its frame too
++		return;
++	}
+ 	wlr_frame_finish(cast);
+ 	pw_stream_trigger_process(cast->stream);
+ }
+-- 
+2.56.0
+
+
+From 73b7aaa11d2f2b39d858506857663a99465dc306 Mon Sep 17 00:00:00 2001
+From: Chris Allen <cma@bitemyapp.com>
+Date: Mon, 30 Nov 2026 14:07:02 -0600
+Subject: [PATCH 6/6] screencast: stamp a frame kept over a pause when it goes
+ out
+
+A frame that becomes ready while the stream is paused is kept, and
+queued when the stream resumes, still stamped with the time the
+compositor gave it. A consumer that syncs to the stamps (GStreamer's
+live pipewiresrc, which takes its offset from the first buffer) shows
+that frame at once, then waits on the clock for each later one: the
+next frame, stamped when it is captured, comes about as long as the
+pause lasted after it.
+
+Stamp the kept frame with CLOCK_MONOTONIC as it is queued, the clock
+ext-image-copy-capture and wlr-screencopy give presentation times in.
+Its picture is as old as it was; only when it is shown changes.
+---
+ src/screencast/pipewire_screencast.c | 11 ++++++++++-
+ 1 file changed, 10 insertions(+), 1 deletion(-)
+
+diff --git a/src/screencast/pipewire_screencast.c b/src/screencast/pipewire_screencast.c
+index d092882..d485d55 100644
+--- a/src/screencast/pipewire_screencast.c
++++ b/src/screencast/pipewire_screencast.c
+@@ -8,6 +8,7 @@
+ #include <spa/param/video/format-utils.h>
+ #include <spa/pod/dynamic.h>
+ #include <sys/mman.h>
++#include <time.h>
+ #include <unistd.h>
+ #include <assert.h>
+ #include <errno.h>
+@@ -395,7 +396,15 @@ static void pwr_handle_stream_state_changed(void *data,
+ 		if (!cast->current_frame.pw_buffer) {
+ 			pw_stream_trigger_process(cast->stream);
+ 		} else if (cast->current_frame.completed) {
+-			// Kept from before a pause: captured while the stream was paused
++			// Kept from before a pause: captured while the stream was
++			// paused. Stamped now, as the compositor stamps a frame it
++			// presents, in CLOCK_MONOTONIC: with the time it was copied, a
++			// consumer that syncs to the stamps would hold the next frame
++			// back for as long as the pause lasted.
++			struct timespec now;
++			clock_gettime(CLOCK_MONOTONIC, &now);
++			cast->current_frame.tv_sec = now.tv_sec;
++			cast->current_frame.tv_nsec = now.tv_nsec;
+ 			if (!xdpw_pwr_enqueue_buffer(cast)) {
+ 				return;
+ 			}
 -- 
 2.56.0
 
