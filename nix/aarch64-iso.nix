@@ -58,6 +58,8 @@ verified.overrideAttrs (old: {
     + ''
       python3 ${./verify-aarch64-iso.py} "$out/iso/$isoName" "$volumeID" ${lib.escapeShellArgs boardFiles} \
         > "$out/nix-support/aarch64-boot-layout.json"
+      # Kakehashi reads SHA256SUMS beside a local image by its bare filename.
+      (cd "$out/iso" && sha256sum -- "$isoName" > SHA256SUMS)
     ''
   );
 })

@@ -14,6 +14,22 @@ use std::path::{Path, PathBuf};
 
 pub const NIGHTLY: &str = "https://downloads.sekka.computer/nightly";
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Target {
+    #[default]
+    X86_64,
+    Aarch64,
+}
+
+impl Target {
+    pub fn base(self) -> &'static str {
+        match self {
+            Self::X86_64 => NIGHTLY,
+            Self::Aarch64 => "https://downloads.sekka.computer/nightly/aarch64",
+        }
+    }
+}
+
 /// One build, as nix/publish-nightly.nix lists it; paths are relative to
 /// the nightly directory.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
@@ -176,9 +192,69 @@ mod tests {
         let builds = parse(&json).unwrap();
         assert_eq!(builds[0].file_name(), "sekka-nightly-20261013-b9afb36-x86_64-linux.iso");
         assert_eq!(
-            builds[0].url(NIGHTLY),
+            builds[0].url(Target::default().base()),
             "https://downloads.sekka.computer/nightly/builds/20261013-b9afb36/sekka-nightly-20261013-b9afb36-x86_64-linux.iso"
         );
+    }
+
+    #[test]
+    fn matching_build_ids_resolve_in_each_targets_own_directory() {
+        let manifest = |arch| {
+            format!(
+                r#"{{"builds":[{{"id":"same","revision":"abc","uploaded":"2026-11-29T00:00:00Z","iso":"builds/same/sekka-{arch}-linux.iso","bytes":3,"sha256":"{}"}}]}}"#,
+                "0".repeat(64)
+            )
+        };
+        let pc = parse(&manifest("x86_64")).unwrap().remove(0);
+        let arm = parse(&manifest("aarch64")).unwrap().remove(0);
+        assert_eq!(pc.id, arm.id);
+        assert_eq!(Target::default(), Target::X86_64);
+        assert_eq!(pc.url(Target::X86_64.base()), format!("{NIGHTLY}/builds/same/sekka-x86_64-linux.iso"));
+        assert_eq!(arm.url(Target::Aarch64.base()), format!("{NIGHTLY}/aarch64/builds/same/sekka-aarch64-linux.iso"));
+    }
+
+    #[test]
+    fn unpublished_arm_index_is_independent_of_the_pc_index() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let pc = format!(
+            r#"{{"builds":[{{"id":"pc","revision":"abc","uploaded":"now","iso":"builds/pc/pc.iso","bytes":3,"sha256":"{}"}}]}}"#,
+            "a".repeat(64)
+        );
+        let server = std::thread::spawn(move || {
+            for (path, status, body) in [
+                ("/nightly/aarch64/builds.json", "404 Not Found", ""),
+                ("/nightly/builds.json", "200 OK", pc.as_str()),
+                ("/nightly/aarch64/builds.json", "200 OK", r#"{"builds":[]}"#),
+            ] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut request = BufReader::new(&stream);
+                let mut line = String::new();
+                request.read_line(&mut line).unwrap();
+                assert_eq!(line.split_whitespace().nth(1), Some(path));
+                loop {
+                    line.clear();
+                    if request.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                        break;
+                    }
+                }
+                write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            }
+        });
+        let pc_base = format!("http://{address}/nightly");
+        let arm_base = format!("{pc_base}/aarch64");
+        assert!(builds(&arm_base).unwrap().is_empty());
+        assert_eq!(builds(&pc_base).unwrap()[0].id, "pc");
+        assert!(builds(&arm_base).unwrap().is_empty());
+        server.join().unwrap();
     }
 
     #[test]
