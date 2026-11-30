@@ -94,6 +94,18 @@ impl Template {
     }
 }
 
+// A DT compatible property is a NUL-separated list of exact identifiers.
+fn board_configuration(compatible_path: &Path) -> Result<&'static str> {
+    match fs::read(compatible_path) {
+        Ok(data) if data.split(|b| *b == 0).any(|id| id == b"asus,ascent-qn10") => {
+            Ok("  calamares.asusAscentQn10.enable = true;\n")
+        }
+        Ok(_) => Ok(""),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(""), // ACPI boot
+        Err(e) => Err(e).context("Reading the live system's device tree"),
+    }
+}
+
 /// The installed system's configuration.nix. Filesystem identities are chosen
 /// before erasure, requested when formatting and verified from each superblock,
 /// so the complete system can be built while nothing has been written yet.
@@ -109,6 +121,11 @@ pub fn configuration(request: &InstallPlan, ids: &Identities) -> Result<String> 
     let kernel = match settings.kernel {
         Kernel::Latest => "  boot.kernelPackages = pkgs.linuxPackages_latest;\n",
         Kernel::Lts => "",
+    };
+    let board = if cfg!(target_arch = "aarch64") {
+        board_configuration(Path::new("/proc/device-tree/compatible"))?
+    } else {
+        ""
     };
     let storage = storage_configuration(request, ids)?;
     let graphics = match (&request.graphics().nvidia, request.allow_unfree()) {
@@ -194,7 +211,7 @@ pub fn configuration(request: &InstallPlan, ids: &Identities) -> Result<String> 
   # Sekka's boot splash; Esc shows the boot messages (rust/system/boot-splash).
   calamares.bootSplash.enable = true;
   {boot}
-{kernel}{storage}{graphics}  networking.hostName = {hostname};
+{board}{kernel}{storage}{graphics}  networking.hostName = {hostname};
   networking.networkmanager.enable = true;
   # Include redistributable device firmware even when additional unfree
   # packages are declined. This is not a strictly free-software-only system.
@@ -347,6 +364,25 @@ pub fn write_secret(path: &Path, hash: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn board_configuration_requires_the_exact_qn10_compatible() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("compatible");
+        assert_eq!(board_configuration(&path).unwrap(), "");
+        for compatible in [
+            b"qcom,glymur\0".as_slice(),
+            b"asus,ascent-qn10x\0qcom,glymur\0",
+        ] {
+            fs::write(&path, compatible).unwrap();
+            assert_eq!(board_configuration(&path).unwrap(), "");
+        }
+        fs::write(&path, b"asus,ascent-qn10\0qcom,glymur\0").unwrap();
+        assert_eq!(
+            board_configuration(&path).unwrap(),
+            "  calamares.asusAscentQn10.enable = true;\n"
+        );
+    }
+
     #[test]
     fn escape_interpolation_and_quotes() {
         assert_eq!(nix_string("${abort \"x\"}"), "\"\\${abort \\\"x\\\"}\"");

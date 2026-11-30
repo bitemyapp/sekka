@@ -103,7 +103,7 @@
       calamares = import ./nix/calamares.nix {
         inherit pkgs;
         source = inputs.calamares;
-        applicationIds = map (app: app.id) applicationCatalog.catalog;
+        inherit applicationCatalog;
         fonts = inputs.aizome.packages.${system}.fonts;
       };
       applicationCatalog = import ./nix/applications.nix { inherit inputs; };
@@ -116,6 +116,13 @@
             sekkaSource = self.outPath;
           };
           modules = [
+            {
+              nixpkgs.config =
+                if target == "aarch64-linux" then
+                  { allowUnfreePredicate = import ./nix/redistributable.nix { inherit (nixpkgs) lib; }; }
+                else
+                  { allowUnfree = true; };
+            }
             determinate.nixosModules.default
             "${nixpkgs}/nixos/modules/installer/cd-dvd/installation-cd-graphical-base.nix"
             ./modules/installer.nix
@@ -211,11 +218,12 @@
           pkgs = armPkgs;
           iso = armInstaller.config.system.build.isoImage;
           contents = armInstaller.config.isoImage.contents;
+          ascent = armInstaller.config.specialisation.asus_ascent_qn10.configuration;
         };
         genkan = import ./nix/calamares.nix {
           pkgs = armPkgs;
           source = inputs.calamares;
-          applicationIds = map (app: app.id) armCatalog.catalog;
+          applicationCatalog = armCatalog;
           fonts = inputs.aizome.packages.${armSystem}.fonts;
         };
         inherit (inputs.aizome.packages.${armSystem}) aizome;
@@ -260,6 +268,11 @@
         # Not among `checks`: evaluating the media means evaluating every
         # prebuilt desktop system, which alone took most of a CI evaluation.
         iso-checks = {
+          aarch64-application-cache = import ./nix/iso-application-cache-test.nix {
+            inherit pkgs;
+            applicationCatalog = armCatalog;
+            installer = armInstaller;
+          };
           desktop-references = import ./nix/iso-desktop-references-test.nix {
             inherit pkgs fixture installer;
             references = referenceSystems;

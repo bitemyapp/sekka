@@ -39,16 +39,19 @@ fn preload_by_default() -> bool {
 pub fn catalog() -> &'static [Application] {
     static CATALOG: OnceLock<Vec<Application>> = OnceLock::new();
     CATALOG.get_or_init(|| {
-        let apps: Vec<Application> =
+        let mut apps: Vec<Application> =
             serde_json::from_str(CATALOG_JSON).expect("packaged application catalog");
         let system = format!("{}-linux", std::env::consts::ARCH);
         let available = option_env!("GENKAN_APPLICATION_IDS");
-        apps.into_iter()
-            .filter(|app| {
-                (app.platforms.is_empty() || app.platforms.contains(&system))
-                    && available.is_none_or(|ids| ids.split_whitespace().any(|id| id == app.id))
-            })
-            .collect()
+        let preloaded = option_env!("GENKAN_PRELOADED_APPLICATION_IDS");
+        apps.retain_mut(|app| {
+            if let Some(ids) = preloaded {
+                app.preload = ids.split_whitespace().any(|id| id == app.id);
+            }
+            (app.platforms.is_empty() || app.platforms.contains(&system))
+                && available.is_none_or(|ids| ids.split_whitespace().any(|id| id == app.id))
+        });
+        apps
     })
 }
 
@@ -120,13 +123,6 @@ mod tests {
         assert_eq!(selection.ids(), ["uta"]);
         assert!(!selection.selected()[0].preload);
         assert!(!default_selection().contains(&"uta".to_string()));
-        assert!(
-            catalog()
-                .iter()
-                .find(|app| app.id == "firefox")
-                .unwrap()
-                .preload
-        );
     }
 
     #[cfg(target_arch = "aarch64")]
@@ -142,6 +138,13 @@ mod tests {
             assert!(ApplicationSelection::parse(vec![id.into()], true).is_err());
         }
         assert!(ApplicationSelection::parse(default_selection(), false).is_ok());
+        if option_env!("GENKAN_PRELOADED_APPLICATION_IDS").is_some() {
+            for id in ["google-chrome", "vscode"] {
+                let selected = ApplicationSelection::parse(vec![id.into()], true).unwrap();
+                assert!(!selected.selected()[0].preload);
+                assert!(ApplicationSelection::parse(vec![id.into()], false).is_err());
+            }
+        }
     }
 
     #[test]

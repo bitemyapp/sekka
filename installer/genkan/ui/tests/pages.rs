@@ -210,7 +210,12 @@ fn searching_narrows_the_catalog() {
 fn download_only_applications_are_identified_before_selection() {
     let (mut h, w) = open("applications");
     let catalog = applications::catalog();
-    for (id, needs_internet) in [("uta", true), ("firefox", false)] {
+    let has_app_cache = option_env!("GENKAN_PRELOADED_APPLICATION_IDS") != Some("");
+    let mut cases = vec![("uta", true), ("firefox", !has_app_cache)];
+    if cfg!(target_arch = "aarch64") && option_env!("GENKAN_PRELOADED_APPLICATION_IDS").is_some() {
+        cases.push(("vscode", true));
+    }
+    for (id, needs_internet) in cases {
         let app = catalog
             .iter()
             .find(|app| app.id == id)

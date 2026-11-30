@@ -6,26 +6,44 @@
   pkgs,
   iso,
   contents,
+  ascent ? null,
 }:
 let
   inherit (pkgs) lib;
-  verified = import ./verified-iso.nix { inherit pkgs iso; };
-  esp =
-    (lib.findSingle (file: file.target == "/${iso.efiBootImage}")
-      (throw "ARM ISO missing its EFI boot image")
-      (throw "ARM ISO has multiple EFI boot images")
+  media =
+    if ascent == null then
       contents
-    ).source;
+    else
+      import ./asus-ascent-live-menu.nix {
+        inherit pkgs contents;
+        config = ascent;
+      };
+  boardFiles = lib.optionals (ascent != null) [
+    "${ascent.boot.kernelPackages.kernel}/${ascent.system.boot.loader.kernelFile}"
+    "${ascent.system.build.initialRamdisk}/${ascent.system.boot.loader.initrdFile}"
+  ];
+  verified = import ./verified-iso.nix {
+    inherit pkgs;
+    iso = if ascent == null then iso else iso.override { contents = media; };
+  };
+  esp =
+    (lib.findSingle (
+      file: file.target == "/${iso.efiBootImage}"
+    ) (throw "ARM ISO missing its EFI boot image") (throw "ARM ISO has multiple EFI boot images") media)
+    .source;
   upstream = builtins.readFile verified.buildCommandPath;
   flags = "\${efiBootFlags}";
 in
 assert iso.efiBootable && !iso.bootable && !iso.usbBootable && !iso.compressImage;
 assert lib.hasInfix flags upstream;
 verified.overrideAttrs (old: {
-  nativeBuildInputs = old.nativeBuildInputs ++ [
-    pkgs.mtools
-    pkgs.python3
-  ];
+  nativeBuildInputs =
+    old.nativeBuildInputs
+    ++ [
+      pkgs.mtools
+      pkgs.python3
+    ]
+    ++ lib.optional (ascent != null) pkgs.dtc;
   buildCommandPath = pkgs.writeText "make-sekka-aarch64-iso.sh" (
     builtins.replaceStrings
       [ flags ]
@@ -38,7 +56,7 @@ verified.overrideAttrs (old: {
       ]
       upstream
     + ''
-      python3 ${./verify-aarch64-iso.py} "$out/iso/$isoName" "$volumeID" \
+      python3 ${./verify-aarch64-iso.py} "$out/iso/$isoName" "$volumeID" ${lib.escapeShellArgs boardFiles} \
         > "$out/nix-support/aarch64-boot-layout.json"
     ''
   );

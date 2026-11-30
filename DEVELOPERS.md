@@ -609,6 +609,26 @@ ls -lh result-iso-arm64/iso/
 cat result-iso-arm64/nix-support/aarch64-boot-layout.json
 ```
 
+On an x86_64 Linux host with unprivileged user namespaces and namespaced
+binfmt_misc, the repository also provides the isolated build used for this
+port. From the repository root run the following, choosing a directory outside
+the checkout with room for a separate Nix store.
+
+```sh
+scripts/build-aarch64-iso.sh "$HOME/sekka-arm-build" --max-jobs 6 --cores 12
+(cd "$HOME/sekka-arm-build/iso" && sha256sum -c "$HOME/sekka-arm-build/SHA256SUMS")
+```
+
+The helper obtains static QEMU from the locked Nixpkgs, registers it inside
+a private namespace and uses sandboxed builds. Reusing the build directory
+reuses realized dependencies. The ISO is available in the directory's
+`iso/` link. Keep the isolated store and its GC root through qualification. The
+workstation publisher resolves files in its normal Nix store. When staging
+for publication, copy the tested output from the private store with
+`nix copy --from "local?root=$HOME/sekka-arm-build/store" "$(readlink "$HOME/sekka-arm-build/iso-root")"`
+and recheck its SHA-256. A trusted local copy may require a trusted Nix user
+or the workstation's signing key.
+
 The public image uses Sekka's live Aizome session, Genkan, desktop reference
 closures and application catalog. Genkan renders the installed flake for the
 architecture of its own binary. Yukimi and the target's external package sets
@@ -628,19 +648,26 @@ QEMU's timings only for that virtual machine.
 
 **Snapdragon X2 Elite.** Firmware must allow the unsigned ARM64 EFI loader,
 and Linux must have a working hardware description and drivers for the board.
-The locked default kernel (7.3.5) supplies Glymur device trees for Qualcomm's
-CRD and the ASUS Zenbook A16 UX3607OA. Its device-tree package lacks the ASUS
-Ascent QN10 mini PC tree. Qualcomm submitted that board separately in November
-2026. Do not substitute the laptop tree on a mini PC. Record the exact model,
-firmware revision, USB boot, internal storage, networking, graphics and
-disk-only reboot before adding a hardware support claim.
-[Qualcomm's X2 Linux preview](https://www.qualcomm.com/developer/blog/2026/09/announcing-linux-on-snapdragon-x2-series-early-developer-preview) ·
-[QN10 device-tree submission](https://patch.msgid.link/20261115-qn10-v2-0-19b11603e776@oss.qualcomm.com)
+For the ASUS Ascent QN10, the media carry a second,
+explicitly selected boot path. Linux 7.3.5 ships Glymur trees for the CRD
+and Zenbook A16, and includes the QN10's Gen5 PCIe PHY driver. Sekka builds
+the missing QN10 tree from Qualcomm's upstream board, carrier and SoC sources
+with the locked kernel's PMIC and device-tree bindings. The QN10 entry loads
+this tree before starting the kernel. Genkan carries the matching board
+configuration into the installed system when it detects the QN10 compatible
+string. Other computers use firmware-provided hardware descriptions.
+[Upstream QN10 sources](https://github.com/torvalds/linux/commit/dde0308a2f8867806a444df1fdd7e685b1c56d5b) ·
+[Upstream installer test](https://lore.kernel.org/lkml/20261115-qn10-v2-0-19b11603e776@oss.qualcomm.com/T/)
+
+The QN10 device tree requests model-specific audio and compute DSP firmware
+under `qcom/glymur/ASUSTeK/QN10/`. The locked linux-firmware package does
+not supply those files. Record the board's firmware revision, USB boot,
+internal storage, networking, graphics and disk-only reboot before adding a
+hardware support claim. [Qualcomm's X2 Linux preview](https://www.qualcomm.com/developer/blog/2026/09/announcing-linux-on-snapdragon-x2-series-early-developer-preview)
 
 **Release preparation.** The installer pins its build commit. Subsequent updates
 follow `nightly`, so a preview built from this PR needs a nightly containing
-the ARM changes before the installed update path can be qualified. Check Uta
-and its corresponding source in the ARM cache before testing the catalog.
+the ARM changes before the installed update path can be qualified. The ARM cache roots are available through `.#packages.aarch64-linux.installed-systems`. A native ARM maintainer can populate the signed binary cache with the existing `.#push-cache` procedure. Verify both ARM Uta and its corresponding source in the cache before qualifying that catalog choice.
 For a tagged preview, `scripts/prepare-release.py` reads the target from the
 image filename. It emits ARM-specific checksum and manifest filenames so the
 assets can accompany a PC release at the same revision. Both share `flake.lock`.
