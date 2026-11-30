@@ -50,9 +50,20 @@ let
   # kept, rather than queued unfilled with a timestamp of zero, after which
   # a consumer that syncs to the timestamps stalls; a frame's late events no
   # longer land on the capture after it; and closing a stalled share no
-  # longer frees the retry timer twice.
+  # longer frees the retry timer twice. 0.9.0 cancels a frame in flight
+  # only once its buffer is back with PipeWire, and still has the other
+  # two, so the same three changes are rebased onto it. The 0.8 series
+  # stays for a Nixpkgs that still has 0.8 (main's lock until the nightly
+  # moves it), and goes once nothing does.
   xdg-desktop-portal-wlr = pkgs.xdg-desktop-portal-wlr.overrideAttrs (old: {
-    patches = (old.patches or [ ]) ++ [ ./xdg-desktop-portal-wlr-captures.patch ];
+    patches = (old.patches or [ ]) ++ [
+      (
+        if lib.versionOlder old.version "0.9" then
+          ./xdg-desktop-portal-wlr-captures-0.8.patch
+        else
+          ./xdg-desktop-portal-wlr-captures.patch
+      )
+    ];
   });
   # Another desktop on the system (sway, say) may enable NixOS's own
   # xdg.portal.wlr, which installs nixpkgs' portal and sets its ExecStart.

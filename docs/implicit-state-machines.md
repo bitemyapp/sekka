@@ -418,7 +418,7 @@ Every in-scope file was audited.
 | AZN-22 | (test harness) polkit outage and recovery across system switches | Low |  | implicit | `desktop/aizome/nix/vm-polkit-recovery-test.py:84` |
 | AZN-23 | (test harness) Settings driver and ordered parts sharing system state | Low |  | implicit | `desktop/aizome/nix/vm-settings-test.py:100` |
 | AZN-24 | (test harness) session smoke test: reload, recording, sharing and watchdog restart | Low |  | implicit | `desktop/aizome/nix/vm-test.nix:82` |
-| [AZN-25](implicit-state-machines/aizome-small-nix.md#azn-25) | xdg-desktop-portal-wlr screencast capture lifecycle (carried patch) | High |  | implicit | `desktop/aizome/nix/xdg-desktop-portal-wlr-captures.patch:76` |
+| [AZN-25](implicit-state-machines/aizome-small-nix.md#azn-25) | xdg-desktop-portal-wlr screencast capture lifecycle (carried patch) | High |  | implicit | `desktop/aizome/nix/xdg-desktop-portal-wlr-captures.patch:71` |
 | AZN-26 | (test harness) private headless session drivers (development scripts) | Low |  | implicit | `desktop/aizome/scripts/check-foot-theme:53` |
 | [AZN-27](implicit-state-machines/aizome-small-nix.md#azn-27) | Session launcher phases (`aizome-session`) | High |  | implicit | `desktop/aizome/session/aizome-session:17` |
 | AZN-28 | Session unit graph: compositor binding, session and shutdown targets, service restart policies | Medium |  | implicit | `desktop/aizome/session/aizome-session.target:7` |
