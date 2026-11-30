@@ -375,6 +375,9 @@ class WorkstationBinding(unittest.TestCase):
             (output / 'iso').mkdir(parents=True)
             iso = output / 'iso/candidate.iso'
             iso.write_bytes(b'fixture in evaluated output')
+            arm_iso = root / 'x86-built-arm' / 'iso' / 'arm.iso'
+            arm_iso.parent.mkdir(parents=True)
+            arm_iso.write_bytes(b'ARM fixture in evaluated output')
             (root / 'result').symlink_to(output, target_is_directory=True)
             (root / 'flake.lock').write_bytes((ROOT / 'flake.lock').read_bytes())
             env = os.environ.copy()
@@ -399,6 +402,10 @@ class WorkstationBinding(unittest.TestCase):
             def evaluated_command(*args):
                 if args[0] == 'nix':
                     evaluations.append(args)
+                    if args[-1].endswith('#packages.aarch64-linux.iso.outPath'):
+                        return str(root / 'native-arm')
+                    if args[-1].endswith('#packages.x86_64-linux.iso-aarch64.outPath'):
+                        return str(arm_iso.parent.parent)
                     return str(output)
                 return original_command(*args)
 
@@ -409,6 +416,15 @@ class WorkstationBinding(unittest.TestCase):
                 self.assertEqual(candidate['sekka_revision'], revision)
                 self.assertEqual(candidate['flake_lock_sha256'], release.digest(root / 'flake.lock'))
                 self.assertEqual(evaluations[0][-1], f'git+{root.as_uri()}?rev={revision}#packages.x86_64-linux.iso.outPath')
+                _, arm = release.local_candidate(arm_iso.parent, 'aarch64-linux')
+                self.assertEqual(arm['system'], 'aarch64-linux')
+                self.assertEqual(arm['iso_store_path'], str(arm_iso.parent.parent))
+                self.assertEqual([args[-1].split('#')[1] for args in evaluations[1:]],
+                                 ['packages.aarch64-linux.iso.outPath', 'packages.x86_64-linux.iso-aarch64.outPath'])
+                with self.assertRaisesRegex(ValueError, 'current clean flake output'):
+                    release.local_candidate(iso.parent, 'aarch64-linux')
+                with self.assertRaisesRegex(ValueError, 'current clean flake output'):
+                    release.local_candidate(arm_iso.parent, 'x86_64-linux')
                 (root / 'flake.lock').write_text('{}\n')
                 with self.assertRaisesRegex(ValueError, 'tracked changes'):
                     release.local_candidate(root / 'result/iso')

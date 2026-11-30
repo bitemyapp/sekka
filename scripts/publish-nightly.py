@@ -115,14 +115,19 @@ def local_candidate(source, system='x86_64-linux'):
     # Pin evaluation to the commit, including if someone edits/switches the
     # worktree while the long ISO hash or upload is running.
     require(system in CHANNELS, f'unsupported ISO system: {system}')
-    flake = f'git+{Path(checkout).as_uri()}?rev={revision}#packages.{system}.iso.outPath'
-    output = Path(command('nix', 'eval', '--raw', '--no-update-lock-file', flake))
+    flake = f'git+{Path(checkout).as_uri()}?rev={revision}#packages.'
+    packages = [f'{system}.iso']
+    if system == 'aarch64-linux':
+        packages.append('x86_64-linux.iso-aarch64')
     images = sorted(source.glob('*.iso'))
     require(len(images) == 1, 'expected exactly one ISO in ISO_DIRECTORY')
     iso = images[0].resolve(strict=True)
     # Evaluating this clean source's immutable output binds bytes to source.
     # A report alone, or an arbitrary same-named file, cannot establish that.
-    require(iso.parent == output / 'iso' and iso.is_file(),
+    outputs = (Path(command('nix', 'eval', '--raw', '--no-update-lock-file',
+                            f'{flake}{package}.outPath')) for package in packages)
+    output = next((path for path in outputs if iso.parent == path / 'iso'), None)
+    require(output is not None and iso.is_file(),
             'ISO must be the current clean flake output (or a symlink to it); do not rebuild after testing')
     lock_path = Path('flake.lock')
     lock_bytes = subprocess.check_output(['git', 'show', f'{revision}:flake.lock'])

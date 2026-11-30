@@ -300,7 +300,8 @@ in
         LIBGL_ALWAYS_SOFTWARE=1
       '';
     };
-    isoImage.squashfsCompression = "zstd -Xcompression-level 6";
+    isoImage.squashfsCompression = "zstd -Xcompression-level 6"
+      + lib.optionalString pkgs.stdenv.hostPlatform.isAarch64 " -exit-on-error";
     # Keep preload-eligible packages and a prebuilt installed system for every desktop
     # in the read-only store, without adding them to the live session. An
     # installation then copies from the media instead of downloading into RAM.

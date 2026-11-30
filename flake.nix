@@ -133,6 +133,13 @@
       armSystem = "aarch64-linux";
       armInstaller = mkInstaller armSystem;
       armPkgs = nixpkgs.legacyPackages.${armSystem};
+      mkArmIso = buildPkgs: import ./nix/aarch64-iso.nix {
+        inherit buildPkgs;
+        pkgs = armPkgs;
+        iso = armInstaller.config.system.build.isoImage;
+        contents = armInstaller.config.isoImage.contents;
+        ascent = armInstaller.config.specialisation.asus_ascent_qn10.configuration;
+      };
       armCatalog = import ./nix/applications.nix {
         inherit inputs;
         system = armSystem;
@@ -223,12 +230,7 @@
       nixosConfigurations.installer-aarch64 = armInstaller;
       packages.aarch64-linux = rec {
         default = iso;
-        iso = import ./nix/aarch64-iso.nix {
-          pkgs = armPkgs;
-          iso = armInstaller.config.system.build.isoImage;
-          contents = armInstaller.config.isoImage.contents;
-          ascent = armInstaller.config.specialisation.asus_ascent_qn10.configuration;
-        };
+        iso = mkArmIso armPkgs;
         genkan = import ./nix/calamares.nix {
           pkgs = armPkgs;
           source = inputs.calamares;
@@ -315,7 +317,7 @@
       };
       packages.${system} = {
         default = self.packages.${system}.iso;
-        iso-aarch64 = self.packages.${armSystem}.iso;
+        iso-aarch64 = mkArmIso pkgs;
         iso = import ./nix/verified-iso.nix {
           inherit pkgs;
           iso = installer.config.system.build.isoImage;
@@ -394,7 +396,7 @@
         };
       };
       checks.${system} = {
-        aarch64-iso-layout = import ./nix/aarch64-iso-test.nix { inherit pkgs; };
+        aarch64-iso-layout = import ./nix/aarch64-iso-test.nix { inherit pkgs armPkgs; };
         cargo-geiger = self.packages.${system}.cargo-geiger;
         aizome-media-defaults = import ./nix/aizome-media-defaults-test.nix {
           inherit pkgs inputs installer;

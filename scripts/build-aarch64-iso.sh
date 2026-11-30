@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build the native ARM image on an x86_64 Linux workstation with user
+# Build the ARM payload and assemble its ISO natively on an x86_64 Linux workstation with user
 # namespaces and namespaced binfmt_misc. Run from the checked-out Sekka root.
 set -euo pipefail
 if [[ $# == 0 || ! -f flake.lock || $(uname -sm) != 'Linux x86_64' ]]; then
@@ -45,7 +45,7 @@ nix --store "local?root=$store" --option build-users-group "" \
   --option require-drop-supplementary-groups false --option sandbox true \
   --option extra-platforms aarch64-linux build --max-jobs 4 --cores 4 \
   --no-update-lock-file --accept-flake-config --out-link "$work/iso-root" \
-  "$flake#packages.aarch64-linux.iso" "$@"
+  "$flake#packages.x86_64-linux.iso-aarch64" "$@"
 BUILD
 
 # Nix records logical /nix/store paths in its GC roots. Expose the bytes at
