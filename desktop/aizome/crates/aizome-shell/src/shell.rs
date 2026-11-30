@@ -365,7 +365,11 @@ pub struct Shell {
     /// Actions to carry out once the update in hand is done.
     pub(crate) pending_actions: Vec<Action>,
     pub(crate) deskbar_size: Option<aizome_kit::Size>,
-    pub(crate) deskbar_drag: Option<(String, Point)>,
+    /// An app's group being dragged along the Deskbar.
+    pub(crate) deskbar_lift: Option<crate::deskbar::Lift>,
+    /// The group last let go, easing to its place, and how many have been.
+    pub(crate) deskbar_settle: Option<crate::deskbar::Settle>,
+    pub(crate) deskbar_settles: u64,
     pub(crate) deskbar_visibility: crate::deskbar_glue::Visibility,
     pub(crate) deskbar_transient: bool,
     /// The output the Deskbar was opened on: it opens again on the main
@@ -538,7 +542,9 @@ impl Shell {
             note_actions: HashMap::new(),
             pending_actions: Vec::new(),
             deskbar_size: None,
-            deskbar_drag: None,
+            deskbar_lift: None,
+            deskbar_settle: None,
+            deskbar_settles: 0,
             deskbar_visibility: Default::default(),
             deskbar_transient: false,
             deskbar_output: None,
@@ -1095,7 +1101,7 @@ impl Shell {
                 self.deskbar_visibility.generation = self.deskbar_visibility.generation.wrapping_add(1);
                 self.save_section("deskbar");
             }
-            Action::MoveDeskbarApp { app_id, down } => self.move_deskbar_app(&app_id, down),
+            Action::MoveDeskbarApp { app_id, down } => self.move_deskbar_app(&app_id, down, cx),
             Action::PlaceDeskbar { side, width } => {
                 if let Some(s) = side {
                     self.deskbar_cfg.side = s;

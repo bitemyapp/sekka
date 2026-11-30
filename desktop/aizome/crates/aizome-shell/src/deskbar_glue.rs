@@ -8,7 +8,7 @@ use aizome_kit::{Anchors, KeyboardInteractivity, Layer, LayerOptions, Margins, M
 
 use crate::actions::Action;
 use crate::apps::catalog;
-use crate::deskbar::{AppRow, DeskbarModel, DeskbarMsg, Moving, NoteCard, ShelfRow, WindowRow};
+use crate::deskbar::{AppRow, DeskbarModel, DeskbarMsg, Lift, Moving, NoteCard, Settle, ShelfRow, WindowRow};
 use crate::look::Hue;
 use crate::menus::model::{Entry, Menu as ShellMenu};
 use crate::shelf::ShelfItem;
@@ -226,6 +226,8 @@ impl Shell {
                 Some((_, false)) => Moving::Held,
                 Some((_, true)) => Moving::Leaving,
             },
+            lift: self.deskbar_lift.clone(),
+            settle: self.deskbar_settle.clone(),
         }
     }
 
@@ -251,7 +253,7 @@ impl Shell {
             };
             if !present {
                 self.deskbar_visibility.dragging = None;
-                self.deskbar_drag = None;
+                self.deskbar_lift = None;
                 self.arm_deskbar_hide(cx);
             }
         }
@@ -272,7 +274,8 @@ impl Shell {
             self.deskbar_visibility.dragging = None;
             self.deskbar_visibility.native_drag = None;
             self.deskbar_visibility.menu = None;
-            self.deskbar_drag = None;
+            self.deskbar_lift = None;
+            self.deskbar_settle = None;
         }
         let want = self.deskbar_visible() && !self.screens.is_empty();
         match (want, self.deskbar) {
@@ -286,7 +289,8 @@ impl Shell {
                 self.deskbar_visibility.menu = None;
                 self.deskbar_visibility.dragging = None;
                 self.deskbar_visibility.native_drag = None;
-                self.deskbar_drag = None;
+                self.deskbar_lift = None;
+                self.deskbar_settle = None;
             }
             // Replaced there by a new shell's (a restart): the compositor
             // closed this one's for it, and it isn't opened there again.
@@ -378,25 +382,42 @@ impl Shell {
                 let style = self.deskbar_menu_style();
                 self.show_menu(k, at_point(at), &menu, style, cx);
             }
-            DeskbarMsg::AppDrag(app, center, phase) => match phase {
-                DragPhase::Start(at) => {
+            // The group lifts as the drag starts, follows the pointer, and
+            // the others part where letting go would put it (see
+            // `DeskbarModel::arrangement`).
+            DeskbarMsg::AppDrag(app, phase) => match phase {
+                DragPhase::Start(from) => {
                     self.deskbar_visibility.dragging = Some(DragTarget::App(app.clone()));
-                    self.deskbar_drag = Some((app, at));
+                    self.deskbar_lift = Some(Lift { app_id: app, from, at: from });
                 }
-                DragPhase::Move(_) => {}
+                DragPhase::Move(at) => {
+                    if let Some(lift) = self.deskbar_lift.as_mut().filter(|l| l.app_id == app) {
+                        lift.at = at;
+                    }
+                    // Only the Deskbar shows it: the bar and the desktop
+                    // aren't viewed again at every step.
+                    if let Some(k) = self.deskbar {
+                        cx.refresh_window(k);
+                    }
+                }
                 DragPhase::End(at) => {
                     self.deskbar_visibility.dragging = None;
-                    if let Some((source, from)) = self.deskbar_drag.take()
-                        && source == app
-                        && (0.0..self.deskbar_width()).contains(&at.x)
-                    {
-                        let model = self.deskbar_model();
-                        let before = model.insertion_at(center + at.y - from.y);
-                        self.reorder_deskbar_app(&app, before);
+                    if let Some(lift) = self.deskbar_lift.as_mut().filter(|l| l.app_id == app) {
+                        lift.at = at;
+                        self.let_go_of_deskbar_app(true, cx);
                     }
                     self.arm_deskbar_hide(cx);
                 }
             },
+            DeskbarMsg::Settled(generation) => {
+                if self.deskbar_settle.as_ref().is_some_and(|s| s.generation == generation) {
+                    self.deskbar_settle = None;
+                }
+                match self.deskbar {
+                    Some(k) => cx.refresh_window(k),
+                    None => cx.skip_view_refresh(),
+                }
+            }
             DeskbarMsg::Fold(app_id) => {
                 let model_folded =
                     self.deskbar_model().apps.iter().find(|a| a.app_id == app_id).map(|a| a.folded).unwrap_or(false);
@@ -684,6 +705,42 @@ impl Shell {
     pub(crate) fn end_deskbar_drags(&mut self, cx: &mut Cx<Msg>) {
         self.end_deskbar_resize(cx);
         self.end_deskbar_move(cx);
+        // An app's drag too: it goes back where it was.
+        if self.deskbar_lift.is_some() {
+            self.deskbar_visibility.dragging = None;
+            self.let_go_of_deskbar_app(false, cx);
+        }
+    }
+
+    /// The lifted app let go: into the gap the others left it (when
+    /// `take`, and the pointer is still by the Deskbar), or back where it
+    /// was. Its picture eases there from where it was let go.
+    fn let_go_of_deskbar_app(&mut self, take: bool, cx: &mut Cx<Msg>) {
+        let arrangement = self.deskbar_model().arrangement();
+        let Some(lift) = self.deskbar_lift.take() else { return };
+        let Some(r) = arrangement else { return };
+        if take && r.moves() {
+            self.place_deskbar_app(&lift.app_id, r.slot);
+        }
+        self.settle_deskbar_app(lift.app_id, r.top, cx);
+    }
+
+    /// `app`'s group eases to its place from `from` (its top in the apps'
+    /// column), still lifted, the others with it, and is set down as it
+    /// arrives; after that, changes show at once again. Without motion it's
+    /// there at once.
+    fn settle_deskbar_app(&mut self, app_id: String, from: f64, cx: &mut Cx<Msg>) {
+        let t = cx.theme();
+        if !t.motion() {
+            self.deskbar_settle = None;
+            return;
+        }
+        // The ease's length (the glide's), and a frame for its last step.
+        let ms = u64::from(t.appearance.effects.motion_ms()) + 20;
+        self.deskbar_settles += 1;
+        let generation = self.deskbar_settles;
+        self.deskbar_settle = Some(Settle { app_id, from, generation });
+        cx.after(std::time::Duration::from_millis(ms), Msg::Deskbar(DeskbarMsg::Settled(generation)));
     }
 
     /// The landing's view: the face at the other edge.
@@ -713,18 +770,25 @@ impl Shell {
         }
     }
 
-    pub fn move_deskbar_app(&mut self, app: &str, down: bool) {
-        let apps = self.deskbar_model().apps;
-        let Some(i) = apps.iter().position(|a| a.app_id == app) else { return };
-        let before = if down { (i + 2).min(apps.len()) } else { i.saturating_sub(1) };
-        self.reorder_deskbar_app(app, before);
+    /// "Move Up" and "Move Down": the app's group swaps places with its
+    /// neighbour's, both easing there.
+    pub fn move_deskbar_app(&mut self, app: &str, down: bool, cx: &mut Cx<Msg>) {
+        let model = self.deskbar_model();
+        let Some(i) = model.apps.iter().position(|a| a.app_id == app) else { return };
+        let at = if down { (i + 1).min(model.apps.len() - 1) } else { i.saturating_sub(1) };
+        if at == i {
+            return;
+        }
+        let from = model.group_heights()[..i].iter().sum();
+        self.place_deskbar_app(app, at);
+        self.settle_deskbar_app(app.to_owned(), from, cx);
     }
 
-    fn reorder_deskbar_app(&mut self, app: &str, before: usize) {
+    /// Put `app` at index `at` among the Deskbar's apps, and keep that order.
+    fn place_deskbar_app(&mut self, app: &str, at: usize) {
         let mut ids: Vec<String> = self.deskbar_model().apps.into_iter().map(|a| a.app_id).collect();
         let Some(i) = ids.iter().position(|id| id == app) else { return };
-        let before = before.min(ids.len());
-        let at = before.saturating_sub(usize::from(i < before));
+        let at = at.min(ids.len() - 1);
         if at == i {
             return;
         }

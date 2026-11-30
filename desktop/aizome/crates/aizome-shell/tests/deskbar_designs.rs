@@ -197,3 +197,110 @@ fn pictures_of_the_grip_drag() {
         }
     }
 }
+
+/// An app dragged along the Deskbar, at night and by day: lifted where it
+/// was (the gap dashed under it), half over the next groups (they've
+/// parted, the gap lit), and off the Deskbar's side (the gap back where it
+/// came from, the picture veiled); and lifted on the Rail.
+#[test]
+#[ignore]
+fn pictures_of_the_app_drag() {
+    use aizome_kit::sidestep_ui::PointerButton;
+    for day in [false, true] {
+        let t = if day { "day" } else { "night" };
+        for (name, width) in [("standard", 232.0), ("rail", 48.0)] {
+            let mut h = scene_with(day, DeskbarSide::Right, width);
+            let still = aizome_kit::Appearance { reduced_motion: true, ..appearance(day) };
+            h.set_appearance(still);
+            let (db, _, size) = deskbar_at(&h);
+            h.resize(db, size);
+            let from = h.find(db, "Foot").expect("Foot's row").center();
+            h.enter(db, from);
+            h.press(db, from, PointerButton::Left, 1);
+            for (step, at) in [
+                ("1-lifted", from + Vec2::new(0.0, 8.0)),
+                ("2-parted", from + Vec2::new(0.0, 62.0)),
+                ("3-off-the-side", Point::new(-120.0, from.y + 62.0)),
+            ] {
+                h.move_to(db, at);
+                let shot = screen(&mut h, None);
+                save(&format!("10-app-drag-{name}-{step}-{t}.png"), &shot, around(&h, 140.0));
+            }
+            h.release(db, Point::new(-120.0, from.y + 62.0), PointerButton::Left);
+        }
+    }
+}
+
+/// A drag of Editor down past Foot and Hako and let go, with the effects
+/// at Full (120 ms eases): a frame every few milliseconds of real time,
+/// each named by its time from the press, for an animation.
+/// `DESKBAR_FRAMES=<folder>` says where.
+#[test]
+#[ignore]
+fn frames_of_the_app_drag() {
+    use aizome_kit::sidestep_ui::PointerButton;
+    use std::time::{Duration, Instant};
+    let Some(dir) = std::env::var_os("DESKBAR_FRAMES").map(PathBuf::from) else { return };
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut h = scene_with(false, DeskbarSide::Right, 232.0);
+    let full = aizome_kit::Appearance { effects: aizome_theme::Effects::Full, ..appearance(false) };
+    h.set_appearance(full);
+    let (db, at, size) = deskbar_at(&h);
+    h.resize(db, size);
+    // What's behind the Deskbar, drawn once, and the part of the screen the
+    // frames show (2×).
+    let desk = window_titled(&h, "Desktop");
+    let bar = window_titled(&h, "Menu bar");
+    let (sw, _, screen) = compose(&mut h, &[(desk, Point::ZERO), (bar, Point::ZERO)], Size::new(W, H), 2.0);
+    let (x0, cw, ch) = (((at.x - 40.0) * 2.0) as u32, ((W - at.x + 40.0) * 2.0) as u32, ((at.y + 330.0) * 2.0) as u32);
+    let behind: Vec<u8> = (0..ch)
+        .flat_map(|y| {
+            screen[((y * sw + x0) * 4) as usize..][..(cw * 4) as usize].chunks(4).flat_map(|p| [p[0], p[1], p[2]])
+        })
+        .collect();
+    let start = Instant::now();
+    let frame = |h: &mut H| {
+        // The ticks come; the glide eases by real time, so each frame is
+        // named by its time.
+        h.advance(Duration::from_millis(8));
+        let ms = start.elapsed().as_millis();
+        let (dw, dh, px) = h.render_rgba(db, 2.0);
+        let mut out = behind.clone();
+        let ox = (at.x * 2.0) as u32 - x0;
+        for y in 0..dh.min(ch.saturating_sub((at.y * 2.0) as u32)) {
+            for x in 0..dw.min(cw - ox) {
+                let s = &px[((y * dw + x) * 4) as usize..][..4];
+                let d = &mut out[(((y + (at.y * 2.0) as u32) * cw + ox + x) * 3) as usize..][..3];
+                let a = u32::from(s[3]);
+                for i in 0..3 {
+                    d[i] = ((u32::from(s[i]) * a + u32::from(d[i]) * (255 - a)) / 255) as u8;
+                }
+            }
+        }
+        // Uncompressed (PPM), to keep up with the eases.
+        let mut file = format!("P6\n{cw} {ch}\n255\n").into_bytes();
+        file.extend_from_slice(&out);
+        std::fs::write(dir.join(format!("{ms:05}.ppm")), file).unwrap();
+    };
+    let from = h.find(db, "Editor").expect("Editor's row").center();
+    h.enter(db, from);
+    frame(&mut h);
+    h.press(db, from, PointerButton::Left, 1);
+    // Down past Foot and Hako, 2pt every 16 ms, then a moment held.
+    for dy in (0..=150).step_by(2) {
+        let step = Instant::now();
+        h.move_to(db, from + Vec2::new(0.0, dy as f64));
+        while step.elapsed() < Duration::from_millis(16) {
+            frame(&mut h);
+        }
+    }
+    let held = Instant::now();
+    while held.elapsed() < Duration::from_millis(250) {
+        frame(&mut h);
+    }
+    h.release(db, from + Vec2::new(0.0, 150.0), PointerButton::Left);
+    let settled = Instant::now();
+    while settled.elapsed() < Duration::from_millis(400) {
+        frame(&mut h);
+    }
+}
