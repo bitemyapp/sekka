@@ -621,7 +621,7 @@ scripts/build-aarch64-iso.sh "$HOME/sekka-arm-build" --max-jobs 6 --cores 12
 
 The helper obtains static QEMU from the locked Nixpkgs, registers it inside
 a private namespace and uses sandboxed builds. Reusing the build directory
-reuses realized dependencies. The ISO is available in the directory's
+reuses realized dependencies. Chanoma's free PlayStation firmware has the same MIPS binary and license on both hosts. The helper builds its hash-pinned output natively on x86 and copies it into the ARM store, avoiding an emulated MIPS cross-compiler bootstrap. The ISO is available in the directory's
 `iso/` link. Keep the isolated store and its GC root through qualification. The
 workstation publisher resolves files in its normal Nix store. When staging
 for publication, copy the tested output from the private store with

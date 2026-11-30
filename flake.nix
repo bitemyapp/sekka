@@ -226,7 +226,7 @@
           applicationCatalog = armCatalog;
           fonts = inputs.aizome.packages.${armSystem}.fonts;
         };
-        inherit (inputs.aizome.packages.${armSystem}) aizome;
+        inherit (inputs.aizome.packages.${armSystem}) aizome psx-openbios;
         inherit (inputs.yukimi.packages.${armSystem}) yukimi;
         inherit (inputs.catalog.packages.${armSystem}) uta kakehashi;
         inherit (inputs.tatami.packages.${armSystem}) tatami displays wallpapers;
@@ -314,7 +314,7 @@
         inherit tools calamares;
         sekka-discord = import ./nix/sekka-discord.nix { inherit pkgs; };
         chatgpt = (import ./nix/ai-packages.nix inputs.ai-apps.packages.${system}).chatgpt;
-        aizome = inputs.aizome.packages.${system}.aizome;
+        inherit (inputs.aizome.packages.${system}) aizome psx-openbios;
         hotaru = inputs.aizome.packages.${system}.hotaru;
         # Aizome's session fonts in one folder, for $AIZOME_FONT_DIR
         # (desktop/aizome/docs/kit.md).
