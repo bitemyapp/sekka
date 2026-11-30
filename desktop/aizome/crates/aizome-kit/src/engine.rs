@@ -759,12 +759,14 @@ impl Core {
             on_selection: false,
         };
         tree.layout_window(w.size, &mut env);
-        let damage = if w.built {
+        let (rects, area) = if w.built {
             settle(&mut tree, &w.snapshot, w.focused, win, platform)
         } else {
             tree.scrolls.clear();
             tree.local_damage.clear();
-            vec![Rect::from_origin_size(Point::ZERO, w.size)]
+            let bounds = Rect::from_origin_size(Point::ZERO, w.size);
+            platform.invalidate(win, bounds);
+            (1, bounds.area())
         };
         tree.snapshot_into(&mut w.snapshot);
         let ticks = std::mem::take(&mut tree.ticks);
@@ -783,12 +785,7 @@ impl Core {
             self.widget_timer(win, node, key, after, platform);
         }
         let Some(w) = self.wins.get_mut(&win) else { return };
-        let mut area = 0.0;
-        for r in &damage {
-            area += r.area();
-            platform.invalidate(win, *r);
-        }
-        self.stats.damage(damage.len(), area, w.size.width * w.size.height);
+        self.stats.damage(rects, area, w.size.width * w.size.height);
         // What the pointer is over may have moved.
         let focus_gone = w.focused.is_some_and(|f| w.tree.get(f).is_none());
         if focus_gone {
@@ -930,19 +927,14 @@ impl Core {
         if dead > 256 && dead > w.tree.nodes.len() / 2 {
             w.tree.compact();
         }
-        let damage = settle(&mut w.tree, &w.snapshot, w.focused, win, platform);
+        let (rects, area) = settle(&mut w.tree, &w.snapshot, w.focused, win, platform);
         w.tree.snapshot_into(&mut w.snapshot);
         let ticks = std::mem::take(&mut w.tree.ticks);
         let widget_timers = std::mem::take(&mut w.tree.widget_timers);
         let live = &w.tree.by_id;
         w.states.retain(|(id, _), _| live.contains_key(id));
-        let mut area = 0.0;
-        for r in &damage {
-            area += r.area();
-            platform.invalidate(win, *r);
-        }
         let full = w.size.width * w.size.height;
-        self.stats.damage(damage.len(), area, full);
+        self.stats.damage(rects, area, full);
         for (node, after) in ticks {
             self.tick_later(win, node, after, platform);
         }
@@ -980,9 +972,7 @@ impl Core {
         let size = tree.layout_free(Size::new(1200.0, tall), &mut env);
         let size = Size::new(size.width.ceil(), size.height.ceil());
         if w.built && size == w.size {
-            for r in settle(&mut tree, &w.snapshot, w.focused, win, platform) {
-                platform.invalidate(win, r);
-            }
+            settle(&mut tree, &w.snapshot, w.focused, win, platform);
         } else {
             tree.scrolls.clear();
             tree.local_damage.clear();
@@ -1073,9 +1063,7 @@ impl Core {
         let size = Size::new(natural.width.ceil().max(w.size.width), height);
         tree.layout_window(size, &mut env);
         if size == w.size {
-            for r in settle(&mut tree, &w.snapshot, w.focused, win, platform) {
-                platform.invalidate(win, r);
-            }
+            settle(&mut tree, &w.snapshot, w.focused, win, platform);
         } else {
             w.size = size;
             tree.scrolls.clear();
@@ -3039,30 +3027,47 @@ impl Core {
     }
 }
 
-/// An event in a widget's own coordinates.
-/// The damage of `tree` laid out anew since `before`: content that
-/// scrolled moves as pixels (the platform hears that first), and the
-/// rest is drawn again.
+/// Move scrolled content and invalidate what changed since `before`.
+/// Return the number and area of the rectangles submitted for redraw.
 fn settle(
     tree: &mut Tree,
     before: &Snapshot,
     focus: Option<NodeId>,
     win: WinId,
     platform: &mut dyn Platform,
-) -> Vec<Rect> {
+) -> (usize, f64) {
     // `AIZOME_NO_PIXEL_SCROLL=1` draws what scrolled again instead (to
     // compare, or where moving pixels misbehaves).
     static DRAW_SCROLLS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let draw = *DRAW_SCROLLS.get_or_init(|| std::env::var_os("AIZOME_NO_PIXEL_SCROLL").is_some_and(|v| v != "0"));
     let (moved, mut damage) = tree.take_scrolls(before, !draw);
+    let mut decorations = Vec::new();
+    for m in &moved {
+        tree.damage_scroll_decorations(m, &mut decorations);
+    }
+    // The platform keeps pending damage in place and copies it through each
+    // move, including consecutive moves of overlapping regions in an editor.
+    let (before_count, before_area) = invalidate_rects(win, platform, decorations);
     for m in &moved {
         platform.scroll(win, m.rect, m.delta);
     }
     damage.extend(tree.diff_moved(before, &moved, focus));
     damage.extend(tree.take_local_damage());
-    damage
+    let (after_count, after_area) = invalidate_rects(win, platform, damage);
+    (before_count + after_count, before_area + after_area)
 }
 
+fn invalidate_rects(win: WinId, platform: &mut dyn Platform, rects: Vec<Rect>) -> (usize, f64) {
+    let count = rects.len();
+    let mut area = 0.0;
+    for rect in rects {
+        area += rect.area();
+        platform.invalidate(win, rect);
+    }
+    (count, area)
+}
+
+/// An event in a widget's own coordinates.
 fn localize(ev: &Event, origin: Vec2) -> Event {
     match ev {
         Event::PointerMove { pos, mods } => Event::PointerMove { pos: *pos - origin, mods: *mods },

@@ -3,7 +3,7 @@
 
 use crate::draw;
 use crate::element::{Common, RawElement};
-use crate::layout::{Constraints, Length, Point, Rect, Size};
+use crate::layout::{Constraints, Length, Padding, Point, Rect, Size};
 use crate::widget::{Event, EventCx, LayoutCx, PaintCx, SemanticRole, Semantics, Status, Widget};
 use crate::widgets::layout::stack_layout;
 
@@ -148,15 +148,22 @@ impl Widget for SheetPanel {
     fn overflow(&self) -> f64 {
         3.0
     }
+
+    fn edges(&self) -> Padding {
+        Padding { top: 2.0, ..Padding::all(1.0) }
+    }
 }
 
 /// A popover's frame in its popup: the floating look and room for the
 /// shadow.
-pub(crate) struct FloatingPanel;
+pub(crate) struct FloatingPanel {
+    /// The shadow's width, as last laid out.
+    shadow: f64,
+}
 
 impl FloatingPanel {
     pub fn element(content: RawElement) -> RawElement {
-        RawElement::new(FloatingPanel, Common::default(), vec![content])
+        RawElement::new(FloatingPanel { shadow: 0.0 }, Common::default(), vec![content])
     }
 }
 
@@ -167,6 +174,7 @@ impl Widget for FloatingPanel {
 
     fn layout(&mut self, cx: &mut LayoutCx, bc: Constraints) -> Size {
         let shadow = cx.theme().metrics.shadow;
+        self.shadow = shadow;
         let inner = Constraints::loose(Size::new(bc.max.width - shadow - 2.0, bc.max.height - shadow - 2.0));
         let s = cx.layout_child(0, inner);
         cx.place_child(0, Point::new(1.0, 1.0));
@@ -183,5 +191,11 @@ impl Widget for FloatingPanel {
 
     fn solid(&self) -> bool {
         true
+    }
+
+    fn edges(&self) -> Padding {
+        // The panel's, short of the shadow at the right and the bottom.
+        let s = self.shadow;
+        Padding { top: 2.0, right: s + 1.0, bottom: s + 1.0, left: 1.0 }
     }
 }
