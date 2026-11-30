@@ -819,11 +819,15 @@ root and NixOS checks still apply. `nix build .#checks.x86_64-linux.genkan-live-
 exercises this guard against real ISO, tmpfs and squashfs mounts in disposable
 VMs, including unrelated media and installed-root refusals.
 
-Tatami supplies mpv with system defaults that prefer OpenGL and permit its
-software renderer, so recorded videos also play on a VM without 3D acceleration.
+Tatami supplies mpv with system defaults that decode on the GPU where mpv's
+whitelist finds a decoder (`hwdec=auto-safe`: NVDEC, then VA-API) and in
+software elsewhere, prefer OpenGL and permit its software renderer, so recorded
+videos also play on a VM without 3D acceleration or a video decoder. Output
+stays gpu-next; `docs/performance/media.md` says why not `dmabuf-wayland`.
 User `mpv.conf` and command-line preferences override those defaults.
 `nix build .#checks.x86_64-linux.mpv-software` plays moving video to completion
-in an Aizome VM using the shipped config and checks both override routes.
+in an Aizome VM using the shipped config, checks that it fell back to software
+decoding there, and checks both override routes.
 This component test does not replace playback through the exact ISO's normal UI.
 
 ### Aizome and IBus
