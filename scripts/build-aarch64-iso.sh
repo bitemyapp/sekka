@@ -36,7 +36,7 @@ mount -t binfmt_misc binfmt_misc "$work/registry"
 magic='\x7fELF\x02\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\xb7\x00'
 mask='\xff\xff\xff\xff\xff\xff\xff\x00\xff\xff\xff\xff\xff\xff\xff\xff\xfe\xff\xff\xff'
 printf '%s' ":sekka-aa64:M::$magic:$mask:$emulator:PF" > "$work/registry/register"
-nix copy --to "local?root=$work/store" "$(readlink "$work/psx-openbios")"
+nix --option build-users-group "" copy --to "local?root=$work/store" "$(readlink "$work/psx-openbios")"
 nix --store "local?root=$work/store" --option build-users-group "" \
   --option require-drop-supplementary-groups false --option sandbox true \
   --option extra-platforms aarch64-linux build --max-jobs 4 --cores 4 \
