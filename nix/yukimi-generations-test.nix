@@ -139,10 +139,16 @@ pkgs.testers.runNixOSTest {
           return sorted(machine.succeed("ls /nix/var/nix/profiles | grep -o '^system-[0-9]*-link'").split())
 
       def entries():
-          """The generations the boot menu lists, from its entries' titles
-          (`version Generation <n> ...`)."""
-          versions = machine.succeed("cat /boot/loader/entries/*.conf | grep '^version Generation '")
-          return sorted(int(line.split()[2]) for line in versions.splitlines())
+          """The generations the boot menu lists, from its entries' `version`
+          lines: `version <n>` since Nixpkgs 27.05, `version Generation <n> ...`
+          before."""
+          versions = machine.succeed("cat /boot/loader/entries/*.conf | grep '^version '")
+
+          def number(line):
+              words = line.split()
+              return int(words[2] if words[1] == "Generation" else words[1])
+
+          return sorted(number(line) for line in versions.splitlines())
 
       def kept():
           return sorted(machine.succeed("ls /var/lib/yukimi/configurations").split())
