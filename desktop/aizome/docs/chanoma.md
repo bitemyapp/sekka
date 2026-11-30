@@ -1427,14 +1427,22 @@ cargo run --release -p aizome-chanoma --example library -- FOLDER… \
   `dreamcast_games_keep_the_consoles_pace`, opt-in, with the variables
   above and `CHANOMA_TEST_DC_SECONDS`): each game carries on from where
   the test above left it, and plays through Chanoma's session with Start
-  and the confirm button pressed, through a core whose runs and sound
-  are counted. Each run must give one vblank's sound (44,100 a second
-  over 59.94 vblanks), and the console's seconds must go by as the
-  clock's. On 2026-11-29, on wx-workstation with the seven games above,
-  twelve seconds each: every run was one vblank (none more), at 0.998 ×
-  the clock, 5 to 9 ms a run (a debug build, frames read back). Without
-  vblank pacing, four failed: WWF Royal Rumble ran at 2.02 × the clock,
-  two vblanks a run, and loading screens put up to 22 vblanks in one run.
+  and the confirm button pressed, through a core whose runs, sound and
+  time are counted. Each run must give one vblank's sound (44,100 a
+  second over 59.94 vblanks), and the console's seconds must go by as
+  the clock's. It also says how long runs take, apart from Chanoma
+  taking each frame: with no compositor that's a read back, which waits
+  for the GPU, where the program's is a copy the GPU does later. On
+  2026-11-29, with the seven games above, twelve seconds each, every run
+  was one vblank (none more) at 0.998 × the clock on wx-workstation and
+  on ganymede (Core Ultra 7 365 and its own GPU, plugged in, balanced
+  power; a release build from wx-workstation, with the installed core).
+  On ganymede the core's runs took 6.4 to 8.3 ms on average, 0 to 7 of
+  each game's 718 longer than a vblank (the longest 60 ms, at scene
+  changes), and reading each frame back 2.3 to 6.3 ms more; on
+  wx-workstation, 2.7 to 6.9 ms. Without vblank pacing, four failed on
+  wx-workstation: WWF Royal Rumble ran at 2.02 × the clock, two vblanks
+  a run, and loading screens put up to 22 vblanks in one run.
 - **PlayStation games with OpenBIOS** (`tests/cores.rs`'s
   `playstation_games_start_with_a_bios`, opt-in, with
   `CHANOMA_TEST_PSX_GAMES`, `_SYSTEM`, `_OUT` and `_STAGES`): each game
