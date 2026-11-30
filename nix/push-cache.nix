@@ -41,7 +41,7 @@ pkgs.writeShellApplication {
 
     # The packages are evaluated with Nixpkgs' default configuration, which
     # refuses unfree packages. installed-systems is an installed system for
-    # every desktop, the catalog's applications and NVIDIA's driver, which
+    # every desktop, the catalog's applications and, on x86, NVIDIA's driver, which
     # allow only unfree packages anyone may redistribute
     # (nix/redistributable.nix): everything they need that the upstream
     # caches lack, and nothing whose licence forbids publishing it.
@@ -49,7 +49,7 @@ pkgs.writeShellApplication {
     # the ISO. Its build is GPL-3.0-only, so uta.source, the exact sources it
     # was built from (nix/uta.nix), goes beside it. Keep a failed build from
     # being hidden by process substitution.
-    packages=(genkan tatami displays wallpapers yukimi kakehashi uta uta.source aquamarine hyprland cargo-geiger tools installed-systems)
+    packages=(genkan tatami displays wallpapers yukimi kakehashi uta uta.source aquamarine hyprland cargo-geiger ${pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isx86_64 "tools"} installed-systems)
     if [[ -n ''${SEKKA_CI_ROOTS:-} ]]; then
       build_outputs=$(python3 ${../scripts/ci-retain.py} main packages build --no-update-lock-file --print-out-paths "''${packages[@]/#/$flake#}")
     else

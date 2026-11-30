@@ -5,6 +5,7 @@
   pkgs,
   source,
   fonts,
+  applicationIds,
 }:
 let
   # Import through a path when the source is one (this checkout's
@@ -14,5 +15,5 @@ let
   root = source.outPath or source;
 in
 import (if builtins.isPath root then root + "/nix/package.nix" else "${root}/nix/package.nix") {
-  inherit pkgs fonts;
+  inherit pkgs fonts applicationIds;
 }

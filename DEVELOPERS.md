@@ -620,6 +620,63 @@ nix build .#iso --no-update-lock-file --out-link result-iso
 
 The ISO is under `result-iso/iso/`. `nix build .#installed-lock` exposes the lock shipped to the installed machine. `nix fmt` formats Nix files supplied to it.
 
+### ARM64 UEFI install media
+
+Build the generic ARM64 installer from a clean topic commit with the root lock.
+Use an aarch64-linux Nix builder or an x86_64 workstation configured to run
+aarch64-linux derivations through QEMU user emulation. Selecting a flake
+attribute alone does not give an x86_64 daemon that capability.
+
+```sh
+nix build --no-update-lock-file .#packages.aarch64-linux.iso --out-link result-iso-arm64
+ls -lh result-iso-arm64/iso/
+(cd result-iso-arm64/iso && sha256sum *.iso)
+cat result-iso-arm64/nix-support/aarch64-boot-layout.json
+```
+
+The public image uses Sekka's live Aizome session, Genkan, desktop reference
+closures and application catalog. Genkan renders the installed flake for the
+architecture of its own binary. Yukimi and the target's external package sets
+use the same architecture. This follows the pinned ARM package sets, native
+ALSA and systemd-boot setup used by the [Sekka Mac installer](https://github.com/bitemyapp/sekka/tree/18a83be4891dc3b4c2e3dcc8dfd526f7c02e448e/nix/apple-silicon/product).
+Mac provisioning, m1n1, Asahi's kernel and the M3 graphics stack are specific
+to that installer.
+
+`nix/aarch64-iso.nix` packages the verified compressed store with a GPT
+data partition and an EFI System Partition. The ESP contains
+`EFI/BOOT/BOOTAA64.EFI` and supplies the optical El Torito boot entry.
+The builder inspects the serialized ISO, both GPT headers, ISO labels and
+the EFI executable. Run the [qualification procedure](.agents/skills/sekka-iso-qualification/SKILL.md)
+on the image itself, including the [ARM64 QEMU setup](.agents/skills/sekka-iso-qualification/references/direct-qemu.md),
+a graphical install, media-free boots, desktop login and updates. Use
+QEMU's timings only for that virtual machine.
+
+**Snapdragon X2 Elite.** Firmware must allow the unsigned ARM64 EFI loader,
+and Linux must have a working hardware description and drivers for the board.
+The locked default kernel (7.3.5) supplies Glymur device trees for Qualcomm's
+CRD and the ASUS Zenbook A16 UX3607OA. Its device-tree package lacks the ASUS
+Ascent QN10 mini PC tree. Qualcomm submitted that board separately in November
+2026. Do not substitute the laptop tree on a mini PC. Record the exact model,
+firmware revision, USB boot, internal storage, networking, graphics and
+disk-only reboot before adding a hardware support claim.
+[Qualcomm's X2 Linux preview](https://www.qualcomm.com/developer/blog/2026/09/announcing-linux-on-snapdragon-x2-series-early-developer-preview) ·
+[QN10 device-tree submission](https://patch.msgid.link/20261115-qn10-v2-0-19b11603e776@oss.qualcomm.com)
+
+**Release preparation.** The installer pins its build commit. Subsequent updates
+follow `nightly`, so a preview built from this PR needs a nightly containing
+the ARM changes before the installed update path can be qualified. Check Uta
+and its corresponding source in the ARM cache before testing the catalog.
+For a tagged preview, `scripts/prepare-release.py` reads the target from the
+image filename. It emits ARM-specific checksum and manifest filenames so the
+assets can accompany a PC release at the same revision. Both share `flake.lock`.
+
+The workstation publisher's `validate --system aarch64-linux ISO_DIRECTORY QUALIFICATION_DIRECTORY`
+binds evidence to the clean ARM output. After review, the corresponding
+`publish --system aarch64-linux` command uses `nightly/aarch64/builds.json`,
+with its own immutable assets and seven-build retention. The download page
+reads that index. Writing a locally built image in Kakehashi uses **Choose a
+file…**. The regular nightly jobs and release dispatch still target the PC.
+
 ### Aizome media defaults
 
 Aizome's audio/video MIME defaults come from Utsushi's desktop entry, so

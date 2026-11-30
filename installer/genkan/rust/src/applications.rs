@@ -38,8 +38,18 @@ fn preload_by_default() -> bool {
 
 pub fn catalog() -> &'static [Application] {
     static CATALOG: OnceLock<Vec<Application>> = OnceLock::new();
-    CATALOG
-        .get_or_init(|| serde_json::from_str(CATALOG_JSON).expect("packaged application catalog"))
+    CATALOG.get_or_init(|| {
+        let apps: Vec<Application> =
+            serde_json::from_str(CATALOG_JSON).expect("packaged application catalog");
+        let system = format!("{}-linux", std::env::consts::ARCH);
+        let available = option_env!("GENKAN_APPLICATION_IDS");
+        apps.into_iter()
+            .filter(|app| {
+                (app.platforms.is_empty() || app.platforms.contains(&system))
+                    && available.is_none_or(|ids| ids.split_whitespace().any(|id| id == app.id))
+            })
+            .collect()
+    })
 }
 
 pub fn default_selection() -> Vec<String> {
@@ -119,6 +129,21 @@ mod tests {
         );
     }
 
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn gui_and_helper_exclude_unavailable_arm_applications() {
+        let mut unavailable = vec!["steam", "superluminal"];
+        if option_env!("GENKAN_APPLICATION_IDS").is_some() {
+            // Discord's platform restriction comes from the pinned Nix package.
+            unavailable.push("discord");
+        }
+        for id in unavailable {
+            assert!(!catalog().iter().any(|app| app.id == id));
+            assert!(ApplicationSelection::parse(vec![id.into()], true).is_err());
+        }
+        assert!(ApplicationSelection::parse(default_selection(), false).is_ok());
+    }
+
     #[test]
     fn catalog_has_unique_ids_and_valid_dependencies() {
         let ids: BTreeSet<_> = catalog().iter().map(|app| app.id.as_str()).collect();
@@ -163,11 +188,11 @@ mod tests {
         for ids in [
             vec!["unknown".into()],
             vec!["firefox".into(); 2],
-            vec!["google-chrome".into()],
+            vec!["claude-code".into()],
         ] {
             assert!(ApplicationSelection::parse(ids, false).is_err());
         }
-        assert!(ApplicationSelection::parse(vec!["google-chrome".into()], true).is_ok());
+        assert!(ApplicationSelection::parse(vec!["claude-code".into()], true).is_ok());
         assert!(
             ApplicationSelection::parse(vec![], false)
                 .unwrap()

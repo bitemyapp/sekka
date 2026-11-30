@@ -10,9 +10,11 @@
   ...
 }:
 let
+  inherit (pkgs.stdenv.hostPlatform) system isx86_64;
   calamares = import ../nix/calamares.nix {
     inherit pkgs;
     source = inputs.calamares;
+    applicationIds = map (app: app.id) applicationCatalog.catalog;
     fonts = inputs.aizome.packages.${pkgs.stdenv.hostPlatform.system}.fonts;
   };
   diagnostics = import ../nix/live-diagnostics.nix { inherit pkgs; };
@@ -21,9 +23,9 @@ let
   # by store path: the media already carry them for the prebuilt systems.
   wallpapers = inputs.tatami.packages.${pkgs.stdenv.hostPlatform.system}.wallpapers;
   wallpaper = file: "${wallpapers}/share/backgrounds/tatami/${file}";
-  applicationCatalog = import ../nix/applications.nix { inherit inputs; };
+  applicationCatalog = import ../nix/applications.nix { inherit inputs system; };
   references = import ../nix/reference-systems.nix {
-    inherit inputs applicationCatalog;
+    inherit inputs applicationCatalog system;
     desktops = config.respin.referenceDesktops;
   };
   settings =
@@ -172,19 +174,18 @@ in
     hardware.enableRedistributableFirmware = true;
     # Universal media can carry both bundles; early boot applies only the update
     # matching the CPU. Installed systems use upstream vendor detection.
-    hardware.cpu.intel.updateMicrocode = true;
-    hardware.cpu.amd.updateMicrocode = true;
+    hardware.cpu.intel.updateMicrocode = isx86_64;
+    hardware.cpu.amd.updateMicrocode = isx86_64;
     # NVIDIA's own driver (latest release, open kernel modules) instead of
     # nouveau, which can hang hybrid laptops when a program wakes the NVIDIA
     # GPU. Machines without one simply do not load it. The installed system's
     # calamares.nvidia module chooses the same package, so installations copy
     # it from the media: NVIDIA's packages are not in the public binary cache.
-    services.xserver.videoDrivers = [
-      "nvidia"
+    services.xserver.videoDrivers = lib.optional isx86_64 "nvidia" ++ [
       "modesetting"
       "fbdev"
     ];
-    hardware.nvidia = {
+    hardware.nvidia = lib.mkIf isx86_64 {
       package = config.boot.kernelPackages.nvidiaPackages.latest;
       open = true;
       modesetting.enable = true;
@@ -244,8 +245,10 @@ in
     # by the installer to warm the page cache for the current selection.
     isoImage.contents = references.lists;
     isoImage.edition = lib.mkForce "aizome-determinate-rust";
-    isoImage.volumeID = "nixos-determinate-x86_64";
-    image.baseName = lib.mkForce "sekka-${config.system.nixos.label}-x86_64-linux";
+    isoImage.volumeID = "nixos-determinate-${pkgs.stdenv.hostPlatform.parsed.cpu.name}";
+    # The upstream graphical base enables Memtest86+ even on ARM.
+    boot.loader.grub.memtest86.enable = lib.mkIf (!isx86_64) (lib.mkForce false);
+    image.baseName = lib.mkForce "sekka-${config.system.nixos.label}-${system}";
     # Put the distinguishing information FIRST. The upstream menu appends the
     # distro/revision; our old long branding hid kernel versions on small screens.
     isoImage.prependToMenuLabel = "${config.boot.kernelPackages.kernel.version} Aizome (default) | ";
@@ -296,7 +299,7 @@ in
     # machines. Plymouth would show only text with one named; the splash
     # stays on the display.
     boot.kernelParams = [
-      "console=ttyS0,115200n8"
+      "console=${if pkgs.stdenv.hostPlatform.isAarch64 then "ttyAMA0" else "ttyS0"},115200n8"
       "console=tty0"
       "plymouth.ignore-serial-consoles"
     ];

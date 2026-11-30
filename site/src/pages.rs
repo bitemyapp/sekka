@@ -1140,19 +1140,24 @@ pub fn download(_site: &Site) -> Result<Page> {
     Ok(Page {
         path: "/download/".into(),
         title: "Download Sekka's nightly ISO".into(),
-        description: "Sekka's nightly ISOs for x86_64 PCs, each published once that exact image has been installed, booted, logged into and used.".into(),
+        description: "Sekka's nightly ISOs by architecture, each published once that exact image has been installed, booted, logged into and used.".into(),
         body: format!(
             r#"<section class="win focus page-head">
   <div>
     <p class="eyebrow">Download</p>
     <h1>Sekka's nightly ISO.</h1>
-    <p class="lead">Sekka is built and its binary cache filled each night. An ISO joins the downloads once those exact bytes have passed installation, installed-disk boot, login and desktop testing, and a review of the evidence. The last seven are kept. Each starts a live session with Genkan, the installer, open: Aizome's, or Plasma's in builds from before 27 October.</p>
+    <p class="lead">Sekka is built and its binary cache filled each night. An ISO joins the downloads once those exact bytes have passed installation, installed-disk boot, login and desktop testing, and a review of the evidence. The last seven for each architecture are kept. Each starts a live session with Genkan, the installer, open: Aizome's, or Plasma's in builds from before 27 October.</p>
   </div>
 </section>
 <section class="win" aria-labelledby="builds">
-  <h2 id="builds">Builds</h2>
+  <h2 id="builds">x86_64 PCs</h2>
   <p>Newest first, for x86_64 PCs with UEFI or legacy BIOS boot. Each has its checksum, its manifest (source revision, size, upload time and a link to its test evidence) and the <code>flake.lock</code> it was built from. The files come from Cloudflare R2, at downloads.sekka.computer. GitHub's “Source code” archives are not bootable images.</p>
   <!--builds--><p>The download list is temporarily unavailable. Try again, or check the <a href="{NIGHTLY}/builds.json">download index</a> directly.</p><!--/builds-->
+</section>
+<section class="win" aria-labelledby="arm-builds">
+  <h2 id="arm-builds">ARM64 UEFI</h2>
+  <p>For ARM64 computers with compatible firmware and kernel support. Board-specific support varies. Choose the downloaded ISO in Kakehashi to write and verify a USB drive.</p>
+  <!--arm-builds--><p>Check the <a href="{NIGHTLY}/aarch64/builds.json">ARM64 download index</a> for qualified images.</p><!--/arm-builds-->
 </section>
 <section class="tiles">
   <article class="win">

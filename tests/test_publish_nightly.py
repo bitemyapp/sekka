@@ -39,7 +39,8 @@ class RecordingR2:
         self.fail_index = False
         self.conflict_claim = False
 
-    def index(self, path):
+    def index(self, path, channel='nightly'):
+        self.channel = channel
         return deepcopy(self.current), self.etag
 
     def occupied(self, prefix):
@@ -49,7 +50,7 @@ class RecordingR2:
         self.calls.append(('put', key, etag, new, cache))
         if new and (key in self.objects or self.conflict_claim):
             raise RuntimeError('412 PreconditionFailed')
-        if key == 'nightly/builds.json':
+        if key == f'{self.channel}/builds.json':
             if self.fail_index or (not new and etag != self.etag):
                 raise RuntimeError('412 PreconditionFailed')
             self.current = json.loads(path.read_text())
@@ -120,12 +121,31 @@ class Qualification(unittest.TestCase):
     def validate(self):
         return release.validate_report(self.evidence, self.candidate, hostname='test-workstation')
 
-    def publish(self, remote):
+    def publish(self, remote, system='x86_64-linux'):
         with patch.object(release, 'local_candidate', return_value=(self.iso, self.candidate)), \
              patch.object(release.socket, 'gethostname', return_value='test-workstation'), \
              patch.object(release, 'command', return_value='2026-01-01T00:00:00+00:00'), \
              redirect_stdout(io.StringIO()):
-            release.publish(self.root, self.evidence, remote=remote)
+            release.publish(self.root, self.evidence, system=system, remote=remote)
+
+    def test_arm_uefi_report_and_separate_publication(self):
+        self.candidate['system'] = 'aarch64-linux'
+        self.report['candidate'] = self.candidate.copy()
+        self.report['checks'] = [c for c in self.report['checks'] if c['id'] not in release.BIOS_CHECKS]
+        self.report['audit']['reviewed_checks'] = [c['id'] for c in self.report['checks']]
+        self.save()
+        remote = RecordingR2([build(i) for i in range(1, 8)])
+        self.publish(remote, 'aarch64-linux')
+        self.assertEqual(remote.channel, 'nightly/aarch64')
+        arm = remote.current['builds'][0]
+        self.assertEqual(arm['system'], 'aarch64-linux')
+        self.assertTrue(arm['iso'].endswith('-aarch64-linux.iso'))
+        self.assertTrue(all(call[1].startswith('nightly/aarch64/') for call in remote.calls))
+        self.candidate.pop('system')
+        self.report['candidate'] = self.candidate.copy()
+        self.save()
+        with self.assertRaisesRegex(ValueError, 'missing core checks'):
+            self.validate()
 
     def test_complete_report_and_audit_digest(self):
         self.assertEqual(self.validate(), self.report)
@@ -388,7 +408,7 @@ class WorkstationBinding(unittest.TestCase):
                 self.assertEqual(actual_iso, iso)
                 self.assertEqual(candidate['sekka_revision'], revision)
                 self.assertEqual(candidate['flake_lock_sha256'], release.digest(root / 'flake.lock'))
-                self.assertEqual(evaluations[0][-1], f'git+{root.as_uri()}?rev={revision}#iso.outPath')
+                self.assertEqual(evaluations[0][-1], f'git+{root.as_uri()}?rev={revision}#packages.x86_64-linux.iso.outPath')
                 (root / 'flake.lock').write_text('{}\n')
                 with self.assertRaisesRegex(ValueError, 'tracked changes'):
                     release.local_candidate(root / 'result/iso')
