@@ -6,6 +6,10 @@ if [[ $# == 0 || ! -f flake.lock || $(uname -sm) != 'Linux x86_64' ]]; then
   echo 'Usage (from the Sekka checkout on x86_64 Linux): build-aarch64-iso.sh BUILD_DIRECTORY [NIX_BUILD_FLAGS...]' >&2
   exit 2
 fi
+flake=.
+if [[ $(git rev-parse --is-shallow-repository 2>/dev/null) == true ]]; then
+  flake='.?shallow=1'
+fi
 umask 077
 mkdir -p -- "$1"
 work=$(realpath -- "$1")
@@ -13,13 +17,14 @@ shift
 mkdir -p "$work/registry" "$work/store"
 # Root the interpreter for the whole run. Using an immutable store path also
 # keeps the registered interpreter name independent of the build directory.
-nix build --no-update-lock-file --inputs-from . nixpkgs#pkgsStatic.qemu-user --out-link "$work/qemu-user"
+nix build --no-update-lock-file --inputs-from "$flake" nixpkgs#pkgsStatic.qemu-user --out-link "$work/qemu-user"
 emulator=$(realpath "$work/qemu-user/bin/qemu-aarch64")
-unshare --user --map-root-user --mount --fork bash -s -- "$work" "$emulator" "$@" <<'BUILD'
+unshare --user --map-root-user --mount --fork bash -s -- "$work" "$emulator" "$flake" "$@" <<'BUILD'
 set -euo pipefail
 work=$1
 emulator=$2
-shift 2
+flake=$3
+shift 3
 mount --make-rprivate /
 mount -t binfmt_misc binfmt_misc "$work/registry"
 # ELF64 little-endian AArch64 executables and PIEs. P preserves argv[0]
@@ -31,7 +36,7 @@ nix --store "local?root=$work/store" --option build-users-group "" \
   --option require-drop-supplementary-groups false --option sandbox true \
   --option extra-platforms aarch64-linux build --max-jobs 4 --cores 4 \
   --no-update-lock-file --accept-flake-config --out-link "$work/iso-root" \
-  .#packages.aarch64-linux.iso "$@"
+  "$flake#packages.aarch64-linux.iso" "$@"
 BUILD
 
 # Nix records logical /nix/store paths in its GC roots. Expose the bytes at
