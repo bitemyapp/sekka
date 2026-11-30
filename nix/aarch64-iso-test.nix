@@ -1,6 +1,6 @@
 # Use an actual AA64 EFI executable from Nixpkgs. The fixture builder runs
 # on the workstation's own architecture and needs no ARM emulator.
-{ pkgs }:
+{ pkgs, armPkgs }:
 let
   esp =
     pkgs.runCommand "sekka-aa64-test-esp.img"
@@ -22,7 +22,7 @@ let
       target = "/boot/efi.img";
     }
   ];
-  iso = pkgs.callPackage "${pkgs.path}/nixos/lib/make-iso9660-image.nix" {
+  iso = armPkgs.callPackage "${armPkgs.path}/nixos/lib/make-iso9660-image.nix" {
     inherit contents;
     efiBootable = true;
     efiBootImage = "boot/efi.img";
@@ -30,5 +30,12 @@ let
     volumeID = "SEKKA_ARM_TEST";
     syslinux = null;
   };
+  image = import ./aarch64-iso.nix {
+    pkgs = armPkgs;
+    buildPkgs = pkgs;
+    inherit iso contents;
+  };
 in
-import ./aarch64-iso.nix { inherit pkgs iso contents; }
+assert iso.system == "aarch64-linux";
+assert image.system == pkgs.stdenv.buildPlatform.system;
+image

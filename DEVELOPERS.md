@@ -620,7 +620,11 @@ scripts/build-aarch64-iso.sh "$HOME/sekka-arm-build" --max-jobs 6 --cores 12
 ```
 
 The helper obtains static QEMU from the locked Nixpkgs, registers it inside
-a private namespace and uses sandboxed builds. Reusing the build directory
+a private namespace and builds the ARM system in a sandbox. It selects
+`packages.x86_64-linux.iso-aarch64` to assemble the ARM payload with native
+workstation tools. Full store readback caught intermittent file corruption
+when compressing under QEMU user emulation. Both build targets verify every
+serialized store path before producing the image. Reusing the build directory
 reuses realized dependencies. Chanoma's free PlayStation firmware contains the
 same MIPS binary and license on both hosts. The helper builds its hash-pinned
 output natively on x86 and copies it into the ARM store, avoiding an emulated
@@ -692,7 +696,7 @@ image filename. It emits ARM-specific checksum and manifest filenames so the
 assets can accompany a PC release at the same revision. Both share `flake.lock`.
 
 The workstation publisher's `validate --system aarch64-linux ISO_DIRECTORY QUALIFICATION_DIRECTORY`
-binds evidence to the clean ARM output. After review, the corresponding
+binds evidence to the exact ARM image output from either build host. After review, the corresponding
 `publish --system aarch64-linux` command uses `nightly/aarch64/builds.json`,
 with its own immutable assets and seven-build retention. The download page and
 Kakehashi's **ARM64 UEFI** choice use that index and download prefix. For a

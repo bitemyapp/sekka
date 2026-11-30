@@ -4,6 +4,7 @@
 # optical and raw USB boots load the same program.
 {
   pkgs,
+  buildPkgs ? pkgs,
   iso,
   contents,
   ascent ? null,
@@ -22,9 +23,15 @@ let
     "${ascent.boot.kernelPackages.kernel}/${ascent.system.boot.loader.kernelFile}"
     "${ascent.system.build.initialRamdisk}/${ascent.system.boot.loader.initrdFile}"
   ];
+  # Keep the target's EFI files and Linux closures. Only the tools that
+  # serialize, unpack, verify and assemble those files run on the builder.
   verified = import ./verified-iso.nix {
-    inherit pkgs;
-    iso = if ascent == null then iso else iso.override { contents = media; };
+    pkgs = buildPkgs;
+    iso = iso.override {
+      contents = media;
+      inherit (buildPkgs) stdenv callPackage closureInfo xorriso zstd libossp_uuid;
+      syslinux = null;
+    };
   };
   esp =
     (lib.findSingle (
@@ -40,11 +47,11 @@ verified.overrideAttrs (old: {
   nativeBuildInputs =
     old.nativeBuildInputs
     ++ [
-      pkgs.mtools
-      pkgs.python3
+      buildPkgs.mtools
+      buildPkgs.python3
     ]
-    ++ lib.optional (ascent != null) pkgs.dtc;
-  buildCommandPath = pkgs.writeText "make-sekka-aarch64-iso.sh" (
+    ++ lib.optional (ascent != null) buildPkgs.dtc;
+  buildCommandPath = buildPkgs.writeText "make-sekka-aarch64-iso.sh" (
     builtins.replaceStrings
       [ flags ]
       [
