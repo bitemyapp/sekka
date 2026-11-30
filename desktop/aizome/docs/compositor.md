@@ -334,9 +334,10 @@ Notes for client authors:
   stream pauses and resumes as a consumer links: the newer frame takes
   over (and the older is never answered) instead of a `duplicate_frame`
   error ending its connection. The NixOS module's portal is patched not
-  to (`nix/xdg-desktop-portal-wlr-captures.patch`): it cancels a capture
-  when its stream pauses and captures into the same buffer on resuming,
-  where 0.8.4 queued that buffer unfilled with a timestamp of zero, after
+  to (`nix/xdg-desktop-portal-wlr-captures.patch`, and its `-0.8` series
+  for a Nixpkgs still on 0.8): it cancels a capture when its stream pauses
+  and captures into the same buffer on resuming, where 0.8 and 0.9.0 queue
+  that buffer unfilled with a timestamp of zero, after
   which a reader syncing to the timestamps (GStreamer's `pipewiresrc`)
   stalled after one frame. A session that has shown frames for a
   second is a share (reported then, from a timer: an IPC event at the
