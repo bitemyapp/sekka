@@ -624,7 +624,7 @@ pub fn form_section<Msg>(title: impl Into<Arc<str>>, rows: Vec<Element<Msg>>) ->
 /// The box of a form section: `chrome`, a `line` edge with the top
 /// highlight, rules between rows (inset from the left, as macOS's).
 struct FormBox {
-    rules: Vec<f64>,
+    rules: Vec<Rect>,
 }
 
 impl Widget for FormBox {
@@ -636,11 +636,9 @@ impl Widget for FormBox {
         let size = flex_layout(cx, bc, Axis::Vertical, 0.0, Padding::all(1.0), Align::Start);
         let mut y = 1.0;
         self.rules.clear();
-        for i in 0..cx.child_count() {
+        for i in 0..cx.child_count().saturating_sub(1) {
             y += cx.child_size(i).height;
-            if i + 1 < cx.child_count() {
-                self.rules.push(y);
-            }
+            self.rules.push(Rect::new(ROW_PAD, y - 1.0, size.width - 1.0, y));
         }
         size
     }
@@ -658,17 +656,20 @@ impl Widget for FormBox {
         Padding { top: 2.0, ..Padding::all(1.0) }
     }
 
+    fn fixed_over_children(&self) -> &[Rect] {
+        &self.rules
+    }
+
     fn paint_over(&self, cx: &mut PaintCx) {
         let t = cx.theme();
-        let w = cx.size().width;
-        for &y in &self.rules {
-            cx.canvas.fill_rect(Rect::new(ROW_PAD, y - 1.0, w - 1.0, y), t.line());
+        for &rule in &self.rules {
+            cx.canvas.fill_rect(rule, t.line());
         }
     }
 
     fn hash(&self, h: &mut PaintHasher) {
-        for r in &self.rules {
-            h.f64(*r);
+        for rule in &self.rules {
+            h.f64(rule.y1);
         }
     }
 

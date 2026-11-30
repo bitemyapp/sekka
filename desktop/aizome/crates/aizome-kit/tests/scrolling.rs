@@ -8,6 +8,7 @@ use aizome_kit::column;
 use aizome_kit::prelude::*;
 use aizome_kit::sidestep_ui::{Modifiers, NamedKey};
 use aizome_kit::testing::{FrameCheck, Harness};
+use aizome_kit::widget::{PaintCx, Widget};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Page {
@@ -16,7 +17,10 @@ enum Page {
     Table,
     Tree,
     Editor,
+    MarkedEditor,
     Covered,
+    OverflowingEdge,
+    OverflowingFill,
     Well,
     Framed,
 }
@@ -26,6 +30,24 @@ struct Pages {
     selected: Vec<usize>,
     content: EditorContent,
     open: Arc<std::collections::HashSet<u64>>,
+}
+
+struct EditorMark;
+
+const MARK: Rect = Rect::new(160.0, 140.0, 168.0, 144.0);
+
+impl Widget for EditorMark {
+    fn name(&self) -> &'static str {
+        "editor-mark"
+    }
+
+    fn paint_over(&self, cx: &mut PaintCx) {
+        cx.canvas.fill_rect(MARK, Color::hex(0xff0099));
+    }
+
+    fn fixed_over_children(&self) -> &[Rect] {
+        &[MARK]
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -136,14 +158,29 @@ impl Program for Pages {
                     .collect();
                 tree(items).expanded(self.open.clone()).id("view").into()
             }
-            Page::Editor => {
-                text_editor(&self.content).on_action(Msg::Edit).line_numbers(true).wrap(false).id("view").into()
+            Page::Editor | Page::MarkedEditor => {
+                let editor = text_editor(&self.content).on_action(Msg::Edit).line_numbers(true).wrap(false).id("view");
+                if self.page == Page::MarkedEditor {
+                    Element::new(EditorMark, vec![editor.into()])
+                } else {
+                    editor.into()
+                }
             }
             Page::Covered => stack![
                 virtual_list(10_000, 24.0, rows).id("view"),
                 container(text("Over the list")).padding(8.0).fill(Tone::Raised).border(Edge::Line).center(),
             ]
             .into(),
+            Page::OverflowingEdge | Page::OverflowingFill => {
+                let content = container(text("Content")).width(600.0).height(500.0);
+                let frame = container(scroll(content).both().id("view")).padding(-20.0);
+                let frame = if self.page == Page::OverflowingEdge {
+                    frame.edges(Edge::Line, Sides { top: true, right: false, bottom: false, left: true })
+                } else {
+                    frame.fill(Tone::Sunk)
+                };
+                container(frame).padding(40.0).into()
+            }
             // Rows with nothing under them but the well's fill, flush
             // against its edge (as Tansu's SMART attributes are), wider
             // than the well.
@@ -276,11 +313,42 @@ fn an_editor_moves_its_lines() {
 }
 
 #[test]
+fn two_editor_moves_carry_a_fixed_marks_pixels_to_their_final_destination() {
+    let mut h = Harness::new(Pages::new(Page::MarkedEditor));
+    let w = h.window();
+    h.focus_window(w, true);
+    h.check_frame_exact(w, 1.0);
+    // The text moves sideways first. Then the text and gutter move vertically.
+    let at = h.find_id(w, "view").unwrap().center();
+    h.scroll(w, at, Vec2::new(26.0, 24.0));
+    let c = h.check_frame_exact(w, 1.0);
+    assert_eq!(c.moves, 2, "{c:?}");
+    assert_eq!(c.differing_pixels, 0, "{c:?}");
+}
+
+#[test]
 fn something_drawn_over_a_list_has_it_drawn_whole() {
     let (mut h, w) = harness(Page::Covered);
     let c = scroll_by(&mut h, w, Vec2::new(0.0, 40.0));
     assert_eq!(c.differs, 0.0, "{c:?}");
     assert_eq!(c.moves, 0, "nothing moved under what's over it: {c:?}");
+}
+
+#[test]
+fn scrolling_past_a_parents_bounds_keeps_its_edges_and_fill_in_place() {
+    for page in [Page::OverflowingEdge, Page::OverflowingFill] {
+        let mut h = Harness::new(Pages::new(page));
+        let w = h.window();
+        h.focus_window(w, true);
+        h.check_frame_exact(w, 1.0);
+        let at = h.find_id(w, "view").unwrap().center();
+        for (x, y) in [(8.0, 0.0), (0.0, 8.0), (-4.0, -4.0), (-4.0, 0.0), (0.0, -4.0)] {
+            h.scroll(w, at, Vec2::new(x, y));
+            let c = h.check_frame_exact(w, 1.0);
+            assert!(c.rasterized_pixels > 0, "{page:?} after ({x}, {y}): {c:?}");
+            assert_eq!(c.differing_pixels, 0, "{page:?} after ({x}, {y}): {c:?}");
+        }
+    }
 }
 
 #[test]

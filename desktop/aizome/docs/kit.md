@@ -410,18 +410,31 @@ persistent state is `cx.state::<T>()`. `aizome_kit::draw` has the look's
 pieces: `raised`, `sunken`, `floating`, `border`, `separator`,
 `focus_ring`.
 
-A widget that scrolls its content says how far it moved, from `layout`:
-`cx.scrolled(region, delta, &fixed)` (its coordinates; `fixed` is what
-stays put over the content, such as bars or a header, drawn again). The
-kit then has Sidestep move those pixels and draws only the strips they
-uncover and what changed; such a widget leaves its scroll offset out of its
-`hash`. The kit's scroll views, lists, tables, outlines and editor do this.
-What lies under the moving content is its parents' drawing, which must move
-unchanged: flat fills do, edges don't. A widget that draws lines along its
-sides inside its rectangle (a border, a bevel) and may hold content flush
-against them says how thick they are with `edges` (the kit's containers,
-sheets, popovers, toolbars, status bars and form boxes do), and the kit
-draws those it crosses again, where they are and where their pixels went.
+A widget that scrolls its content calls `cx.scrolled(region, delta, &fixed)`
+from `layout`, in its own coordinates. It lays out the content in its new
+place and leaves the scroll offset out of its `hash`. The kit asks Sidestep
+to move the pixels and redraws the exposed strips, changed content and
+`fixed` rectangles. The kit's scroll views, lists, tables, outlines and
+editor use this path.
+
+Use `fixed` for drawing that stays over the content, such as a scrollbar
+track. The kit redraws each rectangle at the position supplied. If an
+event invalidates the old thumb before the copy, Sidestep also carries
+that pending damage with its pixels. For a move first detected during
+layout, use `cx.invalidate_rect((old.intersect(region) + delta).intersect(region))`
+to erase the copied thumb. Here `old` is the thumb's visible rectangle
+in the previous frame. Layout invalidations take effect after the copy.
+
+A widget whose children scroll flush against a border or bevel declares
+the thickness inside each side with `Widget::edges`. The kit's containers,
+sheets, popovers, toolbars, status bars and form boxes do this. When a
+move crosses a declared edge, the kit redraws both the edge and its
+copied pixels. If the visible scroll region extends outside an ancestor's
+rectangle, the kit redraws the region in full.
+
+For a parent that paints over its children, `Widget::fixed_over_children`
+gives the kit the parent's local rectangles to repair when a child scrolls
+beneath them. Form boxes use it for the separator rules between rows.
 
 A widget that lies over others and takes only drags says so with
 `drags_only` (the shell's `drawn(..).drags_only()`, such as the Deskbar's
@@ -577,13 +590,14 @@ The budget is 4 ms from an event to its frame drawn, at 2880 × 1800 (scale 2).
 - Scrolling, splits and lists re-lay-out without a view: the widget asks
   (`cx.relayout()`), the kit lays out it and its ancestors again (siblings
   keep their cached layout) and diffs.
-- Scrolling moves pixels (Sidestep's `Window::scroll`): what was drawn
-  moves, and only the strips scrolled into view are drawn, with what
-  changed and what stays put over the content (bars, a table's header,
-  the edges of what it's in), where it is and where the move took its
-  pixels. A region isn't moved, and is drawn again, when its widget moved
-  or resized, when something else draws over it (an overlay in a
-  `stack!`, a sheet), or inside another region moving in the same frame.
+- Scrolling uses Sidestep's `Window::scroll` to move pixels. The kit
+  redraws exposed strips, changed content, fixed rectangles and any
+  crossed edges. Custom scroll widgets account for copies of fixed
+  overlays as described under [Writing a widget](#writing-a-widget).
+  The kit redraws the whole region if its widget moved or resized, the
+  region extends outside an ancestor, something draws over it (a later
+  sibling in a `stack!` or a sheet), or an ancestor or descendant already
+  has a pixel move in the same frame.
   `AIZOME_NO_PIXEL_SCROLL=1` draws everything again, to compare.
 - A picture drawn at another size than its own is scaled once (the second
   time it's drawn at that size) and copied one to one after; smooth
