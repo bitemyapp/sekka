@@ -20,7 +20,10 @@ const TAB_MENU_TITLE_LIMIT: NonZeroUsize = NonZeroUsize::new(48).unwrap();
 #[derive(Clone)]
 pub enum Msg {
     NewTab,
-    Launch(PtyCommand),
+    Launch {
+        command: PtyCommand,
+        inherit_cwd: bool,
+    },
     SelectTab(TabId),
     CloseTab,
     Split(Axis),
@@ -1805,9 +1808,9 @@ impl Program for Hotaru {
                     pane.rect = rect;
                 }
             }
-            Msg::Launch(command) => {
+            Msg::Launch { command, inherit_cwd } => {
                 let previous = std::mem::replace(&mut self.command, command);
-                self.new_tab(cx, false);
+                self.new_tab(cx, inherit_cwd);
                 self.command = previous;
                 cx.activate(self.window);
             }

@@ -232,7 +232,7 @@ fn internal_panes_inherit_reported_cwd_but_external_launch_keeps_its_directory()
     );
     let mut explicit = PtyCommand::shell();
     explicit.cwd = Some("/tmp/requested-directory".into());
-    h.send(Msg::Launch(explicit));
+    h.send(Msg::Launch { command: explicit, inherit_cwd: false });
     assert_eq!(
         h.program().active_pane().unwrap().working_directory.as_deref(),
         Some(std::path::Path::new("/tmp/requested-directory"))
@@ -306,7 +306,7 @@ fn new_tabs_and_splits_follow_the_focused_shell_without_directory_reports() {
         h.send(Msg::NewTab);
         let reported = h.program().active_pane().unwrap().id;
         started(&mut h, reported, &second_dir);
-        h.send(Msg::Launch(command));
+        h.send(Msg::Launch { command, inherit_cwd: false });
         let external = h.program().active_pane().unwrap().id;
         started(&mut h, external, &root);
         h.send(Msg::Input(external, vec![4]));
@@ -316,6 +316,54 @@ fn new_tabs_and_splits_follow_the_focused_shell_without_directory_reports() {
         started(&mut h, after_exit, &root);
     }
     std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn new_tab_uses_the_outer_shell_directory_after_a_nested_shell_exits() {
+    let home = std::env::temp_dir().join(format!("hotaru-nested-cwd-{}", std::process::id()));
+    let outer = home.join("outer");
+    let inner = outer.join("inner");
+    std::fs::create_dir_all(&inner).unwrap();
+    std::fs::write(
+        home.join(".bashrc"),
+        r#"PS1='READY> '
+PROMPT_COMMAND=
+printf 'START:%s\n' "${PWD##*/}"
+nested() {
+    (cd inner && exec bash --rcfile "$HOTARU_RESOURCES_DIR/shell-integration/bash/rc.bash")
+    PS1='BACK> '
+}
+"#,
+    )
+    .unwrap();
+    let resources = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../apps/hotaru/resources");
+    let mut command = PtyCommand::shell();
+    command.cwd = Some(outer.clone());
+    command.env.extend([("HOME".into(), home.as_os_str().into()), ("HOTARU_RESOURCES_DIR".into(), resources.into())]);
+    let mut app = Hotaru::new(command);
+    app.settings.shell = Some("bash".into());
+    app.settings.shell_integration = true;
+    let mut h = Harness::new(app);
+    let wait_for_text = |h: &mut Harness<Hotaru>, text: &str| {
+        assert!(
+            h.settle(Duration::from_secs(5), |app| app.active_pane().unwrap().snapshot.plain_text().contains(text))
+        );
+    };
+    wait_for_text(&mut h, "READY>");
+    let source = h.program().active_pane().unwrap().id;
+    h.send(Msg::Input(source, b"nested\n".to_vec()));
+    assert!(h.settle(Duration::from_secs(5), |app| {
+        app.active_pane().unwrap().working_directory.as_deref() == Some(inner.as_path())
+    }));
+    h.send(Msg::Input(source, b"exit\n".to_vec()));
+    wait_for_text(&mut h, "BACK>");
+    h.command(h.window(), 't');
+    assert_ne!(h.program().active_pane().unwrap().id, source);
+    wait_for_text(&mut h, "READY>");
+    let text = h.program().active_pane().unwrap().snapshot.plain_text();
+    assert!(text.contains("START:outer"), "new shell started in the wrong directory: {text}");
+    drop(h);
+    std::fs::remove_dir_all(home).unwrap();
 }
 
 #[test]
