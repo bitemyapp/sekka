@@ -59,10 +59,12 @@ pkgs.testers.runNixOSTest {
         # ffprobe, for the screen recording.
         pkgs.ffmpeg
         # Screen sharing as a browser does it: the ScreenCast portal and
-        # its PipeWire stream, read with GStreamer.
+        # its PipeWire stream, read with GStreamer (gst-launch, or its
+        # Python bindings for a reader that pauses).
         (pkgs.writeShellScriptBin "aizome-screencast-check" ''
           export GST_PLUGIN_SYSTEM_PATH_1_0=${pkgs.gst_all_1.gstreamer.out}/lib/gstreamer-1.0:${pkgs.pipewire}/lib/gstreamer-1.0
-          export PATH=${pkgs.gst_all_1.gstreamer.bin}/bin:$PATH
+          export GI_TYPELIB_PATH=${pkgs.gst_all_1.gstreamer.out}/lib/girepository-1.0''${GI_TYPELIB_PATH:+:$GI_TYPELIB_PATH}
+          export PATH=${pkgs.gst_all_1.gstreamer.bin}/bin:${pkgs.pipewire}/bin:$PATH
           exec ${
             pkgs.python3.withPackages (ps: [
               ps.dbus-python
@@ -317,16 +319,17 @@ pkgs.testers.runNixOSTest {
             print(machine.execute(alice(f"{bus}systemctl --user show-environment | grep -E 'XDG_CURRENT|WAYLAND'"))[1])
             print(machine.execute(alice(f"{bus}journalctl --user -u xdg-desktop-portal-wlr --no-pager | tail -30"))[1])
 
-        def share(name, types, pick):
+        def share(name, types, pick, seconds=6, least=least, flags=""):
             """Asks to share; once the picker is up, picks as a person
             would; returns what the portal client said."""
             out = f"/tmp/share-{name}.log"
             events = f"/tmp/share-{name}-events.log"
             detached = "</dev/null >/dev/null 2>&1"
+            check = f"aizome-screencast-check {flags} {seconds} {least} {types}"
             machine.succeed(alice(f"setsid -f sh -c 'timeout 60 aizomectl events > {events} 2>&1' {detached}"))
             machine.wait_until_succeeds(f"test -e {events}", timeout=10)
             machine.succeed(alice(
-                f"{bus}setsid -f sh -c 'aizome-screencast-check 6 {least} {types} > {out} 2>&1; echo exit $? >> {out}' {detached}"
+                f"{bus}setsid -f sh -c '{check} > {out} 2>&1; echo exit $? >> {out}' {detached}"
             ))
             try:
                 machine.wait_until_succeeds(f"grep -q '^pick-started share-' {events}", timeout=60)
@@ -377,6 +380,47 @@ pkgs.testers.runNixOSTest {
         text = share("refused", 3, lambda: as_alice("aizomectl input key escape"))
         assert "response 1" in text and "exit 1" in text, text
         assert sharing() == [], sharing()
+
+    with subtest("a share paused while its first frame is in flight still shows it"):
+        # The portal's stream pauses once as a reader links, often while
+        # the first frame is in flight: the reader links active, then
+        # pauses until it plays. Here that pause is made to land there:
+        # Aizome holds the session's first frame, copied but not yet said
+        # to be ready (aizomectl debug-hold-copy), while the reader pauses
+        # and resumes. Read live, as a player reads, waiting on the clock
+        # for each frame's timestamp.
+        def no_shares():
+            machine.wait_until_succeeds(alice("aizome-shell msg state | grep -q '\"sharing\":\\[\\]'"), timeout=20)
+
+        def click_display():
+            as_alice(f"aizomectl input motion {mode['width'] // 2} {mode['height'] - 40}")
+            as_alice("aizomectl input click")
+
+        # The screen, with the terminal printing the time: frames keep
+        # coming after the resume, the frame held released once the
+        # stream runs again. (A first frame queued unfilled, stamped zero,
+        # once stalled such a reader after one frame.)
+        text = share("live-screen", 1, click_display, flags="--live --pause-first resumed")
+        assert "exit 0" in text and "first frame held" in text, text
+        no_shares()
+
+        # A window that doesn't change, the frame held released while the
+        # stream is paused: Aizome copies a session's later frames only
+        # once its source changes, so the reader sees this one or nothing.
+        machine.succeed(alice("aizomectl spawn -- foot --app-id=still sh -c 'echo still; exec sleep 600'"))
+        until("the still window", lambda: any(w["app_id"] == "still" for w in ipc("windows")["windows"]))
+        machine.sleep(1)
+        still = next(w for w in ipc("windows")["windows"] if w["app_id"] == "still")
+
+        def click_still():
+            g = still["geometry"]
+            as_alice(f"aizomectl input motion {g['x'] + g['w'] // 2} {g['y'] + g['h'] // 2}")
+            as_alice("aizomectl input click")
+
+        text = share("live-still-window", 2, click_still, seconds=5, least=1, flags="--live --pause-first paused")
+        assert "exit 0" in text and "first frame held" in text, text
+        machine.succeed(f"kill {still['pid']}")
+        no_shares()
 
     with subtest("frame times stay inside the budget"):
         print(as_alice("aizomectl stats"))
