@@ -17,7 +17,7 @@ Sekka is the source home for the ISO, Genkan installer, Aizome and Tatami deskto
 | `nix/` | Component integration, packages, application resolution, prebuilt systems |
 | `rust/`, `scripts/` | Image, VM, diagnostics, USB and release tooling |
 | `services/sekka-discord/` | Standalone Rust service announcing public Sekka GitHub activity in Discord |
-| `site/` | The sekka.computer website generator |
+| `site/` | The sekka.computer website generator and [Markdown blog posts](#writing-a-blog-post) |
 | `aizome-site/` | The aizome.computer website generator |
 | `tests/` | Generated-system configuration matrices, integration checks and [performance harnesses](docs/performance/README.md) |
 | `docs/` | Architecture, migration notes, screenshots, historical evidence, [incident records](docs/incidents/README.md), [performance records](docs/performance/README.md), the [implicit state machine catalog](docs/implicit-state-machines.md) and the [state-machine crate evaluation](docs/state-machine-crates.md), brand, patches sent upstream |
@@ -4602,6 +4602,48 @@ Web Analytics, Rocket Loader, Email Address Obfuscation and Bot Fight Mode.
 Everything the site claims comes from this repository's READMEs and docs.
 When a limitation, test or feature changes, change `site/src/pages.rs` with
 it.
+
+### Writing a blog post
+
+From the repository root, start a draft and the local site.
+
+```sh
+cat > site/posts/my-first-post.md <<'EOF'
++++
+title = "My first post"
+date = 2026-11-30
+description = "One sentence for the blog index."
+draft = true
++++
+
+Write the post here.
+EOF
+nix run .#site-preview
+```
+
+Open your post at `http://127.0.0.1:8787/blog/my-first-post/` and edit the
+Markdown file in your usual editor. Each save rebuilds the site and reloads
+the open page. New posts appear in the [local blog index](http://127.0.0.1:8787/blog/)
+as soon as you save them, even before you add them to Git. If a save contains
+invalid metadata, the terminal shows the error and the browser keeps the
+last successful build. Ctrl+C stops the preview. To use another port, run
+`PORT=8788 nix run .#site-preview`.
+
+The filename sets the URL. For example, `my-first-post.md` becomes
+`/blog/my-first-post/`. Use lowercase letters, digits and hyphens.
+At the top of the file, enclose the TOML metadata between two `+++` lines.
+Set `title`, `date` (an unquoted date such as `2026-11-30`) and
+`description`. The description appears with the title on the newest-first
+blog index. You can also set
+`author = "Your name"` and `tags = ["Aizome", "Keyboard"]`.
+Write the body below the second `+++` using GitHub-flavored Markdown.
+Start sections with `##`. The template supplies the page heading from the
+title.
+
+Keep `draft = true` to show the post only in local preview. To publish it,
+remove that line or set it to `false`, add the file to Git, and open a PR.
+The existing website workflow publishes the post when the PR merges to
+`main`.
 
 ### aizome.computer
 

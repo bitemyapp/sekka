@@ -364,6 +364,7 @@
         # sekka.computer and aizome.computer, ready to upload; the sites
         # workflow publishes them from main (DEVELOPERS.md).
         inherit site;
+        site-preview = site.preview;
         aizome-site = aizomeSite;
         # Exported separately for isolated Wi-Fi regression tests, not shipped
         # in the public ISO or installed as a live access-point service.

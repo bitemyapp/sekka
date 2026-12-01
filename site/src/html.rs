@@ -20,14 +20,14 @@ pub fn esc(s: &str) -> String {
 
 pub struct Page {
     /// Site path, such as "/" or "/tatami/".
-    pub path: &'static str,
+    pub path: String,
     pub title: String,
-    pub description: &'static str,
+    pub description: String,
     pub body: String,
 }
 
 /// The workspaces in the bar are the site's pages, numbered as Tatami's are.
-pub const NAV: [(&str, &str); 7] = [
+pub const NAV: [(&str, &str); 8] = [
     ("/", "sekka"),
     ("/aizome/", "aizome"),
     ("/tatami/", "tatami"),
@@ -35,6 +35,7 @@ pub const NAV: [(&str, &str); 7] = [
     ("/design/", "design"),
     ("/status/", "status"),
     ("/download/", "download"),
+    ("/blog/", "blog"),
 ];
 
 pub const ORIGIN: &str = "https://sekka.computer";
@@ -63,14 +64,18 @@ pub fn shell(site: &Site, page: &Page) -> Result<String> {
     // On phones the workspaces drop down from the one this page is, or from
     // "pages" on a page that isn't one.
     let mut here = String::from("pages");
-    for (i, (path, label)) in NAV.iter().enumerate() {
+    for (i, &(path, label)) in NAV.iter().enumerate() {
         let n = i + 1;
-        let current = if *path == page.path {
-            here = format!(r#"<span class="ws-n" aria-hidden="true">{n}</span>{label}"#);
+        let current = if path == page.path {
             r#" aria-current="page""#
+        } else if path != "/" && page.path.starts_with(path) {
+            r#" aria-current="location""#
         } else {
             ""
         };
+        if !current.is_empty() {
+            here = format!(r#"<span class="ws-n" aria-hidden="true">{n}</span>{label}"#);
+        }
         nav.push_str(&format!(
             r#"<a class="ws" href="{path}"{current}><span class="ws-n" aria-hidden="true">{n}</span>{label}</a>"#
         ));
@@ -94,7 +99,7 @@ pub fn shell(site: &Site, page: &Page) -> Result<String> {
 <meta property="og:title" content="{title}">
 <meta property="og:description" content="{description}">
 <meta property="og:url" content="{ORIGIN}{path}">
-<meta property="og:type" content="website">
+<meta property="og:type" content="{og_type}">
 <meta name="color-scheme" content="dark">
 </head>
 <body>
@@ -123,7 +128,12 @@ pub fn shell(site: &Site, page: &Page) -> Result<String> {
 </html>
 "##,
         title = esc(&page.title),
-        description = esc(page.description),
+        description = esc(&page.description),
+        og_type = if page.path.starts_with("/blog/") && page.path != "/blog/" {
+            "article"
+        } else {
+            "website"
+        },
         path = page.path,
         rev = site.revision_html(),
         mono = site.asset("fonts/JetBrainsMono.ttf")?,

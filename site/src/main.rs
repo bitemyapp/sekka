@@ -5,6 +5,7 @@
 //! download worker (site/download-worker), is built apart and runs for
 //! /download/ alone (_routes.json).
 
+mod blog;
 mod brand;
 mod color;
 mod glyphs;
@@ -21,7 +22,7 @@ use std::path::{Path, PathBuf};
 
 const USAGE: &str = "Usage: sekka-site --repo DIR --out DIR --revision REV --date YYYY-MM-DD \
 --mono TTF --mono-license TXT --sans TTF --sans-italic TTF --sans-license TXT --cjk TTC \
---shots DIR";
+--shots DIR [--drafts]";
 
 pub struct Site {
     pub tokens: tokens::Tokens,
@@ -252,6 +253,7 @@ impl Site {
 struct Args {
     repo: PathBuf,
     out: PathBuf,
+    drafts: bool,
     revision: String,
     date: String,
     mono: PathBuf,
@@ -265,8 +267,13 @@ struct Args {
 
 fn args() -> Result<Args> {
     let mut map = HashMap::new();
+    let mut drafts = false;
     let mut it = std::env::args().skip(1);
     while let Some(flag) = it.next() {
+        if flag == "--drafts" {
+            drafts = true;
+            continue;
+        }
         let key = flag
             .strip_prefix("--")
             .with_context(|| format!("unexpected {flag}\n{USAGE}"))?
@@ -283,6 +290,7 @@ fn args() -> Result<Args> {
     Ok(Args {
         repo: take("repo")?.into(),
         out: take("out")?.into(),
+        drafts,
         revision: take("revision")?,
         date: take("date")?,
         mono: take("mono")?.into(),
@@ -510,7 +518,7 @@ fn main() -> Result<()> {
         written.push((name, script.to_owned()));
     }
 
-    let pages = [
+    let mut pages = vec![
         pages::home(&site)?,
         pages::aizome(&site)?,
         pages::tatami(&site)?,
@@ -520,6 +528,7 @@ fn main() -> Result<()> {
         pages::download(&site)?,
         pages::fonts(&site)?,
     ];
+    pages.extend(blog::pages(&a.repo.join("site/posts"), a.drafts)?);
     let mut sitemap = String::from(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">\n",
     );

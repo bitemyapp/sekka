@@ -197,9 +197,9 @@ pub fn home(site: &Site) -> Result<Page> {
 "#,
     );
     Ok(Page {
-        path: "/",
+        path: "/".into(),
         title: "Sekka: NixOS you can look after without a text editor".into(),
-        description: "Sekka is NixOS with a desktop of its own, Aizome, a graphical installer, and Yukimi for software and updates.",
+        description: "Sekka is NixOS with a desktop of its own, Aizome, a graphical installer, and Yukimi for software and updates.".into(),
         body: b,
     })
 }
@@ -400,9 +400,9 @@ pub fn aizome(site: &Site) -> Result<Page> {
 "#
     )?;
     Ok(Page {
-        path: "/aizome/",
+        path: "/aizome/".into(),
         title: "Aizome: Sekka's own desktop".into(),
-        description: "Aizome is Sekka's desktop, written in Rust from the compositor up: Haiku's tabs, NeXT's menus, IRIX's Toolchest, a command palette for everything, and its own apps.",
+        description: "Aizome is Sekka's desktop, written in Rust from the compositor up: Haiku's tabs, NeXT's menus, IRIX's Toolchest, a command palette for everything, and its own apps.".into(),
         body: b,
     })
 }
@@ -603,9 +603,9 @@ pub fn tatami(site: &Site) -> Result<Page> {
 "#,
     );
     Ok(Page {
-        path: "/tatami/",
+        path: "/tatami/".into(),
         title: "Tatami: a keyboard-driven desktop for NixOS".into(),
-        description: "Tatami is Sekka's tiling desktop: Hyprland inspired by Omarchy, with Tokyo Night, square corners, a 26px bar, one menu, Displays, Network, Activity and Keep Awake.",
+        description: "Tatami is Sekka's tiling desktop: Hyprland inspired by Omarchy, with Tokyo Night, square corners, a 26px bar, one menu, Displays, Network, Activity and Keep Awake.".into(),
         body: b,
     })
 }
@@ -907,9 +907,9 @@ pub fn design(site: &Site) -> Result<Page> {
         yukimi = site.asset("brand/yukimi.svg")?,
     )?;
     Ok(Page {
-        path: "/design/",
+        path: "/design/".into(),
         title: "The Sekka design: crest, colour, type and space".into(),
-        description: "A tour of Sekka's brand: the yukiwa crest, Tatami's Tokyo Night palette with measured contrast, the type, the shapes, a High contrast theme, and what's still to come.",
+        description: "A tour of Sekka's brand: the yukiwa crest, Tatami's Tokyo Night palette with measured contrast, the type, the shapes, a High contrast theme, and what's still to come.".into(),
         body: b,
     })
 }
@@ -1031,9 +1031,9 @@ pub fn yukimi(site: &Site) -> Result<Page> {
         )?,
     )?;
     Ok(Page {
-        path: "/yukimi/",
+        path: "/yukimi/".into(),
         title: "Yukimi: see and change your NixOS system".into(),
-        description: "Yukimi shows what is installed on a NixOS system and why, finds software, updates, goes back to earlier generations and frees space, without editing Nix by hand.",
+        description: "Yukimi shows what is installed on a NixOS system and why, finds software, updates, goes back to earlier generations and frees space, without editing Nix by hand.".into(),
         body: b,
     })
 }
@@ -1129,18 +1129,18 @@ pub fn status(site: &Site) -> Result<Page> {
 "#,
     );
     Ok(Page {
-        path: "/status/",
+        path: "/status/".into(),
         title: "Sekka's status: how it's made and checked".into(),
-        description: "How Sekka is built and tested each night, what its installer offers, and what it keeps private.",
+        description: "How Sekka is built and tested each night, what its installer offers, and what it keeps private.".into(),
         body: b,
     })
 }
 
 pub fn download(_site: &Site) -> Result<Page> {
     Ok(Page {
-        path: "/download/",
+        path: "/download/".into(),
         title: "Download Sekka's nightly ISO".into(),
-        description: "Sekka's nightly ISOs for x86_64 PCs, each published once that exact image has been installed, booted, logged into and used.",
+        description: "Sekka's nightly ISOs for x86_64 PCs, each published once that exact image has been installed, booted, logged into and used.".into(),
         body: format!(
             r#"<section class="win focus page-head">
   <div>
@@ -1173,9 +1173,9 @@ pub fn download(_site: &Site) -> Result<Page> {
 
 pub fn fonts(site: &Site) -> Result<Page> {
     Ok(Page {
-        path: "/fonts/",
+        path: "/fonts/".into(),
         title: "Fonts on sekka.computer".into(),
-        description: "The fonts this site serves, and their licenses.",
+        description: "The fonts this site serves, and their licenses.".into(),
         body: format!(
             r#"<section class="win focus page-head"><div>
   <p class="eyebrow">Fonts</p>
@@ -1198,9 +1198,9 @@ pub fn fonts(site: &Site) -> Result<Page> {
 
 pub fn not_found(site: &Site) -> Result<Page> {
     Ok(Page {
-        path: "/404.html",
+        path: "/404.html".into(),
         title: "Not found: Sekka".into(),
-        description: "This page isn't here.",
+        description: "This page isn't here.".into(),
         body: format!(
             r#"<section class="win focus page-head lost">{crest}<div><h1>Nothing here.</h1><p class="lead">This page doesn't exist, or it moved. <a href="/">Start from the front door.</a></p></div></section>"#,
             crest = site

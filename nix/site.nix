@@ -110,15 +110,20 @@ let
   # Only what the pages show: changing anything else leaves the site alone.
   content = lib.fileset.toSource {
     root = ../.;
-    fileset = lib.fileset.unions [
-      ../docs/brand/tokens.json
-      ../docs/brand/logos
-      ../docs/brand/family
-      ../docs/images/sekka
-      ../site/video
-      ../desktop/aizome/icons/apps
-      ../desktop/aizome/apps/hotaru/data/org.aizome.Hotaru.svg
-    ];
+    fileset = lib.fileset.unions (
+      [
+        ../docs/brand/tokens.json
+        ../docs/brand/logos
+        ../docs/brand/family
+        ../docs/images/sekka
+        ../site/video
+        ../desktop/aizome/icons/apps
+        ../desktop/aizome/apps/hotaru/data/org.aizome.Hotaru.svg
+      ]
+      ++ lib.optional (builtins.pathExists ../site/posts) (
+        lib.fileset.fileFilter (file: file.hasExt "md") ../site/posts
+      )
+    );
   };
   # The screenshots the video draws, as WebP: 1.3 MB where the PNGs are
   # 6.5 MB, at their own size. The video asks for them by their PNG names.
@@ -144,20 +149,41 @@ let
     '';
   mono = pkgs.jetbrains-mono;
   sans = pkgs.atkinson-hyperlegible-next;
+  render = pkgs.writeShellScript "render-sekka-site" ''
+    exec ${lib.getExe generator} \
+      --mono "${mono}/share/fonts/truetype/JetBrainsMono[wght].ttf" \
+      --mono-license ${mono.src}/OFL.txt \
+      --sans "${sans}/share/fonts/truetype/AtkinsonHyperlegibleNext[wght].ttf" \
+      --sans-italic "${sans}/share/fonts/truetype/AtkinsonHyperlegibleNext-Italic[wght].ttf" \
+      --sans-license ${sans.src}/OFL.txt \
+      --cjk ${pkgs.noto-fonts-cjk-serif}/share/fonts/opentype/noto-cjk/NotoSerifCJK-VF.otf.ttc \
+      --shots ${shots} "$@"
+  '';
+
+  preview = pkgs.writeShellApplication {
+    name = "site-preview";
+    runtimeInputs = with pkgs; [
+      browser-sync
+      coreutils
+    ];
+    text = ''
+      if [[ ! -f site/Cargo.toml ]]; then
+        echo "Run site-preview from the root of the Sekka checkout." >&2
+        exit 1
+      fi
+      SEKKA_PREVIEW_DIR=$(mktemp -d)
+      trap 'rm -rf "$SEKKA_PREVIEW_DIR"' EXIT
+      export SEKKA_PREVIEW_DIR SEKKA_SITE_RENDER=${render}
+      browser-sync start --config ${../site/preview.cjs}
+    '';
+  };
 in
-pkgs.runCommand "sekka-site" { } ''
-  ${lib.getExe generator} \
+pkgs.runCommand "sekka-site" { passthru = { inherit preview; }; } ''
+  ${render} \
     --repo ${content} \
     --out $out \
     --revision ${lib.escapeShellArg revision} \
-    --date ${lib.escapeShellArg date} \
-    --mono "${mono}/share/fonts/truetype/JetBrainsMono[wght].ttf" \
-    --mono-license ${mono.src}/OFL.txt \
-    --sans "${sans}/share/fonts/truetype/AtkinsonHyperlegibleNext[wght].ttf" \
-    --sans-italic "${sans}/share/fonts/truetype/AtkinsonHyperlegibleNext-Italic[wght].ttf" \
-    --sans-license ${sans.src}/OFL.txt \
-    --cjk ${pkgs.noto-fonts-cjk-serif}/share/fonts/opentype/noto-cjk/NotoSerifCJK-VF.otf.ttc \
-    --shots ${shots}
+    --date ${lib.escapeShellArg date}
   # Pages runs _worker.js/index.js, which loads the module beside it.
   mkdir $out/_worker.js
   cp ${worker}/index.js ${worker}/index.wasm $out/_worker.js/
