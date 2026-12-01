@@ -12,7 +12,7 @@ Sekka is NixOS with a desktop of its own: **Aizome**, written in Rust from the c
 
 - **Installation takes a whole disk.** Genkan erases the disk you choose. There is no dual boot, manual partitioning, or option to keep an existing operating system, so keep your files elsewhere.
 - **Installing needs an internet connection.** RAID, LVM and offline installation aren't offered.
-- **For x86_64 PCs, with Secure Boot off.** There is no ARM image.
+- **Choose the image for your processor and turn Secure Boot off.** The PC ISO boots x86_64 machines. The ARM64 installer candidate is for computers with 64-bit Arm UEFI firmware and hardware supported by the shipped Linux kernel. ASUS Ascent QN10 owners can try an experimental boot entry. Physical testing is pending.
 - **Generations aren't backups.** They return you to an earlier system, not to earlier documents. Btrfs is available without automatic filesystem snapshots.
 
 Googlebook images are temporarily unavailable. The PC ISO does not support
@@ -256,13 +256,22 @@ Plasma, GNOME and Xfce are available too. Multiple installed desktops share your
 
 ## Trying Sekka
 
-Sekka ships as nightly ISOs for x86_64 PCs. An ISO is published only after that exact image has been installed and used in UEFI and BIOS virtual machines: installing, booting the installed system, logging in and using its desktops. That doesn't happen every night, so the newest ISO can be older than the newest update, and an installation catches up with its first update. Each published ISO joins the last seven on [sekka.computer/download](https://sekka.computer/download/), with its checksum and the source revision it came from. GitHub's “Source code” archives are not bootable images.
+Sekka ships as nightly ISOs for x86_64 PCs. An ISO is published only after that exact image has been installed and used in UEFI and BIOS virtual machines: installing, booting the installed system, logging in and using its desktops. That doesn't happen every night, so the newest ISO can be older than the newest update, and an installation catches up with its first update. Each published PC ISO joins the last seven on [sekka.computer/download](https://sekka.computer/download/), with its checksum and the source revision it came from. GitHub's “Source code” archives are not bootable images.
+
+For the ARM64 candidate, keep the downloaded `.iso` and `SHA256SUMS` together. Open Kakehashi, choose the local ISO and select the USB drive. Kakehashi writes the whole image and reads it back
+to verify it. Boot the USB entry in the mini PC's UEFI menu. If the model
+label says **ASUS Ascent QN10**, choose the QN10 entry in Sekka's boot menu.
+On other ARM64 machines choose the default entry. In the live desktop, check the display, keyboard, network and internal drive before
+allowing Genkan to erase a disk. Keep a copy of your factory recovery
+media and firmware. Audio and compute accelerators on the QN10 can need
+additional ASUS firmware. Apple Silicon Macs need their own boot chain.
+See [the ARM64 build and hardware notes](DEVELOPERS.md#arm64-uefi-install-media).
 
 To put a nightly on a USB drive, [Kakehashi](apps/kakehashi/README.md) lists them, downloads and checks the one you pick, writes it, and reads every byte back, on Linux, macOS or Windows. On Sekka, install it from **Yukimi → Discover**; its macOS and Windows builds are GitHub workflow artifacts. Any tool that writes a raw disk image also works.
 
 To build an image yourself, see [DEVELOPERS.md](DEVELOPERS.md). The image shows Sekka's boot splash (Esc shows the boot messages), then starts a live Aizome session with Genkan open. The boot menu also offers an older kernel and a recovery entry that draws the same Aizome session in software, without a GPU driver for NVIDIA graphics. Try the live desktop on your computer before you install.
 
-Genkan offers ext4, Btrfs, or XFS, with UEFI or legacy BIOS boot. Optional RAM-sized swap and system tuning are enabled by default and can be switched off. Proprietary software is allowed by default with an opt-out; redistributable firmware may still be proprietary. The configured NVIDIA driver targets Turing and newer GPUs.
+Genkan offers ext4, Btrfs, or XFS. Both architectures support UEFI installation. Legacy BIOS installation is available on x86_64. Optional RAM-sized swap and system tuning are enabled by default and can be switched off. Proprietary software is allowed by default with an opt-out; redistributable firmware may still be proprietary. The configured NVIDIA driver targets Turing and newer GPUs.
 
 Native 4 KiB sector disks require booting the installation media in UEFI mode.
 Legacy BIOS installation requires 512-byte logical sectors, including 512e disks.

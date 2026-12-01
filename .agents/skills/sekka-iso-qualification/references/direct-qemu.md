@@ -79,3 +79,18 @@ process command and socket response before continuing. Do not truncate the disk
 or copy fresh firmware variables when resuming. After collecting evidence,
 request guest shutdown and verify exit; use QMP `quit` only for an irrecoverable
 test hang, marking that case failed and retaining diagnostics.
+
+## ARM64 UEFI
+
+Use the same read-only USB image, disposable NVMe disk, input devices, GPU,
+QMP and evidence handling described above. For this architecture resolve
+the locked `nixpkgs#legacyPackages.aarch64-linux.OVMF.fd` and use its
+`FV/AAVMF_CODE.fd` and a writable copy of `FV/AAVMF_VARS.fd`.
+Launch `qemu-system-aarch64 -machine virt,gic-version=3` with
+`-accel kvm -cpu host` on an ARM64 KVM host or `-accel tcg -cpu max` on
+x86_64. Omit the x86 `-vga none` option. For the optical case, attach a
+`virtio-scsi-pci` controller and `scsi-cd` with the read-only ISO and
+`bootindex=1`. Keep separate disk and NVRAM files per case. Confirm the
+running kernel reports `aarch64`, then cold-boot the installed system
+with its saved NVRAM and every ISO device removed. Record the firmware
+and board model separately for any physical boot.

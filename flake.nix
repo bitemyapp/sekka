@@ -103,20 +103,45 @@
       calamares = import ./nix/calamares.nix {
         inherit pkgs;
         source = inputs.calamares;
+        inherit applicationCatalog;
         fonts = inputs.aizome.packages.${system}.fonts;
       };
       applicationCatalog = import ./nix/applications.nix { inherit inputs; };
-      installer = nixpkgs.lib.nixosSystem {
-        inherit system;
-        specialArgs = {
-          inherit inputs installedLock;
-          sekkaSource = self.outPath;
+      mkInstaller =
+        target:
+        nixpkgs.lib.nixosSystem {
+          system = target;
+          specialArgs = {
+            inherit inputs installedLock;
+            sekkaSource = self.outPath;
+          };
+          modules = [
+            {
+              nixpkgs.config =
+                if target == "aarch64-linux" then
+                  { allowUnfreePredicate = import ./nix/redistributable.nix { inherit (nixpkgs) lib; }; }
+                else
+                  { allowUnfree = true; };
+            }
+            determinate.nixosModules.default
+            "${nixpkgs}/nixos/modules/installer/cd-dvd/installation-cd-graphical-base.nix"
+            ./modules/installer.nix
+          ];
         };
-        modules = [
-          determinate.nixosModules.default
-          "${nixpkgs}/nixos/modules/installer/cd-dvd/installation-cd-graphical-base.nix"
-          ./modules/installer.nix
-        ];
+      installer = mkInstaller system;
+      armSystem = "aarch64-linux";
+      armInstaller = mkInstaller armSystem;
+      armPkgs = nixpkgs.legacyPackages.${armSystem};
+      mkArmIso = buildPkgs: import ./nix/aarch64-iso.nix {
+        inherit buildPkgs;
+        pkgs = armPkgs;
+        iso = armInstaller.config.system.build.isoImage;
+        contents = armInstaller.config.isoImage.contents;
+        ascent = armInstaller.config.specialisation.asus_ascent_qn10.configuration;
+      };
+      armCatalog = import ./nix/applications.nix {
+        inherit inputs;
+        system = armSystem;
       };
       # The installed systems the media carries (nix/reference-systems.nix),
       # evaluated once for all the checks that inspect them: each evaluating
@@ -193,6 +218,47 @@
         };
       };
       nixosConfigurations.installer = installer;
+      nixosConfigurations.installer-aarch64 = armInstaller;
+      packages.aarch64-linux = rec {
+        default = iso;
+        iso = mkArmIso armPkgs;
+        genkan = import ./nix/calamares.nix {
+          pkgs = armPkgs;
+          source = inputs.calamares;
+          applicationCatalog = armCatalog;
+          fonts = inputs.aizome.packages.${armSystem}.fonts;
+        };
+        inherit (inputs.aizome.packages.${armSystem}) aizome psx-openbios;
+        inherit (inputs.yukimi.packages.${armSystem}) yukimi;
+        inherit (inputs.catalog.packages.${armSystem}) uta kakehashi;
+        inherit (inputs.tatami.packages.${armSystem}) tatami displays wallpapers;
+        inherit (armPkgs.extend hyprlandOverlay) hyprland aquamarine;
+        inherit (armPkgs.extend cargoGeigerOverlay) cargo-geiger;
+        vm-fixture = import ./nix/fixture.nix { pkgs = armPkgs; };
+        installed-lock = armPkgs.writeText "sekka-installed-flake.lock" (builtins.toJSON installedLock);
+        installed-systems = import ./nix/installed-systems.nix {
+          inherit inputs;
+          pkgs = armPkgs;
+          applicationCatalog = armCatalog;
+          installer = armInstaller;
+        };
+        publish-nightly = import ./nix/publish-nightly.nix { pkgs = armPkgs; };
+        push-cache = import ./nix/push-cache.nix { pkgs = armPkgs; };
+      };
+      apps.aarch64-linux.push-cache = {
+        type = "app";
+        program = "${self.packages.${armSystem}.push-cache}/bin/sekka-push-cache";
+        inherit (self.packages.${armSystem}.push-cache) meta;
+      };
+      apps.aarch64-linux.publish-nightly = {
+        type = "app";
+        program = "${self.packages.${armSystem}.publish-nightly}/bin/sekka-publish-nightly";
+        inherit (self.packages.${armSystem}.publish-nightly) meta;
+      };
+      apps.aarch64-linux.update = {
+        type = "app";
+        program = "${inputs.yukimi.packages.${armSystem}.yukimi}/bin/sekka-update";
+      };
       # Aizome's own VM checks (desktop/aizome/nix), under the names its
       # flake gave them: `nix build .#aizome-checks.session`. Not among
       # `checks`, which pull requests and the nightly run: these run on main,
@@ -204,6 +270,11 @@
         # Not among `checks`: evaluating the media means evaluating every
         # prebuilt desktop system, which alone took most of a CI evaluation.
         iso-checks = {
+          aarch64-application-cache = import ./nix/iso-application-cache-test.nix {
+            inherit pkgs;
+            applicationCatalog = armCatalog;
+            installer = armInstaller;
+          };
           desktop-references = import ./nix/iso-desktop-references-test.nix {
             inherit pkgs fixture installer;
             references = referenceSystems;
@@ -237,6 +308,7 @@
       };
       packages.${system} = {
         default = self.packages.${system}.iso;
+        iso-aarch64 = mkArmIso pkgs;
         iso = import ./nix/verified-iso.nix {
           inherit pkgs;
           iso = installer.config.system.build.isoImage;
@@ -244,7 +316,7 @@
         inherit tools calamares;
         sekka-discord = import ./nix/sekka-discord.nix { inherit pkgs; };
         chatgpt = (import ./nix/ai-packages.nix inputs.ai-apps.packages.${system}).chatgpt;
-        aizome = inputs.aizome.packages.${system}.aizome;
+        inherit (inputs.aizome.packages.${system}) aizome psx-openbios;
         hotaru = inputs.aizome.packages.${system}.hotaru;
         # Aizome's session fonts in one folder, for $AIZOME_FONT_DIR
         # (desktop/aizome/docs/kit.md).
@@ -288,78 +360,14 @@
           ;
         inherit (inputs.yukimi.packages.${system}) yukimi;
         installed-lock = pkgs.writeText "sekka-installed-flake.lock" (builtins.toJSON installedLock);
-        # An installed system for every desktop the media offers, one with all
-        # of those desktops together, one with every catalog application
-        # anyone may redistribute, and one with NVIDIA's driver for each
-        # kernel Genkan offers. All allow only the unfree packages whose
-        # licences let anyone redistribute them.
-        # push-cache publishes their closures, so whatever Sekka's modules
-        # change (Hyprland, Hyprtoolkit and all that uses them), whatever a
-        # catalog application needs, and whatever unfree but redistributable
-        # package cache.nixos.org leaves out (NVIDIA's driver, Steam,
-        # Chanoma's snes9x and Genesis Plus GX) downloads rather than
-        # compiles.
-        installed-systems =
-          let
-            inherit (pkgs) lib;
-            reference =
-              desktops: arguments:
-              import ./nix/reference-systems.nix (
-                {
-                  inherit inputs applicationCatalog desktops;
-                  redistributable = true;
-                }
-                // arguments
-              );
-            desktops = reference installer.config.respin.referenceDesktops { };
-            # The catalog's `unfree` flag says what is unfree: a package with
-            # no licence (Superluminal) tells nothing. An unfree application
-            # comes only when each of its packages names licences that all
-            # let anyone redistribute it (Steam; not Chrome or VS Code).
-            redistributes = import ./nix/redistributable.nix { inherit lib; };
-            redistributable =
-              app:
-              !(app.unfree or false)
-              || builtins.all (package: (package.meta.license or [ ]) != [ ] && redistributes package) (
-                applicationCatalog.packageList app
-              );
-            applications = reference [ "plasma" ] {
-              applications = map (app: app.id) (builtins.filter redistributable applicationCatalog.catalog);
-            };
-            first = builtins.head installer.config.respin.referenceDesktops;
-            nvidia =
-              kernel:
-              (reference [ first ] {
-                inherit kernel;
-                nvidia = true;
-              }).systems.${first};
-          in
-          pkgs.linkFarm "sekka-installed-systems" (
-            map (desktop: {
-              name = desktop;
-              path = desktops.systems.${desktop}.config.system.build.toplevel;
-            }) desktops.desktops
-            ++ lib.optional (desktops.together != null) {
-              name = "together";
-              path = desktops.together.config.system.build.toplevel;
-            }
-            ++ [
-              {
-                name = "applications";
-                path = applications.systems.plasma.config.system.build.toplevel;
-              }
-            ]
-            ++
-              map
-                (kernel: {
-                  name = "nvidia-${kernel}";
-                  path = (nvidia kernel).config.system.build.toplevel;
-                })
-                [
-                  "latest"
-                  "lts"
-                ]
-          );
+        installed-systems = import ./nix/installed-systems.nix {
+          inherit
+            pkgs
+            inputs
+            applicationCatalog
+            installer
+            ;
+        };
         application-cache = applicationCatalog.cache;
         # sekka.computer and aizome.computer, ready to upload; the sites
         # workflow publishes them from main (DEVELOPERS.md).
@@ -378,6 +386,7 @@
         };
       };
       checks.${system} = {
+        aarch64-iso-layout = import ./nix/aarch64-iso-test.nix { inherit pkgs armPkgs; };
         cargo-geiger = self.packages.${system}.cargo-geiger;
         aizome-media-defaults = import ./nix/aizome-media-defaults-test.nix {
           inherit pkgs inputs installer;

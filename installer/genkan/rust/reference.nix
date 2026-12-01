@@ -35,8 +35,8 @@
   boot.loader.efi.canTouchEfiVariables = true;
   boot.kernelPackages = lib.mkIf (kernel == "latest") pkgs.linuxPackages_latest;
   # Typical detected hardware: both microcode bundles and common storage drivers.
-  hardware.cpu.intel.updateMicrocode = true;
-  hardware.cpu.amd.updateMicrocode = true;
+  hardware.cpu.intel.updateMicrocode = pkgs.stdenv.hostPlatform.isx86_64;
+  hardware.cpu.amd.updateMicrocode = pkgs.stdenv.hostPlatform.isx86_64;
   boot.initrd.availableKernelModules = [
     "nvme"
     "xhci_pci"
@@ -72,7 +72,7 @@
   services.pipewire = {
     enable = true;
     alsa.enable = true;
-    alsa.support32Bit = true;
+    alsa.support32Bit = pkgs.stdenv.hostPlatform.isx86_64;
     pulse.enable = true;
   };
   users.mutableUsers = true;

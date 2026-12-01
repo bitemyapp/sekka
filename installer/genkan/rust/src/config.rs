@@ -76,7 +76,12 @@ impl Template {
             ensure!(locked(node), "Unlocked input: sekka/{name}");
         }
         Ok(Self {
-            flake: template.replace("@HOSTNAME@", &nix_string(hostname.as_str())),
+            flake: template
+                .replace("@HOSTNAME@", &nix_string(hostname.as_str()))
+                .replace(
+                    "@SYSTEM@",
+                    &nix_string(&format!("{}-linux", std::env::consts::ARCH)),
+                ),
             lock,
         })
     }
@@ -86,6 +91,18 @@ impl Template {
         fs::write(dir.join("flake.nix"), &self.flake)?;
         fs::write(dir.join("flake.lock"), &self.lock)?;
         Ok(())
+    }
+}
+
+// A DT compatible property is a NUL-separated list of exact identifiers.
+fn board_configuration(compatible_path: &Path) -> Result<&'static str> {
+    match fs::read(compatible_path) {
+        Ok(data) if data.split(|b| *b == 0).any(|id| id == b"asus,ascent-qn10") => {
+            Ok("  calamares.asusAscentQn10.enable = true;\n")
+        }
+        Ok(_) => Ok(""),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(""), // ACPI boot
+        Err(e) => Err(e).context("Reading the live system's device tree"),
     }
 }
 
@@ -104,6 +121,11 @@ pub fn configuration(request: &InstallPlan, ids: &Identities) -> Result<String> 
     let kernel = match settings.kernel {
         Kernel::Latest => "  boot.kernelPackages = pkgs.linuxPackages_latest;\n",
         Kernel::Lts => "",
+    };
+    let board = if cfg!(target_arch = "aarch64") {
+        board_configuration(Path::new("/proc/device-tree/compatible"))?
+    } else {
+        ""
     };
     let storage = storage_configuration(request, ids)?;
     let graphics = match (&request.graphics().nvidia, request.allow_unfree()) {
@@ -189,7 +211,7 @@ pub fn configuration(request: &InstallPlan, ids: &Identities) -> Result<String> 
   # Sekka's boot splash; Esc shows the boot messages (rust/system/boot-splash).
   calamares.bootSplash.enable = true;
   {boot}
-{kernel}{storage}{graphics}  networking.hostName = {hostname};
+{board}{kernel}{storage}{graphics}  networking.hostName = {hostname};
   networking.networkmanager.enable = true;
   # Include redistributable device firmware even when additional unfree
   # packages are declined. This is not a strictly free-software-only system.
@@ -200,7 +222,7 @@ pub fn configuration(request: &InstallPlan, ids: &Identities) -> Result<String> 
 {super_key}  console.useXkbConfig = true;
   services.printing.enable = true;
   security.rtkit.enable = true;
-  services.pipewire = {{ enable = true; alsa.enable = true; alsa.support32Bit = true; pulse.enable = true; }};
+  services.pipewire = {{ enable = true; alsa.enable = true; alsa.support32Bit = pkgs.stdenv.hostPlatform.isx86_64; pulse.enable = true; }};
   users.mutableUsers = true;
   users.users.root.initialHashedPassword = "!";
   users.users.{username} = {{
@@ -343,6 +365,25 @@ pub fn write_secret(path: &Path, hash: &str) -> Result<()> {
 mod tests {
     use super::*;
     #[test]
+    fn board_configuration_requires_the_exact_qn10_compatible() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("compatible");
+        assert_eq!(board_configuration(&path).unwrap(), "");
+        for compatible in [
+            b"qcom,glymur\0".as_slice(),
+            b"asus,ascent-qn10x\0qcom,glymur\0",
+        ] {
+            fs::write(&path, compatible).unwrap();
+            assert_eq!(board_configuration(&path).unwrap(), "");
+        }
+        fs::write(&path, b"asus,ascent-qn10\0qcom,glymur\0").unwrap();
+        assert_eq!(
+            board_configuration(&path).unwrap(),
+            "  calamares.asusAscentQn10.enable = true;\n"
+        );
+    }
+
+    #[test]
     fn escape_interpolation_and_quotes() {
         assert_eq!(nix_string("${abort \"x\"}"), "\"\\${abort \\\"x\\\"}\"");
         assert_eq!(nix_string("x\\y"), "\"x\\\\y\"");
@@ -367,13 +408,15 @@ mod tests {
             "n":{"locked":{"narHash":"sha256-n"}},"d":{"locked":{"narHash":"sha256-d"}},
             "f":{"locked":{"narHash":"sha256-f"}},"a":{"locked":{"narHash":"sha256-a"}},
             "i":{"locked":{"narHash":"sha256-i"}},"o":{"locked":{"narHash":"sha256-o"}}}}"#;
-        assert!(
-            Template::parse(
-                "@HOSTNAME@".into(),
-                following.as_bytes().to_vec(),
-                &hostname
-            )
-            .is_ok()
+        let rendered = Template::parse(
+            "@HOSTNAME@ @SYSTEM@".into(),
+            following.as_bytes().to_vec(),
+            &hostname,
+        )
+        .unwrap();
+        assert_eq!(
+            rendered.flake,
+            format!(r#""test" "{}-linux""#, std::env::consts::ARCH)
         );
         let own = following.replace(r#""nixpkgs":["sekka","nixpkgs"]"#, r#""nixpkgs":"n""#);
         assert!(Template::parse("@HOSTNAME@".into(), own.into_bytes(), &hostname).is_err());
@@ -462,7 +505,7 @@ mod tests {
             "console.useXkbConfig=true;",
             "services.printing.enable=true;",
             "security.rtkit.enable=true;",
-            "enable=true;alsa.enable=true;alsa.support32Bit=true;pulse.enable=true;",
+            "enable=true;alsa.enable=true;alsa.support32Bit=pkgs.stdenv.hostPlatform.isx86_64;pulse.enable=true;",
             "users.mutableUsers=true;",
             "users.users.root.initialHashedPassword=\"!\";",
             "extraGroups=[\"networkmanager\"\"wheel\"];",

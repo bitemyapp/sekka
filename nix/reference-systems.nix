@@ -6,6 +6,7 @@
 # still choosing.
 {
   inputs,
+  system ? "x86_64-linux",
   applicationCatalog,
   desktops,
   # The catalog's applications each system has.
@@ -21,7 +22,6 @@
   nvidia ? false,
 }:
 let
-  system = "x86_64-linux";
   inherit (inputs.nixpkgs) lib;
   pkgs = inputs.nixpkgs.legacyPackages.${system};
   redistributes = import ./redistributable.nix { inherit lib; };

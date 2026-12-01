@@ -882,7 +882,7 @@ impl Genkan {
         cx.spawn(|| {
             Msg::Scanned(
                 disk::discover()
-                    .map(|d| (d, Firmware::current()))
+                    .and_then(|disks| Ok((disks, Firmware::current()?)))
                     .map_err(|e| format!("{e:#}")),
             )
         });

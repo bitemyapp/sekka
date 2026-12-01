@@ -595,6 +595,114 @@ nix build .#iso --no-update-lock-file --out-link result-iso
 
 The ISO is under `result-iso/iso/`. `nix build .#installed-lock` exposes the lock shipped to the installed machine. `nix fmt` formats Nix files supplied to it.
 
+### ARM64 UEFI install media
+
+Build the generic ARM64 installer from a clean topic commit with the root lock.
+Use an aarch64-linux Nix builder or an x86_64 workstation configured to run
+aarch64-linux derivations through QEMU user emulation. Selecting a flake
+attribute alone does not give an x86_64 daemon that capability.
+
+```sh
+nix build --no-update-lock-file .#packages.aarch64-linux.iso --out-link result-iso-arm64
+ls -lh result-iso-arm64/iso/
+(cd result-iso-arm64/iso && sha256sum -c SHA256SUMS)
+cat result-iso-arm64/nix-support/aarch64-boot-layout.json
+```
+
+On an x86_64 Linux host with unprivileged user namespaces and namespaced
+binfmt_misc, the repository also provides the isolated build used for this
+port. From the repository root run the following, choosing a directory outside
+the checkout with room for a separate Nix store.
+
+```sh
+scripts/build-aarch64-iso.sh "$HOME/sekka-arm-build" --max-jobs 6 --cores 12
+(cd "$HOME/sekka-arm-build/iso" && sha256sum -c "$HOME/sekka-arm-build/SHA256SUMS")
+```
+
+The helper obtains static QEMU from the locked Nixpkgs, registers it inside
+a private namespace and builds the ARM system in a sandbox. It selects
+`packages.x86_64-linux.iso-aarch64` to assemble the ARM payload with native
+workstation tools. Full store readback caught intermittent file corruption
+when compressing under QEMU user emulation. Both build targets verify every
+serialized store path before producing the image. Reusing the build directory
+reuses realized dependencies. Chanoma's free PlayStation firmware contains the
+same MIPS binary and license on both hosts. The helper builds its hash-pinned
+output natively on x86 and copies it into the ARM store, avoiding an emulated
+MIPS cross-compiler bootstrap. The directory's `iso/` link contains the ISO
+and its `SHA256SUMS`. Keep the isolated store and its GC root through qualification. The
+workstation publisher resolves files in its normal Nix store. When staging
+for publication, copy the tested output from the private store with
+`nix copy --from "local?root=$HOME/sekka-arm-build/store" "$(readlink "$HOME/sekka-arm-build/iso-root")"`
+and recheck its SHA-256. A trusted local copy may require a trusted Nix user
+or the workstation's signing key.
+
+The public image uses Sekka's live Aizome session, Genkan, desktop reference
+closures and application catalog. Genkan renders the installed flake for the
+architecture of its own binary. Yukimi and the target's external package sets
+use the same architecture. This follows the pinned ARM package sets, native
+ALSA and systemd-boot setup used by the [Sekka Mac installer](https://github.com/bitemyapp/sekka/tree/18a83be4891dc3b4c2e3dcc8dfd526f7c02e448e/nix/apple-silicon/product).
+Mac provisioning, m1n1, Asahi's kernel and the M3 graphics stack are specific
+to that installer.
+
+`nix/aarch64-iso.nix` packages the verified compressed store with a GPT
+data partition and an EFI System Partition. The ESP contains
+`EFI/BOOT/BOOTAA64.EFI` and supplies the optical El Torito boot entry.
+The builder inspects the serialized ISO, both GPT headers, ISO labels and
+the EFI executable. Run the [qualification procedure](.agents/skills/sekka-iso-qualification/SKILL.md)
+on the image itself, including the [ARM64 QEMU setup](.agents/skills/sekka-iso-qualification/references/direct-qemu.md),
+a graphical install, media-free boots, desktop login and updates. Use
+QEMU's timings only for that virtual machine.
+
+**Snapdragon X2 Elite.** Firmware must allow the unsigned ARM64 EFI loader,
+and Linux must have a working hardware description and drivers for the board.
+For the ASUS Ascent QN10, the media carry a second,
+explicitly selected boot path. Linux 7.3.5 ships Glymur trees for the CRD
+and Zenbook A16, and includes the QN10's Gen5 PCIe PHY driver. Sekka builds
+the missing QN10 tree from Qualcomm's upstream board, carrier and SoC sources
+with the locked kernel's PMIC and device-tree bindings. The QN10 entry loads
+this tree before starting the kernel. Genkan carries the matching board
+configuration into the installed system when it detects the QN10 compatible
+string. Other computers use firmware-provided hardware descriptions.
+[Upstream QN10 sources](https://github.com/torvalds/linux/commit/dde0308a2f8867806a444df1fdd7e685b1c56d5b) ·
+[Upstream installer test](https://lore.kernel.org/lkml/20261115-qn10-v2-0-19b11603e776@oss.qualcomm.com/T/)
+
+The QN10 device tree requests model-specific audio and compute DSP firmware
+under `qcom/glymur/ASUSTeK/QN10/`. The locked linux-firmware package does
+not supply those files. Record the board's firmware revision, USB boot,
+internal storage, networking, graphics and disk-only reboot before adding a
+hardware support claim. [Qualcomm's X2 Linux preview](https://www.qualcomm.com/developer/blog/2026/09/announcing-linux-on-snapdragon-x2-series-early-developer-preview)
+
+**Release preparation.** The installer pins its build commit. Subsequent updates
+follow `nightly`, so a preview built from this PR needs a nightly containing
+the ARM changes before the installed update path can be qualified. On native
+ARM, `nix run .#push-cache` builds and signs the ARM package set. An x86 cache
+client with an ARM-capable Nix builder can plan both targets without credentials:
+
+```sh
+SEKKA_CACHE_AARCH64=true nix run .#push-cache -- --dry-run
+```
+
+For ongoing official ARM updates, configure that builder and set
+`SEKKA_CACHE_AARCH64=true` in the GitHub `nightly` environment. The main-cache
+and nightly jobs then cache both architectures. Before moving `nightly`, the
+workflow checks coverage of the ARM installed systems, Uta, its corresponding
+source and cargo-geiger. An unset switch keeps the existing PC schedule.
+The same read-only coverage check is available through
+`SEKKA_CACHE_AARCH64=true nix run .#push-cache -- --check-coverage`.
+Verify ARM Uta and its source before qualifying its installer choice.
+
+For a tagged preview, `scripts/prepare-release.py` reads the target from the
+image filename. It emits ARM-specific checksum and manifest filenames so the
+assets can accompany a PC release at the same revision. Both share `flake.lock`.
+
+The workstation publisher's `validate --system aarch64-linux ISO_DIRECTORY QUALIFICATION_DIRECTORY`
+binds evidence to the exact ARM image output from either build host. After review, the corresponding
+`publish --system aarch64-linux` command uses `nightly/aarch64/builds.json`,
+with its own immutable assets and seven-build retention. The download page and
+Kakehashi's **ARM64 UEFI** choice use that index and download prefix. For a
+local build, put the ISO and its `SHA256SUMS` together and use **Choose a
+file…**. The routine CI ISO build and release dispatch still target the PC.
+
 ### Aizome media defaults
 
 Aizome's audio/video MIME defaults come from Utsushi's desktop entry, so

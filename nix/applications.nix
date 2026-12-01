@@ -1,12 +1,14 @@
 # Resolve the catalog against maintained, locked application sources.
-{ inputs }:
+{
+  inputs,
+  system ? "x86_64-linux",
+}:
 let
   inherit (inputs.nixpkgs) lib;
-  system = "x86_64-linux";
   # Genkan's source as a path: reading through it needs no store copy (see
   # nix/calamares.nix).
   genkan = inputs.calamares.outPath;
-  catalog = builtins.fromJSON (builtins.readFile (genkan + "/rust/src/applications.json"));
+  entries = builtins.fromJSON (builtins.readFile (genkan + "/rust/src/applications.json"));
   specialArgs = {
     applicationPkgs = import inputs.applications {
       inherit system;
@@ -21,16 +23,49 @@ let
     ai = import ./ai-packages.nix specialArgs.aiPackages;
     sekka = inputs.catalog.packages.${system};
   };
-  evaluate =
-    ids:
+  # Genkan and the ISO preload only applications available on this system.
+  # Resolve them with the same metadata and platform lists as installed Yukimi.
+  catalog = builtins.filter (app: app.unavailable == null) (
+    import ../apps/yukimi/nix/catalog.nix {
+      inherit lib;
+      inherit (specialArgs.applicationPkgs) config;
+      inherit (specialArgs.applicationPkgs.stdenv) hostPlatform;
+      listed = app: (app.source or "nixpkgs") != "nixpkgs";
+      packagesFor = app: map (name: specialArgs.applicationPkgs.${name} or null) app.packages;
+    } entries
+  );
+  redistributes = import ./redistributable.nix { inherit lib; };
+  # Unfree catalog entries must positively name redistributable licences.
+  # Superluminal, for example, declares no licence in its package metadata.
+  redistributable =
+    app:
+    !(app.unfree or false)
+    || lib.all (package: (package.meta.license or [ ]) != [ ] && redistributes package) (
+      packageList app
+    );
+  armMedia = system == "aarch64-linux";
+  evaluateWith =
+    restrictUnfree: ids:
+    let
+      policy =
+        if restrictUnfree then { allowUnfreePredicate = redistributes; } else { allowUnfree = true; };
+    in
     inputs.nixpkgs.lib.nixosSystem {
-      inherit system specialArgs;
+      inherit system;
+      specialArgs =
+        specialArgs
+        // lib.optionalAttrs restrictUnfree {
+          applicationPkgs = import inputs.applications {
+            inherit system;
+            config = policy;
+          };
+        };
       modules = [
         inputs.calamares.nixosModules.applications
         {
           calamares.applications = ids;
           calamares.installUser = "catalog-test";
-          nixpkgs.config.allowUnfree = true;
+          nixpkgs.config = policy;
           users.users.catalog-test.isNormalUser = true;
           fileSystems."/" = {
             device = "/dev/disk/by-label/test";
@@ -41,14 +76,17 @@ let
         }
       ];
     };
+  evaluate = evaluateWith false;
   all = evaluate (map (app: app.id) catalog);
   # No application chosen; uta-installation checks the same system.
   empty = evaluate [ ];
   # Catalog visibility and offline media contents are separate policies.
   # Download-only apps remain selectable and eligible for the binary cache.
-  preloaded = builtins.filter (app: app.preload or true) catalog;
+  preloaded = builtins.filter (
+    app: (app.preload or true) && (!armMedia || redistributable app)
+  ) catalog;
   # Every preloaded app installed: the ISO's offline application cache.
-  preloadedSystem = evaluate (map (app: app.id) preloaded);
+  preloadedSystem = evaluateWith armMedia (map (app: app.id) preloaded);
   withKeyring = import (genkan + "/rust/src/keyring.nix") {
     inherit lib;
     pkgs = specialArgs.applicationPkgs;
@@ -57,7 +95,7 @@ let
   # (`fromPrograms` there). It follows the system it is built for: the
   # media carry the preloaded system's (`cache` below), so that one is
   # listed.
-  fromPrograms = lib.optionalAttrs (builtins.any (app: app.id == "steam") preloaded) {
+  fromPrograms = lib.optionalAttrs (builtins.any (app: app.id == "steam") catalog) {
     steam = preloadedSystem.config.programs.steam.package;
   };
   packageList =
@@ -95,6 +133,7 @@ in
     specialArgs
     evaluate
     packageList
+    redistributable
     preloaded
     preloadedSystem
     empty
