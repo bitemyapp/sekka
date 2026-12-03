@@ -12,13 +12,16 @@ if [[ -n ${_hotaru_zsh_loaded-} ]]; then
     return
 fi
 typeset -g _hotaru_zsh_loaded=1
+typeset -g _hotaru_last_pwd=''
 
 _hotaru_prompt() {
     local result=$?
     emulate -L zsh -o no_aliases -o no_multibyte
-    local LC_ALL=C cwd=$PWD host=$HOST encoded= char hex
-    local -i index
-    if [[ $cwd == /* && $cwd != ${_hotaru_last_pwd-} && ${#cwd} -le 4096 && $host != *[^a-zA-Z0-9.-]* && -n $host ]]; then
+    local LC_ALL=C cwd=$PWD host=$HOST
+    [[ $cwd == /* && ${#cwd} -le 4096 && $host != *[^a-zA-Z0-9.-]* && -n $host ]] || return $result
+    if [[ $cwd != "$_hotaru_last_pwd" ]]; then
+        local encoded= char hex
+        local -i index
         for ((index=1; index<=${#cwd}; index++)); do
             char=$cwd[index]
             case $char in
@@ -26,9 +29,11 @@ _hotaru_prompt() {
                 *) builtin printf -v hex '%%%02X' "'$char"; encoded+=$hex ;;
             esac
         done
-        builtin printf '\033]7;file://%s%s\007' "$host" "$encoded" > /dev/tty
+        typeset -g _hotaru_encoded_pwd=$encoded
         typeset -g _hotaru_last_pwd=$cwd
     fi
+    # A nested shell may have reported a different cwd since our last prompt.
+    builtin printf '\033]7;file://%s%s\007' "$host" "$_hotaru_encoded_pwd" > /dev/tty
     return $result
 }
 typeset -ga precmd_functions

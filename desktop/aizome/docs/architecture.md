@@ -108,7 +108,7 @@ apps, as ⌘ does on a Mac. The system takes only:
 | ⌃⇧❖[, ⌃⇧❖] | Move the tab left, right in its group |
 | ⌃❖F | Full screen |
 | ⌃❖D | Hide or show the Deskbar (the menu bar's Hide Deskbar / `N apps` controls) |
-| ❖Return | Terminal (Hotaru, or the one chosen in Settei) in the Desk's folder |
+| ❖Return | Open the terminal chosen in Settei in the Desk's folder. A running Hotaru opens a tab in its active pane's directory. |
 | ⌃❖Q | Lock |
 | ⌃⌥Del | Recovery: force quit stuck apps, reset input, restart the shell (`docs/recovery.md`) |
 | ⌃❖R | Reload what changed: the compositor's logic, the shell, the settings (`docs/reload.md`) |

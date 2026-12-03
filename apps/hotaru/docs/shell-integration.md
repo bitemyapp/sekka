@@ -96,7 +96,14 @@ the new worker waits up to one second for the reply, falling back to the last
 known or original launch directory if the lookup fails or the shell has exited.
 The PTY owner checks exit before looking up the PID so a reaped child's PID
 cannot select an unrelated process. No directory lookup or wait runs on the UI
-thread. A new external launch keeps its explicitly supplied directory.
+thread. A bare Hotaru launch forwarded to the running window follows the same
+rule. It carries the caller's directory as a fallback. An explicit
+`--working-directory` selects the requested directory, and an explicit command
+without that option starts in the caller's directory.
+
+The Bash, Zsh and Fish hooks report their directory at each prompt, reusing
+the encoded path while it stays the same. After a nested shell exits, the
+next tab therefore opens in the outer shell's directory.
 
 Shell reports remain preferred for nested shells; the process fallback follows
 the local shell Hotaru started, not a remote SSH directory or a nested shell

@@ -58,12 +58,16 @@ fn main() {
             }
         }
     }
+    // A bare launch (including Super+Return) opens a shell in the active
+    // pane's directory if Hotaru is running. Keep the caller's directory
+    // for the first window and as a fallback when the pane has no directory.
+    let inherit_cwd = command.integrate_shell && command.cwd.is_none();
     if let Some(path) = command.cwd.as_mut() {
         *path = std::path::absolute(&*path).unwrap_or_else(|_| path.clone());
     } else {
         command.cwd = std::env::current_dir().ok();
     }
-    let instance = match aizome_hotaru::instance::claim(&command) {
+    let instance = match aizome_hotaru::instance::claim(&command, inherit_cwd) {
         Ok(aizome_hotaru::instance::Claim::Forwarded) => return,
         Ok(aizome_hotaru::instance::Claim::First(instance)) => Some(instance),
         Err(e) => {
