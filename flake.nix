@@ -77,6 +77,7 @@
       pipewirePkgs = pkgs.extend pipewireOverlay;
       cargoGeigerOverlay = import ./nix/overlays/cargo-geiger.nix;
       cargoGeigerPkgs = pkgs.extend cargoGeigerOverlay;
+      discordOverlay = import ./nix/overlays/discord.nix;
       tools = import ./nix/tools.nix { inherit pkgs; };
       pushCache = import ./nix/push-cache.nix { inherit pkgs; };
       publishNightly = import ./nix/publish-nightly.nix { inherit pkgs; };
@@ -153,6 +154,7 @@
         avahiOverlay
         pipewireOverlay
         cargoGeigerOverlay
+        discordOverlay
       ];
       nixosModules = {
         default = inputs.calamares.nixosModules.default;
@@ -494,6 +496,10 @@
         encrypted-storage = import ./installer/genkan/nix/encryption-test.nix { inherit pkgs; };
         encrypted-boot-splash = import ./installer/genkan/nix/encrypted-splash-test.nix { inherit pkgs; };
         applications = applicationCatalog.check;
+        discord-startup = import ./nix/discord-startup-test.nix {
+          inherit pkgs inputs applicationCatalog;
+          installed = installedDefault;
+        };
         uta-installation = import ./nix/uta-installation-test.nix {
           inherit pkgs applicationCatalog installer;
           uta = self.packages.${system}.uta;

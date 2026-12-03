@@ -10,6 +10,7 @@
   environment.systemPackages = [ pkgs.file ];
   imports = [
     ../../../../modules/cargo-geiger-fix.nix
+    ../../../../modules/discord-fix.nix
     ./binary-cache.nix
     ./boot-splash
     ./desktops.nix

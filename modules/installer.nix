@@ -39,6 +39,7 @@ in
 {
   imports = [
     ./cargo-geiger-fix.nix
+    ./discord-fix.nix
     ./portal-fixes.nix
     ./avahi-fixes.nix
     ./pipewire-fixes.nix
