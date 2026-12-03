@@ -135,10 +135,12 @@ impl Wm {
                 }
                 c.windows = true;
             }
-            Event::DeskChanged { index, .. } => {
+            Event::DeskChanged { index, id, .. } => {
                 self.current_desk = *index;
+                // By id: with per-display Desks, each display's row has
+                // its own 1, 2, 3.
                 for d in &mut self.desks {
-                    d.current = d.index == *index;
+                    d.current = d.id == *id;
                 }
                 c.desks = true;
                 c.windows = true;
@@ -202,7 +204,7 @@ impl Wm {
     pub fn app_window_to_activate(&self, app_id: &str, index: Option<&AppIndex>) -> Option<&WindowInfo> {
         self.app_windows_by_recency(app_id, index)
             .into_iter()
-            .min_by_key(|w| !(w.sticky || w.desk.is_none() || w.desk == Some(self.current_desk)))
+            .min_by_key(|w| !(w.sticky || w.desk.is_none() || self.on_current_desk(w)))
     }
 
     /// Whether an app has a window open.
@@ -210,8 +212,39 @@ impl Wm {
         self.windows.values().any(|w| w.app_id == app_id)
     }
 
+    /// The Desk at a 1-based place: with per-display Desks, in the row of
+    /// the display with the focus.
     pub fn desk(&self, index: u32) -> Option<&DeskInfo> {
-        self.desks.iter().find(|d| d.index == index)
+        let row = self.current_row();
+        self.desks.iter().find(|d| d.index == index && d.row.as_deref() == row)
+    }
+
+    /// The display whose row holds the current Desk (none with shared
+    /// Desks).
+    fn current_row(&self) -> Option<&str> {
+        self.desks.iter().find(|d| d.current).and_then(|d| d.row.as_deref())
+    }
+
+    /// The Desks a display's strip shows: its row with per-display Desks,
+    /// every Desk otherwise.
+    pub fn desks_on(&self, output: &str) -> Vec<DeskInfo> {
+        self.desks.iter().filter(|d| d.row.as_deref().is_none_or(|r| r == output)).cloned().collect()
+    }
+
+    /// The Desks numbered as ⌃❖N counts now: the row of the display with
+    /// the focus with per-display Desks, every Desk otherwise.
+    pub fn row_desks(&self) -> Vec<DeskInfo> {
+        let row = self.current_row();
+        self.desks.iter().filter(|d| d.row.as_deref() == row).cloned().collect()
+    }
+
+    /// Whether a window is on the current Desk (by id where the compositor
+    /// says it: numbers repeat across per-display rows).
+    pub fn on_current_desk(&self, w: &WindowInfo) -> bool {
+        match (w.desk_id, self.desks.iter().find(|d| d.current)) {
+            (Some(id), Some(d)) => id == d.id,
+            _ => w.desk == Some(self.current_desk),
+        }
     }
 
     pub fn current_desk_info(&self) -> Option<&DeskInfo> {
@@ -263,7 +296,7 @@ impl Wm {
     fn note(&self, w: &WindowInfo) -> WindowNote {
         if w.minimised || w.hidden {
             WindowNote::Hidden
-        } else if let Some(d) = w.desk.filter(|d| *d != self.current_desk && !w.sticky) {
+        } else if let Some(d) = w.desk.filter(|_| !self.on_current_desk(w) && !w.sticky) {
             WindowNote::Desk(d)
         } else if !w.group_members.is_empty() {
             WindowNote::Stack
@@ -473,5 +506,28 @@ mod tests {
         more.push(DeskInfo { index: 4, id: 4, name: "Write".into(), ..Default::default() });
         wm.apply(&Event::DesksChanged { desks: more });
         assert_eq!(wm.desks.len(), 4);
+    }
+
+    #[test]
+    fn per_display_rows_number_their_desks_apart() {
+        let mut wm = Wm::default();
+        let desk = |index: u32, id: u64, row: &str| DeskInfo {
+            index,
+            id,
+            name: index.to_string(),
+            windows: 0,
+            current: false,
+            folder: None,
+            output: None,
+            row: Some(row.into()),
+            away_from: None,
+        };
+        wm.apply(&Event::DesksChanged { desks: vec![desk(1, 1, "eDP-1"), desk(2, 2, "eDP-1"), desk(1, 7, "DP-1")] });
+        // The monitor's Desk 1 is current: matched by id, not its number.
+        wm.apply(&Event::DeskChanged { index: 1, id: 7, name: "1".into() });
+        assert_eq!(wm.desks.iter().filter(|d| d.current).map(|d| d.id).collect::<Vec<_>>(), [7]);
+        assert_eq!(wm.desk(1).map(|d| d.id), Some(7));
+        assert_eq!(wm.row_desks().len(), 1);
+        assert_eq!(wm.desks_on("eDP-1").iter().map(|d| d.id).collect::<Vec<_>>(), [1, 2]);
     }
 }

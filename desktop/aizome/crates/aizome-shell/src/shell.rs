@@ -277,6 +277,9 @@ pub struct Shell {
     pub meters: Reading,
     pub now: Local,
     pub renaming: Option<(u32, String)>,
+    /// The display whose strip is renaming (its row, with per-display
+    /// Desks).
+    pub renaming_on: Option<String>,
     /// The bar holding the keyboard for that rename, when it had to ask
     /// the compositor for it (`rename_desk`).
     pub rename_keys: Option<RenameKeys>,
@@ -487,6 +490,7 @@ impl Shell {
             meters: Reading::default(),
             now: Local::now(),
             renaming: None,
+            renaming_on: None,
             rename_keys: None,
             shelf: crate::shelf::Shelf::default(),
             folded: HashMap::new(),
@@ -753,13 +757,13 @@ impl Shell {
     /// ones), or Aizome's when no window has focus.
     pub fn focused_menus(&self) -> (String, Vec<ShellMenu>) {
         let Some(w) = self.wm.focused_window() else {
-            return ("Aizome".into(), build::desktop(&self.wm.desks));
+            return ("Aizome".into(), build::desktop(&self.wm.row_desks()));
         };
         let conn = self.registry.for_window(w.pid, &w.app_id);
         let name = crate::apps::catalog::display_name(self.apps.as_deref(), conn.map(|c| c.name.as_str()), &w.app_id);
         match conn {
             Some(c) if !c.menus.is_empty() => (name, build::app_menus(&c.menus, c.pid)),
-            _ => (name.clone(), build::fallback(&name, Some(w), &self.wm.desks)),
+            _ => (name.clone(), build::fallback(&name, Some(w), &self.wm.row_desks())),
         }
     }
 
@@ -776,8 +780,11 @@ impl Shell {
                 .filter(|m| Some(m.bar) == screen.bar)
                 .map(|m| m.slot)
                 .or_else(|| self.panel.as_ref().filter(|p| Some(p.bar) == screen.bar).map(|p| Slot::Tray(p.widget))),
-            desks: self.wm.desks.clone(),
-            renaming: self.renaming.clone(),
+            desks: self.wm.desks_on(&screen.name()),
+            // With per-display Desks, the strip of the display renaming.
+            renaming: self.renaming.clone().filter(|_| {
+                self.renaming_on.as_ref().is_none_or(|o| self.wm.desks.iter().all(|d| d.row.is_none()) || *o == screen.name())
+            }),
             tray: Tray { cup: self.cup(), ..self.tray.clone() },
             meters: self.meters.clone(),
             clock: self.now.bar_label(self.bar_cfg.clock, self.bar_cfg.clock_seconds, self.bar_cfg.clock_date),
@@ -800,6 +807,11 @@ impl Shell {
             BarMsg::DeskbarHover(inside) => self.deskbar_hover(true, inside, cx),
             // A Desk double-clicked: the click gave this bar the keyboard.
             BarMsg::Run(Action::RenameDesk { index }) => self.rename_desk(index, Some(win), false, cx),
+            // A bar's `+`: a Desk for its display's row (per-display Desks).
+            BarMsg::Run(Action::NewDesk) => {
+                let output = self.screen_of(win).map(|s| s.name());
+                self.new_desk(output);
+            }
             BarMsg::Run(a) => self.run(a, cx),
             BarMsg::Press(slot, rect) => {
                 // Pressing the open menu's title closes it (the press closed
@@ -817,11 +829,13 @@ impl Shell {
                 }
             }
             BarMsg::RenameDone => {
+                let on = self.renaming_on.take();
                 if let Some((index, name)) = self.renaming.take()
                     && !name.trim().is_empty()
                 {
+                    let id = on.and_then(|o| self.wm.desks_on(&o).into_iter().find(|d| d.index == index)).map(|d| d.id);
                     self.ipc.send(Request::RenameDesk {
-                        desk: aizome_ipc::DeskSel::Index(index),
+                        desk: id.map_or(aizome_ipc::DeskSel::Index(index), |id| aizome_ipc::DeskSel::Id { id }),
                         name: name.trim().to_owned(),
                     });
                 }
@@ -832,8 +846,13 @@ impl Shell {
                 self.banner_done(id, cx);
             }
             BarMsg::DeskMenu(index, at) => {
-                let Some(desk) = self.wm.desk(index).cloned() else { return };
-                let menu = build::desk_context(&desk, self.wm.desks.len() > 1);
+                let output = self.screen_of(win).map(|s| s.name()).unwrap_or_default();
+                let row = self.wm.desks_on(&output);
+                let Some(desk) = row.iter().find(|d| d.index == index).cloned() else { return };
+                // A display keeps one Desk of its own; one it keeps for a
+                // display that went can go.
+                let can_remove = desk.away_from.is_some() || row.iter().filter(|d| d.away_from.is_none()).count() > 1;
+                let menu = build::desk_context(&desk, can_remove);
                 // Rename comes back to the bar the menu is over: the Desk
                 // is renamed there, and it must ask for the keyboard.
                 let kit = build::to_kit(&menu, &|a| match a {
@@ -844,6 +863,17 @@ impl Shell {
             }
             BarMsg::DeskRename(index) => self.rename_desk(index, Some(win), true, cx),
         }
+    }
+
+    /// Adds a Desk named for its place among `output`'s own Desks (the
+    /// display with the focus by default).
+    fn new_desk(&mut self, output: Option<String>) {
+        let row = match &output {
+            Some(o) => self.wm.desks_on(o),
+            None => self.wm.row_desks(),
+        };
+        let name = (row.iter().filter(|d| d.away_from.is_none()).count() + 1).to_string();
+        self.ipc.send(Request::AddDesk { name, folder: None, index: None, output });
     }
 
     /// Starts renaming Desk `index` in place, in `bar`'s strip (the bar of
@@ -858,8 +888,9 @@ impl Shell {
     pub(crate) fn rename_desk(&mut self, index: u32, bar: Option<WindowKey>, take_keys: bool, cx: &mut Cx<Msg>) {
         let screen = bar.and_then(|b| self.screen_of(b)).or_else(|| self.focused_screen());
         let Some((bar, output)) = screen.and_then(|s| Some((s.bar?, s.name()))) else { return };
-        let name = self.wm.desk(index).map(|d| d.name.clone()).unwrap_or_default();
+        let name = self.wm.desks_on(&output).into_iter().find(|d| d.index == index).map(|d| d.name).unwrap_or_default();
         self.renaming = Some((index, name));
+        self.renaming_on = Some(output.clone());
         if self.rename_keys.is_some_and(|k| k.bar != bar) {
             // Another display's bar was renaming one: this one takes over.
             self.release_rename_keys(cx);
@@ -893,7 +924,10 @@ impl Shell {
         let locked = self.wm.locked || !self.lock.surfaces.is_empty();
         let taken = self.palette.is_some() || self.confirm.is_some() || self.auth.is_some();
         let gone = !self.surfaces.contains_key(&keys.bar)
-            || self.renaming.as_ref().is_some_and(|(index, _)| self.wm.desk(*index).is_none());
+            || self.renaming.as_ref().is_some_and(|(index, _)| {
+                let on = self.renaming_on.as_deref().unwrap_or_default();
+                !self.wm.desks_on(on).iter().any(|d| d.index == *index)
+            });
         if refocused || locked || taken || gone {
             self.renaming = None;
         }
@@ -998,7 +1032,7 @@ impl Shell {
             .into_iter()
             .filter_map(|v| Some((v.name, PathBuf::from(v.mount_point?))))
             .collect();
-        build::toolchest(&build::ToolchestInput { apps: &apps, desks: &self.wm.desks, desk_folder, disks, recent })
+        build::toolchest(&build::ToolchestInput { apps: &apps, desks: &self.wm.row_desks(), desk_folder, disks, recent })
     }
 
     /// Tell an app one of its menus is about to show.
@@ -1070,10 +1104,7 @@ impl Shell {
             }
             Action::Copy { text } => cx.set_clipboard_text(&text),
             Action::StatusMenuItem { key, id } => self.status_menu_item(&key, id),
-            Action::NewDesk => {
-                let name = (self.wm.desks.len() + 1).to_string();
-                self.ipc.send(Request::AddDesk { name, folder: None, index: None });
-            }
+            Action::NewDesk => self.new_desk(None),
             // Asked for away from a bar's own strip (which says which bar,
             // `Shell::bar`): no click has given a bar the keyboard.
             Action::RenameDesk { index } => self.rename_desk(index, None, true, cx),
@@ -1112,7 +1143,7 @@ impl Shell {
                 }
             }
             Action::ShowDesktop => {
-                for w in self.wm.windows.values().filter(|w| !w.minimised && w.desk == Some(self.wm.current_desk)) {
+                for w in self.wm.windows.values().filter(|w| !w.minimised && self.wm.on_current_desk(w)) {
                     self.ipc.send(Request::Minimise { id: Some(w.id) });
                 }
             }

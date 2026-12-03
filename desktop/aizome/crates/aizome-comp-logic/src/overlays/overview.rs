@@ -148,7 +148,11 @@ pub fn key(state: &mut State, syms: &[Keysym], mods: Mods, pressed: bool, utf8: 
         let n = syms[0].raw() - keysyms::KEY_1 + 1;
         let here = state.lg.r().overlays.overview.as_ref().map(|o| o.output.name());
         close(state);
-        if let Some(d) = state.lg.m().wm.desk_at(n) {
+        let d = match &here {
+            Some(o) => state.lg.r().wm.desk_at_on(o, n),
+            None => state.lg.r().wm.desk_at(n),
+        };
+        if let Some(d) = d {
             state.show_desk(here.as_deref(), d);
         }
         return Some(KeyDecision::Swallow);
@@ -233,8 +237,8 @@ pub fn pointer_button(state: &mut State, pressed: bool, x: f64, y: f64) -> bool 
                 state.show_desk(Some(&here), desk);
             }
             Some(None) => {
-                let n = state.lg.m().wm.desks().len() + 1;
-                state.lg.m().wm.add_desk(n.to_string(), None, None);
+                let n = own_count(state, &here) + 1;
+                state.lg.m().wm.add_desk(n.to_string(), None, None, Some(&here));
                 state.emit_desks();
                 crate::config::save_desks(state);
                 let o = state.lg.m().overlays.overview.as_ref().unwrap().output.clone();
@@ -257,8 +261,9 @@ pub fn pointer_button(state: &mut State, pressed: bool, x: f64, y: f64) -> bool 
     match target {
         Some(Some(desk)) => state.move_to_desk(id, desk, false),
         Some(None) => {
-            let n = state.lg.m().wm.desks().len() + 1;
-            let d = state.lg.m().wm.add_desk(n.to_string(), None, None);
+            let here = o.name();
+            let n = own_count(state, &here) + 1;
+            let d = state.lg.m().wm.add_desk(n.to_string(), None, None, Some(&here));
             state.move_to_desk(id, d, false);
             crate::config::save_desks(state);
         }
@@ -303,8 +308,14 @@ pub fn items(st: &mut State, output: &Output, scale: f64) -> aizome_comp_core::s
     pt.fill(g, p.sunk);
     pt.alpha = alpha;
 
-    let desks: Vec<(DeskId, String, Option<String>)> =
-        l.wm.desks().iter().map(|d| (d.id, d.name.clone(), d.folder.clone())).collect();
+    // With per-display Desks, this display's row.
+    let desks: Vec<(DeskId, String, Option<String>)> = l
+        .wm
+        .row(&ov.output.name())
+        .into_iter()
+        .filter_map(|d| l.wm.desk(d))
+        .map(|d| (d.id, d.name.clone(), d.folder.clone()))
+        .collect();
     let total: usize = desks.iter().map(|(d, ..)| l.wm.desk_window_count(*d)).sum();
 
     // Heading and filter.
@@ -560,4 +571,11 @@ mod tests {
         assert_eq!(status(false, None, Some(now - 10), now).as_deref(), Some("just now"));
         assert_eq!(status(false, None, None, now), None, "never left: nothing to say");
     }
+}
+
+/// A display's own Desks (not those it keeps for a display that went), as
+/// a new one's default name counts them.
+fn own_count(state: &State, output: &str) -> usize {
+    let wm = &state.lg.r().wm;
+    wm.row(output).into_iter().filter(|d| wm.away_from(*d).is_none()).count()
 }

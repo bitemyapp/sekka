@@ -41,12 +41,15 @@ impl Rect {
     }
 }
 
-/// Picks a Desk: by its position (1-based, as ⌃❖1…9 count) or by name.
+/// Picks a Desk: by its position (1-based, as ⌃❖1…9 count: with
+/// per-display Desks, in the row of the display with the focus), by name,
+/// or by its id (`{"id": 5}`, [`DeskInfo::id`]).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum DeskSel {
     Index(u32),
     Name(String),
+    Id { id: u64 },
 }
 
 impl std::fmt::Display for DeskSel {
@@ -54,6 +57,7 @@ impl std::fmt::Display for DeskSel {
         match self {
             DeskSel::Index(i) => write!(f, "{i}"),
             DeskSel::Name(n) => write!(f, "{n}"),
+            DeskSel::Id { id } => write!(f, "id:{id}"),
         }
     }
 }
@@ -61,6 +65,9 @@ impl std::fmt::Display for DeskSel {
 impl std::str::FromStr for DeskSel {
     type Err = std::convert::Infallible;
     fn from_str(s: &str) -> Result<Self, Self::Err> {
+        if let Some(id) = s.strip_prefix("id:").and_then(|n| n.parse().ok()) {
+            return Ok(DeskSel::Id { id });
+        }
         Ok(match s.parse::<u32>() {
             Ok(i) => DeskSel::Index(i),
             Err(_) => DeskSel::Name(s.to_string()),
@@ -204,6 +211,10 @@ pub enum Request {
         /// 1-based position; the end when left out.
         #[serde(default)]
         index: Option<u32>,
+        /// With per-display Desks, the display whose row it joins (the one
+        /// with the focus by default).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        output: Option<String>,
     },
     RenameDesk {
         desk: DeskSel,
@@ -218,10 +229,17 @@ pub enum Request {
     RemoveDesk {
         desk: DeskSel,
     },
-    /// Moves a Desk to another position (1-based).
+    /// Moves a Desk to another position (1-based; with per-display Desks,
+    /// in its display's row).
     MoveDesk {
         desk: DeskSel,
         index: u32,
+    },
+    /// With per-display Desks, gives a Desk (and its windows) to another
+    /// display's row, at its end.
+    MoveDeskToOutput {
+        desk: DeskSel,
+        output: String,
     },
     /// Stacks window `b` into window `a`'s tab group.
     Stack {
@@ -817,8 +835,12 @@ pub struct WindowInfo {
     pub app_id: String,
     pub title: String,
     pub pid: Option<i32>,
-    /// 1-based Desk position; `None` when sticky.
+    /// 1-based Desk position (with per-display Desks, in its display's
+    /// row); `None` when sticky.
     pub desk: Option<u32>,
+    /// The Desk's id ([`DeskInfo::id`]); `None` when sticky.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub desk_id: Option<u64>,
     pub sticky: bool,
     /// The tab group, when stacked with others.
     pub group: Option<u64>,
@@ -863,6 +885,14 @@ pub struct DeskInfo {
     /// shows a Desk of its own.
     #[serde(default)]
     pub output: Option<String>,
+    /// With per-display Desks, the display whose row it's in (`index`
+    /// counts in that row); `None` with shared Desks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub row: Option<String>,
+    /// With per-display Desks, the display it belongs to when that one
+    /// isn't connected and the main display keeps it meanwhile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub away_from: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

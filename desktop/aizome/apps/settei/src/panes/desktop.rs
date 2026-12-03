@@ -6,7 +6,7 @@
 
 use std::path::PathBuf;
 
-use aizome_config::{DESKBAR_SIZES, DeskConfig, DeskbarSide, FocusFollows};
+use aizome_config::{DESKBAR_SIZES, DeskConfig, DeskbarSide, DisplayDesks, FocusFollows};
 use aizome_kit::prelude::*;
 use aizome_kit::row;
 use aizome_sys::apps::AppIndex;
@@ -53,6 +53,7 @@ pub enum Msg {
     FocusFollows(bool),
     Remember(bool),
     CommandKey(bool),
+    DisplayDesks(usize),
 }
 
 /// A change to the Desks, made inside a settings change.
@@ -104,6 +105,12 @@ impl Pane for Desktop {
     fn entries(&self) -> Vec<SettingEntry> {
         vec![
             SettingEntry::new("desks", "Desks").keywords(&["workspaces", "virtual desktops", "rename", "folder"]),
+            SettingEntry::new("display-personalities", "Display Personalities").keywords(&[
+                "desks per display",
+                "workspaces per monitor",
+                "multiple monitors",
+                "tiling window manager",
+            ]),
             SettingEntry::new("collapsed", "Fold the Deskbar").keywords(&["hide deskbar", "collapse", "apps"]),
             SettingEntry::new("auto-hide", "Automatically hide the Deskbar").keywords(&["auto hide", "dock", "apps"]),
             SettingEntry::new("pinned", "Apps kept in the Deskbar").keywords(&["pin", "favourites", "keep in deskbar"]),
@@ -165,6 +172,8 @@ impl Pane for Desktop {
             cx.change(move |s| {
                 let mut d = s.desks_or_default();
                 f(&mut d);
+                // Each display's own Desks (per-display Desks) stay.
+                d.extend(s.desks.iter().filter(|x| x.display.is_some()).cloned());
                 s.desks = d;
             });
         };
@@ -290,6 +299,9 @@ impl Pane for Desktop {
             }
             Msg::Remember(on) => cx.change(|s| s.windows.remember_geometry = on),
             Msg::CommandKey(on) => cx.change(|s| s.keys.command_key_for_all_apps = on),
+            Msg::DisplayDesks(i) => cx.change(|s| {
+                s.windows.display_desks = if i == 1 { DisplayDesks::PerDisplay } else { DisplayDesks::Shared }
+            }),
         }
     }
 
@@ -344,6 +356,19 @@ impl Pane for Desktop {
             .padding([8.0, form::INSET])
             .width(Fill),
         ));
+        let per_display = s.windows.display_desks == DisplayDesks::PerDisplay;
+        desk_rows.push(
+            form::row(
+                "Display Personalities",
+                form::segments(&["Shared", "Each Display Its Own"], usize::from(per_display), Msg::DisplayDesks),
+            )
+            .entry("display-personalities")
+            .help(if per_display {
+                "Each display steps through a row of Desks of its own, and ⌃❖, and ⌃❖. move between displays. The list above is for shared Desks; rename a display's own from its menu bar."
+            } else {
+                "Every display shares these Desks: showing one another display shows swaps the two."
+            }),
+        );
 
         let db = s.deskbar_settings();
         let names = self.apps.clone().unwrap_or_default();

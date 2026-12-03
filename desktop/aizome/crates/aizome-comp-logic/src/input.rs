@@ -352,6 +352,18 @@ impl InputExt for State {
                 let d = self.lg.r().wm.neighbour_desk(action == Action::NextDesk);
                 self.switch_desk(d);
             }
+            Action::PrevDisplay | Action::NextDisplay => {
+                if let Some(o) = self.lg.r().wm.neighbour_screen(action == Action::NextDisplay) {
+                    self.focus_screen(&o);
+                }
+            }
+            Action::TakeToPrevDisplay | Action::TakeToNextDisplay => {
+                let wm = &self.lg.r().wm;
+                let to = wm.neighbour_screen(action == Action::TakeToNextDisplay).and_then(|o| wm.desk_on(&o));
+                if let (Some(d), Some(id)) = (to, focused) {
+                    self.move_to_desk(id, d, true);
+                }
+            }
             Action::TakeToPrevDesk | Action::TakeToNextDesk => {
                 let d = self.lg.r().wm.neighbour_desk(action == Action::TakeToNextDesk);
                 if let Some(id) = focused {

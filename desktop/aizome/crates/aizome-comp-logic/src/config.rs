@@ -6,7 +6,7 @@
 
 use std::path::Path;
 
-use aizome_comp_core::aizome_config::{self, DeskConfig, Settings, default_desks};
+use aizome_comp_core::aizome_config::{self, DeskConfig, DisplayDesks, DisplayKey, Settings, default_desks};
 use aizome_comp_core::aizome_ipc::Event;
 
 use crate::prelude::*;
@@ -50,6 +50,7 @@ pub fn desk_configs(old: &[DeskConfig], live: &[(String, Option<String>)]) -> Ve
             DeskConfig {
                 name: name.clone(),
                 folder: folder.clone(),
+                display: None,
                 extra: was.map(|d| d.extra.clone()).unwrap_or_default(),
             }
         })
@@ -65,9 +66,7 @@ pub fn desk_configs(old: &[DeskConfig], live: &[(String, Option<String>)]) -> Ve
 /// program saved there outside the Desks stays, applied here yet or not;
 /// the Desks become the ones here.
 pub fn save_desks(st: &mut State) {
-    let live: Vec<(String, Option<String>)> =
-        st.lg.r().wm.desks().iter().map(|d| (d.name.clone(), d.folder.clone())).collect();
-    let desks = desk_configs(&st.az.settings.desks_or_default(), &live);
+    let desks = desks_to_save(&st.az.settings.desks, st.lg.r().wm.display_desks(), st.lg.r().wm.desks());
     if desks == st.az.settings.desks {
         return;
     }
@@ -101,6 +100,66 @@ pub fn save_desks(st: &mut State) {
     st.az.ipc.emit(&Event::ConfigChanged);
 }
 
+/// The settings' Desks with the ones here in place of their kind: with
+/// shared Desks the list of Desks, with per-display Desks each display's
+/// (`display = …`) that the model knows. The other kind's entries, and
+/// displays the model doesn't know, stay as they are.
+pub fn desks_to_save(saved: &[DeskConfig], mode: DisplayDesks, live: &[crate::wm::Desk]) -> Vec<DeskConfig> {
+    let shared: Vec<DeskConfig> = saved.iter().filter(|d| d.display.is_none()).cloned().collect();
+    let shared_or_default = if shared.is_empty() { default_desks() } else { shared.clone() };
+    let mut keys: Vec<DisplayKey> = Vec::new();
+    let mut out = Vec::new();
+    match mode {
+        DisplayDesks::Shared => {
+            let live: Vec<(String, Option<String>)> = live.iter().map(|d| (d.name.clone(), d.folder.clone())).collect();
+            out.extend(desk_configs(&shared_or_default, &live));
+        }
+        DisplayDesks::PerDisplay => {
+            out.extend(shared);
+            for d in live {
+                if let Some(k) = &d.owner
+                    && !keys.contains(k)
+                {
+                    keys.push(k.clone());
+                }
+            }
+            for k in &keys {
+                let own: Vec<(String, Option<String>)> =
+                    live.iter().filter(|d| d.owner.as_ref() == Some(k)).map(|d| (d.name.clone(), d.folder.clone())).collect();
+                let old: Vec<DeskConfig> = saved
+                    .iter()
+                    .filter(|d| d.display.as_ref() == Some(k))
+                    .map(|d| DeskConfig { display: None, ..d.clone() })
+                    .collect();
+                let old = if old.is_empty() { default_desks() } else { old };
+                out.extend(desk_configs(&old, &own).into_iter().map(|d| DeskConfig { display: Some(k.clone()), ..d }));
+            }
+        }
+    }
+    out.extend(saved.iter().filter(|d| match (mode, &d.display) {
+        (_, None) => false,
+        (DisplayDesks::Shared, Some(_)) => true,
+        (DisplayDesks::PerDisplay, Some(k)) => !keys.contains(k),
+    }).cloned());
+    out
+}
+
+/// The Desks follow the setting for how they work across displays, when
+/// the model's differs (the setting changed, or a model saved under the
+/// other one came back).
+pub fn follow_display_desks(st: &mut State) {
+    let mode = st.az.settings.windows.display_desks;
+    if st.lg.r().wm.display_desks() == mode {
+        return;
+    }
+    let now = crate::actions::screen_geoms(st);
+    let shared: Vec<(String, Option<String>)> =
+        st.az.settings.desks_or_default().into_iter().map(|d| (d.name, d.folder)).collect();
+    let before = st.lg.r().wm.current_desk();
+    let moves = st.lg.m().wm.set_display_desks(mode, &now, &shared);
+    crate::actions::desks_regrouped(st, before, &moves);
+}
+
 /// Settings were applied (the old ones given).
 pub fn settings_changed(st: &mut State, old: &Settings) {
     let s = st.az.settings.clone();
@@ -115,8 +174,26 @@ pub fn settings_changed(st: &mut State, old: &Settings) {
         l.bindings = crate::bindings::Bindings::new(&s.keys.bindings);
     }
     // Desks.
-    let wanted: Vec<(String, Option<String>)> = s.desks_or_default().into_iter().map(|d| (d.name, d.folder)).collect();
-    if old.desks_or_default() != s.desks_or_default() && l.wm.sync_desks(&wanted) {
+    if l.wm.display_desks() != s.windows.display_desks {
+        follow_display_desks(st);
+        st.az.queue_redraw_all();
+        return;
+    }
+    let changed = if s.windows.display_desks == DisplayDesks::PerDisplay {
+        let keys: Vec<DisplayKey> = l.wm.screens().iter().map(|s| s.key.clone()).collect();
+        let mut changed = false;
+        for k in keys {
+            if old.desks_for(&k) != s.desks_for(&k) {
+                let wanted: Vec<(String, Option<String>)> = s.desks_for(&k).into_iter().map(|d| (d.name, d.folder)).collect();
+                changed |= st.lg.m().wm.sync_display_desks(&k, &wanted);
+            }
+        }
+        changed
+    } else {
+        let wanted: Vec<(String, Option<String>)> = s.desks_or_default().into_iter().map(|d| (d.name, d.folder)).collect();
+        old.desks_or_default() != s.desks_or_default() && l.wm.sync_desks(&wanted)
+    };
+    if changed {
         st.az.window_outputs_dirty = true;
         st.az.queue_redraw_all();
         st.emit_desks();
@@ -154,6 +231,39 @@ mod tests {
         assert!(moved[1].extra.is_empty());
         let renamed = desk_configs(&old, &live(&["1", "Post"]));
         assert_eq!(renamed[1].extra.get("wallpaper").and_then(|v| v.as_str()), Some("sea.png"));
+    }
+
+    #[test]
+    fn each_kind_of_desks_saves_only_its_own_entries() {
+        let monitor = DisplayKey { connector: "DP-1".into(), ..DisplayKey::default() };
+        let gone = DisplayKey { connector: "HDMI-A-1".into(), ..DisplayKey::default() };
+        let on = |k: &DisplayKey, n: &str| DeskConfig { display: Some(k.clone()), ..DeskConfig::named(n) };
+        let saved = vec![DeskConfig::named("Mail"), on(&monitor, "Chat"), on(&gone, "Films")];
+        let mut m = crate::wm::Model::new(std::iter::empty());
+        m.set_display_desks(DisplayDesks::PerDisplay, &[], &[]);
+        let geom = crate::wm::ScreenGeom {
+            output: "DP-1".into(),
+            key: monitor.clone(),
+            rect: Rect::new(0, 0, 100, 100),
+            usable: Rect::new(0, 0, 100, 100),
+            area: Rect::new(0, 0, 100, 100),
+            desks: vec![("Chat".into(), None), ("Code".into(), None)],
+        };
+        m.sync_screens(&[geom], None);
+        // Per-display: the monitor's two; the shared list and a display
+        // not here stay.
+        let names = |v: &[DeskConfig]| v.iter().map(|d| (d.name.clone(), d.display.clone())).collect::<Vec<_>>();
+        let per = desks_to_save(&saved, DisplayDesks::PerDisplay, m.desks());
+        assert_eq!(names(&per), vec![
+            ("Mail".to_string(), None),
+            ("Chat".to_string(), Some(monitor.clone())),
+            ("Code".to_string(), Some(monitor.clone())),
+            ("Films".to_string(), Some(gone.clone())),
+        ]);
+        // Shared: the list is the Desks here; every display's entries stay.
+        let shared = desks_to_save(&per, DisplayDesks::Shared, &crate::wm::Model::new(live(&["Mail", "Work"])).desks().to_vec());
+        assert_eq!(names(&shared)[..2], [("Mail".to_string(), None), ("Work".to_string(), None)]);
+        assert_eq!(shared.len(), 5);
     }
 
     #[test]

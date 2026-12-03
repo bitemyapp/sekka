@@ -154,7 +154,7 @@ impl Shell {
             return Some((title, found));
         }
         let (name, menus) = if t.app == DESKTOP {
-            ("Aizome".to_owned(), build::desktop(&self.wm.desks))
+            ("Aizome".to_owned(), build::desktop(&self.wm.row_desks()))
         } else {
             let conn = self.registry.apps().filter(|a| a.app_id == t.app).last();
             let name = crate::apps::catalog::display_name(self.apps.as_deref(), conn.map(|c| c.name.as_str()), &t.app);
@@ -162,7 +162,7 @@ impl Shell {
                 Some(c) if !c.menus.is_empty() => (name, build::app_menus(&c.menus, c.pid)),
                 _ => {
                     let w = self.wm.windows.values().find(|w| w.app_id == t.app);
-                    (name.clone(), build::fallback(&name, w, &self.wm.desks))
+                    (name.clone(), build::fallback(&name, w, &self.wm.row_desks()))
                 }
             }
         };

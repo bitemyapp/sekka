@@ -370,7 +370,7 @@ impl Shell {
         }
         // The Window menu's verbs, for apps whose menus lack them.
         if self.wm.focused_window().is_some() {
-            let verbs = crate::menus::build::window_verbs(self.wm.focused_window(), &self.wm.desks);
+            let verbs = crate::menus::build::window_verbs(self.wm.focused_window(), &self.wm.row_desks());
             for f in verbs.flatten() {
                 if !f.entry.enabled || out.iter().any(|i| i.scope == Scope::Command && i.title == f.entry.label) {
                     continue;
@@ -748,7 +748,7 @@ impl Shell {
                 Entry::action("Close", crate::actions::wm::close(Some(*id))),
                 Entry::submenu(
                     "Move to Desk",
-                    crate::menus::build::desk_items(&self.wm.desks, |d| crate::actions::wm::move_to_desk(Some(*id), d)),
+                    crate::menus::build::desk_items(&self.wm.row_desks(), |d| crate::actions::wm::move_to_desk(Some(*id), d)),
                 ),
             ],
             (Scope::App, Action::FocusApp { app_id }) => {

@@ -54,8 +54,9 @@ Protocol version: **1** (`version` reports it).
 | `float` | `id?`, `state?` | `ok`; keep above other windows |
 | `sticky` | `id?`, `state?` | `ok`; show on every Desk |
 | `move-to-desk` | `id?`, `desk`, `follow` (bool, default false) | `ok`; moves the window's tab group too |
-| `set-desk` | `desk`, `output?` | `ok`; shows the Desk on that display (the one with the focus by default) and makes it current; a Desk another display shows swaps places with it. An output not in the layout is an error |
-| `add-desk` | `name`, `folder?`, `index?` (1-based; default last) | `ok` |
+| `set-desk` | `desk`, `output?` | `ok`; shows the Desk on that display (the one with the focus by default) and makes it current; a Desk another display shows swaps places with it. With per-display Desks a number counts in `output`'s row, and a Desk of another row is an error. An output not in the layout is an error |
+| `add-desk` | `name`, `folder?`, `index?` (1-based; default last), `output?` (per-display Desks: whose row; the focused display's by default) | `ok` |
+| `move-desk-to-output` | `desk`, `output` | `ok`; per-display Desks only: the Desk (and its windows) to the end of that display's row; a display keeps one Desk |
 | `rename-desk` | `desk`, `name` | `ok` |
 | `set-desk-folder` | `desk`, `folder?` | `ok` |
 | `remove-desk` | `desk` | `ok`; its windows move to the Desk before it; the last Desk stays |
@@ -232,6 +233,7 @@ apply are left out.
 | `id` | stable while the window lives; never reused |
 | `app_id`, `title`, `pid` | |
 | `desk` | 1-based; `null` when sticky |
+| `desk_id` | the Desk's `id`; absent when sticky |
 | `sticky` | |
 | `group` | the tab group's id when stacked, else `null` |
 | `group_members` | the group's windows in tab order (empty when not stacked) |
@@ -248,7 +250,14 @@ apply are left out.
 `index` (1-based), `id` (stable), `name`, `folder`, `windows` (count, not
 counting sticky ones), `current` (the Desk of the display with the focus),
 `output` (the display showing it, none while no display does: each display
-shows a Desk of its own).
+shows a Desk of its own), `row` (per-display Desks: the display whose row
+holds it; `index` counts in that row), `away_from` (per-display Desks: the
+display it belongs to, kept by the main display while that one isn't
+connected).
+
+A `desk` argument is a 1-based number, a name, or `{"id": N}`
+(`aizomectl`: `id:N`); with per-display Desks numbers and names look in
+the focused display's row first.
 
 ### OutputInfo
 

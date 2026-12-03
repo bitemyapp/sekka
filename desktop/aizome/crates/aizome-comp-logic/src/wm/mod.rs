@@ -15,6 +15,7 @@ use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 
 pub use aizome_comp_core::WinId;
+pub use aizome_comp_core::aizome_config::{DisplayDesks, DisplayKey};
 pub use aizome_comp_core::geom::{Insets, Rect};
 pub type DeskId = u64;
 pub type GroupId = u64;
@@ -120,6 +121,8 @@ pub struct Home {
 pub struct Screen {
     /// The output's name (`eDP-1`).
     pub output: String,
+    /// Which display it is, for per-display Desks.
+    pub key: DisplayKey,
     pub desk: DeskId,
     /// The output in the global layout.
     pub rect: Rect,
@@ -134,9 +137,13 @@ pub struct Screen {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ScreenGeom {
     pub output: String,
+    pub key: DisplayKey,
     pub rect: Rect,
     pub usable: Rect,
     pub area: Rect,
+    /// With per-display Desks, the Desks (name, folder) it starts with
+    /// when it has none of its own yet; the four defaults when empty.
+    pub desks: Vec<(String, Option<String>)>,
 }
 
 /// A display that now shows another Desk.
@@ -186,6 +193,8 @@ pub struct Desk {
     pub id: DeskId,
     pub name: String,
     pub folder: Option<String>,
+    /// With per-display Desks, the display whose row it's in.
+    pub owner: Option<DisplayKey>,
     /// When it was parked (seconds since the epoch): its windows are told
     /// they're suspended, so they draw nothing until it's visited again.
     pub parked: Option<u64>,
@@ -225,6 +234,14 @@ pub struct Model {
     /// The Desk each display last showed by choice, so one that goes and
     /// comes back shows it again.
     homes: HashMap<String, DeskId>,
+    /// One list of Desks for every display, or a row for each.
+    display_desks: DisplayDesks,
+    /// With per-display Desks, the Desk of its own each display last
+    /// showed, by display (a list: JSON keys are strings).
+    display_homes: Vec<(DisplayKey, DeskId)>,
+    /// The main display, which keeps the Desks of displays that aren't
+    /// connected while they have windows (per-display Desks).
+    primary: Option<String>,
     /// Bumped by every change, so the logic tells the core only when
     /// something did change.
     #[serde(skip)]
@@ -260,6 +277,9 @@ impl Model {
             next_desk: 1,
             screens: Vec::new(),
             homes: HashMap::new(),
+            display_desks: DisplayDesks::Shared,
+            display_homes: Vec::new(),
+            primary: None,
             generation: 0,
             relaid: Vec::new(),
         };
@@ -1020,17 +1040,361 @@ impl Model {
         self.desks.iter().find(|d| d.id == id)
     }
 
-    /// 1-based position.
+    /// 1-based position: in the list of Desks, or with per-display Desks
+    /// in its display's row (none for a Desk waiting for its display).
     pub fn desk_index(&self, id: DeskId) -> Option<u32> {
+        if self.rows() {
+            let s = self.row_screen(id)?;
+            return self.row(&s.output).iter().position(|d| *d == id).map(|i| i as u32 + 1);
+        }
         self.desks.iter().position(|d| d.id == id).map(|i| i as u32 + 1)
     }
 
+    /// The Desk at a 1-based position, as ⌃❖N counts: with per-display
+    /// Desks, in the row of the display with the focus.
     pub fn desk_at(&self, index: u32) -> Option<DeskId> {
-        self.desks.get((index as usize).checked_sub(1)?).map(|d| d.id)
+        self.focused_row().get((index as usize).checked_sub(1)?).copied()
     }
 
+    /// The Desk at a 1-based position in a display's row.
+    pub fn desk_at_on(&self, output: &str, index: u32) -> Option<DeskId> {
+        self.row(output).get((index as usize).checked_sub(1)?).copied()
+    }
+
+    /// The Desk of that name: in the row of the display with the focus
+    /// first.
     pub fn desk_named(&self, name: &str) -> Option<DeskId> {
-        self.desks.iter().find(|d| d.name == name).map(|d| d.id)
+        let named = |d: &DeskId| self.desk(*d).is_some_and(|d| d.name == name);
+        self.focused_row()
+            .into_iter()
+            .find(named)
+            .or_else(|| self.desks.iter().map(|d| d.id).filter(|d| self.desk_index(*d).is_some()).find(named))
+    }
+
+    // ---- per-display Desks -----------------------------------------------
+
+    pub fn display_desks(&self) -> DisplayDesks {
+        self.display_desks
+    }
+
+    /// The main display, as [`Model::sync_screens`] was last told.
+    pub fn primary_output(&self) -> Option<&str> {
+        self.primary.as_deref()
+    }
+
+    /// The Desk of that name in a display's row.
+    pub fn desk_named_on(&self, output: &str, name: &str) -> Option<DeskId> {
+        self.row(output).into_iter().find(|d| self.desk(*d).is_some_and(|d| d.name == name))
+    }
+
+    /// Per-display Desks, with displays known: each display steps through
+    /// a row of its own.
+    fn rows(&self) -> bool {
+        self.display_desks == DisplayDesks::PerDisplay && !self.screens.is_empty()
+    }
+
+    /// The display that keeps the Desks of displays that aren't connected:
+    /// the main one, else the first.
+    fn host(&self) -> Option<&Screen> {
+        self.primary.as_deref().and_then(|p| self.screens.iter().find(|s| s.output == p)).or(self.screens.first())
+    }
+
+    fn connected(&self, key: &DisplayKey) -> bool {
+        self.screens.iter().any(|s| s.key == *key)
+    }
+
+    /// With per-display Desks, the display whose row holds a Desk: its own
+    /// display, or while that isn't connected, the main display as long as
+    /// the Desk has windows or shows there (otherwise it waits, out of
+    /// every row, for its display).
+    fn row_screen(&self, desk: DeskId) -> Option<&Screen> {
+        let owner = self.desk(desk)?.owner.as_ref()?;
+        if let Some(s) = self.screens.iter().find(|s| s.key == *owner) {
+            return Some(s);
+        }
+        let host = self.host()?;
+        (host.desk == desk || self.desk_window_count(desk) > 0).then_some(host)
+    }
+
+    /// The display whose row holds a Desk (none with shared Desks).
+    pub fn row_output(&self, desk: DeskId) -> Option<&str> {
+        if !self.rows() {
+            return None;
+        }
+        self.row_screen(desk).map(|s| s.output.as_str())
+    }
+
+    /// The display a Desk belongs to while it isn't connected (the main
+    /// display keeping the Desk meanwhile).
+    pub fn away_from(&self, desk: DeskId) -> Option<&DisplayKey> {
+        let owner = self.desk(desk)?.owner.as_ref()?;
+        (self.rows() && !self.connected(owner)).then_some(owner)
+    }
+
+    /// The Desks a display steps through, in order: with shared Desks every
+    /// Desk; with per-display Desks its own, then (on the main display)
+    /// those it keeps for displays that aren't connected.
+    pub fn row(&self, output: &str) -> Vec<DeskId> {
+        if !self.rows() {
+            return self.desks.iter().map(|d| d.id).collect();
+        }
+        let Some(s) = self.screens.iter().find(|s| s.output == output) else { return Vec::new() };
+        let mut own: Vec<DeskId> =
+            self.desks.iter().filter(|d| d.owner.as_ref() == Some(&s.key)).map(|d| d.id).collect();
+        let kept: Vec<DeskId> = self
+            .desks
+            .iter()
+            .filter(|d| d.owner.as_ref() != Some(&s.key))
+            .map(|d| d.id)
+            .filter(|d| self.row_screen(*d).is_some_and(|r| r.output == output))
+            .collect();
+        own.extend(kept);
+        own
+    }
+
+    /// The Desks a window can go to by number: its Desk's row (the row of
+    /// the display with the focus for a sticky window).
+    pub fn window_row(&self, id: WinId) -> Vec<DeskId> {
+        let desk = self.get(id).filter(|w| !w.sticky).map(|w| w.desk);
+        match desk.and_then(|d| self.row_output(d)) {
+            Some(o) => self.row(o),
+            None => self.focused_row(),
+        }
+    }
+
+    /// The row of the display with the focus.
+    pub fn focused_row(&self) -> Vec<DeskId> {
+        match self.focused_screen().filter(|_| self.rows()) {
+            Some(s) => self.row(&s.output),
+            None => self.desks.iter().map(|d| d.id).collect(),
+        }
+    }
+
+    fn own_desks(&self, key: &DisplayKey) -> Vec<DeskId> {
+        self.desks.iter().filter(|d| d.owner.as_ref() == Some(key)).map(|d| d.id).collect()
+    }
+
+    fn display_home(&self, key: &DisplayKey) -> Option<DeskId> {
+        self.display_homes.iter().find(|(k, _)| k == key).map(|(_, d)| *d)
+    }
+
+    fn set_display_home(&mut self, key: &DisplayKey, desk: DeskId) {
+        match self.display_homes.iter_mut().find(|(k, _)| k == key) {
+            Some(e) => e.1 = desk,
+            None => self.display_homes.push((key.clone(), desk)),
+        }
+    }
+
+    fn push_owned(&mut self, owner: &DisplayKey, name: String, folder: Option<String>) -> DeskId {
+        let id = self.push_desk(name, folder);
+        if let Some(d) = self.desks.last_mut() {
+            d.owner = Some(owner.clone());
+        }
+        id
+    }
+
+    /// Puts Desk `id` at a 1-based place among `others` in the list (after
+    /// the last of them by default, or past their end).
+    fn place_among(&mut self, id: DeskId, others: &[DeskId], index: Option<u32>) {
+        let Some(i) = self.desks.iter().position(|d| d.id == id) else { return };
+        let d = self.desks.remove(i);
+        let pos = |m: &Model, x: DeskId| m.desks.iter().position(|d| d.id == x);
+        let before = index.and_then(|i| others.get((i as usize).checked_sub(1)?)).and_then(|b| pos(self, *b));
+        let at = before.unwrap_or_else(|| others.last().and_then(|l| pos(self, *l)).map_or(self.desks.len(), |p| p + 1));
+        self.desks.insert(at, d);
+    }
+
+    /// Switches between one list of Desks and a row for each display,
+    /// losing no window and changing what no display shows. To rows: each
+    /// display's Desk becomes its own, Desks hidden with windows, a name or
+    /// a folder go to the main display's row, empty ones go, and each row
+    /// fills up to its display's Desks (`now`, as [`Model::sync_screens`]
+    /// takes them). To one list: the rows join, the main display's first,
+    /// keeping every Desk with windows, a name or a folder, up to
+    /// `shared`'s length. Returns the displays that changed Desks.
+    pub fn set_display_desks(
+        &mut self,
+        mode: DisplayDesks,
+        now: &[ScreenGeom],
+        shared: &[(String, Option<String>)],
+    ) -> Vec<DeskMove> {
+        if mode == self.display_desks {
+            return Vec::new();
+        }
+        self.generation += 1;
+        self.display_desks = mode;
+        match mode {
+            DisplayDesks::PerDisplay if !now.is_empty() => {
+                let primary = self.primary.clone();
+                self.sync_screens(now, primary.as_deref())
+            }
+            DisplayDesks::PerDisplay => Vec::new(),
+            DisplayDesks::Shared => {
+                self.join_rows(shared);
+                Vec::new()
+            }
+        }
+    }
+
+    /// Per-display rows into one list (see [`Model::set_display_desks`]).
+    fn join_rows(&mut self, shared: &[(String, Option<String>)]) {
+        // Each Desk's place among its display's Desks: a name that is just
+        // that place follows it to the new one.
+        let mut place: HashMap<DeskId, usize> = HashMap::new();
+        for d in &self.desks {
+            let n = self.desks.iter().take_while(|x| x.id != d.id).filter(|x| x.owner == d.owner).count() + 1;
+            place.insert(d.id, n);
+        }
+        let mut order: Vec<DeskId> = Vec::new();
+        let mut keys: Vec<DisplayKey> = self.host().map(|s| s.key.clone()).into_iter().collect();
+        keys.extend(self.screens.iter().map(|s| s.key.clone()));
+        for k in &keys {
+            for id in self.own_desks(k) {
+                if !order.contains(&id) {
+                    order.push(id);
+                }
+            }
+        }
+        order.extend(self.desks.iter().map(|d| d.id).filter(|id| !order.contains(id)).collect::<Vec<_>>());
+        let keep = |m: &Model, id: DeskId| {
+            let d = m.desk(id).unwrap();
+            id == m.current
+                || m.screens.iter().any(|s| s.desk == id)
+                || m.desk_window_count(id) > 0
+                || d.folder.is_some()
+                || d.name != place[&id].to_string()
+        };
+        let kept: Vec<DeskId> = order.into_iter().filter(|id| keep(self, *id)).collect();
+        let mut desks: Vec<Desk> = Vec::new();
+        for (i, id) in kept.iter().enumerate() {
+            let mut d = self.desk(*id).unwrap().clone();
+            // A Desk of no name of its own takes the shared list's at its
+            // place, so switching saves no "1", "2" over the shared names.
+            if d.name == place[id].to_string() && d.folder.is_none() {
+                (d.name, d.folder) = shared.get(i).cloned().unwrap_or(((i + 1).to_string(), None));
+            }
+            d.owner = None;
+            desks.push(d);
+        }
+        self.desks = desks;
+        while self.desks.len() < shared.len().max(self.screens.len()).max(1) {
+            let n = self.desks.len();
+            let (name, folder) = shared.get(n).cloned().unwrap_or(((n + 1).to_string(), None));
+            self.push_desk(name, folder);
+        }
+        if self.desk(self.current).is_none() {
+            self.current = self.desks[0].id;
+        }
+        self.display_homes.clear();
+        let screens: Vec<(String, DeskId)> = self.screens.iter().map(|s| (s.output.clone(), s.desk)).collect();
+        for (o, d) in screens {
+            self.homes.insert(o, d);
+        }
+    }
+
+    /// Gives Desks of no display (shared Desks, or a model from before
+    /// per-display Desks) to displays: the one each display shows becomes
+    /// its own, hidden ones with windows, a name or a folder go to the main
+    /// display, and empty ones go. Default names follow the Desks' new
+    /// places, and each display's row fills up to its Desks.
+    fn adopt_unowned(&mut self, now: &[ScreenGeom]) {
+        if self.screens.is_empty() || !self.desks.iter().any(|d| d.owner.is_none()) {
+            return;
+        }
+        let place: HashMap<DeskId, usize> = self.desks.iter().enumerate().map(|(i, d)| (d.id, i + 1)).collect();
+        let defaulted = |d: &Desk| d.folder.is_none() && d.name == place[&d.id].to_string();
+        let renamed: Vec<DeskId> =
+            self.desks.iter().filter(|d| d.owner.is_none() && d.name == place[&d.id].to_string()).map(|d| d.id).collect();
+        let host = self.host().map(|s| s.key.clone()).unwrap_or_default();
+        let shown: Vec<(DeskId, DisplayKey)> =
+            self.screens.iter().filter(|s| s.desk != 0).map(|s| (s.desk, s.key.clone())).collect();
+        for (desk, key) in shown {
+            if let Some(d) = self.desks.iter_mut().find(|d| d.id == desk && d.owner.is_none()) {
+                d.owner = Some(key);
+            }
+        }
+        let loose: Vec<DeskId> = self.desks.iter().filter(|d| d.owner.is_none()).map(|d| d.id).collect();
+        for id in loose {
+            let d = self.desk(id).unwrap();
+            if self.desk_window_count(id) > 0 || !defaulted(d) {
+                self.desks.iter_mut().find(|d| d.id == id).unwrap().owner = Some(host.clone());
+            } else {
+                self.desks.retain(|d| d.id != id);
+                self.homes.retain(|_, d| *d != id);
+            }
+        }
+        for g in now {
+            let own = self.own_desks(&g.key);
+            let wanted = wanted_desks(g);
+            // A Desk of no name of its own takes the display's configured
+            // one at its place, so switching saves no "1" over it.
+            for (i, id) in own.iter().enumerate() {
+                if renamed.contains(id)
+                    && let Some(d) = self.desks.iter_mut().find(|d| d.id == *id)
+                    && d.folder.is_none()
+                {
+                    (d.name, d.folder) = wanted.get(i).cloned().unwrap_or(((i + 1).to_string(), None));
+                }
+            }
+            for (name, folder) in wanted.into_iter().skip(own.len()) {
+                self.push_owned(&g.key, name, folder);
+            }
+        }
+    }
+
+    /// [`Model::sync_screens`] with per-display Desks: displays still here
+    /// keep their Desks; one that comes (back) shows the Desk of its own it
+    /// showed last, taking back its Desks the main display kept meanwhile;
+    /// one never seen gets its Desks. A display that goes takes its Desks
+    /// out of every row, but the main display keeps those with windows,
+    /// and shows the one with the focus.
+    fn sync_rows(&mut self, now: &[ScreenGeom]) {
+        self.adopt_unowned(now);
+        for g in now {
+            if self.own_desks(&g.key).is_empty() {
+                for (name, folder) in wanted_desks(g) {
+                    self.push_owned(&g.key, name, folder);
+                }
+            }
+        }
+        // A display whose Desk isn't its to show (any more) chooses again.
+        for i in 0..self.screens.len() {
+            let d = self.screens[i].desk;
+            let twice = self.screens[..i].iter().any(|s| s.desk == d);
+            let mine = self.row_screen(d).is_some_and(|s| s.output == self.screens[i].output);
+            if d == 0 || twice || !mine {
+                self.screens[i].desk = 0;
+            }
+        }
+        for i in 0..self.screens.len() {
+            if self.screens[i].desk != 0 {
+                continue;
+            }
+            let key = self.screens[i].key.clone();
+            let shown = |m: &Model, d: DeskId| m.screens.iter().any(|s| s.desk == d);
+            let own = self.own_desks(&key);
+            // The Desk with the focus, its display back, shows there (the
+            // main display kept it meanwhile); else the display's last.
+            let current = Some(self.current).filter(|c| own.contains(c) && !shown(self, *c));
+            let home = self.display_home(&key).filter(|h| own.contains(h) && !shown(self, *h));
+            let pick = current.or(home).or_else(|| own.iter().copied().find(|d| !shown(self, *d)));
+            let pick = pick.unwrap_or_else(|| self.push_owned(&key, (own.len() + 1).to_string(), None));
+            self.screens[i].desk = pick;
+            self.set_display_home(&key, pick);
+        }
+        // The Desk with the focus stays in sight: its display went, so the
+        // main display shows it while it has windows; else the main
+        // display's own takes the focus.
+        if !self.screens.iter().any(|s| s.desk == self.current) {
+            let host = self.host().map(|s| s.output.clone()).unwrap_or_default();
+            let h = self.screens.iter().position(|s| s.output == host).unwrap_or(0);
+            let away = self.desk(self.current).and_then(|d| d.owner.as_ref()).is_some_and(|k| !self.connected(k));
+            if away && self.desk_window_count(self.current) > 0 {
+                self.screens[h].desk = self.current;
+            } else {
+                self.current = self.screens[h].desk;
+            }
+        }
     }
 
     /// Windows on a Desk (not counting sticky ones).
@@ -1053,6 +1417,9 @@ impl Model {
     pub fn show_desk(&mut self, output: Option<&str>, desk: DeskId) -> Option<(Refocus, Vec<DeskMove>)> {
         self.generation += 1;
         self.desk(desk)?;
+        if self.rows() {
+            return self.show_in_row(output, desk);
+        }
         let mut moves = Vec::new();
         if self.screens.is_empty() {
             if desk == self.current {
@@ -1079,6 +1446,34 @@ impl Model {
             } else if desk == self.current {
                 return None;
             }
+        }
+        self.current = desk;
+        self.unpark_visible();
+        self.relayout();
+        let keep = self.focused.filter(|f| self.is_shown(*f) && self.on_focused_screen(*f));
+        Some((Refocus::To(keep.or_else(|| self.next_focus(None))), moves))
+    }
+
+    /// [`Model::show_desk`] with per-display Desks: a Desk shows only on
+    /// the display whose row holds it (`output`, when given, must be that
+    /// one), which takes the focus; no other display changes.
+    fn show_in_row(&mut self, output: Option<&str>, desk: DeskId) -> Option<(Refocus, Vec<DeskMove>)> {
+        let s = self.row_screen(desk)?.output.clone();
+        if output.is_some_and(|o| o != s) {
+            return None;
+        }
+        let target = self.screens.iter().position(|x| x.output == s)?;
+        let old = self.screens[target].desk;
+        let mut moves = Vec::new();
+        if old != desk {
+            self.screens[target].desk = desk;
+            let key = self.screens[target].key.clone();
+            if self.desk(desk).is_some_and(|d| d.owner.as_ref() == Some(&key)) {
+                self.set_display_home(&key, desk);
+            }
+            moves.push(DeskMove { output: s, from: Some(old), to: desk });
+        } else if desk == self.current {
+            return None;
         }
         self.current = desk;
         self.unpark_visible();
@@ -1168,11 +1563,31 @@ impl Model {
     /// to it. Returns the displays that changed Desks.
     pub fn sync_screens(&mut self, now: &[ScreenGeom], primary: Option<&str>) -> Vec<DeskMove> {
         self.generation += 1;
+        self.primary = primary.map(str::to_string);
         let old = std::mem::take(&mut self.screens);
+        if self.display_desks == DisplayDesks::PerDisplay {
+            self.screens = now
+                .iter()
+                .map(|g| Screen {
+                    output: g.output.clone(),
+                    key: g.key.clone(),
+                    desk: old.iter().find(|s| s.output == g.output && s.key == g.key).map_or(0, |s| s.desk),
+                    rect: g.rect,
+                    usable: g.usable,
+                    area: g.area,
+                })
+                .collect();
+            if !self.screens.is_empty() {
+                self.sync_rows(now);
+            }
+            let screens = std::mem::take(&mut self.screens);
+            return self.finish_sync(&old, screens);
+        }
         let mut screens: Vec<Screen> = now
             .iter()
             .map(|g| Screen {
                 output: g.output.clone(),
+                key: g.key.clone(),
                 desk: old.iter().find(|s| s.output == g.output).map_or(0, |s| s.desk),
                 rect: g.rect,
                 usable: g.usable,
@@ -1225,6 +1640,12 @@ impl Model {
             let p = primary.and_then(|p| screens.iter().position(|s| s.output == p)).unwrap_or(0);
             screens[p].desk = self.current;
         }
+        self.finish_sync(&old, screens)
+    }
+
+    /// The end of [`Model::sync_screens`]: the displays (`screens`) take
+    /// over from `old`, and windows fit them.
+    fn finish_sync(&mut self, old: &[Screen], screens: Vec<Screen>) -> Vec<DeskMove> {
         let moves = screens
             .iter()
             .filter_map(|s| {
@@ -1380,7 +1801,23 @@ impl Model {
 
     /// The Desk before or after the current one (wrapping), past those
     /// other displays show: stepping through Desks leaves them alone.
+    /// The display left of (before) or right of the one with the focus,
+    /// round, by place in the layout; none with one display.
+    pub fn neighbour_screen(&self, forward: bool) -> Option<String> {
+        let mut order: Vec<&Screen> = self.screens.iter().collect();
+        order.sort_by_key(|s| (s.rect.x, s.rect.y));
+        let n = order.len();
+        let i = order.iter().position(|s| s.desk == self.current)?;
+        (n > 1).then(|| order[if forward { (i + 1) % n } else { (i + n - 1) % n }].output.clone())
+    }
+
     pub fn neighbour_desk(&self, forward: bool) -> DeskId {
+        if self.rows() {
+            let row = self.focused_row();
+            let n = row.len();
+            let Some(i) = row.iter().position(|d| *d == self.current) else { return self.current };
+            return row[if forward { (i + 1) % n } else { (i + n - 1) % n }];
+        }
         let n = self.desks.len();
         let i = self.desks.iter().position(|d| d.id == self.current).unwrap_or(0);
         (1..=n)
@@ -1424,9 +1861,19 @@ impl Model {
         }
     }
 
-    /// Adds a Desk at a 1-based position (the end by default).
-    pub fn add_desk(&mut self, name: String, folder: Option<String>, index: Option<u32>) -> DeskId {
+    /// Adds a Desk at a 1-based position (the end by default): with
+    /// per-display Desks, in the row of `output` (the display with the
+    /// focus by default).
+    pub fn add_desk(&mut self, name: String, folder: Option<String>, index: Option<u32>, output: Option<&str>) -> DeskId {
         self.generation += 1;
+        if self.rows() {
+            let s = output.and_then(|o| self.screens.iter().find(|s| s.output == o));
+            let key = s.or(self.focused_screen()).or(self.host()).map(|s| s.key.clone()).unwrap_or_default();
+            let others = self.own_desks(&key);
+            let id = self.push_owned(&key, name, folder);
+            self.place_among(id, &others, index);
+            return id;
+        }
         let id = self.push_desk(name, folder);
         if let Some(i) = index {
             let d = self.desks.pop().unwrap();
@@ -1442,6 +1889,9 @@ impl Model {
     /// display keeps a Desk, and the last Desk stays.
     pub fn remove_desk(&mut self, id: DeskId) -> Option<Refocus> {
         self.generation += 1;
+        if self.rows() {
+            return self.remove_from_row(id);
+        }
         if self.desks.len() <= self.screens.len().max(1) {
             return None;
         }
@@ -1474,6 +1924,96 @@ impl Model {
         Some(Refocus::Same)
     }
 
+    /// [`Model::remove_desk`] with per-display Desks: its windows go to the
+    /// Desk before it of the same display (after, for the first), and a
+    /// display showing it shows that one; a display keeps one Desk of its
+    /// own.
+    fn remove_from_row(&mut self, id: DeskId) -> Option<Refocus> {
+        let owner = self.desk(id)?.owner.clone();
+        let siblings: Vec<DeskId> = self.desks.iter().filter(|d| d.owner == owner).map(|d| d.id).collect();
+        if owner.as_ref().is_some_and(|k| self.connected(k)) && siblings.len() <= 1 {
+            return None;
+        }
+        let i = siblings.iter().position(|d| *d == id)?;
+        let shower = self.screens.iter().position(|s| s.desk == id);
+        let fallback = |m: &Model, s: usize| {
+            let key = &m.screens[s].key;
+            m.display_home(key).filter(|h| *h != id).or_else(|| m.own_desks(key).into_iter().find(|d| *d != id))
+        };
+        let heir = match siblings.len() {
+            1 => self.host().and_then(|h| {
+                let h = self.screens.iter().position(|s| s.output == h.output)?;
+                if self.screens[h].desk == id { fallback(self, h) } else { Some(self.screens[h].desk) }
+            })?,
+            _ => siblings[if i == 0 { 1 } else { i - 1 }],
+        };
+        self.desks.retain(|d| d.id != id);
+        for w in self.wins.values_mut() {
+            if w.desk == id {
+                w.desk = heir;
+            }
+        }
+        if let Some(s) = shower {
+            self.screens[s].desk = heir;
+        }
+        self.homes.retain(|_, d| *d != id);
+        self.display_homes.retain(|(_, d)| *d != id);
+        let was_current = self.current == id;
+        if was_current {
+            self.current = heir;
+        }
+        self.unpark_visible();
+        self.relayout();
+        if was_current {
+            let keep = self.focused.filter(|f| self.is_shown(*f) && self.on_focused_screen(*f));
+            return Some(Refocus::To(keep.or_else(|| self.next_focus(None))));
+        }
+        Some(Refocus::Same)
+    }
+
+    /// With per-display Desks, gives a Desk (with its windows) to another
+    /// display's row, at its end; a display showing it shows another of its
+    /// own (unless that's where it goes). None if that would leave its
+    /// display without a Desk, or with shared Desks; else the displays that
+    /// changed Desks.
+    pub fn move_desk_to_output(&mut self, id: DeskId, output: &str) -> Option<Vec<DeskMove>> {
+        if !self.rows() {
+            return None;
+        }
+        let to = self.screens.iter().find(|s| s.output == output).map(|s| s.key.clone())?;
+        let owner = self.desk(id).map(|d| d.owner.clone())?;
+        if owner.as_ref() == Some(&to) {
+            return Some(Vec::new());
+        }
+        if owner.as_ref().is_some_and(|k| self.connected(k) && self.own_desks(k).len() <= 1) {
+            return None;
+        }
+        let mut moves = Vec::new();
+        if let Some(s) = self.screens.iter().position(|s| s.desk == id && s.key != to) {
+            let key = self.screens[s].key.clone();
+            let instead = self
+                .display_home(&key)
+                .filter(|h| *h != id)
+                .or_else(|| self.own_desks(&key).into_iter().find(|d| *d != id))?;
+            self.screens[s].desk = instead;
+            self.set_display_home(&key, instead);
+            if self.current == id {
+                self.current = instead;
+            }
+            moves.push(DeskMove { output: self.screens[s].output.clone(), from: Some(id), to: instead });
+        }
+        self.generation += 1;
+        if let Some(d) = self.desks.iter_mut().find(|d| d.id == id) {
+            d.owner = Some(to.clone());
+        }
+        let others: Vec<DeskId> = self.own_desks(&to).into_iter().filter(|d| *d != id).collect();
+        self.place_among(id, &others, None);
+        self.display_homes.retain(|(k, d)| *d != id || *k == to);
+        self.unpark_visible();
+        self.relayout();
+        Some(moves)
+    }
+
     pub fn rename_desk(&mut self, id: DeskId, name: String) -> bool {
         self.generation += 1;
         match self.desks.iter_mut().find(|d| d.id == id) {
@@ -1499,6 +2039,13 @@ impl Model {
     /// Moves a Desk to a 1-based position.
     pub fn move_desk(&mut self, id: DeskId, index: u32) -> bool {
         self.generation += 1;
+        if self.rows() {
+            let Some(owner) = self.desk(id).map(|d| d.owner.clone()) else { return false };
+            let others: Vec<DeskId> =
+                self.desks.iter().filter(|d| d.owner == owner && d.id != id).map(|d| d.id).collect();
+            self.place_among(id, &others, Some(index));
+            return true;
+        }
         let Some(i) = self.desks.iter().position(|d| d.id == id) else { return false };
         let d = self.desks.remove(i);
         let at = (index as usize).saturating_sub(1).min(self.desks.len());
@@ -1510,6 +2057,35 @@ impl Model {
     /// identities by position; extra Desks are added, missing ones removed
     /// (their windows moving to the last one kept), though every display
     /// keeps one.
+    /// [`Model::sync_desks`] for one display's own Desks (per-display
+    /// Desks): by position among them, keeping one.
+    pub fn sync_display_desks(&mut self, key: &DisplayKey, wanted: &[(String, Option<String>)]) -> bool {
+        self.generation += 1;
+        let mut changed = false;
+        let own = self.own_desks(key);
+        for (i, (name, folder)) in wanted.iter().enumerate() {
+            match own.get(i).and_then(|id| self.desks.iter_mut().find(|d| d.id == *id)) {
+                Some(d) => {
+                    if d.name != *name || d.folder != *folder {
+                        d.name = name.clone();
+                        d.folder = folder.clone();
+                        changed = true;
+                    }
+                }
+                None => {
+                    self.push_owned(key, name.clone(), folder.clone());
+                    changed = true;
+                }
+            }
+        }
+        for id in own.iter().skip(wanted.len().max(1)).rev() {
+            if self.remove_desk(*id).is_some() {
+                changed = true;
+            }
+        }
+        changed
+    }
+
     pub fn sync_desks(&mut self, wanted: &[(String, Option<String>)]) -> bool {
         self.generation += 1;
         let mut changed = false;
@@ -1532,6 +2108,12 @@ impl Model {
         }
         changed
     }
+}
+
+/// The Desks a display starts with (per-display Desks): its configured
+/// ones, else the four defaults.
+fn wanted_desks(g: &ScreenGeom) -> Vec<(String, Option<String>)> {
+    if g.desks.is_empty() { (1..=4).map(|n| (n.to_string(), None)).collect() } else { g.desks.clone() }
 }
 
 /// The part of a usable area beside the Deskbar, for filling and splitting

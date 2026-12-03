@@ -40,11 +40,15 @@ windows (ID defaults to the focused window)
   stack A B                     stack window B into A's tab group
   unstack [ID]
 
-desks (DESK is a 1-based number or a name)
+desks (DESK is a 1-based number, counted in the focused display's row
+with per-display Desks; a name; or id:N, its id)
   set-desk DESK [--output NAME] show a Desk on a display (the focused one);
                                 one another display shows swaps with it
+                                (per-display Desks: only its own display)
   move-to-desk DESK [ID] [--follow]
-  add-desk NAME [--folder DIR] [--index N]
+  add-desk NAME [--folder DIR] [--index N] [--output NAME]
+  move-desk-to-output DESK NAME give a Desk to another display's row
+                                (per-display Desks)
   rename-desk DESK NAME
   set-desk-folder DESK [DIR]
   remove-desk DESK
@@ -334,8 +338,13 @@ fn parse(command: &str, mut args: Vec<String>) -> Result<Request, String> {
             let index = opt(&mut args, "--index")?
                 .map(|s| s.parse::<u32>().map_err(|_| "bad --index".to_string()))
                 .transpose()?;
+            let output = opt(&mut args, "--output")?;
             need(&args, 1, "a name")?;
-            Request::AddDesk { name: args[0].clone(), folder, index }
+            Request::AddDesk { name: args[0].clone(), folder, index, output }
+        }
+        "move-desk-to-output" => {
+            need(&args, 2, "a Desk and a display")?;
+            Request::MoveDeskToOutput { desk: args[0].parse().unwrap(), output: args[1].clone() }
         }
         "rename-desk" => {
             need(&args, 2, "a Desk and a name")?;
@@ -619,7 +628,12 @@ fn print_response(r: &Response) -> ExitCode {
             None => println!("no window has focus"),
         },
         Response::Desks { desks, .. } => {
+            let mut row: Option<&str> = None;
             for d in desks {
+                if d.row.is_some() && d.row.as_deref() != row {
+                    row = d.row.as_deref();
+                    println!("{}", row.unwrap_or_default());
+                }
                 println!(
                     "{} {:>2}  {:<16} {:>2} window{}{}{}",
                     if d.current { "▸" } else { " " },
@@ -629,6 +643,7 @@ fn print_response(r: &Response) -> ExitCode {
                     if d.windows == 1 { " " } else { "s" },
                     d.output.as_deref().map(|o| format!("  on {o}")).unwrap_or_default(),
                     d.folder.as_deref().map(|f| format!("  {f}")).unwrap_or_default()
+                        + &d.away_from.as_deref().map(|a| format!("  (kept for {a})")).unwrap_or_default()
                 );
             }
         }

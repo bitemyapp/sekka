@@ -466,7 +466,7 @@ fn desks_can_be_added_removed_renamed_and_moved() {
     let mut m = model();
     let d1 = m.desks()[0].id;
     let d2 = m.desks()[1].id;
-    let mail = m.add_desk("Mail".into(), Some("~/Mail".into()), Some(1));
+    let mail = m.add_desk("Mail".into(), Some("~/Mail".into()), Some(1), None);
     assert_eq!(m.desks()[0].name, "Mail");
     assert_eq!(m.desk_index(mail), Some(1));
     assert_eq!(m.desk_index(d1), Some(2));
@@ -598,7 +598,12 @@ const MONITOR: Rect = Rect::new(1440, 0, 2560, 1440);
 /// A display with a 24pt menu bar.
 fn geom(output: &str, rect: Rect) -> ScreenGeom {
     let usable = Rect::new(rect.x, rect.y + 24, rect.w, rect.h - 24);
-    ScreenGeom { output: output.into(), rect, usable, area: usable }
+    ScreenGeom { output: output.into(), key: key(output), rect, usable, area: usable, desks: Vec::new() }
+}
+
+/// A display known by its connector.
+fn key(output: &str) -> DisplayKey {
+    DisplayKey { connector: output.into(), ..DisplayKey::default() }
 }
 
 fn usable(rect: Rect) -> Rect {
@@ -921,7 +926,14 @@ fn scaling_keeps_edges_and_the_same_area_gives_the_same_rect() {
 #[test]
 fn a_bar_coming_to_a_display_fits_windows_rather_than_scaling_them() {
     let mut m = model();
-    let bare = |output: &str, rect: Rect| ScreenGeom { output: output.into(), rect, usable: rect, area: rect };
+    let bare = |output: &str, rect: Rect| ScreenGeom {
+        output: output.into(),
+        key: key(output),
+        rect,
+        usable: rect,
+        area: rect,
+        desks: Vec::new(),
+    };
     m.sync_screens(&[bare("eDP-1", LAPTOP)], Some("eDP-1"));
     let r = Rect::new(440, 262, 400, 300);
     let a = put(&mut m, "a", r);
@@ -1006,4 +1018,166 @@ fn only_an_apps_ordinary_windows_share_its_place() {
     assert!(shares_app_place(None, Role::Ordinary));
     assert!(!shares_app_place(None, Role::Utility));
     assert!(!shares_app_place(Some(a), Role::Ordinary));
+}
+
+/// A model as the logic starts one with per-display Desks: each display
+/// brings its own.
+fn per_display() -> Model {
+    let mut m = Model::new(std::iter::empty());
+    m.set_display_desks(DisplayDesks::PerDisplay, &[], &[]);
+    m
+}
+
+#[test]
+fn per_display_desks_give_each_display_a_row_of_its_own() {
+    let mut m = per_display();
+    both(&mut m, "DP-1");
+    let (laptop, monitor) = (m.row("eDP-1"), m.row("DP-1"));
+    assert_eq!((laptop.len(), monitor.len()), (4, 4));
+    assert!(laptop.iter().all(|d| !monitor.contains(d)));
+    assert_eq!((m.desk_on("DP-1"), m.desk_on("eDP-1")), (Some(monitor[0]), Some(laptop[0])));
+    // ⌃❖2 with the focus on the monitor: the monitor's second Desk, and
+    // the laptop stays as it is.
+    let d = m.desk_at(2).unwrap();
+    assert_eq!(d, monitor[1]);
+    let (_, moves) = m.show_desk(None, d).unwrap();
+    assert_eq!(moves, vec![DeskMove { output: "DP-1".into(), from: Some(monitor[0]), to: monitor[1] }]);
+    assert_eq!(m.desk_on("eDP-1"), Some(laptop[0]));
+    // Stepping goes round the row.
+    m.show_desk(None, monitor[3]).unwrap();
+    assert_eq!(m.neighbour_desk(true), monitor[0]);
+    // A Desk of the laptop's shows there, never here, and takes the focus.
+    m.show_desk(None, laptop[2]).unwrap();
+    assert_eq!((m.desk_on("DP-1"), m.desk_on("eDP-1")), (Some(monitor[3]), Some(laptop[2])));
+    assert_eq!(m.focused_screen().unwrap().output, "eDP-1");
+    assert_eq!(m.desk_index(laptop[2]), Some(3));
+    assert!(m.show_desk(Some("DP-1"), laptop[1]).is_none());
+}
+
+#[test]
+fn a_display_that_goes_leaves_desks_with_windows_to_the_main_one_and_takes_them_back() {
+    let mut m = per_display();
+    both(&mut m, "eDP-1");
+    let monitor = m.row("DP-1");
+    m.focus_screen("DP-1");
+    let a = put(&mut m, "monitor", Rect::new(1600, 100, 800, 600));
+    assert_eq!(m.get(a).unwrap().desk, monitor[0]);
+    // Unplugged: the laptop keeps (and shows) the Desk with a window, not
+    // the empty ones.
+    m.sync_screens(&[geom("eDP-1", LAPTOP)], Some("eDP-1"));
+    let laptop = m.row("eDP-1");
+    assert_eq!(laptop.len(), 5);
+    assert_eq!(laptop[4], monitor[0]);
+    assert_eq!(m.desk_on("eDP-1"), Some(monitor[0]));
+    assert!(m.is_shown(a));
+    assert_eq!(m.away_from(monitor[0]), Some(&key("DP-1")));
+    // Back: the monitor shows it again, and the laptop's row is its own.
+    both(&mut m, "eDP-1");
+    assert_eq!(m.row("DP-1"), monitor);
+    assert_eq!(m.row("eDP-1").len(), 4);
+    assert_eq!(m.desk_on("DP-1"), Some(monitor[0]));
+    assert!(m.is_shown(a));
+    assert_eq!(m.away_from(monitor[0]), None);
+}
+
+#[test]
+fn switching_between_shared_and_per_display_desks_loses_no_window() {
+    let mut m = model();
+    let ids: Vec<DeskId> = m.desks().iter().map(|d| d.id).collect();
+    both(&mut m, "DP-1");
+    let a = put(&mut m, "a", Rect::new(1600, 100, 800, 600));
+    let b = put(&mut m, "b", Rect::new(1600, 100, 800, 600));
+    m.move_to_desk(b, ids[2]);
+    m.rename_desk(ids[3], "Mail".into());
+    let now = [geom("eDP-1", LAPTOP), geom("DP-1", MONITOR)];
+    m.set_display_desks(DisplayDesks::PerDisplay, &now, &[]);
+    // Each display keeps what it shows; hidden Desks with a window or a
+    // name go to the main display.
+    assert_eq!((m.desk_on("DP-1"), m.desk_on("eDP-1")), (Some(ids[0]), Some(ids[1])));
+    let monitor = m.row("DP-1");
+    assert_eq!(&monitor[..3], &[ids[0], ids[2], ids[3]]);
+    assert_eq!(m.row("eDP-1")[0], ids[1]);
+    assert_eq!((m.get(a).unwrap().desk, m.get(b).unwrap().desk), (ids[0], ids[2]));
+    // And back: one list again, the same Desks shown and holding the
+    // windows.
+    m.set_display_desks(DisplayDesks::Shared, &now, &[]);
+    assert!(m.desks().iter().all(|d| d.owner.is_none()));
+    assert_eq!((m.desk_on("DP-1"), m.desk_on("eDP-1")), (Some(ids[0]), Some(ids[1])));
+    assert_eq!((m.get(a).unwrap().desk, m.get(b).unwrap().desk), (ids[0], ids[2]));
+    assert!(m.desks().iter().any(|d| d.name == "Mail"));
+}
+
+#[test]
+fn a_model_saved_before_per_display_desks_comes_back() {
+    let mut m = model();
+    both(&mut m, "DP-1");
+    fn strip(v: &mut serde_json::Value) {
+        match v {
+            serde_json::Value::Object(o) => {
+                for k in ["display_desks", "display_homes", "primary", "owner", "key"] {
+                    o.remove(k);
+                }
+                o.values_mut().for_each(strip);
+            }
+            serde_json::Value::Array(a) => a.iter_mut().for_each(strip),
+            _ => {}
+        }
+    }
+    let mut v = serde_json::to_value(&m).unwrap();
+    strip(&mut v);
+    let back: Model = serde_json::from_value(v).unwrap();
+    assert_eq!(back.display_desks(), DisplayDesks::Shared);
+    assert_eq!(back.desks().len(), 4);
+    assert_eq!(back.desk_on("DP-1"), m.desk_on("DP-1"));
+}
+
+#[test]
+fn switching_modes_keeps_the_configured_names_of_unnamed_desks() {
+    // The four default Desks shared; the monitor configured with Work, Code.
+    let mut m = model();
+    m.sync_screens(&[geom("DP-1", MONITOR)], Some("DP-1"));
+    let mut work = geom("DP-1", MONITOR);
+    work.desks = vec![("Work".into(), Some("~/work".into())), ("Code".into(), None)];
+    let shared = [("Mail".to_string(), Some("~/Mail".to_string())), ("Build".to_string(), None)];
+    // The Desk it shows, "1", takes the monitor's first name and folder.
+    m.set_display_desks(DisplayDesks::PerDisplay, std::slice::from_ref(&work), &shared);
+    let names = |m: &Model| m.desks().iter().map(|d| (d.name.clone(), d.folder.clone())).collect::<Vec<_>>();
+    assert_eq!(names(&m), [("Work".into(), Some("~/work".into())), ("Code".into(), None)]);
+    // Back to one list: Desks named only by their place take the shared names.
+    let mut fresh = per_display();
+    fresh.sync_screens(std::slice::from_ref(&work), Some("DP-1"));
+    fresh.rename_desk(fresh.desks()[0].id, "1".into());
+    fresh.set_desk_folder(fresh.desks()[0].id, None);
+    fresh.set_display_desks(DisplayDesks::Shared, &[work], &shared);
+    assert_eq!(fresh.desks()[0].name, "Mail");
+    assert_eq!(fresh.desks()[0].folder.as_deref(), Some("~/Mail"));
+}
+
+#[test]
+fn switching_to_shared_desks_with_no_display_keeps_a_current_desk() {
+    let mut m = per_display();
+    both(&mut m, "eDP-1");
+    m.sync_screens(&[], None);
+    m.set_display_desks(DisplayDesks::Shared, &[], &[]);
+    assert!(m.desk(m.current_desk()).is_some());
+}
+
+#[test]
+fn a_display_coming_back_shows_its_desk_that_had_the_focus_meanwhile() {
+    let mut m = per_display();
+    both(&mut m, "eDP-1");
+    let monitor = m.row("DP-1");
+    m.focus_screen("DP-1");
+    m.show_desk(None, monitor[1]).unwrap();
+    let a = put(&mut m, "monitor", Rect::new(1600, 100, 800, 600));
+    m.show_desk(None, monitor[0]).unwrap();
+    // Unplugged, the laptop keeps Desk 2 (a window); its window takes the focus there.
+    m.sync_screens(&[geom("eDP-1", LAPTOP)], Some("eDP-1"));
+    m.show_desk(None, monitor[1]).unwrap();
+    m.focus(Some(a));
+    // Back: the monitor shows that Desk, not the one it showed last, and
+    // the window with the focus stays in sight.
+    both(&mut m, "eDP-1");
+    assert_eq!(m.desk_on("DP-1"), Some(monitor[1]));
+    assert!(m.is_shown(a));
 }
