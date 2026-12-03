@@ -132,6 +132,13 @@
         inherit (applicationCatalog) specialArgs;
         modules = [ inputs.calamares.nixosModules.default ];
       };
+      # Shared unfree package set with installedDefault's overlays, so checks
+      # inspecting unfree overlaid packages avoid a second full NixOS evaluation.
+      installedUnfreePkgs = import nixpkgs {
+        inherit system;
+        config.allowUnfree = true;
+        overlays = installedDefault.config.nixpkgs.overlays;
+      };
       # Googlebook construction is temporarily disabled. Its module, builders
       # and fixture remain in source, without configuration/package/check outputs.
       etc = installer.config.environment.etc;
@@ -511,8 +518,12 @@
         encrypted-boot-splash = import ./installer/genkan/nix/encrypted-splash-test.nix { inherit pkgs; };
         applications = applicationCatalog.check;
         discord-startup = import ./nix/discord-startup-test.nix {
-          inherit pkgs inputs applicationCatalog;
-          installed = installedDefault;
+          inherit
+            pkgs
+            inputs
+            applicationCatalog
+            installedUnfreePkgs
+            ;
         };
         uta-installation = import ./nix/uta-installation-test.nix {
           inherit pkgs applicationCatalog installer;
