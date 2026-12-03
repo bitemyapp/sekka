@@ -44,8 +44,7 @@ let
       else
         map (name: (sources.${app.source or "nixpkgs"} or applicationPkgs).${name} or null) app.packages;
   } catalog;
-  # Chromium and Electron apps use GNOME Keyring in every desktop but Plasma.
-  withKeyring = import ./keyring.nix {
+  catalogPackage = import ./catalog-package.nix {
     inherit lib;
     pkgs = applicationPkgs;
   };
@@ -65,7 +64,7 @@ let
     else
       map (
         name:
-        withKeyring app (
+        catalogPackage app (
           if (app.source or "nixpkgs") == "nixpkgs" && fromPrograms ? ${name} then
             fromPrograms.${name}
           else
