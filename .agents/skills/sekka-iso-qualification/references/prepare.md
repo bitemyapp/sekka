@@ -11,9 +11,11 @@
    `nix build .#iso --no-update-lock-file --out-link result-iso`. Store the
    build log and resulting store path. Do not change dependencies mid-run.
    Catalog entries with `"preload": false` in
-   `installer/genkan/rust/src/applications.json` (currently Uta) are not on
-   the media: Genkan downloads them, or compiles them in the live session's
-   RAM-backed store when no cache has that exact build. Before qualifying,
+   `installer/genkan/rust/src/applications.json` (currently Uta and
+   Antigravity) are not on the media: Genkan downloads them, or compiles them
+   in the live session's RAM-backed store when no cache has that exact build.
+   Antigravity's two packages are unfree, so Sekka's cache never has them:
+   they come from cache.numtide.com, about 0.9 GiB unpacked. Before qualifying,
    confirm cache.sekka.computer serves the candidate revision's Uta and its
    source; each line must end in 200:
 
