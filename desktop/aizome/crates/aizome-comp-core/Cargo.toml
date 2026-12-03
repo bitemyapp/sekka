@@ -25,6 +25,9 @@ sidestep-ui.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 smithay.workspace = true
+# Enables DisplayHandle::set_default_max_buffer_size without pulling in the C
+# libwayland-server backend (`system` stays off).
+wayland-server = { version = "0.31.14", default-features = false, features = ["libwayland_1_23"] }
 tracing.workspace = true
 tracing-subscriber = { version = "0.3", default-features = false, features = ["env-filter", "fmt", "ansi", "tracing-log", "std"] }
 png = "0.18"

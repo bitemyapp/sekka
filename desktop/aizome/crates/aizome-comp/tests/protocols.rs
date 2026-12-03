@@ -389,6 +389,44 @@ fn drag_and_drop_with_an_icon_and_actions() {
     let _ = a.conn.flush();
 }
 
+#[test]
+fn stalled_client_survives_queued_events() {
+    use std::os::unix::net::UnixStream;
+    use std::time::Duration;
+
+    let c = Compositor::start(Options::default());
+    let mut stream = UnixStream::connect(c.dir.join(&c.socket)).expect("connect to wayland socket");
+    stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    stream.set_write_timeout(Some(Duration::from_secs(10))).unwrap();
+
+    // Queue 25,000 wl_display.sync requests without reading any replies.
+    // Each sync produces wl_callback.done (12 B) + wl_display.delete_id (12 B)
+    // = 600 KB total: past the kernel socket buffer + 4 KiB default cap, but
+    // within the 1 MiB per-client cap.
+    const COUNT: u32 = 25_000;
+    let mut req = Vec::with_capacity(COUNT as usize * 12);
+    for i in 0..COUNT {
+        let new_id = 2 + i;
+        req.extend_from_slice(&1u32.to_ne_bytes());
+        req.extend_from_slice(&(12u32 << 16).to_ne_bytes());
+        req.extend_from_slice(&new_id.to_ne_bytes());
+    }
+    stream.write_all(&req).expect("stalled client should not be disconnected while writing");
+
+    let mut replies = vec![0u8; COUNT as usize * 24];
+    stream.read_exact(&mut replies).expect("stalled client should receive all queued replies without EOF");
+    let last_id = 2 + COUNT - 1;
+    let mut saw_last_done = false;
+    for chunk in replies.chunks_exact(12) {
+        let obj = u32::from_ne_bytes(chunk[0..4].try_into().unwrap());
+        let op = u32::from_ne_bytes(chunk[4..8].try_into().unwrap()) & 0xffff;
+        if obj == last_id && op == 0 {
+            saw_last_done = true;
+        }
+    }
+    assert!(saw_last_done, "missing wl_callback.done for final sync id {last_id}");
+}
+
 // ---- dispatch ---------------------------------------------------------------
 
 impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for Probe {
