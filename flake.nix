@@ -428,6 +428,20 @@
           runner = self.packages.${system}.runner;
         };
         pr-ci = import ./nix/pr-ci-test.nix { inherit pkgs; };
+        repo-guards = import ./nix/repo-guards-test.nix { inherit pkgs; };
+        overlay-contracts = import ./nix/overlay-contracts-test.nix {
+          inherit pkgs nixpkgs;
+          overlays = [
+            self.overlays.default
+          ]
+          ++ installedDefault.config.nixpkgs.overlays;
+          extraPackages = [
+            "discord"
+            "discord-ptb"
+            "discord-canary"
+            "discord-development"
+          ];
+        };
         ci-cache = import ./nix/ci-cache-test.nix {
           inherit pkgs;
           nixPackage = runnerNix;
