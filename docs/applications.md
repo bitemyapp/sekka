@@ -1,6 +1,6 @@
 # Optional applications
 
-The installer presents 37 choices with checkboxes, categories, search and short
+The installer presents 38 choices with checkboxes, categories, search and short
 descriptions. fish is no longer one of them: it comes with Aizome
 (`calamares.fish`; see DEVELOPERS.md), and systems that chose it keep it.
 Firefox starts selected. Empty selection is supported. The review screen lists
@@ -22,7 +22,7 @@ pins were selected on 2026-10-04:
 | Source | Pin | Use |
 | --- | --- | --- |
 | [NixOS/nixpkgs](https://github.com/NixOS/nixpkgs) | `a7868a727837f3c09cee2ce0ca671c76b1589fed` | Browsers, editors, terminals, developer tools, productivity, communication and media |
-| [Numtide llm-agents.nix](https://github.com/numtide/llm-agents.nix) | `372f0337e8170e55ff0c017cd43ab73b02a062ad` | Codex, ChatGPT, Claude Code, Claude Desktop, OpenCode and T3 Code |
+| [Numtide llm-agents.nix](https://github.com/numtide/llm-agents.nix) | `372f0337e8170e55ff0c017cd43ab73b02a062ad` | Codex, ChatGPT, Claude Code, Claude Desktop, OpenCode, T3 Code and Antigravity |
 | [oh-my-pi upstream](https://github.com/can1357/oh-my-pi) | Tracks `main`; exact revision in `flake.lock` | oh-my-pi |
 | [bitemyapp/superluminal-nix-linux](https://github.com/bitemyapp/superluminal-nix-linux) | `eacbc06314c5c590e2cc74d95d082911759b59f0` (1.0.7705.679-alpha), added 2026-10-16 | Superluminal |
 | [bitemyapp/tracy-flake](https://github.com/bitemyapp/tracy-flake), forked from [Quince-Pie/tracy-flake](https://github.com/Quince-Pie/tracy-flake) | `1f0bf6eaee8e965848274caa7f4ab6d2ff877f97` (0.14.1), added 2026-10-16 | Tracy Profiler |
@@ -36,6 +36,18 @@ is performed by the user after installation. oh-my-pi follows upstream `main`,
 including unreleased changes, so the nightly's `nix flake update` advances it
 without manually selecting release tags. The lock still pins every build to
 an exact revision; publication retains the nightly's checks and cache gates.
+
+Antigravity is one choice for two of numtide's packages: Google's desktop app
+(`antigravity-hub`, which installs the `antigravity` command and its launcher
+entry) and its terminal assistant (`antigravity-cli`, the `agy` command). Both
+repackage Google's Linux binaries, so the choice needs unfree-software consent.
+Its catalog entry has `preload: false`, as Uta's does: neither package is on
+the ISO, and choosing it, from the ISO too, needs a network connection. Sekka's
+binary cache publishes only what anyone may redistribute, so both come from
+numtide's cache (about 0.9 GiB unpacked), or are repackaged on the machine from
+Google's downloads when that cache lacks the locked build. `agy` skips its own
+updater in the read-only store; new versions arrive with Sekka's updates. The
+desktop app opens natively on Wayland.
 
 OrbStack is macOS-only. At the user's request its Linux replacement is Docker
 Engine + Compose. Thunderbird, KeePassXC and Gemini CLI are absent.
@@ -150,6 +162,8 @@ and logins, and what they sealed with the fixed key still opens.
 - **Signal** is left out: it records the keyring it used and stops if that
   changes.
 - **Bitwarden** reaches the keyring by itself.
+- **Antigravity** is left out: `agy` refuses a flag it doesn't know, and the
+  desktop app makes no use of `safeStorage`.
 - **The ISO:** its per-application closures carry the same wrapped packages, so
   offline installations find them on the medium.
 
