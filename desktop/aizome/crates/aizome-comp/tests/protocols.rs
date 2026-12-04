@@ -389,64 +389,69 @@ fn drag_and_drop_with_an_icon_and_actions() {
     let _ = a.conn.flush();
 }
 
-#[test]
-fn stalled_client_survives_queued_events() {
-    let c = Compositor::start(Options::default());
-    let mut stream = UnixStream::connect(c.dir.join(&c.socket)).expect("connect to wayland socket");
-    stream.set_write_timeout(Some(Duration::from_secs(10))).unwrap();
-
-    // Bound the client's send buffer so write_all() cannot return until the
-    // compositor has already read almost all requests and queued >500 KB of
-    // replies while this client has read nothing.
-    let sndbuf: libc::c_int = 16 * 1024;
+fn set_client_sndbuf(stream: &UnixStream, bytes: libc::c_int) {
     // Safety: valid socket fd and properly sized c_int option value.
     let rc = unsafe {
         libc::setsockopt(
             stream.as_raw_fd(),
             libc::SOL_SOCKET,
             libc::SO_SNDBUF,
-            (&raw const sndbuf).cast(),
-            std::mem::size_of_val(&sndbuf) as libc::socklen_t,
+            (&raw const bytes).cast(),
+            std::mem::size_of_val(&bytes) as libc::socklen_t,
         )
     };
     assert_eq!(rc, 0, "setsockopt(SO_SNDBUF): {}", std::io::Error::last_os_error());
+}
 
-    // Queue 25,000 wl_display.sync requests without reading any replies.
-    // Each sync produces wl_callback.done (12 B) + wl_display.delete_id (12 B)
-    // = 600 KB total: past the kernel socket buffer + 4 KiB default cap, but
-    // within the 1 MiB per-client cap.
-    const COUNT: u32 = 25_000;
-    let mut req = Vec::with_capacity(COUNT as usize * 12);
-    for i in 0..COUNT {
-        let new_id = 2 + i;
+fn sync_batch(start_id: u32, count: u32) -> Vec<u8> {
+    let mut req = Vec::with_capacity(count as usize * 12);
+    for i in 0..count {
+        let new_id = start_id + i;
         req.extend_from_slice(&1u32.to_ne_bytes());
         req.extend_from_slice(&(12u32 << 16).to_ne_bytes());
         req.extend_from_slice(&new_id.to_ne_bytes());
     }
+    req
+}
+
+#[test]
+fn stalled_client_survives_queued_events() {
+    let c = Compositor::start(Options::default());
+    // Let recovery's one-shot 300 ms GPU prewarm timer fire first so draining
+    // below cannot ride on it instead of the compositor's flush-retry timer.
+    std::thread::sleep(Duration::from_millis(350));
+
+    let mut stream = UnixStream::connect(c.dir.join(&c.socket)).expect("connect to wayland socket");
+    stream.set_write_timeout(Some(Duration::from_secs(10))).unwrap();
+
+    // Bound the client's send buffer so write_all() cannot return until the
+    // compositor has already read almost all requests and queued >850 KB of
+    // replies while this client has read nothing.
+    set_client_sndbuf(&stream, 16 * 1024);
+
+    // Queue 38,000 wl_display.sync requests without reading any replies.
+    // Each sync produces wl_callback.done (12 B) + wl_display.delete_id (12 B)
+    // = 912 KB total: past 2x the default kernel socket buffer + 4 KiB default
+    // cap (forcing >=2 retries), while still within the 1 MiB per-client cap.
+    const COUNT: u32 = 38_000;
+    let req = sync_batch(2, COUNT);
     stream.write_all(&req).expect("stalled client should not be disconnected while writing");
     // Ensure the compositor completes a loop iteration while the client is
     // still unread.
     let _ = c.request(Request::Version);
 
-    stream.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
+    // Drain all 912 KB with no client requests or IPC wakes: the compositor's
+    // flush-retry timer must flush the remaining userspace tail promptly,
+    // without waiting on the 1 s session supervision timer.
+    stream.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
+    let read_start = Instant::now();
     let mut replies = vec![0u8; COUNT as usize * 24];
-    let mut got = 0;
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while got < replies.len() {
-        match stream.read(&mut replies[got..]) {
-            Ok(0) => panic!("stalled client disconnected after {got}/{} reply bytes", replies.len()),
-            Ok(n) => got += n,
-            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
-                assert!(Instant::now() < deadline, "timed out waiting for remaining replies ({got}/{})", replies.len());
-                // wayland-backend's pure-Rust server does not poll EPOLLOUT, so
-                // wake the compositor loop to flush_clients() once space opens
-                // in the kernel socket buffer instead of waiting on timers.
-                let _ = c.request(Request::Version);
-            }
-            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-            Err(e) => panic!("reading replies after {got}/{}: {e}", replies.len()),
-        }
-    }
+    stream.read_exact(&mut replies).expect("stalled client should receive all queued replies promptly without EOF");
+    assert!(
+        read_start.elapsed() < Duration::from_millis(500),
+        "draining backed-up replies took {:?} (expected flush retry, not 1 s timer)",
+        read_start.elapsed()
+    );
     let last_id = 2 + COUNT - 1;
     let mut saw_last_done = false;
     for chunk in replies.chunks_exact(12) {
@@ -457,6 +462,43 @@ fn stalled_client_survives_queued_events() {
         }
     }
     assert!(saw_last_done, "missing wl_callback.done for final sync id {last_id}");
+
+    // Once caught up, closing cleanly must not log a backed-up disconnect.
+    drop(stream);
+    let _ = c.request(Request::Version);
+    assert!(
+        !c.log_text().contains("while outgoing Wayland buffer was backed up"),
+        "clean disconnect after catching up should not warn:\n{}",
+        c.log_text()
+    );
+}
+
+#[test]
+fn backed_up_client_overflow_logs_warning() {
+    let c = Compositor::start(Options::default());
+    let mut stream = UnixStream::connect(c.dir.join(&c.socket)).expect("connect to wayland socket");
+    stream.set_write_timeout(Some(Duration::from_secs(10))).unwrap();
+    set_client_sndbuf(&stream, 16 * 1024);
+
+    // First batch (600 KB replies) backs up the client without exceeding 1 MiB.
+    const FIRST: u32 = 25_000;
+    stream.write_all(&sync_batch(2, FIRST)).expect("first batch should fit in 1 MiB cap");
+    let _ = c.request(Request::Version);
+
+    // Second batch (720 KB more replies) overflows the 1 MiB per-client limit.
+    const SECOND: u32 = 30_000;
+    let err = stream.write_all(&sync_batch(2 + FIRST, SECOND)).expect_err("overflow should disconnect client");
+    assert!(
+        matches!(err.kind(), ErrorKind::BrokenPipe | ErrorKind::ConnectionReset),
+        "expected disconnect error, got {err:?}"
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !c.log_text().contains("client disconnected while outgoing Wayland buffer was backed up") {
+        assert!(Instant::now() < deadline, "missing backed-up disconnect warning in log:\n{}", c.log_text());
+        let _ = c.request(Request::Version);
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 // ---- dispatch ---------------------------------------------------------------

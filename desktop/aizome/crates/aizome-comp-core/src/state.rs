@@ -6,7 +6,9 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
+use std::io::ErrorKind;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use aizome_config::Settings;
@@ -17,7 +19,8 @@ use smithay::input::pointer::CursorImageStatus;
 use smithay::input::{Seat, SeatState};
 use smithay::output::Output;
 use smithay::reexports::calloop::generic::Generic;
-use smithay::reexports::calloop::{Interest, LoopHandle, LoopSignal, Mode, PostAction};
+use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
+use smithay::reexports::calloop::{Interest, LoopHandle, LoopSignal, Mode, PostAction, RegistrationToken};
 use smithay::reexports::wayland_server::backend::{ClientData, ClientId, DisconnectReason};
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::reexports::wayland_server::{Display, DisplayHandle};
@@ -72,6 +75,12 @@ use crate::stats::FrameStats;
 use crate::view::{View, WinView};
 use crate::{Rect, WinId};
 
+/// Retry interval when a client's socket returns `WouldBlock` on flush.
+/// `wayland-backend`'s pure-Rust server registers client sockets for reading
+/// only (never `EPOLLOUT`), so a short one-shot timer bounds how long queued
+/// events wait once a stalled client starts reading again.
+const FLUSH_RETRY: Duration = Duration::from_millis(16);
+
 /// Per-client data.
 #[derive(Default)]
 pub struct ClientState {
@@ -79,22 +88,34 @@ pub struct ClientState {
     /// Connected through a security context (a sandbox): no privileged
     /// protocols.
     pub security_context: Option<SecurityContext>,
+    /// The last flush hit `WouldBlock`: events remain queued in
+    /// `wayland-backend`'s outgoing buffer waiting for the client to read.
+    pub backed_up: AtomicBool,
 }
 
 impl ClientData for ClientState {
     fn initialized(&self, _client_id: ClientId) {}
     fn disconnected(&self, client_id: ClientId, reason: DisconnectReason) {
-        // A client cut off for a protocol error sees only a broken pipe:
-        // say here what it was.
-        if let DisconnectReason::ProtocolError(e) = reason {
-            warn!(
-                client = ?client_id,
-                "client disconnected for a protocol error: {}@{} error {}: {}",
-                e.object_interface,
-                e.object_id,
-                e.code,
-                e.message
-            );
+        match reason {
+            // A client cut off for a protocol error sees only a broken pipe:
+            // say here what it was.
+            DisconnectReason::ProtocolError(e) => {
+                warn!(
+                    client = ?client_id,
+                    "client disconnected for a protocol error: {}@{} error {}: {}",
+                    e.object_interface,
+                    e.object_id,
+                    e.code,
+                    e.message
+                );
+            }
+            DisconnectReason::ConnectionClosed if self.backed_up.load(Ordering::Relaxed) => {
+                warn!(
+                    client = ?client_id,
+                    "client disconnected while outgoing Wayland buffer was backed up"
+                );
+            }
+            DisconnectReason::ConnectionClosed => {}
         }
     }
 }
@@ -348,6 +369,10 @@ pub struct Aizome {
     /// sees must be followed by its release, whatever overlay comes up in
     /// between ([`State::forward_button`]).
     pub forwarded_buttons: HashSet<u32>,
+    /// One-shot timer armed while any Wayland client's flush hit `WouldBlock`.
+    flush_retry: Option<RegistrationToken>,
+    /// Scratch buffer of connected client ids reused by `flush_clients`.
+    flush_clients_buf: Vec<ClientId>,
 }
 
 impl State {
@@ -570,6 +595,8 @@ impl State {
             power: Default::default(),
             children: Default::default(),
             forwarded_buttons: HashSet::new(),
+            flush_retry: None,
+            flush_clients_buf: Vec::new(),
         };
         State { backend, az, lg: LogicHost::default() }
     }
@@ -603,8 +630,58 @@ impl State {
         self.redraw_due();
         self.check_lock();
         crate::protocols::screencopy::flush_pending(self);
-        if let Err(e) = self.az.dh.flush_clients() {
-            warn!("flushing clients: {e}");
+        self.flush_clients();
+    }
+
+    /// Flushes outgoing Wayland buffers per client. When any client's socket
+    /// returns `WouldBlock`, marks it as backed up and arms a short one-shot
+    /// retry timer so queued events drain promptly once the client reads again.
+    fn flush_clients(&mut self) {
+        let mut backend = self.az.dh.backend_handle();
+        let mut clients = std::mem::take(&mut self.az.flush_clients_buf);
+        clients.clear();
+        // `with_all_clients` holds the backend lock, so collect ids first.
+        backend.with_all_clients(|id| clients.push(id.clone()));
+
+        let mut any_backed_up = false;
+        for id in clients.drain(..) {
+            let backed_up = match backend.flush(Some(id.clone())) {
+                Ok(()) => false,
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                    any_backed_up = true;
+                    true
+                }
+                Err(e) if matches!(e.kind(), ErrorKind::BrokenPipe | ErrorKind::ConnectionReset) => {
+                    // Leave `backed_up` intact until `disconnected()` runs so a
+                    // client dropped while backed up still logs why.
+                    continue;
+                }
+                Err(e) => {
+                    warn!(client = ?id, "flushing client: {e}");
+                    continue;
+                }
+            };
+            if let Ok(data) = backend.get_client_data(id)
+                && let Some(cs) = (&*data as &dyn std::any::Any).downcast_ref::<ClientState>()
+            {
+                cs.backed_up.store(backed_up, Ordering::Relaxed);
+            }
+        }
+        self.az.flush_clients_buf = clients;
+
+        if any_backed_up {
+            if self.az.flush_retry.is_none() {
+                self.az.flush_retry = self
+                    .az
+                    .lh
+                    .insert_source(Timer::from_duration(FLUSH_RETRY), |_, _, state: &mut State| {
+                        state.az.flush_retry = None;
+                        TimeoutAction::Drop
+                    })
+                    .ok();
+            }
+        } else if let Some(token) = self.az.flush_retry.take() {
+            self.az.lh.remove(token);
         }
     }
 
