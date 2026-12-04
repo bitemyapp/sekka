@@ -138,6 +138,9 @@ struct Scrolled {
     /// The shown tab is kept in sight as titles change, until the strip is
     /// scrolled by hand.
     following: bool,
+    /// Last laid-out end counters and width, persisted across view rebuilds
+    /// so unchanged rebuilds do not emit spurious damage.
+    painted: Option<(Count, Count, f64)>,
 }
 
 impl TabStrip {
@@ -248,10 +251,14 @@ impl Widget for TabStrip {
             let from = last.map_or(0, |i| i + 1);
             after = Count { tabs: n - from, rang: self.bells.iter().skip(from).any(|rang| *rang), reach: counter };
         }
-        if (before, after, view) != (self.before, self.after, self.width) {
+        let layout = (before, after, view);
+        let st = cx.state::<Scrolled>();
+        let changed = st.painted.is_some_and(|previous| previous != layout);
+        st.painted = Some(layout);
+        if changed {
             cx.invalidate_rect(Rect::new(0.0, 0.0, view, height));
         }
-        (self.before, self.after, self.width) = (before, after, view);
+        (self.before, self.after, self.width) = layout;
         for (i, start) in starts.iter().enumerate() {
             let tab_height = cx.child_size(i).height;
             cx.place_child(i, Point::new(start - offset, ((height - tab_height) / 2.0).round()));
