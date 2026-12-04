@@ -347,6 +347,7 @@ pub struct Scroll<Msg> {
     pub(crate) common: Common,
     dir: Direction,
     child: RawElement,
+    on_scroll_by: Option<MsgMap<Vec2>>,
     _m: PhantomData<fn() -> Msg>,
 }
 
@@ -357,6 +358,7 @@ pub fn scroll<Msg>(child: impl Into<Element<Msg>>) -> Scroll<Msg> {
         common: Common::sized(Length::Fill, Length::Fill),
         dir: Direction::Vertical,
         child: child.into().raw,
+        on_scroll_by: None,
         _m: PhantomData,
     }
 }
@@ -374,12 +376,27 @@ impl<Msg> Scroll<Msg> {
     pub fn both(self) -> Self {
         self.direction(Direction::Both)
     }
+
+    /// Report how far input or a request to reveal a child moved the scroll
+    /// offset, after clamping to the viewport. Positive values scroll toward
+    /// the end of the content.
+    pub fn on_scroll_by(mut self, f: impl Fn(Vec2) -> Msg + 'static) -> Self
+    where
+        Msg: Send + 'static,
+    {
+        self.on_scroll_by = Some(MsgMap::new(f));
+        self
+    }
 }
 
 impl<Msg> From<Scroll<Msg>> for Element<Msg> {
     fn from(s: Scroll<Msg>) -> Element<Msg> {
         Element::from_raw(RawElement {
-            widget: Box::new(ScrollWidget { dir: s.dir, shrink_height: s.common.height == Length::Shrink }),
+            widget: Box::new(ScrollWidget {
+                dir: s.dir,
+                shrink_height: s.common.height == Length::Shrink,
+                on_scroll_by: s.on_scroll_by,
+            }),
             common: s.common,
             children: vec![s.child],
         })
@@ -389,6 +406,21 @@ impl<Msg> From<Scroll<Msg>> for Element<Msg> {
 struct ScrollWidget {
     dir: Direction,
     shrink_height: bool,
+    on_scroll_by: Option<MsgMap<Vec2>>,
+}
+
+impl ScrollWidget {
+    fn scroll_input<T>(&self, cx: &mut EventCx, f: impl FnOnce(&Scroller, &mut EventCx) -> T) -> T {
+        let scroller = Scroller { dir: self.dir };
+        let Some(report) = &self.on_scroll_by else { return f(&scroller, cx) };
+        let before = cx.state::<ScrollState>().offset;
+        let result = f(&scroller, cx);
+        let moved = cx.state::<ScrollState>().offset - before;
+        if moved != Vec2::ZERO {
+            cx.emit_any(report.make(moved));
+        }
+        result
+    }
 }
 
 impl Widget for ScrollWidget {
@@ -458,11 +490,11 @@ impl Widget for ScrollWidget {
     }
 
     fn event(&mut self, cx: &mut EventCx, event: &Event) -> Status {
-        Scroller { dir: self.dir }.event(cx, event)
+        self.scroll_input(cx, |scroller, cx| scroller.event(cx, event))
     }
 
     fn reveal(&mut self, cx: &mut EventCx, rect: Rect) -> bool {
-        Scroller { dir: self.dir }.reveal(cx, rect)
+        self.scroll_input(cx, |scroller, cx| scroller.reveal(cx, rect))
     }
 
     fn semantics(&self) -> Option<Semantics> {

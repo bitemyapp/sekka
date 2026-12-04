@@ -153,6 +153,23 @@ fn hovering_redraws_only_what_it_touches() {
 }
 
 #[test]
+fn losing_the_native_pointer_cancels_the_press() {
+    use aizome_kit::sidestep_ui::PointerButton;
+    let mut h = Harness::new(Probe::new(controls));
+    let w = h.window();
+    let one = h.find_id(w, "one").unwrap().center();
+    let two = h.find_id(w, "two").unwrap().center();
+    h.press(w, one, PointerButton::Left, 1);
+    h.move_to(w, two);
+    h.take_damage(w);
+    h.leave(w);
+    assert!(h.take_damage(w).iter().any(|r| r.contains(one)), "the pressed button repaints after cancellation");
+    h.enter(w, two);
+    h.click(w, two);
+    assert_eq!(h.program().log, [Msg::Named("two")]);
+}
+
+#[test]
 fn toggling_redraws_the_switch_and_nothing_else() {
     let mut h = Harness::new(Probe::new(controls));
     let w = h.window();

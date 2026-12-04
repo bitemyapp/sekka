@@ -48,7 +48,8 @@ NeXTSTEP and IRIX:
   apart (**Super + Ctrl + ↑** shows them all).
 - Drag the strip along the Deskbar's top to stand it at the left or right,
   and its inner edge to make it wider, slimmer or icons only. Right-click
-  the strip for its named sizes.
+  the strip for its named sizes. Drag an app up or down the Deskbar and
+  the others make room where it will land.
 - **Super** is the command key in every app (**Super + C**, **Super + V**),
   and the terminal opens in fish.
 - Each keyboard keeps its own modifier keys, Caps Lock and Compose key. When
