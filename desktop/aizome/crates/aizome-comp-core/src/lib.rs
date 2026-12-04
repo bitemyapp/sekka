@@ -56,6 +56,7 @@ pub mod thumbs;
 pub mod timers;
 pub mod view;
 pub mod watchdog;
+pub mod xwayland;
 
 pub use aizome_config;
 pub use aizome_ipc;
@@ -239,6 +240,7 @@ pub fn run() -> ExitCode {
     }) {
         error!("event loop: {e}");
     }
+    xwayland::shutdown(&mut state);
     session::stop_children(&mut state.az);
     info!("bye");
     ExitCode::SUCCESS

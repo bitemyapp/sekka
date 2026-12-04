@@ -341,13 +341,13 @@ fn update_primary_outputs(az: &Aizome, output: &Output, states: &RenderElementSt
     let compare = smithay::backend::renderer::element::default_primary_scanout_output_compare;
     for m in az.windows.values() {
         m.window.with_surfaces(|surface, data| {
-            update_surface_primary_scanout_output(surface, output, data, states, compare);
+            update_surface_primary_scanout_output(surface, output, data, None, states, compare);
         });
     }
     let map = layer_map_for_output(output);
     for layer in map.layers() {
         layer.with_surfaces(|surface, data| {
-            update_surface_primary_scanout_output(surface, output, data, states, compare);
+            update_surface_primary_scanout_output(surface, output, data, None, states, compare);
         });
     }
 }
@@ -393,14 +393,14 @@ pub fn take_feedback(az: &Aizome, output: &Output, states: &RenderElementStates)
     for m in az.windows.values() {
         if m.view.shown {
             m.window.take_presentation_feedback(&mut feedback, surface_primary_scanout_output, |surface, _| {
-                surface_presentation_feedback_flags_from_states(surface, states)
+                surface_presentation_feedback_flags_from_states(surface, None, states)
             });
         }
     }
     let map = layer_map_for_output(output);
     for layer in map.layers() {
         layer.take_presentation_feedback(&mut feedback, surface_primary_scanout_output, |surface, _| {
-            surface_presentation_feedback_flags_from_states(surface, states)
+            surface_presentation_feedback_flags_from_states(surface, None, states)
         });
     }
     feedback

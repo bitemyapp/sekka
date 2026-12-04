@@ -70,6 +70,7 @@ impl WinitBackend {
                 subpixel: Subpixel::Unknown,
                 make: "Aizome".into(),
                 model: "Winit".into(),
+                serial_number: "Unknown".into(),
             },
         );
         output.add_mode(mode);

@@ -192,6 +192,7 @@ impl<R: BlurRenderer> RenderElement<R> for BlurElement {
         dst: Rectangle<i32, Physical>,
         damage: &[Rectangle<i32, Physical>],
         _opaque_regions: &[Rectangle<i32, Physical>],
+        _cache: Option<&smithay::utils::user_data::UserDataMap>,
     ) -> Result<(), R::Error> {
         R::draw_blur(frame, self, dst, damage)
     }
@@ -252,14 +253,14 @@ impl BlurRenderer for smithay::backend::renderer::multigpu::MultiRenderer<'_, '_
         Self: 'frame,
     {
         use smithay::backend::renderer::multigpu::MultiTexture;
-        let Some(node) = blur.render_node else { return Ok(()) };
         let id = frame.context_id();
+        let gles: &mut GlesFrame<'_, '_> = frame.as_mut();
+        let gles_id = gles.context_id();
         let mask = with_renderer_surface_state(&blur.surface, |s| {
-            s.texture::<MultiTexture>(id).and_then(|t| t.get::<GbmGles>(&node))
+            s.texture::<MultiTexture>(id).and_then(|t| t.get::<GbmGles>(&gles_id))
         })
         .flatten();
         if let Some(mask) = mask {
-            let gles: &mut GlesFrame<'_, '_> = frame.as_mut();
             if let Err(e) = draw_gles(gles, blur, &mask, dst, damage) {
                 tracing::debug!("blur: {e}");
             }
