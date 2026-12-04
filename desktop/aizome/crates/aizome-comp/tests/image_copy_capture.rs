@@ -367,6 +367,54 @@ fn a_second_frame_replaces_the_first() {
     cap.finish(&frame, Duration::from_secs(5)).expect("a frame after");
 }
 
+/// A test's hold on a frame in flight (`debug-hold-copy`): a session's
+/// first frame is copied but not ready until released. One its client
+/// destroys meanwhile, as the portal once did when its stream paused, is
+/// never answered, and the session's next frame waits for a change: its
+/// first was shown already.
+#[test]
+fn a_held_first_frame_is_ready_once_released() {
+    use aizome_ipc::{CopyHold, Request, Response};
+    let c = start("pixman");
+    let (client, r) = window(&c, "org.test.capture");
+    let (x, y) = ((r.x + 150) as u32, (r.y + 100) as u32);
+    let hold = |what| match c.request(Request::DebugHoldCopy { what }) {
+        Response::Message { message } => message,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(hold(CopyHold::State), "off");
+    // Nothing held: a release only disarms.
+    assert_eq!(hold(CopyHold::Release), "off");
+    assert_eq!(hold(CopyHold::Hold), "armed");
+    let mut cap = Capturer::new(&c);
+    let session = cap.output_session();
+    let frame = cap.start(&session);
+    assert!(cap.finish(&frame, Duration::from_millis(400)).is_none(), "the held frame came");
+    assert_eq!(hold(CopyHold::State), "holding");
+    assert_eq!(hold(CopyHold::Release), "off");
+    let pic = cap.finish(&frame, Duration::from_secs(5)).expect("the frame released");
+    assert!(near(pic.px(x, y), rgb(BLUE)), "{:?}", pic.px(x, y));
+    assert_eq!(cap.heard.damage, vec![(0, 0, 1280, 800)]);
+    // Only the next session's first frame was held.
+    let frame = cap.start(&session);
+    client.send(Cmd::Color(ORANGE));
+    cap.finish(&frame, Duration::from_secs(5)).expect("a later frame, not held");
+
+    let session = cap.output_session();
+    assert_eq!(hold(CopyHold::Hold), "armed");
+    let held = cap.start(&session);
+    assert!(cap.finish(&held, Duration::from_millis(400)).is_none(), "the held frame came");
+    assert_eq!(hold(CopyHold::State), "holding");
+    held.destroy();
+    let frame = cap.start(&session);
+    assert_eq!(hold(CopyHold::Release), "off");
+    assert!(cap.finish(&frame, Duration::from_millis(400)).is_none(), "a frame without a change");
+    assert!(!cap.heard.answered.contains(&held.id()), "the destroyed frame was answered");
+    client.send(Cmd::Color(GREEN));
+    let pic = cap.finish(&frame, Duration::from_secs(5)).expect("a frame after the change");
+    assert!(near(pic.px(x, y), rgb(GREEN)), "{:?}", pic.px(x, y));
+}
+
 /// Under GLES on a render node: the device and the modifiers on offer,
 /// and frames rendered into a dmabuf on the GPU, upright, one per change.
 #[test]

@@ -195,6 +195,10 @@ impl State {
                 std::thread::sleep(std::time::Duration::from_secs(seconds.min(60) as u64));
                 Response::Ok
             }
+            Request::DebugHoldCopy { what } => {
+                let message = crate::protocols::image_copy_capture::debug_hold(self, what).to_string();
+                Response::Message { message }
+            }
             Request::Recovery { .. }
             | Request::RecoveryState
             | Request::RecoveryAction { .. }

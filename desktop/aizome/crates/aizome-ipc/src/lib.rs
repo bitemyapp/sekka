@@ -438,6 +438,16 @@ pub enum Request {
     DebugStall {
         seconds: u32,
     },
+    /// A test's hold on a frame in flight: the next capture session's
+    /// first frame (ext-image-copy-capture: screen sharing) is copied but
+    /// not said to be ready until released, so that a test can make the
+    /// capturing client act meanwhile (the session checks pause the
+    /// portal's stream then). Nothing is held unless asked, and a release
+    /// with nothing held disarms. → [`Response::Message`]: the hold's
+    /// state, `off`, `armed` (no frame copied yet) or `holding`.
+    DebugHoldCopy {
+        what: CopyHold,
+    },
     /// Lets the person pick an area with the screenshot picker (drag over
     /// an area, click for the whole display under the pointer, Space and a
     /// click for a window, Esc to give up), and reports the pick to
@@ -525,6 +535,18 @@ pub enum PickTarget {
     Display,
     /// A window, with Space and a click.
     Window,
+}
+
+/// What [`Request::DebugHoldCopy`] does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CopyHold {
+    /// Holds the next capture session's first frame.
+    Hold,
+    /// Only says what the hold is doing.
+    State,
+    /// Lets the frame held be ready.
+    Release,
 }
 
 /// A screen or window being shared.

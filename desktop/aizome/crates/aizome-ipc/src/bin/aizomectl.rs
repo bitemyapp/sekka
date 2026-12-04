@@ -6,8 +6,8 @@
 use std::process::ExitCode;
 
 use aizome_ipc::{
-    AppSel, Client, Event, IdleHolder, IdleInhibitorInfo, OutputInfo, Percentiles, PickTarget, Rect, Request, Response,
-    Side, Synthetic, Transform, WindowInfo,
+    AppSel, Client, CopyHold, Event, IdleHolder, IdleInhibitorInfo, OutputInfo, Percentiles, PickTarget, Rect, Request,
+    Response, Side, Synthetic, Transform, WindowInfo,
 };
 
 const USAGE: &str = "\
@@ -98,6 +98,10 @@ recovery (what Ctrl+Alt+Del opens)
                                 connection), the one that typed last marked *
   debug-stall SECONDS           block the compositor's main loop (at most
                                 60 s) to try the watchdog
+  debug-hold-copy [hold|state|release]
+                                hold the next screen-sharing session's first
+                                frame, copied but not ready, until released
+                                (for tests); says the hold's state
 
 input (through the compositor's own paths, for tests and scripts)
   input motion X Y | click [BUTTON] | button BUTTON [down|up]
@@ -449,6 +453,14 @@ fn parse(command: &str, mut args: Vec<String>) -> Result<Request, String> {
             need(&args, 1, "how many seconds")?;
             Request::DebugStall { seconds: args[0].parse().map_err(|_| format!("not a number: {}", args[0]))? }
         }
+        "debug-hold-copy" => Request::DebugHoldCopy {
+            what: match args.first().map(String::as_str) {
+                None | Some("hold") => CopyHold::Hold,
+                Some("state") => CopyHold::State,
+                Some("release") => CopyHold::Release,
+                Some(o) => return Err(format!("{o}: hold, state or release")),
+            },
+        },
         "recovery" => match args.first().map(String::as_str) {
             None => Request::Recovery { state: None },
             Some("on") => Request::Recovery { state: Some(true) },
@@ -1154,6 +1166,10 @@ mod tests {
         assert_eq!(p("shares", &[]), Request::Shares);
         assert_eq!(p("stop-share", &[]), Request::StopShare { id: None });
         assert_eq!(p("stop-share", &["4"]), Request::StopShare { id: Some(4) });
+        assert_eq!(p("debug-hold-copy", &[]), Request::DebugHoldCopy { what: CopyHold::Hold });
+        assert_eq!(p("debug-hold-copy", &["state"]), Request::DebugHoldCopy { what: CopyHold::State });
+        assert_eq!(p("debug-hold-copy", &["release"]), Request::DebugHoldCopy { what: CopyHold::Release });
+        assert!(parse("debug-hold-copy", vec!["later".into()]).is_err());
     }
 
     #[test]
