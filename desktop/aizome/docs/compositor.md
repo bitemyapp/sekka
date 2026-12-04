@@ -89,11 +89,12 @@ without one). Once its Wayland socket and IPC are up the compositor:
   in `session.rs`, and a test keeps the unit's list equal to them);
 - tells systemd it's ready (`READY=1` on `$NOTIFY_SOCKET`) and starts
   `aizome-session.target` (bound to `graphical-session.target`);
-- starts `xwayland-satellite :N` (a free display, exported as `DISPLAY`)
-  and `aizome-shell` when they're on PATH, restarting them with backoff
-  (1 s doubling to 30 s, reset after a minute's run); `aizomectl reload
-  --shell` starts a new shell beside the running one, which takes over its
-  surfaces in the same frame and its notifications (`docs/reload.md`);
+- prepares native XWayland on a free `:N` display (exported as `DISPLAY`;
+  lazy socket-activated by default, `--eager-xwayland` to spawn upfront) and
+  starts `aizome-shell` when on PATH, restarting with backoff (1 s doubling
+  to 30 s, reset after a minute's run); `aizomectl reload --shell` starts a
+  new shell beside the running one, which takes over its surfaces in the same
+  frame and its notifications (`docs/reload.md`);
 - runs the command after `--`, if any.
 
 `aizome-update.path` watches `/run/current-system`: after `nixos-rebuild

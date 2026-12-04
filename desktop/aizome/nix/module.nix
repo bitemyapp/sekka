@@ -556,7 +556,7 @@ in
     environment.systemPackages = [
       cfg.package
       pkgs.foot
-      pkgs.xwayland-satellite
+      pkgs.xwayland
       pkgs.wl-clipboard
       pkgs.xdg-utils
       pkgs.adwaita-icon-theme
@@ -703,7 +703,7 @@ in
       {
         session = lib.mapAttrs (_: lib.mkDefault) (
           {
-            # The compositor, shell, Xwayland and xwayland-satellite: about
+            # The compositor, shell and native Xwayland (socket-activated): about
             # 800 MiB of heap, mapped code and the shell's shared buffers.
             "aizome.service" = 1024;
             "aizome-portal.service" = 32;

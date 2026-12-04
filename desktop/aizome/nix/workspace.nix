@@ -27,14 +27,16 @@ let
     "apps/yukimi/crates"
     "apps/hotaru/crates"
   ];
-  crates = lib.concatMap (
-    parent:
-    lib.mapAttrsToList (name: _: "${parent}/${name}") (
-      lib.filterAttrs (
-        name: type: type == "directory" && builtins.pathExists (sekka + "/${parent}/${name}/Cargo.toml")
-      ) (builtins.readDir (sekka + "/${parent}"))
-    )
-  ) parents;
+  crates =
+    lib.concatMap (
+      parent:
+      lib.mapAttrsToList (name: _: "${parent}/${name}") (
+        lib.filterAttrs (
+          name: type: type == "directory" && builtins.pathExists (sekka + "/${parent}/${name}/Cargo.toml")
+        ) (builtins.readDir (sekka + "/${parent}"))
+      )
+    ) parents
+    ++ [ "desktop/aizome/smithay" ];
   # Each crate inherits from the nearest of these.
   roots = [
     "desktop/aizome/sukumo"

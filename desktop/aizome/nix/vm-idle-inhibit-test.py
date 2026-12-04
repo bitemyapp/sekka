@@ -358,8 +358,8 @@ with subtest("VLC playing holds idleness off; paused, and killed, it lets it com
     user("aizomectl input key return")
     until("the question answered", lambda: not any("Privacy" in w["title"] for w in windows()))
     vlc = until("VLC's window", lambda: window("vlc"))
-    # An X11 client: its window is xwayland-satellite's.
-    assert "xwayland-satel" in machine.succeed(f"cat /proc/{vlc['pid']}/comm"), vlc
+    # Native XWayland reports the real X11 client PID via _NET_WM_PID / XRes.
+    assert "vlc" in machine.succeed(f"cat /proc/{vlc['pid']}/comm"), vlc
     until("VLC on the bus", lambda: "org.mpris.MediaPlayer2.vlc" in user("busctl --user list --no-pager"))
     until("VLC playing", lambda: playing("vlc"), timeout=60)
     stays_awake("VLC playing")
@@ -495,7 +495,7 @@ with subtest("Chromium as an X11 client has only the screen saver to ask, and it
     user(f"aizomectl spawn {CHROMIUM} --ozone-platform=x11 {PAGE}")
     until("the page", lambda: page().startswith("paused"), timeout=120)
     chromium = until("Chromium's window", lambda: window("chromium-browser"))
-    assert "xwayland-satel" in machine.succeed(f"cat /proc/{chromium['pid']}/comm"), chromium
+    assert "chrom" in machine.succeed(f"cat /proc/{chromium['pid']}/comm"), chromium
     press("p")
     until("Chromium playing", page_playing)
     stays_awake("Chromium playing as an X11 client")
