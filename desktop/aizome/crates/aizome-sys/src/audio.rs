@@ -927,8 +927,12 @@ fn run(
     stop: Stop,
 ) {
     let commands = Rc::new(commands);
+    const INITIAL_BACKOFF: Duration = Duration::from_secs(2);
+    const MAX_BACKOFF: Duration = Duration::from_secs(30);
+    let mut backoff = INITIAL_BACKOFF;
     while !stop.stopped() {
-        match session(server.as_deref(), &model, &commands, &eventfd, &stop) {
+        let mut connected = false;
+        match session(server.as_deref(), &model, &commands, &eventfd, &stop, &mut connected) {
             Ok(()) => {}
             Err(error) => log::debug!("aizome-sys: sound server: {error}"),
         }
@@ -937,13 +941,15 @@ fn run(
         while let Ok(command) = commands.try_recv() {
             drop(command);
         }
-        // Wait a little before reconnecting (pipewire-pulse restarting).
-        for _ in 0..10 {
-            if stop.stopped() {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(200));
+        if connected {
+            backoff = INITIAL_BACKOFF;
         }
+        // Wait before reconnecting (pipewire-pulse restarting, or absent);
+        // backs off when no server is running, and wakes at once on stop.
+        if stop.wait_timeout(backoff) {
+            return;
+        }
+        backoff = (backoff * 2).min(MAX_BACKOFF);
     }
 }
 
@@ -953,8 +959,13 @@ fn session(
     commands: &Rc<mpsc::Receiver<Command>>,
     eventfd: &Arc<OwnedFd>,
     stop: &Stop,
+    connected: &mut bool,
 ) -> Result<()> {
     let mut mainloop = Mainloop::new().ok_or_else(|| Error::Failed("no PulseAudio main loop".into()))?;
+    let stop_fd = stop.fd();
+    let _stop_io = stop_fd.as_ref().and_then(|fd| {
+        mainloop.new_io_event(fd.as_raw_fd(), pulse::mainloop::events::io::FlagSet::INPUT, Box::new(|_, _, _| {}))
+    });
     let mut proplist = Proplist::new().ok_or_else(|| Error::Failed("no proplist".into()))?;
     let _ = proplist.set_str(pulse::proplist::properties::APPLICATION_NAME, "Aizome");
     let _ = proplist.set_str(pulse::proplist::properties::APPLICATION_ID, "org.sekka.Aizome");
@@ -979,7 +990,10 @@ fn session(
             }
         }
         match context.borrow().get_state() {
-            State::Ready => break,
+            State::Ready => {
+                *connected = true;
+                break;
+            }
             State::Failed | State::Terminated => {
                 return Err(Error::Unavailable("the sound server".into()));
             }

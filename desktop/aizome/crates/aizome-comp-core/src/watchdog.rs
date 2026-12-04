@@ -84,11 +84,25 @@ pub fn start(state: &mut State) {
         .spawn(move || watch(capture_at, deadline));
 }
 
+/// How long to wait before checking the beat again: while healthy, sleep
+/// until the earliest moment `quiet` could reach [`STALL_LOG`]; while
+/// stalled, check every 250 ms to notice recovery and hit `capture_at`.
+fn next_wait(stalled: bool, captured: bool, quiet: Duration, capture_at: Duration) -> Duration {
+    if !stalled {
+        STALL_LOG.saturating_sub(quiet).max(Duration::from_millis(50))
+    } else if !captured {
+        capture_at.saturating_sub(quiet).clamp(Duration::from_millis(50), Duration::from_millis(250))
+    } else {
+        Duration::from_millis(250)
+    }
+}
+
 fn watch(capture_at: Duration, deadline: Option<Duration>) {
     let mut stalled_since: Option<u64> = None;
     let mut captured = false;
+    let mut sleep_for = STALL_LOG;
     loop {
-        std::thread::sleep(Duration::from_millis(250));
+        std::thread::sleep(sleep_for);
         let beat = BEAT.load(Ordering::Relaxed);
         let now = now_ms();
         let quiet = Duration::from_millis(now.saturating_sub(beat));
@@ -116,6 +130,7 @@ fn watch(capture_at: Duration, deadline: Option<Duration>) {
             }
             _ => {}
         }
+        sleep_for = next_wait(stalled_since.is_some(), captured, quiet, capture_at);
     }
 }
 
@@ -274,5 +289,18 @@ mod tests {
         assert!(super::CAPTURED.load(std::sync::atomic::Ordering::SeqCst));
         let bt = super::BACKTRACE.lock().unwrap().take().expect("a backtrace");
         assert!(format!("{bt}").contains("a_signal_captures_this_threads_backtrace"), "{bt}");
+    }
+
+    #[test]
+    fn next_wait_sleeps_until_stall_threshold_when_healthy() {
+        use std::time::Duration;
+        let capture = Duration::from_secs(6);
+        assert_eq!(super::next_wait(false, false, Duration::ZERO, capture), super::STALL_LOG);
+        assert_eq!(super::next_wait(false, false, Duration::from_millis(1000), capture), Duration::from_millis(1000));
+        assert_eq!(super::next_wait(false, false, Duration::from_millis(1990), capture), Duration::from_millis(50));
+        // Once stalled, check every 250 ms until capture_at, then 250 ms for recovery.
+        assert_eq!(super::next_wait(true, false, Duration::from_secs(2), capture), Duration::from_millis(250));
+        assert_eq!(super::next_wait(true, false, Duration::from_millis(5900), capture), Duration::from_millis(100));
+        assert_eq!(super::next_wait(true, true, Duration::from_secs(7), capture), Duration::from_millis(250));
     }
 }
