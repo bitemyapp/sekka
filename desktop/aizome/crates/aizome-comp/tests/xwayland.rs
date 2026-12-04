@@ -1,0 +1,1596 @@
+//! End-to-end headless XWayland, X11WM, XDND, INCR clipboard, and crash
+//! recovery integration tests against a real `aizome` compositor + real
+//! `Xwayland` binary.
+
+mod common;
+
+use std::io::{Read, Write};
+use std::os::fd::AsFd;
+use std::os::unix::net::UnixStream;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use aizome_ipc::{Request, Synthetic};
+use common::{Compositor, Options, Spec, assert_px, centre, dispatch_round, rgb};
+use wayland_client::globals::{GlobalListContents, registry_queue_init};
+use wayland_client::protocol::{
+    wl_buffer, wl_compositor, wl_data_device, wl_data_device_manager, wl_data_offer, wl_data_source, wl_pointer,
+    wl_registry, wl_seat, wl_shm, wl_shm_pool, wl_surface,
+};
+use wayland_client::{Connection, Dispatch, EventQueue, QueueHandle, WEnum};
+use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
+use x11rb::connection::Connection as XConnection;
+use x11rb::protocol::Event as XEvent;
+use x11rb::protocol::xproto::{
+    Atom, AtomEnum, ClientMessageEvent, ConnectionExt as _,
+    CreateGCAux, CreateWindowAux, EventMask, PropMode, Property, Rectangle as XRect, SelectionNotifyEvent,
+    Window as XWindow, WindowClass,
+};
+use x11rb::rust_connection::RustConnection;
+use x11rb::wrapper::ConnectionExt as _;
+
+fn xwayland_opts(extra: &[&str]) -> Options<'static> {
+    let mut args = vec!["--with-xwayland"];
+    for a in extra {
+        // Only static slices used here.
+        match *a {
+            "--eager-xwayland" => args.push("--eager-xwayland"),
+            _ => {}
+        }
+    }
+    let leaked: &'static [&'static str] = Box::leak(args.into_boxed_slice());
+    Options { outputs: &["1280x800@1"], renderer: Some("pixman"), args: leaked, ..Default::default() }
+}
+
+/// Strips ANSI SGR escape sequences (`\x1b[...m`) from tracing log output.
+fn strip_ansi(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' && chars.peek() == Some(&'[') {
+            chars.next();
+            for ch in chars.by_ref() {
+                if ch.is_ascii_alphabetic() {
+                    break;
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Parses `display=:N` (or `display=":N"`) from `aizome`'s startup log.
+fn wait_display(c: &Compositor) -> String {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        let log = strip_ansi(&c.log_text());
+        for line in log.lines() {
+            if let Some(idx) = line.find("display=") {
+                let rest = line[idx + "display=".len()..].trim_start_matches('"');
+                if rest.starts_with(':') {
+                    let end = rest.find(|ch: char| ch == '"' || ch.is_whitespace()).unwrap_or(rest.len());
+                    return rest[..end].to_string();
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    panic!("DISPLAY not found in aizome log:\n{}", c.log_text());
+}
+
+/// Finds direct child PIDs of `parent_pid` whose `/proc/<pid>/comm` is `Xwayland`.
+fn find_xwayland_children(parent_pid: u32) -> Vec<u32> {
+    let mut out = Vec::new();
+    let Ok(entries) = std::fs::read_dir("/proc") else { return out };
+    for entry in entries.flatten() {
+        let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else { continue };
+        let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else { continue };
+        let Some(rparen) = stat.rfind(')') else { continue };
+        let after = stat[rparen + 1..].trim();
+        let mut fields = after.split_whitespace();
+        let _state = fields.next();
+        let ppid: u32 = fields.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+        if ppid == parent_pid {
+            let comm = std::fs::read_to_string(format!("/proc/{pid}/comm")).unwrap_or_default();
+            if comm.trim() == "Xwayland" {
+                out.push(pid);
+            }
+        }
+    }
+    out
+}
+
+fn connect_x11(display: &str) -> (RustConnection, usize) {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        match RustConnection::connect(Some(display)) {
+            Ok(pair) => return pair,
+            Err(e) if Instant::now() < deadline => {
+                let _ = e;
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(e) => panic!("failed to connect to X11 {display}: {e}"),
+        }
+    }
+}
+
+fn intern(conn: &RustConnection, name: &str) -> Atom {
+    conn.intern_atom(false, name.as_bytes()).unwrap().reply().unwrap().atom
+}
+
+fn create_solid_x11_window(
+    conn: &RustConnection,
+    screen_num: usize,
+    w: u16,
+    h: u16,
+    bg_pixel: u32,
+    wm_class: &str,
+    title: &str,
+) -> XWindow {
+    let screen = &conn.setup().roots[screen_num];
+    let win = conn.generate_id().unwrap();
+    conn.create_window(
+        screen.root_depth,
+        win,
+        screen.root,
+        0,
+        0,
+        w,
+        h,
+        0,
+        WindowClass::INPUT_OUTPUT,
+        screen.root_visual,
+        &CreateWindowAux::new()
+            .background_pixel(bg_pixel)
+            .event_mask(
+                EventMask::EXPOSURE
+                    | EventMask::STRUCTURE_NOTIFY
+                    | EventMask::BUTTON_PRESS
+                    | EventMask::BUTTON_RELEASE
+                    | EventMask::POINTER_MOTION
+                    | EventMask::PROPERTY_CHANGE,
+            ),
+    )
+    .unwrap();
+    conn.change_property8(PropMode::REPLACE, win, AtomEnum::WM_CLASS, AtomEnum::STRING, wm_class.as_bytes()).unwrap();
+    let net_wm_name = intern(conn, "_NET_WM_NAME");
+    let utf8 = intern(conn, "UTF8_STRING");
+    conn.change_property8(PropMode::REPLACE, win, net_wm_name, utf8, title.as_bytes()).unwrap();
+    conn.change_property8(PropMode::REPLACE, win, AtomEnum::WM_NAME, AtomEnum::STRING, title.as_bytes()).unwrap();
+    let net_wm_pid = intern(conn, "_NET_WM_PID");
+    conn.change_property32(PropMode::REPLACE, win, net_wm_pid, AtomEnum::CARDINAL, &[std::process::id()]).unwrap();
+    let wm_protocols = intern(conn, "WM_PROTOCOLS");
+    let wm_delete = intern(conn, "WM_DELETE_WINDOW");
+    conn.change_property32(PropMode::REPLACE, win, wm_protocols, AtomEnum::ATOM, &[wm_delete]).unwrap();
+    conn.map_window(win).unwrap();
+    // Paint explicitly so Xwayland commits a buffer immediately.
+    let gc = conn.generate_id().unwrap();
+    conn.create_gc(gc, win, &CreateGCAux::new().foreground(bg_pixel)).unwrap();
+    conn.poly_fill_rectangle(win, gc, &[XRect { x: 0, y: 0, width: w, height: h }]).unwrap();
+    conn.free_gc(gc).unwrap();
+    conn.flush().unwrap();
+    win
+}
+
+fn synth(c: &Compositor, events: Vec<Synthetic>) {
+    c.ok(Request::Synthesize { events });
+}
+
+// ---- Minimal Wayland DnD & Clipboard client --------------------------------
+
+#[derive(Default)]
+struct WlProbe {
+    configured: bool,
+    pointer_serial: Option<u32>,
+    pointer_entered: bool,
+    // Selection / clipboard
+    selection_offer: Option<wl_data_offer::WlDataOffer>,
+    selection_mimes: Vec<String>,
+    // DnD target
+    dnd_offer: Option<wl_data_offer::WlDataOffer>,
+    dnd_mimes: Vec<String>,
+    dnd_entered: bool,
+    dnd_dropped: bool,
+    auto_accept_mime: Option<String>,
+    auto_finish_on_drop: bool,
+    received_bytes: Arc<Mutex<Option<Vec<u8>>>>,
+    // DnD / clipboard source
+    target_history: Vec<Option<String>>,
+    chosen_action: Option<wl_data_device_manager::DndAction>,
+    send_requests: Vec<(String, std::os::fd::OwnedFd)>,
+    drop_performed: bool,
+    finished: bool,
+    cancelled: bool,
+}
+
+impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for WlProbe {
+    fn event(
+        _: &mut Self,
+        _: &wl_registry::WlRegistry,
+        _: wl_registry::Event,
+        _: &GlobalListContents,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+impl Dispatch<wl_compositor::WlCompositor, ()> for WlProbe {
+    fn event(
+        _: &mut Self,
+        _: &wl_compositor::WlCompositor,
+        _: wl_compositor::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+impl Dispatch<wl_surface::WlSurface, ()> for WlProbe {
+    fn event(
+        _: &mut Self,
+        _: &wl_surface::WlSurface,
+        _: wl_surface::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+impl Dispatch<wl_shm::WlShm, ()> for WlProbe {
+    fn event(_: &mut Self, _: &wl_shm::WlShm, _: wl_shm::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+}
+impl Dispatch<wl_shm_pool::WlShmPool, ()> for WlProbe {
+    fn event(
+        _: &mut Self,
+        _: &wl_shm_pool::WlShmPool,
+        _: wl_shm_pool::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+impl Dispatch<wl_buffer::WlBuffer, ()> for WlProbe {
+    fn event(_: &mut Self, _: &wl_buffer::WlBuffer, _: wl_buffer::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+    }
+}
+impl Dispatch<xdg_wm_base::XdgWmBase, ()> for WlProbe {
+    fn event(
+        _: &mut Self,
+        wm: &xdg_wm_base::XdgWmBase,
+        event: xdg_wm_base::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let xdg_wm_base::Event::Ping { serial } = event {
+            wm.pong(serial);
+        }
+    }
+}
+impl Dispatch<xdg_surface::XdgSurface, ()> for WlProbe {
+    fn event(
+        p: &mut Self,
+        xs: &xdg_surface::XdgSurface,
+        event: xdg_surface::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let xdg_surface::Event::Configure { serial } = event {
+            xs.ack_configure(serial);
+            p.configured = true;
+        }
+    }
+}
+impl Dispatch<xdg_toplevel::XdgToplevel, ()> for WlProbe {
+    fn event(
+        _: &mut Self,
+        _: &xdg_toplevel::XdgToplevel,
+        _: xdg_toplevel::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+impl Dispatch<wl_seat::WlSeat, ()> for WlProbe {
+    fn event(_: &mut Self, _: &wl_seat::WlSeat, _: wl_seat::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+}
+impl Dispatch<wl_pointer::WlPointer, ()> for WlProbe {
+    fn event(
+        p: &mut Self,
+        _: &wl_pointer::WlPointer,
+        event: wl_pointer::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_pointer::Event::Enter { serial, .. } => {
+                p.pointer_entered = true;
+                p.pointer_serial = Some(serial);
+            }
+            wl_pointer::Event::Button { serial, state: WEnum::Value(wl_pointer::ButtonState::Pressed), .. } => {
+                p.pointer_serial = Some(serial);
+            }
+            _ => {}
+        }
+    }
+}
+impl Dispatch<wl_data_device_manager::WlDataDeviceManager, ()> for WlProbe {
+    fn event(
+        _: &mut Self,
+        _: &wl_data_device_manager::WlDataDeviceManager,
+        _: wl_data_device_manager::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+impl Dispatch<wl_data_device::WlDataDevice, ()> for WlProbe {
+    fn event(
+        p: &mut Self,
+        _: &wl_data_device::WlDataDevice,
+        event: wl_data_device::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_data_device::Event::DataOffer { id } => {
+                p.dnd_mimes.clear();
+                p.selection_mimes.clear();
+                p.dnd_offer = Some(id.clone());
+                p.selection_offer = Some(id);
+            }
+            wl_data_device::Event::Selection { id } => {
+                p.selection_offer = id;
+            }
+            wl_data_device::Event::Enter { serial, id, .. } => {
+                p.dnd_entered = true;
+                if let Some(offer) = id {
+                    if let Some(mime) = p.auto_accept_mime.clone() {
+                        offer.accept(serial, Some(mime));
+                        offer.set_actions(
+                            wl_data_device_manager::DndAction::Copy,
+                            wl_data_device_manager::DndAction::Copy,
+                        );
+                    }
+                    p.dnd_offer = Some(offer);
+                }
+            }
+            wl_data_device::Event::Drop => {
+                p.dnd_dropped = true;
+                if let (Some(offer), Some(mime)) = (p.dnd_offer.as_ref(), p.auto_accept_mime.clone()) {
+                    let (mut r, w) = os_pipe_pair();
+                    offer.receive(mime, w.as_fd());
+                    drop(w);
+                    if p.auto_finish_on_drop {
+                        offer.finish();
+                    }
+                    let slot = p.received_bytes.clone();
+                    std::thread::spawn(move || {
+                        let mut buf = Vec::new();
+                        let _ = r.read_to_end(&mut buf);
+                        *slot.lock().unwrap() = Some(buf);
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    wayland_client::event_created_child!(WlProbe, wl_data_device::WlDataDevice, [
+        wl_data_device::EVT_DATA_OFFER_OPCODE => (wl_data_offer::WlDataOffer, ()),
+    ]);
+}
+impl Dispatch<wl_data_offer::WlDataOffer, ()> for WlProbe {
+    fn event(
+        p: &mut Self,
+        _: &wl_data_offer::WlDataOffer,
+        event: wl_data_offer::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_data_offer::Event::Offer { mime_type } = event {
+            p.dnd_mimes.push(mime_type.clone());
+            p.selection_mimes.push(mime_type);
+        }
+    }
+}
+impl Dispatch<wl_data_source::WlDataSource, ()> for WlProbe {
+    fn event(
+        p: &mut Self,
+        _: &wl_data_source::WlDataSource,
+        event: wl_data_source::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_data_source::Event::Target { mime_type } => p.target_history.push(mime_type),
+            wl_data_source::Event::Action { dnd_action: WEnum::Value(a) } => p.chosen_action = Some(a),
+            wl_data_source::Event::Send { mime_type, fd } => p.send_requests.push((mime_type, fd)),
+            wl_data_source::Event::DndDropPerformed => p.drop_performed = true,
+            wl_data_source::Event::DndFinished => p.finished = true,
+            wl_data_source::Event::Cancelled => p.cancelled = true,
+            _ => {}
+        }
+    }
+}
+
+fn os_pipe_pair() -> (std::fs::File, std::fs::File) {
+    use std::os::fd::FromRawFd;
+    let mut fds = [0i32; 2];
+    assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
+    unsafe { (std::fs::File::from_raw_fd(fds[0]), std::fs::File::from_raw_fd(fds[1])) }
+}
+
+struct WlClient {
+    conn: Connection,
+    queue: EventQueue<WlProbe>,
+    qh: QueueHandle<WlProbe>,
+    ddm: wl_data_device_manager::WlDataDeviceManager,
+    dd: wl_data_device::WlDataDevice,
+    surface: wl_surface::WlSurface,
+    _xs: xdg_surface::XdgSurface,
+    _tl: xdg_toplevel::XdgToplevel,
+    _buf: wl_buffer::WlBuffer,
+    _pointer: wl_pointer::WlPointer,
+    state: WlProbe,
+}
+
+impl WlClient {
+    fn new(c: &Compositor, app_id: &str, color: u32, size: (i32, i32)) -> Self {
+        let conn = Connection::from_socket(UnixStream::connect(c.dir.join(&c.socket)).unwrap()).unwrap();
+        let (globals, mut queue) = registry_queue_init::<WlProbe>(&conn).unwrap();
+        let qh = queue.handle();
+        let comp: wl_compositor::WlCompositor = globals.bind(&qh, 1..=6, ()).unwrap();
+        let shm: wl_shm::WlShm = globals.bind(&qh, 1..=1, ()).unwrap();
+        let wm: xdg_wm_base::XdgWmBase = globals.bind(&qh, 1..=6, ()).unwrap();
+        let seat: wl_seat::WlSeat = globals.bind(&qh, 1..=9, ()).unwrap();
+        let ddm: wl_data_device_manager::WlDataDeviceManager = globals.bind(&qh, 3..=3, ()).unwrap();
+        let dd = ddm.get_data_device(&seat, &qh, ());
+        let pointer = seat.get_pointer(&qh, ());
+
+        let surface = comp.create_surface(&qh, ());
+        let xs = wm.get_xdg_surface(&surface, &qh, ());
+        let tl = xs.get_toplevel(&qh, ());
+        tl.set_app_id(app_id.into());
+        tl.set_title(app_id.into());
+        surface.commit();
+
+        let mut state = WlProbe::default();
+        while !state.configured {
+            assert!(dispatch_round(&conn, &mut queue, &mut state));
+        }
+        let buf = common::solid_buffer(&shm, size, color, &qh);
+        surface.attach(Some(&buf), 0, 0);
+        surface.damage_buffer(0, 0, size.0, size.1);
+        surface.commit();
+        queue.roundtrip(&mut state).unwrap();
+        c.wait_window(app_id);
+
+        Self { conn, queue, qh, ddm, dd, surface, _xs: xs, _tl: tl, _buf: buf, _pointer: pointer, state }
+    }
+
+    fn pump(&mut self) {
+        let _ = dispatch_round(&self.conn, &mut self.queue, &mut self.state);
+    }
+}
+
+// ---- Tests ------------------------------------------------------------------
+
+#[test]
+fn x11_lazy_activation_lifecycle_real_pid_and_xsettings() {
+    let c = Compositor::start(xwayland_opts(&[]));
+    let display = wait_display(&c);
+    // Lazy mode: no Xwayland process spawned before the first X11 connection.
+    std::thread::sleep(Duration::from_millis(150));
+    assert!(
+        find_xwayland_children(c.pid()).is_empty(),
+        "lazy mode must not spawn Xwayland while idle; found {:?}",
+        find_xwayland_children(c.pid())
+    );
+
+    // First X11 client connects -> triggers lazy socket-activated Xwayland spawn!
+    let (conn, screen_num) = connect_x11(&display);
+    let win = create_solid_x11_window(&conn, screen_num, 320, 220, 0xff2233, "xprobe\0XProbe", "Hello X11");
+
+    let w = c.wait_window("XProbe");
+    assert_eq!(w.title, "Hello X11");
+    assert_eq!(
+        w.pid,
+        Some(std::process::id() as i32),
+        "native XWayland must expose the real X11 client PID, not Xwayland's"
+    );
+    assert!(!find_xwayland_children(c.pid()).is_empty(), "Xwayland should now be running");
+
+    // Verify Xft.dpi and _XSETTINGS_S0 are published on the X11 server.
+    let root = conn.setup().roots[screen_num].root;
+    let rm = conn.get_property(false, root, AtomEnum::RESOURCE_MANAGER, AtomEnum::STRING, 0, 4096).unwrap().reply().unwrap();
+    let rm_text = String::from_utf8_lossy(&rm.value);
+    assert!(rm_text.contains("Xft.dpi:"), "expected Xft.dpi in RESOURCE_MANAGER, got: {rm_text:?}");
+    let xsettings_s0 = intern(&conn, "_XSETTINGS_S0");
+    let owner = conn.get_selection_owner(xsettings_s0).unwrap().reply().unwrap().owner;
+    assert_ne!(owner, x11rb::NONE, "_XSETTINGS_S0 must have an owner");
+
+    // Verify actual rendered pixels via headless screenshot.
+    c.settle();
+    let img = c.screenshot();
+    assert_px(&img, w.geometry.x + 80, w.geometry.y + 80, rgb(0xff2233), "X11 window content rendered");
+
+    // Verify IPC Close sends WM_DELETE_WINDOW to the X11 client.
+    c.ok(Request::Close { id: Some(w.id) });
+    let wm_delete = intern(&conn, "WM_DELETE_WINDOW");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut got_delete = false;
+    while Instant::now() < deadline {
+        if let Some(ev) = conn.poll_for_event().unwrap() {
+            if let XEvent::ClientMessage(cm) = ev
+                && cm.window == win
+                && cm.data.as_data32()[0] == wm_delete
+            {
+                got_delete = true;
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(got_delete, "X11 window should receive WM_DELETE_WINDOW on IPC Close");
+}
+
+#[test]
+fn x11_override_redirect_popup_renders_above_and_hits() {
+    let c = Compositor::start(xwayland_opts(&[]));
+    let display = wait_display(&c);
+    let (conn, screen_num) = connect_x11(&display);
+    let _main = create_solid_x11_window(&conn, screen_num, 360, 260, 0x2233dd, "host\0Host", "Host");
+    let w = c.wait_window("Host");
+
+    // Map an override-redirect green popup overlapping the managed blue window.
+    let screen = &conn.setup().roots[screen_num];
+    let popup = conn.generate_id().unwrap();
+    let px = (w.geometry.x + 40) as i16;
+    let py = (w.geometry.y + 40) as i16;
+    conn.create_window(
+        screen.root_depth,
+        popup,
+        screen.root,
+        px,
+        py,
+        140,
+        90,
+        0,
+        WindowClass::INPUT_OUTPUT,
+        screen.root_visual,
+        &CreateWindowAux::new()
+            .override_redirect(1)
+            .background_pixel(0x22dd44)
+            .event_mask(EventMask::BUTTON_PRESS | EventMask::EXPOSURE),
+    )
+    .unwrap();
+    conn.map_window(popup).unwrap();
+    let gc = conn.generate_id().unwrap();
+    conn.create_gc(gc, popup, &CreateGCAux::new().foreground(0x22dd44)).unwrap();
+    conn.poly_fill_rectangle(popup, gc, &[XRect { x: 0, y: 0, width: 140, height: 90 }]).unwrap();
+    conn.free_gc(gc).unwrap();
+    conn.flush().unwrap();
+
+    // Verify popup renders ABOVE the managed window.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut saw_green = false;
+    while Instant::now() < deadline {
+        let img = c.screenshot();
+        if img.px(w.geometry.x + 90, w.geometry.y + 70) == rgb(0x22dd44) {
+            saw_green = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(saw_green, "override-redirect X11 popup must render above managed X11 window");
+
+    // Click inside the OR popup and verify it receives ButtonPress.
+    synth(
+        &c,
+        vec![
+            Synthetic::PointerMotion { x: (w.geometry.x + 90) as f64, y: (w.geometry.y + 70) as f64 },
+            Synthetic::PointerButton { button: "left".into(), pressed: true },
+            Synthetic::PointerButton { button: "left".into(), pressed: false },
+        ],
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut got_click = false;
+    while Instant::now() < deadline {
+        if let Some(XEvent::ButtonPress(bp)) = conn.poll_for_event().unwrap()
+            && bp.event == popup
+        {
+            got_click = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(got_click, "override-redirect X11 popup must receive pointer clicks");
+}
+
+#[test]
+fn x11_clipboard_large_incr_wayland_to_x11_input_only() {
+    let c = Compositor::start(xwayland_opts(&[]));
+    let display = wait_display(&c);
+    let mut wl = WlClient::new(&c, "org.example.clipsrc", 0x336699, (300, 200));
+    let w = c.wait_window("org.example.clipsrc");
+
+    // Click the Wayland window so it gets a valid input serial and keyboard focus.
+    let (cx, cy) = centre(&w);
+    synth(
+        &c,
+        vec![
+            Synthetic::PointerMotion { x: cx, y: cy },
+            Synthetic::PointerButton { button: "left".into(), pressed: true },
+            Synthetic::PointerButton { button: "left".into(), pressed: false },
+        ],
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while wl.state.pointer_serial.is_none() && Instant::now() < deadline {
+        wl.pump();
+    }
+    let serial = wl.state.pointer_serial.expect("pointer serial");
+
+    // Set a >160 KiB clipboard payload (forces INCR transfer in Smithay XWM!).
+    let payload: Vec<u8> = (0..180_000).map(|i| b'A' + (i % 26) as u8).collect();
+    let src = wl.ddm.create_data_source(&wl.qh, ());
+    src.offer("text/plain;charset=utf-8".into());
+    wl.dd.set_selection(Some(&src), serial);
+    wl.pump();
+    c.settle();
+
+    // Connect X11 client, map a window (focusing X11 so allow_selection_access is true),
+    // and request CLIPBOARD into an InputOnly requestor window (tests PROPERTY_CHANGE mask fix!).
+    let (conn, screen_num) = connect_x11(&display);
+    let _xwin = create_solid_x11_window(&conn, screen_num, 240, 180, 0x444444, "clipdst\0ClipDst", "ClipDst");
+    let xw = c.wait_window("ClipDst");
+    c.ok(Request::Focus { id: xw.id });
+    c.settle();
+
+    let screen = &conn.setup().roots[screen_num];
+    let req_win = conn.generate_id().unwrap();
+    conn.create_window(
+        0,
+        req_win,
+        screen.root,
+        0,
+        0,
+        1,
+        1,
+        0,
+        WindowClass::INPUT_ONLY,
+        x11rb::COPY_FROM_PARENT,
+        &CreateWindowAux::new().event_mask(EventMask::PROPERTY_CHANGE),
+    )
+    .unwrap();
+    let clipboard = intern(&conn, "CLIPBOARD");
+    let utf8 = intern(&conn, "UTF8_STRING");
+    let prop = intern(&conn, "AIZOME_TEST_CLIP");
+    let incr = intern(&conn, "INCR");
+    conn.convert_selection(req_win, clipboard, utf8, prop, x11rb::CURRENT_TIME).unwrap();
+    conn.flush().unwrap();
+
+    // Pump both Wayland source (streaming payload on a thread) and X11 INCR receiver.
+    let mut received = Vec::new();
+    let mut in_incr = false;
+    let mut done = false;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline && !done {
+        wl.pump();
+        for (_mime, fd) in wl.state.send_requests.drain(..) {
+            let data = payload.clone();
+            std::thread::spawn(move || {
+                let mut f = std::fs::File::from(fd);
+                let _ = f.write_all(&data);
+            });
+        }
+        while let Some(ev) = conn.poll_for_event().unwrap() {
+            match ev {
+                XEvent::SelectionNotify(sn) if sn.requestor == req_win => {
+                    assert_ne!(sn.property, x11rb::NONE, "selection refused by XWM");
+                    let reply = conn.get_property(true, req_win, prop, AtomEnum::ANY, 0, u32::MAX / 4).unwrap().reply().unwrap();
+                    if reply.type_ == incr {
+                        in_incr = true;
+                        conn.flush().unwrap();
+                    } else {
+                        received.extend_from_slice(&reply.value);
+                        done = true;
+                    }
+                }
+                XEvent::PropertyNotify(pn)
+                    if in_incr && pn.window == req_win && pn.atom == prop && pn.state == Property::NEW_VALUE =>
+                {
+                    let reply = conn.get_property(true, req_win, prop, AtomEnum::ANY, 0, u32::MAX / 4).unwrap().reply().unwrap();
+                    conn.flush().unwrap();
+                    if reply.value.is_empty() {
+                        done = true;
+                    } else {
+                        received.extend_from_slice(&reply.value);
+                    }
+                }
+                _ => {}
+            }
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(done, "INCR clipboard transfer did not complete; got {} bytes", received.len());
+    assert!(in_incr, "180 KiB payload should have used INCR chunked transfer");
+    assert_eq!(received.len(), payload.len());
+    assert_eq!(received, payload);
+}
+
+#[test]
+fn dnd_wayland_to_x11_nested_child_and_pixel_split() {
+    // Reproduces the DAW + VST3 plugin (Serum 2) pattern from PR #352:
+    // - X11 host toplevel is NOT XdndAware
+    // - Nested child window carries XdndAware=5
+    // - Child rejects drops on right half, accepts drops on left half
+    // - Wayland source offers >3 MIME types (forces XdndTypeList)
+    let c = Compositor::start(xwayland_opts(&[]));
+    let display = wait_display(&c);
+
+    // 1) Create Wayland source window on left side of screen.
+    let mut wl = WlClient::new(&c, "org.example.dndsrc", 0x2255aa, (260, 260));
+    let w_src = c.wait_window("org.example.dndsrc");
+    c.ok(Request::Move { id: Some(w_src.id), x: 60, y: 120 });
+
+    // 2) Create X11 host window on right side with a nested XdndAware child.
+    let (conn, screen_num) = connect_x11(&display);
+    let host = create_solid_x11_window(&conn, screen_num, 360, 260, 0x333333, "dawhost\0DawHost", "DawHost");
+    let w_dst = c.wait_window("DawHost");
+    c.ok(Request::Move { id: Some(w_dst.id), x: 480, y: 120 });
+    c.settle();
+
+    let screen = &conn.setup().roots[screen_num];
+    let child = conn.generate_id().unwrap();
+    conn.create_window(
+        screen.root_depth,
+        child,
+        host,
+        20,
+        20,
+        320,
+        220,
+        0,
+        WindowClass::INPUT_OUTPUT,
+        screen.root_visual,
+        &CreateWindowAux::new().background_pixel(0x552288).event_mask(EventMask::PROPERTY_CHANGE),
+    )
+    .unwrap();
+    let xdnd_aware = intern(&conn, "XdndAware");
+    let xdnd_enter = intern(&conn, "XdndEnter");
+    let xdnd_position = intern(&conn, "XdndPosition");
+    let xdnd_status = intern(&conn, "XdndStatus");
+    let xdnd_leave = intern(&conn, "XdndLeave");
+    let xdnd_drop = intern(&conn, "XdndDrop");
+    let xdnd_finished = intern(&conn, "XdndFinished");
+    let xdnd_selection = intern(&conn, "XdndSelection");
+    let xdnd_action_copy = intern(&conn, "XdndActionCopy");
+    let uri_list = intern(&conn, "text/uri-list");
+    let drop_prop = intern(&conn, "AIZOME_DND_PROP");
+
+    // ONLY the nested child has XdndAware=5 (NOT `host`!).
+    conn.change_property32(PropMode::REPLACE, child, xdnd_aware, AtomEnum::ATOM, &[5]).unwrap();
+    conn.map_window(child).unwrap();
+    conn.flush().unwrap();
+    c.settle();
+
+    // Refresh geometry after move.
+    let w_src = c.window("org.example.dndsrc").unwrap();
+    let w_dst = c.window("DawHost").unwrap();
+    let child_mid_x = w_dst.geometry.x + 20 + 160;
+    let right_half_pt = ((child_mid_x + 80) as f64, (w_dst.geometry.y + 130) as f64);
+    let left_half_pt = ((child_mid_x - 80) as f64, (w_dst.geometry.y + 130) as f64);
+
+    // Helper to run one drag from Wayland source onto a target point on the X11 nested child.
+    let run_drag = |wl: &mut WlClient, drop_pt: (f64, f64), expect_accept: bool| -> Option<String> {
+        wl.state.target_history.clear();
+        wl.state.drop_performed = false;
+        wl.state.finished = false;
+        wl.state.cancelled = false;
+        wl.state.send_requests.clear();
+        wl.state.pointer_serial = None;
+
+        let (sx, sy) = centre(&w_src);
+        synth(
+            &c,
+            vec![
+                Synthetic::PointerMotion { x: sx, y: sy },
+                Synthetic::PointerButton { button: "left".into(), pressed: true },
+            ],
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while wl.state.pointer_serial.is_none() && Instant::now() < deadline {
+            wl.pump();
+        }
+        let serial = wl.state.pointer_serial.expect("press serial");
+
+        let source = wl.ddm.create_data_source(&wl.qh, ());
+        // 5 MIME types -> tests XdndTypeList (>3 types) AND text/uri-list slot-0 priority.
+        source.offer("application/x-daw-1".into());
+        source.offer("application/x-daw-2".into());
+        source.offer("text/plain".into());
+        source.offer("text/uri-list".into());
+        source.offer("application/x-daw-3".into());
+        source.set_actions(wl_data_device_manager::DndAction::Copy);
+        wl.dd.start_drag(Some(&source), &wl.surface, None, serial);
+        wl.pump();
+
+        // Move pointer into the nested X11 child!
+        synth(&c, vec![Synthetic::PointerMotion { x: drop_pt.0, y: drop_pt.1 }]);
+
+        // Service X11 XDND events until we've replied with XdndStatus and seen source target update.
+        let mut entered_child = false;
+        let mut status_sent = false;
+        let mut got_leave = false;
+        let mut got_drop = false;
+        let mut dropped_data: Option<String> = None;
+        let mut xdnd_source_win = 0u32;
+
+        let deadline = Instant::now() + Duration::from_secs(6);
+        let mut released = false;
+        while Instant::now() < deadline {
+            wl.pump();
+            for (_mime, fd) in wl.state.send_requests.drain(..) {
+                std::thread::spawn(move || {
+                    let mut f = std::fs::File::from(fd);
+                    let _ = f.write_all(b"file:///tmp/serum2-preset.fxp\r\n");
+                });
+            }
+            while let Some(ev) = conn.poll_for_event().unwrap() {
+                match ev {
+                    XEvent::ClientMessage(cm) if cm.window == child && cm.type_ == xdnd_enter => {
+                        entered_child = true;
+                        xdnd_source_win = cm.data.as_data32()[0];
+                    }
+                    XEvent::ClientMessage(cm) if cm.window == child && cm.type_ == xdnd_position => {
+                        let src_win = cm.data.as_data32()[0];
+                        xdnd_source_win = src_win;
+                        let packed = cm.data.as_data32()[2];
+                        let root_x = ((packed >> 16) as u16 as i16) as i32;
+                        let accept = root_x < child_mid_x;
+                        let flags = if accept { 1u32 } else { 0u32 };
+                        let action = if accept { xdnd_action_copy } else { x11rb::NONE };
+                        let status = ClientMessageEvent::new(
+                            32,
+                            src_win,
+                            xdnd_status,
+                            [child, flags, 0, 0, action],
+                        );
+                        conn.send_event(false, src_win, EventMask::NO_EVENT, status).unwrap();
+                        conn.flush().unwrap();
+                        status_sent = true;
+                    }
+                    XEvent::ClientMessage(cm) if cm.window == child && cm.type_ == xdnd_leave => {
+                        got_leave = true;
+                    }
+                    XEvent::ClientMessage(cm) if cm.window == child && cm.type_ == xdnd_drop => {
+                        got_drop = true;
+                        let ts = cm.data.as_data32()[2];
+                        conn.convert_selection(child, xdnd_selection, uri_list, drop_prop, ts).unwrap();
+                        conn.flush().unwrap();
+                    }
+                    XEvent::SelectionNotify(sn) if sn.requestor == child && sn.selection == xdnd_selection => {
+                        assert_ne!(sn.property, x11rb::NONE);
+                        let reply = conn.get_property(true, child, drop_prop, AtomEnum::ANY, 0, 4096).unwrap().reply().unwrap();
+                        dropped_data = Some(String::from_utf8_lossy(&reply.value).into_owned());
+                        let fin = ClientMessageEvent::new(
+                            32,
+                            xdnd_source_win,
+                            xdnd_finished,
+                            [child, 1, xdnd_action_copy, 0, 0],
+                        );
+                        conn.send_event(false, xdnd_source_win, EventMask::NO_EVENT, fin).unwrap();
+                        conn.flush().unwrap();
+                    }
+                    _ => {}
+                }
+            }
+            if status_sent && !released {
+                // Give Wayland source one roundtrip to observe target(Some/None) before release.
+                std::thread::sleep(Duration::from_millis(40));
+                wl.pump();
+                synth(&c, vec![Synthetic::PointerButton { button: "left".into(), pressed: false }]);
+                released = true;
+            }
+            if released {
+                if expect_accept && dropped_data.is_some() && wl.state.finished {
+                    break;
+                }
+                if !expect_accept && got_leave && wl.state.cancelled {
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+
+        assert!(entered_child, "nested XdndAware child window MUST receive XdndEnter even when host toplevel is not XdndAware");
+        if expect_accept {
+            assert!(got_drop, "accepted drop on left half must deliver XdndDrop to nested child");
+            assert!(wl.state.drop_performed, "Wayland source must receive dnd_drop_performed");
+            assert!(wl.state.finished, "Wayland source must receive dnd_finished");
+            assert!(
+                wl.state.target_history.iter().any(|t| t.as_deref() == Some("text/uri-list")),
+                "Wayland source must see target(Some(text/uri-list)); history={:?}",
+                wl.state.target_history
+            );
+        } else {
+            assert!(!got_drop, "rejected drop on right half MUST NOT send XdndDrop");
+            assert!(got_leave, "rejected drop on right half MUST send XdndLeave");
+            assert!(wl.state.cancelled, "rejected drop must cancel Wayland source");
+            assert!(
+                wl.state.target_history.iter().any(|t| t.is_none()),
+                "Wayland source must see target(None) on rejection; history={:?}",
+                wl.state.target_history
+            );
+        }
+        dropped_data
+    };
+
+    // Pass 1: Right half -> REJECTED cleanly (no XdndDrop, sends XdndLeave + target(None)).
+    assert!(run_drag(&mut wl, right_half_pt, false).is_none());
+    // Pass 2: Left half -> ACCEPTED cleanly with exact URI payload!
+    let data = run_drag(&mut wl, left_half_pt, true);
+    assert_eq!(data.as_deref(), Some("file:///tmp/serum2-preset.fxp\r\n"));
+}
+
+#[test]
+fn dnd_x11_to_wayland_with_immediate_finish() {
+    let c = Compositor::start(xwayland_opts(&[]));
+    let display = wait_display(&c);
+
+    // 1) Wayland target window on right side (auto-accepts + immediately calls finish on drop).
+    let mut wl = WlClient::new(&c, "org.example.wldrop", 0x22aa55, (320, 260));
+    wl.state.auto_accept_mime = Some("text/plain;charset=utf-8".into());
+    wl.state.auto_finish_on_drop = true;
+    let w_dst = c.wait_window("org.example.wldrop");
+    c.ok(Request::Move { id: Some(w_dst.id), x: 520, y: 120 });
+
+    // 2) X11 source window on left side.
+    let (conn, screen_num) = connect_x11(&display);
+    let src_win = create_solid_x11_window(&conn, screen_num, 260, 260, 0xaa4422, "xsrc\0XSrc", "XSrc");
+    let w_src = c.wait_window("XSrc");
+    c.ok(Request::Move { id: Some(w_src.id), x: 80, y: 120 });
+    c.settle();
+
+    let w_src = c.window("XSrc").unwrap();
+    let w_dst = c.window("org.example.wldrop").unwrap();
+
+    let xdnd_selection = intern(&conn, "XdndSelection");
+    let xdnd_enter = intern(&conn, "XdndEnter");
+    let xdnd_position = intern(&conn, "XdndPosition");
+    let xdnd_status = intern(&conn, "XdndStatus");
+    let xdnd_drop = intern(&conn, "XdndDrop");
+    let xdnd_finished = intern(&conn, "XdndFinished");
+    let xdnd_action_copy = intern(&conn, "XdndActionCopy");
+    let utf8 = intern(&conn, "UTF8_STRING");
+    let text_utf8 = intern(&conn, "text/plain;charset=utf-8");
+
+    // Press button inside X11 source window to start implicit grab.
+    let (sx, sy) = centre(&w_src);
+    synth(
+        &c,
+        vec![
+            Synthetic::PointerMotion { x: sx, y: sy },
+            Synthetic::PointerButton { button: "left".into(), pressed: true },
+        ],
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut pressed = false;
+    while Instant::now() < deadline {
+        if let Some(XEvent::ButtonPress(_)) = conn.poll_for_event().unwrap() {
+            pressed = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert!(pressed, "X11 source must receive ButtonPress");
+
+    // Acquire XdndSelection -> XWM creates the proxy window and installs DnDGrab!
+    conn.set_selection_owner(src_win, xdnd_selection, x11rb::CURRENT_TIME).unwrap();
+    conn.flush().unwrap();
+    c.settle();
+
+    // Move pointer into the Wayland target window!
+    let (dx, dy) = centre(&w_dst);
+    synth(&c, vec![Synthetic::PointerMotion { x: dx, y: dy }]);
+    c.settle();
+
+    // Find the XWM proxy window (topmost mapped InputOnly/override-redirect child under root or via query_pointer).
+    let qp = conn.query_pointer(conn.setup().roots[screen_num].root).unwrap().reply().unwrap();
+    let proxy = qp.child;
+    assert_ne!(proxy, x11rb::NONE, "XWM XDND proxy window should be under pointer over Wayland window");
+
+    // Send XdndEnter + XdndPosition to the XWM proxy window.
+    let enter = ClientMessageEvent::new(32, proxy, xdnd_enter, [src_win, 5 << 24, text_utf8, utf8, 0]);
+    conn.send_event(false, proxy, EventMask::NO_EVENT, enter).unwrap();
+    let packed = (((dx as i32) as u16 as u32) << 16) | ((dy as i32) as u16 as u32);
+    let pos = ClientMessageEvent::new(32, proxy, xdnd_position, [src_win, 0, packed, x11rb::CURRENT_TIME, xdnd_action_copy]);
+    conn.send_event(false, proxy, EventMask::NO_EVENT, pos).unwrap();
+    conn.flush().unwrap();
+
+    // Wait for XdndStatus(accept=true) from XWM, then release button & send XdndDrop!
+    let mut accepted = false;
+    let mut sent_drop = false;
+    let mut got_finished = false;
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while Instant::now() < deadline {
+        wl.pump();
+        while let Some(ev) = conn.poll_for_event().unwrap() {
+            match ev {
+                XEvent::ClientMessage(cm) if cm.window == src_win && cm.type_ == xdnd_status => {
+                    if cm.data.as_data32()[1] & 1 != 0 {
+                        accepted = true;
+                    }
+                }
+                XEvent::SelectionRequest(sr) if sr.selection == xdnd_selection => {
+                    let prop = if sr.property == x11rb::NONE { sr.target } else { sr.property };
+                    conn.change_property8(PropMode::REPLACE, sr.requestor, prop, sr.target, b"hello-from-x11-dnd").unwrap();
+                    let notify = SelectionNotifyEvent {
+                        response_type: x11rb::protocol::xproto::SELECTION_NOTIFY_EVENT,
+                        sequence: 0,
+                        time: sr.time,
+                        requestor: sr.requestor,
+                        selection: sr.selection,
+                        target: sr.target,
+                        property: prop,
+                    };
+                    conn.send_event(false, sr.requestor, EventMask::NO_EVENT, notify).unwrap();
+                    conn.flush().unwrap();
+                }
+                XEvent::ClientMessage(cm) if cm.window == src_win && cm.type_ == xdnd_finished => {
+                    got_finished = true;
+                }
+                _ => {}
+            }
+        }
+        if accepted && !sent_drop {
+            synth(&c, vec![Synthetic::PointerButton { button: "left".into(), pressed: false }]);
+            let drop_ev = ClientMessageEvent::new(32, proxy, xdnd_drop, [src_win, 0, x11rb::CURRENT_TIME, 0, 0]);
+            conn.send_event(false, proxy, EventMask::NO_EVENT, drop_ev).unwrap();
+            conn.flush().unwrap();
+            sent_drop = true;
+        }
+        if got_finished && wl.state.received_bytes.lock().unwrap().is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+
+    assert!(accepted, "XWM must reply XdndStatus(accept=true) once Wayland target accepts");
+    assert!(wl.state.dnd_dropped, "Wayland target must receive wl_data_device.drop");
+    assert!(got_finished, "X11 source must receive XdndFinished even when Wayland target calls finish() immediately");
+    let bytes = wl.state.received_bytes.lock().unwrap().clone().expect("Wayland target received payload");
+    assert_eq!(bytes, b"hello-from-x11-dnd");
+}
+
+#[test]
+fn dnd_x11_to_x11_within_xwayland() {
+    let c = Compositor::start(xwayland_opts(&[]));
+    let display = wait_display(&c);
+    let (conn, screen_num) = connect_x11(&display);
+
+    let src_win = create_solid_x11_window(&conn, screen_num, 260, 260, 0xcc4422, "x11src\0X11Src", "X11Src");
+    let w_src = c.wait_window("X11Src");
+    c.ok(Request::Move { id: Some(w_src.id), x: 60, y: 120 });
+
+    let dst_win = create_solid_x11_window(&conn, screen_num, 280, 260, 0x2266cc, "x11dst\0X11Dst", "X11Dst");
+    let w_dst = c.wait_window("X11Dst");
+    c.ok(Request::Move { id: Some(w_dst.id), x: 420, y: 120 });
+
+    let xdnd_aware = intern(&conn, "XdndAware");
+    let xdnd_selection = intern(&conn, "XdndSelection");
+    let xdnd_enter = intern(&conn, "XdndEnter");
+    let xdnd_position = intern(&conn, "XdndPosition");
+    let xdnd_status = intern(&conn, "XdndStatus");
+    let xdnd_drop = intern(&conn, "XdndDrop");
+    let xdnd_finished = intern(&conn, "XdndFinished");
+    let xdnd_action_copy = intern(&conn, "XdndActionCopy");
+    let utf8 = intern(&conn, "UTF8_STRING");
+    let drop_prop = intern(&conn, "AIZOME_X11_X11_DND");
+
+    conn.change_property32(PropMode::REPLACE, dst_win, xdnd_aware, AtomEnum::ATOM, &[5]).unwrap();
+    conn.flush().unwrap();
+    c.settle();
+
+    let w_src = c.window("X11Src").unwrap();
+    let w_dst = c.window("X11Dst").unwrap();
+    let (sx, sy) = centre(&w_src);
+    let (dx, dy) = centre(&w_dst);
+
+    // Press in X11 source, acquire XdndSelection, drag onto X11 target, release!
+    synth(&c, vec![Synthetic::PointerMotion { x: sx, y: sy }, Synthetic::PointerButton { button: "left".into(), pressed: true }]);
+    c.settle();
+    conn.set_selection_owner(src_win, xdnd_selection, x11rb::CURRENT_TIME).unwrap();
+    conn.flush().unwrap();
+    c.settle();
+
+    // Move pointer into X11 target -> XWM hides proxy so pointer lands directly on dst_win!
+    synth(&c, vec![Synthetic::PointerMotion { x: dx, y: dy }]);
+    c.settle();
+
+    let enter = ClientMessageEvent::new(32, dst_win, xdnd_enter, [src_win, 5 << 24, utf8, 0, 0]);
+    conn.send_event(false, dst_win, EventMask::NO_EVENT, enter).unwrap();
+    let packed = (((dx as i32) as u16 as u32) << 16) | ((dy as i32) as u16 as u32);
+    let pos = ClientMessageEvent::new(32, dst_win, xdnd_position, [src_win, 0, packed, x11rb::CURRENT_TIME, xdnd_action_copy]);
+    conn.send_event(false, dst_win, EventMask::NO_EVENT, pos).unwrap();
+    conn.flush().unwrap();
+
+    let mut dropped_payload: Option<Vec<u8>> = None;
+    let mut got_finished = false;
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while Instant::now() < deadline && !(dropped_payload.is_some() && got_finished) {
+        while let Some(ev) = conn.poll_for_event().unwrap() {
+            match ev {
+                XEvent::ClientMessage(cm) if cm.window == dst_win && cm.type_ == xdnd_position => {
+                    let st = ClientMessageEvent::new(32, src_win, xdnd_status, [dst_win, 1, 0, 0, xdnd_action_copy]);
+                    conn.send_event(false, src_win, EventMask::NO_EVENT, st).unwrap();
+                    conn.flush().unwrap();
+                }
+                XEvent::ClientMessage(cm) if cm.window == src_win && cm.type_ == xdnd_status => {
+                    synth(&c, vec![Synthetic::PointerButton { button: "left".into(), pressed: false }]);
+                    let dr = ClientMessageEvent::new(32, dst_win, xdnd_drop, [src_win, 0, x11rb::CURRENT_TIME, 0, 0]);
+                    conn.send_event(false, dst_win, EventMask::NO_EVENT, dr).unwrap();
+                    conn.flush().unwrap();
+                }
+                XEvent::ClientMessage(cm) if cm.window == dst_win && cm.type_ == xdnd_drop => {
+                    conn.convert_selection(dst_win, xdnd_selection, utf8, drop_prop, cm.data.as_data32()[2]).unwrap();
+                    conn.flush().unwrap();
+                }
+                XEvent::SelectionRequest(sr) if sr.selection == xdnd_selection => {
+                    let prop = if sr.property == x11rb::NONE { sr.target } else { sr.property };
+                    conn.change_property8(PropMode::REPLACE, sr.requestor, prop, sr.target, b"x11-to-x11-ok").unwrap();
+                    let notify = SelectionNotifyEvent {
+                        response_type: x11rb::protocol::xproto::SELECTION_NOTIFY_EVENT,
+                        sequence: 0,
+                        time: sr.time,
+                        requestor: sr.requestor,
+                        selection: sr.selection,
+                        target: sr.target,
+                        property: prop,
+                    };
+                    conn.send_event(false, sr.requestor, EventMask::NO_EVENT, notify).unwrap();
+                    conn.flush().unwrap();
+                }
+                XEvent::SelectionNotify(sn) if sn.requestor == dst_win && sn.selection == xdnd_selection => {
+                    let r = conn.get_property(true, dst_win, drop_prop, AtomEnum::ANY, 0, 4096).unwrap().reply().unwrap();
+                    dropped_payload = Some(r.value);
+                    let fin = ClientMessageEvent::new(32, src_win, xdnd_finished, [dst_win, 1, xdnd_action_copy, 0, 0]);
+                    conn.send_event(false, src_win, EventMask::NO_EVENT, fin).unwrap();
+                    conn.flush().unwrap();
+                }
+                XEvent::ClientMessage(cm) if cm.window == src_win && cm.type_ == xdnd_finished => {
+                    got_finished = true;
+                }
+                _ => {}
+            }
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert_eq!(dropped_payload.as_deref(), Some(b"x11-to-x11-ok".as_slice()));
+    assert!(got_finished);
+}
+
+#[test]
+fn xwayland_crash_recovers_without_crashing_compositor() {
+    let c = Compositor::start(xwayland_opts(&[]));
+    let display = wait_display(&c);
+
+    // Map both a Wayland window AND an X11 window.
+    let _wl = c.client(Spec::new("test.survivor", 0x228844).title("Survivor"));
+    let survivor = c.wait_window("test.survivor");
+
+    let (conn1, screen_num) = connect_x11(&display);
+    let _xwin1 = create_solid_x11_window(&conn1, screen_num, 240, 180, 0xdd4422, "doomed\0Doomed", "Doomed");
+    c.wait_window("Doomed");
+
+    // SIGKILL Xwayland!
+    let xw_pids = find_xwayland_children(c.pid());
+    assert!(!xw_pids.is_empty(), "expected live Xwayland child");
+    for pid in xw_pids {
+        unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+    }
+    drop(conn1);
+
+    // Dead X11 window unmaps; Wayland survivor remains alive & healthy!
+    c.wait_windows("Doomed unmapped after Xwayland crash", |ws| {
+        ws.iter().all(|w| w.app_id != "Doomed") && ws.iter().any(|w| w.id == survivor.id)
+    });
+
+    // Wait for backoff (1s) + re-arm, then connect a fresh X11 client to the SAME DISPLAY!
+    std::thread::sleep(Duration::from_millis(1300));
+    let (conn2, screen_num2) = connect_x11(&display);
+    let _xwin2 = create_solid_x11_window(&conn2, screen_num2, 260, 190, 0x22cc88, "reborn\0Reborn", "Reborn");
+    let reborn = c.wait_window("Reborn");
+    assert_eq!(reborn.title, "Reborn");
+    assert!(c.window("test.survivor").is_some(), "Wayland client survived Xwayland crash & restart");
+}
+
+#[test]
+fn x11_window_survives_logic_hot_reload() {
+    let c = Compositor::start(xwayland_opts(&[]));
+    let display = wait_display(&c);
+    let (conn, screen_num) = connect_x11(&display);
+    let win = create_solid_x11_window(&conn, screen_num, 300, 220, 0x33aa77, "hotreload\0HotReload", "HotReload");
+    let before = c.wait_window("HotReload");
+    assert_eq!(before.pid, Some(std::process::id() as i32));
+
+    // Hot-reload `libaizome_comp_logic.so` while an X11 window is live.
+    c.ok(Request::Reload { logic: true, shell: false, from: None, shell_from: None, check: false });
+    c.settle();
+
+    let after = c.window("HotReload").expect("X11 window must survive logic hot-reload");
+    assert_eq!(after.id, before.id);
+    assert_eq!(after.pid, before.pid);
+    let img = c.screenshot();
+    assert_px(&img, after.geometry.x + 80, after.geometry.y + 80, rgb(0x33aa77), "X11 window pixels preserved after reload");
+
+    // Verify WM_DELETE_WINDOW still reaches the X11 client after reload.
+    c.ok(Request::Close { id: Some(after.id) });
+    let wm_delete = intern(&conn, "WM_DELETE_WINDOW");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut got_delete = false;
+    while Instant::now() < deadline {
+        if let Some(XEvent::ClientMessage(cm)) = conn.poll_for_event().unwrap()
+            && cm.window == win
+            && cm.data.as_data32()[0] == wm_delete
+        {
+            got_delete = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(got_delete, "X11 window must still receive WM_DELETE_WINDOW after logic hot-reload");
+}
+
+#[test]
+fn x11_hidpi_scale_at_2x_and_xft_dpi() {
+    let args: &'static [&'static str] = &["--with-xwayland"];
+    let c = Compositor::start(Options {
+        outputs: &["2560x1600@2"],
+        renderer: Some("pixman"),
+        args,
+        ..Default::default()
+    });
+    let display = wait_display(&c);
+    let (conn, screen_num) = connect_x11(&display);
+
+    // Map an X11 window (600x400 client px -> 300x200 logical at @2) first so
+    // lazy X11Wm startup + sync_outputs finishes populating RESOURCE_MANAGER.
+    let screen = &conn.setup().roots[screen_num];
+    assert_eq!(
+        (screen.width_in_pixels, screen.height_in_pixels),
+        (2560, 1600),
+        "XWayland RandR screen at @2 must match scaled physical dimensions"
+    );
+    let win = create_solid_x11_window(&conn, screen_num, 600, 400, 0xdd3355, "hidpi\0HiDpi", "HiDpi");
+    let w = c.wait_window("HiDpi");
+    assert_eq!((w.geometry.w, w.geometry.h), (300, 200), "logical size should be half of 2x X11 client pixels");
+
+    let rm = conn
+        .get_property(false, screen.root, AtomEnum::RESOURCE_MANAGER, AtomEnum::STRING, 0, 4096)
+        .unwrap()
+        .reply()
+        .unwrap();
+    let rm_text = String::from_utf8_lossy(&rm.value);
+    assert!(rm_text.contains("Xft.dpi:\t192") || rm_text.contains("Xft.dpi: 192"), "expected 192 DPI, got: {rm_text:?}");
+    c.settle();
+    let img = c.screenshot();
+    // Screenshot is physical pixels (2x logical coords).
+    assert_px(
+        &img,
+        (w.geometry.x + 80) * 2,
+        (w.geometry.y + 80) * 2,
+        rgb(0xdd3355),
+        "HiDPI X11 window content rendered at 2x",
+    );
+
+    let (cx, cy) = centre(&w);
+    synth(
+        &c,
+        vec![
+            Synthetic::PointerMotion { x: cx, y: cy },
+            Synthetic::PointerButton { button: "left".into(), pressed: true },
+            Synthetic::PointerButton { button: "left".into(), pressed: false },
+        ],
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut got_press = false;
+    while Instant::now() < deadline {
+        if let Some(XEvent::ButtonPress(bp)) = conn.poll_for_event().unwrap()
+            && bp.event == win
+        {
+            got_press = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(got_press, "HiDPI X11 window must receive pointer clicks at logical center");
+}
+
+#[test]
+fn x11_or_popup_move_damages_old_rect() {
+    let c = Compositor::start(xwayland_opts(&[]));
+    let display = wait_display(&c);
+    let (conn, screen_num) = connect_x11(&display);
+    let _main = create_solid_x11_window(&conn, screen_num, 420, 300, 0x2233dd, "host\0Host", "Host");
+    let w = c.wait_window("Host");
+
+    let screen = &conn.setup().roots[screen_num];
+    let popup = conn.generate_id().unwrap();
+    let x1 = (w.geometry.x + 30) as i16;
+    let y1 = (w.geometry.y + 40) as i16;
+    conn.create_window(
+        screen.root_depth,
+        popup,
+        screen.root,
+        x1,
+        y1,
+        100,
+        80,
+        0,
+        WindowClass::INPUT_OUTPUT,
+        screen.root_visual,
+        &CreateWindowAux::new().override_redirect(1).background_pixel(0x22dd44),
+    )
+    .unwrap();
+    conn.map_window(popup).unwrap();
+    conn.flush().unwrap();
+
+    // Wait for popup at initial position.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if c.screenshot().px(x1 as i32 + 50, y1 as i32 + 40) == rgb(0x22dd44) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(40));
+    }
+
+    // Move OR popup to a non-overlapping position inside Host.
+    let x2 = w.geometry.x + 220;
+    let y2 = w.geometry.y + 120;
+    conn.configure_window(
+        popup,
+        &x11rb::protocol::xproto::ConfigureWindowAux::new().x(x2).y(y2),
+    )
+    .unwrap();
+    conn.flush().unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut moved_cleanly = false;
+    while Instant::now() < deadline {
+        let img = c.screenshot();
+        if img.px(x1 as i32 + 50, y1 as i32 + 40) == rgb(0x2233dd)
+            && img.px(x2 + 50, y2 + 40) == rgb(0x22dd44)
+        {
+            moved_cleanly = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    assert!(moved_cleanly, "moving OR popup must clear old rect back to Host blue and paint new rect green");
+}
+
+#[test]
+fn x11_concurrent_first_connections_lazy_activation() {
+    let c = Compositor::start(xwayland_opts(&[]));
+    let display = wait_display(&c);
+    assert!(find_xwayland_children(c.pid()).is_empty(), "Xwayland must not run before clients connect");
+
+    // Connect 4 X11 clients concurrently to exercise listen(fd, 128) backlog.
+    let handles: Vec<_> = (0..4)
+        .map(|i| {
+            let d = display.clone();
+            std::thread::spawn(move || {
+                let (conn, screen_num) = connect_x11(&d);
+                let title = format!("Burst{i}");
+                let cls = format!("burst{i}\0Burst{i}");
+                let _w = create_solid_x11_window(&conn, screen_num, 180, 140, 0x4488cc, &cls, &title);
+                conn
+            })
+        })
+        .collect();
+    let _conns: Vec<_> = handles.into_iter().map(|h| h.join().expect("concurrent X11 client")).collect();
+    for i in 0..4 {
+        c.wait_window(&format!("Burst{i}"));
+    }
+}
+
+#[test]
+fn x11_mapped_configure_request_respects_wm_geometry() {
+    let c = Compositor::start(xwayland_opts(&[]));
+    let display = wait_display(&c);
+    let (conn, screen_num) = connect_x11(&display);
+    let win = create_solid_x11_window(&conn, screen_num, 300, 220, 0x5577bb, "cfg\0CfgTest", "CfgTest");
+    let before = c.wait_window("CfgTest");
+
+    // Ask Aizome to Fill (expand) the window, then have the X11 client try to
+    // shrink itself via ConfigureRequest; WM authority must hold.
+    c.ok(Request::Fill { id: Some(before.id), state: Some(true) });
+    c.settle();
+    let filled = c.window("CfgTest").unwrap();
+    assert!(filled.geometry.w > before.geometry.w, "expected Fill to widen X11 window");
+
+    conn.configure_window(
+        win,
+        &x11rb::protocol::xproto::ConfigureWindowAux::new().width(120).height(90),
+    )
+    .unwrap();
+    conn.flush().unwrap();
+    c.settle();
+
+    let after = c.window("CfgTest").unwrap();
+    assert_eq!(after.geometry, filled.geometry, "mapped ConfigureRequest must not desync WM geometry");
+}
+
+/// Reads `(rss_kib, pss_kib)` from `/proc/<pid>/smaps_rollup` (falls back to `status` VmRSS).
+fn proc_mem_kib(pid: u32) -> (u64, u64) {
+    if let Ok(text) = std::fs::read_to_string(format!("/proc/{pid}/smaps_rollup")) {
+        let mut rss = 0u64;
+        let mut pss = 0u64;
+        for line in text.lines() {
+            if let Some(rest) = line.strip_prefix("Rss:") {
+                rss = rest.split_whitespace().next().and_then(|s| s.parse().ok()).unwrap_or(0);
+            } else if let Some(rest) = line.strip_prefix("Pss:") {
+                pss = rest.split_whitespace().next().and_then(|s| s.parse().ok()).unwrap_or(0);
+            }
+        }
+        return (rss, pss);
+    }
+    (0, 0)
+}
+
+fn median_f64(vals: &mut [f64]) -> f64 {
+    vals.sort_by(|a, b| a.total_cmp(b));
+    let n = vals.len();
+    if n % 2 == 1 { vals[n / 2] } else { (vals[n / 2 - 1] + vals[n / 2]) / 2.0 }
+}
+
+/// Evaluates startup latency, first-X11-window map latency, and RSS/PSS memory
+/// across `--no-xwayland`, lazy socket-activated XWayland (default), and
+/// `--eager-xwayland`. Run via:
+/// `cargo test -p aizome-comp --test xwayland bench_lazy_vs_eager_xwayland -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn bench_lazy_vs_eager_xwayland() {
+    const TRIALS: usize = 5;
+
+    #[derive(Default)]
+    struct Stats {
+        ipc_ready_ms: Vec<f64>,
+        xw_ready_ms: Vec<f64>,
+        idle_az_pss_mib: Vec<f64>,
+        idle_xw_pss_mib: Vec<f64>,
+        idle_xw_rss_mib: Vec<f64>,
+        first_x11_map_ms: Vec<f64>,
+        second_x11_map_ms: Vec<f64>,
+        active_xw_pss_mib: Vec<f64>,
+        active_xw_rss_mib: Vec<f64>,
+    }
+
+    let mut baseline = Stats::default();
+    let mut lazy = Stats::default();
+    let mut eager = Stats::default();
+
+    // 1. Baseline (--no-xwayland)
+    for _ in 0..TRIALS {
+        let t0 = Instant::now();
+        let c = Compositor::start(Options { outputs: &["1280x800@1"], renderer: Some("pixman"), ..Default::default() });
+        baseline.ipc_ready_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+        c.settle();
+        let (_, az_pss) = proc_mem_kib(c.pid());
+        baseline.idle_az_pss_mib.push(az_pss as f64 / 1024.0);
+        assert!(find_xwayland_children(c.pid()).is_empty());
+    }
+
+    // 2. Lazy socket-activated (default)
+    for _ in 0..TRIALS {
+        let t0 = Instant::now();
+        let c = Compositor::start(xwayland_opts(&[]));
+        lazy.ipc_ready_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+        let display = wait_display(&c);
+        c.settle();
+        let (_, az_pss) = proc_mem_kib(c.pid());
+        lazy.idle_az_pss_mib.push(az_pss as f64 / 1024.0);
+        assert!(find_xwayland_children(c.pid()).is_empty(), "lazy mode must not spawn Xwayland while idle");
+        lazy.idle_xw_pss_mib.push(0.0);
+        lazy.idle_xw_rss_mib.push(0.0);
+
+        // Cold first X11 window (triggers socket activation + Xwayland + X11Wm startup)
+        let t_first = Instant::now();
+        let (conn, screen_num) = connect_x11(&display);
+        let _w1 = create_solid_x11_window(&conn, screen_num, 300, 200, 0x3366cc, "b1\0Bench1", "Bench1");
+        c.wait_window("Bench1");
+        lazy.first_x11_map_ms.push(t_first.elapsed().as_secs_f64() * 1000.0);
+
+        // Warm second X11 window (Xwayland already running)
+        let t_second = Instant::now();
+        let _w2 = create_solid_x11_window(&conn, screen_num, 260, 180, 0xcc6633, "b2\0Bench2", "Bench2");
+        c.wait_window("Bench2");
+        lazy.second_x11_map_ms.push(t_second.elapsed().as_secs_f64() * 1000.0);
+
+        let xw_pids = find_xwayland_children(c.pid());
+        assert_eq!(xw_pids.len(), 1);
+        let (xw_rss, xw_pss) = proc_mem_kib(xw_pids[0]);
+        lazy.active_xw_rss_mib.push(xw_rss as f64 / 1024.0);
+        lazy.active_xw_pss_mib.push(xw_pss as f64 / 1024.0);
+    }
+
+    // 3. Eager (--eager-xwayland)
+    for _ in 0..TRIALS {
+        let t0 = Instant::now();
+        let c = Compositor::start(xwayland_opts(&["--eager-xwayland"]));
+        eager.ipc_ready_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+        let display = wait_display(&c);
+        // Wait until eager X11Wm logs started.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !strip_ansi(&c.log_text()).contains("X11 window manager started") && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        eager.xw_ready_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+        c.settle();
+
+        let (_, az_pss) = proc_mem_kib(c.pid());
+        eager.idle_az_pss_mib.push(az_pss as f64 / 1024.0);
+        let xw_pids = find_xwayland_children(c.pid());
+        assert_eq!(xw_pids.len(), 1, "eager mode must spawn Xwayland upfront");
+        let (xw_rss, xw_pss) = proc_mem_kib(xw_pids[0]);
+        eager.idle_xw_rss_mib.push(xw_rss as f64 / 1024.0);
+        eager.idle_xw_pss_mib.push(xw_pss as f64 / 1024.0);
+
+        // First X11 window (Xwayland already warm)
+        let t_first = Instant::now();
+        let (conn, screen_num) = connect_x11(&display);
+        let _w1 = create_solid_x11_window(&conn, screen_num, 300, 200, 0x3366cc, "b1\0Bench1", "Bench1");
+        c.wait_window("Bench1");
+        eager.first_x11_map_ms.push(t_first.elapsed().as_secs_f64() * 1000.0);
+
+        // Second X11 window
+        let t_second = Instant::now();
+        let _w2 = create_solid_x11_window(&conn, screen_num, 260, 180, 0xcc6633, "b2\0Bench2", "Bench2");
+        c.wait_window("Bench2");
+        eager.second_x11_map_ms.push(t_second.elapsed().as_secs_f64() * 1000.0);
+
+        let (xw_rss2, xw_pss2) = proc_mem_kib(xw_pids[0]);
+        eager.active_xw_rss_mib.push(xw_rss2 as f64 / 1024.0);
+        eager.active_xw_pss_mib.push(xw_pss2 as f64 / 1024.0);
+    }
+
+    println!("\n=== XWayland Startup & Memory Benchmark ({TRIALS} trials, headless pixman) ===");
+    println!(
+        "Baseline (--no-xwayland): IPC ready = {:.1} ms | aizome idle PSS = {:.2} MiB | Xwayland idle = 0.00 MiB",
+        median_f64(&mut baseline.ipc_ready_ms),
+        median_f64(&mut baseline.idle_az_pss_mib),
+    );
+    println!(
+        "Lazy (socket-activated):  IPC ready = {:.1} ms | aizome idle PSS = {:.2} MiB | Xwayland idle = 0.00 MiB | 1st X11 map (cold) = {:.1} ms | 2nd X11 map (warm) = {:.1} ms | Xwayland active PSS/RSS = {:.2}/{:.2} MiB",
+        median_f64(&mut lazy.ipc_ready_ms),
+        median_f64(&mut lazy.idle_az_pss_mib),
+        median_f64(&mut lazy.first_x11_map_ms),
+        median_f64(&mut lazy.second_x11_map_ms),
+        median_f64(&mut lazy.active_xw_pss_mib),
+        median_f64(&mut lazy.active_xw_rss_mib),
+    );
+    println!(
+        "Eager (--eager-xwayland): IPC ready = {:.1} ms | Xwayland ready = {:.1} ms | aizome idle PSS = {:.2} MiB | Xwayland idle PSS/RSS = {:.2}/{:.2} MiB | 1st X11 map (warm) = {:.1} ms | 2nd X11 map = {:.1} ms | Xwayland active PSS/RSS = {:.2}/{:.2} MiB",
+        median_f64(&mut eager.ipc_ready_ms),
+        median_f64(&mut eager.xw_ready_ms),
+        median_f64(&mut eager.idle_az_pss_mib),
+        median_f64(&mut eager.idle_xw_pss_mib),
+        median_f64(&mut eager.idle_xw_rss_mib),
+        median_f64(&mut eager.first_x11_map_ms),
+        median_f64(&mut eager.second_x11_map_ms),
+        median_f64(&mut eager.active_xw_pss_mib),
+        median_f64(&mut eager.active_xw_rss_mib),
+    );
+}

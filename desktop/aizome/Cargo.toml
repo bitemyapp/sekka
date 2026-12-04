@@ -3,9 +3,9 @@ resolver = "3"
 # Apps join by name once they have a manifest: an app directory without
 # Cargo.toml would break an "apps/*" glob, and every build, for everyone.
 members = ["crates/*", "apps/yukimi", "apps/kura", "apps/soroban", "apps/settei", "apps/koyomi", "apps/tenki", "apps/tokei", "apps/hako", "apps/tansu", "apps/myaku", "apps/nisshi", "apps/sumi", "apps/shashin", "apps/annai", "apps/fusen", "apps/koe", "apps/shiori", "apps/utsushi", "apps/hotaru", "apps/chanoma"]
-# Sukumo, the toolkit (sukumo/), is a workspace of its own: its crates are
-# path dependencies, not members.
-exclude = ["sukumo"]
+# Sukumo, the toolkit (sukumo/), and our forked Smithay (smithay/) are
+# outside Aizome's workspace: their crates are path dependencies, not members.
+exclude = ["sukumo", "smithay"]
 
 [workspace.package]
 version = "0.1.0"
@@ -25,6 +25,7 @@ aizome-sys = { path = "crates/aizome-sys" }
 aizome-search = { path = "crates/aizome-search" }
 aizome-gamepad = { path = "crates/aizome-gamepad" }
 aizome-sofa = { path = "crates/aizome-sofa" }
+aizome-typestate = { path = "crates/aizome-typestate" }
 # Sukumo's crates, which keep the names they had in Sidestep, the
 # toolkit Sukumo came from (sukumo/README.md). The path stays inside the
 # workspace so Cargo hashes it relative to the workspace, and a build of
@@ -37,7 +38,7 @@ sidestep-engine = { path = "sukumo/crates/sidestep-engine" }
 # every client) and the logic it loads and reloads at run time.
 aizome-comp-core = { path = "crates/aizome-comp-core" }
 aizome-comp-logic = { path = "crates/aizome-comp-logic" }
-smithay = { version = "0.7.0", default-features = false, features = [
+smithay = { path = "smithay", default-features = false, features = [
     "backend_drm",
     "backend_gbm",
     "backend_egl",
@@ -50,6 +51,7 @@ smithay = { version = "0.7.0", default-features = false, features = [
     "renderer_pixman",
     "renderer_multi",
     "wayland_frontend",
+    "xwayland",
 ] }
 tracing = "0.1"
 libloading = "0.8"

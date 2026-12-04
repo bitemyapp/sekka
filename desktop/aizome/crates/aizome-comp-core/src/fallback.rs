@@ -37,13 +37,20 @@ pub fn window_mapped(st: &mut State, id: WinId, info: &MapInfo) {
             // Logic may have granted fullscreen before failing, while the
             // client was still preparing its first buffer. The activation
             // configure below must describe fallback's normal placement.
-            m.toplevel().with_pending_state(|s| {
-                s.states.unset(xdg_toplevel::State::Fullscreen);
-                s.fullscreen_output = None;
-            });
+            if let Some(t) = m.toplevel() {
+                t.with_pending_state(|s| {
+                    s.states.unset(xdg_toplevel::State::Fullscreen);
+                    s.fullscreen_output = None;
+                });
+            } else if let Some(x) = m.x11() {
+                let _ = x.set_fullscreen(false);
+            }
         }
         m.view.rect = rect;
         m.view.shown = true;
+        if let Some(x) = m.x11() {
+            crate::xwayland::sync_x11_geometry(x, rect);
+        }
     }
     st.az.view.stacking.push(id);
     focus(st, Some(id));
@@ -72,8 +79,10 @@ pub fn toplevel_request(st: &mut State, id: WinId, req: ToplevelRequest) {
         ToplevelRequest::Activate { .. } => focus(st, Some(id)),
         ToplevelRequest::Maximize(_) | ToplevelRequest::Fullscreen { .. } => {
             // Acknowledged, not granted.
-            if let Some(m) = st.az.windows.get(&id) {
-                m.toplevel().send_configure();
+            if let Some(m) = st.az.windows.get(&id)
+                && let Some(t) = m.toplevel()
+            {
+                t.send_configure();
             }
         }
         _ => {}
@@ -91,7 +100,9 @@ fn focus(st: &mut State, id: Option<WinId>) {
     for (w, on) in [(prev, false), (id, true)] {
         if let Some(m) = w.and_then(|w| st.az.windows.get(&w)) {
             m.window.set_activated(on);
-            m.toplevel().send_pending_configure();
+            if let Some(t) = m.toplevel() {
+                t.send_pending_configure();
+            }
         }
     }
     if id.is_some() {
@@ -122,7 +133,7 @@ pub fn request(st: &mut State, req: &Request) -> Result<Response, String> {
         Request::Close { id } => {
             let id = id.or(st.az.view.focused).ok_or("no window has focus")?;
             let m = st.az.windows.get(&id).ok_or_else(|| format!("no window {id}"))?;
-            m.toplevel().send_close();
+            m.send_close();
             Ok(Response::Ok)
         }
         _ => Err("the compositor's logic isn't running (it failed to load or kept failing); \
@@ -133,8 +144,8 @@ pub fn request(st: &mut State, req: &Request) -> Result<Response, String> {
 
 fn window_info(st: &State, id: WinId) -> Option<WindowInfo> {
     let m = st.az.windows.get(&id)?;
-    let (app_id, title) = crate::shell::toplevel_ids(m.toplevel());
-    let pid = st.az.dh.get_client(m.surface().id()).ok().and_then(|c| c.get_credentials(&st.az.dh).ok()).map(|c| c.pid);
+    let (app_id, title) = m.app_id_and_title();
+    let pid = st.az.window_pid(id);
     let r = m.view.rect;
     Some(WindowInfo {
         id,
@@ -150,8 +161,6 @@ fn window_info(st: &State, id: WinId) -> Option<WindowInfo> {
     })
 }
 
-use smithay::reexports::wayland_server::Resource;
-
 /// The scene without a logic: popups, layer surfaces, and windows where
 /// they last were, bare.
 pub fn scene(st: &mut State, output: &Output, scale: f64, out: &mut Scene) {
@@ -159,6 +168,7 @@ pub fn scene(st: &mut State, output: &Output, scale: f64, out: &mut Scene) {
     let origin = (geo.loc.x as f64, geo.loc.y as f64);
     crate::render::popup_items(&st.az, output, scale, false, out);
     crate::render::layer_items(output, Layer::Overlay, scale, out);
+    crate::render::x11_override_redirect_items(&st.az, output, scale, out);
     crate::render::layer_items(output, Layer::Top, scale, out);
     for id in st.az.view.stacking.iter().rev() {
         let Some(m) = st.az.windows.get(id) else { continue };
@@ -186,7 +196,13 @@ pub fn surface_at(st: &mut State, pos: Point<f64, Logical>) -> Option<SurfaceAt>
     if let Some(u) = st.az.popup_under(pos) {
         return Some(u);
     }
-    if let Some(u) = crate::input::layer_under(&output, &[Layer::Overlay, Layer::Top], pos, out_loc) {
+    if let Some(u) = crate::input::layer_under(&output, &[Layer::Overlay], pos, out_loc) {
+        return Some(u);
+    }
+    if let Some((f, o)) = crate::xwayland::override_redirect_under(st, pos) {
+        return Some((f, o, Owner::Layer));
+    }
+    if let Some(u) = crate::input::layer_under(&output, &[Layer::Top], pos, out_loc) {
         return Some(u);
     }
     for id in st.az.view.stacking.iter().rev() {
@@ -200,7 +216,8 @@ pub fn surface_at(st: &mut State, pos: Point<f64, Logical>) -> Option<SurfaceAt>
         if let Some((s, loc)) =
             m.window.surface_under(pos - origin, WindowSurfaceType::TOPLEVEL | WindowSurfaceType::SUBSURFACE)
         {
-            return Some((Focus(s), loc.to_f64() + origin, Owner::Window(*id)));
+            let focus = if let Some(x11) = m.x11() { Focus::X11(x11.clone()) } else { Focus::Wayland(s) };
+            return Some((focus, loc.to_f64() + origin, Owner::Window(*id)));
         }
     }
     crate::input::layer_under(&output, &[Layer::Bottom, Layer::Background], pos, out_loc)
@@ -213,7 +230,15 @@ pub fn pointer_motion(st: &mut State, pos: Point<f64, Logical>, time: u32) {
         st.az.cursor_override = if under.is_none() { Some(smithay::input::pointer::CursorIcon::Default) } else { None };
     }
     let focus = under.map(|(f, o, _)| (f, o));
-    pointer.motion(st, focus, &MotionEvent { location: pos, serial: SERIAL_COUNTER.next_serial(), time });
+    pointer.motion(
+        st,
+        focus,
+        &MotionEvent {
+            location: pos,
+            serial: SERIAL_COUNTER.next_serial(),
+            time: smithay::backend::input::InputTime::from_millis(time),
+        },
+    );
     pointer.frame(st);
 }
 
@@ -223,7 +248,8 @@ pub fn pointer_button(st: &mut State, button: u32, pressed: bool, time: u32) {
     if pressed {
         let pos = pointer.current_location();
         let under = surface_at(st, pos);
-        st.press_outside_menus(under.as_ref().map(|u| &u.0.0), serial, time);
+        let under_wl = under.as_ref().and_then(|u| u.0.wl_surface_owned());
+        st.press_outside_menus(under_wl.as_ref(), serial, time);
         if !pointer.is_grabbed() {
             focus_under(st, under);
         }
@@ -233,7 +259,7 @@ pub fn pointer_button(st: &mut State, button: u32, pressed: bool, time: u32) {
 
 pub fn pointer_axis(st: &mut State, a: &AxisEvent) {
     let Some(pointer) = st.az.seat.get_pointer() else { return };
-    let mut frame = AxisFrame::new(a.time).source(a.source);
+    let mut frame = AxisFrame::new(smithay::backend::input::InputTime::from_millis(a.time)).source(a.source);
     use smithay::backend::input::Axis;
     if a.h != 0.0 {
         frame = frame.value(Axis::Horizontal, a.h);
@@ -258,14 +284,14 @@ fn focus_under(st: &mut State, under: Option<SurfaceAt>) {
                 focus(st, Some(id));
             }
         }
-        Some((f, _, Owner::Layer)) => {
+        Some((Focus::Wayland(s), _, Owner::Layer)) => {
             let interactive = st.az.outputs.iter().find_map(|o| {
                 layer_map_for_output(o)
-                    .layer_for_surface(&f.0, WindowSurfaceType::ALL)
+                    .layer_for_surface(&s, WindowSurfaceType::ALL)
                     .map(|l| l.cached_state().keyboard_interactivity)
             });
             if interactive == Some(KeyboardInteractivity::OnDemand) {
-                st.az.layer_focus = Some(f.0.clone());
+                st.az.layer_focus = Some(s);
                 st.update_keyboard_focus();
             }
         }

@@ -122,7 +122,7 @@ fn main() {
     for name in &path_packages {
         let Some(dir) = package_dir(&workspace, name) else {
             panic!(
-                "aizome-comp-core: can't find the path package {name} (looked in [patch.crates-io], crates/, sukumo/crates/ and apps/)"
+                "aizome-comp-core: can't find the path package {name} (looked in [patch.crates-io], crates/, sukumo/crates/, smithay/ and apps/)"
             );
         };
         sources.update(name.as_bytes());
@@ -130,13 +130,23 @@ fn main() {
         for f in ["Cargo.toml", "build.rs"] {
             let p = dir.join(f);
             if p.is_file() {
+                println!("cargo:rerun-if-changed={}", p.display());
                 files.push(p);
+            }
+        }
+        // Also hash root-level C probe files (e.g. smithay's test_gbm_bo_*.c).
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_file() && p.extension().is_some_and(|ext| ext == "c" || ext == "h") {
+                    println!("cargo:rerun-if-changed={}", p.display());
+                    files.push(p);
+                }
             }
         }
         collect(&dir.join("src"), &mut files);
         files.sort();
         println!("cargo:rerun-if-changed={}", dir.join("src").display());
-        println!("cargo:rerun-if-changed={}", dir.join("Cargo.toml").display());
         let mut this = Sha256::new();
         for f in files {
             let rel = f.strip_prefix(&dir).unwrap_or(&f);
@@ -235,6 +245,10 @@ fn package_dir(workspace: &Path, name: &str) -> Option<PathBuf> {
         .and_then(|t| Some(workspace.join(t.get("patch")?.get("crates-io")?.get(name)?.get("path")?.as_str()?)));
     if let Some(dir) = patched.filter(|dir| declares(dir, name)) {
         return Some(dir);
+    }
+    let direct = workspace.join(name);
+    if declares(&direct, name) {
+        return Some(direct);
     }
     for base in [workspace.join("crates"), workspace.join("sukumo/crates"), workspace.join("apps")] {
         let dir = base.join(name);

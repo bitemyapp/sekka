@@ -342,7 +342,7 @@ pub fn start_resize(
     let start_rect = w.rect;
     for m in state.lg.m().wm.group_members(win) {
         if let Some(mm) = state.az.windows.get(&m) {
-            mm.toplevel().with_pending_state(|s| s.states.set(xdg_toplevel::State::Resizing));
+            mm.set_resizing(true);
             state.lg.m().data(m).resize_anchor = Some(ResizeAnchor {
                 left: edges.contains(Edges::LEFT),
                 top: edges.contains(Edges::TOP),
@@ -366,13 +366,7 @@ pub fn start_resize(
 /// The size limits a client set.
 pub fn size_limits(state: &State, win: WinId) -> ((i32, i32), (i32, i32)) {
     let Some(m) = state.az.windows.get(&win) else { return ((64, 32), (i32::MAX, i32::MAX)) };
-    let (min, max) = smithay::wayland::compositor::with_states(m.surface(), |s| {
-        let c = *s.cached_state.get::<smithay::wayland::shell::xdg::SurfaceCachedState>().current();
-        (c.min_size, c.max_size)
-    });
-    let min = (min.w.max(64), min.h.max(32));
-    let max = (if max.w > 0 { max.w } else { i32::MAX }, if max.h > 0 { max.h } else { i32::MAX });
-    (min, max)
+    m.size_limits()
 }
 
 impl PointerGrab<State> for ResizeGrab {
@@ -418,7 +412,7 @@ impl PointerGrab<State> for ResizeGrab {
     fn unset(&mut self, data: &mut State) {
         for m in data.lg.m().wm.group_members(self.win) {
             if let Some(mm) = data.az.windows.get(&m) {
-                mm.toplevel().with_pending_state(|s| s.states.unset(xdg_toplevel::State::Resizing));
+                mm.set_resizing(false);
             }
             data.configure(m);
         }
