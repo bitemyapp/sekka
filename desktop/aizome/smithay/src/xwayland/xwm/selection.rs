@@ -1,0 +1,990 @@
+use std::{
+    collections::HashMap,
+    fmt,
+    os::fd::{BorrowedFd, OwnedFd},
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+
+use calloop::{LoopHandle, RegistrationToken};
+use tracing::{debug, trace, warn};
+use x11rb::{
+    connection::Connection as _,
+    errors::ReplyOrIdError,
+    protocol::{
+        xfixes::{ConnectionExt as _, SelectionEventMask},
+        xproto::{
+            Atom, AtomEnum, ChangeWindowAttributesAux, ConnectionExt as _, CreateWindowAux, EventMask,
+            GetPropertyReply, PropMode, SELECTION_NOTIFY_EVENT, Screen, SelectionNotifyEvent,
+            SelectionRequestEvent, Window as X11Window, WindowClass,
+        },
+    },
+    rust_connection::RustConnection,
+    wrapper::ConnectionExt as _,
+};
+
+use crate::{
+    wayland::selection::SelectionTarget,
+    xwayland::xwm::{Atoms, OwnedX11Window},
+};
+
+// copied from wlroots - docs say "maximum size can vary widely depending on the implementation"
+// and there is no way to query the maximum size, you just get a non-descriptive `Length` error...
+pub const INCR_CHUNK_SIZE: usize = 64 * 1024;
+
+/// Pending incoming selection requests older than this are pruned so a hung
+/// X11 selection owner cannot leak `OwnedX11Window` + `OwnedFd` indefinitely.
+pub const PENDING_TRANSFER_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Typestate machines for X11 selection ownership, `SelectionNotify` decoding,
+/// and outgoing/incoming INCR transfers.
+///
+/// Attempting to flush another chunk after `IncrFinalZeroSent` does not compile:
+///
+/// ```compile_fail,E0599
+/// use smithay::xwayland::xwm::selection_machine::outgoing::IncrFinalZeroSent;
+/// fn illegal(s: IncrFinalZeroSent<'_>) {
+///     let _ = s.on_read_eof();
+/// }
+/// ```
+#[allow(missing_docs)]
+pub mod selection_machine {
+    #![deny(clippy::wildcard_enum_match_arm)]
+
+    use x11rb::protocol::xproto::{Atom, AtomEnum, Window as X11Window};
+
+    /// Typed owner of an X11 selection (eliminates the `owner`-overwrite bug where
+    /// clearing our own Wayland proxy erroneously emitted `cleared_selection`).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum SelectionOwner {
+        None,
+        X11Client { owner: X11Window, timestamp: u32 },
+        WaylandProxy { timestamp: u32 },
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum OwnerTransition {
+        BecameX11Client { owner: X11Window },
+        ClearedFromX11Client,
+        BecameWaylandProxy,
+        Unchanged,
+    }
+
+    impl SelectionOwner {
+        pub fn on_xfixes_notify(
+            &mut self,
+            new_owner: X11Window,
+            proxy_window: X11Window,
+            timestamp: u32,
+        ) -> OwnerTransition {
+            let prev = *self;
+            if new_owner == x11rb::NONE {
+                *self = SelectionOwner::None;
+                match prev {
+                    SelectionOwner::X11Client { .. } => OwnerTransition::ClearedFromX11Client,
+                    SelectionOwner::WaylandProxy { .. } | SelectionOwner::None => OwnerTransition::Unchanged,
+                }
+            } else if new_owner == proxy_window {
+                *self = SelectionOwner::WaylandProxy { timestamp };
+                match prev {
+                    SelectionOwner::WaylandProxy { .. } => OwnerTransition::Unchanged,
+                    SelectionOwner::None | SelectionOwner::X11Client { .. } => {
+                        OwnerTransition::BecameWaylandProxy
+                    }
+                }
+            } else {
+                *self = SelectionOwner::X11Client {
+                    owner: new_owner,
+                    timestamp,
+                };
+                OwnerTransition::BecameX11Client { owner: new_owner }
+            }
+        }
+
+        pub fn raw_owner(&self, proxy_window: X11Window) -> X11Window {
+            match *self {
+                SelectionOwner::None => x11rb::NONE,
+                SelectionOwner::X11Client { owner, .. } => owner,
+                SelectionOwner::WaylandProxy { .. } => proxy_window,
+            }
+        }
+
+        pub fn is_wayland_proxy(&self) -> bool {
+            matches!(self, SelectionOwner::WaylandProxy { .. })
+        }
+
+        pub fn timestamp(&self) -> u32 {
+            match *self {
+                SelectionOwner::None => x11rb::CURRENT_TIME,
+                SelectionOwner::X11Client { timestamp, .. }
+                | SelectionOwner::WaylandProxy { timestamp } => timestamp,
+            }
+        }
+    }
+
+    /// Strict ICCCM §2.2 decoding of `SelectionNotify`: refused conversion is
+    /// signaled by `property == NONE`, never `target == NONE`.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum SelectionNotifyKind {
+        Refused,
+        Data { property: Atom, target: Atom },
+    }
+
+    impl SelectionNotifyKind {
+        pub fn decode(property: Atom, target: Atom) -> Self {
+            if property == AtomEnum::NONE.into() {
+                Self::Refused
+            } else {
+                Self::Data { property, target }
+            }
+        }
+    }
+
+    /// ICCCM §2.2: if a requestor passes `property == NONE`, the target atom is
+    /// used as the destination property name.
+    pub fn effective_request_property(property: Atom, target: Atom) -> Atom {
+        if property == AtomEnum::NONE.into() {
+            target
+        } else {
+            property
+        }
+    }
+
+    /// Typestate for an outgoing (Wayland → X11) selection transfer.
+    ///
+    /// Makes sending a duplicate 0-byte INCR terminator or double `SelectionNotify`
+    /// unrepresentable.
+    pub mod outgoing {
+        #![deny(clippy::wildcard_enum_match_arm)]
+
+        #[derive(Debug, Default)]
+        pub struct OutgoingCtx {
+            pub eof_reached: bool,
+        }
+
+        aizome_typestate::machine! {
+            #[derive(Debug)]
+            pub struct OutgoingPhase over OutgoingCtx {
+                #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+                stored(Copy) OutgoingPhaseState;
+                typed OutgoingPhaseAny;
+                states {
+                    /// Reading bytes into buffer before deciding direct vs INCR.
+                    ReadingDirect,
+                    /// INCR active; a property chunk (or initial INCR marker) is currently
+                    /// set on the requestor and we are waiting for `PropertyNotify(DELETE)`.
+                    IncrWaitingDelete,
+                    /// INCR active; requestor deleted the previous chunk and is ready for
+                    /// the next chunk as soon as bytes (or EOF) are available.
+                    IncrReadyToWrite,
+                    /// INCR active; the single final 0-byte chunk has been written; next
+                    /// `PropertyNotify(DELETE)` closes the transfer with no second write.
+                    IncrFinalZeroSent,
+                    /// Terminal state.
+                    Closed,
+                }
+                branches {
+                    ReadBranch = ReadingDirect | IncrWaitingDelete | IncrReadyToWrite | IncrFinalZeroSent | Closed;
+                    DeleteBranch = IncrWaitingDelete | IncrReadyToWrite | IncrFinalZeroSent | Closed;
+                }
+                with_typed(pub);
+            }
+        }
+
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub enum OutgoingStep {
+            /// Buffer more bytes from fd.
+            ContinueReading,
+            /// Send `INCR` property + `SelectionNotify(success=true)` and subscribe to `PROPERTY_CHANGE`.
+            StartIncr,
+            /// Flush up to `INCR_CHUNK_SIZE` bytes (non-empty) right now.
+            FlushChunk,
+            /// Flush the single final 0-byte terminator chunk right now.
+            FlushFinalZero,
+            /// Direct (non-INCR) EOF: flush buffer + `SelectionNotify(success=true)` + close.
+            FinishDirect,
+            /// Transfer is completely finished; remove from map & loop.
+            Close,
+            /// Wait for requestor's `PropertyNotify(DELETE)` (stop polling fd if EOF).
+            WaitForDelete { stop_reading: bool },
+        }
+
+        impl<'s> ReadingDirect<'s> {
+            pub fn on_bytes(self, buffered_len: usize, chunk_size: usize) -> (ReadBranch<'s>, OutgoingStep) {
+                if buffered_len >= chunk_size {
+                    (
+                        ReadBranch::IncrWaitingDelete(IncrWaitingDelete::enter(self.ctx, ())),
+                        OutgoingStep::StartIncr,
+                    )
+                } else {
+                    (ReadBranch::ReadingDirect(self), OutgoingStep::ContinueReading)
+                }
+            }
+
+            pub fn on_read_eof(self) -> (ReadBranch<'s>, OutgoingStep) {
+                self.ctx.eof_reached = true;
+                (
+                    ReadBranch::Closed(Closed::enter(self.ctx, ())),
+                    OutgoingStep::FinishDirect,
+                )
+            }
+        }
+
+        impl<'s> IncrWaitingDelete<'s> {
+            pub fn on_bytes(self) -> (ReadBranch<'s>, OutgoingStep) {
+                (ReadBranch::IncrWaitingDelete(self), OutgoingStep::ContinueReading)
+            }
+
+            pub fn on_read_eof(self) -> (ReadBranch<'s>, OutgoingStep) {
+                self.ctx.eof_reached = true;
+                (
+                    ReadBranch::IncrWaitingDelete(self),
+                    OutgoingStep::WaitForDelete { stop_reading: true },
+                )
+            }
+
+            pub fn on_property_deleted(self, buffered_len: usize) -> (DeleteBranch<'s>, OutgoingStep) {
+                if buffered_len > 0 {
+                    (
+                        DeleteBranch::IncrWaitingDelete(self),
+                        OutgoingStep::FlushChunk,
+                    )
+                } else if self.ctx.eof_reached {
+                    (
+                        DeleteBranch::IncrFinalZeroSent(IncrFinalZeroSent::enter(self.ctx, ())),
+                        OutgoingStep::FlushFinalZero,
+                    )
+                } else {
+                    (
+                        DeleteBranch::IncrReadyToWrite(IncrReadyToWrite::enter(self.ctx, ())),
+                        OutgoingStep::ContinueReading,
+                    )
+                }
+            }
+        }
+
+        impl<'s> IncrReadyToWrite<'s> {
+            pub fn on_bytes(self, buffered_len: usize) -> (ReadBranch<'s>, OutgoingStep) {
+                if buffered_len > 0 {
+                    (
+                        ReadBranch::IncrWaitingDelete(IncrWaitingDelete::enter(self.ctx, ())),
+                        OutgoingStep::FlushChunk,
+                    )
+                } else {
+                    (ReadBranch::IncrReadyToWrite(self), OutgoingStep::ContinueReading)
+                }
+            }
+
+            pub fn on_read_eof(self, buffered_len: usize) -> (ReadBranch<'s>, OutgoingStep) {
+                self.ctx.eof_reached = true;
+                if buffered_len > 0 {
+                    (
+                        ReadBranch::IncrWaitingDelete(IncrWaitingDelete::enter(self.ctx, ())),
+                        OutgoingStep::FlushChunk,
+                    )
+                } else {
+                    (
+                        ReadBranch::IncrFinalZeroSent(IncrFinalZeroSent::enter(self.ctx, ())),
+                        OutgoingStep::FlushFinalZero,
+                    )
+                }
+            }
+        }
+
+        impl<'s> IncrFinalZeroSent<'s> {
+            /// Requestor deleted the 0-byte terminator: transfer is done, NEVER flush again.
+            pub fn on_property_deleted(self) -> (DeleteBranch<'s>, OutgoingStep) {
+                (DeleteBranch::Closed(Closed::enter(self.ctx, ())), OutgoingStep::Close)
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::outgoing::*;
+        use super::*;
+
+        #[test]
+        fn clearing_wayland_proxy_never_emits_cleared_from_x11() {
+            let mut owner = SelectionOwner::None;
+            let proxy = 0x10;
+            assert_eq!(
+                owner.on_xfixes_notify(proxy, proxy, 1),
+                OwnerTransition::BecameWaylandProxy
+            );
+            assert_eq!(
+                owner.on_xfixes_notify(x11rb::NONE, proxy, 2),
+                OwnerTransition::Unchanged
+            );
+            assert_eq!(
+                owner.on_xfixes_notify(0x20, proxy, 3),
+                OwnerTransition::BecameX11Client { owner: 0x20 }
+            );
+            assert_eq!(
+                owner.on_xfixes_notify(x11rb::NONE, proxy, 4),
+                OwnerTransition::ClearedFromX11Client
+            );
+        }
+
+        #[test]
+        fn exact_chunk_multiple_sends_exactly_one_zero_terminator() {
+            let mut m = OutgoingPhase::new(OutgoingCtx::default());
+            // 64 KiB read -> StartIncr
+            let step = m.with_typed(|st| match st {
+                OutgoingPhaseAny::ReadingDirect(s) => {
+                    let (n, step) = s.on_bytes(65536, 65536);
+                    (n.into(), step)
+                }
+                OutgoingPhaseAny::IncrWaitingDelete(s) => (s.into(), OutgoingStep::Close),
+                OutgoingPhaseAny::IncrReadyToWrite(s) => (s.into(), OutgoingStep::Close),
+                OutgoingPhaseAny::IncrFinalZeroSent(s) => (s.into(), OutgoingStep::Close),
+                OutgoingPhaseAny::Closed(s) => (s.into(), OutgoingStep::Close),
+            });
+            assert_eq!(step, OutgoingStep::StartIncr);
+
+            // Requestor deletes INCR property -> flush 64 KiB chunk (buffer becomes empty)
+            let step = m.with_typed(|st| match st {
+                OutgoingPhaseAny::IncrWaitingDelete(s) => {
+                    let (n, step) = s.on_property_deleted(65536);
+                    (n.into(), step)
+                }
+                OutgoingPhaseAny::ReadingDirect(s) => (s.into(), OutgoingStep::Close),
+                OutgoingPhaseAny::IncrReadyToWrite(s) => (s.into(), OutgoingStep::Close),
+                OutgoingPhaseAny::IncrFinalZeroSent(s) => (s.into(), OutgoingStep::Close),
+                OutgoingPhaseAny::Closed(s) => (s.into(), OutgoingStep::Close),
+            });
+            assert_eq!(step, OutgoingStep::FlushChunk);
+
+            // Requestor deletes chunk while buffer is empty & not EOF -> IncrReadyToWrite
+            let step = m.with_typed(|st| match st {
+                OutgoingPhaseAny::IncrWaitingDelete(s) => {
+                    let (n, step) = s.on_property_deleted(0);
+                    (n.into(), step)
+                }
+                OutgoingPhaseAny::ReadingDirect(s) => (s.into(), OutgoingStep::Close),
+                OutgoingPhaseAny::IncrReadyToWrite(s) => (s.into(), OutgoingStep::Close),
+                OutgoingPhaseAny::IncrFinalZeroSent(s) => (s.into(), OutgoingStep::Close),
+                OutgoingPhaseAny::Closed(s) => (s.into(), OutgoingStep::Close),
+            });
+            assert_eq!(step, OutgoingStep::ContinueReading);
+
+            // EOF arrives with 0 bytes left -> FlushFinalZero -> IncrFinalZeroSent
+            let step = m.with_typed(|st| match st {
+                OutgoingPhaseAny::IncrReadyToWrite(s) => {
+                    let (n, step) = s.on_read_eof(0);
+                    (n.into(), step)
+                }
+                OutgoingPhaseAny::ReadingDirect(s) => (s.into(), OutgoingStep::Close),
+                OutgoingPhaseAny::IncrWaitingDelete(s) => (s.into(), OutgoingStep::Close),
+                OutgoingPhaseAny::IncrFinalZeroSent(s) => (s.into(), OutgoingStep::Close),
+                OutgoingPhaseAny::Closed(s) => (s.into(), OutgoingStep::Close),
+            });
+            assert_eq!(step, OutgoingStep::FlushFinalZero);
+
+            // Requestor deletes final 0-byte chunk -> Close (NEVER a second FlushFinalZero!)
+            let step = m.with_typed(|st| match st {
+                OutgoingPhaseAny::IncrFinalZeroSent(s) => {
+                    let (n, step) = s.on_property_deleted();
+                    (n.into(), step)
+                }
+                OutgoingPhaseAny::ReadingDirect(s) => (s.into(), OutgoingStep::Close),
+                OutgoingPhaseAny::IncrWaitingDelete(s) => (s.into(), OutgoingStep::Close),
+                OutgoingPhaseAny::IncrReadyToWrite(s) => (s.into(), OutgoingStep::Close),
+                OutgoingPhaseAny::Closed(s) => (s.into(), OutgoingStep::Close),
+            });
+            assert_eq!(step, OutgoingStep::Close);
+            assert_eq!(*m.stored(), OutgoingPhaseState::Closed(()));
+        }
+
+        #[test]
+        fn selection_notify_refused_is_decoded_from_property_none() {
+            assert_eq!(
+                SelectionNotifyKind::decode(AtomEnum::NONE.into(), 42),
+                SelectionNotifyKind::Refused
+            );
+            assert_eq!(
+                SelectionNotifyKind::decode(99, 42),
+                SelectionNotifyKind::Data {
+                    property: 99,
+                    target: 42
+                }
+            );
+        }
+    }
+}
+
+pub use self::selection_machine::{
+    OwnerTransition, SelectionNotifyKind, SelectionOwner, effective_request_property,
+    outgoing::{OutgoingCtx, OutgoingPhase, OutgoingPhaseAny, OutgoingPhaseState, OutgoingStep},
+};
+
+#[derive(Debug)]
+pub struct PendingTransfer {
+    pub window: OwnedX11Window,
+    pub fd: OwnedFd,
+    pub created_at: Instant,
+}
+
+impl PendingTransfer {
+    pub fn new(window: OwnedX11Window, fd: OwnedFd) -> Self {
+        Self {
+            window,
+            fd,
+            created_at: Instant::now(),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct XWmSelection {
+    pub atom: Atom,
+
+    pub conn: Arc<RustConnection>,
+    pub atoms: Atoms,
+    pub window: OwnedX11Window,
+    pub owner_state: SelectionOwner,
+    pub mime_types: Vec<String>,
+
+    pub pending_transfers: Arc<Mutex<HashMap<X11Window, PendingTransfer>>>,
+    pub incoming: HashMap<X11Window, IncomingTransfer>,
+    pub outgoing: HashMap<X11Window, OutgoingTransfer>,
+}
+
+pub struct IncomingTransfer {
+    pub token: Option<RegistrationToken>,
+    pub window: OwnedX11Window,
+
+    pub incr: bool,
+    pub source_data: Vec<u8>,
+    pub incr_done: bool,
+}
+
+impl fmt::Debug for IncomingTransfer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("IncomingTransfer")
+            .field("token", &self.token)
+            .field("window", &self.window)
+            .field("incr", &self.incr)
+            .field("source_data", &self.source_data)
+            .field("incr_done", &self.incr_done)
+            .finish()
+    }
+}
+
+impl IncomingTransfer {
+    pub fn read_selection_prop(&mut self, reply: GetPropertyReply) {
+        self.source_data.extend(&reply.value)
+    }
+
+    pub fn write_selection(&mut self, fd: BorrowedFd<'_>) -> std::io::Result<bool> {
+        if self.source_data.is_empty() {
+            return Ok(true);
+        }
+
+        match rustix::io::write(fd, &self.source_data) {
+            Ok(len) => {
+                self.source_data = self.source_data.split_off(len);
+                Ok(self.source_data.is_empty())
+            }
+            Err(rustix::io::Errno::AGAIN | rustix::io::Errno::INTR) => Ok(false),
+            Err(err) => Err(std::io::Error::from(err)),
+        }
+    }
+
+    pub fn destroy<D>(mut self, handle: &LoopHandle<'_, D>) {
+        if let Some(token) = self.token.take() {
+            handle.remove(token);
+        }
+    }
+}
+
+impl Drop for IncomingTransfer {
+    fn drop(&mut self) {
+        if self.token.is_some() {
+            tracing::warn!(
+                ?self,
+                "IncomingTransfer freed before being removed from EventLoop"
+            );
+        }
+    }
+}
+
+pub struct OutgoingTransfer {
+    pub conn: Arc<RustConnection>,
+    pub token: Option<RegistrationToken>,
+
+    pub phase: OutgoingPhase,
+    pub source_data: Vec<u8>,
+    pub request: SelectionRequestEvent,
+    pub property: Atom,
+}
+
+impl fmt::Debug for OutgoingTransfer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OutgoingTransfer")
+            .field("conn", &"...")
+            .field("token", &self.token)
+            .field("phase", &self.phase)
+            .field("source_data_len", &self.source_data.len())
+            .field("request", &self.request)
+            .field("property", &self.property)
+            .finish()
+    }
+}
+
+impl OutgoingTransfer {
+    pub fn new(conn: Arc<RustConnection>, request: SelectionRequestEvent) -> Self {
+        let property = effective_request_property(request.property, request.target);
+        Self {
+            conn,
+            token: None,
+            phase: OutgoingPhase::new(OutgoingCtx::default()),
+            source_data: Vec::new(),
+            request,
+            property,
+        }
+    }
+
+    pub fn is_incr(&self) -> bool {
+        !matches!(
+            self.phase.stored(),
+            OutgoingPhaseState::ReadingDirect(()) | OutgoingPhaseState::Closed(())
+        )
+    }
+
+    pub fn flush_data(&mut self) -> Result<usize, ReplyOrIdError> {
+        let len = std::cmp::min(self.source_data.len(), INCR_CHUNK_SIZE);
+        let mut data = self.source_data.split_off(len);
+        std::mem::swap(&mut data, &mut self.source_data);
+
+        self.conn.change_property8(
+            PropMode::REPLACE,
+            self.request.requestor,
+            self.property,
+            self.request.target,
+            &data,
+        )?;
+        self.conn.flush()?;
+
+        Ok(self.source_data.len())
+    }
+
+    /// Flush a 0-byte INCR terminator chunk.
+    pub fn flush_zero_terminator(&mut self) -> Result<(), ReplyOrIdError> {
+        self.conn.change_property8(
+            PropMode::REPLACE,
+            self.request.requestor,
+            self.property,
+            self.request.target,
+            &[],
+        )?;
+        self.conn.flush()?;
+        Ok(())
+    }
+
+    /// Subscribe to `PROPERTY_CHANGE` on `request.requestor` while preserving any
+    /// existing event mask so `InputOnly` and child clipboard requestors (GTK/Qt/xclip)
+    /// deliver `PropertyNotify(DELETE)` during outgoing INCR transfers.
+    fn subscribe_requestor_property_change(&self) -> Result<(), ReplyOrIdError> {
+        let existing_mask = self
+            .conn
+            .get_window_attributes(self.request.requestor)?
+            .reply_unchecked()?
+            .map(|attr| attr.your_event_mask)
+            .unwrap_or(EventMask::NO_EVENT);
+        if !existing_mask.contains(EventMask::PROPERTY_CHANGE) {
+            self.conn.change_window_attributes(
+                self.request.requestor,
+                &ChangeWindowAttributesAux::new()
+                    .event_mask(existing_mask | EventMask::PROPERTY_CHANGE),
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn on_property_deleted(&mut self) -> Result<bool, ReplyOrIdError> {
+        let buffered = self.source_data.len();
+        let step = self.phase.with_typed(|st| match st {
+            OutgoingPhaseAny::IncrWaitingDelete(s) => {
+                let (next, step) = s.on_property_deleted(buffered);
+                (next.into(), step)
+            }
+            OutgoingPhaseAny::IncrFinalZeroSent(s) => {
+                let (next, step) = s.on_property_deleted();
+                (next.into(), step)
+            }
+            OutgoingPhaseAny::ReadingDirect(s) => (s.into(), OutgoingStep::ContinueReading),
+            OutgoingPhaseAny::IncrReadyToWrite(s) => (s.into(), OutgoingStep::ContinueReading),
+            OutgoingPhaseAny::Closed(s) => (s.into(), OutgoingStep::Close),
+        });
+
+        match step {
+            OutgoingStep::FlushChunk => {
+                let remaining = self.flush_data()?;
+                trace!(
+                    requestor = self.request.requestor,
+                    remaining,
+                    "Sent outgoing INCR chunk on PropertyNotify(DELETE)"
+                );
+                Ok(false)
+            }
+            OutgoingStep::FlushFinalZero => {
+                self.flush_zero_terminator()?;
+                trace!(
+                    requestor = self.request.requestor,
+                    "Sent final 0-byte INCR terminator"
+                );
+                Ok(false)
+            }
+            OutgoingStep::Close => Ok(true),
+            OutgoingStep::ContinueReading
+            | OutgoingStep::StartIncr
+            | OutgoingStep::FinishDirect
+            | OutgoingStep::WaitForDelete { .. } => Ok(false),
+        }
+    }
+
+    pub fn destroy<D>(mut self, handle: &LoopHandle<'_, D>) {
+        if let Some(token) = self.token.take() {
+            handle.remove(token);
+        }
+    }
+}
+
+impl Drop for OutgoingTransfer {
+    fn drop(&mut self) {
+        if self.token.is_some() {
+            tracing::warn!(
+                ?self,
+                "OutgoingTransfer freed before being removed from EventLoop"
+            );
+        }
+    }
+}
+
+impl XWmSelection {
+    pub fn new(
+        conn: &Arc<RustConnection>,
+        screen: &Screen,
+        atoms: &Atoms,
+        atom: Atom,
+    ) -> Result<Self, ReplyOrIdError> {
+        let window = conn.generate_id()?;
+        conn.create_window(
+            screen.root_depth,
+            window,
+            screen.root,
+            0,
+            0,
+            10,
+            10,
+            0,
+            WindowClass::INPUT_OUTPUT,
+            screen.root_visual,
+            &CreateWindowAux::new().event_mask(EventMask::PROPERTY_CHANGE),
+        )?;
+
+        if atom == atoms.CLIPBOARD {
+            conn.set_selection_owner(window, atoms.CLIPBOARD_MANAGER, x11rb::CURRENT_TIME)?;
+        }
+        conn.xfixes_select_selection_input(
+            window,
+            atom,
+            SelectionEventMask::SET_SELECTION_OWNER
+                | SelectionEventMask::SELECTION_WINDOW_DESTROY
+                | SelectionEventMask::SELECTION_CLIENT_CLOSE,
+        )?;
+        conn.flush()?;
+
+        debug!(
+            selection_window = ?window,
+            ?atom,
+            "Selection init",
+        );
+
+        Ok(XWmSelection {
+            atom,
+            conn: conn.clone(),
+            atoms: *atoms,
+            window: OwnedX11Window::new(window, conn),
+            owner_state: SelectionOwner::None,
+            mime_types: Vec::new(),
+            pending_transfers: Arc::new(Mutex::new(HashMap::new())),
+            incoming: HashMap::new(),
+            outgoing: HashMap::new(),
+        })
+    }
+
+    pub fn owner(&self) -> X11Window {
+        self.owner_state.raw_owner(*self.window)
+    }
+
+    pub fn timestamp(&self) -> u32 {
+        self.owner_state.timestamp()
+    }
+
+    pub fn prune_expired_pending(&self) {
+        let now = Instant::now();
+        let mut pending = self.pending_transfers.lock().unwrap();
+        pending.retain(|_, p| now.saturating_duration_since(p.created_at) < PENDING_TRANSFER_TIMEOUT);
+    }
+
+    pub fn destroy_all<D>(&mut self, loop_handle: &LoopHandle<'_, D>) {
+        for (_, transfer) in self.incoming.drain() {
+            transfer.destroy(loop_handle);
+        }
+        for (_, transfer) in self.outgoing.drain() {
+            transfer.destroy(loop_handle);
+        }
+        self.pending_transfers.lock().unwrap().clear();
+    }
+
+    pub fn window_destroyed<D>(&mut self, window: &X11Window, loop_handle: &LoopHandle<'_, D>) -> bool {
+        (if let Some(transfer) = self.incoming.remove(window) {
+            transfer.destroy(loop_handle);
+            true
+        } else {
+            false
+        }) || (if let Some(transfer) = self.outgoing.remove(window) {
+            transfer.destroy(loop_handle);
+            true
+        } else {
+            false
+        }) || self.pending_transfers.lock().unwrap().remove(window).is_some()
+    }
+
+    pub fn has_window(&self, window: &X11Window) -> bool {
+        self.window == *window
+            || self.incoming.contains_key(window)
+            || self.pending_transfers.lock().unwrap().contains_key(window)
+    }
+
+    pub fn type_(&self) -> Option<SelectionTarget> {
+        match self.atom {
+            x if x == self.atoms.CLIPBOARD => Some(SelectionTarget::Clipboard),
+            x if x == self.atoms.PRIMARY => Some(SelectionTarget::Primary),
+            _ => None,
+        }
+    }
+}
+
+pub enum OutgoingAction {
+    Done,
+    DoneReading,
+    WaitForReadable,
+}
+
+const MAX_OUTGOING_BUFFER_BYTES: usize = 64 * 1024 * 1024;
+
+pub fn read_selection_callback(
+    conn: &RustConnection,
+    atoms: &Atoms,
+    fd: BorrowedFd<'_>,
+    transfer: &mut OutgoingTransfer,
+) -> Result<OutgoingAction, ReplyOrIdError> {
+    let mut buf = [0; INCR_CHUNK_SIZE];
+    let len = match rustix::io::read(fd, &mut buf) {
+        Ok(len) => len,
+        Err(rustix::io::Errno::AGAIN | rustix::io::Errno::INTR) => {
+            return Ok(OutgoingAction::WaitForReadable);
+        }
+        Err(_) => {
+            debug!(
+                requestor = transfer.request.requestor,
+                "File descriptor error, aborting transfer."
+            );
+            if transfer.is_incr() {
+                let _ = transfer.flush_zero_terminator();
+            } else {
+                send_selection_notify_resp(conn, &transfer.request, false)?;
+            }
+            return Ok(OutgoingAction::Done);
+        }
+    };
+    trace!(
+        requestor = transfer.request.requestor,
+        "Transfer became readable, read {} bytes", len
+    );
+
+    if len > 0 {
+        if transfer.source_data.len().saturating_add(len) > MAX_OUTGOING_BUFFER_BYTES {
+            warn!(
+                requestor = transfer.request.requestor,
+                "Outgoing selection transfer exceeded 64 MiB buffer cap, aborting."
+            );
+            if transfer.is_incr() {
+                let _ = transfer.flush_zero_terminator();
+            } else {
+                send_selection_notify_resp(conn, &transfer.request, false)?;
+            }
+            return Ok(OutgoingAction::Done);
+        }
+        transfer.source_data.extend_from_slice(&buf[..len]);
+        let buffered = transfer.source_data.len();
+        let step = transfer.phase.with_typed(|st| match st {
+            OutgoingPhaseAny::ReadingDirect(s) => {
+                let (next, step) = s.on_bytes(buffered, INCR_CHUNK_SIZE);
+                (next.into(), step)
+            }
+            OutgoingPhaseAny::IncrWaitingDelete(s) => {
+                let (next, step) = s.on_bytes();
+                (next.into(), step)
+            }
+            OutgoingPhaseAny::IncrReadyToWrite(s) => {
+                let (next, step) = s.on_bytes(buffered);
+                (next.into(), step)
+            }
+            OutgoingPhaseAny::IncrFinalZeroSent(s) => (s.into(), OutgoingStep::Close),
+            OutgoingPhaseAny::Closed(s) => (s.into(), OutgoingStep::Close),
+        });
+        match step {
+            OutgoingStep::StartIncr => {
+                trace!(
+                    requestor = transfer.request.requestor,
+                    "Transfer became incremental"
+                );
+                transfer.subscribe_requestor_property_change()?;
+                conn.change_property32(
+                    PropMode::REPLACE,
+                    transfer.request.requestor,
+                    transfer.property,
+                    atoms.INCR,
+                    &[INCR_CHUNK_SIZE as u32],
+                )?;
+                conn.flush()?;
+                send_selection_notify_resp(conn, &transfer.request, true)?;
+                return Ok(OutgoingAction::WaitForReadable);
+            }
+            OutgoingStep::FlushChunk => {
+                let remaining = transfer.flush_data()?;
+                trace!(
+                    requestor = transfer.request.requestor,
+                    remaining,
+                    "Send data chunk"
+                );
+                return Ok(OutgoingAction::WaitForReadable);
+            }
+            OutgoingStep::ContinueReading => return Ok(OutgoingAction::WaitForReadable),
+            OutgoingStep::FlushFinalZero
+            | OutgoingStep::FinishDirect
+            | OutgoingStep::Close
+            | OutgoingStep::WaitForDelete { .. } => return Ok(OutgoingAction::DoneReading),
+        }
+    } else {
+        let buffered = transfer.source_data.len();
+        let step = transfer.phase.with_typed(|st| match st {
+            OutgoingPhaseAny::ReadingDirect(s) => {
+                let (next, step) = s.on_read_eof();
+                (next.into(), step)
+            }
+            OutgoingPhaseAny::IncrWaitingDelete(s) => {
+                let (next, step) = s.on_read_eof();
+                (next.into(), step)
+            }
+            OutgoingPhaseAny::IncrReadyToWrite(s) => {
+                let (next, step) = s.on_read_eof(buffered);
+                (next.into(), step)
+            }
+            OutgoingPhaseAny::IncrFinalZeroSent(s) => (s.into(), OutgoingStep::WaitForDelete { stop_reading: true }),
+            OutgoingPhaseAny::Closed(s) => (s.into(), OutgoingStep::Close),
+        });
+        match step {
+            OutgoingStep::FinishDirect => {
+                let remaining = transfer.flush_data()?;
+                debug!(
+                    requestor = transfer.request.requestor,
+                    remaining,
+                    "Non-Incr transfer completed"
+                );
+                send_selection_notify_resp(conn, &transfer.request, true)?;
+                return Ok(OutgoingAction::Done);
+            }
+            OutgoingStep::FlushChunk => {
+                let remaining = transfer.flush_data()?;
+                trace!(
+                    requestor = transfer.request.requestor,
+                    remaining,
+                    "Sent trailing INCR chunk at EOF"
+                );
+                return Ok(OutgoingAction::DoneReading);
+            }
+            OutgoingStep::FlushFinalZero => {
+                transfer.flush_zero_terminator()?;
+                trace!(
+                    requestor = transfer.request.requestor,
+                    "Sent final 0-byte INCR terminator at EOF"
+                );
+                return Ok(OutgoingAction::DoneReading);
+            }
+            OutgoingStep::WaitForDelete { .. } => return Ok(OutgoingAction::DoneReading),
+            OutgoingStep::Close => return Ok(OutgoingAction::Done),
+            OutgoingStep::ContinueReading | OutgoingStep::StartIncr => {
+                return Ok(OutgoingAction::WaitForReadable);
+            }
+        }
+    }
+}
+
+pub enum IncomingAction {
+    Done,
+    WaitForProperty,
+    WaitForWritable,
+}
+
+pub fn write_selection_callback(
+    fd: BorrowedFd<'_>,
+    conn: &RustConnection,
+    atoms: &Atoms,
+    transfer: &mut IncomingTransfer,
+) -> Result<IncomingAction, ReplyOrIdError> {
+    match transfer.write_selection(fd) {
+        Ok(true) => {
+            if transfer.incr {
+                conn.delete_property(*transfer.window, atoms._WL_SELECTION)?;
+                Ok(IncomingAction::WaitForProperty)
+            } else {
+                debug!(?transfer, "Non-Incr Transfer complete!");
+                Ok(IncomingAction::Done)
+            }
+        }
+        Ok(false) => Ok(IncomingAction::WaitForWritable),
+        Err(err) => {
+            warn!(?err, "Transfer errored");
+            if transfer.incr {
+                // even if it failed, we still need to drain the incr transfer
+                conn.delete_property(*transfer.window, atoms._WL_SELECTION)?;
+                Ok(IncomingAction::WaitForProperty)
+            } else {
+                Ok(IncomingAction::Done)
+            }
+        }
+    }
+}
+
+pub fn send_selection_notify_resp(
+    conn: &RustConnection,
+    req: &SelectionRequestEvent,
+    success: bool,
+) -> Result<(), ReplyOrIdError> {
+    let property = if success {
+        effective_request_property(req.property, req.target)
+    } else {
+        AtomEnum::NONE.into()
+    };
+    conn.send_event(
+        false,
+        req.requestor,
+        EventMask::NO_EVENT,
+        SelectionNotifyEvent {
+            response_type: SELECTION_NOTIFY_EVENT,
+            sequence: 0,
+            time: req.time,
+            requestor: req.requestor,
+            selection: req.selection,
+            target: req.target,
+            property,
+        },
+    )?;
+    conn.flush()?;
+    Ok(())
+}
