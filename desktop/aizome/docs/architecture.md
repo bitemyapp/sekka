@@ -214,8 +214,9 @@ sunrise and sunset: the shell writes what GeoClue says).
   `aizome-session.target`, which binds `graphical-session.target`. Its
   unit unsets those variables when it stops. If the launcher dies without
   ending the session, `aizome-session-watch.service` ends it.
-- The compositor starts and keeps alive `aizome-shell` and
-  `xwayland-satellite` (X11 apps).
+- The compositor starts and keeps alive `aizome-shell`, and serves X11 apps
+  directly via in-process Smithay `XWayland` / `X11Wm` (lazy socket-activated
+  by default, `--eager-xwayland` optional).
 - Live reload (`docs/reload.md`): the compositor's logic swaps between
   frames and the shell restarts beside the old one, keeping every window,
   its notifications and the apps' menus; `aizome-dev watch` does it on

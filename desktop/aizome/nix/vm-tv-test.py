@@ -229,7 +229,8 @@ with subtest("the TV account's session is Chanoma alone"):
     # starts, before any key or movement: nothing has been pressed since.
     until("the keyboard known at once", lambda: "keyboard device=" in session_log(), timeout=20)
     assert machine.execute("pgrep -u tv -f aizome-shell")[0] != 0, "no shell"
-    assert machine.execute("pgrep -u tv -x xwayland-satellite")[0] != 0, "no X11 bridge"
+    assert machine.execute("pgrep -u tv -x Xwayland")[0] != 0, "no X11 bridge"
+    assert machine.execute("pgrep -u tv -x xwayland-satellite")[0] != 0, "no external X11 bridge"
     # Its systemd starts the bus and sound, not what every account's does.
     print(user_units("tv", "list-units --state=active --no-legend --plain"))
     assert user_units("tv", "show -p LoadState --value desktop-errand.service") == "masked"
