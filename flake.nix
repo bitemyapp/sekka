@@ -77,6 +77,7 @@
       pipewirePkgs = pkgs.extend pipewireOverlay;
       cargoGeigerOverlay = import ./nix/overlays/cargo-geiger.nix;
       cargoGeigerPkgs = pkgs.extend cargoGeigerOverlay;
+      discordOverlay = import ./nix/overlays/discord.nix;
       tools = import ./nix/tools.nix { inherit pkgs; };
       pushCache = import ./nix/push-cache.nix { inherit pkgs; };
       publishNightly = import ./nix/publish-nightly.nix { inherit pkgs; };
@@ -131,6 +132,13 @@
         inherit (applicationCatalog) specialArgs;
         modules = [ inputs.calamares.nixosModules.default ];
       };
+      # Shared unfree package set with installedDefault's overlays, so checks
+      # inspecting unfree overlaid packages avoid a second full NixOS evaluation.
+      installedUnfreePkgs = import nixpkgs {
+        inherit system;
+        config.allowUnfree = true;
+        overlays = installedDefault.config.nixpkgs.overlays;
+      };
       # Googlebook construction is temporarily disabled. Its module, builders
       # and fixture remain in source, without configuration/package/check outputs.
       etc = installer.config.environment.etc;
@@ -153,6 +161,7 @@
         avahiOverlay
         pipewireOverlay
         cargoGeigerOverlay
+        discordOverlay
       ];
       nixosModules = {
         default = inputs.calamares.nixosModules.default;
@@ -426,6 +435,20 @@
           runner = self.packages.${system}.runner;
         };
         pr-ci = import ./nix/pr-ci-test.nix { inherit pkgs; };
+        repo-guards = import ./nix/repo-guards-test.nix { inherit pkgs; };
+        overlay-contracts = import ./nix/overlay-contracts-test.nix {
+          inherit pkgs nixpkgs;
+          overlays = [
+            self.overlays.default
+          ]
+          ++ installedDefault.config.nixpkgs.overlays;
+          extraPackages = [
+            "discord"
+            "discord-ptb"
+            "discord-canary"
+            "discord-development"
+          ];
+        };
         ci-cache = import ./nix/ci-cache-test.nix {
           inherit pkgs;
           nixPackage = runnerNix;
@@ -494,6 +517,14 @@
         encrypted-storage = import ./installer/genkan/nix/encryption-test.nix { inherit pkgs; };
         encrypted-boot-splash = import ./installer/genkan/nix/encrypted-splash-test.nix { inherit pkgs; };
         applications = applicationCatalog.check;
+        discord-startup = import ./nix/discord-startup-test.nix {
+          inherit
+            pkgs
+            inputs
+            applicationCatalog
+            installedUnfreePkgs
+            ;
+        };
         uta-installation = import ./nix/uta-installation-test.nix {
           inherit pkgs applicationCatalog installer;
           uta = self.packages.${system}.uta;

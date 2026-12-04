@@ -560,7 +560,7 @@ Hardening verification on 2026-11-05:
 
 ## Build and check
 
-Sekka's PipeWire service uses `sekka-pipewire-daemon`, with the X11 bell
+Sekka's PipeWire service uses `sekka-pipewire-daemon` (`nix/overlays/pipewire.nix`, wired by `modules/pipewire-fixes.nix`), with the X11 bell
 disconnect fix in `nix/patches/pipewire-x11-bell-disconnect.patch`. Xlib can
 report a lost display more than once during logout. The fix makes removal of
 the bell module's event source idempotent, including display teardown, so
@@ -1166,8 +1166,8 @@ package; review any patch failure rather than skipping it.
 Hyprtoolkit 0.6.0 assumes its first advertised DMA-BUF format can be allocated
 and dereferences a null buffer when it cannot. This crashes Hyprlauncher on
 software graphics; 0.7.0 skips a buffer it can't allocate instead, and then
-has nothing to draw into. `nix/patches/hyprtoolkit-buffer-allocation.patch` (and its `-0.6` copy
-for a Nixpkgs still on 0.6) preserves
+has nothing to draw into. `nix/overlays/hyprtoolkit.nix` applies `nix/patches/hyprtoolkit-buffer-allocation.patch` (and its `-0.6` copy
+for a Nixpkgs still on 0.6), which preserves
 successful allocations, retries with advertised ARGB8888, and can use the same
 device's primary DRM node when its render node cannot allocate software GBM
 buffers. The renderer keeps its original device. Failed allocation never becomes
@@ -1773,7 +1773,7 @@ Standalone users can import `sekka.nixosModules.tatami` with `programs.tatami.en
 
 ## Binary cache
 
-Sekka overrides `cargo-geiger` 0.13 because its locked `libgit2-sys` needs
+Sekka overrides `cargo-geiger` 0.13 (`nix/overlays/cargo-geiger.nix`, wired by `modules/cargo-geiger-fix.nix`) because its locked `libgit2-sys` needs
 libgit2 1.8, while Nixpkgs supplies 1.9 and its Cargo setup hook disables
 vendoring. The override permits the bundled libgit2 after that hook and
 supplies system zlib, libssh2 and SQLite alongside OpenSSL. It applies to
@@ -1783,6 +1783,27 @@ publisher includes it so an installed copy cannot force users to compile it
 during an update. Both cache workflows explicitly verify its downloadable
 closure too; it is outside the installer catalog covered by `installed-systems`.
 Remove the override when the pinned upstream package builds without it.
+
+Sekka also carries a self-retiring backport of `NixOS/nixpkgs#596428` for
+Discord 1.0.171+ (and PTB/Canary/Development) in `nix/discord-fix.nix`, applied
+to the installer/Yukimi application catalog (`installer/genkan/rust/src/catalog-package.nix`)
+and to system `pkgs` (`nix/overlays/discord.nix`, wired by `modules/discord-fix.nix`
+and `overlays.default`). Discord 1.0.171 removed its legacy module updater, so
+Nixpkgs' staged `~/.config/discord/<version>/modules` link is ignored unless
+`resources/build_info.json` sets `disableUpdater` and `localModulesRoot`. The
+fix wraps `callPackage` inside `.override` so sibling channels and downstream
+`.override` flags (`withVencord`, `useFHSEnv = false`, `disableUpdates = false`,
+etc.) remain intact, and steps aside once Nixpkgs supplies `localModulesRoot`
+or adds `jq` to `unwrappedDiscord.nativeBuildInputs`. Discord is unfree and not
+published to `cache.sekka.computer`. `checks.x86_64-linux.discord-startup`
+launches both catalog and standalone Discord in a VM with Sekka's patched GNOME
+Keyring (`nix/vm-keyring.nix`, `tests/vm_helpers.py`), while
+`checks.x86_64-linux.overlay-contracts` and `checks.x86_64-linux.repo-guards`
+guard carried overlays and VM checks structurally. Remove `nix/discord-fix.nix`,
+`nix/overlays/discord.nix`, `modules/discord-fix.nix` and their imports once
+both pinned Nixpkgs inputs carry `NixOS/nixpkgs#596428`, while keeping
+`checks.x86_64-linux.discord-startup` so a future Discord or Nixpkgs update
+cannot break startup again.
 
 `https://cache.sekka.computer` serves Sekka's own packages and its patched
 Hyprland stack, so installations and updates download them instead of
