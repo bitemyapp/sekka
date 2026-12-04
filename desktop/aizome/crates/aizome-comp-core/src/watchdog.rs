@@ -35,12 +35,16 @@ pub const STALL_LOG: Duration = Duration::from_secs(2);
 const CAPTURE_WITHOUT_SYSTEMD: Duration = Duration::from_secs(6);
 /// A marker older than this is from another session, not a restart.
 const NOTICE_WITHIN: Duration = Duration::from_secs(600);
-/// How often the stall watcher wakes to measure awake time since the last beat.
+/// How often the stall watcher checks while the main loop is healthy: half of
+/// [`STALL_LOG`] so a single kernel cgroup freeze stays below the stall
+/// threshold while cutting healthy wakeups 4× vs [`WATCH_TICK`].
+const HEALTHY_TICK: Duration = Duration::from_secs(1);
+/// How often the stall watcher checks once a stall is in progress.
 const WATCH_TICK: Duration = Duration::from_millis(250);
-/// Cap each watcher tick's elapsed step so a kernel cgroup freeze across
-/// suspend/hibernate contributes at most half a second instead of wall-clock
-/// sleep time, while a real main-loop wedge still advances toward capture.
-const MAX_WATCH_STEP: Duration = Duration::from_millis(500);
+/// Cap each tick's elapsed step at `slept + MAX_WATCH_OVERRUN` so a kernel
+/// cgroup freeze across suspend/hibernate cannot jump straight to a false
+/// stall or capture, while a real main-loop wedge still advances normally.
+const MAX_WATCH_OVERRUN: Duration = Duration::from_millis(250);
 /// Watchdog deadline while the machine prepares for and resumes from sleep.
 /// `systemd-sleep` freezes `user.slice` while allocating and writing a
 /// hibernation image (`hybrid-sleep` / `hibernate`), during which
@@ -193,6 +197,7 @@ impl WatchState {
         &mut self,
         beat: u64,
         elapsed: Duration,
+        slept: Duration,
         sleeping: bool,
         capture_at: Duration,
         deadline: Option<Duration>,
@@ -206,7 +211,8 @@ impl WatchState {
             self.triggered = false;
             return WatchActions { recovered, ..Default::default() };
         }
-        self.quiet = self.quiet.saturating_add(elapsed.min(MAX_WATCH_STEP));
+        let max_step = slept.saturating_add(MAX_WATCH_OVERRUN);
+        self.quiet = self.quiet.saturating_add(elapsed.min(max_step));
         let mut actions = WatchActions::default();
         if !self.stalled && self.quiet >= STALL_LOG {
             self.stalled = true;
@@ -222,6 +228,25 @@ impl WatchState {
         actions
     }
 
+    /// How long to wait before checking the beat again: while healthy, sleep
+    /// up to [`HEALTHY_TICK`] until the earliest moment `quiet` could reach
+    /// [`STALL_LOG`]; once stalled, check every [`WATCH_TICK`] to notice
+    /// recovery and hit `capture_at` / `deadline`.
+    fn next_wait(&self, capture_at: Duration, extended: bool, deadline: Option<Duration>) -> Duration {
+        if !self.stalled {
+            STALL_LOG.saturating_sub(self.quiet).clamp(Duration::from_millis(50), HEALTHY_TICK)
+        } else if !self.captured {
+            capture_at.saturating_sub(self.quiet).clamp(Duration::from_millis(50), WATCH_TICK)
+        } else if extended
+            && !self.triggered
+            && let Some(deadline) = deadline
+        {
+            deadline.saturating_sub(self.quiet).clamp(Duration::from_millis(50), WATCH_TICK)
+        } else {
+            WATCH_TICK
+        }
+    }
+
     fn mark_triggered(&mut self) {
         self.triggered = true;
     }
@@ -230,15 +255,16 @@ impl WatchState {
 fn watch(capture_at: Duration, deadline: Option<Duration>) {
     let mut state = WatchState::new(BEAT.load(Ordering::Acquire));
     let mut last_tick = Instant::now();
+    let mut sleep_for = HEALTHY_TICK;
     loop {
-        std::thread::sleep(WATCH_TICK);
+        std::thread::sleep(sleep_for);
         let elapsed = last_tick.elapsed();
         last_tick = Instant::now();
         let beat = BEAT.load(Ordering::Acquire);
         // Keep the 30 s recovery trigger armed whenever systemd still has the
         // extended sleep deadline (including while a failed restore waits to retry).
         let extended = SLEEPING.load(Ordering::Acquire) || RESTORE_PENDING.load(Ordering::Acquire);
-        let actions = state.step(beat, elapsed, extended, capture_at, deadline);
+        let actions = state.step(beat, elapsed, sleep_for, extended, capture_at, deadline);
         if let Some((lasted, was_captured)) = actions.recovered {
             warn!(?lasted, "the main loop is running again");
             if was_captured {
@@ -262,6 +288,7 @@ fn watch(capture_at: Duration, deadline: Option<Duration>) {
                 Err(e) => warn!("WATCHDOG=trigger failed; will retry on next tick: {e}"),
             }
         }
+        sleep_for = state.next_wait(capture_at, extended, deadline);
     }
 }
 
@@ -438,6 +465,26 @@ mod tests {
     }
 
     #[test]
+    fn next_wait_sleeps_until_stall_threshold_when_healthy() {
+        let capture = Duration::from_secs(6);
+        let mut w = super::WatchState::new(0);
+        assert_eq!(w.next_wait(capture, false, None), super::HEALTHY_TICK);
+        w.quiet = Duration::from_millis(1000);
+        assert_eq!(w.next_wait(capture, false, None), Duration::from_millis(1000));
+        w.quiet = Duration::from_millis(1990);
+        assert_eq!(w.next_wait(capture, false, None), Duration::from_millis(50));
+        // Once stalled, check every 250 ms until capture_at, then 250 ms for recovery.
+        w.stalled = true;
+        w.quiet = Duration::from_secs(2);
+        assert_eq!(w.next_wait(capture, false, None), Duration::from_millis(250));
+        w.quiet = Duration::from_millis(5900);
+        assert_eq!(w.next_wait(capture, false, None), Duration::from_millis(100));
+        w.captured = true;
+        w.quiet = Duration::from_secs(7);
+        assert_eq!(w.next_wait(capture, false, None), Duration::from_millis(250));
+    }
+
+    #[test]
     fn sleep_extends_restores_and_retries_failed_notify() {
         let _guard = STATE_LOCK.lock().unwrap();
         reset_sleep_state(30_000_000);
@@ -493,13 +540,14 @@ mod tests {
         let capture_at = Duration::from_secs(18);
         let deadline = Some(Duration::from_secs(30));
 
-        // A 10-minute kernel freeze contributes only MAX_WATCH_STEP (500 ms),
-        // so thaw followed by a normal beat produces zero false stalls.
+        // A 10-minute kernel freeze during a healthy sleep contributes only
+        // HEALTHY_TICK + MAX_WATCH_OVERRUN (1.25 s < STALL_LOG), so thaw
+        // followed by a normal beat produces zero false stalls.
         let mut w = super::WatchState::new(10);
-        let after_freeze = w.step(10, Duration::from_secs(600), true, capture_at, deadline);
+        let after_freeze = w.step(10, Duration::from_secs(600), super::HEALTHY_TICK, true, capture_at, deadline);
         assert_eq!(after_freeze, super::WatchActions::default());
-        assert_eq!(w.quiet, super::MAX_WATCH_STEP);
-        let thawed = w.step(11, Duration::from_millis(250), true, capture_at, deadline);
+        assert_eq!(w.quiet, super::HEALTHY_TICK + super::MAX_WATCH_OVERRUN);
+        let thawed = w.step(11, Duration::from_millis(250), super::HEALTHY_TICK, true, capture_at, deadline);
         assert_eq!(thawed, super::WatchActions::default());
         assert_eq!(w.quiet, Duration::ZERO);
 
@@ -510,7 +558,8 @@ mod tests {
         let mut captured = false;
         let mut triggered = false;
         for _ in 0..120 {
-            let a = w.step(11, super::WATCH_TICK, true, capture_at, deadline);
+            let slept = w.next_wait(capture_at, true, deadline);
+            let a = w.step(11, slept, slept, true, capture_at, deadline);
             stalled |= a.stalled.is_some();
             captured |= a.capture.is_some();
             triggered |= a.trigger;

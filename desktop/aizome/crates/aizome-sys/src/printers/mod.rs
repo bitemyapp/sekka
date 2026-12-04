@@ -62,8 +62,6 @@ use std::time::{Duration, SystemTime};
 
 /// How often CUPS is asked what changed.
 const POLL_INTERVAL: Duration = Duration::from_secs(5);
-/// How often the poller checks whether its handle was dropped.
-const STOP_CHECK: Duration = Duration::from_millis(250);
 /// The longest printer name CUPS takes, in bytes.
 const MAX_NAME: usize = 127;
 /// The longest description or location CUPS keeps (IPP's `text(127)`).
@@ -597,14 +595,8 @@ impl Printers {
         let spawned = std::thread::Builder::new().name("aizome-sys printers".into()).spawn(move || {
             while !stop.stopped() {
                 let _ = refresh(&shared, &model, Some(&stop));
-                let mut waited = Duration::ZERO;
-                while waited < interval {
-                    if stop.stopped() {
-                        return;
-                    }
-                    let step = STOP_CHECK.min(interval.saturating_sub(waited));
-                    std::thread::sleep(step);
-                    waited += step;
+                if stop.wait_timeout(interval) {
+                    return;
                 }
             }
         });

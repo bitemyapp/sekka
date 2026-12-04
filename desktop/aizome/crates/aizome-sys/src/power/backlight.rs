@@ -3,8 +3,8 @@
 //! root and no polkit prompt for the active session's user.
 //!
 //! A thread re-reads the levels when the kernel flags a change (sysfs
-//! notifies `actual_brightness` when a hotkey changes it) and at least once
-//! a second, so changes made elsewhere show too.
+//! notifies `actual_brightness` and `brightness` on changes) and blocks
+//! until then or shutdown.
 
 use super::logind::{IFACE_SESSION, LOGIN1, session_path};
 use crate::bus::{Bus, Opts};
@@ -135,10 +135,12 @@ impl Backlight {
     /// Backlights under `root` (a `/sys/class/backlight`), set through the
     /// logind session at `session` (an object path; found when `None`).
     pub fn with(bus: Option<Bus>, root: PathBuf, session: Option<String>, wake: Wake) -> Backlight {
-        let model = Arc::new(Model::new(BacklightState { devices: read(&root) }, wake));
+        let devices = read(&root);
+        let has_devices = !devices.is_empty();
+        let model = Arc::new(Model::new(BacklightState { devices }, wake));
         let stop = Stop::default();
         let session = Arc::new(Mutex::new(session));
-        {
+        if has_devices {
             let model = model.clone();
             let root = root.clone();
             let stop = stop.clone();
@@ -234,16 +236,25 @@ impl Drop for Backlight {
     }
 }
 
-/// Re-read on each kernel notification, and once a second.
+/// Re-read on each kernel notification; block until then or `stop`.
 fn watch(root: &Path, model: &Model<BacklightState>, stop: &Stop) {
     use std::io::{Read, Seek};
+    let stop_fd = stop.fd();
     while !stop.stopped() {
         let mut files: Vec<std::fs::File> = std::fs::read_dir(root)
             .into_iter()
             .flatten()
             .flatten()
-            .filter_map(|entry| std::fs::File::open(entry.path().join("actual_brightness")).ok())
+            .flat_map(|entry| {
+                let dir = entry.path();
+                ["actual_brightness", "brightness"]
+                    .into_iter()
+                    .filter_map(move |name| std::fs::File::open(dir.join(name)).ok())
+            })
             .collect();
+        if files.is_empty() {
+            return;
+        }
         // Reading arms sysfs's notification.
         let mut buf = String::new();
         for file in &mut files {
@@ -251,15 +262,24 @@ fn watch(root: &Path, model: &Model<BacklightState>, stop: &Stop) {
             let _ = file.rewind();
             let _ = file.read_to_string(&mut buf);
         }
-        let mut fds: Vec<libc::pollfd> = files
-            .iter()
-            .map(|f| libc::pollfd { fd: f.as_raw_fd(), events: libc::POLLPRI | libc::POLLERR, revents: 0 })
-            .collect();
-        if fds.is_empty() {
-            std::thread::sleep(std::time::Duration::from_secs(1));
-        } else {
-            // SAFETY: valid pollfds for the duration of the call.
-            unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, 1000) };
+        let mut fds = Vec::with_capacity(files.len() + 1);
+        fds.push(libc::pollfd { fd: stop_fd.as_ref().map_or(-1, |f| f.as_raw_fd()), events: libc::POLLIN, revents: 0 });
+        fds.extend(files.iter().map(|f| libc::pollfd {
+            fd: f.as_raw_fd(),
+            events: libc::POLLPRI | libc::POLLERR,
+            revents: 0,
+        }));
+        let timeout = if stop_fd.is_some() { -1 } else { 1000 };
+        // SAFETY: valid pollfds for the duration of the call.
+        let ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout) };
+        if ready < 0 {
+            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return;
+        }
+        if fds[0].revents != 0 || stop.stopped() {
+            return;
         }
         model.set_if_changed(BacklightState { devices: read(root) });
     }
