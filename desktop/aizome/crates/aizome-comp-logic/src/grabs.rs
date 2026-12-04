@@ -377,7 +377,7 @@ pub fn start_resize(
     let mut participants = Vec::new();
     for m in state.lg.m().wm.group_members(win) {
         if let Some(mm) = state.az.windows.get(&m) {
-            mm.toplevel().with_pending_state(|s| s.states.set(xdg_toplevel::State::Resizing));
+            mm.set_resizing(true);
             participants.push((m, state.lg.m().data(m).geom_rev));
         }
         if let Some(w) = state.lg.m().wm.get_mut(m) {
@@ -400,13 +400,7 @@ pub fn size_limits(state: &State, win: WinId) -> ResizeLimits {
     let Some(m) = state.az.windows.get(&win) else {
         return ResizeLimits { min: (64, 32), max: (i32::MAX, i32::MAX) };
     };
-    let (min, max) = smithay::wayland::compositor::with_states(m.surface(), |s| {
-        let c = *s.cached_state.get::<smithay::wayland::shell::xdg::SurfaceCachedState>().current();
-        (c.min_size, c.max_size)
-    });
-    let max = (if max.w > 0 { max.w } else { i32::MAX }, if max.h > 0 { max.h } else { i32::MAX });
-    // Keep a client's legal max_size below the compositor's 64×32 floor intact.
-    let min = (min.w.max(64).min(max.0).max(1), min.h.max(32).min(max.1).max(1));
+    let (min, max) = m.size_limits();
     ResizeLimits { min, max }
 }
 
@@ -496,14 +490,14 @@ impl PointerGrab<State> for ResizeGrab {
             match self.participants.iter_mut().find(|(p, _)| *p == m) {
                 Some((_, rev)) if *rev != current_rev => {
                     if let Some(mm) = data.az.windows.get(&m) {
-                        mm.toplevel().with_pending_state(|s| s.states.set(xdg_toplevel::State::Resizing));
+                        mm.set_resizing(true);
                     }
                     *rev = current_rev;
                 }
                 Some(_) => {}
                 None => {
                     if let Some(mm) = data.az.windows.get(&m) {
-                        mm.toplevel().with_pending_state(|s| s.states.set(xdg_toplevel::State::Resizing));
+                        mm.set_resizing(true);
                         self.participants.push((m, current_rev));
                     }
                     if let Some(w) = data.lg.m().wm.get_mut(m) {
@@ -518,6 +512,8 @@ impl PointerGrab<State> for ResizeGrab {
             data.request_size(m, w, h);
             if let Some(serial) = crate::actions::configure_serial(data, m) {
                 data.lg.m().push_resize_anchor(m, u32::from(serial), anchor);
+            } else if data.az.windows.get(&m).is_some_and(|mm| mm.x11().is_some()) {
+                data.lg.m().push_resize_anchor(m, 0, anchor);
             }
         }
     }
@@ -545,7 +541,7 @@ impl PointerGrab<State> for ResizeGrab {
         let limits = bounds_changed.then(|| size_limits(data, self.win));
         for &(m, start_rev) in &self.participants {
             if let Some(mm) = data.az.windows.get(&m) {
-                mm.toplevel().with_pending_state(|s| s.states.unset(xdg_toplevel::State::Resizing));
+                mm.set_resizing(false);
             }
             let same_rev = data.lg.r().wins.get(&m).map_or(0, |d| d.geom_rev) == start_rev;
             if same_rev

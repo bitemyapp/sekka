@@ -74,12 +74,18 @@ fn plan(st: &State) -> (u64, Vec<(WlSurface, Look)>) {
     ids.sort();
     for id in ids {
         let Some(m) = az.windows.get(&id) else { continue };
+        // X11 windows are scaled globally via XWayland's `client_scale` + XSETTINGS;
+        // sending fractional/buffer scales directly would conflict with client_scale.
+        if m.x11().is_some() {
+            continue;
+        }
+        let Some(surface) = m.surface() else { continue };
         let output = az.window_rect(id).and_then(|r| az.output_for_rect(r)).or_else(|| fallback.clone());
         let Some(output) = output else { continue };
         id.hash(&mut h);
         output.name().hash(&mut h);
-        popup_count(m.surface()).hash(&mut h);
-        plan.push((m.surface().clone(), Look::of(&output)));
+        popup_count(&surface).hash(&mut h);
+        plan.push((surface, Look::of(&output)));
     }
     // Toplevels still to draw for the first time go where new windows go.
     if let Some(o) = &fallback {

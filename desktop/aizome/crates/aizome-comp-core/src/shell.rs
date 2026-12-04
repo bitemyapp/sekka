@@ -42,9 +42,6 @@ use smithay::wayland::shell::xdg::decoration::XdgDecorationHandler;
 use smithay::wayland::shell::xdg::{
     PopupSurface, PositionerState, ToplevelSurface, XdgShellHandler, XdgShellState, XdgToplevelSurfaceData,
 };
-use smithay::{
-    delegate_compositor, delegate_layer_shell, delegate_session_lock, delegate_xdg_decoration, delegate_xdg_shell,
-};
 use tracing::{debug, info, warn};
 
 use crate::WinId;
@@ -63,7 +60,13 @@ impl CompositorHandler for State {
     }
 
     fn client_compositor_state<'a>(&self, client: &'a Client) -> &'a CompositorClientState {
-        &client.get_data::<ClientState>().expect("client data").compositor_state
+        if let Some(data) = client.get_data::<ClientState>() {
+            &data.compositor_state
+        } else if let Some(data) = client.get_data::<smithay::xwayland::XWaylandClientData>() {
+            &data.compositor_state
+        } else {
+            panic!("client missing compositor state")
+        }
     }
 
     fn new_surface(&mut self, surface: &WlSurface) {
@@ -212,8 +215,16 @@ impl State {
 
     fn commit_unmapped(&mut self, i: usize) {
         let window = self.az.unmapped[i].window.clone();
+        let wants_csd = self.az.unmapped[i].wants_csd;
         let toplevel = window.toplevel().expect("toplevel").clone();
         if !toplevel.is_initial_configure_sent() {
+            if !wants_csd {
+                toplevel.with_pending_state(|s| {
+                    if s.decoration_mode.is_none() {
+                        s.decoration_mode = Some(DecorationMode::ServerSide);
+                    }
+                });
+            }
             // The first configure: the logic gives the bounds and the size
             // the app last had (server-side decorations are the default).
             self.lg_call((), |vt, st| (vt.first_configure)(st, &toplevel));
@@ -238,7 +249,7 @@ impl State {
         let tag = crate::protocols::toplevel_tag::tag(&toplevel);
         let pid =
             self.az.dh.get_client(surface.id()).ok().and_then(|c| c.get_credentials(&self.az.dh).ok()).map(|c| c.pid);
-        let ssd = toplevel.current_state().decoration_mode == Some(DecorationMode::ServerSide);
+        let ssd = toplevel.with_committed_state(|s| s.and_then(|s| s.decoration_mode) == Some(DecorationMode::ServerSide));
         let geo = window.geometry();
         let size = (geo.size.w.max(1), geo.size.h.max(1));
         let id = self.az.next_window_id();
@@ -277,15 +288,17 @@ impl State {
             return;
         }
         let window = m.window.clone();
-        let toplevel = m.toplevel().clone();
-        let has_buffer = with_renderer_surface_state(toplevel.wl_surface(), |s| s.buffer().is_some()).unwrap_or(false);
-        if !has_buffer {
-            // Unmapped: back to waiting for a first frame, and without the
-            // tag it had, which was that mapping's.
-            self.unmap_window(id);
-            crate::protocols::toplevel_tag::clear(&toplevel);
-            self.az.unmapped.push(Unmapped { window, wants_csd: false });
-            return;
+        if let Some(toplevel) = m.toplevel().cloned() {
+            let has_buffer =
+                with_renderer_surface_state(toplevel.wl_surface(), |s| s.buffer().is_some()).unwrap_or(false);
+            if !has_buffer {
+                // Unmapped: back to waiting for a first frame, and without the
+                // tag it had, which was that mapping's.
+                self.unmap_window(id);
+                crate::protocols::toplevel_tag::clear(&toplevel);
+                self.az.unmapped.push(Unmapped { window, wants_csd: false });
+                return;
+            }
         }
         if self.lg.healthy() {
             self.lg_call((), |vt, st| (vt.window_committed)(st, id, true));
@@ -305,6 +318,7 @@ impl State {
     pub fn unmap_window(&mut self, id: WinId) {
         let Some(m) = self.az.windows.remove(&id) else { return };
         self.az.by_surface.retain(|_, w| *w != id);
+        self.az.xwayland.forget_window(id);
         self.az.queue_redraw_rect(m.view.rect);
         if let Some(wl) = m.window.wl_surface() {
             self.az.leave_surface_tree(&wl);
@@ -475,6 +489,15 @@ impl State {
         if let Some(o) = lock_out {
             self.az.queue_redraw(&o);
         }
+        if let Some(rect) = self
+            .az
+            .x11_override_redirect
+            .iter()
+            .find(|w| w.wl_surface().as_ref() == Some(surface))
+            .map(|w| crate::state::to_rect(w.last_configure()))
+        {
+            self.az.queue_redraw_rect(rect);
+        }
     }
 
     /// Fits a popup on its root's output, by its positioner's constraint
@@ -586,7 +609,7 @@ impl XdgShellHandler for State {
         if surface.get_parent_surface().as_ref() == Some(&root) {
             self.dismiss_popup_grab();
         }
-        let mut grab = match self.az.popups.grab_popup(Focus(root.clone()), kind, &seat, serial) {
+        let mut grab = match self.az.popups.grab_popup(Focus::Wayland(root.clone()), kind, &seat, serial) {
             Ok(g) => g,
             Err(e) => {
                 debug!(target: "aizome::focus", "popup grab refused: {e:?}");
@@ -607,7 +630,9 @@ impl XdgShellHandler for State {
         // grab and leaves it be; the menu takes the keyboard once the input
         // method lets go (`check_popup_grab`).
         let over_input_method = keyboard_taken && seat.input_method().keyboard_grabbed() && {
-            let same_client = |f: Option<Focus>| f.is_some_and(|f| f.0.id().same_client_as(&root.id()));
+            let same_client = |f: Option<Focus>| {
+                f.and_then(|f| f.wl_surface_owned()).is_some_and(|s| s.id().same_client_as(&root.id()))
+            };
             get_role(&root) == Some(LAYER_SURFACE_ROLE)
                 || same_client(keyboard.as_ref().and_then(|k| k.current_focus()))
                 || same_client(pointer.as_ref().and_then(|p| p.current_focus()))
@@ -780,6 +805,8 @@ impl XdgDecorationHandler for State {
             toplevel.send_pending_configure();
         }
     }
+
+    fn decoration_destroyed(&mut self, _toplevel: ToplevelSurface) {}
 }
 
 impl WlrLayerShellHandler for State {
@@ -870,6 +897,11 @@ impl SessionLockHandler for State {
     fn lock(&mut self, confirmation: SessionLocker) {
         info!("locking the session");
         self.az.lock = LockState::Locking(confirmation, Instant::now());
+        if self.az.xwayland.kb_grab_surface.take().is_some()
+            && let Some(keyboard) = self.az.seat.get_keyboard()
+        {
+            keyboard.unset_grab(self);
+        }
         self.az.queue_redraw_all();
         self.update_keyboard_focus();
         self.az.ipc.emit(&Event::LockStateChanged { locked: true });
@@ -915,9 +947,3 @@ impl State {
         }
     }
 }
-
-delegate_compositor!(State);
-delegate_xdg_shell!(State);
-delegate_xdg_decoration!(State);
-delegate_layer_shell!(State);
-delegate_session_lock!(State);

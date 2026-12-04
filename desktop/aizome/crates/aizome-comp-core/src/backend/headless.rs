@@ -114,6 +114,7 @@ impl Headless {
                     subpixel: Subpixel::Unknown,
                     make: "Aizome".into(),
                     model: "Headless".into(),
+                    serial_number: "Unknown".into(),
                 },
             );
             let mode = Mode { size: (c.width, c.height).into(), refresh: 60_000 };

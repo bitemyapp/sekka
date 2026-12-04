@@ -86,7 +86,7 @@ fn snapshot(state: &State, id: WinId) -> Option<Snapshot> {
     } else {
         Vec::new()
     };
-    let (app_id, title) = crate::shell::toplevel_ids(m.toplevel());
+    let (app_id, title) = m.app_id_and_title();
     Some(Snapshot { title, app_id, states, outputs, parent: w.parent })
 }
 
