@@ -1,0 +1,2087 @@
+use std::{
+    any::Any,
+    cmp,
+    collections::HashMap,
+    fmt,
+    os::fd::OwnedFd,
+    sync::{
+        Arc, Mutex, Weak,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+use calloop::LoopHandle;
+use portable_atomic::AtomicF64;
+use rustix::fs::OFlags;
+use smallvec::SmallVec;
+use tracing::{debug, trace, warn};
+#[cfg(feature = "wayland_frontend")]
+use wayland_server::DisplayHandle;
+use x11rb::{
+    CURRENT_TIME,
+    connection::Connection as _,
+    errors::{ConnectionError, ReplyOrIdError},
+    protocol::{
+        xfixes::SelectionNotifyEvent,
+        xproto::{
+            Atom, AtomEnum, ClientMessageData, ClientMessageEvent, ConfigureWindowAux, ConnectionExt,
+            CreateWindowAux, EventMask, PropMode, Screen, StackMode, Window as X11Window, WindowClass,
+        },
+    },
+    rust_connection::RustConnection,
+    wrapper::ConnectionExt as _,
+};
+
+use crate::{
+    backend::input::InputTime,
+    input::{
+        Seat, SeatHandler,
+        dnd::{DnDGrab, DndAction, DndFocus, DndGrabHandler, OfferData, Source, SourceMetadata},
+        pointer::Focus,
+    },
+    utils::{IsAlive, Logical, Point, Serial},
+    xwayland::{
+        X11Surface, XwmHandler,
+        xwm::{
+            Atoms, OwnedX11Window, XwmId, atom_from_mime, mime_from_atom,
+            selection::{PendingTransfer, XWmSelection},
+        },
+    },
+};
+
+// TODO: We should have a central source for this
+const BTN_LEFT: u32 = 0x110;
+const DND_VERSION: u32 = 5;
+const MIN_DND_VERSION: u32 = 2;
+const MAX_CHILD_TRAVERSAL_DEPTH: usize = 32;
+/// Maximum time to wait for `XdndFinished` from an X11 drop target before
+/// expiring a stale `WaylandOffer` so it cannot permanently lock out X11 drags.
+const OFFER_FINISH_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Typestate machines and branded XDND protocol primitives.
+///
+/// Attempting to send an XDND message to a raw `X11Window` without going through
+/// a validated [`TargetEndpoint`] (carrying `XdndProxy` resolution), or attempting
+/// to transition a closed offer, does not compile:
+///
+/// ```compile_fail,E0599
+/// use smithay::xwayland::xwm::dnd_machine::offer::Closed;
+/// fn illegal(c: Closed<'_>) {
+///     let _ = c.on_drop();
+/// }
+/// ```
+#[allow(missing_docs)]
+pub mod dnd_machine {
+    #![deny(clippy::wildcard_enum_match_arm)]
+
+    use x11rb::protocol::xproto::Window as X11Window;
+
+    /// Branded XDND target: bundles the `XdndAware` target window (which may be a
+    /// nested child window such as a VST3 plugin editor) with the verified
+    /// destination window (`proxy.unwrap_or(target)`) and negotiated protocol version.
+    ///
+    /// Keeping fields private forces all XDND wire senders to route through
+    /// `destination()` (honoring `XdndProxy`) while placing `target()` in the
+    /// `ClientMessageEvent.window` field.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct TargetEndpoint {
+        target: X11Window,
+        destination: X11Window,
+        version: u32,
+    }
+
+    impl TargetEndpoint {
+        pub(super) fn new(target: X11Window, proxy: Option<X11Window>, version: u32) -> Self {
+            Self {
+                target,
+                destination: proxy.unwrap_or(target),
+                version,
+            }
+        }
+
+        #[inline]
+        pub fn target(&self) -> X11Window {
+            self.target
+        }
+
+        #[inline]
+        pub fn destination(&self) -> X11Window {
+            self.destination
+        }
+
+        #[inline]
+        pub fn version(&self) -> u32 {
+            self.version
+        }
+
+        #[inline]
+        pub fn matches_window(&self, window: X11Window) -> bool {
+            self.target == window || self.destination == window
+        }
+    }
+
+    /// Pack signed 16-bit X11 root `(x, y)` coordinates into `XdndPosition` `data[2]`
+    /// without negative `y` sign-extending into the upper 16 bits (`x`).
+    #[inline]
+    pub fn pack_xdnd_xy(x: i32, y: i32) -> u32 {
+        let x16 = x.clamp(i16::MIN as i32, i16::MAX as i32) as i16 as u16 as u32;
+        let y16 = y.clamp(i16::MIN as i32, i16::MAX as i32) as i16 as u16 as u32;
+        (x16 << 16) | y16
+    }
+
+    /// Typestate for Wayland → X11 XDND offer lifecycle.
+    pub mod offer {
+        #![deny(clippy::wildcard_enum_match_arm)]
+
+        #[derive(Debug, Default)]
+        pub struct OfferCtx {
+            pub client_accepts: bool,
+        }
+
+        aizome_typestate::machine! {
+            #[derive(Debug)]
+            pub struct OfferPhase over OfferCtx {
+                #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+                stored(Copy) OfferPhaseState;
+                typed OfferPhaseAny;
+                states {
+                    /// Ready to send the next `XdndPosition` immediately.
+                    HoverIdle,
+                    /// An `XdndPosition` is in flight; further motion is cached until `XdndStatus`.
+                    HoverAwaitingStatus,
+                    /// User released mouse while `XdndPosition` was still in flight; waiting for
+                    /// the final `XdndStatus` to decide `XdndDrop` vs `XdndLeave`.
+                    DroppingAwaitingStatus,
+                    /// `XdndDrop` has been sent; waiting for `XdndFinished`.
+                    DroppedAwaitingFinish,
+                    /// Terminal state (left, rejected, finished, or target destroyed).
+                    Closed,
+                }
+                branches {
+                    MotionOutcome = HoverIdle | HoverAwaitingStatus | DroppingAwaitingStatus | DroppedAwaitingFinish | Closed;
+                    StatusOutcome = HoverIdle | HoverAwaitingStatus | DroppedAwaitingFinish | Closed;
+                    DropOutcome = DroppingAwaitingStatus | DroppedAwaitingFinish | Closed;
+                }
+                with_typed(pub);
+            }
+        }
+
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub enum DropAction {
+            WaitForStatus,
+            SendDrop,
+            SendLeaveAndClose,
+            NoOp,
+        }
+
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub enum StatusAction {
+            Idle,
+            SendQueuedPosition,
+            SendDrop,
+            SendLeaveAndClose,
+        }
+
+        impl<'s> HoverIdle<'s> {
+            pub fn on_motion(self) -> HoverAwaitingStatus<'s> {
+                HoverAwaitingStatus::enter(self.ctx, ())
+            }
+
+            pub fn on_drop(self) -> (DropOutcome<'s>, DropAction) {
+                if self.ctx.client_accepts {
+                    (
+                        DropOutcome::DroppedAwaitingFinish(DroppedAwaitingFinish::enter(self.ctx, ())),
+                        DropAction::SendDrop,
+                    )
+                } else {
+                    (
+                        DropOutcome::Closed(Closed::enter(self.ctx, ())),
+                        DropAction::SendLeaveAndClose,
+                    )
+                }
+            }
+
+            pub fn on_leave(self) -> Closed<'s> {
+                Closed::enter(self.ctx, ())
+            }
+
+            pub fn on_unsolicited_status(self, accepted: bool) -> Self {
+                self.ctx.client_accepts = accepted;
+                self
+            }
+        }
+
+        impl<'s> HoverAwaitingStatus<'s> {
+            pub fn on_status(
+                self,
+                accepted: bool,
+                has_queued_pos: bool,
+            ) -> (StatusOutcome<'s>, StatusAction) {
+                self.ctx.client_accepts = accepted;
+                if has_queued_pos {
+                    (
+                        StatusOutcome::HoverAwaitingStatus(self),
+                        StatusAction::SendQueuedPosition,
+                    )
+                } else {
+                    (
+                        StatusOutcome::HoverIdle(HoverIdle::enter(self.ctx, ())),
+                        StatusAction::Idle,
+                    )
+                }
+            }
+
+            pub fn on_drop(self) -> (DropOutcome<'s>, DropAction) {
+                if self.ctx.client_accepts {
+                    (
+                        DropOutcome::DroppingAwaitingStatus(DroppingAwaitingStatus::enter(self.ctx, ())),
+                        DropAction::WaitForStatus,
+                    )
+                } else {
+                    (
+                        DropOutcome::Closed(Closed::enter(self.ctx, ())),
+                        DropAction::SendLeaveAndClose,
+                    )
+                }
+            }
+
+            pub fn on_leave(self) -> Closed<'s> {
+                Closed::enter(self.ctx, ())
+            }
+        }
+
+        impl OfferPhase {
+            /// Transition back to `HoverIdle` with `client_accepts = false` when
+            /// retargeting onto a different nested `XdndAware` child window.
+            pub fn retarget(&mut self) {
+                self.with_typed(|st| {
+                    let ctx = match st {
+                        OfferPhaseAny::HoverIdle(s) => s.ctx,
+                        OfferPhaseAny::HoverAwaitingStatus(s) => s.ctx,
+                        OfferPhaseAny::DroppingAwaitingStatus(s) => s.ctx,
+                        OfferPhaseAny::DroppedAwaitingFinish(s) => s.ctx,
+                        OfferPhaseAny::Closed(s) => s.ctx,
+                    };
+                    ctx.client_accepts = false;
+                    (HoverIdle::enter(ctx, ()).into(), ())
+                });
+            }
+
+            /// Force-close the offer (e.g. if `XdndEnter` fails on retarget).
+            pub fn force_close(&mut self) {
+                self.with_typed(|st| {
+                    let ctx = match st {
+                        OfferPhaseAny::HoverIdle(s) => s.ctx,
+                        OfferPhaseAny::HoverAwaitingStatus(s) => s.ctx,
+                        OfferPhaseAny::DroppingAwaitingStatus(s) => s.ctx,
+                        OfferPhaseAny::DroppedAwaitingFinish(s) => s.ctx,
+                        OfferPhaseAny::Closed(s) => s.ctx,
+                    };
+                    ctx.client_accepts = false;
+                    (Closed::enter(ctx, ()).into(), ())
+                });
+            }
+        }
+
+        impl<'s> DroppingAwaitingStatus<'s> {
+            pub fn on_status(self, accepted: bool) -> (StatusOutcome<'s>, StatusAction) {
+                self.ctx.client_accepts = accepted;
+                if accepted {
+                    (
+                        StatusOutcome::DroppedAwaitingFinish(DroppedAwaitingFinish::enter(self.ctx, ())),
+                        StatusAction::SendDrop,
+                    )
+                } else {
+                    (
+                        StatusOutcome::Closed(Closed::enter(self.ctx, ())),
+                        StatusAction::SendLeaveAndClose,
+                    )
+                }
+            }
+        }
+
+        impl<'s> DroppedAwaitingFinish<'s> {
+            pub fn on_finished(self) -> Closed<'s> {
+                Closed::enter(self.ctx, ())
+            }
+        }
+    }
+
+    /// Joint X11 + Wayland lifecycle for an X11-originated drag (X11 → Wayland / X11 → X11).
+    ///
+    /// Replaces the two independent `(X11State, WlState)` enums and fixes both the
+    /// `IsAlive` tautology and the drop-ordering race where Wayland finishes before `XdndDrop`.
+    pub mod drag {
+        #![deny(clippy::wildcard_enum_match_arm)]
+
+        #[derive(Debug, Default)]
+        pub struct DragCtx;
+
+        aizome_typestate::machine! {
+            #[derive(Debug)]
+            pub struct DragPhase over DragCtx {
+                #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+                stored(Copy) DragPhaseState;
+                typed DragPhaseAny;
+                states {
+                    /// Drag is active on both sides.
+                    Active,
+                    /// X11 sent `XdndDrop`; waiting for Wayland `finished()` or `cancel()`.
+                    X11DroppedWaitingWl,
+                    /// Wayland target already finished reading & called `wl_data_offer.finish()`
+                    /// before `XdndDrop` arrived from X11; next `XdndDrop` replies `XdndFinished(accepted=1)`.
+                    WlFinishedWaitingX11Drop,
+                    /// Drag cancelled on Wayland before `XdndDrop`; next `XdndDrop` replies `XdndFinished(accepted=0)`.
+                    WlCancelledWaitingX11Drop,
+                    /// Terminal finished/cancelled state.
+                    Finished,
+                }
+                branches {
+                    EventOutcome = Active | X11DroppedWaitingWl | WlFinishedWaitingX11Drop | WlCancelledWaitingX11Drop | Finished;
+                }
+                with_typed(pub);
+            }
+        }
+
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub enum XdndFinishedReply {
+            None,
+            Accepted,
+            Rejected,
+        }
+
+        impl DragPhase {
+            pub fn is_alive(&self) -> bool {
+                matches!(
+                    self.stored(),
+                    DragPhaseState::Active(()) | DragPhaseState::X11DroppedWaitingWl(())
+                )
+            }
+
+            pub fn on_x11_drop(&mut self) -> XdndFinishedReply {
+                self.with_typed(|st| match st {
+                    DragPhaseAny::Active(s) => (
+                        X11DroppedWaitingWl::enter(s.ctx, ()).into(),
+                        XdndFinishedReply::None,
+                    ),
+                    DragPhaseAny::WlFinishedWaitingX11Drop(s) => (
+                        Finished::enter(s.ctx, ()).into(),
+                        XdndFinishedReply::Accepted,
+                    ),
+                    DragPhaseAny::WlCancelledWaitingX11Drop(s) => (
+                        Finished::enter(s.ctx, ()).into(),
+                        XdndFinishedReply::Rejected,
+                    ),
+                    DragPhaseAny::X11DroppedWaitingWl(s) => (s.into(), XdndFinishedReply::None),
+                    DragPhaseAny::Finished(s) => (s.into(), XdndFinishedReply::Rejected),
+                })
+            }
+
+            pub fn on_wl_finished(&mut self) -> XdndFinishedReply {
+                self.with_typed(|st| match st {
+                    DragPhaseAny::Active(s) => (
+                        WlFinishedWaitingX11Drop::enter(s.ctx, ()).into(),
+                        XdndFinishedReply::None,
+                    ),
+                    DragPhaseAny::X11DroppedWaitingWl(s) => (
+                        Finished::enter(s.ctx, ()).into(),
+                        XdndFinishedReply::Accepted,
+                    ),
+                    DragPhaseAny::WlFinishedWaitingX11Drop(s) => (s.into(), XdndFinishedReply::None),
+                    DragPhaseAny::WlCancelledWaitingX11Drop(s) => (s.into(), XdndFinishedReply::None),
+                    DragPhaseAny::Finished(s) => (s.into(), XdndFinishedReply::None),
+                })
+            }
+
+            pub fn on_wl_cancelled(&mut self) -> XdndFinishedReply {
+                self.with_typed(|st| match st {
+                    DragPhaseAny::Active(s) => (
+                        WlCancelledWaitingX11Drop::enter(s.ctx, ()).into(),
+                        XdndFinishedReply::None,
+                    ),
+                    DragPhaseAny::X11DroppedWaitingWl(s) => (
+                        Finished::enter(s.ctx, ()).into(),
+                        XdndFinishedReply::Rejected,
+                    ),
+                    DragPhaseAny::WlFinishedWaitingX11Drop(s) => (s.into(), XdndFinishedReply::None),
+                    DragPhaseAny::WlCancelledWaitingX11Drop(s) => (s.into(), XdndFinishedReply::None),
+                    DragPhaseAny::Finished(s) => (s.into(), XdndFinishedReply::None),
+                })
+            }
+
+            pub fn mark_finished(&mut self) {
+                self.with_typed(|st| match st {
+                    DragPhaseAny::Active(s) => (Finished::enter(s.ctx, ()).into(), ()),
+                    DragPhaseAny::X11DroppedWaitingWl(s) => (Finished::enter(s.ctx, ()).into(), ()),
+                    DragPhaseAny::WlFinishedWaitingX11Drop(s) => (Finished::enter(s.ctx, ()).into(), ()),
+                    DragPhaseAny::WlCancelledWaitingX11Drop(s) => (Finished::enter(s.ctx, ()).into(), ()),
+                    DragPhaseAny::Finished(s) => (s.into(), ()),
+                });
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::drag::*;
+        use super::offer::*;
+        use super::*;
+
+        #[test]
+        fn pack_xdnd_xy_handles_negative_coordinates() {
+            let packed = pack_xdnd_xy(100, -50);
+            assert_eq!((packed >> 16) as u16 as i16, 100);
+            assert_eq!((packed & 0xffff) as u16 as i16, -50);
+
+            let packed2 = pack_xdnd_xy(-12, -34);
+            assert_eq!((packed2 >> 16) as u16 as i16, -12);
+            assert_eq!((packed2 & 0xffff) as u16 as i16, -34);
+        }
+
+        #[test]
+        fn wl_finished_before_x11_drop_replies_accepted_not_rejected() {
+            let mut phase = DragPhase::new(DragCtx);
+            assert!(phase.is_alive());
+            assert_eq!(phase.on_wl_finished(), XdndFinishedReply::None);
+            assert_eq!(phase.on_x11_drop(), XdndFinishedReply::Accepted);
+            assert!(!phase.is_alive());
+        }
+
+        #[test]
+        fn x11_drop_before_wl_finished_replies_accepted_then_not_alive() {
+            let mut phase = DragPhase::new(DragCtx);
+            assert_eq!(phase.on_x11_drop(), XdndFinishedReply::None);
+            assert!(phase.is_alive());
+            assert_eq!(phase.on_wl_finished(), XdndFinishedReply::Accepted);
+            assert!(!phase.is_alive());
+        }
+
+        #[test]
+        fn unaccepted_offer_drop_sends_leave_and_closes() {
+            let mut offer = OfferPhase::new(OfferCtx { client_accepts: false });
+            let action = offer.with_typed(|st| match st {
+                OfferPhaseAny::HoverIdle(s) => {
+                    let (n, a) = s.on_drop();
+                    (n.into(), a)
+                }
+                OfferPhaseAny::HoverAwaitingStatus(s) => (s.into(), DropAction::NoOp),
+                OfferPhaseAny::DroppingAwaitingStatus(s) => (s.into(), DropAction::NoOp),
+                OfferPhaseAny::DroppedAwaitingFinish(s) => (s.into(), DropAction::NoOp),
+                OfferPhaseAny::Closed(s) => (s.into(), DropAction::NoOp),
+            });
+            assert_eq!(action, DropAction::SendLeaveAndClose);
+            assert_eq!(*offer.stored(), OfferPhaseState::Closed(()));
+        }
+
+        #[test]
+        fn drop_while_awaiting_status_defers_when_previously_accepted() {
+            let mut offer = OfferPhase::new(OfferCtx { client_accepts: true });
+            offer.with_typed(|st| match st {
+                OfferPhaseAny::HoverIdle(s) => (s.on_motion().into(), ()),
+                other => (other, ()),
+            });
+            let drop_action = offer.with_typed(|st| match st {
+                OfferPhaseAny::HoverAwaitingStatus(s) => {
+                    let (n, a) = s.on_drop();
+                    (n.into(), a)
+                }
+                other => (other, DropAction::NoOp),
+            });
+            assert_eq!(drop_action, DropAction::WaitForStatus);
+            let status_action = offer.with_typed(|st| match st {
+                OfferPhaseAny::DroppingAwaitingStatus(s) => {
+                    let (n, a) = s.on_status(true);
+                    (n.into(), a)
+                }
+                other => (other, StatusAction::Idle),
+            });
+            assert_eq!(status_action, StatusAction::SendDrop);
+            assert_eq!(*offer.stored(), OfferPhaseState::DroppedAwaitingFinish(()));
+        }
+    }
+}
+
+use self::dnd_machine::{
+    TargetEndpoint,
+    drag::{DragCtx, DragPhase, XdndFinishedReply},
+    offer::{DropAction, OfferCtx, OfferPhase, OfferPhaseAny, OfferPhaseState, StatusAction},
+    pack_xdnd_xy,
+};
+
+#[derive(Debug)]
+pub struct XWmDnd {
+    pub selection: XWmSelection,
+    pub active_offer: Option<XwmActiveOffer>,
+    pub active_drag: Option<XwmActiveDrag>,
+    pub xdnd_active: Arc<AtomicBool>,
+}
+
+impl XWmDnd {
+    pub fn new(conn: &Arc<RustConnection>, screen: &Screen, atoms: &Atoms) -> Result<Self, ReplyOrIdError> {
+        let selection = XWmSelection::new(conn, screen, atoms, atoms.XdndSelection)?;
+
+        conn.change_property32(
+            PropMode::REPLACE,
+            *selection.window,
+            atoms.XdndAware,
+            AtomEnum::ATOM,
+            &[DND_VERSION],
+        )?;
+        conn.flush()?;
+
+        Ok(XWmDnd {
+            selection,
+            active_offer: None,
+            active_drag: None,
+            xdnd_active: Arc::new(AtomicBool::new(false)),
+        })
+    }
+
+    pub fn update_screen(&self, screen: &Screen) -> Result<(), ReplyOrIdError> {
+        if let Some(active_drag) = self.active_drag.as_ref() {
+            let mut drag_state = active_drag.state.lock().unwrap();
+
+            if drag_state.mapped {
+                self.selection.conn.configure_window(
+                    *active_drag.target,
+                    &ConfigureWindowAux::new()
+                        .width(screen.width_in_pixels as u32)
+                        .height(screen.height_in_pixels as u32),
+                )?;
+                let _ = self.selection.conn.flush();
+            } else {
+                drag_state.pending_configure = Some((screen.width_in_pixels, screen.height_in_pixels));
+            }
+        }
+
+        Ok(())
+    }
+
+    pub fn destroy_all<D>(&mut self, loop_handle: &LoopHandle<'_, D>) {
+        self.selection.destroy_all(loop_handle);
+        self.active_offer = None;
+        if let Some(drag) = self.active_drag.take() {
+            drag.state.lock().unwrap().phase.mark_finished();
+        }
+        self.xdnd_active.store(false, Ordering::Release);
+    }
+
+    pub fn window_destroyed<D>(&mut self, window: &X11Window, loop_handle: &LoopHandle<'_, D>) -> bool {
+        let mut res = self.selection.window_destroyed(window, loop_handle);
+
+        if let Some(active_drag) = self.active_drag.as_ref() {
+            if active_drag.owner == *window
+                || active_drag
+                    .state
+                    .lock()
+                    .unwrap()
+                    .source
+                    .as_ref()
+                    .is_some_and(|w| w == window)
+            {
+                if let Some(drag) = self.active_drag.take() {
+                    drag.state.lock().unwrap().phase.mark_finished();
+                }
+                self.xdnd_active.store(false, Ordering::Release);
+                res = true;
+            }
+        }
+
+        // Also clear active_offer if its top-level surface, nested XdndAware child,
+        // or proxy window is destroyed so it never permanently wedges future X11 drags.
+        if let Some(active_offer) = self.active_offer.as_ref() {
+            let matches = {
+                let offer_state = active_offer.state.lock().unwrap();
+                active_offer.top_level.window_id() == *window
+                    || offer_state.endpoint.matches_window(*window)
+            };
+            if matches {
+                if let Some(offer) = self.active_offer.take() {
+                    offer.source.cancel();
+                }
+                res = true;
+            }
+        }
+
+        res
+    }
+
+    pub fn has_window(&self, window: &X11Window) -> bool {
+        if let Some(drag) = self.active_drag.as_ref() {
+            if drag.target == *window {
+                return true;
+            }
+        }
+
+        self.selection.has_window(window)
+    }
+
+    /// Expire a dropped `active_offer` if the X11 target never sent `XdndFinished`.
+    fn expire_stale_offer(&mut self) {
+        let expired = self.active_offer.as_ref().is_some_and(|offer| {
+            let st = offer.state.lock().unwrap();
+            matches!(st.phase.stored(), OfferPhaseState::Closed(()))
+                || st
+                    .dropped_at
+                    .is_some_and(|t| t.elapsed() >= OFFER_FINISH_TIMEOUT)
+        });
+        if expired {
+            warn!("Expiring stale XDND offer (X11 target did not send XdndFinished)");
+            if let Some(offer) = self.active_offer.take() {
+                offer.source.cancel();
+            }
+        }
+    }
+
+    pub fn xfixes_selection_notify<D>(
+        dh: &DisplayHandle,
+        data: &mut D,
+        id: XwmId,
+        event: SelectionNotifyEvent,
+    ) -> Result<(), ReplyOrIdError>
+    where
+        D: XwmHandler + SeatHandler + DndGrabHandler + 'static,
+        <D as SeatHandler>::PointerFocus: DndFocus<D>,
+        <D as SeatHandler>::TouchFocus: DndFocus<D>,
+    {
+        let xwm = data.xwm_state(id);
+        xwm.dnd.expire_stale_offer();
+        xwm.dnd.selection.prune_expired_pending();
+
+        let _ = xwm.dnd.selection.owner_state.on_xfixes_notify(
+            event.owner,
+            *xwm.dnd.selection.window,
+            event.timestamp,
+        );
+        if event.owner == *xwm.dnd.selection.window {
+            return Ok(());
+        }
+
+        if xwm.dnd.active_offer.is_some() {
+            // An X11 client tried to claim XdndSelection while our Wayland→X11 offer is active.
+            xwm.conn
+                .set_selection_owner(*xwm.dnd.selection.window, xwm.atoms.XdndSelection, CURRENT_TIME)?;
+            xwm.conn.flush()?;
+            return Ok(());
+        }
+
+        if let Some(active_drag) = xwm.dnd.active_drag.as_ref() {
+            if active_drag.owner == event.owner && active_drag.state.lock().unwrap().phase.is_alive() {
+                warn!("Got another selection notify for an already active grab. Ignoring...");
+                return Ok(());
+            } else {
+                debug!("Dropping stale Xwm drag");
+                if let Some(active_drag) = xwm.dnd.active_drag.take() {
+                    active_drag.state.lock().unwrap().phase.mark_finished();
+                }
+                xwm.dnd.xdnd_active.store(false, Ordering::Release);
+            }
+        }
+
+        if event.owner == x11rb::NONE {
+            trace!("XDND selection went away");
+            if let Some(active_drag) = xwm.dnd.active_drag.take() {
+                active_drag.state.lock().unwrap().phase.mark_finished();
+            }
+            xwm.dnd.xdnd_active.store(false, Ordering::Release);
+            return Ok(());
+        }
+
+        trace!("New XDND selection from {}", event.owner);
+        // Check if we have an active pointer or touch button grab.
+        let ptr_grab = data
+            .seat_state()
+            .seats
+            .iter()
+            .flat_map(|seat| {
+                seat.get_pointer().and_then(|ptr| {
+                    ptr.with_grab(|serial, grab| (seat.clone(), serial, grab.start_data().clone()))
+                        .filter(|(_, _, start_data)| start_data.button == BTN_LEFT)
+                })
+            })
+            .max_by(|(_, s1, _), (_, s2, _)| s1.partial_cmp(s2).unwrap_or(cmp::Ordering::Equal));
+
+        let touch_grab = data
+            .seat_state()
+            .seats
+            .iter()
+            .flat_map(|seat| {
+                seat.get_touch().and_then(|touch| {
+                    touch.with_grab(|serial, grab| (seat.clone(), serial, grab.start_data().clone()))
+                })
+            })
+            .max_by(|(_, s1, _), (_, s2, _)| s1.partial_cmp(s2).unwrap_or(cmp::Ordering::Equal));
+
+        if ptr_grab.is_none() && touch_grab.is_none() {
+            return Ok(());
+        }
+
+        // Create an InputOnly override-redirect drop proxy so it never allocates a
+        // backing X11 surface or churns visibility of windows underneath.
+        let xwm = data.xwm_state(id);
+        let window = xwm.conn.generate_id()?;
+        xwm.conn.create_window(
+            0,
+            window,
+            xwm.screen.root,
+            0,
+            0,
+            xwm.screen.width_in_pixels,
+            xwm.screen.height_in_pixels,
+            0,
+            WindowClass::INPUT_ONLY,
+            x11rb::COPY_FROM_PARENT,
+            &CreateWindowAux::new()
+                .override_redirect(1)
+                .event_mask(EventMask::PROPERTY_CHANGE),
+        )?;
+        xwm.conn.change_property32(
+            PropMode::REPLACE,
+            window,
+            xwm.atoms.XdndAware,
+            AtomEnum::ATOM,
+            &[DND_VERSION],
+        )?;
+        xwm.conn.change_property8(
+            PropMode::REPLACE,
+            window,
+            xwm.atoms.WM_NAME,
+            xwm.atoms.UTF8_STRING,
+            b"Smithay XDND proxy",
+        )?;
+        xwm.conn.map_window(window)?;
+        xwm.conn
+            .configure_window(window, &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE))?;
+        xwm.conn.flush()?;
+
+        let window = OwnedX11Window::new(window, &xwm.conn);
+
+        let state = Arc::new(Mutex::new(XwmSourceState {
+            mapped: true,
+            phase: DragPhase::new(DragCtx),
+            source: None,
+            pending_configure: None,
+            metadata: SourceMetadata {
+                mime_types: vec![],
+                dnd_actions: SmallVec::from_elem(DndAction::Copy, 1),
+            },
+            accepted_mime: false,
+            active_action: DndAction::None,
+            last_timestamp: None,
+            deferred_transfer: None,
+            version: 0,
+        }));
+        let source = XwmDndSource {
+            xwm: id,
+            conn: Arc::downgrade(&xwm.conn),
+            root: xwm.screen.root,
+            atoms: xwm.atoms,
+            target: window.clone(),
+            state: state.clone(),
+            pending_transfers: xwm.dnd.selection.pending_transfers.clone(),
+        };
+        xwm.dnd.active_drag = Some(XwmActiveDrag {
+            target: window,
+            owner: event.owner,
+            state,
+            pending_transfers: xwm.dnd.selection.pending_transfers.clone(),
+        });
+        xwm.dnd.xdnd_active.store(true, Ordering::Release);
+
+        // Install the DnDGrab.
+        match (ptr_grab, touch_grab) {
+            (Some((seat, s1, start_data)), Some((_, s2, _))) if s1 >= s2 => {
+                let grab = DnDGrab::new_pointer(dh, start_data, source, seat.clone());
+                seat.get_pointer().unwrap().set_grab(data, grab, s1, Focus::Keep);
+            }
+            (Some((seat, serial, start_data)), None) => {
+                let grab = DnDGrab::new_pointer(dh, start_data, source, seat.clone());
+                seat.get_pointer()
+                    .unwrap()
+                    .set_grab(data, grab, serial, Focus::Keep);
+            }
+            (_, Some((seat, serial, start_data))) => {
+                let grab = DnDGrab::new_touch(dh, start_data, source, seat.clone());
+                seat.get_touch().unwrap().set_grab(data, grab, serial);
+            }
+            (None, None) => unreachable!(),
+        };
+
+        Ok(())
+    }
+
+    pub fn handle_status(
+        &mut self,
+        status_msg: ClientMessageData,
+        atoms: &Atoms,
+        client_scale: Arc<AtomicF64>,
+    ) {
+        let mut close_offer = false;
+
+        if let Some(offer) = self.active_offer.as_ref() {
+            let data = status_msg.as_data32();
+            let mut offer_state = offer.state.lock().unwrap();
+
+            // Match against the active TargetEndpoint (which may be a nested child window
+            // such as a VST3 plugin editor, not only the top-level X11Surface!).
+            if offer_state.endpoint.target() == data[0] {
+                let accepted = (data[1] & 1) != 0;
+                let mut pos_update = false;
+
+                if !matches!(
+                    offer_state.phase.stored(),
+                    OfferPhaseState::DroppingAwaitingStatus(())
+                        | OfferPhaseState::DroppedAwaitingFinish(())
+                        | OfferPhaseState::Closed(())
+                ) {
+                    let old_action = offer_state.preferred_action;
+                    if accepted {
+                        let new_action = DndAction::from_x(data[4], atoms);
+                        if new_action != DndAction::None && offer_state.supported_actions.contains(&new_action)
+                        {
+                            offer_state.preferred_action = new_action;
+                        } else if offer_state.supported_actions.contains(&DndAction::Copy) {
+                            offer_state.preferred_action = DndAction::Copy;
+                        } else {
+                            offer_state.preferred_action = offer_state
+                                .supported_actions
+                                .first()
+                                .copied()
+                                .unwrap_or(DndAction::None);
+                        }
+                        offer.source.accepted(offer_state.primary_mime.clone());
+                        offer.source.choose_action(offer_state.preferred_action);
+                    } else {
+                        offer_state.preferred_action = DndAction::None;
+                        offer.source.accepted(None);
+                        offer.source.choose_action(DndAction::None);
+                    }
+
+                    if old_action != offer_state.preferred_action {
+                        pos_update = true;
+                    }
+                }
+
+                let queued_pos = offer_state
+                    .pos_cached
+                    .take()
+                    .or(pos_update.then_some(offer_state.last_pos));
+                let has_queued = queued_pos.is_some();
+
+                let action = offer_state.phase.with_typed(|st| match st {
+                    OfferPhaseAny::HoverAwaitingStatus(s) => {
+                        let (next, act) = s.on_status(accepted, has_queued);
+                        (next.into(), act)
+                    }
+                    OfferPhaseAny::DroppingAwaitingStatus(s) => {
+                        let (next, act) = s.on_status(accepted);
+                        (next.into(), act)
+                    }
+                    OfferPhaseAny::HoverIdle(s) => (s.on_unsolicited_status(accepted).into(), StatusAction::Idle),
+                    OfferPhaseAny::DroppedAwaitingFinish(s) => (s.into(), StatusAction::Idle),
+                    OfferPhaseAny::Closed(s) => (s.into(), StatusAction::Idle),
+                });
+
+                let endpoint = offer_state.endpoint;
+                match action {
+                    StatusAction::SendQueuedPosition => {
+                        if let Some(pos) = queued_pos {
+                            offer_state.last_pos = pos;
+                            send_xdnd_position(
+                                &self.selection.conn,
+                                *self.selection.window,
+                                &endpoint,
+                                &offer.top_level,
+                                pos,
+                                offer_state.preferred_action,
+                                atoms,
+                                client_scale.load(Ordering::Acquire),
+                            );
+                        }
+                    }
+                    StatusAction::SendDrop => {
+                        offer_state.dropped_at = Some(Instant::now());
+                        send_xdnd_drop(&self.selection.conn, *self.selection.window, &endpoint, atoms);
+                    }
+                    StatusAction::SendLeaveAndClose => {
+                        send_xdnd_leave(&self.selection.conn, *self.selection.window, &endpoint, atoms);
+                        offer.source.cancel();
+                        close_offer = true;
+                    }
+                    StatusAction::Idle => {}
+                }
+            }
+        }
+
+        if close_offer {
+            self.active_offer.take();
+        }
+    }
+
+    pub fn handle_finished(&mut self, status_msg: ClientMessageData) {
+        let mut finish_offer = false;
+        if let Some(offer) = self.active_offer.as_ref() {
+            let mut offer_state = offer.state.lock().unwrap();
+            let data = status_msg.as_data32();
+            trace!("Got XDND finished msg: {:?}", data);
+
+            if data[0] != offer_state.endpoint.target() {
+                return;
+            }
+            if !matches!(
+                offer_state.phase.stored(),
+                OfferPhaseState::DroppedAwaitingFinish(())
+            ) {
+                return;
+            }
+            offer_state.phase.with_typed(|st| match st {
+                OfferPhaseAny::DroppedAwaitingFinish(s) => (s.on_finished().into(), ()),
+                other => (other, ()),
+            });
+            offer.source.finished();
+            finish_offer = true;
+        }
+        if finish_offer {
+            self.active_offer.take();
+        }
+    }
+
+    pub fn transfer(&mut self, mime_type: impl AsRef<str>, send_fd: OwnedFd) {
+        if let Some(offer) = self.active_offer.as_ref() {
+            offer.source.send(mime_type.as_ref(), send_fd);
+        }
+    }
+
+    pub fn handle_enter(
+        &mut self,
+        target_window: X11Window,
+        enter_msg: ClientMessageData,
+    ) -> Result<(), ReplyOrIdError> {
+        if let Some(drag) = self.active_drag.as_mut() {
+            if target_window != *drag.target {
+                return Ok(());
+            }
+            let mut drag_state = drag.state.lock().unwrap();
+            let data = enter_msg.as_data32();
+
+            trace!("Got XDND enter msg: {:?}", data);
+            if drag_state.source.is_some_and(|w| w != data[0]) {
+                debug!(
+                    "Received XdndEnter from unknown source (got: {}, state: {:?}), ignoring..",
+                    data[0], drag_state.source
+                );
+                return Ok(());
+            }
+            drag_state.source = Some(data[0]);
+            let source = data[0];
+
+            // Negotiate version per XDND spec rather than rejecting version > 5.
+            let version = (data[1] >> 24).min(DND_VERSION);
+
+            // get types (filtering out control pseudo-targets DELETE / TIMESTAMP)
+            let raw_mimes = if (data[1] & 1) == 0 {
+                (2..5)
+                    .flat_map(|i| {
+                        mime_from_atom(data[i], &self.selection.conn, &self.selection.atoms).transpose()
+                    })
+                    .collect::<Result<Vec<_>, _>>()?
+            } else {
+                let reply = self
+                    .selection
+                    .conn
+                    .get_property(
+                        false,
+                        source,
+                        self.selection.atoms.XdndTypeList,
+                        AtomEnum::ANY,
+                        0,
+                        0x1fffffff,
+                    )?
+                    .reply_unchecked()?;
+                let Some(reply) = reply else {
+                    return Ok(());
+                };
+                let Some(values) = reply.value32() else {
+                    return Ok(());
+                };
+
+                values
+                    .flat_map(|atom| {
+                        mime_from_atom(atom, &self.selection.conn, &self.selection.atoms).transpose()
+                    })
+                    .collect::<Result<Vec<_>, _>>()?
+            };
+
+            let mimes: Vec<String> = raw_mimes
+                .into_iter()
+                .filter(|m| m != "DELETE" && m != "TIMESTAMP" && m != "TARGETS" && m != "MULTIPLE")
+                .collect();
+
+            drag_state.metadata.mime_types = mimes;
+            if drag_state.metadata.dnd_actions.is_empty() {
+                drag_state.metadata.dnd_actions = SmallVec::from_elem(DndAction::Copy, 1);
+            }
+            drag_state.version = version;
+        }
+
+        Ok(())
+    }
+
+    pub fn handle_position(
+        &mut self,
+        target_window: X11Window,
+        pos_msg: ClientMessageData,
+    ) -> Result<(), ReplyOrIdError> {
+        if let Some(drag) = self.active_drag.as_ref() {
+            if target_window != *drag.target {
+                return Ok(());
+            }
+            let mut drag_state = drag.state.lock().unwrap();
+
+            let data = pos_msg.as_data32();
+            if drag_state.source.is_none_or(|w| w != data[0]) {
+                debug!(
+                    "Received XdndPosition from unknown source (got: {}, expected: {:?}), ignoring..",
+                    data[0], drag_state.source
+                );
+                return Ok(());
+            }
+            let source = data[0];
+
+            // Copy is always safe & supported on XDND; avoid advertising Move to Wayland
+            // targets unless explicitly negotiated safely.
+            let mut actions = SmallVec::from_elem(DndAction::Copy, 1);
+            if drag_state.version > 1 && DndAction::from_x(data[4], &self.selection.atoms) == DndAction::Move
+            {
+                actions.push(DndAction::Move);
+            }
+
+            drag_state.last_timestamp = Some(data[3]);
+            drag_state.metadata.dnd_actions = actions;
+
+            send_x11_drag_status(&self.selection.conn, &self.selection.atoms, *drag.target, source, &drag_state)?;
+
+            if let Some((mime_type, fd)) = drag_state.deferred_transfer.take() {
+                let ts = drag_state.last_timestamp.unwrap_or(CURRENT_TIME);
+                request_x11_dnd_transfer(
+                    &self.selection.conn,
+                    self.selection.conn.setup().roots[0].root,
+                    &self.selection.atoms,
+                    &drag.pending_transfers,
+                    &mime_type,
+                    fd,
+                    ts,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn handle_leave(
+        &mut self,
+        target_window: X11Window,
+        leave_msg: ClientMessageData,
+    ) -> Result<(), ReplyOrIdError> {
+        let mut clear = false;
+        if let Some(drag) = self.active_drag.as_mut() {
+            if target_window != *drag.target {
+                return Ok(());
+            }
+            let mut state = drag.state.lock().unwrap();
+
+            let data = leave_msg.as_data32();
+            trace!("Got XDND leave msg: {:?}", data);
+
+            if state.source.is_none_or(|w| w != data[0]) {
+                debug!(
+                    "Received XdndLeave from unknown source (got: {}, expected: {:?}), ignoring..",
+                    data[0], state.source
+                );
+                return Ok(());
+            }
+            let _ = state.source.take();
+            state.deferred_transfer = None;
+            if !state.phase.is_alive() {
+                clear = true;
+            }
+        }
+        if clear {
+            self.active_drag.take();
+            self.xdnd_active.store(false, Ordering::Release);
+        }
+        Ok(())
+    }
+
+    pub fn handle_drop(
+        &mut self,
+        target_window: X11Window,
+        drop_msg: ClientMessageData,
+    ) -> Result<(), ReplyOrIdError> {
+        // Validate target window & source window BEFORE taking `active_drag`!
+        let data = drop_msg.as_data32();
+        trace!("Got XDND drop msg: {:?}", data);
+
+        let Some(drag_ref) = self.active_drag.as_ref() else {
+            return Ok(());
+        };
+        if target_window != *drag_ref.target {
+            return Ok(());
+        }
+        {
+            let state = drag_ref.state.lock().unwrap();
+            if state.source.is_none_or(|w| w != data[0]) {
+                debug!(
+                    "Received XdndDrop from unknown source (got: {}, expected: {:?}), ignoring..",
+                    data[0], state.source
+                );
+                return Ok(());
+            }
+        }
+
+        // Now validated: take ownership of active_drag.
+        let drag = self.active_drag.take().unwrap();
+        self.xdnd_active.store(false, Ordering::Release);
+
+        let mut state = drag.state.lock().unwrap();
+        let source = data[0];
+        let conn = &self.selection.conn;
+        let atoms = &self.selection.atoms;
+
+        if state.version >= 1 {
+            state.last_timestamp = Some(data[2]);
+        }
+
+        match state.phase.on_x11_drop() {
+            XdndFinishedReply::Accepted => {
+                // Wayland target already finished reading & called finish() before XdndDrop arrived!
+                let reply = [
+                    *drag.target,
+                    1 << 0,
+                    state.active_action.to_x(atoms),
+                    0,
+                    0,
+                ];
+                conn.send_event(
+                    false,
+                    source,
+                    EventMask::NO_EVENT,
+                    ClientMessageEvent::new(32, source, atoms.XdndFinished, reply),
+                )?;
+                conn.flush()?;
+                return Ok(());
+            }
+            XdndFinishedReply::Rejected => {
+                let reply = [*drag.target, 0, 0, 0, 0];
+                conn.send_event(
+                    false,
+                    source,
+                    EventMask::NO_EVENT,
+                    ClientMessageEvent::new(32, source, atoms.XdndFinished, reply),
+                )?;
+                conn.flush()?;
+                return Ok(());
+            }
+            XdndFinishedReply::None => {}
+        }
+
+        if let Some((mime_type, fd)) = state.deferred_transfer.take() {
+            let ts = state.last_timestamp.unwrap_or(CURRENT_TIME);
+            if !request_x11_dnd_transfer(
+                conn,
+                conn.setup().roots[0].root,
+                atoms,
+                &drag.pending_transfers,
+                &mime_type,
+                fd,
+                ts,
+            )? {
+                let reply = [*drag.target, 0, 0, 0, 0];
+                conn.send_event(
+                    false,
+                    source,
+                    EventMask::NO_EVENT,
+                    ClientMessageEvent::new(32, source, atoms.XdndFinished, reply),
+                )?;
+                conn.flush()?;
+            }
+        }
+
+        Ok(())
+    }
+}
+
+/// Allocate a fresh `InputOnly` transfer requestor window per `receive()` call
+/// (fixing both Bug C1 `drag.owner`→`*transfer_win` and Bug C6 concurrent `receive()` clobbering!).
+fn request_x11_dnd_transfer(
+    conn: &Arc<RustConnection>,
+    root: X11Window,
+    atoms: &Atoms,
+    pending_transfers: &Arc<Mutex<HashMap<X11Window, PendingTransfer>>>,
+    mime_type: &str,
+    fd: OwnedFd,
+    timestamp: u32,
+) -> Result<bool, ReplyOrIdError> {
+    let Some(atom) = atom_from_mime(mime_type, conn, atoms)? else {
+        warn!("Unable to determine atom for mime_type ({})", mime_type);
+        return Ok(false);
+    };
+
+    let req_win = conn.generate_id()?;
+    conn.create_window(
+        0,
+        req_win,
+        root,
+        0,
+        0,
+        1,
+        1,
+        0,
+        WindowClass::INPUT_ONLY,
+        x11rb::COPY_FROM_PARENT,
+        &CreateWindowAux::new().event_mask(EventMask::PROPERTY_CHANGE),
+    )?;
+    let owned = OwnedX11Window::new(req_win, conn);
+    pending_transfers
+        .lock()
+        .unwrap()
+        .insert(req_win, PendingTransfer::new(owned, fd));
+
+    if let Err(err) = conn.convert_selection(
+        req_win,
+        atoms.XdndSelection,
+        atom,
+        atoms._WL_SELECTION,
+        timestamp,
+    ) {
+        pending_transfers.lock().unwrap().remove(&req_win);
+        return Err(err.into());
+    }
+    conn.flush()?;
+    Ok(true)
+}
+
+fn send_x11_drag_status(
+    conn: &RustConnection,
+    atoms: &Atoms,
+    proxy: X11Window,
+    source: X11Window,
+    state: &XwmSourceState,
+) -> Result<(), ReplyOrIdError> {
+    let mut flags = 1 << 1; // want position updates
+    let effective_action = if state.active_action != DndAction::None {
+        state.active_action
+    } else if state.accepted_mime {
+        DndAction::Copy
+    } else {
+        DndAction::None
+    };
+    if state.phase.is_alive() && (state.accepted_mime || effective_action != DndAction::None) {
+        flags |= 1 << 0;
+    }
+    let data = [proxy, flags, 0, 0, effective_action.to_x(atoms)];
+    conn.send_event(
+        false,
+        source,
+        EventMask::NO_EVENT,
+        ClientMessageEvent::new(32, source, atoms.XdndStatus, data),
+    )?;
+    conn.flush()?;
+    Ok(())
+}
+
+impl DndAction {
+    fn from_x(atom: Atom, atoms: &Atoms) -> DndAction {
+        match atom {
+            x if x == atoms.XdndActionCopy => DndAction::Copy,
+            x if x == atoms.XdndActionMove => DndAction::Move,
+            x if x == atoms.XdndActionAsk => DndAction::Ask,
+            _ => DndAction::None,
+        }
+    }
+
+    fn to_x(self, atoms: &Atoms) -> Atom {
+        match self {
+            DndAction::Copy => atoms.XdndActionCopy,
+            DndAction::Move => atoms.XdndActionMove,
+            DndAction::Ask => atoms.XdndActionAsk,
+            DndAction::None => AtomEnum::NONE.into(),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct XwmSourceState {
+    phase: DragPhase,
+    source: Option<X11Window>,
+
+    mapped: bool,
+    pending_configure: Option<(u16, u16)>,
+
+    accepted_mime: bool,
+    active_action: DndAction,
+    last_timestamp: Option<u32>,
+    deferred_transfer: Option<(String, OwnedFd)>,
+    version: u32,
+
+    metadata: SourceMetadata,
+}
+
+#[derive(Debug)]
+pub struct XwmActiveDrag {
+    target: OwnedX11Window,
+    owner: X11Window,
+
+    state: Arc<Mutex<XwmSourceState>>,
+    pending_transfers: Arc<Mutex<HashMap<X11Window, PendingTransfer>>>,
+}
+
+#[derive(Debug)]
+pub struct XwmDndSource {
+    xwm: XwmId,
+    conn: Weak<RustConnection>,
+    root: X11Window,
+    atoms: Atoms,
+
+    target: OwnedX11Window,
+
+    state: Arc<Mutex<XwmSourceState>>,
+    pending_transfers: Arc<Mutex<HashMap<X11Window, PendingTransfer>>>,
+}
+
+impl Drop for XwmDndSource {
+    fn drop(&mut self) {
+        if let Some(conn) = self.conn.upgrade() {
+            let mut state = self.state.lock().unwrap();
+            if state.mapped {
+                let _ = conn.unmap_window(*self.target);
+                let _ = conn.flush();
+                state.mapped = false;
+            }
+        }
+    }
+}
+
+impl IsAlive for XwmDndSource {
+    fn alive(&self) -> bool {
+        self.state.lock().unwrap().phase.is_alive()
+    }
+}
+
+impl XwmDndSource {
+    fn push_status(&self, state: &XwmSourceState) {
+        if let (Some(conn), Some(source)) = (self.conn.upgrade(), state.source) {
+            if let Err(err) = send_x11_drag_status(&conn, &self.atoms, *self.target, source, state) {
+                warn!("Failed to push XdndStatus to X11 source: {:?}", err);
+            }
+        }
+    }
+}
+
+impl Source for XwmDndSource {
+    fn metadata(&self) -> Option<crate::input::dnd::SourceMetadata> {
+        Some(self.state.lock().unwrap().metadata.clone())
+    }
+
+    fn accepted(&self, mime_type: Option<String>) {
+        let mut state = self.state.lock().unwrap();
+        let accepted = mime_type.is_some();
+        if state.accepted_mime != accepted {
+            state.accepted_mime = accepted;
+            self.push_status(&state);
+        }
+    }
+
+    fn choose_action(&self, action: DndAction) {
+        let mut state = self.state.lock().unwrap();
+        if state.active_action != action {
+            state.active_action = action;
+            self.push_status(&state);
+        }
+    }
+
+    fn send(&self, mime_type: &str, fd: OwnedFd) {
+        let mut state = self.state.lock().unwrap();
+        if !state.metadata.mime_types.iter().any(|m| m == mime_type) {
+            return;
+        }
+
+        if let Err(err) = rustix::fs::fcntl_setfl(&fd, OFlags::WRONLY | OFlags::NONBLOCK) {
+            warn!(?err, "Failed to restrict file descriptor");
+        }
+
+        if let Some(conn) = self.conn.upgrade() {
+            trace!("XDND Transfer from xwayland -> wayland");
+
+            if let Some(timestamp) = state.last_timestamp {
+                if let Err(err) = request_x11_dnd_transfer(
+                    &conn,
+                    self.root,
+                    &self.atoms,
+                    &self.pending_transfers,
+                    mime_type,
+                    fd,
+                    timestamp,
+                ) {
+                    warn!("Failed to request selection for Dnd drop: {:?}", err);
+                }
+            } else {
+                state.deferred_transfer = Some((mime_type.to_string(), fd));
+            }
+        }
+    }
+
+    fn drop_performed(&self) {}
+
+    fn cancel(&self) {
+        let mut state = self.state.lock().unwrap();
+        if state.phase.on_wl_cancelled() == XdndFinishedReply::Rejected {
+            if let (Some(conn), Some(source)) = (self.conn.upgrade(), state.source) {
+                trace!("XDND cancelled after X11 drop, sending XdndFinished(rejected)");
+                let data = [*self.target, 0, 0, 0, 0];
+                if let Err(err) = conn.send_event(
+                    false,
+                    source,
+                    EventMask::NO_EVENT,
+                    ClientMessageEvent::new(32, source, self.atoms.XdndFinished, data),
+                ) {
+                    warn!("Failed to send XdndFinished: {:?}", err);
+                }
+                let _ = conn.flush();
+            }
+        }
+    }
+
+    fn finished(&self) {
+        let mut state = self.state.lock().unwrap();
+        if state.phase.on_wl_finished() == XdndFinishedReply::Accepted {
+            if let (Some(conn), Some(source)) = (self.conn.upgrade(), state.source) {
+                trace!("XDND done, sending XdndFinished(accepted)");
+                let effective_action = if state.active_action != DndAction::None {
+                    state.active_action
+                } else {
+                    DndAction::Copy
+                };
+                let data = [
+                    *self.target,
+                    1 << 0,
+                    effective_action.to_x(&self.atoms),
+                    0,
+                    0,
+                ];
+                if let Err(err) = conn.send_event(
+                    false,
+                    source,
+                    EventMask::NO_EVENT,
+                    ClientMessageEvent::new(32, source, self.atoms.XdndFinished, data),
+                ) {
+                    warn!("Failed to send XdndFinished: {:?}", err);
+                }
+                let _ = conn.flush();
+            }
+        }
+    }
+
+    fn is_client_local(&self, target: &dyn Any) -> bool {
+        target.downcast_ref::<XwmId>().is_some_and(|id| *id == self.xwm)
+    }
+}
+
+#[derive(Debug)]
+struct XwmOfferState {
+    endpoint: TargetEndpoint,
+    phase: OfferPhase,
+
+    preferred_action: DndAction,
+    supported_actions: SmallVec<[DndAction; 3]>,
+    primary_mime: Option<String>,
+    mime_atoms: Vec<Atom>,
+
+    last_pos: Point<f64, Logical>,
+    pos_cached: Option<Point<f64, Logical>>,
+
+    active: bool,
+    dropped_at: Option<Instant>,
+}
+
+pub struct XwmActiveOffer {
+    top_level: X11Surface,
+    state: Arc<Mutex<XwmOfferState>>,
+    source: Arc<dyn Source>,
+}
+
+impl fmt::Debug for XwmActiveOffer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("XwmActiveOffer")
+            .field("top_level", &self.top_level.window_id())
+            .field("state", &self.state)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Type implementing [`OfferData`](crate::input::dnd::OfferData) for XDND based DnD sources
+#[derive(Debug)]
+pub struct XwmOfferData<S: Source> {
+    state: Arc<Mutex<XwmOfferState>>,
+    source: Arc<S>,
+}
+
+fn get_proxy_window(
+    window: X11Window,
+    conn: &impl ConnectionExt,
+    atoms: &Atoms,
+) -> Result<Option<X11Window>, ConnectionError> {
+    if let Some(prop) = conn
+        .get_property(false, window, atoms.XdndProxy, AtomEnum::WINDOW, 0, 1)?
+        .reply_unchecked()?
+    {
+        if let Some(proxy) = prop.value32().and_then(|mut val| val.next()) {
+            if let Some(prop) = conn
+                .get_property(false, proxy, atoms.XdndProxy, AtomEnum::WINDOW, 0, 1)?
+                .reply_unchecked()?
+            {
+                if let Some(verify) = prop.value32().and_then(|mut val| val.next()) {
+                    if proxy == verify {
+                        return Ok(Some(proxy));
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(None)
+}
+
+fn xdnd_endpoint_of(
+    window: X11Window,
+    conn: &impl ConnectionExt,
+    atoms: &Atoms,
+) -> Result<Option<TargetEndpoint>, ConnectionError> {
+    let proxy = get_proxy_window(window, conn, atoms)?;
+    let proxy_or_window = proxy.unwrap_or(window);
+
+    let Some(prop) = conn
+        .get_property(false, proxy_or_window, atoms.XdndAware, AtomEnum::ANY, 0, 1)?
+        .reply_unchecked()?
+    else {
+        return Ok(None);
+    };
+    if prop.type_ != AtomEnum::ATOM.into() {
+        return Ok(None);
+    }
+    let Some(client_ver) = prop.value32().and_then(|mut v| v.next()) else {
+        return Ok(None);
+    };
+    if client_ver < MIN_DND_VERSION {
+        return Ok(None);
+    }
+    Ok(Some(TargetEndpoint::new(
+        window,
+        proxy,
+        client_ver.min(DND_VERSION),
+    )))
+}
+
+/// Walk down the X11 child window hierarchy under `(root_x, root_y)` starting at
+/// `top_window`, returning the deepest `XdndAware` window (essential for embedded
+/// plugin windows such as VST3 editors inside DAW host windows).
+fn find_xdnd_endpoint(
+    root: X11Window,
+    top_window: X11Window,
+    root_x: i32,
+    root_y: i32,
+    conn: &impl ConnectionExt,
+    atoms: &Atoms,
+) -> Result<Option<TargetEndpoint>, ConnectionError> {
+    let src_x = root_x.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+    let src_y = root_y.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+
+    let mut current = top_window;
+    let mut best = xdnd_endpoint_of(current, conn, atoms)?;
+
+    for _ in 0..MAX_CHILD_TRAVERSAL_DEPTH {
+        let Some(reply) = conn
+            .translate_coordinates(root, current, src_x, src_y)?
+            .reply_unchecked()?
+        else {
+            break;
+        };
+        if reply.child == x11rb::NONE || reply.child == current {
+            break;
+        }
+        current = reply.child;
+        if let Some(ep) = xdnd_endpoint_of(current, conn, atoms)? {
+            best = Some(ep);
+        }
+    }
+
+    Ok(best)
+}
+
+fn collect_xdnd_mime_atoms(
+    mimes: &[String],
+    conn: &RustConnection,
+    atoms: &Atoms,
+) -> Result<Vec<Atom>, ReplyOrIdError> {
+    // Prioritize `text/uri-list` into slot 0 because some X11 clients only inspect
+    // the 3 inline slots of `XdndEnter` even when `XdndTypeList` is set.
+    let mut ordered: Vec<&String> = mimes.iter().collect();
+    if let Some(pos) = ordered.iter().position(|m| m.as_str() == "text/uri-list") {
+        let uri = ordered.remove(pos);
+        ordered.insert(0, uri);
+    }
+
+    let mut result = Vec::with_capacity(ordered.len() + 1);
+    for mime in ordered {
+        if let Some(atom) = atom_from_mime(mime, conn, atoms)? {
+            if !result.contains(&atom) {
+                result.push(atom);
+            }
+        }
+        // Also expose literal `text/plain;charset=utf-8` alongside `UTF8_STRING`
+        // for GTK/Qt/Electron X11 targets that look up the MIME name directly.
+        if mime == "text/plain;charset=utf-8" {
+            let literal = conn.intern_atom(false, mime.as_bytes())?.reply()?.atom;
+            if literal != AtomEnum::NONE.into() && !result.contains(&literal) {
+                result.push(literal);
+            }
+        }
+    }
+    Ok(result)
+}
+
+fn send_xdnd_enter(
+    conn: &RustConnection,
+    source_window: X11Window,
+    endpoint: &TargetEndpoint,
+    mime_atoms: &[Atom],
+    atoms: &Atoms,
+) -> Result<(), ReplyOrIdError> {
+    let mut enter_data = [
+        source_window,
+        endpoint.version() << 24,
+        AtomEnum::NONE.into(),
+        AtomEnum::NONE.into(),
+        AtomEnum::NONE.into(),
+    ];
+    for (i, mime_type) in mime_atoms.iter().take(3).enumerate() {
+        enter_data[i + 2] = *mime_type;
+    }
+
+    if mime_atoms.len() > 3 {
+        enter_data[1] |= 1;
+        conn.change_property32(
+            PropMode::REPLACE,
+            source_window,
+            atoms.XdndTypeList,
+            AtomEnum::ATOM,
+            mime_atoms,
+        )?;
+    } else {
+        conn.delete_property(source_window, atoms.XdndTypeList)?;
+    }
+
+    trace!(?endpoint, ?enter_data, "Sending XdndEnter");
+    conn.send_event(
+        false,
+        endpoint.destination(),
+        EventMask::NO_EVENT,
+        ClientMessageEvent::new(32, endpoint.target(), atoms.XdndEnter, enter_data),
+    )?;
+    conn.flush()?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn send_xdnd_position(
+    conn: &RustConnection,
+    source_window: X11Window,
+    endpoint: &TargetEndpoint,
+    top_level: &X11Surface,
+    location: Point<f64, Logical>,
+    preferred_action: DndAction,
+    atoms: &Atoms,
+    client_scale: f64,
+) {
+    let root_loc = (top_level.last_configure().loc + location.to_i32_round())
+        .to_client_precise_round::<_, i32>(client_scale);
+    let data = [
+        source_window,
+        0,
+        pack_xdnd_xy(root_loc.x, root_loc.y),
+        CURRENT_TIME,
+        preferred_action.to_x(atoms),
+    ];
+
+    if let Err(err) = conn.send_event(
+        false,
+        endpoint.destination(),
+        EventMask::NO_EVENT,
+        ClientMessageEvent::new(32, endpoint.target(), atoms.XdndPosition, data),
+    ) {
+        warn!("Failed to send XdndPosition event: {:?}", err);
+    }
+    let _ = conn.flush();
+}
+
+fn send_xdnd_leave(
+    conn: &RustConnection,
+    source_window: X11Window,
+    endpoint: &TargetEndpoint,
+    atoms: &Atoms,
+) {
+    let data = [source_window, 0, 0, 0, 0];
+    trace!(?endpoint, "Sending XdndLeave");
+    if let Err(err) = conn.send_event(
+        false,
+        endpoint.destination(),
+        EventMask::NO_EVENT,
+        ClientMessageEvent::new(32, endpoint.target(), atoms.XdndLeave, data),
+    ) {
+        warn!("Failed to send XdndLeave event: {:?}", err);
+    }
+    let _ = conn.flush();
+}
+
+fn send_xdnd_drop(
+    conn: &RustConnection,
+    source_window: X11Window,
+    endpoint: &TargetEndpoint,
+    atoms: &Atoms,
+) {
+    let data = [source_window, 0, CURRENT_TIME, 0, 0];
+    trace!(?endpoint, "Sending XdndDrop");
+    if let Err(err) = conn.send_event(
+        false,
+        endpoint.destination(),
+        EventMask::NO_EVENT,
+        ClientMessageEvent::new(32, endpoint.target(), atoms.XdndDrop, data),
+    ) {
+        warn!("Failed to send XdndDrop event: {:?}", err);
+    }
+    let _ = conn.flush();
+}
+
+impl<D: XwmHandler + SeatHandler> DndFocus<D> for X11Surface {
+    type OfferData<S>
+        = XwmOfferData<S>
+    where
+        S: Source;
+
+    fn enter<S: Source>(
+        &self,
+        data: &mut D,
+        _dh: &DisplayHandle,
+        source: Arc<S>,
+        seat: &Seat<D>,
+        location: Point<f64, Logical>,
+        _serial: &Serial,
+    ) -> Option<Self::OfferData<S>> {
+        let xwm_id = self.xwm_id()?;
+        let xwm = data.xwm_state(xwm_id);
+
+        if source.is_client_local(&xwm_id) {
+            if let Some(active_drag) = xwm.dnd.active_drag.as_mut() {
+                trace!("XDND grab entered X11Surface, unmapping proxy");
+                let mut drag_state = active_drag.state.lock().unwrap();
+                if drag_state.mapped {
+                    xwm.conn
+                        .unmap_window(*active_drag.target)
+                        .inspect_err(|err| warn!("Unable to unmap proxy dnd window: {}", err))
+                        .ok()?;
+                    let _ = xwm.conn.flush();
+                    drag_state.last_timestamp = None;
+                    drag_state.mapped = false;
+                }
+            }
+
+            None
+        } else {
+            trace!("Wayland dnd grab entered Xwayland surface, taking over XDND_SELECTION");
+            xwm.dnd.expire_stale_offer();
+            if xwm.dnd.selection.owner() != *xwm.dnd.selection.window {
+                xwm.conn
+                    .set_selection_owner(*xwm.dnd.selection.window, xwm.atoms.XdndSelection, CURRENT_TIME)
+                    .inspect_err(|err| warn!("Failed to take X11 DND_SELECTION: {:?}", err))
+                    .ok()?;
+                let _ = xwm.conn.flush();
+            }
+
+            let root_loc = (self.last_configure().loc + location.to_i32_round())
+                .to_client_precise_round::<_, i32>(xwm.client_scale.load(Ordering::Acquire));
+            let endpoint = find_xdnd_endpoint(
+                xwm.screen.root,
+                self.window_id(),
+                root_loc.x,
+                root_loc.y,
+                &xwm.conn,
+                &self.atoms,
+            )
+            .ok()??;
+
+            let metadata = source.metadata()?;
+            let primary_mime = if metadata.mime_types.iter().any(|m| m == "text/uri-list") {
+                Some("text/uri-list".to_string())
+            } else {
+                metadata.mime_types.first().cloned()
+            };
+            let mime_atoms = collect_xdnd_mime_atoms(&metadata.mime_types, &xwm.conn, &xwm.atoms)
+                .inspect_err(|err| warn!("Failed to convert mime types: {:?}", err))
+                .ok()?;
+
+            xwm.dnd.selection.mime_types = metadata.mime_types;
+
+            send_xdnd_enter(
+                &xwm.conn,
+                *xwm.dnd.selection.window,
+                &endpoint,
+                &mime_atoms,
+                &self.atoms,
+            )
+            .inspect_err(|err| warn!("Failed to send XdndEnter: {:?}", err))
+            .ok()?;
+
+            let initial_action = if metadata.dnd_actions.contains(&DndAction::Copy) {
+                DndAction::Copy
+            } else {
+                metadata
+                    .dnd_actions
+                    .first()
+                    .copied()
+                    .unwrap_or(DndAction::None)
+            };
+
+            let mut offer = XwmOfferData {
+                state: Arc::new(Mutex::new(XwmOfferState {
+                    endpoint,
+                    phase: OfferPhase::new(OfferCtx { client_accepts: false }),
+
+                    preferred_action: initial_action,
+                    supported_actions: metadata.dnd_actions,
+                    primary_mime,
+                    mime_atoms,
+
+                    last_pos: location,
+                    pos_cached: None,
+
+                    active: true,
+                    dropped_at: None,
+                })),
+                source,
+            };
+            xwm.dnd.active_offer = Some(XwmActiveOffer {
+                top_level: self.clone(),
+                state: offer.state.clone(),
+                source: offer.source.clone(),
+            });
+
+            DndFocus::motion(self, data, Some(&mut offer), seat, location, InputTime::now());
+            Some(offer)
+        }
+    }
+
+    fn motion<S: Source>(
+        &self,
+        data: &mut D,
+        offer: Option<&mut XwmOfferData<S>>,
+        _seat: &Seat<D>,
+        location: Point<f64, Logical>,
+        _time: InputTime,
+    ) {
+        let Some(offer) = offer else { return };
+        let Some(xwm_id) = self.xwm_id() else { return };
+        let xwm = data.xwm_state(xwm_id);
+        let client_scale = xwm.client_scale.load(Ordering::Acquire);
+
+        let mut state = offer.state.lock().unwrap();
+        if matches!(
+            state.phase.stored(),
+            OfferPhaseState::DroppingAwaitingStatus(())
+                | OfferPhaseState::DroppedAwaitingFinish(())
+                | OfferPhaseState::Closed(())
+        ) {
+            return;
+        }
+        state.last_pos = location;
+
+        // Throttle nested XdndAware child queries to XdndStatus cadence rather
+        // than every high-frequency pointer motion event.
+        let ready_to_send = matches!(state.phase.stored(), OfferPhaseState::HoverIdle(()));
+        if !ready_to_send {
+            state.pos_cached = Some(location);
+            return;
+        }
+
+        // Re-check nested XdndAware child windows so dragging across embedded
+        // child drop targets (e.g., VST3 plugins) retargets cleanly.
+        let root_loc = (self.last_configure().loc + location.to_i32_round())
+            .to_client_precise_round::<_, i32>(client_scale);
+        if let Ok(Some(new_endpoint)) = find_xdnd_endpoint(
+            xwm.screen.root,
+            self.window_id(),
+            root_loc.x,
+            root_loc.y,
+            &xwm.conn,
+            &self.atoms,
+        ) {
+            if new_endpoint != state.endpoint {
+                send_xdnd_leave(&xwm.conn, *xwm.dnd.selection.window, &state.endpoint, &self.atoms);
+                if send_xdnd_enter(
+                    &xwm.conn,
+                    *xwm.dnd.selection.window,
+                    &new_endpoint,
+                    &state.mime_atoms,
+                    &self.atoms,
+                )
+                .is_ok()
+                {
+                    state.endpoint = new_endpoint;
+                    state.pos_cached = None;
+                    state.phase.retarget();
+                    offer.source.accepted(None);
+                    offer.source.choose_action(DndAction::None);
+                } else {
+                    state.pos_cached = None;
+                    state.phase.force_close();
+                    offer.source.accepted(None);
+                    offer.source.choose_action(DndAction::None);
+                    drop(state);
+                    xwm.dnd.active_offer = None;
+                    return;
+                }
+            }
+        }
+
+        let should_send = state.phase.with_typed(|st| match st {
+            OfferPhaseAny::HoverIdle(s) => (s.on_motion().into(), true),
+            OfferPhaseAny::HoverAwaitingStatus(s) => (s.into(), false),
+            OfferPhaseAny::DroppingAwaitingStatus(s) => (s.into(), false),
+            OfferPhaseAny::DroppedAwaitingFinish(s) => (s.into(), false),
+            OfferPhaseAny::Closed(s) => (s.into(), false),
+        });
+        if !should_send {
+            state.pos_cached = Some(location);
+            return;
+        }
+
+        let endpoint = state.endpoint;
+        let preferred = state.preferred_action;
+        send_xdnd_position(
+            &xwm.conn,
+            *xwm.dnd.selection.window,
+            &endpoint,
+            self,
+            location,
+            preferred,
+            &xwm.atoms,
+            client_scale,
+        );
+    }
+
+    fn leave<S: Source>(&self, data: &mut D, offer: Option<&mut XwmOfferData<S>>, _seat: &Seat<D>) {
+        let Some(xwm_id) = self.xwm_id() else { return };
+        let Some(offer) = offer else {
+            // Remap and flush the proxy when dragging out of an X11 window onto Wayland.
+            trace!("XDND grab left X11Surface, remapping proxy");
+
+            let xwm = data.xwm_state(xwm_id);
+            if let Some(active_drag) = xwm.dnd.active_drag.as_mut() {
+                let mut drag_state = active_drag.state.lock().unwrap();
+                if !drag_state.mapped {
+                    if let Err(err) = xwm.conn.map_window(*active_drag.target) {
+                        warn!("Unable to map proxy dnd window: {}", err);
+                        return;
+                    }
+
+                    let mut configure = ConfigureWindowAux::new().stack_mode(StackMode::ABOVE);
+                    if let Some((w, h)) = drag_state.pending_configure.take() {
+                        configure = configure.width(Some(w as u32)).height(Some(h as u32));
+                    }
+                    if let Err(err) = xwm.conn.configure_window(*active_drag.target, &configure) {
+                        warn!("Unable to configure proxy dnd window: {}", err);
+                        return;
+                    }
+                    let _ = xwm.conn.flush();
+                    drag_state.mapped = true;
+                }
+            }
+
+            return;
+        };
+
+        let mut state = offer.state.lock().unwrap();
+        let should_leave = state.phase.with_typed(|st| match st {
+            OfferPhaseAny::HoverIdle(s) => (s.on_leave().into(), true),
+            OfferPhaseAny::HoverAwaitingStatus(s) => (s.on_leave().into(), true),
+            OfferPhaseAny::DroppingAwaitingStatus(s) => (s.into(), false),
+            OfferPhaseAny::DroppedAwaitingFinish(s) => (s.into(), false),
+            OfferPhaseAny::Closed(s) => (s.into(), false),
+        });
+        if should_leave {
+            let xwm = data.xwm_state(xwm_id);
+            send_xdnd_leave(&xwm.conn, *xwm.dnd.selection.window, &state.endpoint, &self.atoms);
+            xwm.dnd.active_offer = None;
+        }
+    }
+
+    fn drop<S: Source>(&self, data: &mut D, offer: Option<&mut XwmOfferData<S>>, _seat: &Seat<D>) {
+        let Some(xwm_id) = self.xwm_id() else { return };
+        let xwm = data.xwm_state(xwm_id);
+
+        let Some(offer) = offer else {
+            // The X11 source was dropped on an X11 window; release our proxy/grab state.
+            if let Some(active_drag) = xwm.dnd.active_drag.take() {
+                active_drag.state.lock().unwrap().phase.mark_finished();
+                xwm.dnd.xdnd_active.store(false, Ordering::Release);
+            }
+            return;
+        };
+
+        let mut state = offer.state.lock().unwrap();
+        let action = state.phase.with_typed(|st| match st {
+            OfferPhaseAny::HoverIdle(s) => {
+                let (next, act) = s.on_drop();
+                (next.into(), act)
+            }
+            OfferPhaseAny::HoverAwaitingStatus(s) => {
+                let (next, act) = s.on_drop();
+                (next.into(), act)
+            }
+            OfferPhaseAny::DroppingAwaitingStatus(s) => (s.into(), DropAction::NoOp),
+            OfferPhaseAny::DroppedAwaitingFinish(s) => (s.into(), DropAction::NoOp),
+            OfferPhaseAny::Closed(s) => (s.into(), DropAction::NoOp),
+        });
+
+        let endpoint = state.endpoint;
+        match action {
+            DropAction::WaitForStatus => {}
+            DropAction::SendDrop => {
+                // Note: DnDGrab::drop already invokes `source.drop_performed()` when
+                // `validated() == true`, so we do NOT call it a second time here.
+                state.dropped_at = Some(Instant::now());
+                send_xdnd_drop(&xwm.conn, *xwm.dnd.selection.window, &endpoint, &self.atoms);
+            }
+            DropAction::SendLeaveAndClose => {
+                send_xdnd_leave(&xwm.conn, *xwm.dnd.selection.window, &endpoint, &self.atoms);
+                drop(state);
+                xwm.dnd.active_offer = None;
+            }
+            DropAction::NoOp => {}
+        }
+    }
+}
+
+impl<S: Source> OfferData for XwmOfferData<S> {
+    fn disable(&self) {
+        self.state.lock().unwrap().active = false;
+    }
+
+    fn drop(&self) {
+        // Phase transition happens in `DndFocus::drop`.
+    }
+
+    fn validated(&self) -> bool {
+        let state = self.state.lock().unwrap();
+        state.active && state.preferred_action != DndAction::None && state.phase.ctx().client_accepts
+    }
+}
