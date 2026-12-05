@@ -134,20 +134,28 @@ pub(crate) fn watch(device: PathBuf, stop: Stop, changed: impl Fn(Vec<Radio>) + 
     let Ok(mut file) = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(&device) else {
         return false;
     };
+    let stop_fd = stop.fd();
     let spawned = std::thread::Builder::new().name("aizome-sys rfkill".into()).spawn(move || {
         let mut radios = BTreeMap::new();
         let mut buf = [0u8; 64];
         while !stop.stopped() {
-            let mut fds = libc::pollfd { fd: file.as_raw_fd(), events: libc::POLLIN, revents: 0 };
-            // SAFETY: one valid pollfd for the duration of the call.
-            let ready = unsafe { libc::poll(&mut fds, 1, 500) };
+            let mut fds = [
+                libc::pollfd { fd: stop_fd.as_ref().map_or(-1, |f| f.as_raw_fd()), events: libc::POLLIN, revents: 0 },
+                libc::pollfd { fd: file.as_raw_fd(), events: libc::POLLIN, revents: 0 },
+            ];
+            let timeout = if stop_fd.is_some() { -1 } else { 500 };
+            // SAFETY: two valid pollfds for the duration of the call.
+            let ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout) };
             if ready < 0 {
                 if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
                     continue;
                 }
                 return;
             }
-            if ready == 0 {
+            if fds[0].revents != 0 || stop.stopped() {
+                return;
+            }
+            if ready == 0 || fds[1].revents == 0 {
                 continue;
             }
             let mut any = false;

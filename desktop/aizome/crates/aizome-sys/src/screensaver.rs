@@ -406,7 +406,13 @@ fn follow_owners(bus: Bus, table: Table, stop: Stop) -> Result<()> {
                 };
                 let _ = ready.send(Ok(()));
                 let me = bus.unique_name();
-                while let Some(msg) = stream.next().await {
+                loop {
+                    let next = futures_lite::future::or(async { stream.next().await }, async {
+                        stop.wait().await;
+                        None
+                    })
+                    .await;
+                    let Some(msg) = next else { break };
                     if stop.stopped() {
                         return;
                     }
@@ -430,8 +436,10 @@ fn follow_owners(bus: Bus, table: Table, stop: Stop) -> Result<()> {
                         }
                     }
                 }
-                // No hold outlasts the bus it was asked for on.
-                table.change(Holds::forget_all);
+                if !stop.stopped() {
+                    // No hold outlasts the bus it was asked for on.
+                    table.change(Holds::forget_all);
+                }
             })
         })
         .map_err(|error| Error::Failed(format!("could not start a thread: {error}")))?;

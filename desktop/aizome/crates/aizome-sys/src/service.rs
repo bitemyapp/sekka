@@ -18,9 +18,11 @@
 //! ```
 
 use crate::error::{Error, Result};
+use event_listener::{Event, Listener};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Wakes the UI's main loop from a background thread.
 ///
@@ -251,18 +253,87 @@ pub(crate) fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// A flag a service's background threads check to know the handle was
-/// dropped.
+/// A shutdown signal for a service's background threads: lock-free to poll,
+/// and wakes blocking waits, async futures and `poll(2)` descriptors as soon
+/// as the handle is dropped.
 #[derive(Clone, Default)]
-pub(crate) struct Stop(Arc<AtomicBool>);
+pub(crate) struct Stop(Arc<StopInner>);
+
+#[derive(Default)]
+struct StopInner {
+    stopped: AtomicBool,
+    event: Event,
+    fd: Mutex<Option<Arc<OwnedFd>>>,
+}
 
 impl Stop {
     pub(crate) fn stop(&self) {
-        self.0.store(true, Ordering::Release);
+        let fd = {
+            let guard = lock(&self.0.fd);
+            self.0.stopped.store(true, Ordering::Release);
+            guard.clone()
+        };
+        self.0.event.notify(usize::MAX);
+        if let Some(fd) = fd {
+            let one: u64 = 1;
+            // SAFETY: writing 8 bytes from a valid u64 to our eventfd.
+            unsafe { libc::write(fd.as_raw_fd(), (&one as *const u64).cast(), 8) };
+        }
     }
 
     pub(crate) fn stopped(&self) -> bool {
-        self.0.load(Ordering::Acquire)
+        self.0.stopped.load(Ordering::Acquire)
+    }
+
+    /// Resolves as soon as [`stop`](Stop::stop) is called (or at once if it
+    /// already has been).
+    pub(crate) async fn wait(&self) {
+        if self.stopped() {
+            return;
+        }
+        let listener = self.0.event.listen();
+        if self.stopped() {
+            return;
+        }
+        listener.await;
+    }
+
+    /// Block until [`stop`](Stop::stop) is called or `timeout` passes;
+    /// returns whether it stopped.
+    pub(crate) fn wait_timeout(&self, timeout: Duration) -> bool {
+        if self.stopped() {
+            return true;
+        }
+        let deadline = Instant::now() + timeout;
+        loop {
+            let listener = self.0.event.listen();
+            if self.stopped() {
+                return true;
+            }
+            let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+                return false;
+            };
+            let _ = listener.wait_timeout(left);
+        }
+    }
+
+    /// An `eventfd` that becomes readable once [`stop`](Stop::stop) is
+    /// called, for threads waiting in `poll(2)` or another event loop.
+    pub(crate) fn fd(&self) -> Option<Arc<OwnedFd>> {
+        let mut guard = lock(&self.0.fd);
+        if let Some(fd) = guard.as_ref() {
+            return Some(fd.clone());
+        }
+        let init = u32::from(self.0.stopped.load(Ordering::Acquire));
+        // SAFETY: eventfd returns a fresh descriptor or -1.
+        let raw = unsafe { libc::eventfd(init, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
+        if raw < 0 {
+            return None;
+        }
+        // SAFETY: `raw` is a valid, newly created descriptor we own.
+        let fd = Arc::new(unsafe { OwnedFd::from_raw_fd(raw) });
+        *guard = Some(fd.clone());
+        Some(fd)
     }
 }
 
@@ -326,5 +397,55 @@ mod tests {
         model.update(|n| *n += 1);
         assert_eq!(*model.get(), 2);
         assert!(model.generation() > first);
+    }
+
+    #[test]
+    fn stop_wakes_async_timeout_and_fd_waiters_immediately() {
+        let stop = Stop::default();
+        let fd = stop.fd().expect("eventfd");
+        assert!(!stop.wait_timeout(Duration::from_millis(10)));
+
+        let async_stop = stop.clone();
+        let async_thread = std::thread::spawn(move || {
+            let start = Instant::now();
+            zbus::block_on(async_stop.wait());
+            start.elapsed()
+        });
+
+        let timeout_stop = stop.clone();
+        let timeout_thread = std::thread::spawn(move || {
+            let start = Instant::now();
+            let stopped = timeout_stop.wait_timeout(Duration::from_secs(10));
+            (stopped, start.elapsed())
+        });
+
+        let fd_thread = std::thread::spawn(move || {
+            let start = Instant::now();
+            let mut pfd = libc::pollfd { fd: fd.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+            // SAFETY: valid pollfd for the duration of the call.
+            let ready = unsafe { libc::poll(&mut pfd, 1, 10_000) };
+            (ready, pfd.revents, start.elapsed())
+        });
+
+        std::thread::sleep(Duration::from_millis(30));
+        stop.stop();
+
+        assert!(async_thread.join().unwrap() < Duration::from_secs(1));
+        let (stopped, elapsed) = timeout_thread.join().unwrap();
+        assert!(stopped);
+        assert!(elapsed < Duration::from_secs(1));
+        let (ready, revents, elapsed) = fd_thread.join().unwrap();
+        assert_eq!(ready, 1);
+        assert_ne!(revents & libc::POLLIN, 0);
+        assert!(elapsed < Duration::from_secs(1));
+
+        // Asking for an fd after stop() already returns a readable descriptor.
+        let late = Stop::default();
+        late.stop();
+        let late_fd = late.fd().expect("late eventfd");
+        let mut pfd = libc::pollfd { fd: late_fd.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+        // SAFETY: valid pollfd for the duration of the call.
+        assert_eq!(unsafe { libc::poll(&mut pfd, 1, 0) }, 1);
+        assert_ne!(pfd.revents & libc::POLLIN, 0);
     }
 }

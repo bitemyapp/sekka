@@ -44,7 +44,7 @@ use crate::service::{Model, Stop, Task, Wake, lock, service_handle};
 use futures_lite::StreamExt;
 use std::collections::BTreeMap;
 use std::pin::Pin;
-use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use zbus::message::Message;
@@ -427,15 +427,28 @@ fn follow_players(bus: Bus, players: Arc<Mutex<Players>>, model: Arc<Model<Mpris
     let (drain_bus, drain_stop) = (bus.clone(), stop.clone());
     let drained = std::thread::Builder::new().name("aizome-sys mpris signals".into()).spawn(move || {
         zbus::block_on(async move {
-            let mut stream = match subscribe_all(drain_bus.connection()).await {
-                Ok(stream) => stream,
-                Err(error) => {
+            let subscribed =
+                futures_lite::future::or(async { Some(subscribe_all(drain_bus.connection()).await) }, async {
+                    drain_stop.wait().await;
+                    None
+                })
+                .await;
+            let mut stream = match subscribed {
+                Some(Ok(stream)) => stream,
+                Some(Err(error)) => {
                     let _ = ready.send(Err(error));
                     return;
                 }
+                None => return,
             };
             let _ = ready.send(Ok(()));
-            while let Some(msg) = stream.next().await {
+            loop {
+                let next = futures_lite::future::or(async { stream.next().await }, async {
+                    drain_stop.wait().await;
+                    None
+                })
+                .await;
+                let Some(msg) = next else { return };
                 let Ok(msg) = msg else { continue };
                 if drain_stop.stopped() || messages.send(msg).is_err() {
                     return;
@@ -487,18 +500,19 @@ fn follow(
     publish(bus, players, model);
 
     loop {
-        let msg = match inbox.recv_timeout(Duration::from_millis(250)) {
-            Ok(msg) => msg,
-            Err(RecvTimeoutError::Timeout) if stop.stopped() => return Ok(()),
-            Err(RecvTimeoutError::Timeout) => continue,
-            Err(RecvTimeoutError::Disconnected) => return Ok(()),
-        };
+        if stop.stopped() {
+            return Ok(());
+        }
+        let Ok(msg) = inbox.recv() else { return Ok(()) };
         if stop.stopped() {
             return Ok(());
         }
         dispatch(bus, players, &msg);
         // Take whatever else is already queued before publishing.
         while let Ok(msg) = inbox.try_recv() {
+            if stop.stopped() {
+                return Ok(());
+            }
             dispatch(bus, players, &msg);
         }
         publish(bus, players, model);
