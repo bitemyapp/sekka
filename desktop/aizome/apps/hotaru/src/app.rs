@@ -1241,11 +1241,14 @@ impl Hotaru {
 
     fn pane_command(&mut self, command: Command) {
         let Some(id) = self.active_pane().map(|pane| pane.id) else { return };
+        let mut cleared_selection = false;
         if let Some(pane) = self.panes.iter_mut().find(|pane| pane.id == id) {
-            pane.selection = None;
+            cleared_selection = pane.selection.take().is_some();
         }
         self.send(id, command);
-        self.shape_pane(id, true);
+        if cleared_selection {
+            self.shape_pane(id, true);
+        }
     }
 
     fn apply_appearance(&self, cx: &mut Cx<Msg>) {
@@ -2116,11 +2119,14 @@ impl Program for Hotaru {
                 }
             }
             Msg::Input(id, bytes) => {
+                let mut cleared_selection = false;
                 if let Some(tab) = self.panes.iter_mut().find(|t| t.id == id) {
-                    tab.selection = None;
+                    cleared_selection = tab.selection.take().is_some();
                 }
                 self.send(id, Command::Input(bytes.into()));
-                self.shape_pane(id, true);
+                if cleared_selection {
+                    self.shape_pane(id, true);
+                }
             }
             Msg::Key(id, event) => {
                 // Typing replaces a selection. A modifier pressed on its own,
@@ -2128,9 +2134,10 @@ impl Program for Hotaru {
                 let typing = event.action != hotaru_core::input::KeyAction::Release
                     && !matches!(event.key, hotaru_core::input::Key::Modifier(_));
                 let mut ended = false;
+                let mut cleared_selection = false;
                 if let Some(pane) = self.panes.iter_mut().find(|pane| pane.id == id) {
                     if typing {
-                        pane.selection = None;
+                        cleared_selection = pane.selection.take().is_some();
                     }
                     ended = pane.ended;
                 }
@@ -2143,7 +2150,9 @@ impl Program for Hotaru {
                     return;
                 }
                 self.send(id, Command::Key(event));
-                self.shape_pane(id, true);
+                if cleared_selection {
+                    self.shape_pane(id, true);
+                }
             }
             Msg::PasteText(id, text) => self.send(id, Command::Paste(text)),
             Msg::Mouse(id, event) => self.send(id, Command::Mouse(event)),
@@ -2209,26 +2218,35 @@ impl Program for Hotaru {
             Msg::Notify(id, title, body) => self.notify(id, &title, &body, cx),
             Msg::Resize(id, size) => self.send(id, Command::Resize(size)),
             Msg::Scroll(id, lines) => {
+                let mut cleared_selection = false;
                 if let Some(tab) = self.panes.iter_mut().find(|t| t.id == id) {
-                    tab.selection = None;
+                    cleared_selection = tab.selection.take().is_some();
                 }
                 self.send(id, Command::Scroll(lines));
-                self.shape_pane(id, true);
+                if cleared_selection {
+                    self.shape_pane(id, true);
+                }
             }
             Msg::Select(id, selection) => {
+                let mut changed = false;
                 if self.find_state.pane == Some(id) {
                     self.find_state.navigation = self.find_state.navigation.next();
                     self.find_state.copy = None;
                     self.find_state.pending_navigation = None;
                     self.find_state.retry_navigation = false;
                     for cache in self.find_state.caches.iter_mut().flatten() {
-                        cache.selected = None;
+                        changed |= cache.selected.take().is_some();
                     }
                 }
-                if let Some(tab) = self.panes.iter_mut().find(|t| t.id == id) {
+                if let Some(tab) = self.panes.iter_mut().find(|t| t.id == id)
+                    && tab.selection != Some(selection)
+                {
                     tab.selection = Some(selection);
+                    changed = true;
                 }
-                self.shape_pane(id, true);
+                if changed {
+                    self.shape_pane(id, true);
+                }
             }
             Msg::Copy => self.copy(true),
             Msg::CopyScreen => self.copy(false),
@@ -2759,5 +2777,83 @@ mod automatic_link_tests {
             app.active_pane().unwrap().displayed_snapshot().is_some_and(|s| !Arc::ptr_eq(s, &replacement.snapshot))
         }));
         assert!(!h.program().valid_link_activation(id, &replacement));
+    }
+
+    #[test]
+    fn key_and_input_without_selection_emit_no_stale_frame_or_full_damage() {
+        let mut h = Harness::new(Hotaru::preview());
+        let w = h.window();
+        h.advance(Duration::ZERO);
+        let id = h.program().active_pane().unwrap().id;
+        let mut term = Terminal::new(GridSize::new(Cols::new(80).unwrap(), Rows::new(24).unwrap()), 16);
+        term.feed(b"\x1b[2 qprompt$ ");
+        let initial = Arc::new(term.snapshot());
+        h.send(Msg::Frame(id, initial.clone()));
+        assert!(h.settle(Duration::from_secs(5), |app| {
+            app.active_pane().unwrap().displayed_snapshot().is_some_and(|s| Arc::ptr_eq(s, &initial))
+        }));
+        h.advance(Duration::ZERO);
+        let _ = h.render(w, 1.0);
+        h.take_damage(w);
+        let epoch_before = h.program().active_pane().unwrap().font_epoch;
+
+        // Pressing and releasing a key, sending IME text, or scrolling without
+        // an active selection must not bump font_epoch or emit stale damage
+        // before the PTY's own updated snapshot arrives.
+        let mut press = hotaru_core::input::KeyEvent::new(hotaru_core::input::Key::Character('a'));
+        press.text = "a".into();
+        let mut release = press.clone();
+        release.action = hotaru_core::input::KeyAction::Release;
+        h.send(Msg::Key(id, Arc::new(press)));
+        h.send(Msg::Key(id, Arc::new(release)));
+        h.send(Msg::Input(id, b"b".to_vec()));
+        h.send(Msg::Scroll(id, 1));
+        h.advance(Duration::from_millis(20));
+        assert_eq!(h.program().active_pane().unwrap().font_epoch, epoch_before);
+        let damage = h.take_damage(w);
+        assert!(damage.is_empty(), "key/input without selection must not damage the window: {damage:?}");
+
+        // When the echoed PTY frame arrives, only the changed row is damaged.
+        term.feed(b"a");
+        let echoed = Arc::new(term.snapshot());
+        h.send(Msg::Frame(id, echoed.clone()));
+        assert!(h.settle(Duration::from_secs(5), |app| {
+            app.active_pane().unwrap().displayed_snapshot().is_some_and(|s| Arc::ptr_eq(s, &echoed))
+        }));
+        h.advance(Duration::ZERO);
+        let damage = h.take_damage(w);
+        let damaged_area: f64 = damage.iter().map(|r| r.area()).sum();
+        let viewport_area = h.program().active_pane().unwrap().rect.area();
+        assert!(damaged_area > 0.0, "echoed PTY output must damage the changed row");
+        assert!(
+            damaged_area < viewport_area * 0.25,
+            "echoed single-row output must not cause full-viewport damage ({damaged_area} vs {viewport_area})"
+        );
+
+        // Typing when a selection IS active must still clear it and repaint.
+        h.send(Msg::Select(
+            id,
+            crate::terminal_view::Selection {
+                anchor: crate::terminal_view::CellPoint { row: 0, col: 0 },
+                end: crate::terminal_view::CellPoint { row: 0, col: 4 },
+            },
+        ));
+        assert!(h.settle(Duration::from_secs(5), |app| {
+            let pane = app.active_pane().unwrap();
+            pane.rendered.as_ref().is_some_and(|f| f.epoch == pane.font_epoch && f.selection.is_some())
+        }));
+        let _ = h.render(w, 1.0);
+        h.take_damage(w);
+        let selected_epoch = h.program().active_pane().unwrap().font_epoch;
+
+        let mut clear_key = hotaru_core::input::KeyEvent::new(hotaru_core::input::Key::Character('c'));
+        clear_key.text = "c".into();
+        h.send(Msg::Key(id, Arc::new(clear_key)));
+        assert!(h.settle(Duration::from_secs(5), |app| {
+            let pane = app.active_pane().unwrap();
+            pane.selection.is_none() && pane.rendered.as_ref().is_some_and(|f| f.epoch == pane.font_epoch)
+        }));
+        assert!(h.program().active_pane().unwrap().font_epoch > selected_epoch);
+        assert!(!h.take_damage(w).is_empty(), "clearing an active selection must repaint");
     }
 }
