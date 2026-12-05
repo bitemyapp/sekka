@@ -22,7 +22,7 @@ use sidestep_ui::{Color, Cursor, Ime, Key, Modifiers, NamedKey, PointerButton, T
 
 use crate::editing::{next_word, prev_word, word_at};
 use crate::editor::{EditorAction, EditorContent, EditorSnapshot, Granularity, Highlighter, Selection};
-use crate::element::{AnyMsg, Common, Element, MsgMap, RawElement};
+use crate::element::{AnyMsg, Common, Element, MsgFn, MsgMap, RawElement};
 use crate::hash::{Fx, PaintHasher};
 use crate::layout::{Constraints, Length, Point, Rect, Size, Vec2};
 use crate::text::{Span, TextCache, TextSpec};
@@ -60,6 +60,10 @@ pub struct TextEditor<Msg> {
     on_action: Option<MsgMap<EditorAction>>,
     on_find: Option<MsgMap<FindRequest>>,
     on_click: Option<ClickFn>,
+    on_submit: Option<MsgFn>,
+    on_escape: Option<MsgFn>,
+    on_up_when_empty: Option<MsgFn>,
+    on_paste_non_text: Option<MsgFn>,
     opts: Options,
     _m: PhantomData<fn() -> Msg>,
 }
@@ -86,6 +90,8 @@ struct Options {
     /// The text's colour, and the caret's (an editor on a coloured ground).
     text_color: Option<Color>,
     caret_color: Option<Color>,
+    /// Auto-size vertically between `(min_lines, max_lines)` visual lines.
+    auto_height: Option<(usize, usize)>,
 }
 
 pub fn text_editor<Msg>(content: &EditorContent) -> TextEditor<Msg> {
@@ -95,6 +101,10 @@ pub fn text_editor<Msg>(content: &EditorContent) -> TextEditor<Msg> {
         on_action: None,
         on_find: None,
         on_click: None,
+        on_submit: None,
+        on_escape: None,
+        on_up_when_empty: None,
+        on_paste_non_text: None,
         opts: Options {
             line_numbers: false,
             wrap: true,
@@ -111,6 +121,7 @@ pub fn text_editor<Msg>(content: &EditorContent) -> TextEditor<Msg> {
             padding: 12.0,
             text_color: None,
             caret_color: None,
+            auto_height: None,
         },
         _m: PhantomData,
     }
@@ -127,6 +138,54 @@ impl<Msg: Send + 'static> TextEditor<Msg> {
     /// Sent by the Edit menu's Find items.
     pub fn on_find(mut self, f: impl Fn(FindRequest) -> Msg + 'static) -> Self {
         self.on_find = Some(MsgMap::new(f));
+        self
+    }
+
+    /// Pressing plain Return emits `msg` instead of inserting a newline
+    /// (Shift+Return inserts a newline). Useful for multi-line chat composers.
+    pub fn submit_on_return(mut self, msg: Msg) -> Self
+    where
+        Msg: Clone,
+    {
+        self.on_submit = Some(MsgFn::new(msg));
+        self
+    }
+
+    /// Sent when Escape is pressed while focused (without an active IME preedit).
+    pub fn on_escape(mut self, msg: Msg) -> Self
+    where
+        Msg: Clone,
+    {
+        self.on_escape = Some(MsgFn::new(msg));
+        self
+    }
+
+    /// Sent when ArrowUp is pressed while the editor is empty (e.g., edit last message).
+    pub fn on_up_when_empty(mut self, msg: Msg) -> Self
+    where
+        Msg: Clone,
+    {
+        self.on_up_when_empty = Some(MsgFn::new(msg));
+        self
+    }
+
+    /// Sent when Paste finds no clipboard text, allowing the app to inspect
+    /// non-text clipboard MIME types (such as pasted screenshots/images).
+    pub fn on_paste_non_text(mut self, msg: Msg) -> Self
+    where
+        Msg: Clone,
+    {
+        self.on_paste_non_text = Some(MsgFn::new(msg));
+        self
+    }
+
+    /// Size height dynamically to fit wrapped content between `min_lines` and
+    /// `max_lines` visual lines, scrolling once content exceeds `max_lines`.
+    pub fn auto_height(mut self, min_lines: usize, max_lines: usize) -> Self {
+        let min_l = min_lines.max(1);
+        let max_l = max_lines.max(min_l);
+        self.opts.auto_height = Some((min_l, max_l));
+        self.common.height = Length::Shrink;
         self
     }
 
@@ -228,6 +287,10 @@ impl<Msg> From<TextEditor<Msg>> for Element<Msg> {
             on_action: e.on_action,
             on_find: e.on_find,
             on_click: e.on_click,
+            on_submit: e.on_submit,
+            on_escape: e.on_escape,
+            on_up_when_empty: e.on_up_when_empty,
+            on_paste_non_text: e.on_paste_non_text,
             opts: e.opts,
             lines: Vec::new(),
             gutter: 0.0,
@@ -315,6 +378,10 @@ struct EditorWidget {
     on_action: Option<MsgMap<EditorAction>>,
     on_find: Option<MsgMap<FindRequest>>,
     on_click: Option<ClickFn>,
+    on_submit: Option<MsgFn>,
+    on_escape: Option<MsgFn>,
+    on_up_when_empty: Option<MsgFn>,
+    on_paste_non_text: Option<MsgFn>,
     opts: Options,
     lines: Vec<Laid>,
     gutter: f64,
@@ -807,6 +874,16 @@ impl EditorWidget {
                 self.move_to(cx, to, shift, false);
             }
             Key::Named(NamedKey::ArrowUp) => {
+                if !shift
+                    && !m.super_key()
+                    && !m.control()
+                    && !m.alt()
+                    && n == 0
+                    && let Some(up) = &self.on_up_when_empty
+                {
+                    cx.emit(up);
+                    return Status::Handled;
+                }
                 let to = if m.super_key() { 0 } else { self.vertical(cx, false, 1) };
                 self.move_to(cx, to, shift, !m.super_key());
             }
@@ -836,7 +913,26 @@ impl EditorWidget {
                 let g = if m.alt() { Granularity::Word } else { Granularity::Char };
                 self.edit(cx, EditorAction::Delete(g));
             }
-            Key::Named(NamedKey::Enter) => self.edit(cx, EditorAction::Newline),
+            Key::Named(NamedKey::Enter) => {
+                if !shift
+                    && !m.control()
+                    && !m.super_key()
+                    && !m.alt()
+                    && cx.state::<EditorState>().preedit.is_empty()
+                    && let Some(submit) = &self.on_submit
+                {
+                    cx.emit(submit);
+                    return Status::Handled;
+                }
+                self.edit(cx, EditorAction::Newline);
+            }
+            Key::Named(NamedKey::Escape) if cx.state::<EditorState>().preedit.is_empty() => {
+                if let Some(esc) = &self.on_escape {
+                    cx.emit(esc);
+                    return Status::Handled;
+                }
+                return Status::Ignored;
+            }
             Key::Named(NamedKey::Tab) if !m.control() && !m.super_key() => {
                 if !self.editable() {
                     return Status::Ignored;
@@ -873,13 +969,8 @@ impl Widget for EditorWidget {
     }
 
     fn layout(&mut self, cx: &mut LayoutCx, bc: Constraints) -> Size {
-        let t = cx.env.theme;
-        let size = Size::new(
-            if bc.max.width.is_finite() { bc.max.width } else { 480.0 },
-            if bc.max.height.is_finite() { bc.max.height } else { 320.0 },
-        );
-        self.size = size;
-        let font = self.font(t);
+        let t = cx.env.theme.clone();
+        let font = self.font(&t);
         self.line_h = (font.size * self.opts.line_height).round();
         let lines = self.line_count();
         // The board's gutter: numbers right-aligned in a column 30pt wide
@@ -893,7 +984,39 @@ impl Widget for EditorWidget {
             0.0
         };
         self.text_x = if self.opts.line_numbers { self.gutter + (14.0 * em).round() } else { self.opts.padding };
-        let width = self.wrap_width(t, size.width);
+        let w = if bc.max.width.is_finite() { bc.max.width } else { 480.0 };
+        let wrap_w = self.wrap_width(&t, w);
+        let h = if let Some((min_lines, max_lines)) = self.opts.auto_height {
+            let min_h = (min_lines as f64 * self.line_h + self.opts.padding * 2.0).round();
+            let max_h = (max_lines as f64 * self.line_h + self.opts.padding * 2.0).round();
+            let mut total = self.opts.padding * 2.0;
+            let preedit = cx.state::<EditorState>().preedit.clone();
+            let focused = cx.state::<EditorState>().focused;
+            let head = self.snap.selection.head.min(self.snap.rope.len_chars());
+            let caret_line = self.snap.rope.char_to_line(head);
+            for line in 0..lines {
+                let p = if line == caret_line { preedit.as_str() } else { "" };
+                let laid = self.lay(&t, cx.env.text, line, wrap_w, p, focused);
+                total += laid.h;
+                if total >= max_h {
+                    break;
+                }
+            }
+            let desired = total.clamp(min_h, max_h);
+            if bc.max.height.is_finite() {
+                desired.min(bc.max.height).max(bc.min.height)
+            } else {
+                desired.max(bc.min.height)
+            }
+        } else if bc.max.height.is_finite() {
+            bc.max.height
+        } else {
+            320.0
+        };
+        let size = Size::new(w, h);
+        self.size = size;
+        let width = wrap_w;
+        let t = &t;
         let st = cx.state::<EditorState>();
         let focused = st.focused;
         let preedit = st.preedit.clone();
@@ -1372,9 +1495,17 @@ impl Widget for EditorWidget {
                 }
             }
             EditCommand::Paste | EditCommand::PasteAsPlainText => match cx.clipboard_text() {
-                Some(t) if self.editable() => {
+                Some(t) if self.editable() && !t.is_empty() => {
                     self.edit(cx, EditorAction::Paste(t));
                     true
+                }
+                _ if self.editable() => {
+                    if let Some(m) = &self.on_paste_non_text {
+                        cx.emit(m);
+                        true
+                    } else {
+                        false
+                    }
                 }
                 _ => false,
             },

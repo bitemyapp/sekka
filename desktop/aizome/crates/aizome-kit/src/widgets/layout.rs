@@ -422,6 +422,7 @@ pub(crate) struct ContainerStyle {
     pub padding: Padding,
     pub fill: Option<Tone>,
     pub edge: Option<(Edge, Sides)>,
+    pub left_bar: Option<(Edge, f64)>,
     pub bevel: bool,
     pub floating: bool,
     pub align_x: Align,
@@ -459,6 +460,13 @@ impl<Msg> Container<Msg> {
     /// A 1pt edge along some sides.
     pub fn edges(mut self, edge: Edge, sides: Sides) -> Self {
         self.style.edge = Some((edge, sides));
+        self
+    }
+
+    /// A vertical accent bar along the left edge (for quoted replies,
+    /// unread/active rails, or callouts), independent of `.border(..)`.
+    pub fn left_bar(mut self, edge: Edge, width: f64) -> Self {
+        self.style.left_bar = Some((edge, width.max(0.0)));
         self
     }
 
@@ -571,6 +579,11 @@ impl Widget for ContainerWidget {
                 }
             }
         }
+        if let Some((edge, width)) = s.left_bar
+            && width > 0.0
+        {
+            draw::left(cx.canvas, r, edge.color(t), width);
+        }
         if s.bevel {
             let inset = if s.edge.is_some_and(|(_, sd)| sd.top) { 1.0 } else { 0.0 };
             let side = if s.edge.is_some_and(|(_, sd)| sd == Sides::ALL) { 1.0 } else { 0.0 };
@@ -580,11 +593,21 @@ impl Widget for ContainerWidget {
 
     fn hash(&self, h: &mut PaintHasher) {
         let s = &self.style;
-        h.add(&(s.fill.is_some(), s.bevel, s.floating, s.clip, s.edge.map(|(_, sd)| sd)));
+        h.add(&(
+            s.fill.is_some(),
+            s.bevel,
+            s.floating,
+            s.clip,
+            s.edge.map(|(_, sd)| sd),
+            s.left_bar.map(|(_, w)| w.to_bits()),
+        ));
         if let Some(f) = s.fill {
             f.hash(h);
         }
         if let Some((e, _)) = s.edge {
+            e.hash(h);
+        }
+        if let Some((e, _)) = s.left_bar {
             e.hash(h);
         }
     }

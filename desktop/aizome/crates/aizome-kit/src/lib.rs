@@ -86,7 +86,7 @@ pub use widgets::panes::{
     caption, form_row, form_section, sidebar_item, sidebar_layout, split, status_bar, status_text, toolbar,
     toolbar_separator,
 };
-pub use widgets::scroll::{Direction, list, scroll, virtual_list};
+pub use widgets::scroll::{Direction, ScrollEdges, list, scroll, virtual_list};
 pub use widgets::table::{Column, TreeItem, table, tree};
 pub use widgets::text_editor::{FindRequest, text_editor};
 pub use widgets::text_field::{search_field, text_field};
@@ -106,10 +106,10 @@ pub mod prelude {
         Alert, Align, AppInfo, Color, Column, Cx, DragEvent, DragId, DragSource, DropAction, Dropped, Edge,
         EditorAction, EditorContent, Element, FileDialog, FindRequest, Fit, FontSpec, Icon, Image, Layoutable, Length,
         Menu, MenuBar, MenuItem, MenuPlacement, MenuRole, MenuStyle, Padding, Point, PositiveStep, Program, Rect, Role,
-        Shortcut, ShortcutKey, Sides, Size, Span, Theme, TimerHandle, Tone, TreeItem, ValueRange, Vec2, WindowKey,
-        WindowKind, WindowSpec, badge, button, canvas, caption, checkbox, container, context_menu, divider, dropdown,
-        form_row, form_section, icon, icon_button, image, keycap, list, menu_view, meter, mouse_area, popover,
-        progress, progress_indeterminate, radio, rich_text, scroll, search_field, segmented, segmented_icons,
+        ScrollEdges, Shortcut, ShortcutKey, Sides, Size, Span, Theme, TimerHandle, Tone, TreeItem, ValueRange, Vec2,
+        WindowKey, WindowKind, WindowSpec, badge, button, canvas, caption, checkbox, container, context_menu, divider,
+        dropdown, form_row, form_section, icon, icon_button, image, keycap, list, menu_view, meter, mouse_area,
+        popover, progress, progress_indeterminate, radio, rich_text, scroll, search_field, segmented, segmented_icons,
         sidebar_item, sidebar_layout, slider, space, spacer, split, status_bar, status_text, stepper, table, text,
         text_editor, text_field, toggle, toolbar, toolbar_separator, tooltip, tree, video_surface, virtual_list,
     };
