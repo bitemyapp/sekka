@@ -1,6 +1,7 @@
-# Aizu (bitemyapp/Signal-Desktop, branch `aizome`), Aizome's third-party native
-# Wayland Signal client, built against Aizome's widget kit and Sukumo from
-# desktop/aizome and backed by Signal-Desktop's official headless Node 24 core.
+# Aizu (bitemyapp/Signal-Desktop, branch `aizome`), Aizome's pure-Rust
+# third-party native Wayland Signal client, built against Aizome's widget kit
+# and Sukumo from desktop/aizome directly on official signalapp/libsignal and
+# libsqlcipher (zero Node.js, zero V8, zero Electron).
 {
   pkgs,
   aizu,
@@ -10,9 +11,7 @@ let
   inherit (pkgs) lib;
   signalPkg = builtins.fromJSON (builtins.readFile "${aizu}/package.json");
   signalVersion = signalPkg.version;
-  hostArch = if pkgs.stdenv.hostPlatform.isAarch64 then "arm64" else "x64";
   rev = aizu.rev or "(not a Git revision)";
-  buildEpoch = toString (aizu.lastModified or 1796400000);
 
   # Narrow Aizome + Sukumo fileset so changes to unrelated Aizome apps do not
   # rebuild Aizu. Mirrors nix/uta.nix.
@@ -29,93 +28,21 @@ let
     ];
   };
 
-  pnpmDeps = pkgs.fetchPnpmDeps {
-    pname = "aizome-aizu-core";
-    version = signalVersion;
-    src = aizu;
-    pnpm = pkgs.pnpm_11;
-    fetcherVersion = 5;
-    hash = "sha256-FHwvbbpkvgpbobL9JqhuUuyCOzXMD1oiWbN8Sh3D9Lk=";
-  };
-
-  # Headless Signal-Desktop core bundle (Rolldown CJS chunks + lean Linux
-  # node_modules for @signalapp/libsignal-client, @signalapp/sqlcipher,
-  # google-libphonenumber, and node-gyp-build).
-  core = pkgs.stdenvNoCC.mkDerivation {
-    pname = "aizome-aizu-core";
-    version = signalVersion;
-    src = aizu;
-    inherit pnpmDeps;
-
-    nativeBuildInputs = [
-      pkgs.nodejs_24
-      pkgs.pnpm_11
-      pkgs.pnpmConfigHook
-    ];
-
-    pnpmInstallFlags = [ "--ignore-scripts" ];
-    SOURCE_DATE_EPOCH = buildEpoch;
-
-    buildPhase = ''
-      runHook preBuild
-      export SOURCE_DATE_EPOCH=${buildEpoch}
-      pnpm run build:protobuf
-      pnpm run get-expire-time
-      pnpm run build:compact-locales
-      pnpm run build:emoji-data
-      ./node_modules/.bin/rolldown -c aizome/core/rolldown.config.mjs
-      runHook postBuild
-    '';
-
-    installPhase = ''
-      runHook preInstall
-      mkdir -p $out/dist $out/config $out/build $out/_locales/en $out/node_modules/@signalapp
-
-      cp -r aizome/core/dist/. $out/dist/
-      cp package.json $out/package.json
-      cp -r config/. $out/config/
-      cp build/emoji-data.json $out/build/emoji-data.json
-      cp -r _locales/en/. $out/_locales/en/
-
-      # Dereference pnpm symlinks and keep only the target Linux arch prebuilds.
-      cp -rL node_modules/@signalapp/libsignal-client $out/node_modules/@signalapp/libsignal-client
-      cp -rL node_modules/@signalapp/sqlcipher $out/node_modules/@signalapp/sqlcipher
-      cp -rL node_modules/google-libphonenumber $out/node_modules/google-libphonenumber
-
-      ngb=$(find node_modules/.pnpm -maxdepth 3 -path "*/node_modules/node-gyp-build" -type d | head -n 1)
-      test -n "$ngb"
-      cp -rL "$ngb" $out/node_modules/node-gyp-build
-
-      for pkg in libsignal-client sqlcipher; do
-        pre="$out/node_modules/@signalapp/$pkg/prebuilds"
-        if [ -d "$pre" ]; then
-          for d in "$pre"/*; do
-            if [ "$(basename "$d")" != "linux-${hostArch}" ]; then
-              rm -rf "$d"
-            fi
-          done
-        fi
-        # Clean broken/pnpm-local .bin shims inside copied packages.
-        rm -rf "$out/node_modules/@signalapp/$pkg/node_modules"
-      done
-
-      runHook postInstall
-    '';
-  };
-
-  # Layout matching aizome/Cargo.toml's sibling path to sekka-aizome-kit
-  # without modifying upstream Signal-Desktop files.
+  # Layout matching aizome/Cargo.toml's sibling path to sekka-aizome-kit and
+  # aizu-core/build.rs's relative path to Signal-Desktop/protos/*.proto.
   rustSource = pkgs.runCommand "aizome-aizu-source" { } ''
     mkdir -p $out/Signal-Desktop $out/sekka-aizome-kit/desktop
     cp -r ${aizu}/aizome $out/Signal-Desktop/aizome
+    cp -r ${aizu}/protos $out/Signal-Desktop/protos
     cp -r ${aizome} $out/sekka-aizome-kit/desktop/aizome
-    chmod -R u+w $out/Signal-Desktop/aizome/core
-    ln -sfn ${core}/dist $out/Signal-Desktop/aizome/core/dist
   '';
 
   kitHashes = import ../desktop/aizome/nix/cargo-output-hashes.nix;
   outputHashes = {
+    "attest-0.1.0" = "sha256-GL/OWYezuSWWYw6gsa4NbDnkyC0Sd59mBq01A+ICpg0=";
+    "boring-5.4.0" = "sha256-tCFdD61IJhQAhH6+JHrEkrDTYPwRoT8BZhuyHSV4Rbk=";
     "moxcms-0.8.1" = kitHashes."moxcms-0.8.1";
+    "spqr-1.7.0" = "sha256-Mpz07GU97srEZMDo/tZJPDIH484oYWuXqdIu+/uNWRU=";
     "zune-core-0.5.3" = kitHashes."zune-jpeg-0.5.16-rc3";
   };
 
@@ -138,17 +65,24 @@ let
   note = pkgs.writeText "aizome-aizu-SOURCE" ''
     Aizu for Signal, as Sekka builds it
 
-    Aizu is Aizome's third-party native Wayland Signal client and is distributed
-    under AGPL-3.0-only; see LICENSE beside this file.
+    Aizu is Aizome's pure-Rust third-party native Wayland Signal client and is
+    distributed under AGPL-3.0-only; see LICENSE beside this file.
 
     Source: https://github.com/bitemyapp/Signal-Desktop at revision ${rev}
     (Nix: github:bitemyapp/Signal-Desktop/${rev}, ${aizu.narHash or "no narHash"}),
-    based on upstream Signal Desktop v${signalVersion}.
+    consuming Signal protobuf schemas from upstream v${signalVersion} and
+    official signalapp/libsignal + libsqlcipher in-process (zero Node.js).
 
     Sekka (https://github.com/bitemyapp/sekka) builds it via nix/aizu.nix
     against Aizome's widget kit and Sukumo from Sekka's desktop/aizome.
     From that Sekka revision, `nix build .#aizu.source` collects these sources.
   '';
+
+  runtimeLibs = [
+    pkgs.sqlcipher
+    pkgs.fontconfig
+    pkgs.wayland
+  ];
 in
 pkgs.rustPlatform.buildRustPackage {
   pname = "aizome-aizu";
@@ -162,18 +96,28 @@ pkgs.rustPlatform.buildRustPackage {
   };
 
   nativeBuildInputs = [
+    pkgs.cmake
+    pkgs.git
+    pkgs.llvmPackages.clang
     pkgs.makeWrapper
-    pkgs.nodejs_24
+    pkgs.perl
+    pkgs.pkg-config
+    pkgs.protobuf
   ];
+
+  buildInputs = [
+    pkgs.sqlcipher
+  ];
+
+  dontUseCmakeConfigure = true;
+  LIBCLANG_PATH = "${pkgs.llvmPackages.libclang.lib}/lib";
+  PROTOC = "${pkgs.protobuf}/bin/protoc";
+  SQLCIPHER_LIB_DIR = "${pkgs.sqlcipher}/lib";
+  SQLCIPHER_INCLUDE_DIR = "${pkgs.sqlcipher}/include/sqlcipher";
 
   AIZOME_FONT_DIR = fonts;
   SIDESTEP_BACKEND = "null";
-  AIZU_NODE_BIN = "${pkgs.nodejs_24}/bin/node";
-  AIZU_ASSETS_ROOT = "${core}";
-  LD_LIBRARY_PATH = lib.makeLibraryPath [
-    pkgs.fontconfig
-    pkgs.wayland
-  ];
+  LD_LIBRARY_PATH = lib.makeLibraryPath runtimeLibs;
 
   postInstall = ''
     ln -sfn aizome-aizu $out/bin/aizome-signal
@@ -182,28 +126,22 @@ pkgs.rustPlatform.buildRustPackage {
     install -Dm644 ${aizu}/LICENSE $out/share/doc/aizome-aizu/LICENSE
     install -Dm644 ${note} $out/share/doc/aizome-aizu/SOURCE
     wrapProgram $out/bin/aizome-aizu \
-      --set AIZU_NODE_BIN ${pkgs.nodejs_24}/bin/node \
-      --set AIZU_CORE_DIR ${core}/dist \
-      --set AIZU_ASSETS_ROOT ${core} \
-      --prefix LD_LIBRARY_PATH : ${lib.makeLibraryPath [
-        pkgs.fontconfig
-        pkgs.wayland
-      ]} \
+      --prefix LD_LIBRARY_PATH : ${lib.makeLibraryPath runtimeLibs} \
       --set-default AIZOME_FONT_DIR ${fonts}
   '';
 
   passthru = {
-    inherit core source;
+    inherit source;
   };
 
   meta = {
-    description = "Aizome's third-party native Wayland Signal client";
-    homepage = "https://github.com/bitemyapp/Signal-Desktop";
+    description = "Aizome's pure-Rust third-party native Wayland Signal client";
+    homepage = "https://github.com/bitemyapp/Signal-Desktop/tree/aizome/aizome";
     license = lib.licenses.agpl3Only;
+    mainProgram = "aizome-aizu";
     platforms = [
       "x86_64-linux"
       "aarch64-linux"
     ];
-    mainProgram = "aizome-aizu";
   };
 }
