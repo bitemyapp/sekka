@@ -170,6 +170,14 @@ pub enum ToplevelRequest {
     Activate {
         valid: bool,
     },
+    /// A mapped client asked to resize itself (e.g. X11 `ConfigureRequest`
+    /// width/height from `xterm`, VST3 editors, or expanding dialogs). Honored
+    /// only for free (non-Fill/Fullscreen/Split) active windows, clamped to
+    /// the usable area; position (`x`/`y`) is never honored.
+    ClientResize {
+        w: i32,
+        h: i32,
+    },
     /// The client set or changed its decoration mode.
     Decorations,
 }

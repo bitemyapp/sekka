@@ -86,10 +86,38 @@ impl Actions for State {
     /// Focuses a window (or nothing): the model, keyboard focus, activated
     /// states, decorations and IPC.
     fn focus_window(&mut self, id: Option<WinId>) {
+        // If an X11 parent has a shown `_NET_WM_STATE_MODAL` transient child
+        // (e.g. VLC's first-run dialog mapped before its parent, or clicking a
+        // modal-blocked main window), raise the parent + modal stack together
+        // and focus the topmost modal child instead of the blocked parent.
+        let modal_target = id.and_then(|target| {
+            let l = self.lg.r();
+            let mut cur = target;
+            let mut redirected = None;
+            for _ in 0..8 {
+                let modal_child = l.wm.shown_stacking().into_iter().rev().find(|&c| {
+                    l.wm.get(c).is_some_and(|w| w.parent == Some(cur))
+                        && self.az.windows.get(&c).and_then(|m| m.x11()).is_some_and(|x| x.is_modal())
+                });
+                match modal_child {
+                    Some(child) => {
+                        cur = child;
+                        redirected = Some(child);
+                    }
+                    None => break,
+                }
+            }
+            redirected
+        });
         let l = self.lg.m();
         let prev = l.wm.focused();
         let desk = l.wm.current_desk();
-        l.wm.focus(id);
+        if let (Some(parent), Some(child)) = (id, modal_target) {
+            l.wm.raise(parent);
+            l.wm.focus(Some(child));
+        } else {
+            l.wm.focus(id);
+        }
         let now = l.wm.focused();
         // A window on another display takes the focus there.
         if l.wm.current_desk() != desk {
@@ -1208,6 +1236,28 @@ pub fn toplevel_request(st: &mut State, id: WinId, req: ToplevelRequest) {
                     w.urgent = true;
                 }
                 l.window_changed(id);
+            }
+        }
+        ToplevelRequest::ClientResize { w: req_w, h: req_h } => {
+            let eligible = {
+                let l = st.lg.r();
+                l.wm.get(id).is_some_and(|win| win.placement == Placement::Free)
+                    && l.wm.is_group_active(id)
+                    && !st.az.seat.get_pointer().is_some_and(|p| p.is_grabbed())
+            };
+            if !eligible {
+                return;
+            }
+            let (usable, insets) = st.usable_for(id);
+            let max_w = (usable.w - insets.left - insets.right).max(1);
+            let max_h = (usable.h - insets.top - insets.bottom).max(1);
+            let new_w = req_w.clamp(1, max_w);
+            let new_h = req_h.clamp(1, max_h);
+            let Some(old) = st.lg.r().wm.get(id).map(|w| w.rect) else { return };
+            let desired = crate::wm::fit_into(Rect::new(old.x, old.y, new_w, new_h), usable, insets);
+            if desired != old {
+                st.lg.m().wm.fit_rect(id, desired);
+                after_placement(st, id, Some(old), desired);
             }
         }
         ToplevelRequest::Decorations => st.configure(id),
