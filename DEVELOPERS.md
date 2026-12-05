@@ -975,6 +975,48 @@ previous package and profile defaults without undoing user preferences.
 
 ## Sources and installed-system updates
 
+The catalog's `installer/genkan/rust/src/keyring.nix` supplies the Chromium
+and Electron keyring launchers, both for installed packages and the ISO's
+application cache. Signal uses a profile-aware policy
+(`installer/genkan/rust/src/signal-keyring.sh`) that reads only
+`safeStorageBackend` from `config.json` and selects that backend before
+Electron starts:
+
+- Fresh profiles (and legacy plaintext `key`-only profiles) use
+  `--password-store=gnome-libsecret` in every desktop, Plasma included, so
+  Sekka never creates new `kwallet6`- or `basic_text`-pinned profiles.
+- Existing profiles preserve their recorded backend (`gnome_libsecret`,
+  `kwallet6`, `kwallet5`, `kwallet`, or `basic_text`) across desktops. The
+  launcher never migrates keys or rewrites `config.json` or `sql/db.sqlite`.
+- Explicit `--password-store` arguments win. `--user-data-dir` and
+  `XDG_CONFIG_HOME` are respected; custom `NODE_CONFIG` launches, unknown
+  backends, `encryptedKey` without `safeStorageBackend`, and malformed metadata
+  are left to Signal.
+- A D-Bus keyring is selected only when its service (`org.freedesktop.secrets`,
+  `org.kde.kwalletd6`, `org.kde.kwalletd5`, or `org.kde.kwalletd`) is running
+  or activatable on the session bus, checked via `systemdMinimal`'s `busctl`
+  with a 2-second timeout (adding zero extra systemd closure over
+  `signal-desktop`, and no KWallet/Qt closure on non-Plasma systems). Electron
+  otherwise reports a forced `--password-store` as selected even when the
+  daemon is absent, causing Signal's `getSQLKey` to throw "Can't decrypt
+  database key" and show the generic error dialog with "Delete and Restart".
+  Leaving the flag unset routes Signal to its non-destructive backend-mismatch
+  error instead.
+
+`nix build .#checks.x86_64-linux.signal-keyring` exercises the packaged
+launcher, shellcheck cleanliness, closure bounds (no full `systemd` or
+`kwallet`), desktop entry substitution, hung-bus timeout, and every profile
+metadata edge case against private D-Bus sessions.
+`nix build .#checks.x86_64-linux.signal-startup` runs the real packaged
+`signal-desktop` binary in a disposable NixOS VM with Sekka's patched
+`gnome-keyring` (`nix/vm-keyring.nix`, `tests/vm_helpers.py`) and no KWallet
+installed, verifying fresh `gnome_libsecret` (`v11`) initialization in Aizome,
+cross-desktop reopening in KDE and Tatami, seamless migration of an existing
+unwrapped Aizome plaintext-key profile to `gnome_libsecret`, safe
+backend-mismatch handling for an unreachable
+`kwallet6` profile, and zero coredumps. These are component and VM checks, not
+ISO or physical-hardware qualification.
+
 The root lock retains distinct base-system and application Nixpkgs inputs, plus Determinate Nix, FlakeHub CLI, AI applications, and upstream oh-my-pi. First-party code comes directly from this checkout.
 
 The `omp` input tracks upstream oh-my-pi's `main` branch, including unreleased

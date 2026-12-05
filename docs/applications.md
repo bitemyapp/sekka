@@ -159,8 +159,15 @@ Chromium, Chrome, ChatGPT, Claude, VS Code, Obsidian, Discord and Slack start wi
 (`installer/genkan/rust/src/keyring.nix`). They keep a sign-in across launches
 and logins, and what they sealed with the fixed key still opens.
 
-- **Signal** is left out: it records the keyring it used and stops if that
-  changes.
+- **Signal** records the keyring it used and won't open its messages if that
+  changes, so its launcher selects the backend recorded in the profile when
+  that service is available on the session bus, and uses GNOME Keyring for
+  new profiles in every desktop, Plasma included. Non-Plasma systems do not
+  install KWallet. If a profile created under Plasma (`kwallet6`) is opened
+  after Plasma is removed, the launcher leaves `--password-store` unset so
+  Signal reports the missing keyring instead of offering "Delete and Restart"
+  (choosing "Delete and Restart" in any Signal error removes your messages
+  from this computer). The launcher never moves or rewrites keys or databases.
 - **Bitwarden** reaches the keyring by itself.
 - **Antigravity** is left out: `agy` refuses a flag it doesn't know, and the
   desktop app makes no use of `safeStorage`.
