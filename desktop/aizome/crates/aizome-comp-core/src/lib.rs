@@ -150,6 +150,12 @@ pub fn run() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    // wayland-backend's pure-Rust server caps each client's outgoing buffer at
+    // 4096 bytes by default (wayland-backend rs/mod.rs DEFAULT_MAX_BUFFER_SIZE),
+    // silently disconnecting a client that briefly stops reading under high-rate
+    // input (e.g. a 1000 Hz mouse). Raise it to 1 MiB before accepting clients,
+    // matching niri, sway, labwc, cage, and Hyprland.
+    display.handle().set_default_max_buffer_size(1024 * 1024);
 
     // The command line or AIZOME_RENDERER, else the settings' choice.
     let mut opts = opts;
