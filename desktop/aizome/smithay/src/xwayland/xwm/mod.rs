@@ -627,6 +627,9 @@ pub struct X11Wm {
     pub(super) focus_release: FocusReleaseHandle,
     focus_release_token: Option<RegistrationToken>,
     x11_source_token: Option<RegistrationToken>,
+    offer_expiry_ping: ping::Ping,
+    offer_expiry_ping_token: Option<RegistrationToken>,
+    offer_expiry_timer_token: Option<RegistrationToken>,
 
     span: tracing::Span,
 }
@@ -1034,6 +1037,26 @@ impl X11Wm {
             handle.insert_source(focus_release_source, move |_, _, _| release.dispatch())?
         };
 
+        let (offer_expiry_ping, offer_expiry_source) = ping::make_ping()?;
+        let expiry_handle = handle.downgrade();
+        let offer_expiry_ping_token = handle.insert_source(offer_expiry_source, move |_, _, data| {
+            let Some(lh) = expiry_handle.upgrade() else { return };
+            let Some(xwm) = data.try_xwm_state(id) else { return };
+            if let Some(prev) = xwm.offer_expiry_timer_token.take() {
+                lh.remove(prev);
+            }
+            let timer = calloop::timer::Timer::from_duration(dnd::OFFER_FINISH_TIMEOUT);
+            if let Ok(token) = lh.insert_source(timer, move |_, _, data: &mut D| {
+                if let Some(xwm) = data.try_xwm_state(id) {
+                    xwm.offer_expiry_timer_token = None;
+                    xwm.dnd.expire_stale_offer();
+                }
+                calloop::timer::TimeoutAction::Drop
+            }) {
+                xwm.offer_expiry_timer_token = Some(token);
+            }
+        })?;
+
         drop(_guard);
         let event_handle = handle.downgrade();
         let dh = dh.clone();
@@ -1073,18 +1096,32 @@ impl X11Wm {
             focus_release,
             focus_release_token: Some(focus_release_token),
             x11_source_token: Some(x11_source_token),
+            offer_expiry_ping,
+            offer_expiry_ping_token: Some(offer_expiry_ping_token),
+            offer_expiry_timer_token: None,
             span,
         };
         Ok(wm)
     }
 
-    /// Cleanly unregister the X11 event source, focus-release ping source, and all
-    /// in-flight selection/DnD calloop transfer sources before dropping `X11Wm`.
+    pub(super) fn arm_offer_expiry(&self) {
+        self.offer_expiry_ping.ping();
+    }
+
+    /// Cleanly unregister the X11 event source, focus-release ping source, offer
+    /// expiry timer, and all in-flight selection/DnD calloop transfer sources
+    /// before dropping `X11Wm`.
     pub fn unregister<D>(&mut self, handle: &LoopHandle<'_, D>) {
         if let Some(token) = self.x11_source_token.take() {
             handle.remove(token);
         }
         if let Some(token) = self.focus_release_token.take() {
+            handle.remove(token);
+        }
+        if let Some(token) = self.offer_expiry_ping_token.take() {
+            handle.remove(token);
+        }
+        if let Some(token) = self.offer_expiry_timer_token.take() {
             handle.remove(token);
         }
         self.clipboard.destroy_all(handle);
@@ -2876,8 +2913,12 @@ where
                 }
                 // Dnd events incoming
                 x if x == xwm.atoms.XdndStatus => {
-                    xwm.dnd
-                        .handle_status(msg.data, &xwm.atoms, xwm.client_scale.clone());
+                    if xwm
+                        .dnd
+                        .handle_status(msg.data, &xwm.atoms, xwm.client_scale.clone())
+                    {
+                        xwm.arm_offer_expiry();
+                    }
                 }
                 x if x == xwm.atoms.XdndFinished => {
                     xwm.dnd.handle_finished(msg.data);
@@ -2890,7 +2931,9 @@ where
                     drop(_guard);
                     let seats = state.seat_state().seats.clone();
                     for seat in seats {
-                        if let Some(pointer) = seat.get_pointer() {
+                        if let Some(pointer) = seat.get_pointer()
+                            && pointer.is_grabbed()
+                        {
                             pointer.frame(state);
                         }
                     }

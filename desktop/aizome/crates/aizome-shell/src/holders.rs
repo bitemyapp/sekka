@@ -187,8 +187,8 @@ pub fn unit_of_cgroup(cgroup: &str) -> Option<&str> {
 }
 
 impl Known<'_> {
-    /// A window of process `pid`'s own. An X11 app has none: its windows
-    /// are xwayland-satellite's on the Wayland side.
+    /// A window of process `pid`'s own (including local X11 windows, whose
+    /// real client PID is resolved via XRes under native XWayland).
     fn window_of(&self, pid: Pid) -> Option<&WindowInfo> {
         let pid = pid.to_ipc()?;
         self.wm.most_recent_window_matching(|w| w.pid == Some(pid))
@@ -240,7 +240,8 @@ impl Known<'_> {
                 (entry.map_or(Icon::AppWindow, |e| catalog::glyph_by_category(&e.categories)), Hue::Text2)
             });
         // The window to bring forward: its own, else the one a switch to
-        // the app would pick (an X11 app's, which satellite holds).
+        // the app would pick (e.g. a sandboxed or multi-process helper whose
+        // bus caller PID differs from the window's PID).
         let window = window.or_else(|| entry.and_then(|e| self.wm.app_window_to_activate(e.app_id(), self.apps)));
         Holder {
             key,
@@ -634,8 +635,9 @@ mod tests {
         wm
     }
 
-    /// xwayland-satellite's process, which has every X11 app's windows.
-    const SATELLITE: i32 = 900;
+    /// Separate helper/sandbox PID that doesn't match the app's own bus caller
+    /// PID (exercises the `app_window_to_activate` fallback).
+    const OTHER_PID: i32 = 900;
     const SHELL: u32 = 700;
 
     fn inhibitor(window: Option<WindowId>, pid: i32) -> IdleInhibitorInfo {
@@ -732,7 +734,7 @@ mod tests {
         let wm = wm(vec![
             window(1, "mpv", "Test Pattern - mpv", 2600),
             window(2, "org.aizome.Utsushi", "Test Pattern", 2700),
-            window(3, "vlc", "Test Pattern - VLC media player", SATELLITE),
+            window(3, "vlc", "Test Pattern - VLC media player", 2100),
             window(4, "firefox", "A Talk — Mozilla Firefox", 2200),
         ]);
         let holders = merged(
@@ -751,13 +753,12 @@ mod tests {
             ]
         );
         let by_name = |name: &str| holders.iter().find(|h| h.name == name).unwrap();
-        // Each can be reached: its own window, or for the X11 app the one
-        // a switch to it would show (satellite has it on the Wayland side).
+        // Each can be reached by its own window (including X11 VLC via its
+        // real XRes PID) and found in Myaku by its own process.
         assert_eq!(by_name("mpv Media Player").window, Some(1));
         assert_eq!(by_name("Utsushi").window, Some(2));
         assert_eq!(by_name("VLC media player").window, Some(3));
         assert_eq!(by_name("Firefox").window, Some(4));
-        // And found in Myaku by its own process, never satellite's.
         assert_eq!(by_name("VLC media player").pid, Pid::new(2100));
         assert_eq!(by_name("mpv Media Player").pid, Pid::new(2600));
         assert_eq!(by_name("VLC media player").key, HolderKey::Entry("vlc.desktop".into()));
@@ -785,9 +786,10 @@ mod tests {
 
     #[test]
     fn a_program_path_is_not_shown_where_a_name_can_be_found() {
-        // Chromium as an X11 client: no window of its own process, and its
-        // program's path for a name. Its desktop entry runs that program.
-        let wm = wm(vec![window(6, "chromium-browser", "video.html - Chromium", SATELLITE)]);
+        // Multi-process or sandboxed caller whose bus PID differs from the
+        // window's PID, and its program's path for a name. Its desktop entry
+        // runs that program and resolves the window to activate.
+        let wm = wm(vec![window(6, "chromium-browser", "video.html - Chromium", OTHER_PID)]);
         let chromium = "/nix/store/abc-chromium-142/libexec/chromium/chromium";
         let holders = merged(&wm, &[], &bus(&[(":1.70", 2300, chromium, "Video Wake Lock")]));
         assert_eq!(rows(&holders), [row("Chromium", "Video Wake Lock")]);
@@ -822,7 +824,7 @@ mod tests {
 
     #[test]
     fn the_shells_own_inhibitor_and_keep_awakes_hold_are_nobodys_row() {
-        let wm = wm(vec![window(3, "vlc", "Test Pattern - VLC media player", SATELLITE)]);
+        let wm = wm(vec![window(3, "vlc", "Test Pattern - VLC media player", 2100)]);
         let on = Told { keep_awake_on: true, ..Told::default() };
         // While VLC holds on the bus the shell holds an inhibitor for it,
         // and Keep Awake is on besides: its service holds as Keep Awake.
