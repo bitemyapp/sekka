@@ -240,3 +240,44 @@ fn a_program_reveals_a_row_when_it_names_another() {
     h.send(Msg::Reveal(20));
     assert!(h.texts(w).iter().any(|t| t == "file-00020.txt"), "scrolled back up to it");
 }
+
+#[test]
+fn scrollbar_click_over_full_width_clickable_children() {
+    struct FullWidthRows {
+        clicks: usize,
+    }
+    impl Program for FullWidthRows {
+        type Msg = LongMsg;
+        fn info(&self) -> AppInfo {
+            AppInfo::new("org.aizome.FullRows", "FullRows", "Test")
+        }
+        fn launched(&mut self, cx: &mut Cx<LongMsg>) {
+            cx.open_window(WindowSpec::new("FullRows").size(300.0, 200.0));
+        }
+        fn update(&mut self, _msg: LongMsg, _cx: &mut Cx<LongMsg>) {
+            self.clicks += 1;
+        }
+        fn view(&self, _w: WindowKey) -> Element<LongMsg> {
+            let rows: Vec<Element<LongMsg>> = (0..40)
+                .map(|i| {
+                    button(format!("Row {i}"))
+                        .width(aizome_kit::Length::Fill)
+                        .on_press(LongMsg::Click)
+                        .id(format!("r{i}"))
+                        .into()
+                })
+                .collect();
+            scroll(aizome_kit::widgets::layout::column(rows).spacing(2.0).width(aizome_kit::Length::Fill)).into()
+        }
+    }
+
+    let mut h = Harness::new(FullWidthRows { clicks: 0 });
+    let w = h.window();
+    let before = h.find_id(w, "r0").unwrap().y0;
+    // Click directly on the vertical scrollbar track near the bottom: must scroll
+    // instead of activating the full-width button underneath.
+    h.click(w, Point::new(294.0, 160.0));
+    let after = h.find_id(w, "r0").unwrap().y0;
+    assert!(after < before - 100.0, "clicking scrollbar track scrolled: {before} → {after}");
+    assert_eq!(h.program().clicks, 0, "clicking scrollbar must not click child row underneath");
+}

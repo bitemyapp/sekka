@@ -168,6 +168,16 @@ impl ScrollState {
         let x = track.x0 + (track.width() - len) * (self.offset.x / (c - v)).clamp(0.0, 1.0);
         Some((track, Rect::new(x.round(), track.y0, (x + len).round(), track.y1)))
     }
+
+    /// Hit-test rectangle for the vertical bar track (matches hover & click).
+    fn v_bar_hit(&self) -> Option<Rect> {
+        self.v_bar(true).map(|(t, _)| t.inflate(4.0, 0.0))
+    }
+
+    /// Hit-test rectangle for the horizontal bar track (matches hover & click).
+    fn h_bar_hit(&self) -> Option<Rect> {
+        self.h_bar(true).map(|(t, _)| t.inflate(0.0, 4.0))
+    }
 }
 
 /// What every scrolling widget does with its [`ScrollState`].
@@ -217,18 +227,32 @@ impl Scroller {
                 if self.scroll_by(cx, d) { Status::Handled } else { Status::Ignored }
             }
             Event::PointerDown { pos, button: PointerButton::Left, .. } => {
+                let dir = self.dir;
                 let st = Scroller::state(cx);
-                if let Some((track, thumb)) = st.v_bar(true).filter(|(t, _)| t.inflate(2.0, 0.0).contains(*pos)) {
+                if dir.y()
+                    && st.v_bar_hit().is_some_and(|r| r.contains(*pos))
+                    && let Some((_, thumb)) = st.v_bar(true)
+                {
                     let grab = if thumb.contains(*pos) { pos.y - thumb.y0 } else { thumb.height() / 2.0 };
                     st.drag = Some((true, grab));
-                    let _ = track;
+                    st.hover_bar = true;
+                    st.shown_until = Some(now + LINGER);
+                    cx.capture_pointer();
                     self.drag_to(cx, *pos);
+                    self.invalidate_bars(cx);
                     return Status::Handled;
                 }
-                if let Some((_, thumb)) = st.h_bar(true).filter(|(t, _)| t.inflate(0.0, 2.0).contains(*pos)) {
+                if dir.x()
+                    && st.h_bar_hit().is_some_and(|r| r.contains(*pos))
+                    && let Some((_, thumb)) = st.h_bar(true)
+                {
                     let grab = if thumb.contains(*pos) { pos.x - thumb.x0 } else { thumb.width() / 2.0 };
                     st.drag = Some((false, grab));
+                    st.hover_bar = true;
+                    st.shown_until = Some(now + LINGER);
+                    cx.capture_pointer();
                     self.drag_to(cx, *pos);
+                    self.invalidate_bars(cx);
                     return Status::Handled;
                 }
                 Status::Ignored
@@ -238,9 +262,10 @@ impl Scroller {
                     self.drag_to(cx, *pos);
                     return Status::Handled;
                 }
+                let dir = self.dir;
                 let st = Scroller::state(cx);
-                let near = st.v_bar(true).is_some_and(|(t, _)| t.inflate(4.0, 0.0).contains(*pos))
-                    || st.h_bar(true).is_some_and(|(t, _)| t.inflate(0.0, 4.0).contains(*pos));
+                let near = (dir.y() && st.v_bar_hit().is_some_and(|r| r.contains(*pos)))
+                    || (dir.x() && st.h_bar_hit().is_some_and(|r| r.contains(*pos)));
                 if near != st.hover_bar {
                     st.hover_bar = near;
                     self.invalidate_bars(cx);
@@ -249,6 +274,7 @@ impl Scroller {
             }
             Event::PointerUp { .. } => {
                 if Scroller::state(cx).drag.take().is_some() {
+                    cx.release_pointer();
                     Scroller::state(cx).shown_until = Some(now + LINGER);
                     cx.request_tick(LINGER + Duration::from_millis(20));
                     self.invalidate_bars(cx);
@@ -458,6 +484,8 @@ impl<Msg> From<Scroll<Msg>> for Element<Msg> {
                 scroll_to_bottom: s.scroll_to_bottom,
                 preserve_top_prepend: s.preserve_top_prepend,
                 on_edge_change: s.on_edge_change,
+                v_bar_hit: None,
+                h_bar_hit: None,
             }),
             common: s.common,
             children: vec![s.child],
@@ -472,6 +500,8 @@ struct ScrollWidget {
     scroll_to_bottom: u64,
     preserve_top_prepend: u64,
     on_edge_change: Option<MsgMap<ScrollEdges>>,
+    v_bar_hit: Option<Rect>,
+    h_bar_hit: Option<Rect>,
 }
 
 impl Widget for ScrollWidget {
@@ -524,6 +554,8 @@ impl Widget for ScrollWidget {
         st.initialized = true;
         st.prev_content_height = content.height;
         st.pinned_to_bottom = st.edges().at_bottom;
+        self.v_bar_hit = if self.dir.y() { st.v_bar_hit() } else { None };
+        self.h_bar_hit = if self.dir.x() { st.h_bar_hit() } else { None };
         let offset = st.offset;
         let moved = st.moved_since_laid();
         let bars = st.bar_tracks();
@@ -546,6 +578,10 @@ impl Widget for ScrollWidget {
 
     fn clips(&self) -> bool {
         true
+    }
+
+    fn hit_children(&self, pos: Point) -> bool {
+        !self.v_bar_hit.is_some_and(|r| r.contains(pos)) && !self.h_bar_hit.is_some_and(|r| r.contains(pos))
     }
 
     fn solid(&self) -> bool {
@@ -807,6 +843,7 @@ impl<Msg> From<List<Msg>> for Element<Msg> {
             drag_out: l.drag_out,
             shown: 0..0,
             width: 0.0,
+            v_bar_hit: None,
         };
         Element::from_raw(RawElement { widget: Box::new(w), common: l.common, children: l.children })
     }
@@ -835,6 +872,7 @@ struct ListWidget {
     drag_out: Option<DragOutFn>,
     shown: std::ops::Range<usize>,
     width: f64,
+    v_bar_hit: Option<Rect>,
 }
 
 impl ListWidget {
@@ -926,6 +964,7 @@ impl Widget for ListWidget {
         if let Some(r) = self.reveal {
             st.reveal_once(r as u64, r as f64 * rh, (r + 1) as f64 * rh);
         }
+        self.v_bar_hit = st.v_bar_hit();
         let off = st.offset.y;
         let (moved, bars) = (st.moved_since_laid(), st.bar_tracks());
         if let Some(d) = moved {
@@ -992,6 +1031,10 @@ impl Widget for ListWidget {
 
     fn hit(&self) -> bool {
         true
+    }
+
+    fn hit_children(&self, pos: Point) -> bool {
+        !self.v_bar_hit.is_some_and(|r| r.contains(pos))
     }
 
     fn hover_paints(&self) -> bool {
