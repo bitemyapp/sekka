@@ -17,6 +17,7 @@
 - Added `X11Wm::is_xdnd_active()` and `X11Wm::has_active_offer()`.
 - Added `X11Wm::set_xft_dpi(dpi)` (`RESOURCE_MANAGER` non-destructive update) and batched `XSettings::set_batch` updates.
 - Flushed `set_selection_owner` in `X11Wm::new_selection(Some(...))`.
+- Fixed upstream `X11Wm::set_randr_primary_output` deafness bug: previously pushed `randr_set_output_primary`'s sequence number into `sequences_to_ignore` without a trailing X11 request or `flush()`, leaving `X11Wm` silently ignoring every subsequent X11 event from other clients (all of which carry the connection's last-processed sequence number) whenever `set_randr_primary_output` was the final WM request. Now updates `self.randr_primary` directly (already deduplicated by `Event::RandrNotify`) and flushes; also flushes `ungrab_server` in `MapRequest`/`UnmapNotify` server-grab guards.
 - Guarded `XdndEnter` `pointer.frame` poke to grabbed pointers only.
 
 ### 3. Bidirectional XDND & Nested `XdndAware` Support (`src/xwayland/xwm/dnd.rs`, `src/input/dnd/grab.rs`)
