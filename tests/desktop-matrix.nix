@@ -152,6 +152,11 @@ assert
       flake.inputs.nixpkgs.lib.hasInfix "[KSecretD]\nEnabled=false"
         system.config.environment.etc."xdg/kwalletrc".text
   );
+assert
+  !builtins.elem "plasma" system.config.calamares.desktops
+  -> !builtins.any (
+    package: flake.inputs.nixpkgs.lib.hasInfix "kwallet" (package.name or "")
+  ) system.config.services.dbus.packages;
 # Every desktop offers Tatami's wallpapers, and each starts with its own.
 assert
   builtins.elem system.config.programs.tatami.wallpapers system.config.environment.systemPackages
