@@ -26,6 +26,9 @@ aizome --build-info                      # how the core was built (what a logic 
   `WAYLAND_DISPLAY` and `DISPLAY` unset; `aizomectl screenshot` shows
   what it draws.
 - Logging: `AIZOME_LOG` (or `RUST_LOG`), e.g. `AIZOME_LOG=debug,smithay=info`.
+  Opt-in X11 client connect/disconnect auditing (enables `Xwayland -audit 4`
+  and logs PID/process/systemd unit per connection; off by default with zero
+  overhead): `AIZOME_LOG=info,smithay=warn,aizome::xwayland::clients=debug`.
 - Settings: `~/.config/aizome/settings.toml` (`--config PATH` for another),
   watched once a second and applied live (theme, focus colour, effects,
   keyboard, pointer and touchpad, outputs, Desks, key bindings, Night

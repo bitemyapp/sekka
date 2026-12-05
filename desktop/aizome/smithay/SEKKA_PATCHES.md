@@ -15,6 +15,7 @@
 - Added `X11Wm::unregister(handle)` to cleanly remove calloop sources (X11 event source, focus-release ping, offer-expiry timer, active selection/DnD transfers) before drop.
 - Added defaulted `XwmHandler::try_xwm_state(xwm_id)` so teardown and stale-`XwmId` surfaces cannot panic `xwm_state` or message reused XIDs after a restart.
 - Added `X11Wm::is_xdnd_active()` and `X11Wm::has_active_offer()`.
+- Added `X11Wm::connected_client_pids()` via `XResQueryClients` + `XResQueryClientIds` for lightweight startup/diagnostic X11 client attribution (including windowless clients).
 - Added `X11Wm::set_xft_dpi(dpi)` (`RESOURCE_MANAGER` non-destructive update) and batched `XSettings::set_batch` updates.
 - Flushed `set_selection_owner` in `X11Wm::new_selection(Some(...))`.
 - Fixed upstream `X11Wm::set_randr_primary_output` deafness bug: previously pushed `randr_set_output_primary`'s sequence number into `sequences_to_ignore` without a trailing X11 request or `flush()`, leaving `X11Wm` silently ignoring every subsequent X11 event from other clients (all of which carry the connection's last-processed sequence number) whenever `set_randr_primary_output` was the final WM request. Now updates `self.randr_primary` directly (already deduplicated by `Event::RandrNotify`) and flushes; also flushes `ungrab_server` in `MapRequest`/`UnmapNotify` server-grab guards.

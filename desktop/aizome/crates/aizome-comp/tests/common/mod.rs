@@ -115,7 +115,6 @@ impl Compositor {
             paths.extend(std::env::split_paths(&std::env::var_os("LD_LIBRARY_PATH").unwrap_or_default()));
             cmd.env("LD_LIBRARY_PATH", std::env::join_paths(paths).unwrap());
         }
-        cmd.envs(opts.env.iter().copied());
         for o in opts.outputs {
             cmd.args(["--headless-output", o]);
         }
@@ -138,6 +137,7 @@ impl Compositor {
         if opts.persons_settings {
             cmd.env_remove("XDG_CONFIG_HOME");
         }
+        cmd.envs(opts.env.iter().copied());
         let child = cmd.spawn().expect("start aizome");
         let ipc = dir.join(format!("aizome.{socket}.sock"));
         let c = Compositor { child, dir, socket, ipc, log };

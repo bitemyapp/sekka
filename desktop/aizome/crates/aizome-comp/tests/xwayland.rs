@@ -2593,6 +2593,102 @@ fn x11_urgency_hint_and_targets_deduplication() {
     }
 }
 
+#[test]
+fn x11_client_audit_logging_is_safe_by_default_and_captures_probes() {
+    let my_pid = std::process::id();
+
+    // 1) Default logging (`AIZOME_LOG=info,smithay=warn`):
+    //    - Xwayland MUST NOT be passed `-audit` (zero audit overhead for regular users).
+    //    - `X11 window manager started` still reports `initial_clients` via a single XRes snapshot.
+    //    - No `aizome::xwayland::clients` lines appear.
+    {
+        let c = Compositor::start(xwayland_opts(&[]));
+        let display = wait_display(&c);
+        let (_conn, _screen_num) = connect_x11(&display);
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !strip_ansi(&c.log_text()).contains("X11 window manager started") && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let xw_pids = find_xwayland_children(c.pid());
+        assert_eq!(xw_pids.len(), 1, "expected Xwayland child");
+        let cmdline = std::fs::read(format!("/proc/{}/cmdline", xw_pids[0])).unwrap();
+        let args: Vec<String> = cmdline
+            .split(|&b| b == 0)
+            .filter(|s| !s.is_empty())
+            .map(|s| String::from_utf8_lossy(s).into_owned())
+            .collect();
+        assert!(!args.iter().any(|a| a == "-audit"), "default mode must NOT pass -audit to Xwayland: {args:?}");
+
+        let log = strip_ansi(&c.log_text());
+        assert!(log.contains("initial_clients="), "startup log should include initial_clients snapshot:\n{log}");
+        assert!(
+            log.contains(&format!("({my_pid})")),
+            "initial_clients should identify the connecting X11 client pid={my_pid}:\n{log}"
+        );
+        assert!(
+            !log.contains("Xwayland("),
+            "initial_clients must filter out Xwayland's own internal server client:\n{log}"
+        );
+        assert!(
+            !log.contains("aizome::xwayland::clients"),
+            "default mode must not emit per-client audit logs:\n{log}"
+        );
+    }
+
+    // 2) Opt-in audit mode (`AIZOME_LOG=info,smithay=warn,aizome::xwayland::clients=debug`):
+    //    - Xwayland IS passed `-audit 4`.
+    //    - Even a windowless probe (connect + immediate drop) emits structured
+    //      connect (`first=true`, pid) and disconnect (`active_clients=0`) entries.
+    {
+        let opts = Options {
+            outputs: &["1280x800@1"],
+            renderer: Some("pixman"),
+            args: &["--with-xwayland"],
+            env: &[("AIZOME_LOG", "info,smithay=warn,aizome::xwayland::clients=debug")],
+            ..Default::default()
+        };
+        let c = Compositor::start(opts);
+        let display = wait_display(&c);
+        {
+            let (_conn, _screen_num) = connect_x11(&display);
+            // Windowless probe: drop immediately after X11 handshake.
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut saw_connect = false;
+        let mut saw_disconnect = false;
+        while Instant::now() < deadline {
+            let log = strip_ansi(&c.log_text());
+            saw_connect = log.contains("aizome::xwayland::clients")
+                && log.contains("X11 client connected")
+                && log.contains("first=true")
+                && log.contains(&format!("pid={my_pid}"));
+            saw_disconnect = log.contains("aizome::xwayland::clients")
+                && log.contains("X11 client disconnected")
+                && log.contains(&format!("pid={my_pid}"))
+                && log.contains("active_clients=0");
+            if saw_connect && saw_disconnect {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let xw_pids = find_xwayland_children(c.pid());
+        assert_eq!(xw_pids.len(), 1, "expected Xwayland child");
+        let cmdline = std::fs::read(format!("/proc/{}/cmdline", xw_pids[0])).unwrap();
+        let args: Vec<String> = cmdline
+            .split(|&b| b == 0)
+            .filter(|s| !s.is_empty())
+            .map(|s| String::from_utf8_lossy(s).into_owned())
+            .collect();
+        assert!(args.windows(2).any(|w| w == ["-audit", "4"]), "audit mode must pass `-audit 4` to Xwayland: {args:?}");
+
+        let log = strip_ansi(&c.log_text());
+        assert!(saw_connect, "expected first external X11 client connect audit line for pid={my_pid}:\n{log}");
+        assert!(saw_disconnect, "expected X11 client disconnect audit line with active_clients=0:\n{log}");
+    }
+}
+
 /// Reads `(rss_kib, pss_kib)` from `/proc/<pid>/smaps_rollup` (falls back to `status` VmRSS).
 fn proc_mem_kib(pid: u32) -> (u64, u64) {
     if let Ok(text) = std::fs::read_to_string(format!("/proc/{pid}/smaps_rollup")) {
