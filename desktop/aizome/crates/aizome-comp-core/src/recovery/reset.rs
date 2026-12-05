@@ -83,12 +83,14 @@ pub fn reset_input(state: &mut State) -> Released {
     state.lg_call((), |vt, st| (vt.quiesce)(st));
     state.az.dnd_icon = None;
 
+    let itime = smithay::backend::input::InputTime::from_millis(time);
+
     if let Some(pointer) = state.az.seat.get_pointer() {
         // Constraints on whatever has the pointer, or had it when the
         // overlay opened; they stay off until that surface is clicked.
         let held = state.az.recovery.held_constraint.take();
         r.constraint = held.is_some();
-        if let Some(surface) = pointer.current_focus().map(|f| f.0).or(held) {
+        if let Some(surface) = pointer.current_focus().and_then(|f| f.wl_surface_owned()).or(held) {
             with_pointer_constraint(&surface, &pointer, |c| {
                 if let Some(c) = c
                     && c.is_active()
@@ -102,11 +104,11 @@ pub fn reset_input(state: &mut State) -> Released {
         // Away from every surface first, so an unfinished drag and drop
         // is cancelled rather than dropped wherever the pointer is.
         let location = pointer.current_location();
-        pointer.motion(state, None, &MotionEvent { location, serial: SERIAL_COUNTER.next_serial(), time });
+        pointer.motion(state, None, &MotionEvent { location, serial: SERIAL_COUNTER.next_serial(), time: itime });
         pointer.frame(state);
         if pointer.is_grabbed() {
             r.pointer_grab = true;
-            pointer.unset_grab(state, SERIAL_COUNTER.next_serial(), time);
+            pointer.unset_grab(state, SERIAL_COUNTER.next_serial(), itime);
         }
         // Buttons the seat still holds.
         let held: Vec<u32> = state.az.forwarded_buttons.drain().collect();
@@ -114,16 +116,17 @@ pub fn reset_input(state: &mut State) -> Released {
             r.buttons += 1;
             pointer.button(
                 state,
-                &ButtonEvent { button, state: ButtonState::Released, serial: SERIAL_COUNTER.next_serial(), time },
+                &ButtonEvent { button, state: ButtonState::Released, serial: SERIAL_COUNTER.next_serial(), time: itime },
             );
         }
         pointer.frame(state);
         if pointer.is_grabbed() {
-            pointer.unset_grab(state, SERIAL_COUNTER.next_serial(), time);
+            pointer.unset_grab(state, SERIAL_COUNTER.next_serial(), itime);
         }
     }
 
     if let Some(keyboard) = state.az.seat.get_keyboard() {
+        state.az.xwayland.kb_grab = None;
         if keyboard.is_grabbed() {
             r.keyboard_grab = true;
             keyboard.unset_grab(state);
@@ -132,9 +135,14 @@ pub fn reset_input(state: &mut State) -> Released {
         held.sort_by_key(|k| k.raw());
         for key in held {
             r.keys += 1;
-            keyboard.input::<(), _>(state, key, KeyState::Released, SERIAL_COUNTER.next_serial(), time, |_, _, _| {
-                FilterResult::Forward
-            });
+            keyboard.input::<(), _>(
+                state,
+                key,
+                KeyState::Released,
+                SERIAL_COUNTER.next_serial(),
+                itime,
+                |_, _, _| FilterResult::Forward,
+            );
         }
     }
     state.az.suppressed_keys.clear();

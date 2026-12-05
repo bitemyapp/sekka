@@ -169,6 +169,21 @@ pub fn popup_items(az: &Aizome, output: &Output, scale: f64, skip_windows: bool,
     }
 }
 
+/// Override-redirect X11 windows (menus, tooltips, popups), front first,
+/// rendered above windows/popups and below drag icons and recovery overlays.
+pub fn x11_override_redirect_items(az: &Aizome, output: &Output, scale: f64, out: &mut Scene) {
+    let geo = az.output_geometry(output);
+    for x11 in az.x11_override_redirect.iter().rev() {
+        let Some(surface) = x11.wl_surface() else { continue };
+        let wgeo = x11.last_configure();
+        if !wgeo.overlaps(geo) {
+            continue;
+        }
+        let loc = (wgeo.loc - geo.loc).to_physical_precise_round(scale);
+        out.push(SceneItem::Surface { surface, loc, alpha: 1.0, kind: Kind::Unspecified });
+    }
+}
+
 /// A window's surfaces (its toplevel and subsurfaces; popups are in the
 /// popup layer), with its content's top-left at `at` (global points).
 pub fn window_item(
@@ -180,10 +195,11 @@ pub fn window_item(
     alpha: f32,
 ) -> Option<SceneItem> {
     let m = az.windows.get(&id)?;
+    let surface = m.surface()?;
     let geo = m.window.geometry();
     let loc = Point::<f64, Logical>::from((at.0 - geo.loc.x as f64 - origin.0, at.1 - geo.loc.y as f64 - origin.1));
     let loc: Point<i32, Physical> = loc.to_physical_precise_round(scale);
-    Some(SceneItem::Surface { surface: m.surface().clone(), loc, alpha, kind: Kind::Unspecified })
+    Some(SceneItem::Surface { surface, loc, alpha, kind: Kind::Unspecified })
 }
 
 /// A window's surfaces scaled into a box (overview and switcher
@@ -198,6 +214,7 @@ pub fn thumbnail_item(
     alpha: f32,
 ) -> Option<SceneItem> {
     let m = az.windows.get(&id)?;
+    let surface = m.surface()?;
     let geo = m.window.geometry();
     if geo.size.w <= 0 || geo.size.h <= 0 {
         return None;
@@ -215,7 +232,7 @@ pub fn thumbnail_item(
         Point::<f64, Logical>::from((x - origin.0, y - origin.1)).to_physical_precise_round(scale);
     let crop: Rectangle<i32, Physical> =
         Rectangle::new(target, Size::<f64, Logical>::from((w, h)).to_physical_precise_round(scale));
-    Some(SceneItem::Thumb { surface: m.surface().clone(), surface_loc, alpha, k, target, crop })
+    Some(SceneItem::Thumb { surface, surface_loc, alpha, k, target, crop })
 }
 
 fn cursor_items(az: &mut Aizome, output: &Output, scale: f64, out: &mut Scene) {

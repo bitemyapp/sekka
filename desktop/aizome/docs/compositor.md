@@ -26,6 +26,9 @@ aizome --build-info                      # how the core was built (what a logic 
   `WAYLAND_DISPLAY` and `DISPLAY` unset; `aizomectl screenshot` shows
   what it draws.
 - Logging: `AIZOME_LOG` (or `RUST_LOG`), e.g. `AIZOME_LOG=debug,smithay=info`.
+  Opt-in X11 client connect/disconnect auditing (enables `Xwayland -audit 4`
+  and logs PID/process/systemd unit per connection; off by default with zero
+  overhead): `AIZOME_LOG=info,smithay=warn,aizome::xwayland::clients=debug`.
 - Settings: `~/.config/aizome/settings.toml` (`--config PATH` for another),
   watched once a second and applied live (theme, focus colour, effects,
   keyboard, pointer and touchpad, outputs, Desks, key bindings, Night
@@ -89,11 +92,12 @@ without one). Once its Wayland socket and IPC are up the compositor:
   in `session.rs`, and a test keeps the unit's list equal to them);
 - tells systemd it's ready (`READY=1` on `$NOTIFY_SOCKET`) and starts
   `aizome-session.target` (bound to `graphical-session.target`);
-- starts `xwayland-satellite :N` (a free display, exported as `DISPLAY`)
-  and `aizome-shell` when they're on PATH, restarting them with backoff
-  (1 s doubling to 30 s, reset after a minute's run); `aizomectl reload
-  --shell` starts a new shell beside the running one, which takes over its
-  surfaces in the same frame and its notifications (`docs/reload.md`);
+- prepares native XWayland on a free `:N` display (exported as `DISPLAY`;
+  lazy socket-activated by default, `--eager-xwayland` to spawn upfront) and
+  starts `aizome-shell` when on PATH, restarting with backoff (1 s doubling
+  to 30 s, reset after a minute's run); `aizomectl reload --shell` starts a
+  new shell beside the running one, which takes over its surfaces in the same
+  frame and its notifications (`docs/reload.md`);
 - runs the command after `--`, if any.
 
 `aizome-update.path` watches `/run/current-system`: after `nixos-rebuild
@@ -537,9 +541,10 @@ connections and the way out depend on.
 | `input.rs`, `focus.rs` | Input from libinput, winit or IPC; the core's keys (VT switching, ⌃❖R, Ctrl+Alt+Del) before the logic's, a key `catch-key` waits for, and those `catch-keys` keeps over a window; keyboard focus, popup grabs, grab wrappers |
 | `keyboards.rs` | The keyboards that type, who each is, and the keymap of the one typing (its own keys from `[[input.keyboards]]`) |
 | `shell.rs`, `handlers.rs`, `popups.rs` | Surfaces, xdg-shell, layer shell, session lock and the smaller protocols; the window registry |
+| `xwayland.rs` | Native Smithay `XWayland` / `X11Wm` integration: lazy socket activation (and `--eager-xwayland`), EWMH/ICCCM window management, clipboard/primary/XDND bridging, HiDPI scale (`Xft.dpi`/`XSETTINGS`), override-redirect popups, `xwayland-keyboard-grab-v1`, `wp_pointer_warp_v1`, and XRes PID resolution |
 | `protocols/` | wlr-screencopy and ext-image-copy-capture with its output and window sources (`capture`: the streams and copies they share, wl_shm and dmabuf, per-stream damage; an output's copy draws the logic's scene), wlr foreign toplevel management, wlr output management, wlr gamma control, xdg-toplevel-icon, and the tag xdg-toplevel-tag gives a window (`toplevel_tag`) |
 | `backend/` | headless (GLES on a render node or pixman, 60 Hz pacing only while damaged), winit, udev (DRM/KMS, multi-GPU GLES or pixman dumb buffers) |
-| `recovery/` | Ctrl+Alt+Del's overlay: state, keys and actions (`mod.rs`), drawing (`view.rs`, with the core's painter), apps' processes on a thread (`procinfo.rs`, `x11.rs`), pings (`ping.rs`), Reset Input (`reset.rs`). The core calls it before the logic: the first check in `decide_key` and `pointer_button`, `pointer_moved` and `scroll` in input, `may_constrain` (pointer constraints), the first items of `State::scene`, `frame_flags` (udev), `exclusive_keyboard_target`, `handle_request`, `client_pong` and `constraint_requested`, and `start` in `run`. |
+| `recovery/` | Ctrl+Alt+Del's overlay: state, keys and actions (`mod.rs`), drawing (`view.rs`, with the core's painter), apps' processes on a thread (`procinfo.rs`), pings (`ping.rs`), Reset Input (`reset.rs`). The core calls it before the logic: the first check in `decide_key` and `pointer_button`, `pointer_moved` and `scroll` in input, `may_constrain` (pointer constraints), the first items of `State::scene`, `frame_flags` (udev), `exclusive_keyboard_target`, `handle_request`, `client_pong` and `constraint_requested`, and `start` in `run`. |
 | `watchdog.rs` | systemd's watchdog keepalive from the main loop and the stall watcher (backtrace, `stall.log`, the notice after a restart). |
 | `fallback.rs` | The window management that runs while no logic does (none loaded, or set aside after repeated panics) |
 | `text.rs`, `icons.rs`, `svg.rs`, `painter.rs`, `pieces.rs`, `cursor.rs` | Labels (Sidestep's offscreen canvas), app icons (desktop files, icon themes, resvg), the overlays' painter, decoration pieces, xcursor |

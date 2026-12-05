@@ -1,5 +1,15 @@
 # Smithay
 
+> **Prototype status (`proto/smithay-xwayland`):** The baseline policy below
+> describes `main` (Smithay 0.7.0 from crates.io, no fork). On the
+> `proto/smithay-xwayland` branch, Aizome prototypes replacing
+> `xwayland-satellite` with an in-tree hardened Smithay fork based on
+> `master@57e6972` (`desktop/aizome/smithay/`, patch list in
+> [`SEKKA_PATCHES.md`](../../../desktop/aizome/smithay/SEKKA_PATCHES.md)).
+> Merging this approach requires a project-lead decision on the fork policy
+> and `0.7.0 → master` migration options documented in
+> [Fork and upgrade options](#fork-and-upgrade-options) below.
+
 Aizome's compositor (`desktop/aizome/crates/aizome-comp-core`) is built on
 Smithay 0.7.0 from crates.io (`desktop/aizome/Cargo.toml`). Sekka carries no
 patched copy of Smithay: there's no `[patch]`, vendored source or Nix patch for
@@ -7,6 +17,41 @@ it. Where Smithay has a bug, Aizome works around it in its own code. This page
 lists those bugs, where each stands upstream, and what Aizome can drop once
 Smithay has the fix in a release that Aizome uses. Smithay hasn't released
 since 0.7.0, so "fixed upstream" here means fixed on `master` only.
+
+## Fork and upgrade options
+
+Replacing `xwayland-satellite` with native Smithay `XWayland`/`X11Wm` requires
+changes inside Smithay itself (lazy socket activation, nested `XdndAware` +
+`XdndProxy` resolution, bidirectional INCR backpressure, incoming INCR fix,
+`X11Wm::unregister`, `Xft.dpi`, and `XwmId`-safe teardown). Because Smithay
+has not cut a release since 0.7.0 and has not reviewed Sekka's upstream PRs
+(`Smithay#2265`–`#2267`, citing its AI policy), there are four options:
+
+| Option | Pros | Cons / Risks |
+| --- | --- | --- |
+| **A. In-tree vendored fork on `master@57e6972`** *(current `proto/smithay-xwayland`)* | Single-repo atomic commits; can share `aizome-typestate` directly; unlocks upstream `master` fixes (`Smithay#1963`, `#2045`, `#2213`, `image_copy_capture`) and lets Aizome carry `Smithay#2265`/`#2266`/`#2267` directly; easy to evolve into an Aizome-specific compositor library. | Reverses Sekka's no-fork policy; pulls ~500 upstream commits across DRM, renderer, and backends (requires physical-hardware + multi-GPU + NVIDIA validation before `main`); compiling `smithay` as first-party in `workspace.nix` adds it to every `aizome` Nix package build (moving it to `aizome-dependencies` avoids that when idle, at the cost of rebuilding all deps whenever `smithay/src` changes); fork unit tests are outside `desktop/aizome/Cargo.lock`. |
+| **B. External git fork (`bitemyapp/smithay`) pinned by rev** | Keeps Sekka's git tree clean; compiles once in `aizome-dependencies` so incremental `aizome` builds stay fast (~64 units); separates upstreamable Smithay commits from Sekka commits. | Two-repo lockstep workflow for every compositor fix; cannot depend on in-tree `aizome-typestate` without duplicating or publishing it; still carries the same `0.7.0 → master` hardware validation risk and long-term rebase burden. |
+| **C. Fork pinned to `0.7.0` with backported XWayland patches** | Isolates DRM/renderer/backend blast radius on physical hardware (only XWayland/DnD/selection changes). | Substantial manual backport of ~500 upstream commits' worth of `DndFocus`/`Source`, `xwayland-shell-v1`, and `wayland-server` refactoring; still requires maintaining a fork and still cannot drop the `master`-only workarounds below. |
+| **D. Keep `xwayland-satellite` on `0.7.0` (status quo)** | Zero Smithay fork maintenance; zero DRM/backend regression risk. | Keeps external bridge process + extra surface/buffer hop; X11 windows report satellite's PID instead of real XRes PIDs; bidirectional & nested-child XDND (DAW/VST3, PR #352) remains broken unless Sekka forks/patches `xwayland-satellite` instead. |
+
+### Pre-merge requirements if Option A or B is chosen
+
+1. **Hardware validation of the `0.7.0 → master` jump:** Run physical-hardware
+   checks on DRM/KMS, multi-GPU (`#277`/`#281`), NVIDIA GL fence behavior
+   (`#317`), and hardware cursor planes (`#276`/`#326`). Headless and QEMU VM
+   tests do not cover these paths.
+2. **Workarounds that become droppable on `master`:** `protocols/toplevel_icon.rs`
+   (`Smithay#1963`), `protocols/toplevel_tag.rs` (`Smithay#2045`), the IME
+   keymap limitation in `docs/compositor.md` (`Smithay#2213`), and potentially
+   `protocols/image_copy_capture.rs` (plus `Smithay#2265`/`#2266`/`#2267` if
+   applied to the fork).
+3. **Nix build & test wiring decision:** Decide whether `smithay` stays
+   first-party in `workspace.nix` (fast Smithay edits, slower Aizome-only Nix
+   builds) or moves into an Aizome-specific dependency derivation once patches
+   settle, and whether to add a dedicated Nix check derivation for
+   `aizome-comp --test xwayland`.
+
+---
 
 Checked on 2026-11-10 against Smithay's `master` at d09642cc (committed
 2026-11-09), 515 commits after 0.7.0. The patches here were made on 65aa86fa

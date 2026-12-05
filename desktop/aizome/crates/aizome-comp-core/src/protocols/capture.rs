@@ -168,7 +168,9 @@ pub fn source_serial(az: &Aizome, source: &Source) -> Option<u64> {
                     |_, _, _| true,
                 );
             };
-            commits(m.surface());
+            if let Some(surface) = m.surface() {
+                commits(&surface);
+            }
             for p in az.placed_popups().into_iter().filter(|p| p.owner == Owner::Window(*id)) {
                 commits(p.popup.wl_surface());
             }
@@ -278,11 +280,13 @@ where
                 );
             }
             let loc = Point::<i32, Logical>::from((-geo.loc.x, -geo.loc.y)).to_f64().to_physical_precise_round(scale);
-            out.extend(
-                render_elements_from_surface_tree(renderer, m.surface(), loc, scale, 1.0, Kind::Unspecified)
-                    .into_iter()
-                    .map(OutputElement::Surface),
-            );
+            if let Some(surface) = m.surface() {
+                out.extend(
+                    render_elements_from_surface_tree(renderer, &surface, loc, scale, 1.0, Kind::Unspecified)
+                        .into_iter()
+                        .map(OutputElement::Surface),
+                );
+            }
             out
         }
     };

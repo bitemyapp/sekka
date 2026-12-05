@@ -170,6 +170,14 @@ pub enum ToplevelRequest {
     Activate {
         valid: bool,
     },
+    /// A mapped client asked to resize itself (e.g. X11 `ConfigureRequest`
+    /// width/height from `xterm`, VST3 editors, or expanding dialogs). Honored
+    /// only for free (non-Fill/Fullscreen/Split) active windows, clamped to
+    /// the usable area; position (`x`/`y`) is never honored.
+    ClientResize {
+        w: i32,
+        h: i32,
+    },
     /// The client set or changed its decoration mode.
     Decorations,
 }
@@ -461,7 +469,7 @@ impl State {
         if let Some(pointer) = self.az.seat.get_pointer()
             && pointer.has_grab(serial)
         {
-            let time = self.az.start.elapsed().as_millis() as u32;
+            let time = smithay::backend::input::InputTime::from_millis(self.az.start.elapsed().as_millis() as u32);
             pointer.unset_grab(self, SERIAL_COUNTER.next_serial(), time);
         }
         self.az.cursor_override = None;

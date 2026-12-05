@@ -1,74 +1,132 @@
-//! The seat's focus target: a surface. A newtype over `WlSurface` so
-//! popup grabs (which need a target made from a popup) work.
+//! The seat's focus target: a Wayland surface or an X11 window (`X11Surface`).
+//!
+//! Having `Focus::X11(X11Surface)` lets Smithay's `X11Surface` implementations
+//! of `KeyboardTarget`, `PointerTarget`, `TouchTarget`, and `DndFocus` drive
+//! X11 input focus (`WM_TAKE_FOCUS`, `_NET_ACTIVE_WINDOW`), focus release,
+//! and bidirectional XDND automatically.
 
 use std::borrow::Cow;
+use std::sync::Arc;
 
-use smithay::backend::input::KeyState;
+use smithay::backend::input::{InputTime, KeyState, TabletToolDescriptor};
 use smithay::backend::renderer::utils::with_renderer_surface_state;
 use smithay::desktop::{
     LayerSurface, PopupKeyboardGrab, PopupKind, PopupUngrabStrategy, WindowSurfaceType, layer_map_for_output,
 };
 use smithay::input::Seat;
+use smithay::input::dnd::{DndFocus, OfferData, Source};
 use smithay::input::keyboard::{KeyboardTarget, KeysymHandle, ModifiersState};
 use smithay::input::pointer::{
     AxisFrame, ButtonEvent, GestureHoldBeginEvent, GestureHoldEndEvent, GesturePinchBeginEvent, GesturePinchEndEvent,
     GesturePinchUpdateEvent, GestureSwipeBeginEvent, GestureSwipeEndEvent, GestureSwipeUpdateEvent, GrabStartData,
     MotionEvent, PointerGrab, PointerInnerHandle, PointerTarget, RelativeMotionEvent,
 };
+use smithay::input::tablet::{Tablet, tool as tablet_tool};
 use smithay::input::touch::{
-    DownEvent, MotionEvent as TouchMotionEvent, OrientationEvent, ShapeEvent, TouchTarget, UpEvent,
+    DownEvent, FrameMarker, MotionEvent as TouchMotionEvent, OrientationEvent, ShapeEvent, TouchTarget, UpEvent,
 };
-use smithay::reexports::wayland_server::Resource;
 use smithay::reexports::wayland_server::backend::ObjectId;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
+use smithay::reexports::wayland_server::{DisplayHandle, Resource};
 use smithay::utils::{IsAlive, Logical, Point, SERIAL_COUNTER, Serial};
 use smithay::wayland::seat::WaylandFocus;
+use smithay::wayland::selection::data_device::WlOfferData;
 use smithay::wayland::shell::wlr_layer::{KeyboardInteractivity, Layer};
+use smithay::xwayland::X11Surface;
+use smithay::xwayland::xwm::XwmOfferData;
 
 use crate::state::{Aizome, State};
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct Focus(pub WlSurface);
+pub enum Focus {
+    Wayland(WlSurface),
+    X11(X11Surface),
+}
+
+impl Focus {
+    pub fn wl_surface_owned(&self) -> Option<WlSurface> {
+        match self {
+            Focus::Wayland(s) => Some(s.clone()),
+            Focus::X11(x) => x.wl_surface(),
+        }
+    }
+
+    pub fn is_wl_surface(&self, surface: &WlSurface) -> bool {
+        match self {
+            Focus::Wayland(s) => s == surface,
+            Focus::X11(x) => x.wl_surface().as_ref() == Some(surface),
+        }
+    }
+
+    pub fn x11_surface(&self) -> Option<&X11Surface> {
+        match self {
+            Focus::X11(x) => Some(x),
+            Focus::Wayland(_) => None,
+        }
+    }
+}
 
 impl From<WlSurface> for Focus {
     fn from(s: WlSurface) -> Focus {
-        Focus(s)
+        Focus::Wayland(s)
     }
 }
 
 impl From<&WlSurface> for Focus {
     fn from(s: &WlSurface) -> Focus {
-        Focus(s.clone())
+        Focus::Wayland(s.clone())
+    }
+}
+
+impl From<X11Surface> for Focus {
+    fn from(x: X11Surface) -> Focus {
+        Focus::X11(x)
     }
 }
 
 impl From<PopupKind> for Focus {
     fn from(p: PopupKind) -> Focus {
-        Focus(p.wl_surface().clone())
+        Focus::Wayland(p.wl_surface().clone())
     }
 }
 
 impl IsAlive for Focus {
     fn alive(&self) -> bool {
-        self.0.alive()
+        match self {
+            Focus::Wayland(s) => s.alive(),
+            Focus::X11(x) => x.alive(),
+        }
     }
 }
 
 impl WaylandFocus for Focus {
     fn wl_surface(&self) -> Option<Cow<'_, WlSurface>> {
-        Some(Cow::Borrowed(&self.0))
+        match self {
+            Focus::Wayland(s) => Some(Cow::Borrowed(s)),
+            Focus::X11(x) => x.wl_surface().map(Cow::Owned),
+        }
     }
+
     fn same_client_as(&self, object_id: &ObjectId) -> bool {
-        self.0.id().same_client_as(object_id)
+        match self {
+            Focus::Wayland(s) => s.id().same_client_as(object_id),
+            Focus::X11(x) => x.same_client_as(object_id),
+        }
     }
 }
 
 impl KeyboardTarget<State> for Focus {
     fn enter(&self, seat: &Seat<State>, data: &mut State, keys: Vec<KeysymHandle<'_>>, serial: Serial) {
-        KeyboardTarget::enter(&self.0, seat, data, keys, serial)
+        match self {
+            Focus::Wayland(s) => KeyboardTarget::enter(s, seat, data, keys, serial),
+            Focus::X11(x) => KeyboardTarget::enter(x, seat, data, keys, serial),
+        }
     }
     fn leave(&self, seat: &Seat<State>, data: &mut State, serial: Serial) {
-        KeyboardTarget::leave(&self.0, seat, data, serial)
+        match self {
+            Focus::Wayland(s) => KeyboardTarget::leave(s, seat, data, serial),
+            Focus::X11(x) => KeyboardTarget::leave(x, seat, data, serial),
+        }
     }
     fn key(
         &self,
@@ -77,84 +135,345 @@ impl KeyboardTarget<State> for Focus {
         key: KeysymHandle<'_>,
         state: KeyState,
         serial: Serial,
-        time: u32,
+        time: InputTime,
     ) {
-        KeyboardTarget::key(&self.0, seat, data, key, state, serial, time)
+        match self {
+            Focus::Wayland(s) => KeyboardTarget::key(s, seat, data, key, state, serial, time),
+            Focus::X11(x) => KeyboardTarget::key(x, seat, data, key, state, serial, time),
+        }
     }
     fn modifiers(&self, seat: &Seat<State>, data: &mut State, modifiers: ModifiersState, serial: Serial) {
-        KeyboardTarget::modifiers(&self.0, seat, data, modifiers, serial)
+        match self {
+            Focus::Wayland(s) => KeyboardTarget::modifiers(s, seat, data, modifiers, serial),
+            Focus::X11(x) => KeyboardTarget::modifiers(x, seat, data, modifiers, serial),
+        }
     }
 }
 
 impl PointerTarget<State> for Focus {
     fn enter(&self, seat: &Seat<State>, data: &mut State, event: &MotionEvent) {
-        PointerTarget::enter(&self.0, seat, data, event)
+        match self {
+            Focus::Wayland(s) => PointerTarget::enter(s, seat, data, event),
+            Focus::X11(x) => PointerTarget::enter(x, seat, data, event),
+        }
     }
     fn motion(&self, seat: &Seat<State>, data: &mut State, event: &MotionEvent) {
-        PointerTarget::motion(&self.0, seat, data, event)
+        match self {
+            Focus::Wayland(s) => PointerTarget::motion(s, seat, data, event),
+            Focus::X11(x) => PointerTarget::motion(x, seat, data, event),
+        }
     }
     fn relative_motion(&self, seat: &Seat<State>, data: &mut State, event: &RelativeMotionEvent) {
-        PointerTarget::relative_motion(&self.0, seat, data, event)
+        match self {
+            Focus::Wayland(s) => PointerTarget::relative_motion(s, seat, data, event),
+            Focus::X11(x) => PointerTarget::relative_motion(x, seat, data, event),
+        }
     }
     fn button(&self, seat: &Seat<State>, data: &mut State, event: &ButtonEvent) {
-        PointerTarget::button(&self.0, seat, data, event)
+        match self {
+            Focus::Wayland(s) => PointerTarget::button(s, seat, data, event),
+            Focus::X11(x) => PointerTarget::button(x, seat, data, event),
+        }
     }
     fn axis(&self, seat: &Seat<State>, data: &mut State, frame: AxisFrame) {
-        PointerTarget::axis(&self.0, seat, data, frame)
+        match self {
+            Focus::Wayland(s) => PointerTarget::axis(s, seat, data, frame),
+            Focus::X11(x) => PointerTarget::axis(x, seat, data, frame),
+        }
     }
     fn frame(&self, seat: &Seat<State>, data: &mut State) {
-        PointerTarget::frame(&self.0, seat, data)
+        match self {
+            Focus::Wayland(s) => PointerTarget::frame(s, seat, data),
+            Focus::X11(x) => PointerTarget::frame(x, seat, data),
+        }
     }
     fn gesture_swipe_begin(&self, seat: &Seat<State>, data: &mut State, event: &GestureSwipeBeginEvent) {
-        PointerTarget::gesture_swipe_begin(&self.0, seat, data, event)
+        match self {
+            Focus::Wayland(s) => PointerTarget::gesture_swipe_begin(s, seat, data, event),
+            Focus::X11(x) => PointerTarget::gesture_swipe_begin(x, seat, data, event),
+        }
     }
     fn gesture_swipe_update(&self, seat: &Seat<State>, data: &mut State, event: &GestureSwipeUpdateEvent) {
-        PointerTarget::gesture_swipe_update(&self.0, seat, data, event)
+        match self {
+            Focus::Wayland(s) => PointerTarget::gesture_swipe_update(s, seat, data, event),
+            Focus::X11(x) => PointerTarget::gesture_swipe_update(x, seat, data, event),
+        }
     }
     fn gesture_swipe_end(&self, seat: &Seat<State>, data: &mut State, event: &GestureSwipeEndEvent) {
-        PointerTarget::gesture_swipe_end(&self.0, seat, data, event)
+        match self {
+            Focus::Wayland(s) => PointerTarget::gesture_swipe_end(s, seat, data, event),
+            Focus::X11(x) => PointerTarget::gesture_swipe_end(x, seat, data, event),
+        }
     }
     fn gesture_pinch_begin(&self, seat: &Seat<State>, data: &mut State, event: &GesturePinchBeginEvent) {
-        PointerTarget::gesture_pinch_begin(&self.0, seat, data, event)
+        match self {
+            Focus::Wayland(s) => PointerTarget::gesture_pinch_begin(s, seat, data, event),
+            Focus::X11(x) => PointerTarget::gesture_pinch_begin(x, seat, data, event),
+        }
     }
     fn gesture_pinch_update(&self, seat: &Seat<State>, data: &mut State, event: &GesturePinchUpdateEvent) {
-        PointerTarget::gesture_pinch_update(&self.0, seat, data, event)
+        match self {
+            Focus::Wayland(s) => PointerTarget::gesture_pinch_update(s, seat, data, event),
+            Focus::X11(x) => PointerTarget::gesture_pinch_update(x, seat, data, event),
+        }
     }
     fn gesture_pinch_end(&self, seat: &Seat<State>, data: &mut State, event: &GesturePinchEndEvent) {
-        PointerTarget::gesture_pinch_end(&self.0, seat, data, event)
+        match self {
+            Focus::Wayland(s) => PointerTarget::gesture_pinch_end(s, seat, data, event),
+            Focus::X11(x) => PointerTarget::gesture_pinch_end(x, seat, data, event),
+        }
     }
     fn gesture_hold_begin(&self, seat: &Seat<State>, data: &mut State, event: &GestureHoldBeginEvent) {
-        PointerTarget::gesture_hold_begin(&self.0, seat, data, event)
+        match self {
+            Focus::Wayland(s) => PointerTarget::gesture_hold_begin(s, seat, data, event),
+            Focus::X11(x) => PointerTarget::gesture_hold_begin(x, seat, data, event),
+        }
     }
     fn gesture_hold_end(&self, seat: &Seat<State>, data: &mut State, event: &GestureHoldEndEvent) {
-        PointerTarget::gesture_hold_end(&self.0, seat, data, event)
+        match self {
+            Focus::Wayland(s) => PointerTarget::gesture_hold_end(s, seat, data, event),
+            Focus::X11(x) => PointerTarget::gesture_hold_end(x, seat, data, event),
+        }
     }
-    fn leave(&self, seat: &Seat<State>, data: &mut State, serial: Serial, time: u32) {
-        PointerTarget::leave(&self.0, seat, data, serial, time)
+    fn leave(&self, seat: &Seat<State>, data: &mut State, serial: Serial, time: InputTime) {
+        match self {
+            Focus::Wayland(s) => PointerTarget::leave(s, seat, data, serial, time),
+            Focus::X11(x) => PointerTarget::leave(x, seat, data, serial, time),
+        }
     }
 }
 
 impl TouchTarget<State> for Focus {
-    fn down(&self, seat: &Seat<State>, data: &mut State, event: &DownEvent, seq: Serial) {
-        TouchTarget::down(&self.0, seat, data, event, seq)
+    fn down(&self, seat: &Seat<State>, data: &mut State, event: &DownEvent) {
+        match self {
+            Focus::Wayland(s) => TouchTarget::down(s, seat, data, event),
+            Focus::X11(x) => TouchTarget::down(x, seat, data, event),
+        }
     }
-    fn up(&self, seat: &Seat<State>, data: &mut State, event: &UpEvent, seq: Serial) {
-        TouchTarget::up(&self.0, seat, data, event, seq)
+    fn up(&self, seat: &Seat<State>, data: &mut State, event: &UpEvent) {
+        match self {
+            Focus::Wayland(s) => TouchTarget::up(s, seat, data, event),
+            Focus::X11(x) => TouchTarget::up(x, seat, data, event),
+        }
     }
-    fn motion(&self, seat: &Seat<State>, data: &mut State, event: &TouchMotionEvent, seq: Serial) {
-        TouchTarget::motion(&self.0, seat, data, event, seq)
+    fn motion(&self, seat: &Seat<State>, data: &mut State, event: &TouchMotionEvent) {
+        match self {
+            Focus::Wayland(s) => TouchTarget::motion(s, seat, data, event),
+            Focus::X11(x) => TouchTarget::motion(x, seat, data, event),
+        }
     }
-    fn frame(&self, seat: &Seat<State>, data: &mut State, seq: Serial) {
-        TouchTarget::frame(&self.0, seat, data, seq)
+    fn frame(&self, seat: &Seat<State>, data: &mut State, marker: FrameMarker) {
+        match self {
+            Focus::Wayland(s) => TouchTarget::frame(s, seat, data, marker),
+            Focus::X11(x) => TouchTarget::frame(x, seat, data, marker),
+        }
     }
-    fn cancel(&self, seat: &Seat<State>, data: &mut State, seq: Serial) {
-        TouchTarget::cancel(&self.0, seat, data, seq)
+    fn cancel(&self, seat: &Seat<State>, data: &mut State, marker: FrameMarker) {
+        match self {
+            Focus::Wayland(s) => TouchTarget::cancel(s, seat, data, marker),
+            Focus::X11(x) => TouchTarget::cancel(x, seat, data, marker),
+        }
     }
-    fn shape(&self, seat: &Seat<State>, data: &mut State, event: &ShapeEvent, seq: Serial) {
-        TouchTarget::shape(&self.0, seat, data, event, seq)
+    fn shape(&self, seat: &Seat<State>, data: &mut State, event: &ShapeEvent) {
+        match self {
+            Focus::Wayland(s) => TouchTarget::shape(s, seat, data, event),
+            Focus::X11(x) => TouchTarget::shape(x, seat, data, event),
+        }
     }
-    fn orientation(&self, seat: &Seat<State>, data: &mut State, event: &OrientationEvent, seq: Serial) {
-        TouchTarget::orientation(&self.0, seat, data, event, seq)
+    fn orientation(&self, seat: &Seat<State>, data: &mut State, event: &OrientationEvent) {
+        match self {
+            Focus::Wayland(s) => TouchTarget::orientation(s, seat, data, event),
+            Focus::X11(x) => TouchTarget::orientation(x, seat, data, event),
+        }
+    }
+    fn last_frame(&self, seat: &Seat<State>, data: &mut State) -> Option<FrameMarker> {
+        match self {
+            Focus::Wayland(s) => TouchTarget::last_frame(s, seat, data),
+            Focus::X11(x) => TouchTarget::last_frame(x, seat, data),
+        }
+    }
+}
+
+impl tablet_tool::TabletToolTarget<State> for Focus {
+    fn proximity_in(
+        &self,
+        seat: &Seat<State>,
+        data: &mut State,
+        tool_descriptor: &TabletToolDescriptor,
+        tablet: &Tablet,
+        serial: Serial,
+    ) {
+        match self {
+            Focus::Wayland(s) => tablet_tool::TabletToolTarget::proximity_in(s, seat, data, tool_descriptor, tablet, serial),
+            Focus::X11(x) => tablet_tool::TabletToolTarget::proximity_in(x, seat, data, tool_descriptor, tablet, serial),
+        }
+    }
+    fn proximity_out(&self, seat: &Seat<State>, data: &mut State, tool_descriptor: &TabletToolDescriptor) {
+        match self {
+            Focus::Wayland(s) => tablet_tool::TabletToolTarget::proximity_out(s, seat, data, tool_descriptor),
+            Focus::X11(x) => tablet_tool::TabletToolTarget::proximity_out(x, seat, data, tool_descriptor),
+        }
+    }
+    fn down(
+        &self,
+        seat: &Seat<State>,
+        data: &mut State,
+        tool_descriptor: &TabletToolDescriptor,
+        event: &tablet_tool::DownEvent,
+    ) {
+        match self {
+            Focus::Wayland(s) => tablet_tool::TabletToolTarget::down(s, seat, data, tool_descriptor, event),
+            Focus::X11(x) => tablet_tool::TabletToolTarget::down(x, seat, data, tool_descriptor, event),
+        }
+    }
+    fn up(
+        &self,
+        seat: &Seat<State>,
+        data: &mut State,
+        tool_descriptor: &TabletToolDescriptor,
+        event: &tablet_tool::UpEvent,
+    ) {
+        match self {
+            Focus::Wayland(s) => tablet_tool::TabletToolTarget::up(s, seat, data, tool_descriptor, event),
+            Focus::X11(x) => tablet_tool::TabletToolTarget::up(x, seat, data, tool_descriptor, event),
+        }
+    }
+    fn motion(
+        &self,
+        seat: &Seat<State>,
+        data: &mut State,
+        tool_descriptor: &TabletToolDescriptor,
+        event: &tablet_tool::MotionEvent,
+    ) {
+        match self {
+            Focus::Wayland(s) => tablet_tool::TabletToolTarget::motion(s, seat, data, tool_descriptor, event),
+            Focus::X11(x) => tablet_tool::TabletToolTarget::motion(x, seat, data, tool_descriptor, event),
+        }
+    }
+    fn axis(
+        &self,
+        seat: &Seat<State>,
+        data: &mut State,
+        tool_descriptor: &TabletToolDescriptor,
+        frame: tablet_tool::AxisFrame,
+    ) {
+        match self {
+            Focus::Wayland(s) => tablet_tool::TabletToolTarget::axis(s, seat, data, tool_descriptor, frame),
+            Focus::X11(x) => tablet_tool::TabletToolTarget::axis(x, seat, data, tool_descriptor, frame),
+        }
+    }
+    fn button(
+        &self,
+        seat: &Seat<State>,
+        data: &mut State,
+        tool_descriptor: &TabletToolDescriptor,
+        event: &tablet_tool::ButtonEvent,
+    ) {
+        match self {
+            Focus::Wayland(s) => tablet_tool::TabletToolTarget::button(s, seat, data, tool_descriptor, event),
+            Focus::X11(x) => tablet_tool::TabletToolTarget::button(x, seat, data, tool_descriptor, event),
+        }
+    }
+    fn frame(
+        &self,
+        seat: &Seat<State>,
+        data: &mut State,
+        tool_descriptor: &TabletToolDescriptor,
+        time: InputTime,
+    ) {
+        match self {
+            Focus::Wayland(s) => tablet_tool::TabletToolTarget::frame(s, seat, data, tool_descriptor, time),
+            Focus::X11(x) => tablet_tool::TabletToolTarget::frame(x, seat, data, tool_descriptor, time),
+        }
+    }
+}
+
+/// Active DnD offer data for either a Wayland or an X11 target.
+pub enum AizomeOfferData<S: Source> {
+    Wayland(WlOfferData<S>),
+    X11(XwmOfferData<S>),
+}
+
+impl<S: Source> OfferData for AizomeOfferData<S> {
+    fn disable(&self) {
+        match self {
+            AizomeOfferData::Wayland(o) => o.disable(),
+            AizomeOfferData::X11(o) => o.disable(),
+        }
+    }
+    fn drop(&self) {
+        match self {
+            AizomeOfferData::Wayland(o) => o.drop(),
+            AizomeOfferData::X11(o) => o.drop(),
+        }
+    }
+    fn validated(&self) -> bool {
+        match self {
+            AizomeOfferData::Wayland(o) => o.validated(),
+            AizomeOfferData::X11(o) => o.validated(),
+        }
+    }
+}
+
+impl DndFocus<State> for Focus {
+    type OfferData<S: Source> = AizomeOfferData<S>;
+
+    fn enter<S: Source>(
+        &self,
+        data: &mut State,
+        dh: &DisplayHandle,
+        source: Arc<S>,
+        seat: &Seat<State>,
+        location: Point<f64, Logical>,
+        serial: &Serial,
+    ) -> Option<Self::OfferData<S>> {
+        match self {
+            Focus::Wayland(s) => {
+                DndFocus::enter(s, data, dh, source, seat, location, serial).map(AizomeOfferData::Wayland)
+            }
+            Focus::X11(x) => DndFocus::enter(x, data, dh, source, seat, location, serial).map(AizomeOfferData::X11),
+        }
+    }
+
+    fn motion<S: Source>(
+        &self,
+        data: &mut State,
+        offer: Option<&mut Self::OfferData<S>>,
+        seat: &Seat<State>,
+        location: Point<f64, Logical>,
+        time: InputTime,
+    ) {
+        match (self, offer) {
+            (Focus::Wayland(s), Some(AizomeOfferData::Wayland(o))) => {
+                DndFocus::motion(s, data, Some(o), seat, location, time);
+            }
+            (Focus::Wayland(s), None) => DndFocus::motion::<S>(s, data, None, seat, location, time),
+            (Focus::X11(x), Some(AizomeOfferData::X11(o))) => {
+                DndFocus::motion(x, data, Some(o), seat, location, time);
+            }
+            (Focus::X11(x), None) => DndFocus::motion::<S>(x, data, None, seat, location, time),
+            _ => {}
+        }
+    }
+
+    fn leave<S: Source>(&self, data: &mut State, offer: Option<&mut Self::OfferData<S>>, seat: &Seat<State>) {
+        match (self, offer) {
+            (Focus::Wayland(s), Some(AizomeOfferData::Wayland(o))) => DndFocus::leave(s, data, Some(o), seat),
+            (Focus::Wayland(s), None) => DndFocus::leave::<S>(s, data, None, seat),
+            (Focus::X11(x), Some(AizomeOfferData::X11(o))) => DndFocus::leave(x, data, Some(o), seat),
+            (Focus::X11(x), None) => DndFocus::leave::<S>(x, data, None, seat),
+            _ => {}
+        }
+    }
+
+    fn drop<S: Source>(&self, data: &mut State, offer: Option<&mut Self::OfferData<S>>, seat: &Seat<State>) {
+        match (self, offer) {
+            (Focus::Wayland(s), Some(AizomeOfferData::Wayland(o))) => DndFocus::drop(s, data, Some(o), seat),
+            (Focus::Wayland(s), None) => DndFocus::drop::<S>(s, data, None, seat),
+            (Focus::X11(x), Some(AizomeOfferData::X11(o))) => DndFocus::drop(x, data, Some(o), seat),
+            (Focus::X11(x), None) => DndFocus::drop::<S>(x, data, None, seat),
+            _ => {}
+        }
     }
 }
 
@@ -180,7 +499,7 @@ impl PopupGrabbed {
         if self.grab.has_ended() {
             return None;
         }
-        self.grab.current_grab().filter(|f| f.0 != self.root)
+        self.grab.current_grab().filter(|f| !f.is_wl_surface(&self.root))
     }
 
     pub fn owns_serial(&self, has: impl Fn(Serial) -> bool) -> bool {
@@ -195,22 +514,51 @@ impl State {
     pub fn update_keyboard_focus(&mut self) {
         // The logic's latest word on which window has focus.
         self.lg_call((), |vt, st| (vt.publish)(st));
-        let target = self.az.keyboard_target().map(Focus);
+        let target = self.az.keyboard_target();
         let Some(keyboard) = self.az.seat.get_keyboard() else { return };
         // A popup grab gives way to whatever else must have the keyboard
         // (the lock, an exclusive layer surface, the switcher): its popups
         // close.
-        if self.az.popup_grab.as_ref().is_some_and(|g| g.live() && target.as_ref().map(|f| &f.0) != Some(&g.root)) {
+        if self.az.popup_grab.as_ref().is_some_and(|g| g.live() && !target.as_ref().is_some_and(|f| f.is_wl_surface(&g.root)))
+        {
             self.dismiss_popup_grab();
         }
         if self.keep_keys_in_menu() {
             return;
         }
+        // Release any active XWayland keyboard grab if compositor policy moves
+        // keyboard focus elsewhere (lock screen, recovery, Desk switch, or
+        // another window). Always verify our grab serial via `has_grab` so a
+        // stale or lazily self-cleared XWayland grab never kills IBus's or a
+        // menu's grab; keep a live override-redirect X11 popup grab intact
+        // while an X11 toplevel remains the focus target.
+        if let Some((serial, ref grabbed, ref grab_obj)) = self.az.xwayland.kb_grab {
+            if !keyboard.has_grab(serial) {
+                self.az.xwayland.kb_grab = None;
+            } else if !grab_obj.is_alive() {
+                crate::xwayland::release_keyboard_grab_if_ours(self);
+            } else {
+                let keep = target.as_ref().is_some_and(|f| {
+                    f.is_wl_surface(grabbed)
+                        || (matches!(f, Focus::X11(_))
+                            && self
+                                .az
+                                .x11_override_redirect
+                                .iter()
+                                .any(|w| w.wl_surface().as_ref() == Some(grabbed)))
+                });
+                if !keep {
+                    crate::xwayland::release_keyboard_grab_if_ours(self);
+                } else {
+                    return;
+                }
+            }
+        }
         if keyboard.current_focus() != target {
             tracing::debug!(
                 target: "aizome::focus",
-                from = ?keyboard.current_focus().map(|f| f.0.id()),
-                to = ?target.as_ref().map(|f| f.0.id()),
+                from = ?keyboard.current_focus().and_then(|f| f.wl_surface_owned().map(|s| s.id())),
+                to = ?target.as_ref().and_then(|f| f.wl_surface_owned().map(|s| s.id())),
                 grabbed = keyboard.is_grabbed(),
                 "keyboard focus"
             );
@@ -236,8 +584,8 @@ impl State {
         if keyboard.current_focus().as_ref() != Some(&menu) {
             tracing::debug!(
                 target: "aizome::focus",
-                from = ?keyboard.current_focus().map(|f| f.0.id()),
-                to = ?menu.0.id(),
+                from = ?keyboard.current_focus().and_then(|f| f.wl_surface_owned().map(|s| s.id())),
+                to = ?menu.wl_surface_owned().map(|s| s.id()),
                 grabbed = keyboard.is_grabbed(),
                 "keyboard focus to the topmost popup"
             );
@@ -304,7 +652,7 @@ impl State {
             && pointer.is_grabbed()
             && g.owns_serial(|s| pointer.has_grab(s))
         {
-            let time = self.az.start.elapsed().as_millis() as u32;
+            let time = InputTime::from_millis(self.az.start.elapsed().as_millis() as u32);
             pointer.unset_grab(self, SERIAL_COUNTER.next_serial(), time);
         }
         self.update_keyboard_focus();
@@ -323,7 +671,7 @@ impl State {
         self.dismiss_popup_grab();
         let Some(pointer) = self.az.seat.get_pointer() else { return };
         if pointer.is_grabbed() && self.az.popup_grab.as_ref().is_some_and(|g| g.owns_serial(|s| pointer.has_grab(s))) {
-            pointer.unset_grab(self, serial, time);
+            pointer.unset_grab(self, serial, InputTime::from_millis(time));
         }
     }
 
@@ -381,20 +729,20 @@ impl Aizome {
         None
     }
 
-    /// The surface that should have the keyboard: the lock surface, an
+    /// The focus target that should have the keyboard: the lock surface, an
     /// exclusive layer surface, the root of a popup grab (the grab hands
     /// the keys on to its topmost popup), a layer surface clicked on, or
-    /// the focused window.
-    pub fn keyboard_target(&self) -> Option<WlSurface> {
+    /// the focused window (Wayland or X11).
+    pub fn keyboard_target(&self) -> Option<Focus> {
         if let Some(t) = self.exclusive_keyboard_target() {
-            return t;
+            return t.map(Focus::Wayland);
         }
         let overlay_keys = self.view.grabs_keyboard;
         if let Some(g) = &self.popup_grab
             && g.live()
             && !overlay_keys
         {
-            return Some(g.root.clone());
+            return Some(Focus::Wayland(g.root.clone()));
         }
         if let Some(l) = &self.layer_focus {
             let still = self.outputs.iter().any(|o| {
@@ -403,7 +751,7 @@ impl Aizome {
                     .is_some_and(|ls| ls.cached_state().keyboard_interactivity != KeyboardInteractivity::None)
             });
             if still {
-                return Some(l.clone());
+                return Some(Focus::Wayland(l.clone()));
             }
         }
         if overlay_keys {
@@ -414,7 +762,7 @@ impl Aizome {
         if !m.view.shown {
             return None;
         }
-        Some(m.surface().clone())
+        m.focus()
     }
 }
 
@@ -457,7 +805,7 @@ fn unset_now<G: PointerGrab<State> + 'static>(
     data: &mut State,
     handle: &mut PointerInnerHandle<'_, State>,
 ) {
-    let time = data.az.start.elapsed().as_millis() as u32;
+    let time = InputTime::from_millis(data.az.start.elapsed().as_millis() as u32);
     handle.unset_grab(g, data, SERIAL_COUNTER.next_serial(), time, true);
 }
 
