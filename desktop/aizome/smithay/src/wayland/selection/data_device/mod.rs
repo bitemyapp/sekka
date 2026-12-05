@@ -722,6 +722,23 @@ where
     }
 }
 
+/// Gets the MIME types advertised by the currently active clipboard selection
+/// (whether owned by a Wayland client or by the compositor).
+#[instrument(name = "wayland_data_device", level = "debug", skip_all, fields(seat = seat.name()))]
+pub fn current_data_device_selection_mime_types<D>(seat: &Seat<D>) -> Option<Vec<String>>
+where
+    D: SeatHandler + DataDeviceHandler + 'static,
+{
+    seat.user_data()
+        .insert_if_missing(|| RefCell::new(SeatData::<D::SelectionUserData>::new()));
+    let seat_data = seat
+        .user_data()
+        .get::<RefCell<SeatData<D::SelectionUserData>>>()
+        .unwrap();
+    let borrowed = seat_data.borrow();
+    borrowed.get_clipboard_selection().map(|s| s.mime_types())
+}
+
 /// Gets the user_data for the currently active selection, if set by the compositor
 #[instrument(name = "wayland_data_device", level = "debug", skip_all, fields(seat = seat.name()))]
 pub fn current_data_device_selection_userdata<D>(seat: &Seat<D>) -> Option<Ref<'_, D::SelectionUserData>>

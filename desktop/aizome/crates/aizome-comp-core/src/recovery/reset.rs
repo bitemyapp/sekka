@@ -130,6 +130,7 @@ pub fn reset_input(state: &mut State) -> Released {
     }
 
     if let Some(keyboard) = state.az.seat.get_keyboard() {
+        state.az.xwayland.kb_grab = None;
         if keyboard.is_grabbed() {
             r.keyboard_grab = true;
             keyboard.unset_grab(state);

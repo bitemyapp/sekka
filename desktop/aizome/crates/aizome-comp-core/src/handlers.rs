@@ -107,10 +107,6 @@ impl SelectionHandler for State {
 
     fn new_selection(&mut self, ty: SelectionTarget, source: Option<SelectionSource>, _seat: Seat<Self>) {
         let mimes = source.map(|s| s.mime_types());
-        match ty {
-            SelectionTarget::Clipboard => self.az.xwayland.last_clipboard_mimes = mimes.clone(),
-            SelectionTarget::Primary => self.az.xwayland.last_primary_mimes = mimes.clone(),
-        }
         if let Some(wm) = self.az.xwayland.wm.as_mut()
             && let Err(e) = wm.new_selection(ty, mimes)
         {

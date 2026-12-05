@@ -254,32 +254,45 @@ pub mod dnd_machine {
         impl OfferPhase {
             /// Transition back to `HoverIdle` with `client_accepts = false` when
             /// retargeting onto a different nested `XdndAware` child window.
-            pub fn retarget(&mut self) {
-                self.with_typed(|st| {
-                    let ctx = match st {
-                        OfferPhaseAny::HoverIdle(s) => s.ctx,
-                        OfferPhaseAny::HoverAwaitingStatus(s) => s.ctx,
-                        OfferPhaseAny::DroppingAwaitingStatus(s) => s.ctx,
-                        OfferPhaseAny::DroppedAwaitingFinish(s) => s.ctx,
-                        OfferPhaseAny::Closed(s) => s.ctx,
-                    };
-                    ctx.client_accepts = false;
-                    (HoverIdle::enter(ctx, ()).into(), ())
-                });
+            ///
+            /// Only valid while hovering (`HoverIdle | HoverAwaitingStatus`);
+            /// never resurrects a dropped or closed offer.
+            pub fn retarget(&mut self) -> bool {
+                self.with_typed(|st| match st {
+                    OfferPhaseAny::HoverIdle(s) => {
+                        s.ctx.client_accepts = false;
+                        (HoverIdle::enter(s.ctx, ()).into(), true)
+                    }
+                    OfferPhaseAny::HoverAwaitingStatus(s) => {
+                        s.ctx.client_accepts = false;
+                        (HoverIdle::enter(s.ctx, ()).into(), true)
+                    }
+                    OfferPhaseAny::DroppingAwaitingStatus(s) => (s.into(), false),
+                    OfferPhaseAny::DroppedAwaitingFinish(s) => (s.into(), false),
+                    OfferPhaseAny::Closed(s) => (s.into(), false),
+                })
             }
 
-            /// Force-close the offer (e.g. if `XdndEnter` fails on retarget).
+            /// Force-close an active offer (e.g. if `XdndEnter` fails on retarget).
             pub fn force_close(&mut self) {
-                self.with_typed(|st| {
-                    let ctx = match st {
-                        OfferPhaseAny::HoverIdle(s) => s.ctx,
-                        OfferPhaseAny::HoverAwaitingStatus(s) => s.ctx,
-                        OfferPhaseAny::DroppingAwaitingStatus(s) => s.ctx,
-                        OfferPhaseAny::DroppedAwaitingFinish(s) => s.ctx,
-                        OfferPhaseAny::Closed(s) => s.ctx,
-                    };
-                    ctx.client_accepts = false;
-                    (Closed::enter(ctx, ()).into(), ())
+                self.with_typed(|st| match st {
+                    OfferPhaseAny::HoverIdle(s) => {
+                        s.ctx.client_accepts = false;
+                        (Closed::enter(s.ctx, ()).into(), ())
+                    }
+                    OfferPhaseAny::HoverAwaitingStatus(s) => {
+                        s.ctx.client_accepts = false;
+                        (Closed::enter(s.ctx, ()).into(), ())
+                    }
+                    OfferPhaseAny::DroppingAwaitingStatus(s) => {
+                        s.ctx.client_accepts = false;
+                        (Closed::enter(s.ctx, ()).into(), ())
+                    }
+                    OfferPhaseAny::DroppedAwaitingFinish(s) => {
+                        s.ctx.client_accepts = false;
+                        (Closed::enter(s.ctx, ()).into(), ())
+                    }
+                    OfferPhaseAny::Closed(s) => (s.into(), ()),
                 });
             }
         }
@@ -1778,7 +1791,7 @@ impl<D: XwmHandler + SeatHandler> DndFocus<D> for X11Surface {
         _serial: &Serial,
     ) -> Option<Self::OfferData<S>> {
         let xwm_id = self.xwm_id()?;
-        let xwm = data.xwm_state(xwm_id);
+        let xwm = data.try_xwm_state(xwm_id)?;
 
         if source.is_client_local(&xwm_id) {
             if let Some(active_drag) = xwm.dnd.active_drag.as_mut() {
@@ -1890,7 +1903,7 @@ impl<D: XwmHandler + SeatHandler> DndFocus<D> for X11Surface {
     ) {
         let Some(offer) = offer else { return };
         let Some(xwm_id) = self.xwm_id() else { return };
-        let xwm = data.xwm_state(xwm_id);
+        let Some(xwm) = data.try_xwm_state(xwm_id) else { return };
         let client_scale = xwm.client_scale.load(Ordering::Acquire);
 
         let mut state = offer.state.lock().unwrap();
@@ -1984,7 +1997,7 @@ impl<D: XwmHandler + SeatHandler> DndFocus<D> for X11Surface {
             // Remap and flush the proxy when dragging out of an X11 window onto Wayland.
             trace!("XDND grab left X11Surface, remapping proxy");
 
-            let xwm = data.xwm_state(xwm_id);
+            let Some(xwm) = data.try_xwm_state(xwm_id) else { return };
             if let Some(active_drag) = xwm.dnd.active_drag.as_mut() {
                 let mut drag_state = active_drag.state.lock().unwrap();
                 if !drag_state.mapped {
@@ -2018,15 +2031,16 @@ impl<D: XwmHandler + SeatHandler> DndFocus<D> for X11Surface {
             OfferPhaseAny::Closed(s) => (s.into(), false),
         });
         if should_leave {
-            let xwm = data.xwm_state(xwm_id);
-            send_xdnd_leave(&xwm.conn, *xwm.dnd.selection.window, &state.endpoint, &self.atoms);
-            xwm.dnd.active_offer = None;
+            if let Some(xwm) = data.try_xwm_state(xwm_id) {
+                send_xdnd_leave(&xwm.conn, *xwm.dnd.selection.window, &state.endpoint, &self.atoms);
+                xwm.dnd.active_offer = None;
+            }
         }
     }
 
     fn drop<S: Source>(&self, data: &mut D, offer: Option<&mut XwmOfferData<S>>, _seat: &Seat<D>) {
         let Some(xwm_id) = self.xwm_id() else { return };
-        let xwm = data.xwm_state(xwm_id);
+        let Some(xwm) = data.try_xwm_state(xwm_id) else { return };
 
         let Some(offer) = offer else {
             // The X11 source was dropped on an X11 window; release our proxy/grab state.

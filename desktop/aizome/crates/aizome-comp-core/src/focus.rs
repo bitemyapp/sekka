@@ -528,12 +528,31 @@ impl State {
         }
         // Release any active XWayland keyboard grab if compositor policy moves
         // keyboard focus elsewhere (lock screen, recovery, Desk switch, or
-        // another window), without disturbing IBus/menu keyboard grabs.
-        if let Some(ref grabbed) = self.az.xwayland.kb_grab_surface
-            && !target.as_ref().is_some_and(|f| f.is_wl_surface(grabbed))
-        {
-            self.az.xwayland.kb_grab_surface = None;
-            keyboard.unset_grab(self);
+        // another window). Always verify our grab serial via `has_grab` so a
+        // stale or lazily self-cleared XWayland grab never kills IBus's or a
+        // menu's grab; keep a live override-redirect X11 popup grab intact
+        // while an X11 toplevel remains the focus target.
+        if let Some((serial, ref grabbed, ref grab_obj)) = self.az.xwayland.kb_grab {
+            if !keyboard.has_grab(serial) {
+                self.az.xwayland.kb_grab = None;
+            } else if !grab_obj.is_alive() {
+                crate::xwayland::release_keyboard_grab_if_ours(self);
+            } else {
+                let keep = target.as_ref().is_some_and(|f| {
+                    f.is_wl_surface(grabbed)
+                        || (matches!(f, Focus::X11(_))
+                            && self
+                                .az
+                                .x11_override_redirect
+                                .iter()
+                                .any(|w| w.wl_surface().as_ref() == Some(grabbed)))
+                });
+                if !keep {
+                    crate::xwayland::release_keyboard_grab_if_ours(self);
+                } else {
+                    return;
+                }
+            }
         }
         if keyboard.current_focus() != target {
             tracing::debug!(

@@ -22,20 +22,21 @@ use smithay::reexports::calloop::generic::Generic;
 use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
 use smithay::reexports::calloop::{Interest, Mode, PostAction, RegistrationToken};
 use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel;
-use smithay::reexports::wayland_server::Client;
+use smithay::reexports::wayland_protocols::xwayland::keyboard_grab::zv1::server::zwp_xwayland_keyboard_grab_v1::ZwpXwaylandKeyboardGrabV1;
 use smithay::reexports::wayland_server::protocol::wl_pointer::WlPointer;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
+use smithay::reexports::wayland_server::Client;
 use smithay::utils::{Logical, Point, Rectangle, SERIAL_COUNTER, Serial, Size};
 use smithay::wayland::compositor::get_parent;
 use smithay::wayland::pointer_warp::PointerWarpHandler;
 use smithay::wayland::selection::SelectionTarget;
 use smithay::wayland::selection::data_device::{
-    clear_data_device_selection, current_data_device_selection_userdata, request_data_device_client_selection,
-    set_data_device_selection,
+    clear_data_device_selection, current_data_device_selection_mime_types, current_data_device_selection_userdata,
+    request_data_device_client_selection, set_data_device_selection,
 };
 use smithay::wayland::selection::primary_selection::{
-    clear_primary_selection, current_primary_selection_userdata, request_primary_client_selection,
-    set_primary_selection,
+    clear_primary_selection, current_primary_selection_mime_types, current_primary_selection_userdata,
+    request_primary_client_selection, set_primary_selection,
 };
 use smithay::wayland::xwayland_keyboard_grab::{XWaylandKeyboardGrab, XWaylandKeyboardGrabHandler};
 use smithay::wayland::xwayland_shell::{XWaylandShellHandler, XWaylandShellState};
@@ -87,18 +88,16 @@ pub struct XWaylandManager {
     /// Last known logical rectangle per override-redirect window so moves and
     /// shrinks damage both old and new rectangles.
     or_rects: HashMap<X11Window, crate::Rect>,
-    /// Surface currently holding an `XWaylandKeyboardGrab`, if any.
-    pub kb_grab_surface: Option<WlSurface>,
+    /// Active `XWaylandKeyboardGrab` ownership: the exact grab serial passed to
+    /// `keyboard.set_grab`, the grabbing surface, and the protocol object so we
+    /// never unset another grab (such as IBus's `InputMethodKeyboardGrab`).
+    pub kb_grab: Option<(Serial, WlSurface, ZwpXwaylandKeyboardGrabV1)>,
     /// When the last `Xwayland` process was spawned (for crash backoff reset).
     last_spawn: Option<Instant>,
     backoff: Duration,
     /// Last applied client scale so we don't spam XSETTINGS/RESOURCE_MANAGER.
     last_scale: Option<f64>,
     last_primary: Option<String>,
-    /// Cached Wayland clipboard / primary MIME types so lazy `Xwayland`
-    /// receives pre-existing Wayland selections when it starts on demand.
-    pub last_clipboard_mimes: Option<Vec<String>>,
-    pub last_primary_mimes: Option<Vec<String>>,
 }
 
 impl XWaylandManager {
@@ -319,13 +318,59 @@ pub fn shutdown(state: &mut State) {
     teardown_xwayland(state);
 }
 
+/// Releases an active `XWaylandKeyboardGrab` ONLY if our grab serial is still
+/// the active grab on the seat's keyboard, so a lazily self-cleared or already
+/// replaced XWayland grab can never kill another grab (e.g. IBus).
+pub fn release_keyboard_grab_if_ours(state: &mut State) {
+    let Some((serial, _, _)) = state.az.xwayland.kb_grab.take() else { return };
+    if let Some(keyboard) = state.az.seat.get_keyboard()
+        && keyboard.has_grab(serial)
+    {
+        keyboard.unset_grab(state);
+    }
+}
+
+/// Announces a compositor-owned selection (e.g. a screenshot copied as
+/// `SelectionData::Bytes`) to XWayland if `X11Wm` is currently running.
+/// (If XWayland starts lazily later, `sync_initial_selections` reads the live
+/// seat selection directly.)
+pub fn notify_compositor_selection(state: &mut State, ty: SelectionTarget, mime_types: Vec<String>) {
+    if let Some(wm) = state.az.xwayland.wm.as_mut()
+        && let Err(e) = wm.new_selection(ty, Some(mime_types))
+    {
+        debug!(?ty, "forwarding compositor selection to X11: {e}");
+    }
+}
+
 /// Tears down a dead/disconnected `X11Wm` and unmaps all X11 windows cleanly
 /// without disturbing Wayland clients or crashing the compositor.
 fn teardown_xwayland(state: &mut State) {
-    if state.az.xwayland.kb_grab_surface.take().is_some()
-        && let Some(keyboard) = state.az.seat.get_keyboard()
+    release_keyboard_grab_if_ours(state);
+    // Cancel any active pointer/touch grab involving X11 (e.g. a Wayland→X11
+    // or X11→Wayland DnD grab) BEFORE dropping `wm`, so `DnDGrab::cancel` /
+    // `leave` runs cleanly and never hits a missing `X11Wm`.
+    let has_x11_dnd = state.az.xwayland.wm.as_ref().is_some_and(|w| w.is_xdnd_active() || w.has_active_offer());
+    let itime = smithay::backend::input::InputTime::from_millis(state.az.start.elapsed().as_millis() as u32);
+    if let Some(pointer) = state.az.seat.get_pointer() {
+        let on_x11 = pointer.current_focus().is_some_and(|f| matches!(f, Focus::X11(_)));
+        if pointer.is_grabbed() && (has_x11_dnd || on_x11) {
+            pointer.unset_grab(state, SERIAL_COUNTER.next_serial(), itime);
+        }
+        if pointer.current_focus().is_some_and(|f| matches!(f, Focus::X11(_))) {
+            let location = pointer.current_location();
+            pointer.motion(
+                state,
+                None,
+                &smithay::input::pointer::MotionEvent { location, serial: SERIAL_COUNTER.next_serial(), time: itime },
+            );
+            pointer.frame(state);
+        }
+    }
+    if let Some(touch) = state.az.seat.get_touch()
+        && touch.is_grabbed()
+        && has_x11_dnd
     {
-        keyboard.unset_grab(state);
+        touch.unset_grab(state);
     }
     if let Some(mut wm) = state.az.xwayland.wm.take() {
         wm.unregister(&state.az.lh);
@@ -522,14 +567,10 @@ pub fn x11_app_id(x11: &X11Surface) -> String {
     if !class.is_empty() { class } else { x11.instance() }
 }
 
-/// Resolves the real client PID of an X11 window once (at map time), preferring
-/// the authoritative XRes local-client PID over client-supplied `_NET_WM_PID`.
+/// Resolves the authoritative local-client PID of an X11 window via XRes
+/// (`SO_PEERCRED`), never falling back to client-spoofable `_NET_WM_PID`.
 fn resolve_x11_pid(x11: &X11Surface) -> Option<i32> {
-    x11.get_client_pid()
-        .ok()
-        .or_else(|| x11.pid())
-        .filter(|&p| p > 0)
-        .map(|p| p as i32)
+    x11.get_client_pid().ok().filter(|&p| p > 0).map(|p| p as i32)
 }
 
 /// Maps EWMH window types to Aizome's `utility` tag where appropriate.
@@ -670,8 +711,14 @@ impl XWaylandShellHandler for State {
 }
 
 impl XwmHandler for State {
-    fn xwm_state(&mut self, _xwm: XwmId) -> &mut X11Wm {
-        self.az.xwayland.wm.as_mut().expect("X11Wm active while handling X11 event")
+    fn xwm_state(&mut self, xwm: XwmId) -> &mut X11Wm {
+        let wm = self.az.xwayland.wm.as_mut().expect("X11Wm active while handling X11 event");
+        debug_assert_eq!(wm.id(), xwm, "XwmId mismatch");
+        wm
+    }
+
+    fn try_xwm_state(&mut self, xwm: XwmId) -> Option<&mut X11Wm> {
+        self.az.xwayland.wm.as_mut().filter(|w| w.id() == xwm)
     }
 
     fn new_window(&mut self, _xwm: XwmId, _window: X11Surface) {}
@@ -721,6 +768,12 @@ impl XwmHandler for State {
                 self.az.queue_redraw_rect(old);
             }
             self.az.queue_redraw_rect(to_rect(window.last_configure()));
+            if let Some(ref surface) = window.wl_surface()
+                && self.az.xwayland.kb_grab.as_ref().is_some_and(|(_, s, _)| s == surface)
+            {
+                release_keyboard_grab_if_ours(self);
+            }
+            self.update_keyboard_focus();
         }
         if let Some(id) = self.az.xwayland.by_x11_window.remove(&xid) {
             self.az.xwayland.pings.remove(&xid);
@@ -745,6 +798,12 @@ impl XwmHandler for State {
                 self.az.queue_redraw_rect(old);
             }
             self.az.queue_redraw_rect(to_rect(window.last_configure()));
+            if let Some(ref surface) = window.wl_surface()
+                && self.az.xwayland.kb_grab.as_ref().is_some_and(|(_, s, _)| s == surface)
+            {
+                release_keyboard_grab_if_ours(self);
+            }
+            self.update_keyboard_focus();
         }
         if let Some(id) = self.az.xwayland.by_x11_window.remove(&xid) {
             self.unmap_window(id);
@@ -765,11 +824,18 @@ impl XwmHandler for State {
         let xid = window.window_id();
         if let Some(id) = self.az.xwayland.win_id_for_x11(xid) {
             // Mapped managed window: Aizome's logic owns placement & sizing;
-            // answer with the authoritative rectangle so X11 and logic stay in sync.
+            // keep `last_configure().size` if non-zero so an in-flight
+            // `requested_size` from `actions::configure` is never reverted.
             if let Some(m) = self.az.windows.get(&id) {
                 let cur = m.view.rect;
-                if cur.w > 0 && cur.h > 0 {
-                    let _ = window.configure(from_rect(cur));
+                let last = window.last_configure();
+                let target = if last.size.w > 0 && last.size.h > 0 {
+                    Rectangle::new(Point::from((cur.x, cur.y)), last.size)
+                } else {
+                    from_rect(cur)
+                };
+                if target.size.w > 0 && target.size.h > 0 {
+                    let _ = window.configure(target);
                 }
                 self.redraw_window_now(id);
                 return;
@@ -894,16 +960,22 @@ impl XwmHandler for State {
     }
 
     fn move_request(&mut self, _xwm: XwmId, window: X11Surface, _button: u32) {
+        if self.az.forwarded_buttons.is_empty() {
+            return;
+        }
         let Some(id) = self.az.xwayland.win_id_for_x11(window.window_id()) else { return };
         let seat = self.az.seat.clone();
-        let serial = self.az.last_button_serial.unwrap_or_else(|| SERIAL_COUNTER.next_serial());
+        let Some(serial) = self.az.last_button_serial else { return };
         self.toplevel_request(id, ToplevelRequest::Move { seat, serial });
     }
 
     fn resize_request(&mut self, _xwm: XwmId, window: X11Surface, _button: u32, resize_edge: ResizeEdge) {
+        if self.az.forwarded_buttons.is_empty() {
+            return;
+        }
         let Some(id) = self.az.xwayland.win_id_for_x11(window.window_id()) else { return };
         let seat = self.az.seat.clone();
-        let serial = self.az.last_button_serial.unwrap_or_else(|| SERIAL_COUNTER.next_serial());
+        let Some(serial) = self.az.last_button_serial else { return };
         self.toplevel_request(id, ToplevelRequest::Resize { seat, serial, edges: xdg_edge_from_x11(resize_edge) });
     }
 
@@ -924,6 +996,27 @@ impl XwmHandler for State {
 
     fn send_selection(&mut self, _xwm: XwmId, selection: SelectionTarget, mime_type: String, fd: OwnedFd) {
         let seat = self.az.seat.clone();
+        // Compositor-owned selections (such as screenshots stored as
+        // `SelectionData::Bytes`) cannot be served by `request_*_client_selection`;
+        // stream them directly on a worker thread so X11 clients can paste them.
+        let compositor_bytes = match selection {
+            SelectionTarget::Clipboard => current_data_device_selection_userdata(&seat).and_then(|d| match &*d {
+                SelectionData::Bytes(bytes) => Some(bytes.clone()),
+                SelectionData::X11 => None,
+            }),
+            SelectionTarget::Primary => current_primary_selection_userdata(&seat).and_then(|d| match &*d {
+                SelectionData::Bytes(bytes) => Some(bytes.clone()),
+                SelectionData::X11 => None,
+            }),
+        };
+        if let Some(bytes) = compositor_bytes {
+            std::thread::spawn(move || {
+                use std::io::Write;
+                let mut f = std::fs::File::from(fd);
+                let _ = f.write_all(&bytes);
+            });
+            return;
+        }
         match selection {
             SelectionTarget::Clipboard => {
                 if let Err(e) = request_data_device_client_selection(&seat, mime_type, fd) {
@@ -991,8 +1084,10 @@ impl XWaylandKeyboardGrabHandler for State {
             debug!("rejecting XWaylandKeyboardGrab from unfocused surface");
             return;
         }
-        self.az.xwayland.kb_grab_surface = Some(surface);
-        keyboard.set_grab(self, grab, SERIAL_COUNTER.next_serial());
+        let serial = SERIAL_COUNTER.next_serial();
+        let grab_obj = grab.grab().clone();
+        self.az.xwayland.kb_grab = Some((serial, surface, grab_obj));
+        keyboard.set_grab(self, grab, serial);
     }
 
     fn keyboard_focus_for_xsurface(&self, surface: &WlSurface) -> Option<Self::KeyboardFocus> {
@@ -1015,6 +1110,9 @@ impl PointerWarpHandler for State {
             return;
         }
         let Some(pointer) = self.az.seat.get_pointer() else { return };
+        if pointer.is_grabbed() {
+            return;
+        }
         // Honor pointer warp only when the requesting surface (or its root) has
         // pointer focus, preventing background apps from hijacking the cursor.
         let mut root = surface.clone();
@@ -1059,12 +1157,21 @@ impl PointerWarpHandler for State {
     }
 }
 
-/// Pushes any pre-existing Wayland clipboard/primary selection into a freshly
+/// Pushes any live non-X11 seat clipboard/primary selection into a freshly
 /// started `X11Wm` (essential for lazy socket-activated XWayland when the user
-/// copies text in a Wayland app before launching their first X11 app).
+/// copies text or a screenshot before launching their first X11 app).
 fn sync_initial_selections(state: &mut State) {
-    let clipboard = state.az.xwayland.last_clipboard_mimes.clone();
-    let primary = state.az.xwayland.last_primary_mimes.clone();
+    let seat = state.az.seat.clone();
+    let clipboard = if current_data_device_selection_userdata(&seat).is_some_and(|d| matches!(*d, SelectionData::X11)) {
+        None
+    } else {
+        current_data_device_selection_mime_types(&seat)
+    };
+    let primary = if current_primary_selection_userdata(&seat).is_some_and(|d| matches!(*d, SelectionData::X11)) {
+        None
+    } else {
+        current_primary_selection_mime_types(&seat)
+    };
     if let Some(wm) = state.az.xwayland.wm.as_mut() {
         if let Some(mimes) = clipboard
             && !mimes.is_empty()
@@ -1082,10 +1189,23 @@ fn sync_initial_selections(state: &mut State) {
 }
 
 /// Syncs a mapped X11 window's position & size to X11 whenever Aizome updates
-/// its geometry (`publish_view` or `configure`).
+/// its geometry (`configure` or a size change in `publish_view`).
 pub fn sync_x11_geometry(x11: &X11Surface, rect: crate::Rect) {
     let target = from_rect(rect);
     if x11.last_configure() != target {
+        let _ = x11.configure(target);
+    }
+}
+
+/// Syncs only a mapped X11 window's position while preserving `last_configure().size`
+/// so position-only updates in `publish_view` never revert an in-flight `requested_size`.
+pub fn sync_x11_position(x11: &X11Surface, x: i32, y: i32) {
+    let cur = x11.last_configure();
+    if cur.size.w <= 0 || cur.size.h <= 0 {
+        return;
+    }
+    let target = Rectangle::new(Point::from((x, y)), cur.size);
+    if cur != target {
         let _ = x11.configure(target);
     }
 }

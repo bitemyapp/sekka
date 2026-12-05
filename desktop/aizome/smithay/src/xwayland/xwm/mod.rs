@@ -360,6 +360,14 @@ pub trait XwmHandler {
     /// [`X11Wm`] getter for a given ID.
     fn xwm_state(&mut self, xwm: XwmId) -> &mut X11Wm;
 
+    /// Fallible [`X11Wm`] getter for a given ID.
+    ///
+    /// Returns `None` if the `X11Wm` with this `XwmId` has already been torn
+    /// down or replaced (e.g. after an Xwayland crash mid-drag).
+    fn try_xwm_state(&mut self, xwm: XwmId) -> Option<&mut X11Wm> {
+        Some(self.xwm_state(xwm))
+    }
+
     /// A new X11 window was created.
     ///
     /// New windows are not mapped yet, but various information is already accessible.
@@ -1094,6 +1102,11 @@ impl X11Wm {
         self.dnd.xdnd_active.load(Ordering::Acquire)
     }
 
+    /// Returns whether a Wayland-originated XDND offer is currently active on an X11 target.
+    pub fn has_active_offer(&self) -> bool {
+        self.dnd.active_offer.is_some()
+    }
+
     /// Whether or not the XSYNC extension is present
     ///
     /// This can be used to tell if the `_NET_WM_SYNC_REQUEST` protocol can be used.
@@ -1333,6 +1346,7 @@ impl X11Wm {
             selection.mime_types = mime_types;
             self.conn
                 .set_selection_owner(*selection.window, selection.atom, x11rb::CURRENT_TIME)?;
+            self.conn.flush()?;
         } else if selection.owner_state.is_wayland_proxy() {
             selection.mime_types = Vec::new();
             self.conn
@@ -2171,7 +2185,7 @@ where
                             token: Some(token),
                             window,
                             incr: false,
-                            source_data: Vec::new(),
+                            source_data: std::collections::VecDeque::new(),
                             incr_done: false,
                         };
                         selection.incoming.insert(incoming_window, transfer);
@@ -2361,6 +2375,9 @@ where
                                         Ok(OutgoingAction::WaitForReadable) => {
                                             return Ok(PostAction::Continue);
                                         } // transfer ongoing
+                                        Ok(OutgoingAction::PauseReading) => {
+                                            return Ok(PostAction::Disable);
+                                        } // backpressure until PropertyNotify(DELETE)
                                         Ok(OutgoingAction::Done) => {
                                             let _ = transfer.token.take();
                                             selection.outgoing.remove(&requestor);
@@ -2429,7 +2446,7 @@ where
                     if transfer.incr {
                         if let Some(prop) = conn
                             .get_property(
-                                true,
+                                false,
                                 *transfer.window,
                                 xwm.atoms._WL_SELECTION,
                                 AtomEnum::ANY,
@@ -2439,6 +2456,8 @@ where
                             .reply_unchecked()?
                         {
                             if prop.value_len == 0 {
+                                let _ = conn.delete_property(*transfer.window, xwm.atoms._WL_SELECTION);
+                                let _ = conn.flush();
                                 debug!(?transfer, "Incr Transfer complete!");
                                 if transfer.source_data.is_empty() {
                                     selection.incoming.remove(&n.window).unwrap().destroy(loop_handle);
@@ -2493,6 +2512,10 @@ where
                     if finished {
                         if let Some(transfer) = selection.outgoing.remove(&n.window) {
                             transfer.destroy(loop_handle);
+                        }
+                    } else if transfer.needs_more_data() {
+                        if let Some(token) = transfer.token.as_ref() {
+                            let _ = loop_handle.enable(token);
                         }
                     }
                 }
