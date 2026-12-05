@@ -184,6 +184,7 @@ fn synth(c: &Compositor, events: Vec<Synthetic>) {
 struct WlProbe {
     configured: bool,
     pointer_serial: Option<u32>,
+    button_serial: Option<u32>,
     pointer_entered: bool,
     // Selection / clipboard
     selection_offer: Option<wl_data_offer::WlDataOffer>,
@@ -315,6 +316,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WlProbe {
             }
             wl_pointer::Event::Button { serial, state: WEnum::Value(wl_pointer::ButtonState::Pressed), .. } => {
                 p.pointer_serial = Some(serial);
+                p.button_serial = Some(serial);
             }
             _ => {}
         }
@@ -1207,8 +1209,9 @@ fn xwayland_crash_recovers_without_crashing_compositor() {
         ws.iter().all(|w| w.app_id != "Doomed") && ws.iter().any(|w| w.id == survivor.id)
     });
 
-    // Wait for backoff (1s) + re-arm, then connect a fresh X11 client to the SAME DISPLAY!
-    std::thread::sleep(Duration::from_millis(1300));
+    // Connect a fresh X11 client IMMEDIATELY to the SAME DISPLAY (no sleep!):
+    // lazy mode must re-arm the listen socket immediately and queue the
+    // connection across the 1 s crash backoff rather than returning ECONNREFUSED.
     let (conn2, screen_num2) = connect_x11(&display);
     let _xwin2 = create_solid_x11_window(&conn2, screen_num2, 260, 190, 0x22cc88, "reborn\0Reborn", "Reborn");
     let reborn = c.wait_window("Reborn");
@@ -1581,6 +1584,7 @@ fn xwayland_crash_mid_drag_does_not_panic_compositor() {
     let (dx, dy) = centre(&w_dst);
 
     // Press in Wayland source and start a Wayland drag.
+    wl.state.button_serial = None;
     synth(
         &c,
         vec![
@@ -1589,10 +1593,10 @@ fn xwayland_crash_mid_drag_does_not_panic_compositor() {
         ],
     );
     let deadline = Instant::now() + Duration::from_secs(5);
-    while wl.state.pointer_serial.is_none() && Instant::now() < deadline {
+    while wl.state.button_serial.is_none() && Instant::now() < deadline {
         wl.pump();
     }
-    let serial = wl.state.pointer_serial.expect("pointer serial");
+    let serial = wl.state.button_serial.expect("button press serial");
 
     let src = wl.ddm.create_data_source(&wl.qh, ());
     src.offer("text/plain;charset=utf-8".into());
@@ -1788,6 +1792,159 @@ fn x11_clipboard_x11_to_wayland() {
     let got = received.lock().unwrap().take().expect("Wayland reader finished");
     assert_eq!(got.len(), payload.len());
     assert_eq!(got, payload, "X11 -> Wayland INCR clipboard payload must match byte-for-byte");
+}
+
+#[test]
+fn dnd_wayland_to_x11_early_drop_before_first_status() {
+    // Regression test for Opus 5.5 #7: releasing a Wayland -> X11 drop BEFORE
+    // the X11 target has replied to the initial XdndPosition with XdndStatus
+    // must wait in `DroppingAwaitingStatus` and complete once XdndStatus(accept)
+    // arrives rather than cancelling prematurely.
+    let c = Compositor::start(xwayland_opts(&[]));
+    let display = wait_display(&c);
+
+    let mut wl = WlClient::new(&c, "org.example.earlysrc", 0x3366bb, (240, 240));
+    let w_src = c.wait_window("org.example.earlysrc");
+    c.ok(Request::Move { id: Some(w_src.id), x: 60, y: 120 });
+
+    let (conn, screen_num) = connect_x11(&display);
+    let xwin = create_solid_x11_window(&conn, screen_num, 300, 240, 0x44aa66, "earlydst\0EarlyDst", "EarlyDst");
+    let xdnd_aware = intern(&conn, "XdndAware");
+    let xdnd_enter = intern(&conn, "XdndEnter");
+    let xdnd_position = intern(&conn, "XdndPosition");
+    let xdnd_status = intern(&conn, "XdndStatus");
+    let xdnd_drop = intern(&conn, "XdndDrop");
+    let xdnd_finished = intern(&conn, "XdndFinished");
+    let xdnd_selection = intern(&conn, "XdndSelection");
+    let xdnd_action_copy = intern(&conn, "XdndActionCopy");
+    let utf8 = intern(&conn, "UTF8_STRING");
+    let drop_prop = intern(&conn, "AIZOME_EARLY_DROP");
+
+    conn.change_property32(PropMode::REPLACE, xwin, xdnd_aware, AtomEnum::ATOM, &[5]).unwrap();
+    conn.flush().unwrap();
+
+    let w_dst = c.wait_window("EarlyDst");
+    c.ok(Request::Move { id: Some(w_dst.id), x: 460, y: 120 });
+    c.settle();
+
+    let w_src = c.window("org.example.earlysrc").unwrap();
+    let w_dst = c.window("EarlyDst").unwrap();
+    let (sx, sy) = centre(&w_src);
+    let (dx, dy) = centre(&w_dst);
+
+    wl.state.button_serial = None;
+    synth(
+        &c,
+        vec![
+            Synthetic::PointerMotion { x: sx, y: sy },
+            Synthetic::PointerButton { button: "left".into(), pressed: true },
+        ],
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while wl.state.button_serial.is_none() && Instant::now() < deadline {
+        wl.pump();
+    }
+    let serial = wl.state.button_serial.expect("button press serial");
+
+    let src = wl.ddm.create_data_source(&wl.qh, ());
+    src.offer("text/plain;charset=utf-8".into());
+    src.set_actions(wl_data_device_manager::DndAction::Copy);
+    wl.dd.start_drag(Some(&src), &wl.surface, None, serial);
+    wl.pump();
+    c.settle();
+
+    // Move onto X11 target AND release immediately BEFORE pumping any X11 events
+    // (so no XdndStatus has been sent yet when the button is released!).
+    synth(
+        &c,
+        vec![
+            Synthetic::PointerMotion { x: dx, y: dy },
+            Synthetic::PointerButton { button: "left".into(), pressed: false },
+        ],
+    );
+    c.settle();
+
+    // Now the X11 client wakes up, sees XdndEnter + XdndPosition, replies with
+    // XdndStatus(accept), and must receive XdndDrop + payload cleanly.
+    let mut source_win = None;
+    let mut got_drop = false;
+    let mut dropped_data = None;
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while Instant::now() < deadline && !(got_drop && dropped_data.is_some() && wl.state.finished) {
+        wl.pump();
+        for (_mime, fd) in wl.state.send_requests.drain(..) {
+            std::thread::spawn(move || {
+                let mut f = std::fs::File::from(fd);
+                let _ = f.write_all(b"early-drop-payload");
+            });
+        }
+        while let Some(ev) = conn.poll_for_event().unwrap() {
+            match ev {
+                XEvent::ClientMessage(cm) if cm.window == xwin && cm.type_ == xdnd_enter => {
+                    source_win = Some(cm.data.as_data32()[0]);
+                }
+                XEvent::ClientMessage(cm) if cm.window == xwin && cm.type_ == xdnd_position => {
+                    let src_w = source_win.unwrap_or(cm.data.as_data32()[0]);
+                    let reply = ClientMessageEvent::new(32, src_w, xdnd_status, [xwin, 1, 0, 0, xdnd_action_copy]);
+                    conn.send_event(false, src_w, EventMask::NO_EVENT, reply).unwrap();
+                    conn.flush().unwrap();
+                }
+                XEvent::ClientMessage(cm) if cm.window == xwin && cm.type_ == xdnd_drop => {
+                    got_drop = true;
+                    let ts = cm.data.as_data32()[2];
+                    conn.convert_selection(xwin, xdnd_selection, utf8, drop_prop, ts).unwrap();
+                    conn.flush().unwrap();
+                }
+                XEvent::SelectionNotify(sn) if sn.requestor == xwin && sn.selection == xdnd_selection => {
+                    assert_ne!(sn.property, x11rb::NONE);
+                    let r = conn.get_property(true, xwin, drop_prop, AtomEnum::ANY, 0, 4096).unwrap().reply().unwrap();
+                    dropped_data = Some(String::from_utf8_lossy(&r.value).into_owned());
+                    if let Some(src_w) = source_win {
+                        let fin = ClientMessageEvent::new(32, src_w, xdnd_finished, [xwin, 1, xdnd_action_copy, 0, 0]);
+                        conn.send_event(false, src_w, EventMask::NO_EVENT, fin).unwrap();
+                        conn.flush().unwrap();
+                    }
+                }
+                _ => {}
+            }
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+
+    assert!(
+        got_drop,
+        "early drop must still deliver XdndDrop after delayed XdndStatus(accept) (source_win={source_win:?}, dropped_data={dropped_data:?}, drop_performed={}, cancelled={}, finished={})",
+        wl.state.drop_performed,
+        wl.state.cancelled,
+        wl.state.finished
+    );
+    assert_eq!(dropped_data.as_deref(), Some("early-drop-payload"));
+    assert!(wl.state.drop_performed, "Wayland source must receive dnd_drop_performed");
+    assert!(wl.state.finished, "Wayland source must receive dnd_finished");
+    assert!(!wl.state.cancelled, "early accepted drop must not cancel Wayland source");
+}
+
+#[test]
+fn x11_last_client_exit_and_immediate_reconnect() {
+    // Verifies `-terminate` + reconnect behavior in lazy mode: disconnecting the
+    // last normal X11 client must not break or stall an immediate reconnect.
+    let c = Compositor::start(xwayland_opts(&[]));
+    let display = wait_display(&c);
+
+    {
+        let (conn1, screen_num1) = connect_x11(&display);
+        let _w1 = create_solid_x11_window(&conn1, screen_num1, 220, 160, 0x3366cc, "first\0FirstX", "FirstX");
+        c.wait_window("FirstX");
+        // Drop the sole X11 client connection cleanly.
+    }
+    c.wait_windows("FirstX unmapped after disconnect", |ws| ws.iter().all(|w| w.app_id != "FirstX"));
+    std::thread::sleep(Duration::from_millis(200));
+
+    // Reconnect immediately on the same DISPLAY.
+    let (conn2, screen_num2) = connect_x11(&display);
+    let _w2 = create_solid_x11_window(&conn2, screen_num2, 240, 180, 0xcc6633, "second\0SecondX", "SecondX");
+    let w2 = c.wait_window("SecondX");
+    assert_eq!(w2.title, "SecondX");
 }
 
 /// Reads `(rss_kib, pss_kib)` from `/proc/<pid>/smaps_rollup` (falls back to `status` VmRSS).

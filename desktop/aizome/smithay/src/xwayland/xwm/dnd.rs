@@ -55,9 +55,10 @@ const BTN_LEFT: u32 = 0x110;
 const DND_VERSION: u32 = 5;
 const MIN_DND_VERSION: u32 = 2;
 const MAX_CHILD_TRAVERSAL_DEPTH: usize = 32;
-/// Maximum time to wait for `XdndFinished` from an X11 drop target before
-/// expiring a stale `WaylandOffer` so it cannot permanently lock out X11 drags.
-const OFFER_FINISH_TIMEOUT: Duration = Duration::from_secs(5);
+/// Maximum time to wait for `XdndFinished` (or pending `XdndStatus` after an
+/// early drop) from an X11 drop target before expiring a stale `WaylandOffer`
+/// so it cannot permanently lock out X11 drags.
+pub(super) const OFFER_FINISH_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Typestate machines and branded XDND protocol primitives.
 ///
@@ -137,6 +138,8 @@ pub mod dnd_machine {
         #[derive(Debug, Default)]
         pub struct OfferCtx {
             pub client_accepts: bool,
+            /// Whether the current target endpoint has sent at least one `XdndStatus`.
+            pub received_status: bool,
         }
 
         aizome_typestate::machine! {
@@ -207,6 +210,7 @@ pub mod dnd_machine {
             }
 
             pub fn on_unsolicited_status(self, accepted: bool) -> Self {
+                self.ctx.received_status = true;
                 self.ctx.client_accepts = accepted;
                 self
             }
@@ -218,6 +222,7 @@ pub mod dnd_machine {
                 accepted: bool,
                 has_queued_pos: bool,
             ) -> (StatusOutcome<'s>, StatusAction) {
+                self.ctx.received_status = true;
                 self.ctx.client_accepts = accepted;
                 if has_queued_pos {
                     (
@@ -233,7 +238,7 @@ pub mod dnd_machine {
             }
 
             pub fn on_drop(self) -> (DropOutcome<'s>, DropAction) {
-                if self.ctx.client_accepts {
+                if self.ctx.client_accepts || !self.ctx.received_status {
                     (
                         DropOutcome::DroppingAwaitingStatus(DroppingAwaitingStatus::enter(self.ctx, ())),
                         DropAction::WaitForStatus,
@@ -261,10 +266,12 @@ pub mod dnd_machine {
                 self.with_typed(|st| match st {
                     OfferPhaseAny::HoverIdle(s) => {
                         s.ctx.client_accepts = false;
+                        s.ctx.received_status = false;
                         (HoverIdle::enter(s.ctx, ()).into(), true)
                     }
                     OfferPhaseAny::HoverAwaitingStatus(s) => {
                         s.ctx.client_accepts = false;
+                        s.ctx.received_status = false;
                         (HoverIdle::enter(s.ctx, ()).into(), true)
                     }
                     OfferPhaseAny::DroppingAwaitingStatus(s) => (s.into(), false),
@@ -278,18 +285,22 @@ pub mod dnd_machine {
                 self.with_typed(|st| match st {
                     OfferPhaseAny::HoverIdle(s) => {
                         s.ctx.client_accepts = false;
+                        s.ctx.received_status = false;
                         (Closed::enter(s.ctx, ()).into(), ())
                     }
                     OfferPhaseAny::HoverAwaitingStatus(s) => {
                         s.ctx.client_accepts = false;
+                        s.ctx.received_status = false;
                         (Closed::enter(s.ctx, ()).into(), ())
                     }
                     OfferPhaseAny::DroppingAwaitingStatus(s) => {
                         s.ctx.client_accepts = false;
+                        s.ctx.received_status = false;
                         (Closed::enter(s.ctx, ()).into(), ())
                     }
                     OfferPhaseAny::DroppedAwaitingFinish(s) => {
                         s.ctx.client_accepts = false;
+                        s.ctx.received_status = false;
                         (Closed::enter(s.ctx, ()).into(), ())
                     }
                     OfferPhaseAny::Closed(s) => (s.into(), ()),
@@ -299,6 +310,7 @@ pub mod dnd_machine {
 
         impl<'s> DroppingAwaitingStatus<'s> {
             pub fn on_status(self, accepted: bool) -> (StatusOutcome<'s>, StatusAction) {
+                self.ctx.received_status = true;
                 self.ctx.client_accepts = accepted;
                 if accepted {
                     (
@@ -472,7 +484,10 @@ pub mod dnd_machine {
 
         #[test]
         fn unaccepted_offer_drop_sends_leave_and_closes() {
-            let mut offer = OfferPhase::new(OfferCtx { client_accepts: false });
+            let mut offer = OfferPhase::new(OfferCtx {
+                client_accepts: false,
+                received_status: true,
+            });
             let action = offer.with_typed(|st| match st {
                 OfferPhaseAny::HoverIdle(s) => {
                     let (n, a) = s.on_drop();
@@ -489,7 +504,10 @@ pub mod dnd_machine {
 
         #[test]
         fn drop_while_awaiting_status_defers_when_previously_accepted() {
-            let mut offer = OfferPhase::new(OfferCtx { client_accepts: true });
+            let mut offer = OfferPhase::new(OfferCtx {
+                client_accepts: true,
+                received_status: true,
+            });
             offer.with_typed(|st| match st {
                 OfferPhaseAny::HoverIdle(s) => (s.on_motion().into(), ()),
                 other => (other, ()),
@@ -511,6 +529,58 @@ pub mod dnd_machine {
             });
             assert_eq!(status_action, StatusAction::SendDrop);
             assert_eq!(*offer.stored(), OfferPhaseState::DroppedAwaitingFinish(()));
+        }
+
+        #[test]
+        fn early_drop_before_first_status_waits_then_drops_or_cancels() {
+            // Accept path: release before first XdndStatus -> DroppingAwaitingStatus -> SendDrop.
+            let mut offer = OfferPhase::new(OfferCtx::default());
+            offer.with_typed(|st| match st {
+                OfferPhaseAny::HoverIdle(s) => (s.on_motion().into(), ()),
+                other => (other, ()),
+            });
+            let drop_action = offer.with_typed(|st| match st {
+                OfferPhaseAny::HoverAwaitingStatus(s) => {
+                    let (n, a) = s.on_drop();
+                    (n.into(), a)
+                }
+                other => (other, DropAction::NoOp),
+            });
+            assert_eq!(drop_action, DropAction::WaitForStatus);
+            assert_eq!(*offer.stored(), OfferPhaseState::DroppingAwaitingStatus(()));
+
+            let status_action = offer.with_typed(|st| match st {
+                OfferPhaseAny::DroppingAwaitingStatus(s) => {
+                    let (n, a) = s.on_status(true);
+                    (n.into(), a)
+                }
+                other => (other, StatusAction::Idle),
+            });
+            assert_eq!(status_action, StatusAction::SendDrop);
+            assert_eq!(*offer.stored(), OfferPhaseState::DroppedAwaitingFinish(()));
+
+            // Reject path: release before first XdndStatus -> XdndStatus(false) -> SendLeaveAndClose.
+            let mut offer2 = OfferPhase::new(OfferCtx::default());
+            offer2.with_typed(|st| match st {
+                OfferPhaseAny::HoverIdle(s) => (s.on_motion().into(), ()),
+                other => (other, ()),
+            });
+            offer2.with_typed(|st| match st {
+                OfferPhaseAny::HoverAwaitingStatus(s) => {
+                    let (n, _) = s.on_drop();
+                    (n.into(), ())
+                }
+                other => (other, ()),
+            });
+            let reject_action = offer2.with_typed(|st| match st {
+                OfferPhaseAny::DroppingAwaitingStatus(s) => {
+                    let (n, a) = s.on_status(false);
+                    (n.into(), a)
+                }
+                other => (other, StatusAction::Idle),
+            });
+            assert_eq!(reject_action, StatusAction::SendLeaveAndClose);
+            assert_eq!(*offer2.stored(), OfferPhaseState::Closed(()));
         }
     }
 }
@@ -630,8 +700,9 @@ impl XWmDnd {
         self.selection.has_window(window)
     }
 
-    /// Expire a dropped `active_offer` if the X11 target never sent `XdndFinished`.
-    fn expire_stale_offer(&mut self) {
+    /// Expire a dropped `active_offer` if the X11 target never sent `XdndFinished`
+    /// (or never answered `XdndStatus` after an early drop).
+    pub(super) fn expire_stale_offer(&mut self) {
         let expired = self.active_offer.as_ref().is_some_and(|offer| {
             let st = offer.state.lock().unwrap();
             matches!(st.phase.stored(), OfferPhaseState::Closed(()))
@@ -642,6 +713,13 @@ impl XWmDnd {
         if expired {
             warn!("Expiring stale XDND offer (X11 target did not send XdndFinished)");
             if let Some(offer) = self.active_offer.take() {
+                let endpoint = offer.state.lock().unwrap().endpoint;
+                send_xdnd_leave(
+                    &self.selection.conn,
+                    *self.selection.window,
+                    &endpoint,
+                    &self.selection.atoms,
+                );
                 offer.source.cancel();
             }
         }
@@ -824,13 +902,16 @@ impl XWmDnd {
         Ok(())
     }
 
+    /// Returns `true` when `XdndDrop` was just sent from `DroppingAwaitingStatus`
+    /// so the caller can re-arm the stale-offer expiry timer.
     pub fn handle_status(
         &mut self,
         status_msg: ClientMessageData,
         atoms: &Atoms,
         client_scale: Arc<AtomicF64>,
-    ) {
+    ) -> bool {
         let mut close_offer = false;
+        let mut sent_drop = false;
 
         if let Some(offer) = self.active_offer.as_ref() {
             let data = status_msg.as_data32();
@@ -844,9 +925,7 @@ impl XWmDnd {
 
                 if !matches!(
                     offer_state.phase.stored(),
-                    OfferPhaseState::DroppingAwaitingStatus(())
-                        | OfferPhaseState::DroppedAwaitingFinish(())
-                        | OfferPhaseState::Closed(())
+                    OfferPhaseState::DroppedAwaitingFinish(()) | OfferPhaseState::Closed(())
                 ) {
                     let old_action = offer_state.preferred_action;
                     if accepted {
@@ -916,6 +995,7 @@ impl XWmDnd {
                     StatusAction::SendDrop => {
                         offer_state.dropped_at = Some(Instant::now());
                         send_xdnd_drop(&self.selection.conn, *self.selection.window, &endpoint, atoms);
+                        sent_drop = true;
                     }
                     StatusAction::SendLeaveAndClose => {
                         send_xdnd_leave(&self.selection.conn, *self.selection.window, &endpoint, atoms);
@@ -930,6 +1010,7 @@ impl XWmDnd {
         if close_offer {
             self.active_offer.take();
         }
+        sent_drop
     }
 
     pub fn handle_finished(&mut self, status_msg: ClientMessageData) {
@@ -1867,7 +1948,7 @@ impl<D: XwmHandler + SeatHandler> DndFocus<D> for X11Surface {
             let mut offer = XwmOfferData {
                 state: Arc::new(Mutex::new(XwmOfferState {
                     endpoint,
-                    phase: OfferPhase::new(OfferCtx { client_accepts: false }),
+                    phase: OfferPhase::new(OfferCtx::default()),
 
                     preferred_action: initial_action,
                     supported_actions: metadata.dnd_actions,
@@ -2068,12 +2149,16 @@ impl<D: XwmHandler + SeatHandler> DndFocus<D> for X11Surface {
 
         let endpoint = state.endpoint;
         match action {
-            DropAction::WaitForStatus => {}
+            DropAction::WaitForStatus => {
+                state.dropped_at = Some(Instant::now());
+                xwm.arm_offer_expiry();
+            }
             DropAction::SendDrop => {
                 // Note: DnDGrab::drop already invokes `source.drop_performed()` when
                 // `validated() == true`, so we do NOT call it a second time here.
                 state.dropped_at = Some(Instant::now());
                 send_xdnd_drop(&xwm.conn, *xwm.dnd.selection.window, &endpoint, &self.atoms);
+                xwm.arm_offer_expiry();
             }
             DropAction::SendLeaveAndClose => {
                 send_xdnd_leave(&xwm.conn, *xwm.dnd.selection.window, &endpoint, &self.atoms);
@@ -2096,6 +2181,13 @@ impl<S: Source> OfferData for XwmOfferData<S> {
 
     fn validated(&self) -> bool {
         let state = self.state.lock().unwrap();
-        state.active && state.preferred_action != DndAction::None && state.phase.ctx().client_accepts
+        // Optimistically validate an early drop released before the X11 target
+        // replies to our initial `XdndPosition`, letting `DroppingAwaitingStatus`
+        // wait for `XdndStatus` and cancel cleanly if the target rejects.
+        let optimistic_initial = matches!(state.phase.stored(), OfferPhaseState::HoverAwaitingStatus(()))
+            && !state.phase.ctx().received_status;
+        state.active
+            && state.preferred_action != DndAction::None
+            && (state.phase.ctx().client_accepts || optimistic_initial)
     }
 }
