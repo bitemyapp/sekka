@@ -1947,6 +1947,48 @@ fn x11_last_client_exit_and_immediate_reconnect() {
     assert_eq!(w2.title, "SecondX");
 }
 
+#[test]
+fn x11_windows_still_map_after_randr_primary_output_change() {
+    // Regression test for upstream Smithay `set_randr_primary_output` bug where
+    // pushing `randr_set_output_primary`'s sequence number into
+    // `sequences_to_ignore` without a trailing X11 request caused `X11Wm` to
+    // drop all subsequent events from other X11 clients (`should_ignore=true`).
+    let opts = Options {
+        outputs: &["1280x800@1", "1024x768@1"],
+        renderer: Some("pixman"),
+        args: &["--with-xwayland"],
+        ..Default::default()
+    };
+    let c = Compositor::start(opts);
+    let display = wait_display(&c);
+
+    // Trigger lazy XWayland and wait for X11Wm + RandR outputs to be up.
+    let (conn1, screen_num1) = connect_x11(&display);
+    let _w1 = create_solid_x11_window(&conn1, screen_num1, 220, 160, 0x3366cc, "before\0BeforePrimary", "BeforePrimary");
+    c.wait_window("BeforePrimary");
+    drop(conn1);
+    c.wait_windows("BeforePrimary unmapped", |ws| ws.iter().all(|w| w.app_id != "BeforePrimary"));
+
+    // Switch primary output twice so `wm.set_randr_primary_output(...)` is the
+    // final X11 request sent by X11Wm, then map a fresh X11 client immediately
+    // with no intervening Wayland activity.
+    c.ok(Request::SetPrimaryOutput { name: "HEADLESS-2".into() });
+    c.settle();
+
+    let (conn2, screen_num2) = connect_x11(&display);
+    let _w2 = create_solid_x11_window(&conn2, screen_num2, 260, 180, 0x229955, "after1\0AfterPrimary1", "AfterPrimary1");
+    let w2 = c.wait_window("AfterPrimary1");
+    assert_eq!(w2.title, "AfterPrimary1");
+
+    c.ok(Request::SetPrimaryOutput { name: "HEADLESS-1".into() });
+    c.settle();
+
+    let (conn3, screen_num3) = connect_x11(&display);
+    let _w3 = create_solid_x11_window(&conn3, screen_num3, 260, 180, 0xcc5533, "after2\0AfterPrimary2", "AfterPrimary2");
+    let w3 = c.wait_window("AfterPrimary2");
+    assert_eq!(w3.title, "AfterPrimary2");
+}
+
 /// Reads `(rss_kib, pss_kib)` from `/proc/<pid>/smaps_rollup` (falls back to `status` VmRSS).
 fn proc_mem_kib(pid: u32) -> (u64, u64) {
     if let Ok(text) = std::fs::read_to_string(format!("/proc/{pid}/smaps_rollup")) {
