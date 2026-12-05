@@ -223,13 +223,18 @@ in
 
   # A dependency build's install phase: its target directory without the
   # first-party stubs, which the package must compile from its own source.
+  # Cargo names a unit's files after its package or crate and a 16-digit
+  # hash; matching the hash keeps the fork's `smithay` from taking
+  # `smithay-client-toolkit` with it.
   saveTarget = ''
     runHook preInstall
+    hash=$(printf '[0-9a-f]%.0s' {1..16})
     for profile in target/*/ target/*/*/; do
       [ -d "$profile/.fingerprint" ] || continue
       for name in ${lib.escapeShellArgs names}; do
-        rm -rf "$profile".fingerprint/"$name"-* "$profile"build/"$name"-* \
-          "$profile"deps/lib"''${name//-/_}"-* "$profile"deps/"''${name//-/_}"-*
+        crate=''${name//-/_}
+        rm -rf "$profile".fingerprint/"$name"-$hash "$profile"build/"$name"-$hash \
+          "$profile"deps/lib"$crate"-$hash.* "$profile"deps/"$crate"-$hash "$profile"deps/"$crate"-$hash.*
       done
       # Binaries and libraries Cargo copied out of deps/.
       find "$profile" -maxdepth 1 -type f -delete
