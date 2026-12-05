@@ -303,6 +303,7 @@ pkgs.runCommand "yukimi-catalog-platforms" { nativeBuildInputs = [ pkgs.python3 
               assert apps["t3code"]["unavailable"] is None, where
               assert apps["antigravity"]["unavailable"] is None and apps["antigravity"]["preload"] is False, where
               assert apps["uta"]["unavailable"] is None and apps["uta"]["preload"] is False, where
+              assert apps["aizu"]["unavailable"] is None and apps["aizu"]["preload"] is False, where
               assert (apps["superluminal"]["unavailable"] is None) == (system == "x86_64-linux"), where
   # Where the Nixpkgs a catalog's packages come from installs unsupported
   # packages, an ARM system is offered Discord from that catalog alone, though
