@@ -1151,6 +1151,34 @@ impl X11Wm {
         self.servertime_counter.is_some()
     }
 
+    /// Returns the local client PIDs currently connected to the Xwayland server
+    /// via X-Resource (`XResQueryClients` + `XResQueryClientIds`).
+    pub fn connected_client_pids(&self) -> Result<Vec<u32>, ReplyOrIdError> {
+        use x11rb::protocol::res::{ClientIdMask, ClientIdSpec, query_client_ids, query_clients};
+
+        let clients = query_clients(&*self.conn)?.reply()?.clients;
+        if clients.is_empty() {
+            return Ok(Vec::new());
+        }
+        let specs: Vec<ClientIdSpec> = clients
+            .iter()
+            .map(|c| ClientIdSpec {
+                client: c.resource_base,
+                mask: ClientIdMask::LOCAL_CLIENT_PID,
+            })
+            .collect();
+        let reply = query_client_ids(&*self.conn, &specs)?.reply()?;
+        let mut pids = Vec::new();
+        for id_val in reply.ids {
+            if let Some(&pid) = id_val.value.first() {
+                if pid > 0 && !pids.contains(&pid) {
+                    pids.push(pid);
+                }
+            }
+        }
+        Ok(pids)
+    }
+
     /// Raises a window in the internal X11 state
     ///
     /// Needs to be called to match raising of windows inside the compositor to keep the stacking order
