@@ -5,7 +5,9 @@
 //! - **Lazy socket activation (default):** pre-binds `/tmp/.X11-unix/X<N>`
 //!   (and abstract socket) via [`XWaylandSockets::prepare`] at startup,
 //!   exports `DISPLAY=:<N>` immediately to the session, and spawns `Xwayland`
-//!   only on the first X11 client connection (zero Xwayland RAM/CPU while idle).
+//!   only on the first X11 client connection (zero Xwayland RAM/CPU until the
+//!   first X11 client connects; once started, Xwayland stays resident for the
+//!   rest of the session because `X11Wm` holds the `-wm` connection).
 //! - **Eager startup (`--eager-xwayland`):** spawns `Xwayland` immediately at
 //!   compositor startup (for latency comparison and compatibility benchmarking).
 //!
@@ -13,7 +15,8 @@
 //! survive `aizome-comp-logic` hot-reloads cleanly.
 
 use std::collections::HashMap;
-use std::os::fd::OwnedFd;
+use std::io::{BufRead, BufReader};
+use std::os::fd::{FromRawFd, OwnedFd};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
@@ -94,6 +97,9 @@ pub struct XWaylandManager {
     pub kb_grab: Option<(Serial, WlSurface, ZwpXwaylandKeyboardGrabV1)>,
     /// When the last `Xwayland` process was spawned (for crash backoff reset).
     last_spawn: Option<Instant>,
+    /// Earliest instant the next lazy `Xwayland` spawn is permitted (crash-loop
+    /// backoff applied to spawning while keeping the lazy listen socket armed).
+    next_allowed_spawn: Option<Instant>,
     backoff: Duration,
     /// Last applied client scale so we don't spam XSETTINGS/RESOURCE_MANAGER.
     last_scale: Option<f64>,
@@ -201,10 +207,39 @@ fn arm_lazy_sockets(state: &mut State, sockets: XWaylandSockets) {
         };
         let source = Generic::new(dup_fd, Interest::READ, Mode::Level);
         match state.az.lh.insert_source(source, |_, _, state: &mut State| {
+            let now = Instant::now();
+            if let Some(deadline) = state.az.xwayland.next_allowed_spawn
+                && deadline > now
+            {
+                // Crash-loop backoff: keep `state.az.xwayland.sockets` alive so
+                // the client stays queued in the kernel listen backlog instead of
+                // getting ECONNREFUSED, and spawn once the backoff window elapses.
+                let wait = deadline.saturating_duration_since(now);
+                clear_socket_watchers(state);
+                if state.az.xwayland.restart_timer.is_none() {
+                    info!(?wait, "delaying lazy Xwayland respawn for crash backoff (socket remains armed)");
+                    if let Ok(token) =
+                        state.az.lh.insert_source(Timer::from_duration(wait), move |_, _, state: &mut State| {
+                            state.az.xwayland.restart_timer = None;
+                            state.az.xwayland.next_allowed_spawn = None;
+                            if state.az.xwayland.wm.is_none()
+                                && let Some(sockets) = state.az.xwayland.sockets.take()
+                            {
+                                spawn_xwayland(state, sockets);
+                            }
+                            TimeoutAction::Drop
+                        })
+                    {
+                        state.az.xwayland.restart_timer = Some(token);
+                    }
+                }
+                return Ok(PostAction::Remove);
+            }
             if let Some(sockets) = state.az.xwayland.sockets.take() {
                 let display_num = sockets.display_number();
                 info!(display = format!(":{display_num}"), "first X11 client connected; spawning Xwayland lazily");
                 clear_socket_watchers(state);
+                state.az.xwayland.next_allowed_spawn = None;
                 spawn_xwayland(state, sockets);
             }
             Ok(PostAction::Remove)
@@ -234,6 +269,16 @@ fn desired_scale(state: &State) -> f64 {
         .max(1.0)
 }
 
+fn make_stderr_pipe() -> (Stdio, Option<std::fs::File>) {
+    let mut fds = [0i32; 2];
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+        return (Stdio::null(), None);
+    }
+    let read_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+    let write_fd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+    (Stdio::from(write_fd), Some(std::fs::File::from(read_fd)))
+}
+
 fn spawn_xwayland(state: &mut State, sockets: XWaylandSockets) {
     if let Some(token) = state.az.xwayland.xwayland_source.take() {
         state.az.lh.remove(token);
@@ -241,13 +286,14 @@ fn spawn_xwayland(state: &mut State, sockets: XWaylandSockets) {
     state.az.xwayland.last_spawn = Some(Instant::now());
     let initial_scale = desired_scale(state);
     let dh = state.az.dh.clone();
+    let (stderr_stdio, stderr_reader) = make_stderr_pipe();
     let res = XWayland::spawn_with_sockets(
         &dh,
         sockets,
         std::iter::empty::<(String, String)>(),
         ["-force-xrandr-emulation"],
         Stdio::null(),
-        Stdio::null(),
+        stderr_stdio,
         |_| {},
         false,
     );
@@ -259,6 +305,16 @@ fn spawn_xwayland(state: &mut State, sockets: XWaylandSockets) {
             return;
         }
     };
+    if let Some(reader) = stderr_reader {
+        let _ = std::thread::Builder::new().name("xwayland-stderr".into()).spawn(move || {
+            for line in BufReader::new(reader).lines().map_while(Result::ok) {
+                let line = line.trim_end();
+                if !line.is_empty() {
+                    warn!(target: "aizome::xwayland::stderr", "{line}");
+                }
+            }
+        });
+    }
     // Set XWayland's client coordinate scale BEFORE Xwayland binds wl_output /
     // xdg_output globals so its initial RandR screen matches HiDPI outputs.
     if let Some(data) = client.get_data::<smithay::xwayland::XWaylandClientData>() {
@@ -427,6 +483,27 @@ fn schedule_restart(state: &mut State) {
     let wait = state.az.xwayland.backoff;
     state.az.xwayland.backoff = (wait * 2).min(Duration::from_secs(30));
     let display_num = state.az.xwayland.display_number;
+
+    // In lazy mode, re-arm the listening socket IMMEDIATELY so new X11 clients
+    // queue cleanly instead of getting ECONNREFUSED ("cannot open display")
+    // during the backoff window; backoff applies only to spawning Xwayland.
+    if state.az.xwayland.mode == XWaylandMode::Lazy {
+        match XWaylandSockets::prepare(display_num, true) {
+            Ok(sockets) => {
+                let n = sockets.display_number();
+                state.az.xwayland.display_number = Some(n);
+                state.az.children.x_display = Some(format!(":{n}"));
+                state.az.xwayland.next_allowed_spawn = Some(Instant::now() + wait);
+                info!(?wait, display = format!(":{n}"), "re-armed lazy XWayland socket immediately after exit");
+                arm_lazy_sockets(state, sockets);
+                return;
+            }
+            Err(e) => {
+                warn!(display = ?display_num, "immediate lazy XWayland socket re-arm failed (will retry): {e}");
+            }
+        }
+    }
+
     info!(?wait, display = ?display_num, "scheduling XWayland recovery");
     if let Ok(token) = state.az.lh.insert_source(Timer::from_duration(wait), move |_, _, state: &mut State| {
         state.az.xwayland.restart_timer = None;

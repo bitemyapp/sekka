@@ -26,8 +26,6 @@ use common::*;
 
 const MS: Duration = Duration::from_millis(1);
 
-/// xwayland-satellite's process: an X11 app's windows are its.
-const SATELLITE: i32 = 900;
 const MPV: i32 = 2600;
 const VLC: u32 = 2100;
 const CHROME: i32 = 2400;
@@ -78,7 +76,7 @@ fn theatre(day: bool) -> Harness<Shell> {
     }
     for (id, app, title, pid) in [
         (20, "mpv", "Test Pattern - mpv", MPV),
-        (21, "vlc", "Test Pattern - VLC media player", SATELLITE),
+        (21, "vlc", "Test Pattern - VLC media player", VLC as i32),
         (22, "google-chrome", "A Film - Google Chrome", CHROME),
     ] {
         let window = WindowInfo {
@@ -389,12 +387,11 @@ fn a_row_leads_to_its_app_and_never_lets_go_of_its_hold() {
     let p = open_panel(&mut h);
     let Panel::Awake(panel) = h.program().panel_data(TrayWidget::Awake) else { panic!("the cup's panel") };
     let row = |name: &str| panel.holders.iter().find(|r| r.name == name).unwrap_or_else(|| panic!("no row {name}"));
-    // Each row's window: its own, and for VLC (an X11 app, whose window
-    // is satellite's on the Wayland side) the one a switch to it shows.
+    // Each row's window (including X11 VLC via its real XRes PID) and its
+    // own process for Myaku.
     assert_eq!(row("mpv Media Player").window, Some(20));
     assert_eq!(row("VLC media player").window, Some(21));
     assert_eq!(row("Google Chrome").window, Some(22));
-    // And its own process for Myaku, never satellite's.
     assert_eq!(row("VLC media player").pid.map(|pid| pid.get()), Some(VLC));
     assert_eq!(row("mpv Media Player").pid.map(|pid| pid.get()), Some(MPV as u32));
 

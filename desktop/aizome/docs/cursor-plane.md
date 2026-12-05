@@ -65,7 +65,7 @@ stride wider than its pixels, and a wider stride than the plane's.
    `icons.rs:123`, `painter.rs:167`, `recovery/mod.rs:344`,
    `recovery/view.rs:178`).
 5. **Client cursors lost the hardware cursor.** A cursor a client draws
-   (X11 apps through xwayland-satellite, games, apps without cursor-shape) is
+   (X11 apps through XWayland, games, apps without cursor-shape) is
    now redrawn into the primary plane whenever it moves. Over a fullscreen
    window it should also stop direct scanout of that window, since an shm
    cursor can't go on an overlay plane above it. That follows from how Smithay
