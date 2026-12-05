@@ -508,6 +508,27 @@ Notes for client authors:
   removing Desks stops at one each. In the overview, Delete removes the
   Desk under the pointer as Remove in the bar's Desk menu does (one code
   path, `Actions::remove_desk`), while no filter is typed.
+- **Display Personalities** (`[windows] display_desks`, Settei's Desktop
+  pane): `"shared"` (the default) is the one list of Desks above;
+  `"per-display"` gives each display a row of Desks of its own, as many
+  tiling window managers keep workspaces per monitor. A display is known by make, model and
+  serial (by connector when any is unknown or two displays share them),
+  and starts with its `[[desks]]` entries that name it (`display = {make,
+  model, serial}` or `{connector}`), else four. ⌃❖N, ⌃❖←/→ and numbers in
+  `set-desk` count in the row of the display with the focus (of `output`,
+  given one); a Desk shows only on its own display, which takes the focus,
+  and no display ever swaps. ⌃❖, and ⌃❖. give the focus to the display
+  left or right (both modes), ⌃⇧❖, and ⌃⇧❖. take the window there. The
+  overview, the bar's strip and the marking menu's Desks are that
+  display's row. A display that goes leaves its Desks with windows (and
+  the one with the focus) at the end of the main display's row, marked
+  `away_from`; its empty ones wait out of every row; back, it takes them
+  and shows the Desk it showed. `move-desk-to-output` gives a Desk to
+  another row. Switching modes loses no window and changes no display's
+  Desk: to rows, each display's Desk becomes its own and hidden Desks with
+  windows, a name or a folder go to the main display; back, the rows join,
+  the main display's first, dropping empty default ones. Each mode saves
+  only its own `[[desks]]` entries.
 - **Overview** (⌃❖↑), **switcher** (❖Tab), **marking menu** (right press
   on a tab, or ⌃❖Space for the focused window: arrows, letters and digits
   pick, and the pointer only what it's over), **area screenshots** (❖⇧4; the shell borrows the picker with

@@ -8,7 +8,7 @@ use aizome_ipc::{Client, Rect, Request, Response, WindowInfo};
 use serde::{Deserialize, Serialize};
 
 /// Where a sticky was, as the compositor had it.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Place {
     pub x: i32,
     pub y: i32,
@@ -16,11 +16,22 @@ pub struct Place {
     pub h: i32,
     /// 1-based; none when it shows on every Desk.
     pub desk: Option<u32>,
+    /// The display it was on: with per-display Desks, `desk` counts in
+    /// that display's row.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<String>,
 }
 
 impl Place {
     pub fn of(w: &WindowInfo) -> Place {
-        Place { x: w.geometry.x, y: w.geometry.y, w: w.geometry.w, h: w.geometry.h, desk: w.desk }
+        Place {
+            x: w.geometry.x,
+            y: w.geometry.y,
+            w: w.geometry.w,
+            h: w.geometry.h,
+            desk: w.desk,
+            output: w.output.clone(),
+        }
     }
 }
 
@@ -59,11 +70,22 @@ pub fn settle_sticky(title: &str, place: Option<Place>, float: bool) -> bool {
     }
     if let Some(p) = place {
         if let Some(d) = p.desk {
-            let _ = c.request(&Request::MoveToDesk { id, desk: aizome_ipc::DeskSel::Index(d), follow: false });
+            let desk = p.output.as_deref().and_then(|o| desk_in_row(&mut c, o, d)).unwrap_or(aizome_ipc::DeskSel::Index(d));
+            let _ = c.request(&Request::MoveToDesk { id, desk, follow: false });
         }
         let _ = c.request(&Request::Resize { id, rect: Rect::new(p.x, p.y, p.w.max(120), p.h.max(80)) });
     }
     true
+}
+
+/// With per-display Desks, Desk `index` of a display's row (none with
+/// shared Desks, or that display gone).
+fn desk_in_row(c: &mut Client, output: &str, index: u32) -> Option<aizome_ipc::DeskSel> {
+    let Ok(Response::Desks { desks, .. }) = c.request(&Request::Desks) else { return None };
+    desks
+        .iter()
+        .find(|d| d.row.as_deref() == Some(output) && d.index == index)
+        .map(|d| aizome_ipc::DeskSel::Id { id: d.id })
 }
 
 /// Keep the sticky titled `title` above the others, or not.

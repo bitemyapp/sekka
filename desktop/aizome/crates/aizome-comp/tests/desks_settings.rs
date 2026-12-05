@@ -39,7 +39,7 @@ fn saved_names(c: &Compositor) -> Vec<String> {
 }
 
 fn add(c: &Compositor, name: &str) {
-    c.ok(Request::AddDesk { name: name.into(), folder: None, index: None });
+    c.ok(Request::AddDesk { name: name.into(), folder: None, index: None, output: None });
 }
 
 fn eventually(c: &Compositor, what: &str, done: impl Fn() -> bool) {
@@ -83,7 +83,7 @@ fn desks_added_here_are_saved_and_a_settings_change_keeps_them() {
     // Four by default, written nowhere.
     assert!(saved(&c).desks.is_empty());
     for name in ["5", "6", "7"] {
-        c.ok(Request::AddDesk { name: name.into(), folder: None, index: None });
+        c.ok(Request::AddDesk { name: name.into(), folder: None, index: None, output: None });
     }
     let seven = names(&["1", "2", "3", "4", "5", "6", "7"]);
     assert_eq!(live(&c), seven);
@@ -202,7 +202,7 @@ fn desks_written_to_the_settings_are_announced_at_once() {
     let mut events = Client::connect_to(&c.ipc).unwrap().events().unwrap();
     // On the subscriber's own connection the response comes after the
     // events sent before it: these are what the request itself said.
-    let request = Request::AddDesk { name: "5".into(), folder: None, index: None };
+    let request = Request::AddDesk { name: "5".into(), folder: None, index: None, output: None };
     assert!(matches!(events.request(&request).unwrap(), Response::Ok));
     events.stream().set_read_timeout(Some(Duration::from_millis(1))).unwrap();
     let said: Vec<Event> = events.by_ref().map_while(Result::ok).collect();

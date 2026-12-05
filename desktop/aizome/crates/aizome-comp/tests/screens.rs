@@ -250,3 +250,30 @@ fn losing_an_unfocused_display_announces_that_its_desk_is_no_longer_visible() {
         }
     }
 }
+
+#[test]
+fn with_per_display_desks_each_display_steps_through_a_row_of_its_own() {
+    let settings = "[appearance]\neffects = \"austere\"\n[windows]\ndisplay_desks = \"per-display\"\n";
+    let c = Compositor::start(Options { settings, ..two("1280x800@1") });
+    let rows = |c: &Compositor| {
+        let d = desks(c);
+        let of = |o: &str| d.iter().filter(|d| d.row.as_deref() == Some(o)).map(|d| d.index).collect::<Vec<_>>();
+        (of("HEADLESS-1"), of("HEADLESS-2"))
+    };
+    assert_eq!(rows(&c), (vec![1, 2, 3, 4], vec![1, 2, 3, 4]));
+    assert_eq!((shows(&c, "HEADLESS-1"), shows(&c, "HEADLESS-2")), (Some(1), Some(1)));
+
+    // ⌃❖3 on the second display: its own Desk 3; the first stays.
+    click(&c, 1280.0 + 640.0, 700.0);
+    c.ok(Request::Action { action: "go-to-desk-3".into() });
+    assert_eq!((shows(&c, "HEADLESS-1"), shows(&c, "HEADLESS-2")), (Some(1), Some(3)));
+    // ⌃❖, to the first display, and a Desk added there is in its row,
+    // saved for that display.
+    c.ok(Request::Action { action: "previous-display".into() });
+    assert_eq!(current(&c), 1);
+    c.ok(Request::AddDesk { name: "Mail".into(), folder: None, index: None, output: None });
+    assert_eq!(rows(&c).0, vec![1, 2, 3, 4, 5]);
+    let file = aizome_comp_core::aizome_config::Settings::load_from(&c.dir.join("config/aizome/settings.toml")).unwrap();
+    let mail = file.desks.iter().find(|d| d.name == "Mail").expect("Mail saved");
+    assert_eq!(mail.display.as_ref().map(|k| k.label()), Some("HEADLESS-1".into()));
+}

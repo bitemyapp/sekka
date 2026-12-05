@@ -128,9 +128,13 @@ pub struct Saved {
 
 impl Logic {
     pub fn new(settings: &aizome_comp_core::aizome_config::Settings) -> Logic {
-        let desks = settings.desks_or_default().into_iter().map(|d| (d.name, d.folder));
+        // With per-display Desks, each display brings its own as it comes.
+        let per_display = settings.windows.display_desks == aizome_comp_core::aizome_config::DisplayDesks::PerDisplay;
+        let desks = settings.desks_or_default().into_iter().map(|d| (d.name, d.folder)).filter(|_| !per_display);
+        let mut model = wm::Model::new(desks);
+        model.set_display_desks(settings.windows.display_desks, &[], &[]);
         Logic {
-            wm: wm::Model::new(desks),
+            wm: model,
             wins: HashMap::new(),
             dirty_windows: HashSet::new(),
             remembered: memory::Remembered::load(),

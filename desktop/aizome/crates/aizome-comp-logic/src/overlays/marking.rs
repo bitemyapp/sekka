@@ -510,7 +510,8 @@ pub fn key(state: &mut State, syms: &[Keysym], pressed: bool) -> Option<KeyDecis
     }
     if sub {
         let n = syms.iter().map(|s| s.raw()).find(|r| (keysyms::KEY_1..=keysyms::KEY_9).contains(r));
-        if let Some(d) = n.and_then(|n| state.lg.r().wm.desk_at(n - keysyms::KEY_0)) {
+        let row = state.lg.r().overlays.marking.as_ref().map(|m| state.lg.r().wm.window_row(m.win)).unwrap_or_default();
+        if let Some(d) = n.and_then(|n| row.get((n - keysyms::KEY_1) as usize).copied()) {
             if let Some(m) = state.lg.m().overlays.marking.as_mut() {
                 m.desk_hover = Some(d);
             }
@@ -605,7 +606,8 @@ pub fn items(st: &mut State, output: &Output, scale: f64) -> aizome_comp_core::s
     if m.sub
         && let Some(tb) = todesk_box
     {
-        let desks: Vec<(DeskId, String)> = l.wm.desks().iter().map(|d| (d.id, d.name.clone())).collect();
+        let desks: Vec<(DeskId, String)> =
+            l.wm.window_row(m.win).into_iter().filter_map(|d| l.wm.desk(d)).map(|d| (d.id, d.name.clone())).collect();
         let current = l.wm.get(m.win).map(|w| w.desk);
         let n = desks.len() as f64;
         let mut y = (tb.y + tb.h / 2.0 - n * 28.0 / 2.0).round();

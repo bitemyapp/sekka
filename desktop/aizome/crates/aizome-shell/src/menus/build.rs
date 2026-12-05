@@ -377,7 +377,7 @@ pub fn desk_context(desk: &DeskInfo, can_remove: bool) -> Menu {
             // Settei's Desks, where each Desk's folder is set.
             Entry::action("Set Folder…", Action::Settings { pane: "desktop".into(), anchor: Some("desks".into()) }),
             Entry::separator(),
-            Entry::action("Remove", Action::Wm(Request::RemoveDesk { desk: aizome_ipc::DeskSel::Index(desk.index) }))
+            Entry::action("Remove", Action::Wm(Request::RemoveDesk { desk: aizome_ipc::DeskSel::Id { id: desk.id } }))
                 .enabled(can_remove),
         ],
     )

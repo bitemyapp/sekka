@@ -15,7 +15,7 @@ use smithay::wayland::shell::xdg::{ToplevelSurface, XdgToplevelSurfaceData};
 use tracing::info;
 
 use crate::prelude::*;
-use crate::wm::{DeskId, DeskMove, Placement, Refocus, Role, ScreenGeom, Side};
+use crate::wm::{DeskId, DeskMove, DisplayDesks, DisplayKey, Placement, Refocus, Role, ScreenGeom, Side};
 
 /// One work area for initial bounds, restored geometry, fill/split and
 /// subsequent shell/output changes. The Deskbar does not use an exclusive
@@ -608,6 +608,7 @@ impl Actions for State {
             title: w.title.clone(),
             pid: w.pid,
             desk: if w.sticky { None } else { l.wm.desk_index(w.desk) },
+            desk_id: (!w.sticky).then_some(w.desk),
             sticky: w.sticky,
             group: group.map(|g| g.id),
             group_members: group.map(|g| g.members.clone()).unwrap_or_default(),
@@ -739,43 +740,105 @@ pub fn desk_output(st: &State, desk: DeskId) -> Option<Output> {
 /// over from the old, outputs the model knows keep the areas they had, so
 /// windows don't move for the bars changing hands.
 pub fn sync_screens(st: &mut State) {
-    let hold = st.shell_restart_holds_layout();
+    let geoms = screen_geoms(st);
     let l = st.lg.r();
-    let geoms: Vec<ScreenGeom> = st
-        .az
-        .outputs
-        .iter()
-        .map(|o| {
-            let known = l.wm.screens().iter().find(|s| s.output == o.name()).filter(|_| hold);
-            ScreenGeom {
-                output: o.name(),
-                rect: st.az.output_rect(o),
-                usable: known.map_or_else(|| st.az.usable_area(o), |s| s.usable),
-                area: known.map_or_else(|| window_area(&st.az, o), |s| s.area),
-            }
-        })
-        .collect();
     let primary = st.az.primary_output().map(|o| o.name());
     let same = l.wm.screens().len() == geoms.len()
-        && l.wm
-            .screens()
-            .iter()
-            .zip(&geoms)
-            .all(|(s, g)| s.output == g.output && s.rect == g.rect && s.usable == g.usable && s.area == g.area);
+        && l.wm.primary_output() == primary.as_deref()
+        && l.wm.screens().iter().zip(&geoms).all(|(s, g)| {
+            s.output == g.output && s.key == g.key && s.rect == g.rect && s.usable == g.usable && s.area == g.area
+        });
     if same {
         return;
     }
     let removed = l.wm.screens().iter().any(|s| !geoms.iter().any(|g| g.output == s.output));
+    let new_primary = l.wm.primary_output() != primary.as_deref();
     let before = l.wm.current_desk();
     let moves = st.lg.m().wm.sync_screens(&geoms, primary.as_deref());
     desks_moved(st, before, &moves, false);
-    if removed && moves.is_empty() && st.lg.r().wm.current_desk() == before {
+    if (removed || new_primary) && moves.is_empty() && st.lg.r().wm.current_desk() == before {
         // Losing an unfocused display moves no remaining Desk and leaves
         // focus alone, but its Desk is no longer visible. The shell still
-        // needs that change to clear its "shown elsewhere" underline.
+        // needs that change to clear its "shown elsewhere" underline; and
+        // with per-display Desks, Desks kept by the main display (which may
+        // have changed) are numbered in its row now.
+        let l = st.lg.m();
+        let ids: Vec<WinId> = l.wm.windows().map(|w| w.id).collect();
+        for id in ids {
+            l.window_changed(id);
+        }
         st.emit_desks();
     }
     apply_relaid(st);
+    // A display that went or came can leave the focused window out of
+    // sight (on a Desk no display shows now): the display with the focus
+    // gives it to one of its own.
+    let l = st.lg.r();
+    let keep = l.wm.focused().filter(|f| l.wm.is_shown(*f) && l.wm.on_focused_screen(*f));
+    if keep != l.wm.focused() || (keep.is_none() && l.wm.current_desk() != before) {
+        let next = keep.or_else(|| l.wm.next_focus(None));
+        st.focus_window(next);
+    }
+}
+
+/// The outputs as the model takes them (see [`sync_screens`]).
+pub fn screen_geoms(st: &State) -> Vec<ScreenGeom> {
+    let hold = st.shell_restart_holds_layout();
+    let l = st.lg.r();
+    let ids: Vec<[String; 4]> = st.az.outputs.iter().map(output_identity).collect();
+    let others: Vec<[&str; 4]> = ids.iter().map(|[a, b, c, d]| [a.as_str(), b.as_str(), c.as_str(), d.as_str()]).collect();
+    st.az
+        .outputs
+        .iter()
+        .zip(&ids)
+        .map(|(o, [connector, make, model, serial])| {
+            let known = l.wm.screens().iter().find(|s| s.output == o.name()).filter(|_| hold);
+            let key = DisplayKey::for_display(connector, make, model, serial, &others);
+            let desks = st.az.settings.desks_for(&key).into_iter().map(|d| (d.name, d.folder)).collect();
+            ScreenGeom {
+                output: o.name(),
+                key,
+                rect: st.az.output_rect(o),
+                usable: known.map_or_else(|| st.az.usable_area(o), |s| s.usable),
+                area: known.map_or_else(|| window_area(&st.az, o), |s| s.area),
+                desks,
+            }
+        })
+        .collect()
+}
+
+/// An output's connector, make, model and serial number.
+fn output_identity(o: &Output) -> [String; 4] {
+    let props = o.physical_properties();
+    let serial = o.user_data().get::<aizome_comp_core::outputs::OutputSerial>().map(|s| s.0.clone()).unwrap_or_default();
+    [o.name(), props.make, props.model, serial]
+}
+
+/// Desks changed displays or lists at once (moved to another display, or
+/// per-display Desks turned on or off): every window, display and the
+/// shell hear. The settings aren't written: a switch of modes leaves the
+/// Desks there as they were until they change here.
+pub fn desks_regrouped(st: &mut State, before: DeskId, moves: &[DeskMove]) {
+    desks_moved(st, before, moves, false);
+    let l = st.lg.m();
+    let ids: Vec<WinId> = l.wm.windows().map(|w| w.id).collect();
+    for id in ids {
+        l.window_changed(id);
+    }
+    apply_relaid(st);
+    let ids: Vec<WinId> = st.lg.r().wm.windows().map(|w| w.id).collect();
+    for id in ids {
+        st.configure(id);
+    }
+    st.az.window_outputs_dirty = true;
+    st.az.queue_redraw_all();
+    let l = st.lg.r();
+    let keep = l.wm.focused().filter(|f| l.wm.is_shown(*f) && l.wm.on_focused_screen(*f));
+    if keep.is_none() {
+        let next = l.wm.next_focus(None);
+        st.focus_window(next);
+    }
+    current_desk_changed(st);
 }
 
 /// Windows the model moved or resized to fit a display (a Desk came from
@@ -852,18 +915,27 @@ pub fn now_secs() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
+/// Every Desk a display steps through, in order: with per-display Desks,
+/// row by row (a Desk waiting for its display, in no row, isn't one).
 pub fn desk_infos(l: &Logic) -> Vec<DeskInfo> {
-    l.wm.desks()
-        .iter()
-        .enumerate()
-        .map(|(i, d)| DeskInfo {
-            index: i as u32 + 1,
+    let ids: Vec<DeskId> = match l.wm.display_desks() {
+        DisplayDesks::PerDisplay if !l.wm.screens().is_empty() => {
+            l.wm.screens().iter().flat_map(|s| l.wm.row(&s.output)).collect()
+        }
+        _ => l.wm.desks().iter().map(|d| d.id).collect(),
+    };
+    ids.into_iter()
+        .filter_map(|id| l.wm.desk(id))
+        .map(|d| DeskInfo {
+            index: l.wm.desk_index(d.id).unwrap_or(0),
             id: d.id,
             name: d.name.clone(),
             folder: d.folder.clone(),
             windows: l.wm.desk_window_count(d.id) as u32,
             current: d.id == l.wm.current_desk(),
             output: l.wm.screen_showing(d.id).map(|s| s.output.clone()),
+            row: l.wm.row_output(d.id).map(str::to_string),
+            away_from: l.wm.away_from(d.id).map(DisplayKey::label),
         })
         .collect()
 }

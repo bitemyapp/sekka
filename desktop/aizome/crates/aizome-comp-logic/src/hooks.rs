@@ -70,6 +70,8 @@ fn init(st: &mut State, saved: Option<&[u8]>) -> Result<(), String> {
     install(&mut st.lg, logic);
     crate::actions::adopt_windows(st);
     crate::actions::sync_screens(st);
+    // A model saved before the setting changed (or from before it).
+    crate::config::follow_display_desks(st);
     crate::slides::restore(st, &slides);
     publish(st);
     st.update_keyboard_focus();
