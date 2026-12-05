@@ -5,8 +5,8 @@
 //! It covers
 //!
 //! - the sources of every path package the core depends on (this crate,
-//!   aizome-config, aizome-ipc, aizome-theme, Sukumo's crates): their
-//!   `src/`, `build.rs` and `Cargo.toml`;
+//!   aizome-config, aizome-ipc, aizome-theme, aizome-typestate, smithay,
+//!   Sukumo's crates): their `src/`, `build.rs` and `Cargo.toml`;
 //! - the entries of `Cargo.lock` for every other package in the core's
 //!   dependency closure (name, version, source, checksum);
 //! - `rustc -vV`;

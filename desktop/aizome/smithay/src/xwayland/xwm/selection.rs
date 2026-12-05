@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     fmt,
     os::fd::{BorrowedFd, OwnedFd},
     sync::{Arc, Mutex},
@@ -195,6 +195,9 @@ pub mod selection_machine {
         pub enum OutgoingStep {
             /// Buffer more bytes from fd.
             ContinueReading,
+            /// Pause polling the fd (backpressure) until `PropertyNotify(DELETE)`
+            /// drains our buffered chunk.
+            PauseReading,
             /// Send `INCR` property + `SelectionNotify(success=true)` and subscribe to `PROPERTY_CHANGE`.
             StartIncr,
             /// Flush up to `INCR_CHUNK_SIZE` bytes (non-empty) right now.
@@ -231,8 +234,13 @@ pub mod selection_machine {
         }
 
         impl<'s> IncrWaitingDelete<'s> {
-            pub fn on_bytes(self) -> (ReadBranch<'s>, OutgoingStep) {
-                (ReadBranch::IncrWaitingDelete(self), OutgoingStep::ContinueReading)
+            pub fn on_bytes(self, buffered_len: usize, chunk_size: usize) -> (ReadBranch<'s>, OutgoingStep) {
+                let step = if buffered_len >= chunk_size {
+                    OutgoingStep::PauseReading
+                } else {
+                    OutgoingStep::ContinueReading
+                };
+                (ReadBranch::IncrWaitingDelete(self), step)
             }
 
             pub fn on_read_eof(self) -> (ReadBranch<'s>, OutgoingStep) {
@@ -397,6 +405,47 @@ pub mod selection_machine {
         }
 
         #[test]
+        fn outgoing_incr_pauses_reading_when_chunk_buffered() {
+            let mut m = OutgoingPhase::new(OutgoingCtx::default());
+            let step = m.with_typed(|st| match st {
+                OutgoingPhaseAny::ReadingDirect(s) => {
+                    let (n, step) = s.on_bytes(65536, 65536);
+                    (n.into(), step)
+                }
+                OutgoingPhaseAny::IncrWaitingDelete(s) => (s.into(), OutgoingStep::Close),
+                OutgoingPhaseAny::IncrReadyToWrite(s) => (s.into(), OutgoingStep::Close),
+                OutgoingPhaseAny::IncrFinalZeroSent(s) => (s.into(), OutgoingStep::Close),
+                OutgoingPhaseAny::Closed(s) => (s.into(), OutgoingStep::Close),
+            });
+            assert_eq!(step, OutgoingStep::StartIncr);
+
+            // While waiting for DELETE, reading up to 1 chunk pauses further fd polling.
+            let step = m.with_typed(|st| match st {
+                OutgoingPhaseAny::IncrWaitingDelete(s) => {
+                    let (n, step) = s.on_bytes(32768, 65536);
+                    (n.into(), step)
+                }
+                OutgoingPhaseAny::ReadingDirect(s) => (s.into(), OutgoingStep::Close),
+                OutgoingPhaseAny::IncrReadyToWrite(s) => (s.into(), OutgoingStep::Close),
+                OutgoingPhaseAny::IncrFinalZeroSent(s) => (s.into(), OutgoingStep::Close),
+                OutgoingPhaseAny::Closed(s) => (s.into(), OutgoingStep::Close),
+            });
+            assert_eq!(step, OutgoingStep::ContinueReading);
+
+            let step = m.with_typed(|st| match st {
+                OutgoingPhaseAny::IncrWaitingDelete(s) => {
+                    let (n, step) = s.on_bytes(65536, 65536);
+                    (n.into(), step)
+                }
+                OutgoingPhaseAny::ReadingDirect(s) => (s.into(), OutgoingStep::Close),
+                OutgoingPhaseAny::IncrReadyToWrite(s) => (s.into(), OutgoingStep::Close),
+                OutgoingPhaseAny::IncrFinalZeroSent(s) => (s.into(), OutgoingStep::Close),
+                OutgoingPhaseAny::Closed(s) => (s.into(), OutgoingStep::Close),
+            });
+            assert_eq!(step, OutgoingStep::PauseReading);
+        }
+
+        #[test]
         fn selection_notify_refused_is_decoded_from_property_none() {
             assert_eq!(
                 SelectionNotifyKind::decode(AtomEnum::NONE.into(), 42),
@@ -455,7 +504,7 @@ pub struct IncomingTransfer {
     pub window: OwnedX11Window,
 
     pub incr: bool,
-    pub source_data: Vec<u8>,
+    pub source_data: VecDeque<u8>,
     pub incr_done: bool,
 }
 
@@ -465,7 +514,7 @@ impl fmt::Debug for IncomingTransfer {
             .field("token", &self.token)
             .field("window", &self.window)
             .field("incr", &self.incr)
-            .field("source_data", &self.source_data)
+            .field("source_data_len", &self.source_data.len())
             .field("incr_done", &self.incr_done)
             .finish()
     }
@@ -473,7 +522,7 @@ impl fmt::Debug for IncomingTransfer {
 
 impl IncomingTransfer {
     pub fn read_selection_prop(&mut self, reply: GetPropertyReply) {
-        self.source_data.extend(&reply.value)
+        self.source_data.extend(&reply.value);
     }
 
     pub fn write_selection(&mut self, fd: BorrowedFd<'_>) -> std::io::Result<bool> {
@@ -481,9 +530,10 @@ impl IncomingTransfer {
             return Ok(true);
         }
 
-        match rustix::io::write(fd, &self.source_data) {
+        let (head, _) = self.source_data.as_slices();
+        match rustix::io::write(fd, head) {
             Ok(len) => {
-                self.source_data = self.source_data.split_off(len);
+                self.source_data.drain(..len);
                 Ok(self.source_data.is_empty())
             }
             Err(rustix::io::Errno::AGAIN | rustix::io::Errno::INTR) => Ok(false),
@@ -514,7 +564,7 @@ pub struct OutgoingTransfer {
     pub token: Option<RegistrationToken>,
 
     pub phase: OutgoingPhase,
-    pub source_data: Vec<u8>,
+    pub source_data: VecDeque<u8>,
     pub request: SelectionRequestEvent,
     pub property: Atom,
 }
@@ -539,7 +589,7 @@ impl OutgoingTransfer {
             conn,
             token: None,
             phase: OutgoingPhase::new(OutgoingCtx::default()),
-            source_data: Vec::new(),
+            source_data: VecDeque::new(),
             request,
             property,
         }
@@ -552,18 +602,25 @@ impl OutgoingTransfer {
         )
     }
 
+    /// Whether the outgoing pipe reader should be enabled to prefetch the next
+    /// chunk (bounded to one `INCR_CHUNK_SIZE` ahead for true backpressure).
+    pub fn needs_more_data(&self) -> bool {
+        !self.phase.ctx().eof_reached && self.source_data.len() < INCR_CHUNK_SIZE
+    }
+
     pub fn flush_data(&mut self) -> Result<usize, ReplyOrIdError> {
         let len = std::cmp::min(self.source_data.len(), INCR_CHUNK_SIZE);
-        let mut data = self.source_data.split_off(len);
-        std::mem::swap(&mut data, &mut self.source_data);
-
-        self.conn.change_property8(
-            PropMode::REPLACE,
-            self.request.requestor,
-            self.property,
-            self.request.target,
-            &data,
-        )?;
+        {
+            let data = self.source_data.make_contiguous();
+            self.conn.change_property8(
+                PropMode::REPLACE,
+                self.request.requestor,
+                self.property,
+                self.request.target,
+                &data[..len],
+            )?;
+        }
+        self.source_data.drain(..len);
         self.conn.flush()?;
 
         Ok(self.source_data.len())
@@ -638,6 +695,7 @@ impl OutgoingTransfer {
             }
             OutgoingStep::Close => Ok(true),
             OutgoingStep::ContinueReading
+            | OutgoingStep::PauseReading
             | OutgoingStep::StartIncr
             | OutgoingStep::FinishDirect
             | OutgoingStep::WaitForDelete { .. } => Ok(false),
@@ -771,10 +829,9 @@ impl XWmSelection {
 pub enum OutgoingAction {
     Done,
     DoneReading,
+    PauseReading,
     WaitForReadable,
 }
-
-const MAX_OUTGOING_BUFFER_BYTES: usize = 64 * 1024 * 1024;
 
 pub fn read_selection_callback(
     conn: &RustConnection,
@@ -807,19 +864,7 @@ pub fn read_selection_callback(
     );
 
     if len > 0 {
-        if transfer.source_data.len().saturating_add(len) > MAX_OUTGOING_BUFFER_BYTES {
-            warn!(
-                requestor = transfer.request.requestor,
-                "Outgoing selection transfer exceeded 64 MiB buffer cap, aborting."
-            );
-            if transfer.is_incr() {
-                let _ = transfer.flush_zero_terminator();
-            } else {
-                send_selection_notify_resp(conn, &transfer.request, false)?;
-            }
-            return Ok(OutgoingAction::Done);
-        }
-        transfer.source_data.extend_from_slice(&buf[..len]);
+        transfer.source_data.extend(&buf[..len]);
         let buffered = transfer.source_data.len();
         let step = transfer.phase.with_typed(|st| match st {
             OutgoingPhaseAny::ReadingDirect(s) => {
@@ -827,7 +872,7 @@ pub fn read_selection_callback(
                 (next.into(), step)
             }
             OutgoingPhaseAny::IncrWaitingDelete(s) => {
-                let (next, step) = s.on_bytes();
+                let (next, step) = s.on_bytes(buffered, INCR_CHUNK_SIZE);
                 (next.into(), step)
             }
             OutgoingPhaseAny::IncrReadyToWrite(s) => {
@@ -853,7 +898,10 @@ pub fn read_selection_callback(
                 )?;
                 conn.flush()?;
                 send_selection_notify_resp(conn, &transfer.request, true)?;
-                return Ok(OutgoingAction::WaitForReadable);
+                // A full chunk is already buffered; pause reading until the
+                // requestor deletes the INCR property so backpressure flows
+                // naturally to the Wayland sender across arbitrarily large transfers.
+                return Ok(OutgoingAction::PauseReading);
             }
             OutgoingStep::FlushChunk => {
                 let remaining = transfer.flush_data()?;
@@ -862,9 +910,14 @@ pub fn read_selection_callback(
                     remaining,
                     "Send data chunk"
                 );
-                return Ok(OutgoingAction::WaitForReadable);
+                return Ok(if remaining >= INCR_CHUNK_SIZE {
+                    OutgoingAction::PauseReading
+                } else {
+                    OutgoingAction::WaitForReadable
+                });
             }
             OutgoingStep::ContinueReading => return Ok(OutgoingAction::WaitForReadable),
+            OutgoingStep::PauseReading => return Ok(OutgoingAction::PauseReading),
             OutgoingStep::FlushFinalZero
             | OutgoingStep::FinishDirect
             | OutgoingStep::Close
@@ -918,7 +971,7 @@ pub fn read_selection_callback(
             }
             OutgoingStep::WaitForDelete { .. } => return Ok(OutgoingAction::DoneReading),
             OutgoingStep::Close => return Ok(OutgoingAction::Done),
-            OutgoingStep::ContinueReading | OutgoingStep::StartIncr => {
+            OutgoingStep::ContinueReading | OutgoingStep::PauseReading | OutgoingStep::StartIncr => {
                 return Ok(OutgoingAction::WaitForReadable);
             }
         }
@@ -941,6 +994,7 @@ pub fn write_selection_callback(
         Ok(true) => {
             if transfer.incr {
                 conn.delete_property(*transfer.window, atoms._WL_SELECTION)?;
+                conn.flush()?;
                 Ok(IncomingAction::WaitForProperty)
             } else {
                 debug!(?transfer, "Non-Incr Transfer complete!");
@@ -953,6 +1007,7 @@ pub fn write_selection_callback(
             if transfer.incr {
                 // even if it failed, we still need to drain the incr transfer
                 conn.delete_property(*transfer.window, atoms._WL_SELECTION)?;
+                conn.flush()?;
                 Ok(IncomingAction::WaitForProperty)
             } else {
                 Ok(IncomingAction::Done)

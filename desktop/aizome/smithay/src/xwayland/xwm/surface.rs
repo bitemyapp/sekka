@@ -804,7 +804,9 @@ impl X11Surface {
                 let next_raw = xsync_value(next);
                 let target_window = state.mapped_onto.unwrap_or(self.window);
                 let allow_atom = self.atoms._XWAYLAND_ALLOW_COMMITS;
-                let timeout_alarm = state.sync_timeout_alarm;
+                // Take the alarm out of `state` while `allow_guard` owns rollback
+                // so an error fallback destroys it once instead of double-destroying.
+                let timeout_alarm = state.sync_timeout_alarm.take();
 
                 let allow_guard = Unsettled::new(
                     (conn.clone(), target_window, allow_atom, timeout_alarm),
@@ -836,6 +838,7 @@ impl X11Surface {
                 conn.flush()?;
 
                 allow_guard.settle();
+                state.sync_timeout_alarm = timeout_alarm;
                 state.next_counter_value = next;
                 state.sync_tracker.begin_request(next_raw);
 

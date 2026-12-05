@@ -46,6 +46,11 @@ pub fn take(state: &mut State, what: What, path: Option<PathBuf>, clipboard: boo
     if clipboard {
         let seat = state.az.seat.clone();
         set_data_device_selection(&state.az.dh, &seat, vec!["image/png".into()], SelectionData::Bytes(Arc::new(png)));
+        crate::xwayland::notify_compositor_selection(
+            state,
+            smithay::wayland::selection::SelectionTarget::Clipboard,
+            vec!["image/png".into()],
+        );
     }
     let p = path.to_string_lossy().into_owned();
     tracing::info!("screenshot {p}");
