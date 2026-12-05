@@ -1532,12 +1532,11 @@ impl X11Wm {
             .output;
         let Some(output) = output else {
             if current_primary != x11rb::NONE {
-                let cookie = self
-                    .conn
+                self.conn
                     .randr_set_output_primary(self.screen.root, x11rb::NONE)?;
-                self.sequences_to_ignore
-                    .push_back(cookie.sequence_number() as u16);
+                self.conn.flush()?;
             }
+            self.randr_primary = x11rb::NONE;
             return Ok(());
         };
 
@@ -1555,10 +1554,16 @@ impl X11Wm {
             if name == output.name() {
                 // we got our output
                 if output_xid != current_primary {
-                    let cookie = self.conn.randr_set_output_primary(self.screen.root, output_xid)?;
-                    self.sequences_to_ignore
-                        .push_back(cookie.sequence_number() as u16);
+                    self.conn.randr_set_output_primary(self.screen.root, output_xid)?;
+                    self.conn.flush()?;
                 }
+                // Update `self.randr_primary` directly instead of pushing to
+                // `sequences_to_ignore`: `RandrNotify` already deduplicates via
+                // `current_primary != xwm.randr_primary`, whereas ignoring the
+                // last request's sequence number with no trailing X11 request
+                // would cause X11Wm to drop all subsequent events from other
+                // X11 clients (which carry the connection's last sequence number).
+                self.randr_primary = output_xid;
                 return Ok(());
             }
         }
@@ -1740,6 +1745,7 @@ where
                     {
                         let _guard = scopeguard::guard((), |_| {
                             let _ = conn.ungrab_server();
+                            let _ = conn.flush();
                         });
 
                         conn.grab_server()?;
@@ -1977,6 +1983,7 @@ where
                 {
                     let _guard = scopeguard::guard((), |_| {
                         let _ = conn.ungrab_server();
+                        let _ = conn.flush();
                     });
                     conn.grab_server()?;
                     conn.change_property32(
