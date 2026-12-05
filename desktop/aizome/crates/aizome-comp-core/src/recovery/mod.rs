@@ -574,11 +574,7 @@ fn take_input(state: &mut State) {
     if state.az.popup_grab.is_some() {
         state.dismiss_popup_grab();
     }
-    if state.az.xwayland.kb_grab_surface.take().is_some()
-        && let Some(keyboard) = state.az.seat.get_keyboard()
-    {
-        keyboard.unset_grab(state);
-    }
+    crate::xwayland::release_keyboard_grab_if_ours(state);
     let time = state.az.start.elapsed().as_millis() as u32;
     if let Some(pointer) = state.az.seat.get_pointer() {
         // A locked or confined pointer is free while it shows.

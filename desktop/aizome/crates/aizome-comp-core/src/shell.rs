@@ -808,11 +808,7 @@ impl SessionLockHandler for State {
     fn lock(&mut self, confirmation: SessionLocker) {
         info!("locking the session");
         self.az.lock = LockState::Locking(confirmation, Instant::now());
-        if self.az.xwayland.kb_grab_surface.take().is_some()
-            && let Some(keyboard) = self.az.seat.get_keyboard()
-        {
-            keyboard.unset_grab(self);
-        }
+        crate::xwayland::release_keyboard_grab_if_ours(self);
         self.az.queue_redraw_all();
         self.update_keyboard_focus();
         self.az.ipc.emit(&Event::LockStateChanged { locked: true });

@@ -765,17 +765,18 @@ impl State {
     pub fn publish_view(&mut self, view: View, windows: impl IntoIterator<Item = (WinId, WinView)>) {
         let stacking_changed = view.stacking != self.az.view.stacking;
         let mut moved = stacking_changed;
-        let mut x11_moved: Vec<(X11Surface, Rect)> = Vec::new();
+        let mut x11_moved: Vec<(X11Surface, Rect, bool)> = Vec::new();
         for (id, w) in windows {
             if let Some(m) = self.az.windows.get_mut(&id)
                 && m.view != w
             {
                 let rect_changed = m.view.rect != w.rect;
+                let size_changed = m.view.rect.w != w.rect.w || m.view.rect.h != w.rect.h;
                 moved |= rect_changed || m.view.shown != w.shown;
                 if rect_changed
                     && let Some(x11) = m.x11()
                 {
-                    x11_moved.push((x11.clone(), w.rect));
+                    x11_moved.push((x11.clone(), w.rect, size_changed));
                 }
                 m.view = w;
             }
@@ -784,8 +785,12 @@ impl State {
             self.az.window_outputs_dirty = true;
         }
         self.az.view = view;
-        for (x11, rect) in x11_moved {
-            crate::xwayland::sync_x11_geometry(&x11, rect);
+        for (x11, rect, size_changed) in x11_moved {
+            if size_changed {
+                crate::xwayland::sync_x11_geometry(&x11, rect);
+            } else {
+                crate::xwayland::sync_x11_position(&x11, rect.x, rect.y);
+            }
         }
         if stacking_changed {
             crate::xwayland::sync_stacking(self);

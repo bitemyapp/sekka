@@ -1433,6 +1433,363 @@ fn x11_mapped_configure_request_respects_wm_geometry() {
     assert_eq!(after.geometry, filled.geometry, "mapped ConfigureRequest must not desync WM geometry");
 }
 
+#[test]
+fn x11_pastes_compositor_screenshot_clipboard() {
+    // Regression test for Opus 5.5 review #3: screenshots copy `SelectionData::Bytes`
+    // via `set_data_device_selection`, which must be bridged to X11 both when
+    // Xwayland spawns lazily AFTER the screenshot AND when a new screenshot is
+    // taken while Xwayland is already running.
+    let c = Compositor::start(xwayland_opts(&[]));
+    let display = wait_display(&c);
+    let _wl = c.client(Spec::new("test.shotbg", 0x3377bb).title("ShotBg"));
+    c.wait_window("test.shotbg");
+    c.settle();
+
+    // 1) Take screenshot with clipboard=true BEFORE Xwayland spawns (lazy mode).
+    let path1 = c.dir.join("shot1.png");
+    assert!(find_xwayland_children(c.pid()).is_empty(), "Xwayland must still be idle before first X11 client");
+    match c.request(Request::Screenshot {
+        output: None,
+        path: Some(path1.to_string_lossy().into_owned()),
+        window: None,
+        area: None,
+        clipboard: true,
+    }) {
+        aizome_ipc::Response::Screenshot { .. } => {}
+        other => panic!("expected Response::Screenshot, got {other:?}"),
+    }
+    let expected1 = std::fs::read(&path1).expect("shot1.png written");
+    assert!(expected1.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+    // Connect X11 client (triggers lazy Xwayland + sync_initial_selections).
+    let (conn, screen_num) = connect_x11(&display);
+    let _xwin = create_solid_x11_window(&conn, screen_num, 240, 180, 0x445566, "shotpaste\0ShotPaste", "ShotPaste");
+    let xw = c.wait_window("ShotPaste");
+    c.ok(Request::Focus { id: xw.id });
+    c.settle();
+
+    let read_x11_png = |conn: &RustConnection, screen_num: usize| -> Vec<u8> {
+        let screen = &conn.setup().roots[screen_num];
+        let req_win = conn.generate_id().unwrap();
+        conn.create_window(
+            0,
+            req_win,
+            screen.root,
+            0,
+            0,
+            1,
+            1,
+            0,
+            WindowClass::INPUT_ONLY,
+            x11rb::COPY_FROM_PARENT,
+            &CreateWindowAux::new().event_mask(EventMask::PROPERTY_CHANGE),
+        )
+        .unwrap();
+        let clipboard = intern(conn, "CLIPBOARD");
+        let png_atom = intern(conn, "image/png");
+        let prop = intern(conn, "AIZOME_SHOT_CLIP");
+        let incr = intern(conn, "INCR");
+        conn.convert_selection(req_win, clipboard, png_atom, prop, x11rb::CURRENT_TIME).unwrap();
+        conn.flush().unwrap();
+
+        let mut received = Vec::new();
+        let mut in_incr = false;
+        let mut done = false;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline && !done {
+            while let Some(ev) = conn.poll_for_event().unwrap() {
+                match ev {
+                    XEvent::SelectionNotify(sn) if sn.requestor == req_win => {
+                        assert_ne!(sn.property, x11rb::NONE, "screenshot clipboard refused by XWM");
+                        let reply =
+                            conn.get_property(true, req_win, prop, AtomEnum::ANY, 0, u32::MAX / 4).unwrap().reply().unwrap();
+                        if reply.type_ == incr {
+                            in_incr = true;
+                            conn.flush().unwrap();
+                        } else {
+                            received.extend_from_slice(&reply.value);
+                            done = true;
+                        }
+                    }
+                    XEvent::PropertyNotify(pn)
+                        if in_incr && pn.window == req_win && pn.atom == prop && pn.state == Property::NEW_VALUE =>
+                    {
+                        let reply =
+                            conn.get_property(true, req_win, prop, AtomEnum::ANY, 0, u32::MAX / 4).unwrap().reply().unwrap();
+                        conn.flush().unwrap();
+                        if reply.value.is_empty() {
+                            done = true;
+                        } else {
+                            received.extend_from_slice(&reply.value);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(done, "X11 PNG paste did not complete; got {} bytes", received.len());
+        received
+    };
+
+    let pasted1 = read_x11_png(&conn, screen_num);
+    assert_eq!(pasted1, expected1, "X11 must paste pre-spawn screenshot PNG bytes cleanly");
+
+    // 2) Take a second screenshot AFTER Xwayland is already running (tests notify_compositor_selection).
+    let path2 = c.dir.join("shot2.png");
+    match c.request(Request::Screenshot {
+        output: None,
+        path: Some(path2.to_string_lossy().into_owned()),
+        window: None,
+        area: None,
+        clipboard: true,
+    }) {
+        aizome_ipc::Response::Screenshot { .. } => {}
+        other => panic!("expected Response::Screenshot, got {other:?}"),
+    }
+    let expected2 = std::fs::read(&path2).expect("shot2.png written");
+    c.settle();
+
+    let pasted2 = read_x11_png(&conn, screen_num);
+    assert_eq!(pasted2, expected2, "X11 must paste live screenshot PNG bytes cleanly");
+}
+
+#[test]
+fn xwayland_crash_mid_drag_does_not_panic_compositor() {
+    // Regression test for Opus 5.5 review #1: killing Xwayland while a Wayland
+    // DnDGrab is actively hovering an X11Surface must cancel cleanly without
+    // panicking `xwm_state` on subsequent motion/release events.
+    let c = Compositor::start(xwayland_opts(&[]));
+    let display = wait_display(&c);
+
+    let mut wl = WlClient::new(&c, "org.example.crashdrag", 0x3366bb, (240, 240));
+    let w_src = c.wait_window("org.example.crashdrag");
+    c.ok(Request::Move { id: Some(w_src.id), x: 60, y: 120 });
+
+    let (conn, screen_num) = connect_x11(&display);
+    let xwin = create_solid_x11_window(&conn, screen_num, 300, 240, 0xcc5522, "dragdie\0DragDie", "DragDie");
+    let xdnd_aware = intern(&conn, "XdndAware");
+    conn.change_property32(PropMode::REPLACE, xwin, xdnd_aware, AtomEnum::ATOM, &[5]).unwrap();
+    conn.flush().unwrap();
+    let w_dst = c.wait_window("DragDie");
+    c.ok(Request::Move { id: Some(w_dst.id), x: 460, y: 120 });
+    c.settle();
+
+    let w_src = c.window("org.example.crashdrag").unwrap();
+    let w_dst = c.window("DragDie").unwrap();
+    let (sx, sy) = centre(&w_src);
+    let (dx, dy) = centre(&w_dst);
+
+    // Press in Wayland source and start a Wayland drag.
+    synth(
+        &c,
+        vec![
+            Synthetic::PointerMotion { x: sx, y: sy },
+            Synthetic::PointerButton { button: "left".into(), pressed: true },
+        ],
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while wl.state.pointer_serial.is_none() && Instant::now() < deadline {
+        wl.pump();
+    }
+    let serial = wl.state.pointer_serial.expect("pointer serial");
+
+    let src = wl.ddm.create_data_source(&wl.qh, ());
+    src.offer("text/plain;charset=utf-8".into());
+    src.set_actions(wl_data_device_manager::DndAction::Copy);
+    wl.dd.start_drag(Some(&src), &wl.surface, None, serial);
+    wl.pump();
+    c.settle();
+
+    // Move drag onto the X11 window so DnDGrab.current_focus is Focus::X11.
+    synth(&c, vec![Synthetic::PointerMotion { x: dx, y: dy }]);
+    c.settle();
+
+    // SIGKILL Xwayland right in the middle of the drag!
+    let xw_pids = find_xwayland_children(c.pid());
+    assert!(!xw_pids.is_empty(), "expected live Xwayland child");
+    for pid in xw_pids {
+        unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+    }
+    drop(conn);
+
+    // Wait for teardown, then move pointer and release the button while the
+    // drag was in flight — compositor MUST stay alive without panicking.
+    c.wait_windows("DragDie unmapped after mid-drag Xwayland crash", |ws| {
+        ws.iter().all(|w| w.app_id != "DragDie") && ws.iter().any(|w| w.id == w_src.id)
+    });
+    synth(
+        &c,
+        vec![
+            Synthetic::PointerMotion { x: dx + 40.0, y: dy + 20.0 },
+            Synthetic::PointerMotion { x: sx, y: sy },
+            Synthetic::PointerButton { button: "left".into(), pressed: false },
+        ],
+    );
+    wl.pump();
+    c.settle();
+    assert!(c.window("org.example.crashdrag").is_some(), "compositor & Wayland client must survive mid-drag Xwayland crash");
+}
+
+#[test]
+fn x11_clipboard_x11_to_wayland() {
+    // Verifies the X11 -> Wayland clipboard direction (including >64 KiB INCR
+    // via `IncomingTransfer::write_selection` VecDeque drain).
+    let c = Compositor::start(xwayland_opts(&[]));
+    let display = wait_display(&c);
+
+    let (conn, screen_num) = connect_x11(&display);
+    let xwin = create_solid_x11_window(&conn, screen_num, 240, 180, 0xaa3344, "xclipsrc\0XClipSrc", "XClipSrc");
+    let _xw = c.wait_window("XClipSrc");
+
+    let mut wl = WlClient::new(&c, "org.example.wlclipdst", 0x33aa66, (260, 200));
+    let w_dst = c.wait_window("org.example.wlclipdst");
+
+    let clipboard = intern(&conn, "CLIPBOARD");
+    let targets = intern(&conn, "TARGETS");
+    let utf8 = intern(&conn, "UTF8_STRING");
+    let text_utf8 = intern(&conn, "text/plain;charset=utf-8");
+    let incr = intern(&conn, "INCR");
+
+    // X11 client acquires CLIPBOARD ownership.
+    conn.set_selection_owner(xwin, clipboard, x11rb::CURRENT_TIME).unwrap();
+    conn.flush().unwrap();
+
+    // Large payload (>140 KiB) sent via X11 INCR protocol to Smithay XWM.
+    let payload: Vec<u8> = (0..140_000).map(|i| b'a' + (i % 26) as u8).collect();
+
+    // Pump X11 TARGETS request so XWM learns our MIME types, then focus Wayland window.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut answered_targets = false;
+    while Instant::now() < deadline && !answered_targets {
+        if let Some(XEvent::SelectionRequest(sr)) = conn.poll_for_event().unwrap()
+            && sr.selection == clipboard
+            && sr.target == targets
+        {
+            let prop = if sr.property == x11rb::NONE { sr.target } else { sr.property };
+            conn.change_property32(PropMode::REPLACE, sr.requestor, prop, AtomEnum::ATOM, &[targets, utf8, text_utf8])
+                .unwrap();
+            let notify = SelectionNotifyEvent {
+                response_type: x11rb::protocol::xproto::SELECTION_NOTIFY_EVENT,
+                sequence: 0,
+                time: sr.time,
+                requestor: sr.requestor,
+                selection: sr.selection,
+                target: sr.target,
+                property: prop,
+            };
+            conn.send_event(false, sr.requestor, EventMask::NO_EVENT, notify).unwrap();
+            conn.flush().unwrap();
+            answered_targets = true;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(answered_targets, "XWM must query TARGETS when X11 client claims CLIPBOARD");
+
+    // Focus the Wayland window so it receives the clipboard Selection offer.
+    c.ok(Request::Focus { id: w_dst.id });
+    c.settle();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while (wl.state.selection_offer.is_none() || wl.state.selection_mimes.is_empty()) && Instant::now() < deadline {
+        wl.pump();
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    let offer = wl.state.selection_offer.clone().expect("Wayland client must receive clipboard offer from X11");
+    assert!(
+        wl.state.selection_mimes.iter().any(|m| m.starts_with("text/plain")),
+        "expected text/plain MIME from X11 clipboard, got {:?}",
+        wl.state.selection_mimes
+    );
+
+    // Ask Wayland offer to receive text/plain;charset=utf-8 into a pipe, and serve INCR from X11.
+    let (mut read_end, write_end) = os_pipe_pair();
+    offer.receive("text/plain;charset=utf-8".into(), write_end.as_fd());
+    drop(write_end);
+    wl.pump();
+
+    let received = Arc::new(Mutex::new(None::<Vec<u8>>));
+    let recv_slot = received.clone();
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        read_end.read_to_end(&mut buf).unwrap();
+        *recv_slot.lock().unwrap() = Some(buf);
+    });
+
+    let mut incr_req: Option<(u32, u32, u32, usize)> = None;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline && received.lock().unwrap().is_none() {
+        while let Some(ev) = conn.poll_for_event().unwrap() {
+            match ev {
+                XEvent::SelectionRequest(sr) if sr.selection == clipboard => {
+                    let prop = if sr.property == x11rb::NONE { sr.target } else { sr.property };
+                    if sr.target == targets {
+                        conn.change_property32(
+                            PropMode::REPLACE,
+                            sr.requestor,
+                            prop,
+                            AtomEnum::ATOM,
+                            &[targets, utf8, text_utf8],
+                        )
+                        .unwrap();
+                    } else {
+                        // Subscribe to PropertyNotify on requestor and start INCR.
+                        conn.change_window_attributes(
+                            sr.requestor,
+                            &x11rb::protocol::xproto::ChangeWindowAttributesAux::new()
+                                .event_mask(EventMask::PROPERTY_CHANGE),
+                        )
+                        .unwrap();
+                        conn.change_property32(
+                            PropMode::REPLACE,
+                            sr.requestor,
+                            prop,
+                            incr,
+                            &[payload.len() as u32],
+                        )
+                        .unwrap();
+                        incr_req = Some((sr.requestor, prop, sr.target, 0));
+                    }
+                    let notify = SelectionNotifyEvent {
+                        response_type: x11rb::protocol::xproto::SELECTION_NOTIFY_EVENT,
+                        sequence: 0,
+                        time: sr.time,
+                        requestor: sr.requestor,
+                        selection: sr.selection,
+                        target: sr.target,
+                        property: prop,
+                    };
+                    conn.send_event(false, sr.requestor, EventMask::NO_EVENT, notify).unwrap();
+                    conn.flush().unwrap();
+                }
+                XEvent::PropertyNotify(pn) if pn.state == Property::DELETE => {
+                    if let Some((req_win, prop, target, ref mut offset)) = incr_req
+                        && pn.window == req_win
+                        && pn.atom == prop
+                    {
+                        if *offset < payload.len() {
+                            let end = (*offset + 32_768).min(payload.len());
+                            conn.change_property8(PropMode::REPLACE, req_win, prop, target, &payload[*offset..end])
+                                .unwrap();
+                            *offset = end;
+                        } else {
+                            conn.change_property8(PropMode::REPLACE, req_win, prop, target, &[]).unwrap();
+                            incr_req = None;
+                        }
+                        conn.flush().unwrap();
+                    }
+                }
+                _ => {}
+            }
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    reader.join().unwrap();
+    let got = received.lock().unwrap().take().expect("Wayland reader finished");
+    assert_eq!(got.len(), payload.len());
+    assert_eq!(got, payload, "X11 -> Wayland INCR clipboard payload must match byte-for-byte");
+}
+
 /// Reads `(rss_kib, pss_kib)` from `/proc/<pid>/smaps_rollup` (falls back to `status` VmRSS).
 fn proc_mem_kib(pid: u32) -> (u64, u64) {
     if let Ok(text) = std::fs::read_to_string(format!("/proc/{pid}/smaps_rollup")) {
