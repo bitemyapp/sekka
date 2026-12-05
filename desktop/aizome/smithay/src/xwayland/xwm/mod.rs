@@ -1244,31 +1244,31 @@ impl X11Wm {
         Ok(())
     }
 
-    /// Updates the stacking order by matching provided windows downwards.
+    /// Updates the stacking order by moving provided windows downwards.
     ///
     /// This function reorders provided x11 windows in such a way,
     /// that windows inside the internal X11 stack follow the provided `order`
-    /// without moving other windows around as much as possible. The internal stack
-    /// stores windows bottom -> top, so order here is also bottom -> top.
+    /// in reverse without moving other windows around as much as possible. The
+    /// internal stack stores windows bottom -> top, so due to the reversal, `order`
+    /// here is **top -> bottom**.
     ///
     /// Window IDs unknown to this XWM will be ignored.
     /// The first window in `order` found will not be moved.
     ///
-    /// If a window is encountered in `order` that is stacked below the first window,
-    /// it will be moved to be directly above the previous window in `order`.
-    /// E.g. Windows `C -> A -> B -> E` given in order with an internal stack of `D -> A -> B -> C`,
-    /// will be reordered as `D -> C -> A -> B`. First `A` is moved to be directly
-    /// above `C`, then `B`is moved to be directly above `A`.
+    /// If a window is encountered in `order` that is stacked above the previous window,
+    /// it will be moved to be directly below the previous window in `order`.
+    /// E.g. Windows `C -> A -> B` given in order with an internal stack of `D -> A -> B -> C`,
+    /// will be reordered as `D -> B -> A -> C`. `A` is below `C`, so it isn't moved,
+    /// then `B` is moved to be directly below `A`.
     ///
-    /// Windows in the internal stack, that are not present in `order`
+    /// Windows in the internal stack that are not present in `order`
     /// will be skipped over in the process.
     ///
-    /// So if windows `A -> C` are given in order and the internal stack is `A -> B -> C`,
+    /// So if windows `A -> C` are given in order and the internal stack is `C -> B -> A`,
     /// no reordering will occur.
     ///
-    /// See [`X11Wm::update_stacking_order_upwards`] for a variant of this algorithm,
-    /// which works from the bottom up or [`X11Wm::raise_window`] for an easier but
-    /// much more limited way to reorder.
+    /// See [`X11Wm::update_stacking_order_upwards`] for the bottom-to-top variant
+    /// or [`X11Wm::raise_window`] for a simpler single-window raise.
     pub fn update_stacking_order_downwards<'a, W: X11Relatable + 'a>(
         &mut self,
         order: impl Iterator<Item = &'a W>,
@@ -1280,28 +1280,26 @@ impl X11Wm {
     ///
     /// This function reorders provided x11 windows in such a way,
     /// that windows inside the internal X11 stack follow the provided `order`
-    /// in reverse without moving other windows around as much as possible. The
-    /// internal stack stores windows bottom -> top, so due to the reversal, order
-    /// here is top -> bottom.
+    /// without moving other windows around as much as possible. The internal stack
+    /// stores windows bottom -> top, so `order` here is **bottom -> top**.
     ///
     /// Window IDs unknown to this XWM will be ignored.
     /// The first window in `order` found will not be moved.
     ///
-    /// If a window is encountered in `order` that is stacked above the first window,
-    /// it will be moved to be directly below the previous window in `order`.
-    /// E.g. Windows C -> A -> B given in order with an internal stack of `D -> A -> B -> C`,
-    /// will be reordered as `D -> B -> A -> C`. `A` is below `C`, so it isn't moved,
-    /// then `B` is moved to be directly below `A`.
+    /// If a window is encountered in `order` that is stacked below the previous window,
+    /// it will be moved to be directly above the previous window in `order`.
+    /// E.g. Windows `C -> A -> B -> E` given in order with an internal stack of `D -> A -> B -> C`,
+    /// will be reordered as `D -> C -> A -> B`. First `A` is moved to be directly
+    /// above `C`, then `B` is moved to be directly above `A`.
     ///
-    /// Windows in the internal stack, that are not present in `order`
+    /// Windows in the internal stack that are not present in `order`
     /// will be skipped over in the process.
     ///
-    /// So if windows `A -> C` are given in order and the internal stack is `C -> B -> A`,
+    /// So if windows `A -> C` are given in order and the internal stack is `A -> B -> C`,
     /// no reordering will occur.
     ///
-    /// See [`X11Wm::update_stacking_order_downwards`] for a variant of this algorithm,
-    /// which works from the top down or [`X11Wm::raise_window`] for an easier but
-    /// much more limited way to reorder.
+    /// See [`X11Wm::update_stacking_order_downwards`] for the top-to-bottom variant
+    /// or [`X11Wm::raise_window`] for a simpler single-window raise.
     pub fn update_stacking_order_upwards<'a, W: X11Relatable + 'a>(
         &mut self,
         order: impl Iterator<Item = &'a W>,
@@ -1675,7 +1673,12 @@ where
                 return Ok(());
             }
 
-            let attrs = conn.get_window_attributes(n.window)?.reply()?;
+            // Short-lived windows (e.g. GTK probe/DnD windows) may already be
+            // destroyed before CreateNotify is handled; treat BadWindow as a no-op.
+            let Some(attrs) = conn.get_window_attributes(n.window)?.reply_unchecked()? else {
+                debug!(window = n.window, "ignoring CreateNotify for already-destroyed window");
+                return Ok(());
+            };
             if attrs.class != WindowClass::INPUT_OUTPUT {
                 return Ok(());
             }
@@ -1726,8 +1729,11 @@ where
                     // we reparent windows, because a lot of stuff expects, that we do
                     let geo_cookie = conn.get_geometry(r.window)?;
                     let attrs_cookie = conn.get_window_attributes(r.window)?;
-                    let geo = geo_cookie.reply()?;
-                    let attrs = attrs_cookie.reply()?;
+                    let (Some(geo), Some(attrs)) = (geo_cookie.reply_unchecked()?, attrs_cookie.reply_unchecked()?)
+                    else {
+                        debug!(window = r.window, "ignoring MapRequest for already-destroyed window");
+                        return Ok(());
+                    };
                     let colormap = xwm.colormap_for_visual(attrs.visual)?;
 
                     let win = r.window;
@@ -2322,16 +2328,14 @@ where
                             return Ok(());
                         }
 
-                        let targets = [xwm.atoms.TARGETS, xwm.atoms.TIMESTAMP]
-                            .iter()
-                            .copied()
-                            .chain(
-                                selection
-                                    .mime_types
-                                    .iter()
-                                    .filter_map(|mime| atom_from_mime(mime, &conn, &xwm.atoms).ok()?),
-                            )
-                            .collect::<Vec<u32>>();
+                        let mut targets = vec![xwm.atoms.TARGETS, xwm.atoms.TIMESTAMP];
+                        for mime in &selection.mime_types {
+                            if let Some(atom) = atom_from_mime(mime, &conn, &xwm.atoms).ok().flatten() {
+                                if !targets.contains(&atom) {
+                                    targets.push(atom);
+                                }
+                            }
+                        }
                         trace!(requstor = n.requestor, ?targets, "Sending TARGETS");
                         conn.change_property32(
                             PropMode::REPLACE,
