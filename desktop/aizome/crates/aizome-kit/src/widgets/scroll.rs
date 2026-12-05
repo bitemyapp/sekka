@@ -47,6 +47,18 @@ impl Direction {
     }
 }
 
+/// Edge state reported by [`Scroll::on_edge_change`] only when it flips,
+/// avoiding per-pixel view rebuilds during scrolling.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct ScrollEdges {
+    /// True when scrolled within a small threshold of the bottom (or when content fits).
+    pub at_bottom: bool,
+    /// True when content overflows vertically and the viewport is near the top edge.
+    pub near_top: bool,
+    /// True when content is taller than the viewport.
+    pub overflow_y: bool,
+}
+
 /// A scroll view's position, and its bars'.
 #[derive(Default, Debug)]
 pub(crate) struct ScrollState {
@@ -61,9 +73,31 @@ pub(crate) struct ScrollState {
     revealed: Option<u64>,
     /// The offset the content was last laid out at.
     laid: Option<Vec2>,
+    /// Whether this scroll view has completed its first layout.
+    initialized: bool,
+    /// Whether the scroll position was pinned near the bottom after the last interaction/layout.
+    pinned_to_bottom: bool,
+    /// Last `.scroll_to_bottom(token)` generation honored.
+    last_snap_bottom: u64,
+    /// Last `.preserve_top_prepend(token)` generation honored.
+    last_prepend_token: u64,
+    /// Content height observed on the previous layout (for prepend anchor preservation).
+    prev_content_height: f64,
+    /// Last edge transition delivered to `on_edge_change`.
+    last_edges: Option<ScrollEdges>,
 }
 
 impl ScrollState {
+    /// Current vertical edge flags.
+    pub fn edges(&self) -> ScrollEdges {
+        let max_y = self.max().y;
+        let overflow_y = max_y > 0.5;
+        ScrollEdges {
+            at_bottom: !overflow_y || (max_y - self.offset.y) <= 24.0,
+            near_top: overflow_y && self.offset.y <= 80.0,
+            overflow_y,
+        }
+    }
     /// How far the content moved since it was last laid out (the offset's
     /// change, the other way), noting this layout's offset.
     pub fn moved_since_laid(&mut self) -> Option<Vec2> {
@@ -347,6 +381,10 @@ pub struct Scroll<Msg> {
     pub(crate) common: Common,
     dir: Direction,
     child: RawElement,
+    stick_to_bottom: bool,
+    scroll_to_bottom: u64,
+    preserve_top_prepend: u64,
+    on_edge_change: Option<MsgMap<ScrollEdges>>,
     _m: PhantomData<fn() -> Msg>,
 }
 
@@ -357,6 +395,10 @@ pub fn scroll<Msg>(child: impl Into<Element<Msg>>) -> Scroll<Msg> {
         common: Common::sized(Length::Fill, Length::Fill),
         dir: Direction::Vertical,
         child: child.into().raw,
+        stick_to_bottom: false,
+        scroll_to_bottom: 0,
+        preserve_top_prepend: 0,
+        on_edge_change: None,
         _m: PhantomData,
     }
 }
@@ -374,12 +416,49 @@ impl<Msg> Scroll<Msg> {
     pub fn both(self) -> Self {
         self.direction(Direction::Both)
     }
+
+    /// Start scrolled to the bottom and remain pinned there as content grows,
+    /// until the user scrolls up away from the bottom edge.
+    pub fn stick_to_bottom(mut self, on: bool) -> Self {
+        self.stick_to_bottom = on;
+        self
+    }
+
+    /// Snap to the bottom edge whenever `token` advances to a new non-zero value.
+    pub fn scroll_to_bottom(mut self, token: u64) -> Self {
+        self.scroll_to_bottom = token;
+        self
+    }
+
+    /// Preserve the current reading position when content is prepended at the
+    /// top by shifting the scroll offset by the content height growth whenever
+    /// `token` advances to a new non-zero value.
+    pub fn preserve_top_prepend(mut self, token: u64) -> Self {
+        self.preserve_top_prepend = token;
+        self
+    }
+}
+
+impl<Msg: Send + 'static> Scroll<Msg> {
+    /// Called only when [`ScrollEdges`] flips (e.g., leaving/returning to the
+    /// bottom edge or approaching the top edge for infinite-scroll history).
+    pub fn on_edge_change(mut self, f: impl Fn(ScrollEdges) -> Msg + 'static) -> Self {
+        self.on_edge_change = Some(MsgMap::new(f));
+        self
+    }
 }
 
 impl<Msg> From<Scroll<Msg>> for Element<Msg> {
     fn from(s: Scroll<Msg>) -> Element<Msg> {
         Element::from_raw(RawElement {
-            widget: Box::new(ScrollWidget { dir: s.dir, shrink_height: s.common.height == Length::Shrink }),
+            widget: Box::new(ScrollWidget {
+                dir: s.dir,
+                shrink_height: s.common.height == Length::Shrink,
+                stick_to_bottom: s.stick_to_bottom,
+                scroll_to_bottom: s.scroll_to_bottom,
+                preserve_top_prepend: s.preserve_top_prepend,
+                on_edge_change: s.on_edge_change,
+            }),
             common: s.common,
             children: vec![s.child],
         })
@@ -389,6 +468,10 @@ impl<Msg> From<Scroll<Msg>> for Element<Msg> {
 struct ScrollWidget {
     dir: Direction,
     shrink_height: bool,
+    stick_to_bottom: bool,
+    scroll_to_bottom: u64,
+    preserve_top_prepend: u64,
+    on_edge_change: Option<MsgMap<ScrollEdges>>,
 }
 
 impl Widget for ScrollWidget {
@@ -414,9 +497,33 @@ impl Widget for ScrollWidget {
             if bc.max.height.is_finite() && !self.shrink_height { view.height } else { content.height },
         ));
         let st = cx.state::<ScrollState>();
+        let prev_h = st.prev_content_height;
+        let was_pinned = !st.initialized || st.pinned_to_bottom;
         st.viewport = size;
         st.content = content;
+        let max_y = st.max().y;
+
+        let explicit_snap = self.scroll_to_bottom > 0 && self.scroll_to_bottom != st.last_snap_bottom;
+        if explicit_snap {
+            st.last_snap_bottom = self.scroll_to_bottom;
+        }
+        let prepend_shift = self.preserve_top_prepend > 0 && self.preserve_top_prepend != st.last_prepend_token;
+        if prepend_shift {
+            st.last_prepend_token = self.preserve_top_prepend;
+        }
+
+        if explicit_snap || (self.stick_to_bottom && !st.initialized) {
+            st.offset.y = max_y;
+        } else if prepend_shift && content.height > prev_h {
+            st.offset.y += content.height - prev_h;
+        } else if self.stick_to_bottom && was_pinned && content.height > prev_h {
+            st.offset.y = max_y;
+        }
+
         st.clamp();
+        st.initialized = true;
+        st.prev_content_height = content.height;
+        st.pinned_to_bottom = st.edges().at_bottom;
         let offset = st.offset;
         let moved = st.moved_since_laid();
         let bars = st.bar_tracks();
@@ -434,7 +541,7 @@ impl Widget for ScrollWidget {
     }
 
     fn hash(&self, h: &mut PaintHasher) {
-        h.add(&(self.dir, self.shrink_height));
+        h.add(&(self.dir, self.shrink_height, self.stick_to_bottom));
     }
 
     fn clips(&self) -> bool {
@@ -458,7 +565,19 @@ impl Widget for ScrollWidget {
     }
 
     fn event(&mut self, cx: &mut EventCx, event: &Event) -> Status {
-        Scroller { dir: self.dir }.event(cx, event)
+        let status = Scroller { dir: self.dir }.event(cx, event);
+        if status == Status::Handled {
+            let st = cx.state::<ScrollState>();
+            let edges = st.edges();
+            st.pinned_to_bottom = edges.at_bottom;
+            if st.last_edges != Some(edges) {
+                st.last_edges = Some(edges);
+                if let Some(cb) = &self.on_edge_change {
+                    cx.emit_any(cb.make(edges));
+                }
+            }
+        }
+        status
     }
 
     fn reveal(&mut self, cx: &mut EventCx, rect: Rect) -> bool {
