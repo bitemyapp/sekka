@@ -7,6 +7,7 @@
   superluminal,
   tracy,
   uta,
+  aizu,
 }:
 let
   system = "x86_64-linux";
@@ -56,6 +57,11 @@ rec {
       uta = import ./uta.nix {
         pkgs = applications.legacyPackages.${target};
         inherit uta;
+        inherit (aizome.packages.${target}) fonts;
+      };
+      aizu = import ./aizu.nix {
+        pkgs = applications.legacyPackages.${target};
+        inherit aizu;
         inherit (aizome.packages.${target}) fonts;
       };
     };

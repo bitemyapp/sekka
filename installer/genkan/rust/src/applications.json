@@ -26,6 +26,7 @@
   {"id":"obsidian","name":"Obsidian","description":"Write Markdown notes and connect ideas with links.","category":"Productivity","packages":["obsidian"],"unfree":true},
   {"id":"bitwarden","name":"Bitwarden","description":"Password manager with synchronization across devices. Sign in after installation.","category":"Productivity","packages":["bitwarden-desktop"]},
   {"id":"signal","name":"Signal","description":"Private messaging linked to your phone.","category":"Communication","packages":["signal-desktop"]},
+  {"id":"aizu","name":"Aizu for Signal","description":"Aizome's third-party native Wayland Signal client — an alternative to the official Signal client. Downloads when selected.","category":"Communication","source":"sekka","packages":["aizu"],"preload":false,"platforms":["x86_64-linux","aarch64-linux"]},
   {"id":"discord","name":"Discord","description":"Community chat, voice, and video calls. Sign in after installation.","category":"Communication","packages":["discord"],"unfree":true},
   {"id":"telegram","name":"Telegram","description":"Messaging, groups, and calls. Sign in after installation.","category":"Communication","packages":["telegram-desktop"]},
   {"id":"slack","name":"Slack","description":"Team messaging and collaboration. Sign in to your workspace after installation.","category":"Communication","packages":["slack"],"unfree":true},

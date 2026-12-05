@@ -29,6 +29,14 @@
     url = "github:bitemyapp/uta/6281c579fa213294327afc8be5fdb6711b528925";
     flake = false;
   };
+  # Aizu, Aizome's third-party native Wayland Signal client, as source:
+  # Sekka builds it against Aizome's kit from this checkout (nix/aizu.nix)
+  # with Signal-Desktop's headless Node 24 core. Pinned by revision so the
+  # nightly's input update doesn't move it independently of Aizome's kit.
+  inputs.aizu = {
+    url = "github:bitemyapp/Signal-Desktop/86c2fc4ec473fcc7bf50280bfd9a8a65f07eea3a";
+    flake = false;
+  };
 
   # Sekka's own packages, and numtide's for the AI applications, also
   # configured on Sekka systems by installer/genkan/rust/system/binary-cache.nix
@@ -60,6 +68,7 @@
           superluminal
           tracy
           uta
+          aizu
           ;
       };
       inputs = externalInputs // components;
@@ -263,7 +272,7 @@
         genkan = calamares;
         vm-fixture = fixture;
         # The catalog installs these same packages (nix/components.nix).
-        inherit (inputs.catalog.packages.${system}) kakehashi uta;
+        inherit (inputs.catalog.packages.${system}) aizu kakehashi uta;
         # The release workflow's sandboxed runner (nix/runner.nix).
         runner = import ./nix/runner.nix {
           inherit pkgs;
@@ -528,6 +537,10 @@
         uta-installation = import ./nix/uta-installation-test.nix {
           inherit pkgs applicationCatalog installer;
           uta = self.packages.${system}.uta;
+        };
+        aizu-installation = import ./nix/aizu-installation-test.nix {
+          inherit pkgs applicationCatalog installer;
+          aizu = self.packages.${system}.aizu;
         };
         # Uta is third-party code: it runs here, in the build sandbox, not in
         # the workflows' jobs, which go on to hold the cache's secrets.

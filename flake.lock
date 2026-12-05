@@ -21,6 +21,23 @@
         "type": "github"
       }
     },
+    "aizu": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1796445514,
+        "narHash": "sha256-nGo6WVLEiqmqPrF33Ut38ksDxYgAe9foEuZcmObeksY=",
+        "owner": "bitemyapp",
+        "repo": "Signal-Desktop",
+        "rev": "86c2fc4ec473fcc7bf50280bfd9a8a65f07eea3a",
+        "type": "github"
+      },
+      "original": {
+        "owner": "bitemyapp",
+        "repo": "Signal-Desktop",
+        "rev": "86c2fc4ec473fcc7bf50280bfd9a8a65f07eea3a",
+        "type": "github"
+      }
+    },
     "applications": {
       "locked": {
         "lastModified": 1796087880,
@@ -588,6 +605,7 @@
     "root": {
       "inputs": {
         "ai-apps": "ai-apps",
+        "aizu": "aizu",
         "applications": "applications",
         "determinate": "determinate",
         "fh": "fh",
