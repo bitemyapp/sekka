@@ -7,7 +7,7 @@
 
 ### 1. XWayland Server & Lazy Socket Activation (`src/xwayland/xserver.rs`, `x11_sockets.rs`)
 - Added `XWaylandSockets::prepare(display, abstract_socket)` + `XWayland::spawn_with_sockets(...)` so Aizome can pre-bind `/tmp/.X11-unix/X<N>` (and the abstract socket) at compositor start, export `DISPLAY=:<N>` immediately, and spawn `Xwayland` lazily on the first X11 client connection.
-- Added `XWaylandClientData::terminate_and_wait()` for deterministic teardown/reaping.
+- Added `XWaylandClientData::terminate_and_wait()` for deterministic teardown/reaping, plus a synchronous `try_wait()` fast-path in `XWaylandClientData::disconnected()` so already-dead Xwayland processes drop `/tmp/.X{n}-lock` immediately.
 - Reified `XWayland` startup lifecycle via `Startup` (`aizome-typestate`).
 - Preserved listen backlog `listen(fd, 128)` for concurrent first-connection bursts.
 
@@ -19,6 +19,9 @@
 - Flushed `set_selection_owner` in `X11Wm::new_selection(Some(...))`.
 - Fixed upstream `X11Wm::set_randr_primary_output` deafness bug: previously pushed `randr_set_output_primary`'s sequence number into `sequences_to_ignore` without a trailing X11 request or `flush()`, leaving `X11Wm` silently ignoring every subsequent X11 event from other clients (all of which carry the connection's last-processed sequence number) whenever `set_randr_primary_output` was the final WM request. Now updates `self.randr_primary` directly (already deduplicated by `Event::RandrNotify`) and flushes; also flushes `ungrab_server` in `MapRequest`/`UnmapNotify` server-grab guards.
 - Guarded `XdndEnter` `pointer.frame` poke to grabbed pointers only.
+- Fixed swapped doc comments on `X11Wm::update_stacking_order_downwards` (top → bottom) and `X11Wm::update_stacking_order_upwards` (bottom → top).
+- Ignored `BadWindow` quietly (via `reply_unchecked`) in `CreateNotify` and `MapRequest` for short-lived X11 windows destroyed before WM inspection.
+- Deduplicated `TARGETS` atoms in `SelectionRequest` (preserving order so `TEXT` / `UTF8_STRING` are not advertised multiple times).
 
 ### 3. Bidirectional XDND & Nested `XdndAware` Support (`src/xwayland/xwm/dnd.rs`, `src/input/dnd/grab.rs`)
 - Added `TargetEndpoint` branded type enforcing `XdndProxy` resolution and recursive `find_xdnd_endpoint` child traversal (up to 32 levels) so Wayland→X11 drops reach nested `XdndAware` child windows (e.g., VST3 plugin editors inside DAWs, Sekka PR #352).
@@ -30,6 +33,7 @@
 - Allocated per-transfer `InputOnly` requestor windows in `request_x11_dnd_transfer` (fixing concurrent `receive()` clobbering and wrong requestor ID).
 - Saved `pending_focus` in `DnDGrab` so Wayland `enter` fires immediately when `XdndEnter` populates MIME types without requiring another pointer motion event.
 - Prioritized `text/uri-list` as `primary_mime` when offered.
+- Kept the requested action (`preferred_action`) in Wayland→X11 `XdndPosition` after an `XdndStatus` reject (only informing the Wayland source `accepted(None)` / `choose_action(None)`), so GTK/Chromium/partial-drop-zone targets that reject one region accept when the pointer moves onto a valid drop region.
 
 ### 4. Selection / Clipboard & Bidirectional INCR Backpressure (`src/xwayland/xwm/selection.rs`, `src/xwayland/xwm/mod.rs`, `src/wayland/selection/`)
 - Reified `SelectionOwner`, `SelectionNotifyKind`, `effective_request_property`, and `OutgoingPhase` (`aizome-typestate`), eliminating duplicate 0-byte INCR terminators and spurious `cleared_selection` emissions.

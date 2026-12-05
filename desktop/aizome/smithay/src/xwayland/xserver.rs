@@ -567,6 +567,16 @@ impl ClientData for XWaylandClientData {
         }
 
         if let Some((mut child, lock)) = self.child_and_lock.lock().unwrap().take() {
+            // Fast path: if Xwayland has already exited (e.g. SIGKILL), reap and
+            // release `/tmp/.X{n}-lock` synchronously so lazy socket re-arming
+            // does not race a background reaper thread.
+            if let Ok(Some(status)) = child.try_wait() {
+                if !status.success() {
+                    error!("Xwayland terminated: {}", status);
+                }
+                drop(lock);
+                return;
+            }
             thread::spawn(move || {
                 // Wait briefly for graceful exit, then force-kill if wedged so
                 // `/tmp/.X{n}-lock` is released promptly for crash recovery.

@@ -945,7 +945,13 @@ impl XWmDnd {
                         offer.source.accepted(offer_state.primary_mime.clone());
                         offer.source.choose_action(offer_state.preferred_action);
                     } else {
-                        offer_state.preferred_action = DndAction::None;
+                        // Keep `preferred_action`: it's what the next `XdndPosition`
+                        // requests, and a target that rejected one spot (a VST3 editor's
+                        // non-drop area, a GTK widget without a drop site, or a Chromium
+                        // non-drop region) must still be asked for Copy when the pointer
+                        // reaches a spot that accepts it. GTK/Chromium answer a position
+                        // requesting no action with another reject, so clearing it here
+                        // locks the drag out for good. `client_accepts` alone gates drops.
                         offer.source.accepted(None);
                         offer.source.choose_action(DndAction::None);
                     }
