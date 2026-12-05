@@ -29,12 +29,12 @@
     url = "github:bitemyapp/uta/6281c579fa213294327afc8be5fdb6711b528925";
     flake = false;
   };
-  # Aizu, Aizome's third-party native Wayland Signal client, as source:
+  # Aizu, Aizome's pure-Rust third-party native Wayland Signal client, as source:
   # Sekka builds it against Aizome's kit from this checkout (nix/aizu.nix)
-  # with Signal-Desktop's headless Node 24 core. Pinned by revision so the
-  # nightly's input update doesn't move it independently of Aizome's kit.
+  # directly on official signalapp/libsignal and libsqlcipher (zero Node.js).
+  # Pinned by revision so the nightly's input update doesn't move it independently.
   inputs.aizu = {
-    url = "github:bitemyapp/Signal-Desktop/86c2fc4ec473fcc7bf50280bfd9a8a65f07eea3a";
+    url = "github:bitemyapp/Signal-Desktop/96c252045277e694cc44bb4573e654acc05373f8";
     flake = false;
   };
 
