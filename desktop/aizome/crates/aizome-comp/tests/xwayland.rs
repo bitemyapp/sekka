@@ -10,7 +10,7 @@ use std::os::unix::net::UnixStream;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use aizome_ipc::{Request, Synthetic};
+use aizome_ipc::{DeskSel, Request, Synthetic};
 use common::{Compositor, Options, Spec, assert_px, centre, dispatch_round, rgb};
 use wayland_client::globals::{GlobalListContents, registry_queue_init};
 use wayland_client::protocol::{
@@ -1987,6 +1987,610 @@ fn x11_windows_still_map_after_randr_primary_output_change() {
     let _w3 = create_solid_x11_window(&conn3, screen_num3, 260, 180, 0xcc5533, "after2\0AfterPrimary2", "AfterPrimary2");
     let w3 = c.wait_window("AfterPrimary2");
     assert_eq!(w3.title, "AfterPrimary2");
+}
+
+#[test]
+fn x11_overlapping_stacking_delivers_clicks_to_top_window() {
+    // Regression test for hardware Issue #1: `sync_stacking` must push Aizome's
+    // bottom->top stacking order into X11 via `update_stacking_order_upwards`
+    // so clicks on the overlap always land on the top X11 window (both orders).
+    let c = Compositor::start(xwayland_opts(&[]));
+    let display = wait_display(&c);
+    let (conn, screen_num) = connect_x11(&display);
+    let root = conn.setup().roots[screen_num].root;
+    let net_client_list_stacking = intern(&conn, "_NET_CLIENT_LIST_STACKING");
+
+    let win_a = create_solid_x11_window(&conn, screen_num, 320, 240, 0x3366cc, "stka\0StackA", "StackA");
+    let w_a = c.wait_window("StackA");
+    let win_b = create_solid_x11_window(&conn, screen_num, 320, 240, 0xcc5533, "stkb\0StackB", "StackB");
+    let w_b = c.wait_window("StackB");
+
+    // Place both windows at the exact same rectangle so they completely overlap.
+    c.ok(Request::Move { id: Some(w_a.id), x: 200, y: 150 });
+    c.ok(Request::Move { id: Some(w_b.id), x: 200, y: 150 });
+    c.settle();
+
+    let drain_presses = |conn: &RustConnection| -> Vec<XWindow> {
+        let mut hits = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            while let Some(ev) = conn.poll_for_event().unwrap() {
+                if let XEvent::ButtonPress(bp) = ev {
+                    hits.push(bp.event);
+                }
+            }
+            if !hits.is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        hits
+    };
+    let x11_stacking = |conn: &RustConnection| -> Vec<XWindow> {
+        let reply = conn
+            .get_property(false, root, net_client_list_stacking, AtomEnum::WINDOW, 0, 64)
+            .unwrap()
+            .reply()
+            .unwrap();
+        reply.value32().map(|it| it.collect()).unwrap_or_default()
+    };
+
+    // 1) Raise A over B -> click overlap must hit A, and _NET_CLIENT_LIST_STACKING ends with A.
+    c.ok(Request::Focus { id: w_a.id });
+    c.settle();
+    while conn.poll_for_event().unwrap().is_some() {}
+    let (cx, cy) = centre(&c.window("StackA").unwrap());
+    synth(
+        &c,
+        vec![
+            Synthetic::PointerMotion { x: cx, y: cy },
+            Synthetic::PointerButton { button: "left".into(), pressed: true },
+            Synthetic::PointerButton { button: "left".into(), pressed: false },
+        ],
+    );
+    let hits_a = drain_presses(&conn);
+    assert_eq!(hits_a, vec![win_a], "click on overlap with StackA raised must hit StackA, not StackB");
+    let stk_a = x11_stacking(&conn);
+    assert!(
+        stk_a.iter().position(|&w| w == win_b) < stk_a.iter().position(|&w| w == win_a),
+        "_NET_CLIENT_LIST_STACKING must be bottom->top with StackA above StackB: {stk_a:?}"
+    );
+
+    // 2) Raise B over A -> click overlap must hit B, and _NET_CLIENT_LIST_STACKING ends with B.
+    c.ok(Request::Focus { id: w_b.id });
+    c.settle();
+    while conn.poll_for_event().unwrap().is_some() {}
+    synth(
+        &c,
+        vec![
+            Synthetic::PointerMotion { x: cx + 5.0, y: cy + 5.0 },
+            Synthetic::PointerButton { button: "left".into(), pressed: true },
+            Synthetic::PointerButton { button: "left".into(), pressed: false },
+        ],
+    );
+    let hits_b = drain_presses(&conn);
+    assert_eq!(hits_b, vec![win_b], "click on overlap with StackB raised must hit StackB, not StackA");
+    let stk_b = x11_stacking(&conn);
+    assert!(
+        stk_b.iter().position(|&w| w == win_a) < stk_b.iter().position(|&w| w == win_b),
+        "_NET_CLIENT_LIST_STACKING must be bottom->top with StackB above StackA: {stk_b:?}"
+    );
+}
+
+#[test]
+fn x11_unshown_windows_on_other_desk_and_inactive_tab_do_not_steal_clicks() {
+    // Regression test for hardware Issue #6: X11 windows that are not shown
+    // (on another Desk or inactive members of a tab group) must be stacked
+    // beneath shown X11 windows in X so they never steal clicks.
+    let c = Compositor::start(xwayland_opts(&[]));
+    let display = wait_display(&c);
+    let (conn, screen_num) = connect_x11(&display);
+
+    // Part A: Desk 1 vs Desk 2 at identical geometry.
+    let win_d1 = create_solid_x11_window(&conn, screen_num, 320, 240, 0x3366cc, "d1\0DeskOne", "DeskOne");
+    let w_d1 = c.wait_window("DeskOne");
+    c.ok(Request::Move { id: Some(w_d1.id), x: 220, y: 160 });
+
+    c.ok(Request::AddDesk { name: "Two".into(), folder: None, index: None });
+    c.ok(Request::SetDesk { desk: DeskSel::Index(2), output: None });
+    c.settle();
+
+    let win_d2 = create_solid_x11_window(&conn, screen_num, 320, 240, 0xcc5533, "d2\0DeskTwo", "DeskTwo");
+    let w_d2 = c.wait_window("DeskTwo");
+    c.ok(Request::Move { id: Some(w_d2.id), x: 220, y: 160 });
+    c.settle();
+
+    // Switch back to Desk 1; DeskTwo is newer (higher in X previously) and unshown.
+    c.ok(Request::SetDesk { desk: DeskSel::Index(1), output: None });
+    c.settle();
+    while conn.poll_for_event().unwrap().is_some() {}
+
+    let (cx, cy) = centre(&c.window("DeskOne").unwrap());
+    synth(
+        &c,
+        vec![
+            Synthetic::PointerMotion { x: cx, y: cy },
+            Synthetic::PointerButton { button: "left".into(), pressed: true },
+            Synthetic::PointerButton { button: "left".into(), pressed: false },
+        ],
+    );
+    let mut hit = None;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline && hit.is_none() {
+        while let Some(ev) = conn.poll_for_event().unwrap() {
+            if let XEvent::ButtonPress(bp) = ev {
+                hit = Some(bp.event);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert_eq!(hit, Some(win_d1), "click on Desk 1 must hit DeskOne, never hidden DeskTwo ({win_d2})");
+
+    // Part B: Tab group — stack DeskTwo onto DeskOne's desk & tab group.
+    c.ok(Request::MoveToDesk { id: Some(w_d2.id), desk: DeskSel::Index(1), follow: false });
+    c.ok(Request::Stack { a: w_d1.id, b: w_d2.id });
+    c.ok(Request::Focus { id: w_d1.id });
+    c.settle();
+    while conn.poll_for_event().unwrap().is_some() {}
+
+    let (cx, cy) = centre(&c.window("DeskOne").unwrap());
+    synth(
+        &c,
+        vec![
+            Synthetic::PointerMotion { x: cx + 4.0, y: cy + 4.0 },
+            Synthetic::PointerButton { button: "left".into(), pressed: true },
+            Synthetic::PointerButton { button: "left".into(), pressed: false },
+        ],
+    );
+    let mut tab_hit = None;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline && tab_hit.is_none() {
+        while let Some(ev) = conn.poll_for_event().unwrap() {
+            if let XEvent::ButtonPress(bp) = ev {
+                tab_hit = Some(bp.event);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert_eq!(tab_hit, Some(win_d1), "click on active tab DeskOne must not go to inactive tab DeskTwo");
+
+    // Switch active tab to DeskTwo and verify click now lands on DeskTwo.
+    c.ok(Request::Focus { id: w_d2.id });
+    c.settle();
+    while conn.poll_for_event().unwrap().is_some() {}
+    synth(
+        &c,
+        vec![
+            Synthetic::PointerMotion { x: cx - 4.0, y: cy - 4.0 },
+            Synthetic::PointerButton { button: "left".into(), pressed: true },
+            Synthetic::PointerButton { button: "left".into(), pressed: false },
+        ],
+    );
+    let mut tab_hit2 = None;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline && tab_hit2.is_none() {
+        while let Some(ev) = conn.poll_for_event().unwrap() {
+            if let XEvent::ButtonPress(bp) = ev {
+                tab_hit2 = Some(bp.event);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert_eq!(tab_hit2, Some(win_d2), "click on newly active tab DeskTwo must hit DeskTwo");
+}
+
+#[test]
+fn x11_transient_mapped_before_parent_gets_parented_raised_and_modal_focused() {
+    // Regression test for hardware Issue #4 + modal dialog keyboard focus:
+    // VLC maps its modal first-run dialog (`WM_TRANSIENT_FOR` main,
+    // `_NET_WM_STATE_MODAL`) BEFORE mapping the main window. Once the parent
+    // maps, the dialog must acquire `parent = Some(main.id)`, stay stacked
+    // above the parent (receiving overlap clicks), and keep keyboard focus.
+    let c = Compositor::start(xwayland_opts(&[]));
+    let display = wait_display(&c);
+    let (conn, screen_num) = connect_x11(&display);
+    let screen = &conn.setup().roots[screen_num];
+    let net_wm_name = intern(&conn, "_NET_WM_NAME");
+    let utf8 = intern(&conn, "UTF8_STRING");
+    let net_wm_state = intern(&conn, "_NET_WM_STATE");
+    let net_wm_state_modal = intern(&conn, "_NET_WM_STATE_MODAL");
+    let net_wm_type = intern(&conn, "_NET_WM_WINDOW_TYPE");
+    let net_wm_type_dialog = intern(&conn, "_NET_WM_WINDOW_TYPE_DIALOG");
+
+    // 1) Create parent X11 window WITHOUT mapping it yet.
+    let parent_win = conn.generate_id().unwrap();
+    conn.create_window(
+        screen.root_depth,
+        parent_win,
+        screen.root,
+        0,
+        0,
+        500,
+        360,
+        0,
+        WindowClass::INPUT_OUTPUT,
+        screen.root_visual,
+        &CreateWindowAux::new()
+            .background_pixel(0x224466)
+            .event_mask(EventMask::EXPOSURE | EventMask::STRUCTURE_NOTIFY | EventMask::BUTTON_PRESS | EventMask::KEY_PRESS),
+    )
+    .unwrap();
+    conn.change_property8(PropMode::REPLACE, parent_win, AtomEnum::WM_CLASS, AtomEnum::STRING, b"mapp\0ModalParent").unwrap();
+    conn.change_property8(PropMode::REPLACE, parent_win, net_wm_name, utf8, b"ModalParent").unwrap();
+    conn.change_property8(PropMode::REPLACE, parent_win, AtomEnum::WM_NAME, AtomEnum::STRING, b"ModalParent").unwrap();
+
+    // 2) Create and MAP the modal transient dialog BEFORE the parent maps!
+    let dialog_win = conn.generate_id().unwrap();
+    conn.create_window(
+        screen.root_depth,
+        dialog_win,
+        screen.root,
+        0,
+        0,
+        300,
+        200,
+        0,
+        WindowClass::INPUT_OUTPUT,
+        screen.root_visual,
+        &CreateWindowAux::new()
+            .background_pixel(0xbb4433)
+            .event_mask(EventMask::EXPOSURE | EventMask::STRUCTURE_NOTIFY | EventMask::BUTTON_PRESS | EventMask::KEY_PRESS),
+    )
+    .unwrap();
+    conn.change_property8(PropMode::REPLACE, dialog_win, AtomEnum::WM_CLASS, AtomEnum::STRING, b"mapp\0ModalDialog").unwrap();
+    conn.change_property8(PropMode::REPLACE, dialog_win, net_wm_name, utf8, b"ModalDialog").unwrap();
+    conn.change_property8(PropMode::REPLACE, dialog_win, AtomEnum::WM_NAME, AtomEnum::STRING, b"ModalDialog").unwrap();
+    conn.change_property32(PropMode::REPLACE, dialog_win, AtomEnum::WM_TRANSIENT_FOR, AtomEnum::WINDOW, &[parent_win]).unwrap();
+    conn.change_property32(PropMode::REPLACE, dialog_win, net_wm_state, AtomEnum::ATOM, &[net_wm_state_modal]).unwrap();
+    conn.change_property32(PropMode::REPLACE, dialog_win, net_wm_type, AtomEnum::ATOM, &[net_wm_type_dialog]).unwrap();
+    conn.map_window(dialog_win).unwrap();
+    conn.flush().unwrap();
+
+    let w_dialog_initial = c.wait_window("ModalDialog");
+    assert_eq!(w_dialog_initial.parent, None, "before parent maps, parent is not yet known");
+
+    // 3) Now map the parent window.
+    conn.map_window(parent_win).unwrap();
+    conn.flush().unwrap();
+
+    let w_parent = c.wait_window("ModalParent");
+    c.settle();
+
+    let w_dialog = c.window("ModalDialog").expect("ModalDialog still mapped");
+    assert_eq!(
+        w_dialog.parent,
+        Some(w_parent.id),
+        "transient mapped before parent must be linked when parent maps"
+    );
+    assert!(
+        w_dialog.focused,
+        "modal transient dialog must receive keyboard focus when its parent maps (dialog={w_dialog:?}, parent={w_parent:?})"
+    );
+
+    // Move parent directly behind dialog and click the dialog center -> must hit dialog.
+    let (dx, dy) = centre(&w_dialog);
+    c.ok(Request::Move {
+        id: Some(w_parent.id),
+        x: (dx as i32 - 200).max(40),
+        y: (dy as i32 - 150).max(40),
+    });
+    c.settle();
+    while conn.poll_for_event().unwrap().is_some() {}
+
+    synth(
+        &c,
+        vec![
+            Synthetic::PointerMotion { x: dx, y: dy },
+            Synthetic::PointerButton { button: "left".into(), pressed: true },
+            Synthetic::PointerButton { button: "left".into(), pressed: false },
+        ],
+    );
+    let mut click_hit = None;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline && click_hit.is_none() {
+        while let Some(ev) = conn.poll_for_event().unwrap() {
+            if let XEvent::ButtonPress(bp) = ev {
+                click_hit = Some(bp.event);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert_eq!(click_hit, Some(dialog_win), "click on modal dialog over parent must hit dialog, not parent");
+
+    // Trying to focus the modal-blocked parent must keep focus on the modal dialog.
+    c.ok(Request::Focus { id: w_parent.id });
+    c.settle();
+    assert!(
+        c.window("ModalDialog").unwrap().focused,
+        "focusing modal-blocked parent must redirect focus to its modal dialog"
+    );
+}
+
+#[test]
+fn x11_dnd_wayland_to_x11_recovers_after_reject_echoing_action() {
+    // Regression test for hardware Issue #2 (GTK / Chromium partial drop zone):
+    // In a single continuous Wayland -> X11 drag, the target rejects the left
+    // half, then pointer moves to the right half. The target mimics GTK/Chromium
+    // by inspecting `XdndPosition.data[4]` (requested action) and rejecting if
+    // it is `NONE`, echoing the requested action only when non-NONE.
+    let c = Compositor::start(xwayland_opts(&[]));
+    let display = wait_display(&c);
+
+    let mut wl = WlClient::new(&c, "org.example.dndrecover", 0x3377bb, (220, 220));
+    let w_src = c.wait_window("org.example.dndrecover");
+    c.ok(Request::Move { id: Some(w_src.id), x: 40, y: 120 });
+
+    let (conn, screen_num) = connect_x11(&display);
+    let dst = create_solid_x11_window(&conn, screen_num, 400, 240, 0x338855, "gtkdnd\0GtkDndDst", "GtkDndDst");
+    let xdnd_aware = intern(&conn, "XdndAware");
+    let xdnd_enter = intern(&conn, "XdndEnter");
+    let xdnd_position = intern(&conn, "XdndPosition");
+    let xdnd_status = intern(&conn, "XdndStatus");
+    let xdnd_drop = intern(&conn, "XdndDrop");
+    let xdnd_finished = intern(&conn, "XdndFinished");
+    let xdnd_selection = intern(&conn, "XdndSelection");
+    let xdnd_action_copy = intern(&conn, "XdndActionCopy");
+    let utf8 = intern(&conn, "UTF8_STRING");
+    let drop_prop = intern(&conn, "AIZOME_RECOVER_DROP");
+
+    conn.change_property32(PropMode::REPLACE, dst, xdnd_aware, AtomEnum::ATOM, &[5]).unwrap();
+    conn.flush().unwrap();
+    let w_dst = c.wait_window("GtkDndDst");
+    c.ok(Request::Move { id: Some(w_dst.id), x: 360, y: 120 });
+    c.settle();
+
+    let w_src = c.window("org.example.dndrecover").unwrap();
+    let w_dst = c.window("GtkDndDst").unwrap();
+    let mid_x = w_dst.geometry.x + w_dst.geometry.w / 2;
+    let left_pt = ((mid_x - 100) as f64, (w_dst.geometry.y + 120) as f64);
+    let right_pt = ((mid_x + 100) as f64, (w_dst.geometry.y + 120) as f64);
+
+    let (sx, sy) = centre(&w_src);
+    wl.state.button_serial = None;
+    synth(
+        &c,
+        vec![
+            Synthetic::PointerMotion { x: sx, y: sy },
+            Synthetic::PointerButton { button: "left".into(), pressed: true },
+        ],
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while wl.state.button_serial.is_none() && Instant::now() < deadline {
+        wl.pump();
+    }
+    let serial = wl.state.button_serial.expect("button press serial");
+
+    let source = wl.ddm.create_data_source(&wl.qh, ());
+    source.offer("text/plain;charset=utf-8".into());
+    source.set_actions(wl_data_device_manager::DndAction::Copy);
+    wl.dd.start_drag(Some(&source), &wl.surface, None, serial);
+    wl.pump();
+
+    // Step 1: Move onto the rejecting left half.
+    synth(&c, vec![Synthetic::PointerMotion { x: left_pt.0, y: left_pt.1 }]);
+
+    let mut saw_reject = false;
+    let mut moved_right = false;
+    let mut saw_right_accept = false;
+    let mut released = false;
+    let mut got_drop = false;
+    let mut dropped_data: Option<String> = None;
+    let mut xdnd_source_win = 0u32;
+    let mut saw_none_action_on_right = false;
+
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while Instant::now() < deadline {
+        wl.pump();
+        for (_mime, fd) in wl.state.send_requests.drain(..) {
+            std::thread::spawn(move || {
+                let mut f = std::fs::File::from(fd);
+                let _ = f.write_all(b"recovered-after-reject");
+            });
+        }
+        while let Some(ev) = conn.poll_for_event().unwrap() {
+            match ev {
+                XEvent::ClientMessage(cm) if cm.window == dst && cm.type_ == xdnd_enter => {
+                    xdnd_source_win = cm.data.as_data32()[0];
+                }
+                XEvent::ClientMessage(cm) if cm.window == dst && cm.type_ == xdnd_position => {
+                    let src_win = cm.data.as_data32()[0];
+                    xdnd_source_win = src_win;
+                    let packed = cm.data.as_data32()[2];
+                    let root_x = ((packed >> 16) as u16 as i16) as i32;
+                    let req_action = cm.data.as_data32()[4];
+                    if root_x >= mid_x && req_action == x11rb::NONE {
+                        saw_none_action_on_right = true;
+                    }
+                    // GTK/Chromium behavior: accept ONLY on right half AND only when
+                    // the bridge actually requests a non-NONE action (echoing it back).
+                    let accept = root_x >= mid_x && req_action == xdnd_action_copy;
+                    let flags = if accept { 1u32 } else { 0u32 };
+                    let action = if accept { req_action } else { x11rb::NONE };
+                    let status = ClientMessageEvent::new(32, src_win, xdnd_status, [dst, flags, 0, 0, action]);
+                    conn.send_event(false, src_win, EventMask::NO_EVENT, status).unwrap();
+                    conn.flush().unwrap();
+                    if root_x < mid_x {
+                        saw_reject = true;
+                    } else if accept {
+                        saw_right_accept = true;
+                    }
+                }
+                XEvent::ClientMessage(cm) if cm.window == dst && cm.type_ == xdnd_drop => {
+                    got_drop = true;
+                    let ts = cm.data.as_data32()[2];
+                    conn.convert_selection(dst, xdnd_selection, utf8, drop_prop, ts).unwrap();
+                    conn.flush().unwrap();
+                }
+                XEvent::SelectionNotify(sn) if sn.requestor == dst && sn.selection == xdnd_selection => {
+                    let reply = conn.get_property(true, dst, drop_prop, AtomEnum::ANY, 0, 4096).unwrap().reply().unwrap();
+                    dropped_data = Some(String::from_utf8_lossy(&reply.value).into_owned());
+                    let fin = ClientMessageEvent::new(32, xdnd_source_win, xdnd_finished, [dst, 1, xdnd_action_copy, 0, 0]);
+                    conn.send_event(false, xdnd_source_win, EventMask::NO_EVENT, fin).unwrap();
+                    conn.flush().unwrap();
+                }
+                _ => {}
+            }
+        }
+        if saw_reject && !moved_right {
+            // Give the bridge time to process the reject before moving into the accepting zone.
+            std::thread::sleep(Duration::from_millis(50));
+            wl.pump();
+            synth(&c, vec![Synthetic::PointerMotion { x: right_pt.0, y: right_pt.1 }]);
+            moved_right = true;
+        }
+        if saw_right_accept && !released {
+            std::thread::sleep(Duration::from_millis(50));
+            wl.pump();
+            synth(&c, vec![Synthetic::PointerButton { button: "left".into(), pressed: false }]);
+            released = true;
+        }
+        if released && dropped_data.is_some() && wl.state.finished {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+
+    assert!(saw_reject, "expected initial left-half reject");
+    assert!(!saw_none_action_on_right, "XdndPosition after reject must still request Copy, never NONE");
+    assert!(saw_right_accept, "target echoing requested action must accept once pointer moves to right half");
+    assert!(got_drop, "drop after recovering from reject must deliver XdndDrop");
+    assert_eq!(dropped_data.as_deref(), Some("recovered-after-reject"));
+    assert!(wl.state.finished && !wl.state.cancelled);
+}
+
+#[test]
+fn x11_mapped_free_window_can_resize_itself_clamped() {
+    // Regression test for hardware Issue #5: a mapped Free (floating) X11 window
+    // (e.g. `xterm`, VST3 `onSize`, expanding dialogs) must be allowed to resize
+    // itself via ConfigureRequest(width, height), clamped to the usable area,
+    // while ignoring client-requested x/y moves.
+    let c = Compositor::start(xwayland_opts(&[]));
+    let display = wait_display(&c);
+    let (conn, screen_num) = connect_x11(&display);
+    let win = create_solid_x11_window(&conn, screen_num, 300, 220, 0x4488aa, "selfsz\0SelfResize", "SelfResize");
+    let before = c.wait_window("SelfResize");
+    c.ok(Request::Move { id: Some(before.id), x: 180, y: 140 });
+    c.settle();
+    let placed = c.window("SelfResize").unwrap();
+
+    // 1) Reasonable self-resize + attempted x/y teleport to (0, 0):
+    //    size must update to 520x340, position must NOT teleport to (0, 0).
+    conn.configure_window(
+        win,
+        &x11rb::protocol::xproto::ConfigureWindowAux::new().x(0).y(0).width(520).height(340),
+    )
+    .unwrap();
+    conn.flush().unwrap();
+    c.settle();
+
+    let resized = c.window("SelfResize").unwrap();
+    assert_eq!((resized.geometry.w, resized.geometry.h), (520, 340), "Free X11 window must be able to self-resize");
+    assert_eq!((resized.geometry.x, resized.geometry.y), (placed.geometry.x, placed.geometry.y), "x/y must stay WM-owned");
+
+    // 2) Oversized self-resize must be clamped to the output's usable area (1280x800).
+    conn.configure_window(
+        win,
+        &x11rb::protocol::xproto::ConfigureWindowAux::new().width(5000).height(4000),
+    )
+    .unwrap();
+    conn.flush().unwrap();
+    c.settle();
+
+    let clamped = c.window("SelfResize").unwrap();
+    assert!(clamped.geometry.w <= 1280 && clamped.geometry.h <= 800, "self-resize must clamp to usable area: {:?}", clamped.geometry);
+    assert!(clamped.geometry.w > 520 && clamped.geometry.h > 340, "clamped resize must still grow toward usable area: {:?}", clamped.geometry);
+}
+
+#[test]
+fn x11_urgency_hint_and_targets_deduplication() {
+    // Regression test for hardware minor findings:
+    // 1) Setting `WM_HINTS` `UrgencyHint` on an unfocused X11 window sets `urgent`
+    //    without stealing focus.
+    // 2) Wayland text clipboard TARGETS reply must not contain duplicate atoms.
+    let c = Compositor::start(xwayland_opts(&[]));
+    let display = wait_display(&c);
+    let (conn, screen_num) = connect_x11(&display);
+
+    let win1 = create_solid_x11_window(&conn, screen_num, 240, 180, 0x3366aa, "urg1\0UrgOne", "UrgOne");
+    let w1 = c.wait_window("UrgOne");
+    let _win2 = create_solid_x11_window(&conn, screen_num, 240, 180, 0xaa6633, "urg2\0UrgTwo", "UrgTwo");
+    let w2 = c.wait_window("UrgTwo");
+    c.ok(Request::Focus { id: w2.id });
+    c.settle();
+    assert!(!c.window("UrgOne").unwrap().focused);
+
+    // Set ICCCM WM_HINTS UrgencyHint (flag bit 8 = 1 << 8 = 256).
+    let wm_hints: [u32; 9] = [1 << 8, 1, 1, 0, 0, 0, 0, 0, 0];
+    conn.change_property32(PropMode::REPLACE, win1, AtomEnum::WM_HINTS, AtomEnum::WM_HINTS, &wm_hints).unwrap();
+    conn.flush().unwrap();
+    c.wait_windows("UrgOne marked urgent", |ws| {
+        ws.iter().any(|w| w.id == w1.id && w.urgent && !w.focused)
+    });
+    assert!(c.window("UrgTwo").unwrap().focused, "UrgencyHint must not steal focus");
+
+    // Wayland client advertises overlapping text MIME types (both UTF8_STRING & text/plain;charset=utf-8,
+    // plus TEXT & text/plain) -> X11 TARGETS must contain each atom at most once.
+    let mut wl = WlClient::new(&c, "org.example.targetsdedup", 0x33aa66, (220, 180));
+    let w_wl = c.wait_window("org.example.targetsdedup");
+    c.ok(Request::Focus { id: w_wl.id });
+    c.settle();
+
+    let (sx, sy) = centre(&c.window("org.example.targetsdedup").unwrap());
+    wl.state.button_serial = None;
+    synth(
+        &c,
+        vec![
+            Synthetic::PointerMotion { x: sx, y: sy },
+            Synthetic::PointerButton { button: "left".into(), pressed: true },
+            Synthetic::PointerButton { button: "left".into(), pressed: false },
+        ],
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while wl.state.button_serial.is_none() && Instant::now() < deadline {
+        wl.pump();
+    }
+    let serial = wl.state.button_serial.expect("click serial");
+    let src = wl.ddm.create_data_source(&wl.qh, ());
+    src.offer("text/plain;charset=utf-8".into());
+    src.offer("UTF8_STRING".into());
+    src.offer("text/plain".into());
+    src.offer("TEXT".into());
+    src.offer("text/plain".into());
+    wl.dd.set_selection(Some(&src), serial);
+    wl.pump();
+    c.settle();
+
+    // Focus an X11 window so X11 clipboard access is allowed, then query TARGETS.
+    c.ok(Request::Focus { id: w1.id });
+    c.settle();
+    let clipboard = intern(&conn, "CLIPBOARD");
+    let targets = intern(&conn, "TARGETS");
+    let prop = intern(&conn, "AIZOME_TARGETS_OUT");
+    conn.convert_selection(win1, clipboard, targets, prop, x11rb::CURRENT_TIME).unwrap();
+    conn.flush().unwrap();
+
+    let mut atoms_reply: Option<Vec<u32>> = None;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline && atoms_reply.is_none() {
+        wl.pump();
+        while let Some(ev) = conn.poll_for_event().unwrap() {
+            if let XEvent::SelectionNotify(sn) = ev
+                && sn.requestor == win1
+                && sn.selection == clipboard
+                && sn.target == targets
+            {
+                assert_ne!(sn.property, x11rb::NONE, "TARGETS conversion must succeed");
+                let reply = conn.get_property(true, win1, prop, AtomEnum::ATOM, 0, 128).unwrap().reply().unwrap();
+                atoms_reply = Some(reply.value32().unwrap().collect());
+            }
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    let atoms = atoms_reply.expect("received TARGETS reply");
+    let mut seen = std::collections::HashSet::new();
+    for a in &atoms {
+        assert!(seen.insert(*a), "TARGETS must not contain duplicate atom {a}: {atoms:?}");
+    }
 }
 
 /// Reads `(rss_kib, pss_kib)` from `/proc/<pid>/smaps_rollup` (falls back to `status` VmRSS).

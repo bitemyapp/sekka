@@ -309,8 +309,17 @@ fn spawn_xwayland(state: &mut State, sockets: XWaylandSockets) {
         let _ = std::thread::Builder::new().name("xwayland-stderr".into()).spawn(move || {
             for line in BufReader::new(reader).lines().map_while(Result::ok) {
                 let line = line.trim_end();
-                if !line.is_empty() {
+                if line.is_empty() {
+                    continue;
+                }
+                let is_err = line.contains("(EE)")
+                    || line.contains("Fatal server error")
+                    || line.contains("fatal IO error")
+                    || line.contains("error:");
+                if is_err {
                     warn!(target: "aizome::xwayland::stderr", "{line}");
+                } else {
+                    debug!(target: "aizome::xwayland::stderr", "{line}");
                 }
             }
         });
@@ -488,18 +497,25 @@ fn schedule_restart(state: &mut State) {
     // queue cleanly instead of getting ECONNREFUSED ("cannot open display")
     // during the backoff window; backoff applies only to spawning Xwayland.
     if state.az.xwayland.mode == XWaylandMode::Lazy {
+        let spawn_deadline = Instant::now() + wait;
+        state.az.xwayland.next_allowed_spawn = Some(spawn_deadline);
         match XWaylandSockets::prepare(display_num, true) {
             Ok(sockets) => {
                 let n = sockets.display_number();
                 state.az.xwayland.display_number = Some(n);
                 state.az.children.x_display = Some(format!(":{n}"));
-                state.az.xwayland.next_allowed_spawn = Some(Instant::now() + wait);
                 info!(?wait, display = format!(":{n}"), "re-armed lazy XWayland socket immediately after exit");
                 arm_lazy_sockets(state, sockets);
                 return;
             }
             Err(e) => {
-                warn!(display = ?display_num, "immediate lazy XWayland socket re-arm failed (will retry): {e}");
+                // On a sudden crash (e.g. SIGKILL), X11Wm disconnect can beat
+                // the child reaper thread dropping `/tmp/.X{n}-lock` by ~10-30 ms.
+                // Retry re-arming the listen socket quickly (25 ms ticks) instead
+                // of sleeping through the entire multi-second spawn backoff.
+                debug!(display = ?display_num, "immediate lazy XWayland socket re-arm deferred while lock clears: {e}");
+                schedule_lazy_socket_rearm(state, display_num, 40);
+                return;
             }
         }
     }
@@ -527,6 +543,49 @@ fn schedule_restart(state: &mut State) {
             XWaylandMode::Lazy => arm_lazy_sockets(state, sockets),
             XWaylandMode::Eager => spawn_xwayland(state, sockets),
             XWaylandMode::Disabled => {}
+        }
+        TimeoutAction::Drop
+    }) {
+        state.az.xwayland.restart_timer = Some(token);
+    }
+}
+
+/// Rapidly retries binding the lazy XWayland listen socket while a dying
+/// `Xwayland` process finishes releasing `/tmp/.X{n}-lock`, without shortening
+/// the `next_allowed_spawn` crash-loop backoff.
+fn schedule_lazy_socket_rearm(state: &mut State, display_num: Option<u32>, remaining: u32) {
+    if state.az.xwayland.mode != XWaylandMode::Lazy
+        || state.az.xwayland.wm.is_some()
+        || state.az.xwayland.sockets.is_some()
+        || state.az.xwayland.restart_timer.is_some()
+    {
+        return;
+    }
+    let delay = Duration::from_millis(25);
+    if let Ok(token) = state.az.lh.insert_source(Timer::from_duration(delay), move |_, _, state: &mut State| {
+        state.az.xwayland.restart_timer = None;
+        if state.az.xwayland.mode != XWaylandMode::Lazy
+            || state.az.xwayland.wm.is_some()
+            || state.az.xwayland.sockets.is_some()
+        {
+            return TimeoutAction::Drop;
+        }
+        match XWaylandSockets::prepare(display_num, true) {
+            Ok(sockets) => {
+                let n = sockets.display_number();
+                state.az.xwayland.display_number = Some(n);
+                state.az.children.x_display = Some(format!(":{n}"));
+                info!(display = format!(":{n}"), "re-armed lazy XWayland socket after lock cleared");
+                arm_lazy_sockets(state, sockets);
+            }
+            Err(e) if remaining > 1 => {
+                debug!(display = ?display_num, remaining = remaining - 1, "waiting for XWayland lock to clear: {e}");
+                schedule_lazy_socket_rearm(state, display_num, remaining - 1);
+            }
+            Err(e) => {
+                warn!(display = ?display_num, "lazy XWayland socket re-arm failed after retries (will retry): {e}");
+                schedule_restart(state);
+            }
         }
         TimeoutAction::Drop
     }) {
@@ -622,17 +681,31 @@ pub fn sync_cursor(state: &mut State) {
 }
 
 /// Syncs Aizome's bottom-to-top window stacking order into `X11Wm`.
+/// `update_stacking_order_upwards` expects bottom -> top (`downwards` expects
+/// top -> bottom).
+///
+/// `view.stacking` contains only currently shown windows. Unshown X11 windows
+/// (other Desks, minimised, inactive tabs) remain mapped in Xwayland, so they
+/// are placed strictly beneath every shown X11 window so X11 pointer routing
+/// never delivers a click to a hidden window.
 pub fn sync_stacking(state: &mut State) {
     let Some(wm) = state.az.xwayland.wm.as_mut() else { return };
-    let order: Vec<X11Surface> = state
+    let shown = &state.az.view.stacking;
+    let mut unshown: Vec<(WinId, &X11Surface)> = state
         .az
-        .view
-        .stacking
+        .windows
         .iter()
-        .filter_map(|id| state.az.windows.get(id).and_then(|m| m.x11()).cloned())
+        .filter(|(id, _)| !shown.contains(id))
+        .filter_map(|(id, m)| m.x11().map(|x| (*id, x)))
+        .collect();
+    unshown.sort_by_key(|(id, _)| *id);
+    let order: Vec<X11Surface> = unshown
+        .into_iter()
+        .map(|(_, x)| x.clone())
+        .chain(shown.iter().filter_map(|id| state.az.windows.get(id).and_then(|m| m.x11()).cloned()))
         .collect();
     if !order.is_empty()
-        && let Err(e) = wm.update_stacking_order_downwards(order.iter())
+        && let Err(e) = wm.update_stacking_order_upwards(order.iter())
     {
         debug!("syncing X11 stacking order: {e}");
     }
@@ -704,6 +777,19 @@ fn map_x11_window(state: &mut State, x11: X11Surface) {
     state.az.xwayland.by_x11_window.insert(xid, id);
 
     info!(id, xid, app_id, title, ?pid, ssd, "X11 window opened");
+    // Link any transient that mapped before its parent (e.g. VLC's first-run
+    // modal dialog maps before VLC's main window) BEFORE logic places/focuses
+    // the parent, so raising the parent lifts and focuses the modal dialog.
+    let orphans: Vec<WinId> = state
+        .az
+        .windows
+        .iter()
+        .filter(|(other, _)| **other != id)
+        .filter_map(|(other, m)| m.x11().filter(|o| o.is_transient_for() == Some(xid)).map(|_| *other))
+        .collect();
+    for other in orphans {
+        state.toplevel_request(other, ToplevelRequest::ParentChanged(Some(id)));
+    }
     let info = MapInfo { app_id, title, pid, parent, tag, ssd, size, fullscreen, fullscreen_output: None };
     if state.lg.healthy() {
         state.lg_call((), |vt, st| (vt.window_mapped)(st, id, &info));
@@ -900,9 +986,23 @@ impl XwmHandler for State {
     ) {
         let xid = window.window_id();
         if let Some(id) = self.az.xwayland.win_id_for_x11(xid) {
-            // Mapped managed window: Aizome's logic owns placement & sizing;
-            // keep `last_configure().size` if non-zero so an in-flight
-            // `requested_size` from `actions::configure` is never reverted.
+            // Mapped managed window: Aizome's logic always owns placement (`x`/`y`),
+            // and honors client-requested size (`w`/`h`) for Free active windows
+            // (e.g. `xterm`, VST3 `onSize`, expanding dialogs) while refusing
+            // Fill/Fullscreen/Split windows so WM authority stays intact.
+            let prev_last = window.last_configure();
+            if (w.is_some() || h.is_some())
+                && let Some(m) = self.az.windows.get(&id)
+            {
+                let cur = m.view.rect;
+                let req_w = w.map(|v| (v as i32).max(1)).unwrap_or(cur.w.max(1));
+                let req_h = h.map(|v| (v as i32).max(1)).unwrap_or(cur.h.max(1));
+                self.toplevel_request(id, ToplevelRequest::ClientResize { w: req_w, h: req_h });
+                if window.last_configure() != prev_last {
+                    self.redraw_window_now(id);
+                    return;
+                }
+            }
             if let Some(m) = self.az.windows.get(&id) {
                 let cur = m.view.rect;
                 let last = window.last_configure();
@@ -911,7 +1011,7 @@ impl XwmHandler for State {
                 } else {
                     from_rect(cur)
                 };
-                if target.size.w > 0 && target.size.h > 0 {
+                if target.size.w > 0 && target.size.h > 0 && target != last {
                     let _ = window.configure(target);
                 }
                 self.redraw_window_now(id);
@@ -978,6 +1078,11 @@ impl XwmHandler for State {
             WmWindowProperty::TransientFor => {
                 let parent = window.is_transient_for().and_then(|pw| self.az.xwayland.win_id_for_x11(pw));
                 self.toplevel_request(id, ToplevelRequest::ParentChanged(parent));
+            }
+            WmWindowProperty::Hints => {
+                if window.hints().is_some_and(|h| h.urgent) {
+                    self.toplevel_request(id, ToplevelRequest::Activate { valid: false });
+                }
             }
             WmWindowProperty::MotifHints => {
                 self.toplevel_request(id, ToplevelRequest::Decorations);
