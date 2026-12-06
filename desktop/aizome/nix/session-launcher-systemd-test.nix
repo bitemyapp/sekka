@@ -91,7 +91,10 @@ pkgs.testers.runNixOSTest {
       sock.connect(os.environ['NOTIFY_SOCKET'].replace('@', '\0', 1))
       sock.send(b'READY=1')
       while True:
-          time.sleep(1)
+          if (root / 'trigger-watchdog').exists():
+              (root / 'trigger-watchdog').unlink(missing_ok=True)
+              sock.send(b'WATCHDOG=trigger')
+          time.sleep(.02)
     '';
     virtualisation.memorySize = 1024;
   };
