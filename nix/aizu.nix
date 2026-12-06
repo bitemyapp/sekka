@@ -138,7 +138,8 @@ pkgs.rustPlatform.buildRustPackage {
     install -Dm644 ${aizu}/LICENSE $out/share/doc/aizome-aizu/LICENSE
     install -Dm644 ${note} $out/share/doc/aizome-aizu/SOURCE
     wrapProgram $out/bin/aizome-aizu \
-      --set-default AIZOME_FONT_DIR ${fonts}
+      --set-default AIZOME_FONT_DIR ${fonts} \
+      --prefix PATH : ${lib.makeBinPath [ pkgs.ffmpeg-headless ]}
   '';
 
   # Run AFTER fixupPhase's patchelf --shrink-rpath so dlopen'd Wayland/EGL/xkb/font
