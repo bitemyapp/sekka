@@ -557,16 +557,9 @@ impl Shared {
         match design {
             Design::Default | Design::Rounded => self.system.get_or_init(|| {
                 let mut fcx = self.fcx.lock().unwrap_or_else(|e| e.into_inner());
-                let system = self.system_override.clone().unwrap_or_else(|| {
+                self.system_override.clone().unwrap_or_else(|| {
                     first(&mut fcx.collection, &[GenericFamily::SystemUi, GenericFamily::SansSerif], "sans-serif")
-                });
-                // Warm the source cache with the interface font, which a
-                // program that asks for it draws with first.
-                let FontContext { collection, source_cache } = &mut *fcx;
-                let mut query = collection.query(source_cache);
-                query.set_families([QueryFamily::Named(&system)]);
-                query.matches_with(|_| QueryStatus::Stop);
-                system
+                })
             }),
             Design::Monospaced => self.mono.get_or_init(|| {
                 let mut fcx = self.fcx.lock().unwrap_or_else(|e| e.into_inner());

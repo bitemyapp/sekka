@@ -18,3 +18,40 @@ pub use app::{Genkan, Msg, Step};
 pub fn run() {
     aizome_kit::run(Genkan::new(preview::requested()));
 }
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    /// Genkan's lockfile must keep resolving `fontique` from Sukumo's vendored
+    /// copy (no remote `source =`), so a parley upgrade cannot silently drop
+    /// `[patch.crates-io]` and bring back eager fontconfig sorting.
+    #[test]
+    fn lockfile_uses_patched_fontique() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.lock");
+        let lock = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("reading {}: {e}", path.display()));
+        let fontique_blocks: Vec<&str> = lock
+            .split("\n[[package]]\n")
+            .filter(|block| {
+                block
+                    .lines()
+                    .any(|line| line.trim() == r#"name = "fontique""#)
+            })
+            .collect();
+        assert!(
+            !fontique_blocks.is_empty(),
+            "{} has no fontique package entry",
+            path.display()
+        );
+        for block in fontique_blocks {
+            assert!(
+                !block
+                    .lines()
+                    .any(|line| line.trim_start().starts_with("source =")),
+                "{} resolves fontique from a remote source instead of sukumo/vendor/fontique:\n{block}",
+                path.display()
+            );
+        }
+    }
+}

@@ -876,7 +876,7 @@ fn fonts_fingerprint() -> String {
         std::hash::Hasher::write(&mut h, name.as_bytes());
         std::hash::Hasher::write_u8(&mut h, 0);
     }
-    for var in ["LC_ALL", "LC_CTYPE", "LANG", "LANGUAGE"] {
+    for var in ["LC_ALL", "LC_CTYPE", "LANG", "FC_LANG"] {
         let value = std::env::var(var).unwrap_or_default();
         std::hash::Hasher::write(&mut h, format!("{var}={value}").as_bytes());
         std::hash::Hasher::write_u8(&mut h, 0);
@@ -910,7 +910,7 @@ fn fallback_faces_are_pinned() {
         if std::env::var_os("SUKUMO_REQUIRE_FALLBACK_PINS").is_some_and(|v| !v.is_empty() && v != "0") {
             panic!(
                 "fallback pins fingerprint mismatch (fixtures/fallback-pins.txt has {want_header:?}, got {got_header:?}); \
-                 the Sukumo check's fonts or locale changed"
+                 the Sukumo check's fonts or locale changed — re-pin from unpatched fontique"
             );
         }
         eprintln!("skipped: these fonts or this locale aren't the pins' (fixtures/fallback-pins.txt)");
@@ -922,4 +922,40 @@ fn fallback_faces_are_pinned() {
         assert_eq!(w, g, "a face changed");
     }
     assert_eq!(want.len(), got.len());
+}
+
+/// Every `fontique` entry in `Cargo.lock` must come from `vendor/fontique`
+/// (no `source =` line): if a parley upgrade bumps fontique past the version
+/// `[patch.crates-io]` matches, Cargo only warns and eager startup sorts return
+/// silently.
+#[test]
+fn lockfiles_use_patched_fontique() {
+    let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let assert_patched = |path: &std::path::Path| {
+        let lock = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("reading {}: {e}", path.display()));
+        let fontique_blocks: Vec<&str> = lock
+            .split("\n[[package]]\n")
+            .filter(|block| block.lines().any(|line| line.trim() == r#"name = "fontique""#))
+            .collect();
+        assert!(!fontique_blocks.is_empty(), "{} has no fontique package entry", path.display());
+        for block in fontique_blocks {
+            assert!(
+                !block.lines().any(|line| line.trim_start().starts_with("source =")),
+                "{} resolves fontique from a remote source instead of vendor/fontique:\n{block}",
+                path.display()
+            );
+        }
+    };
+    assert_patched(&manifest_dir.join("../../Cargo.lock"));
+    for rel in [
+        "../../../Cargo.lock",
+        "../../../../../installer/genkan/ui/Cargo.lock",
+        "../../../../../tests/performance/design/hello/kit/Cargo.lock",
+        "../../../../../tests/performance/why-toolkits/apps/kit/Cargo.lock",
+    ] {
+        let path = manifest_dir.join(rel);
+        if path.is_file() {
+            assert_patched(&path);
+        }
+    }
 }

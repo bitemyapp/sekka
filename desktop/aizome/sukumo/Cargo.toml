@@ -30,6 +30,7 @@ overflow-checks = false
 # monospace, emoji...) when each is first asked for rather than all eight
 # as the collection opens, which took most of an app's start
 # (vendor/README.md). Every workspace that builds the engine patches it in
-# the same way: Aizome's, Genkan's window's.
+# the same way: Aizome's, Genkan's window's, and the performance harnesses'
+# kit workspaces.
 [patch.crates-io]
 fontique = { path = "vendor/fontique" }

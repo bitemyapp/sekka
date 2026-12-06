@@ -7,10 +7,11 @@ crates.io publishes it (archive SHA-256
 `6688bc1294fe7117d788937b6c53480169b29c566954af490830d4c09da9516a`,
 linebender/parley `eea3503d`), with one change, in
 `fontique/SUKUMO-PATCH.patch`. `fontique/SUKUMO-PROVENANCE.json` holds the
-hashes of the published files. Sukumo's, Aizome's and Genkan's window's
-workspaces patch it in (`[patch.crates-io]`); their package sources include
-this directory. Uta builds the kit in its own workspace with crates.io's
-fontique, which gives the same faces and only starts slower.
+hashes of the published files. Sukumo's, Aizome's, Genkan's window's, and the
+performance harnesses' kit workspaces patch it in (`[patch.crates-io]`); the
+package sources include `vendor/fontique`. Uta builds the kit in its own
+workspace with crates.io's fontique, which gives the same faces and only
+starts slower.
 
 ### Why
 
@@ -56,10 +57,11 @@ which none of Sekka's does.
 ### Checking it
 
 `crates/sidestep-engine/src/text/tests.rs`'s `fallback_faces_are_pinned`
-lays fixture text in twelve scripts and kinds out in the system's roles
+lays fixture text in thirteen scripts and kinds out in the system's roles
 and in named families, and compares the face of every run with
 `fixtures/fallback-pins.txt`, made with crates.io's fontique on the
-Sukumo check's fonts. `SUKUMO_FALLBACK_PINS=FILE` (with
+Sukumo check's fonts. `nix/sukumo-test.nix` sets `SUKUMO_REQUIRE_FALLBACK_PINS=1`
+so a font-set or locale mismatch fails instead of skipping. `SUKUMO_FALLBACK_PINS=FILE` (with
 `SUKUMO_FALLBACK_GLYPHS=1` for every glyph and position) writes a
 machine's report instead, for comparing two builds on any fonts.
 
@@ -67,5 +69,5 @@ machine's report instead, for comparing two builds on any fonts.
 
 On a new fontique release, extract it here, apply `SUKUMO-PATCH.patch`
 (`patch -p1 -d fontique`), and record its archive hash and files in
-`SUKUMO-PROVENANCE.json`; or drop the copy and the three `[patch]` entries
+`SUKUMO-PROVENANCE.json`; or drop the copy and the `[patch]` entries
 if upstream finds generic families lazily itself.

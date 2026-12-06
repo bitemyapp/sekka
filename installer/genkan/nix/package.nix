@@ -79,7 +79,7 @@ let
       # and the crates.io crate it patches (ui/Cargo.toml).
       (aizome + "/sukumo/Cargo.toml")
       (aizome + "/sukumo/crates")
-      (aizome + "/sukumo/vendor")
+      (aizome + "/sukumo/vendor/fontique")
     ];
   };
   ui = lib.fileset.toSource {

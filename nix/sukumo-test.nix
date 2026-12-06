@@ -14,7 +14,7 @@ let
       (root + "/Cargo.toml")
       (root + "/Cargo.lock")
       (root + "/crates")
-      (root + "/vendor")
+      (root + "/vendor/fontique")
       (root + "/fixtures")
       (root + "/scripts")
     ];

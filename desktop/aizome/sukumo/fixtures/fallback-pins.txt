@@ -1,4 +1,4 @@
-# fonts 141de4080d731189
+# fonts 2a81983e97dab16d
 Default latin: Noto Sans | Noto Sans | missing 0
 Default greek-cyrillic: Noto Sans | Noto Sans, Noto Sans | missing 0
 Default hebrew: Noto Sans | DejaVu Sans, Noto Sans, DejaVu Sans | missing 0

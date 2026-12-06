@@ -2957,13 +2957,15 @@ change in `desktop/aizome/sukumo/vendor/fontique`
 families (`sans-serif`, `monospace`, `emoji`...) and each script's fallback
 are found when text first needs them, not all as the collection opens. Each
 is a sort of every installed font, and opening them all took most of a kit
-app's start. Sukumo's, Aizome's and Genkan's window's workspaces patch it in,
-and their package sources include the directory. Uta builds the kit with
-crates.io's fontique, which gives the same faces and starts slower. The
-engine's `fallback_faces_are_pinned` test compares the face that draws
-fixture text in twelve scripts and kinds with
-`desktop/aizome/sukumo/fixtures/fallback-pins.txt`, made on the check's fonts
-with no locale set, and skips on other fonts. To compare two builds on any
+app's start. Sukumo's, Aizome's, Genkan's window's, and the performance
+harnesses' kit workspaces patch it in, and the package sources include
+`vendor/fontique`. Uta builds the kit with crates.io's fontique, which gives
+the same faces and starts slower. The engine's `fallback_faces_are_pinned`
+test compares the face that draws fixture text in thirteen scripts and kinds
+with `desktop/aizome/sukumo/fixtures/fallback-pins.txt`, made on the check's
+fonts with no locale set; it skips on other fonts, and `nix/sukumo-test.nix`
+sets `SUKUMO_REQUIRE_FALLBACK_PINS=1` so a drift fails the check instead of
+skipping. To compare two builds on any
 fonts, run it in each with `SUKUMO_FALLBACK_PINS=FILE` (and
 `SUKUMO_FALLBACK_GLYPHS=1` for every glyph's id and position) and diff the
 files.

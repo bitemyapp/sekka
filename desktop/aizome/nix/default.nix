@@ -69,7 +69,7 @@ let
       # inherit, the crates, and the crates.io crate it patches.
       ../sukumo/Cargo.toml
       ../sukumo/crates
-      ../sukumo/vendor
+      ../sukumo/vendor/fontique
       (lib.fileset.maybeMissing ../apps)
       (lib.fileset.maybeMissing ../session)
     ];
