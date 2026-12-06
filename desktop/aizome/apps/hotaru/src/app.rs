@@ -2239,10 +2239,11 @@ impl Program for Hotaru {
                         changed |= cache.selected.take().is_some();
                     }
                 }
+                let selection = (!selection.is_empty()).then_some(selection);
                 if let Some(tab) = self.panes.iter_mut().find(|t| t.id == id)
-                    && tab.selection != Some(selection)
+                    && tab.selection != selection
                 {
-                    tab.selection = Some(selection);
+                    tab.selection = selection;
                     changed = true;
                 }
                 if changed {
@@ -2856,5 +2857,66 @@ mod automatic_link_tests {
         }));
         assert!(h.program().active_pane().unwrap().font_epoch > selected_epoch);
         assert!(!h.take_damage(w).is_empty(), "clearing an active selection must repaint");
+    }
+
+    #[test]
+    fn empty_selection_click_emits_no_stale_frame_or_pre_echo_damage() {
+        let mut h = Harness::new(Hotaru::preview());
+        let w = h.window();
+        h.advance(Duration::ZERO);
+        let id = h.program().active_pane().unwrap().id;
+        let mut term = Terminal::new(GridSize::new(Cols::new(80).unwrap(), Rows::new(24).unwrap()), 16);
+        term.feed(b"\x1b[2 qprompt$ ");
+        let initial = Arc::new(term.snapshot());
+        h.send(Msg::Frame(id, initial.clone()));
+        assert!(h.settle(Duration::from_secs(5), |app| {
+            app.active_pane().unwrap().displayed_snapshot().is_some_and(|s| Arc::ptr_eq(s, &initial))
+        }));
+        h.advance(Duration::ZERO);
+        let _ = h.render(w, 1.0);
+        h.take_damage(w);
+        let epoch_before = h.program().active_pane().unwrap().font_epoch;
+
+        // A plain click-to-focus emits an empty Selection (anchor == end). It
+        // must normalize to None so neither the click nor the first keystroke
+        // afterward triggers a full-viewport pre-echo repaint.
+        let point = crate::terminal_view::CellPoint { row: 0, col: 3 };
+        h.send(Msg::Select(id, crate::terminal_view::Selection { anchor: point, end: point }));
+        assert!(h.program().active_pane().unwrap().selection.is_none());
+        let mut press = hotaru_core::input::KeyEvent::new(hotaru_core::input::Key::Character('x'));
+        press.text = "x".into();
+        let mut release = press.clone();
+        release.action = hotaru_core::input::KeyAction::Release;
+        h.send(Msg::Key(id, Arc::new(press)));
+        h.send(Msg::Key(id, Arc::new(release)));
+        h.advance(Duration::from_millis(20));
+        assert_eq!(h.program().active_pane().unwrap().font_epoch, epoch_before);
+        let damage = h.take_damage(w);
+        assert!(damage.is_empty(), "plain click + keystroke without selection must not damage the window: {damage:?}");
+
+        // Clicking with an empty selection when a real selection IS active must
+        // still clear it and repaint.
+        h.send(Msg::Select(
+            id,
+            crate::terminal_view::Selection {
+                anchor: crate::terminal_view::CellPoint { row: 0, col: 0 },
+                end: crate::terminal_view::CellPoint { row: 0, col: 4 },
+            },
+        ));
+        assert!(h.settle(Duration::from_secs(5), |app| {
+            let pane = app.active_pane().unwrap();
+            pane.rendered.as_ref().is_some_and(|f| f.epoch == pane.font_epoch && f.selection.is_some())
+        }));
+        let _ = h.render(w, 1.0);
+        h.take_damage(w);
+        let selected_epoch = h.program().active_pane().unwrap().font_epoch;
+
+        h.send(Msg::Select(id, crate::terminal_view::Selection { anchor: point, end: point }));
+        assert!(h.settle(Duration::from_secs(5), |app| {
+            let pane = app.active_pane().unwrap();
+            pane.selection.is_none() && pane.rendered.as_ref().is_some_and(|f| f.epoch == pane.font_epoch)
+        }));
+        assert!(h.program().active_pane().unwrap().font_epoch > selected_epoch);
+        assert!(!h.take_damage(w).is_empty(), "empty click clearing an active selection must repaint");
     }
 }

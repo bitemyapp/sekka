@@ -378,6 +378,7 @@ struct FramePacer {
     last_frame: Instant,
     window_frames: u8,
     window_bytes: usize,
+    pending_bytes: usize,
     coalescing: bool,
     throttled: bool,
 }
@@ -388,6 +389,7 @@ impl FramePacer {
             last_frame: now.checked_sub(FRAME).unwrap_or(now),
             window_frames: 0,
             window_bytes: 0,
+            pending_bytes: 0,
             coalescing: false,
             throttled: false,
         }
@@ -396,9 +398,10 @@ impl FramePacer {
     fn note_activity(&mut self, now: Instant, bytes: usize, more_ready: bool) {
         if now.saturating_duration_since(self.last_frame) >= FRAME && !self.throttled {
             self.window_frames = 0;
-            self.window_bytes = 0;
-            self.coalescing = false;
+            self.window_bytes = self.pending_bytes;
+            self.coalescing = self.window_bytes > INTERACTIVE_BYTES;
         }
+        self.pending_bytes = self.pending_bytes.saturating_add(bytes);
         self.window_bytes = self.window_bytes.saturating_add(bytes);
         if more_ready || self.window_bytes > INTERACTIVE_BYTES {
             self.coalescing = true;
@@ -421,16 +424,15 @@ impl FramePacer {
     }
 
     fn on_published(&mut self, now: Instant, more_ready: bool) {
+        let frame_bytes = std::mem::take(&mut self.pending_bytes);
         if now.saturating_duration_since(self.last_frame) >= FRAME {
             // Keep coalescing across consecutive paced windows during a
             // sustained stream; return to interactive bursts only after an
             // idle gap with no throttled backlog and no bulk chunk.
-            let sustained = self.throttled || more_ready || self.window_bytes > INTERACTIVE_BYTES;
+            let sustained = self.throttled || more_ready || frame_bytes > INTERACTIVE_BYTES;
             self.coalescing = sustained;
             self.window_frames = 1;
-            if sustained {
-                self.window_bytes = 0;
-            }
+            self.window_bytes = if sustained { 0 } else { frame_bytes };
         } else {
             self.window_frames = self.window_frames.saturating_add(1);
             if self.window_frames >= INTERACTIVE_FRAMES {
@@ -1180,6 +1182,70 @@ mod tests {
         queued.on_published(t0, true);
         queued.note_activity(t1, 64, false);
         assert!(!queued.should_publish(t1, false, false));
+    }
+
+    #[test]
+    fn frame_pacer_resets_window_bytes_cleanly_across_frame_boundaries() {
+        let base = Instant::now();
+
+        // Cumulative INTERACTIVE_BYTES budget within a window: 10 KiB + 6 KiB
+        // publishes immediately, and a subsequent +1 B write crosses 16 KiB and
+        // coalesces.
+        let mut pacer = FramePacer::new(base);
+        let t0 = base + Duration::from_millis(50);
+        pacer.note_activity(t0, 10 * 1024, false);
+        assert!(pacer.should_publish(t0, false, false));
+        pacer.on_published(t0, false);
+
+        let t1 = t0 + Duration::from_millis(1);
+        pacer.note_activity(t1, 6 * 1024, false);
+        assert!(pacer.should_publish(t1, false, false));
+        pacer.on_published(t1, false);
+
+        let t2 = t1 + Duration::from_millis(1);
+        pacer.note_activity(t2, 1, false);
+        assert!(!pacer.should_publish(t2, false, false));
+
+        // When frame_pending holds a 6 KiB write past FRAME (so the worker
+        // wakes with fed == 0 and skips note_activity), publishing must drop
+        // the prior window's 10 KiB and retain only the 6 KiB from this frame.
+        let mut delayed = FramePacer::new(base);
+        delayed.note_activity(t0, 10 * 1024, false);
+        assert!(delayed.should_publish(t0, false, false));
+        delayed.on_published(t0, false);
+
+        delayed.note_activity(t0 + Duration::from_millis(2), 6 * 1024, false);
+        let t_release = t0 + FRAME + Duration::from_millis(4);
+        assert!(delayed.should_publish(t_release, false, false));
+        delayed.on_published(t_release, false);
+
+        let t_next = t_release + Duration::from_micros(200);
+        delayed.note_activity(t_next, 24, false);
+        assert!(delayed.should_publish(t_next, false, false));
+        delayed.on_published(t_next, false);
+
+        // Exceeding 16 KiB with the new window's carried 6 KiB still coalesces.
+        let t_over = t_next + Duration::from_micros(200);
+        delayed.note_activity(t_over, 11 * 1024, false);
+        assert!(!delayed.should_publish(t_over, false, false));
+
+        // When note_activity/should_publish happen just before FRAME and
+        // on_published crosses >= FRAME after snapshotting, prior-window bytes
+        // must not leak into the new window either.
+        let mut straddle = FramePacer::new(base);
+        straddle.note_activity(t0, 10 * 1024, false);
+        assert!(straddle.should_publish(t0, false, false));
+        straddle.on_published(t0, false);
+
+        let t_before = t0 + FRAME - Duration::from_micros(100);
+        let t_after = t0 + FRAME + Duration::from_micros(100);
+        straddle.note_activity(t_before, 6 * 1024, false);
+        assert!(straddle.should_publish(t_before, false, false));
+        straddle.on_published(t_after, false);
+
+        let t_follow = t_after + Duration::from_micros(200);
+        straddle.note_activity(t_follow, 24, false);
+        assert!(straddle.should_publish(t_follow, false, false));
     }
 
     #[test]
