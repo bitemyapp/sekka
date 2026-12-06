@@ -2780,6 +2780,14 @@ mod automatic_link_tests {
         }));
         assert!(!h.program().valid_link_activation(id, &replacement));
     }
+}
+
+#[cfg(test)]
+mod input_damage_tests {
+    use super::*;
+    use aizome_kit::testing::Harness;
+    use hotaru_core::{Cols, Rows};
+    use std::time::Duration;
 
     #[test]
     fn key_and_input_without_selection_emit_no_stale_frame_or_full_damage() {
