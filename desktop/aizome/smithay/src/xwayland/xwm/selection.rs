@@ -34,7 +34,12 @@ pub const INCR_CHUNK_SIZE: usize = 64 * 1024;
 
 /// Pending incoming selection requests older than this are pruned so a hung
 /// X11 selection owner cannot leak `OwnedX11Window` + `OwnedFd` indefinitely.
-pub const PENDING_TRANSFER_TIMEOUT: Duration = Duration::from_secs(30);
+pub const PENDING_TRANSFER_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Active incoming or outgoing transfers with no read/write/INCR progress for
+/// this long are aborted so a stalled X11 or Wayland peer cannot hang a paste
+/// indefinitely.
+pub const TRANSFER_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Typestate machines for X11 selection ownership, `SelectionNotify` decoding,
 /// and outgoing/incoming INCR transfers.
@@ -493,6 +498,10 @@ pub struct XWmSelection {
     pub window: OwnedX11Window,
     pub owner_state: SelectionOwner,
     pub mime_types: Vec<String>,
+    /// Maps each advertised Wayland MIME type back to the exact X11 target atom
+    /// the current X11 selection owner offered (e.g. literal `text/plain` vs
+    /// `TEXT`, or `text/plain;charset=utf-8` vs `UTF8_STRING`).
+    pub offered_atoms: HashMap<String, Atom>,
 
     pub pending_transfers: Arc<Mutex<HashMap<X11Window, PendingTransfer>>>,
     pub incoming: HashMap<X11Window, IncomingTransfer>,
@@ -506,6 +515,7 @@ pub struct IncomingTransfer {
     pub incr: bool,
     pub source_data: VecDeque<u8>,
     pub incr_done: bool,
+    pub last_activity: Instant,
 }
 
 impl fmt::Debug for IncomingTransfer {
@@ -522,6 +532,7 @@ impl fmt::Debug for IncomingTransfer {
 
 impl IncomingTransfer {
     pub fn read_selection_prop(&mut self, reply: GetPropertyReply) {
+        self.last_activity = Instant::now();
         self.source_data.extend(&reply.value);
     }
 
@@ -533,6 +544,9 @@ impl IncomingTransfer {
         let (head, _) = self.source_data.as_slices();
         match rustix::io::write(fd, head) {
             Ok(len) => {
+                if len > 0 {
+                    self.last_activity = Instant::now();
+                }
                 self.source_data.drain(..len);
                 Ok(self.source_data.is_empty())
             }
@@ -567,6 +581,7 @@ pub struct OutgoingTransfer {
     pub source_data: VecDeque<u8>,
     pub request: SelectionRequestEvent,
     pub property: Atom,
+    pub last_activity: Instant,
 }
 
 impl fmt::Debug for OutgoingTransfer {
@@ -592,6 +607,7 @@ impl OutgoingTransfer {
             source_data: VecDeque::new(),
             request,
             property,
+            last_activity: Instant::now(),
         }
     }
 
@@ -767,6 +783,7 @@ impl XWmSelection {
             window: OwnedX11Window::new(window, conn),
             owner_state: SelectionOwner::None,
             mime_types: Vec::new(),
+            offered_atoms: HashMap::new(),
             pending_transfers: Arc::new(Mutex::new(HashMap::new())),
             incoming: HashMap::new(),
             outgoing: HashMap::new(),
@@ -785,6 +802,116 @@ impl XWmSelection {
         let now = Instant::now();
         let mut pending = self.pending_transfers.lock().unwrap();
         pending.retain(|_, p| now.saturating_duration_since(p.created_at) < PENDING_TRANSFER_TIMEOUT);
+    }
+
+    /// Abort all pending and in-flight incoming transfers (e.g. when the X11
+    /// selection owner dies or changes mid-INCR), closing their Wayland fds so
+    /// readers unblock with EOF immediately.
+    pub fn abort_incoming<D>(&mut self, loop_handle: &LoopHandle<'_, D>) {
+        for (_, transfer) in self.incoming.drain() {
+            transfer.destroy(loop_handle);
+        }
+        self.pending_transfers.lock().unwrap().clear();
+    }
+
+    /// Abort any pending, incoming, or outgoing transfer that has made no
+    /// progress for `timeout`. Returns the earliest remaining deadline, if any.
+    pub fn prune_stalled_transfers<D>(
+        &mut self,
+        loop_handle: &LoopHandle<'_, D>,
+        now: Instant,
+        timeout: Duration,
+    ) -> Option<Instant> {
+        let mut next_deadline: Option<Instant> = None;
+        let mut record_deadline = |at: Instant| {
+            let deadline = at + timeout;
+            next_deadline = Some(match next_deadline {
+                Some(prev) => prev.min(deadline),
+                None => deadline,
+            });
+        };
+
+        {
+            let mut pending = self.pending_transfers.lock().unwrap();
+            pending.retain(|win, p| {
+                if now.saturating_duration_since(p.created_at) >= PENDING_TRANSFER_TIMEOUT {
+                    debug!(requestor = win, "Aborting timed-out pending X11 selection transfer");
+                    false
+                } else {
+                    record_deadline(p.created_at);
+                    true
+                }
+            });
+        }
+
+        let expired_in: Vec<X11Window> = self
+            .incoming
+            .iter()
+            .filter_map(|(&win, t)| {
+                if now.saturating_duration_since(t.last_activity) >= timeout {
+                    Some(win)
+                } else {
+                    record_deadline(t.last_activity);
+                    None
+                }
+            })
+            .collect();
+        for win in expired_in {
+            if let Some(transfer) = self.incoming.remove(&win) {
+                debug!(requestor = win, "Aborting stalled incoming X11 selection transfer");
+                transfer.destroy(loop_handle);
+            }
+        }
+
+        let expired_out: Vec<X11Window> = self
+            .outgoing
+            .iter()
+            .filter_map(|(&win, t)| {
+                if now.saturating_duration_since(t.last_activity) >= timeout {
+                    Some(win)
+                } else {
+                    record_deadline(t.last_activity);
+                    None
+                }
+            })
+            .collect();
+        for win in expired_out {
+            if let Some(mut transfer) = self.outgoing.remove(&win) {
+                debug!(
+                    requestor = transfer.request.requestor,
+                    incr = transfer.is_incr(),
+                    "Aborting stalled outgoing Wayland->X11 selection transfer"
+                );
+                if transfer.is_incr() {
+                    let _ = transfer.flush_zero_terminator();
+                } else {
+                    let _ = send_selection_notify_resp(&transfer.conn, &transfer.request, false);
+                }
+                transfer.destroy(loop_handle);
+            }
+        }
+
+        next_deadline
+    }
+
+    pub fn next_transfer_deadline(&self, timeout: Duration) -> Option<Instant> {
+        let mut next: Option<Instant> = None;
+        let mut bump = |d: Instant| {
+            next = Some(match next {
+                Some(prev) => prev.min(d),
+                None => d,
+            });
+        };
+        for p in self.pending_transfers.lock().unwrap().values() {
+            bump(p.created_at + PENDING_TRANSFER_TIMEOUT);
+        }
+        for t in self.incoming.values() {
+            bump(t.last_activity + timeout);
+        }
+        for t in self.outgoing.values() {
+            bump(t.last_activity + timeout);
+        }
+        next
     }
 
     pub fn destroy_all<D>(&mut self, loop_handle: &LoopHandle<'_, D>) {
@@ -862,6 +989,7 @@ pub fn read_selection_callback(
         requestor = transfer.request.requestor,
         "Transfer became readable, read {} bytes", len
     );
+    transfer.last_activity = Instant::now();
 
     if len > 0 {
         transfer.source_data.extend(&buf[..len]);

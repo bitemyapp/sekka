@@ -83,6 +83,10 @@ pub trait XWaylandKeyboardGrabHandler: SeatHandler {
     ///
     /// If this returns `None`, no grab is created.
     fn keyboard_focus_for_xsurface(&self, surface: &wl_surface::WlSurface) -> Option<Self::KeyboardFocus>;
+
+    /// XWayland client has destroyed its `zwp_xwayland_keyboard_grab_v1`
+    /// resource (e.g. after `XUngrabKeyboard` or client disconnect).
+    fn grab_destroyed(&mut self, _grab: &ZwpXwaylandKeyboardGrabV1) {}
 }
 
 /// A grab created by xwayland keyboard grab protocol.
@@ -122,11 +126,12 @@ impl<D: XWaylandKeyboardGrabHandler + 'static> KeyboardGrab<D> for XWaylandKeybo
         serial: Serial,
         time: InputTime,
     ) {
-        handle.set_focus(data, self.start_data.focus.clone(), serial);
-
         if !self.grab.is_alive() {
             handle.unset_grab(self, data, serial, false);
+            return handle.input(data, keycode, state, modifiers, serial, time);
         }
+
+        handle.set_focus(data, self.start_data.focus.clone(), serial);
 
         handle.input(data, keycode, state, modifiers, serial, time)
     }
@@ -230,19 +235,33 @@ where
     }
 }
 
-impl<D> Dispatch2<ZwpXwaylandKeyboardGrabV1, D> for GlobalData {
+impl<D> Dispatch2<ZwpXwaylandKeyboardGrabV1, D> for GlobalData
+where
+    D: XWaylandKeyboardGrabHandler + 'static,
+{
     fn request(
         &self,
-        _state: &mut D,
+        state: &mut D,
         _client: &wayland_server::Client,
-        _grab: &ZwpXwaylandKeyboardGrabV1,
+        grab: &ZwpXwaylandKeyboardGrabV1,
         request: zwp_xwayland_keyboard_grab_v1::Request,
         _dh: &DisplayHandle,
         _data_init: &mut wayland_server::DataInit<'_, D>,
     ) {
         match request {
-            zwp_xwayland_keyboard_grab_v1::Request::Destroy => {}
+            zwp_xwayland_keyboard_grab_v1::Request::Destroy => {
+                state.grab_destroyed(grab);
+            }
             _ => unreachable!(),
         }
+    }
+
+    fn destroyed(
+        &self,
+        state: &mut D,
+        _client: wayland_server::backend::ClientId,
+        grab: &ZwpXwaylandKeyboardGrabV1,
+    ) {
+        state.grab_destroyed(grab);
     }
 }

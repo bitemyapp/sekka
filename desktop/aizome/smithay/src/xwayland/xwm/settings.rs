@@ -288,36 +288,54 @@ impl Value {
     }
 }
 
-/// Merge or replace `Xft.dpi` inside an X11 `RESOURCE_MANAGER` string without
-/// clobbering any other user X resources.
-pub fn merge_xft_dpi(existing: &str, dpi: u32) -> String {
-    let mut out = String::with_capacity(existing.len() + 24);
-    let mut replaced = false;
+/// Merge or replace key-value pairs inside an X11 `RESOURCE_MANAGER` string
+/// without clobbering any other user X resources.
+pub fn merge_xresources(existing: &str, updates: &[(&str, &str)]) -> String {
+    let mut out = String::with_capacity(existing.len() + updates.len() * 32);
+    let mut replaced = vec![false; updates.len()];
     for line in existing.lines() {
         let trimmed = line.trim_start();
-        if let Some(rest) = trimmed.strip_prefix("Xft.dpi") {
-            if rest.trim_start().starts_with(':') {
-                if !replaced {
-                    out.push_str(&format!("Xft.dpi:\t{dpi}\n"));
-                    replaced = true;
+        let mut matched = None;
+        for (idx, (key, _)) in updates.iter().enumerate() {
+            if let Some(rest) = trimmed.strip_prefix(key) {
+                if rest.trim_start().starts_with(':') {
+                    matched = Some(idx);
+                    break;
                 }
-                continue;
             }
+        }
+        if let Some(idx) = matched {
+            if !replaced[idx] {
+                let (key, val) = updates[idx];
+                out.push_str(&format!("{key}:\t{val}\n"));
+                replaced[idx] = true;
+            }
+            continue;
         }
         out.push_str(line);
         out.push('\n');
     }
-    if !replaced {
-        out.push_str(&format!("Xft.dpi:\t{dpi}\n"));
+    for (idx, (key, val)) in updates.iter().enumerate() {
+        if !replaced[idx] {
+            out.push_str(&format!("{key}:\t{val}\n"));
+        }
     }
     out
 }
 
-/// Update `Xft.dpi` on the X11 root window's `RESOURCE_MANAGER` property.
-pub(super) fn set_root_xft_dpi(
+/// Merge or replace `Xft.dpi` inside an X11 `RESOURCE_MANAGER` string without
+/// clobbering any other user X resources.
+pub fn merge_xft_dpi(existing: &str, dpi: u32) -> String {
+    let dpi_str = dpi.to_string();
+    merge_xresources(existing, &[("Xft.dpi", &dpi_str)])
+}
+
+/// Update one or more resources on the X11 root window's `RESOURCE_MANAGER`
+/// property without clobbering any other user X resources.
+pub(super) fn set_root_xresources(
     conn: &RustConnection,
     root: Window,
-    dpi: u32,
+    updates: &[(&str, &str)],
 ) -> Result<(), ReplyOrIdError> {
     let existing = conn
         .get_property(
@@ -331,7 +349,7 @@ pub(super) fn set_root_xft_dpi(
         .reply_unchecked()?
         .map(|reply| String::from_utf8_lossy(&reply.value).into_owned())
         .unwrap_or_default();
-    let updated = merge_xft_dpi(&existing, dpi);
+    let updated = merge_xresources(&existing, updates);
     conn.change_property8(
         PropMode::REPLACE,
         root,
@@ -341,6 +359,16 @@ pub(super) fn set_root_xft_dpi(
     )?;
     conn.flush()?;
     Ok(())
+}
+
+/// Update `Xft.dpi` on the X11 root window's `RESOURCE_MANAGER` property.
+pub(super) fn set_root_xft_dpi(
+    conn: &RustConnection,
+    root: Window,
+    dpi: u32,
+) -> Result<(), ReplyOrIdError> {
+    let dpi_str = dpi.to_string();
+    set_root_xresources(conn, root, &[("Xft.dpi", &dpi_str)])
 }
 
 #[cfg(test)]
@@ -357,5 +385,17 @@ mod tests {
     fn merge_xft_dpi_appends_when_missing() {
         let merged = merge_xft_dpi("Xcursor.theme:\tAdwaita\n", 144);
         assert_eq!(merged, "Xcursor.theme:\tAdwaita\nXft.dpi:\t144\n");
+    }
+
+    #[test]
+    fn merge_xresources_updates_multiple_keys_without_clobbering() {
+        let merged = merge_xresources(
+            "*background:\t#111\nXft.dpi:\t96\nXcursor.size:\t24\n",
+            &[("Xft.dpi", "144"), ("Xcursor.theme", "Adwaita"), ("Xcursor.size", "36")],
+        );
+        assert_eq!(
+            merged,
+            "*background:\t#111\nXft.dpi:\t144\nXcursor.size:\t36\nXcursor.theme:\tAdwaita\n"
+        );
     }
 }
