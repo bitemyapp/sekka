@@ -34,7 +34,7 @@
   # directly on official signalapp/libsignal and libsqlcipher (zero Node.js).
   # Pinned by revision so the nightly's input update doesn't move it independently.
   inputs.aizu = {
-    url = "github:bitemyapp/Signal-Desktop/d9c15e4fd2356afe384b16c67a9fd1515bc9f408";
+    url = "github:bitemyapp/Signal-Desktop/c97d5a36483ae3d97a9aec17d268db42b5ee5b18";
     flake = false;
   };
 
@@ -568,6 +568,51 @@
             test -s ${uta.source}/sekka/nix/patches/uta-mpris-readiness.patch
             echo "$version" > $out
           '';
+        aizu-package =
+          let
+            inherit (self.packages.${system}) aizu;
+          in
+          pkgs.runCommand "aizu-package-check"
+            {
+              nativeBuildInputs = [ pkgs.binutils ];
+              exportReferencesGraph = [
+                "aizu-closure"
+                aizu
+              ];
+            }
+            ''
+              doc=${aizu}/share/doc/aizome-aizu
+              for notice in LICENSE SOURCE; do
+                if [[ ! -s $doc/$notice ]]; then
+                  echo "$doc/$notice is missing or empty" >&2
+                  exit 1
+                fi
+              done
+              grep -qF "github:bitemyapp/Signal-Desktop/${inputs.aizu.rev or "(not a Git revision)"}" "$doc/SOURCE"
+              test -f ${aizu.source}/Signal-Desktop/aizome/Cargo.toml
+              test -f ${aizu.source}/aizome/crates/aizome-kit/Cargo.toml
+              test -f ${aizu.source}/sekka/nix/aizu.nix
+              test -s ${aizu.source}/sekka/desktop/aizome/nix/cargo-output-hashes.nix
+
+              # Verify ELF RUNPATH retains all dlopen'd & linked runtime libraries after fixupPhase.
+              bin=${aizu}/bin/.aizome-aizu-wrapped
+              test -x "$bin"
+              rpath=$(readelf -d "$bin" | grep -E 'RUNPATH|RPATH' || true)
+              for lib in sqlcipher pipewire libopus libvpx fontconfig wayland libxkbcommon libglvnd; do
+                if ! grep -q "$lib" <<< "$rpath"; then
+                  echo "missing $lib from $bin RUNPATH: $rpath" >&2
+                  exit 1
+                fi
+              done
+
+              # Enforce zero Node.js / V8 / Electron in Aizu's runtime closure.
+              if grep -iE 'nodejs|electron' aizu-closure; then
+                echo "unexpected Node.js/Electron reference in Aizu runtime closure!" >&2
+                exit 1
+              fi
+
+              printf '%s\n' "$rpath" > $out
+            '';
         application-platforms = import ./nix/yukimi-catalog-test.nix { inherit pkgs inputs; };
         application-cache = applicationCatalog.cache;
         live-profiles =

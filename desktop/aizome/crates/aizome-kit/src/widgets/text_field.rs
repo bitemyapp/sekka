@@ -45,6 +45,9 @@ pub struct TextField<Msg> {
     on_change: Option<MsgMap<String>>,
     on_submit: Option<MsgFn>,
     on_blur: Option<MsgFn>,
+    on_up: Option<MsgFn>,
+    on_down: Option<MsgFn>,
+    on_escape: Option<MsgFn>,
     password: bool,
     search: bool,
     error: Option<Arc<str>>,
@@ -64,6 +67,9 @@ pub fn text_field<Msg>(value: &str) -> TextField<Msg> {
         on_change: None,
         on_submit: None,
         on_blur: None,
+        on_up: None,
+        on_down: None,
+        on_escape: None,
         password: false,
         search: false,
         error: None,
@@ -95,6 +101,24 @@ impl<Msg: Clone + Send + 'static> TextField<Msg> {
     /// only when done (a name), so it isn't lost by clicking elsewhere.
     pub fn on_blur(mut self, msg: Msg) -> Self {
         self.on_blur = Some(MsgFn::new(msg));
+        self
+    }
+
+    /// Sent on Arrow Up (for command palettes / quick switchers with a list below).
+    pub fn on_up(mut self, msg: Msg) -> Self {
+        self.on_up = Some(MsgFn::new(msg));
+        self
+    }
+
+    /// Sent on Arrow Down (for command palettes / quick switchers with a list below).
+    pub fn on_down(mut self, msg: Msg) -> Self {
+        self.on_down = Some(MsgFn::new(msg));
+        self
+    }
+
+    /// Sent on Escape (overrides the default search-field clear when set).
+    pub fn on_escape(mut self, msg: Msg) -> Self {
+        self.on_escape = Some(MsgFn::new(msg));
         self
     }
 }
@@ -151,6 +175,9 @@ impl<Msg> From<TextField<Msg>> for Element<Msg> {
             on_change: f.on_change,
             on_submit: f.on_submit,
             on_blur: f.on_blur,
+            on_up: f.on_up,
+            on_down: f.on_down,
+            on_escape: f.on_escape,
             password: f.password,
             search: f.search,
             error: f.error,
@@ -206,6 +233,9 @@ struct FieldWidget {
     on_change: Option<MsgMap<String>>,
     on_submit: Option<MsgFn>,
     on_blur: Option<MsgFn>,
+    on_up: Option<MsgFn>,
+    on_down: Option<MsgFn>,
+    on_escape: Option<MsgFn>,
     password: bool,
     search: bool,
     error: Option<Arc<str>>,
@@ -420,8 +450,22 @@ impl FieldWidget {
                 };
                 self.set_caret(cx, to, shift);
             }
-            Key::Named(NamedKey::Home | NamedKey::ArrowUp) => self.set_caret(cx, 0, shift),
-            Key::Named(NamedKey::End | NamedKey::ArrowDown) => self.set_caret(cx, value.len(), shift),
+            Key::Named(NamedKey::Home) => self.set_caret(cx, 0, shift),
+            Key::Named(NamedKey::End) => self.set_caret(cx, value.len(), shift),
+            Key::Named(NamedKey::ArrowUp) => {
+                if let Some(msg) = &self.on_up {
+                    cx.emit(msg);
+                } else {
+                    self.set_caret(cx, 0, shift);
+                }
+            }
+            Key::Named(NamedKey::ArrowDown) => {
+                if let Some(msg) = &self.on_down {
+                    cx.emit(msg);
+                } else {
+                    self.set_caret(cx, value.len(), shift);
+                }
+            }
             Key::Named(NamedKey::Backspace) => {
                 if sel.is_empty() {
                     let from = if m.super_key() {
@@ -446,10 +490,16 @@ impl FieldWidget {
                 Some(msg) => cx.emit(msg),
                 None => return Status::Ignored,
             },
-            Key::Named(NamedKey::Escape) if self.search && !value.is_empty() => {
-                cx.state::<FieldState>().anchor = 0;
-                cx.state::<FieldState>().caret = value.len();
-                self.replace(cx, "", EditKind::Other);
+            Key::Named(NamedKey::Escape) => {
+                if let Some(msg) = &self.on_escape {
+                    cx.emit(msg);
+                } else if self.search && !value.is_empty() {
+                    cx.state::<FieldState>().anchor = 0;
+                    cx.state::<FieldState>().caret = value.len();
+                    self.replace(cx, "", EditKind::Other);
+                } else {
+                    return Status::Ignored;
+                }
             }
             Key::Character(c) if m.super_key() && !m.control() => {
                 let done = match c.to_lowercase().as_str() {

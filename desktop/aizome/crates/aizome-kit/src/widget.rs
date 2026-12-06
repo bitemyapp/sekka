@@ -580,6 +580,12 @@ impl LayoutCx<'_, '_> {
         self.tree.ticks.push((id, after));
     }
 
+    /// Queue a program message discovered during layout (for example, when
+    /// a scroll view's overflow or edge state changes on resize/content update).
+    pub fn emit_any(&mut self, msg: AnyMsg) {
+        self.tree.emits.push(msg);
+    }
+
     pub fn is_focused(&self) -> bool {
         self.env.focus == Some(self.id())
     }

@@ -118,7 +118,7 @@ fn full_screen_controls_cover_the_picture_until_they_hide() {
     let mut h = harness();
     let w = window(&h);
     play_without_subtitles(&mut h, "chaptered.mkv");
-    h.window_state(w, WindowState { fullscreen: true, maximized: false, suspended: false });
+    h.window_state(w, WindowState { fullscreen: true, ..Default::default() });
     assert!(h.program().controls);
     assert_eq!(placed(&h).map(|p| p.1), Some(true), "the controls are over the picture");
     h.advance(Duration::from_secs(3));
@@ -130,8 +130,8 @@ fn full_screen_controls_cover_the_picture_until_they_hide() {
     assert_eq!(placed(&h).map(|p| p.1), Some(true));
 }
 
-const FULL_SCREEN: WindowState = WindowState { fullscreen: true, maximized: false, suspended: false };
-const WINDOWED: WindowState = WindowState { fullscreen: false, maximized: false, suspended: false };
+const FULL_SCREEN: WindowState = WindowState { fullscreen: true, maximized: false, activated: true, suspended: false };
+const WINDOWED: WindowState = WindowState { fullscreen: false, maximized: false, activated: true, suspended: false };
 
 /// A video playing in full screen, its controls gone after the pointer
 /// rested.
@@ -436,9 +436,9 @@ fn hidden_windows_stop_decoding_video() {
     let w = window(&h);
     h.send(Msg::Open(vec![fixture("chaptered.mkv")]));
     until(&mut h, 5.0, |a| a.status == Status::Playing);
-    h.window_state(w, WindowState { fullscreen: false, maximized: false, suspended: true });
+    h.window_state(w, WindowState { suspended: true, ..Default::default() });
     until(&mut h, 2.0, |a| a.player.as_ref().is_some_and(|p| p.stats().suspended));
-    h.window_state(w, WindowState { fullscreen: false, maximized: false, suspended: false });
+    h.window_state(w, WindowState::default());
     until(&mut h, 2.0, |a| a.player.as_ref().is_some_and(|p| !p.stats().suspended));
 }
 
