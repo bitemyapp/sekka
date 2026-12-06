@@ -409,16 +409,20 @@ impl Model {
 
     /// The window a newly opened window becomes a tab on, where new windows
     /// of the focused app join its group: the focused window, when it is
-    /// another window of the same app. A dialog stays over its parent and
-    /// a utility window by itself, and nothing opens as a tab on a utility
-    /// window.
+    /// another window of the same app. A dialog stays over its parent, a
+    /// utility or full-screen window opens by itself, and nothing opens as
+    /// a tab on a utility or full-screen window.
     pub fn tab_host(&self, new: WinId) -> Option<WinId> {
         let new = self.wins.get(&new)?;
-        if new.parent.is_some() || new.role == Role::Utility {
+        if new.parent.is_some() || new.role == Role::Utility || new.fullscreen() {
             return None;
         }
         let focused = self.wins.get(&self.focused?)?;
-        (focused.id != new.id && focused.app_id == new.app_id && focused.role != Role::Utility).then_some(focused.id)
+        (focused.id != new.id
+            && focused.app_id == new.app_id
+            && focused.role != Role::Utility
+            && !focused.fullscreen())
+            .then_some(focused.id)
     }
 
     pub fn on_current_desk(&self, id: WinId) -> bool {

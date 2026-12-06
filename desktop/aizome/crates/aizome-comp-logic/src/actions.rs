@@ -1007,14 +1007,14 @@ pub fn window_mapped(st: &mut State, id: WinId, info: &MapInfo) {
     place_new_window(st, id, info.size, info.parent);
 
     // A new window of the focused app joins its group, when asked for: an
-    // ordinary window on an ordinary one (see `Model::tab_host`).
-    if st.az.settings.windows.stack_new_windows_of_same_app
+    // ordinary, non-fullscreen window on an ordinary, non-fullscreen one
+    // (see `Model::tab_host`).
+    if info.fullscreen {
+        set_fullscreen_on(st, id, Some(true), info.fullscreen_output.clone());
+    } else if st.az.settings.windows.stack_new_windows_of_same_app
         && let Some(host) = st.lg.r().wm.tab_host(id)
     {
         st.stack(host, id);
-    }
-    if info.fullscreen {
-        set_fullscreen_on(st, id, Some(true), info.fullscreen_output.clone());
     }
     st.az.window_outputs_dirty = true;
     st.focus_window(Some(id));
