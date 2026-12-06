@@ -1087,9 +1087,11 @@ impl Core {
             platform.request_size(win, size);
             platform.invalidate_all(win);
         }
+        let emits = std::mem::take(&mut tree.emits);
         tree.snapshot_into(&mut w.snapshot);
         w.tree = tree;
         w.dirty = false;
+        self.queue.extend(emits);
     }
 
     /// Move the popovers of `win` whose anchors moved (a list scrolled, a
