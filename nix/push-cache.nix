@@ -45,11 +45,11 @@ pkgs.writeShellApplication {
     # allow only unfree packages anyone may redistribute
     # (nix/redistributable.nix): everything they need that the upstream
     # caches lack, and nothing whose licence forbids publishing it.
-    # Uta is an explicit publication root even though it is not preloaded on
-    # the ISO. Its build is GPL-3.0-only, so uta.source, the exact sources it
-    # was built from (nix/uta.nix), goes beside it. Keep a failed build from
-    # being hidden by process substitution.
-    packages=(genkan tatami displays wallpapers yukimi kakehashi uta uta.source aquamarine hyprland cargo-geiger tools installed-systems)
+    # Uta (GPL-3.0-only) and Aizu (AGPL-3.0-only) are explicit publication roots
+    # even though neither is preloaded on the ISO, so their exact corresponding
+    # source bundles (uta.source, aizu.source) go beside their binaries. Keep a
+    # failed build from being hidden by process substitution.
+    packages=(genkan tatami displays wallpapers yukimi kakehashi uta uta.source aizu aizu.source aquamarine hyprland cargo-geiger tools installed-systems)
     if [[ -n ''${SEKKA_CI_ROOTS:-} ]]; then
       build_outputs=$(python3 ${../scripts/ci-retain.py} main packages build --no-update-lock-file --print-out-paths "''${packages[@]/#/$flake#}")
     else
