@@ -371,8 +371,11 @@ fn follow_items(
                     })
                     .await;
                     let Some(msg) = next else { return };
+                    if drain_stop.stopped() {
+                        return;
+                    }
                     let Ok(msg) = msg else { continue };
-                    if drain_stop.stopped() || messages.send(Input::Signal(msg)).is_err() {
+                    if messages.send(Input::Signal(msg)).is_err() {
                         return;
                     }
                 }

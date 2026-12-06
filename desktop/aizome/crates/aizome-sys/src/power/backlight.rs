@@ -219,15 +219,20 @@ impl Backlight {
             }
         });
         let fraction = BacklightDevice { brightness: level, ..device.clone() }.fraction();
+        let model = self.model.clone();
+        let root = self.root.clone();
         Task::spawn("backlight", &self.model.wake(), move || {
-            bus.call_with::<_, ()>(
+            if let Err(err) = bus.call_with::<_, ()>(
                 Opts::QUERY,
                 LOGIN1,
                 &session,
                 IFACE_SESSION,
                 "SetBrightness",
                 &("backlight", device.name.as_str(), level),
-            )?;
+            ) {
+                model.set_if_changed(BacklightState { devices: read(&root) });
+                return Err(err);
+            }
             Ok(fraction)
         })
     }
@@ -242,7 +247,7 @@ impl Drop for Backlight {
 /// Open every backlight's sysfs brightness attributes and read each once to
 /// arm `sysfs_notify` before the caller reads the published snapshot.
 fn open_and_arm(root: &Path) -> Vec<std::fs::File> {
-    use std::io::{Read, Seek};
+    use std::io::Read;
     let mut files: Vec<std::fs::File> = std::fs::read_dir(root)
         .into_iter()
         .flatten()
@@ -257,7 +262,6 @@ fn open_and_arm(root: &Path) -> Vec<std::fs::File> {
     let mut buf = String::new();
     for file in &mut files {
         buf.clear();
-        let _ = file.rewind();
         let _ = file.read_to_string(&mut buf);
     }
     files

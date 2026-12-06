@@ -475,6 +475,27 @@ fn backlight_steps_through_logind() {
     std::fs::remove_dir_all(&root).unwrap();
 }
 
+#[test]
+fn failed_backlight_apply_reconciles_model_from_sysfs() {
+    let bus = test_bus!();
+    let root = std::env::temp_dir().join(format!("aizome-sys-bl-fail-{}", std::process::id()));
+    let dir = root.join("intel_backlight");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("max_brightness"), "496\n").unwrap();
+    std::fs::write(dir.join("actual_brightness"), "248\n").unwrap();
+    std::fs::write(dir.join("type"), "raw\n").unwrap();
+    // No logind service on `bus`, so `SetBrightness` fails after the optimistic update.
+    let backlight = Backlight::with(
+        Some(bus.bus()),
+        root.clone(),
+        Some("/org/freedesktop/login1/session/_37".into()),
+        Wake::none(),
+    );
+    assert!(backlight.step(0.05).wait().is_err());
+    assert_eq!(backlight.snapshot().devices[0].brightness, 248);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
 /// A daemon announcing thousands of devices at once, each needing a call
 /// back to it: the follower keeps up, and the shared connection doesn't
 /// stall on full queues while it waits for replies.
