@@ -431,7 +431,8 @@ fn stalled_client_survives_queued_events() {
     // drain each with no client requests or IPC wakes. Without the compositor's
     // flush-retry timer, at most one burst can ride on recovery's 300 ms GPU
     // prewarm timer and subsequent bursts must wait on session.rs's 1 s timer,
-    // taking >1 s total; with the 16 ms retry timer all three drain in <100 ms.
+    // taking >1 s total; with the 16 ms retry timer all three drain well under
+    // 750 ms (~100-200 ms).
     const COUNT: u32 = 25_000;
     const ROUNDS: u32 = 3;
     stream.set_read_timeout(Some(Duration::from_millis(750))).unwrap();
@@ -445,7 +446,7 @@ fn stalled_client_survives_queued_events() {
         // IPC client's close) while this Wayland client is still unread, so the
         // IPC EOF itself cannot wake the compositor once reading starts.
         let _ = c.request(Request::Version);
-        std::thread::sleep(Duration::from_millis(50));
+        std::thread::sleep(Duration::from_millis(25));
 
         let read_start = Instant::now();
         stream.read_exact(&mut replies).expect("stalled client should receive all queued replies promptly without EOF");

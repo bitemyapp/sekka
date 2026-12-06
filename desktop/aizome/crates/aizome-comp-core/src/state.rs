@@ -81,7 +81,9 @@ use crate::{Rect, WinId};
 /// once a stalled client starts reading again.
 const FLUSH_RETRY_INITIAL: Duration = Duration::from_millis(16);
 /// Number of consecutive fast retries before backing off. Eight 16 ms ticks
-/// (~128 ms) are enough to drain a full 1 MiB backlog once a client catches up.
+/// (~128 ms) drain a full 1 MiB backlog promptly when a brief stall recovers
+/// within that window; longer stalls back off up to `FLUSH_RETRY_MAX` (since
+/// `Handle::flush` does not report bytes written).
 const FLUSH_RETRY_FAST_TICKS: u32 = 8;
 /// Upper bound on the retry interval so a permanently frozen client does not
 /// wake an otherwise idle compositor at 62.5 Hz.
@@ -708,10 +710,12 @@ impl State {
         self.az.flush_clients_buf = clients;
 
         if any_backed_up {
-            if newly_backed_up && self.az.flush_retry_ticks >= FLUSH_RETRY_FAST_TICKS {
-                // A fresh client backed up while the timer was backed off;
-                // re-arm at the fast interval so it drains promptly.
-                if let Some(token) = self.az.flush_retry.take() {
+            if newly_backed_up {
+                // Give a newly backed-up client a fresh fast window; only
+                // re-arm the timer if it had already backed off.
+                if self.az.flush_retry_ticks >= FLUSH_RETRY_FAST_TICKS
+                    && let Some(token) = self.az.flush_retry.take()
+                {
                     self.az.lh.remove(token);
                 }
                 self.az.flush_retry_ticks = 0;
