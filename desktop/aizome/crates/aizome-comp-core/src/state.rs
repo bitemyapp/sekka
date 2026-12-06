@@ -75,11 +75,25 @@ use crate::stats::FrameStats;
 use crate::view::{View, WinView};
 use crate::{Rect, WinId};
 
-/// Retry interval when a client's socket returns `WouldBlock` on flush.
+/// Initial retry interval when a client's socket returns `WouldBlock` on flush.
 /// `wayland-backend`'s pure-Rust server registers client sockets for reading
-/// only (never `EPOLLOUT`), so a short one-shot timer bounds how long queued
-/// events wait once a stalled client starts reading again.
-const FLUSH_RETRY: Duration = Duration::from_millis(16);
+/// only (never `EPOLLOUT`), so a short timer bounds how long queued events wait
+/// once a stalled client starts reading again.
+const FLUSH_RETRY_INITIAL: Duration = Duration::from_millis(16);
+/// Number of consecutive fast retries before backing off. Eight 16 ms ticks
+/// (~128 ms) are enough to drain a full 1 MiB backlog once a client catches up.
+const FLUSH_RETRY_FAST_TICKS: u32 = 8;
+/// Upper bound on the retry interval so a permanently frozen client does not
+/// wake an otherwise idle compositor at 62.5 Hz.
+const FLUSH_RETRY_MAX: Duration = Duration::from_secs(1);
+
+fn flush_retry_delay(ticks: u32) -> Duration {
+    if ticks < FLUSH_RETRY_FAST_TICKS {
+        return FLUSH_RETRY_INITIAL;
+    }
+    let shift = (ticks - FLUSH_RETRY_FAST_TICKS + 1).min(10);
+    FLUSH_RETRY_INITIAL.saturating_mul(1u32 << shift).min(FLUSH_RETRY_MAX)
+}
 
 /// Per-client data.
 #[derive(Default)]
@@ -90,7 +104,10 @@ pub struct ClientState {
     pub security_context: Option<SecurityContext>,
     /// The last flush hit `WouldBlock`: events remain queued in
     /// `wayland-backend`'s outgoing buffer waiting for the client to read.
-    pub backed_up: AtomicBool,
+    /// Updated on transitions by `State::flush_clients`; a single-iteration
+    /// burst that overflows 1 MiB before `flush_clients` runs will not set it,
+    /// while a client closing cleanly while still backed up will warn.
+    pub(crate) backed_up: AtomicBool,
 }
 
 impl ClientData for ClientState {
@@ -109,7 +126,9 @@ impl ClientData for ClientState {
                     e.message
                 );
             }
-            DisconnectReason::ConnectionClosed if self.backed_up.load(Ordering::Relaxed) => {
+            // Use swap(false): wayland-backend's pure-Rust server can invoke
+            // `kill` twice when overflowing on a destructor event.
+            DisconnectReason::ConnectionClosed if self.backed_up.swap(false, Ordering::Relaxed) => {
                 warn!(
                     client = ?client_id,
                     "client disconnected while outgoing Wayland buffer was backed up"
@@ -369,8 +388,13 @@ pub struct Aizome {
     /// sees must be followed by its release, whatever overlay comes up in
     /// between ([`State::forward_button`]).
     pub forwarded_buttons: HashSet<u32>,
-    /// One-shot timer armed while any Wayland client's flush hit `WouldBlock`.
+    /// Timer armed while any Wayland client's flush hit `WouldBlock`.
     flush_retry: Option<RegistrationToken>,
+    /// Consecutive `flush_retry` timer ticks while clients remained backed up.
+    flush_retry_ticks: u32,
+    /// Clients whose last flush returned `WouldBlock`, so `get_client_data` is
+    /// only queried on transitions instead of every loop iteration.
+    backed_up_clients: HashSet<ClientId>,
     /// Scratch buffer of connected client ids reused by `flush_clients`.
     flush_clients_buf: Vec<ClientId>,
 }
@@ -596,6 +620,8 @@ impl State {
             children: Default::default(),
             forwarded_buttons: HashSet::new(),
             flush_retry: None,
+            flush_retry_ticks: 0,
+            backed_up_clients: HashSet::new(),
             flush_clients_buf: Vec::new(),
         };
         State { backend, az, lg: LogicHost::default() }
@@ -634,54 +660,78 @@ impl State {
     }
 
     /// Flushes outgoing Wayland buffers per client. When any client's socket
-    /// returns `WouldBlock`, marks it as backed up and arms a short one-shot
-    /// retry timer so queued events drain promptly once the client reads again.
+    /// returns `WouldBlock`, marks it as backed up and arms a retry timer with
+    /// bounded backoff so queued events drain promptly once the client reads
+    /// again without spinning forever if a client stays paused.
     fn flush_clients(&mut self) {
         let mut backend = self.az.dh.backend_handle();
         let mut clients = std::mem::take(&mut self.az.flush_clients_buf);
         clients.clear();
         // `with_all_clients` holds the backend lock, so collect ids first.
-        backend.with_all_clients(|id| clients.push(id.clone()));
+        backend.with_all_clients(|id| clients.push(id));
 
         let mut any_backed_up = false;
-        for id in clients.drain(..) {
-            let backed_up = match backend.flush(Some(id.clone())) {
-                Ok(()) => false,
+        let mut newly_backed_up = false;
+        for id in &clients {
+            match backend.flush(Some(id.clone())) {
+                Ok(()) => {
+                    if self.az.backed_up_clients.remove(id)
+                        && let Ok(data) = backend.get_client_data(id.clone())
+                        && let Some(cs) = (*data).downcast_ref::<ClientState>()
+                    {
+                        cs.backed_up.store(false, Ordering::Relaxed);
+                    }
+                }
                 Err(e) if e.kind() == ErrorKind::WouldBlock => {
                     any_backed_up = true;
-                    true
+                    if self.az.backed_up_clients.insert(id.clone()) {
+                        newly_backed_up = true;
+                        if let Ok(data) = backend.get_client_data(id.clone())
+                            && let Some(cs) = (*data).downcast_ref::<ClientState>()
+                        {
+                            cs.backed_up.store(true, Ordering::Relaxed);
+                        }
+                    }
                 }
                 Err(e) if matches!(e.kind(), ErrorKind::BrokenPipe | ErrorKind::ConnectionReset) => {
-                    // Leave `backed_up` intact until `disconnected()` runs so a
-                    // client dropped while backed up still logs why.
-                    continue;
+                    // Leave `cs.backed_up` intact until `disconnected()` runs so
+                    // a client dropped while backed up still logs why.
                 }
                 Err(e) => {
                     warn!(client = ?id, "flushing client: {e}");
-                    continue;
                 }
-            };
-            if let Ok(data) = backend.get_client_data(id)
-                && let Some(cs) = (&*data as &dyn std::any::Any).downcast_ref::<ClientState>()
-            {
-                cs.backed_up.store(backed_up, Ordering::Relaxed);
             }
+        }
+        if !self.az.backed_up_clients.is_empty() {
+            self.az.backed_up_clients.retain(|id| clients.contains(id));
         }
         self.az.flush_clients_buf = clients;
 
         if any_backed_up {
+            if newly_backed_up && self.az.flush_retry_ticks >= FLUSH_RETRY_FAST_TICKS {
+                // A fresh client backed up while the timer was backed off;
+                // re-arm at the fast interval so it drains promptly.
+                if let Some(token) = self.az.flush_retry.take() {
+                    self.az.lh.remove(token);
+                }
+                self.az.flush_retry_ticks = 0;
+            }
             if self.az.flush_retry.is_none() {
+                self.az.flush_retry_ticks = 0;
                 self.az.flush_retry = self
                     .az
                     .lh
-                    .insert_source(Timer::from_duration(FLUSH_RETRY), |_, _, state: &mut State| {
-                        state.az.flush_retry = None;
-                        TimeoutAction::Drop
+                    .insert_source(Timer::from_duration(FLUSH_RETRY_INITIAL), |_, _, state: &mut State| {
+                        state.az.flush_retry_ticks = state.az.flush_retry_ticks.saturating_add(1);
+                        TimeoutAction::ToDuration(flush_retry_delay(state.az.flush_retry_ticks))
                     })
                     .ok();
             }
-        } else if let Some(token) = self.az.flush_retry.take() {
-            self.az.lh.remove(token);
+        } else {
+            self.az.flush_retry_ticks = 0;
+            if let Some(token) = self.az.flush_retry.take() {
+                self.az.lh.remove(token);
+            }
         }
     }
 
@@ -956,4 +1006,23 @@ pub fn to_rect(r: Rectangle<i32, Logical>) -> Rect {
 
 pub fn from_rect(r: Rect) -> Rectangle<i32, Logical> {
     Rectangle::new((r.x, r.y).into(), (r.w, r.h).into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flush_retry_backs_off_after_fast_burst() {
+        for tick in 0..FLUSH_RETRY_FAST_TICKS {
+            assert_eq!(flush_retry_delay(tick), Duration::from_millis(16));
+        }
+        assert_eq!(flush_retry_delay(FLUSH_RETRY_FAST_TICKS), Duration::from_millis(32));
+        assert_eq!(flush_retry_delay(FLUSH_RETRY_FAST_TICKS + 1), Duration::from_millis(64));
+        assert_eq!(flush_retry_delay(FLUSH_RETRY_FAST_TICKS + 2), Duration::from_millis(128));
+        assert_eq!(flush_retry_delay(FLUSH_RETRY_FAST_TICKS + 3), Duration::from_millis(256));
+        assert_eq!(flush_retry_delay(FLUSH_RETRY_FAST_TICKS + 4), Duration::from_millis(512));
+        assert_eq!(flush_retry_delay(FLUSH_RETRY_FAST_TICKS + 5), Duration::from_secs(1));
+        assert_eq!(flush_retry_delay(u32::MAX), Duration::from_secs(1));
+    }
 }

@@ -417,54 +417,59 @@ fn sync_batch(start_id: u32, count: u32) -> Vec<u8> {
 #[test]
 fn stalled_client_survives_queued_events() {
     let c = Compositor::start(Options::default());
-    // Let recovery's one-shot 300 ms GPU prewarm timer fire first so draining
-    // below cannot ride on it instead of the compositor's flush-retry timer.
-    std::thread::sleep(Duration::from_millis(350));
-
     let mut stream = UnixStream::connect(c.dir.join(&c.socket)).expect("connect to wayland socket");
     stream.set_write_timeout(Some(Duration::from_secs(10))).unwrap();
 
     // Bound the client's send buffer so write_all() cannot return until the
-    // compositor has already read almost all requests and queued >850 KB of
+    // compositor has already read almost all requests and queued >500 KB of
     // replies while this client has read nothing.
     set_client_sndbuf(&stream, 16 * 1024);
 
-    // Queue 38,000 wl_display.sync requests without reading any replies.
-    // Each sync produces wl_callback.done (12 B) + wl_display.delete_id (12 B)
-    // = 912 KB total: past 2x the default kernel socket buffer + 4 KiB default
-    // cap (forcing >=2 retries), while still within the 1 MiB per-client cap.
-    const COUNT: u32 = 38_000;
-    let req = sync_batch(2, COUNT);
-    stream.write_all(&req).expect("stalled client should not be disconnected while writing");
-    // Ensure the compositor completes a loop iteration while the client is
-    // still unread.
-    let _ = c.request(Request::Version);
-
-    // Drain all 912 KB with no client requests or IPC wakes: the compositor's
-    // flush-retry timer must flush the remaining userspace tail promptly,
-    // without waiting on the 1 s session supervision timer.
-    stream.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
-    let read_start = Instant::now();
+    // Run three back-to-back stalled bursts (each 25,000 wl_display.sync =
+    // 600 KB of replies, well past default Linux net.core.wmem_default =
+    // 212,992 B and the old 4 KiB cap, within the 1 MiB per-client cap) and
+    // drain each with no client requests or IPC wakes. Without the compositor's
+    // flush-retry timer, at most one burst can ride on recovery's 300 ms GPU
+    // prewarm timer and subsequent bursts must wait on session.rs's 1 s timer,
+    // taking >1 s total; with the 16 ms retry timer all three drain in <100 ms.
+    const COUNT: u32 = 25_000;
+    const ROUNDS: u32 = 3;
+    stream.set_read_timeout(Some(Duration::from_millis(750))).unwrap();
     let mut replies = vec![0u8; COUNT as usize * 24];
-    stream.read_exact(&mut replies).expect("stalled client should receive all queued replies promptly without EOF");
-    assert!(
-        read_start.elapsed() < Duration::from_millis(500),
-        "draining backed-up replies took {:?} (expected flush retry, not 1 s timer)",
-        read_start.elapsed()
-    );
-    let last_id = 2 + COUNT - 1;
-    let mut saw_last_done = false;
-    for chunk in replies.chunks_exact(12) {
-        let obj = u32::from_ne_bytes(chunk[0..4].try_into().unwrap());
-        let op = u32::from_ne_bytes(chunk[4..8].try_into().unwrap()) & 0xffff;
-        if obj == last_id && op == 0 {
-            saw_last_done = true;
+    let mut total_read = Duration::ZERO;
+    for round in 0..ROUNDS {
+        let start_id = 2 + round * COUNT;
+        let req = sync_batch(start_id, COUNT);
+        stream.write_all(&req).expect("stalled client should not be disconnected while writing");
+        // Ensure the compositor completes a loop iteration (and processes the
+        // IPC client's close) while this Wayland client is still unread, so the
+        // IPC EOF itself cannot wake the compositor once reading starts.
+        let _ = c.request(Request::Version);
+        std::thread::sleep(Duration::from_millis(50));
+
+        let read_start = Instant::now();
+        stream.read_exact(&mut replies).expect("stalled client should receive all queued replies promptly without EOF");
+        total_read += read_start.elapsed();
+
+        let last_id = start_id + COUNT - 1;
+        let mut saw_last_done = false;
+        for chunk in replies.chunks_exact(12) {
+            let obj = u32::from_ne_bytes(chunk[0..4].try_into().unwrap());
+            let op = u32::from_ne_bytes(chunk[4..8].try_into().unwrap()) & 0xffff;
+            if obj == last_id && op == 0 {
+                saw_last_done = true;
+            }
         }
+        assert!(saw_last_done, "missing wl_callback.done for final sync id {last_id} in round {round}");
     }
-    assert!(saw_last_done, "missing wl_callback.done for final sync id {last_id}");
+    assert!(
+        total_read < Duration::from_millis(750),
+        "draining {ROUNDS} backed-up bursts took {total_read:?} (expected flush retry, not 1 s timer)"
+    );
 
     // Once caught up, closing cleanly must not log a backed-up disconnect.
     drop(stream);
+    let _ = c.request(Request::Version);
     let _ = c.request(Request::Version);
     assert!(
         !c.log_text().contains("while outgoing Wayland buffer was backed up"),
@@ -485,8 +490,9 @@ fn backed_up_client_overflow_logs_warning() {
     stream.write_all(&sync_batch(2, FIRST)).expect("first batch should fit in 1 MiB cap");
     let _ = c.request(Request::Version);
 
-    // Second batch (720 KB more replies) overflows the 1 MiB per-client limit.
-    const SECOND: u32 = 30_000;
+    // Second batch (1.44 MB more replies -> 2.04 MB total) overflows the 1 MiB
+    // per-client cap with generous margin even on larger kernel send buffers.
+    const SECOND: u32 = 60_000;
     let err = stream.write_all(&sync_batch(2 + FIRST, SECOND)).expect_err("overflow should disconnect client");
     assert!(
         matches!(err.kind(), ErrorKind::BrokenPipe | ErrorKind::ConnectionReset),
@@ -499,6 +505,12 @@ fn backed_up_client_overflow_logs_warning() {
         let _ = c.request(Request::Version);
         std::thread::sleep(Duration::from_millis(20));
     }
+    // Overflowing on wl_callback.done (a destructor event) triggers kill() twice
+    // in wayland-backend's pure-Rust server; verify we log at most once.
+    let _ = c.request(Request::Version);
+    let log = c.log_text();
+    let count = log.matches("client disconnected while outgoing Wayland buffer was backed up").count();
+    assert_eq!(count, 1, "expected exactly one backed-up disconnect warning, got {count}:\n{log}");
 }
 
 // ---- dispatch ---------------------------------------------------------------
