@@ -45,7 +45,10 @@ case "$*" in
   '--user show --property=ConsistsOf,BoundBy --value graphical-session.target aizome-session.target')
     printf '%s\n' "${TEST_SESSION_UNITS:-}" ;;
   '--user reset-failed'*) shift 2; echo "$*" >> "$TEST_DIR/reset-failed" ;;
-  '--user import-environment '*) shift 2; echo "$*" > "$TEST_DIR/imported" ;;
+  '--user import-environment '*)
+    shift 2
+    echo "$*" > "$TEST_DIR/imported"
+    echo "$*" >> "$TEST_DIR/import-log" ;;
   '--user unset-environment '*)
     echo unset >> "$TEST_DIR/calls"
     shift 2; echo "$*" > "$TEST_DIR/unset" ;;
@@ -309,6 +312,18 @@ class Launcher(unittest.TestCase):
         process = self.start()
         self.assertEqual(process.wait(timeout=3), 1)
         self.assertEqual(self.calls(), LAUNCH + ["start"] * 4 + END)
+        # aizome.service's ExecStopPost= unsets XDG_CURRENT_DESKTOP,
+        # XDG_SESSION_DESKTOP and XDG_SESSION_TYPE when the compositor stops,
+        # so each watchdog restart must re-import the launcher's environment
+        # before starting the replacement.
+        imports = self.lines("import-log")
+        self.assertEqual(len(imports), 4)
+        for line in imports:
+            names = set(line.split())
+            self.assertTrue(
+                {"XDG_CURRENT_DESKTOP", "XDG_SESSION_DESKTOP", "XDG_SESSION_TYPE", "AIZOME_ENVIRONMENT_KEYS"} <= names,
+                names,
+            )
 
 
 if __name__ == "__main__":

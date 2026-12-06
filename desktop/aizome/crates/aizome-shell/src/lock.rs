@@ -56,8 +56,12 @@ pub struct LockState {
     pub shake: u32,
     /// When it locked, seconds since the epoch (notifications since show).
     pub since: u64,
-    /// Holding logind's sleep until locked.
+    /// Holding logind's sleep delay until the compositor and lock are ready.
     pub sleep_pending: bool,
+    /// Waiting for the session lock to confirm before releasing sleep.
+    pub sleep_lock_pending: bool,
+    /// Waiting for the compositor to extend its watchdog before releasing sleep.
+    pub sleep_compositor_pending: bool,
 }
 
 /// The field's sideways offset at a step of the shake.
@@ -358,15 +362,22 @@ impl Shell {
         }
     }
 
+    pub(crate) fn finish_sleep_prepare(&mut self) {
+        if self.lock.sleep_pending && !self.lock.sleep_lock_pending && !self.lock.sleep_compositor_pending {
+            self.lock.sleep_pending = false;
+            if let Some(l) = &self.sys.logind {
+                l.sleep_ready();
+            }
+        }
+    }
+
     pub fn lock_confirmed(&mut self, cx: &mut Cx<Msg>) {
         self.lock.phase = Phase::Locked;
         if let Some(l) = &self.sys.logind {
             let _ = l.set_locked_hint(true);
-            if self.lock.sleep_pending {
-                self.lock.sleep_pending = false;
-                l.sleep_ready();
-            }
         }
+        self.lock.sleep_lock_pending = false;
+        self.finish_sleep_prepare();
         cx.focus("lock-password");
     }
 
@@ -381,11 +392,9 @@ impl Shell {
         self.lock.error = None;
         if let Some(l) = &self.sys.logind {
             let _ = l.set_locked_hint(false);
-            if self.lock.sleep_pending {
-                self.lock.sleep_pending = false;
-                l.sleep_ready();
-            }
         }
+        self.lock.sleep_lock_pending = false;
+        self.finish_sleep_prepare();
     }
 
     pub fn unlock(&mut self, cx: &mut Cx<Msg>) {
