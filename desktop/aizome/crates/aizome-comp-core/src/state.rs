@@ -838,14 +838,21 @@ impl Aizome {
             let shown = m.view.shown;
             let rect = m.view.rect;
             let geo = m.window.geometry();
-            // The window's bounding box in global coordinates.
+            // Where the window's surface starts, and its bounding box (with
+            // popups), in global coordinates.
+            let origin = Point::from((rect.x, rect.y)) - geo.loc;
             let mut bbox = m.window.bbox_with_popups();
-            bbox.loc += Point::from((rect.x, rect.y)) - geo.loc;
+            bbox.loc += origin;
             for o in &self.outputs {
                 let og = self.output_geometry(o);
                 match bbox.intersection(og) {
                     Some(mut overlap) if shown => {
-                        overlap.loc -= bbox.loc;
+                        // From the surface's origin, as smithay's
+                        // `Window::refresh` measures it and each popup's place,
+                        // not from the box's: a menu opening left of or above
+                        // its window moves the box's origin, and would then
+                        // miss the output it is on.
+                        overlap.loc -= origin;
                         m.window.output_enter(o, overlap);
                     }
                     _ => m.window.output_leave(o),

@@ -17,11 +17,11 @@ use aizome_ipc::{Request, Response, Synthetic};
 use common::*;
 use wayland_client::globals::{GlobalList, GlobalListContents, registry_queue_init};
 use wayland_client::protocol::{
-    wl_buffer, wl_compositor, wl_data_device, wl_data_device_manager, wl_data_offer, wl_data_source, wl_pointer,
-    wl_registry, wl_seat, wl_shm, wl_shm_pool, wl_subcompositor, wl_subsurface, wl_surface,
+    wl_buffer, wl_compositor, wl_data_device, wl_data_device_manager, wl_data_offer, wl_data_source, wl_output,
+    wl_pointer, wl_registry, wl_seat, wl_shm, wl_shm_pool, wl_subcompositor, wl_subsurface, wl_surface,
 };
 use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum};
-use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
+use wayland_protocols::xdg::shell::client::{xdg_popup, xdg_positioner, xdg_surface, xdg_toplevel, xdg_wm_base};
 
 use wl_data_device_manager::DndAction;
 
@@ -45,6 +45,8 @@ struct Probe {
     send_requests: Vec<(String, OwnedFd)>,
     drop_performed: bool,
     finished: bool,
+    // Surfaces told they are on an output.
+    on_output: Vec<wl_surface::WlSurface>,
 }
 
 struct Client {
@@ -56,8 +58,9 @@ struct Client {
     compositor: wl_compositor::WlCompositor,
     shm: wl_shm::WlShm,
     seat: wl_seat::WlSeat,
+    wm: xdg_wm_base::XdgWmBase,
     surface: wl_surface::WlSurface,
-    _toplevel: (xdg_surface::XdgSurface, xdg_toplevel::XdgToplevel),
+    toplevel: (xdg_surface::XdgSurface, xdg_toplevel::XdgToplevel),
 }
 
 impl Client {
@@ -82,7 +85,7 @@ impl Client {
             assert!(Instant::now() < deadline, "no configure");
         }
         let mut client =
-            Client { conn, queue, qh, globals, state, compositor, shm, seat, surface, _toplevel: (xs, tl) };
+            Client { conn, queue, qh, globals, state, compositor, shm, seat, wm, surface, toplevel: (xs, tl) };
         let b = client.buffer(300, 200, 0x2266cc, None);
         client.surface.attach(Some(&b), 0, 0);
         client.surface.commit();
@@ -194,6 +197,33 @@ fn shm_formats_and_release(renderer_name: &str) {
         a.roundtrip();
         assert_eq!(releases.load(Ordering::SeqCst), 0, "pixman keeps the buffer until the next commit");
     }
+}
+
+/// A popup is told which output it is on once it maps, as its window is,
+/// also when it opens above and left of its window (moving the window's
+/// bounding box): xwayland-satellite places X11 menus by the popup's output.
+#[test]
+fn a_popup_hears_which_output_it_is_on() {
+    let c = Compositor::start(Options::default());
+    let mut a = Client::new(&c, "org.example.popup");
+    let _output: wl_output::WlOutput = a.globals.bind(&a.qh, 1..=4, ()).unwrap();
+    let window = a.surface.clone();
+    a.wait("the window's wl_surface.enter", |p| p.on_output.contains(&window));
+
+    let surface = a.compositor.create_surface(&a.qh, ());
+    let xs = a.wm.get_xdg_surface(&surface, &a.qh, ());
+    let positioner = a.wm.create_positioner(&a.qh, ());
+    positioner.set_size(120, 80);
+    positioner.set_anchor_rect(0, 0, 1, 1);
+    positioner.set_anchor(xdg_positioner::Anchor::TopLeft);
+    positioner.set_gravity(xdg_positioner::Gravity::TopLeft);
+    let _popup = xs.get_popup(Some(&a.toplevel.0), &positioner, &a.qh, ());
+    surface.commit();
+    a.wait("the popup's configure", |p| p.configures.contains(&xs));
+    let b = a.buffer(120, 80, 0x22aa44, None);
+    surface.attach(Some(&b), 0, 0);
+    surface.commit();
+    a.wait("the popup's wl_surface.enter", |p| p.on_output.contains(&surface));
 }
 
 #[test]
@@ -413,14 +443,31 @@ macro_rules! ignore {
 ignore!(
     wl_compositor::WlCompositor,
     wl_shm_pool::WlShmPool,
-    wl_surface::WlSurface,
+    wl_output::WlOutput,
     wl_seat::WlSeat,
     wl_subcompositor::WlSubcompositor,
     wl_subsurface::WlSubsurface,
     xdg_toplevel::XdgToplevel,
+    xdg_popup::XdgPopup,
+    xdg_positioner::XdgPositioner,
     wl_data_device_manager::WlDataDeviceManager,
     wayland_client::protocol::wl_callback::WlCallback
 );
+
+impl Dispatch<wl_surface::WlSurface, ()> for Probe {
+    fn event(
+        p: &mut Self,
+        surface: &wl_surface::WlSurface,
+        event: wl_surface::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_surface::Event::Enter { .. } = event {
+            p.on_output.push(surface.clone());
+        }
+    }
+}
 
 impl Dispatch<wl_shm::WlShm, ()> for Probe {
     fn event(p: &mut Self, _: &wl_shm::WlShm, event: wl_shm::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
@@ -561,7 +608,6 @@ impl Dispatch<wl_data_source::WlDataSource, ()> for Probe {
 
 // ---- wlr-gamma-control --------------------------------------------------------
 
-use wayland_client::protocol::wl_output;
 use wayland_protocols_wlr::gamma_control::v1::client::{zwlr_gamma_control_manager_v1, zwlr_gamma_control_v1};
 
 #[derive(Default)]

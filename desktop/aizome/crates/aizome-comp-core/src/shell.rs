@@ -148,6 +148,16 @@ impl CompositorHandler for State {
             }
             if let Ok(root) = find_popup_root_surface(&popup) {
                 self.redraw_for_surface(&root);
+                // A popup maps, resizes and moves by its own commits, which
+                // `publish_view` never sees, so without this it is never told
+                // which output it is on (wl_surface.enter). Clients pick a
+                // popup's scale from it, and xwayland-satellite 0.8.3 places
+                // X11 menus by it (`reconfigure_window` in its
+                // src/server/mod.rs; Supreeeme/xwayland-satellite#528):
+                // Steam's menus open a display away.
+                if self.az.window_for_surface(&root).is_some() {
+                    self.az.window_outputs_dirty = true;
+                }
             }
         }
 
