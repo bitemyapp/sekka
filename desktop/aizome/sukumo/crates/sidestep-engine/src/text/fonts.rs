@@ -553,24 +553,19 @@ impl Shared {
         self.fcx.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
-    pub fn family_for(&self, design: Design) -> &Arc<str> {
+    pub fn family_for(&self, fcx: &mut FontContext, design: Design) -> &Arc<str> {
         match design {
             Design::Default | Design::Rounded => self.system.get_or_init(|| {
-                let mut fcx = self.fcx.lock().unwrap_or_else(|e| e.into_inner());
                 self.system_override.clone().unwrap_or_else(|| {
                     first(&mut fcx.collection, &[GenericFamily::SystemUi, GenericFamily::SansSerif], "sans-serif")
                 })
             }),
             Design::Monospaced => self.mono.get_or_init(|| {
-                let mut fcx = self.fcx.lock().unwrap_or_else(|e| e.into_inner());
                 self.mono_override
                     .clone()
                     .unwrap_or_else(|| first(&mut fcx.collection, &[GenericFamily::Monospace], "monospace"))
             }),
-            Design::Serif => self.serif.get_or_init(|| {
-                let mut fcx = self.fcx.lock().unwrap_or_else(|e| e.into_inner());
-                first(&mut fcx.collection, &[GenericFamily::Serif], "serif")
-            }),
+            Design::Serif => self.serif.get_or_init(|| first(&mut fcx.collection, &[GenericFamily::Serif], "serif")),
         }
     }
 
@@ -773,7 +768,7 @@ const FACES: usize = 512;
 
 fn load_face(fcx: &mut FontContext, spec: &FontSpec) -> Face {
     let family = match &spec.family {
-        Family::System(design) => shared().family_for(*design).clone(),
+        Family::System(design) => shared().family_for(fcx, *design).clone(),
         Family::Named(name) => name.clone(),
         Family::Data(data) if !data.0.collected(fcx) => return file_face(&data.0, spec),
         Family::Data(data) => data.0.family.clone(),
@@ -1150,13 +1145,19 @@ pub fn install(bytes: Vec<u8>) -> Vec<Arc<str>> {
     install_blob(Blob::from(bytes))
 }
 
-/// [`install`] the font file at `path`, mapped into memory rather than
-/// read into it, as fontique maps the system's font files: its pages are
-/// the file's, shared with every program that maps it, and only those
-/// drawn from are read. The file must not be cut short or rewritten in
-/// place while the program runs, as the system's mustn't (removing or
-/// replacing it is fine). A file that can't be mapped (empty, not a
-/// regular file) is read.
+/// [`install`] the font file at `path`. When `path` is a non-empty regular
+/// file on a read-only mount (`ST_RDONLY`, such as `/nix/store` for
+/// `$AIZOME_FONT_DIR` and `$HOTARU_FONT_DIR`), it is mapped read-only so its
+/// pages are shared across processes and faulted in on demand. Files on
+/// writable mounts (such as an uninstalled dev build's working-tree fonts or
+/// temporary files), empty files, and non-regular files are read into memory
+/// instead so an in-place rewrite or truncation cannot raise `SIGBUS`.
+///
+/// **Decided on purpose (considered and dismissed):** a privileged user
+/// remounting a read-only store mount read-write and truncating a live font
+/// file in place is theoretically possible, but rare enough in practice that
+/// it does not justify giving up shared file pages or making `install_file`
+/// `unsafe`.
 pub fn install_file(path: &std::path::Path) -> std::io::Result<Vec<Arc<str>>> {
     let mut file = std::fs::File::open(path)?;
     let blob = match Mapped::of(&file) {
@@ -1182,14 +1183,25 @@ unsafe impl Send for Mapped {}
 unsafe impl Sync for Mapped {}
 
 impl Mapped {
-    /// `file` mapped, if it's a regular file with something in it and
-    /// mapping it works.
+    /// `file` mapped, if it's a non-empty regular file on a read-only mount
+    /// (`ST_RDONLY`, e.g. `/nix/store`) and mapping it works.
     fn of(file: &std::fs::File) -> Option<Mapped> {
+        use rustix::fs::{StatVfsMountFlags, fstatvfs};
         use rustix::mm::{MapFlags, ProtFlags, mmap};
         let meta = file.metadata().ok()?;
         let len = usize::try_from(meta.len()).ok().filter(|&n| n > 0 && meta.is_file())?;
-        // SAFETY: a new read-only mapping of a whole file, at an address
-        // the kernel chooses; nothing else uses those addresses.
+        // Only map files on read-only mounts so a writable file overwritten or
+        // truncated in place cannot raise SIGBUS or mutate `&[u8]` under the
+        // shaper. Decided on purpose (considered and dismissed): a privileged
+        // `mount -o remount,rw` followed by in-place truncation of a live store
+        // font is too rare in practice to drop shared mappings or mark the API
+        // `unsafe`.
+        if !fstatvfs(file).ok()?.f_flag.contains(StatVfsMountFlags::RDONLY) {
+            return None;
+        }
+        // SAFETY: a new read-only mapping of a whole regular file on a
+        // read-only mount, at an address the kernel chooses; nothing else uses
+        // those addresses.
         let at = unsafe { mmap(std::ptr::null_mut(), len, ProtFlags::READ, MapFlags::SHARED, file, 0) }.ok()?;
         Some(Mapped { at: std::ptr::NonNull::new(at.cast())?, len })
     }
@@ -1269,3 +1281,33 @@ const STOPS: [(f64, f64); 9] = [
     (0.56f32 as f64, 800.0),
     (0.62f32 as f64, 900.0),
 ];
+
+#[cfg(test)]
+mod mapped_tests {
+    use super::Mapped;
+
+    #[test]
+    fn maps_only_files_on_readonly_mounts() {
+        let writable = std::env::temp_dir().join(format!("sidestep-mapped-rw-{}", std::process::id()));
+        std::fs::write(&writable, b"not a font").unwrap();
+        let file = std::fs::File::open(&writable).unwrap();
+        assert!(Mapped::of(&file).is_none(), "writable file must be read, not mapped");
+        drop(file);
+        std::fs::remove_file(&writable).unwrap();
+
+        let ro_candidate = std::env::var_os("AIZOME_FONT_DIR")
+            .map(|d| std::path::PathBuf::from(d).join("Archivo-VF.ttf"))
+            .filter(|p| p.is_file())
+            .or_else(|| std::env::var_os("FONTCONFIG_FILE").map(std::path::PathBuf::from).filter(|p| p.is_file()));
+        if let Some(path) = ro_candidate {
+            let file = std::fs::File::open(&path).unwrap();
+            let is_ro =
+                rustix::fs::fstatvfs(&file).is_ok_and(|st| st.f_flag.contains(rustix::fs::StatVfsMountFlags::RDONLY));
+            if is_ro {
+                let mapped = Mapped::of(&file).expect("read-only mount file should map");
+                let bytes = std::fs::read(&path).unwrap();
+                assert_eq!(mapped.as_ref(), bytes.as_slice());
+            }
+        }
+    }
+}

@@ -2970,6 +2970,16 @@ fonts, run it in each with `SUKUMO_FALLBACK_PINS=FILE` (and
 `SUKUMO_FALLBACK_GLYPHS=1` for every glyph's id and position) and diff the
 files.
 
+`Font::install_file` (`sidestep-engine`'s `fonts::install_file`) maps font
+files read-only only when `fstatvfs` reports a read-only mount (`ST_RDONLY`,
+such as NixOS's `/nix/store` for `$AIZOME_FONT_DIR` and `$HOTARU_FONT_DIR`),
+so packaged apps share font pages across processes while writable working-tree
+dev fonts and temp files are read into memory and cannot raise `SIGBUS` if
+rewritten or truncated in place. **Decided on purpose (considered and
+dismissed):** a privileged `mount -o remount,rw` of a read-only store followed
+by in-place truncation of a live font file is a weird and rare enough edge case
+in practice not to forfeit shared font pages or mark `install_file` `unsafe`.
+
 Sidestep stays a separate product for objc2 programs. It is not kept in
 step with Sukumo. To bring a Sidestep change across, apply it with
 `git apply --directory=desktop/aizome/sukumo`; the crates' paths are the

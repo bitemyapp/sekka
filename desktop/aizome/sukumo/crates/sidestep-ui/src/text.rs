@@ -97,10 +97,16 @@ impl Font {
         fonts::install(bytes.into()).iter().map(|f| f.to_string()).collect()
     }
 
-    /// [`install`](Font::install) a font file. The file is mapped into
-    /// memory rather than read, as the system's font files are: it must
-    /// not be cut short or rewritten in place while the program runs
-    /// (removing or replacing it is fine).
+    /// [`install`](Font::install) a font file. Files on a read-only mount
+    /// (`ST_RDONLY`, such as NixOS's `/nix/store`) are mapped read-only so
+    /// pages are shared across processes; files on writable mounts are read
+    /// into memory instead so an in-place rewrite or truncation cannot crash
+    /// the process with `SIGBUS`.
+    ///
+    /// **Decided on purpose (considered and dismissed):** a privileged
+    /// read-write remount of a read-only store followed by in-place truncation
+    /// of a live font file is too rare in practice to warrant forfeiting shared
+    /// pages or marking `install_file` `unsafe`.
     pub fn install_file(path: impl AsRef<std::path::Path>) -> std::io::Result<Vec<String>> {
         Ok(fonts::install_file(path.as_ref())?.iter().map(|f| f.to_string()).collect())
     }
@@ -837,13 +843,18 @@ mod tests {
     #[test]
     fn font_files_install_from_their_paths() {
         let fixtures = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures");
-        // Mapped rather than read, with the family the bytes give.
-        assert_eq!(Font::install_file(format!("{fixtures}/DejaVuSans.ttf")).unwrap(), ["DejaVu Sans"]);
+        // On a writable mount, the file is read into memory rather than mapped,
+        // so truncating it in place afterward does not SIGBUS or corrupt layout.
+        let copy = std::env::temp_dir().join(format!("sidestep-font-copy-{}.ttf", std::process::id()));
+        std::fs::copy(format!("{fixtures}/DejaVuSans.ttf"), &copy).unwrap();
+        assert_eq!(Font::install_file(&copy).unwrap(), ["DejaVu Sans"]);
+        std::fs::write(&copy, b"").unwrap();
         let named = Font::named("DejaVu Sans", 20.0).expect("the installed family");
         let w = measure("W", &TextStyle::new(named, Color::BLACK)).width;
         assert!((18.0..21.0).contains(&w), "{w}");
-        // A file that isn't a font installs nothing, mapped or (empty)
-        // read; one that isn't there is an error.
+        std::fs::remove_file(&copy).unwrap();
+        // A file that isn't a font installs nothing, mapped or read; one that
+        // isn't there is an error.
         assert!(Font::install_file(format!("{fixtures}/DejaVuSans-LICENSE.txt")).unwrap().is_empty());
         let empty = std::env::temp_dir().join(format!("sidestep-empty-font-{}", std::process::id()));
         std::fs::write(&empty, b"").unwrap();
