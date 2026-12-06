@@ -141,6 +141,10 @@ pub struct MapInfo {
     /// Fullscreen state last granted before the first buffer was mapped, acked or not.
     pub fullscreen: bool,
     pub fullscreen_output: Option<Output>,
+    /// Pre-map EWMH states (X11 `_NET_WM_STATE_*`; always `false` for Wayland).
+    pub maximized: bool,
+    pub above: bool,
+    pub sticky: bool,
 }
 
 /// What a client asked of its toplevel.
@@ -156,6 +160,8 @@ pub enum ToplevelRequest {
         edges: xdg_toplevel::ResizeEdge,
     },
     Maximize(bool),
+    Float(bool),
+    Sticky(bool),
     Fullscreen {
         on: bool,
         output: Option<Output>,

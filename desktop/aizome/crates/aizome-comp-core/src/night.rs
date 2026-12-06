@@ -106,6 +106,7 @@ impl State {
                     if state.az.settings.appearance.theme == aizome_config::ThemeChoice::Auto {
                         let palette = crate::config::palette_for(&state.az.settings);
                         state.az.set_palette(palette);
+                        crate::xwayland::sync_outputs(state);
                     }
                     TimeoutAction::ToDuration(Duration::from_secs(60))
                 });

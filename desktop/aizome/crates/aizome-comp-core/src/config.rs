@@ -42,6 +42,7 @@ impl State {
                 crate::cursor::CursorTheme::load(&s.appearance.cursor_theme, s.appearance.cursor_size);
             self.az.queue_redraw_all();
         }
+        crate::xwayland::sync_outputs(self);
 
         // Keyboard: the keymap of the one typing, with its own keys.
         self.apply_keymap();

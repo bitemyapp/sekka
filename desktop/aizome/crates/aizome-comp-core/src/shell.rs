@@ -266,7 +266,20 @@ impl State {
                 s.fullscreen_output.as_ref().and_then(Output::from_resource),
             )
         });
-        let info = MapInfo { app_id, title, pid, parent, tag, ssd, size, fullscreen, fullscreen_output };
+        let info = MapInfo {
+            app_id,
+            title,
+            pid,
+            parent,
+            tag,
+            ssd,
+            size,
+            fullscreen,
+            fullscreen_output,
+            maximized: false,
+            above: false,
+            sticky: false,
+        };
         if self.lg.healthy() {
             self.lg_call((), |vt, st| (vt.window_mapped)(st, id, &info));
         } else {

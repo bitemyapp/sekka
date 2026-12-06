@@ -223,7 +223,7 @@ impl Mapped {
         if let Some(t) = self.window.toplevel() {
             t.with_committed_state(|s| s.and_then(|s| s.decoration_mode) == Some(DecorationMode::ServerSide))
         } else if let Some(x) = self.window.x11_surface() {
-            !x.is_decorated()
+            crate::xwayland::x11_is_ssd(x)
         } else {
             true
         }

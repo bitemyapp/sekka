@@ -193,6 +193,7 @@ struct WlProbe {
     dnd_offer: Option<wl_data_offer::WlDataOffer>,
     dnd_mimes: Vec<String>,
     dnd_entered: bool,
+    dnd_left: bool,
     dnd_dropped: bool,
     auto_accept_mime: Option<String>,
     auto_finish_on_drop: bool,
@@ -364,6 +365,9 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WlProbe {
                     }
                     p.dnd_offer = Some(offer);
                 }
+            }
+            wl_data_device::Event::Leave => {
+                p.dnd_left = true;
             }
             wl_data_device::Event::Drop => {
                 p.dnd_dropped = true;
@@ -2849,4 +2853,819 @@ fn bench_lazy_vs_eager_xwayland() {
         median_f64(&mut eager.active_xw_pss_mib),
         median_f64(&mut eager.active_xw_rss_mib),
     );
+}
+
+#[test]
+fn x11_incr_owner_death_unblocks_wayland_paste() {
+    // Regression test for hardware Issue #7: if an X11 clipboard owner starts an
+    // INCR transfer and dies mid-stream without sending the 0-byte terminator,
+    // the in-flight Wayland paste fd must close with EOF promptly rather than
+    // hanging forever.
+    let c = Compositor::start(xwayland_opts(&[]));
+    let display = wait_display(&c);
+
+    let mut wl = WlClient::new(&c, "org.example.incrdeath", 0x336699, (240, 180));
+    let w_wl = c.wait_window("org.example.incrdeath");
+
+    let (conn, screen_num) = connect_x11(&display);
+    let owner = create_solid_x11_window(&conn, screen_num, 220, 160, 0x996633, "incrowner\0IncrOwner", "IncrOwner");
+    let _w_x11 = c.wait_window("IncrOwner");
+
+    let clipboard = intern(&conn, "CLIPBOARD");
+    let targets = intern(&conn, "TARGETS");
+    let utf8 = intern(&conn, "UTF8_STRING");
+    let incr = intern(&conn, "INCR");
+
+    conn.set_selection_owner(owner, clipboard, x11rb::CURRENT_TIME).unwrap();
+    conn.flush().unwrap();
+
+    // Focus the Wayland client so it receives the selection offer.
+    c.ok(Request::Focus { id: w_wl.id });
+    c.settle();
+
+    // Serve TARGETS -> UTF8_STRING until the Wayland client gets the offer.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        wl.pump();
+        while let Some(ev) = conn.poll_for_event().unwrap() {
+            if let XEvent::SelectionRequest(req) = ev
+                && req.selection == clipboard
+                && req.target == targets
+            {
+                let prop = if req.property == x11rb::NONE { req.target } else { req.property };
+                conn.change_property32(PropMode::REPLACE, req.requestor, prop, AtomEnum::ATOM, &[targets, utf8])
+                    .unwrap();
+                let notify = x11rb::protocol::xproto::SelectionNotifyEvent {
+                    response_type: x11rb::protocol::xproto::SELECTION_NOTIFY_EVENT,
+                    sequence: 0,
+                    time: req.time,
+                    requestor: req.requestor,
+                    selection: req.selection,
+                    target: req.target,
+                    property: prop,
+                };
+                conn.send_event(false, req.requestor, EventMask::NO_EVENT, notify).unwrap();
+                conn.flush().unwrap();
+            }
+        }
+        if wl.state.selection_offer.is_some() && wl.state.selection_mimes.iter().any(|m| m == "text/plain;charset=utf-8")
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    let offer = wl.state.selection_offer.clone().expect("Wayland selection offer");
+
+    // Start a Wayland paste; spawn reader thread to wait for EOF.
+    let (mut reader, writer) = os_pipe_pair();
+    offer.receive("text/plain;charset=utf-8".into(), writer.as_fd());
+    drop(writer);
+    wl.pump();
+
+    let paste_done = Arc::new(Mutex::new(None::<Vec<u8>>));
+    let paste_done_bg = paste_done.clone();
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = reader.read_to_end(&mut buf);
+        *paste_done_bg.lock().unwrap() = Some(buf);
+    });
+
+    // Respond to the data SelectionRequest with INCR, then write one chunk and
+    // abruptly drop the X11 connection (simulating owner crash mid-INCR).
+    let mut incr_started = false;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline && !incr_started {
+        wl.pump();
+        while let Some(ev) = conn.poll_for_event().unwrap() {
+            if let XEvent::SelectionRequest(req) = ev
+                && req.selection == clipboard
+                && req.target == utf8
+            {
+                let prop = if req.property == x11rb::NONE { req.target } else { req.property };
+                conn.change_property32(PropMode::REPLACE, req.requestor, prop, incr, &[131072]).unwrap();
+                let notify = x11rb::protocol::xproto::SelectionNotifyEvent {
+                    response_type: x11rb::protocol::xproto::SELECTION_NOTIFY_EVENT,
+                    sequence: 0,
+                    time: req.time,
+                    requestor: req.requestor,
+                    selection: req.selection,
+                    target: req.target,
+                    property: prop,
+                };
+                conn.send_event(false, req.requestor, EventMask::NO_EVENT, notify).unwrap();
+                conn.flush().unwrap();
+                // Wait briefly for compositor to delete the INCR property, write one chunk, then crash.
+                std::thread::sleep(Duration::from_millis(80));
+                conn.change_property8(PropMode::REPLACE, req.requestor, prop, utf8, b"partial-chunk-before-crash")
+                    .unwrap();
+                conn.flush().unwrap();
+                incr_started = true;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert!(incr_started, "expected X11 owner to receive SelectionRequest and start INCR");
+
+    // Kill the X11 owner connection mid-INCR (no 0-byte terminator ever sent).
+    drop(conn);
+
+    // Wayland paste must unblock with EOF well under 3 s (not hang indefinitely).
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while paste_done.lock().unwrap().is_none() && Instant::now() < deadline {
+        wl.pump();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        paste_done.lock().unwrap().is_some(),
+        "Wayland paste fd must close with EOF promptly when X11 INCR owner dies"
+    );
+}
+
+#[test]
+fn wayland_stalled_clipboard_source_times_out_for_x11() {
+    // Regression test for hardware Issue #8: a Wayland clipboard source that
+    // accepts send() but never writes or closes the pipe must time out and yield
+    // a refusing SelectionNotify(property=NONE) to the X11 requestor.
+    let c = Compositor::start(xwayland_opts(&[]));
+    let display = wait_display(&c);
+
+    let mut wl = WlClient::new(&c, "org.example.stalledsrc", 0x558833, (220, 180));
+    let w_wl = c.wait_window("org.example.stalledsrc");
+    c.ok(Request::Focus { id: w_wl.id });
+    c.settle();
+
+    let (sx, sy) = centre(&c.window("org.example.stalledsrc").unwrap());
+    wl.state.button_serial = None;
+    synth(
+        &c,
+        vec![
+            Synthetic::PointerMotion { x: sx, y: sy },
+            Synthetic::PointerButton { button: "left".into(), pressed: true },
+            Synthetic::PointerButton { button: "left".into(), pressed: false },
+        ],
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while wl.state.button_serial.is_none() && Instant::now() < deadline {
+        wl.pump();
+    }
+    let serial = wl.state.button_serial.expect("click serial");
+    let src = wl.ddm.create_data_source(&wl.qh, ());
+    src.offer("text/plain;charset=utf-8".into());
+    wl.dd.set_selection(Some(&src), serial);
+    wl.pump();
+    c.settle();
+
+    let (conn, screen_num) = connect_x11(&display);
+    let dst = create_solid_x11_window(&conn, screen_num, 220, 160, 0x335588, "stalldst\0StallDst", "StallDst");
+    let w_dst = c.wait_window("StallDst");
+    c.ok(Request::Focus { id: w_dst.id });
+    c.settle();
+
+    let clipboard = intern(&conn, "CLIPBOARD");
+    let utf8 = intern(&conn, "UTF8_STRING");
+    let prop = intern(&conn, "AIZOME_STALL_OUT");
+    conn.convert_selection(dst, clipboard, utf8, prop, x11rb::CURRENT_TIME).unwrap();
+    conn.flush().unwrap();
+
+    // Hold onto the received send fd without ever writing or closing it.
+    let mut held_fds = Vec::new();
+    let mut got_refusal = false;
+    let deadline = Instant::now() + Duration::from_secs(14);
+    while Instant::now() < deadline && !got_refusal {
+        wl.pump();
+        held_fds.extend(wl.state.send_requests.drain(..));
+        while let Some(ev) = conn.poll_for_event().unwrap() {
+            if let XEvent::SelectionNotify(sn) = ev
+                && sn.requestor == dst
+                && sn.selection == clipboard
+                && sn.target == utf8
+            {
+                assert_eq!(sn.property, x11rb::NONE, "stalled Wayland source must time out with property=NONE");
+                got_refusal = true;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(!held_fds.is_empty(), "Wayland source must have received send() request");
+    assert!(got_refusal, "X11 requestor must receive refusing SelectionNotify after idle timeout");
+}
+
+#[test]
+fn x11_keyboard_grab_releases_immediately_on_xungrabkeyboard() {
+    // Regression test for hardware Issue #9: XUngrabKeyboard destroys
+    // zwp_xwayland_keyboard_grab_v1 and must immediately clear Aizome's
+    // keyboard grab without requiring a subsequent keystroke.
+    let c = Compositor::start(xwayland_opts(&[]));
+    let display = wait_display(&c);
+    let (conn, screen_num) = connect_x11(&display);
+    let win = create_solid_x11_window(&conn, screen_num, 260, 180, 0x6644aa, "kbgrab\0KbGrab", "KbGrab");
+    let w = c.wait_window("KbGrab");
+    c.ok(Request::Focus { id: w.id });
+    c.settle();
+
+    let input_state = |c: &Compositor| -> aizome_ipc::InputState {
+        match c.request(Request::InputState) {
+            aizome_ipc::Response::InputState { state } => state,
+            other => panic!("unexpected InputState response: {other:?}"),
+        }
+    };
+    assert!(!input_state(&c).keyboard_grab, "keyboard should not be grabbed initially");
+
+    conn.grab_keyboard(
+        false,
+        win,
+        x11rb::CURRENT_TIME,
+        x11rb::protocol::xproto::GrabMode::ASYNC,
+        x11rb::protocol::xproto::GrabMode::ASYNC,
+    )
+    .unwrap()
+    .reply()
+    .unwrap();
+    conn.flush().unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while !input_state(&c).keyboard_grab && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(input_state(&c).keyboard_grab, "XGrabKeyboard on focused X11 window must install keyboard grab");
+
+    // Ungrab while keeping the X11 window alive and focused — grab must clear immediately.
+    conn.ungrab_keyboard(x11rb::CURRENT_TIME).unwrap();
+    conn.flush().unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while input_state(&c).keyboard_grab && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(!input_state(&c).keyboard_grab, "XUngrabKeyboard must immediately release keyboard grab");
+}
+
+#[test]
+fn x11_dnd_cancel_via_xdnd_leave_does_not_drop_on_wayland() {
+    // Regression test for hardware Issue #10: when an X11 drag source cancels
+    // over a Wayland target (e.g. Escape -> XdndLeave while button still held),
+    // the Wayland target must receive leave and must NOT receive a drop on
+    // subsequent button release.
+    let c = Compositor::start(xwayland_opts(&[]));
+    let display = wait_display(&c);
+
+    let (conn, screen_num) = connect_x11(&display);
+    let src = create_solid_x11_window(&conn, screen_num, 260, 200, 0xaa4455, "dndsrc\0DndCancelSrc", "DndCancelSrc");
+    let w_src = c.wait_window("DndCancelSrc");
+    c.ok(Request::Move { id: Some(w_src.id), x: 40, y: 100 });
+
+    let mut wl = WlClient::new(&c, "org.example.dndcancel", 0x44aa55, (300, 220));
+    wl.state.auto_accept_mime = Some("text/plain".into());
+    let w_wl = c.wait_window("org.example.dndcancel");
+    c.ok(Request::Move { id: Some(w_wl.id), x: 380, y: 100 });
+    c.settle();
+
+    let w_src = c.window("DndCancelSrc").unwrap();
+    let w_wl = c.window("org.example.dndcancel").unwrap();
+    let (sx, sy) = centre(&w_src);
+    let (tx, ty) = centre(&w_wl);
+
+    let xdnd_selection = intern(&conn, "XdndSelection");
+    let xdnd_enter = intern(&conn, "XdndEnter");
+    let xdnd_position = intern(&conn, "XdndPosition");
+    let xdnd_leave = intern(&conn, "XdndLeave");
+    let xdnd_status = intern(&conn, "XdndStatus");
+    let xdnd_action_copy = intern(&conn, "XdndActionCopy");
+    let xdnd_aware = intern(&conn, "XdndAware");
+    let literal_text_plain = intern(&conn, "text/plain");
+    let root = conn.setup().roots[screen_num].root;
+
+    // Press left button on X11 source, claim XdndSelection, move onto Wayland target.
+    synth(
+        &c,
+        vec![
+            Synthetic::PointerMotion { x: sx, y: sy },
+            Synthetic::PointerButton { button: "left".into(), pressed: true },
+        ],
+    );
+    c.settle();
+    conn.set_selection_owner(src, xdnd_selection, x11rb::CURRENT_TIME).unwrap();
+    conn.flush().unwrap();
+    std::thread::sleep(Duration::from_millis(80));
+    synth(&c, vec![Synthetic::PointerMotion { x: tx, y: ty }]);
+
+    // Locate Smithay's mapped XdndAware proxy window on the root.
+    let mut proxy_win = None;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while proxy_win.is_none() && Instant::now() < deadline {
+        wl.pump();
+        let tree = conn.query_tree(root).unwrap().reply().unwrap();
+        for &child in tree.children.iter().rev() {
+            if child == src {
+                continue;
+            }
+            if let Ok(Some(prop)) = conn.get_property(false, child, xdnd_aware, AtomEnum::ATOM, 0, 1).unwrap().reply_unchecked()
+                && prop.value_len > 0
+            {
+                let attrs = conn.get_window_attributes(child).unwrap().reply().unwrap();
+                if attrs.override_redirect && attrs.map_state == x11rb::protocol::xproto::MapState::VIEWABLE {
+                    proxy_win = Some(child);
+                    break;
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let proxy = proxy_win.expect("Smithay XDND proxy window");
+
+    // Send XdndEnter (offering literal `text/plain`) + XdndPosition to enter the Wayland target.
+    let enter = ClientMessageEvent::new(32, proxy, xdnd_enter, [src, 5 << 24, literal_text_plain, 0, 0]);
+    conn.send_event(false, proxy, EventMask::NO_EVENT, enter).unwrap();
+    let packed_pos = (((tx as i32) as u32) << 16) | (((ty as i32) as u32) & 0xffff);
+    let pos = ClientMessageEvent::new(32, proxy, xdnd_position, [src, 0, packed_pos, x11rb::CURRENT_TIME, xdnd_action_copy]);
+    conn.send_event(false, proxy, EventMask::NO_EVENT, pos).unwrap();
+    conn.flush().unwrap();
+
+    let mut saw_status = false;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while (!wl.state.dnd_entered || !saw_status) && Instant::now() < deadline {
+        wl.pump();
+        while let Some(ev) = conn.poll_for_event().unwrap() {
+            if let XEvent::ClientMessage(cm) = ev && cm.type_ == xdnd_status {
+                saw_status = true;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert!(wl.state.dnd_entered, "Wayland target must enter drag before cancel");
+    assert!(!wl.state.dnd_left, "Wayland target must not have left yet");
+
+    // Cancel drag like GTK Escape: send XdndLeave while mouse button is STILL held.
+    let leave = ClientMessageEvent::new(32, proxy, xdnd_leave, [src, 0, 0, 0, 0]);
+    conn.send_event(false, proxy, EventMask::NO_EVENT, leave).unwrap();
+    conn.flush().unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while !wl.state.dnd_left && Instant::now() < deadline {
+        wl.pump();
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert!(wl.state.dnd_left, "XdndLeave cancel must send wl_data_device.leave immediately");
+
+    // Now release the mouse button — must NOT drop!
+    synth(&c, vec![Synthetic::PointerButton { button: "left".into(), pressed: false }]);
+    c.settle();
+    for _ in 0..10 {
+        wl.pump();
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert!(!wl.state.dnd_dropped, "cancelled X11->Wayland drag must NOT drop on button release");
+}
+
+#[test]
+fn x11_normal_hints_clamp_on_map_and_fixed_size_update() {
+    // Regression test for hardware Issue #11:
+    // 1) WM_NORMAL_HINTS min_size is enforced at initial map.
+    // 2) Updating WM_NORMAL_HINTS to min == max resizes a Free window (e.g. Serum 2
+    //    plugin editor resized by its internal corner) without needing a ConfigureRequest.
+    let c = Compositor::start(xwayland_opts(&[]));
+    let display = wait_display(&c);
+    let (conn, screen_num) = connect_x11(&display);
+    let screen = &conn.setup().roots[screen_num];
+
+    // Part A: create window smaller than PMinSize before mapping.
+    let win_a = conn.generate_id().unwrap();
+    conn.create_window(
+        x11rb::COPY_FROM_PARENT as u8,
+        win_a,
+        screen.root,
+        0,
+        0,
+        120,
+        90,
+        0,
+        x11rb::protocol::xproto::WindowClass::INPUT_OUTPUT,
+        screen.root_visual,
+        &x11rb::protocol::xproto::CreateWindowAux::new()
+            .background_pixel(0x336699)
+            .event_mask(EventMask::EXPOSURE | EventMask::STRUCTURE_NOTIFY),
+    )
+    .unwrap();
+    conn.change_property8(PropMode::REPLACE, win_a, AtomEnum::WM_CLASS, AtomEnum::STRING, b"hintmap\0HintMap")
+        .unwrap();
+    conn.change_property8(PropMode::REPLACE, win_a, AtomEnum::WM_NAME, AtomEnum::STRING, b"HintMap")
+        .unwrap();
+    // XSizeHints: flags = PMinSize (1 << 4), min_width = 320, min_height = 240.
+    let mut hints = [0u32; 18];
+    hints[0] = 1 << 4;
+    hints[5] = 320;
+    hints[6] = 240;
+    conn.change_property32(PropMode::REPLACE, win_a, AtomEnum::WM_NORMAL_HINTS, AtomEnum::WM_SIZE_HINTS, &hints)
+        .unwrap();
+    conn.map_window(win_a).unwrap();
+    conn.flush().unwrap();
+
+    let w_a = c.wait_window("HintMap");
+    assert!(
+        w_a.geometry.w >= 320 && w_a.geometry.h >= 240,
+        "initial map must honor WM_NORMAL_HINTS min_size (expected >= 320x240, got {:?})",
+        w_a.geometry
+    );
+
+    // Part B: map a larger Free window, then shrink via WM_NORMAL_HINTS min == max only.
+    let win_b = create_solid_x11_window(&conn, screen_num, 600, 420, 0x448866, "hintfix\0HintFix", "HintFix");
+    let _w_b = c.wait_window("HintFix");
+    c.settle();
+
+    // XSizeHints: flags = PMinSize (1 << 4) | PMaxSize (1 << 5), min = max = 420x300.
+    let mut fixed = [0u32; 18];
+    fixed[0] = (1 << 4) | (1 << 5);
+    fixed[5] = 420;
+    fixed[6] = 300;
+    fixed[7] = 420;
+    fixed[8] = 300;
+    conn.change_property32(PropMode::REPLACE, win_b, AtomEnum::WM_NORMAL_HINTS, AtomEnum::WM_SIZE_HINTS, &fixed)
+        .unwrap();
+    conn.flush().unwrap();
+
+    c.wait_windows("HintFix resized via WM_NORMAL_HINTS", |ws| {
+        ws.iter().any(|w| w.title == "HintFix" && w.geometry.w == 420 && w.geometry.h == 300)
+    });
+}
+
+#[test]
+fn x11_literal_text_plain_clipboard_and_targets_filtering() {
+    // Regression test for hardware Issue #12 + GTK3 TARGETS minor deficiency:
+    // - X11 owner offering ONLY literal `text/plain` (not `TEXT`) plus control
+    //   atoms `MULTIPLE`, `SAVE_TARGETS`, `DELETE` and duplicates must advertise
+    //   deduplicated `text/plain` without control atoms on Wayland, and Wayland
+    //   pastes must ask for literal `text/plain` (not `TEXT`) and receive the payload.
+    let c = Compositor::start(xwayland_opts(&[]));
+    let display = wait_display(&c);
+
+    let mut wl = WlClient::new(&c, "org.example.literalmime", 0x3377aa, (240, 180));
+    let w_wl = c.wait_window("org.example.literalmime");
+
+    let (conn, screen_num) = connect_x11(&display);
+    let owner = create_solid_x11_window(&conn, screen_num, 220, 160, 0xaa7733, "litown\0LitOwner", "LitOwner");
+    let _w_x11 = c.wait_window("LitOwner");
+
+    let clipboard = intern(&conn, "CLIPBOARD");
+    let targets = intern(&conn, "TARGETS");
+    let timestamp = intern(&conn, "TIMESTAMP");
+    let multiple = intern(&conn, "MULTIPLE");
+    let save_targets = intern(&conn, "SAVE_TARGETS");
+    let delete = intern(&conn, "DELETE");
+    let literal_text_plain = intern(&conn, "text/plain");
+    let text_atom = intern(&conn, "TEXT");
+
+    conn.set_selection_owner(owner, clipboard, x11rb::CURRENT_TIME).unwrap();
+    conn.flush().unwrap();
+    c.ok(Request::Focus { id: w_wl.id });
+    c.settle();
+
+    let offered_targets = [
+        targets,
+        timestamp,
+        multiple,
+        save_targets,
+        delete,
+        literal_text_plain,
+        literal_text_plain,
+    ];
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        wl.pump();
+        while let Some(ev) = conn.poll_for_event().unwrap() {
+            if let XEvent::SelectionRequest(req) = ev
+                && req.selection == clipboard
+                && req.target == targets
+            {
+                let prop = if req.property == x11rb::NONE { req.target } else { req.property };
+                conn.change_property32(PropMode::REPLACE, req.requestor, prop, AtomEnum::ATOM, &offered_targets)
+                    .unwrap();
+                let notify = x11rb::protocol::xproto::SelectionNotifyEvent {
+                    response_type: x11rb::protocol::xproto::SELECTION_NOTIFY_EVENT,
+                    sequence: 0,
+                    time: req.time,
+                    requestor: req.requestor,
+                    selection: req.selection,
+                    target: req.target,
+                    property: prop,
+                };
+                conn.send_event(false, req.requestor, EventMask::NO_EVENT, notify).unwrap();
+                conn.flush().unwrap();
+            }
+        }
+        if wl.state.selection_offer.is_some() && !wl.state.selection_mimes.is_empty() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+
+    assert_eq!(
+        wl.state.selection_mimes,
+        vec!["text/plain".to_string()],
+        "Wayland offer must filter MULTIPLE/SAVE_TARGETS/DELETE and deduplicate text/plain"
+    );
+
+    let offer = wl.state.selection_offer.clone().expect("selection offer");
+    let (mut reader, writer) = os_pipe_pair();
+    offer.receive("text/plain".into(), writer.as_fd());
+    drop(writer);
+    wl.pump();
+
+    let received = Arc::new(Mutex::new(None::<Vec<u8>>));
+    let received_bg = received.clone();
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = reader.read_to_end(&mut buf);
+        *received_bg.lock().unwrap() = Some(buf);
+    });
+
+    let mut requested_target = None;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while received.lock().unwrap().is_none() && Instant::now() < deadline {
+        wl.pump();
+        while let Some(ev) = conn.poll_for_event().unwrap() {
+            if let XEvent::SelectionRequest(req) = ev
+                && req.selection == clipboard
+                && req.target != targets
+            {
+                requested_target = Some(req.target);
+                let prop = if req.property == x11rb::NONE { req.target } else { req.property };
+                let ok = req.target == literal_text_plain;
+                if ok {
+                    conn.change_property8(
+                        PropMode::REPLACE,
+                        req.requestor,
+                        prop,
+                        literal_text_plain,
+                        b"literal-text-plain-ok",
+                    )
+                    .unwrap();
+                }
+                let notify = x11rb::protocol::xproto::SelectionNotifyEvent {
+                    response_type: x11rb::protocol::xproto::SELECTION_NOTIFY_EVENT,
+                    sequence: 0,
+                    time: req.time,
+                    requestor: req.requestor,
+                    selection: req.selection,
+                    target: req.target,
+                    property: if ok { prop } else { x11rb::NONE },
+                };
+                conn.send_event(false, req.requestor, EventMask::NO_EVENT, notify).unwrap();
+                conn.flush().unwrap();
+            }
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert_eq!(
+        requested_target,
+        Some(literal_text_plain),
+        "must request offered literal text/plain atom ({literal_text_plain}), not TEXT ({text_atom})"
+    );
+    assert_eq!(received.lock().unwrap().as_deref(), Some(b"literal-text-plain-ok".as_slice()));
+}
+
+#[test]
+fn x11_cursor_xsettings_resources_and_ewmh_states() {
+    // Regression test for cursor/XSETTINGS/RESOURCE_MANAGER publishing,
+    // pre-map MAXIMIZED, ABOVE/STICKY states (pre-map & runtime),
+    // _NET_MOVERESIZE_WINDOW, and borderless SPLASH windows.
+    let c = Compositor::start(xwayland_opts(&[]));
+    let display = wait_display(&c);
+    let (conn, screen_num) = connect_x11(&display);
+    let screen = &conn.setup().roots[screen_num];
+    let root = screen.root;
+
+    // 1) Wait for lazy X11Wm startup to publish RESOURCE_MANAGER (Xft.dpi, Xcursor.theme, Xcursor.size).
+    let mut rm = String::new();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        let rm_reply = conn
+            .get_property(false, root, AtomEnum::RESOURCE_MANAGER, AtomEnum::STRING, 0, 64 * 1024)
+            .unwrap()
+            .reply()
+            .unwrap();
+        rm = String::from_utf8_lossy(&rm_reply.value).into_owned();
+        if rm.contains("Xft.dpi:") {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(rm.contains("Xft.dpi:\t96"), "RESOURCE_MANAGER missing Xft.dpi: {rm:?}");
+    assert!(rm.contains("Xcursor.theme:\t"), "RESOURCE_MANAGER missing Xcursor.theme: {rm:?}");
+    assert!(rm.contains("Xcursor.size:\t"), "RESOURCE_MANAGER missing Xcursor.size: {rm:?}");
+
+    // 2) Check _XSETTINGS_SETTINGS carries cursor, theme, font, and Xft keys.
+    let xsettings_s0 = intern(&conn, "_XSETTINGS_S0");
+    let xsettings_prop = intern(&conn, "_XSETTINGS_SETTINGS");
+    let xsettings_win = conn.get_selection_owner(xsettings_s0).unwrap().reply().unwrap().owner;
+    assert_ne!(xsettings_win, x11rb::NONE, "_XSETTINGS_S0 owner must exist");
+    let xs_reply = conn
+        .get_property(false, xsettings_win, xsettings_prop, xsettings_prop, 0, 64 * 1024)
+        .unwrap()
+        .reply()
+        .unwrap();
+    let xs_text = String::from_utf8_lossy(&xs_reply.value);
+    for key in [
+        "Gtk/CursorThemeName",
+        "Gtk/CursorThemeSize",
+        "Net/ThemeName",
+        "Gtk/FontName",
+        "Xft/Antialias",
+    ] {
+        assert!(xs_text.contains(key), "XSETTINGS missing {key}");
+    }
+
+    let net_wm_state = intern(&conn, "_NET_WM_STATE");
+    let max_h = intern(&conn, "_NET_WM_STATE_MAXIMIZED_HORZ");
+    let max_v = intern(&conn, "_NET_WM_STATE_MAXIMIZED_VERT");
+    let above = intern(&conn, "_NET_WM_STATE_ABOVE");
+    let sticky = intern(&conn, "_NET_WM_STATE_STICKY");
+    let moveresize_window = intern(&conn, "_NET_MOVERESIZE_WINDOW");
+    let wm_window_type = intern(&conn, "_NET_WM_WINDOW_TYPE");
+    let wm_type_splash = intern(&conn, "_NET_WM_WINDOW_TYPE_SPLASH");
+
+    // 3) Pre-map MAXIMIZED_HORZ + MAXIMIZED_VERT must open maximized (Fill).
+    let win_max = conn.generate_id().unwrap();
+    conn.create_window(
+        x11rb::COPY_FROM_PARENT as u8,
+        win_max,
+        root,
+        0,
+        0,
+        300,
+        200,
+        0,
+        x11rb::protocol::xproto::WindowClass::INPUT_OUTPUT,
+        screen.root_visual,
+        &x11rb::protocol::xproto::CreateWindowAux::new().background_pixel(0x224488),
+    )
+    .unwrap();
+    conn.change_property8(PropMode::REPLACE, win_max, AtomEnum::WM_CLASS, AtomEnum::STRING, b"premax\0PreMax")
+        .unwrap();
+    conn.change_property8(PropMode::REPLACE, win_max, AtomEnum::WM_NAME, AtomEnum::STRING, b"PreMax")
+        .unwrap();
+    conn.change_property32(PropMode::REPLACE, win_max, net_wm_state, AtomEnum::ATOM, &[max_h, max_v])
+        .unwrap();
+    conn.map_window(win_max).unwrap();
+    conn.flush().unwrap();
+
+    c.wait_windows("PreMax opens maximized", |ws| {
+        ws.iter().any(|w| w.title == "PreMax" && w.fill)
+    });
+    let max_atoms: Vec<u32> = conn
+        .get_property(false, win_max, net_wm_state, AtomEnum::ATOM, 0, 64)
+        .unwrap()
+        .reply()
+        .unwrap()
+        .value32()
+        .unwrap()
+        .collect();
+    assert!(
+        max_atoms.contains(&max_h) && max_atoms.contains(&max_v),
+        "pre-map MAXIMIZED must remain set in _NET_WM_STATE: {max_atoms:?}"
+    );
+
+    // 4) Runtime _NET_WM_STATE_ABOVE & _NET_WM_STATE_STICKY + _NET_MOVERESIZE_WINDOW.
+    let win_st = create_solid_x11_window(&conn, screen_num, 300, 200, 0x884422, "ewmhst\0EwmhState", "EwmhState");
+    let w_st = c.wait_window("EwmhState");
+    assert!(!w_st.float && !w_st.sticky);
+
+    let add_above = ClientMessageEvent::new(32, win_st, net_wm_state, [1, above, sticky, 1, 0]);
+    conn.send_event(false, root, EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY, add_above)
+        .unwrap();
+    conn.flush().unwrap();
+    c.wait_windows("EwmhState float+sticky enabled", |ws| {
+        ws.iter().any(|w| w.title == "EwmhState" && w.float && w.sticky)
+    });
+
+    // Resize via _NET_MOVERESIZE_WINDOW (flags bits 10 & 11 = width & height).
+    let mrw = ClientMessageEvent::new(32, win_st, moveresize_window, [(1 << 10) | (1 << 11), 0, 0, 480, 320]);
+    conn.send_event(false, root, EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY, mrw)
+        .unwrap();
+    conn.flush().unwrap();
+    c.wait_windows("EwmhState resized via _NET_MOVERESIZE_WINDOW", |ws| {
+        ws.iter().any(|w| w.title == "EwmhState" && w.geometry.w == 480 && w.geometry.h == 320)
+    });
+
+    // 5) SPLASH window type opens borderless (client_side_decorations = true, no SSD tab).
+    let win_sp = conn.generate_id().unwrap();
+    conn.create_window(
+        x11rb::COPY_FROM_PARENT as u8,
+        win_sp,
+        root,
+        0,
+        0,
+        240,
+        140,
+        0,
+        x11rb::protocol::xproto::WindowClass::INPUT_OUTPUT,
+        screen.root_visual,
+        &x11rb::protocol::xproto::CreateWindowAux::new().background_pixel(0x445566),
+    )
+    .unwrap();
+    conn.change_property8(PropMode::REPLACE, win_sp, AtomEnum::WM_CLASS, AtomEnum::STRING, b"splash\0SplashWin")
+        .unwrap();
+    conn.change_property8(PropMode::REPLACE, win_sp, AtomEnum::WM_NAME, AtomEnum::STRING, b"SplashWin")
+        .unwrap();
+    conn.change_property32(PropMode::REPLACE, win_sp, wm_window_type, AtomEnum::ATOM, &[wm_type_splash])
+        .unwrap();
+    conn.map_window(win_sp).unwrap();
+    conn.flush().unwrap();
+
+    let w_sp = c.wait_window("SplashWin");
+    assert!(w_sp.client_side_decorations, "SPLASH window must not get server-side decorations");
+}
+
+#[test]
+fn x11_cli_can_read_wayland_clipboard_while_wayland_focused() {
+    // Regression test for xwayland-satellite parity: an unmapped X11 CLI client
+    // (xclip/xsel/tmux-yank) must be able to read the Wayland clipboard while a
+    // Wayland terminal holds keyboard focus.
+    let c = Compositor::start(xwayland_opts(&[]));
+    let display = wait_display(&c);
+
+    let mut wl = WlClient::new(&c, "org.example.wlterm", 0x336699, (260, 180));
+    let w_wl = c.wait_window("org.example.wlterm");
+    c.ok(Request::Focus { id: w_wl.id });
+    c.settle();
+
+    let (sx, sy) = centre(&c.window("org.example.wlterm").unwrap());
+    wl.state.button_serial = None;
+    synth(
+        &c,
+        vec![
+            Synthetic::PointerMotion { x: sx, y: sy },
+            Synthetic::PointerButton { button: "left".into(), pressed: true },
+            Synthetic::PointerButton { button: "left".into(), pressed: false },
+        ],
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while wl.state.button_serial.is_none() && Instant::now() < deadline {
+        wl.pump();
+    }
+    let serial = wl.state.button_serial.expect("click serial");
+    let src = wl.ddm.create_data_source(&wl.qh, ());
+    src.offer("text/plain;charset=utf-8".into());
+    wl.dd.set_selection(Some(&src), serial);
+    wl.pump();
+    c.settle();
+
+    // Connect an unmapped X11 client (like xclip -o) while the Wayland window stays focused.
+    let (conn, screen_num) = connect_x11(&display);
+    let root = conn.setup().roots[screen_num].root;
+    let req_win = conn.generate_id().unwrap();
+    conn.create_window(
+        0,
+        req_win,
+        root,
+        0,
+        0,
+        1,
+        1,
+        0,
+        x11rb::protocol::xproto::WindowClass::INPUT_ONLY,
+        x11rb::COPY_FROM_PARENT,
+        &x11rb::protocol::xproto::CreateWindowAux::new().event_mask(EventMask::PROPERTY_CHANGE),
+    )
+    .unwrap();
+    let clipboard = intern(&conn, "CLIPBOARD");
+    let utf8 = intern(&conn, "UTF8_STRING");
+    let prop = intern(&conn, "XCLIP_OUT");
+
+    // Wait for lazy X11Wm startup to claim CLIPBOARD on behalf of the Wayland selection.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while conn.get_selection_owner(clipboard).unwrap().reply().unwrap().owner == x11rb::NONE
+        && Instant::now() < deadline
+    {
+        wl.pump();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(c.window("org.example.wlterm").unwrap().focused, "Wayland window must remain focused");
+
+    conn.convert_selection(req_win, clipboard, utf8, prop, x11rb::CURRENT_TIME).unwrap();
+    conn.flush().unwrap();
+
+    let mut pasted: Option<String> = None;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while pasted.is_none() && Instant::now() < deadline {
+        wl.pump();
+        for (_mime, fd) in wl.state.send_requests.drain(..) {
+            std::thread::spawn(move || {
+                let mut f = std::fs::File::from(fd);
+                let _ = f.write_all(b"xclip-from-wayland-terminal");
+            });
+        }
+        while let Some(ev) = conn.poll_for_event().unwrap() {
+            if let XEvent::SelectionNotify(sn) = ev
+                && sn.requestor == req_win
+                && sn.selection == clipboard
+                && sn.target == utf8
+            {
+                assert_ne!(sn.property, x11rb::NONE, "X11 CLI clipboard read must not be denied while Wayland focused");
+                let reply = conn.get_property(true, req_win, prop, AtomEnum::ANY, 0, 4096).unwrap().reply().unwrap();
+                pasted = Some(String::from_utf8_lossy(&reply.value).into_owned());
+            }
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert_eq!(pasted.as_deref(), Some("xclip-from-wayland-terminal"));
 }
