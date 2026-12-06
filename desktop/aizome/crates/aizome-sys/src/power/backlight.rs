@@ -135,8 +135,11 @@ impl Backlight {
     /// Backlights under `root` (a `/sys/class/backlight`), set through the
     /// logind session at `session` (an object path; found when `None`).
     pub fn with(bus: Option<Bus>, root: PathBuf, session: Option<String>, wake: Wake) -> Backlight {
+        // Arm sysfs notifications before reading the initial snapshot so any
+        // change after arming stays pending for the watcher's first `poll`.
+        let files = open_and_arm(&root);
         let devices = read(&root);
-        let has_devices = !devices.is_empty();
+        let has_devices = !devices.is_empty() && !files.is_empty();
         let model = Arc::new(Model::new(BacklightState { devices }, wake));
         let stop = Stop::default();
         let session = Arc::new(Mutex::new(session));
@@ -146,7 +149,7 @@ impl Backlight {
             let stop = stop.clone();
             let _ = std::thread::Builder::new()
                 .name("aizome-sys backlight".into())
-                .spawn(move || watch(&root, &model, &stop));
+                .spawn(move || watch(&root, files, &model, &stop));
         }
         Backlight { bus, session, root, model, stop }
     }
@@ -236,32 +239,34 @@ impl Drop for Backlight {
     }
 }
 
-/// Re-read on each kernel notification; block until then or `stop`.
-fn watch(root: &Path, model: &Model<BacklightState>, stop: &Stop) {
+/// Open every backlight's sysfs brightness attributes and read each once to
+/// arm `sysfs_notify` before the caller reads the published snapshot.
+fn open_and_arm(root: &Path) -> Vec<std::fs::File> {
     use std::io::{Read, Seek};
+    let mut files: Vec<std::fs::File> = std::fs::read_dir(root)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .flat_map(|entry| {
+            let dir = entry.path();
+            ["actual_brightness", "brightness"]
+                .into_iter()
+                .filter_map(move |name| std::fs::File::open(dir.join(name)).ok())
+        })
+        .collect();
+    let mut buf = String::new();
+    for file in &mut files {
+        buf.clear();
+        let _ = file.rewind();
+        let _ = file.read_to_string(&mut buf);
+    }
+    files
+}
+
+/// Re-read on each kernel notification; block until then or `stop`.
+fn watch(root: &Path, mut files: Vec<std::fs::File>, model: &Model<BacklightState>, stop: &Stop) {
     let stop_fd = stop.fd();
     while !stop.stopped() {
-        let mut files: Vec<std::fs::File> = std::fs::read_dir(root)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .flat_map(|entry| {
-                let dir = entry.path();
-                ["actual_brightness", "brightness"]
-                    .into_iter()
-                    .filter_map(move |name| std::fs::File::open(dir.join(name)).ok())
-            })
-            .collect();
-        if files.is_empty() {
-            return;
-        }
-        // Reading arms sysfs's notification.
-        let mut buf = String::new();
-        for file in &mut files {
-            buf.clear();
-            let _ = file.rewind();
-            let _ = file.read_to_string(&mut buf);
-        }
         let mut fds = Vec::with_capacity(files.len() + 1);
         fds.push(libc::pollfd { fd: stop_fd.as_ref().map_or(-1, |f| f.as_raw_fd()), events: libc::POLLIN, revents: 0 });
         fds.extend(files.iter().map(|f| libc::pollfd {
@@ -281,7 +286,13 @@ fn watch(root: &Path, model: &Model<BacklightState>, stop: &Stop) {
         if fds[0].revents != 0 || stop.stopped() {
             return;
         }
+        // Re-arm sysfs notifications before reading the published snapshot so
+        // any change after arming stays pending for the next `poll`.
+        files = open_and_arm(root);
         model.set_if_changed(BacklightState { devices: read(root) });
+        if files.is_empty() {
+            return;
+        }
     }
 }
 

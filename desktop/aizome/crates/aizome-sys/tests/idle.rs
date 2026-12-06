@@ -9,7 +9,12 @@ use aizome_sys::screensaver::ScreenSaver;
 use aizome_sys::statusnotifier::StatusNotifier;
 use aizome_sys::{Takeover, Wake};
 use std::collections::HashMap;
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
+
+/// Both tests inspect process-global `/proc/self/task` for `aizome-sys *`
+/// threads, so serialize them within this test binary.
+static SERIAL: Mutex<()> = Mutex::new(());
 
 /// Read `(tid -> (comm, voluntary_ctxt_switches))` for all threads whose
 /// name starts with `prefix`.
@@ -37,6 +42,7 @@ fn matching_threads(prefix: &str) -> HashMap<u32, (String, u64)> {
 
 #[test]
 fn idle_dbus_watchers_do_not_poll_and_exit_promptly_on_drop() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let bus = test_bus!();
     let conn = bus.bus();
 
@@ -90,6 +96,7 @@ fn idle_dbus_watchers_do_not_poll_and_exit_promptly_on_drop() {
 
 #[test]
 fn backlight_and_audio_watchers_do_not_poll_when_idle_or_absent() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     // Missing backlight directory spawns no polling thread.
     let empty_root = std::env::temp_dir().join(format!("aizome-sys-no-bl-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&empty_root);
