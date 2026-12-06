@@ -34,7 +34,7 @@
   # directly on official signalapp/libsignal and libsqlcipher (zero Node.js).
   # Pinned by revision so the nightly's input update doesn't move it independently.
   inputs.aizu = {
-    url = "github:bitemyapp/Signal-Desktop/96c252045277e694cc44bb4573e654acc05373f8";
+    url = "github:bitemyapp/Signal-Desktop/df0a2c82a4bef7e5d3c986990b06fe65fd6800cc";
     flake = false;
   };
 
