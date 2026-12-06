@@ -80,6 +80,8 @@ let
 
   runtimeLibs = [
     pkgs.sqlcipher
+    pkgs.pipewire
+    pkgs.libopus
     pkgs.fontconfig
     pkgs.wayland
   ];
@@ -107,6 +109,8 @@ pkgs.rustPlatform.buildRustPackage {
 
   buildInputs = [
     pkgs.sqlcipher
+    pkgs.pipewire
+    pkgs.libopus
   ];
 
   dontUseCmakeConfigure = true;
