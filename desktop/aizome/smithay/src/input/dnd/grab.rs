@@ -380,8 +380,9 @@ where
         handle.button(data, event);
 
         if handle.current_pressed().is_empty() {
-            // the user dropped, proceed to the drop
-            self.should_drop = true;
+            // Only drop if the drag source is still alive; an already-cancelled
+            // source (e.g. X11 Escape / XdndLeave) must cancel rather than drop.
+            self.should_drop = self.data_source.alive();
             handle.unset_grab(self, data, event.serial, event.time, true);
         }
     }
@@ -482,7 +483,7 @@ where
     }
 
     fn unset(&mut self, data: &mut D) {
-        if self.should_drop {
+        if self.should_drop && self.data_source.alive() {
             self.drop(data, DndTarget::Pointer);
         } else {
             self.cancel(data);
@@ -513,8 +514,8 @@ where
             return;
         }
 
-        // the user dropped, proceed to the drop
-        self.should_drop = true;
+        // Only drop if the drag source is still alive.
+        self.should_drop = self.data_source.alive();
         handle.unset_grab(self, data);
     }
 
@@ -581,7 +582,7 @@ where
     }
 
     fn unset(&mut self, data: &mut D) {
-        if self.should_drop {
+        if self.should_drop && self.data_source.alive() {
             self.drop(data, DndTarget::Touch);
         } else {
             self.cancel(data);

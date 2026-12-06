@@ -160,6 +160,7 @@ use std::{
         Arc, Weak,
         atomic::{AtomicBool, Ordering},
     },
+    time::Instant,
 };
 use tracing::{debug, debug_span, info, trace, warn};
 use wayland_server::{DisplayHandle, Resource};
@@ -227,6 +228,7 @@ mod atoms {
             WM_CHANGE_STATE,
             _NET_WM_NAME,
             _NET_WM_MOVERESIZE,
+            _NET_MOVERESIZE_WINDOW,
             _NET_WM_PID,
             _NET_WM_WINDOW_OPACITY,
             _NET_WM_WINDOW_TYPE,
@@ -288,6 +290,8 @@ mod atoms {
             TIMESTAMP,
             INCR,
             DELETE,
+            MULTIPLE,
+            SAVE_TARGETS,
             _XSETTINGS_S0,
 
             // dnd
@@ -630,6 +634,9 @@ pub struct X11Wm {
     offer_expiry_ping: ping::Ping,
     offer_expiry_ping_token: Option<RegistrationToken>,
     offer_expiry_timer_token: Option<RegistrationToken>,
+    transfer_watchdog_ping: ping::Ping,
+    transfer_watchdog_ping_token: Option<RegistrationToken>,
+    transfer_watchdog_timer_token: Option<RegistrationToken>,
 
     span: tracing::Span,
 }
@@ -929,6 +936,7 @@ impl X11Wm {
             atoms._NET_WM_STATE_DEMANDS_ATTENTION,
             atoms._NET_ACTIVE_WINDOW,
             atoms._NET_WM_MOVERESIZE,
+            atoms._NET_MOVERESIZE_WINDOW,
             atoms._NET_CLIENT_LIST,
             atoms._NET_CLIENT_LIST_STACKING,
             atoms._NET_SHOWING_DESKTOP,
@@ -1057,6 +1065,48 @@ impl X11Wm {
             }
         })?;
 
+        let (transfer_watchdog_ping, transfer_watchdog_source) = ping::make_ping()?;
+        let watchdog_handle = handle.downgrade();
+        let transfer_watchdog_ping_token = handle.insert_source(transfer_watchdog_source, move |_, _, data| {
+            let Some(lh) = watchdog_handle.upgrade() else { return };
+            let Some(xwm) = data.try_xwm_state(id) else { return };
+            if xwm.transfer_watchdog_timer_token.is_some() {
+                return;
+            }
+            let Some(deadline) = xwm.next_transfer_deadline() else { return };
+            let wait = deadline.saturating_duration_since(Instant::now());
+            let timer = calloop::timer::Timer::from_duration(wait);
+            let timer_lh = lh.clone();
+            if let Ok(token) = lh.insert_source(timer, move |_, _, data: &mut D| {
+                let Some(xwm) = data.try_xwm_state(id) else {
+                    return calloop::timer::TimeoutAction::Drop;
+                };
+                let now = Instant::now();
+                let next = [
+                    xwm.clipboard
+                        .prune_stalled_transfers(&timer_lh, now, TRANSFER_IDLE_TIMEOUT),
+                    xwm.primary
+                        .prune_stalled_transfers(&timer_lh, now, TRANSFER_IDLE_TIMEOUT),
+                    xwm.dnd
+                        .selection
+                        .prune_stalled_transfers(&timer_lh, now, TRANSFER_IDLE_TIMEOUT),
+                ]
+                .into_iter()
+                .flatten()
+                .min();
+                if let Some(next_deadline) = next {
+                    calloop::timer::TimeoutAction::ToDuration(
+                        next_deadline.saturating_duration_since(Instant::now()),
+                    )
+                } else {
+                    xwm.transfer_watchdog_timer_token = None;
+                    calloop::timer::TimeoutAction::Drop
+                }
+            }) {
+                xwm.transfer_watchdog_timer_token = Some(token);
+            }
+        })?;
+
         drop(_guard);
         let event_handle = handle.downgrade();
         let dh = dh.clone();
@@ -1099,6 +1149,9 @@ impl X11Wm {
             offer_expiry_ping,
             offer_expiry_ping_token: Some(offer_expiry_ping_token),
             offer_expiry_timer_token: None,
+            transfer_watchdog_ping,
+            transfer_watchdog_ping_token: Some(transfer_watchdog_ping_token),
+            transfer_watchdog_timer_token: None,
             span,
         };
         Ok(wm)
@@ -1106,6 +1159,21 @@ impl X11Wm {
 
     pub(super) fn arm_offer_expiry(&self) {
         self.offer_expiry_ping.ping();
+    }
+
+    pub(super) fn arm_transfer_watchdog(&self) {
+        self.transfer_watchdog_ping.ping();
+    }
+
+    fn next_transfer_deadline(&self) -> Option<Instant> {
+        [
+            self.clipboard.next_transfer_deadline(TRANSFER_IDLE_TIMEOUT),
+            self.primary.next_transfer_deadline(TRANSFER_IDLE_TIMEOUT),
+            self.dnd.selection.next_transfer_deadline(TRANSFER_IDLE_TIMEOUT),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
     }
 
     /// Cleanly unregister the X11 event source, focus-release ping source, offer
@@ -1122,6 +1190,12 @@ impl X11Wm {
             handle.remove(token);
         }
         if let Some(token) = self.offer_expiry_timer_token.take() {
+            handle.remove(token);
+        }
+        if let Some(token) = self.transfer_watchdog_ping_token.take() {
+            handle.remove(token);
+        }
+        if let Some(token) = self.transfer_watchdog_timer_token.take() {
             handle.remove(token);
         }
         self.clipboard.destroy_all(handle);
@@ -1438,8 +1512,11 @@ impl X11Wm {
             "Send request from XWayland",
         );
 
-        let atom = atom_from_mime(&mime_type, &self.conn, &self.atoms)?
-            .ok_or(SelectionError::UnableToDetermineAtom)?;
+        let atom = match selection.offered_atoms.get(&mime_type).copied() {
+            Some(atom) => atom,
+            None => atom_from_mime(&mime_type, &self.conn, &self.atoms)?
+                .ok_or(SelectionError::UnableToDetermineAtom)?,
+        };
 
         debug!("Mime-type {:?} / Atom {:?}", mime_type, atom);
 
@@ -1475,6 +1552,7 @@ impl X11Wm {
             incoming_window,
             PendingTransfer::new(OwnedX11Window::new(incoming_window, &self.conn), fd),
         );
+        self.arm_transfer_watchdog();
         Ok(())
     }
 
@@ -1504,6 +1582,12 @@ impl X11Wm {
     /// without clobbering any other user X resources.
     pub fn set_xft_dpi(&self, dpi: u32) -> Result<(), ReplyOrIdError> {
         settings::set_root_xft_dpi(&self.conn, self.screen.root, dpi)
+    }
+
+    /// Updates one or more keys on the X11 root window's `RESOURCE_MANAGER`
+    /// property without clobbering any other user X resources.
+    pub fn set_xresources(&self, updates: &[(&str, &str)]) -> Result<(), ReplyOrIdError> {
+        settings::set_root_xresources(&self.conn, self.screen.root, updates)
     }
 
     /// Removes settings from XSETTINGS.
@@ -2141,14 +2225,23 @@ where
                 .owner_state
                 .on_xfixes_notify(n.owner, *selection.window, n.timestamp)
             {
-                OwnerTransition::BecameWaylandProxy | OwnerTransition::Unchanged => return Ok(()),
+                OwnerTransition::Unchanged => return Ok(()),
+                OwnerTransition::BecameWaylandProxy => {
+                    selection.offered_atoms.clear();
+                    selection.abort_incoming(loop_handle);
+                    return Ok(());
+                }
                 OwnerTransition::ClearedFromX11Client => {
+                    selection.offered_atoms.clear();
+                    selection.abort_incoming(loop_handle);
                     let selection = selection.type_().unwrap();
                     drop(_guard);
                     state.cleared_selection(xwm_id, selection);
                     return Ok(());
                 }
                 OwnerTransition::BecameX11Client { .. } => {
+                    selection.offered_atoms.clear();
+                    selection.abort_incoming(loop_handle);
                     // Query the new selection's TARGETS, which triggers SelectionNotify.
                     conn.convert_selection(
                         *selection.window,
@@ -2191,12 +2284,31 @@ where
                     {
                         if prop.type_ == AtomEnum::ATOM.into() {
                             if let Some(values) = prop.value32() {
-                                let mime_types = values
-                                    .filter_map(|val| match val {
-                                        val if val == xwm.atoms.TARGETS || val == xwm.atoms.TIMESTAMP => None,
-                                        val => mime_from_atom(val, &conn, &xwm.atoms).transpose(),
-                                    })
-                                    .collect::<Result<Vec<String>, _>>()?;
+                                let mut mime_types = Vec::new();
+                                selection.offered_atoms.clear();
+                                for val in values {
+                                    if val == xwm.atoms.TARGETS
+                                        || val == xwm.atoms.TIMESTAMP
+                                        || val == xwm.atoms.MULTIPLE
+                                        || val == xwm.atoms.DELETE
+                                        || val == xwm.atoms.SAVE_TARGETS
+                                    {
+                                        continue;
+                                    }
+                                    let Some(mime) = mime_from_atom(val, &conn, &xwm.atoms)? else {
+                                        continue;
+                                    };
+                                    if matches!(
+                                        mime.as_str(),
+                                        "TARGETS" | "TIMESTAMP" | "MULTIPLE" | "DELETE" | "SAVE_TARGETS"
+                                    ) {
+                                        continue;
+                                    }
+                                    selection.offered_atoms.entry(mime.clone()).or_insert(val);
+                                    if !mime_types.contains(&mime) {
+                                        mime_types.push(mime);
+                                    }
+                                }
 
                                 if let Some(selection) = selection.type_() {
                                     drop(_guard);
@@ -2265,8 +2377,10 @@ where
                             incr: false,
                             source_data: std::collections::VecDeque::new(),
                             incr_done: false,
+                            last_activity: Instant::now(),
                         };
                         selection.incoming.insert(incoming_window, transfer);
+                        xwm.transfer_watchdog_ping.ping();
                         selection.incoming.get_mut(&incoming_window).unwrap()
                     };
 
@@ -2491,6 +2605,7 @@ where
                         let mut transfer = OutgoingTransfer::new(conn.clone(), n);
                         transfer.token = Some(token);
                         selection.outgoing.insert(n.requestor, transfer);
+                        xwm.transfer_watchdog_ping.ping();
 
                         let selection_type = selection.type_();
                         drop(_guard);
@@ -2584,6 +2699,7 @@ where
                     None
                 } {
                     let transfer = selection.outgoing.get_mut(&n.window).unwrap();
+                    transfer.last_activity = Instant::now();
                     let finished = transfer.on_property_deleted()?;
                     if finished {
                         if let Some(transfer) = selection.outgoing.remove(&n.window) {
@@ -2890,6 +3006,21 @@ where
                         }
                     }
                 }
+                x if x == xwm.atoms._NET_MOVERESIZE_WINDOW => {
+                    if let Some(surface) = xwm.windows.iter().find(|x| x.window_id() == msg.window).cloned() {
+                        let data = msg.data.as_data32();
+                        let flags = data[0];
+                        let scale = xwm.client_scale.load(Ordering::Acquire);
+                        let width = ((flags & (1 << 10)) != 0 && data[3] > 0)
+                            .then(|| ((data[3] as f64) / scale).round().max(1.0) as u32);
+                        let height = ((flags & (1 << 11)) != 0 && data[4] > 0)
+                            .then(|| ((data[4] as f64) / scale).round().max(1.0) as u32);
+                        if width.is_some() || height.is_some() {
+                            drop(_guard);
+                            state.configure_request(xwm_id, surface, None, None, width, height, None);
+                        }
+                    }
+                }
                 x if x == xwm.atoms._NET_ACTIVE_WINDOW => {
                     let data = msg.data.as_data32();
                     let timestamp = data[1];
@@ -2981,7 +3112,10 @@ where
                     xwm.dnd.handle_position(msg.window, msg.data)?;
                 }
                 x if x == xwm.atoms.XdndLeave => {
-                    xwm.dnd.handle_leave(msg.window, msg.data)?;
+                    if let Some(grab) = xwm.dnd.handle_leave(msg.window, msg.data)? {
+                        drop(_guard);
+                        dnd::cancel_active_drag_grab(state, grab);
+                    }
                 }
                 x if x == xwm.atoms.XdndDrop => {
                     xwm.dnd.handle_drop(msg.window, msg.data)?;
