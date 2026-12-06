@@ -82,6 +82,7 @@ let
     pkgs.sqlcipher
     pkgs.pipewire
     pkgs.libopus
+    pkgs.libvpx
     pkgs.fontconfig
     pkgs.wayland
   ];
@@ -111,6 +112,7 @@ pkgs.rustPlatform.buildRustPackage {
     pkgs.sqlcipher
     pkgs.pipewire
     pkgs.libopus
+    pkgs.libvpx
   ];
 
   dontUseCmakeConfigure = true;
