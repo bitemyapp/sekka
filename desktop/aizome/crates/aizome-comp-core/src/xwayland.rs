@@ -65,6 +65,16 @@ pub enum XWaylandMode {
     Eager,
 }
 
+/// Snapshot of X11 settings last pushed to `RESOURCE_MANAGER` and `XSETTINGS`
+/// so we skip redundant root-property updates when nothing changed.
+#[derive(Clone, Debug, PartialEq)]
+struct SyncedX11Settings {
+    scale: f64,
+    cursor_theme: String,
+    cursor_size: u32,
+    dark: bool,
+}
+
 /// Core-owned XWayland & XWM state (persists across logic reloads).
 #[derive(Default)]
 pub struct XWaylandManager {
@@ -101,8 +111,8 @@ pub struct XWaylandManager {
     /// backoff applied to spawning while keeping the lazy listen socket armed).
     next_allowed_spawn: Option<Instant>,
     backoff: Duration,
-    /// Last applied client scale so we don't spam XSETTINGS/RESOURCE_MANAGER.
-    last_scale: Option<f64>,
+    /// Last applied scale/cursor/theme snapshot so we don't spam XSETTINGS/RESOURCE_MANAGER.
+    last_settings: Option<SyncedX11Settings>,
     last_primary: Option<String>,
 }
 
@@ -360,7 +370,7 @@ fn spawn_xwayland(state: &mut State, sockets: XWaylandSockets) {
                 Ok(wm) => {
                     let initial_clients = describe_connected_clients(&wm);
                     state.az.xwayland.wm = Some(wm);
-                    state.az.xwayland.last_scale = None;
+                    state.az.xwayland.last_settings = None;
                     state.az.xwayland.last_primary = None;
                     sync_outputs(state);
                     sync_stacking(state);
@@ -484,7 +494,7 @@ fn teardown_xwayland(state: &mut State) {
     state.az.xwayland.pings.clear();
     state.az.xwayland.cached_pids.clear();
     state.az.xwayland.or_rects.clear();
-    state.az.xwayland.last_scale = None;
+    state.az.xwayland.last_settings = None;
     state.az.xwayland.last_primary = None;
 
     let or_rects: Vec<_> = state.az.x11_override_redirect.drain(..).map(|s| to_rect(s.last_configure())).collect();
@@ -615,65 +625,102 @@ fn schedule_lazy_socket_rearm(state: &mut State, display_num: Option<u32>, remai
     }
 }
 
-/// Syncs XWayland client scale, `Xft.dpi`, `XSETTINGS`, and RandR primary output
-/// whenever outputs change or `X11Wm` comes up.
+/// Syncs XWayland client scale, `RESOURCE_MANAGER` (`Xft.dpi`, `Xcursor.*`),
+/// `XSETTINGS` (scale, cursor theme/size, GTK theme/font, Xft), and RandR
+/// primary output whenever outputs, settings, or `X11Wm` change.
 pub fn sync_outputs(state: &mut State) {
     let primary = state.az.primary_output();
     let scale = desired_scale(state);
     let primary_name = primary.as_ref().map(|o| o.name());
+    let desired = SyncedX11Settings {
+        scale,
+        cursor_theme: state.az.settings.appearance.cursor_theme.clone(),
+        cursor_size: state.az.settings.appearance.cursor_size,
+        dark: !matches!(state.az.settings.theme_now(), aizome_theme::ThemeName::Day),
+    };
 
     let Some(wm) = state.az.xwayland.wm.as_mut() else { return };
 
-    if state.az.xwayland.last_scale != Some(scale) {
-        let had_prev = state.az.xwayland.last_scale.is_some();
-        state.az.xwayland.last_scale = Some(scale);
+    if state.az.xwayland.last_settings.as_ref() != Some(&desired) {
+        let prev = state.az.xwayland.last_settings.replace(desired.clone());
+        let had_prev_scale = prev.is_some();
+        let scale_updated = prev.as_ref().is_none_or(|p| (p.scale - scale).abs() > 1e-6);
+        let cursor_updated = prev.as_ref().is_none_or(|p| {
+            (p.scale - scale).abs() > 1e-6
+                || p.cursor_theme != desired.cursor_theme
+                || p.cursor_size != desired.cursor_size
+        });
+
         let dpi = (96.0 * scale).round() as u32;
+        let dpi_str = dpi.to_string();
+        let xcursor_size = (desired.cursor_size as f64 * scale).round().max(1.0) as u32;
+        let xcursor_size_str = xcursor_size.to_string();
         let xft_dpi_scaled = (96.0 * scale * 1024.0).round() as i32;
         let gdk_scale = scale.floor().max(1.0) as i32;
         let gdk_unscaled = (96.0 * (scale / gdk_scale as f64) * 1024.0).round() as i32;
-        if let Err(e) = wm.set_xft_dpi(dpi) {
-            debug!("setting Xft.dpi={dpi}: {e}");
+        let gtk_theme = if desired.dark { "Adwaita-dark" } else { "Adwaita" };
+
+        if let Err(e) = wm.set_xresources(&[
+            ("Xft.dpi", &dpi_str),
+            ("Xcursor.theme", &desired.cursor_theme),
+            ("Xcursor.size", &xcursor_size_str),
+        ]) {
+            debug!("setting RESOURCE_MANAGER (dpi={dpi}, cursor={}): {e}", desired.cursor_theme);
         }
         if let Err(e) = wm.set_xsettings(
             [
                 ("Xft/DPI".to_string(), XSettingValue::Integer(xft_dpi_scaled)),
+                ("Xft/Antialias".to_string(), XSettingValue::Integer(1)),
+                ("Xft/Hinting".to_string(), XSettingValue::Integer(1)),
+                ("Xft/HintStyle".to_string(), XSettingValue::String("hintslight".to_string())),
+                ("Xft/RGBA".to_string(), XSettingValue::String("rgb".to_string())),
                 ("Gdk/WindowScalingFactor".to_string(), XSettingValue::Integer(gdk_scale)),
                 ("Gdk/UnscaledDPI".to_string(), XSettingValue::Integer(gdk_unscaled)),
+                ("Gtk/CursorThemeName".to_string(), XSettingValue::String(desired.cursor_theme.clone())),
+                ("Gtk/CursorThemeSize".to_string(), XSettingValue::Integer(xcursor_size as i32)),
+                ("Net/ThemeName".to_string(), XSettingValue::String(gtk_theme.to_string())),
+                ("Net/IconThemeName".to_string(), XSettingValue::String("Adwaita".to_string())),
+                ("Gtk/FontName".to_string(), XSettingValue::String("Archivo 11".to_string())),
             ]
             .into_iter(),
         ) {
-            debug!("setting XSETTINGS scale: {e}");
+            debug!("setting XSETTINGS: {e}");
         }
-        let mut scale_changed = false;
-        if let Some(client) = state.az.xwayland.client.as_ref()
-            && let Some(data) = client.get_data::<smithay::xwayland::XWaylandClientData>()
-        {
-            let prev_client_scale = data.compositor_state.client_scale();
-            if (prev_client_scale - scale).abs() > 1e-6 {
-                data.compositor_state.set_client_scale(scale);
-                scale_changed = true;
+
+        if scale_updated {
+            let mut scale_changed = false;
+            if let Some(client) = state.az.xwayland.client.as_ref()
+                && let Some(data) = client.get_data::<smithay::xwayland::XWaylandClientData>()
+            {
+                let prev_client_scale = data.compositor_state.client_scale();
+                if (prev_client_scale - scale).abs() > 1e-6 {
+                    data.compositor_state.set_client_scale(scale);
+                    scale_changed = true;
+                }
+            }
+            if scale_changed || had_prev_scale {
+                // Re-emit wl_output / xdg_output events at the new client_scale so
+                // Xwayland updates its RandR screen, then reconfigure existing X11
+                // windows so their client-pixel dimensions track the new scale.
+                let outputs = state.az.outputs.clone();
+                for o in &outputs {
+                    o.change_current_state(None, None, None, None);
+                }
+                let x11_wins: Vec<(X11Surface, crate::Rect)> = state
+                    .az
+                    .windows
+                    .values()
+                    .filter_map(|m| m.x11().map(|x| (x.clone(), m.view.rect)))
+                    .collect();
+                for (x11, rect) in x11_wins {
+                    let target = if rect.w > 0 && rect.h > 0 { from_rect(rect) } else { x11.last_configure() };
+                    let _ = x11.configure(target);
+                }
             }
         }
-        if scale_changed || had_prev {
-            // Re-emit wl_output / xdg_output events at the new client_scale so
-            // Xwayland updates its RandR screen, then reconfigure existing X11
-            // windows so their client-pixel dimensions track the new scale.
-            let outputs = state.az.outputs.clone();
-            for o in &outputs {
-                o.change_current_state(None, None, None, None);
-            }
-            let x11_wins: Vec<(X11Surface, crate::Rect)> = state
-                .az
-                .windows
-                .values()
-                .filter_map(|m| m.x11().map(|x| (x.clone(), m.view.rect)))
-                .collect();
-            for (x11, rect) in x11_wins {
-                let target = if rect.w > 0 && rect.h > 0 { from_rect(rect) } else { x11.last_configure() };
-                let _ = x11.configure(target);
-            }
+        if cursor_updated {
+            sync_cursor(state);
         }
-        sync_cursor(state);
     }
 
     if state.az.xwayland.last_primary != primary_name
@@ -759,6 +806,40 @@ pub fn x11_tag(x11: &X11Surface) -> Option<String> {
     }
 }
 
+/// Whether an X11 window should receive Aizome's server-side decorations.
+/// Smithay's `X11Surface::is_decorated()` returns `true` when the client asks
+/// for NO WM decorations (client-side decorated); splash/notification/dock/
+/// desktop EWMH window types are also borderless by convention.
+pub fn x11_is_ssd(x11: &X11Surface) -> bool {
+    !x11.is_decorated()
+        && !matches!(
+            x11.window_type(),
+            Some(WmWindowType::Splash | WmWindowType::Notification | WmWindowType::Dock | WmWindowType::Desktop)
+        )
+}
+
+/// Clamps a logical `(w, h)` size against an X11 window's `WM_NORMAL_HINTS`
+/// `min_size` / `max_size` (ignoring non-positive hints; when `min == max`,
+/// snaps to the fixed size as Mutter/KWin do for resized plugin editors).
+fn clamp_to_normal_hints(x11: &X11Surface, (w, h): (i32, i32)) -> (i32, i32) {
+    let min = x11.min_size();
+    let max = x11.max_size();
+    let clamp_dim = |val: i32, lo: Option<i32>, hi: Option<i32>| -> i32 {
+        let lo = lo.filter(|&v| v > 0);
+        let hi = hi.filter(|&v| v > 0);
+        match (lo, hi) {
+            (Some(l), Some(h)) => val.clamp(l, h.max(l)),
+            (Some(l), None) => val.max(l),
+            (None, Some(h)) => val.min(h),
+            (None, None) => val,
+        }
+    };
+    (
+        clamp_dim(w.max(1), min.map(|s| s.w), max.map(|s| s.w)),
+        clamp_dim(h.max(1), min.map(|s| s.h), max.map(|s| s.h)),
+    )
+}
+
 /// Maps a managed X11 window into Aizome once both `map_window_request` and
 /// `wl_surface` association have completed.
 fn map_x11_window(state: &mut State, x11: X11Surface) {
@@ -785,12 +866,13 @@ fn map_x11_window(state: &mut State, x11: X11Surface) {
     }
     let parent = x11.is_transient_for().and_then(|pw| state.az.xwayland.win_id_for_x11(pw));
     let tag = x11_tag(&x11);
-    // Smithay's `X11Surface::is_decorated()` returns true when the client asks
-    // for NO WM decorations (i.e. client-side decorated).
-    let ssd = !x11.is_decorated();
+    let ssd = x11_is_ssd(&x11);
     let geo = x11.last_configure();
-    let size = (geo.size.w.max(1), geo.size.h.max(1));
+    let size = clamp_to_normal_hints(&x11, (geo.size.w.max(1), geo.size.h.max(1)));
     let fullscreen = x11.is_fullscreen();
+    let maximized = x11.is_maximized();
+    let above = x11.is_above();
+    let sticky = x11.is_sticky();
 
     let id = state.az.next_window_id();
     let window = Window::new_x11_window(x11.clone());
@@ -812,7 +894,20 @@ fn map_x11_window(state: &mut State, x11: X11Surface) {
     for other in orphans {
         state.toplevel_request(other, ToplevelRequest::ParentChanged(Some(id)));
     }
-    let info = MapInfo { app_id, title, pid, parent, tag, ssd, size, fullscreen, fullscreen_output: None };
+    let info = MapInfo {
+        app_id,
+        title,
+        pid,
+        parent,
+        tag,
+        ssd,
+        size,
+        fullscreen,
+        fullscreen_output: None,
+        maximized,
+        above,
+        sticky,
+    };
     if state.lg.healthy() {
         state.lg_call((), |vt, st| (vt.window_mapped)(st, id, &info));
     } else {
@@ -1109,6 +1204,15 @@ impl XwmHandler for State {
             WmWindowProperty::MotifHints => {
                 self.toplevel_request(id, ToplevelRequest::Decorations);
             }
+            WmWindowProperty::NormalHints => {
+                if let Some(m) = self.az.windows.get(&id) {
+                    let cur = (m.view.rect.w.max(1), m.view.rect.h.max(1));
+                    let clamped = clamp_to_normal_hints(&window, cur);
+                    if clamped != cur {
+                        self.toplevel_request(id, ToplevelRequest::ClientResize { w: clamped.0, h: clamped.1 });
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -1134,6 +1238,30 @@ impl XwmHandler for State {
     fn unfullscreen_request(&mut self, _xwm: XwmId, window: X11Surface) {
         if let Some(id) = self.az.xwayland.win_id_for_x11(window.window_id()) {
             self.toplevel_request(id, ToplevelRequest::Fullscreen { on: false, output: None });
+        }
+    }
+
+    fn above_request(&mut self, _xwm: XwmId, window: X11Surface) {
+        if let Some(id) = self.az.xwayland.win_id_for_x11(window.window_id()) {
+            self.toplevel_request(id, ToplevelRequest::Float(true));
+        }
+    }
+
+    fn unabove_request(&mut self, _xwm: XwmId, window: X11Surface) {
+        if let Some(id) = self.az.xwayland.win_id_for_x11(window.window_id()) {
+            self.toplevel_request(id, ToplevelRequest::Float(false));
+        }
+    }
+
+    fn stick_request(&mut self, _xwm: XwmId, window: X11Surface) {
+        if let Some(id) = self.az.xwayland.win_id_for_x11(window.window_id()) {
+            self.toplevel_request(id, ToplevelRequest::Sticky(true));
+        }
+    }
+
+    fn unstick_request(&mut self, _xwm: XwmId, window: X11Surface) {
+        if let Some(id) = self.az.xwayland.win_id_for_x11(window.window_id()) {
+            self.toplevel_request(id, ToplevelRequest::Sticky(false));
         }
     }
 
@@ -1188,14 +1316,11 @@ impl XwmHandler for State {
     }
 
     fn allow_selection_access(&mut self, _xwm: XwmId, _selection: SelectionTarget) -> bool {
-        // Allow X11 selection reads when an X11 window has keyboard focus, or
-        // when no Wayland window is focused (matches xwayland-satellite's
-        // clipboard access model while preserving focus isolation for Wayland).
-        self.az
-            .seat
-            .get_keyboard()
-            .and_then(|k| k.current_focus())
-            .is_none_or(|f| matches!(f, Focus::X11(_)))
+        // Match xwayland-satellite, Mutter, and KWin so CLI clipboard tools
+        // (`xclip`/`xsel`, `tmux-yank`, editor clipboard providers) work when
+        // invoked from a Wayland terminal, while still blocking reads on the
+        // lock screen.
+        !self.az.lock.is_locked()
     }
 
     fn send_selection(&mut self, _xwm: XwmId, selection: SelectionTarget, mime_type: String, fd: OwnedFd) {
@@ -1305,6 +1430,12 @@ impl XWaylandKeyboardGrabHandler for State {
             return Some(Focus::X11(x11.clone()));
         }
         None
+    }
+
+    fn grab_destroyed(&mut self, grab: &ZwpXwaylandKeyboardGrabV1) {
+        if self.az.xwayland.kb_grab.as_ref().is_some_and(|(_, _, g)| g == grab) {
+            release_keyboard_grab_if_ours(self);
+        }
     }
 }
 
