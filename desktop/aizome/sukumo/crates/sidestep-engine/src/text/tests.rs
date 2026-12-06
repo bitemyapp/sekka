@@ -889,7 +889,9 @@ fn fonts_fingerprint() -> String {
 /// Sukumo check installs (nix/sukumo-test.nix), with no locale set. Made
 /// by the build before the system's generic families and fallbacks were
 /// found lazily, so it pins that they give what they gave. Skipped on other
-/// fonts or another locale. `SUKUMO_FALLBACK_PINS=FILE` writes this
+/// fonts or another locale, unless `SUKUMO_REQUIRE_FALLBACK_PINS` is set
+/// (which `nix/sukumo-test.nix` sets so a font-set drift fails loudly rather
+/// than silently disabling the check). `SUKUMO_FALLBACK_PINS=FILE` writes this
 /// machine's report to FILE instead (`SUKUMO_FALLBACK_GLYPHS=1` adds each
 /// glyph and its position, for comparing two builds on one machine).
 #[test]
@@ -902,7 +904,15 @@ fn fallback_faces_are_pinned() {
         return;
     }
     let pins = include_str!("../../../../fixtures/fallback-pins.txt");
-    if pins.lines().next() != print.lines().next() {
+    let want_header = pins.lines().next();
+    let got_header = print.lines().next();
+    if want_header != got_header {
+        if std::env::var_os("SUKUMO_REQUIRE_FALLBACK_PINS").is_some_and(|v| !v.is_empty() && v != "0") {
+            panic!(
+                "fallback pins fingerprint mismatch (fixtures/fallback-pins.txt has {want_header:?}, got {got_header:?}); \
+                 the Sukumo check's fonts or locale changed"
+            );
+        }
         eprintln!("skipped: these fonts or this locale aren't the pins' (fixtures/fallback-pins.txt)");
         return;
     }
