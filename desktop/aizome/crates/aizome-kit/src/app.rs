@@ -864,6 +864,7 @@ impl<P: Program> sidestep_ui::Handler for Glue<P> {
                 let state = crate::program::WindowState {
                     fullscreen: s.fullscreen,
                     maximized: s.maximized,
+                    activated: s.activated,
                     suspended: s.suspended,
                 };
                 rt.window_state(win, state, &mut p);

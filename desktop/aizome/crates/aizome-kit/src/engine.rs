@@ -771,12 +771,14 @@ impl Core {
         tree.snapshot_into(&mut w.snapshot);
         let ticks = std::mem::take(&mut tree.ticks);
         let widget_timers = std::mem::take(&mut tree.widget_timers);
+        let emits = std::mem::take(&mut tree.emits);
         w.tree = tree;
         w.built = true;
         w.dirty = false;
         w.refresh = false;
         let live = &w.tree.by_id;
         w.states.retain(|(id, _), _| live.contains_key(id));
+        self.queue.extend(emits);
         for (node, after) in ticks {
             self.tick_later(win, node, after, platform);
         }
@@ -931,8 +933,10 @@ impl Core {
         w.tree.snapshot_into(&mut w.snapshot);
         let ticks = std::mem::take(&mut w.tree.ticks);
         let widget_timers = std::mem::take(&mut w.tree.widget_timers);
+        let emits = std::mem::take(&mut w.tree.emits);
         let live = &w.tree.by_id;
         w.states.retain(|(id, _), _| live.contains_key(id));
+        self.queue.extend(emits);
         let full = w.size.width * w.size.height;
         self.stats.damage(rects, area, full);
         for (node, after) in ticks {

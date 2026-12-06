@@ -87,6 +87,9 @@ pub(crate) struct Tree {
     /// Ticks widgets asked for while laid out (animations starting).
     pub ticks: Vec<(NodeId, std::time::Duration)>,
     pub widget_timers: Vec<(NodeId, u32, Option<std::time::Duration>)>,
+    /// Messages widgets emitted because layout changed observable state
+    /// (such as a scroll view's edge/overflow flags).
+    pub emits: Vec<crate::element::AnyMsg>,
     /// What widgets found changed while laid out (their own coordinates):
     /// an editor's lines.
     pub local_damage: Vec<(usize, Rect)>,

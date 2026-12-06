@@ -553,12 +553,22 @@ impl Widget for ScrollWidget {
         st.clamp();
         st.initialized = true;
         st.prev_content_height = content.height;
-        st.pinned_to_bottom = st.edges().at_bottom;
+        let edges = st.edges();
+        st.pinned_to_bottom = edges.at_bottom;
+        let emit_edges = if st.last_edges != Some(edges) {
+            st.last_edges = Some(edges);
+            Some(edges)
+        } else {
+            None
+        };
         self.v_bar_hit = if self.dir.y() { st.v_bar_hit() } else { None };
         self.h_bar_hit = if self.dir.x() { st.h_bar_hit() } else { None };
         let offset = st.offset;
         let moved = st.moved_since_laid();
         let bars = st.bar_tracks();
+        if let (Some(edges), Some(cb)) = (emit_edges, &self.on_edge_change) {
+            cx.emit_any(cb.make(edges));
+        }
         if cx.child_count() > 0 {
             cx.place_child(0, Point::new(-offset.x, -offset.y));
         }

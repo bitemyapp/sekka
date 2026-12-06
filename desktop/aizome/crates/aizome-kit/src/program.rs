@@ -163,6 +163,8 @@ pub trait Program: Sized + 'static {
 pub struct WindowState {
     pub fullscreen: bool,
     pub maximized: bool,
+    /// The window is currently active/focused in the compositor.
+    pub activated: bool,
     /// The desktop isn't showing it (on a Desk no one is looking at):
     /// what draws continuously can stop.
     pub suspended: bool,
