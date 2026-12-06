@@ -57,6 +57,10 @@ let
       path = aizome;
     }
     {
+      name = "sekka/desktop/aizome/nix/cargo-output-hashes.nix";
+      path = ../desktop/aizome/nix/cargo-output-hashes.nix;
+    }
+    {
       name = "sekka/nix/aizu.nix";
       path = ./aizu.nix;
     }
@@ -85,6 +89,8 @@ let
     pkgs.libvpx
     pkgs.fontconfig
     pkgs.wayland
+    pkgs.libxkbcommon
+    pkgs.libglvnd
   ];
 in
 pkgs.rustPlatform.buildRustPackage {
@@ -101,11 +107,12 @@ pkgs.rustPlatform.buildRustPackage {
   nativeBuildInputs = [
     pkgs.cmake
     pkgs.git
-    pkgs.llvmPackages.clang
     pkgs.makeWrapper
+    pkgs.patchelf
     pkgs.perl
     pkgs.pkg-config
     pkgs.protobuf
+    pkgs.rustPlatform.bindgenHook
   ];
 
   buildInputs = [
@@ -116,7 +123,6 @@ pkgs.rustPlatform.buildRustPackage {
   ];
 
   dontUseCmakeConfigure = true;
-  LIBCLANG_PATH = "${pkgs.llvmPackages.libclang.lib}/lib";
   PROTOC = "${pkgs.protobuf}/bin/protoc";
   SQLCIPHER_LIB_DIR = "${pkgs.sqlcipher}/lib";
   SQLCIPHER_INCLUDE_DIR = "${pkgs.sqlcipher}/include/sqlcipher";
@@ -132,8 +138,13 @@ pkgs.rustPlatform.buildRustPackage {
     install -Dm644 ${aizu}/LICENSE $out/share/doc/aizome-aizu/LICENSE
     install -Dm644 ${note} $out/share/doc/aizome-aizu/SOURCE
     wrapProgram $out/bin/aizome-aizu \
-      --prefix LD_LIBRARY_PATH : ${lib.makeLibraryPath runtimeLibs} \
       --set-default AIZOME_FONT_DIR ${fonts}
+  '';
+
+  # Run AFTER fixupPhase's patchelf --shrink-rpath so dlopen'd Wayland/EGL/xkb/font
+  # libraries stay in ELF RUNPATH without leaking LD_LIBRARY_PATH into xdg-open children.
+  postFixup = ''
+    patchelf --add-rpath ${lib.makeLibraryPath runtimeLibs} $out/bin/.aizome-aizu-wrapped
   '';
 
   passthru = {
