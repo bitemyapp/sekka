@@ -2927,4 +2927,89 @@ mod input_damage_tests {
         assert!(h.program().active_pane().unwrap().font_epoch > selected_epoch);
         assert!(!h.take_damage(w).is_empty(), "empty click clearing an active selection must repaint");
     }
+
+    #[test]
+    fn tab_strip_overflow_counters_damage_only_on_change() {
+        let mut h = Harness::new(Hotaru::preview());
+        let w = h.window();
+        h.resize(w, Size::new(900.0, 500.0));
+        for _ in 0..19 {
+            h.send(Msg::NewTab);
+        }
+        let panes: Vec<PaneId> = h.program().tabs.iter().map(|tab| tab.active).collect();
+        for (index, &pane) in panes.iter().enumerate() {
+            h.send(Msg::Title(pane, format!("Task {index} has a long title | sekka")));
+        }
+        h.advance(Duration::ZERO);
+        let active = h.program().active_pane().unwrap().id;
+        let mut term = Terminal::new(GridSize::new(Cols::new(80).unwrap(), Rows::new(24).unwrap()), 16);
+        term.feed(b"\x1b[2 qprompt$ ");
+        let initial = Arc::new(term.snapshot());
+        h.send(Msg::Frame(active, initial.clone()));
+        assert!(h.settle(Duration::from_secs(5), |app| {
+            let pane = app.active_pane().unwrap();
+            pane.displayed_snapshot().is_some_and(|s| Arc::ptr_eq(s, &initial))
+                && pane.rendered.as_ref().is_some_and(|f| f.epoch == pane.font_epoch)
+        }));
+        h.advance(Duration::ZERO);
+        let _ = h.render(w, 1.0);
+        h.take_damage(w);
+
+        // Unchanged rebuild with overflowing tabs must emit no tab-strip damage.
+        let mut press = hotaru_core::input::KeyEvent::new(hotaru_core::input::Key::Character('k'));
+        press.text = "k".into();
+        let mut release = press.clone();
+        release.action = hotaru_core::input::KeyAction::Release;
+        h.send(Msg::Key(active, Arc::new(press)));
+        h.send(Msg::Key(active, Arc::new(release)));
+        h.advance(Duration::from_millis(20));
+        let idle_damage = h.take_damage(w);
+        assert!(idle_damage.is_empty(), "unchanged rebuild with overflowing tabs must not damage: {idle_damage:?}");
+
+        // Ringing a bell on an off-screen tab only flips the hidden-tab
+        // counter's `rang` bit; TabStrip::hash must still emit tab-bar damage.
+        h.send(Msg::Bell(panes[0]));
+        h.advance(Duration::ZERO);
+        let bell_damage = h.take_damage(w);
+        assert!(
+            bell_damage.iter().any(|r| r.y0 < 40.0 && r.area() > 0.0),
+            "bell on a hidden tab must damage the overflowing tab strip: {bell_damage:?}"
+        );
+        let _ = h.render(w, 1.0);
+        h.take_damage(w);
+
+        // Selecting the first tab shifts the overflow counters from `before` to
+        // `after`, emitting tab-bar damage, after which another unchanged
+        // rebuild is silent again.
+        let first_tab = h.program().tabs[0].id;
+        h.send(Msg::SelectTab(first_tab));
+        h.advance(Duration::ZERO);
+        let switch_damage = h.take_damage(w);
+        assert!(
+            switch_damage.iter().any(|r| r.y0 < 40.0 && r.area() > 0.0),
+            "switching to an off-screen tab must damage the overflowing tab strip: {switch_damage:?}"
+        );
+        let mut first_term = Terminal::new(GridSize::new(Cols::new(80).unwrap(), Rows::new(24).unwrap()), 16);
+        first_term.feed(b"\x1b[2 qprompt$ ");
+        let first_initial = Arc::new(first_term.snapshot());
+        h.send(Msg::Frame(panes[0], first_initial.clone()));
+        assert!(h.settle(Duration::from_secs(5), |app| {
+            let pane = app.active_pane().unwrap();
+            pane.displayed_snapshot().is_some_and(|s| Arc::ptr_eq(s, &first_initial))
+                && pane.rendered.as_ref().is_some_and(|f| f.epoch == pane.font_epoch)
+        }));
+        h.advance(Duration::ZERO);
+        let _ = h.render(w, 1.0);
+        h.take_damage(w);
+
+        let mut press2 = hotaru_core::input::KeyEvent::new(hotaru_core::input::Key::Character('m'));
+        press2.text = "m".into();
+        h.send(Msg::Key(panes[0], Arc::new(press2)));
+        h.advance(Duration::from_millis(20));
+        let after_damage = h.take_damage(w);
+        assert!(
+            after_damage.is_empty(),
+            "unchanged rebuild after shifting overflow counters must not damage: {after_damage:?}"
+        );
+    }
 }

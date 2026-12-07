@@ -598,7 +598,7 @@ fn run(
         if shared.stopping.load(Ordering::Acquire) {
             return Ok(());
         }
-        let had_changed = changed;
+        let mut activity = false;
         // These latest-state controls cannot be rejected by a full input queue.
         // Never reflow, allocate, or call the PTY while holding the UI's mutex.
         let controls = std::mem::take(&mut *shared.controls.lock().unwrap_or_else(|e| e.into_inner()));
@@ -609,15 +609,15 @@ fn run(
             terminal.resize(size.grid);
             last_activity = Instant::now();
             compress_more = true;
-            changed = true;
+            activity = true;
         }
         if let Some(colors) = controls.colors {
             terminal.set_default_colors((*colors).clone());
-            changed = true;
+            activity = true;
         }
         if let Some((shape, blinking)) = controls.cursor {
             terminal.set_default_cursor(shape, blinking);
-            changed = true;
+            activity = true;
         }
         for control in controls.search_navigation.into_iter().chain(controls.search_capture) {
             match control {
@@ -630,7 +630,7 @@ fn run(
                     if let Some(found) = found {
                         scrollback =
                             position.history_rows.saturating_sub(found.start.row).min(terminal.scrollback_len());
-                        changed = true;
+                        activity = true;
                     }
                     tx.send(Msg::SearchNavigated(token, id, found.is_some()));
                 }
@@ -655,7 +655,7 @@ fn run(
                     }
                     if scrollback != 0 {
                         scrollback = 0;
-                        changed = true;
+                        activity = true;
                     }
                 }
                 Ok(Command::Key(event)) => {
@@ -669,7 +669,7 @@ fn run(
                     encoded_input(&mut output, &shared, bytes, reserved)?;
                     if scrollback != 0 && snap {
                         scrollback = 0;
-                        changed = true;
+                        activity = true;
                     }
                 }
                 Ok(Command::Mouse(event)) => {
@@ -695,7 +695,7 @@ fn run(
                         }
                     } else {
                         scrollback = scrollback.saturating_add_signed(lines as isize).min(terminal.scrollback_len());
-                        changed = true;
+                        activity = true;
                     }
                     encoded_input(&mut output, &shared, bytes, 4096)?;
                 }
@@ -720,12 +720,12 @@ fn run(
                     }
                     if scrollback != 0 {
                         scrollback = 0;
-                        changed = true;
+                        activity = true;
                     }
                 }
                 Ok(Command::Scroll(lines)) => {
                     scrollback = scrollback.saturating_add_signed(lines as isize).min(terminal.scrollback_len());
-                    changed = true;
+                    activity = true;
                 }
                 Ok(Command::CopyAll(token)) => {
                     tx.send(Msg::CopySnapshot(token, id, Arc::new(terminal.content_snapshot())));
@@ -735,12 +735,12 @@ fn run(
                     let redraw = terminal.clear_screen() && !eof && !hung_up;
                     encoded_input(&mut output, &shared, if redraw { vec![0x0c] } else { Vec::new() }, 1)?;
                     scrollback = 0;
-                    changed = true;
+                    activity = true;
                 }
                 Ok(Command::Reset) => {
                     terminal.reset();
                     scrollback = 0;
-                    changed = true;
+                    activity = true;
                 }
                 Ok(Command::Reply(bytes)) => {
                     if eof || hung_up {
@@ -761,7 +761,7 @@ fn run(
                     encoded_input(&mut output, &shared, bytes.unwrap_or_default(), PASTE_EVENT)?;
                     if scrollback != 0 {
                         scrollback = 0;
-                        changed = true;
+                        activity = true;
                     }
                 }
                 Ok(Command::Resize(_) | Command::Colors(_) | Command::Cursor(..) | Command::Search(_)) => {
@@ -861,10 +861,11 @@ fn run(
             output_at = 0;
             reply_bytes = 0;
         }
+        changed |= activity;
         let can_feed = hung_up || reply_bytes < REPLY_LIMIT;
         let ready_work = can_feed && (chunk_at < chunk.len() || (!eof && readable));
         let now = Instant::now();
-        if fed != 0 || (!had_changed && changed) {
+        if fed != 0 || activity {
             pacer.note_activity(now, fed, ready_work);
         }
         if changed && !shared.frame_pending.load(Ordering::Acquire) && pacer.should_publish(now, eof, ready_work) {
@@ -1352,6 +1353,73 @@ mod tests {
         pacer.on_published(at(10), false);
         pacer.note_activity(at(11), 11 * 1024, false);
         assert!(!pacer.should_publish(at(11), false, false));
+    }
+
+    #[test]
+    fn frame_pacer_keeps_coalescing_continuous_zero_byte_updates() {
+        let base = Instant::now();
+        let at = |ms: u64| base + Duration::from_millis(50 + ms);
+        let mut pacer = FramePacer::new(base);
+
+        // Continuous zero-byte updates (e.g. live resize or scrollback) publish
+        // three initial frames and then stay coalesced at FRAME, including
+        // when subsequent updates arrive while throttled or while the UI holds
+        // `frame_pending`.
+        for ms in 0..3 {
+            pacer.note_activity(at(ms), 0, false);
+            assert!(pacer.should_publish(at(ms), false, false));
+            pacer.on_published(at(ms), false);
+        }
+        for ms in 3..10 {
+            pacer.note_activity(at(ms), 0, false);
+            assert!(!pacer.should_publish(at(ms), false, false));
+        }
+        pacer.note_activity(at(10), 0, false);
+        assert!(pacer.should_publish(at(10), false, false));
+        pacer.on_published(at(10), false);
+
+        // UI holds the 10 ms frame while zero-byte updates keep arriving.
+        for ms in 11..20 {
+            pacer.note_activity(at(ms), 0, false);
+        }
+        assert!(pacer.should_publish(at(20), false, false));
+        pacer.on_published(at(20), false);
+
+        pacer.note_activity(at(21), 0, false);
+        assert!(!pacer.should_publish(at(21), false, false));
+        assert!(pacer.should_publish(at(28), false, false));
+        pacer.on_published(at(28), false);
+
+        // A real quiet gap restores immediate interactive updates.
+        pacer.note_activity(at(60), 0, false);
+        assert!(pacer.should_publish(at(60), false, false));
+        pacer.on_published(at(60), false);
+        pacer.note_activity(at(61), 0, false);
+        assert!(pacer.should_publish(at(61), false, false));
+    }
+
+    #[test]
+    fn frame_pacer_coalesces_immediate_echo_after_flushed_bulk_chunk() {
+        let base = Instant::now();
+        let at = |ms: u64| base + Duration::from_millis(50 + ms);
+        let mut pacer = FramePacer::new(base);
+
+        // Publish a small frame, then buffer a held bulk chunk (> 16 KiB) that
+        // flushes after a quiet gap.
+        pacer.note_activity(at(0), 24, false);
+        assert!(pacer.should_publish(at(0), false, false));
+        pacer.on_published(at(0), false);
+
+        pacer.note_activity(at(2), GATHER_CHUNK, false);
+        assert!(pacer.should_publish(at(100), false, false));
+        pacer.on_published(at(100), false);
+
+        // A tiny echo < FRAME after the flushed 64 KiB frame charges that
+        // frame's bytes against the active window budget and coalesces until
+        // FRAME elapses.
+        pacer.note_activity(at(101), 24, false);
+        assert!(!pacer.should_publish(at(101), false, false));
+        assert!(pacer.should_publish(at(108), false, false));
     }
 
     #[test]
