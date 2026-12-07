@@ -809,3 +809,107 @@ fn round2_review_daemon_disconnect_picker_memory_and_voice_invariants() {
     assert!(!h.program().tools_panel.auto_approve_default);
     assert!(h.program().tools_panel.clipboard_default);
 }
+
+#[test]
+fn new_conversation_defaults_to_last_used_or_interacted_project() {
+    use tasuke_window::app::{ProjectItem, ProjectPathItem};
+
+    let mut app = Tasuke::fixture("home").expect("home fixture");
+    let now = app.now();
+    app.projects.push(ProjectItem {
+        id: "alpha-api".into(),
+        name: "Alpha API".into(),
+        paths: vec![ProjectPathItem {
+            path: "/home/alice/work/alpha-api".into(),
+            exists: true,
+            git_branch: Some("main".into()),
+        }],
+        description: "Alpha service".into(),
+        last_used: now - 7_200_000,
+    });
+    app.projects.push(ProjectItem {
+        id: "beta-svc".into(),
+        name: "Beta Service".into(),
+        paths: vec![ProjectPathItem {
+            path: "/home/alice/work/beta-svc".into(),
+            exists: true,
+            git_branch: Some("main".into()),
+        }],
+        description: "Beta service".into(),
+        last_used: now - 3_600_000,
+    });
+    // Attach an existing sidebar conversation to beta-svc so we can test opening/interacting with it.
+    let beta_existing = app.recent()[0].id;
+    app.conversation_mut(beta_existing).unwrap().project = Some("beta-svc".into());
+
+    let mut h = Harness::with(app, Appearance::default(), false);
+    let w = h.window();
+
+    // 1. Starting a new conversation from a project sets the remembered default for subsequent New Conversations.
+    h.send(Msg::NewProjectConversation("alpha-api".into()));
+    let alpha_conv = current(&h);
+    assert_eq!(h.program().last_project.as_deref(), Some("alpha-api"));
+    assert_eq!(h.program().conversation(alpha_conv).unwrap().project.as_deref(), Some("alpha-api"));
+    h.send(Msg::Suggest(alpha_conv, "Check alpha status".into()));
+    h.advance(Duration::from_secs(20));
+
+    h.send(Msg::NewConversation);
+    let blank1 = current(&h);
+    assert_ne!(blank1, alpha_conv);
+    assert_eq!(h.program().conversation(blank1).unwrap().project.as_deref(), Some("alpha-api"));
+    assert!(h.texts(w).iter().any(|t| t == "Alpha API"), "{:?}", h.texts(w));
+
+    // 2. Interacting with (opening) an existing conversation in beta-svc switches the remembered default,
+    //    and clicking New Conversation refreshes the untouched blank conversation to beta-svc.
+    h.send(Msg::Show(Page::Conversation(beta_existing)));
+    assert_eq!(h.program().last_project.as_deref(), Some("beta-svc"));
+    h.send(Msg::NewConversation);
+    let blank2 = current(&h);
+    assert_eq!(blank2, blank1, "untouched empty conversation is reused");
+    assert_eq!(h.program().conversation(blank2).unwrap().project.as_deref(), Some("beta-svc"));
+    assert!(h.texts(w).iter().any(|t| t == "Beta Service"), "{:?}", h.texts(w));
+
+    // 3. Explicitly detaching the blank conversation to No project does NOT snap back when revisiting New Conversation.
+    h.send(Msg::SetConversationProject(blank2, None));
+    assert_eq!(h.program().conversation(blank2).unwrap().project, None);
+    h.send(Msg::Show(Page::Models));
+    h.send(Msg::NewConversation);
+    assert_eq!(current(&h), blank2);
+    assert_eq!(h.program().conversation(blank2).unwrap().project, None);
+    assert!(h.texts(w).iter().any(|t| t == "No project"), "{:?}", h.texts(w));
+
+    // 4. Sending that one-off No-project chat leaves beta-svc remembered for the next brand-new conversation.
+    h.send(Msg::Suggest(blank2, "Quick general question".into()));
+    h.advance(Duration::from_secs(20));
+    h.send(Msg::NewConversation);
+    let blank3 = current(&h);
+    assert_ne!(blank3, blank2);
+    assert_eq!(h.program().conversation(blank3).unwrap().project.as_deref(), Some("beta-svc"));
+
+    // 5. Picking alpha-api on a conversation updates the default, and an in-progress draft keeps its own project
+    //    even if the user peeks at a beta-svc conversation before returning via New Conversation.
+    h.send(Msg::SetConversationProject(blank3, Some("alpha-api".into())));
+    assert_eq!(h.program().last_project.as_deref(), Some("alpha-api"));
+    h.type_text(w, "Draft question for alpha");
+    assert!(!h.program().conversation(blank3).unwrap().draft.text().trim().is_empty());
+    h.send(Msg::Show(Page::Conversation(beta_existing)));
+    assert_eq!(h.program().last_project.as_deref(), Some("beta-svc"));
+    h.send(Msg::NewConversation);
+    assert_eq!(current(&h), blank3);
+    assert_eq!(
+        h.program().conversation(blank3).unwrap().project.as_deref(),
+        Some("alpha-api"),
+        "non-empty draft must keep its project"
+    );
+
+    // 6. Deleting the remembered project clears last_project so a subsequent new conversation starts unassigned.
+    h.send(Msg::Send(blank3));
+    h.advance(Duration::from_secs(20));
+    h.send(Msg::Show(Page::Conversation(beta_existing)));
+    assert_eq!(h.program().last_project.as_deref(), Some("beta-svc"));
+    h.send(Msg::ProjectDeleteConfirm("beta-svc".into()));
+    assert_eq!(h.program().last_project, None);
+    h.send(Msg::NewConversation);
+    let blank4 = current(&h);
+    assert_eq!(h.program().conversation(blank4).unwrap().project, None);
+}

@@ -124,6 +124,11 @@ pub struct Conversation {
     pub desktop: bool,
     /// Project slug attached to this conversation, if any.
     pub project: Option<String>,
+    /// Revision of `Tasuke::last_project_rev` when the user explicitly set or
+    /// detached this conversation's project (keeps an explicit "No project"
+    /// choice on an empty conversation from snapping back until another
+    /// project is interacted with).
+    project_set_rev: Option<u64>,
     pub turn: Option<Turn>,
     /// True while `tasuke-daemon` (voice / CLI) is actively running a turn on
     /// this conversation's session.
@@ -157,6 +162,7 @@ impl Conversation {
             clipboard,
             desktop,
             project: None,
+            project_set_rev: None,
             turn: None,
             daemon_running: false,
             #[cfg(feature = "live")]
@@ -1032,6 +1038,11 @@ pub struct Tasuke {
     pub tables: Vec<TableItem>,
     pub snapshots: Vec<SnapshotItem>,
     pub projects: Vec<ProjectItem>,
+    /// Slug of the last project started or interacted with, used as the
+    /// default when starting a new conversation and persisted in `config.toml`.
+    pub last_project: Option<String>,
+    /// Monotonically incremented each time `last_project` is recorded or cleared.
+    last_project_rev: u64,
     pub project_picker: Option<ProjectPickerState>,
     pub project_filter: String,
     pub project_editor_open: bool,
@@ -1102,7 +1113,7 @@ pub const FIXTURES: &[&str] = &[
 ];
 
 impl Tasuke {
-    fn empty(backend: Backend, clock: Clock, fixed_clock: bool) -> Tasuke {
+    pub(crate) fn empty(backend: Backend, clock: Clock, fixed_clock: bool) -> Tasuke {
         Tasuke {
             backend,
             clock,
@@ -1134,6 +1145,8 @@ impl Tasuke {
             tables: Vec::new(),
             snapshots: Vec::new(),
             projects: Vec::new(),
+            last_project: None,
+            last_project_rev: 0,
             project_picker: None,
             project_filter: String::new(),
             project_editor_open: false,
@@ -1497,8 +1510,19 @@ impl Tasuke {
 
     /// The empty conversation New shows: the one there is, or a new one.
     pub(crate) fn new_conversation_id(&mut self) -> ConvId {
-        if let Some(c) = self.conversations.iter().find(|c| c.is_empty() && c.turn.is_none()) {
-            return c.id;
+        let default_project = self.default_new_conversation_project();
+        if let Some(existing_id) =
+            self.conversations.iter().rev().find(|c| c.is_empty() && c.turn.is_none()).map(|c| c.id)
+        {
+            let last_rev = self.last_project_rev;
+            if let Some(c) = self.conversation_mut(existing_id)
+                && c.draft.text().trim().is_empty()
+                && c.project_set_rev.is_none_or(|rev| rev < last_rev)
+            {
+                c.project = default_project;
+                c.project_set_rev = None;
+            }
+            return existing_id;
         }
         let default_vision = !self.backend.is_fixture();
         let default_clipboard = self.tools_panel.clipboard_default;
@@ -1509,7 +1533,11 @@ impl Tasuke {
             .map(|c| (c.act || default_auto, c.screen_vision, c.desktop))
             .unwrap_or((true, default_vision, false));
         let now = self.now();
-        self.add_conversation(now, act, default_auto, screen_vision, default_clipboard, desktop)
+        let id = self.add_conversation(now, act, default_auto, screen_vision, default_clipboard, desktop);
+        if let Some(c) = self.conversation_mut(id) {
+            c.project = default_project;
+        }
+        id
     }
 
     pub fn conversation(&self, id: ConvId) -> Option<&Conversation> {
@@ -1625,6 +1653,15 @@ impl Tasuke {
         self.projects.iter().find(|p| p.id == id).map(|p| p.name.as_str()).unwrap_or(id)
     }
 
+    pub fn has_project(&self, id: &str) -> bool {
+        self.projects.iter().any(|p| p.id == id)
+    }
+
+    /// Default project slug to attach when starting a new conversation.
+    pub fn default_new_conversation_project(&self) -> Option<String> {
+        self.last_project.as_ref().filter(|pid| self.loading || self.has_project(pid)).cloned()
+    }
+
     /// Bump a project's recency timestamp locally and persist to `memory.db`.
     pub fn touch_project(&mut self, id: &str) {
         let bumped = self.now().max(self.max_project_recency() + 1);
@@ -1634,6 +1671,90 @@ impl Tasuke {
         #[cfg(feature = "live")]
         if let Backend::Live(env) = &self.backend {
             crate::live::touch_project(env, id);
+        }
+    }
+
+    /// Remember `id` as the last project started or interacted with, bumping
+    /// its MRU recency and persisting `[window].last_project` across restarts.
+    pub(crate) fn record_last_project(&mut self, id: &str) {
+        let id = id.trim();
+        if id.is_empty() {
+            return;
+        }
+        self.touch_project(id);
+        if !self.loading && !self.has_project(id) {
+            return;
+        }
+        let changed = self.last_project.as_deref() != Some(id);
+        if changed {
+            self.last_project = Some(id.to_owned());
+        }
+        self.last_project_rev += 1;
+        #[cfg(feature = "live")]
+        if changed && let Backend::Live(env) = &self.backend {
+            crate::live::save_last_project(env, Some(id));
+        }
+    }
+
+    /// Sync project recency and remembered default project from a live daemon
+    /// event without redundantly writing back to `memory.db`.
+    #[cfg(feature = "live")]
+    pub(crate) fn record_last_project_from_daemon(&mut self, id: &str) {
+        let id = id.trim();
+        if id.is_empty() {
+            return;
+        }
+        let bumped = self.now().max(self.max_project_recency() + 1);
+        if let Some(p) = self.projects.iter_mut().find(|p| p.id == id) {
+            p.last_used = bumped;
+        }
+        if !self.loading && !self.has_project(id) {
+            return;
+        }
+        let changed = self.last_project.as_deref() != Some(id);
+        if changed {
+            self.last_project = Some(id.to_owned());
+        }
+        self.last_project_rev += 1;
+        if changed && let Backend::Live(env) = &self.backend {
+            crate::live::save_last_project(env, Some(id));
+        }
+    }
+
+    /// Reconcile `last_project` once disk projects and saved conversations
+    /// finish loading: drop deleted slugs, infer from the newest project
+    /// conversation on first run if unset, and sync untouched blank chats.
+    #[cfg(feature = "live")]
+    pub(crate) fn reconcile_last_project_after_load(&mut self) {
+        let mut persist_update = false;
+        if let Some(pid) = self.last_project.as_deref()
+            && !self.has_project(pid)
+        {
+            self.last_project = None;
+            self.last_project_rev += 1;
+            persist_update = true;
+        }
+        if self.last_project.is_none()
+            && let Some(pid) = self
+                .recent()
+                .into_iter()
+                .find_map(|c| c.project.as_ref().filter(|pid| self.has_project(pid)).cloned())
+        {
+            self.last_project = Some(pid);
+            self.last_project_rev += 1;
+        }
+        let default_project = self.default_new_conversation_project();
+        for c in &mut self.conversations {
+            if c.is_empty()
+                && c.turn.is_none()
+                && c.draft.text().trim().is_empty()
+                && c.project_set_rev.is_none()
+            {
+                c.project = default_project.clone();
+            }
+        }
+        if persist_update && let Backend::Live(env) = &self.backend {
+            crate::live::save_last_project(env, self.last_project.as_deref());
         }
     }
 
@@ -1728,6 +1849,13 @@ impl Tasuke {
             self.tables = snap.tables;
             self.snapshots = snap.snapshots;
             self.projects = snap.projects;
+            if let Some(pid) = self.last_project.as_deref()
+                && !self.has_project(pid)
+            {
+                self.last_project = None;
+                self.last_project_rev += 1;
+                crate::live::save_last_project(env, None);
+            }
         }
         let _ = cx;
     }
@@ -1973,43 +2101,49 @@ impl Tasuke {
             ModelState::NoAccount(p) => Some(p.company()),
             _ => None,
         };
-        let Some(c) = self.conversation_mut(id) else { return };
-        if c.turn.is_some() || c.daemon_running || c.transcript.busy {
-            return;
+        let active_project = {
+            let Some(c) = self.conversation_mut(id) else { return };
+            if c.turn.is_some() || c.daemon_running || c.transcript.busy {
+                return;
+            }
+            if c.title.is_empty() {
+                c.title = title_of(&text);
+            }
+            c.transcript.user(&text, now);
+            c.draft = EditorContent::new("");
+            c.sent += 1;
+            c.updated = now;
+            c.project.clone()
+        };
+        if let Some(pid) = active_project {
+            self.record_last_project(&pid);
         }
-        if c.title.is_empty() {
-            c.title = title_of(&text);
-        }
-        c.transcript.user(&text, now);
-        c.draft = EditorContent::new("");
-        c.sent += 1;
-        c.updated = now;
-        let active_project = c.project.clone();
         if missing {
-            c.transcript.apply(
-                Event::Notice {
-                    level: Level::Warning,
-                    text: "No model is downloaded yet. Choose one in Models, and it will answer.".into(),
-                },
-                now,
-            );
+            if let Some(c) = self.conversation_mut(id) {
+                c.transcript.apply(
+                    Event::Notice {
+                        level: Level::Warning,
+                        text: "No model is downloaded yet. Choose one in Models, and it will answer.".into(),
+                    },
+                    now,
+                );
+            }
             return;
         }
         if let Some(company) = no_account {
-            c.transcript.apply(
-                Event::Notice {
-                    level: Level::Warning,
-                    text: format!(
-                        "Tasuke uses a {company} model, but no {company} account is connected. Connect it in \
-                         Models, or choose a model on this computer."
-                    ),
-                },
-                now,
-            );
+            if let Some(c) = self.conversation_mut(id) {
+                c.transcript.apply(
+                    Event::Notice {
+                        level: Level::Warning,
+                        text: format!(
+                            "Tasuke uses a {company} model, but no {company} account is connected. Connect it in \
+                             Models, or choose a model on this computer."
+                        ),
+                    },
+                    now,
+                );
+            }
             return;
-        }
-        if let Some(pid) = active_project {
-            self.touch_project(&pid);
         }
         match &self.backend {
             Backend::Fixture => {
@@ -2316,6 +2450,11 @@ impl Tasuke {
                     self.voice.shortcut_conflict = None;
                 }
                 self.page = page;
+                if let Page::Conversation(cid) = page
+                    && let Some(pid) = self.conversation(cid).and_then(|c| c.project.clone())
+                {
+                    self.record_last_project(&pid);
+                }
                 #[cfg(feature = "live")]
                 if page == Page::Voice && matches!(self.backend, Backend::Live(_)) {
                     cx.spawn(|| Msg::VoiceStatusPolled(Box::new(crate::live::poll_voice())));
@@ -2370,6 +2509,9 @@ impl Tasuke {
                 if self.conversation(id).is_none_or(|c| c.turn.is_some() || c.daemon_running) {
                     return;
                 }
+                if let Some(pid) = self.conversation(id).and_then(|c| c.project.clone()) {
+                    self.record_last_project(&pid);
+                }
                 if self.chip.state == ModelState::Asleep || self.chip.state == ModelState::Off {
                     self.chip.state = ModelState::Loading;
                 }
@@ -2385,8 +2527,15 @@ impl Tasuke {
                 }
             }
             Msg::Decide(id, call, decision) => {
+                let (sent, active_project) = {
+                    let Some(c) = self.conversation_mut(id) else { return };
+                    let Some(sent) = c.transcript.decide(&call, decision) else { return };
+                    (sent, c.project.clone())
+                };
+                if let Some(pid) = active_project {
+                    self.record_last_project(&pid);
+                }
                 let Some(c) = self.conversation_mut(id) else { return };
-                let Some(sent) = c.transcript.decide(&call, decision) else { return };
                 match c.turn.as_mut() {
                     Some(Turn::Script(p)) => {
                         p.decide(&call, &sent);
@@ -3298,6 +3447,14 @@ impl Tasuke {
                         crate::live::set_conversation_project(self, cid, None);
                     }
                 }
+                if self.last_project.as_deref() == Some(id.as_str()) {
+                    self.last_project = None;
+                    self.last_project_rev += 1;
+                    #[cfg(feature = "live")]
+                    if let Backend::Live(env) = &self.backend {
+                        crate::live::save_last_project(env, None);
+                    }
+                }
                 if self.memory_scope_filter.as_deref() == Some(id.as_str()) {
                     self.memory_scope_filter = None;
                 }
@@ -3309,7 +3466,8 @@ impl Tasuke {
             }
             Msg::NewProjectConversation(project_id) => {
                 self.project_picker = None;
-                self.touch_project(&project_id);
+                self.record_last_project(&project_id);
+                let set_rev = self.last_project_rev;
                 let default_vision = !self.backend.is_fixture();
                 let default_clipboard = self.tools_panel.clipboard_default;
                 let default_auto = self.tools_panel.auto_approve_default;
@@ -3322,16 +3480,19 @@ impl Tasuke {
                 let id = self.add_conversation(now, act, default_auto, screen_vision, default_clipboard, desktop);
                 if let Some(c) = self.conversation_mut(id) {
                     c.project = Some(project_id);
+                    c.project_set_rev = Some(set_rev);
                 }
                 self.page = Page::Conversation(id);
                 cx.focus("composer");
             }
             Msg::SetConversationProject(conv_id, project_id) => {
                 if let Some(pid) = project_id.as_deref() {
-                    self.touch_project(pid);
+                    self.record_last_project(pid);
                 }
+                let set_rev = self.last_project_rev;
                 if let Some(c) = self.conversation_mut(conv_id) {
                     c.project = project_id.clone();
+                    c.project_set_rev = Some(set_rev);
                 }
                 #[cfg(feature = "live")]
                 if let Backend::Live(_) = &self.backend {
@@ -3753,28 +3914,33 @@ impl Tasuke {
                     cx.spawn(move || Msg::VoiceActionDone(crate::live::test_vision(full_screen)));
                 }
             },
-            Msg::VoicePinConversation(id) => match &self.backend {
-                Backend::Fixture => {
-                    if self.conversation(id).is_some_and(|c| !c.is_empty()) {
-                        self.voice.voice_session = Some(format!("conv-{}", id.0));
-                        self.voice.notice = Some("Pinned voice turns to this conversation.".into());
-                        self.voice.notice_is_error = false;
-                        self.voice.notice_in_speech = false;
+            Msg::VoicePinConversation(id) => {
+                if let Some(pid) = self.conversation(id).and_then(|c| c.project.clone()) {
+                    self.record_last_project(&pid);
+                }
+                match &self.backend {
+                    Backend::Fixture => {
+                        if self.conversation(id).is_some_and(|c| !c.is_empty()) {
+                            self.voice.voice_session = Some(format!("conv-{}", id.0));
+                            self.voice.notice = Some("Pinned voice turns to this conversation.".into());
+                            self.voice.notice_is_error = false;
+                            self.voice.notice_in_speech = false;
+                        }
+                    }
+                    #[cfg(feature = "live")]
+                    Backend::Live(_) => {
+                        let Some(sid) = self
+                            .conversation(id)
+                            .and_then(|c| c.session.as_ref())
+                            .map(|s| s.id().as_str().to_owned())
+                        else {
+                            return;
+                        };
+                        self.voice.voice_session = Some(sid.clone());
+                        cx.spawn(move || Msg::VoiceActionDone(crate::live::set_voice_session(Some(sid))));
                     }
                 }
-                #[cfg(feature = "live")]
-                Backend::Live(_) => {
-                    let Some(sid) = self
-                        .conversation(id)
-                        .and_then(|c| c.session.as_ref())
-                        .map(|s| s.id().as_str().to_owned())
-                    else {
-                        return;
-                    };
-                    self.voice.voice_session = Some(sid.clone());
-                    cx.spawn(move || Msg::VoiceActionDone(crate::live::set_voice_session(Some(sid))));
-                }
-            },
+            }
             Msg::VoiceNewSession => match &self.backend {
                 Backend::Fixture => {
                     self.voice.voice_session = None;

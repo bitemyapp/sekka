@@ -217,6 +217,7 @@ pub fn load(t: &mut Tasuke) {
         config.agent.clipboard,
         config.tools.clone(),
     );
+    t.last_project = read_last_project(&config);
     t.loading = true;
     let id = t.new_conversation_id();
     t.page = crate::app::Page::Conversation(id);
@@ -428,11 +429,13 @@ pub fn loaded(t: &mut Tasuke, l: Loaded, cx: &mut Cx<Msg>) {
     }
     // If Tasuke was opened directly while a daemon/voice turn is running (e.g.
     // to answer an approval prompt from the HUD), jump straight to it.
+    let mut jumped_to_active = None;
     if let Some(id) = active_daemon_conv {
         let on_blank = matches!(t.page, crate::app::Page::Conversation(cur)
             if t.conversation(cur).is_some_and(|c| c.is_empty() && c.draft.text().trim().is_empty()));
         if on_blank {
             t.page = crate::app::Page::Conversation(id);
+            jumped_to_active = Some(id);
         }
     }
     t.notes = l.memory.notes;
@@ -441,6 +444,12 @@ pub fn loaded(t: &mut Tasuke, l: Loaded, cx: &mut Cx<Msg>) {
     t.snapshots = l.memory.snapshots;
     t.projects = l.memory.projects;
     t.loading = false;
+    if let Some(id) = jumped_to_active
+        && let Some(pid) = t.conversation(id).and_then(|c| c.project.clone())
+    {
+        t.record_last_project_from_daemon(&pid);
+    }
+    t.reconcile_last_project_after_load();
     let _ = cx;
 }
 
@@ -522,7 +531,7 @@ pub fn on_daemon_event(t: &mut Tasuke, ev: tasuke_daemon::DaemonEvent, cx: &mut 
         DaemonEvent::TurnPrompt { session_id, text, at, source, .. } => {
             let Some(id) = ensure_session_conv(t, &session_id, true) else { return };
             let now = t.now();
-            if let Some(c) = t.conversation_mut(id) {
+            let active_project = if let Some(c) = t.conversation_mut(id) {
                 if c.turn.is_some() {
                     return;
                 }
@@ -539,6 +548,12 @@ pub fn on_daemon_event(t: &mut Tasuke, ev: tasuke_daemon::DaemonEvent, cx: &mut 
                 }
                 c.sent += 1;
                 c.updated = now;
+                c.project.clone()
+            } else {
+                None
+            };
+            if let Some(pid) = active_project {
+                t.record_last_project_from_daemon(&pid);
             }
             if source == TurnSource::Voice {
                 focus_if_blank(t, id);
@@ -622,10 +637,7 @@ pub fn on_daemon_event(t: &mut Tasuke, ev: tasuke_daemon::DaemonEvent, cx: &mut 
         }
         DaemonEvent::SessionProjectChanged { session_id, project_id } => {
             if let Some(pid) = project_id.as_deref() {
-                let bumped = t.now().max(t.projects.iter().map(|p| p.last_used).max().unwrap_or(0) + 1);
-                if let Some(p) = t.projects.iter_mut().find(|p| p.id == pid) {
-                    p.last_used = bumped;
-                }
+                t.record_last_project_from_daemon(pid);
             }
             if let Some(c) = t.conversations.iter_mut().find(|c| c.session.as_ref().is_some_and(|s| s.id() == &session_id)) {
                 c.project = project_id;
@@ -988,6 +1000,57 @@ pub fn touch_project(env: &Env, id: &str) {
         && let Err(e) = m.touch_project(id)
     {
         log::warn!("updating project recency for {id}: {e}");
+    }
+}
+
+/// Read the last-used project slug from `[window].last_project` in `config.toml`.
+pub(crate) fn read_last_project(config: &Config) -> Option<String> {
+    config
+        .other
+        .get("window")
+        .and_then(|v| v.as_table())
+        .and_then(|w| w.get("last_project"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+/// Persist (or clear) `[window].last_project` in `config.toml` without
+/// clobbering malformed files or other config sections.
+pub fn save_last_project(env: &Env, project: Option<&str>) {
+    let mut cfg = match env.load_config_checked() {
+        Ok(c) => c,
+        Err(e) => {
+            log::warn!("saving last_project: {e}");
+            return;
+        }
+    };
+    let clean = project.map(str::trim).filter(|s| !s.is_empty());
+    match clean {
+        Some(pid) => {
+            let win = cfg
+                .other
+                .entry("window".to_owned())
+                .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+            if !win.is_table() {
+                *win = toml::Value::Table(toml::Table::new());
+            }
+            if let Some(tbl) = win.as_table_mut() {
+                tbl.insert("last_project".to_owned(), toml::Value::String(pid.to_owned()));
+            }
+        }
+        None => {
+            if let Some(tbl) = cfg.other.get_mut("window").and_then(|v| v.as_table_mut()) {
+                tbl.remove("last_project");
+                if tbl.is_empty() {
+                    cfg.other.remove("window");
+                }
+            }
+        }
+    }
+    if let Err(e) = cfg.save(&env.paths) {
+        log::warn!("saving last_project: {e}");
     }
 }
 
@@ -1743,6 +1806,92 @@ mod tests {
         let err = save_tools(&env, true, false, &tasuke_models::ToolsConfig::default()).unwrap_err();
         assert!(err.contains("Refusing to overwrite malformed"), "{err}");
         assert_eq!(std::fs::read_to_string(paths.config_file()).unwrap(), broken);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn last_project_persists_in_config_and_reconciles_on_load() {
+        use crate::app::{Page, ProjectItem};
+        use crate::time::Clock;
+
+        let dir = std::env::temp_dir().join(format!("tasuke-live-last-project-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let paths = Paths::under(&dir);
+        std::fs::create_dir_all(&paths.config_dir).unwrap();
+        std::fs::write(paths.config_file(), "[agent]\nclipboard = true\n").unwrap();
+
+        let mk_env = || Env {
+            data: agent::DataDir::new(dir.join("data")),
+            server: tasuke_models::Server::new(&paths, &Config::default()),
+            paths: paths.clone(),
+        };
+
+        // 1. Persisting [window].last_project keeps existing sections intact and round-trips through load().
+        let env = mk_env();
+        save_last_project(&env, Some("sekka-os"));
+        let cfg = env.config();
+        assert!(cfg.agent.clipboard, "other sections preserved");
+        assert_eq!(read_last_project(&cfg).as_deref(), Some("sekka-os"));
+
+        let mut app = Tasuke::empty(Backend::Live(mk_env()), Clock::system(), false);
+        load(&mut app);
+        assert_eq!(app.last_project.as_deref(), Some("sekka-os"));
+        let Page::Conversation(start_id) = app.page else { panic!("expected startup conversation") };
+        assert_eq!(app.conversation(start_id).unwrap().project.as_deref(), Some("sekka-os"));
+
+        // Reconciling when sekka-os exists keeps it on the startup blank conversation.
+        app.projects = vec![
+            ProjectItem {
+                id: "sekka-os".into(),
+                name: "Sekka OS".into(),
+                paths: Vec::new(),
+                description: String::new(),
+                last_used: 100,
+            },
+            ProjectItem {
+                id: "other".into(),
+                name: "Other".into(),
+                paths: Vec::new(),
+                description: String::new(),
+                last_used: 200,
+            },
+        ];
+        app.loading = false;
+        app.reconcile_last_project_after_load();
+        assert_eq!(app.last_project.as_deref(), Some("sekka-os"));
+        assert_eq!(app.conversation(start_id).unwrap().project.as_deref(), Some("sekka-os"));
+
+        // 2. When [window].last_project is unset, reconcile infers the newest saved project conversation.
+        save_last_project(&env, None);
+        assert_eq!(read_last_project(&env.config()), None);
+        let mut fresh = Tasuke::empty(Backend::Live(mk_env()), Clock::system(), false);
+        load(&mut fresh);
+        let Page::Conversation(fresh_blank) = fresh.page else { panic!() };
+        assert_eq!(fresh.conversation(fresh_blank).unwrap().project, None);
+        let old_cid = fresh.add_conversation(1_000, true, false, true, false, false);
+        fresh.conversation_mut(old_cid).unwrap().transcript.user("old", 1_000);
+        fresh.conversation_mut(old_cid).unwrap().project = Some("sekka-os".into());
+        let new_cid = fresh.add_conversation(2_000, true, false, true, false, false);
+        fresh.conversation_mut(new_cid).unwrap().transcript.user("new", 2_000);
+        fresh.conversation_mut(new_cid).unwrap().project = Some("other".into());
+        fresh.projects = app.projects.clone();
+        fresh.loading = false;
+        fresh.reconcile_last_project_after_load();
+        assert_eq!(fresh.last_project.as_deref(), Some("other"));
+        assert_eq!(fresh.conversation(fresh_blank).unwrap().project.as_deref(), Some("other"));
+
+        // 3. Stale [window].last_project pointing to a deleted project is cleared from config and blank chat.
+        save_last_project(&env, Some("deleted-proj"));
+        let mut stale = Tasuke::empty(Backend::Live(mk_env()), Clock::system(), false);
+        load(&mut stale);
+        let Page::Conversation(stale_blank) = stale.page else { panic!() };
+        stale.projects = vec![app.projects[0].clone()];
+        stale.loading = false;
+        stale.reconcile_last_project_after_load();
+        assert_eq!(stale.last_project, None);
+        assert_eq!(stale.conversation(stale_blank).unwrap().project, None);
+        assert_eq!(read_last_project(&env.config()), None);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
