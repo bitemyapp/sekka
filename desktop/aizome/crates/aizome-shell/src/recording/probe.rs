@@ -121,10 +121,6 @@ fn output_of(prog: &str, args: &[&str]) -> Option<String> {
         // No desktop portal: gpu-screen-recorder would open a screencast
         // session to see whether it may use one.
         .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent/aizome-probe")
-        // No X11 display: gpu-screen-recorder --info otherwise connects to
-        // DISPLAY and wakes lazy Xwayland at every login while producing
-        // identical Wayland/KMS output without it.
-        .env_remove("DISPLAY")
         .spawn()
         .ok()?;
     let mut stdout = child.stdout.take()?;
