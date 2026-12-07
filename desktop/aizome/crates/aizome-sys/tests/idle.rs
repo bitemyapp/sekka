@@ -63,7 +63,9 @@ fn idle_dbus_watchers_do_not_poll_and_exit_promptly_on_drop() {
     let after = matching_threads("aizome-sys ");
 
     for (tid, (comm, sw0)) in &before {
-        let sw1 = after.get(tid).map_or(*sw0, |(_, s)| *s);
+        let (_, sw1) = after
+            .get(tid)
+            .unwrap_or_else(|| panic!("idle thread {comm} (tid {tid}) exited early during 800 ms window"));
         let delta = sw1.saturating_sub(*sw0);
         assert_eq!(delta, 0, "idle thread {comm} (tid {tid}) woke {delta} times in 800 ms");
     }
@@ -128,11 +130,17 @@ fn backlight_and_audio_watchers_do_not_poll_when_idle_or_absent() {
     let audio_after = matching_threads("aizome-sys audi");
 
     for (tid, (comm, sw0)) in &bl_before {
-        let delta = bl_after.get(tid).map_or(*sw0, |(_, s)| *s).saturating_sub(*sw0);
+        let (_, sw1) = bl_after
+            .get(tid)
+            .unwrap_or_else(|| panic!("idle thread {comm} (tid {tid}) exited early during 800 ms window"));
+        let delta = sw1.saturating_sub(*sw0);
         assert_eq!(delta, 0, "idle thread {comm} woke {delta} times in 800 ms");
     }
     for (tid, (comm, sw0)) in &audio_before {
-        let delta = audio_after.get(tid).map_or(*sw0, |(_, s)| *s).saturating_sub(*sw0);
+        let (_, sw1) = audio_after
+            .get(tid)
+            .unwrap_or_else(|| panic!("idle thread {comm} (tid {tid}) exited early during 800 ms window"));
+        let delta = sw1.saturating_sub(*sw0);
         assert_eq!(delta, 0, "idle thread {comm} woke {delta} times in 800 ms (expected single backoff wait)");
     }
 

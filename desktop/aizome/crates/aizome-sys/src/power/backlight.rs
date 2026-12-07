@@ -121,6 +121,7 @@ pub struct Backlight {
     session: Arc<Mutex<Option<String>>>,
     root: PathBuf,
     model: Arc<Model<BacklightState>>,
+    sync: Arc<Mutex<u64>>,
     stop: Stop,
 }
 
@@ -141,17 +142,19 @@ impl Backlight {
         let devices = read(&root);
         let has_devices = !devices.is_empty() && !files.is_empty();
         let model = Arc::new(Model::new(BacklightState { devices }, wake));
+        let sync = Arc::new(Mutex::new(0u64));
         let stop = Stop::default();
         let session = Arc::new(Mutex::new(session));
         if has_devices {
             let model = model.clone();
             let root = root.clone();
+            let sync = sync.clone();
             let stop = stop.clone();
             let _ = std::thread::Builder::new()
                 .name("aizome-sys backlight".into())
-                .spawn(move || watch(&root, files, &model, &stop));
+                .spawn(move || watch(&root, files, &model, &sync, &stop));
         }
-        Backlight { bus, session, root, model, stop }
+        Backlight { bus, session, root, model, sync, stop }
     }
 
     /// Whether there is a backlight to control.
@@ -161,6 +164,7 @@ impl Backlight {
 
     /// Re-read the levels now.
     pub fn refresh(&self) {
+        let _guard = lock(&self.sync);
         self.model.set_if_changed(BacklightState { devices: read(&self.root) });
     }
 
@@ -213,16 +217,23 @@ impl Backlight {
             Ok(session) => session,
             Err(error) => return Task::ready(Err(error)),
         };
-        self.model.update(|state| {
-            if let Some(d) = state.devices.iter_mut().find(|d| d.name == device.name) {
-                d.brightness = level;
-            }
-        });
+        let ticket = {
+            let mut seq = lock(&self.sync);
+            *seq = seq.wrapping_add(1);
+            self.model.update(|state| {
+                if let Some(d) = state.devices.iter_mut().find(|d| d.name == device.name) {
+                    d.brightness = level;
+                }
+            });
+            *seq
+        };
         let fraction = BacklightDevice { brightness: level, ..device.clone() }.fraction();
+        let (task, done) = Task::pending(self.model.wake());
         let model = self.model.clone();
         let root = self.root.clone();
-        Task::spawn("backlight", &self.model.wake(), move || {
-            if let Err(err) = bus.call_with::<_, ()>(
+        let sync = self.sync.clone();
+        let spawned = std::thread::Builder::new().name("aizome-sys backlight".into()).spawn(move || {
+            let result = match bus.call_with::<_, ()>(
                 Opts::QUERY,
                 LOGIN1,
                 &session,
@@ -230,11 +241,25 @@ impl Backlight {
                 "SetBrightness",
                 &("backlight", device.name.as_str(), level),
             ) {
-                model.set_if_changed(BacklightState { devices: read(&root) });
-                return Err(err);
+                Ok(()) => Ok(fraction),
+                Err(err) => {
+                    let seq = lock(&sync);
+                    if *seq == ticket {
+                        model.set_if_changed(BacklightState { devices: read(&root) });
+                    }
+                    Err(err)
+                }
+            };
+            done.finish(result);
+        });
+        if let Err(error) = spawned {
+            let seq = lock(&self.sync);
+            if *seq == ticket {
+                self.model.set_if_changed(BacklightState { devices: read(&self.root) });
             }
-            Ok(fraction)
-        })
+            return Task::ready(Err(Error::Failed(format!("could not start a thread: {error}"))));
+        }
+        task
     }
 }
 
@@ -268,7 +293,7 @@ fn open_and_arm(root: &Path) -> Vec<std::fs::File> {
 }
 
 /// Re-read on each kernel notification; block until then or `stop`.
-fn watch(root: &Path, mut files: Vec<std::fs::File>, model: &Model<BacklightState>, stop: &Stop) {
+fn watch(root: &Path, mut files: Vec<std::fs::File>, model: &Model<BacklightState>, sync: &Mutex<u64>, stop: &Stop) {
     let stop_fd = stop.fd();
     while !stop.stopped() {
         let mut fds = Vec::with_capacity(files.len() + 1);
@@ -293,7 +318,10 @@ fn watch(root: &Path, mut files: Vec<std::fs::File>, model: &Model<BacklightStat
         // Re-arm sysfs notifications before reading the published snapshot so
         // any change after arming stays pending for the next `poll`.
         files = open_and_arm(root);
-        model.set_if_changed(BacklightState { devices: read(root) });
+        {
+            let _guard = lock(sync);
+            model.set_if_changed(BacklightState { devices: read(root) });
+        }
         if files.is_empty() {
             return;
         }

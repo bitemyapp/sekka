@@ -472,6 +472,7 @@ fn backlight_steps_through_logind() {
     backlight.set_fraction("intel_backlight", 0.0).wait().unwrap();
     assert_eq!(log.lock().unwrap().brightness.last().unwrap().2, 0);
     assert!(backlight.set_brightness("nonexistent", 3).wait().is_err());
+    drop(backlight);
     std::fs::remove_dir_all(&root).unwrap();
 }
 
@@ -493,6 +494,7 @@ fn failed_backlight_apply_reconciles_model_from_sysfs() {
     );
     assert!(backlight.step(0.05).wait().is_err());
     assert_eq!(backlight.snapshot().devices[0].brightness, 248);
+    drop(backlight);
     std::fs::remove_dir_all(&root).unwrap();
 }
 
