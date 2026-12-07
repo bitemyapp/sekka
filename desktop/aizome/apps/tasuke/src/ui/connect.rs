@@ -94,17 +94,43 @@ pub fn view(app: &Tasuke, c: &Connect) -> Element<Msg> {
         let sub_connected =
             matches!(app.models.account(CloudProvider::OpenAi), Account::Subscription { plan_usage: true, .. });
         let sub_card = if c.step == ConnectStep::WaitingBrowser {
-            column![
-                text("ChatGPT subscription").size(13.0).weight(600.0),
+            let mut waiting_rows: Vec<Element<Msg>> = vec![
+                text("ChatGPT subscription").size(13.0).weight(600.0).into(),
                 row![
                     progress_indeterminate().width(90.0),
                     text("Finish signing in with ChatGPT in your browser…").size(12.5).role(Role::Text2),
                 ]
                 .spacing(8.0)
-                .align(Align::Center),
-            ]
-            .spacing(8.0)
-            .width(Fill)
+                .align(Align::Center)
+                .into(),
+            ];
+            if let Some(url) = &c.auth_url {
+                waiting_rows.push(
+                    text("If your browser didn't open automatically, open or copy the sign-in link below.")
+                        .size(11.5)
+                        .role(Role::Text3)
+                        .wrap()
+                        .into(),
+                );
+                waiting_rows.push(
+                    row![
+                        button("Open in browser")
+                            .icon(Icon::ExternalLink)
+                            .compact()
+                            .on_press(Msg::OpenLink(url.clone()))
+                            .id("connect-chatgpt-open"),
+                        button("Copy sign-in link")
+                            .icon(Icon::Copy)
+                            .compact()
+                            .on_press(Msg::Copy(url.clone()))
+                            .id("connect-chatgpt-copy"),
+                    ]
+                    .spacing(8.0)
+                    .align(Align::Center)
+                    .into(),
+                );
+            }
+            column_of(waiting_rows).spacing(8.0).width(Fill)
         } else if sub_connected {
             column![
                 row![

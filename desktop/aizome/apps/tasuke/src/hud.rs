@@ -6,9 +6,6 @@
 //! input region (`set_input_region(window, Some(Vec::new()))`), so mouse clicks
 //! and keyboard focus pass straight through to fullscreen/borderless games.
 
-use std::fs::{File, OpenOptions};
-use std::io::Write;
-use std::os::unix::io::AsRawFd;
 use std::path::PathBuf;
 use std::thread;
 use std::time::Duration;
@@ -17,6 +14,7 @@ use aizome_kit::prelude::*;
 use aizome_kit::{Anchors, KeyboardInteractivity, Layer, LayerOptions, Margins, row};
 use tasuke_agent::{Event, Level};
 use tasuke_daemon::{DaemonClient, DaemonEvent, VoiceState, default_socket_path};
+pub use tasuke_daemon::{HudInstanceLock, acquire_hud_lock, hud_pid_path, running_hud_pid, stop_running_hud};
 
 pub const HUD_WIDTH: f64 = 380.0;
 pub const HUD_COMPACT_HEIGHT: f64 = 58.0;
@@ -24,79 +22,6 @@ pub const HUD_MAX_HEIGHT: f64 = 292.0;
 const AUTO_HIDE_REPLY: Duration = Duration::from_secs(6);
 const AUTO_HIDE_ALERT: Duration = Duration::from_secs(8);
 const MAX_REPLY_CHARS: usize = 320;
-
-/// Path to the single-instance Jarvis HUD PID/lock file.
-pub fn hud_pid_path() -> PathBuf {
-    std::env::var_os("XDG_RUNTIME_DIR")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .unwrap_or_else(|| PathBuf::from("/tmp"))
-        .join("tasuke")
-        .join("hud.pid")
-}
-
-/// Exclusive advisory lock ensuring only one `--hud` overlay runs per user.
-pub struct HudInstanceLock {
-    _file: File,
-    path: PathBuf,
-}
-
-impl Drop for HudInstanceLock {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
-    }
-}
-
-/// Acquire the single-instance HUD lock and record our PID. Returns `None` if
-/// another `aizome-tasuke --hud` instance already holds the lock.
-pub fn acquire_hud_lock() -> Option<HudInstanceLock> {
-    let path = hud_pid_path();
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let mut file = OpenOptions::new().create(true).read(true).write(true).open(&path).ok()?;
-    // SAFETY: `file.as_raw_fd()` is an open descriptor owned by `file`.
-    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-    if rc != 0 {
-        return None;
-    }
-    let _ = file.set_len(0);
-    let _ = write!(file, "{}", std::process::id());
-    let _ = file.flush();
-    Some(HudInstanceLock { _file: file, path })
-}
-
-/// Return the PID of a live single-instance HUD process, if one is running.
-pub fn running_hud_pid() -> Option<u32> {
-    let path = hud_pid_path();
-    let file = OpenOptions::new().read(true).write(true).open(&path).ok()?;
-    // Try non-blocking lock: if EWOULDBLOCK, a live HUD holds it!
-    // SAFETY: `file.as_raw_fd()` is valid for this call.
-    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-    if rc == 0 {
-        // Stale PID file — unlock immediately and ignore.
-        unsafe {
-            libc::flock(file.as_raw_fd(), libc::LOCK_UN);
-        }
-        return None;
-    }
-    let raw = std::fs::read_to_string(&path).ok()?;
-    raw.trim().parse::<u32>().ok().filter(|&pid| pid > 1)
-}
-
-/// Stop the running HUD overlay cleanly with `SIGTERM`, returning `true` if a
-/// live HUD process was signalled.
-pub fn stop_running_hud() -> bool {
-    let Some(pid) = running_hud_pid() else {
-        return false;
-    };
-    // SAFETY: sending SIGTERM to our own user's recorded HUD PID.
-    let ok = unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) == 0 };
-    if ok {
-        let _ = std::fs::remove_file(hud_pid_path());
-    }
-    ok
-}
 
 #[derive(Clone, Debug)]
 pub enum HudMsg {
@@ -256,11 +181,34 @@ impl HudState {
         }
     }
 
+    /// Reset active state when the daemon connection drops so the HUD never
+    /// stays frozen over a game in "Thinking…" or "Listening" state.
+    pub fn on_disconnected(&mut self) -> Option<Duration> {
+        self.connected = false;
+        if self.visible && self.voice_state != VoiceState::Idle {
+            self.voice_state = VoiceState::Idle;
+            self.tool_note = None;
+            self.notice = Some("Background service disconnected.".into());
+            self.hide_generation += 1;
+            Some(AUTO_HIDE_REPLY)
+        } else if self.visible {
+            self.hide_generation += 1;
+            Some(AUTO_HIDE_REPLY)
+        } else {
+            self.voice_state = VoiceState::Idle;
+            None
+        }
+    }
+
     pub fn try_auto_hide(&mut self, generation: u64) -> bool {
         if self.hide_generation == generation && self.voice_state == VoiceState::Idle {
             self.visible = false;
             self.vision_badge = None;
+            self.prompt = None;
+            self.reply.clear();
             self.tool_note = None;
+            self.notice = None;
+            self.alert = None;
             true
         } else {
             false
@@ -275,8 +223,17 @@ impl HudState {
             || self.notice.is_some()
     }
 
+    pub fn has_turn_content(&self) -> bool {
+        !self.reply.trim().is_empty()
+            || self.prompt.is_some()
+            || self.tool_note.is_some()
+            || self.notice.is_some()
+    }
+
     pub fn pill(&self) -> (Icon, Role, &'static str) {
-        if let Some((level, _, _)) = &self.alert {
+        if let Some((level, _, _)) = &self.alert
+            && (self.voice_state == VoiceState::Idle || !self.has_turn_content())
+        {
             return match level {
                 Level::Warning => (Icon::CircleAlert, Role::Warning, "Alert"),
                 Level::Info => (Icon::Bell, Role::Accent, "Update"),
@@ -299,36 +256,39 @@ impl HudState {
     }
 
     /// Estimated height in points that fits the current HUD content without
-    /// clipping the newest text at the bottom.
+    /// clipping the newest text at the bottom or leaving excessive dead space.
     pub fn preferred_height(&self) -> f64 {
         if !self.has_body() {
             return HUD_COMPACT_HEIGHT;
         }
-        // Padding (24) + header row (~22) + subtle breathing margin (12).
-        let mut h = 58.0;
+        // Padding (24) + header row (~18) + small safety slack (6).
+        let mut h = 48.0;
         let line_count = |s: &str, chars_per_line: usize| -> f64 {
             let n = s.chars().count();
             n.div_ceil(chars_per_line).max(1) as f64
         };
         if let Some((_, title, body)) = &self.alert {
-            h += 6.0 + line_count(title, 44) * 18.0;
-            h += 6.0 + line_count(body, 48) * 17.5;
-        } else {
-            if let Some(prompt) = &self.prompt {
-                h += 6.0 + line_count(prompt, 48) * 16.5;
-            }
-            if let Some(tool) = &self.tool_note {
-                h += 6.0 + line_count(tool, 48) * 16.5;
-            }
-            if !self.reply.trim().is_empty() {
-                let shown = tail_chars(self.reply.trim(), MAX_REPLY_CHARS);
-                h += 6.0 + line_count(&shown, 44) * 18.5;
-            }
-            if let Some(notice) = &self.notice {
-                h += 6.0 + line_count(notice, 46) * 17.5;
+            if self.has_turn_content() {
+                h += 22.0 + line_count(title, 48) * 16.0 + line_count(body, 52) * 15.5;
+            } else {
+                h += 6.0 + line_count(title, 50) * 17.5;
+                h += 6.0 + line_count(body, 54) * 16.5;
             }
         }
-        h.clamp(HUD_COMPACT_HEIGHT + 36.0, HUD_MAX_HEIGHT).ceil()
+        if let Some(prompt) = &self.prompt {
+            h += 6.0 + line_count(prompt, 54) * 16.0;
+        }
+        if let Some(tool) = &self.tool_note {
+            h += 6.0 + line_count(tool, 54) * 16.0;
+        }
+        if !self.reply.trim().is_empty() {
+            let shown = tail_chars(self.reply.trim(), MAX_REPLY_CHARS);
+            h += 6.0 + line_count(&shown, 52) * 17.5;
+        }
+        if let Some(notice) = &self.notice {
+            h += 6.0 + line_count(notice, 50) * 17.0;
+        }
+        h.clamp(HUD_COMPACT_HEIGHT + 24.0, HUD_MAX_HEIGHT).ceil()
     }
 }
 
@@ -425,8 +385,14 @@ impl Program for HudApp {
 
     fn update(&mut self, msg: HudMsg, cx: &mut Cx<HudMsg>) {
         match msg {
-            HudMsg::Connected(c) => {
-                self.state.connected = c;
+            HudMsg::Connected(true) => {
+                self.state.connected = true;
+            }
+            HudMsg::Connected(false) => {
+                if let Some(delay) = self.state.on_disconnected() {
+                    cx.after(delay, HudMsg::AutoHide(self.state.hide_generation));
+                }
+                self.sync_window(cx);
             }
             HudMsg::Daemon(ev) => {
                 if let Some(delay) = self.state.apply(ev) {
@@ -466,23 +432,46 @@ pub fn render_hud_card<M: 'static>(state: &HudState) -> Element<M> {
     let header = aizome_kit::widgets::layout::row(header_items).spacing(8.0);
 
     let mut body_rows: Vec<Element<M>> = vec![header.into()];
-    if let Some((_, title, body)) = &state.alert {
-        body_rows.push(text(title.clone()).size(12.5).weight(600.0).wrap().into());
-        body_rows.push(text(body.clone()).size(12.0).role(Role::Text2).wrap().line_height(1.35).into());
-    } else {
-        if let Some(prompt) = &state.prompt {
-            body_rows.push(text(format!("“{prompt}”")).size(11.5).role(Role::Text3).wrap().into());
+    if let Some((level, title, body)) = &state.alert {
+        if state.has_turn_content() {
+            let (a_icon, a_role) = match level {
+                Level::Warning => (Icon::CircleAlert, Role::Warning),
+                Level::Info => (Icon::Bell, Role::Accent),
+            };
+            body_rows.push(
+                container(
+                    aizome_kit::widgets::layout::column(vec![
+                        row![icon(a_icon).size(12.5).role(a_role), text(title.clone()).size(12.0).weight(600.0).wrap()]
+                            .spacing(6.0)
+                            .align(Align::Center)
+                            .into(),
+                        text(body.clone()).size(11.5).role(Role::Text2).wrap().line_height(1.3).into(),
+                    ])
+                    .spacing(3.0),
+                )
+                .padding([6.0, 8.0])
+                .fill(Tone::Sunk)
+                .border(Edge::Line)
+                .width(Fill)
+                .into(),
+            );
+        } else {
+            body_rows.push(text(title.clone()).size(12.5).weight(600.0).wrap().into());
+            body_rows.push(text(body.clone()).size(12.0).role(Role::Text2).wrap().line_height(1.35).into());
         }
-        if let Some(tool) = &state.tool_note {
-            body_rows.push(text(tool.clone()).size(11.5).role(Role::Accent).wrap().into());
-        }
-        if !state.reply.trim().is_empty() {
-            let shown = tail_chars(state.reply.trim(), MAX_REPLY_CHARS);
-            body_rows.push(text(shown).size(12.5).wrap().line_height(1.38).into());
-        }
-        if let Some(notice) = &state.notice {
-            body_rows.push(text(notice.clone()).size(12.0).role(Role::Warning).wrap().into());
-        }
+    }
+    if let Some(prompt) = &state.prompt {
+        body_rows.push(text(format!("“{prompt}”")).size(11.5).role(Role::Text3).wrap().into());
+    }
+    if let Some(tool) = &state.tool_note {
+        body_rows.push(text(tool.clone()).size(11.5).role(Role::Accent).wrap().into());
+    }
+    if !state.reply.trim().is_empty() {
+        let shown = tail_chars(state.reply.trim(), MAX_REPLY_CHARS);
+        body_rows.push(text(shown).size(12.5).wrap().line_height(1.38).into());
+    }
+    if let Some(notice) = &state.notice {
+        body_rows.push(text(notice.clone()).size(12.0).role(Role::Warning).wrap().into());
     }
 
     container(aizome_kit::widgets::layout::column(body_rows).spacing(6.0))
@@ -621,6 +610,48 @@ mod tests {
         // Long 320-char reply grows preferred_height above legacy 188 px cap to prevent clipping.
         hud.prompt = Some("Explain what is taking up VRAM on my GPU right now.".into());
         hud.reply = "Your RTX 5090 currently has 16.0 GiB allocated across active processes. ".repeat(6);
-        assert!(hud.preferred_height() >= 220.0, "height was {}", hud.preferred_height());
+        assert!(hud.preferred_height() >= 210.0, "height was {}", hud.preferred_height());
+    }
+
+    #[test]
+    fn disconnect_while_thinking_resets_to_idle_and_schedules_auto_hide() {
+        let mut hud = HudState::default();
+        hud.connected = true;
+        hud.apply(DaemonEvent::VoiceStateChanged {
+            state: VoiceState::Thinking,
+            detail: Some("Where is the dungeon entrance?".into()),
+        });
+        assert!(hud.visible);
+        assert_eq!(hud.voice_state, VoiceState::Thinking);
+
+        let delay = hud.on_disconnected();
+        assert_eq!(delay, Some(AUTO_HIDE_REPLY));
+        assert_eq!(hud.voice_state, VoiceState::Idle);
+        assert!(hud.notice.as_deref().is_some_and(|n| n.contains("disconnected")));
+        let generation = hud.hide_generation;
+        assert!(hud.try_auto_hide(generation));
+        assert!(!hud.visible);
+    }
+
+    #[test]
+    fn watcher_alert_during_streaming_turn_keeps_reply_visible() {
+        let mut hud = HudState::default();
+        let sid = SessionId::parse("2026-12-06-a1b2c3d4").unwrap();
+        hud.apply(DaemonEvent::VoiceStateChanged { state: VoiceState::Thinking, detail: None });
+        hud.apply(DaemonEvent::TurnEvent {
+            session_id: sid,
+            turn_id: 1,
+            event: Event::TextDelta { text: "Head north along the ridge.".into() },
+        });
+        hud.apply(DaemonEvent::WatcherAlert {
+            source: "thermals".into(),
+            level: Level::Warning,
+            title: "GPU warm".into(),
+            body: "RTX 5090 at 86 C".into(),
+        });
+        assert!(hud.alert.is_some());
+        assert_eq!(hud.reply, "Head north along the ridge.");
+        assert!(hud.has_turn_content());
+        assert_eq!(hud.pill().2, "Thinking…");
     }
 }

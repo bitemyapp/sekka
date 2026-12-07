@@ -181,6 +181,16 @@ fn jarvis_hud_expanded_in_night_and_day() {
         let mut h = Harness::with(HudPreview(state), Appearance { theme, ..Appearance::default() }, false);
         let w = h.window();
         assert_golden(&mut h, w, format!("tests/snapshots/hud-{theme_name}.png"), 1.0);
+
+        let mut approval = HudState::default();
+        approval.visible = true;
+        approval.voice_state = VoiceState::AwaitingApproval;
+        approval.vision_badge = Some("Terminal".into());
+        approval.prompt = Some("Restart the background audio service".into());
+        approval.notice = Some("Needs approval in Tasuke: Run systemctl --user restart pipewire".into());
+        let mut ah = Harness::with(HudPreview(approval), Appearance { theme, ..Appearance::default() }, false);
+        let aw = ah.window();
+        assert_golden(&mut ah, aw, format!("tests/snapshots/hud-approval-{theme_name}.png"), 1.0);
     }
 }
 

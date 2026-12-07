@@ -145,7 +145,7 @@ pub fn view(app: &Tasuke) -> Element<Msg> {
 }
 
 fn empty_hero(app: &Tasuke) -> Element<Msg> {
-    let pick_label = if app.project_picking { "Choosing in Hako…" } else { "Choose Folder in Hako…" };
+    let pick_label = if app.project_picking { "Choosing folder…" } else { "Choose Folder…" };
     container(
         column![
             container(icon(Icon::FolderGit).size(26.0).role(Role::Accent))
@@ -154,8 +154,9 @@ fn empty_hero(app: &Tasuke) -> Element<Msg> {
                 .border(Edge::Line),
             text("Add your first project").size(16.0).weight(700.0),
             text(
-                "Pick one or more code or repository folders with Hako. Tasuke detects git branches and key files \
-                 automatically, sets the working directory for commands, and keeps project memories organized."
+                "Pick one or more code or repository folders using the file manager (Hako). Tasuke detects git \
+                 branches and key files automatically, sets the working directory for commands, and keeps project \
+                 memories organized."
             )
             .size(13.0)
             .role(Role::Text2)
@@ -217,7 +218,7 @@ fn editor_card(app: &Tasuke) -> Element<Msg> {
         container(
             row![
                 icon(Icon::Folder).size(14.0).role(Role::Text3),
-                text("No folders attached yet. Choose one or more directories with Hako.")
+                text("No folders attached yet. Choose one or more directories using the file manager (Hako).")
                     .size(12.5)
                     .role(Role::Text3)
                     .wrap()

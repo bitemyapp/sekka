@@ -10,7 +10,7 @@ use aizome_kit::{column, row};
 use super::READING;
 use super::cards;
 use super::projects::{branch_badge, compact_path, selector_trigger};
-use crate::app::{ConvId, Conversation, ModelState, Msg, Page, ProjectPickerTarget, Tasuke, Turn};
+use crate::app::{ConvId, Conversation, ModelState, Msg, Page, ProjectPickerTarget, Tasuke};
 use crate::fold::{self, Row};
 use crate::markdown::view::{self as md, Look};
 use crate::transcript::Body;
@@ -417,16 +417,19 @@ fn voice_target_control(app: &Tasuke, c: &Conversation) -> Option<Element<Msg>> 
     let id = c.id;
     if app.is_voice_target(c) {
         let badge = container(
-            row![icon(Icon::Mic).size(12.5).role(Role::Accent), text("Voice target").size(11.5).weight(600.0).role(Role::Accent)]
-                .spacing(5.0)
-                .align(Align::Center),
+            row![
+                icon(Icon::Mic).size(12.0).role(Role::Accent),
+                text("Voice target").size(11.5).weight(600.0).role(Role::Accent),
+            ]
+            .spacing(5.0)
+            .align(Align::Center),
         )
         .padding([3.0, 8.0])
-        .border(Edge::Line);
-        let reset = button("New voice chat")
+        .fill(Tone::Sunk);
+        let reset = button("Unpin voice")
             .compact()
             .on_press(Msg::VoiceNewSession)
-            .tooltip("Clear this pin so your next voice turn starts a fresh conversation")
+            .tooltip("Unpin so your next voice turn starts a fresh conversation")
             .id("voice-new-session");
         Some(row![badge, reset].spacing(6.0).align(Align::Center).into())
     } else if app.can_pin_for_voice(c) {
@@ -441,11 +444,11 @@ fn voice_target_control(app: &Tasuke, c: &Conversation) -> Option<Element<Msg>> 
         )
     } else if app.voice.voice_session.is_some() {
         Some(
-            button("New voice chat")
+            button("Unpin voice")
                 .icon(Icon::Mic)
                 .compact()
                 .on_press(Msg::VoiceNewSession)
-                .tooltip("Clear the pinned voice conversation so your next voice turn starts fresh")
+                .tooltip("Unpin the active voice conversation so your next voice turn starts fresh")
                 .id("voice-new-session")
                 .into(),
         )
@@ -453,7 +456,7 @@ fn voice_target_control(app: &Tasuke, c: &Conversation) -> Option<Element<Msg>> 
         Some(
             row![
                 icon(Icon::Mic).size(12.0).role(Role::Text3),
-                text("Next voice turn starts here").size(11.5).role(Role::Text3),
+                text("Voice turns start a new chat").size(11.5).role(Role::Text3),
             ]
             .spacing(5.0)
             .align(Align::Center)
@@ -484,7 +487,7 @@ fn composer_bar(app: &Tasuke, c: &Conversation) -> Element<Msg> {
         mode(c.act, "Act", if c.auto_approve { "auto-runs" } else { "asks first" }, "only looks", move |on| {
             Msg::Act(id, on)
         }),
-        mode(c.auto_approve, "Auto-run", "commands on", "asks", move |on| Msg::AutoApprove(id, on)),
+        mode(c.auto_approve, "Auto-run", "commands on", "off", move |on| Msg::AutoApprove(id, on)),
         mode(c.screen_vision, "Screen", "active window", "off", move |on| Msg::ScreenVision(id, on)),
         mode(c.clipboard, "Clipboard", "reads", "off", move |on| Msg::Clipboard(id, on)),
         mode(c.desktop, "Desktop", "mouse & keys", "off", move |on| Msg::Desktop(id, on)),
@@ -507,7 +510,6 @@ fn composer_bar(app: &Tasuke, c: &Conversation) -> Element<Msg> {
     } else {
         row![chip(app), spacer(), hint].spacing(12.0).align(Align::Center).width(Fill).into()
     };
-    let _ = matches!(c.turn, Some(Turn::Script(_)));
     container(column![boxed, under].spacing(8.0).max_width(READING))
         .align_x(Align::Center)
         .padding([4.0, 32.0, 14.0, 32.0])

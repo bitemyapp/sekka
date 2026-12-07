@@ -266,6 +266,9 @@ pub struct Connect {
     pub then_use: Option<CloudModelRef>,
     /// Cancels an in-flight browser OAuth loopback listener when the sheet closes.
     pub oauth_cancel: Option<Arc<AtomicBool>>,
+    /// Authorization URL opened for "Continue with ChatGPT" so the user can
+    /// re-open or copy it if their browser didn't launch automatically.
+    pub auth_url: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -557,6 +560,9 @@ pub struct VoicePanel {
     /// 0 = Push-to-talk, 1 = Wake word, 2 = Both.
     pub trigger: u8,
     pub wake_phrases: String,
+    /// Last applied wake phrases written by other Voice toggles so half-typed
+    /// edits stay isolated until the user clicks Apply or presses Enter.
+    pub wake_phrases_saved: String,
     /// 0 = 0.8 s, 1 = 1.4 s, 2 = 2.2 s.
     pub silence_index: u8,
     pub barge_in: bool,
@@ -614,6 +620,7 @@ impl Default for VoicePanel {
             shortcut_conflict: None,
             trigger: 0,
             wake_phrases: "hey tasuke, jarvis".into(),
+            wake_phrases_saved: "hey tasuke, jarvis".into(),
             silence_index: 1,
             barge_in: true,
             chime_style: 1,
@@ -676,8 +683,12 @@ impl VoicePanel {
         self.hud_running = s.hud_running;
         self.voice_state = s.voice_state;
         self.wake_active = s.wake_active;
-        if !s.active_tts.is_empty() {
-            self.active_tts = s.active_tts;
+        if s.daemon_running {
+            if !s.active_tts.is_empty() {
+                self.active_tts = s.active_tts;
+            }
+        } else {
+            self.active_tts.clear();
         }
         self.last_tts_latency_ms = s.last_tts_latency_ms;
         if let Some(key_ready) = s.openai_api_key_ready {
@@ -809,6 +820,8 @@ pub enum Msg {
     /// Live push event from `tasuke-daemon` (voice turns, errors, streaming output).
     #[cfg(feature = "live")]
     DaemonEvent(Box<tasuke_daemon::DaemonEvent>),
+    /// Subscription to `tasuke-daemon` closed (stopped, restarted, or crashed).
+    DaemonDisconnected,
     /// The clock moved on: relative times say so.
     Tick,
     // Models.
@@ -845,6 +858,8 @@ pub enum Msg {
     ConnectCheck,
     /// Start OpenAI's official "Sign in with ChatGPT" OAuth flow (`force_consent`).
     ConnectChatGpt(bool),
+    /// Authorization URL generated for the active ChatGPT browser sign-in flow.
+    ConnectAuthUrl(String),
     /// Result of "Sign in with ChatGPT": account label + available models, or error.
     ConnectChatGptDone(Result<(String, Vec<CloudModelInfo>), String>),
     /// The provider's answer: the models the key can use, or why not.
@@ -868,6 +883,8 @@ pub enum Msg {
     MemoryAdd,
     MemoryClearState(String, String),
     MemorySaveSnapshot,
+    MemoryRequestRestoreSnapshot(String),
+    MemoryCancelRestoreSnapshot,
     MemoryRestoreSnapshot(String),
     MemoryDropTable(String),
     // Projects.
@@ -956,6 +973,14 @@ pub enum Msg {
     ToolsOpenAiMcpAutoApprove(bool),
     ToolsApplyOptions,
     ToolsAddMcp(CloudProvider),
+    ToolsMcpSaved {
+        provider: CloudProvider,
+        label: String,
+        url: String,
+        approval: String,
+        allowed: Vec<String>,
+        result: Result<bool, String>,
+    },
     ToolsRemoveMcp(CloudProvider, String),
     ToolsRequestReset,
     ToolsCancelReset,
@@ -1019,6 +1044,7 @@ pub struct Tasuke {
     pub project_notice: Option<String>,
     pub memory_notice: Option<String>,
     pub memory_undo: Option<MemoryUndo>,
+    pub memory_confirm_restore: Option<String>,
     pub memory_search: String,
     pub memory_scope_filter: Option<String>,
     pub memory_draft: String,
@@ -1120,6 +1146,7 @@ impl Tasuke {
             project_notice: None,
             memory_notice: None,
             memory_undo: None,
+            memory_confirm_restore: None,
             memory_search: String::new(),
             memory_scope_filter: None,
             memory_draft: String::new(),
@@ -1397,6 +1424,7 @@ impl Tasuke {
                 step,
                 then_use,
                 oauth_cancel: None,
+                auth_url: None,
             });
         }
         Some(t)
@@ -1706,21 +1734,112 @@ impl Tasuke {
 
     fn save_voice(&mut self) {
         #[cfg(feature = "live")]
-        if let Backend::Live(env) = &self.backend {
-            crate::live::save_voice(env, &self.voice);
+        if let Backend::Live(env) = &self.backend
+            && let Err(e) = crate::live::save_voice(env, &self.voice)
+        {
+            self.set_voice_notice(e, true, false);
         }
     }
 
     fn save_tools(&mut self) {
         #[cfg(feature = "live")]
-        if let Backend::Live(env) = &self.backend {
-            crate::live::save_tools(
+        if let Backend::Live(env) = &self.backend
+            && let Err(e) = crate::live::save_tools(
                 env,
                 self.tools_panel.auto_approve_default,
                 self.tools_panel.clipboard_default,
                 &self.tools_panel.config,
-            );
+            )
+        {
+            self.tools_panel.notice = Some(e);
         }
+    }
+
+    fn clear_daemon_turns(&mut self, cx: &mut Cx<Msg>) {
+        let stuck: Vec<(ConvId, bool)> = self
+            .conversations
+            .iter()
+            .filter(|c| c.daemon_running)
+            .map(|c| (c.id, c.turn.is_none() && c.transcript.busy))
+            .collect();
+        for (id, was_busy) in stuck {
+            if let Some(c) = self.conversation_mut(id) {
+                c.daemon_running = false;
+            }
+            if was_busy {
+                self.apply(
+                    id,
+                    vec![
+                        Event::Notice {
+                            level: Level::Warning,
+                            text: "Background service stopped before this reply finished.".into(),
+                        },
+                        Event::TurnFinished {
+                            reason: crate::agent::FinishReason::Cancelled,
+                            usage: crate::agent::Usage::default(),
+                            decode_tps: None,
+                        },
+                    ],
+                    cx,
+                );
+            }
+        }
+    }
+
+    fn finish_add_mcp(
+        &mut self,
+        provider: CloudProvider,
+        label: String,
+        url: String,
+        approval: String,
+        allowed: Vec<String>,
+        token_in_keyring: bool,
+    ) {
+        match provider {
+            CloudProvider::OpenAi => {
+                self.tools_panel.config.openai.mcp_servers.retain(|s| s.label != label);
+                self.tools_panel.config.openai.mcp_servers.push(McpServerConfig {
+                    label: label.clone(),
+                    url,
+                    authorization_token: None,
+                    token_in_keyring,
+                    require_approval: approval,
+                    allowed_tools: allowed,
+                });
+                self.tools_panel.config.openai.mcp = true;
+                self.tools_panel.openai_mcp_label.clear();
+                self.tools_panel.openai_mcp_url.clear();
+                self.tools_panel.openai_mcp_token.clear();
+                self.tools_panel.openai_mcp_allowed.clear();
+                self.tools_panel.notice = Some(if token_in_keyring {
+                    format!("Added OpenAI MCP server {label:?} (token kept in keyring).")
+                } else {
+                    format!("Added OpenAI MCP server {label:?}.")
+                });
+            }
+            CloudProvider::Anthropic => {
+                self.tools_panel.config.anthropic.mcp_servers.retain(|s| s.label != label);
+                self.tools_panel.config.anthropic.mcp_servers.push(McpServerConfig {
+                    label: label.clone(),
+                    url,
+                    authorization_token: None,
+                    token_in_keyring,
+                    require_approval: "always".to_owned(),
+                    allowed_tools: allowed,
+                });
+                self.tools_panel.config.anthropic.mcp = true;
+                self.tools_panel.anthropic_mcp_label.clear();
+                self.tools_panel.anthropic_mcp_url.clear();
+                self.tools_panel.anthropic_mcp_token.clear();
+                self.tools_panel.anthropic_mcp_allowed.clear();
+                self.tools_panel.notice = Some(if token_in_keyring {
+                    format!("Added Anthropic MCP server {label:?} (token kept in keyring).")
+                } else {
+                    format!("Added Anthropic MCP server {label:?}.")
+                });
+            }
+        }
+        self.save_tools();
     }
 
     fn set_voice_notice(&mut self, msg: impl Into<String>, is_error: bool, in_speech: bool) {
@@ -2033,6 +2152,7 @@ impl Tasuke {
             step: ConnectStep::Editing { error: None },
             then_use,
             oauth_cancel: None,
+            auth_url: None,
         });
         cx.focus("connect-key");
     }
@@ -2374,6 +2494,15 @@ impl Tasuke {
             Msg::Loaded(l) => crate::live::loaded(self, *l, cx),
             #[cfg(feature = "live")]
             Msg::DaemonEvent(ev) => crate::live::on_daemon_event(self, *ev, cx),
+            Msg::DaemonDisconnected => {
+                self.voice.daemon_running = false;
+                self.voice.daemon_pid = None;
+                self.voice.voice_state = "Idle".into();
+                self.voice.wake_active = false;
+                self.voice.active_tts.clear();
+                self.voice.tts_testing = false;
+                self.clear_daemon_turns(cx);
+            }
             Msg::Copy(text) => cx.set_clipboard_text(&text),
             Msg::Tick => {
                 if !self.fixed_clock {
@@ -2480,6 +2609,7 @@ impl Tasuke {
                 }
                 c.provider = CloudProvider::OpenAi;
                 c.step = ConnectStep::WaitingBrowser;
+                c.auth_url = None;
                 let cancel = Arc::new(AtomicBool::new(false));
                 c.oauth_cancel = Some(cancel.clone());
                 match &self.backend {
@@ -2503,11 +2633,22 @@ impl Tasuke {
                     }),
                     #[cfg(feature = "live")]
                     Backend::Live(_) => {
-                        cx.spawn(move || Msg::ConnectChatGptDone(crate::live::connect_chatgpt(force_consent, cancel)));
+                        let stream = self.stream.clone();
+                        cx.spawn(move || {
+                            Msg::ConnectChatGptDone(crate::live::connect_chatgpt(force_consent, cancel, stream))
+                        });
                     }
                 }
             }
+            Msg::ConnectAuthUrl(url) => {
+                if let Some(c) = self.connect.as_mut().filter(|c| c.step == ConnectStep::WaitingBrowser) {
+                    c.auth_url = Some(url);
+                }
+            }
             Msg::ConnectChatGptDone(result) => {
+                if let Some(c) = self.connect.as_mut() {
+                    c.auth_url = None;
+                }
                 if let Ok((label, models)) = &result {
                     let existing_key_hint = match self.models.account(CloudProvider::OpenAi) {
                         Account::Connected { hint, .. } => Some(hint.clone()),
@@ -3207,11 +3348,21 @@ impl Tasuke {
                 }
             }
             Msg::ProjectPickerQuery(q) => {
-                if let Some(picker) = &mut self.project_picker {
-                    picker.query = q;
-                    picker.hovered = None;
-                    picker.highlighted = 0;
-                }
+                let Some(mut picker) = self.project_picker.clone() else { return };
+                picker.query = q;
+                picker.hovered = None;
+                let q_lo = picker.query.trim().to_ascii_lowercase();
+                let exact_special = matches!(
+                    q_lo.as_str(),
+                    "none" | "no project" | "clear" | "detach" | "global" | "all" | "all memories" | "global only"
+                );
+                let choices = self.picker_choices(&picker);
+                picker.highlighted = if !q_lo.is_empty() && !exact_special {
+                    choices.iter().position(|(k, _)| !k.starts_with("__")).unwrap_or(0)
+                } else {
+                    0
+                };
+                self.project_picker = Some(picker);
             }
             Msg::ProjectPickerHover(row) => {
                 if let Some(picker) = &mut self.project_picker {
@@ -3255,28 +3406,10 @@ impl Tasuke {
             Msg::ProjectPickerSubmit => {
                 let Some(picker) = self.project_picker.clone() else { return };
                 let choices = self.picker_choices(&picker);
-                let q = picker.query.trim();
-                let selected = if picker.highlighted < choices.len() {
-                    // When typing a query without moving arrows, prefer the first matching project
-                    // if the user typed something that matches a project (unless they moved arrows).
-                    if !q.is_empty() && picker.highlighted == 0 {
-                        let matches = self.projects_mru(q);
-                        let q_lo = q.to_ascii_lowercase();
-                        let exact_special = matches!(
-                            q_lo.as_str(),
-                            "none" | "no project" | "clear" | "detach" | "global" | "all" | "all memories" | "global only"
-                        );
-                        if !exact_special && let Some(first) = matches.first() {
-                            Some(Some(first.id.clone()))
-                        } else {
-                            Some(choices[0].1.clone())
-                        }
-                    } else {
-                        Some(choices[picker.highlighted].1.clone())
-                    }
-                } else {
-                    choices.first().map(|(_, v)| v.clone())
-                };
+                let selected = choices
+                    .get(picker.highlighted)
+                    .or_else(|| choices.first())
+                    .map(|(_, v)| v.clone());
                 if let Some(choice) = selected {
                     self.handle(Msg::ProjectPickerSelect(choice), cx);
                 }
@@ -3319,7 +3452,14 @@ impl Tasuke {
                     },
                 }
             }
+            Msg::MemoryRequestRestoreSnapshot(filename) => {
+                self.memory_confirm_restore = Some(filename);
+            }
+            Msg::MemoryCancelRestoreSnapshot => {
+                self.memory_confirm_restore = None;
+            }
             Msg::MemoryRestoreSnapshot(filename) => {
+                self.memory_confirm_restore = None;
                 match &self.backend {
                     Backend::Fixture => {
                         self.memory_notice = Some(format!("Restored {filename} (previous state backed up)."));
@@ -3469,8 +3609,11 @@ impl Tasuke {
                     self.set_voice_notice("Enter at least one wake phrase.", true, false);
                     return;
                 }
+                self.voice.wake_phrases_saved = self.voice.wake_phrases.clone();
                 self.save_voice();
-                self.set_voice_notice("Saved voice settings.", false, false);
+                if !self.voice.notice_is_error {
+                    self.set_voice_notice("Saved voice settings.", false, false);
+                }
             }
             Msg::VoiceSpeakTest => {
                 if !self.voice.daemon_running {
@@ -3502,13 +3645,13 @@ impl Tasuke {
                             );
                         } else {
                             let voice = match self.voice.tts_backend {
-                                2 => self.voice.pocket_voice.as_str(),
-                                3 => self.voice.phonon_voice.as_str(),
-                                4 => self.voice.qwen3_voice.as_str(),
-                                5 => self.voice.chatterbox_voice.as_str(),
-                                6 => self.voice.openai_voice.as_str(),
-                                7 => "system speech",
-                                _ => self.voice.kokoro_voice.as_str(),
+                                2 => crate::ui::voice::voice_display_name("pocket", &self.voice.pocket_voice),
+                                3 => crate::ui::voice::voice_display_name("phonon", &self.voice.phonon_voice),
+                                4 => crate::ui::voice::voice_display_name("qwen3", &self.voice.qwen3_voice),
+                                5 => crate::ui::voice::voice_display_name("chatterbox", &self.voice.chatterbox_voice),
+                                6 => crate::ui::voice::voice_display_name("openai_speech", &self.voice.openai_voice),
+                                7 => "system speech".to_owned(),
+                                _ => crate::ui::voice::voice_display_name("kokoro", &self.voice.kokoro_voice),
                             };
                             self.set_voice_notice(format!("Previewing with {voice}."), false, true);
                         }
@@ -3540,7 +3683,7 @@ impl Tasuke {
             },
             Msg::VoiceStopDaemon => match &self.backend {
                 Backend::Fixture => {
-                    self.voice.daemon_running = false;
+                    self.handle(Msg::DaemonDisconnected, cx);
                     self.set_voice_notice("Background service stopped.", false, false);
                 }
                 #[cfg(feature = "live")]
@@ -3646,7 +3789,11 @@ impl Tasuke {
                 }
             },
             Msg::VoiceStatusPolled(st) => {
+                let running = st.daemon_running;
                 self.voice.apply_status(*st);
+                if !running {
+                    self.clear_daemon_turns(cx);
+                }
             }
             Msg::VoiceActionDone(res) => {
                 match res {
@@ -3847,103 +3994,55 @@ impl Tasuke {
                 self.tools_panel.notice = Some("Saved tool options to config.toml.".into());
                 self.save_tools();
             }
-            Msg::ToolsAddMcp(provider) => match provider {
-                CloudProvider::OpenAi => {
-                    let label = self.tools_panel.openai_mcp_label.trim().to_owned();
-                    let url = self.tools_panel.openai_mcp_url.trim().to_owned();
-                    if label.is_empty() || url.is_empty() {
-                        self.tools_panel.notice =
-                            Some("Enter both a server label and URL to add an OpenAI MCP server.".into());
-                        return;
-                    }
-                    let token = self.tools_panel.openai_mcp_token.trim().to_owned();
-                    let mut token_in_keyring = false;
-                    let mut inline_token = None;
-                    if !token.is_empty() {
-                        if matches!(self.backend, Backend::Fixture) {
-                            token_in_keyring = true;
-                        } else {
-                            match tasuke_models::secrets::store_mcp_token(provider, &label, &token) {
-                                Ok(()) => token_in_keyring = true,
-                                Err(e) => {
-                                    self.tools_panel.notice = Some(format!(
-                                        "Couldn't store MCP token in your keyring ({e}); server not added."
-                                    ));
-                                    return;
-                                }
-                            }
-                        }
-                    }
-                    let _ = &mut inline_token;
-                    let allowed = parse_csv_list(&self.tools_panel.openai_mcp_allowed);
-                    let approval = if self.tools_panel.openai_mcp_auto_approve { "never" } else { "always" };
-                    self.tools_panel.config.openai.mcp_servers.retain(|s| s.label != label);
-                    self.tools_panel.config.openai.mcp_servers.push(McpServerConfig {
-                        label: label.clone(),
-                        url,
-                        authorization_token: inline_token,
-                        token_in_keyring,
-                        require_approval: approval.to_owned(),
-                        allowed_tools: allowed,
-                    });
-                    self.tools_panel.config.openai.mcp = true;
-                    self.tools_panel.openai_mcp_label.clear();
-                    self.tools_panel.openai_mcp_url.clear();
-                    self.tools_panel.openai_mcp_token.clear();
-                    self.tools_panel.openai_mcp_allowed.clear();
-                    self.tools_panel.notice = Some(if token_in_keyring {
-                        format!("Added OpenAI MCP server {label:?} (token kept in keyring).")
-                    } else {
-                        format!("Added OpenAI MCP server {label:?}.")
-                    });
-                    self.save_tools();
+            Msg::ToolsAddMcp(provider) => {
+                let (label, url, token, allowed, approval) = match provider {
+                    CloudProvider::OpenAi => (
+                        self.tools_panel.openai_mcp_label.trim().to_owned(),
+                        self.tools_panel.openai_mcp_url.trim().to_owned(),
+                        self.tools_panel.openai_mcp_token.trim().to_owned(),
+                        parse_csv_list(&self.tools_panel.openai_mcp_allowed),
+                        if self.tools_panel.openai_mcp_auto_approve { "never" } else { "always" }.to_owned(),
+                    ),
+                    CloudProvider::Anthropic => (
+                        self.tools_panel.anthropic_mcp_label.trim().to_owned(),
+                        self.tools_panel.anthropic_mcp_url.trim().to_owned(),
+                        self.tools_panel.anthropic_mcp_token.trim().to_owned(),
+                        parse_csv_list(&self.tools_panel.anthropic_mcp_allowed),
+                        "always".to_owned(),
+                    ),
+                };
+                if label.is_empty() || url.is_empty() {
+                    let who = if provider == CloudProvider::OpenAi { "OpenAI" } else { "Anthropic" };
+                    let noun = if provider == CloudProvider::OpenAi { "server label" } else { "server name" };
+                    self.tools_panel.notice = Some(format!("Enter both a {noun} and URL to add an {who} MCP server."));
+                    return;
                 }
-                CloudProvider::Anthropic => {
-                    let label = self.tools_panel.anthropic_mcp_label.trim().to_owned();
-                    let url = self.tools_panel.anthropic_mcp_url.trim().to_owned();
-                    if label.is_empty() || url.is_empty() {
-                        self.tools_panel.notice =
-                            Some("Enter both a server name and URL to add an Anthropic MCP server.".into());
-                        return;
-                    }
-                    let token = self.tools_panel.anthropic_mcp_token.trim().to_owned();
-                    let mut token_in_keyring = false;
-                    if !token.is_empty() {
-                        if matches!(self.backend, Backend::Fixture) {
-                            token_in_keyring = true;
+                if matches!(self.backend, Backend::Fixture) {
+                    let token_in_keyring = !token.is_empty();
+                    self.finish_add_mcp(provider, label, url, approval, allowed, token_in_keyring);
+                } else {
+                    self.tools_panel.notice = Some(format!("Saving MCP server {label:?}…"));
+                    cx.spawn(move || {
+                        let result = if !token.is_empty() {
+                            tasuke_models::secrets::store_mcp_token(provider, &label, &token)
+                                .map(|()| true)
+                                .map_err(|e| {
+                                    format!("Couldn't store MCP token in your keyring ({e}); server not added.")
+                                })
                         } else {
-                            match tasuke_models::secrets::store_mcp_token(provider, &label, &token) {
-                                Ok(()) => token_in_keyring = true,
-                                Err(e) => {
-                                    self.tools_panel.notice = Some(format!(
-                                        "Couldn't store MCP token in your keyring ({e}); server not added."
-                                    ));
-                                    return;
-                                }
-                            }
-                        }
-                    }
-                    let allowed = parse_csv_list(&self.tools_panel.anthropic_mcp_allowed);
-                    self.tools_panel.config.anthropic.mcp_servers.retain(|s| s.label != label);
-                    self.tools_panel.config.anthropic.mcp_servers.push(McpServerConfig {
-                        label: label.clone(),
-                        url,
-                        authorization_token: None,
-                        token_in_keyring,
-                        require_approval: "always".to_owned(),
-                        allowed_tools: allowed,
+                            let _ = tasuke_models::secrets::clear_mcp_token(provider, &label);
+                            Ok(false)
+                        };
+                        Msg::ToolsMcpSaved { provider, label, url, approval, allowed, result }
                     });
-                    self.tools_panel.config.anthropic.mcp = true;
-                    self.tools_panel.anthropic_mcp_label.clear();
-                    self.tools_panel.anthropic_mcp_url.clear();
-                    self.tools_panel.anthropic_mcp_token.clear();
-                    self.tools_panel.anthropic_mcp_allowed.clear();
-                    self.tools_panel.notice = Some(if token_in_keyring {
-                        format!("Added Anthropic MCP server {label:?} (token kept in keyring).")
-                    } else {
-                        format!("Added Anthropic MCP server {label:?}.")
-                    });
-                    self.save_tools();
+                }
+            }
+            Msg::ToolsMcpSaved { provider, label, url, approval, allowed, result } => match result {
+                Ok(token_in_keyring) => {
+                    self.finish_add_mcp(provider, label, url, approval, allowed, token_in_keyring);
+                }
+                Err(e) => {
+                    self.tools_panel.notice = Some(e);
                 }
             },
             Msg::ToolsRemoveMcp(provider, label) => {
@@ -3954,7 +4053,10 @@ impl Tasuke {
                     }
                 }
                 if !matches!(self.backend, Backend::Fixture) {
-                    let _ = tasuke_models::secrets::clear_mcp_token(provider, &label);
+                    let lbl = label.clone();
+                    let _ = std::thread::Builder::new().name("tasuke-keyring-clear".into()).spawn(move || {
+                        let _ = tasuke_models::secrets::clear_mcp_token(provider, &lbl);
+                    });
                 }
                 self.tools_panel.notice = Some(format!("Removed MCP server {label:?}."));
                 self.save_tools();
@@ -3968,7 +4070,6 @@ impl Tasuke {
             Msg::ToolsConfirmReset => {
                 self.tools_panel.config.reset_defaults_keeping_mcp();
                 self.tools_panel.auto_approve_default = false;
-                self.tools_panel.clipboard_default = false;
                 self.tools_panel.confirm_reset = false;
                 self.tools_panel.sync_text_fields();
                 self.tools_panel.notice =

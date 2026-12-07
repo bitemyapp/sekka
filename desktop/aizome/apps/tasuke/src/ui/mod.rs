@@ -11,7 +11,7 @@ mod memory;
 mod models;
 mod projects;
 mod tools;
-mod voice;
+pub(crate) mod voice;
 
 use aizome_kit::prelude::*;
 use aizome_kit::widgets::layout::{column as column_of, stack as stack_of};

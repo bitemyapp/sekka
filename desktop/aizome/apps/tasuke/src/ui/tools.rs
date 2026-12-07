@@ -110,7 +110,7 @@ fn permissions_section(p: &ToolsPanel) -> Element<Msg> {
                 .id("tools-auto-approve"),
             column![
                 row![
-                    text("Auto-approve commands").size(13.5).weight(600.0),
+                    text("Auto-run commands").size(13.5).weight(600.0),
                     tag(
                         if p.auto_approve_default { "Active" } else { "Ask first" },
                         if p.auto_approve_default { Role::Warning } else { Role::Text2 }
@@ -120,8 +120,9 @@ fn permissions_section(p: &ToolsPanel) -> Element<Msg> {
                 .align(Align::Center),
                 text(
                     "Run safe user commands automatically in new conversations and voice turns without stopping for a \
-                     Run confirmation card. Hard safety limits (ending your session, wiping your home folder, erasing \
-                     disks) and administrator password prompts always stay enforced."
+                     Run confirmation card (also turns on Act for new conversations). Hard safety limits (ending your \
+                     session, wiping your home folder, erasing disks) and administrator password prompts always stay \
+                     enforced."
                 )
                 .size(12.0)
                 .role(Role::Text3)

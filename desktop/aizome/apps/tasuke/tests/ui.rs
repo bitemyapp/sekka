@@ -165,7 +165,7 @@ fn voice_and_memory_pages_expose_jarvis_controls() {
     h.send(Msg::VoiceKokoroSpeaker("bm_george".into()));
     assert_eq!(h.program().voice.kokoro_voice, "bm_george");
     h.send(Msg::VoiceSpeakTest);
-    assert!(h.program().voice.notice.as_deref().is_some_and(|n| n.contains("bm_george")));
+    assert!(h.program().voice.notice.as_deref().is_some_and(|n| n.contains("George")));
 
     // Record a standalone Push-to-Talk key (Pause), hit a conflict with Interrupt, replace, and clear.
     assert!(h.texts(w).iter().any(|t| t == "KEYBOARD SHORTCUTS"), "{:?}", h.texts(w));
@@ -230,7 +230,7 @@ fn voice_and_memory_pages_expose_jarvis_controls() {
     // Projects page: pick a folder via Hako picker, save a project, edit it, start a project chat, and filter Memory.
     h.send(Msg::Show(Page::Projects));
     assert!(h.texts(w).iter().any(|t| t == "Add your first project"), "{:?}", h.texts(w));
-    assert!(h.texts(w).iter().any(|t| t == "Choose Folder in Hako…"), "{:?}", h.texts(w));
+    assert!(h.texts(w).iter().any(|t| t == "Choose Folder…"), "{:?}", h.texts(w));
     h.send(Msg::ProjectPickFolders(tasuke_window::app::PickFolderTarget::Draft));
     assert!(h.program().project_editor_open);
     assert_eq!(h.program().project_draft_name, "Wow Quest Pilot");
@@ -277,7 +277,7 @@ fn voice_and_memory_pages_expose_jarvis_controls() {
 
     h.send(Msg::Show(Page::Tools));
     assert!(h.texts(w).iter().any(|t| t == "Tools & Permissions"), "{:?}", h.texts(w));
-    assert!(h.texts(w).iter().any(|t| t == "Auto-approve commands"), "{:?}", h.texts(w));
+    assert!(h.texts(w).iter().any(|t| t == "Auto-run commands"), "{:?}", h.texts(w));
     h.send(Msg::ToolsToggleGeneric("memory_sql", false));
     h.send(Msg::ToolsToggleOpenAi("code_interpreter", true));
     h.send(Msg::ToolsToggleAnthropic("code_execution", true));
@@ -501,7 +501,7 @@ fn voice_openai_shows_openai_voices_and_surfaces_missing_api_key() {
     h.send(Msg::VoiceSpeakTest);
     assert!(!h.program().voice.notice_is_error);
     assert!(h.program().voice.notice_in_speech);
-    assert_eq!(h.program().voice.notice.as_deref(), Some("Previewing with coral."));
+    assert_eq!(h.program().voice.notice.as_deref(), Some("Previewing with Coral."));
     assert!(h.find_id(w, "voice-speech-notice").is_some());
     assert!(h.find_id(w, "voice-page-notice").is_none());
 
@@ -680,4 +680,132 @@ fn round1_review_safety_and_ux_invariants() {
     assert_eq!(vh.program().project_picker.as_ref().unwrap().highlighted, 1);
     vh.send(Msg::ProjectPickerSelect(Some("older".into())));
     assert_eq!(vh.program().projects.iter().find(|p| p.id == "older").unwrap().last_used, 100);
+}
+
+#[test]
+fn round2_review_daemon_disconnect_picker_memory_and_voice_invariants() {
+    use tasuke_models::CloudProvider;
+    use tasuke_window::app::{Note, ProjectItem, ProjectPickerTarget, SnapshotItem};
+
+    // 1. Daemon disconnect / Stop Service unsticks a conversation with an active daemon turn.
+    let mut app = Tasuke::fixture("voice").expect("voice fixture");
+    let cid = app.recent()[0].id;
+    {
+        let c = app.conversation_mut(cid).unwrap();
+        c.turn = None;
+        c.daemon_running = true;
+        c.transcript.busy = true;
+    }
+    assert!(app.conversation(cid).unwrap().is_busy());
+    let mut h = Harness::with(app, Appearance::default(), false);
+    let w = h.window();
+    h.send(Msg::DaemonDisconnected);
+    assert!(!h.program().voice.daemon_running);
+    assert!(!h.program().conversation(cid).unwrap().is_busy(), "conversation must not stay stuck busy");
+    assert!(!h.program().conversation(cid).unwrap().transcript.busy);
+
+    // 2. Project picker: typing "a" in MemoryFilter highlights the exact row Enter selects!
+    h.program_mut().projects.push(ProjectItem {
+        id: "alpha-api".into(),
+        name: "Alpha API".into(),
+        paths: Vec::new(),
+        description: String::new(),
+        last_used: 300,
+    });
+    h.send(Msg::Show(Page::Memory));
+    h.send(Msg::ProjectPickerOpen(ProjectPickerTarget::MemoryFilter));
+    h.send(Msg::ProjectPickerQuery("a".into()));
+    {
+        let picker = h.program().project_picker.as_ref().unwrap();
+        let choices = h.program().picker_choices(picker);
+        let hi = picker.highlighted;
+        assert_eq!(
+            choices[hi].1.as_deref(),
+            Some("alpha-api"),
+            "highlighted row must match the first matching project so visual highlight == Enter"
+        );
+    }
+    // Moving up lands on "Global only" (Some("global")); Enter selects the exact highlighted row!
+    h.send(Msg::ProjectPickerMove(-1));
+    {
+        let picker = h.program().project_picker.as_ref().unwrap();
+        let choices = h.program().picker_choices(picker);
+        assert_eq!(choices[picker.highlighted].1.as_deref(), Some("global"));
+    }
+    h.send(Msg::ProjectPickerSubmit);
+    assert_eq!(h.program().memory_scope_filter.as_deref(), Some("global"));
+    h.send(Msg::MemoryScopeFilter(None));
+
+    // 3. Memory search: "o" does NOT match every global note (exact token only for "global"/"scoped").
+    let now = h.program().now();
+    h.program_mut().notes.clear();
+    h.program_mut().notes.push(Note {
+        id: "n-plain".into(),
+        text: "Rust desk setup".into(),
+        created: now,
+        category: "gear".into(),
+        tags: Vec::new(),
+        pinned: false,
+        global: true,
+        projects: Vec::new(),
+        sessions: Vec::new(),
+    });
+    h.send(Msg::MemorySearch("o".into()));
+    assert!(
+        h.texts(w).iter().any(|t| t == "No notes match that search."),
+        "'o' must not substring-match 'global': {:?}",
+        h.texts(w)
+    );
+    h.send(Msg::MemorySearch("global".into()));
+    assert!(h.texts(w).iter().any(|t| t.contains("Rust desk setup")));
+    h.send(Msg::MemorySearch(String::new()));
+
+    // 4. Snapshot restore requires explicit inline confirmation.
+    let now = h.program().now();
+    h.program_mut().snapshots.push(SnapshotItem {
+        filename: "daily-2026-12-07.db".into(),
+        tier: "daily".into(),
+        created: now,
+        label: None,
+        bytes: 4096,
+    });
+    h.send(Msg::MemoryRequestRestoreSnapshot("daily-2026-12-07.db".into()));
+    assert_eq!(h.program().memory_confirm_restore.as_deref(), Some("daily-2026-12-07.db"));
+    assert!(h.texts(w).iter().any(|t| t == "Confirm restore"), "{:?}", h.texts(w));
+    h.send(Msg::MemoryCancelRestoreSnapshot);
+    assert!(h.program().memory_confirm_restore.is_none());
+
+    // 5. ChatGPT OAuth auth URL surfaces Open & Copy buttons while waiting for browser.
+    h.send(Msg::Connect(CloudProvider::OpenAi, None));
+    h.send(Msg::ConnectChatGpt(false));
+    h.send(Msg::ConnectAuthUrl("https://auth.openai.com/oauth/authorize?state=xyz".into()));
+    let sheet = h.program().connect.as_ref().unwrap().sheet;
+    assert!(h.find_id(sheet, "connect-chatgpt-open").is_some());
+    assert!(h.find_id(sheet, "connect-chatgpt-copy").is_some());
+    h.send(Msg::ConnectClose);
+
+    // 6. Half-typed wake phrases stay isolated from wake_phrases_saved until Apply (VoiceSaveConfig).
+    h.send(Msg::Show(Page::Voice));
+    let saved_before = h.program().voice.wake_phrases_saved.clone();
+    h.send(Msg::VoiceWakePhrases("half typed".into()));
+    h.send(Msg::VoiceBargeIn(false));
+    assert_eq!(h.program().voice.wake_phrases_saved, saved_before);
+    h.send(Msg::VoiceSaveConfig);
+    assert_eq!(h.program().voice.wake_phrases_saved, "half typed");
+
+    // 7. Speaking pace hidden when Muted, and Auto mode shows Pocket voice picker when active_tts is Pocket.
+    h.send(Msg::VoiceTtsBackend(8));
+    assert!(!h.texts(w).iter().any(|t| t == "Speaking pace"), "{:?}", h.texts(w));
+    h.program_mut().voice.daemon_running = true;
+    h.program_mut().voice.active_tts = "Pocket TTS (CPU)".into();
+    h.send(Msg::VoiceTtsBackend(0));
+    assert!(h.texts(w).iter().any(|t| t == "Pocket voice"), "{:?}", h.texts(w));
+
+    // 8. Tools reset preserves clipboard_default (matching `tasuke tools reset` CLI).
+    h.send(Msg::ToolsSetDefaultClipboard(true));
+    h.send(Msg::ToolsSetDefaultAutoApprove(true));
+    h.send(Msg::ToolsRequestReset);
+    h.send(Msg::ToolsConfirmReset);
+    assert!(!h.program().tools_panel.auto_approve_default);
+    assert!(h.program().tools_panel.clipboard_default);
 }

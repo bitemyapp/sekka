@@ -75,8 +75,12 @@ pub fn view(app: &Tasuke) -> Element<Msg> {
             icon(Icon::ShieldCheck).size(14.0).role(Role::Accent).into(),
             text(notice.clone()).size(12.5).wrap().line_height(1.35).width(Fill).into(),
         ];
-        if app.memory_undo.is_some() {
-            notice_items.push(button("Undo").compact().on_press(Msg::MemoryUndo).into());
+        if let Some(undo) = &app.memory_undo {
+            let undo_label = match undo {
+                crate::app::MemoryUndo::DeletedNote(_) => "Undo",
+                crate::app::MemoryUndo::DroppedTable { .. } => "Restore snapshot",
+            };
+            notice_items.push(button(undo_label).compact().on_press(Msg::MemoryUndo).into());
         }
         sections.push(
             container(row_of(notice_items).spacing(8.0).align(Align::Center).width(Fill))
@@ -383,6 +387,24 @@ pub fn view(app: &Tasuke) -> Element<Msg> {
                     if let Some(lbl) = &s.label {
                         meta.push(tag(lbl, Role::Text3));
                     }
+                    let confirming = app.memory_confirm_restore.as_deref() == Some(s.filename.as_str());
+                    let action: Element<Msg> = if confirming {
+                        row![
+                            button("Confirm restore")
+                                .primary()
+                                .compact()
+                                .on_press(Msg::MemoryRestoreSnapshot(s.filename.clone())),
+                            button("Cancel").compact().on_press(Msg::MemoryCancelRestoreSnapshot),
+                        ]
+                        .spacing(6.0)
+                        .align(Align::Center)
+                        .into()
+                    } else {
+                        button("Restore")
+                            .icon(Icon::RotateCw)
+                            .on_press(Msg::MemoryRequestRestoreSnapshot(s.filename.clone()))
+                            .into()
+                    };
                     let line: Element<Msg> = row![
                         column![
                             text(s.filename.clone()).size(12.5).weight(600.0),
@@ -390,9 +412,7 @@ pub fn view(app: &Tasuke) -> Element<Msg> {
                         ]
                         .spacing(3.0)
                         .width(Fill),
-                        button("Restore")
-                            .icon(Icon::RotateCw)
-                            .on_press(Msg::MemoryRestoreSnapshot(s.filename.clone())),
+                        action,
                     ]
                     .spacing(12.0)
                     .padding([10.0, 14.0])
@@ -462,8 +482,8 @@ pub fn matches_memory_query(note: &crate::app::Note, projects: &[crate::app::Pro
                             .find(|pr| pr.id == *p)
                             .is_some_and(|pr| pr.name.to_ascii_lowercase().contains(&tok))
                 })
-                || (note.global && "global".contains(&tok))
-                || (!note.global && "scoped".contains(&tok))
+                || (note.global && tok == "global")
+                || (!note.global && tok == "scoped")
         };
         if !matched {
             return false;
