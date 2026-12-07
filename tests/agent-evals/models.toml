@@ -66,6 +66,24 @@ lineage = "Nanbeige"
 keep_reasoning = true
 params = { temperature = 0.6, top_p = 0.95, top_k = 20, chat_template_kwargs = { preserve_thinking = true } }
 
+[models."qwen4-35b-a3b"]
+# Evaluated 2026-12-06 on llama.cpp b13034 (requires qwen4exp + lazy PLE support).
+# Keep shard 2 (00002-of-00002.gguf, 11.52 GB PLE n-gram table) beside shard 1.
+repo = "unsloth/Qwen4-35B-A3B-GGUF"
+revision = "85a51187d937d87d799be9a10fa30732ee31432c"
+file = "UD-IQ4_NL/Qwen4-35B-A3B-UD-IQ4_NL-00001-of-00002.gguf"
+mmproj = "mmproj-BF16.gguf"
+size_gb = 34.005
+engine = "llama.cpp"
+vision = true
+# December 6 grounding probe confirmed pixel coordinates (21 px mean anchor error).
+coords = "pixel"
+license = "Apache-2.0"
+lineage = "Alibaba (Qwen)"
+keep_reasoning = true
+args = ["--load-mode", "mmap", "--lazy-mode", "on", "--override-tensor", "per_layer_token_embd=CPU"]
+params = { temperature = 1.0, top_p = 0.95, top_k = 20, min_p = 0.0, presence_penalty = 0.0, repeat_penalty = 1.0, chat_template_kwargs = { preserve_thinking = true, reasoning_effort = "high" } }
+
 [models."qwen3.8-27b"]
 # KV for all slots together: what fits beside the weights in 32 GB.
 total_ctx = 131072

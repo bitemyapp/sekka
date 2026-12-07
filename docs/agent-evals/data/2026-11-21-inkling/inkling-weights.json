@@ -1,0 +1,27 @@
+{
+  "id": "inkling-2-mini",
+  "publisher": "Thinking Machines Lab",
+  "upstream_model": "thinkingmachines/Inkling-2-Mini",
+  "upstream_revision": "ed40e7da625f594fc9c4990f5f66be24873c22d7",
+  "architecture": "fixed three-pass Inkling 2 Mini",
+  "license": "Apache-2.0",
+  "gguf_repository": "ggml-org/Inkling-2-Mini-GGUF",
+  "gguf_revision": "db61c5b492a6a034d986328d28274af0a439aa6c",
+  "files": [
+    {"file":"Inkling-2-Mini-IQ4_NL.gguf","bytes":17627940768,"sha256":"cbdf3fa9dc50a4124977980f37da4f1fa764b0cfe800d275cd43d26ce2a81af4"},
+    {"file":"mmproj-Inkling-2-Mini-Q8_0.gguf","bytes":345910944,"sha256":"233287272ec5ac39b4168677aba54a4c024f202410f5629fac1830e1059f8abb"}
+  ],
+  "publisher_generation_config":{"do_sample":true,"temperature":1.0,"eos_token_id":200006,"pad_token_id":199999},
+  "template_default_reasoning_effort":"high",
+  "template_default_reasoning_value":0.9,
+  "template_tool_history":"Renders assistant reasoning_content when supplied. Tool calls are serialized as canonical JSON args objects, tool results refer to the matching function by name or call ID.",
+  "source_urls": [
+    "https://thinkingmachines.ai/model-card/inkling-2-mini/",
+    "https://huggingface.co/ggml-org/Inkling-2-Mini-GGUF/tree/db61c5b492a6a034d986328d28274af0a439aa6c",
+    "https://huggingface.co/thinkingmachines/Inkling-2-Mini/blob/ed40e7da625f594fc9c4990f5f66be24873c22d7/chat_template.jinja",
+    "https://huggingface.co/thinkingmachines/Inkling-2-Mini/blob/ed40e7da625f594fc9c4990f5f66be24873c22d7/generation_config.json",
+    "https://github.com/ggml-org/llama.cpp/pull/32694",
+    "https://github.com/ggml-org/llama.cpp/blob/b12602/common/parsers/inkling.cpp",
+    "https://github.com/ggml-org/llama.cpp/blob/b12602/tools/mtmd/models/inkling2v.cpp"
+  ]
+}

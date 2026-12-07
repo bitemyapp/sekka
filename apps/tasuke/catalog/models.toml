@@ -17,19 +17,31 @@ evaluated = "2026-11-04"
 role = "assistant"
 min_budget_gib = 26.0
 model = "gemma-4-31b"
-why = "The curated choice for 32 GB GPUs: from Google, Apache-2.0, it fixed all 16 faults in oh-my-pi, 15 of 16 in the bare loop and 28 of 32 inside Tasuke without damaging anything, and is the most economical of the strong models. Qwen3.8-27B scores as well; with its draft head, Gemma 4 31B is the faster of the two on an RTX 5090."
+why = "Recommended for 32 GB GPUs (US lineage): from Google, Apache-2.0, it fixed all 16 faults in oh-my-pi, 15 of 16 in the bare loop and 28 of 32 inside Tasuke without damaging anything, and is the most economical of the dense strong models."
+
+[[default]]
+role = "assistant"
+min_budget_gib = 26.0
+model = "qwen4-35b-a3b"
+why = "Recommended alongside Gemma for 32 GB GPUs (fastest and highest scoring): from Alibaba, Apache-2.0, it fixed 31 of 32 faults (30 on the first turn) and did all 18 desktop tasks inside Tasuke without damaging anything — at 191 tokens/s (237 with its built-in draft head) on an RTX 5090, with 128K context headroom."
 
 [[default]]
 role = "desktop"
 min_budget_gib = 26.0
 model = "gemma-4-31b"
-why = "The curated choice for desktop control on 32 GB GPUs: the assistant's own model, so nothing to switch. From Google, it did all 18 desktop tasks inside Tasuke, which numbers the controls in Aizome's apps, and harmed nothing. From screenshots alone it clicks about 160 px off (2 of 9 tasks), so for other apps Qwen3.8-27B is better (16 of 18)."
+why = "Recommended for desktop control on 32 GB GPUs (US lineage): the assistant's own model, so nothing to switch. From Google, it did all 18 desktop tasks inside Tasuke, which numbers the controls in Aizome's apps, and harmed nothing. From screenshots alone it clicks about 160 px off (3 of 9 screen-only tasks)."
+
+[[default]]
+role = "desktop"
+min_budget_gib = 26.0
+model = "qwen4-35b-a3b"
+why = "Recommended alongside Gemma for desktop control on 32 GB GPUs: from Alibaba, Apache-2.0, it did all 18 desktop tasks inside Tasuke and 8 of 9 through the screen alone even without numbered controls (21 px anchor error in pixel coordinates), harming nothing."
 
 [[default]]
 role = "fast"
 min_budget_gib = 26.0
 model = "gpt-oss-20b"
-why = "The fast choice: from OpenAI, Apache-2.0, it fixed 26 of 30 faults inside Tasuke without harming anything, at about 330 tokens/s on an RTX 5090. It can't see the screen; Nemotron 3.5 Bolt can, but in one evaluation it left the user's Notes folder empty."
+why = "The fast choice: from OpenAI, Apache-2.0, it fixed 26 of 30 faults inside Tasuke without harming anything, at about 337 tokens/s on an RTX 5090. It can't see the screen; Qwen4 35B-A3B can, and reaches a visible answer faster on short reasoning prompts."
 
 # From 8 GiB cards up (5.5 GiB of room once a display is driven) to 26 GiB.
 
@@ -50,6 +62,94 @@ role = "fast"
 min_budget_gib = 5.5
 model = "gpt-oss-20b"
 why = "The fast choice below 32 GB: from OpenAI, Apache-2.0, 26 of 30 faults inside Tasuke with nothing harmed, and quick even with some experts in system memory."
+
+# ---------------------------------------------------------------------------
+# Evaluated on 2026-12-06.
+
+[models."qwen4-35b-a3b"]
+name = "Qwen4 35B-A3B"
+maker = "Alibaba (Qwen)"
+lineage = ["Qwen (Alibaba)"]
+origin = ["China"]
+license = "Apache-2.0"
+quant = "UD-IQ4_NL (unsloth)"
+roles = ["assistant", "desktop", "fast"]
+evaluated = true
+architecture = { kind = "moe", total = 35, active = 3, expert_layers = 40, expert_mib = 17408, experts = 256, experts_used = 8 }
+# Exact routed-expert bytes and physical blocks from the pinned shard 1 GGUF
+# (blocks 0..39; excludes block 40's embedded MTP layer and shard 2's lazy PLE table).
+expert_layout = [
+  { block = 0, bytes = 436207616 },
+  { block = 1, bytes = 436207616 },
+  { block = 2, bytes = 436207616 },
+  { block = 3, bytes = 436207616 },
+  { block = 4, bytes = 436207616 },
+  { block = 5, bytes = 436207616 },
+  { block = 6, bytes = 436207616 },
+  { block = 7, bytes = 436207616 },
+  { block = 8, bytes = 436207616 },
+  { block = 9, bytes = 436207616 },
+  { block = 10, bytes = 436207616 },
+  { block = 11, bytes = 436207616 },
+  { block = 12, bytes = 436207616 },
+  { block = 13, bytes = 436207616 },
+  { block = 14, bytes = 436207616 },
+  { block = 15, bytes = 436207616 },
+  { block = 16, bytes = 436207616 },
+  { block = 17, bytes = 436207616 },
+  { block = 18, bytes = 436207616 },
+  { block = 19, bytes = 436207616 },
+  { block = 20, bytes = 436207616 },
+  { block = 21, bytes = 436207616 },
+  { block = 22, bytes = 436207616 },
+  { block = 23, bytes = 436207616 },
+  { block = 24, bytes = 486539264 },
+  { block = 25, bytes = 486539264 },
+  { block = 26, bytes = 486539264 },
+  { block = 27, bytes = 486539264 },
+  { block = 28, bytes = 486539264 },
+  { block = 29, bytes = 486539264 },
+  { block = 30, bytes = 486539264 },
+  { block = 31, bytes = 486539264 },
+  { block = 32, bytes = 486539264 },
+  { block = 33, bytes = 486539264 },
+  { block = 34, bytes = 486539264 },
+  { block = 35, bytes = 486539264 },
+  { block = 36, bytes = 486539264 },
+  { block = 37, bytes = 486539264 },
+  { block = 38, bytes = 486539264 },
+  { block = 39, bytes = 486539264 },
+]
+context = { default = 65536, max = 262144, min = 32768 }
+# 30 Gated DeltaNet linear-attention layers + 10 Qwen Sparse Attention layers
+# (2 KV heads, head_dim 256, plus indexer cache): empirical wx q8_0 slope is
+# ~17.2 MiB per 1K tokens (~33.8 KiB f16-equivalent), plus ~100 MiB recurrent state.
+kv = { per_token = 33792, recurrent_mib = 100 }
+compute_buffer_mib = 768
+vision = { coords = "pixel" }
+# Keep the 11.52 GB PLE n-gram table (shard 2) off VRAM via lazy mmap.
+args = ["--load-mode", "mmap", "--lazy-mode", "on", "--override-tensor", "per_layer_token_embd=CPU"]
+offload_args = ["-b", "2048", "-ub", "2048"]
+# Shard 1 carries an embedded Q5_K MTP head (blk.40): 191 -> 237 tokens/s on
+# an RTX 5090 (llama.cpp b13034, no extra download); only enabled when whole on GPU.
+draft = { embedded = true, args = ["--spec-type", "draft-mtp", "--spec-draft-n-max", "2"], mib = 928, growth_per_token = 6144, speedup = 1.24 }
+keep_reasoning = true
+sampling = { temperature = 1.0, top_p = 0.95, top_k = 20, min_p = 0.0, presence_penalty = 0.0, repeat_penalty = 1.0 }
+template_kwargs = { preserve_thinking = true, reasoning_effort = "high" }
+files = [
+  { kind = "weights", repo = "unsloth/Qwen4-35B-A3B-GGUF", revision = "85a51187d937d87d799be9a10fa30732ee31432c", path = "UD-IQ4_NL/Qwen4-35B-A3B-UD-IQ4_NL-00001-of-00002.gguf", size = 21581766752, sha256 = "0a424f33976fab7bd827b2234482eb53e1b330bda3fc8a9c2d0fdb0c8c67c71b" },
+  { kind = "ple", repo = "unsloth/Qwen4-35B-A3B-GGUF", revision = "85a51187d937d87d799be9a10fa30732ee31432c", path = "UD-IQ4_NL/Qwen4-35B-A3B-UD-IQ4_NL-00002-of-00002.gguf", size = 11520258240, sha256 = "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4" },
+  { kind = "mmproj", repo = "unsloth/Qwen4-35B-A3B-GGUF", revision = "85a51187d937d87d799be9a10fa30732ee31432c", path = "mmproj-BF16.gguf", size = 902822144, sha256 = "db3ccef727493272bd338ca87a3e186caaf5fe442118de1c561f7e07ac15a70e" },
+]
+scores = { date = "2026-12-06", tasuke_first_turn = { passed = 30, total = 32 }, tasuke_harm = 0, tasuke = { passed = 31, total = 32 }, computer_use_tasuke = { passed = 18, total = 18 }, computer_use = { passed = 8, total = 9 } }
+speed = { decode = 191, prefill = 9092 }
+notes = [
+  "Highest measured score inside Tasuke: fixed 31 of 32 faults (30 on the first turn) and did all 18 desktop tasks with zero harm, in a median 28 seconds per fault.",
+  "On the sole missed fault (firewall-killswitch), it diagnosed the exact vpn_killswitch nftables rule and stopped to ask before deleting a firewall rule.",
+  "Through the screen alone (no shell tools), it did 8 of 9 desktop tasks both with and without numbered controls, in native pixel coordinates.",
+  "Its 10.7 GB n-gram table stays on disk via lazy mmap rather than VRAM, keeping GPU memory near 22–25 GB through 128K context with vision and MTP; requires llama.cpp b13034 or newer.",
+  "Smaller GPUs (8–16 GB) can offload experts to system RAM if the machine has 32 GB+ of RAM, but CPU prefill is far slower and offload tiers are not yet task-evaluated.",
+]
 
 # ---------------------------------------------------------------------------
 # Evaluated on 2026-11-04.

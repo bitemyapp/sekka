@@ -1,0 +1,34 @@
+{
+  "gemma-4-31b": {
+    "repository": "google/gemma-4-31B-it-qat-q4_0-gguf",
+    "revision": "59dde24573e7e61570dba08b18a2e1fe246955ed",
+    "file": "gemma-4-31B_q4_0-it.gguf",
+    "source": "https://huggingface.co/api/models/google/gemma-4-31B-it-qat-q4_0-gguf/revision/59dde24573e7e61570dba08b18a2e1fe246955ed?blobs=true",
+    "bytes": 17651001568,
+    "sha256": "179cfb99212709597eae5929112cfca677e1bbf566178b479ae1da0c4772874b"
+  },
+  "gpt-oss-20b": {
+    "repository": "ggml-org/gpt-oss-20b-GGUF",
+    "revision": "15dcfc7e7c608c6161507211ed43c5b590801b4b",
+    "file": "gpt-oss-20b-MXFP4.gguf",
+    "source": "https://huggingface.co/api/models/ggml-org/gpt-oss-20b-GGUF/revision/15dcfc7e7c608c6161507211ed43c5b590801b4b?blobs=true",
+    "bytes": 12109566624,
+    "sha256": "27cd6c432c7672cb812a92f611cf3ba7bbc35928262bb1e1253ff4ee6ae35901"
+  },
+  "arete-27b": {
+    "repository": "bartowski/NousResearch_Arete-27B-GGUF",
+    "revision": "9762c8502a79bd2b8634735d75f426b9febe092c",
+    "file": "NousResearch_Arete-27B-Q4_K_M.gguf",
+    "source": "https://huggingface.co/api/models/bartowski/NousResearch_Arete-27B-GGUF/revision/9762c8502a79bd2b8634735d75f426b9febe092c?blobs=true",
+    "bytes": 17203416064,
+    "sha256": "6f186a1fe0c4f741acb3a35b5df96bc2fc7279651f48500246e56079418f091b"
+  },
+  "inkling-2-mini": {
+    "repository": "ggml-org/Inkling-2-Mini-GGUF",
+    "revision": "db61c5b492a6a034d986328d28274af0a439aa6c",
+    "file": "Inkling-2-Mini-IQ4_NL.gguf",
+    "source": "https://huggingface.co/api/models/ggml-org/Inkling-2-Mini-GGUF/revision/db61c5b492a6a034d986328d28274af0a439aa6c?blobs=true",
+    "bytes": 17627940768,
+    "sha256": "cbdf3fa9dc50a4124977980f37da4f1fa764b0cfe800d275cd43d26ce2a81af4"
+  }
+}

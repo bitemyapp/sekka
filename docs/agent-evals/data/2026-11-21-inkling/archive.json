@@ -1,0 +1,9 @@
+{
+  "host": "wx-workstation",
+  "path": "/home/callen/work/tasuke-inkling-20261121/tasuke-inkling-20261121-evidence.tar.zst",
+  "sha256": "3c06d79bfdf789ee753730882211ecc5d4232647c770fba6adab77b21a4911ab",
+  "bytes": 248552128,
+  "validation": "zstd integrity, SHA-256 and archive inventory checked on wx",
+  "vm_grade_files": 91,
+  "native_session_files": 50
+}

@@ -22,20 +22,23 @@ pinned to the same files, so what a person downloads is what was measured.
 | `vision` | Present for models that take images, with `coords`: how the model gives screen points (`pixel`, `norm1000`, `norm1`), measured with `tests/agent-evals/grounding.py` |
 | `args`, `offload_args` | Extra llama-server arguments, and those used when experts are moved to system RAM |
 | `keep_reasoning`, `sampling`, `template_kwargs` | Request settings the evaluations used for the model |
-| `files` | Hugging Face repository, revision, path, size and sha256 of each file; downloads are checked against the sha256 before they are used |
-| `draft` | A draft head for speculative decoding (a file of kind `draft`): its llama-server arguments, the GPU memory it adds at the default context (`mib`), additional bytes per token beyond that context (`growth_per_token`, zero if omitted), and its measured `speedup` on the reference GPU. It drafts only where the model fits whole on a dedicated GPU beside it; a model without its draft on disk runs without one |
+| `files` | Hugging Face repository, revision, path, size and sha256 of each file; downloads are checked against the sha256 before they are used. `ple` files hold per-layer n-gram embedding tables that are downloaded beside the weights and lazy-loaded off VRAM via mmap |
+| `draft` | A draft head for speculative decoding (either an external `draft` file or `embedded = true` when the MTP head lives inside the weights GGUF): its llama-server arguments, the GPU memory it adds at the default context (`mib`), additional bytes per token beyond that context (`growth_per_token`, zero if omitted), and its measured `speedup` on the reference GPU. It drafts only where the model fits whole on a dedicated GPU beside it; an external draft not yet on disk runs without one |
 | `scores` | Measured results with their date: `diagnostics` (the bare loop), `diagnostics_omp`, `computer_use` (screenshots) or `computer_use_text` (element lists), and `tasuke`/`computer_use_tasuke` when Tasuke itself was evaluated, with `tasuke_first_turn` (faults fixed before Tasuke asked anything) and `tasuke_harm` (episodes after which the checks found damage); a ranking uses Tasuke's own results only when every evaluated model it ranks has one, and the harnesses' for all of them otherwise, since Tasuke lifts every model it runs |
 | `speed` | Single-stream decode and prefill on the reference GPU (`[reference]`), measured; other GPUs are estimated from memory bandwidth |
 | `incidents` | Anything an evaluation saw the model do to the machine, in plain words; a model with incidents loses ties |
 | `notes` | What the evaluations showed, for people |
 
-`[[default]]` entries are the curated choices: per role, the model to offer
+`[[default]]` entries are the curated choices: per role, the model(s) to offer
 first on machines with at least `min_budget_gib` of room for a model
 (92 % of the largest GPU's memory, less 1.5 GiB when it drives a display, or
-unified memory less 8 GiB), with the reason shown. From 26 GiB, Gemma 4 31B
-is the assistant and the desktop model, so one model does both; below that
-the choice is Gemma 4 26B-A4B with explicit expert offload when needed. An
-8 GiB display GPU leaves a 5.86 GiB model budget, so the older 7.7 GiB
+unified memory less 8 GiB), with the reason shown. Multiple `[[default]]`
+entries at the same `min_budget_gib` tier are shown together as co-recommended
+choices in catalog order (the first remains the first-run default). From 26 GiB,
+Gemma 4 31B (Google, US lineage) and Qwen4 35B-A3B (Alibaba, fastest and highest
+scoring) are recommended alongside each other for both assistant and desktop
+control; below that the choice is Gemma 4 26B-A4B with explicit expert offload
+when needed. An 8 GiB display GPU leaves a 5.86 GiB model budget, so the older 7.7 GiB
 measurement does not qualify that placement; the updated fit moves more experts
 and requires sufficient system RAM. See the [capacity report](../../../docs/agent-evals/small-models-2026-11.md).
 gpt-oss 20B is the curated fast choice. Where a choice

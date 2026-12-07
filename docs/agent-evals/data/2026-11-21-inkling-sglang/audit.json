@@ -1,0 +1,75 @@
+{
+  "native_prompt_ids": {
+    "short": {
+      "count": 57,
+      "sha256_json": "f108386b8836f03d61be8e38dafcb39e4bc6c55b53539abc9351eefc2e999db1"
+    },
+    "long": {
+      "count": 19754,
+      "sha256_json": "cf90bd231ceed20eab9d11b8628da93d539fd411d9d64f5ec2e09a653df5d702"
+    }
+  },
+  "workloads": {
+    "short_cold": {
+      "count": 5,
+      "equal_reasoning_text": 0,
+      "equal_final_text": 5,
+      "on_deltas": [
+        120
+      ],
+      "off_deltas": [
+        254
+      ]
+    },
+    "short_reuse": {
+      "count": 5,
+      "equal_reasoning_text": 0,
+      "equal_final_text": 5,
+      "on_deltas": [
+        120
+      ],
+      "off_deltas": [
+        254
+      ]
+    },
+    "long_cold": {
+      "count": 3,
+      "equal_reasoning_text": 3,
+      "equal_final_text": 3,
+      "on_deltas": [
+        4
+      ],
+      "off_deltas": [
+        14
+      ]
+    },
+    "long_reuse": {
+      "count": 3,
+      "equal_reasoning_text": 0,
+      "equal_final_text": 3,
+      "on_deltas": [
+        4
+      ],
+      "off_deltas": [
+        14
+      ]
+    },
+    "answer_cold": {
+      "count": 3,
+      "equal_reasoning_text": 0,
+      "equal_final_text": 3,
+      "on_deltas": [
+        38
+      ],
+      "off_deltas": [
+        123
+      ]
+    }
+  },
+  "speculative": {
+    "accepted": 1720,
+    "proposed": 9345,
+    "verifies": 1335,
+    "emitted": 3052
+  }
+}
