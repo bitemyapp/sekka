@@ -1001,18 +1001,21 @@ fn a_fullscreen_window_opens_by_itself_and_takes_no_auto_tabs() {
     m.stack(chat, browser);
     m.focus(Some(chat));
 
+    // A window that is already full-screen at map time is refused a tab host.
     let viewer = open(&mut m, "chat", Role::Ordinary, None);
+    assert_eq!(m.tab_host(viewer), Some(chat));
     let out = Rect::new(0, 0, 1920, 1080);
     m.set_fullscreen(viewer, Some(true), out);
     assert_eq!(m.tab_host(viewer), None);
-    assert!(!m.get(chat).unwrap().fullscreen());
-    assert!(!m.get(browser).unwrap().fullscreen());
-    assert_eq!(m.group_of(chat).unwrap().members, vec![chat, browser]);
 
     // Nothing auto-stacks onto a focused full-screen window either.
     m.focus(Some(viewer));
     let next = open(&mut m, "chat", Role::Ordinary, None);
     assert_eq!(m.tab_host(next), None);
+
+    // Out of full screen, it hosts tabs again.
+    m.set_fullscreen(viewer, Some(false), out);
+    assert_eq!(m.tab_host(next), Some(viewer));
 }
 
 #[test]

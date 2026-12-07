@@ -138,7 +138,7 @@ pub struct MapInfo {
     pub ssd: bool,
     /// Its geometry's size.
     pub size: (i32, i32),
-    /// Fullscreen state agreed before the first buffer was mapped.
+    /// Fullscreen state last granted before the first buffer was mapped, acked or not.
     pub fullscreen: bool,
     pub fullscreen_output: Option<Output>,
 }
