@@ -1159,16 +1159,19 @@ pub fn install(bytes: Vec<u8>) -> Vec<Arc<str>> {
 /// it does not justify giving up shared file pages or making `install_file`
 /// `unsafe`.
 pub fn install_file(path: &std::path::Path) -> std::io::Result<Vec<Arc<str>>> {
+    Ok(install_blob(load_file_blob(path)?))
+}
+
+fn load_file_blob(path: &std::path::Path) -> std::io::Result<Blob<u8>> {
     let mut file = std::fs::File::open(path)?;
-    let blob = match Mapped::of(&file) {
-        Some(mapped) => Blob::new(Arc::new(mapped)),
+    match Mapped::of(&file) {
+        Some(mapped) => Ok(Blob::new(Arc::new(mapped))),
         None => {
             let mut bytes = Vec::new();
             std::io::Read::read_to_end(&mut file, &mut bytes)?;
-            Blob::from(bytes)
+            Ok(Blob::from(bytes))
         }
-    };
-    Ok(install_blob(blob))
+    }
 }
 
 /// A file mapped read-only, for as long as this lives.
@@ -1187,9 +1190,6 @@ impl Mapped {
     /// (`ST_RDONLY`, e.g. `/nix/store`) and mapping it works.
     fn of(file: &std::fs::File) -> Option<Mapped> {
         use rustix::fs::{StatVfsMountFlags, fstatvfs};
-        use rustix::mm::{MapFlags, ProtFlags, mmap};
-        let meta = file.metadata().ok()?;
-        let len = usize::try_from(meta.len()).ok().filter(|&n| n > 0 && meta.is_file())?;
         // Only map files on read-only mounts so a writable file overwritten or
         // truncated in place cannot raise SIGBUS or mutate `&[u8]` under the
         // shaper. Decided on purpose (considered and dismissed): a privileged
@@ -1199,9 +1199,22 @@ impl Mapped {
         if !fstatvfs(file).ok()?.f_flag.contains(StatVfsMountFlags::RDONLY) {
             return None;
         }
-        // SAFETY: a new read-only mapping of a whole regular file on a
-        // read-only mount, at an address the kernel chooses; nothing else uses
-        // those addresses.
+        // SAFETY: `file` is on a read-only mount (`ST_RDONLY`), so its bytes
+        // stay immutable for the lifetime of the mapping under the policy above.
+        unsafe { Self::map_file(file) }
+    }
+
+    /// Map a non-empty regular file read-only.
+    ///
+    /// SAFETY: the caller must ensure `file`'s contents are not modified or
+    /// truncated while the returned `Mapped` is alive.
+    unsafe fn map_file(file: &std::fs::File) -> Option<Mapped> {
+        use rustix::mm::{MapFlags, ProtFlags, mmap};
+        let meta = file.metadata().ok()?;
+        let len = usize::try_from(meta.len()).ok().filter(|&n| n > 0 && meta.is_file())?;
+        // SAFETY: a new read-only mapping of a whole regular file at an address
+        // the kernel chooses; nothing else uses those addresses, and the caller
+        // guarantees immutability until `Drop` unmaps it.
         let at = unsafe { mmap(std::ptr::null_mut(), len, ProtFlags::READ, MapFlags::SHARED, file, 0) }.ok()?;
         Some(Mapped { at: std::ptr::NonNull::new(at.cast())?, len })
     }
@@ -1284,21 +1297,50 @@ const STOPS: [(f64, f64); 9] = [
 
 #[cfg(test)]
 mod mapped_tests {
-    use super::Mapped;
+    use super::{Mapped, load_file_blob};
+
+    struct TempFile(std::path::PathBuf);
+    impl Drop for TempFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
 
     #[test]
     fn maps_only_files_on_readonly_mounts() {
-        let writable = std::env::temp_dir().join(format!("sidestep-mapped-rw-{}", std::process::id()));
-        std::fs::write(&writable, b"not a font").unwrap();
-        let file = std::fs::File::open(&writable).unwrap();
+        let writable = TempFile(std::env::temp_dir().join(format!("sidestep-mapped-rw-{}", std::process::id())));
+        let original = b"writable font payload".repeat(512);
+        std::fs::write(&writable.0, &original).unwrap();
+        let file = std::fs::File::open(&writable.0).unwrap();
         assert!(Mapped::of(&file).is_none(), "writable file must be read, not mapped");
         drop(file);
-        std::fs::remove_file(&writable).unwrap();
 
+        // Verify the exact install_file loading path reads writable files into
+        // owned memory so truncating the file in place cannot SIGBUS or alter
+        // the loaded blob (independent of global font registrations).
+        let blob = load_file_blob(&writable.0).unwrap();
+        std::fs::write(&writable.0, b"").unwrap();
+        assert_eq!(blob.as_ref(), original.as_slice());
+
+        // Exercise the mmap / AsRef / munmap path directly on a private file we
+        // do not mutate while mapped (including inside Nix build sandboxes,
+        // where nix-daemon bind-mounts store inputs without `ST_RDONLY`).
+        std::fs::write(&writable.0, &original).unwrap();
+        let ro_probe = std::fs::File::open(&writable.0).unwrap();
+        // SAFETY: `writable.0` is private to this test and is not modified
+        // until `mapped` is dropped below.
+        let mapped = unsafe { Mapped::map_file(&ro_probe) }.expect("regular non-empty file maps");
+        assert_eq!(mapped.as_ref(), original.as_slice());
+        drop(mapped);
+        drop(ro_probe);
+
+        // On booted NixOS / Sekka (where `/nix/store` is mounted `ST_RDONLY`),
+        // also exercise the `fstatvfs` gate end-to-end through `Mapped::of`.
         let ro_candidate = std::env::var_os("AIZOME_FONT_DIR")
             .map(|d| std::path::PathBuf::from(d).join("Archivo-VF.ttf"))
             .filter(|p| p.is_file())
-            .or_else(|| std::env::var_os("FONTCONFIG_FILE").map(std::path::PathBuf::from).filter(|p| p.is_file()));
+            .or_else(|| std::env::var_os("FONTCONFIG_FILE").map(std::path::PathBuf::from).filter(|p| p.is_file()))
+            .or_else(|| std::fs::canonicalize("/bin/sh").ok().filter(|p| p.is_file()));
         if let Some(path) = ro_candidate {
             let file = std::fs::File::open(&path).unwrap();
             let is_ro =

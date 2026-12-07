@@ -29,10 +29,18 @@ mod tests {
     #[test]
     fn lockfile_uses_patched_fontique() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.lock");
-        let lock = std::fs::read_to_string(&path)
-            .unwrap_or_else(|e| panic!("reading {}: {e}", path.display()));
+        let lock = format!(
+            "\n{}",
+            std::fs::read_to_string(&path)
+                .unwrap_or_else(|e| panic!("reading {}: {e}", path.display()))
+        );
         let fontique_blocks: Vec<&str> = lock
-            .split("\n[[package]]\n")
+            .split("\n[[")
+            .filter_map(|block| {
+                block
+                    .strip_prefix("package]]")
+                    .filter(|r| r.starts_with('\n') || r.starts_with("\r\n"))
+            })
             .filter(|block| {
                 block
                     .lines()
