@@ -1513,7 +1513,7 @@ pub fn toplevel_request(st: &mut State, id: WinId, req: ToplevelRequest) {
                 let l = st.lg.r();
                 l.wm.get(id).is_some_and(|win| win.placement == Placement::Free)
                     && l.wm.is_group_active(id)
-                    && !st.az.seat.get_pointer().is_some_and(|p| p.is_grabbed())
+                    && !st.has_logic_pointer_grab()
             };
             if !eligible {
                 return;

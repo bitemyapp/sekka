@@ -712,6 +712,15 @@ impl State {
             self.lg.pointer_grab = Some(serial);
         }
     }
+
+    /// Whether the seat's pointer is currently held by a compositor logic grab
+    /// (move, resize, tab slide, box click, marking menu) rather than a
+    /// client's implicit click grab.
+    pub fn has_logic_pointer_grab(&self) -> bool {
+        self.lg
+            .pointer_grab
+            .is_some_and(|s| self.az.seat.get_pointer().is_some_and(|p| p.has_grab(s)))
+    }
 }
 
 impl Aizome {

@@ -3669,3 +3669,70 @@ fn x11_cli_can_read_wayland_clipboard_while_wayland_focused() {
     }
     assert_eq!(pasted.as_deref(), Some("xclip-from-wayland-terminal"));
 }
+
+#[test]
+fn x11_self_resize_and_normal_hints_work_while_button_held() {
+    // Regression test for hardware Issue #11b: dragging an in-app resize grip
+    // (e.g. Serum 2's own corner) holds the left mouse button inside the X11
+    // window, installing Smithay's implicit click grab (`pointer.is_grabbed()`
+    // is true, `has_logic_pointer_grab()` is false). Both ConfigureRequest and
+    // WM_NORMAL_HINTS min==max updates must still resize the Free window live.
+    let c = Compositor::start(xwayland_opts(&[]));
+    let display = wait_display(&c);
+    let (conn, screen_num) = connect_x11(&display);
+    let win = create_solid_x11_window(&conn, screen_num, 600, 420, 0x337755, "grip\0GripResize", "GripResize");
+    let w = c.wait_window("GripResize");
+    c.ok(Request::Focus { id: w.id });
+    c.settle();
+    let w = c.window("GripResize").unwrap();
+    let (cx, cy) = centre(&w);
+
+    // Hold left mouse button inside the X11 window to activate implicit click grab.
+    synth(
+        &c,
+        vec![
+            Synthetic::PointerMotion { x: cx, y: cy },
+            Synthetic::PointerButton { button: "left".into(), pressed: true },
+        ],
+    );
+    c.settle();
+    let st = match c.request(Request::InputState) {
+        aizome_ipc::Response::InputState { state } => state,
+        other => panic!("unexpected InputState response: {other:?}"),
+    };
+    assert!(
+        st.pointer_grab.as_deref().is_some_and(|g| g.contains("GripResize")),
+        "expected implicit client click grab to be active while left button is held: {st:?}"
+    );
+
+    // 1) ConfigureRequest resize while button is held.
+    conn.configure_window(
+        win,
+        &x11rb::protocol::xproto::ConfigureWindowAux::new().width(500).height(360),
+    )
+    .unwrap();
+    conn.flush().unwrap();
+    c.wait_windows("GripResize resized via ConfigureRequest while button held", |ws| {
+        ws.iter().any(|w| w.title == "GripResize" && w.geometry.w == 500 && w.geometry.h == 360)
+    });
+
+    // 2) WM_NORMAL_HINTS min==max resize while button is STILL held (Serum 2 corner drag).
+    let mut fixed = [0u32; 18];
+    fixed[0] = (1 << 4) | (1 << 5);
+    fixed[5] = 420;
+    fixed[6] = 300;
+    fixed[7] = 420;
+    fixed[8] = 300;
+    conn.change_property32(PropMode::REPLACE, win, AtomEnum::WM_NORMAL_HINTS, AtomEnum::WM_SIZE_HINTS, &fixed)
+        .unwrap();
+    conn.flush().unwrap();
+    c.wait_windows("GripResize resized via WM_NORMAL_HINTS while button held", |ws| {
+        ws.iter().any(|w| w.title == "GripResize" && w.geometry.w == 420 && w.geometry.h == 300)
+    });
+
+    // Release button and confirm final size sticks.
+    synth(&c, vec![Synthetic::PointerButton { button: "left".into(), pressed: false }]);
+    c.settle();
+    let final_w = c.window("GripResize").unwrap();
+    assert_eq!((final_w.geometry.w, final_w.geometry.h), (420, 300));
+}
