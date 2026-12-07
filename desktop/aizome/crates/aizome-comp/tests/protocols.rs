@@ -7,7 +7,7 @@
 mod common;
 
 use std::io::{ErrorKind, Read, Write};
-use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsFd, FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -391,45 +391,42 @@ fn drag_and_drop_with_an_icon_and_actions() {
 
 #[test]
 fn stalled_client_survives_queued_events() {
+    use aizome_comp_core::smithay::reexports::rustix::{io::ioctl_fionread, net::sockopt::set_socket_send_buffer_size};
+
     let c = Compositor::start(Options::default());
     let mut stream = UnixStream::connect(c.dir.join(&c.socket)).expect("connect to wayland socket");
     stream.set_write_timeout(Some(Duration::from_secs(10))).unwrap();
 
-    // Bound the client's send buffer so write_all() cannot return until the
-    // compositor has already read almost all requests and queued >500 KB of
-    // replies while this client has read nothing.
-    let sndbuf: libc::c_int = 16 * 1024;
-    // Safety: valid socket fd and properly sized c_int option value.
-    let rc = unsafe {
-        libc::setsockopt(
-            stream.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_SNDBUF,
-            (&raw const sndbuf).cast(),
-            std::mem::size_of_val(&sndbuf) as libc::socklen_t,
-        )
-    };
-    assert_eq!(rc, 0, "setsockopt(SO_SNDBUF): {}", std::io::Error::last_os_error());
-
-    // Queue 25,000 wl_display.sync requests without reading any replies.
-    // Each sync produces wl_callback.done (12 B) + wl_display.delete_id (12 B)
-    // = 600 KB total: past the kernel socket buffer + 4 KiB default cap, but
-    // within the 1 MiB per-client cap.
-    const COUNT: u32 = 25_000;
-    let mut req = Vec::with_capacity(COUNT as usize * 12);
-    for i in 0..COUNT {
-        let new_id = 2 + i;
-        req.extend_from_slice(&1u32.to_ne_bytes());
-        req.extend_from_slice(&(12u32 << 16).to_ne_bytes());
-        req.extend_from_slice(&new_id.to_ne_bytes());
+    // Each 12-byte wl_display.sync yields 24 bytes (callback.done and display.delete_id).
+    // Keep unprocessed requests small compared with the 512 KiB reply target:
+    // Linux doubles SO_SNDBUF to 32 KiB, a write can overshoot by one 12 KiB
+    // batch, and the backend reads at most 4 KiB at a time.
+    set_socket_send_buffer_size(&stream, 16 * 1024).unwrap();
+    const BATCH: u32 = 1024;
+    let mut count = 0u32;
+    loop {
+        let mut requests = Vec::with_capacity(BATCH as usize * 12);
+        for id in 2 + count..2 + count + BATCH {
+            requests.extend_from_slice(&1u32.to_ne_bytes());
+            requests.extend_from_slice(&(12u32 << 16).to_ne_bytes());
+            requests.extend_from_slice(&id.to_ne_bytes());
+        }
+        stream.write_all(&requests).expect("stalled client disconnected while writing sync requests");
+        count += BATCH;
+        // FIONREAD counts all replies already in the kernel without consuming
+        // any. Grow the burst until the old 4 KiB cap is necessarily exceeded,
+        // even when the server socket has a large send buffer.
+        let readable = ioctl_fionread(&stream).unwrap();
+        if u64::from(count) * 24 - readable >= 512 * 1024 {
+            break;
+        }
     }
-    stream.write_all(&req).expect("stalled client should not be disconnected while writing");
     // Ensure the compositor completes a loop iteration while the client is
     // still unread.
     let _ = c.request(Request::Version);
 
     stream.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
-    let mut replies = vec![0u8; COUNT as usize * 24];
+    let mut replies = vec![0u8; count as usize * 24];
     let mut got = 0;
     let deadline = Instant::now() + Duration::from_secs(10);
     while got < replies.len() {
@@ -447,7 +444,7 @@ fn stalled_client_survives_queued_events() {
             Err(e) => panic!("reading replies after {got}/{}: {e}", replies.len()),
         }
     }
-    let last_id = 2 + COUNT - 1;
+    let last_id = 2 + count - 1;
     let mut saw_last_done = false;
     for chunk in replies.chunks_exact(12) {
         let obj = u32::from_ne_bytes(chunk[0..4].try_into().unwrap());
