@@ -376,6 +376,7 @@ fn gather(
 
 struct FramePacer {
     last_frame: Instant,
+    last_frame_bytes: usize,
     // When output or a change last arrived. A frame the interface holds says
     // nothing about the stream: only a gap in this ends a sustained one.
     last_activity: Instant,
@@ -391,6 +392,7 @@ impl FramePacer {
         let before = now.checked_sub(FRAME).unwrap_or(now);
         Self {
             last_frame: before,
+            last_frame_bytes: 0,
             last_activity: before,
             window_frames: 0,
             window_bytes: 0,
@@ -403,10 +405,15 @@ impl FramePacer {
     fn note_activity(&mut self, now: Instant, bytes: usize, more_ready: bool) {
         let quiet = now.saturating_duration_since(self.last_activity) >= FRAME;
         self.last_activity = now;
-        if quiet && now.saturating_duration_since(self.last_frame) >= FRAME && !self.throttled {
-            self.window_frames = 0;
+        if quiet && !self.throttled {
+            // Only the last frame can have published during the quiet gap.
+            let recent_frame = now.saturating_duration_since(self.last_frame) < FRAME;
+            self.window_frames = u8::from(recent_frame);
             self.window_bytes = self.pending_bytes;
-            self.coalescing = self.window_bytes > INTERACTIVE_BYTES;
+            if recent_frame {
+                self.window_bytes = self.window_bytes.saturating_add(self.last_frame_bytes);
+            }
+            self.coalescing = false;
         }
         self.pending_bytes = self.pending_bytes.saturating_add(bytes);
         self.window_bytes = self.window_bytes.saturating_add(bytes);
@@ -449,6 +456,7 @@ impl FramePacer {
         }
         self.throttled = false;
         self.last_frame = now;
+        self.last_frame_bytes = frame_bytes;
     }
 
     fn wait_timeout_ms(&self, now: Instant) -> i32 {
@@ -1144,6 +1152,7 @@ mod tests {
         // Once FRAME elapses, the coalesced frame publishes, and coalescing
         // remains active while updates keep arriving back-to-back.
         let t4 = t2 + FRAME;
+        pacer.note_activity(t4, 24, false);
         assert!(pacer.should_publish(t4, false, false));
         pacer.on_published(t4, false);
         let t5 = t4 + Duration::from_millis(1);
@@ -1300,6 +1309,49 @@ mod tests {
         let after = at(60) + Duration::from_micros(200);
         pacer.note_activity(after, 24, false);
         assert!(pacer.should_publish(after, false, false));
+    }
+
+    #[test]
+    fn frame_pacer_publishes_an_idle_echo_just_after_a_held_frame_flushes() {
+        let base = Instant::now();
+        let mut pacer = FramePacer::new(base);
+        let at = |ms| base + Duration::from_millis(ms);
+
+        // The UI holds the 10 ms frame while the last two writes arrive.
+        for ms in 0..=12 {
+            pacer.note_activity(at(ms), 24, false);
+            if ms <= 10 && pacer.should_publish(at(ms), false, false) {
+                pacer.on_published(at(ms), false);
+            }
+        }
+        // The UI catches up and the worker publishes the buffered output.
+        assert!(pacer.should_publish(at(100), false, false));
+        pacer.on_published(at(100), false);
+
+        pacer.note_activity(at(101), 24, false);
+        assert!(pacer.should_publish(at(101), false, false), "the first echo after 89 ms of silence should publish");
+    }
+
+    #[test]
+    fn frame_pacer_counts_only_the_recently_flushed_frame_after_idle() {
+        let base = Instant::now();
+        let at = |ms| base + Duration::from_millis(ms);
+        let mut pacer = FramePacer::new(base);
+        for ms in 0..2 {
+            pacer.note_activity(at(ms), 5 * 1024, false);
+            assert!(pacer.should_publish(at(ms), false, false));
+            pacer.on_published(at(ms), false);
+        }
+        pacer.note_activity(at(2), 6 * 1024, false);
+        assert!(pacer.should_publish(at(8), false, false));
+        pacer.on_published(at(8), false);
+
+        // Of the three frames, only the delayed 6 KiB counts toward this burst.
+        pacer.note_activity(at(10), 24, false);
+        assert!(pacer.should_publish(at(10), false, false));
+        pacer.on_published(at(10), false);
+        pacer.note_activity(at(11), 11 * 1024, false);
+        assert!(!pacer.should_publish(at(11), false, false));
     }
 
     #[test]
