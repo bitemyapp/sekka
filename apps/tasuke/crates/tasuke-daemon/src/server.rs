@@ -67,6 +67,9 @@ struct ActiveTurn {
     turn_id: u64,
     control: TurnControl,
     source: TurnSource,
+    /// Pending approval `Event::ToolCall`, replayed to late-subscribing GUIs
+    /// (e.g., when a user opens Tasuke after seeing "Needs approval" on the HUD).
+    pending_approval: Option<Event>,
 }
 
 struct ActiveVoiceCapture {
@@ -74,6 +77,7 @@ struct ActiveVoiceCapture {
     cancel: Arc<AtomicBool>,
     chime_stopped: Arc<AtomicBool>,
     preflight_frame: Arc<Mutex<Option<u64>>>,
+    is_wake: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -129,6 +133,9 @@ struct DaemonState {
     /// True when the user explicitly pinned `voice_session` via `SetVoiceSession`.
     voice_session_pinned: bool,
     voice_state: VoiceState,
+    /// Last non-empty detail while `voice_state == AwaitingApproval`, replayed
+    /// to late-connecting HUD/GUI subscribers.
+    voice_state_detail: Option<String>,
     last_tts_error: Option<String>,
     active_voice_capture: Option<ActiveVoiceCapture>,
     wake_monitor: Option<WakeMonitorHandle>,
@@ -161,6 +168,13 @@ impl Inner {
     fn set_voice_state(&self, next: VoiceState, detail: Option<String>) {
         let changed = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if next == VoiceState::AwaitingApproval {
+                if detail.is_some() {
+                    st.voice_state_detail = detail.clone();
+                }
+            } else {
+                st.voice_state_detail = None;
+            }
             if st.voice_state != next || detail.is_some() {
                 st.voice_state = next;
                 true
@@ -591,20 +605,40 @@ fn handle_connection(mut stream: UnixStream, inner: Arc<Inner>) {
 
     if let Request::Subscribe { session_id } = wire.request {
         let (tx, rx) = mpsc::channel::<DaemonEvent>();
-        let (cur_state, cur_voice_session) = {
+        let (cur_state, cur_detail, cur_voice_session, active_snapshots) = {
             let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
             st.subscribers.push(Subscriber { filter: session_id.clone(), tx });
-            (st.voice_state, st.voice_session.clone())
+            let active: Vec<(SessionId, u64, Option<Event>)> = st
+                .active_turns
+                .iter()
+                .map(|(sid, t)| (sid.clone(), t.turn_id, t.pending_approval.clone()))
+                .collect();
+            (st.voice_state, st.voice_state_detail.clone(), st.voice_session.clone(), active)
         };
         if write_json_line(&mut stream, &Response::ok(ResponseData::Subscribed)).is_err() {
             return;
         }
         let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
         // Send initial state snapshot on global subscriptions so reconnecting
-        // HUDs and GUIs never stay frozen in a stale state.
+        // HUDs and late-opening GUIs observe running turns and pending approvals.
         if session_id.is_none() {
-            let _ = write_json_line(&mut stream, &DaemonEvent::VoiceStateChanged { state: cur_state, detail: None });
+            let _ = write_json_line(
+                &mut stream,
+                &DaemonEvent::VoiceStateChanged { state: cur_state, detail: cur_detail },
+            );
             let _ = write_json_line(&mut stream, &DaemonEvent::VoiceSessionChanged { session_id: cur_voice_session });
+            for (sid, tid, pending_approval) in active_snapshots {
+                let _ = write_json_line(
+                    &mut stream,
+                    &DaemonEvent::SessionUpdated { session_id: sid.clone(), running: true },
+                );
+                if let Some(ev) = pending_approval {
+                    let _ = write_json_line(
+                        &mut stream,
+                        &DaemonEvent::TurnEvent { session_id: sid, turn_id: tid, event: ev },
+                    );
+                }
+            }
         }
         for ev in rx {
             if write_json_line(&mut stream, &ev).is_err() {
@@ -889,7 +923,10 @@ fn start_turn_inner(
         let handle = Agent::start(&session, &text, options);
         let (control, events, join) = handle.split();
         let approval_ctl = control.clone();
-        st.active_turns.insert(sid.clone(), ActiveTurn { turn_id, control, source });
+        st.active_turns.insert(
+            sid.clone(),
+            ActiveTurn { turn_id, control, source, pending_approval: None },
+        );
         drop(st);
 
         if voice_session_changed {
@@ -923,6 +960,30 @@ fn start_turn_inner(
                         relay_inner.play_chime(ChimeKind::Cancel);
                     }
                 }
+                match &event {
+                    Event::ToolCall { needs, .. }
+                        if matches!(
+                            needs,
+                            tasuke_agent::Approval::Ask { .. } | tasuke_agent::Approval::AskRoot { .. }
+                        ) =>
+                    {
+                        let mut st = relay_inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(t) = st.active_turns.get_mut(&relay_sid)
+                            && t.turn_id == turn_id
+                        {
+                            t.pending_approval = Some(event.clone());
+                        }
+                    }
+                    Event::ToolStarted { .. } | Event::ToolOutput { .. } | Event::TurnFinished { .. } => {
+                        let mut st = relay_inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(t) = st.active_turns.get_mut(&relay_sid)
+                            && t.turn_id == turn_id
+                        {
+                            t.pending_approval = None;
+                        }
+                    }
+                    _ => {}
+                }
                 if source == TurnSource::Voice {
                     match &event {
                         Event::ToolCall { id, call, needs }
@@ -938,7 +999,9 @@ fn start_turn_inner(
                             if voice_still_current(&relay_inner) {
                                 relay_inner.set_voice_state(
                                     VoiceState::AwaitingApproval,
-                                    Some(format!("Needs approval in Tasuke: {summary}")),
+                                    Some(format!(
+                                        "{summary} — open Tasuke to approve or decline (skips in 45 s)"
+                                    )),
                                 );
                                 relay_inner.play_chime(ChimeKind::Attention);
                                 if speak_reply
@@ -1084,7 +1147,7 @@ fn sync_wake_monitor(inner: &Arc<Inner>) {
             pause_inner.upgrade().is_some_and(|s| {
                 let st = s.state.lock().unwrap_or_else(|e| e.into_inner());
                 st.active_voice_capture.is_some()
-                    || st.voice_state == VoiceState::Speaking
+                    || st.voice_state != VoiceState::Idle
                     || s.speech().is_some_and(|p| p.is_speaking())
             })
         },
@@ -1128,11 +1191,12 @@ fn sync_wake_monitor(inner: &Arc<Inner>) {
                     p.interrupt();
                 }
                 s.cancel_voice_turn();
-                s.wait_for_voice_turn_clear(Duration::from_millis(400));
+                s.wait_for_voice_turn_clear(Duration::from_millis(800));
             }
-            if let Err(e) =
-                start_turn_inner(&s, None, text, TurnSource::Voice, TurnOverrides::default(), frame_id)
-            {
+            // Passive wake-word triggers must NEVER auto-run commands without explicit
+            // user approval, so ambient audio (games, videos, calls) cannot trigger mutations.
+            let wake_overrides = TurnOverrides { auto_approve_commands: Some(false), ..TurnOverrides::default() };
+            if let Err(e) = start_turn_inner(&s, None, text, TurnSource::Voice, wake_overrides, frame_id) {
                 log::warn!("tasuke wake turn failed: {e}");
                 s.set_voice_state(VoiceState::Idle, Some(e));
             }
@@ -1182,7 +1246,7 @@ fn voice_start_with_mode(inner: &Arc<Inner>, auto_stop_on_silence: bool) -> Resu
             p.interrupt();
         }
         inner.cancel_voice_turn();
-        inner.wait_for_voice_turn_clear(Duration::from_millis(400));
+        inner.wait_for_voice_turn_clear(Duration::from_millis(800));
     } else if inner.has_active_voice_turn() {
         return Err("Already answering a voice turn — enable barge-in or press Silence first.".into());
     }
@@ -1226,6 +1290,7 @@ fn voice_start_with_mode(inner: &Arc<Inner>, auto_stop_on_silence: bool) -> Resu
             cancel: cancel.clone(),
             chime_stopped: chime_stopped.clone(),
             preflight_frame: preflight_slot,
+            is_wake: auto_stop_on_silence,
         });
     }
     inner.play_chime(ChimeKind::Start);
@@ -1236,14 +1301,15 @@ fn voice_start_with_mode(inner: &Arc<Inner>, auto_stop_on_silence: bool) -> Resu
     let max_wait = Duration::from_secs(max_seconds.saturating_add(30));
     let _ = thread::Builder::new().name("tasuke-voice-poll".into()).spawn(move || {
         let reply = koe.wait_for_transcript(&token, &cancel, max_wait);
-        let preflight_id = {
+        let (preflight_id, is_wake) = {
             let mut st = poll_inner.state.lock().unwrap_or_else(|e| e.into_inner());
             if st.active_voice_capture.as_ref().is_some_and(|c| c.token == token) {
                 st.active_voice_capture
                     .take()
-                    .and_then(|c| *c.preflight_frame.lock().unwrap_or_else(|e| e.into_inner()))
+                    .map(|c| (*c.preflight_frame.lock().unwrap_or_else(|e| e.into_inner()), c.is_wake))
+                    .unwrap_or((None, false))
             } else {
-                None
+                (None, false)
             }
         };
         if cancel.load(Ordering::SeqCst) || poll_inner.shutdown.load(Ordering::SeqCst) {
@@ -1256,8 +1322,13 @@ fn voice_start_with_mode(inner: &Arc<Inner>, auto_stop_on_silence: bool) -> Resu
         match reply {
             Ok(cap) => {
                 if let Some(text) = cap.text.filter(|t| !t.trim().is_empty()) {
+                    // Always-listening wake-word turns never auto-approve commands.
+                    let overrides = TurnOverrides {
+                        auto_approve_commands: is_wake.then_some(false),
+                        ..TurnOverrides::default()
+                    };
                     if let Err(e) =
-                        start_turn_inner(&poll_inner, None, text, TurnSource::Voice, TurnOverrides::default(), preflight_id)
+                        start_turn_inner(&poll_inner, None, text, TurnSource::Voice, overrides, preflight_id)
                     {
                         poll_inner.set_voice_state(VoiceState::Idle, Some(e));
                     }
@@ -2076,7 +2147,9 @@ mod tests {
         let mut opts = Options::new(format!("http://127.0.0.1:{}/v1", addr.port()), "test-model");
         opts.vision = false;
         opts.act = true;
-        opts.auto_approve_commands = false;
+        // Enable auto_approve_commands in config so we also verify wake-word turns
+        // passing `auto_approve_commands: Some(false)` still demand approval!
+        opts.auto_approve_commands = true;
         opts.data_dir = DataDir::new(root.join("data"));
 
         // Use a real fast System command so SpeechPlayer exercises `on_speaking(true/false)`
@@ -2100,7 +2173,13 @@ mod tests {
         sub.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
 
         let (sid, _) = client
-            .start_turn(None, "Run echo approved-ok", TurnSource::Voice, TurnOverrides::default(), None)
+            .start_turn(
+                None,
+                "Run touch marker",
+                TurnSource::Voice,
+                TurnOverrides { auto_approve_commands: Some(false), ..TurnOverrides::default() },
+                None,
+            )
             .unwrap();
 
         let mut saw_approval_state = false;
@@ -2134,6 +2213,37 @@ mod tests {
             VoiceState::AwaitingApproval,
             "TTS speaking the approval prompt must not overwrite AwaitingApproval"
         );
+
+        // A late-opening GUI subscribing while approval is pending must immediately receive
+        // AwaitingApproval + detail, SessionUpdated { running: true }, and the pending ToolCall.
+        let mut late_sub = client.subscribe(None).unwrap();
+        late_sub.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        match late_sub.next_event().unwrap().unwrap() {
+            DaemonEvent::VoiceStateChanged { state: VoiceState::AwaitingApproval, detail } => {
+                assert!(
+                    detail.as_deref().is_some_and(|d| d.contains("open Tasuke to approve")),
+                    "unexpected detail: {detail:?}"
+                );
+            }
+            other => panic!("expected VoiceStateChanged(AwaitingApproval), got {other:?}"),
+        }
+        assert_eq!(
+            late_sub.next_event().unwrap().unwrap(),
+            DaemonEvent::VoiceSessionChanged { session_id: Some(sid.clone()) }
+        );
+        assert_eq!(
+            late_sub.next_event().unwrap().unwrap(),
+            DaemonEvent::SessionUpdated { session_id: sid.clone(), running: true }
+        );
+        match late_sub.next_event().unwrap().unwrap() {
+            DaemonEvent::TurnEvent { session_id, event: Event::ToolCall { id, needs, .. }, .. } => {
+                assert_eq!(session_id, sid);
+                assert_eq!(id, call_id);
+                assert!(matches!(needs, tasuke_agent::Approval::Ask { .. }));
+            }
+            other => panic!("expected pending ToolCall replay, got {other:?}"),
+        }
+        drop(late_sub);
 
         // Pressing push-to-talk during pending approval must NOT cancel the turn.
         let ptt_err = client.voice_start().unwrap_err().to_string();

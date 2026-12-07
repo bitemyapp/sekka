@@ -417,6 +417,9 @@ pub struct VadSegmenter {
     onset_streak: usize,
     quiet_streak: usize,
     utterance_chunks: usize,
+    /// Number of active speech chunks (excluding pre-roll and trailing silence)
+    /// so brief coughs, clicks, and chimes never pass `min_utterance_chunks`.
+    speech_chunks: usize,
     buffer: Vec<u8>,
 }
 
@@ -428,7 +431,7 @@ impl VadSegmenter {
             min_threshold: speech_threshold.clamp(0.003, 0.25),
             noise_floor: speech_threshold * 0.5,
             silence_chunks,
-            min_utterance_chunks: 18, // 360 ms minimum speech
+            min_utterance_chunks: 18, // 360 ms minimum active speech
             max_utterance_chunks,
             pre_roll: VecDeque::with_capacity(16),
             pre_roll_cap: 15, // 300 ms pre-roll so wake-word onset isn't clipped
@@ -436,6 +439,7 @@ impl VadSegmenter {
             onset_streak: 0,
             quiet_streak: 0,
             utterance_chunks: 0,
+            speech_chunks: 0,
             buffer: Vec::new(),
         }
     }
@@ -445,6 +449,7 @@ impl VadSegmenter {
         self.onset_streak = 0;
         self.quiet_streak = 0;
         self.utterance_chunks = 0;
+        self.speech_chunks = 0;
         self.buffer.clear();
         self.pre_roll.clear();
     }
@@ -474,6 +479,7 @@ impl VadSegmenter {
                 self.onset_streak = 0;
                 self.quiet_streak = 0;
                 self.utterance_chunks = 0;
+                self.speech_chunks = 3;
                 self.buffer.clear();
                 for prev in self.pre_roll.drain(..) {
                     self.buffer.extend_from_slice(&prev);
@@ -488,17 +494,19 @@ impl VadSegmenter {
         self.utterance_chunks += 1;
         if active {
             self.quiet_streak = 0;
+            self.speech_chunks += 1;
         } else {
             self.quiet_streak += 1;
         }
 
         if self.quiet_streak >= self.silence_chunks || self.utterance_chunks >= self.max_utterance_chunks {
-            let chunks = self.utterance_chunks;
+            let speech = self.speech_chunks;
             let pcm = std::mem::take(&mut self.buffer);
             self.in_speech = false;
             self.quiet_streak = 0;
             self.utterance_chunks = 0;
-            if chunks >= self.min_utterance_chunks {
+            self.speech_chunks = 0;
+            if speech >= self.min_utterance_chunks {
                 return Some(VadEvent::Utterance(pcm));
             }
         }
@@ -624,6 +632,7 @@ pub fn spawn_wake_monitor<FStart, FUtter, FPause, FPhrases>(
                         continue;
                     }
                     let token = format!("tasuke-wake-{}-{id}", std::process::id());
+                    let mut koe_busy = false;
                     let transcript = match koe.transcribe_pcm(&token, &pcm_path) {
                         Ok(_) => match koe.wait_for_transcript(&token, &stop, Duration::from_secs(20)) {
                             Ok(r) if r.error.is_none() => {
@@ -634,29 +643,49 @@ pub fn spawn_wake_monitor<FStart, FUtter, FPause, FPhrases>(
                                 r.text
                             }
                             Ok(r) => {
-                                log::warn!(
-                                    "tasuke wake monitor Koe returned error: {}",
-                                    r.error.as_deref().unwrap_or("unknown")
-                                );
-                                koe_ok = false;
-                                healthy.store(false, Ordering::SeqCst);
+                                let msg = r.error.as_deref().unwrap_or("unknown");
+                                let lower = msg.to_ascii_lowercase();
+                                if lower.contains("busy") || lower.contains("active") {
+                                    koe_busy = true;
+                                } else {
+                                    log::warn!("tasuke wake monitor Koe returned error: {msg}");
+                                    koe_ok = false;
+                                    healthy.store(false, Ordering::SeqCst);
+                                }
                                 None
                             }
                             Err(e) => {
-                                log::warn!("tasuke wake monitor Koe transcription failed: {e}");
-                                koe_ok = false;
-                                healthy.store(false, Ordering::SeqCst);
+                                let lower = e.to_string().to_ascii_lowercase();
+                                if lower.contains("busy") || lower.contains("active") {
+                                    koe_busy = true;
+                                } else {
+                                    log::warn!("tasuke wake monitor Koe transcription failed: {e}");
+                                    koe_ok = false;
+                                    healthy.store(false, Ordering::SeqCst);
+                                }
                                 None
                             }
                         },
                         Err(e) => {
-                            log::warn!("tasuke wake monitor could not reach Koe: {e}");
-                            koe_ok = false;
-                            healthy.store(false, Ordering::SeqCst);
+                            let lower = e.to_string().to_ascii_lowercase();
+                            if lower.contains("busy") || lower.contains("active") {
+                                koe_busy = true;
+                            } else {
+                                log::warn!("tasuke wake monitor could not reach Koe: {e}");
+                                koe_ok = false;
+                                healthy.store(false, Ordering::SeqCst);
+                            }
                             None
                         }
                     };
                     let _ = fs::remove_file(&pcm_path);
+                    if koe_busy {
+                        // Koe is currently handling dictation or push-to-talk — back off
+                        // briefly instead of hammering Koe's control socket.
+                        vad.reset();
+                        thread::sleep(Duration::from_millis(1500));
+                        continue;
+                    }
                     let phrases = get_wake_phrases();
                     if !should_stop()
                         && let Some(text) = transcript
@@ -798,5 +827,30 @@ openai_voice = "alloy"
         // Original file contents remain untouched.
         assert_eq!(fs::read_to_string(paths.config_file()).unwrap(), broken);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn vad_segmenter_drops_short_coughs_and_clicks_below_min_speech() {
+        let mut vad = VadSegmenter::new(0.02, 0.5, 10);
+        let quiet: Vec<u8> = (0..CHUNK_SAMPLES).flat_map(|_| 40_i16.to_ne_bytes()).collect();
+        let loud: Vec<u8> =
+            (0..CHUNK_SAMPLES).flat_map(|i| if i % 2 == 0 { 6000_i16 } else { -6000_i16 }.to_ne_bytes()).collect();
+
+        // Fill pre-roll (15 chunks = 300 ms).
+        for _ in 0..20 {
+            assert_eq!(vad.push_chunk(&quiet), None);
+        }
+        // Short cough: 6 active chunks (120 ms < 360 ms minimum).
+        assert_eq!(vad.push_chunk(&loud), None);
+        assert_eq!(vad.push_chunk(&loud), None);
+        assert_eq!(vad.push_chunk(&loud), Some(VadEvent::SpeechStarted));
+        for _ in 0..3 {
+            assert_eq!(vad.push_chunk(&loud), None);
+        }
+        // Trailing silence closes the segment, but total active speech (6 chunks)
+        // is below `min_utterance_chunks` (18), so NO Utterance may be emitted!
+        for _ in 0..40 {
+            assert_eq!(vad.push_chunk(&quiet), None);
+        }
     }
 }

@@ -1250,15 +1250,11 @@ pub fn engine_statuses(cfg: &TtsConfig, paths: &Paths, check_keyring: bool) -> V
         let mut probe = cfg.clone();
         probe.backend = backend;
         let res = if backend == TtsBackend::OpenAiSpeech && !check_keyring {
+            // Keyring presence is tracked by the GUI on connect/load so we avoid
+            // spawning `secret-tool` on every 5 s status poll.
             if find_on_path("pw-play").is_none() {
                 Err("PipeWire audio player `pw-play` was not found on PATH.".into())
-            } else if !is_default_openai_base_url(&cfg.openai_base_url)
-                || std::env::var("OPENAI_API_KEY").is_ok_and(|k| !k.trim().is_empty())
-            {
-                Ok(backend)
             } else {
-                // Keyring presence is tracked by the GUI on connect/load; avoid
-                // invoking `secret-tool` on every 5 s daemon status poll.
                 Ok(backend)
             }
         } else {
@@ -2008,10 +2004,16 @@ fn play_openai_speech(
     latency_out: &AtomicU64,
     started_at: &mut Option<Instant>,
 ) -> io::Result<()> {
-    let key = secrets::key_for(CloudProvider::OpenAi);
-    if is_default_openai_base_url(&cfg.openai_base_url) && key.is_none() {
-        return Err(io::Error::new(io::ErrorKind::PermissionDenied, missing_openai_key_message(paths)));
-    }
+    // Only send the user's OpenAI Platform key to OpenAI's own endpoint; never
+    // forward it to custom/local OpenAI-compatible speech servers.
+    let key = if is_default_openai_base_url(&cfg.openai_base_url) {
+        let Some(k) = secrets::key_for(CloudProvider::OpenAi) else {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, missing_openai_key_message(paths)));
+        };
+        Some(k)
+    } else {
+        None
+    };
     let (first_chunk, resp) = request_openai_speech(cfg, key.as_ref().map(|k| k.expose()), text)?;
     stream_pcm_response_to_pw_play(
         "OpenAI Speech",

@@ -325,6 +325,9 @@ pub fn format_daemon_error(err: &io::Error) -> String {
         io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused => {
             "Tasuke's background service isn't running — start it with `tasuke daemon start`.".into()
         }
+        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => {
+            "Timed out waiting for tasuke-daemon — the service may be busy or loading a model.".into()
+        }
         _ => err.to_string(),
     }
 }
@@ -455,15 +458,12 @@ pub fn hud_pid_path() -> PathBuf {
 }
 
 /// Exclusive advisory lock ensuring only one `--hud` overlay runs per user.
+///
+/// Intentionally keeps the lockfile inode in place on drop so rapid close/open
+/// cycles never unlink a newly launched HUD's lockfile; liveness is determined
+/// strictly by the kernel `flock`.
 pub struct HudInstanceLock {
     _file: std::fs::File,
-    path: PathBuf,
-}
-
-impl Drop for HudInstanceLock {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
-    }
 }
 
 /// Acquire the single-instance HUD lock and record our PID. Returns `None` if
@@ -485,7 +485,7 @@ pub fn acquire_hud_lock() -> Option<HudInstanceLock> {
     let _ = file.set_len(0);
     let _ = write!(file, "{}", std::process::id());
     let _ = file.flush();
-    Some(HudInstanceLock { _file: file, path })
+    Some(HudInstanceLock { _file: file })
 }
 
 /// Return the PID of a live single-instance HUD process, verified via `flock`
@@ -508,7 +508,8 @@ pub fn running_hud_pid() -> Option<u32> {
     raw.trim().parse::<u32>().ok().filter(|&pid| pid > 1)
 }
 
-/// Stop the live flock-verified Jarvis HUD process with `SIGTERM`.
+/// Stop the live flock-verified Jarvis HUD process with `SIGTERM` and briefly
+/// wait for it to release its advisory lock.
 pub fn stop_running_hud() -> bool {
     let Some(pid) = running_hud_pid() else {
         return false;
@@ -516,7 +517,13 @@ pub fn stop_running_hud() -> bool {
     // SAFETY: `pid` holds our own user's `hud.pid` flock right now.
     let ok = unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) == 0 };
     if ok {
-        let _ = std::fs::remove_file(hud_pid_path());
+        let deadline = std::time::Instant::now() + Duration::from_millis(250);
+        while std::time::Instant::now() < deadline {
+            if running_hud_pid().is_none() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
     }
     ok
 }
