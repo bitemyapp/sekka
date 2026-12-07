@@ -766,8 +766,13 @@ impl Shell {
     pub fn bar_model(&self, screen: &Screen) -> BarModel {
         let (app_name, menus) = self.focused_menus();
         let primary = self.primary().is_some_and(|p| p.output.id == screen.output.id);
-        let folded = (self.deskbar_cfg.collapsed || self.deskbar_cfg.auto_hide)
-            .then(|| self.wm.deskbar(&self.deskbar_cfg.pinned).iter().filter(|a| !a.windows.is_empty()).count());
+        let folded = (self.deskbar_cfg.collapsed || self.deskbar_cfg.auto_hide).then(|| {
+            self.wm
+                .deskbar(&self.deskbar_cfg.pinned, self.apps.as_deref())
+                .iter()
+                .filter(|a| !a.windows.is_empty())
+                .count()
+        });
         BarModel {
             app_name,
             menus: menus.iter().map(|m| m.title.clone()).collect(),
@@ -1083,9 +1088,10 @@ impl Shell {
             }
             Action::Session(SessionVerb::Lock) => self.lock(cx),
             Action::Pin { app_id, on } => {
-                self.deskbar_cfg.pinned.retain(|a| *a != app_id);
+                let index = self.apps.as_deref();
+                self.deskbar_cfg.pinned.retain(|a| !crate::apps::same_app_identity(a, &app_id, index));
                 if on {
-                    self.deskbar_cfg.pinned.push(app_id);
+                    self.deskbar_cfg.pinned.push(crate::apps::canonical_app_id(&app_id, index));
                 }
                 self.save_section("deskbar");
             }
@@ -1757,6 +1763,13 @@ impl Program for Shell {
                     })));
                 }
                 self.apps = Some(index);
+                // Re-resolve Deskbar icons now that desktop entries (and any
+                // updated Icon= keys) are available; early startup lookups
+                // before AppIndex loaded may have cached None for alias IDs.
+                if let Some(lookup) = &self.icon_lookup {
+                    lookup.invalidate();
+                }
+                self.icons.clear();
                 // The holders' names come from the apps' desktop entries.
                 self.holders_may_be_renamed();
             }

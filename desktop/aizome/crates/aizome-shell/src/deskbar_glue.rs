@@ -80,15 +80,15 @@ impl Shell {
 
     /// An app's name, glyph and colour, as the Deskbar shows it.
     pub fn app_look(&self, app_id: &str) -> (String, Icon, Hue) {
-        let hello = self.registry.apps().find(|a| a.app_id == app_id).map(|a| a.name.clone());
-        let name = catalog::display_name(self.apps.as_deref(), hello.as_deref(), app_id);
+        let index = self.apps.as_deref();
+        let hello = self
+            .registry
+            .apps()
+            .find(|a| crate::apps::same_app_identity(&a.app_id, app_id, index))
+            .map(|a| a.name.clone());
+        let name = catalog::display_name(index, hello.as_deref(), app_id);
         let (glyph, hue) = catalog::glyph_for(app_id).unwrap_or_else(|| {
-            let cats = self
-                .apps
-                .as_deref()
-                .and_then(|i| i.match_window(app_id))
-                .map(|a| a.categories.clone())
-                .unwrap_or_default();
+            let cats = index.and_then(|i| i.match_window(app_id)).map(|a| a.categories.clone()).unwrap_or_default();
             (catalog::glyph_by_category(&cats), Hue::Text2)
         });
         (name, glyph, hue)
@@ -124,16 +124,21 @@ impl Shell {
 
     /// Whether an app's windows show folded under it.
     pub fn is_folded(&self, app_id: &str, windows: usize, focused: bool) -> bool {
-        match self.folded.get(app_id) {
-            Some(f) => *f,
+        let entry = self.folded.get(app_id).copied().or_else(|| {
+            let index = self.apps.as_deref()?;
+            self.folded.iter().find(|(k, _)| crate::apps::same_app_identity(k, app_id, Some(index))).map(|(_, &v)| v)
+        });
+        match entry {
+            Some(f) => f,
             None => windows >= 3 && !focused,
         }
     }
 
     pub fn deskbar_model(&self) -> DeskbarModel {
+        let index = self.apps.as_deref();
         let mut apps: Vec<AppRow> = self
             .wm
-            .deskbar(&self.deskbar_cfg.pinned)
+            .deskbar(&self.deskbar_cfg.pinned, index)
             .into_iter()
             .map(|a| {
                 let (name, glyph, hue) = self.app_look(&a.app_id);
@@ -163,9 +168,22 @@ impl Shell {
             })
             .collect();
         // Unread notifications under their app (apps not running get a row).
+        let mut note_apps: Vec<String> = Vec::new();
         for app in self.notes.apps_with_unread() {
-            let unread = self.notes.unread(&app);
-            if !apps.iter().any(|a| a.app_id == app) {
+            let id = crate::apps::canonical_app_id(&app, index);
+            if !note_apps.contains(&id) {
+                note_apps.push(id);
+            }
+        }
+        for app in note_apps {
+            let unread: Vec<&crate::notifications::store::Notification> = self
+                .notes
+                .list
+                .iter()
+                .rev()
+                .filter(|n| !n.read && crate::apps::same_app_identity(&n.filed_under, &app, index))
+                .collect();
+            if !apps.iter().any(|a| crate::apps::same_app_identity(&a.app_id, &app, index)) {
                 let (name, glyph, hue) = self.app_look(&app);
                 let name = unread.first().map(|n| n.app_name.clone()).filter(|n| !n.is_empty()).unwrap_or(name);
                 apps.push(AppRow {
@@ -173,7 +191,7 @@ impl Shell {
                     name,
                     glyph,
                     hue,
-                    image: None,
+                    image: self.icons.get(&app).cloned().flatten().map(crate::look::Pic),
                     windows: vec![],
                     folded: true,
                     focused: false,
@@ -181,9 +199,9 @@ impl Shell {
                     cards: vec![],
                 });
             }
-            let row = apps.iter_mut().find(|a| a.app_id == app).expect("added");
+            let row = apps.iter_mut().find(|a| crate::apps::same_app_identity(&a.app_id, &app, index)).expect("added");
             row.unread = unread.len();
-            let all = self.notes_open.contains(&app);
+            let all = self.notes_open.iter().any(|a| crate::apps::same_app_identity(a, &row.app_id, index));
             row.cards = unread
                 .iter()
                 .take(if all { 8 } else { 1 })
@@ -197,7 +215,13 @@ impl Shell {
         }
         // Unlisted apps retain their normal pinned/launch order; explicit
         // ordering never manufactures a row for an app that has gone away.
-        apps.sort_by_key(|a| self.deskbar_cfg.order.iter().position(|id| id == &a.app_id).unwrap_or(usize::MAX));
+        apps.sort_by_key(|a| {
+            self.deskbar_cfg
+                .order
+                .iter()
+                .position(|id| crate::apps::same_app_identity(id, &a.app_id, index))
+                .unwrap_or(usize::MAX)
+        });
         let shelf = self
             .shelf
             .items
@@ -246,7 +270,9 @@ impl Shell {
         if let Some(drag) = &self.deskbar_visibility.dragging {
             let model = self.deskbar_model();
             let present = match drag {
-                DragTarget::App(id) => model.apps.iter().any(|a| a.app_id == *id),
+                DragTarget::App(id) => {
+                    model.apps.iter().any(|a| crate::apps::same_app_identity(&a.app_id, id, self.apps.as_deref()))
+                }
                 DragTarget::Window(id) => model.apps.iter().any(|a| !a.folded && a.windows.iter().any(|w| w.id == *id)),
             };
             if !present {
@@ -345,9 +371,15 @@ impl Shell {
                 // "Screenshot" and "Aizome") has nothing to launch, and
                 // trying only files another notification under it. It shows
                 // them instead, as its count does.
-                let window = self.wm.app_window_to_activate(&app_id, self.apps.as_deref()).is_some();
-                let known = self.apps.as_deref().is_some_and(|i| i.match_window_identity(&app_id).is_some());
-                if !window && !known && !self.notes.unread(&app_id).is_empty() {
+                let index = self.apps.as_deref();
+                let window = self.wm.app_window_to_activate(&app_id, index).is_some();
+                let known = index.is_some_and(|i| i.match_window_identity(&app_id).is_some());
+                let has_unread = self
+                    .notes
+                    .list
+                    .iter()
+                    .any(|n| !n.read && crate::apps::same_app_identity(&n.filed_under, &app_id, index));
+                if !window && !known && has_unread {
                     self.deskbar_msg(DeskbarMsg::ShowNotes(app_id), cx);
                 } else {
                     self.run(Action::FocusApp { app_id }, cx);
@@ -355,10 +387,12 @@ impl Shell {
             }
             DeskbarMsg::AppMenu(app_id, at) => {
                 let Some(k) = self.deskbar else { return };
-                let running = self.wm.app_window_to_activate(&app_id, self.apps.as_deref()).is_some();
-                let pinned = self.deskbar_cfg.pinned.contains(&app_id);
+                let index = self.apps.as_deref();
+                let running = self.wm.app_window_to_activate(&app_id, index).is_some();
+                let pinned = self.deskbar_cfg.pinned.iter().any(|p| crate::apps::same_app_identity(p, &app_id, index));
                 let apps = self.deskbar_model().apps;
-                let position = apps.iter().position(|a| a.app_id == app_id).unwrap_or(0);
+                let position =
+                    apps.iter().position(|a| crate::apps::same_app_identity(&a.app_id, &app_id, index)).unwrap_or(0);
                 let menu = ShellMenu::new(
                     self.app_look(&app_id).0,
                     vec![
@@ -398,9 +432,16 @@ impl Shell {
                 }
             },
             DeskbarMsg::Fold(app_id) => {
-                let model_folded =
-                    self.deskbar_model().apps.iter().find(|a| a.app_id == app_id).map(|a| a.folded).unwrap_or(false);
-                self.folded.insert(app_id, !model_folded);
+                let index = self.apps.as_deref();
+                let model_folded = self
+                    .deskbar_model()
+                    .apps
+                    .iter()
+                    .find(|a| crate::apps::same_app_identity(&a.app_id, &app_id, index))
+                    .map(|a| a.folded)
+                    .unwrap_or(false);
+                self.folded.retain(|k, _| !crate::apps::same_app_identity(k, &app_id, index));
+                self.folded.insert(crate::apps::canonical_app_id(&app_id, index), !model_folded);
             }
             DeskbarMsg::FocusWindow(id) => self.ipc.send(Request::Focus { id }),
             DeskbarMsg::CloseWindow(id) => self.ipc.send(Request::Close { id: Some(id) }),
@@ -426,11 +467,16 @@ impl Shell {
             DeskbarMsg::DismissNote(id) => self.dismiss_note(id),
             DeskbarMsg::NoteAction(id, key) => self.note_action(id, &key),
             DeskbarMsg::ShowNotes(app) => {
-                if let Some(i) = self.notes_open.iter().position(|a| *a == app) {
-                    self.notes_open.remove(i);
-                    self.notes.mark_read(&app);
+                let index = self.apps.as_deref();
+                if self.notes_open.iter().any(|a| crate::apps::same_app_identity(a, &app, index)) {
+                    self.notes_open.retain(|a| !crate::apps::same_app_identity(a, &app, index));
+                    for n in &mut self.notes.list {
+                        if crate::apps::same_app_identity(&n.filed_under, &app, index) {
+                            n.read = true;
+                        }
+                    }
                 } else {
-                    self.notes_open.push(app);
+                    self.notes_open.push(crate::apps::canonical_app_id(&app, index));
                 }
             }
             DeskbarMsg::ShelfOpen(i) => {
@@ -715,14 +761,16 @@ impl Shell {
 
     pub fn move_deskbar_app(&mut self, app: &str, down: bool) {
         let apps = self.deskbar_model().apps;
-        let Some(i) = apps.iter().position(|a| a.app_id == app) else { return };
+        let index = self.apps.as_deref();
+        let Some(i) = apps.iter().position(|a| crate::apps::same_app_identity(&a.app_id, app, index)) else { return };
         let before = if down { (i + 2).min(apps.len()) } else { i.saturating_sub(1) };
         self.reorder_deskbar_app(app, before);
     }
 
     fn reorder_deskbar_app(&mut self, app: &str, before: usize) {
+        let index = self.apps.as_deref();
         let mut ids: Vec<String> = self.deskbar_model().apps.into_iter().map(|a| a.app_id).collect();
-        let Some(i) = ids.iter().position(|id| id == app) else { return };
+        let Some(i) = ids.iter().position(|id| crate::apps::same_app_identity(id, app, index)) else { return };
         let before = before.min(ids.len());
         let at = before.saturating_sub(usize::from(i < before));
         if at == i {
@@ -732,7 +780,7 @@ impl Shell {
         ids.insert(at, id);
         // Keep preferences for absent apps, ready for their next launch.
         for id in &self.deskbar_cfg.order {
-            if !ids.contains(id) {
+            if !ids.iter().any(|existing| crate::apps::same_app_identity(existing, id, index)) {
                 ids.push(id.clone());
             }
         }
@@ -778,7 +826,7 @@ impl Shell {
         let Some(lookup) = &self.icon_lookup else { return };
         let wanted: Vec<String> = self
             .wm
-            .deskbar(&self.deskbar_cfg.pinned)
+            .deskbar(&self.deskbar_cfg.pinned, self.apps.as_deref())
             .into_iter()
             .map(|a| a.app_id)
             .filter(|a| !self.icons.contains_key(a) && catalog::glyph_for(a).is_none())
@@ -976,5 +1024,146 @@ mod tests {
         let (mut h, _) = a_screenshot_note(crate::deskbar::WIDTH);
         h.send(Msg::Deskbar(DeskbarMsg::FocusApp("org.example.Gone".into())));
         assert_eq!(h.program().launches.len(), 1);
+    }
+
+    #[test]
+    fn deskbar_reconciles_pinned_aliases_across_pin_order_fold_and_notes() {
+        use aizome_ipc::WindowInfo;
+        let mut h = aizome_kit::testing::Harness::new(Shell::new(crate::shell::Options::default()));
+        let index = crate::apps::test_index(&[
+            ("org.telegram.desktop", "Name=Telegram\nStartupWMClass=TelegramDesktop"),
+            ("antigravity-hub", "Name=Antigravity\nStartupWMClass=Antigravity"),
+        ]);
+        {
+            let s = h.program_mut();
+            s.apps = Some(index);
+            s.deskbar_cfg.pinned = vec!["TelegramDesktop".into(), "antigravity".into()];
+            s.deskbar_cfg.order = vec!["antigravity".into(), "TelegramDesktop".into()];
+            s.folded.insert("TelegramDesktop".into(), true);
+            s.wm.reset(crate::wm::Snapshot {
+                current_desk: 1,
+                windows: vec![
+                    WindowInfo {
+                        id: 1,
+                        app_id: "org.telegram.desktop".into(),
+                        title: "Telegram".into(),
+                        desk: Some(1),
+                        ..Default::default()
+                    },
+                    WindowInfo {
+                        id: 2,
+                        app_id: "antigravity".into(),
+                        title: "Antigravity".into(),
+                        desk: Some(1),
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            });
+            // A carried notification filed under the legacy alias merges into the canonical row.
+            s.notes.post_as(
+                10,
+                crate::notifications::store::Incoming {
+                    app_name: "Telegram".into(),
+                    summary: "Alice".into(),
+                    body: "Hello".into(),
+                    ..Default::default()
+                },
+                "TelegramDesktop".into(),
+                false,
+                1,
+            );
+        }
+        h.set_outputs(vec![aizome_kit::Output {
+            id: 1,
+            name: "eDP-1".into(),
+            frame: Rect::new(0.0, 0.0, 1440.0, 900.0),
+            scale: 1.0,
+            integer_scale: 1,
+            ..Default::default()
+        }]);
+        h.send(Msg::Nothing);
+
+        let rows = h.program().deskbar_model().apps;
+        assert_eq!(
+            rows.iter().map(|r| r.app_id.as_str()).collect::<Vec<_>>(),
+            ["antigravity-hub", "org.telegram.desktop"]
+        );
+        assert_eq!(rows[1].name, "Telegram");
+        assert_eq!(rows[1].windows.len(), 1);
+        assert!(rows[1].folded, "carried fold preference under the alias still applies");
+        assert_eq!(rows[1].unread, 1, "carried notification under the alias attaches to the merged row");
+
+        // Toggling ShowNotes twice expands and marks the aliased notification read.
+        h.send(Msg::Deskbar(DeskbarMsg::ShowNotes("org.telegram.desktop".into())));
+        h.send(Msg::Deskbar(DeskbarMsg::ShowNotes("org.telegram.desktop".into())));
+        assert_eq!(h.program().deskbar_model().apps[1].unread, 0);
+
+        // Moving up updates order without leaving stale alias duplicates behind.
+        h.send(Msg::Run(Action::MoveDeskbarApp { app_id: "org.telegram.desktop".into(), down: false }));
+        assert_eq!(h.program().deskbar_cfg.order, ["org.telegram.desktop", "antigravity-hub"]);
+
+        // Unpinning the canonical row removes the legacy alias from settings.
+        h.send(Msg::Run(Action::Pin { app_id: "org.telegram.desktop".into(), on: false }));
+        assert_eq!(h.program().deskbar_cfg.pinned, ["antigravity"]);
+
+        // Re-pinning stores the canonical desktop ID instead of the alias.
+        h.send(Msg::Run(Action::Pin { app_id: "TelegramDesktop".into(), on: true }));
+        assert_eq!(h.program().deskbar_cfg.pinned, ["antigravity", "org.telegram.desktop"]);
+    }
+
+    #[test]
+    fn startup_icon_cache_refreshes_when_app_index_loads() {
+        use aizome_sys::apps::{AppIndex, IconLookup, Locale, XdgDirs};
+        use std::sync::Arc;
+        let root = std::env::temp_dir().join(format!("aizome-shell-icon-refresh-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dirs = XdgDirs::rooted(&root);
+        let apps_dir = dirs.data_home.join("applications");
+        let icon_dir = dirs.data_home.join("icons/hicolor/32x32/apps");
+        std::fs::create_dir_all(&apps_dir).unwrap();
+        std::fs::create_dir_all(&icon_dir).unwrap();
+        std::fs::write(
+            apps_dir.join("org.telegram.desktop.desktop"),
+            "[Desktop Entry]\nType=Application\nName=Telegram\nExec=Telegram\nIcon=org.telegram.desktop\nStartupWMClass=TelegramDesktop\n",
+        )
+        .unwrap();
+        std::fs::write(
+            apps_dir.join("antigravity-hub.desktop"),
+            "[Desktop Entry]\nType=Application\nName=Antigravity\nExec=antigravity\nIcon=antigravity\nStartupWMClass=Antigravity\n",
+        )
+        .unwrap();
+        // Minimal valid 1x1 SVG icon for both apps.
+        let svg = b"<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"32\" height=\"32\"><rect width=\"32\" height=\"32\" fill=\"#29a9ea\"/></svg>";
+        std::fs::write(icon_dir.join("org.telegram.desktop.svg"), svg).unwrap();
+        std::fs::write(icon_dir.join("antigravity.svg"), svg).unwrap();
+        std::fs::write(
+            dirs.data_home.join("icons/hicolor/index.theme"),
+            "[Icon Theme]\nName=Hicolor\nDirectories=32x32/apps\n\n[32x32/apps]\nSize=32\nType=Scalable\n",
+        )
+        .unwrap();
+
+        let mut h = aizome_kit::testing::Harness::new(Shell::new(crate::shell::Options::default()));
+        {
+            let s = h.program_mut();
+            s.icon_lookup = Some(IconLookup::new(&dirs, "hicolor"));
+            s.deskbar_cfg.pinned = vec!["TelegramDesktop".into(), "antigravity-hub".into()];
+        }
+        // First update runs before AppIndex arrives: neither literal ID matches an icon file.
+        h.send(Msg::Nothing);
+        assert!(h.program().deskbar_model().apps.iter().all(|a| a.image.is_none()));
+
+        // Once AppIndex arrives, the negative icon cache is cleared and both icons resolve.
+        let index = Arc::new(AppIndex::load_with(dirs, Locale::default()));
+        h.send(Msg::Apps(crate::shell::AppsLoaded(index)));
+        let rows = h.program().deskbar_model().apps;
+        assert_eq!(
+            rows.iter().map(|r| r.app_id.as_str()).collect::<Vec<_>>(),
+            ["org.telegram.desktop", "antigravity-hub"]
+        );
+        assert!(rows[0].image.is_some(), "TelegramDesktop resolves to org.telegram.desktop icon after AppIndex loads");
+        assert!(rows[1].image.is_some(), "antigravity-hub resolves to Icon=antigravity after AppIndex loads");
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

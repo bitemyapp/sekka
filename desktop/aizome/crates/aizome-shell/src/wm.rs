@@ -227,19 +227,30 @@ impl Wm {
     }
 
     /// The Deskbar's apps, pinned first, then in launch order, each with
-    /// its windows (in the order they opened).
-    pub fn deskbar(&self, pinned: &[String]) -> Vec<DeskbarApp> {
-        let mut ids: Vec<String> = pinned.to_vec();
+    /// its windows (in the order they opened). When an application index is
+    /// available, desktop entry IDs and explicit `StartupWMClass` aliases are
+    /// merged under the desktop entry's canonical ID.
+    pub fn deskbar(&self, pinned: &[String], index: Option<&AppIndex>) -> Vec<DeskbarApp> {
+        let mut ids: Vec<String> = Vec::new();
+        for a in pinned {
+            let id = crate::apps::canonical_app_id(a, index);
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
         for a in &self.app_order {
-            if !ids.contains(a) && self.is_running(a) {
-                ids.push(a.clone());
+            if self.is_running(a) {
+                let id = crate::apps::canonical_app_id(a, index);
+                if !ids.contains(&id) {
+                    ids.push(id);
+                }
             }
         }
         ids.into_iter()
             .map(|app_id| {
                 let windows: Vec<DeskbarWindow> = self
                     .in_open_order()
-                    .filter(|w| w.app_id == app_id)
+                    .filter(|w| crate::apps::same_app_identity(&w.app_id, &app_id, index))
                     .filter(|w| w.parent.is_none())
                     .map(|w| DeskbarWindow {
                         id: w.id,
@@ -250,7 +261,7 @@ impl Wm {
                     })
                     .collect();
                 DeskbarApp {
-                    pinned: pinned.contains(&app_id),
+                    pinned: pinned.iter().any(|p| crate::apps::same_app_identity(p, &app_id, index)),
                     focused: windows.iter().any(|w| w.focused),
                     app_id,
                     windows,
@@ -346,7 +357,7 @@ mod tests {
         let mut hidden = win(3, "org.aizome.Sumi", "roadmap.md");
         hidden.minimised = true;
         wm.apply(&Event::WindowChanged { window: hidden });
-        let bar = wm.deskbar(&[]);
+        let bar = wm.deskbar(&[], None);
         assert_eq!(bar.iter().map(|a| a.app_id.as_str()).collect::<Vec<_>>(), ["org.aizome.Sumi", "foot"]);
         let sumi = &bar[0];
         assert!(sumi.focused);
@@ -360,7 +371,7 @@ mod tests {
     fn pinned_apps_come_first_even_when_not_running() {
         let mut wm = wm();
         wm.apply(&Event::WindowOpened { window: win(1, "foot", "fish") });
-        let bar = wm.deskbar(&["org.aizome.Hako".into()]);
+        let bar = wm.deskbar(&["org.aizome.Hako".into()], None);
         assert_eq!(bar[0].app_id, "org.aizome.Hako");
         assert!(bar[0].pinned && bar[0].windows.is_empty());
         assert_eq!(bar[1].app_id, "foot");
@@ -376,12 +387,12 @@ mod tests {
         b.desk = Some(2);
         wm.apply(&Event::WindowOpened { window: a });
         wm.apply(&Event::WindowOpened { window: b });
-        let bar = wm.deskbar(&[]);
+        let bar = wm.deskbar(&[], None);
         assert_eq!(bar[0].windows[0].note, WindowNote::Stack);
         assert_eq!(bar[1].windows[0].note.label().as_deref(), Some("desk 2"));
         // Going to Desk 2 makes it local.
         wm.apply(&Event::DeskChanged { index: 2, id: 2, name: "2".into() });
-        assert_eq!(wm.deskbar(&[])[1].windows[0].note, WindowNote::None);
+        assert_eq!(wm.deskbar(&[], None)[1].windows[0].note, WindowNote::None);
     }
 
     #[test]
@@ -392,11 +403,11 @@ mod tests {
         let c = wm.apply(&Event::WindowClosed { id: 1 });
         assert!(c.windows && c.focus);
         assert!(wm.focused.is_none());
-        assert!(wm.deskbar(&[]).is_empty());
+        assert!(wm.deskbar(&[], None).is_empty());
         // It keeps its place when it comes back.
         wm.apply(&Event::WindowOpened { window: win(2, "org.aizome.Fusen", "n") });
         wm.apply(&Event::WindowOpened { window: win(3, "foot", "b") });
-        let ids: Vec<String> = wm.deskbar(&[]).into_iter().map(|a| a.app_id).collect();
+        let ids: Vec<String> = wm.deskbar(&[], None).into_iter().map(|a| a.app_id).collect();
         assert_eq!(ids, ["foot", "org.aizome.Fusen"]);
     }
 
@@ -473,5 +484,38 @@ mod tests {
         more.push(DeskInfo { index: 4, id: 4, name: "Write".into(), ..Default::default() });
         wm.apply(&Event::DesksChanged { desks: more });
         assert_eq!(wm.desks.len(), 4);
+    }
+
+    #[test]
+    fn deskbar_merges_pinned_and_running_aliases_under_canonical_desktop_id() {
+        let index = crate::apps::test_index(&[
+            ("org.telegram.desktop", "Name=Telegram\nStartupWMClass=TelegramDesktop"),
+            ("antigravity-hub", "Name=Antigravity\nStartupWMClass=Antigravity"),
+        ]);
+        let mut wm = wm();
+        wm.apply(&Event::WindowOpened { window: win(1, "org.telegram.desktop", "Telegram") });
+        wm.apply(&Event::WindowOpened { window: win(2, "antigravity", "Antigravity") });
+        wm.apply(&Event::WindowOpened { window: win(3, "org.unrelated.desktop", "Other") });
+        wm.apply(&Event::WindowFocused { id: Some(1) });
+
+        // Pinned under StartupWMClass while running under desktop ID, and vice versa.
+        let pinned = vec!["TelegramDesktop".into(), "antigravity-hub".into()];
+        let bar = wm.deskbar(&pinned, Some(&index));
+        let ids: Vec<&str> = bar.iter().map(|a| a.app_id.as_str()).collect();
+        assert_eq!(ids, ["org.telegram.desktop", "antigravity-hub", "org.unrelated.desktop"]);
+        assert!(bar[0].pinned && bar[0].focused);
+        assert_eq!(bar[0].windows.iter().map(|w| w.id).collect::<Vec<_>>(), [1]);
+        assert!(bar[1].pinned);
+        assert_eq!(bar[1].windows.iter().map(|w| w.id).collect::<Vec<_>>(), [2]);
+        assert!(!bar[2].pinned);
+        assert_eq!(bar[2].windows.iter().map(|w| w.id).collect::<Vec<_>>(), [3]);
+
+        // Duplicate pinned aliases and windows opened under both aliases collapse to one row.
+        wm.apply(&Event::WindowOpened { window: win(4, "TelegramDesktop", "Media viewer") });
+        let dup_pinned = vec!["TelegramDesktop".into(), "org.telegram.desktop".into()];
+        let bar = wm.deskbar(&dup_pinned, Some(&index));
+        let tg: Vec<_> = bar.iter().filter(|a| a.app_id == "org.telegram.desktop").collect();
+        assert_eq!(tg.len(), 1);
+        assert_eq!(tg[0].windows.iter().map(|w| w.id).collect::<Vec<_>>(), [1, 4]);
     }
 }

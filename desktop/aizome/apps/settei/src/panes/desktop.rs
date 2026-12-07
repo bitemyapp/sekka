@@ -5,6 +5,7 @@
 //! `[keys]`, applied by the compositor and the shell.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use aizome_config::{DESKBAR_SIZES, DeskConfig, DeskbarSide, FocusFollows};
 use aizome_kit::prelude::*;
@@ -14,6 +15,15 @@ use aizome_sys::apps::AppIndex;
 use crate::extra;
 use crate::form;
 use crate::pane::{Confirm, Group, Pane, PaneCx, SettingEntry, Tile, ViewCx};
+
+/// Whether two Deskbar app IDs refer to the same application, including
+/// `StartupWMClass` aliases resolved through `index`.
+fn same_app_id(index: Option<&AppIndex>, a: &str, b: &str) -> bool {
+    a == b
+        || index.is_some_and(|i| {
+            i.match_window_identity(a).zip(i.match_window_identity(b)).is_some_and(|(ea, eb)| ea.id == eb.id)
+        })
+}
 
 /// The named width a configured one is, if any: none after the Deskbar's
 /// edge was dragged to another, so that any of them can be picked.
@@ -27,11 +37,13 @@ pub struct Desktop {
     drafts: std::collections::HashMap<usize, String>,
     /// Apps that can be pinned, as (app id, name).
     apps: Option<Vec<(String, String)>>,
+    /// The loaded application index, for reconciling pinned aliases.
+    index: Option<Arc<AppIndex>>,
 }
 
 #[derive(Clone, Debug)]
 pub enum Msg {
-    Apps(Vec<(String, String)>),
+    Apps(Vec<(String, String)>, Option<Arc<AppIndex>>),
     DeskName(usize, String),
     SaveDesk(usize),
     ChooseFolder(usize),
@@ -151,11 +163,11 @@ impl Pane for Desktop {
             self.apps = Some(sample_apps());
         } else {
             cx.spawn(|| {
-                let index = AppIndex::load();
+                let index = Arc::new(AppIndex::load());
                 let mut v: Vec<(String, String)> =
                     index.apps().into_iter().map(|a| (a.app_id().to_owned(), a.name.clone())).collect();
                 v.sort_by_key(|(_, n)| n.to_lowercase());
-                Msg::Apps(v)
+                Msg::Apps(v, Some(index))
             });
         }
     }
@@ -169,7 +181,10 @@ impl Pane for Desktop {
             });
         };
         match msg {
-            Msg::Apps(a) => self.apps = Some(a),
+            Msg::Apps(a, index) => {
+                self.apps = Some(a);
+                self.index = index;
+            }
             Msg::DeskName(i, s) => {
                 self.drafts.insert(i, s);
             }
@@ -267,19 +282,23 @@ impl Pane for Desktop {
             }),
             Msg::Pin(i) => {
                 let Some((id, _)) = self.apps.as_ref().and_then(|a| a.get(i)).cloned() else { return };
-                cx.change(|s| {
+                let index = self.index.clone();
+                cx.change(move |s| {
                     let mut d = s.deskbar_settings();
-                    if !d.pinned.contains(&id) {
+                    if !d.pinned.iter().any(|p| same_app_id(index.as_deref(), p, &id)) {
                         d.pinned.push(id);
                     }
                     s.set_shell_section("deskbar", &d);
                 });
             }
-            Msg::Unpin(id) => cx.change(|s| {
-                let mut d = s.deskbar_settings();
-                d.pinned.retain(|x| *x != id);
-                s.set_shell_section("deskbar", &d);
-            }),
+            Msg::Unpin(id) => {
+                let index = self.index.clone();
+                cx.change(move |s| {
+                    let mut d = s.deskbar_settings();
+                    d.pinned.retain(|x| !same_app_id(index.as_deref(), x, &id));
+                    s.set_shell_section("deskbar", &d);
+                });
+            }
             Msg::Icon(key, on) => cx.change(|s| extra::set(extra::section(s, "desktop"), key, on)),
             Msg::Stack(on) => cx.change(|s| s.windows.stack_new_windows_of_same_app = on),
             Msg::DoubleClick(i) => {
@@ -347,7 +366,17 @@ impl Pane for Desktop {
 
         let db = s.deskbar_settings();
         let names = self.apps.clone().unwrap_or_default();
-        let name_of = |id: &str| names.iter().find(|(a, _)| a == id).map_or_else(|| id.to_owned(), |(_, n)| n.clone());
+        let index = self.index.as_deref();
+        let canonical = |id: &str| {
+            index.and_then(|i| i.match_window_identity(id)).map_or_else(|| id.to_owned(), |a| a.app_id().to_owned())
+        };
+        let name_of = |id: &str| {
+            index
+                .and_then(|i| i.match_window_identity(id))
+                .map(|a| a.name.clone())
+                .or_else(|| names.iter().find(|(a, _)| a == id).map(|(_, n)| n.clone()))
+                .unwrap_or_else(|| id.to_owned())
+        };
         let mut deskbar = vec![
             form::row("Fold the Deskbar", toggle(db.collapsed).on_toggle(Msg::Collapsed))
                 .entry("collapsed")
@@ -368,18 +397,25 @@ impl Pane for Desktop {
                 .entry("deskbar-width")
                 .help("Wider shows more of long window titles; Slim and Icons Only leave more of the screen."),
         ];
-        let pin_list: Vec<String> =
-            names.iter().filter(|(id, _)| !db.pinned.contains(id)).map(|(_, n)| n.clone()).collect();
+        let is_pinned = |id: &str| db.pinned.iter().any(|p| same_app_id(index, p, id));
+        let pin_list: Vec<String> = names.iter().filter(|(id, _)| !is_pinned(id)).map(|(_, n)| n.clone()).collect();
         let unpinned: Vec<usize> =
-            names.iter().enumerate().filter(|(_, (id, _))| !db.pinned.contains(id)).map(|(i, _)| i).collect();
+            names.iter().enumerate().filter(|(_, (id, _))| !is_pinned(id)).map(|(i, _)| i).collect();
+        let mut shown_pins: Vec<String> = Vec::new();
+        for id in &db.pinned {
+            let cid = canonical(id);
+            if !shown_pins.contains(&cid) {
+                shown_pins.push(cid);
+            }
+        }
         let pins: Element<Msg> = {
             let mut col = aizome_kit::column![].spacing(4.0).width(Fill);
-            for id in &db.pinned {
+            for id in shown_pins {
                 let id2 = id.clone();
                 col = col.push(
                     row![
-                        icon(crate::widgets::app_glyph(id)).size(14.0).role(Role::Text2),
-                        text(name_of(id)).width(Fill),
+                        icon(crate::widgets::app_glyph(&id)).size(14.0).role(Role::Text2),
+                        text(name_of(&id)).width(Fill),
                         icon_button(Icon::Minus).toolbar().on_press(Msg::Unpin(id2)).tooltip("Unpin"),
                     ]
                     .spacing(8.0)
@@ -468,5 +504,25 @@ mod tests {
         assert_eq!(width_index(48.0), Some(0), "Icons Only shows, and Standard can be picked from it");
         assert_eq!(width_index(232.0), Some(2));
         assert_eq!(width_index(263.0), None, "a dragged width lights none, so any can be picked");
+    }
+
+    #[test]
+    fn pinned_aliases_match_their_desktop_entry_identity() {
+        use aizome_sys::apps::{Locale, XdgDirs};
+        let root = std::env::temp_dir().join(format!("settei-desktop-aliases-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dirs = XdgDirs::rooted(&root);
+        let apps = dirs.data_home.join("applications");
+        std::fs::create_dir_all(&apps).unwrap();
+        std::fs::write(
+            apps.join("org.telegram.desktop.desktop"),
+            "[Desktop Entry]\nType=Application\nName=Telegram\nExec=Telegram\nStartupWMClass=TelegramDesktop\n",
+        )
+        .unwrap();
+        let index = AppIndex::load_with(dirs, Locale::default());
+        assert!(same_app_id(Some(&index), "TelegramDesktop", "org.telegram.desktop"));
+        assert!(same_app_id(Some(&index), "org.telegram.desktop", "TelegramDesktop"));
+        assert!(!same_app_id(Some(&index), "TelegramDesktop", "org.other.desktop"));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
