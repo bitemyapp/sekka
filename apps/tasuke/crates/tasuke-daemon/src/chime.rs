@@ -58,6 +58,8 @@ pub enum ChimeKind {
     Stop,
     /// Active listening cancelled / interrupted (soft, muted low drop).
     Cancel,
+    /// Gentle neutral double-tap alert (e.g. a voice turn needs approval in Tasuke).
+    Attention,
 }
 
 impl ChimeKind {
@@ -66,6 +68,7 @@ impl ChimeKind {
             "start" | "open" | "listen" | "activate" => Some(ChimeKind::Start),
             "stop" | "done" | "end" | "submit" | "deactivate" => Some(ChimeKind::Stop),
             "cancel" | "interrupt" | "abort" => Some(ChimeKind::Cancel),
+            "attention" | "approval" | "alert" => Some(ChimeKind::Attention),
             _ => None,
         }
     }
@@ -84,6 +87,8 @@ pub struct ChimeConfig {
     pub stop_file: Option<PathBuf>,
     /// Optional custom sound file played when listening is cancelled.
     pub cancel_file: Option<PathBuf>,
+    /// Optional custom sound file played when Tasuke needs attention/approval.
+    pub attention_file: Option<PathBuf>,
 }
 
 impl Default for ChimeConfig {
@@ -94,6 +99,7 @@ impl Default for ChimeConfig {
             start_file: None,
             stop_file: None,
             cancel_file: None,
+            attention_file: None,
         }
     }
 }
@@ -104,6 +110,7 @@ impl ChimeConfig {
             ChimeKind::Start => self.start_file.as_deref(),
             ChimeKind::Stop => self.stop_file.as_deref(),
             ChimeKind::Cancel => self.cancel_file.as_deref(),
+            ChimeKind::Attention => self.attention_file.as_deref(),
         }
     }
 }
@@ -165,10 +172,21 @@ pub fn synthesize_pcm(style: ChimeStyle, kind: ChimeKind, volume: f32) -> Vec<u8
             Voice { start_ms: 48, duration_ms: 175, freq_hz: 587.33, gain: 0.75, h2: 0.14, h3: 0.02, decay: 15.0 },
             Voice { start_ms: 92, duration_ms: 185, freq_hz: 440.00, gain: 0.45, h2: 0.08, h3: 0.0, decay: 15.5 },
         ],
+        // Soft attention: distinct gentle neutral double-tap (E5 -> E5) so it
+        // never sounds like mic activation ("Start").
+        (ChimeStyle::Soft, ChimeKind::Attention) => &[
+            Voice { start_ms: 0, duration_ms: 140, freq_hz: 659.25, gain: 0.65, h2: 0.16, h3: 0.03, decay: 16.0 },
+            Voice { start_ms: 145, duration_ms: 170, freq_hz: 659.25, gain: 0.72, h2: 0.18, h3: 0.04, decay: 14.0 },
+        ],
         // Crisp cancel: concise low step down (E4 -> B3).
         (ChimeStyle::Crisp, ChimeKind::Cancel) => &[
             Voice { start_ms: 0, duration_ms: 115, freq_hz: 329.63, gain: 0.65, h2: 0.15, h3: 0.0, decay: 18.0 },
             Voice { start_ms: 48, duration_ms: 140, freq_hz: 246.94, gain: 0.58, h2: 0.10, h3: 0.0, decay: 17.0 },
+        ],
+        // Crisp attention: concise neutral double-tap (F#5 -> F#5).
+        (ChimeStyle::Crisp, ChimeKind::Attention) => &[
+            Voice { start_ms: 0, duration_ms: 120, freq_hz: 739.99, gain: 0.70, h2: 0.22, h3: 0.05, decay: 18.0 },
+            Voice { start_ms: 130, duration_ms: 150, freq_hz: 739.99, gain: 0.78, h2: 0.24, h3: 0.06, decay: 16.0 },
         ],
         (ChimeStyle::Off, _) => return Vec::new(),
     };

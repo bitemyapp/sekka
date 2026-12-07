@@ -232,13 +232,14 @@ impl DaemonClient {
         }
         // Clear read timeout once subscribed so long idle waits don't fail.
         let _ = reader.get_ref().set_read_timeout(None);
-        Ok(EventSubscription { reader })
+        Ok(EventSubscription { reader, pending: String::new() })
     }
 }
 
 /// Live push stream of [`DaemonEvent`]s from `tasuke-daemon`.
 pub struct EventSubscription {
     reader: BufReader<UnixStream>,
+    pending: String,
 }
 
 impl EventSubscription {
@@ -247,17 +248,39 @@ impl EventSubscription {
     }
 
     pub fn next_event(&mut self) -> io::Result<Option<DaemonEvent>> {
-        let mut line = String::new();
-        let n = self.reader.read_line(&mut line)?;
-        if n == 0 {
-            return Ok(None);
+        loop {
+            let n = match self.reader.read_line(&mut self.pending) {
+                Ok(n) => n,
+                Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {
+                    // Preserve any partial bytes already buffered in `self.pending`.
+                    return Err(e);
+                }
+                Err(e) => {
+                    self.pending.clear();
+                    return Err(e);
+                }
+            };
+            if n == 0 {
+                if self.pending.trim().is_empty() {
+                    self.pending.clear();
+                    return Ok(None);
+                }
+                let raw = std::mem::take(&mut self.pending);
+                let ev: DaemonEvent =
+                    serde_json::from_str(raw.trim()).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                return Ok(Some(ev));
+            }
+            if self.pending.len() > MAX_LINE_BYTES {
+                self.pending.clear();
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "event line exceeds limit"));
+            }
+            if self.pending.ends_with('\n') {
+                let raw = std::mem::take(&mut self.pending);
+                let ev: DaemonEvent =
+                    serde_json::from_str(raw.trim()).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                return Ok(Some(ev));
+            }
         }
-        if n > MAX_LINE_BYTES {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "event line exceeds limit"));
-        }
-        let ev: DaemonEvent =
-            serde_json::from_str(line.trim()).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        Ok(Some(ev))
     }
 }
 
@@ -418,4 +441,82 @@ pub fn restart_daemon_service() -> Result<String, String> {
     let _ = stop_daemon_service();
     std::thread::sleep(Duration::from_millis(150));
     start_daemon_service().map(|_| "Restarted Tasuke background service.".into())
+}
+
+/// Shared runtime path for the single-instance Jarvis HUD PID/lock file, used
+/// identically by `aizome-tasuke --hud`, the Tasuke GUI, and `tasuke hud`.
+pub fn hud_pid_path() -> PathBuf {
+    std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| PathBuf::from("/tmp"))
+        .join("tasuke")
+        .join("hud.pid")
+}
+
+/// Exclusive advisory lock ensuring only one `--hud` overlay runs per user.
+pub struct HudInstanceLock {
+    _file: std::fs::File,
+    path: PathBuf,
+}
+
+impl Drop for HudInstanceLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// Acquire the single-instance HUD lock and record our PID. Returns `None` if
+/// another `aizome-tasuke --hud` instance already holds the lock.
+pub fn acquire_hud_lock() -> Option<HudInstanceLock> {
+    use std::io::Write as _;
+    use std::os::unix::io::AsRawFd as _;
+
+    let path = hud_pid_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let mut file = std::fs::OpenOptions::new().create(true).read(true).write(true).open(&path).ok()?;
+    // SAFETY: `file.as_raw_fd()` is an open descriptor owned by `file`.
+    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if rc != 0 {
+        return None;
+    }
+    let _ = file.set_len(0);
+    let _ = write!(file, "{}", std::process::id());
+    let _ = file.flush();
+    Some(HudInstanceLock { _file: file, path })
+}
+
+/// Return the PID of a live single-instance HUD process, verified via `flock`
+/// so a stale PID file after a crash can never match an unrelated reused PID.
+pub fn running_hud_pid() -> Option<u32> {
+    use std::os::unix::io::AsRawFd as _;
+
+    let path = hud_pid_path();
+    let file = std::fs::OpenOptions::new().read(true).write(true).open(&path).ok()?;
+    // SAFETY: `file.as_raw_fd()` is valid for the duration of this call.
+    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if rc == 0 {
+        // Stale lockfile — unlock immediately and report not running.
+        unsafe {
+            libc::flock(file.as_raw_fd(), libc::LOCK_UN);
+        }
+        return None;
+    }
+    let raw = std::fs::read_to_string(&path).ok()?;
+    raw.trim().parse::<u32>().ok().filter(|&pid| pid > 1)
+}
+
+/// Stop the live flock-verified Jarvis HUD process with `SIGTERM`.
+pub fn stop_running_hud() -> bool {
+    let Some(pid) = running_hud_pid() else {
+        return false;
+    };
+    // SAFETY: `pid` holds our own user's `hud.pid` flock right now.
+    let ok = unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) == 0 };
+    if ok {
+        let _ = std::fs::remove_file(hud_pid_path());
+    }
+    ok
 }

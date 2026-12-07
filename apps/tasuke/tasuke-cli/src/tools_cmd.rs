@@ -125,7 +125,11 @@ fn inner(args: &[String]) -> Result<(), ToolsErr> {
                 cfg.agent.act = true;
             }
             save_and_reload(&cfg)?;
-            println!("Auto-approve commands: {}.", if on { "on" } else { "off" });
+            if on {
+                println!("Auto-run commands: on (also enabled Act for new chats).");
+            } else {
+                println!("Auto-run commands: off.");
+            }
             Ok(())
         }
         "enable" | "disable" => {
@@ -241,6 +245,10 @@ fn inner(args: &[String]) -> Result<(), ToolsErr> {
                     while k < tail.len() {
                         match tail[k].as_str() {
                             "--token-stdin" => {
+                                use std::io::IsTerminal;
+                                if std::io::stdin().is_terminal() {
+                                    eprintln!("Enter bearer token, then press Ctrl+D:");
+                                }
                                 let mut raw = String::new();
                                 std::io::stdin().read_to_string(&mut raw).map_err(failed)?;
                                 let trimmed = raw.trim().to_owned();
@@ -278,6 +286,9 @@ fn inner(args: &[String]) -> Result<(), ToolsErr> {
                         secrets::store_mcp_token(provider, &label, tok)
                             .map_err(|e| failed(format!("storing MCP bearer token in keyring: {e}")))?;
                         token_in_keyring = true;
+                    } else {
+                        // Clear any previous keyring token if the server is re-added without auth.
+                        let _ = secrets::clear_mcp_token(provider, &label);
                     }
                     list.retain(|s| s.label != label);
                     list.push(McpServerConfig {
@@ -329,10 +340,21 @@ fn parse_bool(s: &str) -> Result<bool, String> {
 
 fn print_list(cfg: &Config, as_json: bool) {
     if as_json {
+        let mut redacted_tools = cfg.tools.clone();
+        for srv in &mut redacted_tools.openai.mcp_servers {
+            if srv.authorization_token.as_deref().is_some_and(|t| !t.trim().is_empty()) {
+                srv.authorization_token = Some("***".into());
+            }
+        }
+        for srv in &mut redacted_tools.anthropic.mcp_servers {
+            if srv.authorization_token.as_deref().is_some_and(|t| !t.trim().is_empty()) {
+                srv.authorization_token = Some("***".into());
+            }
+        }
         let out = serde_json::json!({
             "act": cfg.agent.act,
             "auto_approve_commands": cfg.agent.auto_approve_commands,
-            "tools": cfg.tools,
+            "tools": redacted_tools,
         });
         println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
         return;

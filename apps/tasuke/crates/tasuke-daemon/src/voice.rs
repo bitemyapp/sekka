@@ -172,10 +172,16 @@ impl VoiceConfig {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let mut root: toml::Table = fs::read_to_string(&path)
-            .ok()
-            .and_then(|raw| toml::from_str(&raw).ok())
-            .unwrap_or_default();
+        let mut root: toml::Table = match fs::read_to_string(&path) {
+            Ok(raw) => toml::from_str(&raw).map_err(|e| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("refusing to overwrite malformed {}: {e}", path.display()),
+                )
+            })?,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => toml::Table::new(),
+            Err(e) => return Err(e),
+        };
         let voice_val = toml::Value::try_from(self).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         root.insert("voice".into(), voice_val);
         let serialized = toml::to_string_pretty(&root).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
@@ -580,14 +586,29 @@ pub fn spawn_wake_monitor<FStart, FUtter, FPause, FPhrases>(
             let mut vad = VadSegmenter::new(config.speech_threshold, config.silence_seconds, config.max_seconds);
             let mut buf = [0u8; CHUNK_BYTES];
             let mut saw_audio = false;
+            let mut koe_ok = true;
+            let mut chunk_count: u64 = 0;
 
             while !should_stop() {
                 if stdout.read_exact(&mut buf).is_err() {
                     break;
                 }
+                chunk_count = chunk_count.wrapping_add(1);
                 if !saw_audio {
                     saw_audio = true;
-                    healthy.store(true, Ordering::SeqCst);
+                    koe_ok = koe.socket.exists();
+                    healthy.store(koe_ok, Ordering::SeqCst);
+                } else if chunk_count.is_multiple_of(50) {
+                    let exists = koe.socket.exists();
+                    if !exists {
+                        koe_ok = false;
+                        healthy.store(false, Ordering::SeqCst);
+                    } else if !koe_ok {
+                        // Socket reappeared (e.g. Koe restarted); optimistically mark ready
+                        // until the next transcription result confirms it.
+                        koe_ok = true;
+                        healthy.store(true, Ordering::SeqCst);
+                    }
                 }
                 if should_stop() {
                     break;
@@ -604,11 +625,36 @@ pub fn spawn_wake_monitor<FStart, FUtter, FPause, FPhrases>(
                     }
                     let token = format!("tasuke-wake-{}-{id}", std::process::id());
                     let transcript = match koe.transcribe_pcm(&token, &pcm_path) {
-                        Ok(_) => koe
-                            .wait_for_transcript(&token, &stop, Duration::from_secs(20))
-                            .ok()
-                            .and_then(|r| r.text),
-                        Err(_) => None,
+                        Ok(_) => match koe.wait_for_transcript(&token, &stop, Duration::from_secs(20)) {
+                            Ok(r) if r.error.is_none() => {
+                                if !koe_ok {
+                                    koe_ok = true;
+                                    healthy.store(true, Ordering::SeqCst);
+                                }
+                                r.text
+                            }
+                            Ok(r) => {
+                                log::warn!(
+                                    "tasuke wake monitor Koe returned error: {}",
+                                    r.error.as_deref().unwrap_or("unknown")
+                                );
+                                koe_ok = false;
+                                healthy.store(false, Ordering::SeqCst);
+                                None
+                            }
+                            Err(e) => {
+                                log::warn!("tasuke wake monitor Koe transcription failed: {e}");
+                                koe_ok = false;
+                                healthy.store(false, Ordering::SeqCst);
+                                None
+                            }
+                        },
+                        Err(e) => {
+                            log::warn!("tasuke wake monitor could not reach Koe: {e}");
+                            koe_ok = false;
+                            healthy.store(false, Ordering::SeqCst);
+                            None
+                        }
                     };
                     let _ = fs::remove_file(&pcm_path);
                     let phrases = get_wake_phrases();
@@ -734,6 +780,23 @@ openai_voice = "alloy"
         // Verify tasuke_models::Config still loads cleanly and preserves [voice]!
         let mcfg = tasuke_models::Config::load(&paths).unwrap();
         assert!(mcfg.other.contains_key("voice"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_refuses_to_overwrite_malformed_config_toml() {
+        let dir = std::env::temp_dir().join(format!("tasuke-voice-malformed-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let paths = Paths::under(&dir);
+        fs::create_dir_all(&paths.config_dir).unwrap();
+        let broken = "[model]\nid = \"gemma-4-31b\"\n[voice\nbroken syntax";
+        fs::write(paths.config_file(), broken).unwrap();
+
+        let err = VoiceConfig::default().save(&paths).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("refusing to overwrite malformed"), "{err}");
+        // Original file contents remain untouched.
+        assert_eq!(fs::read_to_string(paths.config_file()).unwrap(), broken);
         let _ = fs::remove_dir_all(&dir);
     }
 }

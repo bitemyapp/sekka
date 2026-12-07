@@ -439,15 +439,29 @@ fn ask_via_daemon(
     answer_file: Option<PathBuf>,
 ) -> Result<i32, String> {
     let client = DaemonClient::new(&socket);
-    let mut sub = client
-        .subscribe(session_id.clone())
-        .map_err(|e| format!("connecting to tasuke-daemon ({}): {e}", socket.display()))?;
+    let is_default_socket = socket == tasuke_daemon::default_socket_path();
+    let fmt_err = |e: std::io::Error| {
+        if is_default_socket {
+            tasuke_daemon::format_daemon_error(&e)
+        } else {
+            format!("connecting to tasuke-daemon ({}): {e}", socket.display())
+        }
+    };
+    let mut sub = match client.subscribe(session_id.clone()) {
+        Ok(s) => s,
+        Err(e)
+            if is_default_socket
+                && matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused) =>
+        {
+            tasuke_daemon::start_daemon_service()?;
+            client.subscribe(session_id.clone()).map_err(fmt_err)?
+        }
+        Err(e) => return Err(fmt_err(e)),
+    };
     sub.set_read_timeout(Some(Duration::from_millis(200)))
         .map_err(|e| format!("daemon socket timeout: {e}"))?;
     let started = Instant::now();
-    let (sid, tid) = client
-        .start_turn(session_id, request, source, overrides, None)
-        .map_err(|e| format!("starting turn on daemon: {e}"))?;
+    let (sid, tid) = client.start_turn(session_id, request, source, overrides, None).map_err(fmt_err)?;
     // SAFETY: the handler only stores to an atomic.
     unsafe {
         libc::signal(libc::SIGINT, on_sigint as *const () as libc::sighandler_t);

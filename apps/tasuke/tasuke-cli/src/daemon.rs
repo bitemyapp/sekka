@@ -2,7 +2,6 @@
 //! `tasuke hud`: run/inspect the persistent agent daemon, control hands-free
 //! Jarvis voice/TTS settings, list conversations, and toggle the Jarvis HUD.
 
-use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -10,10 +9,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use tasuke_agent::vision::{self, CaptureTarget, DEFAULT_JPEG_QUALITY, DEFAULT_OVERVIEW_WIDTH};
-use tasuke_agent::{DataDir, Session, SessionId};
+use tasuke_agent::{DataDir, Level, Session, SessionId};
 use tasuke_daemon::{
     ChimeStyle, DaemonClient, DaemonConfig, DaemonHandle, TtsBackend, VoiceConfig, VoiceTrigger, default_socket_path,
-    format_daemon_error, restart_daemon_service, start_daemon_service, stop_daemon_service,
+    format_daemon_error, restart_daemon_service, running_hud_pid, start_daemon_service, stop_daemon_service,
+    stop_running_hud,
 };
 use tasuke_models::Paths;
 
@@ -242,6 +242,20 @@ fn cmd_voice_action(args: &[String], action: VoiceAction) -> Result<(), CliErr> 
         VoiceAction::Toggle => c.voice_toggle(),
         VoiceAction::Interrupt => c.voice_interrupt(),
     };
+    let report_voice_error = |c: &DaemonClient, sock: &Path, e: std::io::Error| -> CliErr {
+        let msg = if sock == default_socket_path() {
+            format_daemon_error(&e)
+        } else {
+            format!("{}: {e}", sock.display())
+        };
+        notify_desktop("Tasuke voice", &msg);
+        // Also surface on the Jarvis HUD (useful over fullscreen games) when the daemon is reachable.
+        let _ = c
+            .clone()
+            .with_timeout(Duration::from_millis(500))
+            .notify("voice", Level::Warning, "Tasuke voice", &msg);
+        failed(msg)
+    };
     match send(&client) {
         Ok(()) => Ok(()),
         Err(e)
@@ -256,13 +270,9 @@ fn cmd_voice_action(args: &[String], action: VoiceAction) -> Result<(), CliErr> 
                 notify_desktop("Tasuke voice unavailable", &start_err);
                 return Err(failed(start_err));
             }
-            send(&client).map_err(|err| {
-                let msg = format_daemon_error(&err);
-                notify_desktop("Tasuke voice error", &msg);
-                failed(msg)
-            })
+            send(&client).map_err(|err| report_voice_error(&client, &socket, err))
         }
-        Err(e) => Err(daemon_err(&socket, e)),
+        Err(e) => Err(report_voice_error(&client, &socket, e)),
     }
 }
 
@@ -295,8 +305,9 @@ fn cmd_voice_chime(args: &[String]) -> Result<(), CliErr> {
         match a.as_str() {
             "--socket" => socket = PathBuf::from(it.next().ok_or_else(|| usage("--socket needs a path"))?),
             other => {
-                kind = tasuke_daemon::ChimeKind::parse(other)
-                    .ok_or_else(|| usage(format!("unknown chime kind {other:?} (expected start, stop, or cancel)")))?;
+                kind = tasuke_daemon::ChimeKind::parse(other).ok_or_else(|| {
+                    usage(format!("unknown chime kind {other:?} (expected start, stop, cancel, or attention)"))
+                })?;
             }
         }
     }
@@ -746,21 +757,6 @@ fn cmd_sessions_list(data_dir: &DataDir, json: bool) -> Result<(), CliErr> {
     Ok(())
 }
 
-fn hud_pid_path() -> PathBuf {
-    Paths::from_env().runtime_dir.join("hud.pid")
-}
-
-fn running_hud_pid() -> Option<u32> {
-    let raw = fs::read_to_string(hud_pid_path()).ok()?;
-    let pid: u32 = raw.trim().parse().ok()?;
-    if pid == 0 {
-        return None;
-    }
-    // SAFETY: kill(pid, 0) only probes whether the PID exists.
-    let alive = unsafe { libc::kill(pid as libc::pid_t, 0) == 0 };
-    alive.then_some(pid)
-}
-
 fn cmd_hud_status() -> Result<(), CliErr> {
     match running_hud_pid() {
         Some(pid) => println!("Jarvis HUD is running (pid {pid})."),
@@ -774,27 +770,37 @@ fn cmd_hud_open() -> Result<(), CliErr> {
         println!("Jarvis HUD is already running (pid {pid}).");
         return Ok(());
     }
-    Command::new("aizome-tasuke")
+    let mut child = Command::new("aizome-tasuke")
         .arg("--hud")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
         .map_err(|e| failed(format!("Could not launch Jarvis HUD (`aizome-tasuke --hud`): {e}")))?;
+    let deadline = Instant::now() + Duration::from_millis(600);
+    while Instant::now() < deadline {
+        if let Ok(Some(status)) = child.try_wait() {
+            if let Some(pid) = running_hud_pid() {
+                println!("Jarvis HUD is already running (pid {pid}).");
+                return Ok(());
+            }
+            return Err(failed(format!("Jarvis HUD exited immediately ({status}).")));
+        }
+        if running_hud_pid().is_some() {
+            println!("Opened click-through Jarvis HUD.");
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
     println!("Opened click-through Jarvis HUD.");
     Ok(())
 }
 
 fn cmd_hud_close() -> Result<(), CliErr> {
-    let Some(pid) = running_hud_pid() else {
+    if !stop_running_hud() {
         println!("Jarvis HUD is not running.");
         return Ok(());
-    };
-    // SAFETY: signaling the recorded user HUD process PID.
-    unsafe {
-        libc::kill(pid as libc::pid_t, libc::SIGTERM);
     }
-    let _ = fs::remove_file(hud_pid_path());
     println!("Closed Jarvis HUD.");
     Ok(())
 }

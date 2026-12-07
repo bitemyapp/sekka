@@ -20,8 +20,8 @@ pub mod voice;
 
 pub use chime::{ChimeConfig, ChimeKind, ChimeStyle};
 pub use client::{
-    DaemonClient, EventSubscription, format_daemon_error, restart_daemon_service, start_daemon_service,
-    stop_daemon_service,
+    DaemonClient, EventSubscription, HudInstanceLock, acquire_hud_lock, format_daemon_error, hud_pid_path,
+    restart_daemon_service, running_hud_pid, start_daemon_service, stop_daemon_service, stop_running_hud,
 };
 pub use kokoro::{KOKORO_VOICES, resolve_speaker};
 pub use pocket::POCKET_VOICES;

@@ -941,6 +941,11 @@ impl SpeechPlayer {
                         notify_started(&mut item.started, &lat_bg, &mut started_at, Err("speech was interrupted".into()));
                         continue;
                     }
+                    let cfg = cfg_bg.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                    if effective_backend(&cfg) == TtsBackend::Disabled {
+                        notify_started(&mut item.started, &lat_bg, &mut started_at, Ok(()));
+                        continue;
+                    }
                     if !was_speaking {
                         was_speaking = true;
                         spk_bg.store(true, Ordering::SeqCst);
@@ -948,7 +953,6 @@ impl SpeechPlayer {
                             cb(true);
                         }
                     }
-                    let cfg = cfg_bg.lock().unwrap_or_else(|e| e.into_inner()).clone();
                     match synthesize_and_play(
                         &cfg,
                         &paths_bg,
