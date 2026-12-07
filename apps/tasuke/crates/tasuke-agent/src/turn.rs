@@ -88,6 +88,25 @@ impl Out<'_> {
 }
 
 pub(crate) fn run(session: &Session, text: &str, mut options: Options, ctl: &Control) {
+    let _session_lock = match session.try_lock_turn() {
+        Ok(Some(lock)) => Some(lock),
+        Ok(None) => {
+            ctl.send(Event::Error {
+                text: "Another turn is already running in this conversation (for example from Jarvis voice or another Tasuke window). Wait for it to finish or stop it first.".into(),
+                retryable: true,
+            });
+            ctl.send(Event::TurnFinished {
+                reason: FinishReason::Cancelled,
+                usage: Usage::default(),
+                decode_tps: None,
+            });
+            return;
+        }
+        Err(e) => {
+            log::warn!("tasuke: locking session {}: {e}", session.id());
+            None
+        }
+    };
     options.session = Some(session.id().clone());
     if options.project.is_none() {
         options.project = session.project().map(str::to_owned);

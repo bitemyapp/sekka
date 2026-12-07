@@ -116,8 +116,8 @@ pub const GENERIC_TOOL_SPECS: &[ToolSpec] = &[
     },
     ToolSpec {
         id: "run_as_root",
-        label: "Run as root",
-        description: "Run administrator commands through tasuke-helper (always asks for approval and password).",
+        label: "Run as administrator",
+        description: "Run administrator commands when needed (always asks for your approval and password).",
         badge: "Requires Act",
     },
     ToolSpec {
@@ -164,26 +164,26 @@ pub const GENERIC_TOOL_SPECS: &[ToolSpec] = &[
     },
     ToolSpec {
         id: "memory_sql",
-        label: "Memory SQLite",
-        description: "Run sandboxed SELECT queries and custom table DDL/DML on memory.db.",
+        label: "Memory tables",
+        description: "Store and query custom structured tables inside Tasuke's local memory store.",
         badge: "Local",
     },
     ToolSpec {
         id: "clipboard",
         label: "Read clipboard",
-        description: "Expose read_clipboard when the conversation's Clipboard permission is on.",
+        description: "Read text from your clipboard when a conversation's Clipboard toggle is on.",
         badge: "Per-chat toggle",
     },
     ToolSpec {
         id: "screen_vision",
         label: "Screen sight",
-        description: "Expose look_at_screen and zoom_screen when Screen sight is on.",
+        description: "Look at your screen or zoom in on details when Screen sight is on.",
         badge: "Per-chat toggle",
     },
     ToolSpec {
         id: "desktop_control",
         label: "Desktop control",
-        description: "Expose mouse, keyboard, and window automation tools when Desktop is on.",
+        description: "Click, type, and manage windows when a conversation's Desktop toggle is on.",
         badge: "Per-chat toggle",
     },
 ];
@@ -240,14 +240,42 @@ impl GenericToolsConfig {
 pub struct McpServerConfig {
     pub label: String,
     pub url: String,
+    /// Legacy inline bearer token (still honored on read; new saves store
+    /// bearer tokens in the desktop keyring and set `token_in_keyring = true`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub authorization_token: Option<String>,
+    /// True when the bearer token is stored in the desktop keyring under
+    /// `(application=tasuke, kind=mcp_token, provider, server=label)`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub token_in_keyring: bool,
     /// OpenAI `require_approval`: `"always"` (default) or `"never"`.
     #[serde(default = "default_mcp_approval")]
     pub require_approval: String,
     /// Optional allowlist of tool names exposed by this MCP server.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub allowed_tools: Vec<String>,
+}
+
+impl McpServerConfig {
+    /// Whether any bearer token is configured (in keyring or legacy config).
+    pub fn has_token(&self) -> bool {
+        self.token_in_keyring
+            || self.authorization_token.as_deref().is_some_and(|t| !t.trim().is_empty())
+    }
+
+    /// Resolve the bearer token at turn time (keyring first, legacy plaintext fallback).
+    pub fn resolve_token(&self, provider: crate::CloudProvider) -> Option<String> {
+        if self.token_in_keyring
+            && let Some(tok) = crate::secrets::lookup_mcp_token(provider, self.label.trim())
+        {
+            return Some(tok);
+        }
+        self.authorization_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(str::to_owned)
+    }
 }
 
 /// OpenAI Responses API built-in tools (`POST /v1/responses`).
@@ -362,20 +390,20 @@ pub const OPENAI_TOOL_SPECS: &[ToolSpec] = &[
     },
     ToolSpec {
         id: "local_shell",
-        label: "Native local shell",
-        description: "Expose OpenAI's local_shell tool executed locally under Tasuke's command policy.",
+        label: "Local shell (OpenAI native)",
+        description: "Let GPT run local commands using OpenAI's built-in shell tool under Tasuke's command policy.",
         badge: "Local",
     },
     ToolSpec {
         id: "apply_patch",
-        label: "Native apply_patch",
-        description: "Expose OpenAI's structured V4A diff patcher executed locally after approval.",
+        label: "Structured file patching",
+        description: "Let GPT edit local files with structured diffs after your approval.",
         badge: "Requires Act",
     },
     ToolSpec {
         id: "computer_use",
-        label: "Native computer use",
-        description: "Expose OpenAI's computer_use_preview tool wired to Tasuke's Desktop when Desktop is on.",
+        label: "Computer use (OpenAI native)",
+        description: "Connect GPT's built-in screen and input tool to Tasuke's Desktop when Desktop is on.",
         badge: "Requires Desktop",
     },
     ToolSpec {
@@ -509,43 +537,43 @@ pub const ANTHROPIC_TOOL_SPECS: &[ToolSpec] = &[
     ToolSpec {
         id: "dynamic_web_filtering",
         label: "Dynamic web filtering",
-        description: "Use Claude 4.6+/5+ sandbox filtering (web_search_20260209 / web_fetch_20260209) to cut search tokens.",
+        description: "Filter web search and fetched pages in Claude's cloud sandbox before reading them, reducing token use.",
         badge: "Beta",
     },
     ToolSpec {
         id: "code_execution",
         label: "Code execution",
-        description: "Run Python and Bash inside Anthropic's hosted execution container.",
+        description: "Run Python and shell scripts inside Anthropic's hosted sandbox.",
         badge: "Server",
     },
     ToolSpec {
         id: "tool_search",
         label: "Tool search",
-        description: "Dynamic BM25 or regex tool discovery across large MCP/tool catalogs.",
+        description: "Search across large MCP and tool catalogs automatically instead of loading every tool upfront.",
         badge: "Server",
     },
     ToolSpec {
         id: "bash",
-        label: "Native bash",
-        description: "Expose Anthropic's bash_20250124 tool executed locally under Tasuke's command policy.",
+        label: "Local shell (Claude native)",
+        description: "Let Claude run local commands using its built-in shell tool under Tasuke's command policy.",
         badge: "Local",
     },
     ToolSpec {
         id: "text_editor",
-        label: "Native text editor",
-        description: "Expose Anthropic's str_replace_based_edit_tool (view, create, str_replace, insert).",
+        label: "Text editor (Claude native)",
+        description: "Let Claude view, create, and edit local text files using its built-in editor tool.",
         badge: "Local",
     },
     ToolSpec {
         id: "memory",
-        label: "Native file memory",
-        description: "Expose Anthropic's memory_20250818 /memories workspace sandboxed inside Tasuke's data dir.",
+        label: "File memory (Claude native)",
+        description: "Give Claude a private local notes folder stored inside Tasuke's data directory.",
         badge: "Local",
     },
     ToolSpec {
         id: "computer",
-        label: "Native computer use",
-        description: "Expose Anthropic's computer_20251124 tool wired to Tasuke's Desktop when Desktop is on.",
+        label: "Computer use (Claude native)",
+        description: "Connect Claude's built-in screen and input tool to Tasuke's Desktop when Desktop is on.",
         badge: "Requires Desktop",
     },
     ToolSpec {
@@ -595,6 +623,26 @@ impl AnthropicToolsConfig {
     }
 }
 
+impl ToolsConfig {
+    /// Reset all tool toggles and options back to defaults while preserving
+    /// any user-configured remote MCP servers (and their keyring tokens).
+    pub fn reset_defaults_keeping_mcp(&mut self) {
+        let openai_mcp = std::mem::take(&mut self.openai.mcp_servers);
+        let openai_mcp_on = self.openai.mcp;
+        let anthropic_mcp = std::mem::take(&mut self.anthropic.mcp_servers);
+        let anthropic_mcp_on = self.anthropic.mcp;
+        *self = ToolsConfig::default();
+        self.openai.mcp_servers = openai_mcp;
+        if !self.openai.mcp_servers.is_empty() {
+            self.openai.mcp = openai_mcp_on;
+        }
+        self.anthropic.mcp_servers = anthropic_mcp;
+        if !self.anthropic.mcp_servers.is_empty() {
+            self.anthropic.mcp = anthropic_mcp_on;
+        }
+    }
+}
+
 /// Split a comma/newline-separated string into trimmed, deduplicated tokens.
 pub fn parse_csv_list(raw: &str) -> Vec<String> {
     let mut out = Vec::new();
@@ -633,6 +681,7 @@ mod tests {
             label: "github".into(),
             url: "https://mcp.example.com".into(),
             authorization_token: None,
+            token_in_keyring: false,
             require_approval: "never".into(),
             allowed_tools: vec!["search_code".into()],
         });
@@ -642,5 +691,27 @@ mod tests {
         assert_eq!(parsed.generic.get("memory_sql"), Some(false));
         assert_eq!(parsed.openai.get("code_interpreter"), Some(true));
         assert_eq!(parsed.anthropic.get("code_execution"), Some(true));
+    }
+
+    #[test]
+    fn reset_defaults_keeps_configured_mcp_servers() {
+        let mut cfg = ToolsConfig::default();
+        cfg.generic.memory_sql = false;
+        cfg.openai.code_interpreter = true;
+        cfg.openai.mcp = true;
+        cfg.openai.mcp_servers.push(McpServerConfig {
+            label: "docs".into(),
+            url: "https://mcp.example.com".into(),
+            authorization_token: None,
+            token_in_keyring: true,
+            require_approval: "always".into(),
+            allowed_tools: Vec::new(),
+        });
+        cfg.reset_defaults_keeping_mcp();
+        assert!(cfg.generic.memory_sql);
+        assert!(!cfg.openai.code_interpreter);
+        assert!(cfg.openai.mcp);
+        assert_eq!(cfg.openai.mcp_servers.len(), 1);
+        assert!(cfg.openai.mcp_servers[0].token_in_keyring);
     }
 }

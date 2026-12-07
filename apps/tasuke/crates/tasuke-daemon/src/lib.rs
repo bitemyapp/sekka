@@ -19,17 +19,20 @@ pub mod tts;
 pub mod voice;
 
 pub use chime::{ChimeConfig, ChimeKind, ChimeStyle};
-pub use client::{DaemonClient, EventSubscription};
+pub use client::{
+    DaemonClient, EventSubscription, format_daemon_error, restart_daemon_service, start_daemon_service,
+    stop_daemon_service,
+};
 pub use kokoro::{KOKORO_VOICES, resolve_speaker};
 pub use pocket::POCKET_VOICES;
 pub use protocol::{
     DaemonEvent, DaemonStatus, PROTOCOL_VERSION, Request, Response, ResponseData, SessionSummary, TranscriptEntry,
-    TurnOverrides, TurnSource,
+    TtsEngineStatus, TurnOverrides, TurnSource,
 };
 pub use server::{DaemonConfig, DaemonHandle, default_socket_path};
 pub use tts::{
     CHATTERBOX_VOICES, DEFAULT_OPENAI_SPEECH_BASE_URL, OPENAI_VOICES, PHONON_VOICES, QWEN3_VOICES, SentenceChunker,
-    SpeechPlayer, TtsBackend, TtsConfig, check_backend_ready, effective_backend, is_default_openai_base_url,
-    local_engine_available,
+    SpeechPlayer, TtsBackend, TtsConfig, check_backend_ready, effective_backend, engine_statuses,
+    is_default_openai_base_url, local_engine_available,
 };
 pub use voice::{KoeCaptureReply, KoeClient, VadEvent, VadSegmenter, VoiceConfig, VoiceState, VoiceTrigger};

@@ -12,13 +12,28 @@ const USAGE: &str = "\
 usage: tasuke project SUBCOMMAND [options]
 
   [list] [--json]                         list all projects and attached repository paths
-  add NAME [PATH...] [--id SLUG] [--path PATH]... [--description TEXT]
-                                          create or update a project
+  add NAME [PATH...] [--id SLUG] [--path PATH]... [--description TEXT] [--update]
+                                          create a new project (fails if slug exists unless --update)
+  set ID [--name NAME] [--description TEXT] [--path PATH]...
+                                          update an existing project (omitted fields stay unchanged)
   add-path ID PATH                        add a repository/directory path to a project
   remove-path ID PATH                     remove a path from a project
   remove ID                               delete a project (orphaned notes promote to global)
   attach SESSION_ID PROJECT_ID            attach a conversation session to a project
   detach SESSION_ID                       detach a conversation session from its project";
+
+enum CmdErr {
+    Usage(String),
+    Failed(String),
+}
+
+fn usage_err(msg: impl Into<String>) -> CmdErr {
+    CmdErr::Usage(msg.into())
+}
+
+fn fail_err(msg: impl ToString) -> CmdErr {
+    CmdErr::Failed(msg.to_string())
+}
 
 pub fn run(args: &[String]) -> i32 {
     let mut data_dir = DataDir::user();
@@ -48,32 +63,37 @@ pub fn run(args: &[String]) -> i32 {
             Ok(())
         }
         "list" | "ls" => cmd_list(&data_dir, rest),
-        "add" | "create" | "set" => cmd_add(&data_dir, rest),
+        "add" | "create" => cmd_add(&data_dir, rest),
+        "set" | "update" => cmd_set(&data_dir, rest),
         "add-path" => cmd_add_path(&data_dir, rest),
         "remove-path" | "rm-path" => cmd_remove_path(&data_dir, rest),
         "remove" | "rm" | "delete" => cmd_remove(&data_dir, rest),
         "attach" => cmd_attach(&data_dir, rest, true),
         "detach" => cmd_attach(&data_dir, rest, false),
-        other => Err(format!("unknown subcommand {other:?}\n{USAGE}")),
+        other => Err(usage_err(format!("unknown subcommand {other:?}\n{USAGE}"))),
     };
     match res {
         Ok(()) => 0,
-        Err(e) => {
+        Err(CmdErr::Usage(e)) => {
+            eprintln!("tasuke project: {e}");
+            2
+        }
+        Err(CmdErr::Failed(e)) => {
             eprintln!("tasuke project: {e}");
             1
         }
     }
 }
 
-fn cmd_list(dir: &DataDir, args: &[String]) -> Result<(), String> {
+fn cmd_list(dir: &DataDir, args: &[String]) -> Result<(), CmdErr> {
     let mut json = false;
     for a in args {
         match a.as_str() {
             "--json" => json = true,
-            other => return Err(format!("unknown option {other:?}")),
+            other => return Err(usage_err(format!("unknown option {other:?}"))),
         }
     }
-    let mem = Memory::load(dir).map_err(|e| e.to_string())?;
+    let mem = Memory::load(dir).map_err(fail_err)?;
     let projects = mem.projects();
     if json {
         println!("{}", serde_json::to_string_pretty(projects).unwrap_or_default());
@@ -100,88 +120,149 @@ fn cmd_list(dir: &DataDir, args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn cmd_add(dir: &DataDir, args: &[String]) -> Result<(), String> {
+fn cmd_add(dir: &DataDir, args: &[String]) -> Result<(), CmdErr> {
     let mut id = String::new();
-    let mut name = String::new();
-    let mut description = String::new();
+    let mut name: Option<String> = None;
+    let mut description: Option<String> = None;
     let mut paths: Vec<PathBuf> = Vec::new();
+    let mut paths_explicit = false;
+    let mut allow_update = false;
     let mut positional: Vec<String> = Vec::new();
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
-            "--id" => id = it.next().ok_or("--id needs a slug")?.clone(),
-            "--name" | "-n" => name = it.next().ok_or("--name needs a value")?.clone(),
-            "--path" | "-p" => paths.push(expand_project_path(it.next().ok_or("--path needs a directory")?)),
-            "--description" | "-d" => description = it.next().ok_or("--description needs text")?.clone(),
-            other if other.starts_with('-') => return Err(format!("unknown option {other:?}")),
+            "--id" => id = it.next().ok_or_else(|| usage_err("--id needs a slug"))?.clone(),
+            "--name" | "-n" => name = Some(it.next().ok_or_else(|| usage_err("--name needs a value"))?.clone()),
+            "--path" | "-p" => {
+                paths_explicit = true;
+                paths.push(expand_project_path(it.next().ok_or_else(|| usage_err("--path needs a directory"))?));
+            }
+            "--description" | "-d" => {
+                description = Some(it.next().ok_or_else(|| usage_err("--description needs text"))?.clone());
+            }
+            "--update" => allow_update = true,
+            other if other.starts_with('-') => return Err(usage_err(format!("unknown option {other:?}"))),
             val => positional.push(val.to_owned()),
         }
     }
     if !positional.is_empty() {
-        if name.is_empty() && id.is_empty() {
-            name = positional.remove(0);
-        } else if name.is_empty() {
-            name = positional.remove(0);
+        if name.is_none() {
+            name = Some(positional.remove(0));
         }
         for p in positional {
+            paths_explicit = true;
             paths.push(expand_project_path(&p));
         }
     }
-    if id.is_empty() && name.is_empty() {
-        return Err("add needs a project name or --id".into());
+    let name_str = name.as_deref().unwrap_or("");
+    if id.is_empty() && name_str.is_empty() {
+        return Err(usage_err("add needs a project name or --id"));
     }
-    let mut mem = Memory::load(dir).map_err(|e| e.to_string())?;
-    let proj = mem.upsert_project(&id, &name, &paths, &description).map_err(|e| e.to_string())?;
+    let mut mem = Memory::load(dir).map_err(fail_err)?;
+    let slug = tasuke_agent::projects::normalize_project_id(if id.trim().is_empty() { name_str } else { &id });
+    let proj = if allow_update && mem.project(&slug).is_some() {
+        mem.update_project(
+            &slug,
+            name.as_deref().filter(|s| !s.trim().is_empty()),
+            paths_explicit.then_some(paths.as_slice()),
+            description.as_deref(),
+        )
+        .map_err(fail_err)?
+    } else {
+        mem.create_project(&id, name_str, &paths, description.as_deref().unwrap_or(""))
+            .map_err(fail_err)?
+    };
     println!("Saved project @{} ({}) with {} path(s).", proj.id, proj.name, proj.paths.len());
     Ok(())
 }
 
-fn cmd_add_path(dir: &DataDir, args: &[String]) -> Result<(), String> {
-    let [id, path] = args else {
-        return Err("add-path needs: ID PATH".into());
+fn cmd_set(dir: &DataDir, args: &[String]) -> Result<(), CmdErr> {
+    let Some((id, rest)) = args.split_first() else {
+        return Err(usage_err("set needs: ID [--name NAME] [--description TEXT] [--path PATH]..."));
     };
-    let mut mem = Memory::load(dir).map_err(|e| e.to_string())?;
-    let proj = mem.add_project_path(id, expand_project_path(path)).map_err(|e| e.to_string())?;
+    let mut name: Option<String> = None;
+    let mut description: Option<String> = None;
+    let mut paths: Vec<PathBuf> = Vec::new();
+    let mut paths_explicit = false;
+    let mut it = rest.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--name" | "-n" => name = Some(it.next().ok_or_else(|| usage_err("--name needs a value"))?.clone()),
+            "--description" | "-d" => {
+                description = Some(it.next().ok_or_else(|| usage_err("--description needs text"))?.clone());
+            }
+            "--path" | "-p" => {
+                paths_explicit = true;
+                paths.push(expand_project_path(it.next().ok_or_else(|| usage_err("--path needs a directory"))?));
+            }
+            other => return Err(usage_err(format!("unknown option {other:?}"))),
+        }
+    }
+    if name.is_none() && description.is_none() && !paths_explicit {
+        return Err(usage_err("set needs at least one of --name, --description, or --path"));
+    }
+    let mut mem = Memory::load(dir).map_err(fail_err)?;
+    let proj = mem
+        .update_project(id, name.as_deref(), paths_explicit.then_some(paths.as_slice()), description.as_deref())
+        .map_err(fail_err)?;
+    println!("Updated project @{} ({}) with {} path(s).", proj.id, proj.name, proj.paths.len());
+    Ok(())
+}
+
+fn cmd_add_path(dir: &DataDir, args: &[String]) -> Result<(), CmdErr> {
+    let [id, path] = args else {
+        return Err(usage_err("add-path needs: ID PATH"));
+    };
+    let mut mem = Memory::load(dir).map_err(fail_err)?;
+    let proj = mem.add_project_path(id, expand_project_path(path)).map_err(fail_err)?;
     println!("Project @{} now has {} path(s).", proj.id, proj.paths.len());
     Ok(())
 }
 
-fn cmd_remove_path(dir: &DataDir, args: &[String]) -> Result<(), String> {
+fn cmd_remove_path(dir: &DataDir, args: &[String]) -> Result<(), CmdErr> {
     let [id, path] = args else {
-        return Err("remove-path needs: ID PATH".into());
+        return Err(usage_err("remove-path needs: ID PATH"));
     };
-    let mut mem = Memory::load(dir).map_err(|e| e.to_string())?;
-    let proj = mem.remove_project_path(id, &expand_project_path(path)).map_err(|e| e.to_string())?;
+    let mut mem = Memory::load(dir).map_err(fail_err)?;
+    let proj = mem.remove_project_path(id, &expand_project_path(path)).map_err(fail_err)?;
     println!("Project @{} now has {} path(s).", proj.id, proj.paths.len());
     Ok(())
 }
 
-fn cmd_remove(dir: &DataDir, args: &[String]) -> Result<(), String> {
-    let id = args.first().ok_or("remove needs a project id")?;
-    let mut mem = Memory::load(dir).map_err(|e| e.to_string())?;
-    if mem.remove_project(id).map_err(|e| e.to_string())? {
+fn cmd_remove(dir: &DataDir, args: &[String]) -> Result<(), CmdErr> {
+    let id = args.first().ok_or_else(|| usage_err("remove needs a project id"))?;
+    let mut mem = Memory::load(dir).map_err(fail_err)?;
+    if mem.remove_project(id).map_err(fail_err)? {
+        // Detach any persisted sessions referencing this project.
+        if let Ok(sessions) = Session::list(dir) {
+            for mut s in sessions {
+                if s.project() == Some(id.as_str()) {
+                    let _ = s.set_project(None);
+                }
+            }
+        }
         println!("Removed project @{id}.");
         Ok(())
     } else {
-        Err(format!("no project {id:?}"))
+        Err(fail_err(format!("no project {id:?}")))
     }
 }
 
-fn cmd_attach(dir: &DataDir, args: &[String], attach: bool) -> Result<(), String> {
-    let sid_raw = args.first().ok_or("needs a session ID")?;
-    let sid = SessionId::parse(sid_raw).ok_or_else(|| format!("invalid session ID {sid_raw:?}"))?;
+fn cmd_attach(dir: &DataDir, args: &[String], attach: bool) -> Result<(), CmdErr> {
+    let sid_raw = args.first().ok_or_else(|| usage_err("needs a session ID"))?;
+    let sid = SessionId::parse(sid_raw).ok_or_else(|| usage_err(format!("invalid session ID {sid_raw:?}")))?;
     let project_id = if attach {
-        let raw = args.get(1).ok_or("attach needs: SESSION_ID PROJECT_ID")?;
-        let mem = Memory::load(dir).map_err(|e| e.to_string())?;
-        let proj = mem.project(raw).ok_or_else(|| format!("unknown project {raw:?}; run `tasuke project list`"))?;
+        let raw = args.get(1).ok_or_else(|| usage_err("attach needs: SESSION_ID PROJECT_ID"))?;
+        let mem = Memory::load(dir).map_err(fail_err)?;
+        let proj =
+            mem.project(raw).ok_or_else(|| fail_err(format!("unknown project {raw:?}; run `tasuke project list`")))?;
         Some(proj.id.clone())
     } else {
         None
     };
 
-    let mut session = Session::load(dir, &sid).map_err(|e| format!("loading session {sid}: {e}"))?;
-    session.set_project(project_id.as_deref()).map_err(|e| format!("updating session: {e}"))?;
-    // Notify live daemon if running on the default user data dir.
+    let mut session = Session::load(dir, &sid).map_err(|e| fail_err(format!("loading session {sid}: {e}")))?;
+    session.set_project(project_id.as_deref()).map_err(|e| fail_err(format!("updating session: {e}")))?;
     if *dir == DataDir::user() {
         let _ = DaemonClient::default_user()
             .with_timeout(Duration::from_millis(600))

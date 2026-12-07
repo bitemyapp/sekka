@@ -123,7 +123,7 @@ pub(crate) fn openai_builtin_tools(
             obj.insert("server_url".into(), json!(url));
             let approval = if srv.require_approval.trim() == "never" { "never" } else { "always" };
             obj.insert("require_approval".into(), json!(approval));
-            if let Some(tok) = srv.authorization_token.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+            if let Some(tok) = srv.resolve_token(tasuke_models::CloudProvider::OpenAi) {
                 obj.insert("authorization".into(), json!(tok));
             }
             if !srv.allowed_tools.is_empty() {
@@ -247,7 +247,7 @@ pub(crate) fn anthropic_builtin_tools(
             s.insert("type".into(), json!("url"));
             s.insert("name".into(), json!(name));
             s.insert("url".into(), json!(url));
-            if let Some(tok) = srv.authorization_token.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+            if let Some(tok) = srv.resolve_token(tasuke_models::CloudProvider::Anthropic) {
                 s.insert("authorization_token".into(), json!(tok));
             }
             out.mcp_servers.push(Value::Object(s));
@@ -881,6 +881,7 @@ mod tests {
             label: "docs".into(),
             url: "https://mcp.example.com".into(),
             authorization_token: Some("tok".into()),
+            token_in_keyring: false,
             require_approval: "never".into(),
             allowed_tools: vec!["search".into()],
         });
@@ -923,6 +924,7 @@ mod tests {
             label: "wiki".into(),
             url: "https://wiki.example.com/mcp".into(),
             authorization_token: None,
+            token_in_keyring: false,
             require_approval: "always".into(),
             allowed_tools: Vec::new(),
         });

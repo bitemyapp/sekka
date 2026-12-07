@@ -99,6 +99,7 @@ impl WakeMonitorKey {
 
 struct WakeMonitorHandle {
     stop: Arc<AtomicBool>,
+    healthy: Arc<AtomicBool>,
     key: WakeMonitorKey,
 }
 
@@ -252,8 +253,8 @@ impl Inner {
             let vc = self.voice_cfg();
             o.tts_output = true;
             o.desktop_control = false;
-            if vc.clipboard {
-                o.clipboard = true;
+            if let Some(cb) = vc.clipboard {
+                o.clipboard = cb;
             }
             if o.vision {
                 o.screen_vision = true;
@@ -591,6 +592,12 @@ fn dispatch(req: Request, inner: &Arc<Inner>) -> Response {
             };
             let vcfg = inner.voice_cfg();
             let eff_tts = crate::tts::effective_backend(&vcfg.tts).as_str().to_owned();
+            let cfg_tts = vcfg.tts.backend.as_str().to_owned();
+            let tts_engines = crate::tts::engine_statuses(&vcfg.tts, &inner.config.paths, false);
+            let wake_active = st
+                .wake_monitor
+                .as_ref()
+                .is_some_and(|m| m.healthy.load(Ordering::SeqCst));
             Response::ok(ResponseData::Status(DaemonStatus {
                 pid: std::process::id(),
                 version: PROTOCOL_VERSION,
@@ -600,8 +607,10 @@ fn dispatch(req: Request, inner: &Arc<Inner>) -> Response {
                 voice_session: st.voice_session.clone(),
                 voice_state: st.voice_state,
                 voice_trigger: vcfg.trigger,
-                wake_active: st.wake_monitor.is_some(),
+                wake_active,
                 tts_backend: Some(eff_tts),
+                tts_configured: Some(cfg_tts),
+                tts_engines,
                 tts_error: st.last_tts_error.clone(),
                 last_tts_latency_ms: inner.speech().and_then(|p| p.last_latency_ms()),
                 model,
@@ -756,6 +765,10 @@ fn dispatch(req: Request, inner: &Arc<Inner>) -> Response {
             inner.reload_voice_config();
             Response::ok(ResponseData::Accepted)
         }
+        Request::Notify { source, level, title, body } => {
+            inner.broadcast(DaemonEvent::WatcherAlert { source, level, title, body });
+            Response::ok(ResponseData::Accepted)
+        }
         Request::Shutdown => {
             inner.shutdown.store(true, Ordering::SeqCst);
             if let Some(m) = inner.state.lock().unwrap_or_else(|e| e.into_inner()).wake_monitor.take() {
@@ -783,8 +796,16 @@ fn start_turn_inner(
     if text.trim().is_empty() {
         return Err("empty turn text".into());
     }
-    let session = resolve_session(inner, session_id, source)?;
+    let session = resolve_session(inner, session_id.clone(), source)?;
     let sid = session.id().clone();
+    // Guard against concurrent turns from the GUI or another CLI process on the same session.
+    match session.try_lock_turn() {
+        Ok(Some(_probe_lock)) => {}
+        Ok(None) => {
+            return Err(format!("conversation {sid} is currently busy in another Tasuke window"));
+        }
+        Err(_) => {}
+    }
     let mut options = inner.resolve_options(source, &overrides);
     let speak_reply = source == TurnSource::Voice && options.tts_output;
     options.preflight_frame = preflight_frame_id
@@ -806,6 +827,7 @@ fn start_turn_inner(
         };
         let handle = Agent::start(&session, &text, options);
         let (control, events, join) = handle.split();
+        let approval_ctl = control.clone();
         st.active_turns.insert(sid.clone(), ActiveTurn { turn_id, control, source });
         drop(st);
 
@@ -829,11 +851,85 @@ fn start_turn_inner(
         let relay_sid = sid.clone();
         let _ = thread::Builder::new().name("tasuke-turn-relay".into()).spawn(move || {
             let mut chunker = SentenceChunker::new();
+            let mut approval_cancel: Option<Arc<AtomicBool>> = None;
             for event in events {
                 if let Event::Error { text, .. } = &event {
                     eprintln!("tasuke-daemon: turn error on {relay_sid}: {text}");
                     if source == TurnSource::Voice {
                         relay_inner.play_chime(ChimeKind::Cancel);
+                    }
+                }
+                if source == TurnSource::Voice {
+                    match &event {
+                        Event::ToolCall { id, call, needs }
+                            if matches!(
+                                needs,
+                                tasuke_agent::Approval::Ask { .. } | tasuke_agent::Approval::AskRoot { .. }
+                            ) =>
+                        {
+                            if let Some(prev) = approval_cancel.take() {
+                                prev.store(true, Ordering::SeqCst);
+                            }
+                            let summary = call.summary();
+                            relay_inner.set_voice_state(
+                                VoiceState::AwaitingApproval,
+                                Some(format!("Needs approval in Tasuke: {summary}")),
+                            );
+                            relay_inner.play_chime(ChimeKind::Start);
+                            if speak_reply
+                                && let Some(p) = relay_inner.speech()
+                            {
+                                p.enqueue(
+                                    "I need your approval in Tasuke to run that, or I'll skip it in 45 seconds.",
+                                );
+                            }
+                            let done = Arc::new(AtomicBool::new(false));
+                            approval_cancel = Some(done.clone());
+                            let call_id = id.clone();
+                            let ctl = approval_ctl.clone();
+                            let timer_inner = relay_inner.clone();
+                            let _ = thread::Builder::new().name("tasuke-voice-approval-timeout".into()).spawn(
+                                move || {
+                                    for _ in 0..450 {
+                                        if done.load(Ordering::SeqCst)
+                                            || ctl.is_finished()
+                                            || timer_inner.shutdown.load(Ordering::SeqCst)
+                                        {
+                                            return;
+                                        }
+                                        thread::sleep(Duration::from_millis(100));
+                                    }
+                                    if !done.swap(true, Ordering::SeqCst) && !ctl.is_finished() {
+                                        ctl.decide(
+                                            &call_id,
+                                            tasuke_agent::Decision::Deny {
+                                                note: Some(
+                                                    "Timed out waiting for approval during a hands-free voice turn. Open Tasuke to approve commands."
+                                                        .into(),
+                                                ),
+                                            },
+                                        );
+                                        if speak_reply
+                                            && let Some(p) = timer_inner.speech()
+                                        {
+                                            p.enqueue("Skipped that step because it wasn't approved in time.");
+                                        }
+                                    }
+                                },
+                            );
+                        }
+                        Event::ToolStarted { .. } | Event::ToolOutput { .. } => {
+                            if let Some(prev) = approval_cancel.take() {
+                                prev.store(true, Ordering::SeqCst);
+                                relay_inner.set_voice_state(VoiceState::Thinking, None);
+                            }
+                        }
+                        Event::TurnFinished { .. } => {
+                            if let Some(prev) = approval_cancel.take() {
+                                prev.store(true, Ordering::SeqCst);
+                            }
+                        }
+                        _ => {}
                     }
                 }
                 if speak_reply {
@@ -856,6 +952,9 @@ fn start_turn_inner(
                     }
                 }
                 relay_inner.broadcast(DaemonEvent::TurnEvent { session_id: relay_sid.clone(), turn_id, event });
+            }
+            if let Some(prev) = approval_cancel.take() {
+                prev.store(true, Ordering::SeqCst);
             }
             if let Some(j) = join {
                 let _ = j.join();
@@ -897,7 +996,8 @@ fn sync_wake_monitor(inner: &Arc<Inner>) {
         old.stop.store(true, Ordering::SeqCst);
     }
     let stop = Arc::new(AtomicBool::new(false));
-    st.wake_monitor = Some(WakeMonitorHandle { stop: stop.clone(), key });
+    let healthy = Arc::new(AtomicBool::new(false));
+    st.wake_monitor = Some(WakeMonitorHandle { stop: stop.clone(), healthy: healthy.clone(), key });
     drop(st);
 
     let runtime_dir = inner.config.paths.runtime_dir.clone();
@@ -909,6 +1009,7 @@ fn sync_wake_monitor(inner: &Arc<Inner>) {
         vcfg,
         runtime_dir,
         stop,
+        healthy,
         inner.shutdown.clone(),
         move || {
             pause_inner.upgrade().is_some_and(|s| {
@@ -1122,9 +1223,16 @@ fn resolve_session(inner: &Inner, requested: Option<SessionId>, source: TurnSour
         return Session::load(&inner.config.data_dir, &id).map_err(|e| format!("loading session {id}: {e}"));
     }
     if source == TurnSource::Voice {
-        let existing = inner.state.lock().unwrap_or_else(|e| e.into_inner()).voice_session.clone();
-        if let Some(id) = existing
+        let (existing, busy_in_daemon) = {
+            let st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            let id = st.voice_session.clone();
+            let busy = id.as_ref().is_some_and(|sid| st.active_turns.contains_key(sid));
+            (id, busy)
+        };
+        if !busy_in_daemon
+            && let Some(id) = existing
             && let Ok(s) = Session::load(&inner.config.data_dir, &id)
+            && matches!(s.try_lock_turn(), Ok(Some(_)))
         {
             return Ok(s);
         }

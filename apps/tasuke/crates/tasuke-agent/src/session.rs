@@ -375,6 +375,45 @@ fn read_records(path: &Path) -> io::Result<Vec<Record>> {
     Ok(out)
 }
 
+/// Advisory exclusive lock held for the duration of one running turn on a
+/// session so the desktop window and background daemon can never interleave
+/// writes into the same `.jsonl` transcript.
+pub struct SessionTurnLock {
+    file: File,
+}
+
+impl Drop for SessionTurnLock {
+    fn drop(&mut self) {
+        use std::os::unix::io::AsRawFd;
+        // SAFETY: `self.file` is an open file descriptor owned by this guard.
+        unsafe {
+            libc::flock(self.file.as_raw_fd(), libc::LOCK_UN);
+        }
+    }
+}
+
+impl Session {
+    /// Non-blocking per-session advisory lock. Returns `Ok(None)` when another
+    /// turn (in this process or another) is already running on this session.
+    pub fn try_lock_turn(&self) -> io::Result<Option<SessionTurnLock>> {
+        use std::os::unix::io::AsRawFd;
+        let lock_path = self.path.with_extension("lock");
+        let file = OpenOptions::new().create(true).read(true).write(true).open(&lock_path)?;
+        // SAFETY: `file` is a valid open fd; `LOCK_EX | LOCK_NB` never blocks.
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc == 0 {
+            Ok(Some(SessionTurnLock { file }))
+        } else {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::WouldBlock || err.raw_os_error() == Some(libc::EWOULDBLOCK) {
+                Ok(None)
+            } else {
+                Err(err)
+            }
+        }
+    }
+}
+
 /// Appends records to a session's file as they happen.
 pub(crate) struct Writer {
     file: File,
@@ -554,6 +593,21 @@ mod tests {
 
         s.set_project(None).unwrap();
         assert_eq!(Session::load(&dir, s.id()).unwrap().project(), None);
+        std::fs::remove_dir_all(dir.path()).unwrap();
+    }
+
+    #[test]
+    fn turn_lock_blocks_concurrent_turns_and_releases_on_drop() {
+        let dir = temp_dir();
+        let s = Session::create(&dir).unwrap();
+        let guard = s.try_lock_turn().unwrap();
+        assert!(guard.is_some(), "first turn lock should succeed");
+        let second = s.try_lock_turn().unwrap();
+        assert!(second.is_none(), "second lock while held should report busy");
+        drop(guard);
+        let third = s.try_lock_turn().unwrap();
+        assert!(third.is_some(), "lock should succeed after previous holder drops");
+        drop(third);
         std::fs::remove_dir_all(dir.path()).unwrap();
     }
 }

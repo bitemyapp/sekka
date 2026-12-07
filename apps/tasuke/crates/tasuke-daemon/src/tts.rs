@@ -86,8 +86,9 @@ pub fn is_default_openai_base_url(base_url: &str) -> bool {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TtsBackend {
-    /// Auto-detect: Kokoro-82M via sherpa-onnx (local neural CPU voice) ->
-    /// Pocket TTS -> Phonon 31M -> Piper -> OpenAI / Kokoro-FastAPI ->
+    /// Auto-detect strictly local engines: Kokoro-82M via sherpa-onnx (CPU) ->
+    /// Pocket TTS -> Phonon 31M -> Piper -> system speech command. Never sends
+    /// spoken replies to a cloud API unless OpenAI Speech is explicitly chosen.
     /// `espeak-ng` / `spd-say` -> silent.
     #[default]
     Auto,
@@ -138,19 +139,39 @@ impl TtsBackend {
         }
     }
 
+    pub fn parse(s: &str) -> Option<TtsBackend> {
+        match s.trim().to_ascii_lowercase().replace('-', "_").as_str() {
+            "auto" | "automatic" => Some(TtsBackend::Auto),
+            "kokoro" => Some(TtsBackend::Kokoro),
+            "pocket" | "pocket_tts" => Some(TtsBackend::Pocket),
+            "phonon" | "phonon_31m" => Some(TtsBackend::Phonon),
+            "qwen3" | "qwen3_tts" => Some(TtsBackend::Qwen3),
+            "chatterbox" | "chatterbox_turbo" => Some(TtsBackend::Chatterbox),
+            "piper" => Some(TtsBackend::Piper),
+            "openai" | "openai_speech" | "open_ai_speech" => Some(TtsBackend::OpenAiSpeech),
+            "command" | "system" => Some(TtsBackend::Command),
+            "disabled" | "muted" | "off" | "none" => Some(TtsBackend::Disabled),
+            _ => None,
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
-            TtsBackend::Auto => "Automatic (Kokoro)",
+            TtsBackend::Auto => "Automatic (local)",
             TtsBackend::Kokoro => "Kokoro (local CPU)",
             TtsBackend::Pocket => "Pocket TTS (local CPU)",
             TtsBackend::Phonon => "Phonon 31M (local CPU)",
             TtsBackend::Qwen3 => "Qwen3-TTS (local GPU)",
             TtsBackend::Chatterbox => "Chatterbox Turbo (local GPU)",
             TtsBackend::Piper => "Piper (local)",
-            TtsBackend::OpenAiSpeech => "OpenAI Speech",
+            TtsBackend::OpenAiSpeech => "OpenAI Speech (cloud)",
             TtsBackend::Command => "System speech",
             TtsBackend::Disabled => "Muted",
         }
+    }
+
+    pub fn label_for_str(s: &str) -> String {
+        TtsBackend::parse(s).map(|b| b.label().to_owned()).unwrap_or_else(|| s.to_owned())
     }
 }
 
@@ -1179,6 +1200,8 @@ fn find_on_path(bin: &str) -> Option<PathBuf> {
 }
 
 /// The concrete TTS backend that will run for `cfg` on this machine.
+/// `Auto` strictly selects local, zero-cloud engines and never sends replies
+/// to a remote API unless the user explicitly selects `OpenAiSpeech`.
 pub fn effective_backend(cfg: &TtsConfig) -> TtsBackend {
     if cfg.backend != TtsBackend::Auto {
         return cfg.backend;
@@ -1199,14 +1222,52 @@ pub fn effective_backend(cfg: &TtsConfig) -> TtsBackend {
     if cfg.piper_model.as_ref().is_some_and(|p| p.is_file()) && find_on_path("piper").is_some() {
         return TtsBackend::Piper;
     }
-    let custom_speech_url = !is_default_openai_base_url(&cfg.openai_base_url);
-    if (custom_speech_url || secrets::key_for(CloudProvider::OpenAi).is_some()) && find_on_path("pw-play").is_some() {
-        return TtsBackend::OpenAiSpeech;
-    }
     if !cfg.command.is_empty() || find_on_path("espeak-ng").is_some() || find_on_path("spd-say").is_some() {
         return TtsBackend::Command;
     }
     TtsBackend::Disabled
+}
+
+/// Evaluate readiness of every selectable TTS engine inside the daemon's own
+/// environment (so GUI and CLI do not duplicate filesystem or keyring probes).
+/// Deliberately checks OpenAI readiness without invoking `secret-tool` on every
+/// poll unless `check_keyring` is true.
+pub fn engine_statuses(cfg: &TtsConfig, paths: &Paths, check_keyring: bool) -> Vec<crate::protocol::TtsEngineStatus> {
+    let mut out = Vec::new();
+    for backend in [
+        TtsBackend::Kokoro,
+        TtsBackend::Pocket,
+        TtsBackend::Phonon,
+        TtsBackend::Qwen3,
+        TtsBackend::Chatterbox,
+        TtsBackend::OpenAiSpeech,
+        TtsBackend::Command,
+    ] {
+        let mut probe = cfg.clone();
+        probe.backend = backend;
+        let res = if backend == TtsBackend::OpenAiSpeech && !check_keyring {
+            if find_on_path("pw-play").is_none() {
+                Err("PipeWire audio player `pw-play` was not found on PATH.".into())
+            } else if !is_default_openai_base_url(&cfg.openai_base_url)
+                || std::env::var("OPENAI_API_KEY").is_ok_and(|k| !k.trim().is_empty())
+            {
+                Ok(backend)
+            } else {
+                // Keyring presence is tracked by the GUI on connect/load; avoid
+                // invoking `secret-tool` on every 5 s daemon status poll.
+                Ok(backend)
+            }
+        } else {
+            check_backend_ready(&probe, paths)
+        };
+        out.push(crate::protocol::TtsEngineStatus {
+            id: backend.as_str().to_owned(),
+            label: backend.label().to_owned(),
+            ready: res.is_ok(),
+            reason: res.err(),
+        });
+    }
+    out
 }
 
 fn missing_openai_key_message(paths: &Paths) -> String {
@@ -2234,5 +2295,26 @@ mod tests {
             let back: TtsBackend = serde_json::from_str(&s).unwrap();
             assert_eq!(back, variant);
         }
+    }
+
+    #[test]
+    fn auto_backend_never_falls_back_to_cloud_openai() {
+        let cfg = TtsConfig {
+            backend: TtsBackend::Auto,
+            kokoro_dir: Some(PathBuf::from("/nonexistent-kokoro-dir")),
+            sherpa_onnx_lib: Some(PathBuf::from("/nonexistent-sherpa.so")),
+            pocket_dir: Some(PathBuf::from("/nonexistent-pocket-dir")),
+            phonon_dir: Some(PathBuf::from("/nonexistent-phonon-dir")),
+            piper_model: Some(PathBuf::from("/nonexistent-piper.onnx")),
+            command: vec!["/nonexistent-tts-cmd".into()],
+            openai_base_url: "http://127.0.0.1:8880/v1".into(),
+            ..TtsConfig::default()
+        };
+        let eff = effective_backend(&cfg);
+        assert_ne!(eff, TtsBackend::OpenAiSpeech, "Auto must stay strictly local");
+        let statuses = engine_statuses(&cfg, &Paths::from_env(), false);
+        assert_eq!(statuses.len(), 7);
+        assert!(statuses.iter().any(|s| s.id == "kokoro" && !s.ready && s.reason.is_some()));
+        assert!(statuses.iter().any(|s| s.id == "openai_speech"));
     }
 }

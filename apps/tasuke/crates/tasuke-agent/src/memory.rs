@@ -145,6 +145,7 @@ pub enum MemoryError {
         chars: usize,
     },
     Full,
+    AlreadyExists(String),
 }
 
 impl std::fmt::Display for MemoryError {
@@ -158,6 +159,9 @@ impl std::fmt::Display for MemoryError {
                 write!(f, "the note is {chars} characters; notes are at most {MAX_NOTE_CHARS}")
             }
             MemoryError::Full => write!(f, "memory is full ({MAX_NOTES} notes); forget one first"),
+            MemoryError::AlreadyExists(id) => {
+                write!(f, "a project named '@{id}' already exists — edit it instead or pick a different name")
+            }
         }
     }
 }
@@ -492,6 +496,43 @@ impl Memory {
         } else {
             Ok(false)
         }
+    }
+
+    /// Create a new project; fails with [`MemoryError::AlreadyExists`] if the
+    /// slug is already taken so creating never silently wipes an existing project.
+    pub fn create_project(
+        &mut self,
+        id: &str,
+        name: &str,
+        paths: &[PathBuf],
+        description: &str,
+    ) -> Result<Project, MemoryError> {
+        let norm = normalize_project_id(if id.trim().is_empty() { name } else { id });
+        if norm.is_empty() {
+            return Err(MemoryError::Empty);
+        }
+        if self.project(&norm).is_some() {
+            return Err(MemoryError::AlreadyExists(norm));
+        }
+        self.upsert_project(&norm, name, paths, description)
+    }
+
+    /// Update selected fields of an existing project without wiping omitted fields.
+    pub fn update_project(
+        &mut self,
+        id: &str,
+        name: Option<&str>,
+        paths: Option<&[PathBuf]>,
+        description: Option<&str>,
+    ) -> Result<Project, MemoryError> {
+        let existing = self
+            .project(id)
+            .cloned()
+            .ok_or_else(|| MemoryError::Corrupt(format!("no project '@{id}'")))?;
+        let new_name = name.unwrap_or(&existing.name);
+        let new_paths = paths.unwrap_or(&existing.paths);
+        let new_desc = description.unwrap_or(&existing.description);
+        self.upsert_project(&existing.id, new_name, new_paths, new_desc)
     }
 
     /// Create or update a project with one or more workspace/repository paths.
@@ -1781,6 +1822,36 @@ mod tests {
         assert_eq!(order_after[0], "wow-quest-pilot");
         assert_eq!(order_after[1], "beta");
         assert!(!mem.touch_project("nonexistent").unwrap());
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn create_project_rejects_duplicate_and_update_preserves_omitted_fields() {
+        let dir = std::env::temp_dir().join(format!("tasuke-mem-create-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let data = DataDir::new(&dir);
+        let mut mem = Memory::load(&data).unwrap();
+
+        let created = mem
+            .create_project("sekka", "Sekka OS", &["/home/callen/work/sekka".into()], "Sekka distro")
+            .unwrap();
+        assert_eq!(created.id, "sekka");
+        assert_eq!(created.paths, vec![std::path::PathBuf::from("/home/callen/work/sekka")]);
+
+        // Creating again with the same slug must fail rather than overwrite.
+        let err = mem.create_project("Sekka", "Duplicate", &[], "").unwrap_err();
+        assert!(matches!(err, MemoryError::AlreadyExists(_)), "unexpected error: {err:?}");
+        let unchanged = mem.project("sekka").unwrap();
+        assert_eq!(unchanged.name, "Sekka OS");
+        assert_eq!(unchanged.paths, vec![std::path::PathBuf::from("/home/callen/work/sekka")]);
+        assert_eq!(unchanged.description, "Sekka distro");
+
+        // Partial update preserves paths and description when omitted.
+        let updated = mem.update_project("sekka", Some("Sekka Linux"), None, None).unwrap();
+        assert_eq!(updated.name, "Sekka Linux");
+        assert_eq!(updated.paths, vec![std::path::PathBuf::from("/home/callen/work/sekka")]);
+        assert_eq!(updated.description, "Sekka distro");
 
         std::fs::remove_dir_all(dir).unwrap();
     }

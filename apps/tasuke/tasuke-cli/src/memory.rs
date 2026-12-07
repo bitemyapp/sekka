@@ -68,13 +68,20 @@ pub fn run(args: &[String]) -> i32 {
         "snapshot" | "backup" => cmd_snapshot(&data_dir, rest),
         "restore" => cmd_restore(&data_dir, rest),
         "history" | "audit" => cmd_history(&data_dir, rest),
-        other => Err(format!("unknown subcommand {other:?}\n{USAGE}")),
+        other => {
+            eprintln!("tasuke memory: unknown subcommand {other:?}\n{USAGE}");
+            return 2;
+        }
     };
     match res {
         Ok(()) => 0,
         Err(e) => {
             eprintln!("tasuke memory: {e}");
-            1
+            if e.starts_with("unknown option") || e.contains(" needs") || e.starts_with("usage:") {
+                2
+            } else {
+                1
+            }
         }
     }
 }

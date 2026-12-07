@@ -21,6 +21,7 @@ usage: tasuke ask [options] REQUEST…   (REQUEST - reads it from stdin)
 
   --approve ask|all|never  who decides what needs approval (default: ask on a
                            terminal, never otherwise)
+  --act                    allow file edits and state-changing commands
   --no-act                 only inspect and explain
   --auto-approve           run non-refused commands automatically without asking
   --no-auto-approve        always ask before running state-changing commands
@@ -90,6 +91,7 @@ fn ask(args: &[String]) -> Result<i32, String> {
     let mut voice_mode = false;
     let mut daemon_overrides = TurnOverrides::default();
     let (mut base_url, mut model, mut api_key) = (None, None, None);
+    let mut local_only_flags: Vec<&'static str> = Vec::new();
     let mut it = args.iter();
     while let Some(a) = it.next() {
         let mut val = |name: &str| it.next().cloned().ok_or_else(|| format!("{name} needs a value"));
@@ -188,32 +190,74 @@ fn ask(args: &[String]) -> Result<i32, String> {
                 daemon_overrides.vision = Some(true);
             }
             "--coords" => {
+                local_only_flags.push("--coords");
                 let v = val(a)?;
                 o.coords = Coords::parse(&v).ok_or_else(|| format!("--coords {v}: not a convention"))?;
                 explicit_coords = true;
             }
-            "--marks" => o.set_of_marks = true,
-            "--desktop-only" => o.desktop_only = true,
-            "--max-steps" => o.step_budget = StepBudget(val(a)?.parse().map_err(|_| "--max-steps takes a number")?),
-            "--max-seconds" => {
-                o.time_limit = Some(Duration::from_secs(val(a)?.parse().map_err(|_| "--max-seconds takes a number")?))
+            "--marks" => {
+                local_only_flags.push("--marks");
+                o.set_of_marks = true;
             }
-            "--context" => o.context_fallback = Tokens(val(a)?.parse().map_err(|_| "--context takes a number")?),
-            "--max-tokens" => o.max_output_tokens = Tokens(val(a)?.parse().map_err(|_| "--max-tokens takes a number")?),
+            "--desktop-only" => {
+                local_only_flags.push("--desktop-only");
+                o.desktop_only = true;
+            }
+            "--max-steps" => {
+                local_only_flags.push("--max-steps");
+                o.step_budget = StepBudget(val(a)?.parse().map_err(|_| "--max-steps takes a number")?);
+            }
+            "--max-seconds" => {
+                local_only_flags.push("--max-seconds");
+                o.time_limit = Some(Duration::from_secs(val(a)?.parse().map_err(|_| "--max-seconds takes a number")?));
+            }
+            "--context" => {
+                local_only_flags.push("--context");
+                o.context_fallback = Tokens(val(a)?.parse().map_err(|_| "--context takes a number")?);
+            }
+            "--max-tokens" => {
+                local_only_flags.push("--max-tokens");
+                o.max_output_tokens = Tokens(val(a)?.parse().map_err(|_| "--max-tokens takes a number")?);
+            }
             "--param" => {
+                local_only_flags.push("--param");
                 let v = val(a)?;
                 let (k, j) = v.split_once('=').ok_or("--param takes KEY=JSON")?;
                 let j: Value = serde_json::from_str(j).unwrap_or_else(|_| Value::String(j.to_owned()));
                 o.request_params.insert(k.to_owned(), j);
             }
-            "--keep-reasoning" => o.keep_reasoning = true,
-            "--skills-dir" => o.skills = Skills::discover_in(&[PathBuf::from(val(a)?)]),
-            "--data-dir" => o.data_dir = DataDir::new(val(a)?),
-            "--inspect-dir" => o.inspect_dir = Some(PathBuf::from(val(a)?)),
-            "--user-prefix" => o.user_command_prefix = split(&val(a)?),
-            "--aizomectl" => o.aizomectl = split(&val(a)?),
-            "--env-note" => o.environment_note = Some(val(a)?),
-            "--person" => o.person = Some(val(a)?),
+            "--keep-reasoning" => {
+                local_only_flags.push("--keep-reasoning");
+                o.keep_reasoning = true;
+            }
+            "--skills-dir" => {
+                local_only_flags.push("--skills-dir");
+                o.skills = Skills::discover_in(&[PathBuf::from(val(a)?)]);
+            }
+            "--data-dir" => {
+                local_only_flags.push("--data-dir");
+                o.data_dir = DataDir::new(val(a)?);
+            }
+            "--inspect-dir" => {
+                local_only_flags.push("--inspect-dir");
+                o.inspect_dir = Some(PathBuf::from(val(a)?));
+            }
+            "--user-prefix" => {
+                local_only_flags.push("--user-prefix");
+                o.user_command_prefix = split(&val(a)?);
+            }
+            "--aizomectl" => {
+                local_only_flags.push("--aizomectl");
+                o.aizomectl = split(&val(a)?);
+            }
+            "--env-note" => {
+                local_only_flags.push("--env-note");
+                o.environment_note = Some(val(a)?);
+            }
+            "--person" => {
+                local_only_flags.push("--person");
+                o.person = Some(val(a)?);
+            }
             s if s.starts_with("--") => return Err(format!("unknown option {s}\n{USAGE}")),
             _ => text.push(a.clone()),
         }
@@ -253,6 +297,12 @@ fn ask(args: &[String]) -> Result<i32, String> {
     let approve = approve.unwrap_or(if std::io::stdin().is_terminal() { Approve::Ask } else { Approve::Never });
 
     if use_daemon {
+        if !local_only_flags.is_empty() {
+            return Err(format!(
+                "{} cannot be used with --daemon (run without --daemon to apply local overrides)",
+                local_only_flags.join(", ")
+            ));
+        }
         return ask_via_daemon(
             daemon_socket.unwrap_or_else(default_socket_path),
             session_id,

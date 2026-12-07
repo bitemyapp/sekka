@@ -194,6 +194,24 @@ impl DaemonClient {
         }
     }
 
+    pub fn notify(
+        &self,
+        source: impl Into<String>,
+        level: tasuke_agent::Level,
+        title: impl Into<String>,
+        body: impl Into<String>,
+    ) -> io::Result<()> {
+        match self.exchange(Request::Notify {
+            source: source.into(),
+            level,
+            title: title.into(),
+            body: body.into(),
+        })? {
+            ResponseData::Accepted => Ok(()),
+            other => Err(unexpected("accepted", other)),
+        }
+    }
+
     pub fn shutdown(&self) -> io::Result<()> {
         match self.exchange(Request::Shutdown)? {
             ResponseData::Accepted => Ok(()),
@@ -276,4 +294,128 @@ pub(crate) fn read_json_line<R: BufRead, T: serde::de::DeserializeOwned>(r: &mut
 
 fn unexpected(expected: &str, got: ResponseData) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, format!("expected {expected}, got {got:?}"))
+}
+
+/// Convert raw Unix-socket connection failures into a plain user-facing message.
+pub fn format_daemon_error(err: &io::Error) -> String {
+    match err.kind() {
+        io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused => {
+            "Tasuke's background service isn't running — start it with `tasuke daemon start`.".into()
+        }
+        _ => err.to_string(),
+    }
+}
+
+/// Find the installed systemd user unit for Tasuke's background daemon, if any.
+fn systemd_unit() -> Option<&'static str> {
+    for unit in ["tasuke-agent.service", "tasuke-daemon.service"] {
+        let ok = std::process::Command::new("systemctl")
+            .args(["--user", "cat", unit])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if ok {
+            return Some(unit);
+        }
+    }
+    None
+}
+
+/// Start Tasuke's background service, preferring systemd (`tasuke-agent.service`
+/// or `tasuke-daemon.service`) so it inherits the managed session environment,
+/// and falling back to spawning `tasuke-daemon` only when no unit is installed.
+pub fn start_daemon_service() -> Result<String, String> {
+    let client = DaemonClient::default_user().with_timeout(Duration::from_millis(500));
+    if client.ping().is_ok() {
+        return Ok("Background service is already running.".into());
+    }
+    if let Some(unit) = systemd_unit() {
+        let out = std::process::Command::new("systemctl")
+            .args(["--user", "start", unit])
+            .stdin(std::process::Stdio::null())
+            .output()
+            .map_err(|e| format!("Could not start {unit}: {e}"))?;
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+            return Err(if err.is_empty() {
+                format!("systemctl --user start {unit} failed")
+            } else {
+                format!("Could not start {unit}: {err}")
+            });
+        }
+    } else {
+        std::process::Command::new("tasuke-daemon")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map_err(|e| format!("Could not start tasuke-daemon (is `tasuke` installed on PATH?): {e}"))?;
+    }
+    let deadline = std::time::Instant::now() + Duration::from_secs(4);
+    while std::time::Instant::now() < deadline {
+        if client.ping().is_ok() {
+            return Ok("Started Tasuke background service.".into());
+        }
+        std::thread::sleep(Duration::from_millis(60));
+    }
+    Err("Tasuke background service started, but its socket did not become ready in time.".into())
+}
+
+/// Stop Tasuke's background service (via systemd if managed, else via IPC shutdown).
+pub fn stop_daemon_service() -> Result<String, String> {
+    if let Some(unit) = systemd_unit() {
+        let active = std::process::Command::new("systemctl")
+            .args(["--user", "is-active", "--quiet", unit])
+            .stdin(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if active {
+            let out = std::process::Command::new("systemctl")
+                .args(["--user", "stop", unit])
+                .stdin(std::process::Stdio::null())
+                .output()
+                .map_err(|e| format!("Could not stop {unit}: {e}"))?;
+            if out.status.success() {
+                return Ok("Stopped Tasuke background service.".into());
+            }
+        }
+    }
+    DaemonClient::default_user()
+        .with_timeout(Duration::from_secs(2))
+        .shutdown()
+        .map_err(|e| format_daemon_error(&e))?;
+    Ok("Stopped Tasuke background service.".into())
+}
+
+/// Restart Tasuke's background service cleanly.
+pub fn restart_daemon_service() -> Result<String, String> {
+    if let Some(unit) = systemd_unit() {
+        let out = std::process::Command::new("systemctl")
+            .args(["--user", "restart", unit])
+            .stdin(std::process::Stdio::null())
+            .output()
+            .map_err(|e| format!("Could not restart {unit}: {e}"))?;
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+            return Err(if err.is_empty() {
+                format!("systemctl --user restart {unit} failed")
+            } else {
+                format!("Could not restart {unit}: {err}")
+            });
+        }
+        let client = DaemonClient::default_user().with_timeout(Duration::from_millis(500));
+        let deadline = std::time::Instant::now() + Duration::from_secs(4);
+        while std::time::Instant::now() < deadline {
+            if client.ping().is_ok() {
+                return Ok("Restarted Tasuke background service.".into());
+            }
+            std::thread::sleep(Duration::from_millis(60));
+        }
+        return Err("Tasuke background service restarted, but its socket did not become ready in time.".into());
+    }
+    let _ = stop_daemon_service();
+    std::thread::sleep(Duration::from_millis(150));
+    start_daemon_service().map(|_| "Restarted Tasuke background service.".into())
 }

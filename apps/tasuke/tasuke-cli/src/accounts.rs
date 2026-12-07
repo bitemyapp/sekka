@@ -39,13 +39,19 @@ pub fn run(words: Vec<String>) -> Result {
             let provider = CloudProvider::parse(&name)
                 .ok_or_else(|| usage(format!("{name:?} isn't an account Tasuke knows (anthropic or openai)")))?;
             args.finish().map_err(usage)?;
-            remove(provider)
+            if provider == CloudProvider::OpenAi {
+                remove(provider, true, false)
+            } else {
+                remove(provider, false, true)
+            }
         }
         "add" | "remove" => {
             let name = args.positional().ok_or_else(|| usage("which account? anthropic or openai"))?;
             let provider = CloudProvider::parse(&name)
                 .ok_or_else(|| usage(format!("{name:?} isn't an account Tasuke knows (anthropic or openai)")))?;
             let via_chatgpt = verb == "add" && args.flag("--chatgpt");
+            let only_sub = verb == "remove" && args.flag("--subscription");
+            let only_key = verb == "remove" && args.flag("--key");
             args.finish().map_err(usage)?;
             if via_chatgpt {
                 if provider != CloudProvider::OpenAi {
@@ -53,7 +59,19 @@ pub fn run(words: Vec<String>) -> Result {
                 }
                 return login_chatgpt(false, false, true);
             }
-            if verb == "add" { add(provider) } else { remove(provider) }
+            if only_sub && provider != CloudProvider::OpenAi {
+                return Err(usage("--subscription only applies to openai"));
+            }
+            if verb == "add" {
+                add(provider)
+            } else {
+                let (rm_sub, rm_key) = match (only_sub, only_key) {
+                    (true, false) => (true, false),
+                    (false, true) => (false, true),
+                    _ => (provider == CloudProvider::OpenAi, true),
+                };
+                remove(provider, rm_sub, rm_key)
+            }
         }
         other => Err(usage(format!("unknown account command {other:?} (list, login, add or remove)"))),
     }
@@ -219,10 +237,10 @@ fn add(provider: CloudProvider) -> Result {
     Ok(())
 }
 
-fn remove(provider: CloudProvider) -> Result {
+fn remove(provider: CloudProvider, remove_subscription: bool, remove_key: bool) -> Result {
     let paths = Paths::from_env();
     let mut removed_sub = false;
-    if provider == CloudProvider::OpenAi {
+    if remove_subscription && provider == CloudProvider::OpenAi {
         match chatgpt::sign_out(&paths) {
             Ok(out) if out.had_session => {
                 removed_sub = true;
@@ -234,16 +252,23 @@ fn remove(provider: CloudProvider) -> Result {
                     );
                 }
             }
-            Ok(_) => {}
+            Ok(_) => {
+                if !remove_key {
+                    eprintln!("No active ChatGPT subscription sign-in was found.");
+                }
+            }
             Err(e) => return Err(failed(format!("couldn't sign out of ChatGPT: {e}"))),
         }
     }
-    secrets::clear(provider).map_err(|e| failed(format!("couldn't remove the key from the keyring: {e}")))?;
-    if !removed_sub {
-        eprintln!("Disconnected {}: its key is gone from the keyring.", provider.company());
-    }
-    if std::env::var_os(provider.env_var()).is_some() {
-        eprintln!("{} is still set in this environment, and Tasuke will use it.", provider.env_var());
+    if remove_key {
+        let had_key = secrets::lookup(provider).is_some();
+        secrets::clear(provider).map_err(|e| failed(format!("couldn't remove the key from the keyring: {e}")))?;
+        if had_key || !removed_sub {
+            eprintln!("Removed {} API key from the keyring.", provider.company());
+        }
+        if std::env::var_os(provider.env_var()).is_some() {
+            eprintln!("{} is still set in this environment, and Tasuke will use it.", provider.env_var());
+        }
     }
     Ok(())
 }

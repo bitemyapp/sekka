@@ -102,11 +102,18 @@ in
 
     # Persistent background agent daemon: owns sessions, concurrent turns,
     # preflight vision capture, and multi-client event streaming.
+    # Tied to graphical-session.target so WAYLAND_DISPLAY is exported for
+    # screen sight (aizomectl) and clipboard (wl-paste).
     systemd.user.services.tasuke-agent = {
       description = "Tasuke's background agent and vision daemon";
       documentation = [ "https://github.com/bitemyapp/sekka/tree/main/apps/tasuke" ];
-      wantedBy = lib.optional cfg.daemon.startOnLogin "default.target";
-      after = [ "tasuke-llm.service" ];
+      aliases = [ "tasuke-daemon.service" ];
+      partOf = [ "graphical-session.target" ];
+      wantedBy = lib.optional cfg.daemon.startOnLogin "graphical-session.target";
+      after = [
+        "graphical-session.target"
+        "tasuke-llm.service"
+      ];
       path = [ "/run/current-system/sw" ];
       serviceConfig = {
         ExecStart = "${lib.getExe' cfg.package "tasuke-daemon"}";

@@ -73,6 +73,10 @@ fn default_version() -> u32 {
     PROTOCOL_VERSION
 }
 
+fn default_level() -> Level {
+    Level::Info
+}
+
 impl WireRequest {
     pub fn new(request: Request) -> WireRequest {
         WireRequest { version: PROTOCOL_VERSION, request }
@@ -151,6 +155,14 @@ pub enum Request {
     },
     /// Reload `[voice]` and TTS settings from `~/.config/tasuke/config.toml` live.
     ReloadConfig,
+    /// Broadcast a proactive watcher/check-up alert to HUD and desktop clients.
+    Notify {
+        source: String,
+        #[serde(default = "default_level")]
+        level: Level,
+        title: String,
+        body: String,
+    },
     /// Upgrade this socket connection into a live push stream of [`DaemonEvent`]s.
     Subscribe {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -206,6 +218,15 @@ pub enum ResponseData {
     Subscribed,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TtsEngineStatus {
+    pub id: String,
+    pub label: String,
+    pub ready: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DaemonStatus {
     pub pid: u32,
@@ -223,6 +244,10 @@ pub struct DaemonStatus {
     pub wake_active: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tts_backend: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tts_configured: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tts_engines: Vec<TtsEngineStatus>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tts_error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -50,6 +50,14 @@ impl VoiceTrigger {
     pub fn uses_wake_word(self) -> bool {
         matches!(self, VoiceTrigger::WakeWord | VoiceTrigger::Both)
     }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            VoiceTrigger::PushToTalk => "Push-to-talk",
+            VoiceTrigger::WakeWord => "Wake word",
+            VoiceTrigger::Both => "Both (push-to-talk + wake word)",
+        }
+    }
 }
 
 /// Live state of the hands-free voice pipeline (broadcast to the HUD & CLI).
@@ -61,7 +69,21 @@ pub enum VoiceState {
     Listening,
     Transcribing,
     Thinking,
+    AwaitingApproval,
     Speaking,
+}
+
+impl VoiceState {
+    pub fn label(self) -> &'static str {
+        match self {
+            VoiceState::Idle => "Idle",
+            VoiceState::Listening => "Listening",
+            VoiceState::Transcribing => "Transcribing",
+            VoiceState::Thinking => "Thinking",
+            VoiceState::AwaitingApproval => "Needs approval",
+            VoiceState::Speaking => "Speaking",
+        }
+    }
 }
 
 /// `[voice]` table in `~/.config/tasuke/config.toml`.
@@ -82,8 +104,10 @@ pub struct VoiceConfig {
     pub barge_in: bool,
     /// What screen region preflight vision captures on speech start.
     pub capture_target: CaptureTarget,
-    /// Allow read-only clipboard access (`read_clipboard`) during voice turns.
-    pub clipboard: bool,
+    /// Deprecated legacy override for clipboard access during voice turns.
+    /// The canonical setting is `[agent].clipboard` in `config.toml`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clipboard: Option<bool>,
     /// Override Koe's Unix control socket (`$XDG_RUNTIME_DIR/aizome-koe/control.sock`).
     pub koe_socket: Option<PathBuf>,
     /// PipeWire microphone source target (None = default mic).
@@ -111,7 +135,7 @@ impl Default for VoiceConfig {
             speech_threshold: 0.015,
             barge_in: true,
             capture_target: CaptureTarget::FocusedWindow,
-            clipboard: false,
+            clipboard: None,
             koe_socket: None,
             audio_target: None,
             chime: ChimeConfig::default(),
@@ -498,10 +522,11 @@ pub fn spawn_wake_monitor<FStart, FUtter, FPause, FPhrases>(
     config: VoiceConfig,
     runtime_dir: PathBuf,
     stop: Arc<AtomicBool>,
+    healthy: Arc<AtomicBool>,
     shutdown: Arc<AtomicBool>,
     is_paused: FPause,
     get_wake_phrases: FPhrases,
-    on_speech_started: FStart,
+    on_wake_matched_capture: FStart,
     on_wake_utterance: FUtter,
 ) where
     FPause: Fn() -> bool + Send + 'static,
@@ -538,12 +563,14 @@ pub fn spawn_wake_monitor<FStart, FUtter, FPause, FPhrases>(
             let mut child = match cmd.spawn() {
                 Ok(c) => c,
                 Err(e) => {
+                    healthy.store(false, Ordering::SeqCst);
                     log::warn!("tasuke wake monitor could not start pw-record: {e}");
                     thread::sleep(Duration::from_secs(5));
                     continue;
                 }
             };
             let Some(mut stdout) = child.stdout.take() else {
+                healthy.store(false, Ordering::SeqCst);
                 let _ = child.kill();
                 let _ = child.wait();
                 thread::sleep(Duration::from_secs(2));
@@ -552,51 +579,51 @@ pub fn spawn_wake_monitor<FStart, FUtter, FPause, FPhrases>(
 
             let mut vad = VadSegmenter::new(config.speech_threshold, config.silence_seconds, config.max_seconds);
             let mut buf = [0u8; CHUNK_BYTES];
-            let mut pending_frame: Option<u64> = None;
+            let mut saw_audio = false;
 
             while !should_stop() {
                 if stdout.read_exact(&mut buf).is_err() {
                     break;
+                }
+                if !saw_audio {
+                    saw_audio = true;
+                    healthy.store(true, Ordering::SeqCst);
                 }
                 if should_stop() {
                     break;
                 }
                 if is_paused() {
                     vad.reset();
-                    pending_frame = None;
                     continue;
                 }
-                match vad.push_chunk(&buf) {
-                    Some(VadEvent::SpeechStarted) => {
-                        pending_frame = on_speech_started();
+                if let Some(VadEvent::Utterance(pcm)) = vad.push_chunk(&buf) {
+                    let id = seq.fetch_add(1, Ordering::Relaxed);
+                    let pcm_path = voice_dir.join(format!("wake-{}-{id}.pcm", std::process::id()));
+                    if write_private_file(&pcm_path, &pcm).is_err() {
+                        continue;
                     }
-                    Some(VadEvent::Utterance(pcm)) => {
-                        let frame_id = pending_frame.take();
-                        let id = seq.fetch_add(1, Ordering::Relaxed);
-                        let pcm_path = voice_dir.join(format!("wake-{}-{id}.pcm", std::process::id()));
-                        if write_private_file(&pcm_path, &pcm).is_err() {
-                            continue;
-                        }
-                        let token = format!("tasuke-wake-{}-{id}", std::process::id());
-                        let transcript = match koe.transcribe_pcm(&token, &pcm_path) {
-                            Ok(_) => koe
-                                .wait_for_transcript(&token, &stop, Duration::from_secs(20))
-                                .ok()
-                                .and_then(|r| r.text),
-                            Err(_) => None,
-                        };
-                        let _ = fs::remove_file(&pcm_path);
-                        let phrases = get_wake_phrases();
-                        if !should_stop()
-                            && let Some(text) = transcript
-                            && let Some(command) = strip_wake_phrase(&text, &phrases)
-                        {
-                            on_wake_utterance(command, frame_id);
-                        }
+                    let token = format!("tasuke-wake-{}-{id}", std::process::id());
+                    let transcript = match koe.transcribe_pcm(&token, &pcm_path) {
+                        Ok(_) => koe
+                            .wait_for_transcript(&token, &stop, Duration::from_secs(20))
+                            .ok()
+                            .and_then(|r| r.text),
+                        Err(_) => None,
+                    };
+                    let _ = fs::remove_file(&pcm_path);
+                    let phrases = get_wake_phrases();
+                    if !should_stop()
+                        && let Some(text) = transcript
+                        && let Some(command) = strip_wake_phrase(&text, &phrases)
+                    {
+                        // Capture screen only after a wake phrase matches so ambient
+                        // speech never triggers spurious screenshots.
+                        let frame_id = on_wake_matched_capture();
+                        on_wake_utterance(command, frame_id);
                     }
-                    None => {}
                 }
             }
+            healthy.store(false, Ordering::SeqCst);
             let _ = child.kill();
             let _ = child.wait();
             if !should_stop() {
