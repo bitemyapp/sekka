@@ -376,6 +376,9 @@ fn gather(
 
 struct FramePacer {
     last_frame: Instant,
+    // When output or a change last arrived. A frame the interface holds says
+    // nothing about the stream: only a gap in this ends a sustained one.
+    last_activity: Instant,
     window_frames: u8,
     window_bytes: usize,
     pending_bytes: usize,
@@ -385,8 +388,10 @@ struct FramePacer {
 
 impl FramePacer {
     fn new(now: Instant) -> Self {
+        let before = now.checked_sub(FRAME).unwrap_or(now);
         Self {
-            last_frame: now.checked_sub(FRAME).unwrap_or(now),
+            last_frame: before,
+            last_activity: before,
             window_frames: 0,
             window_bytes: 0,
             pending_bytes: 0,
@@ -396,7 +401,9 @@ impl FramePacer {
     }
 
     fn note_activity(&mut self, now: Instant, bytes: usize, more_ready: bool) {
-        if now.saturating_duration_since(self.last_frame) >= FRAME && !self.throttled {
+        let quiet = now.saturating_duration_since(self.last_activity) >= FRAME;
+        self.last_activity = now;
+        if quiet && now.saturating_duration_since(self.last_frame) >= FRAME && !self.throttled {
             self.window_frames = 0;
             self.window_bytes = self.pending_bytes;
             self.coalescing = self.window_bytes > INTERACTIVE_BYTES;
@@ -427,10 +434,11 @@ impl FramePacer {
         let frame_bytes = std::mem::take(&mut self.pending_bytes);
         if now.saturating_duration_since(self.last_frame) >= FRAME {
             // Keep coalescing across consecutive paced windows during a
-            // sustained stream; return to interactive bursts only after an
-            // idle gap with no throttled backlog and no bulk chunk.
+            // sustained stream. Only `note_activity` returns to interactive
+            // bursts, after an idle gap with no throttled backlog: a frame
+            // the interface held past `FRAME` is not such a gap.
             let sustained = self.throttled || more_ready || frame_bytes > INTERACTIVE_BYTES;
-            self.coalescing = sustained;
+            self.coalescing |= sustained;
             self.window_frames = 1;
             self.window_bytes = if sustained { 0 } else { frame_bytes };
         } else {
@@ -1246,6 +1254,52 @@ mod tests {
         let t_follow = t_after + Duration::from_micros(200);
         straddle.note_activity(t_follow, 24, false);
         assert!(straddle.should_publish(t_follow, false, false));
+    }
+
+    #[test]
+    fn frame_pacer_keeps_coalescing_while_the_interface_holds_a_frame_mid_stream() {
+        let base = Instant::now();
+        let mut pacer = FramePacer::new(base);
+        let at = |ms: u64| base + Duration::from_millis(50 + ms);
+
+        // A line every millisecond: three frames at once, then `FRAME` pacing.
+        for ms in 0..3 {
+            pacer.note_activity(at(ms), 24, false);
+            assert!(pacer.should_publish(at(ms), false, false));
+            pacer.on_published(at(ms), false);
+        }
+        for ms in 3..10 {
+            pacer.note_activity(at(ms), 24, false);
+            assert!(!pacer.should_publish(at(ms), false, false));
+        }
+        pacer.note_activity(at(10), 24, false);
+        assert!(pacer.should_publish(at(10), false, false));
+        pacer.on_published(at(10), false);
+
+        // The interface is busy and keeps that frame for 10 ms. The worker
+        // doesn't ask to publish meanwhile (`frame_pending`), and the lines
+        // keep coming, so nothing here is an idle gap.
+        for ms in 11..20 {
+            pacer.note_activity(at(ms), 24, false);
+        }
+        pacer.note_activity(at(20), 24, false);
+        assert!(pacer.should_publish(at(20), false, false));
+        pacer.on_published(at(20), false);
+
+        // The stream is still sustained: the next line waits for `FRAME`
+        // instead of starting three more frames at once.
+        pacer.note_activity(at(21), 24, false);
+        assert!(!pacer.should_publish(at(21), false, false));
+        assert!(pacer.should_publish(at(28), false, false));
+        pacer.on_published(at(28), false);
+
+        // A real quiet gap brings interactive bursts back.
+        pacer.note_activity(at(60), 24, false);
+        assert!(pacer.should_publish(at(60), false, false));
+        pacer.on_published(at(60), false);
+        let after = at(60) + Duration::from_micros(200);
+        pacer.note_activity(after, 24, false);
+        assert!(pacer.should_publish(after, false, false));
     }
 
     #[test]
