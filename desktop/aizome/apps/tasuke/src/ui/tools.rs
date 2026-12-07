@@ -11,18 +11,17 @@ use tasuke_models::{
     ANTHROPIC_TOOL_SPECS, CloudProvider, GENERIC_TOOL_SPECS, McpServerConfig, OPENAI_TOOL_SPECS, ToolSpec,
 };
 
+use super::WIDE;
 use super::models::tag;
 use crate::app::{Msg, Tasuke, ToolsField, ToolsPanel};
-
-const WIDE: f64 = 780.0;
 
 pub fn view(app: &Tasuke) -> Element<Msg> {
     let p = &app.tools_panel;
     let header = column![
         text("Tools & Permissions").size(22.0).weight(700.0),
         text(
-            "Control automatic command permission and choose which generic and cloud backend-specific tools are \
-             exposed to Tasuke's agents. Changes save immediately to config.toml and reload the background daemon."
+            "Control default permissions and choose which tools Tasuke can use. Toggles save immediately; click Save \
+             options after editing text fields."
         )
         .size(13.0)
         .role(Role::Text2)
@@ -56,17 +55,42 @@ pub fn view(app: &Tasuke) -> Element<Msg> {
     sections.push(openai_section(p));
     sections.push(anthropic_section(p));
 
-    sections.push(
+    let reset_row: Element<Msg> = if p.confirm_reset {
+        container(
+            row![
+                icon(Icon::TriangleAlert).size(14.0).role(Role::Warning),
+                text("Reset tool toggles and options to defaults? Your remote MCP servers will be kept.")
+                    .size(12.5)
+                    .wrap()
+                    .width(Fill),
+                button("Reset defaults")
+                    .primary()
+                    .compact()
+                    .on_press(Msg::ToolsConfirmReset)
+                    .id("tools-reset-confirm"),
+                button("Cancel").compact().on_press(Msg::ToolsCancelReset).id("tools-reset-cancel"),
+            ]
+            .spacing(8.0)
+            .align(Align::Center)
+            .width(Fill),
+        )
+        .padding([10.0, 14.0])
+        .fill(Tone::Chrome)
+        .border(Edge::Line2)
+        .width(Fill)
+        .into()
+    } else {
         row![
             spacer(),
             button("Reset tool defaults")
                 .icon(Icon::RotateCw)
-                .on_press(Msg::ToolsResetDefaults)
+                .on_press(Msg::ToolsRequestReset)
                 .id("tools-reset"),
         ]
         .width(Fill)
-        .into(),
-    );
+        .into()
+    };
+    sections.push(reset_row);
 
     scroll(
         container(column_of(sections).spacing(22.0).max_width(WIDE))
@@ -95,9 +119,39 @@ fn permissions_section(p: &ToolsPanel) -> Element<Msg> {
                 .spacing(8.0)
                 .align(Align::Center),
                 text(
-                    "Run non-refused user shell commands (including bash / local_shell) immediately without stopping \
-                     for a Run confirmation card. Hard safety refusals (ending your session, wiping ~, erasing disks) \
-                     and root password checks always remain enforced."
+                    "Run safe user commands automatically in new conversations and voice turns without stopping for a \
+                     Run confirmation card. Hard safety limits (ending your session, wiping your home folder, erasing \
+                     disks) and administrator password prompts always stay enforced."
+                )
+                .size(12.0)
+                .role(Role::Text3)
+                .wrap()
+                .line_height(1.35),
+            ]
+            .spacing(3.0)
+            .width(Fill),
+        ]
+        .spacing(12.0)
+        .align(Align::Start)
+        .width(Fill),
+        divider().edge(Edge::Line),
+        row![
+            toggle(p.clipboard_default)
+                .on_toggle(Msg::ToolsSetDefaultClipboard)
+                .id("tools-clipboard-default"),
+            column![
+                row![
+                    text("Clipboard access by default").size(13.5).weight(600.0),
+                    tag(
+                        if p.clipboard_default { "Reads" } else { "Off" },
+                        if p.clipboard_default { Role::Accent } else { Role::Text2 }
+                    ),
+                ]
+                .spacing(8.0)
+                .align(Align::Center),
+                text(
+                    "Let new conversations and voice turns read text on your clipboard (such as game exports or logs). \
+                     Read-only; existing chats keep their own Clipboard switch in the composer."
                 )
                 .size(12.0)
                 .role(Role::Text3)
@@ -111,10 +165,10 @@ fn permissions_section(p: &ToolsPanel) -> Element<Msg> {
         .align(Align::Start)
         .width(Fill),
     ]
-    .spacing(10.0)
+    .spacing(12.0)
     .width(Fill);
 
-    section_card("Command permissions", body.into())
+    section_card("Default permissions", body.into())
 }
 
 fn generic_section(p: &ToolsPanel) -> Element<Msg> {
@@ -129,7 +183,7 @@ fn generic_section(p: &ToolsPanel) -> Element<Msg> {
         }));
     }
     let heading = format!(
-        "Generic tools — all backends ({}/{})",
+        "Built-in tools — all models ({}/{})",
         p.config.generic.enabled_count(),
         GENERIC_TOOL_SPECS.len()
     );
@@ -197,13 +251,13 @@ fn openai_section(p: &ToolsPanel) -> Element<Msg> {
             .align(Align::Center)
             .width(Fill),
             text_field(&p.openai_allowed_domains)
-                .placeholder("Allowed domains for OpenAI web_search (comma-separated, optional)")
+                .placeholder("Allowed domains for OpenAI web search (comma-separated, optional)")
                 .on_change(|s| Msg::ToolsField(ToolsField::OpenAiAllowedDomains, s))
                 .on_submit(Msg::ToolsApplyOptions)
                 .width(Fill),
             row![
                 text_field(&p.openai_vector_stores)
-                    .placeholder("OpenAI Vector Store IDs for file_search (comma-separated, e.g. vs_abc123)")
+                    .placeholder("OpenAI Vector Store IDs for file search (comma-separated, e.g. vs_abc123)")
                     .on_change(|s| Msg::ToolsField(ToolsField::OpenAiVectorStores, s))
                     .on_submit(Msg::ToolsApplyOptions)
                     .width(Fill),
@@ -229,7 +283,7 @@ fn openai_section(p: &ToolsPanel) -> Element<Msg> {
     ));
 
     let heading = format!(
-        "OpenAI backend tools — Responses API ({}/{})",
+        "OpenAI tools — GPT models ({}/{})",
         cfg.enabled_count(),
         OPENAI_TOOL_SPECS.len()
     );
@@ -263,18 +317,18 @@ fn anthropic_section(p: &ToolsPanel) -> Element<Msg> {
             .align(Align::Center)
             .width(Fill),
             text_field(&p.anthropic_allowed_domains)
-                .placeholder("Allowed domains for web_search / web_fetch (comma-separated, optional)")
+                .placeholder("Allowed domains for web search and fetch (comma-separated, optional)")
                 .on_change(|s| Msg::ToolsField(ToolsField::AnthropicAllowedDomains, s))
                 .on_submit(Msg::ToolsApplyOptions)
                 .width(Fill),
             text_field(&p.anthropic_blocked_domains)
-                .placeholder("Blocked domains for web_search / web_fetch (comma-separated, optional)")
+                .placeholder("Blocked domains for web search and fetch (comma-separated, optional)")
                 .on_change(|s| Msg::ToolsField(ToolsField::AnthropicBlockedDomains, s))
                 .on_submit(Msg::ToolsApplyOptions)
                 .width(Fill),
             row![
                 text_field(&p.anthropic_max_uses)
-                    .placeholder("Max web_search / web_fetch uses per turn (blank = default)")
+                    .placeholder("Max web search / fetch uses per turn (blank = default)")
                     .on_change(|s| Msg::ToolsField(ToolsField::AnthropicMaxUses, s))
                     .on_submit(Msg::ToolsApplyOptions)
                     .width(Fill),
@@ -300,7 +354,7 @@ fn anthropic_section(p: &ToolsPanel) -> Element<Msg> {
     ));
 
     let heading = format!(
-        "Anthropic backend tools — Messages API ({}/{})",
+        "Anthropic tools — Claude models ({}/{})",
         cfg.enabled_count(),
         ANTHROPIC_TOOL_SPECS.len()
     );
@@ -338,6 +392,11 @@ fn mcp_block(
             text(srv.label.clone()).size(12.5).weight(600.0).into(),
             text(srv.url.clone()).size(12.0).role(Role::Text3).into(),
         ];
+        if srv.token_in_keyring {
+            meta.push(tag("Token in keyring", Role::Success));
+        } else if srv.authorization_token.is_some() {
+            meta.push(tag("Token saved", Role::Text2));
+        }
         if provider == CloudProvider::OpenAi {
             meta.push(tag(
                 if srv.require_approval == "never" { "auto" } else { "asks" },
@@ -372,7 +431,8 @@ fn mcp_block(
     items.push(
         row![
             text_field(token)
-                .placeholder("Bearer token (optional)")
+                .password()
+                .placeholder("Bearer token — stored in keyring (optional)")
                 .on_change(move |s| Msg::ToolsField(f_token, s))
                 .width(Fill),
             text_field(allowed)

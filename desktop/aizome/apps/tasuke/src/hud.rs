@@ -6,6 +6,9 @@
 //! input region (`set_input_region(window, Some(Vec::new()))`), so mouse clicks
 //! and keyboard focus pass straight through to fullscreen/borderless games.
 
+use std::fs::{File, OpenOptions};
+use std::io::Write;
+use std::os::unix::io::AsRawFd;
 use std::path::PathBuf;
 use std::thread;
 use std::time::Duration;
@@ -15,12 +18,85 @@ use aizome_kit::{Anchors, KeyboardInteractivity, Layer, LayerOptions, Margins, r
 use tasuke_agent::{Event, Level};
 use tasuke_daemon::{DaemonClient, DaemonEvent, VoiceState, default_socket_path};
 
-const HUD_WIDTH: f64 = 380.0;
-const HUD_COMPACT_HEIGHT: f64 = 58.0;
-const HUD_EXPANDED_HEIGHT: f64 = 188.0;
+pub const HUD_WIDTH: f64 = 380.0;
+pub const HUD_COMPACT_HEIGHT: f64 = 58.0;
+pub const HUD_MAX_HEIGHT: f64 = 292.0;
 const AUTO_HIDE_REPLY: Duration = Duration::from_secs(6);
 const AUTO_HIDE_ALERT: Duration = Duration::from_secs(8);
 const MAX_REPLY_CHARS: usize = 320;
+
+/// Path to the single-instance Jarvis HUD PID/lock file.
+pub fn hud_pid_path() -> PathBuf {
+    std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| PathBuf::from("/tmp"))
+        .join("tasuke")
+        .join("hud.pid")
+}
+
+/// Exclusive advisory lock ensuring only one `--hud` overlay runs per user.
+pub struct HudInstanceLock {
+    _file: File,
+    path: PathBuf,
+}
+
+impl Drop for HudInstanceLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// Acquire the single-instance HUD lock and record our PID. Returns `None` if
+/// another `aizome-tasuke --hud` instance already holds the lock.
+pub fn acquire_hud_lock() -> Option<HudInstanceLock> {
+    let path = hud_pid_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let mut file = OpenOptions::new().create(true).read(true).write(true).open(&path).ok()?;
+    // SAFETY: `file.as_raw_fd()` is an open descriptor owned by `file`.
+    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if rc != 0 {
+        return None;
+    }
+    let _ = file.set_len(0);
+    let _ = write!(file, "{}", std::process::id());
+    let _ = file.flush();
+    Some(HudInstanceLock { _file: file, path })
+}
+
+/// Return the PID of a live single-instance HUD process, if one is running.
+pub fn running_hud_pid() -> Option<u32> {
+    let path = hud_pid_path();
+    let file = OpenOptions::new().read(true).write(true).open(&path).ok()?;
+    // Try non-blocking lock: if EWOULDBLOCK, a live HUD holds it!
+    // SAFETY: `file.as_raw_fd()` is valid for this call.
+    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if rc == 0 {
+        // Stale PID file — unlock immediately and ignore.
+        unsafe {
+            libc::flock(file.as_raw_fd(), libc::LOCK_UN);
+        }
+        return None;
+    }
+    let raw = std::fs::read_to_string(&path).ok()?;
+    raw.trim().parse::<u32>().ok().filter(|&pid| pid > 1)
+}
+
+/// Stop the running HUD overlay cleanly with `SIGTERM`, returning `true` if a
+/// live HUD process was signalled.
+pub fn stop_running_hud() -> bool {
+    let Some(pid) = running_hud_pid() else {
+        return false;
+    };
+    // SAFETY: sending SIGTERM to our own user's recorded HUD PID.
+    let ok = unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) == 0 };
+    if ok {
+        let _ = std::fs::remove_file(hud_pid_path());
+    }
+    ok
+}
 
 #[derive(Clone, Debug)]
 pub enum HudMsg {
@@ -78,8 +154,20 @@ impl HudState {
                         self.hide_generation += 1;
                         None
                     }
+                    VoiceState::AwaitingApproval => {
+                        self.visible = true;
+                        self.alert = None;
+                        self.notice = detail
+                            .filter(|s| !s.trim().is_empty())
+                            .map(|s| truncate_chars(&s, 140))
+                            .or_else(|| Some("Open Tasuke to approve or decline.".into()));
+                        self.hide_generation += 1;
+                        None
+                    }
                     VoiceState::Speaking => {
                         self.visible = true;
+                        self.alert = None;
+                        self.notice = None;
                         self.hide_generation += 1;
                         None
                     }
@@ -198,6 +286,7 @@ impl HudState {
             VoiceState::Listening => (Icon::Mic, Role::Accent, "Listening"),
             VoiceState::Transcribing => (Icon::Activity, Role::Accent, "Transcribing…"),
             VoiceState::Thinking => (Icon::Activity, Role::Accent, "Thinking…"),
+            VoiceState::AwaitingApproval => (Icon::TriangleAlert, Role::Warning, "Needs approval"),
             VoiceState::Speaking => (Icon::Volume2, Role::Accent, "Speaking"),
             VoiceState::Idle => {
                 if self.notice.is_some() {
@@ -208,6 +297,39 @@ impl HudState {
             }
         }
     }
+
+    /// Estimated height in points that fits the current HUD content without
+    /// clipping the newest text at the bottom.
+    pub fn preferred_height(&self) -> f64 {
+        if !self.has_body() {
+            return HUD_COMPACT_HEIGHT;
+        }
+        // Padding (24) + header row (~22) + subtle breathing margin (12).
+        let mut h = 58.0;
+        let line_count = |s: &str, chars_per_line: usize| -> f64 {
+            let n = s.chars().count();
+            n.div_ceil(chars_per_line).max(1) as f64
+        };
+        if let Some((_, title, body)) = &self.alert {
+            h += 6.0 + line_count(title, 44) * 18.0;
+            h += 6.0 + line_count(body, 48) * 17.5;
+        } else {
+            if let Some(prompt) = &self.prompt {
+                h += 6.0 + line_count(prompt, 48) * 16.5;
+            }
+            if let Some(tool) = &self.tool_note {
+                h += 6.0 + line_count(tool, 48) * 16.5;
+            }
+            if !self.reply.trim().is_empty() {
+                let shown = tail_chars(self.reply.trim(), MAX_REPLY_CHARS);
+                h += 6.0 + line_count(&shown, 44) * 18.5;
+            }
+            if let Some(notice) = &self.notice {
+                h += 6.0 + line_count(notice, 46) * 17.5;
+            }
+        }
+        h.clamp(HUD_COMPACT_HEIGHT + 36.0, HUD_MAX_HEIGHT).ceil()
+    }
 }
 
 /// Live `aizome-kit` layer-shell program rendering the Jarvis HUD.
@@ -215,7 +337,7 @@ pub struct HudApp {
     socket: PathBuf,
     state: HudState,
     window: Option<WindowKey>,
-    expanded: bool,
+    window_height: f64,
 }
 
 impl HudApp {
@@ -224,7 +346,7 @@ impl HudApp {
             socket: socket.unwrap_or_else(default_socket_path),
             state: HudState::default(),
             window: None,
-            expanded: false,
+            window_height: HUD_COMPACT_HEIGHT,
         }
     }
 
@@ -233,18 +355,16 @@ impl HudApp {
             if let Some(w) = self.window.take() {
                 cx.close_window(w);
             }
-            self.expanded = false;
+            self.window_height = HUD_COMPACT_HEIGHT;
             return;
         }
-        let want_expanded = self.state.has_body();
-        let height = if want_expanded { HUD_EXPANDED_HEIGHT } else { HUD_COMPACT_HEIGHT };
+        let height = self.state.preferred_height();
         if let Some(w) = self.window {
-            if self.expanded != want_expanded {
-                cx.close_window(w);
-                self.window = None;
-            } else {
-                return;
+            if (self.window_height - height).abs() >= 1.0 {
+                cx.set_layer_size(w, Size::new(HUD_WIDTH, height));
+                self.window_height = height;
             }
+            return;
         }
         let opts = LayerOptions::new(Layer::Overlay, "aizome-tasuke-hud")
             .anchors(Anchors::TOP | Anchors::RIGHT)
@@ -256,7 +376,7 @@ impl HudApp {
         // Empty input region => 100% click-through over fullscreen/borderless games.
         cx.set_input_region(w, Some(Vec::new()));
         self.window = Some(w);
-        self.expanded = want_expanded;
+        self.window_height = height;
     }
 }
 
@@ -323,48 +443,54 @@ impl Program for HudApp {
     }
 
     fn view(&self, _window: WindowKey) -> Element<HudMsg> {
-        let (glyph, role, label) = self.state.pill();
-        let mut header_items: Vec<Element<HudMsg>> = vec![
-            icon(glyph).size(15.0).role(role).into(),
-            text(label).size(13.0).weight(700.0).into(),
-        ];
-        if let Some(win) = &self.state.vision_badge {
-            header_items.push(spacer().into());
-            header_items.push(
-                row![icon(Icon::Camera).size(12.0).role(Role::Text3), text(win.clone()).size(11.0).role(Role::Text3)]
-                    .spacing(4.0)
-                    .into(),
-            );
-        }
-        let header = aizome_kit::widgets::layout::row(header_items).spacing(8.0);
-
-        let mut body_rows: Vec<Element<HudMsg>> = vec![header.into()];
-        if let Some((_, title, body)) = &self.state.alert {
-            body_rows.push(text(title.clone()).size(12.5).weight(600.0).wrap().into());
-            body_rows.push(text(body.clone()).size(12.0).role(Role::Text2).wrap().line_height(1.35).into());
-        } else {
-            if let Some(prompt) = &self.state.prompt {
-                body_rows.push(text(format!("“{prompt}”")).size(11.5).role(Role::Text3).wrap().into());
-            }
-            if let Some(tool) = &self.state.tool_note {
-                body_rows.push(text(tool.clone()).size(11.5).role(Role::Accent).wrap().into());
-            }
-            if !self.state.reply.trim().is_empty() {
-                let shown = tail_chars(self.state.reply.trim(), MAX_REPLY_CHARS);
-                body_rows.push(text(shown).size(12.5).wrap().line_height(1.38).into());
-            }
-            if let Some(notice) = &self.state.notice {
-                body_rows.push(text(notice.clone()).size(12.0).role(Role::Warning).wrap().into());
-            }
-        }
-
-        container(aizome_kit::widgets::layout::column(body_rows).spacing(6.0))
-            .padding([12.0, 14.0])
-            .floating()
-            .width(Fill)
-            .height(Fill)
-            .into()
+        render_hud_card(&self.state)
     }
+}
+
+/// Render the Jarvis HUD card for any program message type (used live and by
+/// golden look tests).
+pub fn render_hud_card<M: 'static>(state: &HudState) -> Element<M> {
+    let (glyph, role, label) = state.pill();
+    let mut header_items: Vec<Element<M>> = vec![
+        icon(glyph).size(15.0).role(role).into(),
+        text(label).size(13.0).weight(700.0).into(),
+    ];
+    if let Some(win) = &state.vision_badge {
+        header_items.push(spacer().into());
+        header_items.push(
+            row![icon(Icon::Camera).size(12.0).role(Role::Text3), text(win.clone()).size(11.0).role(Role::Text3)]
+                .spacing(4.0)
+                .into(),
+        );
+    }
+    let header = aizome_kit::widgets::layout::row(header_items).spacing(8.0);
+
+    let mut body_rows: Vec<Element<M>> = vec![header.into()];
+    if let Some((_, title, body)) = &state.alert {
+        body_rows.push(text(title.clone()).size(12.5).weight(600.0).wrap().into());
+        body_rows.push(text(body.clone()).size(12.0).role(Role::Text2).wrap().line_height(1.35).into());
+    } else {
+        if let Some(prompt) = &state.prompt {
+            body_rows.push(text(format!("“{prompt}”")).size(11.5).role(Role::Text3).wrap().into());
+        }
+        if let Some(tool) = &state.tool_note {
+            body_rows.push(text(tool.clone()).size(11.5).role(Role::Accent).wrap().into());
+        }
+        if !state.reply.trim().is_empty() {
+            let shown = tail_chars(state.reply.trim(), MAX_REPLY_CHARS);
+            body_rows.push(text(shown).size(12.5).wrap().line_height(1.38).into());
+        }
+        if let Some(notice) = &state.notice {
+            body_rows.push(text(notice.clone()).size(12.0).role(Role::Warning).wrap().into());
+        }
+    }
+
+    container(aizome_kit::widgets::layout::column(body_rows).spacing(6.0))
+        .padding([12.0, 14.0])
+        .floating()
+        .width(Fill)
+        .height(Fill)
+        .into()
 }
 
 fn truncate_chars(s: &str, max: usize) -> String {
@@ -480,5 +606,21 @@ mod tests {
             turn_id: 1,
             event: Event::TurnFinished { reason: FinishReason::Answered, usage: Usage::default(), decode_tps: None },
         });
+
+        // AwaitingApproval surfaces warning pill and expanded height without auto-hiding.
+        assert!(hud
+            .apply(DaemonEvent::VoiceStateChanged {
+                state: VoiceState::AwaitingApproval,
+                detail: Some("Run command needs your approval in Tasuke".into()),
+            })
+            .is_none());
+        assert!(hud.visible);
+        assert_eq!(hud.pill().2, "Needs approval");
+        assert!(hud.preferred_height() > HUD_COMPACT_HEIGHT);
+
+        // Long 320-char reply grows preferred_height above legacy 188 px cap to prevent clipping.
+        hud.prompt = Some("Explain what is taking up VRAM on my GPU right now.".into());
+        hud.reply = "Your RTX 5090 currently has 16.0 GiB allocated across active processes. ".repeat(6);
+        assert!(hud.preferred_height() >= 220.0, "height was {}", hud.preferred_height());
     }
 }

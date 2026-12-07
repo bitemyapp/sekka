@@ -451,12 +451,20 @@ pub enum ProjectPickerTarget {
     MemoryFilter,
 }
 
-/// Open state of the searchable MRU project picker overlay.
+/// Open state of the searchable project picker overlay.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProjectPickerState {
     pub target: ProjectPickerTarget,
     pub query: String,
     pub hovered: Option<String>,
+    pub highlighted: usize,
+}
+
+/// Undo state for recent destructive Memory actions (note deletion or table drop).
+#[derive(Clone, Debug, PartialEq)]
+pub enum MemoryUndo {
+    DeletedNote(Note),
+    DroppedTable { table: Option<TableItem>, snapshot: String },
 }
 
 /// Where folder(s) chosen from Hako's folder picker should go.
@@ -508,17 +516,22 @@ pub struct ShortcutConflict {
 pub struct VoiceStatus {
     pub daemon_running: bool,
     pub daemon_pid: Option<u32>,
+    pub hud_running: bool,
     pub voice_state: String,
     pub wake_active: bool,
     pub active_tts: String,
     pub tts_error: Option<String>,
     pub last_tts_latency_ms: Option<u64>,
-    pub openai_api_key_ready: bool,
+    /// `Some(bool)` when the daemon or accounts probe reported OpenAI key readiness;
+    /// `None` leaves the GUI's cached value untouched (avoiding per-poll keyring reads).
+    pub openai_api_key_ready: Option<bool>,
     pub openai_custom_url: bool,
+    pub kokoro_ready: bool,
     pub pocket_ready: bool,
     pub phonon_ready: bool,
     pub qwen3_ready: bool,
     pub chatterbox_ready: bool,
+    pub engine_reasons: HashMap<String, String>,
     pub last_vision: Option<String>,
     pub voice_session: Option<String>,
     pub shortcuts: crate::shortcuts::VoiceShortcuts,
@@ -529,9 +542,12 @@ pub struct VoiceStatus {
 pub struct VoicePanel {
     pub daemon_running: bool,
     pub daemon_pid: Option<u32>,
+    pub hud_running: bool,
     pub voice_state: String,
     pub wake_active: bool,
     pub active_tts: String,
+    pub tts_error: Option<String>,
+    pub dismissed_tts_error: Option<String>,
     pub last_tts_latency_ms: Option<u64>,
     pub last_vision: Option<String>,
     pub voice_session: Option<String>,
@@ -550,9 +566,7 @@ pub struct VoicePanel {
     pub chime_volume_index: u8,
     /// false = Active window, true = Full screen.
     pub capture_screen: bool,
-    /// Allow read-only clipboard access (`read_clipboard`) in chat and Jarvis voice mode.
-    pub clipboard: bool,
-    /// 0 = Auto (Kokoro), 1 = Kokoro, 2 = Pocket, 3 = Phonon, 4 = Qwen3 (GPU),
+    /// 0 = Auto, 1 = Kokoro, 2 = Pocket, 3 = Phonon, 4 = Qwen3 (GPU),
     /// 5 = Chatterbox (GPU), 6 = OpenAI Speech, 7 = System, 8 = Muted.
     pub tts_backend: u8,
     pub kokoro_voice: String,
@@ -563,10 +577,12 @@ pub struct VoicePanel {
     pub openai_voice: String,
     pub openai_api_key_ready: bool,
     pub openai_custom_url: bool,
+    pub kokoro_ready: bool,
     pub pocket_ready: bool,
     pub phonon_ready: bool,
     pub qwen3_ready: bool,
     pub chatterbox_ready: bool,
+    pub engine_reasons: HashMap<String, String>,
     /// 0 = 0.9x, 1 = 1.0x, 2 = 1.15x, 3 = 1.3x.
     pub speed_index: u8,
     pub test_text: String,
@@ -584,9 +600,12 @@ impl Default for VoicePanel {
         VoicePanel {
             daemon_running: false,
             daemon_pid: None,
+            hud_running: false,
             voice_state: "Idle".into(),
             wake_active: false,
-            active_tts: "Kokoro (local CPU)".into(),
+            active_tts: "Kokoro (CPU)".into(),
+            tts_error: None,
+            dismissed_tts_error: None,
             last_tts_latency_ms: None,
             last_vision: None,
             voice_session: None,
@@ -600,7 +619,6 @@ impl Default for VoicePanel {
             chime_style: 1,
             chime_volume_index: 1,
             capture_screen: false,
-            clipboard: false,
             tts_backend: 0,
             kokoro_voice: "af_heart".into(),
             pocket_voice: "bria".into(),
@@ -610,10 +628,12 @@ impl Default for VoicePanel {
             openai_voice: "nova".into(),
             openai_api_key_ready: false,
             openai_custom_url: false,
+            kokoro_ready: true,
             pocket_ready: true,
             phonon_ready: true,
             qwen3_ready: true,
             chatterbox_ready: true,
+            engine_reasons: HashMap::new(),
             speed_index: 1,
             test_text: "Ready when you are. Ask me anything while you play.".into(),
             notice: None,
@@ -653,22 +673,33 @@ impl VoicePanel {
     pub fn apply_status(&mut self, s: VoiceStatus) {
         self.daemon_running = s.daemon_running;
         self.daemon_pid = s.daemon_pid;
+        self.hud_running = s.hud_running;
         self.voice_state = s.voice_state;
         self.wake_active = s.wake_active;
         if !s.active_tts.is_empty() {
             self.active_tts = s.active_tts;
         }
         self.last_tts_latency_ms = s.last_tts_latency_ms;
-        self.openai_api_key_ready = s.openai_api_key_ready;
+        if let Some(key_ready) = s.openai_api_key_ready {
+            self.openai_api_key_ready = key_ready;
+        }
         self.openai_custom_url = s.openai_custom_url;
+        self.kokoro_ready = s.kokoro_ready;
         self.pocket_ready = s.pocket_ready;
         self.phonon_ready = s.phonon_ready;
         self.qwen3_ready = s.qwen3_ready;
         self.chatterbox_ready = s.chatterbox_ready;
-        if let Some(err) = s.tts_error {
-            self.notice = Some(err);
-            self.notice_is_error = true;
-            self.notice_in_speech = true;
+        self.engine_reasons = s.engine_reasons;
+        match s.tts_error {
+            Some(err) => {
+                if self.dismissed_tts_error.as_deref() != Some(err.as_str()) {
+                    self.tts_error = Some(err);
+                }
+            }
+            None => {
+                self.tts_error = None;
+                self.dismissed_tts_error = None;
+            }
         }
         self.last_vision = s.last_vision;
         self.voice_session = s.voice_session;
@@ -698,6 +729,8 @@ pub enum ToolsField {
 #[derive(Clone, Debug, Default)]
 pub struct ToolsPanel {
     pub auto_approve_default: bool,
+    pub clipboard_default: bool,
+    pub confirm_reset: bool,
     pub config: ToolsConfig,
     pub openai_allowed_domains: String,
     pub openai_vector_stores: String,
@@ -717,8 +750,13 @@ pub struct ToolsPanel {
 }
 
 impl ToolsPanel {
-    pub fn from_config(auto_approve: bool, config: ToolsConfig) -> ToolsPanel {
-        let mut p = ToolsPanel { auto_approve_default: auto_approve, config, ..ToolsPanel::default() };
+    pub fn from_config(auto_approve: bool, clipboard: bool, config: ToolsConfig) -> ToolsPanel {
+        let mut p = ToolsPanel {
+            auto_approve_default: auto_approve,
+            clipboard_default: clipboard,
+            config,
+            ..ToolsPanel::default()
+        };
         p.sync_text_fields();
         p
     }
@@ -813,6 +851,7 @@ pub enum Msg {
     ConnectChecked(CloudProvider, Result<Vec<String>, String>),
     ConnectClose,
     Disconnect(CloudProvider),
+    RemoveApiKey(CloudProvider),
     /// The accounts, as the keyring and ChatGPT OAuth store have them.
     Accounts(Vec<(CloudProvider, Account)>),
     /// Live model list fetched for a connected OpenAI account.
@@ -821,6 +860,7 @@ pub enum Msg {
     UseCloud(CloudModelRef),
     // Memory.
     Forget(String),
+    MemoryUndo,
     MemorySearch(String),
     MemoryScopeFilter(Option<String>),
     MemoryDraft(String),
@@ -844,11 +884,14 @@ pub enum Msg {
     ProjectRemoveFolder(String, String),
     ProjectOpenInHako(String),
     ProjectDelete(String),
+    ProjectDeleteConfirm(String),
+    ProjectDeleteCancel,
     NewProjectConversation(String),
     SetConversationProject(ConvId, Option<String>),
     ProjectPickerOpen(ProjectPickerTarget),
     ProjectPickerQuery(String),
     ProjectPickerHover(Option<String>),
+    ProjectPickerMove(i32),
     ProjectPickerSelect(Option<String>),
     ProjectPickerSubmit,
     ProjectPickerClose,
@@ -862,7 +905,6 @@ pub enum Msg {
     VoiceChimeVolume(u8),
     VoiceTestChime(bool),
     VoiceCaptureScreen(bool),
-    VoiceClipboard(bool),
     VoiceTtsBackend(u8),
     VoiceKokoroSpeaker(String),
     VoicePocketSpeaker(String),
@@ -878,6 +920,8 @@ pub enum Msg {
     VoiceStartDaemon,
     VoiceStopDaemon,
     VoiceLaunchHud,
+    VoiceCloseHud,
+    VoicePollNow,
     VoicePushToTalk,
     VoiceInterrupt,
     VoiceTestVision,
@@ -889,6 +933,7 @@ pub enum Msg {
     VoiceActionDone(Result<String, String>),
     VoiceSpeakDone(Result<String, String>),
     VoiceDismissNotice,
+    VoiceDismissTtsError,
     VoiceRecordShortcut(crate::shortcuts::ShortcutAction),
     VoiceShortcutRecorded(crate::shortcuts::Chord),
     VoiceShortcutRecordCancel,
@@ -898,6 +943,7 @@ pub enum Msg {
     VoiceOpenKeyboardSettings,
     // Tools & Settings page.
     ToolsSetDefaultAutoApprove(bool),
+    ToolsSetDefaultClipboard(bool),
     ToolsToggleGeneric(&'static str, bool),
     ToolsToggleOpenAi(&'static str, bool),
     ToolsToggleAnthropic(&'static str, bool),
@@ -911,7 +957,9 @@ pub enum Msg {
     ToolsApplyOptions,
     ToolsAddMcp(CloudProvider),
     ToolsRemoveMcp(CloudProvider, String),
-    ToolsResetDefaults,
+    ToolsRequestReset,
+    ToolsCancelReset,
+    ToolsConfirmReset,
     // First run.
     FirstRunDownload,
     FirstRunDone,
@@ -967,8 +1015,10 @@ pub struct Tasuke {
     pub project_draft_folders: Vec<ProjectPathItem>,
     pub project_draft_desc: String,
     pub project_picking: bool,
+    pub project_pending_delete: Option<String>,
     pub project_notice: Option<String>,
     pub memory_notice: Option<String>,
+    pub memory_undo: Option<MemoryUndo>,
     pub memory_search: String,
     pub memory_scope_filter: Option<String>,
     pub memory_draft: String,
@@ -1066,14 +1116,16 @@ impl Tasuke {
             project_draft_folders: Vec::new(),
             project_draft_desc: String::new(),
             project_picking: false,
+            project_pending_delete: None,
             project_notice: None,
             memory_notice: None,
+            memory_undo: None,
             memory_search: String::new(),
             memory_scope_filter: None,
             memory_draft: String::new(),
             memory_draft_project: None,
             voice: VoicePanel::default(),
-            tools_panel: ToolsPanel::from_config(false, ToolsConfig::default()),
+            tools_panel: ToolsPanel::from_config(false, false, ToolsConfig::default()),
             chip: Chip { name: String::new(), state: ModelState::Missing },
             speed: None,
             first_run: None,
@@ -1270,7 +1322,7 @@ impl Tasuke {
                 t.voice.daemon_running = true;
                 t.voice.daemon_pid = Some(4821);
                 t.voice.voice_state = "Idle".into();
-                t.voice.active_tts = "Kokoro (local neural)".into();
+                t.voice.active_tts = "Kokoro (CPU)".into();
                 t.voice.last_vision = Some("World of Warcraft · 1024×576 · 24 ms".into());
                 t.voice.shortcuts = crate::shortcuts::VoiceShortcuts {
                     push_to_talk: Some("Alt+Super+T".into()),
@@ -1420,17 +1472,16 @@ impl Tasuke {
         if let Some(c) = self.conversations.iter().find(|c| c.is_empty() && c.turn.is_none()) {
             return c.id;
         }
-        // A new conversation takes the modes of the last one used.
         let default_vision = !self.backend.is_fixture();
-        let default_clipboard = self.voice.clipboard;
+        let default_clipboard = self.tools_panel.clipboard_default;
         let default_auto = self.tools_panel.auto_approve_default;
-        let (act, auto_approve, screen_vision, clipboard, desktop) = self
+        let (act, screen_vision, desktop) = self
             .recent()
             .first()
-            .map(|c| (c.act, c.auto_approve, c.screen_vision, c.clipboard, c.desktop))
-            .unwrap_or((true, default_auto, default_vision, default_clipboard, false));
+            .map(|c| (c.act || default_auto, c.screen_vision, c.desktop))
+            .unwrap_or((true, default_vision, false));
         let now = self.now();
-        self.add_conversation(now, act, auto_approve, screen_vision, clipboard, desktop)
+        self.add_conversation(now, act, default_auto, screen_vision, default_clipboard, desktop)
     }
 
     pub fn conversation(&self, id: ConvId) -> Option<&Conversation> {
@@ -1663,8 +1714,50 @@ impl Tasuke {
     fn save_tools(&mut self) {
         #[cfg(feature = "live")]
         if let Backend::Live(env) = &self.backend {
-            crate::live::save_tools(env, self.tools_panel.auto_approve_default, &self.tools_panel.config);
+            crate::live::save_tools(
+                env,
+                self.tools_panel.auto_approve_default,
+                self.tools_panel.clipboard_default,
+                &self.tools_panel.config,
+            );
         }
+    }
+
+    fn set_voice_notice(&mut self, msg: impl Into<String>, is_error: bool, in_speech: bool) {
+        self.voice.notice = Some(msg.into());
+        self.voice.notice_is_error = is_error;
+        self.voice.notice_in_speech = in_speech;
+    }
+
+    /// Ordered selectable choices shown in the open project picker: `(row_key, selection)`.
+    pub fn picker_choices(&self, picker: &ProjectPickerState) -> Vec<(String, Option<String>)> {
+        let q_lo = picker.query.trim().to_ascii_lowercase();
+        let matches_kw = |kws: &[&str]| q_lo.is_empty() || kws.iter().any(|k| k.contains(&q_lo));
+        let mut out = Vec::new();
+        match picker.target {
+            ProjectPickerTarget::Conversation(_) => {
+                if matches_kw(&["none", "no project", "clear", "detach", "general"]) {
+                    out.push(("__none__".to_owned(), None));
+                }
+            }
+            ProjectPickerTarget::MemoryDraft => {
+                if matches_kw(&["global", "all sessions", "shared", "none"]) {
+                    out.push(("__global__".to_owned(), None));
+                }
+            }
+            ProjectPickerTarget::MemoryFilter => {
+                if matches_kw(&["all", "all memories", "everything"]) {
+                    out.push(("__all__".to_owned(), None));
+                }
+                if matches_kw(&["global", "global only", "shared"]) {
+                    out.push(("__global__".to_owned(), Some("global".to_owned())));
+                }
+            }
+        }
+        for p in self.projects_mru(&picker.query) {
+            out.push((p.id.clone(), Some(p.id.clone())));
+        }
+        out
     }
 
     fn assign_voice_shortcut(
@@ -1675,8 +1768,10 @@ impl Tasuke {
     ) {
         if !chord.has_modifier() && !chord.stands_alone() {
             self.voice.recording_shortcut = Some(action);
-            self.voice.notice = Some(
-                "Use a modifier (⌃ ⌥ ⇧ ❖) or a standalone key like F13, Pause, Scroll Lock, or Print.".into(),
+            self.set_voice_notice(
+                "Use ⌃, ⌥, or ❖ with a key (Shift alone isn't allowed), or a standalone key like F13–F24, Pause, Scroll Lock, or Print.",
+                true,
+                false,
             );
             return;
         }
@@ -1707,10 +1802,14 @@ impl Tasuke {
                 }
                 self.voice.shortcut_conflict = None;
                 self.voice.shortcuts.set_for_action(action, Some(config_str));
-                self.voice.notice = Some(format!(
-                    "Bound {} to {glyphs} (synced with Settings ▸ Keyboard ▸ Shortcuts).",
-                    action.label()
-                ));
+                self.set_voice_notice(
+                    format!(
+                        "Bound {} to {glyphs} (synced with Settings ▸ Keyboard ▸ Shortcuts).",
+                        action.label()
+                    ),
+                    false,
+                    false,
+                );
             }
             #[cfg(feature = "live")]
             Backend::Live(_) => {
@@ -1728,12 +1827,16 @@ impl Tasuke {
                     Ok(shortcuts) => {
                         self.voice.shortcut_conflict = None;
                         self.voice.shortcuts = shortcuts;
-                        self.voice.notice = Some(format!(
-                            "Bound {} to {glyphs} (synced with Settings ▸ Keyboard ▸ Shortcuts).",
-                            action.label()
-                        ));
+                        self.set_voice_notice(
+                            format!(
+                                "Bound {} to {glyphs} (synced with Settings ▸ Keyboard ▸ Shortcuts).",
+                                action.label()
+                            ),
+                            false,
+                            false,
+                        );
                     }
-                    Err(e) => self.voice.notice = Some(e),
+                    Err(e) => self.set_voice_notice(e, true, false),
                 }
             }
         }
@@ -2208,8 +2311,6 @@ impl Tasuke {
                         c.act = true;
                     }
                 }
-                self.tools_panel.auto_approve_default = on;
-                self.save_tools();
             }
             Msg::ScreenVision(id, on) => {
                 if let Some(c) = self.conversation_mut(id) {
@@ -2220,8 +2321,6 @@ impl Tasuke {
                 if let Some(c) = self.conversation_mut(id) {
                     c.clipboard = on;
                 }
-                self.voice.clipboard = on;
-                self.save_voice();
             }
             Msg::Desktop(id, on) => {
                 if let Some(c) = self.conversation_mut(id) {
@@ -2514,15 +2613,45 @@ impl Tasuke {
                 }
             }
             Msg::Disconnect(p) => {
-                self.models.set_account(p, Account::Absent);
-                if p == CloudProvider::OpenAi {
-                    self.models.openai_models.clear();
-                    self.voice.openai_api_key_ready = false;
+                // On a ChatGPT subscription with a separate Platform API key, signing
+                // out of ChatGPT keeps the Platform API key intact for OpenAI Speech.
+                let prev = self.models.account(p).clone();
+                match prev {
+                    Account::Subscription { api_key_hint: Some(hint), .. } if p == CloudProvider::OpenAi => {
+                        self.models.set_account(p, Account::Connected { hint, from_env: false });
+                        self.models.openai_models.clear();
+                    }
+                    _ => {
+                        self.models.set_account(p, Account::Absent);
+                        if p == CloudProvider::OpenAi {
+                            self.models.openai_models.clear();
+                            self.voice.openai_api_key_ready = false;
+                        }
+                    }
                 }
                 self.account_changed();
                 #[cfg(feature = "live")]
                 if let Backend::Live(_) = &self.backend {
                     cx.spawn(move || Msg::Accounts(crate::live::disconnect(p)));
+                }
+            }
+            Msg::RemoveApiKey(p) => {
+                let prev = self.models.account(p).clone();
+                match prev {
+                    Account::Subscription { label, plan_usage, .. } => {
+                        self.models.set_account(p, Account::Subscription { label, plan_usage, api_key_hint: None });
+                    }
+                    _ => {
+                        self.models.set_account(p, Account::Absent);
+                    }
+                }
+                if p == CloudProvider::OpenAi {
+                    self.voice.openai_api_key_ready = false;
+                }
+                self.account_changed();
+                #[cfg(feature = "live")]
+                if let Backend::Live(_) = &self.backend {
+                    cx.spawn(move || Msg::Accounts(crate::live::remove_api_key(p)));
                 }
             }
             Msg::Accounts(list) => {
@@ -2667,10 +2796,47 @@ impl Tasuke {
                 Err(e) => self.models.problem = Some(format!("It couldn't be removed: {e}")),
             },
             Msg::Forget(note) => {
-                self.notes.retain(|n| n.id != note);
+                if let Some(pos) = self.notes.iter().position(|n| n.id == note) {
+                    let removed = self.notes.remove(pos);
+                    self.memory_undo = Some(MemoryUndo::DeletedNote(removed));
+                    self.memory_notice = Some("Removed note.".into());
+                }
                 #[cfg(feature = "live")]
                 if let Backend::Live(env) = &self.backend {
                     crate::live::forget(env, &note);
+                }
+            }
+            Msg::MemoryUndo => {
+                let Some(undo) = self.memory_undo.take() else { return };
+                match undo {
+                    MemoryUndo::DeletedNote(note) => match &self.backend {
+                        Backend::Fixture => {
+                            self.notes.push(note);
+                            self.memory_notice = Some("Restored note.".into());
+                        }
+                        #[cfg(feature = "live")]
+                        Backend::Live(env) => {
+                            crate::live::restore_note(env, &note);
+                            self.reload_notes(cx);
+                            self.memory_notice = Some("Restored note.".into());
+                        }
+                    },
+                    MemoryUndo::DroppedTable { table, snapshot } => match &self.backend {
+                        Backend::Fixture => {
+                            if let Some(t) = table {
+                                self.tables.push(t);
+                            }
+                            self.memory_notice = Some("Restored dropped table.".into());
+                        }
+                        #[cfg(feature = "live")]
+                        Backend::Live(env) => match crate::live::restore_snapshot(env, &snapshot) {
+                            Ok(_) => {
+                                self.reload_notes(cx);
+                                self.memory_notice = Some("Restored dropped table from safety snapshot.".into());
+                            }
+                            Err(e) => self.memory_notice = Some(format!("Couldn't restore table: {e}")),
+                        },
+                    },
                 }
             }
             Msg::MemorySearch(q) => {
@@ -2763,6 +2929,9 @@ impl Tasuke {
                 }
                 match &self.backend {
                     Backend::Fixture => {
+                        if matches!(target, PickFolderTarget::Draft) {
+                            self.project_notice = None;
+                        }
                         let sample = ProjectPathItem {
                             path: "/home/alice/work/wow-quest-pilot".into(),
                             exists: true,
@@ -2875,42 +3044,60 @@ impl Tasuke {
                     return;
                 }
                 let raw_paths: Vec<String> = folders.iter().map(|p| p.path.clone()).collect();
-                self.project_editor_open = false;
-                self.project_editing_id = None;
-                self.project_draft_name.clear();
-                self.project_draft_folders.clear();
-                self.project_draft_desc.clear();
-                match &self.backend {
+                let saved_id: Result<String, String> = match &self.backend {
                     Backend::Fixture => {
-                        let id = if !edit_id.is_empty() {
-                            edit_id
+                        let slug_res = if !edit_id.is_empty() {
+                            Ok(edit_id.clone())
                         } else {
-                            name.to_ascii_lowercase()
+                            let slug = name
+                                .to_ascii_lowercase()
                                 .chars()
                                 .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
                                 .collect::<String>()
-                                .trim_matches('-')
-                                .to_owned()
+                                .split('-')
+                                .filter(|s| !s.is_empty())
+                                .collect::<Vec<_>>()
+                                .join("-");
+                            if slug.is_empty() {
+                                Err("Project name must contain letters or numbers.".to_owned())
+                            } else if self.projects.iter().any(|p| p.id == slug) {
+                                Err(format!(
+                                    "Project @{slug} already exists. Choose a different name or edit @{slug}."
+                                ))
+                            } else {
+                                Ok(slug)
+                            }
                         };
-                        let bumped = self.now().max(self.max_project_recency() + 1);
-                        self.projects.retain(|p| p.id != id);
-                        self.projects.push(ProjectItem {
-                            id: id.clone(),
-                            name: name.clone(),
-                            paths: folders,
-                            description: desc,
-                            last_used: bumped,
-                        });
-                        self.project_notice = Some(format!("Saved project @{id}."));
+                        slug_res.map(|id| {
+                            let bumped = self.now().max(self.max_project_recency() + 1);
+                            self.projects.retain(|p| p.id != id);
+                            self.projects.push(ProjectItem {
+                                id: id.clone(),
+                                name: name.clone(),
+                                paths: folders,
+                                description: desc,
+                                last_used: bumped,
+                            });
+                            id
+                        })
                     }
                     #[cfg(feature = "live")]
-                    Backend::Live(env) => match crate::live::save_project(env, &edit_id, &name, &raw_paths, &desc) {
-                        Ok(id) => {
-                            self.project_notice = Some(format!("Saved project @{id}."));
-                            self.reload_notes(cx);
-                        }
-                        Err(e) => self.project_notice = Some(format!("Couldn't save project: {e}")),
-                    },
+                    Backend::Live(env) => crate::live::save_project(env, &edit_id, &name, &raw_paths, &desc),
+                };
+                match saved_id {
+                    Ok(id) => {
+                        self.project_editor_open = false;
+                        self.project_editing_id = None;
+                        self.project_draft_name.clear();
+                        self.project_draft_folders.clear();
+                        self.project_draft_desc.clear();
+                        self.project_notice = Some(format!("Saved project @{id}."));
+                        self.reload_notes(cx);
+                    }
+                    Err(e) => {
+                        // Keep the editor and draft fields intact so the user can fix the name or retry.
+                        self.project_notice = Some(format!("Couldn't save project: {e}"));
+                    }
                 }
             }
             Msg::ProjectRemoveFolder(pid, path) => match &self.backend {
@@ -2939,11 +3126,35 @@ impl Tasuke {
                 }
             },
             Msg::ProjectDelete(id) => {
+                self.project_pending_delete = Some(id);
+            }
+            Msg::ProjectDeleteCancel => {
+                self.project_pending_delete = None;
+            }
+            Msg::ProjectDeleteConfirm(id) => {
+                self.project_pending_delete = None;
                 self.project_picker = None;
+                #[cfg(feature = "live")]
+                if let Backend::Live(env) = &self.backend
+                    && let Err(e) = crate::live::delete_project(env, &id)
+                {
+                    self.project_notice = Some(format!("Couldn't remove @{id}: {e}"));
+                    return;
+                }
                 self.projects.retain(|p| p.id != id);
-                for c in &mut self.conversations {
-                    if c.project.as_deref() == Some(id.as_str()) {
+                let affected_convs: Vec<ConvId> = self
+                    .conversations
+                    .iter()
+                    .filter(|c| c.project.as_deref() == Some(id.as_str()))
+                    .map(|c| c.id)
+                    .collect();
+                for cid in affected_convs {
+                    if let Some(c) = self.conversation_mut(cid) {
                         c.project = None;
+                    }
+                    #[cfg(feature = "live")]
+                    if matches!(self.backend, Backend::Live(_)) {
+                        crate::live::set_conversation_project(self, cid, None);
                     }
                 }
                 if self.memory_scope_filter.as_deref() == Some(id.as_str()) {
@@ -2952,30 +3163,22 @@ impl Tasuke {
                 if self.memory_draft_project.as_deref() == Some(id.as_str()) {
                     self.memory_draft_project = None;
                 }
-                #[cfg(feature = "live")]
-                if let Backend::Live(env) = &self.backend {
-                    match crate::live::delete_project(env, &id) {
-                        Ok(()) => {
-                            self.project_notice = Some(format!("Removed project @{id}."));
-                            self.reload_notes(cx);
-                        }
-                        Err(e) => self.project_notice = Some(format!("Couldn't remove @{id}: {e}")),
-                    }
-                }
+                self.project_notice = Some(format!("Removed project @{id}."));
+                self.reload_notes(cx);
             }
             Msg::NewProjectConversation(project_id) => {
                 self.project_picker = None;
                 self.touch_project(&project_id);
                 let default_vision = !self.backend.is_fixture();
-                let default_clipboard = self.voice.clipboard;
+                let default_clipboard = self.tools_panel.clipboard_default;
                 let default_auto = self.tools_panel.auto_approve_default;
-                let (act, auto_approve, screen_vision, clipboard, desktop) = self
+                let (act, screen_vision, desktop) = self
                     .recent()
                     .first()
-                    .map(|c| (c.act, c.auto_approve, c.screen_vision, c.clipboard, c.desktop))
-                    .unwrap_or((true, default_auto, default_vision, default_clipboard, false));
+                    .map(|c| (c.act || default_auto, c.screen_vision, c.desktop))
+                    .unwrap_or((true, default_vision, false));
                 let now = self.now();
-                let id = self.add_conversation(now, act, auto_approve, screen_vision, clipboard, desktop);
+                let id = self.add_conversation(now, act, default_auto, screen_vision, default_clipboard, desktop);
                 if let Some(c) = self.conversation_mut(id) {
                     c.project = Some(project_id);
                 }
@@ -2998,7 +3201,8 @@ impl Tasuke {
                 if self.project_picker.as_ref().is_some_and(|p| p.target == target) {
                     self.project_picker = None;
                 } else {
-                    self.project_picker = Some(ProjectPickerState { target, query: String::new(), hovered: None });
+                    self.project_picker =
+                        Some(ProjectPickerState { target, query: String::new(), hovered: None, highlighted: 0 });
                     cx.focus("project-picker-search");
                 }
             }
@@ -3006,11 +3210,25 @@ impl Tasuke {
                 if let Some(picker) = &mut self.project_picker {
                     picker.query = q;
                     picker.hovered = None;
+                    picker.highlighted = 0;
                 }
             }
             Msg::ProjectPickerHover(row) => {
                 if let Some(picker) = &mut self.project_picker {
                     picker.hovered = row;
+                }
+            }
+            Msg::ProjectPickerMove(delta) => {
+                let Some(picker) = self.project_picker.clone() else { return };
+                let count = self.picker_choices(&picker).len();
+                if count == 0 {
+                    return;
+                }
+                if let Some(p) = &mut self.project_picker {
+                    let cur = p.highlighted.min(count - 1) as isize;
+                    let next = (cur + delta as isize).rem_euclid(count as isize) as usize;
+                    p.highlighted = next;
+                    p.hovered = None;
                 }
             }
             Msg::ProjectPickerClose => {
@@ -3029,49 +3247,38 @@ impl Tasuke {
                         self.memory_draft_project = choice;
                     }
                     ProjectPickerTarget::MemoryFilter => {
-                        if let Some(pid) = choice.as_deref()
-                            && pid != "global"
-                        {
-                            self.touch_project(pid);
-                        }
+                        // Filtering memories is read-only and should not bump project recency.
                         self.memory_scope_filter = choice;
                     }
                 }
             }
             Msg::ProjectPickerSubmit => {
                 let Some(picker) = self.project_picker.clone() else { return };
-                let q = picker.query.trim().to_ascii_lowercase();
-                let matches = self.projects_mru(&picker.query);
-                let top_id = matches.first().map(|p| p.id.clone());
-                let exact_project =
-                    matches.first().is_some_and(|p| p.id == q || p.name.eq_ignore_ascii_case(&q));
-                let choice: Option<Option<String>> = match picker.target {
-                    ProjectPickerTarget::Conversation(_) => {
-                        if !exact_project && matches!(q.as_str(), "none" | "no project" | "clear" | "detach") {
-                            Some(None)
+                let choices = self.picker_choices(&picker);
+                let q = picker.query.trim();
+                let selected = if picker.highlighted < choices.len() {
+                    // When typing a query without moving arrows, prefer the first matching project
+                    // if the user typed something that matches a project (unless they moved arrows).
+                    if !q.is_empty() && picker.highlighted == 0 {
+                        let matches = self.projects_mru(q);
+                        let q_lo = q.to_ascii_lowercase();
+                        let exact_special = matches!(
+                            q_lo.as_str(),
+                            "none" | "no project" | "clear" | "detach" | "global" | "all" | "all memories" | "global only"
+                        );
+                        if !exact_special && let Some(first) = matches.first() {
+                            Some(Some(first.id.clone()))
                         } else {
-                            top_id.map(Some)
+                            Some(choices[0].1.clone())
                         }
+                    } else {
+                        Some(choices[picker.highlighted].1.clone())
                     }
-                    ProjectPickerTarget::MemoryDraft => {
-                        if !exact_project && matches!(q.as_str(), "global" | "all" | "all sessions") {
-                            Some(None)
-                        } else {
-                            top_id.map(Some)
-                        }
-                    }
-                    ProjectPickerTarget::MemoryFilter => {
-                        if !exact_project && matches!(q.as_str(), "all" | "all memories") {
-                            Some(None)
-                        } else if !exact_project && matches!(q.as_str(), "global" | "global only") {
-                            Some(Some("global".to_owned()))
-                        } else {
-                            top_id.map(Some)
-                        }
-                    }
+                } else {
+                    choices.first().map(|(_, v)| v.clone())
                 };
-                if let Some(selected) = choice {
-                    self.handle(Msg::ProjectPickerSelect(selected), cx);
+                if let Some(choice) = selected {
+                    self.handle(Msg::ProjectPickerSelect(choice), cx);
                 }
             }
             Msg::ProjectListFilter(q) => {
@@ -3130,12 +3337,17 @@ impl Tasuke {
             Msg::MemoryDropTable(name) => {
                 match &self.backend {
                     Backend::Fixture => {
-                        self.tables.retain(|t| t.name != name);
+                        let dropped = self.tables.iter().position(|t| t.name == name).map(|i| self.tables.remove(i));
+                        self.memory_undo = Some(MemoryUndo::DroppedTable {
+                            table: dropped,
+                            snapshot: format!("safety-drop-{name}.db"),
+                        });
                         self.memory_notice = Some(format!("Dropped table {name} (safety snapshot saved first)."));
                     }
                     #[cfg(feature = "live")]
                     Backend::Live(env) => match crate::live::drop_table(env, &name) {
                         Ok(snap) => {
+                            self.memory_undo = Some(MemoryUndo::DroppedTable { table: None, snapshot: snap.clone() });
                             self.memory_notice = Some(format!("Dropped table {name} (safety snapshot saved as {snap})."));
                             self.reload_notes(cx);
                         }
@@ -3165,7 +3377,7 @@ impl Tasuke {
             Msg::VoiceChimeStyle(idx) => {
                 self.voice.chime_style = idx.min(2);
                 self.save_voice();
-                if self.voice.chime_style > 0 {
+                if self.voice.chime_style > 0 && self.voice.daemon_running {
                     #[cfg(feature = "live")]
                     if matches!(self.backend, Backend::Live(_)) {
                         cx.spawn(|| Msg::VoiceActionDone(crate::live::voice_chime(true)));
@@ -3175,7 +3387,7 @@ impl Tasuke {
             Msg::VoiceChimeVolume(idx) => {
                 self.voice.chime_volume_index = idx.min(2);
                 self.save_voice();
-                if self.voice.chime_style > 0 {
+                if self.voice.chime_style > 0 && self.voice.daemon_running {
                     #[cfg(feature = "live")]
                     if matches!(self.backend, Backend::Live(_)) {
                         cx.spawn(|| Msg::VoiceActionDone(crate::live::voice_chime(true)));
@@ -3183,13 +3395,15 @@ impl Tasuke {
                 }
             }
             Msg::VoiceTestChime(is_start) => {
+                if !self.voice.daemon_running {
+                    self.set_voice_notice("Start the background service to preview chimes.", true, false);
+                    return;
+                }
                 self.save_voice();
                 match &self.backend {
                     Backend::Fixture => {
                         let which = if is_start { "start" } else { "stop" };
-                        self.voice.notice = Some(format!("Played {which} listening chime."));
-                        self.voice.notice_is_error = false;
-                        self.voice.notice_in_speech = false;
+                        self.set_voice_notice(format!("Played {which} listening chime."), false, false);
                     }
                     #[cfg(feature = "live")]
                     Backend::Live(_) => {
@@ -3201,18 +3415,13 @@ impl Tasuke {
                 self.voice.capture_screen = full;
                 self.save_voice();
             }
-            Msg::VoiceClipboard(on) => {
-                self.voice.clipboard = on;
-                for c in &mut self.conversations {
-                    c.clipboard = on;
-                }
-                self.save_voice();
-            }
             Msg::VoiceTtsBackend(idx) => {
                 self.voice.tts_backend = idx.min(8);
                 self.voice.notice = None;
                 self.voice.notice_is_error = false;
                 self.voice.notice_in_speech = false;
+                self.voice.tts_error = None;
+                self.voice.dismissed_tts_error = None;
                 self.voice.tts_testing = false;
                 self.save_voice();
                 #[cfg(feature = "live")]
@@ -3255,12 +3464,23 @@ impl Tasuke {
                 self.voice.test_text = text;
             }
             Msg::VoiceSaveConfig => {
+                let has_phrase = self.voice.wake_phrases.split(',').any(|p| !p.trim().is_empty());
+                if !has_phrase {
+                    self.set_voice_notice("Enter at least one wake phrase.", true, false);
+                    return;
+                }
                 self.save_voice();
-                self.voice.notice = Some("Saved voice settings.".into());
-                self.voice.notice_is_error = false;
-                self.voice.notice_in_speech = false;
+                self.set_voice_notice("Saved voice settings.", false, false);
             }
             Msg::VoiceSpeakTest => {
+                if !self.voice.daemon_running {
+                    self.set_voice_notice("Start the background service to preview speech.", true, true);
+                    return;
+                }
+                if self.voice.tts_backend == 8 {
+                    self.set_voice_notice("Unmute speech to preview.", true, true);
+                    return;
+                }
                 let text = self.voice.test_text.trim().to_owned();
                 if text.is_empty() {
                     return;
@@ -3274,15 +3494,12 @@ impl Tasuke {
                             && !self.models.account(CloudProvider::OpenAi).has_api_key()
                             && !self.voice.openai_custom_url
                         {
-                            self.voice.notice = Some(
+                            self.set_voice_notice(
                                 "OpenAI Speech requires an OpenAI Platform API key (ChatGPT subscription sign-in \
-                                 covers chat models only)."
-                                    .into(),
+                                 covers chat models only).",
+                                true,
+                                true,
                             );
-                            self.voice.notice_is_error = true;
-                        } else if self.voice.tts_backend == 8 {
-                            self.voice.notice = Some("Speech output is muted.".into());
-                            self.voice.notice_is_error = true;
                         } else {
                             let voice = match self.voice.tts_backend {
                                 2 => self.voice.pocket_voice.as_str(),
@@ -3293,20 +3510,19 @@ impl Tasuke {
                                 7 => "system speech",
                                 _ => self.voice.kokoro_voice.as_str(),
                             };
-                            self.voice.notice = Some(format!("Previewing with {voice}."));
-                            self.voice.notice_is_error = false;
+                            self.set_voice_notice(format!("Previewing with {voice}."), false, true);
                         }
                     }
                     #[cfg(feature = "live")]
                     Backend::Live(env) => {
                         let paths = env.paths.clone();
                         self.voice.tts_testing = true;
-                        self.voice.notice = Some(match self.voice.tts_backend {
-                            4 => "Loading Qwen3-TTS on GPU and speaking sample…".into(),
-                            5 => "Loading Chatterbox Turbo on GPU and speaking sample…".into(),
-                            _ => "Speaking sample…".into(),
-                        });
-                        self.voice.notice_is_error = false;
+                        let msg = match self.voice.tts_backend {
+                            4 => "Loading Qwen3-TTS on GPU and speaking sample…",
+                            5 => "Loading Chatterbox Turbo on GPU and speaking sample…",
+                            _ => "Speaking sample…",
+                        };
+                        self.set_voice_notice(msg, false, true);
                         cx.spawn(move || Msg::VoiceSpeakDone(crate::live::voice_speak(&paths, &text)));
                     }
                 }
@@ -3314,42 +3530,52 @@ impl Tasuke {
             Msg::VoiceStartDaemon => match &self.backend {
                 Backend::Fixture => {
                     self.voice.daemon_running = true;
-                    self.voice.notice = Some("Background daemon started.".into());
-                    self.voice.notice_is_error = false;
-                    self.voice.notice_in_speech = false;
+                    self.set_voice_notice("Background service started.", false, false);
                 }
                 #[cfg(feature = "live")]
                 Backend::Live(_) => {
-                    self.voice.notice = Some("Starting tasuke-daemon…".into());
-                    self.voice.notice_is_error = false;
-                    self.voice.notice_in_speech = false;
+                    self.set_voice_notice("Starting background service…", false, false);
                     cx.spawn(|| Msg::VoiceActionDone(crate::live::start_daemon()));
                 }
             },
             Msg::VoiceStopDaemon => match &self.backend {
                 Backend::Fixture => {
                     self.voice.daemon_running = false;
-                    self.voice.notice = Some("Background daemon stopped.".into());
-                    self.voice.notice_is_error = false;
-                    self.voice.notice_in_speech = false;
+                    self.set_voice_notice("Background service stopped.", false, false);
                 }
                 #[cfg(feature = "live")]
                 Backend::Live(_) => {
-                    self.voice.notice = Some("Stopping tasuke-daemon…".into());
-                    self.voice.notice_is_error = false;
-                    self.voice.notice_in_speech = false;
+                    self.set_voice_notice("Stopping background service…", false, false);
                     cx.spawn(|| Msg::VoiceActionDone(crate::live::stop_daemon()));
                 }
             },
             Msg::VoiceLaunchHud => match &self.backend {
                 Backend::Fixture => {
-                    self.voice.notice = Some("Click-through Jarvis HUD opened.".into());
-                    self.voice.notice_is_error = false;
-                    self.voice.notice_in_speech = false;
+                    self.voice.hud_running = true;
+                    self.set_voice_notice("Click-through Jarvis HUD opened.", false, false);
                 }
                 #[cfg(feature = "live")]
                 Backend::Live(_) => {
                     cx.spawn(|| Msg::VoiceActionDone(crate::live::launch_hud()));
+                }
+            },
+            Msg::VoiceCloseHud => match &self.backend {
+                Backend::Fixture => {
+                    self.voice.hud_running = false;
+                    self.set_voice_notice("Closed Jarvis HUD.", false, false);
+                }
+                #[cfg(feature = "live")]
+                Backend::Live(_) => {
+                    cx.spawn(|| Msg::VoiceActionDone(crate::live::close_hud()));
+                }
+            },
+            Msg::VoicePollNow => match &self.backend {
+                Backend::Fixture => {
+                    self.set_voice_notice("Checked engine availability.", false, true);
+                }
+                #[cfg(feature = "live")]
+                Backend::Live(_) => {
+                    cx.spawn(|| Msg::VoiceStatusPolled(Box::new(crate::live::poll_voice())));
                 }
             },
             Msg::VoicePushToTalk => match &self.backend {
@@ -3462,6 +3688,9 @@ impl Tasuke {
                 self.voice.notice_is_error = false;
                 self.voice.notice_in_speech = false;
             }
+            Msg::VoiceDismissTtsError => {
+                self.voice.dismissed_tts_error = self.voice.tts_error.take();
+            }
             Msg::VoiceRecordShortcut(action) => {
                 self.voice.recording_shortcut = Some(action);
                 self.voice.shortcut_conflict = None;
@@ -3493,45 +3722,51 @@ impl Tasuke {
                 match &self.backend {
                     Backend::Fixture => {
                         self.voice.shortcuts.set_for_action(action, None);
-                        self.voice.notice = Some(format!("Cleared {} shortcut.", action.label()));
+                        self.set_voice_notice(format!("Cleared {} shortcut.", action.label()), false, false);
                     }
                     #[cfg(feature = "live")]
                     Backend::Live(_) => match crate::shortcuts::save(action, None) {
                         Ok(shortcuts) => {
                             self.voice.shortcuts = shortcuts;
-                            self.voice.notice = Some(format!(
-                                "Cleared {} shortcut (synced with Settings ▸ Keyboard ▸ Shortcuts).",
-                                action.label()
-                            ));
+                            self.set_voice_notice(
+                                format!(
+                                    "Cleared {} shortcut (synced with Settings ▸ Keyboard ▸ Shortcuts).",
+                                    action.label()
+                                ),
+                                false,
+                                false,
+                            );
                         }
-                        Err(e) => self.voice.notice = Some(e),
+                        Err(e) => self.set_voice_notice(e, true, false),
                     },
                 }
             }
             Msg::VoiceOpenKeyboardSettings => match &self.backend {
                 Backend::Fixture => {
-                    self.voice.notice = Some("Opened Settings ▸ Keyboard ▸ Shortcuts.".into());
+                    self.set_voice_notice("Opened Settings ▸ Keyboard ▸ Shortcuts.", false, false);
                 }
                 #[cfg(feature = "live")]
                 Backend::Live(_) => match crate::shortcuts::open_keyboard_settings() {
-                    Ok(msg) => self.voice.notice = Some(msg),
-                    Err(e) => self.voice.notice = Some(e),
+                    Ok(msg) => self.set_voice_notice(msg, false, false),
+                    Err(e) => self.set_voice_notice(e, true, false),
                 },
             },
             Msg::ToolsSetDefaultAutoApprove(on) => {
                 self.tools_panel.auto_approve_default = on;
-                for c in &mut self.conversations {
-                    if on {
-                        c.act = true;
-                        c.auto_approve = true;
-                    } else {
-                        c.auto_approve = false;
-                    }
-                }
                 self.tools_panel.notice = Some(if on {
-                    "Automatic command permission enabled for chats and voice turns.".into()
+                    "Auto-approve enabled for new conversations and voice turns (existing chats keep their own switches)."
+                        .into()
                 } else {
-                    "Automatic command permission disabled; state-changing commands will ask first.".into()
+                    "Auto-approve disabled for new conversations and voice turns.".into()
+                });
+                self.save_tools();
+            }
+            Msg::ToolsSetDefaultClipboard(on) => {
+                self.tools_panel.clipboard_default = on;
+                self.tools_panel.notice = Some(if on {
+                    "Clipboard access enabled by default for new conversations and voice turns.".into()
+                } else {
+                    "Clipboard access disabled by default for new conversations and voice turns.".into()
                 });
                 self.save_tools();
             }
@@ -3622,13 +3857,32 @@ impl Tasuke {
                         return;
                     }
                     let token = self.tools_panel.openai_mcp_token.trim().to_owned();
+                    let mut token_in_keyring = false;
+                    let mut inline_token = None;
+                    if !token.is_empty() {
+                        if matches!(self.backend, Backend::Fixture) {
+                            token_in_keyring = true;
+                        } else {
+                            match tasuke_models::secrets::store_mcp_token(provider, &label, &token) {
+                                Ok(()) => token_in_keyring = true,
+                                Err(e) => {
+                                    self.tools_panel.notice = Some(format!(
+                                        "Couldn't store MCP token in your keyring ({e}); server not added."
+                                    ));
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                    let _ = &mut inline_token;
                     let allowed = parse_csv_list(&self.tools_panel.openai_mcp_allowed);
                     let approval = if self.tools_panel.openai_mcp_auto_approve { "never" } else { "always" };
                     self.tools_panel.config.openai.mcp_servers.retain(|s| s.label != label);
                     self.tools_panel.config.openai.mcp_servers.push(McpServerConfig {
                         label: label.clone(),
                         url,
-                        authorization_token: (!token.is_empty()).then_some(token),
+                        authorization_token: inline_token,
+                        token_in_keyring,
                         require_approval: approval.to_owned(),
                         allowed_tools: allowed,
                     });
@@ -3637,7 +3891,11 @@ impl Tasuke {
                     self.tools_panel.openai_mcp_url.clear();
                     self.tools_panel.openai_mcp_token.clear();
                     self.tools_panel.openai_mcp_allowed.clear();
-                    self.tools_panel.notice = Some(format!("Added OpenAI MCP server {label:?}."));
+                    self.tools_panel.notice = Some(if token_in_keyring {
+                        format!("Added OpenAI MCP server {label:?} (token kept in keyring).")
+                    } else {
+                        format!("Added OpenAI MCP server {label:?}.")
+                    });
                     self.save_tools();
                 }
                 CloudProvider::Anthropic => {
@@ -3649,12 +3907,29 @@ impl Tasuke {
                         return;
                     }
                     let token = self.tools_panel.anthropic_mcp_token.trim().to_owned();
+                    let mut token_in_keyring = false;
+                    if !token.is_empty() {
+                        if matches!(self.backend, Backend::Fixture) {
+                            token_in_keyring = true;
+                        } else {
+                            match tasuke_models::secrets::store_mcp_token(provider, &label, &token) {
+                                Ok(()) => token_in_keyring = true,
+                                Err(e) => {
+                                    self.tools_panel.notice = Some(format!(
+                                        "Couldn't store MCP token in your keyring ({e}); server not added."
+                                    ));
+                                    return;
+                                }
+                            }
+                        }
+                    }
                     let allowed = parse_csv_list(&self.tools_panel.anthropic_mcp_allowed);
                     self.tools_panel.config.anthropic.mcp_servers.retain(|s| s.label != label);
                     self.tools_panel.config.anthropic.mcp_servers.push(McpServerConfig {
                         label: label.clone(),
                         url,
-                        authorization_token: (!token.is_empty()).then_some(token),
+                        authorization_token: None,
+                        token_in_keyring,
                         require_approval: "always".to_owned(),
                         allowed_tools: allowed,
                     });
@@ -3663,7 +3938,11 @@ impl Tasuke {
                     self.tools_panel.anthropic_mcp_url.clear();
                     self.tools_panel.anthropic_mcp_token.clear();
                     self.tools_panel.anthropic_mcp_allowed.clear();
-                    self.tools_panel.notice = Some(format!("Added Anthropic MCP server {label:?}."));
+                    self.tools_panel.notice = Some(if token_in_keyring {
+                        format!("Added Anthropic MCP server {label:?} (token kept in keyring).")
+                    } else {
+                        format!("Added Anthropic MCP server {label:?}.")
+                    });
                     self.save_tools();
                 }
             },
@@ -3674,15 +3953,26 @@ impl Tasuke {
                         self.tools_panel.config.anthropic.mcp_servers.retain(|s| s.label != label)
                     }
                 }
+                if !matches!(self.backend, Backend::Fixture) {
+                    let _ = tasuke_models::secrets::clear_mcp_token(provider, &label);
+                }
                 self.tools_panel.notice = Some(format!("Removed MCP server {label:?}."));
                 self.save_tools();
             }
-            Msg::ToolsResetDefaults => {
-                self.tools_panel = ToolsPanel::from_config(false, ToolsConfig::default());
-                for c in &mut self.conversations {
-                    c.auto_approve = false;
-                }
-                self.tools_panel.notice = Some("Restored default tool settings.".into());
+            Msg::ToolsRequestReset => {
+                self.tools_panel.confirm_reset = true;
+            }
+            Msg::ToolsCancelReset => {
+                self.tools_panel.confirm_reset = false;
+            }
+            Msg::ToolsConfirmReset => {
+                self.tools_panel.config.reset_defaults_keeping_mcp();
+                self.tools_panel.auto_approve_default = false;
+                self.tools_panel.clipboard_default = false;
+                self.tools_panel.confirm_reset = false;
+                self.tools_panel.sync_text_fields();
+                self.tools_panel.notice =
+                    Some("Restored default tool settings (your remote MCP servers were kept).".into());
                 self.save_tools();
             }
             Msg::FirstRunDownload => {

@@ -129,15 +129,20 @@ impl Chord {
         v
     }
 
+    /// Whether a system shortcut modifier (`Ctrl`, `Alt`, or `Super`) is held.
+    /// `Shift` alone is intentionally excluded so typing capital letters is
+    /// never hijacked globally.
     pub fn has_modifier(&self) -> bool {
-        self.ctrl || self.alt || self.shift || self.logo
+        self.ctrl || self.alt || self.logo
     }
 
-    /// Keys safe to bind globally without modifiers (function keys, Print, Pause, Scroll Lock, etc.).
+    /// Keys safe to bind globally without `Ctrl`, `Alt`, or `Super`
+    /// (`F13`–`F24`, `Print`, `Pause`, `Scroll Lock`, and `XF86*` media keys).
     pub fn stands_alone(&self) -> bool {
         self.key.starts_with("XF86")
-            || matches!(self.key.as_str(), "Print" | "Pause" | "Scroll_Lock" | "Insert" | "Menu")
-            || (self.key.starts_with('F') && self.key[1..].parse::<u8>().is_ok())
+            || matches!(self.key.as_str(), "Print" | "Pause" | "Scroll_Lock")
+            || (self.key.starts_with('F')
+                && self.key[1..].parse::<u8>().is_ok_and(|n| (13..=24).contains(&n)))
     }
 }
 
@@ -556,11 +561,16 @@ mod tests {
         assert_eq!(a.to_config(), "Alt+Super+T");
         assert_eq!(a.glyphs(), ["⌥", "❖", "T"]);
 
-        for key in ["Pause", "Scroll_Lock", "Insert", "F13", "Print"] {
+        for key in ["Pause", "Scroll_Lock", "F13", "F24", "Print", "XF86AudioMute"] {
             let c = Chord::parse(key).unwrap();
             assert!(c.stands_alone(), "{key}");
         }
-        assert!(!Chord::parse("t").unwrap().stands_alone());
+        for key in ["t", "F1", "F12", "Insert", "Menu"] {
+            let c = Chord::parse(key).unwrap();
+            assert!(!c.stands_alone(), "{key} must require a modifier");
+        }
+        assert!(!Chord::parse("Shift+T").unwrap().has_modifier(), "Shift alone must not count as shortcut modifier");
+        assert!(Chord::parse("Alt+Shift+T").unwrap().has_modifier());
     }
 
     #[test]

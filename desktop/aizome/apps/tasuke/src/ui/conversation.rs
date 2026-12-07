@@ -176,9 +176,16 @@ fn home(app: &Tasuke, c: &Conversation) -> Element<Msg> {
         })
         .collect();
     let greeting = format!("{}.", app.clock().greeting());
+    let intro = if c.auto_approve {
+        "Ask about your computer, or ask me to do something. Auto-run is on: I'll run safe commands automatically, while administrator actions and safety limits still ask."
+    } else if !c.act {
+        "Ask about your computer. Act is off, so I'll only look around and explain without changing anything."
+    } else {
+        "Ask about your computer, or ask me to do something. I look around freely, and change nothing until you say Run."
+    };
     let content = column![
         text(greeting).size(28.0).weight(700.0),
-        text("Ask about your computer, or ask me to do something. I look around freely, and change nothing until you say Run.")
+        text(intro)
             .size(14.0)
             .role(Role::Text2)
             .wrap().line_height(1.4),
@@ -191,16 +198,24 @@ fn home(app: &Tasuke, c: &Conversation) -> Element<Msg> {
     container(content).center().padding([24.0, 32.0]).width(Fill).height(Fill).into()
 }
 
-/// Where what's asked goes: nowhere, or to the cloud model's company.
+/// Where what's asked goes: nowhere, or to the cloud model's or speech provider's company.
 fn privacy(app: &Tasuke) -> Element<Msg> {
+    let cloud_tts = app.voice.tts_backend == 6 && !app.voice.openai_custom_url;
     let (glyph, words) = match app.chip.state {
-        ModelState::Cloud(p) | ModelState::NoAccount(p) => (
-            Icon::Cloud,
-            format!(
+        ModelState::Cloud(p) | ModelState::NoAccount(p) => {
+            let mut s = format!(
                 "Through your {} account: what you ask, and what Tasuke sees while it works, is sent to {}.",
                 p.company(),
                 p.company()
-            ),
+            );
+            if cloud_tts && p != tasuke_models::CloudProvider::OpenAi {
+                s.push_str(" Spoken replies are also sent to OpenAI Speech.");
+            }
+            (Icon::Cloud, s)
+        }
+        _ if cloud_tts => (
+            Icon::Cloud,
+            "Chat runs locally on this computer; spoken voice replies are sent to OpenAI Speech.".to_owned(),
         ),
         _ => (Icon::Lock, "Private: it runs on this computer, and nothing you ask leaves it.".to_owned()),
     };
@@ -482,9 +497,15 @@ fn composer_bar(app: &Tasuke, c: &Conversation) -> Element<Msg> {
     let boxed = container(column![field, controls].width(Fill)).fill(Tone::Chrome).border(Edge::Line).width(Fill);
     let hint = text("Return sends · ⇧Return starts a new line").size(11.0).role(Role::Faint);
     let under: Element<Msg> = if let Some(voice_ctl) = voice_target_control(app, c) {
-        row![chip(app), voice_ctl, spacer(), hint].spacing(10.0).align(Align::Center).into()
+        column![
+            row![chip(app), spacer(), voice_ctl].spacing(10.0).align(Align::Center).width(Fill),
+            row![spacer(), hint].width(Fill),
+        ]
+        .spacing(4.0)
+        .width(Fill)
+        .into()
     } else {
-        row![chip(app), spacer(), hint].spacing(12.0).into()
+        row![chip(app), spacer(), hint].spacing(12.0).align(Align::Center).width(Fill).into()
     };
     let _ = matches!(c.turn, Some(Turn::Script(_)));
     container(column![boxed, under].spacing(8.0).max_width(READING))

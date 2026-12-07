@@ -67,16 +67,19 @@ impl Chord {
         v
     }
 
-    /// Whether any of ⌃ ⌥ ⇧ ❖ is held.
+    /// Whether one of `⌃`, `⌥`, or `❖` is held (`⇧` alone does not qualify, so
+    /// uppercase typing is never stolen system-wide).
     pub fn has_modifier(&self) -> bool {
-        self.ctrl || self.alt || self.shift || self.logo
+        self.ctrl || self.alt || self.logo
     }
 
-    /// A key that works without a modifier (function, media, Print, Pause, etc.).
+    /// A key that works safely without `⌃`, `⌥`, or `❖` (`F13`–`F24`, media
+    /// `XF86*` keys, `Print`, `Pause`, and `Scroll Lock`).
     pub fn stands_alone(&self) -> bool {
         self.key.starts_with("XF86")
-            || matches!(self.key.as_str(), "Print" | "Pause" | "Scroll_Lock" | "Insert" | "Menu")
-            || (self.key.starts_with('F') && self.key[1..].parse::<u8>().is_ok())
+            || matches!(self.key.as_str(), "Print" | "Pause" | "Scroll_Lock")
+            || (self.key.starts_with('F')
+                && self.key[1..].parse::<u8>().is_ok_and(|n| (13..=24).contains(&n)))
     }
 }
 
@@ -475,11 +478,17 @@ mod tests {
     fn tasuke_commands_and_standalone_keys_are_labelled_and_rebindable() {
         assert_eq!(command_label("tasuke voice toggle"), "Tasuke push-to-talk");
         assert_eq!(command_label("tasuke voice interrupt"), "Silence Tasuke");
-        for key in ["Pause", "Scroll_Lock", "Insert", "Menu", "F13"] {
+        for key in ["Pause", "Scroll_Lock", "F13", "F24", "Print", "XF86AudioMute"] {
             let c = Chord::parse(key).unwrap();
             assert!(c.stands_alone(), "{key} should stand alone");
             assert_eq!(c.to_config(), key);
         }
+        for key in ["F1", "F12", "Insert", "Menu", "t"] {
+            let c = Chord::parse(key).unwrap();
+            assert!(!c.stands_alone(), "{key} must not stand alone");
+        }
+        assert!(!Chord::parse("Shift+T").unwrap().has_modifier());
+        assert!(Chord::parse("Ctrl+Shift+T").unwrap().has_modifier());
         let mut o = BTreeMap::new();
         o.insert("Super+Alt+T".to_owned(), "spawn tasuke voice toggle".to_owned());
         let mut map = effective(&o);

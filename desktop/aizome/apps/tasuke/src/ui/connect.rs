@@ -34,7 +34,7 @@ pub fn view(app: &Tasuke, c: &Connect) -> Element<Msg> {
     let p = c.provider;
     let company = p.company();
     let busy = matches!(c.step, ConnectStep::Checking | ConnectStep::WaitingBrowser);
-    let picker = segmented(["Claude · Anthropic", "OpenAI"], CloudProvider::ALL.iter().position(|q| *q == p))
+    let picker = segmented(["Claude · Anthropic", "GPT · OpenAI"], CloudProvider::ALL.iter().position(|q| *q == p))
         .on_select(|i| Msg::ConnectProvider(CloudProvider::ALL[i.min(1)]))
         .enabled(!busy);
     let mut parts: Vec<Element<Msg>> =
@@ -73,13 +73,18 @@ pub fn view(app: &Tasuke, c: &Connect) -> Element<Msg> {
         );
         return sheet(parts);
     }
+    let command_note = if app.tools_panel.auto_approve_default {
+        "Commands still run on this computer (Auto-run is on in Tools; administrator actions and safety limits still ask)."
+    } else {
+        "Commands still run here, and still wait for your Run."
+    };
     if p == CloudProvider::OpenAi {
         parts.push(
-            text(
+            text(format!(
                 "Use GPT models through your ChatGPT Plus, Pro, or Workspace subscription, or with an OpenAI API key. \
                  While a cloud model is in use, what you ask and what Tasuke sees while it works, screenshots included, \
-                 is sent to OpenAI. Commands still run here, and still wait for your Run.",
-            )
+                 is sent to OpenAI. {command_note}"
+            ))
             .size(12.5)
             .role(Role::Text2)
             .wrap()
@@ -163,7 +168,7 @@ pub fn view(app: &Tasuke, c: &Connect) -> Element<Msg> {
             text(format!(
                 "Tasuke can use {} models through your own {company} account, which {company} bills by use. While one \
                  is in use, what you ask and what Tasuke sees while it works, screenshots included, is sent to \
-                 {company}. Commands still run here, and still wait for your Run.",
+                 {company}. {command_note}",
                 p.family()
             ))
             .size(12.5)

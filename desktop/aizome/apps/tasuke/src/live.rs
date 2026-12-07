@@ -207,16 +207,26 @@ pub fn load(t: &mut Tasuke) {
         t.first_run = Some(crate::app::FirstRun::Looking);
     }
     t.voice = load_voice_panel(&env.paths, &config);
-    t.tools_panel = crate::app::ToolsPanel::from_config(config.agent.auto_approve_commands, config.tools.clone());
+    t.tools_panel = crate::app::ToolsPanel::from_config(
+        config.agent.auto_approve_commands,
+        config.agent.clipboard,
+        config.tools.clone(),
+    );
     t.loading = true;
     let id = t.new_conversation_id();
     t.page = crate::app::Page::Conversation(id);
 }
 
-fn load_voice_panel(paths: &Paths, config: &Config) -> VoicePanel {
+fn format_vision_info(v: &agent::PreflightInfo) -> String {
+    let place = v.window.as_ref().map(|w| w.summary()).unwrap_or_else(|| "Screen".into());
+    format!("{place} · {}×{} · {} ms", v.width, v.height, v.capture_ms)
+}
+
+fn load_voice_panel(paths: &Paths, _config: &Config) -> VoicePanel {
     use tasuke_daemon::{TtsBackend, VoiceConfig, VoiceTrigger};
     let vc = VoiceConfig::load(paths);
     let mut panel = VoicePanel::default();
+    panel.hud_running = crate::hud::running_hud_pid().is_some();
     panel.trigger = match vc.trigger {
         VoiceTrigger::PushToTalk => 0,
         VoiceTrigger::WakeWord => 1,
@@ -244,7 +254,6 @@ fn load_voice_panel(paths: &Paths, config: &Config) -> VoicePanel {
         1
     };
     panel.capture_screen = vc.capture_target == agent::CaptureTarget::Screen;
-    panel.clipboard = vc.clipboard || config.agent.clipboard;
     panel.tts_backend = match vc.tts.backend {
         TtsBackend::Auto => 0,
         TtsBackend::Kokoro | TtsBackend::Piper => 1,
@@ -264,10 +273,19 @@ fn load_voice_panel(paths: &Paths, config: &Config) -> VoicePanel {
     panel.openai_voice = vc.tts.openai_voice.clone();
     panel.openai_custom_url = !tasuke_daemon::is_default_openai_base_url(&vc.tts.openai_base_url);
     panel.openai_api_key_ready = secrets::key_for(CloudProvider::OpenAi).is_some();
-    panel.pocket_ready = tasuke_daemon::local_engine_available(TtsBackend::Pocket, &vc.tts);
-    panel.phonon_ready = tasuke_daemon::local_engine_available(TtsBackend::Phonon, &vc.tts);
-    panel.qwen3_ready = tasuke_daemon::local_engine_available(TtsBackend::Qwen3, &vc.tts);
-    panel.chatterbox_ready = tasuke_daemon::local_engine_available(TtsBackend::Chatterbox, &vc.tts);
+    for st in tasuke_daemon::engine_statuses(&vc.tts, paths, false) {
+        match st.id.as_str() {
+            "kokoro" => panel.kokoro_ready = st.ready,
+            "pocket" => panel.pocket_ready = st.ready,
+            "phonon" => panel.phonon_ready = st.ready,
+            "qwen3" => panel.qwen3_ready = st.ready,
+            "chatterbox" => panel.chatterbox_ready = st.ready,
+            _ => {}
+        }
+        if let Some(reason) = st.reason {
+            panel.engine_reasons.insert(st.id, reason);
+        }
+    }
     panel.speed_index = if vc.tts.speed <= 0.95 {
         0
     } else if vc.tts.speed >= 1.22 {
@@ -277,10 +295,7 @@ fn load_voice_panel(paths: &Paths, config: &Config) -> VoicePanel {
     } else {
         1
     };
-    panel.active_tts = match vc.tts.backend {
-        TtsBackend::Auto => "Kokoro (auto)".into(),
-        other => other.label().to_owned(),
-    };
+    panel.active_tts = TtsBackend::label_for_str(tasuke_daemon::effective_backend(&vc.tts).as_str());
     panel.shortcuts = crate::shortcuts::load();
     panel
 }
@@ -371,7 +386,7 @@ pub fn loaded(t: &mut Tasuke, l: Loaded, cx: &mut Cx<Msg>) {
                 c.agent.act,
                 c.agent.auto_approve_commands,
                 true,
-                c.agent.clipboard || t.voice.clipboard,
+                c.agent.clipboard,
                 c.agent.desktop_control,
             )
         });
@@ -448,7 +463,7 @@ fn ensure_session_conv(t: &mut Tasuke, session_id: &agent::SessionId) -> Option<
         c.agent.act,
         c.agent.auto_approve_commands,
         true,
-        c.agent.clipboard || t.voice.clipboard,
+        c.agent.clipboard,
         c.agent.desktop_control,
     );
     if let Some(conv) = t.conversation_mut(id) {
@@ -531,7 +546,7 @@ pub fn on_daemon_event(t: &mut Tasuke, ev: tasuke_daemon::DaemonEvent, cx: &mut 
         }
         DaemonEvent::VoiceStateChanged { state, .. } => {
             t.voice.daemon_running = true;
-            t.voice.voice_state = format!("{state:?}");
+            t.voice.voice_state = state.label().to_owned();
         }
         DaemonEvent::VoiceSessionChanged { session_id } => {
             t.voice.daemon_running = true;
@@ -549,8 +564,7 @@ pub fn on_daemon_event(t: &mut Tasuke, ev: tasuke_daemon::DaemonEvent, cx: &mut 
             }
         }
         DaemonEvent::VisionCaptured { info } => {
-            let place = info.window.as_ref().map(|w| w.summary()).unwrap_or_else(|| "Screen".into());
-            t.voice.last_vision = Some(format!("{place} ({}×{}, {} ms)", info.width, info.height, info.capture_ms));
+            t.voice.last_vision = Some(format_vision_info(&info));
         }
         DaemonEvent::WatcherAlert { .. } => {}
     }
@@ -634,13 +648,28 @@ pub fn connect(p: CloudProvider, key: &ApiKey) -> Result<Vec<String>, String> {
     Ok(models.into_iter().map(|m| m.name).collect())
 }
 
-/// Sign out of ChatGPT (for OpenAI) and forget any keyring API key; the accounts as they are then.
+/// Sign out of ChatGPT (when OpenAI is using a ChatGPT subscription, preserving
+/// any separate OpenAI Platform API key), or remove the keyring API key when no
+/// ChatGPT subscription is active.
 pub fn disconnect(p: CloudProvider) -> Vec<(CloudProvider, Account)> {
+    let paths = Paths::from_env();
     if p == CloudProvider::OpenAi
-        && let Err(e) = tasuke_models::chatgpt::sign_out(&Paths::from_env())
+        && matches!(tasuke_models::chatgpt::status(&paths), tasuke_models::ChatGptStatus::SignedIn { .. })
     {
-        log::warn!("signing out of ChatGPT: {e}");
+        if let Err(e) = tasuke_models::chatgpt::sign_out(&paths) {
+            log::warn!("signing out of ChatGPT: {e}");
+        }
+        return accounts();
     }
+    if let Err(e) = secrets::clear(p) {
+        log::warn!("removing the {} key: {e}", p.company());
+    }
+    accounts()
+}
+
+/// Remove only the stored Platform API key from the keyring (keeping any
+/// ChatGPT subscription sign-in intact).
+pub fn remove_api_key(p: CloudProvider) -> Vec<(CloudProvider, Account)> {
     if let Err(e) = secrets::clear(p) {
         log::warn!("removing the {} key: {e}", p.company());
     }
@@ -825,6 +854,22 @@ pub fn remember_note(env: &Env, text: &str, project: Option<&str>) {
     }
 }
 
+pub fn restore_note(env: &Env, note: &Note) {
+    if let Ok(mut m) = agent::Memory::load(&env.data)
+        && let Err(e) = m.add_scoped(
+            &note.text,
+            &note.category,
+            &note.tags,
+            note.pinned,
+            Some(note.global),
+            &note.projects,
+            &note.sessions,
+        )
+    {
+        log::warn!("restoring note: {e}");
+    }
+}
+
 pub fn save_project(
     env: &Env,
     id: &str,
@@ -834,7 +879,12 @@ pub fn save_project(
 ) -> Result<String, String> {
     let mut m = agent::Memory::load(&env.data).map_err(|e| e.to_string())?;
     let path_bufs: Vec<std::path::PathBuf> = paths.iter().map(|s| agent::projects::expand_project_path(s)).collect();
-    let proj = m.upsert_project(id, name, &path_bufs, description).map_err(|e| e.to_string())?;
+    let proj = if id.trim().is_empty() {
+        m.create_project("", name, &path_bufs, description)
+    } else {
+        m.upsert_project(id, name, &path_bufs, description)
+    }
+    .map_err(|e| e.to_string())?;
     Ok(proj.id)
 }
 
@@ -1072,7 +1122,8 @@ pub fn save_voice(env: &Env, panel: &VoicePanel) {
     } else {
         agent::CaptureTarget::FocusedWindow
     };
-    vc.clipboard = panel.clipboard;
+    // Canonical clipboard setting lives in [agent].clipboard; never duplicate it in [voice].
+    vc.clipboard = None;
     vc.tts.backend = match panel.tts_backend {
         1 => TtsBackend::Kokoro,
         2 => TtsBackend::Pocket,
@@ -1095,24 +1146,16 @@ pub fn save_voice(env: &Env, panel: &VoicePanel) {
         log::warn!("saving voice config: {e}");
         return;
     }
-    // Keep [agent].clipboard in sync with [voice].clipboard so chat, CLI, and
-    // Jarvis voice turns agree on clipboard permission.
-    let mut cfg = env.config();
-    if cfg.agent.clipboard != panel.clipboard {
-        cfg.agent.clipboard = panel.clipboard;
-        if let Err(e) = cfg.save(&env.paths) {
-            log::warn!("saving agent clipboard config: {e}");
-        }
-    }
     let _ = DaemonClient::default_user().with_timeout(std::time::Duration::from_secs(2)).reload_config();
 }
 
-/// Persist `[agent].auto_approve_commands` and `[tools]` to `config.toml` and
-/// notify `tasuke-daemon` to reload live.
-pub fn save_tools(env: &Env, auto_approve: bool, tools: &tasuke_models::ToolsConfig) {
+/// Persist `[agent].auto_approve_commands`, `[agent].clipboard`, and `[tools]`
+/// to `config.toml` and notify `tasuke-daemon` to reload live.
+pub fn save_tools(env: &Env, auto_approve: bool, clipboard: bool, tools: &tasuke_models::ToolsConfig) {
     use tasuke_daemon::DaemonClient;
     let mut cfg = env.config();
     cfg.agent.auto_approve_commands = auto_approve;
+    cfg.agent.clipboard = clipboard;
     if auto_approve {
         cfg.agent.act = true;
     }
@@ -1124,97 +1167,124 @@ pub fn save_tools(env: &Env, auto_approve: bool, tools: &tasuke_models::ToolsCon
 }
 
 pub fn poll_voice() -> VoiceStatus {
-    use tasuke_daemon::{DaemonClient, TtsBackend, VoiceConfig, VoiceState};
+    use std::collections::HashMap;
+    use tasuke_daemon::{DaemonClient, TtsBackend, VoiceConfig};
     let paths = Paths::from_env();
     let vc = VoiceConfig::load(&paths);
-    let openai_api_key_ready = secrets::key_for(CloudProvider::OpenAi).is_some();
     let openai_custom_url = !tasuke_daemon::is_default_openai_base_url(&vc.tts.openai_base_url);
-    let pocket_ready = tasuke_daemon::local_engine_available(TtsBackend::Pocket, &vc.tts);
-    let phonon_ready = tasuke_daemon::local_engine_available(TtsBackend::Phonon, &vc.tts);
-    let qwen3_ready = tasuke_daemon::local_engine_available(TtsBackend::Qwen3, &vc.tts);
-    let chatterbox_ready = tasuke_daemon::local_engine_available(TtsBackend::Chatterbox, &vc.tts);
+    let hud_running = crate::hud::running_hud_pid().is_some();
     let shortcuts = crate::shortcuts::load();
     let client = DaemonClient::default_user().with_timeout(std::time::Duration::from_millis(600));
     match client.status() {
         Ok(st) => {
-            let voice_state = match st.voice_state {
-                VoiceState::Idle => "Idle",
-                VoiceState::Listening => "Listening",
-                VoiceState::Transcribing => "Transcribing",
-                VoiceState::Thinking => "Thinking",
-                VoiceState::Speaking => "Speaking",
-            }
-            .to_owned();
-            let active_tts = match st.tts_backend.as_deref() {
-                Some("kokoro") => "Kokoro (CPU)".into(),
-                Some("pocket") => "Pocket TTS (CPU)".into(),
-                Some("phonon") => "Phonon 31M (CPU)".into(),
-                Some("qwen3") => "Qwen3-TTS (GPU)".into(),
-                Some("chatterbox") => "Chatterbox Turbo (GPU)".into(),
-                Some("piper") => "Piper (local)".into(),
-                Some("openai_speech") => "OpenAI Speech".into(),
-                Some("command") => "System speech".into(),
-                Some("disabled") => "Muted".into(),
-                Some(other) => other.to_owned(),
-                None => String::new(),
+            let voice_state = st.voice_state.label().to_owned();
+            let active_tts = st.tts_backend.as_deref().map(TtsBackend::label_for_str).unwrap_or_default();
+            let last_vision = st.latest_vision.as_ref().map(format_vision_info);
+            let mut kokoro_ready = true;
+            let mut pocket_ready = true;
+            let mut phonon_ready = true;
+            let mut qwen3_ready = true;
+            let mut chatterbox_ready = true;
+            let mut engine_reasons = HashMap::new();
+            let engines = if !st.tts_engines.is_empty() {
+                st.tts_engines
+            } else {
+                tasuke_daemon::engine_statuses(&vc.tts, &paths, false)
             };
-            let last_vision = st.latest_vision.map(|v| {
-                let place = v.window.as_ref().map(|w| w.summary()).unwrap_or_else(|| "Screen".into());
-                format!("{place} · {}×{} · {} ms", v.width, v.height, v.capture_ms)
-            });
+            for e in engines {
+                match e.id.as_str() {
+                    "kokoro" => kokoro_ready = e.ready,
+                    "pocket" => pocket_ready = e.ready,
+                    "phonon" => phonon_ready = e.ready,
+                    "qwen3" => qwen3_ready = e.ready,
+                    "chatterbox" => chatterbox_ready = e.ready,
+                    _ => {}
+                }
+                if let Some(reason) = e.reason {
+                    engine_reasons.insert(e.id, reason);
+                }
+            }
             VoiceStatus {
                 daemon_running: true,
                 daemon_pid: Some(st.pid),
+                hud_running,
                 voice_state,
                 wake_active: st.wake_active,
                 active_tts,
                 tts_error: st.tts_error,
                 last_tts_latency_ms: st.last_tts_latency_ms,
-                openai_api_key_ready,
+                openai_api_key_ready: None,
                 openai_custom_url,
+                kokoro_ready,
                 pocket_ready,
                 phonon_ready,
                 qwen3_ready,
                 chatterbox_ready,
+                engine_reasons,
                 last_vision,
                 voice_session: st.voice_session.map(|s| s.as_str().to_owned()),
                 shortcuts,
             }
         }
-        Err(_) => VoiceStatus {
-            daemon_running: false,
-            daemon_pid: None,
-            voice_state: "Idle".into(),
-            wake_active: false,
-            active_tts: String::new(),
-            tts_error: None,
-            last_tts_latency_ms: None,
-            openai_api_key_ready,
-            openai_custom_url,
-            pocket_ready,
-            phonon_ready,
-            qwen3_ready,
-            chatterbox_ready,
-            last_vision: None,
-            voice_session: None,
-            shortcuts,
-        },
+        Err(_) => {
+            let mut kokoro_ready = true;
+            let mut pocket_ready = true;
+            let mut phonon_ready = true;
+            let mut qwen3_ready = true;
+            let mut chatterbox_ready = true;
+            let mut engine_reasons = HashMap::new();
+            for e in tasuke_daemon::engine_statuses(&vc.tts, &paths, false) {
+                match e.id.as_str() {
+                    "kokoro" => kokoro_ready = e.ready,
+                    "pocket" => pocket_ready = e.ready,
+                    "phonon" => phonon_ready = e.ready,
+                    "qwen3" => qwen3_ready = e.ready,
+                    "chatterbox" => chatterbox_ready = e.ready,
+                    _ => {}
+                }
+                if let Some(reason) = e.reason {
+                    engine_reasons.insert(e.id, reason);
+                }
+            }
+            VoiceStatus {
+                daemon_running: false,
+                daemon_pid: None,
+                hud_running,
+                voice_state: "Idle".into(),
+                wake_active: false,
+                active_tts: String::new(),
+                tts_error: None,
+                last_tts_latency_ms: None,
+                openai_api_key_ready: None,
+                openai_custom_url,
+                kokoro_ready,
+                pocket_ready,
+                phonon_ready,
+                qwen3_ready,
+                chatterbox_ready,
+                engine_reasons,
+                last_vision: None,
+                voice_session: None,
+                shortcuts,
+            }
+        }
     }
 }
 
 pub fn set_voice_session(session_id: Option<String>) -> Result<String, String> {
-    use tasuke_daemon::DaemonClient;
+    use tasuke_daemon::{DaemonClient, default_socket_path, format_daemon_error};
     let parsed = match session_id {
         Some(ref id) => {
             Some(agent::SessionId::parse(id).ok_or_else(|| format!("Invalid conversation ID: {id}"))?)
         }
         None => None,
     };
-    let client = DaemonClient::default_user().with_timeout(std::time::Duration::from_secs(2));
+    let socket = default_socket_path();
+    let client = DaemonClient::new(&socket).with_timeout(std::time::Duration::from_secs(2));
     if client.ping().is_err() {
         start_daemon()?;
     }
-    client.set_voice_session(parsed).map_err(|e| format!("Could not update voice session: {e}"))?;
+    client.set_voice_session(parsed).map_err(|e| format_daemon_error(&e))?;
     Ok(if session_id.is_some() {
         "Pinned Jarvis voice turns to this conversation.".into()
     } else {
@@ -1223,39 +1293,18 @@ pub fn set_voice_session(session_id: Option<String>) -> Result<String, String> {
 }
 
 pub fn start_daemon() -> Result<String, String> {
-    use std::process::{Command, Stdio};
-    use tasuke_daemon::DaemonClient;
-    let client = DaemonClient::default_user().with_timeout(std::time::Duration::from_millis(500));
-    if client.ping().is_ok() {
-        return Ok("Background daemon is already running.".into());
-    }
-    Command::new("tasuke-daemon")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| format!("Could not start tasuke-daemon (is `tasuke` installed on PATH?): {e}"))?;
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-    while std::time::Instant::now() < deadline {
-        if client.ping().is_ok() {
-            return Ok("Started tasuke-daemon.".into());
-        }
-        std::thread::sleep(std::time::Duration::from_millis(60));
-    }
-    Err("tasuke-daemon started, but its socket did not become ready in time.".into())
+    tasuke_daemon::start_daemon_service()
 }
 
 pub fn stop_daemon() -> Result<String, String> {
-    use tasuke_daemon::DaemonClient;
-    DaemonClient::default_user()
-        .with_timeout(std::time::Duration::from_secs(2))
-        .shutdown()
-        .map_err(|e| format!("Could not stop tasuke-daemon: {e}"))?;
-    Ok("Stopped tasuke-daemon.".into())
+    tasuke_daemon::stop_daemon_service()
 }
 
 pub fn launch_hud() -> Result<String, String> {
     use std::process::{Command, Stdio};
+    if crate::hud::running_hud_pid().is_some() {
+        return Ok("Jarvis HUD is already running.".into());
+    }
     let exe = std::env::current_exe().unwrap_or_else(|_| std::path::PathBuf::from("aizome-tasuke"));
     Command::new(exe)
         .arg("--hud")
@@ -1264,34 +1313,45 @@ pub fn launch_hud() -> Result<String, String> {
         .stderr(Stdio::null())
         .spawn()
         .map_err(|e| format!("Could not launch Jarvis HUD: {e}"))?;
+    // Give the HUD process a moment to acquire its PID lock before VoiceStatus polls.
+    std::thread::sleep(std::time::Duration::from_millis(120));
     Ok("Jarvis HUD running in the background (shows automatically when voice or alerts fire).".into())
 }
 
+pub fn close_hud() -> Result<String, String> {
+    if crate::hud::stop_running_hud() {
+        Ok("Closed Jarvis HUD.".into())
+    } else {
+        Ok("Jarvis HUD is not running.".into())
+    }
+}
+
 pub fn voice_toggle() -> Result<String, String> {
-    use tasuke_daemon::DaemonClient;
-    let client = DaemonClient::default_user().with_timeout(std::time::Duration::from_secs(3));
+    use tasuke_daemon::{DaemonClient, default_socket_path, format_daemon_error};
+    let socket = default_socket_path();
+    let client = DaemonClient::new(&socket).with_timeout(std::time::Duration::from_secs(3));
     if client.ping().is_err() {
         start_daemon()?;
     }
-    client.voice_toggle().map_err(|e| format!("Voice capture error: {e}"))?;
+    client.voice_toggle().map_err(|e| format_daemon_error(&e))?;
     Ok("Toggled push-to-talk.".into())
 }
 
 pub fn voice_interrupt() -> Result<String, String> {
-    use tasuke_daemon::DaemonClient;
-    DaemonClient::default_user()
+    use tasuke_daemon::{DaemonClient, default_socket_path, format_daemon_error};
+    let socket = default_socket_path();
+    DaemonClient::new(&socket)
         .with_timeout(std::time::Duration::from_secs(2))
         .voice_interrupt()
-        .map_err(|e| format!("Could not interrupt: {e}"))?;
+        .map_err(|e| format_daemon_error(&e))?;
     Ok("Silenced speech and cancelled active voice turn.".into())
 }
 
 pub fn voice_speak(paths: &Paths, text: &str) -> Result<String, String> {
-    use tasuke_daemon::{DaemonClient, VoiceConfig};
-    let client = DaemonClient::default_user().with_timeout(std::time::Duration::from_secs(65));
-    if client.ping().is_err() {
-        start_daemon()?;
-    }
+    use tasuke_daemon::{DaemonClient, TtsBackend, VoiceConfig, default_socket_path, format_daemon_error};
+    let socket = default_socket_path();
+    let client = DaemonClient::new(&socket).with_timeout(std::time::Duration::from_secs(65));
+    client.ping().map_err(|e| format_daemon_error(&e))?;
     let _ = client.reload_config();
     let vc = VoiceConfig::load(paths);
     let backend_label = client
@@ -1299,19 +1359,16 @@ pub fn voice_speak(paths: &Paths, text: &str) -> Result<String, String> {
         .ok()
         .and_then(|st| st.tts_backend)
         .map(|b| match b.as_str() {
-            "kokoro" => format!("Kokoro ({})", vc.tts.kokoro_voice),
-            "pocket" => format!("Pocket TTS ({})", vc.tts.pocket_voice),
-            "phonon" => format!("Phonon 31M ({})", vc.tts.phonon_voice),
-            "qwen3" => format!("Qwen3-TTS GPU ({})", vc.tts.qwen3_voice),
-            "chatterbox" => format!("Chatterbox Turbo GPU ({})", vc.tts.chatterbox_voice),
-            "piper" => "Piper (local)".into(),
-            "openai_speech" => format!("OpenAI Speech ({})", vc.tts.openai_voice),
-            "command" => "System speech".into(),
-            "disabled" => "Muted".into(),
-            _ => "TTS".into(),
+            "kokoro" => format!("{} ({})", TtsBackend::label_for_str(&b), vc.tts.kokoro_voice),
+            "pocket" => format!("{} ({})", TtsBackend::label_for_str(&b), vc.tts.pocket_voice),
+            "phonon" => format!("{} ({})", TtsBackend::label_for_str(&b), vc.tts.phonon_voice),
+            "qwen3" => format!("{} ({})", TtsBackend::label_for_str(&b), vc.tts.qwen3_voice),
+            "chatterbox" => format!("{} ({})", TtsBackend::label_for_str(&b), vc.tts.chatterbox_voice),
+            "openai_speech" => format!("{} ({})", TtsBackend::label_for_str(&b), vc.tts.openai_voice),
+            other => TtsBackend::label_for_str(other),
         })
         .unwrap_or_else(|| "TTS".into());
-    client.voice_speak(text).map_err(|e| e.to_string())?;
+    client.voice_speak(text).map_err(|e| format_daemon_error(&e))?;
     let latency_suffix = client
         .status()
         .ok()
@@ -1322,14 +1379,13 @@ pub fn voice_speak(paths: &Paths, text: &str) -> Result<String, String> {
 }
 
 pub fn voice_chime(is_start: bool) -> Result<String, String> {
-    use tasuke_daemon::{ChimeKind, DaemonClient};
-    let client = DaemonClient::default_user().with_timeout(std::time::Duration::from_secs(3));
-    if client.ping().is_err() {
-        start_daemon()?;
-    }
+    use tasuke_daemon::{ChimeKind, DaemonClient, default_socket_path, format_daemon_error};
+    let socket = default_socket_path();
+    let client = DaemonClient::new(&socket).with_timeout(std::time::Duration::from_secs(3));
+    client.ping().map_err(|e| format_daemon_error(&e))?;
     let _ = client.reload_config();
     let kind = if is_start { ChimeKind::Start } else { ChimeKind::Stop };
-    client.voice_chime(kind).map_err(|e| format!("Chime preview failed: {e}"))?;
+    client.voice_chime(kind).map_err(|e| format_daemon_error(&e))?;
     Ok(if is_start { "Played start-listening chime.".into() } else { "Played stop-listening chime.".into() })
 }
 

@@ -153,7 +153,7 @@ fn voice_and_memory_pages_expose_jarvis_controls() {
     let mut h = harness("voice");
     let w = h.window();
     assert!(h.texts(w).iter().any(|t| t == "Voice & HUD"), "{:?}", h.texts(w));
-    assert!(h.texts(w).iter().any(|t| t.contains("Kokoro (local neural)")), "{:?}", h.texts(w));
+    assert!(h.texts(w).iter().any(|t| t.contains("Kokoro (CPU)")), "{:?}", h.texts(w));
     h.send(Msg::VoiceTrigger(2));
     assert_eq!(h.program().voice.trigger, 2);
     h.send(Msg::VoiceChimeStyle(2));
@@ -204,19 +204,15 @@ fn voice_and_memory_pages_expose_jarvis_controls() {
     assert!(h.program().is_voice_target(h.program().conversation(first).unwrap()));
     assert!(!h.program().is_voice_target(h.program().conversation(second).unwrap()));
     assert!(h.texts(w).iter().any(|t| t == "Use for voice"), "{:?}", h.texts(w));
-    // Composer Clipboard toggle starts off and syncs with Voice & HUD.
+    // Composer Clipboard toggle starts off and stays per-conversation (does not overwrite global default).
     assert!(!h.program().conversation(second).unwrap().clipboard);
     h.send(Msg::Clipboard(second, true));
     assert!(h.program().conversation(second).unwrap().clipboard);
-    assert!(h.program().voice.clipboard);
+    assert!(!h.program().tools_panel.clipboard_default);
     assert!(h.texts(w).iter().any(|t| t == "reads"), "{:?}", h.texts(w));
-    // Voice & HUD page shows the pinned target, Clipboard access, and clears target on New Voice Chat.
+    // Voice & HUD page shows the pinned target and clears target on New Voice Chat.
     h.send(Msg::Show(Page::Voice));
     assert!(h.texts(w).iter().any(|t| t.starts_with("Voice target:")), "{:?}", h.texts(w));
-    assert!(h.texts(w).iter().any(|t| t == "Clipboard access"), "{:?}", h.texts(w));
-    h.send(Msg::VoiceClipboard(false));
-    assert!(!h.program().voice.clipboard);
-    assert!(!h.program().conversation(second).unwrap().clipboard);
     h.send(Msg::VoiceNewSession);
     assert!(h.program().voice.voice_session.is_none());
 
@@ -291,14 +287,23 @@ fn voice_and_memory_pages_expose_jarvis_controls() {
 
     h.send(Msg::ToolsField(tasuke_window::app::ToolsField::OpenAiMcpLabel, "docs".into()));
     h.send(Msg::ToolsField(tasuke_window::app::ToolsField::OpenAiMcpUrl, "https://mcp.example.com".into()));
+    h.send(Msg::ToolsField(tasuke_window::app::ToolsField::OpenAiMcpToken, "secret-token".into()));
     h.send(Msg::ToolsAddMcp(tasuke_models::CloudProvider::OpenAi));
     assert_eq!(h.program().tools_panel.config.openai.mcp_servers.len(), 1);
-    h.send(Msg::ToolsRemoveMcp(tasuke_models::CloudProvider::OpenAi, "docs".into()));
-    assert!(h.program().tools_panel.config.openai.mcp_servers.is_empty());
+    assert!(h.program().tools_panel.config.openai.mcp_servers[0].token_in_keyring);
+    assert!(h.program().tools_panel.config.openai.mcp_servers[0].authorization_token.is_none());
 
-    h.send(Msg::ToolsResetDefaults);
+    // Reset requires confirmation and preserves remote MCP servers.
+    h.send(Msg::ToolsRequestReset);
+    assert!(h.program().tools_panel.confirm_reset);
+    h.send(Msg::ToolsConfirmReset);
+    assert!(!h.program().tools_panel.confirm_reset);
     assert!(h.program().tools_panel.config.generic.memory_sql);
     assert!(!h.program().tools_panel.config.openai.code_interpreter);
+    assert_eq!(h.program().tools_panel.config.openai.mcp_servers.len(), 1);
+
+    h.send(Msg::ToolsRemoveMcp(tasuke_models::CloudProvider::OpenAi, "docs".into()));
+    assert!(h.program().tools_panel.config.openai.mcp_servers.is_empty());
 }
 
 #[test]
@@ -357,7 +362,7 @@ fn project_selector_scales_with_mru_order_and_live_filtering() {
     // Opening the picker auto-focuses the filter input and shows the floating list.
     h.send(Msg::ProjectPickerOpen(ProjectPickerTarget::Conversation(cid)));
     assert_eq!(h.focused_name(w).as_deref(), Some("project-picker-search"));
-    assert!(h.texts(w).iter().any(|t| t == "MOST RECENTLY USED"), "{:?}", h.texts(w));
+    assert!(h.texts(w).iter().any(|t| t == "PROJECTS"), "{:?}", h.texts(w));
 
     // Typing filters live by name and ranks prefix/word matches cleanly in MRU order.
     h.send(Msg::ProjectPickerQuery("alpha".into()));
@@ -508,4 +513,171 @@ fn voice_openai_shows_openai_voices_and_surfaces_missing_api_key() {
     h.send(Msg::VoiceDismissNotice);
     assert!(h.program().voice.notice.is_none());
     assert!(h.find_id(w, "voice-page-notice").is_none());
+}
+
+#[test]
+fn round1_review_safety_and_ux_invariants() {
+    use aizome_kit::sidestep_ui::{Key, Modifiers, NamedKey};
+    use tasuke_models::CloudProvider;
+    use tasuke_window::app::{Account, Note, PickFolderTarget, ProjectPickerTarget, VoiceStatus};
+    use tasuke_window::shortcuts::ShortcutAction;
+
+    // 1. Memory @project / #tag token search + Forget Undo.
+    let mut app = Tasuke::fixture("home").expect("home fixture");
+    app.notes.push(Note {
+        id: "n-quest".into(),
+        text: "Stockades addon tracks quests".into(),
+        created: app.now(),
+        category: "addon".into(),
+        tags: vec!["lua".into(), "wow".into()],
+        pinned: false,
+        global: false,
+        projects: vec!["wow-quest-pilot".into()],
+        sessions: Vec::new(),
+    });
+    let mut h = Harness::with(app, Appearance::default(), false);
+    let w = h.window();
+    h.send(Msg::Show(Page::Memory));
+    h.send(Msg::MemorySearch("@wow-quest-pilot #lua".into()));
+    assert!(h.texts(w).iter().any(|t| t.contains("Stockades addon")), "{:?}", h.texts(w));
+    h.send(Msg::MemorySearch("@sekka #lua".into()));
+    assert!(h.texts(w).iter().any(|t| t == "No notes match that search."), "{:?}", h.texts(w));
+    h.send(Msg::MemorySearch(String::new()));
+    let before = h.program().notes.len();
+    h.send(Msg::Forget("n-quest".into()));
+    assert_eq!(h.program().notes.len(), before - 1);
+    assert!(h.program().memory_undo.is_some());
+    h.send(Msg::MemoryUndo);
+    assert_eq!(h.program().notes.len(), before);
+    assert!(h.program().memory_undo.is_none());
+
+    // 2. Project duplicate slug rejected while keeping editor + draft intact; delete requires confirm.
+    h.send(Msg::Show(Page::Projects));
+    h.send(Msg::ProjectPickFolders(PickFolderTarget::Draft));
+    h.send(Msg::ProjectDraftName("WoW Quest Pilot".into()));
+    h.send(Msg::ProjectDraftDesc("First desc".into()));
+    h.send(Msg::ProjectCreate);
+    assert_eq!(h.program().projects.len(), 1);
+    h.send(Msg::ProjectOpenNew);
+    h.send(Msg::ProjectDraftName("wow quest pilot".into()));
+    h.send(Msg::ProjectDraftDesc("Duplicate attempt".into()));
+    h.send(Msg::ProjectCreate);
+    assert!(h.program().project_editor_open, "editor must stay open on duplicate error");
+    assert_eq!(h.program().project_draft_desc, "Duplicate attempt");
+    assert_eq!(h.program().projects[0].description, "First desc");
+    h.send(Msg::ProjectCancelEdit);
+
+    h.send(Msg::ProjectDelete("wow-quest-pilot".into()));
+    assert_eq!(h.program().project_pending_delete.as_deref(), Some("wow-quest-pilot"));
+    assert_eq!(h.program().projects.len(), 1, "project must not be deleted before confirm");
+    h.send(Msg::ProjectDeleteCancel);
+    assert!(h.program().project_pending_delete.is_none());
+    assert_eq!(h.program().projects.len(), 1);
+    h.send(Msg::ProjectDelete("wow-quest-pilot".into()));
+    h.send(Msg::ProjectDeleteConfirm("wow-quest-pilot".into()));
+    assert!(h.program().projects.is_empty());
+
+    // 3. Global defaults in Tools do NOT mutate existing conversations.
+    let existing = h.program().recent()[0].id;
+    assert!(!h.program().conversation(existing).unwrap().auto_approve);
+    assert!(!h.program().conversation(existing).unwrap().clipboard);
+    h.send(Msg::ToolsSetDefaultAutoApprove(true));
+    h.send(Msg::ToolsSetDefaultClipboard(true));
+    assert!(!h.program().conversation(existing).unwrap().auto_approve);
+    assert!(!h.program().conversation(existing).unwrap().clipboard);
+    // New conversation inherits the new defaults.
+    h.send(Msg::NewConversation);
+    let Page::Conversation(fresh) = h.program().page else { panic!("expected conversation") };
+    if fresh != existing {
+        // Fixture "home" already had a blank conversation, so start a project conversation to verify fresh defaults.
+        h.send(Msg::NewProjectConversation("fresh".into()));
+        let Page::Conversation(brand_new) = h.program().page else { panic!() };
+        assert!(h.program().conversation(brand_new).unwrap().auto_approve);
+        assert!(h.program().conversation(brand_new).unwrap().clipboard);
+    }
+
+    // 4. Voice tts_error stays separate from notice and respects dismissal across 5s polls.
+    let mut voice_app = Tasuke::fixture("voice").expect("voice fixture");
+    voice_app.models.set_account(
+        CloudProvider::OpenAi,
+        Account::Subscription {
+            label: "alice@example.com".into(),
+            plan_usage: true,
+            api_key_hint: Some("sk-…1234".into()),
+        },
+    );
+    let mut vh = Harness::with(voice_app, Appearance::default(), false);
+    let vw = vh.window();
+    vh.send(Msg::VoiceSaveConfig);
+    assert_eq!(vh.program().voice.notice.as_deref(), Some("Saved voice settings."));
+    let status_with_err = VoiceStatus {
+        daemon_running: true,
+        tts_error: Some("Kokoro synthesis failed".into()),
+        ..VoiceStatus::default()
+    };
+    vh.send(Msg::VoiceStatusPolled(Box::new(status_with_err.clone())));
+    assert_eq!(vh.program().voice.notice.as_deref(), Some("Saved voice settings."), "poll must not overwrite notice");
+    assert_eq!(vh.program().voice.tts_error.as_deref(), Some("Kokoro synthesis failed"));
+    vh.send(Msg::VoiceDismissTtsError);
+    assert!(vh.program().voice.tts_error.is_none());
+    vh.send(Msg::VoiceStatusPolled(Box::new(status_with_err)));
+    assert!(vh.program().voice.tts_error.is_none(), "dismissed tts_error must stay dismissed on repeat poll");
+
+    // 5. Shortcut recorder rejects Shift+T and bare F1; notice flags reset cleanly.
+    vh.send(Msg::VoiceRecordShortcut(ShortcutAction::PushToTalk));
+    vh.key(vw, Key::Character("t".into()), Modifiers::SHIFT);
+    assert!(vh.program().voice.notice_is_error);
+    assert!(!vh.program().voice.notice_in_speech);
+    vh.key(vw, Key::Named(NamedKey::F(1)), Modifiers::NONE);
+    assert!(vh.program().voice.notice_is_error);
+    vh.key(vw, Key::Named(NamedKey::F(13)), Modifiers::NONE);
+    assert!(!vh.program().voice.notice_is_error);
+    assert_eq!(vh.program().voice.shortcuts.push_to_talk.as_deref(), Some("F13"));
+
+    // 6. Empty wake phrases rejected on Save.
+    vh.send(Msg::VoiceWakePhrases(" ,  ".into()));
+    vh.send(Msg::VoiceSaveConfig);
+    assert!(vh.program().voice.notice_is_error);
+    assert_eq!(vh.program().voice.notice.as_deref(), Some("Enter at least one wake phrase."));
+
+    // 7. ChatGPT Sign out preserves separate OpenAI API key; RemoveApiKey removes only the key.
+    vh.send(Msg::RemoveApiKey(CloudProvider::OpenAi));
+    assert!(matches!(
+        vh.program().models.account(CloudProvider::OpenAi),
+        Account::Subscription { api_key_hint: None, .. }
+    ));
+    vh.program_mut().models.set_account(
+        CloudProvider::OpenAi,
+        Account::Subscription {
+            label: "alice@example.com".into(),
+            plan_usage: true,
+            api_key_hint: Some("sk-…9999".into()),
+        },
+    );
+    vh.send(Msg::Disconnect(CloudProvider::OpenAi));
+    assert!(matches!(
+        vh.program().models.account(CloudProvider::OpenAi),
+        Account::Connected { hint, from_env: false } if hint == "sk-…9999"
+    ));
+
+    // 8. Project picker MemoryFilter does not mutate recency; arrow navigation moves highlighted index.
+    vh.program_mut().projects.push(tasuke_window::app::ProjectItem {
+        id: "older".into(),
+        name: "Older".into(),
+        paths: Vec::new(),
+        description: String::new(),
+        last_used: 100,
+    });
+    vh.program_mut().projects.push(tasuke_window::app::ProjectItem {
+        id: "newer".into(),
+        name: "Newer".into(),
+        paths: Vec::new(),
+        description: String::new(),
+        last_used: 200,
+    });
+    vh.send(Msg::ProjectPickerOpen(ProjectPickerTarget::MemoryFilter));
+    vh.send(Msg::ProjectPickerMove(1));
+    assert_eq!(vh.program().project_picker.as_ref().unwrap().highlighted, 1);
+    vh.send(Msg::ProjectPickerSelect(Some("older".into())));
+    assert_eq!(vh.program().projects.iter().find(|p| p.id == "older").unwrap().last_used, 100);
 }

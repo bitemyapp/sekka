@@ -330,6 +330,14 @@ fn accounts(app: &Tasuke) -> Element<Msg> {
                     btns.push(
                         button("API key…").icon(Icon::KeyRound).compact().on_press(Msg::Connect(p, None)).into(),
                     );
+                } else {
+                    btns.push(
+                        button("Remove API key")
+                            .compact()
+                            .on_press(Msg::RemoveApiKey(p))
+                            .tooltip("Remove only the stored Platform API key; keeps your ChatGPT sign-in")
+                            .into(),
+                    );
                 }
                 btns.push(
                     button("Usage & Limits")
@@ -338,15 +346,24 @@ fn accounts(app: &Tasuke) -> Element<Msg> {
                         .on_press(Msg::OpenLink(tasuke_models::chatgpt::CHATGPT_USAGE_SETTINGS_URL.into()))
                         .into(),
                 );
+                btns.push(
+                    button("Sign out")
+                        .on_press(Msg::Disconnect(p))
+                        .tooltip("Sign out of your ChatGPT subscription (keeps any stored API key)")
+                        .into(),
+                );
+                row_of(btns).spacing(6.0).into()
+            }
+            Account::Subscription { plan_usage: false, api_key_hint, .. } => {
+                let mut btns: Vec<Element<Msg>> = vec![
+                    button("Enable Plan Usage").primary().compact().on_press(Msg::ConnectChatGpt(true)).into(),
+                ];
+                if api_key_hint.is_some() {
+                    btns.push(button("Remove API key").compact().on_press(Msg::RemoveApiKey(p)).into());
+                }
                 btns.push(button("Sign out").on_press(Msg::Disconnect(p)).into());
                 row_of(btns).spacing(6.0).into()
             }
-            Account::Subscription { plan_usage: false, .. } => row![
-                button("Enable Plan Usage").primary().compact().on_press(Msg::ConnectChatGpt(true)),
-                button("Sign out").on_press(Msg::Disconnect(p)),
-            ]
-            .spacing(6.0)
-            .into(),
             _ => button("Connect…").icon(Icon::Cloud).on_press(Msg::Connect(p, None)).into(),
         };
         blocks.push(

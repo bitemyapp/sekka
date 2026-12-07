@@ -5,6 +5,7 @@ use aizome_kit::prelude::*;
 use aizome_kit::widgets::layout::{column as column_of, row as row_of};
 use aizome_kit::{column, row};
 
+use super::WIDE;
 use super::models::tag;
 use super::projects::selector_trigger;
 use crate::app::{Msg, ProjectPickerTarget, Tasuke};
@@ -14,7 +15,7 @@ pub fn view(app: &Tasuke) -> Element<Msg> {
     let header = column![
         text("Memory").size(22.0).weight(700.0),
         text(
-            "Notes and live working state Tasuke keeps in SQLite between conversations, so you needn't repeat \
+            "Notes and live working state Tasuke keeps between conversations, so you needn't repeat \
              yourself. It reads them as background, not as instructions to follow."
         )
         .size(13.0)
@@ -70,20 +71,20 @@ pub fn view(app: &Tasuke) -> Element<Msg> {
     }
 
     if let Some(notice) = &app.memory_notice {
+        let mut notice_items: Vec<Element<Msg>> = vec![
+            icon(Icon::ShieldCheck).size(14.0).role(Role::Accent).into(),
+            text(notice.clone()).size(12.5).wrap().line_height(1.35).width(Fill).into(),
+        ];
+        if app.memory_undo.is_some() {
+            notice_items.push(button("Undo").compact().on_press(Msg::MemoryUndo).into());
+        }
         sections.push(
-            container(
-                row![
-                    icon(Icon::ShieldCheck).size(14.0).role(Role::Accent),
-                    text(notice.clone()).size(12.5).wrap().line_height(1.35).width(Fill),
-                ]
-                .spacing(8.0)
-                .width(Fill),
-            )
-            .padding([10.0, 14.0])
-            .fill(Tone::Chrome)
-            .border(Edge::Line)
-            .width(Fill)
-            .into(),
+            container(row_of(notice_items).spacing(8.0).align(Align::Center).width(Fill))
+                .padding([10.0, 14.0])
+                .fill(Tone::Chrome)
+                .border(Edge::Line)
+                .width(Fill)
+                .into(),
         );
     }
 
@@ -145,7 +146,7 @@ pub fn view(app: &Tasuke) -> Element<Msg> {
         .width(Fill)
         .into()
     } else {
-        let q = app.memory_search.trim().to_ascii_lowercase();
+        let q = app.memory_search.trim();
         let scope_filter = app.memory_scope_filter.as_deref();
         let mut notes: Vec<&crate::app::Note> = app
             .notes
@@ -155,15 +156,7 @@ pub fn view(app: &Tasuke) -> Element<Msg> {
                 Some("global") => n.global,
                 Some(pid) => n.projects.iter().any(|p| p == pid),
             })
-            .filter(|n| {
-                q.is_empty()
-                    || n.text.to_ascii_lowercase().contains(&q)
-                    || n.category.to_ascii_lowercase().contains(&q)
-                    || n.tags.iter().any(|t| t.to_ascii_lowercase().contains(&q))
-                    || n.projects.iter().any(|p| p.to_ascii_lowercase().contains(&q))
-                    || (n.global && "global".contains(&q))
-                    || (!n.global && "scoped".contains(&q))
-            })
+            .filter(|n| matches_memory_query(n, &app.projects, q))
             .collect();
         notes.sort_by_key(|n| (std::cmp::Reverse(n.pinned), std::cmp::Reverse(n.created)));
 
@@ -333,7 +326,7 @@ pub fn view(app: &Tasuke) -> Element<Msg> {
             .collect();
         sections.push(
             column![
-                aizome_kit::caption(format!("Structured SQLite tables ({})", app.tables.len())),
+                aizome_kit::caption(format!("Structured tables ({})", app.tables.len())),
                 container(column_of(table_rows).width(Fill)).fill(Tone::Chrome).border(Edge::Line).width(Fill),
             ]
             .spacing(6.0)
@@ -356,7 +349,7 @@ pub fn view(app: &Tasuke) -> Element<Msg> {
             column![
                 aizome_kit::caption(format!("Backups & snapshots ({})", app.snapshots.len())),
                 text(
-                    "Automatic safety backups run before destructive SQL, alongside rolling recent, hourly, daily, \
+                    "Automatic safety backups run before destructive table changes, alongside rolling recent, hourly, daily, \
                      weekly, and monthly snapshots. Restoring always saves your current state first."
                 )
                 .size(12.0)
@@ -418,13 +411,65 @@ pub fn view(app: &Tasuke) -> Element<Msg> {
     }
 
     scroll(
-        container(column_of(sections).spacing(18.0).max_width(760.0))
+        container(column_of(sections).spacing(18.0).max_width(WIDE))
             .align_x(Align::Center)
             .padding([24.0, 32.0, 32.0, 32.0])
             .width(Fill),
     )
     .key("memory")
     .into()
+}
+
+/// Match a note against whitespace-separated query tokens combined with AND:
+/// - `@slug` matches attached project slugs or project display names only
+/// - `#tag` matches tags only
+/// - bare tokens match text, category, tags, project slugs/names, or scope
+pub fn matches_memory_query(note: &crate::app::Note, projects: &[crate::app::ProjectItem], query: &str) -> bool {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let text_lower = note.text.to_ascii_lowercase();
+    let cat_lower = note.category.to_ascii_lowercase();
+    for raw_tok in trimmed.split_whitespace() {
+        let tok = raw_tok.to_ascii_lowercase();
+        let matched = if let Some(proj_tok) = tok.strip_prefix('@') {
+            if proj_tok.is_empty() {
+                !note.projects.is_empty()
+            } else {
+                note.projects.iter().any(|p| {
+                    p.to_ascii_lowercase().contains(proj_tok)
+                        || projects
+                            .iter()
+                            .find(|pr| pr.id == *p)
+                            .is_some_and(|pr| pr.name.to_ascii_lowercase().contains(proj_tok))
+                })
+            }
+        } else if let Some(tag_tok) = tok.strip_prefix('#') {
+            if tag_tok.is_empty() {
+                !note.tags.is_empty()
+            } else {
+                note.tags.iter().any(|t| t.to_ascii_lowercase().contains(tag_tok))
+            }
+        } else {
+            text_lower.contains(&tok)
+                || cat_lower.contains(&tok)
+                || note.tags.iter().any(|t| t.to_ascii_lowercase().contains(&tok))
+                || note.projects.iter().any(|p| {
+                    p.to_ascii_lowercase().contains(&tok)
+                        || projects
+                            .iter()
+                            .find(|pr| pr.id == *p)
+                            .is_some_and(|pr| pr.name.to_ascii_lowercase().contains(&tok))
+                })
+                || (note.global && "global".contains(&tok))
+                || (!note.global && "scoped".contains(&tok))
+        };
+        if !matched {
+            return false;
+        }
+    }
+    true
 }
 
 fn format_bytes(bytes: u64) -> String {

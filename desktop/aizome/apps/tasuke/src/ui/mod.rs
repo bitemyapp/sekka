@@ -22,6 +22,9 @@ use crate::app::{Connect, ConvId, Msg, Page, Tasuke};
 /// The widest a reading column gets.
 pub(crate) const READING: f64 = 720.0;
 
+/// Shared page width for settings, Projects, Voice & HUD, Tools, and Memory.
+pub(crate) const WIDE: f64 = 780.0;
+
 /// The sheet connecting a cloud account.
 pub fn connect_sheet(app: &Tasuke, c: &Connect) -> Element<Msg> {
     connect::view(app, c)

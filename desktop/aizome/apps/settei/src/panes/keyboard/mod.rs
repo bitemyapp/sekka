@@ -1208,7 +1208,7 @@ impl Pane for Keyboard {
                 let Some(action) = self.recording.take() else { return };
                 if !chord.has_modifier() && !chord.stands_alone() {
                     self.recording = Some(action);
-                    cx.say("A shortcut needs ❖, ⌃ or ⌥ (or a function key)");
+                    cx.say("A shortcut needs ❖, ⌃ or ⌥ (or F13–F24, Pause, Scroll Lock, or Print)");
                     return;
                 }
                 let map = keys::effective(&cx.settings().keys.bindings);
@@ -1299,7 +1299,7 @@ impl Pane for Keyboard {
                     return;
                 };
                 if !chord.has_modifier() && !chord.stands_alone() {
-                    c.error = Some("A shortcut needs ❖, ⌃ or ⌥ (or a function key)".into());
+                    c.error = Some("A shortcut needs ❖, ⌃ or ⌥ (or F13–F24, Pause, Scroll Lock, or Print)".into());
                     return;
                 }
                 let map = keys::effective(&cx.settings().keys.bindings);

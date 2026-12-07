@@ -45,6 +45,10 @@ fn main() {
 
 #[cfg(feature = "live")]
 fn run_hud(socket: Option<std::path::PathBuf>) {
+    let Some(_lock) = tasuke_window::hud::acquire_hud_lock() else {
+        eprintln!("Jarvis HUD is already running.");
+        return;
+    };
     aizome_kit::run(tasuke_window::hud::HudApp::new(socket));
 }
 

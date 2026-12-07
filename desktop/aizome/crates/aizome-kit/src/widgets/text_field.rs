@@ -45,6 +45,7 @@ pub struct TextField<Msg> {
     on_change: Option<MsgMap<String>>,
     on_submit: Option<MsgFn>,
     on_blur: Option<MsgFn>,
+    on_arrow: Option<MsgMap<i32>>,
     password: bool,
     search: bool,
     error: Option<Arc<str>>,
@@ -64,6 +65,7 @@ pub fn text_field<Msg>(value: &str) -> TextField<Msg> {
         on_change: None,
         on_submit: None,
         on_blur: None,
+        on_arrow: None,
         password: false,
         search: false,
         error: None,
@@ -95,6 +97,13 @@ impl<Msg: Clone + Send + 'static> TextField<Msg> {
     /// only when done (a name), so it isn't lost by clicking elsewhere.
     pub fn on_blur(mut self, msg: Msg) -> Self {
         self.on_blur = Some(MsgFn::new(msg));
+        self
+    }
+
+    /// Sent on `ArrowUp` (`-1`) and `ArrowDown` (`+1`) for search pickers that
+    /// navigate a results list while keeping focus in the filter box.
+    pub fn on_arrow(mut self, f: impl Fn(i32) -> Msg + 'static) -> Self {
+        self.on_arrow = Some(MsgMap::new(f));
         self
     }
 }
@@ -151,6 +160,7 @@ impl<Msg> From<TextField<Msg>> for Element<Msg> {
             on_change: f.on_change,
             on_submit: f.on_submit,
             on_blur: f.on_blur,
+            on_arrow: f.on_arrow,
             password: f.password,
             search: f.search,
             error: f.error,
@@ -206,6 +216,7 @@ struct FieldWidget {
     on_change: Option<MsgMap<String>>,
     on_submit: Option<MsgFn>,
     on_blur: Option<MsgFn>,
+    on_arrow: Option<MsgMap<i32>>,
     password: bool,
     search: bool,
     error: Option<Arc<str>>,
@@ -419,6 +430,16 @@ impl FieldWidget {
                     next_char(&value, caret)
                 };
                 self.set_caret(cx, to, shift);
+            }
+            Key::Named(NamedKey::ArrowUp) if self.on_arrow.is_some() => {
+                if let Some(f) = &self.on_arrow {
+                    cx.emit_any(f.make(-1));
+                }
+            }
+            Key::Named(NamedKey::ArrowDown) if self.on_arrow.is_some() => {
+                if let Some(f) = &self.on_arrow {
+                    cx.emit_any(f.make(1));
+                }
             }
             Key::Named(NamedKey::Home | NamedKey::ArrowUp) => self.set_caret(cx, 0, shift),
             Key::Named(NamedKey::End | NamedKey::ArrowDown) => self.set_caret(cx, value.len(), shift),

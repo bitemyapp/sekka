@@ -6,12 +6,11 @@ use aizome_kit::prelude::*;
 use aizome_kit::widgets::layout::{column as column_of, row as row_of, stack as stack_of};
 use aizome_kit::{column, row};
 
+use super::WIDE;
 use super::models::tag;
 use crate::app::{
     Msg, Page, PickFolderTarget, ProjectItem, ProjectPathItem, ProjectPickerState, ProjectPickerTarget, Tasuke,
 };
-
-const WIDE: f64 = 780.0;
 
 pub fn view(app: &Tasuke) -> Element<Msg> {
     let pick_label = if app.project_picking { "Choosing in Hako…" } else { "Add Project from Folder…" };
@@ -36,6 +35,12 @@ pub fn view(app: &Tasuke) -> Element<Msg> {
     .width(Fill);
 
     if !app.projects.is_empty() && !app.project_editor_open {
+        header_row = header_row.push(
+            button("Create Manually")
+                .icon(Icon::Plus)
+                .on_press(Msg::ProjectOpenNew)
+                .id("projects-header-manual"),
+        );
         header_row = header_row.push(
             button(pick_label)
                 .icon(Icon::FolderPlus)
@@ -244,13 +249,66 @@ fn editor_card(app: &Tasuke) -> Element<Msg> {
             .into()
     };
 
-    let mut save_btn = button(if app.project_editing_id.is_some() { "Save Changes" } else { "Create Project" })
+    let folder_overlaps: Vec<(String, String)> = app
+        .project_draft_folders
+        .iter()
+        .filter_map(|df| {
+            app.projects
+                .iter()
+                .find(|p| {
+                    app.project_editing_id.as_deref() != Some(p.id.as_str())
+                        && p.paths.iter().any(|ep| ep.path == df.path)
+                })
+                .map(|p| (shorten_home(&df.path), format!("{} (@{})", p.name, p.id)))
+        })
+        .collect();
+
+    let mut folder_section_items: Vec<Element<Msg>> = vec![
+        row![
+            column![
+                field_label("Folders"),
+                text("First folder sets the default working directory for commands.")
+                    .size(11.5)
+                    .role(Role::Text3),
+            ]
+            .spacing(2.0)
+            .width(Fill),
+            choose_btn,
+        ]
+        .spacing(10.0)
+        .align(Align::Center)
+        .width(Fill)
+        .into(),
+        folder_list,
+    ];
+    for (folder_disp, owner) in folder_overlaps {
+        folder_section_items.push(
+            container(
+                row![
+                    icon(Icon::TriangleAlert).size(14.0).role(Role::Warning),
+                    text(format!("{folder_disp} already belongs to {owner}."))
+                        .size(12.0)
+                        .wrap()
+                        .width(Fill),
+                ]
+                .spacing(8.0)
+                .align(Align::Center)
+                .width(Fill),
+            )
+            .padding([8.0, 10.0])
+            .fill(Tone::Sunk)
+            .border(Edge::Line)
+            .width(Fill)
+            .into(),
+        );
+    }
+
+    let save_btn = button(if app.project_editing_id.is_some() { "Save Changes" } else { "Create Project" })
         .icon(Icon::Check)
         .primary()
         .enabled(can_save)
         .on_press(Msg::ProjectCreate)
         .id("project-save");
-    let _ = &mut save_btn;
 
     container(
         column![
@@ -289,25 +347,7 @@ fn editor_card(app: &Tasuke) -> Element<Msg> {
             ]
             .spacing(5.0)
             .width(Fill),
-            column![
-                row![
-                    column![
-                        field_label("Folders"),
-                        text("First folder sets the default working directory for commands.")
-                            .size(11.5)
-                            .role(Role::Text3),
-                    ]
-                    .spacing(2.0)
-                    .width(Fill),
-                    choose_btn,
-                ]
-                .spacing(10.0)
-                .align(Align::Center)
-                .width(Fill),
-                folder_list,
-            ]
-            .spacing(6.0)
-            .width(Fill),
+            column_of(folder_section_items).spacing(6.0).width(Fill),
             row![spacer(), button("Cancel").on_press(Msg::ProjectCancelEdit), save_btn]
                 .spacing(8.0)
                 .align(Align::Center)
@@ -386,18 +426,64 @@ fn project_card(app: &Tasuke, p: &ProjectItem) -> Element<Msg> {
             button("New chat")
                 .icon(Icon::MessageSquare)
                 .compact()
-                .primary()
                 .on_press(Msg::NewProjectConversation(p.id.clone())),
             button("Edit").icon(Icon::Pencil).compact().on_press(Msg::ProjectEdit(p.id.clone())),
             icon_button(Icon::Trash)
                 .on_press(Msg::ProjectDelete(p.id.clone()))
-                .tooltip("Remove project (orphaned memories promote to global)"),
+                .tooltip("Remove project"),
         ]
         .spacing(8.0)
         .align(Align::Center)
         .width(Fill)
         .into(),
     ];
+
+    if app.project_pending_delete.as_deref() == Some(p.id.as_str()) {
+        let impact = match (conv_count, mem_count) {
+            (0, 0) => format!("Remove “{}”?", p.name),
+            (c, 0) => format!(
+                "Remove “{}”? {c} chat{} will be detached.",
+                p.name,
+                if c == 1 { "" } else { "s" }
+            ),
+            (0, m) => format!(
+                "Remove “{}”? {m} note{} will become global.",
+                p.name,
+                if m == 1 { "" } else { "s" }
+            ),
+            (c, m) => format!(
+                "Remove “{}”? {c} chat{} will be detached; {m} note{} will become global.",
+                p.name,
+                if c == 1 { "" } else { "s" },
+                if m == 1 { "" } else { "s" }
+            ),
+        };
+        body.push(
+            container(
+                row![
+                    icon(Icon::TriangleAlert).size(14.0).role(Role::Warning),
+                    text(impact).size(12.5).wrap().width(Fill),
+                    button("Remove project")
+                        .primary()
+                        .compact()
+                        .on_press(Msg::ProjectDeleteConfirm(p.id.clone()))
+                        .id("project-delete-confirm"),
+                    button("Cancel")
+                        .compact()
+                        .on_press(Msg::ProjectDeleteCancel)
+                        .id("project-delete-cancel"),
+                ]
+                .spacing(8.0)
+                .align(Align::Center)
+                .width(Fill),
+            )
+            .padding([9.0, 12.0])
+            .fill(Tone::Sunk)
+            .border(Edge::Line2)
+            .width(Fill)
+            .into(),
+        );
+    }
 
     if !p.description.is_empty() {
         body.push(text(p.description.clone()).size(12.5).role(Role::Text2).wrap().line_height(1.4).into());
@@ -530,18 +616,21 @@ pub(crate) fn picker_overlay(app: &Tasuke, picker: &ProjectPickerState) -> Eleme
     let q_lo = q_trim.to_ascii_lowercase();
     let matches = app.projects_mru(&picker.query);
 
-    let (title, current_id, anchor_align, top_pad) = match picker.target {
+    let (title, current_id, anchor_align, top_pad, left_pad) = match picker.target {
         ProjectPickerTarget::Conversation(cid) => {
             let cur = app.conversation(cid).and_then(|c| c.project.as_deref());
-            ("Switch project", cur, Align::Start, 42.0)
+            ("Switch project", cur, Align::Start, 48.0, 28.0)
         }
         ProjectPickerTarget::MemoryDraft => {
-            ("Save note to", app.memory_draft_project.as_deref(), Align::Center, 64.0)
+            ("Save note to", app.memory_draft_project.as_deref(), Align::Center, 132.0, 20.0)
         }
         ProjectPickerTarget::MemoryFilter => {
-            ("Filter memory by project", app.memory_scope_filter.as_deref(), Align::Center, 64.0)
+            ("Filter memory by project", app.memory_scope_filter.as_deref(), Align::Center, 132.0, 20.0)
         }
     };
+
+    let choices = app.picker_choices(picker);
+    let active_key = choices.get(picker.highlighted).map(|(k, _)| k.as_str());
 
     let mut rows: Vec<Element<Msg>> = Vec::new();
     let mut special_added = false;
@@ -555,7 +644,7 @@ pub(crate) fn picker_overlay(app: &Tasuke, picker: &ProjectPickerState) -> Eleme
                     "No project",
                     "General conversation without repository context",
                     current_id.is_none(),
-                    picker.hovered.as_deref() == Some("__none__"),
+                    picker.hovered.as_deref() == Some("__none__") || active_key == Some("__none__"),
                     None,
                 ));
                 special_added = true;
@@ -568,7 +657,7 @@ pub(crate) fn picker_overlay(app: &Tasuke, picker: &ProjectPickerState) -> Eleme
                     "Global (all sessions)",
                     "Shared across every conversation and project",
                     current_id.is_none(),
-                    picker.hovered.as_deref() == Some("__global__"),
+                    picker.hovered.as_deref() == Some("__global__") || active_key == Some("__global__"),
                     None,
                 ));
                 special_added = true;
@@ -581,7 +670,7 @@ pub(crate) fn picker_overlay(app: &Tasuke, picker: &ProjectPickerState) -> Eleme
                     "All memories",
                     "Global, project, and session notes",
                     current_id.is_none(),
-                    picker.hovered.as_deref() == Some("__all__"),
+                    picker.hovered.as_deref() == Some("__all__") || active_key == Some("__all__"),
                     None,
                 ));
                 special_added = true;
@@ -592,7 +681,7 @@ pub(crate) fn picker_overlay(app: &Tasuke, picker: &ProjectPickerState) -> Eleme
                     "Global only",
                     "Notes shared across all sessions",
                     current_id == Some("global"),
-                    picker.hovered.as_deref() == Some("__global__"),
+                    picker.hovered.as_deref() == Some("__global__") || active_key == Some("__global__"),
                     Some("global".to_owned()),
                 ));
                 special_added = true;
@@ -605,7 +694,7 @@ pub(crate) fn picker_overlay(app: &Tasuke, picker: &ProjectPickerState) -> Eleme
             rows.push(container(divider().edge(Edge::Line)).padding([4.0, 4.0]).width(Fill).into());
         }
         let section_title = if q_trim.is_empty() {
-            "MOST RECENTLY USED".to_owned()
+            "PROJECTS".to_owned()
         } else {
             format!("MATCHING PROJECTS ({})", matches.len())
         };
@@ -615,12 +704,13 @@ pub(crate) fn picker_overlay(app: &Tasuke, picker: &ProjectPickerState) -> Eleme
                 .width(Fill)
                 .into(),
         );
-        for (idx, proj) in matches.iter().enumerate() {
+        for proj in &matches {
             let selected = current_id == Some(proj.id.as_str());
-            let hovered = picker.hovered.as_deref() == Some(proj.id.as_str());
+            let is_active = active_key == Some(proj.id.as_str());
+            let hovered = picker.hovered.as_deref() == Some(proj.id.as_str()) || is_active;
             let recency = app.project_recency(proj);
             let when = (recency > 0).then(|| clock.brief(recency));
-            let enter_hint = !q_trim.is_empty() && idx == 0;
+            let enter_hint = is_active;
             rows.push(project_picker_row(proj, selected, hovered, enter_hint, when));
         }
     } else if !special_added {
@@ -650,10 +740,11 @@ pub(crate) fn picker_overlay(app: &Tasuke, picker: &ProjectPickerState) -> Eleme
         .key("project-picker-list");
 
     let footer_summary = if q_trim.is_empty() {
-        match app.projects.len() {
+        let base = match app.projects.len() {
             1 => "1 project".to_owned(),
-            n => format!("{n} projects · MRU order"),
-        }
+            n => format!("{n} projects"),
+        };
+        if matches.len() > 5 { format!("{base} · scroll or ↑↓") } else { base }
     } else {
         format!("{} of {} projects", matches.len(), app.projects.len())
     };
@@ -677,6 +768,7 @@ pub(crate) fn picker_overlay(app: &Tasuke, picker: &ProjectPickerState) -> Eleme
             search_field(&picker.query)
                 .placeholder("Filter by project name, @slug, or folder…")
                 .on_change(Msg::ProjectPickerQuery)
+                .on_arrow(Msg::ProjectPickerMove)
                 .on_submit(Msg::ProjectPickerSubmit)
                 .width(Fill)
                 .id("project-picker-search"),
@@ -712,7 +804,7 @@ pub(crate) fn picker_overlay(app: &Tasuke, picker: &ProjectPickerState) -> Eleme
     .height(Fill);
 
     let positioned = container(panel)
-        .padding([top_pad, 20.0, 20.0, 20.0])
+        .padding([top_pad, 20.0, 20.0, left_pad])
         .align_x(anchor_align)
         .align_y(Align::Start)
         .width(Fill)
