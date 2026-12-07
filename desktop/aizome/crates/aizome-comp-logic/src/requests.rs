@@ -35,6 +35,7 @@ fn desk_arg(st: &State, d: &DeskSel) -> Result<DeskId, String> {
     match d {
         DeskSel::Index(i) => wm.desk_at(*i).ok_or_else(|| format!("no Desk {i}")),
         DeskSel::Name(n) => wm.desk_named(n).ok_or_else(|| format!("no Desk named {n}")),
+        DeskSel::Id { id } => wm.desk(*id).map(|d| d.id).ok_or_else(|| format!("no Desk with id {id}")),
     }
 }
 
@@ -142,17 +143,42 @@ fn wm_request(st: &mut State, req: Request) -> Result<Option<Response>, String> 
             Response::Ok
         }
         Request::SetDesk { desk, output } => {
-            let desk = desk_arg(st, &desk)?;
             if let Some(o) = &output
                 && st.lg.r().wm.desk_on(o).is_none()
             {
                 return Err(format!("no display {o} in the layout"));
             }
+            // With per-display Desks, a number counts in the named
+            // display's row.
+            let rows = st.lg.r().wm.row_output(st.lg.r().wm.current_desk()).is_some();
+            let desk = match (&desk, &output) {
+                (DeskSel::Index(i), Some(o)) if rows => {
+                    st.lg.r().wm.desk_at_on(o, *i).ok_or_else(|| format!("no Desk {i} on {o}"))?
+                }
+                (DeskSel::Name(n), Some(o)) if rows => {
+                    st.lg.r().wm.desk_named_on(o, n).ok_or_else(|| format!("no Desk named {n} on {o}"))?
+                }
+                _ => desk_arg(st, &desk)?,
+            };
+            if rows && st.lg.r().wm.row_output(desk).is_none() {
+                return Err("that Desk waits for its display to come back".into());
+            }
+            if let Some(o) = &output
+                && let Some(row) = st.lg.r().wm.row_output(desk)
+                && row != o
+            {
+                return Err(format!("that Desk is in {row}'s row"));
+            }
             st.show_desk(output.as_deref(), desk);
             Response::Ok
         }
-        Request::AddDesk { name, folder, index } => {
-            st.lg.m().wm.add_desk(name, folder, index);
+        Request::AddDesk { name, folder, index, output } => {
+            if let Some(o) = &output
+                && st.lg.r().wm.desk_on(o).is_none()
+            {
+                return Err(format!("no display {o} in the layout"));
+            }
+            st.lg.m().wm.add_desk(name, folder, index, output.as_deref());
             st.emit_desks();
             crate::config::save_desks(st);
             Response::Ok
@@ -182,6 +208,19 @@ fn wm_request(st: &mut State, req: Request) -> Result<Option<Response>, String> 
             let desk = desk_arg(st, &desk)?;
             st.lg.m().wm.move_desk(desk, index);
             st.emit_desks();
+            crate::config::save_desks(st);
+            Response::Ok
+        }
+        Request::MoveDeskToOutput { desk, output } => {
+            let desk = desk_arg(st, &desk)?;
+            if st.lg.r().wm.desk_on(&output).is_none() {
+                return Err(format!("no display {output} in the layout"));
+            }
+            let before = st.lg.r().wm.current_desk();
+            let Some(moves) = st.lg.m().wm.move_desk_to_output(desk, &output) else {
+                return Err("Desks move between displays only with per-display Desks, and a display keeps one".into());
+            };
+            crate::actions::desks_regrouped(st, before, &moves);
             crate::config::save_desks(st);
             Response::Ok
         }

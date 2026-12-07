@@ -177,7 +177,7 @@ fn a_window_dragged_onto_a_desk_of_the_strip_finds_it() {
     // The Deskbar's left edge, in the output.
     let left = W - aizome_shell::deskbar::WIDTH - aizome_shell::deskbar::SHADOW;
     // Over the bar's strip (y above the Deskbar's top), along it.
-    let hits: Vec<Option<u32>> =
+    let hits: Vec<Option<u64>> =
         (0..300).map(|x| s.desk_at_deskbar_point(Point::new(900.0 + x as f64 * 1.0 - left, -12.0))).collect();
     assert!(hits.contains(&Some(1)) && hits.contains(&Some(2)) && hits.contains(&Some(3)), "{hits:?}");
     assert_eq!(s.desk_at_deskbar_point(Point::new(40.0, 40.0)), None, "inside the Deskbar");
@@ -510,7 +510,7 @@ fn the_deskbar_moves_to_the_left_and_widens() {
     // A window dragged up onto the strip still finds its Desk: the surface
     // is flush with the output's left edge now.
     let s = h.program();
-    let hits: Vec<Option<u32>> =
+    let hits: Vec<Option<u64>> =
         (0..300).map(|x| s.desk_at_deskbar_point(Point::new(900.0 + x as f64, -12.0))).collect();
     assert!(hits.contains(&Some(1)) && hits.contains(&Some(2)) && hits.contains(&Some(3)), "{hits:?}");
     // The systray header no longer follows a Deskbar that isn't under it.

@@ -576,7 +576,7 @@ impl Fusen {
         }
         let Some(n) = self.note(id) else { return };
         let title = self.sticky_title(&n.title, None);
-        let size = place.map_or(STICKY_SIZE, |p| Size::new(p.w.max(120) as f64, p.h.max(80) as f64));
+        let size = place.as_ref().map_or(STICKY_SIZE, |p| Size::new(p.w.max(120) as f64, p.h.max(80) as f64));
         self.ensure_open(id);
         let k = cx
             .open_window(WindowSpec::new(title.clone()).size(size.width, size.height).min_size(160.0, 100.0).utility());
@@ -605,7 +605,7 @@ impl Fusen {
                 continue;
             }
             let key = self.store.key(&n.path);
-            let place = kept.stickies.iter().find(|x| x.note == key).and_then(|x| x.place);
+            let place = kept.stickies.iter().find(|x| x.note == key).and_then(|x| x.place.clone());
             list.push(SavedSticky { note: key, place, float: s.float });
         }
         let saved = SavedStickies { stickies: list };
@@ -638,7 +638,7 @@ impl Fusen {
         for s in &saved.stickies {
             let path = self.store.root.join(&s.note);
             let Some(id) = self.notes.iter().find(|n| n.path == path).map(|n| n.id) else { continue };
-            self.open_sticky(id, s.place, s.float, cx);
+            self.open_sticky(id, s.place.clone(), s.float, cx);
         }
         self.kept = Kept::Reopened(saved);
     }
@@ -998,7 +998,7 @@ impl Program for Fusen {
                     let key = self.store.key(&n.path);
                     if let Kept::Reopened(kept) = &mut self.kept
                         && let Some(x) = kept.stickies.iter_mut().find(|x| x.note == key)
-                        && (x.place != Some(place) || x.float != float)
+                        && (x.place.as_ref() != Some(&place) || x.float != float)
                     {
                         x.place = Some(place);
                         x.float = float;

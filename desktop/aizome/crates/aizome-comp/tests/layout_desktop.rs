@@ -171,7 +171,7 @@ fn palette_reveals_running_apps_on_their_desks() {
     activate();
     // Asking for the already-focused app still returns the keyboard.
     activate();
-    c.ok(Request::AddDesk { name: "Other".into(), folder: None, index: None });
+    c.ok(Request::AddDesk { name: "Other".into(), folder: None, index: None, output: None });
     c.ok(Request::MoveToDesk { id: Some(wa.id), desk: DeskSel::Index(2), follow: false });
     c.ok(Request::Minimise { id: Some(wa.id) });
     c.ok(Request::HideApp { app: AppSel { app_id: Some("FixtureWindow".into()), pid: None } });

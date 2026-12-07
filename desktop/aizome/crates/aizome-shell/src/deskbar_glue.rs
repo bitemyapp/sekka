@@ -417,7 +417,7 @@ impl Shell {
                 {
                     self.ipc.send(Request::MoveToDesk {
                         id: Some(id),
-                        desk: aizome_ipc::DeskSel::Index(desk),
+                        desk: aizome_ipc::DeskSel::Id { id: desk },
                         follow: false,
                     });
                 }
@@ -754,7 +754,7 @@ impl Shell {
 
     /// The Desk in the bar's strip under a point of the Deskbar (a window
     /// dragged there).
-    pub fn desk_at_deskbar_point(&self, p: Point) -> Option<u32> {
+    pub fn desk_at_deskbar_point(&self, p: Point) -> Option<u64> {
         let screen = self.primary()?;
         // The surface's left edge in the output: flush with it at the left,
         // its width (with the shadow) in from the right otherwise.
@@ -767,7 +767,8 @@ impl Shell {
         if y < 0.0 || y >= crate::menubar::HEIGHT {
             return None;
         }
-        self.desk_strip.iter().find(|(_, r)| r.x0 <= x && x < r.x1).map(|(i, _)| *i)
+        let index = self.desk_strip.iter().find(|(_, r)| r.x0 <= x && x < r.x1).map(|(i, _)| *i)?;
+        self.wm.desks_on(&screen.name()).into_iter().find(|d| d.index == index).map(|d| d.id)
     }
 }
 

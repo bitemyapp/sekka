@@ -59,7 +59,8 @@ Aizome's look.
   Desk this bar's display shows on `selection` (each display shows a Desk
   of its own), its number and name in Archivo 650, and a Desk another
   display shows underlined in `text3`; click to show a Desk on this
-  display (one another display shows swaps with it), `+` adds a desk,
+  display (one another display shows swaps with it; with per-display
+  Desks the strip is that display's row), `+` adds a desk,
   double-click renames in place, right-click for Rename, Set Folder…,
   Remove. The double click leaves the bar the keyboard, and a click
   elsewhere ends the rename. Rename from the menu doesn't (the compositor

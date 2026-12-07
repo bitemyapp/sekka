@@ -99,7 +99,8 @@ apps, as ⌘ does on a Mac. The system takes only:
 | ❖` | Next window of this app |
 | ❖H, ❖⌥H, ❖M | Hide app, hide others, minimise window |
 | ⌃❖1…9 | Show Desk N on the display with the focus (one another display shows swaps with it); with ⇧, take the window along |
-| ⌃❖←, ⌃❖→ | Previous, next Desk on this display (past those other displays show); with ⇧, take the window along |
+| ⌃❖←, ⌃❖→ | Previous, next Desk on this display (past those other displays show; its own row with per-display Desks); with ⇧, take the window along |
+| ⌃❖,  ⌃❖. | The focus to the display left, right; with ⇧, take the window there |
 | ⌃❖↑ | Desks overview |
 | ⌥❖↑, ⌥❖↓, ⌥❖←, ⌥❖→ | Fill, park (minimise), split left, split right: the marking menu's verbs |
 | ⌃❖Space | The marking menu of the focused window, from the keyboard |

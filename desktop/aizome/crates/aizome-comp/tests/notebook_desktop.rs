@@ -32,7 +32,7 @@ fn start() -> (Compositor, Program, Program, String, u64) {
     wait("the private shell", || shell_state(&c, &shell).is_some());
     let app = program(&c, &settings, &["--pane", "appearance"], "settings");
     let window = c.wait_window("org.aizome.Settei").id;
-    c.ok(Request::AddDesk { name: "Notebook".into(), folder: None, index: None });
+    c.ok(Request::AddDesk { name: "Notebook".into(), folder: None, index: None, output: None });
     c.ok(Request::MoveToDesk { id: Some(window), desk: DeskSel::Name("Notebook".into()), follow: false });
     c.ok(Request::Minimise { id: Some(window) });
     c.wait_windows("Settings hidden on another Desk", |ws| {

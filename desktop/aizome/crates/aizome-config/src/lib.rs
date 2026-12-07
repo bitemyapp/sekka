@@ -488,14 +488,72 @@ pub fn parse_mode(s: &str) -> Option<(i32, i32, Option<i32>)> {
     Some((w, h, r))
 }
 
-/// One Desk: a name and, optionally, the folder its terminal starts in.
+/// One Desk: a name and, optionally, the folder its terminal starts in,
+/// and (with `[windows] display_desks = "per-display"`) the display whose
+/// row of Desks it belongs to.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DeskConfig {
     pub name: String,
     pub folder: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub display: Option<DisplayKey>,
     #[serde(flatten)]
     pub extra: toml::Table,
+}
+
+/// Which display a per-display Desk belongs to: its make, model and
+/// serial, so it follows the monitor to another port. A display whose
+/// make and model aren't known, or that has a twin with the same make,
+/// model and serial, goes by its connector (`connector`) instead.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DisplayKey {
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub make: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub model: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub serial: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub connector: String,
+}
+
+impl DisplayKey {
+    /// The key for a display among the ones connected (`others`: every
+    /// connected display's connector, make, model and serial, this one's
+    /// included): by make, model and serial number where those are known
+    /// and no other display has them, else by connector. Without a serial
+    /// number, a twin plugged in beside it would change the key of a
+    /// display that never went.
+    pub fn for_display(connector: &str, make: &str, model: &str, serial: &str, others: &[[&str; 4]]) -> DisplayKey {
+        let known = |s: &str| !s.is_empty() && !s.eq_ignore_ascii_case("unknown");
+        let twins = others.iter().filter(|o| o[1] == make && o[2] == model && o[3] == serial).count();
+        if known(make) && known(model) && known(serial) && twins <= 1 {
+            DisplayKey { make: make.into(), model: model.into(), serial: serial.into(), connector: String::new() }
+        } else {
+            DisplayKey { connector: connector.into(), ..DisplayKey::default() }
+        }
+    }
+
+    /// A short name for people: make and model, else the connector.
+    pub fn label(&self) -> String {
+        if self.connector.is_empty() { format!("{} {}", self.make, self.model) } else { self.connector.clone() }
+    }
+}
+
+/// How Desks work across displays ("Display Personalities" in Settei).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DisplayDesks {
+    /// One list of Desks for every display; showing a Desk another display
+    /// shows swaps the two (as XMonad's screens show workspaces).
+    #[default]
+    Shared,
+    /// Each display has a row of Desks of its own; switching on one leaves
+    /// the others alone (as many tiling window managers keep workspaces per
+    /// monitor).
+    PerDisplay,
 }
 
 impl DeskConfig {
@@ -584,6 +642,7 @@ pub struct Windows {
     pub focus_follows: FocusFollows,
     /// Reopen windows where their app last left them.
     pub remember_geometry: bool,
+    pub display_desks: DisplayDesks,
     #[serde(flatten)]
     pub extra: toml::Table,
 }
@@ -594,6 +653,7 @@ impl Default for Windows {
             stack_new_windows_of_same_app: true,
             focus_follows: FocusFollows::Click,
             remember_geometry: true,
+            display_desks: DisplayDesks::Shared,
             extra: toml::Table::new(),
         }
     }
@@ -761,9 +821,23 @@ impl Settings {
         shell::write(table, value);
     }
 
-    /// The Desks to use: the configured ones, or the four defaults.
+    /// The shared Desks to use: the configured ones (those of no display),
+    /// or the four defaults.
     pub fn desks_or_default(&self) -> Vec<DeskConfig> {
-        if self.desks.is_empty() { default_desks() } else { self.desks.clone() }
+        let shared: Vec<DeskConfig> = self.desks.iter().filter(|d| d.display.is_none()).cloned().collect();
+        if shared.is_empty() { default_desks() } else { shared }
+    }
+
+    /// A display's own Desks (per-display Desks): the configured ones, or
+    /// the four defaults.
+    pub fn desks_for(&self, key: &DisplayKey) -> Vec<DeskConfig> {
+        let own: Vec<DeskConfig> = self
+            .desks
+            .iter()
+            .filter(|d| d.display.as_ref() == Some(key))
+            .map(|d| DeskConfig { display: None, ..d.clone() })
+            .collect();
+        if own.is_empty() { default_desks() } else { own }
     }
 
     /// The output entry that applies to an output, if any.
@@ -964,13 +1038,22 @@ backlight = "dim"
         let path = dir.join("settings.toml");
         let mut s = Settings::default();
         s.windows.stack_new_windows_of_same_app = false;
+        s.windows.display_desks = DisplayDesks::PerDisplay;
+        let aoc = DisplayKey { make: "AOC".into(), model: "2250W".into(), ..Default::default() };
         s.desks = vec![
             DeskConfig::named("Mail"),
             DeskConfig { name: "Build".into(), folder: Some("~/work".into()), ..Default::default() },
+            DeskConfig { name: "Chat".into(), display: Some(aoc.clone()), ..Default::default() },
         ];
         s.save_to(&path).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("display_desks = \"per-display\""), "{text}");
         let back = Settings::load_from(&path).unwrap();
         assert_eq!(back, s);
+        // Shared Desks and a display's own are told apart.
+        assert_eq!(back.desks_or_default().iter().map(|d| d.name.as_str()).collect::<Vec<_>>(), ["Mail", "Build"]);
+        assert_eq!(back.desks_for(&aoc).iter().map(|d| d.name.as_str()).collect::<Vec<_>>(), ["Chat"]);
+        assert_eq!(back.desks_for(&DisplayKey::default()), default_desks());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

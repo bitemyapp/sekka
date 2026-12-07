@@ -32,6 +32,14 @@ pub enum Action {
     NextDesk,
     TakeToPrevDesk,
     TakeToNextDesk,
+    /// The focus to the display left of (before) or right of the one with
+    /// it, round.
+    PrevDisplay,
+    NextDisplay,
+    /// The window with the focus to the Desk the display before or after
+    /// shows, going along.
+    TakeToPrevDisplay,
+    TakeToNextDisplay,
     Overview,
     Switcher {
         reverse: bool,
@@ -92,6 +100,10 @@ impl Action {
             "next-desk" => Action::NextDesk,
             "take-to-previous-desk" => Action::TakeToPrevDesk,
             "take-to-next-desk" => Action::TakeToNextDesk,
+            "previous-display" => Action::PrevDisplay,
+            "next-display" => Action::NextDisplay,
+            "take-to-previous-display" => Action::TakeToPrevDisplay,
+            "take-to-next-display" => Action::TakeToNextDisplay,
             "overview" => Action::Overview,
             "switcher" => Action::Switcher { reverse: false },
             "switcher-reverse" => Action::Switcher { reverse: true },
@@ -239,6 +251,12 @@ pub fn defaults() -> Vec<(&'static str, String)> {
         ("Ctrl+Super+Right", "next-desk".into()),
         ("Ctrl+Shift+Super+Left", "take-to-previous-desk".into()),
         ("Ctrl+Shift+Super+Right", "take-to-next-desk".into()),
+        // As ❖, ❖. step through Desks' neighbours on the keyboard row:
+        // the displays (per-display Desks give each its own row).
+        ("Ctrl+Super+comma", "previous-display".into()),
+        ("Ctrl+Super+period", "next-display".into()),
+        ("Ctrl+Shift+Super+comma", "take-to-previous-display".into()),
+        ("Ctrl+Shift+Super+period", "take-to-next-display".into()),
         ("Ctrl+Super+Up", "overview".into()),
         ("Alt+Super+Up", "fill".into()),
         ("Alt+Super+Down", "minimise".into()),
