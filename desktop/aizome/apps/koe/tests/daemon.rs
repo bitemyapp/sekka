@@ -942,3 +942,139 @@ async fn starting_again_with_usual_settings_stops_a_recording_service_first() {
     assert!(ipc::request(&h.socket, &Request::new(Action::Status)).await.is_err());
     assert!(!Config::load(&h.config).unwrap().enabled);
 }
+
+#[tokio::test]
+async fn silence_and_empty_speech_return_to_idle_with_calm_notice() {
+    let dir = tempfile::tempdir().unwrap();
+    let shell_path = dir.path().join("shell.sock");
+    let listener = UnixListener::bind(&shell_path).unwrap();
+    let (sent, mut notifications) = tokio::sync::mpsc::channel(16);
+    let shell = tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let line = ipc::read_line(&mut BufReader::new(&mut stream)).await.unwrap().unwrap();
+            let value: serde_json::Value = serde_json::from_slice(&line).unwrap();
+            sent.send(value).await.unwrap();
+            ipc::write_json(&mut stream, &serde_json::json!({"type":"reply","ok":true})).await.unwrap();
+        }
+    });
+
+    // 1. Silent microphone audio (below silence_threshold): calm notice, Phase::Idle, ok response.
+    let h = Harness::with_shell("http://127.0.0.1:9/inference".into(), None, Some(&shell_path), |c| {
+        c.output.notify = true;
+    })
+    .await;
+    // Write 0.5 s of zeros (long enough to pass min_ms, silent enough to fail has_signal).
+    fs::write(h._dir.path().join("samples.raw"), vec![0u8; 16_000]).unwrap();
+    assert!(h.call(Action::Start).await.ok);
+    let listening = tokio::time::timeout(Duration::from_secs(3), notifications.recv()).await.unwrap().unwrap();
+    assert_eq!(listening["summary"], "Listening");
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while h.call(Action::Status).await.status.elapsed_ms < 500 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let stopped = h.call(Action::Stop).await;
+    assert!(stopped.ok, "silent stop should not fail: {:?}", stopped.error);
+    assert_eq!(stopped.status.phase, Phase::Idle);
+    assert!(stopped.status.error.is_none());
+    assert_eq!(stopped.status.elapsed_ms, 0);
+    let notice = tokio::time::timeout(Duration::from_secs(3), notifications.recv()).await.unwrap().unwrap();
+    assert_eq!(notice["summary"], "No speech heard");
+    assert_ne!(notice["summary"], "Dictation needs attention");
+    assert_eq!(notice["body"], "Nothing came through the microphone.");
+
+    // Teaching clips still report silent audio as an error without sending a desktop notice.
+    let token = "teach-silent".to_string();
+    assert!(h.vocabulary(V::TeachStart { token: token.clone(), pack: "sekka".into(), word: "aizome".into() }).await.ok);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while h.call(Action::Status).await.status.elapsed_ms < 500 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let teach_stop = h.vocabulary(V::TeachStop { token: token.clone() }).await;
+    assert!(!teach_stop.ok);
+    assert_eq!(teach_stop.status.phase, Phase::Error);
+    assert!(teach_stop.status.error.as_deref().unwrap().contains("no speech heard"));
+    assert!(h.vocabulary(V::TeachCancel { token }).await.ok);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(notifications.try_recv().is_err(), "unexpected notification during silent/teaching flow");
+
+    // 2. Blank recognition result from engine: calm notice, Phase::Idle, no error state.
+    let (endpoint, server) = http_server(Duration::ZERO, r#"{"text":"   "}"#).await;
+    let h2 = Harness::with_shell(endpoint, None, Some(&shell_path), |c| {
+        c.output.notify = true;
+    })
+    .await;
+    assert!(h2.call(Action::Start).await.ok);
+    let listening2 = tokio::time::timeout(Duration::from_secs(3), notifications.recv()).await.unwrap().unwrap();
+    assert_eq!(listening2["summary"], "Listening");
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while h2.call(Action::Status).await.status.elapsed_ms < 1000 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(h2.call(Action::Stop).await.ok);
+    let transcribing = tokio::time::timeout(Duration::from_secs(3), notifications.recv()).await.unwrap().unwrap();
+    assert_eq!(transcribing["summary"], "Transcribing");
+    let idle = h2.wait_for(Phase::Idle).await;
+    assert!(idle.status.error.is_none());
+    assert_eq!(idle.status.elapsed_ms, 0);
+    let notice2 = tokio::time::timeout(Duration::from_secs(3), notifications.recv()).await.unwrap().unwrap();
+    assert_eq!(notice2["summary"], "No speech heard");
+    assert_eq!(notice2["body"], "Didn't catch any words.");
+
+    // 3. Too-short recording (< min_ms): calm notice, Phase::Idle, ok response.
+    fs::write(h._dir.path().join("samples.raw"), vec![0u8; 400]).unwrap();
+    assert!(h.call(Action::Start).await.ok);
+    let listening3 = tokio::time::timeout(Duration::from_secs(3), notifications.recv()).await.unwrap().unwrap();
+    assert_eq!(listening3["summary"], "Listening");
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while h.call(Action::Status).await.status.elapsed_ms < 12 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let stopped3 = h.call(Action::Stop).await;
+    assert!(stopped3.ok, "short stop should not fail: {:?}", stopped3.error);
+    assert_eq!(stopped3.status.phase, Phase::Idle);
+    assert!(stopped3.status.error.is_none());
+    assert_eq!(stopped3.status.elapsed_ms, 0);
+    let notice3 = tokio::time::timeout(Duration::from_secs(3), notifications.recv()).await.unwrap().unwrap();
+    assert_eq!(notice3["summary"], "No speech heard");
+    assert_ne!(notice3["summary"], "Dictation needs attention");
+    assert_eq!(notice3["body"], "Recording stopped right away — nothing was transcribed.");
+
+    // 4. Auto-stop at max_seconds on silent audio: calm notice, Phase::Idle, no error state.
+    let h4 = Harness::with_shell("http://127.0.0.1:9/inference".into(), None, Some(&shell_path), |c| {
+        c.output.notify = true;
+        c.audio.max_seconds = 1;
+    })
+    .await;
+    fs::write(h4._dir.path().join("samples.raw"), vec![0u8; 32_000]).unwrap();
+    assert!(h4.call(Action::Start).await.ok);
+    let mut got = Vec::new();
+    for _ in 0..2 {
+        got.push(tokio::time::timeout(Duration::from_secs(3), notifications.recv()).await.unwrap().unwrap());
+    }
+    let idle4 = h4.wait_for(Phase::Idle).await;
+    assert!(idle4.status.error.is_none());
+    assert_eq!(idle4.status.elapsed_ms, 0);
+    assert!(got.iter().any(|n| n["summary"] == "Listening"));
+    assert!(
+        got.iter().any(|n| n["summary"] == "No speech heard" && n["body"] == "Nothing came through the microphone."),
+        "expected calm no-speech notice, got {got:?}"
+    );
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(notifications.try_recv().is_err(), "unexpected extra notification");
+
+    server.await.unwrap();
+    shell.abort();
+}

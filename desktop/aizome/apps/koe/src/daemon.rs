@@ -87,6 +87,21 @@ impl State {
         }
         self.publish();
     }
+    /// Ordinary dictation that ended without speech isn't a service error:
+    /// return calmly to idle and post a gentle informational notice instead
+    /// of entering `Phase::Error` / "Dictation needs attention".
+    fn finish_without_speech(&mut self, detail: &'static str) {
+        self.samples.clear();
+        self.target = None;
+        self.status.phase = Phase::Idle;
+        self.status.error = None;
+        self.status.elapsed_ms = 0;
+        self.status.level = 0.0;
+        eprintln!("Koe: no speech heard ({detail})");
+        if self.config.output.notify && self.teaching.is_none() {
+            desktop::notify("No speech heard", detail);
+        }
+    }
     fn begin_capture(&mut self) -> Result<()> {
         let (tx, rx) = mpsc::channel(4);
         let mut audio = self.config.audio.clone();
@@ -111,11 +126,20 @@ impl State {
         Ok(())
     }
     fn recognize(&mut self) -> Result<()> {
-        ensure!(self.samples.len() * 1000 / audio::RATE >= self.config.audio.min_ms as usize, "recording is too short");
-        ensure!(
-            audio::has_signal(&self.samples, self.config.audio.silence_threshold),
-            "no speech detected; check microphone level"
-        );
+        if self.samples.len() * 1000 / audio::RATE < self.config.audio.min_ms as usize {
+            if self.teaching.is_some() {
+                bail!("recording is too short");
+            }
+            self.finish_without_speech("Recording stopped right away — nothing was transcribed.");
+            return Ok(());
+        }
+        if !audio::has_signal(&self.samples, self.config.audio.silence_threshold) {
+            if self.teaching.is_some() {
+                bail!("no speech heard in the recording; check your microphone and try again");
+            }
+            self.finish_without_speech("Nothing came through the microphone.");
+            return Ok(());
+        }
         let samples = std::mem::take(&mut self.samples);
         if let Some(teaching) = &mut self.teaching {
             teaching.samples = samples.clone();
@@ -598,7 +622,11 @@ pub async fn run(config: Config, path: &Path, settings: Option<PathBuf>) -> Resu
                             continue;
                         }
                         let text = state.processor.apply(&text);
-                        if text.trim().is_empty() { state.fail(anyhow::anyhow!("no speech recognized")); continue; }
+                        if text.trim().is_empty() {
+                            state.finish_without_speech("Didn't catch any words.");
+                            state.publish();
+                            continue;
+                        }
                         if serde_json::to_vec(&text)?.len() > 48 * 1024 { state.fail(anyhow::anyhow!("encoded transcript exceeds 48 KiB")); continue; }
                         state.last = Some(text.clone());
                         state.status.phase = Phase::Delivering;

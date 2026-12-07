@@ -87,8 +87,9 @@ take it as their image-attachment Ctrl+V), Ctrl+V elsewhere.
   last transcript; unloads the model; opens Vocabulary and Teaching… and
   Koe…; and turns dictation off. Opening the menu never starts the
   microphone.
-- **Notifications** say when Koe is listening, transcribing and done, and
-  what went wrong; never what you said.
+- **Notifications** say when Koe is listening, transcribing and done, when
+  no speech was heard (returning to ready without an error), and what went
+  wrong; never what you said.
 
 ## Vocabulary and Teaching
 
