@@ -487,6 +487,28 @@ fn trigger_section(v: &VoicePanel) -> Element<Msg> {
     .spacing(6.0)
     .align(Align::Center);
 
+    let wake_enabled = v.trigger != 0;
+    let wake_controls: Element<Msg> = {
+        let controls = row![
+            container(
+                text_field(&v.wake_phrases)
+                    .placeholder("hey tasuke, jarvis")
+                    .enabled(wake_enabled)
+                    .on_change(Msg::VoiceWakePhrases)
+                    .on_submit(Msg::VoiceSaveConfig)
+                    .id("voice-wake-phrases"),
+            )
+            .width(220.0),
+            button("Apply").compact().enabled(wake_enabled).on_press(Msg::VoiceSaveConfig),
+        ]
+        .spacing(6.0)
+        .align(Align::Center);
+        if wake_enabled {
+            controls.into()
+        } else {
+            tooltip(controls, "Switch Trigger mode to Wake word or Both to use wake phrases")
+        }
+    };
     let wake_row = row![
         column![
             text("Wake phrases").size(13.0).weight(600.0),
@@ -497,19 +519,7 @@ fn trigger_section(v: &VoicePanel) -> Element<Msg> {
         ]
         .spacing(2.0)
         .width(Fill),
-        row![
-            container(
-                text_field(&v.wake_phrases)
-                    .placeholder("hey tasuke, jarvis")
-                    .on_change(Msg::VoiceWakePhrases)
-                    .on_submit(Msg::VoiceSaveConfig)
-                    .id("voice-wake-phrases"),
-            )
-            .width(220.0),
-            button("Apply").compact().on_press(Msg::VoiceSaveConfig),
-        ]
-        .spacing(6.0)
-        .align(Align::Center),
+        wake_controls,
     ]
     .spacing(16.0)
     .align(Align::Center)
@@ -518,7 +528,7 @@ fn trigger_section(v: &VoicePanel) -> Element<Msg> {
     let barge_row = row![
         column![
             text("Barge-in interruption").size(13.0).weight(600.0),
-            text("Immediately silence speech and cancel the active reply when you speak or press push-to-talk.")
+            text("Immediately silence speech and cancel the active reply when you press push-to-talk.")
                 .size(11.5)
                 .role(Role::Text3)
                 .wrap(),
@@ -726,6 +736,7 @@ fn speech_section(app: &Tasuke) -> Element<Msg> {
                 "Kokoro voice",
                 KOKORO_PICKS,
                 &v.kokoro_voice,
+                v.tts_backend == 0 || v.kokoro_ready,
                 |id| Msg::VoiceKokoroSpeaker(id.to_owned()),
             ));
         }
@@ -739,6 +750,7 @@ fn speech_section(app: &Tasuke) -> Element<Msg> {
                 "Pocket voice",
                 POCKET_PICKS,
                 &v.pocket_voice,
+                v.tts_backend == 0 || v.pocket_ready,
                 |id| Msg::VoicePocketSpeaker(id.to_owned()),
             ));
         }
@@ -752,6 +764,7 @@ fn speech_section(app: &Tasuke) -> Element<Msg> {
                 "Phonon voice",
                 PHONON_PICKS,
                 &v.phonon_voice,
+                v.tts_backend == 0 || v.phonon_ready,
                 |id| Msg::VoicePhononSpeaker(id.to_owned()),
             ));
         }
@@ -765,6 +778,7 @@ fn speech_section(app: &Tasuke) -> Element<Msg> {
                 "Qwen3 voice",
                 QWEN3_PICKS,
                 &v.qwen3_voice,
+                v.qwen3_ready,
                 |id| Msg::VoiceQwen3Speaker(id.to_owned()),
             ));
         }
@@ -781,6 +795,7 @@ fn speech_section(app: &Tasuke) -> Element<Msg> {
                 "Chatterbox voice",
                 CHATTERBOX_PICKS,
                 &v.chatterbox_voice,
+                v.chatterbox_ready,
                 |id| Msg::VoiceChatterboxSpeaker(id.to_owned()),
             ));
         }
@@ -820,6 +835,7 @@ fn speech_section(app: &Tasuke) -> Element<Msg> {
                 "OpenAI voice",
                 OPENAI_PICKS,
                 &v.openai_voice,
+                true,
                 |id| Msg::VoiceOpenAiSpeaker(id.to_owned()),
             ));
         }
@@ -880,6 +896,7 @@ fn voice_picker_block(
     title: &'static str,
     picks: &[(&'static str, &'static str)],
     current: &str,
+    enabled: bool,
     on_pick: impl Fn(&'static str) -> Msg,
 ) -> Element<Msg> {
     let voice_rows: Vec<Element<Msg>> = picks
@@ -889,7 +906,7 @@ fn voice_picker_block(
                 .iter()
                 .map(|&(id, label)| {
                     let selected = current.eq_ignore_ascii_case(id);
-                    let mut b = button(label).on_press(on_pick(id)).width(Fill);
+                    let mut b = button(label).enabled(enabled).on_press(on_pick(id)).width(Fill);
                     if selected {
                         b = b.primary();
                     }

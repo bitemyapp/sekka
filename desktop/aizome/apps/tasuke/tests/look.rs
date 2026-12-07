@@ -187,7 +187,8 @@ fn jarvis_hud_expanded_in_night_and_day() {
         approval.voice_state = VoiceState::AwaitingApproval;
         approval.vision_badge = Some("Terminal".into());
         approval.prompt = Some("Restart the background audio service".into());
-        approval.notice = Some("Needs approval in Tasuke: Run systemctl --user restart pipewire".into());
+        approval.notice =
+            Some("Run systemctl --user restart pipewire — open Tasuke to approve or decline (skips in 45 s)".into());
         let mut ah = Harness::with(HudPreview(approval), Appearance { theme, ..Appearance::default() }, false);
         let aw = ah.window();
         assert_golden(&mut ah, aw, format!("tests/snapshots/hud-approval-{theme_name}.png"), 1.0);

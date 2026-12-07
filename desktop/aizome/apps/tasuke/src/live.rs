@@ -314,8 +314,9 @@ pub struct MemorySnapshot {
 /// What's read from disk once the window is open.
 #[derive(Clone, Debug)]
 pub struct Loaded {
-    /// Each saved conversation, its transcript replayed, the oldest first.
-    pub conversations: Vec<(agent::Session, Transcript)>,
+    /// Each saved conversation, its transcript replayed, and whether `tasuke-daemon`
+    /// currently has an active turn running on it (oldest first).
+    pub conversations: Vec<(agent::Session, Transcript, bool)>,
     pub memory: MemorySnapshot,
 }
 
@@ -323,6 +324,10 @@ pub struct Loaded {
 /// an event; runs of them are joined first, so an answer's Markdown is
 /// parsed once rather than once a piece.
 pub fn replay(entries: Vec<agent::Entry>, at: Millis) -> Transcript {
+    replay_inner(entries, at, false)
+}
+
+pub fn replay_inner(entries: Vec<agent::Entry>, at: Millis, still_running: bool) -> Transcript {
     let mut t = Transcript::new();
     let mut pending: Option<Event> = None;
     let flush = |t: &mut Transcript, pending: &mut Option<Event>| {
@@ -353,21 +358,28 @@ pub fn replay(entries: Vec<agent::Entry>, at: Millis) -> Transcript {
         }
     }
     flush(&mut t, &mut pending);
-    // A turn the window didn't see end (it closed mid-turn) is over.
-    if t.busy {
+    // A turn the window didn't see end (and that isn't currently running in
+    // `tasuke-daemon`) is over; keep live daemon turns open so Approve/Stop work.
+    if t.busy && !still_running {
         t.apply(Event::TurnFinished { reason: FinishReason::Cancelled, usage: Usage::default(), decode_tps: None }, at);
     }
     t
 }
 
 fn read(data: &agent::DataDir) -> Loaded {
+    let running_sids: std::collections::HashSet<agent::SessionId> = tasuke_daemon::DaemonClient::default_user()
+        .with_timeout(std::time::Duration::from_millis(300))
+        .list_sessions()
+        .map(|list| list.into_iter().filter(|s| s.running).map(|s| s.id).collect())
+        .unwrap_or_default();
     let sessions = agent::Session::list(data).unwrap_or_default();
     let conversations = sessions
         .into_iter()
         .rev()
         .map(|s| {
-            let t = replay(s.transcript().unwrap_or_default(), millis(s.created()));
-            (s, t)
+            let running = running_sids.contains(s.id());
+            let t = replay_inner(s.transcript().unwrap_or_default(), millis(s.created()), running);
+            (s, t, running)
         })
         .collect();
     let memory = memory_in(data);
@@ -391,7 +403,8 @@ pub fn loaded(t: &mut Tasuke, l: Loaded, cx: &mut Cx<Msg>) {
                 c.agent.desktop_control,
             )
         });
-    for (s, transcript) in l.conversations {
+    let mut active_daemon_conv: Option<ConvId> = None;
+    for (s, transcript, running) in l.conversations {
         // A conversation started before the read finished is already here.
         if t.conversations.iter().any(|c| c.session.as_ref().is_some_and(|held| held.id() == s.id())) {
             continue;
@@ -401,7 +414,20 @@ pub fn loaded(t: &mut Tasuke, l: Loaded, cx: &mut Cx<Msg>) {
             c.title = s.title().to_owned();
             c.project = s.project().map(str::to_owned);
             c.transcript = transcript;
+            c.daemon_running = running;
             c.session = Some(s);
+            if running {
+                active_daemon_conv = Some(id);
+            }
+        }
+    }
+    // If Tasuke was opened directly while a daemon/voice turn is running (e.g.
+    // to answer an approval prompt from the HUD), jump straight to it.
+    if let Some(id) = active_daemon_conv {
+        let on_blank = matches!(t.page, crate::app::Page::Conversation(cur)
+            if t.conversation(cur).is_some_and(|c| c.is_empty() && c.draft.text().trim().is_empty()));
+        if on_blank {
+            t.page = crate::app::Page::Conversation(id);
         }
     }
     t.notes = l.memory.notes;
@@ -451,13 +477,13 @@ fn subscribe_daemon(stream: MsgSender<Msg>) {
     });
 }
 
-fn ensure_session_conv(t: &mut Tasuke, session_id: &agent::SessionId) -> Option<ConvId> {
+fn ensure_session_conv(t: &mut Tasuke, session_id: &agent::SessionId, running: bool) -> Option<ConvId> {
     if let Some(c) = t.conversations.iter().find(|c| c.session.as_ref().is_some_and(|s| s.id() == session_id)) {
         return Some(c.id);
     }
     let Backend::Live(env) = &t.backend else { return None };
     let session = agent::Session::load(&env.data, session_id).ok()?;
-    let transcript = replay(session.transcript().unwrap_or_default(), millis(session.created()));
+    let transcript = replay_inner(session.transcript().unwrap_or_default(), millis(session.created()), running);
     let c = env.config();
     let id = t.add_conversation(
         millis(session.updated()),
@@ -471,16 +497,25 @@ fn ensure_session_conv(t: &mut Tasuke, session_id: &agent::SessionId) -> Option<
         conv.title = session.title().to_owned();
         conv.project = session.project().map(str::to_owned);
         conv.transcript = transcript;
+        conv.daemon_running = running;
         conv.session = Some(session);
     }
     Some(id)
+}
+
+fn focus_if_blank(t: &mut Tasuke, id: ConvId) {
+    let on_blank = matches!(t.page, crate::app::Page::Conversation(cur)
+        if t.conversation(cur).is_some_and(|c| c.is_empty() && c.draft.text().trim().is_empty()));
+    if on_blank {
+        t.page = crate::app::Page::Conversation(id);
+    }
 }
 
 pub fn on_daemon_event(t: &mut Tasuke, ev: tasuke_daemon::DaemonEvent, cx: &mut Cx<Msg>) {
     use tasuke_daemon::{DaemonEvent, TurnSource};
     match ev {
         DaemonEvent::TurnPrompt { session_id, text, at, source, .. } => {
-            let Some(id) = ensure_session_conv(t, &session_id) else { return };
+            let Some(id) = ensure_session_conv(t, &session_id, true) else { return };
             let now = t.now();
             if let Some(c) = t.conversation_mut(id) {
                 if c.turn.is_some() {
@@ -501,30 +536,54 @@ pub fn on_daemon_event(t: &mut Tasuke, ev: tasuke_daemon::DaemonEvent, cx: &mut 
                 c.updated = now;
             }
             if source == TurnSource::Voice {
-                let on_blank = matches!(t.page, crate::app::Page::Conversation(cur)
-                    if t.conversation(cur).is_some_and(|c| c.is_empty() && c.draft.text().trim().is_empty()));
-                if on_blank {
-                    t.page = crate::app::Page::Conversation(id);
-                }
+                focus_if_blank(t, id);
             }
         }
         DaemonEvent::TurnEvent { session_id, event, .. } => {
-            let Some(id) = ensure_session_conv(t, &session_id) else { return };
+            let finished = matches!(event, agent::Event::TurnFinished { .. });
+            let asks_approval = matches!(
+                &event,
+                agent::Event::ToolCall { needs, .. }
+                    if matches!(needs, agent::Approval::Ask { .. } | agent::Approval::AskRoot { .. })
+            );
+            let Some(id) = ensure_session_conv(t, &session_id, !finished) else { return };
             if t.conversation(id).is_some_and(|c| c.turn.is_some()) {
                 return;
             }
-            let finished = matches!(event, agent::Event::TurnFinished { .. });
+            if !finished
+                && let Some(c) = t.conversation_mut(id)
+            {
+                c.daemon_running = true;
+            }
+            // Deduplicate pending approval ToolCall replays from subscribe snapshots
+            // when the same call was already loaded from the session file on disk.
+            if let agent::Event::ToolCall { id: call_id, .. } = &event
+                && t.conversation(id).is_some_and(|c| c.transcript.tool(call_id.as_str()).is_some())
+            {
+                if asks_approval {
+                    focus_if_blank(t, id);
+                }
+                return;
+            }
             t.apply(id, vec![map(event)], cx);
             if finished && let Some(c) = t.conversation_mut(id) {
                 c.daemon_running = false;
+            } else if asks_approval {
+                focus_if_blank(t, id);
             }
         }
         DaemonEvent::SessionUpdated { session_id, running } => {
-            let Some(id) = ensure_session_conv(t, &session_id) else { return };
+            let existed_idle = t
+                .conversations
+                .iter()
+                .find(|c| c.session.as_ref().is_some_and(|s| s.id() == &session_id))
+                .is_some_and(|c| c.turn.is_none() && !c.daemon_running);
+            let Some(id) = ensure_session_conv(t, &session_id, running) else { return };
             if t.conversation(id).is_some_and(|c| c.turn.is_some()) {
                 return;
             }
-            let need_reload = t.conversation(id).is_some_and(|c| !running && c.transcript.busy);
+            let need_reload = (running && existed_idle)
+                || t.conversation(id).is_some_and(|c| !running && c.transcript.busy);
             if let Some(c) = t.conversation_mut(id) {
                 c.daemon_running = running;
             }
@@ -532,7 +591,7 @@ pub fn on_daemon_event(t: &mut Tasuke, ev: tasuke_daemon::DaemonEvent, cx: &mut 
                 && let Backend::Live(env) = &t.backend
                 && let Ok(session) = agent::Session::load(&env.data, &session_id)
             {
-                let transcript = replay(session.transcript().unwrap_or_default(), millis(session.created()));
+                let transcript = replay_inner(session.transcript().unwrap_or_default(), millis(session.created()), running);
                 let updated = millis(session.updated());
                 let title = session.title().to_owned();
                 if let Some(c) = t.conversation_mut(id) {
@@ -543,6 +602,9 @@ pub fn on_daemon_event(t: &mut Tasuke, ev: tasuke_daemon::DaemonEvent, cx: &mut 
                     c.updated = updated;
                     c.session = Some(session);
                 }
+            }
+            if running {
+                focus_if_blank(t, id);
             }
         }
         DaemonEvent::VoiceStateChanged { state, .. } => {
@@ -1065,9 +1127,11 @@ pub fn set_conversation_project(t: &mut Tasuke, conv_id: ConvId, project_id: Opt
             log::warn!("updating session project: {e}");
         } else {
             let sid = session.id().clone();
-            let _ = DaemonClient::default_user()
-                .with_timeout(std::time::Duration::from_millis(600))
-                .set_session_project(sid, project_id);
+            let _ = std::thread::Builder::new().name("tasuke-gui-set-project".into()).spawn(move || {
+                let _ = DaemonClient::default_user()
+                    .with_timeout(std::time::Duration::from_millis(600))
+                    .set_session_project(sid, project_id);
+            });
         }
     }
 }
@@ -1191,7 +1255,7 @@ pub fn poll_voice() -> VoiceStatus {
     let openai_custom_url = !tasuke_daemon::is_default_openai_base_url(&vc.tts.openai_base_url);
     let hud_running = crate::hud::running_hud_pid().is_some();
     let shortcuts = crate::shortcuts::load();
-    let client = DaemonClient::default_user().with_timeout(std::time::Duration::from_millis(600));
+    let client = DaemonClient::default_user().with_timeout(std::time::Duration::from_millis(1500));
     match client.status() {
         Ok(st) => {
             let voice_state = st.voice_state.label().to_owned();
@@ -1603,5 +1667,39 @@ mod tests {
             Some(std::path::PathBuf::from("/tmp/café#1"))
         );
         assert_eq!(decode_file_uri("https://example.com"), None);
+    }
+
+    #[test]
+    fn replay_inner_keeps_pending_approval_open_while_daemon_turn_is_running() {
+        let now = agent::Timestamp::now();
+        let entries = vec![
+            agent::Entry::User { turn: agent::TurnNumber(1), text: "Restart pipewire".into(), at: now },
+            agent::Entry::Event {
+                turn: agent::TurnNumber(1),
+                event: agent::Event::TurnStarted { turn: agent::TurnNumber(1) },
+            },
+            agent::Entry::Event {
+                turn: agent::TurnNumber(1),
+                event: agent::Event::ToolCall {
+                    id: agent::CallId::new("call_1"),
+                    call: agent::ToolCall::RunCommand {
+                        command: "systemctl --user restart pipewire".into(),
+                        purpose: "Restart audio".into(),
+                        timeout_seconds: 30,
+                    },
+                    needs: agent::Approval::Ask { reason: "Changes a running service.".into() },
+                },
+            },
+        ];
+
+        // When the daemon is actively running the session, the pending approval card MUST stay live!
+        let live_t = replay_inner(entries.clone(), millis(now), true);
+        assert!(live_t.busy);
+        assert!(live_t.pending_approval().is_some(), "live daemon turn must keep pending approval clickable");
+
+        // When no daemon turn is active, an orphaned unfinished turn is cleanly closed as Cancelled.
+        let closed_t = replay_inner(entries, millis(now), false);
+        assert!(!closed_t.busy);
+        assert!(closed_t.pending_approval().is_none());
     }
 }

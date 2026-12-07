@@ -119,10 +119,10 @@ fn permissions_section(p: &ToolsPanel) -> Element<Msg> {
                 .spacing(8.0)
                 .align(Align::Center),
                 text(
-                    "Run safe user commands automatically in new conversations and voice turns without stopping for a \
-                     Run confirmation card (also turns on Act for new conversations). Hard safety limits (ending your \
-                     session, wiping your home folder, erasing disks) and administrator password prompts always stay \
-                     enforced."
+                    "Run safe user commands automatically in new conversations and push-to-talk turns without stopping \
+                     for a Run confirmation card. Turning this on also enables Act for new conversations; passive \
+                     wake-word turns still ask for approval. Hard safety limits and administrator password prompts \
+                     always stay enforced."
                 )
                 .size(12.0)
                 .role(Role::Text3)

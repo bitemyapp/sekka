@@ -70,10 +70,14 @@ impl HudState {
                     }
                     VoiceState::Thinking => {
                         self.visible = true;
-                        self.reply.clear();
                         self.alert = None;
                         self.notice = None;
+                        // Only clear the previous reply when starting a new voice prompt
+                        // (`detail` carries the prompt text). Mid-turn transitions back to
+                        // Thinking (e.g. between TTS sentences or after tool approval) must
+                        // keep the streamed reply visible.
                         if let Some(p) = detail.filter(|s| !s.trim().is_empty()) {
+                            self.reply.clear();
                             self.prompt = Some(truncate_chars(&p, 96));
                         }
                         self.hide_generation += 1;
@@ -128,8 +132,10 @@ impl HudState {
                 None
             }
             DaemonEvent::TurnEvent { event, .. } => match event {
-                Event::TurnStarted { .. } => {
-                    self.reply.clear();
+                Event::TurnStarted { turn } => {
+                    if turn.0 <= 1 {
+                        self.reply.clear();
+                    }
                     self.tool_note = None;
                     self.notice = None;
                     self.alert = None;
@@ -347,6 +353,12 @@ impl Program for HudApp {
         AppInfo::new("org.sekka.TasukeHud", "Tasuke HUD", "Assistant Overlay").icon(Icon::Mic)
     }
 
+    fn quit_when_last_window_closes(&self) -> bool {
+        // The HUD closes its layer surface whenever it auto-hides between turns;
+        // it must stay resident waiting for the next voice turn or watcher alert.
+        false
+    }
+
     fn launched(&mut self, cx: &mut Cx<HudMsg>) {
         let stream = cx.stream();
         let socket = self.socket.clone();
@@ -471,7 +483,11 @@ pub fn render_hud_card<M: 'static>(state: &HudState) -> Element<M> {
         body_rows.push(text(shown).size(12.5).wrap().line_height(1.38).into());
     }
     if let Some(notice) = &state.notice {
-        body_rows.push(text(notice.clone()).size(12.0).role(Role::Warning).wrap().into());
+        if state.voice_state == VoiceState::AwaitingApproval {
+            body_rows.push(text(notice.clone()).size(12.5).wrap().line_height(1.38).into());
+        } else {
+            body_rows.push(text(notice.clone()).size(12.0).role(Role::Warning).wrap().into());
+        }
     }
 
     container(aizome_kit::widgets::layout::column(body_rows).spacing(6.0))
@@ -653,5 +669,41 @@ mod tests {
         assert_eq!(hud.reply, "Head north along the ridge.");
         assert!(hud.has_turn_content());
         assert_eq!(hud.pill().2, "Thinking…");
+    }
+
+    #[test]
+    fn hud_program_stays_alive_when_overlay_hides() {
+        let app = HudApp::new(None);
+        assert!(
+            !app.quit_when_last_window_closes(),
+            "HUD process must not exit when its layer surface auto-hides"
+        );
+    }
+
+    #[test]
+    fn speaking_to_thinking_mid_turn_preserves_streamed_reply() {
+        let mut hud = HudState::default();
+        let sid = SessionId::parse("2026-12-06-a1b2c3d4").unwrap();
+        hud.apply(DaemonEvent::VoiceStateChanged {
+            state: VoiceState::Thinking,
+            detail: Some("Explain the next quest".into()),
+        });
+        hud.apply(DaemonEvent::TurnEvent {
+            session_id: sid.clone(),
+            turn_id: 1,
+            event: Event::TextDelta { text: "First sentence of the answer. ".into() },
+        });
+        hud.apply(DaemonEvent::VoiceStateChanged { state: VoiceState::Speaking, detail: None });
+        // TTS queue drains while model is still streaming -> daemon emits Thinking(None).
+        hud.apply(DaemonEvent::VoiceStateChanged { state: VoiceState::Thinking, detail: None });
+        assert_eq!(hud.reply, "First sentence of the answer. ");
+        assert_eq!(hud.prompt.as_deref(), Some("Explain the next quest"));
+        // Next sentence appends seamlessly instead of restarting mid-sentence.
+        hud.apply(DaemonEvent::TurnEvent {
+            session_id: sid,
+            turn_id: 1,
+            event: Event::TextDelta { text: "Second sentence.".into() },
+        });
+        assert_eq!(hud.reply, "First sentence of the answer. Second sentence.");
     }
 }

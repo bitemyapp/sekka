@@ -3789,11 +3789,10 @@ impl Tasuke {
                 }
             },
             Msg::VoiceStatusPolled(st) => {
-                let running = st.daemon_running;
+                // Only `Msg::DaemonDisconnected` (real subscription EOF) clears
+                // in-flight daemon turns so a transient status-poll timeout never
+                // marks an active voice turn Cancelled.
                 self.voice.apply_status(*st);
-                if !running {
-                    self.clear_daemon_turns(cx);
-                }
             }
             Msg::VoiceActionDone(res) => {
                 match res {
