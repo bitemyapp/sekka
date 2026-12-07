@@ -1,0 +1,782 @@
+//! Voice & HUD page: configure push-to-talk or wake-word triggers, Kokoro
+//! neural TTS voice and speed, read-only screen vision target, and control the
+//! background `tasuke-daemon` and click-through Jarvis HUD directly from the GUI.
+
+use aizome_kit::prelude::*;
+use aizome_kit::widgets::layout::{column as column_of, row as row_of};
+use aizome_kit::{column, row};
+
+use super::models::tag;
+use crate::app::{Account, Msg, Tasuke, VoicePanel};
+use crate::shortcuts::{self, ShortcutAction};
+use tasuke_models::CloudProvider;
+
+const WIDE: f64 = 780.0;
+
+/// Curated Kokoro-82M voices shown in the GUI picker (matches `tasuke_daemon::KOKORO_VOICES`).
+pub const KOKORO_PICKS: &[(&str, &str)] = &[
+    ("af_heart", "Heart · US F"),
+    ("af_bella", "Bella · US F"),
+    ("af_nova", "Nova · US F"),
+    ("af_sky", "Sky · US F"),
+    ("am_michael", "Michael · US M"),
+    ("am_fenrir", "Fenrir · US M"),
+    ("bf_emma", "Emma · UK F"),
+    ("bm_george", "George · UK M"),
+    ("bm_fable", "Fable · UK M"),
+];
+
+/// Curated Kyutai Pocket TTS 100M reference voices (matches `tasuke_daemon::POCKET_VOICES`).
+pub const POCKET_PICKS: &[(&str, &str)] = &[
+    ("bria", "Bria · US F"),
+    ("alba", "Alba · UK F"),
+    ("azelma", "Azelma · CA F"),
+    ("fantine", "Fantine · UK F"),
+    ("george", "George · US M"),
+    ("charles", "Charles · UK M"),
+    ("javert", "Javert · Deep M"),
+    ("marius", "Marius · Warm M"),
+    ("loona", "Loona · Bright"),
+];
+
+/// Curated Gradium Phonon 31M voices (matches `tasuke_daemon::PHONON_VOICES`).
+pub const PHONON_PICKS: &[(&str, &str)] = &[
+    ("Zoey", "Zoey · US F"),
+    ("Juniper", "Juniper · US F"),
+    ("Everly", "Everly · US F"),
+    ("Harper", "Harper · US F"),
+    ("Easton", "Easton · US M"),
+    ("Micah", "Micah · US M"),
+    ("Trevor", "Trevor · US M"),
+    ("Maeve", "Maeve · UK F"),
+    ("Alfie", "Alfie · UK M"),
+];
+
+/// Curated Qwen3-TTS-12Hz CustomVoice speakers (matches `tasuke_daemon::QWEN3_VOICES`).
+pub const QWEN3_PICKS: &[(&str, &str)] = &[
+    ("ryan", "Ryan · US M"),
+    ("aiden", "Aiden · US M"),
+    ("vivian", "Vivian · Bright F"),
+    ("serena", "Serena · Warm F"),
+    ("sohee", "Sohee · Warm F"),
+    ("ono_anna", "Anna · Crisp F"),
+    ("dylan", "Dylan · Smooth M"),
+    ("eric", "Eric · Lively M"),
+    ("uncle_fu", "Fu · Deep M"),
+];
+
+/// Curated Chatterbox Turbo reference voices (matches `tasuke_daemon::CHATTERBOX_VOICES`).
+pub const CHATTERBOX_PICKS: &[(&str, &str)] = &[
+    ("bria", "Bria · US F"),
+    ("harper", "Harper · US F"),
+    ("hadley", "Hadley · US F"),
+    ("trevor", "Trevor · US M"),
+    ("elodie", "Elodie · UK F"),
+    ("teddy", "Teddy · UK M"),
+];
+
+/// Curated OpenAI `gpt-4o-mini-tts` voices shown when Speech engine is OpenAI.
+pub const OPENAI_PICKS: &[(&str, &str)] = &[
+    ("nova", "Nova · Bright"),
+    ("coral", "Coral · Warm"),
+    ("alloy", "Alloy · Neutral"),
+    ("ash", "Ash · Crisp"),
+    ("echo", "Echo · Smooth"),
+    ("fable", "Fable · Expressive"),
+    ("onyx", "Onyx · Deep"),
+    ("sage", "Sage · Calm"),
+    ("shimmer", "Shimmer · Soft"),
+];
+
+pub fn view(app: &Tasuke) -> Element<Msg> {
+    let v = &app.voice;
+    let header = column![
+        text("Voice & HUD").size(22.0).weight(700.0),
+        text(
+            "Hands-free voice assistant with Koe speech recognition, read-only screen sight, local neural speech \
+             (CPU or GPU), and a click-through overlay that never steals game or app focus."
+        )
+        .size(13.0)
+        .role(Role::Text2)
+        .wrap()
+        .line_height(1.4),
+    ]
+    .spacing(4.0);
+
+    let sections: Vec<Element<Msg>> = vec![
+        header.into(),
+        service_section(app),
+        shortcuts_section(v),
+        trigger_section(v),
+        speech_section(app),
+    ];
+
+    let scroller = scroll(
+        container(column_of(sections).spacing(22.0).max_width(WIDE))
+            .align_x(Align::Center)
+            .padding([24.0, 32.0, 32.0, 32.0])
+            .width(Fill),
+    )
+    .key("voice");
+
+    if let Some(msg) = v.notice.as_deref().filter(|_| !v.notice_in_speech) {
+        let pinned = container(
+            container(notice_banner(msg, v.notice_is_error, Tone::Chrome, "voice-page-notice"))
+                .max_width(WIDE)
+                .width(Fill),
+        )
+        .align_x(Align::Center)
+        .padding([10.0, 32.0])
+        .fill(Tone::Surface)
+        .width(Fill);
+        column![pinned, divider().edge(Edge::Line), container(scroller).width(Fill).height(Fill)]
+            .width(Fill)
+            .height(Fill)
+            .into()
+    } else {
+        scroller.into()
+    }
+}
+
+fn notice_banner(msg: &str, is_error: bool, tone: Tone, id: &'static str) -> Element<Msg> {
+    let (glyph, role) = if is_error {
+        (Icon::TriangleAlert, Role::Warning)
+    } else {
+        (Icon::Info, Role::Accent)
+    };
+    container(
+        row![
+            icon(glyph).size(14.0).role(role),
+            text(msg.to_owned()).size(12.5).wrap().line_height(1.4).width(Fill),
+            icon_button(Icon::X).on_press(Msg::VoiceDismissNotice).tooltip("Dismiss").id("voice-notice-dismiss"),
+        ]
+        .spacing(8.0)
+        .align(Align::Center)
+        .width(Fill),
+    )
+    .padding([8.0, 10.0])
+    .fill(tone)
+    .border(Edge::Line)
+    .width(Fill)
+    .id(id)
+    .into()
+}
+
+fn service_section(app: &Tasuke) -> Element<Msg> {
+    let v = &app.voice;
+    let (status_glyph, status_role, status_text) = if v.daemon_running {
+        let pid = v.daemon_pid.map(|p| format!(" (pid {p})")).unwrap_or_default();
+        (Icon::CircleCheck, Role::Success, format!("Background daemon running{pid}"))
+    } else {
+        (Icon::CircleMinus, Role::Warning, "Background daemon stopped".to_owned())
+    };
+
+    let mut badges: Vec<Element<Msg>> = vec![
+        icon(status_glyph).size(15.0).role(status_role).into(),
+        text(status_text).size(13.0).weight(600.0).into(),
+        tag(&v.voice_state, if v.voice_state == "Idle" { Role::Text2 } else { Role::Accent }),
+    ];
+    if v.wake_active {
+        badges.push(tag("Wake word armed", Role::Accent));
+    }
+    if !v.active_tts.is_empty() {
+        badges.push(tag(&v.active_tts, Role::Text2));
+    }
+    if let Some(ms) = v.last_tts_latency_ms {
+        badges.push(tag(&format!("{ms} ms TTFA"), Role::Text2));
+    }
+
+    let daemon_btn: Element<Msg> = if v.daemon_running {
+        button("Stop Daemon").icon(Icon::Square).on_press(Msg::VoiceStopDaemon).into()
+    } else {
+        button("Start Daemon").icon(Icon::Play).primary().on_press(Msg::VoiceStartDaemon).into()
+    };
+
+    let ptt_label = if v.voice_state == "Listening" { "Stop Listening" } else { "Push to Talk" };
+    let actions = row![
+        daemon_btn,
+        button("Open Jarvis HUD").icon(Icon::AppWindow).on_press(Msg::VoiceLaunchHud),
+        button(ptt_label).icon(Icon::Mic).on_press(Msg::VoicePushToTalk),
+        button("Silence").icon(Icon::VolumeX).on_press(Msg::VoiceInterrupt),
+        button("Test Screen Sight").icon(Icon::Camera).on_press(Msg::VoiceTestVision),
+    ]
+    .spacing(8.0);
+
+    let mut rows: Vec<Element<Msg>> = vec![row_of(badges).spacing(8.0).into(), actions.into()];
+    if let Some(pinned_id) = &v.voice_session {
+        let pinned_conv = app.voice_target_conversation();
+        let label = pinned_conv
+            .map(|c| if c.title.is_empty() { pinned_id.clone() } else { c.title.clone() })
+            .unwrap_or_else(|| pinned_id.clone());
+        let mut target_row = row![
+            icon(Icon::Mic).size(13.0).role(Role::Accent),
+            text(format!("Voice target: {label}")).size(12.5).role(Role::Text2),
+            spacer(),
+        ]
+        .spacing(6.0)
+        .align(Align::Center)
+        .width(Fill);
+        if let Some(conv) = pinned_conv {
+            target_row = target_row.push(
+                button("Open").compact().on_press(Msg::Show(crate::app::Page::Conversation(conv.id))),
+            );
+        }
+        target_row = target_row.push(
+            button("New Voice Chat")
+                .compact()
+                .on_press(Msg::VoiceNewSession)
+                .id("voice-page-new-session"),
+        );
+        rows.push(divider().edge(Edge::Line).into());
+        rows.push(target_row.into());
+    }
+    if let Some(vis) = &v.last_vision {
+        rows.push(
+            row![
+                icon(Icon::Camera).size(13.0).role(Role::Text3),
+                text(format!("Last vision capture: {vis}")).size(12.0).role(Role::Text3).wrap(),
+            ]
+            .spacing(6.0)
+            .into(),
+        );
+    }
+
+    column![
+        aizome_kit::caption("Background service & overlay"),
+        container(column_of(rows).spacing(12.0).width(Fill))
+            .padding([14.0, 16.0])
+            .fill(Tone::Chrome)
+            .border(Edge::Line)
+            .width(Fill),
+    ]
+    .spacing(6.0)
+    .width(Fill)
+    .into()
+}
+
+fn shortcuts_section(v: &VoicePanel) -> Element<Msg> {
+    let mut rows: Vec<Element<Msg>> = vec![
+        shortcut_row(
+            v,
+            ShortcutAction::PushToTalk,
+            "Push-to-talk",
+            "Start or stop voice capture via Koe (works in games and across apps).",
+            "voice-shortcut-ptt",
+        ),
+        divider().edge(Edge::Line).into(),
+        shortcut_row(
+            v,
+            ShortcutAction::Interrupt,
+            "Silence / barge-in",
+            "Immediately stop spoken output and cancel an active voice turn.",
+            "voice-shortcut-interrupt",
+        ),
+    ];
+
+    if let Some(conflict) = &v.shortcut_conflict {
+        let glyphs = shortcuts::keycaps(&conflict.chord).concat();
+        rows.push(divider().edge(Edge::Line).into());
+        rows.push(
+            container(
+                row![
+                    icon(Icon::TriangleAlert).size(14.0).role(Role::Warning),
+                    text(format!(
+                        "{glyphs} is already bound to “{}”. Replace it for {}?",
+                        conflict.existing_label,
+                        conflict.action.label()
+                    ))
+                    .size(12.0)
+                    .wrap()
+                    .width(Fill),
+                    button("Replace").primary().compact().on_press(Msg::VoiceShortcutConfirmReplace),
+                    button("Cancel").compact().on_press(Msg::VoiceShortcutRecordCancel),
+                ]
+                .spacing(8.0)
+                .align(Align::Center)
+                .width(Fill),
+            )
+            .padding([8.0, 10.0])
+            .fill(Tone::Sunk)
+            .border(Edge::Line)
+            .width(Fill)
+            .into(),
+        );
+    }
+
+    rows.push(divider().edge(Edge::Line).into());
+    rows.push(
+        row![
+            icon(Icon::Keyboard).size(13.0).role(Role::Text3),
+            text("Synced with Settings ▸ Keyboard ▸ Shortcuts. Accepts chords (⌥❖T) or standalone keys (Pause, Scroll Lock, F13–F24).")
+                .size(11.5)
+                .role(Role::Text3)
+                .wrap()
+                .width(Fill),
+            button("Keyboard Settings…").icon(Icon::Settings).compact().on_press(Msg::VoiceOpenKeyboardSettings),
+        ]
+        .spacing(8.0)
+        .align(Align::Center)
+        .width(Fill)
+        .into(),
+    );
+
+    column![
+        aizome_kit::caption("Keyboard shortcuts"),
+        container(column_of(rows).spacing(12.0).width(Fill))
+            .padding([14.0, 16.0])
+            .fill(Tone::Chrome)
+            .border(Edge::Line)
+            .width(Fill),
+    ]
+    .spacing(6.0)
+    .width(Fill)
+    .into()
+}
+
+fn shortcut_row(
+    v: &VoicePanel,
+    action: ShortcutAction,
+    title: &'static str,
+    desc: &'static str,
+    btn_id: &'static str,
+) -> Element<Msg> {
+    let current = v.shortcuts.for_action(action);
+    let recording = v.recording_shortcut == Some(action);
+
+    let control: Element<Msg> = if recording {
+        row![
+            shortcuts::recorder(
+                Msg::VoiceShortcutRecorded,
+                Msg::VoiceShortcutRecordCancel,
+                Msg::VoiceShortcutClear(action),
+            )
+            .id("voice-shortcut-recorder"),
+            button("Cancel").compact().on_press(Msg::VoiceShortcutRecordCancel),
+        ]
+        .spacing(6.0)
+        .align(Align::Center)
+        .into()
+    } else if let Some(chord) = current {
+        let mut caps = row![].spacing(3.0).align(Align::Center);
+        for g in shortcuts::keycaps(chord) {
+            caps = caps.push(keycap(g));
+        }
+        row![
+            caps,
+            button("Change").compact().on_press(Msg::VoiceRecordShortcut(action)).id(btn_id),
+            button("Clear").compact().on_press(Msg::VoiceShortcutClear(action)),
+        ]
+        .spacing(6.0)
+        .align(Align::Center)
+        .into()
+    } else {
+        let default_glyphs = shortcuts::keycaps(action.default_chord()).concat();
+        row![
+            text("Not set").size(12.0).role(Role::Text3),
+            button("Set Shortcut…").compact().primary().on_press(Msg::VoiceRecordShortcut(action)).id(btn_id),
+            button(format!("Use {default_glyphs}")).compact().on_press(Msg::VoiceShortcutUseDefault(action)),
+        ]
+        .spacing(6.0)
+        .align(Align::Center)
+        .into()
+    };
+
+    setting_row(title, desc, control)
+}
+
+fn trigger_section(v: &VoicePanel) -> Element<Msg> {
+    let trigger_picker = segmented(["Push-to-talk", "Wake word", "Both"], Some(v.trigger as usize))
+        .on_select(|i| Msg::VoiceTrigger(i as u8));
+
+    let silence_picker = segmented(["0.8 s", "1.4 s", "2.2 s"], Some(v.silence_index as usize))
+        .on_select(|i| Msg::VoiceSilence(i as u8));
+
+    let target_picker = segmented(["Active window", "Full screen"], Some(usize::from(v.capture_screen)))
+        .on_select(|i| Msg::VoiceCaptureScreen(i != 0));
+
+    let chime_style_picker =
+        segmented(["Off", "Soft", "Crisp"], Some(v.chime_style as usize)).on_select(|i| Msg::VoiceChimeStyle(i as u8));
+
+    let chime_vol_row = row![
+        segmented(["Quiet", "Medium", "Loud"], Some(v.chime_volume_index as usize))
+            .on_select(|i| Msg::VoiceChimeVolume(i as u8)),
+        button("Start").icon(Icon::Volume2).compact().enabled(v.chime_style > 0).on_press(Msg::VoiceTestChime(true)),
+        button("Stop").icon(Icon::Volume2).compact().enabled(v.chime_style > 0).on_press(Msg::VoiceTestChime(false)),
+    ]
+    .spacing(6.0)
+    .align(Align::Center);
+
+    let wake_row = row![
+        column![
+            text("Wake phrases").size(13.0).weight(600.0),
+            text("Comma-separated phrases recognized continuously when Wake word or Both is selected.")
+                .size(11.5)
+                .role(Role::Text3)
+                .wrap(),
+        ]
+        .spacing(2.0)
+        .width(Fill),
+        row![
+            container(
+                text_field(&v.wake_phrases)
+                    .placeholder("hey tasuke, jarvis")
+                    .on_change(Msg::VoiceWakePhrases)
+                    .on_submit(Msg::VoiceSaveConfig)
+                    .id("voice-wake-phrases"),
+            )
+            .width(220.0),
+            button("Apply").compact().on_press(Msg::VoiceSaveConfig),
+        ]
+        .spacing(6.0)
+        .align(Align::Center),
+    ]
+    .spacing(16.0)
+    .align(Align::Center)
+    .width(Fill);
+
+    let barge_row = row![
+        column![
+            text("Barge-in interruption").size(13.0).weight(600.0),
+            text("Immediately silence speech and cancel the active reply when you speak or press push-to-talk.")
+                .size(11.5)
+                .role(Role::Text3)
+                .wrap(),
+        ]
+        .spacing(2.0)
+        .width(Fill),
+        toggle(v.barge_in).on_toggle(Msg::VoiceBargeIn),
+    ]
+    .spacing(16.0)
+    .width(Fill);
+
+    let clipboard_row = row![
+        column![
+            text("Clipboard access").size(13.0).weight(600.0),
+            text("Allow Tasuke to read text on your clipboard (for example game addon exports or logs). Read-only; off by default.")
+                .size(11.5)
+                .role(Role::Text3)
+                .wrap(),
+        ]
+        .spacing(2.0)
+        .width(Fill),
+        toggle(v.clipboard).on_toggle(Msg::VoiceClipboard),
+    ]
+    .spacing(16.0)
+    .width(Fill);
+
+    let rows = column![
+        setting_row("Trigger mode", "How hands-free voice turns start (push-to-talk uses Koe; wake word listens continuously).", trigger_picker),
+        divider().edge(Edge::Line),
+        wake_row,
+        divider().edge(Edge::Line),
+        setting_row(
+            "Silence pause",
+            "Trailing silence before a wake-word prompt finishes automatically (push-to-talk stops only when you press it again).",
+            silence_picker,
+        ),
+        divider().edge(Edge::Line),
+        setting_row(
+            "Listening chimes",
+            "Play distinct rising/falling audio cues when listening starts and stops.",
+            chime_style_picker,
+        ),
+        divider().edge(Edge::Line),
+        setting_row(
+            "Chime volume & preview",
+            "Test how start and stop cues sound over your game or desktop audio.",
+            chime_vol_row,
+        ),
+        divider().edge(Edge::Line),
+        barge_row,
+        divider().edge(Edge::Line),
+        setting_row(
+            "Screen sight target",
+            "Read-only frame captured at speech start (agent can also request fresh screenshots or zoom in any time).",
+            target_picker,
+        ),
+        divider().edge(Edge::Line),
+        clipboard_row,
+    ]
+    .spacing(12.0)
+    .width(Fill);
+
+    column![
+        aizome_kit::caption("Trigger & screen sight"),
+        container(rows).padding([14.0, 16.0]).fill(Tone::Chrome).border(Edge::Line).width(Fill),
+    ]
+    .spacing(6.0)
+    .width(Fill)
+    .into()
+}
+
+fn speech_section(app: &Tasuke) -> Element<Msg> {
+    let v = &app.voice;
+    let cpu_selected = (v.tts_backend < 4).then_some(v.tts_backend as usize);
+    let gpu_cloud_selected = v.tts_backend.checked_sub(4).map(usize::from);
+
+    let cpu_picker = segmented(["Auto (Kokoro)", "Kokoro", "Pocket", "Phonon"], cpu_selected)
+        .on_select(|i| Msg::VoiceTtsBackend(i as u8));
+    let gpu_cloud_picker =
+        segmented(["Qwen3 (GPU)", "Chatterbox (GPU)", "OpenAI", "System", "Muted"], gpu_cloud_selected)
+            .on_select(|i| Msg::VoiceTtsBackend((i + 4) as u8));
+
+    let backend_desc = match v.tts_backend {
+        2 => "Kyutai Pocket TTS (100M, MIT) runs locally in-process on CPU with zero GPU VRAM and streaming natural prosody.",
+        3 => "Gradium Phonon 31M (Apache-2.0) runs locally on CPU with zero GPU VRAM via the local tasuke-tts-phonon worker.",
+        4 => "Qwen3-TTS-12Hz (0.6B, Apache-2.0) runs locally on your GPU for natural prosody and auto-unloads to 0 VRAM when idle.",
+        5 => "Resemble AI Chatterbox Turbo (350M, MIT) runs locally on your GPU with expressive delivery and auto-unloads to 0 VRAM when idle.",
+        6 => "OpenAI /v1/audio/speech (gpt-4o-mini-tts, 24 kHz PCM). Requires an OpenAI Platform API key or custom speech endpoint.",
+        7 => "Uses espeak-ng, spd-say, or a custom command configured in ~/.config/tasuke/config.toml.",
+        8 => "Spoken replies are muted; answers appear only in the transcript and Jarvis HUD.",
+        _ => "Kokoro-82M runs locally on CPU with zero GPU VRAM use (same neural engine as Sekka Edu).",
+    };
+
+    let engine_block: Element<Msg> = column![
+        column![
+            text("Speech engine").size(13.0).weight(600.0),
+            text(backend_desc).size(11.5).role(Role::Text3).wrap().line_height(1.35),
+        ]
+        .spacing(2.0)
+        .width(Fill),
+        row![
+            container(text("CPU · 0 VRAM").size(11.5).role(Role::Text3)).width(96.0),
+            cpu_picker,
+        ]
+        .spacing(10.0)
+        .align(Align::Center)
+        .width(Fill),
+        row![
+            container(text("GPU & Cloud").size(11.5).role(Role::Text3)).width(96.0),
+            gpu_cloud_picker,
+        ]
+        .spacing(10.0)
+        .align(Align::Center)
+        .width(Fill),
+    ]
+    .spacing(8.0)
+    .width(Fill)
+    .into();
+
+    let speed_picker = segmented(["0.9×", "1.0×", "1.15×", "1.3×"], Some(v.speed_index as usize))
+        .on_select(|i| Msg::VoiceSpeed(i as u8));
+
+    let test_label = if v.tts_testing {
+        if matches!(v.tts_backend, 4 | 5) { "Loading…" } else { "Speaking…" }
+    } else {
+        "Test Voice"
+    };
+    let test_row = row![
+        text_field(&v.test_text)
+            .placeholder("Sample phrase to test the voice…")
+            .on_change(Msg::VoiceTestText)
+            .on_submit(Msg::VoiceSpeakTest)
+            .width(Fill)
+            .id("voice-test-text"),
+        button(test_label).icon(Icon::Volume2).primary().on_press(Msg::VoiceSpeakTest),
+    ]
+    .spacing(8.0)
+    .width(Fill);
+
+    let mut rows: Vec<Element<Msg>> = vec![engine_block];
+
+    match v.tts_backend {
+        0 | 1 => {
+            rows.push(divider().edge(Edge::Line).into());
+            rows.push(voice_picker_block(
+                "Kokoro voice",
+                KOKORO_PICKS,
+                &v.kokoro_voice,
+                |id| Msg::VoiceKokoroSpeaker(id.to_owned()),
+            ));
+        }
+        2 => {
+            if !v.pocket_ready {
+                rows.push(divider().edge(Edge::Line).into());
+                rows.push(missing_local_callout(
+                    "Pocket TTS weights were not found under ~/.local/share/tasuke/tts/sherpa-onnx-pocket-tts-int8-2026-01-26.",
+                ));
+            }
+            rows.push(divider().edge(Edge::Line).into());
+            rows.push(voice_picker_block(
+                "Pocket voice",
+                POCKET_PICKS,
+                &v.pocket_voice,
+                |id| Msg::VoicePocketSpeaker(id.to_owned()),
+            ));
+        }
+        3 => {
+            if !v.phonon_ready {
+                rows.push(divider().edge(Edge::Line).into());
+                rows.push(missing_local_callout(
+                    "Phonon 31M worker or weights were not found under ~/.local/share/tasuke/tts/bin/tasuke-tts-phonon and ~/.local/share/tasuke/tts/phonon-31m-en.",
+                ));
+            }
+            rows.push(divider().edge(Edge::Line).into());
+            rows.push(voice_picker_block(
+                "Phonon voice",
+                PHONON_PICKS,
+                &v.phonon_voice,
+                |id| Msg::VoicePhononSpeaker(id.to_owned()),
+            ));
+        }
+        4 => {
+            if !v.qwen3_ready {
+                rows.push(divider().edge(Edge::Line).into());
+                rows.push(missing_local_callout(
+                    "Qwen3-TTS GPU worker or weights were not found under ~/.local/share/tasuke/tts/bin/tasuke-tts-qwen3 and ~/.local/share/tasuke/tts/qwen3-tts-0.6b.",
+                ));
+            }
+            rows.push(divider().edge(Edge::Line).into());
+            rows.push(voice_picker_block(
+                "Qwen3 voice",
+                QWEN3_PICKS,
+                &v.qwen3_voice,
+                |id| Msg::VoiceQwen3Speaker(id.to_owned()),
+            ));
+        }
+        5 => {
+            if !v.chatterbox_ready {
+                rows.push(divider().edge(Edge::Line).into());
+                rows.push(missing_local_callout(
+                    "Chatterbox Turbo GPU worker or weights were not found under ~/.local/share/tasuke/tts/bin/tasuke-tts-chatterbox and ~/.local/share/tasuke/tts/chatterbox-turbo.",
+                ));
+            }
+            rows.push(divider().edge(Edge::Line).into());
+            rows.push(voice_picker_block(
+                "Chatterbox voice",
+                CHATTERBOX_PICKS,
+                &v.chatterbox_voice,
+                |id| Msg::VoiceChatterboxSpeaker(id.to_owned()),
+            ));
+        }
+        6 => {
+            let openai_acct = app.models.account(CloudProvider::OpenAi);
+            let has_key = v.openai_api_key_ready || openai_acct.has_api_key();
+            if !has_key && !v.openai_custom_url {
+                let copy = if matches!(openai_acct, Account::Subscription { .. }) {
+                    "ChatGPT subscription sign-in covers GPT chat models only — OpenAI Speech (/v1/audio/speech) \
+                     requires an OpenAI Platform API key. Your ChatGPT subscription stays active for chat."
+                } else {
+                    "OpenAI Speech (/v1/audio/speech) requires an OpenAI Platform API key stored in the keyring or \
+                     OPENAI_API_KEY."
+                };
+                rows.push(divider().edge(Edge::Line).into());
+                rows.push(
+                    container(
+                        row![
+                            icon(Icon::TriangleAlert).size(14.0).role(Role::Warning),
+                            text(copy).size(12.0).wrap().line_height(1.4).width(Fill),
+                            button("Add OpenAI API key…")
+                                .primary()
+                                .compact()
+                                .on_press(Msg::VoiceConnectOpenAiKey)
+                                .id("voice-add-openai-key"),
+                        ]
+                        .spacing(8.0)
+                        .align(Align::Center)
+                        .width(Fill),
+                    )
+                    .padding([8.0, 10.0])
+                    .fill(Tone::Sunk)
+                    .border(Edge::Line)
+                    .width(Fill)
+                    .into(),
+                );
+            }
+            rows.push(divider().edge(Edge::Line).into());
+            rows.push(voice_picker_block(
+                "OpenAI voice",
+                OPENAI_PICKS,
+                &v.openai_voice,
+                |id| Msg::VoiceOpenAiSpeaker(id.to_owned()),
+            ));
+        }
+        _ => {}
+    }
+
+    rows.push(divider().edge(Edge::Line).into());
+    rows.push(setting_row("Speaking pace", "Adjust voice playback speed.", speed_picker));
+    rows.push(divider().edge(Edge::Line).into());
+    let mut preview_col: Vec<Element<Msg>> = vec![
+        text("Voice preview").size(13.0).weight(600.0).into(),
+        test_row.into(),
+    ];
+    if let Some(msg) = v.notice.as_deref().filter(|_| v.notice_in_speech) {
+        preview_col.push(notice_banner(msg, v.notice_is_error, Tone::Sunk, "voice-speech-notice"));
+    }
+    rows.push(column_of(preview_col).spacing(8.0).width(Fill).into());
+
+    column![
+        aizome_kit::caption("Spoken replies (TTS)"),
+        container(column_of(rows).spacing(12.0).width(Fill))
+            .padding([14.0, 16.0])
+            .fill(Tone::Chrome)
+            .border(Edge::Line)
+            .width(Fill),
+    ]
+    .spacing(6.0)
+    .width(Fill)
+    .into()
+}
+
+fn voice_picker_block(
+    title: &'static str,
+    picks: &[(&'static str, &'static str)],
+    current: &str,
+    on_pick: impl Fn(&'static str) -> Msg,
+) -> Element<Msg> {
+    let voice_rows: Vec<Element<Msg>> = picks
+        .chunks(3)
+        .map(|chunk| {
+            let btns: Vec<Element<Msg>> = chunk
+                .iter()
+                .map(|&(id, label)| {
+                    let selected = current.eq_ignore_ascii_case(id);
+                    let mut b = button(label).on_press(on_pick(id)).width(Fill);
+                    if selected {
+                        b = b.primary();
+                    }
+                    b.into()
+                })
+                .collect();
+            row_of(btns).spacing(8.0).width(Fill).into()
+        })
+        .collect();
+    column![text(title).size(13.0).weight(600.0), column_of(voice_rows).spacing(6.0).width(Fill)]
+        .spacing(8.0)
+        .width(Fill)
+        .into()
+}
+
+fn missing_local_callout(copy: &'static str) -> Element<Msg> {
+    container(
+        row![
+            icon(Icon::TriangleAlert).size(14.0).role(Role::Warning),
+            text(copy).size(12.0).wrap().line_height(1.4).width(Fill),
+        ]
+        .spacing(8.0)
+        .align(Align::Center)
+        .width(Fill),
+    )
+    .padding([8.0, 10.0])
+    .fill(Tone::Sunk)
+    .border(Edge::Line)
+    .width(Fill)
+    .into()
+}
+
+fn setting_row(title: &'static str, desc: &'static str, control: impl Into<Element<Msg>>) -> Element<Msg> {
+    row![
+        column![
+            text(title).size(13.0).weight(600.0),
+            text(desc).size(11.5).role(Role::Text3).wrap().line_height(1.35),
+        ]
+        .spacing(2.0)
+        .width(Fill),
+        control.into(),
+    ]
+    .spacing(16.0)
+    .align(Align::Center)
+    .width(Fill)
+    .into()
+}

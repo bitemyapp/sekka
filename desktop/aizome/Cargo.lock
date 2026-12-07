@@ -539,8 +539,12 @@ dependencies = [
 name = "aizome-tasuke"
 version = "0.1.0"
 dependencies = [
+ "aizome-config",
+ "aizome-ipc",
  "aizome-kit",
+ "aizome-theme",
  "env_logger",
+ "image",
  "libc",
  "log",
  "png 0.18.1",
@@ -548,6 +552,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tasuke-agent",
+ "tasuke-daemon",
  "tasuke-models",
  "toml 0.9.12+spec-1.1.0",
 ]
@@ -4910,12 +4915,30 @@ dependencies = [
 name = "tasuke-agent"
 version = "0.1.0"
 dependencies = [
+ "image",
  "libc",
  "log",
  "png 0.18.1",
+ "regex",
+ "rusqlite",
  "serde",
  "serde_json",
  "similar",
+ "tasuke-models",
+ "toml 0.9.12+spec-1.1.0",
+ "ureq",
+]
+
+[[package]]
+name = "tasuke-daemon"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "libc",
+ "log",
+ "serde",
+ "serde_json",
+ "tasuke-agent",
  "tasuke-models",
  "toml 0.9.12+spec-1.1.0",
  "ureq",
@@ -4926,6 +4949,7 @@ name = "tasuke-models"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "ring",
  "serde",
  "serde_json",
  "sha2",

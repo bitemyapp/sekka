@@ -5,8 +5,8 @@ use crate::{
     engine::Recognizer,
     ipc::{self, SocketGuard},
     protocol::{
-        Action, Phase, Request, RequestCommand, Response, Status, TeachingPreview, VERSION, VocabularyReply,
-        VocabularyRequest,
+        Action, CaptureReply, CaptureRequest, Phase, Request, RequestCommand, Response, Status, TeachingPreview,
+        VERSION, VocabularyReply, VocabularyRequest,
     },
     text::Processor,
     vocabulary::{self, Store},
@@ -39,6 +39,18 @@ struct Teaching {
     preview: Option<TeachingPreview>,
     heartbeat: Instant,
 }
+const MAX_ASSISTANT_PCM_BYTES: u64 = 4 * 1024 * 1024;
+
+struct CaptureSession {
+    token: String,
+    silence_seconds: Option<f32>,
+    max_seconds: Option<u64>,
+    done: bool,
+    text: Option<String>,
+    duration_ms: Option<u64>,
+    error: Option<String>,
+    heartbeat: Instant,
+}
 struct State {
     config: Config,
     status: Status,
@@ -58,6 +70,7 @@ struct State {
     store: Store,
     session_prompt: String,
     teaching: Option<Teaching>,
+    assistant: Option<CaptureSession>,
     playback: Option<JoinHandle<Result<()>>>,
 }
 impl State {
@@ -73,15 +86,24 @@ impl State {
         self.status.model_loaded = self.recognizer.loaded();
         self.status.gpu = self.recognizer.on_gpu();
         self.status.teaching = self.teaching.is_some();
+        self.status.assistant_capture = self.assistant.is_some();
         self.updates.send_replace(self.status.clone());
     }
     fn fail(&mut self, error: anyhow::Error) {
-        self.status.phase = Phase::Error;
-        self.status.level = 0.0;
         let message = format!("{error:#}");
         eprintln!("Koe: {message}");
-        self.status.error = Some(message.clone());
         self.samples.clear();
+        self.status.level = 0.0;
+        if let Some(cap) = &mut self.assistant {
+            cap.done = true;
+            cap.error = Some(message);
+            self.status.phase = Phase::Idle;
+            self.status.error = None;
+            self.publish();
+            return;
+        }
+        self.status.phase = Phase::Error;
+        self.status.error = Some(message.clone());
         if self.config.output.notify && self.teaching.is_none() {
             desktop::notify("Dictation needs attention", message);
         }
@@ -93,6 +115,13 @@ impl State {
         if self.teaching.is_some() {
             audio.max_seconds = audio.max_seconds.min(vocabulary::MAX_CLIP_SECONDS);
             audio.silence_seconds = 0.0;
+        } else if let Some(cap) = &self.assistant {
+            if let Some(s) = cap.silence_seconds {
+                audio.silence_seconds = s.clamp(0.0, 30.0);
+            }
+            if let Some(m) = cap.max_seconds {
+                audio.max_seconds = m.clamp(1, 300);
+            }
         }
         let remaining = audio.max_seconds as usize * audio::RATE - self.samples.len();
         ensure!(remaining > 0, "recording has reached audio.max_seconds; stop to transcribe");
@@ -127,7 +156,7 @@ impl State {
         self.status.transcription_ms = None;
         self.inference = Some(tokio::spawn(async move { recognizer.transcribe(samples, cancel).await }));
         self.status.phase = Phase::Transcribing;
-        if self.config.output.notify && self.teaching.is_none() {
+        if self.config.output.notify && self.teaching.is_none() && self.assistant.is_none() {
             desktop::notify("Transcribing", "Recording stopped. Turning your speech into text…");
         }
         Ok(())
@@ -143,6 +172,7 @@ impl State {
         let _ = self.stop_capture().await;
         self.samples.clear();
         self.teaching = None;
+        self.assistant = None;
         if let Some(task) = self.playback.take() {
             task.abort();
         }
@@ -155,6 +185,7 @@ impl State {
     fn idle(&self) -> bool {
         matches!(self.status.phase, Phase::Idle | Phase::Error)
             && self.teaching.is_none()
+            && self.assistant.is_none()
             && self.capture.is_none()
             && self.inference.is_none()
             && self.delivery.is_none()
@@ -190,7 +221,9 @@ impl State {
         if let V::TeachStart { token, pack, word } = request {
             vocabulary::valid_id(&token)?;
             ensure!(
-                self.teaching.is_none() && matches!(self.status.phase, Phase::Idle | Phase::Error),
+                self.teaching.is_none()
+                    && self.assistant.is_none()
+                    && matches!(self.status.phase, Phase::Idle | Phase::Error),
                 "finish or cancel the current recording first"
             );
             let library = self.store.load()?;
@@ -280,6 +313,136 @@ impl State {
         }
         Ok(reply)
     }
+    async fn assistant_capture(&mut self, request: CaptureRequest) -> Result<CaptureReply> {
+        use CaptureRequest as C;
+        match request {
+            C::Start { token, silence_seconds, max_seconds } => {
+                vocabulary::valid_id(&token)?;
+                ensure!(
+                    self.teaching.is_none()
+                        && self.assistant.is_none()
+                        && matches!(self.status.phase, Phase::Idle | Phase::Error),
+                    "Koe is busy with another dictation session"
+                );
+                if self.config.engine.backend == crate::config::Backend::Local {
+                    ensure!(self.config.engine.model.is_file(), "there's no speech model yet; download one in Koe");
+                }
+                self.prepare_vocabulary()?;
+                self.samples.clear();
+                self.status.elapsed_ms = 0;
+                self.target = None;
+                self.assistant = Some(CaptureSession {
+                    token,
+                    silence_seconds,
+                    max_seconds,
+                    done: false,
+                    text: None,
+                    duration_ms: None,
+                    error: None,
+                    heartbeat: Instant::now(),
+                });
+                if let Err(error) = self.begin_capture() {
+                    self.assistant = None;
+                    return Err(error);
+                }
+                Ok(CaptureReply::default())
+            }
+            C::TranscribePcm { token, path } => {
+                use std::os::unix::fs::MetadataExt;
+                vocabulary::valid_id(&token)?;
+                ensure!(
+                    self.teaching.is_none()
+                        && self.assistant.is_none()
+                        && matches!(self.status.phase, Phase::Idle | Phase::Error),
+                    "Koe is busy with another dictation session"
+                );
+                if self.config.engine.backend == crate::config::Backend::Local {
+                    ensure!(self.config.engine.model.is_file(), "there's no speech model yet; download one in Koe");
+                }
+                let meta = std::fs::symlink_metadata(&path)
+                    .with_context(|| format!("cannot read PCM file {}", path.display()))?;
+                // SAFETY: geteuid has no preconditions and changes no state.
+                let uid = unsafe { libc::geteuid() };
+                ensure!(
+                    meta.is_file() && meta.uid() == uid && meta.len() <= MAX_ASSISTANT_PCM_BYTES,
+                    "PCM file must be a regular file owned by you and at most 4 MiB"
+                );
+                let raw = std::fs::read(&path)?;
+                let mut decoder = audio::PcmDecoder::default();
+                let samples = decoder.decode(&raw);
+                self.prepare_vocabulary()?;
+                self.samples = samples;
+                self.status.elapsed_ms = (self.samples.len() * 1000 / audio::RATE) as u64;
+                self.target = None;
+                self.assistant = Some(CaptureSession {
+                    token,
+                    silence_seconds: None,
+                    max_seconds: None,
+                    done: false,
+                    text: None,
+                    duration_ms: Some(self.status.elapsed_ms),
+                    error: None,
+                    heartbeat: Instant::now(),
+                });
+                if let Err(error) = self.recognize() {
+                    self.assistant = None;
+                    self.samples.clear();
+                    return Err(error);
+                }
+                Ok(CaptureReply::default())
+            }
+            C::Stop { token } => {
+                ensure!(
+                    self.assistant.as_ref().is_some_and(|c| c.token == token),
+                    "capture session ended or belongs to another caller"
+                );
+                self.assistant.as_mut().unwrap().heartbeat = Instant::now();
+                if matches!(self.status.phase, Phase::Recording | Phase::Paused)
+                    && let Err(e) = self.command(Action::Stop).await
+                {
+                    let duration_ms = Some(self.status.elapsed_ms);
+                    self.assistant = None;
+                    return Ok(CaptureReply { done: true, text: None, duration_ms, error: Some(format!("{e:#}")) });
+                }
+                let cap = self.assistant.as_ref().unwrap();
+                Ok(CaptureReply {
+                    done: cap.done,
+                    text: cap.text.clone(),
+                    duration_ms: cap.duration_ms,
+                    error: cap.error.clone(),
+                })
+            }
+            C::Poll { token } => {
+                ensure!(
+                    self.assistant.as_ref().is_some_and(|c| c.token == token),
+                    "capture session ended or belongs to another caller"
+                );
+                self.assistant.as_mut().unwrap().heartbeat = Instant::now();
+                let reply = {
+                    let cap = self.assistant.as_ref().unwrap();
+                    CaptureReply {
+                        done: cap.done,
+                        text: cap.text.clone(),
+                        duration_ms: cap.duration_ms,
+                        error: cap.error.clone(),
+                    }
+                };
+                if reply.done {
+                    self.assistant = None;
+                    self.publish();
+                }
+                Ok(reply)
+            }
+            C::Cancel { token } => {
+                ensure!(
+                    self.assistant.as_ref().is_some_and(|c| c.token == token),
+                    "capture session ended or belongs to another caller"
+                );
+                self.cancel().await;
+                Ok(CaptureReply { done: true, ..CaptureReply::default() })
+            }
+        }
+    }
     async fn command(&mut self, action: Action) -> Result<Option<String>> {
         let action = if action == Action::Toggle {
             match self.status.phase {
@@ -302,6 +465,7 @@ impl State {
         match action {
             Action::Start => {
                 ensure!(self.teaching.is_none(), "save or discard the teaching example first");
+                ensure!(self.assistant.is_none(), "assistant voice capture is active");
                 ensure!(matches!(self.status.phase, Phase::Idle | Phase::Error), "dictation is already active");
                 self.prepare_vocabulary()?;
                 self.samples.clear();
@@ -355,7 +519,9 @@ impl State {
             Action::CopyLast => desktop::copy(self.last.as_deref().context("no transcript in memory")?).await?,
             Action::PasteLast => {
                 ensure!(
-                    self.teaching.is_none() && matches!(self.status.phase, Phase::Idle | Phase::Error),
+                    self.teaching.is_none()
+                        && self.assistant.is_none()
+                        && matches!(self.status.phase, Phase::Idle | Phase::Error),
                     "finish or cancel dictation before pasting the last transcript"
                 );
                 let text = self.last.clone().context("no transcript in memory")?;
@@ -468,6 +634,7 @@ pub async fn run(config: Config, path: &Path, settings: Option<PathBuf>) -> Resu
         store: store.clone(),
         session_prompt: String::new(),
         teaching: None,
+        assistant: None,
         playback: None,
     };
     let tray_task = state.config.tray.enabled.then(|| {
@@ -509,8 +676,10 @@ pub async fn run(config: Config, path: &Path, settings: Option<PathBuf>) -> Resu
                     }
                 }
             }
-            _ = teaching_watchdog.tick(), if state.teaching.is_some() => {
-                if state.teaching.as_ref().is_some_and(|t| t.heartbeat.elapsed() > Duration::from_secs(8)) {
+            _ = teaching_watchdog.tick(), if state.teaching.is_some() || state.assistant.is_some() => {
+                if state.teaching.as_ref().is_some_and(|t| t.heartbeat.elapsed() > Duration::from_secs(8))
+                    || state.assistant.as_ref().is_some_and(|c| c.heartbeat.elapsed() > Duration::from_secs(60))
+                {
                     state.cancel().await;
                     state.publish();
                 }
@@ -538,16 +707,20 @@ pub async fn run(config: Config, path: &Path, settings: Option<PathBuf>) -> Resu
             }
             Some((request, reply, flushed)) = commands.recv() => {
                 let mut vocabulary = None;
+                let mut capture = None;
                 let action = request.action();
-                let polling = matches!(request.vocabulary_command(), Some(VocabularyRequest::TeachPoll { .. }));
+                let polling = matches!(request.vocabulary_command(), Some(VocabularyRequest::TeachPoll { .. }))
+                    || matches!(request.capture_command(), Some(CaptureRequest::Poll { .. }));
                 let result = match request.command {
                     RequestCommand::Vocabulary(command) => state.vocabulary(command).await.map(|result| { vocabulary = Some(result); None }),
+                    RequestCommand::Capture(command) => state.assistant_capture(command).await.map(|result| { capture = Some(result); None }),
                     RequestCommand::Control(action) => state.command(action).await,
                 };
                 // Read-only polling must not generate events or wake the shell.
                 if !polling && !matches!(action, Some(Action::Status | Action::Subscribe | Action::Last)) { state.publish(); }
                 let mut response = Response::status(state.status.clone());
                 response.vocabulary = vocabulary;
+                response.capture = capture;
                 match result {
                     Ok(text) => response.text = text,
                     Err(e) => { response.ok = false; response.error = Some(format!("{e:#}")); }
@@ -592,6 +765,22 @@ pub async fn run(config: Config, path: &Path, settings: Option<PathBuf>) -> Resu
                                 corrected, heard: text.trim().into(),
                                 duration_ms: state.status.elapsed_ms,
                             });
+                            state.status.phase = Phase::Idle;
+                            state.status.error = None;
+                            state.publish();
+                            continue;
+                        }
+                        if let Some(cap) = &mut state.assistant {
+                            let corrected = state.processor.apply(&text).trim().to_owned();
+                            if corrected.is_empty() {
+                                cap.error = Some("no speech recognized".into());
+                            } else if serde_json::to_vec(&corrected)?.len() > 48 * 1024 {
+                                cap.error = Some("encoded transcript exceeds 48 KiB".into());
+                            } else {
+                                cap.text = Some(corrected);
+                            }
+                            cap.duration_ms = Some(state.status.elapsed_ms);
+                            cap.done = true;
                             state.status.phase = Phase::Idle;
                             state.status.error = None;
                             state.publish();

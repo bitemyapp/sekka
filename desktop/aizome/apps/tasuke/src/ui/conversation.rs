@@ -9,7 +9,8 @@ use aizome_kit::{column, row};
 
 use super::READING;
 use super::cards;
-use crate::app::{ConvId, Conversation, ModelState, Msg, Page, Tasuke, Turn};
+use super::projects::{branch_badge, compact_path, selector_trigger};
+use crate::app::{ConvId, Conversation, ModelState, Msg, Page, ProjectPickerTarget, Tasuke, Turn};
 use crate::fold::{self, Row};
 use crate::markdown::view::{self as md, Look};
 use crate::transcript::Body;
@@ -26,7 +27,81 @@ pub(crate) fn look(role: Role, size: f64) -> Look<Msg> {
 
 pub fn view(app: &Tasuke, c: &Conversation) -> Element<Msg> {
     let body = if c.is_empty() { home(app, c) } else { transcript(app, c) };
-    column![container(body).width(Fill).height(Fill), composer_bar(app, c)].width(Fill).height(Fill).into()
+    if let Some(pbar) = project_bar(app, c) {
+        column![pbar, container(body).width(Fill).height(Fill), composer_bar(app, c)]
+            .width(Fill)
+            .height(Fill)
+            .into()
+    } else {
+        column![container(body).width(Fill).height(Fill), composer_bar(app, c)]
+            .width(Fill)
+            .height(Fill)
+            .into()
+    }
+}
+
+fn project_bar(app: &Tasuke, c: &Conversation) -> Option<Element<Msg>> {
+    if app.projects.is_empty() {
+        return None;
+    }
+    let id = c.id;
+    let target = ProjectPickerTarget::Conversation(id);
+    let open = app.project_picker.as_ref().is_some_and(|p| p.target == target);
+    let active_proj = c.project.as_deref().and_then(|pid| app.projects.iter().find(|p| p.id == pid));
+    let label = match active_proj {
+        Some(p) => p.name.clone(),
+        None => match &c.project {
+            Some(pid) => format!("@{pid}"),
+            None => "No project".to_owned(),
+        },
+    };
+    let mut items: Vec<Element<Msg>> = vec![
+        text("Project").size(12.0).weight(600.0).role(Role::Text3).into(),
+        selector_trigger(
+            &label,
+            c.project.is_some(),
+            open,
+            Msg::ProjectPickerOpen(target),
+            "project-selector-trigger",
+        ),
+    ];
+    if c.project.is_some() {
+        items.push(
+            icon_button(Icon::X)
+                .on_press(Msg::SetConversationProject(id, None))
+                .tooltip("Detach project from this conversation")
+                .id("project-selector-clear")
+                .into(),
+        );
+    }
+    items.push(spacer().into());
+    if let Some(proj) = active_proj
+        && let Some(first) = proj.paths.first()
+    {
+        items.push(text(compact_path(&first.path, 48)).size(11.5).role(Role::Text3).into());
+        if let Some(br) = &first.git_branch {
+            items.push(branch_badge(br));
+        }
+        if proj.paths.len() > 1 {
+            items.push(
+                text(format!("+{} more", proj.paths.len() - 1))
+                    .size(11.0)
+                    .role(Role::Text3)
+                    .into(),
+            );
+        }
+    }
+    Some(
+        column![
+            container(row_of(items).spacing(8.0).align(Align::Center).width(Fill))
+                .padding([7.0, 20.0])
+                .fill(Tone::Chrome)
+                .width(Fill),
+            divider().edge(Edge::Line),
+        ]
+        .width(Fill)
+        .into(),
+    )
 }
 
 /// What a suggestion is: the kind of help it shows.
@@ -247,7 +322,7 @@ fn item_view(app: &Tasuke, c: &Conversation, index: usize, answer: &Look<Msg>) -
         // what the model says between steps is narration.
         Body::Answer(a)
             if a.open
-                || c.turn.is_some() && index + 1 == items.len()
+                || c.is_busy() && index + 1 == items.len()
                 || items.get(index + 1).is_some_and(|n| !matches!(n.body, Body::User { .. })) =>
         {
             md::doc(&a.doc, answer)
@@ -262,14 +337,14 @@ fn item_view(app: &Tasuke, c: &Conversation, index: usize, answer: &Look<Msg>) -
         Body::Notice { level, text } => {
             let now = match items.get(index + 1).map(|i| &i.body) {
                 Some(Body::Error { .. }) => cards::NoticeNow::Failed,
-                None if c.turn.is_some() => cards::NoticeNow::Going,
+                None if c.is_busy() => cards::NoticeNow::Going,
                 _ => cards::NoticeNow::Over,
             };
             cards::notice(*level, text, now)
         }
         // Retry is offered on the last thing said, while nothing runs.
         Body::Error { text, retryable } => {
-            cards::error(c.id, text, *retryable && index + 1 == items.len() && c.turn.is_none())
+            cards::error(c.id, text, *retryable && index + 1 == items.len() && !c.is_busy())
         }
     }
 }
@@ -320,9 +395,61 @@ fn chip(app: &Tasuke) -> Element<Msg> {
         .into()
 }
 
+fn voice_target_control(app: &Tasuke, c: &Conversation) -> Option<Element<Msg>> {
+    if !app.voice.daemon_running && app.voice.voice_session.is_none() {
+        return None;
+    }
+    let id = c.id;
+    if app.is_voice_target(c) {
+        let badge = container(
+            row![icon(Icon::Mic).size(12.5).role(Role::Accent), text("Voice target").size(11.5).weight(600.0).role(Role::Accent)]
+                .spacing(5.0)
+                .align(Align::Center),
+        )
+        .padding([3.0, 8.0])
+        .border(Edge::Line);
+        let reset = button("New voice chat")
+            .compact()
+            .on_press(Msg::VoiceNewSession)
+            .tooltip("Clear this pin so your next voice turn starts a fresh conversation")
+            .id("voice-new-session");
+        Some(row![badge, reset].spacing(6.0).align(Align::Center).into())
+    } else if app.can_pin_for_voice(c) {
+        Some(
+            button("Use for voice")
+                .icon(Icon::Mic)
+                .compact()
+                .on_press(Msg::VoicePinConversation(id))
+                .tooltip("Pin Jarvis voice turns to continue this conversation")
+                .id("voice-pin-conversation")
+                .into(),
+        )
+    } else if app.voice.voice_session.is_some() {
+        Some(
+            button("New voice chat")
+                .icon(Icon::Mic)
+                .compact()
+                .on_press(Msg::VoiceNewSession)
+                .tooltip("Clear the pinned voice conversation so your next voice turn starts fresh")
+                .id("voice-new-session")
+                .into(),
+        )
+    } else {
+        Some(
+            row![
+                icon(Icon::Mic).size(12.0).role(Role::Text3),
+                text("Next voice turn starts here").size(11.5).role(Role::Text3),
+            ]
+            .spacing(5.0)
+            .align(Align::Center)
+            .into(),
+        )
+    }
+}
+
 fn composer_bar(app: &Tasuke, c: &Conversation) -> Element<Msg> {
     let id = c.id;
-    let busy = c.turn.is_some();
+    let busy = c.is_busy();
     let has_text = !c.draft.text().trim().is_empty();
     let placeholder = if c.is_empty() { "Ask anything, or describe what's wrong…" } else { "Reply…" };
     let field = composer(&c.draft)
@@ -339,19 +466,26 @@ fn composer_bar(app: &Tasuke, c: &Conversation) -> Element<Msg> {
         button("Send").icon(Icon::ArrowUp).primary().enabled(has_text).on_press(Msg::Send(id)).into()
     };
     let controls = row![
-        mode(c.act, "Act", "changes things after you say Run", "only looks and explains", move |on| Msg::Act(id, on)),
-        mode(c.desktop, "Desktop control", "can see and use the screen", "can't see or use the screen", move |on| {
-            Msg::Desktop(id, on)
+        mode(c.act, "Act", if c.auto_approve { "auto-runs" } else { "asks first" }, "only looks", move |on| {
+            Msg::Act(id, on)
         }),
+        mode(c.auto_approve, "Auto-run", "commands on", "asks", move |on| Msg::AutoApprove(id, on)),
+        mode(c.screen_vision, "Screen", "active window", "off", move |on| Msg::ScreenVision(id, on)),
+        mode(c.clipboard, "Clipboard", "reads", "off", move |on| Msg::Clipboard(id, on)),
+        mode(c.desktop, "Desktop", "mouse & keys", "off", move |on| Msg::Desktop(id, on)),
         spacer(),
         action,
     ]
-    .spacing(22.0)
+    .spacing(10.0)
     .padding([2.0, 10.0, 10.0, 14.0]);
     let field: Element<Msg> = Element::from(field).id("composer");
     let boxed = container(column![field, controls].width(Fill)).fill(Tone::Chrome).border(Edge::Line).width(Fill);
     let hint = text("Return sends · ⇧Return starts a new line").size(11.0).role(Role::Faint);
-    let under = row![chip(app), spacer(), hint].spacing(12.0);
+    let under: Element<Msg> = if let Some(voice_ctl) = voice_target_control(app, c) {
+        row![chip(app), voice_ctl, spacer(), hint].spacing(10.0).align(Align::Center).into()
+    } else {
+        row![chip(app), spacer(), hint].spacing(12.0).into()
+    };
     let _ = matches!(c.turn, Some(Turn::Script(_)));
     container(column![boxed, under].spacing(8.0).max_width(READING))
         .align_x(Align::Center)

@@ -9,9 +9,12 @@ mod conversation;
 mod first_run;
 mod memory;
 mod models;
+mod projects;
+mod tools;
+mod voice;
 
 use aizome_kit::prelude::*;
-use aizome_kit::widgets::layout::column as column_of;
+use aizome_kit::widgets::layout::{column as column_of, stack as stack_of};
 use aizome_kit::{column, row};
 
 use crate::app::{Connect, ConvId, Msg, Page, Tasuke};
@@ -33,11 +36,23 @@ pub fn view(app: &Tasuke) -> Element<Msg> {
             Some(c) => conversation::view(app, c),
             None => space(0.0),
         },
+        Page::Projects => projects::view(app),
         Page::Models => models::view(app),
         Page::Compare => compare::view(app),
         Page::Memory => memory::view(app),
+        Page::Voice => voice::view(app),
+        Page::Tools => tools::view(app),
     };
-    sidebar_layout(sidebar(app), container(page).fill(Tone::Surface).width(Fill).height(Fill)).first_size(248.0).into()
+    let content: Element<Msg> = container(page).fill(Tone::Surface).width(Fill).height(Fill).into();
+    let pane: Element<Msg> = if let Some(picker) = &app.project_picker {
+        stack_of(vec![content, projects::picker_overlay(app, picker)])
+            .width(Fill)
+            .height(Fill)
+            .into()
+    } else {
+        content
+    };
+    sidebar_layout(sidebar(app), pane).first_size(248.0).into()
 }
 
 fn brand(app: &Tasuke) -> Element<Msg> {
@@ -73,13 +88,16 @@ fn sidebar(app: &Tasuke) -> Element<Msg> {
         .map(|c| {
             let detail = if c.needs_you() {
                 "needs you".to_owned()
-            } else if c.turn.is_some() {
+            } else if c.is_busy() {
                 "working".to_owned()
+            } else if let Some(p) = &c.project {
+                format!("@{p}")
             } else {
                 clock.brief(c.updated)
             };
             let selected = current == Some(c.id);
-            conversation_item(c.id, &c.title, &detail, selected, c.needs_you())
+            let voice_pinned = app.is_voice_target(c);
+            conversation_item(c.id, &c.title, &detail, selected, c.needs_you(), voice_pinned)
         })
         .collect();
     let list: Element<Msg> = if items.is_empty() {
@@ -96,6 +114,11 @@ fn sidebar(app: &Tasuke) -> Element<Msg> {
     } else {
         String::new()
     };
+    let mut projects_nav =
+        sidebar_item(Icon::FolderGit, "Projects", app.page == Page::Projects).on_press(Msg::Show(Page::Projects));
+    if !app.projects.is_empty() {
+        projects_nav = projects_nav.detail(app.projects.len().to_string());
+    }
     let mut models = sidebar_item(Icon::Cpu, "Models", app.page == Page::Models).on_press(Msg::Show(Page::Models));
     if !models_detail.is_empty() {
         models = models.detail(models_detail);
@@ -103,6 +126,20 @@ fn sidebar(app: &Tasuke) -> Element<Msg> {
     let memory = sidebar_item(Icon::NotebookPen, "Memory", app.page == Page::Memory)
         .on_press(Msg::Show(Page::Memory))
         .detail(app.notes.len().to_string());
+    let mut voice = sidebar_item(Icon::Mic, "Voice & HUD", app.page == Page::Voice).on_press(Msg::Show(Page::Voice));
+    if app.voice.daemon_running {
+        let detail = if app.voice.voice_state != "Idle" {
+            app.voice.voice_state.to_ascii_lowercase()
+        } else {
+            "on".to_owned()
+        };
+        voice = voice.detail(detail);
+    }
+    let mut tools_nav =
+        sidebar_item(Icon::SlidersHorizontal, "Tools", app.page == Page::Tools).on_press(Msg::Show(Page::Tools));
+    if app.tools_panel.auto_approve_default {
+        tools_nav = tools_nav.detail("auto");
+    }
     column![
         brand(app),
         divider().edge(Edge::Line),
@@ -110,7 +147,9 @@ fn sidebar(app: &Tasuke) -> Element<Msg> {
         aizome_kit::caption("Conversations"),
         list,
         divider().edge(Edge::Line),
-        container(column![models, memory].spacing(1.0).width(Fill)).padding([6.0, 6.0, 8.0, 6.0]).width(Fill),
+        container(column![projects_nav, models, tools_nav, voice, memory].spacing(1.0).width(Fill))
+            .padding([6.0, 6.0, 8.0, 6.0])
+            .width(Fill),
     ]
     .width(Fill)
     .height(Fill)
@@ -118,11 +157,24 @@ fn sidebar(app: &Tasuke) -> Element<Msg> {
 }
 
 /// A conversation in the list: its title, and when, or that it waits.
-fn conversation_item(id: ConvId, title: &str, detail: &str, selected: bool, waits: bool) -> Element<Msg> {
-    let item = sidebar_item(None, title.to_owned(), selected)
+fn conversation_item(
+    id: ConvId,
+    title: &str,
+    detail: &str,
+    selected: bool,
+    waits: bool,
+    voice_pinned: bool,
+) -> Element<Msg> {
+    let item = sidebar_item(voice_pinned.then_some(Icon::Mic), title.to_owned(), selected)
         .detail(detail.to_owned())
         .on_press(Msg::Show(Page::Conversation(id)));
-    let el: Element<Msg> = if waits { tooltip(item, "A command is waiting for your answer") } else { item.into() };
+    let el: Element<Msg> = if waits {
+        tooltip(item, "A command is waiting for your answer")
+    } else if voice_pinned {
+        tooltip(item, "Pinned for Jarvis voice turns")
+    } else {
+        item.into()
+    };
     el.key(id.0)
 }
 

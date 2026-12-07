@@ -550,14 +550,35 @@ impl Keyboard {
         let mut rows: Vec<form::Row<Msg>> = custom
             .into_iter()
             .map(|(c, a)| {
-                let mut caps = row![].spacing(3.0).align(Align::Center);
-                for g in c.glyphs() {
-                    caps = caps.push(keycap(g));
-                }
-                caps = caps.push(space(6.0)).push(
-                    icon_button(Icon::Minus).toolbar().on_press(Msg::RemoveCommand(c.to_config())).tooltip("Remove"),
-                );
-                form::row(keys::command_label(a.trim_start_matches("spawn ")), caps)
+                let label = keys::command_label(a.trim_start_matches("spawn "));
+                let control: Element<Msg> = if self.recording.as_deref() == Some(a.as_str()) {
+                    row![
+                        record::recorder(Msg::Recorded, Msg::RecordCancel, Msg::RecordClear).id("recorder"),
+                        button("Cancel").compact().on_press(Msg::RecordCancel),
+                    ]
+                    .spacing(6.0)
+                    .align(Align::Center)
+                    .into()
+                } else {
+                    let mut caps = row![].spacing(3.0).align(Align::Center);
+                    for g in c.glyphs() {
+                        caps = caps.push(keycap(g));
+                    }
+                    row![
+                        crate::widgets::press(caps)
+                            .style(crate::widgets::PressStyle::Plain)
+                            .padding([3.0, 4.0])
+                            .on_press(Msg::Record(a.clone()))
+                            .named(format!("Change {label}"))
+                            .id(format!("rebind-{a}")),
+                        space(2.0),
+                        icon_button(Icon::Minus).toolbar().on_press(Msg::RemoveCommand(c.to_config())).tooltip("Remove"),
+                    ]
+                    .spacing(4.0)
+                    .align(Align::Center)
+                    .into()
+                };
+                form::row(label, control)
                     .leading(icon(Icon::SquareTerminal).size(16.0).role(Role::Text3))
                     .compact()
             })
@@ -1194,11 +1215,16 @@ impl Pane for Keyboard {
                 match map.get(&chord) {
                     Some(other) if *other == action => {}
                     Some(other) => {
-                        let other_label = keys::sections(9)
-                            .into_iter()
-                            .flat_map(|s| s.actions)
-                            .find(|(a, _)| a == other)
-                            .map_or_else(|| other.clone(), |(_, l)| l);
+                        let other_label = other
+                            .strip_prefix("spawn ")
+                            .map(keys::command_label)
+                            .unwrap_or_else(|| {
+                                keys::sections(9)
+                                    .into_iter()
+                                    .flat_map(|s| s.actions)
+                                    .find(|(a, _)| a == other)
+                                    .map_or_else(|| other.clone(), |(_, l)| l)
+                            });
                         cx.confirm(Confirm::new(
                             format!("{} is “{other_label}”", chord.glyphs().concat()),
                             format!(

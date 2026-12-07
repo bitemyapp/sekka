@@ -4,7 +4,7 @@
 //! and the origins a person can hide.
 
 use aizome_kit::prelude::*;
-use aizome_kit::widgets::layout::column as column_of;
+use aizome_kit::widgets::layout::{column as column_of, row as row_of};
 use aizome_kit::{column, row};
 
 use tasuke_models::{Bytes, CloudModelRef, CloudProvider, ModelId};
@@ -152,17 +152,18 @@ fn section(app: &Tasuke, s: &Section) -> Element<Msg> {
         .spacing(2.0)
         .into(),
     ];
-    match s.cards.split_first() {
-        None => {
-            parts.push(text("Nothing in the catalog fits this computer for this.").size(12.5).role(Role::Text3).into())
+    if s.cards.is_empty() {
+        parts.push(text("Nothing in the catalog fits this computer for this.").size(12.5).role(Role::Text3).into());
+    } else {
+        let lead = s.cards.iter().take_while(|c| c.curated).count().max(1);
+        let (recommended, rest) = s.cards.split_at(lead);
+        for c in recommended {
+            parts.push(card(app, c, true));
         }
-        Some((first, rest)) => {
-            parts.push(card(app, first, true));
-            if !rest.is_empty() {
-                parts.push(aizome_kit::caption(format!("Also fits · {}", rest.len())));
-                for c in rest {
-                    parts.push(card(app, c, false));
-                }
+        if !rest.is_empty() {
+            parts.push(aizome_kit::caption(format!("Also fits · {}", rest.len())));
+            for c in rest {
+                parts.push(card(app, c, false));
             }
         }
     }
@@ -310,10 +311,42 @@ fn accounts(app: &Tasuke) -> Element<Msg> {
             Account::Connected { hint, from_env: true } => {
                 (format!("Connected · key {hint}, from {}", p.env_var()), Role::Text2)
             }
+            Account::Subscription { label, plan_usage: true, api_key_hint: Some(hint) } => {
+                (format!("Connected · ChatGPT subscription ({label}) · API key {hint}"), Role::Text2)
+            }
+            Account::Subscription { label, plan_usage: true, api_key_hint: None } => {
+                (format!("Connected · ChatGPT subscription ({label})"), Role::Text2)
+            }
+            Account::Subscription { label, plan_usage: false, .. } => {
+                (format!("Signed in ({label}) · ChatGPT plan usage not enabled"), Role::Warning)
+            }
         };
         let control: Element<Msg> = match account {
             Account::Connected { from_env: false, .. } => button("Disconnect").on_press(Msg::Disconnect(p)).into(),
             Account::Connected { from_env: true, .. } => space(0.0),
+            Account::Subscription { plan_usage: true, api_key_hint, .. } => {
+                let mut btns: Vec<Element<Msg>> = Vec::new();
+                if api_key_hint.is_none() {
+                    btns.push(
+                        button("API key…").icon(Icon::KeyRound).compact().on_press(Msg::Connect(p, None)).into(),
+                    );
+                }
+                btns.push(
+                    button("Usage & Limits")
+                        .icon(Icon::ExternalLink)
+                        .compact()
+                        .on_press(Msg::OpenLink(tasuke_models::chatgpt::CHATGPT_USAGE_SETTINGS_URL.into()))
+                        .into(),
+                );
+                btns.push(button("Sign out").on_press(Msg::Disconnect(p)).into());
+                row_of(btns).spacing(6.0).into()
+            }
+            Account::Subscription { plan_usage: false, .. } => row![
+                button("Enable Plan Usage").primary().compact().on_press(Msg::ConnectChatGpt(true)),
+                button("Sign out").on_press(Msg::Disconnect(p)),
+            ]
+            .spacing(6.0)
+            .into(),
             _ => button("Connect…").icon(Icon::Cloud).on_press(Msg::Connect(p, None)).into(),
         };
         blocks.push(
@@ -332,7 +365,9 @@ fn accounts(app: &Tasuke) -> Element<Msg> {
         if !account.connected() {
             continue;
         }
+        let mut shown_ids: std::collections::HashSet<&str> = std::collections::HashSet::new();
         for c in models.catalog.cloud.iter().filter(|c| c.provider == p) {
+            shown_ids.insert(c.id.as_str());
             let r = CloudModelRef { provider: p, id: c.id.clone() };
             let use_it: Element<Msg> = if models.cloud.as_ref() == Some(&r) {
                 tag("In use", Role::Success)
@@ -356,6 +391,36 @@ fn accounts(app: &Tasuke) -> Element<Msg> {
                 .width(Fill)
                 .into(),
             );
+        }
+        if p == CloudProvider::OpenAi {
+            for m in &models.openai_models {
+                if shown_ids.contains(m.id.as_str()) {
+                    continue;
+                }
+                let r = CloudModelRef { provider: p, id: m.id.clone() };
+                let use_it: Element<Msg> = if models.cloud.as_ref() == Some(&r) {
+                    tag("In use", Role::Success)
+                } else {
+                    button("Use").compact().on_press(Msg::UseCloud(r.clone())).into()
+                };
+                let mut facts = String::from("Available on your OpenAI plan");
+                if let Some(s) = models.speeds.get(&r.key()) {
+                    facts.push_str(&format!(" · {:.0} tokens/s, timed here", s.decode));
+                }
+                blocks.push(
+                    row![
+                        space(26.0),
+                        text(m.name.clone()).size(12.5),
+                        text(facts).size(12.0).role(Role::Text3),
+                        spacer(),
+                        use_it,
+                    ]
+                    .spacing(10.0)
+                    .align(Align::Center)
+                    .width(Fill)
+                    .into(),
+                );
+            }
         }
     }
     blocks.push(

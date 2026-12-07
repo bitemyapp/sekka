@@ -6,10 +6,12 @@ use tasuke_window::app::{FIXTURES, Tasuke};
 
 fn help() -> String {
     format!(
-        "Usage: aizome-tasuke [--fixture NAME]\n\n\
+        "Usage: aizome-tasuke [--fixture NAME | --hud [--socket PATH]]\n\n\
          Tasuke 助: Sekka's private assistant, running on this computer.\n\n\
          \x20 --fixture NAME   show made-up data instead of this computer's; NAME is one of\n\
          \x20                  {}\n\
+         \x20 --hud            run the click-through Jarvis voice/status overlay\n\
+         \x20 --socket PATH    override tasuke-daemon socket path (with --hud)\n\
          \x20 -h, --help       show this\n",
         FIXTURES.join(", ")
     )
@@ -20,6 +22,11 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "-h" || a == "--help") {
         print!("{}", help());
+        return;
+    }
+    if args.iter().any(|a| a == "--hud") {
+        let socket = args.windows(2).find(|w| w[0] == "--socket").map(|w| std::path::PathBuf::from(&w[1]));
+        run_hud(socket);
         return;
     }
     let fixture = args.windows(2).find(|w| w[0] == "--fixture").map(|w| w[1].clone());
@@ -34,6 +41,17 @@ fn main() {
         None => live(),
     };
     aizome_kit::run(app);
+}
+
+#[cfg(feature = "live")]
+fn run_hud(socket: Option<std::path::PathBuf>) {
+    aizome_kit::run(tasuke_window::hud::HudApp::new(socket));
+}
+
+#[cfg(not(feature = "live"))]
+fn run_hud(_socket: Option<std::path::PathBuf>) {
+    eprintln!("aizome-tasuke was built without the `live` feature; --hud is unavailable");
+    std::process::exit(2);
 }
 
 #[cfg(feature = "live")]

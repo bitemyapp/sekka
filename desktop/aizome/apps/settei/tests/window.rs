@@ -234,6 +234,35 @@ fn a_command_of_ones_own_gets_keys() {
 }
 
 #[test]
+fn tasuke_voice_shortcut_is_labelled_and_rebound_inline_in_settei() {
+    use aizome_kit::sidestep_ui::{Key, Modifiers, NamedKey};
+    let dir = common::temp_dir("tasuke-rebind");
+    let path = dir.join("settings.toml");
+    std::fs::write(
+        &path,
+        "[keys.bindings]\n\"Alt+Super+T\" = \"spawn tasuke voice toggle\"\n",
+    )
+    .unwrap();
+    let mut h = aizome_kit::testing::Harness::new(settei::Settei::sample(
+        path.clone(),
+        settei::Start::parse("keyboard.commands"),
+    ));
+    let w = h.window();
+    h.resize(w, aizome_kit::layout::Size::new(940.0, 1180.0));
+    assert!(h.texts(w).iter().any(|t| t == "Tasuke push-to-talk"), "{:?}", h.texts(w));
+    let btn = h
+        .find_id(w, "rebind-spawn tasuke voice toggle")
+        .expect("rebind button for Tasuke push-to-talk");
+    h.click(w, btn.center());
+    assert_eq!(h.focused_name(w).as_deref(), Some("recorder"));
+    h.key(w, Key::Named(NamedKey::Pause), Modifiers::NONE);
+    h.program().shared.flush();
+    let saved = std::fs::read_to_string(&path).unwrap();
+    assert!(saved.contains("Pause = \"spawn tasuke voice toggle\""), "{saved}");
+    assert!(!saved.contains("Alt+Super+T"), "{saved}");
+}
+
+#[test]
 fn a_desk_name_is_kept_when_the_focus_moves_on() {
     let (mut h, path) = common::open("deskblur", "desktop");
     let w = h.window();

@@ -72,10 +72,10 @@ impl Chord {
         self.ctrl || self.alt || self.shift || self.logo
     }
 
-    /// A key that works without a modifier (function, media, Print).
+    /// A key that works without a modifier (function, media, Print, Pause, etc.).
     pub fn stands_alone(&self) -> bool {
         self.key.starts_with("XF86")
-            || self.key == "Print"
+            || matches!(self.key.as_str(), "Print" | "Pause" | "Scroll_Lock" | "Insert" | "Menu")
             || (self.key.starts_with('F') && self.key[1..].parse::<u8>().is_ok())
     }
 }
@@ -96,6 +96,10 @@ fn canonical_key(k: &str) -> String {
         "bracketright" | "]" => "bracketright".into(),
         "escape" | "esc" => "Escape".into(),
         "print" => "Print".into(),
+        "pause" => "Pause".into(),
+        "scroll_lock" | "scrolllock" => "Scroll_Lock".into(),
+        "insert" => "Insert".into(),
+        "menu" => "Menu".into(),
         "backspace" => "BackSpace".into(),
         "delete" => "Delete".into(),
         "home" => "Home".into(),
@@ -124,6 +128,10 @@ pub fn key_label(k: &str) -> String {
         "Escape" => "⎋".into(),
         "BackSpace" => "⌫".into(),
         "Print" => "Print".into(),
+        "Pause" => "Pause".into(),
+        "Scroll_Lock" => "Scroll Lock".into(),
+        "Insert" => "Insert".into(),
+        "Menu" => "Menu".into(),
         "XF86AudioRaiseVolume" => "Volume Up".into(),
         "XF86AudioLowerVolume" => "Volume Down".into(),
         "XF86AudioMute" => "Mute".into(),
@@ -277,12 +285,14 @@ pub fn sections(desks: usize) -> Vec<Section> {
 }
 
 /// A command on a key of one's own, as the list names it: what it does,
-/// for the ones Aizome's apps give themselves (Koe's dictation, which
-/// it binds when it's turned on), else the command itself.
+/// for the ones Aizome's apps give themselves (Koe's dictation and Tasuke's
+/// push-to-talk), else the command itself.
 pub fn command_label(command: &str) -> String {
     match command {
         "aizome-koe record toggle" => "Start or stop dictation".into(),
         "aizome-koe record cancel" => "Cancel dictation".into(),
+        "tasuke voice toggle" => "Tasuke push-to-talk".into(),
+        "tasuke voice interrupt" => "Silence Tasuke".into(),
         other => other.to_owned(),
     }
 }
@@ -355,6 +365,10 @@ pub fn from_key(ev: &KeyEvent) -> Option<Chord> {
             NamedKey::PageUp => "Page_Up".to_owned(),
             NamedKey::PageDown => "Page_Down".to_owned(),
             NamedKey::PrintScreen => "Print".to_owned(),
+            NamedKey::Insert => "Insert".to_owned(),
+            NamedKey::Pause => "Pause".to_owned(),
+            NamedKey::ScrollLock => "Scroll_Lock".to_owned(),
+            NamedKey::Menu => "Menu".to_owned(),
             NamedKey::F(n) => format!("F{n}"),
             _ => return None,
         },
@@ -455,5 +469,24 @@ mod tests {
                 assert!(!chords_for(&map, a).is_empty(), "{a} has no default chord");
             }
         }
+    }
+
+    #[test]
+    fn tasuke_commands_and_standalone_keys_are_labelled_and_rebindable() {
+        assert_eq!(command_label("tasuke voice toggle"), "Tasuke push-to-talk");
+        assert_eq!(command_label("tasuke voice interrupt"), "Silence Tasuke");
+        for key in ["Pause", "Scroll_Lock", "Insert", "Menu", "F13"] {
+            let c = Chord::parse(key).unwrap();
+            assert!(c.stands_alone(), "{key} should stand alone");
+            assert_eq!(c.to_config(), key);
+        }
+        let mut o = BTreeMap::new();
+        o.insert("Super+Alt+T".to_owned(), "spawn tasuke voice toggle".to_owned());
+        let mut map = effective(&o);
+        let replaced = rebind(&mut map, "spawn tasuke voice toggle", Chord::parse("Pause").unwrap());
+        assert_eq!(replaced, None);
+        let next = overrides_for(&map);
+        assert_eq!(next.get("Pause").map(String::as_str), Some("spawn tasuke voice toggle"));
+        assert!(!next.contains_key("Super+Alt+T"));
     }
 }

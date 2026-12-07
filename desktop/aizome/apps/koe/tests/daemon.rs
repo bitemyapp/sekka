@@ -2,7 +2,7 @@ use koe::{
     app::{Koe, Page, Paths},
     config::{Backend, Config, OutputMode},
     ipc,
-    protocol::{Action, Phase, Request, Response, VocabularyRequest as V},
+    protocol::{Action, CaptureRequest as C, Phase, Request, Response, VocabularyRequest as V},
     service::Service,
 };
 use std::{
@@ -126,6 +126,9 @@ impl Harness {
     }
     async fn vocabulary(&self, command: V) -> Response {
         ipc::request(&self.socket, &Request::vocabulary(command)).await.unwrap()
+    }
+    async fn capture(&self, command: C) -> Response {
+        ipc::request(&self.socket, &Request::capture(command)).await.unwrap()
     }
     fn vocabulary_root(&self) -> PathBuf {
         self._dir.path().join("data/aizome/koe/vocabulary")
@@ -941,4 +944,80 @@ async fn starting_again_with_usual_settings_stops_a_recording_service_first() {
     .expect("the service never stopped");
     assert!(ipc::request(&h.socket, &Request::new(Action::Status)).await.is_err());
     assert!(!Config::load(&h.config).unwrap().enabled);
+}
+
+#[tokio::test]
+async fn assistant_capture_records_and_transcribes_without_delivering() {
+    let (endpoint, server) = http_server(Duration::ZERO, r#"{"text":"Check seka status."}"#).await;
+    let h = Harness::configured(endpoint, None, |config| config.output.mode = OutputMode::Clipboard).await;
+    let token = "tasuke-ptt-1".to_string();
+    let started = h
+        .capture(C::Start { token: token.clone(), silence_seconds: Some(0.0), max_seconds: Some(15) })
+        .await;
+    assert!(started.ok, "{:?}", started.error);
+    assert!(started.status.assistant_capture);
+    // Normal dictation and wrong-owner capture commands are rejected while owned.
+    assert!(!h.call(Action::Start).await.ok);
+    assert!(!h.capture(C::Stop { token: "wrong-owner".into() }).await.ok);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while h.call(Action::Status).await.status.elapsed_ms < 1000 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(h.capture(C::Stop { token: token.clone() }).await.ok);
+    let reply = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let r = h.capture(C::Poll { token: token.clone() }).await;
+            assert!(r.ok, "{:?}", r.error);
+            if let Some(cap) = r.capture
+                && cap.done
+            {
+                return cap;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(reply.text.as_deref(), Some("Check Sekka status."));
+    assert!(reply.error.is_none());
+    // Polling a finished capture clears the session and never touches clipboard or last.
+    assert!(!h.call(Action::Status).await.status.assistant_capture);
+    assert!(!h.call(Action::Last).await.ok);
+    assert!(!h.clipboard.exists());
+    let _ = server.await.unwrap();
+}
+
+#[tokio::test]
+async fn assistant_capture_transcribe_pcm_reuses_resident_recognizer() {
+    let (endpoint, server) = http_server(Duration::ZERO, r#"{"text":"Hey Tasuke check seka."}"#).await;
+    let h = Harness::configured(endpoint, None, |config| config.output.mode = OutputMode::Clipboard).await;
+    let pcm = h._dir.path().join("wake.pcm");
+    let samples: Vec<u8> =
+        (0..16000).flat_map(|i| if i % 2 == 0 { 6000_i16 } else { -6000_i16 }.to_ne_bytes()).collect();
+    fs::write(&pcm, samples).unwrap();
+
+    let token = "tasuke-wake-1".to_string();
+    let started = h.capture(C::TranscribePcm { token: token.clone(), path: pcm }).await;
+    assert!(started.ok, "{:?}", started.error);
+    let reply = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let r = h.capture(C::Poll { token: token.clone() }).await;
+            assert!(r.ok, "{:?}", r.error);
+            if let Some(cap) = r.capture
+                && cap.done
+            {
+                return cap;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(reply.text.as_deref(), Some("Hey Tasuke check Sekka."));
+    assert!(!h.call(Action::Status).await.status.assistant_capture);
+    assert!(!h.clipboard.exists());
+    let _ = server.await.unwrap();
 }

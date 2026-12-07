@@ -147,3 +147,365 @@ fn a_check_up_looks_at_a_dozen_things_and_reports_problems_first() {
     assert!(lines[1].starts_with('✕') && lines[2].starts_with('⚠') && lines[3].starts_with('✓'));
     assert!(lines.iter().filter(|l| l.starts_with(char::is_numeric)).count() <= 3, "at most three fixes");
 }
+
+#[test]
+fn voice_and_memory_pages_expose_jarvis_controls() {
+    let mut h = harness("voice");
+    let w = h.window();
+    assert!(h.texts(w).iter().any(|t| t == "Voice & HUD"), "{:?}", h.texts(w));
+    assert!(h.texts(w).iter().any(|t| t.contains("Kokoro (local neural)")), "{:?}", h.texts(w));
+    h.send(Msg::VoiceTrigger(2));
+    assert_eq!(h.program().voice.trigger, 2);
+    h.send(Msg::VoiceChimeStyle(2));
+    assert_eq!(h.program().voice.chime_style, 2);
+    h.send(Msg::VoiceChimeVolume(2));
+    assert_eq!(h.program().voice.chime_volume_index, 2);
+    h.send(Msg::VoiceTestChime(true));
+    assert!(h.program().voice.notice.as_deref().is_some_and(|n| n.contains("start listening chime")));
+    h.send(Msg::VoiceKokoroSpeaker("bm_george".into()));
+    assert_eq!(h.program().voice.kokoro_voice, "bm_george");
+    h.send(Msg::VoiceSpeakTest);
+    assert!(h.program().voice.notice.as_deref().is_some_and(|n| n.contains("bm_george")));
+
+    // Record a standalone Push-to-Talk key (Pause), hit a conflict with Interrupt, replace, and clear.
+    assert!(h.texts(w).iter().any(|t| t == "KEYBOARD SHORTCUTS"), "{:?}", h.texts(w));
+    assert_eq!(h.program().voice.shortcuts.push_to_talk.as_deref(), Some("Alt+Super+T"));
+    h.send(Msg::VoiceRecordShortcut(tasuke_window::shortcuts::ShortcutAction::PushToTalk));
+    assert_eq!(h.focused_name(w).as_deref(), Some("voice-shortcut-recorder"));
+    h.key(w, aizome_kit::sidestep_ui::Key::Named(aizome_kit::sidestep_ui::NamedKey::Pause), aizome_kit::sidestep_ui::Modifiers::NONE);
+    assert_eq!(h.program().voice.shortcuts.push_to_talk.as_deref(), Some("Pause"));
+    // Attempting to bind Push-to-Talk onto Interrupt's chord shows inline conflict confirmation.
+    h.send(Msg::VoiceRecordShortcut(tasuke_window::shortcuts::ShortcutAction::PushToTalk));
+    h.key(
+        w,
+        aizome_kit::sidestep_ui::Key::Character("s".into()),
+        aizome_kit::sidestep_ui::Modifiers::ALT | aizome_kit::sidestep_ui::Modifiers::SUPER,
+    );
+    assert!(h.program().voice.shortcut_conflict.is_some());
+    assert!(h.texts(w).iter().any(|t| t == "Replace"), "{:?}", h.texts(w));
+    h.send(Msg::VoiceShortcutConfirmReplace);
+    assert_eq!(h.program().voice.shortcuts.push_to_talk.as_deref(), Some("Alt+Super+S"));
+    assert_eq!(h.program().voice.shortcuts.interrupt, None);
+    h.send(Msg::VoiceShortcutClear(tasuke_window::shortcuts::ShortcutAction::PushToTalk));
+    assert_eq!(h.program().voice.shortcuts.push_to_talk, None);
+
+    // Explicit voice target pinning: switching between conversations never hijacks the pin.
+    let convs: Vec<_> = h.program().recent().iter().map(|c| c.id).collect();
+    assert!(convs.len() >= 2, "voice fixture should have existing conversations");
+    let first = convs[0];
+    let second = convs[1];
+    h.send(Msg::Show(Page::Conversation(first)));
+    assert!(h.texts(w).iter().any(|t| t == "Use for voice"), "{:?}", h.texts(w));
+    h.send(Msg::VoicePinConversation(first));
+    assert!(h.program().is_voice_target(h.program().conversation(first).unwrap()));
+    assert!(h.texts(w).iter().any(|t| t == "Voice target"), "{:?}", h.texts(w));
+    // Reading another conversation leaves the pin untouched on `first`.
+    h.send(Msg::Show(Page::Conversation(second)));
+    assert!(h.program().is_voice_target(h.program().conversation(first).unwrap()));
+    assert!(!h.program().is_voice_target(h.program().conversation(second).unwrap()));
+    assert!(h.texts(w).iter().any(|t| t == "Use for voice"), "{:?}", h.texts(w));
+    // Composer Clipboard toggle starts off and syncs with Voice & HUD.
+    assert!(!h.program().conversation(second).unwrap().clipboard);
+    h.send(Msg::Clipboard(second, true));
+    assert!(h.program().conversation(second).unwrap().clipboard);
+    assert!(h.program().voice.clipboard);
+    assert!(h.texts(w).iter().any(|t| t == "reads"), "{:?}", h.texts(w));
+    // Voice & HUD page shows the pinned target, Clipboard access, and clears target on New Voice Chat.
+    h.send(Msg::Show(Page::Voice));
+    assert!(h.texts(w).iter().any(|t| t.starts_with("Voice target:")), "{:?}", h.texts(w));
+    assert!(h.texts(w).iter().any(|t| t == "Clipboard access"), "{:?}", h.texts(w));
+    h.send(Msg::VoiceClipboard(false));
+    assert!(!h.program().voice.clipboard);
+    assert!(!h.program().conversation(second).unwrap().clipboard);
+    h.send(Msg::VoiceNewSession);
+    assert!(h.program().voice.voice_session.is_none());
+
+    h.send(Msg::Show(Page::Memory));
+    let before = h.program().notes.len();
+    h.send(Msg::MemoryDraft("Prefers Frost spec for leveling".into()));
+    h.send(Msg::MemoryAdd);
+    assert_eq!(h.program().notes.len(), before + 1);
+    h.send(Msg::MemorySearch("Frost spec".into()));
+    assert!(h.texts(w).iter().any(|t| t.contains("Prefers Frost spec")), "{:?}", h.texts(w));
+    h.send(Msg::MemorySaveSnapshot);
+    assert_eq!(h.program().snapshots.len(), 1);
+    assert!(h.texts(w).iter().any(|t| t.contains("manual-snapshot-1.db")), "{:?}", h.texts(w));
+
+    // Projects page: pick a folder via Hako picker, save a project, edit it, start a project chat, and filter Memory.
+    h.send(Msg::Show(Page::Projects));
+    assert!(h.texts(w).iter().any(|t| t == "Add your first project"), "{:?}", h.texts(w));
+    assert!(h.texts(w).iter().any(|t| t == "Choose Folder in Hako…"), "{:?}", h.texts(w));
+    h.send(Msg::ProjectPickFolders(tasuke_window::app::PickFolderTarget::Draft));
+    assert!(h.program().project_editor_open);
+    assert_eq!(h.program().project_draft_name, "Wow Quest Pilot");
+    assert_eq!(h.program().project_draft_folders.len(), 1);
+    h.send(Msg::ProjectDraftName("WoW Quest Pilot".into()));
+    h.send(Msg::ProjectDraftDesc("Classic WoW leveling addons".into()));
+    h.send(Msg::ProjectCreate);
+    assert!(!h.program().project_editor_open);
+    assert_eq!(h.program().projects.len(), 1);
+    assert_eq!(h.program().projects[0].id, "wow-quest-pilot");
+    assert!(h.texts(w).iter().any(|t| t == "WoW Quest Pilot"), "{:?}", h.texts(w));
+
+    h.send(Msg::ProjectEdit("wow-quest-pilot".into()));
+    assert!(h.program().project_editor_open);
+    assert_eq!(h.program().project_editing_id.as_deref(), Some("wow-quest-pilot"));
+    h.send(Msg::ProjectCancelEdit);
+    assert!(!h.program().project_editor_open);
+
+    h.send(Msg::NewProjectConversation("wow-quest-pilot".into()));
+    let Page::Conversation(pconv) = h.program().page else { panic!("expected project conversation") };
+    assert_eq!(h.program().conversation(pconv).unwrap().project.as_deref(), Some("wow-quest-pilot"));
+    assert!(h.texts(w).iter().any(|t| t == "Project"), "{:?}", h.texts(w));
+
+    // Adding a project-scoped note on Memory and filtering to @wow-quest-pilot works.
+    h.send(Msg::Show(Page::Memory));
+    h.send(Msg::MemorySearch(String::new()));
+    h.send(Msg::MemoryDraftProject(Some("wow-quest-pilot".into())));
+    h.send(Msg::MemoryDraft("Stockades addon uses SavedVariables".into()));
+    h.send(Msg::MemoryAdd);
+    h.send(Msg::MemoryScopeFilter(Some("wow-quest-pilot".into())));
+    assert!(h.texts(w).iter().any(|t| t.contains("Stockades addon")), "{:?}", h.texts(w));
+    assert!(!h.texts(w).iter().any(|t| t.contains("Prefers Frost spec")), "{:?}", h.texts(w));
+
+    // Composer Auto-run toggle + Tools & Permissions settings page.
+    h.send(Msg::Show(Page::Conversation(pconv)));
+    h.send(Msg::Act(pconv, false));
+    assert!(!h.program().conversation(pconv).unwrap().act);
+    assert!(!h.program().conversation(pconv).unwrap().auto_approve);
+    h.send(Msg::AutoApprove(pconv, true));
+    assert!(h.program().conversation(pconv).unwrap().act);
+    assert!(h.program().conversation(pconv).unwrap().auto_approve);
+    h.send(Msg::Act(pconv, false));
+    assert!(!h.program().conversation(pconv).unwrap().auto_approve);
+
+    h.send(Msg::Show(Page::Tools));
+    assert!(h.texts(w).iter().any(|t| t == "Tools & Permissions"), "{:?}", h.texts(w));
+    assert!(h.texts(w).iter().any(|t| t == "Auto-approve commands"), "{:?}", h.texts(w));
+    h.send(Msg::ToolsToggleGeneric("memory_sql", false));
+    h.send(Msg::ToolsToggleOpenAi("code_interpreter", true));
+    h.send(Msg::ToolsToggleAnthropic("code_execution", true));
+    assert!(!h.program().tools_panel.config.generic.memory_sql);
+    assert!(h.program().tools_panel.config.openai.code_interpreter);
+    assert!(h.program().tools_panel.config.anthropic.code_execution);
+
+    h.send(Msg::ToolsField(tasuke_window::app::ToolsField::OpenAiMcpLabel, "docs".into()));
+    h.send(Msg::ToolsField(tasuke_window::app::ToolsField::OpenAiMcpUrl, "https://mcp.example.com".into()));
+    h.send(Msg::ToolsAddMcp(tasuke_models::CloudProvider::OpenAi));
+    assert_eq!(h.program().tools_panel.config.openai.mcp_servers.len(), 1);
+    h.send(Msg::ToolsRemoveMcp(tasuke_models::CloudProvider::OpenAi, "docs".into()));
+    assert!(h.program().tools_panel.config.openai.mcp_servers.is_empty());
+
+    h.send(Msg::ToolsResetDefaults);
+    assert!(h.program().tools_panel.config.generic.memory_sql);
+    assert!(!h.program().tools_panel.config.openai.code_interpreter);
+}
+
+#[test]
+fn project_selector_scales_with_mru_order_and_live_filtering() {
+    use tasuke_window::app::{ProjectItem, ProjectPathItem, ProjectPickerTarget};
+
+    let mut app = Tasuke::fixture("home").expect("home fixture");
+    let now = app.now();
+    // Seed 14 projects with oldest-to-newest timestamps so MRU is unmistakable.
+    let specs = [
+        ("alpha-api", "Alpha API", "/home/alice/work/alpha-api", Some("main"), 14),
+        ("billing-svc", "Billing Service", "/home/alice/work/billing", Some("release"), 13),
+        ("core-kernel", "Core Kernel", "/home/alice/work/kernel", Some("next"), 12),
+        ("design-tokens", "Design Tokens", "/home/alice/work/tokens", None, 11),
+        ("edge-proxy", "Edge Proxy", "/home/alice/work/edge", Some("main"), 10),
+        ("fleet-ops", "Fleet Ops", "/home/alice/work/fleet", Some("ops"), 9),
+        ("graph-index", "Graph Index", "/home/alice/work/graph", Some("main"), 8),
+        ("hako-files", "Hako Files", "/home/alice/work/hako", Some("feat/picker"), 7),
+        ("koe-voice", "Koe Voice", "/home/alice/work/koe", Some("main"), 6),
+        ("media-pipe", "Media Pipeline", "/home/alice/work/media", Some("dev"), 5),
+        ("quest-tracker", "Quest Tracker", "/home/alice/work/quest-tracker", Some("main"), 4),
+        ("sekka-os", "Sekka OS", "/home/alice/work/sekka", Some("codex/tasuke"), 3),
+        ("tasuke-agent", "Tasuke Agent", "/home/alice/work/tasuke", Some("main"), 2),
+        ("wow-quest-pilot", "WoW Quest Pilot", "/home/alice/work/wow-quest-pilot", Some("main"), 1),
+    ];
+    for (id, name, path, branch, hours_ago) in specs {
+        app.projects.push(ProjectItem {
+            id: id.into(),
+            name: name.into(),
+            paths: vec![ProjectPathItem {
+                path: path.into(),
+                exists: true,
+                git_branch: branch.map(str::to_owned),
+            }],
+            description: format!("{name} workspace"),
+            last_used: now - hours_ago * 3_600_000,
+        });
+    }
+
+    let mut h = Harness::with(app, Appearance::default(), false);
+    let w = h.window();
+    let cid = current(&h);
+
+    // Header stays compact (constant-width trigger, never dumps all 14 project buttons into the bar).
+    assert!(h.find_id(w, "project-selector-trigger").is_some());
+    assert!(h.texts(w).iter().any(|t| t == "No project"), "{:?}", h.texts(w));
+    assert!(!h.texts(w).iter().any(|t| t == "Alpha API"), "inactive projects stay inside the popover");
+
+    // Initial MRU order puts the most recently used project first.
+    let mru_initial: Vec<String> = h.program().projects_mru("").into_iter().map(|p| p.id.clone()).collect();
+    assert_eq!(mru_initial.len(), 14);
+    assert_eq!(mru_initial[0], "wow-quest-pilot");
+    assert_eq!(mru_initial[1], "tasuke-agent");
+    assert_eq!(mru_initial[13], "alpha-api");
+
+    // Opening the picker auto-focuses the filter input and shows the floating list.
+    h.send(Msg::ProjectPickerOpen(ProjectPickerTarget::Conversation(cid)));
+    assert_eq!(h.focused_name(w).as_deref(), Some("project-picker-search"));
+    assert!(h.texts(w).iter().any(|t| t == "MOST RECENTLY USED"), "{:?}", h.texts(w));
+
+    // Typing filters live by name and ranks prefix/word matches cleanly in MRU order.
+    h.send(Msg::ProjectPickerQuery("alpha".into()));
+    let filtered: Vec<String> = h.program().projects_mru("alpha").into_iter().map(|p| p.id.clone()).collect();
+    assert_eq!(filtered, vec!["alpha-api"]);
+    assert!(h.texts(w).iter().any(|t| t == "Alpha API"), "{:?}", h.texts(w));
+    assert!(h.texts(w).iter().any(|t| t == "1 of 14 projects"), "{:?}", h.texts(w));
+
+    // Pressing Return selects the top matching project, closes the picker, and floats Alpha API to #1 in MRU!
+    h.send(Msg::ProjectPickerSubmit);
+    assert!(h.program().project_picker.is_none());
+    assert_eq!(h.program().conversation(cid).unwrap().project.as_deref(), Some("alpha-api"));
+    let mru_after: Vec<String> = h.program().projects_mru("").into_iter().map(|p| p.id.clone()).collect();
+    assert_eq!(mru_after[0], "alpha-api");
+    assert_eq!(mru_after[1], "wow-quest-pilot");
+    assert!(h.texts(w).iter().any(|t| t == "Alpha API"), "trigger updates to active project");
+
+    // Multi-match query preserves MRU ordering among matching projects (`quest` -> WoW Quest Pilot before Quest Tracker,
+    // wait: Quest Tracker starts with `quest` so prefix tier 1 beats word-start tier 2; let's verify exact ranking!).
+    let quest_hits: Vec<String> = h.program().projects_mru("quest").into_iter().map(|p| p.id.clone()).collect();
+    assert_eq!(quest_hits, vec!["quest-tracker", "wow-quest-pilot"]);
+
+    // Escape closes the picker when query is empty (and clears query first when non-empty).
+    h.send(Msg::ProjectPickerOpen(ProjectPickerTarget::Conversation(cid)));
+    h.send(Msg::ProjectPickerQuery("sek".into()));
+    h.key(w, aizome_kit::sidestep_ui::Key::Named(aizome_kit::sidestep_ui::NamedKey::Escape), aizome_kit::sidestep_ui::Modifiers::NONE);
+    assert!(h.program().project_picker.is_some());
+    assert_eq!(h.program().project_picker.as_ref().unwrap().query, "");
+    h.key(w, aizome_kit::sidestep_ui::Key::Named(aizome_kit::sidestep_ui::NamedKey::Escape), aizome_kit::sidestep_ui::Modifiers::NONE);
+    assert!(h.program().project_picker.is_none());
+
+    // Detaching via typing "none" + Enter clears the conversation project cleanly.
+    h.send(Msg::ProjectPickerOpen(ProjectPickerTarget::Conversation(cid)));
+    h.send(Msg::ProjectPickerQuery("none".into()));
+    h.send(Msg::ProjectPickerSubmit);
+    assert_eq!(h.program().conversation(cid).unwrap().project, None);
+
+    // Memory page uses the same scalable picker for both draft target and filter scope.
+    h.send(Msg::Show(Page::Memory));
+    assert!(h.find_id(w, "memory-draft-project-trigger").is_some());
+    assert!(h.find_id(w, "memory-filter-project-trigger").is_some());
+    h.send(Msg::ProjectPickerOpen(ProjectPickerTarget::MemoryDraft));
+    h.send(Msg::ProjectPickerQuery("sekka".into()));
+    h.send(Msg::ProjectPickerSubmit);
+    assert_eq!(h.program().memory_draft_project.as_deref(), Some("sekka-os"));
+    assert_eq!(h.program().projects_mru("")[0].id, "sekka-os");
+
+    // Projects page also filters cards by name in MRU order.
+    h.send(Msg::Show(Page::Projects));
+    h.send(Msg::ProjectListFilter("hako".into()));
+    assert!(h.texts(w).iter().any(|t| t == "Hako Files"), "{:?}", h.texts(w));
+    assert!(h.texts(w).iter().any(|t| t == "1 of 14 projects"), "{:?}", h.texts(w));
+    assert!(!h.texts(w).iter().any(|t| t == "Alpha API"), "{:?}", h.texts(w));
+}
+
+#[test]
+fn voice_openai_shows_openai_voices_and_surfaces_missing_api_key() {
+    use tasuke_models::CloudProvider;
+    use tasuke_window::app::Account;
+
+    let mut app = Tasuke::fixture("voice").expect("voice fixture");
+    app.models.set_account(
+        CloudProvider::OpenAi,
+        Account::Subscription { label: "alice@example.com".into(), plan_usage: true, api_key_hint: None },
+    );
+    let mut h = Harness::with(app, Appearance::default(), false);
+    let w = h.window();
+
+    // Default Auto (Kokoro) shows Kokoro voice picker.
+    assert!(h.texts(w).iter().any(|t| t == "Kokoro voice"), "{:?}", h.texts(w));
+
+    // Switching across the 4 new local TTS engines updates the voice picker and selection.
+    h.send(Msg::VoiceTtsBackend(2));
+    assert!(h.texts(w).iter().any(|t| t == "Pocket voice"), "{:?}", h.texts(w));
+    h.send(Msg::VoicePocketSpeaker("alba".into()));
+    assert_eq!(h.program().voice.pocket_voice, "alba");
+
+    h.send(Msg::VoiceTtsBackend(3));
+    assert!(h.texts(w).iter().any(|t| t == "Phonon voice"), "{:?}", h.texts(w));
+    h.send(Msg::VoicePhononSpeaker("Easton".into()));
+    assert_eq!(h.program().voice.phonon_voice, "Easton");
+
+    h.send(Msg::VoiceTtsBackend(4));
+    assert!(h.texts(w).iter().any(|t| t == "Qwen3 voice"), "{:?}", h.texts(w));
+    h.send(Msg::VoiceQwen3Speaker("serena".into()));
+    assert_eq!(h.program().voice.qwen3_voice, "serena");
+
+    h.send(Msg::VoiceTtsBackend(5));
+    assert!(h.texts(w).iter().any(|t| t == "Chatterbox voice"), "{:?}", h.texts(w));
+    h.send(Msg::VoiceChatterboxSpeaker("trevor".into()));
+    assert_eq!(h.program().voice.chatterbox_voice, "trevor");
+
+    // Switching Speech engine to OpenAI switches to OpenAI voices and warns that
+    // ChatGPT subscription alone cannot call /v1/audio/speech.
+    h.send(Msg::VoiceTtsBackend(6));
+    assert!(h.texts(w).iter().any(|t| t == "OpenAI voice"), "{:?}", h.texts(w));
+    assert!(!h.texts(w).iter().any(|t| t == "Kokoro voice"), "{:?}", h.texts(w));
+    assert!(
+        h.texts(w).iter().any(|t| t.contains("ChatGPT subscription sign-in covers GPT chat models only")),
+        "{:?}",
+        h.texts(w)
+    );
+    assert!(h.find_id(w, "voice-add-openai-key").is_some());
+
+    // Picking an OpenAI voice updates openai_voice (not kokoro_voice).
+    h.send(Msg::VoiceOpenAiSpeaker("coral".into()));
+    assert_eq!(h.program().voice.openai_voice, "coral");
+    assert_eq!(h.program().voice.kokoro_voice, "af_heart");
+
+    // Clicking Test Voice without an API key flags an error notice instead of succeeding silently.
+    h.send(Msg::VoiceSpeakTest);
+    assert!(h.program().voice.notice_is_error);
+    assert!(
+        h.program().voice.notice.as_deref().unwrap_or("").contains("OpenAI Platform API key"),
+        "{:?}",
+        h.program().voice.notice
+    );
+
+    // Once an OpenAI API key is connected alongside ChatGPT subscription, the warning clears,
+    // the ChatGPT subscription remains active, and previewing reports the selected OpenAI voice.
+    h.send(Msg::VoiceConnectOpenAiKey);
+    assert!(h.program().connect.is_some());
+    h.send(Msg::ConnectKey("sk-test-openai-key-1234".into()));
+    h.send(Msg::ConnectCheck);
+    h.settle(Duration::from_secs(2), |t| {
+        matches!(t.models.account(CloudProvider::OpenAi), Account::Subscription { api_key_hint: Some(_), .. })
+    });
+    assert!(
+        matches!(
+            h.program().models.account(CloudProvider::OpenAi),
+            Account::Subscription { plan_usage: true, api_key_hint: Some(_), .. }
+        ),
+        "ChatGPT subscription must remain active when adding an OpenAI API key"
+    );
+    assert!(h.find_id(w, "voice-add-openai-key").is_none());
+    h.send(Msg::VoiceSpeakTest);
+    assert!(!h.program().voice.notice_is_error);
+    assert!(h.program().voice.notice_in_speech);
+    assert_eq!(h.program().voice.notice.as_deref(), Some("Previewing with coral."));
+    assert!(h.find_id(w, "voice-speech-notice").is_some());
+    assert!(h.find_id(w, "voice-page-notice").is_none());
+
+    // Page-level notices render in the sticky top bar outside the scroll region and can be dismissed.
+    h.send(Msg::VoiceSaveConfig);
+    assert!(!h.program().voice.notice_in_speech);
+    assert!(h.find_id(w, "voice-page-notice").is_some());
+    assert!(h.find_id(w, "voice-speech-notice").is_none());
+    h.send(Msg::VoiceDismissNotice);
+    assert!(h.program().voice.notice.is_none());
+    assert!(h.find_id(w, "voice-page-notice").is_none());
+}
