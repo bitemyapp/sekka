@@ -1,11 +1,13 @@
-//! `tasuke account`: Claude and OpenAI accounts, by API key. A key is checked
-//! with its provider before it is kept, and kept only in the desktop's
-//! keyring (the Secret Service), never in Tasuke's files.
+//! `tasuke account`: Claude and OpenAI accounts — by API key (in the desktop's
+//! keyring) or via OpenAI's official "Sign in with ChatGPT" subscription OAuth.
 
 use std::io::{BufRead, IsTerminal};
+use std::sync::atomic::AtomicBool;
 
 use serde_json::json;
-use tasuke_models::{ApiKey, CheckError, CloudProvider, secrets};
+use tasuke_models::{
+    ApiKey, ChatGptStatus, CheckError, CloudProvider, Paths, SignInError, SignInOptions, chatgpt, secrets,
+};
 
 use crate::args::Args;
 use crate::models::{Result, failed, usage};
@@ -19,49 +21,169 @@ pub fn run(words: Vec<String>) -> Result {
             args.finish().map_err(usage)?;
             list(json)
         }
+        "login" => {
+            let name = args.positional().unwrap_or_else(|| "openai".into());
+            let provider = CloudProvider::parse(&name)
+                .ok_or_else(|| usage(format!("{name:?} isn't an account Tasuke knows (openai)")))?;
+            if provider != CloudProvider::OpenAi {
+                return Err(usage("browser subscription sign-in is available for openai (ChatGPT); use `tasuke account add anthropic` for Claude API keys"));
+            }
+            let new_account = args.flag("--new");
+            let force_consent = args.flag("--consent");
+            let no_browser = args.flag("--no-browser");
+            args.finish().map_err(usage)?;
+            login_chatgpt(new_account, force_consent, !no_browser)
+        }
+        "logout" => {
+            let name = args.positional().unwrap_or_else(|| "openai".into());
+            let provider = CloudProvider::parse(&name)
+                .ok_or_else(|| usage(format!("{name:?} isn't an account Tasuke knows (anthropic or openai)")))?;
+            args.finish().map_err(usage)?;
+            remove(provider)
+        }
         "add" | "remove" => {
             let name = args.positional().ok_or_else(|| usage("which account? anthropic or openai"))?;
             let provider = CloudProvider::parse(&name)
                 .ok_or_else(|| usage(format!("{name:?} isn't an account Tasuke knows (anthropic or openai)")))?;
+            let via_chatgpt = verb == "add" && args.flag("--chatgpt");
             args.finish().map_err(usage)?;
+            if via_chatgpt {
+                if provider != CloudProvider::OpenAi {
+                    return Err(usage("--chatgpt only applies to openai"));
+                }
+                return login_chatgpt(false, false, true);
+            }
             if verb == "add" { add(provider) } else { remove(provider) }
         }
-        other => Err(usage(format!("unknown account command {other:?} (list, add or remove)"))),
+        other => Err(usage(format!("unknown account command {other:?} (list, login, add or remove)"))),
     }
 }
 
-/// Where a provider's key comes from, if anywhere.
-fn source(provider: CloudProvider) -> Option<(ApiKey, &'static str)> {
+enum AccountSource {
+    ChatGptSubscription { label: String, plan_usage: bool },
+    Key { key: ApiKey, from: &'static str },
+}
+
+/// Where a provider's credentials come from, if anywhere.
+fn source(provider: CloudProvider, paths: &Paths) -> Option<AccountSource> {
+    if provider == CloudProvider::OpenAi
+        && let ChatGptStatus::SignedIn { label, plan_usage, .. } = chatgpt::status(paths)
+    {
+        return Some(AccountSource::ChatGptSubscription { label, plan_usage });
+    }
     if let Some(k) = secrets::lookup(provider) {
-        return Some((k, "the keyring"));
+        return Some(AccountSource::Key { key: k, from: "the keyring" });
     }
     let k = std::env::var(provider.env_var()).ok().and_then(|k| ApiKey::new(&k))?;
-    Some((k, provider.env_var()))
+    Some(AccountSource::Key { key: k, from: provider.env_var() })
 }
 
 fn list(json: bool) -> Result {
+    let paths = Paths::from_env();
     if json {
         let all: Vec<_> = CloudProvider::ALL
             .iter()
-            .map(|&p| {
-                let s = source(p);
-                json!({
+            .map(|&p| match source(p, &paths) {
+                Some(AccountSource::ChatGptSubscription { label, plan_usage }) => json!({
                     "provider": p.as_str(),
                     "company": p.company(),
-                    "connected": s.is_some(),
-                    "key": s.as_ref().map(|(k, _)| k.hint()),
-                    "from": s.as_ref().map(|(_, from)| *from),
-                })
+                    "connected": plan_usage,
+                    "auth_mode": "chatgpt_subscription",
+                    "account": label,
+                    "plan_usage": plan_usage,
+                    "key": serde_json::Value::Null,
+                    "from": "ChatGPT subscription",
+                }),
+                Some(AccountSource::Key { key, from }) => json!({
+                    "provider": p.as_str(),
+                    "company": p.company(),
+                    "connected": true,
+                    "auth_mode": "api_key",
+                    "key": key.hint(),
+                    "from": from,
+                }),
+                None => json!({
+                    "provider": p.as_str(),
+                    "company": p.company(),
+                    "connected": false,
+                    "key": serde_json::Value::Null,
+                    "from": serde_json::Value::Null,
+                }),
             })
             .collect();
         return crate::models::print_json(&all);
     }
     for p in CloudProvider::ALL {
-        match source(p) {
-            Some((k, from)) => println!("{}: connected, key {} (from {from})", p.company(), k.hint()),
+        match source(p, &paths) {
+            Some(AccountSource::ChatGptSubscription { label, plan_usage: true }) => {
+                if let Some(k) = secrets::key_for(p) {
+                    println!(
+                        "{}: connected via ChatGPT subscription ({label}) + API key {} (for Speech/API)",
+                        p.company(),
+                        k.hint()
+                    );
+                } else {
+                    println!("{}: connected via ChatGPT subscription ({label})", p.company());
+                }
+            }
+            Some(AccountSource::ChatGptSubscription { label, plan_usage: false }) => {
+                println!(
+                    "{}: signed in to ChatGPT ({label}), but plan usage isn't enabled (tasuke account login openai --consent)",
+                    p.company()
+                );
+            }
+            Some(AccountSource::Key { key, from }) => {
+                println!("{}: connected, key {} (from {from})", p.company(), key.hint());
+            }
+            None if p == CloudProvider::OpenAi => {
+                println!("{}: not connected (tasuke account login openai, or tasuke account add openai)", p.company());
+            }
             None => println!("{}: not connected (tasuke account add {})", p.company(), p.as_str()),
         }
     }
+    Ok(())
+}
+
+fn login_chatgpt(new_account: bool, force_consent: bool, open_browser: bool) -> Result {
+    let paths = Paths::from_env();
+    let opts = SignInOptions { new_account, force_consent, open_browser, ..SignInOptions::default() };
+    let cancel = AtomicBool::new(false);
+    eprintln!("Starting Sign in with ChatGPT…");
+    let res = match chatgpt::sign_in(&paths, &opts, &cancel, |url| {
+        if open_browser {
+            eprintln!("Opening your browser to sign in with ChatGPT. If it doesn't open, visit:\n  {url}");
+        } else {
+            eprintln!("Open this URL in your browser to sign in with ChatGPT:\n  {url}");
+        }
+    }) {
+        Ok(r) => r,
+        Err(SignInError::PlanUsageNotEnabled) => {
+            return Err(failed(
+                "Signed in to ChatGPT, but ChatGPT plan usage wasn't enabled. Run `tasuke account login openai --consent` and allow ChatGPT plan usage, or connect an API key with `tasuke account add openai`.",
+            ));
+        }
+        Err(e) => return Err(failed(e)),
+    };
+
+    eprintln!("Connected OpenAI via ChatGPT subscription ({}).", res.account.label());
+    match tasuke_models::cloud::check(CloudProvider::OpenAi, &res.access_token) {
+        Ok(models) if !models.is_empty() => {
+            let names: Vec<&str> = models.iter().take(5).map(|m| m.name.as_str()).collect();
+            let more = models.len().saturating_sub(names.len());
+            let more = if more > 0 { format!(" and {more} more") } else { String::new() };
+            eprintln!("Available models on your plan: {}{more}.", names.join(", "));
+            eprintln!("To use one: tasuke use openai/{}", models[0].id);
+        }
+        Ok(_) => {
+            if let Some(m) = tasuke_models::Catalog::load_default().cloud.iter().find(|c| c.provider == CloudProvider::OpenAi) {
+                eprintln!("To use one: tasuke use openai/{}", m.id);
+            }
+        }
+        Err(e) => {
+            eprintln!("Signed in, though listing models returned: {e}");
+        }
+    }
+    eprintln!("Manage app plan limits at: {}", chatgpt::CHATGPT_USAGE_SETTINGS_URL);
     Ok(())
 }
 
@@ -98,8 +220,28 @@ fn add(provider: CloudProvider) -> Result {
 }
 
 fn remove(provider: CloudProvider) -> Result {
+    let paths = Paths::from_env();
+    let mut removed_sub = false;
+    if provider == CloudProvider::OpenAi {
+        match chatgpt::sign_out(&paths) {
+            Ok(out) if out.had_session => {
+                removed_sub = true;
+                if out.revoked_remotely {
+                    eprintln!("Signed out of your ChatGPT subscription and revoked the local session.");
+                } else {
+                    eprintln!(
+                        "Cleared local ChatGPT subscription tokens (remote revocation couldn't be confirmed — you can also disconnect Tasuke in ChatGPT Settings)."
+                    );
+                }
+            }
+            Ok(_) => {}
+            Err(e) => return Err(failed(format!("couldn't sign out of ChatGPT: {e}"))),
+        }
+    }
     secrets::clear(provider).map_err(|e| failed(format!("couldn't remove the key from the keyring: {e}")))?;
-    eprintln!("Disconnected {}: its key is gone from the keyring.", provider.company());
+    if !removed_sub {
+        eprintln!("Disconnected {}: its key is gone from the keyring.", provider.company());
+    }
     if std::env::var_os(provider.env_var()).is_some() {
         eprintln!("{} is still set in this environment, and Tasuke will use it.", provider.env_var());
     }

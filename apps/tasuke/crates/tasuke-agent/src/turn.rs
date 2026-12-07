@@ -89,6 +89,20 @@ impl Out<'_> {
 
 pub(crate) fn run(session: &Session, text: &str, mut options: Options, ctl: &Control) {
     options.session = Some(session.id().clone());
+    if options.project.is_none() {
+        options.project = session.project().map(str::to_owned);
+    }
+    if let Some(pid) = options.project.as_deref()
+        && let Ok(mut mem) = Memory::load(&options.data_dir)
+    {
+        if options.working_dir.is_none()
+            && let Some(proj) = mem.project(pid)
+            && let Some(dir) = proj.primary_dir()
+        {
+            options.working_dir = Some(dir.to_path_buf());
+        }
+        let _ = mem.touch_project(pid);
+    }
     // A cloud key is looked up here, on the turn's thread: a locked keyring may
     // ask to be unlocked, and the window mustn't wait for that.
     options.resolve_key();
@@ -107,10 +121,9 @@ pub(crate) fn run(session: &Session, text: &str, mut options: Options, ctl: &Con
 
     let first = history.is_empty();
     let user = if first { format!("{}\n\n{text}", context::environment_block(&options)) } else { text.to_owned() };
-    out.message(&mut history, Message::user(user));
 
     let mut usage = Usage::default();
-    let (reason, tps) = Loop::new(&options, ctl, session).run(&mut out, &mut history, &mut usage);
+    let (reason, tps) = Loop::new(&options, ctl, session, turn).run(text, user, &mut out, &mut history, &mut usage);
     out.finish(reason, usage, tps);
 }
 
@@ -119,20 +132,24 @@ struct Loop<'a> {
     ctl: &'a Control,
     client: Client,
     desktop: Desktop<'a>,
+    files_dir: std::path::PathBuf,
     started: Instant,
 }
 
 impl<'a> Loop<'a> {
-    fn new(options: &'a Options, ctl: &'a Control, session: &Session) -> Loop<'a> {
+    fn new(options: &'a Options, ctl: &'a Control, session: &Session, turn: TurnNumber) -> Loop<'a> {
         let client = Client::new(
             &options.base_url,
             &options.model,
             options.api_key.clone(),
             options.request_timeout,
             options.wire(),
-        );
-        let desktop = Desktop::new(options, ctl.cancel_flag(), session.files_dir());
-        Loop { options, ctl, client, desktop, started: Instant::now() }
+        )
+        .with_subscription_auth(options.subscription_auth)
+        .with_tools_context(options.tools.clone(), options.desktop_control, options.act, (1440, 900));
+        let files_dir = session.files_dir();
+        let desktop = Desktop::new(options, ctl.cancel_flag(), files_dir.clone()).with_turn(turn.0);
+        Loop { options, ctl, client, desktop, files_dir, started: Instant::now() }
     }
 
     /// Tasuke's own server is a user unit; if it isn't answering, start it
@@ -156,46 +173,70 @@ impl<'a> Loop<'a> {
         est as f64 / n_ctx.0.max(1) as f64
     }
 
-    fn run(&mut self, out: &mut Out<'_>, history: &mut Vec<Message>, usage: &mut Usage) -> (FinishReason, Option<f32>) {
+    fn run(
+        &mut self,
+        user_text: &str,
+        user_prompt: String,
+        out: &mut Out<'_>,
+        history: &mut Vec<Message>,
+        usage: &mut Usage,
+    ) -> (FinishReason, Option<f32>) {
         let o = self.options;
         if let Some(p) = o.provider
             && o.api_key.is_none()
         {
-            out.send(Event::Error {
-                text: format!(
+            let text = o.auth_error.clone().unwrap_or_else(|| {
+                format!(
                     "No {} account is connected: connect it in Models, or choose a local model.",
                     p.company()
-                ),
-                retryable: false,
+                )
             });
+            out.send(Event::Error { text, retryable: false });
             return (FinishReason::Failed, None);
         }
         self.ensure_server(out);
         let n_ctx = self.client.context_size().unwrap_or(o.context_fallback);
-        let memory = Memory::load(&o.data_dir).map(|m| m.prompt_block()).unwrap_or_default();
+        let (project_block, memory) = Memory::load(&o.data_dir)
+            .map(|m| {
+                let pblock = o
+                    .project
+                    .as_deref()
+                    .and_then(|pid| m.project(pid))
+                    .map(crate::projects::project_context_block)
+                    .unwrap_or_default();
+                let mblock = m.prompt_block_for(o.project.as_deref(), o.session.as_ref().map(|s| s.as_str()));
+                (pblock, mblock)
+            })
+            .unwrap_or_default();
         // Fixed for the whole turn, so llama.cpp's prompt cache keeps hitting: a
         // note remembered now reaches the prompt from the next turn (the tool's
         // result already tells the model).
-        let system = context::system_prompt(o, &memory);
+        let system = context::system_prompt_with_project(o, &project_block, &memory);
         let mut desktop_asked = false;
         let mut malformed = 0;
+        let mut pause_continuations = 0u32;
         let mut empty_retried = false;
         let mut empty_retry_pending = false;
         let mut context_retried = false;
         let mut tps = None;
         let mut summarized = false;
-        // With Desktop control on, the request comes with a first look at
-        // the screen, so the model starts from what the person sees.
+        // Build the complete user message (including desktop observation or
+        // read-only screen vision cue/image) *before* persisting to the session
+        // file. Otherwise the persisted prefix differs from what was sent to the
+        // model, breaking Anthropic's signed thinking blocks and prompt cache on
+        // the next turn.
+        let mut user_msg = Message::user(user_prompt);
         if o.desktop_control && o.act {
             let obs = self.desktop.observe();
-            if let Some(last) = history.last_mut() {
-                let mut parts = vec![Part::Text { text: format!("{}\n\n{}", last.content.text(), obs.text) }];
-                if let Some(img) = obs.image {
-                    parts.push(Part::Image { path: img });
-                }
-                last.content = Content::Parts(parts);
+            let mut parts = vec![Part::Text { text: format!("{}\n\n{}", user_msg.content.text(), obs.text) }];
+            if let Some(img) = obs.image {
+                parts.push(Part::Image { path: img });
             }
+            user_msg.content = Content::Parts(parts);
+        } else if o.screen_vision && o.vision && o.vision_policy != crate::vision::VisionPolicy::Off {
+            self.prepare_screen_vision(user_text, &mut user_msg);
         }
+        out.message(history, user_msg);
         loop {
             if self.ctl.cancelled() {
                 return (FinishReason::Cancelled, tps);
@@ -233,8 +274,10 @@ impl<'a> Loop<'a> {
                 }
             }
 
-            let offered = tools::schemas(o, self.screen_size());
+            let screen = self.screen_size();
+            let offered = tools::schemas(o, screen);
             let names = tools::names(&offered);
+            let accepted = tools::accepted_names(o, &offered);
             let mut messages = Vec::with_capacity(history.len() + 1);
             let mut request_system = system.clone();
             if empty_retry_pending {
@@ -243,19 +286,32 @@ impl<'a> Loop<'a> {
             }
             messages.push(Message::system(request_system));
             messages.extend(history.iter().cloned());
-            let body = self.client.body(&messages, &offered, o.max_output_tokens, &o.request_params, o.keep_reasoning);
+            let body = self
+                .client
+                .clone()
+                .with_tools_context(o.tools.clone(), o.desktop_control, o.act, screen)
+                .body(&messages, &offered, o.max_output_tokens, &o.request_params, o.keep_reasoning);
             let reply = {
                 let ctl = self.ctl;
                 let mut deltas = Vec::new();
-                let mut on_delta = |d: Delta| {
-                    let e = match d {
-                        Delta::Text(t) => Event::TextDelta { text: t },
-                        Delta::Reasoning(t) => Event::ReasoningDelta { text: t },
-                    };
-                    ctl.send(e.clone());
-                    deltas.push(e);
-                };
                 let mut notices = Vec::new();
+                let mut on_delta = |d: Delta| match d {
+                    Delta::Text(t) => {
+                        let e = Event::TextDelta { text: t };
+                        ctl.send(e.clone());
+                        deltas.push(e);
+                    }
+                    Delta::Reasoning(t) => {
+                        let e = Event::ReasoningDelta { text: t };
+                        ctl.send(e.clone());
+                        deltas.push(e);
+                    }
+                    Delta::Notice(t) => {
+                        let e = Event::Notice { level: Level::Info, text: t };
+                        ctl.send(e.clone());
+                        deltas.push(e);
+                    }
+                };
                 let mut on_notice = |t: String| {
                     ctl.send(Event::Notice { level: Level::Info, text: t.clone() });
                     notices.push(t);
@@ -359,6 +415,19 @@ impl<'a> Loop<'a> {
             assistant.raw = reply.raw.clone().map(|items| RawTurn { wire: o.wire(), model: o.model.clone(), items });
             out.message(history, assistant);
 
+            for (img_id, b64) in &reply.generated_images {
+                match crate::provider_tools::save_generated_image(&self.files_dir, img_id, b64) {
+                    Ok(path) => out.send(Event::Notice {
+                        level: Level::Info,
+                        text: format!("Saved generated image: {}", path.display()),
+                    }),
+                    Err(e) => out.send(Event::Notice {
+                        level: Level::Warning,
+                        text: format!("Could not save generated image: {e}"),
+                    }),
+                }
+            }
+
             if reply.finish_reason.as_deref() == Some("refusal") {
                 out.send(Event::Error {
                     text: "The model declined this request. Try rephrasing it, or another model.".into(),
@@ -367,6 +436,10 @@ impl<'a> Loop<'a> {
                 return (FinishReason::Failed, tps);
             }
             if calls.is_empty() {
+                if reply.finish_reason.as_deref() == Some("pause_turn") && pause_continuations < 6 {
+                    pause_continuations += 1;
+                    continue;
+                }
                 if reply.finish_reason.as_deref() == Some("length") {
                     out.send(Event::Notice {
                         level: Level::Warning,
@@ -374,7 +447,7 @@ impl<'a> Loop<'a> {
                     });
                     return (FinishReason::Length, tps);
                 }
-                if content.trim().is_empty() {
+                if content.trim().is_empty() && reply.generated_images.is_empty() {
                     out.send(Event::Error { text: "The model gave an empty answer.".into(), retryable: true });
                     return (FinishReason::Failed, tps);
                 }
@@ -389,12 +462,13 @@ impl<'a> Loop<'a> {
                     continue;
                 }
                 usage.tool_calls += 1;
-                let call = tools::parse(&c.name, &c.arguments, &names, &self.desktop);
+                let call = tools::parse(&c.name, &c.arguments, &accepted, &self.desktop);
                 if matches!(call, ToolCall::Invalid { .. }) {
                     malformed += 1;
                 }
                 let needs = tools::approval(&call, o, desktop_asked);
                 out.send(Event::ToolCall { id: c.id.clone(), call: call.clone(), needs: needs.clone() });
+                let mut approved_mcp = false;
                 let decided = match &needs {
                     Approval::Refused { reason } => Some((
                         ToolOutput::with_status(ToolStatus::Refused, reason.clone()),
@@ -416,6 +490,9 @@ impl<'a> Loop<'a> {
                             if call.is_desktop_action() {
                                 desktop_asked = true;
                             }
+                            if matches!(call, ToolCall::McpApproval { .. }) {
+                                approved_mcp = true;
+                            }
                             None
                         }
                     },
@@ -425,16 +502,92 @@ impl<'a> Loop<'a> {
                     Some((output, for_model)) => (output, for_model, None),
                     None => {
                         out.send(Event::ToolStarted { id: c.id.clone() });
-                        let r = tools::execute(&call, o, &mut self.desktop, self.ctl.cancel_flag());
+                        let r = tools::execute(&call, o, &mut self.desktop, self.ctl.cancel_flag(), needs.asks());
                         if r.memory_changed {
                             out.send(Event::MemoryChanged);
                         }
                         (r.output, r.for_model, r.image)
                     }
                 };
+                let ok_status = output.status == ToolStatus::Done;
+                let exit_code = output.exit_code.unwrap_or(if ok_status { 0 } else { 1 });
                 out.send(Event::ToolOutput { id: c.id.clone(), output });
-                out.message(history, Message::tool(c.id.clone(), for_model));
-                if let Some(img) = image {
+
+                let tool_msg = match c.name.as_str() {
+                    "__openai_local_shell" => Message::tool_with_wire(
+                        c.id.clone(),
+                        for_model.clone(),
+                        serde_json::json!({
+                            "type": "local_shell_call_output",
+                            "call_id": c.id.as_str(),
+                            "output": for_model,
+                        }),
+                    ),
+                    "__openai_shell" => Message::tool_with_wire(
+                        c.id.clone(),
+                        for_model.clone(),
+                        serde_json::json!({
+                            "type": "shell_call_output",
+                            "call_id": c.id.as_str(),
+                            "output": [{
+                                "stdout": for_model,
+                                "stderr": "",
+                                "outcome": {"type": "exit", "exit_code": exit_code},
+                            }],
+                        }),
+                    ),
+                    "__openai_apply_patch" => Message::tool_with_wire(
+                        c.id.clone(),
+                        for_model.clone(),
+                        serde_json::json!({
+                            "type": "apply_patch_call_output",
+                            "call_id": c.id.as_str(),
+                            "status": if ok_status { "completed" } else { "failed" },
+                            "output": for_model,
+                        }),
+                    ),
+                    "__openai_mcp_approval" => Message::tool_with_wire(
+                        c.id.clone(),
+                        for_model.clone(),
+                        serde_json::json!({
+                            "type": "mcp_approval_response",
+                            "approval_request_id": c.id.as_str(),
+                            "approve": approved_mcp,
+                        }),
+                    ),
+                    "__openai_computer" => {
+                        let wire = if let Some(ref img_path) = image
+                            && let Ok(bytes) = std::fs::read(img_path)
+                        {
+                            let mime = crate::vision::media_type_for(&bytes, img_path);
+                            let url = format!("data:{mime};base64,{}", crate::llm::base64(&bytes));
+                            serde_json::json!({
+                                "type": "computer_call_output",
+                                "call_id": c.id.as_str(),
+                                "output": {"type": "input_image", "image_url": url},
+                            })
+                        } else {
+                            serde_json::json!({
+                                "type": "computer_call_output",
+                                "call_id": c.id.as_str(),
+                                "output": {"type": "input_text", "text": for_model},
+                            })
+                        };
+                        Message::tool_with_wire(c.id.clone(), for_model, wire)
+                    }
+                    "computer" if image.is_some() => {
+                        let img_path = image.as_ref().unwrap().clone();
+                        Message::tool_parts(
+                            c.id.clone(),
+                            vec![Part::Text { text: for_model }, Part::Image { path: img_path }],
+                        )
+                    }
+                    _ => Message::tool(c.id.clone(), for_model),
+                };
+                out.message(history, tool_msg);
+                if let Some(img) = image
+                    && !matches!(c.name.as_str(), "__openai_computer" | "computer")
+                {
                     images.push(img);
                 }
             }
@@ -455,7 +608,71 @@ impl<'a> Loop<'a> {
     }
 
     fn screen_size(&self) -> (u32, u32) {
-        self.desktop.frame.map_or((1440, 900), |f| (f.width, f.height))
+        self.desktop
+            .vision_overview_size()
+            .or_else(|| self.desktop.frame.map(|f| (f.width, f.height)))
+            .unwrap_or((1440, 900))
+    }
+
+    /// Intelligent read-only vision: seed from any speech-start preflight frame,
+    /// gate attachment by policy + visual intent + perceptual change so we only
+    /// spend vision tokens when needed, and leave the native frame warm in RAM
+    /// for instant `look_at_screen` / `zoom_screen`.
+    fn prepare_screen_vision(&mut self, user_text: &str, last: &mut Message) {
+        use crate::vision::{self, CaptureTarget, DEFAULT_PREFLIGHT_MAX_AGE, VisionPolicy};
+        let o = self.options;
+        if let Some(frame) = o
+            .preflight_frame
+            .clone()
+            .or_else(|| o.vision_buffer.as_ref().and_then(|b| b.latest_if_fresh(DEFAULT_PREFLIGHT_MAX_AGE)))
+        {
+            self.desktop.attach_preflight(frame);
+        }
+
+        let want_attach = match o.vision_policy {
+            VisionPolicy::Off | VisionPolicy::OnDemand => false,
+            VisionPolicy::Auto => vision::looks_visual(user_text),
+            VisionPolicy::Always => true,
+        };
+
+        if !want_attach {
+            let win = self
+                .desktop
+                .cached_vision_frame()
+                .and_then(|f| f.window.clone())
+                .or_else(|| vision::focused_window_context(&o.aizomectl, self.ctl.cancel_flag()));
+            if let Some(w) = win {
+                let note = format!(
+                    "[Active window: {} — call look_at_screen if you need to see it]",
+                    w.summary()
+                );
+                last.content = Content::Text(format!("{}\n\n{note}", last.content.text()));
+            }
+            return;
+        }
+
+        // Check whether a cached preflight frame is unchanged since the last
+        // image sent in this session; if so, skip re-uploading identical pixels.
+        if let Some(frame) = self.desktop.cached_vision_frame()
+            && let Some(buf) = &o.vision_buffer
+            && let Some(sid) = &o.session
+            && !buf.has_changed_for(sid, &frame)
+        {
+            let place = frame.window.as_ref().map(|w| w.summary()).unwrap_or_else(|| "screen".into());
+            let note = format!(
+                "[Screen unchanged since last frame: {place}. Call look_at_screen(fresh=true) if you need a new capture.]"
+            );
+            last.content = Content::Text(format!("{}\n\n{note}", last.content.text()));
+            return;
+        }
+
+        if let Ok((obs, _)) = self.desktop.look_at_screen(CaptureTarget::FocusedWindow, false, o.vision_max_width) {
+            let mut parts = vec![Part::Text { text: format!("{}\n\n{}", last.content.text(), obs.text) }];
+            if let Some(img) = obs.image {
+                parts.push(Part::Image { path: img });
+            }
+            last.content = Content::Parts(parts);
+        }
     }
 
     /// Replace the older part of the conversation with the model's summary of it.
@@ -806,6 +1023,90 @@ mod tests {
         let a = serde_json::to_string(&first["messages"][0]).unwrap();
         let b = serde_json::to_string(&m[0]).unwrap();
         assert_eq!(a, b, "append-only: the opening message unchanged");
+        std::fs::remove_dir_all(dir.path()).ok();
+    }
+
+    #[test]
+    fn claude_second_turn_with_screen_vision_preserves_opening_message_prefix() {
+        use std::sync::Arc;
+        let (url, server) = serve(vec![
+            sse_claude(None, "First answer."),
+            sse_claude(None, "Second answer."),
+            sse_claude(None, "Third answer."),
+        ]);
+        let (mut o, dir) = options(&url);
+        o.provider = Some(tasuke_models::CloudProvider::Anthropic);
+        o.model = "claude-haiku-5-5".into();
+        o.api_key = Some("sk-ant-test".into());
+        o.vision = true;
+        o.screen_vision = true;
+        o.vision_policy = crate::vision::VisionPolicy::Auto;
+
+        let make_frame = |id: u64, luma: u8| {
+            Arc::new(crate::vision::CapturedFrame::from_rgba(
+                id,
+                crate::vision::CaptureTarget::FocusedWindow,
+                16,
+                16,
+                vec![luma; 16 * 16 * 4],
+                Some(crate::vision::WindowContext {
+                    id: Some(7),
+                    title: "World of Warcraft".into(),
+                    app_id: "wow".into(),
+                    output: Some("DP-1".into()),
+                    x: 0.0,
+                    y: 0.0,
+                    w: 1920.0,
+                    h: 1080.0,
+                }),
+                4,
+            ))
+        };
+
+        // Turn 1: non-visual prompt -> appends `[Active window: ...]` text cue.
+        o.preflight_frame = Some(make_frame(1, 100));
+        let session = Session::create(&dir).unwrap();
+        let t1 = crate::Agent::start(&session, "How much free disk space do I have?", o.clone());
+        let ev1 = drain(&t1, |_| Some(Decision::Allow));
+        assert!(ev1.iter().any(|e| matches!(e, Event::TurnFinished { reason: FinishReason::Answered, .. })));
+
+        // Turn 2: visually grounded prompt -> attaches `t2-vision-001.jpg` with luma=120.
+        o.preflight_frame = Some(make_frame(2, 120));
+        let session2 = Session::load(&dir, session.id()).unwrap();
+        let t2 = crate::Agent::start(&session2, "What quests are on my screen?", o.clone());
+        let ev2 = drain(&t2, |_| Some(Decision::Allow));
+        assert!(ev2.iter().any(|e| matches!(e, Event::TurnFinished { reason: FinishReason::Answered, .. })));
+
+        // Turn 3: another visual prompt with different pixels -> attaches `t3-vision-001.jpg`
+        // without overwriting `t2-vision-001.jpg`.
+        o.preflight_frame = Some(make_frame(3, 210));
+        let session3 = Session::load(&dir, session.id()).unwrap();
+        let t3 = crate::Agent::start(&session3, "What does this tooltip say?", o);
+        let ev3 = drain(&t3, |_| Some(Decision::Allow));
+        assert!(ev3.iter().any(|e| matches!(e, Event::TurnFinished { reason: FinishReason::Answered, .. })));
+
+        let seen = server.join().unwrap();
+        assert_eq!(seen.len(), 3);
+        let req1: serde_json::Value = serde_json::from_str(&seen[0]).unwrap();
+        let req2: serde_json::Value = serde_json::from_str(&seen[1]).unwrap();
+        let req3: serde_json::Value = serde_json::from_str(&seen[2]).unwrap();
+        assert!(
+            req1["messages"][0]["content"][0]["text"].as_str().unwrap().contains("[Active window: \"World of Warcraft\""),
+            "turn 1 carried active-window cue: {}",
+            req1["messages"][0]
+        );
+        assert_eq!(
+            serde_json::to_string(&req1["messages"][0]).unwrap(),
+            serde_json::to_string(&req2["messages"][0]).unwrap(),
+            "turn 2 reloaded from JSONL must replay messages[0] byte-for-byte identically"
+        );
+        assert_eq!(
+            serde_json::to_string(&req2["messages"][2]).unwrap(),
+            serde_json::to_string(&req3["messages"][2]).unwrap(),
+            "turn 3 must not overwrite turn 2's saved image bytes on disk"
+        );
+        assert!(session3.files_dir().join("t2-vision-001.jpg").exists());
+        assert!(session3.files_dir().join("t3-vision-001.jpg").exists());
         std::fs::remove_dir_all(dir.path()).ok();
     }
 

@@ -60,7 +60,8 @@ pub fn measure(options: &Options, cancel: &AtomicBool, step: &mut dyn FnMut(&str
         options.api_key.clone(),
         options.request_timeout,
         options.wire(),
-    );
+    )
+    .with_subscription_auth(options.subscription_auth);
     let mut params = options.request_params.clone();
     if options.provider.is_some() {
         // Least thinking: the rate of writing is what's measured.

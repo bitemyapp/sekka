@@ -14,6 +14,7 @@ path = "src/main.rs"
 [dependencies]
 tasuke-models = { workspace = true }
 tasuke-agent = { workspace = true }
+tasuke-daemon = { workspace = true }
 anyhow = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

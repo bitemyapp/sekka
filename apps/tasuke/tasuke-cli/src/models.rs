@@ -322,7 +322,7 @@ fn recommendations(role: Option<Role>, json: bool) -> Result {
             continue;
         }
         let mut t = Table::default();
-        let mut curated = None;
+        let mut curated = Vec::new();
         for (i, r) in recs.iter().enumerate() {
             let e = ctx.catalog.get(&r.id).expect("from the catalog");
             let mark = if r.curated_default { "★" } else { " " };
@@ -337,16 +337,16 @@ fn recommendations(role: Option<Role>, json: bool) -> Result {
             }
             t.detail(detail.join("; "));
             if r.curated_default {
-                curated = Some((r.id.clone(), e));
+                curated.push((r.id.clone(), e));
             }
         }
         print!("{}", t.render(2));
-        if let Some((id, e)) = curated
-            && let Some(d) = ctx.catalog.defaults.iter().find(|d| d.role == *role && d.model == id)
-        {
-            println!("  ★ {}", d.why);
-            if let Some(i) = e.incidents.first() {
-                println!("    Caution: {i}");
+        for (id, e) in curated {
+            if let Some(d) = ctx.catalog.defaults.iter().find(|d| d.role == *role && d.model == id) {
+                println!("  ★ {}: {}", e.name, d.why);
+                if let Some(i) = e.incidents.first() {
+                    println!("    Caution: {i}");
+                }
             }
         }
     }
@@ -575,8 +575,14 @@ fn use_cloud(ctx: &Context, r: &tasuke_models::CloudModelRef) -> Result {
     config.save(&ctx.paths).map_err(failed)?;
     eprintln!("Tasuke now uses {} ({}), in {company}'s cloud.", name.as_deref().unwrap_or(&r.id), r.key());
     eprintln!("What Tasuke sees in a conversation is sent to {company}; tasuke use ID goes back to a local model.");
-    if tasuke_models::secrets::key_for(r.provider).is_none() {
-        eprintln!("No {company} account is connected yet: tasuke account add {}", r.provider.as_str());
+    let has_openai_sub =
+        r.provider == tasuke_models::CloudProvider::OpenAi && tasuke_models::chatgpt::status(&ctx.paths).is_ready();
+    if !has_openai_sub && tasuke_models::secrets::key_for(r.provider).is_none() {
+        if r.provider == tasuke_models::CloudProvider::OpenAi {
+            eprintln!("No {company} account is connected yet: tasuke account login openai (or tasuke account add openai)");
+        } else {
+            eprintln!("No {company} account is connected yet: tasuke account add {}", r.provider.as_str());
+        }
     }
     Ok(())
 }

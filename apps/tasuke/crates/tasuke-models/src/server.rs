@@ -168,13 +168,19 @@ pub fn preset_args(entry: &Entry, installed: &Installed, fit: &Fit, hw: &Hardwar
         }
         set("ubatch-size", ubatch.to_string());
     }
-    // The fit planned room for the draft; a model downloaded before its draft
-    // was catalogued runs without one.
-    if let (Fit::Gpu { draft: true, .. }, Some(draft), Some(path)) = (fit, &entry.draft, installed.draft()) {
-        set("spec-draft-model", path.display().to_string());
-        set("spec-draft-ngl", "999".into());
-        for (k, v) in cli_args_to_ini(&draft.args) {
-            set(&k, v);
+    // The fit planned room for the draft; an external draft downloaded later
+    // is used once present, while an embedded draft lives in the weights file.
+    if let (Fit::Gpu { draft: true, .. }, Some(draft)) = (fit, &entry.draft) {
+        if draft.embedded {
+            for (k, v) in cli_args_to_ini(&draft.args) {
+                set(&k, v);
+            }
+        } else if let Some(path) = installed.draft() {
+            set("spec-draft-model", path.display().to_string());
+            set("spec-draft-ngl", "999".into());
+            for (k, v) in cli_args_to_ini(&draft.args) {
+                set(&k, v);
+            }
         }
     }
     for (field, value) in &entry.sampling {
@@ -713,6 +719,63 @@ mod tests {
         }
         let args = preset_args(lightning, &store.installed(lightning).unwrap(), &interleaved, &small);
         assert!(args.contains(&("n-cpu-moe".into(), "39".into())), "{args:?}");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn qwen4_ple_and_embedded_mtp_preset() {
+        use crate::hardware::{Cpu, Gpu, GpuMemory, GpuVendor, Ram};
+        use crate::units::{Bytes, BytesPerSecond};
+        let catalog = Catalog::load_default();
+        let entry = catalog.get(&ModelId::new("qwen4-35b-a3b")).unwrap();
+        // Shard 2 (PLE n-gram table) is counted in download_size, not GPU weights_size.
+        assert!(entry.download_size() > entry.weights_size() + Bytes::gib(10));
+        assert!(entry.weights_size() < Bytes::gib(21));
+        let hw = Hardware {
+            gpus: vec![Gpu {
+                vendor: GpuVendor::Nvidia,
+                name: "NVIDIA GeForce RTX 5090".into(),
+                memory: GpuMemory::Dedicated { total: Bytes::gib(32), free: Bytes::gib(32) },
+                drives_display: true,
+                integrated: false,
+                bandwidth: Some(BytesPerSecond::gb_per_s(1792.0)),
+                pci: None,
+                device_index: Some(0),
+                compute_capability: None,
+            }],
+            ram: Ram { total: Bytes::gib(64), available: Bytes::gib(32) },
+            cpu: Cpu { model: "AMD Ryzen".into(), physical_cores: 8, logical_cores: 16, ..Cpu::default() },
+            notes: Vec::new(),
+        };
+        let root = std::env::temp_dir().join(format!("tasuke-qwen4-{}", std::process::id()));
+        let store = Store::new(&root);
+        fs::create_dir_all(store.model_dir(&entry.id)).unwrap();
+        // Without the PLE shard, the model is not installed.
+        for f in entry.files.iter().filter(|f| f.kind != crate::FileKind::Ple) {
+            fs::File::create(store.file_path(&entry.id, f)).unwrap().set_len(f.size.0).unwrap();
+        }
+        assert!(store.installed(entry).is_none(), "PLE shard must be required on disk");
+        // With the PLE shard present too, it is installed and uses embedded MTP whole on GPU.
+        let ple = entry.files.iter().find(|f| f.kind == crate::FileKind::Ple).unwrap();
+        fs::File::create(store.file_path(&entry.id, ple)).unwrap().set_len(ple.size.0).unwrap();
+        let installed = store.installed(entry).expect("installed with PLE shard");
+        let fit = fit::fit(entry, &hw, FitOptions::default());
+        assert!(matches!(fit, Fit::Gpu { draft: true, .. }), "{fit:?}");
+        let args = preset_args(entry, &installed, &fit, &hw);
+        let get = |k: &str| args.iter().find(|(key, _)| key == k).map(|(_, v)| v.as_str());
+        assert_eq!(get("load-mode"), Some("mmap"));
+        assert_eq!(get("lazy-mode"), Some("on"));
+        assert_eq!(get("override-tensor"), Some("per_layer_token_embd=CPU"));
+        assert_eq!(get("spec-type"), Some("draft-mtp"));
+        assert_eq!(get("spec-draft-n-max"), Some("2"));
+        assert_eq!(get("spec-draft-model"), None, "embedded MTP needs no separate draft file");
+        // When experts are offloaded on an 8 GiB GPU, embedded MTP must stay off.
+        let mut small = hw.clone();
+        small.gpus[0].memory = GpuMemory::Dedicated { total: Bytes::gib(8), free: Bytes::gib(8) };
+        let offload = fit::fit(entry, &small, FitOptions::default());
+        assert!(matches!(offload, Fit::GpuWithExpertOffload { .. }), "{offload:?}");
+        let off_args = preset_args(entry, &installed, &offload, &small);
+        assert!(!off_args.iter().any(|(k, _)| k.starts_with("spec-")), "{off_args:?}");
         fs::remove_dir_all(&root).unwrap();
     }
 

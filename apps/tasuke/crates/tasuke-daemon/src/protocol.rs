@@ -1,0 +1,347 @@
+//! Versioned newline-delimited JSON protocol for `tasuke-daemon`.
+
+use serde::{Deserialize, Serialize};
+use tasuke_agent::{
+    CallId, CaptureTarget, Decision, Entry, Event, Level, PreflightInfo, SessionId, Timestamp, TurnNumber, VisionPolicy,
+};
+use tasuke_models::{CloudProvider, ToolsConfig};
+
+use crate::chime::ChimeKind;
+use crate::voice::{VoiceState, VoiceTrigger};
+
+pub const PROTOCOL_VERSION: u32 = 1;
+/// Hard cap on one wire line so a misbehaving local client cannot exhaust RAM.
+pub const MAX_LINE_BYTES: usize = 2 * 1024 * 1024;
+
+/// Where a turn originated; `Voice` enables TTS-aware phrasing and read-only
+/// smart vision defaults unless explicitly overridden.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TurnSource {
+    #[default]
+    Chat,
+    Voice,
+    Routine,
+}
+
+/// Optional per-turn mode/model overrides supplied by a client.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TurnOverrides {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub act: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auto_approve_commands: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tools: Option<ToolsConfig>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub desktop_control: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub screen_vision: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub clipboard: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vision_policy: Option<VisionPolicy>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vision_max_width: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tts_output: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider: Option<CloudProvider>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub api_key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vision: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+}
+
+/// One request envelope sent by a client.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct WireRequest {
+    #[serde(default = "default_version")]
+    pub version: u32,
+    #[serde(flatten)]
+    pub request: Request,
+}
+
+fn default_version() -> u32 {
+    PROTOCOL_VERSION
+}
+
+impl WireRequest {
+    pub fn new(request: Request) -> WireRequest {
+        WireRequest { version: PROTOCOL_VERSION, request }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum Request {
+    Ping,
+    Status,
+    ListSessions,
+    CreateSession,
+    GetTranscript {
+        session_id: SessionId,
+    },
+    /// Capture the active window (or screen) into the daemon's RAM buffer
+    /// immediately — meant to be called the moment PTT / wake-word starts.
+    PreflightVision {
+        #[serde(default)]
+        target: CaptureTarget,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<SessionId>,
+    },
+    /// Start a turn on `session_id` (creating a session or continuing the
+    /// active voice session when omitted).
+    StartTurn {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<SessionId>,
+        text: String,
+        #[serde(default)]
+        source: TurnSource,
+        #[serde(default)]
+        overrides: TurnOverrides,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        preflight_frame_id: Option<u64>,
+    },
+    /// Answer a pending approval card from any connected client (GUI, HUD, voice, CLI).
+    Decide {
+        session_id: SessionId,
+        call_id: CallId,
+        decision: Decision,
+    },
+    /// Cancel a running turn (including voice barge-in).
+    Cancel {
+        session_id: SessionId,
+    },
+    /// Push-to-talk start: interrupts speech/turn (if barge-in enabled),
+    /// captures preflight vision, and starts Koe assistant capture.
+    VoiceStart,
+    /// Push-to-talk stop: finishes Koe recording and submits the voice turn.
+    VoiceStop,
+    /// Toggle push-to-talk (start if idle/speaking, stop if listening).
+    VoiceToggle,
+    /// Immediately silence TTS, cancel any active Koe capture, and cancel the active voice turn.
+    VoiceInterrupt,
+    /// Speak an arbitrary short message through the daemon's TTS queue.
+    VoiceSpeak {
+        text: String,
+    },
+    /// Play a listening cue chime immediately (for testing/previewing chime settings).
+    VoiceChime {
+        kind: ChimeKind,
+    },
+    /// Pin voice turns to an existing `session_id`, or clear (`None`) so the
+    /// next voice turn starts a brand-new conversation.
+    SetVoiceSession {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<SessionId>,
+    },
+    /// Attach or detach a project slug on an existing session.
+    SetSessionProject {
+        session_id: SessionId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project_id: Option<String>,
+    },
+    /// Reload `[voice]` and TTS settings from `~/.config/tasuke/config.toml` live.
+    ReloadConfig,
+    /// Upgrade this socket connection into a live push stream of [`DaemonEvent`]s.
+    Subscribe {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<SessionId>,
+    },
+    Shutdown,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Response {
+    pub version: u32,
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data: Option<ResponseData>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+impl Response {
+    pub fn ok(data: ResponseData) -> Response {
+        Response { version: PROTOCOL_VERSION, ok: true, data: Some(data), error: None }
+    }
+
+    pub fn err(msg: impl Into<String>) -> Response {
+        Response { version: PROTOCOL_VERSION, ok: false, data: None, error: Some(msg.into()) }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ResponseData {
+    Pong {
+        pid: u32,
+        version: u32,
+    },
+    Status(DaemonStatus),
+    Sessions {
+        sessions: Vec<SessionSummary>,
+    },
+    SessionCreated {
+        session_id: SessionId,
+    },
+    Transcript {
+        session_id: SessionId,
+        entries: Vec<TranscriptEntry>,
+    },
+    VisionCaptured(PreflightInfo),
+    TurnStarted {
+        session_id: SessionId,
+        turn_id: u64,
+    },
+    Accepted,
+    Subscribed,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DaemonStatus {
+    pub pid: u32,
+    pub version: u32,
+    pub socket: String,
+    pub active_turns: usize,
+    pub subscribers: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice_session: Option<SessionId>,
+    #[serde(default)]
+    pub voice_state: VoiceState,
+    #[serde(default)]
+    pub voice_trigger: VoiceTrigger,
+    #[serde(default)]
+    pub wake_active: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tts_backend: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tts_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_tts_latency_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<CloudProvider>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_vision: Option<PreflightInfo>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionSummary {
+    pub id: SessionId,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    pub created: Timestamp,
+    pub updated: Timestamp,
+    pub running: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "entry", rename_all = "snake_case")]
+pub enum TranscriptEntry {
+    User { turn: TurnNumber, text: String, at: Timestamp },
+    Event { turn: TurnNumber, event: Event },
+}
+
+impl From<Entry> for TranscriptEntry {
+    fn from(value: Entry) -> TranscriptEntry {
+        match value {
+            Entry::User { turn, text, at } => TranscriptEntry::User { turn, text, at },
+            Entry::Event { turn, event } => TranscriptEntry::Event { turn, event },
+        }
+    }
+}
+
+/// Real-time events pushed to subscribed clients (GUI, HUD, TTS, CLI).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum DaemonEvent {
+    /// A new user prompt was submitted to `session_id` (voice, CLI, or routine).
+    TurnPrompt {
+        session_id: SessionId,
+        turn_id: u64,
+        text: String,
+        at: Timestamp,
+        #[serde(default)]
+        source: TurnSource,
+    },
+    TurnEvent {
+        session_id: SessionId,
+        turn_id: u64,
+        event: Event,
+    },
+    VisionCaptured {
+        info: PreflightInfo,
+    },
+    SessionUpdated {
+        session_id: SessionId,
+        running: bool,
+    },
+    /// Hands-free voice state transition (for the click-through HUD & CLI).
+    VoiceStateChanged {
+        state: VoiceState,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<String>,
+    },
+    /// The pinned Jarvis voice session changed (`None` = start a new session on next voice turn).
+    VoiceSessionChanged {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<SessionId>,
+    },
+    /// A session's attached project changed.
+    SessionProjectChanged {
+        session_id: SessionId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project_id: Option<String>,
+    },
+    /// Proactive alert hook for background watchers (thermals, builds, calendar, game triggers).
+    WatcherAlert {
+        source: String,
+        level: Level,
+        title: String,
+        body: String,
+    },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn protocol_round_trips_requests_and_events() {
+        let req = WireRequest::new(Request::StartTurn {
+            session_id: None,
+            text: "What quest should I do next?".into(),
+            source: TurnSource::Voice,
+            overrides: TurnOverrides {
+                tts_output: Some(true),
+                screen_vision: Some(true),
+                vision_policy: Some(VisionPolicy::Auto),
+                ..TurnOverrides::default()
+            },
+            preflight_frame_id: Some(7),
+        });
+        let raw = serde_json::to_string(&req).unwrap();
+        let parsed: WireRequest = serde_json::from_str(&raw).unwrap();
+        assert_eq!(parsed, req);
+
+        let ev = DaemonEvent::WatcherAlert {
+            source: "checkup".into(),
+            level: Level::Warning,
+            title: "Low disk".into(),
+            body: "Root volume has 4 GiB free.".into(),
+        };
+        let raw_ev = serde_json::to_string(&ev).unwrap();
+        assert_eq!(serde_json::from_str::<DaemonEvent>(&raw_ev).unwrap(), ev);
+    }
+}

@@ -48,6 +48,11 @@ pub(crate) enum Record {
         text: String,
         keep: usize,
     },
+    /// Project attached to (or detached from) this session.
+    Project {
+        project: Option<String>,
+        at: Timestamp,
+    },
 }
 
 /// A transcript entry, for showing a conversation again.
@@ -62,6 +67,7 @@ pub struct Session {
     id: SessionId,
     path: PathBuf,
     title: String,
+    project: Option<String>,
     created: Timestamp,
     updated: Timestamp,
 }
@@ -69,6 +75,11 @@ pub struct Session {
 impl Session {
     /// A new, empty conversation (its file exists from now on).
     pub fn create(dir: &DataDir) -> io::Result<Session> {
+        Session::create_in_project(dir, None)
+    }
+
+    /// A new, empty conversation optionally attached to a project slug.
+    pub fn create_in_project(dir: &DataDir, project: Option<&str>) -> io::Result<Session> {
         let sessions = dir.sessions();
         std::fs::create_dir_all(&sessions)?;
         let created = Timestamp::now();
@@ -77,8 +88,15 @@ impl Session {
         let mut f = OpenOptions::new().write(true).create_new(true).open(&path)?;
         let line = serde_json::to_string(&Record::Meta { format: FORMAT, id: id.clone(), created })?;
         f.write_all(format!("{line}\n").as_bytes())?;
+        let clean_project = project
+            .map(crate::projects::normalize_project_id)
+            .filter(|p| !p.is_empty());
+        if let Some(ref p) = clean_project {
+            let pline = serde_json::to_string(&Record::Project { project: Some(p.clone()), at: created })?;
+            f.write_all(format!("{pline}\n").as_bytes())?;
+        }
         f.sync_all()?;
-        Ok(Session { id, path, title: String::new(), created, updated: created })
+        Ok(Session { id, path, title: String::new(), project: clean_project, created, updated: created })
     }
 
     pub fn load(dir: &DataDir, id: &SessionId) -> io::Result<Session> {
@@ -97,18 +115,29 @@ impl Session {
             .unwrap_or_default();
         let mut created = None;
         let mut title = String::new();
-        // The head is enough: the meta line, then the first user line.
-        for record in read_records(&path)?.into_iter().take(64) {
-            match record {
-                Record::Meta { created: c, .. } => created = Some(c),
-                Record::User { text, .. } => {
-                    title = make_title(&text);
-                    break;
+        let mut project = None;
+        let file = File::open(&path)?;
+        for (idx, line) in BufReader::new(file).lines().enumerate() {
+            let Ok(line) = line else { break };
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let need_head = title.is_empty() && idx < 64;
+            let is_project = trimmed.contains("\"kind\":\"project\"");
+            if !need_head && !is_project {
+                continue;
+            }
+            if let Ok(record) = serde_json::from_str::<Record>(trimmed) {
+                match record {
+                    Record::Meta { created: c, .. } if created.is_none() => created = Some(c),
+                    Record::User { text, .. } if title.is_empty() => title = make_title(&text),
+                    Record::Project { project: p, .. } => project = p,
+                    _ => {}
                 }
-                _ => {}
             }
         }
-        Ok(Session { id, path, title, created: created.unwrap_or(updated), updated })
+        Ok(Session { id, path, title, project, created: created.unwrap_or(updated), updated })
     }
 
     /// Every conversation, the most recently changed first.
@@ -147,6 +176,24 @@ impl Session {
     /// The first request's first line, shortened; empty until there is one.
     pub fn title(&self) -> &str {
         &self.title
+    }
+
+    /// Project slug attached to this session, if any.
+    pub fn project(&self) -> Option<&str> {
+        self.project.as_deref()
+    }
+
+    /// Attach this session to `project` (or detach with `None`), persisted to
+    /// the session's append-only `.jsonl`.
+    pub fn set_project(&mut self, project: Option<&str>) -> io::Result<()> {
+        let clean = project
+            .map(crate::projects::normalize_project_id)
+            .filter(|p| !p.is_empty());
+        let mut w = Writer::open(self)?;
+        w.append(&Record::Project { project: clean.clone(), at: Timestamp::now() })?;
+        w.sync()?;
+        self.project = clean;
+        Ok(())
     }
 
     pub fn created(&self) -> Timestamp {
@@ -492,5 +539,21 @@ mod tests {
         let t = make_title(long);
         assert!(t.ends_with('…') && t.chars().count() <= TITLE_CHARS + 1, "{t}");
         assert!(t.starts_with("How do I switch the keyboard layout"));
+    }
+
+    #[test]
+    fn project_binding_persists_across_reloads_and_reattachments() {
+        let dir = temp_dir();
+        let mut s = Session::create_in_project(&dir, Some("WoW Quest Pilot")).unwrap();
+        assert_eq!(s.project(), Some("wow-quest-pilot"));
+        let reloaded = Session::load(&dir, s.id()).unwrap();
+        assert_eq!(reloaded.project(), Some("wow-quest-pilot"));
+
+        s.set_project(Some("sekka")).unwrap();
+        assert_eq!(Session::load(&dir, s.id()).unwrap().project(), Some("sekka"));
+
+        s.set_project(None).unwrap();
+        assert_eq!(Session::load(&dir, s.id()).unwrap().project(), None);
+        std::fs::remove_dir_all(dir.path()).unwrap();
     }
 }

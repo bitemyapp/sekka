@@ -1,0 +1,279 @@
+//! Synchronous Unix-socket client for `tasuke-daemon`.
+
+use std::io::{self, BufRead, BufReader, Write};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use tasuke_agent::{CallId, CaptureTarget, Decision, PreflightInfo, SessionId};
+
+use crate::protocol::{
+    DaemonEvent, DaemonStatus, MAX_LINE_BYTES, Request, Response, ResponseData, SessionSummary, TranscriptEntry,
+    TurnOverrides, TurnSource, WireRequest,
+};
+use crate::server::default_socket_path;
+
+/// Typed client for talking to a running `tasuke-daemon`.
+#[derive(Clone, Debug)]
+pub struct DaemonClient {
+    socket: PathBuf,
+    timeout: Duration,
+}
+
+impl DaemonClient {
+    pub fn new(socket: impl Into<PathBuf>) -> DaemonClient {
+        DaemonClient { socket: socket.into(), timeout: Duration::from_secs(30) }
+    }
+
+    pub fn default_user() -> DaemonClient {
+        DaemonClient::new(default_socket_path())
+    }
+
+    pub fn with_timeout(mut self, timeout: Duration) -> DaemonClient {
+        self.timeout = timeout;
+        self
+    }
+
+    pub fn socket(&self) -> &Path {
+        &self.socket
+    }
+
+    pub fn exchange(&self, req: Request) -> io::Result<ResponseData> {
+        let mut stream = UnixStream::connect(&self.socket)?;
+        let _ = stream.set_read_timeout(Some(self.timeout));
+        let _ = stream.set_write_timeout(Some(self.timeout));
+        write_json_line(&mut stream, &WireRequest::new(req))?;
+        let mut reader = BufReader::new(stream);
+        let resp: Response = read_json_line(&mut reader)?;
+        if !resp.ok {
+            return Err(io::Error::other(resp.error.unwrap_or_else(|| "daemon rejected request".into())));
+        }
+        resp.data.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "daemon sent empty response"))
+    }
+
+    pub fn ping(&self) -> io::Result<(u32, u32)> {
+        match self.exchange(Request::Ping)? {
+            ResponseData::Pong { pid, version } => Ok((pid, version)),
+            other => Err(unexpected("pong", other)),
+        }
+    }
+
+    pub fn status(&self) -> io::Result<DaemonStatus> {
+        match self.exchange(Request::Status)? {
+            ResponseData::Status(s) => Ok(s),
+            other => Err(unexpected("status", other)),
+        }
+    }
+
+    pub fn list_sessions(&self) -> io::Result<Vec<SessionSummary>> {
+        match self.exchange(Request::ListSessions)? {
+            ResponseData::Sessions { sessions } => Ok(sessions),
+            other => Err(unexpected("sessions", other)),
+        }
+    }
+
+    pub fn create_session(&self) -> io::Result<SessionId> {
+        match self.exchange(Request::CreateSession)? {
+            ResponseData::SessionCreated { session_id } => Ok(session_id),
+            other => Err(unexpected("session_created", other)),
+        }
+    }
+
+    pub fn get_transcript(&self, session_id: SessionId) -> io::Result<Vec<TranscriptEntry>> {
+        match self.exchange(Request::GetTranscript { session_id })? {
+            ResponseData::Transcript { entries, .. } => Ok(entries),
+            other => Err(unexpected("transcript", other)),
+        }
+    }
+
+    pub fn preflight_vision(
+        &self,
+        target: CaptureTarget,
+        session_id: Option<SessionId>,
+    ) -> io::Result<PreflightInfo> {
+        match self.exchange(Request::PreflightVision { target, session_id })? {
+            ResponseData::VisionCaptured(info) => Ok(info),
+            other => Err(unexpected("vision_captured", other)),
+        }
+    }
+
+    pub fn start_turn(
+        &self,
+        session_id: Option<SessionId>,
+        text: impl Into<String>,
+        source: TurnSource,
+        overrides: TurnOverrides,
+        preflight_frame_id: Option<u64>,
+    ) -> io::Result<(SessionId, u64)> {
+        match self.exchange(Request::StartTurn {
+            session_id,
+            text: text.into(),
+            source,
+            overrides,
+            preflight_frame_id,
+        })? {
+            ResponseData::TurnStarted { session_id, turn_id } => Ok((session_id, turn_id)),
+            other => Err(unexpected("turn_started", other)),
+        }
+    }
+
+    pub fn decide(&self, session_id: SessionId, call_id: CallId, decision: Decision) -> io::Result<()> {
+        match self.exchange(Request::Decide { session_id, call_id, decision })? {
+            ResponseData::Accepted => Ok(()),
+            other => Err(unexpected("accepted", other)),
+        }
+    }
+
+    pub fn cancel(&self, session_id: SessionId) -> io::Result<()> {
+        match self.exchange(Request::Cancel { session_id })? {
+            ResponseData::Accepted => Ok(()),
+            other => Err(unexpected("accepted", other)),
+        }
+    }
+
+    pub fn voice_start(&self) -> io::Result<()> {
+        match self.exchange(Request::VoiceStart)? {
+            ResponseData::Accepted => Ok(()),
+            other => Err(unexpected("accepted", other)),
+        }
+    }
+
+    pub fn voice_stop(&self) -> io::Result<()> {
+        match self.exchange(Request::VoiceStop)? {
+            ResponseData::Accepted => Ok(()),
+            other => Err(unexpected("accepted", other)),
+        }
+    }
+
+    pub fn voice_toggle(&self) -> io::Result<()> {
+        match self.exchange(Request::VoiceToggle)? {
+            ResponseData::Accepted => Ok(()),
+            other => Err(unexpected("accepted", other)),
+        }
+    }
+
+    pub fn voice_interrupt(&self) -> io::Result<()> {
+        match self.exchange(Request::VoiceInterrupt)? {
+            ResponseData::Accepted => Ok(()),
+            other => Err(unexpected("accepted", other)),
+        }
+    }
+
+    pub fn voice_speak(&self, text: impl Into<String>) -> io::Result<()> {
+        match self.exchange(Request::VoiceSpeak { text: text.into() })? {
+            ResponseData::Accepted => Ok(()),
+            other => Err(unexpected("accepted", other)),
+        }
+    }
+
+    pub fn voice_chime(&self, kind: crate::chime::ChimeKind) -> io::Result<()> {
+        match self.exchange(Request::VoiceChime { kind })? {
+            ResponseData::Accepted => Ok(()),
+            other => Err(unexpected("accepted", other)),
+        }
+    }
+
+    pub fn set_voice_session(&self, session_id: Option<SessionId>) -> io::Result<()> {
+        match self.exchange(Request::SetVoiceSession { session_id })? {
+            ResponseData::Accepted => Ok(()),
+            other => Err(unexpected("accepted", other)),
+        }
+    }
+
+    pub fn set_session_project(&self, session_id: SessionId, project_id: Option<String>) -> io::Result<()> {
+        match self.exchange(Request::SetSessionProject { session_id, project_id })? {
+            ResponseData::Accepted => Ok(()),
+            other => Err(unexpected("accepted", other)),
+        }
+    }
+
+    pub fn reload_config(&self) -> io::Result<()> {
+        match self.exchange(Request::ReloadConfig)? {
+            ResponseData::Accepted => Ok(()),
+            other => Err(unexpected("accepted", other)),
+        }
+    }
+
+    pub fn shutdown(&self) -> io::Result<()> {
+        match self.exchange(Request::Shutdown)? {
+            ResponseData::Accepted => Ok(()),
+            other => Err(unexpected("accepted", other)),
+        }
+    }
+
+    /// Open a persistent event stream from the daemon (optionally filtered to one session).
+    pub fn subscribe(&self, session_id: Option<SessionId>) -> io::Result<EventSubscription> {
+        let mut stream = UnixStream::connect(&self.socket)?;
+        let _ = stream.set_write_timeout(Some(self.timeout));
+        let _ = stream.set_read_timeout(Some(self.timeout));
+        write_json_line(&mut stream, &WireRequest::new(Request::Subscribe { session_id }))?;
+        let mut reader = BufReader::new(stream);
+        let resp: Response = read_json_line(&mut reader)?;
+        if !resp.ok {
+            return Err(io::Error::other(resp.error.unwrap_or_else(|| "subscribe rejected".into())));
+        }
+        // Clear read timeout once subscribed so long idle waits don't fail.
+        let _ = reader.get_ref().set_read_timeout(None);
+        Ok(EventSubscription { reader })
+    }
+}
+
+/// Live push stream of [`DaemonEvent`]s from `tasuke-daemon`.
+pub struct EventSubscription {
+    reader: BufReader<UnixStream>,
+}
+
+impl EventSubscription {
+    pub fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+        self.reader.get_ref().set_read_timeout(timeout)
+    }
+
+    pub fn next_event(&mut self) -> io::Result<Option<DaemonEvent>> {
+        let mut line = String::new();
+        let n = self.reader.read_line(&mut line)?;
+        if n == 0 {
+            return Ok(None);
+        }
+        if n > MAX_LINE_BYTES {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "event line exceeds limit"));
+        }
+        let ev: DaemonEvent =
+            serde_json::from_str(line.trim()).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        Ok(Some(ev))
+    }
+}
+
+impl Iterator for EventSubscription {
+    type Item = io::Result<DaemonEvent>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self.next_event() {
+            Ok(Some(ev)) => Some(Ok(ev)),
+            Ok(None) => None,
+            Err(e) => Some(Err(e)),
+        }
+    }
+}
+
+pub(crate) fn write_json_line<W: Write, T: serde::Serialize>(w: &mut W, value: &T) -> io::Result<()> {
+    let mut s = serde_json::to_string(value).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    s.push('\n');
+    w.write_all(s.as_bytes())?;
+    w.flush()
+}
+
+pub(crate) fn read_json_line<R: BufRead, T: serde::de::DeserializeOwned>(r: &mut R) -> io::Result<T> {
+    let mut buf = Vec::new();
+    let n = r.read_until(b'\n', &mut buf)?;
+    if n == 0 {
+        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "connection closed"));
+    }
+    if buf.len() > MAX_LINE_BYTES {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "message exceeds limit"));
+    }
+    serde_json::from_slice(&buf).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+}
+
+fn unexpected(expected: &str, got: ResponseData) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, format!("expected {expected}, got {got:?}"))
+}

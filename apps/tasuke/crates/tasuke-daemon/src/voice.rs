@@ -1,0 +1,712 @@
+//! Voice trigger configuration, Koe assistant capture IPC client, wake-word
+//! matching, and streaming PipeWire VAD segmentation for Jarvis mode.
+
+use std::collections::VecDeque;
+use std::fs;
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::thread;
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use tasuke_agent::CaptureTarget;
+use tasuke_models::Paths;
+
+use crate::chime::ChimeConfig;
+use crate::tts::TtsConfig;
+
+pub const AUDIO_RATE: usize = 16_000;
+const CHUNK_SAMPLES: usize = AUDIO_RATE / 50; // 20 ms @ 16 kHz = 320 samples
+const CHUNK_BYTES: usize = CHUNK_SAMPLES * 2; // s16 mono = 640 bytes
+
+/// How the person triggers a voice turn.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VoiceTrigger {
+    /// Press a global shortcut (e.g. `tasuke voice toggle` or `start`/`stop`).
+    #[default]
+    PushToTalk,
+    /// Continuous low-CPU PipeWire VAD + Koe transcription looking for a wake phrase.
+    WakeWord,
+    /// Support both push-to-talk shortcuts and hands-free wake phrases.
+    Both,
+}
+
+impl VoiceTrigger {
+    pub fn parse(s: &str) -> Option<VoiceTrigger> {
+        match s.trim().to_ascii_lowercase().replace('-', "_").as_str() {
+            "push_to_talk" | "ptt" => Some(VoiceTrigger::PushToTalk),
+            "wake_word" | "wake" | "wakeword" => Some(VoiceTrigger::WakeWord),
+            "both" => Some(VoiceTrigger::Both),
+            _ => None,
+        }
+    }
+
+    pub fn uses_wake_word(self) -> bool {
+        matches!(self, VoiceTrigger::WakeWord | VoiceTrigger::Both)
+    }
+}
+
+/// Live state of the hands-free voice pipeline (broadcast to the HUD & CLI).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VoiceState {
+    #[default]
+    Idle,
+    Listening,
+    Transcribing,
+    Thinking,
+    Speaking,
+}
+
+/// `[voice]` table in `~/.config/tasuke/config.toml`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VoiceConfig {
+    pub trigger: VoiceTrigger,
+    pub wake_phrases: Vec<String>,
+    /// Seconds of trailing silence before a voice-initiated (wake-word)
+    /// utterance auto-finishes. Push-to-talk ignores this and records until
+    /// stopped manually.
+    pub silence_seconds: f32,
+    /// Maximum seconds per utterance.
+    pub max_seconds: u64,
+    /// Minimum RMS speech floor for wake-word VAD (adaptive above ambient noise).
+    pub speech_threshold: f32,
+    /// Interrupt current TTS playback & running voice turn when PTT starts.
+    pub barge_in: bool,
+    /// What screen region preflight vision captures on speech start.
+    pub capture_target: CaptureTarget,
+    /// Allow read-only clipboard access (`read_clipboard`) during voice turns.
+    pub clipboard: bool,
+    /// Override Koe's Unix control socket (`$XDG_RUNTIME_DIR/aizome-koe/control.sock`).
+    pub koe_socket: Option<PathBuf>,
+    /// PipeWire microphone source target (None = default mic).
+    pub audio_target: Option<String>,
+    /// Start/stop listening acoustic chime configuration (`[voice.chime]`).
+    pub chime: ChimeConfig,
+    /// Streaming text-to-speech configuration (`[voice.tts]`).
+    pub tts: TtsConfig,
+}
+
+impl Default for VoiceConfig {
+    fn default() -> VoiceConfig {
+        VoiceConfig {
+            trigger: VoiceTrigger::PushToTalk,
+            wake_phrases: vec![
+                "hey tasuke".into(),
+                "ok tasuke".into(),
+                "okay tasuke".into(),
+                "tasuke".into(),
+                "hey jarvis".into(),
+                "jarvis".into(),
+            ],
+            silence_seconds: 1.4,
+            max_seconds: 45,
+            speech_threshold: 0.015,
+            barge_in: true,
+            capture_target: CaptureTarget::FocusedWindow,
+            clipboard: false,
+            koe_socket: None,
+            audio_target: None,
+            chime: ChimeConfig::default(),
+            tts: TtsConfig::default(),
+        }
+    }
+}
+
+#[derive(Default, Deserialize)]
+struct VoiceConfigEnvelope {
+    #[serde(default)]
+    voice: VoiceConfig,
+}
+
+impl VoiceConfig {
+    /// Load `[voice]` from `config.toml`, falling back to defaults when missing.
+    pub fn load(paths: &Paths) -> VoiceConfig {
+        let Ok(raw) = fs::read_to_string(paths.config_file()) else {
+            return VoiceConfig::default();
+        };
+        match toml::from_str::<VoiceConfigEnvelope>(&raw) {
+            Ok(e) => e.voice,
+            Err(err) => {
+                log::warn!("invalid [voice] config in {}: {err}; using defaults", paths.config_file().display());
+                VoiceConfig::default()
+            }
+        }
+    }
+
+    /// Persist `[voice]` to `config.toml` atomically while preserving every
+    /// other table (`[model]`, `[server]`, `[agent]`, `[recommend]`, …).
+    pub fn save(&self, paths: &Paths) -> io::Result<()> {
+        let path = paths.config_file();
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let mut root: toml::Table = fs::read_to_string(&path)
+            .ok()
+            .and_then(|raw| toml::from_str(&raw).ok())
+            .unwrap_or_default();
+        let voice_val = toml::Value::try_from(self).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        root.insert("voice".into(), voice_val);
+        let serialized = toml::to_string_pretty(&root).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        let tmp = path.with_extension(format!("toml.tmp-{}", std::process::id()));
+        fs::write(&tmp, serialized)?;
+        fs::rename(&tmp, &path)
+    }
+
+    pub fn resolved_koe_socket(&self) -> PathBuf {
+        if let Some(p) = &self.koe_socket {
+            return p.clone();
+        }
+        default_koe_socket()
+    }
+}
+
+pub fn default_koe_socket() -> PathBuf {
+    std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| PathBuf::from("/tmp"))
+        .join("aizome-koe")
+        .join("control.sock")
+}
+
+/// Reply returned by Koe's `action = "capture"` assistant sink.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KoeCaptureReply {
+    #[serde(default)]
+    pub done: bool,
+    #[serde(default)]
+    pub text: Option<String>,
+    #[serde(default)]
+    pub duration_ms: Option<u64>,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct KoeWireResponse {
+    ok: bool,
+    #[serde(default)]
+    error: Option<String>,
+    #[serde(default)]
+    capture: Option<KoeCaptureReply>,
+}
+
+/// Synchronous Unix-socket client speaking Koe's `action = "capture"` protocol
+/// without depending on the `aizome-koe` workspace crate.
+#[derive(Clone, Debug)]
+pub struct KoeClient {
+    socket: PathBuf,
+    timeout: Duration,
+}
+
+impl KoeClient {
+    pub fn new(socket: impl Into<PathBuf>) -> KoeClient {
+        KoeClient { socket: socket.into(), timeout: Duration::from_secs(5) }
+    }
+
+    pub fn socket(&self) -> &Path {
+        &self.socket
+    }
+
+    fn call_capture(&self, capture: serde_json::Value) -> io::Result<KoeCaptureReply> {
+        let mut stream = UnixStream::connect(&self.socket).map_err(|e| {
+            io::Error::new(
+                e.kind(),
+                format!("cannot connect to Koe at {} (is Koe dictation enabled?): {e}", self.socket.display()),
+            )
+        })?;
+        let _ = stream.set_read_timeout(Some(self.timeout));
+        let _ = stream.set_write_timeout(Some(self.timeout));
+
+        let payload = serde_json::json!({
+            "action": "capture",
+            "version": 1,
+            "capture": capture,
+        });
+        let mut line = serde_json::to_vec(&payload).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        line.push(b'\n');
+        stream.write_all(&line)?;
+        stream.flush()?;
+
+        let mut reader = BufReader::new(stream);
+        let mut reply_buf = Vec::new();
+        reader.read_until(b'\n', &mut reply_buf)?;
+        if reply_buf.is_empty() {
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "Koe closed connection without a reply"));
+        }
+        let wire: KoeWireResponse =
+            serde_json::from_slice(&reply_buf).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        if !wire.ok {
+            return Err(io::Error::other(wire.error.unwrap_or_else(|| "Koe rejected capture request".into())));
+        }
+        Ok(wire.capture.unwrap_or_default())
+    }
+
+    pub fn start(&self, token: &str, silence_seconds: f32, max_seconds: u64) -> io::Result<KoeCaptureReply> {
+        self.call_capture(serde_json::json!({
+            "command": "start",
+            "token": token,
+            "silence_seconds": silence_seconds,
+            "max_seconds": max_seconds,
+        }))
+    }
+
+    pub fn stop(&self, token: &str) -> io::Result<KoeCaptureReply> {
+        self.call_capture(serde_json::json!({
+            "command": "stop",
+            "token": token,
+        }))
+    }
+
+    pub fn poll(&self, token: &str) -> io::Result<KoeCaptureReply> {
+        self.call_capture(serde_json::json!({
+            "command": "poll",
+            "token": token,
+        }))
+    }
+
+    pub fn cancel(&self, token: &str) -> io::Result<KoeCaptureReply> {
+        self.call_capture(serde_json::json!({
+            "command": "cancel",
+            "token": token,
+        }))
+    }
+
+    pub fn transcribe_pcm(&self, token: &str, path: &Path) -> io::Result<KoeCaptureReply> {
+        self.call_capture(serde_json::json!({
+            "command": "transcribe-pcm",
+            "token": token,
+            "path": path,
+        }))
+    }
+
+    /// Poll `token` until Koe finishes transcription or `cancel` / `max_wait` fires.
+    pub fn wait_for_transcript(
+        &self,
+        token: &str,
+        cancel: &AtomicBool,
+        max_wait: Duration,
+    ) -> io::Result<KoeCaptureReply> {
+        let start = std::time::Instant::now();
+        while !cancel.load(Ordering::SeqCst) && start.elapsed() < max_wait {
+            let reply = self.poll(token)?;
+            if reply.done {
+                return Ok(reply);
+            }
+            thread::sleep(Duration::from_millis(80));
+        }
+        if cancel.load(Ordering::SeqCst) {
+            let _ = self.cancel(token);
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "capture cancelled"));
+        }
+        let _ = self.cancel(token);
+        Err(io::Error::new(io::ErrorKind::TimedOut, "timed out waiting for Koe transcript"))
+    }
+}
+
+/// Match a configured wake phrase at the start of `transcript` (case-insensitive,
+/// ignoring leading/internal punctuation) and return the remaining spoken request.
+pub fn strip_wake_phrase(transcript: &str, phrases: &[String]) -> Option<String> {
+    // Tokenize into lowercase alphanumeric words while remembering byte ranges
+    // in the original transcript so we preserve original casing/punctuation in the rest.
+    let mut words: Vec<(String, usize, usize)> = Vec::new();
+    let mut cur_start: Option<usize> = None;
+    for (idx, ch) in transcript.char_indices() {
+        if ch.is_alphanumeric() {
+            if cur_start.is_none() {
+                cur_start = Some(idx);
+            }
+        } else if let Some(s) = cur_start.take() {
+            words.push((transcript[s..idx].to_ascii_lowercase(), s, idx));
+        }
+    }
+    if let Some(s) = cur_start {
+        words.push((transcript[s..].to_ascii_lowercase(), s, transcript.len()));
+    }
+    if words.is_empty() {
+        return None;
+    }
+
+    // Prefer longest matching phrase (e.g. "hey tasuke" over "tasuke").
+    let mut sorted_phrases: Vec<Vec<String>> = phrases
+        .iter()
+        .map(|p| {
+            p.split(|c: char| !c.is_alphanumeric())
+                .filter(|w| !w.is_empty())
+                .map(|w| w.to_ascii_lowercase())
+                .collect::<Vec<_>>()
+        })
+        .filter(|toks| !toks.is_empty())
+        .collect();
+    sorted_phrases.sort_by(|a, b| b.len().cmp(&a.len()));
+
+    for phrase in sorted_phrases {
+        if words.len() < phrase.len() {
+            continue;
+        }
+        if words[..phrase.len()].iter().zip(phrase.iter()).all(|((w, _, _), p)| w == p) {
+            let end_byte = words[phrase.len() - 1].2;
+            let rest = transcript[end_byte..]
+                .trim_start_matches(|c: char| c.is_whitespace() || matches!(c, ',' | '.' | '!' | '?' | ':' | ';'))
+                .trim();
+            return Some(rest.to_owned());
+        }
+    }
+    None
+}
+
+/// Output from [`VadSegmenter::push_chunk`].
+#[derive(Debug, PartialEq, Eq)]
+pub enum VadEvent {
+    /// Speech just crossed the adaptive onset threshold (ideal instant for
+    /// preflight vision capture!).
+    SpeechStarted,
+    /// A full utterance ended (raw 16 kHz mono signed-16-bit native-endian PCM).
+    Utterance(Vec<u8>),
+}
+
+/// Stateful streaming 16 kHz mono s16 Voice Activity Detector with adaptive
+/// ambient noise tracking and 300 ms pre-roll ring buffer.
+pub struct VadSegmenter {
+    min_threshold: f32,
+    noise_floor: f32,
+    silence_chunks: usize,
+    min_utterance_chunks: usize,
+    max_utterance_chunks: usize,
+    pre_roll: VecDeque<Vec<u8>>,
+    pre_roll_cap: usize,
+    in_speech: bool,
+    onset_streak: usize,
+    quiet_streak: usize,
+    utterance_chunks: usize,
+    buffer: Vec<u8>,
+}
+
+impl VadSegmenter {
+    pub fn new(speech_threshold: f32, silence_seconds: f32, max_seconds: u64) -> VadSegmenter {
+        let silence_chunks = ((silence_seconds.clamp(0.4, 10.0) * 50.0).round() as usize).max(15);
+        let max_utterance_chunks = (max_seconds.clamp(2, 60) as usize) * 50;
+        VadSegmenter {
+            min_threshold: speech_threshold.clamp(0.003, 0.25),
+            noise_floor: speech_threshold * 0.5,
+            silence_chunks,
+            min_utterance_chunks: 18, // 360 ms minimum speech
+            max_utterance_chunks,
+            pre_roll: VecDeque::with_capacity(16),
+            pre_roll_cap: 15, // 300 ms pre-roll so wake-word onset isn't clipped
+            in_speech: false,
+            onset_streak: 0,
+            quiet_streak: 0,
+            utterance_chunks: 0,
+            buffer: Vec::new(),
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.in_speech = false;
+        self.onset_streak = 0;
+        self.quiet_streak = 0;
+        self.utterance_chunks = 0;
+        self.buffer.clear();
+        self.pre_roll.clear();
+    }
+
+    /// Feed one 20 ms chunk (`640` bytes of 16 kHz mono s16 PCM).
+    pub fn push_chunk(&mut self, pcm_chunk: &[u8]) -> Option<VadEvent> {
+        let rms = pcm_s16_rms(pcm_chunk);
+        let threshold = self.min_threshold.max(self.noise_floor * 2.6);
+        let active = rms >= threshold;
+
+        if !self.in_speech {
+            // Update ambient noise estimate slowly during silence.
+            if !active {
+                self.noise_floor = self.noise_floor * 0.96 + rms * 0.04;
+                self.onset_streak = 0;
+            } else {
+                self.onset_streak += 1;
+            }
+            if self.pre_roll.len() >= self.pre_roll_cap {
+                self.pre_roll.pop_front();
+            }
+            self.pre_roll.push_back(pcm_chunk.to_vec());
+
+            // Require 3 consecutive speech chunks (60 ms) to ignore clicks/key taps.
+            if self.onset_streak >= 3 {
+                self.in_speech = true;
+                self.onset_streak = 0;
+                self.quiet_streak = 0;
+                self.utterance_chunks = 0;
+                self.buffer.clear();
+                for prev in self.pre_roll.drain(..) {
+                    self.buffer.extend_from_slice(&prev);
+                    self.utterance_chunks += 1;
+                }
+                return Some(VadEvent::SpeechStarted);
+            }
+            return None;
+        }
+
+        self.buffer.extend_from_slice(pcm_chunk);
+        self.utterance_chunks += 1;
+        if active {
+            self.quiet_streak = 0;
+        } else {
+            self.quiet_streak += 1;
+        }
+
+        if self.quiet_streak >= self.silence_chunks || self.utterance_chunks >= self.max_utterance_chunks {
+            let chunks = self.utterance_chunks;
+            let pcm = std::mem::take(&mut self.buffer);
+            self.in_speech = false;
+            self.quiet_streak = 0;
+            self.utterance_chunks = 0;
+            if chunks >= self.min_utterance_chunks {
+                return Some(VadEvent::Utterance(pcm));
+            }
+        }
+        None
+    }
+}
+
+fn pcm_s16_rms(bytes: &[u8]) -> f32 {
+    let n = bytes.len() / 2;
+    if n == 0 {
+        return 0.0;
+    }
+    let mut sum = 0.0f64;
+    for pair in bytes.chunks_exact(2) {
+        let sample = i16::from_ne_bytes([pair[0], pair[1]]) as f64 / 32768.0;
+        sum += sample * sample;
+    }
+    (sum / n as f64).sqrt() as f32
+}
+
+/// Spawn the background PipeWire wake-word listener thread when `config.trigger`
+/// enables wake-word detection. Exits cleanly whenever `stop` or `shutdown` is
+/// signaled, reads wake phrases dynamically via `get_wake_phrases`, and delivers
+/// both one-shot commands (`Some("...")`) and wake-word-only attention calls
+/// (`Some("")`) to `on_wake_utterance`.
+pub fn spawn_wake_monitor<FStart, FUtter, FPause, FPhrases>(
+    config: VoiceConfig,
+    runtime_dir: PathBuf,
+    stop: Arc<AtomicBool>,
+    shutdown: Arc<AtomicBool>,
+    is_paused: FPause,
+    get_wake_phrases: FPhrases,
+    on_speech_started: FStart,
+    on_wake_utterance: FUtter,
+) where
+    FPause: Fn() -> bool + Send + 'static,
+    FPhrases: Fn() -> Vec<String> + Send + 'static,
+    FStart: Fn() -> Option<u64> + Send + 'static,
+    FUtter: Fn(String, Option<u64>) + Send + 'static,
+{
+    let _ = thread::Builder::new().name("tasuke-wake-monitor".into()).spawn(move || {
+        let koe = KoeClient::new(config.resolved_koe_socket());
+        let voice_dir = runtime_dir.join("voice");
+        let _ = fs::create_dir_all(&voice_dir);
+        let _ = fs::set_permissions(&voice_dir, fs::Permissions::from_mode(0o700));
+        let seq = AtomicU64::new(1);
+        let should_stop = || stop.load(Ordering::SeqCst) || shutdown.load(Ordering::SeqCst);
+
+        while !should_stop() {
+            let mut cmd = Command::new("pw-record");
+            cmd.args([
+                "--raw",
+                "--rate=16000",
+                "--channels=1",
+                "--format=s16",
+                "--media-role=Communication",
+                "--properties=application.name=Tasuke node.description=TasukeWake",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+            if let Some(target) = &config.audio_target {
+                cmd.arg(format!("--target={target}"));
+            }
+            cmd.arg("-");
+
+            let mut child = match cmd.spawn() {
+                Ok(c) => c,
+                Err(e) => {
+                    log::warn!("tasuke wake monitor could not start pw-record: {e}");
+                    thread::sleep(Duration::from_secs(5));
+                    continue;
+                }
+            };
+            let Some(mut stdout) = child.stdout.take() else {
+                let _ = child.kill();
+                let _ = child.wait();
+                thread::sleep(Duration::from_secs(2));
+                continue;
+            };
+
+            let mut vad = VadSegmenter::new(config.speech_threshold, config.silence_seconds, config.max_seconds);
+            let mut buf = [0u8; CHUNK_BYTES];
+            let mut pending_frame: Option<u64> = None;
+
+            while !should_stop() {
+                if stdout.read_exact(&mut buf).is_err() {
+                    break;
+                }
+                if should_stop() {
+                    break;
+                }
+                if is_paused() {
+                    vad.reset();
+                    pending_frame = None;
+                    continue;
+                }
+                match vad.push_chunk(&buf) {
+                    Some(VadEvent::SpeechStarted) => {
+                        pending_frame = on_speech_started();
+                    }
+                    Some(VadEvent::Utterance(pcm)) => {
+                        let frame_id = pending_frame.take();
+                        let id = seq.fetch_add(1, Ordering::Relaxed);
+                        let pcm_path = voice_dir.join(format!("wake-{}-{id}.pcm", std::process::id()));
+                        if write_private_file(&pcm_path, &pcm).is_err() {
+                            continue;
+                        }
+                        let token = format!("tasuke-wake-{}-{id}", std::process::id());
+                        let transcript = match koe.transcribe_pcm(&token, &pcm_path) {
+                            Ok(_) => koe
+                                .wait_for_transcript(&token, &stop, Duration::from_secs(20))
+                                .ok()
+                                .and_then(|r| r.text),
+                            Err(_) => None,
+                        };
+                        let _ = fs::remove_file(&pcm_path);
+                        let phrases = get_wake_phrases();
+                        if !should_stop()
+                            && let Some(text) = transcript
+                            && let Some(command) = strip_wake_phrase(&text, &phrases)
+                        {
+                            on_wake_utterance(command, frame_id);
+                        }
+                    }
+                    None => {}
+                }
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+            if !should_stop() {
+                thread::sleep(Duration::from_secs(2));
+            }
+        }
+    });
+}
+
+fn write_private_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut f = fs::OpenOptions::new().create(true).write(true).truncate(true).mode(0o600).open(path)?;
+    f.write_all(bytes)?;
+    f.flush()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strip_wake_phrase_matches_case_and_punctuation() {
+        let phrases = VoiceConfig::default().wake_phrases;
+        assert_eq!(
+            strip_wake_phrase("Hey, Tasuke! Where should I farm gold next?", &phrases).as_deref(),
+            Some("Where should I farm gold next?")
+        );
+        assert_eq!(
+            strip_wake_phrase("Jarvis, look at my quest log.", &phrases).as_deref(),
+            Some("look at my quest log.")
+        );
+        assert_eq!(strip_wake_phrase("Okay Tasuke: check CPU temp", &phrases).as_deref(), Some("check CPU temp"));
+        assert_eq!(strip_wake_phrase("Hey Tasuke.", &phrases).as_deref(), Some(""));
+        assert_eq!(strip_wake_phrase("Pull the boss on three", &phrases), None);
+    }
+
+    #[test]
+    fn vad_segmenter_detects_speech_onset_preroll_and_trailing_silence() {
+        let mut vad = VadSegmenter::new(0.02, 0.5, 10);
+        let quiet: Vec<u8> = (0..CHUNK_SAMPLES).flat_map(|_| 40_i16.to_ne_bytes()).collect();
+        let loud: Vec<u8> =
+            (0..CHUNK_SAMPLES).flat_map(|i| if i % 2 == 0 { 6000_i16 } else { -6000_i16 }.to_ne_bytes()).collect();
+
+        // Ambient silence populates pre-roll without triggering.
+        for _ in 0..20 {
+            assert_eq!(vad.push_chunk(&quiet), None);
+        }
+        // Single transient click (1 chunk) should NOT trigger.
+        assert_eq!(vad.push_chunk(&loud), None);
+        assert_eq!(vad.push_chunk(&quiet), None);
+
+        // Sustained speech triggers SpeechStarted on chunk 3.
+        assert_eq!(vad.push_chunk(&loud), None);
+        assert_eq!(vad.push_chunk(&loud), None);
+        assert_eq!(vad.push_chunk(&loud), Some(VadEvent::SpeechStarted));
+
+        for _ in 0..20 {
+            assert_eq!(vad.push_chunk(&loud), None);
+        }
+
+        // Trailing silence emits Utterance once hangover threshold is reached.
+        let mut emitted = None;
+        for _ in 0..35 {
+            if let Some(ev) = vad.push_chunk(&quiet) {
+                emitted = Some(ev);
+                break;
+            }
+        }
+        let Some(VadEvent::Utterance(pcm)) = emitted else {
+            panic!("expected VadEvent::Utterance after trailing silence");
+        };
+        // Includes pre-roll + speech + trailing silence.
+        assert!(pcm.len() > 25 * CHUNK_BYTES, "pcm too short: {}", pcm.len());
+    }
+
+    #[test]
+    fn voice_config_loads_from_tasuke_config_toml_without_breaking_other_sections() {
+        let dir = std::env::temp_dir().join(format!("tasuke-voice-cfg-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let paths = Paths::under(&dir);
+        fs::create_dir_all(&paths.config_dir).unwrap();
+        fs::write(
+            paths.config_file(),
+            r#"
+[model]
+id = "claude-haiku-4-5"
+provider = "anthropic"
+
+[voice]
+trigger = "both"
+silence_seconds = 1.2
+wake_phrases = ["hey jarvis", "tasuke"]
+barge_in = true
+
+[voice.tts]
+backend = "openai_speech"
+openai_voice = "alloy"
+"#,
+        )
+        .unwrap();
+
+        let cfg = VoiceConfig::load(&paths);
+        assert_eq!(cfg.trigger, VoiceTrigger::Both);
+        assert!((cfg.silence_seconds - 1.2).abs() < 1e-4);
+        assert_eq!(cfg.wake_phrases, vec!["hey jarvis", "tasuke"]);
+        assert_eq!(cfg.tts.backend, crate::tts::TtsBackend::OpenAiSpeech);
+        assert_eq!(cfg.tts.openai_voice, "alloy");
+        // Verify tasuke_models::Config still loads cleanly and preserves [voice]!
+        let mcfg = tasuke_models::Config::load(&paths).unwrap();
+        assert!(mcfg.other.contains_key("voice"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

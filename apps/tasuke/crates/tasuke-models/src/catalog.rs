@@ -292,6 +292,9 @@ pub enum Coords {
 #[serde(rename_all = "lowercase")]
 pub enum FileKind {
     Weights,
+    /// Per-layer n-gram embedding table (lazy-loaded off VRAM via mmap,
+    /// required on disk beside the weights).
+    Ple,
     Mmproj,
     /// A draft head for speculative decoding: it makes the model faster and
     /// changes nothing it says, so a model without it still runs.
@@ -301,8 +304,12 @@ pub enum FileKind {
 /// How a draft head is run, and what it costs and gains, measured.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Draft {
+    /// Whether the draft head lives inside the weights GGUF rather than a
+    /// separate `draft` file (e.g. Qwen4's embedded MTP block).
+    #[serde(default)]
+    pub embedded: bool,
     /// llama-server's draft arguments (`--spec-type draft-mtp`, how many
-    /// tokens to draft); the draft file's path is added to them.
+    /// tokens to draft); an external draft file's path is added to them.
     pub args: Vec<String>,
     /// GPU memory the draft adds at the default context: its weights, its
     /// cache and its compute buffer.
@@ -491,8 +498,9 @@ impl Catalog {
             if e.roles.contains(&Role::Desktop) && e.vision.is_none() {
                 return bad(&e.id, "the desktop role needs vision".into());
             }
-            if e.draft.is_some() != e.draft_file().is_some() {
-                return bad(&e.id, "a draft needs exactly when a draft file is listed".into());
+            let needs_draft_file = e.draft.as_ref().is_some_and(|d| !d.embedded);
+            if needs_draft_file != e.draft_file().is_some() {
+                return bad(&e.id, "an external draft needs exactly when a draft file is listed".into());
             }
             if e.draft.as_ref().is_some_and(|d| !(d.speedup >= 1.0)) {
                 return bad(&e.id, "a draft that doesn't speed the model up shouldn't be listed".into());

@@ -2,14 +2,16 @@
 //! Tasuke keeps its files.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde::Deserialize;
-use tasuke_models::CloudProvider;
+use tasuke_models::{CloudProvider, ToolsConfig};
 
 use crate::ids::{StepBudget, Tokens};
 use crate::provider::Wire;
 use crate::skills::Skills;
+use crate::vision::{CapturedFrame, DEFAULT_OVERVIEW_WIDTH, VisionBuffer, VisionPolicy};
 
 /// The model server's port when the user unit runs it (DESIGN.md).
 pub const DEFAULT_PORT: u16 = 8737;
@@ -130,6 +132,14 @@ impl DataDir {
     pub fn memory_file(&self) -> PathBuf {
         self.0.join("memory.toml")
     }
+
+    pub fn memory_db(&self) -> PathBuf {
+        self.0.join("memory.db")
+    }
+
+    pub fn memory_backups(&self) -> PathBuf {
+        self.0.join("memory-backups")
+    }
 }
 
 pub(crate) fn home_dir() -> PathBuf {
@@ -155,14 +165,45 @@ pub struct Options {
     /// When off, Tasuke only inspects and explains: state-changing tools
     /// are not offered to the model at all.
     pub act: bool,
+    /// When true (and `act` is on), non-refused user shell commands run
+    /// automatically without pausing for an approval card. Hard safety
+    /// refusals (`policy::refused`) and root password auth always stay active.
+    pub auto_approve_commands: bool,
+    /// Which generic and backend-specific (OpenAI / Anthropic) tools are
+    /// exposed to the agent.
+    pub tools: ToolsConfig,
     /// The desktop tools (screenshot, clicks, keys): off until the person turns it on.
     pub desktop_control: bool,
+    /// Read-only screen vision (`look_at_screen`, `zoom_screen`), decoupled from
+    /// mouse/keyboard input so voice/gaming mode can see the screen safely.
+    pub screen_vision: bool,
+    /// Read-only clipboard access (`read_clipboard`): off by default for privacy.
+    pub clipboard: bool,
+    /// How aggressively read-only vision attaches screenshots to a turn.
+    pub vision_policy: VisionPolicy,
+    /// Maximum width in pixels for read-only overview JPEGs (default 1024).
+    pub vision_max_width: u32,
+    /// True when the response will be spoken aloud via text-to-speech: keeps
+    /// replies concise, natural, and free of raw markdown tables or verbatim URLs.
+    pub tts_output: bool,
+    /// Optional shared preflight buffer (owned by `tasuke-daemon`).
+    pub vision_buffer: Option<Arc<VisionBuffer>>,
+    /// Optional frame already captured in RAM when speech started.
+    pub preflight_frame: Option<Arc<CapturedFrame>>,
     /// The OpenAI-compatible endpoint, ending in `/v1` (a cloud provider's
     /// API root for a cloud model).
     pub base_url: String,
     /// The model id the server knows (router mode loads it on demand).
     pub model: String,
     pub api_key: Option<String>,
+    /// True when authenticating via OpenAI "Sign in with ChatGPT" plan usage
+    /// OAuth rather than a developer API key (omits unsupported Responses fields
+    /// such as `max_output_tokens`).
+    pub subscription_auth: bool,
+    /// Set by [`Options::resolve_key`] when refreshing a saved ChatGPT
+    /// subscription failed (e.g. expired refresh token), so the turn surfaces
+    /// an actionable sign-in error.
+    pub auth_error: Option<String>,
     /// Whose cloud the model runs in; `None` for the local server.
     pub provider: Option<CloudProvider>,
     pub step_budget: StepBudget,
@@ -190,6 +231,11 @@ pub struct Options {
     /// The conversation this turn belongs to (set by the turn), which a
     /// search of earlier conversations leaves out.
     pub session: Option<crate::ids::SessionId>,
+    /// Active project slug for this turn (defaults from the session's project).
+    pub project: Option<String>,
+    /// Default working directory for `run_command` and relative file paths
+    /// (defaults from the active project's primary directory when set).
+    pub working_dir: Option<PathBuf>,
     pub data_dir: DataDir,
     /// `tasuke-helper`, run through pkexec for `run_as_root`.
     pub helper: PathBuf,
@@ -213,10 +259,21 @@ impl Options {
     pub fn new(base_url: impl Into<String>, model: impl Into<String>) -> Options {
         Options {
             act: true,
+            auto_approve_commands: false,
+            tools: ToolsConfig::default(),
             desktop_control: false,
+            screen_vision: false,
+            clipboard: false,
+            vision_policy: VisionPolicy::Auto,
+            vision_max_width: DEFAULT_OVERVIEW_WIDTH,
+            tts_output: false,
+            vision_buffer: None,
+            preflight_frame: None,
             base_url: base_url.into(),
             model: model.into(),
             api_key: None,
+            subscription_auth: false,
+            auth_error: None,
             provider: None,
             step_budget: StepBudget::default(),
             time_limit: None,
@@ -230,6 +287,8 @@ impl Options {
             keep_reasoning: false,
             skills: Skills::default(),
             session: None,
+            project: None,
+            working_dir: None,
             data_dir: DataDir::user(),
             helper: default_helper(),
             user_command_prefix: Vec::new(),
@@ -259,8 +318,24 @@ impl Options {
         if let Some(act) = config.agent.act {
             o.act = act;
         }
+        if let Some(auto) = config.agent.auto_approve_commands {
+            o.auto_approve_commands = auto;
+        }
+        o.tools = config.tools;
         if let Some(d) = config.agent.desktop_control {
             o.desktop_control = d;
+        }
+        if let Some(v) = config.agent.screen_vision {
+            o.screen_vision = v;
+        }
+        if let Some(cb) = config.agent.clipboard {
+            o.clipboard = cb;
+        }
+        if let Some(p) = config.agent.vision_policy.as_deref().and_then(VisionPolicy::parse) {
+            o.vision_policy = p;
+        }
+        if let Some(t) = config.agent.tts_output {
+            o.tts_output = t;
         }
         o.skills = Skills::discover();
         o
@@ -273,9 +348,11 @@ impl Options {
         self.provider = Some(provider);
         self.base_url = provider.api_base();
         self.model = model.to_owned();
-        // The key is looked up when it's needed ([`Options::resolve_key`]), off
-        // the window's thread.
+        // The key or OAuth token is looked up when needed ([`Options::resolve_key`]),
+        // off the window's thread.
         self.api_key = None;
+        self.subscription_auth = false;
+        self.auth_error = None;
         self.vision = true;
         self.set_of_marks = true;
         self.coords = Coords::Pixel;
@@ -285,14 +362,28 @@ impl Options {
         self.keep_reasoning = false;
     }
 
-    /// A cloud model's key, from the keyring or the environment, unless one
-    /// was given. The keyring may be slow (or ask to be unlocked): call it
-    /// off any window's thread.
+    /// A cloud model's key or ChatGPT subscription OAuth token, unless one was
+    /// given. The keyring or token refresh may block: call it off any window's
+    /// thread.
     pub fn resolve_key(&mut self) {
         if let Some(p) = self.provider
             && self.api_key.is_none()
         {
-            self.api_key = tasuke_models::secrets::key_for(p).map(|k| k.expose().to_owned());
+            let paths = tasuke_models::Paths::from_env();
+            match tasuke_models::cloud::auth_for(p, &paths) {
+                Ok(Some(auth)) => {
+                    self.subscription_auth = auth.is_subscription();
+                    self.api_key = Some(auth.bearer().expose().to_owned());
+                    self.auth_error = None;
+                }
+                Ok(None) => {
+                    self.subscription_auth = false;
+                }
+                Err(e) => {
+                    self.subscription_auth = false;
+                    self.auth_error = Some(e.to_string());
+                }
+            }
         }
     }
 
@@ -304,6 +395,8 @@ impl Options {
         self.base_url = fresh.base_url;
         self.model = fresh.model;
         self.api_key = read_api_key();
+        self.subscription_auth = false;
+        self.auth_error = None;
         self.vision = fresh.vision;
         self.set_of_marks = fresh.set_of_marks;
         self.coords = fresh.coords;
@@ -339,6 +432,7 @@ pub struct Config {
     pub model: ModelConfig,
     pub server: ServerConfig,
     pub agent: AgentConfig,
+    pub tools: ToolsConfig,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -361,7 +455,12 @@ pub struct ServerConfig {
 #[serde(default)]
 pub struct AgentConfig {
     pub act: Option<bool>,
+    pub auto_approve_commands: Option<bool>,
     pub desktop_control: Option<bool>,
+    pub screen_vision: Option<bool>,
+    pub clipboard: Option<bool>,
+    pub vision_policy: Option<String>,
+    pub tts_output: Option<bool>,
 }
 
 impl Config {

@@ -4,9 +4,16 @@
 # skills. The window (aizome-tasuke) is built in Aizome's workspace.
 {
   lib,
+  callPackage,
   rustPlatform,
+  makeWrapper,
   bash,
   libsecret,
+  pipewire,
+  espeak-ng,
+  wl-clipboard,
+  sherpa-onnx,
+  kokoro ? callPackage ./kokoro.nix { },
 }:
 let
   # Content-addressed source: the same derivation wherever the checkout is.
@@ -30,6 +37,7 @@ rustPlatform.buildRustPackage {
   version = "0.1.0";
   src = source;
   cargoLock.lockFile = ../Cargo.lock;
+  nativeBuildInputs = [ makeWrapper ];
   # The agent finds its helper here, the path the polkit action names.
   env.TASUKE_HELPER_PATH = "${placeholder "out"}/libexec/tasuke-helper";
   # Root commands run in the system's shell, from this package.
@@ -45,6 +53,18 @@ rustPlatform.buildRustPackage {
       $out/share/polkit-1/actions/io.github.bitemyapp.Tasuke.policy \
       --subst-var-by helper $out/libexec/tasuke-helper
     cp -r skills $out/share/tasuke/skills
+    for bin in tasuke tasuke-daemon; do
+      wrapProgram $out/bin/$bin \
+        --set-default TASUKE_KOKORO ${kokoro} \
+        --set-default TASUKE_SHERPA_ONNX ${sherpa-onnx}/lib/libsherpa-onnx-c-api.so \
+        --suffix PATH : ${
+          lib.makeBinPath [
+            pipewire
+            espeak-ng
+            wl-clipboard
+          ]
+        }
+    done
   '';
   meta = {
     description = "Tasuke, Sekka's private local assistant: models, model server, root helper and CLI";

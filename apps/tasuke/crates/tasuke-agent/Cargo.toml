@@ -13,6 +13,11 @@ toml = { workspace = true }
 libc = { workspace = true }
 ureq = { workspace = true }
 png = { workspace = true }
+image = { workspace = true }
+# Declared with full features directly so both apps/tasuke and desktop/aizome
+# workspaces enable SQLite authorizer hooks, limits, online backup, and REGEXP.
+rusqlite = { version = "0.40", features = ["bundled", "hooks", "limits", "backup", "functions"] }
+regex = "1"
 similar = { workspace = true }
 log = { workspace = true }
 tasuke-models = { workspace = true }
