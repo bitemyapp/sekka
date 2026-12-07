@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use aizome_kit::prelude::*;
 use aizome_kit::{Anchors, KeyboardInteractivity, Layer, LayerOptions, Margins, row};
-use tasuke_agent::{Event, Level};
+use tasuke_agent::{Event, Level, SessionId};
 use tasuke_daemon::{DaemonClient, DaemonEvent, VoiceState, default_socket_path};
 pub use tasuke_daemon::{HudInstanceLock, acquire_hud_lock, hud_pid_path, running_hud_pid, stop_running_hud};
 
@@ -35,6 +35,7 @@ pub enum HudMsg {
 pub struct HudState {
     pub connected: bool,
     pub voice_state: VoiceState,
+    pub active_session: Option<SessionId>,
     pub prompt: Option<String>,
     pub reply: String,
     pub tool_note: Option<String>,
@@ -55,6 +56,7 @@ impl HudState {
                 match state {
                     VoiceState::Listening => {
                         self.visible = true;
+                        self.active_session = None;
                         self.reply.clear();
                         self.tool_note = None;
                         self.alert = None;
@@ -131,57 +133,74 @@ impl HudState {
                 self.vision_badge = Some(place);
                 None
             }
-            DaemonEvent::TurnEvent { event, .. } => match event {
-                Event::TurnStarted { turn } => {
-                    if turn.0 <= 1 {
-                        self.reply.clear();
-                    }
-                    self.tool_note = None;
-                    self.notice = None;
-                    self.alert = None;
-                    self.visible = true;
-                    self.hide_generation += 1;
-                    None
+            DaemonEvent::TurnPrompt { session_id, source, .. } => {
+                if source == tasuke_daemon::TurnSource::Voice || self.active_session.is_none() {
+                    self.active_session = Some(session_id);
                 }
-                Event::TextDelta { text } => {
-                    self.visible = true;
-                    self.tool_note = None;
-                    self.reply.push_str(&text);
-                    self.hide_generation += 1;
-                    None
+                None
+            }
+            DaemonEvent::TurnEvent { session_id, event, .. } => {
+                if let Some(active) = &self.active_session
+                    && active != &session_id
+                {
+                    return None;
                 }
-                Event::ToolCall { call, .. } => {
-                    self.visible = true;
-                    self.tool_note = Some(truncate_chars(&call.summary(), 72));
-                    self.hide_generation += 1;
-                    None
+                if self.active_session.is_none() {
+                    self.active_session = Some(session_id);
                 }
-                Event::TurnFinished { .. } => {
-                    self.tool_note = None;
-                    if self.voice_state == VoiceState::Idle && self.visible {
+                match event {
+                    Event::TurnStarted { turn } => {
+                        if turn.0 <= 1 {
+                            self.reply.clear();
+                        }
+                        self.tool_note = None;
+                        self.notice = None;
+                        self.alert = None;
+                        self.visible = true;
                         self.hide_generation += 1;
-                        Some(AUTO_HIDE_REPLY)
-                    } else {
                         None
                     }
+                    Event::TextDelta { text } => {
+                        self.visible = true;
+                        self.tool_note = None;
+                        self.reply.push_str(&text);
+                        self.hide_generation += 1;
+                        None
+                    }
+                    Event::ToolCall { call, .. } => {
+                        self.visible = true;
+                        self.tool_note = Some(truncate_chars(&call.summary(), 72));
+                        self.hide_generation += 1;
+                        None
+                    }
+                    Event::TurnFinished { .. } => {
+                        self.tool_note = None;
+                        self.active_session = None;
+                        if self.voice_state == VoiceState::Idle && self.visible {
+                            self.hide_generation += 1;
+                            Some(AUTO_HIDE_REPLY)
+                        } else {
+                            None
+                        }
+                    }
+                    Event::Error { text, .. } => {
+                        self.visible = true;
+                        self.tool_note = None;
+                        self.active_session = None;
+                        self.notice = Some(truncate_chars(&text, 160));
+                        self.hide_generation += 1;
+                        Some(AUTO_HIDE_ALERT)
+                    }
+                    _ => None,
                 }
-                Event::Error { text, .. } => {
-                    self.visible = true;
-                    self.tool_note = None;
-                    self.notice = Some(truncate_chars(&text, 160));
-                    self.hide_generation += 1;
-                    Some(AUTO_HIDE_ALERT)
-                }
-                _ => None,
-            },
+            }
             DaemonEvent::WatcherAlert { level, title, body, .. } => {
                 self.visible = true;
                 self.alert = Some((level, truncate_chars(&title, 60), truncate_chars(&body, 180)));
                 self.hide_generation += 1;
                 Some(AUTO_HIDE_ALERT)
             }
-            DaemonEvent::TurnPrompt { .. }
-            | DaemonEvent::SessionUpdated { .. }
+            DaemonEvent::SessionUpdated { .. }
             | DaemonEvent::SessionProjectChanged { .. }
             | DaemonEvent::VoiceSessionChanged { .. } => None,
         }
@@ -209,6 +228,7 @@ impl HudState {
     pub fn try_auto_hide(&mut self, generation: u64) -> bool {
         if self.hide_generation == generation && self.voice_state == VoiceState::Idle {
             self.visible = false;
+            self.active_session = None;
             self.vision_badge = None;
             self.prompt = None;
             self.reply.clear();

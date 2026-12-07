@@ -661,33 +661,45 @@ fn dispatch(req: Request, inner: &Arc<Inner>) -> Response {
         Request::Ping => Response::ok(ResponseData::Pong { pid: std::process::id(), version: PROTOCOL_VERSION }),
         Request::Status => {
             let cfg = ModelsConfig::load(&inner.config.paths).unwrap_or_default();
-            let st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
             let (model, provider) = match &inner.config.default_options {
                 Some(o) => (Some(o.model.clone()), o.provider),
                 None => (cfg.model.id.map(|id| id.0), cfg.model.provider),
             };
             let vcfg = inner.voice_cfg();
+            // Probe PATH/model directories outside `inner.state` mutex so 5 s status
+            // polls never block concurrent voice or turn IPC requests.
             let eff_tts = crate::tts::effective_backend(&vcfg.tts).as_str().to_owned();
             let cfg_tts = vcfg.tts.backend.as_str().to_owned();
             let tts_engines = crate::tts::engine_statuses(&vcfg.tts, &inner.config.paths, false);
-            let wake_active = st
-                .wake_monitor
-                .as_ref()
-                .is_some_and(|m| m.healthy.load(Ordering::SeqCst));
+            let (active_turns, subscribers, voice_session, voice_state, wake_active, tts_error) = {
+                let st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                let wake_active = st
+                    .wake_monitor
+                    .as_ref()
+                    .is_some_and(|m| m.healthy.load(Ordering::SeqCst));
+                (
+                    st.active_turns.len(),
+                    st.subscribers.len(),
+                    st.voice_session.clone(),
+                    st.voice_state,
+                    wake_active,
+                    st.last_tts_error.clone(),
+                )
+            };
             Response::ok(ResponseData::Status(DaemonStatus {
                 pid: std::process::id(),
                 version: PROTOCOL_VERSION,
                 socket: inner.config.socket.display().to_string(),
-                active_turns: st.active_turns.len(),
-                subscribers: st.subscribers.len(),
-                voice_session: st.voice_session.clone(),
-                voice_state: st.voice_state,
+                active_turns,
+                subscribers,
+                voice_session,
+                voice_state,
                 voice_trigger: vcfg.trigger,
                 wake_active,
                 tts_backend: Some(eff_tts),
                 tts_configured: Some(cfg_tts),
                 tts_engines,
-                tts_error: st.last_tts_error.clone(),
+                tts_error,
                 last_tts_latency_ms: inner.speech().and_then(|p| p.last_latency_ms()),
                 model,
                 provider,

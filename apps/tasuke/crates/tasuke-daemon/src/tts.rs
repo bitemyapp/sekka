@@ -2029,6 +2029,35 @@ fn play_openai_speech(
     )
 }
 
+fn build_speech_command(cfg: &TtsConfig, text: &str) -> io::Result<Command> {
+    // Neutralize leading `-` so model-generated text (e.g. prompt-injected
+    // `-w/path`) can never be interpreted as an option flag even by custom commands.
+    let safe_arg: std::borrow::Cow<'_, str> = if text.trim_start().starts_with('-') {
+        std::borrow::Cow::Owned(format!(" {}", text.trim_start()))
+    } else {
+        std::borrow::Cow::Borrowed(text)
+    };
+    if !cfg.command.is_empty() {
+        let mut c = Command::new(&cfg.command[0]);
+        c.args(&cfg.command[1..]);
+        c.arg(safe_arg.as_ref());
+        Ok(c)
+    } else if find_on_path("espeak-ng").is_some() {
+        let mut c = Command::new("espeak-ng");
+        c.args(["-s", "175", "--", safe_arg.as_ref()]);
+        Ok(c)
+    } else if find_on_path("spd-say").is_some() {
+        let mut c = Command::new("spd-say");
+        c.args(["-w", "--", safe_arg.as_ref()]);
+        Ok(c)
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "No system speech command (`espeak-ng`, `spd-say`, or `voice.tts.command`) was found.",
+        ))
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn play_command(
     cfg: &TtsConfig,
@@ -2040,25 +2069,7 @@ fn play_command(
     latency_out: &AtomicU64,
     started_at: &mut Option<Instant>,
 ) -> io::Result<()> {
-    let mut cmd = if !cfg.command.is_empty() {
-        let mut c = Command::new(&cfg.command[0]);
-        c.args(&cfg.command[1..]);
-        c.arg(text);
-        c
-    } else if find_on_path("espeak-ng").is_some() {
-        let mut c = Command::new("espeak-ng");
-        c.args(["-s", "175", text]);
-        c
-    } else if find_on_path("spd-say").is_some() {
-        let mut c = Command::new("spd-say");
-        c.args(["-w", text]);
-        c
-    } else {
-        return Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            "No system speech command (`espeak-ng`, `spd-say`, or `voice.tts.command`) was found.",
-        ));
-    };
+    let mut cmd = build_speech_command(cfg, text)?;
     let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()?;
     let pid = child.id();
     register_pid(active_pids, pid);
@@ -2322,5 +2333,16 @@ mod tests {
         assert_eq!(statuses.len(), 7);
         assert!(statuses.iter().any(|s| s.id == "kokoro" && !s.ready && s.reason.is_some()));
         assert!(statuses.iter().any(|s| s.id == "openai_speech"));
+    }
+
+    #[test]
+    fn build_speech_command_prevents_argument_injection() {
+        let mut cfg = TtsConfig::default();
+        cfg.command = vec!["espeak-ng".into(), "-v".into(), "en".into()];
+        let cmd = build_speech_command(&cfg, "-w/home/user/.bashrc").unwrap();
+        let args: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        let last = args.last().expect("text argument");
+        assert!(!last.starts_with('-'), "leading '-' must be neutralized: {args:?}");
+        assert!(last.contains("-w/home/user/.bashrc"));
     }
 }

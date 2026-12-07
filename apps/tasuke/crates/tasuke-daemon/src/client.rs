@@ -304,8 +304,9 @@ pub(crate) fn write_json_line<W: Write, T: serde::Serialize>(w: &mut W, value: &
 }
 
 pub(crate) fn read_json_line<R: BufRead, T: serde::de::DeserializeOwned>(r: &mut R) -> io::Result<T> {
+    use std::io::Read as _;
     let mut buf = Vec::new();
-    let n = r.read_until(b'\n', &mut buf)?;
+    let n = r.take((MAX_LINE_BYTES + 1) as u64).read_until(b'\n', &mut buf)?;
     if n == 0 {
         return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "connection closed"));
     }

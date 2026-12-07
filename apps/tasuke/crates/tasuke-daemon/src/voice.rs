@@ -420,6 +420,9 @@ pub struct VadSegmenter {
     /// Number of active speech chunks (excluding pre-roll and trailing silence)
     /// so brief coughs, clicks, and chimes never pass `min_utterance_chunks`.
     speech_chunks: usize,
+    /// Minimum chunk RMS observed during the current active segment; used to
+    /// adapt `noise_floor` upward under steady loud background noise (fans, games).
+    segment_min_rms: f32,
     buffer: Vec<u8>,
 }
 
@@ -440,6 +443,7 @@ impl VadSegmenter {
             quiet_streak: 0,
             utterance_chunks: 0,
             speech_chunks: 0,
+            segment_min_rms: f32::MAX,
             buffer: Vec::new(),
         }
     }
@@ -450,6 +454,7 @@ impl VadSegmenter {
         self.quiet_streak = 0;
         self.utterance_chunks = 0;
         self.speech_chunks = 0;
+        self.segment_min_rms = f32::MAX;
         self.buffer.clear();
         self.pre_roll.clear();
     }
@@ -480,6 +485,7 @@ impl VadSegmenter {
                 self.quiet_streak = 0;
                 self.utterance_chunks = 0;
                 self.speech_chunks = 3;
+                self.segment_min_rms = rms;
                 self.buffer.clear();
                 for prev in self.pre_roll.drain(..) {
                     self.buffer.extend_from_slice(&prev);
@@ -492,20 +498,33 @@ impl VadSegmenter {
 
         self.buffer.extend_from_slice(pcm_chunk);
         self.utterance_chunks += 1;
+        self.segment_min_rms = self.segment_min_rms.min(rms);
         if active {
             self.quiet_streak = 0;
             self.speech_chunks += 1;
+            // Under steady loud background noise (game audio, fans), the minimum
+            // RMS across a long unbroken stretch stays elevated. Slowly pull the
+            // noise floor toward that steady floor so VAD never wedges forever.
+            if self.utterance_chunks > 100 && self.segment_min_rms > self.noise_floor {
+                self.noise_floor = (self.noise_floor * 0.985 + self.segment_min_rms * 0.015).min(0.25);
+            }
         } else {
             self.quiet_streak += 1;
+            self.noise_floor = self.noise_floor * 0.98 + rms * 0.02;
         }
 
         if self.quiet_streak >= self.silence_chunks || self.utterance_chunks >= self.max_utterance_chunks {
+            let hit_max = self.utterance_chunks >= self.max_utterance_chunks && self.quiet_streak < self.silence_chunks;
+            if hit_max && self.segment_min_rms.is_finite() {
+                self.noise_floor = self.noise_floor.max(self.segment_min_rms).min(0.25);
+            }
             let speech = self.speech_chunks;
             let pcm = std::mem::take(&mut self.buffer);
             self.in_speech = false;
             self.quiet_streak = 0;
             self.utterance_chunks = 0;
             self.speech_chunks = 0;
+            self.segment_min_rms = f32::MAX;
             if speech >= self.min_utterance_chunks {
                 return Some(VadEvent::Utterance(pcm));
             }
@@ -851,6 +870,28 @@ openai_voice = "alloy"
         // is below `min_utterance_chunks` (18), so NO Utterance may be emitted!
         for _ in 0..40 {
             assert_eq!(vad.push_chunk(&quiet), None);
+        }
+    }
+
+    #[test]
+    fn vad_segmenter_adapts_to_steady_background_noise_instead_of_sticking_in_speech() {
+        let mut vad = VadSegmenter::new(0.02, 0.5, 4);
+        // Steady 0.04 RMS background noise (above initial 0.02 threshold).
+        let steady_noise: Vec<u8> = (0..CHUNK_SAMPLES)
+            .flat_map(|i| if i % 2 == 0 { 1310_i16 } else { -1310_i16 }.to_ne_bytes())
+            .collect();
+        // Feed ~6 seconds of constant ambient noise; noise floor must adapt upward
+        // so VAD exits speech and stops triggering on the same steady floor.
+        for _ in 0..300 {
+            let _ = vad.push_chunk(&steady_noise);
+        }
+        assert!(
+            !vad.in_speech,
+            "VAD must adapt its noise floor upward under steady ambient noise instead of wedging in speech"
+        );
+        // Further chunks of the exact same steady ambient noise must not re-trigger SpeechStarted.
+        for _ in 0..50 {
+            assert_eq!(vad.push_chunk(&steady_noise), None);
         }
     }
 }

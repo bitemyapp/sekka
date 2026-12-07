@@ -50,6 +50,11 @@ impl Env {
     fn config(&self) -> Config {
         Config::load(&self.paths).unwrap_or_default()
     }
+
+    fn load_config_checked(&self) -> Result<Config, String> {
+        Config::load(&self.paths)
+            .map_err(|e| format!("Refusing to overwrite malformed {}: {e}", self.paths.config_file().display()))
+    }
 }
 
 impl Default for Env {
@@ -1232,7 +1237,7 @@ pub fn save_voice(env: &Env, panel: &VoicePanel) -> Result<(), String> {
 /// Persist `[agent].auto_approve_commands`, `[agent].clipboard`, and `[tools]`
 /// to `config.toml` and notify `tasuke-daemon` to reload live.
 pub fn save_tools(env: &Env, auto_approve: bool, clipboard: bool, tools: &tasuke_models::ToolsConfig) -> Result<(), String> {
-    let mut cfg = env.config();
+    let mut cfg = env.load_config_checked()?;
     cfg.agent.auto_approve_commands = auto_approve;
     cfg.agent.clipboard = clipboard;
     if auto_approve {
@@ -1527,7 +1532,13 @@ pub fn test_vision(full_screen: bool) -> Result<String, String> {
 }
 
 pub fn save_model(env: &Env, id: &ModelId) {
-    let mut c = env.config();
+    let mut c = match env.load_config_checked() {
+        Ok(c) => c,
+        Err(e) => {
+            log::warn!("{e}");
+            return;
+        }
+    };
     c.model.id = Some(id.clone());
     c.model.provider = None;
     if let Err(e) = c.save(&env.paths) {
@@ -1537,7 +1548,13 @@ pub fn save_model(env: &Env, id: &ModelId) {
 
 /// A cloud model as the choice (`tasuke use anthropic/claude-…`).
 pub fn save_cloud(env: &Env, r: &tasuke_models::CloudModelRef) {
-    let mut c = env.config();
+    let mut c = match env.load_config_checked() {
+        Ok(c) => c,
+        Err(e) => {
+            log::warn!("{e}");
+            return;
+        }
+    };
     c.model.id = Some(ModelId::new(r.id.clone()));
     c.model.provider = Some(r.provider);
     if let Err(e) = c.save(&env.paths) {
@@ -1546,7 +1563,13 @@ pub fn save_cloud(env: &Env, r: &tasuke_models::CloudModelRef) {
 }
 
 pub fn save_prefs(env: &Env, prefs: &Preferences) {
-    let mut c = env.config();
+    let mut c = match env.load_config_checked() {
+        Ok(c) => c,
+        Err(e) => {
+            log::warn!("{e}");
+            return;
+        }
+    };
     c.recommend = prefs.clone();
     if let Err(e) = c.save(&env.paths) {
         log::warn!("saving the hidden origins: {e}");
@@ -1701,5 +1724,25 @@ mod tests {
         let closed_t = replay_inner(entries, millis(now), false);
         assert!(!closed_t.busy);
         assert!(closed_t.pending_approval().is_none());
+    }
+
+    #[test]
+    fn save_tools_refuses_to_overwrite_malformed_config_toml() {
+        let dir = std::env::temp_dir().join(format!("tasuke-live-malformed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let paths = Paths::under(&dir);
+        std::fs::create_dir_all(&paths.config_dir).unwrap();
+        let broken = "[model]\nid = \"gemma-4-31b\"\n[tools]\ngeneric = \"not-a-table\"\n";
+        std::fs::write(paths.config_file(), broken).unwrap();
+
+        let env = Env {
+            data: agent::DataDir::new(dir.join("data")),
+            server: tasuke_models::Server::new(&paths, &Config::default()),
+            paths: paths.clone(),
+        };
+        let err = save_tools(&env, true, false, &tasuke_models::ToolsConfig::default()).unwrap_err();
+        assert!(err.contains("Refusing to overwrite malformed"), "{err}");
+        assert_eq!(std::fs::read_to_string(paths.config_file()).unwrap(), broken);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
