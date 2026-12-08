@@ -68,15 +68,19 @@ pub fn reset_input(state: &mut State) -> Released {
         state.dismiss_popup_grab();
     }
     for popup in state.az.popup_order.clone() {
+        let surface = popup.wl_surface().clone();
         if let Ok(root) = find_popup_root_surface(&popup) {
             if PopupManager::dismiss_popup(&root, &popup).is_ok() {
+                state.az.leave_surface_tree(&surface);
                 r.menus += 1;
             }
         } else if let PopupKind::Xdg(p) = &popup {
             p.send_popup_done();
+            state.az.leave_surface_tree(&surface);
             r.menus += 1;
         }
     }
+    state.az.popups.cleanup();
 
     // The compositor's own overlays.
     // The logic's overlays close and its drags end.

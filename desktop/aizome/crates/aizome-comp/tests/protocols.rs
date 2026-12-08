@@ -22,6 +22,7 @@ use wayland_client::protocol::{
 };
 use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum};
 use wayland_protocols::xdg::shell::client::{xdg_popup, xdg_positioner, xdg_surface, xdg_toplevel, xdg_wm_base};
+use wayland_protocols_wlr::layer_shell::v1::client::{zwlr_layer_shell_v1, zwlr_layer_surface_v1};
 
 use wl_data_device_manager::DndAction;
 
@@ -45,8 +46,11 @@ struct Probe {
     send_requests: Vec<(String, OwnedFd)>,
     drop_performed: bool,
     finished: bool,
-    // Surfaces told they are on an output.
-    on_output: Vec<wl_surface::WlSurface>,
+    // Ordered `(surface, output, entered)` transitions for `wl_surface.enter` / `leave`.
+    output_events: Vec<(wl_surface::WlSurface, wl_output::WlOutput, bool)>,
+    // Bound outputs with their geometry x-origin, so tests identify outputs unambiguously.
+    output_x: Vec<(wl_output::WlOutput, i32)>,
+    layer_configures: Vec<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1>,
 }
 
 struct Client {
@@ -199,31 +203,175 @@ fn shm_formats_and_release(renderer_name: &str) {
     }
 }
 
-/// A popup is told which output it is on once it maps, as its window is,
-/// also when it opens above and left of its window (moving the window's
-/// bounding box): xwayland-satellite places X11 menus by the popup's output.
+/// Popups receive exact `wl_surface.enter` / `leave` transitions across:
+/// - negative top-left offsets (moving the window's bounding box),
+/// - CSD toplevel insets across an output seam (`p != g`),
+/// - repositioning within an output (no spurious `leave` + re-`enter`),
+/// - desynchronized popup subsurfaces,
+/// - `xdg_popup` destruction and `wl_surface` reuse (GTK 4 popover pattern), and
+/// - layer-shell menus on an otherwise idle panel.
 #[test]
 fn a_popup_hears_which_output_it_is_on() {
-    let c = Compositor::start(Options::default());
+    let c = Compositor::start(Options { outputs: &["640x480@1", "640x480@1"], ..Default::default() });
     let mut a = Client::new(&c, "org.example.popup");
-    let _output: wl_output::WlOutput = a.globals.bind(&a.qh, 1..=4, ()).unwrap();
-    let window = a.surface.clone();
-    a.wait("the window's wl_surface.enter", |p| p.on_output.contains(&window));
+    let mut outputs: Vec<wl_output::WlOutput> = a
+        .globals
+        .contents()
+        .clone_list()
+        .into_iter()
+        .filter(|g| g.interface == "wl_output")
+        .map(|g| a.globals.registry().bind::<wl_output::WlOutput, _, _>(g.name, g.version.min(4), &a.qh, ()))
+        .collect();
+    assert_eq!(outputs.len(), 2, "expected two headless outputs");
+    a.wait("both outputs' geometry", |p| p.output_x.len() == 2);
+    outputs.sort_by_key(|o| a.state.output_x.iter().find(|(k, _)| k == o).unwrap().1);
+    let (out1, out2) = (outputs[0].clone(), outputs[1].clone());
 
+    let window = a.surface.clone();
+    a.wait("the window's wl_surface.enter", |p| {
+        p.output_events.iter().any(|(s, o, e)| s == &window && o == &out1 && *e)
+    });
+
+    // Place window on output 1 with room above/left, and give it a 20px left CSD
+    // inset (`geometry.loc = (20, 0)`) so `g != p` is exercised across the seam.
+    let w = c.window("org.example.popup").unwrap();
+    assert!(
+        w.geometry.x >= 120 && w.geometry.y >= 80,
+        "window geometry {:?} must leave room for (-120,-80)",
+        w.geometry
+    );
+    a.toplevel.0.set_window_geometry(20, 0, 260, 200);
+    a.surface.commit();
+    a.roundtrip();
+    let w = c.window("org.example.popup").unwrap();
+
+    // 1. Negative top-left popup: no enter before buffer attach, then enter(out1) only.
     let surface = a.compositor.create_surface(&a.qh, ());
     let xs = a.wm.get_xdg_surface(&surface, &a.qh, ());
-    let positioner = a.wm.create_positioner(&a.qh, ());
-    positioner.set_size(120, 80);
-    positioner.set_anchor_rect(0, 0, 1, 1);
-    positioner.set_anchor(xdg_positioner::Anchor::TopLeft);
-    positioner.set_gravity(xdg_positioner::Gravity::TopLeft);
-    let _popup = xs.get_popup(Some(&a.toplevel.0), &positioner, &a.qh, ());
+    let pos1 = a.wm.create_positioner(&a.qh, ());
+    pos1.set_size(120, 80);
+    pos1.set_anchor_rect(0, 0, 1, 1);
+    pos1.set_anchor(xdg_positioner::Anchor::TopLeft);
+    pos1.set_gravity(xdg_positioner::Gravity::TopLeft);
+    let popup = xs.get_popup(Some(&a.toplevel.0), &pos1, &a.qh, ());
     surface.commit();
-    a.wait("the popup's configure", |p| p.configures.contains(&xs));
+    a.wait("popup configure", |p| p.configures.contains(&xs));
+    a.roundtrip();
+    assert!(
+        !a.state.output_events.iter().any(|(s, _, _)| s == &surface),
+        "bufferless popup must not receive enter before attaching"
+    );
     let b = a.buffer(120, 80, 0x22aa44, None);
     surface.attach(Some(&b), 0, 0);
     surface.commit();
-    a.wait("the popup's wl_surface.enter", |p| p.on_output.contains(&surface));
+    a.wait("popup enters out1", |p| p.output_events.iter().any(|(s, o, e)| s == &surface && o == &out1 && *e));
+    assert!(!a.state.output_events.iter().any(|(s, o, e)| s == &surface && o == &out2 && *e));
+
+    // 2. Reposition just inside out2 (`x = 640 + 5`, within the 20px CSD inset of the seam)
+    //    using `w.geometry.x` so its rendered surface is wholly on out2 (`[645, 765)`).
+    let seam_x = 645 - w.geometry.x;
+    let pos2 = a.wm.create_positioner(&a.qh, ());
+    pos2.set_size(120, 80);
+    pos2.set_anchor_rect(seam_x, 0, 1, 1);
+    pos2.set_anchor(xdg_positioner::Anchor::TopLeft);
+    pos2.set_gravity(xdg_positioner::Gravity::BottomRight);
+    popup.reposition(&pos2, 1);
+    a.roundtrip();
+    surface.commit();
+    a.wait("popup crosses seam onto out2 and leaves out1", |p| {
+        p.output_events.iter().any(|(s, o, e)| s == &surface && o == &out2 && *e)
+            && p.output_events.iter().any(|(s, o, e)| s == &surface && o == &out1 && !*e)
+    });
+
+    // 3. Reposition farther into out2: must stay on out2 with NO spurious leave/re-enter.
+    let events_before_shift = a.state.output_events.iter().filter(|(s, _, _)| s == &surface).count();
+    let pos3 = a.wm.create_positioner(&a.qh, ());
+    pos3.set_size(120, 80);
+    pos3.set_anchor_rect(seam_x + 100, 20, 1, 1);
+    pos3.set_anchor(xdg_positioner::Anchor::TopLeft);
+    pos3.set_gravity(xdg_positioner::Gravity::BottomRight);
+    popup.reposition(&pos3, 2);
+    a.roundtrip();
+    surface.commit();
+    a.roundtrip();
+    assert_eq!(
+        a.state.output_events.iter().filter(|(s, _, _)| s == &surface).count(),
+        events_before_shift,
+        "repositioning within out2 must not emit spurious leave/enter"
+    );
+
+    // 4. Desynchronized popup subsurface maps while popup is idle -> enters out2.
+    let subcomp: wl_subcompositor::WlSubcompositor = a.globals.bind(&a.qh, 1..=1, ()).unwrap();
+    let sub_surf = a.compositor.create_surface(&a.qh, ());
+    let sub = subcomp.get_subsurface(&sub_surf, &surface, &a.qh, ());
+    sub.set_desync();
+    let sb = a.buffer(20, 20, 0xeeaa22, None);
+    sub_surf.attach(Some(&sb), 0, 0);
+    sub_surf.commit();
+    a.wait("desync popup subsurface enters out2", |p| {
+        p.output_events.iter().any(|(s, o, e)| s == &sub_surf && o == &out2 && *e)
+    });
+    sub.destroy();
+    sub_surf.destroy();
+
+    // 5. Destroy xdg_popup + xdg_surface keeping wl_surface -> leave(out2),
+    //    then reuse wl_surface for a new popup -> enter(out2) again!
+    let leaves_before = a.state.output_events.iter().filter(|(s, o, e)| s == &surface && o == &out2 && !*e).count();
+    let enters_before = a.state.output_events.iter().filter(|(s, o, e)| s == &surface && o == &out2 && *e).count();
+    popup.destroy();
+    xs.destroy();
+    a.wait("destroyed popup sends leave(out2)", |p| {
+        p.output_events.iter().filter(|(s, o, e)| s == &surface && o == &out2 && !*e).count() > leaves_before
+    });
+    surface.attach(None, 0, 0);
+    surface.commit();
+    let xs2 = a.wm.get_xdg_surface(&surface, &a.qh, ());
+    let _popup2 = xs2.get_popup(Some(&a.toplevel.0), &pos3, &a.qh, ());
+    surface.commit();
+    a.wait("reused popup configure", |p| p.configures.contains(&xs2));
+    surface.attach(Some(&b), 0, 0);
+    surface.commit();
+    a.wait("reused popup receives enter(out2) again", |p| {
+        p.output_events.iter().filter(|(s, o, e)| s == &surface && o == &out2 && *e).count() > enters_before
+    });
+
+    // 6. Layer-shell popup maps on an otherwise idle panel -> enters immediately.
+    let layer_shell: zwlr_layer_shell_v1::ZwlrLayerShellV1 = a.globals.bind(&a.qh, 1..=4, ()).unwrap();
+    let panel = a.compositor.create_surface(&a.qh, ());
+    let layer = layer_shell.get_layer_surface(
+        &panel,
+        Some(&out1),
+        zwlr_layer_shell_v1::Layer::Top,
+        "popup-test".into(),
+        &a.qh,
+        (),
+    );
+    layer.set_size(200, 32);
+    layer.set_anchor(zwlr_layer_surface_v1::Anchor::Top | zwlr_layer_surface_v1::Anchor::Left);
+    panel.commit();
+    a.wait("layer configure", |p| p.layer_configures.contains(&layer));
+    let pb = a.buffer(200, 32, 0x334455, None);
+    panel.attach(Some(&pb), 0, 0);
+    panel.commit();
+    a.roundtrip();
+
+    let lpop_surf = a.compositor.create_surface(&a.qh, ());
+    let lxs = a.wm.get_xdg_surface(&lpop_surf, &a.qh, ());
+    let lpos = a.wm.create_positioner(&a.qh, ());
+    lpos.set_size(80, 40);
+    lpos.set_anchor_rect(10, 32, 1, 1);
+    lpos.set_anchor(xdg_positioner::Anchor::TopLeft);
+    lpos.set_gravity(xdg_positioner::Gravity::BottomRight);
+    let _lpop = lxs.get_popup(None, &lpos, &a.qh, ());
+    layer.get_popup(&_lpop);
+    lpop_surf.commit();
+    a.wait("layer popup configure", |p| p.configures.contains(&lxs));
+    let lb = a.buffer(80, 40, 0x44aa88, None);
+    lpop_surf.attach(Some(&lb), 0, 0);
+    lpop_surf.commit();
+    a.wait("layer popup enters out1 while panel stays idle", |p| {
+        p.output_events.iter().any(|(s, o, e)| s == &lpop_surf && o == &out1 && *e)
+    });
 }
 
 #[test]
@@ -443,16 +591,48 @@ macro_rules! ignore {
 ignore!(
     wl_compositor::WlCompositor,
     wl_shm_pool::WlShmPool,
-    wl_output::WlOutput,
     wl_seat::WlSeat,
     wl_subcompositor::WlSubcompositor,
     wl_subsurface::WlSubsurface,
     xdg_toplevel::XdgToplevel,
     xdg_popup::XdgPopup,
     xdg_positioner::XdgPositioner,
+    zwlr_layer_shell_v1::ZwlrLayerShellV1,
     wl_data_device_manager::WlDataDeviceManager,
     wayland_client::protocol::wl_callback::WlCallback
 );
+
+impl Dispatch<wl_output::WlOutput, ()> for Probe {
+    fn event(
+        p: &mut Self,
+        output: &wl_output::WlOutput,
+        event: wl_output::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_output::Event::Geometry { x, .. } = event {
+            p.output_x.retain(|(o, _)| o != output);
+            p.output_x.push((output.clone(), x));
+        }
+    }
+}
+
+impl Dispatch<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1, ()> for Probe {
+    fn event(
+        p: &mut Self,
+        layer: &zwlr_layer_surface_v1::ZwlrLayerSurfaceV1,
+        event: zwlr_layer_surface_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let zwlr_layer_surface_v1::Event::Configure { serial, .. } = event {
+            layer.ack_configure(serial);
+            p.layer_configures.push(layer.clone());
+        }
+    }
+}
 
 impl Dispatch<wl_surface::WlSurface, ()> for Probe {
     fn event(
@@ -463,8 +643,10 @@ impl Dispatch<wl_surface::WlSurface, ()> for Probe {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        if let wl_surface::Event::Enter { .. } = event {
-            p.on_output.push(surface.clone());
+        match event {
+            wl_surface::Event::Enter { output } => p.output_events.push((surface.clone(), output, true)),
+            wl_surface::Event::Leave { output } => p.output_events.push((surface.clone(), output, false)),
+            _ => {}
         }
     }
 }
