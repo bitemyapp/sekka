@@ -14,6 +14,7 @@ use aizome_theme::typeface;
 
 use crate::look::{self, Hue};
 use crate::widgets::drawn::{DragPhase, Press, drawn};
+use crate::widgets::glide::{Glided, Way, glide, lifted};
 use crate::wm::WindowNote;
 
 /// The Deskbar's default width, and its shadow's (away from the edge it
@@ -94,15 +95,27 @@ const BUTTONS: f64 = 26.0;
 const SHELF_ROW: f64 = 26.0;
 const SHELF_GAP: f64 = 4.0;
 const CAPTION: f64 = 27.0;
+/// How far in from the Deskbar's sides a lifted app's picture floats, its
+/// shadow inside the face.
+const LIFT_INSET: f64 = 4.0;
+/// How far past the Deskbar's sides the pointer goes, dragging an app,
+/// before letting go puts it back.
+pub const LEAVE: f64 = 32.0;
 
 /// What the Deskbar's elements say.
 #[derive(Clone, Debug, PartialEq)]
 pub enum DeskbarMsg {
     FocusApp(String),
     AppMenu(String, Point),
-    /// Rearrange app groups: row center in content coordinates, pointer in
-    /// the row's current local coordinates (including scroll displacement).
-    AppDrag(String, f64, DragPhase),
+    /// An app's header dragged to move its group: the pointer in the
+    /// header's coordinates, which hold still while its group is lifted
+    /// (it stays where it was, drawing nothing) and take in any scrolling
+    /// since the press.
+    AppDrag(String, DragPhase),
+    /// The list scrolled under the pointer while an app was lifted.
+    AppScrolled(f64),
+    /// A group let go (or moved from its menu) has come to its place.
+    Settled(u64),
     AutoHide(u64),
     MenuClosed(u64),
     /// Fold or unfold an app's windows.
@@ -196,6 +209,64 @@ pub enum Moving {
     Leaving,
 }
 
+/// An app's group lifted by its header and dragged along the Deskbar: the
+/// press and the pointer now, in the header's coordinates.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Lift {
+    pub app_id: String,
+    pub from: Point,
+    pub at: Point,
+}
+
+/// A group on its way to its place: let go with its top at `from` (in the
+/// apps' column), or moved there from its menu. Each has a generation of
+/// its own, so a view seen again doesn't start it over.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Settle {
+    pub app_id: String,
+    pub from: f64,
+    pub generation: u64,
+}
+
+/// Where the app groups stand while one is lifted, in the apps' column
+/// (its top is the first group's).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Arrangement {
+    /// The lifted group's index among the apps, and its height.
+    pub lifted: usize,
+    pub height: f64,
+    /// Its top under the pointer, kept within the groups' span.
+    pub top: f64,
+    /// Where it was: its header stays there, holding the press.
+    pub home: f64,
+    /// Where letting go puts it: its index among the apps then.
+    pub slot: usize,
+    /// The gap the others leave it there.
+    pub slot_top: f64,
+    /// Each group's top (the lifted one's: `home`).
+    pub tops: Vec<f64>,
+    /// The pointer is well off the Deskbar's side: letting go puts it back,
+    /// and the gap stands where it was.
+    pub away: bool,
+}
+
+impl Arrangement {
+    /// Letting go now moves the app.
+    pub fn moves(&self) -> bool {
+        !self.away && self.slot != self.lifted
+    }
+}
+
+/// Which of an app group's rows to make: the live ones; the header alone,
+/// drawing nothing, while its group is lifted (it holds the press, where
+/// it was); or a picture of the whole group, the lifted one's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Part {
+    Live,
+    Hollow,
+    Picture,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct DeskbarModel {
     pub apps: Vec<AppRow>,
@@ -210,6 +281,10 @@ pub struct DeskbarModel {
     pub width: f64,
     /// Its grip dragged: held, then leaving once letting go would move it.
     pub moving: Moving,
+    /// An app's group being dragged.
+    pub lift: Option<Lift>,
+    /// The last group let go, easing to its place.
+    pub settle: Option<Settle>,
 }
 
 impl Default for DeskbarModel {
@@ -222,6 +297,8 @@ impl Default for DeskbarModel {
             side: DeskbarSide::Right,
             width: WIDTH,
             moving: Moving::No,
+            lift: None,
+            settle: None,
         }
     }
 }
@@ -266,16 +343,63 @@ impl DeskbarModel {
         (h + 1.0).ceil() + SHADOW
     }
 
-    /// The app slot before which a dragged header should land.
-    pub fn insertion_at(&self, y: f64) -> usize {
-        let mut top = 4.0;
-        for (i, app) in self.apps.iter().enumerate() {
-            if y < top + APP_ROW / 2.0 {
-                return i;
-            }
-            top += app.height();
+    /// Each app's group's height, its header, windows and notifications, at
+    /// this width.
+    pub fn group_heights(&self) -> Vec<f64> {
+        match self.density() {
+            Density::Full => self.apps.iter().map(AppRow::height).collect(),
+            d => self.apps.iter().map(|a| crate::deskbar_compact::group_height(a, d == Density::Rail)).collect(),
         }
-        self.apps.len()
+    }
+
+    /// Where the groups stand while one is lifted: it follows the pointer
+    /// up and down, kept within the groups, and the others part for it
+    /// where letting go would put it. That's the gap between two of them
+    /// (as they'd stand without it) nearest its top, so a neighbour gives
+    /// way once it's dragged half over it, and the gap never runs from
+    /// under the pointer. With the pointer well off to the side, the gap
+    /// goes back to where it came from.
+    pub fn arrangement(&self) -> Option<Arrangement> {
+        let lift = self.lift.as_ref()?;
+        let lifted = self.apps.iter().position(|a| a.app_id == lift.app_id)?;
+        let heights = self.group_heights();
+        let height = heights[lifted];
+        let total: f64 = heights.iter().sum();
+        let home: f64 = heights[..lifted].iter().sum();
+        let top = (home + lift.at.y - lift.from.y).clamp(0.0, (total - height).max(0.0));
+        let away = lift.at.x < -LEAVE || lift.at.x > self.width + LEAVE;
+        // The gaps between the others, closed up: before each, and after
+        // the last.
+        let mut gaps = vec![0.0];
+        for (_, h) in heights.iter().enumerate().filter(|(j, _)| *j != lifted) {
+            gaps.push(gaps.last().copied().unwrap_or(0.0) + h);
+        }
+        let slot = if away {
+            lifted
+        } else {
+            let mut best = 0;
+            for (k, g) in gaps.iter().enumerate() {
+                if (top - g).abs() < (top - gaps[best]).abs() {
+                    best = k;
+                }
+            }
+            best
+        };
+        let mut tops = Vec::with_capacity(heights.len());
+        let (mut y, mut k) = (0.0, 0);
+        for (j, h) in heights.iter().enumerate() {
+            if j == lifted {
+                tops.push(home);
+                continue;
+            }
+            if k == slot {
+                y += height;
+            }
+            tops.push(y);
+            y += h;
+            k += 1;
+        }
+        Some(Arrangement { lifted, height, top, home, slot, slot_top: gaps[slot], tops, away })
     }
 }
 
@@ -283,7 +407,7 @@ fn ui(t: &aizome_kit::Theme, size: f64, weight: f32, c: aizome_kit::Color) -> ai
     look::ui(size * t.metrics.factor, weight, c)
 }
 
-fn app_row(a: &AppRow, top: f64, width: f64) -> Element<DeskbarMsg> {
+fn app_row(a: &AppRow, width: f64, part: Part) -> Element<DeskbarMsg> {
     let (name, glyph, hue, n, folded, unread) = (a.name.clone(), a.glyph, a.hue, a.windows.len(), a.folded, a.unread);
     let image = a.image.clone();
     let id = a.app_id.clone();
@@ -300,11 +424,15 @@ fn app_row(a: &AppRow, top: f64, width: f64) -> Element<DeskbarMsg> {
         String::new()
     };
     let label = name.clone();
-    drawn(
+    let hollow = part == Part::Hollow;
+    let row = drawn(
         width,
         APP_ROW,
-        (name.clone(), glyph, hue, right.clone(), unread > 0, image.as_ref().map(|i| i.0.pixel_size())),
+        (name.clone(), glyph, hue, right.clone(), unread > 0, image.as_ref().map(|i| i.0.pixel_size()), hollow),
         move |cx| {
+            if hollow {
+                return;
+            }
             let t = cx.theme();
             let b = cx.bounds();
             if cx.is_hovered() {
@@ -323,15 +451,18 @@ fn app_row(a: &AppRow, top: f64, width: f64) -> Element<DeskbarMsg> {
             };
             cx.draw_text_in(&right, &spec, Rect::new(b.x1 - 60.0, 0.0, x1, APP_ROW), Align::End);
         },
-    )
-    .on_click(DeskbarMsg::FocusApp(id))
-    .on_right_click(move |p: Press| DeskbarMsg::AppMenu(id2.clone(), p.at))
-    .on_middle_click(DeskbarMsg::Fold(id3))
-    .on_drag_local(move |phase| DeskbarMsg::AppDrag(drag_id.clone(), top + APP_ROW / 2.0, phase))
-    .text(label, SemanticRole::ListItem)
-    .tooltip("Drag to reorder; right-click for more options")
-    .key(("app", a.app_id.as_str()))
-    .into()
+    );
+    if part == Part::Picture {
+        return row.into();
+    }
+    row.on_click(DeskbarMsg::FocusApp(id))
+        .on_right_click(move |p: Press| DeskbarMsg::AppMenu(id2.clone(), p.at))
+        .on_middle_click(DeskbarMsg::Fold(id3))
+        .on_drag_local(move |phase| DeskbarMsg::AppDrag(drag_id.clone(), phase))
+        .text(label, SemanticRole::ListItem)
+        .tooltip("Drag to reorder; right-click for more options")
+        .key(("app", a.app_id.as_str()))
+        .into()
 }
 
 /// The count at an app's right, a target of its own: it folds the windows
@@ -341,10 +472,10 @@ fn count_hit(a: &AppRow) -> Element<DeskbarMsg> {
     drawn(56.0, APP_ROW, "count", |_cx| {}).on_click(msg).key(("count", a.app_id.as_str())).into()
 }
 
-fn window_row(w: &WindowRow, width: f64) -> Element<DeskbarMsg> {
+fn window_row(w: &WindowRow, width: f64, part: Part) -> Element<DeskbarMsg> {
     let (title, focused, note, urgent) = (w.title.clone(), w.focused, w.note, w.urgent);
     let label = title.clone();
-    drawn(width, WINDOW_ROW, (title.clone(), focused, note, urgent), move |cx| {
+    let row = drawn(width, WINDOW_ROW, (title.clone(), focused, note, urgent), move |cx| {
         let t = cx.theme();
         let b = cx.bounds();
         if focused {
@@ -376,20 +507,24 @@ fn window_row(w: &WindowRow, width: f64) -> Element<DeskbarMsg> {
             let dot = Rect::new(24.0, 9.0, 28.0, 13.0);
             cx.canvas.fill(&aizome_kit::sidestep_ui::kurbo::Circle::new(dot.center(), 2.5), c);
         }
-    })
-    .on_click(DeskbarMsg::FocusWindow(w.id))
-    .on_middle_click(DeskbarMsg::CloseWindow(w.id))
-    .on_drag({
-        let id = w.id;
-        move |p| DeskbarMsg::WindowDrag(id, p)
-    })
-    .text(label, SemanticRole::ListItem)
-    .key(("window", w.id))
-    .into()
+    });
+    if part == Part::Picture {
+        return row.into();
+    }
+    row.on_click(DeskbarMsg::FocusWindow(w.id))
+        .on_middle_click(DeskbarMsg::CloseWindow(w.id))
+        .on_drag({
+            let id = w.id;
+            move |p| DeskbarMsg::WindowDrag(id, p)
+        })
+        .text(label, SemanticRole::ListItem)
+        .key(("window", w.id))
+        .into()
 }
 
 /// A notification's card: the summary in 650, the body in two lines, a ×.
-fn card(c: &NoteCard, width: f64) -> Element<DeskbarMsg> {
+fn card(c: &NoteCard, width: f64, part: Part) -> Element<DeskbarMsg> {
+    let live = part != Part::Picture;
     let (summary, body) = (c.summary.clone(), c.body.clone());
     let label = format!("{} {}", c.summary, c.body);
     let card = drawn(width - 42.0, CARD, (summary.clone(), body.clone()), move |cx| {
@@ -408,24 +543,30 @@ fn card(c: &NoteCard, width: f64) -> Element<DeskbarMsg> {
         let x = Rect::new(b.x1 - 16.0, 6.0, b.x1 - 6.0, 16.0);
         let c = if cx.is_hovered() { t.text2() } else { t.faint() };
         Icon::X.draw(cx.canvas, x.origin(), 10.0, c);
-    })
-    .on_click(DeskbarMsg::OpenNote(c.id))
-    .text(label, SemanticRole::Group);
-    let close =
-        drawn(18.0, 18.0, "x", |_| {}).on_click(DeskbarMsg::DismissNote(c.id)).text("Dismiss", SemanticRole::Button);
-    let stacked: Element<DeskbarMsg> = aizome_kit::stack(vec![
-        card.into(),
-        aizome_kit::container(close).padding([2.0, 2.0, 0.0, width - 42.0 - 20.0]).into(),
-    ])
-    .into();
+    });
+    let stacked: Element<DeskbarMsg> = if live {
+        let close = drawn(18.0, 18.0, "x", |_| {})
+            .on_click(DeskbarMsg::DismissNote(c.id))
+            .text("Dismiss", SemanticRole::Button);
+        aizome_kit::stack(vec![
+            card.on_click(DeskbarMsg::OpenNote(c.id)).text(label, SemanticRole::Group).into(),
+            aizome_kit::container(close).padding([2.0, 2.0, 0.0, width - 42.0 - 20.0]).into(),
+        ])
+        .into()
+    } else {
+        card.into()
+    };
     let mut parts = vec![stacked];
     if !c.buttons.is_empty() {
         // The notification's actions, as buttons under it.
         let mut row: Vec<Element<DeskbarMsg>> = Vec::new();
         for (key, label) in c.buttons.iter().take(2) {
-            row.push(
-                aizome_kit::button(label.clone()).compact().on_press(DeskbarMsg::NoteAction(c.id, key.clone())).into(),
-            );
+            let button = aizome_kit::button(label.clone()).compact();
+            row.push(if live {
+                button.on_press(DeskbarMsg::NoteAction(c.id, key.clone())).into()
+            } else {
+                button.into()
+            });
         }
         parts.push(aizome_kit::row(row).spacing(6.0).height(BUTTONS).align(Align::Center).into());
     }
@@ -543,29 +684,110 @@ fn edge(height: f64) -> Element<DeskbarMsg> {
     .into()
 }
 
-/// The full Deskbar's rows, under the grip.
-fn full_rows(m: &DeskbarModel) -> Vec<Element<DeskbarMsg>> {
-    let width = m.width;
-    let mut rows: Vec<Element<DeskbarMsg>> = vec![aizome_kit::space(4.0)];
-    let mut top = 4.0;
-    for a in &m.apps {
-        rows.push(
-            aizome_kit::stack(vec![
-                app_row(a, top, width),
-                aizome_kit::container(count_hit(a)).padding([0.0, 0.0, 0.0, width - 56.0]).into(),
-            ])
-            .into(),
-        );
+/// An app's group in the full Deskbar: its header, and under it its
+/// windows (unless folded) and its notifications' cards.
+fn full_group(a: &AppRow, width: f64, part: Part) -> Element<DeskbarMsg> {
+    let head: Element<DeskbarMsg> = match part {
+        Part::Picture => app_row(a, width, part),
+        _ => aizome_kit::stack(vec![
+            app_row(a, width, part),
+            aizome_kit::container(count_hit(a)).padding([0.0, 0.0, 0.0, width - 56.0]).into(),
+        ])
+        .key(("head", a.app_id.as_str()))
+        .into(),
+    };
+    let mut rows = vec![head];
+    if part != Part::Hollow {
         if !a.folded {
             for w in &a.windows {
-                rows.push(window_row(w, width));
+                rows.push(window_row(w, width, part));
             }
         }
         for c in &a.cards {
-            rows.push(card(c, width));
+            rows.push(card(c, width, part));
         }
-        top += a.height();
     }
+    column(rows).width(width).into()
+}
+
+/// Where a lifted group would go: the gap the others leave it, outlined
+/// in the focus colour as the grip's landing is, the lifted picture's
+/// shape (it settles into it). Dashed while it's where the group came
+/// from (letting go changes nothing); lit once letting go would move it
+/// there.
+fn slot(size: Size, armed: bool) -> Element<DeskbarMsg> {
+    drawn(size.width, size.height, ("deskbar-slot", size.height.to_bits(), armed), move |cx| {
+        let t = cx.theme();
+        let b = cx.bounds();
+        let r = Rect::new(b.x0 + LIFT_INSET, b.y0, b.x1 - LIFT_INSET - SHADOW, b.y1);
+        let focus = t.focus();
+        if armed {
+            cx.canvas.fill_rect(r, focus.with_alpha(0.16));
+            draw::border(cx.canvas, r, focus, 2.0);
+        } else {
+            cx.canvas.fill_rect(r, focus.with_alpha(0.06));
+            let dashes = aizome_kit::sidestep_ui::StrokeStyle::new(2.0).with_dash(vec![6.0, 4.0], 0.0);
+            cx.canvas.stroke(&r.inset(-1.0), &dashes, focus.with_alpha(0.8));
+        }
+    })
+    .into()
+}
+
+/// The app groups, one under another, as `group` makes them at a width.
+/// While one is lifted its picture follows the pointer over the others,
+/// which part for it where letting go would put it, and its header stays
+/// behind, drawing nothing, to hold the press. They ease as they part and
+/// close up. Let go (or moved from its menu), the picture eases into the
+/// group's place, still lifted, and is set down there as it arrives.
+pub(crate) fn apps(m: &DeskbarModel, group: impl Fn(&AppRow, f64, Part) -> Element<DeskbarMsg>) -> Element<DeskbarMsg> {
+    let width = m.width;
+    let heights = m.group_heights();
+    let arrangement = m.arrangement();
+    let settling = match (&arrangement, &m.settle) {
+        (None, Some(s)) => m.apps.iter().position(|a| a.app_id == s.app_id).map(|j| (j, s)),
+        _ => None,
+    };
+    let moving = m.lift.is_some() || m.settle.is_some();
+    let mut children = Vec::with_capacity(m.apps.len() + 2);
+    if let Some(r) = &arrangement {
+        children.push(Glided::new("slot", r.slot_top, Way::Ease, slot(Size::new(width, r.height), r.moves())));
+    }
+    let mut tops = Vec::with_capacity(m.apps.len());
+    let mut top = 0.0;
+    for (j, a) in m.apps.iter().enumerate() {
+        let key = ("group", a.app_id.as_str());
+        let child = match &arrangement {
+            Some(r) if r.lifted == j => Glided::new(key, r.home, Way::Follow, group(a, width, Part::Hollow)),
+            Some(r) => Glided::new(key, r.tops[j], Way::Ease, group(a, width, Part::Live)),
+            // In its place, under its picture until that's set down.
+            None if settling.is_some_and(|(k, _)| k == j) => {
+                Glided::new(key, top, Way::Follow, group(a, width, Part::Hollow))
+            }
+            None => Glided::new(key, top, Way::Ease, group(a, width, Part::Live)),
+        };
+        children.push(child);
+        tops.push(top);
+        top += heights[j];
+    }
+    let picture = |a: &AppRow, away: bool| {
+        let rows = group(a, width - 2.0 * LIFT_INSET - SHADOW, Part::Picture);
+        lifted(rows, LIFT_INSET, away).id("deskbar-lifted")
+    };
+    if let Some(r) = &arrangement {
+        let a = &m.apps[r.lifted];
+        children.push(Glided::new(("lifted", a.app_id.as_str()), r.top, Way::Follow, picture(a, r.away)));
+    } else if let Some((j, s)) = settling {
+        let a = &m.apps[j];
+        let way = Way::Drop { generation: s.generation, from: s.from };
+        children.push(Glided::new(("lifted", a.app_id.as_str()), tops[j], way, picture(a, false)));
+    }
+    glide(Size::new(width, heights.iter().sum()), moving, children).key("apps")
+}
+
+/// The full Deskbar's rows, under the grip.
+fn full_rows(m: &DeskbarModel) -> Vec<Element<DeskbarMsg>> {
+    let width = m.width;
+    let mut rows: Vec<Element<DeskbarMsg>> = vec![aizome_kit::space(4.0), apps(m, full_group)];
     if m.hide_shelf {
         rows.push(aizome_kit::space(4.0));
     } else {
@@ -589,6 +811,7 @@ pub fn view(m: &DeskbarModel) -> Element<DeskbarMsg> {
     };
     let h = m.height();
     let list = aizome_kit::scroll(column(rows).width(width)).width(width).height((h - SHADOW - GRIP).max(1.0));
+    let list = if m.lift.is_some() { list.on_scroll_by(|d| DeskbarMsg::AppScrolled(d.y)) } else { list };
     let content = column(vec![grip(width, m.moving), list.into()]).width(width);
     let side = m.side;
     let face_x = m.face_x();
@@ -763,5 +986,86 @@ mod tests {
         // Without the Shelf, its caption and drop row go too.
         let bare = DeskbarModel { hide_shelf: true, ..one.clone() };
         assert!(bare.height() < one.height() - SHELF_ROW - CAPTION);
+    }
+
+    /// An app with `windows` windows showing under it.
+    fn app(id: &str, windows: usize) -> AppRow {
+        AppRow {
+            app_id: id.into(),
+            name: id.into(),
+            glyph: Icon::Folder,
+            hue: Hue::Blue,
+            image: None,
+            windows: (0..windows)
+                .map(|i| WindowRow {
+                    id: i as WindowId,
+                    title: format!("{id} {i}"),
+                    focused: false,
+                    note: WindowNote::None,
+                    urgent: false,
+                })
+                .collect(),
+            folded: false,
+            focused: false,
+            unread: 0,
+            cards: vec![],
+        }
+    }
+
+    /// A, B and C (70, 48 and 26 high), A lifted by its header and
+    /// dragged `dy` down, the pointer `x` across the Deskbar.
+    fn lifted(x: f64, dy: f64) -> Arrangement {
+        let m = DeskbarModel {
+            apps: vec![app("a", 2), app("b", 1), app("c", 0)],
+            lift: Some(Lift { app_id: "a".into(), from: Point::new(40.0, 13.0), at: Point::new(x, 13.0 + dy) }),
+            ..DeskbarModel::default()
+        };
+        assert_eq!(m.group_heights(), [70.0, 48.0, 26.0]);
+        m.arrangement().expect("a lifted")
+    }
+
+    #[test]
+    fn a_lifted_group_follows_the_pointer_and_the_gap_stays_until_half_over_a_neighbour() {
+        let r = lifted(40.0, 10.0);
+        assert_eq!((r.lifted, r.height, r.home, r.top), (0, 70.0, 0.0, 10.0));
+        assert_eq!((r.slot, r.slot_top), (0, 0.0));
+        assert!(!r.moves(), "letting go here changes nothing");
+        assert_eq!(r.tops, [0.0, 70.0, 118.0], "nothing parts");
+        // Half over B (48 high): B gives way, closing up over where A was.
+        let r = lifted(40.0, 25.0);
+        assert_eq!((r.slot, r.slot_top), (1, 48.0));
+        assert!(r.moves());
+        assert_eq!(r.tops, [0.0, 0.0, 118.0], "B moved up, C under the gap");
+        // To the end: kept within the groups.
+        let r = lifted(40.0, 500.0);
+        assert_eq!((r.top, r.slot, r.slot_top), (74.0, 2, 74.0));
+        assert_eq!(r.tops, [0.0, 0.0, 48.0]);
+        // Up past the first: no further than the top.
+        assert_eq!(lifted(40.0, -40.0).top, 0.0);
+    }
+
+    #[test]
+    fn a_group_dragged_off_the_side_goes_back_where_it_was() {
+        let r = lifted(-LEAVE - 1.0, 500.0);
+        assert!(r.away && !r.moves());
+        assert_eq!((r.slot, r.tops.clone()), (0, vec![0.0, 70.0, 118.0]));
+        // A little off the side is still dragging along.
+        assert!(lifted(-LEAVE + 1.0, 500.0).moves());
+        assert!(lifted(WIDTH + LEAVE + 1.0, 500.0).away);
+    }
+
+    #[test]
+    fn the_rail_lifts_its_groups_at_its_own_heights() {
+        let m = DeskbarModel {
+            apps: vec![app("a", 2), app("b", 0)],
+            width: RAIL_WIDTH,
+            lift: Some(Lift { app_id: "b".into(), from: Point::new(20.0, 17.0), at: Point::new(20.0, -60.0) }),
+            ..DeskbarModel::default()
+        };
+        // An icon (34), and two windows' marks (16 each) and a gap under them.
+        assert_eq!(m.group_heights(), [70.0, 34.0]);
+        let r = m.arrangement().expect("b lifted");
+        assert_eq!((r.home, r.top, r.slot), (70.0, 0.0, 0));
+        assert_eq!(r.tops, [34.0, 70.0]);
     }
 }

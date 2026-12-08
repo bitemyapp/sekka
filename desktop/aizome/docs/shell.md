@@ -352,9 +352,9 @@ How much it shows follows the width:
 | 120–199pt | Slim: the same rows a size smaller; each notification a single line with a `red` mark; the unread count a badge on the app, which opens the list as the full count does |
 | 48pt | Icons Only (the Rail): each app's icon with a `red` unread badge, a small window-shaped mark per window (the focused one filled, hidden ones dashed), Shelf items as tiles; names in tooltips |
 
-The compact layouts don't take drag-to-reorder yet (use the app's Move Up
-and Move Down). The bar's systray header lines up with a full-width
-Deskbar at the right and keeps its usual width otherwise. Critical
+All three layouts reorder their apps by dragging (below). The bar's
+systray header lines up with a full-width Deskbar at the right and keeps
+its usual width otherwise. Critical
 notification cards stay clear of a Deskbar at the right, and desktop icons
 of one at the left, unless it hides itself.
 
@@ -374,9 +374,31 @@ preference; click the app control to restore it.
   for others), name in Archivo 650 and window count right-aligned. Click
   activates its last window on this Desk, or another Desk if none are local;
   right-click: New Window,
-  Hide, Quit, Keep in Deskbar, Move Up and Move Down. Drag an app header to
-  rearrange groups. The `[deskbar] order` preference persists separately
-  from pins, including an absent app's position for its next launch.
+  Hide, Quit, Keep in Deskbar, Move Up and Move Down. The `[deskbar] order`
+  preference persists separately from pins, including an absent app's
+  position for its next launch.
+- **Dragging an app** by its header (its icon on the Rail) moves its
+  group. Past 4pt the group lifts off the list, its windows and
+  notifications with it, on a floating panel's solid face and shadow, and
+  follows the pointer up and down (kept within the apps) with the closed
+  hand. Its header stays where it was, drawing nothing, to hold the
+  press. The other groups part to leave a gap where letting go would put
+  it, as a window's tabs part for a dragged tab: outlined in `focus` the
+  shape of the lifted group, dashed while it's where the group came from,
+  lit once letting go would move it there. A neighbour gives way once the
+  group is half over it: the gap goes to the boundary between the other
+  groups (as they'd stand without it) nearest the lifted group's top, so it
+  never runs from under the pointer. Let go and the order is saved; the
+  picture eases from where it was let go into the gap, still lifted, and
+  is set down there as it arrives. Dragged more than 32pt off
+  the Deskbar's side, the gap goes back and the picture dims under a veil
+  of `chrome`; letting go there, or a drag whose release never comes (the
+  pointer taken, the screen locked, the Deskbar or the app gone), puts the
+  group back. Move Up and Move Down ease the same way. Groups ease for the
+  effects' motion time (120 ms Full, 80 ms Lean, with the compositor's
+  cubic ease-out) and move at once in Austere or with reduced motion;
+  outside a drag, rows still change place at once (a window opening, an
+  app folding).
 - Its windows indented beneath: the focused one with a 3pt `focus` bar at
   the left edge, hidden or minimised ones in italic `text3` with "hidden",
   stacked ones with "stack", ones on another desk with "desk N", urgent ones

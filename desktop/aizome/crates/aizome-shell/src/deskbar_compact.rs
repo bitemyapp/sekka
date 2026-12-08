@@ -11,7 +11,7 @@ use aizome_kit::widget::SemanticRole;
 use aizome_kit::{Icon, Layoutable, column};
 use aizome_theme::typeface;
 
-use crate::deskbar::{AppRow, DeskbarModel, DeskbarMsg, ShelfRow, WindowRow};
+use crate::deskbar::{AppRow, DeskbarModel, DeskbarMsg, Part, ShelfRow, WindowRow};
 use crate::look::{self, Hue};
 use crate::widgets::drawn::{Press, drawn};
 use crate::wm::WindowNote;
@@ -51,22 +51,22 @@ fn badge(cx: &mut aizome_kit::widget::PaintCx, c: Point, n: usize) {
     cx.draw_text_in(&label, &spec, Rect::new(c.x - 10.0, c.y - 7.0, c.x + 10.0, c.y + 7.0), Align::Center);
 }
 
+/// An app's group's height: its row, its windows' (unless folded), and on
+/// Slim its notifications'.
+pub fn group_height(a: &AppRow, rail: bool) -> f64 {
+    let shown = if a.folded { 0 } else { a.windows.len() };
+    if rail {
+        RAIL_APP + shown as f64 * RAIL_WINDOW + if shown == 0 { 0.0 } else { 4.0 }
+    } else {
+        SLIM_APP + shown as f64 * SLIM_WINDOW + a.cards.len() as f64 * SLIM_NOTE
+    }
+}
+
 /// Its height, shadow and grip excluded.
 pub fn height(m: &DeskbarModel, rail: bool) -> f64 {
     let mut h = GAP;
     for a in &m.apps {
-        if rail {
-            h += RAIL_APP;
-            if !a.folded {
-                h += a.windows.len() as f64 * RAIL_WINDOW + if a.windows.is_empty() { 0.0 } else { 4.0 };
-            }
-        } else {
-            h += SLIM_APP;
-            if !a.folded {
-                h += a.windows.len() as f64 * SLIM_WINDOW;
-            }
-            h += a.cards.len() as f64 * SLIM_NOTE;
-        }
+        h += group_height(a, rail);
     }
     if m.hide_shelf {
         return h + GAP;
@@ -78,31 +78,40 @@ pub fn height(m: &DeskbarModel, rail: bool) -> f64 {
     h + (n + 1.0) * row + n * gap + 6.0
 }
 
-/// The rows, top to bottom.
-pub fn rows(m: &DeskbarModel, rail: bool) -> Vec<Element<DeskbarMsg>> {
-    let w = m.width;
-    let mut rows: Vec<Element<DeskbarMsg>> = vec![aizome_kit::space(GAP)];
-    for a in &m.apps {
-        if rail {
-            rows.push(rail_app(a, w));
-            if !a.folded && !a.windows.is_empty() {
-                for win in &a.windows {
-                    rows.push(rail_window(win, w));
-                }
-                rows.push(aizome_kit::space(4.0));
+/// An app's group, `w` wide: its row, and under it its windows (unless
+/// folded) and on Slim its notifications. Only the row while it's lifted
+/// (see [`Part`]).
+fn group(a: &AppRow, w: f64, rail: bool, part: Part) -> Element<DeskbarMsg> {
+    let mut rows: Vec<Element<DeskbarMsg>> = Vec::new();
+    if rail {
+        rows.push(rail_app(a, w, part));
+        if part != Part::Hollow && !a.folded && !a.windows.is_empty() {
+            for win in &a.windows {
+                rows.push(rail_window(win, w, part));
             }
-        } else {
-            rows.push(slim_app(a, w));
+            rows.push(aizome_kit::space(4.0));
+        }
+    } else {
+        rows.push(slim_app(a, w, part));
+        if part != Part::Hollow {
             if !a.folded {
                 for win in &a.windows {
-                    rows.push(slim_window(win, w));
+                    rows.push(slim_window(win, w, part));
                 }
             }
             for c in &a.cards {
-                rows.push(slim_note(c.id, &c.summary, w));
+                rows.push(slim_note(c.id, &c.summary, w, part));
             }
         }
     }
+    column(rows).width(w).into()
+}
+
+/// The rows, top to bottom.
+pub fn rows(m: &DeskbarModel, rail: bool) -> Vec<Element<DeskbarMsg>> {
+    let w = m.width;
+    let apps = crate::deskbar::apps(m, |a, w, part| group(a, w, rail, part));
+    let mut rows: Vec<Element<DeskbarMsg>> = vec![aizome_kit::space(GAP), apps];
     if m.hide_shelf {
         rows.push(aizome_kit::space(GAP));
         return rows;
@@ -116,14 +125,18 @@ pub fn rows(m: &DeskbarModel, rail: bool) -> Vec<Element<DeskbarMsg>> {
     rows
 }
 
-fn rail_app(a: &AppRow, w: f64) -> Element<DeskbarMsg> {
+fn rail_app(a: &AppRow, w: f64, part: Part) -> Element<DeskbarMsg> {
     let look = (a.glyph, a.hue, a.image.clone());
     let (unread, n, folded, focused) = (a.unread, a.windows.len(), a.folded, a.focused);
-    let (id, id2, id3) = (a.app_id.clone(), a.app_id.clone(), a.app_id.clone());
+    let (id, id2, id3, id4) = (a.app_id.clone(), a.app_id.clone(), a.app_id.clone(), a.app_id.clone());
     let newest = a.cards.first().map(|c| c.id);
     let name = a.name.clone();
     let tip = if unread > 0 { format!("{} — {unread} new", a.name) } else { a.name.clone() };
-    let el = drawn(w, RAIL_APP, (a.name.clone(), a.glyph, a.hue, unread, n, folded, focused), move |cx| {
+    let hollow = part == Part::Hollow;
+    let el = drawn(w, RAIL_APP, (a.name.clone(), a.glyph, a.hue, unread, n, folded, focused, hollow), move |cx| {
+        if hollow {
+            return;
+        }
         let t = cx.theme();
         let b = cx.bounds();
         if cx.is_hovered() {
@@ -142,20 +155,24 @@ fn rail_app(a: &AppRow, w: f64) -> Element<DeskbarMsg> {
             cx.draw_text_in(&format!("{n}▸"), &s, Rect::new(0.0, 26.0, b.x1, RAIL_APP), Align::Center);
         }
     });
+    if part == Part::Picture {
+        return el.into();
+    }
     let el = match newest {
         Some(note) => el.on_click(DeskbarMsg::OpenNote(note)),
         None => el.on_click(DeskbarMsg::FocusApp(id)),
     };
     let el = el
         .on_right_click(move |p: Press| DeskbarMsg::AppMenu(id2.clone(), p.at))
-        .on_middle_click(DeskbarMsg::Fold(id3));
+        .on_middle_click(DeskbarMsg::Fold(id3))
+        .on_drag_local(move |phase| DeskbarMsg::AppDrag(id4.clone(), phase));
     let el = el.text(name, SemanticRole::ListItem).key(("app", a.app_id.as_str()));
     aizome_kit::tooltip(el, tip)
 }
 
 /// A window as a mark under its app: a small frame, filled in the focus
 /// colour when it's the focused one, dashed when hidden.
-fn rail_window(win: &WindowRow, w: f64) -> Element<DeskbarMsg> {
+fn rail_window(win: &WindowRow, w: f64, part: Part) -> Element<DeskbarMsg> {
     let (focused, note, urgent) = (win.focused, win.note, win.urgent);
     let title = win.title.clone();
     let el = drawn(w, RAIL_WINDOW, (win.id, focused, note, urgent), move |cx| {
@@ -182,24 +199,32 @@ fn rail_window(win: &WindowRow, w: f64) -> Element<DeskbarMsg> {
         if urgent {
             cx.canvas.fill(&Circle::new(Point::new(r.x1 + 1.0, r.y0), 2.5), Hue::Red.color(t));
         }
-    })
-    .on_click(DeskbarMsg::FocusWindow(win.id))
-    .on_middle_click(DeskbarMsg::CloseWindow(win.id))
-    .on_drag({
-        let id = win.id;
-        move |p| DeskbarMsg::WindowDrag(id, p)
-    })
-    .text(title.clone(), SemanticRole::ListItem)
-    .key(("window", win.id));
+    });
+    if part == Part::Picture {
+        return el.into();
+    }
+    let el = el
+        .on_click(DeskbarMsg::FocusWindow(win.id))
+        .on_middle_click(DeskbarMsg::CloseWindow(win.id))
+        .on_drag({
+            let id = win.id;
+            move |p| DeskbarMsg::WindowDrag(id, p)
+        })
+        .text(title.clone(), SemanticRole::ListItem)
+        .key(("window", win.id));
     aizome_kit::tooltip(el, title)
 }
 
-fn slim_app(a: &AppRow, w: f64) -> Element<DeskbarMsg> {
+fn slim_app(a: &AppRow, w: f64, part: Part) -> Element<DeskbarMsg> {
     let look = (a.glyph, a.hue, a.image.clone());
     let (name, n, folded, unread) = (a.name.clone(), a.windows.len(), a.folded, a.unread);
-    let (id, id2, id3) = (a.app_id.clone(), a.app_id.clone(), a.app_id.clone());
+    let (id, id2, id3, id4) = (a.app_id.clone(), a.app_id.clone(), a.app_id.clone(), a.app_id.clone());
     let label = name.clone();
-    let row: Element<DeskbarMsg> = drawn(w, SLIM_APP, (name.clone(), a.glyph, a.hue, n, folded, unread), move |cx| {
+    let hollow = part == Part::Hollow;
+    let row = drawn(w, SLIM_APP, (name.clone(), a.glyph, a.hue, n, folded, unread, hollow), move |cx| {
+        if hollow {
+            return;
+        }
         let t = cx.theme();
         let b = cx.bounds();
         if cx.is_hovered() {
@@ -215,29 +240,35 @@ fn slim_app(a: &AppRow, w: f64) -> Element<DeskbarMsg> {
             let s = look::digits(10.0 * t.metrics.factor, typeface::WEIGHT_REGULAR, t.text3());
             cx.draw_text_in(&right, &s, Rect::new(b.x1 - 40.0, 0.0, b.x1 - 8.0, SLIM_APP), Align::End);
         }
-    })
-    .on_click(DeskbarMsg::FocusApp(id))
-    .on_right_click(move |p: Press| DeskbarMsg::AppMenu(id2.clone(), p.at))
-    .on_middle_click(DeskbarMsg::Fold(id3))
-    .text(label, SemanticRole::ListItem)
-    .key(("app", a.app_id.as_str()))
-    .into();
-    if unread == 0 {
-        return row;
+    });
+    if part == Part::Picture {
+        return row.into();
     }
-    // The red count, a target of its own as the full Deskbar's is: it
-    // shows every notification, and again marks them read.
-    let count = drawn(SLIM_COUNT, SLIM_APP, "count", |_cx| {})
-        .on_click(DeskbarMsg::ShowNotes(a.app_id.clone()))
-        .text(format!("{unread} new"), SemanticRole::Button)
-        .key(("count", a.app_id.as_str()));
-    aizome_kit::stack(vec![row, aizome_kit::container(count).padding([0.0, 0.0, 0.0, w - SLIM_COUNT]).into()]).into()
+    let row: Element<DeskbarMsg> = row
+        .on_click(DeskbarMsg::FocusApp(id))
+        .on_right_click(move |p: Press| DeskbarMsg::AppMenu(id2.clone(), p.at))
+        .on_middle_click(DeskbarMsg::Fold(id3))
+        .on_drag_local(move |phase| DeskbarMsg::AppDrag(id4.clone(), phase))
+        .text(label, SemanticRole::ListItem)
+        .key(("app", a.app_id.as_str()))
+        .into();
+    // Keep the header under the same parent when notifications arrive or
+    // disappear, so it retains the pointer capture of an ongoing drag.
+    let mut targets = vec![row];
+    if unread > 0 {
+        let count = drawn(SLIM_COUNT, SLIM_APP, "count", |_cx| {})
+            .on_click(DeskbarMsg::ShowNotes(a.app_id.clone()))
+            .text(format!("{unread} new"), SemanticRole::Button)
+            .key(("count", a.app_id.as_str()));
+        targets.push(aizome_kit::container(count).padding([0.0, 0.0, 0.0, w - SLIM_COUNT]).into());
+    }
+    aizome_kit::stack(targets).key(("head", a.app_id.as_str())).into()
 }
 
-fn slim_window(win: &WindowRow, w: f64) -> Element<DeskbarMsg> {
+fn slim_window(win: &WindowRow, w: f64, part: Part) -> Element<DeskbarMsg> {
     let (title, focused, note, urgent) = (win.title.clone(), win.focused, win.note, win.urgent);
     let label = title.clone();
-    drawn(w, SLIM_WINDOW, (title.clone(), focused, note, urgent), move |cx| {
+    let row = drawn(w, SLIM_WINDOW, (title.clone(), focused, note, urgent), move |cx| {
         let t = cx.theme();
         let b = cx.bounds();
         if focused {
@@ -260,23 +291,26 @@ fn slim_window(win: &WindowRow, w: f64) -> Element<DeskbarMsg> {
         if urgent {
             cx.canvas.fill(&Circle::new(Point::new(21.0, SLIM_WINDOW / 2.0), 2.5), Hue::Red.color(t));
         }
-    })
-    .on_click(DeskbarMsg::FocusWindow(win.id))
-    .on_middle_click(DeskbarMsg::CloseWindow(win.id))
-    .on_drag({
-        let id = win.id;
-        move |p| DeskbarMsg::WindowDrag(id, p)
-    })
-    .text(label, SemanticRole::ListItem)
-    .key(("window", win.id))
-    .into()
+    });
+    if part == Part::Picture {
+        return row.into();
+    }
+    row.on_click(DeskbarMsg::FocusWindow(win.id))
+        .on_middle_click(DeskbarMsg::CloseWindow(win.id))
+        .on_drag({
+            let id = win.id;
+            move |p| DeskbarMsg::WindowDrag(id, p)
+        })
+        .text(label, SemanticRole::ListItem)
+        .key(("window", win.id))
+        .into()
 }
 
 /// A notification in one line: a red mark and its summary.
-fn slim_note(id: u32, summary: &str, w: f64) -> Element<DeskbarMsg> {
+fn slim_note(id: u32, summary: &str, w: f64, part: Part) -> Element<DeskbarMsg> {
     let summary = summary.to_owned();
     let label = summary.clone();
-    drawn(w, SLIM_NOTE, summary.clone(), move |cx| {
+    let row = drawn(w, SLIM_NOTE, summary.clone(), move |cx| {
         let t = cx.theme();
         let b = cx.bounds();
         let face = Rect::new(22.0, 2.0, b.x1 - 6.0, SLIM_NOTE - 2.0);
@@ -284,12 +318,15 @@ fn slim_note(id: u32, summary: &str, w: f64) -> Element<DeskbarMsg> {
         cx.canvas.fill_rect(Rect::new(face.x0, face.y0, face.x0 + 2.0, face.y1), Hue::Red.color(t));
         let s = ui(t, 10.5, typeface::WEIGHT_TAB, t.text());
         cx.draw_text_in(&summary, &s, Rect::new(face.x0 + 7.0, 0.0, face.x1 - 4.0, SLIM_NOTE), Align::Start);
-    })
-    .on_click(DeskbarMsg::OpenNote(id))
-    .on_middle_click(DeskbarMsg::DismissNote(id))
-    .text(label, SemanticRole::Group)
-    .key(("note", id))
-    .into()
+    });
+    if part == Part::Picture {
+        return row.into();
+    }
+    row.on_click(DeskbarMsg::OpenNote(id))
+        .on_middle_click(DeskbarMsg::DismissNote(id))
+        .text(label, SemanticRole::Group)
+        .key(("note", id))
+        .into()
 }
 
 fn divider(w: f64) -> Element<DeskbarMsg> {

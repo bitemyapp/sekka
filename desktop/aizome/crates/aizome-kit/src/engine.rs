@@ -2176,14 +2176,13 @@ impl Core {
         {
             platform.invalidate(win, w.tree.nodes[i].own_rect());
         }
-        // A press held by what takes only drags can't end here now: while a
-        // button is down the pointer stays the window's, so leaving it means
-        // the compositor took the pointer (a grab of its own), and the
-        // release goes elsewhere. The next press starts afresh.
-        if w.active.and_then(|a| w.tree.get(a)).is_some_and(|i| w.tree.nodes[i].widget.drags_only()) {
-            w.active = None;
-            w.press_under = None;
+        // During a press Wayland keeps sending motion even outside the
+        // surface. A native leave means it took the grab away, so the
+        // release can go elsewhere.
+        if let Some(i) = w.active.take().and_then(|a| w.tree.get(a)) {
+            platform.invalidate(win, w.tree.nodes[i].own_rect());
         }
+        w.press_under = None;
         if let Some((_, token)) = w.tooltip.take() {
             platform.cancel_timer(token);
         }

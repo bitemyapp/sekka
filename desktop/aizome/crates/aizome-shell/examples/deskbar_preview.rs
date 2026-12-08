@@ -117,6 +117,8 @@ fn sample() -> DeskbarModel {
         side: DeskbarSide::Left,
         width: WIDTH,
         moving: deskbar::Moving::No,
+        lift: None,
+        settle: None,
     }
 }
 
