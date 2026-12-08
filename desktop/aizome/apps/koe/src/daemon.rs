@@ -5,7 +5,7 @@ use crate::{
     engine::Recognizer,
     ipc::{self, SocketGuard},
     protocol::{
-        Action, Phase, Request, RequestCommand, Response, Status, TeachingPreview, VERSION, VocabularyReply,
+        Action, Notice, Phase, Request, RequestCommand, Response, Status, TeachingPreview, VERSION, VocabularyReply,
         VocabularyRequest,
     },
     text::Processor,
@@ -48,6 +48,8 @@ struct State {
     capture: Option<Capture>,
     meter_rx: mpsc::Receiver<Meter>,
     samples: Vec<f32>,
+    capture_started: Option<Instant>,
+    listened: Duration,
     inference: Option<JoinHandle<Result<String>>>,
     delivery: Option<JoinHandle<Result<()>>>,
     cancelled: Arc<AtomicBool>,
@@ -78,29 +80,37 @@ impl State {
     fn fail(&mut self, error: anyhow::Error) {
         self.status.phase = Phase::Error;
         self.status.level = 0.0;
+        self.status.notice = None;
         let message = format!("{error:#}");
         eprintln!("Koe: {message}");
         self.status.error = Some(message.clone());
         self.samples.clear();
+        self.capture_started = None;
+        self.listened = Duration::ZERO;
         if self.config.output.notify && self.teaching.is_none() {
             desktop::notify("Dictation needs attention", message);
         }
         self.publish();
     }
     /// Ordinary dictation that ended without speech isn't a service error:
-    /// return calmly to idle and post a gentle informational notice instead
-    /// of entering `Phase::Error` / "Dictation needs attention".
-    fn finish_without_speech(&mut self, detail: &'static str) {
+    /// return calmly to idle, record the non-error notice in status, post a
+    /// gentle informational notification when enabled, and publish.
+    fn finish_without_speech(&mut self, notice: Notice) {
+        debug_assert!(self.teaching.is_none());
         self.samples.clear();
+        self.capture_started = None;
+        self.listened = Duration::ZERO;
         self.target = None;
         self.status.phase = Phase::Idle;
         self.status.error = None;
+        self.status.notice = Some(notice);
         self.status.elapsed_ms = 0;
         self.status.level = 0.0;
-        eprintln!("Koe: no speech heard ({detail})");
+        eprintln!("Koe: notice ({})", notice.tag());
         if self.config.output.notify && self.teaching.is_none() {
-            desktop::notify("No speech heard", detail);
+            desktop::notify(notice.summary(), notice.message());
         }
+        self.publish();
     }
     fn begin_capture(&mut self) -> Result<()> {
         let (tx, rx) = mpsc::channel(4);
@@ -112,35 +122,47 @@ impl State {
         let remaining = audio.max_seconds as usize * audio::RATE - self.samples.len();
         ensure!(remaining > 0, "recording has reached audio.max_seconds; stop to transcribe");
         self.capture = Some(Capture::start(audio, remaining, tx)?);
+        self.capture_started = Some(Instant::now());
         self.meter_rx = rx;
         self.status.phase = Phase::Recording;
         self.status.error = None;
+        self.status.notice = None;
         Ok(())
     }
     async fn stop_capture(&mut self) -> Result<()> {
+        if let Some(started) = self.capture_started.take() {
+            self.listened += started.elapsed();
+        }
         if let Some(capture) = self.capture.take() {
             self.samples.extend(capture.finish().await?);
-            self.status.elapsed_ms = (self.samples.len() * 1000 / audio::RATE) as u64;
+            self.status.elapsed_ms = audio::duration_ms(self.samples.len());
         }
         self.status.level = 0.0;
         Ok(())
     }
     fn recognize(&mut self) -> Result<()> {
-        if self.samples.len() * 1000 / audio::RATE < self.config.audio.min_ms as usize {
+        let captured_ms = audio::duration_ms(self.samples.len());
+        if captured_ms < self.config.audio.min_ms {
             if self.teaching.is_some() {
                 bail!("recording is too short");
             }
-            self.finish_without_speech("Recording stopped right away — nothing was transcribed.");
+            let notice = if self.listened >= Duration::from_secs(1) && captured_ms < 50 {
+                Notice::NoAudioInTime
+            } else {
+                Notice::TooShort
+            };
+            self.finish_without_speech(notice);
             return Ok(());
         }
         if !audio::has_signal(&self.samples, self.config.audio.silence_threshold) {
             if self.teaching.is_some() {
-                bail!("no speech heard in the recording; check your microphone and try again");
+                bail!("no speech heard in the recording; check your microphone");
             }
-            self.finish_without_speech("Nothing came through the microphone.");
+            self.finish_without_speech(Notice::Silent);
             return Ok(());
         }
         let samples = std::mem::take(&mut self.samples);
+        self.listened = Duration::ZERO;
         if let Some(teaching) = &mut self.teaching {
             teaching.samples = samples.clone();
         }
@@ -166,12 +188,14 @@ impl State {
         }
         let _ = self.stop_capture().await;
         self.samples.clear();
+        self.listened = Duration::ZERO;
         self.teaching = None;
         if let Some(task) = self.playback.take() {
             task.abort();
         }
         self.status.phase = Phase::Idle;
         self.status.error = None;
+        self.status.notice = None;
         self.status.elapsed_ms = 0;
         self.status.level = 0.0;
     }
@@ -329,6 +353,7 @@ impl State {
                 ensure!(matches!(self.status.phase, Phase::Idle | Phase::Error), "dictation is already active");
                 self.prepare_vocabulary()?;
                 self.samples.clear();
+                self.listened = Duration::ZERO;
                 self.status.elapsed_ms = 0;
                 self.target =
                     if desktop::uses_aizome(&self.config.output) && self.config.output.mode == OutputMode::Paste {
@@ -482,6 +507,8 @@ pub async fn run(config: Config, path: &Path, settings: Option<PathBuf>) -> Resu
         capture: None,
         meter_rx,
         samples: vec![],
+        capture_started: None,
+        listened: Duration::ZERO,
         inference: None,
         delivery: None,
         cancelled: Arc::new(AtomicBool::new(false)),
@@ -583,19 +610,22 @@ pub async fn run(config: Config, path: &Path, settings: Option<PathBuf>) -> Resu
                 }
             }
             Some(meter) = state.meter_rx.recv(), if state.capture.is_some() => {
-                state.status.elapsed_ms = ((state.samples.len() + meter.samples) * 1000 / audio::RATE) as u64;
+                state.status.elapsed_ms = audio::duration_ms(state.samples.len() + meter.samples);
                 state.status.level = meter.level;
                 state.publish();
             }
             captured = async { match state.capture.as_mut() { Some(c) => (&mut c.task).await, None => pending().await } } => {
                 state.capture.take();
+                if let Some(started) = state.capture_started.take() {
+                    state.listened += started.elapsed();
+                }
                 match captured.context("capture task failed").and_then(|v| v) {
                     Ok(samples) => {
                         state.samples.extend(samples);
-                        state.status.elapsed_ms = (state.samples.len() * 1000 / audio::RATE) as u64;
+                        state.status.elapsed_ms = audio::duration_ms(state.samples.len());
                         state.status.level = 0.0;
                         if let Err(e) = state.recognize() { state.fail(e); }
-                        else { state.publish(); }
+                        else if state.status.phase != Phase::Idle { state.publish(); }
                     }
                     Err(e) => state.fail(e),
                 }
@@ -621,10 +651,13 @@ pub async fn run(config: Config, path: &Path, settings: Option<PathBuf>) -> Resu
                             state.publish();
                             continue;
                         }
+                        if text.trim().is_empty() {
+                            state.finish_without_speech(Notice::NoWords);
+                            continue;
+                        }
                         let text = state.processor.apply(&text);
                         if text.trim().is_empty() {
-                            state.finish_without_speech("Didn't catch any words.");
-                            state.publish();
+                            state.finish_without_speech(Notice::Emptied);
                             continue;
                         }
                         if serde_json::to_vec(&text)?.len() > 48 * 1024 { state.fail(anyhow::anyhow!("encoded transcript exceeds 48 KiB")); continue; }
@@ -641,7 +674,7 @@ pub async fn run(config: Config, path: &Path, settings: Option<PathBuf>) -> Resu
                 state.delivery.take();
                 match result.context("delivery task failed").and_then(|v| v) {
                     Ok(()) => {
-                        state.status.phase = Phase::Idle; state.status.error = None;
+                        state.status.phase = Phase::Idle; state.status.error = None; state.status.notice = None;
                         if state.config.output.notify { desktop::notify("Dictation complete", "Your transcript is ready."); }
                         state.publish();
                     }

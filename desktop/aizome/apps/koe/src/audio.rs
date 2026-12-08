@@ -45,11 +45,24 @@ pub fn rms(samples: &[f32]) -> f32 {
     (samples.iter().map(|s| f64::from(*s).powi(2)).sum::<f64>() / samples.len() as f64).sqrt() as f32
 }
 
+/// Convert a 16 kHz mono sample count to whole milliseconds without 32-bit overflow.
+pub const fn duration_ms(samples: usize) -> u64 {
+    (samples as u64).saturating_mul(1000) / RATE as u64
+}
+
 /// Require 100 ms of audible input, measured in 20 ms windows. Averaging
 /// the entire recording lets quiet lead-in/trailing pauses erase real speech.
 /// This is an amplitude gate, not a speech classifier.
 pub fn has_signal(samples: &[f32], threshold: f32) -> bool {
-    samples.chunks(RATE / 50).filter(|chunk| rms(chunk) >= threshold).map(<[f32]>::len).sum::<usize>() >= RATE / 10
+    samples
+        .chunks(RATE / 50)
+        .filter(|chunk| {
+            let level = rms(chunk);
+            level > 0.0 && level >= threshold
+        })
+        .map(<[f32]>::len)
+        .sum::<usize>()
+        >= RATE / 10
 }
 
 pub struct Capture {
@@ -99,7 +112,7 @@ impl Capture {
                         let chunk = decoder.decode(&buffer[..n]);
                         let level = rms(&chunk);
                         current_level = level;
-                        if level >= config.silence_threshold { heard_speech = true; quiet_samples = 0; }
+                        if level > 0.0 && level >= config.silence_threshold { heard_speech = true; quiet_samples = 0; }
                         else { quiet_samples += chunk.len(); }
                         let count = chunk.len().min(remaining.saturating_sub(samples.len()));
                         samples.extend_from_slice(&chunk[..count]);
@@ -182,4 +195,28 @@ pub async fn play(samples: &[f32]) -> Result<()> {
     })
     .await
     .context("audio playback timed out")?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn has_signal_rejects_digital_silence_at_zero_threshold_and_accepts_exact_threshold() {
+        let silent = vec![0.0_f32; RATE / 2];
+        assert!(!has_signal(&silent, 0.0), "all-zero PCM must not pass threshold 0.0");
+        assert!(!has_signal(&silent, 0.008));
+
+        let at_threshold = vec![0.02_f32; RATE / 10];
+        assert!(has_signal(&at_threshold, 0.02), "100 ms at exact positive threshold must pass");
+        assert!(!has_signal(&vec![0.02_f32; RATE / 20], 0.02), "50 ms is below the 100 ms gate");
+    }
+
+    #[test]
+    fn duration_ms_boundaries_do_not_overflow_32_bit_arithmetic() {
+        assert_eq!(duration_ms(0), 0);
+        assert_eq!(duration_ms(3_999), 249);
+        assert_eq!(duration_ms(4_000), 250);
+        assert_eq!(duration_ms(4_296_000), 268_500);
+    }
 }

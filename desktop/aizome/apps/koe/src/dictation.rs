@@ -154,6 +154,9 @@ fn header(app: &Koe) -> Element<Msg> {
             Some(s) => match s.phase {
                 Phase::Idle => {
                     title("Ready");
+                    if let Some(notice) = s.notice {
+                        more.push(detail(notice.message().into(), Role::Text2));
+                    }
                     more.push(detail(
                         match &key {
                             Some(k) => format!(
