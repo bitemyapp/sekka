@@ -14,77 +14,77 @@ use tasuke_models::CloudProvider;
 
 /// Curated Kokoro-82M voices shown in the GUI picker (matches `tasuke_daemon::KOKORO_VOICES`).
 pub const KOKORO_PICKS: &[(&str, &str)] = &[
-    ("af_heart", "Heart · US F"),
-    ("af_bella", "Bella · US F"),
-    ("af_nova", "Nova · US F"),
-    ("af_sky", "Sky · US F"),
-    ("am_michael", "Michael · US M"),
-    ("am_fenrir", "Fenrir · US M"),
-    ("bf_emma", "Emma · UK F"),
-    ("bm_george", "George · UK M"),
-    ("bm_fable", "Fable · UK M"),
+    ("af_heart", "Heart · US female"),
+    ("af_bella", "Bella · US female"),
+    ("af_nova", "Nova · US female"),
+    ("af_sky", "Sky · US female"),
+    ("am_michael", "Michael · US male"),
+    ("am_fenrir", "Fenrir · US male"),
+    ("bf_emma", "Emma · UK female"),
+    ("bm_george", "George · UK male"),
+    ("bm_fable", "Fable · UK male"),
 ];
 
 /// Curated Kyutai Pocket TTS 100M reference voices (matches `tasuke_daemon::POCKET_VOICES`).
 pub const POCKET_PICKS: &[(&str, &str)] = &[
-    ("bria", "Bria · US F"),
-    ("alba", "Alba · UK F"),
-    ("azelma", "Azelma · CA F"),
-    ("fantine", "Fantine · UK F"),
-    ("george", "George · US M"),
-    ("charles", "Charles · UK M"),
-    ("javert", "Javert · Deep M"),
-    ("marius", "Marius · Warm M"),
-    ("loona", "Loona · Bright"),
+    ("bria", "Bria · US female"),
+    ("alba", "Alba · UK female"),
+    ("azelma", "Azelma · CA female"),
+    ("fantine", "Fantine · UK female"),
+    ("george", "George · US male"),
+    ("charles", "Charles · UK male"),
+    ("javert", "Javert · deep male"),
+    ("marius", "Marius · warm male"),
+    ("loona", "Loona · bright female"),
 ];
 
 /// Curated Gradium Phonon 31M voices (matches `tasuke_daemon::PHONON_VOICES`).
 pub const PHONON_PICKS: &[(&str, &str)] = &[
-    ("Zoey", "Zoey · US F"),
-    ("Juniper", "Juniper · US F"),
-    ("Everly", "Everly · US F"),
-    ("Harper", "Harper · US F"),
-    ("Easton", "Easton · US M"),
-    ("Micah", "Micah · US M"),
-    ("Trevor", "Trevor · US M"),
-    ("Maeve", "Maeve · UK F"),
-    ("Alfie", "Alfie · UK M"),
+    ("Zoey", "Zoey · US female"),
+    ("Juniper", "Juniper · US female"),
+    ("Everly", "Everly · US female"),
+    ("Harper", "Harper · US female"),
+    ("Easton", "Easton · US male"),
+    ("Micah", "Micah · US male"),
+    ("Trevor", "Trevor · US male"),
+    ("Maeve", "Maeve · UK female"),
+    ("Alfie", "Alfie · UK male"),
 ];
 
 /// Curated Qwen3-TTS-12Hz CustomVoice speakers (matches `tasuke_daemon::QWEN3_VOICES`).
 pub const QWEN3_PICKS: &[(&str, &str)] = &[
-    ("ryan", "Ryan · US M"),
-    ("aiden", "Aiden · US M"),
-    ("vivian", "Vivian · Bright F"),
-    ("serena", "Serena · Warm F"),
-    ("sohee", "Sohee · Warm F"),
-    ("ono_anna", "Anna · Crisp F"),
-    ("dylan", "Dylan · Smooth M"),
-    ("eric", "Eric · Lively M"),
-    ("uncle_fu", "Fu · Deep M"),
+    ("ryan", "Ryan · US male"),
+    ("aiden", "Aiden · US male"),
+    ("vivian", "Vivian · bright female"),
+    ("serena", "Serena · warm female"),
+    ("sohee", "Sohee · warm female"),
+    ("ono_anna", "Anna · crisp female"),
+    ("dylan", "Dylan · smooth male"),
+    ("eric", "Eric · lively male"),
+    ("uncle_fu", "Fu · deep male"),
 ];
 
 /// Curated Chatterbox Turbo reference voices (matches `tasuke_daemon::CHATTERBOX_VOICES`).
 pub const CHATTERBOX_PICKS: &[(&str, &str)] = &[
-    ("bria", "Bria · US F"),
-    ("harper", "Harper · US F"),
-    ("hadley", "Hadley · US F"),
-    ("trevor", "Trevor · US M"),
-    ("elodie", "Elodie · UK F"),
-    ("teddy", "Teddy · UK M"),
+    ("bria", "Bria · US female"),
+    ("harper", "Harper · US female"),
+    ("hadley", "Hadley · US female"),
+    ("trevor", "Trevor · US male"),
+    ("elodie", "Elodie · UK female"),
+    ("teddy", "Teddy · UK male"),
 ];
 
 /// Curated OpenAI `gpt-4o-mini-tts` voices shown when Speech engine is OpenAI.
 pub const OPENAI_PICKS: &[(&str, &str)] = &[
-    ("nova", "Nova · Bright"),
-    ("coral", "Coral · Warm"),
-    ("alloy", "Alloy · Neutral"),
-    ("ash", "Ash · Crisp"),
-    ("echo", "Echo · Smooth"),
-    ("fable", "Fable · Expressive"),
-    ("onyx", "Onyx · Deep"),
-    ("sage", "Sage · Calm"),
-    ("shimmer", "Shimmer · Soft"),
+    ("nova", "Nova · bright"),
+    ("coral", "Coral · warm"),
+    ("alloy", "Alloy · neutral"),
+    ("ash", "Ash · crisp"),
+    ("echo", "Echo · smooth"),
+    ("fable", "Fable · expressive"),
+    ("onyx", "Onyx · deep"),
+    ("sage", "Sage · calm"),
+    ("shimmer", "Shimmer · soft"),
 ];
 
 /// Map an engine id + raw voice identifier (e.g. `"af_heart"`) to its friendly
@@ -111,8 +111,8 @@ pub fn view(app: &Tasuke) -> Element<Msg> {
     let header = column![
         text("Voice & HUD").size(22.0).weight(700.0),
         text(
-            "Hands-free voice assistant with Koe speech recognition, read-only screen sight, local neural speech \
-             (CPU or GPU), and a click-through overlay that never steals game or app focus."
+            "Talk to Tasuke hands-free. It can glance at your screen and answer aloud, in an overlay that never \
+             takes focus."
         )
         .size(13.0)
         .role(Role::Text2)
@@ -219,45 +219,46 @@ fn service_section(app: &Tasuke) -> Element<Msg> {
         badges.push(tag(&format!("{ms} ms first audio"), Role::Text2));
     }
 
-    let daemon_btn: Element<Msg> = if v.daemon_running {
-        button("Stop Service").icon(Icon::Square).on_press(Msg::VoiceStopDaemon).into()
-    } else {
-        button("Start Service").icon(Icon::Play).primary().on_press(Msg::VoiceStartDaemon).into()
-    };
+    let service_toggle = toggle(v.daemon_running)
+        .on_toggle(|on| if on { Msg::VoiceStartDaemon } else { Msg::VoiceStopDaemon })
+        .id("voice-daemon-toggle");
+    badges.push(spacer().into());
+    badges.push(service_toggle.into());
 
     let hud_btn: Element<Msg> = if v.hud_running {
         button("Close Jarvis HUD")
             .icon(Icon::X)
+            .compact()
             .on_press(Msg::VoiceCloseHud)
             .id("voice-hud-toggle")
             .into()
     } else {
         button("Open Jarvis HUD")
             .icon(Icon::AppWindow)
+            .compact()
             .on_press(Msg::VoiceLaunchHud)
             .id("voice-hud-toggle")
             .into()
     };
 
-    let ptt_label = if v.voice_state == "Listening" { "Stop Listening" } else { "Push to Talk" };
+    let ptt_label = if v.voice_state == "Listening" { "Stop listening" } else { "Push to talk" };
     let silence_btn = if v.daemon_running {
-        button("Silence").icon(Icon::VolumeX).on_press(Msg::VoiceInterrupt).into()
+        button("Silence").icon(Icon::VolumeX).compact().on_press(Msg::VoiceInterrupt).into()
     } else {
         tooltip(
-            button("Silence").icon(Icon::VolumeX).enabled(false).on_press(Msg::VoiceInterrupt),
+            button("Silence").icon(Icon::VolumeX).compact().enabled(false).on_press(Msg::VoiceInterrupt),
             "Start the background service first",
         )
     };
     let actions = row![
-        daemon_btn,
         hud_btn,
-        button(ptt_label).icon(Icon::Mic).on_press(Msg::VoicePushToTalk),
+        button(ptt_label).icon(Icon::Mic).compact().on_press(Msg::VoicePushToTalk),
         silence_btn,
-        button("Test Screen Sight").icon(Icon::Camera).on_press(Msg::VoiceTestVision),
     ]
-    .spacing(8.0);
+    .spacing(8.0)
+    .align(Align::Center);
 
-    let mut rows: Vec<Element<Msg>> = vec![row_of(badges).spacing(8.0).into(), actions.into()];
+    let mut rows: Vec<Element<Msg>> = vec![row_of(badges).spacing(8.0).align(Align::Center).width(Fill).into(), actions.into()];
     if let Some(pinned_id) = &v.voice_session {
         let pinned_conv = app.voice_target_conversation();
         let label = pinned_conv
@@ -277,23 +278,13 @@ fn service_section(app: &Tasuke) -> Element<Msg> {
             );
         }
         target_row = target_row.push(
-            button("New Voice Chat")
+            button("New voice conversation")
                 .compact()
                 .on_press(Msg::VoiceNewSession)
                 .id("voice-page-new-session"),
         );
         rows.push(divider().edge(Edge::Line).into());
         rows.push(target_row.into());
-    }
-    if let Some(vis) = &v.last_vision {
-        rows.push(
-            row![
-                icon(Icon::Camera).size(13.0).role(Role::Text3),
-                text(format!("Last vision capture: {vis}")).size(12.0).role(Role::Text3).wrap(),
-            ]
-            .spacing(6.0)
-            .into(),
-        );
     }
 
     column![
@@ -367,7 +358,7 @@ fn shortcuts_section(v: &VoicePanel) -> Element<Msg> {
                 .role(Role::Text3)
                 .wrap()
                 .width(Fill),
-            button("Keyboard Settings…").icon(Icon::Settings).compact().on_press(Msg::VoiceOpenKeyboardSettings),
+            button("Keyboard settings…").icon(Icon::Settings).compact().on_press(Msg::VoiceOpenKeyboardSettings),
         ]
         .spacing(8.0)
         .align(Align::Center)
@@ -428,7 +419,7 @@ fn shortcut_row(
         let default_glyphs = shortcuts::keycaps(action.default_chord()).concat();
         row![
             text("Not set").size(12.0).role(Role::Text3),
-            button("Set Shortcut…").compact().primary().on_press(Msg::VoiceRecordShortcut(action)).id(btn_id),
+            button("Set shortcut…").compact().primary().on_press(Msg::VoiceRecordShortcut(action)).id(btn_id),
             button(format!("Use {default_glyphs}")).compact().on_press(Msg::VoiceShortcutUseDefault(action)),
         ]
         .spacing(6.0)
@@ -540,6 +531,29 @@ fn trigger_section(v: &VoicePanel) -> Element<Msg> {
     .spacing(16.0)
     .width(Fill);
 
+    let screen_controls = row![
+        target_picker,
+        button("Test screen sight").icon(Icon::Camera).compact().on_press(Msg::VoiceTestVision),
+    ]
+    .spacing(8.0)
+    .align(Align::Center);
+    let mut screen_block: Vec<Element<Msg>> = vec![setting_row(
+        "Screen sight target",
+        "Read-only frame captured at speech start (agent can also request fresh screenshots or zoom in any time).",
+        screen_controls,
+    )];
+    if let Some(vis) = &v.last_vision {
+        screen_block.push(
+            row![
+                icon(Icon::Camera).size(13.0).role(Role::Text3),
+                text(format!("Last vision capture: {vis}")).size(12.0).role(Role::Text3).wrap(),
+            ]
+            .spacing(6.0)
+            .align(Align::Center)
+            .into(),
+        );
+    }
+
     let rows = column![
         setting_row("Trigger mode", "How hands-free voice turns start (push-to-talk uses Koe; wake word listens continuously).", trigger_picker),
         divider().edge(Edge::Line),
@@ -565,11 +579,7 @@ fn trigger_section(v: &VoicePanel) -> Element<Msg> {
         divider().edge(Edge::Line),
         barge_row,
         divider().edge(Edge::Line),
-        setting_row(
-            "Screen sight target",
-            "Read-only frame captured at speech start (agent can also request fresh screenshots or zoom in any time).",
-            target_picker,
-        ),
+        column_of(screen_block).spacing(8.0).width(Fill),
     ]
     .spacing(12.0)
     .width(Fill);
@@ -585,68 +595,79 @@ fn trigger_section(v: &VoicePanel) -> Element<Msg> {
 
 fn speech_section(app: &Tasuke) -> Element<Msg> {
     let v = &app.voice;
-    let cpu_selected = (v.tts_backend < 4).then(|| v.tts_backend as usize);
-    let gpu_selected = matches!(v.tts_backend, 4 | 5).then(|| (v.tts_backend - 4) as usize);
-    let other_selected = v.tts_backend.checked_sub(6).map(usize::from);
+    let engine_picker = dropdown(
+        [
+            "Automatic",
+            "Kokoro — processor",
+            "Pocket — processor",
+            "Phonon — processor",
+            "Qwen3 — graphics card",
+            "Chatterbox — graphics card",
+            "OpenAI — cloud",
+            "System voice",
+            "Muted",
+        ],
+        Some(v.tts_backend as usize),
+    )
+    .on_select(|i| Msg::VoiceTtsBackend(i as u8))
+    .id("voice-tts-engine");
 
-    let cpu_picker = segmented(["Auto", "Kokoro", "Pocket", "Phonon"], cpu_selected)
-        .on_select(|i| Msg::VoiceTtsBackend(i as u8));
-    let gpu_picker =
-        segmented(["Qwen3 (GPU)", "Chatterbox (GPU)"], gpu_selected).on_select(|i| Msg::VoiceTtsBackend((i + 4) as u8));
-    let other_picker =
-        segmented(["OpenAI", "System", "Muted"], other_selected).on_select(|i| Msg::VoiceTtsBackend((i + 6) as u8));
-
-    let backend_desc = match v.tts_backend {
+    let (backend_desc, backend_spec): (String, Option<&'static str>) = match v.tts_backend {
         0 => {
-            if v.daemon_running && !v.active_tts.is_empty() {
+            let desc = if v.daemon_running && !v.active_tts.is_empty() {
                 format!(
-                    "Automatic — currently {}. Picks the best local engine on this computer and never sends replies to the cloud.",
+                    "Currently {}. Picks the best local voice on this computer without using the cloud.",
                     v.active_tts
                 )
             } else {
-                "Automatic — picks the best local engine on this computer when the service is running, and never sends replies to the cloud.".to_owned()
-            }
+                "Picks the best local voice on this computer and never sends replies to the cloud.".to_owned()
+            };
+            (desc, None)
         }
-        1 => "Kokoro-82M runs locally on CPU with zero GPU VRAM use (same neural engine as Sekka Edu).".to_owned(),
-        2 => "Kyutai Pocket TTS (100M, MIT) runs locally in-process on CPU with zero GPU VRAM and streaming natural prosody.".to_owned(),
-        3 => "Gradium Phonon 31M (Apache-2.0) runs locally on CPU with zero GPU VRAM via the local Phonon worker.".to_owned(),
-        4 => "Qwen3-TTS-12Hz (0.6B, Apache-2.0) runs locally on your GPU for natural prosody and auto-unloads to 0 VRAM when idle.".to_owned(),
-        5 => "Resemble AI Chatterbox Turbo (350M, MIT) runs locally on your GPU with expressive delivery and auto-unloads to 0 VRAM when idle.".to_owned(),
-        6 => "OpenAI Speech (gpt-4o-mini-tts, 24 kHz PCM). Sends spoken replies to OpenAI; requires an OpenAI Platform API key or custom speech endpoint.".to_owned(),
-        7 => "Uses espeak-ng, spd-say, or a custom command configured in ~/.config/tasuke/config.toml.".to_owned(),
-        _ => "Spoken replies are muted; answers appear only in the transcript and Jarvis HUD.".to_owned(),
+        1 => (
+            "Fast, clear voice on your processor without touching the graphics card.".to_owned(),
+            Some("Kokoro-82M · Apache-2.0 · local CPU · 0 GPU VRAM"),
+        ),
+        2 => (
+            "Natural voice on your processor without touching the graphics card.".to_owned(),
+            Some("Kyutai Pocket TTS · 100M · MIT · local CPU · 0 GPU VRAM"),
+        ),
+        3 => (
+            "Lightweight voice on your processor without touching the graphics card.".to_owned(),
+            Some("Gradium Phonon · 31M · Apache-2.0 · local CPU · 0 GPU VRAM"),
+        ),
+        4 => (
+            "Richer voice on your graphics card; unloads automatically when idle.".to_owned(),
+            Some("Qwen3-TTS-12Hz · 0.6B · Apache-2.0 · local GPU · unloads to 0 VRAM"),
+        ),
+        5 => (
+            "Expressive voice on your graphics card; unloads automatically when idle.".to_owned(),
+            Some("Resemble AI Chatterbox Turbo · 350M · MIT · local GPU · unloads to 0 VRAM"),
+        ),
+        6 => (
+            "Cloud voice through OpenAI; requires an OpenAI Platform API key or custom endpoint.".to_owned(),
+            Some("OpenAI Speech · gpt-4o-mini-tts · 24 kHz PCM"),
+        ),
+        7 => (
+            "Uses espeak-ng, spd-say, or a custom command from config.toml.".to_owned(),
+            None,
+        ),
+        _ => (
+            "Spoken replies are muted; answers appear only in the transcript and Jarvis HUD.".to_owned(),
+            None,
+        ),
     };
 
-    let engine_block: Element<Msg> = column![
-        column![
-            text("Speech engine").size(13.0).weight(600.0),
-            text(backend_desc).size(11.5).role(Role::Text3).wrap().line_height(1.35),
-        ]
-        .spacing(2.0)
-        .width(Fill),
-        row![
-            container(text("Local · CPU").size(11.5).role(Role::Text3)).width(96.0),
-            cpu_picker,
-        ]
-        .spacing(10.0)
-        .align(Align::Center)
-        .width(Fill),
-        row![
-            container(text("Local · GPU").size(11.5).role(Role::Text3)).width(96.0),
-            gpu_picker,
-        ]
-        .spacing(10.0)
-        .align(Align::Center)
-        .width(Fill),
-        row![
-            container(text("Cloud & Other").size(11.5).role(Role::Text3)).width(96.0),
-            other_picker,
-        ]
-        .spacing(10.0)
-        .align(Align::Center)
-        .width(Fill),
+    let desc_el: Element<Msg> = match backend_spec {
+        Some(spec) => tooltip(text(backend_desc).size(11.5).role(Role::Text3).wrap().line_height(1.35), spec),
+        None => text(backend_desc).size(11.5).role(Role::Text3).wrap().line_height(1.35).into(),
+    };
+    let engine_block: Element<Msg> = row![
+        column![text("Speech engine").size(13.0).weight(600.0), desc_el].spacing(2.0).width(Fill),
+        engine_picker,
     ]
-    .spacing(8.0)
+    .spacing(16.0)
+    .align(Align::Center)
     .width(Fill)
     .into();
 
@@ -668,7 +689,7 @@ fn speech_section(app: &Tasuke) -> Element<Msg> {
     let test_label = if v.tts_testing {
         if matches!(v.tts_backend, 4 | 5) { "Loading…" } else { "Speaking…" }
     } else {
-        "Test Voice"
+        "Test voice"
     };
     let can_test_voice = v.daemon_running
         && v.tts_backend != 8
@@ -906,11 +927,12 @@ fn voice_picker_block(
                 .iter()
                 .map(|&(id, label)| {
                     let selected = current.eq_ignore_ascii_case(id);
-                    let mut b = button(label).enabled(enabled).on_press(on_pick(id)).width(Fill);
+                    let mut btn =
+                        button(label).enabled(enabled).selected(selected).on_press(on_pick(id)).width(Fill);
                     if selected {
-                        b = b.primary();
+                        btn = btn.icon(Icon::Check);
                     }
-                    b.into()
+                    btn.into()
                 })
                 .collect();
             row_of(btns).spacing(8.0).width(Fill).into()
@@ -923,10 +945,7 @@ fn voice_picker_block(
 }
 
 fn missing_local_callout(engine: &str, technical_detail: Option<&str>) -> Element<Msg> {
-    let summary = format!(
-        "{engine} isn't installed on this computer yet. Pick another voice engine or install its voice files, then \
-         click Check again."
-    );
+    let summary = format!("{engine} isn't installed yet. Install its voice files or choose another engine.");
     let label: Element<Msg> = match technical_detail {
         Some(detail) if !detail.trim().is_empty() => {
             tooltip(text(summary).size(12.0).wrap().line_height(1.4).width(Fill), detail.to_owned())

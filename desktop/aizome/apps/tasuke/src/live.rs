@@ -1437,7 +1437,7 @@ pub fn set_voice_session(session_id: Option<String>) -> Result<String, String> {
     Ok(if session_id.is_some() {
         "Pinned Jarvis voice turns to this conversation.".into()
     } else {
-        "Cleared pinned voice chat — next voice turn will start a new conversation.".into()
+        "Cleared pinned voice conversation — next voice turn will start a new conversation.".into()
     })
 }
 

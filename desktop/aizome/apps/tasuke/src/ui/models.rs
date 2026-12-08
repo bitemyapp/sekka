@@ -9,11 +9,9 @@ use aizome_kit::{column, row};
 
 use tasuke_models::{Bytes, CloudModelRef, CloudProvider, ModelId};
 
-use super::bar;
+use super::{WIDE, bar};
 use crate::app::{Account, Msg, Page, Tasuke};
 use crate::models::{self, Card, Device, DeviceKind, Install, Section, size};
-
-const WIDE: f64 = 860.0;
 
 pub fn view(app: &Tasuke) -> Element<Msg> {
     let header = row![
@@ -30,7 +28,7 @@ pub fn view(app: &Tasuke) -> Element<Msg> {
         ]
         .spacing(4.0)
         .width(Fill),
-        button("Compare All").icon(Icon::ChartBar).on_press(Msg::Show(Page::Compare)),
+        button("Compare all").icon(Icon::ChartBar).on_press(Msg::Show(Page::Compare)),
     ]
     .spacing(16.0)
     .align(Align::Start);
@@ -187,7 +185,7 @@ pub(crate) fn install_actions(id: &ModelId, install: &Install, in_use: bool, dow
             button(format!("Download · {}", size(download))).icon(Icon::Download).on_press(Msg::Download(id)).into()
         }
         Install::Partial { have, total } => column![
-            button("Resume Download").icon(Icon::Download).on_press(Msg::Download(id.clone())),
+            button("Resume download").icon(Icon::Download).on_press(Msg::Download(id.clone())),
             text(format!("{} of {} here", size(*have), size(*total))).size(11.0).role(Role::Text3),
         ]
         .spacing(3.0)
@@ -202,12 +200,22 @@ pub(crate) fn install_actions(id: &ModelId, install: &Install, in_use: bool, dow
             row![toggle, button("Cancel").on_press(Msg::CancelDownload)].spacing(6.0).into()
         }
         Install::Installed if in_use => {
-            row![tag("In use", Role::Success), button("Remove").on_press(Msg::Remove(id))].spacing(8.0).into()
+            row![
+                button("In use").compact().selected(true).enabled(false),
+                button("Remove").compact().on_press(Msg::Remove(id)),
+            ]
+            .spacing(6.0)
+            .align(Align::Center)
+            .into()
         }
         Install::Installed => {
-            row![button("Use").primary().on_press(Msg::Use(id.clone())), button("Remove").on_press(Msg::Remove(id))]
-                .spacing(6.0)
-                .into()
+            row![
+                button("Use").primary().compact().on_press(Msg::Use(id.clone())),
+                button("Remove").compact().on_press(Msg::Remove(id)),
+            ]
+            .spacing(6.0)
+            .align(Align::Center)
+            .into()
         }
     }
 }
@@ -267,12 +275,11 @@ fn card(app: &Tasuke, c: &Card, first: bool) -> Element<Msg> {
     if let Some(why) = &c.why {
         parts.push(text(why.clone()).size(12.5).role(Role::Text2).wrap().line_height(1.4).into());
     }
-    let notes: Vec<Element<Msg>> = c
+    let always_notes: Vec<Element<Msg>> = c
         .incidents
         .iter()
         .map(|i| (Icon::TriangleAlert, Role::Warning, i.clone()))
         .chain(c.licence_note.iter().map(|n| (Icon::Info, Role::Text3, n.clone())))
-        .chain(c.notes.iter().map(|n| (Icon::Dot, Role::Text3, n.clone())))
         .map(|(g, r, n)| {
             row![super::lead(icon(g).size(13.0).role(r)), text(n).size(12.0).role(Role::Text2).wrap().line_height(1.4)]
                 .spacing(6.0)
@@ -280,8 +287,39 @@ fn card(app: &Tasuke, c: &Card, first: bool) -> Element<Msg> {
                 .into()
         })
         .collect();
-    if !notes.is_empty() {
-        parts.push(column_of(notes).spacing(4.0).width(Fill).into());
+    if !always_notes.is_empty() {
+        parts.push(column_of(always_notes).spacing(4.0).width(Fill).into());
+    }
+    if !c.notes.is_empty() {
+        let open = app.expanded_model_notes.contains(&c.id.0);
+        let toggle_id = c.id.0.clone();
+        let opener = mouse_area(
+            row![
+                icon(if open { Icon::ChevronDown } else { Icon::ChevronRight }).size(13.0).role(Role::Faint),
+                text("More about this model").size(12.0).role(Role::Text3),
+            ]
+            .spacing(5.0)
+            .align(Align::Center),
+        )
+        .on_press(Msg::ToggleModelNotes(toggle_id))
+        .cursor(aizome_kit::sidestep_ui::Cursor::Pointer);
+        parts.push(opener.into());
+        if open {
+            let extra: Vec<Element<Msg>> = c
+                .notes
+                .iter()
+                .map(|n| {
+                    row![
+                        super::lead(icon(Icon::Dot).size(13.0).role(Role::Text3)),
+                        text(n.clone()).size(12.0).role(Role::Text2).wrap().line_height(1.4),
+                    ]
+                    .spacing(6.0)
+                    .align(Align::Start)
+                    .into()
+                })
+                .collect();
+            parts.push(container(column_of(extra).spacing(4.0).width(Fill)).padding([0.0, 0.0, 0.0, 12.0]).width(Fill).into());
+        }
     }
     if let Some(m) = &c.measured {
         parts.push(text(format!("Measured at {m}.")).size(11.0).role(Role::Text3).into());
@@ -340,7 +378,7 @@ fn accounts(app: &Tasuke) -> Element<Msg> {
                     );
                 }
                 btns.push(
-                    button("Usage & Limits")
+                    button("Usage & limits")
                         .icon(Icon::ExternalLink)
                         .compact()
                         .on_press(Msg::OpenLink(tasuke_models::chatgpt::CHATGPT_USAGE_SETTINGS_URL.into()))
@@ -356,7 +394,7 @@ fn accounts(app: &Tasuke) -> Element<Msg> {
             }
             Account::Subscription { plan_usage: false, api_key_hint, .. } => {
                 let mut btns: Vec<Element<Msg>> = vec![
-                    button("Enable Plan Usage").primary().compact().on_press(Msg::ConnectChatGpt(true)).into(),
+                    button("Enable plan usage").primary().compact().on_press(Msg::ConnectChatGpt(true)).into(),
                 ];
                 if api_key_hint.is_some() {
                     btns.push(button("Remove API key").compact().on_press(Msg::RemoveApiKey(p)).into());
@@ -387,7 +425,7 @@ fn accounts(app: &Tasuke) -> Element<Msg> {
             shown_ids.insert(c.id.as_str());
             let r = CloudModelRef { provider: p, id: c.id.clone() };
             let use_it: Element<Msg> = if models.cloud.as_ref() == Some(&r) {
-                tag("In use", Role::Success)
+                button("In use").compact().selected(true).enabled(false).into()
             } else {
                 button("Use").compact().on_press(Msg::UseCloud(r.clone())).into()
             };
@@ -416,7 +454,7 @@ fn accounts(app: &Tasuke) -> Element<Msg> {
                 }
                 let r = CloudModelRef { provider: p, id: m.id.clone() };
                 let use_it: Element<Msg> = if models.cloud.as_ref() == Some(&r) {
-                    tag("In use", Role::Success)
+                    button("In use").compact().selected(true).enabled(false).into()
                 } else {
                     button("Use").compact().on_press(Msg::UseCloud(r.clone())).into()
                 };
@@ -447,7 +485,7 @@ fn accounts(app: &Tasuke) -> Element<Msg> {
                 "Optional. With your own account, Tasuke can use a Claude or GPT model instead of one on this \
                  computer: worth it when this computer is too small for a good one. While one is in use, what you \
                  ask and what Tasuke sees while it works is sent to its company, which bills your account. Compare \
-                 All shows how each did, and times any of them here."
+                 all shows how each did, and times any of them here."
             )
             .size(12.0)
             .role(Role::Text3)

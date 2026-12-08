@@ -803,6 +803,8 @@ pub enum Msg {
     Read(ConvId, Reading),
     Act(ConvId, bool),
     AutoApprove(ConvId, bool),
+    /// Unified command mode switch: 0 = Look only, 1 = Ask first, 2 = Auto-run.
+    CommandMode(ConvId, u8),
     ScreenVision(ConvId, bool),
     Clipboard(ConvId, bool),
     Desktop(ConvId, bool),
@@ -844,6 +846,8 @@ pub enum Msg {
     Use(ModelId),
     Remove(ModelId),
     Removed(ModelId, Result<(), String>),
+    /// Expand or collapse a model card's "More about this model" notes.
+    ToggleModelNotes(String),
     // Compare.
     /// Sort by the table's column, ascending or not.
     CompareSort(usize, bool),
@@ -1033,6 +1037,8 @@ pub struct Tasuke {
     pub conversations: Vec<Conversation>,
     next_id: u64,
     pub models: Models,
+    /// Model card ids whose "More about this model" notes are expanded.
+    pub expanded_model_notes: HashSet<String>,
     pub notes: Vec<Note>,
     pub states: Vec<StateItem>,
     pub tables: Vec<TableItem>,
@@ -1140,6 +1146,7 @@ impl Tasuke {
                 problem: None,
                 compare: crate::compare::View::default(),
             },
+            expanded_model_notes: HashSet::new(),
             notes: Vec::new(),
             states: Vec::new(),
             tables: Vec::new(),
@@ -2374,7 +2381,7 @@ impl Program for Tasuke {
         };
         let busy = current.and_then(|id| self.conversation(id)).is_some_and(|c| c.turn.is_some() || c.daemon_running);
         let mut file = Menu::new("File")
-            .item(MenuItem::new("New Conversation", Msg::NewConversation).shortcut(Shortcut::cmd('N')));
+            .item(MenuItem::new("New conversation", Msg::NewConversation).shortcut(Shortcut::cmd('N')));
         if let Some(id) = current {
             if !self.projects.is_empty() {
                 file = file.item(
@@ -2578,6 +2585,24 @@ impl Tasuke {
                     c.auto_approve = on;
                     if on {
                         c.act = true;
+                    }
+                }
+            }
+            Msg::CommandMode(id, mode) => {
+                if let Some(c) = self.conversation_mut(id) {
+                    match mode {
+                        0 => {
+                            c.act = false;
+                            c.auto_approve = false;
+                        }
+                        2 => {
+                            c.act = true;
+                            c.auto_approve = true;
+                        }
+                        _ => {
+                            c.act = true;
+                            c.auto_approve = false;
+                        }
                     }
                 }
             }
@@ -3085,6 +3110,11 @@ impl Tasuke {
                 }
                 Err(e) => self.models.problem = Some(format!("It couldn't be removed: {e}")),
             },
+            Msg::ToggleModelNotes(id) => {
+                if !self.expanded_model_notes.remove(&id) {
+                    self.expanded_model_notes.insert(id);
+                }
+            }
             Msg::Forget(note) => {
                 if let Some(pos) = self.notes.iter().position(|n| n.id == note) {
                     let removed = self.notes.remove(pos);
@@ -3246,7 +3276,7 @@ impl Tasuke {
                                 .and_then(|p| std::path::Path::new(&p.path).parent().map(PathBuf::from)),
                         };
                         let title = match &target {
-                            PickFolderTarget::Draft => "Choose Project Folder".to_owned(),
+                            PickFolderTarget::Draft => "Choose project folder".to_owned(),
                             PickFolderTarget::Project(pid) => {
                                 let label = self
                                     .projects
@@ -3254,11 +3284,11 @@ impl Tasuke {
                                     .find(|p| p.id == *pid)
                                     .map(|p| p.name.as_str())
                                     .unwrap_or(pid);
-                                format!("Add Folder to {label}")
+                                format!("Add folder to {label}")
                             }
                         };
                         cx.spawn(move || {
-                            let res = crate::live::pick_folders_with_hako(initial, &title, "Choose Folder");
+                            let res = crate::live::pick_folders_with_hako(initial, &title, "Choose folder");
                             Msg::ProjectFoldersPicked(target, res)
                         });
                     }

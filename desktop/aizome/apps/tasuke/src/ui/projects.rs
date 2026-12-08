@@ -13,14 +13,14 @@ use crate::app::{
 };
 
 pub fn view(app: &Tasuke) -> Element<Msg> {
-    let pick_label = if app.project_picking { "Choosing in Hako…" } else { "Add Project from Folder…" };
+    let pick_label = if app.project_picking { "Choosing in Hako…" } else { "Add project from folder…" };
 
     let mut header_row = row![
         column![
             text("Projects").size(22.0).weight(700.0),
             text(
-                "Attach repositories and folders so conversations know your working directory, git branch, and \
-                 project memories."
+                "Choose a folder or repository. Tasuke picks up its branch, runs commands there, and keeps its notes \
+                 together."
             )
             .size(13.0)
             .role(Role::Text2)
@@ -36,7 +36,7 @@ pub fn view(app: &Tasuke) -> Element<Msg> {
 
     if !app.projects.is_empty() && !app.project_editor_open {
         header_row = header_row.push(
-            button("Create Manually")
+            button("Create manually")
                 .icon(Icon::Plus)
                 .on_press(Msg::ProjectOpenNew)
                 .id("projects-header-manual"),
@@ -145,7 +145,7 @@ pub fn view(app: &Tasuke) -> Element<Msg> {
 }
 
 fn empty_hero(app: &Tasuke) -> Element<Msg> {
-    let pick_label = if app.project_picking { "Choosing folder…" } else { "Choose Folder…" };
+    let pick_label = if app.project_picking { "Choosing folder…" } else { "Choose folder…" };
     container(
         column![
             container(icon(Icon::FolderGit).size(26.0).role(Role::Accent))
@@ -154,29 +154,31 @@ fn empty_hero(app: &Tasuke) -> Element<Msg> {
                 .border(Edge::Line),
             text("Add your first project").size(16.0).weight(700.0),
             text(
-                "Pick one or more code or repository folders using the file manager (Hako). Tasuke detects git \
-                 branches and key files automatically, sets the working directory for commands, and keeps project \
-                 memories organized."
+                "Pick a directory in Hako to create your first project, or set one up manually and attach folders \
+                 later."
             )
             .size(13.0)
             .role(Role::Text2)
             .wrap()
             .line_height(1.45)
             .center(),
-            row![
-                button(pick_label)
-                    .icon(Icon::FolderPlus)
-                    .primary()
-                    .enabled(!app.project_picking)
-                    .on_press(Msg::ProjectPickFolders(PickFolderTarget::Draft))
-                    .id("project-empty-pick"),
-                button("Create Manually")
-                    .icon(Icon::Plus)
-                    .on_press(Msg::ProjectOpenNew)
-                    .id("project-empty-manual"),
-            ]
-            .spacing(10.0)
-            .align(Align::Center),
+            container(
+                row![
+                    button(pick_label)
+                        .icon(Icon::FolderPlus)
+                        .primary()
+                        .enabled(!app.project_picking)
+                        .on_press(Msg::ProjectPickFolders(PickFolderTarget::Draft))
+                        .id("project-empty-pick"),
+                    button("Create manually")
+                        .icon(Icon::Plus)
+                        .on_press(Msg::ProjectOpenNew)
+                        .id("project-empty-manual"),
+                ]
+                .spacing(10.0)
+                .align(Align::Center),
+            )
+            .padding([6.0, 0.0, 0.0, 0.0]),
         ]
         .spacing(12.0)
         .align(Align::Center)
@@ -199,20 +201,17 @@ fn editor_card(app: &Tasuke) -> Element<Msg> {
     let pick_label = if app.project_picking {
         "Choosing in Hako…"
     } else if app.project_draft_folders.is_empty() {
-        "Choose Folder…"
+        "Choose folder…"
     } else {
-        "Add Folder…"
+        "Add folder…"
     };
 
-    let mut choose_btn = button(pick_label)
+    let choose_btn = button(pick_label)
         .icon(Icon::FolderPlus)
         .compact()
         .enabled(!app.project_picking)
         .on_press(Msg::ProjectPickFolders(PickFolderTarget::Draft))
         .id("project-draft-pick");
-    if app.project_draft_folders.is_empty() {
-        choose_btn = choose_btn.primary();
-    }
 
     let folder_list: Element<Msg> = if app.project_draft_folders.is_empty() {
         container(
@@ -304,7 +303,7 @@ fn editor_card(app: &Tasuke) -> Element<Msg> {
         );
     }
 
-    let save_btn = button(if app.project_editing_id.is_some() { "Save Changes" } else { "Create Project" })
+    let save_btn = button(if app.project_editing_id.is_some() { "Save changes" } else { "Create project" })
         .icon(Icon::Check)
         .primary()
         .enabled(can_save)
@@ -406,7 +405,10 @@ fn project_card(app: &Tasuke, p: &ProjectItem) -> Element<Msg> {
 
     let mut meta: Vec<Element<Msg>> = vec![tag(&format!("@{}", p.id), Role::Accent)];
     if conv_count > 0 {
-        meta.push(tag(&format!("{conv_count} chat{}", if conv_count == 1 { "" } else { "s" }), Role::Text2));
+        meta.push(tag(
+            &format!("{conv_count} conversation{}", if conv_count == 1 { "" } else { "s" }),
+            Role::Text2,
+        ));
     }
     if mem_count > 0 {
         meta.push(tag(&format!("{mem_count} note{}", if mem_count == 1 { "" } else { "s" }), Role::Text2));
@@ -424,7 +426,7 @@ fn project_card(app: &Tasuke, p: &ProjectItem) -> Element<Msg> {
             ]
             .spacing(4.0)
             .width(Fill),
-            button("New chat")
+            button("New conversation")
                 .icon(Icon::MessageSquare)
                 .compact()
                 .on_press(Msg::NewProjectConversation(p.id.clone())),
@@ -443,7 +445,7 @@ fn project_card(app: &Tasuke, p: &ProjectItem) -> Element<Msg> {
         let impact = match (conv_count, mem_count) {
             (0, 0) => format!("Remove “{}”?", p.name),
             (c, 0) => format!(
-                "Remove “{}”? {c} chat{} will be detached.",
+                "Remove “{}”? {c} conversation{} will be detached.",
                 p.name,
                 if c == 1 { "" } else { "s" }
             ),
@@ -453,7 +455,7 @@ fn project_card(app: &Tasuke, p: &ProjectItem) -> Element<Msg> {
                 if m == 1 { "" } else { "s" }
             ),
             (c, m) => format!(
-                "Remove “{}”? {c} chat{} will be detached; {m} note{} will become global.",
+                "Remove “{}”? {c} conversation{} will be detached; {m} note{} will become global.",
                 p.name,
                 if c == 1 { "" } else { "s" },
                 if m == 1 { "" } else { "s" }
@@ -465,7 +467,7 @@ fn project_card(app: &Tasuke, p: &ProjectItem) -> Element<Msg> {
                     icon(Icon::TriangleAlert).size(14.0).role(Role::Warning),
                     text(impact).size(12.5).wrap().width(Fill),
                     button("Remove project")
-                        .primary()
+                        .destructive()
                         .compact()
                         .on_press(Msg::ProjectDeleteConfirm(p.id.clone()))
                         .id("project-delete-confirm"),
@@ -541,19 +543,13 @@ fn project_card(app: &Tasuke, p: &ProjectItem) -> Element<Msg> {
         }
     }
 
-    let add_label = if app.project_picking { "Choosing in Hako…" } else { "Add folder in Hako…" };
-    body.push(
-        container(column_of(folder_rows).spacing(8.0).width(Fill))
-            .padding([10.0, 12.0])
-            .fill(Tone::Surface)
-            .border(Edge::Line)
-            .width(Fill)
-            .into(),
-    );
-    body.push(
+    let add_label = if app.project_picking { "Choosing in Hako…" } else { "Add folder…" };
+    folder_rows.push(divider().edge(Edge::Line).into());
+    folder_rows.push(
         row![
             button(add_label)
                 .icon(Icon::FolderPlus)
+                .plain()
                 .compact()
                 .enabled(!app.project_picking)
                 .on_press(Msg::ProjectPickFolders(PickFolderTarget::Project(p.id.clone()))),
@@ -561,6 +557,14 @@ fn project_card(app: &Tasuke, p: &ProjectItem) -> Element<Msg> {
         ]
         .width(Fill)
         .into(),
+    );
+    body.push(
+        container(column_of(folder_rows).spacing(8.0).width(Fill))
+            .padding([10.0, 12.0])
+            .fill(Tone::Surface)
+            .border(Edge::Line)
+            .width(Fill)
+            .into(),
     );
 
     container(column_of(body).spacing(12.0).width(Fill))
@@ -620,7 +624,7 @@ pub(crate) fn picker_overlay(app: &Tasuke, picker: &ProjectPickerState) -> Eleme
     let (title, current_id, anchor_align, top_pad, left_pad) = match picker.target {
         ProjectPickerTarget::Conversation(cid) => {
             let cur = app.conversation(cid).and_then(|c| c.project.as_deref());
-            ("Switch project", cur, Align::Start, 48.0, 28.0)
+            ("Switch project", cur, Align::Start, 46.0, 20.0)
         }
         ProjectPickerTarget::MemoryDraft => {
             ("Save note to", app.memory_draft_project.as_deref(), Align::Center, 132.0, 20.0)
@@ -695,16 +699,11 @@ pub(crate) fn picker_overlay(app: &Tasuke, picker: &ProjectPickerState) -> Eleme
             rows.push(container(divider().edge(Edge::Line)).padding([4.0, 4.0]).width(Fill).into());
         }
         let section_title = if q_trim.is_empty() {
-            "PROJECTS".to_owned()
+            "Projects".to_owned()
         } else {
-            format!("MATCHING PROJECTS ({})", matches.len())
+            format!("Matching projects ({})", matches.len())
         };
-        rows.push(
-            container(text(section_title).size(10.5).weight(600.0).role(Role::Text3))
-                .padding([2.0, 10.0, 4.0, 10.0])
-                .width(Fill)
-                .into(),
-        );
+        rows.push(aizome_kit::caption(section_title));
         for proj in &matches {
             let selected = current_id == Some(proj.id.as_str());
             let is_active = active_key == Some(proj.id.as_str());
@@ -756,7 +755,6 @@ pub(crate) fn picker_overlay(app: &Tasuke, picker: &ProjectPickerState) -> Eleme
                 icon(Icon::FolderGit).size(14.5).role(Role::Accent),
                 text(title).size(13.5).weight(700.0),
                 spacer(),
-                text("Recent first").size(11.0).role(Role::Text3),
                 icon_button(Icon::X)
                     .cancel()
                     .on_press(Msg::ProjectPickerClose)
@@ -794,15 +792,10 @@ pub(crate) fn picker_overlay(app: &Tasuke, picker: &ProjectPickerState) -> Eleme
     .floating()
     .width(440.0);
 
-    let backdrop = mouse_area(
-        container(space(0.0))
-            .fill(Tone::Color(Color::BLACK.with_alpha(0.14)))
-            .width(Fill)
-            .height(Fill),
-    )
-    .on_press(Msg::ProjectPickerClose)
-    .width(Fill)
-    .height(Fill);
+    let backdrop = mouse_area(container(space(0.0)).width(Fill).height(Fill))
+        .on_press(Msg::ProjectPickerClose)
+        .width(Fill)
+        .height(Fill);
 
     let positioned = container(panel)
         .padding([top_pad, 20.0, 20.0, left_pad])
@@ -925,7 +918,7 @@ fn project_picker_row(
 }
 
 fn field_label(label: &str) -> Element<Msg> {
-    text(label.to_ascii_uppercase()).size(11.0).weight(600.0).role(Role::Text3).into()
+    text(label.to_owned()).size(12.0).weight(600.0).role(Role::Text2).into()
 }
 
 pub(crate) fn branch_badge(branch: &str) -> Element<Msg> {

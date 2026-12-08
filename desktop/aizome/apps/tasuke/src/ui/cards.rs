@@ -325,38 +325,27 @@ fn approval(c: &Conversation, key: u64, t: &Tool, g: &Gate) -> Element<Msg> {
         _ => parts.push(code_box(&d.target)),
     }
     if let Gate::Pending { reason, root } = g {
-        let why = format!("Why it asks: {}.", clause(reason));
+        let why = if *root {
+            format!("Asks because {}. You'll be asked for your password.", clause(reason))
+        } else {
+            format!("Why it asks: {}.", clause(reason))
+        };
         parts.push(
             row![
-                super::lead(icon(Icon::Info).size(13.0).role(Role::Text3)),
+                super::lead(icon(if *root { Icon::Lock } else { Icon::Info }).size(13.0).role(Role::Text3)),
                 text(why).size(12.0).role(Role::Text2).wrap().line_height(1.4)
             ]
             .spacing(8.0)
             .align(Align::Start)
             .into(),
         );
-        if *root {
-            parts.push(
-                row![
-                    super::lead(icon(Icon::Lock).size(13.0).role(Role::Text3)),
-                    text("After you choose Run as administrator, the system asks for your password.")
-                        .size(12.0)
-                        .role(Role::Text2)
-                        .wrap()
-                        .line_height(1.4),
-                ]
-                .spacing(8.0)
-                .align(Align::Start)
-                .into(),
-            );
-        }
         let run = if *root { "Run as administrator" } else { "Run" };
         let call = t.call_id.clone();
         let id = c.id;
         parts.push(
             row![
-                button(run).on_press(Msg::Decide(id, call.clone(), Decision::Allow)),
-                button("Don't run").on_press(Msg::Decide(id, call, Decision::Deny { note: None })),
+                button(run).icon(Icon::Play).on_press(Msg::Decide(id, call.clone(), Decision::Allow)),
+                button("Don't run").icon(Icon::X).on_press(Msg::Decide(id, call, Decision::Deny { note: None })),
             ]
             .spacing(8.0)
             .padding([4.0, 0.0, 0.0, 0.0])

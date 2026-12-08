@@ -493,7 +493,7 @@ pub fn render_hud_card<M: 'static>(state: &HudState) -> Element<M> {
         }
     }
     if let Some(prompt) = &state.prompt {
-        body_rows.push(text(format!("“{prompt}”")).size(11.5).role(Role::Text3).wrap().into());
+        body_rows.push(text(format!("“{prompt}”")).size(11.5).role(Role::Text2).wrap().into());
     }
     if let Some(tool) = &state.tool_note {
         body_rows.push(text(tool.clone()).size(11.5).role(Role::Accent).wrap().into());
@@ -504,14 +504,24 @@ pub fn render_hud_card<M: 'static>(state: &HudState) -> Element<M> {
     }
     if let Some(notice) = &state.notice {
         if state.voice_state == VoiceState::AwaitingApproval {
-            body_rows.push(text(notice.clone()).size(12.5).wrap().line_height(1.38).into());
+            if let Some((cmd, tail)) = notice.split_once(" — ") {
+                let mut chars = tail.chars();
+                let tail_fmt = match chars.next() {
+                    Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
+                    None => String::new(),
+                };
+                body_rows.push(text(cmd.to_owned()).mono().size(12.0).role(Role::Text).wrap().line_height(1.35).into());
+                body_rows.push(text(tail_fmt).size(11.5).role(Role::Text3).wrap().line_height(1.35).into());
+            } else {
+                body_rows.push(text(notice.clone()).size(12.5).wrap().line_height(1.38).into());
+            }
         } else {
             body_rows.push(text(notice.clone()).size(12.0).role(Role::Warning).wrap().into());
         }
     }
 
     container(aizome_kit::widgets::layout::column(body_rows).spacing(6.0))
-        .padding([12.0, 14.0])
+        .padding([12.0, 14.0, 14.0, 14.0])
         .floating()
         .width(Fill)
         .height(Fill)

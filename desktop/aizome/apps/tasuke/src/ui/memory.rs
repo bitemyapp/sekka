@@ -105,9 +105,10 @@ pub fn view(app: &Tasuke) -> Element<Msg> {
                     ]
                     .spacing(4.0)
                     .width(Fill),
-                    button("Clear").on_press(Msg::MemoryClearState(s.scope.clone(), s.key.clone())),
+                    button("Clear").compact().on_press(Msg::MemoryClearState(s.scope.clone(), s.key.clone())),
                 ]
                 .spacing(12.0)
+                .align(Align::Center)
                 .padding([10.0, 14.0])
                 .width(Fill)
                 .into();
@@ -164,7 +165,7 @@ pub fn view(app: &Tasuke) -> Element<Msg> {
             .collect();
         notes.sort_by_key(|n| (std::cmp::Reverse(n.pinned), std::cmp::Reverse(n.created)));
 
-        let search_bar = text_field(&app.memory_search)
+        let search_bar = search_field(&app.memory_search)
             .placeholder("Search notes, @projects, categories, or #tags…")
             .on_change(Msg::MemorySearch)
             .width(Fill)
@@ -211,9 +212,12 @@ pub fn view(app: &Tasuke) -> Element<Msg> {
                         ]
                         .spacing(4.0)
                         .width(Fill),
-                        button("Remove").on_press(Msg::Forget(n.id.clone())),
+                        icon_button(Icon::Trash)
+                            .on_press(Msg::Forget(n.id.clone()))
+                            .tooltip("Forget this note"),
                     ]
                     .spacing(12.0)
+                    .align(Align::Center)
                     .padding([10.0, 14.0])
                     .width(Fill)
                     .key(n.id.clone())
@@ -235,17 +239,22 @@ pub fn view(app: &Tasuke) -> Element<Msg> {
         };
         let mut note_col: Vec<Element<Msg>> = vec![row![aizome_kit::caption(count), spacer()].width(Fill).into()];
         if !app.projects.is_empty() {
-            let mut filters: Vec<Element<Msg>> = Vec::new();
-            let mut all_b = button("All").compact().on_press(Msg::MemoryScopeFilter(None));
-            if scope_filter.is_none() {
-                all_b = all_b.primary();
-            }
-            filters.push(all_b.into());
-            let mut glob_b = button("Global").compact().on_press(Msg::MemoryScopeFilter(Some("global".into())));
-            if scope_filter == Some("global") {
-                glob_b = glob_b.primary();
-            }
-            filters.push(glob_b.into());
+            let scope_sel = match scope_filter {
+                None => Some(0),
+                Some("global") => Some(1),
+                _ => None,
+            };
+            let mut filters: Vec<Element<Msg>> = vec![
+                segmented(["All", "Global"], scope_sel)
+                    .on_select(|i| {
+                        if i == 1 {
+                            Msg::MemoryScopeFilter(Some("global".into()))
+                        } else {
+                            Msg::MemoryScopeFilter(None)
+                        }
+                    })
+                    .into(),
+            ];
             let project_filter = scope_filter.filter(|s| *s != "global");
             let picker_open =
                 app.project_picker.as_ref().is_some_and(|p| p.target == ProjectPickerTarget::MemoryFilter);
@@ -317,9 +326,10 @@ pub fn view(app: &Tasuke) -> Element<Msg> {
                     ]
                     .spacing(4.0)
                     .width(Fill),
-                    button("Drop").on_press(Msg::MemoryDropTable(t.name.clone())),
+                    button("Drop").destructive().compact().on_press(Msg::MemoryDropTable(t.name.clone())),
                 ]
                 .spacing(12.0)
+                .align(Align::Center)
                 .padding([10.0, 14.0])
                 .width(Fill)
                 .key(format!("table-{}", t.name))
@@ -349,63 +359,64 @@ pub fn view(app: &Tasuke) -> Element<Msg> {
                 tier_pills.push(tag(&format!("{tier}: {n}"), role));
             }
         }
-        let snap_header = row![
-            column![
-                aizome_kit::caption(format!("Backups & snapshots ({})", app.snapshots.len())),
-                text(
-                    "Automatic safety backups run before destructive table changes, alongside rolling recent, hourly, daily, \
-                     weekly, and monthly snapshots. Restoring always saves your current state first."
-                )
-                .size(12.0)
-                .role(Role::Text3)
-                .wrap()
-                .line_height(1.35),
-            ]
-            .spacing(3.0)
+        let snap_intro = row![
+            text(
+                "Automatic safety backups run before destructive table changes, alongside rolling recent, hourly, daily, \
+                 weekly, and monthly snapshots. Restoring always saves your current state first."
+            )
+            .size(12.0)
+            .role(Role::Text3)
+            .wrap()
+            .line_height(1.35)
             .width(Fill),
             button("Save snapshot")
                 .icon(Icon::HardDriveDownload)
+                .compact()
                 .on_press(Msg::MemorySaveSnapshot),
         ]
         .spacing(12.0)
+        .align(Align::Center)
         .width(Fill);
 
-        let mut snap_col: Vec<Element<Msg>> = vec![snap_header.into()];
+        let mut panel_rows: Vec<Element<Msg>> = vec![
+            container(snap_intro).padding([12.0, 14.0]).width(Fill).into(),
+        ];
         if !tier_pills.is_empty() {
-            snap_col.push(row_of(tier_pills).spacing(6.0).into());
+            panel_rows.push(container(row_of(tier_pills).spacing(6.0)).padding([0.0, 14.0, 12.0, 14.0]).width(Fill).into());
         }
         if !app.snapshots.is_empty() {
             let shown = app.snapshots.iter().take(10);
-            let snap_rows: Vec<Element<Msg>> = shown
-                .enumerate()
-                .flat_map(|(i, s)| {
-                    let mut meta: Vec<Element<Msg>> = vec![
-                        tag(&s.tier, if s.tier == "safety" { Role::Accent } else { Role::Text2 }),
-                        text(clock.when(s.created)).size(11.5).role(Role::Text3).into(),
-                        text(format_bytes(s.bytes)).size(11.5).role(Role::Text3).into(),
-                    ];
-                    if let Some(lbl) = &s.label {
-                        meta.push(tag(lbl, Role::Text3));
-                    }
-                    let confirming = app.memory_confirm_restore.as_deref() == Some(s.filename.as_str());
-                    let action: Element<Msg> = if confirming {
-                        row![
-                            button("Confirm restore")
-                                .primary()
-                                .compact()
-                                .on_press(Msg::MemoryRestoreSnapshot(s.filename.clone())),
-                            button("Cancel").compact().on_press(Msg::MemoryCancelRestoreSnapshot),
-                        ]
-                        .spacing(6.0)
-                        .align(Align::Center)
+            for s in shown {
+                let mut meta: Vec<Element<Msg>> = vec![
+                    tag(&s.tier, if s.tier == "safety" { Role::Accent } else { Role::Text2 }),
+                    text(clock.when(s.created)).size(11.5).role(Role::Text3).into(),
+                    text(format_bytes(s.bytes)).size(11.5).role(Role::Text3).into(),
+                ];
+                if let Some(lbl) = &s.label {
+                    meta.push(tag(lbl, Role::Text3));
+                }
+                let confirming = app.memory_confirm_restore.as_deref() == Some(s.filename.as_str());
+                let action: Element<Msg> = if confirming {
+                    row![
+                        button("Confirm restore")
+                            .destructive()
+                            .compact()
+                            .on_press(Msg::MemoryRestoreSnapshot(s.filename.clone())),
+                        button("Cancel").compact().on_press(Msg::MemoryCancelRestoreSnapshot),
+                    ]
+                    .spacing(6.0)
+                    .align(Align::Center)
+                    .into()
+                } else {
+                    button("Restore")
+                        .icon(Icon::RotateCw)
+                        .compact()
+                        .on_press(Msg::MemoryRequestRestoreSnapshot(s.filename.clone()))
                         .into()
-                    } else {
-                        button("Restore")
-                            .icon(Icon::RotateCw)
-                            .on_press(Msg::MemoryRequestRestoreSnapshot(s.filename.clone()))
-                            .into()
-                    };
-                    let line: Element<Msg> = row![
+                };
+                panel_rows.push(divider().edge(Edge::Line).into());
+                panel_rows.push(
+                    row![
                         column![
                             text(s.filename.clone()).size(12.5).weight(600.0),
                             row_of(meta).spacing(6.0),
@@ -415,19 +426,26 @@ pub fn view(app: &Tasuke) -> Element<Msg> {
                         action,
                     ]
                     .spacing(12.0)
+                    .align(Align::Center)
                     .padding([10.0, 14.0])
                     .width(Fill)
                     .key(format!("snap-{}", s.filename))
-                    .into();
-                    let rule: Option<Element<Msg>> = (i > 0).then(|| divider().edge(Edge::Line).into());
-                    rule.into_iter().chain(std::iter::once(line))
-                })
-                .collect();
-            snap_col.push(
-                container(column_of(snap_rows).width(Fill)).fill(Tone::Chrome).border(Edge::Line).width(Fill).into(),
-            );
+                    .into(),
+                );
+            }
         }
-        sections.push(column_of(snap_col).spacing(8.0).width(Fill).into());
+        sections.push(
+            column![
+                aizome_kit::caption(format!("Backups & snapshots ({})", app.snapshots.len())),
+                container(column_of(panel_rows).width(Fill))
+                    .fill(Tone::Chrome)
+                    .border(Edge::Line)
+                    .width(Fill),
+            ]
+            .spacing(6.0)
+            .width(Fill)
+            .into(),
+        );
     }
 
     scroll(

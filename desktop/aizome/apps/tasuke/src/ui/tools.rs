@@ -19,14 +19,11 @@ pub fn view(app: &Tasuke) -> Element<Msg> {
     let p = &app.tools_panel;
     let header = column![
         text("Tools & Permissions").size(22.0).weight(700.0),
-        text(
-            "Control default permissions and choose which tools Tasuke can use. Toggles save immediately; click Save \
-             options after editing text fields."
-        )
-        .size(13.0)
-        .role(Role::Text2)
-        .wrap()
-        .line_height(1.4),
+        text("Control default permissions and choose which tools Tasuke can use.")
+            .size(13.0)
+            .role(Role::Text2)
+            .wrap()
+            .line_height(1.4),
     ]
     .spacing(4.0);
 
@@ -64,7 +61,7 @@ pub fn view(app: &Tasuke) -> Element<Msg> {
                     .wrap()
                     .width(Fill),
                 button("Reset defaults")
-                    .primary()
+                    .destructive()
                     .compact()
                     .on_press(Msg::ToolsConfirmReset)
                     .id("tools-reset-confirm"),
@@ -103,56 +100,40 @@ pub fn view(app: &Tasuke) -> Element<Msg> {
 }
 
 fn permissions_section(p: &ToolsPanel) -> Element<Msg> {
+    let mut auto_head: Vec<Element<Msg>> = vec![text("Auto-run commands").size(13.5).weight(600.0).into()];
+    if p.auto_approve_default {
+        auto_head.push(tag("Runs without asking", Role::Warning));
+    }
     let body = column![
         row![
+            column![
+                row_of(auto_head).spacing(8.0).align(Align::Center),
+                text(
+                    "Run safe user commands automatically in new conversations and push-to-talk turns without stopping \
+                     for a Run confirmation card. Passive wake-word turns still ask for approval, and administrator \
+                     password prompts always stay enforced."
+                )
+                .size(12.0)
+                .role(Role::Text3)
+                .wrap()
+                .line_height(1.35),
+            ]
+            .spacing(3.0)
+            .width(Fill),
             toggle(p.auto_approve_default)
                 .on_toggle(Msg::ToolsSetDefaultAutoApprove)
                 .id("tools-auto-approve"),
-            column![
-                row![
-                    text("Auto-run commands").size(13.5).weight(600.0),
-                    tag(
-                        if p.auto_approve_default { "Active" } else { "Ask first" },
-                        if p.auto_approve_default { Role::Warning } else { Role::Text2 }
-                    ),
-                ]
-                .spacing(8.0)
-                .align(Align::Center),
-                text(
-                    "Run safe user commands automatically in new conversations and push-to-talk turns without stopping \
-                     for a Run confirmation card. Turning this on also enables Act for new conversations; passive \
-                     wake-word turns still ask for approval. Hard safety limits and administrator password prompts \
-                     always stay enforced."
-                )
-                .size(12.0)
-                .role(Role::Text3)
-                .wrap()
-                .line_height(1.35),
-            ]
-            .spacing(3.0)
-            .width(Fill),
         ]
-        .spacing(12.0)
-        .align(Align::Start)
+        .spacing(16.0)
+        .align(Align::Center)
         .width(Fill),
         divider().edge(Edge::Line),
         row![
-            toggle(p.clipboard_default)
-                .on_toggle(Msg::ToolsSetDefaultClipboard)
-                .id("tools-clipboard-default"),
             column![
-                row![
-                    text("Clipboard access by default").size(13.5).weight(600.0),
-                    tag(
-                        if p.clipboard_default { "Reads" } else { "Off" },
-                        if p.clipboard_default { Role::Accent } else { Role::Text2 }
-                    ),
-                ]
-                .spacing(8.0)
-                .align(Align::Center),
+                text("Clipboard access by default").size(13.5).weight(600.0),
                 text(
                     "Let new conversations and voice turns read text on your clipboard (such as game exports or logs). \
-                     Read-only; existing chats keep their own Clipboard switch in the composer."
+                     Read-only; existing conversations keep their own Clipboard switch in the composer."
                 )
                 .size(12.0)
                 .role(Role::Text3)
@@ -161,9 +142,12 @@ fn permissions_section(p: &ToolsPanel) -> Element<Msg> {
             ]
             .spacing(3.0)
             .width(Fill),
+            toggle(p.clipboard_default)
+                .on_toggle(Msg::ToolsSetDefaultClipboard)
+                .id("tools-clipboard-default"),
         ]
-        .spacing(12.0)
-        .align(Align::Start)
+        .spacing(16.0)
+        .align(Align::Center)
         .width(Fill),
     ]
     .spacing(12.0)
@@ -204,6 +188,30 @@ fn openai_section(p: &ToolsPanel) -> Element<Msg> {
         }));
     }
 
+    let search_idx = match cfg.web_search_context_size.as_str() {
+        "low" => Some(0),
+        "high" => Some(2),
+        _ => Some(1),
+    };
+    let mem_idx = match cfg.code_interpreter_memory.as_str() {
+        "1g" => Some(0),
+        "16g" => Some(2),
+        "64g" => Some(3),
+        _ => Some(1),
+    };
+    let qual_idx = match cfg.image_generation_quality.as_str() {
+        "low" => Some(1),
+        "medium" => Some(2),
+        "high" => Some(3),
+        _ => Some(0),
+    };
+    let size_idx = match cfg.image_generation_size.as_str() {
+        "1024x1024" => Some(1),
+        "1024x1536" => Some(2),
+        "1536x1024" => Some(3),
+        _ => Some(0),
+    };
+
     rows.push(divider().edge(Edge::Line).into());
     rows.push(
         column![
@@ -211,44 +219,52 @@ fn openai_section(p: &ToolsPanel) -> Element<Msg> {
             row![
                 text("Web search depth").size(12.5).role(Role::Text2),
                 spacer(),
-                choice_btn("Low", cfg.web_search_context_size == "low", Msg::ToolsOpenAiSearchSize("low")),
-                choice_btn("Medium", cfg.web_search_context_size == "medium", Msg::ToolsOpenAiSearchSize("medium")),
-                choice_btn("High", cfg.web_search_context_size == "high", Msg::ToolsOpenAiSearchSize("high")),
+                segmented(["Low", "Medium", "High"], search_idx).on_select(|i| match i {
+                    0 => Msg::ToolsOpenAiSearchSize("low"),
+                    2 => Msg::ToolsOpenAiSearchSize("high"),
+                    _ => Msg::ToolsOpenAiSearchSize("medium"),
+                }),
             ]
-            .spacing(6.0)
+            .spacing(8.0)
             .align(Align::Center)
             .width(Fill),
             row![
                 text("Code interpreter RAM").size(12.5).role(Role::Text2),
                 spacer(),
-                choice_btn("1g", cfg.code_interpreter_memory == "1g", Msg::ToolsOpenAiMemory("1g")),
-                choice_btn("4g", cfg.code_interpreter_memory == "4g", Msg::ToolsOpenAiMemory("4g")),
-                choice_btn("16g", cfg.code_interpreter_memory == "16g", Msg::ToolsOpenAiMemory("16g")),
-                choice_btn("64g", cfg.code_interpreter_memory == "64g", Msg::ToolsOpenAiMemory("64g")),
+                segmented(["1g", "4g", "16g", "64g"], mem_idx).on_select(|i| match i {
+                    0 => Msg::ToolsOpenAiMemory("1g"),
+                    2 => Msg::ToolsOpenAiMemory("16g"),
+                    3 => Msg::ToolsOpenAiMemory("64g"),
+                    _ => Msg::ToolsOpenAiMemory("4g"),
+                }),
             ]
-            .spacing(6.0)
+            .spacing(8.0)
             .align(Align::Center)
             .width(Fill),
             row![
                 text("Image quality").size(12.5).role(Role::Text2),
                 spacer(),
-                choice_btn("Auto", cfg.image_generation_quality == "auto", Msg::ToolsOpenAiImageQuality("auto")),
-                choice_btn("Low", cfg.image_generation_quality == "low", Msg::ToolsOpenAiImageQuality("low")),
-                choice_btn("Medium", cfg.image_generation_quality == "medium", Msg::ToolsOpenAiImageQuality("medium")),
-                choice_btn("High", cfg.image_generation_quality == "high", Msg::ToolsOpenAiImageQuality("high")),
+                segmented(["Auto", "Low", "Medium", "High"], qual_idx).on_select(|i| match i {
+                    1 => Msg::ToolsOpenAiImageQuality("low"),
+                    2 => Msg::ToolsOpenAiImageQuality("medium"),
+                    3 => Msg::ToolsOpenAiImageQuality("high"),
+                    _ => Msg::ToolsOpenAiImageQuality("auto"),
+                }),
             ]
-            .spacing(6.0)
+            .spacing(8.0)
             .align(Align::Center)
             .width(Fill),
             row![
                 text("Image size").size(12.5).role(Role::Text2),
                 spacer(),
-                choice_btn("Auto", cfg.image_generation_size == "auto", Msg::ToolsOpenAiImageSize("auto")),
-                choice_btn("1024×1024", cfg.image_generation_size == "1024x1024", Msg::ToolsOpenAiImageSize("1024x1024")),
-                choice_btn("1024×1536", cfg.image_generation_size == "1024x1536", Msg::ToolsOpenAiImageSize("1024x1536")),
-                choice_btn("1536×1024", cfg.image_generation_size == "1536x1024", Msg::ToolsOpenAiImageSize("1536x1024")),
+                segmented(["Auto", "1024×1024", "1024×1536", "1536×1024"], size_idx).on_select(|i| match i {
+                    1 => Msg::ToolsOpenAiImageSize("1024x1024"),
+                    2 => Msg::ToolsOpenAiImageSize("1024x1536"),
+                    3 => Msg::ToolsOpenAiImageSize("1536x1024"),
+                    _ => Msg::ToolsOpenAiImageSize("auto"),
+                }),
             ]
-            .spacing(6.0)
+            .spacing(8.0)
             .align(Align::Center)
             .width(Fill),
             text_field(&p.openai_allowed_domains)
@@ -311,10 +327,15 @@ fn anthropic_section(p: &ToolsPanel) -> Element<Msg> {
             row![
                 text("Tool search mode").size(12.5).role(Role::Text2),
                 spacer(),
-                choice_btn("BM25", cfg.tool_search_mode != "regex", Msg::ToolsAnthropicToolSearchMode("bm25")),
-                choice_btn("Regex", cfg.tool_search_mode == "regex", Msg::ToolsAnthropicToolSearchMode("regex")),
+                segmented(["BM25", "Regex"], Some(usize::from(cfg.tool_search_mode == "regex"))).on_select(|i| {
+                    if i == 1 {
+                        Msg::ToolsAnthropicToolSearchMode("regex")
+                    } else {
+                        Msg::ToolsAnthropicToolSearchMode("bm25")
+                    }
+                }),
             ]
-            .spacing(6.0)
+            .spacing(8.0)
             .align(Align::Center)
             .width(Fill),
             text_field(&p.anthropic_allowed_domains)
@@ -476,18 +497,20 @@ fn tool_toggle_row(
     widget_id: String,
     on_toggle: impl Fn(bool) -> Msg + 'static,
 ) -> Element<Msg> {
+    let badge_label = match spec.badge {
+        "Requires Act" => "Asks first",
+        other => other,
+    };
     let badge_role = match spec.badge {
         "Server" => Role::Accent,
         "Beta" => Role::Warning,
         _ => Role::Text2,
     };
     row![
-        toggle(on).on_toggle(on_toggle).id(widget_id),
         column![
             row![
-                text(spec.label).size(13.0).weight(600.0),
-                tag(spec.badge, badge_role),
-                text(spec.id).size(11.0).role(Role::Faint),
+                tooltip(text(spec.label).size(13.0).weight(600.0), spec.id),
+                tag(badge_label, badge_role),
             ]
             .spacing(8.0)
             .align(Align::Center),
@@ -495,19 +518,12 @@ fn tool_toggle_row(
         ]
         .spacing(2.0)
         .width(Fill),
+        toggle(on).on_toggle(on_toggle).id(widget_id),
     ]
-    .spacing(12.0)
-    .align(Align::Start)
+    .spacing(16.0)
+    .align(Align::Center)
     .width(Fill)
     .into()
-}
-
-fn choice_btn(label: &'static str, active: bool, msg: Msg) -> Element<Msg> {
-    let mut b = button(label).compact().on_press(msg);
-    if active {
-        b = b.primary();
-    }
-    b.into()
 }
 
 fn section_card(title: &str, body: Element<Msg>) -> Element<Msg> {

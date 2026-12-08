@@ -83,32 +83,51 @@ fn sidebar(app: &Tasuke) -> Element<Msg> {
         _ => None,
     };
     let on_new = current.and_then(|id| app.conversation(id)).is_some_and(|c| c.is_empty());
-    let new = sidebar_item(Icon::SquarePen, "New Conversation", on_new).on_press(Msg::NewConversation);
+    let new = sidebar_item(Icon::SquarePen, "New conversation", on_new).on_press(Msg::NewConversation);
     let clock = app.clock();
     let recent = app.recent();
-    let items: Vec<Element<Msg>> = recent
-        .iter()
-        .map(|c| {
-            let detail = if c.needs_you() {
-                "needs you".to_owned()
-            } else if c.is_busy() {
-                "working".to_owned()
-            } else if let Some(p) = &c.project {
-                format!("@{p}")
-            } else {
-                clock.brief(c.updated)
-            };
-            let selected = current == Some(c.id);
-            let voice_pinned = app.is_voice_target(c);
-            conversation_item(c.id, &c.title, &detail, selected, c.needs_you(), voice_pinned)
-        })
-        .collect();
-    let list: Element<Msg> = if items.is_empty() {
+    let make_row = |c: &crate::app::Conversation| {
+        let time = clock.brief(c.updated);
+        let voice_pinned = app.is_voice_target(c);
+        let detail = if voice_pinned {
+            if c.is_busy() { "voice · working".to_owned() } else { format!("voice · {time}") }
+        } else if c.is_busy() && !c.needs_you() {
+            "working".to_owned()
+        } else if let Some(p) = &c.project {
+            format!("@{p}")
+        } else {
+            time
+        };
+        let selected = current == Some(c.id);
+        conversation_item(c.id, &c.title, &detail, selected, c.needs_you(), voice_pinned)
+    };
+    let (waiting, rest): (Vec<&crate::app::Conversation>, Vec<&crate::app::Conversation>) =
+        recent.into_iter().partition(|c| c.needs_you());
+    let list: Element<Msg> = if waiting.is_empty() && rest.is_empty() {
         let words =
             if app.loading { "Reading your conversations…" } else { "Your conversations will be listed here." };
-        container(text(words).size(12.0).role(Role::Text3).wrap().line_height(1.4)).padding([4.0, 12.0]).into()
+        column![
+            aizome_kit::caption("Recent"),
+            container(text(words).size(12.0).role(Role::Text3).wrap().line_height(1.4)).padding([4.0, 12.0]),
+        ]
+        .width(Fill)
+        .height(Fill)
+        .into()
     } else {
-        scroll(column_of(items).spacing(1.0).padding([0.0, 6.0]).width(Fill)).height(Fill).into()
+        let mut sections: Vec<Element<Msg>> = Vec::new();
+        if !waiting.is_empty() {
+            sections.push(aizome_kit::caption("Waiting for you"));
+            sections.push(
+                column_of(waiting.into_iter().map(make_row).collect()).spacing(1.0).padding([0.0, 6.0]).width(Fill).into(),
+            );
+        }
+        if !rest.is_empty() {
+            sections.push(aizome_kit::caption("Recent"));
+            sections.push(
+                column_of(rest.into_iter().map(make_row).collect()).spacing(1.0).padding([0.0, 6.0]).width(Fill).into(),
+            );
+        }
+        scroll(column_of(sections).spacing(2.0).width(Fill)).height(Fill).into()
     };
     let models_detail = if app.models.download.is_some() {
         "downloading".to_owned()
@@ -147,7 +166,6 @@ fn sidebar(app: &Tasuke) -> Element<Msg> {
         brand(app),
         divider().edge(Edge::Line),
         container(new).padding([8.0, 6.0, 4.0, 6.0]).width(Fill),
-        aizome_kit::caption("Conversations"),
         list,
         divider().edge(Edge::Line),
         container(column![projects_nav, models, tools_nav, voice, memory].spacing(1.0).width(Fill))
@@ -168,7 +186,7 @@ fn conversation_item(
     waits: bool,
     voice_pinned: bool,
 ) -> Element<Msg> {
-    let item = sidebar_item(voice_pinned.then_some(Icon::Mic), title.to_owned(), selected)
+    let item = sidebar_item(None::<Icon>, title.to_owned(), selected)
         .detail(detail.to_owned())
         .on_press(Msg::Show(Page::Conversation(id)));
     let el: Element<Msg> = if waits {

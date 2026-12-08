@@ -56,7 +56,6 @@ fn project_bar(app: &Tasuke, c: &Conversation) -> Option<Element<Msg>> {
         },
     };
     let mut items: Vec<Element<Msg>> = vec![
-        text("Project").size(12.0).weight(600.0).role(Role::Text3).into(),
         selector_trigger(
             &label,
             c.project.is_some(),
@@ -65,15 +64,6 @@ fn project_bar(app: &Tasuke, c: &Conversation) -> Option<Element<Msg>> {
             "project-selector-trigger",
         ),
     ];
-    if c.project.is_some() {
-        items.push(
-            icon_button(Icon::X)
-                .on_press(Msg::SetConversationProject(id, None))
-                .tooltip("Detach project from this conversation")
-                .id("project-selector-clear")
-                .into(),
-        );
-    }
     items.push(spacer().into());
     if let Some(proj) = active_proj
         && let Some(first) = proj.paths.first()
@@ -130,7 +120,7 @@ fn suggestion(id: ConvId, s: &'static Suggestion, hovered: bool) -> Element<Msg>
     )
     .padding([10.0, 14.0])
     .fill(if hovered { Tone::Raised } else { Tone::Chrome })
-    .border(if hovered { Edge::Line2 } else { Edge::Line })
+    .border(if hovered { Edge::Line2 } else { Edge::Color(Color::TRANSPARENT) })
     .width(Fill);
     let which = s.text;
     mouse_area(card)
@@ -179,22 +169,27 @@ fn home(app: &Tasuke, c: &Conversation) -> Element<Msg> {
     let intro = if c.auto_approve {
         "Ask about your computer, or ask me to do something. Auto-run is on: I'll run safe commands automatically, while administrator actions and safety limits still ask."
     } else if !c.act {
-        "Ask about your computer. Act is off, so I'll only look around and explain without changing anything."
+        "Ask about your computer. Look only is on, so I'll only look around and explain without changing anything."
     } else {
         "Ask about your computer, or ask me to do something. I look around freely, and change nothing until you say Run."
     };
-    let content = column![
-        text(greeting).size(28.0).weight(700.0),
-        text(intro)
-            .size(14.0)
-            .role(Role::Text2)
-            .wrap().line_height(1.4),
-        container(model_line(app)).padding([2.0, 0.0, 10.0, 0.0]),
-        column_of(pairs).spacing(10.0).width(Fill),
-        container(privacy(app)).padding([10.0, 0.0, 0.0, 0.0]),
-    ]
-    .spacing(8.0)
-    .max_width(600.0);
+    let show_model_problem = app.chip.name.is_empty()
+        || matches!(
+            app.chip.state,
+            ModelState::Missing | ModelState::Off | ModelState::Failed | ModelState::NoAccount(_)
+        );
+    let mut hero_items: Vec<Element<Msg>> = vec![
+        text(greeting).size(28.0).weight(700.0).into(),
+        text(intro).size(14.0).role(Role::Text2).wrap().line_height(1.4).into(),
+    ];
+    if show_model_problem {
+        hero_items.push(container(model_line(app)).padding([2.0, 0.0, 10.0, 0.0]).into());
+    } else {
+        hero_items.push(space(6.0));
+    }
+    hero_items.push(column_of(pairs).spacing(10.0).width(Fill).into());
+    hero_items.push(container(privacy(app)).padding([10.0, 0.0, 0.0, 0.0]).into());
+    let content = column_of(hero_items).spacing(8.0).max_width(READING);
     container(content).center().padding([24.0, 32.0]).width(Fill).height(Fill).into()
 }
 
@@ -326,12 +321,15 @@ fn item_view(app: &Tasuke, c: &Conversation, index: usize, answer: &Look<Msg>) -
     let item = &items[index];
     match &item.body {
         Body::User { text, .. } => {
-            container(prose([(Span::new(text.clone()), None)]).font(FontSpec::ui(ANSWER)).line_height(1.35))
-                .padding([10.0, 14.0])
-                .fill(Tone::Chrome)
-                .border(Edge::Line)
-                .width(Fill)
-                .into()
+            container(
+                prose([(Span::new(text.clone()).weight(600.0), None)])
+                    .font(FontSpec::ui(ANSWER))
+                    .line_height(1.4),
+            )
+            .edges(Edge::Line2, Sides::LEFT)
+            .padding([2.0, 0.0, 2.0, 12.0])
+            .width(Fill)
+            .into()
         }
         // Copy is offered on a turn's last answer, once the turn is over:
         // what the model says between steps is narration.
@@ -364,37 +362,13 @@ fn item_view(app: &Tasuke, c: &Conversation, index: usize, answer: &Look<Msg>) -
     }
 }
 
-/// A mode's switch, its name and what it means now.
-fn mode(
-    on: bool,
-    name: &'static str,
-    on_words: &'static str,
-    off_words: &'static str,
-    f: impl Fn(bool) -> Msg + 'static,
-) -> Element<Msg> {
-    row![
-        toggle(on).on_toggle(f),
-        column![
-            text(name).size(12.5).weight(600.0),
-            text(if on { on_words } else { off_words }).size(11.0).role(Role::Text3)
-        ]
-        .spacing(1.0),
-    ]
-    .spacing(8.0)
-    .into()
-}
-
-/// The model's chip: its name, where it runs, its state, its last speed.
+/// The model's chip: its name, its state, and its last speed.
 fn chip(app: &Tasuke) -> Element<Msg> {
     let (glyph, role) = state_glyph(app.chip.state);
     let mut words = vec![
         Span::new(if app.chip.name.is_empty() { "No model".to_owned() } else { app.chip.name.clone() }).weight(600.0),
     ];
-    let mut rest = if app.chip.state.is_cloud() {
-        format!(" · {}", app.chip.state.words())
-    } else {
-        format!(" · on this computer · {}", app.chip.state.words())
-    };
+    let mut rest = format!(" · {}", app.chip.state.words());
     if let (Some(tps), ModelState::Ready | ModelState::Asleep | ModelState::Cloud(_)) = (app.speed, app.chip.state) {
         rest.push_str(&format!(" · {tps:.0} tokens/s"));
     }
@@ -456,7 +430,7 @@ fn voice_target_control(app: &Tasuke, c: &Conversation) -> Option<Element<Msg>> 
         Some(
             row![
                 icon(Icon::Mic).size(12.0).role(Role::Text3),
-                text("Voice turns start a new chat").size(11.5).role(Role::Text3),
+                text("Voice turns start a new conversation").size(11.5).role(Role::Text3),
             ]
             .spacing(5.0)
             .align(Align::Center)
@@ -483,33 +457,58 @@ fn composer_bar(app: &Tasuke, c: &Conversation) -> Element<Msg> {
     } else {
         button("Send").icon(Icon::ArrowUp).primary().enabled(has_text).on_press(Msg::Send(id)).into()
     };
-    let controls = row![
-        mode(c.act, "Act", if c.auto_approve { "auto-runs" } else { "asks first" }, "only looks", move |on| {
-            Msg::Act(id, on)
-        }),
-        mode(c.auto_approve, "Auto-run", "commands on", "off", move |on| Msg::AutoApprove(id, on)),
-        mode(c.screen_vision, "Screen", "active window", "off", move |on| Msg::ScreenVision(id, on)),
-        mode(c.clipboard, "Clipboard", "reads", "off", move |on| Msg::Clipboard(id, on)),
-        mode(c.desktop, "Desktop", "mouse & keys", "off", move |on| Msg::Desktop(id, on)),
-        spacer(),
-        action,
-    ]
-    .spacing(10.0)
-    .padding([2.0, 10.0, 10.0, 14.0]);
+    let cmd_mode = if !c.act { 0 } else if c.auto_approve { 2 } else { 1 };
+    let mode_switch =
+        segmented(["Look only", "Ask first", "Auto-run"], Some(cmd_mode)).on_select(move |i| Msg::CommandMode(id, i as u8));
+    let screen_chip = tooltip(
+        button("Screen")
+            .icon(Icon::ScreenShare)
+            .compact()
+            .selected(c.screen_vision)
+            .on_press(Msg::ScreenVision(id, !c.screen_vision)),
+        if c.screen_vision {
+            "Sees the active window (click to turn off)"
+        } else {
+            "Let Tasuke see the active window"
+        },
+    );
+    let clipboard_chip = tooltip(
+        button("Clipboard")
+            .icon(Icon::Clipboard)
+            .compact()
+            .selected(c.clipboard)
+            .on_press(Msg::Clipboard(id, !c.clipboard)),
+        if c.clipboard {
+            "Reads clipboard text (click to turn off)"
+        } else {
+            "Let Tasuke read clipboard text"
+        },
+    );
+    let desktop_chip = tooltip(
+        button("Desktop")
+            .icon(Icon::MousePointer)
+            .compact()
+            .selected(c.desktop)
+            .on_press(Msg::Desktop(id, !c.desktop)),
+        if c.desktop {
+            "Can use mouse and keys (click to turn off)"
+        } else {
+            "Let Tasuke use mouse and keys"
+        },
+    );
+    let controls = row![mode_switch, screen_chip, clipboard_chip, desktop_chip, spacer(), action]
+        .spacing(6.0)
+        .align(Align::Center)
+        .padding([2.0, 10.0, 10.0, 14.0]);
     let field: Element<Msg> = Element::from(field).id("composer");
     let boxed = container(column![field, controls].width(Fill)).fill(Tone::Chrome).border(Edge::Line).width(Fill);
-    let hint = text("Return sends · ⇧Return starts a new line").size(11.0).role(Role::Faint);
-    let under: Element<Msg> = if let Some(voice_ctl) = voice_target_control(app, c) {
-        column![
-            row![chip(app), spacer(), voice_ctl].spacing(10.0).align(Align::Center).width(Fill),
-            row![spacer(), hint].width(Fill),
-        ]
-        .spacing(4.0)
-        .width(Fill)
-        .into()
-    } else {
-        row![chip(app), spacer(), hint].spacing(12.0).align(Align::Center).width(Fill).into()
-    };
+    let mut under_items: Vec<Element<Msg>> = vec![chip(app), spacer().into()];
+    if let Some(voice_ctl) = voice_target_control(app, c) {
+        under_items.push(voice_ctl);
+    } else if c.is_empty() {
+        under_items.push(text("Return sends · ⇧Return starts a new line").size(11.0).role(Role::Faint).into());
+    }
+    let under: Element<Msg> = row_of(under_items).spacing(10.0).align(Align::Center).width(Fill).into();
     container(column![boxed, under].spacing(8.0).max_width(READING))
         .align_x(Align::Center)
         .padding([4.0, 32.0, 14.0, 32.0])

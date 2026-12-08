@@ -38,7 +38,7 @@ pub fn view(app: &Tasuke, c: &Connect) -> Element<Msg> {
         .on_select(|i| Msg::ConnectProvider(CloudProvider::ALL[i.min(1)]))
         .enabled(!busy);
     let mut parts: Vec<Element<Msg>> =
-        vec![text("Connect a Cloud Account").size(15.0).weight(700.0).into(), picker.into()];
+        vec![text("Connect a cloud account").size(15.0).weight(700.0).into(), picker.into()];
     if let ConnectStep::Connected { models } = &c.step {
         let names = match models.as_slice() {
             [] => "its models".to_owned(),

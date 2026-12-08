@@ -99,7 +99,7 @@ fn a_download_runs_to_the_end_and_is_used() {
     h.advance(Duration::from_secs(1200));
     assert!(h.texts(w).iter().any(|t| t == "Ready."), "{:?}", h.texts(w));
     assert!(h.program().models.in_use.is_some());
-    assert!(h.click_text(w, "Say Hello"));
+    assert!(h.click_text(w, "Say hello"));
     assert!(h.program().first_run.is_none());
     let _ = Decision::Allow;
 }
@@ -204,12 +204,22 @@ fn voice_and_memory_pages_expose_jarvis_controls() {
     assert!(h.program().is_voice_target(h.program().conversation(first).unwrap()));
     assert!(!h.program().is_voice_target(h.program().conversation(second).unwrap()));
     assert!(h.texts(w).iter().any(|t| t == "Use for voice"), "{:?}", h.texts(w));
-    // Composer Clipboard toggle starts off and stays per-conversation (does not overwrite global default).
+    // Composer Clipboard chip starts off and stays per-conversation (does not overwrite global default).
     assert!(!h.program().conversation(second).unwrap().clipboard);
     h.send(Msg::Clipboard(second, true));
     assert!(h.program().conversation(second).unwrap().clipboard);
     assert!(!h.program().tools_panel.clipboard_default);
-    assert!(h.texts(w).iter().any(|t| t == "reads"), "{:?}", h.texts(w));
+    assert!(h.texts(w).iter().any(|t| t == "Clipboard"), "{:?}", h.texts(w));
+    // Unified CommandMode switch updates both act and auto_approve cleanly.
+    h.send(Msg::CommandMode(second, 0));
+    assert!(!h.program().conversation(second).unwrap().act);
+    assert!(!h.program().conversation(second).unwrap().auto_approve);
+    h.send(Msg::CommandMode(second, 2));
+    assert!(h.program().conversation(second).unwrap().act);
+    assert!(h.program().conversation(second).unwrap().auto_approve);
+    h.send(Msg::CommandMode(second, 1));
+    assert!(h.program().conversation(second).unwrap().act);
+    assert!(!h.program().conversation(second).unwrap().auto_approve);
     // Voice & HUD page shows the pinned target and clears target on New Voice Chat.
     h.send(Msg::Show(Page::Voice));
     assert!(h.texts(w).iter().any(|t| t.starts_with("Voice target:")), "{:?}", h.texts(w));
@@ -230,7 +240,7 @@ fn voice_and_memory_pages_expose_jarvis_controls() {
     // Projects page: pick a folder via Hako picker, save a project, edit it, start a project chat, and filter Memory.
     h.send(Msg::Show(Page::Projects));
     assert!(h.texts(w).iter().any(|t| t == "Add your first project"), "{:?}", h.texts(w));
-    assert!(h.texts(w).iter().any(|t| t == "Choose Folder…"), "{:?}", h.texts(w));
+    assert!(h.texts(w).iter().any(|t| t == "Choose folder…"), "{:?}", h.texts(w));
     h.send(Msg::ProjectPickFolders(tasuke_window::app::PickFolderTarget::Draft));
     assert!(h.program().project_editor_open);
     assert_eq!(h.program().project_draft_name, "Wow Quest Pilot");
@@ -252,7 +262,8 @@ fn voice_and_memory_pages_expose_jarvis_controls() {
     h.send(Msg::NewProjectConversation("wow-quest-pilot".into()));
     let Page::Conversation(pconv) = h.program().page else { panic!("expected project conversation") };
     assert_eq!(h.program().conversation(pconv).unwrap().project.as_deref(), Some("wow-quest-pilot"));
-    assert!(h.texts(w).iter().any(|t| t == "Project"), "{:?}", h.texts(w));
+    assert!(h.find_id(w, "project-selector-trigger").is_some());
+    assert!(h.texts(w).iter().any(|t| t == "WoW Quest Pilot"), "{:?}", h.texts(w));
 
     // Adding a project-scoped note on Memory and filtering to @wow-quest-pilot works.
     h.send(Msg::Show(Page::Memory));
