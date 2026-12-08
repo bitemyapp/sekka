@@ -231,39 +231,48 @@ impl Wm {
     /// available, desktop entry IDs and explicit `StartupWMClass` aliases are
     /// merged under the desktop entry's canonical ID.
     pub fn deskbar(&self, pinned: &[String], index: Option<&AppIndex>) -> Vec<DeskbarApp> {
-        let mut ids: Vec<String> = Vec::new();
+        use std::collections::{HashMap, HashSet};
+        let mut pinned_set: HashSet<&str> = HashSet::new();
+        let mut seen: HashSet<&str> = HashSet::new();
+        let mut ids: Vec<&str> = Vec::new();
         for a in pinned {
             let id = crate::apps::canonical_app_id(a, index);
-            if !ids.contains(&id) {
+            pinned_set.insert(id);
+            if seen.insert(id) {
                 ids.push(id);
             }
         }
+        let running_canonical: HashSet<&str> =
+            self.windows.values().map(|w| crate::apps::canonical_app_id(&w.app_id, index)).collect();
         for a in &self.app_order {
-            if self.is_running(a) {
-                let id = crate::apps::canonical_app_id(a, index);
-                if !ids.contains(&id) {
-                    ids.push(id);
-                }
+            let id = crate::apps::canonical_app_id(a, index);
+            if running_canonical.contains(id) && seen.insert(id) {
+                ids.push(id);
             }
+        }
+        // Group open top-level windows once by canonical app ID.
+        let mut by_app: HashMap<&str, Vec<&WindowInfo>> = HashMap::new();
+        for w in self.in_open_order().filter(|w| w.parent.is_none()) {
+            by_app.entry(crate::apps::canonical_app_id(&w.app_id, index)).or_default().push(w);
         }
         ids.into_iter()
             .map(|app_id| {
-                let windows: Vec<DeskbarWindow> = self
-                    .in_open_order()
-                    .filter(|w| crate::apps::same_app_identity(&w.app_id, &app_id, index))
-                    .filter(|w| w.parent.is_none())
+                let windows: Vec<DeskbarWindow> = by_app
+                    .remove(app_id)
+                    .unwrap_or_default()
+                    .into_iter()
                     .map(|w| DeskbarWindow {
                         id: w.id,
-                        title: if w.title.is_empty() { app_id.clone() } else { w.title.clone() },
+                        title: if w.title.is_empty() { app_id.to_owned() } else { w.title.clone() },
                         focused: self.focused == Some(w.id),
                         note: self.note(w),
                         urgent: w.urgent,
                     })
                     .collect();
                 DeskbarApp {
-                    pinned: pinned.iter().any(|p| crate::apps::same_app_identity(p, &app_id, index)),
+                    pinned: pinned_set.contains(app_id),
                     focused: windows.iter().any(|w| w.focused),
-                    app_id,
+                    app_id: app_id.to_owned(),
                     windows,
                 }
             })

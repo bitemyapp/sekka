@@ -4,6 +4,7 @@
 //! key everywhere). `[desks]`, `[deskbar]`, `[desktop]`, `[windows]` and
 //! `[keys]`, applied by the compositor and the shell.
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -16,13 +17,11 @@ use crate::extra;
 use crate::form;
 use crate::pane::{Confirm, Group, Pane, PaneCx, SettingEntry, Tile, ViewCx};
 
-/// Whether two Deskbar app IDs refer to the same application, including
-/// `StartupWMClass` aliases resolved through `index`.
 fn same_app_id(index: Option<&AppIndex>, a: &str, b: &str) -> bool {
-    a == b
-        || index.is_some_and(|i| {
-            i.match_window_identity(a).zip(i.match_window_identity(b)).is_some_and(|(ea, eb)| ea.id == eb.id)
-        })
+    match index {
+        Some(i) => i.same_app_identity(a, b),
+        None => !a.is_empty() && a == b,
+    }
 }
 
 /// The named width a configured one is, if any: none after the Deskbar's
@@ -367,12 +366,12 @@ impl Pane for Desktop {
         let db = s.deskbar_settings();
         let names = self.apps.clone().unwrap_or_default();
         let index = self.index.as_deref();
-        let canonical = |id: &str| {
-            index.and_then(|i| i.match_window_identity(id)).map_or_else(|| id.to_owned(), |a| a.app_id().to_owned())
-        };
+        fn canonical_id<'a>(index: Option<&'a AppIndex>, id: &'a str) -> &'a str {
+            index.map_or(id, |i| i.canonical_app_id(id))
+        }
         let name_of = |id: &str| {
             index
-                .and_then(|i| i.match_window_identity(id))
+                .and_then(|i| i.match_window_identity(id).or_else(|| i.match_window(id)))
                 .map(|a| a.name.clone())
                 .or_else(|| names.iter().find(|(a, _)| a == id).map(|(_, n)| n.clone()))
                 .unwrap_or_else(|| id.to_owned())
@@ -397,17 +396,19 @@ impl Pane for Desktop {
                 .entry("deskbar-width")
                 .help("Wider shows more of long window titles; Slim and Icons Only leave more of the screen."),
         ];
-        let is_pinned = |id: &str| db.pinned.iter().any(|p| same_app_id(index, p, id));
+        let mut shown_pins: Vec<String> = Vec::new();
+        let mut pinned_canonical: HashSet<&str> = HashSet::new();
+        for id in &db.pinned {
+            let cid = canonical_id(index, id);
+            if pinned_canonical.insert(cid) {
+                shown_pins.push(cid.to_owned());
+            }
+        }
+        let is_pinned = |id: &str| pinned_canonical.contains(canonical_id(index, id));
         let pin_list: Vec<String> = names.iter().filter(|(id, _)| !is_pinned(id)).map(|(_, n)| n.clone()).collect();
         let unpinned: Vec<usize> =
             names.iter().enumerate().filter(|(_, (id, _))| !is_pinned(id)).map(|(i, _)| i).collect();
-        let mut shown_pins: Vec<String> = Vec::new();
-        for id in &db.pinned {
-            let cid = canonical(id);
-            if !shown_pins.contains(&cid) {
-                shown_pins.push(cid);
-            }
-        }
+        let ready = self.apps.is_some();
         let pins: Element<Msg> = {
             let mut col = aizome_kit::column![].spacing(4.0).width(Fill);
             for id in shown_pins {
@@ -416,7 +417,7 @@ impl Pane for Desktop {
                     row![
                         icon(crate::widgets::app_glyph(&id)).size(14.0).role(Role::Text2),
                         text(name_of(&id)).width(Fill),
-                        icon_button(Icon::Minus).toolbar().on_press(Msg::Unpin(id2)).tooltip("Unpin"),
+                        icon_button(Icon::Minus).toolbar().enabled(ready).on_press(Msg::Unpin(id2)).tooltip("Unpin"),
                     ]
                     .spacing(8.0)
                     .align(Align::Center),

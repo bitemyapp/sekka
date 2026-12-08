@@ -210,6 +210,8 @@ pub struct DeskbarModel {
     pub width: f64,
     /// Its grip dragged: held, then leaving once letting go would move it.
     pub moving: Moving,
+    /// Bumped when app icons are reloaded so rows repaint even at the same pixel size.
+    pub icon_rev: u64,
 }
 
 impl Default for DeskbarModel {
@@ -222,6 +224,7 @@ impl Default for DeskbarModel {
             side: DeskbarSide::Right,
             width: WIDTH,
             moving: Moving::No,
+            icon_rev: 0,
         }
     }
 }
@@ -283,7 +286,7 @@ fn ui(t: &aizome_kit::Theme, size: f64, weight: f32, c: aizome_kit::Color) -> ai
     look::ui(size * t.metrics.factor, weight, c)
 }
 
-fn app_row(a: &AppRow, top: f64, width: f64) -> Element<DeskbarMsg> {
+fn app_row(a: &AppRow, top: f64, width: f64, icon_rev: u64) -> Element<DeskbarMsg> {
     let (name, glyph, hue, n, folded, unread) = (a.name.clone(), a.glyph, a.hue, a.windows.len(), a.folded, a.unread);
     let image = a.image.clone();
     let id = a.app_id.clone();
@@ -303,7 +306,7 @@ fn app_row(a: &AppRow, top: f64, width: f64) -> Element<DeskbarMsg> {
     drawn(
         width,
         APP_ROW,
-        (name.clone(), glyph, hue, right.clone(), unread > 0, image.as_ref().map(|i| i.0.pixel_size())),
+        (name.clone(), glyph, hue, right.clone(), unread > 0, image.as_ref().map(|i| i.0.pixel_size()), icon_rev),
         move |cx| {
             let t = cx.theme();
             let b = cx.bounds();
@@ -551,7 +554,7 @@ fn full_rows(m: &DeskbarModel) -> Vec<Element<DeskbarMsg>> {
     for a in &m.apps {
         rows.push(
             aizome_kit::stack(vec![
-                app_row(a, top, width),
+                app_row(a, top, width, m.icon_rev),
                 aizome_kit::container(count_hit(a)).padding([0.0, 0.0, 0.0, width - 56.0]).into(),
             ])
             .into(),

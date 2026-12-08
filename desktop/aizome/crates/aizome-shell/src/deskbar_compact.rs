@@ -84,7 +84,7 @@ pub fn rows(m: &DeskbarModel, rail: bool) -> Vec<Element<DeskbarMsg>> {
     let mut rows: Vec<Element<DeskbarMsg>> = vec![aizome_kit::space(GAP)];
     for a in &m.apps {
         if rail {
-            rows.push(rail_app(a, w));
+            rows.push(rail_app(a, w, m.icon_rev));
             if !a.folded && !a.windows.is_empty() {
                 for win in &a.windows {
                     rows.push(rail_window(win, w));
@@ -92,7 +92,7 @@ pub fn rows(m: &DeskbarModel, rail: bool) -> Vec<Element<DeskbarMsg>> {
                 rows.push(aizome_kit::space(4.0));
             }
         } else {
-            rows.push(slim_app(a, w));
+            rows.push(slim_app(a, w, m.icon_rev));
             if !a.folded {
                 for win in &a.windows {
                     rows.push(slim_window(win, w));
@@ -116,32 +116,47 @@ pub fn rows(m: &DeskbarModel, rail: bool) -> Vec<Element<DeskbarMsg>> {
     rows
 }
 
-fn rail_app(a: &AppRow, w: f64) -> Element<DeskbarMsg> {
+fn rail_app(a: &AppRow, w: f64, icon_rev: u64) -> Element<DeskbarMsg> {
     let look = (a.glyph, a.hue, a.image.clone());
     let (unread, n, folded, focused) = (a.unread, a.windows.len(), a.folded, a.focused);
     let (id, id2, id3) = (a.app_id.clone(), a.app_id.clone(), a.app_id.clone());
     let newest = a.cards.first().map(|c| c.id);
     let name = a.name.clone();
     let tip = if unread > 0 { format!("{} — {unread} new", a.name) } else { a.name.clone() };
-    let el = drawn(w, RAIL_APP, (a.name.clone(), a.glyph, a.hue, unread, n, folded, focused), move |cx| {
-        let t = cx.theme();
-        let b = cx.bounds();
-        if cx.is_hovered() {
-            cx.canvas.fill_rect(b, t.hover(t.chrome()));
-        }
-        let at = Point::new(((b.width() - 20.0) / 2.0).round(), 7.0);
-        app_icon(cx, &look, at, 20.0);
-        if focused {
-            cx.canvas.fill_rect(Rect::new(b.x0 + 3.0, 9.0, b.x0 + 5.0, 25.0), t.focus());
-        }
-        if unread > 0 {
-            badge(cx, Point::new(at.x + 21.0, at.y + 1.0), unread);
-        } else if folded && n > 0 {
-            // Its windows folded: how many, under the icon.
-            let s = look::digits(9.0 * t.metrics.factor, typeface::WEIGHT_REGULAR, t.text3());
-            cx.draw_text_in(&format!("{n}▸"), &s, Rect::new(0.0, 26.0, b.x1, RAIL_APP), Align::Center);
-        }
-    });
+    let el = drawn(
+        w,
+        RAIL_APP,
+        (
+            a.name.clone(),
+            a.glyph,
+            a.hue,
+            a.image.as_ref().map(|i| i.0.pixel_size()),
+            icon_rev,
+            unread,
+            n,
+            folded,
+            focused,
+        ),
+        move |cx| {
+            let t = cx.theme();
+            let b = cx.bounds();
+            if cx.is_hovered() {
+                cx.canvas.fill_rect(b, t.hover(t.chrome()));
+            }
+            let at = Point::new(((b.width() - 20.0) / 2.0).round(), 7.0);
+            app_icon(cx, &look, at, 20.0);
+            if focused {
+                cx.canvas.fill_rect(Rect::new(b.x0 + 3.0, 9.0, b.x0 + 5.0, 25.0), t.focus());
+            }
+            if unread > 0 {
+                badge(cx, Point::new(at.x + 21.0, at.y + 1.0), unread);
+            } else if folded && n > 0 {
+                // Its windows folded: how many, under the icon.
+                let s = look::digits(9.0 * t.metrics.factor, typeface::WEIGHT_REGULAR, t.text3());
+                cx.draw_text_in(&format!("{n}▸"), &s, Rect::new(0.0, 26.0, b.x1, RAIL_APP), Align::Center);
+            }
+        },
+    );
     let el = match newest {
         Some(note) => el.on_click(DeskbarMsg::OpenNote(note)),
         None => el.on_click(DeskbarMsg::FocusApp(id)),
@@ -194,28 +209,33 @@ fn rail_window(win: &WindowRow, w: f64) -> Element<DeskbarMsg> {
     aizome_kit::tooltip(el, title)
 }
 
-fn slim_app(a: &AppRow, w: f64) -> Element<DeskbarMsg> {
+fn slim_app(a: &AppRow, w: f64, icon_rev: u64) -> Element<DeskbarMsg> {
     let look = (a.glyph, a.hue, a.image.clone());
     let (name, n, folded, unread) = (a.name.clone(), a.windows.len(), a.folded, a.unread);
     let (id, id2, id3) = (a.app_id.clone(), a.app_id.clone(), a.app_id.clone());
     let label = name.clone();
-    let row: Element<DeskbarMsg> = drawn(w, SLIM_APP, (name.clone(), a.glyph, a.hue, n, folded, unread), move |cx| {
-        let t = cx.theme();
-        let b = cx.bounds();
-        if cx.is_hovered() {
-            cx.canvas.fill_rect(b, t.hover(t.chrome()));
-        }
-        app_icon(cx, &look, Point::new(7.0, 5.0), 14.0);
-        let s = ui(t, 11.5, typeface::WEIGHT_TAB, t.text());
-        cx.draw_text_in(&name, &s, Rect::new(27.0, 0.0, b.x1 - 30.0, SLIM_APP), Align::Start);
-        if unread > 0 {
-            badge(cx, Point::new(b.x1 - 16.0, SLIM_APP / 2.0), unread);
-        } else if n > 0 {
-            let right = if folded { format!("{n} ▸") } else { n.to_string() };
-            let s = look::digits(10.0 * t.metrics.factor, typeface::WEIGHT_REGULAR, t.text3());
-            cx.draw_text_in(&right, &s, Rect::new(b.x1 - 40.0, 0.0, b.x1 - 8.0, SLIM_APP), Align::End);
-        }
-    })
+    let row: Element<DeskbarMsg> = drawn(
+        w,
+        SLIM_APP,
+        (name.clone(), a.glyph, a.hue, a.image.as_ref().map(|i| i.0.pixel_size()), icon_rev, n, folded, unread),
+        move |cx| {
+            let t = cx.theme();
+            let b = cx.bounds();
+            if cx.is_hovered() {
+                cx.canvas.fill_rect(b, t.hover(t.chrome()));
+            }
+            app_icon(cx, &look, Point::new(7.0, 5.0), 14.0);
+            let s = ui(t, 11.5, typeface::WEIGHT_TAB, t.text());
+            cx.draw_text_in(&name, &s, Rect::new(27.0, 0.0, b.x1 - 30.0, SLIM_APP), Align::Start);
+            if unread > 0 {
+                badge(cx, Point::new(b.x1 - 16.0, SLIM_APP / 2.0), unread);
+            } else if n > 0 {
+                let right = if folded { format!("{n} ▸") } else { n.to_string() };
+                let s = look::digits(10.0 * t.metrics.factor, typeface::WEIGHT_REGULAR, t.text3());
+                cx.draw_text_in(&right, &s, Rect::new(b.x1 - 40.0, 0.0, b.x1 - 8.0, SLIM_APP), Align::End);
+            }
+        },
+    )
     .on_click(DeskbarMsg::FocusApp(id))
     .on_right_click(move |p: Press| DeskbarMsg::AppMenu(id2.clone(), p.at))
     .on_middle_click(DeskbarMsg::Fold(id3))

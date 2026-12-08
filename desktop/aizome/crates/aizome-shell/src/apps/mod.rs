@@ -17,17 +17,17 @@ pub(crate) fn same_app_id(a: &str, b: &str) -> bool {
 /// Resolve a window or pinned app ID to its desktop entry's app ID when the
 /// application index unambiguously identifies it (desktop ID or explicit
 /// `StartupWMClass`). Unindexed or ambiguous IDs stay unchanged.
-pub(crate) fn canonical_app_id(id: &str, index: Option<&aizome_sys::apps::AppIndex>) -> String {
-    index.and_then(|i| i.match_window_identity(id)).map_or_else(|| id.to_owned(), |a| a.app_id().to_owned())
+pub(crate) fn canonical_app_id<'a>(id: &'a str, index: Option<&'a aizome_sys::apps::AppIndex>) -> &'a str {
+    index.map_or(id, |i| i.canonical_app_id(id))
 }
 
-/// Whether two app IDs refer to the same application: identical strings, or
-/// both unambiguously resolve to the same installed desktop entry.
+/// Whether two non-empty app IDs refer to the same application: identical
+/// strings, or both unambiguously resolve to the same installed desktop entry.
 pub(crate) fn same_app_identity(a: &str, b: &str, index: Option<&aizome_sys::apps::AppIndex>) -> bool {
-    a == b
-        || index.is_some_and(|i| {
-            i.match_window_identity(a).zip(i.match_window_identity(b)).is_some_and(|(ea, eb)| ea.id == eb.id)
-        })
+    match index {
+        Some(i) => i.same_app_identity(a, b),
+        None => !a.is_empty() && a == b,
+    }
 }
 
 #[cfg(test)]

@@ -383,6 +383,9 @@ pub struct Shell {
     pub(crate) deskbar_landing: Option<(WindowKey, bool)>,
     /// Apps' own icons (PNG), by app id, for apps the shell has no glyph for.
     pub(crate) icons: HashMap<String, Option<aizome_kit::Image>>,
+    /// Bumped whenever `icons` is invalidated so Deskbar rows repaint even if a
+    /// reloaded icon has the same pixel dimensions as the previous one.
+    pub(crate) icon_rev: u64,
     /// Apps' status items' icons, read once per change.
     pub(crate) item_icons: crate::systray::items::IconCache,
     /// What's left of the wheel over each status item, short of a step.
@@ -547,6 +550,7 @@ impl Shell {
             deskbar_preview: None,
             deskbar_landing: None,
             icons: HashMap::new(),
+            icon_rev: 0,
             item_icons: HashMap::new(),
             item_wheel: HashMap::new(),
             audible_sent: Vec::new(),
@@ -1091,7 +1095,7 @@ impl Shell {
                 let index = self.apps.as_deref();
                 self.deskbar_cfg.pinned.retain(|a| !crate::apps::same_app_identity(a, &app_id, index));
                 if on {
-                    self.deskbar_cfg.pinned.push(crate::apps::canonical_app_id(&app_id, index));
+                    self.deskbar_cfg.pinned.push(crate::apps::canonical_app_id(&app_id, index).to_owned());
                 }
                 self.save_section("deskbar");
             }
@@ -1762,14 +1766,29 @@ impl Program for Shell {
                         tx.send(Msg::AppsChanged);
                     })));
                 }
+                let reloaded = self.apps.is_some();
+                // Re-key fold preferences under canonical desktop IDs, letting
+                // an existing canonical entry win deterministically over aliases.
+                let mut rekeyed = HashMap::with_capacity(self.folded.len());
+                for (k, v) in std::mem::take(&mut self.folded) {
+                    let canon = index.canonical_app_id(&k).to_owned();
+                    if canon == k {
+                        rekeyed.insert(canon, v);
+                    } else {
+                        rekeyed.entry(canon).or_insert(v);
+                    }
+                }
+                self.folded = rekeyed;
                 self.apps = Some(index);
-                // Re-resolve Deskbar icons now that desktop entries (and any
-                // updated Icon= keys) are available; early startup lookups
-                // before AppIndex loaded may have cached None for alias IDs.
-                if let Some(lookup) = &self.icon_lookup {
+                // On reloads (newly installed/updated desktop entries or icon
+                // themes), invalidate the icon theme cache too; on initial
+                // startup, clearing `self.icons` suffices without re-scanning
+                // icon themes on disk.
+                if reloaded && let Some(lookup) = &self.icon_lookup {
                     lookup.invalidate();
                 }
                 self.icons.clear();
+                self.icon_rev = self.icon_rev.wrapping_add(1);
                 // The holders' names come from the apps' desktop entries.
                 self.holders_may_be_renamed();
             }

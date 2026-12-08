@@ -117,6 +117,7 @@ fn sample() -> DeskbarModel {
         side: DeskbarSide::Left,
         width: WIDTH,
         moving: deskbar::Moving::No,
+        icon_rev: 0,
     }
 }
 

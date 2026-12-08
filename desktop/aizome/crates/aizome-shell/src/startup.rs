@@ -194,10 +194,7 @@ impl Shell {
     }
 
     fn same_app(&self, a: &str, b: &str) -> bool {
-        a == b
-            || self.apps.as_deref().is_some_and(|index| {
-                index.match_window_identity(a).zip(index.match_window_identity(b)).is_some_and(|(a, b)| a.id == b.id)
-            })
+        crate::apps::same_app_identity(a, b, self.apps.as_deref())
     }
 
     /// Only a newly mapped window confirms a graphical launch. Existing

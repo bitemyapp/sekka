@@ -170,7 +170,7 @@ impl Shell {
         // Unread notifications under their app (apps not running get a row).
         let mut note_apps: Vec<String> = Vec::new();
         for app in self.notes.apps_with_unread() {
-            let id = crate::apps::canonical_app_id(&app, index);
+            let id = crate::apps::canonical_app_id(&app, index).to_owned();
             if !note_apps.contains(&id) {
                 note_apps.push(id);
             }
@@ -181,9 +181,15 @@ impl Shell {
                 .list
                 .iter()
                 .rev()
-                .filter(|n| !n.read && crate::apps::same_app_identity(&n.filed_under, &app, index))
+                .filter(|n| {
+                    !n.read && (n.filed_under == app || crate::apps::same_app_identity(&n.filed_under, &app, index))
+                })
                 .collect();
-            if !apps.iter().any(|a| crate::apps::same_app_identity(&a.app_id, &app, index)) {
+            let row = if let Some(pos) =
+                apps.iter().position(|a| a.app_id == app || crate::apps::same_app_identity(&a.app_id, &app, index))
+            {
+                &mut apps[pos]
+            } else {
                 let (name, glyph, hue) = self.app_look(&app);
                 let name = unread.first().map(|n| n.app_name.clone()).filter(|n| !n.is_empty()).unwrap_or(name);
                 apps.push(AppRow {
@@ -198,8 +204,8 @@ impl Shell {
                     unread: 0,
                     cards: vec![],
                 });
-            }
-            let row = apps.iter_mut().find(|a| crate::apps::same_app_identity(&a.app_id, &app, index)).expect("added");
+                apps.last_mut().unwrap()
+            };
             row.unread = unread.len();
             let all = self.notes_open.iter().any(|a| crate::apps::same_app_identity(a, &row.app_id, index));
             row.cards = unread
@@ -215,12 +221,13 @@ impl Shell {
         }
         // Unlisted apps retain their normal pinned/launch order; explicit
         // ordering never manufactures a row for an app that has gone away.
+        let mut order_rank: std::collections::HashMap<&str, usize> =
+            std::collections::HashMap::with_capacity(self.deskbar_cfg.order.len());
+        for (pos, id) in self.deskbar_cfg.order.iter().enumerate() {
+            order_rank.entry(crate::apps::canonical_app_id(id, index)).or_insert(pos);
+        }
         apps.sort_by_key(|a| {
-            self.deskbar_cfg
-                .order
-                .iter()
-                .position(|id| crate::apps::same_app_identity(id, &a.app_id, index))
-                .unwrap_or(usize::MAX)
+            order_rank.get(crate::apps::canonical_app_id(&a.app_id, index)).copied().unwrap_or(usize::MAX)
         });
         let shelf = self
             .shelf
@@ -250,6 +257,7 @@ impl Shell {
                 Some((_, false)) => Moving::Held,
                 Some((_, true)) => Moving::Leaving,
             },
+            icon_rev: self.icon_rev,
         }
     }
 
@@ -270,9 +278,10 @@ impl Shell {
         if let Some(drag) = &self.deskbar_visibility.dragging {
             let model = self.deskbar_model();
             let present = match drag {
-                DragTarget::App(id) => {
-                    model.apps.iter().any(|a| crate::apps::same_app_identity(&a.app_id, id, self.apps.as_deref()))
-                }
+                // Match exact widget key: if `Msg::Apps` re-keyed the row from
+                // an alias to its canonical desktop ID, the original widget is
+                // gone and cannot deliver `DragPhase::End`.
+                DragTarget::App(id) => model.apps.iter().any(|a| a.app_id == *id),
                 DragTarget::Window(id) => model.apps.iter().any(|a| !a.folded && a.windows.iter().any(|w| w.id == *id)),
             };
             if !present {
@@ -441,7 +450,7 @@ impl Shell {
                     .map(|a| a.folded)
                     .unwrap_or(false);
                 self.folded.retain(|k, _| !crate::apps::same_app_identity(k, &app_id, index));
-                self.folded.insert(crate::apps::canonical_app_id(&app_id, index), !model_folded);
+                self.folded.insert(crate::apps::canonical_app_id(&app_id, index).to_owned(), !model_folded);
             }
             DeskbarMsg::FocusWindow(id) => self.ipc.send(Request::Focus { id }),
             DeskbarMsg::CloseWindow(id) => self.ipc.send(Request::Close { id: Some(id) }),
@@ -476,7 +485,7 @@ impl Shell {
                         }
                     }
                 } else {
-                    self.notes_open.push(crate::apps::canonical_app_id(&app, index));
+                    self.notes_open.push(crate::apps::canonical_app_id(&app, index).to_owned());
                 }
             }
             DeskbarMsg::ShelfOpen(i) => {
@@ -824,14 +833,21 @@ impl Shell {
     /// for (once each, at 16pt on a 2× screen; SVGs drawn at that size).
     pub fn find_icons(&mut self) {
         let Some(lookup) = &self.icon_lookup else { return };
+        let index = self.apps.as_deref();
         let wanted: Vec<String> = self
             .wm
-            .deskbar(&self.deskbar_cfg.pinned, self.apps.as_deref())
+            .deskbar(&self.deskbar_cfg.pinned, index)
             .into_iter()
             .map(|a| a.app_id)
+            .chain(
+                self.notes.apps_with_unread().into_iter().map(|a| crate::apps::canonical_app_id(&a, index).to_owned()),
+            )
             .filter(|a| !self.icons.contains_key(a) && catalog::glyph_for(a).is_none())
             .collect();
         for app in wanted {
+            if self.icons.contains_key(&app) {
+                continue;
+            }
             let name = self
                 .apps
                 .as_deref()
@@ -1153,10 +1169,18 @@ mod tests {
         h.send(Msg::Nothing);
         assert!(h.program().deskbar_model().apps.iter().all(|a| a.image.is_none()));
 
-        // Once AppIndex arrives, the negative icon cache is cleared and both icons resolve.
+        // Once AppIndex arrives, the negative icon cache is cleared, icon_rev
+        // bumps for repainting, and both icons resolve.
+        let rev_before = h.program().deskbar_model().icon_rev;
         let index = Arc::new(AppIndex::load_with(dirs, Locale::default()));
+        // An in-progress drag on the pre-index alias key cancels cleanly when
+        // Msg::Apps re-keys the row to its canonical desktop ID.
+        h.program_mut().deskbar_visibility.dragging = Some(DragTarget::App("TelegramDesktop".into()));
         h.send(Msg::Apps(crate::shell::AppsLoaded(index)));
-        let rows = h.program().deskbar_model().apps;
+        let model = h.program().deskbar_model();
+        assert_ne!(model.icon_rev, rev_before);
+        assert!(h.program().deskbar_visibility.dragging.is_none());
+        let rows = model.apps;
         assert_eq!(
             rows.iter().map(|r| r.app_id.as_str()).collect::<Vec<_>>(),
             ["org.telegram.desktop", "antigravity-hub"]
