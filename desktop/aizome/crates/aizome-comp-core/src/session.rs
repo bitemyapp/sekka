@@ -68,6 +68,21 @@ impl Children {
     pub fn pid_of(&self, name: &str) -> Option<u32> {
         self.supervised.iter().find(|s| s.name == name)?.child.as_ref().map(|c| c.id())
     }
+
+    /// Whether a supervised helper of this name is configured.
+    pub fn has_supervised(&self, name: &str) -> bool {
+        self.supervised.iter().any(|s| s.name == name)
+    }
+
+    /// Whether `pid` belongs to the live or retiring instance of a supervised
+    /// helper (including during a shell handover).
+    pub fn matches_supervised_pid(&self, name: &str, pid: u32) -> bool {
+        self.supervised.iter().any(|s| {
+            s.name == name
+                && (s.child.as_ref().is_some_and(|c| c.id() == pid)
+                    || s.retiring.as_ref().is_some_and(|c| c.id() == pid))
+        })
+    }
 }
 
 /// What the session tells everything it starts, and, where it owns the
@@ -355,18 +370,24 @@ pub fn notify_stopping() {
     sd_notify("STOPPING=1");
 }
 
-pub fn sd_notify(msg: &str) {
-    let Some(path) = std::env::var_os("NOTIFY_SOCKET") else { return };
+/// Sends `msg` to `$NOTIFY_SOCKET`. Returns `Ok(false)` when `NOTIFY_SOCKET`
+/// is unset, `Ok(true)` when delivered, or `Err` on socket failure.
+pub fn sd_notify_checked(msg: &str) -> std::io::Result<bool> {
+    let Some(path) = std::env::var_os("NOTIFY_SOCKET") else { return Ok(false) };
     let path = path.to_string_lossy().into_owned();
-    let Ok(sock) = std::os::unix::net::UnixDatagram::unbound() else { return };
-    let res = if let Some(abstract_name) = path.strip_prefix('@') {
+    let sock = std::os::unix::net::UnixDatagram::unbound()?;
+    if let Some(abstract_name) = path.strip_prefix('@') {
         use std::os::linux::net::SocketAddrExt;
-        std::os::unix::net::SocketAddr::from_abstract_name(abstract_name.as_bytes())
-            .and_then(|addr| sock.send_to_addr(msg.as_bytes(), &addr))
+        let addr = std::os::unix::net::SocketAddr::from_abstract_name(abstract_name.as_bytes())?;
+        sock.send_to_addr(msg.as_bytes(), &addr)?;
     } else {
-        sock.send_to(msg.as_bytes(), &path)
-    };
-    if let Err(e) = res {
+        sock.send_to(msg.as_bytes(), &path)?;
+    }
+    Ok(true)
+}
+
+pub fn sd_notify(msg: &str) {
+    if let Err(e) = sd_notify_checked(msg) {
         warn!("sd_notify: {e}");
     }
 }

@@ -462,7 +462,7 @@ fn session_environment(current: &Environment, running: &Environment) -> Result<E
         previous.iter().filter(|key| !running.contains_key(key.as_str())).map(String::as_str).collect();
     if !absent.is_empty() {
         return Err(format!(
-            "Aizome's startup environment record names variables missing from the running compositor ({}). Sign out and back in, then refresh Yukimi; environment completion is unverified.",
+            "The running Aizome compositor is missing or could not read startup environment variables named in its record ({}). Sign out and back in, then refresh Yukimi; environment completion is unverified.",
             absent.join(", ")
         ));
     }

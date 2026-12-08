@@ -20,7 +20,7 @@
 
 use std::io::Write;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -35,15 +35,17 @@ pub const STALL_LOG: Duration = Duration::from_secs(2);
 const CAPTURE_WITHOUT_SYSTEMD: Duration = Duration::from_secs(6);
 /// A marker older than this is from another session, not a restart.
 const NOTICE_WITHIN: Duration = Duration::from_secs(600);
+/// How often the stall watcher wakes to measure awake time since the last beat.
+const WATCH_TICK: Duration = Duration::from_millis(250);
+/// Cap each watcher tick's elapsed step so a kernel cgroup freeze across
+/// suspend/hibernate contributes at most half a second instead of wall-clock
+/// sleep time, while a real main-loop wedge still advances toward capture.
+const MAX_WATCH_STEP: Duration = Duration::from_millis(500);
 /// Watchdog deadline while the machine prepares for and resumes from sleep.
 /// `systemd-sleep` freezes `user.slice` while allocating and writing a
 /// hibernation image (`hybrid-sleep` / `hibernate`), during which
 /// `CLOCK_MONOTONIC` keeps advancing past the normal 30 s deadline.
 const SLEEP_WATCHDOG: Duration = Duration::from_secs(15 * 60);
-/// If a sleep notice is never followed by a resume notice (for example, if the
-/// shell restarts across wake), restore the normal watchdog after this many
-/// live keepalive ticks (~60 s of running main loop under WatchdogSec=30s).
-const SLEEP_AWAKE_TICKS_LIMIT: u32 = 6;
 
 /// Milliseconds since `EPOCH` at the loop's last beat.
 static BEAT: AtomicU64 = AtomicU64::new(0);
@@ -52,7 +54,7 @@ static CAPTURED: AtomicBool = AtomicBool::new(false);
 static BACKTRACE: Mutex<Option<std::backtrace::Backtrace>> = Mutex::new(None);
 static CONFIGURED_DEADLINE_USEC: AtomicU64 = AtomicU64::new(0);
 static SLEEPING: AtomicBool = AtomicBool::new(false);
-static SLEEP_AWAKE_TICKS: AtomicU32 = AtomicU32::new(0);
+static RESTORE_PENDING: AtomicBool = AtomicBool::new(false);
 
 fn now_ms() -> u64 {
     EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64
@@ -74,48 +76,72 @@ fn systemd_interval() -> Option<Duration> {
     (usec > 0).then(|| Duration::from_micros(usec))
 }
 
-/// Extends systemd's watchdog and pauses the stall watcher across system sleep,
-/// or restores them once the machine has resumed.
-pub fn prepare_for_sleep(sleeping: bool) {
-    prepare_for_sleep_with(sleeping, crate::session::sd_notify);
+/// Extends systemd's watchdog across system sleep, or restores it once the
+/// machine has resumed (or the shell's IPC connection closes).
+pub fn prepare_for_sleep(sleeping: bool) -> Result<(), String> {
+    prepare_for_sleep_with(sleeping, crate::session::sd_notify_checked)
 }
 
-fn prepare_for_sleep_with(sleeping: bool, notify: impl Fn(&str)) {
+fn prepare_for_sleep_with(sleeping: bool, notify: impl Fn(&str) -> std::io::Result<bool>) -> Result<(), String> {
     let configured = CONFIGURED_DEADLINE_USEC.load(Ordering::Relaxed);
     if sleeping {
-        SLEEP_AWAKE_TICKS.store(0, Ordering::Relaxed);
         beat();
-        let was_sleeping = SLEEPING.swap(true, Ordering::SeqCst);
+        RESTORE_PENDING.store(false, Ordering::SeqCst);
+        let was_sleeping = SLEEPING.load(Ordering::SeqCst);
         if configured > 0 {
             if !was_sleeping {
                 let extended = configured.max(SLEEP_WATCHDOG.as_micros() as u64);
-                notify(&format!("WATCHDOG=1\nWATCHDOG_USEC={extended}"));
+                notify(&format!("WATCHDOG=1\nWATCHDOG_USEC={extended}"))
+                    .map_err(|e| format!("failed to extend systemd watchdog: {e}"))?;
+                SLEEPING.store(true, Ordering::SeqCst);
                 info!(watchdog_s = extended / 1_000_000, "extended systemd watchdog for sleep");
             } else {
-                notify("WATCHDOG=1");
+                notify("WATCHDOG=1").map_err(|e| format!("failed to refresh systemd watchdog: {e}"))?;
             }
+        } else {
+            SLEEPING.store(true, Ordering::SeqCst);
         }
+        Ok(())
     } else {
         beat();
-        SLEEP_AWAKE_TICKS.store(0, Ordering::Relaxed);
         let was_sleeping = SLEEPING.swap(false, Ordering::SeqCst);
-        if was_sleeping && configured > 0 {
-            notify(&format!("WATCHDOG=1\nWATCHDOG_USEC={configured}"));
-            info!(watchdog_s = configured / 1_000_000, "restored systemd watchdog after sleep");
+        let pending = RESTORE_PENDING.swap(false, Ordering::SeqCst);
+        if (was_sleeping || pending) && configured > 0 {
+            match notify(&format!("WATCHDOG=1\nWATCHDOG_USEC={configured}")) {
+                Ok(_) => {
+                    info!(watchdog_s = configured / 1_000_000, "restored systemd watchdog after sleep");
+                    Ok(())
+                }
+                Err(e) => {
+                    RESTORE_PENDING.store(true, Ordering::SeqCst);
+                    warn!("failed to restore systemd watchdog: {e}");
+                    Err(format!("failed to restore systemd watchdog: {e}"))
+                }
+            }
+        } else {
+            Ok(())
         }
     }
 }
 
-fn on_keepalive_tick(notify: impl Fn(&str)) {
-    if SLEEPING.load(Ordering::Acquire) {
-        let ticks = SLEEP_AWAKE_TICKS.fetch_add(1, Ordering::Relaxed) + 1;
-        if ticks >= SLEEP_AWAKE_TICKS_LIMIT {
-            warn!("sleep resume notice did not arrive; restoring systemd watchdog");
-            prepare_for_sleep_with(false, notify);
+fn on_keepalive_tick(notify: impl Fn(&str) -> std::io::Result<bool>) {
+    if !SLEEPING.load(Ordering::Acquire) && RESTORE_PENDING.load(Ordering::Acquire) {
+        let configured = CONFIGURED_DEADLINE_USEC.load(Ordering::Relaxed);
+        if configured > 0 {
+            match notify(&format!("WATCHDOG=1\nWATCHDOG_USEC={configured}")) {
+                Ok(_) => {
+                    RESTORE_PENDING.store(false, Ordering::SeqCst);
+                    info!(watchdog_s = configured / 1_000_000, "restored systemd watchdog after sleep");
+                }
+                Err(e) => warn!("retrying systemd watchdog restore failed: {e}"),
+            }
             return;
         }
+        RESTORE_PENDING.store(false, Ordering::SeqCst);
     }
-    notify("WATCHDOG=1");
+    if let Err(e) = notify("WATCHDOG=1") {
+        warn!("sd_notify: {e}");
+    }
 }
 
 /// Starts the keepalive timer (under systemd) and the stall watcher.
@@ -128,7 +154,7 @@ pub fn start(state: &mut State) {
         let every = interval / 3;
         info!(?interval, "systemd's watchdog is on");
         let _ = state.az.lh.insert_source(Timer::from_duration(every), move |_, _, _| {
-            on_keepalive_tick(crate::session::sd_notify);
+            on_keepalive_tick(crate::session::sd_notify_checked);
             TimeoutAction::ToDuration(every)
         });
     }
@@ -141,42 +167,100 @@ pub fn start(state: &mut State) {
         .spawn(move || watch(capture_at, deadline));
 }
 
-fn watch(capture_at: Duration, deadline: Option<Duration>) {
-    let mut stalled_since: Option<u64> = None;
-    let mut captured = false;
-    loop {
-        std::thread::sleep(Duration::from_millis(250));
-        if SLEEPING.load(Ordering::Acquire) {
-            stalled_since = None;
-            captured = false;
-            continue;
+#[derive(Debug, Default)]
+struct WatchState {
+    last_beat: u64,
+    quiet: Duration,
+    stalled: bool,
+    captured: bool,
+    triggered: bool,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct WatchActions {
+    recovered: Option<(Duration, bool)>,
+    stalled: Option<Duration>,
+    capture: Option<Duration>,
+    trigger: bool,
+}
+
+impl WatchState {
+    fn new(initial_beat: u64) -> Self {
+        Self { last_beat: initial_beat, ..Default::default() }
+    }
+
+    fn step(
+        &mut self,
+        beat: u64,
+        elapsed: Duration,
+        sleeping: bool,
+        capture_at: Duration,
+        deadline: Option<Duration>,
+    ) -> WatchActions {
+        if beat != self.last_beat {
+            let recovered = self.stalled.then_some((self.quiet, self.captured));
+            self.last_beat = beat;
+            self.quiet = Duration::ZERO;
+            self.stalled = false;
+            self.captured = false;
+            self.triggered = false;
+            return WatchActions { recovered, ..Default::default() };
         }
+        self.quiet = self.quiet.saturating_add(elapsed.min(MAX_WATCH_STEP));
+        let mut actions = WatchActions::default();
+        if !self.stalled && self.quiet >= STALL_LOG {
+            self.stalled = true;
+            actions.stalled = Some(self.quiet);
+        }
+        if !self.captured && self.quiet >= capture_at {
+            self.captured = true;
+            actions.capture = Some(self.quiet);
+        }
+        if sleeping && !self.triggered && deadline.is_some_and(|d| self.quiet >= d) {
+            actions.trigger = true;
+        }
+        actions
+    }
+
+    fn mark_triggered(&mut self) {
+        self.triggered = true;
+    }
+}
+
+fn watch(capture_at: Duration, deadline: Option<Duration>) {
+    let mut state = WatchState::new(BEAT.load(Ordering::Acquire));
+    let mut last_tick = Instant::now();
+    loop {
+        std::thread::sleep(WATCH_TICK);
+        let elapsed = last_tick.elapsed();
+        last_tick = Instant::now();
         let beat = BEAT.load(Ordering::Acquire);
-        let now = now_ms();
-        let quiet = Duration::from_millis(now.saturating_sub(beat));
-        match stalled_since {
-            None if quiet >= STALL_LOG => {
-                stalled_since = Some(beat);
-                captured = false;
-                warn!(for_ = ?quiet, "the main loop is stalled");
+        // Keep the 30 s recovery trigger armed whenever systemd still has the
+        // extended sleep deadline (including while a failed restore waits to retry).
+        let extended = SLEEPING.load(Ordering::Acquire) || RESTORE_PENDING.load(Ordering::Acquire);
+        let actions = state.step(beat, elapsed, extended, capture_at, deadline);
+        if let Some((lasted, was_captured)) = actions.recovered {
+            warn!(?lasted, "the main loop is running again");
+            if was_captured {
+                record(&format!("recovered after {:.1} s\n", lasted.as_secs_f64()));
+                let _ = std::fs::remove_file(marker_path());
             }
-            Some(since) if beat != since => {
-                let lasted = Duration::from_millis(beat.saturating_sub(since));
-                warn!(?lasted, "the main loop is running again");
-                if captured {
-                    record(&format!("recovered after {:.1} s\n", lasted.as_secs_f64()));
-                    let _ = std::fs::remove_file(marker_path());
-                }
-                stalled_since = None;
+        }
+        if let Some(quiet) = actions.stalled {
+            warn!(for_ = ?quiet, "the main loop is stalled");
+        }
+        if let Some(quiet) = actions.capture {
+            let report = capture(quiet, deadline);
+            error!("{report}");
+            record(&report);
+            mark();
+        }
+        if actions.trigger {
+            error!(for_ = ?state.quiet, "the main loop stayed stalled during sleep; triggering systemd watchdog");
+            match crate::session::sd_notify_checked("WATCHDOG=trigger") {
+                Ok(_) => state.mark_triggered(),
+                Err(e) => warn!("WATCHDOG=trigger failed; will retry on next tick: {e}"),
             }
-            Some(_) if !captured && quiet >= capture_at => {
-                captured = true;
-                let report = capture(quiet, deadline);
-                error!("{report}");
-                record(&report);
-                mark();
-            }
-            _ => {}
         }
     }
 }
@@ -200,7 +284,9 @@ fn capture(quiet: Duration, deadline: Option<Duration>) -> String {
     while !CAPTURED.load(Ordering::SeqCst) && waited.elapsed() < Duration::from_millis(800) {
         std::thread::sleep(Duration::from_millis(10));
     }
-    let bt = BACKTRACE.lock().ok().and_then(|mut b| b.take());
+    // Never block on BACKTRACE: if the signal handler stalled holding the
+    // mutex, the watcher thread must stay alive to deliver WATCHDOG=trigger.
+    let bt = BACKTRACE.try_lock().ok().and_then(|mut b| b.take());
     let trace = match bt {
         Some(bt) => format!("{bt}"),
         None => "(the main thread didn't answer the signal; it may be stuck in the kernel)\n".to_string(),
@@ -326,16 +412,17 @@ fn stamp(t: SystemTime) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     use std::sync::Mutex;
     use std::sync::atomic::Ordering;
+    use std::time::Duration;
 
     static STATE_LOCK: Mutex<()> = Mutex::new(());
 
     fn reset_sleep_state(configured_usec: u64) {
         super::CONFIGURED_DEADLINE_USEC.store(configured_usec, Ordering::SeqCst);
         super::SLEEPING.store(false, Ordering::SeqCst);
-        super::SLEEP_AWAKE_TICKS.store(0, Ordering::SeqCst);
+        super::RESTORE_PENDING.store(false, Ordering::SeqCst);
     }
 
     #[test]
@@ -351,61 +438,83 @@ mod tests {
     }
 
     #[test]
-    fn sleep_extends_and_restores_the_systemd_watchdog() {
+    fn sleep_extends_restores_and_retries_failed_notify() {
         let _guard = STATE_LOCK.lock().unwrap();
         reset_sleep_state(30_000_000);
         let sent = RefCell::new(Vec::<String>::new());
-        let notify = |msg: &str| sent.borrow_mut().push(msg.to_owned());
+        let fail = Cell::new(false);
+        let notify = |msg: &str| {
+            if fail.get() {
+                return Err(std::io::Error::other("notify failed"));
+            }
+            sent.borrow_mut().push(msg.to_owned());
+            Ok(true)
+        };
 
         // Resume when not sleeping is a no-op.
-        super::prepare_for_sleep_with(false, notify);
+        super::prepare_for_sleep_with(false, notify).unwrap();
         assert!(sent.borrow().is_empty());
 
+        // Failed extend returns an error and does not mark SLEEPING.
+        fail.set(true);
+        assert!(super::prepare_for_sleep_with(true, notify).is_err());
+        assert!(!super::SLEEPING.load(Ordering::SeqCst));
+        fail.set(false);
+
         // Entering sleep extends to SLEEP_WATCHDOG (15 min) and resets the ping.
-        super::prepare_for_sleep_with(true, notify);
+        super::prepare_for_sleep_with(true, notify).unwrap();
         assert!(super::SLEEPING.load(Ordering::SeqCst));
         assert_eq!(*sent.borrow(), ["WATCHDOG=1\nWATCHDOG_USEC=900000000"]);
 
         // A second sleep notice while already sleeping only refreshes WATCHDOG=1.
-        super::prepare_for_sleep_with(true, notify);
+        super::prepare_for_sleep_with(true, notify).unwrap();
         assert_eq!(*sent.borrow(), ["WATCHDOG=1\nWATCHDOG_USEC=900000000", "WATCHDOG=1"]);
 
-        // Resuming restores the configured 30 s deadline.
-        super::prepare_for_sleep_with(false, notify);
+        // Failed restore sets RESTORE_PENDING so the next keepalive tick retries.
+        fail.set(true);
+        assert!(super::prepare_for_sleep_with(false, notify).is_err());
         assert!(!super::SLEEPING.load(Ordering::SeqCst));
-        assert_eq!(
-            *sent.borrow(),
-            ["WATCHDOG=1\nWATCHDOG_USEC=900000000", "WATCHDOG=1", "WATCHDOG=1\nWATCHDOG_USEC=30000000"]
-        );
+        assert!(super::RESTORE_PENDING.load(Ordering::SeqCst));
+        fail.set(false);
+        super::on_keepalive_tick(notify);
+        assert!(!super::RESTORE_PENDING.load(Ordering::SeqCst));
+        assert_eq!(sent.borrow().last().map(String::as_str), Some("WATCHDOG=1\nWATCHDOG_USEC=30000000"));
 
         // A configured deadline longer than SLEEP_WATCHDOG is never shortened.
         reset_sleep_state(1_200_000_000);
         sent.borrow_mut().clear();
-        super::prepare_for_sleep_with(true, notify);
+        super::prepare_for_sleep_with(true, notify).unwrap();
         assert_eq!(*sent.borrow(), ["WATCHDOG=1\nWATCHDOG_USEC=1200000000"]);
         reset_sleep_state(0);
     }
 
     #[test]
-    fn missed_resume_restores_the_watchdog_after_live_keepalive_ticks() {
-        let _guard = STATE_LOCK.lock().unwrap();
-        reset_sleep_state(30_000_000);
-        let sent = RefCell::new(Vec::<String>::new());
-        let notify = |msg: &str| sent.borrow_mut().push(msg.to_owned());
+    fn watcher_clamps_cgroup_freeze_and_still_triggers_real_sleep_wedge() {
+        let capture_at = Duration::from_secs(18);
+        let deadline = Some(Duration::from_secs(30));
 
-        super::prepare_for_sleep_with(true, notify);
-        sent.borrow_mut().clear();
+        // A 10-minute kernel freeze contributes only MAX_WATCH_STEP (500 ms),
+        // so thaw followed by a normal beat produces zero false stalls.
+        let mut w = super::WatchState::new(10);
+        let after_freeze = w.step(10, Duration::from_secs(600), true, capture_at, deadline);
+        assert_eq!(after_freeze, super::WatchActions::default());
+        assert_eq!(w.quiet, super::MAX_WATCH_STEP);
+        let thawed = w.step(11, Duration::from_millis(250), true, capture_at, deadline);
+        assert_eq!(thawed, super::WatchActions::default());
+        assert_eq!(w.quiet, Duration::ZERO);
 
-        for _ in 0..(super::SLEEP_AWAKE_TICKS_LIMIT - 1) {
-            super::on_keepalive_tick(notify);
+        // A genuine main-loop wedge while SLEEPING (systemd deadline extended
+        // to 15 min) still logs a stall at 2 s, captures at 18 s, and triggers
+        // WATCHDOG=trigger at the configured 30 s deadline.
+        let mut stalled = false;
+        let mut captured = false;
+        let mut triggered = false;
+        for _ in 0..120 {
+            let a = w.step(11, super::WATCH_TICK, true, capture_at, deadline);
+            stalled |= a.stalled.is_some();
+            captured |= a.capture.is_some();
+            triggered |= a.trigger;
         }
-        assert!(super::SLEEPING.load(Ordering::SeqCst));
-        assert!(sent.borrow().iter().all(|m| m == "WATCHDOG=1"));
-
-        // The limit tick self-heals back to the configured deadline.
-        super::on_keepalive_tick(notify);
-        assert!(!super::SLEEPING.load(Ordering::SeqCst));
-        assert_eq!(sent.borrow().last().map(String::as_str), Some("WATCHDOG=1\nWATCHDOG_USEC=30000000"));
-        reset_sleep_state(0);
+        assert!(stalled && captured && triggered);
     }
 }

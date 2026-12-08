@@ -47,8 +47,15 @@ case "$*" in
   '--user reset-failed'*) shift 2; echo "$*" >> "$TEST_DIR/reset-failed" ;;
   '--user import-environment '*)
     shift 2
+    echo import >> "$TEST_DIR/calls"
     echo "$*" > "$TEST_DIR/imported"
-    echo "$*" >> "$TEST_DIR/import-log" ;;
+    echo "$*" >> "$TEST_DIR/import-log"
+    if test -n "${TEST_FAIL_IMPORT_AT:-}"; then
+      count=$(wc -l < "$TEST_DIR/import-log")
+      if test "$count" -eq "$TEST_FAIL_IMPORT_AT"; then
+        exit 1
+      fi
+    fi ;;
   '--user unset-environment '*)
     echo unset >> "$TEST_DIR/calls"
     shift 2; echo "$*" > "$TEST_DIR/unset" ;;
@@ -60,9 +67,10 @@ case "$*" in
 esac
 '''
 
-# A launch arms the watch before it starts the compositor. Its cleanup ends
-# the session, then disarms the watch while it still holds the lock.
-LAUNCH = ["watch"]
+# A launch imports the session environment and arms the watch before it starts
+# the compositor. Its cleanup ends the session, then disarms the watch while it
+# still holds the lock.
+LAUNCH = ["import", "watch"]
 END = ["shutdown", "unset", "unwatch"]
 
 
@@ -311,7 +319,10 @@ class Launcher(unittest.TestCase):
         self.env["TEST_RESULT"] = "watchdog"
         process = self.start()
         self.assertEqual(process.wait(timeout=3), 1)
-        self.assertEqual(self.calls(), LAUNCH + ["start"] * 4 + END)
+        self.assertEqual(
+            self.calls(),
+            LAUNCH + ["start", "import", "start", "import", "start", "import", "start"] + END,
+        )
         # aizome.service's ExecStopPost= unsets XDG_CURRENT_DESKTOP,
         # XDG_SESSION_DESKTOP and XDG_SESSION_TYPE when the compositor stops,
         # so each watchdog restart must re-import the launcher's environment
@@ -324,6 +335,13 @@ class Launcher(unittest.TestCase):
                 {"XDG_CURRENT_DESKTOP", "XDG_SESSION_DESKTOP", "XDG_SESSION_TYPE", "AIZOME_ENVIRONMENT_KEYS"} <= names,
                 names,
             )
+
+    def test_failed_watchdog_reimport_aborts_restart_cleanly(self):
+        self.env["TEST_RESULT"] = "watchdog"
+        self.env["TEST_FAIL_IMPORT_AT"] = "2"
+        process = self.start()
+        self.assertEqual(process.wait(timeout=3), 1)
+        self.assertEqual(self.calls(), LAUNCH + ["start", "import"] + END)
 
 
 if __name__ == "__main__":
