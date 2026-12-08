@@ -2352,9 +2352,30 @@ The evaluations grade the product itself: `run.py --agent tasuke` runs
 `--user-prefix as-alice`, every approval granted) against the host's
 server. `SEKKA_EVAL_TASUKE` names a store path holding `bin/tasuke`,
 `libexec/tasuke-helper` and `share/tasuke/skills` (the VM shares the
-host's store). `--marks` turns on set-of-marks for computer use. When
-Tasuke ends a turn with a question, the harness answers once ("Yes,
-please go ahead.") and records the first turn's result apart.
+host's store). `--marks` turns on set-of-marks for computer use. The harness
+may answer one explicit permission request with a reply limited to the original
+task; it does not answer every question or accept optional closing offers.
+`--followup-policy legacy-yes` retains the old unconditional reply for controlled
+comparisons. The decision uses only the visible answer, and first-turn task and
+invariant checks are recorded separately from final results. See the evaluation
+README for the policy's limits and the matched-comparison runner.
+
+For staged model comparisons, `--param KEY=JSON`, `--max-tokens`,
+`--keep-reasoning`, `--seed` and `--tasuke-note` record explicit experimental
+conditions without changing the faults or skills. `tests/agent-evals/capacity.py`
+measures loaded and peak GPU memory, host RSS, prefill and decode at specified
+context, slot, KV and batch settings; see the evaluation README for commands.
+The [small-model and memory report](docs/agent-evals/small-models-2026-11.md)
+separates measured allocations from estimates for other hardware.
+
+The local agent retries one empty model reply without repeating any executed
+tool. A local context rejection after normal compaction can trim even recent
+long tool results once, keeping call/result pairs and retrying without tool
+replay. Local chat requests coalesce adjacent user messages (including a summary
+followed by the retained request), preserving images and tool boundaries for
+templates that require alternating roles. The model server explicitly fixes
+its prefill batches, disables the separate host prompt cache and bounds partial
+context checkpoints; the fit accounts for those checkpoints on shared memory.
 
 ## Boot splash
 

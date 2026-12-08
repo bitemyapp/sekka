@@ -1,0 +1,1 @@
+{"answer": {"clock": [1410.0, 11.0], "trash": [54.0, 243.0], "toolchest": [55.0, 11.0]}, "mean_error_px": {"pixel": 2, "norm1000": 226, "norm1": 780212}, "coords": "pixel", "params": {"max_tokens": 4096, "temperature": 0.0, "chat_template_kwargs": {"reasoning_effort": "high"}}, "image_sha256": "d1a73b16c84aeeba96dc0f0dcabb6a288d5ab5a8a80a008b4cdd18c9911715a8"}

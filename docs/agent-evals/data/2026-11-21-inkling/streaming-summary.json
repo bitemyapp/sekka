@@ -1,0 +1,314 @@
+{
+  "inkling-2-mini": {
+    "short_cold": {
+      "n": 5,
+      "ttft_ms": 139.85383696854115,
+      "prompt_tokens": 57,
+      "prompt_n_evaluated": 57,
+      "completion_tokens": 256,
+      "decode_tps": 79.87610745873694,
+      "prefill_tps": 544.3814108074037,
+      "ttft_range_ms": [
+        137.94812001287937,
+        146.235415013507
+      ],
+      "decode_range_tps": [
+        79.77867206366776,
+        80.34315032108904
+      ],
+      "first_answer_content_n": 0,
+      "first_answer_content_median_ms": null
+    },
+    "short_reuse": {
+      "n": 5,
+      "ttft_ms": 61.3540499471128,
+      "prompt_tokens": 57,
+      "prompt_n_evaluated": 4,
+      "completion_tokens": 256,
+      "decode_tps": 80.01443397632514,
+      "prefill_tps": 147.8032738425156,
+      "ttft_range_ms": [
+        60.821018007118255,
+        65.80724503146484
+      ],
+      "decode_range_tps": [
+        79.65436876099348,
+        80.05847093971691
+      ],
+      "first_answer_content_n": 0,
+      "first_answer_content_median_ms": null
+    },
+    "long_cold": {
+      "n": 3,
+      "ttft_ms": 12381.568295997567,
+      "prompt_tokens": 19754,
+      "prompt_n_evaluated": 19754,
+      "completion_tokens": 16,
+      "decode_tps": 73.16859018760427,
+      "prefill_tps": 1603.24473229733,
+      "ttft_range_ms": [
+        12331.694125023205,
+        12429.725439986214
+      ],
+      "decode_range_tps": [
+        71.59460272154949,
+        73.23324789454414
+      ],
+      "first_answer_content_n": 0,
+      "first_answer_content_median_ms": null
+    },
+    "long_reuse": {
+      "n": 3,
+      "ttft_ms": 146.30415296414867,
+      "prompt_tokens": 19758,
+      "prompt_n_evaluated": 8,
+      "completion_tokens": 16,
+      "decode_tps": 73.30948331476161,
+      "prefill_tps": 88.21161967560177,
+      "ttft_range_ms": [
+        145.3465449740179,
+        159.88745202776045
+      ],
+      "decode_range_tps": [
+        71.72606381706986,
+        73.35214408317155
+      ],
+      "first_answer_content_n": 0,
+      "first_answer_content_median_ms": null
+    }
+  },
+  "gemma-4-31b": {
+    "short_cold": {
+      "n": 5,
+      "ttft_ms": 128.296002978459,
+      "prompt_tokens": 57,
+      "prompt_n_evaluated": 57,
+      "completion_tokens": 256,
+      "decode_tps": 64.31379076832282,
+      "prefill_tps": 722.4975599863106,
+      "ttft_range_ms": [
+        126.12197297858074,
+        322.514133004006
+      ],
+      "decode_range_tps": [
+        63.677614471749244,
+        65.03509344650288
+      ],
+      "first_answer_content_n": 0,
+      "first_answer_content_median_ms": null
+    },
+    "short_reuse": {
+      "n": 5,
+      "ttft_ms": 90.88275098474696,
+      "prompt_tokens": 57,
+      "prompt_n_evaluated": 5,
+      "completion_tokens": 256,
+      "decode_tps": 64.1000020361177,
+      "prefill_tps": 120.59816690786299,
+      "ttft_range_ms": [
+        90.18798603210598,
+        93.50703604286537
+      ],
+      "decode_range_tps": [
+        63.46478923716816,
+        64.68789359729375
+      ],
+      "first_answer_content_n": 0,
+      "first_answer_content_median_ms": null
+    },
+    "long_cold": {
+      "n": 3,
+      "ttft_ms": 9976.406319998205,
+      "prompt_tokens": 23909,
+      "prompt_n_evaluated": 23909,
+      "completion_tokens": 16,
+      "decode_tps": 53.289943477133285,
+      "prefill_tps": 2412.3915135156076,
+      "ttft_range_ms": [
+        9954.899144009687,
+        9992.818559985608
+      ],
+      "decode_range_tps": [
+        53.25815648666593,
+        53.38173277104575
+      ],
+      "first_answer_content_n": 0,
+      "first_answer_content_median_ms": null
+    },
+    "long_reuse": {
+      "n": 3,
+      "ttft_ms": 242.40181100321934,
+      "prompt_tokens": 23913,
+      "prompt_n_evaluated": 9,
+      "completion_tokens": 16,
+      "decode_tps": 53.2577782985205,
+      "prefill_tps": 50.81989429461987,
+      "ttft_range_ms": [
+        222.88746398407966,
+        244.0367629751563
+      ],
+      "decode_range_tps": [
+        53.25248422838925,
+        53.39541440181117
+      ],
+      "first_answer_content_n": 0,
+      "first_answer_content_median_ms": null
+    }
+  },
+  "arete-27b": {
+    "short_cold": {
+      "n": 5,
+      "ttft_ms": 128.75614600488916,
+      "prompt_tokens": 93,
+      "prompt_n_evaluated": 93,
+      "completion_tokens": 256,
+      "decode_tps": 62.70529837639999,
+      "prefill_tps": 731.0056436779802,
+      "ttft_range_ms": [
+        120.5696509568952,
+        128.96153598558158
+      ],
+      "decode_range_tps": [
+        62.288448277504564,
+        63.176953443788115
+      ],
+      "first_answer_content_n": 0,
+      "first_answer_content_median_ms": null
+    },
+    "short_reuse": {
+      "n": 5,
+      "ttft_ms": 54.20250102179125,
+      "prompt_tokens": 93,
+      "prompt_n_evaluated": 4,
+      "completion_tokens": 256,
+      "decode_tps": 62.62835743256154,
+      "prefill_tps": 76.04418166955001,
+      "ttft_range_ms": [
+        51.769420970231295,
+        58.78521001432091
+      ],
+      "decode_range_tps": [
+        62.132640761497655,
+        63.337939202036345
+      ],
+      "first_answer_content_n": 0,
+      "first_answer_content_median_ms": null
+    },
+    "long_cold": {
+      "n": 3,
+      "ttft_ms": 8617.807867994998,
+      "prompt_tokens": 23945,
+      "prompt_n_evaluated": 23945,
+      "completion_tokens": 16,
+      "decode_tps": 56.250773448134915,
+      "prefill_tps": 2781.7751152354263,
+      "ttft_range_ms": [
+        8617.30980098946,
+        8637.723341002129
+      ],
+      "decode_range_tps": [
+        56.10287022284061,
+        56.480581975916685
+      ],
+      "first_answer_content_n": 0,
+      "first_answer_content_median_ms": null
+    },
+    "long_reuse": {
+      "n": 3,
+      "ttft_ms": 307.2461859555915,
+      "prompt_tokens": 23949,
+      "prompt_n_evaluated": 520,
+      "completion_tokens": 16,
+      "decode_tps": 56.38186308228369,
+      "prefill_tps": 1744.8025017783561,
+      "ttft_range_ms": [
+        294.2082830122672,
+        309.12365100812167
+      ],
+      "decode_range_tps": [
+        56.22420714497225,
+        56.62514156285391
+      ],
+      "first_answer_content_n": 0,
+      "first_answer_content_median_ms": null
+    }
+  },
+  "gpt-oss-20b": {
+    "short_cold": {
+      "n": 5,
+      "ttft_ms": 50.957960018422455,
+      "prompt_tokens": 108,
+      "prompt_n_evaluated": 108,
+      "completion_tokens": 256,
+      "decode_tps": 304.9108584137461,
+      "prefill_tps": 3092.429274997137,
+      "ttft_range_ms": [
+        50.6983149680309,
+        51.33744596969336
+      ],
+      "decode_range_tps": [
+        303.8162900337534,
+        306.9448991776284
+      ],
+      "first_answer_content_n": 0,
+      "first_answer_content_median_ms": null
+    },
+    "short_reuse": {
+      "n": 5,
+      "ttft_ms": 27.225864003412426,
+      "prompt_tokens": 108,
+      "prompt_n_evaluated": 5,
+      "completion_tokens": 256,
+      "decode_tps": 304.84087306426045,
+      "prefill_tps": 458.7576841912102,
+      "ttft_range_ms": [
+        24.952629988547415,
+        27.833227009978145
+      ],
+      "decode_range_tps": [
+        304.5514315708763,
+        307.37223259519794
+      ],
+      "first_answer_content_n": 0,
+      "first_answer_content_median_ms": null
+    },
+    "long_cold": {
+      "n": 3,
+      "ttft_ms": 1301.7223170027137,
+      "prompt_tokens": 18739,
+      "prompt_n_evaluated": 18739,
+      "completion_tokens": 16,
+      "decode_tps": 229.29468953499034,
+      "prefill_tps": 14886.32879093363,
+      "ttft_range_ms": [
+        1300.78346200753,
+        1303.026253997814
+      ],
+      "decode_range_tps": [
+        228.857391330882,
+        229.5930081275925
+      ],
+      "first_answer_content_n": 0,
+      "first_answer_content_median_ms": null
+    },
+    "long_reuse": {
+      "n": 3,
+      "ttft_ms": 55.31002097995952,
+      "prompt_tokens": 18743,
+      "prompt_n_evaluated": 7,
+      "completion_tokens": 16,
+      "decode_tps": 246.67806867517436,
+      "prefill_tps": 550.2279515799403,
+      "ttft_range_ms": [
+        54.625820950604975,
+        55.43176596984267
+      ],
+      "decode_range_tps": [
+        246.22455679579775,
+        246.70646864360782
+      ],
+      "first_answer_content_n": 0,
+      "first_answer_content_median_ms": null
+    }
+  }
+}

@@ -1,0 +1,33 @@
+{
+  "pr": "https://github.com/bitemyapp/sekka/pull/297",
+  "pr_head": "a94c94db8be40ae12c992556b0220bebeffa7d8d",
+  "source_revision": "3187b9e513f92330557ceb96ab07d185759597a0",
+  "source_branch": "codex/tasuke-small-models",
+  "fixture": "Historical pinned VM, November 12 comparison",
+  "tasuke_binary": "/nix/store/y7yr08qwvgfrvfb0b9asspx9gmd85pw5-tasuke-0.1.0",
+  "agent": "tasuke",
+  "followup_policy": "scoped-v1",
+  "diagnostics": {
+    "tasks": 16,
+    "seeds": [
+      29,
+      30
+    ],
+    "max_steps_per_turn": 40
+  },
+  "desktop": {
+    "tasks": 9,
+    "seeds": [
+      41,
+      42
+    ],
+    "max_steps_per_turn": 35,
+    "marks": true,
+    "desktop_only": false
+  },
+  "max_seconds_per_episode": 600,
+  "max_tokens_per_request": 8192,
+  "parallel": 2,
+  "context_per_slot": 32768,
+  "gpu": "NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition, 615.78.08, 97887 MiB, 300.00 W"
+}

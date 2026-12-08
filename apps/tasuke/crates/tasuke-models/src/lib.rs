@@ -15,6 +15,7 @@
 //! ```
 
 pub mod catalog;
+pub mod chatgpt;
 pub mod cloud;
 pub mod config;
 pub mod download;
@@ -25,10 +26,12 @@ pub mod secrets;
 pub mod server;
 pub mod speeds;
 pub mod store;
+pub mod tools_config;
 pub mod units;
 
-pub use catalog::{Architecture, Catalog, Coords, Entry, FileKind, ModelFile, Role, Scores, Tally};
-pub use cloud::{ApiKey, CheckError, CloudModelInfo, CloudModelRef, CloudProvider};
+pub use catalog::{Architecture, Catalog, Coords, Entry, ExpertLayer, FileKind, ModelFile, Role, Scores, Tally};
+pub use chatgpt::{ChatGptAccount, ChatGptStatus, SignInError, SignInOptions, SignInResult, SignOutOutcome};
+pub use cloud::{ApiKey, CheckError, CloudAuth, CloudModelInfo, CloudModelRef, CloudProvider};
 pub use config::{Config, Paths};
 pub use download::{Download, DownloadError, DownloadEvent, DownloadHandle, DownloadOptions, Progress};
 pub use fit::{Fit, FitOptions, KvCacheType, MemoryBasis, ModelFit};
@@ -37,4 +40,8 @@ pub use recommend::{Preferences, Recommendation, recommend};
 pub use server::{Client, Health, ModelStatus, Presets, ServedModel, Server, ServerError, ServerStatus, UnitState};
 pub use speeds::{Measured, Speeds};
 pub use store::{InstallState, Installed, Store};
+pub use tools_config::{
+    ANTHROPIC_TOOL_SPECS, AnthropicToolsConfig, GENERIC_TOOL_SPECS, GenericToolsConfig, McpServerConfig,
+    OPENAI_TOOL_SPECS, OpenAiToolsConfig, ToolSpec, ToolsConfig, parse_csv_list,
+};
 pub use units::{Bytes, BytesPerSecond, BytesPerToken, ContextTokens, ModelId, Port, TokensPerSecond};

@@ -73,9 +73,9 @@ let
       ../../../apps/yukimi/crates
     ];
   };
-  # Tasuke's libraries (the agent and model management) and the model
-  # catalog they compile in, for Tasuke's window; not its CLI or root
-  # helper, so edits to those don't rebuild Aizome.
+  # Tasuke's libraries (the agent and model management), the model catalog,
+  # and built-in skills they compile in, for Tasuke's window; not its CLI or
+  # root helper, so edits to those don't rebuild Aizome.
   tasukeSrc = lib.fileset.toSource {
     root = ../../../apps/tasuke;
     fileset = lib.fileset.unions [
@@ -84,7 +84,10 @@ let
       ../../../apps/tasuke/crates/tasuke-models/src
       ../../../apps/tasuke/crates/tasuke-agent/Cargo.toml
       ../../../apps/tasuke/crates/tasuke-agent/src
+      ../../../apps/tasuke/crates/tasuke-daemon/Cargo.toml
+      ../../../apps/tasuke/crates/tasuke-daemon/src
       ../../../apps/tasuke/catalog/models.toml
+      ../../../apps/tasuke/skills
     ];
   };
   hotaruSrc = lib.fileset.toSource {

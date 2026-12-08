@@ -8,11 +8,13 @@
 //! first, with any screenshot after them.
 
 use serde_json::{Map, Value, json};
+use tasuke_models::AnthropicToolsConfig;
 
 use crate::chat::{Content, Message, Part, Role};
 use crate::ids::Tokens;
 use crate::llm::{Accumulator, Delta, StreamFailure, base64};
 use crate::provider::Wire;
+use crate::provider_tools;
 
 /// Output room: Claude's thinking comes out of `max_tokens`, so the local
 /// models' budget is too small for it.
@@ -21,9 +23,7 @@ const MAX_TOKENS: u64 = 32_000;
 /// Claude 4.6 and later think adaptively; older models take a budget,
 /// which Tasuke doesn't set (they answer without thinking).
 fn adaptive(model: &str) -> bool {
-    let tail = model.trim_start_matches("claude-");
-    ["opus-4-6", "opus-4-7", "opus-4-8", "sonnet-4-6"].iter().any(|m| tail.starts_with(m))
-        || tail.split('-').nth(1).and_then(|v| v.parse::<u32>().ok()).is_some_and(|major| major >= 5)
+    provider_tools::anthropic_supports_2026_tools(model)
 }
 
 /// The models whose safety checks may decline a request and which can
@@ -33,17 +33,54 @@ fn falls_back(model: &str) -> bool {
     ["claude-fable-5-1", "claude-opus-5-5", "claude-sonnet-5-5"].iter().any(|m| model.starts_with(m))
 }
 
-/// The `anthropic-beta` header the request needs, if any.
+/// The `anthropic-beta` header the request needs for model + enabled tools.
+#[cfg(test)]
 pub(crate) fn betas(model: &str) -> Option<&'static str> {
     falls_back(model).then_some("server-side-fallback-2026-07-01")
 }
 
+pub(crate) fn betas_with_tools(
+    model: &str,
+    anthropic_tools: &AnthropicToolsConfig,
+    desktop_active: bool,
+    act: bool,
+) -> Option<String> {
+    let mut list: Vec<&'static str> = Vec::new();
+    if falls_back(model) {
+        list.push("server-side-fallback-2026-07-01");
+    }
+    let built = provider_tools::anthropic_builtin_tools(model, anthropic_tools, (1440, 900), desktop_active, act);
+    for b in built.betas {
+        if !list.contains(&b) {
+            list.push(b);
+        }
+    }
+    (!list.is_empty()).then(|| list.join(","))
+}
+
+#[cfg(test)]
 pub(crate) fn body(
     model: &str,
     messages: &[Message],
     tools: &[Value],
     max_tokens: Tokens,
     params: &Map<String, Value>,
+) -> Value {
+    let no_builtins = AnthropicToolsConfig { web_search: false, web_fetch: false, ..AnthropicToolsConfig::default() };
+    body_with_tools(model, messages, tools, max_tokens, params, &no_builtins, (1440, 900), false, true)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn body_with_tools(
+    model: &str,
+    messages: &[Message],
+    tools: &[Value],
+    max_tokens: Tokens,
+    params: &Map<String, Value>,
+    anthropic_tools: &AnthropicToolsConfig,
+    screen: (u32, u32),
+    desktop_active: bool,
+    act: bool,
 ) -> Value {
     let system: Vec<String> = messages
         .iter()
@@ -80,8 +117,14 @@ pub(crate) fn body(
         "messages".into(),
         Value::Array(turns.into_iter().map(|(role, content)| json!({"role": role, "content": content})).collect()),
     );
-    if !tools.is_empty() {
-        body.insert("tools".into(), Value::Array(tools.iter().filter_map(tool).collect()));
+    let mut all_tools: Vec<Value> = tools.iter().filter_map(tool).collect();
+    let built = provider_tools::anthropic_builtin_tools(model, anthropic_tools, screen, desktop_active, act);
+    all_tools.extend(built.tools);
+    if !all_tools.is_empty() {
+        body.insert("tools".into(), Value::Array(all_tools));
+    }
+    if !built.mcp_servers.is_empty() {
+        body.insert("mcp_servers".into(), Value::Array(built.mcp_servers));
     }
     if adaptive(model) {
         // A readable summary for the folded "Thinking" line.
@@ -113,8 +156,9 @@ fn tool(t: &Value) -> Option<Value> {
 
 fn image_block(path: &std::path::Path) -> Value {
     match std::fs::read(path) {
-        Ok(png) => {
-            json!({"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": base64(&png)}})
+        Ok(bytes) => {
+            let mime = crate::vision::media_type_for(&bytes, path);
+            json!({"type": "image", "source": {"type": "base64", "media_type": mime, "data": base64(&bytes)}})
         }
         Err(_) => json!({"type": "text", "text": "[a screenshot that is no longer on disk]"}),
     }
@@ -144,8 +188,16 @@ fn tool_id(id: &str) -> String {
 
 fn tool_result(m: &Message) -> Value {
     let id = m.tool_call_id.as_ref().map(|i| tool_id(i.as_str())).unwrap_or_else(|| "call".into());
-    let text = m.content.text();
-    json!({"type": "tool_result", "tool_use_id": id, "content": if text.is_empty() { "(no output)".into() } else { text }})
+    match &m.content {
+        Content::Parts(parts) if parts.iter().any(|p| matches!(p, Part::Image { .. })) => {
+            let blocks = user_blocks(&m.content);
+            json!({"type": "tool_result", "tool_use_id": id, "content": blocks})
+        }
+        _ => {
+            let text = m.content.text();
+            json!({"type": "tool_result", "tool_use_id": id, "content": if text.is_empty() { "(no output)".into() } else { text }})
+        }
+    }
 }
 
 fn assistant_blocks(m: &Message) -> Vec<Value> {
@@ -192,12 +244,36 @@ pub(crate) fn feed(acc: &mut Accumulator, v: &Value) -> Result<Vec<Delta>, Strea
         }
         "content_block_start" => {
             let block = v.get("content_block").cloned().unwrap_or(json!({}));
-            if block.get("type").and_then(Value::as_str) == Some("tool_use") {
-                let id = block.get("id").and_then(Value::as_str).map(str::to_owned);
-                let name = block.get("name").and_then(Value::as_str).unwrap_or("").to_owned();
-                let slot = acc.call_at(index);
-                slot.1 = id;
-                slot.2 = name;
+            match block.get("type").and_then(Value::as_str).unwrap_or("") {
+                "tool_use" => {
+                    let id = block.get("id").and_then(Value::as_str).map(str::to_owned);
+                    let name = block.get("name").and_then(Value::as_str).unwrap_or("").to_owned();
+                    let slot = acc.call_at(index);
+                    slot.1 = id;
+                    slot.2 = name;
+                }
+                "server_tool_use" => {
+                    acc.server_inputs.insert(index, String::new());
+                    let name = block.get("name").and_then(Value::as_str).unwrap_or("");
+                    let note = match name {
+                        "web_search" => "Searching the web…".to_owned(),
+                        "web_fetch" => "Fetching webpage…".to_owned(),
+                        "code_execution" | "bash_code_execution" | "text_editor_code_execution" => {
+                            "Running Anthropic code execution…".to_owned()
+                        }
+                        "tool_search_tool_bm25" | "tool_search_tool_regex" => "Searching available tools…".to_owned(),
+                        other if !other.is_empty() => format!("Running Anthropic tool {other}…"),
+                        _ => "Running server tool…".to_owned(),
+                    };
+                    out.push(Delta::Notice(note));
+                }
+                "mcp_tool_use" => {
+                    acc.server_inputs.insert(index, String::new());
+                    let srv = block.get("server_name").and_then(Value::as_str).unwrap_or("mcp");
+                    let name = block.get("name").and_then(Value::as_str).unwrap_or("tool");
+                    out.push(Delta::Notice(format!("Calling MCP tool {srv}/{name}…")));
+                }
+                _ => {}
             }
             acc.raw.insert(index, block);
         }
@@ -229,16 +305,52 @@ pub(crate) fn feed(acc: &mut Accumulator, v: &Value) -> Result<Vec<Delta>, Strea
                     let s = delta.get("signature").and_then(Value::as_str).unwrap_or("");
                     append(block, "signature", s);
                 }
+                "citations_delta" => {
+                    if let Some(cit) = delta.get("citation") {
+                        let arr = block
+                            .as_object_mut()
+                            .map(|o| o.entry("citations").or_insert_with(|| json!([])))
+                            .and_then(Value::as_array_mut);
+                        if let Some(arr) = arr {
+                            arr.push(cit.clone());
+                        }
+                    }
+                }
                 "input_json_delta" => {
                     let s = delta.get("partial_json").and_then(Value::as_str).unwrap_or("").to_owned();
-                    acc.call_at(index).3.push_str(&s);
+                    if let Some(buf) = acc.server_inputs.get_mut(&index) {
+                        buf.push_str(&s);
+                    } else {
+                        acc.call_at(index).3.push_str(&s);
+                    }
                 }
                 _ => {}
             }
         }
         "content_block_stop" => {
-            // A call's input, whole: into its block as JSON for the replay.
-            if let Some(slot) = acc.calls.iter().find(|c| c.0 == index) {
+            if let Some(raw_json) = acc.server_inputs.remove(&index) {
+                let input: Value = if raw_json.trim().is_empty() {
+                    json!({})
+                } else {
+                    serde_json::from_str(&raw_json).ok().filter(Value::is_object).unwrap_or(json!({}))
+                };
+                if let Some(block) = acc.raw.get_mut(&index) {
+                    if !raw_json.trim().is_empty() {
+                        block["input"] = input.clone();
+                    }
+                    let name = block.get("name").and_then(Value::as_str).unwrap_or("");
+                    if name == "web_search"
+                        && let Some(q) = input.get("query").and_then(Value::as_str).filter(|q| !q.is_empty())
+                    {
+                        out.push(Delta::Notice(format!("Searched the web: {q}")));
+                    } else if name == "web_fetch"
+                        && let Some(u) = input.get("url").and_then(Value::as_str).filter(|u| !u.is_empty())
+                    {
+                        out.push(Delta::Notice(format!("Fetched {u}")));
+                    }
+                }
+            } else if let Some(slot) = acc.calls.iter().find(|c| c.0 == index) {
+                // A call's input, whole: into its block as JSON for the replay.
                 let input: Value = if slot.3.trim().is_empty() {
                     json!({})
                 } else {
@@ -253,7 +365,8 @@ pub(crate) fn feed(acc: &mut Accumulator, v: &Value) -> Result<Vec<Delta>, Strea
             if let Some(reason) = v.pointer("/delta/stop_reason").and_then(Value::as_str) {
                 acc.reply.finish_reason = Some(
                     match reason {
-                        "end_turn" | "stop_sequence" | "pause_turn" => "stop",
+                        "end_turn" | "stop_sequence" => "stop",
+                        "pause_turn" => "pause_turn",
                         "tool_use" => "tool_calls",
                         "max_tokens" | "model_context_window_exceeded" => "length",
                         other => other,
@@ -417,5 +530,64 @@ mod tests {
             .feed(&json!({"type": "error", "error": {"type": "overloaded_error", "message": "Overloaded"}}))
             .expect_err("a failure");
         assert_eq!(e.status, 529);
+    }
+
+    #[test]
+    fn server_tools_citations_and_pause_turn_stream_cleanly() {
+        let mut cfg = AnthropicToolsConfig::default();
+        cfg.web_search = true;
+        cfg.web_fetch = true;
+        cfg.code_execution = true;
+        cfg.bash = true;
+        let msgs = vec![Message::system("Help."), Message::user("Research WoW Forever")];
+        let b = body_with_tools(
+            "claude-sonnet-5-5",
+            &msgs,
+            &[schema()],
+            Tokens(4096),
+            &Map::new(),
+            &cfg,
+            (1440, 900),
+            false,
+            true,
+        );
+        let types: Vec<&str> = b["tools"].as_array().unwrap().iter().filter_map(|t| t["type"].as_str()).collect();
+        assert!(types.contains(&"web_search_20250305"));
+        assert!(types.contains(&"web_fetch_20250910"));
+        assert!(types.contains(&"code_execution_20260120"));
+        assert!(types.contains(&"bash_20250124"));
+        let beta = betas_with_tools("claude-sonnet-5-5", &cfg, false, true).unwrap();
+        assert!(beta.contains("server-side-fallback-2026-07-01"));
+        assert!(beta.contains("web-fetch-2025-09-10"));
+        assert!(beta.contains("code-execution-web-tools-2026-02-09"));
+
+        let mut acc = Accumulator::new(Wire::Anthropic, Instant::now());
+        let events = [
+            json!({"type": "content_block_start", "index": 0, "content_block": {"type": "server_tool_use", "id": "srvtoolu_1", "name": "web_search", "input": {}}}),
+            json!({"type": "content_block_delta", "index": 0, "delta": {"type": "input_json_delta", "partial_json": "{\"query\":\"WoW Forever legacy\"}"}}),
+            json!({"type": "content_block_stop", "index": 0}),
+            json!({"type": "content_block_start", "index": 1, "content_block": {"type": "web_search_tool_result", "tool_use_id": "srvtoolu_1", "content": []}}),
+            json!({"type": "content_block_stop", "index": 1}),
+            json!({"type": "content_block_start", "index": 2, "content_block": {"type": "text", "text": ""}}),
+            json!({"type": "content_block_delta", "index": 2, "delta": {"type": "citations_delta", "citation": {"type": "web_search_result_location", "url": "https://example.com"}}}),
+            json!({"type": "content_block_delta", "index": 2, "delta": {"type": "text_delta", "text": "Found it."}}),
+            json!({"type": "content_block_stop", "index": 2}),
+            json!({"type": "message_delta", "delta": {"stop_reason": "pause_turn"}}),
+        ];
+        let mut notices = Vec::new();
+        for e in &events {
+            for d in acc.feed(e).unwrap() {
+                if let Delta::Notice(n) = d {
+                    notices.push(n);
+                }
+            }
+        }
+        let r = acc.finish();
+        assert!(r.calls.is_empty(), "server_tool_use must not enter client calls");
+        assert_eq!(r.finish_reason.as_deref(), Some("pause_turn"));
+        assert!(notices.iter().any(|n| n.contains("WoW Forever legacy")), "{notices:?}");
+        let raw = r.raw.unwrap();
+        assert_eq!(raw[0]["input"]["query"], "WoW Forever legacy");
+        assert_eq!(raw[2]["citations"][0]["url"], "https://example.com");
     }
 }

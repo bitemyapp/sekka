@@ -7,11 +7,13 @@
 //! over between steps without OpenAI keeping it.
 
 use serde_json::{Map, Value, json};
+use tasuke_models::OpenAiToolsConfig;
 
 use crate::chat::{Content, Message, Part, Role};
 use crate::ids::Tokens;
 use crate::llm::{Accumulator, Delta, StreamFailure, base64};
 use crate::provider::Wire;
+use crate::provider_tools;
 
 /// Output room: reasoning comes out of it.
 const MAX_OUTPUT_TOKENS: u64 = 32_000;
@@ -23,12 +25,54 @@ fn reasons(model: &str) -> bool {
         || (model.starts_with('o') && model[1..].starts_with(|c: char| c.is_ascii_digit()))
 }
 
+#[cfg(test)]
 pub(crate) fn body(
     model: &str,
     messages: &[Message],
     tools: &[Value],
     max_tokens: Tokens,
     params: &Map<String, Value>,
+) -> Value {
+    let no_builtins = OpenAiToolsConfig { web_search: false, ..OpenAiToolsConfig::default() };
+    body_with_tools(model, messages, tools, max_tokens, params, false, &no_builtins, (1440, 900), false, true)
+}
+
+#[cfg(test)]
+pub(crate) fn body_with_options(
+    model: &str,
+    messages: &[Message],
+    tools: &[Value],
+    max_tokens: Tokens,
+    params: &Map<String, Value>,
+    subscription_sharing: bool,
+) -> Value {
+    let no_builtins = OpenAiToolsConfig { web_search: false, ..OpenAiToolsConfig::default() };
+    body_with_tools(
+        model,
+        messages,
+        tools,
+        max_tokens,
+        params,
+        subscription_sharing,
+        &no_builtins,
+        (1440, 900),
+        false,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn body_with_tools(
+    model: &str,
+    messages: &[Message],
+    tools: &[Value],
+    max_tokens: Tokens,
+    params: &Map<String, Value>,
+    subscription_sharing: bool,
+    openai_tools: &OpenAiToolsConfig,
+    screen: (u32, u32),
+    desktop_active: bool,
+    act: bool,
 ) -> Value {
     let instructions: Vec<String> = messages
         .iter()
@@ -45,11 +89,17 @@ pub(crate) fn body(
                     input.push(json!({"role": "user", "content": content}));
                 }
             }
-            Role::Tool => input.push(json!({
-                "type": "function_call_output",
-                "call_id": m.tool_call_id.as_ref().map(|i| i.as_str()).unwrap_or("call"),
-                "output": m.content.text(),
-            })),
+            Role::Tool => {
+                if let Some(wire_out) = &m.wire_output {
+                    input.push(wire_out.clone());
+                } else {
+                    input.push(json!({
+                        "type": "function_call_output",
+                        "call_id": m.tool_call_id.as_ref().map(|i| i.as_str()).unwrap_or("call"),
+                        "output": m.content.text(),
+                    }));
+                }
+            }
             Role::Assistant => input.extend(assistant_items(m)),
             Role::System => unreachable!("filtered"),
         }
@@ -62,18 +112,34 @@ pub(crate) fn body(
     body.insert("input".into(), Value::Array(input));
     body.insert("stream".into(), json!(true));
     body.insert("store".into(), json!(false));
-    body.insert("max_output_tokens".into(), json!(max_tokens.0.max(MAX_OUTPUT_TOKENS)));
-    if !tools.is_empty() {
-        body.insert("tools".into(), Value::Array(tools.iter().filter_map(tool).collect()));
+    // OpenAI's ChatGPT subscription token-sharing route rejects `max_output_tokens`
+    // (`subscription_sharing_unsupported_capability`); omit it for OAuth plan usage.
+    if !subscription_sharing {
+        body.insert("max_output_tokens".into(), json!(max_tokens.0.max(MAX_OUTPUT_TOKENS)));
+    }
+    let mut all_tools: Vec<Value> = tools.iter().filter_map(tool).collect();
+    let (builtins, extra_includes) = provider_tools::openai_builtin_tools(openai_tools, screen, desktop_active, act);
+    all_tools.extend(builtins);
+    if !all_tools.is_empty() {
+        body.insert("tools".into(), Value::Array(all_tools));
         body.insert("parallel_tool_calls".into(), json!(true));
     }
+    let mut includes: Vec<&str> = Vec::new();
     if reasons(model) {
         let mut reasoning = json!({"summary": "auto"});
         if let Some(effort) = params.get("effort").and_then(Value::as_str) {
             reasoning["effort"] = json!(effort);
         }
         body.insert("reasoning".into(), reasoning);
-        body.insert("include".into(), json!(["reasoning.encrypted_content"]));
+        includes.push("reasoning.encrypted_content");
+    }
+    for inc in extra_includes {
+        if !includes.contains(&inc) {
+            includes.push(inc);
+        }
+    }
+    if !includes.is_empty() {
+        body.insert("include".into(), json!(includes));
     }
     Value::Object(body)
 }
@@ -100,8 +166,9 @@ fn user_content(content: &Content) -> Vec<Value> {
                 Part::Text { text } if text.is_empty() => None,
                 Part::Text { text } => Some(json!({"type": "input_text", "text": text})),
                 Part::Image { path } => Some(match std::fs::read(path) {
-                    Ok(png) => {
-                        json!({"type": "input_image", "image_url": format!("data:image/png;base64,{}", base64(&png))})
+                    Ok(bytes) => {
+                        let mime = crate::vision::media_type_for(&bytes, path);
+                        json!({"type": "input_image", "image_url": format!("data:{mime};base64,{}", base64(&bytes))})
                     }
                     Err(_) => json!({"type": "input_text", "text": "[a screenshot that is no longer on disk]"}),
                 }),
@@ -113,13 +180,18 @@ fn user_content(content: &Content) -> Vec<Value> {
 fn assistant_items(m: &Message) -> Vec<Value> {
     if let Some(raw) = m.raw.as_ref().filter(|r| r.wire == Wire::Responses) {
         // Unstored items can't be referred to by id; they go back whole.
+        // Preserve `id` on `mcp_approval_request` because `mcp_approval_response`
+        // references it via `approval_request_id`.
         return raw
             .items
             .iter()
             .map(|item| {
                 let mut item = item.clone();
                 if let Some(o) = item.as_object_mut() {
-                    o.remove("id");
+                    let kind = o.get("type").and_then(Value::as_str).unwrap_or("");
+                    if kind != "mcp_approval_request" {
+                        o.remove("id");
+                    }
                     o.remove("status");
                 }
                 item
@@ -145,10 +217,26 @@ pub(crate) fn feed(acc: &mut Accumulator, v: &Value) -> Result<Vec<Delta>, Strea
     match v.get("type").and_then(Value::as_str).unwrap_or("") {
         "response.output_item.added" => {
             let item = v.get("item").cloned().unwrap_or(json!({}));
-            if item.get("type").and_then(Value::as_str) == Some("function_call") {
-                let slot = acc.call_at(index);
-                slot.1 = item.get("call_id").and_then(Value::as_str).map(str::to_owned);
-                slot.2 = item.get("name").and_then(Value::as_str).unwrap_or("").to_owned();
+            match item.get("type").and_then(Value::as_str).unwrap_or("") {
+                "function_call" => {
+                    let slot = acc.call_at(index);
+                    slot.1 = item.get("call_id").and_then(Value::as_str).map(str::to_owned);
+                    slot.2 = item.get("name").and_then(Value::as_str).unwrap_or("").to_owned();
+                }
+                "web_search_call" => out.push(Delta::Notice("Searching the web…".into())),
+                "code_interpreter_call" => out.push(Delta::Notice("Running Python in OpenAI code interpreter…".into())),
+                "image_generation_call" => out.push(Delta::Notice("Generating image…".into())),
+                "file_search_call" => out.push(Delta::Notice("Searching OpenAI file stores…".into())),
+                "mcp_call" => {
+                    let srv = item.get("server_label").and_then(Value::as_str).unwrap_or("mcp");
+                    let name = item.get("name").and_then(Value::as_str).unwrap_or("tool");
+                    out.push(Delta::Notice(format!("Calling MCP tool {srv}/{name}…")));
+                }
+                "mcp_list_tools" => {
+                    let srv = item.get("server_label").and_then(Value::as_str).unwrap_or("mcp");
+                    out.push(Delta::Notice(format!("Listing tools on MCP server {srv}…")));
+                }
+                _ => {}
             }
         }
         "response.output_text.delta" => {
@@ -174,17 +262,93 @@ pub(crate) fn feed(acc: &mut Accumulator, v: &Value) -> Result<Vec<Delta>, Strea
         }
         "response.output_item.done" => {
             let item = v.get("item").cloned().unwrap_or(json!({}));
-            if item.get("type").and_then(Value::as_str) == Some("function_call") {
-                let slot = acc.call_at(index);
-                if let Some(id) = item.get("call_id").and_then(Value::as_str) {
-                    slot.1 = Some(id.to_owned());
+            match item.get("type").and_then(Value::as_str).unwrap_or("") {
+                "function_call" => {
+                    let slot = acc.call_at(index);
+                    if let Some(id) = item.get("call_id").and_then(Value::as_str) {
+                        slot.1 = Some(id.to_owned());
+                    }
+                    if let Some(name) = item.get("name").and_then(Value::as_str) {
+                        slot.2 = name.to_owned();
+                    }
+                    if let Some(args) = item.get("arguments").and_then(Value::as_str) {
+                        slot.3 = args.to_owned();
+                    }
                 }
-                if let Some(name) = item.get("name").and_then(Value::as_str) {
-                    slot.2 = name.to_owned();
+                "local_shell_call" => {
+                    let slot = acc.call_at(index);
+                    slot.1 = item
+                        .get("call_id")
+                        .or_else(|| item.get("id"))
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                    slot.2 = "__openai_local_shell".into();
+                    slot.3 = item.get("action").cloned().unwrap_or(json!({})).to_string();
                 }
-                if let Some(args) = item.get("arguments").and_then(Value::as_str) {
-                    slot.3 = args.to_owned();
+                "shell_call" => {
+                    let done_on_server = item.get("status").and_then(Value::as_str) == Some("completed")
+                        && item.get("outputs").is_some();
+                    if done_on_server {
+                        out.push(Delta::Notice("Ran OpenAI hosted container shell.".into()));
+                    } else if let Some(action) = item.get("action") {
+                        let slot = acc.call_at(index);
+                        slot.1 = item
+                            .get("call_id")
+                            .or_else(|| item.get("id"))
+                            .and_then(Value::as_str)
+                            .map(str::to_owned);
+                        slot.2 = "__openai_shell".into();
+                        slot.3 = action.to_string();
+                    }
                 }
+                "apply_patch_call" => {
+                    let slot = acc.call_at(index);
+                    slot.1 = item
+                        .get("call_id")
+                        .or_else(|| item.get("id"))
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                    slot.2 = "__openai_apply_patch".into();
+                    slot.3 = item.get("operation").cloned().unwrap_or(json!({})).to_string();
+                }
+                "computer_call" => {
+                    let slot = acc.call_at(index);
+                    slot.1 = item
+                        .get("call_id")
+                        .or_else(|| item.get("id"))
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                    slot.2 = "__openai_computer".into();
+                    slot.3 = item.get("action").cloned().unwrap_or(json!({})).to_string();
+                }
+                "mcp_approval_request" => {
+                    let slot = acc.call_at(index);
+                    slot.1 = item.get("id").and_then(Value::as_str).map(str::to_owned);
+                    slot.2 = "__openai_mcp_approval".into();
+                    slot.3 = json!({
+                        "server_label": item.get("server_label").and_then(Value::as_str).unwrap_or("mcp"),
+                        "name": item.get("name").and_then(Value::as_str).unwrap_or("tool"),
+                        "arguments": item.get("arguments").and_then(Value::as_str).unwrap_or(""),
+                    })
+                    .to_string();
+                }
+                "web_search_call" => {
+                    if let Some(q) = item
+                        .pointer("/action/query")
+                        .or_else(|| item.pointer("/action/queries/0"))
+                        .and_then(Value::as_str)
+                        .filter(|q| !q.is_empty())
+                    {
+                        out.push(Delta::Notice(format!("Searched the web: {q}")));
+                    }
+                }
+                "image_generation_call" => {
+                    if let Some(b64) = item.get("result").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                        let id = item.get("id").and_then(Value::as_str).unwrap_or("img").to_owned();
+                        acc.reply.generated_images.push((id, b64.to_owned()));
+                    }
+                }
+                _ => {}
             }
             acc.raw.insert(index, item);
         }
@@ -227,13 +391,31 @@ pub(crate) fn feed(acc: &mut Accumulator, v: &Value) -> Result<Vec<Delta>, Strea
 fn failure(e: &Value) -> StreamFailure {
     let code = e.get("code").and_then(Value::as_str).unwrap_or("");
     let status = match code {
-        "rate_limit_exceeded" | "insufficient_quota" => 429,
+        "rate_limit_exceeded" | "insufficient_quota" | "subscription_sharing_usage_limit_exceeded" => 429,
+        "subscription_sharing_usage_unavailable" | "subscription_sharing_user_unavailable" => 503,
         "server_error" => 500,
-        "invalid_api_key" => 401,
-        "context_length_exceeded" => 400,
+        "invalid_api_key" | "subscription_sharing_invalid_user" => 401,
+        "subscription_sharing_user_not_eligible"
+        | "subscription_sharing_route_not_supported"
+        | "chatpass_v2_scope_not_authorized"
+        | "chatpass_v2_invalid_authorization_context" => 403,
+        "context_length_exceeded" | "subscription_sharing_unsupported_capability" => 400,
         _ => 500,
     };
-    let message = e.get("message").and_then(Value::as_str).filter(|m| !m.is_empty()).unwrap_or(code).to_owned();
+    let base = e.get("message").and_then(Value::as_str).filter(|m| !m.is_empty()).unwrap_or(code).to_owned();
+    let message = match code {
+        "subscription_sharing_usage_limit_exceeded" => {
+            format!("ChatGPT plan usage limit reached ({code}): {base} — check ChatGPT Settings → Usage.")
+        }
+        "subscription_sharing_unsupported_capability" => {
+            if let Some(param) = e.get("param").and_then(Value::as_str).filter(|p| !p.is_empty()) {
+                format!("{code} ({param}): {base}")
+            } else {
+                format!("{code}: {base}")
+            }
+        }
+        _ => base,
+    };
     StreamFailure { status, message }
 }
 
@@ -327,5 +509,66 @@ mod tests {
             .feed(&json!({"type": "response.failed", "response": {"error": {"code": "rate_limit_exceeded", "message": "Slow down"}}}))
             .expect_err("a failure");
         assert_eq!((e.status, e.message.as_str()), (429, "Slow down"));
+    }
+
+    #[test]
+    fn chatgpt_subscription_body_omits_max_output_tokens() {
+        let msgs = vec![Message::system("Be helpful."), Message::user("Hi")];
+        let b = body_with_options("gpt-6.2-sol", &msgs, &[schema()], Tokens(8192), &Map::new(), true);
+        assert!(b.get("max_output_tokens").is_none(), "subscription route rejects max_output_tokens");
+        assert_eq!(b["store"], false);
+        assert_eq!(b["stream"], true);
+        assert_eq!(b["instructions"], "Be helpful.");
+    }
+
+    #[test]
+    fn openai_builtin_tools_stream_and_replay_wire_outputs() {
+        let mut cfg = OpenAiToolsConfig::default();
+        cfg.web_search = true;
+        cfg.code_interpreter = true;
+        cfg.apply_patch = true;
+        cfg.local_shell = true;
+        let msgs = vec![
+            Message::system("Help."),
+            Message::user("Search and patch"),
+            Message::tool_with_wire(
+                CallId::new("call_p1"),
+                "Patched.",
+                json!({"type": "apply_patch_call_output", "call_id": "call_p1", "status": "completed", "output": "Patched."}),
+            ),
+        ];
+        let b = body_with_tools("gpt-6-luna", &msgs, &[schema()], Tokens(4096), &Map::new(), false, &cfg, (1440, 900), false, true);
+        let types: Vec<&str> = b["tools"].as_array().unwrap().iter().filter_map(|t| t["type"].as_str()).collect();
+        assert!(types.contains(&"web_search"));
+        assert!(types.contains(&"code_interpreter"));
+        assert!(types.contains(&"local_shell"));
+        assert!(types.contains(&"apply_patch"));
+        let inc = b["include"].as_array().unwrap();
+        assert!(inc.contains(&json!("web_search_call.action.sources")));
+        assert!(inc.contains(&json!("code_interpreter_call.outputs")));
+        assert_eq!(b["input"][1]["type"], "apply_patch_call_output");
+
+        let mut acc = Accumulator::new(Wire::Responses, Instant::now());
+        let events = [
+            json!({"type": "response.output_item.added", "output_index": 0, "item": {"type": "web_search_call", "id": "ws_1"}}),
+            json!({"type": "response.output_item.done", "output_index": 0, "item": {"type": "web_search_call", "id": "ws_1", "action": {"type": "search", "query": "WoW Forever legacy points"}}}),
+            json!({"type": "response.output_item.done", "output_index": 1, "item": {"type": "apply_patch_call", "call_id": "call_p2", "operation": {"type": "update_file", "path": "a.txt", "diff": "@@\n-a\n+b\n"}}}),
+            json!({"type": "response.output_item.done", "output_index": 2, "item": {"type": "image_generation_call", "id": "ig_1", "result": "iVBORw0KGgo="}}),
+            json!({"type": "response.completed", "response": {"usage": {"input_tokens": 100, "output_tokens": 20}}}),
+        ];
+        let mut notices = Vec::new();
+        for e in &events {
+            for d in acc.feed(e).unwrap() {
+                if let Delta::Notice(n) = d {
+                    notices.push(n);
+                }
+            }
+        }
+        let r = acc.finish();
+        assert!(notices.iter().any(|n| n.contains("WoW Forever legacy points")), "{notices:?}");
+        assert_eq!(r.calls.len(), 1);
+        assert_eq!(r.calls[0].name, "__openai_apply_patch");
+        assert_eq!(r.calls[0].id.as_str(), "call_p2");
+        assert_eq!(r.generated_images.len(), 1);
     }
 }

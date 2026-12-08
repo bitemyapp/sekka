@@ -4,16 +4,14 @@
 //! and the origins a person can hide.
 
 use aizome_kit::prelude::*;
-use aizome_kit::widgets::layout::column as column_of;
+use aizome_kit::widgets::layout::{column as column_of, row as row_of};
 use aizome_kit::{column, row};
 
 use tasuke_models::{Bytes, CloudModelRef, CloudProvider, ModelId};
 
-use super::bar;
+use super::{WIDE, bar};
 use crate::app::{Account, Msg, Page, Tasuke};
 use crate::models::{self, Card, Device, DeviceKind, Install, Section, size};
-
-const WIDE: f64 = 860.0;
 
 pub fn view(app: &Tasuke) -> Element<Msg> {
     let header = row![
@@ -30,7 +28,7 @@ pub fn view(app: &Tasuke) -> Element<Msg> {
         ]
         .spacing(4.0)
         .width(Fill),
-        button("Compare All").icon(Icon::ChartBar).on_press(Msg::Show(Page::Compare)),
+        button("Compare all").icon(Icon::ChartBar).on_press(Msg::Show(Page::Compare)),
     ]
     .spacing(16.0)
     .align(Align::Start);
@@ -152,17 +150,18 @@ fn section(app: &Tasuke, s: &Section) -> Element<Msg> {
         .spacing(2.0)
         .into(),
     ];
-    match s.cards.split_first() {
-        None => {
-            parts.push(text("Nothing in the catalog fits this computer for this.").size(12.5).role(Role::Text3).into())
+    if s.cards.is_empty() {
+        parts.push(text("Nothing in the catalog fits this computer for this.").size(12.5).role(Role::Text3).into());
+    } else {
+        let lead = s.cards.iter().take_while(|c| c.curated).count().max(1);
+        let (recommended, rest) = s.cards.split_at(lead);
+        for c in recommended {
+            parts.push(card(app, c, true));
         }
-        Some((first, rest)) => {
-            parts.push(card(app, first, true));
-            if !rest.is_empty() {
-                parts.push(aizome_kit::caption(format!("Also fits · {}", rest.len())));
-                for c in rest {
-                    parts.push(card(app, c, false));
-                }
+        if !rest.is_empty() {
+            parts.push(aizome_kit::caption(format!("Also fits · {}", rest.len())));
+            for c in rest {
+                parts.push(card(app, c, false));
             }
         }
     }
@@ -186,7 +185,7 @@ pub(crate) fn install_actions(id: &ModelId, install: &Install, in_use: bool, dow
             button(format!("Download · {}", size(download))).icon(Icon::Download).on_press(Msg::Download(id)).into()
         }
         Install::Partial { have, total } => column![
-            button("Resume Download").icon(Icon::Download).on_press(Msg::Download(id.clone())),
+            button("Resume download").icon(Icon::Download).on_press(Msg::Download(id.clone())),
             text(format!("{} of {} here", size(*have), size(*total))).size(11.0).role(Role::Text3),
         ]
         .spacing(3.0)
@@ -201,12 +200,22 @@ pub(crate) fn install_actions(id: &ModelId, install: &Install, in_use: bool, dow
             row![toggle, button("Cancel").on_press(Msg::CancelDownload)].spacing(6.0).into()
         }
         Install::Installed if in_use => {
-            row![tag("In use", Role::Success), button("Remove").on_press(Msg::Remove(id))].spacing(8.0).into()
+            row![
+                button("In use").compact().selected(true).enabled(false),
+                button("Remove").compact().on_press(Msg::Remove(id)),
+            ]
+            .spacing(6.0)
+            .align(Align::Center)
+            .into()
         }
         Install::Installed => {
-            row![button("Use").primary().on_press(Msg::Use(id.clone())), button("Remove").on_press(Msg::Remove(id))]
-                .spacing(6.0)
-                .into()
+            row![
+                button("Use").primary().compact().on_press(Msg::Use(id.clone())),
+                button("Remove").compact().on_press(Msg::Remove(id)),
+            ]
+            .spacing(6.0)
+            .align(Align::Center)
+            .into()
         }
     }
 }
@@ -266,12 +275,11 @@ fn card(app: &Tasuke, c: &Card, first: bool) -> Element<Msg> {
     if let Some(why) = &c.why {
         parts.push(text(why.clone()).size(12.5).role(Role::Text2).wrap().line_height(1.4).into());
     }
-    let notes: Vec<Element<Msg>> = c
+    let always_notes: Vec<Element<Msg>> = c
         .incidents
         .iter()
         .map(|i| (Icon::TriangleAlert, Role::Warning, i.clone()))
         .chain(c.licence_note.iter().map(|n| (Icon::Info, Role::Text3, n.clone())))
-        .chain(c.notes.iter().map(|n| (Icon::Dot, Role::Text3, n.clone())))
         .map(|(g, r, n)| {
             row![super::lead(icon(g).size(13.0).role(r)), text(n).size(12.0).role(Role::Text2).wrap().line_height(1.4)]
                 .spacing(6.0)
@@ -279,8 +287,39 @@ fn card(app: &Tasuke, c: &Card, first: bool) -> Element<Msg> {
                 .into()
         })
         .collect();
-    if !notes.is_empty() {
-        parts.push(column_of(notes).spacing(4.0).width(Fill).into());
+    if !always_notes.is_empty() {
+        parts.push(column_of(always_notes).spacing(4.0).width(Fill).into());
+    }
+    if !c.notes.is_empty() {
+        let open = app.expanded_model_notes.contains(&c.id.0);
+        let toggle_id = c.id.0.clone();
+        let opener = mouse_area(
+            row![
+                icon(if open { Icon::ChevronDown } else { Icon::ChevronRight }).size(13.0).role(Role::Faint),
+                text("More about this model").size(12.0).role(Role::Text3),
+            ]
+            .spacing(5.0)
+            .align(Align::Center),
+        )
+        .on_press(Msg::ToggleModelNotes(toggle_id))
+        .cursor(aizome_kit::sidestep_ui::Cursor::Pointer);
+        parts.push(opener.into());
+        if open {
+            let extra: Vec<Element<Msg>> = c
+                .notes
+                .iter()
+                .map(|n| {
+                    row![
+                        super::lead(icon(Icon::Dot).size(13.0).role(Role::Text3)),
+                        text(n.clone()).size(12.0).role(Role::Text2).wrap().line_height(1.4),
+                    ]
+                    .spacing(6.0)
+                    .align(Align::Start)
+                    .into()
+                })
+                .collect();
+            parts.push(container(column_of(extra).spacing(4.0).width(Fill)).padding([0.0, 0.0, 0.0, 12.0]).width(Fill).into());
+        }
     }
     if let Some(m) = &c.measured {
         parts.push(text(format!("Measured at {m}.")).size(11.0).role(Role::Text3).into());
@@ -310,10 +349,59 @@ fn accounts(app: &Tasuke) -> Element<Msg> {
             Account::Connected { hint, from_env: true } => {
                 (format!("Connected · key {hint}, from {}", p.env_var()), Role::Text2)
             }
+            Account::Subscription { label, plan_usage: true, api_key_hint: Some(hint) } => {
+                (format!("Connected · ChatGPT subscription ({label}) · API key {hint}"), Role::Text2)
+            }
+            Account::Subscription { label, plan_usage: true, api_key_hint: None } => {
+                (format!("Connected · ChatGPT subscription ({label})"), Role::Text2)
+            }
+            Account::Subscription { label, plan_usage: false, .. } => {
+                (format!("Signed in ({label}) · ChatGPT plan usage not enabled"), Role::Warning)
+            }
         };
         let control: Element<Msg> = match account {
             Account::Connected { from_env: false, .. } => button("Disconnect").on_press(Msg::Disconnect(p)).into(),
             Account::Connected { from_env: true, .. } => space(0.0),
+            Account::Subscription { plan_usage: true, api_key_hint, .. } => {
+                let mut btns: Vec<Element<Msg>> = Vec::new();
+                if api_key_hint.is_none() {
+                    btns.push(
+                        button("API key…").icon(Icon::KeyRound).compact().on_press(Msg::Connect(p, None)).into(),
+                    );
+                } else {
+                    btns.push(
+                        button("Remove API key")
+                            .compact()
+                            .on_press(Msg::RemoveApiKey(p))
+                            .tooltip("Remove only the stored Platform API key; keeps your ChatGPT sign-in")
+                            .into(),
+                    );
+                }
+                btns.push(
+                    button("Usage & limits")
+                        .icon(Icon::ExternalLink)
+                        .compact()
+                        .on_press(Msg::OpenLink(tasuke_models::chatgpt::CHATGPT_USAGE_SETTINGS_URL.into()))
+                        .into(),
+                );
+                btns.push(
+                    button("Sign out")
+                        .on_press(Msg::Disconnect(p))
+                        .tooltip("Sign out of your ChatGPT subscription (keeps any stored API key)")
+                        .into(),
+                );
+                row_of(btns).spacing(6.0).into()
+            }
+            Account::Subscription { plan_usage: false, api_key_hint, .. } => {
+                let mut btns: Vec<Element<Msg>> = vec![
+                    button("Enable plan usage").primary().compact().on_press(Msg::ConnectChatGpt(true)).into(),
+                ];
+                if api_key_hint.is_some() {
+                    btns.push(button("Remove API key").compact().on_press(Msg::RemoveApiKey(p)).into());
+                }
+                btns.push(button("Sign out").on_press(Msg::Disconnect(p)).into());
+                row_of(btns).spacing(6.0).into()
+            }
             _ => button("Connect…").icon(Icon::Cloud).on_press(Msg::Connect(p, None)).into(),
         };
         blocks.push(
@@ -332,10 +420,12 @@ fn accounts(app: &Tasuke) -> Element<Msg> {
         if !account.connected() {
             continue;
         }
+        let mut shown_ids: std::collections::HashSet<&str> = std::collections::HashSet::new();
         for c in models.catalog.cloud.iter().filter(|c| c.provider == p) {
+            shown_ids.insert(c.id.as_str());
             let r = CloudModelRef { provider: p, id: c.id.clone() };
             let use_it: Element<Msg> = if models.cloud.as_ref() == Some(&r) {
-                tag("In use", Role::Success)
+                button("In use").compact().selected(true).enabled(false).into()
             } else {
                 button("Use").compact().on_press(Msg::UseCloud(r.clone())).into()
             };
@@ -357,6 +447,36 @@ fn accounts(app: &Tasuke) -> Element<Msg> {
                 .into(),
             );
         }
+        if p == CloudProvider::OpenAi {
+            for m in &models.openai_models {
+                if shown_ids.contains(m.id.as_str()) {
+                    continue;
+                }
+                let r = CloudModelRef { provider: p, id: m.id.clone() };
+                let use_it: Element<Msg> = if models.cloud.as_ref() == Some(&r) {
+                    button("In use").compact().selected(true).enabled(false).into()
+                } else {
+                    button("Use").compact().on_press(Msg::UseCloud(r.clone())).into()
+                };
+                let mut facts = String::from("Available on your OpenAI plan");
+                if let Some(s) = models.speeds.get(&r.key()) {
+                    facts.push_str(&format!(" · {:.0} tokens/s, timed here", s.decode));
+                }
+                blocks.push(
+                    row![
+                        space(26.0),
+                        text(m.name.clone()).size(12.5),
+                        text(facts).size(12.0).role(Role::Text3),
+                        spacer(),
+                        use_it,
+                    ]
+                    .spacing(10.0)
+                    .align(Align::Center)
+                    .width(Fill)
+                    .into(),
+                );
+            }
+        }
     }
     blocks.push(
         row![
@@ -365,7 +485,7 @@ fn accounts(app: &Tasuke) -> Element<Msg> {
                 "Optional. With your own account, Tasuke can use a Claude or GPT model instead of one on this \
                  computer: worth it when this computer is too small for a good one. While one is in use, what you \
                  ask and what Tasuke sees while it works is sent to its company, which bills your account. Compare \
-                 All shows how each did, and times any of them here."
+                 all shows how each did, and times any of them here."
             )
             .size(12.0)
             .role(Role::Text3)

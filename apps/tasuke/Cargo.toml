@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/tasuke-models",
     "crates/tasuke-agent",
+    "crates/tasuke-daemon",
     "tasuke-cli",
     "tasuke-helper",
 ]
@@ -17,6 +18,7 @@ rust-version = "1.90"
 [workspace.dependencies]
 tasuke-models = { path = "crates/tasuke-models" }
 tasuke-agent = { path = "crates/tasuke-agent" }
+tasuke-daemon = { path = "crates/tasuke-daemon" }
 anyhow = "1"
 thiserror = "2"
 serde = { version = "1", features = ["derive"] }
@@ -27,6 +29,9 @@ ureq = "3"
 sha2 = "0.10"
 log = "0.4"
 png = "0.18"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+rusqlite = { version = "0.40", features = ["bundled", "hooks", "limits", "backup", "functions"] }
+regex = "1"
 similar = "2"
 
 [profile.release]

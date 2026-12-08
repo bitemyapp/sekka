@@ -7,7 +7,7 @@ use aizome_kit::widgets::layout::column as column_of;
 use aizome_kit::{column, row};
 use tasuke_models::CloudProvider;
 
-use crate::app::{Connect, ConnectStep, Msg, Tasuke};
+use crate::app::{Account, Connect, ConnectStep, Msg, Tasuke};
 
 const WIDTH: f64 = 500.0;
 
@@ -33,12 +33,12 @@ fn step(n: u32, body: Element<Msg>) -> Element<Msg> {
 pub fn view(app: &Tasuke, c: &Connect) -> Element<Msg> {
     let p = c.provider;
     let company = p.company();
-    let checking = c.step == ConnectStep::Checking;
-    let picker = segmented(["Claude · Anthropic", "OpenAI"], CloudProvider::ALL.iter().position(|q| *q == p))
+    let busy = matches!(c.step, ConnectStep::Checking | ConnectStep::WaitingBrowser);
+    let picker = segmented(["Claude · Anthropic", "GPT · OpenAI"], CloudProvider::ALL.iter().position(|q| *q == p))
         .on_select(|i| Msg::ConnectProvider(CloudProvider::ALL[i.min(1)]))
-        .enabled(!checking);
+        .enabled(!busy);
     let mut parts: Vec<Element<Msg>> =
-        vec![text("Connect a Cloud Account").size(15.0).weight(700.0).into(), picker.into()];
+        vec![text("Connect a cloud account").size(15.0).weight(700.0).into(), picker.into()];
     if let ConnectStep::Connected { models } = &c.step {
         let names = match models.as_slice() {
             [] => "its models".to_owned(),
@@ -73,19 +73,137 @@ pub fn view(app: &Tasuke, c: &Connect) -> Element<Msg> {
         );
         return sheet(parts);
     }
-    parts.push(
-        text(format!(
-            "Tasuke can use {} models through your own {company} account, which {company} bills by use. While one \
-             is in use, what you ask and what Tasuke sees while it works, screenshots included, is sent to \
-             {company}. Commands still run here, and still wait for your Run.",
-            p.family()
-        ))
-        .size(12.5)
-        .role(Role::Text2)
-        .wrap()
-        .line_height(1.45)
-        .into(),
-    );
+    let command_note = if app.tools_panel.auto_approve_default {
+        "Commands still run on this computer (Auto-run is on in Tools; administrator actions and safety limits still ask)."
+    } else {
+        "Commands still run here, and still wait for your Run."
+    };
+    if p == CloudProvider::OpenAi {
+        parts.push(
+            text(format!(
+                "Use GPT models through your ChatGPT Plus, Pro, or Workspace subscription, or with an OpenAI API key. \
+                 While a cloud model is in use, what you ask and what Tasuke sees while it works, screenshots included, \
+                 is sent to OpenAI. {command_note}"
+            ))
+            .size(12.5)
+            .role(Role::Text2)
+            .wrap()
+            .line_height(1.45)
+            .into(),
+        );
+        let sub_connected =
+            matches!(app.models.account(CloudProvider::OpenAi), Account::Subscription { plan_usage: true, .. });
+        let sub_card = if c.step == ConnectStep::WaitingBrowser {
+            let mut waiting_rows: Vec<Element<Msg>> = vec![
+                text("ChatGPT subscription").size(13.0).weight(600.0).into(),
+                row![
+                    progress_indeterminate().width(90.0),
+                    text("Finish signing in with ChatGPT in your browser…").size(12.5).role(Role::Text2),
+                ]
+                .spacing(8.0)
+                .align(Align::Center)
+                .into(),
+            ];
+            if let Some(url) = &c.auth_url {
+                waiting_rows.push(
+                    text("If your browser didn't open automatically, open or copy the sign-in link below.")
+                        .size(11.5)
+                        .role(Role::Text3)
+                        .wrap()
+                        .into(),
+                );
+                waiting_rows.push(
+                    row![
+                        button("Open in browser")
+                            .icon(Icon::ExternalLink)
+                            .compact()
+                            .on_press(Msg::OpenLink(url.clone()))
+                            .id("connect-chatgpt-open"),
+                        button("Copy sign-in link")
+                            .icon(Icon::Copy)
+                            .compact()
+                            .on_press(Msg::Copy(url.clone()))
+                            .id("connect-chatgpt-copy"),
+                    ]
+                    .spacing(8.0)
+                    .align(Align::Center)
+                    .into(),
+                );
+            }
+            column_of(waiting_rows).spacing(8.0).width(Fill)
+        } else if sub_connected {
+            column![
+                row![
+                    icon(Icon::CircleCheck).size(15.0).role(Role::Success),
+                    text("ChatGPT subscription connected").size(13.0).weight(600.0),
+                ]
+                .spacing(6.0)
+                .align(Align::Center),
+                text(
+                    "Adding an OpenAI Platform API key below keeps your ChatGPT subscription active for GPT chat \
+                     models while enabling OpenAI Speech (/v1/audio/speech)."
+                )
+                .size(12.0)
+                .role(Role::Text2)
+                .wrap()
+                .line_height(1.4),
+            ]
+            .spacing(8.0)
+            .width(Fill)
+        } else {
+            column![
+                text("ChatGPT subscription").size(13.0).weight(600.0),
+                text(
+                    "Sign in in your browser to use your ChatGPT plan limits directly. Your ChatGPT conversations and \
+                     memories stay private."
+                )
+                .size(12.0)
+                .role(Role::Text2)
+                .wrap()
+                .line_height(1.4),
+                row![
+                    button("Continue with ChatGPT")
+                        .icon(Icon::ExternalLink)
+                        .primary()
+                        .enabled(!busy)
+                        .on_press(Msg::ConnectChatGpt(false))
+                        .id("connect-chatgpt"),
+                    spacer(),
+                ]
+                .width(Fill),
+            ]
+            .spacing(8.0)
+            .width(Fill)
+        };
+        parts.push(
+            container(sub_card).padding([12.0, 14.0]).fill(Tone::Chrome).border(Edge::Line).width(Fill).into(),
+        );
+        parts.push(
+            row![
+                divider().edge(Edge::Line),
+                text("Or use an OpenAI API key").size(11.5).role(Role::Text3),
+                divider().edge(Edge::Line),
+            ]
+            .spacing(10.0)
+            .align(Align::Center)
+            .width(Fill)
+            .into(),
+        );
+    } else {
+        parts.push(
+            text(format!(
+                "Tasuke can use {} models through your own {company} account, which {company} bills by use. While one \
+                 is in use, what you ask and what Tasuke sees while it works, screenshots included, is sent to \
+                 {company}. {command_note}",
+                p.family()
+            ))
+            .size(12.5)
+            .role(Role::Text2)
+            .wrap()
+            .line_height(1.45)
+            .into(),
+        );
+    }
     let keys = p.keys_page().to_owned();
     parts.push(step(
         1,
@@ -107,7 +225,7 @@ pub fn view(app: &Tasuke, c: &Connect) -> Element<Msg> {
         .on_change(Msg::ConnectKey)
         .on_submit(Msg::ConnectCheck)
         .error(error)
-        .enabled(!checking)
+        .enabled(!busy)
         .id("connect-key");
     parts.push(step(
         2,
@@ -124,7 +242,7 @@ pub fn view(app: &Tasuke, c: &Connect) -> Element<Msg> {
         .width(Fill)
         .into(),
     ));
-    let status: Element<Msg> = if checking {
+    let status: Element<Msg> = if c.step == ConnectStep::Checking {
         row![
             progress_indeterminate().width(80.0),
             text(format!("Checking with {company}…")).size(12.0).role(Role::Text2)
@@ -142,7 +260,7 @@ pub fn view(app: &Tasuke, c: &Connect) -> Element<Msg> {
             button("Cancel").cancel().on_press(Msg::ConnectClose),
             button("Connect")
                 .default()
-                .enabled(!checking && !c.key.trim().is_empty())
+                .enabled(!busy && !c.key.trim().is_empty())
                 .on_press(Msg::ConnectCheck)
                 .id("connect-ok"),
         ]

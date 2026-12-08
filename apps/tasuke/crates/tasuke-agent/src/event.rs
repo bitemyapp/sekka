@@ -131,11 +131,89 @@ pub enum ToolCall {
     SystemUsage,
     Remember {
         text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        category: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        tags: Vec<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        pinned: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        global: Option<bool>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        projects: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        sessions: Vec<String>,
+    },
+    /// Attach or detach project/session links or toggle global visibility on an existing note.
+    TagMemory {
+        id: NoteId,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        add_projects: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        remove_projects: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        add_sessions: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        remove_sessions: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        global: Option<bool>,
     },
     Forget {
         id: NoteId,
     },
+    /// Full-text search across stored memory notes (SQLite FTS5), across global, project, or session scopes.
+    RecallMemory {
+        query: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        category: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scope: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session: Option<String>,
+        #[serde(default = "default_recall_limit")]
+        limit: u32,
+    },
+    /// Update (or clear when value is empty) a scoped working-state entry.
+    UpdateState {
+        scope: String,
+        key: String,
+        value: String,
+    },
+    /// Read-only SQLite query against Tasuke's persistent memory database
+    /// (supports joins, CTEs, FTS5, JSON1, and linear-time REGEXP).
+    MemoryQuery {
+        sql: String,
+    },
+    /// Sandboxed SQLite schema/write execution on agent-managed memory tables.
+    MemoryExec {
+        sql: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        purpose: String,
+    },
+    /// Read-only access to text currently on the system clipboard.
+    ReadClipboard {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        offset: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_chars: Option<usize>,
+    },
     Screenshot,
+    /// Read-only screen sight (active window or full screen), decoupled from desktop input.
+    LookAtScreen {
+        #[serde(default)]
+        target: crate::vision::CaptureTarget,
+        #[serde(default)]
+        fresh: bool,
+    },
+    /// Native-resolution crop of a rectangle in the latest overview frame (for small text/tooltips).
+    ZoomScreen {
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+    },
     ListWindows,
     UiElements,
     Click {
@@ -179,6 +257,42 @@ pub enum ToolCall {
     Wait {
         seconds: f64,
     },
+    /// OpenAI native `apply_patch` tool call (`create_file`, `update_file`, `delete_file`).
+    ApplyPatch {
+        operation: String,
+        path: PathBuf,
+        diff: String,
+    },
+    /// Anthropic native `str_replace_based_edit_tool` call (`view`, `create`, `str_replace`, `insert`).
+    TextEditor {
+        command: String,
+        path: PathBuf,
+        #[serde(default)]
+        params: serde_json::Value,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        diff: String,
+    },
+    /// Anthropic native `memory_20250818` virtual workspace tool call.
+    AnthropicMemory {
+        command: String,
+        path: String,
+        #[serde(default)]
+        params: serde_json::Value,
+    },
+    /// OpenAI `computer_use_preview` or Anthropic `computer_20251124` action.
+    ComputerAction {
+        provider: String,
+        action: String,
+        #[serde(default)]
+        params: serde_json::Value,
+    },
+    /// OpenAI remote MCP server tool approval request (`mcp_approval_request`).
+    McpApproval {
+        server_label: String,
+        tool_name: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        arguments: String,
+    },
     /// A call that can't run as written: an unknown tool, or arguments that
     /// don't fit its schema. The model is told why.
     Invalid {
@@ -201,8 +315,16 @@ impl ToolCall {
             ToolCall::SearchConversations { .. } => "search_conversations",
             ToolCall::SystemUsage => "system_usage",
             ToolCall::Remember { .. } => "remember",
+            ToolCall::TagMemory { .. } => "tag_memory",
             ToolCall::Forget { .. } => "forget",
+            ToolCall::RecallMemory { .. } => "recall_memory",
+            ToolCall::UpdateState { .. } => "update_state",
+            ToolCall::MemoryQuery { .. } => "memory_query",
+            ToolCall::MemoryExec { .. } => "memory_exec",
+            ToolCall::ReadClipboard { .. } => "read_clipboard",
             ToolCall::Screenshot => "screenshot",
+            ToolCall::LookAtScreen { .. } => "look_at_screen",
+            ToolCall::ZoomScreen { .. } => "zoom_screen",
             ToolCall::ListWindows => "list_windows",
             ToolCall::UiElements => "ui_elements",
             ToolCall::Click { .. } => "click",
@@ -215,6 +337,11 @@ impl ToolCall {
             ToolCall::ClickElement { .. } => "click_element",
             ToolCall::TypeInto { .. } => "type_into",
             ToolCall::Wait { .. } => "wait",
+            ToolCall::ApplyPatch { .. } => "apply_patch",
+            ToolCall::TextEditor { .. } => "str_replace_based_edit_tool",
+            ToolCall::AnthropicMemory { .. } => "memory",
+            ToolCall::ComputerAction { .. } => "computer",
+            ToolCall::McpApproval { .. } => "mcp_approval",
             ToolCall::Invalid { name, .. } => name,
         }
     }
@@ -236,9 +363,27 @@ impl ToolCall {
                 format!("Search earlier conversations for \"{}\"", first_line(query))
             }
             ToolCall::SystemUsage => "Look at memory, processes and disks".into(),
-            ToolCall::Remember { text } => format!("Remember \"{}\"", first_line(text)),
+            ToolCall::Remember { text, .. } => format!("Remember \"{}\"", first_line(text)),
+            ToolCall::TagMemory { id, .. } => format!("Tag memory {id}"),
             ToolCall::Forget { id } => format!("Forget note {id}"),
+            ToolCall::RecallMemory { query, .. } => format!("Recall memory for \"{}\"", first_line(query)),
+            ToolCall::UpdateState { scope, key, value } => {
+                if value.trim().is_empty() {
+                    format!("Clear state {scope}:{key}")
+                } else {
+                    format!("Update state {scope}:{key}")
+                }
+            }
+            ToolCall::MemoryQuery { sql } => format!("Query memory SQL {}", first_line(sql)),
+            ToolCall::MemoryExec { sql, .. } => format!("Update memory SQL {}", first_line(sql)),
+            ToolCall::ReadClipboard { offset: None, .. } => "Read the clipboard".into(),
+            ToolCall::ReadClipboard { offset: Some(o), .. } => format!("Read the clipboard from char {o}"),
             ToolCall::Screenshot => "Look at the screen".into(),
+            ToolCall::LookAtScreen { target: crate::vision::CaptureTarget::FocusedWindow, .. } => {
+                "Look at the active window".into()
+            }
+            ToolCall::LookAtScreen { target: crate::vision::CaptureTarget::Screen, .. } => "Look at the screen".into(),
+            ToolCall::ZoomScreen { x, y, width, height } => format!("Zoom in on ({x}, {y}) {width}×{height}"),
             ToolCall::ListWindows => "List the windows".into(),
             ToolCall::UiElements => "List the controls on screen".into(),
             ToolCall::Click { at, button } => match button {
@@ -258,25 +403,37 @@ impl ToolCall {
                 format!("Type \"{}\" into [{mark}] \"{}\"", first_line(text), first_line(label))
             }
             ToolCall::Wait { seconds } => format!("Wait {seconds} s"),
+            ToolCall::ApplyPatch { operation, path, .. } => format!("Patch ({operation}) {}", path.display()),
+            ToolCall::TextEditor { command, path, .. } => format!("Text editor ({command}) {}", path.display()),
+            ToolCall::AnthropicMemory { command, path, .. } => format!("Memory ({command}) {path}"),
+            ToolCall::ComputerAction { action, .. } => format!("Computer action: {action}"),
+            ToolCall::McpApproval { server_label, tool_name, .. } => {
+                format!("Approve MCP tool {server_label}/{tool_name}")
+            }
             ToolCall::Invalid { name, .. } => format!("{name} (not understood)"),
         }
     }
 
     /// Whether it acts on the desktop through the compositor's input.
     pub fn is_desktop_action(&self) -> bool {
-        matches!(
-            self,
+        match self {
             ToolCall::Click { .. }
-                | ToolCall::DoubleClick { .. }
-                | ToolCall::Drag { .. }
-                | ToolCall::Scroll { .. }
-                | ToolCall::TypeText { .. }
-                | ToolCall::Key { .. }
-                | ToolCall::OpenApp { .. }
-                | ToolCall::ClickElement { .. }
-                | ToolCall::TypeInto { .. }
-        )
+            | ToolCall::DoubleClick { .. }
+            | ToolCall::Drag { .. }
+            | ToolCall::Scroll { .. }
+            | ToolCall::TypeText { .. }
+            | ToolCall::Key { .. }
+            | ToolCall::OpenApp { .. }
+            | ToolCall::ClickElement { .. }
+            | ToolCall::TypeInto { .. } => true,
+            ToolCall::ComputerAction { action, .. } => !matches!(action.as_str(), "screenshot" | "wait" | "cursor_position"),
+            _ => false,
+        }
     }
+}
+
+fn default_recall_limit() -> u32 {
+    8
 }
 
 fn first_line(s: &str) -> String {

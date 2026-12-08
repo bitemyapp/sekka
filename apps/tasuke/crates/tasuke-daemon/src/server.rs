@@ -1,0 +1,2601 @@
+//! Unix-socket server for `tasuke-daemon`: manages sessions, concurrent turns,
+//! shared preflight vision capture, approvals, cancellations, and multi-client
+//! event streaming.
+
+use std::collections::HashMap;
+use std::fs;
+use std::io::{self, BufReader};
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Sender};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+use tasuke_agent::{
+    Agent, DataDir, Event, Level, Options, Session, SessionId, TurnControl, VisionBuffer, VisionPolicy,
+    vision::DEFAULT_PREFLIGHT_MAX_AGE,
+};
+use tasuke_models::{Catalog, Config as ModelsConfig, ModelId, Paths};
+
+use crate::chime::{self, ChimeKind};
+use crate::client::{DaemonClient, read_json_line, write_json_line};
+use crate::protocol::{
+    DaemonEvent, DaemonStatus, PROTOCOL_VERSION, Request, Response, ResponseData, SessionSummary, TranscriptEntry,
+    TurnOverrides, TurnSource, WireRequest,
+};
+use crate::tts::{SentenceChunker, SpeechPlayer};
+use crate::voice::{KoeClient, VoiceConfig, VoiceState, spawn_wake_monitor};
+
+/// Default user socket path: `$XDG_RUNTIME_DIR/tasuke/agent.sock`.
+pub fn default_socket_path() -> PathBuf {
+    Paths::from_env().daemon_socket()
+}
+
+/// Configuration for running `tasuke-daemon`.
+#[derive(Clone, Debug)]
+pub struct DaemonConfig {
+    pub socket: PathBuf,
+    pub paths: Paths,
+    pub data_dir: DataDir,
+    /// Optional base options (used by tests to inject a mock server or `aizomectl`).
+    pub default_options: Option<Options>,
+    /// Optional voice/TTS config override (defaults to `[voice]` in `config.toml`).
+    pub voice: Option<VoiceConfig>,
+    /// Whether to spawn the background PipeWire wake-word listener when configured.
+    pub enable_voice_monitor: bool,
+}
+
+impl DaemonConfig {
+    pub fn user() -> DaemonConfig {
+        let paths = Paths::from_env();
+        let voice = VoiceConfig::load(&paths);
+        DaemonConfig {
+            socket: paths.daemon_socket(),
+            paths,
+            data_dir: DataDir::user(),
+            default_options: None,
+            voice: Some(voice),
+            enable_voice_monitor: true,
+        }
+    }
+}
+
+struct ActiveTurn {
+    turn_id: u64,
+    control: TurnControl,
+    source: TurnSource,
+    /// Pending approval `Event::ToolCall`, replayed to late-subscribing GUIs
+    /// (e.g., when a user opens Tasuke after seeing "Needs approval" on the HUD).
+    pending_approval: Option<Event>,
+}
+
+struct ActiveVoiceCapture {
+    token: String,
+    cancel: Arc<AtomicBool>,
+    chime_stopped: Arc<AtomicBool>,
+    preflight_frame: Arc<Mutex<Option<u64>>>,
+    is_wake: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct WakeMonitorKey {
+    audio_target: Option<String>,
+    koe_socket: PathBuf,
+    speech_threshold_bits: u32,
+    silence_ms: u32,
+    max_seconds: u64,
+}
+
+impl WakeMonitorKey {
+    fn from_cfg(cfg: &VoiceConfig) -> WakeMonitorKey {
+        WakeMonitorKey {
+            audio_target: cfg.audio_target.clone(),
+            koe_socket: cfg.resolved_koe_socket(),
+            speech_threshold_bits: cfg.speech_threshold.to_bits(),
+            silence_ms: (cfg.silence_seconds * 1000.0).round() as u32,
+            max_seconds: cfg.max_seconds,
+        }
+    }
+}
+
+struct WakeMonitorHandle {
+    stop: Arc<AtomicBool>,
+    healthy: Arc<AtomicBool>,
+    key: WakeMonitorKey,
+}
+
+struct Subscriber {
+    filter: Option<SessionId>,
+    tx: Sender<DaemonEvent>,
+}
+
+struct Inner {
+    config: DaemonConfig,
+    voice_cfg: Mutex<VoiceConfig>,
+    vision: Arc<VisionBuffer>,
+    speech: OnceLock<Arc<SpeechPlayer>>,
+    shutdown: Arc<AtomicBool>,
+    next_turn_id: AtomicU64,
+    next_voice_token: AtomicU64,
+    voice_turn_seq: AtomicU64,
+    state: Mutex<DaemonState>,
+}
+
+#[derive(Default)]
+struct DaemonState {
+    active_turns: HashMap<SessionId, ActiveTurn>,
+    subscribers: Vec<Subscriber>,
+    /// The continuous Jarvis/voice session reused when voice turns omit `session_id`.
+    voice_session: Option<SessionId>,
+    /// True when the user explicitly pinned `voice_session` via `SetVoiceSession`.
+    voice_session_pinned: bool,
+    voice_state: VoiceState,
+    /// Last non-empty detail while `voice_state == AwaitingApproval`, replayed
+    /// to late-connecting HUD/GUI subscribers.
+    voice_state_detail: Option<String>,
+    last_tts_error: Option<String>,
+    active_voice_capture: Option<ActiveVoiceCapture>,
+    wake_monitor: Option<WakeMonitorHandle>,
+}
+
+impl Inner {
+    fn voice_cfg(&self) -> VoiceConfig {
+        self.voice_cfg.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    fn reload_voice_config(self: &Arc<Self>) {
+        let next = VoiceConfig::load(&self.config.paths);
+        *self.voice_cfg.lock().unwrap_or_else(|e| e.into_inner()) = next.clone();
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).last_tts_error = None;
+        if let Some(p) = self.speech() {
+            p.reconfigure(next.tts);
+        }
+        sync_wake_monitor(self);
+    }
+
+    fn play_chime(&self, kind: ChimeKind) {
+        let cfg = self.voice_cfg().chime;
+        chime::play_async(&cfg, kind);
+    }
+
+    fn speech(&self) -> Option<&Arc<SpeechPlayer>> {
+        self.speech.get()
+    }
+
+    fn set_voice_state(&self, next: VoiceState, detail: Option<String>) {
+        let changed = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if next == VoiceState::AwaitingApproval {
+                if detail.is_some() {
+                    st.voice_state_detail = detail.clone();
+                }
+            } else {
+                st.voice_state_detail = None;
+            }
+            if st.voice_state != next || detail.is_some() {
+                st.voice_state = next;
+                true
+            } else {
+                false
+            }
+        };
+        if changed {
+            self.broadcast(DaemonEvent::VoiceStateChanged { state: next, detail });
+        }
+    }
+
+    fn has_active_voice_turn(&self) -> bool {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.active_turns.values().any(|t| t.source == TurnSource::Voice)
+    }
+
+    fn cancel_voice_turn(&self) {
+        self.voice_turn_seq.fetch_add(1, Ordering::SeqCst);
+        let ctls: Vec<TurnControl> = {
+            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.active_turns
+                .values()
+                .filter(|t| t.source == TurnSource::Voice)
+                .map(|t| t.control.clone())
+                .collect()
+        };
+        for c in ctls {
+            c.cancel();
+        }
+    }
+
+    fn wait_for_voice_turn_clear(&self, max_wait: Duration) {
+        let deadline = std::time::Instant::now() + max_wait;
+        while std::time::Instant::now() < deadline {
+            if !self.has_active_voice_turn() {
+                return;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn aizomectl(&self) -> Vec<String> {
+        self.config
+            .default_options
+            .as_ref()
+            .map(|o| o.aizomectl.clone())
+            .unwrap_or_else(|| vec!["aizomectl".into()])
+    }
+
+    fn broadcast(&self, event: DaemonEvent) {
+        let session_id = match &event {
+            DaemonEvent::TurnPrompt { session_id, .. }
+            | DaemonEvent::TurnEvent { session_id, .. }
+            | DaemonEvent::SessionUpdated { session_id, .. }
+            | DaemonEvent::SessionProjectChanged { session_id, .. } => Some(session_id),
+            DaemonEvent::VisionCaptured { .. }
+            | DaemonEvent::VoiceStateChanged { .. }
+            | DaemonEvent::VoiceSessionChanged { .. }
+            | DaemonEvent::WatcherAlert { .. } => None,
+        };
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.subscribers.retain(|sub| {
+            let matches = match (&sub.filter, session_id) {
+                (Some(wanted), Some(actual)) => wanted == actual,
+                (Some(_), None) => true,
+                (None, _) => true,
+            };
+            if !matches {
+                return true;
+            }
+            sub.tx.send(event.clone()).is_ok()
+        });
+    }
+
+    fn cancel_all(&self) {
+        let controls: Vec<TurnControl> = {
+            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.active_turns.values().map(|t| t.control.clone()).collect()
+        };
+        for ctl in controls {
+            ctl.cancel();
+        }
+    }
+
+    fn resolve_options(&self, source: TurnSource, overrides: &TurnOverrides) -> Options {
+        let mut o = match &self.config.default_options {
+            Some(base) => base.clone(),
+            None => {
+                let mut o = Options::from_config();
+                o.data_dir = self.config.data_dir.clone();
+                if o.provider.is_none() && !o.model.is_empty() {
+                    let catalog = Catalog::load_default();
+                    if let Some(entry) = catalog.get(&ModelId::new(&o.model)) {
+                        apply_catalog_entry(&mut o, entry);
+                    }
+                }
+                o
+            }
+        };
+
+        // Voice turns default to concise TTS phrasing and read-only smart vision
+        // (no mouse/keyboard input) unless the caller explicitly overrides them.
+        if source == TurnSource::Voice {
+            let vc = self.voice_cfg();
+            o.tts_output = true;
+            o.desktop_control = false;
+            if let Some(cb) = vc.clipboard {
+                o.clipboard = cb;
+            }
+            if o.vision {
+                o.screen_vision = true;
+            }
+            if o.vision_policy == VisionPolicy::Off {
+                o.vision_policy = VisionPolicy::Auto;
+            }
+        }
+
+        if let Some(p) = overrides.provider {
+            let model = overrides.model.as_deref().unwrap_or(&o.model).to_owned();
+            o.use_cloud(p, &model);
+        } else if let Some(m) = &overrides.model {
+            o.model = m.clone();
+            if o.provider.is_none() {
+                let catalog = Catalog::load_default();
+                if let Some(entry) = catalog.get(&ModelId::new(m)) {
+                    apply_catalog_entry(&mut o, entry);
+                }
+            }
+        }
+        if let Some(url) = &overrides.base_url {
+            o.base_url = url.clone();
+        }
+        if let Some(key) = &overrides.api_key {
+            o.api_key = Some(key.clone());
+        }
+        if let Some(v) = overrides.vision {
+            o.vision = v;
+        }
+        if let Some(a) = overrides.act {
+            o.act = a;
+        }
+        if let Some(auto) = overrides.auto_approve_commands {
+            o.auto_approve_commands = auto;
+        }
+        if let Some(tools) = &overrides.tools {
+            o.tools = tools.clone();
+        }
+        if let Some(dc) = overrides.desktop_control {
+            o.desktop_control = dc;
+        }
+        if let Some(sv) = overrides.screen_vision {
+            o.screen_vision = sv;
+        }
+        if let Some(cb) = overrides.clipboard {
+            o.clipboard = cb;
+        }
+        if let Some(vp) = overrides.vision_policy {
+            o.vision_policy = vp;
+        }
+        if let Some(mw) = overrides.vision_max_width {
+            o.vision_max_width = mw.clamp(256, 2048);
+        }
+        if let Some(tts) = overrides.tts_output {
+            o.tts_output = tts;
+        }
+        if let Some(proj) = &overrides.project {
+            o.project = Some(proj.clone());
+        }
+        o.data_dir = self.config.data_dir.clone();
+        o.vision_buffer = Some(self.vision.clone());
+        o
+    }
+}
+
+fn apply_catalog_entry(o: &mut Options, entry: &tasuke_models::Entry) {
+    o.vision = entry.vision.is_some();
+    if let Some(v) = entry.vision {
+        o.coords = match v.coords {
+            tasuke_models::Coords::Pixel => tasuke_agent::Coords::Pixel,
+            tasuke_models::Coords::Norm1000 => tasuke_agent::Coords::Norm1000,
+            tasuke_models::Coords::Norm1 => tasuke_agent::Coords::Norm1,
+        };
+    }
+    o.keep_reasoning |= entry.keep_reasoning;
+    for (k, v) in &entry.sampling {
+        if let Ok(j) = serde_json::to_value(v) {
+            o.request_params.entry(k.clone()).or_insert(j);
+        }
+    }
+    if !entry.template_kwargs.is_empty()
+        && !o.request_params.contains_key("chat_template_kwargs")
+        && let Ok(v) = serde_json::to_value(&entry.template_kwargs)
+    {
+        o.request_params.insert("chat_template_kwargs".into(), v);
+    }
+}
+
+struct SocketGuard {
+    path: PathBuf,
+}
+
+impl SocketGuard {
+    fn bind(path: &Path) -> io::Result<(SocketGuard, UnixListener)> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+        }
+        if path.exists() {
+            // Refuse to overwrite a socket belonging to a live daemon.
+            if DaemonClient::new(path).with_timeout(Duration::from_millis(500)).ping().is_ok() {
+                return Err(io::Error::new(
+                    io::ErrorKind::AddrInUse,
+                    format!("tasuke-daemon is already running on {}", path.display()),
+                ));
+            }
+            let _ = fs::remove_file(path);
+        }
+        let listener = UnixListener::bind(path)?;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+        listener.set_nonblocking(true)?;
+        Ok((SocketGuard { path: path.to_owned() }, listener))
+    }
+}
+
+impl Drop for SocketGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+/// A running `tasuke-daemon` instance (in-process for tests or foreground binary).
+pub struct DaemonHandle {
+    inner: Arc<Inner>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl DaemonHandle {
+    /// Start serving on `config.socket` on a background thread.
+    pub fn start(config: DaemonConfig) -> io::Result<DaemonHandle> {
+        let (guard, listener) = SocketGuard::bind(&config.socket)?;
+        let voice_cfg = config.voice.clone().unwrap_or_else(|| VoiceConfig::load(&config.paths));
+        let inner = Arc::new(Inner {
+            config,
+            voice_cfg: Mutex::new(voice_cfg.clone()),
+            vision: Arc::new(VisionBuffer::new()),
+            speech: OnceLock::new(),
+            shutdown: Arc::new(AtomicBool::new(false)),
+            next_turn_id: AtomicU64::new(0),
+            next_voice_token: AtomicU64::new(0),
+            voice_turn_seq: AtomicU64::new(0),
+            state: Mutex::new(DaemonState::default()),
+        });
+
+        let weak = Arc::downgrade(&inner);
+        let err_weak = Arc::downgrade(&inner);
+        let player = Arc::new(SpeechPlayer::start_with_callbacks(
+            voice_cfg.tts.clone(),
+            inner.config.paths.clone(),
+            Some(Arc::new(move |speaking| {
+                if let Some(strong) = weak.upgrade() {
+                    let (cur_state, busy_capture, busy_voice_turn) = {
+                        let st = strong.state.lock().unwrap_or_else(|e| e.into_inner());
+                        (
+                            st.voice_state,
+                            st.active_voice_capture.is_some(),
+                            st.active_turns.values().any(|t| t.source == TurnSource::Voice),
+                        )
+                    };
+                    // Never clobber an active approval wait with Speaking/Idle when
+                    // speaking the "I need your approval in Tasuke" prompt.
+                    if cur_state == VoiceState::AwaitingApproval {
+                        return;
+                    }
+                    if speaking {
+                        strong.set_voice_state(VoiceState::Speaking, None);
+                    } else if busy_capture {
+                        strong.set_voice_state(VoiceState::Listening, None);
+                    } else if busy_voice_turn {
+                        strong.set_voice_state(VoiceState::Thinking, None);
+                    } else {
+                        strong.set_voice_state(VoiceState::Idle, None);
+                    }
+                }
+            })),
+            Some(Arc::new(move |err| {
+                if let Some(strong) = err_weak.upgrade() {
+                    let state = {
+                        let mut st = strong.state.lock().unwrap_or_else(|e| e.into_inner());
+                        st.last_tts_error = err.clone();
+                        st.voice_state
+                    };
+                    if let Some(msg) = err {
+                        strong.broadcast(DaemonEvent::VoiceStateChanged { state, detail: Some(msg) });
+                    }
+                }
+            })),
+        ));
+        let _ = inner.speech.set(player);
+
+        sync_wake_monitor(&inner);
+
+        let loop_inner = inner.clone();
+        let thread = thread::Builder::new().name("tasuke-daemon".into()).spawn(move || {
+            let _guard = guard;
+            accept_loop(listener, loop_inner);
+        })?;
+        Ok(DaemonHandle { inner, thread: Some(thread) })
+    }
+
+    pub fn socket(&self) -> &Path {
+        &self.inner.config.socket
+    }
+
+    pub fn vision_buffer(&self) -> Arc<VisionBuffer> {
+        self.inner.vision.clone()
+    }
+
+    pub fn client(&self) -> DaemonClient {
+        DaemonClient::new(&self.inner.config.socket)
+    }
+
+    /// Broadcast a proactive watcher alert to all connected subscribers.
+    pub fn emit_watcher_alert(
+        &self,
+        source: impl Into<String>,
+        level: Level,
+        title: impl Into<String>,
+        body: impl Into<String>,
+    ) {
+        self.inner.broadcast(DaemonEvent::WatcherAlert {
+            source: source.into(),
+            level,
+            title: title.into(),
+            body: body.into(),
+        });
+    }
+
+    pub fn is_running(&self) -> bool {
+        !self.inner.shutdown.load(Ordering::SeqCst)
+    }
+
+    pub fn stop(&self) {
+        self.inner.shutdown.store(true, Ordering::SeqCst);
+        if let Some(m) = self.inner.state.lock().unwrap_or_else(|e| e.into_inner()).wake_monitor.take() {
+            m.stop.store(true, Ordering::SeqCst);
+        }
+        voice_interrupt(&self.inner);
+        self.inner.cancel_all();
+        if let Some(p) = self.inner.speech() {
+            p.shutdown();
+        }
+    }
+
+    pub fn join(mut self) {
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+impl Drop for DaemonHandle {
+    fn drop(&mut self) {
+        self.stop();
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+fn accept_loop(listener: UnixListener, inner: Arc<Inner>) {
+    log::info!("tasuke-daemon listening on {}", inner.config.socket.display());
+    while !inner.shutdown.load(Ordering::SeqCst) {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                let _ = stream.set_nonblocking(false);
+                let conn_inner = inner.clone();
+                let _ = thread::Builder::new().name("tasuke-daemon-conn".into()).spawn(move || {
+                    handle_connection(stream, conn_inner);
+                });
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(25));
+            }
+            Err(e) => {
+                log::warn!("tasuke-daemon accept error: {e}");
+                thread::sleep(Duration::from_millis(50));
+            }
+        }
+    }
+    inner.cancel_all();
+    // Briefly wait for cancelled turns to emit TurnFinished/SessionUpdated so
+    // connected GUIs observe clean completion before subscriber sockets close.
+    let drain_deadline = std::time::Instant::now() + Duration::from_millis(250);
+    while std::time::Instant::now() < drain_deadline {
+        if inner.state.lock().unwrap_or_else(|e| e.into_inner()).active_turns.is_empty() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(15));
+    }
+    // Drop all subscriber senders so streaming clients observe clean EOF.
+    inner.state.lock().unwrap_or_else(|e| e.into_inner()).subscribers.clear();
+    log::info!("tasuke-daemon stopped");
+}
+
+fn handle_connection(mut stream: UnixStream, inner: Arc<Inner>) {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
+    let read_clone = match stream.try_clone() {
+        Ok(s) => s,
+        Err(_) => return,
+    };
+    let mut reader = BufReader::new(read_clone);
+    let wire: WireRequest = match read_json_line(&mut reader) {
+        Ok(w) => w,
+        Err(e) => {
+            let _ = write_json_line(&mut stream, &Response::err(format!("invalid request: {e}")));
+            return;
+        }
+    };
+    if wire.version != PROTOCOL_VERSION {
+        let _ = write_json_line(
+            &mut stream,
+            &Response::err(format!("unsupported protocol version {}; expected {PROTOCOL_VERSION}", wire.version)),
+        );
+        return;
+    }
+
+    if let Request::Subscribe { session_id } = wire.request {
+        let (tx, rx) = mpsc::channel::<DaemonEvent>();
+        let (cur_state, cur_detail, cur_voice_session, active_snapshots) = {
+            let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.subscribers.push(Subscriber { filter: session_id.clone(), tx });
+            let active: Vec<(SessionId, u64, Option<Event>)> = st
+                .active_turns
+                .iter()
+                .map(|(sid, t)| (sid.clone(), t.turn_id, t.pending_approval.clone()))
+                .collect();
+            (st.voice_state, st.voice_state_detail.clone(), st.voice_session.clone(), active)
+        };
+        if write_json_line(&mut stream, &Response::ok(ResponseData::Subscribed)).is_err() {
+            return;
+        }
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+        // Send initial state snapshot on global subscriptions so reconnecting
+        // HUDs and late-opening GUIs observe running turns and pending approvals.
+        if session_id.is_none() {
+            let _ = write_json_line(
+                &mut stream,
+                &DaemonEvent::VoiceStateChanged { state: cur_state, detail: cur_detail },
+            );
+            let _ = write_json_line(&mut stream, &DaemonEvent::VoiceSessionChanged { session_id: cur_voice_session });
+            for (sid, tid, pending_approval) in active_snapshots {
+                let _ = write_json_line(
+                    &mut stream,
+                    &DaemonEvent::SessionUpdated { session_id: sid.clone(), running: true },
+                );
+                if let Some(ev) = pending_approval {
+                    let _ = write_json_line(
+                        &mut stream,
+                        &DaemonEvent::TurnEvent { session_id: sid, turn_id: tid, event: ev },
+                    );
+                }
+            }
+        }
+        for ev in rx {
+            if write_json_line(&mut stream, &ev).is_err() {
+                break;
+            }
+        }
+        return;
+    }
+
+    if matches!(wire.request, Request::VoiceSpeak { .. }) {
+        // Cold GPU TTS model loads (Qwen3-TTS / Chatterbox) can take 10–30 s on first call.
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(70)));
+    }
+    let response = dispatch(wire.request, &inner);
+    let _ = write_json_line(&mut stream, &response);
+}
+
+fn dispatch(req: Request, inner: &Arc<Inner>) -> Response {
+    match req {
+        Request::Ping => Response::ok(ResponseData::Pong { pid: std::process::id(), version: PROTOCOL_VERSION }),
+        Request::Status => {
+            let cfg = ModelsConfig::load(&inner.config.paths).unwrap_or_default();
+            let (model, provider) = match &inner.config.default_options {
+                Some(o) => (Some(o.model.clone()), o.provider),
+                None => (cfg.model.id.map(|id| id.0), cfg.model.provider),
+            };
+            let vcfg = inner.voice_cfg();
+            // Probe PATH/model directories outside `inner.state` mutex so 5 s status
+            // polls never block concurrent voice or turn IPC requests.
+            let eff_tts = crate::tts::effective_backend(&vcfg.tts).as_str().to_owned();
+            let cfg_tts = vcfg.tts.backend.as_str().to_owned();
+            let tts_engines = crate::tts::engine_statuses(&vcfg.tts, &inner.config.paths, false);
+            let (active_turns, subscribers, voice_session, voice_state, wake_active, tts_error) = {
+                let st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                let wake_active = st
+                    .wake_monitor
+                    .as_ref()
+                    .is_some_and(|m| m.healthy.load(Ordering::SeqCst));
+                (
+                    st.active_turns.len(),
+                    st.subscribers.len(),
+                    st.voice_session.clone(),
+                    st.voice_state,
+                    wake_active,
+                    st.last_tts_error.clone(),
+                )
+            };
+            Response::ok(ResponseData::Status(DaemonStatus {
+                pid: std::process::id(),
+                version: PROTOCOL_VERSION,
+                socket: inner.config.socket.display().to_string(),
+                active_turns,
+                subscribers,
+                voice_session,
+                voice_state,
+                voice_trigger: vcfg.trigger,
+                wake_active,
+                tts_backend: Some(eff_tts),
+                tts_configured: Some(cfg_tts),
+                tts_engines,
+                tts_error,
+                last_tts_latency_ms: inner.speech().and_then(|p| p.last_latency_ms()),
+                model,
+                provider,
+                latest_vision: inner.vision.latest_info(),
+            }))
+        }
+        Request::ListSessions => match Session::list(&inner.config.data_dir) {
+            Ok(list) => {
+                let st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                let sessions = list
+                    .into_iter()
+                    .map(|s| SessionSummary {
+                        running: st.active_turns.contains_key(s.id()),
+                        id: s.id().clone(),
+                        title: s.title().to_owned(),
+                        project: s.project().map(str::to_owned),
+                        created: s.created(),
+                        updated: s.updated(),
+                    })
+                    .collect();
+                Response::ok(ResponseData::Sessions { sessions })
+            }
+            Err(e) => Response::err(format!("listing sessions: {e}")),
+        },
+        Request::CreateSession => match Session::create(&inner.config.data_dir) {
+            Ok(s) => Response::ok(ResponseData::SessionCreated { session_id: s.id().clone() }),
+            Err(e) => Response::err(format!("creating session: {e}")),
+        },
+        Request::GetTranscript { session_id } => match Session::load(&inner.config.data_dir, &session_id)
+            .and_then(|s| s.transcript())
+        {
+            Ok(entries) => Response::ok(ResponseData::Transcript {
+                session_id,
+                entries: entries.into_iter().map(TranscriptEntry::from).collect(),
+            }),
+            Err(e) => Response::err(format!("reading session {session_id}: {e}")),
+        },
+        Request::PreflightVision { target, session_id } => {
+            let aizomectl = inner
+                .config
+                .default_options
+                .as_ref()
+                .map(|o| o.aizomectl.clone())
+                .unwrap_or_else(|| vec!["aizomectl".into()]);
+            let cancel = AtomicBool::new(false);
+            let effective_session = session_id.or_else(|| {
+                inner.state.lock().unwrap_or_else(|e| e.into_inner()).voice_session.clone()
+            });
+            match inner.vision.capture_preflight(&aizomectl, target, effective_session.as_ref(), &cancel) {
+                Ok(info) => {
+                    inner.broadcast(DaemonEvent::VisionCaptured { info: info.clone() });
+                    Response::ok(ResponseData::VisionCaptured(info))
+                }
+                Err(e) => Response::err(format!("vision capture failed: {e}")),
+            }
+        }
+        Request::StartTurn { session_id, text, source, overrides, preflight_frame_id } => {
+            match start_turn_inner(inner, session_id, text, source, overrides, preflight_frame_id) {
+                Ok((sid, turn_id)) => Response::ok(ResponseData::TurnStarted { session_id: sid, turn_id }),
+                Err(e) => Response::err(e),
+            }
+        }
+        Request::Decide { session_id, call_id, decision } => {
+            let ctl = {
+                let st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                st.active_turns.get(&session_id).map(|t| t.control.clone())
+            };
+            match ctl {
+                Some(c) => {
+                    c.decide(&call_id, decision);
+                    Response::ok(ResponseData::Accepted)
+                }
+                None => Response::err(format!("no active turn on session {session_id}")),
+            }
+        }
+        Request::Cancel { session_id } => {
+            let ctl = {
+                let st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                st.active_turns.get(&session_id).map(|t| t.control.clone())
+            };
+            match ctl {
+                Some(c) => {
+                    c.cancel();
+                    Response::ok(ResponseData::Accepted)
+                }
+                None => Response::err(format!("no active turn on session {session_id}")),
+            }
+        }
+        Request::VoiceStart => match voice_start(inner) {
+            Ok(()) => Response::ok(ResponseData::Accepted),
+            Err(e) => Response::err(e),
+        },
+        Request::VoiceStop => match voice_stop(inner) {
+            Ok(()) => Response::ok(ResponseData::Accepted),
+            Err(e) => Response::err(e),
+        },
+        Request::VoiceToggle => match voice_toggle(inner) {
+            Ok(()) => Response::ok(ResponseData::Accepted),
+            Err(e) => Response::err(e),
+        },
+        Request::VoiceInterrupt => {
+            voice_interrupt(inner);
+            Response::ok(ResponseData::Accepted)
+        }
+        Request::VoiceSpeak { text } => match inner.speech() {
+            Some(p) => match p.speak_checked(text, Duration::from_secs(60)) {
+                Ok(()) => Response::ok(ResponseData::Accepted),
+                Err(e) => Response::err(e),
+            },
+            None => Response::err("speech player is not initialized"),
+        },
+        Request::VoiceChime { kind } => {
+            inner.play_chime(kind);
+            Response::ok(ResponseData::Accepted)
+        }
+        Request::SetVoiceSession { session_id } => {
+            if let Some(ref id) = session_id
+                && let Err(e) = Session::load(&inner.config.data_dir, id)
+            {
+                return Response::err(format!("loading session {id}: {e}"));
+            }
+            {
+                let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                st.voice_session = session_id.clone();
+                st.voice_session_pinned = session_id.is_some();
+            }
+            inner.broadcast(DaemonEvent::VoiceSessionChanged { session_id });
+            Response::ok(ResponseData::Accepted)
+        }
+        Request::SetSessionProject { session_id, project_id } => {
+            match Session::load(&inner.config.data_dir, &session_id) {
+                Ok(mut s) => match s.set_project(project_id.as_deref()) {
+                    Ok(()) => {
+                        let resolved = s.project().map(str::to_owned);
+                        if let Some(pid) = resolved.as_deref()
+                            && let Ok(mut mem) = tasuke_agent::Memory::load(&inner.config.data_dir)
+                        {
+                            let _ = mem.touch_project(pid);
+                        }
+                        inner.broadcast(DaemonEvent::SessionProjectChanged {
+                            session_id,
+                            project_id: resolved,
+                        });
+                        Response::ok(ResponseData::Accepted)
+                    }
+                    Err(e) => Response::err(format!("updating session project: {e}")),
+                },
+                Err(e) => Response::err(format!("loading session {session_id}: {e}")),
+            }
+        }
+        Request::ReloadConfig => {
+            inner.reload_voice_config();
+            Response::ok(ResponseData::Accepted)
+        }
+        Request::Notify { source, level, title, body } => {
+            inner.broadcast(DaemonEvent::WatcherAlert { source, level, title, body });
+            Response::ok(ResponseData::Accepted)
+        }
+        Request::Shutdown => {
+            inner.shutdown.store(true, Ordering::SeqCst);
+            if let Some(m) = inner.state.lock().unwrap_or_else(|e| e.into_inner()).wake_monitor.take() {
+                m.stop.store(true, Ordering::SeqCst);
+            }
+            voice_interrupt(inner);
+            inner.cancel_all();
+            if let Some(p) = inner.speech() {
+                p.shutdown();
+            }
+            Response::ok(ResponseData::Accepted)
+        }
+        Request::Subscribe { .. } => unreachable!("handled before dispatch"),
+    }
+}
+
+fn start_turn_inner(
+    inner: &Arc<Inner>,
+    session_id: Option<SessionId>,
+    text: String,
+    source: TurnSource,
+    overrides: TurnOverrides,
+    preflight_frame_id: Option<u64>,
+) -> Result<(SessionId, u64), String> {
+    if text.trim().is_empty() {
+        return Err("empty turn text".into());
+    }
+    if source == TurnSource::Voice && inner.has_active_voice_turn() {
+        return Err("Already answering a voice turn — press Silence to cancel first.".into());
+    }
+    let session = resolve_session(inner, session_id.clone(), source)?;
+    let sid = session.id().clone();
+    // Guard against concurrent turns from the GUI or another CLI process on the same session.
+    match session.try_lock_turn() {
+        Ok(Some(_probe_lock)) => {}
+        Ok(None) => {
+            return Err(format!("conversation {sid} is currently busy in another Tasuke window"));
+        }
+        Err(_) => {}
+    }
+    let mut options = inner.resolve_options(source, &overrides);
+    let speak_reply = source == TurnSource::Voice && options.tts_output;
+    options.preflight_frame = preflight_frame_id
+        .and_then(|id| inner.vision.get(id))
+        .or_else(|| inner.vision.latest_if_fresh(DEFAULT_PREFLIGHT_MAX_AGE));
+
+    let turn_id = inner.next_turn_id.fetch_add(1, Ordering::SeqCst) + 1;
+    {
+        let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.active_turns.contains_key(&sid) {
+            return Err(format!("a turn is already running on session {sid}"));
+        }
+        if source == TurnSource::Voice
+            && st.active_turns.values().any(|t| t.source == TurnSource::Voice)
+        {
+            return Err("Already answering a voice turn — press Silence to cancel first.".into());
+        }
+        // Only update the default unpinned voice session when no explicit session_id
+        // was requested and the user has not pinned a specific conversation.
+        let voice_session_changed = if source == TurnSource::Voice
+            && session_id.is_none()
+            && !st.voice_session_pinned
+        {
+            let changed = st.voice_session.as_ref() != Some(&sid);
+            st.voice_session = Some(sid.clone());
+            changed
+        } else {
+            false
+        };
+        let my_voice_seq = if source == TurnSource::Voice {
+            inner.voice_turn_seq.fetch_add(1, Ordering::SeqCst) + 1
+        } else {
+            0
+        };
+        let handle = Agent::start(&session, &text, options);
+        let (control, events, join) = handle.split();
+        let approval_ctl = control.clone();
+        st.active_turns.insert(
+            sid.clone(),
+            ActiveTurn { turn_id, control, source, pending_approval: None },
+        );
+        drop(st);
+
+        if voice_session_changed {
+            inner.broadcast(DaemonEvent::VoiceSessionChanged { session_id: Some(sid.clone()) });
+        }
+
+        if source == TurnSource::Voice {
+            inner.set_voice_state(VoiceState::Thinking, Some(text.clone()));
+        }
+        inner.broadcast(DaemonEvent::SessionUpdated { session_id: sid.clone(), running: true });
+        inner.broadcast(DaemonEvent::TurnPrompt {
+            session_id: sid.clone(),
+            turn_id,
+            text: text.clone(),
+            at: tasuke_agent::Timestamp::now(),
+            source,
+        });
+
+        let relay_inner = inner.clone();
+        let relay_sid = sid.clone();
+        let _ = thread::Builder::new().name("tasuke-turn-relay".into()).spawn(move || {
+            let mut chunker = SentenceChunker::new();
+            let mut approval_cancel: Option<Arc<AtomicBool>> = None;
+            let voice_still_current = |r: &Inner| {
+                source != TurnSource::Voice || r.voice_turn_seq.load(Ordering::SeqCst) == my_voice_seq
+            };
+            for event in events {
+                if let Event::Error { text, .. } = &event {
+                    eprintln!("tasuke-daemon: turn error on {relay_sid}: {text}");
+                    if source == TurnSource::Voice && voice_still_current(&relay_inner) {
+                        relay_inner.play_chime(ChimeKind::Cancel);
+                    }
+                }
+                match &event {
+                    Event::ToolCall { needs, .. }
+                        if matches!(
+                            needs,
+                            tasuke_agent::Approval::Ask { .. } | tasuke_agent::Approval::AskRoot { .. }
+                        ) =>
+                    {
+                        let mut st = relay_inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(t) = st.active_turns.get_mut(&relay_sid)
+                            && t.turn_id == turn_id
+                        {
+                            t.pending_approval = Some(event.clone());
+                        }
+                    }
+                    Event::ToolStarted { .. } | Event::ToolOutput { .. } | Event::TurnFinished { .. } => {
+                        let mut st = relay_inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(t) = st.active_turns.get_mut(&relay_sid)
+                            && t.turn_id == turn_id
+                        {
+                            t.pending_approval = None;
+                        }
+                    }
+                    _ => {}
+                }
+                if source == TurnSource::Voice {
+                    match &event {
+                        Event::ToolCall { id, call, needs }
+                            if matches!(
+                                needs,
+                                tasuke_agent::Approval::Ask { .. } | tasuke_agent::Approval::AskRoot { .. }
+                            ) =>
+                        {
+                            if let Some(prev) = approval_cancel.take() {
+                                prev.store(true, Ordering::SeqCst);
+                            }
+                            let summary = call.summary();
+                            if voice_still_current(&relay_inner) {
+                                relay_inner.set_voice_state(
+                                    VoiceState::AwaitingApproval,
+                                    Some(format!(
+                                        "{summary} — open Tasuke to approve or decline (skips in 45 s)"
+                                    )),
+                                );
+                                relay_inner.play_chime(ChimeKind::Attention);
+                                if speak_reply
+                                    && let Some(p) = relay_inner.speech()
+                                {
+                                    p.enqueue(
+                                        "I need your approval in Tasuke to run that, or I'll skip it in 45 seconds.",
+                                    );
+                                }
+                            }
+                            let done = Arc::new(AtomicBool::new(false));
+                            approval_cancel = Some(done.clone());
+                            let call_id = id.clone();
+                            let ctl = approval_ctl.clone();
+                            let timer_inner = relay_inner.clone();
+                            let _ = thread::Builder::new().name("tasuke-voice-approval-timeout".into()).spawn(
+                                move || {
+                                    for _ in 0..450 {
+                                        if done.load(Ordering::SeqCst)
+                                            || ctl.is_finished()
+                                            || timer_inner.shutdown.load(Ordering::SeqCst)
+                                        {
+                                            return;
+                                        }
+                                        thread::sleep(Duration::from_millis(100));
+                                    }
+                                    if !done.swap(true, Ordering::SeqCst) && !ctl.is_finished() {
+                                        ctl.decide(
+                                            &call_id,
+                                            tasuke_agent::Decision::Deny {
+                                                note: Some(
+                                                    "Timed out waiting for approval during a hands-free voice turn. Open Tasuke to approve commands."
+                                                        .into(),
+                                                ),
+                                            },
+                                        );
+                                        if speak_reply
+                                            && timer_inner.voice_turn_seq.load(Ordering::SeqCst) == my_voice_seq
+                                            && let Some(p) = timer_inner.speech()
+                                        {
+                                            p.enqueue("Skipped that step because it wasn't approved in time.");
+                                        }
+                                    }
+                                },
+                            );
+                        }
+                        Event::ToolStarted { .. } | Event::ToolOutput { .. } => {
+                            if let Some(prev) = approval_cancel.take() {
+                                prev.store(true, Ordering::SeqCst);
+                                if voice_still_current(&relay_inner) {
+                                    relay_inner.set_voice_state(VoiceState::Thinking, None);
+                                }
+                            }
+                        }
+                        Event::TurnFinished { .. } => {
+                            if let Some(prev) = approval_cancel.take() {
+                                prev.store(true, Ordering::SeqCst);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if speak_reply && voice_still_current(&relay_inner) {
+                    match &event {
+                        Event::TextDelta { text } => {
+                            if let Some(p) = relay_inner.speech() {
+                                for sentence in chunker.push(text) {
+                                    p.enqueue(sentence);
+                                }
+                            }
+                        }
+                        Event::TurnFinished { .. } => {
+                            if let Some(p) = relay_inner.speech()
+                                && let Some(tail) = chunker.flush()
+                            {
+                                p.enqueue(tail);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                relay_inner.broadcast(DaemonEvent::TurnEvent { session_id: relay_sid.clone(), turn_id, event });
+            }
+            if let Some(prev) = approval_cancel.take() {
+                prev.store(true, Ordering::SeqCst);
+            }
+            if let Some(j) = join {
+                let _ = j.join();
+            }
+            {
+                let mut st = relay_inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                if st.active_turns.get(&relay_sid).is_some_and(|t| t.turn_id == turn_id) {
+                    st.active_turns.remove(&relay_sid);
+                }
+            }
+            relay_inner.broadcast(DaemonEvent::SessionUpdated { session_id: relay_sid, running: false });
+            if source == TurnSource::Voice
+                && !relay_inner.speech().is_some_and(|p| p.is_speaking())
+                && !relay_inner.has_active_voice_turn()
+                && relay_inner.state.lock().unwrap_or_else(|e| e.into_inner()).active_voice_capture.is_none()
+            {
+                relay_inner.set_voice_state(VoiceState::Idle, None);
+            }
+        });
+    }
+    Ok((sid, turn_id))
+}
+
+fn sync_wake_monitor(inner: &Arc<Inner>) {
+    let vcfg = inner.voice_cfg();
+    let want = inner.config.enable_voice_monitor && vcfg.trigger.uses_wake_word() && !inner.shutdown.load(Ordering::SeqCst);
+    let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+    if !want {
+        if let Some(old) = st.wake_monitor.take() {
+            old.stop.store(true, Ordering::SeqCst);
+        }
+        return;
+    }
+    let key = WakeMonitorKey::from_cfg(&vcfg);
+    if st.wake_monitor.as_ref().is_some_and(|m| m.key == key && !m.stop.load(Ordering::SeqCst)) {
+        return;
+    }
+    if let Some(old) = st.wake_monitor.take() {
+        old.stop.store(true, Ordering::SeqCst);
+    }
+    let stop = Arc::new(AtomicBool::new(false));
+    let healthy = Arc::new(AtomicBool::new(false));
+    st.wake_monitor = Some(WakeMonitorHandle { stop: stop.clone(), healthy: healthy.clone(), key });
+    drop(st);
+
+    let runtime_dir = inner.config.paths.runtime_dir.clone();
+    let wake_inner = Arc::downgrade(inner);
+    let pause_inner = Arc::downgrade(inner);
+    let phrases_inner = Arc::downgrade(inner);
+    let start_inner = Arc::downgrade(inner);
+    spawn_wake_monitor(
+        vcfg,
+        runtime_dir,
+        stop,
+        healthy,
+        inner.shutdown.clone(),
+        move || {
+            pause_inner.upgrade().is_some_and(|s| {
+                let st = s.state.lock().unwrap_or_else(|e| e.into_inner());
+                st.active_voice_capture.is_some()
+                    || st.voice_state != VoiceState::Idle
+                    || s.speech().is_some_and(|p| p.is_speaking())
+            })
+        },
+        move || phrases_inner.upgrade().map(|s| s.voice_cfg().wake_phrases).unwrap_or_default(),
+        move || {
+            let s = start_inner.upgrade()?;
+            let cancel = AtomicBool::new(false);
+            let session_id = s.state.lock().unwrap_or_else(|e| e.into_inner()).voice_session.clone();
+            let target = s.voice_cfg().capture_target;
+            let info = s
+                .vision
+                .capture_preflight(&s.aizomectl(), target, session_id.as_ref(), &cancel)
+                .ok()?;
+            s.broadcast(DaemonEvent::VisionCaptured { info: info.clone() });
+            Some(info.frame_id)
+        },
+        move |text, frame_id| {
+            let Some(s) = wake_inner.upgrade() else { return };
+            dispatch_wake_utterance(&s, text, frame_id);
+        },
+    );
+}
+
+fn dispatch_wake_utterance(s: &Arc<Inner>, text: String, frame_id: Option<u64>) {
+    // Two-step wake phrase ("Hey Tasuke" + pause): chime and open active listening.
+    if text.trim().is_empty() {
+        if let Err(e) = voice_start_with_mode(s, true) {
+            log::warn!("tasuke wake follow-up listen failed: {e}");
+        }
+        return;
+    }
+    // One-shot wake phrase + question ("Hey Tasuke, what quest next?"):
+    // Never silently cancel a pending tool approval; alert the user instead.
+    if s.state.lock().unwrap_or_else(|e| e.into_inner()).voice_state == VoiceState::AwaitingApproval {
+        s.play_chime(ChimeKind::Attention);
+        if let Some(p) = s.speech() {
+            p.enqueue(
+                "An action is waiting for your approval in Tasuke. Approve or decline it there, or press silence to cancel.",
+            );
+        }
+        return;
+    }
+    // Acknowledge with the stop/submitted chime and send immediately.
+    s.play_chime(ChimeKind::Stop);
+    if s.voice_cfg().barge_in {
+        if let Some(p) = s.speech() {
+            p.interrupt();
+        }
+        s.cancel_voice_turn();
+        s.wait_for_voice_turn_clear(Duration::from_millis(800));
+    }
+    // Passive wake-word triggers must NEVER auto-run commands without explicit
+    // user approval, so ambient audio (games, videos, calls) cannot trigger mutations.
+    let wake_overrides = TurnOverrides { auto_approve_commands: Some(false), ..TurnOverrides::default() };
+    if let Err(e) = start_turn_inner(s, None, text, TurnSource::Voice, wake_overrides, frame_id) {
+        log::warn!("tasuke wake turn failed: {e}");
+        s.set_voice_state(VoiceState::Idle, Some(e));
+    }
+}
+
+/// Compute Koe capture `(silence_seconds, max_seconds)` for a voice start.
+/// Push-to-talk disables silence auto-stop (`0.0`) so pausing to think never
+/// cuts off the speaker; only voice-initiated (wake-word) prompts auto-finish
+/// on trailing silence.
+fn voice_capture_params(vcfg: &VoiceConfig, auto_stop_on_silence: bool) -> (f32, u64) {
+    if auto_stop_on_silence {
+        (vcfg.silence_seconds, vcfg.max_seconds)
+    } else {
+        (0.0, vcfg.max_seconds.max(300))
+    }
+}
+
+fn voice_start(inner: &Arc<Inner>) -> Result<(), String> {
+    voice_start_with_mode(inner, false)
+}
+
+fn voice_start_with_mode(inner: &Arc<Inner>, auto_stop_on_silence: bool) -> Result<(), String> {
+    let (already_listening, awaiting_approval) = {
+        let st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        (st.active_voice_capture.is_some(), st.voice_state == VoiceState::AwaitingApproval)
+    };
+    if already_listening {
+        return Err("already listening".into());
+    }
+    if awaiting_approval {
+        inner.play_chime(ChimeKind::Attention);
+        if let Some(p) = inner.speech() {
+            p.enqueue(
+                "An action is waiting for your approval in Tasuke. Approve or decline it there, or press silence to cancel.",
+            );
+        }
+        return Err(
+            "An action is waiting for your approval in Tasuke — approve or decline it there, or press Silence to cancel."
+                .into(),
+        );
+    }
+    let vcfg = inner.voice_cfg();
+    if vcfg.barge_in {
+        if let Some(p) = inner.speech() {
+            p.interrupt();
+        }
+        inner.cancel_voice_turn();
+        inner.wait_for_voice_turn_clear(Duration::from_millis(800));
+    } else if inner.has_active_voice_turn() {
+        return Err("Already answering a voice turn — enable barge-in or press Silence first.".into());
+    }
+
+    // Fire preflight vision immediately in parallel with microphone start so
+    // the frame reflects what the user was looking at the instant they spoke.
+    let preflight_slot: Arc<Mutex<Option<u64>>> = Arc::new(Mutex::new(None));
+    {
+        let vis_inner = inner.clone();
+        let slot = preflight_slot.clone();
+        let target = vcfg.capture_target;
+        let _ = thread::Builder::new().name("tasuke-voice-preflight".into()).spawn(move || {
+            let cancel = AtomicBool::new(false);
+            let sid = vis_inner.state.lock().unwrap_or_else(|e| e.into_inner()).voice_session.clone();
+            if let Ok(info) = vis_inner.vision.capture_preflight(
+                &vis_inner.aizomectl(),
+                target,
+                sid.as_ref(),
+                &cancel,
+            ) {
+                *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(info.frame_id);
+                vis_inner.broadcast(DaemonEvent::VisionCaptured { info });
+            }
+        });
+    }
+
+    let n = inner.next_voice_token.fetch_add(1, Ordering::Relaxed) + 1;
+    let kind = if auto_stop_on_silence { "wake" } else { "ptt" };
+    let token = format!("tasuke-{kind}-{}-{n}", std::process::id());
+    let (silence_seconds, max_seconds) = voice_capture_params(&vcfg, auto_stop_on_silence);
+    let koe = KoeClient::new(vcfg.resolved_koe_socket());
+    koe.start(&token, silence_seconds, max_seconds)
+        .map_err(|e| format!("starting Koe capture: {e}"))?;
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    let chime_stopped = Arc::new(AtomicBool::new(false));
+    {
+        let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.active_voice_capture = Some(ActiveVoiceCapture {
+            token: token.clone(),
+            cancel: cancel.clone(),
+            chime_stopped: chime_stopped.clone(),
+            preflight_frame: preflight_slot,
+            is_wake: auto_stop_on_silence,
+        });
+    }
+    inner.play_chime(ChimeKind::Start);
+    inner.set_voice_state(VoiceState::Listening, None);
+
+    // Poll Koe until recording/transcription completes (via manual stop or, for wake-word prompts, silence auto-stop).
+    let poll_inner = inner.clone();
+    let max_wait = Duration::from_secs(max_seconds.saturating_add(30));
+    let _ = thread::Builder::new().name("tasuke-voice-poll".into()).spawn(move || {
+        let reply = koe.wait_for_transcript(&token, &cancel, max_wait);
+        let (preflight_id, is_wake) = {
+            let mut st = poll_inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.active_voice_capture.as_ref().is_some_and(|c| c.token == token) {
+                st.active_voice_capture
+                    .take()
+                    .map(|c| (*c.preflight_frame.lock().unwrap_or_else(|e| e.into_inner()), c.is_wake))
+                    .unwrap_or((None, false))
+            } else {
+                (None, false)
+            }
+        };
+        if cancel.load(Ordering::SeqCst) || poll_inner.shutdown.load(Ordering::SeqCst) {
+            return;
+        }
+        // Play the stop-listening chime once if Koe auto-stopped on trailing silence.
+        if !chime_stopped.swap(true, Ordering::SeqCst) {
+            poll_inner.play_chime(ChimeKind::Stop);
+        }
+        match reply {
+            Ok(cap) => {
+                if let Some(text) = cap.text.filter(|t| !t.trim().is_empty()) {
+                    // Always-listening wake-word turns never auto-approve commands.
+                    let overrides = TurnOverrides {
+                        auto_approve_commands: is_wake.then_some(false),
+                        ..TurnOverrides::default()
+                    };
+                    if let Err(e) =
+                        start_turn_inner(&poll_inner, None, text, TurnSource::Voice, overrides, preflight_id)
+                    {
+                        poll_inner.set_voice_state(VoiceState::Idle, Some(e));
+                    }
+                } else {
+                    if let Some(err) = &cap.error {
+                        eprintln!("tasuke-daemon: voice capture error: {err}");
+                        poll_inner.play_chime(ChimeKind::Cancel);
+                    }
+                    poll_inner.set_voice_state(VoiceState::Idle, cap.error);
+                }
+            }
+            Err(e) => {
+                eprintln!("tasuke-daemon: voice capture failed: {e}");
+                poll_inner.play_chime(ChimeKind::Cancel);
+                poll_inner.set_voice_state(VoiceState::Idle, Some(e.to_string()));
+            }
+        }
+    });
+    Ok(())
+}
+
+fn voice_stop(inner: &Arc<Inner>) -> Result<(), String> {
+    let found = {
+        let st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.active_voice_capture.as_ref().map(|c| (c.token.clone(), c.chime_stopped.clone()))
+    };
+    let Some((token, chime_stopped)) = found else {
+        return Err("not currently listening".into());
+    };
+    if !chime_stopped.swap(true, Ordering::SeqCst) {
+        inner.play_chime(ChimeKind::Stop);
+    }
+    inner.set_voice_state(VoiceState::Transcribing, None);
+    let koe = KoeClient::new(inner.voice_cfg().resolved_koe_socket());
+    koe.stop(&token).map_err(|e| format!("stopping Koe capture: {e}"))?;
+    Ok(())
+}
+
+fn voice_toggle(inner: &Arc<Inner>) -> Result<(), String> {
+    let listening = inner.state.lock().unwrap_or_else(|e| e.into_inner()).active_voice_capture.is_some();
+    if listening { voice_stop(inner) } else { voice_start(inner) }
+}
+
+fn voice_interrupt(inner: &Arc<Inner>) {
+    if let Some(p) = inner.speech() {
+        p.interrupt();
+    }
+    let active = inner.state.lock().unwrap_or_else(|e| e.into_inner()).active_voice_capture.take();
+    if let Some(cap) = active {
+        cap.chime_stopped.store(true, Ordering::SeqCst);
+        cap.cancel.store(true, Ordering::SeqCst);
+        inner.play_chime(ChimeKind::Cancel);
+        let koe = KoeClient::new(inner.voice_cfg().resolved_koe_socket());
+        let _ = koe.cancel(&cap.token);
+    }
+    inner.cancel_voice_turn();
+    inner.set_voice_state(VoiceState::Idle, None);
+}
+
+fn resolve_session(inner: &Inner, requested: Option<SessionId>, source: TurnSource) -> Result<Session, String> {
+    if let Some(id) = requested {
+        return Session::load(&inner.config.data_dir, &id).map_err(|e| format!("loading session {id}: {e}"));
+    }
+    if source == TurnSource::Voice {
+        let (existing, busy_in_daemon) = {
+            let st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            let id = st.voice_session.clone();
+            let busy = id.as_ref().is_some_and(|sid| st.active_turns.contains_key(sid));
+            (id, busy)
+        };
+        if !busy_in_daemon
+            && let Some(id) = existing
+            && let Ok(s) = Session::load(&inner.config.data_dir, &id)
+            && matches!(s.try_lock_turn(), Ok(Some(_)))
+        {
+            return Ok(s);
+        }
+    }
+    Session::create(&inner.config.data_dir).map_err(|e| format!("creating session: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, Read, Write};
+    use std::net::TcpListener;
+    use tasuke_agent::{CaptureTarget, CapturedFrame, Event, FinishReason, WindowContext};
+
+    fn temp_root(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("tasuke-daemon-{tag}-{}-{}", std::process::id(), rand_suffix()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn rand_suffix() -> u64 {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let t = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().subsec_nanos() as u64;
+        t.wrapping_mul(31).wrapping_add(n)
+    }
+
+    /// Minimal fake OpenAI SSE server capturing each incoming request body.
+    fn spawn_fake_llm(replies: Vec<String>) -> (String, Arc<Mutex<Vec<serde_json::Value>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_bg = seen.clone();
+        thread::spawn(move || {
+            let mut pending = std::collections::VecDeque::from(replies);
+            while !pending.is_empty() {
+                let Ok((mut stream, _)) = listener.accept() else { break };
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let mut header_end = None;
+                let mut content_len = 0usize;
+                loop {
+                    let Ok(n) = stream.read(&mut tmp) else { break };
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    if header_end.is_none()
+                        && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        header_end = Some(pos + 4);
+                        let headers = String::from_utf8_lossy(&buf[..pos]);
+                        for line in headers.lines() {
+                            if let Some((k, v)) = line.split_once(':')
+                                && k.trim().eq_ignore_ascii_case("content-length")
+                            {
+                                content_len = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                    if let Some(he) = header_end
+                        && buf.len() >= he + content_len
+                    {
+                        break;
+                    }
+                }
+                let head = String::from_utf8_lossy(&buf[..header_end.unwrap_or(buf.len())]);
+                if head.starts_with("GET /health") {
+                    let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}");
+                    continue;
+                }
+                if head.starts_with("GET /props") {
+                    let body = r#"{"default_generation_settings":{"n_ctx":32768}}"#;
+                    let _ = stream.write_all(
+                        format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len()).as_bytes(),
+                    );
+                    continue;
+                }
+                let reply = pending.pop_front().unwrap();
+                if let Some(he) = header_end
+                    && let Ok(val) = serde_json::from_slice::<serde_json::Value>(&buf[he..he + content_len])
+                {
+                    seen_bg.lock().unwrap().push(val);
+                }
+                let sse = format!(
+                    "data: {{\"choices\":[{{\"delta\":{{\"content\":{}}},\"finish_reason\":null}}]}}\n\n\
+                     data: {{\"choices\":[{{\"delta\":{{}},\"finish_reason\":\"stop\"}}],\"usage\":{{\"prompt_tokens\":10,\"completion_tokens\":5}}}}\n\n\
+                     data: [DONE]\n\n",
+                    serde_json::to_string(&reply).unwrap()
+                );
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
+                    sse.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+        (format!("http://127.0.0.1:{}/v1", addr.port()), seen)
+    }
+
+    #[test]
+    fn daemon_streams_voice_turn_with_preflight_vision_and_tts_prompt() {
+        let root = temp_root("voice-vision");
+        let (base_url, seen) = spawn_fake_llm(vec![
+            "Head south to Stranglethorn Vale next.".into(),
+            "Still in Stranglethorn Vale.".into(),
+        ]);
+        let mut opts = Options::new(base_url, "test-model");
+        opts.vision = true;
+        opts.data_dir = DataDir::new(root.join("data"));
+
+        let mut voice = VoiceConfig::default();
+        voice.tts.backend = crate::tts::TtsBackend::Disabled;
+        let cfg = DaemonConfig {
+            socket: root.join("agent.sock"),
+            paths: Paths::under(&root),
+            data_dir: DataDir::new(root.join("data")),
+            default_options: Some(opts),
+            voice: Some(voice),
+            enable_voice_monitor: false,
+        };
+        let daemon = DaemonHandle::start(cfg).unwrap();
+        let client = daemon.client();
+
+        let (pid, ver) = client.ping().unwrap();
+        assert_eq!(pid, std::process::id());
+        assert_eq!(ver, PROTOCOL_VERSION);
+
+        // Pre-populate a synthetic World of Warcraft frame in the daemon's RAM buffer.
+        let win = WindowContext {
+            id: Some(99),
+            title: "World of Warcraft".into(),
+            app_id: "wow.exe".into(),
+            output: Some("DP-1".into()),
+            x: 0.0,
+            y: 0.0,
+            w: 1920.0,
+            h: 1080.0,
+        };
+        let frame = Arc::new(CapturedFrame::from_rgba(
+            1,
+            CaptureTarget::FocusedWindow,
+            640,
+            360,
+            vec![80u8; 640 * 360 * 4],
+            Some(win.clone()),
+            10,
+        ));
+        let info = daemon.vision_buffer().insert_frame(frame, None);
+        assert!(info.changed);
+
+        // Subscribe from a second client before starting the voice turn.
+        let mut sub = client.subscribe(None).unwrap();
+        sub.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+
+        let (sid, tid) = client
+            .start_turn(
+                None,
+                "Look at my quest log and tell me where to level next.",
+                TurnSource::Voice,
+                TurnOverrides::default(),
+                Some(info.frame_id),
+            )
+            .unwrap();
+        assert_eq!(tid, 1);
+
+        let mut got_text = String::new();
+        let mut finished = false;
+        for ev in &mut sub {
+            match ev.unwrap() {
+                DaemonEvent::TurnEvent { session_id, event: Event::TextDelta { text }, .. } if session_id == sid => {
+                    got_text.push_str(&text);
+                }
+                DaemonEvent::TurnEvent {
+                    session_id,
+                    event: Event::TurnFinished { reason: FinishReason::Answered, .. },
+                    ..
+                } if session_id == sid => {
+                    finished = true;
+                }
+                DaemonEvent::SessionUpdated { session_id, running: false } if session_id == sid && finished => {
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert!(finished);
+        assert!(got_text.contains("Stranglethorn"));
+
+        // Verify the LLM received BOTH the TTS system prompt AND the preflight JPEG image!
+        let bodies = seen.lock().unwrap();
+        let req1 = bodies.last().expect("captured request");
+        let sys = req1["messages"][0]["content"].as_str().unwrap_or("");
+        assert!(sys.contains("Voice mode is on"), "expected TTS prompt, got: {sys}");
+        assert!(sys.contains("Read-only screen vision is on"), "expected read-only vision prompt, got: {sys}");
+        let req1_json = req1.to_string();
+        assert!(req1_json.contains("data:image/jpeg;base64,"), "expected JPEG preflight image attached");
+        drop(bodies);
+
+        // Follow-up voice turn with an identical frame should reuse the same
+        // voice_session AND skip re-uploading identical pixels!
+        let frame2 = Arc::new(CapturedFrame::from_rgba(
+            2,
+            CaptureTarget::FocusedWindow,
+            640,
+            360,
+            vec![80u8; 640 * 360 * 4],
+            Some(win),
+            8,
+        ));
+        let info2 = daemon.vision_buffer().insert_frame(frame2, Some(&sid));
+        assert!(!info2.changed);
+
+        let (sid2, _) = client
+            .start_turn(
+                None,
+                "Check my screen again.",
+                TurnSource::Voice,
+                TurnOverrides::default(),
+                Some(info2.frame_id),
+            )
+            .unwrap();
+        assert_eq!(sid2, sid, "voice turns without session_id should continue the voice session");
+
+        let mut finished2 = false;
+        for ev in &mut sub {
+            match ev.unwrap() {
+                DaemonEvent::TurnEvent { session_id, event: Event::TurnFinished { .. }, .. } if session_id == sid => {
+                    finished2 = true;
+                }
+                DaemonEvent::SessionUpdated { session_id, running: false } if session_id == sid && finished2 => {
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert!(finished2);
+
+        let bodies = seen.lock().unwrap();
+        let req2 = bodies.last().unwrap();
+        let last_msg = req2["messages"].as_array().unwrap().last().unwrap();
+        assert!(
+            last_msg.to_string().contains("Screen unchanged since last frame"),
+            "identical second frame should skip re-upload: {last_msg}"
+        );
+
+        let status = client.status().unwrap();
+        assert_eq!(status.voice_session.as_ref(), Some(&sid));
+        assert_eq!(status.active_turns, 0);
+
+        let transcript = client.get_transcript(sid).unwrap();
+        assert!(!transcript.is_empty());
+
+        daemon.stop();
+        daemon.join();
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn daemon_broadcasts_watcher_alerts_and_recovers_stale_socket() {
+        let root = temp_root("stale-socket");
+        let sock = root.join("agent.sock");
+        // Leave behind a stale socket file.
+        fs::write(&sock, b"").unwrap();
+
+        let mut voice = VoiceConfig::default();
+        voice.tts.backend = crate::tts::TtsBackend::Disabled;
+        let cfg = DaemonConfig {
+            socket: sock.clone(),
+            paths: Paths::under(&root),
+            data_dir: DataDir::new(root.join("data")),
+            default_options: None,
+            voice: Some(voice),
+            enable_voice_monitor: false,
+        };
+        let daemon = DaemonHandle::start(cfg.clone()).unwrap();
+        // A second daemon on the same live socket must fail cleanly.
+        assert!(DaemonHandle::start(cfg).is_err());
+
+        let client = daemon.client();
+        let mut sub = client.subscribe(None).unwrap();
+        sub.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        // Global subscriptions emit an initial voice-state + voice-session snapshot.
+        assert_eq!(
+            sub.next_event().unwrap().unwrap(),
+            DaemonEvent::VoiceStateChanged { state: VoiceState::Idle, detail: None }
+        );
+        assert_eq!(
+            sub.next_event().unwrap().unwrap(),
+            DaemonEvent::VoiceSessionChanged { session_id: None }
+        );
+        daemon.emit_watcher_alert("thermals", Level::Warning, "GPU hot", "RTX 5090 at 86 C");
+        match sub.next_event().unwrap().unwrap() {
+            DaemonEvent::WatcherAlert { source, title, .. } => {
+                assert_eq!(source, "thermals");
+                assert_eq!(title, "GPU hot");
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        client.shutdown().unwrap();
+        daemon.join();
+        assert!(!sock.exists(), "socket should be cleaned up on shutdown");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn daemon_voice_ptt_flows_through_koe_and_starts_voice_turn() {
+        use std::io::BufRead;
+
+        let root = temp_root("voice-ptt");
+        let koe_sock = root.join("koe.sock");
+        let koe_listener = UnixListener::bind(&koe_sock).unwrap();
+        let stopped = Arc::new(AtomicBool::new(false));
+        let stopped_bg = stopped.clone();
+        let koe_done = Arc::new(AtomicBool::new(false));
+        let koe_done_bg = koe_done.clone();
+
+        // Mock Koe daemon implementing Capture::{Start, Stop, Poll}.
+        let koe_thread = thread::spawn(move || {
+            let _ = koe_listener.set_nonblocking(true);
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while !koe_done_bg.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
+                let Ok((mut stream, _)) = koe_listener.accept() else {
+                    thread::sleep(Duration::from_millis(10));
+                    continue;
+                };
+                let mut line = String::new();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                if reader.read_line(&mut line).is_err() || line.is_empty() {
+                    continue;
+                }
+                let val: serde_json::Value = serde_json::from_str(&line).unwrap();
+                let cmd = val["capture"]["command"].as_str().unwrap_or("");
+                let resp = match cmd {
+                    "start" => serde_json::json!({"ok": true, "capture": {"done": false}}),
+                    "stop" => {
+                        stopped_bg.store(true, Ordering::SeqCst);
+                        serde_json::json!({"ok": true, "capture": {"done": false}})
+                    }
+                    "poll" => {
+                        if stopped_bg.load(Ordering::SeqCst) {
+                            serde_json::json!({
+                                "ok": true,
+                                "capture": {
+                                    "done": true,
+                                    "text": "Where should I farm gold next?",
+                                    "duration_ms": 1200
+                                }
+                            })
+                        } else {
+                            serde_json::json!({"ok": true, "capture": {"done": false}})
+                        }
+                    }
+                    _ => serde_json::json!({"ok": true, "capture": {"done": true}}),
+                };
+                let _ = write_json_line(&mut stream, &resp);
+            }
+        });
+
+        let (base_url, _) = spawn_fake_llm(vec!["Farm Scarlet Monastery for silk cloth.".into()]);
+        let mut opts = Options::new(base_url, "test-model");
+        opts.vision = false;
+        opts.data_dir = DataDir::new(root.join("data"));
+
+        let mut voice = VoiceConfig::default();
+        voice.koe_socket = Some(koe_sock.clone());
+        voice.chime.style = crate::chime::ChimeStyle::Off;
+        voice.tts.backend = crate::tts::TtsBackend::Disabled;
+
+        let cfg = DaemonConfig {
+            socket: root.join("agent.sock"),
+            paths: Paths::under(&root),
+            data_dir: DataDir::new(root.join("data")),
+            default_options: Some(opts),
+            voice: Some(voice),
+            enable_voice_monitor: false,
+        };
+        let daemon = DaemonHandle::start(cfg).unwrap();
+        let client = daemon.client();
+        let mut sub = client.subscribe(None).unwrap();
+        sub.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+
+        client.voice_start().unwrap();
+        assert_eq!(client.status().unwrap().voice_state, VoiceState::Listening);
+        client.voice_toggle().unwrap(); // stops listening
+
+        let mut states = Vec::new();
+        let mut reply = String::new();
+        for ev in &mut sub {
+            match ev.unwrap() {
+                DaemonEvent::VoiceStateChanged { state, .. } => {
+                    states.push(state);
+                    if state == VoiceState::Idle && !reply.is_empty() {
+                        break;
+                    }
+                }
+                DaemonEvent::TurnEvent { event: Event::TextDelta { text }, .. } => {
+                    reply.push_str(&text);
+                }
+                _ => {}
+            }
+        }
+        assert!(states.contains(&VoiceState::Listening), "states: {states:?}");
+        assert!(states.contains(&VoiceState::Transcribing), "states: {states:?}");
+        assert!(states.contains(&VoiceState::Thinking), "states: {states:?}");
+        assert!(reply.contains("Scarlet Monastery"), "reply: {reply}");
+
+        koe_done.store(true, Ordering::SeqCst);
+        let _ = koe_thread.join();
+        daemon.stop();
+        daemon.join();
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn reload_config_updates_trigger_chime_and_accepts_chime_preview() {
+        let root = temp_root("reload-chime");
+        let paths = Paths::under(&root);
+        let mut initial = VoiceConfig::default();
+        initial.chime.style = crate::chime::ChimeStyle::Off;
+        initial.tts.backend = crate::tts::TtsBackend::Disabled;
+        initial.save(&paths).unwrap();
+
+        let cfg = DaemonConfig {
+            socket: root.join("agent.sock"),
+            paths: paths.clone(),
+            data_dir: DataDir::new(root.join("data")),
+            default_options: None,
+            voice: Some(initial.clone()),
+            enable_voice_monitor: false,
+        };
+        let daemon = DaemonHandle::start(cfg).unwrap();
+        let client = daemon.client();
+        assert_eq!(client.status().unwrap().voice_trigger, crate::voice::VoiceTrigger::PushToTalk);
+        client.voice_chime(ChimeKind::Start).unwrap();
+
+        // Update config on disk to Both + Crisp chime, then reload live.
+        let mut updated = initial;
+        updated.trigger = crate::voice::VoiceTrigger::Both;
+        updated.chime.style = crate::chime::ChimeStyle::Crisp;
+        updated.chime.volume = 0.85;
+        updated.save(&paths).unwrap();
+        client.reload_config().unwrap();
+
+        let st = client.status().unwrap();
+        assert_eq!(st.voice_trigger, crate::voice::VoiceTrigger::Both);
+        let loaded = VoiceConfig::load(&paths);
+        assert_eq!(loaded.chime.style, crate::chime::ChimeStyle::Crisp);
+        assert!((loaded.chime.volume - 0.85).abs() < 1e-4);
+
+        daemon.stop();
+        daemon.join();
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn set_voice_session_pins_and_clears_target_and_broadcasts_change() {
+        let root = temp_root("voice-session-pin");
+        let data_dir = DataDir::new(root.join("data"));
+        let s1 = Session::create(&data_dir).unwrap();
+        let s2 = Session::create(&data_dir).unwrap();
+        let mut voice = VoiceConfig::default();
+        voice.chime.style = crate::chime::ChimeStyle::Off;
+        voice.tts.backend = crate::tts::TtsBackend::Disabled;
+
+        let cfg = DaemonConfig {
+            socket: root.join("agent.sock"),
+            paths: Paths::under(&root),
+            data_dir: data_dir.clone(),
+            default_options: None,
+            voice: Some(voice),
+            enable_voice_monitor: false,
+        };
+        let daemon = DaemonHandle::start(cfg).unwrap();
+        let client = daemon.client();
+        let mut sub = client.subscribe(None).unwrap();
+        // Consume initial snapshot.
+        assert_eq!(
+            sub.next().unwrap().unwrap(),
+            DaemonEvent::VoiceStateChanged { state: VoiceState::Idle, detail: None }
+        );
+        assert_eq!(sub.next().unwrap().unwrap(), DaemonEvent::VoiceSessionChanged { session_id: None });
+
+        assert_eq!(client.status().unwrap().voice_session, None);
+        client.set_voice_session(Some(s1.id().clone())).unwrap();
+        assert_eq!(client.status().unwrap().voice_session, Some(s1.id().clone()));
+        assert_eq!(
+            sub.next().unwrap().unwrap(),
+            DaemonEvent::VoiceSessionChanged { session_id: Some(s1.id().clone()) }
+        );
+
+        client.set_voice_session(Some(s2.id().clone())).unwrap();
+        assert_eq!(client.status().unwrap().voice_session, Some(s2.id().clone()));
+        assert_eq!(
+            sub.next().unwrap().unwrap(),
+            DaemonEvent::VoiceSessionChanged { session_id: Some(s2.id().clone()) }
+        );
+
+        client.set_voice_session(None).unwrap();
+        assert_eq!(client.status().unwrap().voice_session, None);
+        assert_eq!(sub.next().unwrap().unwrap(), DaemonEvent::VoiceSessionChanged { session_id: None });
+
+        // Reject unknown session IDs cleanly.
+        let bogus = SessionId::parse("9999999999-deadbe").unwrap();
+        assert!(client.set_voice_session(Some(bogus)).is_err());
+
+        daemon.stop();
+        daemon.join();
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn push_to_talk_disables_silence_cutoff_while_wake_word_keeps_it() {
+        let mut vcfg = VoiceConfig::default();
+        vcfg.silence_seconds = 2.2;
+        vcfg.max_seconds = 45;
+        assert_eq!(voice_capture_params(&vcfg, false), (0.0, 300));
+        assert_eq!(voice_capture_params(&vcfg, true), (2.2, 45));
+
+        // End-to-end check over a fake Koe Unix control socket: `voice_toggle`
+        // (push-to-talk) must send `silence_seconds: 0.0` to Koe.
+        let root = temp_root("ptt-no-silence");
+        let koe_sock = root.join("koe.sock");
+        let listener = UnixListener::bind(&koe_sock).unwrap();
+        let seen_starts: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_bg = seen_starts.clone();
+        let stop_koe = Arc::new(AtomicBool::new(false));
+        let stop_bg = stop_koe.clone();
+        let _ = listener.set_nonblocking(true);
+        let koe_thread = thread::spawn(move || {
+            let mut stopped = false;
+            while !stop_bg.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let mut line = String::new();
+                        let mut reader = BufReader::new(stream.try_clone().unwrap());
+                        if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                            continue;
+                        }
+                        let req: serde_json::Value = serde_json::from_str(&line).unwrap_or_default();
+                        let cmd = req.pointer("/capture/command").and_then(|v| v.as_str()).unwrap_or("");
+                        let resp = match cmd {
+                            "start" => {
+                                seen_bg.lock().unwrap().push(req["capture"].clone());
+                                serde_json::json!({"ok": true, "capture": {"done": false}})
+                            }
+                            "stop" | "cancel" => {
+                                stopped = true;
+                                serde_json::json!({"ok": true, "capture": {"done": true, "text": ""}})
+                            }
+                            "poll" => serde_json::json!({"ok": true, "capture": {"done": stopped, "text": ""}}),
+                            _ => serde_json::json!({"ok": true, "capture": {"done": true}}),
+                        };
+                        let mut out = serde_json::to_vec(&resp).unwrap();
+                        out.push(b'\n');
+                        let _ = stream.write_all(&out);
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let mut voice = VoiceConfig::default();
+        voice.silence_seconds = 2.2;
+        voice.max_seconds = 45;
+        voice.koe_socket = Some(koe_sock);
+        voice.chime.style = crate::chime::ChimeStyle::Off;
+        voice.tts.backend = crate::tts::TtsBackend::Disabled;
+
+        let cfg = DaemonConfig {
+            socket: root.join("agent.sock"),
+            paths: Paths::under(&root),
+            data_dir: DataDir::new(root.join("data")),
+            default_options: None,
+            voice: Some(voice),
+            enable_voice_monitor: false,
+        };
+        let daemon = DaemonHandle::start(cfg).unwrap();
+        let client = daemon.client();
+
+        client.voice_toggle().unwrap();
+        client.voice_stop().unwrap();
+        thread::sleep(Duration::from_millis(120));
+
+        let starts = seen_starts.lock().unwrap();
+        assert_eq!(starts.len(), 1, "expected one Koe start call: {starts:?}");
+        assert_eq!(starts[0]["silence_seconds"].as_f64(), Some(0.0), "{starts:?}");
+        assert_eq!(starts[0]["max_seconds"].as_u64(), Some(300), "{starts:?}");
+        assert!(starts[0]["token"].as_str().unwrap_or("").starts_with("tasuke-ptt-"), "{starts:?}");
+
+        stop_koe.store(true, Ordering::Relaxed);
+        daemon.stop();
+        daemon.join();
+        let _ = koe_thread.join();
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn voice_speak_returns_explicit_error_when_tts_is_muted_or_unauthenticated() {
+        let root = temp_root("voice-speak-err");
+        let mut voice = VoiceConfig::default();
+        voice.chime.style = crate::chime::ChimeStyle::Off;
+        voice.tts.backend = crate::tts::TtsBackend::Disabled;
+
+        let cfg = DaemonConfig {
+            socket: root.join("agent.sock"),
+            paths: Paths::under(&root),
+            data_dir: DataDir::new(root.join("data")),
+            default_options: None,
+            voice: Some(voice),
+            enable_voice_monitor: false,
+        };
+        let daemon = DaemonHandle::start(cfg).unwrap();
+        let client = daemon.client();
+
+        let err = client.voice_speak("Hello test").unwrap_err().to_string();
+        assert!(err.contains("muted"), "expected muted error, got: {err}");
+
+        // Switching to OpenAI Speech pointing at a local HTTP server that returns 401
+        // must surface the API error instead of succeeding silently.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut tmp = [0u8; 4096];
+                let _ = stream.read(&mut tmp);
+                let body = r#"{"error":{"message":"Incorrect API key provided"}}"#;
+                let resp = format!(
+                    "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+        let mut updated = VoiceConfig::default();
+        updated.tts.backend = crate::tts::TtsBackend::OpenAiSpeech;
+        updated.tts.openai_base_url = format!("http://{addr}/v1");
+        updated.save(&Paths::under(&root)).unwrap();
+        client.reload_config().unwrap();
+
+        let err = client.voice_speak("Hello OpenAI").unwrap_err().to_string();
+        let _ = srv.join();
+        // Either `pw-play` is absent in minimal test sandboxes or the 401 body is surfaced —
+        // in neither case may VoiceSpeak silently report Ok(()).
+        assert!(
+            err.contains("Incorrect API key") || err.contains("pw-play"),
+            "expected concrete OpenAI/pw-play error, got: {err}"
+        );
+
+        daemon.stop();
+        daemon.join();
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn voice_turn_approval_state_survives_tts_prompt_and_ptt_press() {
+        let root = temp_root("voice-approval");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let marker = root.join("approved.txt");
+        let tool_args = serde_json::to_string(&serde_json::json!({
+            "command": format!("touch {}", marker.display())
+        }))
+        .unwrap();
+        let tool_args_escaped = serde_json::to_string(&tool_args).unwrap();
+        // Fake LLM: turn 1 requests `run_command` (which requires approval),
+        // turn 2 returns the final spoken answer once approved.
+        let srv = thread::spawn(move || {
+            let mut step = 0usize;
+            while step < 2 {
+                let Ok((mut stream, _)) = listener.accept() else { break };
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let mut header_end = None;
+                let mut content_len = 0usize;
+                loop {
+                    let Ok(n) = stream.read(&mut tmp) else { break };
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    if header_end.is_none()
+                        && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        header_end = Some(pos + 4);
+                        for line in String::from_utf8_lossy(&buf[..pos]).lines() {
+                            if let Some((k, v)) = line.split_once(':')
+                                && k.trim().eq_ignore_ascii_case("content-length")
+                            {
+                                content_len = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                    if let Some(he) = header_end
+                        && buf.len() >= he + content_len
+                    {
+                        break;
+                    }
+                }
+                let head = String::from_utf8_lossy(&buf[..header_end.unwrap_or(buf.len())]);
+                if head.starts_with("GET /health") {
+                    let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}");
+                    continue;
+                }
+                if head.starts_with("GET /props") {
+                    let body = r#"{"default_generation_settings":{"n_ctx":32768}}"#;
+                    let _ = stream.write_all(
+                        format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len()).as_bytes(),
+                    );
+                    continue;
+                }
+                let sse = if step == 0 {
+                    format!(
+                        "data: {{\"choices\":[{{\"delta\":{{\"tool_calls\":[{{\"index\":0,\"id\":\"call_approve_1\",\"type\":\"function\",\"function\":{{\"name\":\"run_command\",\"arguments\":{tool_args_escaped}}}}}]}},\"finish_reason\":null}}]}}\n\n\
+                         data: {{\"choices\":[{{\"delta\":{{}},\"finish_reason\":\"tool_calls\"}}]}}\n\n\
+                         data: [DONE]\n\n"
+                    )
+                } else {
+                    concat!(
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"Command succeeded.\"},\"finish_reason\":null}]}\n\n",
+                        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                        "data: [DONE]\n\n"
+                    )
+                    .to_owned()
+                };
+                step += 1;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
+                    sse.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        let mut opts = Options::new(format!("http://127.0.0.1:{}/v1", addr.port()), "test-model");
+        opts.vision = false;
+        opts.act = true;
+        // Enable auto_approve_commands in config so we also verify wake-word turns
+        // passing `auto_approve_commands: Some(false)` still demand approval!
+        opts.auto_approve_commands = true;
+        opts.data_dir = DataDir::new(root.join("data"));
+
+        // Use a real fast System command so SpeechPlayer exercises `on_speaking(true/false)`
+        // right as `AwaitingApproval` is active.
+        let mut voice = VoiceConfig::default();
+        voice.chime.style = crate::chime::ChimeStyle::Off;
+        voice.tts.backend = crate::tts::TtsBackend::Command;
+        voice.tts.command = vec!["sh".into(), "-c".into(), "sleep 0.05".into()];
+
+        let cfg = DaemonConfig {
+            socket: root.join("agent.sock"),
+            paths: Paths::under(&root),
+            data_dir: DataDir::new(root.join("data")),
+            default_options: Some(opts),
+            voice: Some(voice),
+            enable_voice_monitor: false,
+        };
+        let daemon = DaemonHandle::start(cfg).unwrap();
+        let client = daemon.client();
+        let mut sub = client.subscribe(None).unwrap();
+        sub.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+
+        let (sid, _) = client
+            .start_turn(
+                None,
+                "Run touch marker",
+                TurnSource::Voice,
+                TurnOverrides { auto_approve_commands: Some(false), ..TurnOverrides::default() },
+                None,
+            )
+            .unwrap();
+
+        let mut saw_approval_state = false;
+        let mut call_id = None;
+        for ev in &mut sub {
+            match ev.unwrap() {
+                DaemonEvent::VoiceStateChanged { state: VoiceState::AwaitingApproval, .. } => {
+                    saw_approval_state = true;
+                }
+                DaemonEvent::TurnEvent {
+                    session_id,
+                    event: Event::ToolCall { id, needs, .. },
+                    ..
+                } if session_id == sid
+                    && matches!(needs, tasuke_agent::Approval::Ask { .. }) =>
+                {
+                    call_id = Some(id);
+                    if saw_approval_state {
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let call_id = call_id.expect("expected Ask tool call");
+        // Wait longer than the 50 ms TTS prompt command so `on_speaking(true)` and
+        // `on_speaking(false)` both fire while approval is pending.
+        thread::sleep(Duration::from_millis(200));
+        assert_eq!(
+            client.status().unwrap().voice_state,
+            VoiceState::AwaitingApproval,
+            "TTS speaking the approval prompt must not overwrite AwaitingApproval"
+        );
+
+        // A late-opening GUI subscribing while approval is pending must immediately receive
+        // AwaitingApproval + detail, SessionUpdated { running: true }, and the pending ToolCall.
+        let mut late_sub = client.subscribe(None).unwrap();
+        late_sub.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        match late_sub.next_event().unwrap().unwrap() {
+            DaemonEvent::VoiceStateChanged { state: VoiceState::AwaitingApproval, detail } => {
+                assert!(
+                    detail.as_deref().is_some_and(|d| d.contains("open Tasuke to approve")),
+                    "unexpected detail: {detail:?}"
+                );
+            }
+            other => panic!("expected VoiceStateChanged(AwaitingApproval), got {other:?}"),
+        }
+        assert_eq!(
+            late_sub.next_event().unwrap().unwrap(),
+            DaemonEvent::VoiceSessionChanged { session_id: Some(sid.clone()) }
+        );
+        assert_eq!(
+            late_sub.next_event().unwrap().unwrap(),
+            DaemonEvent::SessionUpdated { session_id: sid.clone(), running: true }
+        );
+        match late_sub.next_event().unwrap().unwrap() {
+            DaemonEvent::TurnEvent { session_id, event: Event::ToolCall { id, needs, .. }, .. } => {
+                assert_eq!(session_id, sid);
+                assert_eq!(id, call_id);
+                assert!(matches!(needs, tasuke_agent::Approval::Ask { .. }));
+            }
+            other => panic!("expected pending ToolCall replay, got {other:?}"),
+        }
+        drop(late_sub);
+
+        // Pressing push-to-talk during pending approval must NOT cancel the turn.
+        let ptt_err = client.voice_start().unwrap_err().to_string();
+        assert!(ptt_err.contains("approval"), "expected approval hint, got: {ptt_err}");
+        assert_eq!(client.status().unwrap().voice_state, VoiceState::AwaitingApproval);
+        assert_eq!(client.status().unwrap().active_turns, 1);
+
+        // Approving transitions out of AwaitingApproval and finishes cleanly.
+        client.decide(sid.clone(), call_id, tasuke_agent::Decision::Allow).unwrap();
+        let mut saw_thinking_after = false;
+        let mut finished = false;
+        for ev in &mut sub {
+            match ev.unwrap() {
+                DaemonEvent::VoiceStateChanged { state: VoiceState::Thinking, .. } => {
+                    saw_thinking_after = true;
+                }
+                DaemonEvent::TurnEvent {
+                    session_id,
+                    event: Event::TurnFinished { reason: FinishReason::Answered, .. },
+                    ..
+                } if session_id == sid => {
+                    finished = true;
+                }
+                DaemonEvent::SessionUpdated { session_id, running: false } if session_id == sid && finished => {
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_thinking_after, "approving must return voice state to Thinking");
+        assert!(finished);
+
+        let _ = srv.join();
+        daemon.stop();
+        daemon.join();
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn pinned_voice_session_is_preserved_when_busy_and_voice_turns_do_not_overlap() {
+        let root = temp_root("voice-pin-overlap");
+        let data_dir = DataDir::new(root.join("data"));
+        let pinned = Session::create(&data_dir).unwrap();
+        let explicit = Session::create(&data_dir).unwrap();
+
+        // Fake LLM whose first reply pauses until released so we can test overlap rejection.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let release = Arc::new(AtomicBool::new(false));
+        let release_bg = release.clone();
+        let srv = thread::spawn(move || {
+            let mut served = 0usize;
+            while served < 2 {
+                let Ok((mut stream, _)) = listener.accept() else { break };
+                let mut tmp = [0u8; 4096];
+                let n = stream.read(&mut tmp).unwrap_or(0);
+                let head = String::from_utf8_lossy(&tmp[..n]);
+                if head.starts_with("GET /health") {
+                    let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}");
+                    continue;
+                }
+                if head.starts_with("GET /props") {
+                    let body = r#"{"default_generation_settings":{"n_ctx":32768}}"#;
+                    let _ = stream.write_all(
+                        format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len()).as_bytes(),
+                    );
+                    continue;
+                }
+                if served == 0 {
+                    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                    while !release_bg.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
+                        thread::sleep(Duration::from_millis(15));
+                    }
+                }
+                served += 1;
+                let sse = concat!(
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"Done.\"},\"finish_reason\":null}]}\n\n",
+                    "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                    "data: [DONE]\n\n"
+                );
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
+                    sse.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        let mut opts = Options::new(format!("http://127.0.0.1:{}/v1", addr.port()), "test-model");
+        opts.vision = false;
+        opts.data_dir = data_dir.clone();
+        let mut voice = VoiceConfig::default();
+        voice.chime.style = crate::chime::ChimeStyle::Off;
+        voice.tts.backend = crate::tts::TtsBackend::Disabled;
+
+        let cfg = DaemonConfig {
+            socket: root.join("agent.sock"),
+            paths: Paths::under(&root),
+            data_dir: data_dir.clone(),
+            default_options: Some(opts),
+            voice: Some(voice),
+            enable_voice_monitor: false,
+        };
+        let daemon = DaemonHandle::start(cfg).unwrap();
+        let client = daemon.client();
+
+        // Pin `pinned` and hold its session lock (simulating an in-process GUI turn).
+        client.set_voice_session(Some(pinned.id().clone())).unwrap();
+        let _gui_lock = pinned.try_lock_turn().unwrap().expect("acquired GUI turn lock");
+
+        // Starting a voice turn falls back to a temporary session WITHOUT overwriting the pin.
+        let (temp_sid, _) = client
+            .start_turn(None, "First voice prompt", TurnSource::Voice, TurnOverrides::default(), None)
+            .unwrap();
+        assert_ne!(&temp_sid, pinned.id());
+        assert_eq!(
+            client.status().unwrap().voice_session.as_ref(),
+            Some(pinned.id()),
+            "fallback voice turn must not silently overwrite explicit voice_session pin"
+        );
+
+        // A second concurrent voice turn must be rejected instead of interleaving audio.
+        let overlap_err = client
+            .start_turn(None, "Second overlapping voice prompt", TurnSource::Voice, TurnOverrides::default(), None)
+            .unwrap_err()
+            .to_string();
+        assert!(overlap_err.contains("Already answering"), "got: {overlap_err}");
+
+        // Release first turn and wait for it to finish.
+        release.store(true, Ordering::SeqCst);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while client.status().unwrap().active_turns > 0 && std::time::Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+
+        // Explicit `--voice --session <other>` also must not overwrite the pin.
+        let (exp_sid, _) = client
+            .start_turn(Some(explicit.id().clone()), "Explicit voice prompt", TurnSource::Voice, TurnOverrides::default(), None)
+            .unwrap();
+        assert_eq!(&exp_sid, explicit.id());
+        assert_eq!(client.status().unwrap().voice_session.as_ref(), Some(pinned.id()));
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while client.status().unwrap().active_turns > 0 && std::time::Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        let _ = srv.join();
+        daemon.stop();
+        daemon.join();
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn end_to_end_wake_word_pipeline_runs_one_shot_and_two_step_voice_turns() {
+        let root = temp_root("e2e-wake");
+        let data_dir = DataDir::new(root.join("data"));
+        let voice_dir = root.join("run/voice");
+        fs::create_dir_all(&voice_dir).unwrap();
+        let koe_sock = root.join("koe.sock");
+        let koe_listener = UnixListener::bind(&koe_sock).unwrap();
+
+        let (base_url, seen_llm) = spawn_fake_llm(vec![
+            "Disk looks healthy.".into(),
+            "It is sunny and 72.".into(),
+        ]);
+
+        let koe_prompts = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
+        let koe_prompts_bg = koe_prompts.clone();
+        let koe_started_followup = Arc::new(Mutex::new(Vec::<f64>::new()));
+        let koe_followup_bg = koe_started_followup.clone();
+        let koe_done = Arc::new(AtomicBool::new(false));
+        let koe_done_bg = koe_done.clone();
+
+        let koe_thread = thread::spawn(move || {
+            let _ = koe_listener.set_nonblocking(true);
+            let mut transcribe_queue = std::collections::VecDeque::from([
+                (None, Some("no speech recognized".to_owned())),
+                (Some("Hey Tassuke, check disk usage.".to_owned()), None),
+                (Some("Hey Taseke.".to_owned()), None),
+            ]);
+            let mut pending: std::collections::HashMap<String, (Option<String>, Option<String>)> =
+                std::collections::HashMap::new();
+            let deadline = std::time::Instant::now() + Duration::from_secs(15);
+            while !koe_done_bg.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
+                let Ok((mut stream, _)) = koe_listener.accept() else {
+                    thread::sleep(Duration::from_millis(10));
+                    continue;
+                };
+                let mut line = String::new();
+                if BufReader::new(&stream).read_line(&mut line).is_err() {
+                    continue;
+                }
+                let Ok(req) = serde_json::from_str::<serde_json::Value>(&line) else {
+                    continue;
+                };
+                let cap = &req["capture"];
+                let cmd = cap["command"].as_str().unwrap_or("");
+                let tok = cap["token"].as_str().unwrap_or("").to_owned();
+                let resp = match cmd {
+                    "transcribe-pcm" => {
+                        koe_prompts_bg
+                            .lock()
+                            .unwrap()
+                            .push(cap.get("prompt").and_then(|v| v.as_str()).map(str::to_owned));
+                        if let Some(res) = transcribe_queue.pop_front() {
+                            pending.insert(tok, res);
+                        }
+                        serde_json::json!({ "version": 1, "ok": true, "capture": { "done": false } })
+                    }
+                    "start" => {
+                        let sil = cap["silence_seconds"].as_f64().unwrap_or(-1.0);
+                        koe_followup_bg.lock().unwrap().push(sil);
+                        pending.insert(tok, (Some("What is the weather?".to_owned()), None));
+                        serde_json::json!({ "version": 1, "ok": true, "capture": { "done": false } })
+                    }
+                    "poll" => {
+                        let (text, err) = pending.remove(&tok).unwrap_or((None, None));
+                        serde_json::json!({
+                            "version": 1,
+                            "ok": true,
+                            "capture": { "done": true, "text": text, "error": err }
+                        })
+                    }
+                    _ => serde_json::json!({ "version": 1, "ok": true, "capture": { "done": true } }),
+                };
+                let _ = writeln!(stream, "{resp}");
+            }
+        });
+
+        let mut opts = Options::new(base_url, "test-model");
+        opts.vision = false;
+        opts.data_dir = data_dir.clone();
+        opts.act = true;
+        opts.auto_approve_commands = true;
+
+        let mut voice = VoiceConfig::default();
+        voice.trigger = crate::voice::VoiceTrigger::Both;
+        voice.wake_phrases = vec!["hey tasuke".into()];
+        voice.speech_threshold = 0.02;
+        voice.silence_seconds = 0.5;
+        voice.koe_socket = Some(koe_sock.clone());
+        voice.chime.style = crate::chime::ChimeStyle::Off;
+        voice.tts.backend = crate::tts::TtsBackend::Disabled;
+
+        let cfg = DaemonConfig {
+            socket: root.join("agent.sock"),
+            paths: Paths::under(&root),
+            data_dir: data_dir.clone(),
+            default_options: Some(opts),
+            voice: Some(voice.clone()),
+            enable_voice_monitor: false,
+        };
+        let daemon = DaemonHandle::start(cfg).unwrap();
+        let client = daemon.client();
+
+        // Build 3 raw 16 kHz mono s16 PCM utterances (ambient noise, one-shot wake, bare wake).
+        let chunk_samples = crate::voice::AUDIO_RATE / 50;
+        let quiet: Vec<u8> = (0..chunk_samples).flat_map(|_| 40_i16.to_ne_bytes()).collect();
+        let loud: Vec<u8> =
+            (0..chunk_samples).flat_map(|i| if i % 2 == 0 { 6000_i16 } else { -6000_i16 }.to_ne_bytes()).collect();
+        let mut pcm_stream = Vec::new();
+        for _ in 0..3 {
+            for _ in 0..20 {
+                pcm_stream.extend_from_slice(&quiet);
+            }
+            for _ in 0..25 {
+                pcm_stream.extend_from_slice(&loud);
+            }
+            for _ in 0..35 {
+                pcm_stream.extend_from_slice(&quiet);
+            }
+        }
+
+        let koe = KoeClient::new(&koe_sock);
+        let seq = AtomicU64::new(1);
+        let stop = Arc::new(AtomicBool::new(false));
+        let healthy = Arc::new(AtomicBool::new(false));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let inner = daemon.inner.clone();
+        let phrases = voice.wake_phrases.clone();
+
+        crate::voice::run_wake_monitor_stream(
+            std::io::Cursor::new(pcm_stream),
+            &voice,
+            &koe,
+            &voice_dir,
+            &seq,
+            &stop,
+            &healthy,
+            &shutdown,
+            &|| false,
+            &move || phrases.clone(),
+            &|| None,
+            &move |cmd, frame_id| {
+                dispatch_wake_utterance(&inner, cmd, frame_id);
+                // Wait for the spawned turn or follow-up capture to settle before feeding the next utterance.
+                let settle = std::time::Instant::now() + Duration::from_secs(5);
+                while std::time::Instant::now() < settle {
+                    let st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                    if st.active_turns.is_empty() && st.active_voice_capture.is_none() && st.voice_state == VoiceState::Idle {
+                        break;
+                    }
+                    drop(st);
+                    thread::sleep(Duration::from_millis(20));
+                }
+            },
+        );
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            if seen_llm.lock().unwrap().len() >= 2 && client.status().unwrap().active_turns == 0 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+
+        assert!(healthy.load(Ordering::SeqCst), "wake monitor must remain healthy after 'no speech recognized'");
+        assert_eq!(
+            *koe_prompts.lock().unwrap(),
+            vec![Some("Tasuke".into()), Some("Tasuke".into()), Some("Tasuke".into())]
+        );
+        let followups = koe_started_followup.lock().unwrap().clone();
+        assert_eq!(followups.len(), 1, "bare wake must trigger one follow-up Koe capture");
+        assert!((followups[0] - 0.5).abs() < 0.01, "follow-up wake capture must keep silence auto-stop");
+
+        let llm_reqs = seen_llm.lock().unwrap();
+        assert_eq!(llm_reqs.len(), 2, "expected one-shot + two-step wake turns, got {llm_reqs:?}");
+        let req0 = llm_reqs[0].to_string();
+        let req1 = llm_reqs[1].to_string();
+        assert!(req0.contains("check disk usage."), "first wake turn missing stripped prompt: {req0}");
+        assert!(req1.contains("What is the weather?"), "second two-step wake turn missing follow-up prompt: {req1}");
+
+        koe_done.store(true, Ordering::SeqCst);
+        let _ = koe_thread.join();
+        daemon.stop();
+        daemon.join();
+        let _ = fs::remove_dir_all(root);
+    }
+}

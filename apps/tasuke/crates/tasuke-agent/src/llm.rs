@@ -22,6 +22,7 @@ use crate::provider::Wire;
 pub(crate) enum Delta {
     Reasoning(String),
     Text(String),
+    Notice(String),
 }
 
 /// A whole reply.
@@ -42,6 +43,8 @@ pub(crate) struct Reply {
     pub first_token: Option<Duration>,
     /// A cloud API's reply as it came, to replay unchanged.
     pub raw: Option<Vec<Value>>,
+    /// Base64 images returned by OpenAI's server-side `image_generation` tool: `(id, b64)`.
+    pub generated_images: Vec<(String, String)>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -80,7 +83,9 @@ impl std::fmt::Display for LlmError {
             LlmError::ToolCallParse(e) => write!(f, "the server couldn't parse the model's tool call: {e}"),
             LlmError::ContextFull(e) => write!(f, "the conversation is longer than the model's context: {e}"),
             LlmError::Http { status, body } => write!(f, "the model server answered {status}: {body}"),
-            LlmError::Auth(e) => write!(f, "the API key was refused ({e}); connect the account again in Models"),
+            LlmError::Auth(e) => {
+                write!(f, "authentication was refused ({e}); connect or sign in again in Models")
+            }
             LlmError::Stream(e) => write!(f, "the model's reply broke off: {e}"),
             LlmError::Degenerate(e) => write!(f, "the model got stuck repeating itself ({e})"),
         }
@@ -95,6 +100,11 @@ pub(crate) struct Client {
     agent: ureq::Agent,
     base_url: String,
     api_key: Option<String>,
+    subscription_auth: bool,
+    tools: tasuke_models::ToolsConfig,
+    desktop_active: bool,
+    act: bool,
+    screen: (u32, u32),
     pub model: String,
     pub wire: Wire,
 }
@@ -116,9 +126,33 @@ impl Client {
             agent: ureq::Agent::new_with_config(config),
             base_url: base_url.trim_end_matches('/').to_owned(),
             api_key: api_key.filter(|k| !k.is_empty()),
+            subscription_auth: false,
+            tools: tasuke_models::ToolsConfig::default(),
+            desktop_active: false,
+            act: true,
+            screen: (1440, 900),
             model: model.to_owned(),
             wire,
         }
+    }
+
+    pub(crate) fn with_subscription_auth(mut self, subscription_auth: bool) -> Client {
+        self.subscription_auth = subscription_auth;
+        self
+    }
+
+    pub(crate) fn with_tools_context(
+        mut self,
+        tools: tasuke_models::ToolsConfig,
+        desktop_active: bool,
+        act: bool,
+        screen: (u32, u32),
+    ) -> Client {
+        self.tools = tools;
+        self.desktop_active = desktop_active;
+        self.act = act;
+        self.screen = screen;
+        self
     }
 
     /// The request body for `messages` in this client's wire format.
@@ -132,8 +166,29 @@ impl Client {
     ) -> Value {
         match self.wire {
             Wire::Chat => request_body(&self.model, messages, tools, max_tokens, params, keep_reasoning),
-            Wire::Anthropic => crate::anthropic::body(&self.model, messages, tools, max_tokens, params),
-            Wire::Responses => crate::responses::body(&self.model, messages, tools, max_tokens, params),
+            Wire::Anthropic => crate::anthropic::body_with_tools(
+                &self.model,
+                messages,
+                tools,
+                max_tokens,
+                params,
+                &self.tools.anthropic,
+                self.screen,
+                self.desktop_active,
+                self.act,
+            ),
+            Wire::Responses => crate::responses::body_with_tools(
+                &self.model,
+                messages,
+                tools,
+                max_tokens,
+                params,
+                self.subscription_auth,
+                &self.tools.openai,
+                self.screen,
+                self.desktop_active,
+                self.act,
+            ),
         }
     }
 
@@ -156,8 +211,13 @@ impl Client {
                     ("x-api-key".into(), k.clone()),
                     ("anthropic-version".into(), tasuke_models::cloud::ANTHROPIC_VERSION.into()),
                 ];
-                if let Some(beta) = crate::anthropic::betas(&self.model) {
-                    h.push(("anthropic-beta".into(), beta.into()));
+                if let Some(beta) = crate::anthropic::betas_with_tools(
+                    &self.model,
+                    &self.tools.anthropic,
+                    self.desktop_active,
+                    self.act,
+                ) {
+                    h.push(("anthropic-beta".into(), beta));
                 }
                 h
             }
@@ -361,6 +421,7 @@ enum Attempt {
 }
 
 /// A failure an event in the stream reported.
+#[derive(Debug)]
 pub(crate) struct StreamFailure {
     pub status: u16,
     pub message: String,
@@ -374,11 +435,16 @@ fn error_text(err: &Value) -> String {
 }
 
 /// The message in an error body: `{"error": {"message": …}}` (OpenAI,
-/// Anthropic) or `{"error": "…"}`; else the text itself.
+/// Anthropic), `{"error": "…"}`, or `{"detail": "…"}` (OpenAI direct admission);
+/// else the text itself.
 fn error_message(text: &str) -> String {
     serde_json::from_str::<Value>(text)
         .ok()
-        .and_then(|v| v.get("error").map(error_text))
+        .and_then(|v| {
+            v.get("error")
+                .map(error_text)
+                .or_else(|| v.get("detail").and_then(Value::as_str).map(str::to_owned))
+        })
         .unwrap_or_else(|| text.to_owned())
 }
 
@@ -391,6 +457,9 @@ fn classify_error(status: u16, text: &str, cloud: bool) -> Attempt {
     }
     if cloud && (status == 401 || status == 403) {
         return Attempt::Fatal(LlmError::Auth(message));
+    }
+    if cloud && lower.contains("subscription_sharing_usage_limit_exceeded") {
+        return Attempt::Fatal(LlmError::Http { status, body: message });
     }
     if cloud && (status == 429 || status == 503 || status == 529 || lower.contains("overloaded")) {
         return Attempt::Busy { status, body: message };
@@ -490,6 +559,9 @@ pub(crate) struct Accumulator {
     pub(crate) reply: Reply,
     /// Tool calls by their stream index: index, id, name, arguments.
     pub(crate) calls: Vec<(u64, Option<String>, String, String)>,
+    /// Partial JSON input buffers for provider-executed server tools (e.g.
+    /// Anthropic `server_tool_use` / `mcp_tool_use`), keyed by stream index.
+    pub(crate) server_inputs: BTreeMap<u64, String>,
     /// A cloud API's output as it came, by its index (Claude's blocks,
     /// OpenAI's items).
     pub(crate) raw: BTreeMap<u64, Value>,
@@ -525,6 +597,7 @@ impl Accumulator {
             wire,
             reply: Reply::default(),
             calls: Vec::new(),
+            server_inputs: BTreeMap::new(),
             raw: BTreeMap::new(),
             checked: 0,
             sent,
@@ -706,7 +779,12 @@ pub(crate) fn request_body(
 ) -> Value {
     let mut body = Map::new();
     body.insert("model".into(), json!(model));
-    body.insert("messages".into(), Value::Array(messages.iter().map(|m| wire_message(m, keep_reasoning)).collect()));
+    body.insert(
+        "messages".into(),
+        Value::Array(
+            crate::context::coalesce_users(messages).iter().map(|m| wire_message(m, keep_reasoning)).collect(),
+        ),
+    );
     body.insert("stream".into(), json!(true));
     body.insert("stream_options".into(), json!({"include_usage": true}));
     body.insert("cache_prompt".into(), json!(true));
@@ -738,7 +816,10 @@ fn wire_message(m: &Message, keep_reasoning: bool) -> Value {
                 .map(|p| match p {
                     Part::Text { text } => json!({"type": "text", "text": text}),
                     Part::Image { path } => match std::fs::read(path) {
-                        Ok(png) => json!({"type": "image_url", "image_url": {"url": format!("data:image/png;base64,{}", base64(&png))}}),
+                        Ok(bytes) => {
+                            let mime = crate::vision::media_type_for(&bytes, path);
+                            json!({"type": "image_url", "image_url": {"url": format!("data:{mime};base64,{}", base64(&bytes))}})
+                        }
                         Err(_) => json!({"type": "text", "text": "[a screenshot that is no longer on disk]"}),
                     },
                 })

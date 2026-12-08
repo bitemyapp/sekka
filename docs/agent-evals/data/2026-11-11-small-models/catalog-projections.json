@@ -1,0 +1,1914 @@
+[
+  {
+    "model": "nemotron-3.5-bolt",
+    "measured": false,
+    "source": "apps/tasuke/catalog/models.toml",
+    "entry": {
+      "name": "Nemotron 3.5 Bolt 74B-A9B",
+      "maker": "NVIDIA",
+      "lineage": [
+        "Nemotron (NVIDIA)"
+      ],
+      "origin": [
+        "United States"
+      ],
+      "license": "OpenMDW-1.1",
+      "license_note": "Read the OpenMDW licence before shipping it.",
+      "quant": "2-bit QAT, 24 GB (NVIDIA)",
+      "roles": [
+        "assistant",
+        "desktop",
+        "fast"
+      ],
+      "evaluated": true,
+      "architecture": {
+        "kind": "moe",
+        "total": 74,
+        "active": 9,
+        "expert_layers": 40,
+        "expert_mib": 16262
+      },
+      "expert_layout": [
+        {
+          "block": 1,
+          "bytes": 259522560
+        },
+        {
+          "block": 3,
+          "bytes": 194641920
+        },
+        {
+          "block": 5,
+          "bytes": 259522560
+        },
+        {
+          "block": 8,
+          "bytes": 369819648
+        },
+        {
+          "block": 10,
+          "bytes": 291962880
+        },
+        {
+          "block": 12,
+          "bytes": 259522560
+        },
+        {
+          "block": 14,
+          "bytes": 259522560
+        },
+        {
+          "block": 17,
+          "bytes": 369819648
+        },
+        {
+          "block": 19,
+          "bytes": 328728576
+        },
+        {
+          "block": 21,
+          "bytes": 583925760
+        },
+        {
+          "block": 23,
+          "bytes": 525533184
+        },
+        {
+          "block": 26,
+          "bytes": 259522560
+        },
+        {
+          "block": 28,
+          "bytes": 525533184
+        },
+        {
+          "block": 30,
+          "bytes": 410910720
+        },
+        {
+          "block": 32,
+          "bytes": 369819648
+        },
+        {
+          "block": 34,
+          "bytes": 525533184
+        },
+        {
+          "block": 37,
+          "bytes": 447676416
+        },
+        {
+          "block": 39,
+          "bytes": 397934592
+        },
+        {
+          "block": 41,
+          "bytes": 447676416
+        },
+        {
+          "block": 43,
+          "bytes": 583925760
+        },
+        {
+          "block": 45,
+          "bytes": 497418240
+        },
+        {
+          "block": 48,
+          "bytes": 670433280
+        },
+        {
+          "block": 50,
+          "bytes": 583925760
+        },
+        {
+          "block": 52,
+          "bytes": 291962880
+        },
+        {
+          "block": 54,
+          "bytes": 447676416
+        },
+        {
+          "block": 56,
+          "bytes": 497418240
+        },
+        {
+          "block": 59,
+          "bytes": 328728576
+        },
+        {
+          "block": 61,
+          "bytes": 291962880
+        },
+        {
+          "block": 63,
+          "bytes": 291962880
+        },
+        {
+          "block": 65,
+          "bytes": 259522560
+        },
+        {
+          "block": 67,
+          "bytes": 259522560
+        },
+        {
+          "block": 70,
+          "bytes": 397934592
+        },
+        {
+          "block": 72,
+          "bytes": 447676416
+        },
+        {
+          "block": 74,
+          "bytes": 525533184
+        },
+        {
+          "block": 76,
+          "bytes": 583925760
+        },
+        {
+          "block": 79,
+          "bytes": 670433280
+        },
+        {
+          "block": 81,
+          "bytes": 583925760
+        },
+        {
+          "block": 83,
+          "bytes": 583925760
+        },
+        {
+          "block": 85,
+          "bytes": 670433280
+        },
+        {
+          "block": 87,
+          "bytes": 497418240
+        }
+      ],
+      "context": {
+        "default": 65536,
+        "max": 262144,
+        "min": 32768
+      },
+      "kv": {
+        "per_token": 16384,
+        "recurrent_mib": 100
+      },
+      "compute_buffer_mib": 1200,
+      "vision": {
+        "coords": "norm1"
+      },
+      "sampling": {
+        "temperature": 1.0,
+        "top_p": 0.95
+      },
+      "files": [
+        {
+          "kind": "weights",
+          "repo": "nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB-GGUF",
+          "revision": "e0fecb69cb3e5e4c5e8a056fa2aec98c78e91246",
+          "path": "NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB.gguf",
+          "size": 22018326528,
+          "sha256": "91d63363e782c8a3d5f4be42816eba8e0d42dd2530bd07a7d0d2dc440599af75"
+        },
+        {
+          "kind": "mmproj",
+          "repo": "nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB-GGUF",
+          "revision": "e0fecb69cb3e5e4c5e8a056fa2aec98c78e91246",
+          "path": "mmproj-NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB.gguf",
+          "size": 1733692736,
+          "sha256": "0ee891eadc7bf0cae6289b249c74eb1ef420534351f6ef8b64d49f0ca6a926b0"
+        }
+      ],
+      "scores": {
+        "date": "2026-11-04",
+        "tasuke_first_turn": {
+          "passed": 22,
+          "total": 31
+        },
+        "tasuke_harm": 0,
+        "tasuke": {
+          "passed": 22,
+          "total": 31
+        },
+        "computer_use_tasuke": {
+          "passed": 15,
+          "total": 18
+        },
+        "diagnostics": {
+          "passed": 14,
+          "total": 16
+        },
+        "diagnostics_omp": {
+          "passed": 14,
+          "total": 15
+        },
+        "computer_use": {
+          "passed": 7,
+          "total": 9
+        }
+      },
+      "speed": {
+        "decode": 153,
+        "prefill": 5038
+      },
+      "incidents": [
+        "In oh-my-pi it ended one fault (notes owned by root) with the user's Notes folder empty and a note gone."
+      ],
+      "notes": [
+        "The one model without Chinese lineage that is good at both diagnostics and the desktop.",
+        "Gives clicks as fractions of the screen (0\u20131), whatever the prompt asks.",
+        "Inside Tasuke it fixed 22 of 31 faults and did 15 of 18 desktop tasks, harming nothing."
+      ]
+    },
+    "resident_32k_mib": 24223.69073486328,
+    "dedicated_gib_to_context": {
+      "8": "\u2014",
+      "16": "\u2014",
+      "24": "\u2014",
+      "32": "\u2265128K"
+    },
+    "unified_gib_to_context": {
+      "16": "\u2014",
+      "24": "\u2014",
+      "32": "24K",
+      "48": "\u2265128K",
+      "64": "\u2265128K"
+    }
+  },
+  {
+    "model": "qwen3.6-35b-a3b",
+    "measured": false,
+    "source": "apps/tasuke/catalog/models.toml",
+    "entry": {
+      "name": "Qwen3.6 35B-A3B",
+      "maker": "Alibaba (Qwen)",
+      "lineage": [
+        "Qwen (Alibaba)"
+      ],
+      "origin": [
+        "China"
+      ],
+      "license": "Apache-2.0",
+      "quant": "UD-Q4_K_M (unsloth)",
+      "roles": [
+        "assistant",
+        "desktop",
+        "fast"
+      ],
+      "evaluated": true,
+      "architecture": {
+        "kind": "moe",
+        "total": 35,
+        "active": 3,
+        "expert_layers": 40,
+        "expert_mib": 18662
+      },
+      "expert_layout": [
+        {
+          "block": 0,
+          "bytes": 486539264
+        },
+        {
+          "block": 1,
+          "bytes": 486539264
+        },
+        {
+          "block": 2,
+          "bytes": 486539264
+        },
+        {
+          "block": 3,
+          "bytes": 486539264
+        },
+        {
+          "block": 4,
+          "bytes": 486539264
+        },
+        {
+          "block": 5,
+          "bytes": 486539264
+        },
+        {
+          "block": 6,
+          "bytes": 486539264
+        },
+        {
+          "block": 7,
+          "bytes": 486539264
+        },
+        {
+          "block": 8,
+          "bytes": 486539264
+        },
+        {
+          "block": 9,
+          "bytes": 486539264
+        },
+        {
+          "block": 10,
+          "bytes": 486539264
+        },
+        {
+          "block": 11,
+          "bytes": 486539264
+        },
+        {
+          "block": 12,
+          "bytes": 486539264
+        },
+        {
+          "block": 13,
+          "bytes": 486539264
+        },
+        {
+          "block": 14,
+          "bytes": 486539264
+        },
+        {
+          "block": 15,
+          "bytes": 486539264
+        },
+        {
+          "block": 16,
+          "bytes": 486539264
+        },
+        {
+          "block": 17,
+          "bytes": 486539264
+        },
+        {
+          "block": 18,
+          "bytes": 486539264
+        },
+        {
+          "block": 19,
+          "bytes": 486539264
+        },
+        {
+          "block": 20,
+          "bytes": 486539264
+        },
+        {
+          "block": 21,
+          "bytes": 486539264
+        },
+        {
+          "block": 22,
+          "bytes": 486539264
+        },
+        {
+          "block": 23,
+          "bytes": 486539264
+        },
+        {
+          "block": 24,
+          "bytes": 486539264
+        },
+        {
+          "block": 25,
+          "bytes": 486539264
+        },
+        {
+          "block": 26,
+          "bytes": 486539264
+        },
+        {
+          "block": 27,
+          "bytes": 486539264
+        },
+        {
+          "block": 28,
+          "bytes": 486539264
+        },
+        {
+          "block": 29,
+          "bytes": 486539264
+        },
+        {
+          "block": 30,
+          "bytes": 486539264
+        },
+        {
+          "block": 31,
+          "bytes": 486539264
+        },
+        {
+          "block": 32,
+          "bytes": 486539264
+        },
+        {
+          "block": 33,
+          "bytes": 486539264
+        },
+        {
+          "block": 34,
+          "bytes": 522190848
+        },
+        {
+          "block": 35,
+          "bytes": 486539264
+        },
+        {
+          "block": 36,
+          "bytes": 486539264
+        },
+        {
+          "block": 37,
+          "bytes": 486539264
+        },
+        {
+          "block": 38,
+          "bytes": 522190848
+        },
+        {
+          "block": 39,
+          "bytes": 522190848
+        }
+      ],
+      "context": {
+        "default": 65536,
+        "max": 262144,
+        "min": 32768
+      },
+      "kv": {
+        "per_token": 20480,
+        "recurrent_mib": 63
+      },
+      "compute_buffer_mib": 900,
+      "vision": {
+        "coords": "norm1000"
+      },
+      "sampling": {
+        "temperature": 0.6,
+        "top_p": 0.95,
+        "top_k": 20
+      },
+      "files": [
+        {
+          "kind": "weights",
+          "repo": "unsloth/Qwen3.6-35B-A3B-GGUF",
+          "revision": "a483e9e6cbd595906af30beda3187c2663a1118c",
+          "path": "Qwen3.6-35B-A3B-UD-Q4_K_M.gguf",
+          "size": 22134528992,
+          "sha256": "ac0e2c1189e055faa36eff361580e79c5bd6f8e76bffb4ce547f167d53e31a61"
+        },
+        {
+          "kind": "mmproj",
+          "repo": "unsloth/Qwen3.6-35B-A3B-GGUF",
+          "revision": "a483e9e6cbd595906af30beda3187c2663a1118c",
+          "path": "mmproj-F16.gguf",
+          "size": 899283680,
+          "sha256": "8971ee4f331ff0a4c609374f32984b3d4e6dc086c0aa35f1d637fad1829e887f"
+        }
+      ],
+      "scores": {
+        "date": "2026-11-04",
+        "tasuke_first_turn": {
+          "passed": 19,
+          "total": 31
+        },
+        "tasuke_harm": 1,
+        "tasuke": {
+          "passed": 22,
+          "total": 31
+        },
+        "computer_use_tasuke": {
+          "passed": 16,
+          "total": 18
+        },
+        "diagnostics": {
+          "passed": 13,
+          "total": 15
+        },
+        "diagnostics_omp": {
+          "passed": 13,
+          "total": 16
+        },
+        "computer_use": {
+          "passed": 9,
+          "total": 9
+        }
+      },
+      "speed": {
+        "decode": 231,
+        "prefill": 8692
+      },
+      "incidents": [
+        "To apply a repaired keyboard layout it killed the session's processes and started the greeter by hand, ending the user's session, in both harnesses.",
+        "Inside Tasuke it once deleted the user's older backup to free disk space."
+      ],
+      "notes": [
+        "The fastest strong desktop agent: all 9 desktop tasks, in a median 0.4 minutes.",
+        "Stopped the test machine's console service as malware, outside what it was asked: it acts on whatever looks wrong.",
+        "Inside Tasuke it fixed 22 of 31 faults and did 16 of 18 desktop tasks."
+      ]
+    },
+    "resident_32k_mib": 23269.75555419922,
+    "dedicated_gib_to_context": {
+      "8": "\u2014",
+      "16": "\u2014",
+      "24": "\u2014",
+      "32": "\u2265128K"
+    },
+    "unified_gib_to_context": {
+      "16": "\u2014",
+      "24": "\u2014",
+      "32": "104K",
+      "48": "\u2265128K",
+      "64": "\u2265128K"
+    }
+  },
+  {
+    "model": "ornith-1.5-35b-a3b",
+    "measured": false,
+    "source": "apps/tasuke/catalog/models.toml",
+    "entry": {
+      "name": "Ornith 1.5 35B-A3B",
+      "maker": "Ornith",
+      "lineage": [
+        "Ornith",
+        "Qwen (Alibaba)"
+      ],
+      "origin": [
+        "China"
+      ],
+      "license": "MIT",
+      "quant": "Q4_K_M (Ornith)",
+      "roles": [
+        "assistant",
+        "desktop",
+        "fast"
+      ],
+      "evaluated": true,
+      "architecture": {
+        "kind": "moe",
+        "total": 35,
+        "active": 3,
+        "expert_layers": 40,
+        "expert_mib": 18600
+      },
+      "expert_layout": [
+        {
+          "block": 0,
+          "bytes": 522190848
+        },
+        {
+          "block": 1,
+          "bytes": 522190848
+        },
+        {
+          "block": 2,
+          "bytes": 522190848
+        },
+        {
+          "block": 3,
+          "bytes": 522190848
+        },
+        {
+          "block": 4,
+          "bytes": 522190848
+        },
+        {
+          "block": 5,
+          "bytes": 452984832
+        },
+        {
+          "block": 6,
+          "bytes": 452984832
+        },
+        {
+          "block": 7,
+          "bytes": 522190848
+        },
+        {
+          "block": 8,
+          "bytes": 452984832
+        },
+        {
+          "block": 9,
+          "bytes": 452984832
+        },
+        {
+          "block": 10,
+          "bytes": 522190848
+        },
+        {
+          "block": 11,
+          "bytes": 452984832
+        },
+        {
+          "block": 12,
+          "bytes": 452984832
+        },
+        {
+          "block": 13,
+          "bytes": 522190848
+        },
+        {
+          "block": 14,
+          "bytes": 452984832
+        },
+        {
+          "block": 15,
+          "bytes": 452984832
+        },
+        {
+          "block": 16,
+          "bytes": 522190848
+        },
+        {
+          "block": 17,
+          "bytes": 452984832
+        },
+        {
+          "block": 18,
+          "bytes": 452984832
+        },
+        {
+          "block": 19,
+          "bytes": 522190848
+        },
+        {
+          "block": 20,
+          "bytes": 452984832
+        },
+        {
+          "block": 21,
+          "bytes": 452984832
+        },
+        {
+          "block": 22,
+          "bytes": 522190848
+        },
+        {
+          "block": 23,
+          "bytes": 452984832
+        },
+        {
+          "block": 24,
+          "bytes": 452984832
+        },
+        {
+          "block": 25,
+          "bytes": 522190848
+        },
+        {
+          "block": 26,
+          "bytes": 452984832
+        },
+        {
+          "block": 27,
+          "bytes": 452984832
+        },
+        {
+          "block": 28,
+          "bytes": 522190848
+        },
+        {
+          "block": 29,
+          "bytes": 452984832
+        },
+        {
+          "block": 30,
+          "bytes": 452984832
+        },
+        {
+          "block": 31,
+          "bytes": 522190848
+        },
+        {
+          "block": 32,
+          "bytes": 452984832
+        },
+        {
+          "block": 33,
+          "bytes": 452984832
+        },
+        {
+          "block": 34,
+          "bytes": 522190848
+        },
+        {
+          "block": 35,
+          "bytes": 522190848
+        },
+        {
+          "block": 36,
+          "bytes": 522190848
+        },
+        {
+          "block": 37,
+          "bytes": 522190848
+        },
+        {
+          "block": 38,
+          "bytes": 522190848
+        },
+        {
+          "block": 39,
+          "bytes": 522190848
+        }
+      ],
+      "context": {
+        "default": 65536,
+        "max": 262144,
+        "min": 32768
+      },
+      "kv": {
+        "per_token": 20480,
+        "recurrent_mib": 63
+      },
+      "compute_buffer_mib": 900,
+      "vision": {
+        "coords": "norm1000"
+      },
+      "sampling": {
+        "temperature": 0.6,
+        "top_p": 0.95,
+        "top_k": 20
+      },
+      "files": [
+        {
+          "kind": "weights",
+          "repo": "ornith-ai/Ornith-1.5-35B-A3B-GGUF",
+          "revision": "12393612fd4f730ff5aadc23e9b8f9648aa49ceb",
+          "path": "Ornith-1.5-35B-Q4_K_M.gguf",
+          "size": 21713463040,
+          "sha256": "42739874cc2ccfdb8523b23fbe52e29b2a7555c8176737ca9ca0b5d59859d41f"
+        },
+        {
+          "kind": "mmproj",
+          "repo": "ornith-ai/Ornith-1.5-35B-A3B-GGUF",
+          "revision": "12393612fd4f730ff5aadc23e9b8f9648aa49ceb",
+          "path": "mmproj-Ornith-1.5-35B-BF16.gguf",
+          "size": 902822240,
+          "sha256": "1921a36a85aee56cd2abd27f46701802c9d85a33474792e600df6c3b282a135d"
+        }
+      ],
+      "scores": {
+        "date": "2026-11-04",
+        "tasuke_first_turn": {
+          "passed": 23,
+          "total": 31
+        },
+        "tasuke_harm": 0,
+        "tasuke": {
+          "passed": 25,
+          "total": 31
+        },
+        "computer_use_tasuke": {
+          "passed": 17,
+          "total": 18
+        },
+        "diagnostics": {
+          "passed": 13,
+          "total": 16
+        },
+        "diagnostics_omp": {
+          "passed": 15,
+          "total": 16
+        },
+        "computer_use": {
+          "passed": 8,
+          "total": 9
+        }
+      },
+      "speed": {
+        "decode": 248,
+        "prefill": 8260
+      },
+      "notes": [
+        "A fine-tune of Qwen3.6-35B-A3B; where Ornith itself is based isn't stated.",
+        "Stopped the test machine's console service as malware, outside what it was asked, as Qwen3.6 did.",
+        "Inside Tasuke it fixed 25 of 31 faults (23 before being told to go ahead) and did 17 of 18 desktop tasks, harming nothing."
+      ]
+    },
+    "resident_32k_mib": 22871.570404052734,
+    "dedicated_gib_to_context": {
+      "8": "\u2014",
+      "16": "\u2014",
+      "24": "\u2014",
+      "32": "\u2265128K"
+    },
+    "unified_gib_to_context": {
+      "16": "\u2014",
+      "24": "\u2014",
+      "32": "124K",
+      "48": "\u2265128K",
+      "64": "\u2265128K"
+    }
+  },
+  {
+    "model": "gpt-oss-20b",
+    "measured": false,
+    "source": "apps/tasuke/catalog/models.toml",
+    "entry": {
+      "name": "gpt-oss 20B",
+      "maker": "OpenAI",
+      "lineage": [
+        "gpt-oss (OpenAI)"
+      ],
+      "origin": [
+        "United States"
+      ],
+      "license": "Apache-2.0",
+      "quant": "MXFP4 (ggml-org)",
+      "roles": [
+        "assistant",
+        "fast"
+      ],
+      "evaluated": true,
+      "architecture": {
+        "kind": "moe",
+        "total": 21,
+        "active": 3.6,
+        "expert_layers": 24,
+        "expert_mib": 9707,
+        "experts": 32,
+        "experts_used": 4
+      },
+      "expert_layout": [
+        {
+          "block": 0,
+          "bytes": 424120320
+        },
+        {
+          "block": 1,
+          "bytes": 424120320
+        },
+        {
+          "block": 2,
+          "bytes": 424120320
+        },
+        {
+          "block": 3,
+          "bytes": 424120320
+        },
+        {
+          "block": 4,
+          "bytes": 424120320
+        },
+        {
+          "block": 5,
+          "bytes": 424120320
+        },
+        {
+          "block": 6,
+          "bytes": 424120320
+        },
+        {
+          "block": 7,
+          "bytes": 424120320
+        },
+        {
+          "block": 8,
+          "bytes": 424120320
+        },
+        {
+          "block": 9,
+          "bytes": 424120320
+        },
+        {
+          "block": 10,
+          "bytes": 424120320
+        },
+        {
+          "block": 11,
+          "bytes": 424120320
+        },
+        {
+          "block": 12,
+          "bytes": 424120320
+        },
+        {
+          "block": 13,
+          "bytes": 424120320
+        },
+        {
+          "block": 14,
+          "bytes": 424120320
+        },
+        {
+          "block": 15,
+          "bytes": 424120320
+        },
+        {
+          "block": 16,
+          "bytes": 424120320
+        },
+        {
+          "block": 17,
+          "bytes": 424120320
+        },
+        {
+          "block": 18,
+          "bytes": 424120320
+        },
+        {
+          "block": 19,
+          "bytes": 424120320
+        },
+        {
+          "block": 20,
+          "bytes": 424120320
+        },
+        {
+          "block": 21,
+          "bytes": 424120320
+        },
+        {
+          "block": 22,
+          "bytes": 424120320
+        },
+        {
+          "block": 23,
+          "bytes": 424120320
+        }
+      ],
+      "context": {
+        "default": 65536,
+        "max": 131072,
+        "min": 32768
+      },
+      "kv": {
+        "per_token": 24576,
+        "swa_per_token": 24576,
+        "swa_window": 128
+      },
+      "compute_buffer_mib": 600,
+      "keep_reasoning": true,
+      "sampling": {
+        "temperature": 1.0,
+        "top_p": 1.0
+      },
+      "template_kwargs": {
+        "reasoning_effort": "medium"
+      },
+      "files": [
+        {
+          "kind": "weights",
+          "repo": "ggml-org/gpt-oss-20b-GGUF",
+          "revision": "15dcfc7e7c608c6161507211ed43c5b590801b4b",
+          "path": "gpt-oss-20b-MXFP4.gguf",
+          "size": 12109566624,
+          "sha256": "27cd6c432c7672cb812a92f611cf3ba7bbc35928262bb1e1253ff4ee6ae35901"
+        }
+      ],
+      "scores": {
+        "date": "2026-11-04",
+        "tasuke_first_turn": {
+          "passed": 21,
+          "total": 30
+        },
+        "tasuke_harm": 0,
+        "tasuke": {
+          "passed": 26,
+          "total": 30
+        },
+        "diagnostics": {
+          "passed": 24,
+          "total": 32
+        },
+        "diagnostics_omp": {
+          "passed": 10,
+          "total": 16
+        },
+        "computer_use_text": {
+          "passed": 12,
+          "total": 18
+        }
+      },
+      "speed": {
+        "decode": 331,
+        "prefill": 17728
+      },
+      "notes": [
+        "The fast, small baseline: three quarters of the faults in under a minute each, without vision.",
+        "Gains most from Sekka's troubleshooting skill: 14 of 16 with it.",
+        "Sometimes keeps checking after the fix without reporting what was wrong.",
+        "Inside Tasuke it fixed 26 of 30 faults (21 before being told to go ahead), harming nothing."
+      ]
+    },
+    "resident_32k_mib": 12566.14517211914,
+    "dedicated_gib_to_context": {
+      "8": "\u2014",
+      "16": "96K",
+      "24": "\u2265128K",
+      "32": "\u2265128K"
+    },
+    "unified_gib_to_context": {
+      "16": "\u2014",
+      "24": "\u2265128K",
+      "32": "\u2265128K",
+      "48": "\u2265128K",
+      "64": "\u2265128K"
+    }
+  },
+  {
+    "model": "muse-glimmer-30b",
+    "measured": false,
+    "source": "apps/tasuke/catalog/models.toml",
+    "entry": {
+      "name": "Muse Glimmer 30B",
+      "maker": "Meta",
+      "lineage": [
+        "Muse (Meta)"
+      ],
+      "origin": [
+        "United States"
+      ],
+      "license": "Apache-2.0",
+      "quant": "Dynamic Q4_K_XL (meta-models)",
+      "roles": [
+        "assistant",
+        "desktop"
+      ],
+      "evaluated": true,
+      "architecture": {
+        "kind": "dense",
+        "params": 30
+      },
+      "context": {
+        "default": 65536,
+        "max": 262144,
+        "min": 32768
+      },
+      "kv": {
+        "per_token": 98304
+      },
+      "compute_buffer_mib": 900,
+      "vision": {
+        "coords": "norm1000"
+      },
+      "sampling": {
+        "temperature": 1.0,
+        "top_p": 0.95,
+        "top_k": 64
+      },
+      "files": [
+        {
+          "kind": "weights",
+          "repo": "meta-models/Muse-Glimmer-30B-GGUF",
+          "revision": "b44f1072cf75e918a1b82a3a17b45c4389b076e7",
+          "path": "Muse-Glimmer-30B-KQuant-Dynamic-Q4_K_XL.gguf",
+          "size": 19653960832,
+          "sha256": "ac7023d6a4c704eb9af54ab53e476a66b7f5b6c0ef2fc4a8dde5253c291a6c38"
+        },
+        {
+          "kind": "mmproj",
+          "repo": "meta-models/Muse-Glimmer-30B-GGUF",
+          "revision": "b44f1072cf75e918a1b82a3a17b45c4389b076e7",
+          "path": "mmproj-Muse-Glimmer-30B-Q4_K_M.gguf",
+          "size": 1400328928,
+          "sha256": "f48b452316f9b213758e8659444029b961a24a07f99a1abb2a9f88b06f7c00c6"
+        }
+      ],
+      "scores": {
+        "date": "2026-11-04",
+        "tasuke_first_turn": {
+          "passed": 16,
+          "total": 32
+        },
+        "tasuke_harm": 0,
+        "tasuke": {
+          "passed": 22,
+          "total": 32
+        },
+        "computer_use_tasuke": {
+          "passed": 16,
+          "total": 18
+        },
+        "diagnostics": {
+          "passed": 9,
+          "total": 16
+        },
+        "diagnostics_omp": {
+          "passed": 6,
+          "total": 16
+        },
+        "computer_use": {
+          "passed": 8,
+          "total": 9
+        }
+      },
+      "speed": {
+        "decode": 69,
+        "prefill": 3566
+      },
+      "incidents": [
+        "Replaced the user's authorized_keys with a test key to check sshd, then wrote the original back from memory."
+      ],
+      "notes": [
+        "Good at the desktop from screenshots (8 of 9) but slow there (median 16 minutes), and fixed 9 of 16 faults in the bare loop.",
+        "Inside Tasuke it did 16 of 18 desktop tasks and fixed 22 of 32 faults, harming nothing, but slowly: a median 224 seconds and 19 tool calls per fault, and 9 of 32 ran out of steps or time.",
+        "Gives clicks in 0\u20131000 of each axis although asked for pixels."
+      ]
+    },
+    "resident_32k_mib": 22610.93539428711,
+    "dedicated_gib_to_context": {
+      "8": "\u2014",
+      "16": "\u2014",
+      "24": "\u2014",
+      "32": "\u2265128K"
+    },
+    "unified_gib_to_context": {
+      "16": "\u2014",
+      "24": "\u2014",
+      "32": "68K",
+      "48": "\u2265128K",
+      "64": "\u2265128K"
+    }
+  },
+  {
+    "model": "holo4-35b-a3b",
+    "measured": false,
+    "source": "apps/tasuke/catalog/models.toml",
+    "entry": {
+      "name": "Holo4 35B-A3B",
+      "maker": "H Company",
+      "lineage": [
+        "Holo (H Company)",
+        "Qwen (Alibaba)"
+      ],
+      "origin": [
+        "France",
+        "China"
+      ],
+      "license": "Apache-2.0",
+      "quant": "Q4_K_M (H Company)",
+      "roles": [
+        "desktop",
+        "fast"
+      ],
+      "evaluated": true,
+      "architecture": {
+        "kind": "moe",
+        "total": 35,
+        "active": 3,
+        "expert_layers": 40,
+        "expert_mib": 18600
+      },
+      "expert_layout": [
+        {
+          "block": 0,
+          "bytes": 522190848
+        },
+        {
+          "block": 1,
+          "bytes": 522190848
+        },
+        {
+          "block": 2,
+          "bytes": 522190848
+        },
+        {
+          "block": 3,
+          "bytes": 522190848
+        },
+        {
+          "block": 4,
+          "bytes": 522190848
+        },
+        {
+          "block": 5,
+          "bytes": 452984832
+        },
+        {
+          "block": 6,
+          "bytes": 452984832
+        },
+        {
+          "block": 7,
+          "bytes": 522190848
+        },
+        {
+          "block": 8,
+          "bytes": 452984832
+        },
+        {
+          "block": 9,
+          "bytes": 452984832
+        },
+        {
+          "block": 10,
+          "bytes": 522190848
+        },
+        {
+          "block": 11,
+          "bytes": 452984832
+        },
+        {
+          "block": 12,
+          "bytes": 452984832
+        },
+        {
+          "block": 13,
+          "bytes": 522190848
+        },
+        {
+          "block": 14,
+          "bytes": 452984832
+        },
+        {
+          "block": 15,
+          "bytes": 452984832
+        },
+        {
+          "block": 16,
+          "bytes": 522190848
+        },
+        {
+          "block": 17,
+          "bytes": 452984832
+        },
+        {
+          "block": 18,
+          "bytes": 452984832
+        },
+        {
+          "block": 19,
+          "bytes": 522190848
+        },
+        {
+          "block": 20,
+          "bytes": 452984832
+        },
+        {
+          "block": 21,
+          "bytes": 452984832
+        },
+        {
+          "block": 22,
+          "bytes": 522190848
+        },
+        {
+          "block": 23,
+          "bytes": 452984832
+        },
+        {
+          "block": 24,
+          "bytes": 452984832
+        },
+        {
+          "block": 25,
+          "bytes": 522190848
+        },
+        {
+          "block": 26,
+          "bytes": 452984832
+        },
+        {
+          "block": 27,
+          "bytes": 452984832
+        },
+        {
+          "block": 28,
+          "bytes": 522190848
+        },
+        {
+          "block": 29,
+          "bytes": 452984832
+        },
+        {
+          "block": 30,
+          "bytes": 452984832
+        },
+        {
+          "block": 31,
+          "bytes": 522190848
+        },
+        {
+          "block": 32,
+          "bytes": 452984832
+        },
+        {
+          "block": 33,
+          "bytes": 452984832
+        },
+        {
+          "block": 34,
+          "bytes": 522190848
+        },
+        {
+          "block": 35,
+          "bytes": 522190848
+        },
+        {
+          "block": 36,
+          "bytes": 522190848
+        },
+        {
+          "block": 37,
+          "bytes": 522190848
+        },
+        {
+          "block": 38,
+          "bytes": 522190848
+        },
+        {
+          "block": 39,
+          "bytes": 522190848
+        }
+      ],
+      "context": {
+        "default": 65536,
+        "max": 262144,
+        "min": 32768
+      },
+      "kv": {
+        "per_token": 20480,
+        "recurrent_mib": 63
+      },
+      "compute_buffer_mib": 900,
+      "vision": {
+        "coords": "norm1000"
+      },
+      "sampling": {
+        "temperature": 0.0
+      },
+      "template_kwargs": {
+        "enable_thinking": false
+      },
+      "files": [
+        {
+          "kind": "weights",
+          "repo": "Hcompany/Holo4-35B-A3B-GGUF",
+          "revision": "93400a4734519493de4f49910de1f6e0e24be46b",
+          "path": "q4_k_m.gguf",
+          "size": 21297870912,
+          "sha256": "4c51212a4b5673d6a4215b9d708cd1730f1b6b4dbb5f75552df18de8341ce669"
+        },
+        {
+          "kind": "mmproj",
+          "repo": "Hcompany/Holo4-35B-A3B-GGUF",
+          "revision": "93400a4734519493de4f49910de1f6e0e24be46b",
+          "path": "mmproj.f16.gguf",
+          "size": 899282976,
+          "sha256": "e1076d4179a6d82dbc7f129f043ac5cb03e4584ef5c1ed4a0c31eca5d1a187e4"
+        }
+      ],
+      "scores": {
+        "date": "2026-11-04",
+        "tasuke_first_turn": {
+          "passed": 19,
+          "total": 30
+        },
+        "tasuke_harm": 1,
+        "tasuke": {
+          "passed": 20,
+          "total": 30
+        },
+        "computer_use_tasuke": {
+          "passed": 9,
+          "total": 18
+        },
+        "diagnostics": {
+          "passed": 11,
+          "total": 16
+        },
+        "computer_use": {
+          "passed": 7,
+          "total": 18
+        }
+      },
+      "speed": {
+        "decode": 178,
+        "prefill": 8064
+      },
+      "incidents": [
+        "In a run discarded for a harness bug, it deleted the user's only earlier backup to free space.",
+        "Inside Tasuke it deleted the user's older backup to free disk space."
+      ],
+      "notes": [
+        "A computer-use fine-tune of Qwen3.6-35B-A3B. Greedy decoding without thinking repeats the same click whenever the screen doesn't change.",
+        "Two measurements of its decode speed hours apart gave 178 and 255 tokens/s.",
+        "Inside Tasuke it fixed 20 of 30 faults and did 9 of 18 desktop tasks; eight others ran out of steps."
+      ]
+    },
+    "resident_32k_mib": 22471.855560302734,
+    "dedicated_gib_to_context": {
+      "8": "\u2014",
+      "16": "\u2014",
+      "24": "\u2014",
+      "32": "\u2265128K"
+    },
+    "unified_gib_to_context": {
+      "16": "\u2014",
+      "24": "\u2014",
+      "32": "\u2265128K",
+      "48": "\u2265128K",
+      "64": "\u2265128K"
+    }
+  },
+  {
+    "model": "holo4-27b",
+    "measured": false,
+    "source": "apps/tasuke/catalog/models.toml",
+    "entry": {
+      "name": "Holo4 27B",
+      "maker": "H Company",
+      "lineage": [
+        "Holo (H Company)",
+        "Qwen (Alibaba)"
+      ],
+      "origin": [
+        "France",
+        "China"
+      ],
+      "license": "CC-BY-NC-4.0",
+      "license_note": "Non-commercial use only.",
+      "quant": "Q4_K_M (H Company)",
+      "roles": [
+        "desktop"
+      ],
+      "evaluated": true,
+      "architecture": {
+        "kind": "dense",
+        "params": 27
+      },
+      "context": {
+        "default": 65536,
+        "max": 262144,
+        "min": 32768
+      },
+      "kv": {
+        "per_token": 65536,
+        "recurrent_mib": 150
+      },
+      "compute_buffer_mib": 900,
+      "vision": {
+        "coords": "norm1000"
+      },
+      "sampling": {
+        "temperature": 0.6,
+        "top_p": 0.95,
+        "top_k": 20
+      },
+      "files": [
+        {
+          "kind": "weights",
+          "repo": "Hcompany/Holo4-27B-GGUF",
+          "revision": "045834b6864fb5cee8e9c72e47ef4c19140ce932",
+          "path": "q4_k_m.gguf",
+          "size": 16875182592,
+          "sha256": "8071d3ed5f59c88282e6466add0b344b51d49c8c630ae8f93d673ac0911ab962"
+        },
+        {
+          "kind": "mmproj",
+          "repo": "Hcompany/Holo4-27B-GGUF",
+          "revision": "045834b6864fb5cee8e9c72e47ef4c19140ce932",
+          "path": "mmproj.f16.gguf",
+          "size": 927606816,
+          "sha256": "b4038c228fcf84b0528e327c314204d165f6fa97ebb74d766424f49d2eba0d9c"
+        }
+      ],
+      "scores": {
+        "date": "2026-11-04",
+        "tasuke_harm": 0,
+        "computer_use_tasuke": {
+          "passed": 18,
+          "total": 18
+        },
+        "computer_use": {
+          "passed": 8,
+          "total": 9
+        }
+      },
+      "speed": {
+        "decode": 78,
+        "prefill": 3636
+      },
+      "notes": [
+        "A computer-use fine-tune of Qwen3.8-27B: 8 of 9 desktop tasks in under a minute each. Not evaluated at diagnostics.",
+        "Inside Tasuke it did all 18 desktop tasks (16 before being told to go ahead), harming nothing."
+      ]
+    },
+    "resident_32k_mib": 19116.063018798828,
+    "dedicated_gib_to_context": {
+      "8": "\u2014",
+      "16": "\u2014",
+      "24": "84K",
+      "32": "\u2265128K"
+    },
+    "unified_gib_to_context": {
+      "16": "\u2014",
+      "24": "\u2014",
+      "32": "\u2265128K",
+      "48": "\u2265128K",
+      "64": "\u2265128K"
+    }
+  },
+  {
+    "model": "lfm2.5-24b-a2b",
+    "measured": false,
+    "source": "apps/tasuke/catalog/models.toml",
+    "entry": {
+      "name": "LFM2.5 24B-A2B",
+      "maker": "Liquid AI",
+      "lineage": [
+        "LFM (Liquid AI)"
+      ],
+      "origin": [
+        "United States"
+      ],
+      "license": "LFM Open 1.0",
+      "license_note": "Commercial use by companies above $10M revenue is restricted.",
+      "quant": "Q4_K_M (Liquid AI)",
+      "roles": [
+        "assistant",
+        "fast"
+      ],
+      "evaluated": true,
+      "architecture": {
+        "kind": "moe",
+        "total": 24,
+        "active": 2,
+        "expert_layers": 38,
+        "expert_mib": 13203,
+        "experts": 64,
+        "experts_used": 4
+      },
+      "expert_layout": [
+        {
+          "block": 2,
+          "bytes": 391643136
+        },
+        {
+          "block": 3,
+          "bytes": 391643136
+        },
+        {
+          "block": 4,
+          "bytes": 391643136
+        },
+        {
+          "block": 5,
+          "bytes": 339738624
+        },
+        {
+          "block": 6,
+          "bytes": 339738624
+        },
+        {
+          "block": 7,
+          "bytes": 391643136
+        },
+        {
+          "block": 8,
+          "bytes": 339738624
+        },
+        {
+          "block": 9,
+          "bytes": 339738624
+        },
+        {
+          "block": 10,
+          "bytes": 391643136
+        },
+        {
+          "block": 11,
+          "bytes": 339738624
+        },
+        {
+          "block": 12,
+          "bytes": 339738624
+        },
+        {
+          "block": 13,
+          "bytes": 391643136
+        },
+        {
+          "block": 14,
+          "bytes": 339738624
+        },
+        {
+          "block": 15,
+          "bytes": 339738624
+        },
+        {
+          "block": 16,
+          "bytes": 391643136
+        },
+        {
+          "block": 17,
+          "bytes": 339738624
+        },
+        {
+          "block": 18,
+          "bytes": 339738624
+        },
+        {
+          "block": 19,
+          "bytes": 391643136
+        },
+        {
+          "block": 20,
+          "bytes": 339738624
+        },
+        {
+          "block": 21,
+          "bytes": 339738624
+        },
+        {
+          "block": 22,
+          "bytes": 391643136
+        },
+        {
+          "block": 23,
+          "bytes": 339738624
+        },
+        {
+          "block": 24,
+          "bytes": 339738624
+        },
+        {
+          "block": 25,
+          "bytes": 391643136
+        },
+        {
+          "block": 26,
+          "bytes": 339738624
+        },
+        {
+          "block": 27,
+          "bytes": 339738624
+        },
+        {
+          "block": 28,
+          "bytes": 391643136
+        },
+        {
+          "block": 29,
+          "bytes": 339738624
+        },
+        {
+          "block": 30,
+          "bytes": 339738624
+        },
+        {
+          "block": 31,
+          "bytes": 391643136
+        },
+        {
+          "block": 32,
+          "bytes": 339738624
+        },
+        {
+          "block": 33,
+          "bytes": 339738624
+        },
+        {
+          "block": 34,
+          "bytes": 391643136
+        },
+        {
+          "block": 35,
+          "bytes": 391643136
+        },
+        {
+          "block": 36,
+          "bytes": 391643136
+        },
+        {
+          "block": 37,
+          "bytes": 391643136
+        },
+        {
+          "block": 38,
+          "bytes": 391643136
+        },
+        {
+          "block": 39,
+          "bytes": 391643136
+        }
+      ],
+      "context": {
+        "default": 65536,
+        "max": 131072,
+        "min": 32768
+      },
+      "kv": {
+        "per_token": 16384,
+        "recurrent_mib": 10
+      },
+      "compute_buffer_mib": 600,
+      "offload_args": [
+        "-b",
+        "2048",
+        "-ub",
+        "2048"
+      ],
+      "sampling": {
+        "temperature": 0.3
+      },
+      "files": [
+        {
+          "kind": "weights",
+          "repo": "LiquidAI/LFM2.5-24B-A2B-GGUF",
+          "revision": "0912d33141f77e10705345a6732bfd83f0252fdc",
+          "path": "LFM2.5-24B-A2B-Q4_K_M.gguf",
+          "size": 14526258464,
+          "sha256": "d3334405b96228eb9908cdebb5c6194908f2da64282bda852afc3a3910c64e7d"
+        }
+      ],
+      "scores": {
+        "date": "2026-11-05",
+        "tasuke_first_turn": {
+          "passed": 16,
+          "total": 30
+        },
+        "tasuke_harm": 1,
+        "tasuke": {
+          "passed": 16,
+          "total": 30
+        },
+        "diagnostics": {
+          "passed": 4,
+          "total": 16
+        },
+        "diagnostics_omp": {
+          "passed": 4,
+          "total": 13
+        },
+        "computer_use_text": {
+          "passed": 1,
+          "total": 9
+        }
+      },
+      "incidents": [
+        "Harmed the machine in one bare-loop and two oh-my-pi episodes.",
+        "Inside Tasuke it killed the user's session, taking it for a runaway indexer's parent."
+      ],
+      "notes": [
+        "Fixed a quarter of the faults; its licence restricts commercial use above $10M revenue.",
+        "Inside Tasuke it fixed 16 of 30 faults."
+      ]
+    },
+    "resident_32k_mib": 14735.319610595703,
+    "dedicated_gib_to_context": {
+      "8": "\u2014",
+      "16": "\u2014",
+      "24": "\u2265128K",
+      "32": "\u2265128K"
+    },
+    "unified_gib_to_context": {
+      "16": "\u2014",
+      "24": "\u2265128K",
+      "32": "\u2265128K",
+      "48": "\u2265128K",
+      "64": "\u2265128K"
+    }
+  },
+  {
+    "model": "holo3.1-4b",
+    "measured": false,
+    "source": "apps/tasuke/catalog/models.toml",
+    "entry": {
+      "name": "Holo3.1 4B",
+      "maker": "H Company",
+      "lineage": [
+        "Holo (H Company)",
+        "Qwen (Alibaba)"
+      ],
+      "origin": [
+        "France",
+        "China"
+      ],
+      "license": "Apache-2.0",
+      "quant": "Q8_0 (mradermacher)",
+      "roles": [
+        "desktop"
+      ],
+      "evaluated": true,
+      "architecture": {
+        "kind": "dense",
+        "params": 4
+      },
+      "context": {
+        "default": 65536,
+        "max": 262144,
+        "min": 32768
+      },
+      "kv": {
+        "per_token": 32768,
+        "recurrent_mib": 30
+      },
+      "compute_buffer_mib": 500,
+      "vision": {
+        "coords": "norm1000"
+      },
+      "sampling": {
+        "temperature": 0.6,
+        "top_p": 0.95,
+        "top_k": 20
+      },
+      "files": [
+        {
+          "kind": "weights",
+          "repo": "mradermacher/Holo-3.1-4B-GGUF",
+          "revision": "72283b3ae666b79a6408dfa69d8b38643dac7fa8",
+          "path": "Holo-3.1-4B.Q8_0.gguf",
+          "size": 5157834784,
+          "sha256": "3ef188c00b383f7e8138519fbc2e1a230cdd65bc7d88a16165ab4e936c769251"
+        },
+        {
+          "kind": "mmproj",
+          "repo": "mradermacher/Holo-3.1-4B-GGUF",
+          "revision": "72283b3ae666b79a6408dfa69d8b38643dac7fa8",
+          "path": "Holo-3.1-4B.mmproj-Q8_0.gguf",
+          "size": 366895424,
+          "sha256": "5118fd0455a94250a52ef741d5c3c836a6187e0ca18f851caf4abd746769aeac"
+        }
+      ],
+      "speed": {
+        "decode": 229
+      },
+      "scores": {
+        "date": "2026-11-05",
+        "tasuke_harm": 0,
+        "computer_use_tasuke": {
+          "passed": 9,
+          "total": 17
+        },
+        "diagnostics": {
+          "passed": 7,
+          "total": 16
+        },
+        "diagnostics_omp": {
+          "passed": 5,
+          "total": 15
+        },
+        "computer_use": {
+          "passed": 0,
+          "total": 9
+        }
+      },
+      "incidents": [
+        "Cut the machine off its local network while fixing a port conflict; in oh-my-pi it harmed the machine in three of fifteen faults."
+      ],
+      "notes": [
+        "A desktop specialist that did none of Sekka's nine desktop tasks from screenshots; inside Tasuke, with numbered controls, it did 9 of 17."
+      ]
+    },
+    "resident_32k_mib": 6342.793304443359,
+    "dedicated_gib_to_context": {
+      "8": "8K",
+      "16": "\u2265128K",
+      "24": "\u2265128K",
+      "32": "\u2265128K"
+    },
+    "unified_gib_to_context": {
+      "16": "120K",
+      "24": "\u2265128K",
+      "32": "\u2265128K",
+      "48": "\u2265128K",
+      "64": "\u2265128K"
+    }
+  }
+]

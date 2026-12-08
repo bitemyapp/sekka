@@ -1,0 +1,20 @@
+{
+  "utc": "2026-11-21T09:43:46.658134+00:00",
+  "observations": {
+    "names": {
+      "count": 603,
+      "matches": []
+    },
+    "tags": {
+      "count": 507,
+      "matches": []
+    },
+    "gpt-oss-derived": {
+      "count": 0,
+      "matches": []
+    }
+  },
+  "official_hf_revision": "6cee5e81ee83917806bbde320786a8fb61efebee",
+  "specbundle": "https://sgl-project.github.io/SpecForge/specbundle.html",
+  "published_alternative": "https://huggingface.co/z-lab/gpt-oss-20b-DFlash"
+}

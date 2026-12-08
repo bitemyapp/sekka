@@ -1,0 +1,198 @@
+{
+  "model": "nanbeige4.2-3b",
+  "server_state": {
+    "pid": 347114,
+    "model": "nanbeige4.2-3b",
+    "engine": "llama.cpp",
+    "port": 18120,
+    "parallel": 2,
+    "ctx": 32768,
+    "argv": [
+      "/home/callen/work/sekka-small-models-2026-11/.work/llama-cpp/bin/llama-server",
+      "--model",
+      "/home/callen/.cache/sekka-models/nanbeige4.2-3b/Nanbeige_Nanbeige4.2-3B-Q4_K_M.gguf",
+      "--alias",
+      "nanbeige4.2-3b",
+      "--host",
+      "127.0.0.1",
+      "--port",
+      "18120",
+      "--jinja",
+      "--n-gpu-layers",
+      "999",
+      "--flash-attn",
+      "on",
+      "--ctx-size",
+      "65536",
+      "--parallel",
+      "2",
+      "--kv-unified",
+      "--kv-unified-per-slot",
+      "32768",
+      "--cache-type-k",
+      "q8_0",
+      "--cache-type-v",
+      "q8_0",
+      "--metrics",
+      "--no-webui",
+      "--fit",
+      "off",
+      "--cache-ram",
+      "0",
+      "--ctx-checkpoints",
+      "4",
+      "--batch-size",
+      "2048",
+      "--ubatch-size",
+      "512",
+      "--slot-save-path",
+      "/home/callen/work/sekka-small-models-2026-11/.work/slot-save"
+    ],
+    "log": "/home/callen/.cache/sekka-models/server-nanbeige4.2-3b-18120.log",
+    "started": 1794466820.5872588,
+    "execution_host": "theophrastus"
+  },
+  "started": 1794466822.6278863,
+  "cycles": [
+    {
+      "short_alone": {
+        "timings": {
+          "cache_n": 1023,
+          "prompt_n": 1,
+          "prompt_ms": 6.471,
+          "prompt_per_token_ms": 6.471,
+          "prompt_per_second": 154.53562046051616,
+          "predicted_n": 128,
+          "predicted_ms": 662.247,
+          "predicted_per_token_ms": 5.214543307086614,
+          "predicted_per_second": 191.77134815257753
+        },
+        "resident_mib": 9278,
+        "slot": 0,
+        "input_tokens": 1024
+      },
+      "long_other_slot": {
+        "timings": {
+          "cache_n": 0,
+          "prompt_n": 24576,
+          "prompt_ms": 4937.898,
+          "prompt_per_token_ms": 0.20092358398437501,
+          "prompt_per_second": 4977.016536186045,
+          "predicted_n": 128,
+          "predicted_ms": 1460.128,
+          "predicted_per_token_ms": 11.497070866141732,
+          "predicted_per_second": 86.97867584211797
+        },
+        "resident_mib": 9278,
+        "slot": 1,
+        "input_tokens": 24576
+      },
+      "short_with_idle_long": {
+        "timings": {
+          "cache_n": 1023,
+          "prompt_n": 1,
+          "prompt_ms": 11.334,
+          "prompt_per_token_ms": 11.334,
+          "prompt_per_second": 88.23010411152285,
+          "predicted_n": 128,
+          "predicted_ms": 1449.543,
+          "predicted_per_token_ms": 11.413724409448818,
+          "predicted_per_second": 87.61382035579491
+        },
+        "resident_mib": 9278,
+        "slot": 0,
+        "input_tokens": 1024
+      },
+      "erased": {
+        "id_slot": 1,
+        "n_erased": 24703
+      },
+      "short_after_erasing_other": {
+        "timings": {
+          "cache_n": 1023,
+          "prompt_n": 1,
+          "prompt_ms": 6.036,
+          "prompt_per_token_ms": 6.036,
+          "prompt_per_second": 165.6726308813784,
+          "predicted_n": 128,
+          "predicted_ms": 663.63,
+          "predicted_per_token_ms": 5.225433070866142,
+          "predicted_per_second": 191.37169808477617
+        },
+        "resident_mib": 9278,
+        "slot": 0,
+        "input_tokens": 1024
+      }
+    },
+    {
+      "short_alone": {
+        "timings": {
+          "cache_n": 1023,
+          "prompt_n": 1,
+          "prompt_ms": 6.304,
+          "prompt_per_token_ms": 6.304,
+          "prompt_per_second": 158.62944162436548,
+          "predicted_n": 128,
+          "predicted_ms": 663.848,
+          "predicted_per_token_ms": 5.227149606299212,
+          "predicted_per_second": 191.3088538340102
+        },
+        "resident_mib": 9278,
+        "slot": 0,
+        "input_tokens": 1024
+      },
+      "long_other_slot": {
+        "timings": {
+          "cache_n": 0,
+          "prompt_n": 24576,
+          "prompt_ms": 4963.715,
+          "prompt_per_token_ms": 0.20197408040364584,
+          "prompt_per_second": 4951.130352971514,
+          "predicted_n": 128,
+          "predicted_ms": 1465.569,
+          "predicted_per_token_ms": 11.539913385826772,
+          "predicted_per_second": 86.6557630517567
+        },
+        "resident_mib": 9278,
+        "slot": 1,
+        "input_tokens": 24576
+      },
+      "short_with_idle_long": {
+        "timings": {
+          "cache_n": 1023,
+          "prompt_n": 1,
+          "prompt_ms": 11.377,
+          "prompt_per_token_ms": 11.377,
+          "prompt_per_second": 87.89663355893468,
+          "predicted_n": 128,
+          "predicted_ms": 1455.314,
+          "predicted_per_token_ms": 11.45916535433071,
+          "predicted_per_second": 87.2663906208557
+        },
+        "resident_mib": 9278,
+        "slot": 0,
+        "input_tokens": 1024
+      },
+      "erased": {
+        "id_slot": 1,
+        "n_erased": 24703
+      },
+      "short_after_erasing_other": {
+        "timings": {
+          "cache_n": 1023,
+          "prompt_n": 1,
+          "prompt_ms": 6.148,
+          "prompt_per_token_ms": 6.148,
+          "prompt_per_second": 162.65452179570593,
+          "predicted_n": 128,
+          "predicted_ms": 666.079,
+          "predicted_per_token_ms": 5.244716535433071,
+          "predicted_per_second": 190.66807390714916
+        },
+        "resident_mib": 9278,
+        "slot": 0,
+        "input_tokens": 1024
+      }
+    }
+  ]
+}

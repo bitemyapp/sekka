@@ -1,0 +1,12 @@
+https://github.com/ggml-org/llama.cpp/releases/tag/b12602
+418fe97b5f01b11eeb89f30d8a0459433edbf1d2
+2d2eb524e375ae68ed9c17b9c0a3523acca3067a64cc4617c7b90476314070e7  cudart-llama-b12602-bin-ubuntu-cuda-12.8-x64.tar.gz
+8228a1df09044467cfa3e800974925fc1f84c55b8fcd277ea0fb1e8f7833b647  llama-b12602-bin-ubuntu-cuda-12.8-x64.tar.gz
+563b04c270d2783d1a8b38fa3092cf85f86a48f1909aaff603f548faa0362be0  upstream/llama-server
+c216f06b6bffb66cf0145dbc841d74b47ded392d3becf8fabbf50cf6ba32ffcb  upstream/libllama-server-impl.so
+61321f760aa550106dba0283bc1471536ad1a6393525b9d9d30ad0a901c09301  upstream/libggml-cuda.so
+c89e35ae1b9dcffb5776d6968c28019bb8a5de2a5beb3cc607b3d4f7f8186b01  bin/llama-server
+version: 1.0.0-dev (build 12602, commit 418fe97b5)
+built with GNU 13.3.0 for Linux x86_64
+Available devices:
+  CUDA0: NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition (97300 MiB, 96558 MiB free)

@@ -23,9 +23,9 @@ pub enum Thumb {
     Missing(String),
 }
 
-/// A thumbnail of the PNG at `path`.
+/// A thumbnail of the PNG or JPEG at `path`.
 pub fn make(path: &Path) -> Thumb {
-    match read_png(path) {
+    match read_image(path) {
         Ok((w, h, rgba)) => match shrink(w, h, &rgba, WIDTH * DENSITY) {
             Some((tw, th, px)) => match Image::from_premultiplied_rgba(tw, th, Arc::<[u8]>::from(px)) {
                 Some(img) => Thumb::Ready(img.with_scale(1.0 / f64::from(DENSITY))),
@@ -37,27 +37,16 @@ pub fn make(path: &Path) -> Thumb {
     }
 }
 
-/// The PNG's size and its pixels as straight RGBA.
-fn read_png(path: &Path) -> Result<(u32, u32, Vec<u8>), String> {
-    let file = std::fs::File::open(path).map_err(|e| match e.kind() {
+/// The image's size and its pixels as straight RGBA (PNG or JPEG).
+fn read_image(path: &Path) -> Result<(u32, u32, Vec<u8>), String> {
+    let bytes = std::fs::read(path).map_err(|e| match e.kind() {
         std::io::ErrorKind::NotFound => "The screenshot is no longer there.".to_owned(),
         _ => format!("The screenshot can't be read: {e}"),
     })?;
-    let mut decoder = png::Decoder::new(std::io::BufReader::new(file));
-    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
-    let mut reader = decoder.read_info().map_err(|e| format!("Not a picture Tasuke can read: {e}"))?;
-    let mut buf = vec![0; reader.output_buffer_size().ok_or("The picture is too large.")?];
-    let info = reader.next_frame(&mut buf).map_err(|e| format!("The picture is damaged: {e}"))?;
-    let (w, h) = (info.width, info.height);
-    let px = &buf[..info.buffer_size()];
-    let rgba = match info.color_type {
-        png::ColorType::Rgba => px.to_vec(),
-        png::ColorType::Rgb => px.as_chunks::<3>().0.iter().flat_map(|c| [c[0], c[1], c[2], 255]).collect(),
-        png::ColorType::GrayscaleAlpha => px.as_chunks::<2>().0.iter().flat_map(|c| [c[0], c[0], c[0], c[1]]).collect(),
-        png::ColorType::Grayscale => px.iter().flat_map(|&g| [g, g, g, 255]).collect(),
-        png::ColorType::Indexed => return Err("The picture's colours weren't expanded.".into()),
-    };
-    Ok((w, h, rgba))
+    let img = image::load_from_memory(&bytes).map_err(|e| format!("Not a picture Tasuke can read: {e}"))?;
+    let rgba = img.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    Ok((w, h, rgba.into_raw()))
 }
 
 /// `rgba` (straight alpha) shrunk to `width` across, as premultiplied

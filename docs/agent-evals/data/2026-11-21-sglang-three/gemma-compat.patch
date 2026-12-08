@@ -1,0 +1,23 @@
+--- official-image/models/dspark.py
++++ gemma-compat/models/dspark.py
+@@ -558,6 +558,20 @@
+     def attach_shared_modules(
+         self, *, embed_tokens: nn.Module, lm_head: nn.Module
+     ) -> None:
++        # Gemma 4 ties its TP1 BF16 head to a plain nn.Embedding.
++        # The verifier projects through that module's unscaled 2-D weight.
++        if (type(lm_head).__name__ == "Gemma3TextScaledWordEmbedding"
++                and isinstance(lm_head, nn.Embedding)):
++            assert lm_head.weight.is_floating_point()
++            assert lm_head.num_embeddings == self.config.vocab_size
++            lm_head.quant_method = None
++            lm_head.org_vocab_size = lm_head.num_embeddings
++            if getattr(self.config, "dspark_raw_gemma_embeddings", False):
++                # Speculators initializes a plain nn.Embedding from the verifier
++                # weight; the Gemma target itself keeps its scaled forward.
++                embed_tokens = nn.Embedding.from_pretrained(
++                    embed_tokens.weight, freeze=True, padding_idx=embed_tokens.padding_idx
++                )
+         if not self.is_nemotron_35_draft:
+             self.embed_tokens = embed_tokens
+         self.lm_head = lm_head

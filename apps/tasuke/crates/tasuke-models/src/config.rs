@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::recommend::Preferences;
+use crate::tools_config::ToolsConfig;
 use crate::units::{ContextTokens, ModelId, Port};
 
 /// Where things live. [`Paths::from_env`] follows the XDG base directory
@@ -46,6 +47,18 @@ impl Paths {
         self.config_dir.join("config.toml")
     }
 
+    /// `~/.config/tasuke/chatgpt-auth.json` (0600): Sign in with ChatGPT
+    /// dynamic client registration, host ID, and OAuth tokens.
+    pub fn chatgpt_auth_file(&self) -> PathBuf {
+        self.config_dir.join("chatgpt-auth.json")
+    }
+
+    /// `~/.config/tasuke/chatgpt-auth.lock`: cross-process lock serializing
+    /// rotating refresh-token exchanges between GUI, CLI, and `tasuke-daemon`.
+    pub fn chatgpt_auth_lock(&self) -> PathBuf {
+        self.config_dir.join("chatgpt-auth.lock")
+    }
+
     /// `~/.local/share/tasuke/models`
     pub fn models_dir(&self) -> PathBuf {
         self.data_dir.join("models")
@@ -59,6 +72,11 @@ impl Paths {
     /// `$XDG_RUNTIME_DIR/tasuke/api-key`, written by the unit's ExecStartPre.
     pub fn api_key_file(&self) -> PathBuf {
         self.runtime_dir.join("api-key")
+    }
+
+    /// `$XDG_RUNTIME_DIR/tasuke/agent.sock`, served by `tasuke-daemon`.
+    pub fn daemon_socket(&self) -> PathBuf {
+        self.runtime_dir.join("agent.sock")
     }
 
     pub fn sessions_dir(&self) -> PathBuf {
@@ -76,6 +94,8 @@ pub struct Config {
     pub server: ServerConfig,
     #[serde(default)]
     pub agent: AgentConfig,
+    #[serde(default)]
+    pub tools: ToolsConfig,
     #[serde(default)]
     pub recommend: Preferences,
     #[serde(flatten)]
@@ -139,7 +159,11 @@ pub struct AgentConfig {
     #[serde(default = "yes")]
     pub act: bool,
     #[serde(default)]
+    pub auto_approve_commands: bool,
+    #[serde(default)]
     pub desktop_control: bool,
+    #[serde(default)]
+    pub clipboard: bool,
     #[serde(flatten)]
     pub other: toml::Table,
 }
@@ -150,7 +174,13 @@ fn yes() -> bool {
 
 impl Default for AgentConfig {
     fn default() -> AgentConfig {
-        AgentConfig { act: true, desktop_control: false, other: toml::Table::new() }
+        AgentConfig {
+            act: true,
+            auto_approve_commands: false,
+            desktop_control: false,
+            clipboard: false,
+            other: toml::Table::new(),
+        }
     }
 }
 

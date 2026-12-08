@@ -1,0 +1,2 @@
+{'sglang': '0.0.0.dev1+g03fde9cc3.d20261120', 'torch': '2.14.1+cu130', 'transformers': '5.19.0', 'triton': '3.8.0', 'flashinfer-python': '0.7.4'}
+/sgl-workspace

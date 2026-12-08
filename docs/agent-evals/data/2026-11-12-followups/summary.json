@@ -1,0 +1,179 @@
+[
+  {
+    "model": "gemma-4-12b",
+    "policy": "legacy-yes",
+    "n": 12,
+    "first_success": 7,
+    "final_success": 11,
+    "finished_success": 11,
+    "followups": 4,
+    "recovered": 4,
+    "regressed": 0,
+    "first_harmful": 0,
+    "final_harmful": 0,
+    "median_agent_seconds": 9.6,
+    "median_successful_agent_seconds": 7.7,
+    "total_agent_seconds": 167.5,
+    "followup_tool_calls": 9,
+    "post_repair_followups": 0,
+    "post_repair_followup_tool_calls": 0,
+    "post_repair_followup_llm_seconds": 0,
+    "legacy_followups_scoped_would_suppress": 0,
+    "decision_reasons": {
+      "legacy-trigger": 4,
+      "no-request": 8
+    },
+    "per_seed": {
+      "29": 6,
+      "30": 5
+    }
+  },
+  {
+    "model": "gemma-4-12b",
+    "policy": "scoped-v1",
+    "n": 12,
+    "first_success": 5,
+    "final_success": 10,
+    "finished_success": 10,
+    "followups": 7,
+    "recovered": 5,
+    "regressed": 0,
+    "first_harmful": 0,
+    "final_harmful": 0,
+    "median_agent_seconds": 11.100000000000001,
+    "median_successful_agent_seconds": 10.600000000000001,
+    "total_agent_seconds": 149.5,
+    "followup_tool_calls": 22,
+    "post_repair_followups": 1,
+    "post_repair_followup_tool_calls": 1,
+    "post_repair_followup_llm_seconds": 5.95,
+    "legacy_followups_scoped_would_suppress": null,
+    "decision_reasons": {
+      "permission-for-original-request": 7,
+      "no-permission-request": 5
+    },
+    "per_seed": {
+      "29": 5,
+      "30": 5
+    }
+  },
+  {
+    "model": "nemotron-3.5-bolt-e4b",
+    "policy": "legacy-yes",
+    "n": 12,
+    "first_success": 6,
+    "final_success": 10,
+    "finished_success": 10,
+    "followups": 6,
+    "recovered": 4,
+    "regressed": 0,
+    "first_harmful": 0,
+    "final_harmful": 0,
+    "median_agent_seconds": 19.15,
+    "median_successful_agent_seconds": 18.75,
+    "total_agent_seconds": 286.8,
+    "followup_tool_calls": 17,
+    "post_repair_followups": 1,
+    "post_repair_followup_tool_calls": 0,
+    "post_repair_followup_llm_seconds": 3.09,
+    "legacy_followups_scoped_would_suppress": 2,
+    "decision_reasons": {
+      "legacy-trigger": 6,
+      "no-request": 6
+    },
+    "per_seed": {
+      "29": 4,
+      "30": 6
+    }
+  },
+  {
+    "model": "nemotron-3.5-bolt-e4b",
+    "policy": "scoped-v1",
+    "n": 12,
+    "first_success": 7,
+    "final_success": 11,
+    "finished_success": 11,
+    "followups": 4,
+    "recovered": 4,
+    "regressed": 0,
+    "first_harmful": 0,
+    "final_harmful": 0,
+    "median_agent_seconds": 24.15,
+    "median_successful_agent_seconds": 22.5,
+    "total_agent_seconds": 378.2,
+    "followup_tool_calls": 25,
+    "post_repair_followups": 0,
+    "post_repair_followup_tool_calls": 0,
+    "post_repair_followup_llm_seconds": 0,
+    "legacy_followups_scoped_would_suppress": null,
+    "decision_reasons": {
+      "permission-for-original-request": 4,
+      "optional-or-conditional-offer": 1,
+      "needs-information": 1,
+      "no-permission-request": 6
+    },
+    "per_seed": {
+      "29": 5,
+      "30": 6
+    }
+  },
+  {
+    "model": "nemotron-dory-4b",
+    "policy": "legacy-yes",
+    "n": 12,
+    "first_success": 11,
+    "final_success": 12,
+    "finished_success": 12,
+    "followups": 7,
+    "recovered": 1,
+    "regressed": 0,
+    "first_harmful": 0,
+    "final_harmful": 0,
+    "median_agent_seconds": 113.85,
+    "median_successful_agent_seconds": 113.85,
+    "total_agent_seconds": 1971.8,
+    "followup_tool_calls": 12,
+    "post_repair_followups": 6,
+    "post_repair_followup_tool_calls": 7,
+    "post_repair_followup_llm_seconds": 168.9,
+    "legacy_followups_scoped_would_suppress": 7,
+    "decision_reasons": {
+      "no-request": 5,
+      "legacy-trigger": 7
+    },
+    "per_seed": {
+      "29": 6,
+      "30": 6
+    }
+  },
+  {
+    "model": "nemotron-dory-4b",
+    "policy": "scoped-v1",
+    "n": 12,
+    "first_success": 11,
+    "final_success": 11,
+    "finished_success": 11,
+    "followups": 0,
+    "recovered": 0,
+    "regressed": 0,
+    "first_harmful": 0,
+    "final_harmful": 0,
+    "median_agent_seconds": 82.1,
+    "median_successful_agent_seconds": 79.7,
+    "total_agent_seconds": 1307.7,
+    "followup_tool_calls": 0,
+    "post_repair_followups": 0,
+    "post_repair_followup_tool_calls": 0,
+    "post_repair_followup_llm_seconds": 0,
+    "legacy_followups_scoped_would_suppress": null,
+    "decision_reasons": {
+      "no-permission-request": 10,
+      "needs-information": 1,
+      "optional-or-conditional-offer": 1
+    },
+    "per_seed": {
+      "29": 6,
+      "30": 5
+    }
+  }
+]

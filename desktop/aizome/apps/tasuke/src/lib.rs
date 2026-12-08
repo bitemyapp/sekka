@@ -9,11 +9,14 @@ pub mod diff;
 pub mod fixture;
 pub mod fold;
 #[cfg(feature = "live")]
+pub mod hud;
+#[cfg(feature = "live")]
 pub mod live;
 pub mod markdown;
 pub mod models;
 pub mod script;
 pub mod server;
+pub mod shortcuts;
 pub mod thumb;
 pub mod time;
 pub mod transcript;

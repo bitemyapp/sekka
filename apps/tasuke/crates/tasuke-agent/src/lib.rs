@@ -30,9 +30,12 @@ mod exec;
 mod ids;
 mod llm;
 pub mod memory;
+mod memory_sql;
 mod options;
 pub mod policy;
+pub mod projects;
 mod provider;
+mod provider_tools;
 mod responses;
 pub mod root;
 pub mod session;
@@ -41,13 +44,18 @@ mod textcalls;
 mod tools;
 mod turn;
 mod usage;
+pub mod vision;
 
-pub use agent::{Agent, TurnHandle};
+pub use agent::{Agent, TurnControl, TurnHandle};
 pub use event::{
     Approval, Decision, Event, FinishReason, Level, MouseButton, ScreenPoint, ToolCall, ToolOutput, ToolStatus, Usage,
 };
 pub use ids::{CallId, NoteId, SessionId, StepBudget, Timestamp, Tokens, TurnNumber};
-pub use memory::{Memory, MemoryError, Note};
-pub use options::{Config, Coords, DEFAULT_PORT, DataDir, Options, read_api_key};
+pub use memory::{
+    AuditEntry, CustomTable, Memory, MemoryError, MemoryScope, Note, NoteHistoryEntry, Project, SnapshotInfo,
+    SnapshotTier, SqlClass, SqlExecResult, SqlQueryResult, StateEntry, StateHistoryEntry,
+};
+pub use options::{Axis, Config, Coords, DEFAULT_PORT, DataDir, Options, read_api_key};
 pub use session::{Entry, Session};
 pub use skills::{Skill, Skills};
+pub use vision::{CaptureTarget, CapturedFrame, CropRect, PreflightInfo, VisionBuffer, VisionPolicy, WindowContext};

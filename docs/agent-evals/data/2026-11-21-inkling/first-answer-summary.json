@@ -1,0 +1,186 @@
+{
+  "inkling-2-mini": {
+    "runs": [
+      {
+        "repeat": 1,
+        "first_reasoning_ms": 152.7675199904479,
+        "first_nonwhitespace_answer_ms": 1442.4731399631128,
+        "wall_ms": 1467.382671951782,
+        "answer": "644",
+        "exact_match": true,
+        "matching_number": true,
+        "prompt_tokens": 53,
+        "generated_tokens": 109,
+        "finish_reason": "stop"
+      },
+      {
+        "repeat": 2,
+        "first_reasoning_ms": 137.1085150167346,
+        "first_nonwhitespace_answer_ms": 1423.2347250217572,
+        "wall_ms": 1448.1205809861422,
+        "answer": "644",
+        "exact_match": true,
+        "matching_number": true,
+        "prompt_tokens": 53,
+        "generated_tokens": 109,
+        "finish_reason": "stop"
+      },
+      {
+        "repeat": 3,
+        "first_reasoning_ms": 137.38511502742767,
+        "first_nonwhitespace_answer_ms": 1423.6814660253003,
+        "wall_ms": 1448.495824006386,
+        "answer": "644",
+        "exact_match": true,
+        "matching_number": true,
+        "prompt_tokens": 53,
+        "generated_tokens": 109,
+        "finish_reason": "stop"
+      }
+    ],
+    "first_reasoning_ms": 137.38511502742767,
+    "first_nonwhitespace_answer_ms": 1423.6814660253003,
+    "wall_ms": 1448.495824006386,
+    "prompt_tokens": 53,
+    "generated_tokens": 109,
+    "correct": 3
+  },
+  "gemma-4-31b": {
+    "runs": [
+      {
+        "repeat": 1,
+        "first_reasoning_ms": 136.3748590229079,
+        "first_nonwhitespace_answer_ms": 2241.5295430109836,
+        "wall_ms": 2287.817865028046,
+        "answer": "644",
+        "exact_match": true,
+        "matching_number": true,
+        "prompt_tokens": 54,
+        "generated_tokens": 144,
+        "finish_reason": "stop"
+      },
+      {
+        "repeat": 2,
+        "first_reasoning_ms": 127.75425898144022,
+        "first_nonwhitespace_answer_ms": 2236.104024981614,
+        "wall_ms": 2282.4646959779784,
+        "answer": "644",
+        "exact_match": true,
+        "matching_number": true,
+        "prompt_tokens": 54,
+        "generated_tokens": 144,
+        "finish_reason": "stop"
+      },
+      {
+        "repeat": 3,
+        "first_reasoning_ms": 125.91277796309441,
+        "first_nonwhitespace_answer_ms": 2241.8616029899567,
+        "wall_ms": 2288.450672000181,
+        "answer": "644",
+        "exact_match": true,
+        "matching_number": true,
+        "prompt_tokens": 54,
+        "generated_tokens": 144,
+        "finish_reason": "stop"
+      }
+    ],
+    "first_reasoning_ms": 127.75425898144022,
+    "first_nonwhitespace_answer_ms": 2241.5295430109836,
+    "wall_ms": 2287.817865028046,
+    "prompt_tokens": 54,
+    "generated_tokens": 144,
+    "correct": 3
+  },
+  "arete-27b": {
+    "runs": [
+      {
+        "repeat": 1,
+        "first_reasoning_ms": 134.6954260370694,
+        "first_nonwhitespace_answer_ms": 1610.4533370235004,
+        "wall_ms": 1657.0019210339524,
+        "answer": "644",
+        "exact_match": true,
+        "matching_number": true,
+        "prompt_tokens": 88,
+        "generated_tokens": 100,
+        "finish_reason": "stop"
+      },
+      {
+        "repeat": 2,
+        "first_reasoning_ms": 126.68171903351322,
+        "first_nonwhitespace_answer_ms": 1603.6719160038047,
+        "wall_ms": 1650.3607730264775,
+        "answer": "644",
+        "exact_match": true,
+        "matching_number": true,
+        "prompt_tokens": 88,
+        "generated_tokens": 100,
+        "finish_reason": "stop"
+      },
+      {
+        "repeat": 3,
+        "first_reasoning_ms": 125.9299759985879,
+        "first_nonwhitespace_answer_ms": 1608.7423369754106,
+        "wall_ms": 1655.6725009577349,
+        "answer": "644",
+        "exact_match": true,
+        "matching_number": true,
+        "prompt_tokens": 88,
+        "generated_tokens": 100,
+        "finish_reason": "stop"
+      }
+    ],
+    "first_reasoning_ms": 126.68171903351322,
+    "first_nonwhitespace_answer_ms": 1608.7423369754106,
+    "wall_ms": 1655.6725009577349,
+    "prompt_tokens": 88,
+    "generated_tokens": 100,
+    "correct": 3
+  },
+  "gpt-oss-20b": {
+    "runs": [
+      {
+        "repeat": 1,
+        "first_reasoning_ms": 52.97336203511804,
+        "first_nonwhitespace_answer_ms": 388.05132801644504,
+        "wall_ms": 391.37125603156164,
+        "answer": "644",
+        "exact_match": true,
+        "matching_number": true,
+        "prompt_tokens": 103,
+        "generated_tokens": 111,
+        "finish_reason": "stop"
+      },
+      {
+        "repeat": 2,
+        "first_reasoning_ms": 51.734168024268,
+        "first_nonwhitespace_answer_ms": 386.8324150098488,
+        "wall_ms": 390.17276401864365,
+        "answer": "644",
+        "exact_match": true,
+        "matching_number": true,
+        "prompt_tokens": 103,
+        "generated_tokens": 111,
+        "finish_reason": "stop"
+      },
+      {
+        "repeat": 3,
+        "first_reasoning_ms": 52.21811303636059,
+        "first_nonwhitespace_answer_ms": 387.96380400890484,
+        "wall_ms": 391.29733300069347,
+        "answer": "644",
+        "exact_match": true,
+        "matching_number": true,
+        "prompt_tokens": 103,
+        "generated_tokens": 111,
+        "finish_reason": "stop"
+      }
+    ],
+    "first_reasoning_ms": 52.21811303636059,
+    "first_nonwhitespace_answer_ms": 387.96380400890484,
+    "wall_ms": 391.29733300069347,
+    "prompt_tokens": 103,
+    "generated_tokens": 111,
+    "correct": 3
+  }
+}

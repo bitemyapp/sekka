@@ -85,7 +85,7 @@ mod tests {
 /// download (primary when nothing fits here).
 fn account_button(app: &Tasuke, primary: bool) -> Element<Msg> {
     let best = app.models.best_cloud(CloudProvider::Anthropic);
-    let b = button("Use a Cloud Account…").icon(Icon::Cloud).on_press(Msg::Connect(CloudProvider::Anthropic, best));
+    let b = button("Use a cloud account…").icon(Icon::Cloud).on_press(Msg::Connect(CloudProvider::Anthropic, best));
     if primary { b.primary().into() } else { b.into() }
 }
 
@@ -164,7 +164,7 @@ pub fn view(app: &Tasuke, step: &FirstRun) -> Element<Msg> {
                                 .icon(Icon::Download)
                                 .primary()
                                 .on_press(Msg::FirstRunDownload),
-                            button("Choose Another…").on_press(Msg::FirstRunSkip),
+                            button("Choose another…").on_press(Msg::FirstRunSkip),
                             account_button(app, false),
                         ]
                         .spacing(8.0)
@@ -248,7 +248,7 @@ pub fn view(app: &Tasuke, step: &FirstRun) -> Element<Msg> {
             frame(vec![
                 text("Ready.").size(28.0).weight(700.0).into(),
                 para(&format!("{name} is downloaded and checked. Ask it anything, or tell it what's wrong.")),
-                button("Say Hello").icon(Icon::MessageSquare).primary().on_press(Msg::FirstRunDone).into(),
+                button("Say hello").icon(Icon::MessageSquare).primary().on_press(Msg::FirstRunDone).into(),
             ])
         }
     }
