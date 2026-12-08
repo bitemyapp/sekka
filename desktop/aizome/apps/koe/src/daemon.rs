@@ -347,7 +347,7 @@ impl State {
                 }
                 Ok(CaptureReply::default())
             }
-            C::TranscribePcm { token, path } => {
+            C::TranscribePcm { token, path, prompt } => {
                 use std::os::unix::fs::MetadataExt;
                 vocabulary::valid_id(&token)?;
                 ensure!(
@@ -371,6 +371,14 @@ impl State {
                 let mut decoder = audio::PcmDecoder::default();
                 let samples = decoder.decode(&raw);
                 self.prepare_vocabulary()?;
+                if let Some(hint) = prompt.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    let hint: String = hint.chars().take(160).collect();
+                    if self.session_prompt.is_empty() {
+                        self.session_prompt = hint;
+                    } else {
+                        self.session_prompt = format!("{}, {hint}", self.session_prompt);
+                    }
+                }
                 self.samples = samples;
                 self.status.elapsed_ms = (self.samples.len() * 1000 / audio::RATE) as u64;
                 self.target = None;

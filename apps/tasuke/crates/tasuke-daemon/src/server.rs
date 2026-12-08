@@ -1178,42 +1178,46 @@ fn sync_wake_monitor(inner: &Arc<Inner>) {
         },
         move |text, frame_id| {
             let Some(s) = wake_inner.upgrade() else { return };
-            // Two-step wake phrase ("Hey Tasuke" + pause): chime and open active listening.
-            if text.trim().is_empty() {
-                if let Err(e) = voice_start_with_mode(&s, true) {
-                    log::warn!("tasuke wake follow-up listen failed: {e}");
-                }
-                return;
-            }
-            // One-shot wake phrase + question ("Hey Tasuke, what quest next?"):
-            // Never silently cancel a pending tool approval; alert the user instead.
-            if s.state.lock().unwrap_or_else(|e| e.into_inner()).voice_state == VoiceState::AwaitingApproval {
-                s.play_chime(ChimeKind::Attention);
-                if let Some(p) = s.speech() {
-                    p.enqueue(
-                        "An action is waiting for your approval in Tasuke. Approve or decline it there, or press silence to cancel.",
-                    );
-                }
-                return;
-            }
-            // Acknowledge with the stop/submitted chime and send immediately.
-            s.play_chime(ChimeKind::Stop);
-            if s.voice_cfg().barge_in {
-                if let Some(p) = s.speech() {
-                    p.interrupt();
-                }
-                s.cancel_voice_turn();
-                s.wait_for_voice_turn_clear(Duration::from_millis(800));
-            }
-            // Passive wake-word triggers must NEVER auto-run commands without explicit
-            // user approval, so ambient audio (games, videos, calls) cannot trigger mutations.
-            let wake_overrides = TurnOverrides { auto_approve_commands: Some(false), ..TurnOverrides::default() };
-            if let Err(e) = start_turn_inner(&s, None, text, TurnSource::Voice, wake_overrides, frame_id) {
-                log::warn!("tasuke wake turn failed: {e}");
-                s.set_voice_state(VoiceState::Idle, Some(e));
-            }
+            dispatch_wake_utterance(&s, text, frame_id);
         },
     );
+}
+
+fn dispatch_wake_utterance(s: &Arc<Inner>, text: String, frame_id: Option<u64>) {
+    // Two-step wake phrase ("Hey Tasuke" + pause): chime and open active listening.
+    if text.trim().is_empty() {
+        if let Err(e) = voice_start_with_mode(s, true) {
+            log::warn!("tasuke wake follow-up listen failed: {e}");
+        }
+        return;
+    }
+    // One-shot wake phrase + question ("Hey Tasuke, what quest next?"):
+    // Never silently cancel a pending tool approval; alert the user instead.
+    if s.state.lock().unwrap_or_else(|e| e.into_inner()).voice_state == VoiceState::AwaitingApproval {
+        s.play_chime(ChimeKind::Attention);
+        if let Some(p) = s.speech() {
+            p.enqueue(
+                "An action is waiting for your approval in Tasuke. Approve or decline it there, or press silence to cancel.",
+            );
+        }
+        return;
+    }
+    // Acknowledge with the stop/submitted chime and send immediately.
+    s.play_chime(ChimeKind::Stop);
+    if s.voice_cfg().barge_in {
+        if let Some(p) = s.speech() {
+            p.interrupt();
+        }
+        s.cancel_voice_turn();
+        s.wait_for_voice_turn_clear(Duration::from_millis(800));
+    }
+    // Passive wake-word triggers must NEVER auto-run commands without explicit
+    // user approval, so ambient audio (games, videos, calls) cannot trigger mutations.
+    let wake_overrides = TurnOverrides { auto_approve_commands: Some(false), ..TurnOverrides::default() };
+    if let Err(e) = start_turn_inner(s, None, text, TurnSource::Voice, wake_overrides, frame_id) {
+        log::warn!("tasuke wake turn failed: {e}");
+        s.set_voice_state(VoiceState::Idle, Some(e));
+    }
 }
 
 /// Compute Koe capture `(silence_seconds, max_seconds)` for a voice start.
@@ -2403,6 +2407,193 @@ mod tests {
             thread::sleep(Duration::from_millis(20));
         }
         let _ = srv.join();
+        daemon.stop();
+        daemon.join();
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn end_to_end_wake_word_pipeline_runs_one_shot_and_two_step_voice_turns() {
+        let root = temp_root("e2e-wake");
+        let data_dir = DataDir::new(root.join("data"));
+        let voice_dir = root.join("run/voice");
+        fs::create_dir_all(&voice_dir).unwrap();
+        let koe_sock = root.join("koe.sock");
+        let koe_listener = UnixListener::bind(&koe_sock).unwrap();
+
+        let (base_url, seen_llm) = spawn_fake_llm(vec![
+            "Disk looks healthy.".into(),
+            "It is sunny and 72.".into(),
+        ]);
+
+        let koe_prompts = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
+        let koe_prompts_bg = koe_prompts.clone();
+        let koe_started_followup = Arc::new(Mutex::new(Vec::<f64>::new()));
+        let koe_followup_bg = koe_started_followup.clone();
+        let koe_done = Arc::new(AtomicBool::new(false));
+        let koe_done_bg = koe_done.clone();
+
+        let koe_thread = thread::spawn(move || {
+            let _ = koe_listener.set_nonblocking(true);
+            let mut transcribe_queue = std::collections::VecDeque::from([
+                (None, Some("no speech recognized".to_owned())),
+                (Some("Hey Tassuke, check disk usage.".to_owned()), None),
+                (Some("Hey Taseke.".to_owned()), None),
+            ]);
+            let mut pending: std::collections::HashMap<String, (Option<String>, Option<String>)> =
+                std::collections::HashMap::new();
+            let deadline = std::time::Instant::now() + Duration::from_secs(15);
+            while !koe_done_bg.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
+                let Ok((mut stream, _)) = koe_listener.accept() else {
+                    thread::sleep(Duration::from_millis(10));
+                    continue;
+                };
+                let mut line = String::new();
+                if BufReader::new(&stream).read_line(&mut line).is_err() {
+                    continue;
+                }
+                let Ok(req) = serde_json::from_str::<serde_json::Value>(&line) else {
+                    continue;
+                };
+                let cap = &req["capture"];
+                let cmd = cap["command"].as_str().unwrap_or("");
+                let tok = cap["token"].as_str().unwrap_or("").to_owned();
+                let resp = match cmd {
+                    "transcribe-pcm" => {
+                        koe_prompts_bg
+                            .lock()
+                            .unwrap()
+                            .push(cap.get("prompt").and_then(|v| v.as_str()).map(str::to_owned));
+                        if let Some(res) = transcribe_queue.pop_front() {
+                            pending.insert(tok, res);
+                        }
+                        serde_json::json!({ "version": 1, "ok": true, "capture": { "done": false } })
+                    }
+                    "start" => {
+                        let sil = cap["silence_seconds"].as_f64().unwrap_or(-1.0);
+                        koe_followup_bg.lock().unwrap().push(sil);
+                        pending.insert(tok, (Some("What is the weather?".to_owned()), None));
+                        serde_json::json!({ "version": 1, "ok": true, "capture": { "done": false } })
+                    }
+                    "poll" => {
+                        let (text, err) = pending.remove(&tok).unwrap_or((None, None));
+                        serde_json::json!({
+                            "version": 1,
+                            "ok": true,
+                            "capture": { "done": true, "text": text, "error": err }
+                        })
+                    }
+                    _ => serde_json::json!({ "version": 1, "ok": true, "capture": { "done": true } }),
+                };
+                let _ = writeln!(stream, "{resp}");
+            }
+        });
+
+        let mut opts = Options::new(base_url, "test-model");
+        opts.vision = false;
+        opts.data_dir = data_dir.clone();
+        opts.act = true;
+        opts.auto_approve_commands = true;
+
+        let mut voice = VoiceConfig::default();
+        voice.trigger = crate::voice::VoiceTrigger::Both;
+        voice.wake_phrases = vec!["hey tasuke".into()];
+        voice.speech_threshold = 0.02;
+        voice.silence_seconds = 0.5;
+        voice.koe_socket = Some(koe_sock.clone());
+        voice.chime.style = crate::chime::ChimeStyle::Off;
+        voice.tts.backend = crate::tts::TtsBackend::Disabled;
+
+        let cfg = DaemonConfig {
+            socket: root.join("agent.sock"),
+            paths: Paths::under(&root),
+            data_dir: data_dir.clone(),
+            default_options: Some(opts),
+            voice: Some(voice.clone()),
+            enable_voice_monitor: false,
+        };
+        let daemon = DaemonHandle::start(cfg).unwrap();
+        let client = daemon.client();
+
+        // Build 3 raw 16 kHz mono s16 PCM utterances (ambient noise, one-shot wake, bare wake).
+        let chunk_samples = crate::voice::AUDIO_RATE / 50;
+        let quiet: Vec<u8> = (0..chunk_samples).flat_map(|_| 40_i16.to_ne_bytes()).collect();
+        let loud: Vec<u8> =
+            (0..chunk_samples).flat_map(|i| if i % 2 == 0 { 6000_i16 } else { -6000_i16 }.to_ne_bytes()).collect();
+        let mut pcm_stream = Vec::new();
+        for _ in 0..3 {
+            for _ in 0..20 {
+                pcm_stream.extend_from_slice(&quiet);
+            }
+            for _ in 0..25 {
+                pcm_stream.extend_from_slice(&loud);
+            }
+            for _ in 0..35 {
+                pcm_stream.extend_from_slice(&quiet);
+            }
+        }
+
+        let koe = KoeClient::new(&koe_sock);
+        let seq = AtomicU64::new(1);
+        let stop = Arc::new(AtomicBool::new(false));
+        let healthy = Arc::new(AtomicBool::new(false));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let inner = daemon.inner.clone();
+        let phrases = voice.wake_phrases.clone();
+
+        crate::voice::run_wake_monitor_stream(
+            std::io::Cursor::new(pcm_stream),
+            &voice,
+            &koe,
+            &voice_dir,
+            &seq,
+            &stop,
+            &healthy,
+            &shutdown,
+            &|| false,
+            &move || phrases.clone(),
+            &|| None,
+            &move |cmd, frame_id| {
+                dispatch_wake_utterance(&inner, cmd, frame_id);
+                // Wait for the spawned turn or follow-up capture to settle before feeding the next utterance.
+                let settle = std::time::Instant::now() + Duration::from_secs(5);
+                while std::time::Instant::now() < settle {
+                    let st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                    if st.active_turns.is_empty() && st.active_voice_capture.is_none() && st.voice_state == VoiceState::Idle {
+                        break;
+                    }
+                    drop(st);
+                    thread::sleep(Duration::from_millis(20));
+                }
+            },
+        );
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            if seen_llm.lock().unwrap().len() >= 2 && client.status().unwrap().active_turns == 0 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+
+        assert!(healthy.load(Ordering::SeqCst), "wake monitor must remain healthy after 'no speech recognized'");
+        assert_eq!(
+            *koe_prompts.lock().unwrap(),
+            vec![Some("Tasuke".into()), Some("Tasuke".into()), Some("Tasuke".into())]
+        );
+        let followups = koe_started_followup.lock().unwrap().clone();
+        assert_eq!(followups.len(), 1, "bare wake must trigger one follow-up Koe capture");
+        assert!((followups[0] - 0.5).abs() < 0.01, "follow-up wake capture must keep silence auto-stop");
+
+        let llm_reqs = seen_llm.lock().unwrap();
+        assert_eq!(llm_reqs.len(), 2, "expected one-shot + two-step wake turns, got {llm_reqs:?}");
+        let req0 = llm_reqs[0].to_string();
+        let req1 = llm_reqs[1].to_string();
+        assert!(req0.contains("check disk usage."), "first wake turn missing stripped prompt: {req0}");
+        assert!(req1.contains("What is the weather?"), "second two-step wake turn missing follow-up prompt: {req1}");
+
+        koe_done.store(true, Ordering::SeqCst);
+        let _ = koe_thread.join();
         daemon.stop();
         daemon.join();
         let _ = fs::remove_dir_all(root);

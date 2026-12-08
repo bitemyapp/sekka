@@ -8,12 +8,49 @@ use tasuke_agent::DataDir;
 use tasuke_daemon::{DaemonConfig, DaemonHandle};
 
 static STOP: AtomicBool = AtomicBool::new(false);
+static LOGGER: StderrLogger = StderrLogger;
+
+struct StderrLogger;
+
+impl log::Log for StderrLogger {
+    fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+        metadata.level() <= log::max_level()
+    }
+
+    fn log(&self, record: &log::Record<'_>) {
+        if self.enabled(record.metadata()) {
+            eprintln!("tasuke-daemon [{}] {}: {}", record.level(), record.target(), record.args());
+        }
+    }
+
+    fn flush(&self) {}
+}
+
+fn init_logging() {
+    let level = std::env::var("RUST_LOG")
+        .ok()
+        .as_deref()
+        .and_then(|raw| match raw.trim().to_ascii_lowercase().as_str() {
+            "off" => Some(log::LevelFilter::Off),
+            "error" => Some(log::LevelFilter::Error),
+            "warn" => Some(log::LevelFilter::Warn),
+            "info" => Some(log::LevelFilter::Info),
+            "debug" => Some(log::LevelFilter::Debug),
+            "trace" => Some(log::LevelFilter::Trace),
+            _ => None,
+        })
+        .unwrap_or(log::LevelFilter::Info);
+    if log::set_logger(&LOGGER).is_ok() {
+        log::set_max_level(level);
+    }
+}
 
 extern "C" fn handle_signal(_: libc::c_int) {
     STOP.store(true, Ordering::SeqCst);
 }
 
 fn main() {
+    init_logging();
     let mut cfg = DaemonConfig::user();
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {

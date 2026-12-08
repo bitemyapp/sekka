@@ -1000,7 +1000,7 @@ async fn assistant_capture_transcribe_pcm_reuses_resident_recognizer() {
     fs::write(&pcm, samples).unwrap();
 
     let token = "tasuke-wake-1".to_string();
-    let started = h.capture(C::TranscribePcm { token: token.clone(), path: pcm }).await;
+    let started = h.capture(C::TranscribePcm { token: token.clone(), path: pcm, prompt: Some("Tasuke".into()) }).await;
     assert!(started.ok, "{:?}", started.error);
     let reply = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
@@ -1019,5 +1019,6 @@ async fn assistant_capture_transcribe_pcm_reuses_resident_recognizer() {
     assert_eq!(reply.text.as_deref(), Some("Hey Tasuke check Sekka."));
     assert!(!h.call(Action::Status).await.status.assistant_capture);
     assert!(!h.clipboard.exists());
-    let _ = server.await.unwrap();
+    let req = String::from_utf8_lossy(&server.await.unwrap()).into_owned();
+    assert!(req.contains("name=\"prompt\"") && req.contains("Tasuke"), "expected prompt hint in request: {req}");
 }

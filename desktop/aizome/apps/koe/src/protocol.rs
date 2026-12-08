@@ -163,6 +163,9 @@ pub enum CaptureRequest {
     TranscribePcm {
         token: String,
         path: std::path::PathBuf,
+        /// Optional per-utterance Whisper prompt hint (e.g. wake-word names like `"Tasuke"`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prompt: Option<String>,
     },
 }
 
