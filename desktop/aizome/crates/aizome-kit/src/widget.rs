@@ -17,7 +17,7 @@ use sidestep_ui::{Canvas, Cursor, Ime, KeyEvent, Modifiers, PointerButton, Scrol
 
 use crate::element::{AnyMsg, Common, MsgFn, RawElement};
 use crate::hash::{FxHashMap, PaintHasher};
-use crate::layout::{Align, Constraints, Point, Rect, Size, Vec2};
+use crate::layout::{Align, Constraints, Padding, Point, Rect, Size, Vec2};
 use crate::menu::MenuSpec;
 use crate::platform::Platform;
 use crate::text::{TextCache, TextSpec};
@@ -284,6 +284,24 @@ pub trait Widget: std::any::Any {
         0.0
     }
 
+    /// How far in from each side of its rectangle it draws edges (borders,
+    /// bevels, a rail): lines of one colour along a side, the whole side
+    /// long. Content that scrolls as pixels moves over what its parents
+    /// drew (flat fills, which move unchanged) and over these, which don't:
+    /// where a move crosses an edge, the kit draws it again where it is and
+    /// where its pixels went. A widget whose children may scroll flush
+    /// against its edges says what they are.
+    fn edges(&self) -> Padding {
+        Padding::ZERO
+    }
+
+    /// Rectangles painted over children that stay in place when a descendant
+    /// scrolls, such as the rules between form rows. Use this widget's local
+    /// coordinates. The kit repairs each overlap and its copy after a move.
+    fn fixed_over_children(&self) -> &[Rect] {
+        &[]
+    }
+
     /// The pointer's shape over it.
     fn cursor(&self) -> Option<Cursor> {
         None
@@ -528,13 +546,18 @@ impl LayoutCx<'_, '_> {
         self.env.focus.is_some_and(|f| f == self.tree.nodes[self.node].id)
     }
 
-    /// This widget's content in `rect` (its coordinates) moved by `delta`
-    /// since it was last laid out: it scrolled. The kit moves those pixels
-    /// on screen rather than drawing them again, where it can, and draws
-    /// `fixed` (what stays put over the content: bars, a header) again.
-    /// Lay the content out where it now is; what changed in it is damaged
-    /// as always. A widget that calls this leaves its scroll offset out of
-    /// its hash.
+    /// This widget's content in `rect` moved by `delta` since its last
+    /// layout. Lay it out in its new place and leave the scroll offset out
+    /// of the widget's hash. The kit copies pixels where it can and redraws
+    /// the rectangles in `fixed` at the supplied positions. All coordinates
+    /// are local to this widget.
+    ///
+    /// A fixed overlay such as a scrollbar thumb can leave a copy in the
+    /// moving content. If its old bounds were invalidated before the move,
+    /// Sidestep carries that damage with its pixels. If a layout-driven
+    /// move leaves a copy outside `fixed`, redraw it with
+    /// [`LayoutCx::invalidate_rect`] at `(old.intersect(rect) + delta).intersect(rect)`,
+    /// where `old` is the overlay's previous visible rectangle.
     pub fn scrolled(&mut self, rect: Rect, delta: Vec2, fixed: &[Rect]) {
         self.tree.scrolls.push(crate::tree::Scrolled { node: self.node, rect, delta, fixed: fixed.to_vec() });
     }
@@ -592,8 +615,8 @@ impl LayoutCx<'_, '_> {
         self.tree.widget_timers.push((self.id(), key, None));
     }
 
-    /// Redraw `rect` (its own coordinates): what a widget whose drawing
-    /// it diffs itself (an editor's lines) found changed.
+    /// Redraw `rect` in this widget's coordinates after any scrolls from
+    /// this layout. Use the position that needs repainting in the new frame.
     pub fn invalidate_rect(&mut self, rect: Rect) {
         self.tree.local_damage.push((self.node, rect));
     }

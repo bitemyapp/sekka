@@ -349,7 +349,12 @@ impl Widget for PagesWidget {
         if old_scroll != scroll {
             let delta = Vec2::new(old_scroll.0 - scroll.0, old_scroll.1 - scroll.1);
             let fixed: Vec<Rect> = tracks.iter().flatten().copied().collect();
-            cx.scrolled(Rect::from_origin_size(Point::ZERO, size), delta, &fixed);
+            let viewport = Rect::from_origin_size(Point::ZERO, size);
+            cx.scrolled(viewport, delta, &fixed);
+            // The copy can carry a visible thumb off its fixed track.
+            for thumb in old_bar.into_iter().flatten() {
+                cx.invalidate_rect((thumb + delta).intersect(viewport));
+            }
         } else {
             for (i, track) in tracks.iter().enumerate() {
                 if let Some(t) = track
