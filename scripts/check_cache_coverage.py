@@ -266,11 +266,34 @@ COMPILERS = ('rustc-', 'cargo-', 'go-', 'gcc-', 'clang-', 'llvm-', 'cmake-', 'me
 RUNTIME_LIBRARIES = {'lib', 'libgcc'}
 
 
+def is_compiler_name(name):
+    """Whether an input name (without store hash) names a compiler or build tool."""
+    if name.startswith('bun-'):
+        rest = name[4:]
+        return bool(rest) and rest[0].isascii() and rest[0].isdigit()
+    if any(compiler != 'bun-' and name.startswith(compiler) for compiler in COMPILERS):
+        return True
+    for needle in ('-gcc-', '-clang-'):
+        _, sep, rest = name.partition(needle)
+        if sep and (rest.startswith('wrapper-') or (rest and rest[0].isascii() and rest[0].isdigit())):
+            return True
+    return False
+
+
 def compiler(name, want):
     """Whether an input is a compiler or build tool, wanted for more than its runtime libraries."""
     outs = set(want.get('outputs', ()) if isinstance(want, dict) else want)
     # No outputs named says nothing about what is wanted, so it counts.
-    return name.startswith(COMPILERS) and not (outs and outs <= RUNTIME_LIBRARIES)
+    return is_compiler_name(name) and not (outs and outs <= RUNTIME_LIBRARIES)
+
+
+def drv_inputs(info):
+    """Input derivations from either current `inputs.drvs` or legacy `inputDrvs`."""
+    inputs = info.get('inputs')
+    if isinstance(inputs, dict) and isinstance(inputs.get('drvs'), dict):
+        return inputs['drvs']
+    legacy = info.get('inputDrvs')
+    return legacy if isinstance(legacy, dict) else {}
 
 
 def kind(info):
@@ -281,7 +304,7 @@ def kind(info):
     no_substitutes = 'allowSubstitutes' in env and env['allowSubstitutes'] in ('', '0', False)
     if local or no_substitutes:
         return 'local'
-    inputs = [(name.removeprefix(STORE)[33:], want) for name, want in info['inputs']['drvs'].items()]
+    inputs = [(name.removeprefix(STORE)[33:], want) for name, want in drv_inputs(info).items()]
     if any(name.startswith('stdenv-linux-no-cc') for name, _ in inputs) and not any(
             compiler(name, want) for name, want in inputs):
         return 'copies'
@@ -309,7 +332,7 @@ def builds_for(wanted, coverage, force=()):
                        if name in requested[drv]):
                 continue
             built[drv] = info
-            for dep, want in info['inputs']['drvs'].items():
+            for dep, want in drv_inputs(info).items():
                 dep = dep if dep.startswith(STORE) else STORE + dep
                 outs = set(want.get('outputs', want) if isinstance(want, dict) else want)
                 if dep not in wanted:
@@ -366,7 +389,8 @@ def main(argv):
     built.update(check_runtime(coverage))
     kinds = {'local': [], 'downloads': [], 'copies': [], 'compiles': []}
     for drv, info in built.items():
-        kinds[kind(info)].append(info['name'])
+        name = info.get('name') or settings(info).get('name') or drv.removeprefix(STORE)[33:].removesuffix('.drv')
+        kinds[kind(info)].append(name)
     for name, items in kinds.items():
         print(f'{name}: {len(items)}')
         if name != 'local':

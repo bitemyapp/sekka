@@ -728,6 +728,56 @@
           "00000000000000000000000000000000-stdenv-linux.drv": {"dynamicOutputs": {}, "outputs": ["out"]}
         }}
       }
+    },
+    {
+      "what": "no native C compiler, but a cross-target GCC wrapper, as psx-openbios compiles for MIPS",
+      "kind": "compiles",
+      "derivation": {
+        "name": "psx-openbios",
+        "env": {"name": "psx-openbios"},
+        "outputs": {"out": {"path": "00000000000000000000000000000000-psx-openbios"}},
+        "inputs": {"drvs": {
+          "00000000000000000000000000000000-stdenv-linux-no-cc.drv": {"dynamicOutputs": {}, "outputs": ["out"]},
+          "00000000000000000000000000000000-mipsel-unknown-linux-gnu-gcc-wrapper-14.3.0.drv": {"dynamicOutputs": {}, "outputs": ["out"]}
+        }}
+      }
+    },
+    {
+      "what": "binary repack of Bun's prebuilt zip archive does not invoke the Bun compiler",
+      "kind": "copies",
+      "derivation": {
+        "name": "bun-1.4.4",
+        "env": {"name": "bun-1.4.4", "dontBuild": "1"},
+        "outputs": {"out": {"path": "00000000000000000000000000000000-bun-1.4.4"}},
+        "inputs": {"drvs": {
+          "00000000000000000000000000000000-stdenv-linux-no-cc.drv": {"dynamicOutputs": {}, "outputs": ["out"]},
+          "00000000000000000000000000000000-bun-linux-x64-baseline.zip.drv": {"dynamicOutputs": {}, "outputs": ["out"]}
+        }}
+      }
+    },
+    {
+      "what": "Bun package cache artifacts (bun-pkg-*) are not the Bun compiler",
+      "kind": "copies",
+      "derivation": {
+        "name": "bun-cache-copy",
+        "env": {"name": "bun-cache-copy"},
+        "outputs": {"out": {"path": "00000000000000000000000000000000-bun-cache-copy"}},
+        "inputs": {"drvs": {
+          "00000000000000000000000000000000-stdenv-linux-no-cc.drv": {"dynamicOutputs": {}, "outputs": ["out"]},
+          "00000000000000000000000000000000-bun-pkg-lightningcss-linux-x64-musl-1.33.0.drv": {"dynamicOutputs": {}, "outputs": ["out"]}
+        }}
+      }
+    },
+    {
+      "what": "legacy Nix inputDrvs layout without a compiler is still a copy in both classifiers",
+      "kind": "copies",
+      "derivation": {
+        "env": {"name": "initrd-legacy"},
+        "outputs": {"out": {"path": "/nix/store/00000000000000000000000000000000-initrd-legacy"}},
+        "inputDrvs": {
+          "/nix/store/00000000000000000000000000000000-stdenv-linux-no-cc.drv": {"dynamicOutputs": {}, "outputs": ["out"]}
+        }
+      }
     }
   ]
 }

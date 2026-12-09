@@ -439,6 +439,25 @@ struct Input<'a> {
     outputs: &'a [serde_json::Value],
 }
 
+/// Whether `name` (without its store hash) names a compiler or build tool:
+/// either a direct entry in [`COMPILERS`] (requiring a versioned `bun-<digit>`
+/// executable so binary `.zip` archives and `bun-pkg-*` caches are not counted)
+/// or a cross-target GCC/Clang derivation (`<target>-gcc-wrapper-*`,
+/// `<target>-gcc-<digit>*`, `<target>-clang-wrapper-*`, `<target>-clang-<digit>*`).
+fn is_compiler_name(name: &str) -> bool {
+    if let Some(rest) = name.strip_prefix("bun-") {
+        return rest.as_bytes().first().is_some_and(u8::is_ascii_digit);
+    }
+    if COMPILERS.iter().any(|compiler| *compiler != "bun-" && name.starts_with(compiler)) {
+        return true;
+    }
+    ["-gcc-", "-clang-"].iter().any(|needle| {
+        name.split_once(needle).is_some_and(|(_, rest)| {
+            rest.starts_with("wrapper-") || rest.as_bytes().first().is_some_and(u8::is_ascii_digit)
+        })
+    })
+}
+
 impl Input<'_> {
     /// Whether this is a compiler or build tool, wanted for more than its
     /// runtime libraries. An input that names no outputs says nothing about
@@ -449,7 +468,7 @@ impl Input<'_> {
                 .outputs
                 .iter()
                 .all(|output| output.as_str().is_some_and(|output| RUNTIME_LIBRARIES.contains(&output)));
-        COMPILERS.iter().any(|compiler| self.name.starts_with(compiler)) && !libraries_alone
+        is_compiler_name(self.name) && !libraries_alone
     }
 }
 

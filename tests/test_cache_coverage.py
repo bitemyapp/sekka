@@ -321,7 +321,7 @@ class Kinds(unittest.TestCase):
     def inputs(case):
         """Each input's name without the hash, and what is wanted of it."""
         return [(name.removeprefix(coverage.STORE)[33:], want)
-                for name, want in case['derivation']['inputs']['drvs'].items()]
+                for name, want in coverage.drv_inputs(case['derivation']).items()]
 
     def test_every_compiler_decides_a_case(self):
         # Yukimi's test asks the same of its own list, so neither grows alone.
