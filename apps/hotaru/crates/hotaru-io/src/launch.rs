@@ -29,11 +29,14 @@ fn prepare_with(
             env!("CARGO_PKG_VERSION").into(),
         ),
     ];
+    // Keep TERM=xterm-256color by default so SSH, containers, sudo, and other
+    // environments lacking Hotaru's private terminfo never degrade to dumb
+    // mode (e.g. broken backspace cursor/text updates in remote zsh). Prepend
+    // HOTARU_TERMINFO_DIR to TERMINFO_DIRS (without pinning single-directory
+    // TERMINFO) so opt-in TERM=xterm-hotaru still resolves locally.
     if let Some(directory) = env.get(OsStr::new("HOTARU_TERMINFO_DIR")) {
         let directory = Path::new(directory);
         if directory.is_absolute() && terminfo_available(directory) {
-            defaults[0].1 = "xterm-hotaru".into();
-            defaults.push(("TERMINFO".into(), directory.as_os_str().into()));
             let mut search = directory.as_os_str().to_os_string();
             search.push(":");
             if let Some(original) = env.get(OsStr::new("TERMINFO_DIRS")) {
@@ -362,7 +365,8 @@ mod tests {
             let mut command = PtyCommand::new(shell);
             command.integrate_shell = true;
             let defaults: HashMap<_, _> = prepare_with(&mut command, &env).into_iter().collect();
-            assert_eq!(defaults[OsStr::new("TERM")], "xterm-hotaru");
+            assert_eq!(defaults[OsStr::new("TERM")], "xterm-256color");
+            assert!(!defaults.contains_key(OsStr::new("TERMINFO")));
             assert_eq!(
                 defaults[OsStr::new("TERMINFO_DIRS")],
                 OsString::from(format!("{}:/custom:/second:", root.display()))
@@ -388,7 +392,9 @@ mod tests {
         }
         std::fs::write(root.join("x/xterm-hotaru"), "not a compiled entry").unwrap();
         let mut command = PtyCommand::new("bash");
-        assert_eq!(prepare_with(&mut command, &env)[0].1, "xterm-256color");
+        let invalid: HashMap<_, _> = prepare_with(&mut command, &env).into_iter().collect();
+        assert_eq!(invalid[OsStr::new("TERM")], "xterm-256color");
+        assert!(!invalid.contains_key(OsStr::new("TERMINFO_DIRS")));
         std::fs::remove_dir_all(root).unwrap();
     }
 }

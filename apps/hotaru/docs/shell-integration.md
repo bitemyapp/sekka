@@ -1,30 +1,37 @@
 # Linux terminal identity and shell startup
 
-Hotaru uses `TERM=xterm-hotaru` when its private compiled terminfo entry is
-readable and has a valid basic header. Without that entry it uses the existing
-`xterm-256color` fallback. It always supplies `COLORTERM=truecolor`,
-`TERM_PROGRAM=Hotaru` and `TERM_PROGRAM_VERSION`. The application removes an
-inherited `VTE_VERSION` so children do not mistake it for a VTE terminal.
-Explicit per-command environment overrides apply last.
+Hotaru defaults to `TERM=xterm-256color` so SSH sessions, containers, `sudo`,
+and other remote environments that do not carry Hotaru's private terminfo work
+out of the box without degrading to dumb-terminal mode (where remote shells
+such as Zsh fail to visually erase backspaced characters). It always supplies
+`COLORTERM=truecolor`, `TERM_PROGRAM=Hotaru` and `TERM_PROGRAM_VERSION`, and
+enables `IUTF8` on the PTY slave so canonical-mode UTF-8 backspace erases whole
+characters locally and over SSH. The application removes an inherited
+`VTE_VERSION` so children do not mistake it for a VTE terminal. Explicit
+per-command environment overrides and `term = "…"` in `hotaru.toml` apply last.
 
 The Nix wrapper supplies `HOTARU_TERMINFO_DIR` and `HOTARU_RESOURCES_DIR`.
 The PTY worker selects identity and reads resource metadata before forking;
-the UI thread performs no resource lookup. `TERMINFO` names the private
-database, and `TERMINFO_DIRS` prepends it while preserving inherited search
-paths and an empty component for ncurses' compiled defaults. Terminfo is
-compiled with `tic -x` and installed under `share/terminfo`; the text source is
-also available for deliberate installation on another machine. This slice
-does not copy terminfo to SSH servers or wrap SSH/sudo commands.
+the UI thread performs no resource lookup. When `HOTARU_TERMINFO_DIR` contains
+a readable compiled `xterm-hotaru` entry with a valid header, `TERMINFO_DIRS`
+prepends it while preserving inherited search paths and an empty component for
+ncurses' compiled defaults, without pinning single-directory `TERMINFO`.
+Terminfo is compiled with `tic -x` and installed under `share/terminfo`; the
+text source is also available for deliberate installation on another machine.
+Users who want Hotaru's private entry locally can opt in with
+`term = "xterm-hotaru"` in `hotaru.toml` or `TERM=xterm-hotaru` per command.
+This slice does not copy terminfo to SSH servers or wrap SSH/sudo commands.
 
-The entry is a documented subset of pinned Ghostty's MIT-licensed
+The `xterm-hotaru` entry is a documented subset of pinned Ghostty's MIT-licensed
 `src/terminfo/ghostty.zig`. It advertises implemented grid, color, underline,
 keyboard, bracketed-paste, focus and mouse capabilities. It advertises OSC 52
 (`Ms`, which tmux's `set-clipboard` relies on) and horizontal margins, and omits
 synchronized output, cursor shape/blink and character repeat capabilities whose
-native behavior is not yet qualified. The name does
-not claim full Ghostty compatibility. On a remote machine without Hotaru's
-entry, explicitly use an available terminal description such as
-`TERM=xterm-256color ssh host` or install the entry there.
+native behavior is not yet qualified. The name does not claim full Ghostty
+compatibility. On a remote machine without Hotaru's entry, the default
+`TERM=xterm-256color` avoids unknown-terminal failures automatically; if opting
+in to `xterm-hotaru`, install the entry there or override `TERM=xterm-256color`
+when connecting.
 
 ## Default shells
 

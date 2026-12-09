@@ -245,6 +245,10 @@ pub struct Settings {
     /// default; without one, prefer installed fish, then `$SHELL`.
     /// A command named at launch (`-- COMMAND`) runs instead.
     pub shell: Option<String>,
+    /// Override `TERM` for new panes. Unset, Hotaru exports `xterm-256color`
+    /// so SSH and remote hosts work out of the box, while keeping its private
+    /// `xterm-hotaru` terminfo on `TERMINFO_DIRS` for opt-in use.
+    pub term: Option<String>,
     /// Applies only to future default-shell panes; explicit commands bypass it.
     pub shell_integration: bool,
     /// Programs reading the clipboard (OSC 52 and 5522); asked by default.
@@ -278,6 +282,7 @@ impl Default for Settings {
             scrollback: 10_000,
             copy_format: CopyFormat::Mixed,
             shell: None,
+            term: None,
             shell_integration: true,
             clipboard_read: Access::Ask,
             clipboard_write: Access::Allow,
@@ -431,6 +436,13 @@ impl Settings {
         }
         if self.shell.as_deref().is_some_and(|shell| shell.trim().is_empty() || shell.chars().any(char::is_control)) {
             return Err("shell must name a program.".into());
+        }
+        if self.term.as_deref().is_some_and(|term| {
+            term.is_empty()
+                || term.len() > 128
+                || term.chars().any(|ch| ch.is_control() || ch.is_whitespace() || ch == '/')
+        }) {
+            return Err("term must name a terminfo entry.".into());
         }
         if self.keybindings.len() > 128 {
             return Err("At most 128 custom keybindings are supported.".into());
@@ -888,6 +900,13 @@ mod tests {
         assert_eq!(Settings::parse("shell = 'zsh'").unwrap().shell.as_deref(), Some("zsh"));
         assert!(Settings::parse("shell = ' '").is_err());
         assert_eq!(Settings::default().shell, None);
+        assert_eq!(Settings::default().term, None);
+        let custom_term = Settings::parse("term = 'xterm-hotaru'").unwrap();
+        assert_eq!(custom_term.term.as_deref(), Some("xterm-hotaru"));
+        assert_eq!(Settings::parse(&toml::to_string(&custom_term).unwrap()).unwrap(), custom_term);
+        for invalid in ["term = ''", "term = 'xterm hotaru'", "term = 'x/xterm-hotaru'", "term = 'bad\nvalue'"] {
+            assert!(Settings::parse(invalid).is_err(), "{invalid}");
+        }
         std::fs::remove_dir_all(root).unwrap();
     }
     #[test]

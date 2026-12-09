@@ -151,7 +151,10 @@ line moves to the top. A program's alternate screen is left alone. View →
 Reset Terminal (⌥❖R) is a hard reset (RIS) for a terminal a program left in a
 strange state, including any escape sequence it was partway through.
 
-Packaged sessions use Hotaru's private terminfo entry. Default Bash, Zsh and
+Packaged sessions default to `TERM=xterm-256color` (with `COLORTERM=truecolor`)
+so SSH and remote servers work without missing-terminfo failures, while keeping
+Hotaru's private `xterm-hotaru` terminfo on `TERMINFO_DIRS` for opt-in use
+(`term = "xterm-hotaru"` in `hotaru.toml` or `TERM=xterm-hotaru`). Default Bash, Zsh and
 Fish shells can report their working directory without changing user dotfiles;
 new tabs and splits start in the focused pane's directory, including when
 shell integration is disabled or unavailable. ❖Return opens the first Hotaru
@@ -213,6 +216,7 @@ cursor_blink = true
 scrollback = 10000 # Applies to newly created panes.
 copy_format = "mixed" # plain, vt, html, mixed
 # shell = "zsh" # Unset: system default, else installed fish, else $SHELL.
+# term = "xterm-hotaru" # Unset: xterm-256color; private terminfo stays on TERMINFO_DIRS.
 shell_integration = true # Future default-shell panes only.
 clipboard_read = "ask" # allow, ask, deny: programs reading it (OSC 52, 5522).
 clipboard_write = "allow" # allow, ask, deny: programs writing it.
