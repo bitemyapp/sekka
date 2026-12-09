@@ -3736,3 +3736,148 @@ fn x11_self_resize_and_normal_hints_work_while_button_held() {
     let final_w = c.window("GripResize").unwrap();
     assert_eq!((final_w.geometry.w, final_w.geometry.h), (420, 300));
 }
+
+#[test]
+fn x11_interactive_left_resize_anchors_and_clamps_split_window() {
+    // Regression test for #507 + native XWayland: X11 windows have no
+    // xdg_toplevel configure serial, so interactive resize uses synthetic
+    // anchor tracking. Dragging a SplitRight X11 window's right edge must not
+    // bleed onto display 2, and dragging its left edge must keep the right
+    // edge anchored at display 1's right bound.
+    let c = Compositor::start(Options {
+        outputs: &["1280x800@1", "1280x800@1"],
+        ..xwayland_opts(&[])
+    });
+    let display = wait_display(&c);
+    let (conn, screen_num) = connect_x11(&display);
+    let _win = create_solid_x11_window(&conn, screen_num, 500, 400, 0x226688, "splitx11\0SplitX11", "SplitX11");
+    let w = c.wait_window("SplitX11");
+    c.ok(Request::Split { id: Some(w.id), side: aizome_ipc::Side::Right });
+    let split = c.wait_windows("X11 split right on left output", |ws| {
+        ws.iter().any(|win| win.id == w.id && win.geometry.x + win.geometry.w == 1279)
+    });
+    let g = split.into_iter().find(|win| win.id == w.id).unwrap().geometry;
+    assert!(g.x >= 640 && g.x + g.w == 1279, "unexpected split rect: {g:?}");
+
+    // 1) Dragging the right edge rightward onto display 2 must stay clamped.
+    let right_edge = ((g.x + g.w + 2) as f64, (g.y + g.h / 2) as f64);
+    synth(
+        &c,
+        vec![
+            Synthetic::PointerMotion { x: right_edge.0, y: right_edge.1 },
+            Synthetic::PointerButton { button: "left".into(), pressed: true },
+            Synthetic::PointerMotion { x: right_edge.0 + 300.0, y: right_edge.1 },
+            Synthetic::PointerButton { button: "left".into(), pressed: false },
+        ],
+    );
+    c.settle();
+    let after_right = c.window("SplitX11").unwrap().geometry;
+    assert!(
+        after_right.x + after_right.w <= 1279,
+        "right drag of split X11 window bled onto adjacent display: {after_right:?}"
+    );
+
+    // 2) Re-split right and drag the left edge leftward: width must grow while
+    //    the right edge stays anchored at 1279 instead of shifting rightward.
+    c.ok(Request::Split { id: Some(w.id), side: aizome_ipc::Side::Right });
+    c.settle();
+    let g = c.window("SplitX11").unwrap().geometry;
+    let left_edge = ((g.x - 2) as f64, (g.y + g.h / 2) as f64);
+    synth(
+        &c,
+        vec![
+            Synthetic::PointerMotion { x: left_edge.0, y: left_edge.1 },
+            Synthetic::PointerButton { button: "left".into(), pressed: true },
+            Synthetic::PointerMotion { x: left_edge.0 - 200.0, y: left_edge.1 },
+            Synthetic::PointerButton { button: "left".into(), pressed: false },
+        ],
+    );
+    let after_left = c
+        .wait_windows("X11 left-edge drag widened window", |ws| {
+            ws.iter().any(|win| win.id == w.id && win.geometry.w >= g.w + 180)
+        })
+        .into_iter()
+        .find(|win| win.id == w.id)
+        .unwrap()
+        .geometry;
+    assert_eq!(
+        after_left.x + after_left.w,
+        1279,
+        "left-edge drag of X11 window must keep right edge anchored: before={g:?} after={after_left:?}"
+    );
+}
+
+#[test]
+fn x11_auth_prompt_floats_syncs_above_and_protects_focus() {
+    // Regression test for #508 + native XWayland:
+    // 1) An X11 window with WM_CLASS SshAskpass auto-floats, syncs
+    //    _NET_WM_STATE_ABOVE to X11, and refuses startup focus theft.
+    // 2) An initially-unidentified X11 window that sets WM_CLASS=SshAskpass
+    //    within the 1 s grace window promotes to floating + _NET_WM_STATE_ABOVE.
+    let c = Compositor::start(xwayland_opts(&[]));
+    let display = wait_display(&c);
+    let (conn, screen_num) = connect_x11(&display);
+    let net_wm_state = intern(&conn, "_NET_WM_STATE");
+    let net_wm_state_above = intern(&conn, "_NET_WM_STATE_ABOVE");
+
+    let prompt_xid =
+        create_solid_x11_window(&conn, screen_num, 360, 180, 0xaa6622, "x11-ssh-askpass\0SshAskpass", "SSH Prompt");
+    let prompt = c.wait_window("SshAskpass");
+    assert!(prompt.float, "X11 SshAskpass must auto-float: {prompt:?}");
+    assert!(prompt.focused, "X11 SshAskpass must focus on map: {prompt:?}");
+
+    // Verify _NET_WM_STATE_ABOVE was synced to the X11 window.
+    let mut has_above = false;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !has_above && Instant::now() < deadline {
+        let reply = conn
+            .get_property(false, prompt_xid, net_wm_state, AtomEnum::ATOM, 0, 64)
+            .unwrap()
+            .reply()
+            .unwrap();
+        has_above = reply.value32().is_some_and(|mut it| it.any(|a| a == net_wm_state_above));
+        if !has_above {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+    assert!(has_above, "auto-floated X11 auth prompt must have _NET_WM_STATE_ABOVE");
+
+    // A newly mapped startup window must not steal focus from the prompt.
+    let _startup = create_solid_x11_window(&conn, screen_num, 640, 420, 0x334455, "startup\0StartupApp", "StartupApp");
+    let startup = c.wait_window("StartupApp");
+    assert!(!startup.focused, "startup window must not steal focus from X11 auth prompt");
+    assert!(c.window("SshAskpass").unwrap().focused, "X11 auth prompt must retain focus");
+
+    // Dismiss first prompt, then test late WM_CLASS promotion within grace window.
+    conn.destroy_window(prompt_xid).unwrap();
+    conn.flush().unwrap();
+    c.wait_windows("SSH Prompt closed", |ws| !ws.iter().any(|w| w.title == "SSH Prompt"));
+
+    let late_xid = create_solid_x11_window(&conn, screen_num, 340, 170, 0x995533, "", "LatePrompt");
+    let late = c
+        .wait_windows("LatePrompt mapped", |ws| ws.iter().any(|w| w.title == "LatePrompt"))
+        .into_iter()
+        .find(|w| w.title == "LatePrompt")
+        .unwrap();
+    assert!(!late.float, "unidentified window starts non-floating");
+    conn.change_property8(PropMode::REPLACE, late_xid, AtomEnum::WM_CLASS, AtomEnum::STRING, b"x11-ssh-askpass\0SshAskpass")
+        .unwrap();
+    conn.flush().unwrap();
+    c.wait_windows("LatePrompt promoted to floating", |ws| {
+        ws.iter().any(|w| w.title == "LatePrompt" && w.float)
+    });
+    let mut late_has_above = false;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !late_has_above && Instant::now() < deadline {
+        let reply = conn
+            .get_property(false, late_xid, net_wm_state, AtomEnum::ATOM, 0, 64)
+            .unwrap()
+            .reply()
+            .unwrap();
+        late_has_above = reply.value32().is_some_and(|mut it| it.any(|a| a == net_wm_state_above));
+        if !late_has_above {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+    assert!(late_has_above, "late-promoted X11 auth prompt must sync _NET_WM_STATE_ABOVE");
+}

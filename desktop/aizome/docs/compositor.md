@@ -273,9 +273,10 @@ Notes for client authors:
   still move focus freely so the user can copy credentials from another
   window, and an unrelated client claiming a prompt app ID cannot
   automatically preempt an already-focused prompt. Matching relies on the
-  client-supplied `xdg_toplevel` `app_id` (an initially empty `app_id`
-  receives a 1 s post-map grace window for X11 askpass helpers bridged by
-  `xwayland-satellite`, without overriding explicit user focus); explicit
+  client-supplied `xdg_toplevel` `app_id` or X11 `WM_CLASS` (an initially
+  empty `app_id` receives a 1 s post-map grace window for X11 askpass helpers
+  whose `WM_CLASS` arrives after mapping, without overriding explicit user
+  focus); explicit
   IPC `Focus` calls from trusted session programs (such as Chanoma's browser
   launch) remain ungated.
 - xdg-activation: a token made from an input event of the client with the
