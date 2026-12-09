@@ -1,6 +1,6 @@
 # Working on Sekka
 
-Read DEVELOPERS.md for the repository map and build commands. Develop on a topic branch from main and squash-merge reviewed work. Keep the release workflow inhibited unless the user explicitly asks to enable publication.
+Read DEVELOPERS.md for the repository map and build commands. Develop on a topic branch from main and squash-merge reviewed work. Keep branch history linear: use rebase pulls (`git pull --rebase`), always rebase topic branches onto `main` rather than creating merge commits, and push rebased PR branches with `--force-with-lease`. Keep the release workflow inhibited unless the user explicitly asks to enable publication.
 
 For ISO qualification, installation regressions, or nightly publication, follow [.agents/skills/sekka-iso-qualification/SKILL.md](.agents/skills/sekka-iso-qualification/SKILL.md). Its coordinator checklist is mandatory; load the relevant reference branches as each phase starts. Component and instrumented fixture tests do not certify the actual ISO.
 
