@@ -19,6 +19,7 @@ enum Page {
     Editor,
     MarkedEditor,
     Covered,
+    Underlaid,
     OverflowingEdge,
     OverflowingFill,
     Well,
@@ -28,6 +29,7 @@ enum Page {
 struct Pages {
     page: Page,
     selected: Vec<usize>,
+    reveal: Option<usize>,
     content: EditorContent,
     open: Arc<std::collections::HashSet<u64>>,
 }
@@ -53,6 +55,7 @@ impl Widget for EditorMark {
 #[derive(Clone, Debug)]
 enum Msg {
     Select(Vec<usize>),
+    Reveal(usize),
     Edit(EditorAction),
     Pressed,
 }
@@ -65,6 +68,7 @@ impl Pages {
         Pages {
             page,
             selected: vec![3],
+            reveal: None,
             content: EditorContent::new(&text),
             open: Arc::new((0..40u64).map(|i| i * 100).collect()),
         }
@@ -82,6 +86,7 @@ impl Program for Pages {
     fn update(&mut self, msg: Msg, _cx: &mut Cx<Msg>) {
         match msg {
             Msg::Select(s) => self.selected = s,
+            Msg::Reveal(r) => self.reveal = Some(r),
             Msg::Edit(a) => {
                 self.content.perform(a);
             }
@@ -124,25 +129,29 @@ impl Program for Pages {
             )
             .id("view")
             .into(),
-            Page::Table => table(
-                vec![
-                    Column::new("Name").width(220.0),
-                    Column::new("Kind").width(160.0),
-                    Column::new("Size").width(120.0).align_end(),
-                ],
-                5_000,
-                |r, c| -> Element<Msg> {
-                    match c {
-                        0 => text(format!("file-{r:05}.md")).into(),
-                        1 => text("Markdown document").role(Role::Text2).into(),
-                        _ => text(format!("{} KB", r * 13 % 9000)).mono().into(),
-                    }
-                },
-            )
-            .selected(self.selected.iter().copied())
-            .on_select(Msg::Select)
-            .id("view")
-            .into(),
+            Page::Table => {
+                let mut t = table(
+                    vec![
+                        Column::new("Name").width(220.0),
+                        Column::new("Kind").width(160.0),
+                        Column::new("Size").width(120.0).align_end(),
+                    ],
+                    5_000,
+                    |r, c| -> Element<Msg> {
+                        match c {
+                            0 => text(format!("file-{r:05}.md")).into(),
+                            1 => text("Markdown document").role(Role::Text2).into(),
+                            _ => text(format!("{} KB", r * 13 % 9000)).mono().into(),
+                        }
+                    },
+                )
+                .selected(self.selected.iter().copied())
+                .on_select(Msg::Select);
+                if let Some(r) = self.reveal {
+                    t = t.reveal(r);
+                }
+                t.id("view").into()
+            }
             Page::Tree => {
                 let items: Vec<TreeItem> = (0..40u64)
                     .map(|b| {
@@ -169,6 +178,16 @@ impl Program for Pages {
             Page::Covered => stack![
                 virtual_list(10_000, 24.0, rows).id("view"),
                 container(text("Over the list")).padding(8.0).fill(Tone::Raised).border(Edge::Line).center(),
+            ]
+            .into(),
+            Page::Underlaid => stack![
+                container(spacer()).border(Edge::Line).width(Fill).height(Fill),
+                scroll(
+                    column((0..80).map(|i| text(format!("Underlaid row {i}")).into()).collect::<Vec<_>>())
+                        .spacing(6.0)
+                        .padding(12.0),
+                )
+                .id("view"),
             ]
             .into(),
             Page::OverflowingEdge | Page::OverflowingFill => {
@@ -400,4 +419,35 @@ fn edges_stay_put_pixel_for_pixel_at_each_scale() {
             }
         }
     }
+}
+
+#[test]
+fn transparent_scroll_over_bordered_sibling_leaves_no_trails() {
+    let mut h = Harness::new(Pages::new(Page::Underlaid));
+    let w = h.window();
+    h.focus_window(w, true);
+    h.check_frame_exact(w, 1.0);
+    let at = h.find_id(w, "view").unwrap().center();
+    for dy in [24.0, 24.0, -16.0] {
+        h.scroll(w, at, Vec2::new(0.0, dy));
+        let c = h.check_frame_exact(w, 1.0);
+        assert_eq!(c.differing_pixels, 0, "after dy={dy}: {c:?}");
+        assert_eq!(c.moves, 0, "transparent scroll over earlier sibling redraws instead of copying: {c:?}");
+    }
+}
+
+#[test]
+fn wide_table_reveal_leaves_no_horizontal_scrollbar_trail() {
+    let mut h = Harness::new(Pages::new(Page::Table));
+    let w = h.window();
+    h.focus_window(w, true);
+    h.check_frame_exact(w, 1.0);
+    // Scroll sideways first so the horizontal scrollbar thumb is visible.
+    let at = h.find_id(w, "view").unwrap().center();
+    h.scroll(w, at, Vec2::new(30.0, 0.0));
+    assert_eq!(h.check_frame_exact(w, 1.0).differing_pixels, 0);
+    // Reveal a row just past the viewport bottom so Table::layout scrolls by ~1 row.
+    h.send(Msg::Reveal(12));
+    let c = h.check_frame_exact(w, 1.0);
+    assert_eq!(c.differing_pixels, 0, "horizontal scrollbar left a trail after reveal: {c:?}");
 }

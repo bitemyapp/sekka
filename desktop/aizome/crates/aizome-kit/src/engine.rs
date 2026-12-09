@@ -3040,14 +3040,13 @@ fn settle(
     // compare, or where moving pixels misbehaves).
     static DRAW_SCROLLS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let draw = *DRAW_SCROLLS.get_or_init(|| std::env::var_os("AIZOME_NO_PIXEL_SCROLL").is_some_and(|v| v != "0"));
-    let (moved, mut damage) = tree.take_scrolls(before, !draw);
-    let mut decorations = Vec::new();
+    let (moved, mut before_damage, mut damage) = tree.take_scrolls(before, !draw);
     for m in &moved {
-        tree.damage_scroll_decorations(m, &mut decorations);
+        tree.damage_scroll_decorations(m, &mut before_damage);
     }
     // The platform keeps pending damage in place and copies it through each
     // move, including consecutive moves of overlapping regions in an editor.
-    let (before_count, before_area) = invalidate_rects(win, platform, decorations);
+    let (before_count, before_area) = invalidate_rects(win, platform, before_damage);
     for m in &moved {
         platform.scroll(win, m.rect, m.delta);
     }
