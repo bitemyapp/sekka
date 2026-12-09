@@ -13,7 +13,8 @@ inputs. The derivations that would be built are listed in four kinds:
 - downloads: fixed-output derivations, which fetch their sources;
 - copies: built without a C compiler (stdenvNoCC) or any other compiler or
   build tool among their inputs, such as Determinate Nixd put in place from
-  its download;
+  its download. A compiler's runtime libraries alone are not a compiler:
+  GCC's `lib` output beside a program built elsewhere;
 - compiles: everything else.
 
 Cached outputs' runtime references are checked across these caches, including
@@ -236,9 +237,63 @@ def settings(info):
     return env
 
 
-# Inputs that mean a derivation compiles (by name, without the hash).
+# Yukimi's update check sorts an update's builds the same way (`kind` in
+# apps/yukimi/crates/yukimi-system/src/preflight.rs) and asks before one that
+# compiles. That crate's data/build-kinds.json holds the two to one rule: its
+# cases run in both tests, so change `settings`, COMPILERS, RUNTIME_LIBRARIES,
+# `compiler` or `kind` together with Yukimi's.
+
+# Inputs that mean a derivation compiles (by name, without the hash). Nixpkgs
+# builds .NET projects with stdenvNoCC, so its SDK is named here: wrapped or
+# not, and several combined into one. Its runtime alone, which runs a program
+# built elsewhere, is not. Bun, Mono, Dart, Flutter, Swift, Deno, Gradle,
+# Maven, Mill and sbt are wanted only to build something, so they are named
+# too, before a builder of theirs moves to stdenvNoCC.
+#
+# Decided on purpose: a derivation put together with stdenvNoCC whose
+# toolchain isn't named here counts as a copy. A toolchain found missing is
+# added here and to Yukimi's list, with a case in build-kinds.json.
 COMPILERS = ('rustc-', 'cargo-', 'go-', 'gcc-', 'clang-', 'llvm-', 'cmake-', 'meson-', 'ninja-', 'ghc-',
-             'zig-', 'openjdk-', 'jdk-', 'nodejs-', 'stdenv-linux.drv')
+             'zig-', 'openjdk-', 'jdk-', 'nodejs-', 'bun-', 'dotnet-sdk-', 'dotnet-wrapped-combined',
+             'mono-', 'dart-', 'flutter-', 'swift-', 'deno-', 'gradle-', 'maven-', 'mill-', 'sbt-',
+             'stdenv-linux.drv')
+
+# The outputs that hold a compiler's runtime libraries and not the compiler.
+# GCC keeps libstdc++ in `lib` and libgcc_s in `libgcc`, and a program built
+# elsewhere is packaged beside them: Chrome from its maker's download, the
+# runtime root Steam runs in. Decided on purpose: an input wanted for these
+# alone compiles nothing, so it does not make its derivation a compile.
+RUNTIME_LIBRARIES = {'lib', 'libgcc'}
+
+
+def is_compiler_name(name):
+    """Whether an input name (without store hash) names a compiler or build tool."""
+    if name.startswith('bun-'):
+        rest = name[4:]
+        return bool(rest) and rest[0].isascii() and rest[0].isdigit()
+    if any(compiler != 'bun-' and name.startswith(compiler) for compiler in COMPILERS):
+        return True
+    for needle in ('-gcc-', '-clang-'):
+        _, sep, rest = name.partition(needle)
+        if sep and (rest.startswith('wrapper-') or (rest and rest[0].isascii() and rest[0].isdigit())):
+            return True
+    return False
+
+
+def compiler(name, want):
+    """Whether an input is a compiler or build tool, wanted for more than its runtime libraries."""
+    outs = set(want.get('outputs', ()) if isinstance(want, dict) else want)
+    # No outputs named says nothing about what is wanted, so it counts.
+    return is_compiler_name(name) and not (outs and outs <= RUNTIME_LIBRARIES)
+
+
+def drv_inputs(info):
+    """Input derivations from either current `inputs.drvs` or legacy `inputDrvs`."""
+    inputs = info.get('inputs')
+    if isinstance(inputs, dict) and isinstance(inputs.get('drvs'), dict):
+        return inputs['drvs']
+    legacy = info.get('inputDrvs')
+    return legacy if isinstance(legacy, dict) else {}
 
 
 def kind(info):
@@ -249,9 +304,9 @@ def kind(info):
     no_substitutes = 'allowSubstitutes' in env and env['allowSubstitutes'] in ('', '0', False)
     if local or no_substitutes:
         return 'local'
-    inputs = [name.removeprefix(STORE)[33:] for name in info['inputs']['drvs']]
-    if any(name.startswith('stdenv-linux-no-cc') for name in inputs) and not any(
-            name.startswith(COMPILERS) for name in inputs):
+    inputs = [(name.removeprefix(STORE)[33:], want) for name, want in drv_inputs(info).items()]
+    if any(name.startswith('stdenv-linux-no-cc') for name, _ in inputs) and not any(
+            compiler(name, want) for name, want in inputs):
         return 'copies'
     return 'compiles'
 
@@ -277,7 +332,7 @@ def builds_for(wanted, coverage, force=()):
                        if name in requested[drv]):
                 continue
             built[drv] = info
-            for dep, want in info['inputs']['drvs'].items():
+            for dep, want in drv_inputs(info).items():
                 dep = dep if dep.startswith(STORE) else STORE + dep
                 outs = set(want.get('outputs', want) if isinstance(want, dict) else want)
                 if dep not in wanted:
@@ -334,7 +389,8 @@ def main(argv):
     built.update(check_runtime(coverage))
     kinds = {'local': [], 'downloads': [], 'copies': [], 'compiles': []}
     for drv, info in built.items():
-        kinds[kind(info)].append(info['name'])
+        name = info.get('name') or settings(info).get('name') or drv.removeprefix(STORE)[33:].removesuffix('.drv')
+        kinds[kind(info)].append(name)
     for name, items in kinds.items():
         print(f'{name}: {len(items)}')
         if name != 'local':
