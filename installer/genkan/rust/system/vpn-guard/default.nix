@@ -19,9 +19,12 @@ let
       sekkaRefusesUncarriedFamily = true;
     };
   });
-  # The patch's pair sits at 31800 and 31801. Trusted destinations come just
-  # before it and go to the main table, as they would with no tunnel.
+  # The patch's pair sits at 31800 and 31801, tagged with protocol 197 so
+  # Sekka cleanup never removes unrelated rules at these priorities. Trusted
+  # destinations come just before it at 31799 with the same protocol tag and
+  # go to the main table, as they would with no tunnel.
   trustedPriority = "31799";
+  ruleProtocol = "197";
   # One "-4 192.0.2.7/32" or "-6 2001:db8::/48" line per prefix. Python's
   # strict parse refuses a prefix with host bits set.
   trustedRules =
@@ -41,16 +44,17 @@ let
       '';
   clearTrusted = ''
     for family in -4 -6; do
-      while ip "$family" rule del priority ${trustedPriority} 2>/dev/null; do :; done
+      while ip "$family" rule del priority ${trustedPriority} protocol ${ruleProtocol} 2>/dev/null; do :; done
     done
   '';
   # NetworkManager leaves a connected tunnel's rules in place when it stops,
   # and a stock build that starts in its place does not know the patch's
-  # pair, so it would never remove it.
+  # pair, so it would never remove it. Only delete Sekka's protocol-197 rules
+  # so unrelated administrator rules at 31800/31801 are untouched.
   clearBlock = pkgs.writeShellScript "sekka-vpn-guard-clear" ''
     for family in -4 -6; do
       for priority in 31800 31801; do
-        while ${pkgs.iproute2}/bin/ip "$family" rule del priority "$priority" 2>/dev/null; do :; done
+        while ${pkgs.iproute2}/bin/ip "$family" rule del priority "$priority" protocol ${ruleProtocol} 2>/dev/null; do :; done
       done
     done
   '';
@@ -87,7 +91,8 @@ in
             without it. Without the patch, a full WireGuard tunnel that carries
             one address family leaves the other on the physical network. Apply
             ${toString ./networkmanager-block-uncarried-family.patch} to that
-            package, or set calamares.vpnGuard.enable = false.
+            package with passthru.sekkaRefusesUncarriedFamily = true, or set
+            calamares.vpnGuard.enable = false.
           '';
         }
       ];
@@ -103,10 +108,28 @@ in
         script = ''
           ${clearTrusted}
           while read -r family prefix; do
-            ip "$family" rule add priority ${trustedPriority} to "$prefix" lookup main
+            ip "$family" rule add priority ${trustedPriority} protocol ${ruleProtocol} to "$prefix" lookup main
           done < ${trustedRules}
         '';
         preStop = clearTrusted;
+      };
+      # Departure cleanup: if a live switch rolls back to a generation predating
+      # this module or disables NetworkManager, this unit is removed and stopped,
+      # clearing Sekka's protocol-197 block rules so a stock daemon or disabled
+      # NetworkManager cannot leave an orphaned block. restartIfChanged = false
+      # keeps switches between guarded generations from disturbing active rules.
+      systemd.services.sekka-vpn-guard-cleanup = {
+        description = "Clear Sekka VPN guard routing rules when leaving a guarded generation";
+        wantedBy = [ "multi-user.target" ];
+        after = [ "NetworkManager.service" ];
+        restartIfChanged = false;
+        reloadIfChanged = false;
+        serviceConfig = {
+          Type = "oneshot";
+          RemainAfterExit = true;
+          ExecStart = "${pkgs.coreutils}/bin/true";
+          ExecStop = "-${clearBlock}";
+        };
       };
     })
     # A switch to a generation with the guard off restarts NetworkManager

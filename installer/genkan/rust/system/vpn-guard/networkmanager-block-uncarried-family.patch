@@ -1,15 +1,26 @@
---- a/src/core/devices/nm-device-wireguard.c	2026-11-26 22:30:36.839054049 -0600
-+++ b/src/core/devices/nm-device-wireguard.c	2026-11-26 23:01:19.459205788 -0600
-@@ -136,6 +136,8 @@
+diff --git a/src/core/devices/nm-device-wireguard.c b/src/core/devices/nm-device-wireguard.c
+index d98059b..3a4d2d6 100644
+--- a/src/core/devices/nm-device-wireguard.c
++++ b/src/core/devices/nm-device-wireguard.c
+@@ -131,11 +131,17 @@ typedef struct {
+     guint link_config_delayed_id;
+ 
+     guint32 auto_default_route_fwmark;
++    guint32 firewall_fwmark_4;
++    guint32 firewall_fwmark_6;
+ 
+     guint32 auto_default_route_priority;
  
      bool auto_default_route_enabled_4 : 1;
      bool auto_default_route_enabled_6 : 1;
 +    bool auto_default_route_block_4 : 1;
 +    bool auto_default_route_block_6 : 1;
++    bool firewall_configured_4 : 1;
++    bool firewall_configured_6 : 1;
      bool auto_default_route_initialized : 1;
      bool auto_default_route_refresh : 1;
      bool auto_default_route_priority_initialized : 1;
-@@ -182,7 +184,9 @@
+@@ -182,13 +188,21 @@ static void
  _auto_default_route_get_enabled(NMSettingWireGuard *s_wg,
                                  NMConnection       *connection,
                                  gboolean           *out_enabled_v4,
@@ -20,33 +31,85 @@
  {
      NMTernary enabled_v4;
      NMTernary enabled_v6;
-@@ -245,6 +249,15 @@
++    gboolean  has_default_v4 = FALSE;
++    gboolean  has_default_v6 = FALSE;
++    gboolean  peer_routes;
++    gboolean  carries_v4;
++    gboolean  carries_v6;
+ 
+-    enabled_v4 = nm_setting_wireguard_get_ip4_auto_default_route(s_wg);
+-    enabled_v6 = nm_setting_wireguard_get_ip6_auto_default_route(s_wg);
++    enabled_v4  = nm_setting_wireguard_get_ip4_auto_default_route(s_wg);
++    enabled_v6  = nm_setting_wireguard_get_ip6_auto_default_route(s_wg);
++    peer_routes = nm_setting_wireguard_get_peer_routes(s_wg);
+ 
+     if (enabled_v4 == NM_TERNARY_DEFAULT) {
+         if (nm_setting_ip_config_get_never_default(
+@@ -201,7 +215,7 @@ _auto_default_route_get_enabled(NMSettingWireGuard *s_wg,
+             enabled_v6 = FALSE;
+     }
+ 
+-    if (enabled_v4 == NM_TERNARY_DEFAULT || enabled_v6 == NM_TERNARY_DEFAULT) {
++    {
+         guint i, n_peers;
+ 
+         n_peers = nm_setting_wireguard_get_peers_len(s_wg);
+@@ -226,18 +240,16 @@ _auto_default_route_get_enabled(NMSettingWireGuard *s_wg,
+                     continue;
+ 
+                 if (addr_family == AF_INET) {
+-                    if (enabled_v4 == NM_TERNARY_DEFAULT) {
++                    has_default_v4 = TRUE;
++                    if (enabled_v4 == NM_TERNARY_DEFAULT)
+                         enabled_v4 = TRUE;
+-                        if (enabled_v6 != NM_TERNARY_DEFAULT)
+-                            goto done;
+-                    }
+                 } else {
+-                    if (enabled_v6 == NM_TERNARY_DEFAULT) {
++                    has_default_v6 = TRUE;
++                    if (enabled_v6 == NM_TERNARY_DEFAULT)
+                         enabled_v6 = TRUE;
+-                        if (enabled_v4 != NM_TERNARY_DEFAULT)
+-                            goto done;
+-                    }
+                 }
++                if (has_default_v4 && has_default_v6)
++                    goto done;
+             }
+         }
+ done:;
+@@ -245,6 +257,16 @@ done:;
  
      *out_enabled_v4 = (enabled_v4 == TRUE);
      *out_enabled_v6 = (enabled_v6 == TRUE);
 +
-+    /* A family still at its default here has no /0 in AllowedIPs, no
-+     * explicit auto-default-route and no never-default: the tunnel does not
-+     * carry it. When the tunnel takes the other family's default route, the
-+     * uncarried family is refused outside the tunnel instead of leaving on
-+     * the physical network. Setting the family's auto-default-route to "no",
-+     * or its never-default, keeps it on the physical network. */
-+    *out_block_v4 = (enabled_v4 == NM_TERNARY_DEFAULT && enabled_v6 == TRUE);
-+    *out_block_v6 = (enabled_v6 == NM_TERNARY_DEFAULT && enabled_v4 == TRUE);
++    /* A family is carried by the tunnel only when auto-default-route is on,
++     * peer-routes installs the peer's routes, and a peer actually covers /0.
++     * When the tunnel carries one family's default route and the other family
++     * is neither carried nor explicitly opted out (auto-default-route=no or
++     * never-default=yes), refuse the uncarried family outside the tunnel. */
++    carries_v4 = (enabled_v4 == TRUE && peer_routes && has_default_v4);
++    carries_v6 = (enabled_v6 == TRUE && peer_routes && has_default_v6);
++    *out_block_v4 = (enabled_v4 != FALSE && !carries_v4 && carries_v6);
++    *out_block_v6 = (enabled_v6 != FALSE && !carries_v6 && carries_v4);
  }
  
  #define AUTO_RANDOM_RANGE 500u
-@@ -288,6 +301,9 @@
+@@ -288,6 +310,12 @@ _auto_default_route_get_auto_fwmark(const char *uuid)
  
  #define PRIO_WIDTH 2u
  
-+/* The routing-rule pair that refuses an uncarried family; see get_extra_rules(). */
++/* The routing-rule pair that refuses an uncarried family; see get_extra_rules().
++ * Tagged with a dedicated FRA_PROTOCOL so Sekka cleanup never removes
++ * unrelated administrator rules that happen to share these priorities. */
 +#define BLOCK_PRIORITY 31800u
++#define BLOCK_PROTOCOL 197u
 +
  static guint32
  _auto_default_route_get_auto_priority(const char *uuid)
  {
-@@ -331,6 +347,8 @@
+@@ -331,6 +359,8 @@ _auto_default_route_init(NMDeviceWireGuard *self)
      NMConnection             *connection;
      gboolean                  enabled_v4 = FALSE;
      gboolean                  enabled_v6 = FALSE;
@@ -55,7 +118,7 @@
      gboolean                  refreshing_only;
      guint32                   new_fwmark = 0;
      guint32                   old_fwmark;
-@@ -351,11 +369,20 @@
+@@ -351,11 +381,20 @@ _auto_default_route_init(NMDeviceWireGuard *self)
  
          new_fwmark = nm_setting_wireguard_get_fwmark(s_wg);
  
@@ -78,7 +141,7 @@
              new_fwmark = old_fwmark;
          else
              new_fwmark = _auto_default_route_get_auto_fwmark(nm_connection_get_uuid(connection));
-@@ -365,8 +392,16 @@
+@@ -365,8 +404,16 @@ _auto_default_route_init(NMDeviceWireGuard *self)
      priv->auto_default_route_fwmark      = new_fwmark;
      priv->auto_default_route_enabled_4   = enabled_v4;
      priv->auto_default_route_enabled_6   = enabled_v6;
@@ -95,7 +158,7 @@
      if (connection) {
          _LOGT(LOGD_DEVICE,
                "auto-default-route is %s for IPv4 and %s for IPv6%s",
-@@ -452,6 +487,58 @@
+@@ -452,6 +499,74 @@ get_extra_rules(NMDevice *device)
                                         })));
      }
  
@@ -137,14 +200,30 @@
 +                                           .addr_family                = addr_family,
 +                                           .action                     = FR_ACT_TO_TBL,
 +                                           .table                      = table_main,
++                                           .protocol                   = BLOCK_PROTOCOL,
 +                                           .suppress_prefixlen_inverse = ~((guint32) 0u),
 +                                       })));
++        if (table_main != RT_TABLE_MAIN) {
++            /* Keep on-link LAN prefixes in main reachable even when the
++             * profile routes its blocked family in a custom table. */
++            g_ptr_array_add(extra_rules,
++                            nmp_object_new(NMP_OBJECT_TYPE_ROUTING_RULE,
++                                           &((const NMPlatformRoutingRule) {
++                                               .priority                   = BLOCK_PRIORITY,
++                                               .addr_family                = addr_family,
++                                               .action                     = FR_ACT_TO_TBL,
++                                               .table                      = RT_TABLE_MAIN,
++                                               .protocol                   = BLOCK_PROTOCOL,
++                                               .suppress_prefixlen_inverse = ~((guint32) 0u),
++                                           })));
++        }
 +        g_ptr_array_add(extra_rules,
 +                        nmp_object_new(NMP_OBJECT_TYPE_ROUTING_RULE,
 +                                       &((const NMPlatformRoutingRule) {
 +                                           .priority    = BLOCK_PRIORITY + 1u,
 +                                           .addr_family = addr_family,
 +                                           .action      = FR_ACT_UNREACHABLE,
++                                           .protocol    = BLOCK_PROTOCOL,
 +                                           /* "fwmark 0/0xffffffff": unmarked only. */
 +                                           .fwmark = 0u,
 +                                           .fwmask = 0xFFFFFFFFu,
@@ -154,35 +233,81 @@
      return g_steal_pointer(&extra_rules);
  }
  
-@@ -1219,15 +1306,19 @@
+@@ -1214,21 +1329,51 @@ _configure_firewall(NMDeviceWireGuard *self, NMConnection *connection, int addr_
+     NMDeviceWireGuardPrivate *priv = NM_DEVICE_WIREGUARD_GET_PRIVATE(self);
+     const char               *ip_iface;
+     NMSettingIPConfig        *ip_config;
++    guint32                   fwmark;
+ 
+     ip_iface = nm_device_get_ip_iface(NM_DEVICE(self));
  
      nm_assert(ip_iface);
  
 +    /* A family the tunnel does not carry gets the same marking: the tunnel's
 +     * own packets to its server can travel in it, and replies to them must
 +     * carry the mark that lets them past its "fwmark 0" rule, for a
-+     * reverse-path filter as for the carried family. */
++     * reverse-path filter as for the carried family. Track per-family setup
++     * state so stage-3 callbacks never install duplicate iptables rules. */
      switch (addr_family) {
      case AF_INET:
 -        if (!priv->auto_default_route_enabled_4)
-+        if (!priv->auto_default_route_enabled_4 && !priv->auto_default_route_block_4)
-             return;
+-            return;
++        if (up) {
++            if (priv->firewall_configured_4
++                || (!priv->auto_default_route_enabled_4 && !priv->auto_default_route_block_4))
++                return;
++            fwmark = priv->auto_default_route_fwmark;
++            priv->firewall_configured_4 = TRUE;
++            priv->firewall_fwmark_4     = fwmark;
++        } else {
++            if (!priv->firewall_configured_4)
++                return;
++            fwmark = priv->firewall_fwmark_4;
++            priv->firewall_configured_4 = FALSE;
++            priv->firewall_fwmark_4     = 0u;
++        }
  
          ip_config = nm_connection_get_setting_ip4_config(connection);
          break;
      case AF_INET6:
 -        if (!priv->auto_default_route_enabled_6)
-+        if (!priv->auto_default_route_enabled_6 && !priv->auto_default_route_block_6)
-             return;
+-            return;
++        if (up) {
++            if (priv->firewall_configured_6
++                || (!priv->auto_default_route_enabled_6 && !priv->auto_default_route_block_6))
++                return;
++            fwmark = priv->auto_default_route_fwmark;
++            priv->firewall_configured_6 = TRUE;
++            priv->firewall_fwmark_6     = fwmark;
++        } else {
++            if (!priv->firewall_configured_6)
++                return;
++            fwmark = priv->firewall_fwmark_6;
++            priv->firewall_configured_6 = FALSE;
++            priv->firewall_fwmark_6     = 0u;
++        }
  
          ip_config = nm_connection_get_setting_ip6_config(connection);
-@@ -1872,6 +1963,18 @@
+         break;
+@@ -1237,9 +1382,9 @@ _configure_firewall(NMDeviceWireGuard *self, NMConnection *connection, int addr_
+     }
+ 
+     nm_assert(ip_config);
+-    nm_assert(priv->auto_default_route_fwmark);
++    nm_assert(fwmark);
+ 
+-    nm_firewall_config_set_wg_rule(ip_iface, ip_config, priv->auto_default_route_fwmark, up);
++    nm_firewall_config_set_wg_rule(ip_iface, ip_config, fwmark, up);
+ }
+ 
+ /*****************************************************************************/
+@@ -1872,6 +2017,18 @@ act_stage3_ip_config(NMDevice *device, int addr_family)
                          nm_device_get_applied_connection(device),
                          addr_family,
                          TRUE);
 +    /* The family the tunnel does not carry can have no IP configuration of
-+     * its own to run this; set it up with the carried one. Repeating it is
-+     * harmless: the table is flushed and filled again. */
++     * its own to run this; set it up with the carried one. _configure_firewall
++     * tracks per-family setup state so each family is configured once. */
 +    if (NM_DEVICE_WIREGUARD_GET_PRIVATE(device)->auto_default_route_block_4
 +        || NM_DEVICE_WIREGUARD_GET_PRIVATE(device)->auto_default_route_block_6) {
 +        _configure_firewall(NM_DEVICE_WIREGUARD(device),
@@ -193,5 +318,32 @@
 +                            TRUE);
 +    }
      nm_device_devip_set_state(device, addr_family, NM_DEVICE_IP_STATE_READY, l3cd);
+ }
+ 
+@@ -1914,6 +2071,10 @@ _device_cleanup(NMDeviceWireGuard *self)
+ 
+     priv->auto_default_route_initialized          = FALSE;
+     priv->auto_default_route_priority_initialized = FALSE;
++    priv->firewall_configured_4                   = FALSE;
++    priv->firewall_configured_6                   = FALSE;
++    priv->firewall_fwmark_4                       = 0u;
++    priv->firewall_fwmark_6                       = 0u;
+ }
+ 
+ static void
+@@ -1986,6 +2147,15 @@ reapply_connection(NMDevice *device, NMConnection *con_old, NMConnection *con_ne
+ 
+         nm_device_devip_set_state(device, AF_INET, NM_DEVICE_IP_STATE_READY, l3cd_4);
+         nm_device_devip_set_state(device, AF_INET6, NM_DEVICE_IP_STATE_READY, l3cd_6);
++
++        _configure_firewall(self, con_new, AF_INET, TRUE);
++        _configure_firewall(self, con_new, AF_INET6, TRUE);
++
++        /* Commit the updated WireGuard peer routes synchronously before
++         * nm_device_reapply() calls nm_routing_rules_sync(), so lifting an
++         * uncarried-family block never opens a window before the replacement
++         * /0 tunnel route is installed. */
++        nm_device_l3cfg_commit(device, NM_L3_CFG_COMMIT_TYPE_UPDATE, TRUE);
+     }
  }
  

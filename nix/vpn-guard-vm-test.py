@@ -15,9 +15,11 @@ NAT64 = "-6 http://[64:ff9b::cb00:710a]/"
 BOTH = f"--resolve 'whoami.test:80:[{WEB6}],{WEB4}' http://whoami.test/"
 ONLY4 = f"-4 http://{WEB4}/"
 ONLY6 = f"-6 http://[{WEB6}]/"
-# The priorities of the patch's rule pair.
+# The priorities and protocol tag of the patch's rule pair.
+TRUSTED_RULE = 31799
 PASS_RULE = 31800
 BLOCK_RULE = 31801
+RULE_PROTO = 197
 
 # Behaviour this prototype has to establish rather than assume. Each is
 # recorded and the run carries on, so that one run answers every question;
@@ -68,12 +70,22 @@ def private_network_answers(node) -> None:
 
 
 def blocking(family: str) -> str:
-    return f"ip {family} rule show priority {BLOCK_RULE} | grep unreachable >/dev/null"
+    return (
+        f"(ip {family} rule show priority {PASS_RULE} protocol {RULE_PROTO} | grep suppress_prefixlength >/dev/null)"
+        f" && (ip {family} rule show priority {BLOCK_RULE} protocol {RULE_PROTO} | grep unreachable >/dev/null)"
+    )
+
+
+def open_policy(family: str) -> str:
+    return (
+        f"! (ip {family} rule show priority {PASS_RULE} protocol {RULE_PROTO} | grep . >/dev/null)"
+        f" && ! (ip {family} rule show priority {BLOCK_RULE} protocol {RULE_PROTO} | grep . >/dev/null)"
+    )
 
 
 def policy_is(ipv4: str, ipv6: str, timeout: int = 30) -> bool:
     for family, state in (("-4", ipv4), ("-6", ipv6)):
-        command = blocking(family) if state == "blocked" else f"! ( {blocking(family)} )"
+        command = blocking(family) if state == "blocked" else open_policy(family)
         try:
             guarded.wait_until_succeeds(command, timeout=timeout)
         except Exception:
@@ -89,7 +101,7 @@ def clear_stale_block() -> None:
     """Removes the pair by hand after a finding, so later scenarios start clean."""
     guarded.succeed(
         f"for f in -4 -6; do for p in {PASS_RULE} {BLOCK_RULE}; do"
-        ' while ip "$f" rule del priority "$p" 2>/dev/null; do :; done; done; done'
+        f' while ip "$f" rule del priority "$p" protocol {RULE_PROTO} 2>/dev/null; do :; done; done; done'
     )
 
 
@@ -314,8 +326,14 @@ with subtest("A tunnel stopped while it waits after its pre-up, and one that fai
     guarded.succeed(f"nmcli connection modify FAILS connection.autoconnect no connection.secondaries {broken}")
     status, out = guarded.execute("nmcli --wait 30 connection up FAILS 2>&1")
     print(status, out)
-    print(guarded.succeed("journalctl -u NetworkManager -o cat | grep -E 'FAILS|BROKEN' | tail -20 || true"))
-    expect(status != 0 and "Timeout" not in out, f"the tunnel with a broken secondary did not fail: {out}")
+    nm_log = guarded.succeed("journalctl -u NetworkManager -o cat | grep -E 'FAILS|BROKEN|secondary' | tail -20 || true")
+    print(nm_log)
+    expect(
+        status != 0
+        and "Timeout" not in out
+        and ("secondary" in out.lower() or "secondary" in nm_log.lower()),
+        f"the tunnel with a broken secondary did not fail with secondary reason: {out}",
+    )
     if not expect(policy_is("open", "open"), "a tunnel that failed after its pre-up left its block"):
         clear_stale_block()
     arrives_from(guarded, ONLY6, guarded_own)
@@ -448,7 +466,46 @@ with subtest("A profile edit counts once NetworkManager applies it"):
     status, out = guarded.execute("nmcli device reapply CAROLINE 2>&1")
     if expect(status == 0, f"NetworkManager refused to reapply never-default: {out}"):
         expect(policy_is("open", "blocked"), "a reapplied profile edit does not add the block")
+    # Reapply adding ::/0 installs the IPv6 tunnel route before lifting the IPv6 block.
+    guarded.succeed(
+        "sed -i 's|^allowed-ips=.*|allowed-ips=0.0.0.0/0;::/0;|' /etc/NetworkManager/system-connections/CAROLINE*.nmconnection"
+        " && nmcli connection reload"
+    )
+    status, out = guarded.execute("nmcli device reapply CAROLINE 2>&1")
+    if expect(status == 0, f"NetworkManager refused to reapply ::/0: {out}"):
+        expect(policy_is("open", "open"), "reapplying ::/0 did not lift the IPv6 block")
+        arrives_from(guarded, ONLY6, [VPN6])
     guarded.succeed("nmcli connection down CAROLINE")
+    wait_policy("open", "open")
+
+with subtest("ip6-auto-default-route=yes without ::/0 still blocks IPv6, and peer-routes=no does not block"):
+    connect("FLAGONLY", "192.168.201.2/32, fd00:201::2/128", "192.168.201.1", "0.0.0.0/0", 51822, up=False)
+    guarded.succeed("nmcli connection modify FLAGONLY wireguard.ip6-auto-default-route yes")
+    guarded.succeed("nmcli connection up FLAGONLY")
+    wait_policy("open", "blocked")
+    refused_at_once(guarded, ONLY6)
+    guarded.succeed("nmcli connection down FLAGONLY")
+    wait_policy("open", "open")
+    guarded.succeed("nmcli connection modify FLAGONLY wireguard.peer-routes no wireguard.ip6-auto-default-route default")
+    guarded.succeed("nmcli connection up FLAGONLY")
+    wait_policy("open", "open")
+    guarded.succeed("nmcli connection down FLAGONLY")
+    guarded.succeed("nmcli connection delete FLAGONLY")
+
+with subtest("Unrelated administrator routing rules at 31799, 31800 and 31801 survive Sekka cleanup"):
+    for prio, prefix in ((TRUSTED_RULE, "198.51.100.1/32"), (PASS_RULE, "198.51.100.2/32"), (BLOCK_RULE, "198.51.100.3/32")):
+        guarded.succeed(f"ip -4 rule add priority {prio} to {prefix} lookup main")
+    guarded.succeed("nmcli connection up GLADOS")
+    wait_policy("open", "blocked")
+    guarded.succeed(f"{base}/specialisation/disabled/bin/switch-to-configuration test")
+    wait_policy("open", "open")
+    rules = guarded.succeed("ip -4 rule show")
+    for prefix in ("198.51.100.1", "198.51.100.2", "198.51.100.3"):
+        assert prefix in rules, (prefix, rules)
+    guarded.succeed(f"{base}/bin/switch-to-configuration test")
+    for prio, prefix in ((TRUSTED_RULE, "198.51.100.1/32"), (PASS_RULE, "198.51.100.2/32"), (BLOCK_RULE, "198.51.100.3/32")):
+        guarded.succeed(f"ip -4 rule del priority {prio} to {prefix} lookup main")
+    guarded.succeed("nmcli connection down GLADOS")
     wait_policy("open", "open")
 
 

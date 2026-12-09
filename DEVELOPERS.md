@@ -715,7 +715,6 @@ For focused Rust work, run Cargo inside the development shell:
 ```sh
 cargo test --locked --manifest-path installer/genkan/rust/Cargo.toml
 cargo test --locked --manifest-path installer/genkan/ui/Cargo.toml
-cargo test --locked --manifest-path installer/genkan/rust/system/vpn-guard/Cargo.toml
 cargo test --locked --manifest-path desktop/tatami/tool/Cargo.toml
 cargo test --locked --manifest-path desktop/tatami/displays/Cargo.toml
 cargo test --locked --manifest-path desktop/tatami/network/Cargo.toml
@@ -3353,21 +3352,29 @@ unchanged from stock 1.58.1, but the abort was only seen with the patch. Routing
 ruleset` and NixOS's nftables service leave them alone. A NetworkManager that
 is paused, or restarted with the tunnel up, keeps the block; on restart it
 takes the tunnel back with its rules and removes them when the tunnel goes
-down. A stock NetworkManager does not know the pair, so the module clears
-priorities 31800 and 31801 before NetworkManager starts in a generation with
-the guard off. NetworkManager's source notes that rules a restarted
-NetworkManager does not take back stay in place; a tunnel deleted while
-NetworkManager is stopped would leave its pair until the next boot. That case
-is not tested.
+down. A stock NetworkManager does not know the pair, so Sekka tags its rules at
+priorities 31799, 31800 and 31801 with `protocol 197` (`FRA_PROTOCOL`) and
+clears only protocol-197 rules on departure (`sekka-vpn-guard-cleanup.service`,
+which covers rollbacks to pre-guard generations or disabling NetworkManager) as
+well as before NetworkManager starts in a generation with the guard off, leaving
+unrelated administrator rules intact. NetworkManager's source notes that rules a
+restarted NetworkManager does not take back stay in place; a tunnel deleted
+while NetworkManager is stopped would leave its pair until the next boot. That
+case is not tested.
 
 `calamares.vpnGuard.trustedLanPrefixes` adds `to <prefix> lookup main` at
-priority 31799 for each prefix, from `sekka-vpn-guard-trusted.service`. It is
-needed only for a destination reached through a router; an on-link LAN host
-passes on its own. The list is validated while building the system.
+priority 31799 (protocol 197) for each prefix, from
+`sekka-vpn-guard-trusted.service`. It is needed only for a destination reached
+through a router; an on-link LAN host passes on its own. The list is validated
+while building the system.
 
-Not covered: tunnels made outside NetworkManager (`wg-quick`, systemd-networkd)
-and NetworkManager's VPN plugins (OpenVPN, IPsec and so on). DNS server
-choice is a separate policy.
+Not covered: tunnels made outside NetworkManager (`wg-quick`, systemd-networkd),
+NetworkManager's VPN plugins (OpenVPN, IPsec and so on), earlier administrator
+policy rules with priority below 31800, restoring NetworkManager's own
+`nm-wg-*` conntrack tables after an explicit `nft flush ruleset` on an
+IPv6-only tunnel over IPv4, and inbound peer-initiated roaming handshakes from
+unseen IPv4 endpoints on an IPv6-only tunnel. DNS server choice is a separate
+policy.
 
 From the root flake, run `nix build .#checks.x86_64-linux.vpn-guard-vm`. The
 component VM imports real NetworkManager profiles and checks the address a
