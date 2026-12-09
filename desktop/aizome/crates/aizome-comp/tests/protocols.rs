@@ -591,15 +591,15 @@ fn stalled_client_survives_queued_events() {
     // while this client has read nothing.
     set_socket_send_buffer_size(&stream, 16 * 1024).unwrap();
 
-    // Run three back-to-back stalled bursts (each queuing >= 512 KiB of
-    // unread replies in compositor userspace, within the 1 MiB per-client cap)
-    // and drain each with no client requests or IPC wakes. Without the
-    // compositor's flush-retry timer, at most one burst can ride on recovery's
-    // 300 ms GPU prewarm timer and subsequent bursts must wait on session.rs's
-    // 1 s timer (>= 2 s+ total); with the flush-retry timer all three drain
-    // promptly while leaving generous headroom for scheduler jitter.
+    // Run five back-to-back stalled bursts (each queuing >= 512 KiB of unread
+    // replies in compositor userspace after a full compositor dispatch+flush,
+    // within the 1 MiB per-client cap) and drain each with no client requests
+    // or IPC wakes. Without the compositor's flush-retry timer, at most one
+    // burst can ride on recovery's 300 ms prewarm timer and the remaining four
+    // must wait on session.rs's 1 s timer (> 3 s total); with the 16 ms retry
+    // timer all five drain well under 2 s (~200-350 ms).
     const BATCH: u32 = 1024;
-    const ROUNDS: u32 = 3;
+    const ROUNDS: u32 = 5;
     stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
     let mut next_id = 2u32;
     let mut total_read = Duration::ZERO;
@@ -610,19 +610,19 @@ fn stalled_client_survives_queued_events() {
             let req = sync_batch(start_id + count, BATCH);
             stream.write_all(&req).expect("stalled client should not be disconnected while writing");
             count += BATCH;
-            // FIONREAD counts replies already in the kernel without consuming
-            // any. Grow the burst until >= 512 KiB sits in compositor userspace
-            // regardless of the server socket's kernel send buffer size.
+            // Sync with the compositor so it dispatches and flushes into the
+            // kernel before sampling FIONREAD; any remaining deficit is truly
+            // backed up in compositor userspace after hitting `WouldBlock`.
+            let _ = c.request(Request::Version);
             let readable = ioctl_fionread(&stream).unwrap();
             if u64::from(count) * 24 - readable >= 512 * 1024 {
                 break;
             }
         }
         next_id += count;
-        // Ensure the compositor completes a loop iteration (and processes the
-        // IPC client's close) while this Wayland client is still unread, so the
-        // IPC EOF itself cannot wake the compositor once reading starts.
-        let _ = c.request(Request::Version);
+        // Let the IPC client's close settle while this Wayland client is still
+        // unread, so the IPC EOF itself cannot wake the compositor once reading
+        // starts.
         std::thread::sleep(Duration::from_millis(25));
 
         let mut replies = vec![0u8; count as usize * 24];
@@ -676,12 +676,12 @@ fn backed_up_client_overflow_logs_warning() {
         stream.write_all(&sync_batch(next_id, BATCH)).expect("first batch should fit in 1 MiB cap");
         next_id += BATCH;
         queued += BATCH;
+        let _ = c.request(Request::Version);
         let readable = ioctl_fionread(&stream).unwrap();
         if u64::from(queued) * 24 - readable >= 512 * 1024 {
             break;
         }
     }
-    let _ = c.request(Request::Version);
 
     // Keep writing batches until the 1 MiB per-client userspace cap overflows
     // and the compositor disconnects the client (independent of server SO_SNDBUF).
