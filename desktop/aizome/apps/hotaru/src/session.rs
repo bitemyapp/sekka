@@ -569,8 +569,9 @@ fn run(
                     } else {
                         hotaru_core::input::encode_key(&event, terminal.keyboard_options())
                     };
+                    let snap = should_snap_scrollback(&event, !bytes.is_empty());
                     encoded_input(&mut output, &shared, bytes, reserved)?;
-                    if scrollback != 0 && event.action != hotaru_core::input::KeyAction::Release {
+                    if scrollback != 0 && snap {
                         scrollback = 0;
                         changed = true;
                     }
@@ -834,6 +835,14 @@ fn run(
     }
 }
 
+/// Kitty REPORT_ALL emits sequences for bare modifier and lock keys, so
+/// `sent_input` alone is not enough to keep scrollback steady before a shortcut.
+fn should_snap_scrollback(event: &hotaru_core::input::KeyEvent, sent_input: bool) -> bool {
+    sent_input
+        && event.action != hotaru_core::input::KeyAction::Release
+        && !crate::input::is_modifier_or_lock(event.key)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1043,6 +1052,94 @@ mod tests {
             }
             assert!(Instant::now() < deadline, "latest PTY resize was lost");
             std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn scrollback_snap_ignores_modifiers_releases_and_empty_encodings() {
+        use hotaru_core::input::{
+            Key, KeyAction, KeyEvent, KeyboardOptions, KittyFlags, ModifierKey, Modifiers, encode_key,
+        };
+
+        let legacy = KeyboardOptions::default();
+        let kitty = KeyboardOptions { kitty_flags: KittyFlags(31), ..KeyboardOptions::default() };
+        let snaps = |event: &KeyEvent, options: KeyboardOptions| {
+            let bytes = encode_key(event, options);
+            (should_snap_scrollback(event, !bytes.is_empty()), !bytes.is_empty())
+        };
+
+        for modifier in [
+            ModifierKey::ShiftLeft,
+            ModifierKey::ShiftRight,
+            ModifierKey::ControlLeft,
+            ModifierKey::ControlRight,
+            ModifierKey::AltLeft,
+            ModifierKey::AltRight,
+            ModifierKey::SuperLeft,
+            ModifierKey::SuperRight,
+        ] {
+            for action in [KeyAction::Press, KeyAction::Repeat, KeyAction::Release] {
+                let ev = KeyEvent { key: Key::Modifier(modifier), action, ..KeyEvent::default() };
+                assert_eq!(snaps(&ev, legacy), (false, false));
+                let (did_snap, sent) = snaps(&ev, kitty);
+                assert!(sent, "Kitty REPORT_ALL encodes {modifier:?} {action:?}");
+                assert!(!did_snap, "Kitty modifier {modifier:?} {action:?} must not snap scrollback");
+            }
+        }
+        for lock in [Key::CapsLock, Key::NumLock, Key::ScrollLock] {
+            for action in [KeyAction::Press, KeyAction::Repeat, KeyAction::Release] {
+                let ev = KeyEvent { key: lock, action, ..KeyEvent::default() };
+                assert_eq!(snaps(&ev, legacy), (false, false));
+                let (did_snap, sent) = snaps(&ev, kitty);
+                assert!(sent, "Kitty REPORT_ALL encodes {lock:?} {action:?}");
+                assert!(!did_snap, "Kitty lock key {lock:?} {action:?} must not snap scrollback");
+            }
+        }
+        let release = KeyEvent {
+            key: Key::Character('a'),
+            action: KeyAction::Release,
+            text: "a".into(),
+            unshifted: Some('a'),
+            ..KeyEvent::default()
+        };
+        assert_eq!(snaps(&release, legacy), (false, false));
+        assert_eq!(snaps(&release, kitty), (false, true));
+
+        // Pending dead keys and empty unidentified keys produce no bytes in either mode.
+        let dead_key = KeyEvent {
+            key: Key::Character('\''),
+            action: KeyAction::Press,
+            unshifted: Some('\''),
+            composing: true,
+            ..KeyEvent::default()
+        };
+        assert_eq!(snaps(&dead_key, legacy), (false, false));
+        assert_eq!(snaps(&dead_key, kitty), (false, false));
+
+        let unidentified = KeyEvent { key: Key::Unidentified, action: KeyAction::Press, ..KeyEvent::default() };
+        assert_eq!(snaps(&unidentified, legacy), (false, false));
+        assert_eq!(snaps(&unidentified, kitty), (false, false));
+
+        let legacy_super = KeyEvent {
+            key: Key::Character('s'),
+            action: KeyAction::Press,
+            modifiers: Modifiers::SUPER,
+            unshifted: Some('s'),
+            ..KeyEvent::default()
+        };
+        assert_eq!(snaps(&legacy_super, legacy), (false, false));
+
+        // Actual typing (press and repeat) still snaps back to the bottom.
+        for action in [KeyAction::Press, KeyAction::Repeat] {
+            let typed = KeyEvent {
+                key: Key::Character('a'),
+                action,
+                text: "a".into(),
+                unshifted: Some('a'),
+                ..KeyEvent::default()
+            };
+            assert_eq!(snaps(&typed, legacy), (true, true));
+            assert_eq!(snaps(&typed, kitty), (true, true));
         }
     }
 }
