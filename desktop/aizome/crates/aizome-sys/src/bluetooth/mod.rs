@@ -44,6 +44,9 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 pub struct BluetoothState {
     /// BlueZ is running.
     pub available: bool,
+    /// Incremented each time `org.bluez` appears on the bus, so a fast
+    /// restart that coalesces `available` transitions is still detected.
+    pub generation: u64,
     pub adapters: Vec<Adapter>,
     /// Known and discovered devices: connected first, then paired, then by
     /// name.
@@ -254,7 +257,7 @@ impl DeviceKind {
 }
 
 /// Build the state from BlueZ's objects.
-pub(crate) fn build(objects: &Objects) -> BluetoothState {
+pub(crate) fn build(objects: &Objects, generation: u64) -> BluetoothState {
     let adapters = objects
         .with(IFACE_ADAPTER)
         .map(|(path, p)| Adapter {
@@ -282,7 +285,7 @@ pub(crate) fn build(objects: &Objects) -> BluetoothState {
             .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
             .then_with(|| a.address.cmp(&b.address))
     });
-    BluetoothState { available: true, adapters, devices }
+    BluetoothState { available: true, generation, adapters, devices }
 }
 
 fn device(path: &str, p: &Props, battery: Option<&Props>) -> Device {
@@ -361,6 +364,7 @@ impl Bluetooth {
         let mut objects = Objects::default();
         let mut present = false;
         let mut dirty = false;
+        let mut generation: u64 = 0;
         let follower_model = model.clone();
         bus::follow(
             bus.clone(),
@@ -371,6 +375,7 @@ impl Bluetooth {
             move |bus, event| match event {
                 Event::Appeared => {
                     present = true;
+                    generation = generation.wrapping_add(1);
                     objects = Objects::load(bus, BLUEZ, "/").unwrap_or_else(|error| {
                         log::warn!("aizome-sys: reading BlueZ's objects: {error}");
                         Objects::default()
@@ -380,7 +385,7 @@ impl Bluetooth {
                 Event::Vanished => {
                     present = false;
                     objects = Objects::default();
-                    follower_model.set_if_changed(BluetoothState::default());
+                    follower_model.set_if_changed(BluetoothState { generation, ..BluetoothState::default() });
                 }
                 Event::Signal(msg) => {
                     let applied = objects.apply(&msg);
@@ -391,7 +396,7 @@ impl Bluetooth {
                 }
                 Event::Idle => {
                     if present && dirty {
-                        follower_model.set_if_changed(build(&objects));
+                        follower_model.set_if_changed(build(&objects, generation));
                         dirty = false;
                     }
                 }
@@ -638,7 +643,7 @@ mod tests {
                 ("Paired", owned(true)),
             ]),
         );
-        let state = build(&objects);
+        let state = build(&objects, 1);
         let names: Vec<&str> = state.devices.iter().map(|d| d.name.as_str()).collect();
         assert_eq!(names, ["WH-1000XM4", "Keyboard K380", "AA-AA-AA-AA-AA-AA"]);
         assert_eq!(state.devices[0].kind, DeviceKind::Headphones);

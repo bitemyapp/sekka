@@ -1040,6 +1040,7 @@ in
         # "+": as root, outside the service's sandbox; "-": Bluetooth
         # starts though it fails.
         ExecStartPre = [ "-+${cfg.package}/libexec/aizome-bluetooth prepare" ];
+        ExecStopPost = [ "-+${cfg.package}/libexec/aizome-bluetooth finish" ];
         RuntimeDirectory = [ "aizome-bluetooth" ];
         RuntimeDirectoryMode = "0755";
         BindReadOnlyPaths = [ "-/run/aizome-bluetooth/main.conf:/etc/bluetooth/main.conf" ];

@@ -100,8 +100,14 @@ with subtest("nothing paired over LE: on, from bluetoothd's start"):
     config = machine.succeed(f"cat {CONFIG}")
     assert "\nPrivacy=device\n" in config and config.startswith("[General]\n"), config
     wait_private(True)
-    # BlueZ made the computer's key, which only privacy makes.
+    # BlueZ made the computer's key, which only privacy makes. Wait for both
+    # virtual controllers so multi-adapter checks don't race initialization.
     machine.wait_until_succeeds(f"ls {STORAGE}/*/identity")
+    for _ in range(60):
+        if len(adapters()) >= 2:
+            break
+        time.sleep(0.5)
+    assert len(adapters()) >= 2, adapters()
     # Settings reads what it shows as anyone; bluetoothd's copy of main.conf
     # and the pairings kept are root's alone.
     machine.succeed(f"su - bob -c 'cat {STATE} /etc/aizome/bluetooth-privacy.toml'")
@@ -199,4 +205,27 @@ with subtest("a main.conf prepare can't read: bluetoothd reads it as it is"):
     start()
     # Pairings made while it read the system's count as without the key;
     # the keyboard from before has it still.
+    assert (state()["privacy"], state()["why"]) == (True, "all-have-key"), state()
+
+with subtest("malformed adapter IRK and unmanaged boots never credit unfamiliar bonds"):
+    # A malformed local IRK on adapter b disables privacy on b; a new keyboard
+    # there must not be credited as keyed even though bluetoothd ran with privacy on.
+    machine.succeed(f"printf '[General]\\nIdentityResolvingKey=0011\\n' > '{STORAGE}/{b}/identity'")
+    pair_keyboard(b, key="11223344556677889900AABBCCDDEEFF")
+    restart_as_root()
+    assert (state()["privacy"], state()["why"]) == (False, "earlier-pairings"), state()
+    forget_keyboard(b)
+    machine.succeed(f"rm -f '{STORAGE}/{b}/identity'")
+    restart_as_root()
+    assert (state()["privacy"], state()["why"]) == (True, "all-have-key"), state()
+
+    # Stop cleanly (sealing PAIRINGS), then simulate a bond paired during an
+    # unmanaged pre-PR boot: next start must classify it as unkeyed.
+    stop()
+    pair_keyboard(b, key="AABBCCDDEEFF00112233445566778899")
+    start()
+    assert (state()["privacy"], state()["why"]) == (False, "earlier-pairings"), state()
+    assert KEYBOARD in state().get("unkeyed-devices", []), state()
+    forget_keyboard(b)
+    restart_as_root()
     assert (state()["privacy"], state()["why"]) == (True, "all-have-key"), state()

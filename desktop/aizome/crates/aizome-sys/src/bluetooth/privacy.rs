@@ -23,7 +23,9 @@
 //! tells Settings whether a restart would change anything, which Settings
 //! offers and does only when the person says so ([`change`]).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
+use std::io::Read;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -52,9 +54,6 @@ pub const HELPER: &str = "aizome-bluetooth";
 /// What main.conf gets for on: BlueZ's device privacy mode, which still
 /// accepts a device's identity address after it has handed over its key.
 const ON: &str = "device";
-
-/// The groups of a BlueZ `info` file that hold an LE key.
-const LE_KEYS: [&str; 3] = ["[LongTermKey]", "[PeripheralLongTermKey]", "[SlaveLongTermKey]"];
 
 /// What the person chose.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -117,6 +116,15 @@ pub struct Running {
     /// The file main.conf led to then: another now means the system
     /// changed since (an update).
     pub main_conf: String,
+    /// Content hash of main.conf when bluetoothd started, so in-place edits
+    /// are detected even when the canonical path didn't change.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub main_conf_hash: Option<String>,
+    /// Uppercase Bluetooth addresses of LE pairings that lacked this
+    /// computer's IRK when bluetoothd started (addresses are already visible
+    /// over BlueZ D-Bus).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unkeyed_devices: Vec<String>,
 }
 
 impl Running {
@@ -141,9 +149,15 @@ impl Running {
 #[serde(rename_all = "kebab-case")]
 pub struct Pairings {
     /// What bluetoothd last started with: pairings made since have the key
-    /// if it was on. None: not known (it read the system's main.conf).
+    /// only if it was on, `boot_id` matches the running boot, and the
+    /// pairing's adapter has a valid local IRK. `None` once sealed on stop
+    /// or when unknown.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub privacy: Option<bool>,
+    /// The kernel boot UUID (`/proc/sys/kernel/random/boot_id`) when this
+    /// unsealed run started; never trusted across a different boot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boot_id: Option<String>,
     #[serde(default)]
     pub keyed: BTreeSet<String>,
     #[serde(default)]
@@ -160,13 +174,94 @@ impl Pairings {
     }
 }
 
-/// The key of a `key = value` line, as BlueZ's key files have them.
-fn key(line: &str) -> Option<&str> {
-    let line = line.trim();
-    if line.starts_with('#') || line.starts_with('[') {
+/// The running kernel's boot UUID, if readable.
+pub fn current_boot_id() -> Option<String> {
+    std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+}
+
+/// FNV-1a 64-bit hash encoded as 16 lowercase hex digits.
+pub fn content_hash(text: &str) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in text.as_bytes() {
+        hash ^= u64::from(*b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("{hash:016x}")
+}
+
+/// Maximum size of a BlueZ `info` or `identity` file read by the pre-start scan.
+const MAX_BLUEZ_FILE_BYTES: u64 = 1024 * 1024;
+
+/// Read a regular file without following symlinks or blocking on FIFOs/devices.
+/// Returns `Ok(None)` when the path does not exist, and `Err` for symlinks,
+/// special files, oversized files, or I/O errors.
+fn read_regular_file(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
+    let file = match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file() {
+        return Err(std::io::Error::other(format!("{}: not a regular file", path.display())));
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_BLUEZ_FILE_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_BLUEZ_FILE_BYTES {
+        return Err(std::io::Error::other(format!("{}: file too large", path.display())));
+    }
+    Ok(Some(bytes))
+}
+
+/// Unescape a GLib `GKeyFile` string value (`\s`, `\n`, `\t`, `\r`, `\\`).
+fn unescape_glib_string(raw: &str) -> Result<String, String> {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('s') => out.push(' '),
+            Some('n') => out.push('\n'),
+            Some('t') => out.push('\t'),
+            Some('r') => out.push('\r'),
+            Some('\\') => out.push('\\'),
+            Some(other) => return Err(format!("invalid escape \\{other}")),
+            None => return Err("trailing backslash".into()),
+        }
+    }
+    Ok(out)
+}
+
+/// Split a GLib key-file `key = value` line: trims spaces/tabs around `key`
+/// and leading spaces/tabs on `value`, preserving trailing whitespace in `value`
+/// just as GLib's `g_key_file_parse_key_value_pair` does.
+fn split_kv(line: &str) -> Option<(&str, &str)> {
+    let (k, v) = line.split_once('=')?;
+    let k = k.trim_matches(|c| c == ' ' || c == '\t');
+    if k.is_empty() || k.bytes().any(|b| b < 0x20 || b == b'[' || b == b']' || b == b'=') {
         return None;
     }
-    line.split_once('=').map(|(k, _)| k.trim())
+    let v = v.trim_start_matches(|c| c == ' ' || c == '\t');
+    Some((k, v))
+}
+
+/// The key of a `key = value` line, as BlueZ's key files have them.
+fn key(line: &str) -> Option<&str> {
+    let trimmed = line.trim_start_matches(|c| c == ' ' || c == '\t');
+    if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('[') {
+        return None;
+    }
+    split_kv(trimmed).map(|(k, _)| k)
 }
 
 /// The system's main.conf, for `prepare`: none there is empty (BlueZ's
@@ -180,21 +275,50 @@ pub fn read_main_conf(path: &Path) -> Result<String, String> {
     }
 }
 
+/// Parse `main.conf` with GLib `GKeyFile` semantics and return what
+/// `[General].Privacy` sets, if anything. Trailing spaces in values are
+/// preserved so BlueZ's exact `strcmp` is matched; malformed key-file syntax
+/// returns `Err` so `prepare` leaves `main.conf` to bluetoothd.
+pub fn parse_system_privacy(main_conf: &str) -> Result<Option<bool>, String> {
+    let mut group: Option<&str> = None;
+    let mut found = None;
+    for (lineno, line) in main_conf.lines().enumerate() {
+        let trimmed_start = line.trim_start_matches(|c| c == ' ' || c == '\t');
+        if trimmed_start.is_empty() || trimmed_start.starts_with('#') {
+            continue;
+        }
+        if trimmed_start.starts_with('[') {
+            let trimmed = trimmed_start.trim_end_matches(|c| c == ' ' || c == '\t');
+            let Some(name) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) else {
+                return Err(format!("line {}: malformed group header", lineno + 1));
+            };
+            if name.is_empty() || name.bytes().any(|b| b < 0x20 || b == b'[' || b == b']') {
+                return Err(format!("line {}: invalid group name", lineno + 1));
+            }
+            group = Some(name);
+            continue;
+        }
+        if group.is_none() {
+            return Err(format!("line {}: key-value pair before any group", lineno + 1));
+        }
+        let Some((k, raw_v)) = split_kv(trimmed_start) else {
+            return Err(format!("line {}: invalid key-value pair", lineno + 1));
+        };
+        if group == Some("General") && k == "Privacy" {
+            let value = unescape_glib_string(raw_v).map_err(|e| format!("line {}: {e}", lineno + 1))?;
+            found = Some(matches!(
+                value.as_str(),
+                "on" | "network" | "device" | "limited-network" | "limited-device"
+            ));
+        }
+    }
+    Ok(found)
+}
+
 /// What main.conf's `[General]` sets `Privacy` to, if it does: on for any
 /// of BlueZ's modes but off (BlueZ takes what it doesn't know as off).
 pub fn system_privacy(main_conf: &str) -> Option<bool> {
-    let mut general = false;
-    let mut found = None;
-    for line in main_conf.lines() {
-        let t = line.trim();
-        if t.starts_with('[') {
-            general = t == "[General]";
-        } else if general && key(t) == Some("Privacy") {
-            let value = t.split_once('=').map_or("", |(_, v)| v.trim());
-            found = Some(matches!(value, "on" | "network" | "device" | "limited-network" | "limited-device"));
-        }
-    }
-    found
+    parse_system_privacy(main_conf).ok().flatten()
 }
 
 /// main.conf with `Privacy` set in its `[General]`.
@@ -213,7 +337,7 @@ pub fn render(main_conf: &str, privacy: bool) -> String {
                 out.push_str(&setting);
                 placed = true;
             }
-        } else if !(general && key(t) == Some("Privacy")) {
+        } else if !(general && key(line) == Some("Privacy")) {
             out.push_str(line);
             out.push('\n');
         }
@@ -234,8 +358,8 @@ fn adapter_folder(name: &str) -> bool {
     address(name.strip_prefix("static-").unwrap_or(name))
 }
 
-/// The adapters' folders in `storage`; an error but its not being there
-/// is `Err`.
+/// The adapters' folders in `storage`; an error (or a symlinked/unexpected
+/// adapter-shaped entry) is `Err`.
 fn adapters(storage: &Path) -> std::io::Result<Vec<PathBuf>> {
     let entries = match std::fs::read_dir(storage) {
         Ok(entries) => entries,
@@ -245,29 +369,123 @@ fn adapters(storage: &Path) -> std::io::Result<Vec<PathBuf>> {
     let mut dirs = Vec::new();
     for entry in entries {
         let entry = entry?;
-        if adapter_folder(&entry.file_name().to_string_lossy()) && entry.path().is_dir() {
-            dirs.push(entry.path());
+        if !adapter_folder(&entry.file_name().to_string_lossy()) {
+            continue;
         }
+        let path = entry.path();
+        let meta = std::fs::symlink_metadata(&path)?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+            return Err(std::io::Error::other(format!("{}: unexpected adapter entry", path.display())));
+        }
+        dirs.push(path);
     }
     Ok(dirs)
 }
 
-/// FNV-1a over the keys in an `info` file's LE key groups: they're new
-/// whenever the device pairs again.
-fn fingerprint(info: &str) -> u64 {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    let mut le = false;
-    for line in info.lines().map(str::trim) {
-        if line.starts_with('[') {
-            le = LE_KEYS.contains(&line);
-        } else if le && key(line) == Some("Key") {
-            for b in line.bytes().chain(*b"\n") {
-                hash ^= u64::from(b);
-                hash = hash.wrapping_mul(0x0100_0000_01b3);
+/// Decode an even-length non-empty ASCII hex string into raw bytes.
+fn decode_hex(s: &str) -> Option<Vec<u8>> {
+    if s.is_empty() || !s.len().is_multiple_of(2) || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for pair in bytes.chunks_exact(2) {
+        let hi = (pair[0] as char).to_digit(16)? as u8;
+        let lo = (pair[1] as char).to_digit(16)? as u8;
+        out.push((hi << 4) | lo);
+    }
+    Some(out)
+}
+
+/// Whether `storage/<adapter>/identity` is a regular file containing a valid
+/// 16-byte (32-hex-char) non-zero local IRK, which BlueZ requires to keep
+/// privacy enabled on that adapter.
+pub fn adapter_has_valid_irk(storage: &Path, adapter: &str) -> bool {
+    let path = storage.join(adapter).join("identity");
+    let Ok(Some(bytes)) = read_regular_file(&path) else { return false };
+    let Ok(text) = std::str::from_utf8(&bytes) else { return false };
+    let mut general = false;
+    let mut irk: Option<Vec<u8>> = None;
+    for line in text.lines() {
+        let trimmed = line.trim_start_matches(|c| c == ' ' || c == '\t');
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if trimmed.starts_with('[') {
+            general = trimmed.trim_end_matches(|c| c == ' ' || c == '\t') == "[General]";
+        } else if general && let Some(("IdentityResolvingKey", raw_v)) = split_kv(trimmed) {
+            let raw = unescape_glib_string(raw_v).ok();
+            irk = raw.and_then(|v| decode_hex(&v));
+        }
+    }
+    irk.is_some_and(|k| k.len() == 16 && k.iter().any(|&b| b != 0))
+}
+
+/// Canonical FNV-1a fingerprint over decoded LE key bytes in fixed role order
+/// (`[LongTermKey]` then normalized `[PeripheralLongTermKey]` /
+/// `[SlaveLongTermKey]`), independent of case, whitespace, or group order.
+/// Returns `Ok(None)` when the device has no LE key group, and `Err` if an LE
+/// key group is present without a valid hex `Key` value.
+fn fingerprint(info: &str) -> std::io::Result<Option<u64>> {
+    #[derive(Clone, Copy)]
+    enum Role {
+        Ltk,
+        Pltk,
+    }
+    let mut current: Option<Role> = None;
+    let mut saw_ltk = false;
+    let mut saw_pltk = false;
+    let mut ltk: Option<Vec<u8>> = None;
+    let mut pltk: Option<Vec<u8>> = None;
+    for line in info.lines() {
+        let trimmed = line.trim_start_matches(|c| c == ' ' || c == '\t');
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if trimmed.starts_with('[') {
+            let group = trimmed.trim_end_matches(|c| c == ' ' || c == '\t');
+            current = match group {
+                "[LongTermKey]" => {
+                    saw_ltk = true;
+                    Some(Role::Ltk)
+                }
+                "[PeripheralLongTermKey]" | "[SlaveLongTermKey]" => {
+                    saw_pltk = true;
+                    Some(Role::Pltk)
+                }
+                _ => None,
+            };
+        } else if let Some(role) = current
+            && let Some(("Key", raw_v)) = split_kv(trimmed)
+        {
+            let decoded = decode_hex(raw_v.trim())
+                .ok_or_else(|| std::io::Error::other("malformed LE Key value"))?;
+            match role {
+                Role::Ltk => ltk = Some(decoded),
+                Role::Pltk => pltk = Some(decoded),
             }
         }
     }
-    hash
+    if !saw_ltk && !saw_pltk {
+        return Ok(None);
+    }
+    if (saw_ltk && ltk.is_none()) || (saw_pltk && pltk.is_none()) {
+        return Err(std::io::Error::other("LE key group missing Key"));
+    }
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut feed = |tag: &[u8], bytes: &[u8]| {
+        for b in tag.iter().chain(bytes).chain(b"\n") {
+            hash ^= u64::from(*b);
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+    };
+    if let Some(bytes) = &ltk {
+        feed(b"ltk:", bytes);
+    }
+    if let Some(bytes) = &pltk {
+        feed(b"pltk:", bytes);
+    }
+    Ok(Some(hash))
 }
 
 /// An LE pairing in BlueZ's storage.
@@ -275,12 +493,23 @@ fn fingerprint(info: &str) -> u64 {
 pub struct Pairing {
     /// Its adapter's folder.
     pub adapter: String,
+    /// Its device's address folder (uppercase).
+    pub device: String,
     /// `adapter/device#fingerprint`, as [`Pairings`] names it.
     pub id: String,
 }
 
+/// Extract the uppercase Bluetooth device address from a pairing ID
+/// (`adapter/device#fingerprint`).
+fn device_from_id(id: &str) -> Option<String> {
+    let (_, rest) = id.split_once('/')?;
+    let (dev, _) = rest.split_once('#')?;
+    address(dev).then(|| dev.to_ascii_uppercase())
+}
+
 /// The LE pairings in `storage`, on every adapter. `Err` if some of it
-/// can't be read (none there at all is none).
+/// can't be read, contains symlinks/non-regular `info` files, or has a
+/// malformed LE key group (none there at all is none).
 pub fn le_pairings(storage: &Path) -> std::io::Result<Vec<Pairing>> {
     let mut found = Vec::new();
     for adapter in adapters(storage)? {
@@ -291,18 +520,70 @@ pub fn le_pairings(storage: &Path) -> std::io::Result<Vec<Pairing>> {
             if !address(&device_name) {
                 continue;
             }
-            let info = match std::fs::read(device.path().join("info")) {
-                Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(e) => return Err(e),
-            };
-            if info.lines().any(|l| LE_KEYS.contains(&l.trim())) {
-                let id = format!("{adapter_name}/{device_name}#{:016x}", fingerprint(&info));
-                found.push(Pairing { adapter: adapter_name.clone(), id });
+            let dev_path = device.path();
+            let dev_meta = std::fs::symlink_metadata(&dev_path)?;
+            if dev_meta.file_type().is_symlink() || !dev_meta.file_type().is_dir() {
+                return Err(std::io::Error::other(format!("{}: unexpected device entry", dev_path.display())));
+            }
+            let Some(bytes) = read_regular_file(&dev_path.join("info"))? else { continue };
+            let info = String::from_utf8_lossy(&bytes);
+            if let Some(fp) = fingerprint(&info)? {
+                let id = format!("{adapter_name}/{device_name}#{fp:016x}");
+                found.push(Pairing {
+                    adapter: adapter_name.clone(),
+                    device: device_name.to_ascii_uppercase(),
+                    id,
+                });
             }
         }
     }
     Ok(found)
+}
+
+/// Classify current pairings against `before`, crediting newly discovered bonds
+/// only when `before` came from an unsealed managed run with privacy ON in the
+/// same boot and the pairing's adapter has a valid local IRK.
+fn classify_pairings(
+    storage: &Path,
+    before: Option<&Pairings>,
+    allow_credit: bool,
+    current_boot_id: Option<&str>,
+) -> (BTreeSet<String>, BTreeSet<String>, Vec<String>, bool) {
+    match le_pairings(storage) {
+        Ok(found) => {
+            let can_credit = allow_credit
+                && before.is_some_and(|b| {
+                    b.privacy == Some(true)
+                        && b.boot_id.is_some()
+                        && b.boot_id.as_deref() == current_boot_id
+                });
+            let mut adapter_irk: HashMap<String, bool> = HashMap::new();
+            let (mut keyed, mut unkeyed) = (BTreeSet::new(), BTreeSet::new());
+            let mut unkeyed_addrs = BTreeSet::new();
+            for p in found {
+                let has_key = match before {
+                    Some(b) if b.keyed.contains(&p.id) => true,
+                    Some(b) if b.unkeyed.contains(&p.id) => false,
+                    Some(_) if can_credit => *adapter_irk
+                        .entry(p.adapter.clone())
+                        .or_insert_with(|| adapter_has_valid_irk(storage, &p.adapter)),
+                    _ => false,
+                };
+                if has_key {
+                    keyed.insert(p.id);
+                } else {
+                    unkeyed_addrs.insert(p.device);
+                    unkeyed.insert(p.id);
+                }
+            }
+            (keyed, unkeyed, unkeyed_addrs.into_iter().collect(), true)
+        }
+        Err(_) => {
+            let b = before.cloned().unwrap_or_default();
+            let unkeyed_addrs: BTreeSet<String> = b.unkeyed.iter().filter_map(|id| device_from_id(id)).collect();
+            (b.keyed, b.unkeyed, unkeyed_addrs.into_iter().collect(), false)
+        }
+    }
 }
 
 /// What [`decide`] decides.
@@ -312,44 +593,26 @@ pub struct Decision {
     pub why: Why,
     /// What to keep for the next start ([`PAIRINGS`]).
     pub pairings: Pairings,
+    /// Sorted unique Bluetooth addresses of unkeyed LE pairings.
+    pub unkeyed_devices: Vec<String>,
 }
 
 /// Whether bluetoothd starts with privacy, and why: what main.conf says,
 /// if it says; else the person's choice; else on, unless a device paired
 /// over LE may not have the key.
-///
-/// Which pairings have the key comes from `before`, what was kept at the
-/// last start: one known then is as it was, and one made since has the key
-/// if bluetoothd started with privacy then. With nothing kept (before
-/// Aizome chose), none is known to have it: BlueZ doesn't record which
-/// devices it gave the key, and the adapter's key for this computer (its
-/// `identity` file) stays after privacy is turned off, so it can't vouch
-/// for a device paired since. If BlueZ's storage can't be read, what was
-/// known stays, and automatic is off.
 pub fn decide(choice: Choice, main_conf: &str, storage: &Path, before: Option<&Pairings>) -> Decision {
-    let (keyed, unkeyed, known) = match le_pairings(storage) {
-        Ok(found) => {
-            let (mut keyed, mut unkeyed) = (BTreeSet::new(), BTreeSet::new());
-            for p in found {
-                let has_key = match before {
-                    Some(b) if b.keyed.contains(&p.id) => true,
-                    Some(b) if b.unkeyed.contains(&p.id) => false,
-                    Some(b) => b.privacy == Some(true),
-                    None => false,
-                };
-                if has_key {
-                    keyed.insert(p.id)
-                } else {
-                    unkeyed.insert(p.id)
-                };
-            }
-            (keyed, unkeyed, true)
-        }
-        Err(_) => {
-            let b = before.cloned().unwrap_or_default();
-            (b.keyed, b.unkeyed, false)
-        }
-    };
+    decide_with_boot(choice, main_conf, storage, before, current_boot_id().as_deref())
+}
+
+/// Like [`decide`], with an explicit kernel boot UUID for testing.
+pub fn decide_with_boot(
+    choice: Choice,
+    main_conf: &str,
+    storage: &Path,
+    before: Option<&Pairings>,
+    boot_id: Option<&str>,
+) -> Decision {
+    let (keyed, unkeyed, unkeyed_devices, known) = classify_pairings(storage, before, true, boot_id);
     let (privacy, why) = match (system_privacy(main_conf), choice) {
         (Some(on), _) => (on, Why::System),
         (None, Choice::On) => (true, Why::Chosen),
@@ -358,7 +621,23 @@ pub fn decide(choice: Choice, main_conf: &str, storage: &Path, before: Option<&P
         (None, Choice::Automatic) if keyed.is_empty() => (true, Why::NoPairings),
         (None, Choice::Automatic) => (true, Why::AllHaveKey),
     };
-    Decision { privacy, why, pairings: Pairings { privacy: Some(privacy), keyed, unkeyed } }
+    let pairings = Pairings {
+        privacy: known.then_some(privacy),
+        boot_id: known.then(|| boot_id.map(str::to_owned)).flatten(),
+        keyed,
+        unkeyed,
+    };
+    Decision { privacy, why, pairings, unkeyed_devices }
+}
+
+/// Record bonds made during the just-ended managed bluetoothd run (when
+/// `running_privacy == Some(true)` and `boot_id` matches) and seal the ledger
+/// (`privacy = None`, `boot_id = None`) so a later unmanaged boot can never
+/// credit new bonds as keyed.
+pub fn seal(storage: &Path, before: Option<&Pairings>, running_privacy: Option<bool>, boot_id: Option<&str>) -> Pairings {
+    let allow_credit = running_privacy == Some(true);
+    let (keyed, unkeyed, _, _) = classify_pairings(storage, before, allow_credit, boot_id);
+    Pairings { privacy: None, boot_id: None, keyed, unkeyed }
 }
 
 /// Why a restart of Bluetooth would change it.
@@ -395,6 +674,12 @@ pub struct Status {
     pub choice: Choice,
     /// What main.conf sets, which the person's choice doesn't change.
     pub system: Option<bool>,
+    /// True when main.conf changed (or is unreadable) so Settings cannot tell
+    /// whether the updated system configuration turns privacy on.
+    pub system_unknown: bool,
+    /// True when automatic was held off by `unkeyed_devices` at startup, and
+    /// all of those devices have since been forgotten in BlueZ.
+    pub automatic_ready: bool,
     pub restart: Option<Restart>,
 }
 
@@ -410,21 +695,62 @@ impl Status {
         }
         let running = Running::read_from(&paths.running);
         let choice = Choice::read_from(&paths.choice);
-        // main.conf may be root's alone: then what bluetoothd started with
-        // says whether it sets privacy.
-        let system = match std::fs::read(&paths.main_conf).ok().and_then(|b| String::from_utf8(b).ok()) {
-            Some(text) => system_privacy(&text),
-            None => running.as_ref().filter(|r| r.why == Why::System).map(|r| r.privacy),
-        };
         let now = std::fs::canonicalize(&paths.main_conf).ok().map(|p| p.display().to_string());
-        Some(Status::new(running, choice, system, now))
+        let same_path = running.as_ref().is_some_and(|r| now.as_deref() == Some(r.main_conf.as_str()));
+        let (system, now_hash, system_unknown) = match std::fs::read(&paths.main_conf) {
+            Ok(bytes) => match String::from_utf8(bytes) {
+                Ok(text) => match parse_system_privacy(&text) {
+                    Ok(sys) => (sys, Some(content_hash(&text)), false),
+                    Err(_) if same_path => {
+                        (running.as_ref().filter(|r| r.why == Why::System).map(|r| r.privacy), None, false)
+                    }
+                    Err(_) => (None, None, true),
+                },
+                Err(_) if same_path => {
+                    (running.as_ref().filter(|r| r.why == Why::System).map(|r| r.privacy), None, false)
+                }
+                Err(_) => (None, None, true),
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (None, Some(content_hash("")), false),
+            Err(_) if same_path => {
+                (running.as_ref().filter(|r| r.why == Why::System).map(|r| r.privacy), None, false)
+            }
+            Err(_) => (None, None, true),
+        };
+        Some(Status::new_detailed(running, choice, system, now, now_hash, system_unknown))
     }
 
     /// With `main_conf`, the file main.conf leads to now.
     pub fn new(running: Option<Running>, choice: Choice, system: Option<bool>, main_conf: Option<String>) -> Status {
+        Status::new_detailed(running, choice, system, main_conf, None, false)
+    }
+
+    pub fn new_detailed(
+        running: Option<Running>,
+        choice: Choice,
+        system: Option<bool>,
+        main_conf: Option<String>,
+        main_conf_hash: Option<String>,
+        system_unknown: bool,
+    ) -> Status {
         let restart = match &running {
             None => Some(Restart::Update),
             Some(r) if main_conf.is_some_and(|now| now != r.main_conf) => Some(Restart::Update),
+            Some(r)
+                if main_conf_hash
+                    .as_deref()
+                    .zip(r.main_conf_hash.as_deref())
+                    .is_some_and(|(now_h, old_h)| now_h != old_h) =>
+            {
+                Some(Restart::Update)
+            }
+            Some(r)
+                if !system_unknown
+                    && r.why != Why::Unprepared
+                    && system != (r.why == Why::System).then_some(r.privacy) =>
+            {
+                Some(Restart::Update)
+            }
             Some(r) if matches!(r.why, Why::System | Why::Unprepared) => None,
             Some(r) => {
                 let next = match choice {
@@ -436,7 +762,30 @@ impl Status {
                 (next != Some(r.privacy)).then_some(Restart::Choice)
             }
         };
-        Status { running, choice, system, restart }
+        Status { running, choice, system, system_unknown, automatic_ready: false, restart }
+    }
+
+    /// Re-evaluate the prospective automatic decision against the currently
+    /// paired Bluetooth device addresses reported by BlueZ: if automatic was
+    /// held off only by `unkeyed_devices` and all of them have been forgotten,
+    /// restarting Bluetooth would now turn privacy on.
+    pub fn with_paired_addresses(mut self, paired: &[&str]) -> Status {
+        let cleared = self.system.is_none()
+            && !self.system_unknown
+            && self.choice == Choice::Automatic
+            && self.running.as_ref().is_some_and(|r| {
+                r.why == Why::EarlierPairings
+                    && !r.privacy
+                    && !r.unkeyed_devices.is_empty()
+                    && r.unkeyed_devices
+                        .iter()
+                        .all(|addr| !paired.iter().any(|p| p.eq_ignore_ascii_case(addr)))
+            });
+        self.automatic_ready = cleared;
+        if cleared && self.restart.is_none() {
+            self.restart = Some(Restart::Choice);
+        }
+        self
     }
 
     /// Whether bluetoothd couldn't be prepared, and reads the system's
@@ -451,22 +800,25 @@ impl Status {
         if let Some(on) = self.system {
             return Some(on);
         }
-        if self.unprepared() {
+        if self.system_unknown || self.unprepared() {
             return None;
         }
         match self.choice {
             Choice::On => Some(true),
             Choice::Off => Some(false),
+            Choice::Automatic if self.automatic_ready => Some(true),
             Choice::Automatic => self.running.as_ref().filter(|r| r.why != Why::Chosen).map(|r| r.privacy),
         }
     }
 
     /// Whether the restart offered turns privacy on: devices paired while
     /// it was off may then stop connecting until they're paired again.
-    /// For either reason (an update may turn it on), and from off or from
-    /// not known (bluetoothd started before Aizome chose for it).
+    /// For either reason (an update may turn it on, or an unreadable updated
+    /// `main.conf` may have turned it on), and from off or from not known.
     pub fn restart_turns_on(&self) -> bool {
-        self.restart.is_some() && !self.running.as_ref().is_some_and(|r| r.privacy) && self.next() == Some(true)
+        self.restart.is_some()
+            && !self.running.as_ref().is_some_and(|r| r.privacy)
+            && (self.next() == Some(true) || self.system_unknown)
     }
 }
 
@@ -557,7 +909,11 @@ mod tests {
 
     fn identity(storage: &Path, adapter: &str) {
         std::fs::create_dir_all(storage.join(adapter)).unwrap();
-        std::fs::write(storage.join(adapter).join("identity"), "[General]\nIdentityResolvingKey=0011\n").unwrap();
+        std::fs::write(
+            storage.join(adapter).join("identity"),
+            "[General]\nIdentityResolvingKey=00112233445566778899AABBCCDDEEFF\n",
+        )
+        .unwrap();
     }
 
     fn automatic(storage: &Path, before: Option<&Pairings>) -> (bool, Why) {
@@ -654,32 +1010,33 @@ mod tests {
     fn pairings_made_while_off_are_remembered_as_without_the_key() {
         let s = storage("history");
         // Started with nothing paired: on.
-        let first = decide(Choice::Automatic, NIXOS, &s, None);
+        let first = decide_with_boot(Choice::Automatic, NIXOS, &s, None, Some("boot-1"));
         assert_eq!((first.privacy, first.why), (true, Why::NoPairings));
-        // A controller paired meanwhile has the key.
+        // BlueZ creates a valid local IRK when privacy is on; a controller paired
+        // during that same managed boot has the key.
+        identity(&s, A);
         device(&s, A, "78:86:2E:DC:05:B1", "[LongTermKey]\nKey=AA\n");
-        let second = decide(Choice::Automatic, NIXOS, &s, Some(&first.pairings));
+        let second = decide_with_boot(Choice::Automatic, NIXOS, &s, Some(&first.pairings), Some("boot-1"));
         assert_eq!((second.privacy, second.why), (true, Why::AllHaveKey));
         // Turned off, and a keyboard paired meanwhile: it hasn't, though
         // the adapter has BlueZ's key from before.
-        identity(&s, A);
-        let off = decide(Choice::Off, NIXOS, &s, Some(&second.pairings));
+        let off = decide_with_boot(Choice::Off, NIXOS, &s, Some(&second.pairings), Some("boot-1"));
         keyboard(&s, A, "00");
-        let back = decide(Choice::Automatic, NIXOS, &s, Some(&off.pairings));
+        let back = decide_with_boot(Choice::Automatic, NIXOS, &s, Some(&off.pairings), Some("boot-1"));
         assert_eq!((back.privacy, back.why), (false, Why::EarlierPairings));
         assert_eq!((back.pairings.keyed.len(), back.pairings.unkeyed.len()), (1, 1));
         // Paired again with privacy chosen on (new keys): it has it now.
-        let on = decide(Choice::On, NIXOS, &s, Some(&back.pairings));
+        let on = decide_with_boot(Choice::On, NIXOS, &s, Some(&back.pairings), Some("boot-1"));
         keyboard(&s, A, "11");
-        let after = decide(Choice::Automatic, NIXOS, &s, Some(&on.pairings));
+        let after = decide_with_boot(Choice::Automatic, NIXOS, &s, Some(&on.pairings), Some("boot-1"));
         assert_eq!((after.privacy, after.why), (true, Why::AllHaveKey));
         // What's forgotten is forgotten.
         let _ = std::fs::remove_dir_all(s.join(A).join("F4:4E:FD:2A:03:6F"));
-        assert_eq!(decide(Choice::Automatic, NIXOS, &s, Some(&after.pairings)).pairings.keyed.len(), 1);
+        assert_eq!(decide_with_boot(Choice::Automatic, NIXOS, &s, Some(&after.pairings), Some("boot-1")).pairings.keyed.len(), 1);
         // Started from the system's main.conf, unknown: none since has it.
-        let unknown = Pairings { privacy: None, ..after.pairings.clone() };
+        let unknown = Pairings { privacy: None, boot_id: None, ..after.pairings.clone() };
         keyboard(&s, A, "22");
-        assert_eq!(automatic(&s, Some(&unknown)), (false, Why::EarlierPairings));
+        assert_eq!(decide_with_boot(Choice::Automatic, NIXOS, &s, Some(&unknown), Some("boot-1")).why, Why::EarlierPairings);
         let _ = std::fs::remove_dir_all(&s);
     }
 
@@ -705,7 +1062,14 @@ mod tests {
     }
 
     fn running(privacy: bool, why: Why, choice: Choice) -> Running {
-        Running { privacy, why, choice, main_conf: "/nix/store/a-main.conf".into() }
+        Running {
+            privacy,
+            why,
+            choice,
+            main_conf: "/nix/store/a-main.conf".into(),
+            main_conf_hash: None,
+            unkeyed_devices: Vec::new(),
+        }
     }
 
     #[test]
@@ -829,6 +1193,153 @@ mod tests {
         let r = Running { main_conf: now, ..running(false, Why::System, Choice::Automatic) };
         std::fs::write(&paths.running, r.to_toml()).unwrap();
         assert_eq!(Status::read_from(&paths).unwrap().system, Some(false));
+        let _ = std::fs::remove_dir_all(&s);
+    }
+
+    #[test]
+    fn unmanaged_boot_and_malformed_irk_do_not_credit_bonds() {
+        let s = storage("boot-and-irk");
+        let on = decide_with_boot(Choice::Automatic, NIXOS, &s, None, Some("boot-1"));
+        assert_eq!(on.pairings.privacy, Some(true));
+        identity(&s, A);
+        // Unmanaged boot (different boot_id) cannot credit a newly discovered keyboard.
+        keyboard(&s, A, "AABB");
+        let after_reboot = decide_with_boot(Choice::Automatic, NIXOS, &s, Some(&on.pairings), Some("boot-2"));
+        assert_eq!((after_reboot.privacy, after_reboot.why), (false, Why::EarlierPairings));
+        assert_eq!(after_reboot.unkeyed_devices, vec!["F4:4E:FD:2A:03:6F"]);
+
+        // Clean shutdown seals the managed run first, preserving keyed bonds across reboot.
+        let sealed = seal(&s, Some(&on.pairings), Some(true), Some("boot-1"));
+        assert_eq!(sealed.privacy, None);
+        assert_eq!(sealed.boot_id, None);
+        assert_eq!(sealed.keyed.len(), 1);
+        let next_boot = decide_with_boot(Choice::Automatic, NIXOS, &s, Some(&sealed), Some("boot-2"));
+        assert_eq!((next_boot.privacy, next_boot.why), (true, Why::AllHaveKey));
+
+        // Malformed IRK on adapter B leaves a new bond on B unkeyed even in the same boot.
+        std::fs::create_dir_all(s.join(B)).unwrap();
+        std::fs::write(s.join(B).join("identity"), "[General]\nIdentityResolvingKey=0011\n").unwrap();
+        keyboard(&s, B, "CCDD");
+        let bad_irk = decide_with_boot(Choice::Automatic, NIXOS, &s, Some(&next_boot.pairings), Some("boot-2"));
+        assert_eq!((bad_irk.privacy, bad_irk.why), (false, Why::EarlierPairings));
+        let _ = std::fs::remove_dir_all(&s);
+    }
+
+    #[test]
+    fn incomplete_scan_never_persists_positive_baseline() {
+        let s = storage("incomplete");
+        // A malformed LE key group causes le_pairings to fail.
+        device(&s, A, "F4:4E:FD:2A:03:6F", "[LongTermKey]\nAuthenticated=0\n");
+        assert!(le_pairings(&s).is_err());
+        let explicit = decide_with_boot(Choice::Automatic, "[General]\nPrivacy=device\n", &s, None, Some("boot-1"));
+        assert_eq!((explicit.privacy, explicit.why), (true, Why::System));
+        assert_eq!(explicit.pairings.privacy, None);
+        assert_eq!(explicit.pairings.boot_id, None);
+        let _ = std::fs::remove_dir_all(&s);
+    }
+
+    #[test]
+    fn fingerprint_is_invariant_to_formatting_case_and_group_order() {
+        let s1 = storage("fp1");
+        let s2 = storage("fp2");
+        device(
+            &s1,
+            A,
+            "11:22:33:44:55:66",
+            "[LongTermKey]\nKey=00112233445566778899AABBCCDDEEFF\n[PeripheralLongTermKey]\nKey=AABB\n",
+        );
+        device(
+            &s2,
+            A,
+            "11:22:33:44:55:66",
+            "[SlaveLongTermKey]\nKey = aabb\n[LongTermKey]\nKey = 00112233445566778899aabbccddeeff\n",
+        );
+        assert_eq!(le_pairings(&s1).unwrap(), le_pairings(&s2).unwrap());
+        let _ = std::fs::remove_dir_all(&s1);
+        let _ = std::fs::remove_dir_all(&s2);
+    }
+
+    #[test]
+    fn glib_key_file_trailing_space_and_syntax_errors() {
+        assert_eq!(parse_system_privacy("[General]\nPrivacy=device \n"), Ok(Some(false)));
+        assert_eq!(parse_system_privacy("[General]\nPrivacy = device\n"), Ok(Some(true)));
+        assert_eq!(parse_system_privacy("[General]\nPrivacy=\\sdevice\n"), Ok(Some(false)));
+        assert!(parse_system_privacy("Privacy=device\n").is_err());
+        assert!(parse_system_privacy("[General\nPrivacy=device\n").is_err());
+    }
+
+    #[test]
+    fn special_files_and_symlinks_fail_scan_without_hanging() {
+        let s = storage("special");
+        let dev_dir = s.join(A).join("11:22:33:44:55:66");
+        std::fs::create_dir_all(&dev_dir).unwrap();
+        let fifo = dev_dir.join("info");
+        let c_fifo = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        // SAFETY: valid NUL-terminated path for mkfifo.
+        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+        assert!(le_pairings(&s).is_err());
+        let _ = std::fs::remove_file(&fifo);
+        // Symlinked info is rejected too.
+        let real = s.join("real-info");
+        std::fs::write(&real, "[LongTermKey]\nKey=AABB\n").unwrap();
+        std::os::unix::fs::symlink(&real, &fifo).unwrap();
+        assert!(le_pairings(&s).is_err());
+        let _ = std::fs::remove_dir_all(&s);
+    }
+
+    #[test]
+    fn status_detects_in_place_edits_root_only_updates_and_forgotten_keyboards() {
+        let s = storage("status-edges");
+        let paths = Paths {
+            managed: s.join("managed"),
+            choice: s.join("choice"),
+            running: s.join("state.toml"),
+            main_conf: s.join("main.conf"),
+        };
+        std::fs::write(&paths.managed, "").unwrap();
+        let initial = "[General]\nPrivacy=off\n";
+        std::fs::write(&paths.main_conf, initial).unwrap();
+        let now = std::fs::canonicalize(&paths.main_conf).unwrap().display().to_string();
+        let r = Running {
+            privacy: false,
+            why: Why::System,
+            choice: Choice::Automatic,
+            main_conf: now.clone(),
+            main_conf_hash: Some(content_hash(initial)),
+            unkeyed_devices: Vec::new(),
+        };
+        std::fs::write(&paths.running, r.to_toml()).unwrap();
+        assert_eq!(Status::read_from(&paths).unwrap().restart, None);
+
+        // In-place edit of readable main.conf from off to on triggers Update + warning.
+        std::fs::write(&paths.main_conf, "[General]\nPrivacy=device\n").unwrap();
+        let edited = Status::read_from(&paths).unwrap();
+        assert_eq!((edited.restart, edited.system), (Some(Restart::Update), Some(true)));
+        assert!(edited.restart_turns_on());
+
+        // Root-only/unreadable updated main.conf (different canonical path) must warn when old mode was off.
+        let new_conf = s.join("new-main.conf");
+        std::fs::write(&new_conf, b"# caf\xe9\n[General]\nPrivacy=device\n").unwrap();
+        let paths_updated = Paths { main_conf: new_conf, ..paths.clone() };
+        let updated = Status::read_from(&paths_updated).unwrap();
+        assert_eq!(updated.restart, Some(Restart::Update));
+        assert!(updated.system_unknown);
+        assert!(updated.restart_turns_on());
+
+        // Forgetting the last unkeyed keyboard offers restart under Choice::Automatic.
+        let r_auto = Running {
+            privacy: false,
+            why: Why::EarlierPairings,
+            choice: Choice::Automatic,
+            main_conf: now,
+            main_conf_hash: Some(content_hash(NIXOS)),
+            unkeyed_devices: vec!["F4:4E:FD:2A:03:6F".into()],
+        };
+        let still_paired = Status::new(Some(r_auto.clone()), Choice::Automatic, None, None)
+            .with_paired_addresses(&["F4:4E:FD:2A:03:6F"]);
+        assert_eq!(still_paired.restart, None);
+        let forgotten = Status::new(Some(r_auto), Choice::Automatic, None, None).with_paired_addresses(&[]);
+        assert_eq!((forgotten.restart, forgotten.next()), (Some(Restart::Choice), Some(true)));
         let _ = std::fs::remove_dir_all(&s);
     }
 }
