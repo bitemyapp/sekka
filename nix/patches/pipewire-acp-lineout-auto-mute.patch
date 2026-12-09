@@ -1,0 +1,43 @@
+diff --git a/spa/plugins/alsa/mixer/paths/analog-output-lineout.conf b/spa/plugins/alsa/mixer/paths/analog-output-lineout.conf
+--- a/spa/plugins/alsa/mixer/paths/analog-output-lineout.conf
++++ b/spa/plugins/alsa/mixer/paths/analog-output-lineout.conf
+@@ -120,7 +120,14 @@ volume = off
+ [Element Line HP Swap]
+ switch = off
+ required-any = any
+ 
++; Make sure line out is not auto-muted when headphones are plugged in
++[Element Auto-Mute Mode]
++enumeration = select
++
++[Option Auto-Mute Mode:Disabled]
++name = analog-output-lineout
++
+ ; This profile path is intended to control line out, let's mute headphones
+ ; else there will be a spike when plugging in headphones
+ [Element Headphone]
+diff --git a/spa/plugins/alsa/mixer/paths/analog-output-headphones.conf b/spa/plugins/alsa/mixer/paths/analog-output-headphones.conf
+--- a/spa/plugins/alsa/mixer/paths/analog-output-headphones.conf
++++ b/spa/plugins/alsa/mixer/paths/analog-output-headphones.conf
+@@ -110,7 +110,21 @@ override-map.2 = all-left,all-right
+ [Element Line HP Swap]
+ switch = on
+ required-any = any
+ 
++; Restore hardware auto-mute when switching back to Headphones from Line Out
++; or Speaker, so cards with a shared Headphone+LO switch or a Line Out control
++; keep rear outputs silent while headphones are plugged in.
++[Element Auto-Mute Mode]
++enumeration = select
++
++[Option Auto-Mute Mode:Line Out+Speaker]
++name = analog-output-headphones
++priority = 20
++
++[Option Auto-Mute Mode:Enabled]
++name = analog-output-headphones
++priority = 10
++
+ ; This profile path is intended to control the first headphones, not
+ ; the second headphones. But it should not hurt if we leave the second
+ ; headphone jack enabled nonetheless.

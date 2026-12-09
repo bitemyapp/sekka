@@ -34,7 +34,7 @@ in
         pkgs.kitty
         pkgs.kdePackages.dolphin
         pkgs.hyprlauncher
-        pkgs.wireplumber
+        config.services.pipewire.wireplumber.package
         pkgs.brightnessctl
         pkgs.playerctl
       ];

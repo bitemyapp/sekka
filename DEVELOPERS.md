@@ -560,17 +560,38 @@ Hardening verification on 2026-11-05:
 
 ## Build and check
 
-Sekka's PipeWire service uses `sekka-pipewire-daemon` (`nix/overlays/pipewire.nix`, wired by `modules/pipewire-fixes.nix`), with the X11 bell
-disconnect fix in `nix/patches/pipewire-x11-bell-disconnect.patch`. Xlib can
-report a lost display more than once during logout. The fix makes removal of
-the bell module's event source idempotent, including display teardown, so
-the audio daemon survives when Xwayland exits. Applications retain the
-upstream PipeWire client libraries; this does not rebuild their dependencies.
-`checks.x86_64-linux.pipewire-x11-disconnect` exercises the real daemon with
-a private Xvfb server, including graceful server exit, abrupt server exit,
-and daemon-first shutdown. `pipewire-packages` checks service selection in
-the live and installed desktop configurations. These component checks do
-not replace testing session changes on the actual ISO.
+Sekka's PipeWire service uses `sekka-pipewire-daemon` and `sekka-wireplumber`
+(`nix/overlays/pipewire.nix`, wired by `modules/pipewire-fixes.nix`), with the
+X11 bell disconnect fix in `nix/patches/pipewire-x11-bell-disconnect.patch` and
+the ALSA Card Profile Auto-Mute fix in
+`nix/patches/pipewire-acp-lineout-auto-mute.patch`. Xlib can report a lost
+display more than once during logout; the bell fix makes removal of the bell
+module's event source idempotent, including display teardown, so the audio
+daemon survives when Xwayland exits. The ACP patch disables ALSA's `Auto-Mute
+Mode` in `analog-output-lineout.conf` (matching `analog-output-speaker.conf`)
+so selecting Rear Line Out is not silenced in hardware when front-panel
+headphones are also plugged in, and restores `Auto-Mute Mode` (`Line Out+Speaker`
+or `Enabled`) in `analog-output-headphones.conf` so switching back to Headphones
+keeps rear outputs isolated even on cards with shared `Headphone+LO` switches or
+generic `Line Out` controls. `sekka-wireplumber` links WirePlumber against
+`sekka-pipewire-daemon` so `libspa-alsa` loads the patched ACP mixer paths at
+runtime. Applications retain the upstream PipeWire client libraries; this does
+not rebuild their dependencies. Standalone Aizome and Tatami flake modules do
+not import `modules/pipewire-fixes.nix` and keep upstream NixOS defaults unless
+paired with Sekka's module. Drop `pipewire-acp-lineout-auto-mute.patch` once
+upstream PipeWire's `analog-output-lineout.conf` manages `Auto-Mute Mode` (the
+negative control in `checks.x86_64-linux.pipewire-lineout-auto-mute` fails on
+that Nixpkgs bump). `checks.x86_64-linux.pipewire-x11-disconnect` exercises the
+real daemon with a private Xvfb server, including graceful server exit, abrupt
+server exit, and daemon-first shutdown. `checks.x86_64-linux.pipewire-lineout-auto-mute`
+verifies the patched ACP diffs and negative controls, `sekka-wireplumber`'s
+closure isolation and ELF linkage, and a live SPA loader probe resolving
+`libspa-alsa.so` from `sekka-pipewire-daemon`. `pipewire-packages` checks
+service selection and `environment.systemPackages` deduplication across live
+and installed desktop configurations. These component checks do not replace
+testing session changes or physical ALSA audio routing round-trips (Line Out ->
+Headphones -> Line Out with front headphones plugged/unplugged) on affected
+hardware.
 
 Sekka and the standalone Aizome and Tatami modules install a WirePlumber
 profile rule for the Audeze Maxwell dongle with USB ID `3329:4b29`.

@@ -529,7 +529,7 @@ in
       pkgs.libnotify
       pkgs.brightnessctl
       pkgs.playerctl
-      pkgs.wireplumber
+      config.services.pipewire.wireplumber.package
       # A system monitor in the terminal, beside Activity. bottom's own
       # desktop entry and icon list it in the launcher, which opens it in
       # foot until it exits.
