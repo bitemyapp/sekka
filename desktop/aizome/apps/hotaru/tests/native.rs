@@ -2448,7 +2448,7 @@ fn window_menu_brings_the_terminal_forward_over_settings() {
 fn modifier_press_in_scrollback_preserves_viewport_and_allows_copy_shortcut() {
     use aizome_hotaru::settings::Action;
     use aizome_kit::Vec2;
-    use aizome_kit::sidestep_ui::{Key, KeyEvent, Modifiers, PointerButton};
+    use aizome_kit::sidestep_ui::{Key, KeyEvent, KeyMetadata, Modifiers, PointerButton};
     use hotaru_core::input as vt;
 
     let mut command = PtyCommand::new(std::env::current_exe().unwrap());
@@ -2524,8 +2524,26 @@ fn modifier_press_in_scrollback_preserves_viewport_and_allows_copy_shortcut() {
     assert_eq!(pane.snapshot.position.first_row, scrolled_first_row, "Super must not jump to bottom");
     assert!(pane.selection.is_some(), "Super must not clear the selection");
 
-    // Completing the custom Super+S copy shortcut copies the scrolled-back line.
-    h.key(win, Key::Character("s".into()), Modifiers::SUPER);
+    let shortcut_key = |code: u32, ch: char, pressed: bool| KeyEvent {
+        key: Key::Character(ch.to_string()),
+        text: None,
+        pressed,
+        repeat: false,
+        code,
+        modifiers: Modifiers::SUPER,
+        composing: None,
+        native: KeyMetadata {
+            keysym: ch as u32,
+            text: String::new(),
+            unshifted: Some(ch),
+            consumed_modifiers: Modifiers::NONE,
+        },
+    };
+
+    // Completing the custom Super+S copy shortcut copies the scrolled-back line
+    // without forwarding the letter to the PTY (real keycode + unshifted metadata
+    // would produce Kitty bytes and break the child's exact-read assertions if leaked).
+    h.key_event(win, shortcut_key(31, 's', true));
     assert!(pump(&mut h, |h| h.platform.clipboard.as_deref() == Some(scrolled_line.as_str())));
     let before_up = Arc::clone(&h.program().active_pane().unwrap().snapshot);
     h.key_event(win, command_key(false));
@@ -2550,7 +2568,7 @@ fn modifier_press_in_scrollback_preserves_viewport_and_allows_copy_shortcut() {
             .is_some_and(|pane| pane.title == "SUPER-DOWN-2" && !Arc::ptr_eq(&pane.snapshot, &before_down2))
     }));
     assert_eq!(h.program().active_pane().unwrap().snapshot.position.first_row, scrolled_first_row);
-    h.key(win, Key::Character("c".into()), Modifiers::SUPER);
+    h.key_event(win, shortcut_key(46, 'c', true));
     assert!(pump(&mut h, |h| h.platform.clipboard.as_deref() == Some(scrolled_line.as_str())));
     let before_up2 = Arc::clone(&h.program().active_pane().unwrap().snapshot);
     h.key_event(win, command_key(false));
