@@ -27,7 +27,10 @@ in
 pkgs.runCommand "signal-keyring-check"
   {
     nativeBuildInputs = [
-      pkgs.python3
+      (pkgs.python3.withPackages (ps: [
+        ps.dbus-python
+        ps.pygobject3
+      ]))
       pkgs.dbus
       pkgs.shellcheck
     ];
@@ -36,10 +39,10 @@ pkgs.runCommand "signal-keyring-check"
     ${pkgs.lib.optionalString (builtins.pathExists ../installer/genkan/rust/src/signal-keyring.sh) ''
       shellcheck -s bash ${../installer/genkan/rust/src/signal-keyring.sh}
     ''}
-    # Guard against pulling full systemd or KWallet into the Signal wrapper.
-    if grep -qE "kwallet|-systemd-[0-9]" ${closure}/store-paths; then
+    # Guard against pulling full systemd, KWallet, Qt 6, KDE Frameworks, or Plasma into the Signal wrapper.
+    if grep -qE "kwallet|qtbase|qt6|kf[56]-|-kde-|-plasma-|-systemd-[0-9]" ${closure}/store-paths; then
       echo "Unexpected bloat in Signal wrapper closure:" >&2
-      grep -E "kwallet|-systemd-[0-9]" ${closure}/store-paths >&2
+      grep -E "kwallet|qtbase|qt6|kf[56]-|-kde-|-plasma-|-systemd-[0-9]" ${closure}/store-paths >&2
       exit 1
     fi
     python3 ${../tests/test_signal_keyring.py} ${wrapped} ${package}

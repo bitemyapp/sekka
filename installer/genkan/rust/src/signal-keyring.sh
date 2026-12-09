@@ -3,37 +3,45 @@
 # Plasma cannot open under Aizome (which Electron calls basic_text), and a
 # fresh Aizome profile falls back to basic_text instead of GNOME Keyring.
 
-# Whether the session bus has the keyring's service, running or activatable.
+# Verify a keyring service responds on the session bus (activating it if
+# needed) within the timeout. For org.freedesktop.secrets, verify Secret
+# Service itself (and for a fresh profile, an unlocked default collection)
+# rather than trusting an unactivated .service file or a bare Peer.Ping stub.
 signal_bus_has() {
-  local reply
-  reply=$(@timeout@ 2 @busctl@ --user --timeout=2 call org.freedesktop.DBus /org/freedesktop/DBus \
-    org.freedesktop.DBus NameHasOwner s "$1" 2>/dev/null) || return 1
-  if [ "$reply" = "b true" ]; then
-    return 0
+  local service="$1" recorded="${2:-1}" reply
+  if [ "$service" = "org.freedesktop.secrets" ]; then
+    if [ "$recorded" -eq 0 ]; then
+      reply=$(@timeout@ 2 @busctl@ --user --timeout=2 get-property \
+        org.freedesktop.secrets /org/freedesktop/secrets/aliases/default \
+        org.freedesktop.Secret.Collection Locked 2>/dev/null) || return 1
+      [ "$reply" = "b false" ]
+      return
+    fi
+    reply=$(@timeout@ 2 @busctl@ --user --timeout=2 get-property \
+      org.freedesktop.secrets /org/freedesktop/secrets \
+      org.freedesktop.Secret.Service Collections 2>/dev/null) || return 1
+    case "$reply" in
+      "ao "*) return 0 ;;
+    esac
+    return 1
   fi
-  reply=$(@timeout@ 2 @busctl@ --user --timeout=2 call org.freedesktop.DBus /org/freedesktop/DBus \
-    org.freedesktop.DBus ListActivatableNames 2>/dev/null) || return 1
-  case " $reply " in
-    *" \"$1\" "*) return 0 ;;
-  esac
-  return 1
+  @timeout@ 2 @busctl@ --user --timeout=2 call "$service" / org.freedesktop.DBus.Peer Ping >/dev/null 2>&1
 }
 
 signal_password_store() {
-  local profile="${XDG_CONFIG_HOME:-$HOME/.config}/Signal" backend store service
+  local default_profile="${XDG_CONFIG_HOME:-$HOME/.config}/Signal"
+  local profile="$default_profile" backend store service recorded=0
 
-  # Signal's node-config storagePath/storageProfile can override Electron's
-  # userData path. Leave custom node-config launches to Signal rather than
-  # accidentally selecting the backend of the default profile.
-  [ -z "${NODE_CONFIG:-}" ] || return 0
+  # Match Chromium/Electron's switch parser: both -- and single - prefixes
+  # with =VALUE set the switch, last occurrence wins, and empty resets default.
+  # Packaged Signal clears NODE_CONFIG at startup, so inherited NODE_CONFIG
+  # does not change the profile path.
   while [ "$#" -gt 0 ]; do
     case "$1" in
-      --password-store|--password-store=*) return 0 ;;
-      --user-data-dir=*) profile=${1#*=} ;;
-      --user-data-dir)
-        [ "$#" -ge 2 ] || return 0
-        shift
-        profile=$1
+      --password-store|-password-store|--password-store=*|-password-store=*) return 0 ;;
+      --user-data-dir=*|-user-data-dir=*)
+        profile=${1#*=}
+        [ -n "$profile" ] || profile=$default_profile
         ;;
       --) break ;;
     esac
@@ -48,11 +56,21 @@ signal_password_store() {
     # path. Do not guess, rewrite the profile, or downgrade encryption.
     backend=$(@jq@ -er '
       if type != "object" then empty
-      elif has("safeStorageBackend") then .safeStorageBackend
+      elif has("safeStorageBackend") then
+        (.safeStorageBackend | select(type == "string") | "recorded:" + .)
       elif has("encryptedKey") then empty
-      else "gnome_libsecret" end
-      | select(type == "string")
+      else "fresh:gnome_libsecret" end
     ' "$profile/config.json" 2>/dev/null) || return 0
+    case "$backend" in
+      recorded:*)
+        recorded=1
+        backend=${backend#recorded:}
+        ;;
+      fresh:*)
+        backend=${backend#fresh:}
+        ;;
+      *) return 0 ;;
+    esac
   fi
   case "$backend" in
     gnome_libsecret) store=gnome-libsecret service=org.freedesktop.secrets ;;
@@ -67,14 +85,28 @@ signal_password_store() {
   esac
   # Electron reports a keyring it was told to use as selected even when it
   # cannot reach it, and Signal then shows a generic error that offers to
-  # delete its data. Without the flag, Signal names the keyring it needs.
-  signal_bus_has "$service" || return 0
+  # delete its data. For an existing recorded profile, leave the flag unset so
+  # Signal names the keyring it needs; for a fresh profile, fail closed so
+  # Signal cannot silently write a plaintext database key.
+  if ! signal_bus_has "$service" "$recorded"; then
+    if [ "$recorded" -eq 0 ]; then
+      printf 'signal-desktop: Secret Service (%s) is unavailable or locked; refusing to start without keyring encryption. Unlock your keyring and retry.\n' "$service" >&2
+      return 1
+    fi
+    return 0
+  fi
   printf '%s\n' "$store"
 }
 
-signal_store=$(signal_password_store "$@")
-if [ -n "$signal_store" ]; then
-  set -- "--password-store=$signal_store" "$@"
+if signal_store=$(signal_password_store "$@"); then
+  if [ -n "$signal_store" ]; then
+    set -- "--password-store=$signal_store" "$@"
+  fi
+else
+  signal_status=$?
+  unset signal_store
+  unset -f signal_password_store signal_bus_has
+  exit "$signal_status"
 fi
 unset signal_store
 unset -f signal_password_store signal_bus_has

@@ -988,25 +988,31 @@ Electron starts:
 - Existing profiles preserve their recorded backend (`gnome_libsecret`,
   `kwallet6`, `kwallet5`, `kwallet`, or `basic_text`) across desktops. The
   launcher never migrates keys or rewrites `config.json` or `sql/db.sqlite`.
-- Explicit `--password-store` arguments win. `--user-data-dir` and
-  `XDG_CONFIG_HOME` are respected; custom `NODE_CONFIG` launches, unknown
+- Explicit `--password-store` arguments win. `--user-data-dir=PATH` (matching
+  Electron's switch parser) and `XDG_CONFIG_HOME` are respected; unknown
   backends, `encryptedKey` without `safeStorageBackend`, and malformed metadata
   are left to Signal.
 - A D-Bus keyring is selected only when its service (`org.freedesktop.secrets`,
-  `org.kde.kwalletd6`, `org.kde.kwalletd5`, or `org.kde.kwalletd`) is running
-  or activatable on the session bus, checked via `systemdMinimal`'s `busctl`
-  with a 2-second timeout (adding zero extra systemd closure over
-  `signal-desktop`, and no KWallet/Qt closure on non-Plasma systems). Electron
-  otherwise reports a forced `--password-store` as selected even when the
-  daemon is absent, causing Signal's `getSQLKey` to throw "Can't decrypt
-  database key" and show the generic error dialog with "Delete and Restart".
-  Leaving the flag unset routes Signal to its non-destructive backend-mismatch
-  error instead.
+  `org.kde.kwalletd6`, `org.kde.kwalletd5`, or `org.kde.kwalletd`) responds on
+  the session bus (activating it if needed), checked via `systemdMinimal`'s
+  `busctl` with a 2-second timeout (adding zero extra systemd closure over
+  `signal-desktop`, and no KWallet/Qt/KDE closure on non-Plasma systems). For
+  `org.freedesktop.secrets`, the probe checks `org.freedesktop.Secret.Service`
+  (`Collections` for recorded profiles, and an unlocked `default` collection for
+  fresh profiles); for KWallet it probes `org.freedesktop.DBus.Peer.Ping`.
+  Electron otherwise reports a forced `--password-store` as selected even when
+  the daemon is absent, causing Signal's `getSQLKey` to throw "Can't decrypt
+  database key" and show the generic error dialog with "Delete and Restart". For
+  an existing recorded profile, leaving the flag unset routes Signal to its
+  non-destructive backend-mismatch error instead; for a fresh profile, the
+  launcher fails closed with a retryable error rather than letting Signal write
+  a plaintext database key.
 
 `nix build .#checks.x86_64-linux.signal-keyring` exercises the packaged
-launcher, shellcheck cleanliness, closure bounds (no full `systemd` or
-`kwallet`), desktop entry substitution, hung-bus timeout, and every profile
-metadata edge case against private D-Bus sessions.
+launcher, shellcheck cleanliness, closure bounds (no full `systemd`, `kwallet`,
+Qt 6, KDE Frameworks, or Plasma), desktop entry substitution, hung-bus timeout,
+failed activation, and every profile metadata edge case against private D-Bus
+sessions.
 `nix build .#checks.x86_64-linux.signal-startup` runs the real packaged
 `signal-desktop` binary in a disposable NixOS VM with Sekka's patched
 `gnome-keyring` (`nix/vm-keyring.nix`, `tests/vm_helpers.py`) and no KWallet
