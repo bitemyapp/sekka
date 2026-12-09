@@ -240,6 +240,15 @@ class Launcher(unittest.TestCase):
                 b"",
             ),
             (
+                "unit unloaded between list-units and reset-failed is quiet while resetting remaining units",
+                "aizome-portal.service aizome.service",
+                "aizome-portal.service aizome.service",
+                "aizome-portal.service",
+                {},
+                ["aizome-portal.service aizome.service"],
+                b"",
+            ),
+            (
                 "unloaded session units with no failures",
                 "aizome-portal.service aizome-update.service",
                 "",

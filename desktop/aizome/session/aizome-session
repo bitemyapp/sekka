@@ -169,7 +169,18 @@ case "$state" in
       done <<EOF
 $failed
 EOF
-      [ "$#" -eq 0 ] || systemctl --user reset-failed -- "$@" || :
+      if [ "$#" -gt 0 ]; then
+        err=$(systemctl --user reset-failed -- "$@" 2>&1) || {
+          while IFS= read -r line; do
+            case "$line" in
+              ""|*"not loaded"*) ;;
+              *) printf '%s\n' "$line" >&2 ;;
+            esac
+          done <<EOF
+$err
+EOF
+        }
+      fi
     )
     import_environment() {
       # shellcheck disable=SC2086
