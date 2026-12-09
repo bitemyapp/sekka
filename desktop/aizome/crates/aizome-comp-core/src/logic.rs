@@ -143,7 +143,6 @@ pub struct MapInfo {
     pub fullscreen_output: Option<Output>,
     /// Pre-map EWMH states (X11 `_NET_WM_STATE_*`; always `false` for Wayland).
     pub maximized: bool,
-    pub above: bool,
     pub sticky: bool,
 }
 
@@ -160,7 +159,6 @@ pub enum ToplevelRequest {
         edges: xdg_toplevel::ResizeEdge,
     },
     Maximize(bool),
-    Float(bool),
     Sticky(bool),
     Fullscreen {
         on: bool,

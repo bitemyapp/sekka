@@ -3524,18 +3524,82 @@ fn x11_cursor_xsettings_resources_and_ewmh_states() {
         "pre-map MAXIMIZED must remain set in _NET_WM_STATE: {max_atoms:?}"
     );
 
-    // 4) Runtime _NET_WM_STATE_ABOVE & _NET_WM_STATE_STICKY + _NET_MOVERESIZE_WINDOW.
+    // 4) Runtime _NET_WM_STATE_ABOVE is ignored (matching Wayland and
+    //    xwayland-satellite so X11 clients cannot float themselves above
+    //    dialogs/other apps), while _NET_WM_STATE_STICKY and
+    //    _NET_MOVERESIZE_WINDOW are honored and compositor Request::Float
+    //    syncs _NET_WM_STATE_ABOVE outbound to X11.
     let win_st = create_solid_x11_window(&conn, screen_num, 300, 200, 0x884422, "ewmhst\0EwmhState", "EwmhState");
     let w_st = c.wait_window("EwmhState");
     assert!(!w_st.float && !w_st.sticky);
 
-    let add_above = ClientMessageEvent::new(32, win_st, net_wm_state, [1, above, sticky, 1, 0]);
-    conn.send_event(false, root, EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY, add_above)
+    let add_above_sticky = ClientMessageEvent::new(32, win_st, net_wm_state, [1, above, sticky, 1, 0]);
+    conn.send_event(false, root, EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY, add_above_sticky)
         .unwrap();
     conn.flush().unwrap();
-    c.wait_windows("EwmhState float+sticky enabled", |ws| {
-        ws.iter().any(|w| w.title == "EwmhState" && w.float && w.sticky)
+    c.wait_windows("EwmhState sticky enabled without client-requested float", |ws| {
+        ws.iter().any(|w| w.title == "EwmhState" && w.sticky && !w.float)
     });
+
+    // Compositor/user Float still sets _NET_WM_STATE_ABOVE outbound on X11.
+    c.ok(Request::Float { id: Some(w_st.id), state: Some(true) });
+    c.wait_windows("EwmhState floated by compositor", |ws| {
+        ws.iter().any(|w| w.title == "EwmhState" && w.float)
+    });
+    let mut synced_above = false;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !synced_above && Instant::now() < deadline {
+        let reply = conn
+            .get_property(false, win_st, net_wm_state, AtomEnum::ATOM, 0, 64)
+            .unwrap()
+            .reply()
+            .unwrap();
+        synced_above = reply.value32().is_some_and(|mut it| it.any(|a| a == above));
+        if !synced_above {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+    assert!(synced_above, "compositor Float must sync _NET_WM_STATE_ABOVE outbound to X11");
+    c.ok(Request::Float { id: Some(w_st.id), state: Some(false) });
+
+    // Pre-map _NET_WM_STATE_ABOVE must also not float the window and is cleared.
+    let win_pre_above = conn.generate_id().unwrap();
+    conn.create_window(
+        x11rb::COPY_FROM_PARENT as u8,
+        win_pre_above,
+        root,
+        0,
+        0,
+        260,
+        160,
+        0,
+        x11rb::protocol::xproto::WindowClass::INPUT_OUTPUT,
+        screen.root_visual,
+        &x11rb::protocol::xproto::CreateWindowAux::new().background_pixel(0x448866),
+    )
+    .unwrap();
+    conn.change_property8(PropMode::REPLACE, win_pre_above, AtomEnum::WM_CLASS, AtomEnum::STRING, b"preabove\0PreAbove")
+        .unwrap();
+    conn.change_property8(PropMode::REPLACE, win_pre_above, AtomEnum::WM_NAME, AtomEnum::STRING, b"PreAbove")
+        .unwrap();
+    conn.change_property32(PropMode::REPLACE, win_pre_above, net_wm_state, AtomEnum::ATOM, &[above])
+        .unwrap();
+    conn.map_window(win_pre_above).unwrap();
+    conn.flush().unwrap();
+    let w_pre_above = c.wait_window("PreAbove");
+    assert!(!w_pre_above.float, "pre-map client _NET_WM_STATE_ABOVE must not float the window");
+    let pre_above_atoms: Vec<u32> = conn
+        .get_property(false, win_pre_above, net_wm_state, AtomEnum::ATOM, 0, 64)
+        .unwrap()
+        .reply()
+        .unwrap()
+        .value32()
+        .unwrap()
+        .collect();
+    assert!(
+        !pre_above_atoms.contains(&above),
+        "ungranted pre-map _NET_WM_STATE_ABOVE must be cleared from _NET_WM_STATE: {pre_above_atoms:?}"
+    );
 
     // Resize via _NET_MOVERESIZE_WINDOW (flags bits 10 & 11 = width & height).
     let mrw = ClientMessageEvent::new(32, win_st, moveresize_window, [(1 << 10) | (1 << 11), 0, 0, 480, 320]);

@@ -277,7 +277,6 @@ impl State {
             fullscreen,
             fullscreen_output,
             maximized: false,
-            above: false,
             sticky: false,
         };
         if self.lg.healthy() {
