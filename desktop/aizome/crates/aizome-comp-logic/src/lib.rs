@@ -92,6 +92,10 @@ pub struct Logic {
     /// Processes playing sound, with their parents (a browser plays from a
     /// child of the process its windows belong to), as the shell says.
     pub audible: HashSet<i32>,
+    /// True while an automatic focus call (`window_mapped`, client fullscreen)
+    /// is executing, so `focus_window` can distinguish explicit user focus
+    /// choices from startup auto-focus.
+    pub auto_focusing: bool,
 }
 
 /// Per window, beside the model.
@@ -113,6 +117,14 @@ pub struct WinData {
     /// while deferring peer configures until settlement, so peers still sync on
     /// settlement even if the final size equals the intermediate size.
     pub group_sync_pending: bool,
+    /// Short post-map grace window during which an initially-unidentified
+    /// toplevel (e.g. an X11 askpass before `WM_CLASS` arrives via
+    /// xwayland-satellite) may promote to a floating auth prompt on
+    /// `AppIdChanged`.
+    pub late_prompt_until: Option<std::time::Instant>,
+    /// Whether late auth-prompt promotion may also restore focus (cleared if
+    /// the user explicitly focused another window after this window mapped).
+    pub late_prompt_may_focus: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -162,6 +174,7 @@ impl Logic {
             published: None,
             scales_seen: None,
             audible: HashSet::new(),
+            auto_focusing: false,
         }
     }
 

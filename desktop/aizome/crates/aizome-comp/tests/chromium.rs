@@ -12,9 +12,10 @@ use std::os::fd::{AsFd, FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::time::{Duration, Instant};
 
+use aizome_ipc::{Request, Synthetic};
 use common::*;
 use wayland_client::globals::{GlobalList, GlobalListContents, registry_queue_init};
-use wayland_client::protocol::{wl_buffer, wl_compositor, wl_registry, wl_shm, wl_shm_pool, wl_surface};
+use wayland_client::protocol::{wl_buffer, wl_compositor, wl_registry, wl_seat, wl_shm, wl_shm_pool, wl_surface};
 use wayland_client::{Connection, Dispatch, EventQueue, QueueHandle, WEnum};
 use wayland_protocols::xdg::activation::v1::client::{xdg_activation_token_v1, xdg_activation_v1};
 use wayland_protocols::xdg::decoration::zv1::client::{zxdg_decoration_manager_v1, zxdg_toplevel_decoration_v1};
@@ -219,6 +220,60 @@ fn toplevel_icons_refuse_what_the_protocol_forbids() {
     assert!(said(&c.log_text()), "{}", c.log_text());
 }
 
+#[test]
+fn valid_activation_marks_urgent_instead_of_stealing_prompt_focus() {
+    let c = Compositor::start(Options { outputs: &["1280x800@1"], ..Default::default() });
+    let prompt = c.client(Spec::new("gcr-prompter", 0xcc4444).size(360, 200).csd());
+    let pw = c.wait_window("gcr-prompter");
+    assert!(pw.focused && pw.float);
+
+    let mut a = Chromium::connect(&c);
+    let activation: xdg_activation_v1::XdgActivationV1 = a.globals.bind(&a.qh, 1..=1, ()).unwrap();
+    let seat: wl_seat::WlSeat = a.globals.bind(&a.qh, 5..=9, ()).unwrap();
+
+    let surface = a.compositor.create_surface(&a.qh, ());
+    let xs = a.wm.get_xdg_surface(&surface, &a.qh, ());
+    let tl = xs.get_toplevel(&a.qh, ());
+    tl.set_app_id("org.example.chromium".into());
+    tl.set_title("Chromium".into());
+    surface.commit();
+
+    a.wait("chromium initial configure", |h| h.configure.is_some());
+    xs.ack_configure(a.heard.configure.unwrap());
+    let frame = a.buffer(500, 400, 0x3366cc);
+    surface.attach(Some(&frame), 0, 0);
+    surface.damage_buffer(0, 0, 500, 400);
+    surface.commit();
+    a.roundtrip().unwrap();
+
+    let cw = c.wait_window("org.example.chromium");
+    assert!(!cw.focused, "mapping chromium must not steal focus from gcr-prompter");
+
+    // Place the pointer over Chromium (away from the centered prompt) so its
+    // xdg-activation token is considered valid by the compositor.
+    c.ok(Request::Move { id: Some(cw.id), x: 20, y: 60 });
+    c.ok(Request::Synthesize { events: vec![Synthetic::PointerMotion { x: 60.0, y: 100.0 }] });
+    c.settle();
+
+    let token = activation.get_activation_token(&a.qh, ());
+    token.set_serial(0, &seat);
+    token.set_surface(&surface);
+    token.commit();
+    a.wait("valid activation token", |h| h.token.is_some());
+    activation.activate(a.heard.token.clone().unwrap(), &surface);
+    token.destroy();
+    a.roundtrip().unwrap();
+
+    // Token was valid ("activation granted"), yet because gcr-prompter holds
+    // focus, Chromium is marked urgent instead of stealing keyboard focus.
+    c.wait_windows("chromium marked urgent while prompt keeps focus", |ws| {
+        ws.iter().any(|w| w.id == cw.id && w.urgent && !w.focused)
+            && ws.iter().any(|w| w.id == pw.id && w.focused)
+    });
+    assert!(c.log_text().contains("activation granted"), "expected valid token path:\n{}", c.log_text());
+    assert!(prompt.seen().keyboard_focus, "gcr-prompter kept Wayland keyboard focus");
+}
+
 impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for Heard {
     fn event(
         _: &mut Self,
@@ -240,6 +295,7 @@ macro_rules! ignore {
 }
 ignore!(
     wl_compositor::WlCompositor,
+    wl_seat::WlSeat,
     wl_shm::WlShm,
     wl_shm_pool::WlShmPool,
     wl_surface::WlSurface,

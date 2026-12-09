@@ -20,6 +20,12 @@ pub fn modifiers(mods: Modifiers) -> vt::Modifiers {
     value
 }
 
+/// Modifiers and lock keys do not type text or act as terminal commands on
+/// their own, even when Kitty REPORT_ALL reports them to the PTY.
+pub fn is_modifier_or_lock(key: vt::Key) -> bool {
+    matches!(key, vt::Key::Modifier(_) | vt::Key::CapsLock | vt::Key::NumLock | vt::Key::ScrollLock)
+}
+
 pub fn key_event(event: &KeyEvent) -> vt::KeyEvent {
     let physical = physical_key(event.code);
     let named = match &event.key {
@@ -60,6 +66,12 @@ pub fn key_event(event: &KeyEvent) -> vt::KeyEvent {
         0xffec => Some(K::Modifier(M::SuperRight)),
         0xffe5 => Some(K::CapsLock),
         0xff7f => Some(K::NumLock),
+        // ISO_Level3_Shift (AltGr, e.g. XKB lv3:enter_switch on Keypad Enter)
+        // must not fall back to its physical keypad key.
+        0xfe03 => Some(K::Modifier(M::AltRight)),
+        // Other XKB modifier keysyms (ISO_Level5_Shift, Mode_switch, Shift_Lock,
+        // Meta, Hyper) must likewise not fall back to a physical typing/keypad key.
+        0xfe11 | 0xff7e | 0xffe6 | 0xffe7 | 0xffe8 | 0xffed | 0xffee => Some(K::Unidentified),
         _ => None,
     };
     let key = if let Some(modifier) = remapped_modifier {
@@ -314,6 +326,28 @@ mod tests {
         assert_eq!(normalized.unshifted, Some('z'));
         assert_eq!(normalized.text, "Z");
         assert_eq!(normalized.consumed_modifiers, vt::Modifiers::SHIFT);
+    }
+    #[test]
+    fn remapped_level3_shift_on_keypad_enter_stays_a_modifier() {
+        let event = KeyEvent {
+            key: Key::Unidentified,
+            text: None,
+            pressed: true,
+            repeat: false,
+            code: 96, // evdev KEY_KPENTER (e.g. XKB lv3:enter_switch)
+            modifiers: Modifiers::NONE,
+            composing: None,
+            native: aizome_kit::sidestep_ui::KeyMetadata {
+                keysym: 0xfe03, // XKB_KEY_ISO_Level3_Shift
+                text: String::new(),
+                unshifted: None,
+                consumed_modifiers: Modifiers::NONE,
+            },
+        };
+        let normalized = key_event(&event);
+        assert_eq!(normalized.key, vt::Key::Modifier(vt::ModifierKey::AltRight));
+        assert!(is_modifier_or_lock(normalized.key));
+        assert!(hotaru_core::input::encode_key(&normalized, vt::KeyboardOptions::default()).is_empty());
     }
     #[test]
     fn fractional_cell_coordinates_do_not_drift() {

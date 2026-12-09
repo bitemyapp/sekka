@@ -1157,7 +1157,7 @@ output, mpv's `--ao=null`). A 1080p24 H.264 file at 6 Mbit/s:
 | Utsushi (VA-API, dmabufs) | 1.2% | 115 | 1.5% | 92 |
 | mpv `--hwdec=vaapi --vo=dmabuf-wayland` | 2.2% | 405 | 1.1% | 79 |
 | mpv `--hwdec=vaapi --vo=gpu-next` | 3.5% | 376 | 1.7% | 127 |
-| mpv with Sekka's `mpv.conf` | 11.3% | 401 | 1.2% | 79 |
+| mpv with Sekka's `mpv.conf` (then decoding in software) | 11.3% | 401 | 1.2% | 79 |
 
 Utsushi's switches per thread: the render thread 61 a second (each frame
 is a message in, then its presentation feedback and release back), the

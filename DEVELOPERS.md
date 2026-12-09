@@ -560,17 +560,42 @@ Hardening verification on 2026-11-05:
 
 ## Build and check
 
-Sekka's PipeWire service uses `sekka-pipewire-daemon` (`nix/overlays/pipewire.nix`, wired by `modules/pipewire-fixes.nix`), with the X11 bell
-disconnect fix in `nix/patches/pipewire-x11-bell-disconnect.patch`. Xlib can
-report a lost display more than once during logout. The fix makes removal of
-the bell module's event source idempotent, including display teardown, so
-the audio daemon survives when Xwayland exits. Applications retain the
-upstream PipeWire client libraries; this does not rebuild their dependencies.
-`checks.x86_64-linux.pipewire-x11-disconnect` exercises the real daemon with
-a private Xvfb server, including graceful server exit, abrupt server exit,
-and daemon-first shutdown. `pipewire-packages` checks service selection in
-the live and installed desktop configurations. These component checks do
-not replace testing session changes on the actual ISO.
+Sekka's PipeWire service uses `sekka-pipewire-daemon` and `sekka-wireplumber`
+(`nix/overlays/pipewire.nix`, wired by `modules/pipewire-fixes.nix`), with the
+X11 bell disconnect fix in `nix/patches/pipewire-x11-bell-disconnect.patch` and
+the ALSA Card Profile Auto-Mute fix in
+`nix/patches/pipewire-acp-lineout-auto-mute.patch`. Xlib can report a lost
+display more than once during logout; the bell fix makes removal of the bell
+module's event source idempotent, including display teardown, so the audio
+daemon survives when Xwayland exits. The ACP patch disables ALSA's `Auto-Mute
+Mode` in `analog-output-lineout.conf` (matching `analog-output-speaker.conf`)
+so selecting Rear Line Out is not silenced in hardware when front-panel
+headphones are also plugged in, and restores `Auto-Mute Mode` (`Line Out+Speaker`
+or `Enabled`) in `analog-output-headphones.conf` and
+`analog-output-headphones-2.conf` so switching back to either headphone jack
+keeps rear outputs isolated even on cards with shared `Headphone+LO` switches or
+generic `Line Out` controls. `sekka-wireplumber` links WirePlumber against
+`sekka-pipewire-daemon` so `libspa-alsa` loads the patched ACP mixer paths at
+runtime. Applications retain the upstream PipeWire client libraries; this does
+not rebuild their dependencies. Standalone Aizome and Tatami flake modules do
+not import `modules/pipewire-fixes.nix` and keep upstream NixOS defaults unless
+paired with Sekka's module. Retire each hunk of
+`pipewire-acp-lineout-auto-mute.patch` independently once upstream PipeWire
+handles `Auto-Mute Mode` in that corresponding path (`analog-output-lineout.conf`,
+`analog-output-headphones.conf`, or `analog-output-headphones-2.conf`), and drop
+the patch file only once all three paths are handled upstream (each path's
+negative control in `checks.x86_64-linux.pipewire-lineout-auto-mute` fails on
+the Nixpkgs bump that lands it). `checks.x86_64-linux.pipewire-x11-disconnect` exercises the
+real daemon with a private Xvfb server, including graceful server exit, abrupt
+server exit, and daemon-first shutdown. `checks.x86_64-linux.pipewire-lineout-auto-mute`
+verifies the patched ACP diffs and negative controls, `sekka-wireplumber`'s
+closure isolation and ELF linkage, and a live SPA loader probe resolving
+`libspa-alsa.so` from `sekka-pipewire-daemon`. `pipewire-packages` checks
+service selection and `environment.systemPackages` deduplication across live
+and installed desktop configurations. These component checks do not replace
+testing session changes or physical ALSA audio routing round-trips (Line Out ->
+Headphones -> Line Out with front headphones plugged/unplugged) on affected
+hardware.
 
 Sekka and the standalone Aizome and Tatami modules install a WirePlumber
 profile rule for the Audeze Maxwell dongle with USB ID `3329:4b29`.
@@ -819,11 +844,15 @@ root and NixOS checks still apply. `nix build .#checks.x86_64-linux.genkan-live-
 exercises this guard against real ISO, tmpfs and squashfs mounts in disposable
 VMs, including unrelated media and installed-root refusals.
 
-Tatami supplies mpv with system defaults that prefer OpenGL and permit its
-software renderer, so recorded videos also play on a VM without 3D acceleration.
+Tatami supplies mpv with system defaults that decode on the GPU where mpv's
+whitelist finds a decoder (`hwdec=auto-safe`: NVDEC, then VA-API) and in
+software elsewhere, prefer OpenGL and permit its software renderer, so recorded
+videos also play on a VM without 3D acceleration or a video decoder. Output
+stays gpu-next; `docs/performance/media.md` says why not `dmabuf-wayland`.
 User `mpv.conf` and command-line preferences override those defaults.
 `nix build .#checks.x86_64-linux.mpv-software` plays moving video to completion
-in an Aizome VM using the shipped config and checks both override routes.
+in an Aizome VM using the shipped config, checks that it fell back to software
+decoding there, and checks both override routes.
 This component test does not replace playback through the exact ISO's normal UI.
 
 ### Aizome and IBus
@@ -974,6 +1003,54 @@ returns it to the session default. A system-generation rollback restores the
 previous package and profile defaults without undoing user preferences.
 
 ## Sources and installed-system updates
+
+The catalog's `installer/genkan/rust/src/keyring.nix` supplies the Chromium
+and Electron keyring launchers, both for installed packages and the ISO's
+application cache. Signal uses a profile-aware policy
+(`installer/genkan/rust/src/signal-keyring.sh`) that reads only
+`safeStorageBackend` from `config.json` and selects that backend before
+Electron starts:
+
+- Fresh profiles (and legacy plaintext `key`-only profiles) use
+  `--password-store=gnome-libsecret` in every desktop, Plasma included, so
+  Sekka never creates new `kwallet6`- or `basic_text`-pinned profiles.
+- Existing profiles preserve their recorded backend (`gnome_libsecret`,
+  `kwallet6`, `kwallet5`, `kwallet`, or `basic_text`) across desktops. The
+  launcher never migrates keys or rewrites `config.json` or `sql/db.sqlite`.
+- Explicit `--password-store` arguments win. `--user-data-dir=PATH` (matching
+  Electron's switch parser) and `XDG_CONFIG_HOME` are respected; unknown
+  backends, `encryptedKey` without `safeStorageBackend`, and malformed metadata
+  are left to Signal.
+- A D-Bus keyring is selected only when its service (`org.freedesktop.secrets`,
+  `org.kde.kwalletd6`, `org.kde.kwalletd5`, or `org.kde.kwalletd`) responds on
+  the session bus (activating it if needed), checked via `systemdMinimal`'s
+  `busctl` with a 2-second timeout (adding zero extra systemd closure over
+  `signal-desktop`, and no KWallet/Qt/KDE closure on non-Plasma systems). For
+  `org.freedesktop.secrets`, the probe checks `org.freedesktop.Secret.Service`
+  (`Collections` for recorded profiles, and an unlocked `default` collection for
+  fresh profiles); for KWallet it probes `org.freedesktop.DBus.Peer.Ping`.
+  Electron otherwise reports a forced `--password-store` as selected even when
+  the daemon is absent, causing Signal's `getSQLKey` to throw "Can't decrypt
+  database key" and show the generic error dialog with "Delete and Restart". For
+  an existing recorded profile, leaving the flag unset routes Signal to its
+  non-destructive backend-mismatch error instead; for a fresh profile, the
+  launcher fails closed with a retryable error rather than letting Signal write
+  a plaintext database key.
+
+`nix build .#checks.x86_64-linux.signal-keyring` exercises the packaged
+launcher, shellcheck cleanliness, closure bounds (no full `systemd`, `kwallet`,
+Qt 6, KDE Frameworks, or Plasma), desktop entry substitution, hung-bus timeout,
+failed activation, and every profile metadata edge case against private D-Bus
+sessions.
+`nix build .#checks.x86_64-linux.signal-startup` runs the real packaged
+`signal-desktop` binary in a disposable NixOS VM with Sekka's patched
+`gnome-keyring` (`nix/vm-keyring.nix`, `tests/vm_helpers.py`) and no KWallet
+installed, verifying fresh `gnome_libsecret` (`v11`) initialization in Aizome,
+cross-desktop reopening in KDE and Tatami, seamless migration of an existing
+unwrapped Aizome plaintext-key profile to `gnome_libsecret`, safe
+backend-mismatch handling for an unreachable
+`kwallet6` profile, and zero coredumps. These are component and VM checks, not
+ISO or physical-hardware qualification.
 
 The root lock retains distinct base-system and application Nixpkgs inputs, plus Determinate Nix, FlakeHub CLI, AI applications, and upstream oh-my-pi. First-party code comes directly from this checkout.
 

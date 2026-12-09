@@ -934,3 +934,222 @@ fn programs_started_here_know_the_session_isnt_real() {
     }
     assert_eq!(std::fs::read_to_string(&out).unwrap_or_default(), "Aizome 0");
 }
+
+#[test]
+fn keyring_prompt_floats_and_keeps_focus_as_startup_windows_open() {
+    let c = Compositor::start(opts(None));
+    let prompt = c.client(Spec::new("gcr-prompter", 0xcc4444).size(380, 220).csd());
+    let pw = c.wait_window("gcr-prompter");
+    assert!(pw.float, "gcr-prompter must float by default");
+    assert!(pw.focused, "gcr-prompter must start focused");
+    prompt.wait_seen("prompt holds Wayland keyboard focus", |s| s.keyboard_focus);
+
+    // Ordinary, pre-map fullscreen, and post-map client fullscreen startup apps
+    // must not steal Wayland keyboard focus from or visually bury the prompt.
+    let browser = c.client(Spec::new("brave-browser", 0x2244aa).size(900, 650));
+    let bw = c.wait_window("brave-browser");
+    assert!(!bw.float);
+    assert!(!bw.focused, "startup window must not steal focus from gcr-prompter");
+    assert!(!browser.seen().keyboard_focus);
+
+    let fullscreen_app = c.client(Spec::new("startup-full", 0x22aa44).fullscreen(None));
+    let fw = c.wait_window("startup-full");
+    assert!(fw.fullscreen);
+    assert!(!fw.focused, "pre-map fullscreen startup app must not bury gcr-prompter");
+
+    // Post-map client fullscreen request from browser also must not steal focus.
+    browser.send(Cmd::Fullscreen(true, None));
+    c.wait_windows("browser entered fullscreen unfocused", |ws| {
+        ws.iter().any(|w| w.id == bw.id && w.fullscreen && !w.focused)
+    });
+    let cur_prompt = c.window("gcr-prompter").unwrap();
+    assert!(cur_prompt.focused && cur_prompt.float, "prompt stayed focused and floating: {cur_prompt:?}");
+    assert!(prompt.seen().keyboard_focus, "prompt kept Wayland keyboard focus");
+    let g = cur_prompt.geometry;
+    let img = c.screenshot();
+    assert_px(&img, g.x + g.w / 2, g.y + g.h / 2, rgb(0xcc4444), "gcr-prompter stays visible on top");
+    browser.send(Cmd::Fullscreen(false, None));
+    c.wait_windows("browser exited fullscreen", |ws| ws.iter().any(|w| w.id == bw.id && !w.fullscreen));
+
+    // A second overlapping auth prompt must neither steal focus nor visually
+    // cover the already-focused prompt.
+    let competing = c.client(Spec::new("gcr-prompter", 0x44cc44).title("Second Prompt").size(500, 360).csd());
+    let cw = c
+        .wait_windows("competing prompt mapped unfocused", |ws| {
+            ws.iter().any(|w| w.title == "Second Prompt" && w.float && !w.focused)
+        })
+        .into_iter()
+        .find(|w| w.title == "Second Prompt")
+        .unwrap();
+    c.ok(Request::Move { id: Some(cw.id), x: g.x - 40, y: g.y - 40 });
+    assert!(prompt.seen().keyboard_focus, "first prompt kept Wayland keyboard focus over competing prompt");
+    let img_comp = c.screenshot();
+    assert_px(
+        &img_comp,
+        g.x + g.w / 2,
+        g.y + g.h / 2,
+        rgb(0xcc4444),
+        "focused gcr-prompter stays rendered above competing overlapping prompt",
+    );
+    drop(competing);
+    c.wait_windows("competing prompt closed", |ws| ws.iter().all(|w| w.id != cw.id));
+
+    // Explicit IPC Request::Fullscreen still focuses the requested window.
+    c.ok(Request::Fullscreen { id: Some(bw.id), state: Some(true) });
+    c.wait_windows("explicit IPC fullscreen focused browser", |ws| {
+        ws.iter().any(|w| w.id == bw.id && w.fullscreen && w.focused)
+    });
+    c.ok(Request::Fullscreen { id: Some(bw.id), state: Some(false) });
+    c.wait_windows("browser left fullscreen", |ws| ws.iter().any(|w| w.id == bw.id && !w.fullscreen));
+
+    // Explicit focus still reaches another window (e.g. a password manager),
+    // while gcr-prompter remains floating on top.
+    c.ok(Request::Focus { id: pw.id });
+    prompt.wait_seen("prompt refocused", |s| s.keyboard_focus);
+    c.ok(Request::Focus { id: bw.id });
+    c.wait_windows("user focused browser", |ws| ws.iter().any(|w| w.id == bw.id && w.focused));
+    browser.wait_seen("browser got Wayland keyboard focus", |s| s.keyboard_focus);
+    let img2 = c.screenshot();
+    assert_px(&img2, g.x + g.w / 2, g.y + g.h / 2, rgb(0xcc4444), "gcr-prompter stays floating above browser");
+
+    // Closing a *focused* prompt restores Wayland keyboard focus to the previous
+    // window.
+    c.ok(Request::Focus { id: pw.id });
+    prompt.wait_seen("prompt focused before close", |s| s.keyboard_focus);
+    drop(prompt);
+    c.wait_windows("prompt closed and browser refocused", |ws| {
+        ws.iter().all(|w| w.app_id != "gcr-prompter") && ws.iter().any(|w| w.id == bw.id && w.focused)
+    });
+    browser.wait_seen("browser regained Wayland keyboard focus after prompt closed", |s| s.keyboard_focus);
+    drop(browser);
+    drop(fullscreen_app);
+}
+
+#[test]
+fn late_auth_prompt_app_id_and_cross_display_fullscreen() {
+    let c = Compositor::start(Options { outputs: &["1280x800@1", "1280x800@1"], ..Default::default() });
+    // Two initially-unidentified windows (empty app_id) must not auto-tab
+    // together; when the second sets SshAskpass (x11-ssh-askpass via
+    // xwayland-satellite), it floats and keeps focus on display 1.
+    let other_anon = c.client(Spec::new("", 0x334455).title("Anon One").size(500, 400));
+    let _a1 = c.wait_windows("first anon mapped", |ws| ws.iter().any(|w| w.title == "Anon One"));
+    let askpass = c.client(Spec::new("", 0xdd5533).title("SSH Passphrase").size(360, 200));
+    let ap = c
+        .wait_windows("second anon mapped", |ws| ws.iter().any(|w| w.title == "SSH Passphrase"))
+        .into_iter()
+        .find(|w| w.title == "SSH Passphrase")
+        .unwrap();
+    assert!(ap.group.is_none(), "empty app_id windows must not auto-tab: {ap:?}");
+    askpass.send(Cmd::AppId("SshAskpass".into()));
+    let ap = c
+        .wait_windows("askpass promoted on late AppIdChanged", |ws| {
+            ws.iter().any(|w| w.id == ap.id && w.app_id == "SshAskpass" && w.float && w.focused)
+        })
+        .into_iter()
+        .find(|w| w.id == ap.id)
+        .unwrap();
+    askpass.wait_seen("askpass holds keyboard focus", |s| s.keyboard_focus);
+
+    // Put a window on display 2 (front of display 2's Desk), refocus askpass on
+    // display 1, then have the display-2 window request fullscreen onto display 1.
+    // Display 1's prompt must stay focused and visually on top.
+    let on_b = c.client(Spec::new("video-player", 0x228866).size(500, 400));
+    let bw = c.wait_window("video-player");
+    c.ok(Request::Move { id: Some(bw.id), x: 1400, y: 120 });
+    c.ok(Request::Focus { id: bw.id });
+    c.ok(Request::Focus { id: ap.id });
+    askpass.wait_seen("askpass refocused on display 1", |s| s.keyboard_focus);
+    on_b.send(Cmd::Fullscreen(true, Some(0)));
+    c.wait_windows("display-2 client fullscreened onto display 1 unfocused", |ws| {
+        ws.iter().any(|w| w.id == bw.id && w.fullscreen && !w.focused)
+    });
+    assert!(askpass.seen().keyboard_focus, "askpass kept keyboard focus against cross-display fullscreen");
+    let g = c.window("SshAskpass").unwrap().geometry;
+    let img = c.screenshot();
+    assert_px(
+        &img,
+        g.x + g.w / 2,
+        g.y + g.h / 2,
+        rgb(0xdd5533),
+        "askpass stays visible above cross-display fullscreen",
+    );
+
+    drop(askpass);
+    c.wait_windows("askpass closed", |ws| ws.iter().all(|w| w.id != ap.id));
+    drop(other_anon);
+    drop(on_b);
+
+    // Clicking the content of an already-focused startup window (with no
+    // intervening window close) cancels pending late prompt focus.
+    let late = c.client(Spec::new("", 0xaa33cc).title("Late Prompt").size(320, 180));
+    let lw = c
+        .wait_windows("late anon mapped", |ws| ws.iter().any(|w| w.title == "Late Prompt"))
+        .into_iter()
+        .find(|w| w.title == "Late Prompt")
+        .unwrap();
+    let auto_app = c.client(Spec::new("startup-click", 0x339966).size(500, 360));
+    let aw = c.wait_window("startup-click");
+    assert!(aw.focused, "startup-click should auto-focus");
+    c.ok(Request::Synthesize {
+        events: vec![
+            Synthetic::PointerMotion {
+                x: (aw.geometry.x + aw.geometry.w / 2) as f64,
+                y: (aw.geometry.y + aw.geometry.h / 2) as f64,
+            },
+            Synthetic::Click { button: "left".into() },
+        ],
+    });
+    auto_app.wait_seen("user clicked already-focused window content", |s| s.keyboard_focus);
+    late.send(Cmd::AppId("gcr-prompter".into()));
+    c.wait_windows("late prompt floated without stealing clicked focus", |ws| {
+        ws.iter().any(|w| w.id == lw.id && w.app_id == "gcr-prompter" && w.float && !w.focused)
+            && ws.iter().any(|w| w.id == aw.id && w.focused)
+    });
+    assert!(auto_app.seen().keyboard_focus, "pointer-clicked focus must not be stolen by late AppIdChanged");
+    drop(late);
+    drop(auto_app);
+
+    // Two same-app startup windows auto-tabbing during an unidentified prompt's
+    // grace period must NOT cancel pending late prompt focus.
+    let late_tab = c.client(Spec::new("", 0xcc44aa).title("Late Over Tabs").size(320, 180));
+    let lt = c
+        .wait_windows("late-tab anon mapped", |ws| ws.iter().any(|w| w.title == "Late Over Tabs"))
+        .into_iter()
+        .find(|w| w.title == "Late Over Tabs")
+        .unwrap();
+    let tab1 = c.client(Spec::new("startup-tabs", 0x225588).title("Tab 1").size(500, 360));
+    let _t1 = c.wait_windows("tab1 mapped", |ws| ws.iter().any(|w| w.title == "Tab 1" && w.focused));
+    let tab2 = c.client(Spec::new("startup-tabs", 0x227788).title("Tab 2").size(500, 360));
+    let _t2 = c.wait_windows("tab2 auto-tabbed and focused", |ws| {
+        ws.iter().any(|w| w.title == "Tab 2" && w.group.is_some() && w.focused)
+    });
+    late_tab.send(Cmd::AppId("SshAskpass".into()));
+    c.wait_windows("late prompt still takes focus after automatic startup tabbing", |ws| {
+        ws.iter().any(|w| w.id == lt.id && w.app_id == "SshAskpass" && w.float && w.focused)
+    });
+    late_tab.wait_seen("late prompt received keyboard focus over auto-tabbed startup", |s| s.keyboard_focus);
+    drop(late_tab);
+    drop(tab1);
+    drop(tab2);
+
+    // Late promotion of a fullscreen unidentified window restores its free
+    // geometry and sends a non-fullscreen configure to the client.
+    let late_full = c.client(Spec::new("", 0xee8822).title("Late Full").size(360, 220).fullscreen(None));
+    let lf = c
+        .wait_windows("late fullscreen anon mapped", |ws| ws.iter().any(|w| w.title == "Late Full" && w.fullscreen))
+        .into_iter()
+        .find(|w| w.title == "Late Full")
+        .unwrap();
+    late_full.wait_seen("client entered fullscreen", |s| s.fullscreen);
+    late_full.send(Cmd::AppId("SshAskpass".into()));
+    let lf_after = c
+        .wait_windows("late fullscreen prompt restored to free floating geometry", |ws| {
+            ws.iter()
+                .any(|w| w.id == lf.id && w.app_id == "SshAskpass" && w.float && !w.fullscreen && w.geometry.w < 1280)
+        })
+        .into_iter()
+        .find(|w| w.id == lf.id)
+        .unwrap();
+    assert!(lf_after.geometry.w < 1280 && lf_after.geometry.h < 800, "restored geometry: {:?}", lf_after.geometry);
+    late_full.wait_seen("client received non-fullscreen configure on late promotion", |s| !s.fullscreen);
+}

@@ -609,6 +609,24 @@ fn looks() {
 }
 
 #[test]
+fn panning_a_zoomed_page_keeps_both_scrollbars_in_place() {
+    let mut r = rig("pan-scrollbars", &[("long.pdf", common::long(3))], &["long.pdf"]);
+    let w = r.h.window();
+    r.h.send(Msg::ZoomBy { window: w, factor: 2.0, at: Point::ZERO });
+    settle(&mut r);
+    let at = r.h.find_id(w, "pages").unwrap().center();
+    // Show both thumbs and draw them before the first sideways copy.
+    r.h.scroll(w, at, Vec2::new(0.0, 20.0));
+    r.h.check_frame_exact(w, 1.0);
+    for delta in [Vec2::new(40.0, 0.0), Vec2::new(0.0, 24.0), Vec2::new(-20.0, -12.0)] {
+        r.h.scroll(w, at, delta);
+        let frame = r.h.check_frame_exact(w, 1.0);
+        assert!(frame.moves > 0, "no pixel scroll for {delta:?}");
+        assert_eq!(frame.differing_pixels, 0, "after {delta:?}: {frame:?}");
+    }
+}
+
+#[test]
 fn the_pages_either_side_are_drawn_ahead() {
     let mut r = rig("ahead", &[("long.pdf", common::long(20))], &["long.pdf"]);
     let w = r.h.window();

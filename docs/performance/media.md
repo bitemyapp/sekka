@@ -35,10 +35,11 @@ trial, the extra socket power over idle (median of three or more trials;
   for H.264 and HEVC, mpv's `dmabuf-wayland` for AV1, VLC under sway);
   mpv set up the way Utsushi works (`--hwdec=vaapi --vo=dmabuf-wayland`)
   is within 0.2 W of it on every clip. The large differences come from
-  decoding in software (mpv's defaults, Sekka's shipped `mpv.conf`, VLC 3
-  for AV1 and for 1080p HEVC Main 10: +1.4 W at 1080p, +8 to +13 W at 4K)
-  and from rendering 4K frames again in the player (mpv's gpu-next: +4.3
-  and +7.6 W, and frames dropped at 4K60).
+  decoding in software (mpv's defaults, Sekka's `mpv.conf` before it
+  turned on hardware decoding, VLC 3 for AV1 and for 1080p HEVC Main 10:
+  +1.4 W at 1080p, +8 to +13 W at 4K) and from rendering 4K frames again
+  in the player (mpv's gpu-next: +4.3 and +7.6 W, and frames dropped at
+  4K60).
 - **Work around the frames: Utsushi does the least.** At 1080p 0.7–0.9%
   of a core and about 147 wakeups a second, against 1.1–1.4% and 450 for
   mpv `dmabuf-wayland`, 2.0% and 410 for mpv gpu-next and 1.5–1.7% and
@@ -116,8 +117,8 @@ cycles; the radeonsi submission thread), mpv with the same design
 (`dmabuf-wayland`) 1.4% and 450, mpv's gpu-next 2.0% and 410 plus twice
 the GPU 3D time, VLC 1.5% and 260 plus Xwayland. Utsushi's memory is the
 smallest (76 MiB PSS against 110–160 for mpv and 140 for VLC). Software
-decoding, mpv's own default and what Sekka's `mpv.conf` leaves in place,
-costs 1.4 W more: an eighth of a core.
+decoding, mpv's own default and what Sekka's `mpv.conf` left in place
+when this was measured, costs 1.4 W more: an eighth of a core.
 
 ### 4K HEVC Main 10, 30 fps
 
@@ -379,12 +380,19 @@ Xwayland) comes up 70 ms before its first frame. Data: `ttff.jsonl`.
 ## What it shows
 
 - **Decoding on the GPU is most of it.** Every configuration that decodes
-  in software costs watts: mpv's own defaults (and Sekka's `mpv.conf`,
-  which doesn't turn on hardware decoding either) add 1.4–1.8 W at 1080p,
-  8–10 W for 4K HEVC and 13 W for 4K60 AV1, against well under 1 W for the
-  players that decode with VA-API. VLC 3.0.24 uses VA-API for the 1080p
-  H.264 and VP9 clips and the 4K HEVC one, but not for the 1080p HEVC
-  Main 10 clip or for AV1, and there it costs what software mpv does.
+  in software costs watts: mpv's own defaults (and Sekka's `mpv.conf` as
+  measured, which didn't turn on hardware decoding either) add 1.4–1.8 W
+  at 1080p, 8–10 W for 4K HEVC and 13 W for 4K60 AV1, against well under
+  1 W for the players that decode with VA-API. VLC 3.0.24 uses VA-API for
+  the 1080p H.264 and VP9 clips and the 4K HEVC one, but not for the 1080p
+  HEVC Main 10 clip or for AV1, and there it costs what software mpv does.
+  Since these measurements, Sekka's `mpv.conf` sets `hwdec=auto-safe`:
+  mpv decodes with NVDEC or VA-API where one works and in software where
+  neither does, and still draws the picture with gpu-next, OpenGL first.
+  That configuration hasn't been measured here; the nearest one is
+  `mpv-vaapi-gpunext`, which draws with Vulkan. `dmabuf-wayland` stays a
+  choice for the user, because it takes only VA-API and DRM frames, needs
+  Wayland, and its `--fs` didn't take under Aizome.
 - **Then, who draws the picture.** Handing the decoded surface to the
   compositor (Utsushi, mpv `dmabuf-wayland`) leaves the iGPU's 3D engine
   only the compositor's scaling: 4–9% busy. Rendering it again in the
@@ -427,7 +435,7 @@ Xwayland) comes up 70 ms before its first frame. Data: `ttff.jsonl`.
 |---|---|---|
 | `utsushi` | Utsushi (`aizome-utsushi`) from this checkout | as installed: VA-API when the codec allows, dmabufs to the compositor; `--no-sound` for video (its null output) |
 | `mpv-default` | mpv 0.41.0 | `--no-config`: mpv's own defaults, which decode in software (`hwdec=no`) and render with `vo=gpu-next` (here Vulkan, RADV) |
-| `mpv-sekka` | mpv 0.41.0 | `--no-config --include=desktop/tatami/mpv.conf`: the `/etc/mpv/mpv.conf` Sekka installs with Tatami (`gpu-api=opengl,vulkan`, `gpu-sw=yes`): software decoding, gpu-next on OpenGL |
+| `mpv-sekka` | mpv 0.41.0 | `--no-config --include=desktop/tatami/mpv.conf`: the `/etc/mpv/mpv.conf` Sekka installed with Tatami when measured (`gpu-api=opengl,vulkan`, `gpu-sw=yes`): software decoding, gpu-next on OpenGL. The file has added `hwdec=auto-safe` since, so a new run of this subject measures that instead |
 | `mpv-vaapi-gpunext` | mpv 0.41.0 | `--no-config --hwdec=vaapi --vo=gpu-next`: VA-API decoding, frames imported into Vulkan and rendered by libplacebo |
 | `mpv-vaapi-dmabuf` | mpv 0.41.0 | `--no-config --hwdec=vaapi --vo=dmabuf-wayland`: VA-API decoding, surfaces handed to the compositor as dmabufs (Utsushi's design) |
 | `vlc-default` | VLC 3.0.24 | its defaults (Qt interface, `avcodec-hw=any`: VA-API where its decoder takes the stream), `--no-qt-privacy-ask`; under Xwayland, see below |

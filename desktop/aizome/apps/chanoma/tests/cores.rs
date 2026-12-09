@@ -72,9 +72,14 @@ fn brightness(png: &Path) -> f64 {
     img.pixels().map(|p| f64::from(p.0[0])).sum::<f64>() / f64::from(img.width() * img.height())
 }
 
+/// Serialize tests that start libretro sessions, since Chanoma's host keeps
+/// a single process-global active callback pointer.
+static CORE_SESSION: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Play `rom` with `core` for a moment with `held` pressed, keep where it
 /// was left, and say how bright its last frame was.
 fn play(core: &Path, rom: &Path, dir: &Path, resume: bool, held: u32) -> (f64, bool) {
+    let _serial = CORE_SESSION.lock().unwrap_or_else(|e| e.into_inner());
     let pads = Arc::new(Shared::default());
     pads.set(0, true, held, [0.0; 6]);
     let launch = Launch {
@@ -194,6 +199,7 @@ fn every_core_given_a_file_that_isnt_a_game_goes_on() {
                 extensions: &[],
             };
             let (tx, rx) = mpsc::channel();
+            let _serial = CORE_SESSION.lock().unwrap_or_else(|e| e.into_inner());
             let session = Session::start(launch, None, Arc::new(Shared::default()), None, move |e| {
                 let _ = tx.send(e);
             });
@@ -260,6 +266,7 @@ fn play_listed(
     out: &Path,
     stages: u32,
 ) -> Vec<String> {
+    let _serial = CORE_SESSION.lock().unwrap_or_else(|e| e.into_inner());
     let system = aizome_chanoma::library::system(system).unwrap();
     let games = std::fs::read_to_string(list).unwrap();
     let mut failed = Vec::new();
@@ -348,6 +355,7 @@ fn nintendo_64_draws_and_carries_on() {
     let sys = aizome_chanoma::library::system("n64").unwrap();
     let out = std::env::temp_dir().join(format!("chanoma-n64-{}", std::process::id()));
     std::fs::create_dir_all(&out).unwrap();
+    let _serial = CORE_SESSION.lock().unwrap_or_else(|e| e.into_inner());
     for resume in [false, true] {
         let pads = Arc::new(Shared::default());
         for port in 0..4 {
@@ -448,4 +456,173 @@ fn dreamcast_games_play_and_carry_on() {
     let system = out.join("system");
     let failed = play_listed(&core, "dreamcast", &list, &system, &[root], &out, stages("CHANOMA_TEST_DC_STAGES"));
     assert!(failed.is_empty(), "these didn't start: {failed:?}");
+}
+
+/// Dreamcast games keep the console's pace as Chanoma plays them: each run
+/// of the core is one vblank of the console's (its sound matching one
+/// vblank at the core's active refresh and sample rates), and the console's
+/// seconds go by as the clock's. Flycast's runs otherwise lasted until the
+/// game next drew, and a game drawing at 30 frames a second played twice as
+/// fast.
+///
+/// Each game listed (as for `dreamcast_games_play_and_carry_on`) carries on
+/// from where that test left it in `CHANOMA_TEST_DC_OUT` (or starts), with
+/// Start and the confirm button pressed every two seconds, measured over
+/// `CHANOMA_TEST_DC_SECONDS` (twelve if not said) after four to settle.
+#[test]
+#[ignore = "needs CHANOMA_TEST_CORES, CHANOMA_TEST_DC_* and OpenGL"]
+fn dreamcast_games_keep_the_consoles_pace() {
+    use std::sync::Mutex;
+    use std::time::Instant;
+
+    #[derive(Default)]
+    struct Pace {
+        recording: bool,
+        runs: u64,
+        vblanks: f64,
+        console_secs: f64,
+        least_vblanks: Option<f64>,
+        most_vblanks: f64,
+        off_runs: u64,
+        busy: Duration,
+        longest: Duration,
+        late: u64,
+        handing: Duration,
+    }
+
+    let Some(list) = std::env::var_os("CHANOMA_TEST_DC_GAMES").map(PathBuf::from) else {
+        return;
+    };
+    let dir = cores().expect("CHANOMA_TEST_CORES must be set with CHANOMA_TEST_DC_GAMES");
+    let root = PathBuf::from(
+        std::env::var_os("CHANOMA_TEST_DC_ROOT").expect("CHANOMA_TEST_DC_ROOT must be set with CHANOMA_TEST_DC_GAMES"),
+    );
+    let out = PathBuf::from(
+        std::env::var_os("CHANOMA_TEST_DC_OUT").expect("CHANOMA_TEST_DC_OUT must be set with CHANOMA_TEST_DC_GAMES"),
+    );
+    let _serial = CORE_SESSION.lock().unwrap_or_else(|e| e.into_inner());
+    let seconds: u64 = std::env::var("CHANOMA_TEST_DC_SECONDS").ok().and_then(|s| s.parse().ok()).unwrap_or(12);
+    let _ = env_logger::builder().is_test(true).filter_level(log::LevelFilter::Warn).try_init();
+    let system = aizome_chanoma::library::system("dreamcast").unwrap();
+    let core = dir.join("flycast_libretro.so");
+    let mut off = Vec::new();
+    let mut measured = 0usize;
+    let games = std::fs::read_to_string(list).unwrap();
+    for game in games.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        measured += 1;
+        let game = Path::new(game);
+        let name = game.file_stem().unwrap().to_string_lossy().into_owned();
+        let here = out.join(&name);
+        std::fs::create_dir_all(&here).unwrap();
+        let pads = Arc::new(Shared::default());
+        let launch = Launch {
+            core: CoreSource::Library(core.clone()),
+            game: game.to_owned(),
+            save_ram: here.join("game.srm"),
+            legacy_key: None,
+            state: here.join("game.state"),
+            picture: here.join("game.png"),
+            resume: true,
+            system_dir: out.join("system"),
+            bios: Vec::new(),
+            found_bios: aizome_chanoma::retro::bios::wanted(&aizome_chanoma::retro::bios::near(
+                game,
+                std::slice::from_ref(&root),
+            )),
+            save_dir: here.join("saves"),
+            players: system.players,
+            prefer: system.prefer.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect(),
+            screen_lines: 1080,
+            silent: true,
+            unpack_dir: here.join("unzipped"),
+            extensions: system.extensions,
+        };
+        let (tx, rx) = mpsc::channel();
+        let pace = Arc::new(Mutex::new(Pace::default()));
+        let measure = pace.clone();
+        let session = Session::start_observed(
+            launch,
+            None,
+            pads.clone(),
+            None,
+            move |e| {
+                let _ = tx.send(e);
+            },
+            move |run| {
+                let mut p = measure.lock().unwrap_or_else(|e| e.into_inner());
+                if !p.recording {
+                    return;
+                }
+                p.runs += 1;
+                let busy = run.elapsed.saturating_sub(run.video);
+                p.busy += busy;
+                p.longest = p.longest.max(busy);
+                p.handing += run.video;
+                if !run.fps.is_finite() || run.fps <= 0.0 || !run.sample_rate.is_finite() || run.sample_rate <= 0.0 {
+                    p.off_runs += 1;
+                    return;
+                }
+                let expected = run.sample_rate / run.fps;
+                let vblanks = run.audio_frames as f64 / expected;
+                p.vblanks += vblanks;
+                p.console_secs += run.audio_frames as f64 / run.sample_rate;
+                p.least_vblanks = Some(p.least_vblanks.map_or(vblanks, |m| m.min(vblanks)));
+                p.most_vblanks = p.most_vblanks.max(vblanks);
+                if !(0.80..=1.20).contains(&vblanks) {
+                    p.off_runs += 1;
+                }
+                if Duration::try_from_secs_f64(1.0 / run.fps).is_ok_and(|budget| busy > budget) {
+                    p.late += 1;
+                }
+            },
+        );
+        match rx.recv_timeout(Duration::from_secs(30)) {
+            Ok(Event::Started { .. }) => {}
+            other => panic!("{name} didn't start: {other:?}"),
+        }
+        let press = |pads: &Shared, seconds: u64| {
+            for i in 0..seconds {
+                let b = [Button::Start, Button::South][i as usize % 2];
+                pads.set(0, true, b.bit(), [0.0; 6]);
+                std::thread::sleep(Duration::from_millis(150));
+                pads.set(0, true, 0, [0.0; 6]);
+                std::thread::sleep(Duration::from_millis(850));
+            }
+        };
+        press(&pads, 4);
+        let since = {
+            let mut guard = pace.lock().unwrap_or_else(|e| e.into_inner());
+            guard.recording = true;
+            Instant::now()
+        };
+        press(&pads, seconds);
+        let (wall, p) = {
+            let mut guard = pace.lock().unwrap_or_else(|e| e.into_inner());
+            guard.recording = false;
+            (since.elapsed().as_secs_f64(), std::mem::take(&mut *guard))
+        };
+        session.stop(false);
+        for event in rx.try_iter() {
+            assert!(!matches!(event, Event::Failed(_) | Event::Stopped(_)), "{name}: {event:?}");
+        }
+        let per_run = p.vblanks / p.runs.max(1) as f64;
+        let speed = p.console_secs / wall;
+        let least = p.least_vblanks.unwrap_or(0.0);
+        let most = p.most_vblanks;
+        let busy = p.busy.as_secs_f64() * 1e3 / p.runs.max(1) as f64;
+        let longest = p.longest.as_secs_f64() * 1e3;
+        let handing = p.handing.as_secs_f64() * 1e3 / p.runs.max(1) as f64;
+        println!(
+            "{name}: {per_run:.3} vblanks a run ({least:.2}..={most:.2}, {} outside 0.80..=1.20), \
+             {speed:.3} × the clock, {} runs in {wall:.1} s, \
+             {busy:.1} ms in each (the longest {longest:.1}, {} longer than a vblank), \
+             and {handing:.1} ms taking its frame",
+            p.off_runs, p.runs, p.late,
+        );
+        if p.runs == 0 || !(0.98..=1.02).contains(&per_run) || !(0.95..=1.05).contains(&speed) || p.off_runs > 0 {
+            off.push(name);
+        }
+    }
+    assert!(measured > 0, "CHANOMA_TEST_DC_GAMES listed no games");
+    assert!(off.is_empty(), "these didn't keep the console's pace: {off:?}");
 }

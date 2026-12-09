@@ -1693,6 +1693,14 @@ fn a_program_failing_as_it_starts_keeps_its_pane_until_a_key() {
     h.send(Msg::Key(id, Arc::new(hotaru_core::input::KeyEvent::new(hotaru_core::input::Key::Character('q')))));
     assert!(h.program().tabs.is_empty());
     assert!(h.windows().is_empty());
+
+    // Non-modifier keys like ScrollLock still close a kept ended pane.
+    let mut h = Harness::new(Hotaru::preview());
+    let id = h.program().active_pane().unwrap().id;
+    h.send(Msg::Exited(id, "exit status: 3".into(), true));
+    h.send(Msg::Key(id, Arc::new(hotaru_core::input::KeyEvent::new(hotaru_core::input::Key::ScrollLock))));
+    assert!(h.program().tabs.is_empty());
+    assert!(h.windows().is_empty());
 }
 
 #[test]
@@ -2434,6 +2442,259 @@ fn window_menu_brings_the_terminal_forward_over_settings() {
     choose(&mut h, &mut shell, row);
     assert_eq!(h.program().active, first);
     assert_eq!(h.activations(terminal), before + 1);
+}
+
+#[test]
+fn modifier_press_in_scrollback_preserves_viewport_and_allows_copy_shortcut() {
+    use aizome_hotaru::settings::Action;
+    use aizome_kit::Vec2;
+    use aizome_kit::sidestep_ui::{Key, KeyEvent, KeyMetadata, Modifiers, PointerButton};
+    use hotaru_core::input as vt;
+
+    let mut command = PtyCommand::new(std::env::current_exe().unwrap());
+    command.args = ["--ignored", "--exact", "scrollback_modifier_child", "--nocapture", "--test-threads=1"]
+        .into_iter()
+        .map(Into::into)
+        .collect();
+    command.env.push(("HOTARU_SCROLLBACK_MODIFIER_CHILD".into(), "1".into()));
+
+    let mut app = keeping(command);
+    app.settings.keybindings.insert("super+s".into(), Action::Copy);
+
+    let mut h = Harness::new(app);
+    let win = h.window();
+    assert!(h.settle(Duration::from_secs(5), |app| {
+        app.active_pane().is_some_and(|pane| {
+            pane.snapshot.plain_text().contains("BOTTOM-READY") && pane.snapshot.modes.kitty_flags.0 == 31
+        })
+    }));
+    settle_grid(&mut h);
+    let id = h.program().active_pane().unwrap().id;
+
+    // Scroll back into history and select the top visible scrollback line with
+    // a real pointer triple-click.
+    h.send(Msg::Scroll(id, 40));
+    assert!(h.settle(Duration::from_secs(3), |app| {
+        let pane = app.active_pane().unwrap();
+        let text = pane.snapshot.plain_text();
+        pane.snapshot.position.first_row < pane.snapshot.position.history_rows
+            && !text.contains("BOTTOM-READY")
+            && text.contains("LINE-")
+    }));
+    settle_frame(&mut h);
+    let pane = h.program().active_pane().unwrap();
+    let scrolled_line = pane.snapshot.plain_text().lines().next().unwrap().to_string();
+    assert!(scrolled_line.starts_with("LINE-"), "unexpected top scrollback line: {scrolled_line:?}");
+    let scrolled_first_row = pane.snapshot.position.first_row;
+    assert!(scrolled_first_row < pane.snapshot.position.history_rows, "expected scrolled viewport before history_rows");
+    let metrics = pane.font_metrics().unwrap();
+    let origin = h.find_id(win, &format!("terminal-{id}")).unwrap().origin() + Vec2::new(10., 10.);
+    let line0 = origin + Vec2::new(metrics.cell_width(), metrics.cell_height() * 0.4);
+    h.press(win, line0, PointerButton::Left, 3);
+    h.release(win, line0, PointerButton::Left);
+    assert!(pump(&mut h, |h| h.platform.primary.as_deref() == Some(scrolled_line.as_str())));
+    assert!(h.program().active_pane().unwrap().selection.is_some(), "triple-click must select scrolled line");
+
+    // Pressing Super alone (evdev 125, as happens right before Super+S /
+    // Super+C), even with Kitty REPORT_ALL enabled, must deliver the modifier
+    // report to the child without snapping back to the bottom or clearing the
+    // selection. The child replies with an OSC 2 title update once it reads the
+    // exact Kitty sequence, giving a deterministic barrier after worker
+    // processing and frame publication.
+    let command_key = |pressed: bool| KeyEvent {
+        key: Key::Unidentified,
+        text: None,
+        pressed,
+        repeat: false,
+        code: 125,
+        modifiers: if pressed { Modifiers::NONE } else { Modifiers::SUPER },
+        composing: None,
+        native: Default::default(),
+    };
+    let before_down = Arc::clone(&h.program().active_pane().unwrap().snapshot);
+    h.key_event(win, command_key(true));
+    assert!(
+        h.settle(Duration::from_secs(5), |app| {
+            app.active_pane()
+                .is_some_and(|pane| pane.title == "SUPER-DOWN" && !Arc::ptr_eq(&pane.snapshot, &before_down))
+        }),
+        "child must receive Kitty Super press and publish a fresh frame"
+    );
+    let pane = h.program().active_pane().unwrap();
+    assert_eq!(pane.snapshot.position.first_row, scrolled_first_row, "Super must not jump to bottom");
+    assert!(pane.selection.is_some(), "Super must not clear the selection");
+
+    let shortcut_key = |code: u32, ch: char, pressed: bool| KeyEvent {
+        key: Key::Character(ch.to_string()),
+        text: None,
+        pressed,
+        repeat: false,
+        code,
+        modifiers: Modifiers::SUPER,
+        composing: None,
+        native: KeyMetadata {
+            keysym: ch as u32,
+            text: String::new(),
+            unshifted: Some(ch),
+            consumed_modifiers: Modifiers::NONE,
+        },
+    };
+
+    // Completing the custom Super+S copy shortcut copies the scrolled-back line
+    // without forwarding the letter to the PTY (real keycode + unshifted metadata
+    // would produce Kitty bytes and break the child's exact-read assertions if leaked).
+    h.key_event(win, shortcut_key(31, 's', true));
+    assert!(pump(&mut h, |h| h.platform.clipboard.as_deref() == Some(scrolled_line.as_str())));
+    let before_up = Arc::clone(&h.program().active_pane().unwrap().snapshot);
+    h.key_event(win, command_key(false));
+    assert!(
+        h.settle(Duration::from_secs(5), |app| {
+            app.active_pane().is_some_and(|pane| pane.title == "SUPER-UP" && !Arc::ptr_eq(&pane.snapshot, &before_up))
+        }),
+        "child must receive Kitty Super release and publish a fresh frame"
+    );
+    assert_eq!(
+        h.program().active_pane().unwrap().snapshot.position.first_row,
+        scrolled_first_row,
+        "copying in scrollback with custom Super+S must keep the scrolled viewport"
+    );
+
+    // Default Super+C also copies the same scrolled-back line after a bare Super press.
+    h.platform.clipboard = None;
+    let before_down2 = Arc::clone(&h.program().active_pane().unwrap().snapshot);
+    h.key_event(win, command_key(true));
+    assert!(h.settle(Duration::from_secs(5), |app| {
+        app.active_pane()
+            .is_some_and(|pane| pane.title == "SUPER-DOWN-2" && !Arc::ptr_eq(&pane.snapshot, &before_down2))
+    }));
+    assert_eq!(h.program().active_pane().unwrap().snapshot.position.first_row, scrolled_first_row);
+    h.key_event(win, shortcut_key(46, 'c', true));
+    assert!(pump(&mut h, |h| h.platform.clipboard.as_deref() == Some(scrolled_line.as_str())));
+    let before_up2 = Arc::clone(&h.program().active_pane().unwrap().snapshot);
+    h.key_event(win, command_key(false));
+    assert!(h.settle(Duration::from_secs(5), |app| {
+        app.active_pane().is_some_and(|pane| pane.title == "SUPER-UP-2" && !Arc::ptr_eq(&pane.snapshot, &before_up2))
+    }));
+    assert_eq!(h.program().active_pane().unwrap().snapshot.position.first_row, scrolled_first_row);
+
+    // An in-order scroll command confirms the PTY worker's scrollback offset
+    // stayed at scrolled_first_row rather than snapping to history_rows.
+    h.send(Msg::Scroll(id, 1));
+    assert!(h.settle(Duration::from_secs(3), |app| {
+        app.active_pane().is_some_and(|pane| pane.snapshot.position.first_row == scrolled_first_row - 1)
+    }));
+
+    // Actual typing sent to the PTY still jumps back to the bottom.
+    let typed_a = vt::KeyEvent {
+        key: vt::Key::Character('a'),
+        action: vt::KeyAction::Press,
+        text: "a".into(),
+        unshifted: Some('a'),
+        ..vt::KeyEvent::default()
+    };
+    h.send(Msg::Key(id, Arc::new(typed_a)));
+    assert!(h.settle(Duration::from_secs(3), |app| {
+        let pane = app.active_pane().unwrap();
+        pane.snapshot.position.first_row == pane.snapshot.position.history_rows
+            && pane.snapshot.plain_text().contains("BOTTOM-READY")
+    }));
+    assert!(h.settle(Duration::from_secs(5), |app| app.active_pane().is_some_and(|pane| pane.ended)));
+}
+
+/// Executed only as the child of the scrollback modifier regression above.
+#[test]
+#[ignore]
+fn scrollback_modifier_child() {
+    if std::env::var_os("HOTARU_SCROLLBACK_MODIFIER_CHILD").is_none() {
+        return;
+    }
+    use std::io::{Read, Write};
+    let mut attributes = std::mem::MaybeUninit::<libc::termios>::uninit();
+    // SAFETY: fd0 is this isolated fixture's PTY; tcgetattr initializes termios.
+    assert_eq!(unsafe { libc::tcgetattr(0, attributes.as_mut_ptr()) }, 0);
+    let mut attributes = unsafe { attributes.assume_init() };
+    unsafe {
+        libc::cfmakeraw(&mut attributes);
+    }
+    assert_eq!(unsafe { libc::tcsetattr(0, libc::TCSANOW, &attributes) }, 0);
+
+    let mut out = std::io::stdout();
+    let mut initial = String::from("\x1b[>31u");
+    for i in 0..80 {
+        initial.push_str(&format!("LINE-{i:03}\r\n"));
+    }
+    initial.push_str("BOTTOM-READY\r\n");
+    out.write_all(initial.as_bytes()).unwrap();
+    out.flush().unwrap();
+
+    let mut stdin = std::io::stdin();
+    for (expected, title) in [
+        (&b"\x1b[57444u"[..], "SUPER-DOWN"),
+        (&b"\x1b[57444;9:3u"[..], "SUPER-UP"),
+        (&b"\x1b[57444u"[..], "SUPER-DOWN-2"),
+        (&b"\x1b[57444;9:3u"[..], "SUPER-UP-2"),
+    ] {
+        let mut buf = vec![0u8; expected.len()];
+        stdin.read_exact(&mut buf).unwrap();
+        assert_eq!(buf, expected);
+        write!(out, "\x1b]2;{title}\x07").unwrap();
+        out.flush().unwrap();
+    }
+    // Wait for the final typed 'a' (`\x1b[97;;97u` under KittyFlags(31)).
+    let mut final_buf = [0u8; 9];
+    stdin.read_exact(&mut final_buf).unwrap();
+    assert_eq!(&final_buf, b"\x1b[97;;97u");
+}
+
+#[test]
+fn non_typing_and_dead_keys_preserve_selection_until_committed() {
+    use aizome_kit::Vec2;
+    use aizome_kit::sidestep_ui::PointerButton;
+    use hotaru_core::input as vt;
+
+    let mut h = Harness::new(Hotaru::preview());
+    let win = h.window();
+    settle_frame(&mut h);
+    let id = h.program().active_pane().unwrap().id;
+    let pane = h.program().active_pane().unwrap();
+    let metrics = pane.font_metrics().unwrap();
+    let origin = h.find_id(win, &format!("terminal-{id}")).unwrap().origin() + Vec2::new(10., 10.);
+    let line0 = origin + Vec2::new(metrics.cell_width(), metrics.cell_height() * 0.4);
+    h.press(win, line0, PointerButton::Left, 3);
+    h.release(win, line0, PointerButton::Left);
+    assert!(h.program().active_pane().unwrap().selection.is_some());
+
+    for event in [
+        vt::KeyEvent::new(vt::Key::CapsLock),
+        vt::KeyEvent::new(vt::Key::NumLock),
+        vt::KeyEvent::new(vt::Key::ScrollLock),
+        vt::KeyEvent::new(vt::Key::Unidentified),
+        vt::KeyEvent {
+            key: vt::Key::Character('\''),
+            action: vt::KeyAction::Press,
+            composing: true,
+            ..vt::KeyEvent::default()
+        },
+    ] {
+        h.send(Msg::Key(id, Arc::new(event.clone())));
+        assert!(
+            h.program().active_pane().unwrap().selection.is_some(),
+            "non-typing key {event:?} must preserve selection"
+        );
+    }
+
+    let committed = vt::KeyEvent {
+        key: vt::Key::Character('e'),
+        action: vt::KeyAction::Press,
+        text: "é".into(),
+        composing: false,
+        ..vt::KeyEvent::default()
+    };
+    h.send(Msg::Key(id, Arc::new(committed)));
+    assert!(
+        h.program().active_pane().unwrap().selection.is_none(),
+        "committed composed character must clear selection"
+    );
 }
 
 fn tab_for(h: &Harness<Hotaru>, pane: PaneId) -> TabId {

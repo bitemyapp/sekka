@@ -515,6 +515,7 @@ pub struct Seen {
 pub enum Cmd {
     Map,
     Title(String),
+    AppId(String),
     Color(u32),
     Fullscreen(bool, Option<usize>),
     /// Requests fullscreen and immediately commits the held first frame before
@@ -715,6 +716,9 @@ fn run_client(stream: UnixStream, spec: Spec, rx: Receiver<Cmd>, seen: Arc<Mutex
                 Cmd::Map => app.spec.defer_mapping = false,
                 Cmd::Title(t) => {
                     app.toplevel.as_ref().unwrap().set_title(t);
+                }
+                Cmd::AppId(id) => {
+                    app.toplevel.as_ref().unwrap().set_app_id(id);
                 }
                 Cmd::Color(c) => {
                     app.spec.color = c;

@@ -601,6 +601,24 @@ impl Widget for ContainerWidget {
         if self.style.floating { 3.0 } else { 0.0 }
     }
 
+    fn edges(&self) -> Padding {
+        let s = &self.style;
+        if s.floating {
+            // An edge all round, the highlight inside the top one.
+            return Padding { top: 2.0, ..Padding::all(1.0) };
+        }
+        let none = Sides { top: false, right: false, bottom: false, left: false };
+        let sides = s.edge.map_or(none, |(_, sides)| sides);
+        let line = |on: bool| if on { 1.0 } else { 0.0 };
+        Padding {
+            // The bevel is the line inside the top edge, or the top.
+            top: line(sides.top) + line(s.bevel),
+            right: line(sides.right),
+            bottom: line(sides.bottom),
+            left: line(sides.left),
+        }
+    }
+
     fn semantics(&self) -> Option<Semantics> {
         self.style.role.map(|role| Semantics { role, ..Default::default() })
     }
