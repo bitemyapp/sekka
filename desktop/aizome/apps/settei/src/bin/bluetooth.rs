@@ -117,45 +117,59 @@ fn abort_unprepared(
     choice: Choice,
     source: String,
     before: Option<&Pairings>,
-    boot_id: Option<&str>,
+    invocation_id: Option<&str>,
     reason: &str,
 ) -> Result<(), String> {
     // Remove any published config so bluetoothd reads the system's main.conf,
     // seal PAIRINGS so an unstarted or unprepared run can never vouch for new
     // bonds, and record Why::Unprepared in RUNNING.
-    let _ = std::fs::remove_file(paths.config);
-    let mut pairings = privacy::decide_with_boot(choice, "", paths.storage, before, boot_id).pairings;
+    let mut cleanup_err = None;
+    match std::fs::remove_file(paths.config) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => cleanup_err = Some(format!("removing {}: {e}", paths.config.display())),
+    }
+    let mut pairings = privacy::decide_for_invocation(choice, "", paths.storage, before, invocation_id).pairings;
     pairings.privacy = None;
-    pairings.boot_id = None;
-    let _ = write(paths.pairings, &pairings.to_toml(), 0o600);
+    pairings.invocation_id = None;
+    if let Err(e) = write(paths.pairings, &pairings.to_toml(), 0o600) {
+        eprintln!("warning: could not seal {}: {e}", paths.pairings.display());
+    }
     let running = Running {
         privacy: false,
         why: Why::Unprepared,
         choice,
         main_conf: source,
         main_conf_hash: None,
-        unkeyed_devices: Vec::new(),
+        invocation_id: invocation_id.map(str::to_owned),
+        unkeyed_devices: None,
+        known_devices: None,
     };
-    let _ = write(paths.running, &running.to_toml(), 0o644);
-    Err(format!("{reason}: {}", words(false, Why::Unprepared)))
+    if let Err(e) = write(paths.running, &running.to_toml(), 0o644) {
+        eprintln!("warning: could not record {}: {e}", paths.running.display());
+    }
+    match cleanup_err {
+        Some(ce) => Err(format!("{reason} (cleanup failed: {ce}): {}", words(false, Why::Unprepared))),
+        None => Err(format!("{reason}: {}", words(false, Why::Unprepared))),
+    }
 }
 
 fn prepare() -> Result<(), String> {
-    prepare_with(&HelperPaths::system(), privacy::current_boot_id().as_deref())
+    prepare_with(&HelperPaths::system(), privacy::current_invocation_id().as_deref())
 }
 
-fn prepare_with(paths: &HelperPaths<'_>, boot_id: Option<&str>) -> Result<(), String> {
+fn prepare_with(paths: &HelperPaths<'_>, invocation_id: Option<&str>) -> Result<(), String> {
     let source = std::fs::canonicalize(paths.main_conf).map(|p| p.display().to_string()).unwrap_or_default();
     let choice = Choice::read_from(paths.choice);
     let before = Pairings::read_from(paths.pairings);
     let main_conf = match privacy::read_main_conf(paths.main_conf) {
         Ok(text) => text,
-        Err(e) => return abort_unprepared(paths, choice, source, before.as_ref(), boot_id, &e),
+        Err(e) => return abort_unprepared(paths, choice, source, before.as_ref(), invocation_id, &e),
     };
     if let Err(e) = privacy::parse_system_privacy(&main_conf) {
-        return abort_unprepared(paths, choice, source, before.as_ref(), boot_id, &e);
+        return abort_unprepared(paths, choice, source, before.as_ref(), invocation_id, &e);
     }
-    let decision = privacy::decide_with_boot(choice, &main_conf, paths.storage, before.as_ref(), boot_id);
+    let decision = privacy::decide_for_invocation(choice, &main_conf, paths.storage, before.as_ref(), invocation_id);
     let (on, why) = (decision.privacy, decision.why);
     let config = if why == Why::System { main_conf.clone() } else { privacy::render(&main_conf, on) };
     let running = Running {
@@ -164,38 +178,42 @@ fn prepare_with(paths: &HelperPaths<'_>, boot_id: Option<&str>) -> Result<(), St
         choice,
         main_conf: source.clone(),
         main_conf_hash: Some(privacy::content_hash(&main_conf)),
+        invocation_id: invocation_id.map(str::to_owned),
         unkeyed_devices: decision.unkeyed_devices,
+        known_devices: decision.known_devices,
     };
     // Persist the ledger and running state BEFORE publishing the bind-mounted
     // runtime main.conf so a write failure never starts bluetoothd with a mode
     // that contradicts the ledger.
     if let Err(e) = write(paths.pairings, &decision.pairings.to_toml(), 0o600) {
-        return abort_unprepared(paths, choice, source, before.as_ref(), boot_id, &e);
+        return abort_unprepared(paths, choice, source, before.as_ref(), invocation_id, &e);
     }
     if let Err(e) = write(paths.running, &running.to_toml(), 0o644) {
-        return abort_unprepared(paths, choice, source, before.as_ref(), boot_id, &e);
+        return abort_unprepared(paths, choice, source, before.as_ref(), invocation_id, &e);
     }
     // Root's alone: the system's may hold a secret (a CSIS SIRK, say).
     if let Err(e) = write(paths.config, &config, 0o600) {
-        return abort_unprepared(paths, choice, source, before.as_ref(), boot_id, &e);
+        return abort_unprepared(paths, choice, source, before.as_ref(), invocation_id, &e);
     }
     eprintln!("{}", words(on, why));
     Ok(())
 }
 
 fn finish() -> Result<(), String> {
-    finish_with(&HelperPaths::system(), privacy::current_boot_id().as_deref())
+    finish_with(&HelperPaths::system(), privacy::current_invocation_id().as_deref())
 }
 
-fn finish_with(paths: &HelperPaths<'_>, boot_id: Option<&str>) -> Result<(), String> {
+fn finish_with(paths: &HelperPaths<'_>, invocation_id: Option<&str>) -> Result<(), String> {
     let before = Pairings::read_from(paths.pairings);
-    let running_privacy = Running::read_from(paths.running)
-        .filter(|r| r.why != Why::Unprepared)
+    let running = Running::read_from(paths.running);
+    let running_privacy = running
+        .as_ref()
+        .filter(|r| r.why != Why::Unprepared && invocation_id.is_some() && r.invocation_id.as_deref() == invocation_id)
         .map(|r| r.privacy);
     if before.is_none() && running_privacy.is_none() {
         return Ok(());
     }
-    let sealed = privacy::seal(paths.storage, before.as_ref(), running_privacy, boot_id);
+    let sealed = privacy::seal(paths.storage, before.as_ref(), running_privacy, invocation_id);
     write(paths.pairings, &sealed.to_toml(), 0o600)
 }
 
@@ -281,17 +299,20 @@ mod tests {
         let choice = dir.join("choice");
         let pairings = dir.join("pairings.toml");
         let running = dir.join("state.toml");
-        // Seed a positive ledger from a prior managed run.
+        // Seed a positive ledger from a prior managed invocation.
         let prior = Pairings {
             privacy: Some(true),
-            boot_id: Some("boot-1".into()),
+            invocation_id: Some("inv-1".into()),
             ..Pairings::default()
         };
         std::fs::write(&pairings, prior.to_toml()).unwrap();
 
-        // Case 1: CONFIG write fails (target is an existing directory).
-        let bad_config = dir.join("bad-config");
-        std::fs::create_dir_all(&bad_config).unwrap();
+        // Case 1: CONFIG write fails because its parent cannot be created (a regular
+        // file stands in for the parent directory). Verify CONFIG does not exist,
+        // RUNNING records Unprepared, and PAIRINGS is sealed to privacy=None.
+        let blocking_file = dir.join("not-a-dir");
+        std::fs::write(&blocking_file, "").unwrap();
+        let bad_config = blocking_file.join("main.conf");
         let paths = HelperPaths {
             main_conf: &main_conf,
             choice: &choice,
@@ -300,15 +321,15 @@ mod tests {
             config: &bad_config,
             running: &running,
         };
-        assert!(prepare_with(&paths, Some("boot-1")).is_err());
+        assert!(prepare_with(&paths, Some("inv-2")).is_err());
+        assert!(!bad_config.exists());
         assert_eq!(Running::read_from(&running).unwrap().why, Why::Unprepared);
         assert_eq!(Pairings::read_from(&pairings).unwrap().privacy, None);
 
         // Case 2: PAIRINGS write fails while a stale CONFIG existed beforehand.
         let good_config = dir.join("run-main.conf");
         std::fs::write(&good_config, "[General]\nPrivacy=off\n").unwrap();
-        let bad_pairings = dir.join("bad-pairings-dir");
-        std::fs::create_dir_all(&bad_pairings).unwrap();
+        let bad_pairings = blocking_file.join("pairings.toml");
         let paths2 = HelperPaths {
             main_conf: &main_conf,
             choice: &choice,
@@ -317,11 +338,12 @@ mod tests {
             config: &good_config,
             running: &running,
         };
-        assert!(prepare_with(&paths2, Some("boot-1")).is_err());
+        assert!(prepare_with(&paths2, Some("inv-2")).is_err());
         assert!(!good_config.exists(), "stale runtime main.conf must be removed on failure");
         assert_eq!(Running::read_from(&running).unwrap().why, Why::Unprepared);
 
-        // Case 3: Successful prepare followed by pairing and finish_with seals the ledger.
+        // Case 3: Successful prepare followed by pairing (real 16-byte LTK + IRK)
+        // and finish_with for the matching invocation seals the ledger with credit.
         let paths3 = HelperPaths {
             main_conf: &main_conf,
             choice: &choice,
@@ -330,7 +352,7 @@ mod tests {
             config: &good_config,
             running: &running,
         };
-        prepare_with(&paths3, Some("boot-1")).unwrap();
+        prepare_with(&paths3, Some("inv-3")).unwrap();
         assert!(good_config.exists());
         let adapter = storage.join("A8:7E:EA:4C:19:D1");
         std::fs::create_dir_all(adapter.join("F4:4E:FD:2A:03:6F")).unwrap();
@@ -339,11 +361,15 @@ mod tests {
             "[General]\nIdentityResolvingKey=00112233445566778899AABBCCDDEEFF\n",
         )
         .unwrap();
-        std::fs::write(adapter.join("F4:4E:FD:2A:03:6F").join("info"), "[LongTermKey]\nKey=AABB\n").unwrap();
-        finish_with(&paths3, Some("boot-1")).unwrap();
+        std::fs::write(
+            adapter.join("F4:4E:FD:2A:03:6F").join("info"),
+            "[LongTermKey]\nKey=AABBCCDDEEFF00112233445566778899\n",
+        )
+        .unwrap();
+        finish_with(&paths3, Some("inv-3")).unwrap();
         let sealed = Pairings::read_from(&pairings).unwrap();
         assert_eq!(sealed.privacy, None);
-        assert_eq!(sealed.boot_id, None);
+        assert_eq!(sealed.invocation_id, None);
         assert_eq!(sealed.keyed.len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }

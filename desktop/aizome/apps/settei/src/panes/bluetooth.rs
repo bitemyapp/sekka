@@ -219,6 +219,7 @@ fn battery_icon(level: u8) -> Icon {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Prompt {
     pub id: u64,
+    pub generation: u64,
     pub device: String,
     pub name: String,
     pub request: PairingRequest,
@@ -260,8 +261,9 @@ pub enum Msg {
     /// Look again at what bluetoothd runs with (an update may change it
     /// while the pane shows).
     PrivacyCheck,
-    /// A request to be discoverable or to look for devices ended.
-    Looked(Result<(), Error>),
+    /// A request to be discoverable or to look for devices ended (tagged with
+    /// the pane visit / adapter round that issued it).
+    Looked(u64, Result<(), Error>),
     /// Ask again after one failed.
     LookAgain,
 }
@@ -276,7 +278,8 @@ pub struct Bluetooth {
     /// Devices being paired, connected or disconnected.
     busy: HashSet<String>,
     prompt: Option<Prompt>,
-    responders: Arc<Mutex<HashMap<u64, Responder>>>,
+    responders: Arc<Mutex<HashMap<u64, (u64, Responder)>>>,
+    prompt_counter: Arc<std::sync::atomic::AtomicU64>,
     next_prompt: u64,
     /// Adapters where this pane started discovery (released on switch or hide).
     discovering_adapters: HashSet<String>,
@@ -288,8 +291,13 @@ pub struct Bluetooth {
     seen_generation: u64,
     /// The pane shows.
     showing: bool,
+    /// Monotonic token incremented on hide, adapter switch, and BlueZ restart
+    /// so stale discovery completions cannot mutate current backoff state.
+    look_visit: u64,
     /// Requests to be discoverable and to look for devices still out.
     look_pending: usize,
+    /// Whether any request in the current discovery round failed.
+    look_round_failed: bool,
     /// Rounds of them that failed in a row (BlueZ starting, say): the next
     /// waits longer.
     look_failures: u32,
@@ -307,6 +315,9 @@ pub struct Bluetooth {
     privacy_busy: bool,
     /// Bluetooth is restarting from here.
     restarting: bool,
+    /// Captured at `Msg::Restart` so `PrivacyCheck` rewriting `state.toml`
+    /// mid-restart does not swap the warning subtitle back to "Devices reconnect".
+    restarting_turns_on: bool,
     /// The pane caught up with BlueZ's return since the restart from here
     /// began: the restart's end doesn't do it again.
     caught_up: bool,
@@ -323,6 +334,7 @@ impl Default for Bluetooth {
             busy: HashSet::new(),
             prompt: None,
             responders: Arc::new(Mutex::new(HashMap::new())),
+            prompt_counter: Arc::new(std::sync::atomic::AtomicU64::new(1_000)),
             next_prompt: 1,
             discovering_adapters: HashSet::new(),
             discoverable_adapters: HashSet::new(),
@@ -330,13 +342,16 @@ impl Default for Bluetooth {
             agent_generation: None,
             seen_generation: 0,
             showing: false,
+            look_visit: 0,
             look_pending: 0,
+            look_round_failed: false,
             look_failures: 0,
             look_retry_after: None,
             look_retry_timer: None,
             privacy: None,
             privacy_busy: false,
             restarting: false,
+            restarting_turns_on: false,
             caught_up: false,
             privacy_timer: None,
         }
@@ -400,6 +415,9 @@ impl Bluetooth {
             || self.discoverable_adapters.iter().any(|p| active_path != Some(p.as_str()));
         if switched {
             self.release_adapters(cx, active_path);
+            self.look_visit = self.look_visit.wrapping_add(1);
+            self.look_pending = 0;
+            self.look_round_failed = false;
             self.clear_look_retry(cx);
         }
         let Some(a) = active else { return };
@@ -420,9 +438,14 @@ impl Bluetooth {
             self.discovering_adapters.insert(a.path.clone());
             asked.push(b.start_discovery(&a.path));
         }
+        if asked.is_empty() {
+            return;
+        }
+        let visit = self.look_visit;
         self.look_pending = asked.len();
+        self.look_round_failed = false;
         for t in asked {
-            cx.wait(t, Msg::Looked);
+            cx.wait(t, move |r| Msg::Looked(visit, r));
         }
     }
 
@@ -435,14 +458,15 @@ impl Bluetooth {
         }
         let tx = cx.stream();
         let responders = self.responders.clone();
-        let counter = Arc::new(std::sync::atomic::AtomicU64::new(1_000));
+        let counter = self.prompt_counter.clone();
         // On the agent's own thread: BlueZ can take seconds to answer,
         // and the window must keep moving and drawing meanwhile.
         let registered = b.register_agent(move |p: PairingPrompt| {
             let id = counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            responders.lock().unwrap_or_else(|e| e.into_inner()).insert(id, p.responder);
+            responders.lock().unwrap_or_else(|e| e.into_inner()).insert(id, (generation, p.responder));
             tx.send(Msg::Prompted(Prompt {
                 id,
+                generation,
                 device: p.device,
                 name: p.name,
                 request: p.request,
@@ -469,12 +493,17 @@ impl Bluetooth {
         }
     }
 
-    /// BlueZ started again (from here, or elsewhere): it forgot the agent,
-    /// discoverability, and discovery. Re-register for the new generation and
-    /// resume looking for devices.
+    /// BlueZ started again (from here, or elsewhere): invalidate any stale
+    /// pairing prompt from the prior daemon, re-register the agent for the new
+    /// generation, and resume looking for devices.
     fn bluez_back(&mut self, cx: &mut PaneCx<Msg>, generation: u64) {
         self.seen_generation = generation;
         self.caught_up = true;
+        self.close_prompt(None, cx);
+        self.responders.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.look_visit = self.look_visit.wrapping_add(1);
+        self.look_pending = 0;
+        self.look_round_failed = false;
         self.clear_look_retry(cx);
         self.read_privacy();
         if !self.showing {
@@ -502,7 +531,13 @@ impl Bluetooth {
     fn answer(&mut self, accept: bool, cx: &mut PaneCx<Msg>) {
         let Some(p) = self.prompt.take() else { return };
         cx.close_sheet();
-        let responder = self.responders.lock().unwrap_or_else(|e| e.into_inner()).remove(&p.id);
+        let responder = self
+            .responders
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&p.id)
+            .filter(|(generation, _)| *generation == p.generation)
+            .map(|(_, r)| r);
         // A code only shown, cancelled: BlueZ is told to stop pairing.
         if !accept && is_display(&p.request) {
             let t = self.bt.cancel_pairing(&p.device);
@@ -650,6 +685,9 @@ impl Pane for Bluetooth {
 
     fn hidden(&mut self, cx: &mut PaneCx<Msg>) {
         self.showing = false;
+        self.look_visit = self.look_visit.wrapping_add(1);
+        self.look_pending = 0;
+        self.look_round_failed = false;
         if let Some(t) = self.privacy_timer.take() {
             cx.cancel(t);
         }
@@ -712,6 +750,7 @@ impl Pane for Bluetooth {
                         self.next_prompt += 1;
                         cx.send(Msg::Prompted(Prompt {
                             id,
+                            generation: 1,
                             device: d,
                             name,
                             request: PairingRequest::Confirm(482_913),
@@ -756,6 +795,10 @@ impl Pane for Bluetooth {
                 self.act(cx, "Couldn't forget it", "", t);
             }
             Msg::Prompted(p) => {
+                if matches!(self.bt, Bt::Live(_)) && p.generation != self.seen_generation {
+                    self.responders.lock().unwrap_or_else(|e| e.into_inner()).remove(&p.id);
+                    return;
+                }
                 if p.request == PairingRequest::Cancelled {
                     // BlueZ gave up (the agent names the device it asked
                     // about; none closes whatever shows). A pairing of ours
@@ -808,13 +851,17 @@ impl Pane for Bluetooth {
                 if self.privacy_busy || self.restarting {
                     return;
                 }
-                let choice = self
-                    .privacy
-                    .as_ref()
-                    .and_then(|s| s.running.as_ref())
-                    .filter(|r| !r.privacy)
-                    .map(|r| r.choice)
-                    .unwrap_or(Choice::Off);
+                // Only return to Automatic when Automatic itself is why
+                // privacy is currently off (and isn't already ready to turn it
+                // on); otherwise write explicit Off so "Keep Off" never leaves
+                // Bluetooth about to turn privacy on.
+                let restore_automatic = self.privacy.as_ref().is_some_and(|s| {
+                    !s.automatic_ready
+                        && s.running
+                            .as_ref()
+                            .is_some_and(|r| !r.privacy && r.choice == Choice::Automatic && r.why == Why::EarlierPairings)
+                });
+                let choice = if restore_automatic { Choice::Automatic } else { Choice::Off };
                 self.privacy_busy = true;
                 let t = match &self.bt {
                     Bt::Live(_) => privacy::change(&cx.wake(), privacy::Change::Set(choice)),
@@ -840,6 +887,7 @@ impl Pane for Bluetooth {
                 if self.privacy_busy || self.restarting {
                     return;
                 }
+                self.restarting_turns_on = self.privacy.as_ref().is_some_and(Status::restart_turns_on);
                 self.restarting = true;
                 self.caught_up = false;
                 let t = match &self.bt {
@@ -850,6 +898,7 @@ impl Pane for Bluetooth {
             }
             Msg::Restarted(result) => {
                 self.restarting = false;
+                self.restarting_turns_on = false;
                 match result {
                     // Unless BlueZ's return was seen already (it may not be:
                     // gone and back between two looks).
@@ -872,7 +921,9 @@ impl Pane for Bluetooth {
                                 choice: s.choice,
                                 main_conf: String::new(),
                                 main_conf_hash: None,
-                                unkeyed_devices: Vec::new(),
+                                invocation_id: None,
+                                unkeyed_devices: Some(Vec::new()),
+                                known_devices: Some(Vec::new()),
                             };
                             self.privacy = Some(Status::new(Some(running), s.choice, s.system, None));
                         }
@@ -884,18 +935,26 @@ impl Pane for Bluetooth {
             Msg::PrivacyCheck => self.read_privacy(),
             // What changed comes from BlueZ. One that failed is asked
             // again later: no signal may come to say BlueZ is ready.
-            Msg::Looked(result) => {
+            Msg::Looked(visit, result) => {
+                if visit != self.look_visit || !self.showing {
+                    return;
+                }
                 self.look_pending = self.look_pending.saturating_sub(1);
-                match result {
-                    Ok(()) => self.clear_look_retry(cx),
-                    Err(e) => {
-                        log::info!("Bluetooth discovery: {e}");
+                if let Err(e) = result {
+                    log::info!("Bluetooth discovery: {e}");
+                    self.look_round_failed = true;
+                }
+                if self.look_pending == 0 {
+                    if self.look_round_failed {
+                        self.look_round_failed = false;
                         if self.look_retry_timer.is_none() {
                             let wait = Duration::from_secs(1 << self.look_failures.min(3));
                             self.look_failures += 1;
                             self.look_retry_after = Some(Instant::now() + wait);
                             self.look_retry_timer = Some(cx.after(wait, Msg::LookAgain));
                         }
+                    } else {
+                        self.clear_look_retry(cx);
                     }
                 }
             }
@@ -930,7 +989,7 @@ impl Pane for Bluetooth {
     fn view(&self, vcx: &ViewCx) -> Element<Msg> {
         let state = self.bt.snapshot();
         if matches!(self.bt, Bt::Live(_)) && !state.available && self.restarting {
-            let subtitle = if self.privacy.as_ref().is_some_and(Status::restart_turns_on) {
+            let subtitle = if self.restarting_turns_on {
                 "Devices paired while privacy was off may need to be paired again."
             } else {
                 "Devices reconnect in a moment."
@@ -938,17 +997,32 @@ impl Pane for Bluetooth {
             return form::page(vec![form::heading("Restarting Bluetooth…", subtitle)]);
         }
         if matches!(self.bt, Bt::Live(_)) && !state.available {
-            let mut items = vec![
-                form::heading("Bluetooth isn't available", "BlueZ, the Bluetooth service, isn't running."),
-                form::note("On NixOS it's turned on with hardware.bluetooth.enable = true."),
-            ];
             if let Some(s) = &self.privacy {
+                let mut items = vec![form::heading(
+                    "Bluetooth isn't running",
+                    "Restart Bluetooth to reconnect your devices.",
+                )];
                 if s.restart.is_some() {
                     items.push(vcx.section("", vec![restart_card(self, &state, s)]));
+                } else {
+                    items.push(vcx.section(
+                        "",
+                        vec![form::row(
+                            "Bluetooth service",
+                            button("Restart Bluetooth")
+                                .primary()
+                                .on_press(Msg::Restart)
+                                .enabled(!self.privacy_busy && !self.restarting),
+                        )],
+                    ));
                 }
                 items.push(vcx.section("", vec![privacy_row(self, s)]));
+                return form::page(items);
             }
-            return form::page(items);
+            return form::page(vec![
+                form::heading("Bluetooth isn't available", "BlueZ, the Bluetooth service, isn't running."),
+                form::note("On NixOS it's turned on with hardware.bluetooth.enable = true."),
+            ]);
         }
         let Some(adapter) = shown_adapter(&state, self.pinned.as_deref()) else {
             return form::page(vec![form::heading(
@@ -1106,8 +1180,13 @@ fn privacy_row(p: &Bluetooth, s: &Status) -> Row<Msg> {
     let mut r = form::row("Privacy", toggle(on).on_toggle(Msg::Privacy).enabled(!p.privacy_busy && !p.restarting))
         .help(PRIVACY)
         .entry("privacy");
-    // Off by itself: why, since a controller won't pair.
-    if s.choice == Choice::Automatic && s.running.as_ref().is_some_and(|r| r.why == Why::EarlierPairings) {
+    // Off by itself: why, since a controller won't pair (only while it would
+    // still stay off; once the unkeyed pairings are gone, the restart card
+    // explains that privacy is ready to turn on).
+    if !s.automatic_ready
+        && s.choice == Choice::Automatic
+        && s.running.as_ref().is_some_and(|r| r.why == Why::EarlierPairings)
+    {
         r = r.detail("Off, so that devices paired before keep connecting");
     }
     r
@@ -1126,16 +1205,10 @@ fn restart_card(p: &Bluetooth, state: &BluetoothState, s: &Status) -> Row<Msg> {
         spinner(14.0)
     } else if turns_on {
         let mut buttons = row![].spacing(8.0).align(Align::Center);
-        if s.choice == Choice::On && s.system.is_none() {
+        if (s.choice == Choice::On || s.automatic_ready) && s.system.is_none() && !s.system_unknown {
             buttons = buttons.push(button("Keep Off").on_press(Msg::PrivacyCancel).enabled(can_act));
         }
-        buttons = buttons.push(
-            button("Restart Bluetooth")
-                .primary()
-                .on_press(Msg::Restart)
-                .enabled(can_act)
-                .tooltip("Restarting the computer turns privacy on too."),
-        );
+        buttons = buttons.push(button("Restart Bluetooth").primary().on_press(Msg::Restart).enabled(can_act));
         buttons.into()
     } else {
         button("Restart Bluetooth")
@@ -1177,41 +1250,43 @@ fn join_names(names: &[&str]) -> String {
 /// The restart card's title and words: the warning for whatever turns
 /// privacy on, the switch or an update.
 fn restart_words(state: &BluetoothState, s: &Status) -> (&'static str, String) {
+    const GENERIC_WARNING: &str = "Devices paired while it was off may stop connecting until they're forgotten and \
+                                   paired again. If that includes your keyboard or mouse, keep another one at hand. \
+                                   Restarting the computer turns privacy on too.";
     match s.restart {
         _ if s.restart_turns_on() => {
-            let body = if let Some(r) = s.running.as_ref().filter(|r| r.why != Why::Unprepared && !s.system_unknown) {
-                if r.unkeyed_devices.is_empty() {
+            let body = if state.available
+                && let Some(r) = s.running.as_ref().filter(|r| r.why != Why::Unprepared && !s.system_unknown)
+                && let (Some(unkeyed), Some(known)) = (&r.unkeyed_devices, &r.known_devices)
+            {
+                let affected: Vec<&Device> = state
+                    .paired()
+                    .filter(|d| {
+                        let in_unkeyed = unkeyed.iter().any(|a| a.eq_ignore_ascii_case(&d.address));
+                        let newly_paired =
+                            !r.privacy && !known.iter().any(|a| a.eq_ignore_ascii_case(&d.address));
+                        in_unkeyed || newly_paired
+                    })
+                    .collect();
+                if affected.is_empty() {
                     "No currently paired LE devices lack the key, so your paired devices should reconnect after \
-                     Bluetooth restarts."
+                     Bluetooth restarts. Restarting the computer turns privacy on too."
                         .into()
                 } else {
-                    let matched: Vec<&Device> = r
-                        .unkeyed_devices
+                    let names: Vec<&str> = affected.iter().map(|d| d.name.as_str()).collect();
+                    let list = join_names(&names);
+                    let verb = if affected.len() == 1 { "was" } else { "were" };
+                    let has_input = affected
                         .iter()
-                        .filter_map(|addr| state.paired().find(|d| d.address.eq_ignore_ascii_case(addr)))
-                        .collect();
-                    if matched.len() == r.unkeyed_devices.len() && !matched.is_empty() {
-                        let names: Vec<&str> = matched.iter().map(|d| d.name.as_str()).collect();
-                        let list = join_names(&names);
-                        let verb = if matched.len() == 1 { "was" } else { "were" };
-                        let has_input = matched
-                            .iter()
-                            .any(|d| matches!(d.kind, DeviceKind::Keyboard | DeviceKind::Mouse | DeviceKind::Other));
-                        let extra = if has_input { " Keep another keyboard or mouse at hand." } else { "" };
-                        format!(
-                            "{list} {verb} paired while privacy was off and may need to be forgotten and paired \
-                             again.{extra}"
-                        )
-                    } else {
-                        "Devices paired while it was off may stop connecting until they're forgotten and paired \
-                         again. If that includes your keyboard or mouse, keep another one at hand."
-                            .into()
-                    }
+                        .any(|d| matches!(d.kind, DeviceKind::Keyboard | DeviceKind::Mouse | DeviceKind::Other));
+                    let extra = if has_input { " Keep another keyboard or mouse at hand." } else { "" };
+                    format!(
+                        "{list} {verb} paired while privacy was off and may need to be forgotten and paired \
+                         again.{extra} Restarting the computer turns privacy on too."
+                    )
                 }
             } else {
-                "Devices paired while it was off may stop connecting until they're forgotten and paired again. If \
-                 that includes your keyboard or mouse, keep another one at hand."
-                    .into()
+                GENERIC_WARNING.into()
             };
             ("Restart Bluetooth to turn privacy on", body)
         }
@@ -1229,21 +1304,31 @@ fn restart_words(state: &BluetoothState, s: &Status) -> (&'static str, String) {
     }
 }
 
-fn status(d: &Device) -> String {
+fn status(d: &Device, needs_repair: bool) -> String {
     let mut s = if d.connected { "Connected".to_owned() } else { "Not connected".to_owned() };
     if let Some(b) = d.battery {
         s.push_str(&format!(" · {b}%"));
+    }
+    if needs_repair {
+        s.push_str(" · Pair again to use with privacy on");
     }
     s
 }
 
 fn device_row(p: &Bluetooth, d: &Device) -> Row<Msg> {
     let busy = p.busy.contains(&d.path);
+    let needs_repair = !d.connected
+        && p.privacy.as_ref().and_then(|s| s.running.as_ref()).is_some_and(|r| {
+            r.privacy
+                && r.unkeyed_devices
+                    .as_deref()
+                    .is_some_and(|u| u.iter().any(|addr| addr.eq_ignore_ascii_case(&d.address)))
+        });
     let mut line = row![
         tile(glyph(d.kind), if d.connected { Tile::Ai } else { Tile::Slate }, 28.0),
         column![
             text(d.name.clone()).weight(if d.connected { 600.0 } else { 400.0 }),
-            text(status(d)).size(11.0).role(Role::Text3)
+            text(status(d, needs_repair)).size(11.0).role(Role::Text3)
         ]
         .spacing(2.0)
         .width(Fill),
@@ -1493,7 +1578,9 @@ fn sample_privacy() -> Status {
         choice: Choice::Automatic,
         main_conf: String::new(),
         main_conf_hash: None,
-        unkeyed_devices: Vec::new(),
+        invocation_id: None,
+        unkeyed_devices: Some(Vec::new()),
+        known_devices: Some(Vec::new()),
     };
     Status::new(Some(running), Choice::Automatic, None, None)
 }
@@ -1531,6 +1618,7 @@ mod tests {
         use aizome_sys::bluetooth::privacy::{Choice, Running, Status, Why};
         const WARN: &str = "Restart Bluetooth to turn privacy on";
         let state = super::sample();
+        let all_paired: Vec<String> = state.paired().map(|d| d.address.clone()).collect();
         let title = |s: Status| super::restart_words(&state, &s).0;
         let off = Running {
             privacy: false,
@@ -1538,15 +1626,46 @@ mod tests {
             choice: Choice::Automatic,
             main_conf: "/nix/store/old-main.conf".into(),
             main_conf_hash: None,
-            unkeyed_devices: vec![state.devices[2].address.clone()],
+            invocation_id: None,
+            unkeyed_devices: Some(vec![state.devices[2].address.clone()]),
+            known_devices: Some(all_paired.clone()),
         };
-        let on = Running { privacy: true, why: Why::NoPairings, unkeyed_devices: Vec::new(), ..off.clone() };
+        let on = Running {
+            privacy: true,
+            why: Why::NoPairings,
+            unkeyed_devices: Some(Vec::new()),
+            known_devices: Some(all_paired),
+            ..off.clone()
+        };
         let new = || Some("/nix/store/new-main.conf".to_owned());
         // The switch, or an update that sets Privacy=device.
         let turn_on = Status::new(Some(off.clone()), Choice::On, None, None);
         let (t, body) = super::restart_words(&state, &turn_on);
         assert_eq!(t, WARN);
-        assert!(body.contains("Keychron K3") && body.contains("keyboard or mouse"), "{body}");
+        assert!(
+            body.contains("Keychron K3")
+                && body.contains("keyboard or mouse")
+                && body.contains("Restarting the computer turns privacy on too."),
+            "{body}"
+        );
+        // A device paired after startup (absent from known_devices) is also
+        // flagged rather than reassuring the user.
+        let newly_paired = Running {
+            unkeyed_devices: Some(Vec::new()),
+            known_devices: Some(vec![state.devices[0].address.clone(), state.devices[1].address.clone()]),
+            ..off.clone()
+        };
+        let (_, new_body) = super::restart_words(&state, &Status::new(Some(newly_paired), Choice::On, None, None));
+        assert!(new_body.contains("Keychron K3") && new_body.contains("keyboard or mouse"), "{new_body}");
+        // Incomplete scan (`None`) or stopped daemon falls back to generic warning.
+        let incomplete = Running { unkeyed_devices: None, known_devices: None, ..off.clone() };
+        let (_, inc_body) = super::restart_words(&state, &Status::new(Some(incomplete), Choice::On, None, None));
+        assert!(inc_body.contains("Devices paired while it was off"), "{inc_body}");
+        let mut stopped = state.clone();
+        stopped.available = false;
+        let (_, stop_body) = super::restart_words(&stopped, &turn_on);
+        assert!(stop_body.contains("Devices paired while it was off"), "{stop_body}");
+
         assert_eq!(title(Status::new(Some(off.clone()), Choice::Automatic, Some(true), new())), WARN);
         // On already, or staying off: no warning.
         assert_eq!(
@@ -1601,7 +1720,7 @@ mod sheets {
 
     fn ask(h: &mut Harness<Settei>, id: u64, device: &str, request: PairingRequest) {
         let name = if device.is_empty() { String::new() } else { "JBL Flip 6".to_owned() };
-        send(h, Msg::Prompted(Prompt { id, device: device.into(), name, request, typed: String::new() }));
+        send(h, Msg::Prompted(Prompt { id, generation: 1, device: device.into(), name, request, typed: String::new() }));
     }
 
     /// Whether the speaker's row has a spinner (the pane has others: the

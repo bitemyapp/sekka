@@ -318,12 +318,66 @@ fn device(path: &str, p: &Props, battery: Option<&Props>) -> Device {
     }
 }
 
+/// Single-threaded FIFO queue for adapter visibility/discovery D-Bus mutations
+/// so `stop_discovery` / `set_discoverable(false)` never overtake an earlier
+/// `start_discovery` / `set_discoverable(true)`, and pending cleanup finishes
+/// before `Bluetooth` drops on window close.
+struct AdapterQueue {
+    tx: Option<std::sync::mpsc::Sender<Box<dyn FnOnce() + Send>>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl AdapterQueue {
+    fn new() -> Self {
+        let (tx, rx) = std::sync::mpsc::channel::<Box<dyn FnOnce() + Send>>();
+        let thread = std::thread::Builder::new()
+            .name("bluez-adapter-ops".into())
+            .spawn(move || {
+                while let Ok(job) = rx.recv() {
+                    job();
+                }
+            })
+            .ok();
+        Self { tx: thread.as_ref().map(|_| tx), thread }
+    }
+
+    fn run<T: Send + 'static>(
+        &self,
+        bus: &Option<Bus>,
+        wake: Wake,
+        work: impl FnOnce(&Bus) -> Result<T> + Send + 'static,
+    ) -> Task<T> {
+        let Some(bus) = bus.clone() else {
+            return Task::ready(Err(Error::Unavailable("BlueZ".into())));
+        };
+        let Some(tx) = self.tx.as_ref() else {
+            return bus::spawn(&Some(bus), "BlueZ", wake, work);
+        };
+        let (task, done) = Task::pending(wake);
+        let sent = tx.send(Box::new(move || done.finish(work(&bus))));
+        if sent.is_err() {
+            return Task::ready(Err(Error::Unavailable("BlueZ".into())));
+        }
+        task
+    }
+}
+
+impl Drop for AdapterQueue {
+    fn drop(&mut self) {
+        self.tx.take();
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
 /// BlueZ: adapters and devices.
 pub struct Bluetooth {
     bus: Option<Bus>,
     model: Arc<Model<BluetoothState>>,
     stop: Stop,
     agent: agent::Worker,
+    adapter_ops: AdapterQueue,
     rfkill: std::path::PathBuf,
 }
 
@@ -351,6 +405,7 @@ impl Bluetooth {
                     model: Arc::new(Model::new(BluetoothState::default(), wake)),
                     stop: Stop::default(),
                     agent: agent::Worker::default(),
+                    adapter_ops: AdapterQueue { tx: None, thread: None },
                     rfkill: crate::network::rfkill::DEVICE.into(),
                 }
             }
@@ -407,6 +462,7 @@ impl Bluetooth {
             model,
             stop,
             agent: agent::Worker::default(),
+            adapter_ops: AdapterQueue::new(),
             rfkill: crate::network::rfkill::DEVICE.into(),
         }
     }
@@ -457,7 +513,10 @@ impl Bluetooth {
     /// Let other devices find this one (for `DiscoverableTimeout`
     /// seconds, as the adapter is set up).
     pub fn set_discoverable(&self, adapter: &str, on: bool) -> Task<()> {
-        self.set(adapter, IFACE_ADAPTER, "Discoverable", on)
+        let adapter = adapter.to_owned();
+        self.adapter_ops.run(&self.bus, self.model.wake(), move |bus| {
+            bus.set(BLUEZ, &adapter, IFACE_ADAPTER, "Discoverable", on)
+        })
     }
 
     pub fn set_pairable(&self, adapter: &str, on: bool) -> Task<()> {
@@ -474,7 +533,7 @@ impl Bluetooth {
     /// is called or this process leaves the bus.
     pub fn start_discovery(&self, adapter: &str) -> Task<()> {
         let adapter = adapter.to_owned();
-        self.task(move |bus| {
+        self.adapter_ops.run(&self.bus, self.model.wake(), move |bus| {
             match bus.call_with::<_, ()>(Opts::ACTION, BLUEZ, &adapter, IFACE_ADAPTER, "StartDiscovery", &()) {
                 Err(Error::DBus { name, .. }) if name == "org.bluez.Error.InProgress" => Ok(()),
                 other => other,
@@ -484,7 +543,7 @@ impl Bluetooth {
 
     pub fn stop_discovery(&self, adapter: &str) -> Task<()> {
         let adapter = adapter.to_owned();
-        self.task(move |bus| {
+        self.adapter_ops.run(&self.bus, self.model.wake(), move |bus| {
             match bus.call_with::<_, ()>(Opts::ACTION, BLUEZ, &adapter, IFACE_ADAPTER, "StopDiscovery", &()) {
                 Err(Error::DBus { name, .. }) if name == "org.bluez.Error.Failed" => Ok(()),
                 other => other,
