@@ -492,16 +492,26 @@ impl PointerGrab<State> for ResizeGrab {
         let (w, h) = clamp_resize_size(r, self.edges, w, h, limits, self.bounds);
         let anchor = self.anchor(true);
         for m in data.lg.m().wm.group_members(self.win) {
-            if !self.participants.iter().any(|&(p, _)| p == m) {
-                if let Some(mm) = data.az.windows.get(&m) {
-                    mm.toplevel().with_pending_state(|s| s.states.set(xdg_toplevel::State::Resizing));
-                    self.participants.push((m, data.lg.m().data(m).geom_rev));
+            let current_rev = data.lg.m().data(m).geom_rev;
+            match self.participants.iter_mut().find(|(p, _)| *p == m) {
+                Some((_, rev)) if *rev != current_rev => {
+                    if let Some(mm) = data.az.windows.get(&m) {
+                        mm.toplevel().with_pending_state(|s| s.states.set(xdg_toplevel::State::Resizing));
+                    }
+                    *rev = current_rev;
                 }
-                if let Some(w) = data.lg.m().wm.get_mut(m) {
-                    w.home = None;
-                    if w.placement != crate::wm::Placement::Free {
-                        w.placement = crate::wm::Placement::Free;
-                        w.restore = None;
+                Some(_) => {}
+                None => {
+                    if let Some(mm) = data.az.windows.get(&m) {
+                        mm.toplevel().with_pending_state(|s| s.states.set(xdg_toplevel::State::Resizing));
+                        self.participants.push((m, current_rev));
+                    }
+                    if let Some(w) = data.lg.m().wm.get_mut(m) {
+                        w.home = None;
+                        if w.placement != crate::wm::Placement::Free {
+                            w.placement = crate::wm::Placement::Free;
+                            w.restore = None;
+                        }
                     }
                 }
             }
@@ -521,27 +531,52 @@ impl PointerGrab<State> for ResizeGrab {
     }
 
     fn unset(&mut self, data: &mut State) {
+        let mut bounds_changed = false;
         if self.bounds.is_some() {
-            self.bounds = crate::actions::window_output(data, self.win)
+            let current_bounds = crate::actions::window_output(data, self.win)
                 .map(|o| crate::actions::window_area(&data.az, &o).inset(data.lg.r().insets_for(self.win)));
+            if current_bounds != self.bounds {
+                self.bounds = current_bounds;
+                bounds_changed = true;
+            }
         }
+        let active_anchor = self.anchor(true);
         let release_anchor = self.anchor(false);
+        let limits = bounds_changed.then(|| size_limits(data, self.win));
         for &(m, start_rev) in &self.participants {
             if let Some(mm) = data.az.windows.get(&m) {
                 mm.toplevel().with_pending_state(|s| s.states.unset(xdg_toplevel::State::Resizing));
             }
-            let serial = crate::actions::configure_serial(data, m);
             let same_rev = data.lg.r().wins.get(&m).map_or(0, |d| d.geom_rev) == start_rev;
+            if same_rev
+                && bounds_changed
+                && let Some(d) = data.lg.m().wins.get_mut(&m)
+            {
+                for entry in &mut d.resize_anchors {
+                    if entry.anchor.active {
+                        entry.anchor.bounds = self.bounds;
+                    }
+                }
+                if let (Some((rw, rh)), Some(limits)) = (d.requested_size, limits) {
+                    let (cw, ch) = clamp_resize_size(self.start_rect, self.edges, rw, rh, limits, self.bounds);
+                    if (cw, ch) != (rw, rh) {
+                        data.request_size(m, cw, ch);
+                    }
+                }
+            }
+            let serial = crate::actions::configure_serial(data, m);
             if same_rev {
                 if let Some(s) = serial {
                     data.lg.m().push_resize_anchor(m, u32::from(s), release_anchor);
                 } else {
+                    // Only deactivate anchors belonging to this grab; do not
+                    // erase a preceding grab's pending release anchor on a
+                    // click without motion.
                     let d = data.lg.m().data(m);
                     for entry in &mut d.resize_anchors {
-                        entry.anchor.active = false;
-                    }
-                    if d.requested_size.is_none() {
-                        d.resize_anchors.clear();
+                        if entry.anchor == active_anchor {
+                            entry.anchor.active = false;
+                        }
                     }
                 }
             }

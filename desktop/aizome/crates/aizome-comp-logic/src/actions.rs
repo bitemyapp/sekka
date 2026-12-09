@@ -687,10 +687,11 @@ pub(crate) fn committed_rect(
 ) -> Rect {
     let mut r = Rect::new(old.x, old.y, size.0, size.1);
     if let Some(a) = anchor {
-        // Apply an anchor only while the edge it holds has not been moved by an
-        // intervening move, relayout, or regroup.
-        let valid_x = !a.left || old.right() == a.start.right();
-        let valid_y = !a.top || old.bottom() == a.start.bottom();
+        // Apply an anchor while at least one horizontal and one vertical edge
+        // still aligns with `a.start`, rejecting external moves while allowing
+        // an overlapping earlier grab to have moved the opposite edge.
+        let valid_x = old.right() == a.start.right() || old.x == a.start.x;
+        let valid_y = old.bottom() == a.start.bottom() || old.y == a.start.y;
         if valid_x && valid_y {
             r.x = if a.left { a.start.right() - size.0 } else { a.start.x };
             r.y = if a.top { a.start.bottom() - size.1 } else { a.start.y };
@@ -730,9 +731,12 @@ fn after_placement(st: &mut State, id: WinId, old: Option<Rect>, mut rect: Rect)
             rect = fitted;
         }
     }
+    let is_placed =
+        st.lg.r().wm.get(id).is_some_and(|w| !matches!(w.placement, Placement::Free | Placement::Fullscreen));
     let members = st.lg.r().wm.group_members(id);
     for m in &members {
         st.lg.m().invalidate_resize(*m);
+        st.lg.m().data(*m).placed_target = is_placed.then_some(rect);
         st.request_size(*m, rect.w, rect.h);
         st.configure(*m);
         st.lg.m().window_changed(*m);
@@ -858,12 +862,27 @@ pub fn sync_screens(st: &mut State) {
 /// Windows the model moved or resized to fit a display (a Desk came from
 /// another one, a parked Desk woke) hear their new state.
 pub fn apply_relaid(st: &mut State) {
-    let ids = st.lg.m().wm.take_relaid();
-    for id in ids {
-        let Some(rect) = st.lg.r().wm.get(id).map(|w| w.rect) else { continue };
+    let targets: Vec<(WinId, Rect, Placement)> = {
+        let l = st.lg.m();
+        let ids = l.wm.take_relaid();
+        ids.into_iter().filter_map(|id| l.wm.get(id).map(|w| (id, w.rect, w.placement))).collect()
+    };
+    for (id, rect, placement) in targets {
         let had_request = st.lg.r().wins.get(&id).and_then(|d| d.requested_size).is_some();
+        let active_in_group = st.lg.r().wm.is_group_active(id);
         st.lg.m().invalidate_resize(id);
+        let is_placed = !matches!(placement, Placement::Free | Placement::Fullscreen);
+        st.lg.m().data(id).placed_target = is_placed.then_some(rect);
         let drawn = st.az.windows.get(&id).map(|m| m.window.geometry().size);
+        if is_placed
+            && active_in_group
+            && let Some(s) = drawn
+            && (s.w > rect.w || s.h > rect.h)
+        {
+            let (area, insets) = st.usable_for(id);
+            let immediate = committed_rect(rect, (s.w, s.h), None, placement, area, insets);
+            st.lg.m().wm.fit_rect(id, immediate);
+        }
         if had_request || drawn.is_some_and(|s| (s.w, s.h) != (rect.w, rect.h)) {
             st.request_size(id, rect.w, rect.h);
         }
@@ -1402,10 +1421,13 @@ pub fn refit_placed_windows(st: &mut State, output: &Output) {
             _ => area.inset(insets),
         };
         let is_placed = !matches!(placement, Placement::Free | Placement::Fullscreen);
-        let accepted_current = is_placed
+        let target_unchanged = is_placed && l.wins.get(&id).and_then(|d| d.placed_target) == Some(r);
+        let accepted_current = target_unchanged
             && (old.w > r.w || old.h > r.h)
             && committed_rect(r, (old.w, old.h), None, placement, usable, insets) == old;
-        if r != old && !accepted_current {
+        let stale_placed_request =
+            is_placed && l.wins.get(&id).is_some_and(|d| d.requested_size.is_some()) && !target_unchanged;
+        if (r != old && !accepted_current) || stale_placed_request {
             let immediate = if is_placed && (old.w > r.w || old.h > r.h) {
                 committed_rect(r, (old.w, old.h), None, placement, usable, insets)
             } else {
@@ -1414,8 +1436,17 @@ pub fn refit_placed_windows(st: &mut State, output: &Output) {
             l.wm.fit_rect(id, immediate);
             after_placement(st, id, Some(old), r);
         } else {
-            // Bounds may change even when the window itself still fits.
+            // Bounds may change even when the window itself still fits: keep
+            // any pending bounded resize anchors in sync with the updated work area.
+            let updated_bounds = usable.inset(insets);
             for m in l.wm.group_members(id) {
+                if let Some(d) = st.lg.m().wins.get_mut(&m) {
+                    for entry in &mut d.resize_anchors {
+                        if entry.anchor.bounds.is_some() {
+                            entry.anchor.bounds = Some(updated_bounds);
+                        }
+                    }
+                }
                 st.configure(m);
             }
         }
@@ -1585,13 +1616,20 @@ mod tests {
         assert!(logic.wins[&id].resize_anchors.is_empty());
 
         // Overlapping grab 2 (right-edge) keeps grab 2's starting origin even
-        // after grab 1's late commit shifted `old.x` left.
+        // after grab 1's late commit shifted `old.x` left, and the opposite
+        // order (right-edge shrink followed by left-edge grab) keeps grab 2's
+        // right anchor even after grab 1's late commit shifted `old.right()`.
         let area = Rect::new(0, 24, 1280, 776);
         let insets = Insets { left: 1, right: 1, top: 26, bottom: 1 };
         let after_grab1 = Rect::new(401, 50, 878, 749);
         assert_eq!(
             committed_rect(after_grab1, (678, 749), Some(grab2_active), Placement::Free, area, insets),
             Rect::new(641, 50, 678, 749)
+        );
+        let after_right_shrink = Rect::new(641, 50, 538, 749);
+        assert_eq!(
+            committed_rect(after_right_shrink, (678, 749), Some(grab1_active), Placement::Free, area, insets),
+            Rect::new(601, 50, 678, 749)
         );
 
         // Saved JSON round-trip preserves resize_anchors and group_sync_pending.

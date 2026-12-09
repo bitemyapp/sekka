@@ -108,6 +108,10 @@ pub struct WinData {
     pub resize_anchors: Vec<PendingAnchor>,
     /// The size last asked of the client.
     pub requested_size: Option<(i32, i32)>,
+    /// Nominal placement rectangle last requested for a placed (`Split*`/`Fill`)
+    /// window, so `refit_placed_windows` only preserves a wider client `min_size`
+    /// when the placement target itself has not changed.
+    pub placed_target: Option<Rect>,
     /// Incremented on external geometry mutations (move, IPC resize, placement,
     /// relayout, output adoption, stacking/unstacking) so a live `ResizeGrab`
     /// stops instead of continuing from a stale starting rectangle.
@@ -211,6 +215,7 @@ impl Logic {
         let d = self.data(id);
         d.geom_rev = d.geom_rev.wrapping_add(1);
         d.resize_anchors.clear();
+        d.placed_target = None;
     }
 
     /// Associates a configure `serial` with the resize `anchor` that produced it,
