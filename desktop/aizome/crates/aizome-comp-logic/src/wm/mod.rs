@@ -453,17 +453,19 @@ impl Model {
         self.focused
     }
 
-    /// Returns the floating auth-prompt ancestor (or `id` itself) if `id`
-    /// belongs to an active floating authentication prompt family.
+    /// Returns the topmost floating auth-prompt ancestor (or `id` itself) if
+    /// `id` belongs to an active floating authentication prompt family.
     pub fn auth_prompt_root(&self, mut id: WinId) -> Option<WinId> {
-        for _ in 0..16 {
+        let mut root = None;
+        for _ in 0..self.wins.len() {
             let w = self.wins.get(&id)?;
             if w.is_auth_prompt() && w.float {
-                return Some(id);
+                root = Some(id);
             }
-            id = w.parent?;
+            let Some(parent) = w.parent else { break };
+            id = parent;
         }
-        None
+        root
     }
 
     /// Whether a newly mapped window, client-requested fullscreen, or
@@ -502,6 +504,9 @@ impl Model {
             return None;
         }
         let focused = self.wins.get(&self.focused?)?;
+        if self.auth_prompt_root(focused.id).is_some() {
+            return None;
+        }
         (focused.id != new.id && focused.app_id == new.app_id && focused.takes_auto_tabs()).then_some(focused.id)
     }
 
@@ -566,13 +571,18 @@ impl Model {
         self.screen_at(w.rect).is_none_or(|s| s.desk != self.current)
     }
 
-    /// Floating windows above the rest, and above those a full-screen
-    /// window that has the focus, or that was focused last on a Desk
-    /// another display shows.
+    /// Floating windows above the rest, the focused auth-prompt family above
+    /// other floating windows (so a second overlapping prompt cannot cover the
+    /// one receiving keystrokes), and above those a full-screen window that has
+    /// the focus, or that was focused last on a Desk another display shows.
     fn ranked(&self, mut ids: Vec<WinId>) -> Vec<WinId> {
+        let focused_prompt_root =
+            self.focused.and_then(|f| self.is_shown(f).then(|| self.auth_prompt_root(f)).flatten());
         let rank = |id: &WinId| {
             let w = &self.wins[id];
             if self.fullscreen_front(*id) {
+                3
+            } else if focused_prompt_root.is_some() && self.auth_prompt_root(*id) == focused_prompt_root {
                 2
             } else if w.float || self.auth_prompt_root(*id).is_some() {
                 1

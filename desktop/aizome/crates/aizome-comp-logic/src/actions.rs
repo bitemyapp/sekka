@@ -97,9 +97,10 @@ impl Actions for State {
             current_desk_changed(self);
         }
         let l = self.lg.m();
-        if !l.auto_focusing && prev != now {
-            // An explicit user focus choice must not be overridden later by an
-            // initially-unidentified window promoting on `AppIdChanged`.
+        if !l.auto_focusing && now.is_some() {
+            // An explicit user focus choice (including reselecting the
+            // already-focused window via click or IPC) must not be overridden
+            // later by an initially-unidentified window promoting on `AppIdChanged`.
             for d in l.wins.values_mut() {
                 d.late_prompt_may_focus = false;
             }
@@ -145,7 +146,10 @@ impl Actions for State {
 
     fn apply_refocus(&mut self, r: Refocus) {
         if let Refocus::To(id) = r {
+            let prev = self.lg.r().auto_focusing;
+            self.lg.m().auto_focusing = true;
             self.focus_window(id);
+            self.lg.m().auto_focusing = prev;
         } else {
             self.update_keyboard_focus();
         }
@@ -1048,11 +1052,16 @@ pub fn window_mapped(st: &mut State, id: WinId, info: &MapInfo) {
     }
     // A new window of the focused app joins its group, when asked for: an
     // ordinary, non-full-screen window on an ordinary, non-full-screen one
-    // (see `Model::tab_host`).
+    // (see `Model::tab_host`). Never auto-tab when focus protection refuses
+    // automatic focus transfer (e.g. while an auth-prompt family has focus).
     if st.az.settings.windows.stack_new_windows_of_same_app
+        && st.lg.r().wm.should_auto_focus(id)
         && let Some(host) = st.lg.r().wm.tab_host(id)
     {
+        let prev = st.lg.r().auto_focusing;
+        st.lg.m().auto_focusing = true;
         st.stack(host, id);
+        st.lg.m().auto_focusing = prev;
     }
     st.az.window_outputs_dirty = true;
     if st.lg.r().wm.should_auto_focus(id) {
@@ -1191,6 +1200,7 @@ pub fn toplevel_request(st: &mut State, id: WinId, req: ToplevelRequest) {
                 .is_some_and(|until| std::time::Instant::now() <= until);
             let may_focus = l.wins.get(&id).is_some_and(|d| d.late_prompt_may_focus);
             let mut promoted = false;
+            let mut demoted_placement: Option<(Rect, Rect)> = None;
             if let Some(w) = l.wm.get_mut(id) {
                 let was_empty = w.app_id.is_empty();
                 w.app_id = app_id;
@@ -1199,8 +1209,11 @@ pub fn toplevel_request(st: &mut State, id: WinId, req: ToplevelRequest) {
                         w.float = true;
                     }
                     if w.placement != Placement::Free {
+                        let old_rect = w.rect;
+                        let restored = w.restore.take().unwrap_or(old_rect);
                         w.placement = Placement::Free;
-                        w.restore = None;
+                        w.rect = restored;
+                        demoted_placement = Some((old_rect, restored));
                     }
                     promoted = true;
                 }
@@ -1218,6 +1231,9 @@ pub fn toplevel_request(st: &mut State, id: WinId, req: ToplevelRequest) {
                 }
             }
             l.window_changed(id);
+            if let Some((old_rect, restored)) = demoted_placement {
+                after_placement(st, id, Some(old_rect), restored);
+            }
             if promoted
                 && may_focus
                 && st.lg.r().wm.is_shown(id)

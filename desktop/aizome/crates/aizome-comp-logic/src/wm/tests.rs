@@ -1085,13 +1085,41 @@ fn external_auth_prompts_float_and_keep_focus_against_startup_windows() {
     m.focus(Some(child));
     let later = m.insert("org.aizome.Hotaru", "Hotaru", None, Rect::new(100, 100, 700, 500), None);
     assert!(!m.should_auto_focus(later), "focused prompt child must still block startup focus theft");
+    // A new top-level window sharing a focused prompt child's ordinary app_id
+    // must never auto-tab onto the prompt child and steal focus.
+    let same_as_child = m.insert("gcr-dialog", "Unrelated Dialog", None, Rect::new(140, 140, 300, 200), None);
+    assert_eq!(m.tab_host(same_as_child), None, "focused prompt child must never host auto-tabs");
+    assert!(!m.should_auto_focus(same_as_child));
+
+    // A transient child dialog using the same recognized auth app_id as its
+    // parent resolves to the parent prompt root (even beyond 16 links deep) and
+    // may take focus.
+    m.focus(Some(prompt));
+    let mut chain = Vec::new();
+    let mut parent = prompt;
+    for depth in 0..18 {
+        let next =
+            m.insert("gcr-prompter", &format!("Depth {depth}"), None, Rect::new(130, 130, 280, 160), Some(parent));
+        chain.push(next);
+        parent = next;
+    }
+    assert_eq!(m.auth_prompt_root(parent), Some(prompt));
+    assert!(m.should_auto_focus(parent), "deep same-app_id transient child of focused prompt must auto-focus");
+    for w in chain.into_iter().rev() {
+        m.remove(w);
+    }
 
     // An unrelated client claiming a prompt app_id cannot automatically
-    // preempt an already-focused prompt family, and never auto-tabs onto it.
+    // preempt an already-focused prompt family, never auto-tabs onto it, and
+    // stacks below the focused prompt family so it cannot cover keystrokes.
     m.focus(Some(prompt));
     let other_prompt = m.insert("gcr-prompter", "Prompt 2", None, Rect::new(120, 120, 300, 200), None);
     assert_eq!(m.tab_host(other_prompt), None);
     assert!(!m.should_auto_focus(other_prompt), "unrelated prompt must not preempt focused prompt");
+    let stacking = m.shown_stacking();
+    let pos_prompt = stacking.iter().position(|w| *w == prompt).unwrap();
+    let pos_other = stacking.iter().position(|w| *w == other_prompt).unwrap();
+    assert!(pos_prompt > pos_other, "focused auth prompt must stack above competing overlapping prompts");
 
     // Unfloating, minimising, hiding, or leaving the prompt restores normal auto-focus.
     m.get_mut(prompt).unwrap().float = false;
