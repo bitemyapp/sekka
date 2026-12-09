@@ -49,13 +49,7 @@ pub fn scene(st: &mut State, output: &Output, _purpose: Purpose) -> Scene {
     // too: the focused one, or the one focused last on a Desk another
     // display shows.
     let here = |id: &WinId| l.wm.screens().is_empty() || l.wm.screen_of(*id).is_some_and(|s| s.output == name);
-    let top_fullscreen = shown.iter().rev().find(|id| here(id)).copied().filter(|id| {
-        l.wm.get(*id).is_some_and(|w| {
-            w.fullscreen()
-                && (l.wm.focused() == Some(*id)
-                    || (!w.sticky && w.desk != l.wm.current_desk() && l.wm.front_of(w.desk) == Some(*id)))
-        })
-    });
+    let top_fullscreen = shown.iter().rev().find(|id| here(id)).copied().filter(|id| l.wm.fullscreen_front(*id));
     if let Some(id) = top_fullscreen {
         window_items(st, id, origin, scale, (0.0, 0.0), 1.0, &mut out);
     }
