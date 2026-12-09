@@ -416,7 +416,7 @@ pkgs.testers.runNixOSTest {
         repaint = "/run/user/1000/still-repaint"
         machine.succeed(alice(f"mkfifo {repaint}"))
         machine.succeed(alice(
-            f"aizomectl spawn -- foot --app-id=still sh -c 'echo still; cat {repaint}; exec sleep 600'"
+            f"aizomectl spawn -- foot --app-id=still sh -c 'echo still; while cat {repaint}; do :; done'"
         ))
         until("the still window", lambda: any(w["app_id"] == "still" for w in ipc("windows")["windows"]))
         machine.sleep(1)
@@ -439,6 +439,14 @@ pkgs.testers.runNixOSTest {
         # its buffers removed, and the kept frame with them.
         flags = f'--live --pause-first paused --pause-seconds 3 --repaint "echo changed > {repaint}"'
         text = share("live-still-repaint", 2, click_still, seconds=5, least=2, flags=flags)
+        assert "exit 0" in text and "repainted: the next frame" in text, text
+        no_shares()
+
+        # And when the held frame's ready arrives only after the stream resumes
+        # (carrying its pre-pause presentation time), the portal still refreshes
+        # the timestamp so the repaint isn't delayed by the 3 s pause.
+        flags = f'--live --pause-first resumed --pause-seconds 3 --repaint "echo changed-resumed > {repaint}"'
+        text = share("live-still-resumed-repaint", 2, click_still, seconds=5, least=2, flags=flags)
         assert "exit 0" in text and "repainted: the next frame" in text, text
         machine.succeed(f"kill {still['pid']}")
         no_shares()

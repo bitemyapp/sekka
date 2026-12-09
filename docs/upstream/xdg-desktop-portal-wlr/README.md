@@ -1,24 +1,25 @@
 # xdg-desktop-portal-wlr
 
 Aizome's NixOS module builds the screen-sharing portal,
-xdg-desktop-portal-wlr, with six commits of Sekka's own:
+xdg-desktop-portal-wlr, with seven commits of Sekka's own:
 [`desktop/aizome/nix/xdg-desktop-portal-wlr-captures.patch`](../../../desktop/aizome/nix/xdg-desktop-portal-wlr-captures.patch),
 against 0.9.0. [Aizome's compositor notes](../../../desktop/aizome/docs/compositor.md)
 say what they change in Aizome. On 2026-11-30 the portal's `master` is
 0.9.0 itself (8388b8a6), so the patch applies there as it is.
 
-None of the six has been sent. Three of them do what an open pull request,
+None of the seven has been sent. Three of them do what an open pull request,
 [#407](https://github.com/emersion/xdg-desktop-portal-wlr/pull/407), also does.
-Nothing upstream touches the bugs the other three fix.
+Nothing upstream touches the bugs the other four fix.
 
 | Sekka's commit | What it fixes | Upstream, 2026-11-30 |
 | --- | --- | --- |
-| 1/6, forget the retry timer when destroying the cast | A crash closing a share while the retry timer is armed: the timer is destroyed twice | #407 changes the same code another way |
-| 2/6, cancel a capture before its buffer goes back to PipeWire | The compositor writing into a buffer already queued or removed, and a delayed capture firing after a resume as a second frame on the session (`duplicate_frame`) | 0.9.0 cancels once the buffer has gone ([#405](https://github.com/emersion/xdg-desktop-portal-wlr/pull/405)); #407 cancels before, as this does |
-| 3/6, keep a paused capture's buffer instead of queuing it | A live reader stalling after one frame: the pause as it links sent out an unfilled buffer stamped zero | In #407: proposed there from Sekka on 2026-10-20, and taken in by its author (first as 521b8be) |
-| 4/6, let a pause keep a capture in flight | A window or screen that doesn't change staying blank: the pause cancelled a frame the compositor had already copied | Nowhere: #407 still cancels the capture in flight |
-| 5/6, stop when queuing a buffer destroyed the cast | The portal using a cast it freed, after a y-inverted wlr-screencopy frame | Nowhere. Prepared for `master`: [y-invert-use-after-free.patch](y-invert-use-after-free.patch) ([The y-invert fix](#the-y-invert-fix)) |
-| 6/6, stamp a frame kept over a pause when it goes out | A live reader holding the next frame back for as long as the pause lasted | Nowhere; needs 4/6 |
+| 1/7, forget the retry timer when destroying the cast | A crash closing a share while the retry timer is armed: the timer is destroyed twice | #407 changes the same code another way |
+| 2/7, cancel a capture before its buffer goes back to PipeWire | The compositor writing into a buffer already queued or removed, and a delayed capture firing after a resume as a second frame on the session (`duplicate_frame`) | 0.9.0 cancels once the buffer has gone ([#405](https://github.com/emersion/xdg-desktop-portal-wlr/pull/405)); #407 cancels before, as this does |
+| 3/7, keep a paused capture's buffer instead of queuing it | A live reader stalling after one frame: the pause as it links sent out an unfilled buffer stamped zero | In #407: proposed there from Sekka on 2026-10-20, and taken in by its author (first as 521b8be) |
+| 4/7, let a pause keep a capture in flight | A window or screen that doesn't change staying blank: the pause cancelled a frame the compositor had already copied | Nowhere: #407 still cancels the capture in flight |
+| 5/7, stop when queuing a buffer destroyed the cast | The portal using a cast it freed, after a y-inverted wlr-screencopy frame | Nowhere. Prepared for `master`: [y-invert-use-after-free.patch](y-invert-use-after-free.patch) ([The y-invert fix](#the-y-invert-fix)) |
+| 6/7, stamp a frame kept over a pause when it goes out | A live reader holding the next frame back for as long as the pause lasted | Nowhere; needs 4/7 |
+| 7/7, handle y-invert in Wayland callback, preserve wlr clock, stamp late ready, and skip rejected buffers | Avoids destroying the PipeWire stream inside its state callback, keeps wlr timestamps in their own clock domain, refreshes late `ready` timestamps after resume, and avoids re-submitting `BUFFER_CONSTRAINTS`-rejected buffers | Nowhere; refines 4/7–6/7 |
 
 ## Why they haven't been sent
 
@@ -58,12 +59,14 @@ callers then went on through the freed pointer:
   buffer of a capture in flight, fell through to clear `pwr_stream_state` and
   disarm the retry timer.
 
-The fix has `xdpw_pwr_enqueue_buffer()` return false when it destroyed the
-cast, and each caller returns then. Destroying the cast closes the capture
-session, which destroys the wlr-screencopy frame, so `wlr_frame_done()` has
-nothing left to finish. `ext_frame_failed()` already returns right after it.
-Destroying the cast from the PAUSED handler destroys the stream inside its own
-state callback, as `pwr_handle_stream_add_buffer()`'s error paths already do.
+The fix saves `cast->wlr_session.wlr_frame` as soon as `wlr_register_cb()`
+creates the frame (so DMA-BUF-only compositors also destroy it on teardown),
+rejects `y_invert` immediately in `wlr_frame_flags()`, resets `y_invert` on
+buffer dequeue, and has `xdpw_pwr_enqueue_buffer()` return false when it
+destroyed the cast so each caller returns cleanly. Destroying the cast closes
+the capture session, which destroys the wlr-screencopy frame, so no further
+callbacks fire on the freed cast. `ext_frame_failed()` already returns right
+after `xdpw_pwr_enqueue_buffer()`.
 
 It differs from Sekka's 5/6 in two ways. It covers the PAUSED handler, where
 Sekka's 3/6 keeps the buffer instead of queuing it. It has no resume branch,

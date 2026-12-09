@@ -23,8 +23,8 @@ the session's first frame, copied but not yet said to be ready
 RELEASE says when the frame goes on its way: `paused`, while the stream
 is paused, or `resumed`, once it streams again. Frames are then counted
 for SECONDS from the resume, and the first must come within them.
---pause-seconds is how long the stream stays paused after a release
-while paused (1 by default).
+--pause-seconds is how long the stream stays paused before resuming
+(1 by default).
 
 --repaint (with --live) runs COMMAND, which should change what is shared,
 once a frame has come, and the frame that shows the change must come
@@ -36,7 +36,6 @@ long as the pause before showing the next.
 import argparse
 import hashlib
 import json
-import re
 import subprocess
 import sys
 import time
@@ -128,32 +127,15 @@ try:
         " stream-properties=props,media.class=(string)Stream/Input/Video"
     )
 
-    if not args.live:
-        # Not live, so frames are taken as they come, as a browser takes them.
-        pipeline = source + ",stream.is-live=(string)false ! identity silent=false ! fakesink sync=false enable-last-sample=false"
-        gst = subprocess.run(
-            # SIGINT for an EOS; SIGKILL if a stuck pipeline never finishes.
-            ["timeout", "-k", "5", "-s", "INT", str(seconds), "gst-launch-1.0", "-e", "-v", *pipeline.split()],
-            pass_fds=[fd],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-        )
-        frames = re.findall(r"last-message = chain.*?\((\d+) bytes", gst.stdout)
-        caps = next((l.split("caps = ", 1)[1] for l in gst.stdout.splitlines() if "pipewiresrc" in l and "caps = " in l), "")
-        print(f"negotiated: {caps[:200]}")
-        print(f"frames: {len(frames)} in {seconds} s")
-        if len(frames) < least:
-            print("\n".join(gst.stdout.splitlines()[-20:]))
-            sys.exit(f"only {len(frames)} frames in {seconds} s (at least {least} expected)")
-        sys.exit(0)
-
-    # Live: a pipewiresrc holds each frame until the clock reaches its
-    # timestamp, counted from the first frame's. A first frame stamped zero
-    # (the portal's, queued unfilled when its stream paused during that
-    # capture) would make the next wait as long as the machine has been up.
+    # Non-live takes frames as they come, as a browser does; live waits on the
+    # clock for each frame's timestamp, as a player does. Both read through
+    # fakesink handoffs so corrupted buffers and bus errors fail the check.
     Gst.init(None)
-    pipeline = Gst.parse_launch(source + " ! fakesink name=sink sync=true signal-handoffs=true enable-last-sample=false")
+    if args.live:
+        spec = source + " ! fakesink name=sink sync=true signal-handoffs=true enable-last-sample=false"
+    else:
+        spec = source + ",stream.is-live=(string)false ! fakesink name=sink sync=false signal-handoffs=true enable-last-sample=false"
+    pipeline = Gst.parse_launch(spec)
     came = []
     corrupted = []
 
@@ -164,12 +146,13 @@ try:
             corrupted.append(now)
             return
         digest = None
-        ok, info = buffer.map(Gst.MapFlags.READ)
-        if ok:
-            try:
-                digest = hashlib.blake2b(info.data, digest_size=16).digest()
-            finally:
-                buffer.unmap(info)
+        if args.repaint:
+            ok, info = buffer.map(Gst.MapFlags.READ)
+            if ok:
+                try:
+                    digest = hashlib.blake2b(info.data, digest_size=16).digest()
+                finally:
+                    buffer.unmap(info)
         came.append((now, digest))
 
 
@@ -216,18 +199,19 @@ try:
             print(f"stream {node_state()}", flush=True)
             if args.pause_first == "paused":
                 hold("release")
-                # For the portal to hear of it while paused; and what the stream
-                # went through meanwhile.
-                went = []
-                end = time.monotonic() + args.pause_seconds
-                while time.monotonic() < end:
-                    if (now := node_state()) not in went[-1:]:
-                        went.append(now)
-                    time.sleep(0.2)
-                print(f"while paused: {' then '.join(map(str, went))}", flush=True)
+            # Stay paused for pause_seconds (letting the portal hear of a
+            # paused release, or aging the held frame's pre-pause timestamp
+            # before a resumed release); record what the stream went through.
+            went = []
+            end = time.monotonic() + args.pause_seconds
+            while time.monotonic() < end:
+                if (now := node_state()) not in went[-1:]:
+                    went.append(now)
+                time.sleep(0.2)
+            print(f"while paused: {' then '.join(map(str, went))}", flush=True)
             # Counted from here: a frame kept over the pause can come at once.
+            # Keep `corrupted` intact across the whole run.
             came.clear()
-            corrupted.clear()
             started = time.monotonic()
             pipeline.set_state(Gst.State.PLAYING)
             until("the stream to resume", lambda: node_state() == "running")

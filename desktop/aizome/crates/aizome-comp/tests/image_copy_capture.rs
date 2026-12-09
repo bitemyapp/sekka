@@ -48,7 +48,7 @@ struct Heard {
     stopped: bool,
     transform: Option<wl_output::Transform>,
     damage: Vec<(i32, i32, i32, i32)>,
-    presented: bool,
+    presented: Option<Duration>,
     ready: bool,
     failed: Option<FailureReason>,
     toplevels: Vec<(Toplevel, String)>,
@@ -62,7 +62,7 @@ impl Heard {
     }
 
     fn forget_frame(&mut self) {
-        (self.transform, self.damage, self.presented, self.ready, self.failed) = (None, Vec::new(), false, false, None);
+        (self.transform, self.damage, self.presented, self.ready, self.failed) = (None, Vec::new(), None, false, None);
     }
 }
 
@@ -198,7 +198,7 @@ impl Capturer {
         }
         frame.destroy();
         assert_eq!(self.heard.transform, Some(wl_output::Transform::Normal));
-        assert!(self.heard.presented, "no presentation time");
+        assert!(self.heard.presented.is_some(), "no presentation time");
         let (pool, buffer, file, (w, h)) = self.target.take().expect("a capture sent");
         pool.destroy();
         buffer.destroy();
@@ -401,14 +401,35 @@ fn a_held_first_frame_is_ready_once_released() {
     let frame = cap.start(&session);
     assert!(cap.finish(&frame, Duration::from_millis(400)).is_none(), "the held frame came");
     assert_eq!(hold(CopyHold::State), "holding");
+    let before_release = Instant::now();
+    std::thread::sleep(Duration::from_millis(250));
     assert_eq!(hold(CopyHold::Release), "off");
     let pic = cap.finish(&frame, Duration::from_secs(5)).expect("the frame released");
+    let held_pts = cap.heard.presented.expect("held presentation time");
     assert!(near(pic.px(x, y), rgb(BLUE)), "{:?}", pic.px(x, y));
     assert_eq!(cap.heard.damage, vec![(0, 0, 1280, 800)]);
-    // Only the next session's first frame was held.
+    // Only the next session's first frame was held, and the held frame kept its
+    // pre-release capture timestamp rather than stamping at release time.
     let frame = cap.start(&session);
     client.send(Cmd::Color(ORANGE));
     cap.finish(&frame, Duration::from_secs(5)).expect("a later frame, not held");
+    let next_pts = cap.heard.presented.expect("next presentation time");
+    assert!(
+        next_pts.saturating_sub(held_pts) >= before_release.elapsed().saturating_sub(Duration::from_millis(100)),
+        "held frame should preserve pre-release presentation time: held={held_pts:?}, next={next_pts:?}"
+    );
+
+    // Destroying a session while its first frame is held still delivers ready to
+    // the surviving frame.
+    let session = cap.output_session();
+    assert_eq!(hold(CopyHold::Hold), "armed");
+    let surviving = cap.start(&session);
+    assert!(cap.finish(&surviving, Duration::from_millis(400)).is_none(), "the held frame came");
+    assert_eq!(hold(CopyHold::State), "holding");
+    session.destroy();
+    let pic = cap.finish(&surviving, Duration::from_secs(5)).expect("surviving frame after session destroy");
+    assert!(near(pic.px(x, y), rgb(ORANGE)), "{:?}", pic.px(x, y));
+    assert_eq!(hold(CopyHold::State), "off");
 
     let session = cap.output_session();
     assert_eq!(hold(CopyHold::Hold), "armed");
@@ -591,7 +612,10 @@ impl Dispatch<Frame, ()> for Heard {
         match event {
             Event::Transform { transform: WEnum::Value(t) } => h.transform = Some(t),
             Event::Damage { x, y, width, height } => h.damage.push((x, y, width, height)),
-            Event::PresentationTime { .. } => h.presented = true,
+            Event::PresentationTime { tv_sec_hi, tv_sec_lo, tv_nsec } => {
+                let secs = (u64::from(tv_sec_hi) << 32) | u64::from(tv_sec_lo);
+                h.presented = Some(Duration::new(secs, tv_nsec));
+            }
             Event::Ready => h.ready = true,
             Event::Failed { reason: WEnum::Value(r) } => h.failed = Some(r),
             _ => {}

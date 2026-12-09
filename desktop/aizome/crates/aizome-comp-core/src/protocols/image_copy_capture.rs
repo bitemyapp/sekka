@@ -80,8 +80,9 @@ enum Hold {
     Off,
     /// The next session's first frame.
     Armed,
-    /// A first frame copied: its ready waits for the release.
-    Holding { frame: Frame, damage: Vec<Rectangle<i32, Physical>>, fence: Option<OwnedFd> },
+    /// A first frame copied: its ready waits for the release, keeping the
+    /// presentation time from when it was copied.
+    Holding { frame: Frame, damage: Vec<Rectangle<i32, Physical>>, fence: Option<OwnedFd>, presented: Duration },
 }
 
 struct SessionState {
@@ -309,19 +310,26 @@ impl Dispatch<Session, ()> for State {
 
     fn destroyed(state: &mut State, _: ClientId, session: &Session, _: &()) {
         let id = session.id();
-        let ext = &mut state.az.screencopy.ext;
-        ext.sessions.retain(|s| s.resource.id() != id);
-        if matches!(&ext.hold, Hold::Holding { frame, .. } if frame.data::<FrameData>().is_some_and(|d| d.session == id))
-        {
-            ext.hold = Hold::Off;
-        }
-        // Its frames outlive it, but have nothing more to show.
-        ext.pending.retain(|p| {
-            if p.session == id {
-                p.frame.failed(frame::FailureReason::Stopped);
+        let held = {
+            let ext = &mut state.az.screencopy.ext;
+            ext.sessions.retain(|s| s.resource.id() != id);
+            // Its frames outlive it, but have nothing more to show.
+            ext.pending.retain(|p| {
+                if p.session == id {
+                    p.frame.failed(frame::FailureReason::Stopped);
+                }
+                p.session != id
+            });
+            if matches!(&ext.hold, Hold::Holding { frame, .. } if frame.data::<FrameData>().is_some_and(|d| d.session == id))
+            {
+                std::mem::take(&mut ext.hold)
+            } else {
+                Hold::Off
             }
-            p.session != id
-        });
+        };
+        if let Hold::Holding { frame, damage, fence, presented } = held {
+            after_fence(state, fence, move |state| ready(state, &frame, &damage, presented));
+        }
     }
 }
 
@@ -509,14 +517,15 @@ pub fn flush(state: &mut State) {
                 state.az.screencopy.stats.record(cpu, None);
                 // A session's first frame is all damage.
                 let damage = if first { vec![Rectangle::from_size(size)] } else { damage_rects(damage, size) };
+                let presented: Duration = state.az.clock.now().into();
                 let frame = p.frame;
                 let hold = &mut state.az.screencopy.ext.hold;
                 if first_shown && matches!(hold, Hold::Armed) {
                     warn!("image copy capture: holding a session's first frame, as asked");
-                    *hold = Hold::Holding { frame, damage, fence };
+                    *hold = Hold::Holding { frame, damage, fence, presented };
                     continue;
                 }
-                after_fence(state, fence, move |state| ready(state, &frame, &damage));
+                after_fence(state, fence, move |state| ready(state, &frame, &damage, presented));
             }
             Err(e) => {
                 warn!("image copy capture: {e}");
@@ -575,7 +584,7 @@ fn follow_sources(state: &mut State) {
 }
 
 /// Tells the client its frame is in the buffer.
-fn ready(state: &State, frame: &Frame, damage: &[Rectangle<i32, Physical>]) {
+fn ready(state: &State, frame: &Frame, damage: &[Rectangle<i32, Physical>], presented: Duration) {
     if !frame.is_alive() {
         return;
     }
@@ -590,9 +599,8 @@ fn ready(state: &State, frame: &Frame, damage: &[Rectangle<i32, Physical>]) {
     for r in damage {
         frame.damage(r.loc.x, r.loc.y, r.size.w, r.size.h);
     }
-    let t: Duration = state.az.clock.now().into();
-    let secs = t.as_secs();
-    frame.presentation_time((secs >> 32) as u32, secs as u32, t.subsec_nanos());
+    let secs = presented.as_secs();
+    frame.presentation_time((secs >> 32) as u32, secs as u32, presented.subsec_nanos());
     frame.ready();
 }
 
@@ -614,9 +622,9 @@ pub fn debug_hold(state: &mut State, what: aizome_ipc::CopyHold) -> &'static str
         }
         CopyHold::State => {}
         CopyHold::Release => {
-            if let Hold::Holding { frame, damage, fence } = std::mem::take(hold) {
+            if let Hold::Holding { frame, damage, fence, presented } = std::mem::take(hold) {
                 warn!("image copy capture: releasing the frame held");
-                after_fence(state, fence, move |state| ready(state, &frame, &damage));
+                after_fence(state, fence, move |state| ready(state, &frame, &damage, presented));
             }
         }
     }
