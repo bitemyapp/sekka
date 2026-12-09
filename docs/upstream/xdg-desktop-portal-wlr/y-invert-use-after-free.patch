@@ -1,4 +1,4 @@
-From 38ff5404339cad0806b3554a050fc1a8fc5b3e10 Mon Sep 17 00:00:00 2001
+From 49d9a6ec2788e60be4274084c19abf51744ddc99 Mon Sep 17 00:00:00 2001
 From: Chris Allen <cma@bitemyapp.com>
 Date: Mon, 30 Nov 2026 17:15:56 -0600
 Subject: [PATCH] screencast: PLACEHOLDER, write this commit message yourself
@@ -11,8 +11,8 @@ docs/upstream/xdg-desktop-portal-wlr/README.md describes the change.
  include/pipewire_screencast.h        |  2 +-
  src/screencast/ext_image_copy.c      |  4 +++-
  src/screencast/pipewire_screencast.c | 10 +++++++---
- src/screencast/wlr_screencopy.c      |  9 ++++++++-
- 4 files changed, 19 insertions(+), 6 deletions(-)
+ src/screencast/wlr_screencopy.c      | 10 +++++++++-
+ 4 files changed, 20 insertions(+), 6 deletions(-)
 
 diff --git a/include/pipewire_screencast.h b/include/pipewire_screencast.h
 index f8cd88e..1bfb4dc 100644
@@ -88,7 +88,7 @@ index 253473f..7f29c6f 100644
  		// fall through
  	default:
 diff --git a/src/screencast/wlr_screencopy.c b/src/screencast/wlr_screencopy.c
-index d109f8c..e2a71f4 100644
+index d109f8c..18ebeeb 100644
 --- a/src/screencast/wlr_screencopy.c
 +++ b/src/screencast/wlr_screencopy.c
 @@ -35,7 +35,9 @@ static void wlr_frame_finish(struct xdpw_screencast_instance *cast) {
@@ -113,8 +113,11 @@ index d109f8c..e2a71f4 100644
  }
  
  static void wlr_frame_damage(void *data, struct zwlr_screencopy_frame_v1 *frame,
-@@ -235,6 +241,7 @@ static void wlr_register_cb(struct xdpw_screencast_instance *cast) {
+@@ -233,8 +239,10 @@ static const struct zwlr_screencopy_frame_v1_listener wlr_frame_listener = {
+ static void wlr_register_cb(struct xdpw_screencast_instance *cast) {
+ 	assert(cast->target->type == MONITOR);
  
++	wlr_frame_finish(cast);
  	struct zwlr_screencopy_frame_v1 *frame = zwlr_screencopy_manager_v1_capture_output(
  		cast->ctx->screencopy_manager, cast->target->with_cursor, cast->target->output->output);
 +	cast->wlr_session.wlr_frame = frame;

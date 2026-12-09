@@ -609,19 +609,19 @@ index d092882..d485d55 100644
 2.56.1
 
 
-From f98f9299eeb5010de15db22716c5634cd5e7f10e Mon Sep 17 00:00:00 2001
+From 5baec4a1416457e13de0d0f3b86cd44a04493e75 Mon Sep 17 00:00:00 2001
 From: Chris Allen <cma@bitemyapp.com>
 Date: Wed, 9 Dec 2026 05:43:38 -0600
 Subject: [PATCH 7/7] screencast: handle y-invert in Wayland callback, preserve
  wlr clock, stamp late ready, and skip rejected buffers
 
 ---
- include/pipewire_screencast.h        |  3 +
- include/screencast_common.h          |  9 +++
- src/screencast/ext_image_copy.c      | 12 +++-
- src/screencast/pipewire_screencast.c | 92 +++++++++++++++++++++++++---
- src/screencast/wlr_screencopy.c      | 17 +++++
- 5 files changed, 123 insertions(+), 10 deletions(-)
+ include/pipewire_screencast.h        |  3 ++
+ include/screencast_common.h          |  9 ++++
+ src/screencast/ext_image_copy.c      | 12 ++++-
+ src/screencast/pipewire_screencast.c | 80 +++++++++++++++++++++++++---
+ src/screencast/wlr_screencopy.c      | 39 +++++++++++++-
+ 5 files changed, 132 insertions(+), 11 deletions(-)
 
 diff --git a/include/pipewire_screencast.h b/include/pipewire_screencast.h
 index 1bfb4dc..bcb3c56 100644
@@ -638,10 +638,10 @@ index 1bfb4dc..bcb3c56 100644
  void pwr_update_stream_param(struct xdpw_screencast_instance *cast);
  void xdpw_pwr_stream_create(struct xdpw_screencast_instance *cast);
 diff --git a/include/screencast_common.h b/include/screencast_common.h
-index 70d4695..cbdcded 100644
+index 70d4695..754f74b 100644
 --- a/include/screencast_common.h
 +++ b/include/screencast_common.h
-@@ -62,6 +62,12 @@ struct xdpw_frame_damage {
+@@ -62,6 +62,10 @@ struct xdpw_frame_damage {
  struct xdpw_frame {
  	bool completed;
  	bool y_invert;
@@ -649,18 +649,18 @@ index 70d4695..cbdcded 100644
 +	bool paused;
 +	bool kept_over_pause;
 +	uint64_t kept_at_ns;
-+	uint64_t paused_at_ns;
-+	uint64_t resumed_at_ns;
  	uint64_t tv_sec;
  	uint32_t tv_nsec;
  	uint32_t transformation;
-@@ -203,6 +209,9 @@ struct xdpw_screencast_instance {
+@@ -203,6 +207,11 @@ struct xdpw_screencast_instance {
  	uint64_t pipewire_serial;
  	bool pwr_stream_state;
  	uint32_t framerate;
 +	bool has_last_pts;
++	bool wlr_paused_first_frame;
 +	uint64_t last_pts_ns;
 +	uint64_t last_mono_ns;
++	uint64_t wlr_pts_offset_ns;
  	struct xdpw_timer *process_retry;
  	struct xdpw_timer *capture_timer;
  
@@ -698,7 +698,7 @@ index f3ffbf4..77b3bf5 100644
  		}
  		// Nothing may follow: the cast can be gone
 diff --git a/src/screencast/pipewire_screencast.c b/src/screencast/pipewire_screencast.c
-index d485d55..ee4b51c 100644
+index d485d55..7006906 100644
 --- a/src/screencast/pipewire_screencast.c
 +++ b/src/screencast/pipewire_screencast.c
 @@ -209,6 +209,46 @@ static bool has_drm_fourcc(struct xdpw_screencast_instance *cast, uint32_t forma
@@ -731,24 +731,24 @@ index d485d55..ee4b51c 100644
 +		}
 +		return;
 +	}
-+	uint64_t delta_ns = 0;
 +	if (cast->current_frame.kept_over_pause && now_ns > cast->current_frame.kept_at_ns) {
-+		delta_ns = now_ns - cast->current_frame.kept_at_ns;
-+	} else if (cast->current_frame.paused
-+			&& cast->current_frame.resumed_at_ns > cast->current_frame.paused_at_ns) {
-+		delta_ns = cast->current_frame.resumed_at_ns - cast->current_frame.paused_at_ns;
-+	}
-+	if (delta_ns > 0) {
++		uint64_t delta_ns = now_ns - cast->current_frame.kept_at_ns;
 +		uint64_t total_nsec = (uint64_t)cast->current_frame.tv_nsec + (delta_ns % SPA_NSEC_PER_SEC);
 +		cast->current_frame.tv_sec += delta_ns / SPA_NSEC_PER_SEC + total_nsec / SPA_NSEC_PER_SEC;
 +		cast->current_frame.tv_nsec = total_nsec % SPA_NSEC_PER_SEC;
++	}
++	if (cast->current_frame.paused) {
++		// On the first wlr frame, we do not know whether presentation happened
++		// before the pause or after resume without assuming a clock epoch.
++		// Measure any excess gap against monotonic time when the next frame arrives.
++		cast->wlr_paused_first_frame = true;
 +	}
 +}
 +
  static bool xdpw_pwr_dequeue_buffer(struct xdpw_screencast_instance *cast) {
  	logprint(TRACE, "pipewire: dequeueing buffer");
  
-@@ -220,6 +260,13 @@ static bool xdpw_pwr_dequeue_buffer(struct xdpw_screencast_instance *cast) {
+@@ -220,6 +260,11 @@ static bool xdpw_pwr_dequeue_buffer(struct xdpw_screencast_instance *cast) {
  
  	cast->current_frame.xdpw_buffer = cast->current_frame.pw_buffer->user_data;
  	cast->current_frame.completed = false;
@@ -757,12 +757,10 @@ index d485d55..ee4b51c 100644
 +	cast->current_frame.paused = false;
 +	cast->current_frame.kept_over_pause = false;
 +	cast->current_frame.kept_at_ns = 0;
-+	cast->current_frame.paused_at_ns = 0;
-+	cast->current_frame.resumed_at_ns = 0;
  	return true;
  }
  
-@@ -328,6 +375,13 @@ bool xdpw_pwr_enqueue_buffer(struct xdpw_screencast_instance *cast) {
+@@ -328,6 +373,13 @@ bool xdpw_pwr_enqueue_buffer(struct xdpw_screencast_instance *cast) {
  	logprint(TRACE, "pipewire: y_invert %d", cast->current_frame.y_invert);
  	logprint(TRACE, "********************");
  
@@ -776,7 +774,7 @@ index d485d55..ee4b51c 100644
  	pw_stream_queue_buffer(cast->stream, pw_buf);
  
  done:
-@@ -397,28 +451,40 @@ static void pwr_handle_stream_state_changed(void *data,
+@@ -397,19 +449,22 @@ static void pwr_handle_stream_state_changed(void *data,
  			pw_stream_trigger_process(cast->stream);
  		} else if (cast->current_frame.completed) {
  			// Kept from before a pause: captured while the stream was
@@ -807,26 +805,17 @@ index d485d55..ee4b51c 100644
  		} else if (!xdpw_wlr_frame_pending(cast)) {
  			// Kept from before a pause, which came before its capture began
  			xdpw_wlr_frame_capture(cast);
-+		} else if (cast->current_frame.paused) {
-+			// Capture still in flight across the pause: record resume time so
-+			// a late ready can advance a stale pre-pause timestamp.
-+			cast->current_frame.resumed_at_ns = xdpw_pwr_monotonic_now_ns();
- 		}
--		// Otherwise its capture is still in flight, and queues it when ready
- 		break;
+@@ -419,6 +474,9 @@ static void pwr_handle_stream_state_changed(void *data,
  	default:
  		cast->pwr_stream_state = false;
  		pwr_disarm_process_retry(cast);
 +		if (cast->current_frame.pw_buffer && xdpw_wlr_frame_pending(cast)) {
-+			if (!cast->current_frame.paused) {
-+				cast->current_frame.paused_at_ns = xdpw_pwr_monotonic_now_ns();
-+			}
 +			cast->current_frame.paused = true;
 +		}
  		// Keep the buffer for when the stream resumes. Queued uncaptured, it
  		// would go out flagged corrupted and stamped with the last frame's
  		// time, zero before the first frame, and a consumer that syncs to
-@@ -638,6 +704,14 @@ static void pwr_handle_stream_remove_buffer(void *data, struct pw_buffer *buffer
+@@ -638,6 +696,12 @@ static void pwr_handle_stream_remove_buffer(void *data, struct pw_buffer *buffer
  		xdpw_wlr_frame_cancel(cast);
  		cast->current_frame.pw_buffer = NULL;
  		cast->current_frame.xdpw_buffer = NULL;
@@ -836,13 +825,11 @@ index d485d55..ee4b51c 100644
 +		cast->current_frame.paused = false;
 +		cast->current_frame.kept_over_pause = false;
 +		cast->current_frame.kept_at_ns = 0;
-+		cast->current_frame.paused_at_ns = 0;
-+		cast->current_frame.resumed_at_ns = 0;
  	}
  	struct xdpw_buffer *xdpw_buffer = buffer->user_data;
  	if (xdpw_buffer) {
 diff --git a/src/screencast/wlr_screencopy.c b/src/screencast/wlr_screencopy.c
-index 1fcf54f..83293e1 100644
+index 1fcf54f..8ee2df6 100644
 --- a/src/screencast/wlr_screencopy.c
 +++ b/src/screencast/wlr_screencopy.c
 @@ -38,9 +38,16 @@ static void wlr_frame_finish(struct xdpw_screencast_instance *cast) {
@@ -886,6 +873,35 @@ index 1fcf54f..83293e1 100644
  }
  
  static void wlr_frame_damage(void *data, struct zwlr_screencopy_frame_v1 *frame,
+@@ -209,8 +226,26 @@ static void wlr_frame_ready(void *data, struct zwlr_screencopy_frame_v1 *frame,
+ 
+ 	logprint(TRACE, "wlroots: ready event handler");
+ 
+-	cast->current_frame.tv_sec = ((((uint64_t)tv_sec_hi) << 32) | tv_sec_lo);
+-	cast->current_frame.tv_nsec = tv_nsec;
++	uint64_t raw_sec = (((uint64_t)tv_sec_hi) << 32) | tv_sec_lo;
++	uint64_t frame_ns = raw_sec * SPA_NSEC_PER_SEC + (uint64_t)tv_nsec;
++	if (cast->wlr_paused_first_frame && cast->has_last_pts) {
++		// If the paused first frame carried a pre-pause presentation time, the
++		// second frame's raw timestamp jumps ahead of monotonic elapsed time by
++		// the stale gap. Subtract that constant offset from this frame onward
++		// so timestamps stay monotonic and in the compositor's clock domain.
++		uint64_t now_ns = xdpw_pwr_monotonic_now_ns();
++		uint64_t elapsed_ns = now_ns >= cast->last_mono_ns ? now_ns - cast->last_mono_ns : 0;
++		uint64_t expected_ns = cast->last_pts_ns + elapsed_ns;
++		if (frame_ns > expected_ns) {
++			cast->wlr_pts_offset_ns = frame_ns - expected_ns;
++		}
++		cast->wlr_paused_first_frame = false;
++	}
++	if (cast->wlr_pts_offset_ns > 0) {
++		frame_ns = frame_ns > cast->wlr_pts_offset_ns ? frame_ns - cast->wlr_pts_offset_ns : 0;
++	}
++	cast->current_frame.tv_sec = frame_ns / SPA_NSEC_PER_SEC;
++	cast->current_frame.tv_nsec = frame_ns % SPA_NSEC_PER_SEC;
+ 	cast->current_frame.completed = true;
+ 	logprint(TRACE, "wlroots: timestamp %"PRIu64":%"PRIu32, cast->current_frame.tv_sec, cast->current_frame.tv_nsec);
+ 
 -- 
 2.56.1
 

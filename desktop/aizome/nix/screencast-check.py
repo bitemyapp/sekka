@@ -136,8 +136,10 @@ try:
     else:
         spec = source + ",stream.is-live=(string)false ! fakesink name=sink sync=false signal-handoffs=true enable-last-sample=false"
     pipeline = Gst.parse_launch(spec)
+    pipeline.set_auto_flush_bus(False)
     came = []
     corrupted = []
+    fatal_errors = []
 
 
     def on_handoff(sink, buffer, pad):
@@ -247,9 +249,10 @@ try:
         frames = [t - started for t, _ in list(came) if t - started <= seconds]
         caps = pipeline.get_by_name("sink").get_static_pad("sink").get_current_caps()
         print(f"negotiated: {caps.to_string()[:200] if caps else None}")
-        fatal_errors = errors()
+        fatal_errors.extend(errors())
     finally:
         pipeline.set_state(Gst.State.NULL)
+        fatal_errors.extend(errors())
     print(f"frames: {len(frames)} in {seconds} s" + (f", the first after {frames[0]:.2f} s" if frames else ""))
     if corrupted:
         sys.exit(f"received {len(corrupted)} corrupted buffer(s)")
