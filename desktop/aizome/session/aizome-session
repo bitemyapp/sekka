@@ -140,10 +140,48 @@ case "$state" in
       # keeping the next login out meanwhile.
       systemctl --user stop aizome-session-watch.service
     }
-    # With no unit names, reset-failed would reset every user unit.
-    reset_failed() {
-      [ "$#" -eq 0 ] || systemctl --user reset-failed "$@"
-    }
+    # Reset only failed units that belong to the session's targets. Passing
+    # unloaded units makes systemctl print errors to tty1 on a fresh boot, and
+    # passing no unit names resets every user unit. Querying forward
+    # PartOf/BindsTo on each failed unit avoids matching escaped reverse
+    # ConsistsOf entries and avoids loading unloaded session units. Run in a
+    # subshell so temporary variables, SYSTEMD_COLORS, and `set -f` never touch
+    # imported environment state.
+    reset_failed() (
+      set -f
+      SYSTEMD_COLORS=0
+      export SYSTEMD_COLORS
+      failed=$(systemctl --user list-units --state=failed --plain --no-legend --no-pager) || exit 0
+      [ -n "$failed" ] || exit 0
+      set --
+      while read -r unit _; do
+        [ -n "$unit" ] || continue
+        deps=$(systemctl --user show --property=PartOf,BindsTo --value -- "$unit") || continue
+        # shellcheck disable=SC2086
+        for target in $deps; do
+          case "$target" in
+            graphical-session.target|aizome-session.target)
+              set -- "$@" "$unit"
+              break
+              ;;
+          esac
+        done
+      done <<EOF
+$failed
+EOF
+      if [ "$#" -gt 0 ]; then
+        err=$(systemctl --user reset-failed -- "$@" 2>&1) || {
+          while IFS= read -r line; do
+            case "$line" in
+              ""|*"not loaded"*) ;;
+              *) printf '%s\n' "$line" >&2 ;;
+            esac
+          done <<EOF
+$err
+EOF
+        }
+      fi
+    )
     import_environment() {
       # shellcheck disable=SC2086
       systemctl --user import-environment $vars || return $?
@@ -159,9 +197,7 @@ case "$state" in
     # Let the session's own units (those bound to its targets) start again
     # even if the last session's end left them failed, at a start limit,
     # say, hit as their display went away. Other user services keep theirs.
-    # shellcheck disable=SC2046
-    reset_failed $(systemctl --user show --property=ConsistsOf,BoundBy --value \
-      graphical-session.target aizome-session.target)
+    reset_failed
     import_environment || exit 1
     # Should this launcher die where no trap runs (SIGKILL, or a stop
     # timeout during cleanup), the watch ends the session instead. It
