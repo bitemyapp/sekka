@@ -304,6 +304,7 @@ pub(crate) struct PanelState {
     pub dir: PathBuf,
     pub entries: std::sync::Arc<Vec<Entry>>,
     pub selected: Vec<usize>,
+    pub listing: u64,
     pub name: String,
     pub hidden: bool,
     pub error: Option<String>,
@@ -377,6 +378,7 @@ impl PanelState {
         entries.sort_by(|a, b| b.dir.cmp(&a.dir).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
         self.entries = std::sync::Arc::new(entries);
         self.selected.clear();
+        self.listing += 1;
     }
 
     fn go(&mut self, dir: PathBuf) {
@@ -420,6 +422,9 @@ impl PanelState {
 }
 
 fn activate(p: &mut PanelState, i: usize) -> Option<Vec<PathBuf>> {
+    if i >= p.entries.len() {
+        return None;
+    }
     // Return activates the list cursor, which can be a row just toggled off.
     // Multiple-open must use the selection, even empty. A pointer activation
     // sends Select before Activate when needed.
@@ -452,6 +457,7 @@ pub(crate) fn show_panel(
         dir,
         entries: Default::default(),
         selected: Vec::new(),
+        listing: 0,
         name,
         hidden: false,
         error: None,
@@ -478,6 +484,8 @@ fn finish(core: &mut Core, panel: u64, result: Option<Vec<PathBuf>>) {
 pub(crate) fn panel_message(core: &mut Core, panel: u64, msg: PanelMsg, platform: &mut dyn Platform) {
     let _ = platform;
     let Some(p) = core.panels.get_mut(&panel) else { return };
+    let window = p.window;
+    let listing_before = p.listing;
     let mut result = None;
     match msg {
         PanelMsg::Go(d) => p.go(d),
@@ -486,7 +494,8 @@ pub(crate) fn panel_message(core: &mut Core, panel: u64, msg: PanelMsg, platform
                 p.go(parent);
             }
         }
-        PanelMsg::Select(s) => {
+        PanelMsg::Select(mut s) => {
+            s.retain(|&i| i < p.entries.len());
             p.selected = s;
             if p.save
                 && let [i] = p.selected[..]
@@ -499,10 +508,13 @@ pub(crate) fn panel_message(core: &mut Core, panel: u64, msg: PanelMsg, platform
             result = activate(p, i).map(Some);
         }
         PanelMsg::DoubleClick(i) => {
-            if p.entries[i].dir {
-                p.go(p.dir.join(&p.entries[i].name));
-            } else {
-                result = activate(p, i).map(Some);
+            if let Some(entry) = p.entries.get(i) {
+                if entry.dir {
+                    let d = p.dir.join(&entry.name);
+                    p.go(d);
+                } else {
+                    result = activate(p, i).map(Some);
+                }
             }
         }
         PanelMsg::Name(n) => p.name = n,
@@ -513,10 +525,18 @@ pub(crate) fn panel_message(core: &mut Core, panel: u64, msg: PanelMsg, platform
         PanelMsg::Confirm => result = p.chosen().map(Some),
         PanelMsg::Cancel => result = Some(None),
     }
-    let window = p.window;
+    let listing_changed = p.listing != listing_before;
     match result {
         Some(r) => finish(core, panel, r),
         None => {
+            if listing_changed
+                && core
+                    .wins
+                    .get(&window)
+                    .is_some_and(|w| w.focused.is_some() && w.focused == w.tree.names.get("panel-files").copied())
+            {
+                core.pending_focus.push((Some(window), "panel-files".into()));
+            }
             if let Some(w) = core.wins.get_mut(&window) {
                 w.dirty = true;
             }
@@ -594,6 +614,7 @@ pub(crate) fn panel_element(core: &Core, id: u64) -> Option<RawElement> {
             .on_activate(move |i| KitMsg::Panel { panel: id, msg: PanelMsg::Activate(i) })
             .on_double_click(move |i| KitMsg::Panel { panel: id, msg: PanelMsg::DoubleClick(i) })
             .type_select(move |i| names[i].name.clone())
+            .key(p.listing)
             .id("panel-files")
             .into()
     };

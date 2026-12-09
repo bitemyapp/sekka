@@ -831,6 +831,13 @@ impl Widget for ListWidget {
         if let Some(d) = moved {
             cx.scrolled(Rect::from_origin_size(Point::ZERO, size), d, &bars);
         }
+        let ls = cx.state::<ListState>();
+        if ls.cursor.is_some_and(|c| c >= n) {
+            ls.cursor = None;
+        }
+        if ls.anchor.is_some_and(|a| a >= n) {
+            ls.anchor = None;
+        }
         let first = ((off / rh).floor().max(0.0) as usize).min(n);
         let last = (((off + size.height) / rh).ceil().max(0.0) as usize).min(n);
         self.shown = first..last;
@@ -939,7 +946,8 @@ impl Widget for ListWidget {
                 };
                 match button {
                     PointerButton::Left => {
-                        if *clicks >= 2 && self.is_selected(i) {
+                        let double = *clicks >= 2 && *clicks % 2 == 0 && !mods.shift() && !mods.super_key();
+                        if double && self.is_selected(i) {
                             self.double_click(cx, i);
                             return Status::Handled;
                         }
@@ -966,7 +974,7 @@ impl Widget for ListWidget {
                             vec![i]
                         };
                         self.select(cx, rows, i);
-                        if *clicks >= 2 {
+                        if double {
                             self.double_click(cx, i);
                         }
                     }
@@ -989,7 +997,11 @@ impl Widget for ListWidget {
                 if n == 0 {
                     return Status::Ignored;
                 }
-                let cur = cx.state::<ListState>().cursor.or(self.selected.last().copied());
+                let cur = cx
+                    .state::<ListState>()
+                    .cursor
+                    .filter(|&c| c < n)
+                    .or_else(|| self.selected.last().copied().filter(|&c| c < n));
                 let shift = k.modifiers.shift();
                 let page = self.page(cx);
                 match &k.key {
