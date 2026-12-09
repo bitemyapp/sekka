@@ -12,6 +12,13 @@ fn main() {
         }
         return;
     }
+    let inherit_cwd_requested = std::env::var_os("HOTARU_INHERIT_CWD").as_deref() == Some(std::ffi::OsStr::new("1"));
+    // Remove before any threads start so neither child shells nor link openers
+    // / file managers launched from Hotaru inherit Super+Return's marker.
+    // SAFETY: single-threaded at process startup before spawning any threads.
+    unsafe {
+        std::env::remove_var("HOTARU_INHERIT_CWD");
+    }
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
     let mut command = PtyCommand::shell();
     let mut settings_path = aizome_hotaru::settings::default_path();
@@ -58,12 +65,31 @@ fn main() {
             }
         }
     }
+    // Super+Return without a Desk folder sets HOTARU_INHERIT_CWD=1 so a new
+    // tab opens in the active pane's directory while bare CLI/app launches
+    // keep the caller's working directory. Keep the caller's directory for
+    // the first window and as a fallback when the pane has no valid directory.
+    let inherit_cwd = command.integrate_shell && command.cwd.is_none() && inherit_cwd_requested;
     if let Some(path) = command.cwd.as_mut() {
-        *path = std::path::absolute(&*path).unwrap_or_else(|_| path.clone());
+        match std::path::absolute(&*path) {
+            Ok(abs) => *path = abs,
+            Err(e) => {
+                eprintln!("Could not resolve working directory {}: {e}", path.display());
+                std::process::exit(2);
+            }
+        }
+    } else if !command.integrate_shell {
+        match std::env::current_dir() {
+            Ok(dir) => command.cwd = Some(dir),
+            Err(e) => {
+                eprintln!("Could not determine current working directory: {e}");
+                std::process::exit(2);
+            }
+        }
     } else {
         command.cwd = std::env::current_dir().ok();
     }
-    let instance = match aizome_hotaru::instance::claim(&command) {
+    let instance = match aizome_hotaru::instance::claim(&command, inherit_cwd) {
         Ok(aizome_hotaru::instance::Claim::Forwarded) => return,
         Ok(aizome_hotaru::instance::Claim::First(instance)) => Some(instance),
         Err(e) => {

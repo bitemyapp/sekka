@@ -11,7 +11,7 @@ use hotaru_io::{PtyCommand, PtySize};
 use crate::clipboard::{ClipboardWorker, CopySource, Job};
 use crate::panes::{Axis, Direction, PaneTree};
 use crate::preferences::{Notice, Page};
-use crate::session::{Command, Defaults, Session};
+use crate::session::{Command, CwdPolicy, Defaults, Session};
 use crate::settings::{self, Access, Action, Bindings, Settings};
 use crate::terminal_view::{Selection, colors_for, terminal_view};
 
@@ -20,7 +20,10 @@ const TAB_MENU_TITLE_LIMIT: NonZeroUsize = NonZeroUsize::new(48).unwrap();
 #[derive(Clone)]
 pub enum Msg {
     NewTab,
-    Launch(PtyCommand),
+    Launch {
+        command: PtyCommand,
+        inherit_cwd: bool,
+    },
     SelectTab(TabId),
     CloseTab,
     Split(Axis),
@@ -64,7 +67,7 @@ pub enum Msg {
     FontFailed(PaneId, u64, String),
     Title(PaneId, String),
     WorkingDirectory(PaneId, std::path::PathBuf),
-    StartupDirectory(PaneId, std::path::PathBuf),
+    StartupDirectory(PaneId, Option<std::path::PathBuf>),
     /// The program ended: its status, and whether it failed as it started.
     Exited(PaneId, String, bool),
     Failed(PaneId, String),
@@ -383,6 +386,11 @@ impl Hotaru {
             command.program = self.settings.shell_program();
         }
         let source = self.active_pane().filter(|_| inherit_cwd);
+        let cwd_policy = if source.is_some() {
+            CwdPolicy::Inherited { fallback: command.cwd.clone() }
+        } else {
+            CwdPolicy::Explicit
+        };
         if let Some(directory) = source.and_then(|pane| pane.working_directory.clone()) {
             command.cwd = Some(directory);
         }
@@ -395,7 +403,7 @@ impl Hotaru {
             (None, "Preview".into())
         } else {
             let defaults = Defaults { colors, scrollback: self.settings.scrollback, cursor };
-            match Session::spawn(id, command, defaults, cx.stream(), inherit_from) {
+            match Session::spawn(id, command, defaults, cx.stream(), inherit_from, cwd_policy) {
                 Ok(session) => (Some(session), "Shell".into()),
                 Err(e) => (None, format!("Could not start shell: {e}")),
             }
@@ -1805,9 +1813,9 @@ impl Program for Hotaru {
                     pane.rect = rect;
                 }
             }
-            Msg::Launch(command) => {
+            Msg::Launch { command, inherit_cwd } => {
                 let previous = std::mem::replace(&mut self.command, command);
-                self.new_tab(cx, false);
+                self.new_tab(cx, inherit_cwd);
                 self.command = previous;
                 cx.activate(self.window);
             }
@@ -2059,7 +2067,7 @@ impl Program for Hotaru {
             }
             Msg::StartupDirectory(id, directory) => {
                 if let Some(pane) = self.panes.iter_mut().find(|pane| pane.id == id) {
-                    pane.working_directory = Some(directory);
+                    pane.working_directory = directory;
                 }
             }
             Msg::WorkingDirectory(id, directory) => {

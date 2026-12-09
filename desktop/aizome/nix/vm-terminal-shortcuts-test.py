@@ -72,19 +72,31 @@ with subtest("foot, chosen before Hotaru, becomes Hotaru once"):
     listed = machine.succeed("cat /home/alice/.config/xdg-terminals.list").split()
     assert listed == ["org.aizome.Hotaru.desktop", "foot.desktop"], listed
 
-with subtest("❖Return opens Hotaru, the default terminal, and typing reaches its shell"):
+with subtest("❖Return opens Hotaru, then a tab in its focused shell's directory"):
     chord("super+Return")
-    until("Hotaru", hotarus)
+    window = until("Hotaru", hotarus)[0]
+    directory = "/tmp/hotaru-tab-cwd"
+    where = "/tmp/hotaru-where"
+    user(f"mkdir {directory} && printf 'tty\\npwd\\n' > {where}")
 
-    def typed():
-        # Retried: the shell may not have started when the window appears.
-        type_text("printf typed-into-hotaru > /tmp/hotaru-typed")
+    def location(record, before="", previous_tty=None):
+        # The shell may still be starting when its window appears, or a new
+        # tab may take focus mid-line; clear any partial input and avoid quotes.
+        chord("ctrl+c")
+        type_text(f"{before}sh {where} > {record}")
         user("aizomectl input key Return")
-        status, _ = machine.execute('test "$(cat /tmp/hotaru-typed)" = typed-into-hotaru')
-        return status == 0
+        status, text = machine.execute(f"cat {record}")
+        fields = text.splitlines()
+        if status == 0 and len(fields) == 2 and fields[0] != previous_tty:
+            return fields
 
-    until("a command typed into Hotaru runs", typed)
+    first_tty, first_cwd = until("cd in the first tab", lambda: location("/tmp/hotaru-first", f"cd {directory} && "))
+    assert first_cwd == directory, first_cwd
     machine.screenshot("00-hotaru-default")
+    chord("super+Return")
+    _, next_cwd = until("a second shell takes input", lambda: location("/tmp/hotaru-next", previous_tty=first_tty))
+    assert next_cwd == directory, next_cwd
+    assert [w["id"] for w in hotarus()] == [window["id"]]
     chord("super+q")
     until("Quit closes Hotaru", lambda: not hotarus())
 

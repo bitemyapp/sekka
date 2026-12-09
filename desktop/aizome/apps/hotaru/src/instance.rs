@@ -35,16 +35,19 @@ struct Request {
     env: Vec<(Vec<u8>, Vec<u8>)>,
     #[serde(default)]
     integrate_shell: bool,
+    #[serde(default)]
+    inherit_cwd: bool,
 }
 
 impl Request {
-    fn from_command(command: &PtyCommand) -> Self {
+    fn from_command(command: &PtyCommand, inherit_cwd: bool) -> Self {
         Self {
             program: command.program.as_bytes().to_vec(),
             args: command.args.iter().map(|s| s.as_bytes().to_vec()).collect(),
             cwd: command.cwd.as_ref().map(|p| p.as_os_str().as_bytes().to_vec()),
             env: command.env.iter().map(|(k, v)| (k.as_bytes().to_vec(), v.as_bytes().to_vec())).collect(),
             integrate_shell: command.integrate_shell,
+            inherit_cwd,
         }
     }
     fn command(self) -> PtyCommand {
@@ -59,7 +62,7 @@ impl Request {
     }
 }
 
-pub fn claim(command: &PtyCommand) -> io::Result<Claim> {
+pub fn claim(command: &PtyCommand, inherit_cwd: bool) -> io::Result<Claim> {
     let runtime = std::env::var_os("XDG_RUNTIME_DIR")
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
@@ -94,7 +97,7 @@ pub fn claim(command: &PtyCommand) -> io::Result<Claim> {
     if err.kind() != io::ErrorKind::WouldBlock {
         return Err(err);
     }
-    let bytes = serde_json::to_vec(&Request::from_command(command))?;
+    let bytes = serde_json::to_vec(&Request::from_command(command, inherit_cwd))?;
     if bytes.len() > MAX_REQUEST {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "Command is too large"));
     }
@@ -145,7 +148,8 @@ impl Instance {
                     continue;
                 }
                 let Ok(request) = serde_json::from_slice::<Request>(&bytes) else { continue };
-                if !tx.send(Msg::Launch(request.command())) {
+                let inherit_cwd = request.inherit_cwd;
+                if !tx.send(Msg::Launch { command: request.command(), inherit_cwd }) {
                     return;
                 }
                 let _ = stream.write_all(&[1]);

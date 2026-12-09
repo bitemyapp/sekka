@@ -105,6 +105,14 @@ impl Shared {
         }
     }
 }
+/// How a new pane's working directory was chosen.
+pub enum CwdPolicy {
+    /// Explicitly requested (or command caller's directory); surface errors.
+    Explicit,
+    /// Inherited from another pane; fall back if the inherited path disappeared.
+    Inherited { fallback: Option<std::path::PathBuf> },
+}
+
 impl Session {
     pub fn spawn(
         id: PaneId,
@@ -112,6 +120,7 @@ impl Session {
         defaults: Defaults,
         tx: MsgSender<Msg>,
         inherit_from: Option<&Session>,
+        cwd_policy: CwdPolicy,
     ) -> io::Result<Self> {
         let (session, receiver) = Self::channel()?;
         let worker = session.shared.clone();
@@ -131,10 +140,7 @@ impl Session {
             if worker.stopping.load(Ordering::Acquire) {
                 return;
             }
-            if let Some(path) = &command.cwd {
-                tx.send(Msg::StartupDirectory(id, path.clone()));
-            }
-            if let Err(e) = run(id, command, defaults, tx.clone(), receiver, worker.clone()) {
+            if let Err(e) = run(id, command, cwd_policy, defaults, tx.clone(), receiver, worker.clone()) {
                 tx.send(Msg::Failed(id, e.to_string()));
             }
             worker.stopping.store(true, Ordering::Release);
@@ -513,14 +519,23 @@ fn publish_events(
             TerminalEvent::WorkingDirectory(uri) => {
                 if uri.is_empty() {
                     directory = Some(std::path::PathBuf::new());
-                } else if let Some(path) = hostname.and_then(|host| hotaru_io::launch::directory_from_osc7(&uri, host))
-                {
-                    // Derive the cwd title as native text. Shell hooks never
-                    // emit untrusted filename bytes inside an OSC title.
-                    if !*seen_title {
-                        title = Some(path.to_string_lossy().into_owned());
+                } else if let Some(host) = hostname {
+                    match hotaru_io::launch::classify_osc7(&uri, host) {
+                        hotaru_io::launch::Osc7Directory::Accepted(path) => {
+                            // Derive the cwd title as native text. Shell hooks never
+                            // emit untrusted filename bytes inside an OSC title.
+                            if !*seen_title {
+                                title = Some(path.to_string_lossy().into_owned());
+                            }
+                            directory = Some(path);
+                        }
+                        hotaru_io::launch::Osc7Directory::InvalidLocal => {
+                            // Clear any stale accepted report so live PTY
+                            // directory lookup can still run for local shells.
+                            directory = Some(std::path::PathBuf::new());
+                        }
+                        hotaru_io::launch::Osc7Directory::Ignored => {}
                     }
-                    directory = Some(path);
                 }
             }
             TerminalEvent::Bell => bell = true,
@@ -560,14 +575,37 @@ fn publish_events(
 
 fn run(
     id: PaneId,
-    command: PtyCommand,
+    mut command: PtyCommand,
+    cwd_policy: CwdPolicy,
     defaults: Defaults,
     tx: MsgSender<Msg>,
     commands: mpsc::Receiver<Command>,
     shared: Arc<Shared>,
 ) -> io::Result<()> {
     let size = PtySize::default();
-    let mut pty = Pty::spawn(command, size)?;
+    let mut pty = match Pty::spawn(command.clone(), size) {
+        Ok(pty) => pty,
+        Err(e) => match cwd_policy {
+            CwdPolicy::Inherited { fallback } if command.cwd.is_some() => {
+                let fallback = fallback.filter(|path| command.cwd.as_ref() != Some(path) && path.is_dir());
+                if let Some(path) = fallback {
+                    command.cwd = Some(path);
+                    match Pty::spawn(command.clone(), size) {
+                        Ok(pty) => pty,
+                        Err(_) => {
+                            command.cwd = None;
+                            Pty::spawn(command.clone(), size)?
+                        }
+                    }
+                } else {
+                    command.cwd = None;
+                    Pty::spawn(command.clone(), size)?
+                }
+            }
+            _ => return Err(e),
+        },
+    };
+    tx.send(Msg::StartupDirectory(id, command.cwd));
     shared.child.store(pty.child_id(), Ordering::Release);
     let gather = Gather::spawn(id, &pty, shared.clone())?;
     let started = Instant::now();
@@ -1075,8 +1113,9 @@ mod tests {
             scrollback: 100,
             cursor: (hotaru_core::CursorShape::Block, true),
         };
-        let worker =
-            std::thread::spawn(move || run(crate::ids::PaneId::new(1), child, defaults, sender, commands, shared));
+        let worker = std::thread::spawn(move || {
+            run(crate::ids::PaneId::new(1), child, CwdPolicy::Explicit, defaults, sender, commands, shared)
+        });
         assert!(harness.settle(Duration::from_secs(5), |probe| probe.exited));
         let frame = harness.program().frame.as_ref().unwrap();
         assert_eq!((frame.cols, frame.rows), (201, 51));
@@ -1108,8 +1147,9 @@ mod tests {
             scrollback: 100,
             cursor: (hotaru_core::CursorShape::Block, true),
         };
-        let worker =
-            std::thread::spawn(move || run(crate::ids::PaneId::new(1), child, defaults, sender, commands, shared));
+        let worker = std::thread::spawn(move || {
+            run(crate::ids::PaneId::new(1), child, CwdPolicy::Explicit, defaults, sender, commands, shared)
+        });
         assert!(harness.settle(Duration::from_secs(30), |probe| probe.exited));
         let text = harness.program().frame.as_ref().unwrap().plain_text();
         let mut at = 0;

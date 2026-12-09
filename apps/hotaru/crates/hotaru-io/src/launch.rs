@@ -135,27 +135,44 @@ fn terminfo_available(directory: &Path) -> bool {
         })
 }
 
-/// Accept a bounded local OSC 7 directory without interpreting shell text.
-/// `file:` URI paths are percent-decoded as bytes, preserving non-UTF-8 Linux
-/// names. Kitty's cwd URI uses its raw path form instead. Foreign hosts, URI
-/// credentials/ports, relative paths, C0/C1 controls and NUL are rejected.
-pub fn directory_from_osc7(uri: &str, hostname: &str) -> Option<PathBuf> {
-    if uri.len() > 16 * 1024 {
-        return None;
-    }
+/// Outcome of classifying an OSC 7 working-directory URI against the local host.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Osc7Directory {
+    /// A validated local directory path.
+    Accepted(PathBuf),
+    /// A local-host report whose path was unrepresentable or rejected (for
+    /// example containing a newline or exceeding the length limit), so any
+    /// previously accepted local directory report is stale.
+    InvalidLocal,
+    /// A non-local host or unsupported URI scheme; leave local state untouched.
+    Ignored,
+}
+
+/// Classify an OSC 7 working-directory URI against the local kernel hostname.
+pub fn classify_osc7(uri: &str, hostname: &str) -> Osc7Directory {
     let (body, encoded) = if let Some(body) = uri.strip_prefix("file://") {
         (body, true)
+    } else if let Some(body) = uri.strip_prefix("kitty-shell-cwd://") {
+        (body, false)
     } else {
-        (uri.strip_prefix("kitty-shell-cwd://")?, false)
+        return Osc7Directory::Ignored;
     };
-    let (host, path) = body.split_once('/')?;
     // Match the pinned Linux reference: require an explicit localhost or the
     // exact kernel hostname. No DNS lookups or mutable HOSTNAME environment.
-    if host.is_empty() || (host != "localhost" && host != hostname) {
-        return None;
+    let path = if let Some(rest) = body.strip_prefix("localhost/") {
+        rest
+    } else if !hostname.is_empty()
+        && let Some(rest) = body.strip_prefix(hostname).and_then(|rest| rest.strip_prefix('/'))
+    {
+        rest
+    } else {
+        return Osc7Directory::Ignored;
+    };
+    if uri.len() > 16 * 1024 {
+        return Osc7Directory::InvalidLocal;
     }
     if encoded && path.contains(['?', '#']) {
-        return None;
+        return Osc7Directory::InvalidLocal;
     }
     let mut bytes = Vec::with_capacity(path.len().min(4095) + 1);
     bytes.push(b'/');
@@ -163,19 +180,33 @@ pub fn directory_from_osc7(uri: &str, hostname: &str) -> Option<PathBuf> {
     while let Some(byte) = source.next() {
         let byte = if encoded && byte == b'%' {
             let hex = |byte: u8| (byte as char).to_digit(16).map(|v| v as u8);
-            hex(source.next()?)? * 16 + hex(source.next()?)?
+            let (Some(hi), Some(lo)) = (source.next().and_then(hex), source.next().and_then(hex)) else {
+                return Osc7Directory::InvalidLocal;
+            };
+            hi * 16 + lo
         } else {
             byte
         };
         if byte < 0x20 || byte == 0x7f || bytes.len() == 4096 {
-            return None;
+            return Osc7Directory::InvalidLocal;
         }
         bytes.push(byte);
     }
     if contains_controls(&bytes) {
-        return None;
+        return Osc7Directory::InvalidLocal;
     }
-    Some(PathBuf::from(OsString::from_vec(bytes)))
+    Osc7Directory::Accepted(PathBuf::from(OsString::from_vec(bytes)))
+}
+
+/// Accept a bounded local OSC 7 directory without interpreting shell text.
+/// `file:` URI paths are percent-decoded as bytes, preserving non-UTF-8 Linux
+/// names. Kitty's cwd URI uses its raw path form instead. Foreign hosts, URI
+/// credentials/ports, relative paths, C0/C1 controls and NUL are rejected.
+pub fn directory_from_osc7(uri: &str, hostname: &str) -> Option<PathBuf> {
+    match classify_osc7(uri, hostname) {
+        Osc7Directory::Accepted(path) => Some(path),
+        Osc7Directory::InvalidLocal | Osc7Directory::Ignored => None,
+    }
 }
 
 fn contains_controls(mut bytes: &[u8]) -> bool {
@@ -268,6 +299,18 @@ mod tests {
         }
         assert!(
             directory_from_osc7(&format!("file://host/{}", "x".repeat(4096)), "host").is_none()
+        );
+        assert_eq!(classify_osc7("file://host/tmp/%0a", "host"), Osc7Directory::InvalidLocal);
+        assert_eq!(
+            classify_osc7(&format!("file://host/{}", "x".repeat(20_000)), "host"),
+            Osc7Directory::InvalidLocal
+        );
+        assert_eq!(classify_osc7("file://remote/tmp/%0a", "host"), Osc7Directory::Ignored);
+        assert_eq!(classify_osc7("https://host/tmp", "host"), Osc7Directory::Ignored);
+        assert_eq!(classify_osc7("file://ハハハハ", "host"), Osc7Directory::Ignored);
+        assert_eq!(
+            classify_osc7("kitty-shell-cwd://pc/写真写真", "pc"),
+            Osc7Directory::Accepted("/写真写真".into())
         );
     }
 

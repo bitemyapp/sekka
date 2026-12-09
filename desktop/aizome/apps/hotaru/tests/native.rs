@@ -232,7 +232,7 @@ fn internal_panes_inherit_reported_cwd_but_external_launch_keeps_its_directory()
     );
     let mut explicit = PtyCommand::shell();
     explicit.cwd = Some("/tmp/requested-directory".into());
-    h.send(Msg::Launch(explicit));
+    h.send(Msg::Launch { command: explicit, inherit_cwd: false });
     assert_eq!(
         h.program().active_pane().unwrap().working_directory.as_deref(),
         Some(std::path::Path::new("/tmp/requested-directory"))
@@ -306,7 +306,7 @@ fn new_tabs_and_splits_follow_the_focused_shell_without_directory_reports() {
         h.send(Msg::NewTab);
         let reported = h.program().active_pane().unwrap().id;
         started(&mut h, reported, &second_dir);
-        h.send(Msg::Launch(command));
+        h.send(Msg::Launch { command, inherit_cwd: false });
         let external = h.program().active_pane().unwrap().id;
         started(&mut h, external, &root);
         h.send(Msg::Input(external, vec![4]));
@@ -315,6 +315,110 @@ fn new_tabs_and_splits_follow_the_focused_shell_without_directory_reports() {
         let after_exit = h.program().active_pane().unwrap().id;
         started(&mut h, after_exit, &root);
     }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+fn private_temp_dir(prefix: &str) -> std::path::PathBuf {
+    use std::os::unix::fs::DirBuilderExt;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let base = std::env::temp_dir();
+    let pid = std::process::id();
+    for _ in 0..64 {
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let candidate = base.join(format!("{prefix}-{pid}-{n}"));
+        let mut builder = std::fs::DirBuilder::new();
+        builder.mode(0o700);
+        match builder.create(&candidate) {
+            Ok(()) => return std::fs::canonicalize(&candidate).unwrap_or(candidate),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => panic!("create private temp dir {}: {e}", candidate.display()),
+        }
+    }
+    panic!("could not allocate private temp dir for {prefix}");
+}
+
+#[test]
+fn new_tab_uses_the_outer_shell_directory_after_a_nested_shell_exits() {
+    let home = private_temp_dir("hotaru-nested-cwd");
+    let outer = home.join("outer");
+    let inner = outer.join("inner");
+    std::fs::create_dir_all(&inner).unwrap();
+    std::fs::write(
+        home.join(".bashrc"),
+        r#"PS1='READY> '
+PROMPT_COMMAND=
+printf 'START:%s\n' "${PWD##*/}"
+nested() {
+    (cd inner && exec bash --rcfile "$HOTARU_RESOURCES_DIR/shell-integration/bash/rc.bash")
+    PS1='BACK> '
+}
+"#,
+    )
+    .unwrap();
+    let resources = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../apps/hotaru/resources");
+    let mut command = PtyCommand::shell();
+    command.cwd = Some(outer.clone());
+    command.env.extend([("HOME".into(), home.as_os_str().into()), ("HOTARU_RESOURCES_DIR".into(), resources.into())]);
+    let mut app = Hotaru::new(command);
+    app.settings.shell = Some("bash".into());
+    app.settings.shell_integration = true;
+    let mut h = Harness::new(app);
+    let wait_for_text = |h: &mut Harness<Hotaru>, text: &str| {
+        assert!(
+            h.settle(Duration::from_secs(5), |app| app.active_pane().unwrap().snapshot.plain_text().contains(text))
+        );
+    };
+    wait_for_text(&mut h, "READY>");
+    let source = h.program().active_pane().unwrap().id;
+    h.send(Msg::Input(source, b"nested\n".to_vec()));
+    assert!(h.settle(Duration::from_secs(5), |app| {
+        app.active_pane().unwrap().working_directory.as_deref() == Some(inner.as_path())
+    }));
+    h.send(Msg::Input(source, b"exit\n".to_vec()));
+    wait_for_text(&mut h, "BACK>");
+    h.command(h.window(), 't');
+    assert_ne!(h.program().active_pane().unwrap().id, source);
+    wait_for_text(&mut h, "READY>");
+    let text = h.program().active_pane().unwrap().snapshot.plain_text();
+    assert!(text.contains("START:outer"), "new shell started in the wrong directory: {text}");
+    drop(h);
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+fn inherited_deleted_directory_falls_back_to_launch_directory() {
+    let root = private_temp_dir("hotaru-deleted-cwd");
+    let fallback = root.join("fallback");
+    let doomed = root.join("doomed");
+    std::fs::create_dir_all(&fallback).unwrap();
+    std::fs::create_dir_all(&doomed).unwrap();
+    let mut command = PtyCommand::new("/bin/sh");
+    command.cwd = Some(fallback.clone());
+    command.args = vec!["-c".into(), "printf 'STARTED:%s\\n' \"$PWD\"; sleep 5".into()];
+    let mut app = keeping(command.clone());
+    app.settings.shell_integration = false;
+    let mut h = Harness::new(app);
+    let first = h.program().active_pane().unwrap().id;
+    assert!(h.settle(Duration::from_secs(5), |app| {
+        app.panes.iter().any(|p| p.id == first && p.snapshot.plain_text().contains("STARTED:"))
+    }));
+    h.send(Msg::WorkingDirectory(first, doomed.clone()));
+    std::fs::remove_dir(&doomed).unwrap();
+    let mut launch = command;
+    launch.cwd = Some(fallback.clone());
+    h.send(Msg::Launch { command: launch, inherit_cwd: true });
+    let second = h.program().active_pane().unwrap().id;
+    assert_ne!(second, first);
+    let expected = format!("STARTED:{}", fallback.display());
+    assert!(
+        h.settle(Duration::from_secs(5), |app| {
+            app.panes.iter().any(|p| p.id == second && p.snapshot.plain_text().contains(&expected))
+        }),
+        "inherited launch did not fall back after active pane directory disappeared"
+    );
+    assert_eq!(h.program().active_pane().unwrap().working_directory.as_deref(), Some(fallback.as_path()));
+    drop(h);
     std::fs::remove_dir_all(root).unwrap();
 }
 

@@ -49,12 +49,23 @@ fn with_index<T>(f: impl FnOnce(&mut AppIndex) -> T) -> T {
 /// Start the default terminal, in `cwd` (else the home folder), with the
 /// session's environment.
 pub fn spawn(az: &Aizome, cwd: Option<PathBuf>) {
-    let env = crate::session::session_env(az);
+    let mut env = crate::session::session_env(az);
+    // Only request active-pane cwd inheritance when no Desk folder is
+    // configured (even if a configured one disappeared) and the default
+    // terminal resolves to Hotaru.
+    let allow_inherit_cwd = cwd.is_none() && az.view.desk_folder.is_none();
     let started = std::thread::Builder::new().name("aizome-terminal".into()).spawn(move || {
         let Some(argv) = with_index(|index| index.terminal_exec()) else {
             warn!("❖Return: no terminal is installed");
             return;
         };
+        let is_hotaru = argv
+            .first()
+            .and_then(|prog| std::path::Path::new(prog).file_name())
+            .is_some_and(|name| name == "aizome-hotaru");
+        if allow_inherit_cwd && is_hotaru {
+            env.push(("HOTARU_INHERIT_CWD".into(), "1".into()));
+        }
         if let Err(e) = spawn_with(env, &argv, cwd) {
             warn!("❖Return: {e}");
         }
