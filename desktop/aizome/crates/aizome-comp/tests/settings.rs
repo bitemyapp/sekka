@@ -64,6 +64,73 @@ fn new_windows_of_the_focused_app_stack_unless_the_settings_say_not() {
 }
 
 #[test]
+fn fullscreen_windows_neither_auto_stack_nor_take_auto_tabs() {
+    let c = Compositor::start(Options::default());
+    // Build a mixed-app tab group so any unintended group fullscreen is visible
+    // on both the focused app's window and its stacked neighbour.
+    let _chat = c.client(Spec::new("org.example.chat", 0x2222cc));
+    let chat = c.wait_window("org.example.chat");
+    let _browser = c.client(Spec::new("org.example.browser", 0x22cc22));
+    let browser = c.wait_window("org.example.browser");
+    c.ok(Request::Stack { a: chat.id, b: browser.id });
+    c.ok(Request::Focus { id: chat.id });
+    let before = c.wait_windows("stacked chat+browser", |ws| {
+        ws.len() == 2 && ws.iter().all(|w| w.group.is_some()) && ws.iter().any(|w| w.id == chat.id && w.focused)
+    });
+    let group_id = before.iter().find(|w| w.id == chat.id).unwrap().group.unwrap();
+    let chat_geo = before.iter().find(|w| w.id == chat.id).unwrap().geometry;
+
+    // 1. A same-app window that requests fullscreen before mapping opens alone
+    //    and leaves the existing group windowed.
+    let viewer = c.client(Spec::new("org.example.chat", 0xcc2222).fullscreen(None));
+    let ws = c.wait_windows("fullscreen viewer opened", |ws| ws.len() == 3);
+    let viewer_win = ws.iter().find(|w| w.id != chat.id && w.id != browser.id).unwrap();
+    let chat_now = ws.iter().find(|w| w.id == chat.id).unwrap();
+    let browser_now = ws.iter().find(|w| w.id == browser.id).unwrap();
+    assert!(
+        viewer_win.fullscreen && viewer_win.focused && viewer_win.group.is_none(),
+        "fullscreen newcomer stays unstacked and focused: {viewer_win:?}"
+    );
+    assert!(!chat_now.fullscreen && chat_now.group == Some(group_id) && chat_now.geometry == chat_geo, "{chat_now:?}");
+    assert!(!browser_now.fullscreen && browser_now.group == Some(group_id), "{browser_now:?}");
+
+    // 2. An ordinary window of the same app opened while the fullscreen window
+    //    is focused does not auto-stack onto it either.
+    let _ordinary = c.client(Spec::new("org.example.chat", 0x22cccc));
+    let ws = c.wait_windows("ordinary same-app window opened", |ws| ws.len() == 4);
+    let ordinary_win = ws.iter().find(|w| w.id != chat.id && w.id != browser.id && w.id != viewer_win.id).unwrap();
+    assert!(!ordinary_win.fullscreen && ordinary_win.group.is_none(), "{ordinary_win:?}");
+    let viewer_after = ws.iter().find(|w| w.id == viewer_win.id).unwrap();
+    assert!(viewer_after.fullscreen && viewer_after.group.is_none(), "{viewer_after:?}");
+
+    // Closing the fullscreen window leaves the original group intact and windowed.
+    drop(viewer);
+    let ws = c.wait_windows("fullscreen viewer closed", |ws| ws.len() == 3);
+    let chat_after = ws.iter().find(|w| w.id == chat.id).unwrap();
+    let browser_after = ws.iter().find(|w| w.id == browser.id).unwrap();
+    assert!(!chat_after.fullscreen && chat_after.group == Some(group_id) && chat_after.geometry == chat_geo);
+    assert!(!browser_after.fullscreen && browser_after.group == Some(group_id));
+
+    // 3. A client that acks its initial windowed configure, requests fullscreen,
+    //    and commits its first buffer before acking the fullscreen configure
+    //    still maps fullscreen without auto-stacking onto the focused window.
+    c.ok(Request::Focus { id: chat.id });
+    c.wait_windows("chat refocused", |ws| ws.iter().any(|w| w.id == chat.id && w.focused));
+    let racing = c.client(Spec::new("org.example.chat", 0xcccc22).defer_mapping());
+    racing.wait_seen("initial windowed configure", |s| s.configures > 0 && !s.fullscreen);
+    racing.send(Cmd::FullscreenAndMap(None));
+    let ws = c.wait_windows("racing fullscreen window mapped", |ws| ws.len() == 4);
+    let racing_win = ws.iter().find(|w| w.id != chat.id && w.id != browser.id && w.id != ordinary_win.id).unwrap();
+    assert!(
+        racing_win.fullscreen && racing_win.group.is_none(),
+        "unacked fullscreen grant stays unstacked: {racing_win:?}"
+    );
+    racing.wait_seen("fullscreen grant retained after map", |s| s.fullscreen && s.activated);
+    let chat_final = ws.iter().find(|w| w.id == chat.id).unwrap();
+    assert!(!chat_final.fullscreen && chat_final.group == Some(group_id), "{chat_final:?}");
+}
+
+#[test]
 fn double_clicking_a_tab_does_what_the_settings_say() {
     let c =
         Compositor::start(Options { settings: "[windows]\ntab_double_click = \"minimise\"\n", ..Default::default() });

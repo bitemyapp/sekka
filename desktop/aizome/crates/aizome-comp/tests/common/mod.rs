@@ -513,6 +513,9 @@ pub enum Cmd {
     Title(String),
     Color(u32),
     Fullscreen(bool, Option<usize>),
+    /// Requests fullscreen and immediately commits the held first frame before
+    /// dispatching any reply, exercising the unacked pre-map fullscreen race.
+    FullscreenAndMap(Option<usize>),
     /// Opens a dialog: a 200×150 toplevel of this title and colour, with
     /// the window as its parent.
     Dialog(String, u32),
@@ -709,6 +712,12 @@ fn run_client(stream: UnixStream, spec: Spec, rx: Receiver<Cmd>, seen: Arc<Mutex
                     } else {
                         tl.unset_fullscreen();
                     }
+                }
+                Cmd::FullscreenAndMap(output) => {
+                    let tl = app.toplevel.as_ref().unwrap();
+                    tl.set_fullscreen(output.and_then(|i| outputs.get(i)));
+                    app.spec.defer_mapping = false;
+                    app.draw(&qh);
                 }
                 Cmd::Dialog(title, color) => {
                     let s = app.compositor.create_surface(&qh, ());

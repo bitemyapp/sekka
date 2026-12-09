@@ -162,6 +162,12 @@ impl Win {
     pub fn shares_app_place(&self) -> bool {
         shares_app_place(self.parent, self.role)
     }
+
+    /// Whether this window participates in same-app auto-stacking (either as
+    /// the newcomer or as the focused host).
+    fn takes_auto_tabs(&self) -> bool {
+        self.role != Role::Utility && !self.fullscreen()
+    }
 }
 
 /// [`Win::shares_app_place`], for a window that isn't in the model yet.
@@ -409,16 +415,17 @@ impl Model {
 
     /// The window a newly opened window becomes a tab on, where new windows
     /// of the focused app join its group: the focused window, when it is
-    /// another window of the same app. A dialog stays over its parent and
-    /// a utility window by itself, and nothing opens as a tab on a utility
-    /// window.
+    /// another window of the same app. A dialog stays over its parent, a
+    /// utility or full-screen window opens by itself, and nothing opens as
+    /// a tab on a utility or full-screen window (full-screen windows draw no
+    /// tab bar, and a group shares one placement).
     pub fn tab_host(&self, new: WinId) -> Option<WinId> {
         let new = self.wins.get(&new)?;
-        if new.parent.is_some() || new.role == Role::Utility {
+        if new.parent.is_some() || !new.takes_auto_tabs() {
             return None;
         }
         let focused = self.wins.get(&self.focused?)?;
-        (focused.id != new.id && focused.app_id == new.app_id && focused.role != Role::Utility).then_some(focused.id)
+        (focused.id != new.id && focused.app_id == new.app_id && focused.takes_auto_tabs()).then_some(focused.id)
     }
 
     pub fn on_current_desk(&self, id: WinId) -> bool {

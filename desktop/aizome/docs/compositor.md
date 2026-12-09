@@ -460,7 +460,12 @@ Notes for client authors:
   move it along; ⌃❖S stacks with the window behind and ⌃⇧❖S takes the
   showing tab out; ❖⇧[ and ❖⇧] show the previous and next tab, and
   ⌃⇧❖[ and ⌃⇧❖] move the showing one along; IPC `stack`/`unstack`
-  (`stack` adds at the end).
+  (`stack` adds at the end). By default
+  (`[windows] stack_new_windows_of_same_app`), a new ordinary window of
+  the focused app joins its group; a window that opens full-screen opens
+  by itself, and a full-screen window (which draws no tab bar) takes no
+  auto-stacked tabs, while ⌃❖S and IPC `stack` still stack windows by
+  hand.
 - **Desks**: four by default (settings `[[desks]]`). Desks added, renamed,
   given a folder, moved or removed here (the overview, the bar's Desks
   menu, `aizomectl`) are written back to `[[desks]]`, so Settei shows them

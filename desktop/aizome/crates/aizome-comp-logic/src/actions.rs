@@ -1006,15 +1006,17 @@ pub fn window_mapped(st: &mut State, id: WinId, info: &MapInfo) {
     l.wins.insert(id, Default::default());
     place_new_window(st, id, info.size, info.parent);
 
+    // Apply pre-map fullscreen before `tab_host` so it sees `w.fullscreen()`.
+    if info.fullscreen {
+        set_fullscreen_on(st, id, Some(true), info.fullscreen_output.clone());
+    }
     // A new window of the focused app joins its group, when asked for: an
-    // ordinary window on an ordinary one (see `Model::tab_host`).
+    // ordinary, non-full-screen window on an ordinary, non-full-screen one
+    // (see `Model::tab_host`).
     if st.az.settings.windows.stack_new_windows_of_same_app
         && let Some(host) = st.lg.r().wm.tab_host(id)
     {
         st.stack(host, id);
-    }
-    if info.fullscreen {
-        set_fullscreen_on(st, id, Some(true), info.fullscreen_output.clone());
     }
     st.az.window_outputs_dirty = true;
     st.focus_window(Some(id));
