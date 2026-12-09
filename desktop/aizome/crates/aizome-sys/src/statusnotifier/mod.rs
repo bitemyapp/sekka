@@ -42,7 +42,7 @@ use crate::service::{Model, Stop, Task, Wake, lock, service_handle};
 use futures_lite::StreamExt;
 use std::collections::{BTreeMap, BTreeSet};
 use std::pin::Pin;
-use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use zbus::fdo::{self, RequestNameFlags, RequestNameReply};
@@ -81,6 +81,7 @@ impl StatusNotifierState {
 enum Input {
     Register { service: String, path: String },
     Signal(Message),
+    Stop,
 }
 
 /// An item followed, and the unique name of its connection.
@@ -164,6 +165,7 @@ pub struct StatusNotifier {
     model: Arc<Model<StatusNotifierState>>,
     items: Arc<Mutex<Items>>,
     stop: Stop,
+    inbox: Option<mpsc::Sender<Input>>,
     /// The interface is ours to remove, the name ours to release.
     serving: bool,
     named: bool,
@@ -188,6 +190,7 @@ impl StatusNotifier {
             model: Arc::new(Model::new(StatusNotifierState::default(), wake)),
             items: Arc::default(),
             stop: Stop::default(),
+            inbox: None,
             serving: false,
             named: false,
         }
@@ -201,6 +204,7 @@ impl StatusNotifier {
         let (inbox_tx, inbox) = mpsc::channel::<Input>();
         let mut sn = StatusNotifier::none(wake);
         sn.bus = Some(bus.clone());
+        sn.inbox = Some(inbox_tx.clone());
         let conn = bus.connection().clone();
 
         // Follow first, so no item's signals or departure are missed.
@@ -302,6 +306,9 @@ impl StatusNotifier {
 impl Drop for StatusNotifier {
     fn drop(&mut self) {
         self.stop.stop();
+        if let Some(tx) = self.inbox.take() {
+            let _ = tx.send(Input::Stop);
+        }
         let Some(bus) = &self.bus else { return };
         let conn = bus.connection().clone();
         if self.named {
@@ -320,10 +327,19 @@ async fn subscribe(conn: &zbus::Connection, rule: &str) -> Result<zbus::MessageS
     Ok(zbus::MessageStream::for_match_rule(rule, conn, Some(1024)).await?)
 }
 
-async fn subscribe_all(conn: &zbus::Connection) -> Result<Stream> {
+async fn subscribe_all(conn: &zbus::Connection, stop: &Stop) -> Result<Option<Stream>> {
+    if stop.stopped() {
+        return Ok(None);
+    }
     let owners = subscribe(conn, OWNER_RULE).await?;
+    if stop.stopped() {
+        return Ok(None);
+    }
     let items = subscribe(conn, ITEM_RULE).await?;
-    Ok(Box::pin(futures_lite::stream::or(owners, items)))
+    if stop.stopped() {
+        return Ok(None);
+    }
+    Ok(Some(Box::pin(futures_lite::stream::or(owners, items))))
 }
 
 /// Start the two threads; returns once the signals are subscribed, so
@@ -342,17 +358,27 @@ fn follow_items(
         .name("aizome-sys status item signals".into())
         .spawn(move || {
             zbus::block_on(async move {
-                let mut stream = match subscribe_all(drain_bus.connection()).await {
-                    Ok(stream) => stream,
+                let mut stream = match subscribe_all(drain_bus.connection(), &drain_stop).await {
+                    Ok(Some(stream)) => stream,
+                    Ok(None) => return,
                     Err(error) => {
                         let _ = ready.send(Err(error));
                         return;
                     }
                 };
                 let _ = ready.send(Ok(()));
-                while let Some(msg) = stream.next().await {
+                loop {
+                    let next = futures_lite::future::or(async { stream.next().await }, async {
+                        drain_stop.wait().await;
+                        None
+                    })
+                    .await;
+                    let Some(msg) = next else { return };
+                    if drain_stop.stopped() {
+                        return;
+                    }
                     let Ok(msg) = msg else { continue };
-                    if drain_stop.stopped() || messages.send(Input::Signal(msg)).is_err() {
+                    if messages.send(Input::Signal(msg)).is_err() {
                         return;
                     }
                 }
@@ -384,19 +410,20 @@ fn follow(
     inbox: &mpsc::Receiver<Input>,
 ) {
     loop {
-        let input = match inbox.recv_timeout(Duration::from_millis(250)) {
-            Ok(input) => input,
-            Err(RecvTimeoutError::Timeout) if stop.stopped() => return,
-            Err(RecvTimeoutError::Timeout) => continue,
-            Err(RecvTimeoutError::Disconnected) => return,
-        };
         if stop.stopped() {
+            return;
+        }
+        let Ok(input) = inbox.recv() else { return };
+        if stop.stopped() || matches!(input, Input::Stop) {
             return;
         }
         // Take whatever else is already queued, reading each item once.
         let mut stale = BTreeSet::new();
         dispatch(bus, items, input, &mut stale);
         while let Ok(input) = inbox.try_recv() {
+            if stop.stopped() || matches!(input, Input::Stop) {
+                return;
+            }
             dispatch(bus, items, input, &mut stale);
         }
         for key in stale {
@@ -409,6 +436,7 @@ fn follow(
 
 fn dispatch(bus: &Bus, items: &Mutex<Items>, input: Input, stale: &mut BTreeSet<String>) {
     match input {
+        Input::Stop => {}
         Input::Register { service, path } => register(bus, items, &service, &path),
         Input::Signal(msg) => {
             let sender = msg.header().sender().map(|s| s.to_string()).unwrap_or_default();

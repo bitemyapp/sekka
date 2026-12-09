@@ -12,10 +12,12 @@
 use crate::service::{Stop, Wake};
 use libpulse_binding as pulse;
 use pulse::context::{Context, FlagSet, State};
+use pulse::mainloop::api::Mainloop as _;
 use pulse::mainloop::standard::{IterateResult, Mainloop};
 use pulse::proplist::Proplist;
 use pulse::stream::{FlagSet as StreamFlags, PeekResult, Stream};
 use std::cell::RefCell;
+use std::os::fd::AsRawFd;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -76,6 +78,10 @@ pub fn loudness(peak: f32) -> f32 {
 
 fn run(server: Option<&str>, device: &str, level: &Arc<AtomicU32>, wake: &Wake, stop: &Stop) -> Result<(), String> {
     let mut mainloop = Mainloop::new().ok_or("no main loop")?;
+    let stop_fd = stop.fd();
+    let _stop_io = stop_fd.as_ref().and_then(|fd| {
+        mainloop.new_io_event(fd.as_raw_fd(), pulse::mainloop::events::io::FlagSet::INPUT, Box::new(|_, _, _| {}))
+    });
     let mut proplist = Proplist::new().ok_or("no proplist")?;
     let _ = proplist.set_str(pulse::proplist::properties::APPLICATION_NAME, "Aizome level meter");
     let _ = proplist.set_str(pulse::proplist::properties::APPLICATION_ID, "org.sekka.Aizome");
@@ -135,17 +141,23 @@ fn run(server: Option<&str>, device: &str, level: &Arc<AtomicU32>, wake: &Wake, 
             StreamFlags::PEAK_DETECT | StreamFlags::ADJUST_LATENCY | StreamFlags::DONT_MOVE,
         )
         .map_err(|e| format!("{e:?}"))?;
-    // Iterate with a timeout of our own, so stopping is noticed.
+    // Block in PulseAudio's poll until audio arrives or `stop` wakes it.
     while !stop.stopped() {
-        match mainloop.prepare(Some(pulse::time::MicroSeconds(250_000))) {
-            Ok(()) => {}
-            Err(e) => return Err(format!("{e:?}")),
-        }
-        if mainloop.poll().is_err() {
-            return Err("polling failed".into());
-        }
-        if mainloop.dispatch().is_err() {
-            return Err("dispatching failed".into());
+        if _stop_io.is_some() {
+            if let IterateResult::Quit(_) | IterateResult::Err(_) = mainloop.iterate(true) {
+                return Err("the main loop stopped".into());
+            }
+        } else {
+            match mainloop.prepare(Some(pulse::time::MicroSeconds(250_000))) {
+                Ok(()) => {}
+                Err(e) => return Err(format!("{e:?}")),
+            }
+            if mainloop.poll().is_err() {
+                return Err("polling failed".into());
+            }
+            if mainloop.dispatch().is_err() {
+                return Err("dispatching failed".into());
+            }
         }
         if matches!(context.get_state(), State::Failed | State::Terminated) {
             return Err("the sound server left".into());

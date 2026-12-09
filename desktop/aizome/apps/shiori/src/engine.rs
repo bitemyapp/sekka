@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use aizome_kit::prelude::Image;
@@ -57,6 +57,8 @@ struct Shared {
     child: Mutex<Option<Child>>,
     /// What the worker said it's doing, since when.
     busy: Mutex<Option<(Job, Instant)>>,
+    /// Wakes the watchdog when a job starts, finishes or the document closes.
+    wake: Condvar,
     /// The watchdog stopped it.
     stopped: AtomicBool,
     /// The app closed the document.
@@ -82,6 +84,7 @@ impl Engine {
             stdin: Mutex::new(None),
             child: Mutex::new(None),
             busy: Mutex::new(None),
+            wake: Condvar::new(),
             stopped: AtomicBool::new(false),
             closed: AtomicBool::new(false),
         });
@@ -117,7 +120,11 @@ impl Engine {
 
 impl Drop for Engine {
     fn drop(&mut self) {
-        self.shared.closed.store(true, Ordering::SeqCst);
+        {
+            let _busy = self.shared.busy.lock().unwrap_or_else(|e| e.into_inner());
+            self.shared.closed.store(true, Ordering::SeqCst);
+        }
+        self.shared.wake.notify_all();
         if let Ok(mut c) = self.shared.child.lock()
             && let Some(child) = c.as_mut()
         {
@@ -167,6 +174,7 @@ fn supervise(exe: PathBuf, open: Request, shared: Arc<Shared>, sink: Arc<dyn Fn(
             return;
         }
         let job = shared.busy.lock().unwrap_or_else(|e| e.into_inner()).take().map(|(j, _)| j);
+        shared.wake.notify_all();
         let why = if shared.stopped.load(Ordering::SeqCst) { Failure::TooLong } else { Failure::Crashed };
         let now = Instant::now();
         failures.retain(|t| now.duration_since(*t) < Duration::from_secs(60));
@@ -220,6 +228,7 @@ fn read_replies(mut out: impl Read, shared: &Shared, sink: &(dyn Fn(Event) + Sen
         match reply {
             Reply::Working(job) => {
                 *shared.busy.lock().unwrap_or_else(|e| e.into_inner()) = Some((job, Instant::now()));
+                shared.wake.notify_all();
             }
             Reply::Drawn(key) => {
                 if !could_draw(&key, pages) {
@@ -255,6 +264,7 @@ fn read_replies(mut out: impl Read, shared: &Shared, sink: &(dyn Fn(Event) + Sen
 
 fn done(shared: &Shared) {
     *shared.busy.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    shared.wake.notify_all();
 }
 
 /// Hand the app's requests to whichever worker is running.
@@ -269,20 +279,37 @@ fn forward(rx: Receiver<Request>, shared: Arc<Shared>) {
     }
 }
 
-/// Stop a worker that's been on one job too long.
+/// Stop a worker that's been on one job too long; sleep silently when none
+/// is in flight and exit at once when the document closes.
 fn watch(shared: Arc<Shared>) {
-    while !shared.closed.load(Ordering::SeqCst) {
-        std::thread::sleep(Duration::from_millis(250));
-        let late = shared
-            .busy
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-            .is_some_and(|(job, since)| since.elapsed() > limit(job));
-        if late {
-            shared.stopped.store(true, Ordering::SeqCst);
-            if let Some(c) = shared.child.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-                let _ = c.kill();
+    let mut last_killed: Option<Instant> = None;
+    let mut busy = shared.busy.lock().unwrap_or_else(|e| e.into_inner());
+    loop {
+        if shared.closed.load(Ordering::SeqCst) {
+            return;
+        }
+        match *busy {
+            None => {
+                last_killed = None;
+                busy = shared.wake.wait(busy).unwrap_or_else(|e| e.into_inner());
+            }
+            Some((_, since)) if last_killed == Some(since) => {
+                busy = shared.wake.wait(busy).unwrap_or_else(|e| e.into_inner());
+            }
+            Some((ref job, since)) => {
+                let deadline = limit(job);
+                if let Some(left) = deadline.checked_sub(since.elapsed()) {
+                    let (next, _) = shared.wake.wait_timeout(busy, left).unwrap_or_else(|e| e.into_inner());
+                    busy = next;
+                    continue;
+                }
+                last_killed = Some(since);
+                drop(busy);
+                shared.stopped.store(true, Ordering::SeqCst);
+                if let Some(c) = shared.child.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+                    let _ = c.kill();
+                }
+                busy = shared.busy.lock().unwrap_or_else(|e| e.into_inner());
             }
         }
     }
@@ -298,6 +325,7 @@ mod tests {
             stdin: Mutex::new(None),
             child: Mutex::new(None),
             busy: Mutex::new(None),
+            wake: Condvar::new(),
             stopped: AtomicBool::new(false),
             closed: AtomicBool::new(false),
         })
@@ -368,5 +396,55 @@ mod tests {
         drop(engine(&shared));
         let mut child = shared.child.lock().unwrap().take().expect("the worker kept");
         assert_eq!(child.wait().unwrap().signal(), Some(libc::SIGKILL));
+    }
+
+    #[test]
+    fn watchdog_sleeps_when_idle_wakes_on_close_and_kills_overdue_job() {
+        use std::os::unix::process::ExitStatusExt;
+        // Exits immediately on close without waiting 250 ms.
+        let shared = fresh();
+        let watcher = {
+            let shared = shared.clone();
+            std::thread::spawn(move || watch(shared))
+        };
+        std::thread::sleep(Duration::from_millis(30));
+        let start = Instant::now();
+        {
+            let _busy = shared.busy.lock().unwrap();
+            shared.closed.store(true, Ordering::SeqCst);
+        }
+        shared.wake.notify_all();
+        watcher.join().unwrap();
+        assert!(start.elapsed() < Duration::from_millis(150), "took {:?}", start.elapsed());
+
+        // Kills a worker whose job has already exceeded its limit.
+        let shared = fresh();
+        let child = Command::new("sleep").arg("60").stdin(Stdio::null()).stdout(Stdio::null()).spawn().unwrap();
+        assert!(keep(&shared, child));
+        let watcher = {
+            let shared = shared.clone();
+            std::thread::spawn(move || watch(shared))
+        };
+        {
+            let mut busy = shared.busy.lock().unwrap();
+            *busy = Some((Job::Find(0), Instant::now() - Duration::from_secs(60)));
+        }
+        shared.wake.notify_all();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let status = loop {
+            if let Some(status) = shared.child.lock().unwrap().as_mut().unwrap().try_wait().unwrap() {
+                break status;
+            }
+            assert!(Instant::now() < deadline, "watchdog did not kill overdue worker");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert!(shared.stopped.load(Ordering::SeqCst));
+        assert_eq!(status.signal(), Some(libc::SIGKILL));
+        {
+            let _busy = shared.busy.lock().unwrap();
+            shared.closed.store(true, Ordering::SeqCst);
+        }
+        shared.wake.notify_all();
+        watcher.join().unwrap();
     }
 }

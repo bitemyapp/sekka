@@ -3,8 +3,8 @@
 //! root and no polkit prompt for the active session's user.
 //!
 //! A thread re-reads the levels when the kernel flags a change (sysfs
-//! notifies `actual_brightness` when a hotkey changes it) and at least once
-//! a second, so changes made elsewhere show too.
+//! notifies `actual_brightness` and `brightness` on changes) and blocks
+//! until then or shutdown.
 
 use super::logind::{IFACE_SESSION, LOGIN1, session_path};
 use crate::bus::{Bus, Opts};
@@ -115,12 +115,54 @@ pub fn stepped(device: &BacklightDevice, step: f32) -> u32 {
     device.level_for(fraction).max(1)
 }
 
+#[derive(Default)]
+struct BacklightSync {
+    next_ticket: u64,
+    pending: std::collections::HashMap<String, u64>,
+}
+
+/// Reconcile a single failed `SetBrightness` request against sysfs without
+/// clobbering other devices' pending optimistic updates, and invoke wake
+/// callbacks only after releasing `sync`.
+fn reconcile_failed(
+    root: &Path,
+    model: &Model<BacklightState>,
+    sync: &Mutex<BacklightSync>,
+    device_name: &str,
+    ticket: u64,
+) {
+    let changed = {
+        let mut guard = lock(sync);
+        if guard.pending.get(device_name) != Some(&ticket) {
+            false
+        } else {
+            guard.pending.remove(device_name);
+            let actual = read(root).into_iter().find(|d| d.name == device_name);
+            model.update_if_changed_silent(|state| match &actual {
+                Some(real) => {
+                    if let Some(d) = state.devices.iter_mut().find(|d| d.name == device_name) {
+                        *d = real.clone();
+                    } else {
+                        state.devices.push(real.clone());
+                        state.devices.sort_by(|a, b| a.name.cmp(&b.name));
+                    }
+                }
+                None => state.devices.retain(|d| d.name != device_name),
+            })
+        }
+    };
+    if changed {
+        model.notify();
+    }
+}
+
 /// Screen backlights.
 pub struct Backlight {
     bus: Option<Bus>,
     session: Arc<Mutex<Option<String>>>,
     root: PathBuf,
     model: Arc<Model<BacklightState>>,
+    sync: Arc<Mutex<BacklightSync>>,
     stop: Stop,
 }
 
@@ -135,18 +177,25 @@ impl Backlight {
     /// Backlights under `root` (a `/sys/class/backlight`), set through the
     /// logind session at `session` (an object path; found when `None`).
     pub fn with(bus: Option<Bus>, root: PathBuf, session: Option<String>, wake: Wake) -> Backlight {
-        let model = Arc::new(Model::new(BacklightState { devices: read(&root) }, wake));
+        // Arm sysfs notifications before reading the initial snapshot so any
+        // change after arming stays pending for the watcher's first `poll`.
+        let files = open_and_arm(&root);
+        let devices = read(&root);
+        let has_devices = !devices.is_empty() && !files.is_empty();
+        let model = Arc::new(Model::new(BacklightState { devices }, wake));
+        let sync = Arc::new(Mutex::new(BacklightSync::default()));
         let stop = Stop::default();
         let session = Arc::new(Mutex::new(session));
-        {
+        if has_devices {
             let model = model.clone();
             let root = root.clone();
+            let sync = sync.clone();
             let stop = stop.clone();
             let _ = std::thread::Builder::new()
                 .name("aizome-sys backlight".into())
-                .spawn(move || watch(&root, &model, &stop));
+                .spawn(move || watch(&root, files, &model, &sync, &stop));
         }
-        Backlight { bus, session, root, model, stop }
+        Backlight { bus, session, root, model, sync, stop }
     }
 
     /// Whether there is a backlight to control.
@@ -156,7 +205,14 @@ impl Backlight {
 
     /// Re-read the levels now.
     pub fn refresh(&self) {
-        self.model.set_if_changed(BacklightState { devices: read(&self.root) });
+        let changed = {
+            let mut guard = lock(&self.sync);
+            guard.pending.clear();
+            self.model.set_if_changed_silent(BacklightState { devices: read(&self.root) })
+        };
+        if changed {
+            self.model.notify();
+        }
     }
 
     fn session(&self, bus: &Bus) -> Result<String> {
@@ -169,10 +225,37 @@ impl Backlight {
         Ok(path)
     }
 
+    /// Re-read sysfs only when no optimistic `SetBrightness` is in flight, so
+    /// drivers without `sysfs_notify` pick up hardware-button changes without
+    /// clobbering rapid brightness-key repeats.
+    fn refresh_if_idle(&self) {
+        let changed = {
+            let guard = lock(&self.sync);
+            if !guard.pending.is_empty() {
+                false
+            } else {
+                self.model.set_if_changed_silent(BacklightState { devices: read(&self.root) })
+            }
+        };
+        if changed {
+            self.model.notify();
+        }
+    }
+
+    fn find_device(&self, name: &str) -> Option<BacklightDevice> {
+        if let Some(device) = self.model.get().devices.iter().find(|d| d.name == name).cloned() {
+            return Some(device);
+        }
+        // Re-scan sysfs on a miss so late-attached backlights are picked up
+        // without polling when idle.
+        self.refresh_if_idle();
+        self.model.get().devices.iter().find(|d| d.name == name).cloned()
+    }
+
     /// Set a backlight's raw level (0–its maximum); the result is the new
     /// fraction.
     pub fn set_brightness(&self, name: &str, level: u32) -> Task<f32> {
-        let Some(device) = self.model.get().devices.iter().find(|d| d.name == name).cloned() else {
+        let Some(device) = self.find_device(name) else {
             return Task::ready(Err(Error::NotFound(name.to_owned())));
         };
         let level = level.min(device.max_brightness);
@@ -181,7 +264,7 @@ impl Backlight {
 
     /// Set a backlight to a fraction of its maximum.
     pub fn set_fraction(&self, name: &str, fraction: f32) -> Task<f32> {
-        let Some(device) = self.model.get().devices.iter().find(|d| d.name == name).cloned() else {
+        let Some(device) = self.find_device(name) else {
             return Task::ready(Err(Error::NotFound(name.to_owned())));
         };
         let level = device.level_for(fraction);
@@ -192,6 +275,7 @@ impl Backlight {
     /// `-0.05`). The snapshot shows the new level at once; the result is
     /// the new fraction.
     pub fn step(&self, step: f32) -> Task<f32> {
+        self.refresh_if_idle();
         let Some(device) = self.model.get().primary().cloned() else {
             return Task::ready(Err(Error::NotFound("no backlight".into())));
         };
@@ -208,23 +292,53 @@ impl Backlight {
             Ok(session) => session,
             Err(error) => return Task::ready(Err(error)),
         };
-        self.model.update(|state| {
-            if let Some(d) = state.devices.iter_mut().find(|d| d.name == device.name) {
-                d.brightness = level;
-            }
-        });
+        let ticket = {
+            let mut guard = lock(&self.sync);
+            guard.next_ticket = guard.next_ticket.wrapping_add(1);
+            let ticket = guard.next_ticket;
+            guard.pending.insert(device.name.clone(), ticket);
+            self.model.update_silent(|state| {
+                if let Some(d) = state.devices.iter_mut().find(|d| d.name == device.name) {
+                    d.brightness = level;
+                }
+            });
+            ticket
+        };
+        self.model.notify();
         let fraction = BacklightDevice { brightness: level, ..device.clone() }.fraction();
-        Task::spawn("backlight", &self.model.wake(), move || {
-            bus.call_with::<_, ()>(
+        let (task, done) = Task::pending(self.model.wake());
+        let model = self.model.clone();
+        let root = self.root.clone();
+        let sync = self.sync.clone();
+        let device_name = device.name.clone();
+        let spawned = std::thread::Builder::new().name("aizome-sys backlight".into()).spawn(move || {
+            let result = match bus.call_with::<_, ()>(
                 Opts::QUERY,
                 LOGIN1,
                 &session,
                 IFACE_SESSION,
                 "SetBrightness",
                 &("backlight", device.name.as_str(), level),
-            )?;
-            Ok(fraction)
-        })
+            ) {
+                Ok(()) => {
+                    let mut guard = lock(&sync);
+                    if guard.pending.get(&device.name) == Some(&ticket) {
+                        guard.pending.remove(&device.name);
+                    }
+                    Ok(fraction)
+                }
+                Err(err) => {
+                    reconcile_failed(&root, &model, &sync, &device.name, ticket);
+                    Err(err)
+                }
+            };
+            done.finish(result);
+        });
+        if let Err(error) = spawned {
+            reconcile_failed(&self.root, &self.model, &self.sync, &device_name, ticket);
+            return Task::ready(Err(Error::Failed(format!("could not start a thread: {error}"))));
+        }
+        task
     }
 }
 
@@ -234,34 +348,72 @@ impl Drop for Backlight {
     }
 }
 
-/// Re-read on each kernel notification, and once a second.
-fn watch(root: &Path, model: &Model<BacklightState>, stop: &Stop) {
-    use std::io::{Read, Seek};
+/// Open every backlight's sysfs brightness attributes and read each once to
+/// arm `sysfs_notify` before the caller reads the published snapshot.
+fn open_and_arm(root: &Path) -> Vec<std::fs::File> {
+    use std::io::Read;
+    let mut files: Vec<std::fs::File> = std::fs::read_dir(root)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .flat_map(|entry| {
+            let dir = entry.path();
+            ["actual_brightness", "brightness"]
+                .into_iter()
+                .filter_map(move |name| std::fs::File::open(dir.join(name)).ok())
+        })
+        .collect();
+    let mut buf = String::new();
+    for file in &mut files {
+        buf.clear();
+        let _ = file.read_to_string(&mut buf);
+    }
+    files
+}
+
+/// Re-read on each kernel notification; block until then or `stop`.
+fn watch(
+    root: &Path,
+    mut files: Vec<std::fs::File>,
+    model: &Model<BacklightState>,
+    sync: &Mutex<BacklightSync>,
+    stop: &Stop,
+) {
+    let stop_fd = stop.fd();
     while !stop.stopped() {
-        let mut files: Vec<std::fs::File> = std::fs::read_dir(root)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .filter_map(|entry| std::fs::File::open(entry.path().join("actual_brightness")).ok())
-            .collect();
-        // Reading arms sysfs's notification.
-        let mut buf = String::new();
-        for file in &mut files {
-            buf.clear();
-            let _ = file.rewind();
-            let _ = file.read_to_string(&mut buf);
+        let mut fds = Vec::with_capacity(files.len() + 1);
+        fds.push(libc::pollfd { fd: stop_fd.as_ref().map_or(-1, |f| f.as_raw_fd()), events: libc::POLLIN, revents: 0 });
+        fds.extend(files.iter().map(|f| libc::pollfd {
+            fd: f.as_raw_fd(),
+            events: libc::POLLPRI | libc::POLLERR,
+            revents: 0,
+        }));
+        let timeout = if stop_fd.is_some() { -1 } else { 1000 };
+        // SAFETY: valid pollfds for the duration of the call.
+        let ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout) };
+        if ready < 0 {
+            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return;
         }
-        let mut fds: Vec<libc::pollfd> = files
-            .iter()
-            .map(|f| libc::pollfd { fd: f.as_raw_fd(), events: libc::POLLPRI | libc::POLLERR, revents: 0 })
-            .collect();
-        if fds.is_empty() {
-            std::thread::sleep(std::time::Duration::from_secs(1));
-        } else {
-            // SAFETY: valid pollfds for the duration of the call.
-            unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, 1000) };
+        if fds[0].revents != 0 || stop.stopped() {
+            return;
         }
-        model.set_if_changed(BacklightState { devices: read(root) });
+        // Re-arm sysfs notifications before reading the published snapshot so
+        // any change after arming stays pending for the next `poll`.
+        files = open_and_arm(root);
+        let changed = {
+            let mut guard = lock(sync);
+            guard.pending.clear();
+            model.set_if_changed_silent(BacklightState { devices: read(root) })
+        };
+        if changed {
+            model.notify();
+        }
+        if files.is_empty() {
+            return;
+        }
     }
 }
 

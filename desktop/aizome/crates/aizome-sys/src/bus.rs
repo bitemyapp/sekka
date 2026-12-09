@@ -621,17 +621,27 @@ pub(crate) fn follow(
     let drain_stop = stop.clone();
     let drained = std::thread::Builder::new().name(format!("aizome-sys {name} signals")).spawn(move || {
         zbus::block_on(async move {
-            let mut stream = match subscribe_all(drain_bus.connection(), name, &rules).await {
-                Ok(stream) => stream,
+            let mut stream = match subscribe_all(drain_bus.connection(), name, &rules, &drain_stop).await {
+                Ok(Some(stream)) => stream,
+                Ok(None) => return,
                 Err(error) => {
                     let _ = ready.send(Err(error));
                     return;
                 }
             };
             let _ = ready.send(Ok(()));
-            while let Some(msg) = stream.next().await {
+            loop {
+                let next = futures_lite::future::or(async { stream.next().await }, async {
+                    drain_stop.wait().await;
+                    None
+                })
+                .await;
+                let Some(msg) = next else { return };
+                if drain_stop.stopped() {
+                    return;
+                }
                 let Ok(msg) = msg else { continue };
-                if drain_stop.stopped() || messages.send(msg).is_err() {
+                if messages.send(msg).is_err() {
                     return;
                 }
             }
@@ -658,17 +668,31 @@ pub(crate) fn follow(
 type BoxedStream = Pin<Box<dyn futures_lite::Stream<Item = zbus::Result<Message>> + Send>>;
 
 /// One stream of `name`'s owner changes and every rule's signals.
-async fn subscribe_all(conn: &zbus::Connection, name: &str, rules: &[String]) -> Result<BoxedStream> {
+async fn subscribe_all(
+    conn: &zbus::Connection,
+    name: &str,
+    rules: &[String],
+    stop: &Stop,
+) -> Result<Option<BoxedStream>> {
+    if stop.stopped() {
+        return Ok(None);
+    }
     let owner_rule = format!(
         "type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',\
          member='NameOwnerChanged',arg0='{name}'"
     );
     let mut stream: BoxedStream = Box::pin(subscribe(conn, &owner_rule).await?);
     for rule in rules {
+        if stop.stopped() {
+            return Ok(None);
+        }
         let more = subscribe(conn, rule).await?;
         stream = Box::pin(futures_lite::stream::or(stream, more));
     }
-    Ok(stream)
+    if stop.stopped() {
+        return Ok(None);
+    }
+    Ok(Some(stream))
 }
 
 fn follow_loop(
@@ -679,14 +703,19 @@ fn follow_loop(
     inbox: &std::sync::mpsc::Receiver<Message>,
     handle: &mut impl FnMut(&Bus, Event),
 ) {
-    use std::sync::mpsc::RecvTimeoutError;
+    if stop.stopped() {
+        return;
+    }
     // Subscribed: now see who owns the name, so no change is missed.
     let mut owner = bus.owner(name);
-    if owner.is_none() && activate && bus.activatable(name) {
+    if owner.is_none() && activate && !stop.stopped() && bus.activatable(name) {
         if let Err(error) = bus.start(name, Duration::from_secs(10)) {
             log::info!("aizome-sys: could not start {name}: {error}");
         }
         owner = bus.owner(name);
+    }
+    if stop.stopped() {
+        return;
     }
     if owner.is_some() {
         handle(bus, Event::Appeared);
@@ -696,18 +725,19 @@ fn follow_loop(
     handle(bus, Event::Idle);
 
     loop {
-        let msg = match inbox.recv_timeout(Duration::from_millis(250)) {
-            Ok(msg) => msg,
-            Err(RecvTimeoutError::Timeout) if stop.stopped() => return,
-            Err(RecvTimeoutError::Timeout) => continue,
-            Err(RecvTimeoutError::Disconnected) => return,
-        };
+        if stop.stopped() {
+            return;
+        }
+        let Ok(msg) = inbox.recv() else { return };
         if stop.stopped() {
             return;
         }
         dispatch(bus, name, &mut owner, msg, handle);
         // Take whatever else is already queued before publishing.
         while let Ok(msg) = inbox.try_recv() {
+            if stop.stopped() {
+                return;
+            }
             dispatch(bus, name, &mut owner, msg, handle);
         }
         handle(bus, Event::Idle);
