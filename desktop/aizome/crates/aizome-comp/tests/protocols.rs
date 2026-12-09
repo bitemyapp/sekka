@@ -446,7 +446,7 @@ fn stalled_client_survives_queued_events() {
     }
     let last_id = 2 + count - 1;
     let mut saw_last_done = false;
-    for chunk in replies.chunks_exact(12) {
+    for chunk in replies.as_chunks::<12>().0 {
         let obj = u32::from_ne_bytes(chunk[0..4].try_into().unwrap());
         let op = u32::from_ne_bytes(chunk[4..8].try_into().unwrap()) & 0xffff;
         if obj == last_id && op == 0 {
