@@ -311,6 +311,10 @@ impl Dispatch<Session, ()> for State {
         let id = session.id();
         let ext = &mut state.az.screencopy.ext;
         ext.sessions.retain(|s| s.resource.id() != id);
+        if matches!(&ext.hold, Hold::Holding { frame, .. } if frame.data::<FrameData>().is_some_and(|d| d.session == id))
+        {
+            ext.hold = Hold::Off;
+        }
         // Its frames outlive it, but have nothing more to show.
         ext.pending.retain(|p| {
             if p.session == id {
@@ -361,6 +365,9 @@ impl Dispatch<Frame, FrameData> for State {
         let id = frame.id();
         let ext = &mut state.az.screencopy.ext;
         ext.pending.retain(|p| p.frame.id() != id);
+        if matches!(&ext.hold, Hold::Holding { frame: held, .. } if held.id() == id) {
+            ext.hold = Hold::Off;
+        }
         if let Some(s) = ext.sessions.iter_mut().find(|s| s.resource.id() == data.session)
             && s.frame.as_ref() == Some(&id)
         {
@@ -504,7 +511,7 @@ pub fn flush(state: &mut State) {
                 let damage = if first { vec![Rectangle::from_size(size)] } else { damage_rects(damage, size) };
                 let frame = p.frame;
                 let hold = &mut state.az.screencopy.ext.hold;
-                if first && matches!(hold, Hold::Armed) {
+                if first_shown && matches!(hold, Hold::Armed) {
                     warn!("image copy capture: holding a session's first frame, as asked");
                     *hold = Hold::Holding { frame, damage, fence };
                     continue;

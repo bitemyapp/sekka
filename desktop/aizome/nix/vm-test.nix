@@ -17,6 +17,11 @@ pkgs.testers.runNixOSTest {
     {
       imports = [ self.nixosModules.default ];
       programs.aizome.enable = true;
+      # Opt into test-only compositor IPC hooks (debug-hold-copy) in this VM.
+      systemd.user.services.aizome = {
+        overrideStrategy = "asDropin";
+        environment.AIZOME_TEST_IPC = "1";
+      };
       # Settings takes the time zone over from here (programs.aizome.mutableTimeZone).
       time.timeZone = "Europe/Paris";
 

@@ -375,7 +375,17 @@ fn a_second_frame_replaces_the_first() {
 #[test]
 fn a_held_first_frame_is_ready_once_released() {
     use aizome_ipc::{CopyHold, Request, Response};
-    let c = start("pixman");
+    // Without AIZOME_TEST_IPC=1, debug-hold-copy is refused.
+    let normal = start("pixman");
+    assert!(matches!(normal.request(Request::DebugHoldCopy { what: CopyHold::Hold }), Response::Error { .. }));
+    drop(normal);
+
+    let c = Compositor::start(Options {
+        outputs: &["1280x800@1"],
+        renderer: Some("pixman"),
+        env: &[("AIZOME_TEST_IPC", "1")],
+        ..Default::default()
+    });
     let (client, r) = window(&c, "org.test.capture");
     let (x, y) = ((r.x + 150) as u32, (r.y + 100) as u32);
     let hold = |what| match c.request(Request::DebugHoldCopy { what }) {
@@ -406,7 +416,10 @@ fn a_held_first_frame_is_ready_once_released() {
     assert!(cap.finish(&held, Duration::from_millis(400)).is_none(), "the held frame came");
     assert_eq!(hold(CopyHold::State), "holding");
     held.destroy();
+    cap.queue.roundtrip(&mut cap.heard).unwrap();
     let frame = cap.start(&session);
+    // Destroying the held frame clears the hold without needing an explicit release.
+    assert_eq!(hold(CopyHold::State), "off");
     assert_eq!(hold(CopyHold::Release), "off");
     assert!(cap.finish(&frame, Duration::from_millis(400)).is_none(), "a frame without a change");
     assert!(!cap.heard.answered.contains(&held.id()), "the destroyed frame was answered");
