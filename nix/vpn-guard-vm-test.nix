@@ -100,6 +100,9 @@ let
         };
       };
       specialisation.disabled.configuration.calamares.vpnGuard.enable = lib.mkForce false;
+      # Destination generation with NetworkManager disabled (no guard module
+      # ExecStartPre fallback) to verify departure cleanup after NM exits.
+      specialisation.noNetworkManager.configuration.networking.networkmanager.enable = lib.mkForce false;
       # A ruleset of the administrator's own, which NixOS loads after
       # flushing the whole ruleset, and flushes as it stops.
       specialisation.nftables.configuration.networking.nftables = {

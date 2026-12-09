@@ -121,7 +121,7 @@ in
       systemd.services.sekka-vpn-guard-cleanup = {
         description = "Clear Sekka VPN guard routing rules when leaving a guarded generation";
         wantedBy = [ "multi-user.target" ];
-        after = [ "NetworkManager.service" ];
+        before = [ "NetworkManager.service" ];
         restartIfChanged = false;
         reloadIfChanged = false;
         serviceConfig = {

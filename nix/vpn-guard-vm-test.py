@@ -324,9 +324,15 @@ with subtest("A tunnel stopped while it waits after its pre-up, and one that fai
     )
     connect("FAILS", "192.168.200.2/32", "192.168.200.1", "0.0.0.0/0", 51820, up=False)
     guarded.succeed(f"nmcli connection modify FAILS connection.autoconnect no connection.secondaries {broken}")
+    cursor = guarded.succeed(
+        "journalctl -u NetworkManager -n 0 --show-cursor | sed -n 's/^-- cursor: //p'"
+    ).strip()
     status, out = guarded.execute("nmcli --wait 30 connection up FAILS 2>&1")
     print(status, out)
-    nm_log = guarded.succeed("journalctl -u NetworkManager -o cat | grep -E 'FAILS|BROKEN|secondary' | tail -20 || true")
+    nm_log = guarded.succeed(
+        f"journalctl -u NetworkManager --after-cursor={shlex.quote(cursor)} -o cat"
+        " | grep -E 'FAILS|BROKEN|secondary' || true"
+    )
     print(nm_log)
     expect(
         status != 0
@@ -478,7 +484,18 @@ with subtest("A profile edit counts once NetworkManager applies it"):
     guarded.succeed("nmcli connection down CAROLINE")
     wait_policy("open", "open")
 
-with subtest("ip6-auto-default-route=yes without ::/0 still blocks IPv6, and peer-routes=no does not block"):
+with subtest("Edge cases: ipv6.method=disabled with ::/0, ip6-auto-default-route=yes without ::/0, never-default=yes, and peer-routes=no"):
+    # wg-quick file with IPv4 Address only and both 0.0.0.0/0, ::/0 imports with
+    # ipv6.method=disabled; Linux rejects ::/0 on the disabled WG link, so IPv6
+    # is uncarried and must still be blocked.
+    connect("V4ONLYBOTH", "192.168.200.2/32", "192.168.200.1", "0.0.0.0/0, ::/0", 51820)
+    wait_policy("open", "blocked")
+    refused_at_once(guarded, ONLY6)
+    arrives_from(guarded, ONLY4, [VPN4])
+    guarded.succeed("nmcli connection down V4ONLYBOTH")
+    wait_policy("open", "open")
+    guarded.succeed("nmcli connection delete V4ONLYBOTH")
+
     connect("FLAGONLY", "192.168.201.2/32, fd00:201::2/128", "192.168.201.1", "0.0.0.0/0", 51822, up=False)
     guarded.succeed("nmcli connection modify FLAGONLY wireguard.ip6-auto-default-route yes")
     guarded.succeed("nmcli connection up FLAGONLY")
@@ -486,11 +503,36 @@ with subtest("ip6-auto-default-route=yes without ::/0 still blocks IPv6, and pee
     refused_at_once(guarded, ONLY6)
     guarded.succeed("nmcli connection down FLAGONLY")
     wait_policy("open", "open")
-    guarded.succeed("nmcli connection modify FLAGONLY wireguard.peer-routes no wireguard.ip6-auto-default-route default")
+    # Explicit auto-default-route=yes with ipv4.never-default=yes skips the IPv4
+    # /0 route in NM's route builder, so it must not block IPv6.
+    guarded.succeed(
+        "nmcli connection modify FLAGONLY wireguard.ip6-auto-default-route default"
+        " wireguard.ip4-auto-default-route yes ipv4.never-default yes"
+    )
+    guarded.succeed("nmcli connection up FLAGONLY")
+    wait_policy("open", "open")
+    guarded.succeed("nmcli connection down FLAGONLY")
+    guarded.succeed(
+        "nmcli connection modify FLAGONLY ipv4.never-default no wireguard.ip4-auto-default-route default"
+        " wireguard.peer-routes no"
+    )
     guarded.succeed("nmcli connection up FLAGONLY")
     wait_policy("open", "open")
     guarded.succeed("nmcli connection down FLAGONLY")
     guarded.succeed("nmcli connection delete FLAGONLY")
+
+with subtest("Departure cleanup clears protocol-197 rules when switching to a NetworkManager-disabled generation"):
+    guarded.succeed("nmcli connection up GLADOS")
+    wait_policy("open", "blocked")
+    switch(f"{base}/specialisation/noNetworkManager")
+    if not expect(policy_is("open", "open"), "switching to a generation without NetworkManager left the block"):
+        clear_stale_block()
+    switch(base)
+    guarded.wait_until_succeeds("systemctl is-active NetworkManager.service", timeout=60)
+    guarded.wait_until_succeeds("ip -4 route show default | grep -q eth1", timeout=60)
+    guarded.wait_until_succeeds("ip -6 route show default | grep -q eth1", timeout=60)
+    guarded.execute("nmcli connection down GLADOS")
+    wait_policy("open", "open")
 
 with subtest("Unrelated administrator routing rules at 31799, 31800 and 31801 survive Sekka cleanup"):
     for prio, prefix in ((TRUSTED_RULE, "198.51.100.1/32"), (PASS_RULE, "198.51.100.2/32"), (BLOCK_RULE, "198.51.100.3/32")):
