@@ -66,6 +66,12 @@ fn init(st: &mut State, saved: Option<&[u8]>) -> Result<(), String> {
         for (id, size) in saved.requested_sizes {
             logic.data(id).requested_size = Some(size);
         }
+        for (id, mut anchors) in saved.resize_anchors {
+            for (_, a) in &mut anchors {
+                a.active = false;
+            }
+            logic.data(id).resize_anchors = anchors;
+        }
     }
     install(&mut st.lg, logic);
     crate::actions::adopt_windows(st);
@@ -82,6 +88,16 @@ fn save(st: &mut State) -> Result<Vec<u8>, String> {
     let saved = Saved {
         model: Some(l.wm.clone()),
         requested_sizes: l.wins.iter().filter_map(|(id, d)| d.requested_size.map(|s| (*id, s))).collect(),
+        resize_anchors: l
+            .wins
+            .iter()
+            .filter(|(_, d)| !d.resize_anchors.is_empty())
+            .map(|(id, d)| {
+                let anchors =
+                    d.resize_anchors.iter().map(|(s, a)| (*s, crate::ResizeAnchor { active: false, ..*a })).collect();
+                (*id, anchors)
+            })
+            .collect(),
         slides: crate::slides::save(l),
         audible: l.audible.iter().copied().collect(),
     };

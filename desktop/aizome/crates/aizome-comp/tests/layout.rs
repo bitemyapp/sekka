@@ -223,3 +223,238 @@ fn refitting_one_output_does_not_claim_a_window_on_its_neighbour() {
     assert_eq!(c.window("neighbour").unwrap().geometry, before);
     assert_eq!(before, Rect::new(1201, 25, 1278, 774));
 }
+
+#[test]
+fn resizing_a_split_right_window_never_bleeds_onto_adjacent_display() {
+    let c = start(Options { outputs: &["1280x800@1", "1280x800@1"], ..Default::default() });
+    let client_rgb = [0x33, 0x66, 0x99];
+    let app = c.client(Spec::new("split-slow", 0x336699));
+    let w = c.wait_window("split-slow");
+    c.ok(Request::Split { id: Some(w.id), side: Side::Right });
+    let split = c.wait_windows("split right on left output", |ws| {
+        ws.iter().any(|win| win.id == w.id && win.geometry.x + win.geometry.w == 1279)
+    });
+    let g = split.into_iter().find(|win| win.id == w.id).unwrap().geometry;
+    app.wait_seen("client acked split right", |s| s.size == (g.w, g.h));
+    assert!(g.x >= 640 && g.x + g.w <= 1279, "unexpected split rect: {g:?}");
+
+    // Baseline desktop pixel just inside the second display.
+    let desktop_px = c.screenshot().px(1290, 400);
+    assert_ne!(desktop_px, client_rgb, "second display should start as desktop colour");
+
+    // 1. Drag the right edge rightward onto the second display: bounds must stop
+    //    at the left display's right edge.
+    let right_edge = ((g.x + g.w + 2) as f64, (g.y + g.h / 2) as f64);
+    c.ok(Request::Synthesize {
+        events: vec![
+            Synthetic::PointerMotion { x: right_edge.0, y: right_edge.1 },
+            Synthetic::PointerButton { button: "left".into(), pressed: true },
+            Synthetic::PointerMotion { x: right_edge.0 + 300.0, y: right_edge.1 },
+            Synthetic::PointerButton { button: "left".into(), pressed: false },
+        ],
+    });
+    c.settle();
+    let after_right = c.window("split-slow").unwrap().geometry;
+    assert!(after_right.x + after_right.w <= 1279, "right drag bled onto adjacent display: {after_right:?}");
+    assert_px(&c.screenshot(), 1290, 400, desktop_px, "right drag left display 2 clean");
+
+    // 2. Deterministic intermediate-commit regression (fails on main):
+    //    re-split right, hold configures, send two left-edge motions, then ack
+    //    ONLY the first configure while the second is still pending. Both IPC
+    //    geometry and rendered pixels on display 2 must stay inside display 1.
+    c.ok(Request::Split { id: Some(w.id), side: Side::Right });
+    c.settle();
+    let g = c.window("split-slow").unwrap().geometry;
+    app.send(Cmd::HoldConfigures(true));
+    app.wait_seen("client holding configures", |s| s.holding_configures);
+    let left_edge = ((g.x - 2) as f64, (g.y + g.h / 2) as f64);
+    c.ok(Request::Synthesize {
+        events: vec![
+            Synthetic::PointerMotion { x: left_edge.0, y: left_edge.1 },
+            Synthetic::PointerButton { button: "left".into(), pressed: true },
+            Synthetic::PointerMotion { x: left_edge.0 - 200.0, y: left_edge.1 },
+        ],
+    });
+    app.wait_seen("first motion configure queued", |s| s.held_configures >= 1);
+    c.ok(Request::Synthesize { events: vec![Synthetic::PointerMotion { x: left_edge.0 - 400.0, y: left_edge.1 }] });
+    app.wait_seen("second motion configure queued", |s| s.held_configures >= 2);
+    // Commit ONLY the first intermediate configure while the second is pending.
+    app.send(Cmd::AckOne);
+    let mid = c
+        .wait_windows("intermediate left-edge commit accepted", |ws| {
+            ws.iter().any(|win| win.id == w.id && win.geometry.w == g.w + 200)
+        })
+        .into_iter()
+        .find(|win| win.id == w.id)
+        .unwrap()
+        .geometry;
+    assert_eq!(mid.x + mid.w, 1279, "intermediate commit kept right edge anchored: {mid:?}");
+    let shot = c.screenshot();
+    assert_px(&shot, mid.x + 10, 400, client_rgb, "widened client rendered on display 1");
+    assert_px(&shot, 1290, 400, desktop_px, "intermediate commit never bled onto display 2");
+
+    // Finish drag to the left edge, release, and drain configures.
+    c.ok(Request::Synthesize {
+        events: vec![
+            Synthetic::PointerMotion { x: 0.0, y: left_edge.1 },
+            Synthetic::PointerButton { button: "left".into(), pressed: false },
+        ],
+    });
+    app.send(Cmd::HoldConfigures(false));
+    let final_geo = c
+        .wait_windows("final left resize settled", |ws| ws.iter().any(|win| win.id == w.id && win.geometry.w >= 1276))
+        .into_iter()
+        .find(|win| win.id == w.id)
+        .unwrap()
+        .geometry;
+    assert_eq!(final_geo.x + final_geo.w, 1279, "right edge stayed anchored: {final_geo:?}");
+    assert!(final_geo.x >= 1, "left edge stayed inside display: {final_geo:?}");
+    assert_px(&c.screenshot(), 1290, 400, desktop_px, "settled left resize never bled onto display 2");
+
+    // 3. Two overlapping grabs: start a left-edge grab (w += 240), release
+    //    before the client commits, then start a right-edge grab. When the
+    //    client commits grab 1's wider buffer, it must still use grab 1's left
+    //    anchor instead of growing rightward onto display 2.
+    c.ok(Request::Split { id: Some(w.id), side: Side::Right });
+    c.settle();
+    let g = c.window("split-slow").unwrap().geometry;
+    app.wait_seen("client back at split right", |s| s.size == (g.w, g.h));
+    app.send(Cmd::HoldConfigures(true));
+    app.wait_seen("client holding configures", |s| s.holding_configures);
+    let left_edge = ((g.x - 2) as f64, (g.y + g.h / 2) as f64);
+    let right_edge = ((g.x + g.w + 2) as f64, (g.y + g.h / 2) as f64);
+    c.ok(Request::Synthesize {
+        events: vec![
+            Synthetic::PointerMotion { x: left_edge.0, y: left_edge.1 },
+            Synthetic::PointerButton { button: "left".into(), pressed: true },
+            Synthetic::PointerMotion { x: left_edge.0 - 240.0, y: left_edge.1 },
+            Synthetic::PointerButton { button: "left".into(), pressed: false },
+        ],
+    });
+    app.wait_seen("grab 1 configures queued", |s| s.held_configures >= 2);
+    // Start grab 2 on the right edge before grab 1 commits.
+    c.ok(Request::Synthesize {
+        events: vec![
+            Synthetic::PointerMotion { x: right_edge.0, y: right_edge.1 },
+            Synthetic::PointerButton { button: "left".into(), pressed: true },
+            Synthetic::PointerMotion { x: right_edge.0 + 40.0, y: right_edge.1 },
+        ],
+    });
+    app.wait_seen("grab 2 configure queued", |s| s.held_configures >= 3);
+    // Commit grab 1's first configure (width = g.w + 240).
+    app.send(Cmd::AckOne);
+    let overlap = c
+        .wait_windows("grab 1 buffer committed during grab 2", |ws| {
+            ws.iter().any(|win| win.id == w.id && win.geometry.w == g.w + 240)
+        })
+        .into_iter()
+        .find(|win| win.id == w.id)
+        .unwrap()
+        .geometry;
+    assert_eq!(overlap.x + overlap.w, 1279, "grab 1 commit kept grab 1's right anchor: {overlap:?}");
+    assert_px(&c.screenshot(), 1290, 400, desktop_px, "overlapping grabs never bled onto display 2");
+    c.ok(Request::Synthesize { events: vec![Synthetic::PointerButton { button: "left".into(), pressed: false }] });
+    app.send(Cmd::HoldConfigures(false));
+    c.settle();
+
+    // 4. Release configure after last motion already committed: if the client
+    //    snaps to a different width when State::Resizing clears, the right edge
+    //    must still remain anchored.
+    c.ok(Request::Split { id: Some(w.id), side: Side::Right });
+    c.settle();
+    let g = c.window("split-slow").unwrap().geometry;
+    app.wait_seen("ready for release-snap test", |s| s.size == (g.w, g.h));
+    let left_edge = ((g.x - 2) as f64, (g.y + g.h / 2) as f64);
+    c.ok(Request::Synthesize {
+        events: vec![
+            Synthetic::PointerMotion { x: left_edge.0, y: left_edge.1 },
+            Synthetic::PointerButton { button: "left".into(), pressed: true },
+            Synthetic::PointerMotion { x: left_edge.0 - 100.0, y: left_edge.1 },
+        ],
+    });
+    c.wait_windows("last motion committed before button-up", |ws| {
+        ws.iter().any(|win| win.id == w.id && win.geometry.w == g.w + 100)
+    });
+    app.send(Cmd::HoldConfigures(true));
+    app.wait_seen("client holding configures", |s| s.holding_configures);
+    c.ok(Request::Synthesize { events: vec![Synthetic::PointerButton { button: "left".into(), pressed: false }] });
+    app.wait_seen("release configure queued", |s| s.held_configures >= 1);
+    app.send(Cmd::AckOneWithSize(g.w + 140, g.h));
+    app.send(Cmd::HoldConfigures(false));
+    let snapped = c
+        .wait_windows("release snap committed", |ws| {
+            ws.iter().any(|win| win.id == w.id && win.geometry.w == g.w + 140)
+        })
+        .into_iter()
+        .find(|win| win.id == w.id)
+        .unwrap()
+        .geometry;
+    assert_eq!(snapped.x + snapped.w, 1279, "release configure kept right edge anchored: {snapped:?}");
+}
+
+#[test]
+fn free_window_can_still_resize_across_display_seam() {
+    let c = start(Options { outputs: &["1280x800@1", "1280x800@1"], ..Default::default() });
+    let _app = c.client(Spec::new("free-span", 0x664488).size(400, 300));
+    let w = c.wait_window("free-span");
+    c.ok(Request::Move { id: Some(w.id), x: 800, y: 120 });
+    c.settle();
+    let g = c.window("free-span").unwrap().geometry;
+    let right_edge = ((g.x + g.w + 2) as f64, (g.y + g.h / 2) as f64);
+    c.ok(Request::Synthesize {
+        events: vec![
+            Synthetic::PointerMotion { x: right_edge.0, y: right_edge.1 },
+            Synthetic::PointerButton { button: "left".into(), pressed: true },
+            Synthetic::PointerMotion { x: right_edge.0 + 300.0, y: right_edge.1 },
+            Synthetic::PointerButton { button: "left".into(), pressed: false },
+        ],
+    });
+    let spanned = c.wait_windows("free window resized past seam", |ws| ws[0].geometry.x + ws[0].geometry.w > 1280)[0]
+        .geometry;
+    assert!(spanned.x + spanned.w > 1280, "ordinary free resize should still cross display seam: {spanned:?}");
+}
+
+#[test]
+fn split_right_with_wide_min_size_stays_inside_its_display() {
+    let c = start(Options { outputs: &["1280x800@1", "1280x800@1"], ..Default::default() });
+    let app = c.client(Spec::new("wide-min", 0x557733).size(800, 400).min_size(760, 300));
+    let w = c.wait_window("wide-min");
+    c.ok(Request::Split { id: Some(w.id), side: Side::Right });
+    app.wait_seen("client kept min width for split right", |s| s.size.0 == 760 && s.size.1 > 700);
+    c.settle();
+    let g = c.window("wide-min").unwrap().geometry;
+    assert_eq!(g.w, 760, "client kept its min width: {g:?}");
+    assert_eq!(g.x + g.w, 1279, "split-right min_size stayed pinned to display's right edge: {g:?}");
+    assert!(g.x >= 1, "split-right min_size stayed inside display: {g:?}");
+}
+
+#[test]
+fn stale_resize_anchor_does_not_reposition_window_after_move() {
+    let c = start(Options { outputs: &["1280x800@1", "1280x800@1"], ..Default::default() });
+    let app = c.client(Spec::new("reanchor", 0x4466aa).size(400, 300));
+    let w = c.wait_window("reanchor");
+    let g = w.geometry;
+    let left = ((g.x - 2) as f64, (g.y + g.h / 2) as f64);
+    c.ok(Request::Synthesize {
+        events: vec![
+            Synthetic::PointerMotion { x: left.0, y: left.1 },
+            Synthetic::PointerButton { button: "left".into(), pressed: true },
+            Synthetic::PointerMotion { x: left.0 - 40.0, y: left.1 },
+            Synthetic::PointerButton { button: "left".into(), pressed: false },
+        ],
+    });
+    let resized = c.wait_windows("widened from left", |ws| ws[0].geometry.w == 440)[0].geometry;
+    assert_eq!(resized.x + resized.w, g.x + g.w);
+    // Moving and then resizing via IPC with a client committing a different
+    // actual size exercises window_committed and must keep the moved origin.
+    app.send(Cmd::HoldConfigures(true));
+    app.wait_seen("client holding configures", |s| s.holding_configures);
+    c.ok(Request::Move { id: Some(w.id), x: 100, y: 120 });
+    c.ok(Request::Resize { id: Some(w.id), rect: Rect::new(100, 120, 500, 320) });
+    app.wait_seen("IPC resize configure queued", |s| s.held_configures >= 1);
+    app.send(Cmd::AckOneWithSize(520, 340));
+    app.send(Cmd::HoldConfigures(false));
+    let after = c.wait_windows("client committed distinct size at moved origin", |ws| ws[0].geometry.w == 520)[0]
+        .geometry;
+    assert_eq!(after, Rect::new(100, 120, 520, 340));
+}

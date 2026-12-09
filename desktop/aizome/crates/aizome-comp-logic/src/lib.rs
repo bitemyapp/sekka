@@ -98,19 +98,36 @@ pub struct Logic {
 #[derive(Default)]
 pub struct WinData {
     pub decor: decor::DecorCache,
-    /// While an interactive resize runs from a left or top edge, the
-    /// opposite edges stay put as the client resizes.
-    pub resize_anchor: Option<ResizeAnchor>,
+    /// Anchors attached to interactive resize configures, keyed by their
+    /// configure serial so overlapping grabs or late commits (including the
+    /// release configure clearing `State::Resizing`) apply the anchor that
+    /// produced that configure.
+    pub resize_anchors: Vec<(u32, ResizeAnchor)>,
     /// The size last asked of the client.
     pub requested_size: Option<(i32, i32)>,
+    /// Incremented on external geometry mutations (move, IPC resize, placement,
+    /// relayout, output adoption, stacking/unstacking) so a live `ResizeGrab`
+    /// stops instead of continuing from a stale starting rectangle.
+    pub geom_rev: u64,
+    /// True when an intermediate resize commit updated the active tab's rect
+    /// while deferring peer configures until settlement, so peers still sync on
+    /// settlement even if the final size equals the intermediate size.
+    pub group_sync_pending: bool,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResizeAnchor {
     pub left: bool,
     pub top: bool,
     /// The rect when the resize began.
     pub start: Rect,
+    /// Display content bounds when the resize originated from a tiled placement
+    /// (split/fill); `None` for ordinary free-window resizes.
+    #[serde(default)]
+    pub bounds: Option<Rect>,
+    /// True for configures sent while the pointer grab was active; false on the
+    /// release configure sent by `ResizeGrab::unset` (or after logic reload).
+    pub active: bool,
 }
 
 /// What a logic hands to the next across a reload: the model and what
@@ -121,6 +138,7 @@ pub struct ResizeAnchor {
 pub struct Saved {
     pub model: Option<wm::Model>,
     pub requested_sizes: HashMap<WinId, (i32, i32)>,
+    pub resize_anchors: HashMap<WinId, Vec<(u32, ResizeAnchor)>>,
     /// Notification cards in motion.
     pub slides: Vec<slides::SavedSlide>,
     pub audible: Vec<i32>,
@@ -164,6 +182,47 @@ impl Logic {
 
     pub fn data(&mut self, id: WinId) -> &mut WinData {
         self.wins.entry(id).or_default()
+    }
+
+    /// Invalidates any pending resize anchors and bumps `geom_rev` so a live
+    /// interactive resize grab sees its starting geometry was superseded.
+    pub fn invalidate_resize(&mut self, id: WinId) {
+        let d = self.data(id);
+        d.geom_rev = d.geom_rev.wrapping_add(1);
+        d.resize_anchors.clear();
+    }
+
+    /// Associates a configure `serial` with the resize `anchor` that produced it.
+    pub fn push_resize_anchor(&mut self, id: WinId, serial: u32, anchor: ResizeAnchor) {
+        const MAX_PENDING_ANCHORS: usize = 64;
+        let anchors = &mut self.data(id).resize_anchors;
+        if let Some(last) = anchors.last_mut()
+            && last.0 == serial
+        {
+            last.1 = anchor;
+            return;
+        }
+        anchors.push((serial, anchor));
+        if anchors.len() > MAX_PENDING_ANCHORS {
+            let excess = anchors.len() - MAX_PENDING_ANCHORS;
+            anchors.drain(..excess);
+        }
+    }
+
+    /// Resolves the resize anchor that produced `current_serial`, pruning
+    /// superseded entries and clearing inactive entries once settled.
+    pub fn anchor_for_serial(&mut self, id: WinId, current_serial: Option<u32>, settled: bool) -> Option<ResizeAnchor> {
+        let d = self.wins.get_mut(&id)?;
+        let cs = current_serial?;
+        let idx = d.resize_anchors.iter().rposition(|(s, _)| cs.wrapping_sub(*s) as i32 >= 0)?;
+        let anchor = d.resize_anchors[idx].1;
+        if idx > 0 {
+            d.resize_anchors.drain(..idx);
+        }
+        if settled && !anchor.active {
+            d.resize_anchors.clear();
+        }
+        Some(anchor)
     }
 }
 
