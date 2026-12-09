@@ -157,16 +157,61 @@ impl Win {
     }
     /// Whether it opens where and as large as its app's last window was,
     /// and leaves its own place for the app's next one: an app's ordinary
-    /// windows do. A dialog goes over its parent, and a utility window
-    /// keeps its own size.
+    /// windows do. A dialog goes over its parent, and a utility window or
+    /// external auth prompt keeps its own size.
     pub fn shares_app_place(&self) -> bool {
-        shares_app_place(self.parent, self.role)
+        shares_app_place(self.parent, self.role, &self.app_id)
+    }
+
+    /// Whether this window is a recognised external authentication prompt
+    /// (such as `gcr-prompter`, `pinentry-*`, or `ssh-askpass`) that opens
+    /// floating above ordinary windows.
+    pub fn is_auth_prompt(&self) -> bool {
+        is_auth_prompt_app_id(&self.app_id)
+    }
+
+    /// Whether this window participates in same-app auto-stacking (either as
+    /// the newcomer or as the focused host).
+    fn takes_auto_tabs(&self) -> bool {
+        self.role != Role::Utility && !self.fullscreen() && !self.is_auth_prompt()
     }
 }
 
+/// External authentication prompts that map as ordinary `xdg_toplevel`s
+/// without an always-on-top protocol:
+/// - GNOME Keyring (`gcr-prompter`, `org.gnome.gcr.Prompter`)
+/// - GnuPG (`pinentry`, `pinentry-*`, `org.gnupg.pinentry-qt`)
+/// - OpenSSH / X11 askpass (`ssh-askpass`, `*-ssh-askpass`, `SshAskpass` as
+///   forwarded by `xwayland-satellite` for `x11-ssh-askpass`, `ksshaskpass`,
+///   `org.kde.ksshaskpass`)
+///
+/// Trade-off: matching relies on the client-supplied `xdg_toplevel` app_id.
+/// To prevent a spoofed prompt from displacing an active genuine prompt during
+/// password entry, `should_auto_focus` refuses automatic preemption even by
+/// another matching prompt once a prompt family already holds focus.
+pub fn is_auth_prompt_app_id(app_id: &str) -> bool {
+    let lower = app_id.trim().to_ascii_lowercase();
+    let id = lower.strip_suffix(".desktop").unwrap_or(&lower);
+    if id.is_empty() {
+        return false;
+    }
+    matches!(
+        id,
+        "gcr-prompter"
+            | "org.gnome.gcr.prompter"
+            | "pinentry"
+            | "org.gnupg.pinentry-qt"
+            | "ssh-askpass"
+            | "sshaskpass"
+            | "ksshaskpass"
+            | "org.kde.ksshaskpass"
+    ) || id.starts_with("pinentry-")
+        || id.ends_with("-ssh-askpass")
+}
+
 /// [`Win::shares_app_place`], for a window that isn't in the model yet.
-pub fn shares_app_place(parent: Option<WinId>, role: Role) -> bool {
-    parent.is_none() && role == Role::Ordinary
+pub fn shares_app_place(parent: Option<WinId>, role: Role, app_id: &str) -> bool {
+    parent.is_none() && role == Role::Ordinary && !is_auth_prompt_app_id(app_id)
 }
 
 /// Windows stacked into one frame, their tabs side by side.
@@ -305,6 +350,7 @@ impl Model {
         self.next_win = self.next_win.max(id + 1);
         let (desk, sticky) =
             parent.and_then(|p| self.wins.get(&p)).map(|p| (p.desk, p.sticky)).unwrap_or((self.current, false));
+        let float = is_auth_prompt_app_id(app_id) || parent.is_some_and(|p| self.auth_prompt_root(p).is_some());
         self.wins.insert(
             id,
             Win {
@@ -320,7 +366,7 @@ impl Model {
                 minimised: false,
                 hidden: false,
                 urgent: false,
-                float: false,
+                float,
                 group: None,
                 tab_offset: 0,
                 parent,
@@ -407,18 +453,61 @@ impl Model {
         self.focused
     }
 
+    /// Returns the topmost floating auth-prompt ancestor (or `id` itself) if
+    /// `id` belongs to an active floating authentication prompt family.
+    pub fn auth_prompt_root(&self, mut id: WinId) -> Option<WinId> {
+        let mut root = None;
+        for _ in 0..self.wins.len() {
+            let w = self.wins.get(&id)?;
+            if w.is_auth_prompt() && w.float {
+                root = Some(id);
+            }
+            let Some(parent) = w.parent else { break };
+            id = parent;
+        }
+        root
+    }
+
+    /// Whether a newly mapped window, client-requested fullscreen, or
+    /// `xdg-activation` request should automatically take focus. Startup
+    /// windows and unrelated clients (even another client claiming a prompt
+    /// app_id) must not steal focus from an active floating authentication
+    /// prompt family; only transient children of that prompt may auto-focus,
+    /// while explicit user focus changes (`focus`) still move focus freely.
+    pub fn should_auto_focus(&self, id: WinId) -> bool {
+        if !self.wins.contains_key(&id) {
+            return false;
+        }
+        let Some(focused_id) = self.focused else { return true };
+        if focused_id == id {
+            return true;
+        }
+        let Some(focused_root) = self.auth_prompt_root(focused_id) else {
+            return true;
+        };
+        if !self.is_shown(focused_id) {
+            return true;
+        }
+        self.auth_prompt_root(id) == Some(focused_root)
+    }
+
     /// The window a newly opened window becomes a tab on, where new windows
     /// of the focused app join its group: the focused window, when it is
-    /// another window of the same app. A dialog stays over its parent and
-    /// a utility window by itself, and nothing opens as a tab on a utility
-    /// window.
+    /// another window of the same app. A dialog stays over its parent, a
+    /// utility or full-screen window opens by itself, unidentified windows
+    /// (empty `app_id`) never auto-group, and nothing opens as a tab on a
+    /// utility or full-screen window (full-screen windows draw no tab bar,
+    /// and a group shares one placement).
     pub fn tab_host(&self, new: WinId) -> Option<WinId> {
         let new = self.wins.get(&new)?;
-        if new.parent.is_some() || new.role == Role::Utility {
+        if new.parent.is_some() || new.app_id.is_empty() || !new.takes_auto_tabs() {
             return None;
         }
         let focused = self.wins.get(&self.focused?)?;
-        (focused.id != new.id && focused.app_id == new.app_id && focused.role != Role::Utility).then_some(focused.id)
+        if self.auth_prompt_root(focused.id).is_some() {
+            return None;
+        }
+        (focused.id != new.id && focused.app_id == new.app_id && focused.takes_auto_tabs()).then_some(focused.id)
     }
 
     pub fn on_current_desk(&self, id: WinId) -> bool {
@@ -463,17 +552,39 @@ impl Model {
         self.ranked(self.stacking.iter().copied().filter(|id| self.is_shown(*id)).collect())
     }
 
-    /// Floating windows above the rest, and above those a full-screen
-    /// window that has the focus, or that was focused last on a Desk
-    /// another display shows.
+    /// Whether a full-screen window ranks in front (above floating windows and
+    /// the top layer): the focused one, or the front window of another visible
+    /// display's Desk while its rectangle actually sits on a non-focused
+    /// display (so a cross-display client fullscreen request targeting the
+    /// focused display cannot cover a focused floating auth prompt).
+    pub fn fullscreen_front(&self, id: WinId) -> bool {
+        let Some(w) = self.wins.get(&id) else { return false };
+        if !w.fullscreen() {
+            return false;
+        }
+        if self.focused == Some(id) {
+            return true;
+        }
+        if w.sticky || w.desk == self.current || self.front_of(w.desk) != Some(id) {
+            return false;
+        }
+        self.screen_at(w.rect).is_none_or(|s| s.desk != self.current)
+    }
+
+    /// Floating windows above the rest, the focused auth-prompt family above
+    /// other floating windows (so a second overlapping prompt cannot cover the
+    /// one receiving keystrokes), and above those a full-screen window that has
+    /// the focus, or that was focused last on a Desk another display shows.
     fn ranked(&self, mut ids: Vec<WinId>) -> Vec<WinId> {
+        let focused_prompt_root =
+            self.focused.and_then(|f| self.is_shown(f).then(|| self.auth_prompt_root(f)).flatten());
         let rank = |id: &WinId| {
             let w = &self.wins[id];
-            let front = self.focused == Some(*id)
-                || (!w.sticky && w.desk != self.current && self.front_of(w.desk) == Some(*id));
-            if w.fullscreen() && front {
+            if self.fullscreen_front(*id) {
+                3
+            } else if focused_prompt_root.is_some() && self.auth_prompt_root(*id) == focused_prompt_root {
                 2
-            } else if w.float {
+            } else if w.float || self.auth_prompt_root(*id).is_some() {
                 1
             } else {
                 0

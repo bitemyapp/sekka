@@ -14,6 +14,22 @@ pub(crate) fn same_app_id(a: &str, b: &str) -> bool {
     !a.is_empty() && a == b
 }
 
+/// Resolve a window or pinned app ID to its desktop entry's app ID when the
+/// application index unambiguously identifies it (desktop ID or explicit
+/// `StartupWMClass`). Unindexed or ambiguous IDs stay unchanged.
+pub(crate) fn canonical_app_id<'a>(id: &'a str, index: Option<&'a aizome_sys::apps::AppIndex>) -> &'a str {
+    index.map_or(id, |i| i.canonical_app_id(id))
+}
+
+/// Whether two non-empty app IDs refer to the same application: identical
+/// strings, or both unambiguously resolve to the same installed desktop entry.
+pub(crate) fn same_app_identity(a: &str, b: &str, index: Option<&aizome_sys::apps::AppIndex>) -> bool {
+    match index {
+        Some(i) => i.same_app_identity(a, b),
+        None => !a.is_empty() && a == b,
+    }
+}
+
 #[cfg(test)]
 pub(crate) fn test_index(entries: &[(&str, &str)]) -> std::sync::Arc<aizome_sys::apps::AppIndex> {
     use aizome_sys::apps::{AppIndex, Locale, XdgDirs};

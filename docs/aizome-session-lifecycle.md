@@ -205,12 +205,19 @@ overwritten.
 
 ### Failed units
 
-Before importing its variables, the launcher resets the failed state of the
-units bound to the session: those listed in the `ConsistsOf=` and `BoundBy=`
-properties of `graphical-session.target` and `aizome-session.target`. A session
-service that hit its start limit as the previous session ended can therefore
-start again. The launcher previously ran `systemctl --user reset-failed` with no
-unit names, which also cleared the failures of unrelated user services.
+Before importing its variables, the launcher lists currently failed user units
+(`SYSTEMD_COLORS=0 systemctl --user list-units --state=failed --plain --no-legend --no-pager`),
+checks each failed unit's `PartOf=` and `BindsTo=` properties for
+`graphical-session.target` or `aizome-session.target`, and resets only those
+matching failed units with `systemctl --user reset-failed -- ...`. A session
+service that hit its start limit or failed as the previous session ended can
+therefore start again. Filtering to currently failed units avoids naming
+unloaded session units, which makes `systemctl reset-failed` print
+`Unit ... not loaded` errors to `tty1` on a fresh boot, while querying forward
+`PartOf=`/`BindsTo=` avoids escaped reverse `ConsistsOf=` matching issues and
+passing `--` prevents leading-dash unit names from being parsed as options.
+Non-failed session units are left untouched because failed units remain loaded
+in systemd until reset; unrelated user services keep their failure state.
 
 ## Remaining issues
 

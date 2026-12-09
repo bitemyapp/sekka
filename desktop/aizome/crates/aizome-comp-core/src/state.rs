@@ -13,7 +13,8 @@ use std::time::{Duration, Instant};
 
 use aizome_config::Settings;
 use aizome_theme::Palette;
-use smithay::desktop::{PopupManager, Window, layer_map_for_output, space::SpaceElement};
+use smithay::desktop::utils::output_update;
+use smithay::desktop::{PopupManager, Window, layer_map_for_output};
 use smithay::input::keyboard::{Keycode, XkbConfig};
 use smithay::input::pointer::CursorImageStatus;
 use smithay::input::{Seat, SeatState};
@@ -21,13 +22,15 @@ use smithay::output::Output;
 use smithay::reexports::calloop::generic::Generic;
 use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
 use smithay::reexports::calloop::{Interest, LoopHandle, LoopSignal, Mode, PostAction, RegistrationToken};
-use smithay::reexports::wayland_server::backend::{ClientData, ClientId, DisconnectReason};
+use smithay::reexports::wayland_server::backend::{ClientData, ClientId, DisconnectReason, ObjectId};
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
-use smithay::reexports::wayland_server::{Display, DisplayHandle};
-use smithay::utils::{Clock, Logical, Monotonic, Physical, Point, Rectangle, Size};
+use smithay::reexports::wayland_server::{Display, DisplayHandle, Resource};
+use smithay::utils::{Clock, IsAlive, Logical, Monotonic, Physical, Point, Rectangle, Size};
 use smithay::wayland::alpha_modifier::AlphaModifierState;
 use smithay::wayland::commit_timing::CommitTimingManagerState;
-use smithay::wayland::compositor::{CompositorClientState, CompositorState};
+use smithay::wayland::compositor::{
+    CompositorClientState, CompositorState, TraversalAction, with_surface_tree_downward,
+};
 use smithay::wayland::content_type::ContentTypeState;
 use smithay::wayland::cursor_shape::CursorShapeManagerState;
 use smithay::wayland::dmabuf::{DmabufGlobal, DmabufState};
@@ -43,6 +46,7 @@ use smithay::wayland::pointer_constraints::PointerConstraintsState;
 use smithay::wayland::pointer_gestures::PointerGesturesState;
 use smithay::wayland::presentation::PresentationState;
 use smithay::wayland::relative_pointer::RelativePointerManagerState;
+use smithay::wayland::seat::WaylandFocus;
 use smithay::wayland::security_context::{SecurityContext, SecurityContextState};
 use smithay::wayland::selection::data_device::DataDeviceState;
 use smithay::wayland::selection::ext_data_control::DataControlState as ExtDataControlState;
@@ -326,9 +330,16 @@ pub struct Aizome {
     /// Layer surfaces' last frames, kept while the logic moves them away.
     pub ghosts: Vec<crate::ghosts::Ghost>,
     pub next_ghost: u64,
-    /// Window positions or visibility changed: surfaces' outputs need
-    /// updating.
+    /// Window positions or visibility changed: all windows' surface outputs
+    /// need updating.
     pub window_outputs_dirty: bool,
+    /// Specific windows whose popup/subsurface tree changed and need their
+    /// outputs refreshed without scanning every other window.
+    pub dirty_output_windows: HashSet<WinId>,
+    /// Live surfaces last seen in each popup's subsurface tree, so a child
+    /// whose `wl_subsurface` is destroyed while its `wl_surface` stays alive
+    /// still gets `wl_surface.leave`.
+    pub popup_surfaces: HashMap<ObjectId, Vec<WlSurface>>,
     /// Outputs came, went or changed: the logic hears it before the next
     /// frame.
     pub outputs_dirty: bool,
@@ -589,6 +600,8 @@ impl State {
             ghosts: Vec::new(),
             next_ghost: 0,
             window_outputs_dirty: false,
+            dirty_output_windows: HashSet::new(),
+            popup_surfaces: HashMap::new(),
             outputs_dirty: false,
             recovery: Default::default(),
             labels: {
@@ -959,29 +972,117 @@ impl Aizome {
         self.windows.get(&id).is_some_and(|m| m.view.shown)
     }
 
-    /// Updates which outputs each window's surfaces are on.
-    pub fn refresh_window_outputs(&mut self) {
-        if !self.window_outputs_dirty {
-            return;
-        }
-        self.window_outputs_dirty = false;
-        for m in self.windows.values() {
-            let shown = m.view.shown;
-            let rect = m.view.rect;
-            let geo = m.window.geometry();
-            // The window's bounding box in global coordinates.
-            let mut bbox = m.window.bbox_with_popups();
-            bbox.loc += Point::from((rect.x, rect.y)) - geo.loc;
-            for o in &self.outputs {
+    /// Updates `wl_surface.enter` / `leave` for every surface in `surface`'s
+    /// subsurface tree placed at `global_origin` across all active outputs,
+    /// using the exact same global surface origin used for rendering.
+    pub fn update_surface_tree_outputs(&self, surface: &WlSurface, global_origin: Point<i32, Logical>, shown: bool) {
+        for o in &self.outputs {
+            let overlap = shown.then(|| {
                 let og = self.output_geometry(o);
-                match bbox.intersection(og) {
-                    Some(mut overlap) if shown => {
-                        overlap.loc -= bbox.loc;
-                        m.window.output_enter(o, overlap);
+                Rectangle::new(og.loc - global_origin, og.size)
+            });
+            output_update(o, overlap, surface);
+        }
+    }
+
+    /// Updates `wl_surface.enter` / `leave` for a popup's subsurface tree and
+    /// clears output membership for any child whose `wl_subsurface` was
+    /// destroyed while its `wl_surface` stayed alive.
+    pub fn update_popup_tree_outputs(&mut self, surface: &WlSurface, global_origin: Point<i32, Logical>, shown: bool) {
+        let mut current = Vec::new();
+        with_surface_tree_downward(
+            surface,
+            (),
+            |_, _, _| TraversalAction::DoChildren(()),
+            |wl, _, _| current.push(wl.clone()),
+            |_, _, _| true,
+        );
+        if let Some(prev) = self.popup_surfaces.get(&surface.id()) {
+            for old in prev {
+                if old.alive() && !current.iter().any(|c| c == old) {
+                    for o in &self.outputs {
+                        output_update(o, None, old);
                     }
-                    _ => m.window.output_leave(o),
                 }
             }
+        }
+        self.update_surface_tree_outputs(surface, global_origin, shown);
+        if shown {
+            self.popup_surfaces.insert(surface.id(), current);
+        } else {
+            self.popup_surfaces.remove(&surface.id());
+        }
+    }
+
+    /// Reconciles `wl_surface.enter` / `leave` for all popups anchored to
+    /// layers on `output` using their exact global render origins.
+    pub fn refresh_layer_popups(&mut self, output: &Output) {
+        let layer_surfaces: Vec<WlSurface> =
+            layer_map_for_output(output).layers().map(|l| l.wl_surface().clone()).collect();
+        for layer_wl in layer_surfaces {
+            let Some((root_origin, _, crate::input::Owner::Layer)) = self.popup_root(&layer_wl) else {
+                continue;
+            };
+            let popups: Vec<_> = PopupManager::popups_for_surface(&layer_wl).collect();
+            for (p, offset) in popups {
+                self.update_popup_tree_outputs(p.wl_surface(), root_origin + offset - p.geometry().loc, true);
+            }
+        }
+    }
+
+    /// Clears `wl_surface.enter` membership for `surface`'s tree across all
+    /// active outputs (used when a popup role is destroyed or dismissed while
+    /// its `wl_surface` remains alive).
+    pub fn leave_surface_tree(&mut self, surface: &WlSurface) {
+        for o in &self.outputs {
+            output_update(o, None, surface);
+        }
+        if let Some(prev) = self.popup_surfaces.remove(&surface.id()) {
+            for old in prev {
+                if old.alive() {
+                    for o in &self.outputs {
+                        output_update(o, None, &old);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Updates `wl_surface.enter` / `leave` for one mapped window's toplevel
+    /// and popup surface trees from their exact global render origins.
+    fn refresh_mapped_window_outputs(&mut self, id: WinId) {
+        let Some((wl, shown, rect_loc, origin)) = self.windows.get(&id).and_then(|m| {
+            let wl = m.window.wl_surface()?.into_owned();
+            let rect_loc = Point::from((m.view.rect.x, m.view.rect.y));
+            let origin = rect_loc - m.window.geometry().loc;
+            Some((wl, m.view.shown, rect_loc, origin))
+        }) else {
+            return;
+        };
+        self.update_surface_tree_outputs(&wl, origin, shown);
+        let popups: Vec<_> = PopupManager::popups_for_surface(&wl).collect();
+        for (popup, offset) in popups {
+            // Same global surface origin as `popups.rs` (`placed_popups`):
+            // `rect.loc + popup_offset - popup.geometry().loc`, avoiding
+            // `Window::refresh`'s `p - g` offset and per-output stale cache.
+            let popup_origin = rect_loc + offset - popup.geometry().loc;
+            self.update_popup_tree_outputs(popup.wl_surface(), popup_origin, shown);
+        }
+    }
+
+    /// Updates which outputs each dirty window's surfaces (and popups) are on.
+    pub fn refresh_window_outputs(&mut self) {
+        let ids: Vec<WinId> = if self.window_outputs_dirty {
+            self.window_outputs_dirty = false;
+            self.dirty_output_windows.clear();
+            self.windows.keys().copied().collect()
+        } else if !self.dirty_output_windows.is_empty() {
+            self.dirty_output_windows.drain().collect()
+        } else {
+            return;
+        };
+        for id in ids {
+            self.refresh_mapped_window_outputs(id);
         }
     }
 

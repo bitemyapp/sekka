@@ -49,7 +49,7 @@ let
   preloaded = builtins.filter (app: app.preload or true) catalog;
   # Every preloaded app installed: the ISO's offline application cache.
   preloadedSystem = evaluate (map (app: app.id) preloaded);
-  withKeyring = import (genkan + "/rust/src/keyring.nix") {
+  catalogPackage = import (genkan + "/rust/src/catalog-package.nix") {
     inherit lib;
     pkgs = specialArgs.applicationPkgs;
   };
@@ -67,7 +67,7 @@ let
     else
       map (
         name:
-        withKeyring app (
+        catalogPackage app (
           if (app.source or "nixpkgs") == "nixpkgs" && fromPrograms ? ${name} then
             fromPrograms.${name}
           else

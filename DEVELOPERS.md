@@ -20,7 +20,7 @@ Sekka is the source home for the ISO, Genkan installer, Aizome and Tatami deskto
 | `site/` | The sekka.computer website generator and [Markdown blog posts](#writing-a-blog-post) |
 | `aizome-site/` | The aizome.computer website generator |
 | `tests/` | Generated-system configuration matrices, integration checks and [performance harnesses](docs/performance/README.md) |
-| `docs/` | Architecture, migration notes, screenshots, historical evidence, [incident records](docs/incidents/README.md), [performance records](docs/performance/README.md), the [implicit state machine catalog](docs/implicit-state-machines.md) and the [state-machine crate evaluation](docs/state-machine-crates.md), brand, patches sent upstream |
+| `docs/` | Architecture, migration notes, screenshots, historical evidence, [gaming notes](docs/gaming/README.md), [incident records](docs/incidents/README.md), [performance records](docs/performance/README.md), the [implicit state machine catalog](docs/implicit-state-machines.md) and the [state-machine crate evaluation](docs/state-machine-crates.md), brand, patches sent upstream |
 
 The initial import preserves component layouts and separate Cargo workspaces, and Aizome, which joined later, keeps its own workspace in `desktop/aizome` ([migration record](docs/migration.md#aizome)). There are no submodules or remote first-party flake inputs. Sukumo, Aizome's toolkit, is a workspace of its own inside `desktop/aizome` ([Sukumo](#sukumo)). `nix/components.nix` adapts the local components to the existing integration interface; its `calamares` name and the `calamares.*` options are compatibility names, not another source repository.
 
@@ -560,17 +560,42 @@ Hardening verification on 2026-11-05:
 
 ## Build and check
 
-Sekka's PipeWire service uses `sekka-pipewire-daemon`, with the X11 bell
-disconnect fix in `nix/patches/pipewire-x11-bell-disconnect.patch`. Xlib can
-report a lost display more than once during logout. The fix makes removal of
-the bell module's event source idempotent, including display teardown, so
-the audio daemon survives when Xwayland exits. Applications retain the
-upstream PipeWire client libraries; this does not rebuild their dependencies.
-`checks.x86_64-linux.pipewire-x11-disconnect` exercises the real daemon with
-a private Xvfb server, including graceful server exit, abrupt server exit,
-and daemon-first shutdown. `pipewire-packages` checks service selection in
-the live and installed desktop configurations. These component checks do
-not replace testing session changes on the actual ISO.
+Sekka's PipeWire service uses `sekka-pipewire-daemon` and `sekka-wireplumber`
+(`nix/overlays/pipewire.nix`, wired by `modules/pipewire-fixes.nix`), with the
+X11 bell disconnect fix in `nix/patches/pipewire-x11-bell-disconnect.patch` and
+the ALSA Card Profile Auto-Mute fix in
+`nix/patches/pipewire-acp-lineout-auto-mute.patch`. Xlib can report a lost
+display more than once during logout; the bell fix makes removal of the bell
+module's event source idempotent, including display teardown, so the audio
+daemon survives when Xwayland exits. The ACP patch disables ALSA's `Auto-Mute
+Mode` in `analog-output-lineout.conf` (matching `analog-output-speaker.conf`)
+so selecting Rear Line Out is not silenced in hardware when front-panel
+headphones are also plugged in, and restores `Auto-Mute Mode` (`Line Out+Speaker`
+or `Enabled`) in `analog-output-headphones.conf` and
+`analog-output-headphones-2.conf` so switching back to either headphone jack
+keeps rear outputs isolated even on cards with shared `Headphone+LO` switches or
+generic `Line Out` controls. `sekka-wireplumber` links WirePlumber against
+`sekka-pipewire-daemon` so `libspa-alsa` loads the patched ACP mixer paths at
+runtime. Applications retain the upstream PipeWire client libraries; this does
+not rebuild their dependencies. Standalone Aizome and Tatami flake modules do
+not import `modules/pipewire-fixes.nix` and keep upstream NixOS defaults unless
+paired with Sekka's module. Retire each hunk of
+`pipewire-acp-lineout-auto-mute.patch` independently once upstream PipeWire
+handles `Auto-Mute Mode` in that corresponding path (`analog-output-lineout.conf`,
+`analog-output-headphones.conf`, or `analog-output-headphones-2.conf`), and drop
+the patch file only once all three paths are handled upstream (each path's
+negative control in `checks.x86_64-linux.pipewire-lineout-auto-mute` fails on
+the Nixpkgs bump that lands it). `checks.x86_64-linux.pipewire-x11-disconnect` exercises the
+real daemon with a private Xvfb server, including graceful server exit, abrupt
+server exit, and daemon-first shutdown. `checks.x86_64-linux.pipewire-lineout-auto-mute`
+verifies the patched ACP diffs and negative controls, `sekka-wireplumber`'s
+closure isolation and ELF linkage, and a live SPA loader probe resolving
+`libspa-alsa.so` from `sekka-pipewire-daemon`. `pipewire-packages` checks
+service selection and `environment.systemPackages` deduplication across live
+and installed desktop configurations. These component checks do not replace
+testing session changes or physical ALSA audio routing round-trips (Line Out ->
+Headphones -> Line Out with front headphones plugged/unplugged) on affected
+hardware.
 
 Sekka and the standalone Aizome and Tatami modules install a WirePlumber
 profile rule for the Audeze Maxwell dongle with USB ID `3329:4b29`.
@@ -819,11 +844,15 @@ root and NixOS checks still apply. `nix build .#checks.x86_64-linux.genkan-live-
 exercises this guard against real ISO, tmpfs and squashfs mounts in disposable
 VMs, including unrelated media and installed-root refusals.
 
-Tatami supplies mpv with system defaults that prefer OpenGL and permit its
-software renderer, so recorded videos also play on a VM without 3D acceleration.
+Tatami supplies mpv with system defaults that decode on the GPU where mpv's
+whitelist finds a decoder (`hwdec=auto-safe`: NVDEC, then VA-API) and in
+software elsewhere, prefer OpenGL and permit its software renderer, so recorded
+videos also play on a VM without 3D acceleration or a video decoder. Output
+stays gpu-next; `docs/performance/media.md` says why not `dmabuf-wayland`.
 User `mpv.conf` and command-line preferences override those defaults.
 `nix build .#checks.x86_64-linux.mpv-software` plays moving video to completion
-in an Aizome VM using the shipped config and checks both override routes.
+in an Aizome VM using the shipped config, checks that it fell back to software
+decoding there, and checks both override routes.
 This component test does not replace playback through the exact ISO's normal UI.
 
 ### Aizome and IBus
@@ -974,6 +1003,54 @@ returns it to the session default. A system-generation rollback restores the
 previous package and profile defaults without undoing user preferences.
 
 ## Sources and installed-system updates
+
+The catalog's `installer/genkan/rust/src/keyring.nix` supplies the Chromium
+and Electron keyring launchers, both for installed packages and the ISO's
+application cache. Signal uses a profile-aware policy
+(`installer/genkan/rust/src/signal-keyring.sh`) that reads only
+`safeStorageBackend` from `config.json` and selects that backend before
+Electron starts:
+
+- Fresh profiles (and legacy plaintext `key`-only profiles) use
+  `--password-store=gnome-libsecret` in every desktop, Plasma included, so
+  Sekka never creates new `kwallet6`- or `basic_text`-pinned profiles.
+- Existing profiles preserve their recorded backend (`gnome_libsecret`,
+  `kwallet6`, `kwallet5`, `kwallet`, or `basic_text`) across desktops. The
+  launcher never migrates keys or rewrites `config.json` or `sql/db.sqlite`.
+- Explicit `--password-store` arguments win. `--user-data-dir=PATH` (matching
+  Electron's switch parser) and `XDG_CONFIG_HOME` are respected; unknown
+  backends, `encryptedKey` without `safeStorageBackend`, and malformed metadata
+  are left to Signal.
+- A D-Bus keyring is selected only when its service (`org.freedesktop.secrets`,
+  `org.kde.kwalletd6`, `org.kde.kwalletd5`, or `org.kde.kwalletd`) responds on
+  the session bus (activating it if needed), checked via `systemdMinimal`'s
+  `busctl` with a 2-second timeout (adding zero extra systemd closure over
+  `signal-desktop`, and no KWallet/Qt/KDE closure on non-Plasma systems). For
+  `org.freedesktop.secrets`, the probe checks `org.freedesktop.Secret.Service`
+  (`Collections` for recorded profiles, and an unlocked `default` collection for
+  fresh profiles); for KWallet it probes `org.freedesktop.DBus.Peer.Ping`.
+  Electron otherwise reports a forced `--password-store` as selected even when
+  the daemon is absent, causing Signal's `getSQLKey` to throw "Can't decrypt
+  database key" and show the generic error dialog with "Delete and Restart". For
+  an existing recorded profile, leaving the flag unset routes Signal to its
+  non-destructive backend-mismatch error instead; for a fresh profile, the
+  launcher fails closed with a retryable error rather than letting Signal write
+  a plaintext database key.
+
+`nix build .#checks.x86_64-linux.signal-keyring` exercises the packaged
+launcher, shellcheck cleanliness, closure bounds (no full `systemd`, `kwallet`,
+Qt 6, KDE Frameworks, or Plasma), desktop entry substitution, hung-bus timeout,
+failed activation, and every profile metadata edge case against private D-Bus
+sessions.
+`nix build .#checks.x86_64-linux.signal-startup` runs the real packaged
+`signal-desktop` binary in a disposable NixOS VM with Sekka's patched
+`gnome-keyring` (`nix/vm-keyring.nix`, `tests/vm_helpers.py`) and no KWallet
+installed, verifying fresh `gnome_libsecret` (`v11`) initialization in Aizome,
+cross-desktop reopening in KDE and Tatami, seamless migration of an existing
+unwrapped Aizome plaintext-key profile to `gnome_libsecret`, safe
+backend-mismatch handling for an unreachable
+`kwallet6` profile, and zero coredumps. These are component and VM checks, not
+ISO or physical-hardware qualification.
 
 The root lock retains distinct base-system and application Nixpkgs inputs, plus Determinate Nix, FlakeHub CLI, AI applications, and upstream oh-my-pi. First-party code comes directly from this checkout.
 
@@ -1166,8 +1243,8 @@ package; review any patch failure rather than skipping it.
 Hyprtoolkit 0.6.0 assumes its first advertised DMA-BUF format can be allocated
 and dereferences a null buffer when it cannot. This crashes Hyprlauncher on
 software graphics; 0.7.0 skips a buffer it can't allocate instead, and then
-has nothing to draw into. `nix/patches/hyprtoolkit-buffer-allocation.patch` (and its `-0.6` copy
-for a Nixpkgs still on 0.6) preserves
+has nothing to draw into. `nix/overlays/hyprtoolkit.nix` applies `nix/patches/hyprtoolkit-buffer-allocation.patch` (and its `-0.6` copy
+for a Nixpkgs still on 0.6), which preserves
 successful allocations, retries with advertised ARGB8888, and can use the same
 device's primary DRM node when its render node cannot allocate software GBM
 buffers. The renderer keeps its original device. Failed allocation never becomes
@@ -1773,7 +1850,7 @@ Standalone users can import `sekka.nixosModules.tatami` with `programs.tatami.en
 
 ## Binary cache
 
-Sekka overrides `cargo-geiger` 0.13 because its locked `libgit2-sys` needs
+Sekka overrides `cargo-geiger` 0.13 (`nix/overlays/cargo-geiger.nix`, wired by `modules/cargo-geiger-fix.nix`) because its locked `libgit2-sys` needs
 libgit2 1.8, while Nixpkgs supplies 1.9 and its Cargo setup hook disables
 vendoring. The override permits the bundled libgit2 after that hook and
 supplies system zlib, libssh2 and SQLite alongside OpenSSL. It applies to
@@ -1783,6 +1860,27 @@ publisher includes it so an installed copy cannot force users to compile it
 during an update. Both cache workflows explicitly verify its downloadable
 closure too; it is outside the installer catalog covered by `installed-systems`.
 Remove the override when the pinned upstream package builds without it.
+
+Sekka also carries a self-retiring backport of `NixOS/nixpkgs#596428` for
+Discord 1.0.171+ (and PTB/Canary/Development) in `nix/discord-fix.nix`, applied
+to the installer/Yukimi application catalog (`installer/genkan/rust/src/catalog-package.nix`)
+and to system `pkgs` (`nix/overlays/discord.nix`, wired by `modules/discord-fix.nix`
+and `overlays.default`). Discord 1.0.171 removed its legacy module updater, so
+Nixpkgs' staged `~/.config/discord/<version>/modules` link is ignored unless
+`resources/build_info.json` sets `disableUpdater` and `localModulesRoot`. The
+fix wraps `callPackage` inside `.override` so sibling channels and downstream
+`.override` flags (`withVencord`, `useFHSEnv = false`, `disableUpdates = false`,
+etc.) remain intact, and steps aside once Nixpkgs supplies `localModulesRoot`
+or adds `jq` to `unwrappedDiscord.nativeBuildInputs`. Discord is unfree and not
+published to `cache.sekka.computer`. `checks.x86_64-linux.discord-startup`
+launches both catalog and standalone Discord in a VM with Sekka's patched GNOME
+Keyring (`nix/vm-keyring.nix`, `tests/vm_helpers.py`), while
+`checks.x86_64-linux.overlay-contracts` and `checks.x86_64-linux.repo-guards`
+guard carried overlays and VM checks structurally. Remove `nix/discord-fix.nix`,
+`nix/overlays/discord.nix`, `modules/discord-fix.nix` and their imports once
+both pinned Nixpkgs inputs carry `NixOS/nixpkgs#596428`, while keeping
+`checks.x86_64-linux.discord-startup` so a future Discord or Nixpkgs update
+cannot break startup again.
 
 `https://cache.sekka.computer` serves Sekka's own packages and its patched
 Hyprland stack, so installations and updates download them instead of

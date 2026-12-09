@@ -994,6 +994,31 @@ fn nothing_opens_as_a_tab_on_a_utility_window() {
 }
 
 #[test]
+fn a_fullscreen_window_opens_by_itself_and_takes_no_auto_tabs() {
+    let mut m = model();
+    let chat = add(&mut m, "chat");
+    let browser = add(&mut m, "browser");
+    m.stack(chat, browser);
+    m.focus(Some(chat));
+
+    // A window that is already full-screen at map time is refused a tab host.
+    let viewer = open(&mut m, "chat", Role::Ordinary, None);
+    assert_eq!(m.tab_host(viewer), Some(chat));
+    let out = Rect::new(0, 0, 1920, 1080);
+    m.set_fullscreen(viewer, Some(true), out);
+    assert_eq!(m.tab_host(viewer), None);
+
+    // Nothing auto-stacks onto a focused full-screen window either.
+    m.focus(Some(viewer));
+    let next = open(&mut m, "chat", Role::Ordinary, None);
+    assert_eq!(m.tab_host(next), None);
+
+    // Out of full screen, it hosts tabs again.
+    m.set_fullscreen(viewer, Some(false), out);
+    assert_eq!(m.tab_host(next), Some(viewer));
+}
+
+#[test]
 fn only_an_apps_ordinary_windows_share_its_place() {
     let mut m = model();
     let a = add(&mut m, "files");
@@ -1003,7 +1028,148 @@ fn only_an_apps_ordinary_windows_share_its_place() {
     let dialog = open(&mut m, "files", Role::Ordinary, Some(a));
     assert!(!m.get(dialog).unwrap().shares_app_place());
     // Before a window is in the model, from what its toplevel says.
-    assert!(shares_app_place(None, Role::Ordinary));
-    assert!(!shares_app_place(None, Role::Utility));
-    assert!(!shares_app_place(Some(a), Role::Ordinary));
+    assert!(shares_app_place(None, Role::Ordinary, "files"));
+    assert!(!shares_app_place(None, Role::Utility, "files"));
+    assert!(!shares_app_place(Some(a), Role::Ordinary, "files"));
+    assert!(!shares_app_place(None, Role::Ordinary, "gcr-prompter"));
+}
+
+#[test]
+fn external_auth_prompts_float_and_keep_focus_against_startup_windows() {
+    for prompt in [
+        "gcr-prompter",
+        "org.gnome.gcr.Prompter",
+        "gcr-prompter.desktop",
+        "GCR-PROMPTER.DESKTOP",
+        "pinentry",
+        "pinentry-gtk-2",
+        "pinentry-gnome3",
+        "pinentry-qt",
+        "org.gnupg.pinentry-qt",
+        "ssh-askpass",
+        "SshAskpass",
+        "gcr4-ssh-askpass",
+        "ksshaskpass",
+        "org.kde.ksshaskpass",
+    ] {
+        assert!(is_auth_prompt_app_id(prompt), "{prompt} should be recognised as an auth prompt");
+    }
+    for normal in ["", "brave-browser", "org.aizome.Hotaru", "seahorse", "gcr-viewer", "evil.gcr-prompter"] {
+        assert!(!is_auth_prompt_app_id(normal), "{normal} must not be treated as an auth prompt");
+    }
+
+    let mut m = model();
+    // Unidentified windows (empty app_id) never auto-tab together.
+    let anon1 = add(&mut m, "");
+    let anon2 = m.insert("", "Anon 2", None, Rect::new(100, 100, 400, 300), None);
+    assert_eq!(m.tab_host(anon2), None);
+    m.remove(anon2);
+    m.remove(anon1);
+
+    let prompt = add(&mut m, "gcr-prompter");
+    assert!(m.get(prompt).unwrap().float, "gcr-prompter floats by default");
+    assert!(!m.get(prompt).unwrap().shares_app_place());
+
+    // Startup apps opening after the prompt must neither steal focus nor bury it.
+    let browser = m.insert("brave-browser", "Brave", None, Rect::new(100, 100, 900, 600), None);
+    assert!(!m.get(browser).unwrap().float);
+    assert!(!m.should_auto_focus(browser));
+    assert_eq!(m.shown_stacking().last(), Some(&prompt));
+
+    // A transient child dialog of the prompt floats, ranks above its parent,
+    // may take focus, and keeps protecting focus against subsequent startup apps.
+    let child = m.insert("gcr-dialog", "Details", None, Rect::new(120, 120, 300, 200), Some(prompt));
+    assert!(m.get(child).unwrap().float, "prompt child must float alongside its parent");
+    assert!(m.should_auto_focus(child));
+    assert_eq!(m.shown_stacking().last(), Some(&child), "prompt child must stack above its floating parent");
+    m.focus(Some(child));
+    let later = m.insert("org.aizome.Hotaru", "Hotaru", None, Rect::new(100, 100, 700, 500), None);
+    assert!(!m.should_auto_focus(later), "focused prompt child must still block startup focus theft");
+    // A new top-level window sharing a focused prompt child's ordinary app_id
+    // must never auto-tab onto the prompt child and steal focus.
+    let same_as_child = m.insert("gcr-dialog", "Unrelated Dialog", None, Rect::new(140, 140, 300, 200), None);
+    assert_eq!(m.tab_host(same_as_child), None, "focused prompt child must never host auto-tabs");
+    assert!(!m.should_auto_focus(same_as_child));
+
+    // A transient child dialog using the same recognized auth app_id as its
+    // parent resolves to the parent prompt root (even beyond 16 links deep) and
+    // may take focus.
+    m.focus(Some(prompt));
+    let mut chain = Vec::new();
+    let mut parent = prompt;
+    for depth in 0..18 {
+        let next =
+            m.insert("gcr-prompter", &format!("Depth {depth}"), None, Rect::new(130, 130, 280, 160), Some(parent));
+        chain.push(next);
+        parent = next;
+    }
+    assert_eq!(m.auth_prompt_root(parent), Some(prompt));
+    assert!(m.should_auto_focus(parent), "deep same-app_id transient child of focused prompt must auto-focus");
+    for w in chain.into_iter().rev() {
+        m.remove(w);
+    }
+
+    // An unrelated client claiming a prompt app_id cannot automatically
+    // preempt an already-focused prompt family, never auto-tabs onto it, and
+    // stacks below the focused prompt family so it cannot cover keystrokes.
+    m.focus(Some(prompt));
+    let other_prompt = m.insert("gcr-prompter", "Prompt 2", None, Rect::new(120, 120, 300, 200), None);
+    assert_eq!(m.tab_host(other_prompt), None);
+    assert!(!m.should_auto_focus(other_prompt), "unrelated prompt must not preempt focused prompt");
+    let stacking = m.shown_stacking();
+    let pos_prompt = stacking.iter().position(|w| *w == prompt).unwrap();
+    let pos_other = stacking.iter().position(|w| *w == other_prompt).unwrap();
+    assert!(pos_prompt > pos_other, "focused auth prompt must stack above competing overlapping prompts");
+
+    // Unfloating, minimising, hiding, or leaving the prompt restores normal auto-focus.
+    m.get_mut(prompt).unwrap().float = false;
+    assert!(m.should_auto_focus(later));
+    m.get_mut(prompt).unwrap().float = true;
+    m.get_mut(prompt).unwrap().minimised = true;
+    assert!(m.should_auto_focus(later));
+    m.get_mut(prompt).unwrap().minimised = false;
+    m.get_mut(prompt).unwrap().hidden = true;
+    assert!(m.should_auto_focus(later));
+    m.get_mut(prompt).unwrap().hidden = false;
+
+    // Cross-display fullscreen targeting the prompt's focused display must not
+    // rank above the prompt.
+    let _ = m.sync_screens(
+        &[
+            ScreenGeom {
+                output: "A".into(),
+                rect: Rect::new(0, 0, 1280, 800),
+                usable: Rect::new(0, 0, 1280, 800),
+                area: Rect::new(0, 0, 1280, 800),
+            },
+            ScreenGeom {
+                output: "B".into(),
+                rect: Rect::new(1280, 0, 1280, 800),
+                usable: Rect::new(1280, 0, 1280, 800),
+                area: Rect::new(1280, 0, 1280, 800),
+            },
+        ],
+        Some("A"),
+    );
+    let d2 = m.screens()[1].desk;
+    let on_b = m.insert("video", "Video", None, Rect::new(1380, 100, 600, 400), None);
+    m.move_to_desk(on_b, d2);
+    m.focus(Some(on_b));
+    m.focus(Some(prompt));
+    // Fullscreen on B stays front on B.
+    m.set_fullscreen(on_b, Some(true), Rect::new(1280, 0, 1280, 800));
+    assert!(m.fullscreen_front(on_b));
+    // Fullscreen targeting A while prompt is focused on A must NOT outrank prompt.
+    m.set_fullscreen(on_b, Some(false), Rect::new(1280, 0, 1280, 800));
+    m.set_fullscreen(on_b, Some(true), Rect::new(0, 0, 1280, 800));
+    assert!(!m.fullscreen_front(on_b));
+    let stacking = m.shown_stacking();
+    let pos_prompt = stacking.iter().position(|w| *w == prompt).unwrap();
+    let pos_b = stacking.iter().position(|w| *w == on_b).unwrap();
+    assert!(pos_prompt > pos_b, "focused prompt must stack above cross-display fullscreen targeting its output");
+
+    // Explicit user focus to another window resumes normal auto-focus while
+    // keeping prompts floating on top.
+    m.focus(Some(browser));
+    assert!(m.should_auto_focus(later));
 }

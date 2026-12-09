@@ -42,10 +42,71 @@ case "$*" in
     touch "$TEST_DIR/cleanup-entered"
     while test -f "$TEST_DIR/hold-cleanup"; do sleep 0.01; done
     rm -f "$TEST_DIR/active" "$TEST_DIR/activating" ;;
-  '--user show --property=ConsistsOf,BoundBy --value graphical-session.target aizome-session.target')
-    printf '%s\n' "${TEST_SESSION_UNITS:-}" ;;
-  '--user reset-failed'*) shift 2; echo "$*" >> "$TEST_DIR/reset-failed" ;;
-  '--user import-environment '*) shift 2; echo "$*" > "$TEST_DIR/imported" ;;
+  '--user list-units --state=failed --plain --no-legend --no-pager')
+    if test -n "${TEST_FAIL_LIST_UNITS:-}"; then
+      echo "Failed to list units: simulated error" >&2
+      exit 1
+    fi
+    if test -n "${TEST_FAILED_RAW:-}"; then
+      printf '%s\n' "$TEST_FAILED_RAW"
+    else
+      for unit in ${TEST_FAILED_UNITS:-}; do
+        if test "${SYSTEMD_COLORS:-0}" = 1; then
+          printf '\033[0;1;31m%s\033[0m loaded failed failed Failed unit\n' "$unit"
+        else
+          printf '%s loaded failed failed Failed unit\n' "$unit"
+        fi
+      done
+    fi ;;
+  '--user show --property=PartOf,BindsTo --value -- '*)
+    shift 5
+    unit=$1
+    if test -n "${TEST_FAIL_SHOW:-}"; then
+      echo "Failed to show unit $unit: simulated error" >&2
+      exit 1
+    fi
+    case " ${TEST_SESSION_UNITS:-} " in
+      *" $unit "*)
+        printf 'graphical-session.target\n\naizome-session.target\n\n' ;;
+      *)
+        printf '\n\n' ;;
+    esac ;;
+  '--user reset-failed'*)
+    shift 2
+    if test "${1:-}" = "--"; then
+      shift
+    else
+      # Simulate systemctl parsing leading-dash operands as options when `--`
+      # is omitted, which can leave zero operands and reset every unit.
+      while test "$#" -gt 0; do
+        case "$1" in
+          -*) shift ;;
+          *) break ;;
+        esac
+      done
+    fi
+    rc=0
+    for unit in "$@"; do
+      case " ${TEST_UNLOADED_UNITS:-} " in
+        *" $unit "*)
+          echo "Failed to reset failed state of unit $unit: Unit $unit not loaded." >&2
+          rc=1
+          ;;
+      esac
+    done
+    echo "$*" >> "$TEST_DIR/reset-failed"
+    exit "$rc" ;;
+  '--user import-environment '*)
+    shift 2
+    echo import >> "$TEST_DIR/calls"
+    echo "$*" > "$TEST_DIR/imported"
+    echo "$*" >> "$TEST_DIR/import-log"
+    if test -n "${TEST_FAIL_IMPORT_AT:-}"; then
+      count=$(wc -l < "$TEST_DIR/import-log")
+      if test "$count" -eq "$TEST_FAIL_IMPORT_AT"; then
+        exit 1
+      fi
+    fi ;;
   '--user unset-environment '*)
     echo unset >> "$TEST_DIR/calls"
     shift 2; echo "$*" > "$TEST_DIR/unset" ;;
@@ -57,9 +118,10 @@ case "$*" in
 esac
 '''
 
-# A launch arms the watch before it starts the compositor. Its cleanup ends
-# the session, then disarms the watch while it still holds the lock.
-LAUNCH = ["watch"]
+# A launch imports the session environment and arms the watch before it starts
+# the compositor. Its cleanup ends the session, then disarms the watch while it
+# still holds the lock.
+LAUNCH = ["import", "watch"]
 END = ["shutdown", "unset", "unwatch"]
 
 
@@ -149,17 +211,108 @@ class Launcher(unittest.TestCase):
         self.assertEqual(self.names("unset"), imported)
 
     def test_only_the_session_units_are_reset(self):
-        for units in ("aizome-portal.service aizome.service", ""):
-            with self.subTest(units=units):
+        cases = [
+            (
+                "failed session units only (including escaped instance, leading dash, forced color)",
+                "aizome-portal.service aizome.service aizome-update.service worker@home\\x20desk.service -pfoo.service",
+                "aizome-portal.service unrelated.service worker@home\\x20desk.service -pfoo.service aizome.service",
+                "aizome-update.service",
+                {"SYSTEMD_COLORS": "1"},
+                ["aizome-portal.service worker@home\\x20desk.service -pfoo.service aizome.service"],
+                b"",
+            ),
+            (
+                "single leading-dash failed session unit does not turn into bare reset-failed",
+                "-pfoo.service",
+                "-pfoo.service unrelated.service",
+                "",
+                {},
+                ["-pfoo.service"],
+                b"",
+            ),
+            (
+                "blank and whitespace lines in list-units output",
+                "aizome-portal.service",
+                "",
+                "",
+                {"TEST_FAILED_RAW": "\n   \n  aizome-portal.service loaded failed failed Failed\n\n"},
+                ["aizome-portal.service"],
+                b"",
+            ),
+            (
+                "unit unloaded between list-units and reset-failed is quiet while resetting remaining units",
+                "aizome-portal.service aizome.service",
+                "aizome-portal.service aizome.service",
+                "aizome-portal.service",
+                {},
+                ["aizome-portal.service aizome.service"],
+                b"",
+            ),
+            (
+                "unloaded session units with no failures",
+                "aizome-portal.service aizome-update.service",
+                "",
+                "aizome-portal.service aizome-update.service",
+                {},
+                [],
+                b"",
+            ),
+            (
+                "unrelated failures only",
+                "aizome-portal.service aizome.service",
+                "unrelated.service",
+                "aizome-portal.service",
+                {},
+                [],
+                b"",
+            ),
+            (
+                "empty session unit list",
+                "",
+                "unrelated.service",
+                "",
+                {},
+                [],
+                b"",
+            ),
+            (
+                "list-units failure skips reset without aborting login",
+                "aizome-portal.service",
+                "aizome-portal.service",
+                "",
+                {"TEST_FAIL_LIST_UNITS": "1"},
+                [],
+                b"Failed to list units: simulated error\n",
+            ),
+            (
+                "show failure skips unit without aborting login",
+                "aizome-portal.service",
+                "aizome-portal.service",
+                "",
+                {"TEST_FAIL_SHOW": "1"},
+                [],
+                b"Failed to show unit aizome-portal.service: simulated error\n",
+            ),
+        ]
+        for label, units, failed, unloaded, extra_env, expected, expected_stderr in cases:
+            with self.subTest(case=label):
                 (self.root / "reset-failed").unlink(missing_ok=True)
+                for key in ("SYSTEMD_COLORS", "TEST_FAILED_RAW", "TEST_FAIL_LIST_UNITS", "TEST_FAIL_SHOW"):
+                    self.env.pop(key, None)
                 self.env["TEST_SESSION_UNITS"] = units
+                self.env["TEST_FAILED_UNITS"] = failed
+                self.env["TEST_UNLOADED_UNITS"] = unloaded
+                self.env.update(extra_env)
                 process = self.start()
                 self.ready()
                 (self.root / "active").unlink()
-                self.assertEqual(process.wait(timeout=3), 7)
+                _, stderr = process.communicate(timeout=3)
+                self.assertEqual(process.returncode, 7)
                 (self.root / "ready").unlink()
-                # Never a bare reset-failed, which resets every user unit.
-                self.assertEqual(self.lines("reset-failed"), [units] if units else [])
+                # Never a bare reset-failed, which resets every user unit, and
+                # never pass unloaded session units that print tty1 errors.
+                self.assertEqual(self.lines("reset-failed"), expected)
+                self.assertEqual(stderr, expected_stderr)
 
     def test_watch_ends_the_session_of_a_killed_launcher(self):
         launcher = self.start()
@@ -308,7 +461,29 @@ class Launcher(unittest.TestCase):
         self.env["TEST_RESULT"] = "watchdog"
         process = self.start()
         self.assertEqual(process.wait(timeout=3), 1)
-        self.assertEqual(self.calls(), LAUNCH + ["start"] * 4 + END)
+        self.assertEqual(
+            self.calls(),
+            LAUNCH + ["start", "import", "start", "import", "start", "import", "start"] + END,
+        )
+        # aizome.service's ExecStopPost= unsets XDG_CURRENT_DESKTOP,
+        # XDG_SESSION_DESKTOP and XDG_SESSION_TYPE when the compositor stops,
+        # so each watchdog restart must re-import the launcher's environment
+        # before starting the replacement.
+        imports = self.lines("import-log")
+        self.assertEqual(len(imports), 4)
+        for line in imports:
+            names = set(line.split())
+            self.assertTrue(
+                {"XDG_CURRENT_DESKTOP", "XDG_SESSION_DESKTOP", "XDG_SESSION_TYPE", "AIZOME_ENVIRONMENT_KEYS"} <= names,
+                names,
+            )
+
+    def test_failed_watchdog_reimport_aborts_restart_cleanly(self):
+        self.env["TEST_RESULT"] = "watchdog"
+        self.env["TEST_FAIL_IMPORT_AT"] = "2"
+        process = self.start()
+        self.assertEqual(process.wait(timeout=3), 1)
+        self.assertEqual(self.calls(), LAUNCH + ["start", "import"] + END)
 
 
 if __name__ == "__main__":

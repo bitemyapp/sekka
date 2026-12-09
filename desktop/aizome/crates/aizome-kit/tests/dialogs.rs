@@ -21,6 +21,7 @@ struct Doc {
 enum Msg {
     Open,
     OpenMultiple,
+    OpenDirectory,
     OpenDirectories,
     Save,
     Opened(Option<Vec<PathBuf>>),
@@ -54,6 +55,11 @@ impl Program for Doc {
                     .directory(self.dir.clone())
                     .filter("Text", &["txt", "md"])
                     .multiple(),
+                Msg::Opened,
+            ),
+            Msg::OpenDirectory => cx.open_panel(
+                w,
+                FileDialog::new().title("Choose folder").directory(self.dir.clone()).directories(),
                 Msg::Opened,
             ),
             Msg::OpenDirectories => cx.open_panel(
@@ -193,6 +199,81 @@ fn multiple_open_navigates_one_folder_and_can_choose_several_folders() {
     h.named(w, NamedKey::ArrowDown, Modifiers::SHIFT);
     h.named(w, NamedKey::Enter, Modifiers::NONE);
     assert_eq!(h.program().opened.last(), Some(&Some(vec![dir.join("projects"), dir.join("zebra")])));
+}
+
+#[test]
+fn directory_picker_double_click_enters_folder_and_open_chooses_it() {
+    let dir = fixture("panel-directory-double-click");
+    let (mut h, w) = harness(dir.clone());
+    h.send(Msg::OpenDirectories);
+
+    let at = h.find(w, "projects").unwrap().center();
+    h.press(w, at, PointerButton::Left, 2);
+    h.release(w, at, PointerButton::Left);
+
+    assert!(h.program().opened.is_empty(), "entering a folder must keep the panel open");
+    assert!(h.texts(w).iter().any(|t| t == "aizome"), "the child folder listing should be shown");
+    assert!(!h.texts(w).iter().any(|t| t == "plan.md"), "folder mode should continue hiding files");
+    assert!(h.click_text(w, "Open"));
+    assert_eq!(h.program().opened, [Some(vec![dir.join("projects")])]);
+}
+
+#[test]
+fn directory_picker_double_click_resets_cursor_before_return() {
+    let dir = fixture("panel-directory-double-click-return");
+    std::fs::create_dir(dir.join("alpha")).unwrap();
+    let (mut h, w) = harness(dir.clone());
+    h.send(Msg::OpenDirectory);
+
+    // "projects" is row 1 (after "alpha"); its listing has only 1 entry ("aizome").
+    let at = h.find(w, "projects").unwrap().center();
+    h.press(w, at, PointerButton::Left, 1);
+    h.release(w, at, PointerButton::Left);
+    h.press(w, at, PointerButton::Left, 2);
+    h.release(w, at, PointerButton::Left);
+
+    assert!(h.program().opened.is_empty(), "entering a folder must keep the panel open");
+    assert!(h.texts(w).iter().any(|t| t == "aizome"));
+
+    // Return with nothing selected must confirm the entered folder, not panic on stale cursor 1.
+    h.named(w, NamedKey::Enter, Modifiers::NONE);
+    assert_eq!(h.program().opened, [Some(vec![dir.join("projects")])]);
+
+    // Keyboard navigation after entering a folder starts at row 0 with focus intact.
+    h.send(Msg::OpenDirectory);
+    let at = h.find(w, "projects").unwrap().center();
+    h.press(w, at, PointerButton::Left, 2);
+    h.release(w, at, PointerButton::Left);
+    h.named(w, NamedKey::ArrowDown, Modifiers::NONE);
+    h.named(w, NamedKey::Enter, Modifiers::NONE);
+    assert_eq!(h.program().opened.last(), Some(&Some(vec![dir.join("projects/aizome")])));
+}
+
+#[test]
+fn directory_picker_triple_click_does_not_descend_two_levels() {
+    let dir = fixture("panel-directory-triple-click");
+    std::fs::create_dir(dir.join("projects/aizome/deep")).unwrap();
+    let (mut h, w) = harness(dir.clone());
+    h.send(Msg::OpenDirectories);
+
+    let at = h.find(w, "projects").unwrap().center();
+    h.press(w, at, PointerButton::Left, 1);
+    h.release(w, at, PointerButton::Left);
+    h.press(w, at, PointerButton::Left, 2);
+    h.release(w, at, PointerButton::Left);
+    assert!(h.texts(w).iter().any(|t| t == "aizome"));
+    assert!(!h.texts(w).iter().any(|t| t == "deep"));
+
+    // A 3rd click in the same burst selects "aizome" without entering it.
+    h.press(w, at, PointerButton::Left, 3);
+    h.release(w, at, PointerButton::Left);
+    assert!(h.texts(w).iter().any(|t| t == "aizome"));
+    assert!(!h.texts(w).iter().any(|t| t == "deep"), "triple-click must not descend a second level");
+
+    // A 4th click completes a second double-click and enters "aizome".
+    h.press(w, at, PointerButton::Left, 4);
+    h.release(w, at, PointerButton::Left);
+    assert!(h.texts(w).iter().any(|t| t == "deep"), "second double-click should enter child folder");
 }
 
 #[test]

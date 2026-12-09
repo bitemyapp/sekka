@@ -495,6 +495,7 @@ pub struct List<Msg> {
     selected: Vec<usize>,
     on_select: Option<MsgMap<Vec<usize>>>,
     on_activate: Option<MsgMap<usize>>,
+    on_double_click: Option<MsgMap<usize>>,
     multi: bool,
     type_select: Option<Rc<dyn Fn(usize) -> String>>,
     context: Option<Rc<dyn Fn(usize) -> MenuSpec>>,
@@ -570,6 +571,7 @@ pub fn virtual_list<Msg: 'static, E: Into<Element<Msg>>>(
         selected: Vec::new(),
         on_select: None,
         on_activate: None,
+        on_double_click: None,
         multi: false,
         type_select: None,
         context: None,
@@ -591,6 +593,7 @@ pub fn list<Msg>(items: Vec<Element<Msg>>) -> List<Msg> {
         selected: Vec::new(),
         on_select: None,
         on_activate: None,
+        on_double_click: None,
         multi: false,
         type_select: None,
         context: None,
@@ -615,9 +618,15 @@ impl<Msg: Send + 'static> List<Msg> {
         self
     }
 
-    /// Sent on a double click, or Return.
+    /// Sent on Return, or on a double click when `on_double_click` is unset.
     pub fn on_activate(mut self, f: impl Fn(usize) -> Msg + 'static) -> Self {
         self.on_activate = Some(MsgMap::new(f));
+        self
+    }
+
+    /// Sent on a pointer double click, independently of Return.
+    pub fn on_double_click(mut self, f: impl Fn(usize) -> Msg + 'static) -> Self {
+        self.on_double_click = Some(MsgMap::new(f));
         self
     }
 
@@ -680,6 +689,7 @@ impl<Msg> From<List<Msg>> for Element<Msg> {
             selected: l.selected,
             on_select: l.on_select,
             on_activate: l.on_activate,
+            on_double_click: l.on_double_click,
             multi: l.multi,
             type_select: l.type_select,
             context: l.context,
@@ -708,6 +718,7 @@ struct ListWidget {
     selected: Vec<usize>,
     on_select: Option<MsgMap<Vec<usize>>>,
     on_activate: Option<MsgMap<usize>>,
+    on_double_click: Option<MsgMap<usize>>,
     multi: bool,
     type_select: Option<Rc<dyn Fn(usize) -> String>>,
     context: Option<Rc<dyn Fn(usize) -> MenuSpec>>,
@@ -728,6 +739,14 @@ impl ListWidget {
 
     fn is_selected(&self, i: usize) -> bool {
         self.selected.binary_search(&i).is_ok()
+    }
+
+    fn double_click(&self, cx: &mut EventCx, i: usize) {
+        if let Some(f) = &self.on_double_click {
+            cx.emit_any(f.make(i));
+        } else if let Some(f) = &self.on_activate {
+            cx.emit_any(f.make(i));
+        }
     }
 
     fn row_at(&self, cx: &mut EventCx, y: f64) -> Option<usize> {
@@ -811,6 +830,13 @@ impl Widget for ListWidget {
         let (moved, bars) = (st.moved_since_laid(), st.bar_tracks());
         if let Some(d) = moved {
             cx.scrolled(Rect::from_origin_size(Point::ZERO, size), d, &bars);
+        }
+        let ls = cx.state::<ListState>();
+        if ls.cursor.is_some_and(|c| c >= n) {
+            ls.cursor = None;
+        }
+        if ls.anchor.is_some_and(|a| a >= n) {
+            ls.anchor = None;
         }
         let first = ((off / rh).floor().max(0.0) as usize).min(n);
         let last = (((off + size.height) / rh).ceil().max(0.0) as usize).min(n);
@@ -920,10 +946,9 @@ impl Widget for ListWidget {
                 };
                 match button {
                     PointerButton::Left => {
-                        if *clicks >= 2 && self.is_selected(i) {
-                            if let Some(f) = &self.on_activate {
-                                cx.emit_any(f.make(i));
-                            }
+                        let double = *clicks >= 2 && *clicks % 2 == 0 && !mods.shift() && !mods.super_key();
+                        if double && self.is_selected(i) {
+                            self.double_click(cx, i);
                             return Status::Handled;
                         }
                         if self.drag_out.is_some()
@@ -949,10 +974,8 @@ impl Widget for ListWidget {
                             vec![i]
                         };
                         self.select(cx, rows, i);
-                        if *clicks >= 2
-                            && let Some(f) = &self.on_activate
-                        {
-                            cx.emit_any(f.make(i));
+                        if double {
+                            self.double_click(cx, i);
                         }
                     }
                     PointerButton::Right => {
@@ -974,7 +997,11 @@ impl Widget for ListWidget {
                 if n == 0 {
                     return Status::Ignored;
                 }
-                let cur = cx.state::<ListState>().cursor.or(self.selected.last().copied());
+                let cur = cx
+                    .state::<ListState>()
+                    .cursor
+                    .filter(|&c| c < n)
+                    .or_else(|| self.selected.last().copied().filter(|&c| c < n));
                 let shift = k.modifiers.shift();
                 let page = self.page(cx);
                 match &k.key {

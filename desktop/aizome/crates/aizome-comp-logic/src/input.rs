@@ -151,7 +151,11 @@ impl InputExt for State {
                     if l.wm.focused() != Some(id) || !l.wm.is_shown(id) {
                         self.focus_window(Some(id));
                     } else {
-                        self.lg.m().wm.raise(id);
+                        let l = self.lg.m();
+                        for d in l.wins.values_mut() {
+                            d.late_prompt_may_focus = false;
+                        }
+                        l.wm.raise(id);
                         self.redraw_window(id);
                     }
                     if self.az.layer_focus.take().is_some() {

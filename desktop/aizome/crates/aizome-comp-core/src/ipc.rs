@@ -28,6 +28,9 @@ struct Conn {
     /// The socket's authenticated process keeps native command keys for
     /// as long as this connection stays open.
     native_command_keys: Option<i32>,
+    /// This connection extended systemd's watchdog for sleep; if it closes
+    /// before sending `sleeping: false`, the watchdog restores automatically.
+    sleep_hold: bool,
 }
 
 /// A connection's hold as Keep Awake.
@@ -112,6 +115,11 @@ impl IpcServer {
         Ok(())
     }
 
+    /// Whether any connection holds the sleep watchdog extension.
+    pub fn has_sleep_hold(&self) -> bool {
+        self.conns.values().any(|c| c.sleep_hold)
+    }
+
     /// Forgets connection `id`, and what it held.
     fn close(&mut self, id: u64) -> Option<Conn> {
         let conn = self.conns.remove(&id)?;
@@ -123,6 +131,10 @@ impl IpcServer {
             && !self.uses_native_command_keys(Some(pid))
         {
             self.native_command_keys_changed.insert(pid);
+        }
+        if conn.sleep_hold && !self.has_sleep_hold() {
+            info!("the sleep-prepare connection closed: restoring systemd watchdog");
+            let _ = crate::watchdog::prepare_for_sleep(false);
         }
         Some(conn)
     }
@@ -261,6 +273,7 @@ impl State {
             subscribed: false,
             keep_awake: None,
             native_command_keys: None,
+            sleep_hold: false,
         };
         self.az.ipc.conns.insert(id, conn);
         let res = self.az.lh.insert_source(
@@ -381,6 +394,7 @@ impl State {
                     Ok(()) => Response::Ok,
                     Err(message) => Response::error(message),
                 },
+                Ok(Request::PrepareForSleep { sleeping }) => self.handle_prepare_for_sleep(id, sleeping),
                 Ok(req) => {
                     debug!("IPC {req:?}");
                     self.handle_request(req)
@@ -396,6 +410,43 @@ impl State {
         }
         self.az.ipc.flush();
         if self.az.ipc.conns.contains_key(&id) { PostAction::Continue } else { PostAction::Remove }
+    }
+
+    fn handle_prepare_for_sleep(&mut self, id: u64, sleeping: bool) -> Response {
+        let Some(conn) = self.az.ipc.conns.get(&id) else {
+            return Response::error("the sleep-prepare connection is closed");
+        };
+        if self.az.children.has_supervised("aizome-shell") {
+            let allowed = peer_pid(&conn.stream)
+                .and_then(|p| u32::try_from(p).ok())
+                .is_some_and(|pid| self.az.children.matches_supervised_pid("aizome-shell", pid));
+            if !allowed {
+                return Response::error("only aizome-shell may prepare the compositor for sleep");
+            }
+        }
+        if sleeping {
+            match crate::watchdog::prepare_for_sleep(true) {
+                Ok(()) => {
+                    if let Some(c) = self.az.ipc.conns.get_mut(&id) {
+                        c.sleep_hold = true;
+                    }
+                    Response::Ok
+                }
+                Err(message) => Response::error(message),
+            }
+        } else {
+            if let Some(c) = self.az.ipc.conns.get_mut(&id) {
+                c.sleep_hold = false;
+            }
+            if !self.az.ipc.has_sleep_hold() {
+                match crate::watchdog::prepare_for_sleep(false) {
+                    Ok(()) => Response::Ok,
+                    Err(message) => Response::error(message),
+                }
+            } else {
+                Response::Ok
+            }
+        }
     }
 }
 
@@ -414,6 +465,7 @@ mod tests {
                 subscribed: false,
                 keep_awake: None,
                 native_command_keys: None,
+                sleep_hold: false,
             },
         );
         peer
@@ -446,5 +498,20 @@ mod tests {
         assert!(!server.uses_native_command_keys(Some(pid)));
         assert_eq!(server.take_native_command_keys_changed(), HashSet::from([pid]));
         assert!(server.register_native_command_keys(2).is_err());
+    }
+
+    #[test]
+    fn sleep_hold_clears_when_last_holding_connection_closes() {
+        let mut server = IpcServer::default();
+        let _first = connection(&mut server, 1);
+        let _second = connection(&mut server, 2);
+        assert!(!server.has_sleep_hold());
+        server.conns.get_mut(&1).unwrap().sleep_hold = true;
+        server.conns.get_mut(&2).unwrap().sleep_hold = true;
+        assert!(server.has_sleep_hold());
+        server.close(1);
+        assert!(server.has_sleep_hold());
+        server.close(2);
+        assert!(!server.has_sleep_hold());
     }
 }

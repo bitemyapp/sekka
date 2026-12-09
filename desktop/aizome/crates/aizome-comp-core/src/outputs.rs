@@ -80,14 +80,38 @@ pub fn attach(az: &mut Aizome, output: &Output) {
 /// Takes an output out of the layout and stops advertising it: its layer
 /// surfaces close, and windows on it move to the outputs left.
 pub fn detach(az: &mut Aizome, output: &Output) {
+    use smithay::utils::IsAlive;
+    use smithay::wayland::seat::WaylandFocus;
     az.outputs.retain(|o| o != output);
+    for m in az.windows.values() {
+        if let Some(wl) = m.window.wl_surface() {
+            smithay::desktop::utils::output_update(output, None, &wl);
+            for (popup, _) in smithay::desktop::PopupManager::popups_for_surface(&wl) {
+                smithay::desktop::utils::output_update(output, None, popup.wl_surface());
+            }
+        }
+    }
+    for popup in &az.popup_order {
+        if popup.alive() {
+            smithay::desktop::utils::output_update(output, None, popup.wl_surface());
+        }
+    }
     let mut map = layer_map_for_output(output);
     let layers: Vec<_> = map.layers().cloned().collect();
+    let mut layer_popups = Vec::new();
     for l in layers {
+        for (popup, _) in smithay::desktop::PopupManager::popups_for_surface(l.wl_surface()) {
+            layer_popups.push(popup.wl_surface().clone());
+        }
         l.layer_surface().send_close();
         map.unmap_layer(&l);
     }
     drop(map);
+    // A popup anchored to a layer on this output may extend onto another
+    // output; clear its output membership across all remaining outputs too.
+    for popup in &layer_popups {
+        az.leave_surface_tree(popup);
+    }
     if let Some(g) = output.user_data().get::<OutputGlobal>()
         && let Some(id) = g.0.lock().unwrap().take()
     {

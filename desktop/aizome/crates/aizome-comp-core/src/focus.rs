@@ -250,12 +250,34 @@ impl State {
     /// lets go of the keyboard; the pointer grab ends once the client has
     /// destroyed them (`check_popup_grab`).
     pub fn dismiss_popup_grab(&mut self) {
+        let root = self
+            .az
+            .popup_grab
+            .as_ref()
+            .and_then(|g| g.grab.current_grab())
+            .and_then(|f| self.az.popups.find_popup(&f.0))
+            .and_then(|p| smithay::desktop::find_popup_root_surface(&p).ok());
+        let before_popups: Vec<_> = root
+            .as_ref()
+            .map(|r| {
+                smithay::desktop::PopupManager::popups_for_surface(r).map(|(p, _)| p.wl_surface().clone()).collect()
+            })
+            .unwrap_or_default();
         let Some(g) = self.az.popup_grab.as_mut() else { return };
         if g.dismissed {
             return;
         }
         g.dismissed = true;
         let _ = g.grab.ungrab(PopupUngrabStrategy::All);
+        if let Some(ref r) = root {
+            let remaining: Vec<_> =
+                smithay::desktop::PopupManager::popups_for_surface(r).map(|(p, _)| p.wl_surface().clone()).collect();
+            for s in before_popups {
+                if !remaining.contains(&s) {
+                    self.az.leave_surface_tree(&s);
+                }
+            }
+        }
         tracing::debug!(target: "aizome::focus", "popup grab dismissed");
         let Some(keyboard) = self.az.seat.get_keyboard() else { return };
         if keyboard.is_grabbed() && self.az.popup_grab.as_ref().is_some_and(|g| g.owns_serial(|s| keyboard.has_grab(s)))

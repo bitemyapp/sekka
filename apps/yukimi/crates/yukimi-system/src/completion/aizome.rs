@@ -455,9 +455,16 @@ fn session_environment(current: &Environment, running: &Environment) -> Result<E
         key.is_empty()
             || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
             || key.as_bytes()[0].is_ascii_digit()
-            || !running.contains_key(key)
     }) {
         return Err(missing());
+    }
+    let absent: Vec<&str> =
+        previous.iter().filter(|key| !running.contains_key(key.as_str())).map(String::as_str).collect();
+    if !absent.is_empty() {
+        return Err(format!(
+            "The running Aizome compositor is missing or could not read startup environment variables named in its record ({}). Sign out and back in, then refresh Yukimi; environment completion is unverified.",
+            absent.join(", ")
+        ));
     }
     let user_file = running.get(ENVIRONMENT_FILE).filter(|path| Path::new(path).is_absolute()).ok_or_else(missing)?;
     let user = environment_file(Path::new(user_file), false)?;
@@ -914,6 +921,11 @@ mod tests {
             running.insert(ENVIRONMENT_KEYS.into(), record.into());
             assert!(session_environment(&Environment::new(), &running).is_err(), "{record}");
         }
+        running.insert(ENVIRONMENT_KEYS.into(), "1 XDG_CURRENT_DESKTOP XDG_SESSION_TYPE".into());
+        let error = session_environment(&Environment::new(), &running).err().unwrap();
+        assert!(error.contains("XDG_CURRENT_DESKTOP"), "{error}");
+        assert!(error.contains("XDG_SESSION_TYPE"), "{error}");
+        assert!(!error.contains("was not recorded"), "{error}");
     }
 
     #[test]

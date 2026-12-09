@@ -207,6 +207,39 @@ fn day_and_large_rethemes_everything() {
     h.save_png(w, out("settings-large.png"), 1.0);
 }
 
+struct ScrollingForm;
+
+impl Program for ScrollingForm {
+    type Msg = ();
+    fn info(&self) -> AppInfo {
+        AppInfo::new("org.aizome.ScrollingForm", "Form", "Test")
+    }
+    fn launched(&mut self, cx: &mut Cx<()>) {
+        cx.open_window(WindowSpec::new("Form").size(400.0, 300.0));
+    }
+    fn update(&mut self, _: (), _: &mut Cx<()>) {}
+    fn view(&self, _w: WindowKey) -> Element<()> {
+        // Up and down only: a sideways bar along the row's foot is drawn
+        // again on every scroll, and would draw the rule with it.
+        let devices = scroll(column![text("Devices"), space(400.0)]).height(100.0).id("devices");
+        form_section("", vec![devices.into(), text("Next setting").into()])
+    }
+}
+
+#[test]
+fn scrolling_a_form_row_keeps_its_separator_in_place() {
+    let mut h = Harness::new(ScrollingForm);
+    let w = h.window();
+    let at = h.find_id(w, "devices").unwrap().center();
+    h.check_frame_exact(w, 1.0);
+    for dy in [25.0, 17.0, -14.0, -9.0] {
+        h.scroll(w, at, Vec2::new(0.0, dy));
+        let frame = h.check_frame_exact(w, 1.0);
+        assert!(frame.moves > 0, "{frame:?}");
+        assert_eq!(frame.differing_pixels, 0, "{frame:?}");
+    }
+}
+
 /// An editor's window chrome, as the board's.
 #[derive(Default)]
 struct Editor {

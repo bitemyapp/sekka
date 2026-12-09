@@ -257,9 +257,27 @@ Notes for client authors:
   in `docs/ipc.md`).
 - Popups (menus) of windows and layer surfaces show above every window
   and layer surface, newest on top, anywhere on their parent's output.
+- External authentication prompts (`gcr-prompter`, `org.gnome.gcr.Prompter`,
+  `pinentry` / `pinentry-*` / `org.gnupg.pinentry-qt`, `ssh-askpass` /
+  `*-ssh-askpass` / `SshAskpass` / `ksshaskpass` / `org.kde.ksshaskpass`)
+  float by default, choose their own size, stay out of auto-tabs and
+  remembered geometry, and hold keyboard focus against newly mapped startup
+  windows, client-initiated fullscreen requests, and `xdg-activation` tokens.
+  Transient child dialogs of a floating prompt float and stack above their
+  parent while keeping the same focus protection. Explicit user focus
+  changes (pointer click, switcher, Deskbar, IPC `Focus` / `Fullscreen`)
+  still move focus freely so the user can copy credentials from another
+  window, and an unrelated client claiming a prompt app ID cannot
+  automatically preempt an already-focused prompt. Matching relies on the
+  client-supplied `xdg_toplevel` `app_id` (an initially empty `app_id`
+  receives a 1 s post-map grace window for X11 askpass helpers bridged by
+  `xwayland-satellite`, without overriding explicit user focus); explicit
+  IPC `Focus` calls from trusted session programs (such as Chanoma's browser
+  launch) remain ungated.
 - xdg-activation: a token made from an input event of the client with the
-  keyboard or pointer focus moves focus; any other request marks the
-  window urgent (IPC `urgent`) instead.
+  keyboard or pointer focus moves focus unless a floating authentication
+  prompt family currently holds focus; any other request marks the window
+  urgent (IPC `urgent`) instead.
 - idle-inhibit: while any surface has an inhibitor, idleness is held off:
   no `idle` event (no lock, and the displays stay on) and no `idled` from
   ext-idle-notify. The surface needn't show (the shell's never does). An
@@ -460,7 +478,12 @@ Notes for client authors:
   move it along; ⌃❖S stacks with the window behind and ⌃⇧❖S takes the
   showing tab out; ❖⇧[ and ❖⇧] show the previous and next tab, and
   ⌃⇧❖[ and ⌃⇧❖] move the showing one along; IPC `stack`/`unstack`
-  (`stack` adds at the end).
+  (`stack` adds at the end). By default
+  (`[windows] stack_new_windows_of_same_app`), a new ordinary window of
+  the focused app joins its group; a window that opens full-screen opens
+  by itself, and a full-screen window (which draws no tab bar) takes no
+  auto-stacked tabs, while ⌃❖S and IPC `stack` still stack windows by
+  hand.
 - **Desks**: four by default (settings `[[desks]]`). Desks added, renamed,
   given a folder, moved or removed here (the overview, the bar's Desks
   menu, `aizomectl`) are written back to `[[desks]]`, so Settei shows them

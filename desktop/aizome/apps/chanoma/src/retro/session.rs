@@ -96,6 +96,23 @@ pub enum Event {
     Stopped(String),
 }
 
+/// One completed `retro_run` call, timed around Chanoma's C++ exception guard.
+#[derive(Clone, Copy, Debug)]
+pub struct RunTiming {
+    /// Wall time spent in the guarded `retro_run` call, including `video_refresh`.
+    pub elapsed: Duration,
+    /// Time spent inside Chanoma's `video_refresh` callback during the run.
+    pub video: Duration,
+    /// Stereo audio frames emitted by the core during the run.
+    pub audio_frames: usize,
+    /// The core's active refresh rate (Hz) at the end of the run.
+    pub fps: f64,
+    /// The core's active audio sample rate (Hz) at the end of the run.
+    pub sample_rate: f64,
+}
+
+type OnRun = Box<dyn Fn(RunTiming) + Send>;
+
 enum Ctl {
     Pause(bool),
     Reset,
@@ -119,12 +136,37 @@ impl Session {
         rumble: Option<super::Rumble>,
         events: impl Fn(Event) + Send + 'static,
     ) -> Session {
+        Self::start_inner(launch, sink, pads, rumble, Box::new(events), None)
+    }
+
+    /// Start a session and report each completed `retro_run` call without
+    /// wrapping the core's function pointer between the C++ exception guard
+    /// and the core.
+    pub fn start_observed(
+        launch: Launch,
+        sink: Option<VideoSink>,
+        pads: Arc<Shared>,
+        rumble: Option<super::Rumble>,
+        events: impl Fn(Event) + Send + 'static,
+        on_run: impl Fn(RunTiming) + Send + 'static,
+    ) -> Session {
+        Self::start_inner(launch, sink, pads, rumble, Box::new(events), Some(Box::new(on_run)))
+    }
+
+    fn start_inner(
+        launch: Launch,
+        sink: Option<VideoSink>,
+        pads: Arc<Shared>,
+        rumble: Option<super::Rumble>,
+        events: Box<dyn Fn(Event) + Send>,
+        on_run: Option<OnRun>,
+    ) -> Session {
         let (tx, rx) = mpsc::channel();
         let live = Arc::new(AtomicBool::new(true));
         let l = live.clone();
         let thread = std::thread::Builder::new()
             .name("chanoma-game".into())
-            .spawn(move || run(launch, sink, pads, l, rumble, rx, Box::new(events)))
+            .spawn(move || run(launch, sink, pads, l, rumble, rx, events, on_run))
             .ok();
         Session { tx, thread, live }
     }
@@ -283,6 +325,7 @@ fn run(
     rumble: Option<super::Rumble>,
     rx: mpsc::Receiver<Ctl>,
     events: Box<dyn Fn(Event) + Send>,
+    on_run: Option<OnRun>,
 ) {
     // The library stays loaded until the thread ends: some cores don't
     // like being unloaded and loaded again in one process.
@@ -326,6 +369,7 @@ fn run(
     host.players = launch.players.clamp(1, 4);
     host.rumble = rumble;
     host.options.prefer = launch.prefer.iter().cloned().collect();
+    host.time_video = on_run.is_some();
     let host_ptr: *mut Host = &mut *host;
     // SAFETY: the box stays put until unregistered below; the code here
     // touches it only between calls into the core.
@@ -480,6 +524,8 @@ fn run(
     let mut save_check = Instant::now() + Duration::from_secs(30);
     let mut out = Vec::with_capacity(4096);
     let mut keep = true;
+    // SAFETY: not inside a core call; discard any startup video time before the loop.
+    unsafe { &mut *host_ptr }.video_time = Duration::ZERO;
     while threw.is_none() {
         // What the program asks.
         let ctl = if paused { rx.recv_timeout(Duration::from_millis(250)).ok() } else { rx.try_recv().ok() };
@@ -508,30 +554,45 @@ fn run(
         if paused {
             continue;
         }
+        let since = on_run.is_some().then(Instant::now);
         // SAFETY: as above; `host` isn't borrowed across the call.
         if let Err(why) = unsafe { guard::call(api.run) } {
             threw = Some(why);
             break;
         }
+        let elapsed = since.map(|s| s.elapsed());
         // SAFETY: not inside a core call.
-        let h = unsafe { &mut *host_ptr };
-        if h.av_changed {
-            h.av_changed = false;
-            let g = h.av.geometry;
-            let k = video::factor(g.base_height.max(1), launch.screen_lines);
-            h.screen.configure(g.max_width.max(g.base_width), g.max_height.max(g.base_height), k);
-            if let Some(hw) = &mut h.hw {
-                hw.gl.configure(g.max_width.max(g.base_width), g.max_height.max(g.base_height));
+        let (timing, shutdown) = {
+            let h = unsafe { &mut *host_ptr };
+            if h.av_changed {
+                h.av_changed = false;
+                let g = h.av.geometry;
+                let k = video::factor(g.base_height.max(1), launch.screen_lines);
+                h.screen.configure(g.max_width.max(g.base_width), g.max_height.max(g.base_height), k);
+                if let Some(hw) = &mut h.hw {
+                    hw.gl.configure(g.max_width.max(g.base_width), g.max_height.max(g.base_height));
+                }
+                resampler.set_rate(h.av.timing.sample_rate.max(1.0));
+                frame_time = Duration::from_secs_f64(1.0 / h.av.timing.fps.clamp(1.0, 240.0));
+                events(Event::Aspect(aspect(&h.av)));
             }
-            resampler.set_rate(h.av.timing.sample_rate.max(1.0));
-            frame_time = Duration::from_secs_f64(1.0 / h.av.timing.fps.clamp(1.0, 240.0));
-            events(Event::Aspect(aspect(&h.av)));
+            let timing = elapsed.map(|elapsed| RunTiming {
+                elapsed,
+                video: std::mem::take(&mut h.video_time),
+                audio_frames: h.sound.len() / 2,
+                fps: h.av.timing.fps,
+                sample_rate: h.av.timing.sample_rate,
+            });
+            out.clear();
+            resampler.run(&h.sound, audio::lean(speaker.buffered()), &mut out);
+            h.sound.clear();
+            speaker.push(&out);
+            (timing, h.shutdown)
+        };
+        if let (Some(observe), Some(timing)) = (&on_run, timing) {
+            observe(timing);
         }
-        out.clear();
-        resampler.run(&h.sound, audio::lean(speaker.buffered()), &mut out);
-        h.sound.clear();
-        speaker.push(&out);
-        if h.shutdown {
+        if shutdown {
             break;
         }
         let now = Instant::now();
@@ -662,6 +723,186 @@ mod tests {
         // Again: nothing changes.
         offer_bios(std::slice::from_ref(&offered), &system);
         assert_eq!(std::fs::read(system.join("openbios.bin")).unwrap(), b"free");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn observed_runs_report_active_timing_and_audio() {
+        use std::ffi::{c_uint, c_void};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static ENV: AtomicUsize = AtomicUsize::new(0);
+        static VIDEO: AtomicUsize = AtomicUsize::new(0);
+        static BATCH: AtomicUsize = AtomicUsize::new(0);
+        static STEP: AtomicUsize = AtomicUsize::new(0);
+
+        unsafe extern "C" fn set_env(cb: ffi::retro_environment_t) {
+            ENV.store(cb as usize, Ordering::Release);
+        }
+        unsafe extern "C" fn set_video(cb: ffi::retro_video_refresh_t) {
+            VIDEO.store(cb as usize, Ordering::Release);
+        }
+        unsafe extern "C" fn set_sample(_: ffi::retro_audio_sample_t) {}
+        unsafe extern "C" fn set_batch(cb: ffi::retro_audio_sample_batch_t) {
+            BATCH.store(cb as usize, Ordering::Release);
+        }
+        unsafe extern "C" fn set_poll(_: ffi::retro_input_poll_t) {}
+        unsafe extern "C" fn set_input(_: ffi::retro_input_state_t) {}
+        unsafe extern "C" fn noop() {}
+        unsafe extern "C" fn api_version() -> c_uint {
+            ffi::RETRO_API_VERSION
+        }
+        unsafe extern "C" fn sys_info(info: *mut ffi::retro_system_info) {
+            // SAFETY: initialized by session::run.
+            let info = unsafe { &mut *info };
+            info.library_name = c"Timing Test".as_ptr();
+            info.library_version = c"1".as_ptr();
+            info.valid_extensions = c"bin".as_ptr();
+            info.need_fullpath = true;
+            info.block_extract = false;
+        }
+        unsafe extern "C" fn av_info(info: *mut ffi::retro_system_av_info) {
+            // SAFETY: initialized by session::run.
+            unsafe {
+                *info = ffi::retro_system_av_info {
+                    geometry: ffi::retro_game_geometry {
+                        base_width: 4,
+                        base_height: 4,
+                        max_width: 4,
+                        max_height: 4,
+                        aspect_ratio: 1.0,
+                    },
+                    timing: ffi::retro_system_timing { fps: 50.0, sample_rate: 44_100.0 },
+                };
+            }
+        }
+        unsafe extern "C" fn set_device(_: c_uint, _: c_uint) {}
+        unsafe extern "C" fn core_run() {
+            let n = STEP.fetch_add(1, Ordering::Relaxed);
+            if n == 1 {
+                let mut next = ffi::retro_system_av_info {
+                    geometry: ffi::retro_game_geometry {
+                        base_width: 4,
+                        base_height: 4,
+                        max_width: 4,
+                        max_height: 4,
+                        aspect_ratio: 1.0,
+                    },
+                    timing: ffi::retro_system_timing { fps: 60.0, sample_rate: 48_000.0 },
+                };
+                // SAFETY: registered by Host::connect_environment.
+                unsafe {
+                    let env: ffi::retro_environment_t = std::mem::transmute(ENV.load(Ordering::Acquire));
+                    let _ = env(
+                        ffi::RETRO_ENVIRONMENT_SET_SYSTEM_AV_INFO,
+                        (&mut next as *mut ffi::retro_system_av_info).cast(),
+                    );
+                }
+            }
+            let frames = if n == 0 { 882 } else { 800 };
+            let samples = [0i16; 882 * 2];
+            let px = [0u16; 16];
+            // SAFETY: callbacks registered by Host::connect.
+            unsafe {
+                let batch: ffi::retro_audio_sample_batch_t = std::mem::transmute(BATCH.load(Ordering::Acquire));
+                batch(samples.as_ptr(), frames);
+                let video: ffi::retro_video_refresh_t = std::mem::transmute(VIDEO.load(Ordering::Acquire));
+                video(px.as_ptr().cast(), 4, 4, 8);
+            }
+        }
+        unsafe extern "C" fn serialize_size() -> usize {
+            0
+        }
+        unsafe extern "C" fn serialize(_: *mut c_void, _: usize) -> bool {
+            false
+        }
+        unsafe extern "C" fn unserialize(_: *const c_void, _: usize) -> bool {
+            false
+        }
+        unsafe extern "C" fn load_game(_: *const ffi::retro_game_info) -> bool {
+            true
+        }
+        unsafe extern "C" fn mem_data(_: c_uint) -> *mut c_void {
+            std::ptr::null_mut()
+        }
+        unsafe extern "C" fn mem_size(_: c_uint) -> usize {
+            0
+        }
+
+        STEP.store(0, Ordering::Relaxed);
+        let api = Api {
+            set_environment: set_env,
+            set_video_refresh: set_video,
+            set_audio_sample: set_sample,
+            set_audio_sample_batch: set_batch,
+            set_input_poll: set_poll,
+            set_input_state: set_input,
+            init: noop,
+            deinit: noop,
+            api_version,
+            get_system_info: sys_info,
+            get_system_av_info: av_info,
+            set_controller_port_device: set_device,
+            reset: noop,
+            run: core_run,
+            serialize_size,
+            serialize,
+            unserialize,
+            load_game,
+            unload_game: noop,
+            get_memory_data: mem_data,
+            get_memory_size: mem_size,
+        };
+        let root = std::env::temp_dir().join(format!("chanoma-observed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let game = root.join("test.bin");
+        std::fs::write(&game, b"ok").unwrap();
+        let launch = Launch {
+            core: CoreSource::Api(api),
+            game,
+            save_ram: root.join("game.srm"),
+            legacy_key: None,
+            state: root.join("game.state"),
+            picture: root.join("game.png"),
+            resume: false,
+            system_dir: root.join("system"),
+            bios: Vec::new(),
+            found_bios: Vec::new(),
+            save_dir: root.join("saves"),
+            players: 1,
+            prefer: Vec::new(),
+            screen_lines: 480,
+            silent: true,
+            unpack_dir: root.join("unzipped"),
+            extensions: &[],
+        };
+        let (ev_tx, ev_rx) = mpsc::channel();
+        let (run_tx, run_rx) = mpsc::channel();
+        let session = Session::start_observed(
+            launch,
+            None,
+            Arc::new(Shared::default()),
+            None,
+            move |e| {
+                let _ = ev_tx.send(e);
+            },
+            move |timing| {
+                let _ = run_tx.send(timing);
+            },
+        );
+        assert!(matches!(ev_rx.recv_timeout(Duration::from_secs(5)), Ok(Event::Started { .. })));
+        let first = run_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let second = run_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        session.stop(false);
+        assert_eq!(first.audio_frames, 882);
+        assert_eq!(first.fps, 50.0);
+        assert_eq!(first.sample_rate, 44_100.0);
+        assert!(first.video <= first.elapsed);
+        assert_eq!(second.audio_frames, 800);
+        assert_eq!(second.fps, 60.0);
+        assert_eq!(second.sample_rate, 48_000.0);
+        assert!(second.video <= second.elapsed);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

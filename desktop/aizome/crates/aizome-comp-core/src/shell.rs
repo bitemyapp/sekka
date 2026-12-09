@@ -4,13 +4,14 @@
 //! The commit handling and popup grab follow anvil's (smithay, MIT
 //! licence: Copyright (c) 2017 Victor Berger and Victor Brekenfeld).
 
+use std::sync::Mutex;
 use std::time::Instant;
 
 use aizome_ipc::Event;
 use smithay::backend::renderer::utils::{on_commit_buffer_handler, with_renderer_surface_state};
 use smithay::desktop::{
-    LayerSurface, PopupKeyboardGrab, PopupKind, PopupPointerGrab, PopupUngrabStrategy, Window, WindowSurfaceType,
-    find_popup_root_surface, get_popup_toplevel_coords, layer_map_for_output,
+    LayerSurface, PopupKeyboardGrab, PopupKind, PopupManager, PopupPointerGrab, PopupUngrabStrategy, Window,
+    WindowSurfaceType, find_popup_root_surface, get_popup_toplevel_coords, layer_map_for_output,
 };
 use smithay::input::Seat;
 use smithay::input::pointer::Focus as PointerFocusMode;
@@ -31,10 +32,11 @@ use smithay::wayland::compositor::{
 };
 use smithay::wayland::dmabuf::get_dmabuf;
 use smithay::wayland::input_method::InputMethodSeat;
+use smithay::wayland::seat::WaylandFocus;
 use smithay::wayland::session_lock::{LockSurface, SessionLockHandler, SessionLockManagerState, SessionLocker};
 use smithay::wayland::shell::wlr_layer::{
-    LAYER_SURFACE_ROLE, Layer, LayerSurface as WlrLayerSurface, LayerSurfaceData, WlrLayerShellHandler,
-    WlrLayerShellState,
+    Anchor, ExclusiveZone, LAYER_SURFACE_ROLE, Layer, LayerSurface as WlrLayerSurface, LayerSurfaceCachedState,
+    LayerSurfaceData, WlrLayerShellHandler, WlrLayerShellState,
 };
 use smithay::wayland::shell::xdg::decoration::XdgDecorationHandler;
 use smithay::wayland::shell::xdg::{
@@ -97,9 +99,16 @@ impl CompositorHandler for State {
         });
     }
 
+    fn new_subsurface(&mut self, surface: &WlSurface, _parent: &WlSurface) {
+        // Clear any stale output membership if the client destroyed a previous
+        // wl_subsurface and reattached the retained wl_surface.
+        self.az.leave_surface_tree(surface);
+    }
+
     fn destroyed(&mut self, surface: &WlSurface) {
         // Also when its client goes: an idle inhibitor on it stops counting.
         self.drop_idle_inhibitor(surface);
+        self.az.popup_surfaces.remove(&surface.id());
     }
 
     fn commit(&mut self, surface: &WlSurface) {
@@ -120,8 +129,8 @@ impl CompositorHandler for State {
             self.backend.release_shm_after_import(surface, &fresh_shm);
         }
 
+        let mut root = surface.clone();
         if !is_sync_subsurface(surface) {
-            let mut root = surface.clone();
             while let Some(parent) = get_parent(&root) {
                 root = parent;
             }
@@ -137,8 +146,11 @@ impl CompositorHandler for State {
         }
 
         self.az.popups.commit(surface);
-        if let Some(popup) = self.az.popups.find_popup(surface) {
-            if let PopupKind::Xdg(ref p) = popup
+        // Match both direct popup commits and desynchronized popup subsurfaces
+        // (synchronized children wait for their parent popup's commit).
+        if let Some(popup) = self.az.popups.find_popup(&root) {
+            if &root == surface
+                && let PopupKind::Xdg(ref p) = popup
                 && !p.is_initial_configure_sent()
             {
                 let _ = p.send_configure();
@@ -146,8 +158,25 @@ impl CompositorHandler for State {
             if let Some(r) = self.az.popup_bbox(&popup) {
                 self.az.queue_redraw_rect(crate::state::to_rect(r));
             }
-            if let Ok(root) = find_popup_root_surface(&popup) {
-                self.redraw_for_surface(&root);
+            if let Ok(popup_root) = find_popup_root_surface(&popup) {
+                self.redraw_for_surface(&popup_root);
+                // A popup maps, resizes and moves by its own commits, which
+                // `publish_view` never sees, so without this it is not told
+                // which output it is on (`wl_surface.enter`) until something
+                // else refreshes outputs. xwayland-satellite 0.8.3 places X11
+                // menus by the popup's output (Supreeeme/xwayland-satellite#528).
+                if let Some(id) = self.az.window_for_surface(&popup_root) {
+                    self.az.dirty_output_windows.insert(id);
+                } else if let Some((root_origin, _, crate::input::Owner::Layer)) = self.az.popup_root(&popup_root) {
+                    let popups: Vec<_> = PopupManager::popups_for_surface(&popup_root).collect();
+                    for (p, offset) in popups {
+                        self.az.update_popup_tree_outputs(
+                            p.wl_surface(),
+                            root_origin + offset - p.geometry().loc,
+                            true,
+                        );
+                    }
+                }
             }
         }
 
@@ -216,9 +245,16 @@ impl State {
         self.az.windows.insert(id, Mapped { id, window: window.clone(), view: WinView::default() });
         self.az.by_surface.insert(surface.clone(), id);
         info!(id, app_id, title, ssd, "window opened");
-        let committed = toplevel.current_state();
-        let fullscreen = committed.states.contains(xdg_toplevel::State::Fullscreen);
-        let fullscreen_output = committed.fullscreen_output.as_ref().and_then(Output::from_resource);
+        // Read pending state: a client that acks an initial windowed configure,
+        // requests fullscreen, and commits its first buffer before acking the
+        // fullscreen configure must still map fullscreen instead of being
+        // auto-stacked and having fullscreen retracted.
+        let (fullscreen, fullscreen_output) = toplevel.with_pending_state(|s| {
+            (
+                s.states.contains(xdg_toplevel::State::Fullscreen),
+                s.fullscreen_output.as_ref().and_then(Output::from_resource),
+            )
+        });
         let info = MapInfo { app_id, title, pid, parent, tag, ssd, size, fullscreen, fullscreen_output };
         if self.lg.healthy() {
             self.lg_call((), |vt, st| (vt.window_mapped)(st, id, &info));
@@ -270,9 +306,11 @@ impl State {
         let Some(m) = self.az.windows.remove(&id) else { return };
         self.az.by_surface.retain(|_, w| *w != id);
         self.az.queue_redraw_rect(m.view.rect);
-        for o in self.az.outputs.clone() {
-            use smithay::desktop::space::SpaceElement;
-            m.window.output_leave(&o);
+        if let Some(wl) = m.window.wl_surface() {
+            self.az.leave_surface_tree(&wl);
+            for (popup, _) in PopupManager::popups_for_surface(&wl) {
+                self.az.leave_surface_tree(popup.wl_surface());
+            }
         }
         crate::protocols::foreign_toplevel::window_closed(self, id);
         info!(id, "window closed");
@@ -303,6 +341,19 @@ impl State {
     }
 
     fn commit_layer(&mut self, surface: &WlSurface) {
+        type LayerLayout = (
+            smithay::utils::Size<i32, Logical>,
+            Option<smithay::utils::Size<i32, Logical>>,
+            Anchor,
+            ExclusiveZone,
+            i32,
+            i32,
+            i32,
+            i32,
+            Layer,
+        );
+        struct LastLayerLayout(Mutex<Option<LayerLayout>>);
+
         let Some(output) = self
             .az
             .outputs
@@ -312,8 +363,25 @@ impl State {
         else {
             return;
         };
-        let initial_sent = with_states(surface, |s| {
-            s.data_map.get::<LayerSurfaceData>().map(|d| d.lock().unwrap().initial_configure_sent).unwrap_or(true)
+        let surface_size = with_renderer_surface_state(surface, |s| s.surface_size()).flatten();
+        let (initial_sent, layout, unchanged) = with_states(surface, |s| {
+            let sent =
+                s.data_map.get::<LayerSurfaceData>().map(|d| d.lock().unwrap().initial_configure_sent).unwrap_or(true);
+            let cur = *s.cached_state.get::<LayerSurfaceCachedState>().current();
+            let layout = (
+                cur.size,
+                surface_size,
+                cur.anchor,
+                cur.exclusive_zone,
+                cur.margin.top,
+                cur.margin.right,
+                cur.margin.bottom,
+                cur.margin.left,
+                cur.layer,
+            );
+            s.data_map.insert_if_missing_threadsafe(|| LastLayerLayout(Mutex::new(None)));
+            let unchanged = s.data_map.get::<LastLayerLayout>().is_some_and(|l| *l.0.lock().unwrap() == Some(layout));
+            (sent, layout, unchanged)
         });
         // A restarted shell's surface, drawn, replaces the old shell's.
         if self.az.children.handover.is_some()
@@ -323,13 +391,33 @@ impl State {
         }
         let deskbar_before = self.az.out.get(&output).and_then(|o| o.deskbar_geometry);
         let mut map = layer_map_for_output(&output);
+        let existing_geo =
+            map.layer_for_surface(surface, WindowSurfaceType::TOPLEVEL).and_then(|l| map.layer_geometry(l));
         let before = map.non_exclusive_zone();
-        map.arrange();
+        let rearranged = if initial_sent && unchanged && existing_geo.is_some() {
+            false
+        } else {
+            map.arrange();
+            with_states(surface, |s| {
+                if let Some(last) = s.data_map.get::<LastLayerLayout>() {
+                    *last.0.lock().unwrap() = Some(layout);
+                }
+            });
+            true
+        };
         let after = map.non_exclusive_zone();
         if !initial_sent && let Some(layer) = map.layer_for_surface(surface, WindowSurfaceType::TOPLEVEL) {
             layer.layer_surface().send_configure();
         }
         drop(map);
+        if rearranged {
+            // Smithay's LayerMap::arrange() unconditionally enters popups on
+            // the layer's output; reconcile them to their exact render origins.
+            self.az.refresh_layer_popups(&output);
+        } else if let Some(geo) = existing_geo {
+            let origin = self.az.output_geometry(&output).loc + geo.loc;
+            self.az.update_surface_tree_outputs(surface, origin, true);
+        }
         let deskbar_after = self.az.deskbar_rect(&output);
         if let Some(o) = self.az.out.get_mut(&output) {
             o.deskbar_geometry = deskbar_after;
@@ -439,6 +527,7 @@ impl XdgShellHandler for State {
     }
 
     fn new_popup(&mut self, surface: PopupSurface, _positioner: PositionerState) {
+        self.az.popups.cleanup();
         self.unconstrain_popup(&surface);
         self.az.popup_order.push(PopupKind::from(surface.clone()));
         if let Err(e) = self.az.popups.track_popup(PopupKind::from(surface)) {
@@ -634,7 +723,9 @@ impl XdgShellHandler for State {
         crate::protocols::toplevel_tag::clear(&surface);
     }
 
-    fn popup_destroyed(&mut self, _surface: PopupSurface) {
+    fn popup_destroyed(&mut self, surface: PopupSurface) {
+        self.az.popups.cleanup();
+        self.az.leave_surface_tree(surface.wl_surface());
         // Popups show anywhere on their output.
         self.az.queue_redraw_all();
     }

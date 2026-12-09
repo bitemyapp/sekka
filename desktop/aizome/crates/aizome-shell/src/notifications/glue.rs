@@ -65,16 +65,25 @@ impl Shell {
         match e {
             NoteEvent::Notify(id, n) => {
                 let filed = self.file_under(&n);
-                let names = [n.app_name.as_str(), filed.as_str(), n.desktop_entry.as_deref().unwrap_or("")];
+                let index = self.apps.as_deref();
+                let hint = n.desktop_entry.as_deref().unwrap_or("");
+                let names = [n.app_name.as_str(), filed.as_str(), hint];
+                let matches_rule = |list: &[String]| {
+                    aizome_config::names_app(list, &names)
+                        || list.iter().any(|rule| {
+                            crate::apps::same_app_identity(rule, &filed, index)
+                                || (!hint.is_empty() && crate::apps::same_app_identity(rule, hint, index))
+                        })
+                };
                 let cfg = &self.notes_cfg;
                 // A blocked app's are dropped: the app hears it closed.
-                if aizome_config::names_app(&cfg.blocked_apps, &names) {
+                if matches_rule(&cfg.blocked_apps) {
                     self.note_closed(id, crate::notifications::store::CloseReason::Dismissed);
                     return;
                 }
                 let now = crate::clock::Local::now();
-                let muted = aizome_config::names_app(&cfg.muted_apps, &names);
-                let silent = aizome_config::names_app(&cfg.silent_apps, &names);
+                let muted = matches_rule(&cfg.muted_apps);
+                let silent = matches_rule(&cfg.silent_apps);
                 let quiet = cfg.quiet_at(now.minutes()) || muted || self.locked();
                 let sound = n.sound.clone().filter(|_| !quiet && !silent);
                 let at = std::time::SystemTime::now()
@@ -125,33 +134,32 @@ impl Shell {
     /// display heuristics (such as reverse-DNS suffixes) aren't identity.
     pub fn file_under(&self, n: &crate::notifications::store::Incoming) -> String {
         let index = self.apps.as_deref();
-        let canonical = |id: &str| {
-            index.and_then(|i| i.match_window_identity(id)).map_or_else(|| id.to_owned(), |a| a.app_id().to_owned())
-        };
+        let canonical = |id: &str| crate::apps::canonical_app_id(id, index).to_owned();
         let file_for = |id: &str| {
-            let entry = index.and_then(|i| i.match_window_identity(id));
-            let window = self.wm.most_recent_window_matching(|w| match (index, entry) {
-                (Some(index), Some(entry)) => index.match_window_identity(&w.app_id).is_some_and(|a| a.id == entry.id),
-                _ => crate::apps::same_app_id(&w.app_id, id),
-            });
-            // The Deskbar groups windows by their actual compositor ID.
-            // Use that row when present, retaining the installed identity
-            // when there is no running window to receive the notification.
-            window.map(|w| w.app_id.clone()).or_else(|| entry.map(|a| a.app_id().to_owned()))
+            if let Some(entry) = index.and_then(|i| i.match_window_identity(id)) {
+                return Some(entry.app_id().to_owned());
+            }
+            self.wm.most_recent_window_matching(|w| crate::apps::same_app_id(&w.app_id, id)).map(|w| w.app_id.clone())
         };
         let hint = n.desktop_entry.as_deref().map(str::trim).filter(|id| !id.is_empty());
         if let Some(filed) = hint.and_then(file_for) {
             return filed;
         }
         if let Some(pid) = n.pid.and_then(|pid| i32::try_from(pid).ok())
-            && let Some(w) = self.wm.most_recent_window_matching(|w| w.pid == Some(pid))
+            && let Some(w) = self.wm.most_recent_window_matching(|w| w.pid == Some(pid) && !w.app_id.is_empty())
         {
-            return w.app_id.clone();
+            return canonical(&w.app_id);
         }
         // Keep an unavailable app's declared identity for later activation;
         // never replace it with a different app that happens to look alike.
+        // Before AppIndex loads, preserve a `.desktop` suffix verbatim so IDs
+        // like `org.telegram.desktop` still reconcile once indexed.
         if let Some(hint) = hint {
-            return hint.strip_suffix(".desktop").unwrap_or(hint).to_owned();
+            return if index.is_some() {
+                hint.strip_suffix(".desktop").unwrap_or(hint).to_owned()
+            } else {
+                hint.to_owned()
+            };
         }
         if let Some(filed) = file_for(&n.app_name) {
             return filed;
@@ -427,14 +435,14 @@ mod activation_tests {
         for hint in ["org.editor.Suite.desktop", "EditorWindow"] {
             assert_eq!(
                 s.file_under(&Incoming { desktop_entry: Some(hint.into()), pid: Some(100), ..Default::default() }),
-                "EditorWindow",
+                "org.editor.Suite",
                 "a known desktop identity wins over the sender process"
             );
         }
         for hint in [None, Some("unknown-helper.desktop".into())] {
             assert_eq!(
                 s.file_under(&Incoming { desktop_entry: hint, pid: Some(200), ..Default::default() }),
-                "EditorWindow",
+                "org.editor.Suite",
                 "the sender process supplies a known window identity"
             );
         }
@@ -447,8 +455,10 @@ mod activation_tests {
         let filed = s.file_under(&incoming);
         s.notes.post_as(7, incoming, filed, false, 0);
         let rows = s.deskbar_model().apps;
-        assert_eq!(rows.iter().find(|row| row.app_id == "EditorWindow").unwrap().unread, 1);
-        assert!(!rows.iter().any(|row| row.app_id == "org.editor.Suite"));
+        let row = rows.iter().find(|row| row.app_id == "org.editor.Suite").unwrap();
+        assert_eq!(row.unread, 1);
+        assert_eq!(row.windows.len(), 1);
+        assert!(!rows.iter().any(|row| row.app_id == "EditorWindow"));
         assert_eq!(
             s.file_under(&Incoming {
                 desktop_entry: Some("org.other.Client.desktop".into()),
@@ -484,5 +494,38 @@ mod activation_tests {
         );
         assert_eq!(s.file_under(&Incoming { app_name: "Client".into(), ..Default::default() }), "Client");
         assert_eq!(s.file_under(&Incoming { app_name: "Settei".into(), ..Default::default() }), "org.aizome.Settei");
+    }
+
+    #[test]
+    fn saved_alias_rules_and_pre_index_desktop_hints_reconcile() {
+        let mut h = Harness::new(Shell::new(Options::default()));
+        // Before AppIndex loads, an ID ending in `.desktop` is preserved verbatim.
+        let early = Incoming {
+            desktop_entry: Some("org.telegram.desktop".into()),
+            app_name: "Telegram".into(),
+            ..Default::default()
+        };
+        assert_eq!(h.program().file_under(&early), "org.telegram.desktop");
+
+        let index =
+            crate::apps::test_index(&[("org.telegram.desktop", "Name=Telegram\nStartupWMClass=TelegramDesktop")]);
+        h.program_mut().apps = Some(index);
+        // Saved blocked_apps / muted_apps rules using a legacy StartupWMClass alias
+        // still apply when notifications file under the canonical desktop ID.
+        h.program_mut().notes_cfg.blocked_apps = vec!["TelegramDesktop".into()];
+        let incoming = Incoming {
+            app_name: "Telegram".into(),
+            desktop_entry: Some("org.telegram.desktop".into()),
+            summary: "Hi".into(),
+            ..Default::default()
+        };
+        h.send(Msg::Note(crate::notifications::server::NoteEvent::Notify(1, Box::new(incoming.clone()))));
+        assert!(h.program().notes.get(1).is_none(), "alias block rule drops canonical notification");
+
+        h.program_mut().notes_cfg.blocked_apps.clear();
+        h.program_mut().notes_cfg.muted_apps = vec!["TelegramDesktop".into()];
+        h.send(Msg::Note(crate::notifications::server::NoteEvent::Notify(2, Box::new(incoming))));
+        assert!(h.program().notes.get(2).is_some());
+        assert!(h.program().banner.is_none(), "alias mute rule suppresses banner");
     }
 }

@@ -286,20 +286,23 @@ impl Tree {
         self.finish(root, Point::ZERO, window, env.theme.generation);
     }
 
-    /// The content widgets scrolled since `before` was taken, split into
-    /// regions whose pixels can move (window coordinates) and damage: the
-    /// regions that can't move (the widget moved, something else draws
-    /// over them, a scroll inside a scroll; all, unless `can_move`), and
-    /// what stays put over each.
-    pub fn take_scrolls(&mut self, before: &Snapshot, can_move: bool) -> (Vec<Moved>, Vec<Rect>) {
+    /// Collect window-coordinate moves and damage since `before`, split into
+    /// damage that must be marked before pixel copies (fixed overlays like
+    /// scrollbars, so moves carry the invalidation with copied pixels) and
+    /// damage applied after moves. A region redraws in full if pixel moves are
+    /// disabled, the widget moved, the region overflows an ancestor, an overlay
+    /// covers it, an earlier sibling shows through it, or it overlaps a nested
+    /// scroll.
+    pub fn take_scrolls(&mut self, before: &Snapshot, can_move: bool) -> (Vec<Moved>, Vec<Rect>, Vec<Rect>) {
         let scrolls = std::mem::take(&mut self.scrolls);
         let mut moved: Vec<Moved> = Vec::new();
-        let mut damage = Vec::new();
+        let mut before_damage = Vec::new();
+        let mut after_damage = Vec::new();
         for s in scrolls {
             let Some(n) = self.nodes.get(s.node).filter(|n| !n.dead) else { continue };
             let origin = n.rect.origin().to_vec2();
             for f in &s.fixed {
-                push_rect(&mut damage, (*f + origin).intersect(n.clip));
+                push_rect(&mut before_damage, (*f + origin).intersect(n.clip));
             }
             let rect = (s.rect + origin).intersect(n.rect).intersect(n.clip);
             if rect.area() <= 0.0 || s.delta == Vec2::ZERO {
@@ -307,8 +310,8 @@ impl Tree {
             }
             let same_place = before.get(&n.id).is_some_and(|d| d.rect == n.rect && d.clip == n.own_rect());
             let nested = moved.iter().any(|m| self.is_ancestor(m.node, s.node) || self.is_ancestor(s.node, m.node));
-            if !can_move || !same_place || nested || self.covered(s.node, rect) {
-                push_rect(&mut damage, rect);
+            if !can_move || !same_place || nested || !self.can_move_region(s.node, rect) {
+                push_rect(&mut after_damage, rect);
                 continue;
             }
             match moved.iter_mut().find(|m| m.node == s.node && m.rect == rect) {
@@ -316,7 +319,33 @@ impl Tree {
                 None => moved.push(Moved { node: s.node, rect, delta: s.delta }),
             }
         }
-        (moved, damage)
+        (moved, before_damage, after_damage)
+    }
+
+    /// Mark stationary drawing before copying pixels so each copy carries
+    /// the damage with it. Parallel edges land on themselves because the
+    /// moved region is inside every ancestor.
+    pub fn damage_scroll_decorations(&self, m: &Moved, damage: &mut Vec<Rect>) {
+        let mut repair = |rect: Rect| push_rect(damage, rect.intersect(m.rect));
+        let mut at = Some(m.node);
+        while let Some(i) = at {
+            let n = &self.nodes[i];
+            let (e, r) = (n.widget.edges(), n.rect);
+            if m.delta.y != 0.0 {
+                repair(Rect::new(r.x0, r.y0, r.x1, r.y0 + e.top));
+                repair(Rect::new(r.x0, r.y1 - e.bottom, r.x1, r.y1));
+            }
+            if m.delta.x != 0.0 {
+                repair(Rect::new(r.x0, r.y0, r.x0 + e.left, r.y1));
+                repair(Rect::new(r.x1 - e.right, r.y0, r.x1, r.y1));
+            }
+            if i != m.node {
+                for overlay in n.widget.fixed_over_children() {
+                    repair(*overlay + r.origin().to_vec2());
+                }
+            }
+            at = n.parent;
+        }
     }
 
     /// Whether `a` is an ancestor of `b`.
@@ -331,19 +360,27 @@ impl Tree {
         false
     }
 
-    /// Whether anything painted after `idx` and its children (a later
-    /// sibling of it or of an ancestor: an overlay, a sheet) draws in `r`.
-    fn covered(&self, idx: usize, r: Rect) -> bool {
+    /// Whether the region lies inside every ancestor and is clear of siblings
+    /// painted behind or over it (an underlay, an overlay, a sheet).
+    fn can_move_region(&self, idx: usize, r: Rect) -> bool {
         let mut child = idx;
         while let Some(p) = self.nodes[child].parent {
-            let kids = &self.nodes[p].children;
-            let after = kids.iter().position(|k| *k == child).map_or(kids.len(), |i| i + 1);
-            if kids[after..].iter().any(|&k| !self.nodes[k].dead && self.nodes[k].covers.intersect(r).area() > 0.0) {
-                return true;
+            let parent = &self.nodes[p];
+            // A child can overflow an unclipped parent. Its move could then
+            // carry the end of a parallel edge or the boundary of a flat fill.
+            if !parent.rect.contains_rect(r) {
+                return false;
+            }
+            if parent
+                .children
+                .iter()
+                .any(|&k| k != child && !self.nodes[k].dead && self.nodes[k].covers.intersect(r).area() > 0.0)
+            {
+                return false;
             }
             child = p;
         }
-        false
+        true
     }
 
     /// Lay out content that picks its own size (a popup's), up to `max`.

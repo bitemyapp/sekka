@@ -374,22 +374,34 @@ impl Logind {
         self.session("SetLockedHint", Some(locked))
     }
 
-    /// Hold a sleep delay inhibitor from now on, so the shell can lock the
-    /// screen when [`SessionEvent::PrepareForSleep`] arrives; release it
-    /// each time with [`sleep_ready`](Logind::sleep_ready). It is taken
-    /// again after each resume.
+    /// Hold a sleep delay inhibitor from now on, so the shell can prepare the
+    /// desktop (extend the compositor watchdog and lock the screen if enabled)
+    /// when [`SessionEvent::PrepareForSleep`] arrives; release it each time
+    /// with [`sleep_ready`](Logind::sleep_ready). It is taken again after each
+    /// resume. Idempotent when already held.
     pub fn take_sleep_delay(&self) -> Result<()> {
         let bus = self.bus.as_ref().ok_or_else(|| Error::Unavailable("logind".into()))?;
+        {
+            let mut shared = lock(&self.shared);
+            shared.want_delay = true;
+            if shared.delay.is_some() {
+                drop(shared);
+                self.model.update(|s| s.sleep_delay_held = true);
+                return Ok(());
+            }
+        }
         let fd = take_delay(bus)?;
         let mut shared = lock(&self.shared);
-        shared.delay = Some(fd);
-        shared.want_delay = true;
+        if shared.delay.is_none() && shared.want_delay {
+            shared.delay = Some(fd);
+        }
+        let held = shared.delay.is_some();
         drop(shared);
-        self.model.update(|s| s.sleep_delay_held = true);
+        self.model.update(|s| s.sleep_delay_held = held);
         Ok(())
     }
 
-    /// The screen is locked: let the machine sleep.
+    /// The desktop is ready: let the machine sleep.
     pub fn sleep_ready(&self) {
         lock(&self.shared).delay = None;
         self.model.update(|s| s.sleep_delay_held = false);
@@ -440,7 +452,7 @@ fn take_delay(bus: &Bus) -> Result<OwnedFd> {
         MANAGER_PATH,
         IFACE_MANAGER,
         "Inhibit",
-        &("sleep", WHO, "Locking the screen before sleep", "delay"),
+        &("sleep", WHO, "Preparing the desktop for sleep", "delay"),
     )
 }
 

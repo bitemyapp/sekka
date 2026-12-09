@@ -87,8 +87,8 @@ take it as their image-attachment Ctrl+V), Ctrl+V elsewhere.
   last transcript; unloads the model; opens Vocabulary and Teaching… and
   Koe…; and turns dictation off. Opening the menu never starts the
   microphone.
-- **Notifications** say when Koe is listening, transcribing and done, and
-  what went wrong; never what you said.
+- **Notifications** say when Koe is listening, transcribing and done, when
+  no speech was heard, and what went wrong; never what you said.
 
 ## Vocabulary and Teaching
 
@@ -225,9 +225,14 @@ version is answered with an error.
 
 - A refused command has `ok: false` and `error`. A failure later on
   (capture, recognition, delivery) shows as `status.phase = "error"` with
-  `status.error`. `stop` returns once recognition is submitted; follow the
-  stream for the rest. `paste-last` goes through `delivering` to `idle` or
-  `error`, and only from idle or error.
+  `status.error`. A recording too short or too quiet to recognise returns to
+  `idle` immediately with `ok: true` and a calm `status.notice` (no
+  recognition is submitted, and `last` keeps any earlier transcript); an
+  empty recognition result or one emptied by replacements transitions from
+  `transcribing` to `idle` with `status.notice` and no `delivering`.
+  Otherwise `stop` returns once recognition is submitted; follow the stream
+  for the rest. `paste-last` goes through `delivering` to `idle` or `error`,
+  and only from idle or error.
 - Phases: `idle`, `recording`, `paused` (microphone closed, speech kept),
   `finishing`, `transcribing`, `delivering`, `error`. `toggle` is accepted
   only idle or in error, or recording or paused; a start during

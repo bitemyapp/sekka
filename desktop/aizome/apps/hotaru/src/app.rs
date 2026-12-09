@@ -2123,22 +2123,23 @@ impl Program for Hotaru {
                 self.shape_pane(id, true);
             }
             Msg::Key(id, event) => {
-                // Typing replaces a selection. A modifier pressed on its own,
-                // on its way to ❖C or ⌃⇧C, or a key let go, leaves it to copy.
-                let typing = event.action != hotaru_core::input::KeyAction::Release
-                    && !matches!(event.key, hotaru_core::input::Key::Modifier(_));
+                use hotaru_core::input::{Key, KeyAction};
+                // Typing replaces a selection. Releases, pending dead-key
+                // composition, modifier/lock keys (e.g. on the way to ❖C or
+                // ⌃⇧C), and empty unidentified keys leave the selection intact.
+                let clears_selection = event.action != KeyAction::Release
+                    && !event.composing
+                    && !crate::input::is_modifier_or_lock(event.key)
+                    && !(event.key == Key::Unidentified && event.text.is_empty());
                 let mut ended = false;
                 if let Some(pane) = self.panes.iter_mut().find(|pane| pane.id == id) {
-                    if typing {
+                    if clears_selection {
                         pane.selection = None;
                     }
                     ended = pane.ended;
                 }
-                // A kept pane whose program ended closes on any key.
-                if ended
-                    && event.action == hotaru_core::input::KeyAction::Press
-                    && !matches!(event.key, hotaru_core::input::Key::Modifier(_))
-                {
+                // A kept pane whose program ended closes on any non-modifier press.
+                if ended && event.action == KeyAction::Press && !matches!(event.key, Key::Modifier(_)) {
                     self.remove_pane(id, cx);
                     return;
                 }
