@@ -76,11 +76,14 @@ with subtest("❖Return opens Hotaru, then a tab in its focused shell's director
     chord("super+Return")
     window = until("Hotaru", hotarus)[0]
     directory = "/tmp/hotaru-tab-cwd"
-    user(f"mkdir {directory}")
+    where = "/tmp/hotaru-where"
+    user(f"mkdir {directory} && printf 'tty\\npwd\\n' > {where}")
 
     def location(record, before="", previous_tty=None):
-        # The shell may still be starting when its window appears.
-        type_text(f"{before}sh -c 'tty; pwd' > {record}")
+        # The shell may still be starting when its window appears, or a new
+        # tab may take focus mid-line; clear any partial input and avoid quotes.
+        chord("ctrl+c")
+        type_text(f"{before}sh {where} > {record}")
         user("aizomectl input key Return")
         status, text = machine.execute(f"cat {record}")
         fields = text.splitlines()

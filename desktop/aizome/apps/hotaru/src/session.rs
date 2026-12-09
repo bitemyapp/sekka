@@ -584,20 +584,28 @@ fn run(
 ) -> io::Result<()> {
     let size = PtySize::default();
     let mut pty = match Pty::spawn(command.clone(), size) {
-        Ok(pty) => {
-            tx.send(Msg::StartupDirectory(id, command.cwd));
-            pty
-        }
+        Ok(pty) => pty,
         Err(e) => match cwd_policy {
-            CwdPolicy::Inherited { fallback } if command.cwd.as_ref().is_some_and(|path| !path.is_dir()) => {
-                command.cwd = fallback.filter(|path| path.is_dir());
-                let pty = Pty::spawn(command.clone(), size)?;
-                tx.send(Msg::StartupDirectory(id, command.cwd));
-                pty
+            CwdPolicy::Inherited { fallback } if command.cwd.is_some() => {
+                let fallback = fallback.filter(|path| command.cwd.as_ref() != Some(path) && path.is_dir());
+                if let Some(path) = fallback {
+                    command.cwd = Some(path);
+                    match Pty::spawn(command.clone(), size) {
+                        Ok(pty) => pty,
+                        Err(_) => {
+                            command.cwd = None;
+                            Pty::spawn(command.clone(), size)?
+                        }
+                    }
+                } else {
+                    command.cwd = None;
+                    Pty::spawn(command.clone(), size)?
+                }
             }
             _ => return Err(e),
         },
     };
+    tx.send(Msg::StartupDirectory(id, command.cwd));
     shared.child.store(pty.child_id(), Ordering::Release);
     let gather = Gather::spawn(id, &pty, shared.clone())?;
     let started = Instant::now();
@@ -1105,8 +1113,9 @@ mod tests {
             scrollback: 100,
             cursor: (hotaru_core::CursorShape::Block, true),
         };
-        let worker =
-            std::thread::spawn(move || run(crate::ids::PaneId::new(1), child, defaults, sender, commands, shared));
+        let worker = std::thread::spawn(move || {
+            run(crate::ids::PaneId::new(1), child, CwdPolicy::Explicit, defaults, sender, commands, shared)
+        });
         assert!(harness.settle(Duration::from_secs(5), |probe| probe.exited));
         let frame = harness.program().frame.as_ref().unwrap();
         assert_eq!((frame.cols, frame.rows), (201, 51));
@@ -1138,8 +1147,9 @@ mod tests {
             scrollback: 100,
             cursor: (hotaru_core::CursorShape::Block, true),
         };
-        let worker =
-            std::thread::spawn(move || run(crate::ids::PaneId::new(1), child, defaults, sender, commands, shared));
+        let worker = std::thread::spawn(move || {
+            run(crate::ids::PaneId::new(1), child, CwdPolicy::Explicit, defaults, sender, commands, shared)
+        });
         assert!(harness.settle(Duration::from_secs(30), |probe| probe.exited));
         let text = harness.program().frame.as_ref().unwrap().plain_text();
         let mut at = 0;
