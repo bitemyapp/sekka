@@ -1,6 +1,6 @@
 # Developing Sekka
 
-Sekka is the source home for the ISO, Genkan installer, Aizome and Tatami desktops, Yukimi system manager, and Kakehashi USB writer. Work on a short-lived topic branch from `main`, open a pull request, squash-merge it, and delete the topic branch. There is no `stable`, `develop`, or release branch. Releases identify a commit with a version tag. The `nightly` branch, which installed systems follow, belongs to the nightly workflow alone; never push to it.
+Sekka is the source home for the ISO, Genkan installer, Aizome and Tatami desktops, Yukimi system manager, and Kakehashi USB writer. Work on a short-lived topic branch from `main`, open a pull request, squash-merge it, and delete the topic branch. Keep branch history linear: use rebase pulls (`git pull --rebase`), rebase topic branches onto `main` instead of merging `main` into them, never create merge commits, and push rebased PR branches with `--force-with-lease`. There is no `stable`, `develop`, or release branch. Releases identify a commit with a version tag. The `nightly` branch, which installed systems follow, belongs to the nightly workflow alone; never push to it.
 
 ## Repository map
 
