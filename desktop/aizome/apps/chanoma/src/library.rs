@@ -203,7 +203,19 @@ pub const SYSTEMS: &[System] = &[
         // bump-mapped games draw through (the Doom 64 port's guns are flat
         // boxes without it). It asks for OpenGL 4.3; where that can't be
         // made, the core goes back to OpenGL 3 and sorting per triangle.
-        prefer: &[("reicast_internal_resolution", "1280x960"), ("reicast_alpha_sorting", "per-pixel (accurate)")],
+        //
+        // One vblank a run. Chanoma runs the core at the console's rate
+        // by the clock, but Flycast's run otherwise lasts until the game
+        // next draws: two vblanks for a game drawing at 30 frames a
+        // second, more on a loading screen, so those played twice as fast
+        // or more. Its vblank pacing ends each run at the next vblank,
+        // drawn or not, and needs its rendering on the caller's thread.
+        prefer: &[
+            ("reicast_internal_resolution", "1280x960"),
+            ("reicast_alpha_sorting", "per-pixel (accurate)"),
+            ("reicast_threaded_rendering", "disabled"),
+            ("reicast_vblank_pacing", "enabled"),
+        ],
     },
     System {
         id: "ps2",

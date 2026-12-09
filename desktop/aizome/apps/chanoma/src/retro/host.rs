@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
 use std::ffi::{CStr, CString, c_char, c_uint, c_void};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+use std::time::{Duration, Instant};
 
 use aizome_kit::sidestep_ui::video::VideoCaps;
 
@@ -165,6 +166,10 @@ pub struct Host {
     pub hw: Option<Hw>,
     /// Its frames read back, where the compositor can't take them.
     hw_read: Vec<u32>,
+    /// Whether to time `video_refresh` callbacks (tests).
+    pub time_video: bool,
+    /// Time spent in `video_refresh` during the current `retro_run`.
+    pub video_time: Duration,
 }
 
 impl Host {
@@ -189,6 +194,8 @@ impl Host {
             caps: None,
             hw: None,
             hw_read: Vec::new(),
+            time_video: false,
+            video_time: Duration::ZERO,
         }
     }
 
@@ -543,12 +550,18 @@ unsafe extern "C" fn environment(cmd: c_uint, data: *mut c_void) -> bool {
 }
 
 unsafe extern "C" fn video_refresh(data: *const c_void, width: c_uint, height: c_uint, pitch: usize) {
-    if data == RETRO_HW_FRAME_BUFFER_VALID {
-        with_host(|h| h.hw_frame(width, height));
-        return;
-    }
-    // SAFETY: libretro's frame, as the callback defines it.
-    with_host(|h| unsafe { h.screen.frame(data.cast(), width, height, pitch) });
+    with_host(|h| {
+        let since = h.time_video.then(Instant::now);
+        if data == RETRO_HW_FRAME_BUFFER_VALID {
+            h.hw_frame(width, height);
+        } else {
+            // SAFETY: libretro's frame, as the callback defines it.
+            unsafe { h.screen.frame(data.cast(), width, height, pitch) };
+        }
+        if let Some(since) = since {
+            h.video_time += since.elapsed();
+        }
+    });
 }
 
 unsafe extern "C" fn audio_sample(left: i16, right: i16) {
