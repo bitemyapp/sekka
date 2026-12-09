@@ -1197,11 +1197,6 @@ pub fn window_mapped(st: &mut State, id: WinId, info: &MapInfo) {
     );
     place_new_window(st, id, info.size, info.parent);
 
-    if info.above
-        && let Some(w) = st.lg.m().wm.get_mut(id)
-    {
-        w.float = true;
-    }
     if info.sticky {
         st.lg.m().wm.set_sticky(id, true);
     }
@@ -1402,7 +1397,6 @@ pub fn toplevel_request(st: &mut State, id: WinId, req: ToplevelRequest) {
             crate::grabs::start_client_resize(st, &seat, id, serial, crate::grabs::edges_from_xdg(edges))
         }
         ToplevelRequest::Maximize(on) => st.set_fill(id, Some(on)),
-        ToplevelRequest::Float(on) => st.set_float(id, Some(on)),
         ToplevelRequest::Sticky(on) => st.set_sticky(id, Some(on)),
         ToplevelRequest::Fullscreen { on, output } => set_fullscreen_on(st, id, Some(on), output, true),
         ToplevelRequest::Minimize => st.minimise(id),

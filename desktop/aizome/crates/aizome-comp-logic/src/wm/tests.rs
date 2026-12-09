@@ -536,6 +536,33 @@ fn floating_and_fullscreen_windows_stay_on_top() {
 }
 
 #[test]
+fn dialogs_of_floating_windows_stack_above_their_parent() {
+    let mut m = model();
+    let a = add(&mut m, "browser");
+    let b = add(&mut m, "other");
+    m.get_mut(a).unwrap().float = true;
+    assert_eq!(m.shown_stacking(), vec![b, a]);
+
+    let dialog = m.insert("org.aizome.FileChooser", "Open", None, Rect::new(120, 120, 400, 300), Some(a));
+    m.focus(Some(dialog));
+    assert!(!m.get(dialog).unwrap().float, "dialog inherits rank dynamically without mutating its own float bit");
+    assert_eq!(m.shown_stacking(), vec![b, a, dialog], "dialog must stack above its floating parent");
+
+    let sub = m.insert("org.aizome.FileChooser", "Confirm", None, Rect::new(140, 140, 260, 160), Some(dialog));
+    m.focus(Some(sub));
+    assert_eq!(m.shown_stacking(), vec![b, a, dialog, sub], "nested dialog must stack above its ancestors");
+
+    // Focusing the floating parent still keeps its dialogs above it.
+    m.focus(Some(a));
+    assert_eq!(m.shown_stacking(), vec![b, a, dialog, sub]);
+
+    // Unfloating the parent returns the entire family to ordinary rank.
+    m.get_mut(a).unwrap().float = false;
+    m.focus(Some(b));
+    assert_eq!(m.shown_stacking(), vec![a, dialog, sub, b]);
+}
+
+#[test]
 fn desks_sync_from_settings() {
     let mut m = model();
     let a = add(&mut m, "a");

@@ -871,7 +871,6 @@ fn map_x11_window(state: &mut State, x11: X11Surface) {
     let size = clamp_to_normal_hints(&x11, (geo.size.w.max(1), geo.size.h.max(1)));
     let fullscreen = x11.is_fullscreen();
     let maximized = x11.is_maximized();
-    let above = x11.is_above();
     let sticky = x11.is_sticky();
 
     let id = state.az.next_window_id();
@@ -905,7 +904,6 @@ fn map_x11_window(state: &mut State, x11: X11Surface) {
         fullscreen,
         fullscreen_output: None,
         maximized,
-        above,
         sticky,
     };
     if state.lg.healthy() {
@@ -1241,17 +1239,10 @@ impl XwmHandler for State {
         }
     }
 
-    fn above_request(&mut self, _xwm: XwmId, window: X11Surface) {
-        if let Some(id) = self.az.xwayland.win_id_for_x11(window.window_id()) {
-            self.toplevel_request(id, ToplevelRequest::Float(true));
-        }
-    }
-
-    fn unabove_request(&mut self, _xwm: XwmId, window: X11Surface) {
-        if let Some(id) = self.az.xwayland.win_id_for_x11(window.window_id()) {
-            self.toplevel_request(id, ToplevelRequest::Float(false));
-        }
-    }
+    // Client-requested `_NET_WM_STATE_ABOVE` is intentionally ignored to match
+    // Wayland and `xwayland-satellite`: only explicit user Float actions and
+    // recognized auth prompts float windows above ordinary windows (outbound
+    // `x11.set_above(float)` in `configure_serial` still reflects WM state).
 
     fn stick_request(&mut self, _xwm: XwmId, window: X11Surface) {
         if let Some(id) = self.az.xwayland.win_id_for_x11(window.window_id()) {

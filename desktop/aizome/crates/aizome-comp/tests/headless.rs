@@ -1153,3 +1153,32 @@ fn late_auth_prompt_app_id_and_cross_display_fullscreen() {
     assert!(lf_after.geometry.w < 1280 && lf_after.geometry.h < 800, "restored geometry: {:?}", lf_after.geometry);
     late_full.wait_seen("client received non-fullscreen configure on late promotion", |s| !s.fullscreen);
 }
+
+#[test]
+fn dialog_of_floating_window_renders_above_its_parent() {
+    let c = Compositor::start(Options { outputs: &["1280x800@1"], ..Default::default() });
+    let parent_client = c.client(Spec::new("org.example.Browser", 0x224488).size(640, 480));
+    let parent = c.wait_window("org.example.Browser");
+    c.ok(Request::Float { id: Some(parent.id), state: Some(true) });
+    c.settle();
+
+    // Open a child dialog (200x150, green) on the floating parent: it must
+    // render in front of its floating parent, not buried behind rank 1.
+    parent_client.send(Cmd::Dialog("Open Folder".into(), 0x22aa44));
+    let dialog = c
+        .wait_windows("dialog mapped over floating parent", |ws| {
+            ws.iter().any(|w| w.title == "Open Folder" && w.parent == Some(parent.id))
+        })
+        .into_iter()
+        .find(|w| w.title == "Open Folder")
+        .unwrap();
+    c.settle();
+    let cx = dialog.geometry.x + dialog.geometry.w / 2;
+    let cy = dialog.geometry.y + dialog.geometry.h / 2;
+    assert_px(&c.screenshot(), cx, cy, [0x22, 0xaa, 0x44], "dialog pixels must render on top of floating parent");
+
+    // Even after clicking/focusing the floating parent, the dialog stays on top.
+    c.ok(Request::Focus { id: parent.id });
+    c.settle();
+    assert_px(&c.screenshot(), cx, cy, [0x22, 0xaa, 0x44], "dialog stays above floating parent after parent focus");
+}
