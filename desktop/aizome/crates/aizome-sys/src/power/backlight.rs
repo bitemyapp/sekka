@@ -225,10 +225,37 @@ impl Backlight {
         Ok(path)
     }
 
+    /// Re-read sysfs only when no optimistic `SetBrightness` is in flight, so
+    /// drivers without `sysfs_notify` pick up hardware-button changes without
+    /// clobbering rapid brightness-key repeats.
+    fn refresh_if_idle(&self) {
+        let changed = {
+            let guard = lock(&self.sync);
+            if !guard.pending.is_empty() {
+                false
+            } else {
+                self.model.set_if_changed_silent(BacklightState { devices: read(&self.root) })
+            }
+        };
+        if changed {
+            self.model.notify();
+        }
+    }
+
+    fn find_device(&self, name: &str) -> Option<BacklightDevice> {
+        if let Some(device) = self.model.get().devices.iter().find(|d| d.name == name).cloned() {
+            return Some(device);
+        }
+        // Re-scan sysfs on a miss so late-attached backlights are picked up
+        // without polling when idle.
+        self.refresh_if_idle();
+        self.model.get().devices.iter().find(|d| d.name == name).cloned()
+    }
+
     /// Set a backlight's raw level (0–its maximum); the result is the new
     /// fraction.
     pub fn set_brightness(&self, name: &str, level: u32) -> Task<f32> {
-        let Some(device) = self.model.get().devices.iter().find(|d| d.name == name).cloned() else {
+        let Some(device) = self.find_device(name) else {
             return Task::ready(Err(Error::NotFound(name.to_owned())));
         };
         let level = level.min(device.max_brightness);
@@ -237,7 +264,7 @@ impl Backlight {
 
     /// Set a backlight to a fraction of its maximum.
     pub fn set_fraction(&self, name: &str, fraction: f32) -> Task<f32> {
-        let Some(device) = self.model.get().devices.iter().find(|d| d.name == name).cloned() else {
+        let Some(device) = self.find_device(name) else {
             return Task::ready(Err(Error::NotFound(name.to_owned())));
         };
         let level = device.level_for(fraction);
@@ -248,6 +275,7 @@ impl Backlight {
     /// `-0.05`). The snapshot shows the new level at once; the result is
     /// the new fraction.
     pub fn step(&self, step: f32) -> Task<f32> {
+        self.refresh_if_idle();
         let Some(device) = self.model.get().primary().cloned() else {
             return Task::ready(Err(Error::NotFound("no backlight".into())));
         };
