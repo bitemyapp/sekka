@@ -567,6 +567,17 @@ fn drag_and_drop_with_an_icon_and_actions() {
     let _ = a.conn.flush();
 }
 
+fn sync_batch(start_id: u32, count: u32) -> Vec<u8> {
+    let mut req = Vec::with_capacity(count as usize * 12);
+    for i in 0..count {
+        let new_id = start_id + i;
+        req.extend_from_slice(&1u32.to_ne_bytes());
+        req.extend_from_slice(&(12u32 << 16).to_ne_bytes());
+        req.extend_from_slice(&new_id.to_ne_bytes());
+    }
+    req
+}
+
 #[test]
 fn stalled_client_survives_queued_events() {
     use aizome_comp_core::smithay::reexports::rustix::{io::ioctl_fionread, net::sockopt::set_socket_send_buffer_size};
@@ -575,63 +586,130 @@ fn stalled_client_survives_queued_events() {
     let mut stream = UnixStream::connect(c.dir.join(&c.socket)).expect("connect to wayland socket");
     stream.set_write_timeout(Some(Duration::from_secs(10))).unwrap();
 
-    // Each 12-byte wl_display.sync yields 24 bytes (callback.done and display.delete_id).
-    // Keep unprocessed requests small compared with the 512 KiB reply target:
-    // Linux doubles SO_SNDBUF to 32 KiB, a write can overshoot by one 12 KiB
-    // batch, and the backend reads at most 4 KiB at a time.
+    // Bound the client's send buffer so write_all() cannot return until the
+    // compositor has read almost all requests and queued replies in userspace
+    // while this client has read nothing.
     set_socket_send_buffer_size(&stream, 16 * 1024).unwrap();
+
+    // Run five back-to-back stalled bursts (each queuing >= 512 KiB of unread
+    // replies in compositor userspace after a full compositor dispatch+flush,
+    // within the 1 MiB per-client cap) and drain each with no client requests
+    // or IPC wakes. Without the compositor's flush-retry timer, at most one
+    // burst can ride on recovery's 300 ms prewarm timer and the remaining four
+    // must wait on session.rs's 1 s timer (> 3 s total); with the 16 ms retry
+    // timer all five drain well under 2 s (~200-350 ms).
     const BATCH: u32 = 1024;
-    let mut count = 0u32;
-    loop {
-        let mut requests = Vec::with_capacity(BATCH as usize * 12);
-        for id in 2 + count..2 + count + BATCH {
-            requests.extend_from_slice(&1u32.to_ne_bytes());
-            requests.extend_from_slice(&(12u32 << 16).to_ne_bytes());
-            requests.extend_from_slice(&id.to_ne_bytes());
+    const ROUNDS: u32 = 5;
+    stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    let mut next_id = 2u32;
+    let mut total_read = Duration::ZERO;
+    for round in 0..ROUNDS {
+        let start_id = next_id;
+        let mut count = 0u32;
+        loop {
+            let req = sync_batch(start_id + count, BATCH);
+            stream.write_all(&req).expect("stalled client should not be disconnected while writing");
+            count += BATCH;
+            // Sync with the compositor so it dispatches and flushes into the
+            // kernel before sampling FIONREAD; any remaining deficit is truly
+            // backed up in compositor userspace after hitting `WouldBlock`.
+            let _ = c.request(Request::Version);
+            let readable = ioctl_fionread(&stream).unwrap();
+            if u64::from(count) * 24 - readable >= 512 * 1024 {
+                break;
+            }
         }
-        stream.write_all(&requests).expect("stalled client disconnected while writing sync requests");
-        count += BATCH;
-        // FIONREAD counts all replies already in the kernel without consuming
-        // any. Grow the burst until the old 4 KiB cap is necessarily exceeded,
-        // even when the server socket has a large send buffer.
+        next_id += count;
+        // Let the IPC client's close settle while this Wayland client is still
+        // unread, so the IPC EOF itself cannot wake the compositor once reading
+        // starts.
+        std::thread::sleep(Duration::from_millis(25));
+
+        let mut replies = vec![0u8; count as usize * 24];
+        let read_start = Instant::now();
+        stream.read_exact(&mut replies).expect("stalled client should receive all queued replies promptly without EOF");
+        total_read += read_start.elapsed();
+
+        let last_id = start_id + count - 1;
+        let mut saw_last_done = false;
+        for chunk in replies.as_chunks::<12>().0 {
+            let obj = u32::from_ne_bytes(chunk[0..4].try_into().unwrap());
+            let op = u32::from_ne_bytes(chunk[4..8].try_into().unwrap()) & 0xffff;
+            if obj == last_id && op == 0 {
+                saw_last_done = true;
+            }
+        }
+        assert!(saw_last_done, "missing wl_callback.done for final sync id {last_id} in round {round}");
+    }
+    assert!(
+        total_read < Duration::from_millis(2000),
+        "draining {ROUNDS} backed-up bursts took {total_read:?} (expected flush retry, not 1 s timer)"
+    );
+
+    // Once caught up, closing cleanly must not log a backed-up disconnect.
+    drop(stream);
+    let _ = c.request(Request::Version);
+    let _ = c.request(Request::Version);
+    assert!(
+        !c.log_text().contains("while outgoing Wayland buffer was backed up"),
+        "clean disconnect after catching up should not warn:\n{}",
+        c.log_text()
+    );
+}
+
+#[test]
+fn backed_up_client_overflow_logs_warning() {
+    use aizome_comp_core::smithay::reexports::rustix::{io::ioctl_fionread, net::sockopt::set_socket_send_buffer_size};
+
+    let c = Compositor::start(Options::default());
+    let mut stream = UnixStream::connect(c.dir.join(&c.socket)).expect("connect to wayland socket");
+    stream.set_write_timeout(Some(Duration::from_secs(10))).unwrap();
+    set_socket_send_buffer_size(&stream, 16 * 1024).unwrap();
+
+    // First queue >= 512 KiB in compositor userspace (verified via FIONREAD,
+    // independent of server SO_SNDBUF) and complete one compositor iteration so
+    // `flush_clients` observes `WouldBlock` and marks the client backed up.
+    const BATCH: u32 = 1024;
+    let mut next_id = 2u32;
+    let mut queued = 0u32;
+    loop {
+        stream.write_all(&sync_batch(next_id, BATCH)).expect("first batch should fit in 1 MiB cap");
+        next_id += BATCH;
+        queued += BATCH;
+        let _ = c.request(Request::Version);
         let readable = ioctl_fionread(&stream).unwrap();
-        if u64::from(count) * 24 - readable >= 512 * 1024 {
+        if u64::from(queued) * 24 - readable >= 512 * 1024 {
             break;
         }
     }
-    // Ensure the compositor completes a loop iteration while the client is
-    // still unread.
-    let _ = c.request(Request::Version);
 
-    stream.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
-    let mut replies = vec![0u8; count as usize * 24];
-    let mut got = 0;
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while got < replies.len() {
-        match stream.read(&mut replies[got..]) {
-            Ok(0) => panic!("stalled client disconnected after {got}/{} reply bytes", replies.len()),
-            Ok(n) => got += n,
-            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
-                assert!(Instant::now() < deadline, "timed out waiting for remaining replies ({got}/{})", replies.len());
-                // wayland-backend's pure-Rust server does not poll EPOLLOUT, so
-                // wake the compositor loop to flush_clients() once space opens
-                // in the kernel socket buffer instead of waiting on timers.
-                let _ = c.request(Request::Version);
+    // Keep writing batches until the 1 MiB per-client userspace cap overflows
+    // and the compositor disconnects the client (independent of server SO_SNDBUF).
+    let mut disconnected = false;
+    for _ in 0..256 {
+        match stream.write_all(&sync_batch(next_id, BATCH)) {
+            Ok(()) => next_id += BATCH,
+            Err(err) if matches!(err.kind(), ErrorKind::BrokenPipe | ErrorKind::ConnectionReset) => {
+                disconnected = true;
+                break;
             }
-            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-            Err(e) => panic!("reading replies after {got}/{}: {e}", replies.len()),
+            Err(err) => panic!("expected disconnect error, got {err:?}"),
         }
     }
-    let last_id = 2 + count - 1;
-    let mut saw_last_done = false;
-    for chunk in replies.as_chunks::<12>().0 {
-        let obj = u32::from_ne_bytes(chunk[0..4].try_into().unwrap());
-        let op = u32::from_ne_bytes(chunk[4..8].try_into().unwrap()) & 0xffff;
-        if obj == last_id && op == 0 {
-            saw_last_done = true;
-        }
+    assert!(disconnected, "overflow should disconnect backed-up client");
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !c.log_text().contains("client disconnected while outgoing Wayland buffer was backed up") {
+        assert!(Instant::now() < deadline, "missing backed-up disconnect warning in log:\n{}", c.log_text());
+        let _ = c.request(Request::Version);
+        std::thread::sleep(Duration::from_millis(20));
     }
-    assert!(saw_last_done, "missing wl_callback.done for final sync id {last_id}");
+    // Overflowing on wl_callback.done (a destructor event) triggers kill() twice
+    // in wayland-backend's pure-Rust server; verify we log at most once.
+    let _ = c.request(Request::Version);
+    let log = c.log_text();
+    let count = log.matches("client disconnected while outgoing Wayland buffer was backed up").count();
+    assert_eq!(count, 1, "expected exactly one backed-up disconnect warning, got {count}:\n{log}");
 }
 
 // ---- dispatch ---------------------------------------------------------------
