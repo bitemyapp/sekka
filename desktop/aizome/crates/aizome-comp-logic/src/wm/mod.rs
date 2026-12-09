@@ -181,9 +181,8 @@ impl Win {
 /// without an always-on-top protocol:
 /// - GNOME Keyring (`gcr-prompter`, `org.gnome.gcr.Prompter`)
 /// - GnuPG (`pinentry`, `pinentry-*`, `org.gnupg.pinentry-qt`)
-/// - OpenSSH / X11 askpass (`ssh-askpass`, `*-ssh-askpass`, `SshAskpass` as
-///   forwarded by `xwayland-satellite` for `x11-ssh-askpass`, `ksshaskpass`,
-///   `org.kde.ksshaskpass`)
+/// - OpenSSH / X11 askpass (`ssh-askpass`, `*-ssh-askpass`, `SshAskpass` from
+///   `x11-ssh-askpass`'s `WM_CLASS`, `ksshaskpass`, `org.kde.ksshaskpass`)
 ///
 /// Trade-off: matching relies on the client-supplied `xdg_toplevel` app_id.
 /// To prevent a spoofed prompt from displacing an active genuine prompt during
