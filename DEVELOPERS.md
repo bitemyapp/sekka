@@ -1610,6 +1610,10 @@ maker's download with Nixpkgs' full `stdenv` (VS Code, Discord, ChatGPT). Its
 derivation does not say that nothing is compiled.
 The check uses the user's configured caches; a cache introduced by the update
 may therefore cause a conservative warning until the root build reads it.
+Its unprivileged commands inherit the user's environment, including SSH-agent
+access, proxy settings and Nix configuration (except `NIX_REMOTE`, so the
+checked lock is added to the installed system's store), while using the helper's
+program search path. Root's validation keeps the helper's sanitized environment.
 
 Proceeding uses the exact checked lock stored in Nix, with root independently
 validating the permitted input changes and rejecting a configuration changed
