@@ -19,7 +19,7 @@ pub mod host;
 pub mod session;
 pub mod video;
 
-pub use session::{CoreSource, Event, Launch, Session};
+pub use session::{CoreSource, Event, Launch, RunTiming, Session};
 
 /// Rumble from a game: player, strong and weak motors (0–65535).
 pub type Rumble = Box<dyn Fn(usize, u16, u16) + Send>;

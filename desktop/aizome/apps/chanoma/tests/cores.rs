@@ -72,6 +72,10 @@ fn brightness(png: &Path) -> f64 {
     img.pixels().map(|p| f64::from(p.0[0])).sum::<f64>() / f64::from(img.width() * img.height())
 }
 
+/// Serialize tests that start libretro sessions, since Chanoma's host keeps
+/// a single process-global active callback pointer.
+static CORE_SESSION: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Play `rom` with `core` for a moment with `held` pressed, keep where it
 /// was left, and say how bright its last frame was.
 fn play(core: &Path, rom: &Path, dir: &Path, resume: bool, held: u32) -> (f64, bool) {
@@ -253,12 +257,6 @@ fn game_boy_cores_play_hear_the_controller_and_carry_on() {
 /// film, its title), then Start and the confirm button pressed through the
 /// rest. Each stage's picture is kept in `out` and its brightness printed.
 /// The games that didn't start come back.
-/// Serialize tests that start libretro sessions, since Chanoma's host keeps
-/// a single process-global active callback pointer.
-static CORE_SESSION: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-/// Play each game listed in `list` through `stages` starts and stops,
-/// keeping screenshots and saved states under `out`.
 fn play_listed(
     core: &Path,
     system: &str,
@@ -460,189 +458,12 @@ fn dreamcast_games_play_and_carry_on() {
     assert!(failed.is_empty(), "these didn't start: {failed:?}");
 }
 
-/// A core's entry points with its runs, and the sound it gives on the way
-/// to Chanoma's, counted against the core's active AV timing. The sound says
-/// how long the console played: its rate is the console's clock, whatever
-/// the frontend's.
-mod counted {
-    use std::ffi::{c_uint, c_void};
-    use std::sync::OnceLock;
-    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-
-    use aizome_chanoma::retro::ffi::{
-        Api, RETRO_ENVIRONMENT_SET_SYSTEM_AV_INFO, retro_audio_sample_batch_t, retro_audio_sample_t,
-        retro_environment_t, retro_system_av_info, retro_video_refresh_t,
-    };
-
-    const DEFAULT_FPS: f64 = 59.94;
-    const DEFAULT_RATE: f64 = 44_100.0;
-
-    static CORE: OnceLock<Api> = OnceLock::new();
-    static CHANOMAS_ENV: AtomicUsize = AtomicUsize::new(0);
-    static CHANOMAS_BATCH: AtomicUsize = AtomicUsize::new(0);
-    static CHANOMAS_SAMPLE: AtomicUsize = AtomicUsize::new(0);
-    static CHANOMAS_VIDEO: AtomicUsize = AtomicUsize::new(0);
-    static FPS_BITS: AtomicU64 = AtomicU64::new(DEFAULT_FPS.to_bits());
-    static RATE_BITS: AtomicU64 = AtomicU64::new(DEFAULT_RATE.to_bits());
-    pub static RUNS: AtomicU64 = AtomicU64::new(0);
-    /// Stereo frames of sound.
-    pub static FRAMES: AtomicU64 = AtomicU64::new(0);
-    /// Accumulated console vblanks × 1_000_000 using each run's active AV timing.
-    pub static VBLANKS_MICRO: AtomicU64 = AtomicU64::new(0);
-    /// Accumulated console audio time in nanoseconds using each run's active sample rate.
-    pub static CONSOLE_NANOS: AtomicU64 = AtomicU64::new(0);
-    /// Highest single-run vblank ratio × 1_000 since last reset.
-    pub static MOST_VBLANKS_MILLI: AtomicU64 = AtomicU64::new(0);
-    /// Runs that emitted more than one vblank's audio allowance (> 1.15 vblanks) since last reset.
-    pub static OVER_VBLANK: AtomicU64 = AtomicU64::new(0);
-    /// Nanoseconds spent in runs, not counting Chanoma taking their frames
-    /// (`HANDING`), and the longest one since last taken.
-    pub static BUSY: AtomicU64 = AtomicU64::new(0);
-    pub static LONGEST: AtomicU64 = AtomicU64::new(0);
-    /// Runs longer than a vblank (the time Chanoma gives one) since last taken.
-    pub static LATE: AtomicU64 = AtomicU64::new(0);
-    /// Nanoseconds spent in Chanoma taking frames. With no compositor (tests),
-    /// it reads each back, which waits for the GPU to finish drawing it;
-    /// shared with the compositor, a frame is a copy the GPU does later.
-    pub static HANDING: AtomicU64 = AtomicU64::new(0);
-
-    /// `core`'s, counted: one core for the process.
-    pub fn api(core: Api) -> Api {
-        let core = *CORE.get_or_init(|| core);
-        Api {
-            set_environment,
-            get_system_av_info,
-            run,
-            set_audio_sample_batch,
-            set_audio_sample,
-            set_video_refresh,
-            ..core
-        }
-    }
-
-    pub fn reset_timing() {
-        FPS_BITS.store(DEFAULT_FPS.to_bits(), Ordering::Relaxed);
-        RATE_BITS.store(DEFAULT_RATE.to_bits(), Ordering::Relaxed);
-    }
-
-    fn record_av_info(info: &retro_system_av_info) {
-        if info.timing.fps.is_finite() && info.timing.fps > 0.0 {
-            FPS_BITS.store(info.timing.fps.to_bits(), Ordering::Relaxed);
-        }
-        if info.timing.sample_rate.is_finite() && info.timing.sample_rate > 0.0 {
-            RATE_BITS.store(info.timing.sample_rate.to_bits(), Ordering::Relaxed);
-        }
-    }
-
-    fn core() -> &'static Api {
-        CORE.get().expect("a core")
-    }
-
-    unsafe extern "C" fn set_environment(chanomas: retro_environment_t) {
-        CHANOMAS_ENV.store(chanomas as usize, Ordering::Release);
-        // SAFETY: as above.
-        unsafe { (core().set_environment)(environment) };
-    }
-
-    unsafe extern "C" fn environment(cmd: c_uint, data: *mut c_void) -> bool {
-        // SAFETY: Chanoma's callback, kept above before the core had ours.
-        let ok = unsafe {
-            let chanomas: retro_environment_t = std::mem::transmute(CHANOMAS_ENV.load(Ordering::Acquire));
-            chanomas(cmd, data)
-        };
-        if ok && cmd == RETRO_ENVIRONMENT_SET_SYSTEM_AV_INFO && !data.is_null() {
-            // SAFETY: libretro guarantees `data` points to `retro_system_av_info` for this command.
-            record_av_info(unsafe { &*(data as *const retro_system_av_info) });
-        }
-        ok
-    }
-
-    unsafe extern "C" fn get_system_av_info(info: *mut retro_system_av_info) {
-        // SAFETY: forwards libretro's call to the wrapped core.
-        unsafe { (core().get_system_av_info)(info) };
-        if !info.is_null() {
-            // SAFETY: initialized by the wrapped core above.
-            record_av_info(unsafe { &*info });
-        }
-    }
-
-    unsafe extern "C" fn run() {
-        let (before, handing, since) =
-            (FRAMES.load(Ordering::Relaxed), HANDING.load(Ordering::Relaxed), std::time::Instant::now());
-        // SAFETY: the core's own, called as Chanoma called it.
-        unsafe { (core().run)() };
-        let took = since.elapsed().as_nanos() as u64 - (HANDING.load(Ordering::Relaxed) - handing);
-        let emitted = FRAMES.load(Ordering::Relaxed) - before;
-        let fps = f64::from_bits(FPS_BITS.load(Ordering::Relaxed));
-        let rate = f64::from_bits(RATE_BITS.load(Ordering::Relaxed));
-        let expected = rate / fps;
-        let vblanks = emitted as f64 / expected;
-        RUNS.fetch_add(1, Ordering::Relaxed);
-        VBLANKS_MICRO.fetch_add((vblanks * 1_000_000.0).round() as u64, Ordering::Relaxed);
-        CONSOLE_NANOS.fetch_add(((emitted as f64 / rate) * 1e9).round() as u64, Ordering::Relaxed);
-        MOST_VBLANKS_MILLI.fetch_max((vblanks * 1000.0).round() as u64, Ordering::Relaxed);
-        if vblanks > 1.15 {
-            OVER_VBLANK.fetch_add(1, Ordering::Relaxed);
-        }
-        BUSY.fetch_add(took, Ordering::Relaxed);
-        LONGEST.fetch_max(took, Ordering::Relaxed);
-        if took > (1_000_000_000.0 / fps) as u64 {
-            LATE.fetch_add(1, Ordering::Relaxed);
-        }
-    }
-
-    unsafe extern "C" fn set_video_refresh(chanomas: retro_video_refresh_t) {
-        CHANOMAS_VIDEO.store(chanomas as usize, Ordering::Release);
-        // SAFETY: as above.
-        unsafe { (core().set_video_refresh)(video) };
-    }
-
-    unsafe extern "C" fn video(data: *const std::ffi::c_void, width: u32, height: u32, pitch: usize) {
-        let since = std::time::Instant::now();
-        // SAFETY: Chanoma's callback, kept above before the core had ours.
-        unsafe {
-            let chanomas: retro_video_refresh_t = std::mem::transmute(CHANOMAS_VIDEO.load(Ordering::Acquire));
-            chanomas(data, width, height, pitch)
-        }
-        HANDING.fetch_add(since.elapsed().as_nanos() as u64, Ordering::Relaxed);
-    }
-
-    unsafe extern "C" fn set_audio_sample_batch(chanomas: retro_audio_sample_batch_t) {
-        CHANOMAS_BATCH.store(chanomas as usize, Ordering::Release);
-        // SAFETY: as above.
-        unsafe { (core().set_audio_sample_batch)(batch) };
-    }
-
-    unsafe extern "C" fn set_audio_sample(chanomas: retro_audio_sample_t) {
-        CHANOMAS_SAMPLE.store(chanomas as usize, Ordering::Release);
-        // SAFETY: as above.
-        unsafe { (core().set_audio_sample)(sample) };
-    }
-
-    unsafe extern "C" fn batch(data: *const i16, frames: usize) -> usize {
-        FRAMES.fetch_add(frames as u64, Ordering::Relaxed);
-        // SAFETY: Chanoma's callback, kept above before the core had ours.
-        unsafe {
-            let chanomas: retro_audio_sample_batch_t = std::mem::transmute(CHANOMAS_BATCH.load(Ordering::Acquire));
-            chanomas(data, frames)
-        }
-    }
-
-    unsafe extern "C" fn sample(left: i16, right: i16) {
-        FRAMES.fetch_add(1, Ordering::Relaxed);
-        // SAFETY: as above.
-        unsafe {
-            let chanomas: retro_audio_sample_t = std::mem::transmute(CHANOMAS_SAMPLE.load(Ordering::Acquire));
-            chanomas(left, right)
-        }
-    }
-}
-
 /// Dreamcast games keep the console's pace as Chanoma plays them: each run
-/// of the core is one vblank of the console's (its sound, at 44,100 a
-/// second, a 59.94th of a second's worth), and the console's seconds go by
-/// as the clock's. Flycast's runs otherwise lasted until the game next
-/// drew, and a game drawing at 30 frames a second played twice as fast.
+/// of the core is one vblank of the console's (its sound matching one
+/// vblank at the core's active refresh and sample rates), and the console's
+/// seconds go by as the clock's. Flycast's runs otherwise lasted until the
+/// game next drew, and a game drawing at 30 frames a second played twice as
+/// fast.
 ///
 /// Each game listed (as for `dreamcast_games_play_and_carry_on`) carries on
 /// from where that test left it in `CHANOMA_TEST_DC_OUT` (or starts), with
@@ -651,8 +472,23 @@ mod counted {
 #[test]
 #[ignore = "needs CHANOMA_TEST_CORES, CHANOMA_TEST_DC_* and OpenGL"]
 fn dreamcast_games_keep_the_consoles_pace() {
-    use std::sync::atomic::Ordering::Relaxed;
+    use std::sync::Mutex;
     use std::time::Instant;
+
+    #[derive(Default)]
+    struct Pace {
+        recording: bool,
+        runs: u64,
+        vblanks: f64,
+        console_secs: f64,
+        least_vblanks: Option<f64>,
+        most_vblanks: f64,
+        off_runs: u64,
+        busy: Duration,
+        longest: Duration,
+        late: u64,
+        handing: Duration,
+    }
 
     let Some(list) = std::env::var_os("CHANOMA_TEST_DC_GAMES").map(PathBuf::from) else {
         return;
@@ -668,23 +504,19 @@ fn dreamcast_games_keep_the_consoles_pace() {
     let seconds: u64 = std::env::var("CHANOMA_TEST_DC_SECONDS").ok().and_then(|s| s.parse().ok()).unwrap_or(12);
     let _ = env_logger::builder().is_test(true).filter_level(log::LevelFilter::Warn).try_init();
     let system = aizome_chanoma::library::system("dreamcast").unwrap();
-    let path = dir.join("flycast_libretro.so");
-    // SAFETY: Flycast's library, kept loaded to the end.
-    let lib = unsafe { libloading::Library::new(&path) }.unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-    let api = counted::api(unsafe { aizome_chanoma::retro::ffi::Api::of(&lib) }.unwrap());
+    let core = dir.join("flycast_libretro.so");
     let mut off = Vec::new();
     let mut measured = 0usize;
     let games = std::fs::read_to_string(list).unwrap();
     for game in games.lines().map(str::trim).filter(|l| !l.is_empty()) {
         measured += 1;
-        counted::reset_timing();
         let game = Path::new(game);
         let name = game.file_stem().unwrap().to_string_lossy().into_owned();
         let here = out.join(&name);
         std::fs::create_dir_all(&here).unwrap();
         let pads = Arc::new(Shared::default());
         let launch = Launch {
-            core: CoreSource::Api(api),
+            core: CoreSource::Library(core.clone()),
             game: game.to_owned(),
             save_ram: here.join("game.srm"),
             legacy_key: None,
@@ -706,9 +538,44 @@ fn dreamcast_games_keep_the_consoles_pace() {
             extensions: system.extensions,
         };
         let (tx, rx) = mpsc::channel();
-        let session = Session::start(launch, None, pads.clone(), None, move |e| {
-            let _ = tx.send(e);
-        });
+        let pace = Arc::new(Mutex::new(Pace::default()));
+        let measure = pace.clone();
+        let session = Session::start_observed(
+            launch,
+            None,
+            pads.clone(),
+            None,
+            move |e| {
+                let _ = tx.send(e);
+            },
+            move |run| {
+                let mut p = measure.lock().unwrap_or_else(|e| e.into_inner());
+                if !p.recording {
+                    return;
+                }
+                p.runs += 1;
+                let busy = run.elapsed.saturating_sub(run.video);
+                p.busy += busy;
+                p.longest = p.longest.max(busy);
+                p.handing += run.video;
+                if !run.fps.is_finite() || run.fps <= 0.0 || !run.sample_rate.is_finite() || run.sample_rate <= 0.0 {
+                    p.off_runs += 1;
+                    return;
+                }
+                let expected = run.sample_rate / run.fps;
+                let vblanks = run.audio_frames as f64 / expected;
+                p.vblanks += vblanks;
+                p.console_secs += run.audio_frames as f64 / run.sample_rate;
+                p.least_vblanks = Some(p.least_vblanks.map_or(vblanks, |m| m.min(vblanks)));
+                p.most_vblanks = p.most_vblanks.max(vblanks);
+                if !(0.80..=1.20).contains(&vblanks) {
+                    p.off_runs += 1;
+                }
+                if Duration::try_from_secs_f64(1.0 / run.fps).is_ok_and(|budget| busy > budget) {
+                    p.late += 1;
+                }
+            },
+        );
         match rx.recv_timeout(Duration::from_secs(30)) {
             Ok(Event::Started { .. }) => {}
             other => panic!("{name} didn't start: {other:?}"),
@@ -723,42 +590,36 @@ fn dreamcast_games_keep_the_consoles_pace() {
             }
         };
         press(&pads, 4);
-        let (runs, vblanks_micro, console_nanos, since) = (
-            counted::RUNS.load(Relaxed),
-            counted::VBLANKS_MICRO.load(Relaxed),
-            counted::CONSOLE_NANOS.load(Relaxed),
-            Instant::now(),
-        );
-        let busy = counted::BUSY.load(Relaxed);
-        let handing = counted::HANDING.load(Relaxed);
-        counted::MOST_VBLANKS_MILLI.store(0, Relaxed);
-        counted::OVER_VBLANK.store(0, Relaxed);
-        counted::LONGEST.store(0, Relaxed);
-        counted::LATE.store(0, Relaxed);
+        let since = {
+            let mut guard = pace.lock().unwrap_or_else(|e| e.into_inner());
+            guard.recording = true;
+            Instant::now()
+        };
         press(&pads, seconds);
-        let runs = counted::RUNS.load(Relaxed) - runs;
-        let vblanks = (counted::VBLANKS_MICRO.load(Relaxed) - vblanks_micro) as f64 / 1_000_000.0;
-        let console_secs = (counted::CONSOLE_NANOS.load(Relaxed) - console_nanos) as f64 / 1e9;
-        let wall = since.elapsed().as_secs_f64();
-        let most = counted::MOST_VBLANKS_MILLI.load(Relaxed) as f64 / 1000.0;
-        let over_vblank = counted::OVER_VBLANK.load(Relaxed);
-        let busy = (counted::BUSY.load(Relaxed) - busy) as f64 / 1e6 / runs.max(1) as f64;
-        let handing = (counted::HANDING.load(Relaxed) - handing) as f64 / 1e6 / runs.max(1) as f64;
-        let longest = counted::LONGEST.load(Relaxed) as f64 / 1e6;
-        let late = counted::LATE.load(Relaxed);
+        let (wall, p) = {
+            let mut guard = pace.lock().unwrap_or_else(|e| e.into_inner());
+            guard.recording = false;
+            (since.elapsed().as_secs_f64(), std::mem::take(&mut *guard))
+        };
         session.stop(false);
         for event in rx.try_iter() {
             assert!(!matches!(event, Event::Failed(_) | Event::Stopped(_)), "{name}: {event:?}");
         }
-        let per_run = vblanks / runs.max(1) as f64;
-        let pace = console_secs / wall;
+        let per_run = p.vblanks / p.runs.max(1) as f64;
+        let speed = p.console_secs / wall;
+        let least = p.least_vblanks.unwrap_or(0.0);
+        let most = p.most_vblanks;
+        let busy = p.busy.as_secs_f64() * 1e3 / p.runs.max(1) as f64;
+        let longest = p.longest.as_secs_f64() * 1e3;
+        let handing = p.handing.as_secs_f64() * 1e3 / p.runs.max(1) as f64;
         println!(
-            "{name}: {per_run:.3} vblanks a run (at most {most:.2}, {over_vblank} over 1.15), \
-             {pace:.3} × the clock, {runs} runs in {wall:.1} s, \
-             {busy:.1} ms in each (the longest {longest:.1}, {late} longer than a vblank), \
-             and {handing:.1} ms taking its frame"
+            "{name}: {per_run:.3} vblanks a run ({least:.2}..={most:.2}, {} outside 0.80..=1.20), \
+             {speed:.3} × the clock, {} runs in {wall:.1} s, \
+             {busy:.1} ms in each (the longest {longest:.1}, {} longer than a vblank), \
+             and {handing:.1} ms taking its frame",
+            p.off_runs, p.runs, p.late,
         );
-        if runs == 0 || !(0.98..=1.02).contains(&per_run) || !(0.95..=1.05).contains(&pace) || over_vblank > 0 {
+        if p.runs == 0 || !(0.98..=1.02).contains(&per_run) || !(0.95..=1.05).contains(&speed) || p.off_runs > 0 {
             off.push(name);
         }
     }
