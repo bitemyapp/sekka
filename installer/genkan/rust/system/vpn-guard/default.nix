@@ -122,6 +122,7 @@ in
         description = "Clear Sekka VPN guard routing rules when leaving a guarded generation";
         wantedBy = [ "multi-user.target" ];
         before = [ "NetworkManager.service" ];
+        unitConfig.PropagatesStopTo = [ "NetworkManager.service" ];
         restartIfChanged = false;
         reloadIfChanged = false;
         serviceConfig = {

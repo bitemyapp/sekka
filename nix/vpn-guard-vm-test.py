@@ -71,15 +71,15 @@ def private_network_answers(node) -> None:
 
 def blocking(family: str) -> str:
     return (
-        f"(ip {family} rule show priority {PASS_RULE} protocol {RULE_PROTO} | grep suppress_prefixlength >/dev/null)"
-        f" && (ip {family} rule show priority {BLOCK_RULE} protocol {RULE_PROTO} | grep unreachable >/dev/null)"
+        f"(ip {family} rule show priority {PASS_RULE} | grep -qE 'suppress_prefixlength 0.*proto {RULE_PROTO}')"
+        f" && (ip {family} rule show priority {BLOCK_RULE} | grep -qE 'unreachable.*proto {RULE_PROTO}')"
     )
 
 
 def open_policy(family: str) -> str:
     return (
-        f"! (ip {family} rule show priority {PASS_RULE} protocol {RULE_PROTO} | grep . >/dev/null)"
-        f" && ! (ip {family} rule show priority {BLOCK_RULE} protocol {RULE_PROTO} | grep . >/dev/null)"
+        f"! (ip {family} rule show priority {PASS_RULE} | grep -q 'proto {RULE_PROTO}')"
+        f" && ! (ip {family} rule show priority {BLOCK_RULE} | grep -q 'proto {RULE_PROTO}')"
     )
 
 
@@ -524,14 +524,32 @@ with subtest("Edge cases: ipv6.method=disabled with ::/0, ip6-auto-default-route
 with subtest("Departure cleanup clears protocol-197 rules when switching to a NetworkManager-disabled generation"):
     guarded.succeed("nmcli connection up GLADOS")
     wait_policy("open", "blocked")
-    switch(f"{base}/specialisation/noNetworkManager")
+    cursor = guarded.succeed("journalctl -n 1 --show-cursor -o cat | sed -n 's/^-- cursor: //p'").strip()
+    # Removing NetworkManager changes the boot environment, so Yukimi's live-switch
+    # safety check intentionally refuses it without NIXOS_NO_CHECK=1.
+    guarded.succeed(f"NIXOS_NO_CHECK=1 {base}/specialisation/noNetworkManager/bin/switch-to-configuration test")
+    stop_log = guarded.succeed(
+        f"journalctl --after-cursor={shlex.quote(cursor)} -u NetworkManager.service -u sekka-vpn-guard-cleanup.service -o cat"
+    )
+    nm_pos = stop_log.find("Stopped Network Manager.")
+    cleanup_pos = stop_log.find("Stopping Clear Sekka VPN guard routing rules")
+    expect(
+        0 <= nm_pos < cleanup_pos,
+        f"cleanup did not run after NetworkManager exited: nm_pos={nm_pos}, cleanup_pos={cleanup_pos}, log={stop_log!r}",
+    )
     if not expect(policy_is("open", "open"), "switching to a generation without NetworkManager left the block"):
         clear_stale_block()
-    switch(base)
+    guarded.succeed(f"NIXOS_NO_CHECK=1 {base}/bin/switch-to-configuration test")
     guarded.wait_until_succeeds("systemctl is-active NetworkManager.service", timeout=60)
     guarded.wait_until_succeeds("ip -4 route show default | grep -q eth1", timeout=60)
     guarded.wait_until_succeeds("ip -6 route show default | grep -q eth1", timeout=60)
-    guarded.execute("nmcli connection down GLADOS")
+    # NetworkManager starting fresh may autoconnect earlier WireGuard profiles
+    # (such as WHEATLEY or CAROLINE); bring all active tunnels down cleanly.
+    guarded.succeed(
+        "nmcli -t -f NAME,TYPE connection show --active"
+        " | awk -F: '$2==\"wireguard\"{print $1}'"
+        " | xargs -r -n1 nmcli connection down"
+    )
     wait_policy("open", "open")
 
 with subtest("Unrelated administrator routing rules at 31799, 31800 and 31801 survive Sekka cleanup"):
@@ -547,7 +565,11 @@ with subtest("Unrelated administrator routing rules at 31799, 31800 and 31801 su
     guarded.succeed(f"{base}/bin/switch-to-configuration test")
     for prio, prefix in ((TRUSTED_RULE, "198.51.100.1/32"), (PASS_RULE, "198.51.100.2/32"), (BLOCK_RULE, "198.51.100.3/32")):
         guarded.succeed(f"ip -4 rule del priority {prio} to {prefix} lookup main")
-    guarded.succeed("nmcli connection down GLADOS")
+    guarded.succeed(
+        "nmcli -t -f NAME,TYPE connection show --active"
+        " | awk -F: '$2==\"wireguard\"{print $1}'"
+        " | xargs -r -n1 nmcli connection down"
+    )
     wait_policy("open", "open")
 
 
