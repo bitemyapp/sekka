@@ -25,10 +25,12 @@
 #   routes added by hand; and reaches a trusted prefix through the router;
 # - keeps a tunnel whose far end is in the blocked family working through a
 #   fresh handshake, by the mark NetworkManager gives every tunnel's packets,
-#   with two tunnels that carry one family each up at once;
+#   with two tunnels that carry one family each up at once, and a split
+#   tunnel's too;
 # - counts a tunnel as full only when its AllowedIPs has a /0, as
 #   NetworkManager's default route does, and follows a profile edit once
-#   NetworkManager applies it;
+#   NetworkManager applies it; installs no /0 for a family whose IP method is
+#   disabled;
 # - lifts the block when the tunnel goes down or fails after its pre-up, and
 #   never sets it for a tunnel that carries both families;
 # - is untouched by NixOS's nftables service flushing the whole ruleset, by

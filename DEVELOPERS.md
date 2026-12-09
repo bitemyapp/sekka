@@ -3299,15 +3299,19 @@ For each family whose AllowedIPs include a /0, and whose
 already puts the tunnel's default route in a table of its own and adds two
 routing rules at an even priority P from 30768 to 31766: `lookup main
 suppress_prefixlength 0`, then at P+1 `not fwmark F lookup F`, where F also
-marks the tunnel's own encrypted packets. The patch adds, for a family left
-at its defaults with no /0 while the other family has that pair:
+marks the tunnel's own encrypted packets. While the other family has that
+pair, the patch adds this for a family the tunnel does not carry, unless the
+profile keeps that family on the physical network (its auto-default-route
+`no`, or its never-default):
 
 ```
 31800:  from all lookup main suppress_prefixlength 0
 31801:  from all fwmark 0 unreachable
 ```
 
-and the same `nm-wg-<iface>` nftables table NetworkManager gives the carried
+The patch also gives every WireGuard tunnel a mark, split tunnels included
+(NetworkManager's automatic one unless `wireguard.fwmark` sets one), and in
+both families the `nm-wg-<iface>` nftables table NetworkManager gives a carried
 family, which copies the tunnel's mark into conntrack on the way out and back
 onto replies.
 
@@ -3317,15 +3321,20 @@ What follows from that:
   that family's default route. Halves (`0.0.0.0/1, 128.0.0.0/1`) and lists
   that leave out private ranges are split tunnels. Setting a family's
   auto-default-route to `no`, or its never-default, keeps that family on the
-  physical network.
+  physical network. A family with a /0 whose IP method is disabled, as in a
+  wg-quick file with addresses in one family that lists both /0s, is not
+  carried; the patch leaves out its /0 route, which in the main table at the
+  tunnel's metric would send every tunnel's own packets into this one.
 - Routes more specific than a default still apply in the blocked family, as
   they do in the carried one: the LAN's on-link prefixes, private or global,
   VM and container bridges, other tunnels, and routes added by hand or by the
   network (DHCP option 121, router advertisement route options). The last
   are the injected-route exposure the carried family already has.
-- Marked packets pass: every WireGuard tunnel's own, so two tunnels that each
-  carry one family work together, and a tunnel's server can be reached over
-  the family it does not carry. Replies to those packets get the mark back
+- Marked packets pass: every WireGuard tunnel's own, split tunnels' too, so
+  two tunnels that each carry one family work together, and any tunnel's
+  server can be reached over a family a full tunnel blocks. In a family a
+  tunnel carries, another tunnel's mark differs from its own, so that
+  tunnel's packets still go through it. Replies to those packets get the mark back
   from conntrack, and the module sets `net.ipv4.conf.all.src_valid_mark = 1`,
   as wg-quick does, so the kernel's reverse-path check looks their source up
   with it. Without that, a reply to an IPv6-only tunnel's IPv4 packets meets
@@ -3369,7 +3378,8 @@ through a router; an on-link LAN host passes on its own. The list is validated
 while building the system.
 
 Not covered: tunnels made outside NetworkManager (`wg-quick`, systemd-networkd),
-NetworkManager's VPN plugins (OpenVPN, IPsec and so on), earlier administrator
+NetworkManager's VPN plugins (OpenVPN, IPsec and so on; their own packets carry
+no mark, so one whose server is in the blocked family can be refused), earlier administrator
 policy rules with priority below 31800, restoring NetworkManager's own
 `nm-wg-*` conntrack tables after an explicit `nft flush ruleset` on an
 IPv6-only tunnel over IPv4, and inbound peer-initiated roaming handshakes from
@@ -3379,9 +3389,10 @@ policy.
 From the root flake, run `nix build .#checks.x86_64-linux.vpn-guard-vm`. The
 component VM imports real NetworkManager profiles and checks the address a
 dual-stack web server sees and the order getaddrinfo returns. It runs fresh
-handshakes at two endpoints, two single-family tunnels at once, a profile
-edit applied by reconnecting and by reapply, and a stopped and a failed
-activation after pre-up. It covers nftables flushes, a paused and a restarted
+handshakes at two endpoints, two single-family tunnels at once, a split
+tunnel reaching its server over the blocked family, profiles with addresses
+in one family that list both /0s, a profile edit applied by reconnecting and
+by reapply, and a stopped and a failed activation after pre-up. It covers nftables flushes, a paused and a restarted
 NetworkManager, and switches between enabled, trusted, disabled and nftables
 generations with a tunnel connected. It uses disposable wired guests and a
 local test VPN.

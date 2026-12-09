@@ -369,6 +369,26 @@ with subtest("A split profile listing an address alone beside a full tunnel leav
     arrives_from(guarded, ONLY6, guarded_own)
     guarded.succeed("nmcli connection down SINGLE")
 
+with subtest("A split tunnel whose server is in the refused family still reaches it"):
+    # NetworkManager gives every tunnel a mark, split ones too, so a split
+    # tunnel's own packets pass the block another tunnel sets, and replies to
+    # them get the mark back from conntrack for the reverse-path filter.
+    guarded.succeed("nmcli connection up GLADOS")
+    wait_policy("open", "blocked")
+    connect("RATTMANN", "192.168.201.2/32", "192.168.201.1", "192.168.201.1/32", 51822, endpoint=f"[{VPN6}]")
+    assert guarded.succeed("wg show RATTMANN fwmark").strip() != "off"
+    print(guarded.succeed("nft list table ip6 nm-wg-RATTMANN"))
+    guarded.wait_until_succeeds("ping -4 -c 1 -W 2 192.168.201.1", timeout=30)
+    fields = guarded.succeed("wg show RATTMANN latest-handshakes").split()
+    assert len(fields) == 2 and fields[0] == server_pub and int(fields[1]) > 0, fields
+    assert guarded.succeed("wg show RATTMANN endpoints").split() == [server_pub, f"[{VPN6}]:51822"]
+    # The block itself is unchanged for everything else.
+    refused_at_once(guarded, ONLY6)
+    arrives_from(guarded, ONLY4, [VPN4])
+    guarded.succeed("nmcli connection delete RATTMANN", "nmcli connection down GLADOS")
+    wait_policy("open", "open")
+    arrives_from(guarded, ONLY6, guarded_own)
+
 with subtest("nftables flushing the whole ruleset leaves the block alone"):
     guarded.succeed("nmcli connection up GLADOS")
     wait_policy("open", "blocked")
@@ -484,7 +504,7 @@ with subtest("A profile edit counts once NetworkManager applies it"):
     guarded.succeed("nmcli connection down CAROLINE")
     wait_policy("open", "open")
 
-with subtest("Edge cases: ipv6.method=disabled with ::/0, ip6-auto-default-route=yes without ::/0, never-default=yes, and peer-routes=no"):
+with subtest("Edge cases: one IP method disabled with both /0s, ip6-auto-default-route=yes without ::/0, never-default=yes, and peer-routes=no"):
     # wg-quick file with IPv4 Address only and both 0.0.0.0/0, ::/0 imports with
     # ipv6.method=disabled; Linux rejects ::/0 on the disabled WG link, so IPv6
     # is uncarried and must still be blocked.
@@ -495,6 +515,22 @@ with subtest("Edge cases: ipv6.method=disabled with ::/0, ip6-auto-default-route
     guarded.succeed("nmcli connection down V4ONLYBOTH")
     wait_policy("open", "open")
     guarded.succeed("nmcli connection delete V4ONLYBOTH")
+
+    # The mirror imports with ipv4.method=disabled, and Linux does take an
+    # IPv4 route on that link. The refused family's 0.0.0.0/0 must be left
+    # out: in the main table, at the tunnel's metric, it would carry the
+    # tunnel's own packets to its IPv4 server back into the tunnel.
+    connect("V6ONLYBOTH", "fd00:200::2/128", "fd00:200::1", "0.0.0.0/0, ::/0", 51821)
+    wait_policy("blocked", "open")
+    routes = guarded.succeed("ip -4 route show table all dev V6ONLYBOTH")
+    assert not any(line.startswith("default") for line in routes.splitlines()), routes
+    arrives_from(guarded, ONLY6, [VPN6])
+    refused_at_once(guarded, ONLY4)
+    fields = guarded.succeed("wg show V6ONLYBOTH latest-handshakes").split()
+    assert len(fields) == 2 and int(fields[1]) > 0, fields
+    guarded.succeed("nmcli connection down V6ONLYBOTH")
+    wait_policy("open", "open")
+    guarded.succeed("nmcli connection delete V6ONLYBOTH")
 
     connect("FLAGONLY", "192.168.201.2/32, fd00:201::2/128", "192.168.201.1", "0.0.0.0/0", 51822, up=False)
     guarded.succeed("nmcli connection modify FLAGONLY wireguard.ip6-auto-default-route yes")
@@ -584,8 +620,11 @@ def everything_but(*left_out: str) -> str:
 with subtest("A list that leaves out private ranges is a split tunnel, as NetworkManager routes it"):
     public = everything_but("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", f"{VPN4}/32")
     connect("ATLAS", "192.168.200.2/32", "192.168.200.1", public, 51820)
-    # Without a /0 NetworkManager sets up no default route and no mark.
-    assert guarded.succeed("wg show ATLAS fwmark").strip() == "off"
+    # Without a /0 NetworkManager sets up no default route. The tunnel still
+    # has a mark, as every tunnel does, so that its own packets pass a block.
+    assert guarded.succeed("wg show ATLAS fwmark").strip() != "off"
+    routes = guarded.succeed("ip -4 route show table all dev ATLAS")
+    assert not any(line.startswith("default") for line in routes.splitlines()), routes
     wait_policy("open", "open")
     arrives_from(guarded, ONLY4, [VPN4])
     arrives_from(guarded, ONLY6, guarded_own)
@@ -593,7 +632,7 @@ with subtest("A list that leaves out private ranges is a split tunnel, as Networ
 
 with subtest("Halves of IPv4 are a split tunnel too, and reach their server over IPv6"):
     connect("PBODY", "192.168.200.2/32", "192.168.200.1", "0.0.0.0/1, 128.0.0.0/1", 51820, endpoint=f"[{VPN6}]")
-    assert guarded.succeed("wg show PBODY fwmark").strip() == "off"
+    assert guarded.succeed("wg show PBODY fwmark").strip() != "off"
     wait_policy("open", "open")
     arrives_from(guarded, ONLY4, [VPN4])
     arrives_from(guarded, ONLY6, guarded_own)
