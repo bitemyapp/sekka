@@ -408,7 +408,7 @@ Every in-scope file was audited.
 | AZN-12 | Login screen session handoff and X11 session teardown | Low |  | implicit | `desktop/aizome/nix/greeter.nix:26` |
 | [AZN-13](implicit-state-machines/aizome-small-nix.md#azn-13) | Time-zone ownership across activations (saved zone file and `/etc/localtime` link) | High | [confirmed](implicit-state-machines/reproductions.md#azn-13) | implicit | `desktop/aizome/nix/module.nix:261` |
 | AZN-14 | Per-login re-arming of session user units from persisted opt-ins | Low |  | implicit | `desktop/aizome/nix/module.nix:305` |
-| AZN-15 | (test harness) ScreenCast portal client: request/Response chain, frame count, and a live reader paused while Aizome holds the first frame, then timed on a repaint | Low |  | implicit | `desktop/aizome/nix/screencast-check.py:84` |
+| AZN-15 | (test harness) ScreenCast portal client: request/Response chain, frame count, and a live reader paused while Aizome holds the first frame, then timed on a repaint | Low |  | implicit | `desktop/aizome/nix/screencast-check.py:94` |
 | AZN-16 | (test harness) real user manager with gated stand-in compositor (launcher systemd test) | Low |  | implicit | `desktop/aizome/nix/session-launcher-systemd-test.py:41` |
 | AZN-17 | (test harness) fake systemctl driven by marker files (launcher unit test) | Low |  | implicit | `desktop/aizome/nix/session-launcher-test.py:15` |
 | AZN-18 | (test harness) disposable-device fixtures behind VM marker files and case modes | Low |  | implicit | `desktop/aizome/nix/vm-encrypted-volumes-test.py:98` |

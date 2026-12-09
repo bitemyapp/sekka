@@ -54,12 +54,12 @@ let
   # capture in flight finishes through the pause, and its frame is queued
   # on resuming: cancelled, a frame Aizome had already copied was lost, and
   # as Aizome sends a session's later frames only on a change, a static
-  # window stayed blank. That frame is stamped as it's queued: stamped when
-  # it was copied, a consumer syncing to the stamps held the next frame back
-  # as long as the pause lasted. A pause of WirePlumber's suspend timeout
-  # (5 s) or longer still loses the kept frame with its buffer. And the
-  # callers that queue a buffer stop using the cast when queuing destroyed
-  # it (a y-inverted wlr-screencopy frame). The patch is against 0.9.
+  # window stayed blank. That frame is stamped as it's queued, and so is one
+  # whose ready comes only after the resume: stamped when it was copied, a
+  # consumer syncing to the stamps held the next frame back as long as the
+  # pause lasted. A pause of WirePlumber's suspend timeout (5 s) or longer
+  # still loses the kept frame with its buffer. A y-inverted wlr-screencopy
+  # frame is refused as it arrives. The patch is against 0.9.
   xdg-desktop-portal-wlr = pkgs.xdg-desktop-portal-wlr.overrideAttrs (old: {
     patches = (old.patches or [ ]) ++ [ ./xdg-desktop-portal-wlr-captures.patch ];
   });

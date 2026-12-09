@@ -342,7 +342,8 @@ Notes for client authors:
   XRGB8888 and ARGB8888 in every modifier the GPU renders to. A session's
   first frame comes at once with full damage, later ones once its source
   changes (an output drew something, a window's surfaces committed), with
-  damage; frames are upright (`transform` normal). A window's frames hold
+  damage; frames are upright (`transform` normal) and stamped
+  (`presentation_time`) with when Aizome copied them. A window's frames hold
   its surfaces and its popups, without its frame or what covers it, at its
   output's scale, sized to its geometry; the pointer is painted onto
   outputs only (`paint_cursors`). A resize sends new constraints (a frame
@@ -358,7 +359,9 @@ Notes for client authors:
   to the timestamps (GStreamer's `pipewiresrc`) stalled after one frame.
   A capture in flight then runs on, and its frame is queued as the stream
   resumes, stamped then (a buffer not yet captured into is captured into
-  then). Cancelled at the pause, as 0.9.0 does, a frame Aizome had
+  then, and one Aizome refused meanwhile waits for the stream's new
+  buffers); a frame whose `ready` comes only after the resume is stamped
+  as it goes out too. Cancelled at the pause, as 0.9.0 does, a frame Aizome had
   already copied lost its `ready`, the portal captured again on the same session, and as
   only a session's first frame comes at once, a window or screen that
   doesn't change stayed blank until it did. Stamped when Aizome copied
@@ -367,8 +370,10 @@ Notes for client authors:
   idle that long, removing its buffers) still loses the kept frame. The
   session check
   (`nix/vm-test.nix`) makes that pause land while Aizome holds a
-  session's first frame (`aizomectl debug-hold-copy`), reads live, and
-  times a still window's change after a 3 s pause. Where each of the
+  session's first frame (`aizomectl debug-hold-copy`, refused unless the
+  compositor runs with `AIZOME_TEST_IPC=1`, which the check sets), reads
+  live, and times a still window's change after a 3 s pause, with the
+  frame released while paused and after the resume. Where each of the
   patch's commits stands upstream is in `docs/upstream/xdg-desktop-portal-wlr`
   at the repository's root. A
   session that has shown frames for a

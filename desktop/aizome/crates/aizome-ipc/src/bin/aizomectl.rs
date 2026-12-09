@@ -101,7 +101,8 @@ recovery (what Ctrl+Alt+Del opens)
   debug-hold-copy [hold|state|release]
                                 hold the next screen-sharing session's first
                                 frame, copied but not ready, until released
-                                (for tests); says the hold's state
+                                (for tests: the compositor needs
+                                AIZOME_TEST_IPC=1); says the hold's state
 
 input (through the compositor's own paths, for tests and scripts)
   input motion X Y | click [BUTTON] | button BUTTON [down|up]
