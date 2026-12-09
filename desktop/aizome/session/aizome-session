@@ -144,6 +144,12 @@ case "$state" in
     reset_failed() {
       [ "$#" -eq 0 ] || systemctl --user reset-failed "$@"
     }
+    import_environment() {
+      # shellcheck disable=SC2086
+      systemctl --user import-environment $vars || return $?
+      # shellcheck disable=SC2086
+      dbus-update-activation-environment --systemd $vars 2>/dev/null || :
+    }
     wait_pid=
     pending_signal=0
     trap 'cleanup' EXIT
@@ -156,10 +162,7 @@ case "$state" in
     # shellcheck disable=SC2046
     reset_failed $(systemctl --user show --property=ConsistsOf,BoundBy --value \
       graphical-session.target aizome-session.target)
-    # shellcheck disable=SC2086
-    systemctl --user import-environment $vars
-    # shellcheck disable=SC2086
-    dbus-update-activation-environment --systemd $vars 2>/dev/null
+    import_environment || exit 1
     # Should this launcher die where no trap runs (SIGKILL, or a stop
     # timeout during cleanup), the watch ends the session instead. It
     # inherits our record of the variables from the manager, so it starts
@@ -195,6 +198,11 @@ case "$state" in
       restarts=$((restarts + 1))
       echo "aizome-session: Aizome stopped responding; starting it again" >&2
       systemctl --user reset-failed aizome.service
+      # aizome.service's ExecStopPost= removed the compositor's variables from
+      # the user manager, including XDG_CURRENT_DESKTOP, XDG_SESSION_DESKTOP
+      # and XDG_SESSION_TYPE. Re-import the launcher's environment so the
+      # restarted compositor still inherits every key in AIZOME_ENVIRONMENT_KEYS.
+      import_environment || exit 1
     done
     exit "$status"
     ;;

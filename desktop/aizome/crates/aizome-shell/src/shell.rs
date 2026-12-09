@@ -42,6 +42,8 @@ pub enum Msg {
     AppsChanged,
     /// A system service changed.
     Sys,
+    #[cfg(test)]
+    SessionEvent(aizome_sys::power::SessionEvent),
     Meters(Reading),
     /// Keep Awake changed (on, off, or on without its locks).
     Awake(aizome_awake::Status),
@@ -1438,6 +1440,44 @@ impl Shell {
                 tag: IDLE_INHIBITORS_TAG,
                 response: aizome_ipc::Response::IdleInhibitors { inhibitors },
             } => self.idle_inhibitors_changed(inhibitors),
+            IpcEvent::Reply { tag, response }
+                if matches!(
+                    self.lock.sleep_prepare,
+                    crate::lock::SleepPrepare::Waiting { cycle, compositor_pending: true, .. }
+                        if tag == prepare_for_sleep_tag(cycle)
+                ) =>
+            {
+                match response {
+                    aizome_ipc::Response::Ok => {
+                        if let crate::lock::SleepPrepare::Waiting { compositor_pending, .. } =
+                            &mut self.lock.sleep_prepare
+                        {
+                            *compositor_pending = false;
+                        }
+                        self.finish_sleep_prepare();
+                    }
+                    aizome_ipc::Response::Error { message } => {
+                        log::warn!("compositor prepare-for-sleep: {message}");
+                        let permanent = message.starts_with("bad request") || message == "no compositor";
+                        if let crate::lock::SleepPrepare::Waiting { cycle, compositor_pending, retried, .. } =
+                            &mut self.lock.sleep_prepare
+                        {
+                            if !permanent && !*retried {
+                                *retried = true;
+                                let retry_tag = prepare_for_sleep_tag(*cycle);
+                                self.ipc.ask(Request::PrepareForSleep { sleeping: true }, retry_tag);
+                            } else if permanent {
+                                // Old compositor or unreachable IPC: do not stall suspend forever.
+                                *compositor_pending = false;
+                                self.finish_sleep_prepare();
+                            }
+                            // After a second transient failure, keep holding until
+                            // logind's delay expires rather than releasing early.
+                        }
+                    }
+                    _ => {}
+                }
+            }
             IpcEvent::Reply { .. } => {}
         }
     }
@@ -1786,6 +1826,8 @@ impl Program for Shell {
                 self.sync_status_items();
                 self.session_events(cx);
             }
+            #[cfg(test)]
+            Msg::SessionEvent(e) => self.handle_session_event(e, cx),
             Msg::Meters(r) => {
                 self.meters = r;
                 cx.skip_view_refresh();
@@ -2092,6 +2134,11 @@ pub fn app_sel(app_id: &str) -> AppSel {
 const NIGHT_LIGHT_TAG: u64 = 0x4e49_4748;
 const SHARES_TAG: u64 = 0x5348_4152;
 const IDLE_INHIBITORS_TAG: u64 = 0x4944_4c45;
+const PREPARE_FOR_SLEEP_TAG_BASE: u64 = 0x534c_4550 << 32;
+
+const fn prepare_for_sleep_tag(cycle: u32) -> u64 {
+    PREPARE_FOR_SLEEP_TAG_BASE | cycle as u64
+}
 
 pub fn layer(opts: LayerOptions, width: f64, height: f64, title: &str) -> WindowSpec {
     let mut s = WindowSpec::layer(opts, width, height);
@@ -2360,30 +2407,43 @@ impl Shell {
             Some(l) if real_session() => l.take_events(),
             _ => return,
         };
-        use aizome_sys::power::SessionEvent;
         for e in events {
-            match e {
-                SessionEvent::Lock => self.lock(cx),
-                SessionEvent::Unlock => self.unlock(cx),
-                SessionEvent::PrepareForSleep => {
-                    if self.lock_cfg.before_sleep && self.lock.phase == crate::lock::Phase::Unlocked {
-                        self.lock.sleep_pending = true;
-                        self.lock(cx);
-                    } else if let Some(l) = &self.sys.logind {
-                        l.sleep_ready();
-                    }
+            self.handle_session_event(e, cx);
+        }
+    }
+
+    fn handle_session_event(&mut self, event: aizome_sys::power::SessionEvent, cx: &mut Cx<Msg>) {
+        use aizome_sys::power::SessionEvent;
+        match event {
+            SessionEvent::Lock => self.lock(cx),
+            SessionEvent::Unlock => self.unlock(cx),
+            SessionEvent::PrepareForSleep => {
+                self.lock.sleep_cycle = self.lock.sleep_cycle.wrapping_add(1);
+                let cycle = self.lock.sleep_cycle;
+                let lock_required = self.lock_cfg.before_sleep;
+                let compositor_pending = self.ipc.is_connected();
+                self.lock.sleep_prepare =
+                    crate::lock::SleepPrepare::Waiting { cycle, lock_required, compositor_pending, retried: false };
+                if compositor_pending {
+                    self.ipc.ask(Request::PrepareForSleep { sleeping: true }, prepare_for_sleep_tag(cycle));
                 }
-                SessionEvent::Resumed => {
-                    self.sync_screens(cx.outputs(), cx);
-                    // Take the delay again for the next sleep.
-                    if let Some(l) = &self.sys.logind
-                        && let Err(e) = l.take_sleep_delay()
-                    {
-                        log::warn!("logind's sleep delay: {e}");
-                    }
+                if lock_required && self.lock.phase == crate::lock::Phase::Unlocked {
+                    self.lock(cx);
                 }
-                SessionEvent::PrepareForShutdown => {}
+                self.finish_sleep_prepare();
             }
+            SessionEvent::Resumed => {
+                self.lock.sleep_prepare = crate::lock::SleepPrepare::Idle;
+                self.ipc.send(Request::PrepareForSleep { sleeping: false });
+                self.sync_screens(cx.outputs(), cx);
+                // Take the delay again for the next sleep.
+                if let Some(l) = &self.sys.logind
+                    && let Err(e) = l.take_sleep_delay()
+                {
+                    log::warn!("logind's sleep delay: {e}");
+                }
+            }
+            SessionEvent::PrepareForShutdown => {}
         }
     }
 
@@ -2397,8 +2457,10 @@ impl Shell {
                 [home.join(".face"), PathBuf::from(format!("/var/lib/AccountsService/icons/{}", self.user.0))];
             self.user_picture = candidates.iter().find(|p| p.is_file()).and_then(|p| aizome_kit::Image::open(p).ok());
         }
+        // Always hold logind's sleep delay in a real session (even when
+        // locking before sleep is off) so the compositor can extend its
+        // systemd watchdog before systemd-sleep freezes user.slice.
         if real_session()
-            && self.lock_cfg.before_sleep
             && let Some(l) = &self.sys.logind
             && let Err(e) = l.take_sleep_delay()
         {
@@ -2874,5 +2936,84 @@ mod tests {
             sent.contains(&Request::SetDesk { desk: aizome_ipc::DeskSel::Index(2), output: Some("eDP-1".into()) }),
             "{sent:?}"
         );
+    }
+
+    #[test]
+    fn prepare_for_sleep_waits_for_compositor_and_lock_and_resume_restores() {
+        use crate::lock::SleepPrepare;
+        use aizome_sys::power::SessionEvent;
+
+        // With before_sleep disabled, sleep still waits for the compositor's
+        // watchdog acknowledgement before releasing logind's delay, and an
+        // event-socket disconnect does not clear the request-socket wait.
+        let (mut h, requests) = two_displays_shell();
+        h.program_mut().lock_cfg.before_sleep = false;
+        h.send(Msg::SessionEvent(SessionEvent::PrepareForSleep));
+        let tag1 = prepare_for_sleep_tag(1);
+        assert_eq!(requests.try_recv().unwrap(), (Request::PrepareForSleep { sleeping: true }, Some(tag1)));
+        assert_eq!(h.program().lock.phase, crate::lock::Phase::Unlocked);
+        assert_eq!(
+            h.program().lock.sleep_prepare,
+            SleepPrepare::Waiting { cycle: 1, lock_required: false, compositor_pending: true, retried: false }
+        );
+        h.send(Msg::Ipc(IpcEvent::Disconnected));
+        assert_eq!(
+            h.program().lock.sleep_prepare,
+            SleepPrepare::Waiting { cycle: 1, lock_required: false, compositor_pending: true, retried: false }
+        );
+        // A transient error retries once rather than releasing logind's delay early.
+        h.send(Msg::Ipc(IpcEvent::Reply {
+            tag: tag1,
+            response: aizome_ipc::Response::error("failed to extend systemd watchdog: EAGAIN"),
+        }));
+        assert_eq!(requests.try_recv().unwrap(), (Request::PrepareForSleep { sleeping: true }, Some(tag1)));
+        assert_eq!(
+            h.program().lock.sleep_prepare,
+            SleepPrepare::Waiting { cycle: 1, lock_required: false, compositor_pending: true, retried: true }
+        );
+        h.send(Msg::Ipc(IpcEvent::Reply { tag: tag1, response: aizome_ipc::Response::Ok }));
+        assert_eq!(h.program().lock.sleep_prepare, SleepPrepare::Idle);
+
+        // Resumed tells the compositor to restore its normal watchdog.
+        h.send(Msg::SessionEvent(SessionEvent::Resumed));
+        assert_eq!(requests.try_recv().unwrap(), (Request::PrepareForSleep { sleeping: false }, None));
+
+        // With before_sleep enabled, stale cycle replies are ignored, unlocking
+        // before confirmation re-locks immediately rather than sleeping unlocked,
+        // and both the matching reply and lock confirmation are required.
+        h.program_mut().lock_cfg.before_sleep = true;
+        h.send(Msg::SessionEvent(SessionEvent::PrepareForSleep));
+        let tag2 = prepare_for_sleep_tag(2);
+        assert_eq!(requests.try_recv().unwrap(), (Request::PrepareForSleep { sleeping: true }, Some(tag2)));
+        assert_eq!(h.program().lock.phase, crate::lock::Phase::Locking);
+        // Stale reply from cycle 1 is ignored.
+        h.send(Msg::Ipc(IpcEvent::Reply { tag: tag1, response: aizome_ipc::Response::Ok }));
+        assert_eq!(
+            h.program().lock.sleep_prepare,
+            SleepPrepare::Waiting { cycle: 2, lock_required: true, compositor_pending: true, retried: false }
+        );
+        h.send(Msg::Ipc(IpcEvent::Reply { tag: tag2, response: aizome_ipc::Response::Ok }));
+        assert_eq!(
+            h.program().lock.sleep_prepare,
+            SleepPrepare::Waiting { cycle: 2, lock_required: true, compositor_pending: false, retried: false },
+            "still waiting for lock confirmation"
+        );
+        // An unlock during pending sleep preparation immediately requests a lock again.
+        h.send(Msg::SessionEvent(SessionEvent::Unlock));
+        assert_eq!(h.program().lock.phase, crate::lock::Phase::Locking);
+        assert_eq!(
+            h.program().lock.sleep_prepare,
+            SleepPrepare::Waiting { cycle: 2, lock_required: true, compositor_pending: false, retried: false }
+        );
+        // Confirming lock completes the sleep wait.
+        h.confirm_lock();
+        assert_eq!(h.program().lock.sleep_prepare, SleepPrepare::Idle);
+
+        // Resumed cancels an in-flight sleep wait.
+        h.program_mut().lock_cfg.before_sleep = false;
+        h.send(Msg::SessionEvent(SessionEvent::PrepareForSleep));
+        assert!(matches!(h.program().lock.sleep_prepare, SleepPrepare::Waiting { cycle: 3, .. }));
+        h.send(Msg::SessionEvent(SessionEvent::Resumed));
+        assert_eq!(h.program().lock.sleep_prepare, SleepPrepare::Idle);
     }
 }

@@ -43,6 +43,20 @@ pub enum LockMsg {
     Escape,
 }
 
+/// Holding logind's sleep delay until the compositor and (if enabled) lock
+/// are ready.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SleepPrepare {
+    #[default]
+    Idle,
+    Waiting {
+        cycle: u32,
+        lock_required: bool,
+        compositor_pending: bool,
+        retried: bool,
+    },
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct LockState {
     pub phase: Phase,
@@ -56,8 +70,8 @@ pub struct LockState {
     pub shake: u32,
     /// When it locked, seconds since the epoch (notifications since show).
     pub since: u64,
-    /// Holding logind's sleep until locked.
-    pub sleep_pending: bool,
+    pub sleep_prepare: SleepPrepare,
+    pub sleep_cycle: u32,
 }
 
 /// The field's sideways offset at a step of the shake.
@@ -358,15 +372,25 @@ impl Shell {
         }
     }
 
+    pub(crate) fn finish_sleep_prepare(&mut self) {
+        let SleepPrepare::Waiting { lock_required, compositor_pending: false, .. } = self.lock.sleep_prepare else {
+            return;
+        };
+        if lock_required && self.lock.phase != Phase::Locked {
+            return;
+        }
+        self.lock.sleep_prepare = SleepPrepare::Idle;
+        if let Some(l) = &self.sys.logind {
+            l.sleep_ready();
+        }
+    }
+
     pub fn lock_confirmed(&mut self, cx: &mut Cx<Msg>) {
         self.lock.phase = Phase::Locked;
         if let Some(l) = &self.sys.logind {
             let _ = l.set_locked_hint(true);
-            if self.lock.sleep_pending {
-                self.lock.sleep_pending = false;
-                l.sleep_ready();
-            }
         }
+        self.finish_sleep_prepare();
         cx.focus("lock-password");
     }
 
@@ -381,10 +405,6 @@ impl Shell {
         self.lock.error = None;
         if let Some(l) = &self.sys.logind {
             let _ = l.set_locked_hint(false);
-            if self.lock.sleep_pending {
-                self.lock.sleep_pending = false;
-                l.sleep_ready();
-            }
         }
     }
 
@@ -394,6 +414,12 @@ impl Shell {
         }
         cx.unlock_session();
         self.lock_ended();
+        // If sleep preparation still requires the screen to be locked, request
+        // a lock again immediately so the machine cannot sleep unlocked when
+        // logind's delay expires.
+        if matches!(self.lock.sleep_prepare, SleepPrepare::Waiting { lock_required: true, .. }) {
+            self.lock(cx);
+        }
     }
 
     pub fn lock_msg(&mut self, m: LockMsg, cx: &mut Cx<Msg>) {

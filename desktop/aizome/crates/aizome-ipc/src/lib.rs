@@ -478,6 +478,15 @@ pub enum Request {
     /// by the socket, without changing the app's desktop identity. Answered
     /// with `ok`; clients should wait for it before opening their windows.
     NativeCommandKeys,
+    /// The machine is about to sleep (`sleeping: true`) or has resumed
+    /// (`sleeping: false`), from logind's `PrepareForSleep` via the shell.
+    /// Extends systemd's watchdog across sleep so a slow `hybrid-sleep` /
+    /// hibernation freeze does not trip the normal watchdog deadline on wake;
+    /// `sleeping: false` (or closing the holding connection) restores it.
+    /// Restricted to `aizome-shell` when supervised.
+    PrepareForSleep {
+        sleeping: bool,
+    },
 }
 
 /// What kind of hold on idleness one is.
@@ -1301,6 +1310,12 @@ mod tests {
         assert_eq!(r, Request::Spawn { argv: vec!["foot".into()], cwd: None, in_desk_folder: true });
         let r: Request = serde_json::from_str(r#"{"request":"native-command-keys"}"#).unwrap();
         assert_eq!(r, Request::NativeCommandKeys);
+        let r: Request = serde_json::from_str(r#"{"request":"prepare-for-sleep","sleeping":true}"#).unwrap();
+        assert_eq!(r, Request::PrepareForSleep { sleeping: true });
+        assert_eq!(
+            serde_json::to_value(&Request::PrepareForSleep { sleeping: false }).unwrap(),
+            serde_json::json!({"request": "prepare-for-sleep", "sleeping": false})
+        );
     }
 
     #[test]

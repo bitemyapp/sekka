@@ -203,6 +203,36 @@ try:
     ctl('reset-failed', 'unrelated-failure.service')
     print('reset-failed: the session unit reset, the unrelated failure kept', flush=True)
 
+    # A watchdog restart runs aizome.service's ExecStopPost= (unsetting
+    # XDG_CURRENT_DESKTOP, XDG_SESSION_DESKTOP and XDG_SESSION_TYPE from the
+    # user manager). The launcher must re-import its environment so the
+    # restarted compositor still has every key named in AIZOME_ENVIRONMENT_KEYS
+    # with the same values as the initial compositor.
+    def proc_env(pid):
+        raw_env = Path(f'/proc/{pid}/environ').read_bytes().split(b'\0')
+        return dict(entry.decode().split('=', 1) for entry in raw_env if b'=' in entry)
+
+    process = start('watchdog-restart')
+    until(lambda: state() == 'active')
+    main_pid = lambda: int(ctl('show', '-p', 'MainPID', '--value', 'aizome.service').stdout.strip())
+    first_pid = main_pid()
+    assert first_pid > 0, first_pid
+    first_env = proc_env(first_pid)
+    recorded_keys = first_env.get('AIZOME_ENVIRONMENT_KEYS', '').removeprefix('1 ').split()
+    assert {'XDG_CURRENT_DESKTOP', 'XDG_SESSION_DESKTOP', 'XDG_SESSION_TYPE'} <= set(recorded_keys), recorded_keys
+    (ROOT / 'trigger-watchdog').touch()
+    until(lambda: state() == 'active' and main_pid() not in (0, first_pid))
+    second_pid = main_pid()
+    second_env = proc_env(second_pid)
+    assert second_env.get('AIZOME_ENVIRONMENT_KEYS') == first_env.get('AIZOME_ENVIRONMENT_KEYS')
+    assert second_env.get('AIZOME_ENVIRONMENT_FILE') == first_env.get('AIZOME_ENVIRONMENT_FILE')
+    missing = [key for key in recorded_keys if key not in second_env]
+    assert not missing, {'missing': missing, 'recorded': recorded_keys}
+    mismatched = {key: (first_env.get(key), second_env.get(key)) for key in recorded_keys if second_env.get(key) != first_env.get(key)}
+    assert not mismatched, mismatched
+    terminated(process, group=True)
+    print('watchdog restart: restarted compositor kept full startup environment', flush=True)
+
     # No lock is held by a service started manually or by an old launcher.
     (ROOT / 'hold-ready').touch()
     ctl('--no-block', 'start', 'aizome.service')

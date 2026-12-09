@@ -146,26 +146,37 @@ If the compositor's main loop stops, nothing in it can draw or open the
 overlay. So, from outside it (`watchdog.rs`):
 
 - **systemd's watchdog.** `aizome.service` has `WatchdogSec=30s`; a timer
-  on the main loop sends `WATCHDOG=1` every third of that. A loop stalled
-  for 30 s is stopped by systemd with SIGABRT (`TimeoutAbortSec=5s`), so
+  on the main loop sends `WATCHDOG=1` every third of that. Before system
+  sleep, `aizome-shell` holds logind's sleep delay inhibitor and asks the
+  compositor (`prepare-for-sleep`) to extend systemd's watchdog deadline
+  to 15 minutes so a `hybrid-sleep` / hibernation cgroup freeze does not
+  trip the 30 s deadline on wake; resume (or closing the shell's IPC
+  connection) restores the 30 s deadline. A loop stalled for 30 s is
+  stopped by systemd with SIGABRT (`TimeoutAbortSec=5s`), so
   a core dump shows where it was (`coredumpctl info aizome`); with
   `KillMode=mixed` only the compositor gets it, and the rest of the
   service (the shell, xwayland-satellite, programs the compositor
   started) is killed after it.
-  `aizome-session` sees the service's result is `watchdog` and starts it
-  again, up to three times in a row (a run of five minutes resets the
+  `aizome-session` sees the service's result is `watchdog`, re-imports
+  the launcher's startup environment, and starts the compositor again,
+  up to three times in a row (a run of five minutes resets the
   count); any other end of the compositor still ends the session. Apps
   lose their windows then, which can't be helped.
-- **A stall watcher thread.** The loop beats on every iteration. After
-  2 s without one the thread logs that the loop is stalled; at 18 s (60%
-  of the watchdog's time) it captures the main thread's backtrace (a
-  signal handler on that thread takes it; symbols resolve on the watcher
-  thread), the kernel's `wchan` and `syscall` for it, logs them, and
-  appends them to `~/.local/state/aizome/stall.log` with a marker beside
-  it. If the loop comes back the marker goes ("recovered after …"); if
-  the compositor was stopped instead, the next one opens the recovery
-  overlay with "Aizome stopped responding at HH:MM and was restarted;
-  apps that were open had to close" and where the details are.
+- **A stall watcher thread.** The loop beats on every iteration. The
+  watcher measures awake time in clamped 250 ms steps (so a kernel cgroup
+  freeze across sleep adds at most 500 ms rather than wall-clock sleep
+  time). After 2 s without a beat the thread logs that the loop is
+  stalled; at 18 s (60% of the watchdog's time) it captures the main
+  thread's backtrace (a signal handler on that thread takes it; symbols
+  resolve on the watcher thread), the kernel's `wchan` and `syscall` for
+  it, logs them, and appends them to `~/.local/state/aizome/stall.log`
+  with a marker beside it. If the loop stays stalled past the 30 s
+  deadline while systemd's watchdog is extended for sleep, the watcher
+  sends `WATCHDOG=trigger` so recovery still happens on time. If the loop
+  comes back the marker goes ("recovered after …"); if the compositor was
+  stopped instead, the next one opens the recovery overlay with "Aizome
+  stopped responding at HH:MM and was restarted; apps that were open had
+  to close" and where the details are.
 - `aizomectl debug-stall SECONDS` blocks the main loop (at most 60 s), to
   try all this; the NixOS VM test does.
 
