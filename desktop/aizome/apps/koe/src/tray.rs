@@ -45,9 +45,13 @@ impl Tray {
         }
     }
     fn item(&self, label: &str, item: Item, enabled: bool) -> ksni::MenuItem<Self> {
+        self.item_visible(label, item, enabled, true)
+    }
+    fn item_visible(&self, label: &str, item: Item, enabled: bool, visible: bool) -> ksni::MenuItem<Self> {
         StandardItem {
             label: label.into(),
             enabled,
+            visible,
             activate: Box::new(move |tray: &mut Self| {
                 let _ = tray.actions.try_send(item);
             }),
@@ -89,6 +93,7 @@ impl ksni::Tray for Tray {
                 Phase::Transcribing | Phase::Delivering => {
                     "Microphone off. Finishing dictation. You can cancel from the menu.".into()
                 }
+                Phase::Idle if self.status.notice.is_some() => self.status.notice.unwrap().message().into(),
                 _ => "Your dictation shortcut starts and stops it. Click for controls.".into(),
             });
         if self.status.phase != Phase::Recording && (self.error.is_some() || self.status.error.is_some()) {
@@ -103,10 +108,19 @@ impl ksni::Tray for Tray {
         vec![
             StandardItem { label: self.title(), enabled: false, ..Default::default() }.into(),
             ksni::MenuItem::Separator,
-            self.item(
-                if recording { "Stop Dictation" } else { "Start Dictation" },
-                Item::Daemon(Action::Toggle),
-                !self.status.teaching && (idle || recording),
+            // Distinct items give Start and Stop stable D-Bus menu IDs, so a
+            // stale "Stop Dictation" click after auto-stop can never invoke Start.
+            self.item_visible(
+                "Start Dictation",
+                Item::Daemon(Action::Start),
+                !self.status.teaching && idle,
+                !recording,
+            ),
+            self.item_visible(
+                "Stop Dictation",
+                Item::Daemon(Action::Stop),
+                !self.status.teaching && recording,
+                recording,
             ),
             self.item(
                 if phase == Phase::Paused { "Resume Dictation" } else { "Pause Dictation" },
@@ -205,7 +219,7 @@ pub async fn run(path: PathBuf, settings: Option<PathBuf>, mut updates: watch::R
                 // Meter updates are 10 Hz; SNI only needs state changes.
                 if previous.phase == status.phase && previous.has_last == status.has_last
                     && previous.model_loaded == status.model_loaded && previous.error == status.error
-                    && previous.teaching == status.teaching {
+                    && previous.notice == status.notice && previous.teaching == status.teaching {
                     continue;
                 }
                 previous = status.clone();
@@ -258,6 +272,18 @@ pub async fn run(path: PathBuf, settings: Option<PathBuf>, mut updates: watch::R
 async fn request(path: &std::path::Path, action: Action) -> Option<String> {
     match ipc::request(path, &Request::new(action)).await {
         Ok(response) if response.ok => None,
+        // Clicking "Stop Dictation" right as silent/max_seconds auto-stop
+        // finishes (or starts transcribing) already satisfied the stop request:
+        // never surface an error or reopen the microphone.
+        Ok(response)
+            if action == Action::Stop
+                && matches!(
+                    response.status.phase,
+                    Phase::Idle | Phase::Finishing | Phase::Transcribing | Phase::Delivering
+                ) =>
+        {
+            None
+        }
         Ok(response) => response.error,
         Err(error) => Some(format!("{error:#}")),
     }
@@ -277,13 +303,14 @@ mod tests {
         let ksni::MenuItem::Standard(start) = &mut menu[2] else { panic!("start missing") };
         assert!(start.enabled);
         (start.activate)(&mut tray);
-        assert_eq!(commands.recv().await, Some(Item::Daemon(Action::Toggle)));
+        assert_eq!(commands.recv().await, Some(Item::Daemon(Action::Start)));
         tray.status.phase = Phase::Transcribing;
         assert!(tray.tool_tip().description.contains("Finishing"));
         let menu = tray.menu();
         let ksni::MenuItem::Standard(start) = &menu[2] else { panic!() };
-        let ksni::MenuItem::Standard(cancel) = &menu[4] else { panic!() };
-        assert!(!start.enabled && cancel.enabled);
+        let ksni::MenuItem::Standard(stop) = &menu[3] else { panic!() };
+        let ksni::MenuItem::Standard(cancel) = &menu[5] else { panic!() };
+        assert!(!start.enabled && !stop.enabled && cancel.enabled);
         assert_ne!(icon(Phase::Idle).data, icon(Phase::Recording).data);
         assert_eq!(tray.icon_pixmap()[0].data.len(), 32 * 32 * 4);
         tray.status.phase = Phase::Error;
@@ -291,7 +318,7 @@ mod tests {
         assert!(tray.title().contains("Microphone off"));
         assert!(tray.tool_tip().description.starts_with("Microphone off."));
         let mut menu = tray.menu();
-        let ksni::MenuItem::Standard(dismiss) = &mut menu[4] else { panic!() };
+        let ksni::MenuItem::Standard(dismiss) = &mut menu[5] else { panic!() };
         assert!(dismiss.enabled);
         assert_eq!(dismiss.label, "Dismiss Error");
         (dismiss.activate)(&mut tray);
@@ -307,5 +334,37 @@ mod tests {
         let silhouette = |phase| icon(phase).data.chunks(4).map(|p| p[0]).collect::<Vec<_>>();
         assert_ne!(silhouette(Phase::Recording), silhouette(Phase::Error));
         assert_ne!(silhouette(Phase::Recording), silhouette(Phase::Delivering));
+    }
+
+    #[tokio::test]
+    async fn tray_tooltip_shows_calm_notice_and_menu_uses_explicit_start_stop() {
+        let (actions, mut commands) = mpsc::channel(4);
+        let mut tray = Tray {
+            status: Status { phase: Phase::Idle, notice: Some(crate::protocol::Notice::Silent), ..Status::default() },
+            error: None,
+            actions,
+        };
+        assert_eq!(tray.status(), ksni::Status::Active);
+        assert_eq!(tray.tool_tip().description, crate::protocol::Notice::Silent.message());
+
+        let mut menu = tray.menu();
+        let ksni::MenuItem::Standard(start) = &mut menu[2] else { panic!() };
+        assert_eq!(start.label, "Start Dictation");
+        assert!(start.visible && start.enabled);
+        (start.activate)(&mut tray);
+        assert_eq!(commands.recv().await, Some(Item::Daemon(Action::Start)));
+        let ksni::MenuItem::Standard(stop) = &menu[3] else { panic!() };
+        assert_eq!(stop.label, "Stop Dictation");
+        assert!(!stop.visible && !stop.enabled);
+
+        tray.status.phase = Phase::Recording;
+        let mut menu = tray.menu();
+        let ksni::MenuItem::Standard(start) = &menu[2] else { panic!() };
+        assert!(!start.visible && !start.enabled);
+        let ksni::MenuItem::Standard(stop) = &mut menu[3] else { panic!() };
+        assert_eq!(stop.label, "Stop Dictation");
+        assert!(stop.visible && stop.enabled);
+        (stop.activate)(&mut tray);
+        assert_eq!(commands.recv().await, Some(Item::Daemon(Action::Stop)));
     }
 }

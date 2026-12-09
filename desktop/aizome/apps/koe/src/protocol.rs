@@ -173,6 +173,56 @@ pub enum Phase {
     Error,
 }
 
+/// Calm, non-error outcome for the last dictation attempt when nothing was typed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Notice {
+    TooShort,
+    NoAudioInTime,
+    Silent,
+    NoWords,
+    Emptied,
+}
+
+impl Notice {
+    pub const fn tag(self) -> &'static str {
+        match self {
+            Self::TooShort => "too-short",
+            Self::NoAudioInTime => "no-audio-in-time",
+            Self::Silent => "silent",
+            Self::NoWords => "no-words",
+            Self::Emptied => "emptied",
+        }
+    }
+
+    pub const fn summary(self) -> &'static str {
+        match self {
+            Self::Emptied => "Nothing to type",
+            Self::TooShort | Self::NoAudioInTime | Self::Silent | Self::NoWords => "No speech heard",
+        }
+    }
+
+    pub const fn message(self) -> &'static str {
+        match self {
+            Self::TooShort => "The recording was too short to transcribe.",
+            Self::NoAudioInTime => "The microphone didn't send any sound in time. Check it in Settings ▸ Sound.",
+            Self::Silent => "Koe heard only silence. If you spoke, check your microphone in Settings ▸ Sound.",
+            Self::NoWords => "Koe couldn't make out any words.",
+            Self::Emptied => "A replacement rule in koe.toml left nothing to type.",
+        }
+    }
+}
+
+fn deserialize_known_notice<'de, D>(deserializer: D) -> Result<Option<Notice>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = Option::<String>::deserialize(deserializer)?;
+    Ok(raw.and_then(|token| {
+        Notice::deserialize(serde::de::value::StrDeserializer::<serde::de::value::Error>::new(&token)).ok()
+    }))
+}
+
 /// Status never contains audio or transcript text. `last` explicitly retrieves text.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Status {
@@ -187,6 +237,10 @@ pub struct Status {
     #[serde(default)]
     pub transcription_ms: Option<u64>,
     pub error: Option<String>,
+    /// Calm non-error notice from the last dictation attempt, cleared on the
+    /// next start, teach-start, cancel, delivery, or error.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_known_notice")]
+    pub notice: Option<Notice>,
     /// Only explicit teaching sessions retain audio for review in memory.
     #[serde(default)]
     pub teaching: bool,

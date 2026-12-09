@@ -808,7 +808,15 @@ impl Vocabulary {
                     .role(Role::Success)
                     .into(),
                 text("Koe heard").semibold().into(),
-                text(preview.heard.as_str()).wrap().max_lines(5).selectable().into(),
+                text(if preview.heard.is_empty() {
+                    "Nothing — Koe couldn't make out any words. Type what you said, or discard and record again."
+                } else {
+                    preview.heard.as_str()
+                })
+                .wrap()
+                .max_lines(5)
+                .selectable()
+                .into(),
                 text("Correct transcript — the complete sentence").semibold().into(),
                 container(
                     text_editor(&self.transcript)
