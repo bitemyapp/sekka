@@ -84,6 +84,10 @@ pub struct AppIndex {
     entries: Vec<App>,
     info: Vec<Info>,
     by_id: HashMap<String, usize>,
+    /// Lowercased desktop app IDs (without `.desktop`) → entries with that ID.
+    by_lower_id: HashMap<String, Vec<usize>>,
+    /// Lowercased `StartupWMClass` → entries declaring it.
+    by_wm_class: HashMap<String, Vec<usize>>,
     /// Lowercased MIME type → entries listing it.
     by_mime: HashMap<String, Vec<usize>>,
     visible: Vec<usize>,
@@ -109,6 +113,8 @@ impl AppIndex {
             entries: Vec::new(),
             info: Vec::new(),
             by_id: HashMap::new(),
+            by_lower_id: HashMap::new(),
+            by_wm_class: HashMap::new(),
             by_mime: HashMap::new(),
             visible: Vec::new(),
             mime: MimeData::default(),
@@ -155,15 +161,22 @@ impl AppIndex {
         self.entries = Vec::with_capacity(found.len());
         self.info = Vec::with_capacity(found.len());
         self.by_id.clear();
+        self.by_lower_id.clear();
+        self.by_wm_class.clear();
         self.by_mime.clear();
         for (index, (entry, level)) in found.into_iter().enumerate() {
             let installed = entry.kind == EntryKind::Application && entry.try_exec_found();
+            let keys = MatchKeys::of(&entry);
+            self.by_lower_id.entry(keys.id.clone()).or_default().push(index);
+            if let Some(wm_class) = &keys.wm_class {
+                self.by_wm_class.entry(wm_class.clone()).or_default().push(index);
+            }
             let info = Info {
                 level,
                 installed,
                 shown: installed && entry.should_show(desktops),
                 sort_key: entry.name.to_lowercase(),
-                keys: MatchKeys::of(&entry),
+                keys,
             };
             self.by_id.insert(entry.id.clone(), index);
             for mime in &entry.mime_types {
@@ -304,20 +317,37 @@ impl AppIndex {
         }
         let lower = wanted.to_lowercase();
         let without_suffix = lower.strip_suffix(".desktop").unwrap_or(&lower);
-        // An application ID can itself end in .desktop (Telegram does).
-        // Match that complete ID before interpreting the suffix as a filename.
-        let steps: [&dyn Fn(&MatchKeys) -> bool; 3] = [
-            &|keys: &MatchKeys| keys.id == lower,
-            &|keys: &MatchKeys| keys.id == without_suffix,
-            &|keys: &MatchKeys| keys.wm_class.as_deref() == Some(without_suffix),
+        // An application ID or StartupWMClass can itself end in `.desktop`
+        // (e.g. `org.telegram.desktop`). Check the full lowercased key before
+        // interpreting `.desktop` as a filename suffix.
+        let candidates: [(&HashMap<String, Vec<usize>>, &str); 4] = [
+            (&self.by_lower_id, lower.as_str()),
+            (&self.by_lower_id, without_suffix),
+            (&self.by_wm_class, lower.as_str()),
+            (&self.by_wm_class, without_suffix),
         ];
-        for step in steps {
-            let mut matches = (0..self.entries.len()).filter(|&i| step(&self.info[i].keys));
-            if let Some(i) = matches.next() {
-                return if matches.next().is_none() { self.entries.get(i) } else { None };
+        for (map, key) in candidates {
+            if let Some(matches) = map.get(key) {
+                return (matches.len() == 1).then(|| &self.entries[matches[0]]);
             }
         }
         None
+    }
+
+    /// Resolve a window or pinned app ID to its desktop entry's canonical app
+    /// ID when unambiguously indexed, else return `raw` unchanged.
+    pub fn canonical_app_id<'a>(&'a self, raw: &'a str) -> &'a str {
+        self.match_window_identity(raw).map_or(raw, App::app_id)
+    }
+
+    /// Whether two non-empty app IDs refer to the same application: identical
+    /// strings, or both unambiguously resolve to the same installed desktop entry.
+    pub fn same_app_identity(&self, a: &str, b: &str) -> bool {
+        if a.is_empty() || b.is_empty() {
+            return false;
+        }
+        a == b
+            || self.match_window_identity(a).zip(self.match_window_identity(b)).is_some_and(|(ea, eb)| ea.id == eb.id)
     }
 
     /// Resolve a process's program to a single desktop entry for its label.
@@ -1167,6 +1197,37 @@ mod tests {
         assert_eq!(program_name(" /opt/Kiosk/bin/Kiosk-Player\n"), "Kiosk-Player");
         assert_eq!(program_name("mpv"), "mpv");
         assert_eq!(program_name(""), "");
+    }
+
+    #[test]
+    fn identity_helpers_handle_desktop_suffix_wm_class_ambiguity_and_empty_ids() {
+        let (tmp, _) = matcher();
+        tmp.write(
+            "usr/share/applications/org.telegram.desktop.desktop",
+            "[Desktop Entry]\nType=Application\nName=Telegram\nExec=/bin/false\nStartupWMClass=TelegramDesktop\n",
+        );
+        tmp.write(
+            "usr/share/applications/weird-app.desktop",
+            "[Desktop Entry]\nType=Application\nName=Weird\nExec=/bin/false\nStartupWMClass=org.weird.desktop\n",
+        );
+        tmp.write(
+            "usr/share/applications/dup-a.desktop",
+            "[Desktop Entry]\nType=Application\nName=Dup A\nExec=/bin/false\nStartupWMClass=SharedClass\n",
+        );
+        tmp.write(
+            "usr/share/applications/dup-b.desktop",
+            "[Desktop Entry]\nType=Application\nName=Dup B\nExec=/bin/false\nStartupWMClass=SharedClass\n",
+        );
+        let index = AppIndex::load_with(XdgDirs::rooted(tmp.path()), Locale::default());
+        assert_eq!(index.canonical_app_id("TelegramDesktop"), "org.telegram.desktop");
+        assert_eq!(index.canonical_app_id("org.telegram.desktop"), "org.telegram.desktop");
+        assert_eq!(index.canonical_app_id("org.weird.desktop"), "weird-app");
+        assert_eq!(index.canonical_app_id("SharedClass"), "SharedClass");
+        assert!(index.same_app_identity("TelegramDesktop", "org.telegram.desktop"));
+        assert!(index.same_app_identity("org.weird.desktop", "weird-app"));
+        assert!(!index.same_app_identity("SharedClass", "dup-a"));
+        assert!(!index.same_app_identity("", ""));
+        assert!(!index.same_app_identity("", "org.telegram.desktop"));
     }
 
     #[test]

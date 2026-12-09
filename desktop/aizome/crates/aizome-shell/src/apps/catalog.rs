@@ -70,7 +70,8 @@ pub fn display_name(index: Option<&AppIndex>, hello_name: Option<&str>, app_id: 
     if let Some(n) = hello_name.filter(|n| !n.is_empty()) {
         return n.to_owned();
     }
-    let last = app_id.rsplit('.').next().unwrap_or(app_id);
+    let trimmed = app_id.strip_suffix(".desktop").unwrap_or(app_id);
+    let last = trimmed.rsplit('.').next().unwrap_or(trimmed);
     let mut c = last.chars();
     match c.next() {
         Some(f) => f.to_uppercase().collect::<String>() + c.as_str(),
