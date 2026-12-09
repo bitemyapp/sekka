@@ -20,6 +20,12 @@ pub fn modifiers(mods: Modifiers) -> vt::Modifiers {
     value
 }
 
+/// Modifiers and lock keys do not type text or act as terminal commands on
+/// their own, even when Kitty REPORT_ALL reports them to the PTY.
+pub fn is_modifier_or_lock(key: vt::Key) -> bool {
+    matches!(key, vt::Key::Modifier(_) | vt::Key::CapsLock | vt::Key::NumLock | vt::Key::ScrollLock)
+}
+
 pub fn key_event(event: &KeyEvent) -> vt::KeyEvent {
     let physical = physical_key(event.code);
     let named = match &event.key {
