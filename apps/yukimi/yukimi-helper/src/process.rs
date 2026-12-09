@@ -467,9 +467,11 @@ fn reissued(built: &Command) -> Result<Command> {
 ///
 /// The check also runs without privilege: Yukimi starts `yukimi-helper
 /// preflight` as the person using it. Fetching private inputs may need their
-/// SSH agent, proxies and Nix configuration. Root inherits only its own
-/// HOME: pkexec sets it, and so does the unit the worker runs in. With no
-/// HOME it keeps /root, as every other helper command does.
+/// SSH agent, proxies and Nix configuration, though `NIX_REMOTE` is dropped
+/// so `nix store add-path` writes to the installed system's store that root
+/// later validates. Root inherits only its own HOME: pkexec sets it, and so
+/// does the unit the worker runs in. With no HOME it keeps /root, as every
+/// other helper command does.
 fn reissued_with_environment(
     built: &Command,
     privileged: bool,
@@ -487,12 +489,10 @@ fn reissued_with_environment(
     };
     let mut c = command(program);
     for (name, value) in environment {
-        if !privileged || name == "HOME" {
+        if (!privileged && name != "NIX_REMOTE") || name == "HOME" {
             c.env(name, value);
         }
     }
-    // Inheriting credentials must not change how the allowed programs are found.
-    c.env("PATH", PATH);
     c.args(built.get_args());
     for (name, value) in built.get_envs() {
         match value {
@@ -500,6 +500,9 @@ fn reissued_with_environment(
             None => c.env_remove(name),
         };
     }
+    // Inheriting credentials or replaying command env must not change how
+    // the allowed programs are found.
+    c.env("PATH", PATH);
     if let Some(dir) = built.get_current_dir() {
         c.current_dir(dir);
     }
@@ -554,7 +557,7 @@ mod tests {
     #[test]
     fn update_checks_inherit_credentials_only_without_privilege() {
         let mut built = new_command(Path::new("git"));
-        built.env("LC_ALL", "C").env_remove("GIT_DIR");
+        built.env("LC_ALL", "C").env("PATH", "/built/bin").env_remove("GIT_DIR");
         let inherited = [
             ("HOME", "/home/someone"),
             ("PATH", "/caller/bin"),
@@ -562,6 +565,7 @@ mod tests {
             ("https_proxy", "http://proxy.invalid:8080"),
             ("XDG_CONFIG_HOME", "/home/someone/config"),
             ("NIX_CONFIG", "connect-timeout = 5"),
+            ("NIX_REMOTE", "/tmp/other-store"),
             ("LC_ALL", "ja_JP.UTF-8"),
             ("GIT_DIR", "/unrelated/repository"),
         ];
@@ -581,12 +585,19 @@ mod tests {
             assert_eq!(value("PATH"), Some(std::ffi::OsStr::new(PATH)));
             assert_eq!(value("LC_ALL"), Some(std::ffi::OsStr::new("C")));
             assert_eq!(value("GIT_DIR"), None, "the check's explicit removal must win");
+            assert_eq!(value("NIX_REMOTE"), None, "store overrides must not redirect preflight");
             for name in ["SSH_AUTH_SOCK", "https_proxy", "XDG_CONFIG_HOME", "NIX_CONFIG"] {
                 let expected = (!privileged)
                     .then(|| std::ffi::OsStr::new(inherited.iter().find(|(key, _)| *key == name).unwrap().1));
                 assert_eq!(value(name), expected, "{name}, privileged={privileged}");
             }
         }
+        let mut removes_path = new_command(Path::new("nix"));
+        removes_path.env_remove("PATH");
+        let c = reissued_with_environment(&removes_path, false, []).unwrap();
+        let effective: std::collections::BTreeMap<_, _> =
+            c.get_envs().filter_map(|(k, v)| v.map(|v| (k, v))).collect();
+        assert_eq!(effective.get(std::ffi::OsStr::new("PATH")).copied(), Some(std::ffi::OsStr::new(PATH)));
     }
 
     #[test]
