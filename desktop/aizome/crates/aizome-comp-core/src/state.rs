@@ -408,6 +408,9 @@ pub struct Aizome {
     /// Clients whose last flush returned `WouldBlock`, so `get_client_data` is
     /// only queried on transitions instead of every loop iteration.
     backed_up_clients: HashSet<ClientId>,
+    /// Scratch set swapped with `backed_up_clients` on each flush pass to prune
+    /// disconnected clients in linear time without reallocating.
+    backed_up_next: HashSet<ClientId>,
     /// Scratch buffer of connected client ids reused by `flush_clients`.
     flush_clients_buf: Vec<ClientId>,
 }
@@ -637,6 +640,7 @@ impl State {
             flush_retry: None,
             flush_retry_ticks: 0,
             backed_up_clients: HashSet::new(),
+            backed_up_next: HashSet::new(),
             flush_clients_buf: Vec::new(),
         };
         State { backend, az, lg: LogicHost::default() }
@@ -685,12 +689,14 @@ impl State {
         // `with_all_clients` holds the backend lock, so collect ids first.
         backend.with_all_clients(|id| clients.push(id));
 
-        let mut any_backed_up = false;
+        let mut prev_backed_up = std::mem::take(&mut self.az.backed_up_clients);
+        let mut next_backed_up = std::mem::take(&mut self.az.backed_up_next);
+        next_backed_up.clear();
         let mut newly_backed_up = false;
         for id in &clients {
             match backend.flush(Some(id.clone())) {
                 Ok(()) => {
-                    if self.az.backed_up_clients.remove(id)
+                    if prev_backed_up.contains(id)
                         && let Ok(data) = backend.get_client_data(id.clone())
                         && let Some(cs) = (*data).downcast_ref::<ClientState>()
                     {
@@ -698,8 +704,7 @@ impl State {
                     }
                 }
                 Err(e) if e.kind() == ErrorKind::WouldBlock => {
-                    any_backed_up = true;
-                    if self.az.backed_up_clients.insert(id.clone()) {
+                    if !prev_backed_up.contains(id) {
                         newly_backed_up = true;
                         if let Ok(data) = backend.get_client_data(id.clone())
                             && let Some(cs) = (*data).downcast_ref::<ClientState>()
@@ -707,6 +712,7 @@ impl State {
                             cs.backed_up.store(true, Ordering::Relaxed);
                         }
                     }
+                    next_backed_up.insert(id.clone());
                 }
                 Err(e) if matches!(e.kind(), ErrorKind::BrokenPipe | ErrorKind::ConnectionReset) => {
                     // Leave `cs.backed_up` intact until `disconnected()` runs so
@@ -717,9 +723,10 @@ impl State {
                 }
             }
         }
-        if !self.az.backed_up_clients.is_empty() {
-            self.az.backed_up_clients.retain(|id| clients.contains(id));
-        }
+        let any_backed_up = !next_backed_up.is_empty();
+        prev_backed_up.clear();
+        self.az.backed_up_clients = next_backed_up;
+        self.az.backed_up_next = prev_backed_up;
         self.az.flush_clients_buf = clients;
 
         if any_backed_up {

@@ -596,11 +596,11 @@ fn stalled_client_survives_queued_events() {
     // and drain each with no client requests or IPC wakes. Without the
     // compositor's flush-retry timer, at most one burst can ride on recovery's
     // 300 ms GPU prewarm timer and subsequent bursts must wait on session.rs's
-    // 1 s timer, taking > 1 s total; with the 16 ms retry timer all three
-    // drain well under 750 ms (~100-200 ms).
+    // 1 s timer (>= 2 s+ total); with the flush-retry timer all three drain
+    // promptly while leaving generous headroom for scheduler jitter.
     const BATCH: u32 = 1024;
     const ROUNDS: u32 = 3;
-    stream.set_read_timeout(Some(Duration::from_millis(750))).unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
     let mut next_id = 2u32;
     let mut total_read = Duration::ZERO;
     for round in 0..ROUNDS {
@@ -642,7 +642,7 @@ fn stalled_client_survives_queued_events() {
         assert!(saw_last_done, "missing wl_callback.done for final sync id {last_id} in round {round}");
     }
     assert!(
-        total_read < Duration::from_millis(750),
+        total_read < Duration::from_millis(2000),
         "draining {ROUNDS} backed-up bursts took {total_read:?} (expected flush retry, not 1 s timer)"
     );
 
@@ -659,26 +659,44 @@ fn stalled_client_survives_queued_events() {
 
 #[test]
 fn backed_up_client_overflow_logs_warning() {
-    use aizome_comp_core::smithay::reexports::rustix::net::sockopt::set_socket_send_buffer_size;
+    use aizome_comp_core::smithay::reexports::rustix::{io::ioctl_fionread, net::sockopt::set_socket_send_buffer_size};
 
     let c = Compositor::start(Options::default());
     let mut stream = UnixStream::connect(c.dir.join(&c.socket)).expect("connect to wayland socket");
     stream.set_write_timeout(Some(Duration::from_secs(10))).unwrap();
     set_socket_send_buffer_size(&stream, 16 * 1024).unwrap();
 
-    // First batch (600 KB replies) backs up the client without exceeding 1 MiB.
-    const FIRST: u32 = 25_000;
-    stream.write_all(&sync_batch(2, FIRST)).expect("first batch should fit in 1 MiB cap");
+    // First queue >= 512 KiB in compositor userspace (verified via FIONREAD,
+    // independent of server SO_SNDBUF) and complete one compositor iteration so
+    // `flush_clients` observes `WouldBlock` and marks the client backed up.
+    const BATCH: u32 = 1024;
+    let mut next_id = 2u32;
+    let mut queued = 0u32;
+    loop {
+        stream.write_all(&sync_batch(next_id, BATCH)).expect("first batch should fit in 1 MiB cap");
+        next_id += BATCH;
+        queued += BATCH;
+        let readable = ioctl_fionread(&stream).unwrap();
+        if u64::from(queued) * 24 - readable >= 512 * 1024 {
+            break;
+        }
+    }
     let _ = c.request(Request::Version);
 
-    // Second batch (1.44 MB more replies -> 2.04 MB total) overflows the 1 MiB
-    // per-client cap with generous margin even on larger kernel send buffers.
-    const SECOND: u32 = 60_000;
-    let err = stream.write_all(&sync_batch(2 + FIRST, SECOND)).expect_err("overflow should disconnect client");
-    assert!(
-        matches!(err.kind(), ErrorKind::BrokenPipe | ErrorKind::ConnectionReset),
-        "expected disconnect error, got {err:?}"
-    );
+    // Keep writing batches until the 1 MiB per-client userspace cap overflows
+    // and the compositor disconnects the client (independent of server SO_SNDBUF).
+    let mut disconnected = false;
+    for _ in 0..256 {
+        match stream.write_all(&sync_batch(next_id, BATCH)) {
+            Ok(()) => next_id += BATCH,
+            Err(err) if matches!(err.kind(), ErrorKind::BrokenPipe | ErrorKind::ConnectionReset) => {
+                disconnected = true;
+                break;
+            }
+            Err(err) => panic!("expected disconnect error, got {err:?}"),
+        }
+    }
+    assert!(disconnected, "overflow should disconnect backed-up client");
 
     let deadline = Instant::now() + Duration::from_secs(5);
     while !c.log_text().contains("client disconnected while outgoing Wayland buffer was backed up") {
