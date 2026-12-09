@@ -6,7 +6,7 @@
 
 mod common;
 
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::os::fd::{AsFd, FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
@@ -565,6 +565,73 @@ fn drag_and_drop_with_an_icon_and_actions() {
     b.roundtrip();
     a.wait("drop performed and finished", |s| s.drop_performed && s.finished);
     let _ = a.conn.flush();
+}
+
+#[test]
+fn stalled_client_survives_queued_events() {
+    use aizome_comp_core::smithay::reexports::rustix::{io::ioctl_fionread, net::sockopt::set_socket_send_buffer_size};
+
+    let c = Compositor::start(Options::default());
+    let mut stream = UnixStream::connect(c.dir.join(&c.socket)).expect("connect to wayland socket");
+    stream.set_write_timeout(Some(Duration::from_secs(10))).unwrap();
+
+    // Each 12-byte wl_display.sync yields 24 bytes (callback.done and display.delete_id).
+    // Keep unprocessed requests small compared with the 512 KiB reply target:
+    // Linux doubles SO_SNDBUF to 32 KiB, a write can overshoot by one 12 KiB
+    // batch, and the backend reads at most 4 KiB at a time.
+    set_socket_send_buffer_size(&stream, 16 * 1024).unwrap();
+    const BATCH: u32 = 1024;
+    let mut count = 0u32;
+    loop {
+        let mut requests = Vec::with_capacity(BATCH as usize * 12);
+        for id in 2 + count..2 + count + BATCH {
+            requests.extend_from_slice(&1u32.to_ne_bytes());
+            requests.extend_from_slice(&(12u32 << 16).to_ne_bytes());
+            requests.extend_from_slice(&id.to_ne_bytes());
+        }
+        stream.write_all(&requests).expect("stalled client disconnected while writing sync requests");
+        count += BATCH;
+        // FIONREAD counts all replies already in the kernel without consuming
+        // any. Grow the burst until the old 4 KiB cap is necessarily exceeded,
+        // even when the server socket has a large send buffer.
+        let readable = ioctl_fionread(&stream).unwrap();
+        if u64::from(count) * 24 - readable >= 512 * 1024 {
+            break;
+        }
+    }
+    // Ensure the compositor completes a loop iteration while the client is
+    // still unread.
+    let _ = c.request(Request::Version);
+
+    stream.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
+    let mut replies = vec![0u8; count as usize * 24];
+    let mut got = 0;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while got < replies.len() {
+        match stream.read(&mut replies[got..]) {
+            Ok(0) => panic!("stalled client disconnected after {got}/{} reply bytes", replies.len()),
+            Ok(n) => got += n,
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                assert!(Instant::now() < deadline, "timed out waiting for remaining replies ({got}/{})", replies.len());
+                // wayland-backend's pure-Rust server does not poll EPOLLOUT, so
+                // wake the compositor loop to flush_clients() once space opens
+                // in the kernel socket buffer instead of waiting on timers.
+                let _ = c.request(Request::Version);
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => panic!("reading replies after {got}/{}: {e}", replies.len()),
+        }
+    }
+    let last_id = 2 + count - 1;
+    let mut saw_last_done = false;
+    for chunk in replies.as_chunks::<12>().0 {
+        let obj = u32::from_ne_bytes(chunk[0..4].try_into().unwrap());
+        let op = u32::from_ne_bytes(chunk[4..8].try_into().unwrap()) & 0xffff;
+        if obj == last_id && op == 0 {
+            saw_last_done = true;
+        }
+    }
+    assert!(saw_last_done, "missing wl_callback.done for final sync id {last_id}");
 }
 
 // ---- dispatch ---------------------------------------------------------------
