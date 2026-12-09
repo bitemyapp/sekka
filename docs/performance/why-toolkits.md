@@ -32,7 +32,8 @@ should be quoted as a result. What wasn't run is listed at the end.
   the clean per-key measurement didn't run.
 - **Hotaru's extra frame of typing latency is Hotaru's** (smoke). The kit's
   text view has no such delay, while Hotaru, in the same harness, shows
-  many keys a frame late.
+  many keys a frame late. The traces have since given the cause, and
+  PR #479 removes it ([below](#hotarus-extra-frame)).
 - **On whole-window redraws the GPU toolkits come out ahead** (smoke). At
   4K, a new page every frame, the kit and Qt Quick drew about as many
   frames a second (322 and 345), but the kit's frames cost the compositor
@@ -165,8 +166,50 @@ does. So the extra frame is in Hotaru's path from the PTY to the frame
 (its reader and session threads, the 8 ms snapshot pacing, the hand-off to
 the view), not in Sukumo's drawing or pacing. The proxy traces of both
 terminals (`smoke-t/trace-*` in `runs-smoke.tar.xz`) record when each key
-reached the terminal, its commit and its frame callback, and haven't been
-analysed yet.
+reached the terminal, its commit and its frame callback.
+
+**The cause, found in December 2026 (PR #479).** In Hotaru's trace, each
+of the 30 keys is followed 0.4–1.9 ms later by a commit that damages the
+whole terminal (`0 51 960 594`). Every key event, the release as well as
+the press, had Hotaru shape the unchanged screen again as if its font had
+changed, and that redrew all of it. When the program's answer wasn't in
+that frame, it had to wait for the frame callback the commit had taken:
+for 9 of the 30 keys the answer went out in a second commit, about 0.1 ms
+after the next callback, and for 8 of those it was two rows
+(`0 280 960 24` and `0 592 960 24`). That is the extra frame. The PR found
+a second early commit, not in this trace: every rebuild of the view
+damaged the tab strip.
+
+The PR shapes again only when a selection or a search highlight changed,
+and leaves the tab strip to its paint hash. It also lets a short answer
+split over two or three writes publish without waiting out the 8 ms
+pacing. The pacing itself wasn't the cause here: this harness answers in
+one write, which the session already published at once when idle.
+
+The PR's own check, with `tests/performance/terminals/terminal-bench.py`
+in a private headless sway at 60 Hz, at commit `f262dc32`. These are
+single runs quoted from the PR's description; their data isn't in this
+dataset:
+
+| Typing latency, ms | p50 | p95 | p99 | max |
+|---|---:|---:|---:|---:|
+| Hotaru before, 100 keys | 25.80 | 34.13 | 34.38 | 34.98 |
+| Hotaru after, 100 keys | 10.16 | 17.84 | 18.35 | 18.78 |
+| foot, 100 keys | 11.55 | 18.99 | 19.22 | 19.24 |
+| Hotaru before, 200 keys | 25.68 | 34.05 | 34.63 | 34.68 |
+| Hotaru after, 200 keys | 9.49 | 17.69 | 18.23 | 18.59 |
+
+Typing at 10 keys a second for 10 seconds, Hotaru's CPU went from 6.4 to
+2.9 ms a second and sway's from 3.2 to 0.9.
+
+Not measured yet:
+
+- The harness turns cursor blinking off, and Hotaru's default is on. With
+  it on, a key pressed while the cursor is hidden draws the cursor back at
+  once, before the answer. Whether that still costs a frame isn't known.
+- [terminals.md](terminals.md)'s typing figures for Hotaru, the latency
+  and the compositor's cost of a second of typing, are from before the
+  fix.
 
 ## Throughput and whole-window redraws
 

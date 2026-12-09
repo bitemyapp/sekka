@@ -16,6 +16,11 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 const FRAME: Duration = Duration::from_millis(8);
+// Small interactive bursts (for example a keystroke echoed across a couple of
+// writes) publish immediately once the PTY queue is drained; larger chunks or
+// sustained streams fall back to `FRAME` coalescing so bulk floods stay fast.
+const INTERACTIVE_BYTES: usize = 16 * 1024;
+const INTERACTIVE_FRAMES: u8 = 3;
 const INPUT_LIMIT: usize = 32 * 1024 * 1024;
 const REPLY_LIMIT: usize = 64 * 1024;
 // A failing command that ends this soon is abnormal (Ghostty's
@@ -369,6 +374,97 @@ fn gather(
     }
 }
 
+struct FramePacer {
+    last_frame: Instant,
+    last_frame_bytes: usize,
+    // When output or a change last arrived. A frame the interface holds says
+    // nothing about the stream: only a gap in this ends a sustained one.
+    last_activity: Instant,
+    window_frames: u8,
+    window_bytes: usize,
+    pending_bytes: usize,
+    coalescing: bool,
+    throttled: bool,
+}
+
+impl FramePacer {
+    fn new(now: Instant) -> Self {
+        let before = now.checked_sub(FRAME).unwrap_or(now);
+        Self {
+            last_frame: before,
+            last_frame_bytes: 0,
+            last_activity: before,
+            window_frames: 0,
+            window_bytes: 0,
+            pending_bytes: 0,
+            coalescing: false,
+            throttled: false,
+        }
+    }
+
+    fn note_activity(&mut self, now: Instant, bytes: usize, more_ready: bool) {
+        let quiet = now.saturating_duration_since(self.last_activity) >= FRAME;
+        self.last_activity = now;
+        if quiet && !self.throttled {
+            // Only the last frame can have published during the quiet gap.
+            let recent_frame = now.saturating_duration_since(self.last_frame) < FRAME;
+            self.window_frames = u8::from(recent_frame);
+            self.window_bytes = self.pending_bytes;
+            if recent_frame {
+                self.window_bytes = self.window_bytes.saturating_add(self.last_frame_bytes);
+            }
+            self.coalescing = false;
+        }
+        self.pending_bytes = self.pending_bytes.saturating_add(bytes);
+        self.window_bytes = self.window_bytes.saturating_add(bytes);
+        if more_ready || self.window_bytes > INTERACTIVE_BYTES {
+            self.coalescing = true;
+        }
+    }
+
+    fn should_publish(&mut self, now: Instant, eof: bool, more_ready: bool) -> bool {
+        if eof || now.saturating_duration_since(self.last_frame) >= FRAME {
+            return true;
+        }
+        if !more_ready
+            && !self.coalescing
+            && self.window_frames < INTERACTIVE_FRAMES
+            && self.window_bytes <= INTERACTIVE_BYTES
+        {
+            return true;
+        }
+        self.throttled = true;
+        false
+    }
+
+    fn on_published(&mut self, now: Instant, more_ready: bool) {
+        let frame_bytes = std::mem::take(&mut self.pending_bytes);
+        let elapsed_frame = now.saturating_duration_since(self.last_frame) >= FRAME;
+        self.window_frames = self.window_frames.saturating_add(1);
+        if elapsed_frame {
+            // Keep coalescing across consecutive paced windows during a
+            // sustained stream, and do not replenish the interactive burst
+            // budget here: only `note_activity` returns to interactive bursts
+            // after an idle gap with no throttled backlog.
+            let sustained = self.throttled
+                || more_ready
+                || frame_bytes > INTERACTIVE_BYTES
+                || self.window_frames >= INTERACTIVE_FRAMES;
+            self.coalescing |= sustained;
+            self.window_bytes = if sustained { 0 } else { frame_bytes };
+        } else if self.window_frames >= INTERACTIVE_FRAMES {
+            self.coalescing = true;
+        }
+        self.throttled = false;
+        self.last_frame = now;
+        self.last_frame_bytes = frame_bytes;
+    }
+
+    fn wait_timeout_ms(&self, now: Instant) -> i32 {
+        FRAME.saturating_sub(now.saturating_duration_since(self.last_frame)).as_millis().clamp(1, 8) as i32
+    }
+}
+
 struct PendingWrite {
     bytes: Arc<[u8]>,
     user: bool,
@@ -493,7 +589,7 @@ fn run(
     let mut readable = true;
     let (mut eof, mut hung_up, mut notified_exit) = (false, false, false);
     let mut changed = true;
-    let mut last_frame = Instant::now() - FRAME;
+    let mut pacer = FramePacer::new(Instant::now());
     let mut scrollback = 0usize;
     let mut mouse = hotaru_core::input::MouseEncoder::default();
     let mut focused = None;
@@ -503,6 +599,7 @@ fn run(
         if shared.stopping.load(Ordering::Acquire) {
             return Ok(());
         }
+        let mut activity = false;
         // These latest-state controls cannot be rejected by a full input queue.
         // Never reflow, allocate, or call the PTY while holding the UI's mutex.
         let controls = std::mem::take(&mut *shared.controls.lock().unwrap_or_else(|e| e.into_inner()));
@@ -513,15 +610,15 @@ fn run(
             terminal.resize(size.grid);
             last_activity = Instant::now();
             compress_more = true;
-            changed = true;
+            activity = true;
         }
         if let Some(colors) = controls.colors {
             terminal.set_default_colors((*colors).clone());
-            changed = true;
+            activity = true;
         }
         if let Some((shape, blinking)) = controls.cursor {
             terminal.set_default_cursor(shape, blinking);
-            changed = true;
+            activity = true;
         }
         for control in controls.search_navigation.into_iter().chain(controls.search_capture) {
             match control {
@@ -534,7 +631,7 @@ fn run(
                     if let Some(found) = found {
                         scrollback =
                             position.history_rows.saturating_sub(found.start.row).min(terminal.scrollback_len());
-                        changed = true;
+                        activity = true;
                     }
                     tx.send(Msg::SearchNavigated(token, id, found.is_some()));
                 }
@@ -559,7 +656,7 @@ fn run(
                     }
                     if scrollback != 0 {
                         scrollback = 0;
-                        changed = true;
+                        activity = true;
                     }
                 }
                 Ok(Command::Key(event)) => {
@@ -573,7 +670,7 @@ fn run(
                     encoded_input(&mut output, &shared, bytes, reserved)?;
                     if scrollback != 0 && snap {
                         scrollback = 0;
-                        changed = true;
+                        activity = true;
                     }
                 }
                 Ok(Command::Mouse(event)) => {
@@ -599,7 +696,7 @@ fn run(
                         }
                     } else {
                         scrollback = scrollback.saturating_add_signed(lines as isize).min(terminal.scrollback_len());
-                        changed = true;
+                        activity = true;
                     }
                     encoded_input(&mut output, &shared, bytes, 4096)?;
                 }
@@ -624,12 +721,12 @@ fn run(
                     }
                     if scrollback != 0 {
                         scrollback = 0;
-                        changed = true;
+                        activity = true;
                     }
                 }
                 Ok(Command::Scroll(lines)) => {
                     scrollback = scrollback.saturating_add_signed(lines as isize).min(terminal.scrollback_len());
-                    changed = true;
+                    activity = true;
                 }
                 Ok(Command::CopyAll(token)) => {
                     tx.send(Msg::CopySnapshot(token, id, Arc::new(terminal.content_snapshot())));
@@ -639,12 +736,12 @@ fn run(
                     let redraw = terminal.clear_screen() && !eof && !hung_up;
                     encoded_input(&mut output, &shared, if redraw { vec![0x0c] } else { Vec::new() }, 1)?;
                     scrollback = 0;
-                    changed = true;
+                    activity = true;
                 }
                 Ok(Command::Reset) => {
                     terminal.reset();
                     scrollback = 0;
-                    changed = true;
+                    activity = true;
                 }
                 Ok(Command::Reply(bytes)) => {
                     if eof || hung_up {
@@ -665,7 +762,7 @@ fn run(
                     encoded_input(&mut output, &shared, bytes.unwrap_or_default(), PASTE_EVENT)?;
                     if scrollback != 0 {
                         scrollback = 0;
-                        changed = true;
+                        activity = true;
                     }
                 }
                 Ok(Command::Resize(_) | Command::Colors(_) | Command::Cursor(..) | Command::Search(_)) => {
@@ -765,13 +862,20 @@ fn run(
             output_at = 0;
             reply_bytes = 0;
         }
-        if changed && !shared.frame_pending.load(Ordering::Acquire) && (eof || last_frame.elapsed() >= FRAME) {
+        changed |= activity;
+        let can_feed = hung_up || reply_bytes < REPLY_LIMIT;
+        let ready_work = can_feed && (chunk_at < chunk.len() || (!eof && readable));
+        let now = Instant::now();
+        if fed != 0 || activity {
+            pacer.note_activity(now, fed, ready_work);
+        }
+        if changed && !shared.frame_pending.load(Ordering::Acquire) && pacer.should_publish(now, eof, ready_work) {
             shared.frame_pending.store(true, Ordering::Release);
             if !tx.send(Msg::Frame(id, Arc::new(terminal.snapshot_scrolled(scrollback)))) {
                 return Ok(());
             }
             changed = false;
-            last_frame = Instant::now();
+            pacer.on_published(Instant::now(), ready_work);
         }
         if eof
             && !changed
@@ -784,15 +888,13 @@ fn run(
             notified_exit = true;
             // Retain history for copying/scrolling until the tab is closed.
         }
-        let can_feed = hung_up || reply_bytes < REPLY_LIMIT;
-        let ready_work = can_feed && (chunk_at < chunk.len() || (!eof && readable));
         if compress_more && !ready_work && output.is_empty() && last_activity.elapsed() >= Duration::from_millis(100) {
             compress_more = terminal.compress_history_step();
         }
         let timeout = if ready_work {
             0
         } else if changed && !shared.frame_pending.load(Ordering::Acquire) {
-            FRAME.saturating_sub(last_frame.elapsed()).as_millis().clamp(1, 8) as i32
+            pacer.wait_timeout_ms(Instant::now())
         } else if eof && !notified_exit {
             100
         } else if compress_more && output.is_empty() {
@@ -1017,6 +1119,346 @@ mod tests {
         }
         drop(harness);
         worker.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn frame_pacer_publishes_interactive_bursts_immediately_and_coalesces_floods() {
+        let base = Instant::now();
+        let mut pacer = FramePacer::new(base);
+
+        // First interactive echo after idle publishes immediately.
+        let t0 = base + Duration::from_millis(50);
+        pacer.note_activity(t0, 24, false);
+        assert!(pacer.should_publish(t0, false, false));
+        pacer.on_published(t0, false);
+
+        // Second write of a multi-write interactive response (< FRAME later)
+        // also publishes immediately instead of waiting 8 ms.
+        let t1 = t0 + Duration::from_micros(200);
+        pacer.note_activity(t1, 24, false);
+        assert!(pacer.should_publish(t1, false, false));
+        pacer.on_published(t1, false);
+
+        // Third small write finishes the interactive burst budget.
+        let t2 = t1 + Duration::from_micros(200);
+        pacer.note_activity(t2, 24, false);
+        assert!(pacer.should_publish(t2, false, false));
+        pacer.on_published(t2, false);
+
+        // A sustained stream of tiny writes enters FRAME coalescing.
+        let t3 = t2 + Duration::from_micros(200);
+        pacer.note_activity(t3, 24, false);
+        assert!(!pacer.should_publish(t3, false, false));
+        assert!((1..=8).contains(&pacer.wait_timeout_ms(t3)));
+
+        // Once FRAME elapses, the coalesced frame publishes, and coalescing
+        // remains active while updates keep arriving back-to-back.
+        let t4 = t2 + FRAME;
+        pacer.note_activity(t4, 24, false);
+        assert!(pacer.should_publish(t4, false, false));
+        pacer.on_published(t4, false);
+        let t5 = t4 + Duration::from_millis(1);
+        pacer.note_activity(t5, 24, false);
+        assert!(!pacer.should_publish(t5, false, false));
+
+        // EOF always publishes immediately even while coalescing.
+        assert!(pacer.should_publish(t5, true, false));
+
+        // After finishing the throttled window and sitting idle for >= FRAME,
+        // interactive immediate bursts resume.
+        let t6 = t4 + FRAME;
+        assert!(pacer.should_publish(t6, false, false));
+        pacer.on_published(t6, false);
+        let t7 = t6 + FRAME + Duration::from_millis(2);
+        pacer.note_activity(t7, 16, false);
+        assert!(pacer.should_publish(t7, false, false));
+        pacer.on_published(t7, false);
+        let t8 = t7 + Duration::from_micros(200);
+        pacer.note_activity(t8, 16, false);
+        assert!(pacer.should_publish(t8, false, false));
+    }
+
+    #[test]
+    fn frame_pacer_does_not_replenish_burst_budget_across_held_frames() {
+        let base = Instant::now();
+        let mut pacer = FramePacer::new(base);
+        let mut published = Vec::new();
+        let mut frame_pending = false;
+        let mut ack_at: Option<Instant> = None;
+
+        // Continuous 24-byte/ms stream where the UI acknowledges odd frames
+        // immediately and holds even frames for 8 ms (FRAME): after the initial
+        // 3-frame burst budget, every subsequent publication must wait FRAME.
+        for ms in 0u64..40 {
+            let now = base + Duration::from_millis(ms);
+            if ack_at.is_some_and(|due| now >= due) {
+                frame_pending = false;
+                ack_at = None;
+            }
+            pacer.note_activity(now, 24, false);
+            if !frame_pending && pacer.should_publish(now, false, false) {
+                pacer.on_published(now, false);
+                published.push(now);
+                if published.len() % 2 == 0 {
+                    frame_pending = true;
+                    ack_at = Some(now + FRAME);
+                }
+            }
+        }
+
+        assert!(published.len() >= 5, "expected sustained publications, got {}", published.len());
+        for pair in published[2..].windows(2) {
+            assert!(
+                pair[1].saturating_duration_since(pair[0]) >= FRAME,
+                "publications after initial burst were too close: {:?}",
+                pair[1].saturating_duration_since(pair[0])
+            );
+        }
+    }
+
+    #[test]
+    fn frame_pacer_coalesces_bulk_chunks_immediately() {
+        let base = Instant::now();
+        let mut pacer = FramePacer::new(base);
+
+        // A 64 KiB bulk chunk after idle publishes one frame and immediately
+        // enters coalescing, even if the PTY queue briefly drains between reads.
+        let t0 = base + Duration::from_millis(50);
+        pacer.note_activity(t0, GATHER_CHUNK, false);
+        assert!(pacer.should_publish(t0, false, false));
+        pacer.on_published(t0, false);
+
+        let t1 = t0 + Duration::from_micros(100);
+        pacer.note_activity(t1, GATHER_CHUNK, false);
+        assert!(!pacer.should_publish(t1, false, false));
+
+        // Queued multi-chunk work (`more_ready = true`) also coalesces.
+        let mut queued = FramePacer::new(base);
+        queued.note_activity(t0, 64, true);
+        assert!(queued.should_publish(t0, false, true));
+        queued.on_published(t0, true);
+        queued.note_activity(t1, 64, false);
+        assert!(!queued.should_publish(t1, false, false));
+    }
+
+    #[test]
+    fn frame_pacer_resets_window_bytes_cleanly_across_frame_boundaries() {
+        let base = Instant::now();
+
+        // Cumulative INTERACTIVE_BYTES budget within a window: 10 KiB + 6 KiB
+        // publishes immediately, and a subsequent +1 B write crosses 16 KiB and
+        // coalesces.
+        let mut pacer = FramePacer::new(base);
+        let t0 = base + Duration::from_millis(50);
+        pacer.note_activity(t0, 10 * 1024, false);
+        assert!(pacer.should_publish(t0, false, false));
+        pacer.on_published(t0, false);
+
+        let t1 = t0 + Duration::from_millis(1);
+        pacer.note_activity(t1, 6 * 1024, false);
+        assert!(pacer.should_publish(t1, false, false));
+        pacer.on_published(t1, false);
+
+        let t2 = t1 + Duration::from_millis(1);
+        pacer.note_activity(t2, 1, false);
+        assert!(!pacer.should_publish(t2, false, false));
+
+        // When frame_pending holds a 6 KiB write past FRAME (so the worker
+        // wakes with fed == 0 and skips note_activity), publishing must drop
+        // the prior window's 10 KiB and retain only the 6 KiB from this frame.
+        let mut delayed = FramePacer::new(base);
+        delayed.note_activity(t0, 10 * 1024, false);
+        assert!(delayed.should_publish(t0, false, false));
+        delayed.on_published(t0, false);
+
+        delayed.note_activity(t0 + Duration::from_millis(2), 6 * 1024, false);
+        let t_release = t0 + FRAME + Duration::from_millis(4);
+        assert!(delayed.should_publish(t_release, false, false));
+        delayed.on_published(t_release, false);
+
+        let t_next = t_release + Duration::from_micros(200);
+        delayed.note_activity(t_next, 24, false);
+        assert!(delayed.should_publish(t_next, false, false));
+        delayed.on_published(t_next, false);
+
+        // Exceeding 16 KiB with the new window's carried 6 KiB still coalesces.
+        let t_over = t_next + Duration::from_micros(200);
+        delayed.note_activity(t_over, 11 * 1024, false);
+        assert!(!delayed.should_publish(t_over, false, false));
+
+        // When note_activity/should_publish happen just before FRAME and
+        // on_published crosses >= FRAME after snapshotting, prior-window bytes
+        // must not leak into the new window either.
+        let mut straddle = FramePacer::new(base);
+        straddle.note_activity(t0, 10 * 1024, false);
+        assert!(straddle.should_publish(t0, false, false));
+        straddle.on_published(t0, false);
+
+        let t_before = t0 + FRAME - Duration::from_micros(100);
+        let t_after = t0 + FRAME + Duration::from_micros(100);
+        straddle.note_activity(t_before, 6 * 1024, false);
+        assert!(straddle.should_publish(t_before, false, false));
+        straddle.on_published(t_after, false);
+
+        let t_follow = t_after + Duration::from_micros(200);
+        straddle.note_activity(t_follow, 24, false);
+        assert!(straddle.should_publish(t_follow, false, false));
+    }
+
+    #[test]
+    fn frame_pacer_keeps_coalescing_while_the_interface_holds_a_frame_mid_stream() {
+        let base = Instant::now();
+        let mut pacer = FramePacer::new(base);
+        let at = |ms: u64| base + Duration::from_millis(50 + ms);
+
+        // A line every millisecond: three frames at once, then `FRAME` pacing.
+        for ms in 0..3 {
+            pacer.note_activity(at(ms), 24, false);
+            assert!(pacer.should_publish(at(ms), false, false));
+            pacer.on_published(at(ms), false);
+        }
+        for ms in 3..10 {
+            pacer.note_activity(at(ms), 24, false);
+            assert!(!pacer.should_publish(at(ms), false, false));
+        }
+        pacer.note_activity(at(10), 24, false);
+        assert!(pacer.should_publish(at(10), false, false));
+        pacer.on_published(at(10), false);
+
+        // The interface is busy and keeps that frame for 10 ms. The worker
+        // doesn't ask to publish meanwhile (`frame_pending`), and the lines
+        // keep coming, so nothing here is an idle gap.
+        for ms in 11..20 {
+            pacer.note_activity(at(ms), 24, false);
+        }
+        pacer.note_activity(at(20), 24, false);
+        assert!(pacer.should_publish(at(20), false, false));
+        pacer.on_published(at(20), false);
+
+        // The stream is still sustained: the next line waits for `FRAME`
+        // instead of starting three more frames at once.
+        pacer.note_activity(at(21), 24, false);
+        assert!(!pacer.should_publish(at(21), false, false));
+        assert!(pacer.should_publish(at(28), false, false));
+        pacer.on_published(at(28), false);
+
+        // A real quiet gap brings interactive bursts back.
+        pacer.note_activity(at(60), 24, false);
+        assert!(pacer.should_publish(at(60), false, false));
+        pacer.on_published(at(60), false);
+        let after = at(60) + Duration::from_micros(200);
+        pacer.note_activity(after, 24, false);
+        assert!(pacer.should_publish(after, false, false));
+    }
+
+    #[test]
+    fn frame_pacer_publishes_an_idle_echo_just_after_a_held_frame_flushes() {
+        let base = Instant::now();
+        let mut pacer = FramePacer::new(base);
+        let at = |ms| base + Duration::from_millis(ms);
+
+        // The UI holds the 10 ms frame while the last two writes arrive.
+        for ms in 0..=12 {
+            pacer.note_activity(at(ms), 24, false);
+            if ms <= 10 && pacer.should_publish(at(ms), false, false) {
+                pacer.on_published(at(ms), false);
+            }
+        }
+        // The UI catches up and the worker publishes the buffered output.
+        assert!(pacer.should_publish(at(100), false, false));
+        pacer.on_published(at(100), false);
+
+        pacer.note_activity(at(101), 24, false);
+        assert!(pacer.should_publish(at(101), false, false), "the first echo after 89 ms of silence should publish");
+    }
+
+    #[test]
+    fn frame_pacer_counts_only_the_recently_flushed_frame_after_idle() {
+        let base = Instant::now();
+        let at = |ms| base + Duration::from_millis(ms);
+        let mut pacer = FramePacer::new(base);
+        for ms in 0..2 {
+            pacer.note_activity(at(ms), 5 * 1024, false);
+            assert!(pacer.should_publish(at(ms), false, false));
+            pacer.on_published(at(ms), false);
+        }
+        pacer.note_activity(at(2), 6 * 1024, false);
+        assert!(pacer.should_publish(at(8), false, false));
+        pacer.on_published(at(8), false);
+
+        // Of the three frames, only the delayed 6 KiB counts toward this burst.
+        pacer.note_activity(at(10), 24, false);
+        assert!(pacer.should_publish(at(10), false, false));
+        pacer.on_published(at(10), false);
+        pacer.note_activity(at(11), 11 * 1024, false);
+        assert!(!pacer.should_publish(at(11), false, false));
+    }
+
+    #[test]
+    fn frame_pacer_keeps_coalescing_continuous_zero_byte_updates() {
+        let base = Instant::now();
+        let at = |ms: u64| base + Duration::from_millis(50 + ms);
+        let mut pacer = FramePacer::new(base);
+
+        // Continuous zero-byte updates (e.g. live resize or scrollback) publish
+        // three initial frames and then stay coalesced at FRAME, including
+        // when subsequent updates arrive while throttled or while the UI holds
+        // `frame_pending`.
+        for ms in 0..3 {
+            pacer.note_activity(at(ms), 0, false);
+            assert!(pacer.should_publish(at(ms), false, false));
+            pacer.on_published(at(ms), false);
+        }
+        for ms in 3..10 {
+            pacer.note_activity(at(ms), 0, false);
+            assert!(!pacer.should_publish(at(ms), false, false));
+        }
+        pacer.note_activity(at(10), 0, false);
+        assert!(pacer.should_publish(at(10), false, false));
+        pacer.on_published(at(10), false);
+
+        // UI holds the 10 ms frame while zero-byte updates keep arriving.
+        for ms in 11..20 {
+            pacer.note_activity(at(ms), 0, false);
+        }
+        assert!(pacer.should_publish(at(20), false, false));
+        pacer.on_published(at(20), false);
+
+        pacer.note_activity(at(21), 0, false);
+        assert!(!pacer.should_publish(at(21), false, false));
+        assert!(pacer.should_publish(at(28), false, false));
+        pacer.on_published(at(28), false);
+
+        // A real quiet gap restores immediate interactive updates.
+        pacer.note_activity(at(60), 0, false);
+        assert!(pacer.should_publish(at(60), false, false));
+        pacer.on_published(at(60), false);
+        pacer.note_activity(at(61), 0, false);
+        assert!(pacer.should_publish(at(61), false, false));
+    }
+
+    #[test]
+    fn frame_pacer_coalesces_immediate_echo_after_flushed_bulk_chunk() {
+        let base = Instant::now();
+        let at = |ms: u64| base + Duration::from_millis(50 + ms);
+        let mut pacer = FramePacer::new(base);
+
+        // Publish a small frame, then buffer a held bulk chunk (> 16 KiB) that
+        // flushes after a quiet gap.
+        pacer.note_activity(at(0), 24, false);
+        assert!(pacer.should_publish(at(0), false, false));
+        pacer.on_published(at(0), false);
+
+        pacer.note_activity(at(2), GATHER_CHUNK, false);
+        assert!(pacer.should_publish(at(100), false, false));
+        pacer.on_published(at(100), false);
+
+        // A tiny echo < FRAME after the flushed 64 KiB frame charges that
+        // frame's bytes against the active window budget and coalesces until
+        // FRAME elapses.
+        pacer.note_activity(at(101), 24, false);
+        assert!(!pacer.should_publish(at(101), false, false));
+        assert!(pacer.should_publish(at(108), false, false));
     }
 
     #[test]

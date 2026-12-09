@@ -112,9 +112,11 @@ boundary reads, and report absolute package power.
   reads in place (a `udmabuf` or linear GBM buffer shared as a DMA-BUF)
   would remove the copy ([terminals.md](terminals.md#next-a-zero-copy-buffer-for-hotaru),
   [why-toolkits.md](why-toolkits.md#throughput-and-whole-window-redraws)).
-- **Hotaru's extra frame of typing latency** is in its own PTY-to-frame
-  path, not Sukumo's; the proxy traces recorded in why-toolkits.md's smoke
-  runs are the place to start.
+- **Hotaru's extra frame of typing latency** was its own, not Sukumo's:
+  it committed a frame before the program's answer arrived. PR #479
+  removes that ([why-toolkits.md](why-toolkits.md#hotarus-extra-frame)).
+  Still to measure: typing with the cursor blinking, and terminals.md's
+  typing figures again.
 - **Aizome's remaining idle wake-ups:** settings polling was removed on
   6 November; the kit window went from 1 to 0 wakeups/s. Service watchers,
   watchdogs and caret timers remain ([idle-update follow-up](design.md#9-idle-updates-november-2026),

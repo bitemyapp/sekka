@@ -248,9 +248,8 @@ impl Widget for TabStrip {
             let from = last.map_or(0, |i| i + 1);
             after = Count { tabs: n - from, rang: self.bells.iter().skip(from).any(|rang| *rang), reach: counter };
         }
-        if (before, after, view) != (self.before, self.after, self.width) {
-            cx.invalidate_rect(Rect::new(0.0, 0.0, view, height));
-        }
+        // No damage from here: `hash` covers the counts and the width, so the
+        // kit draws the strip again when one of them changes, and only then.
         (self.before, self.after, self.width) = (before, after, view);
         for (i, start) in starts.iter().enumerate() {
             let tab_height = cx.child_size(i).height;

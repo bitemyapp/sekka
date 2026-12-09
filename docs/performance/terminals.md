@@ -99,7 +99,11 @@ lines for the rest; six rounds each; [details](#throughput-with-history)):
   ms at the median), Konsole about half a frame later (21.2 ms), Hotaru
   (26.8 ms) and Ghostty (30.0 ms) about a frame later than foot. All of it
   is between the program's output and the frame; input reaches every
-  terminal's program within a third of a millisecond.
+  terminal's program within a third of a millisecond. Hotaru's frame has
+  since been explained and removed with the cursor still, as the harness
+  runs it (PR #479, [why-toolkits.md](why-toolkits.md#hotarus-extra-frame);
+  with blinking on, Hotaru's default, not measured yet); these figures are
+  from before that.
 - **At rest, Hotaru with its cursor still is nearly silent** (one wake-up a
   second, 0.01 ms of CPU a second); foot, gnome-terminal and Konsole are
   silent. Ghostty wakes 28 times a second and uses the GPU for 4.3 ms a
@@ -366,6 +370,8 @@ runs of 30 keys, still lands many keys a frame late (12–17 ms at the
 median, 29 at the 90th percentile, against foot's 10.5 and 14). The extra
 frame is in Hotaru's own path from the PTY to the frame, not in Sukumo's
 drawing or pacing ([why-toolkits.md](why-toolkits.md#hotarus-extra-frame)).
+That section now has the cause: a frame Hotaru committed before the
+program's answer arrived, which PR #479 removes.
 Against Ghostty, Hotaru is 3.2 ms faster at the median, as it was on wx
 and the laptop on 30 October (1.7 and 2.7 ms there).
 
@@ -709,7 +715,9 @@ What follows from that, against the results:
   GTK's clock and a second render). Hotaru's isn't explained by the code
   as read: Sukumo waits for a frame callback only after a present, and the
   session publishes at once when idle. A trace of the PTY-to-frame path is
-  the next step.
+  the next step. (That trace has since been read: Hotaru committed a
+  frame of its own before the answer arrived. See
+  [why-toolkits.md](why-toolkits.md#hotarus-extra-frame) and PR #479.)
 
 ### Next: a zero-copy buffer for Hotaru
 
