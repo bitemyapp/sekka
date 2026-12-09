@@ -102,11 +102,24 @@ pub struct Logic {
 #[derive(Default)]
 pub struct WinData {
     pub decor: decor::DecorCache,
-    /// While an interactive resize runs from a left or top edge, the
-    /// opposite edges stay put as the client resizes.
-    pub resize_anchor: Option<ResizeAnchor>,
+    /// Anchors attached to interactive resize configures, coalesced into serial
+    /// ranges per distinct anchor so long drags (> 64 motions) never evict the
+    /// anchor for an earlier configure that a slow client has yet to commit.
+    pub resize_anchors: Vec<PendingAnchor>,
     /// The size last asked of the client.
     pub requested_size: Option<(i32, i32)>,
+    /// Nominal placement rectangle last requested for a placed (`Split*`/`Fill`)
+    /// window, so `refit_placed_windows` only preserves a wider client `min_size`
+    /// when the placement target itself has not changed.
+    pub placed_target: Option<Rect>,
+    /// Incremented on external geometry mutations (move, IPC resize, placement,
+    /// relayout, output adoption, stacking/unstacking) so a live `ResizeGrab`
+    /// stops instead of continuing from a stale starting rectangle.
+    pub geom_rev: u64,
+    /// True when an intermediate resize commit updated the active tab's rect
+    /// while deferring peer configures until settlement, so peers still sync on
+    /// settlement even if the final size equals the intermediate size.
+    pub group_sync_pending: bool,
     /// Short post-map grace window during which an initially-unidentified
     /// toplevel (e.g. an X11 askpass before `WM_CLASS` arrives via
     /// xwayland-satellite) may promote to a floating auth prompt on
@@ -117,12 +130,27 @@ pub struct WinData {
     pub late_prompt_may_focus: bool,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResizeAnchor {
     pub left: bool,
     pub top: bool,
     /// The rect when the resize began.
     pub start: Rect,
+    /// Display content bounds when the resize originated from a tiled placement
+    /// (split/fill); `None` for ordinary free-window resizes.
+    #[serde(default)]
+    pub bounds: Option<Rect>,
+    /// True for configures sent while the pointer grab was active; false on the
+    /// release configure sent by `ResizeGrab::unset` (or after logic reload).
+    pub active: bool,
+}
+
+/// A contiguous range of configure serials that share one [`ResizeAnchor`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingAnchor {
+    pub first_serial: u32,
+    pub last_serial: u32,
+    pub anchor: ResizeAnchor,
 }
 
 /// What a logic hands to the next across a reload: the model and what
@@ -133,6 +161,8 @@ pub struct ResizeAnchor {
 pub struct Saved {
     pub model: Option<wm::Model>,
     pub requested_sizes: HashMap<WinId, (i32, i32)>,
+    pub resize_anchors: HashMap<WinId, Vec<PendingAnchor>>,
+    pub group_sync_pending: Vec<WinId>,
     /// Notification cards in motion.
     pub slides: Vec<slides::SavedSlide>,
     pub audible: Vec<i32>,
@@ -177,6 +207,49 @@ impl Logic {
 
     pub fn data(&mut self, id: WinId) -> &mut WinData {
         self.wins.entry(id).or_default()
+    }
+
+    /// Invalidates any pending resize anchors and bumps `geom_rev` so a live
+    /// interactive resize grab sees its starting geometry was superseded.
+    pub fn invalidate_resize(&mut self, id: WinId) {
+        let d = self.data(id);
+        d.geom_rev = d.geom_rev.wrapping_add(1);
+        d.resize_anchors.clear();
+        d.placed_target = None;
+    }
+
+    /// Associates a configure `serial` with the resize `anchor` that produced it,
+    /// coalescing consecutive configures with the same anchor into a single
+    /// serial range so long drags never evict an older outstanding serial.
+    pub fn push_resize_anchor(&mut self, id: WinId, serial: u32, anchor: ResizeAnchor) {
+        let anchors = &mut self.data(id).resize_anchors;
+        if let Some(last) = anchors.last_mut() {
+            if last.anchor == anchor {
+                last.last_serial = serial;
+                return;
+            }
+            if last.first_serial == serial && last.last_serial == serial {
+                last.anchor = anchor;
+                return;
+            }
+        }
+        anchors.push(PendingAnchor { first_serial: serial, last_serial: serial, anchor });
+    }
+
+    /// Resolves the resize anchor that produced `current_serial`, pruning
+    /// superseded ranges and clearing inactive entries once settled.
+    pub fn anchor_for_serial(&mut self, id: WinId, current_serial: Option<u32>, settled: bool) -> Option<ResizeAnchor> {
+        let d = self.wins.get_mut(&id)?;
+        let cs = current_serial?;
+        let idx = d.resize_anchors.iter().rposition(|e| cs.wrapping_sub(e.first_serial) as i32 >= 0)?;
+        let entry = d.resize_anchors[idx];
+        if idx > 0 {
+            d.resize_anchors.drain(..idx);
+        }
+        if settled && !entry.anchor.active && cs.wrapping_sub(entry.last_serial) as i32 >= 0 {
+            d.resize_anchors.clear();
+        }
+        Some(entry.anchor)
     }
 }
 

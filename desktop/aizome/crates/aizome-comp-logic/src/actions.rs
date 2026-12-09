@@ -10,6 +10,7 @@ use smithay::output::Output;
 use smithay::reexports::wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode as DecorationMode;
 use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel;
 use smithay::reexports::wayland_server::Resource;
+use smithay::utils::Serial;
 use smithay::wayland::compositor::with_states;
 use smithay::wayland::shell::xdg::{ToplevelSurface, XdgToplevelSurfaceData};
 use tracing::info;
@@ -20,7 +21,7 @@ use crate::wm::{DeskId, DeskMove, Placement, Refocus, Role, ScreenGeom, Side};
 /// One work area for initial bounds, restored geometry, fill/split and
 /// subsequent shell/output changes. The Deskbar does not use an exclusive
 /// zone, but automatic placement must reserve its column all the same.
-fn window_area(az: &Aizome, output: &Output) -> Rect {
+pub(crate) fn window_area(az: &Aizome, output: &Output) -> Rect {
     crate::wm::beside(az.usable_area(output), az.deskbar_rect(output))
 }
 
@@ -263,6 +264,7 @@ impl Actions for State {
                 w.placement = Placement::Free;
                 w.restore = None;
             }
+            l.invalidate_resize(m);
             l.window_changed(m);
         }
         self.az.queue_redraw_rect(old);
@@ -276,14 +278,20 @@ impl Actions for State {
         let old = w.rect;
         // Within the sizes the client allows, as a resize by the edges is
         // (Tenki under 640pt wide stacks its words a letter to a line).
-        let (min, max) = crate::grabs::size_limits(self, id);
-        let rect = Rect::new(rect.x, rect.y, rect.w.clamp(min.0, max.0), rect.h.clamp(min.1, max.1));
+        let limits = crate::grabs::size_limits(self, id);
+        let rect = Rect::new(
+            rect.x,
+            rect.y,
+            rect.w.clamp(limits.min.0, limits.max.0),
+            rect.h.clamp(limits.min.1, limits.max.1),
+        );
         let members = self.lg.m().wm.set_rect(id, rect);
         for m in members {
             if let Some(w) = self.lg.m().wm.get_mut(m) {
                 w.placement = Placement::Free;
                 w.restore = None;
             }
+            self.lg.m().invalidate_resize(m);
             self.request_size(m, rect.w, rect.h);
             self.configure(m);
             self.lg.m().window_changed(m);
@@ -421,6 +429,7 @@ impl Actions for State {
         let Some(changed) = l.wm.stack_at(a, b, at) else { return false };
         let rect = l.wm.get(a).map(|w| w.rect).unwrap_or_default();
         for m in &changed {
+            self.lg.m().invalidate_resize(*m);
             self.request_size(*m, rect.w, rect.h);
             self.configure(*m);
         }
@@ -463,6 +472,7 @@ impl Actions for State {
             w.tab_offset = 0;
             w.home = None;
         }
+        l.invalidate_resize(id);
         for m in group {
             l.window_changed(m);
         }
@@ -563,52 +573,7 @@ impl Actions for State {
     /// Sends a window its state: size, activated, fill/split/full screen,
     /// decoration mode and bounds.
     fn configure(&mut self, id: WinId) {
-        let l = self.lg.m();
-        let Some(w) = l.wm.get(id) else { return };
-        let Some(m) = self.az.windows.get(&id) else { return };
-        let focused = l.wm.focused() == Some(id);
-        let parked = l.wm.is_parked_window(id);
-        let placement = w.placement;
-        let ssd = w.ssd;
-        let rect = w.rect;
-        let requested = l.wins.get(&id).and_then(|d| d.requested_size);
-        let size = requested.or_else(|| (placement != Placement::Free).then_some((rect.w, rect.h)));
-        let bounds = self.az.output_for_rect(rect).map(|o| window_area(&self.az, &o));
-        let insets = l.insets_for(id);
-        let toplevel = m.toplevel().clone();
-        toplevel.with_pending_state(|s| {
-            use xdg_toplevel::State as S;
-            let set = |s: &mut smithay::wayland::shell::xdg::ToplevelState, st: S, on: bool| {
-                if on {
-                    s.states.set(st);
-                } else {
-                    s.states.unset(st);
-                }
-            };
-            set(s, S::Activated, focused);
-            // A parked Desk's windows: clients stop drawing until it wakes
-            // (smithay leaves it out for clients older than xdg-shell 6).
-            set(s, S::Suspended, parked);
-            set(s, S::Maximized, placement == Placement::Fill);
-            set(s, S::Fullscreen, placement == Placement::Fullscreen);
-            let left = placement == Placement::SplitLeft;
-            let right = placement == Placement::SplitRight;
-            set(s, S::TiledLeft, left || placement == Placement::Fill);
-            set(s, S::TiledRight, right || placement == Placement::Fill);
-            set(s, S::TiledTop, left || right || placement == Placement::Fill);
-            set(s, S::TiledBottom, left || right || placement == Placement::Fill);
-            if let Some((w, h)) = size {
-                s.size = Some((w, h).into());
-            }
-            if let Some(b) = bounds {
-                let b = b.inset(insets);
-                s.bounds = Some((b.w, b.h).into());
-            }
-            s.decoration_mode = Some(if ssd { DecorationMode::ServerSide } else { DecorationMode::ClientSide });
-        });
-        if toplevel.is_initial_configure_sent() {
-            toplevel.send_pending_configure();
-        }
+        let _ = configure_serial(self, id);
     }
 
     fn window_info(&self, id: WinId) -> Option<WindowInfo> {
@@ -658,6 +623,104 @@ fn after_visibility_change(st: &mut State, id: WinId) {
     st.redraw_window(id);
 }
 
+/// Sends a window its state (size, activated, fill/split/full screen,
+/// decoration mode and bounds) and returns the configure serial if one was
+/// sent to the client.
+pub(crate) fn configure_serial(st: &mut State, id: WinId) -> Option<Serial> {
+    let l = st.lg.m();
+    let w = l.wm.get(id)?;
+    let m = st.az.windows.get(&id)?;
+    let focused = l.wm.focused() == Some(id);
+    let parked = l.wm.is_parked_window(id);
+    let placement = w.placement;
+    let ssd = w.ssd;
+    let rect = w.rect;
+    let requested = l.wins.get(&id).and_then(|d| d.requested_size);
+    let size = requested.or_else(|| (placement != Placement::Free).then_some((rect.w, rect.h)));
+    let bounds = st.az.output_for_rect(rect).map(|o| window_area(&st.az, &o));
+    let insets = l.insets_for(id);
+    let toplevel = m.toplevel().clone();
+    toplevel.with_pending_state(|s| {
+        use xdg_toplevel::State as S;
+        let set = |s: &mut smithay::wayland::shell::xdg::ToplevelState, st: S, on: bool| {
+            if on {
+                s.states.set(st);
+            } else {
+                s.states.unset(st);
+            }
+        };
+        set(s, S::Activated, focused);
+        // A parked Desk's windows: clients stop drawing until it wakes
+        // (smithay leaves it out for clients older than xdg-shell 6).
+        set(s, S::Suspended, parked);
+        set(s, S::Maximized, placement == Placement::Fill);
+        set(s, S::Fullscreen, placement == Placement::Fullscreen);
+        let left = placement == Placement::SplitLeft;
+        let right = placement == Placement::SplitRight;
+        set(s, S::TiledLeft, left || placement == Placement::Fill);
+        set(s, S::TiledRight, right || placement == Placement::Fill);
+        set(s, S::TiledTop, left || right || placement == Placement::Fill);
+        set(s, S::TiledBottom, left || right || placement == Placement::Fill);
+        if let Some((w, h)) = size {
+            s.size = Some((w, h).into());
+        }
+        if let Some(b) = bounds {
+            let b = b.inset(insets);
+            s.bounds = Some((b.w, b.h).into());
+        }
+        s.decoration_mode = Some(if ssd { DecorationMode::ServerSide } else { DecorationMode::ClientSide });
+    });
+    if toplevel.is_initial_configure_sent() { toplevel.send_pending_configure() } else { None }
+}
+
+/// Computes the committed content rectangle for a client commit of `size`,
+/// keeping anchored opposite edges put during interactive resizes and keeping
+/// placed windows (and tiled-origin constrained resizes) inside their display
+/// work area whenever the client's size fits.
+pub(crate) fn committed_rect(
+    old: Rect,
+    size: (i32, i32),
+    anchor: Option<crate::ResizeAnchor>,
+    placement: Placement,
+    area: Rect,
+    insets: crate::wm::Insets,
+) -> Rect {
+    let mut r = Rect::new(old.x, old.y, size.0, size.1);
+    if let Some(a) = anchor {
+        // Apply an anchor while at least one horizontal and one vertical edge
+        // still aligns with `a.start`, rejecting external moves while allowing
+        // an overlapping earlier grab to have moved the opposite edge.
+        let valid_x = old.right() == a.start.right() || old.x == a.start.x;
+        let valid_y = old.bottom() == a.start.bottom() || old.y == a.start.y;
+        if valid_x && valid_y {
+            r.x = if a.left { a.start.right() - size.0 } else { a.start.x };
+            r.y = if a.top { a.start.bottom() - size.1 } else { a.start.y };
+            if let Some(b) = a.bounds {
+                // If a client raises its min_size during a constrained resize
+                // so the window would overhang `b`, slide it back inside `b`
+                // while it still fits; if larger than the entire work area,
+                // start at `b`'s leading edge.
+                if size.0 <= b.w {
+                    r.x = r.x.clamp(b.x, b.right() - size.0);
+                } else {
+                    r.x = b.x;
+                }
+                if size.1 <= b.h {
+                    r.y = r.y.clamp(b.y, b.bottom() - size.1);
+                } else {
+                    r.y = b.y;
+                }
+            }
+        }
+    } else if !matches!(placement, Placement::Free | Placement::Fullscreen) {
+        if placement == Placement::SplitRight {
+            r.x = old.right() - size.0;
+        }
+        r = crate::wm::clamp_into(r, area, insets);
+    }
+    r
+}
+
 fn after_placement(st: &mut State, id: WinId, old: Option<Rect>, mut rect: Rect) {
     if st.lg.r().wm.get(id).is_some_and(|w| w.placement == Placement::Free) {
         // A saved free rectangle can outlive an output or Deskbar change.
@@ -668,8 +731,12 @@ fn after_placement(st: &mut State, id: WinId, old: Option<Rect>, mut rect: Rect)
             rect = fitted;
         }
     }
+    let is_placed =
+        st.lg.r().wm.get(id).is_some_and(|w| !matches!(w.placement, Placement::Free | Placement::Fullscreen));
     let members = st.lg.r().wm.group_members(id);
     for m in &members {
+        st.lg.m().invalidate_resize(*m);
+        st.lg.m().data(*m).placed_target = is_placed.then_some(rect);
         st.request_size(*m, rect.w, rect.h);
         st.configure(*m);
         st.lg.m().window_changed(*m);
@@ -795,11 +862,28 @@ pub fn sync_screens(st: &mut State) {
 /// Windows the model moved or resized to fit a display (a Desk came from
 /// another one, a parked Desk woke) hear their new state.
 pub fn apply_relaid(st: &mut State) {
-    let ids = st.lg.m().wm.take_relaid();
-    for id in ids {
-        let Some(rect) = st.lg.r().wm.get(id).map(|w| w.rect) else { continue };
+    let targets: Vec<(WinId, Rect, Placement)> = {
+        let l = st.lg.m();
+        let ids = l.wm.take_relaid();
+        ids.into_iter().filter_map(|id| l.wm.get(id).map(|w| (id, w.rect, w.placement))).collect()
+    };
+    for (id, rect, placement) in targets {
+        let had_request = st.lg.r().wins.get(&id).and_then(|d| d.requested_size).is_some();
+        let active_in_group = st.lg.r().wm.is_group_active(id);
+        st.lg.m().invalidate_resize(id);
+        let is_placed = !matches!(placement, Placement::Free | Placement::Fullscreen);
+        st.lg.m().data(id).placed_target = is_placed.then_some(rect);
         let drawn = st.az.windows.get(&id).map(|m| m.window.geometry().size);
-        if drawn.is_some_and(|s| (s.w, s.h) != (rect.w, rect.h)) {
+        if is_placed
+            && active_in_group
+            && let Some(s) = drawn
+            && (s.w > rect.w || s.h > rect.h)
+        {
+            let (area, insets) = st.usable_for(id);
+            let immediate = committed_rect(rect, (s.w, s.h), None, placement, area, insets);
+            st.lg.m().wm.fit_rect(id, immediate);
+        }
+        if had_request || drawn.is_some_and(|s| (s.w, s.h) != (rect.w, rect.h)) {
             st.request_size(id, rect.w, rect.h);
         }
         st.configure(id);
@@ -817,6 +901,7 @@ pub fn adopt_screen(st: &mut State, id: WinId) {
     }
     let family = st.lg.r().wm.family(id);
     for m in family {
+        st.lg.m().invalidate_resize(m);
         st.lg.m().window_changed(m);
         st.configure(m);
     }
@@ -1102,14 +1187,19 @@ pub fn window_committed(st: &mut State, id: WinId, is_root: bool) {
     let l = st.lg.m();
     let Some(w) = l.wm.get(id) else { return };
     let old = w.rect;
+    let placement = w.placement;
     let size = (geo.size.w.max(1), geo.size.h.max(1));
     let requested = l.wins.get(&id).and_then(|d| d.requested_size);
-    let latest_committed = requested.is_none()
-        || with_states(toplevel.wl_surface(), |states| {
-            let data = states.data_map.get::<XdgToplevelSurfaceData>().unwrap().lock().unwrap();
-            data.pending_configures().is_empty() && data.current_serial == data.configure_serial
-        });
-    if !latest_committed || requested.is_some_and(|wanted| committed.size.map(|s| (s.w, s.h)) != Some(wanted)) {
+    let has_anchors = l.wins.get(&id).is_some_and(|d| !d.resize_anchors.is_empty());
+    let (current_serial, pending_empty_and_synced) = with_states(toplevel.wl_surface(), |states| {
+        let data = states.data_map.get::<XdgToplevelSurfaceData>().unwrap().lock().unwrap();
+        let synced = data.pending_configures().is_empty() && data.current_serial == data.configure_serial;
+        (data.current_serial.map(u32::from), synced)
+    });
+    let latest_committed = (requested.is_none() && !has_anchors) || pending_empty_and_synced;
+    let settled = latest_committed && requested.is_none_or(|wanted| committed.size.map(|s| (s.w, s.h)) == Some(wanted));
+    let anchor = l.anchor_for_serial(id, current_serial, settled);
+    if !settled && anchor.is_none() {
         // The client is still drawing an older configure. In particular,
         // do not copy that obsolete size to every member of a tab group.
         // Check serials too: a grow/shrink/grow can request the same size
@@ -1119,30 +1209,41 @@ pub fn window_committed(st: &mut State, id: WinId, is_root: bool) {
         st.redraw_window(id);
         return;
     }
-    if requested.is_some() {
+    if settled && requested.is_some() {
         l.data(id).requested_size = None;
     }
-    if (old.w, old.h) != size && l.wm.is_group_active(id) {
-        let d = l.data(id);
-        let mut r = Rect::new(old.x, old.y, size.0, size.1);
-        if let Some(a) = d.resize_anchor {
-            if a.left {
-                r.x = a.start.right() - size.0;
+    let active_in_group = l.wm.is_group_active(id);
+    let sync_pending = l.wins.get(&id).is_some_and(|d| d.group_sync_pending);
+    if active_in_group {
+        let (area, insets) = st.usable_for(id);
+        let r = committed_rect(old, size, anchor, placement, area, insets);
+        if r != old {
+            // The client's own size, as asked or its constraints allow: where
+            // it was on another display still holds.
+            let members = st.lg.m().wm.fit_rect(id, r);
+            if settled {
+                st.lg.m().data(id).group_sync_pending = false;
+                for other in members.into_iter().filter(|o| *o != id) {
+                    st.request_size(other, size.0, size.1);
+                    st.configure(other);
+                }
+            } else if members.len() > 1 {
+                st.lg.m().data(id).group_sync_pending = true;
             }
-            if a.top {
-                r.y = a.start.bottom() - size.1;
+            st.az.queue_redraw_rect(old);
+            st.lg.m().window_changed(id);
+            st.az.window_outputs_dirty = true;
+        } else if settled && sync_pending {
+            // An intermediate commit already wrote `r` to the group, and the
+            // settled commit kept the same size (e.g. cell rounding): still
+            // reconcile peer tabs against the settled active size.
+            st.lg.m().data(id).group_sync_pending = false;
+            let members = st.lg.r().wm.group_members(id);
+            for other in members.into_iter().filter(|o| *o != id) {
+                st.request_size(other, size.0, size.1);
+                st.configure(other);
             }
         }
-        // The client's own size, as asked or its constraints allow: where
-        // it was on another display still holds.
-        let members = l.wm.fit_rect(id, r);
-        for other in members.into_iter().filter(|o| *o != id) {
-            st.request_size(other, size.0, size.1);
-            st.configure(other);
-        }
-        st.az.queue_redraw_rect(old);
-        st.lg.m().window_changed(id);
-        st.az.window_outputs_dirty = true;
     }
     st.redraw_window(id);
 }
@@ -1319,12 +1420,33 @@ pub fn refit_placed_windows(st: &mut State, output: &Output) {
             Placement::Fullscreen => out_rect,
             _ => area.inset(insets),
         };
-        if r != old {
-            l.wm.fit_rect(id, r);
+        let is_placed = !matches!(placement, Placement::Free | Placement::Fullscreen);
+        let target_unchanged = is_placed && l.wins.get(&id).and_then(|d| d.placed_target) == Some(r);
+        let accepted_current = target_unchanged
+            && (old.w > r.w || old.h > r.h)
+            && committed_rect(r, (old.w, old.h), None, placement, usable, insets) == old;
+        let stale_placed_request =
+            is_placed && l.wins.get(&id).is_some_and(|d| d.requested_size.is_some()) && !target_unchanged;
+        if (r != old && !accepted_current) || stale_placed_request {
+            let immediate = if is_placed && (old.w > r.w || old.h > r.h) {
+                committed_rect(r, (old.w, old.h), None, placement, usable, insets)
+            } else {
+                r
+            };
+            l.wm.fit_rect(id, immediate);
             after_placement(st, id, Some(old), r);
         } else {
-            // Bounds may change even when the window itself still fits.
+            // Bounds may change even when the window itself still fits: keep
+            // any pending bounded resize anchors in sync with the updated work area.
+            let updated_bounds = usable.inset(insets);
             for m in l.wm.group_members(id) {
+                if let Some(d) = st.lg.m().wins.get_mut(&m) {
+                    for entry in &mut d.resize_anchors {
+                        if entry.anchor.bounds.is_some() {
+                            entry.anchor.bounds = Some(updated_bounds);
+                        }
+                    }
+                }
                 st.configure(m);
             }
         }
@@ -1392,4 +1514,134 @@ pub fn adopt_windows(st: &mut State) {
     }
     st.az.window_outputs_dirty = true;
     st.az.queue_redraw_all();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::wm::Insets;
+    use crate::{Logic, ResizeAnchor, Saved};
+
+    #[test]
+    fn committed_rect_anchors_intermediate_resizes_and_clamps_placed_windows() {
+        let area = Rect::new(0, 24, 1280, 776);
+        let insets = Insets { left: 1, right: 1, top: 26, bottom: 1 };
+        let bounds = area.inset(insets); // Rect(1, 50, 1278, 749), right = 1279
+        let split_right = Rect::new(641, 50, 638, 749);
+
+        // Intermediate left-edge drag commit stays anchored to the right edge.
+        let left_anchor =
+            ResizeAnchor { left: true, top: false, start: split_right, bounds: Some(bounds), active: true };
+        assert_eq!(
+            committed_rect(split_right, (900, 749), Some(left_anchor), Placement::Free, area, insets),
+            Rect::new(379, 50, 900, 749)
+        );
+
+        // Client raises min_size to 760 during a right-edge constrained drag:
+        // slides left to fit inside bounds rather than bleeding onto display 2.
+        let right_anchor =
+            ResizeAnchor { left: false, top: false, start: split_right, bounds: Some(bounds), active: true };
+        assert_eq!(
+            committed_rect(split_right, (760, 749), Some(right_anchor), Placement::Free, area, insets),
+            Rect::new(519, 50, 760, 749)
+        );
+        // If min_size exceeds the whole display width, pin to bounds.x.
+        assert_eq!(
+            committed_rect(split_right, (1400, 749), Some(right_anchor), Placement::Free, area, insets),
+            Rect::new(1, 50, 1400, 749)
+        );
+
+        // Free-window drag (bounds = None) keeps left-edge anchoring without
+        // display clamping.
+        let free_anchor = ResizeAnchor { left: true, top: false, start: split_right, bounds: None, active: true };
+        assert_eq!(
+            committed_rect(split_right, (1400, 749), Some(free_anchor), Placement::Free, area, insets),
+            Rect::new(-121, 50, 1400, 749)
+        );
+
+        // Structural guard: if the window was moved so old.right() != start.right(),
+        // a stale left anchor is ignored.
+        let moved = Rect::new(100, 120, 440, 300);
+        assert_eq!(
+            committed_rect(moved, (500, 320), Some(left_anchor), Placement::Free, area, insets),
+            Rect::new(100, 120, 500, 320)
+        );
+
+        // Placed windows (SplitRight, SplitLeft, Fill) with wide min_size stay
+        // clamped inside their display work area.
+        assert_eq!(
+            committed_rect(split_right, (760, 749), None, Placement::SplitRight, area, insets),
+            Rect::new(519, 50, 760, 749)
+        );
+        let fill = Rect::new(1, 50, 1278, 749);
+        assert_eq!(committed_rect(fill, (1278, 749), None, Placement::Fill, area, insets), Rect::new(1, 50, 1278, 749));
+        let split_left = Rect::new(1, 50, 638, 749);
+        assert_eq!(
+            committed_rect(split_left, (760, 749), None, Placement::SplitLeft, area, insets),
+            Rect::new(1, 50, 760, 749)
+        );
+    }
+
+    #[test]
+    fn anchor_for_serial_isolates_overlapping_grabs_and_clears_on_release_settle() {
+        let mut logic = Logic::new(&Default::default());
+        let id: WinId = 1;
+        let start = Rect::new(641, 50, 638, 749);
+        let grab1_active = ResizeAnchor { left: true, top: false, start, bounds: None, active: true };
+        let grab1_release = ResizeAnchor { active: false, ..grab1_active };
+        let grab2_active = ResizeAnchor { left: false, top: false, start, bounds: None, active: true };
+
+        // 65 distinct motion configures with the same anchor coalesce into one
+        // serial range so committing the oldest serial never loses its anchor.
+        for serial in 10u32..75 {
+            logic.push_resize_anchor(id, serial, grab1_active);
+        }
+        assert_eq!(logic.wins[&id].resize_anchors.len(), 1);
+        logic.push_resize_anchor(id, 75, grab1_release);
+        logic.push_resize_anchor(id, 76, grab2_active);
+
+        // Commit for oldest serial 10 (grab 1) still gets grab 1's left anchor,
+        // even after 65+ motions and even though grab 2 has already started.
+        assert_eq!(logic.anchor_for_serial(id, Some(10), false), Some(grab1_active));
+        // Commit for serial 75 gets grab 1's release anchor (not yet settled, 76 pending).
+        assert_eq!(logic.anchor_for_serial(id, Some(75), false), Some(grab1_release));
+        // Commit for serial 76 gets grab 2's anchor and prunes earlier ranges.
+        assert_eq!(logic.anchor_for_serial(id, Some(76), true), Some(grab2_active));
+        assert_eq!(logic.wins[&id].resize_anchors.len(), 1);
+
+        // Release configure for grab 2 clears all anchors once settled.
+        let grab2_release = ResizeAnchor { active: false, ..grab2_active };
+        logic.push_resize_anchor(id, 77, grab2_release);
+        assert_eq!(logic.anchor_for_serial(id, Some(77), true), Some(grab2_release));
+        assert!(logic.wins[&id].resize_anchors.is_empty());
+
+        // Overlapping grab 2 (right-edge) keeps grab 2's starting origin even
+        // after grab 1's late commit shifted `old.x` left, and the opposite
+        // order (right-edge shrink followed by left-edge grab) keeps grab 2's
+        // right anchor even after grab 1's late commit shifted `old.right()`.
+        let area = Rect::new(0, 24, 1280, 776);
+        let insets = Insets { left: 1, right: 1, top: 26, bottom: 1 };
+        let after_grab1 = Rect::new(401, 50, 878, 749);
+        assert_eq!(
+            committed_rect(after_grab1, (678, 749), Some(grab2_active), Placement::Free, area, insets),
+            Rect::new(641, 50, 678, 749)
+        );
+        let after_right_shrink = Rect::new(641, 50, 538, 749);
+        assert_eq!(
+            committed_rect(after_right_shrink, (678, 749), Some(grab1_active), Placement::Free, area, insets),
+            Rect::new(601, 50, 678, 749)
+        );
+
+        // Saved JSON round-trip preserves resize_anchors and group_sync_pending.
+        let pending = crate::PendingAnchor { first_serial: 20, last_serial: 25, anchor: grab1_release };
+        let saved = Saved {
+            resize_anchors: [(id, vec![pending])].into_iter().collect(),
+            group_sync_pending: vec![id],
+            ..Saved::default()
+        };
+        let encoded = serde_json::to_string(&saved).unwrap();
+        let decoded: Saved = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded.resize_anchors[&id], vec![pending]);
+        assert_eq!(decoded.group_sync_pending, vec![id]);
+    }
 }

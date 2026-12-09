@@ -324,6 +324,32 @@ pub struct ResizeGrab {
     win: WinId,
     edges: Edges,
     start_rect: Rect,
+    start_geom_rev: u64,
+    /// Display content bounds when the resize began from a tiled placement
+    /// (split/fill); `None` for ordinary free-window resizes.
+    bounds: Option<Rect>,
+    /// Every window that received `State::Resizing` when the grab began, with
+    /// its `geom_rev` at grab start, so `unset` cleans up even detached tabs.
+    participants: Vec<(WinId, u64)>,
+}
+
+impl ResizeGrab {
+    fn anchor(&self, active: bool) -> ResizeAnchor {
+        ResizeAnchor {
+            left: self.edges.contains(Edges::LEFT),
+            top: self.edges.contains(Edges::TOP),
+            start: self.start_rect,
+            bounds: self.bounds,
+            active,
+        }
+    }
+}
+
+/// Client min/max size constraints normalized for interactive and IPC resizes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ResizeLimits {
+    pub min: (i32, i32),
+    pub max: (i32, i32),
 }
 
 pub fn start_resize(
@@ -340,14 +366,19 @@ pub fn start_resize(
         return;
     }
     let start_rect = w.rect;
+    let was_placed = w.placement != crate::wm::Placement::Free;
+    let bounds = was_placed
+        .then(|| {
+            crate::actions::window_output(state, win)
+                .map(|o| crate::actions::window_area(&state.az, &o).inset(state.lg.r().insets_for(win)))
+        })
+        .flatten();
+    let start_geom_rev = state.lg.m().data(win).geom_rev;
+    let mut participants = Vec::new();
     for m in state.lg.m().wm.group_members(win) {
         if let Some(mm) = state.az.windows.get(&m) {
             mm.toplevel().with_pending_state(|s| s.states.set(xdg_toplevel::State::Resizing));
-            state.lg.m().data(m).resize_anchor = Some(ResizeAnchor {
-                left: edges.contains(Edges::LEFT),
-                top: edges.contains(Edges::TOP),
-                start: start_rect,
-            });
+            participants.push((m, state.lg.m().data(m).geom_rev));
         }
         if let Some(w) = state.lg.m().wm.get_mut(m) {
             // A size of its own now: where it was on another display goes.
@@ -358,21 +389,58 @@ pub fn start_resize(
             }
         }
     }
-    let grab = ResizeGrab { start: start_data(pos, button), win, edges, start_rect };
+    let grab =
+        ResizeGrab { start: start_data(pos, button), win, edges, start_rect, start_geom_rev, bounds, participants };
     state.az.cursor_override = Some(edges.cursor());
     state.set_logic_pointer_grab(grab, serial, PointerFocusMode::Clear);
 }
 
 /// The size limits a client set.
-pub fn size_limits(state: &State, win: WinId) -> ((i32, i32), (i32, i32)) {
-    let Some(m) = state.az.windows.get(&win) else { return ((64, 32), (i32::MAX, i32::MAX)) };
+pub fn size_limits(state: &State, win: WinId) -> ResizeLimits {
+    let Some(m) = state.az.windows.get(&win) else {
+        return ResizeLimits { min: (64, 32), max: (i32::MAX, i32::MAX) };
+    };
     let (min, max) = smithay::wayland::compositor::with_states(m.surface(), |s| {
         let c = *s.cached_state.get::<smithay::wayland::shell::xdg::SurfaceCachedState>().current();
         (c.min_size, c.max_size)
     });
-    let min = (min.w.max(64), min.h.max(32));
     let max = (if max.w > 0 { max.w } else { i32::MAX }, if max.h > 0 { max.h } else { i32::MAX });
-    (min, max)
+    // Keep a client's legal max_size below the compositor's 64×32 floor intact.
+    let min = (min.w.max(64).min(max.0).max(1), min.h.max(32).min(max.1).max(1));
+    ResizeLimits { min, max }
+}
+
+/// Clamps an interactive resize to the client's size limits and optional display
+/// content bounds (set for resizes starting from a tiled placement so dragging
+/// an edge never bleeds onto an adjacent display or behind the menu bar/Deskbar).
+/// If `start` already extends past an edge, shrinking remains allowed without
+/// letting the window grow even further past that edge.
+pub fn clamp_resize_size(
+    start: Rect,
+    edges: Edges,
+    w: i32,
+    h: i32,
+    limits: ResizeLimits,
+    bounds: Option<Rect>,
+) -> (i32, i32) {
+    let (mut max_w, mut max_h) = limits.max;
+    if let Some(b) = bounds {
+        if edges.contains(Edges::RIGHT) {
+            let limit = (b.right() - start.x).max(start.w);
+            max_w = max_w.min(limit);
+        } else if edges.contains(Edges::LEFT) {
+            let limit = (start.right() - b.x).max(start.w);
+            max_w = max_w.min(limit);
+        }
+        if edges.contains(Edges::BOTTOM) {
+            let limit = (b.bottom() - start.y).max(start.h);
+            max_h = max_h.min(limit);
+        } else if edges.contains(Edges::TOP) {
+            let limit = (start.bottom() - b.y).max(start.h);
+            max_h = max_h.min(limit);
+        }
+    }
+    (w.clamp(limits.min.0, max_w.max(limits.min.0)), h.clamp(limits.min.1, max_h.max(limits.min.1)))
 }
 
 impl PointerGrab<State> for ResizeGrab {
@@ -384,6 +452,12 @@ impl PointerGrab<State> for ResizeGrab {
         event: &MotionEvent,
     ) {
         handle.motion(data, None, event);
+        let stale = data.lg.r().wm.get(self.win).is_none_or(|w| w.fullscreen())
+            || data.lg.r().wins.get(&self.win).map_or(0, |d| d.geom_rev) != self.start_geom_rev;
+        if stale {
+            handle.unset_grab(self, data, event.serial, event.time, true);
+            return;
+        }
         let d = event.location - self.start.location;
         let (dx, dy) = (d.x.round() as i32, d.y.round() as i32);
         let r = self.start_rect;
@@ -398,12 +472,53 @@ impl PointerGrab<State> for ResizeGrab {
         } else if self.edges.contains(Edges::BOTTOM) {
             h += dy;
         }
-        let (min, max) = size_limits(data, self.win);
-        w = w.clamp(min.0, max.0);
-        h = h.clamp(min.1, max.1);
+        if self.bounds.is_some() {
+            let current_bounds = crate::actions::window_output(data, self.win)
+                .map(|o| crate::actions::window_area(&data.az, &o).inset(data.lg.r().insets_for(self.win)));
+            if current_bounds != self.bounds {
+                self.bounds = current_bounds;
+                for &(m, _) in &self.participants {
+                    if let Some(d) = data.lg.m().wins.get_mut(&m) {
+                        for entry in &mut d.resize_anchors {
+                            if entry.anchor.active {
+                                entry.anchor.bounds = current_bounds;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let limits = size_limits(data, self.win);
+        let (w, h) = clamp_resize_size(r, self.edges, w, h, limits, self.bounds);
+        let anchor = self.anchor(true);
         for m in data.lg.m().wm.group_members(self.win) {
+            let current_rev = data.lg.m().data(m).geom_rev;
+            match self.participants.iter_mut().find(|(p, _)| *p == m) {
+                Some((_, rev)) if *rev != current_rev => {
+                    if let Some(mm) = data.az.windows.get(&m) {
+                        mm.toplevel().with_pending_state(|s| s.states.set(xdg_toplevel::State::Resizing));
+                    }
+                    *rev = current_rev;
+                }
+                Some(_) => {}
+                None => {
+                    if let Some(mm) = data.az.windows.get(&m) {
+                        mm.toplevel().with_pending_state(|s| s.states.set(xdg_toplevel::State::Resizing));
+                        self.participants.push((m, current_rev));
+                    }
+                    if let Some(w) = data.lg.m().wm.get_mut(m) {
+                        w.home = None;
+                        if w.placement != crate::wm::Placement::Free {
+                            w.placement = crate::wm::Placement::Free;
+                            w.restore = None;
+                        }
+                    }
+                }
+            }
             data.request_size(m, w, h);
-            data.configure(m);
+            if let Some(serial) = crate::actions::configure_serial(data, m) {
+                data.lg.m().push_resize_anchor(m, u32::from(serial), anchor);
+            }
         }
     }
 
@@ -416,11 +531,55 @@ impl PointerGrab<State> for ResizeGrab {
     }
 
     fn unset(&mut self, data: &mut State) {
-        for m in data.lg.m().wm.group_members(self.win) {
+        let mut bounds_changed = false;
+        if self.bounds.is_some() {
+            let current_bounds = crate::actions::window_output(data, self.win)
+                .map(|o| crate::actions::window_area(&data.az, &o).inset(data.lg.r().insets_for(self.win)));
+            if current_bounds != self.bounds {
+                self.bounds = current_bounds;
+                bounds_changed = true;
+            }
+        }
+        let active_anchor = self.anchor(true);
+        let release_anchor = self.anchor(false);
+        let limits = bounds_changed.then(|| size_limits(data, self.win));
+        for &(m, start_rev) in &self.participants {
             if let Some(mm) = data.az.windows.get(&m) {
                 mm.toplevel().with_pending_state(|s| s.states.unset(xdg_toplevel::State::Resizing));
             }
-            data.configure(m);
+            let same_rev = data.lg.r().wins.get(&m).map_or(0, |d| d.geom_rev) == start_rev;
+            if same_rev
+                && bounds_changed
+                && let Some(d) = data.lg.m().wins.get_mut(&m)
+            {
+                for entry in &mut d.resize_anchors {
+                    if entry.anchor.active {
+                        entry.anchor.bounds = self.bounds;
+                    }
+                }
+                if let (Some((rw, rh)), Some(limits)) = (d.requested_size, limits) {
+                    let (cw, ch) = clamp_resize_size(self.start_rect, self.edges, rw, rh, limits, self.bounds);
+                    if (cw, ch) != (rw, rh) {
+                        data.request_size(m, cw, ch);
+                    }
+                }
+            }
+            let serial = crate::actions::configure_serial(data, m);
+            if same_rev {
+                if let Some(s) = serial {
+                    data.lg.m().push_resize_anchor(m, u32::from(s), release_anchor);
+                } else {
+                    // Only deactivate anchors belonging to this grab; do not
+                    // erase a preceding grab's pending release anchor on a
+                    // click without motion.
+                    let d = data.lg.m().data(m);
+                    for entry in &mut d.resize_anchors {
+                        if entry.anchor == active_anchor {
+                            entry.anchor.active = false;
+                        }
+                    }
+                }
+            }
         }
         data.az.cursor_override = None;
     }
@@ -576,5 +735,50 @@ pub fn edges_from_xdg(e: xdg_toplevel::ResizeEdge) -> Edges {
         R::BottomLeft => Edges::BOTTOM | Edges::LEFT,
         R::BottomRight => Edges::BOTTOM | Edges::RIGHT,
         _ => Edges::BOTTOM | Edges::RIGHT,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resize_clamps_to_display_bounds_on_every_edge() {
+        let bounds = Rect::new(1, 50, 1278, 749);
+        let split_right = Rect::new(641, 50, 638, 749);
+        let limits = ResizeLimits { min: (64, 32), max: (i32::MAX, i32::MAX) };
+
+        // Dragging the right edge of a split-right window onto the display to
+        // the right cannot expand past this display's right bound.
+        assert_eq!(clamp_resize_size(split_right, Edges::RIGHT, 900, 749, limits, Some(bounds)), (638, 749));
+        // Dragging its left edge past the left bound stops at the left bound.
+        assert_eq!(clamp_resize_size(split_right, Edges::LEFT, 1500, 749, limits, Some(bounds)), (1278, 749));
+        // Dragging top/bottom and corners stops at the menu bar and display edges.
+        let mid = Rect::new(200, 200, 400, 300);
+        assert_eq!(clamp_resize_size(mid, Edges::TOP, 400, 600, limits, Some(bounds)), (400, 450));
+        assert_eq!(clamp_resize_size(mid, Edges::BOTTOM, 400, 900, limits, Some(bounds)), (400, 599));
+        assert_eq!(clamp_resize_size(mid, Edges::LEFT | Edges::TOP, 900, 600, limits, Some(bounds)), (599, 450));
+
+        // Negative display coordinates (monitor left of or above primary).
+        let neg_bounds = Rect::new(-1279, -750, 1278, 749);
+        let neg_win = Rect::new(-639, -750, 638, 749);
+        assert_eq!(clamp_resize_size(neg_win, Edges::RIGHT, 900, 749, limits, Some(neg_bounds)), (638, 749));
+        assert_eq!(clamp_resize_size(neg_win, Edges::LEFT, 1500, 749, limits, Some(neg_bounds)), (1278, 749));
+
+        // Client min larger than bounds wins without panicking; client max
+        // smaller than bounds (or smaller than 64x32) is respected.
+        let huge_min = ResizeLimits { min: (1600, 900), max: (i32::MAX, i32::MAX) };
+        assert_eq!(clamp_resize_size(split_right, Edges::RIGHT, 800, 500, huge_min, Some(bounds)), (1600, 900));
+        let small_max = ResizeLimits { min: (40, 20), max: (40, 20) };
+        assert_eq!(clamp_resize_size(mid, Edges::RIGHT | Edges::BOTTOM, 500, 500, small_max, Some(bounds)), (40, 20));
+
+        // Free windows (bounds = None) remain unconstrained across display seams.
+        assert_eq!(clamp_resize_size(split_right, Edges::RIGHT, 1800, 749, limits, None), (1800, 749));
+
+        // A window already overhanging the right edge can still shrink back
+        // without growing even further past the boundary.
+        let overhanging = Rect::new(1000, 100, 400, 300);
+        assert_eq!(clamp_resize_size(overhanging, Edges::RIGHT, 500, 300, limits, Some(bounds)), (400, 300));
+        assert_eq!(clamp_resize_size(overhanging, Edges::RIGHT, 250, 300, limits, Some(bounds)), (250, 300));
     }
 }

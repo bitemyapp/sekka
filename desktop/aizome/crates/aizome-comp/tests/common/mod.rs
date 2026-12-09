@@ -506,6 +506,10 @@ pub struct Seen {
     pub ime_dropped: u32,
     /// The handle `Cmd::Export` got.
     pub exported: Option<String>,
+    /// Configures queued while `Cmd::HoldConfigures(true)` is active.
+    pub held_configures: usize,
+    /// True once `Cmd::HoldConfigures(true)` has taken effect on the client thread.
+    pub holding_configures: bool,
 }
 
 pub enum Cmd {
@@ -517,6 +521,13 @@ pub enum Cmd {
     /// Requests fullscreen and immediately commits the held first frame before
     /// dispatching any reply, exercising the unacked pre-map fullscreen race.
     FullscreenAndMap(Option<usize>),
+    /// Holds subsequent xdg_surface configures in a FIFO queue instead of
+    /// acking/committing immediately, for deterministic multi-configure tests.
+    HoldConfigures(bool),
+    /// Acks and commits the oldest held configure (using its suggested size).
+    AckOne,
+    /// Acks the oldest held configure and commits the given override size.
+    AckOneWithSize(i32, i32),
     /// Opens a dialog: a 200×150 toplevel of this title and colour, with
     /// the window as its parent.
     Dialog(String, u32),
@@ -610,6 +621,8 @@ struct App {
     /// The toplevel's decoration object, which must go before it does.
     decoration: Option<zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1>,
     pending_size: Option<(i32, i32)>,
+    hold_configures: bool,
+    held_configures: std::collections::VecDeque<(u32, Option<(i32, i32)>)>,
     size: (i32, i32),
     needs_draw: bool,
     configured: bool,
@@ -652,6 +665,8 @@ fn run_client(stream: UnixStream, spec: Spec, rx: Receiver<Cmd>, seen: Arc<Mutex
         inhibitor: None,
         decoration: None,
         pending_size: None,
+        hold_configures: false,
+        held_configures: std::collections::VecDeque::new(),
         needs_draw: false,
         configured: false,
         quit: false,
@@ -722,6 +737,28 @@ fn run_client(stream: UnixStream, spec: Spec, rx: Receiver<Cmd>, seen: Arc<Mutex
                     tl.set_fullscreen(output.and_then(|i| outputs.get(i)));
                     app.spec.defer_mapping = false;
                     app.draw(&qh);
+                }
+                Cmd::HoldConfigures(hold) => {
+                    app.hold_configures = hold;
+                    app.seen.lock().unwrap().holding_configures = hold;
+                    if !hold {
+                        while let Some((serial, pending)) = app.held_configures.pop_front() {
+                            app.ack_and_commit(&qh, serial, pending, None);
+                        }
+                        app.seen.lock().unwrap().held_configures = 0;
+                    }
+                }
+                Cmd::AckOne => {
+                    if let Some((serial, pending)) = app.held_configures.pop_front() {
+                        app.seen.lock().unwrap().held_configures = app.held_configures.len();
+                        app.ack_and_commit(&qh, serial, pending, None);
+                    }
+                }
+                Cmd::AckOneWithSize(w, h) => {
+                    if let Some((serial, pending)) = app.held_configures.pop_front() {
+                        app.seen.lock().unwrap().held_configures = app.held_configures.len();
+                        app.ack_and_commit(&qh, serial, pending, Some((w, h)));
+                    }
                 }
                 Cmd::Dialog(title, color) => {
                     let s = app.compositor.create_surface(&qh, ());
@@ -826,6 +863,45 @@ fn run_client(stream: UnixStream, spec: Spec, rx: Receiver<Cmd>, seen: Arc<Mutex
 }
 
 impl App {
+    fn ack_and_commit(
+        &mut self,
+        qh: &QueueHandle<App>,
+        serial: u32,
+        pending: Option<(i32, i32)>,
+        override_size: Option<(i32, i32)>,
+    ) {
+        self.xdg_surface.as_ref().unwrap().ack_configure(serial);
+        if let Some(s) = override_size {
+            if s != self.size {
+                self.size = s;
+                self.needs_draw = true;
+            }
+        } else if let Some(s) = pending
+            && s.0 > 0
+            && s.1 > 0
+        {
+            let s = self.spec.min_size.map_or(s, |(mw, mh)| (s.0.max(mw), s.1.max(mh)));
+            if s != self.size {
+                self.size = s;
+                self.needs_draw = true;
+            }
+        }
+        if !self.configured {
+            self.configured = true;
+            self.needs_draw = true;
+        }
+        {
+            let mut seen = self.seen.lock().unwrap();
+            seen.configures += 1;
+            seen.size = self.size;
+        }
+        if self.needs_draw {
+            self.draw(qh);
+        } else {
+            self.surface.as_ref().unwrap().commit();
+        }
+    }
+
     fn draw(&mut self, qh: &QueueHandle<App>) {
         if self.spec.defer_mapping {
             return;
@@ -1056,37 +1132,21 @@ impl Dispatch<xdg_wm_base::XdgWmBase, ()> for App {
 impl Dispatch<xdg_surface::XdgSurface, ()> for App {
     fn event(
         app: &mut Self,
-        xs: &xdg_surface::XdgSurface,
+        _xs: &xdg_surface::XdgSurface,
         event: xdg_surface::Event,
         _: &(),
         _: &Connection,
         qh: &QueueHandle<Self>,
     ) {
         if let xdg_surface::Event::Configure { serial } = event {
+            let pending = app.pending_size.take();
+            if app.hold_configures {
+                app.held_configures.push_back((serial, pending));
+                app.seen.lock().unwrap().held_configures = app.held_configures.len();
+                return;
+            }
             std::thread::sleep(app.spec.configure_delay);
-            xs.ack_configure(serial);
-            if let Some(s) = app.pending_size.take()
-                && s.0 > 0
-                && s.1 > 0
-                && s != app.size
-            {
-                app.size = s;
-                app.needs_draw = true;
-            }
-            if !app.configured {
-                app.configured = true;
-                app.needs_draw = true;
-            }
-            {
-                let mut seen = app.seen.lock().unwrap();
-                seen.configures += 1;
-                seen.size = app.size;
-            }
-            if app.needs_draw {
-                app.draw(qh);
-            } else {
-                app.surface.as_ref().unwrap().commit();
-            }
+            app.ack_and_commit(qh, serial, pending, None);
         }
     }
 }
