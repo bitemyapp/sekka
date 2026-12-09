@@ -407,10 +407,16 @@
           references = referenceSystems;
           installed = installedDefault;
           patched = pipewirePkgs.sekka-pipewire-daemon;
+          patchedWireplumber = pipewirePkgs.sekka-wireplumber;
         };
         pipewire-x11-disconnect = import ./nix/pipewire-x11-disconnect-test.nix {
           inherit pkgs;
           patched = pipewirePkgs.sekka-pipewire-daemon;
+        };
+        pipewire-lineout-auto-mute = import ./nix/pipewire-lineout-auto-mute-test.nix {
+          inherit pkgs;
+          patched = pipewirePkgs.sekka-pipewire-daemon;
+          patchedWireplumber = pipewirePkgs.sekka-wireplumber;
         };
         avahi-packages = import ./nix/avahi-packages-test.nix {
           inherit pkgs installer;
