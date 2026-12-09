@@ -621,21 +621,13 @@ pub(crate) fn follow(
     let drain_stop = stop.clone();
     let drained = std::thread::Builder::new().name(format!("aizome-sys {name} signals")).spawn(move || {
         zbus::block_on(async move {
-            let subscribed = futures_lite::future::or(
-                async { Some(subscribe_all(drain_bus.connection(), name, &rules).await) },
-                async {
-                    drain_stop.wait().await;
-                    None
-                },
-            )
-            .await;
-            let mut stream = match subscribed {
-                Some(Ok(stream)) => stream,
-                Some(Err(error)) => {
+            let mut stream = match subscribe_all(drain_bus.connection(), name, &rules, &drain_stop).await {
+                Ok(Some(stream)) => stream,
+                Ok(None) => return,
+                Err(error) => {
                     let _ = ready.send(Err(error));
                     return;
                 }
-                None => return,
             };
             let _ = ready.send(Ok(()));
             loop {
@@ -676,17 +668,31 @@ pub(crate) fn follow(
 type BoxedStream = Pin<Box<dyn futures_lite::Stream<Item = zbus::Result<Message>> + Send>>;
 
 /// One stream of `name`'s owner changes and every rule's signals.
-async fn subscribe_all(conn: &zbus::Connection, name: &str, rules: &[String]) -> Result<BoxedStream> {
+async fn subscribe_all(
+    conn: &zbus::Connection,
+    name: &str,
+    rules: &[String],
+    stop: &Stop,
+) -> Result<Option<BoxedStream>> {
+    if stop.stopped() {
+        return Ok(None);
+    }
     let owner_rule = format!(
         "type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',\
          member='NameOwnerChanged',arg0='{name}'"
     );
     let mut stream: BoxedStream = Box::pin(subscribe(conn, &owner_rule).await?);
     for rule in rules {
+        if stop.stopped() {
+            return Ok(None);
+        }
         let more = subscribe(conn, rule).await?;
         stream = Box::pin(futures_lite::stream::or(stream, more));
     }
-    Ok(stream)
+    if stop.stopped() {
+        return Ok(None);
+    }
+    Ok(Some(stream))
 }
 
 fn follow_loop(

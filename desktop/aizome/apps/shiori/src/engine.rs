@@ -431,12 +431,15 @@ mod tests {
         }
         shared.wake.notify_all();
         let deadline = Instant::now() + Duration::from_secs(2);
-        while !shared.stopped.load(Ordering::SeqCst) && Instant::now() < deadline {
+        let status = loop {
+            if let Some(status) = shared.child.lock().unwrap().as_mut().unwrap().try_wait().unwrap() {
+                break status;
+            }
+            assert!(Instant::now() < deadline, "watchdog did not kill overdue worker");
             std::thread::sleep(Duration::from_millis(10));
-        }
+        };
         assert!(shared.stopped.load(Ordering::SeqCst));
-        let mut child = shared.child.lock().unwrap().take().unwrap();
-        assert_eq!(child.wait().unwrap().signal(), Some(libc::SIGKILL));
+        assert_eq!(status.signal(), Some(libc::SIGKILL));
         {
             let _busy = shared.busy.lock().unwrap();
             shared.closed.store(true, Ordering::SeqCst);

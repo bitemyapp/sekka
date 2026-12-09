@@ -327,10 +327,19 @@ async fn subscribe(conn: &zbus::Connection, rule: &str) -> Result<zbus::MessageS
     Ok(zbus::MessageStream::for_match_rule(rule, conn, Some(1024)).await?)
 }
 
-async fn subscribe_all(conn: &zbus::Connection) -> Result<Stream> {
+async fn subscribe_all(conn: &zbus::Connection, stop: &Stop) -> Result<Option<Stream>> {
+    if stop.stopped() {
+        return Ok(None);
+    }
     let owners = subscribe(conn, OWNER_RULE).await?;
+    if stop.stopped() {
+        return Ok(None);
+    }
     let items = subscribe(conn, ITEM_RULE).await?;
-    Ok(Box::pin(futures_lite::stream::or(owners, items)))
+    if stop.stopped() {
+        return Ok(None);
+    }
+    Ok(Some(Box::pin(futures_lite::stream::or(owners, items))))
 }
 
 /// Start the two threads; returns once the signals are subscribed, so
@@ -349,19 +358,13 @@ fn follow_items(
         .name("aizome-sys status item signals".into())
         .spawn(move || {
             zbus::block_on(async move {
-                let subscribed =
-                    futures_lite::future::or(async { Some(subscribe_all(drain_bus.connection()).await) }, async {
-                        drain_stop.wait().await;
-                        None
-                    })
-                    .await;
-                let mut stream = match subscribed {
-                    Some(Ok(stream)) => stream,
-                    Some(Err(error)) => {
+                let mut stream = match subscribe_all(drain_bus.connection(), &drain_stop).await {
+                    Ok(Some(stream)) => stream,
+                    Ok(None) => return,
+                    Err(error) => {
                         let _ = ready.send(Err(error));
                         return;
                     }
-                    None => return,
                 };
                 let _ = ready.send(Ok(()));
                 loop {

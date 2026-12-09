@@ -115,13 +115,54 @@ pub fn stepped(device: &BacklightDevice, step: f32) -> u32 {
     device.level_for(fraction).max(1)
 }
 
+#[derive(Default)]
+struct BacklightSync {
+    next_ticket: u64,
+    pending: std::collections::HashMap<String, u64>,
+}
+
+/// Reconcile a single failed `SetBrightness` request against sysfs without
+/// clobbering other devices' pending optimistic updates, and invoke wake
+/// callbacks only after releasing `sync`.
+fn reconcile_failed(
+    root: &Path,
+    model: &Model<BacklightState>,
+    sync: &Mutex<BacklightSync>,
+    device_name: &str,
+    ticket: u64,
+) {
+    let changed = {
+        let mut guard = lock(sync);
+        if guard.pending.get(device_name) != Some(&ticket) {
+            false
+        } else {
+            guard.pending.remove(device_name);
+            let actual = read(root).into_iter().find(|d| d.name == device_name);
+            model.update_if_changed_silent(|state| match &actual {
+                Some(real) => {
+                    if let Some(d) = state.devices.iter_mut().find(|d| d.name == device_name) {
+                        *d = real.clone();
+                    } else {
+                        state.devices.push(real.clone());
+                        state.devices.sort_by(|a, b| a.name.cmp(&b.name));
+                    }
+                }
+                None => state.devices.retain(|d| d.name != device_name),
+            })
+        }
+    };
+    if changed {
+        model.notify();
+    }
+}
+
 /// Screen backlights.
 pub struct Backlight {
     bus: Option<Bus>,
     session: Arc<Mutex<Option<String>>>,
     root: PathBuf,
     model: Arc<Model<BacklightState>>,
-    sync: Arc<Mutex<u64>>,
+    sync: Arc<Mutex<BacklightSync>>,
     stop: Stop,
 }
 
@@ -142,7 +183,7 @@ impl Backlight {
         let devices = read(&root);
         let has_devices = !devices.is_empty() && !files.is_empty();
         let model = Arc::new(Model::new(BacklightState { devices }, wake));
-        let sync = Arc::new(Mutex::new(0u64));
+        let sync = Arc::new(Mutex::new(BacklightSync::default()));
         let stop = Stop::default();
         let session = Arc::new(Mutex::new(session));
         if has_devices {
@@ -164,8 +205,14 @@ impl Backlight {
 
     /// Re-read the levels now.
     pub fn refresh(&self) {
-        let _guard = lock(&self.sync);
-        self.model.set_if_changed(BacklightState { devices: read(&self.root) });
+        let changed = {
+            let mut guard = lock(&self.sync);
+            guard.pending.clear();
+            self.model.set_if_changed_silent(BacklightState { devices: read(&self.root) })
+        };
+        if changed {
+            self.model.notify();
+        }
     }
 
     fn session(&self, bus: &Bus) -> Result<String> {
@@ -218,20 +265,24 @@ impl Backlight {
             Err(error) => return Task::ready(Err(error)),
         };
         let ticket = {
-            let mut seq = lock(&self.sync);
-            *seq = seq.wrapping_add(1);
-            self.model.update(|state| {
+            let mut guard = lock(&self.sync);
+            guard.next_ticket = guard.next_ticket.wrapping_add(1);
+            let ticket = guard.next_ticket;
+            guard.pending.insert(device.name.clone(), ticket);
+            self.model.update_silent(|state| {
                 if let Some(d) = state.devices.iter_mut().find(|d| d.name == device.name) {
                     d.brightness = level;
                 }
             });
-            *seq
+            ticket
         };
+        self.model.notify();
         let fraction = BacklightDevice { brightness: level, ..device.clone() }.fraction();
         let (task, done) = Task::pending(self.model.wake());
         let model = self.model.clone();
         let root = self.root.clone();
         let sync = self.sync.clone();
+        let device_name = device.name.clone();
         let spawned = std::thread::Builder::new().name("aizome-sys backlight".into()).spawn(move || {
             let result = match bus.call_with::<_, ()>(
                 Opts::QUERY,
@@ -241,22 +292,22 @@ impl Backlight {
                 "SetBrightness",
                 &("backlight", device.name.as_str(), level),
             ) {
-                Ok(()) => Ok(fraction),
-                Err(err) => {
-                    let seq = lock(&sync);
-                    if *seq == ticket {
-                        model.set_if_changed(BacklightState { devices: read(&root) });
+                Ok(()) => {
+                    let mut guard = lock(&sync);
+                    if guard.pending.get(&device.name) == Some(&ticket) {
+                        guard.pending.remove(&device.name);
                     }
+                    Ok(fraction)
+                }
+                Err(err) => {
+                    reconcile_failed(&root, &model, &sync, &device.name, ticket);
                     Err(err)
                 }
             };
             done.finish(result);
         });
         if let Err(error) = spawned {
-            let seq = lock(&self.sync);
-            if *seq == ticket {
-                self.model.set_if_changed(BacklightState { devices: read(&self.root) });
-            }
+            reconcile_failed(&self.root, &self.model, &self.sync, &device_name, ticket);
             return Task::ready(Err(Error::Failed(format!("could not start a thread: {error}"))));
         }
         task
@@ -293,7 +344,13 @@ fn open_and_arm(root: &Path) -> Vec<std::fs::File> {
 }
 
 /// Re-read on each kernel notification; block until then or `stop`.
-fn watch(root: &Path, mut files: Vec<std::fs::File>, model: &Model<BacklightState>, sync: &Mutex<u64>, stop: &Stop) {
+fn watch(
+    root: &Path,
+    mut files: Vec<std::fs::File>,
+    model: &Model<BacklightState>,
+    sync: &Mutex<BacklightSync>,
+    stop: &Stop,
+) {
     let stop_fd = stop.fd();
     while !stop.stopped() {
         let mut fds = Vec::with_capacity(files.len() + 1);
@@ -318,9 +375,13 @@ fn watch(root: &Path, mut files: Vec<std::fs::File>, model: &Model<BacklightStat
         // Re-arm sysfs notifications before reading the published snapshot so
         // any change after arming stays pending for the next `poll`.
         files = open_and_arm(root);
-        {
-            let _guard = lock(sync);
-            model.set_if_changed(BacklightState { devices: read(root) });
+        let changed = {
+            let mut guard = lock(sync);
+            guard.pending.clear();
+            model.set_if_changed_silent(BacklightState { devices: read(root) })
+        };
+        if changed {
+            model.notify();
         }
         if files.is_empty() {
             return;

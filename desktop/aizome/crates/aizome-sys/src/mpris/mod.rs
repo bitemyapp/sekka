@@ -406,13 +406,22 @@ async fn subscribe(conn: &zbus::Connection, rule: &str) -> Result<zbus::MessageS
 }
 
 /// One stream of players' names changing owner and of their signals.
-async fn subscribe_all(conn: &zbus::Connection) -> Result<Stream> {
+async fn subscribe_all(conn: &zbus::Connection, stop: &Stop) -> Result<Option<Stream>> {
+    if stop.stopped() {
+        return Ok(None);
+    }
     let mut stream: Stream = Box::pin(subscribe(conn, OWNER_RULE).await?);
     for rule in [PROPS_RULE, SEEKED_RULE] {
+        if stop.stopped() {
+            return Ok(None);
+        }
         let more = subscribe(conn, rule).await?;
         stream = Box::pin(futures_lite::stream::or(stream, more));
     }
-    Ok(stream)
+    if stop.stopped() {
+        return Ok(None);
+    }
+    Ok(Some(stream))
 }
 
 /// Follow every player, as [`bus::follow`] follows one daemon, with two
@@ -427,19 +436,13 @@ fn follow_players(bus: Bus, players: Arc<Mutex<Players>>, model: Arc<Model<Mpris
     let (drain_bus, drain_stop) = (bus.clone(), stop.clone());
     let drained = std::thread::Builder::new().name("aizome-sys mpris signals".into()).spawn(move || {
         zbus::block_on(async move {
-            let subscribed =
-                futures_lite::future::or(async { Some(subscribe_all(drain_bus.connection()).await) }, async {
-                    drain_stop.wait().await;
-                    None
-                })
-                .await;
-            let mut stream = match subscribed {
-                Some(Ok(stream)) => stream,
-                Some(Err(error)) => {
+            let mut stream = match subscribe_all(drain_bus.connection(), &drain_stop).await {
+                Ok(Some(stream)) => stream,
+                Ok(None) => return,
+                Err(error) => {
                     let _ = ready.send(Err(error));
                     return;
                 }
-                None => return,
             };
             let _ = ready.send(Ok(()));
             loop {

@@ -212,7 +212,13 @@ impl WatchState {
             return WatchActions { recovered, ..Default::default() };
         }
         let max_step = slept.saturating_add(MAX_WATCH_OVERRUN);
-        self.quiet = self.quiet.saturating_add(elapsed.min(max_step));
+        // When the sleep deadline is extended, a tick far longer than its
+        // requested wait means the process was frozen across suspend/hibernate:
+        // skip crediting that tick so a freeze after an earlier quiet tick
+        // cannot produce a false stall on thaw.
+        if !(sleeping && elapsed > max_step) {
+            self.quiet = self.quiet.saturating_add(elapsed.min(max_step));
+        }
         let mut actions = WatchActions::default();
         if !self.stalled && self.quiet >= STALL_LOG {
             self.stalled = true;
@@ -540,13 +546,16 @@ mod tests {
         let capture_at = Duration::from_secs(18);
         let deadline = Some(Duration::from_secs(30));
 
-        // A 10-minute kernel freeze during a healthy sleep contributes only
-        // HEALTHY_TICK + MAX_WATCH_OVERRUN (1.25 s < STALL_LOG), so thaw
-        // followed by a normal beat produces zero false stalls.
+        // Even after one healthy quiet tick (1 s), a 10-minute kernel freeze
+        // while the sleep deadline is extended credits no elapsed time, so
+        // thaw followed by a normal beat produces zero false stalls.
         let mut w = super::WatchState::new(10);
+        let first_quiet = w.step(10, super::HEALTHY_TICK, super::HEALTHY_TICK, true, capture_at, deadline);
+        assert_eq!(first_quiet, super::WatchActions::default());
+        assert_eq!(w.quiet, super::HEALTHY_TICK);
         let after_freeze = w.step(10, Duration::from_secs(600), super::HEALTHY_TICK, true, capture_at, deadline);
         assert_eq!(after_freeze, super::WatchActions::default());
-        assert_eq!(w.quiet, super::HEALTHY_TICK + super::MAX_WATCH_OVERRUN);
+        assert_eq!(w.quiet, super::HEALTHY_TICK);
         let thawed = w.step(11, Duration::from_millis(250), super::HEALTHY_TICK, true, capture_at, deadline);
         assert_eq!(thawed, super::WatchActions::default());
         assert_eq!(w.quiet, Duration::ZERO);

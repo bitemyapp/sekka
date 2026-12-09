@@ -202,9 +202,24 @@ impl<M> Model<M> {
     where
         M: PartialEq,
     {
-        if *self.get() != model {
-            self.set(model);
+        if self.set_if_changed_silent(model) {
+            self.notify();
         }
+    }
+
+    /// Replace the snapshot and bump the generation if it differs, without
+    /// running wakes yet (call [`notify`](Self::notify) after dropping locks).
+    pub(crate) fn set_if_changed_silent(&self, model: M) -> bool
+    where
+        M: PartialEq,
+    {
+        let mut current = self.current.write().unwrap_or_else(|e| e.into_inner());
+        if **current == model {
+            return false;
+        }
+        *current = Arc::new(model);
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        true
     }
 
     /// Change a copy of the snapshot and install it.
@@ -212,18 +227,50 @@ impl<M> Model<M> {
     where
         M: Clone,
     {
+        self.update_silent(change);
+        self.notify();
+    }
+
+    /// Change a copy of the snapshot, install it, and bump the generation
+    /// without running wakes yet (call [`notify`](Self::notify) after dropping
+    /// locks).
+    pub(crate) fn update_silent(&self, change: impl FnOnce(&mut M))
+    where
+        M: Clone,
+    {
         let mut current = self.current.write().unwrap_or_else(|e| e.into_inner());
         let mut model = M::clone(&current);
         change(&mut model);
         *current = Arc::new(model);
-        drop(current);
-        self.changed();
+        self.generation.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Change a copy of the snapshot and install it only if it differs,
+    /// bumping the generation without running wakes yet.
+    pub(crate) fn update_if_changed_silent(&self, change: impl FnOnce(&mut M)) -> bool
+    where
+        M: Clone + PartialEq,
+    {
+        let mut current = self.current.write().unwrap_or_else(|e| e.into_inner());
+        let mut model = M::clone(&current);
+        change(&mut model);
+        if **current == model {
+            return false;
+        }
+        *current = Arc::new(model);
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        true
     }
 
     /// Count a change and wake everyone (for state kept outside the
     /// snapshot).
     pub(crate) fn changed(&self) {
         self.generation.fetch_add(1, Ordering::AcqRel);
+        self.notify();
+    }
+
+    /// Run all registered wake callbacks after a silent snapshot update.
+    pub(crate) fn notify(&self) {
         let wakes = lock(&self.wakes).clone();
         for wake in wakes {
             wake.wake();
