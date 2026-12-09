@@ -1067,10 +1067,11 @@ compositor composes every frame for every player), a 1080p24 H.264 file,
 over 30 seconds with sound off: Utsushi 1.2% CPU and 115 context switches
 a second; mpv `--hwdec=vaapi --vo=dmabuf-wayland` 2.2% and 405; mpv
 `--hwdec=vaapi --vo=gpu-next` 3.5% and 376; mpv with Sekka's `mpv.conf`
-11.3% and 401. Music (a 3-minute MP3, muted): Utsushi 0.4% and 46, with
-PipeWire's daemon at 50 a second; `mpv --no-video` 1.0% and 246, the
-daemon at 99. That machine's PipeWire was capped at 2048-frame cycles
-(before the module's change); see `docs/performance.md`.
+(which then decoded in software) 11.3% and 401. Music (a 3-minute MP3,
+muted): Utsushi 0.4% and 46, with PipeWire's daemon at 50 a second;
+`mpv --no-video` 1.0% and 246, the daemon at 99. That machine's PipeWire
+was capped at 2048-frame cycles (before the module's change); see
+`docs/performance.md`.
 
 As built, the limits: no gapless playback between songs; colours are
 the compositor's YUV conversion, which Aizome doesn't yet tell BT.709

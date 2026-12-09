@@ -1,4 +1,5 @@
-# Component regression for the default player on a GPU without 3D support.
+# Component regression for the default player on a GPU without 3D support or a
+# video decoder.
 # This instrumented VM does not qualify an ISO or a normal GUI installation.
 { pkgs, inputs }:
 let
@@ -7,7 +8,8 @@ let
       -t 4 -an -c:v libx264 -pix_fmt yuv420p -f mp4 "$out"
   '';
   options = pkgs.writeText "mpv-options.lua" ''
-    print("SEKKA_OPTIONS=" .. mp.get_property("options/gpu-api") .. ":" .. mp.get_property("options/gpu-sw"))
+    print("SEKKA_OPTIONS=" .. mp.get_property("options/gpu-api") .. ":" .. mp.get_property("options/gpu-sw")
+      .. ":" .. mp.get_property("options/hwdec"))
     mp.commandv("quit", 0)
   '';
 in
@@ -67,26 +69,31 @@ pkgs.testers.runNixOSTest {
 
     with subtest("the shipped defaults play moving video through software OpenGL"):
         # Use the actual installed mpv and /etc config, with neither rendering
-        # option supplied by the test. Finite playback must finish, not merely
-        # open a window or decode one frame and stall. Three seconds of video
-        # takes about four here, and a stall never finishes: the limit leaves
-        # room for a busy host.
+        # nor decoding option supplied by the test. Finite playback must
+        # finish, not merely open a window or decode one frame and stall.
+        # Three seconds of video takes about four here, and a stall never
+        # finishes: the limit leaves room for a busy host.
         machine.succeed(alice(
             "timeout 60s mpv --length=3 --log-file=/tmp/mpv-playback.log ${video}"
         ))
         playback_log = machine.succeed("cat /tmp/mpv-playback.log")
         assert "GL_RENDERER='llvmpipe" in playback_log, playback_log
         assert "VO: [gpu-next]" in playback_log, playback_log
+        # hwdec=auto-safe looks for a hardware decoder, finds none on this
+        # virtio GPU, and plays the file in software instead of failing.
+        assert "Looking at hwdec" in playback_log, playback_log
+        assert "Using software decoding." in playback_log, playback_log
+        assert "Using hardware decoding" not in playback_log, playback_log
         assert "Exiting... (End of file)" in playback_log, playback_log
         machine.copy_from_machine("/tmp/mpv-playback.log")
         machine.succeed("test -z \"$(coredumpctl --no-pager --no-legend list mpv 2>/dev/null)\"")
 
     with subtest("user and command-line preferences override system defaults"):
         inspect = "mpv --idle=yes --script=${options}"
-        assert "SEKKA_OPTIONS=opengl,vulkan:yes" in machine.succeed(alice(inspect))
+        assert "SEKKA_OPTIONS=opengl,vulkan:yes:auto-safe" in machine.succeed(alice(inspect))
         machine.succeed(alice("mkdir -p ~/.config/mpv"))
-        machine.succeed(alice("printf 'gpu-api=vulkan\\ngpu-sw=no\\n' > ~/.config/mpv/mpv.conf"))
-        assert "SEKKA_OPTIONS=vulkan:no" in machine.succeed(alice(inspect))
-        assert "SEKKA_OPTIONS=opengl:yes" in machine.succeed(alice(inspect + " --gpu-api=opengl --gpu-sw=yes"))
+        machine.succeed(alice("printf 'gpu-api=vulkan\\ngpu-sw=no\\nhwdec=no\\n' > ~/.config/mpv/mpv.conf"))
+        assert "SEKKA_OPTIONS=vulkan:no:no" in machine.succeed(alice(inspect))
+        assert "SEKKA_OPTIONS=opengl:yes:vaapi" in machine.succeed(alice(inspect + " --gpu-api=opengl --gpu-sw=yes --hwdec=vaapi"))
   '';
 }
