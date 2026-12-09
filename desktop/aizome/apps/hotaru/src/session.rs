@@ -105,6 +105,14 @@ impl Shared {
         }
     }
 }
+/// How a new pane's working directory was chosen.
+pub enum CwdPolicy {
+    /// Explicitly requested (or command caller's directory); surface errors.
+    Explicit,
+    /// Inherited from another pane; fall back if the inherited path disappeared.
+    Inherited { fallback: Option<std::path::PathBuf> },
+}
+
 impl Session {
     pub fn spawn(
         id: PaneId,
@@ -112,6 +120,7 @@ impl Session {
         defaults: Defaults,
         tx: MsgSender<Msg>,
         inherit_from: Option<&Session>,
+        cwd_policy: CwdPolicy,
     ) -> io::Result<Self> {
         let (session, receiver) = Self::channel()?;
         let worker = session.shared.clone();
@@ -128,12 +137,15 @@ impl Session {
             {
                 command.cwd = Some(path);
             }
+            if let CwdPolicy::Inherited { fallback } = cwd_policy
+                && command.cwd.as_ref().is_some_and(|path| !path.is_dir())
+            {
+                command.cwd = fallback.filter(|path| path.is_dir());
+            }
             if worker.stopping.load(Ordering::Acquire) {
                 return;
             }
-            if let Some(path) = &command.cwd {
-                tx.send(Msg::StartupDirectory(id, path.clone()));
-            }
+            tx.send(Msg::StartupDirectory(id, command.cwd.clone()));
             if let Err(e) = run(id, command, defaults, tx.clone(), receiver, worker.clone()) {
                 tx.send(Msg::Failed(id, e.to_string()));
             }
@@ -513,14 +525,23 @@ fn publish_events(
             TerminalEvent::WorkingDirectory(uri) => {
                 if uri.is_empty() {
                     directory = Some(std::path::PathBuf::new());
-                } else if let Some(path) = hostname.and_then(|host| hotaru_io::launch::directory_from_osc7(&uri, host))
-                {
-                    // Derive the cwd title as native text. Shell hooks never
-                    // emit untrusted filename bytes inside an OSC title.
-                    if !*seen_title {
-                        title = Some(path.to_string_lossy().into_owned());
+                } else if let Some(host) = hostname {
+                    match hotaru_io::launch::classify_osc7(&uri, host) {
+                        hotaru_io::launch::Osc7Directory::Accepted(path) => {
+                            // Derive the cwd title as native text. Shell hooks never
+                            // emit untrusted filename bytes inside an OSC title.
+                            if !*seen_title {
+                                title = Some(path.to_string_lossy().into_owned());
+                            }
+                            directory = Some(path);
+                        }
+                        hotaru_io::launch::Osc7Directory::InvalidLocal => {
+                            // Clear any stale accepted report so live PTY
+                            // directory lookup can still run for local shells.
+                            directory = Some(std::path::PathBuf::new());
+                        }
+                        hotaru_io::launch::Osc7Directory::Ignored => {}
                     }
-                    directory = Some(path);
                 }
             }
             TerminalEvent::Bell => bell = true,

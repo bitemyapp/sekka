@@ -8,7 +8,7 @@ _hotaru_prompt() {
     builtin local "result=$?" "path=${PWD-}" "host=${HOSTNAME-}"
     builtin local LC_ALL=C
     [[ $path == /* && ${#path} -le 4096 && $host != *[!a-zA-Z0-9.-]* && -n $host ]] || return "$result"
-    if [[ $path != "$_hotaru_last_pwd" ]]; then
+    if builtin test "$path" != "$_hotaru_last_pwd"; then
         builtin local encoded= char hex index
         # Percent-encode bytes, including '%' and control bytes. URI text can
         # never terminate OSC or inject another terminal control sequence.

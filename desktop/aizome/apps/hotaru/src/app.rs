@@ -11,7 +11,7 @@ use hotaru_io::{PtyCommand, PtySize};
 use crate::clipboard::{ClipboardWorker, CopySource, Job};
 use crate::panes::{Axis, Direction, PaneTree};
 use crate::preferences::{Notice, Page};
-use crate::session::{Command, Defaults, Session};
+use crate::session::{Command, CwdPolicy, Defaults, Session};
 use crate::settings::{self, Access, Action, Bindings, Settings};
 use crate::terminal_view::{Selection, colors_for, terminal_view};
 
@@ -67,7 +67,7 @@ pub enum Msg {
     FontFailed(PaneId, u64, String),
     Title(PaneId, String),
     WorkingDirectory(PaneId, std::path::PathBuf),
-    StartupDirectory(PaneId, std::path::PathBuf),
+    StartupDirectory(PaneId, Option<std::path::PathBuf>),
     /// The program ended: its status, and whether it failed as it started.
     Exited(PaneId, String, bool),
     Failed(PaneId, String),
@@ -380,12 +380,20 @@ impl Hotaru {
         // The system's Bash-to-Fish handoff must not replace a shell Hotaru
         // chose. The parent PID scopes this to our own PTYs, not terminals
         // later launched from one of them which inherit the environment.
+        // Clear HOTARU_INHERIT_CWD so bare `aizome-hotaru` invoked from a
+        // shell uses the caller's cwd rather than inheriting Super+Return's flag.
         command.env.push(("HOTARU_SHELL_PARENT".into(), std::process::id().to_string().into()));
+        command.env.push(("HOTARU_INHERIT_CWD".into(), "".into()));
         // The default shell, not a command someone named: the setting's.
         if command.integrate_shell {
             command.program = self.settings.shell_program();
         }
         let source = self.active_pane().filter(|_| inherit_cwd);
+        let cwd_policy = if source.is_some() {
+            CwdPolicy::Inherited { fallback: command.cwd.clone() }
+        } else {
+            CwdPolicy::Explicit
+        };
         if let Some(directory) = source.and_then(|pane| pane.working_directory.clone()) {
             command.cwd = Some(directory);
         }
@@ -398,7 +406,7 @@ impl Hotaru {
             (None, "Preview".into())
         } else {
             let defaults = Defaults { colors, scrollback: self.settings.scrollback, cursor };
-            match Session::spawn(id, command, defaults, cx.stream(), inherit_from) {
+            match Session::spawn(id, command, defaults, cx.stream(), inherit_from, cwd_policy) {
                 Ok(session) => (Some(session), "Shell".into()),
                 Err(e) => (None, format!("Could not start shell: {e}")),
             }
@@ -2062,7 +2070,7 @@ impl Program for Hotaru {
             }
             Msg::StartupDirectory(id, directory) => {
                 if let Some(pane) = self.panes.iter_mut().find(|pane| pane.id == id) {
-                    pane.working_directory = Some(directory);
+                    pane.working_directory = directory;
                 }
             }
             Msg::WorkingDirectory(id, directory) => {

@@ -155,10 +155,12 @@ Packaged sessions use Hotaru's private terminfo entry. Default Bash, Zsh and
 Fish shells can report their working directory without changing user dotfiles;
 new tabs and splits start in the focused pane's directory, including when
 shell integration is disabled or unavailable. ❖Return opens the first Hotaru
-window in the Desk's folder (home if none is set). Press it again and the new
-tab starts in the active pane's directory, just like ❖T. An explicit
-`--working-directory` takes precedence. `hotaru -- COMMAND` uses the caller's
-directory by default. See the [shell integration notes](../../../../apps/hotaru/docs/shell-integration.md)
+window in the Desk's folder (home if none is set). On a Desk without a custom
+folder, pressing ❖Return again starts the new tab in the active pane's
+directory, just like ❖T; on a Desk with a custom folder it still opens in that
+folder. Bare `aizome-hotaru` launches from a shell or another program use the
+caller's directory, an explicit `--working-directory` takes precedence, and
+`hotaru -- COMMAND` uses the caller's directory by default. See the [shell integration notes](../../../../apps/hotaru/docs/shell-integration.md)
 for startup details and the after-config fallback for Zsh frameworks that
 replace prompt hooks.
 

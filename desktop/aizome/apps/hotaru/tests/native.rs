@@ -318,9 +318,29 @@ fn new_tabs_and_splits_follow_the_focused_shell_without_directory_reports() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+fn private_temp_dir(prefix: &str) -> std::path::PathBuf {
+    use std::os::unix::fs::DirBuilderExt;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let base = std::env::temp_dir();
+    let pid = std::process::id();
+    for _ in 0..64 {
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let candidate = base.join(format!("{prefix}-{pid}-{n}"));
+        let mut builder = std::fs::DirBuilder::new();
+        builder.mode(0o700);
+        match builder.create(&candidate) {
+            Ok(()) => return std::fs::canonicalize(&candidate).unwrap_or(candidate),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => panic!("create private temp dir {}: {e}", candidate.display()),
+        }
+    }
+    panic!("could not allocate private temp dir for {prefix}");
+}
+
 #[test]
 fn new_tab_uses_the_outer_shell_directory_after_a_nested_shell_exits() {
-    let home = std::env::temp_dir().join(format!("hotaru-nested-cwd-{}", std::process::id()));
+    let home = private_temp_dir("hotaru-nested-cwd");
     let outer = home.join("outer");
     let inner = outer.join("inner");
     std::fs::create_dir_all(&inner).unwrap();
@@ -364,6 +384,42 @@ nested() {
     assert!(text.contains("START:outer"), "new shell started in the wrong directory: {text}");
     drop(h);
     std::fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+fn inherited_deleted_directory_falls_back_to_launch_directory() {
+    let root = private_temp_dir("hotaru-deleted-cwd");
+    let fallback = root.join("fallback");
+    let doomed = root.join("doomed");
+    std::fs::create_dir_all(&fallback).unwrap();
+    std::fs::create_dir_all(&doomed).unwrap();
+    let mut command = PtyCommand::new("/bin/sh");
+    command.cwd = Some(fallback.clone());
+    command.args = vec!["-c".into(), "printf 'STARTED:%s\\n' \"$PWD\"; sleep 5".into()];
+    let mut app = keeping(command.clone());
+    app.settings.shell_integration = false;
+    let mut h = Harness::new(app);
+    let first = h.program().active_pane().unwrap().id;
+    assert!(h.settle(Duration::from_secs(5), |app| {
+        app.panes.iter().any(|p| p.id == first && p.snapshot.plain_text().contains("STARTED:"))
+    }));
+    h.send(Msg::WorkingDirectory(first, doomed.clone()));
+    std::fs::remove_dir(&doomed).unwrap();
+    let mut launch = command;
+    launch.cwd = Some(fallback.clone());
+    h.send(Msg::Launch { command: launch, inherit_cwd: true });
+    let second = h.program().active_pane().unwrap().id;
+    assert_ne!(second, first);
+    let expected = format!("STARTED:{}", fallback.display());
+    assert!(
+        h.settle(Duration::from_secs(5), |app| {
+            app.panes.iter().any(|p| p.id == second && p.snapshot.plain_text().contains(&expected))
+        }),
+        "inherited launch did not fall back after active pane directory disappeared"
+    );
+    assert_eq!(h.program().active_pane().unwrap().working_directory.as_deref(), Some(fallback.as_path()));
+    drop(h);
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]

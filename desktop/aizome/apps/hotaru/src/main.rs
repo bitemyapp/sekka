@@ -58,12 +58,23 @@ fn main() {
             }
         }
     }
-    // A bare launch (including Super+Return) opens a shell in the active
-    // pane's directory if Hotaru is running. Keep the caller's directory
-    // for the first window and as a fallback when the pane has no directory.
-    let inherit_cwd = command.integrate_shell && command.cwd.is_none();
+    // Super+Return without a Desk folder sets HOTARU_INHERIT_CWD=1 so a new
+    // tab opens in the active pane's directory while bare CLI/app launches
+    // keep the caller's working directory. Keep the caller's directory for
+    // the first window and as a fallback when the pane has no valid directory.
+    let inherit_cwd = command.integrate_shell
+        && command.cwd.is_none()
+        && std::env::var_os("HOTARU_INHERIT_CWD").as_deref() == Some(std::ffi::OsStr::new("1"));
     if let Some(path) = command.cwd.as_mut() {
         *path = std::path::absolute(&*path).unwrap_or_else(|_| path.clone());
+    } else if !command.integrate_shell {
+        match std::env::current_dir() {
+            Ok(dir) => command.cwd = Some(dir),
+            Err(e) => {
+                eprintln!("Could not determine current working directory: {e}");
+                std::process::exit(2);
+            }
+        }
     } else {
         command.cwd = std::env::current_dir().ok();
     }
