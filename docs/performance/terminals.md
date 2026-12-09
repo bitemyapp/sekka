@@ -100,9 +100,10 @@ lines for the rest; six rounds each; [details](#throughput-with-history)):
   (26.8 ms) and Ghostty (30.0 ms) about a frame later than foot. All of it
   is between the program's output and the frame; input reaches every
   terminal's program within a third of a millisecond. Hotaru's frame has
-  since been explained and removed (PR #479,
-  [why-toolkits.md](why-toolkits.md#hotarus-extra-frame)); these figures
-  are from before that.
+  since been explained and removed with the cursor still, as the harness
+  runs it (PR #479, [why-toolkits.md](why-toolkits.md#hotarus-extra-frame);
+  with blinking on, Hotaru's default, not measured yet); these figures are
+  from before that.
 - **At rest, Hotaru with its cursor still is nearly silent** (one wake-up a
   second, 0.01 ms of CPU a second); foot, gnome-terminal and Konsole are
   silent. Ghostty wakes 28 times a second and uses the GPU for 4.3 ms a

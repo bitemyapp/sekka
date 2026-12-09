@@ -439,20 +439,21 @@ impl FramePacer {
 
     fn on_published(&mut self, now: Instant, more_ready: bool) {
         let frame_bytes = std::mem::take(&mut self.pending_bytes);
-        if now.saturating_duration_since(self.last_frame) >= FRAME {
+        let elapsed_frame = now.saturating_duration_since(self.last_frame) >= FRAME;
+        self.window_frames = self.window_frames.saturating_add(1);
+        if elapsed_frame {
             // Keep coalescing across consecutive paced windows during a
-            // sustained stream. Only `note_activity` returns to interactive
-            // bursts, after an idle gap with no throttled backlog: a frame
-            // the interface held past `FRAME` is not such a gap.
-            let sustained = self.throttled || more_ready || frame_bytes > INTERACTIVE_BYTES;
+            // sustained stream, and do not replenish the interactive burst
+            // budget here: only `note_activity` returns to interactive bursts
+            // after an idle gap with no throttled backlog.
+            let sustained = self.throttled
+                || more_ready
+                || frame_bytes > INTERACTIVE_BYTES
+                || self.window_frames >= INTERACTIVE_FRAMES;
             self.coalescing |= sustained;
-            self.window_frames = 1;
             self.window_bytes = if sustained { 0 } else { frame_bytes };
-        } else {
-            self.window_frames = self.window_frames.saturating_add(1);
-            if self.window_frames >= INTERACTIVE_FRAMES {
-                self.coalescing = true;
-            }
+        } else if self.window_frames >= INTERACTIVE_FRAMES {
+            self.coalescing = true;
         }
         self.throttled = false;
         self.last_frame = now;
@@ -1175,6 +1176,44 @@ mod tests {
         let t8 = t7 + Duration::from_micros(200);
         pacer.note_activity(t8, 16, false);
         assert!(pacer.should_publish(t8, false, false));
+    }
+
+    #[test]
+    fn frame_pacer_does_not_replenish_burst_budget_across_held_frames() {
+        let base = Instant::now();
+        let mut pacer = FramePacer::new(base);
+        let mut published = Vec::new();
+        let mut frame_pending = false;
+        let mut ack_at: Option<Instant> = None;
+
+        // Continuous 24-byte/ms stream where the UI acknowledges odd frames
+        // immediately and holds even frames for 8 ms (FRAME): after the initial
+        // 3-frame burst budget, every subsequent publication must wait FRAME.
+        for ms in 0u64..40 {
+            let now = base + Duration::from_millis(ms);
+            if ack_at.is_some_and(|due| now >= due) {
+                frame_pending = false;
+                ack_at = None;
+            }
+            pacer.note_activity(now, 24, false);
+            if !frame_pending && pacer.should_publish(now, false, false) {
+                pacer.on_published(now, false);
+                published.push(now);
+                if published.len() % 2 == 0 {
+                    frame_pending = true;
+                    ack_at = Some(now + FRAME);
+                }
+            }
+        }
+
+        assert!(published.len() >= 5, "expected sustained publications, got {}", published.len());
+        for pair in published[2..].windows(2) {
+            assert!(
+                pair[1].saturating_duration_since(pair[0]) >= FRAME,
+                "publications after initial burst were too close: {:?}",
+                pair[1].saturating_duration_since(pair[0])
+            );
+        }
     }
 
     #[test]
