@@ -369,10 +369,7 @@ pub fn start_resize(
     let was_placed = w.placement != crate::wm::Placement::Free;
     let bounds = was_placed
         .then(|| {
-            state
-                .az
-                .output_for_rect(start_rect)
-                .or_else(|| crate::actions::window_output(state, win))
+            crate::actions::window_output(state, win)
                 .map(|o| crate::actions::window_area(&state.az, &o).inset(state.lg.r().insets_for(win)))
         })
         .flatten();
@@ -475,10 +472,39 @@ impl PointerGrab<State> for ResizeGrab {
         } else if self.edges.contains(Edges::BOTTOM) {
             h += dy;
         }
+        if self.bounds.is_some() {
+            let current_bounds = crate::actions::window_output(data, self.win)
+                .map(|o| crate::actions::window_area(&data.az, &o).inset(data.lg.r().insets_for(self.win)));
+            if current_bounds != self.bounds {
+                self.bounds = current_bounds;
+                for &(m, _) in &self.participants {
+                    if let Some(d) = data.lg.m().wins.get_mut(&m) {
+                        for entry in &mut d.resize_anchors {
+                            if entry.anchor.active {
+                                entry.anchor.bounds = current_bounds;
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let limits = size_limits(data, self.win);
         let (w, h) = clamp_resize_size(r, self.edges, w, h, limits, self.bounds);
         let anchor = self.anchor(true);
         for m in data.lg.m().wm.group_members(self.win) {
+            if !self.participants.iter().any(|&(p, _)| p == m) {
+                if let Some(mm) = data.az.windows.get(&m) {
+                    mm.toplevel().with_pending_state(|s| s.states.set(xdg_toplevel::State::Resizing));
+                    self.participants.push((m, data.lg.m().data(m).geom_rev));
+                }
+                if let Some(w) = data.lg.m().wm.get_mut(m) {
+                    w.home = None;
+                    if w.placement != crate::wm::Placement::Free {
+                        w.placement = crate::wm::Placement::Free;
+                        w.restore = None;
+                    }
+                }
+            }
             data.request_size(m, w, h);
             if let Some(serial) = crate::actions::configure_serial(data, m) {
                 data.lg.m().push_resize_anchor(m, u32::from(serial), anchor);
@@ -495,6 +521,10 @@ impl PointerGrab<State> for ResizeGrab {
     }
 
     fn unset(&mut self, data: &mut State) {
+        if self.bounds.is_some() {
+            self.bounds = crate::actions::window_output(data, self.win)
+                .map(|o| crate::actions::window_area(&data.az, &o).inset(data.lg.r().insets_for(self.win)));
+        }
         let release_anchor = self.anchor(false);
         for &(m, start_rev) in &self.participants {
             if let Some(mm) = data.az.windows.get(&m) {
@@ -507,8 +537,8 @@ impl PointerGrab<State> for ResizeGrab {
                     data.lg.m().push_resize_anchor(m, u32::from(s), release_anchor);
                 } else {
                     let d = data.lg.m().data(m);
-                    for (_, a) in &mut d.resize_anchors {
-                        a.active = false;
+                    for entry in &mut d.resize_anchors {
+                        entry.anchor.active = false;
                     }
                     if d.requested_size.is_none() {
                         d.resize_anchors.clear();

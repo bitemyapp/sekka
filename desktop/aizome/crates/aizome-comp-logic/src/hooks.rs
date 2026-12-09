@@ -67,10 +67,13 @@ fn init(st: &mut State, saved: Option<&[u8]>) -> Result<(), String> {
             logic.data(id).requested_size = Some(size);
         }
         for (id, mut anchors) in saved.resize_anchors {
-            for (_, a) in &mut anchors {
-                a.active = false;
+            for entry in &mut anchors {
+                entry.anchor.active = false;
             }
             logic.data(id).resize_anchors = anchors;
+        }
+        for id in saved.group_sync_pending {
+            logic.data(id).group_sync_pending = true;
         }
     }
     install(&mut st.lg, logic);
@@ -93,11 +96,15 @@ fn save(st: &mut State) -> Result<Vec<u8>, String> {
             .iter()
             .filter(|(_, d)| !d.resize_anchors.is_empty())
             .map(|(id, d)| {
-                let anchors =
-                    d.resize_anchors.iter().map(|(s, a)| (*s, crate::ResizeAnchor { active: false, ..*a })).collect();
+                let anchors = d
+                    .resize_anchors
+                    .iter()
+                    .map(|e| crate::PendingAnchor { anchor: crate::ResizeAnchor { active: false, ..e.anchor }, ..*e })
+                    .collect();
                 (*id, anchors)
             })
             .collect(),
+        group_sync_pending: l.wins.iter().filter(|(_, d)| d.group_sync_pending).map(|(id, _)| *id).collect(),
         slides: crate::slides::save(l),
         audible: l.audible.iter().copied().collect(),
     };

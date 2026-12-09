@@ -102,11 +102,10 @@ pub struct Logic {
 #[derive(Default)]
 pub struct WinData {
     pub decor: decor::DecorCache,
-    /// Anchors attached to interactive resize configures, keyed by their
-    /// configure serial so overlapping grabs or late commits (including the
-    /// release configure clearing `State::Resizing`) apply the anchor that
-    /// produced that configure.
-    pub resize_anchors: Vec<(u32, ResizeAnchor)>,
+    /// Anchors attached to interactive resize configures, coalesced into serial
+    /// ranges per distinct anchor so long drags (> 64 motions) never evict the
+    /// anchor for an earlier configure that a slow client has yet to commit.
+    pub resize_anchors: Vec<PendingAnchor>,
     /// The size last asked of the client.
     pub requested_size: Option<(i32, i32)>,
     /// Incremented on external geometry mutations (move, IPC resize, placement,
@@ -142,6 +141,14 @@ pub struct ResizeAnchor {
     pub active: bool,
 }
 
+/// A contiguous range of configure serials that share one [`ResizeAnchor`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingAnchor {
+    pub first_serial: u32,
+    pub last_serial: u32,
+    pub anchor: ResizeAnchor,
+}
+
 /// What a logic hands to the next across a reload: the model and what
 /// else the user would miss (and cards in motion). Caches, overlays and
 /// grabs start afresh.
@@ -150,7 +157,8 @@ pub struct ResizeAnchor {
 pub struct Saved {
     pub model: Option<wm::Model>,
     pub requested_sizes: HashMap<WinId, (i32, i32)>,
-    pub resize_anchors: HashMap<WinId, Vec<(u32, ResizeAnchor)>>,
+    pub resize_anchors: HashMap<WinId, Vec<PendingAnchor>>,
+    pub group_sync_pending: Vec<WinId>,
     /// Notification cards in motion.
     pub slides: Vec<slides::SavedSlide>,
     pub audible: Vec<i32>,
@@ -205,37 +213,38 @@ impl Logic {
         d.resize_anchors.clear();
     }
 
-    /// Associates a configure `serial` with the resize `anchor` that produced it.
+    /// Associates a configure `serial` with the resize `anchor` that produced it,
+    /// coalescing consecutive configures with the same anchor into a single
+    /// serial range so long drags never evict an older outstanding serial.
     pub fn push_resize_anchor(&mut self, id: WinId, serial: u32, anchor: ResizeAnchor) {
-        const MAX_PENDING_ANCHORS: usize = 64;
         let anchors = &mut self.data(id).resize_anchors;
-        if let Some(last) = anchors.last_mut()
-            && last.0 == serial
-        {
-            last.1 = anchor;
-            return;
+        if let Some(last) = anchors.last_mut() {
+            if last.anchor == anchor {
+                last.last_serial = serial;
+                return;
+            }
+            if last.first_serial == serial && last.last_serial == serial {
+                last.anchor = anchor;
+                return;
+            }
         }
-        anchors.push((serial, anchor));
-        if anchors.len() > MAX_PENDING_ANCHORS {
-            let excess = anchors.len() - MAX_PENDING_ANCHORS;
-            anchors.drain(..excess);
-        }
+        anchors.push(PendingAnchor { first_serial: serial, last_serial: serial, anchor });
     }
 
     /// Resolves the resize anchor that produced `current_serial`, pruning
-    /// superseded entries and clearing inactive entries once settled.
+    /// superseded ranges and clearing inactive entries once settled.
     pub fn anchor_for_serial(&mut self, id: WinId, current_serial: Option<u32>, settled: bool) -> Option<ResizeAnchor> {
         let d = self.wins.get_mut(&id)?;
         let cs = current_serial?;
-        let idx = d.resize_anchors.iter().rposition(|(s, _)| cs.wrapping_sub(*s) as i32 >= 0)?;
-        let anchor = d.resize_anchors[idx].1;
+        let idx = d.resize_anchors.iter().rposition(|e| cs.wrapping_sub(e.first_serial) as i32 >= 0)?;
+        let entry = d.resize_anchors[idx];
         if idx > 0 {
             d.resize_anchors.drain(..idx);
         }
-        if settled && !anchor.active {
+        if settled && !entry.anchor.active && cs.wrapping_sub(entry.last_serial) as i32 >= 0 {
             d.resize_anchors.clear();
         }
-        Some(anchor)
+        Some(entry.anchor)
     }
 }
 

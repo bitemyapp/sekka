@@ -692,12 +692,8 @@ pub(crate) fn committed_rect(
         let valid_x = !a.left || old.right() == a.start.right();
         let valid_y = !a.top || old.bottom() == a.start.bottom();
         if valid_x && valid_y {
-            if a.left {
-                r.x = a.start.right() - size.0;
-            }
-            if a.top {
-                r.y = a.start.bottom() - size.1;
-            }
+            r.x = if a.left { a.start.right() - size.0 } else { a.start.x };
+            r.y = if a.top { a.start.bottom() - size.1 } else { a.start.y };
             if let Some(b) = a.bounds {
                 // If a client raises its min_size during a constrained resize
                 // so the window would overhang `b`, slide it back inside `b`
@@ -1405,8 +1401,17 @@ pub fn refit_placed_windows(st: &mut State, output: &Output) {
             Placement::Fullscreen => out_rect,
             _ => area.inset(insets),
         };
-        if r != old {
-            l.wm.fit_rect(id, r);
+        let is_placed = !matches!(placement, Placement::Free | Placement::Fullscreen);
+        let accepted_current = is_placed
+            && (old.w > r.w || old.h > r.h)
+            && committed_rect(r, (old.w, old.h), None, placement, usable, insets) == old;
+        if r != old && !accepted_current {
+            let immediate = if is_placed && (old.w > r.w || old.h > r.h) {
+                committed_rect(r, (old.w, old.h), None, placement, usable, insets)
+            } else {
+                r
+            };
+            l.wm.fit_rect(id, immediate);
             after_placement(st, id, Some(old), r);
         } else {
             // Bounds may change even when the window itself still fits.
@@ -1555,30 +1560,50 @@ mod tests {
         let grab1_release = ResizeAnchor { active: false, ..grab1_active };
         let grab2_active = ResizeAnchor { left: false, top: false, start, bounds: None, active: true };
 
-        logic.push_resize_anchor(id, 10, grab1_active);
-        logic.push_resize_anchor(id, 11, grab1_release);
-        logic.push_resize_anchor(id, 12, grab2_active);
+        // 65 distinct motion configures with the same anchor coalesce into one
+        // serial range so committing the oldest serial never loses its anchor.
+        for serial in 10u32..75 {
+            logic.push_resize_anchor(id, serial, grab1_active);
+        }
+        assert_eq!(logic.wins[&id].resize_anchors.len(), 1);
+        logic.push_resize_anchor(id, 75, grab1_release);
+        logic.push_resize_anchor(id, 76, grab2_active);
 
-        // Commit for serial 10 (grab 1) must still get grab 1's left anchor,
-        // even though grab 2 has already started at serial 12.
+        // Commit for oldest serial 10 (grab 1) still gets grab 1's left anchor,
+        // even after 65+ motions and even though grab 2 has already started.
         assert_eq!(logic.anchor_for_serial(id, Some(10), false), Some(grab1_active));
-        // Commit for serial 11 gets grab 1's release anchor (not yet settled, 12 pending).
-        assert_eq!(logic.anchor_for_serial(id, Some(11), false), Some(grab1_release));
-        // Commit for serial 12 gets grab 2's anchor and prunes earlier entries.
-        assert_eq!(logic.anchor_for_serial(id, Some(12), true), Some(grab2_active));
+        // Commit for serial 75 gets grab 1's release anchor (not yet settled, 76 pending).
+        assert_eq!(logic.anchor_for_serial(id, Some(75), false), Some(grab1_release));
+        // Commit for serial 76 gets grab 2's anchor and prunes earlier ranges.
+        assert_eq!(logic.anchor_for_serial(id, Some(76), true), Some(grab2_active));
         assert_eq!(logic.wins[&id].resize_anchors.len(), 1);
 
         // Release configure for grab 2 clears all anchors once settled.
         let grab2_release = ResizeAnchor { active: false, ..grab2_active };
-        logic.push_resize_anchor(id, 13, grab2_release);
-        assert_eq!(logic.anchor_for_serial(id, Some(13), true), Some(grab2_release));
+        logic.push_resize_anchor(id, 77, grab2_release);
+        assert_eq!(logic.anchor_for_serial(id, Some(77), true), Some(grab2_release));
         assert!(logic.wins[&id].resize_anchors.is_empty());
 
-        // Saved JSON round-trip preserves resize_anchors and stays backward-compatible.
-        let saved =
-            Saved { resize_anchors: [(id, vec![(20, grab1_release)])].into_iter().collect(), ..Saved::default() };
+        // Overlapping grab 2 (right-edge) keeps grab 2's starting origin even
+        // after grab 1's late commit shifted `old.x` left.
+        let area = Rect::new(0, 24, 1280, 776);
+        let insets = Insets { left: 1, right: 1, top: 26, bottom: 1 };
+        let after_grab1 = Rect::new(401, 50, 878, 749);
+        assert_eq!(
+            committed_rect(after_grab1, (678, 749), Some(grab2_active), Placement::Free, area, insets),
+            Rect::new(641, 50, 678, 749)
+        );
+
+        // Saved JSON round-trip preserves resize_anchors and group_sync_pending.
+        let pending = crate::PendingAnchor { first_serial: 20, last_serial: 25, anchor: grab1_release };
+        let saved = Saved {
+            resize_anchors: [(id, vec![pending])].into_iter().collect(),
+            group_sync_pending: vec![id],
+            ..Saved::default()
+        };
         let encoded = serde_json::to_string(&saved).unwrap();
         let decoded: Saved = serde_json::from_str(&encoded).unwrap();
-        assert_eq!(decoded.resize_anchors[&id], vec![(20, grab1_release)]);
+        assert_eq!(decoded.resize_anchors[&id], vec![pending]);
+        assert_eq!(decoded.group_sync_pending, vec![id]);
     }
 }
