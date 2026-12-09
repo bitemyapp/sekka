@@ -97,6 +97,13 @@ impl Actions for State {
             current_desk_changed(self);
         }
         let l = self.lg.m();
+        if !l.auto_focusing && prev != now {
+            // An explicit user focus choice must not be overridden later by an
+            // initially-unidentified window promoting on `AppIdChanged`.
+            for d in l.wins.values_mut() {
+                d.late_prompt_may_focus = false;
+            }
+        }
         // Selecting a tab also changes the previous active member's IPC
         // state, even when the previously focused window was outside it.
         if let Some(id) = now {
@@ -233,7 +240,7 @@ impl Actions for State {
     }
 
     fn set_fullscreen(&mut self, id: WinId, on: Option<bool>) {
-        set_fullscreen_on(self, id, on, None);
+        set_fullscreen_on(self, id, on, None, false);
     }
 
     /// Moves a window's content to a point (its group with it).
@@ -288,6 +295,9 @@ impl Actions for State {
             if let Some(w) = l.wm.get_mut(m) {
                 w.float = on.unwrap_or(!w.float);
             }
+            let d = l.data(m);
+            d.late_prompt_until = None;
+            d.late_prompt_may_focus = false;
             l.window_changed(m);
         }
         self.redraw_window(id);
@@ -938,9 +948,21 @@ pub fn place_new_window(st: &mut State, id: WinId, size: (i32, i32), parent: Opt
 
 // ---- windows coming and going ------------------------------------------------------
 
+/// Focuses `id` on behalf of an automatic compositor transition (new map or
+/// client-requested fullscreen) without counting as an explicit user focus
+/// override.
+fn auto_focus_window(st: &mut State, id: WinId) {
+    let prev = st.lg.r().auto_focusing;
+    st.lg.m().auto_focusing = true;
+    st.focus_window(Some(id));
+    st.lg.m().auto_focusing = prev;
+}
+
 /// Fullscreen can target a client's requested display without changing the
-/// free geometry that will be restored on exit.
-fn set_fullscreen_on(st: &mut State, id: WinId, on: Option<bool>, output: Option<Output>) {
+/// free geometry that will be restored on exit. Client-initiated fullscreen
+/// requests must not steal focus from an active floating auth prompt, whereas
+/// explicit user/IPC fullscreen requests keep their normal focus behavior.
+fn set_fullscreen_on(st: &mut State, id: WinId, on: Option<bool>, output: Option<Output>, client_initiated: bool) {
     let Some(w) = st.lg.r().wm.get(id) else { return };
     let rect = w.rect;
     let out = output
@@ -951,7 +973,11 @@ fn set_fullscreen_on(st: &mut State, id: WinId, on: Option<bool>, output: Option
     if let Some(new) = st.lg.m().wm.set_fullscreen(id, on, out) {
         after_placement(st, id, Some(rect), new);
         if st.lg.r().wm.get(id).is_some_and(|w| w.fullscreen()) {
-            st.focus_window(Some(id));
+            if !client_initiated {
+                st.focus_window(Some(id));
+            } else if st.lg.r().wm.should_auto_focus(id) {
+                auto_focus_window(st, id);
+            }
         }
     }
 }
@@ -974,7 +1000,7 @@ pub fn first_configure(st: &mut State, toplevel: &ToplevelSurface) {
     let usable = out.as_ref().map(|o| window_area(&st.az, o));
     // The client says what the window is (its tag) before this commit.
     let role = Role::from_tag(aizome_comp_core::protocols::toplevel_tag::tag(toplevel).as_deref());
-    let remembered = (crate::wm::shares_app_place(parent, role) && st.az.settings.windows.remember_geometry)
+    let remembered = (crate::wm::shares_app_place(parent, role, &app_id) && st.az.settings.windows.remember_geometry)
         .then(|| st.lg.r().remembered.get(&app_id))
         .flatten();
     toplevel.with_pending_state(|s| {
@@ -986,10 +1012,10 @@ pub fn first_configure(st: &mut State, toplevel: &ToplevelSurface) {
         if let Some(r) = remembered {
             let r = usable.map(|u| crate::wm::fit_into(r, u, i)).unwrap_or(r);
             s.size = Some((r.w, r.h).into());
-        } else if role == Role::Utility {
-            // A utility window chooses its size. A toplevel shown before
-            // (unmapped, and mapping again) still holds the size of its
-            // last configure, which would be sent again.
+        } else if role == Role::Utility || crate::wm::is_auth_prompt_app_id(&app_id) {
+            // A utility window or auth prompt chooses its size. A toplevel
+            // shown before (unmapped, and mapping again) still holds the size
+            // of its last configure, which would be sent again.
             s.size = None;
         }
     });
@@ -1003,12 +1029,22 @@ pub fn window_mapped(st: &mut State, id: WinId, info: &MapInfo) {
         w.ssd = info.ssd;
         w.role = Role::from_tag(info.tag.as_deref());
     }
-    l.wins.insert(id, Default::default());
+    l.wins.insert(
+        id,
+        crate::WinData {
+            late_prompt_until: info
+                .app_id
+                .is_empty()
+                .then(|| std::time::Instant::now() + std::time::Duration::from_secs(1)),
+            late_prompt_may_focus: info.app_id.is_empty(),
+            ..Default::default()
+        },
+    );
     place_new_window(st, id, info.size, info.parent);
 
     // Apply pre-map fullscreen before `tab_host` so it sees `w.fullscreen()`.
     if info.fullscreen {
-        set_fullscreen_on(st, id, Some(true), info.fullscreen_output.clone());
+        set_fullscreen_on(st, id, Some(true), info.fullscreen_output.clone(), true);
     }
     // A new window of the focused app joins its group, when asked for: an
     // ordinary, non-full-screen window on an ordinary, non-full-screen one
@@ -1019,7 +1055,9 @@ pub fn window_mapped(st: &mut State, id: WinId, info: &MapInfo) {
         st.stack(host, id);
     }
     st.az.window_outputs_dirty = true;
-    st.focus_window(Some(id));
+    if st.lg.r().wm.should_auto_focus(id) {
+        auto_focus_window(st, id);
+    }
     st.configure(id);
     if let Some(info) = st.window_info(id) {
         st.az.ipc.emit(&Event::WindowOpened { window: info });
@@ -1136,7 +1174,7 @@ pub fn toplevel_request(st: &mut State, id: WinId, req: ToplevelRequest) {
             crate::grabs::start_client_resize(st, &seat, id, serial, crate::grabs::edges_from_xdg(edges))
         }
         ToplevelRequest::Maximize(on) => st.set_fill(id, Some(on)),
-        ToplevelRequest::Fullscreen { on, output } => set_fullscreen_on(st, id, Some(on), output),
+        ToplevelRequest::Fullscreen { on, output } => set_fullscreen_on(st, id, Some(on), output, true),
         ToplevelRequest::Minimize => st.minimise(id),
         ToplevelRequest::WindowMenu(location) => {
             let (Some(w), Some(m)) = (st.lg.r().wm.get(id), st.az.windows.get(&id)) else { return };
@@ -1146,10 +1184,50 @@ pub fn toplevel_request(st: &mut State, id: WinId, req: ToplevelRequest) {
         }
         ToplevelRequest::AppIdChanged(app_id) => {
             let l = st.lg.m();
+            let within_grace = l
+                .wins
+                .get(&id)
+                .and_then(|d| d.late_prompt_until)
+                .is_some_and(|until| std::time::Instant::now() <= until);
+            let may_focus = l.wins.get(&id).is_some_and(|d| d.late_prompt_may_focus);
+            let mut promoted = false;
             if let Some(w) = l.wm.get_mut(id) {
+                let was_empty = w.app_id.is_empty();
                 w.app_id = app_id;
+                if was_empty && within_grace && w.is_auth_prompt() {
+                    if !w.float {
+                        w.float = true;
+                    }
+                    if w.placement != Placement::Free {
+                        w.placement = Placement::Free;
+                        w.restore = None;
+                    }
+                    promoted = true;
+                }
+            }
+            if let Some(d) = l.wins.get_mut(&id) {
+                d.late_prompt_until = None;
+                d.late_prompt_may_focus = false;
+            }
+            if promoted {
+                let group = l.wm.group_members(id);
+                if l.wm.unstack(id) {
+                    for m in group {
+                        l.window_changed(m);
+                    }
+                }
             }
             l.window_changed(id);
+            if promoted
+                && may_focus
+                && st.lg.r().wm.is_shown(id)
+                && st.lg.r().wm.on_focused_screen(id)
+                && st.lg.r().wm.should_auto_focus(id)
+            {
+                auto_focus_window(st, id);
+            } else if promoted {
+                st.az.window_outputs_dirty = true;
+            }
             st.redraw_window(id);
         }
         ToplevelRequest::TitleChanged(title) => {
@@ -1162,8 +1240,12 @@ pub fn toplevel_request(st: &mut State, id: WinId, req: ToplevelRequest) {
         }
         ToplevelRequest::ParentChanged(parent) => {
             let l = st.lg.m();
+            let float = parent.is_some_and(|p| l.wm.auth_prompt_root(p).is_some());
             if let Some(w) = l.wm.get_mut(id) {
                 w.parent = parent;
+                if float {
+                    w.float = true;
+                }
             }
             l.window_changed(id);
         }
@@ -1172,10 +1254,11 @@ pub fn toplevel_request(st: &mut State, id: WinId, req: ToplevelRequest) {
             if l.wm.focused() == Some(id) {
                 // Already focused (Chromium asks for its new window with a
                 // token of its own): nothing to grant, nothing to flag.
-            } else if valid {
+            } else if valid && l.wm.should_auto_focus(id) {
                 st.activate_window(id);
             } else {
-                // No stealing focus: the shell shows it as wanting attention.
+                // No stealing focus (including from an active floating auth
+                // prompt): the shell shows it as wanting attention instead.
                 if let Some(w) = l.wm.get_mut(id) {
                     w.urgent = true;
                 }
