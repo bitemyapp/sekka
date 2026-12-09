@@ -233,3 +233,48 @@ with subtest("malformed adapter IRK and unmanaged boots never credit unfamiliar 
     forget_keyboard(b)
     restart_as_root()
     assert (state()["privacy"], state()["why"]) == (True, "all-have-key"), state()
+
+
+def journal_says(text):
+    """Whether this boot's journal of bluetooth.service has `text`."""
+    return machine.execute(f"journalctl -b -u bluetooth.service | grep -qF '{text}'")[0] == 0
+
+
+with subtest("a run whose stop never came, with another bluetoothd since: without the key"):
+    machine.succeed(f"test -s '{STORAGE}/{b}/identity'")
+    # Privacy on; a keyboard pairs on b while it runs.
+    pair_keyboard(b, key="0F1E2D3C4B5A69788796A5B4C3D2E1F0")
+    # Its stop never came: the record as prepare left it, unsealed.
+    machine.succeed(f"cp {PAIRINGS} /root/unsealed.toml")
+    stop()
+    machine.succeed(f"cp /root/unsealed.toml {PAIRINGS}")
+    # Then a bluetoothd Aizome didn't prepare (an older generation's): no
+    # prepare before it, no finish after.
+    machine.succeed(
+        "mkdir -p /run/systemd/system/bluetooth.service.d && "
+        "printf '[Service]\\nExecStartPre=\\nExecStopPost=\\nBindReadOnlyPaths=\\n' "
+        "> /run/systemd/system/bluetooth.service.d/zz-unmanaged.conf && systemctl daemon-reload"
+    )
+    start()
+    stop()
+    machine.succeed("rm /run/systemd/system/bluetooth.service.d/zz-unmanaged.conf && systemctl daemon-reload")
+    start()
+    assert (state()["privacy"], state()["why"]) == (False, "earlier-pairings"), state()
+    assert journal_says("show it was the last before this one")
+    forget_keyboard(b)
+    restart_as_root()
+    assert (state()["privacy"], state()["why"]) == (True, "all-have-key"), state()
+
+with subtest("a run whose stop never came (the power went): what paired during it has the key"):
+    pair_keyboard(b, key="1F2E3D4C5B6A79889706A5B4C3D2E1F0")
+    # On disk, as it would long since be: the bond, prepare's record, and
+    # the journal of this run.
+    machine.succeed("journalctl --sync && sync")
+    machine.crash()
+    machine.start()
+    machine.wait_for_unit("multi-user.target")
+    machine.wait_for_unit("bluetooth.service")
+    machine.wait_until_succeeds(f"test -s {STATE}")
+    assert (state()["privacy"], state()["why"]) == (True, "all-have-key"), state()
+    assert journal_says("devices paired during it have the key")
+    wait_private(True)

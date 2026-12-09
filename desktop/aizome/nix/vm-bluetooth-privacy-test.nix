@@ -4,6 +4,8 @@
 # while it was off, and as Settings asks through pkexec once polkit says yes
 # (a rule standing in for an administrator), from bluetoothd's next start,
 # which only the restart asked for brings. Without polkit's yes, refused.
+# A run whose stop never came (the VM crashed) keeps what paired during it,
+# unless another bluetoothd ran since.
 {
   pkgs,
   self,

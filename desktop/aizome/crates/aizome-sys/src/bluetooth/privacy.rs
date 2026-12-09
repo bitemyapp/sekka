@@ -117,7 +117,9 @@ pub struct Running {
     /// changed since (an update).
     pub main_conf: String,
     /// Content hash of main.conf when bluetoothd started, so in-place edits
-    /// are detected even when the canonical path didn't change.
+    /// are detected even when the canonical path didn't change. For an
+    /// unprepared start, there only when `prepare` read and understood
+    /// main.conf and what failed was a write ([`Running::main_conf_unread`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub main_conf_hash: Option<String>,
     /// Systemd `INVOCATION_ID` for this bluetooth.service start, so `finish`
@@ -156,6 +158,13 @@ impl Running {
     pub fn to_toml(&self) -> String {
         toml::to_string(self).unwrap_or_default()
     }
+
+    /// Whether bluetoothd read the system's main.conf because `prepare`
+    /// couldn't read or understand it (not because a write failed): once
+    /// it can, a restart prepares it.
+    pub fn main_conf_unread(&self) -> bool {
+        self.why == Why::Unprepared && self.main_conf_hash.is_none()
+    }
 }
 
 /// Which LE pairings have this computer's key, kept from one start of
@@ -189,14 +198,18 @@ impl Pairings {
     pub fn to_toml(&self) -> String {
         toml::to_string(self).unwrap_or_default()
     }
+
+    /// The run this record was written for, when it started with privacy
+    /// on and `finish` never sealed it: bluetoothd's stop never came (the
+    /// power went, say). See [`recover`].
+    pub fn unfinished_run(&self) -> Option<&str> {
+        if self.privacy == Some(true) { self.invocation_id.as_deref() } else { None }
+    }
 }
 
 /// Systemd's unique invocation ID for the current service execution, if set.
 pub fn current_invocation_id() -> Option<String> {
-    std::env::var("INVOCATION_ID")
-        .ok()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
+    std::env::var("INVOCATION_ID").ok().map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
 }
 
 /// FNV-1a 64-bit hash encoded as 16 lowercase hex digits.
@@ -216,10 +229,7 @@ const MAX_BLUEZ_FILE_BYTES: u64 = 1024 * 1024;
 /// Returns `Ok(None)` when the path does not exist, and `Err` for symlinks,
 /// special files, oversized files, or I/O errors.
 fn read_regular_file(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
-    let file = match std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)
+    let file = match std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path)
     {
         Ok(file) => file,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -331,10 +341,7 @@ pub fn parse_system_privacy(main_conf: &str) -> Result<Option<bool>, String> {
         }
         if group == Some("General") && k == "Privacy" {
             let value = unescape_glib_string(raw_v).map_err(|e| format!("line {}: {e}", lineno + 1))?;
-            found = Some(matches!(
-                value.as_str(),
-                "on" | "network" | "device" | "limited-network" | "limited-device"
-            ));
+            found = Some(matches!(value.as_str(), "on" | "network" | "device" | "limited-network" | "limited-device"));
         }
     }
     Ok(found)
@@ -497,8 +504,8 @@ fn fingerprint(info: &str) -> std::io::Result<Option<u64>> {
         } else if let Some(role) = current
             && let Some(("Key", raw_v)) = split_kv(trimmed)
         {
-            let decoded = decode_key16(raw_v.trim())
-                .ok_or_else(|| std::io::Error::other("malformed 16-byte LE Key value"))?;
+            let decoded =
+                decode_key16(raw_v.trim()).ok_or_else(|| std::io::Error::other("malformed 16-byte LE Key value"))?;
             match role {
                 Role::Ltk => ltk = Some(decoded),
                 Role::Pltk => pltk = Some(decoded),
@@ -622,26 +629,21 @@ fn classify_pairings(
         Ok(scan) => {
             let can_credit = allow_credit
                 && before.is_some_and(|b| {
-                    b.privacy == Some(true)
-                        && b.invocation_id.is_some()
-                        && b.invocation_id.as_deref() == invocation_id
+                    b.privacy == Some(true) && b.invocation_id.is_some() && b.invocation_id.as_deref() == invocation_id
                 });
             let (mut keyed, mut unkeyed) = (BTreeSet::new(), BTreeSet::new());
             let mut unkeyed_addrs = BTreeSet::new();
             let mut unkeyed_adapters = BTreeSet::new();
             for p in scan.le {
                 let keyed_id = p.irk.map(|irk| keyed_entry(&p.id, irk));
-                let already_keyed =
-                    before.zip(keyed_id.as_deref()).is_some_and(|(b, kid)| b.keyed.contains(kid));
+                let already_keyed = before.zip(keyed_id.as_deref()).is_some_and(|(b, kid)| b.keyed.contains(kid));
                 let previously_seen_bond = before.is_some_and(|b| {
-                    b.unkeyed.iter().any(|u| strip_irk(u) == p.id)
-                        || b.keyed.iter().any(|k| strip_irk(k) == p.id)
+                    b.unkeyed.iter().any(|u| strip_irk(u) == p.id) || b.keyed.iter().any(|k| strip_irk(k) == p.id)
                 });
                 if let Some(kid) = keyed_id.filter(|_| already_keyed || (!previously_seen_bond && can_credit)) {
                     keyed.insert(kid);
                 } else {
-                    let adapter_addr =
-                        p.adapter.strip_prefix("static-").unwrap_or(&p.adapter).to_ascii_uppercase();
+                    let adapter_addr = p.adapter.strip_prefix("static-").unwrap_or(&p.adapter).to_ascii_uppercase();
                     unkeyed_adapters.insert(adapter_addr);
                     unkeyed_addrs.insert(p.device);
                     unkeyed.insert(p.id);
@@ -698,7 +700,9 @@ pub fn decide(choice: Choice, main_conf: &str, storage: &Path, before: Option<&P
 /// Like [`decide`], with an explicit systemd `INVOCATION_ID`.
 /// `decide` never credits unfamiliar bonds directly: only [`seal`] running in
 /// `ExecStopPost` for the exact same invocation attributes new bonds to
-/// `keyed`, so an unmanaged daemon run can never receive credit.
+/// `keyed` (or [`recover`], for a run whose stop never came, when the
+/// journal shows it was the last), so an unmanaged daemon run can never
+/// receive credit.
 pub fn decide_for_invocation(
     choice: Choice,
     main_conf: &str,
@@ -738,6 +742,23 @@ pub fn seal(
     let allow_credit = running_privacy == Some(true) && invocation_id.is_some();
     let Classified { keyed, unkeyed, .. } = classify_pairings(storage, before, allow_credit, invocation_id);
     Pairings { privacy: None, invocation_id: None, keyed, unkeyed }
+}
+
+/// `before`, from the run before this one, as `prepare` finds it: a run
+/// that started with privacy on and that `finish` never sealed
+/// ([`Pairings::unfinished_run`]) is sealed now, with what was paired during
+/// it credited as [`seal`] would have, but only when `last_run` (the
+/// bluetooth.service run before this one, as systemd's journal has it) is
+/// that run: then no bluetoothd that Aizome didn't prepare (an older
+/// generation's, booted in between) has run since. Otherwise, or when the
+/// journal doesn't say, `before` is as it was, and what's new in it counts
+/// as without the key.
+pub fn recover(storage: &Path, before: Pairings, last_run: Option<&str>) -> Pairings {
+    let run = before.unfinished_run().filter(|run| last_run == Some(*run)).map(str::to_owned);
+    match run {
+        Some(run) => seal(storage, Some(&before), Some(true), Some(&run)),
+        None => before,
+    }
 }
 
 /// Why a restart of Bluetooth would change it.
@@ -812,9 +833,7 @@ impl Status {
                 Err(_) => (None, None, true),
             },
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => (None, Some(content_hash("")), false),
-            Err(_) if same_path => {
-                (running.as_ref().filter(|r| r.why == Why::System).map(|r| r.privacy), None, false)
-            }
+            Err(_) if same_path => (running.as_ref().filter(|r| r.why == Why::System).map(|r| r.privacy), None, false),
             Err(_) => (None, None, true),
         };
         Some(Status::new_detailed(running, choice, system, now, now_hash, system_unknown))
@@ -844,11 +863,10 @@ impl Status {
             {
                 Some(Restart::Update)
             }
-            Some(r)
-                if r.why == Why::Unprepared && !system_unknown && main_conf_hash.is_some() =>
-            {
-                Some(Restart::Update)
-            }
+            // main.conf couldn't be read or understood when bluetoothd
+            // started, and can be now. (A write that failed is no reason:
+            // a restart would fail the same way.)
+            Some(r) if r.main_conf_unread() && !system_unknown && main_conf_hash.is_some() => Some(Restart::Update),
             Some(r)
                 if !system_unknown
                     && r.why != Why::Unprepared
@@ -1235,7 +1253,10 @@ mod tests {
             None
         );
         // Removing Privacy=off from main.conf while Why::System was running offers Update.
-        assert_eq!(status(Some(running(false, Why::System, Choice::Automatic)), Choice::On, same.clone()), Some(Restart::Update));
+        assert_eq!(
+            status(Some(running(false, Why::System, Choice::Automatic)), Choice::On, same.clone()),
+            Some(Restart::Update)
+        );
         assert_eq!(status(Some(running(false, Why::Unprepared, Choice::Automatic)), Choice::On, same), None);
     }
 
@@ -1359,6 +1380,24 @@ mod tests {
         let next_start = decide_for_invocation(Choice::Automatic, NIXOS, &s, Some(&sealed), Some("inv-2"));
         assert_eq!((next_start.privacy, next_start.why), (true, Why::AllHaveKey));
 
+        // No stop at all (the power went): `recover` credits it as the clean
+        // stop would have, but only when the journal's run before this one
+        // is inv-1. Another run since (an unmanaged daemon), or no word from
+        // the journal, leaves the record as it was.
+        assert_eq!(on.pairings.unfinished_run(), Some("inv-1"));
+        assert_eq!(sealed.unfinished_run(), None);
+        assert_eq!(recover(&s, on.pairings.clone(), Some("inv-1")), sealed);
+        for last in [Some("inv-unmanaged"), None] {
+            let kept = recover(&s, on.pairings.clone(), last);
+            assert_eq!(kept, on.pairings);
+            let next = decide_for_invocation(Choice::Automatic, NIXOS, &s, Some(&kept), Some("inv-2"));
+            assert_eq!((next.privacy, next.why), (false, Why::EarlierPairings));
+        }
+        // A run that started with privacy off never vouches for anything.
+        let off = Pairings { privacy: Some(false), ..on.pairings.clone() };
+        assert_eq!(off.unfinished_run(), None);
+        assert_eq!(recover(&s, off.clone(), Some("inv-1")), off);
+
         // Replacing adapter A's IRK invalidates the previously credited bond,
         // and even a clean finish during a privacy-on run MUST NOT credit that
         // same LTK bond under the new IRK.
@@ -1379,7 +1418,8 @@ mod tests {
         // BlueZ creates B's first identity key while running with Privacy=device.
         identity(&s, B);
         let after_first_irk = seal(&s, Some(&before_first_irk.pairings), Some(true), Some("inv-4"));
-        let check_first_irk = decide_for_invocation(Choice::Automatic, NIXOS, &s, Some(&after_first_irk), Some("inv-5"));
+        let check_first_irk =
+            decide_for_invocation(Choice::Automatic, NIXOS, &s, Some(&after_first_irk), Some("inv-5"));
         assert_eq!((check_first_irk.privacy, check_first_irk.why), (false, Why::EarlierPairings));
 
         // Malformed IRK on adapter B leaves a genuinely new bond on B unkeyed even inside `seal`.
@@ -1511,6 +1551,20 @@ mod tests {
         std::fs::write(&paths.running, r_unprep.to_toml()).unwrap();
         let repaired = Status::read_from(&paths).unwrap();
         assert_eq!(repaired.restart, Some(Restart::Update));
+
+        // Unprepared because a write failed (a full disk, say), main.conf read
+        // fine: a restart would fail the same way, so none is offered, until
+        // main.conf itself changes.
+        let main_conf_now = std::fs::read_to_string(&paths.main_conf).unwrap();
+        let r_unwritten = Running { main_conf_hash: Some(content_hash(&main_conf_now)), ..r_unprep.clone() };
+        assert!(!r_unwritten.main_conf_unread() && r_unprep.main_conf_unread());
+        std::fs::write(&paths.running, r_unwritten.to_toml()).unwrap();
+        let unwritten = Status::read_from(&paths).unwrap();
+        assert_eq!(unwritten.restart, None);
+        assert!(!unwritten.restart_turns_on());
+        std::fs::write(&paths.main_conf, "[General]\nPrivacy=off\n").unwrap();
+        assert_eq!(Status::read_from(&paths).unwrap().restart, Some(Restart::Update));
+        std::fs::write(&paths.main_conf, &main_conf_now).unwrap();
 
         // Root-only/unreadable updated main.conf (different canonical path) must warn when old mode was off.
         std::fs::write(&paths.running, r.to_toml()).unwrap();

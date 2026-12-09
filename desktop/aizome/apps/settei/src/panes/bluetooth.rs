@@ -328,6 +328,10 @@ pub struct Bluetooth {
     working_addrs: HashSet<String>,
     working_generation: u64,
     privacy_timer: Option<TimerHandle>,
+    /// The kernel has Bluetooth (an adapter): BlueZ not running is then a
+    /// fault to restart from, and without it, no adapter to use. Read with
+    /// the privacy.
+    kernel_bluetooth: bool,
 }
 
 impl Default for Bluetooth {
@@ -362,6 +366,7 @@ impl Default for Bluetooth {
             working_addrs: HashSet::new(),
             working_generation: 0,
             privacy_timer: None,
+            kernel_bluetooth: false,
         }
     }
 }
@@ -510,6 +515,7 @@ impl Bluetooth {
     /// LE privacy as the system has it now (the sample's stays as changed).
     fn read_privacy(&mut self) {
         if let Bt::Live(b) = &self.bt {
+            self.kernel_bluetooth = aizome_sys::bluetooth::kernel_has_bluetooth();
             let state = b.snapshot();
             let status = Status::read().map(|s| {
                 if state.available {
@@ -914,9 +920,7 @@ impl Pane for Bluetooth {
                                 && r.choice == Choice::Automatic
                                 && r.why == Why::EarlierPairings
                                 && r.unkeyed_devices.as_deref().is_some_and(|unkeyed| {
-                                    unkeyed.iter().any(|u| {
-                                        state.paired().any(|d| d.address.eq_ignore_ascii_case(u))
-                                    })
+                                    unkeyed.iter().any(|u| state.paired().any(|d| d.address.eq_ignore_ascii_case(u)))
                                 })
                         })
                     });
@@ -1057,11 +1061,15 @@ impl Pane for Bluetooth {
             return form::page(vec![form::heading("Restarting Bluetooth…", subtitle)]);
         }
         if matches!(self.bt, Bt::Live(_)) && !state.available {
-            if let Some(s) = &self.privacy {
-                let mut items = vec![form::heading(
-                    "Bluetooth isn't running",
-                    "Restart Bluetooth to reconnect your devices.",
-                )];
+            // Not looked for on the bus yet: nothing to say for that moment.
+            if !state.looked_up {
+                return form::page(Vec::new());
+            }
+            if let Some(s) = &self.privacy
+                && self.kernel_bluetooth
+            {
+                let mut items =
+                    vec![form::heading("Bluetooth isn't running", "Restart Bluetooth to reconnect your devices.")];
                 if s.running.is_some() && s.restart_turns_on() {
                     items.push(vcx.section("", vec![restart_card(self, &state, s)]));
                 } else {
@@ -1078,6 +1086,11 @@ impl Pane for Bluetooth {
                 }
                 items.push(vcx.section("", vec![privacy_row(self, s)]));
                 return form::page(items);
+            }
+            // Turned on, and no adapter: bluetooth.service starts only once
+            // the kernel has one, so a restart would do nothing.
+            if self.privacy.is_some() {
+                return form::page(vec![form::heading("Bluetooth isn't available", "No Bluetooth adapter was found.")]);
             }
             return form::page(vec![
                 form::heading("Bluetooth isn't available", "BlueZ, the Bluetooth service, isn't running."),
@@ -1229,12 +1242,15 @@ fn privacy_row(p: &Bluetooth, s: &Status) -> Row<Msg> {
         .entry("privacy");
     }
     if s.unprepared() {
-        return form::managed(
-            "Privacy",
-            "As main.conf says",
-            "Aizome couldn't read /etc/bluetooth/main.conf, so Bluetooth reads it as it is.",
-        )
-        .entry("privacy");
+        // Which went wrong when Bluetooth started: main.conf, or a write
+        // (a full disk, say), which a restart wouldn't mend by itself.
+        let why = if s.running.as_ref().is_some_and(Running::main_conf_unread) {
+            "Aizome couldn't read /etc/bluetooth/main.conf, so Bluetooth reads it as it is."
+        } else {
+            "Aizome couldn't save Bluetooth's settings when it started, so Bluetooth reads /etc/bluetooth/main.conf \
+             as it is."
+        };
+        return form::managed("Privacy", "As main.conf says", why).entry("privacy");
     }
     let on = s.next().or(s.running.as_ref().map(|r| r.privacy)).unwrap_or(false);
     let mut r = form::row("Privacy", toggle(on).on_toggle(Msg::Privacy).enabled(!p.privacy_busy && !p.restarting))
@@ -1323,8 +1339,7 @@ fn restart_words(state: &BluetoothState, s: &Status) -> (&'static str, String) {
                     .paired()
                     .filter(|d| {
                         let in_unkeyed = unkeyed.iter().any(|a| a.eq_ignore_ascii_case(&d.address));
-                        let newly_paired =
-                            !r.privacy && !known.iter().any(|a| a.eq_ignore_ascii_case(&d.address));
+                        let newly_paired = !r.privacy && !known.iter().any(|a| a.eq_ignore_ascii_case(&d.address));
                         in_unkeyed || newly_paired
                     })
                     .collect();
@@ -1625,6 +1640,7 @@ pub fn sample() -> BluetoothState {
         };
     BluetoothState {
         available: true,
+        looked_up: true,
         generation: 1,
         adapters: vec![adapter.clone()],
         devices: vec![
@@ -1734,7 +1750,8 @@ mod tests {
         // conservative warning (Settings cannot verify whether one was re-paired
         // at the same address while privacy was off); only zero paired devices
         // gets the no-impact copy.
-        let none_unkeyed = Running { unkeyed_devices: Some(Vec::new()), unkeyed_adapters: Some(Vec::new()), ..off.clone() };
+        let none_unkeyed =
+            Running { unkeyed_devices: Some(Vec::new()), unkeyed_adapters: Some(Vec::new()), ..off.clone() };
         let (_, paired_body) =
             super::restart_words(&state, &Status::new(Some(none_unkeyed.clone()), Choice::On, None, None));
         assert!(paired_body.contains("Devices paired while it was off"), "{paired_body}");
@@ -1851,7 +1868,10 @@ mod sheets {
 
     fn ask(h: &mut Harness<Settei>, id: u64, device: &str, request: PairingRequest) {
         let name = if device.is_empty() { String::new() } else { "JBL Flip 6".to_owned() };
-        send(h, Msg::Prompted(Prompt { id, generation: 1, device: device.into(), name, request, typed: String::new() }));
+        send(
+            h,
+            Msg::Prompted(Prompt { id, generation: 1, device: device.into(), name, request, typed: String::new() }),
+        );
     }
 
     /// Whether the speaker's row has a spinner (the pane has others: the

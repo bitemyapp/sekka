@@ -44,6 +44,10 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 pub struct BluetoothState {
     /// BlueZ is running.
     pub available: bool,
+    /// Whether BlueZ has been looked for on the bus yet: until it has,
+    /// `available` is false because nothing is known, not because BlueZ
+    /// isn't running.
+    pub looked_up: bool,
     /// Incremented each time `org.bluez` appears on the bus, so a fast
     /// restart that coalesces `available` transitions is still detected.
     pub generation: u64,
@@ -285,7 +289,18 @@ pub(crate) fn build(objects: &Objects, generation: u64) -> BluetoothState {
             .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
             .then_with(|| a.address.cmp(&b.address))
     });
-    BluetoothState { available: true, generation, adapters, devices }
+    BluetoothState { available: true, looked_up: true, generation, adapters, devices }
+}
+
+/// The kernel's Bluetooth devices. It's there once an adapter's driver has
+/// loaded Bluetooth, and bluetooth.service starts only then (its
+/// `ConditionPathIsDirectory`).
+pub const SYSFS: &str = "/sys/class/bluetooth";
+
+/// Whether the kernel has Bluetooth: without it, BlueZ not running isn't a
+/// fault to restart from, the computer has no adapter.
+pub fn kernel_has_bluetooth() -> bool {
+    std::path::Path::new(SYSFS).is_dir()
 }
 
 fn device(path: &str, p: &Props, battery: Option<&Props>) -> Device {
@@ -320,25 +335,39 @@ fn device(path: &str, p: &Props, battery: Option<&Props>) -> Device {
 
 /// Single-threaded FIFO queue for adapter visibility/discovery D-Bus mutations
 /// so `stop_discovery` / `set_discoverable(false)` never overtake an earlier
-/// `start_discovery` / `set_discoverable(true)`, and pending cleanup finishes
-/// before `Bluetooth` drops on window close.
+/// `start_discovery` / `set_discoverable(true)`. Dropped, it lets what's
+/// queued finish (Settings undoing discoverability as its window closes),
+/// for [`AdapterQueue::DRAIN`] at most: whoever drops it may be an app's UI
+/// thread (Chanoma leaving its pairing screen), and a BlueZ that doesn't
+/// answer would otherwise hold it for each call's whole timeout.
 struct AdapterQueue {
     tx: Option<std::sync::mpsc::Sender<Box<dyn FnOnce() + Send>>>,
-    thread: Option<std::thread::JoinHandle<()>>,
+    /// Disconnected by the worker once it has run everything sent.
+    drained: Option<std::sync::mpsc::Receiver<()>>,
 }
 
 impl AdapterQueue {
+    /// How long a drop waits for what's queued.
+    const DRAIN: Duration = Duration::from_secs(2);
+
     fn new() -> Self {
         let (tx, rx) = std::sync::mpsc::channel::<Box<dyn FnOnce() + Send>>();
-        let thread = std::thread::Builder::new()
-            .name("bluez-adapter-ops".into())
-            .spawn(move || {
-                while let Ok(job) = rx.recv() {
-                    job();
-                }
-            })
-            .ok();
-        Self { tx: thread.as_ref().map(|_| tx), thread }
+        let (finished, drained) = std::sync::mpsc::channel::<()>();
+        let spawned = std::thread::Builder::new().name("bluez-adapter-ops".into()).spawn(move || {
+            while let Ok(job) = rx.recv() {
+                job();
+            }
+            drop(finished);
+        });
+        match spawned {
+            Ok(_) => Self { tx: Some(tx), drained: Some(drained) },
+            Err(_) => Self::none(),
+        }
+    }
+
+    /// No worker: each call runs on a thread of its own.
+    fn none() -> Self {
+        Self { tx: None, drained: None }
     }
 
     fn run<T: Send + 'static>(
@@ -365,8 +394,10 @@ impl AdapterQueue {
 impl Drop for AdapterQueue {
     fn drop(&mut self) {
         self.tx.take();
-        if let Some(handle) = self.thread.take() {
-            let _ = handle.join();
+        if let Some(drained) = self.drained.take() {
+            // Disconnected as soon as the worker is done; past the deadline
+            // it finishes on its own.
+            let _ = drained.recv_timeout(Self::DRAIN);
         }
     }
 }
@@ -405,7 +436,7 @@ impl Bluetooth {
                     model: Arc::new(Model::new(BluetoothState::default(), wake)),
                     stop: Stop::default(),
                     agent: agent::Worker::default(),
-                    adapter_ops: AdapterQueue { tx: None, thread: None },
+                    adapter_ops: AdapterQueue::none(),
                     rfkill: crate::network::rfkill::DEVICE.into(),
                 }
             }
@@ -440,7 +471,11 @@ impl Bluetooth {
                 Event::Vanished => {
                     present = false;
                     objects = Objects::default();
-                    follower_model.set_if_changed(BluetoothState { generation, ..BluetoothState::default() });
+                    follower_model.set_if_changed(BluetoothState {
+                        looked_up: true,
+                        generation,
+                        ..BluetoothState::default()
+                    });
                 }
                 Event::Signal(msg) => {
                     let applied = objects.apply(&msg);
@@ -514,9 +549,8 @@ impl Bluetooth {
     /// seconds, as the adapter is set up).
     pub fn set_discoverable(&self, adapter: &str, on: bool) -> Task<()> {
         let adapter = adapter.to_owned();
-        self.adapter_ops.run(&self.bus, self.model.wake(), move |bus| {
-            bus.set(BLUEZ, &adapter, IFACE_ADAPTER, "Discoverable", on)
-        })
+        self.adapter_ops
+            .run(&self.bus, self.model.wake(), move |bus| bus.set(BLUEZ, &adapter, IFACE_ADAPTER, "Discoverable", on))
     }
 
     pub fn set_pairable(&self, adapter: &str, on: bool) -> Task<()> {
@@ -661,6 +695,29 @@ mod tests {
 
     fn props(entries: Vec<(&str, OwnedValue)>) -> Props {
         entries.into_iter().map(|(k, v)| (k.to_owned(), v)).collect()
+    }
+
+    #[test]
+    fn a_dropped_queue_lets_its_calls_finish_but_waits_only_so_long() {
+        use std::time::Instant;
+        // A call BlueZ answers: done before the drop returns.
+        let queue = AdapterQueue::new();
+        let (ran, done) = std::sync::mpsc::channel();
+        let job = move || {
+            std::thread::sleep(Duration::from_millis(50));
+            let _ = ran.send(());
+        };
+        queue.tx.as_ref().unwrap().send(Box::new(job)).unwrap();
+        drop(queue);
+        assert!(done.try_recv().is_ok());
+        // One BlueZ doesn't answer: the drop returns at the deadline.
+        let queue = AdapterQueue::new();
+        let stuck = || std::thread::sleep(AdapterQueue::DRAIN * 3);
+        queue.tx.as_ref().unwrap().send(Box::new(stuck)).unwrap();
+        let dropped = Instant::now();
+        drop(queue);
+        let waited = dropped.elapsed();
+        assert!(waited >= AdapterQueue::DRAIN && waited < AdapterQueue::DRAIN * 2, "{waited:?}");
     }
 
     #[test]
