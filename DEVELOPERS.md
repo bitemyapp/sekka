@@ -571,17 +571,21 @@ daemon survives when Xwayland exits. The ACP patch disables ALSA's `Auto-Mute
 Mode` in `analog-output-lineout.conf` (matching `analog-output-speaker.conf`)
 so selecting Rear Line Out is not silenced in hardware when front-panel
 headphones are also plugged in, and restores `Auto-Mute Mode` (`Line Out+Speaker`
-or `Enabled`) in `analog-output-headphones.conf` so switching back to Headphones
+or `Enabled`) in `analog-output-headphones.conf` and
+`analog-output-headphones-2.conf` so switching back to either headphone jack
 keeps rear outputs isolated even on cards with shared `Headphone+LO` switches or
 generic `Line Out` controls. `sekka-wireplumber` links WirePlumber against
 `sekka-pipewire-daemon` so `libspa-alsa` loads the patched ACP mixer paths at
 runtime. Applications retain the upstream PipeWire client libraries; this does
 not rebuild their dependencies. Standalone Aizome and Tatami flake modules do
 not import `modules/pipewire-fixes.nix` and keep upstream NixOS defaults unless
-paired with Sekka's module. Drop `pipewire-acp-lineout-auto-mute.patch` once
-upstream PipeWire's `analog-output-lineout.conf` manages `Auto-Mute Mode` (the
+paired with Sekka's module. Retire each hunk of
+`pipewire-acp-lineout-auto-mute.patch` independently once upstream PipeWire
+handles `Auto-Mute Mode` in that corresponding path (`analog-output-lineout.conf`,
+`analog-output-headphones.conf`, or `analog-output-headphones-2.conf`), and drop
+the patch file only once all three paths are handled upstream (each path's
 negative control in `checks.x86_64-linux.pipewire-lineout-auto-mute` fails on
-that Nixpkgs bump). `checks.x86_64-linux.pipewire-x11-disconnect` exercises the
+the Nixpkgs bump that lands it). `checks.x86_64-linux.pipewire-x11-disconnect` exercises the
 real daemon with a private Xvfb server, including graceful server exit, abrupt
 server exit, and daemon-first shutdown. `checks.x86_64-linux.pipewire-lineout-auto-mute`
 verifies the patched ACP diffs and negative controls, `sekka-wireplumber`'s

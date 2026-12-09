@@ -41,3 +41,27 @@ diff --git a/spa/plugins/alsa/mixer/paths/analog-output-headphones.conf b/spa/pl
  ; This profile path is intended to control the first headphones, not
  ; the second headphones. But it should not hurt if we leave the second
  ; headphone jack enabled nonetheless.
+diff --git a/spa/plugins/alsa/mixer/paths/analog-output-headphones-2.conf b/spa/plugins/alsa/mixer/paths/analog-output-headphones-2.conf
+--- a/spa/plugins/alsa/mixer/paths/analog-output-headphones-2.conf
++++ b/spa/plugins/alsa/mixer/paths/analog-output-headphones-2.conf
+@@ -47,6 +47,20 @@
+ switch = off
+ volume = off
+ 
++; Restore hardware auto-mute when switching directly to Headphones 2 from
++; Line Out or Speaker, so dual-jack cards with a shared Headphone+LO switch
++; keep rear outputs silent while headphones are plugged in.
++[Element Auto-Mute Mode]
++enumeration = select
++
++[Option Auto-Mute Mode:Line Out+Speaker]
++name = analog-output-headphones-2
++priority = 20
++
++[Option Auto-Mute Mode:Enabled]
++name = analog-output-headphones-2
++priority = 10
++
+ ; This profile path is intended to control the second headphones, not
+ ; the first headphones. But it should not hurt if we leave the
+ ; headphone jack enabled nonetheless.

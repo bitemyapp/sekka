@@ -113,29 +113,35 @@ def main() -> None:
         f"removed={set(unpatched_lineout) - set(patched_lineout)}"
     )
 
-    # 2. Exact ACP section diff for analog-output-headphones.conf: restores Auto-Mute Mode
-    #    on Line Out -> Headphones transitions (including cards with shared Headphone+LO switches).
-    patched_hp = acp_sections_dict(read_acp(patched_paths / "analog-output-headphones.conf"))
-    unpatched_hp = acp_sections_dict(read_acp(unpatched_paths / "analog-output-headphones.conf"))
-    assert "Element Auto-Mute Mode" not in unpatched_hp, (
-        "upstream PipeWire now handles Auto-Mute Mode in analog-output-headphones.conf; "
-        "check whether Sekka's patch needs adjustment"
-    )
-    expected_hp = dict(unpatched_hp)
-    expected_hp["Element Auto-Mute Mode"] = {"enumeration": "select"}
-    expected_hp["Option Auto-Mute Mode:Line Out+Speaker"] = {
-        "name": "analog-output-headphones",
-        "priority": "20",
-    }
-    expected_hp["Option Auto-Mute Mode:Enabled"] = {
-        "name": "analog-output-headphones",
-        "priority": "10",
-    }
-    assert patched_hp == expected_hp, (
-        "patched analog-output-headphones.conf drifted from expected diff:\n"
-        f"added={set(patched_hp) - set(unpatched_hp)}\n"
-        f"removed={set(unpatched_hp) - set(patched_hp)}"
-    )
+    # 2. Exact ACP section diffs for analog-output-headphones.conf and
+    #    analog-output-headphones-2.conf: restore Auto-Mute Mode on
+    #    Line Out -> Headphones / Headphones 2 transitions (including dual-jack
+    #    cards with shared Headphone+LO switches).
+    for filename, opt_name in [
+        ("analog-output-headphones.conf", "analog-output-headphones"),
+        ("analog-output-headphones-2.conf", "analog-output-headphones-2"),
+    ]:
+        patched_hp = acp_sections_dict(read_acp(patched_paths / filename))
+        unpatched_hp = acp_sections_dict(read_acp(unpatched_paths / filename))
+        assert "Element Auto-Mute Mode" not in unpatched_hp, (
+            f"upstream PipeWire now handles Auto-Mute Mode in {filename}; "
+            "retire that hunk of Sekka's patch"
+        )
+        expected_hp = dict(unpatched_hp)
+        expected_hp["Element Auto-Mute Mode"] = {"enumeration": "select"}
+        expected_hp["Option Auto-Mute Mode:Line Out+Speaker"] = {
+            "name": opt_name,
+            "priority": "20",
+        }
+        expected_hp["Option Auto-Mute Mode:Enabled"] = {
+            "name": opt_name,
+            "priority": "10",
+        }
+        assert patched_hp == expected_hp, (
+            f"patched {filename} drifted from expected diff:\n"
+            f"added={set(patched_hp) - set(unpatched_hp)}\n"
+            f"removed={set(unpatched_hp) - set(patched_hp)}"
+        )
 
     # 3. Closure isolation: sekka-wireplumber's full runtime closure must include
     #    sekka-pipewire-daemon and must not reference unpatched pkgs.pipewire.
