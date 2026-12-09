@@ -130,6 +130,12 @@ pub struct Running {
     /// none).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unkeyed_devices: Option<Vec<String>>,
+    /// Uppercase Bluetooth addresses of adapters holding unkeyed LE pairings
+    /// when bluetoothd started (`None` when the scan failed or `prepare` could
+    /// not run), so Settings does not mistake an unplugged adapter for a
+    /// forgotten device.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unkeyed_adapters: Option<Vec<String>>,
     /// Uppercase Bluetooth addresses of every paired device (`info` file)
     /// present in BlueZ storage when bluetoothd started (`None` when the scan
     /// failed or `prepare` could not run), so Settings can detect devices
@@ -530,8 +536,10 @@ pub struct Pairing {
     pub adapter: String,
     /// Its device's address folder (uppercase).
     pub device: String,
-    /// `adapter/device#fingerprint` (or `@irk` when tied to an adapter's IRK).
+    /// Stable bond identity `adapter/device#fingerprint` (independent of IRK).
     pub id: String,
+    /// Current adapter local IRK fingerprint, if valid.
+    pub irk: Option<u64>,
 }
 
 /// Result of scanning BlueZ's storage directory.
@@ -567,11 +575,8 @@ fn scan_storage(storage: &Path) -> std::io::Result<StorageScan> {
             all_devices.insert(upper.clone());
             let info = String::from_utf8_lossy(&bytes);
             if let Some(fp) = fingerprint(&info)? {
-                let id = match irk_fp {
-                    Some(irk) => format!("{adapter_name}/{device_name}#{fp:016x}@{irk:016x}"),
-                    None => format!("{adapter_name}/{device_name}#{fp:016x}"),
-                };
-                le.push(Pairing { adapter: adapter_name.clone(), device: upper, id });
+                let id = format!("{adapter_name}/{device_name}#{fp:016x}");
+                le.push(Pairing { adapter: adapter_name.clone(), device: upper, id, irk: irk_fp });
             }
         }
     }
@@ -585,19 +590,28 @@ pub fn le_pairings(storage: &Path) -> std::io::Result<Vec<Pairing>> {
     scan_storage(storage).map(|s| s.le)
 }
 
+fn keyed_entry(bond_id: &str, irk: u64) -> String {
+    format!("{bond_id}@{irk:016x}")
+}
+
+fn strip_irk(entry: &str) -> &str {
+    entry.split_once('@').map_or(entry, |(bond, _)| bond)
+}
+
 struct Classified {
     keyed: BTreeSet<String>,
     unkeyed: BTreeSet<String>,
     unkeyed_devices: Option<Vec<String>>,
+    unkeyed_adapters: Option<Vec<String>>,
     known_devices: Option<Vec<String>>,
     known: bool,
 }
 
 /// Classify current pairings against `before`.
 /// Only `finish` (with `allow_credit = true` and matching `invocation_id`)
-/// credits newly discovered bonds, and only when the adapter's current local
-/// IRK is valid (its fingerprint is embedded in `p.id`, so replacing the IRK
-/// invalidates credit).
+/// credits genuinely new bonds (matching `adapter/device#ltk_fp` independently
+/// of the adapter's IRK so creating or rotating an IRK never credits an
+/// existing bond), and only when the adapter's current local IRK is valid.
 fn classify_pairings(
     storage: &Path,
     before: Option<&Pairings>,
@@ -614,17 +628,21 @@ fn classify_pairings(
                 });
             let (mut keyed, mut unkeyed) = (BTreeSet::new(), BTreeSet::new());
             let mut unkeyed_addrs = BTreeSet::new();
+            let mut unkeyed_adapters = BTreeSet::new();
             for p in scan.le {
-                let has_irk_tag = p.id.contains('@');
-                let has_key = match before {
-                    Some(b) if b.keyed.contains(&p.id) && has_irk_tag => true,
-                    Some(b) if b.unkeyed.contains(&p.id) => false,
-                    Some(_) if can_credit && has_irk_tag => true,
-                    _ => false,
-                };
-                if has_key {
-                    keyed.insert(p.id);
+                let keyed_id = p.irk.map(|irk| keyed_entry(&p.id, irk));
+                let already_keyed =
+                    before.zip(keyed_id.as_deref()).is_some_and(|(b, kid)| b.keyed.contains(kid));
+                let previously_seen_bond = before.is_some_and(|b| {
+                    b.unkeyed.iter().any(|u| strip_irk(u) == p.id)
+                        || b.keyed.iter().any(|k| strip_irk(k) == p.id)
+                });
+                if let Some(kid) = keyed_id.filter(|_| already_keyed || (!previously_seen_bond && can_credit)) {
+                    keyed.insert(kid);
                 } else {
+                    let adapter_addr =
+                        p.adapter.strip_prefix("static-").unwrap_or(&p.adapter).to_ascii_uppercase();
+                    unkeyed_adapters.insert(adapter_addr);
                     unkeyed_addrs.insert(p.device);
                     unkeyed.insert(p.id);
                 }
@@ -633,6 +651,7 @@ fn classify_pairings(
                 keyed,
                 unkeyed,
                 unkeyed_devices: Some(unkeyed_addrs.into_iter().collect()),
+                unkeyed_adapters: Some(unkeyed_adapters.into_iter().collect()),
                 known_devices: Some(scan.all_devices),
                 known: true,
             }
@@ -643,6 +662,7 @@ fn classify_pairings(
                 keyed: b.keyed,
                 unkeyed: b.unkeyed,
                 unkeyed_devices: None,
+                unkeyed_adapters: None,
                 known_devices: None,
                 known: false,
             }
@@ -660,6 +680,9 @@ pub struct Decision {
     /// Sorted unique Bluetooth addresses of unkeyed LE pairings (`None` when
     /// the storage scan failed).
     pub unkeyed_devices: Option<Vec<String>>,
+    /// Sorted unique uppercase addresses of adapters holding unkeyed LE
+    /// pairings (`None` when the storage scan failed).
+    pub unkeyed_adapters: Option<Vec<String>>,
     /// Sorted unique Bluetooth addresses of all paired devices present at
     /// startup (`None` when the storage scan failed).
     pub known_devices: Option<Vec<String>>,
@@ -683,7 +706,7 @@ pub fn decide_for_invocation(
     before: Option<&Pairings>,
     invocation_id: Option<&str>,
 ) -> Decision {
-    let Classified { keyed, unkeyed, unkeyed_devices, known_devices, known } =
+    let Classified { keyed, unkeyed, unkeyed_devices, unkeyed_adapters, known_devices, known } =
         classify_pairings(storage, before, false, invocation_id);
     let (privacy, why) = match (system_privacy(main_conf), choice) {
         (Some(on), _) => (on, Why::System),
@@ -699,7 +722,7 @@ pub fn decide_for_invocation(
         keyed,
         unkeyed,
     };
-    Decision { privacy, why, pairings, unkeyed_devices, known_devices }
+    Decision { privacy, why, pairings, unkeyed_devices, unkeyed_adapters, known_devices }
 }
 
 /// Record bonds made during the just-ended managed bluetoothd invocation (when
@@ -848,21 +871,26 @@ impl Status {
     }
 
     /// Re-evaluate the prospective automatic decision against the currently
-    /// paired Bluetooth device addresses reported by BlueZ: automatic would
-    /// now turn privacy on only when the startup scan was complete, all
-    /// previously unkeyed devices have been forgotten, AND no new device has
-    /// been paired since startup while privacy was off.
-    pub fn with_paired_addresses(mut self, paired: &[&str]) -> Status {
+    /// present adapter addresses and paired Bluetooth device addresses
+    /// reported by BlueZ: automatic would now turn privacy on only when the
+    /// startup scan was complete, every adapter holding an unkeyed bond is
+    /// still present (so an unplugged dongle is not mistaken for a forgotten
+    /// device), all previously unkeyed devices have been forgotten, AND no new
+    /// device has been paired since startup while privacy was off.
+    pub fn with_live_state(mut self, adapters: &[&str], paired: &[&str]) -> Status {
         let cleared = self.system.is_none()
             && !self.system_unknown
             && self.choice == Choice::Automatic
             && self.running.as_ref().is_some_and(|r| {
-                let (Some(unkeyed), Some(known)) = (&r.unkeyed_devices, &r.known_devices) else {
+                let (Some(unkeyed), Some(unkeyed_adapters), Some(known)) =
+                    (&r.unkeyed_devices, &r.unkeyed_adapters, &r.known_devices)
+                else {
                     return false;
                 };
                 r.why == Why::EarlierPairings
                     && !r.privacy
                     && !unkeyed.is_empty()
+                    && unkeyed_adapters.iter().all(|a| adapters.iter().any(|live| live.eq_ignore_ascii_case(a)))
                     && unkeyed.iter().all(|addr| !paired.iter().any(|p| p.eq_ignore_ascii_case(addr)))
                     && paired.iter().all(|p| known.iter().any(|k| k.eq_ignore_ascii_case(p)))
             });
@@ -1175,6 +1203,7 @@ mod tests {
             main_conf_hash: None,
             invocation_id: None,
             unkeyed_devices: Some(Vec::new()),
+            unkeyed_adapters: Some(Vec::new()),
             known_devices: Some(Vec::new()),
         }
     }
@@ -1330,18 +1359,34 @@ mod tests {
         let next_start = decide_for_invocation(Choice::Automatic, NIXOS, &s, Some(&sealed), Some("inv-2"));
         assert_eq!((next_start.privacy, next_start.why), (true, Why::AllHaveKey));
 
-        // Replacing adapter A's IRK invalidates the previously credited bond.
+        // Replacing adapter A's IRK invalidates the previously credited bond,
+        // and even a clean finish during a privacy-on run MUST NOT credit that
+        // same LTK bond under the new IRK.
         identity_with(&s, A, "FFEEDDCCBBAA99887766554433221100");
-        let rotated = decide_for_invocation(Choice::Automatic, NIXOS, &s, Some(&next_start.pairings), Some("inv-3"));
+        let rotated_sealed = seal(&s, Some(&next_start.pairings), Some(true), Some("inv-2"));
+        assert!(rotated_sealed.keyed.is_empty());
+        assert_eq!(rotated_sealed.unkeyed.len(), 1);
+        let rotated = decide_for_invocation(Choice::Automatic, NIXOS, &s, Some(&rotated_sealed), Some("inv-3"));
         assert_eq!((rotated.privacy, rotated.why), (false, Why::EarlierPairings));
-        // Restore A's IRK so we can test adapter B's malformed IRK independently.
+        // Restore A's IRK so we can test adapter B independently.
         identity(&s, A);
 
-        // Malformed IRK on adapter B leaves a new bond on B unkeyed even inside `seal`.
-        identity_with(&s, B, "0011");
+        // Creating an adapter's FIRST IRK while an existing unkeyed bond sits
+        // on that adapter must NEVER credit that pre-existing bond at finish!
         keyboard(&s, B, K2);
+        let before_first_irk = decide_for_invocation(Choice::On, NIXOS, &s, Some(&next_start.pairings), Some("inv-4"));
+        assert!(before_first_irk.unkeyed_devices.as_deref().unwrap().contains(&"F4:4E:FD:2A:03:6F".to_owned()));
+        // BlueZ creates B's first identity key while running with Privacy=device.
+        identity(&s, B);
+        let after_first_irk = seal(&s, Some(&before_first_irk.pairings), Some(true), Some("inv-4"));
+        let check_first_irk = decide_for_invocation(Choice::Automatic, NIXOS, &s, Some(&after_first_irk), Some("inv-5"));
+        assert_eq!((check_first_irk.privacy, check_first_irk.why), (false, Why::EarlierPairings));
+
+        // Malformed IRK on adapter B leaves a genuinely new bond on B unkeyed even inside `seal`.
+        identity_with(&s, B, "0011");
+        keyboard(&s, B, K3);
         let bad_irk_sealed = seal(&s, Some(&next_start.pairings), Some(true), Some("inv-2"));
-        let bad_irk = decide_for_invocation(Choice::Automatic, NIXOS, &s, Some(&bad_irk_sealed), Some("inv-3"));
+        let bad_irk = decide_for_invocation(Choice::Automatic, NIXOS, &s, Some(&bad_irk_sealed), Some("inv-6"));
         assert_eq!((bad_irk.privacy, bad_irk.why), (false, Why::EarlierPairings));
         let _ = std::fs::remove_dir_all(&s);
     }
@@ -1439,6 +1484,7 @@ mod tests {
             main_conf_hash: Some(content_hash(initial)),
             invocation_id: None,
             unkeyed_devices: Some(Vec::new()),
+            unkeyed_adapters: Some(Vec::new()),
             known_devices: Some(Vec::new()),
         };
         std::fs::write(&paths.running, r.to_toml()).unwrap();
@@ -1459,6 +1505,7 @@ mod tests {
             main_conf_hash: None,
             invocation_id: None,
             unkeyed_devices: None,
+            unkeyed_adapters: None,
             known_devices: None,
         };
         std::fs::write(&paths.running, r_unprep.to_toml()).unwrap();
@@ -1476,7 +1523,7 @@ mod tests {
         assert!(updated.restart_turns_on());
 
         // Forgetting the last unkeyed keyboard offers restart under Choice::Automatic
-        // ONLY when no new device has paired since startup.
+        // ONLY when the unkeyed adapter is still present AND no new device has paired since startup.
         let r_auto = Running {
             privacy: false,
             why: Why::EarlierPairings,
@@ -1485,15 +1532,19 @@ mod tests {
             main_conf_hash: Some(content_hash(NIXOS)),
             invocation_id: None,
             unkeyed_devices: Some(vec!["F4:4E:FD:2A:03:6F".into()]),
+            unkeyed_adapters: Some(vec![A.into()]),
             known_devices: Some(vec!["F4:4E:FD:2A:03:6F".into()]),
         };
         let still_paired = Status::new(Some(r_auto.clone()), Choice::Automatic, None, None)
-            .with_paired_addresses(&["F4:4E:FD:2A:03:6F"]);
+            .with_live_state(&[A], &["F4:4E:FD:2A:03:6F"]);
         assert_eq!(still_paired.restart, None);
+        let unplugged_adapter =
+            Status::new(Some(r_auto.clone()), Choice::Automatic, None, None).with_live_state(&[B], &[]);
+        assert_eq!(unplugged_adapter.restart, None);
         let new_device = Status::new(Some(r_auto.clone()), Choice::Automatic, None, None)
-            .with_paired_addresses(&["11:22:33:44:55:66"]);
+            .with_live_state(&[A], &["11:22:33:44:55:66"]);
         assert_eq!(new_device.restart, None);
-        let forgotten = Status::new(Some(r_auto), Choice::Automatic, None, None).with_paired_addresses(&[]);
+        let forgotten = Status::new(Some(r_auto), Choice::Automatic, None, None).with_live_state(&[A], &[]);
         assert_eq!((forgotten.restart, forgotten.next()), (Some(Restart::Choice), Some(true)));
         let _ = std::fs::remove_dir_all(&s);
     }

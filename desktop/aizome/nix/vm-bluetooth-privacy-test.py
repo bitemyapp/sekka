@@ -219,9 +219,13 @@ with subtest("malformed adapter IRK and unmanaged boots never credit unfamiliar 
     restart_as_root()
     assert (state()["privacy"], state()["why"]) == (True, "all-have-key"), state()
 
-    # Stop cleanly (sealing PAIRINGS), then simulate a bond paired during an
-    # unmanaged pre-PR boot: next start must classify it as unkeyed.
+    # Stop cleanly (sealing PAIRINGS while RuntimeDirectoryPreserve keeps
+    # state.toml and finish removes the transient runtime main.conf), then
+    # simulate a bond paired during an unmanaged pre-PR boot: next start must
+    # classify it as unkeyed.
     stop()
+    machine.succeed(f"test -s {STATE}")
+    machine.fail(f"test -e {CONFIG}")
     pair_keyboard(b, key="AABBCCDDEEFF00112233445566778899")
     start()
     assert (state()["privacy"], state()["why"]) == (False, "earlier-pairings"), state()

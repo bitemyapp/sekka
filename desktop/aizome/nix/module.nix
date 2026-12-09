@@ -1043,6 +1043,7 @@ in
         ExecStopPost = [ "-+${cfg.package}/libexec/aizome-bluetooth finish" ];
         RuntimeDirectory = [ "aizome-bluetooth" ];
         RuntimeDirectoryMode = "0755";
+        RuntimeDirectoryPreserve = "yes";
         BindReadOnlyPaths = [ "-/run/aizome-bluetooth/main.conf:/etc/bluetooth/main.conf" ];
       };
     };

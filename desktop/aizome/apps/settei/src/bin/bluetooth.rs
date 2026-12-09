@@ -143,6 +143,7 @@ fn abort_unprepared(
         main_conf_hash: None,
         invocation_id: invocation_id.map(str::to_owned),
         unkeyed_devices: None,
+        unkeyed_adapters: None,
         known_devices: None,
     };
     if let Err(e) = write(paths.running, &running.to_toml(), 0o644) {
@@ -180,6 +181,7 @@ fn prepare_with(paths: &HelperPaths<'_>, invocation_id: Option<&str>) -> Result<
         main_conf_hash: Some(privacy::content_hash(&main_conf)),
         invocation_id: invocation_id.map(str::to_owned),
         unkeyed_devices: decision.unkeyed_devices,
+        unkeyed_adapters: decision.unkeyed_adapters,
         known_devices: decision.known_devices,
     };
     // Persist the ledger and running state BEFORE publishing the bind-mounted
@@ -214,6 +216,9 @@ fn finish_with(paths: &HelperPaths<'_>, invocation_id: Option<&str>) -> Result<(
         return Ok(());
     }
     let sealed = privacy::seal(paths.storage, before.as_ref(), running_privacy, invocation_id);
+    // Remove the transient runtime main.conf on stop (while RuntimeDirectoryPreserve
+    // keeps state.toml so Settings knows the last running privacy mode while stopped).
+    let _ = std::fs::remove_file(paths.config);
     write(paths.pairings, &sealed.to_toml(), 0o600)
 }
 
