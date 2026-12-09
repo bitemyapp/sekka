@@ -30,11 +30,17 @@ _hotaru_prompt() {
 # Run first and return the incoming status, so existing prompt commands see the
 # same $? and retain their original order. Do not change PS1/PS0 or DEBUG traps.
 _hotaru_prompt_declaration=$(builtin declare -p PROMPT_COMMAND 2>/dev/null)
-if [[ $_hotaru_prompt_declaration =~ ^declare\ -[^[:space:]]*[rA] ]]; then
+_hotaru_prompt_flags=
+if builtin test "${_hotaru_prompt_declaration#declare -}" != "$_hotaru_prompt_declaration"; then
+    _hotaru_prompt_flags=${_hotaru_prompt_declaration#declare -}
+    _hotaru_prompt_flags=${_hotaru_prompt_flags%% *}
+fi
+if builtin test "${_hotaru_prompt_flags#*r}" != "$_hotaru_prompt_flags" || \
+   builtin test "${_hotaru_prompt_flags#*A}" != "$_hotaru_prompt_flags"; then
     : # A readonly or associative prompt setting is left alone.
-elif [[ $_hotaru_prompt_declaration =~ ^declare\ -[^[:space:]]*a ]]; then
+elif builtin test "${_hotaru_prompt_flags#*a}" != "$_hotaru_prompt_flags"; then
     PROMPT_COMMAND=('_hotaru_prompt' "${PROMPT_COMMAND[@]}")
 else
     PROMPT_COMMAND="_hotaru_prompt${PROMPT_COMMAND:+; $PROMPT_COMMAND}"
 fi
-builtin unset _hotaru_prompt_declaration
+builtin unset _hotaru_prompt_declaration _hotaru_prompt_flags

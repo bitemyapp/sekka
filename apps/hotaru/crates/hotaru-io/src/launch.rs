@@ -157,20 +157,20 @@ pub fn classify_osc7(uri: &str, hostname: &str) -> Osc7Directory {
     } else {
         return Osc7Directory::Ignored;
     };
-    let host_limit = hostname.len().max("localhost".len()) + 1;
-    let host_prefix = &body[..body.len().min(host_limit)];
-    let Some((host, _)) = host_prefix.split_once('/') else {
-        return Osc7Directory::Ignored;
-    };
     // Match the pinned Linux reference: require an explicit localhost or the
     // exact kernel hostname. No DNS lookups or mutable HOSTNAME environment.
-    if host.is_empty() || (host != "localhost" && host != hostname) {
+    let path = if let Some(rest) = body.strip_prefix("localhost/") {
+        rest
+    } else if !hostname.is_empty()
+        && let Some(rest) = body.strip_prefix(hostname).and_then(|rest| rest.strip_prefix('/'))
+    {
+        rest
+    } else {
         return Osc7Directory::Ignored;
-    }
+    };
     if uri.len() > 16 * 1024 {
         return Osc7Directory::InvalidLocal;
     }
-    let path = &body[host.len() + 1..];
     if encoded && path.contains(['?', '#']) {
         return Osc7Directory::InvalidLocal;
     }
@@ -307,6 +307,11 @@ mod tests {
         );
         assert_eq!(classify_osc7("file://remote/tmp/%0a", "host"), Osc7Directory::Ignored);
         assert_eq!(classify_osc7("https://host/tmp", "host"), Osc7Directory::Ignored);
+        assert_eq!(classify_osc7("file://ハハハハ", "host"), Osc7Directory::Ignored);
+        assert_eq!(
+            classify_osc7("kitty-shell-cwd://pc/写真写真", "pc"),
+            Osc7Directory::Accepted("/写真写真".into())
+        );
     }
 
     #[test]

@@ -137,16 +137,10 @@ impl Session {
             {
                 command.cwd = Some(path);
             }
-            if let CwdPolicy::Inherited { fallback } = cwd_policy
-                && command.cwd.as_ref().is_some_and(|path| !path.is_dir())
-            {
-                command.cwd = fallback.filter(|path| path.is_dir());
-            }
             if worker.stopping.load(Ordering::Acquire) {
                 return;
             }
-            tx.send(Msg::StartupDirectory(id, command.cwd.clone()));
-            if let Err(e) = run(id, command, defaults, tx.clone(), receiver, worker.clone()) {
+            if let Err(e) = run(id, command, cwd_policy, defaults, tx.clone(), receiver, worker.clone()) {
                 tx.send(Msg::Failed(id, e.to_string()));
             }
             worker.stopping.store(true, Ordering::Release);
@@ -581,14 +575,29 @@ fn publish_events(
 
 fn run(
     id: PaneId,
-    command: PtyCommand,
+    mut command: PtyCommand,
+    cwd_policy: CwdPolicy,
     defaults: Defaults,
     tx: MsgSender<Msg>,
     commands: mpsc::Receiver<Command>,
     shared: Arc<Shared>,
 ) -> io::Result<()> {
     let size = PtySize::default();
-    let mut pty = Pty::spawn(command, size)?;
+    let mut pty = match Pty::spawn(command.clone(), size) {
+        Ok(pty) => {
+            tx.send(Msg::StartupDirectory(id, command.cwd));
+            pty
+        }
+        Err(e) => match cwd_policy {
+            CwdPolicy::Inherited { fallback } if command.cwd.as_ref().is_some_and(|path| !path.is_dir()) => {
+                command.cwd = fallback.filter(|path| path.is_dir());
+                let pty = Pty::spawn(command.clone(), size)?;
+                tx.send(Msg::StartupDirectory(id, command.cwd));
+                pty
+            }
+            _ => return Err(e),
+        },
+    };
     shared.child.store(pty.child_id(), Ordering::Release);
     let gather = Gather::spawn(id, &pty, shared.clone())?;
     let started = Instant::now();

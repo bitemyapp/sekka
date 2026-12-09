@@ -380,10 +380,7 @@ impl Hotaru {
         // The system's Bash-to-Fish handoff must not replace a shell Hotaru
         // chose. The parent PID scopes this to our own PTYs, not terminals
         // later launched from one of them which inherit the environment.
-        // Clear HOTARU_INHERIT_CWD so bare `aizome-hotaru` invoked from a
-        // shell uses the caller's cwd rather than inheriting Super+Return's flag.
         command.env.push(("HOTARU_SHELL_PARENT".into(), std::process::id().to_string().into()));
-        command.env.push(("HOTARU_INHERIT_CWD".into(), "".into()));
         // The default shell, not a command someone named: the setting's.
         if command.integrate_shell {
             command.program = self.settings.shell_program();
