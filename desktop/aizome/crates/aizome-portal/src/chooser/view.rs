@@ -254,23 +254,39 @@ fn choices(c: &Chooser) -> Element<Msg> {
     row(items).spacing(16.0).padding([10.0, 16.0, 0.0, 16.0]).width(Length::Fill).align(Align::Center).into()
 }
 
+/// Cap the filter pop-up so a long app-supplied filter name leaves room for
+/// "Show hidden files" even at the chooser's minimum width (560pt).
+const FILTER_MAX_WIDTH: f64 = 220.0;
+
 /// The filter, hidden files, and the buttons.
 fn bottom(c: &Chooser) -> Element<Msg> {
     let b = &c.browser;
-    let mut items: Vec<Element<Msg>> = Vec::new();
-    if !b.request.filters.is_empty() {
-        items.push(
+    let hidden: Element<Msg> = checkbox("Show hidden files", b.hidden).on_toggle(Msg::Hidden).into();
+    let left: Element<Msg> = if b.request.filters.is_empty() {
+        container(hidden).width(Length::Fill).align_x(Align::Start).into()
+    } else {
+        row![
             dropdown(b.request.filters.iter().map(|f| f.name.clone()), b.filter)
                 .on_select(Msg::Filter)
                 .id("chooser-filter")
-                .into(),
-        );
-    }
-    items.push(checkbox("Show hidden files", b.hidden).on_toggle(Msg::Hidden).into());
-    items.push(spacer().into());
-    items.push(button("Cancel").cancel().on_press(Msg::Cancel).into());
-    items.push(button(b.request.accept()).default().enabled(b.can_accept()).on_press(Msg::Accept).into());
-    row(items).spacing(10.0).padding([10.0, 16.0, 12.0, 16.0]).width(Length::Fill).align(Align::Center).into()
+                .max_width(FILTER_MAX_WIDTH),
+            hidden,
+        ]
+        .spacing(10.0)
+        .align(Align::Center)
+        .width(Length::Fill)
+        .into()
+    };
+    row![
+        left,
+        button("Cancel").cancel().on_press(Msg::Cancel),
+        button(b.request.accept()).default().enabled(b.can_accept()).on_press(Msg::Accept),
+    ]
+    .spacing(10.0)
+    .padding([10.0, 16.0, 12.0, 16.0])
+    .width(Length::Fill)
+    .align(Align::Center)
+    .into()
 }
 
 /// Go to Folder, or New Folder.

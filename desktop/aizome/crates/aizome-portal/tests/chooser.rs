@@ -2,6 +2,7 @@
 //! in a home of its own: what it lists, what each mode answers, and what
 //! it remembers.
 
+use aizome_kit::layout::Size;
 use aizome_kit::sidestep_ui::{Modifiers, NamedKey};
 use aizome_kit::testing::Harness;
 use aizome_portal::chooser::model::Loc;
@@ -283,4 +284,33 @@ fn an_unreadable_folder_says_so() {
     settle(&mut h);
     let w = h.window();
     assert!(h.texts(w).iter().any(|t| t.contains("isn't there")), "{:?}", h.texts(w));
+}
+
+#[test]
+fn long_filter_name_leaves_action_buttons_usable() {
+    let home = Home::new("long-filter");
+    let mut r = request(Mode::Save, &home.path("Downloads"));
+    r.current_name = Some("ascii.png".into());
+    r.filters = vec![
+        Filter {
+            name: "*. here's some food for thought! This contemplative #ASCIIart adaptation of #TheThinker, the crowning element in #AugusteRodin's #GatesOfHell, was made by @littlebitspace".into(),
+            rules: vec![Rule::Glob("*".into())],
+        },
+        Filter { name: "All Files".into(), rules: vec![Rule::Glob("*".into())] },
+    ];
+    let mut h = chooser(&home, r);
+    let w = h.window();
+    for size in [Size::new(860.0, 540.0), Size::new(560.0, 360.0)] {
+        h.resize(w, size);
+        let filter = h.find_id(w, "chooser-filter").expect("filter dropdown");
+        let hidden = h.find(w, "Show hidden files").expect("hidden checkbox");
+        let cancel = h.find(w, "Cancel").expect("cancel button");
+        let save = h.find(w, "Save").expect("save button");
+        assert!(filter.width() <= 220.0, "filter took {}pt at {}pt wide", filter.width(), size.width);
+        assert!(hidden.width() >= 100.0 && hidden.x1 <= cancel.x0, "hidden {hidden:?} cancel {cancel:?}");
+        assert!(cancel.width() >= 64.0 && cancel.x1 <= save.x0, "cancel {cancel:?} save {save:?}");
+        assert!(save.width() >= 64.0 && save.x1 <= size.width, "save {save:?} window {}", size.width);
+    }
+    assert!(h.click_text(w, "Save"));
+    assert_eq!(uris(&h), [file_uri(&home.path("Downloads/ascii.png"))]);
 }
