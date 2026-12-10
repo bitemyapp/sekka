@@ -30,38 +30,44 @@ in
     # for RTL8125BP Ethernet, Glymur PCIe/USB GDSCs, QCC2072 Wi-Fi/Bluetooth,
     # v8 eDP/HDMI PHY, DPU/UBWC7, Adreno EL2, and QN10 SCM on top.
     boot.kernelPackages = lib.mkForce pkgs.linuxPackages_testing;
-    boot.kernelPatches = map patch [
-      "0001-r8169-clear-RxOverflow-before-unmasking-interrupts"
-      "0002-clk-qcom-gcc-glymur-use-collapse-voting-for-PCIe-GDSCs"
-      "0003-clk-qcom-gcc-glymur-Use-PWRSTS_RET_ON-flag-for-USB-GDSCs"
-      "0004-PCI-Match-the-hierarchys-MPS-to-a-devices-MPSS"
-      "0005-PCI-Configure-Root-Port-MPS-during-host-probing"
-      "0006-PCI-qcom-Disable-halting-feature"
-      "0007-iommu-arm-smmu-Work-around-Qualcomm-SMMU-500-TLBIVAL-granule"
-      "0008-pwrseq-pcie-m2-Add-QCC2072-BT-PCI-device-ID"
-      "0009-pwrseq-pcie-m2-Deassert-W_DISABLE2-when-no-UART-serdev"
-      "0010-Bluetooth-qca-add-QCC2072-support"
-      "0011-Bluetooth-hci_qca-Add-M2-Bluetooth-support-using-pwrseq"
-      "0012-Bluetooth-hci_qca-Rename-power_ctrl_enabled-to-bt_en_available"
-      "0013-Bluetooth-hci_qca-Set-bt_en_available-from-W_DISABLE2"
-      "0014-Bluetooth-btqca-declare-QCC2072-firmware"
-      "0015-wifi-ath12k-Fix-missing-station-power-save-configuration"
-      "0016-wifi-ath12k-keep-ML-mgmt-tx-on-active-link"
-      "0017-wifi-ath12k-set-STA-EHT-MU-mode-before-peer-assoc"
-      "0018-wifi-ath12k-fix-MLO-4-way-handshake-timeout-on-QCC2072"
-      "0019-wifi-ath12k-declare-QCC2072-firmware"
-      "0020-phy-qcom-edp-split-power-on-sequencing-by-PHY-version"
-      "0021-phy-qcom-edp-update-v8-power-on-programming-sequence"
-      "0022-drm-msm-dp-wake-threaded-handler-for-HPD-IRQs"
-      "0023-drm-msm-dp-skip-LTTPR-init-when-no-LTTPRs-are-present"
-      "0024-drm-msm-dp-skip-sink-requests-while-mainlink-clocks-off"
-      "0025-soc-qcom-ubwc-Dont-use-swizzle-enable-values-as-flags-for-UBWC7"
-      "0026-drm-msm-dpu-link-Glymur-mixers-4-7-to-their-DSPPs"
-      "0027-drm-msm-adreno-Skip-zap-shader-when-running-at-EL2"
-      "0028-drm-msm-adreno-declare-gen80100-firmware"
-      "0029-firmware-qcom-scm-Allow-QSEECOM-on-ASUS-Ascent-QN10"
-      "0030-firmware-qcom-scm-Retry-PAS-init-from-TZMem"
-    ];
+    boot.kernelPatches =
+      (map patch [
+        "0001-r8169-clear-RxOverflow-before-unmasking-interrupts"
+        "0002-clk-qcom-gcc-glymur-use-collapse-voting-for-PCIe-GDSCs"
+        "0003-clk-qcom-gcc-glymur-Use-PWRSTS_RET_ON-flag-for-USB-GDSCs"
+        "0004-PCI-Match-the-hierarchys-MPS-to-a-devices-MPSS"
+        "0005-PCI-Configure-Root-Port-MPS-during-host-probing"
+        "0006-PCI-qcom-Disable-halting-feature"
+        "0007-iommu-arm-smmu-Work-around-Qualcomm-SMMU-500-TLBIVAL-granule"
+        "0008-pwrseq-pcie-m2-Add-QCC2072-BT-PCI-device-ID"
+        "0009-pwrseq-pcie-m2-Deassert-W_DISABLE2-when-no-UART-serdev"
+        "0010-Bluetooth-qca-add-QCC2072-support"
+        "0011-Bluetooth-hci_qca-Add-M2-Bluetooth-support-using-pwrseq"
+        "0012-Bluetooth-hci_qca-Rename-power_ctrl_enabled-to-bt_en_available"
+        "0013-Bluetooth-hci_qca-Set-bt_en_available-from-W_DISABLE2"
+        "0014-Bluetooth-btqca-declare-QCC2072-firmware"
+        "0015-wifi-ath12k-Fix-missing-station-power-save-configuration"
+        "0016-wifi-ath12k-keep-ML-mgmt-tx-on-active-link"
+        "0017-wifi-ath12k-set-STA-EHT-MU-mode-before-peer-assoc"
+        "0018-wifi-ath12k-fix-MLO-4-way-handshake-timeout-on-QCC2072"
+        "0019-wifi-ath12k-declare-QCC2072-firmware"
+        "0020-phy-qcom-edp-split-power-on-sequencing-by-PHY-version"
+        "0021-phy-qcom-edp-update-v8-power-on-programming-sequence"
+        "0022-drm-msm-dp-wake-threaded-handler-for-HPD-IRQs"
+        "0023-drm-msm-dp-skip-LTTPR-init-when-no-LTTPRs-are-present"
+        "0024-drm-msm-dp-skip-sink-requests-while-mainlink-clocks-off"
+        "0025-soc-qcom-ubwc-Dont-use-swizzle-enable-values-as-flags-for-UBWC7"
+        "0026-drm-msm-dpu-link-Glymur-mixers-4-7-to-their-DSPPs"
+        "0027-drm-msm-adreno-Skip-zap-shader-when-running-at-EL2"
+        "0028-drm-msm-adreno-declare-gen80100-firmware"
+        "0029-firmware-qcom-scm-Allow-QSEECOM-on-ASUS-Ascent-QN10"
+        "0030-firmware-qcom-scm-Retry-PAS-init-from-TZMem"
+      ])
+      # On rc5 the GMU times out during calibration while RPMh holds the GPU
+      # rails at their highest corner. Linux 7.4-rc6 includes 89625a08484d.
+      ++ lib.optional (pkgs.linuxPackages_testing.kernel.version == "7.4-rc5") (
+        patch "0031-pmdomain-qcom-rpmhpd-allow-GPU-rail-votes-before-sync-state"
+      );
 
     # - efi=noruntime: EFI runtime services can stall for two minutes on QN10.
     # - cma=128M: contiguous DMA/display pool for DPU and Adreno X2.
