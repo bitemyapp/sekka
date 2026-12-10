@@ -14,7 +14,7 @@ let
         truncate -s 8M "$out"
         mkfs.vfat --invariant "$out"
         mmd -i "$out" ::/EFI ::/EFI/BOOT
-        mcopy -i "$out" ${pkgs.pkgsCross.aarch64-multiplatform.refind}/share/refind/refind_aa64.efi ::/EFI/BOOT/BOOTAA64.EFI
+        mcopy -i "$out" ${pkgs.limine-full}/share/limine/BOOTAA64.EFI ::/EFI/BOOT/BOOTAA64.EFI
       '';
   contents = [
     {
