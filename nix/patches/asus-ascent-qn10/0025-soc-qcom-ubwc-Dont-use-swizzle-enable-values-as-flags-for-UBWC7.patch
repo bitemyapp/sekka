@@ -1,0 +1,40 @@
+From a0d9848fc27a1eee85241e742ae4fda1dafaeed3 Mon Sep 17 00:00:00 2001
+From: Konrad Dybcio <konrad.dybcio@oss.qualcomm.com>
+Date: Wed, 25 Nov 2026 11:02:31 +0100
+Subject: soc: qcom: ubwc: Don't use swizzle-enable values as flags for UBWC7
+
+Since commit 31e1c3248586 ("soc: qcom: ubwc: sort out the rest of the
+UBWC swizzle settings"), the flags field holds swizzle-disable bits, not
+enable bits. ubwc_7_0_hbb16 still sets it to UBWC_SWIZZLE_ENABLE_LVL2 |
+UBWC_SWIZZLE_ENABLE_LVL3. Its BIT(1) is UBWC_FLAG_DISABLE_SWIZZLE_LVL3,
+so level 3 swizzling ends up disabled.
+
+Drop the flags so that levels 2 and 3 stay enabled.
+
+Inspired by the patch referenced below, it's the same issue.
+
+Reported-by: Aditya Choudhury <mail@inferno0230.in>
+Closes: https://lore.kernel.org/linux-arm-msm/20261123-ubwc-swizzle-fix-v1-1-2dc84e31e22a@inferno0230.in/
+Signed-off-by: Konrad Dybcio <konrad.dybcio@oss.qualcomm.com>
+Link: https://patch.msgid.link/20261125-topic-ubwc_hawi-v1-1-235e2e6e62fb@oss.qualcomm.com
+Signed-off-by: Bjorn Andersson <andersson@kernel.org>
+---
+ drivers/soc/qcom/ubwc_config.c | 2 --
+ 1 file changed, 2 deletions(-)
+
+diff --git a/drivers/soc/qcom/ubwc_config.c b/drivers/soc/qcom/ubwc_config.c
+index 9aecdee3745cd..6973a330b4542 100644
+--- a/drivers/soc/qcom/ubwc_config.c
++++ b/drivers/soc/qcom/ubwc_config.c
+@@ -110,8 +110,6 @@ static const struct qcom_ubwc_cfg_data milos_data = {
+ 
+ static const struct qcom_ubwc_cfg_data ubwc_7_0_hbb16 = {
+ 	.ubwc_enc_version = UBWC_7_0,
+-	.flags = UBWC_SWIZZLE_ENABLE_LVL2 |
+-		 UBWC_SWIZZLE_ENABLE_LVL3,
+ 	.highest_bank_bit = 16,
+ };
+ 
+-- 
+cgit 1.3.1-korg
+

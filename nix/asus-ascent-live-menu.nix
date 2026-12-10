@@ -13,7 +13,9 @@ let
     (lib.findSingle (
       file: file.target == target
     ) (throw "missing ISO file: ${target}") (throw "duplicate ISO file: ${target}") contents).source;
-  tree = pkgs.callPackage ./asus-ascent-qn10-dtb.nix { };
+  tree = pkgs.callPackage ./asus-ascent-qn10-dtb.nix {
+    kernel = config.boot.kernelPackages.kernel;
+  };
   dtb = "/boot/dtb/qcom/glymur-asus-ascent-qn10.dtb";
   patched =
     pkgs.runCommand "sekka-asus-ascent-grub"

@@ -20,6 +20,8 @@
   kernel ? "latest",
   # Genkan's NVIDIA choice: the driver, built for the kernel.
   nvidia ? false,
+  # ASUS Ascent QN10 board support (aarch64-linux only).
+  asusAscentQn10 ? false,
 }:
 let
   inherit (inputs.nixpkgs) lib;
@@ -60,7 +62,10 @@ let
         )
         # Defined only when asked, so `extendModules` can still turn it on
         # (checks.binary-cache does).
-        { calamares.nvidia.enable = lib.mkIf nvidia true; }
+        {
+          calamares.nvidia.enable = lib.mkIf nvidia true;
+          calamares.asusAscentQn10.enable = lib.mkIf asusAscentQn10 true;
+        }
         inputs.tatami.nixosModules.default
         inputs.yukimi.nixosModules.default
         inputs.aizome.nixosModules.default

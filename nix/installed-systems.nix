@@ -40,6 +40,10 @@ let
       inherit kernel;
       nvidia = true;
     }).systems.${first};
+  qn10 =
+    (reference [ first ] {
+      asusAscentQn10 = true;
+    }).systems.${first};
 in
 pkgs.linkFarm "sekka-installed-systems" (
   map (desktop: {
@@ -67,4 +71,8 @@ pkgs.linkFarm "sekka-installed-systems" (
         "lts"
       ]
   )
+  ++ lib.optional pkgs.stdenv.hostPlatform.isAarch64 {
+    name = "asus-ascent-qn10";
+    path = qn10.config.system.build.toplevel;
+  }
 )

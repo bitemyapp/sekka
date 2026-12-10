@@ -680,11 +680,19 @@ QEMU's timings only for that virtual machine.
 
 **Snapdragon X2 Elite.** Firmware must allow the unsigned ARM64 EFI loader,
 and Linux must have a working hardware description and drivers for the board.
-For the ASUS Ascent QN10, the media carry a second,
-explicitly selected boot path. Linux 7.3.5 ships Glymur trees for the CRD
-and Zenbook A16, and includes the QN10's Gen5 PCIe PHY driver. Sekka builds
-the missing QN10 tree from Qualcomm's upstream board, carrier and SoC sources
-with the locked kernel's PMIC and device-tree bindings. The QN10 entry loads
+For the ASUS Ascent QN10, the media carry a second, explicitly selected boot
+path (`calamares.asusAscentQn10.enable`) on `linuxPackages_testing` (7.4-rc5)
+with board-scoped patches (`nix/patches/asus-ascent-qn10/`) for `r8169`
+RTL8125BP Ethernet, Glymur PCIe/USB GDSCs, PCIe MPS/halting, Qualcomm SMMU-500,
+M.2 Key E power sequencing, QCC2072 Wi-Fi 7 (`ath12k`) and Bluetooth
+(`hci_qca`/`btqca`), v8 eDP/HDMI PHY (`phy-qcom-edp`), `drm/msm` DP/DPU/UBWC7
+and EL2 Adreno handling, and QN10 QSEECOM/TZMem SCM. Sekka compiles the QN10
+device tree (`nix/asus-ascent-qn10-dtb.nix`) from Qualcomm's upstream board,
+carrier, and SoC sources with Type-C host-mode fallback and the ADSP heap
+`no-map` fix, and layers redistributable upstream `linux-firmware` updates
+(`nix/asus-ascent-qn10-firmware.nix`, including the 2026-11-30 QCC2072
+`board-2.bin` for Foxconn NCM820A `17cb:1112` subsystem `105b:e14f` and Glymur
+USB4 firmware) ahead of nixpkgs' locked 20261124 snapshot. The QN10 entry loads
 this tree before starting the kernel. Genkan carries the matching board
 configuration into the installed system when it detects the QN10 compatible
 string. Other computers use firmware-provided hardware descriptions.
