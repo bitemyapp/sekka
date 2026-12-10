@@ -634,6 +634,16 @@ ls -lh result-iso-arm64/iso/
 cat result-iso-arm64/nix-support/aarch64-boot-layout.json
 ```
 
+The QN10 builds this same target natively in GitHub Actions. A push to
+`codex/aarch64-install-iso` or a manual run of **Build and check Sekka's
+ISO** on that branch starts the ARM job in `.github/workflows/iso.yml`.
+The preflight compiles and executes an AArch64 program that opens KVM
+inside the Nix build sandbox. The ISO job verifies the image checksum
+and records the commit, lock checksum, store
+path, byte count and boot layout in the run summary. The ISO stays rooted
+on the QN10 so the qualification workstation can copy those exact bytes.
+See [Setting up the QN10 runner](#setting-up-the-qn10-runner).
+
 On an x86_64 Linux host with unprivileged user namespaces and namespaced
 binfmt_misc, the repository also provides the isolated build used for this
 port. From the repository root run the following, choosing a directory outside
@@ -4463,6 +4473,42 @@ main after its fixes are merged; rerunning an old job uses its old workflow,
 which may still publish ISOs. The current nightly intentionally updates inputs,
 builds and checks, uploads the binary cache, then advances main/nightly; it does
 not publish an ISO or qualify the workstation's already frozen image.
+
+### Setting up the QN10 runner
+
+The QN10 uses the build operator's rootless Docker service. With user
+lingering enabled, Docker and its runner supervisor start at boot. Build
+the package on the QN10 from the ARM branch and start one supervisor.
+
+```sh
+state="$HOME/sekka-build/runner"
+mkdir -p "$state"
+nix build --no-update-lock-file '.?shallow=1#packages.aarch64-linux.runner' --out-link "$state/candidate"
+scripts/setup-aarch64-runner.sh "$state/candidate" "$state"
+```
+
+Install the fine-grained repository administration token described in
+[Setting up the builder](#setting-up-the-builder) in `$state/secrets/token`,
+owned by the build operator with mode 0600. The supervisor waits for this
+file and rereads it for each registration. Docker restarts the supervisor
+after a reboot. Actions runner settings show `qn10-1-…` with the labels
+`ARM64` and `sekka-builder-arm64`. The immutable hook admits the ISO
+workflow on the porting branch and manual ISO builds from `main`.
+
+Each job runs as container UID 30500, mapped to a subordinate host UID
+that the Nix daemon treats as untrusted. Only the supervisor sees the
+registration token and the Docker socket. The job container has a 20 GiB
+memory limit and a 12-CPU quota. Nix uses two evaluation threads and asks
+the host daemon for two simultaneous derivations with four cores each.
+The job mount at `$state/roots` uses the same absolute path on the host,
+so the daemon can follow the indirect GC root created by each
+`nix build --out-link`. Each retained result keeps its runtime closure.
+
+To upgrade, keep the current package rooted, stop the supervisor, and
+let its active job finish. Remove the stopped supervisor and any idle
+registered job container, then run the setup command with the new
+candidate. The previous supervisor's deploy package can be supplied to
+the same command for rollback.
 
 ### Setting up the builder
 

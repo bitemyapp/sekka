@@ -278,10 +278,14 @@ def attempt(parser, args, command):
         returncode = run(command, str(generation / "result"), generation)
         # A failed `flake check --keep-going` or fast-build still links the
         # checks that passed; their inputs are worth keeping for the rerun.
-        try:
-            retain_dependencies(generation)
-        except (OSError, subprocess.CalledProcessError) as error:
-            print(f"::warning::Results stay rooted, but not all of their build inputs: {error}", file=sys.stderr)
+        # Outside the daemon's gcroots tree, only the --out-link paths
+        # registered with the daemon are GC roots. Dependency symlinks
+        # would consume inodes without retaining their targets.
+        if os.environ.get("SEKKA_CI_ROOT_MODE") != "indirect":
+            try:
+                retain_dependencies(generation)
+            except (OSError, subprocess.CalledProcessError) as error:
+                print(f"::warning::Results stay rooted, but not all of their build inputs: {error}", file=sys.stderr)
         if returncode == 0:
             (generation / "success").touch()
     finally:

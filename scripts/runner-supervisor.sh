@@ -13,8 +13,29 @@ case $slot in
     ;;
   *) echo "Unknown runner slot: $slot (expected 1 or 2)" >&2; exit 2 ;;
 esac
-labels='["self-hosted","linux","x64","sekka-builder"]'
+case ${SEKKA_RUNNER_SYSTEM:?the runner package supplies its system} in
+  x86_64-linux)
+    builder=wx-workstation
+    labels='["self-hosted","linux","x64","sekka-builder"]'
+    memory=64g
+    cpus=32
+    ;;
+  aarch64-linux)
+    [[ $slot == 1 ]] || { echo 'The QN10 has one runner slot.' >&2; exit 2; }
+    builder=qn10
+    labels='["self-hosted","linux","ARM64","sekka-builder-arm64"]'
+    memory=20g
+    cpus=12
+    ;;
+  *) echo "Unsupported runner system: $SEKKA_RUNNER_SYSTEM" >&2; exit 2 ;;
+esac
 
+roots=${SEKKA_CI_ROOTS:-/nix/var/nix/gcroots/sekka-ci}
+root_mode=${SEKKA_CI_ROOT_MODE:-direct}
+case $root_mode in
+  direct | indirect) ;;
+  *) echo "Unknown CI root mode: $root_mode" >&2; exit 2 ;;
+esac
 cache=${SEKKA_CI_GIT_CACHE_BASE:-/var/cache/sekka-ci-git}/$slot
 mkdir -p "$cache"
 # A second supervisor for this slot must not refresh objects while the first
@@ -41,7 +62,7 @@ while true; do
   fi
   # Neither token nor registration goes on the command line or into logs.
   (umask 077; printf 'Authorization: Bearer %s\n' "$(cat "$token")" > "$secrets/headers")
-  name="wx-workstation-$slot-$(date -u +%Y%m%dT%H%M%S)"
+  name="$builder-$slot-$(date -u +%Y%m%dT%H%M%S)"
   request=$(jq -cn --arg name "$name" --argjson labels "$labels" \
     '{name: $name, runner_group_id: 1, labels: $labels, work_folder: "_work"}')
   if ! curl -fsS -X POST \
@@ -66,12 +87,12 @@ while true; do
     --mount type=volume,dst=/home/runner \
     --volume /nix/store:/nix/store:ro \
     --volume /nix/var/nix/daemon-socket:/nix/var/nix/daemon-socket:ro \
-    --mount type=bind,src=/nix/var/nix/gcroots/sekka-ci,dst=/nix/var/nix/gcroots/sekka-ci \
-    --env SEKKA_CI_ROOTS=/nix/var/nix/gcroots/sekka-ci \
+    --mount "type=bind,src=$roots,dst=$roots" \
+    --env "SEKKA_CI_ROOTS=$roots" --env "SEKKA_CI_ROOT_MODE=$root_mode" \
     --mount "type=bind,src=$cache,dst=/var/cache/sekka-ci-git,readonly" \
     --pids-limit 16384 \
-    --memory 64g \
-    --cpus 32 \
+    --memory "$memory" \
+    --cpus "$cpus" \
     sekka-runner:latest \
     || echo "$name ended with status $?."
   rm -f "$secrets/job.env"

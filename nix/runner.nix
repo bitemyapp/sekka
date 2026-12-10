@@ -26,6 +26,8 @@ let
   # build users' ids (from 30000), and reserved there by
   # scripts/runner-host-setup.sh.
   uid = 30500;
+  system = pkgs.stdenv.hostPlatform.system;
+  arm = system == "aarch64-linux";
 
   # What a job's steps find on PATH.
   tools = pkgs.buildEnv {
@@ -69,8 +71,8 @@ let
   admit = pkgs.writeShellScript "sekka-runner-admit.sh" ''
     source ${../scripts/runner-admission.sh}
     job="''${GITHUB_REPOSITORY:-?} ''${GITHUB_EVENT_NAME:-?} ''${GITHUB_REF:-?}"
-    if ! sekka_runner_admitted; then
-      echo "::error::This runner requires an admitted main workflow of ${repository}, not: $job"
+    if ! sekka_runner_admitted ${system}; then
+      echo "::error::Workflow rejected by ${repository} runner admission: $job"
       kill -KILL -1
       exit 1
     fi
@@ -118,7 +120,8 @@ let
     # Workflows set no NIX_CONFIG of their own, which would replace this
     # whole value.
     "NIX_REMOTE=daemon"
-    "NIX_CONFIG=experimental-features = nix-command flakes\nmax-jobs = 16\ncores = 16\neval-cores = 8"
+    # The single ARM slot shares the 18-core, 30 GiB QN10 with its desktop.
+    "NIX_CONFIG=experimental-features = nix-command flakes\nmax-jobs = ${if arm then "2" else "16"}\ncores = ${if arm then "4" else "16"}\neval-cores = ${if arm then "2" else "8"}"
     "ACTIONS_RUNNER_HOOK_JOB_STARTED=${admit}"
   ];
 
@@ -153,6 +156,7 @@ let
     ];
     runtimeEnv = {
       SEKKA_RUNNER_UID = toString uid;
+      SEKKA_RUNNER_SYSTEM = system;
       SEKKA_RUNNER_GIT_CACHE_SCRIPT = "${../scripts/runner-git-cache.sh}";
     };
     text = builtins.readFile ../scripts/runner-supervisor.sh;

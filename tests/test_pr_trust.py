@@ -143,11 +143,12 @@ class TrustGate(unittest.TestCase):
 
 class RunnerAdmission(unittest.TestCase):
     def admitted(self, event, ref="refs/heads/main", repository=gate.REPOSITORY,
-                 workflow="bitemyapp/sekka/.github/workflows/pr.yml@refs/heads/main"):
+                 workflow="bitemyapp/sekka/.github/workflows/pr.yml@refs/heads/main",
+                 system="x86_64-linux"):
         env = {**os.environ, "GITHUB_REPOSITORY": repository, "GITHUB_REF": ref,
                "GITHUB_EVENT_NAME": event, "GITHUB_WORKFLOW_REF": workflow}
-        return subprocess.run(["bash", "-c", 'source "$1"; sekka_runner_admitted',
-                               "admission-test", str(ROOT / "scripts/runner-admission.sh")],
+        return subprocess.run(["bash", "-c", 'source "$1"; sekka_runner_admitted "$2"',
+                               "admission-test", str(ROOT / "scripts/runner-admission.sh"), system],
                               env=env, check=False).returncode == 0
 
     def test_existing_main_workflows_remain_admitted(self):
@@ -173,6 +174,22 @@ class RunnerAdmission(unittest.TestCase):
                     self.assertTrue(self.admitted(event, workflow=
                         f"bitemyapp/sekka/.github/workflows/{workflow}.yml@refs/heads/main"))
             self.assertFalse(self.admitted(event, repository="other/sekka"))
+
+    def test_arm_runner_admits_only_its_candidate_workflow(self):
+        topic = "refs/heads/codex/aarch64-install-iso"
+        path = "bitemyapp/sekka/.github/workflows/iso.yml@"
+        for ref in [topic, "refs/heads/main"]:
+            workflow = path + ref
+            self.assertTrue(self.admitted("workflow_dispatch", ref, workflow=workflow, system="aarch64-linux"))
+            self.assertEqual(self.admitted("push", ref, workflow=workflow, system="aarch64-linux"), ref == topic)
+            for event in ["pull_request", "pull_request_target", "schedule"]:
+                self.assertFalse(self.admitted(event, ref, workflow=workflow, system="aarch64-linux"))
+            self.assertFalse(self.admitted("workflow_dispatch", ref, workflow=workflow.replace("iso.yml", "pr.yml"),
+                                           system="aarch64-linux"))
+        self.assertFalse(self.admitted("push", topic, workflow=path + "refs/heads/main", system="aarch64-linux"))
+        self.assertFalse(self.admitted("push", topic, workflow=path + topic))
+        self.assertFalse(self.admitted("push", "refs/heads/fork", workflow=path + "refs/heads/fork",
+                                       system="aarch64-linux"))
 
 
 if __name__ == "__main__":

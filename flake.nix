@@ -231,6 +231,11 @@
       packages.aarch64-linux = rec {
         default = iso;
         iso = mkArmIso armPkgs;
+        runner = import ./nix/runner.nix {
+          pkgs = armPkgs;
+          inherit (armPkgs) lib;
+          nixPackage = inputs.determinate.inputs.nix.packages.${armSystem}.default;
+        };
         genkan = import ./nix/calamares.nix {
           pkgs = armPkgs;
           source = inputs.calamares;

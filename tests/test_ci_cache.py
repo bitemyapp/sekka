@@ -220,6 +220,15 @@ echo {self.store_path}
         result = self.run_retain("main", "checks", "flake", "check", "--keep-going")
         self.assertIn("(queried 0 of 1 derivations)", result.stderr)
 
+    def test_indirect_mode_uses_host_visible_result_links_only(self):
+        result = self.run_retain("main", "iso", "build", ".#iso", SEKKA_CI_ROOT_MODE="indirect")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        [generation] = self.generations("main-iso")
+        self.assertIn(str(generation / "result"), self.args.read_text().splitlines())
+        self.assertEqual(os.readlink(generation / "result"), self.store_path)
+        self.assertFalse((generation / "dependencies").exists())
+        self.assertFalse(self.queries.exists())
+
     def test_fast_build_links_each_check_and_roots_its_evaluation(self):
         result = self.run_retain("pr", "checks", "fast-build", "--flake", ".#checks.x86_64-linux", FAKE_STATUS="1")
         self.assertEqual(result.returncode, 1)

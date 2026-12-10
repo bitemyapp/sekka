@@ -27,7 +27,7 @@ pkgs.runCommand "trusted-pr-ci-tests"
     cp ${../tests/test_repo_guards.py} tests/test_repo_guards.py
     python3 -m unittest discover -s tests -v
     shellcheck -s bash scripts/runner-admission.sh
-    shellcheck scripts/runner-git-cache.sh scripts/runner-supervisor.sh ${../scripts/runner-host-setup.sh}
+    shellcheck scripts/runner-git-cache.sh scripts/runner-supervisor.sh ${../scripts/runner-host-setup.sh} ${../scripts/setup-aarch64-runner.sh}
     actionlint -config-file ${../.github/actionlint.yaml} ${../.github/workflows/pr.yml} ${../.github/workflows/cache.yml} ${../.github/workflows/nightly.yml} ${../.github/workflows/iso.yml} ${../.github/workflows/aizome.yml} ${../.github/workflows/release.yml}
     touch $out
   ''
