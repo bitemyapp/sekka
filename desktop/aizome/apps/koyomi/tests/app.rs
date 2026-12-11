@@ -463,3 +463,26 @@ fn the_sheets_look_finished() {
         assert!(h.program().editor.is_some());
     }
 }
+
+#[test]
+fn time_grid_scrollbar_scrolls_without_creating_events() {
+    let mut h = harness("grid-scrollbar", ThemeChoice::Night);
+    let w = h.window();
+    h.send(Msg::SetView(View::Week));
+    let grid = h.find_id(w, "time-grid").expect("the time grid");
+    let review_before = h.find(w, "Design review: Koyomi").expect("review block");
+    let events_before: usize = h.program().store.calendars.iter().map(|c| c.events.len()).sum();
+
+    // Drag along the right edge of the time grid to scroll down.
+    h.drag(w, Point::new(grid.x1 - 4.0, grid.y0 + 16.0), Point::new(grid.x1 - 4.0, grid.y1 - 24.0), 8);
+    let events_after: usize = h.program().store.calendars.iter().map(|c| c.events.len()).sum();
+    assert_eq!(events_after, events_before, "scrollbar drag created an event");
+    assert!(h.program().editor.is_none(), "scrollbar drag opened event editor");
+    let review_after = h.find(w, "Design review: Koyomi").expect("review block after scroll");
+    assert!(
+        review_after.y0 < review_before.y0 - 100.0,
+        "time grid did not scroll: {:?} -> {:?}",
+        review_before,
+        review_after
+    );
+}

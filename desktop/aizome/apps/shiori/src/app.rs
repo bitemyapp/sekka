@@ -96,10 +96,6 @@ impl ThumbRows {
 pub enum Drag {
     /// Choosing text from where it began.
     Select,
-    /// The scroll bar's thumb, taken this far down it (points).
-    Bar(f64),
-    /// The horizontal one's, taken this far along.
-    HBar(f64),
     /// Moving the pages with the middle button, from where it was pressed
     /// and how they were scrolled then.
     Pan { from: Point, scroll: (f64, f64) },
@@ -313,8 +309,6 @@ pub struct Doc {
     pub zooming: u64,
     pub settling: bool,
     pub fullscreen: bool,
-    /// The scroll bar shows (while scrolling, and a moment after).
-    pub bar_until: u64,
     /// What the pages last reported seeing (to say once).
     pub reported: Rc<Cell<u64>>,
     /// The place last kept, to keep it again only when it moves.
@@ -649,6 +643,7 @@ pub enum Msg {
     Worker(u64, Event),
     Seen(WindowKey, Seen),
     ScrollBy(WindowKey, Vec2),
+    ScrollTo(WindowKey, (f64, f64)),
     Nav(WindowKey, Nav),
     ZoomBy {
         window: WindowKey,
@@ -679,8 +674,6 @@ pub enum Msg {
     DragTick(WindowKey),
     Release(WindowKey),
     Hover(WindowKey, Hover),
-    BarPress(WindowKey, Point),
-    HBarPress(WindowKey, Point),
     /// The middle button pressed: the pages move with the pointer.
     PanStart(WindowKey, Point),
     /// Escape: Find goes, else the selection, else full screen.
@@ -727,7 +720,7 @@ pub struct Shiori {
     pub focused: Option<WindowKey>,
     pub scale: f64,
     serial: u64,
-    /// Ticks so far (the scroll bar's clock).
+    /// Ticks so far (for passing notices).
     pub ticks: u64,
     /// Start nothing outside (Hako, a browser): tests. Links that would
     /// have opened are kept in `opened`.
@@ -925,7 +918,6 @@ impl Shiori {
                 zooming: 0,
                 settling: false,
                 fullscreen: false,
-                bar_until: 0,
                 reported: Rc::new(Cell::new(0)),
                 kept: pending,
                 trouble: None,
@@ -1406,7 +1398,6 @@ impl Shiori {
     }
 
     fn nav(&mut self, w: WindowKey, n: Nav) {
-        let ticks = self.ticks;
         let Some(d) = self.doc_mut(w) else { return };
         let page = (d.view.height - aizome_kit::LINE).max(aizome_kit::LINE);
         let (x, y) = d.scroll;
@@ -1429,7 +1420,6 @@ impl Shiori {
             Nav::Left => d.scroll_to((x - aizome_kit::LINE, y)),
             Nav::Right => d.scroll_to((x + aizome_kit::LINE, y)),
         }
-        d.bar_until = ticks + 1;
         self.request(w);
     }
 
@@ -1495,7 +1485,6 @@ impl Shiori {
     }
 
     fn drag_to(&mut self, w: WindowKey, at: Point, cx: &mut Cx<Msg>) {
-        let ticks = self.ticks;
         let Some(d) = self.doc_mut(w) else { return };
         d.drag_at = Some(at);
         let drag = d.drag;
@@ -1528,29 +1517,8 @@ impl Shiori {
                     self.request(w);
                 }
             }
-            Some(Drag::Bar(grab)) => {
-                let track = d.view.height;
-                let thumb = (track * d.view.height / d.layout.size.height).clamp(24.0, track);
-                let room = (track - thumb).max(1.0);
-                let t = ((at.y - grab) / room).clamp(0.0, 1.0);
-                let y = t * (d.layout.size.height - d.view.height);
-                d.scroll_to((d.scroll.0, y));
-                d.bar_until = ticks + 1;
-                self.request(w);
-            }
-            Some(Drag::HBar(grab)) => {
-                let track = d.view.width;
-                let thumb = (track * d.view.width / d.layout.size.width).clamp(24.0, track);
-                let room = (track - thumb).max(1.0);
-                let t = ((at.x - grab) / room).clamp(0.0, 1.0);
-                let x = t * (d.layout.size.width - d.view.width);
-                d.scroll_to((x, d.scroll.1));
-                d.bar_until = ticks + 1;
-                self.request(w);
-            }
             Some(Drag::Pan { from, scroll }) => {
                 d.scroll_to((scroll.0 - (at.x - from.x), scroll.1 - (at.y - from.y)));
-                d.bar_until = ticks + 1;
                 self.request(w);
             }
             None => {}
@@ -1838,10 +1806,14 @@ impl Program for Shiori {
                 self.request(w);
             }
             Msg::ScrollBy(w, delta) => {
-                let ticks = self.ticks;
                 if let Some(d) = self.doc_mut(w) {
                     d.scroll_to((d.scroll.0 + delta.x, d.scroll.1 + delta.y));
-                    d.bar_until = ticks + 1;
+                }
+                self.request(w);
+            }
+            Msg::ScrollTo(w, pos) => {
+                if let Some(d) = self.doc_mut(w) {
+                    d.scroll_to(pos);
                 }
                 self.request(w);
             }
@@ -1947,28 +1919,6 @@ impl Program for Shiori {
                 if let Some(d) = self.doc_mut(w) {
                     d.hover = h;
                 }
-            }
-            Msg::BarPress(w, at) => {
-                let ticks = self.ticks;
-                let Some(d) = self.doc_mut(w) else { return };
-                let track = d.view.height;
-                let thumb = (track * d.view.height / d.layout.size.height.max(1.0)).clamp(24.0, track);
-                let top = (track - thumb) * (d.scroll.1 / (d.layout.size.height - d.view.height).max(1.0));
-                let grab = if at.y >= top && at.y <= top + thumb { at.y - top } else { thumb / 2.0 };
-                d.drag = Some(Drag::Bar(grab));
-                d.bar_until = ticks + 1;
-                self.drag_to(w, at, cx);
-            }
-            Msg::HBarPress(w, at) => {
-                let ticks = self.ticks;
-                let Some(d) = self.doc_mut(w) else { return };
-                let track = d.view.width;
-                let thumb = (track * d.view.width / d.layout.size.width.max(1.0)).clamp(24.0, track);
-                let left = (track - thumb) * (d.scroll.0 / (d.layout.size.width - d.view.width).max(1.0));
-                let grab = if at.x >= left && at.x <= left + thumb { at.x - left } else { thumb / 2.0 };
-                d.drag = Some(Drag::HBar(grab));
-                d.bar_until = ticks + 1;
-                self.drag_to(w, at, cx);
             }
             Msg::Copy => {
                 if let Some(w) = target {

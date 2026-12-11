@@ -6,9 +6,10 @@ use aizome_kit::element::{Element, MsgFn};
 use aizome_kit::hash::PaintHasher;
 use aizome_kit::sidestep_ui::{Cursor, PointerButton};
 use aizome_kit::widget::{Event, EventCx, LayoutCx, PaintCx, Status, Widget};
-use aizome_kit::{Constraints, Layoutable, Length, Point, Rect, Size};
+use aizome_kit::{
+    Constraints, Layoutable, Length, Point, Rect, ScrollBarEvent, ScrollBars, ScrollMetrics, ScrollRange, Size,
+};
 use std::rc::Rc;
-use std::time::{Duration, Instant};
 
 /// A strip of `columns`, each `width` wide (the last as wide as given by
 /// `last_width`). It shows column `reveal.0` whole (with the ones after
@@ -21,7 +22,20 @@ pub fn strip<Msg: Clone + Send + 'static>(
     on_resize: Rc<dyn Fn(f64) -> Msg>,
 ) -> Element<Msg> {
     let n = columns.len();
-    let mut el = Element::new(Strip { width, last_width, n, reveal, on_resize, content: 0.0, viewport: 0.0 }, columns);
+    let mut el = Element::new(
+        Strip {
+            width,
+            last_width,
+            n,
+            reveal,
+            on_resize,
+            content: 0.0,
+            viewport: 0.0,
+            height: 0.0,
+            bars: ScrollMetrics::default(),
+        },
+        columns,
+    );
     el = el.width(Length::Fill).height(Length::Fill);
     el
 }
@@ -34,6 +48,8 @@ struct Strip<Msg> {
     on_resize: Rc<dyn Fn(f64) -> Msg>,
     content: f64,
     viewport: f64,
+    height: f64,
+    bars: ScrollMetrics,
 }
 
 #[derive(Default)]
@@ -44,16 +60,21 @@ struct StripState {
     /// A divider being dragged: how many columns are left of it.
     resizing: Option<f64>,
     near: bool,
-    bar_until: Option<Instant>,
 }
 
-const LINGER: Duration = Duration::from_millis(900);
 /// The height of the dividers' grips, at the foot of the strip.
 pub const GRIP: f64 = 18.0;
 
 impl<Msg: Clone + Send + 'static> Strip<Msg> {
     fn x_of(&self, i: usize) -> f64 {
         i as f64 * self.width
+    }
+
+    fn bar_metrics(&self, offset: f64) -> ScrollMetrics {
+        ScrollMetrics::horizontal(
+            Rect::from_origin_size(Point::ZERO, Size::new(self.viewport, self.height)),
+            ScrollRange::new(offset, self.viewport, self.content),
+        )
     }
 
     /// Whether `x` (content points) at `y` is on a divider's grip, at
@@ -79,6 +100,7 @@ impl<Msg: Clone + Send + 'static> Widget for Strip<Msg> {
         let content = self.width * n.saturating_sub(1) as f64 + last;
         self.content = content;
         self.viewport = size.width;
+        self.height = size.height;
         let (reveal, generation) = self.reveal;
         let st = cx.state::<StripState>();
         if generation != st.reveal_gen {
@@ -104,6 +126,7 @@ impl<Msg: Clone + Send + 'static> Widget for Strip<Msg> {
             st.offset = st.offset.clamp(0.0, (content - size.width).max(0.0)).round();
         }
         let off = st.offset;
+        self.bars = ScrollBars::new().sync(cx, self.bar_metrics(off));
         for i in 0..n {
             let w = if i + 1 == n { last.max(size.width - self.x_of(i) + off) } else { self.width };
             cx.layout_child(i, Constraints::tight(Size::new(w, size.height)));
@@ -135,14 +158,7 @@ impl<Msg: Clone + Send + 'static> Widget for Strip<Msg> {
                 cx.canvas.fill_rect(Rect::new(x + dx, b.y1 - GRIP + 5.0, x + dx + 1.0, b.y1 - 5.0), g);
             }
         }
-        // A thin bar while it moves.
-        if self.content > self.viewport + 0.5 && st.is_some_and(|s| s.bar_until.is_some_and(|u| cx.now() < u)) {
-            let track = Rect::new(2.0, b.y1 - 6.0, b.x1 - 2.0, b.y1 - 2.0);
-            let len = (track.width() * self.viewport / self.content).max(24.0);
-            let x = track.x0 + (track.width() - len) * (off / (self.content - self.viewport)).clamp(0.0, 1.0);
-            cx.canvas
-                .fill_rect(Rect::new(x.round(), track.y0, (x + len).round(), track.y1), t.line2().mix(t.text3(), 0.35));
-        }
+        ScrollBars::new().paint(cx);
     }
 
     fn hash(&self, h: &mut PaintHasher) {
@@ -157,11 +173,36 @@ impl<Msg: Clone + Send + 'static> Widget for Strip<Msg> {
         true
     }
 
+    fn hit_children(&self, pos: Point) -> bool {
+        !self.bars.hits_bar(pos)
+    }
+
     fn hover_paints(&self) -> bool {
         false
     }
 
     fn event(&mut self, cx: &mut EventCx, event: &Event) -> Status {
+        let resizing = cx.state::<StripState>().resizing.is_some();
+        let off = cx.state::<StripState>().offset;
+        let on_divider = matches!(event, Event::PointerDown { pos, button: PointerButton::Left, .. } if self.divider_at(pos.x + off, pos.y, cx.size().height));
+        if (!resizing && !on_divider) || matches!(event, Event::Timer(_)) {
+            match ScrollBars::new().event(cx, event) {
+                ScrollBarEvent::ScrollTo { offset, .. } => {
+                    let max = (self.content - self.viewport).max(0.0);
+                    let st = cx.state::<StripState>();
+                    let clamped = offset.clamp(0.0, max).round();
+                    if st.offset != clamped {
+                        st.offset = clamped;
+                        st.follow = false;
+                        cx.relayout();
+                        cx.invalidate();
+                    }
+                    return Status::Handled;
+                }
+                ScrollBarEvent::Handled => return Status::Handled,
+                ScrollBarEvent::Ignored => {}
+            }
+        }
         match event {
             Event::Scroll { delta, mods, .. } => {
                 let dx = if mods.shift() && delta.x == 0.0 { delta.y } else { delta.x };
@@ -169,7 +210,6 @@ impl<Msg: Clone + Send + 'static> Widget for Strip<Msg> {
                     return Status::Ignored;
                 }
                 let max = (self.content - self.viewport).max(0.0);
-                let now = cx.now();
                 let st = cx.state::<StripState>();
                 let before = st.offset;
                 st.offset = (st.offset + dx).clamp(0.0, max).round();
@@ -177,15 +217,11 @@ impl<Msg: Clone + Send + 'static> Widget for Strip<Msg> {
                     return Status::Ignored;
                 }
                 st.follow = false;
-                st.bar_until = Some(now + LINGER);
-                cx.request_tick(LINGER + Duration::from_millis(20));
+                let off = st.offset;
+                ScrollBars::new().notify_scrolled(cx, self.bar_metrics(off));
                 cx.relayout();
                 cx.invalidate();
                 Status::Handled
-            }
-            Event::Tick => {
-                cx.invalidate();
-                Status::Ignored
             }
             Event::PointerMove { pos, .. } => {
                 let off = cx.state::<StripState>().offset;

@@ -21,7 +21,7 @@ use aizome_kit::sidestep_ui::{Color, Cursor, PointerButton};
 use aizome_kit::text::TextSpec;
 use aizome_kit::theme::FontSpec;
 use aizome_kit::widget::{Event, EventCx, Focusable, LayoutCx, PaintCx, SemanticRole, Semantics, Status, Widget};
-use aizome_kit::{Align, Layoutable};
+use aizome_kit::{Align, Layoutable, ScrollBarEvent, ScrollBars, ScrollMetrics, ScrollRange};
 use jiff::civil::{Date, DateTime, Time};
 
 use crate::model::Dye;
@@ -191,6 +191,7 @@ struct Grid<Msg> {
     data: Rc<GridData>,
     on: MsgMap<GridAction>,
     geo: Geo,
+    bars: ScrollMetrics,
     _m: std::marker::PhantomData<fn() -> Msg>,
 }
 
@@ -209,6 +210,7 @@ pub fn grid<Msg: Send + 'static>(data: Rc<GridData>, on: impl Fn(GridAction) -> 
             data,
             on: MsgMap::new(on),
             geo: Geo { width: 0.0, height: 0.0, n: 1, scroll: 0.0 },
+            bars: ScrollMetrics::default(),
             _m: std::marker::PhantomData,
         },
         children,
@@ -271,6 +273,13 @@ impl<Msg: Send + 'static> Grid<Msg> {
         }
     }
 
+    fn bar_metrics(&self, scroll: f64) -> ScrollMetrics {
+        ScrollMetrics::vertical(
+            Rect::from_origin_size(Point::ZERO, Size::new(self.geo.width, self.geo.height)),
+            ScrollRange::new(scroll, self.geo.height, 24.0 * HOUR + 1.0),
+        )
+    }
+
     fn scroll_by(&self, cx: &mut EventCx, dy: f64) -> bool {
         let max = self.geo.max_scroll();
         let st = cx.state::<GridState>();
@@ -279,6 +288,7 @@ impl<Msg: Send + 'static> Grid<Msg> {
             return false;
         }
         st.scroll = s;
+        ScrollBars::new().notify_scrolled(cx, self.bar_metrics(s));
         cx.relayout();
         cx.invalidate();
         true
@@ -309,6 +319,7 @@ impl<Msg: Send + 'static> Widget for Grid<Msg> {
         st.scroll = st.scroll.clamp(0.0, geo.max_scroll());
         geo.scroll = st.scroll;
         self.geo = geo;
+        self.bars = ScrollBars::new().sync(cx, self.bar_metrics(geo.scroll));
         for (i, b) in self.data.blocks.iter().enumerate() {
             let r = geo.block_rect(b);
             cx.layout_child(i, Constraints::tight(r.size()));
@@ -377,19 +388,9 @@ impl<Msg: Send + 'static> Widget for Grid<Msg> {
     }
 
     fn paint_over(&self, cx: &mut PaintCx) {
+        ScrollBars::new().paint(cx);
         let t = cx.theme();
         let geo = self.geo;
-        // A thin bar showing where in the day the grid is.
-        let total = 24.0 * HOUR;
-        let b = cx.bounds();
-        if total > b.height() {
-            let h = (b.height() / total * b.height()).max(24.0);
-            let y = geo.scroll / (total - b.height()).max(1.0) * (b.height() - h);
-            let r = Rect::new(b.x1 - 4.0, y.round(), b.x1 - 1.0, (y + h).round());
-            if cx.canvas.needs(r) {
-                cx.canvas.fill_rect(r, t.line2().with_alpha(0.7));
-            }
-        }
         let Some(st) = cx.state::<GridState>() else { return };
         let Some(d) = &st.drag else { return };
         let Some((day, s, e)) = d.ghost else { return };
@@ -445,6 +446,10 @@ impl<Msg: Send + 'static> Widget for Grid<Msg> {
         true
     }
 
+    fn hit_children(&self, pos: Point) -> bool {
+        !self.bars.hits_bar(pos)
+    }
+
     fn hover_paints(&self) -> bool {
         false
     }
@@ -462,6 +467,22 @@ impl<Msg: Send + 'static> Widget for Grid<Msg> {
     }
 
     fn event(&mut self, cx: &mut EventCx, event: &Event) -> Status {
+        if cx.state::<GridState>().drag.is_none() || matches!(event, Event::Timer(_)) {
+            match ScrollBars::new().event(cx, event) {
+                ScrollBarEvent::ScrollTo { offset, .. } => {
+                    let s = offset.clamp(0.0, self.geo.max_scroll()).round();
+                    let st = cx.state::<GridState>();
+                    if s != st.scroll {
+                        st.scroll = s;
+                        cx.relayout();
+                        cx.invalidate();
+                    }
+                    return Status::Handled;
+                }
+                ScrollBarEvent::Handled => return Status::Handled,
+                ScrollBarEvent::Ignored => {}
+            }
+        }
         match event {
             Event::Scroll { delta, .. } => {
                 self.scroll_by(cx, delta.y);
@@ -521,7 +542,7 @@ impl<Msg: Send + 'static> Widget for Grid<Msg> {
             Event::PointerMove { pos, .. } => {
                 let p = *pos;
                 let Some(d) = cx.state::<GridState>().drag.clone() else {
-                    let edge = matches!(self.hit_block(p), Some((_, true)));
+                    let edge = self.bars.hover_axis(p).is_none() && matches!(self.hit_block(p), Some((_, true)));
                     if edge != cx.state::<GridState>().edge {
                         cx.state::<GridState>().edge = edge;
                         cx.set_cursor(if edge { Cursor::RowResize } else { Cursor::Default });

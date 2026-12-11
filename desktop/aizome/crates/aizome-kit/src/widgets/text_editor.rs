@@ -15,7 +15,6 @@
 use std::marker::PhantomData;
 use std::ops::Range;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
 
 use ropey::Rope;
 use sidestep_ui::{Color, Cursor, Ime, Key, Modifiers, NamedKey, PointerButton, TextLayout, Wrap};
@@ -31,10 +30,12 @@ use crate::widget::{
     EditCommand, Event, EventCx, FocusRing, Focusable, LayoutCx, PaintCx, SemanticAction, SemanticRole, Semantics,
     StateView, Status, Widget,
 };
+use crate::widgets::scrollbar::{ScrollAxis, ScrollBarEvent, ScrollBars, ScrollMetrics, ScrollRange};
 use crate::widgets::text_field::BLINK;
 
-/// How long the position bar stays after scrolling stops.
-const BAR_LINGER: Duration = Duration::from_millis(900);
+/// Dedicated keyed widget timer for caret blinking (independent of the scroll
+/// bar's [`SCROLLBAR_TIMER`](crate::SCROLLBAR_TIMER)).
+const BLINK_TIMER: u32 = 0x4544_424B;
 
 /// What the Find items ask of the program (the editor has no find bar
 /// of its own: the program draws one and searches its content).
@@ -237,6 +238,7 @@ impl<Msg> From<TextEditor<Msg>> for Element<Msg> {
             size: Size::ZERO,
             top: (0, 0.0),
             scroll_x: 0.0,
+            bars: ScrollMetrics::default(),
         };
         Element::from_raw(RawElement::new(w, e.common, Vec::new()))
     }
@@ -304,10 +306,6 @@ pub(crate) struct EditorState {
     width: f64,
     /// The selection the last layout showed.
     shown_selection: Option<Selection>,
-    /// The position bar shows until then (it scrolled).
-    bar_until: Option<Instant>,
-    /// When the caret blinks next.
-    next_blink: Option<Instant>,
 }
 
 struct EditorWidget {
@@ -324,6 +322,7 @@ struct EditorWidget {
     size: Size,
     top: (usize, f64),
     scroll_x: f64,
+    bars: ScrollMetrics,
 }
 
 /// The text of `line`, without its line break.
@@ -724,9 +723,87 @@ impl EditorWidget {
         true
     }
 
-    /// Where the position bar shows, along the right edge.
-    fn bar_strip(&self) -> Rect {
-        Rect::new(self.size.width - 8.0, 0.0, self.size.width, self.size.height)
+    fn scrollbars() -> ScrollBars {
+        ScrollBars::new().rest_cursor(Cursor::Text)
+    }
+
+    /// Scroll-bar metrics for `(top_line, top_offset, scroll_x)` using the
+    /// currently laid-out visible lines (O(visible), exact overflow even with
+    /// soft-wrap).
+    fn scroll_metrics(&self, top_line: usize, top_offset: f64, scroll_x: f64) -> ScrollMetrics {
+        let lines = self.line_count().max(1);
+        let pad = self.opts.padding;
+        let lh = self.line_h.max(1.0);
+        let has_more_below = self.lines.last().is_some_and(|l| l.line + 1 < lines);
+        let content_end = self.lines.last().map_or(pad, |l| l.y + l.h) + pad;
+        let overflows_v = top_line > 0 || top_offset > 0.5 || has_more_below || content_end > self.size.height + 0.5;
+        let vertical = if !overflows_v {
+            None
+        } else if lines == 1 {
+            let h0 = self.lines.first().map_or(lh, |l| l.h).max(lh);
+            let max_off = (h0 - lh).max(0.0);
+            (max_off > 0.5)
+                .then(|| ScrollRange::new(top_offset.clamp(0.0, max_off), self.size.height, self.size.height + max_off))
+        } else {
+            let top_h = self.lines.first().filter(|l| l.line == top_line).map_or(lh, |l| l.h).max(lh);
+            let frac_line = top_line as f64 + (top_offset / top_h).clamp(0.0, 0.9999);
+            let max = (lines - 1) as f64 * lh;
+            let offset = (frac_line * lh).clamp(0.0, max);
+            Some(ScrollRange::new(offset, self.size.height, self.size.height + max))
+        };
+        let horizontal = if !self.opts.wrap {
+            let visible_w = (self.size.width - self.text_x - pad).max(1.0);
+            let widest = self.lines.iter().map(|l| l.layout.size().width).fold(0.0_f64, f64::max);
+            let content_w = if scroll_x > 0.5 { widest.max(scroll_x + visible_w) } else { widest };
+            (content_w > visible_w + 0.5).then(|| ScrollRange::new(scroll_x, visible_w, content_w))
+        } else {
+            None
+        };
+        ScrollMetrics { viewport: Rect::from_origin_size(Point::ZERO, self.size), vertical, horizontal }
+    }
+
+    fn scroll_to_v(&self, cx: &mut EventCx, target_offset: f64) {
+        let lines = self.line_count().max(1);
+        let lh = self.line_h.max(1.0);
+        let (top, off) = if lines == 1 {
+            let t = cx.theme().clone();
+            let width = self.wrap_width(&t, self.size.width);
+            let focused = cx.state::<EditorState>().focused;
+            let h0 = self.lay(&t, cx.text_cache(), 0, width, "", focused).h.max(lh);
+            (0, target_offset.clamp(0.0, (h0 - lh).max(0.0)).round())
+        } else {
+            let frac_line = (target_offset / lh).clamp(0.0, (lines - 1) as f64);
+            let top = (frac_line.floor() as usize).min(lines - 1);
+            let frac = frac_line - top as f64;
+            let off = if frac > 0.0 {
+                let t = cx.theme().clone();
+                let width = self.wrap_width(&t, self.size.width);
+                let focused = cx.state::<EditorState>().focused;
+                let h = self.lay(&t, cx.text_cache(), top, width, "", focused).h.max(lh);
+                (frac * h).min((h - lh).max(0.0)).round()
+            } else {
+                0.0
+            };
+            (top, off)
+        };
+        let st = cx.state::<EditorState>();
+        if st.top_line != top || (st.top_offset - off).abs() > 0.01 {
+            st.top_line = top;
+            st.top_offset = off;
+            cx.relayout();
+        }
+    }
+
+    fn scroll_to_h(&self, cx: &mut EventCx, target_offset: f64) {
+        if self.opts.wrap {
+            return;
+        }
+        let x = target_offset.max(0.0).round();
+        let st = cx.state::<EditorState>();
+        if (st.scroll_x - x).abs() > 0.01 {
+            st.scroll_x = x;
+            cx.relayout();
+        }
     }
 
     fn scroll_by(&self, cx: &mut EventCx, delta: Vec2) -> bool {
@@ -759,18 +836,16 @@ impl EditorWidget {
         if !self.opts.wrap {
             x = (x + delta.x).max(0.0);
         }
-        let now = cx.now();
         let st = cx.state::<EditorState>();
         let moved = st.top_line != top || (st.top_offset - off).abs() > 0.01 || (st.scroll_x - x).abs() > 0.01;
         st.top_line = top;
         st.top_offset = off;
         st.scroll_x = x;
         if moved {
-            st.bar_until = Some(now + BAR_LINGER);
-            cx.request_tick(BAR_LINGER + Duration::from_millis(20));
+            let metrics = self.scroll_metrics(top, off, x);
+            Self::scrollbars().notify_scrolled(cx, metrics);
             // The lines move as pixels (see layout); the bar is drawn again.
             cx.relayout();
-            cx.invalidate_rect(self.bar_strip());
         }
         moved
     }
@@ -1006,12 +1081,14 @@ impl Widget for EditorWidget {
             .collect();
         st.drawn = drawn.clone();
         st.caret = self.caret;
+        let metrics = self.scroll_metrics(top, off, scroll_x);
+        self.bars = Self::scrollbars().sync(cx, metrics);
         let full = width_changed || old.is_empty();
         if !full {
             // Scrolled: the lines still showing move as pixels (sideways
             // only the text, past the gutter), and are compared where
             // they went.
-            let bar = [self.bar_strip()];
+            let bar = self.bars.tracks();
             let dx = old_x - scroll_x;
             if dx != 0.0 {
                 cx.scrolled(Rect::new(self.gutter, 0.0, size.width, size.height), Vec2::new(dx, 0.0), &bar);
@@ -1142,22 +1219,7 @@ impl Widget for EditorWidget {
     }
 
     fn paint_over(&self, cx: &mut PaintCx) {
-        // A thin bar showing where the view is in the document, while it
-        // scrolls (as the scroll views' bars).
-        let lines = self.line_count().max(1);
-        if lines as f64 * self.line_h <= self.size.height {
-            return;
-        }
-        let now = cx.now();
-        if !cx.state::<EditorState>().is_some_and(|s| s.bar_until.is_some_and(|t| now < t)) {
-            return;
-        }
-        let t = cx.theme();
-        let h = self.size.height;
-        let len = (h * (h / (lines as f64 * self.line_h))).max(24.0).min(h - 4.0);
-        let y = 2.0 + (h - 4.0 - len) * (self.top.0 as f64 / (lines.saturating_sub(1)).max(1) as f64);
-        let x = self.size.width - 6.0;
-        cx.canvas.fill_rect(Rect::new(x, y.round(), x + 3.0, (y + len).round()), t.line2().with_alpha(0.8));
+        Self::scrollbars().paint(cx);
     }
 
     fn hash(&self, h: &mut PaintHasher) {
@@ -1191,13 +1253,43 @@ impl Widget for EditorWidget {
     }
 
     fn event(&mut self, cx: &mut EventCx, event: &Event) -> Status {
-        match event {
-            Event::Scroll { delta, .. } => {
-                if self.scroll_by(cx, *delta) {
-                    Status::Handled
-                } else {
-                    Status::Ignored
+        if matches!(event, Event::Timer(BLINK_TIMER)) {
+            if cx.state::<EditorState>().focused {
+                if cx.theme().motion() {
+                    let st = cx.state::<EditorState>();
+                    st.blink_off = !st.blink_off;
                 }
+                if let Some(c) = self.caret {
+                    cx.invalidate_rect(c.inflate(1.0, 1.0));
+                    cx.set_text_input(true, Some(c));
+                }
+                cx.set_timer(BLINK_TIMER, BLINK);
+            }
+            return Status::Handled;
+        }
+        let dragging = {
+            let st = cx.state::<EditorState>();
+            st.drag.is_some() || st.drag_text.is_some()
+        };
+        if !dragging || matches!(event, Event::Timer(_)) {
+            match Self::scrollbars().event(cx, event) {
+                ScrollBarEvent::ScrollTo { axis: ScrollAxis::Vertical, offset } => {
+                    self.scroll_to_v(cx, offset);
+                    return Status::Handled;
+                }
+                ScrollBarEvent::ScrollTo { axis: ScrollAxis::Horizontal, offset } => {
+                    self.scroll_to_h(cx, offset);
+                    return Status::Handled;
+                }
+                ScrollBarEvent::Handled => return Status::Handled,
+                ScrollBarEvent::Ignored => {}
+            }
+        }
+        match event {
+            Event::Scroll { delta, mods, .. } => {
+                let d =
+                    if mods.shift() && delta.x == 0.0 && !self.opts.wrap { Vec2::new(delta.y, 0.0) } else { *delta };
+                if self.scroll_by(cx, d) { Status::Handled } else { Status::Ignored }
             }
             Event::PointerDown { pos, button: PointerButton::Left, clicks, mods } => {
                 let at = self.hit(*pos);
@@ -1309,11 +1401,10 @@ impl Widget for EditorWidget {
                 st.blink_off = false;
                 if !*on {
                     st.preedit.clear();
+                    cx.cancel_timer(BLINK_TIMER);
                 }
                 if *on {
-                    let now = cx.now();
-                    cx.state::<EditorState>().next_blink = Some(now + BLINK);
-                    cx.request_tick(BLINK);
+                    cx.set_timer(BLINK_TIMER, BLINK);
                     let caret = self.caret.unwrap_or(Rect::new(self.text_x, 4.0, self.text_x + 2.0, 20.0));
                     cx.set_text_input(true, Some(caret));
                 }
@@ -1326,31 +1417,6 @@ impl Widget for EditorWidget {
                 cx.relayout();
                 cx.invalidate();
                 Status::Ignored
-            }
-            Event::Tick => {
-                let now = cx.now();
-                // The position bar goes once scrolling has stopped a while.
-                let st = cx.state::<EditorState>();
-                if st.bar_until.is_some_and(|t| now >= t) {
-                    st.bar_until = None;
-                    cx.invalidate_rect(self.bar_strip());
-                }
-                // The caret blinks on its own ticks, not the bar's.
-                let st = cx.state::<EditorState>();
-                let blink_due = st.next_blink.is_none_or(|b| now + Duration::from_millis(10) >= b);
-                if st.focused && blink_due {
-                    st.next_blink = Some(now + BLINK);
-                    if cx.theme().motion() {
-                        let st = cx.state::<EditorState>();
-                        st.blink_off = !st.blink_off;
-                    }
-                    if let Some(c) = self.caret {
-                        cx.invalidate_rect(c.inflate(1.0, 1.0));
-                        cx.set_text_input(true, Some(c));
-                    }
-                    cx.request_tick(BLINK);
-                }
-                Status::Handled
             }
             _ => Status::Ignored,
         }

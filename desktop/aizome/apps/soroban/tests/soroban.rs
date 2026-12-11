@@ -197,6 +197,24 @@ fn the_tape_recalls_copies_and_saves() {
 }
 
 #[test]
+fn the_tape_scrollbar_clicks_and_drags_without_recalling() {
+    let mut h = harness();
+    let w = h.window();
+    for i in 1..=24 {
+        h.type_text(w, &format!("{i}+100\n"));
+    }
+    assert_eq!(display(&h).0, "124");
+    let list = h.find_id(w, "tape-list").expect("the tape");
+    // Tape auto-scrolls to the bottom; clicking the top of its right-edge scrollbar
+    // scrolls to the earliest entries without recalling any row into the display.
+    h.click(w, aizome_kit::Point::new(list.x1 - 4.0, list.y0 + 10.0));
+    assert_eq!(display(&h).0, "124", "clicking tape scrollbar must not recall an entry");
+    // Clicking the top visible row now recalls one of the earliest entries (1 + 100 = 101).
+    h.click(w, aizome_kit::Point::new(list.x0 + list.width() / 2.0, list.y0 + 20.0));
+    assert_eq!(display(&h).0, "101", "expected earliest tape entry at top after scrollbar click");
+}
+
+#[test]
 fn state_survives_a_restart() {
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("soroban-state");
     let _ = std::fs::remove_dir_all(&dir);
