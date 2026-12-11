@@ -58,6 +58,7 @@ let
 in
 pkgs.testers.runNixOSTest {
   name = "sekka-session-environment";
+  nodeDefaults = ./vm-explicit-display.nix;
   globalTimeout = 1200;
   enableOCR = true;
   node.pkgsReadOnly = false;

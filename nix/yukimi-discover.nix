@@ -20,6 +20,7 @@ let
 in
 pkgs.testers.runNixOSTest {
   name = "yukimi-discover";
+  nodeDefaults = ./vm-explicit-display.nix;
   globalTimeout = 2400;
   # Sekka's desktop module adds its Hyprland fixes as Nixpkgs overlays.
   node.pkgsReadOnly = false;

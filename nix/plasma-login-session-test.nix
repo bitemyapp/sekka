@@ -35,6 +35,7 @@ let
 in
 pkgs.testers.runNixOSTest {
   name = "sekka-plasma-login-session";
+  nodeDefaults = ./vm-explicit-display.nix;
   globalTimeout = 900;
   enableOCR = true;
   node.pkgsReadOnly = false;
