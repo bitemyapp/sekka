@@ -149,7 +149,10 @@ in
     # A system has one Steam, the one `programs.steam` builds. The catalog's
     # plain package beside it wins every file: the module's is then built on
     # each machine and linked nowhere, so the binary cache never has it.
-    assert steams all.config == [ (toString all.config.programs.steam.package) ];
+    assert
+      steams all.config == lib.optional specialArgs.applicationPkgs.stdenv.hostPlatform.isx86_64 (
+        toString all.config.programs.steam.package
+      );
     # The media list each preloaded application's packages as the system
     # they carry installs them.
     assert lib.all (package: builtins.elem (toString package) carried) (
