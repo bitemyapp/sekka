@@ -226,7 +226,9 @@ def run(command, out_link=None, tmp=None):
         # wx has 64 GiB per slot. The QN10's one 20 GiB slot shares the
         # machine with its desktop and its Nix daemon allows two builds.
         if platform.machine() == "aarch64":
-            workers, worker_mib, jobs, heap_mib = 2, 2048, 2, 512
+            # nix-eval-jobs gives active workers a shared budget. The catalog
+            # platform check alone needs nearly 6 GiB on the QN10.
+            workers, worker_mib, jobs, heap_mib = 2, 4096, 2, 512
         else:
             workers, worker_mib, jobs, heap_mib = 12, 4096, 16, 2048
         argv = ["nix-fast-build", "--nix", shutil.which("nix") or "nix",
