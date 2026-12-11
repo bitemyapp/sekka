@@ -312,6 +312,8 @@ pub struct Bluetooth {
     /// LE privacy; none where Aizome doesn't choose it. The sample's
     /// changes only here.
     privacy: Option<Status>,
+    /// The adapter power switch is changing (mutually gated with `restarting`).
+    power_busy: bool,
     /// The switch's change is being kept.
     privacy_busy: bool,
     /// Bluetooth is restarting from here.
@@ -349,6 +351,7 @@ impl Default for Bluetooth {
             discovering_adapters: HashSet::new(),
             discoverable_adapters: HashSet::new(),
             pinned: None,
+            power_busy: false,
             agent_generation: None,
             seen_generation: 0,
             showing: false,
@@ -759,19 +762,27 @@ impl Pane for Bluetooth {
     fn update(&mut self, msg: Msg, cx: &mut PaneCx<Msg>) {
         match msg {
             Msg::Power(on) => {
+                if self.power_busy || self.restarting {
+                    return;
+                }
                 let Some(a) = self.adapter() else { return };
                 self.pinned = Some(a.path.clone());
+                self.power_busy = true;
                 let t = self.bt.set_powered(&a.path, on);
                 cx.wait(t, move |r| Msg::Powered(on, r));
             }
-            Msg::Powered(on, result) => match result {
-                // On now: look for devices, and be found.
-                Ok(()) if on => self.look(cx),
-                Ok(()) => {}
-                Err(e) => {
-                    cx.failed(if on { "Couldn't turn Bluetooth on" } else { "Couldn't turn Bluetooth off" }, reason(&e))
+            Msg::Powered(on, result) => {
+                self.power_busy = false;
+                match result {
+                    // On now: look for devices, and be found.
+                    Ok(()) if on => self.look(cx),
+                    Ok(()) => {}
+                    Err(e) => cx.failed(
+                        if on { "Couldn't turn Bluetooth on" } else { "Couldn't turn Bluetooth off" },
+                        reason(&e),
+                    ),
                 }
-            },
+            }
             Msg::NameText(t) => self.name = Some(t),
             Msg::Rename => {
                 let (Some(a), Some(name)) = (self.adapter(), self.name.take()) else { return };
@@ -962,7 +973,7 @@ impl Pane for Bluetooth {
                 }
             }
             Msg::Restart => {
-                if self.privacy_busy || self.restarting {
+                if self.privacy_busy || self.restarting || self.power_busy {
                     return;
                 }
                 self.restarting_turns_on = self.privacy.as_ref().is_some_and(Status::restart_turns_on);
@@ -1095,7 +1106,7 @@ impl Pane for Bluetooth {
                             button("Restart Bluetooth")
                                 .primary()
                                 .on_press(Msg::Restart)
-                                .enabled(!self.privacy_busy && !self.restarting),
+                                .enabled(!self.privacy_busy && !self.restarting && !self.power_busy),
                         )],
                     ));
                 }
@@ -1119,10 +1130,15 @@ impl Pane for Bluetooth {
             )]);
         };
         let on = adapter.powered;
+        let hard_blocked = adapter.hard_blocked
+            || matches!(&self.bt, Bt::Live(b) if adapter.blocked() && b.is_hard_blocked(&adapter.path));
         let mut sections: Vec<Element<Msg>> = Vec::new();
-        // (Blocked or not: the switch itself blocks the adapter's radio
-        // when it turns it off, and unblocks it to turn it on.)
-        let detail = if !on {
+        // Plain "Off" covers Aizome's own soft rfkill block (which the switch
+        // lifts itself); preserve a clear explanation when a physical hardware
+        // switch (`hard=1`) keeps the radio off.
+        let detail = if !on && hard_blocked {
+            "Off: a hardware radio switch keeps it off".to_owned()
+        } else if !on {
             "Off".to_owned()
         } else if adapter.discoverable {
             format!("Discoverable as “{}” while this pane is open", adapter.alias)
@@ -1134,10 +1150,13 @@ impl Pane for Bluetooth {
             sections.push(vcx.section("", vec![restart_card(self, &state, s)]));
         }
         let mut rows = vec![
-            form::row("Bluetooth", toggle(on).on_toggle(Msg::Power))
-                .leading(tile(Icon::Bluetooth, Tile::Ai, 24.0))
-                .detail(detail)
-                .entry("bluetooth"),
+            form::row(
+                "Bluetooth",
+                toggle(on).on_toggle(Msg::Power).enabled(!hard_blocked && !self.power_busy && !self.restarting),
+            )
+            .leading(tile(Icon::Bluetooth, Tile::Ai, 24.0))
+            .detail(detail)
+            .entry("bluetooth"),
             form::row(
                 "Name",
                 text_field(&name)
@@ -1291,7 +1310,7 @@ fn privacy_row(p: &Bluetooth, s: &Status) -> Row<Msg> {
 fn restart_card(p: &Bluetooth, state: &BluetoothState, s: &Status) -> Row<Msg> {
     let turns_on = s.restart_turns_on();
     let (title, body) = restart_words(state, s);
-    let can_act = !p.privacy_busy && !p.restarting;
+    let can_act = !p.privacy_busy && !p.restarting && !p.power_busy;
     let action: Element<Msg> = if p.restarting {
         spinner(14.0)
     } else if turns_on {
@@ -1626,6 +1645,7 @@ pub fn sample() -> BluetoothState {
         alias: "kohaku".into(),
         powered: true,
         power_state: "on".into(),
+        hard_blocked: false,
         discoverable: true,
         discoverable_timeout: 0,
         pairable: true,

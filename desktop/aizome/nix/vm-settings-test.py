@@ -1802,10 +1802,18 @@ def controller_switch(mac):
 @part("Restart: Bluetooth switched off is still off after airplane mode and after a restart; its switch brings it back")
 def bluetooth_stays_off():
     def switch_off_the_one_shown():
+        before = bluetooth_powered()
         S.open("bluetooth")
-        mac = until("the pane's controller", lambda: controller_named(S.wait(name="bluetooth-name").get("value")))
-        S.click(S.control("bluetooth", "bluetooth", role="switch"))
-        until("powered off", lambda: "Powered: no" in machine.succeed(f"bluetoothctl show {mac}"))
+        S.wait(name="bluetooth-name")
+        switch = S.control("bluetooth", "bluetooth", role="switch")
+        assert switch.get("checked") is True, switch
+        S.click(switch)
+        mac = until(
+            "the shown controller powered off",
+            lambda: (lambda off_now: off_now[0] if len(off_now) == 1 else None)(
+                [m for m, powered in bluetooth_powered().items() if before.get(m) and not powered]
+            ),
+        )
         # Its own radio switch keeps it off: BlueZ switches every controller
         # that isn't blocked on again when it starts.
         until("its radio switch blocked", lambda: bluetooth_switches().get(controller_switch(mac)))
@@ -1813,11 +1821,34 @@ def bluetooth_stays_off():
         return mac
 
     until("both controllers on", lambda: len(bluetooth_powered()) == 2 and all(bluetooth_powered().values()))
+    both = sorted(bluetooth_powered())
+    assert len(both) == 2, both
     first = switch_off_the_one_shown()
+    other = [m for m in both if m != first][0]
+    expected_mixed = {first: False, other: True}
     until("BlueZ to say why", lambda: "PowerState: off-blocked" in machine.succeed(f"bluetoothctl show {first}"))
     # The other controller's switch is left alone.
     assert sum(bluetooth_switches().values()) == 1, bluetooth_switches()
-    assert bluetooth_powered() == {m: m != first for m in bluetooth_powered()}, bluetooth_powered()
+    assert bluetooth_powered() == expected_mixed, bluetooth_powered()
+
+    # Invoking #445's Restart Bluetooth while one controller is off must keep
+    # the blocked controller off and resume discovery only on the powered one.
+    S.open("bluetooth")
+    pid = bluetoothd_pid()
+    S.click(S.control("bluetooth", "privacy", role="switch"))
+    S.wait(text="Restart Bluetooth to change its privacy")
+    S.press("Restart Bluetooth")
+    until("bluetoothd restarted", lambda: bluetoothd_pid() not in (pid, "0"), timeout=30)
+    S.gone("the restart card", text="Restart Bluetooth to change its privacy", timeout=30)
+    until("mixed state preserved after restart", lambda: bluetooth_powered() == expected_mixed, timeout=30)
+    until("discovery resumed on powered controller", lambda: "Discovering: yes" in machine.succeed(f"bluetoothctl show {other}"), timeout=30)
+    first_info = machine.succeed(f"bluetoothctl show {first}")
+    assert "Powered: no" in first_info and "Discovering: no" in first_info, first_info
+    assert bluetooth_switches() == {
+        controller_switch(first): True,
+        controller_switch(other): False,
+    }, bluetooth_switches()
+    S.quit()
 
     # Airplane mode on and off: the Bluetooth that was on comes back, the
     # controller switched off stays off (BlueZ would switch on whatever is
@@ -1827,17 +1858,20 @@ def bluetooth_stays_off():
     until("every radio off", lambda: "unblocked" not in machine.succeed("rfkill -n -o SOFT"))
     S.click(S.control("network", "airplane", role="switch"))
     until("Wi-Fi on", lambda: "enabled" in machine.succeed("nmcli radio wifi"))
-    until("the other controller back on", lambda: bluetooth_powered() == {m: m != first for m in bluetooth_powered()})
+    until("the other controller back on", lambda: bluetooth_powered() == expected_mixed)
     time.sleep(3)
-    assert bluetooth_powered() == {m: m != first for m in bluetooth_powered()}, bluetooth_powered()
-    assert bluetooth_switches() == {h: h == controller_switch(first) for h in bluetooth_switches()}, bluetooth_switches()
+    assert bluetooth_powered() == expected_mixed, bluetooth_powered()
+    assert bluetooth_switches() == {
+        controller_switch(first): True,
+        controller_switch(other): False,
+    }, bluetooth_switches()
     S.quit()
 
     # The other one off too (the pane shows the first that's on), so that
     # what the restart must keep doesn't depend on which state file a
     # virtual controller's switch gets.
     second = switch_off_the_one_shown()
-    assert second != first, (first, second)
+    assert second == other, (first, second, other)
     assert all(bluetooth_switches().values()), bluetooth_switches()
     # systemd-rfkill saves what it saw once the switches have been quiet
     # for five seconds.
@@ -1866,13 +1900,26 @@ def bluetooth_stays_off():
     assert bluetooth_powered() == off, bluetooth_powered()
     assert all(bluetooth_switches().values()), bluetooth_switches()
 
-    # The switch brings Bluetooth back: it unblocks every Bluetooth radio.
+    # The switch brings back ONLY the shown controller, leaving the other
+    # independently disabled controller blocked.
     S.open("bluetooth")
+    S.wait(name="bluetooth-name")
     switch = S.control("bluetooth", "bluetooth", role="switch")
     assert switch.get("checked") is False, switch
     S.click(switch)
-    until("both controllers on", lambda: bluetooth_powered() == {m: True for m in off})
-    assert not any(bluetooth_switches().values()), bluetooth_switches()
+    turned_on = until(
+        "only the shown controller on",
+        lambda: (lambda on: on[0] if len(on) == 1 else None)(
+            [m for m, powered in bluetooth_powered().items() if powered]
+        ),
+    )
+    still_off = [m for m in both if m != turned_on][0]
+    time.sleep(2)
+    assert bluetooth_powered() == {turned_on: True, still_off: False}, bluetooth_powered()
+    assert bluetooth_switches() == {
+        controller_switch(turned_on): False,
+        controller_switch(still_off): True,
+    }, bluetooth_switches()
     S.quit()
 
 

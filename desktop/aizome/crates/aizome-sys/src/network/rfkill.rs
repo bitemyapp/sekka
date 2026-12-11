@@ -100,24 +100,70 @@ pub(crate) fn send(device: &Path, events: &[[u8; EVENT_SIZE]]) -> Result<()> {
 /// The rfkill type of Bluetooth radios.
 pub(crate) const TYPE_BLUETOOTH: u8 = 2;
 
-/// Block or unblock every radio of one type (`TYPE_BLUETOOTH`).
-pub(crate) fn block_type(device: &Path, kind: u8, blocked: bool) -> Result<()> {
+/// Every Linux `RFKILL_TYPE_*` except `ALL` (0) and `BLUETOOTH` (2):
+/// WLAN (1), UWB (3), WIMAX (4), WWAN (5), GPS (6), FM (7), NFC (8).
+pub(crate) const NON_BT_TYPES: [u8; 7] = [1, 3, 4, 5, 6, 7, 8];
+
+/// The event that blocks or unblocks every radio of one type (`TYPE_BLUETOOTH`).
+pub(crate) fn block_type_event(kind: u8, blocked: bool) -> [u8; EVENT_SIZE] {
     let mut event = block_all_event(blocked);
     event[4] = kind;
-    send(device, &[event])
+    event
+}
+
+/// One rfkill switch as read from `/sys/class/rfkill/rfkillN`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SysfsRadio {
+    pub name: String,
+    pub radio: Radio,
+    /// Stable parent device path (e.g. a USB/PCI device path under
+    /// `/sys/devices/...`, excluding `/sys/devices/virtual`), when available.
+    pub device_path: Option<String>,
+    /// Optional controller address if exposed under `rfkillN/device/address`.
+    pub address: Option<String>,
+}
+
+/// Whether an rfkill switch name identifies a specific Bluetooth HCI
+/// controller (`hci0`, `hci1`, …) rather than a platform-wide switch.
+pub(crate) fn is_hci_name(name: &str) -> bool {
+    name.strip_prefix("hci").is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn stable_device_path(rfkill_dir: &Path) -> Option<String> {
+    let canonical = std::fs::canonicalize(rfkill_dir.join("device")).ok()?;
+    let mut path = canonical.as_path();
+    // For Bluetooth controllers (`.../usb1/1-2/1-2:1.0/bluetooth/hci0`),
+    // strip the dynamic `bluetooth/hciN` tail so re-enumeration keeps the
+    // physical bus path stable.
+    if path.file_name().and_then(|n| n.to_str()).is_some_and(is_hci_name)
+        && path.parent().and_then(|p| p.file_name()).and_then(|n| n.to_str()) == Some("bluetooth")
+        && let Some(bus_dev) = path.parent().and_then(Path::parent)
+    {
+        path = bus_dev;
+    }
+    let display = path.to_string_lossy();
+    if display == "/sys/devices/virtual" || display.starts_with("/sys/devices/virtual/") {
+        return None;
+    }
+    Some(display.into_owned())
 }
 
 /// The radios, from sysfs (`rfkillN/{index,type,soft,hard}`).
 pub(crate) fn read_sysfs(root: &Path) -> Vec<Radio> {
-    read_sysfs_named(root).into_iter().map(|(_, radio)| radio).collect()
+    read_sysfs_detailed(root).into_iter().map(|entry| entry.radio).collect()
 }
 
 /// The radios with the kernel's names for them (`rfkillN/name`: `phy0`,
 /// and `hci0` for a Bluetooth controller's own switch), from sysfs.
 pub(crate) fn read_sysfs_named(root: &Path) -> Vec<(String, Radio)> {
+    read_sysfs_detailed(root).into_iter().map(|entry| (entry.name, entry.radio)).collect()
+}
+
+/// The radios with names and stable sysfs device identity from `/sys/class/rfkill`.
+pub(crate) fn read_sysfs_detailed(root: &Path) -> Vec<SysfsRadio> {
     let Ok(entries) = std::fs::read_dir(root) else { return Vec::new() };
     let read = |dir: &Path, name: &str| std::fs::read_to_string(dir.join(name)).unwrap_or_default();
-    let mut radios: Vec<(String, Radio)> = entries
+    let mut radios: Vec<SysfsRadio> = entries
         .flatten()
         .filter_map(|entry| {
             let dir = entry.path();
@@ -139,10 +185,19 @@ pub(crate) fn read_sysfs_named(root: &Path) -> Vec<(String, Radio)> {
                 soft_blocked: read(&dir, "soft").trim() == "1",
                 hard_blocked: read(&dir, "hard").trim() == "1",
             };
-            Some((read(&dir, "name").trim().to_owned(), radio))
+            let address = std::fs::read_to_string(dir.join("device/address"))
+                .ok()
+                .map(|s| s.trim().to_ascii_uppercase())
+                .filter(|s| !s.is_empty());
+            Some(SysfsRadio {
+                name: read(&dir, "name").trim().to_owned(),
+                radio,
+                device_path: stable_device_path(&dir),
+                address,
+            })
         })
         .collect();
-    radios.sort_by_key(|(_, r)| r.index);
+    radios.sort_by_key(|entry| entry.radio.index);
     radios
 }
 

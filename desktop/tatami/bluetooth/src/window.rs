@@ -5,7 +5,7 @@
 use crate::{
     agent,
     bluez::{self, Bluez},
-    model::{self, ADAPTER, DEVICE, Device, Snapshot},
+    model::{self, DEVICE, Device, Snapshot},
 };
 use adw::prelude::*;
 use glib::variant::ToVariant;
@@ -43,6 +43,7 @@ pub struct Ui {
     closing: Cell<bool>,
     revision: Cell<u64>,
     pairing_cancelled: Cell<bool>,
+    rfkill: RefCell<Option<(std::path::PathBuf, std::path::PathBuf)>>,
 }
 
 struct DeviceRow {
@@ -112,7 +113,11 @@ fn watch(ui: &Rc<Ui>, connection: &gio::DBusConnection) {
             let Some(ui) = appeared.upgrade().filter(|ui| !ui.closing.get()) else {
                 return;
             };
-            *ui.backend.borrow_mut() = Some(Rc::new(Bluez::new(connection, owner)));
+            let backend = match ui.rfkill.borrow().clone() {
+                Some((dev, sysfs)) => Bluez::with_rfkill(connection, owner, dev, sysfs),
+                None => Bluez::new(connection, owner),
+            };
+            *ui.backend.borrow_mut() = Some(Rc::new(backend));
             ui.status.set_text("Loading Bluetooth devices…");
             refresh(&ui);
         },
@@ -246,6 +251,7 @@ fn build(app: &adw::Application) -> Rc<Ui> {
         closing: Cell::new(false),
         revision: Cell::new(0),
         pairing_cancelled: Cell::new(false),
+        rfkill: RefCell::new(None),
     });
     let weak = Rc::downgrade(&ui);
     ui.power.connect_active_notify(move |switch| {
@@ -256,7 +262,7 @@ fn build(app: &adw::Application) -> Rc<Ui> {
         if let Some(a) = adapter {
             act(
                 &ui,
-                Action::Set(a.path, ADAPTER, "Powered", switch.is_active().to_variant()),
+                Action::Power(a.path, switch.is_active()),
                 "Changing Bluetooth power…",
             );
         }
@@ -616,6 +622,7 @@ fn device_row(ui: &Rc<Ui>, device: &Device) -> DeviceRow {
 #[derive(Clone)]
 enum Action {
     Device(String, &'static str),
+    Power(String, bool),
     Set(String, &'static str, &'static str, glib::Variant),
     Forget(String, String),
 }
@@ -660,6 +667,7 @@ fn act(ui: &Rc<Ui>, action: Action, message: &str) {
                     }
                     Ok(())
                 }
+                Action::Power(path, on) => backend.set_powered(path, *on).await,
                 Action::Set(path, interface, property, value) => {
                     backend.set(path, interface, property, value.clone()).await
                 }

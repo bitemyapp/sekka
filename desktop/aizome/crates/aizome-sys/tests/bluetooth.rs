@@ -56,6 +56,8 @@ struct Adapter {
     powered: bool,
     alias: String,
     discovering: bool,
+    /// Optional artificial delay in `set_powered` (ordering/race tests).
+    delay: std::time::Duration,
     /// The test's `/dev/rfkill`, and what it held each time `Powered` was
     /// set: what had been written to the radio switches by then.
     rfkill: PathBuf,
@@ -77,6 +79,9 @@ impl Adapter {
     }
     #[zbus(property)]
     fn set_powered(&mut self, on: bool) {
+        if !self.delay.is_zero() {
+            std::thread::sleep(self.delay);
+        }
         self.powered_with.lock().unwrap().push((on, std::fs::read(&self.rfkill).unwrap_or_default()));
         self.powered = on;
     }
@@ -318,6 +323,20 @@ impl Switches {
     fn show_blocked(&self, blocked: bool) {
         std::fs::write(self.dir.join("sys/rfkill7/soft"), if blocked { "1\n" } else { "0\n" }).unwrap();
     }
+
+    fn add_switch(&self, index: u32, name: &str, soft: bool, hard: bool) {
+        let switch = self.dir.join(format!("sys/rfkill{index}"));
+        std::fs::create_dir_all(&switch).unwrap();
+        for (file, value) in [
+            ("index", index.to_string()),
+            ("name", name.into()),
+            ("type", "bluetooth".into()),
+            ("soft", if soft { "1".into() } else { "0".into() }),
+            ("hard", if hard { "1".into() } else { "0".into() }),
+        ] {
+            std::fs::write(switch.join(file), format!("{value}\n")).unwrap();
+        }
+    }
 }
 
 impl Drop for Switches {
@@ -486,15 +505,27 @@ fn a_blocked_adapter_is_unblocked_before_powering_on() {
         .unwrap();
     let rfkill = std::env::temp_dir().join(format!("aizome-sys-bt-rfkill-{}", std::process::id()));
     std::fs::write(&rfkill, b"").unwrap();
-    // (No sysfs here: BlueZ alone says the adapter is blocked.)
+    // Missing sysfs switch must NEVER fall back to blanket CHANGE_ALL (which
+    // would unblock unrelated disabled controllers).
     let bt = Bluetooth::with_bus(bus.bus(), Wake::none()).with_rfkill(rfkill.clone(), rfkill.with_extension("sys"));
     assert!(eventually(|| bt.snapshot().default_adapter().is_some_and(|a| a.blocked())));
     bt.set_powered(ADAPTER, true).wait().unwrap();
     let written = std::fs::read(&rfkill).unwrap();
     std::fs::remove_file(&rfkill).unwrap();
-    // struct rfkill_event { idx 0, type BLUETOOTH, op CHANGE_ALL, soft 0, hard 0 }
-    assert_eq!(written, [0, 0, 0, 0, 2, 3, 0, 0]);
+    assert!(written.is_empty(), "missing sysfs switch triggered blanket rfkill write: {written:?}");
     assert!(eventually(|| bt.snapshot().powered()));
+
+    // With a hard-blocked laptop-internal switch (`tpacpi_bluetooth_sw`) AND
+    // another disabled controller (`hci1`), turning on `hci0` must neither be
+    // rejected as hard-blocked nor touch the other switches.
+    let switches = Switches::new("tpacpi-usb");
+    switches.show_blocked(true);
+    switches.add_switch(8, "hci1", true, false);
+    switches.add_switch(9, "tpacpi_bluetooth_sw", false, true);
+    let bt = Bluetooth::with_bus(bus.bus(), Wake::none()).with_rfkill(switches.device(), switches.sysfs());
+    assert!(!bt.is_hard_blocked(ADAPTER), "unrelated platform switch marked USB hci0 hard-blocked");
+    bt.set_powered(ADAPTER, true).wait().unwrap();
+    assert_eq!(switches.written(), [&7u32.to_ne_bytes()[..], &[2, 2, 0, 0]].concat());
 }
 
 /// BlueZ switches every adapter on when it starts and keeps no record of
@@ -535,17 +566,175 @@ fn switching_off_blocks_the_adapters_radio_switch_and_on_unblocks_it_first() {
     assert_eq!(*powered_with.lock().unwrap(), [(false, vec![])]);
     assert!(eventually(|| !bt.snapshot().powered()));
 
-    // The kernel shows the block at once; BlueZ's `off-blocked` comes a
-    // moment later (never, from this fake).
+    // Add a second independently blocked controller (`hci1`, index 8) and
+    // verify turning `hci0` back on unblocks ONLY index 7 (never CHANGE_ALL).
     switches.show_blocked(true);
+    switches.add_switch(8, "hci1", true, false);
     assert!(!bt.snapshot().default_adapter().unwrap().blocked());
     bt.set_powered(ADAPTER, true).wait().unwrap();
-    // struct rfkill_event { idx 0, type BLUETOOTH, op CHANGE_ALL, soft 0, hard 0 },
-    // there by the time BlueZ was asked.
-    let unblock = vec![0, 0, 0, 0, 2, 3, 0, 0];
+    // struct rfkill_event { idx 7, type BLUETOOTH, op CHANGE, soft 0, hard 0 },
+    // there by the time BlueZ was asked; index 8 (hci1) is untouched.
+    let unblock = [&7u32.to_ne_bytes()[..], &[2, 2, 0, 0]].concat();
     assert_eq!(switches.written(), unblock);
     assert_eq!(powered_with.lock().unwrap().last(), Some(&(true, unblock)));
     assert!(eventually(|| bt.snapshot().powered()));
+}
+
+/// Rapid power toggles serialize through AdapterQueue so an earlier Off cannot
+/// overtake a later On (and vice versa), leaving the adapter in the last
+/// requested state.
+#[test]
+fn power_toggles_serialize_in_both_orders_with_delayed_bluez() {
+    let bus = test_bus!();
+    let switches = Switches::new("serialized-power");
+    let powered_with = PoweredWith::default();
+    let adapter = Adapter {
+        powered: true,
+        alias: "ganymede".into(),
+        delay: std::time::Duration::from_millis(80),
+        rfkill: switches.device(),
+        powered_with: powered_with.clone(),
+        ..Adapter::default()
+    };
+    let _fake = bus
+        .builder()
+        .name("org.bluez")
+        .unwrap()
+        .serve_at("/", zbus::fdo::ObjectManager)
+        .unwrap()
+        .serve_at(ADAPTER, adapter)
+        .unwrap()
+        .build()
+        .unwrap();
+    let bt = Bluetooth::with_bus(bus.bus(), Wake::none()).with_rfkill(switches.device(), switches.sysfs());
+    assert!(eventually(|| bt.snapshot().powered()));
+
+    // Off then On: Off finishes completely before On begins.
+    let off = bt.set_powered(ADAPTER, false);
+    let on = bt.set_powered(ADAPTER, true);
+    off.wait().unwrap();
+    on.wait().unwrap();
+    assert!(eventually(|| bt.snapshot().powered()));
+
+    // On then Off: On finishes completely before Off begins.
+    let on2 = bt.set_powered(ADAPTER, true);
+    let off2 = bt.set_powered(ADAPTER, false);
+    on2.wait().unwrap();
+    off2.wait().unwrap();
+    assert!(eventually(|| !bt.snapshot().powered()));
+    let seq: Vec<bool> = powered_with.lock().unwrap().iter().map(|(v, _)| *v).collect();
+    assert_eq!(seq, [false, true, true, false]);
+}
+
+/// `Busy` on `Powered=true` does not blindly return Ok: a pending power-down
+/// that settles to `off` retries and powers on, while a subsequent failure
+/// propagates the error.
+#[test]
+fn busy_retries_after_settling_off_and_propagates_real_failure() {
+    use futures_lite::StreamExt;
+    use zbus::message::Type;
+    use zbus::names::ErrorName;
+
+    let bus = test_bus!();
+    let switches = Switches::new("busy-retry");
+    // BlueZ reports `(Powered=true, PowerState="on-disabling")` while powering
+    // down; `ensure_powered_on` must NOT treat `Powered=true` as success until
+    // PowerState settles to `"off"` and the retry turns it back `"on"`.
+    let plan: Arc<Mutex<Vec<Result<(), &'static str>>>> = Arc::new(Mutex::new(vec![Err("Busy"), Ok(())]));
+    let state = Arc::new(Mutex::new((true, "on-disabling".to_owned())));
+    let fake_conn = bus.builder().name("org.bluez").unwrap().build().unwrap();
+    let async_conn = fake_conn.inner().clone();
+    let mut stream = zbus::MessageStream::from(&async_conn);
+    let p_srv = plan.clone();
+    let s_srv = state.clone();
+    // Raw Properties responder so we can send exact `org.bluez.Error.Busy`
+    // and `org.bluez.Error.Failed` wire errors on `Properties.Set`.
+    let server = std::thread::spawn(move || {
+        zbus::block_on(async move {
+            while let Some(Ok(msg)) = stream.next().await {
+                let hdr = msg.header();
+                if hdr.message_type() != Type::MethodCall {
+                    continue;
+                }
+                let member = hdr.member().map(|m| m.as_str()).unwrap_or("");
+                match member {
+                    "Stop" => {
+                        let _ = async_conn.reply(&hdr, &()).await;
+                        break;
+                    }
+                    "GetManagedObjects" => {
+                        let empty: std::collections::HashMap<
+                            OwnedObjectPath,
+                            std::collections::HashMap<
+                                String,
+                                std::collections::HashMap<String, zbus::zvariant::OwnedValue>,
+                            >,
+                        > = std::collections::HashMap::new();
+                        let _ = async_conn.reply(&hdr, &empty).await;
+                    }
+                    "Get" => {
+                        let Ok((_iface, prop)) = msg.body().deserialize::<(String, String)>() else { continue };
+                        let (powered, st) = s_srv.lock().unwrap().clone();
+                        let val: zbus::zvariant::OwnedValue = match prop.as_str() {
+                            "Powered" => zbus::zvariant::Value::from(powered).try_into().unwrap(),
+                            _ => zbus::zvariant::Value::from(st).try_into().unwrap(),
+                        };
+                        let _ = async_conn.reply(&hdr, &val).await;
+                    }
+                    "Set" => {
+                        let Ok((_iface, _prop, val)) =
+                            msg.body().deserialize::<(String, String, zbus::zvariant::OwnedValue)>()
+                        else {
+                            continue;
+                        };
+                        let on = bool::try_from(val).unwrap_or(false);
+                        let next = {
+                            let mut q = p_srv.lock().unwrap();
+                            if q.is_empty() { Ok(()) } else { q.remove(0) }
+                        };
+                        match next {
+                            Ok(()) => {
+                                *s_srv.lock().unwrap() = (on, if on { "on".into() } else { "off".into() });
+                                let _ = async_conn.reply(&hdr, &()).await;
+                            }
+                            Err("Busy") => {
+                                let name = ErrorName::try_from("org.bluez.Error.Busy").unwrap();
+                                let _ = async_conn.reply_error(&hdr, name, &("In progress",)).await;
+                            }
+                            Err(other) => {
+                                let name = ErrorName::try_from("org.bluez.Error.Failed").unwrap();
+                                let _ = async_conn.reply_error(&hdr, name, &(other,)).await;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        });
+    });
+
+    let bt = Bluetooth::with_bus(bus.bus(), Wake::none()).with_rfkill(switches.device(), switches.sysfs());
+
+    // Transition from `(true, "on-disabling")` to `(false, "off")` after 80ms;
+    // the retry must then power it back to `(true, "on")`.
+    let st = state.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        *st.lock().unwrap() = (false, "off".into());
+    });
+    bt.set_powered(ADAPTER, true).wait().unwrap();
+    assert_eq!(*state.lock().unwrap(), (true, "on".into()), "adapter must end (true, on) after Busy retry");
+
+    // Now simulate Busy followed by a real firmware failure once settled off.
+    *state.lock().unwrap() = (false, "off".into());
+    *plan.lock().unwrap() = vec![Err("Busy"), Err("Firmware failed")];
+    let err = bt.set_powered(ADAPTER, true).wait();
+    assert!(matches!(err, Err(Error::DBus { ref name, .. }) if name == "org.bluez.Error.Failed"), "{err:?}");
+
+    let stopper = bus.builder().build().unwrap();
+    let _ = stopper.call_method(Some("org.bluez"), "/", Some("org.test.Stop"), "Stop", &());
+    drop(fake_conn);
+    let _ = server.join();
 }
 
 /// Where the radio switch can't be written (no seat's `uaccess`, no rfkill)

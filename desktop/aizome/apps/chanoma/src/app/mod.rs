@@ -351,6 +351,8 @@ pub struct Config {
     pub tv: bool,
     /// Started again after a crash (`watch`): what happened, shown first.
     pub after_crash: Option<String>,
+    /// Override `/dev/rfkill` and `/sys/class/rfkill` for Bluetooth (tests).
+    pub rfkill: Option<(PathBuf, PathBuf)>,
 }
 
 impl Config {
@@ -393,6 +395,7 @@ impl Config {
             drives: true,
             tv: false,
             after_crash: None,
+            rfkill: None,
         }
     }
 }

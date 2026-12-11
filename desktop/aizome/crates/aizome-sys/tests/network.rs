@@ -622,9 +622,9 @@ fn airplane_mode_blocks_every_radio() {
 }
 
 /// BlueZ switches on every adapter that is unblocked, so Bluetooth that was
-/// off before airplane mode (blocked: see `Bluetooth::set_powered`) is
-/// blocked again as airplane mode ends, a restart later too; Bluetooth that
-/// was on comes back.
+/// off before airplane mode (blocked: see `Bluetooth::set_powered`) receives
+/// zero unblock events when airplane mode ends, a restart later or across
+/// reversed USB controller enumeration, and repeated `false` exits are no-ops.
 #[test]
 fn airplane_mode_leaves_bluetooth_off_that_was_off_before() {
     let bus = test_bus!();
@@ -632,21 +632,31 @@ fn airplane_mode_leaves_bluetooth_off_that_was_off_before() {
     let _ = std::fs::remove_dir_all(&dir);
     let device = dir.join("rfkill");
     let sysfs = dir.join("sys");
-    // The switches as the kernel shows them.
-    let show = |index: u32, name: &str, kind: &str, blocked: bool| {
+    let usb_a = dir.join("usb/1-1/bluetooth");
+    let usb_b = dir.join("usb/1-2/bluetooth");
+    std::fs::create_dir_all(usb_a.join("hci0")).unwrap();
+    std::fs::create_dir_all(usb_b.join("hci1")).unwrap();
+    std::fs::create_dir_all(usb_a.join("hci1")).unwrap();
+    std::fs::create_dir_all(usb_b.join("hci0")).unwrap();
+    // The switches as the kernel shows them, with stable physical device symlinks.
+    let show = |index: u32, name: &str, kind: &str, blocked: bool, dev_target: Option<std::path::PathBuf>| {
         let switch = sysfs.join(format!("rfkill{index}"));
+        let _ = std::fs::remove_dir_all(&switch);
         std::fs::create_dir_all(&switch).unwrap();
         let (index, soft) = (index.to_string(), if blocked { "1" } else { "0" });
         for (file, value) in [("index", index.as_str()), ("name", name), ("type", kind), ("soft", soft)] {
             std::fs::write(switch.join(file), format!("{value}\n")).unwrap();
         }
+        if let Some(target) = dev_target {
+            std::os::unix::fs::symlink(target, switch.join("device")).unwrap();
+        }
     };
     let show_all = |wifi: bool, hci0: bool, hci1: bool| {
-        show(0, "phy0", "wlan", wifi);
-        show(3, "hci0", "bluetooth", hci0);
-        show(4, "hci1", "bluetooth", hci1);
+        show(0, "phy0", "wlan", wifi, None);
+        show(3, "hci0", "bluetooth", hci0, Some(usb_a.join("hci0")));
+        show(4, "hci1", "bluetooth", hci1, Some(usb_b.join("hci1")));
     };
-    // Wi-Fi on, hci0 switched off, hci1 on.
+    // Wi-Fi on, hci0 (usb_a) switched off, hci1 (usb_b) on.
     show_all(false, true, false);
     let paths = RadioPaths {
         device: device.clone(),
@@ -661,29 +671,181 @@ fn airplane_mode_leaves_bluetooth_off_that_was_off_before() {
         std::fs::read(&device).unwrap()
     };
     let network = Network::with_bus(bus.bus(), Wake::none(), paths.clone());
-    // struct rfkill_event { idx 0, type ALL, op CHANGE_ALL, soft 1, hard 0 }
-    assert_eq!(switched(&network, true), [0, 0, 0, 0, 0, 3, 1, 0]);
-    assert_eq!(std::fs::read_to_string(&paths.bluetooth_off).unwrap(), "hci0");
+    // When a Bluetooth controller is already off, entry uses per-type blocks
+    // for non-BT radios and per-index blocks for existing BT switches so the
+    // kernel's global Bluetooth default is never poisoned for future hotplug.
+    let non_bt_block: Vec<u8> = [1u8, 3, 4, 5, 6, 7, 8].into_iter().flat_map(|t| [0, 0, 0, 0, t, 3, 1, 0]).collect();
+    let block_hci0 = [&3u32.to_ne_bytes()[..], &[2, 2, 1, 0]].concat();
+    let block_hci1 = [&4u32.to_ne_bytes()[..], &[2, 2, 1, 0]].concat();
+    assert_eq!(switched(&network, true), [&non_bt_block[..], &block_hci0[..], &block_hci1[..]].concat());
+    let saved = std::fs::read_to_string(&paths.bluetooth_off).unwrap();
+    assert!(saved.contains("airplane=1") && saved.contains("usb/1-1"), "{saved}");
     // Asked for again with every radio off: what was off before is kept.
     show_all(true, true, true);
     switched(&network, true);
-    assert_eq!(std::fs::read_to_string(&paths.bluetooth_off).unwrap(), "hci0");
+    assert_eq!(std::fs::read_to_string(&paths.bluetooth_off).unwrap(), saved);
 
-    // The next session's Network, as after a restart in airplane mode.
+    // The next session's Network, after a reboot in airplane mode where USB
+    // controllers enumerated in REVERSE order: usb_b is now hci0 (idx 3) and
+    // usb_a (the one that was off!) is now hci1 (idx 4).
     drop(network);
+    show(0, "phy0", "wlan", true, None);
+    show(3, "hci0", "bluetooth", true, Some(usb_b.join("hci0")));
+    show(4, "hci1", "bluetooth", true, Some(usb_a.join("hci1")));
     std::fs::write(&device, b"").unwrap();
     let network = Network::with_bus(bus.bus(), Wake::none(), paths.clone());
-    // Every radio unblocked and hci0 (index 3) blocked again at once:
-    // { idx 0, type ALL, op CHANGE_ALL, soft 0 }, { idx 3, type BLUETOOTH, op CHANGE, soft 1 }.
-    let unblock_all = [0, 0, 0, 0, 0, 3, 0, 0];
-    assert_eq!(switched(&network, false), [&unblock_all[..], &3u32.to_ne_bytes()[..], &[2, 2, 1, 0]].concat());
+    // Non-BT global defaults are cleared and only usb_b (idx 3, bt=2) receives
+    // an unblock event; usb_a (now hci1, idx 4) receives ZERO unblock events!
+    let non_bt_unblock: Vec<u8> = [1u8, 3, 4, 5, 6, 7, 8].into_iter().flat_map(|t| [0, 0, 0, 0, t, 3, 0, 0]).collect();
+    let unblock_usb_b = [&3u32.to_ne_bytes()[..], &[2, 2, 0, 0]].concat();
+    assert_eq!(switched(&network, false), [&non_bt_unblock[..], &unblock_usb_b[..]].concat());
     assert!(!paths.bluetooth_off.exists());
 
-    // Bluetooth that was on comes back with the rest.
+    // A duplicate `false` exit is a no-op and writes zero events (leaving usb_a off).
+    assert_eq!(switched(&network, false), Vec::<u8>::new());
+
+    // Bluetooth that was on comes back with the rest via symmetric CHANGE_ALL
+    // so newly attached radios start unblocked too.
     show_all(false, false, false);
-    switched(&network, true);
-    assert!(!paths.bluetooth_off.exists());
-    assert_eq!(switched(&network, false), unblock_all);
+    assert_eq!(switched(&network, true), [0, 0, 0, 0, 0, 3, 1, 0]);
+    assert!(paths.bluetooth_off.exists(), "explicit airplane-mode marker must exist even when no BT was off");
+    assert_eq!(switched(&network, false), [0, 0, 0, 0, 0, 3, 0, 0]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Turning Bluetooth on during airplane mode breaks out of airplane mode (and
+/// clears its record), so switching Bluetooth back off does not resurrect the
+/// stale entry record and exiting airplane mode does not unblock Bluetooth.
+/// Also verifies failed record writes abort before blocking radios and failed
+/// rfkill exit keeps the record for retry.
+#[test]
+fn manual_bluetooth_toggle_clears_airplane_record_and_io_failures_never_strand() {
+    use aizome_sys::bluetooth::Bluetooth;
+    use std::os::unix::fs::PermissionsExt;
+
+    let bus = test_bus!();
+    let dir = std::env::temp_dir().join(format!("aizome-sys-airplane-bt-clear-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let device = dir.join("rfkill");
+    let sysfs = dir.join("sys");
+    let usb_a = dir.join("usb/1-1/bluetooth");
+    std::fs::create_dir_all(usb_a.join("hci0")).unwrap();
+    let sw = sysfs.join("rfkill3");
+    std::fs::create_dir_all(&sw).unwrap();
+    for (k, v) in [("index", "3"), ("name", "hci0"), ("type", "bluetooth"), ("soft", "0"), ("hard", "0")] {
+        std::fs::write(sw.join(k), format!("{v}\n")).unwrap();
+    }
+    std::os::unix::fs::symlink(usb_a.join("hci0"), sw.join("device")).unwrap();
+    std::fs::write(&device, b"").unwrap();
+
+    // 1. Enter airplane mode -> turn Bluetooth ON (clears record) -> turn OFF:
+    //    record is gone so calling set_airplane_mode(false) writes nothing.
+    let _bluez = bus
+        .builder()
+        .name("org.bluez")
+        .unwrap()
+        .serve_at("/", zbus::fdo::ObjectManager)
+        .unwrap()
+        .serve_at("/org/bluez/hci0", Adapter { powered: true })
+        .unwrap()
+        .build()
+        .unwrap();
+    let record = dir.join("state/bluetooth-off");
+    let paths = RadioPaths {
+        device: device.clone(),
+        sysfs: sysfs.clone(),
+        fallback: dir.join("airplane"),
+        bluetooth_off: record.clone(),
+    };
+    let network = Network::with_bus(bus.bus(), Wake::none(), paths);
+    let bt = Bluetooth::with_bus(bus.bus(), Wake::none())
+        .with_rfkill(device.clone(), sysfs.clone())
+        .with_airplane_record(record.clone());
+
+    network.set_airplane_mode(true).wait().unwrap();
+    assert!(record.exists());
+    std::fs::write(sw.join("soft"), "1\n").unwrap();
+
+    bt.set_powered("/org/bluez/hci0", true).wait().unwrap();
+    assert!(!record.exists(), "turning Bluetooth on must clear stale airplane-mode record");
+    bt.set_powered("/org/bluez/hci0", false).wait().unwrap();
+    std::fs::write(&device, b"").unwrap();
+    network.set_airplane_mode(false).wait().unwrap();
+    assert!(std::fs::read(&device).unwrap().is_empty(), "stale airplane exit must not unblock Bluetooth");
+
+    // 2. Unwritable state path fails entry BEFORE touching /dev/rfkill.
+    let blocker = dir.join("not-a-dir");
+    std::fs::write(&blocker, b"file").unwrap();
+    let bad_net = Network::with_bus(
+        bus.bus(),
+        Wake::none(),
+        RadioPaths {
+            device: device.clone(),
+            sysfs: sysfs.clone(),
+            fallback: dir.join("fb2"),
+            bluetooth_off: blocker.join("bluetooth-off"),
+        },
+    );
+    std::fs::write(&device, b"").unwrap();
+    assert!(bad_net.set_airplane_mode(true).wait().is_err());
+    assert!(std::fs::read(&device).unwrap().is_empty(), "failed record write still mutated rfkill");
+
+    // 3. Failed rfkill write during exit preserves the record so retry works.
+    network.set_airplane_mode(true).wait().unwrap();
+    assert!(record.exists());
+    std::fs::set_permissions(&device, std::fs::Permissions::from_mode(0o444)).unwrap();
+    if std::fs::OpenOptions::new().write(true).open(&device).is_err() {
+        // Without NM on the bus, fallback also errors; record must survive for retry.
+        assert!(network.set_airplane_mode(false).wait().is_err());
+        assert!(record.exists(), "failed airplane exit deleted record before restoration succeeded");
+        std::fs::set_permissions(&device, std::fs::Permissions::from_mode(0o644)).unwrap();
+        network.set_airplane_mode(false).wait().unwrap();
+        assert!(!record.exists());
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Independently soft-blocking Wi-Fi and Bluetooth must NOT manufacture
+/// airplane mode, so Wi-Fi can be turned back on without clearing Bluetooth's
+/// block.
+#[test]
+fn independent_soft_blocks_do_not_manufacture_airplane_mode() {
+    let bus = test_bus!();
+    let (_fake, _log) = serve(&bus);
+    let dir = std::env::temp_dir().join(format!("aizome-sys-no-bogus-airplane-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let sysfs = dir.join("sys");
+    let device = dir.join("rfkill");
+    std::fs::create_dir_all(&sysfs).unwrap();
+    std::fs::write(&device, b"").unwrap();
+    for (idx, name, kind) in [(0u32, "phy0", "wlan"), (1u32, "hci0", "bluetooth")] {
+        let sw = sysfs.join(format!("rfkill{idx}"));
+        std::fs::create_dir_all(&sw).unwrap();
+        for (k, v) in [
+            ("index", idx.to_string()),
+            ("name", name.into()),
+            ("type", kind.into()),
+            ("soft", "1".into()),
+            ("hard", "0".into()),
+        ] {
+            std::fs::write(sw.join(k), format!("{v}\n")).unwrap();
+        }
+    }
+    let paths = RadioPaths {
+        device: device.clone(),
+        sysfs,
+        fallback: dir.join("airplane"),
+        bluetooth_off: dir.join("state/bluetooth-off"),
+    };
+    let network = Network::with_bus(bus.bus(), Wake::none(), paths);
+    assert!(eventually(|| network.available()));
+    assert!(
+        !network.snapshot().airplane_mode,
+        "independent soft-blocks of Wi-Fi and Bluetooth must not report airplane mode"
+    );
+    // Turning Wi-Fi back on succeeds without touching rfkill Bluetooth block.
+    network.set_wifi_enabled(true).wait().unwrap();
+    assert!(std::fs::read(&device).unwrap().is_empty());
     let _ = std::fs::remove_dir_all(&dir);
 }
 
