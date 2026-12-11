@@ -61,14 +61,20 @@ jobs:
   build:
     needs: trust
     if: needs.trust.outputs.allowed == 'true'
-    runs-on: [self-hosted, linux, x64, sekka-builder]
+    strategy:
+      fail-fast: false
+      matrix:
+        # Only the ARM port exposes both sets of outputs until #458 lands.
+        system: ${{ fromJSON((github.event.pull_request.number || inputs.pr) == 458 && '["x86_64-linux","aarch64-linux"]' || '["x86_64-linux"]') }}
+    runs-on: ${{ fromJSON(matrix.system == 'aarch64-linux' && '["self-hosted","linux","ARM64","sekka-builder-arm64"]' || '["self-hosted","linux","x64","sekka-builder"]') }}
     timeout-minutes: 720
     # No environment, publishing secrets, write token or persisted checkout
     # credentials. The disposable runner executes only an admitted merge SHA.
     permissions:
       contents: read
     env:
-      GC_INITIAL_HEAP_SIZE: "34359738368"
+      CI_SYSTEM: ${{ matrix.system }}
+      GC_INITIAL_HEAP_SIZE: ${{ matrix.system == 'aarch64-linux' && '4294967296' || '34359738368' }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -109,23 +115,34 @@ jobs:
           sparse-checkout-cone-mode: false
       - name: Check the builder
         shell: bash
+        env:
+          EXPECTED_MERGE: ${{ needs.trust.outputs.merge }}
         run: |
           set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_MERGE"
+          test "$(uname -m)-linux" = "$CI_SYSTEM"
           nix --version
           # shellcheck disable=SC2016
           nix build --no-link --impure --print-build-logs --expr '
-            let pkgs = (builtins.getFlake (toString ./.)).inputs.nixpkgs.legacyPackages.x86_64-linux;
+            assert builtins.currentSystem == builtins.getEnv "CI_SYSTEM";
+            let flake = builtins.getFlake ("git+file://" + toString ./. + "?shallow=1");
+                pkgs = flake.inputs.nixpkgs.legacyPackages.${builtins.currentSystem};
             in pkgs.runCommand "kvm-${toString builtins.currentTime}" { requiredSystemFeatures = [ "kvm" ]; } "exec 3<>/dev/kvm && touch $out"
           '
       - name: Build Uta
-        run: python3 "$RUNNER_TEMP/ci-retain.py" pr uta build --no-update-lock-file --print-build-logs .#uta
+        run: python3 "$RUNNER_TEMP/ci-retain.py" pr uta build --no-update-lock-file --print-build-logs ".?shallow=1#packages.$CI_SYSTEM.uta"
       - name: Build and test components
         run: |
           set -euo pipefail
           # Each check builds as soon as it is evaluated, and every check runs
           # even after one fails, so one push reports them all; the passing
           # checks stay rooted for the next push (DEVELOPERS.md).
-          python3 "$RUNNER_TEMP/ci-retain.py" pr checks fast-build --flake .#checks.x86_64-linux
+          checks=".?shallow=1#checks.$CI_SYSTEM"
+          # An empty set can pass both nix-fast-build and an older runner's
+          # nix flake check fallback without building a single component.
+          nix eval --json --no-update-lock-file "$checks" \
+            --apply 'checks: let names = builtins.attrNames checks; in assert names != []; names'
+          python3 "$RUNNER_TEMP/ci-retain.py" pr checks fast-build --flake "$checks"
           git diff --exit-code
 
   result:
