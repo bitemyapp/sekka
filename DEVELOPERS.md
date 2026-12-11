@@ -744,7 +744,8 @@ binds evidence to the exact ARM image output from either build host. After revie
 with its own immutable assets and seven-build retention. The download page and
 Kakehashi's **ARM64 UEFI** choice use that index and download prefix. For a
 local build, put the ISO and its `SHA256SUMS` together and use **Choose a
-file…**. The routine CI ISO build and release dispatch still target the PC.
+file…**. The ARM Actions job builds candidates on the QN10. The tagged
+release workflow targets the PC.
 
 ### Aizome media defaults
 

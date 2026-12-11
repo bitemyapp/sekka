@@ -7,6 +7,7 @@
 }:
 let
   cfg = config.calamares.asusAscentQn10;
+  rc5 = pkgs.linuxPackages_testing.kernel.version == "7.4-rc5";
   patch = name: {
     inherit name;
     patch = ../nix/patches/asus-ascent-qn10/${name}.patch;
@@ -30,11 +31,14 @@ in
     # for RTL8125BP Ethernet, Glymur PCIe/USB GDSCs, QCC2072 Wi-Fi/Bluetooth,
     # v8 eDP/HDMI PHY, DPU/UBWC7, Adreno EL2, and QN10 SCM on top.
     boot.kernelPackages = lib.mkForce pkgs.linuxPackages_testing;
-    boot.kernelPatches =
-      (map patch [
+    boot.kernelPatches = map patch (
+      # The Ethernet and clock fixes are upstream in 7.4-rc6.
+      lib.optionals rc5 [
         "0001-r8169-clear-RxOverflow-before-unmasking-interrupts"
         "0002-clk-qcom-gcc-glymur-use-collapse-voting-for-PCIe-GDSCs"
         "0003-clk-qcom-gcc-glymur-Use-PWRSTS_RET_ON-flag-for-USB-GDSCs"
+      ]
+      ++ [
         "0004-PCI-Match-the-hierarchys-MPS-to-a-devices-MPSS"
         "0005-PCI-Configure-Root-Port-MPS-during-host-probing"
         "0006-PCI-qcom-Disable-halting-feature"
@@ -62,12 +66,11 @@ in
         "0028-drm-msm-adreno-declare-gen80100-firmware"
         "0029-firmware-qcom-scm-Allow-QSEECOM-on-ASUS-Ascent-QN10"
         "0030-firmware-qcom-scm-Retry-PAS-init-from-TZMem"
-      ])
+      ]
       # On rc5 the GMU times out during calibration while RPMh holds the GPU
       # rails at their highest corner. Linux 7.4-rc6 includes 89625a08484d.
-      ++ lib.optional (pkgs.linuxPackages_testing.kernel.version == "7.4-rc5") (
-        patch "0031-pmdomain-qcom-rpmhpd-allow-GPU-rail-votes-before-sync-state"
-      );
+      ++ lib.optional rc5 "0031-pmdomain-qcom-rpmhpd-allow-GPU-rail-votes-before-sync-state"
+    );
 
     # - efi=noruntime: EFI runtime services can stall for two minutes on QN10.
     # - cma=128M: contiguous DMA/display pool for DPU and Adreno X2.
