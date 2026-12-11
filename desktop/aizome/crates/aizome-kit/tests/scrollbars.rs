@@ -436,8 +436,10 @@ fn split_divider_does_not_steal_first_pane_scrollbar() {
     let left = h.find_id(w, "left").unwrap();
     let before_y = h.find_id(w, "l0").unwrap().y0;
 
-    // Click and drag at `left.x1 - 3.0` (`at - 3.0`), right on the first pane's scrollbar edge.
-    h.drag(w, Point::new(left.x1 - 3.0, left.y0 + 16.0), Point::new(left.x1 - 3.0, left.y1 - 24.0), 6);
+    // The divider reaches 3.5pt into the first pane (over the inner end of
+    // its bar, so a press beside it resizes); the rest of the bar is the
+    // bar's. Drag at `left.x1 - 6.0` (`at - 6.0`), on the widened track.
+    h.drag(w, Point::new(left.x1 - 6.0, left.y0 + 16.0), Point::new(left.x1 - 6.0, left.y1 - 24.0), 6);
     assert!(h.program().resized.is_empty(), "split divider stole first-pane scrollbar drag: {:?}", h.program().resized);
     let after_y = h.find_id(w, "l0").unwrap().y0;
     assert!(after_y < before_y - 80.0, "first-pane scrollbar did not scroll: {before_y} -> {after_y}");

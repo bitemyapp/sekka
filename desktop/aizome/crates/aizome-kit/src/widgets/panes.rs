@@ -145,11 +145,12 @@ struct SplitWidget {
     at: f64,
 }
 
-// Keep the grab zone clear of an adjacent first-pane overlay scroll bar
-// (whose outer margin ends 2pt before `self.at`), while preserving the
-// divider's original 3.5pt reach past the 1pt rule into the second pane.
-const GRAB_BEFORE: f64 = 2.0;
-const GRAB_AFTER: f64 = 4.5;
+/// How far either side of the rule's middle the divider takes the pointer.
+/// It reaches 3.5pt into the first pane, over the inner end of that pane's
+/// overlay scroll bar (whose track ends 2pt before the rule): the divider
+/// wins there, so a press beside it resizes rather than selecting a
+/// terminal's text (Hotaru's split tests), and the bar keeps the rest.
+const GRAB: f64 = 4.0;
 
 impl SplitWidget {
     fn along(&self, p: Point) -> f64 {
@@ -157,11 +158,7 @@ impl SplitWidget {
     }
 
     fn near(&self, p: Point) -> bool {
-        if !self.resizable {
-            return false;
-        }
-        let a = self.along(p);
-        a > self.at - GRAB_BEFORE && a <= self.at + GRAB_AFTER
+        self.resizable && (self.along(p) - self.at - 0.5).abs() <= GRAB
     }
 
     fn divider(&self, size: Size) -> Rect {
