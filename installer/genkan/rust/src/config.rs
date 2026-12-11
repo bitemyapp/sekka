@@ -255,7 +255,7 @@ pub(crate) fn storage_configuration(request: &InstallPlan, ids: &Identities) -> 
         "Encryption identities do not match the reviewed choice"
     );
     ensure!(
-        ids.bios_boot.is_some() == (request.encrypt() && request.firmware() == Firmware::Bios),
+        ids.bios_boot.is_some() == (request.firmware() == Firmware::Bios),
         "Boot filesystem identity does not match the reviewed layout"
     );
     let mut options = request.filesystem().mount_options().to_vec();
@@ -282,9 +282,11 @@ pub(crate) fn storage_configuration(request: &InstallPlan, ids: &Identities) -> 
     }
     if let Some(uuid) = &ids.bios_boot {
         crate::filesystem::check_uuid(uuid, "ext4")?;
-        // Preserve the boot framebuffer: switching back to VGA text can leave
-        // the initrd unlock prompt invisible when DRM takes over.
-        storage.push_str("  boot.loader.grub.gfxpayloadBios = \"keep\";\n");
+        if request.encrypt() {
+            // Preserve the boot framebuffer: switching back to VGA text can leave
+            // the initrd unlock prompt invisible when DRM takes over.
+            storage.push_str("  boot.loader.grub.gfxpayloadBios = \"keep\";\n");
+        }
         storage.push_str(&format!(
             "  fileSystems.\"/boot\" = {{ device = lib.mkForce {}; fsType = \"ext4\"; options = [ \"nosuid\" \"nodev\" ]; }};\n",
             by_uuid(uuid)
@@ -435,10 +437,13 @@ mod tests {
         };
         let ids = Identities {
             encryption: None,
-            bios_boot: None,
+            bios_boot: (request.firmware == Firmware::Bios)
+                .then(|| "00000000-0000-4000-8000-000000000002".into()),
             root: "00000000-0000-4000-8000-000000000000".into(),
-            efi: Some("0000-0000".into()),
-            swap: Some("00000000-0000-4000-8000-000000000001".into()),
+            efi: (request.firmware == Firmware::Uefi).then(|| "0000-0000".into()),
+            swap: request
+                .swap
+                .then(|| "00000000-0000-4000-8000-000000000001".into()),
         };
         configuration(&request.parse(&settings).unwrap(), &ids).unwrap()
     }

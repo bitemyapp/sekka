@@ -368,7 +368,7 @@ fn main() -> Result<()> {
         };
         let mut cases = Vec::new();
         if operation.as_deref() == Some("storage-configurations") {
-            for name in ["encrypted-uefi", "encrypted-bios"] {
+            for name in ["bios", "encrypted-uefi", "encrypted-bios"] {
                 cases.push((name.into(), vec![Desktop::Plasma], vec![], true));
             }
         } else if operation.as_deref() == Some("application-configurations") {
@@ -423,7 +423,7 @@ fn main() -> Result<()> {
             // The all-inclusive case also takes every GitHub step option.
             let github = name == "all";
             let encrypt = name.starts_with("encrypted-");
-            let firmware = if name == "encrypted-bios" {
+            let firmware = if name == "bios" || name == "encrypted-bios" {
                 Firmware::Bios
             } else {
                 Firmware::Uefi
@@ -485,7 +485,7 @@ fn main() -> Result<()> {
                             root: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee".into(),
                             swap: Some("bbbbbbbb-cccc-4ddd-8eee-ffffffffffff".into()),
                         }),
-                        bios_boot: (encrypt && firmware == Firmware::Bios)
+                        bios_boot: (firmware == Firmware::Bios)
                             .then(|| "12345678-1234-4567-8901-123456789012".into()),
                         root: "11111111-2222-4333-8444-555555555555".into(),
                         efi: (firmware == Firmware::Uefi).then(|| "A1B2-C3D4".into()),
