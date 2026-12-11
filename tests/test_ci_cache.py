@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
@@ -164,6 +165,7 @@ exit "$status"
         (bin_dir / "nix-fast-build").write_text(f"""#!{bash}
 printf '%s\\n' "$@" > {self.args}
 echo "$TMPDIR" > {base / "fast-build-tmpdir"}
+echo "$GC_INITIAL_HEAP_SIZE" > {base / "fast-build-heap"}
 while (($#)); do
   [[ $1 == --out-link ]] && for attr in alpha beta; do ln -s {self.store_path} "$2-$attr"; done
   shift
@@ -220,6 +222,15 @@ echo {self.store_path}
         result = self.run_retain("main", "checks", "flake", "check", "--keep-going")
         self.assertIn("(queried 0 of 1 derivations)", result.stderr)
 
+    def test_indirect_mode_uses_host_visible_result_links_only(self):
+        result = self.run_retain("main", "iso", "build", ".#iso", SEKKA_CI_ROOT_MODE="indirect")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        [generation] = self.generations("main-iso")
+        self.assertIn(str(generation / "result"), self.args.read_text().splitlines())
+        self.assertEqual(os.readlink(generation / "result"), self.store_path)
+        self.assertFalse((generation / "dependencies").exists())
+        self.assertFalse(self.queries.exists())
+
     def test_fast_build_links_each_check_and_roots_its_evaluation(self):
         result = self.run_retain("pr", "checks", "fast-build", "--flake", ".#checks.x86_64-linux", FAKE_STATUS="1")
         self.assertEqual(result.returncode, 1)
@@ -228,11 +239,27 @@ echo {self.store_path}
         self.assertTrue((generation / "dependencies" / Path(self.store_path).name).is_symlink())
         self.assertFalse((generation / "success").exists())
         nix = str(self.args.parent / "bin" / "nix")
-        self.assertEqual(self.args.read_text().split(),
-                         ["--nix", nix, *retain.FAST_BUILD, "--flake", ".#checks.x86_64-linux", "--no-nom",
-                          "--out-link", str(generation / "result")])
+        argv = self.args.read_text().split()
+        self.assertEqual(argv[:2], ["--nix", nix])
+        self.assertEqual(argv[argv.index("--flake"):], ["--flake", ".#checks.x86_64-linux", "--no-nom",
+                                                       "--out-link", str(generation / "result")])
         tmpdir = (self.args.parent / "fast-build-tmpdir").read_text().strip()
         self.assertEqual(tmpdir, str(generation))
+
+    def test_fast_build_budgets_for_both_native_runners(self):
+        for machine, workers, worker_mib, jobs, heap_mib in [
+            ("x86_64", "12", "4096", "16", 2048),
+            ("aarch64", "2", "2048", "2", 512),
+        ]:
+            with self.subTest(machine=machine), mock.patch.dict(os.environ, self.env), \
+                    mock.patch.object(retain.platform, "machine", return_value=machine):
+                flake = f".?shallow=1#checks.{machine}-linux"
+                self.assertEqual(retain.run(["fast-build", "--flake", flake]), 0)
+                self.assertEqual(self.args.read_text().split()[2:], [
+                    "--eval-workers", workers, "--eval-max-memory-size", worker_mib,
+                    "-j", jobs, "--option", "max-jobs", "1", "--flake", flake, "--no-nom"])
+                self.assertEqual((self.args.parent / "fast-build-heap").read_text().strip(),
+                                 str(heap_mib * 2**20))
 
     def test_fast_build_falls_back_to_flake_check_on_an_older_runner(self):
         (self.args.parent / "bin" / "nix-fast-build").unlink()
@@ -275,8 +302,8 @@ echo {self.store_path}
         self.assertEqual(self.args.read_text().split(), ["flake", "check"])
         result = self.run_retain("pr", "checks", "fast-build", "--flake", ".#checks.x86_64-linux")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.args.read_text().split()[2 + len(retain.FAST_BUILD):],
-                         ["--flake", ".#checks.x86_64-linux", "--no-nom"])
+        argv = self.args.read_text().split()
+        self.assertEqual(argv[argv.index("--flake"):], ["--flake", ".#checks.x86_64-linux", "--no-nom"])
         self.assertEqual(self.run_retain("prune").returncode, 0)
         self.assertEqual(list(self.roots.iterdir()), [])
 

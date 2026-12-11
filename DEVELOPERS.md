@@ -4063,10 +4063,10 @@ PR code. Both permission gates initially check out only
 `scripts/check-pr-trust.py`, from the immutable workflow SHA; the builder's
 checkout also takes `scripts/ci-retain.py` from there and keeps it outside the
 workspace. They verify the head and base parents of GitHub's merge commit.
-PR build jobs select `sekka-builder`, as do main, nightly, site and manual
-jobs. Both runner slots advertise that label and accept the same workloads.
-After queueing, the isolated builder
-rechecks trust, then expands the full
+The x86_64 job selects one of wx-workstation's two `sekka-builder` slots.
+The aarch64 job selects the QN10's `sekka-builder-arm64` slot. While the
+ARM flake outputs are being introduced, PR #458 exercises both architectures.
+After queueing, each isolated builder rechecks trust, then expands the full
 checkout at exactly that merge SHA with credentials persistence disabled. PR
 code then runs only in Nix's evaluator and the daemon's build sandbox: the
 retention wrapper beside the GC roots main's jobs share is main's. Build jobs
@@ -4074,7 +4074,7 @@ have a read-only token, no publishing environment or secrets, and publish no
 cache or ISO. Ordinary PR-owned workflows remain rejected by the runner's
 admission hook.
 
-The job builds Uta and every check under `checks.x86_64-linux` with the
+Each job builds native Uta and every check under its `checks.<system>` with the
 existing lock, including package check phases and the component VM checks;
 each check starts building as soon as it is evaluated. One push reports every
 failing check, and the passing ones stay rooted for the next push. The
@@ -4083,7 +4083,8 @@ separate `aizome-checks` (run on `main`, see
 legacy outputs, the evaluation of the
 flake's other outputs (the nightly's) and actual ISO installation/hardware
 qualification remain separate. Results
-appear on the tested PR head as `Trusted PR / build and tests`; a newer
+from all selected architectures appear on the tested PR head as
+`Trusted PR / build and tests`. A newer
 push cancels the previous run. To check an already open PR, dispatch from
 main: `gh workflow run pr.yml --ref main -f pr=233`. If the head or base
 changes while queued, dispatch again against the new merge.
