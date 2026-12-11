@@ -7,7 +7,8 @@ use aizome_kit::hash::PaintHasher;
 use aizome_kit::sidestep_ui::{Cursor, PointerButton};
 use aizome_kit::widget::{Event, EventCx, LayoutCx, PaintCx, Status, Widget};
 use aizome_kit::{
-    Constraints, Layoutable, Length, Point, Rect, ScrollBarEvent, ScrollBars, ScrollMetrics, ScrollRange, Size,
+    Constraints, Layoutable, Length, Point, Rect, ScrollBarEvent, ScrollBarState, ScrollBars, ScrollMetrics,
+    ScrollRange, Size,
 };
 use std::rc::Rc;
 
@@ -184,8 +185,18 @@ impl<Msg: Clone + Send + 'static> Widget for Strip<Msg> {
     fn event(&mut self, cx: &mut EventCx, event: &Event) -> Status {
         let resizing = cx.state::<StripState>().resizing.is_some();
         let off = cx.state::<StripState>().offset;
-        let on_divider = matches!(event, Event::PointerDown { pos, button: PointerButton::Left, .. } if self.divider_at(pos.x + off, pos.y, cx.size().height));
-        if (!resizing && !on_divider) || matches!(event, Event::Timer(_)) {
+        // The dividers' grips are drawn over the foot of the strip, where
+        // its bar is: on a grip the pointer is the grip's (its cursor, its
+        // press), and the bar stays thin, unless the bar is being dragged.
+        let on_grip = match event {
+            Event::PointerDown { pos, button: PointerButton::Left, .. } | Event::PointerMove { pos, .. } => {
+                self.divider_at(pos.x + off, pos.y, cx.size().height)
+            }
+            _ => false,
+        };
+        if on_grip && !cx.state::<ScrollBarState>().is_dragging() {
+            ScrollBars::new().leave(cx);
+        } else if !resizing || matches!(event, Event::Timer(_)) {
             match ScrollBars::new().event(cx, event) {
                 ScrollBarEvent::ScrollTo { offset, .. } => {
                     let max = (self.content - self.viewport).max(0.0);
@@ -238,8 +249,17 @@ impl<Msg: Clone + Send + 'static> Widget for Strip<Msg> {
                 let st = cx.state::<StripState>();
                 if near != st.near {
                     st.near = near;
-                    cx.set_cursor(if near { Cursor::ColResize } else { Cursor::Default });
+                    if !near {
+                        cx.set_cursor(Cursor::Default);
+                    }
                     cx.invalidate();
+                }
+                // On every move over a grip, not only on reaching it: the
+                // strip's bar keeps the foot from the columns, so moving
+                // down a grip passes from a column to the strip, and the
+                // pointer shows the strip's own cursor first.
+                if near {
+                    cx.set_cursor(Cursor::ColResize);
                 }
                 Status::Ignored
             }

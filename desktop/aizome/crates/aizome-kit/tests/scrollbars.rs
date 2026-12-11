@@ -547,3 +547,195 @@ fn scroll_view_with_shifted_viewport_stays_within_bounds_at_scale_2() {
     let frame = h.check_frame_exact(w, 2.0);
     assert_eq!(frame.differing_pixels, 0, "hiding bar after linger must composite cleanly: {frame:?}");
 }
+
+// 6. The cursor goes back to what's under the pointer: a child under the
+//    hover strip, or another widget a bar drag ends over.
+
+fn cursor<P: Program>(h: &Harness<P>) -> Option<Cursor> {
+    h.platform.cursors.values().copied().last()
+}
+
+struct FieldsScroll;
+
+#[derive(Clone, Debug)]
+enum FieldMsg {}
+
+impl Program for FieldsScroll {
+    type Msg = FieldMsg;
+
+    fn info(&self) -> AppInfo {
+        AppInfo::new("org.aizome.FieldsScroll", "FieldsScroll", "Test")
+    }
+
+    fn launched(&mut self, cx: &mut Cx<FieldMsg>) {
+        cx.open_window(WindowSpec::new("FieldsScroll").size(260.0, 220.0));
+    }
+
+    fn update(&mut self, msg: FieldMsg, _cx: &mut Cx<FieldMsg>) {
+        match msg {}
+    }
+
+    fn view(&self, _w: WindowKey) -> Element<FieldMsg> {
+        let rows: Vec<Element<FieldMsg>> =
+            (0..30).map(|i| text_field(&format!("Field {i:02}")).id(format!("f{i}")).into()).collect();
+        scroll(aizome_kit::widgets::layout::column(rows).spacing(4.0).width(Fill)).id("scroller").into()
+    }
+}
+
+#[test]
+fn scroll_view_hands_the_cursor_back_to_a_child_under_its_hover_strip() {
+    let mut h = Harness::new(FieldsScroll);
+    let w = h.window();
+    let s = h.find_id(w, "scroller").unwrap();
+    let f = h.find_id(w, "f2").unwrap();
+    assert!(f.x1 > s.x1 - 13.0, "the field should reach under the hover strip: {f:?} in {s:?}");
+    let y = f.center().y;
+
+    h.move_to(w, Point::new(s.x0 + 60.0, y));
+    assert_eq!(cursor(&h), Some(Cursor::Text));
+    // On the bar's hit strip (a press there is the bar's): the default cursor.
+    h.move_to(w, Point::new(s.x1 - 4.0, y));
+    assert_eq!(cursor(&h), Some(Cursor::Default));
+    // Past the hit strip but still in the hover strip, over the field: a
+    // press there goes to the field, so its cursor shows.
+    h.move_to(w, Point::new(s.x1 - 13.0, y));
+    assert_eq!(cursor(&h), Some(Cursor::Text), "over the field under the hover strip");
+    h.move_to(w, Point::new(s.x0 + 60.0, y));
+    assert_eq!(cursor(&h), Some(Cursor::Text), "leaving the hover strip along the field");
+}
+
+struct EditorBeside {
+    content: EditorContent,
+    pressed: usize,
+}
+
+#[derive(Clone, Debug)]
+enum BesideMsg {
+    Edit(EditorAction),
+    Press,
+}
+
+impl Program for EditorBeside {
+    type Msg = BesideMsg;
+
+    fn info(&self) -> AppInfo {
+        AppInfo::new("org.aizome.EditorBeside", "EditorBeside", "Test")
+    }
+
+    fn launched(&mut self, cx: &mut Cx<BesideMsg>) {
+        cx.open_window(WindowSpec::new("EditorBeside").size(420.0, 300.0));
+    }
+
+    fn update(&mut self, msg: BesideMsg, _cx: &mut Cx<BesideMsg>) {
+        match msg {
+            BesideMsg::Edit(a) => {
+                self.content.perform(a);
+            }
+            BesideMsg::Press => self.pressed += 1,
+        }
+    }
+
+    fn view(&self, _w: WindowKey) -> Element<BesideMsg> {
+        column![
+            text_editor(&self.content).on_action(BesideMsg::Edit).height(Length::Fixed(180.0)).id("editor"),
+            mouse_area(container(text("Target")).width(Fill).height(Length::Fixed(80.0)))
+                .cursor(Cursor::Pointer)
+                .on_press(BesideMsg::Press)
+                .id("target"),
+        ]
+        .into()
+    }
+}
+
+#[test]
+fn a_bar_drag_ending_over_another_widget_shows_that_widgets_cursor() {
+    let text: String = (0..120).map(|i| format!("Line {i:03}\n")).collect();
+    let mut h = Harness::new(EditorBeside { content: EditorContent::new(&text), pressed: 0 });
+    let w = h.window();
+    let e = h.find_id(w, "editor").unwrap();
+    let t = h.find_id(w, "target").unwrap();
+    assert!(t.y0 >= e.y1, "the target should be below the editor: {t:?} {e:?}");
+
+    // Take the editor's thumb and let it go over the target below.
+    h.drag(w, Point::new(e.x1 - 4.0, e.y0 + 8.0), Point::new(e.x1 - 4.0, t.center().y), 6);
+    assert_eq!(cursor(&h), Some(Cursor::Pointer), "the target's cursor once the drag ends over it");
+    assert_eq!(h.program().pressed, 0, "the drag's release must not press the target");
+
+    // Back on the editor's text: its own cursor.
+    h.move_to(w, e.center());
+    assert_eq!(cursor(&h), Some(Cursor::Text));
+}
+
+// 7. The bar's strip is kept from children for hover and the left button
+//    only: right clicks, drops and the wheel still reach them.
+
+#[derive(Default)]
+struct MenuRows {
+    right: Vec<usize>,
+    dropped: Vec<usize>,
+    pressed: Vec<usize>,
+}
+
+#[derive(Clone, Debug)]
+enum RowMsg {
+    Right(usize),
+    Drop(usize),
+    Press(usize),
+}
+
+impl Program for MenuRows {
+    type Msg = RowMsg;
+
+    fn info(&self) -> AppInfo {
+        AppInfo::new("org.aizome.MenuRows", "MenuRows", "Test")
+    }
+
+    fn launched(&mut self, cx: &mut Cx<RowMsg>) {
+        cx.open_window(WindowSpec::new("MenuRows").size(260.0, 220.0));
+    }
+
+    fn update(&mut self, msg: RowMsg, _cx: &mut Cx<RowMsg>) {
+        match msg {
+            RowMsg::Right(i) => self.right.push(i),
+            RowMsg::Drop(i) => self.dropped.push(i),
+            RowMsg::Press(i) => self.pressed.push(i),
+        }
+    }
+
+    fn view(&self, _w: WindowKey) -> Element<RowMsg> {
+        let rows: Vec<Element<RowMsg>> = (0..40)
+            .map(|i| {
+                mouse_area(container(text(format!("Row {i:02}"))).padding(6.0).width(Fill))
+                    .on_press(RowMsg::Press(i))
+                    .on_right_click(move |_| RowMsg::Right(i))
+                    .on_drop(move |_| RowMsg::Drop(i))
+                    .id(format!("r{i}"))
+                    .into()
+            })
+            .collect();
+        scroll(aizome_kit::widgets::layout::column(rows).width(Fill)).id("scroller").into()
+    }
+}
+
+#[test]
+fn right_clicks_and_drops_on_a_scroll_bar_strip_reach_the_row_under_it() {
+    let mut h = Harness::new(MenuRows::default());
+    let w = h.window();
+    let s = h.find_id(w, "scroller").unwrap();
+    let r = h.find_id(w, "r1").unwrap();
+    let on_bar = Point::new(s.x1 - 4.0, r.center().y);
+
+    // A right click on the bar's strip is the row's (its menu)...
+    h.press(w, on_bar, PointerButton::Right, 1);
+    h.release(w, on_bar, PointerButton::Right);
+    assert_eq!(h.program().right, vec![1], "right click under the bar");
+    // ...and so is a drop.
+    assert!(h.drop(w, on_bar, vec!["file:///tmp/dropped.txt".into()], None), "drop under the bar refused");
+    assert_eq!(h.program().dropped, vec![1], "drop under the bar");
+
+    // A left press there is still the bar's: it scrolls, and presses no row.
+    let before = h.find_id(w, "r1").unwrap().y0;
+    h.click(w, Point::new(s.x1 - 4.0, s.y1 - 20.0));
+    assert!(h.program().pressed.is_empty(), "the bar's click pressed a row: {:?}", h.program().pressed);
+    assert!(h.find_id(w, "r1").unwrap().y0 < before - 100.0, "the bar's click did not scroll");
+}

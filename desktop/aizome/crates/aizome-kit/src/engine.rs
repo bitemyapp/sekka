@@ -20,7 +20,9 @@ use crate::stats::Stats;
 use crate::text::TextCache;
 use crate::theme::{Appearance, Theme};
 use crate::tree::{NodeId, PaintEnv, Snapshot, Tree};
-use crate::widget::{EditCommand, Env, Event, EventCx, FocusRequest, Focusable, Out, StateMap, Status, Vacant};
+use crate::widget::{
+    CursorRequest, EditCommand, Env, Event, EventCx, FocusRequest, Focusable, Out, StateMap, Status, Vacant,
+};
 use crate::widgets::chrome::{FloatingPanel, Root, SheetLayer};
 use crate::widgets::menus::{MenuBarStrip, MenuLook, MenuView, TooltipView};
 
@@ -1778,6 +1780,10 @@ impl Core {
                 Some(false) => w.active = None,
                 None => {}
             }
+            let cursor = cursor.map(|c| match c {
+                CursorRequest::Set(c) => c,
+                CursorRequest::Hot => w.tree.cursor_of(w.hot),
+            });
             if let Some(c) = cursor
                 && c != w.cursor
             {
@@ -2084,7 +2090,7 @@ impl Core {
                     platform.invalidate(win, w.tree.nodes[i].own_rect());
                 }
             }
-            let cursor = hot_idx.and_then(|i| w.tree.nodes[i].widget.cursor()).unwrap_or(Cursor::Default);
+            let cursor = w.tree.cursor_of(hot);
             if cursor != w.cursor {
                 w.cursor = cursor;
                 platform.set_cursor(win, cursor);

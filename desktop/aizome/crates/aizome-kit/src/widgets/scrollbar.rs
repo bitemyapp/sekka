@@ -4,9 +4,10 @@
 //!
 //! Bars are thin (`4pt`), square and drawn over the viewport's trailing edge.
 //! They show while scrolling (lingering briefly on a replaceable widget timer),
-//! widen to `8pt` with a track when hovered or dragged, switch the pointer back
-//! to the default cursor while over the bar, and reserve their hit strip so
-//! controls behind them cannot steal clicks.
+//! widen to `8pt` with a track when hovered or dragged, show the default
+//! cursor where a press would take the bar (handing it back to what's under
+//! the pointer after), and reserve their hit strip so controls behind them
+//! cannot steal left clicks.
 
 use std::marker::PhantomData;
 use std::time::Duration;
@@ -251,6 +252,9 @@ pub struct ScrollBarState {
     metrics: ScrollMetrics,
     linger: bool,
     hover: Option<ScrollAxis>,
+    /// The pointer is on a bar's hit strip and the bars set the default
+    /// cursor for it (to hand back on leaving).
+    on_bar: bool,
     drag: Option<(ScrollAxis, f64)>,
 }
 
@@ -300,12 +304,11 @@ impl ScrollBarState {
 /// - In `paint_over`: call `bars.paint(cx)`
 /// - On wheel/key scroll: call `bars.notify_scrolled(cx, metrics)`
 /// - In `event`: run `bars.event(cx, event)` before content pointer handling
+///
+/// Off a bar, the cursor is the widget's own ([`Widget::cursor`]) or its
+/// child's: the bars hand it back with [`EventCx::reset_cursor`].
 #[derive(Clone, Copy, Debug)]
 pub struct ScrollBars {
-    /// Cursor to restore when the pointer leaves a scroll bar back onto the
-    /// widget's content (`Cursor::Default` by default; `Cursor::Text` for
-    /// editors).
-    pub rest_cursor: Cursor,
     /// Keep the thin bar visible whenever content overflows rather than hiding
     /// after [`LINGER`].
     pub always_visible: bool,
@@ -319,12 +322,7 @@ impl Default for ScrollBars {
 
 impl ScrollBars {
     pub const fn new() -> Self {
-        Self { rest_cursor: Cursor::Default, always_visible: false }
-    }
-
-    pub const fn rest_cursor(mut self, cursor: Cursor) -> Self {
-        self.rest_cursor = cursor;
-        self
+        Self { always_visible: false }
     }
 
     pub const fn always_visible(mut self, on: bool) -> Self {
@@ -438,6 +436,7 @@ impl ScrollBars {
                 let st = cx.state::<ScrollBarState>();
                 st.drag = Some((axis, grab));
                 st.hover = Some(axis);
+                st.on_bar = true;
                 cx.capture_pointer();
                 cx.set_cursor(Cursor::Default);
                 if on_thumb {
@@ -462,10 +461,8 @@ impl ScrollBars {
                         let st = cx.state::<ScrollBarState>();
                         st.drag = None;
                         let metrics = st.metrics;
-                        let hover = metrics.hover_axis(*pos);
-                        st.hover = hover;
                         cx.release_pointer();
-                        cx.set_cursor(if hover.is_some() { Cursor::Default } else { self.rest_cursor });
+                        Self::follow(cx, *pos, true);
                         Self::invalidate_tracks_event(cx, &metrics);
                         return ScrollBarEvent::Ignored;
                     }
@@ -479,42 +476,68 @@ impl ScrollBars {
                     Self::invalidate_tracks_event(cx, &updated);
                     return ScrollBarEvent::ScrollTo { axis, offset };
                 }
-                let st = cx.state::<ScrollBarState>();
-                let metrics = st.metrics;
-                let hover = metrics.hover_axis(*pos);
-                if hover != st.hover {
-                    st.hover = hover;
-                    cx.set_cursor(if hover.is_some() { Cursor::Default } else { self.rest_cursor });
-                    Self::invalidate_tracks_event(cx, &metrics);
-                }
+                Self::follow(cx, *pos, false);
                 ScrollBarEvent::Ignored
             }
             Event::PointerUp { pos, button: PointerButton::Left, .. } => {
                 let st = cx.state::<ScrollBarState>();
                 if st.drag.take().is_some() {
                     let metrics = st.metrics;
-                    let hover = metrics.hover_axis(*pos);
-                    st.hover = hover;
                     if !self.always_visible {
                         st.linger = true;
                         cx.set_timer(SCROLLBAR_TIMER, LINGER);
                     }
                     cx.release_pointer();
-                    cx.set_cursor(if hover.is_some() { Cursor::Default } else { self.rest_cursor });
+                    // Released anywhere: over the bar, the content, a child
+                    // or another widget, which shows its own cursor again.
+                    Self::follow(cx, *pos, true);
                     Self::invalidate_tracks_event(cx, &metrics);
                     return ScrollBarEvent::Handled;
                 }
                 ScrollBarEvent::Ignored
             }
             Event::PointerLeave => {
-                let st = cx.state::<ScrollBarState>();
-                if st.hover.take().is_some() {
-                    let metrics = st.metrics;
-                    Self::invalidate_tracks_event(cx, &metrics);
-                }
+                self.leave(cx);
                 ScrollBarEvent::Ignored
             }
             _ => ScrollBarEvent::Ignored,
+        }
+    }
+
+    /// Drop the bars' hover, as if the pointer had left: for a widget that
+    /// gives the pointer to something of its own drawn over the bars (a
+    /// divider's grip), and sets the cursor for it itself.
+    pub fn leave(&self, cx: &mut EventCx) {
+        let st = cx.state::<ScrollBarState>();
+        st.on_bar = false;
+        if st.hover.take().is_some() {
+            let metrics = st.metrics;
+            Self::invalidate_tracks_event(cx, &metrics);
+        }
+    }
+
+    /// Follow the pointer at `pos` outside a drag: the bar it's near
+    /// widens, and the cursor is the default only where a press would take
+    /// the bar (the hover strip reaches past it, over the content or a
+    /// child that takes the press). Off the bar, the cursor goes back to
+    /// what's under the pointer. `settle` sets it even if unchanged (after
+    /// a drag, which the pointer may have ended anywhere).
+    fn follow(cx: &mut EventCx, pos: Point, settle: bool) {
+        let st = cx.state::<ScrollBarState>();
+        let metrics = st.metrics;
+        let hover = metrics.hover_axis(pos);
+        let on_bar = metrics.hit_axis(pos).is_some();
+        let hover_changed = std::mem::replace(&mut st.hover, hover) != hover;
+        let was_on_bar = std::mem::replace(&mut st.on_bar, on_bar);
+        if settle || on_bar != was_on_bar {
+            if on_bar {
+                cx.set_cursor(Cursor::Default);
+            } else {
+                cx.reset_cursor();
+            }
+        }
+        if hover_changed {
+            Self::invalidate_tracks_event(cx, &metrics);
         }
     }
 

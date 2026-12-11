@@ -723,8 +723,9 @@ impl EditorWidget {
         true
     }
 
+    /// Off the bars the editor's own cursor (text) comes back by itself.
     fn scrollbars() -> ScrollBars {
-        ScrollBars::new().rest_cursor(Cursor::Text)
+        ScrollBars::new()
     }
 
     /// Scroll-bar metrics for `(top_line, top_offset, scroll_x)` using the

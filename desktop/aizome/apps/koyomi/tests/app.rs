@@ -486,3 +486,18 @@ fn time_grid_scrollbar_scrolls_without_creating_events() {
         review_after
     );
 }
+
+#[test]
+fn time_grid_bar_keeps_showing_where_in_the_day_it_is() {
+    let mut h = harness("grid-bar-rests", ThemeChoice::Night);
+    let w = h.window();
+    h.send(Msg::SetView(View::Week));
+    let grid = h.find_id(w, "time-grid").expect("the time grid");
+    // The bar's lane along the grid's right edge.
+    let lane = Rect::new(grid.x1 - 8.0, grid.y0, grid.x1, grid.y1);
+    h.scroll(w, grid.center(), Vec2::new(0.0, 96.0));
+    let scrolling = h.render_rect(w, lane, 1.0).to_rgba8().expect("rgba");
+    h.advance(Duration::from_secs(3));
+    let resting = h.render_rect(w, lane, 1.0).to_rgba8().expect("rgba");
+    assert!(scrolling == resting, "the grid's bar went once scrolling stopped");
+}

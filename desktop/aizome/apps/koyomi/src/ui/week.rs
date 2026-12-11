@@ -37,6 +37,9 @@ pub const SNAP: f64 = 15.0;
 const MIN_BLOCK: f64 = 18.0;
 /// How near a block's bottom edge the pointer resizes it.
 const EDGE: f64 = 6.0;
+/// The grid's bar, which always shows where in the day it is (not only
+/// while scrolling).
+const BARS: ScrollBars = ScrollBars::new().always_visible(true);
 /// How far the pointer moves before a press becomes a drag.
 const SLOP: f64 = 3.0;
 /// An all-day lane.
@@ -288,7 +291,7 @@ impl<Msg: Send + 'static> Grid<Msg> {
             return false;
         }
         st.scroll = s;
-        ScrollBars::new().notify_scrolled(cx, self.bar_metrics(s));
+        BARS.notify_scrolled(cx, self.bar_metrics(s));
         cx.relayout();
         cx.invalidate();
         true
@@ -319,7 +322,7 @@ impl<Msg: Send + 'static> Widget for Grid<Msg> {
         st.scroll = st.scroll.clamp(0.0, geo.max_scroll());
         geo.scroll = st.scroll;
         self.geo = geo;
-        self.bars = ScrollBars::new().sync(cx, self.bar_metrics(geo.scroll));
+        self.bars = BARS.sync(cx, self.bar_metrics(geo.scroll));
         for (i, b) in self.data.blocks.iter().enumerate() {
             let r = geo.block_rect(b);
             cx.layout_child(i, Constraints::tight(r.size()));
@@ -388,7 +391,7 @@ impl<Msg: Send + 'static> Widget for Grid<Msg> {
     }
 
     fn paint_over(&self, cx: &mut PaintCx) {
-        ScrollBars::new().paint(cx);
+        BARS.paint(cx);
         let t = cx.theme();
         let geo = self.geo;
         let Some(st) = cx.state::<GridState>() else { return };
@@ -468,7 +471,7 @@ impl<Msg: Send + 'static> Widget for Grid<Msg> {
 
     fn event(&mut self, cx: &mut EventCx, event: &Event) -> Status {
         if cx.state::<GridState>().drag.is_none() || matches!(event, Event::Timer(_)) {
-            match ScrollBars::new().event(cx, event) {
+            match BARS.event(cx, event) {
                 ScrollBarEvent::ScrollTo { offset, .. } => {
                     let s = offset.clamp(0.0, self.geo.max_scroll()).round();
                     let st = cx.state::<GridState>();
