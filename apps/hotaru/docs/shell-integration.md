@@ -6,7 +6,8 @@ out of the box without degrading to dumb-terminal mode (where remote shells
 such as Zsh fail to visually erase backspaced characters). It always supplies
 `COLORTERM=truecolor`, `TERM_PROGRAM=Hotaru` and `TERM_PROGRAM_VERSION`, and
 enables `IUTF8` on the PTY slave so canonical-mode UTF-8 backspace erases whole
-characters locally and over SSH. The application removes an inherited
+characters locally, and over SSH when the SSH client forwards `IUTF8` and the
+remote server applies it. The application removes an inherited
 `VTE_VERSION` so children do not mistake it for a VTE terminal. Explicit
 per-command environment overrides and `term = "…"` in `hotaru.toml` apply last.
 

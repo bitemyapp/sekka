@@ -246,11 +246,16 @@ fn find_program(env_override: &str, name: &str) -> Option<PathBuf> {
             return Some(path);
         }
     }
+    program_candidates(name).into_iter().next()
+}
+
+fn program_candidates(name: &str) -> Vec<PathBuf> {
+    let mut out = Vec::new();
     if let Some(paths) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&paths) {
             let candidate = dir.join(name);
-            if candidate.is_file() {
-                return Some(candidate);
+            if candidate.is_file() && !out.contains(&candidate) {
+                out.push(candidate);
             }
         }
     }
@@ -260,64 +265,67 @@ fn find_program(env_override: &str, name: &str) -> Option<PathBuf> {
         format!("/bin/{name}"),
     ] {
         let candidate = PathBuf::from(fallback);
-        if candidate.is_file() {
-            return Some(candidate);
+        if candidate.is_file() && !out.contains(&candidate) {
+            out.push(candidate);
         }
     }
-    None
+    out
 }
 
-fn drain_into_terminal(pty: &Pty, terminal: &mut Terminal, quiet: Duration, max_wait: Duration) {
-    let deadline = Instant::now() + max_wait;
-    let mut last_data = Instant::now();
-    let mut buf = [0_u8; 8192];
-    loop {
-        match pty.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => {
-                terminal.feed(&buf[..n]);
-                last_data = Instant::now();
-            }
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                let now = Instant::now();
-                if now >= deadline || now.duration_since(last_data) >= quiet {
-                    break;
-                }
-                let mut fd = libc::pollfd {
-                    fd: pty.as_raw_fd(),
-                    events: libc::POLLIN,
-                    revents: 0,
-                };
-                // SAFETY: poll observes one initialized live PTY master fd.
-                unsafe {
-                    libc::poll(&mut fd, 1, 20);
-                }
-            }
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            Err(error) => panic!("PTY read failed: {error}"),
-        }
+/// Prefer a Bash build compiled with GNU readline (such as Nix's
+/// `bashInteractive`) rather than non-interactive `pkgs.bash`, which lacks
+/// readline and never emits bracketed paste.
+fn bash_has_readline(path: &Path) -> bool {
+    std::process::Command::new(path)
+        .args(["-c", "help bind >/dev/null 2>&1"])
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+fn find_interactive_bash() -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os("HOTARU_TEST_BASH")
+        && !path.is_empty()
+    {
+        let path = PathBuf::from(path);
+        return (path.is_file() && bash_has_readline(&path)).then_some(path);
     }
+    program_candidates("bash")
+        .into_iter()
+        .find(|candidate| bash_has_readline(candidate))
 }
 
-fn wait_for_screen_contains(
+fn wait_for_terminal(
     pty: &Pty,
     terminal: &mut Terminal,
-    needle: &str,
     timeout: Duration,
-) -> String {
+    label: &str,
+    mut predicate: impl FnMut(&Terminal) -> bool,
+) {
     let deadline = Instant::now() + timeout;
     let mut buf = [0_u8; 8192];
     loop {
-        let screen = snapshot_text(terminal);
-        if screen.contains(needle) {
-            return screen;
+        if predicate(terminal) {
+            return;
         }
-        assert!(
-            Instant::now() < deadline,
-            "timed out waiting for {needle:?}; screen:\n{screen}"
-        );
+        if Instant::now() >= deadline {
+            let snap = terminal.snapshot();
+            let row_text: String = snap.lines[snap.cursor.row]
+                .cells()
+                .iter()
+                .map(|c| c.character())
+                .collect();
+            panic!(
+                "timed out waiting for {label}; cursor=({}, {}), row={row_text:?}, screen:\n{}",
+                snap.cursor.row,
+                snap.cursor.col,
+                snapshot_text(terminal)
+            );
+        }
         match pty.read(&mut buf) {
-            Ok(0) => panic!("PTY closed before {needle:?}; screen:\n{screen}"),
+            Ok(0) => panic!(
+                "PTY closed before {label}; screen:\n{}",
+                snapshot_text(terminal)
+            ),
             Ok(n) => terminal.feed(&buf[..n]),
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                 let mut fd = libc::pollfd {
@@ -334,6 +342,42 @@ fn wait_for_screen_contains(
             Err(error) => panic!("PTY read failed: {error}"),
         }
     }
+}
+
+fn wait_for_cursor_row(
+    pty: &Pty,
+    terminal: &mut Terminal,
+    expected_row: &str,
+    expected_col: usize,
+    timeout: Duration,
+) {
+    wait_for_terminal(
+        pty,
+        terminal,
+        timeout,
+        &format!("row={expected_row:?} col={expected_col}"),
+        |term| {
+            let snap = term.snapshot();
+            let row_text: String = snap.lines[snap.cursor.row]
+                .cells()
+                .iter()
+                .map(|c| c.character())
+                .collect();
+            row_text.trim_end() == expected_row && snap.cursor.col == expected_col
+        },
+    );
+}
+
+fn wait_for_screen_contains(
+    pty: &Pty,
+    terminal: &mut Terminal,
+    needle: &str,
+    timeout: Duration,
+) -> String {
+    wait_for_terminal(pty, terminal, timeout, &format!("{needle:?}"), |term| {
+        snapshot_text(term).contains(needle)
+    });
+    snapshot_text(terminal)
 }
 
 fn snapshot_text(terminal: &Terminal) -> String {
@@ -404,55 +448,40 @@ fn default_term_works_on_remote_ssh_host_without_hotaru_terminfo() {
             ];
             let pty = Pty::spawn(remote, PtySize::default()).unwrap();
             let mut terminal = Terminal::new(GridSize::default(), 0);
-            wait_for_screen_contains(&pty, &mut terminal, "REMOTE>", Duration::from_secs(5));
-            drain_into_terminal(
+            wait_for_cursor_row(
                 &pty,
                 &mut terminal,
-                Duration::from_millis(80),
-                Duration::from_millis(400),
+                "REMOTE>",
+                "REMOTE> ".len(),
+                Duration::from_secs(5),
             );
 
             pty.write(b"echo abc").unwrap();
-            wait_for_screen_contains(
+            wait_for_cursor_row(
                 &pty,
                 &mut terminal,
                 "REMOTE> echo abc",
+                "REMOTE> echo abc".len(),
                 Duration::from_secs(5),
             );
 
             let bs = encode_key(&KeyEvent::new(Key::Backspace), terminal.keyboard_options());
             assert_eq!(bs, b"\x7f");
             pty.write(&bs).unwrap();
-            drain_into_terminal(
+            wait_for_cursor_row(
                 &pty,
                 &mut terminal,
-                Duration::from_millis(80),
-                Duration::from_millis(400),
+                "REMOTE> echo ab",
+                "REMOTE> echo ab".len(),
+                Duration::from_secs(5),
             );
             pty.write(&bs).unwrap();
-            drain_into_terminal(
+            wait_for_cursor_row(
                 &pty,
                 &mut terminal,
-                Duration::from_millis(80),
-                Duration::from_millis(400),
-            );
-
-            let snap = terminal.snapshot();
-            let row_text: String = snap.lines[snap.cursor.row]
-                .cells()
-                .iter()
-                .map(|c| c.character())
-                .collect();
-            assert_eq!(
-                row_text.trim_end(),
                 "REMOTE> echo a",
-                "remote zsh failed to visually erase backspaced characters with TERM={exported_term:?} (cursor col={})",
-                snap.cursor.col
-            );
-            assert_eq!(
-                snap.cursor.col,
                 "REMOTE> echo a".len(),
-                "remote zsh cursor did not move back after backspace with TERM={exported_term:?}; row={row_text:?}"
+                Duration::from_secs(5),
             );
 
             pty.write(b"d\r").unwrap();
@@ -464,13 +493,22 @@ fn default_term_works_on_remote_ssh_host_without_hotaru_terminfo() {
             panic!("HOTARU_REQUIRE_REMOTE_SHELL_REPRO set, but zsh was not found");
         }
 
-        // Verify real remote bash recognizes TERM (enables bracketed paste and
-        // updates the cursor/text cleanly on mid-line backspace).
-        if let Some(bash) = find_program("HOTARU_TEST_BASH", "bash") {
+        // Verify real remote interactive bash (compiled with readline) recognizes
+        // TERM (enables bracketed paste and updates the cursor/text cleanly on
+        // mid-line backspace), isolated from host /etc/inputrc and ~/.inputrc.
+        if let Some(bash) = find_interactive_bash() {
+            let inputrc = root.join("inputrc");
+            std::fs::write(&inputrc, "").unwrap();
             let mut remote = PtyCommand::new(&bash);
             remote.args = vec!["--norc".into(), "--noprofile".into(), "-i".into()];
             remote.env = vec![
                 ("HOME".into(), root.as_os_str().into()),
+                (
+                    "HISTFILE".into(),
+                    root.join("bash_history").into_os_string(),
+                ),
+                ("INPUTRC".into(), inputrc.as_os_str().into()),
+                ("PROMPT_COMMAND".into(), "".into()),
                 ("TERM".into(), exported_term.into()),
                 ("HOTARU_TERMINFO_DIR".into(), "".into()),
                 ("TERMINFO".into(), remote_ti.as_os_str().into()),
@@ -479,54 +517,57 @@ fn default_term_works_on_remote_ssh_host_without_hotaru_terminfo() {
             ];
             let pty = Pty::spawn(remote, PtySize::default()).unwrap();
             let mut terminal = Terminal::new(GridSize::default(), 0);
-            wait_for_screen_contains(&pty, &mut terminal, "REMOTE$", Duration::from_secs(5));
-            drain_into_terminal(
+            wait_for_terminal(
                 &pty,
                 &mut terminal,
-                Duration::from_millis(80),
-                Duration::from_millis(400),
-            );
-            assert!(
-                terminal.modes().bracketed_paste,
-                "remote bash fell back to dumb terminal mode for TERM={exported_term:?}"
+                Duration::from_secs(5),
+                "bash prompt and bracketed paste",
+                |term| {
+                    let snap = term.snapshot();
+                    let row_text: String = snap.lines[snap.cursor.row]
+                        .cells()
+                        .iter()
+                        .map(|c| c.character())
+                        .collect();
+                    row_text.trim_end() == "REMOTE$"
+                        && snap.cursor.col == "REMOTE$ ".len()
+                        && term.modes().bracketed_paste
+                },
             );
 
             pty.write(b"echo abcdef").unwrap();
-            wait_for_screen_contains(
+            wait_for_cursor_row(
                 &pty,
                 &mut terminal,
                 "REMOTE$ echo abcdef",
+                "REMOTE$ echo abcdef".len(),
                 Duration::from_secs(5),
             );
             let left = encode_key(&KeyEvent::new(Key::ArrowLeft), terminal.keyboard_options());
             let bs = encode_key(&KeyEvent::new(Key::Backspace), terminal.keyboard_options());
             pty.write(&left).unwrap();
             pty.write(&left).unwrap();
-            drain_into_terminal(
+            wait_for_cursor_row(
                 &pty,
                 &mut terminal,
-                Duration::from_millis(80),
-                Duration::from_millis(400),
+                "REMOTE$ echo abcdef",
+                "REMOTE$ echo abcd".len(),
+                Duration::from_secs(5),
             );
             pty.write(&bs).unwrap();
             pty.write(&bs).unwrap();
-            drain_into_terminal(
+            wait_for_cursor_row(
                 &pty,
                 &mut terminal,
-                Duration::from_millis(80),
-                Duration::from_millis(400),
+                "REMOTE$ echo abef",
+                "REMOTE$ echo ab".len(),
+                Duration::from_secs(5),
             );
-            let snap = terminal.snapshot();
-            let row_text: String = snap.lines[snap.cursor.row]
-                .cells()
-                .iter()
-                .map(|c| c.character())
-                .collect();
-            assert_eq!(row_text.trim_end(), "REMOTE$ echo abef");
-            assert_eq!(snap.cursor.col, "REMOTE$ echo ab".len());
             let _ = pty.write(b"\x03exit\r");
         } else if require_real_shells {
-            panic!("HOTARU_REQUIRE_REMOTE_SHELL_REPRO set, but bash was not found");
+            panic!(
+                "HOTARU_REQUIRE_REMOTE_SHELL_REPRO set, but interactive bash (with readline) was not found"
+            );
         }
     } else if require_real_shells {
         panic!("xterm-256color terminfo not found");
