@@ -278,6 +278,7 @@ impl<Msg> From<Scroll<Msg>> for Element<Msg> {
                 dir: s.dir,
                 shrink_height: s.common.height == Length::Shrink,
                 bars: ScrollMetrics::default(),
+                fixed: Vec::new(),
             }),
             common: s.common,
             children: vec![s.child],
@@ -289,6 +290,7 @@ struct ScrollWidget {
     dir: Direction,
     shrink_height: bool,
     bars: ScrollMetrics,
+    fixed: Vec<Rect>,
 }
 
 impl Widget for ScrollWidget {
@@ -321,14 +323,18 @@ impl Widget for ScrollWidget {
         let offset = st.offset;
         let moved = st.moved_since_laid();
         self.bars = Scroller { dir }.sync(cx);
-        let bars = self.bars.tracks();
+        self.fixed = self.bars.tracks();
         if cx.child_count() > 0 {
             cx.place_child(0, Point::new(-offset.x, -offset.y));
         }
         if let Some(d) = moved {
-            cx.scrolled(Rect::from_origin_size(Point::ZERO, size), d, &bars);
+            cx.scrolled(Rect::from_origin_size(Point::ZERO, size), d, &self.fixed);
         }
         size
+    }
+
+    fn fixed_over_children(&self) -> &[Rect] {
+        &self.fixed
     }
 
     fn paint_over(&self, cx: &mut PaintCx) {

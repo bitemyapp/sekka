@@ -45,6 +45,9 @@ pub enum Event {
     },
     /// The pointer left the widget (it was the one under the pointer).
     PointerLeave,
+    /// The window lost an active pointer capture before its release arrived
+    /// (for example, the compositor took the pointer mid-drag).
+    PointerCancel,
     /// Scrolling over the widget, in points (wheel lines already turned
     /// into points), positive toward the content's end.
     Scroll {

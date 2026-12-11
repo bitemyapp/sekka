@@ -673,6 +673,7 @@ pub enum Msg {
     /// A selection held past the view's edge scrolls on.
     DragTick(WindowKey),
     Release(WindowKey),
+    CancelDrag(WindowKey),
     Hover(WindowKey, Hover),
     /// The middle button pressed: the pages move with the pointer.
     PanStart(WindowKey, Point),
@@ -1897,6 +1898,15 @@ impl Program for Shiori {
                 }
                 if let Some((t, _)) = d.link_press.take() {
                     self.go_target(w, t, cx);
+                }
+            }
+            Msg::CancelDrag(w) => {
+                let Some(d) = self.doc_mut(w) else { return };
+                d.drag = None;
+                d.drag_at = None;
+                d.link_press = None;
+                if d.selection.is_some_and(|s| s.is_empty()) {
+                    d.selection = None;
                 }
             }
             Msg::PanStart(w, at) => {

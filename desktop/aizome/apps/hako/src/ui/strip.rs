@@ -34,6 +34,7 @@ pub fn strip<Msg: Clone + Send + 'static>(
             viewport: 0.0,
             height: 0.0,
             bars: ScrollMetrics::default(),
+            fixed: Vec::new(),
         },
         columns,
     );
@@ -51,6 +52,7 @@ struct Strip<Msg> {
     viewport: f64,
     height: f64,
     bars: ScrollMetrics,
+    fixed: Vec<Rect>,
 }
 
 #[derive(Default)]
@@ -98,7 +100,16 @@ impl<Msg: Clone + Send + 'static> Widget for Strip<Msg> {
         let n = cx.child_count();
         self.n = n;
         let last = if n > 0 { self.last_width.max(self.width) } else { 0.0 };
-        let content = self.width * n.saturating_sub(1) as f64 + last;
+        let min_content = self.width * n.saturating_sub(1) as f64 + last;
+        let max_whole = n.saturating_sub(1) as f64 * self.width;
+        let need =
+            if min_content > size.width { ((min_content - size.width) / self.width).ceil() * self.width } else { 0.0 };
+        // When columns overflow, auto-follow aligns to whole column stops and
+        // stretches the final column to the viewport's right edge; use that
+        // effective content width for both the scroll bar and manual clamping
+        // so dragging out of auto-follow never jumps.
+        let content =
+            if min_content > size.width { min_content.max(size.width + need.min(max_whole)) } else { min_content };
         self.content = content;
         self.viewport = size.width;
         self.height = size.height;
@@ -116,9 +127,6 @@ impl<Msg: Clone + Send + 'static> Widget for Strip<Msg> {
             // Whole columns only: the strip starts at a column's edge, and
             // the last column takes what's left over.
             let from = reveal.min(n.saturating_sub(1)) as f64 * self.width;
-            let end = content;
-            let need = if end > size.width { ((end - size.width) / self.width).ceil() * self.width } else { 0.0 };
-            let max_whole = n.saturating_sub(1) as f64 * self.width;
             st.offset = need.min(from).min(max_whole);
         }
         // Keep the last column's right edge at most at the right edge
@@ -128,6 +136,7 @@ impl<Msg: Clone + Send + 'static> Widget for Strip<Msg> {
         }
         let off = st.offset;
         self.bars = ScrollBars::new().sync(cx, self.bar_metrics(off));
+        self.fixed = self.bars.tracks();
         for i in 0..n {
             let w = if i + 1 == n { last.max(size.width - self.x_of(i) + off) } else { self.width };
             cx.layout_child(i, Constraints::tight(Size::new(w, size.height)));
@@ -178,6 +187,10 @@ impl<Msg: Clone + Send + 'static> Widget for Strip<Msg> {
         !self.bars.hits_bar(pos)
     }
 
+    fn fixed_over_children(&self) -> &[Rect] {
+        &self.fixed
+    }
+
     fn hover_paints(&self) -> bool {
         false
     }
@@ -196,7 +209,7 @@ impl<Msg: Clone + Send + 'static> Widget for Strip<Msg> {
         };
         if on_grip && !cx.state::<ScrollBarState>().is_dragging() {
             ScrollBars::new().leave(cx);
-        } else if !resizing || matches!(event, Event::Timer(_)) {
+        } else if !resizing || matches!(event, Event::Timer(_) | Event::PointerCancel) {
             match ScrollBars::new().event(cx, event) {
                 ScrollBarEvent::ScrollTo { offset, .. } => {
                     let max = (self.content - self.viewport).max(0.0);
@@ -290,6 +303,15 @@ impl<Msg: Clone + Send + 'static> Widget for Strip<Msg> {
                     cx.release_pointer();
                     cx.invalidate();
                     return Status::Handled;
+                }
+                Status::Ignored
+            }
+            Event::PointerCancel => {
+                let st = cx.state::<StripState>();
+                if st.resizing.take().is_some() || st.near {
+                    st.near = false;
+                    cx.release_pointer();
+                    cx.invalidate();
                 }
                 Status::Ignored
             }

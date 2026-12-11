@@ -127,6 +127,69 @@ fn text_editor_single_wrapped_paragraph_scrolls_via_scrollbar() {
 }
 
 #[test]
+fn text_editor_two_line_wrapped_final_paragraph_reaches_bottom() {
+    let text = format!("Title\n{}", "wrapped final paragraph body ".repeat(260));
+    let mut h = Harness::new(EditorApp::new(&text, true));
+    let w = h.window();
+    h.focus_window(w, true);
+    let e = h.find_id(w, "editor").unwrap();
+
+    // Clicking the very bottom of the scrollbar must reach the end of the
+    // wrapped second line, not stop at line 1 offset 0.
+    h.click(w, Point::new(e.x1 - 4.0, e.y1 - 4.0));
+    h.click(w, Point::new(e.x0 + 60.0, e.y0 + 20.0));
+    let head = h.program().content.selection().head;
+    assert!(head > 2_500, "expected scrollbar to reach bottom of wrapped final paragraph, got char {head}");
+}
+
+#[test]
+fn text_editor_shift_wheel_does_not_scroll_short_unwrapped_doc_offscreen() {
+    let mut h = Harness::new(EditorApp::new("abc", false));
+    let w = h.window();
+    h.focus_window(w, true);
+    let e = h.find_id(w, "editor").unwrap();
+    let bottom_strip = Rect::new(e.x0, e.y1 - 12.0, e.x1, e.y1);
+    let before = snap(&mut h, w, bottom_strip);
+
+    // Repeated horizontal wheel / Shift+wheel right must stay at offset 0 and
+    // never manufacture a horizontal scrollbar for short content.
+    h.key_down(w, aizome_kit::sidestep_ui::Key::Unidentified, aizome_kit::sidestep_ui::Modifiers::SHIFT);
+    for _ in 0..8 {
+        h.scroll(w, e.center(), Vec2::new(0.0, 120.0));
+    }
+    h.key_up(w, aizome_kit::sidestep_ui::Key::Unidentified, aizome_kit::sidestep_ui::Modifiers::NONE);
+    h.scroll(w, e.center(), Vec2::new(240.0, 0.0));
+    assert_eq!(diff_pixels(&mut h, w, &before, bottom_strip), 0, "short unwrapped doc manufactured horizontal bar");
+
+    // Clicking the start of the text still hits the beginning of "abc" (not scrolled offscreen).
+    h.click(w, Point::new(e.x0 + 12.0, e.y0 + 18.0));
+    assert_eq!(h.program().content.cursor_position(), (0, 0));
+}
+
+#[test]
+fn text_editor_ime_preedit_overflow_drags_with_composed_height() {
+    let mut h = Harness::new(EditorApp::new("", true));
+    let w = h.window();
+    h.focus_window(w, true);
+    let e = h.find_id(w, "editor").unwrap();
+    h.click(w, Point::new(e.x0 + 20.0, e.y0 + 18.0));
+
+    // Active IME composition makes the single line wrap beyond the viewport.
+    let preedit = "composed text ".repeat(220);
+    h.ime(w, None, &preedit);
+    let body_strip = Rect::new(e.x0 + 8.0, e.y0 + 8.0, e.x1 - 16.0, e.y0 + 80.0);
+    let at_top = snap(&mut h, w, body_strip);
+
+    // Dragging the scrollbar down must scroll the composed paragraph rather
+    // than re-measuring with an empty preedit and clamping back to zero.
+    h.drag(w, Point::new(e.x1 - 4.0, e.y0 + 10.0), Point::new(e.x1 - 4.0, e.y1 - 10.0), 6);
+    assert!(
+        diff_pixels(&mut h, w, &at_top, body_strip) > 0,
+        "dragging scrollbar during IME preedit clamped back to top"
+    );
+}
+
+#[test]
 fn text_editor_unwrapped_horizontal_scrollbar_drags() {
     let long_line = (0..180).map(|i| format!("w{i:03} ")).collect::<String>();
     let text: String = (0..40).map(|i| format!("{i:02}: {long_line}\n")).collect();
@@ -740,4 +803,269 @@ fn right_clicks_and_drops_on_a_scroll_bar_strip_reach_the_row_under_it() {
     h.click(w, Point::new(s.x1 - 4.0, s.y1 - 20.0));
     assert!(h.program().pressed.is_empty(), "the bar's click pressed a row: {:?}", h.program().pressed);
     assert!(h.find_id(w, "r1").unwrap().y0 < before - 100.0, "the bar's click did not scroll");
+}
+
+// 6. Drag cancellation on surface leave, sibling cursor restoration,
+//    disappearing-bar release ownership, large-range drag precision, and
+//    passive unbound standalone scroll bars.
+
+struct DragEdgeApp {
+    v: f64,
+    content: f64,
+    parent_releases: usize,
+    editor: EditorContent,
+}
+
+#[derive(Clone, Debug)]
+enum DragEdgeMsg {
+    V(f64),
+    Fit,
+    ParentRelease,
+    Button,
+    Edit(EditorAction),
+}
+
+impl Program for DragEdgeApp {
+    type Msg = DragEdgeMsg;
+
+    fn info(&self) -> AppInfo {
+        AppInfo::new("org.aizome.DragEdge", "DragEdge", "Test")
+    }
+
+    fn launched(&mut self, cx: &mut Cx<DragEdgeMsg>) {
+        cx.open_window(WindowSpec::new("DragEdge").size(480.0, 240.0));
+    }
+
+    fn update(&mut self, msg: DragEdgeMsg, _cx: &mut Cx<DragEdgeMsg>) {
+        match msg {
+            DragEdgeMsg::V(v) => self.v = v,
+            DragEdgeMsg::Fit => self.content = 100.0,
+            DragEdgeMsg::ParentRelease => self.parent_releases += 1,
+            DragEdgeMsg::Button => {}
+            DragEdgeMsg::Edit(a) => {
+                self.editor.perform(a);
+            }
+        }
+    }
+
+    fn view(&self, _w: WindowKey) -> Element<DragEdgeMsg> {
+        aizome_kit::row![
+            mouse_area(
+                scrollbar(ScrollAxis::Vertical, ScrollRange::new(self.v, 200.0, self.content))
+                    .always_visible(true)
+                    .on_scroll(DragEdgeMsg::V)
+                    .height(200.0)
+                    .id("bar"),
+            )
+            .on_release(DragEdgeMsg::ParentRelease),
+            scrollbar::<DragEdgeMsg>(ScrollAxis::Vertical, ScrollRange::new(0.0, 200.0, 1000.0))
+                .always_visible(true)
+                .height(200.0)
+                .id("unbound"),
+            text_editor(&self.editor).on_action(DragEdgeMsg::Edit).width(220.0).height(200.0).id("ed"),
+            button("Sibling").on_press(DragEdgeMsg::Button).id("btn"),
+        ]
+        .spacing(12.0)
+        .into()
+    }
+}
+
+#[test]
+fn drag_cancels_on_leave_preserves_sibling_cursor_owns_disappearing_release_and_avoids_large_range_jump() {
+    let text: String = (0..80).map(|i| format!("Line {i:03}\n")).collect();
+    let mut h = Harness::new(DragEdgeApp {
+        v: 5_000.0,
+        content: 2_000_200.0,
+        parent_releases: 0,
+        editor: EditorContent::new(&text),
+    });
+    let w = h.window();
+    let bar = h.find_id(w, "bar").unwrap();
+    let unbound = h.find_id(w, "unbound").unwrap();
+    let ed = h.find_id(w, "ed").unwrap();
+    let btn = h.find_id(w, "btn").unwrap();
+
+    // Huge range (2,000,000 pt) at offset 5,000: thumb rounds to top, yet
+    // pressing the thumb and moving sideways at the same Y must not jump to 0.
+    let thumb_at = Point::new(bar.center().x, bar.y0 + 10.0);
+    h.press(w, thumb_at, PointerButton::Left, 1);
+    h.move_to(w, Point::new(bar.center().x + 4.0, bar.y0 + 10.0));
+    assert!((h.program().v - 5_000.0).abs() < 1e-6, "sideways thumb move jumped from 5000 to {}", h.program().v);
+
+    // Ordinary drag crossing onto a sibling widget continues updating offset.
+    h.move_to(w, Point::new(btn.center().x, bar.y0 + 80.0));
+    assert!(h.program().v > 500_000.0, "drag across widget boundary stopped updating: {}", h.program().v);
+
+    // Surface leave mid-drag (compositor grab) cancels capture so returning
+    // and moving unpressed does not keep dragging the thumb.
+    let before_leave = h.program().v;
+    h.leave(w);
+    h.enter(w, Point::new(bar.center().x, bar.y0 + 150.0));
+    h.move_to(w, Point::new(bar.center().x, bar.y0 + 160.0));
+    assert!(
+        (h.program().v - before_leave).abs() < 1e-6,
+        "drag stayed stuck after surface leave: {} -> {}",
+        before_leave,
+        h.program().v
+    );
+
+    // Unbound standalone bar without on_scroll is passive to track clicks.
+    let unbound_before = snap(&mut h, w, unbound);
+    h.click(w, Point::new(unbound.center().x, unbound.y1 - 12.0));
+    assert_eq!(diff_pixels(&mut h, w, &unbound_before, unbound), 0, "unbound scrollbar mutated on track click");
+
+    // Releasing an editor's scrollbar drag over a sibling button must not leave
+    // Cursor::Text stuck on the sibling button.
+    h.press(w, Point::new(ed.x1 - 4.0, ed.y0 + 12.0), PointerButton::Left, 1);
+    h.move_to(w, btn.center());
+    h.release(w, btn.center(), PointerButton::Left);
+    assert_eq!(
+        h.platform.cursors.values().copied().last(),
+        Some(Cursor::Default),
+        "releasing editor scrollbar over sibling button left wrong cursor"
+    );
+
+    // Shrinking content to fit mid-drag suppresses further offset updates while
+    // still consuming the matching release so parent mouse_area does not fire.
+    h.press(w, Point::new(bar.center().x, bar.y0 + 10.0), PointerButton::Left, 1);
+    h.send(DragEdgeMsg::Fit);
+    let frozen = h.program().v;
+    h.move_to(w, Point::new(bar.center().x, bar.y1 - 12.0));
+    assert!((h.program().v - frozen).abs() < 1e-6, "vanished bar emitted scroll mid-drag");
+    h.release(w, Point::new(bar.center().x, bar.y1 - 12.0), PointerButton::Left);
+    assert_eq!(h.program().parent_releases, 0, "disappearing bar leaked release to parent mouse_area");
+}
+
+#[derive(Clone, Debug)]
+enum EditorEdgeMsg {
+    Action(EditorAction),
+    SetWrap(bool),
+}
+
+struct EditorEdgeApp {
+    doc: EditorContent,
+    wrap: bool,
+    highlighted_eof: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    eof_line: usize,
+}
+
+impl Program for EditorEdgeApp {
+    type Msg = EditorEdgeMsg;
+    fn info(&self) -> AppInfo {
+        AppInfo::new("org.aizome.EditorEdge", "EditorEdge", "Test")
+    }
+    fn launched(&mut self, cx: &mut Cx<Self::Msg>) {
+        cx.open_window(WindowSpec::new("Editor edge").size(300.0, 180.0));
+    }
+    fn update(&mut self, msg: Self::Msg, _cx: &mut Cx<Self::Msg>) {
+        match msg {
+            EditorEdgeMsg::Action(a) => {
+                self.doc.perform(a);
+            }
+            EditorEdgeMsg::SetWrap(w) => self.wrap = w,
+        }
+    }
+    fn view(&self, _w: WindowKey) -> Element<Self::Msg> {
+        let eof = self.eof_line;
+        let hits = self.highlighted_eof.clone();
+        text_editor(&self.doc)
+            .wrap(self.wrap)
+            .highlighter(
+                std::sync::Arc::new(move |line, _text| {
+                    if line == eof {
+                        hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    Vec::new()
+                }),
+                1,
+            )
+            .on_action(EditorEdgeMsg::Action)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .id("edge-ed")
+            .into()
+    }
+}
+
+#[test]
+fn editor_unwrap_resets_top_offset_skips_eof_highlight_and_keeps_horizontal_scroll() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // 1. Wrapped layout on page 1 does not invoke the syntax highlighter on an
+    //    off-screen final line, and disabling wrap after dragging deep into a
+    //    wrapped paragraph resets top_offset so the line remains visible.
+    let mut lines: Vec<String> = vec!["word ".repeat(140)];
+    for i in 1..40 {
+        lines.push(format!("short {i}"));
+    }
+    lines.push("tail ".repeat(80));
+    let eof_line = lines.len() - 1;
+    let hits = Arc::new(AtomicUsize::new(0));
+    let mut h = Harness::new(EditorEdgeApp {
+        doc: EditorContent::new(&lines.join("\n")),
+        wrap: true,
+        highlighted_eof: hits.clone(),
+        eof_line,
+    });
+    let w = h.window();
+    h.focus_window(w, true);
+    h.render(w, 1.0);
+    assert_eq!(hits.load(Ordering::Relaxed), 0, "off-screen EOF line invoked syntax highlighter");
+
+    // Drag partway into wrapped line 0, then turn off wrapping: pixels must not go blank.
+    let ed = h.find_id(w, "edge-ed").unwrap();
+    h.scroll(w, ed.center(), Vec2::new(0.0, 220.0));
+    h.send(EditorEdgeMsg::SetWrap(false));
+    let img = h.render(w, 1.0).to_rgba8().unwrap();
+    let bg = &img[0..4];
+    let non_bg = img.as_chunks::<4>().0.iter().filter(|p| p.as_slice() != bg).count();
+    assert!(non_bg > 50, "disabling wrap left editor blank (non-bg pixels: {non_bg})");
+
+    // 2. In unwrapped mode, scroll right on long line 0, then scroll vertically
+    //    through short lines and back to line 0: horizontal position is preserved.
+    h.scroll(w, ed.center(), Vec2::new(0.0, -500.0));
+    let top_before = h.render(w, 1.0).to_rgba8().unwrap();
+    h.scroll(w, ed.center(), Vec2::new(160.0, 0.0));
+    let top_scrolled = h.render(w, 1.0).to_rgba8().unwrap();
+    assert_ne!(top_before, top_scrolled, "unwrapped horizontal scroll did not move line 0");
+    h.scroll(w, ed.center(), Vec2::new(0.0, 320.0));
+    h.render(w, 1.0);
+    h.scroll(w, ed.center(), Vec2::new(0.0, -320.0));
+    let top_back = h.render(w, 1.0).to_rgba8().unwrap();
+    assert_eq!(top_scrolled, top_back, "vertical scroll through short lines discarded scroll_x");
+}
+
+struct NestedScrollApp;
+
+impl Program for NestedScrollApp {
+    type Msg = ();
+    fn info(&self) -> AppInfo {
+        AppInfo::new("org.aizome.NestedScroll", "NestedScroll", "Test")
+    }
+    fn launched(&mut self, cx: &mut Cx<()>) {
+        cx.open_window(WindowSpec::new("Nested scroll").size(260.0, 180.0));
+    }
+    fn update(&mut self, _msg: (), _cx: &mut Cx<()>) {}
+    fn view(&self, _w: WindowKey) -> Element<()> {
+        let rows: Vec<Element<()>> = (0..40).map(|i| text(format!("nested row {i:02}")).into()).collect();
+        let inner = scroll(column(rows).spacing(4.0).width(Length::Fixed(420.0)))
+            .width(Length::Fixed(420.0))
+            .height(Length::Fixed(180.0))
+            .id("inner-scroll");
+        scroll(inner).horizontal().width(Length::Fill).height(Length::Fill).id("outer-scroll").into()
+    }
+}
+
+#[test]
+fn nested_scroll_repairs_parent_overlay_scrollbar_on_vertical_scroll() {
+    let mut h = Harness::new(NestedScrollApp);
+    let w = h.window();
+    let outer = h.find_id(w, "outer-scroll").unwrap();
+    // Show outer horizontal scrollbar, paint baseline, then scroll inner vertically.
+    h.scroll(w, outer.center(), Vec2::new(40.0, 0.0));
+    h.check_frame_exact(w, 2.0);
+    h.scroll(w, outer.center(), Vec2::new(0.0, 96.0));
+    let frame = h.check_frame_exact(w, 2.0);
+    assert_eq!(frame.differing_pixels, 0, "inner vertical scroll copied outer horizontal scrollbar: {frame:?}");
 }

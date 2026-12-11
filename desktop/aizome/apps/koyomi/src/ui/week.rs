@@ -470,7 +470,7 @@ impl<Msg: Send + 'static> Widget for Grid<Msg> {
     }
 
     fn event(&mut self, cx: &mut EventCx, event: &Event) -> Status {
-        if cx.state::<GridState>().drag.is_none() || matches!(event, Event::Timer(_)) {
+        if cx.state::<GridState>().drag.is_none() || matches!(event, Event::Timer(_) | Event::PointerCancel) {
             match BARS.event(cx, event) {
                 ScrollBarEvent::ScrollTo { offset, .. } => {
                     let s = offset.clamp(0.0, self.geo.max_scroll()).round();
@@ -637,6 +637,15 @@ impl<Msg: Send + 'static> Widget for Grid<Msg> {
                     cx.set_cursor(Cursor::Default);
                 }
                 Status::Ignored
+            }
+            Event::PointerCancel => {
+                let st = cx.state::<GridState>();
+                let had = st.drag.take().is_some();
+                if std::mem::take(&mut st.edge) || had {
+                    cx.set_cursor(Cursor::Default);
+                    cx.invalidate();
+                }
+                if had { Status::Handled } else { Status::Ignored }
             }
             _ => Status::Ignored,
         }

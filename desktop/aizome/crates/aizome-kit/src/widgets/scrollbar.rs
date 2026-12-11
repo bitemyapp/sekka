@@ -123,9 +123,9 @@ impl ScrollMetrics {
         self.overflows(ScrollAxis::Vertical) && self.overflows(ScrollAxis::Horizontal)
     }
 
-    /// Track and thumb rectangles for `axis` in local coordinates, if that
-    /// axis overflows and has room for a track.
-    pub fn bar(&self, axis: ScrollAxis, wide: bool) -> Option<(Rect, Rect)> {
+    /// Unrounded `(track, thumb_start, thumb_len)` along `axis` in local
+    /// coordinates, if `axis` overflows and has room for a track.
+    fn bar_geometry(&self, axis: ScrollAxis, wide: bool) -> Option<(Rect, f64, f64)> {
         let range = self.range(axis).filter(|r| r.overflows())?;
         let vp = self.viewport;
         let w = if wide { BAR_WIDE } else { BAR_THIN };
@@ -141,9 +141,9 @@ impl ScrollMetrics {
                 let x0 = (x1 - w).max(vp.x0);
                 let track = Rect::new(x0, y0, x1, y1);
                 let len = (track.height() * range.visible / range.content).max(MIN_THUMB).min(track.height());
-                let frac = (range.offset / range.max()).clamp(0.0, 1.0);
-                let y = track.y0 + (track.height() - len) * frac;
-                Some((track, Rect::new(track.x0, y.round(), track.x1, (y + len).round())))
+                let frac = (range.clamped_offset() / range.max()).clamp(0.0, 1.0);
+                let start = track.y0 + (track.height() - len) * frac;
+                Some((track, start, len))
             }
             ScrollAxis::Horizontal => {
                 let x0 = vp.x0 + MARGIN;
@@ -155,11 +155,22 @@ impl ScrollMetrics {
                 let y0 = (y1 - w).max(vp.y0);
                 let track = Rect::new(x0, y0, x1, y1);
                 let len = (track.width() * range.visible / range.content).max(MIN_THUMB).min(track.width());
-                let frac = (range.offset / range.max()).clamp(0.0, 1.0);
-                let x = track.x0 + (track.width() - len) * frac;
-                Some((track, Rect::new(x.round(), track.y0, (x + len).round(), track.y1)))
+                let frac = (range.clamped_offset() / range.max()).clamp(0.0, 1.0);
+                let start = track.x0 + (track.width() - len) * frac;
+                Some((track, start, len))
             }
         }
+    }
+
+    /// Track and thumb rectangles for `axis` in local coordinates, if that
+    /// axis overflows and has room for a track.
+    pub fn bar(&self, axis: ScrollAxis, wide: bool) -> Option<(Rect, Rect)> {
+        let (track, start, len) = self.bar_geometry(axis, wide)?;
+        let thumb = match axis {
+            ScrollAxis::Vertical => Rect::new(track.x0, start.round(), track.x1, (start + len).round()),
+            ScrollAxis::Horizontal => Rect::new(start.round(), track.y0, (start + len).round(), track.y1),
+        };
+        Some((track, thumb))
     }
 
     /// Whether `axis` has an active scroll bar.
@@ -216,21 +227,62 @@ impl ScrollMetrics {
             .collect()
     }
 
-    fn drag_offset(&self, axis: ScrollAxis, grab: f64, pos: Point) -> Option<f64> {
-        let range = self.range(axis)?;
-        let (track, thumb) = self.bar(axis, true)?;
-        let frac = match axis {
-            ScrollAxis::Vertical => {
-                let room = (track.height() - thumb.height()).max(1.0);
-                ((pos.y - grab - track.y0) / room).clamp(0.0, 1.0)
-            }
-            ScrollAxis::Horizontal => {
-                let room = (track.width() - thumb.width()).max(1.0);
-                ((pos.x - grab - track.x0) / room).clamp(0.0, 1.0)
-            }
-        };
-        Some(frac * range.max())
+    fn axis_coord(axis: ScrollAxis, pos: Point) -> f64 {
+        match axis {
+            ScrollAxis::Vertical => pos.y,
+            ScrollAxis::Horizontal => pos.x,
+        }
     }
+
+    fn track_travel(axis: ScrollAxis, track: Rect, thumb_len: f64) -> f64 {
+        let track_len = match axis {
+            ScrollAxis::Vertical => track.height(),
+            ScrollAxis::Horizontal => track.width(),
+        };
+        (track_len - thumb_len).max(0.0)
+    }
+
+    /// Offset and centered thumb anchor for a track click outside the thumb.
+    fn track_jump(&self, axis: ScrollAxis, pos: Point) -> Option<(f64, f64)> {
+        let range = self.range(axis).filter(|r| r.overflows())?;
+        let (track, _, len) = self.bar_geometry(axis, true)?;
+        let track_start = match axis {
+            ScrollAxis::Vertical => track.y0,
+            ScrollAxis::Horizontal => track.x0,
+        };
+        let travel = Self::track_travel(axis, track, len);
+        let frac = if travel > 0.0 {
+            ((Self::axis_coord(axis, pos) - len / 2.0 - track_start) / travel).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let offset = frac * range.max();
+        let anchor_pos = track_start + frac * travel + len / 2.0;
+        Some((offset, anchor_pos))
+    }
+
+    /// Offset during a drag anchored to `(anchor_pos, anchor_offset)` at press time.
+    fn drag_offset(&self, drag: Drag, pos: Point) -> Option<f64> {
+        let range = self.range(drag.axis).filter(|r| r.overflows())?;
+        let (track, _, len) = self.bar_geometry(drag.axis, true)?;
+        let travel = Self::track_travel(drag.axis, track, len);
+        if travel <= 0.0 {
+            return Some(drag.anchor_offset.clamp(0.0, range.max()));
+        }
+        let delta = Self::axis_coord(drag.axis, pos) - drag.anchor_pos;
+        Some((drag.anchor_offset + (delta / travel) * range.max()).clamp(0.0, range.max()))
+    }
+}
+
+/// Active scroll-bar drag anchored to press-time pointer & content coordinates.
+#[derive(Clone, Copy, Debug)]
+struct Drag {
+    axis: ScrollAxis,
+    anchor_pos: f64,
+    anchor_offset: f64,
+    /// Cleared if overflow disappears mid-drag so offset updates stop while
+    /// capture and the matching release stay owned by the scroll bar.
+    active: bool,
 }
 
 /// Outcome of feeding an event to [`ScrollBars::event`].
@@ -255,12 +307,12 @@ pub struct ScrollBarState {
     /// The pointer is on a bar's hit strip and the bars set the default
     /// cursor for it (to hand back on leaving).
     on_bar: bool,
-    drag: Option<(ScrollAxis, f64)>,
+    drag: Option<Drag>,
 }
 
 impl ScrollBarState {
     fn axis_wide(&self, axis: ScrollAxis) -> bool {
-        self.hover == Some(axis) || self.drag.is_some_and(|(a, _)| a == axis)
+        self.hover == Some(axis) || self.drag.is_some_and(|d| d.active && d.axis == axis)
     }
 
     fn axis_shown(&self, axis: ScrollAxis, always_visible: bool) -> bool {
@@ -277,7 +329,7 @@ impl ScrollBarState {
 
     /// Whether either scroll bar is currently being dragged.
     pub fn is_dragging(&self) -> bool {
-        self.drag.is_some()
+        self.drag.is_some_and(|d| d.active)
     }
 
     /// Which scroll bar is hovered, if any.
@@ -346,10 +398,10 @@ impl ScrollBars {
             {
                 st.hover = None;
             }
-            if let Some((axis, _)) = st.drag
-                && !metrics.has(axis)
+            if let Some(drag) = st.drag.as_mut()
+                && !metrics.has(drag.axis)
             {
-                st.drag = None;
+                drag.active = false;
             }
             let new = [
                 st.drawn_bar(ScrollAxis::Vertical, self.always_visible),
@@ -418,44 +470,45 @@ impl ScrollBars {
                 let Some((_, thumb)) = metrics.bar(axis, true) else {
                     return ScrollBarEvent::Ignored;
                 };
+                let Some(range) = metrics.range(axis).filter(|r| r.overflows()) else {
+                    return ScrollBarEvent::Ignored;
+                };
                 let on_thumb = match axis {
                     ScrollAxis::Vertical => pos.y >= thumb.y0 && pos.y <= thumb.y1,
                     ScrollAxis::Horizontal => pos.x >= thumb.x0 && pos.x <= thumb.x1,
                 };
-                let grab = if on_thumb {
-                    match axis {
-                        ScrollAxis::Vertical => pos.y - thumb.y0,
-                        ScrollAxis::Horizontal => pos.x - thumb.x0,
-                    }
-                } else {
-                    match axis {
-                        ScrollAxis::Vertical => thumb.height() / 2.0,
-                        ScrollAxis::Horizontal => thumb.width() / 2.0,
-                    }
-                };
-                let st = cx.state::<ScrollBarState>();
-                st.drag = Some((axis, grab));
-                st.hover = Some(axis);
-                st.on_bar = true;
-                cx.capture_pointer();
-                cx.set_cursor(Cursor::Default);
                 if on_thumb {
+                    let st = cx.state::<ScrollBarState>();
+                    st.drag = Some(Drag {
+                        axis,
+                        anchor_pos: ScrollMetrics::axis_coord(axis, *pos),
+                        anchor_offset: range.clamped_offset(),
+                        active: true,
+                    });
+                    st.hover = Some(axis);
+                    st.on_bar = true;
+                    cx.capture_pointer();
+                    cx.set_cursor(Cursor::Default);
                     Self::invalidate_tracks_event(cx, &metrics);
                     return ScrollBarEvent::Handled;
                 }
-                let Some(offset) = metrics.drag_offset(axis, grab, *pos) else {
-                    Self::invalidate_tracks_event(cx, &metrics);
-                    return ScrollBarEvent::Handled;
+                let Some((offset, anchor_pos)) = metrics.track_jump(axis, *pos) else {
+                    return ScrollBarEvent::Ignored;
                 };
                 let st = cx.state::<ScrollBarState>();
+                st.drag = Some(Drag { axis, anchor_pos, anchor_offset: offset, active: true });
+                st.hover = Some(axis);
+                st.on_bar = true;
                 st.metrics.set_offset(axis, offset);
                 let updated = st.metrics;
+                cx.capture_pointer();
+                cx.set_cursor(Cursor::Default);
                 Self::invalidate_tracks_event(cx, &updated);
                 ScrollBarEvent::ScrollTo { axis, offset }
             }
             Event::PointerMove { pos, .. } => {
                 let drag = cx.state::<ScrollBarState>().drag;
-                if let Some((axis, grab)) = drag {
+                if let Some(drag) = drag {
                     if !cx.is_pressed() {
                         // Missed release: end the stale drag and update hover.
                         let st = cx.state::<ScrollBarState>();
@@ -466,24 +519,27 @@ impl ScrollBars {
                         Self::invalidate_tracks_event(cx, &metrics);
                         return ScrollBarEvent::Ignored;
                     }
+                    if !drag.active {
+                        return ScrollBarEvent::Handled;
+                    }
                     let metrics = cx.state::<ScrollBarState>().metrics;
-                    let Some(offset) = metrics.drag_offset(axis, grab, *pos) else {
+                    let Some(offset) = metrics.drag_offset(drag, *pos) else {
                         return ScrollBarEvent::Handled;
                     };
                     let st = cx.state::<ScrollBarState>();
-                    st.metrics.set_offset(axis, offset);
+                    st.metrics.set_offset(drag.axis, offset);
                     let updated = st.metrics;
                     Self::invalidate_tracks_event(cx, &updated);
-                    return ScrollBarEvent::ScrollTo { axis, offset };
+                    return ScrollBarEvent::ScrollTo { axis: drag.axis, offset };
                 }
                 Self::follow(cx, *pos, false);
                 ScrollBarEvent::Ignored
             }
             Event::PointerUp { pos, button: PointerButton::Left, .. } => {
                 let st = cx.state::<ScrollBarState>();
-                if st.drag.take().is_some() {
+                if let Some(drag) = st.drag.take() {
                     let metrics = st.metrics;
-                    if !self.always_visible {
+                    if drag.active && !self.always_visible {
                         st.linger = true;
                         cx.set_timer(SCROLLBAR_TIMER, LINGER);
                     }
@@ -493,6 +549,23 @@ impl ScrollBars {
                     Self::follow(cx, *pos, true);
                     Self::invalidate_tracks_event(cx, &metrics);
                     return ScrollBarEvent::Handled;
+                }
+                ScrollBarEvent::Ignored
+            }
+            Event::PointerCancel => {
+                let st = cx.state::<ScrollBarState>();
+                let metrics = st.metrics;
+                let ended = st.drag.take();
+                let had_hover = st.hover.take().is_some();
+                let was_on_bar = std::mem::replace(&mut st.on_bar, false);
+                if ended.is_some() || had_hover || was_on_bar {
+                    if ended.is_some_and(|d| d.active) && !self.always_visible {
+                        st.linger = true;
+                        cx.set_timer(SCROLLBAR_TIMER, LINGER);
+                    }
+                    cx.release_pointer();
+                    cx.reset_cursor();
+                    Self::invalidate_tracks_event(cx, &metrics);
                 }
                 ScrollBarEvent::Ignored
             }
@@ -667,7 +740,7 @@ impl Widget for ScrollBarWidget {
     }
 
     fn hit(&self) -> bool {
-        self.range.overflows()
+        self.range.overflows() && self.on_scroll.is_some()
     }
 
     fn hover_paints(&self) -> bool {
@@ -675,6 +748,9 @@ impl Widget for ScrollBarWidget {
     }
 
     fn event(&mut self, cx: &mut EventCx, event: &Event) -> Status {
+        if self.on_scroll.is_none() && matches!(event, Event::PointerDown { .. }) {
+            return Status::Ignored;
+        }
         match self.controller().event(cx, event) {
             ScrollBarEvent::ScrollTo { offset, .. } => {
                 if let Some(f) = &self.on_scroll {

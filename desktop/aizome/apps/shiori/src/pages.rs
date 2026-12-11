@@ -370,7 +370,7 @@ impl Widget for PagesWidget {
 
     fn event(&mut self, cx: &mut EventCx, event: &Event) -> Status {
         let size = cx.size();
-        if !self.st.dragging || matches!(event, Event::Timer(_)) {
+        if !self.st.dragging || matches!(event, Event::Timer(_) | Event::PointerCancel) {
             match ScrollBars::new().event(cx, event) {
                 ScrollBarEvent::ScrollTo { axis, offset } => {
                     let next = match axis {
@@ -470,6 +470,7 @@ fn pages_event(ev: &Event, st: &Pages, bars: ScrollMetrics) -> Option<Msg> {
         Event::PointerUp { button: PointerButton::Left | PointerButton::Middle, .. } if st.dragging => {
             Some(Msg::Release(w))
         }
+        Event::PointerCancel if st.dragging => Some(Msg::CancelDrag(w)),
         Event::Scroll { pos, delta, mods, .. } => {
             if mods.super_key() || mods.control() {
                 // A wheel's notch zooms by a tenth.

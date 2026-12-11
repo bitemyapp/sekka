@@ -2170,14 +2170,12 @@ impl Core {
         {
             platform.invalidate(win, w.tree.nodes[i].own_rect());
         }
-        // A press held by what takes only drags can't end here now: while a
-        // button is down the pointer stays the window's, so leaving it means
-        // the compositor took the pointer (a grab of its own), and the
-        // release goes elsewhere. The next press starts afresh.
-        if w.active.and_then(|a| w.tree.get(a)).is_some_and(|i| w.tree.nodes[i].widget.drags_only()) {
-            w.active = None;
-            w.press_under = None;
-        }
+        // While a button is down the pointer stays the window's, so leaving it
+        // means the compositor took the pointer (a grab of its own), and the
+        // matching release goes elsewhere. End any active capture and tell its
+        // owner so drags cannot stick when the pointer returns.
+        let lost_capture = w.active.take();
+        w.press_under = None;
         if let Some((_, token)) = w.tooltip.take() {
             platform.cancel_timer(token);
         }
@@ -2190,6 +2188,14 @@ impl Core {
                 platform.invalidate(win, w.tree.nodes[i].own_rect());
             }
             self.send(win, i, &Event::PointerLeave, platform);
+        }
+        if let Some(id) = lost_capture
+            && let Some(i) = self.wins.get(&win).and_then(|w| w.tree.get(id))
+        {
+            if self.wins[&win].tree.nodes[i].widget.hover_paints() {
+                platform.invalidate(win, self.wins[&win].tree.nodes[i].own_rect());
+            }
+            self.send(win, i, &Event::PointerCancel, platform);
         }
     }
 
