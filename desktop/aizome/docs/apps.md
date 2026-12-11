@@ -309,7 +309,9 @@ It also changes what used to take typing `sudo` commands:
 - **Early updates** (Updates): a switch to update Sekka from its `main`
   branch as soon as changes are merged, before the nightly checks
   (`change --sekka --follow sekka=main`; off goes back to `nightly`).
-  Sekka keeps that choice through later updates.
+  Sekka keeps that choice through later updates. Sekka following another
+  branch or a pinned commit (`yukimi_config::sekka::Track`) shows that
+  instead, with **Back to Nightly** (`--follow sekka=nightly`).
 - **Desktops**: the system's own choices, as Sekka declares them
   (`programs.yukimi.choices` in `/etc/yukimi/system.json`): which
   desktops are installed, which starts by default, the login screen, who

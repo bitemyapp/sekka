@@ -14,6 +14,7 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use aizome_kit::prelude::*;
+use yukimi_config::sekka::Track;
 use yukimi_system::catalog::{self, Application};
 use yukimi_system::diff::Diff;
 use yukimi_system::generations::Generation;
@@ -1187,9 +1188,11 @@ impl Yukimi {
             self.note("Only a Sekka system can update early", cx);
             return;
         }
-        if self.model.early() == on {
-            self.note(if on { "Sekka updates early already" } else { "Sekka updates from the nightly already" }, cx);
-            return;
+        // Sekka on another branch or commit isn't on the nightly either.
+        match (self.model.track(), on) {
+            (Some(Track::Early), true) => return self.note("Sekka updates early already", cx),
+            (Some(Track::Nightly), false) => return self.note("Sekka updates from the nightly already", cx),
+            _ => {}
         }
         let (heading, body, action) = if on {
             (
