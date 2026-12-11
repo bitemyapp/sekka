@@ -97,8 +97,11 @@ let
 in
 pkgs.testers.runNixOSTest {
   name = "genkan-encrypted-boot-splash";
+  nodeDefaults = ../../../nix/vm-explicit-display.nix;
   nodes = {
     uefi = node "uefi";
+  }
+  // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isx86_64 {
     bios = node "bios";
   };
   enableOCR = true;
@@ -161,11 +164,14 @@ pkgs.testers.runNixOSTest {
 
       for machine, firmware, system, fstab in [
           (uefi, "uefi", "${nodes.uefi.specialisation.encrypted.configuration.system.build.toplevel}", "${nodes.uefi.specialisation.encrypted.configuration.environment.etc.fstab.source}"),
-          (bios, "bios", "${nodes.bios.specialisation.encrypted.configuration.system.build.toplevel}", "${nodes.bios.specialisation.encrypted.configuration.environment.etc.fstab.source}"),
+          ${pkgs.lib.optionalString (nodes ? bios)
+            ''(bios, "bios", "${nodes.bios.specialisation.encrypted.configuration.system.build.toplevel}", "${nodes.bios.specialisation.encrypted.configuration.environment.etc.fstab.source}"),''
+          }
       ]:
           with subtest(f"{firmware}: Genkan encrypts the disk, and the splash is turned on"):
               machine.start()
               machine.wait_for_unit("multi-user.target")
+              assert (machine.execute("test -d /sys/firmware/efi")[0] == 0) == (firmware == "uefi")
               print(machine.succeed(f"GENKAN_TEST_FIRMWARE={firmware} storage-tests install::encryption_tests::encrypted_storage_matrix --ignored --nocapture", timeout=timedelta(minutes=20)))
               # A real installation's activation writes fstab; systemd reloads
               # root's fstab before switch-root.
