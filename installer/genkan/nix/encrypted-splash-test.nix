@@ -10,6 +10,7 @@
 { pkgs }:
 let
   tests = import ./storage-tests.nix { inherit pkgs; };
+  arm = pkgs.stdenv.hostPlatform.isAarch64;
   fixture = firmware: ../rust/src/test-data + "/${firmware}-ext4.nix";
   node =
     firmware:
@@ -39,12 +40,18 @@ let
           useBootLoader = true;
           useEFIBoot = firmware == "uefi";
           mountHostNixStore = true;
-          # No GPU driver in the initrd, as on an installed system: the
-          # passphrase is asked on the firmware's framebuffer, and the
-          # splash moves to the GPU's display once its driver loads.
+          # PC firmware supplies a linear framebuffer until bochs takes
+          # over. The ARM firmware's virtio GOP is BLT-only; Linux needs
+          # virtio_gpu (included in the QEMU guest initrd) to display the
+          # first passphrase prompt.
           qemu.options = [
             "-vga none"
-            "-device VGA,edid=on,xres=1920,yres=1080,vgamem_mb=64"
+            (
+              if arm then
+                "-device virtio-gpu-pci,xres=1920,yres=1080"
+              else
+                "-device VGA,edid=on,xres=1920,yres=1080,vgamem_mb=64"
+            )
           ];
           emptyDiskImages = [
             {
@@ -237,12 +244,25 @@ pkgs.testers.runNixOSTest {
               machine.wait_for_text("boot messages", timeout=WAIT)
               machine.screenshot(f"{firmware}-4-hint")
 
-          with subtest(f"{firmware}: after the GPU takes over, the splash still hears the keyboard"):
-              # bochs took over from simpledrm after the unlock. Plymouth lost
-              # the keyboard then, in about half the boots, and the splash read
-              # the one Plymouth had freed (rust/system/boot-splash/plymouth).
+          with subtest(f"{firmware}: after the display changes, the splash still hears the keyboard"):
+              # On PC bochs replaced simpledrm after unlock. Exercise DRM
+              # device removal and addition on ARM's single KMS display too.
+              ${pkgs.lib.optionalString arm ''
+                machine.succeed("""set -eu
+                  pci=$(readlink -f /sys/class/drm/card0/device)
+                  dev=$(basename "$pci")
+                  driver=$(readlink -f "$pci/driver")
+                  test "$(basename "$driver")" = virtio-pci
+                  test "$(basename "$(readlink -f "$pci"/virtio*/driver)")" = virtio_gpu
+                  echo "$dev" > "$driver/unbind"
+                  udevadm settle
+                  test ! -e /sys/class/drm/card0
+                  echo "$dev" > "$driver/bind"
+                  udevadm settle
+                """)
+              ''}
               drivers = machine.succeed("for c in /sys/class/drm/card[0-9]; do basename $(readlink $c/device/driver); done").split()
-              assert drivers == ["bochs-drm"], drivers
+              assert drivers == ["${if arm then "virtio-pci" else "bochs-drm"}"], drivers
               machine.succeed(
                   "systemd-run --unit=ask --property=StandardOutput=file:/run/answer "
                   + "plymouth ask-for-password --prompt='Please enter passphrase for disk data (cryptdata):'"
