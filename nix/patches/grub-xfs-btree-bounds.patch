@@ -1,0 +1,110 @@
+From: Chris Allen <cma@bitemyapp.com>
+Subject: [PATCH] fs/xfs: Validate B-tree keys and extents against their actual buffers
+
+Commit 6ccc77b59 ("fs/xfs: Fix out-of-bounds read") added a bounds check
+in grub_xfs_read_block() that compares keys + nrec * sizeof(grub_uint64_t)
+against node->data + node->data->data_size.
+
+However, node->data only contains the root directory inode (data->diropen).
+Every other directory or file inode is allocated separately via
+grub_malloc() in iterate_dir_call_hook(), and interior B-tree nodes on
+subsequent loop iterations live in the separately allocated leaf buffer.
+Comparing keys against node->data + node->data->data_size therefore
+compares pointers from unrelated heap allocations and spuriously fails
+with "invalid number of XFS root keys" whenever a B-tree inode (such as
+a large /nix/store directory) or interior B-tree block is allocated at a
+higher address than node->data.
+
+Validate B-tree root keys and child pointers against
+&node->inode + grub_xfs_inode_size(node->data), interior B-tree keys and
+child pointers against leaf + node->data->bsize, leaf extent arrays
+against leaf + node->data->bsize, and inline XFS_INODE_FORMAT_EXT arrays
+against &node->inode + grub_xfs_inode_size(node->data).
+
+Fixes: 6ccc77b59 (fs/xfs: Fix out-of-bounds read)
+---
+--- a/grub-core/fs/xfs.c	2026-12-11 15:48:53.634756630 -0600
++++ b/grub-core/fs/xfs.c	2026-12-11 15:48:53.659890029 -0600
+@@ -595,14 +595,24 @@
+       struct grub_xfs_btree_root *root;
+       const char *keys;
+       int recoffset;
++      grub_addr_t data_end;
++      grub_addr_t exts_end;
+ 
+       leaf = grub_malloc (node->data->bsize);
+       if (leaf == 0)
+         return 0;
+ 
+       root = (struct grub_xfs_btree_root *) grub_xfs_inode_data(&node->inode);
+-      nrec = grub_be_to_cpu16 (root->numrecs);
+       keys = (char *) &root->keys[0];
++      if (grub_add ((grub_addr_t) &node->inode,
++		    grub_xfs_inode_size (node->data), &data_end) ||
++	  (grub_addr_t) keys > data_end)
++	{
++	  grub_error (GRUB_ERR_BAD_FS, "invalid number of XFS root keys");
++	  grub_free (leaf);
++	  return 0;
++	}
++      nrec = grub_be_to_cpu16 (root->numrecs);
+       if (node->inode.fork_offset)
+ 	recoffset = (node->inode.fork_offset - 1) / 2;
+       else
+@@ -612,11 +622,14 @@
+       do
+         {
+           grub_uint64_t i;
+-	  grub_addr_t keys_end, data_end;
++	  grub_uint64_t total_entries;
++	  grub_addr_t keys_end;
+ 
+-	  if (grub_mul (sizeof (grub_uint64_t), nrec, &keys_end) ||
++	  if (recoffset < 0 ||
++	      nrec > (grub_uint64_t) recoffset ||
++	      grub_add (nrec, (grub_uint64_t) recoffset, &total_entries) ||
++	      grub_mul (sizeof (grub_uint64_t), total_entries, &keys_end) ||
+ 	      grub_add ((grub_addr_t) keys, keys_end, &keys_end) ||
+-	      grub_add ((grub_addr_t) node->data, node->data->data_size, &data_end) ||
+ 	      keys_end > data_end)
+ 	    {
+ 	      grub_error (GRUB_ERR_BAD_FS, "invalid number of XFS root keys");
+@@ -657,12 +670,27 @@
+ 
+           nrec = grub_be_to_cpu16 (leaf->numrecs);
+           keys = grub_xfs_btree_keys(node->data, leaf);
++	  if (grub_add ((grub_addr_t) leaf, (grub_size_t) node->data->bsize, &data_end) ||
++	      (grub_addr_t) keys > data_end)
++	    {
++	      grub_error (GRUB_ERR_BAD_FS, "not a correct XFS BMAP node");
++	      grub_free (leaf);
++	      return 0;
++	    }
+ 	  recoffset = ((node->data->bsize - ((char *) keys
+ 					     - (char *) leaf))
+ 		       / (2 * sizeof (grub_uint64_t)));
+ 	}
+       while (leaf->level);
+       exts = (struct grub_xfs_extent *) keys;
++      if (grub_mul (sizeof (struct grub_xfs_extent), nrec, &exts_end) ||
++	  grub_add ((grub_addr_t) exts, exts_end, &exts_end) ||
++	  exts_end > data_end)
++	{
++	  grub_error (GRUB_ERR_BAD_FS, "invalid number of XFS extents");
++	  grub_free (leaf);
++	  return 0;
++	}
+     }
+   else if (node->inode.format == XFS_INODE_FORMAT_EXT)
+     {
+@@ -673,8 +701,8 @@
+       exts = (struct grub_xfs_extent *) grub_xfs_inode_data(&node->inode);
+ 
+       if (grub_mul (sizeof (struct grub_xfs_extent), nrec, &exts_end) ||
+-	  grub_add ((grub_addr_t) node->data, exts_end, &exts_end) ||
+-	  grub_add ((grub_addr_t) node->data, node->data->data_size, &data_end) ||
++	  grub_add ((grub_addr_t) exts, exts_end, &exts_end) ||
++	  grub_add ((grub_addr_t) &node->inode, grub_xfs_inode_size (node->data), &data_end) ||
+ 	  exts_end > data_end)
+ 	{
+ 	  grub_error (GRUB_ERR_BAD_FS, "invalid number of XFS extents");
