@@ -4185,13 +4185,12 @@ in this repository before testing it here.
 
 The workflow and trust script come from immutable main workflow source,
 using `pull_request_target`. The GitHub-hosted permission gate never loads
-PR code. Both permission gates initially check out only
-`scripts/check-pr-trust.py`, from the immutable workflow SHA; the builder's
-checkout also takes `scripts/ci-retain.py` from there and keeps it outside the
-workspace. They verify the head and base parents of GitHub's merge commit.
+PR code. The hosted gate checks out `scripts/check-pr-trust.py` from the
+immutable workflow SHA. Each builder takes the same script and keeps
+that revision's `scripts/ci-retain.py` outside the checkout. All three
+verify the head and base parents of GitHub's merge commit.
 The x86_64 job selects one of wx-workstation's two `sekka-builder` slots.
-The aarch64 job selects the QN10's `sekka-builder-arm64` slot. While the
-ARM flake outputs are being introduced, PR #458 exercises both architectures.
+The aarch64 job selects the QN10's `sekka-builder-arm64` slot.
 After queueing, each isolated builder rechecks trust, then expands the full
 checkout at exactly that merge SHA with credentials persistence disabled. PR
 code then runs only in Nix's evaluator and the daemon's build sandbox: the
@@ -4201,15 +4200,18 @@ cache or ISO. Ordinary PR-owned workflows remain rejected by the runner's
 admission hook.
 
 Each job builds native Uta and every check under its `checks.<system>` with the
-existing lock, including package check phases and the component VM checks;
-each check starts building as soon as it is evaluated. One push reports every
-failing check, and the passing ones stay rooted for the next push. The
-separate `aizome-checks` (run on `main`, see
+existing lock, including package check phases and the component VM checks.
+Each check starts building as soon as it is evaluated. One push reports every
+failing check, and the passing ones stay rooted for the next push.
+Both sets come from `nix/checks.nix`. The x86_64 suite also covers the
+upstream Discord client and NVIDIA installation media. The ARM suite checks
+the QN10 kernel and board configuration on the live and installed systems.
+The separate `aizome-checks` (run on `main`, see
 [Aizome's VM checks on main](#aizomes-vm-checks-on-main)) and `iso-checks`
 legacy outputs, the evaluation of the
 flake's other outputs (the nightly's) and actual ISO installation/hardware
 qualification remain separate. Results
-from all selected architectures appear on the tested PR head as
+from both architectures appear on the tested PR head as
 `Trusted PR / build and tests`. A newer
 push cancels the previous run. To check an already open PR, dispatch from
 main: `gh workflow run pr.yml --ref main -f pr=233`. If the head or base
@@ -4493,8 +4495,9 @@ Install the fine-grained repository administration token described in
 owned by the build operator with mode 0600. The supervisor waits for this
 file and rereads it for each registration. Docker restarts the supervisor
 after a reboot. Actions runner settings show `qn10-1-…` with the labels
-`ARM64` and `sekka-builder-arm64`. The immutable hook admits the ISO
-workflow on the porting branch and manual ISO builds from `main`.
+`ARM64` and `sekka-builder-arm64`. The immutable hook admits the trusted
+PR workflow from `main`, the ISO workflow on the porting branch, and manual
+ISO builds from `main`.
 
 Each job runs as container UID 30500, mapped to a subordinate host UID
 that the Nix daemon treats as untrusted. Only the supervisor sees the
