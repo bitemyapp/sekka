@@ -22,7 +22,6 @@ pub mod ping;
 pub mod procinfo;
 pub mod reset;
 mod view;
-mod x11;
 
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
@@ -327,8 +326,15 @@ pub fn windows_changed(state: &mut State) {
 
 fn ping_all(state: &mut State) {
     state.az.recovery.last_ping = Some(Instant::now());
-    let toplevels: Vec<_> = state.az.windows.values().map(|m| m.toplevel().clone()).collect();
+    let toplevels: Vec<_> = state.az.windows.values().filter_map(|m| m.toplevel().cloned()).collect();
     ping::ping(toplevels);
+    let x11_wins: Vec<_> = state.az.windows.values().filter_map(|m| m.x11().cloned()).collect();
+    for x11 in x11_wins {
+        let ts = state.az.xwayland.next_ping_timestamp();
+        if x11.send_ping(ts).is_ok() {
+            state.az.xwayland.record_ping_sent(x11.window_id());
+        }
+    }
 }
 
 /// Names and icons of apps with windows, and the overlay's fixed labels.
@@ -396,8 +402,17 @@ fn refresh_rows(state: &mut State) {
         let mut pids: Vec<i32> = windows.iter().filter_map(|w| az.window_pid(*w)).collect();
         pids.sort();
         pids.dedup();
-        let not_responding =
-            windows.iter().any(|w| az.windows.get(w).is_some_and(|m| ping::not_responding(m.toplevel())));
+        let not_responding = windows.iter().any(|w| {
+            az.windows.get(w).is_some_and(|m| {
+                if let Some(t) = m.toplevel() {
+                    ping::not_responding(t)
+                } else if let Some(x) = m.x11() {
+                    az.xwayland.ping_waiting(x.window_id()).is_some_and(|d| d >= ping::NOT_RESPONDING_AFTER)
+                } else {
+                    false
+                }
+            })
+        });
         let sample = az.recovery.samples.get(&app_id);
         let name = match az.recovery.names.get(&app_id) {
             Some(n) => n.clone(),
@@ -440,21 +455,13 @@ fn rows_signature(rows: &[Row]) -> Vec<(String, usize, bool, bool, bool)> {
     rows.iter().map(|r| (r.app_id.clone(), r.windows.len(), r.not_responding, r.crashed, r.stopped)).collect()
 }
 
-/// xwayland-satellite's process and display, while it runs.
-fn x11_info(state: &State) -> Option<procinfo::X11> {
-    let satellite = state.az.children.pid_of("xwayland-satellite")? as i32;
-    let display = state.az.children.x_display.clone()?;
-    Some(procinfo::X11 { satellite, display })
-}
-
 fn request_sample(state: &mut State) {
-    let x11 = x11_info(state);
     let r = &mut state.az.recovery;
     r.last_sample = Some(Instant::now());
     let apps: Vec<AppProcs> = r
         .rows
         .iter()
-        .map(|row| AppProcs { key: row.app_id.clone(), pids: row.pids.clone(), x11: x11.clone() })
+        .map(|row| AppProcs { key: row.app_id.clone(), pids: row.pids.clone() })
         .collect();
     if let Some(p) = &r.procinfo {
         p.send(procinfo::Request::Sample(apps));
@@ -567,13 +574,14 @@ fn take_input(state: &mut State) {
     if state.az.popup_grab.is_some() {
         state.dismiss_popup_grab();
     }
+    crate::xwayland::release_keyboard_grab_if_ours(state);
     let time = state.az.start.elapsed().as_millis() as u32;
     if let Some(pointer) = state.az.seat.get_pointer() {
         // A locked or confined pointer is free while it shows.
         state.az.recovery.held_constraint = None;
-        if let Some(f) = pointer.current_focus() {
+        if let Some(surface) = pointer.current_focus().and_then(|f| f.wl_surface_owned()) {
             let mut active = false;
-            with_pointer_constraint(&f.0, &pointer, |c| {
+            with_pointer_constraint(&surface, &pointer, |c| {
                 if let Some(c) = c
                     && c.is_active()
                 {
@@ -581,15 +589,16 @@ fn take_input(state: &mut State) {
                     active = true;
                 }
             });
-            state.az.recovery.held_constraint = active.then(|| f.0.clone());
+            state.az.recovery.held_constraint = active.then_some(surface);
         }
+        let itime = smithay::backend::input::InputTime::from_millis(time);
         let location = pointer.current_location();
         // Off every surface first, so a drag and drop is cancelled rather
         // than dropped where the pointer is.
-        pointer.motion(state, None, &MotionEvent { location, serial: SERIAL_COUNTER.next_serial(), time });
+        pointer.motion(state, None, &MotionEvent { location, serial: SERIAL_COUNTER.next_serial(), time: itime });
         if pointer.is_grabbed() {
-            pointer.unset_grab(state, SERIAL_COUNTER.next_serial(), time);
-            pointer.motion(state, None, &MotionEvent { location, serial: SERIAL_COUNTER.next_serial(), time });
+            pointer.unset_grab(state, SERIAL_COUNTER.next_serial(), itime);
+            pointer.motion(state, None, &MotionEvent { location, serial: SERIAL_COUNTER.next_serial(), time: itime });
         }
         pointer.frame(state);
     }
@@ -791,7 +800,7 @@ pub fn pointer_button(state: &mut State, button: u32, pressed: bool) -> bool {
         && let Some(s) = state.az.recovery.unconstrained.clone()
     {
         let pos = state.az.pointer_pos;
-        if matches!(state.surface_at(pos), Some((f, _, _)) if f.0 == s) || !s.alive() {
+        if matches!(state.surface_at(pos), Some((f, _, _)) if f.is_wl_surface(&s)) || !s.alive() {
             state.az.recovery.unconstrained = None;
         }
     }
@@ -833,7 +842,15 @@ pub fn pointer_moved(state: &mut State, old: Point<f64, Logical>, pos: Point<f64
         return false;
     }
     if let Some(pointer) = state.az.seat.get_pointer() {
-        pointer.motion(state, None, &MotionEvent { location: pos, serial: SERIAL_COUNTER.next_serial(), time });
+        pointer.motion(
+            state,
+            None,
+            &MotionEvent {
+                location: pos,
+                serial: SERIAL_COUNTER.next_serial(),
+                time: smithay::backend::input::InputTime::from_millis(time),
+            },
+        );
         pointer.frame(state);
     }
     state.az.cursor_override = Some(CursorIcon::Default);
@@ -983,12 +1000,8 @@ fn force_quit(state: &mut State, app: &str) -> Result<String, String> {
     if pids.is_empty() {
         return Err(format!("{app} has no process to stop"));
     }
-    let x11 = x11_info(state);
     let Some(procinfo) = &state.az.recovery.procinfo else { return Err("the process thread isn't running".into()) };
-    procinfo.send(procinfo::Request::Kill(AppProcs { key: app.to_string(), pids: pids.clone(), x11: x11.clone() }));
-    // Satellite's connection carries every X11 app: never cut it (it closes
-    // a dead X client's windows itself).
-    let pids: Vec<i32> = pids.into_iter().filter(|p| x11.as_ref().is_none_or(|x| x.satellite != *p)).collect();
+    procinfo.send(procinfo::Request::Kill(AppProcs { key: app.to_string(), pids: pids.clone() }));
     let app = app.to_string();
     let name = state.az.recovery.names.get(&app).cloned().unwrap_or(app.clone());
     let _ = state.az.lh.insert_source(Timer::from_duration(LINGER), move |_, _, state: &mut State| {
@@ -1007,7 +1020,13 @@ fn disconnect_lingering(state: &mut State, app: &str, pids: &[i32]) {
         if state.az.window_app(m.id).as_deref() != Some(app) {
             continue;
         }
-        if let Ok(client) = state.az.dh.get_client(m.surface().id()) {
+        let Some(surface) = m.surface() else { continue };
+        if let Ok(client) = state.az.dh.get_client(surface.id()) {
+            // Never disconnect Xwayland itself: its single Wayland connection
+            // carries every X11 app.
+            if state.az.xwayland.is_xwayland_client(&client) {
+                continue;
+            }
             let pid = client.get_credentials(&state.az.dh).ok().map(|c| c.pid);
             if pid.is_some_and(|p| pids.contains(&p)) && !clients.contains(&client.id()) {
                 clients.push(client.id());
@@ -1150,7 +1169,7 @@ fn input_state(state: &State) -> aizome_ipc::InputState {
                 "popup".to_string()
             } else {
                 match pointer.grab_start_data() {
-                    Some(d) => match d.focus.as_ref().and_then(|(f, _)| app_of(&f.0)) {
+                    Some(d) => match d.focus.as_ref().and_then(|(f, _)| f.wl_surface_owned()).and_then(|s| app_of(&s)) {
                         Some(app) => format!("button {} on {app}", d.button),
                         None => format!("button {} on the compositor", d.button),
                     },
@@ -1158,9 +1177,9 @@ fn input_state(state: &State) -> aizome_ipc::InputState {
                 }
             });
         }
-        if let Some(f) = pointer.current_focus() {
-            out.pointer_focus = app_of(&f.0);
-            out.pointer_constraint = with_pointer_constraint(&f.0, &pointer, |c| {
+        if let Some(s) = pointer.current_focus().and_then(|f| f.wl_surface_owned()) {
+            out.pointer_focus = app_of(&s);
+            out.pointer_constraint = with_pointer_constraint(&s, &pointer, |c| {
                 c.filter(|c| c.is_active()).map(|c| match &*c {
                     PointerConstraint::Locked(_) => "locked".to_string(),
                     PointerConstraint::Confined(_) => "confined".to_string(),
@@ -1176,7 +1195,7 @@ fn input_state(state: &State) -> aizome_ipc::InputState {
         let mut keys: Vec<u32> = k.pressed_keys().into_iter().map(|k| k.raw().saturating_sub(8)).collect();
         keys.sort();
         out.pressed_keys = keys;
-        out.keyboard_focus = k.current_focus().and_then(|f| app_of(&f.0));
+        out.keyboard_focus = k.current_focus().and_then(|f| f.wl_surface_owned()).and_then(|s| app_of(&s));
     }
     out.cursor_hidden = az.cursor_override.is_none() && matches!(az.cursor_status, CursorImageStatus::Hidden);
     out.cursor_name = match (&az.cursor_override, &az.cursor_status) {

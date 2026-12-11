@@ -278,8 +278,8 @@ impl Udev {
                         if let crate::backend::Backend::Udev(u) = &mut state.backend {
                             for d in u.devices.values_mut() {
                                 let res = match &mut d.manager {
-                                    Manager::Gles(m) => m.activate(false),
-                                    Manager::Pixman(m) => m.activate(false),
+                                    Manager::Gles(m) => m.lock().activate(false),
+                                    Manager::Pixman(m) => m.lock().activate(false),
                                 };
                                 if let Err(e) = res {
                                     error!("reactivating a DRM device: {e}");
@@ -898,7 +898,7 @@ fn device_added(state: &mut State, node: DrmNode, path: &Path) -> Result<(), Str
         Renderers::Gles(gpus) => {
             let (gbm, render_node) = gles_node.ok_or("no GBM device")?;
             let allocator = GbmAllocator::new(gbm.clone(), GbmBufferFlags::RENDERING | GbmBufferFlags::SCANOUT);
-            let exporter = GbmFramebufferExporter::new(gbm.clone(), render_node);
+            let exporter = GbmFramebufferExporter::new(gbm.clone(), render_node.into());
             let target = render_node.unwrap_or(u.primary_gpu);
             let mut r = gpus.single_renderer(&target).map_err(|e| format!("renderer: {e:?}"))?;
             let formats: FormatSet = r
@@ -1310,6 +1310,7 @@ fn connector_connected_as(
             subpixel: Subpixel::Unknown,
             make: make.clone(),
             model: model.clone(),
+            serial_number: serial.clone(),
         },
     );
     for m in &modes {
@@ -1353,19 +1354,21 @@ fn connector_connected_as(
     let drm_output = match (&mut u.renderers, &mut device.manager) {
         (Renderers::Gles(gpus), Manager::Gles(m)) => {
             let Ok(mut r) = gpus.single_renderer(&render_node) else { return };
-            m.initialize_output::<_, OutputElement<UdevRenderer<'_>>>(
-                crtc,
-                drm_mode,
-                &[info.handle()],
-                &output,
-                None,
-                &mut r,
-                &DrmOutputRenderElements::default(),
-            )
-            .map(|o| SurfaceOutput::Gles(Box::new(o)))
-            .map_err(|e| format!("{e:?}"))
+            m.lock()
+                .initialize_output::<_, OutputElement<UdevRenderer<'_>>>(
+                    crtc,
+                    drm_mode,
+                    &[info.handle()],
+                    &output,
+                    None,
+                    &mut r,
+                    &DrmOutputRenderElements::default(),
+                )
+                .map(|o| SurfaceOutput::Gles(Box::new(o)))
+                .map_err(|e| format!("{e:?}"))
         }
         (Renderers::Pixman(r), Manager::Pixman(m)) => m
+            .lock()
             .initialize_output::<_, OutputElement<PixmanRenderer>>(
                 crtc,
                 drm_mode,
@@ -1515,7 +1518,7 @@ fn libinput_event(state: &mut State, event: InputEvent<LibinputInputBackend>) {
                 .and_then(|p| std::fs::read_to_string(p.join("device/id/bustype")).ok())
                 .and_then(|s| u16::from_str_radix(s.trim(), 16).ok());
             let bus = crate::keyboards::bus(bustype, d.id_vendor());
-            let k = crate::keyboards::Keyboard::new(d.name(), d.id_vendor(), d.id_product(), bus);
+            let k = crate::keyboards::Keyboard::new(&d.name(), d.id_vendor(), d.id_product(), bus);
             state.keyboard_added(d.sysname().to_owned(), k);
         }
     } else if let InputEvent::DeviceRemoved { device } = &event {
@@ -1870,6 +1873,7 @@ mod tests {
             subpixel: Subpixel::Unknown,
             make: "Unknown".into(),
             model: "Unknown".into(),
+            serial_number: "Unknown".into(),
         };
         Output::new(name.into(), physical)
     }

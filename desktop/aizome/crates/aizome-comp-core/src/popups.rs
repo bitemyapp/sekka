@@ -74,7 +74,7 @@ impl Aizome {
     pub fn popup_under(&self, pos: Point<f64, Logical>) -> Option<SurfaceAt> {
         for p in self.placed_popups().into_iter().rev() {
             if let Some((s, loc)) = under_from_surface_tree(p.popup.wl_surface(), pos, p.loc, WindowSurfaceType::ALL) {
-                return Some((Focus(s), loc.to_f64(), p.owner));
+                return Some((Focus::Wayland(s), loc.to_f64(), p.owner));
             }
         }
         None

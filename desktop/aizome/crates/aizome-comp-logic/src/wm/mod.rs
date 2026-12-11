@@ -181,9 +181,8 @@ impl Win {
 /// without an always-on-top protocol:
 /// - GNOME Keyring (`gcr-prompter`, `org.gnome.gcr.Prompter`)
 /// - GnuPG (`pinentry`, `pinentry-*`, `org.gnupg.pinentry-qt`)
-/// - OpenSSH / X11 askpass (`ssh-askpass`, `*-ssh-askpass`, `SshAskpass` as
-///   forwarded by `xwayland-satellite` for `x11-ssh-askpass`, `ksshaskpass`,
-///   `org.kde.ksshaskpass`)
+/// - OpenSSH / X11 askpass (`ssh-askpass`, `*-ssh-askpass`, `SshAskpass` from
+///   `x11-ssh-askpass`'s `WM_CLASS`, `ksshaskpass`, `org.kde.ksshaskpass`)
 ///
 /// Trade-off: matching relies on the client-supplied `xdg_toplevel` app_id.
 /// To prevent a spoofed prompt from displacing an active genuine prompt during
@@ -571,20 +570,33 @@ impl Model {
         self.screen_at(w.rect).is_none_or(|s| s.desk != self.current)
     }
 
-    /// Floating windows above the rest, the focused auth-prompt family above
-    /// other floating windows (so a second overlapping prompt cannot cover the
-    /// one receiving keystrokes), and above those a full-screen window that has
-    /// the focus, or that was focused last on a Desk another display shows.
+    /// Whether `id` or any transient ancestor is floating.
+    fn has_floating_ancestor(&self, mut id: WinId) -> bool {
+        for _ in 0..self.wins.len() {
+            let Some(w) = self.wins.get(&id) else { return false };
+            if w.float {
+                return true;
+            }
+            let Some(parent) = w.parent else { return false };
+            id = parent;
+        }
+        false
+    }
+
+    /// Floating windows (and their transient dialogs) above the rest, the
+    /// focused auth-prompt family above other floating windows (so a second
+    /// overlapping prompt cannot cover the one receiving keystrokes), and
+    /// above those a full-screen window that has the focus, or that was
+    /// focused last on a Desk another display shows.
     fn ranked(&self, mut ids: Vec<WinId>) -> Vec<WinId> {
         let focused_prompt_root =
             self.focused.and_then(|f| self.is_shown(f).then(|| self.auth_prompt_root(f)).flatten());
         let rank = |id: &WinId| {
-            let w = &self.wins[id];
             if self.fullscreen_front(*id) {
                 3
             } else if focused_prompt_root.is_some() && self.auth_prompt_root(*id) == focused_prompt_root {
                 2
-            } else if w.float || self.auth_prompt_root(*id).is_some() {
+            } else if self.has_floating_ancestor(*id) || self.auth_prompt_root(*id).is_some() {
                 1
             } else {
                 0

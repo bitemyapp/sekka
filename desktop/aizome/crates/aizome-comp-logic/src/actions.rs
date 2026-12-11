@@ -9,10 +9,9 @@ use smithay::backend::renderer::utils::with_renderer_surface_state;
 use smithay::output::Output;
 use smithay::reexports::wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode as DecorationMode;
 use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel;
-use smithay::reexports::wayland_server::Resource;
 use smithay::utils::Serial;
 use smithay::wayland::compositor::with_states;
-use smithay::wayland::shell::xdg::{ToplevelSurface, XdgToplevelSurfaceData};
+use smithay::wayland::shell::xdg::{ToplevelCachedState, ToplevelSurface, XdgToplevelSurfaceData};
 use tracing::info;
 
 use crate::prelude::*;
@@ -88,10 +87,38 @@ impl Actions for State {
     /// Focuses a window (or nothing): the model, keyboard focus, activated
     /// states, decorations and IPC.
     fn focus_window(&mut self, id: Option<WinId>) {
+        // If an X11 parent has a shown `_NET_WM_STATE_MODAL` transient child
+        // (e.g. VLC's first-run dialog mapped before its parent, or clicking a
+        // modal-blocked main window), raise the parent + modal stack together
+        // and focus the topmost modal child instead of the blocked parent.
+        let modal_target = id.and_then(|target| {
+            let l = self.lg.r();
+            let mut cur = target;
+            let mut redirected = None;
+            for _ in 0..8 {
+                let modal_child = l.wm.shown_stacking().into_iter().rev().find(|&c| {
+                    l.wm.get(c).is_some_and(|w| w.parent == Some(cur))
+                        && self.az.windows.get(&c).and_then(|m| m.x11()).is_some_and(|x| x.is_modal())
+                });
+                match modal_child {
+                    Some(child) => {
+                        cur = child;
+                        redirected = Some(child);
+                    }
+                    None => break,
+                }
+            }
+            redirected
+        });
         let l = self.lg.m();
         let prev = l.wm.focused();
         let desk = l.wm.current_desk();
-        l.wm.focus(id);
+        if let (Some(parent), Some(child)) = (id, modal_target) {
+            l.wm.raise(parent);
+            l.wm.focus(Some(child));
+        } else {
+            l.wm.focus(id);
+        }
         let now = l.wm.focused();
         // A window on another display takes the focus there.
         if l.wm.current_desk() != desk {
@@ -126,7 +153,7 @@ impl Actions for State {
             }
             self.az.ipc.emit(&Event::WindowFocused { id: now });
             // Focus moving to another window closes the open menus.
-            let surface = now.and_then(|w| self.az.windows.get(&w)).map(|m| m.surface().clone());
+            let surface = now.and_then(|w| self.az.windows.get(&w)).and_then(|m| m.surface());
             if self.az.popup_grab.as_ref().is_some_and(|g| g.live() && surface.as_ref() != Some(&g.root)) {
                 self.dismiss_popup_grab();
             }
@@ -178,7 +205,7 @@ impl Actions for State {
 
     fn close_window(&mut self, id: WinId) {
         if let Some(m) = self.az.windows.get(&id) {
-            m.toplevel().send_close();
+            m.send_close();
         }
     }
 
@@ -302,25 +329,39 @@ impl Actions for State {
     }
 
     fn set_float(&mut self, id: WinId, on: Option<bool>) {
-        let l = self.lg.m();
-        for m in l.wm.group_members(id) {
-            if let Some(w) = l.wm.get_mut(m) {
-                w.float = on.unwrap_or(!w.float);
+        let members = {
+            let l = self.lg.m();
+            let members = l.wm.group_members(id);
+            for &m in &members {
+                if let Some(w) = l.wm.get_mut(m) {
+                    w.float = on.unwrap_or(!w.float);
+                }
+                let d = l.data(m);
+                d.late_prompt_until = None;
+                d.late_prompt_may_focus = false;
+                l.window_changed(m);
             }
-            let d = l.data(m);
-            d.late_prompt_until = None;
-            d.late_prompt_may_focus = false;
-            l.window_changed(m);
+            members
+        };
+        for m in members {
+            self.configure(m);
         }
         self.redraw_window(id);
     }
 
     fn set_sticky(&mut self, id: WinId, on: Option<bool>) {
-        let l = self.lg.m();
-        let now = l.wm.get(id).is_some_and(|w| w.sticky);
-        l.wm.set_sticky(id, on.unwrap_or(!now));
-        for m in l.wm.group_members(id) {
-            l.window_changed(m);
+        let members = {
+            let l = self.lg.m();
+            let now = l.wm.get(id).is_some_and(|w| w.sticky);
+            l.wm.set_sticky(id, on.unwrap_or(!now));
+            let members = l.wm.group_members(id);
+            for &m in &members {
+                l.window_changed(m);
+            }
+            members
+        };
+        for m in members {
+            self.configure(m);
         }
         self.az.window_outputs_dirty = true;
         self.az.queue_redraw_all();
@@ -633,44 +674,63 @@ pub(crate) fn configure_serial(st: &mut State, id: WinId) -> Option<Serial> {
     let focused = l.wm.focused() == Some(id);
     let parked = l.wm.is_parked_window(id);
     let placement = w.placement;
+    let float = w.float;
+    let sticky = w.sticky;
     let ssd = w.ssd;
     let rect = w.rect;
     let requested = l.wins.get(&id).and_then(|d| d.requested_size);
     let size = requested.or_else(|| (placement != Placement::Free).then_some((rect.w, rect.h)));
     let bounds = st.az.output_for_rect(rect).map(|o| window_area(&st.az, &o));
     let insets = l.insets_for(id);
-    let toplevel = m.toplevel().clone();
-    toplevel.with_pending_state(|s| {
-        use xdg_toplevel::State as S;
-        let set = |s: &mut smithay::wayland::shell::xdg::ToplevelState, st: S, on: bool| {
-            if on {
-                s.states.set(st);
-            } else {
-                s.states.unset(st);
+    let hidden = parked || w.minimised || w.hidden;
+    if let Some(toplevel) = m.toplevel().cloned() {
+        toplevel.with_pending_state(|s| {
+            use xdg_toplevel::State as S;
+            let set = |s: &mut smithay::wayland::shell::xdg::ToplevelState, st: S, on: bool| {
+                if on {
+                    s.states.set(st);
+                } else {
+                    s.states.unset(st);
+                }
+            };
+            set(s, S::Activated, focused);
+            // A parked Desk's windows: clients stop drawing until it wakes
+            // (smithay leaves it out for clients older than xdg-shell 6).
+            set(s, S::Suspended, parked);
+            set(s, S::Maximized, placement == Placement::Fill);
+            set(s, S::Fullscreen, placement == Placement::Fullscreen);
+            let left = placement == Placement::SplitLeft;
+            let right = placement == Placement::SplitRight;
+            set(s, S::TiledLeft, left || placement == Placement::Fill);
+            set(s, S::TiledRight, right || placement == Placement::Fill);
+            set(s, S::TiledTop, left || right || placement == Placement::Fill);
+            set(s, S::TiledBottom, left || right || placement == Placement::Fill);
+            if let Some((w, h)) = size {
+                s.size = Some((w, h).into());
             }
+            if let Some(b) = bounds {
+                let b = b.inset(insets);
+                s.bounds = Some((b.w, b.h).into());
+            }
+            s.decoration_mode = Some(if ssd { DecorationMode::ServerSide } else { DecorationMode::ClientSide });
+        });
+        if toplevel.is_initial_configure_sent() { toplevel.send_pending_configure() } else { None }
+    } else if let Some(x11) = m.x11().cloned() {
+        let _ = x11.set_activated(focused);
+        let _ = x11.set_maximized(placement == Placement::Fill);
+        let _ = x11.set_fullscreen(placement == Placement::Fullscreen);
+        let _ = x11.set_above(float);
+        let _ = x11.set_sticky(sticky);
+        let _ = x11.set_hidden(hidden);
+        let target = match size {
+            Some((sw, sh)) => Rect::new(rect.x, rect.y, sw, sh),
+            None => rect,
         };
-        set(s, S::Activated, focused);
-        // A parked Desk's windows: clients stop drawing until it wakes
-        // (smithay leaves it out for clients older than xdg-shell 6).
-        set(s, S::Suspended, parked);
-        set(s, S::Maximized, placement == Placement::Fill);
-        set(s, S::Fullscreen, placement == Placement::Fullscreen);
-        let left = placement == Placement::SplitLeft;
-        let right = placement == Placement::SplitRight;
-        set(s, S::TiledLeft, left || placement == Placement::Fill);
-        set(s, S::TiledRight, right || placement == Placement::Fill);
-        set(s, S::TiledTop, left || right || placement == Placement::Fill);
-        set(s, S::TiledBottom, left || right || placement == Placement::Fill);
-        if let Some((w, h)) = size {
-            s.size = Some((w, h).into());
-        }
-        if let Some(b) = bounds {
-            let b = b.inset(insets);
-            s.bounds = Some((b.w, b.h).into());
-        }
-        s.decoration_mode = Some(if ssd { DecorationMode::ServerSide } else { DecorationMode::ClientSide });
-    });
-    if toplevel.is_initial_configure_sent() { toplevel.send_pending_configure() } else { None }
+        aizome_comp_core::xwayland::sync_x11_geometry(&x11, target);
+        None
+    } else {
+        None
+    }
 }
 
 /// Computes the committed content rectangle for a client commit of `size`,
@@ -1112,6 +1172,12 @@ pub fn first_configure(st: &mut State, toplevel: &ToplevelSurface) {
 
 /// A toplevel drew its first frame: it joins the desktop.
 pub fn window_mapped(st: &mut State, id: WinId, info: &MapInfo) {
+    let initial_x11_size = st.az.windows.get(&id).and_then(|m| {
+        m.x11().map(|_| {
+            let s = m.window.geometry().size;
+            (s.w, s.h)
+        })
+    });
     let l = st.lg.m();
     l.wm.insert_as(id, &info.app_id, &info.title, info.pid, Rect::new(0, 0, info.size.0, info.size.1), info.parent);
     if let Some(w) = l.wm.get_mut(id) {
@@ -1131,9 +1197,14 @@ pub fn window_mapped(st: &mut State, id: WinId, info: &MapInfo) {
     );
     place_new_window(st, id, info.size, info.parent);
 
-    // Apply pre-map fullscreen before `tab_host` so it sees `w.fullscreen()`.
+    if info.sticky {
+        st.lg.m().wm.set_sticky(id, true);
+    }
+    // Apply pre-map fullscreen/maximized before `tab_host` so it sees `w.fullscreen()`.
     if info.fullscreen {
         set_fullscreen_on(st, id, Some(true), info.fullscreen_output.clone(), true);
+    } else if info.maximized {
+        st.set_fill(id, Some(true));
     }
     // A new window of the focused app joins its group, when asked for: an
     // ordinary, non-full-screen window on an ordinary, non-full-screen one
@@ -1147,6 +1218,12 @@ pub fn window_mapped(st: &mut State, id: WinId, info: &MapInfo) {
         st.lg.m().auto_focusing = true;
         st.stack(host, id);
         st.lg.m().auto_focusing = prev;
+    }
+    if let Some(initial) = initial_x11_size
+        && let Some(rect) = st.lg.r().wm.get(id).map(|w| w.rect)
+        && initial != (rect.w, rect.h)
+    {
+        st.request_size(id, rect.w, rect.h);
     }
     st.az.window_outputs_dirty = true;
     if st.lg.r().wm.should_auto_focus(id) {
@@ -1168,10 +1245,9 @@ pub fn window_committed(st: &mut State, id: WinId, is_root: bool) {
     }
     let Some(m) = st.az.windows.get(&id) else { return };
     let window = m.window.clone();
-    let toplevel = m.toplevel().clone();
+    let ssd = m.is_ssd();
+    let toplevel = m.toplevel().cloned();
     // Decoration mode changes.
-    let committed = toplevel.current_state();
-    let ssd = committed.decoration_mode == Some(DecorationMode::ServerSide);
     let l = st.lg.m();
     if l.wm.get(id).is_some_and(|w| w.ssd != ssd) {
         let old = l.wm.get(id).map(|w| w.rect).unwrap();
@@ -1190,15 +1266,52 @@ pub fn window_committed(st: &mut State, id: WinId, is_root: bool) {
     let placement = w.placement;
     let size = (geo.size.w.max(1), geo.size.h.max(1));
     let requested = l.wins.get(&id).and_then(|d| d.requested_size);
-    let has_anchors = l.wins.get(&id).is_some_and(|d| !d.resize_anchors.is_empty());
-    let (current_serial, pending_empty_and_synced) = with_states(toplevel.wl_surface(), |states| {
-        let data = states.data_map.get::<XdgToplevelSurfaceData>().unwrap().lock().unwrap();
-        let synced = data.pending_configures().is_empty() && data.current_serial == data.configure_serial;
-        (data.current_serial.map(u32::from), synced)
-    });
-    let latest_committed = (requested.is_none() && !has_anchors) || pending_empty_and_synced;
-    let settled = latest_committed && requested.is_none_or(|wanted| committed.size.map(|s| (s.w, s.h)) == Some(wanted));
-    let anchor = l.anchor_for_serial(id, current_serial, settled);
+    let (settled, anchor) = if let Some(toplevel) = toplevel {
+        let committed_size = toplevel.with_committed_state(|s| s.and_then(|s| s.size));
+        let has_anchors = l.wins.get(&id).is_some_and(|d| !d.resize_anchors.is_empty());
+        let (current_serial, pending_empty_and_synced) = with_states(toplevel.wl_surface(), |states| {
+            let data = states.data_map.get::<XdgToplevelSurfaceData>().unwrap().lock().unwrap();
+            let committed_serial = states
+                .cached_state
+                .get::<ToplevelCachedState>()
+                .current()
+                .last_acked
+                .as_ref()
+                .map(|c| c.serial);
+            let latest_acked_serial = data.last_acked.as_ref().map(|c| c.serial);
+            let synced = data.pending_configures().is_empty() && committed_serial == latest_acked_serial;
+            (committed_serial.map(u32::from), synced)
+        });
+        let latest_committed = (requested.is_none() && !has_anchors) || pending_empty_and_synced;
+        let settled = latest_committed && requested.is_none_or(|wanted| committed_size.map(|s| (s.w, s.h)) == Some(wanted));
+        let anchor = l.anchor_for_serial(id, current_serial, settled);
+        (settled, anchor)
+    } else {
+        // X11 windows have no configure-ack serial on wl_surface commit:
+        // 1) Ignore bufferless commits where `X11Surface::bbox()` falls back to
+        //    `last_configure.size`, so we never prematurely clear `requested_size`
+        //    before Xwayland commits a real buffer of that size.
+        // 2) Use synthetic serial 0 for interactive resize anchors and ignore
+        //    in-flight pre-configure buffers when no resize anchor is active so
+        //    windows don't snap back on map-time min_size clamping, Fill,
+        //    Fullscreen, or Resize.
+        let has_buffer = window.x11_surface().and_then(|x| x.wl_surface()).is_some_and(|s| {
+            with_states(&s, |states| {
+                states
+                    .data_map
+                    .get::<smithay::backend::renderer::utils::RendererSurfaceStateUserData>()
+                    .and_then(|d| d.lock().unwrap().surface_size())
+                    .is_some()
+            })
+        });
+        if !has_buffer {
+            st.redraw_window(id);
+            return;
+        }
+        let settled = requested.is_none_or(|wanted| size == wanted);
+        let anchor = l.anchor_for_serial(id, Some(0), settled);
+        (settled, anchor)
+    };
     if !settled && anchor.is_none() {
         // The client is still drawing an older configure. In particular,
         // do not copy that obsolete size to every member of a tab group.
@@ -1284,6 +1397,7 @@ pub fn toplevel_request(st: &mut State, id: WinId, req: ToplevelRequest) {
             crate::grabs::start_client_resize(st, &seat, id, serial, crate::grabs::edges_from_xdg(edges))
         }
         ToplevelRequest::Maximize(on) => st.set_fill(id, Some(on)),
+        ToplevelRequest::Sticky(on) => st.set_sticky(id, Some(on)),
         ToplevelRequest::Fullscreen { on, output } => set_fullscreen_on(st, id, Some(on), output, true),
         ToplevelRequest::Minimize => st.minimise(id),
         ToplevelRequest::WindowMenu(location) => {
@@ -1345,6 +1459,9 @@ pub fn toplevel_request(st: &mut State, id: WinId, req: ToplevelRequest) {
             } else if promoted {
                 st.az.window_outputs_dirty = true;
             }
+            if promoted {
+                st.configure(id);
+            }
             st.redraw_window(id);
         }
         ToplevelRequest::TitleChanged(title) => {
@@ -1365,6 +1482,9 @@ pub fn toplevel_request(st: &mut State, id: WinId, req: ToplevelRequest) {
                 }
             }
             l.window_changed(id);
+            if float {
+                st.configure(id);
+            }
         }
         ToplevelRequest::Activate { valid } => {
             let l = st.lg.m();
@@ -1380,6 +1500,28 @@ pub fn toplevel_request(st: &mut State, id: WinId, req: ToplevelRequest) {
                     w.urgent = true;
                 }
                 l.window_changed(id);
+            }
+        }
+        ToplevelRequest::ClientResize { w: req_w, h: req_h } => {
+            let eligible = {
+                let l = st.lg.r();
+                l.wm.get(id).is_some_and(|win| win.placement == Placement::Free)
+                    && l.wm.is_group_active(id)
+                    && !st.has_logic_pointer_grab()
+            };
+            if !eligible {
+                return;
+            }
+            let (usable, insets) = st.usable_for(id);
+            let max_w = (usable.w - insets.left - insets.right).max(1);
+            let max_h = (usable.h - insets.top - insets.bottom).max(1);
+            let new_w = req_w.clamp(1, max_w);
+            let new_h = req_h.clamp(1, max_h);
+            let Some(old) = st.lg.r().wm.get(id).map(|w| w.rect) else { return };
+            let desired = crate::wm::fit_into(Rect::new(old.x, old.y, new_w, new_h), usable, insets);
+            if desired != old {
+                st.lg.m().wm.fit_rect(id, desired);
+                after_placement(st, id, Some(old), desired);
             }
         }
         ToplevelRequest::Decorations => st.configure(id),
@@ -1467,23 +1609,30 @@ pub fn adopt_windows(st: &mut State) {
     }
     for id in ids {
         let Some(m) = st.az.windows.get(&id) else { continue };
-        let toplevel = m.toplevel().clone();
-        let has_buffer = with_renderer_surface_state(toplevel.wl_surface(), |s| s.buffer().is_some()).unwrap_or(false);
+        let Some(surface) = m.surface() else { continue };
+        let has_buffer = with_renderer_surface_state(&surface, |s| s.buffer().is_some()).unwrap_or(false);
         if !has_buffer {
             continue;
         }
-        let ssd = toplevel.current_state().decoration_mode == Some(DecorationMode::ServerSide);
-        let (app_id, title) = aizome_comp_core::shell::toplevel_ids(&toplevel);
+        let ssd = m.is_ssd();
+        let (app_id, title) = m.app_id_and_title();
         let view = m.view.clone();
         let geo = m.window.geometry();
-        let pid = st
-            .az
-            .dh
-            .get_client(toplevel.wl_surface().id())
-            .ok()
-            .and_then(|c| c.get_credentials(&st.az.dh).ok())
-            .map(|c| c.pid);
-        let parent = toplevel.parent().and_then(|p| st.az.window_for_surface(&p));
+        let pid = st.az.window_pid(id);
+        let parent = if let Some(t) = m.toplevel() {
+            t.parent().and_then(|p| st.az.window_for_surface(&p))
+        } else if let Some(x) = m.x11() {
+            x.is_transient_for().and_then(|pw| st.az.xwayland.win_id_for_x11(pw))
+        } else {
+            None
+        };
+        let tag = if let Some(t) = m.toplevel() {
+            aizome_comp_core::protocols::toplevel_tag::tag(t)
+        } else if let Some(x) = m.x11() {
+            aizome_comp_core::xwayland::x11_tag(x)
+        } else {
+            None
+        };
         let l = st.lg.m();
         l.wins.entry(id).or_default();
         if let Some(w) = l.wm.get_mut(id) {
@@ -1497,7 +1646,7 @@ pub fn adopt_windows(st: &mut State) {
         }
         // New to the model (it opened while there was no logic): its tag
         // as it is now is all there is to go by.
-        let role = Role::from_tag(aizome_comp_core::protocols::toplevel_tag::tag(&toplevel).as_deref());
+        let role = Role::from_tag(tag.as_deref());
         let size = (geo.size.w.max(1), geo.size.h.max(1));
         let rect = if view.rect.is_empty() { Rect::new(0, 0, size.0, size.1) } else { view.rect };
         l.wm.insert_as(id, &app_id, &title, pid, rect, parent);

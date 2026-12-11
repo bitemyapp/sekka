@@ -12,12 +12,12 @@
 
 use smithay::backend::input::{
     AbsolutePositionEvent, Axis, AxisSource, ButtonState, Device as _, DeviceCapability, Event as _, GestureBeginEvent,
-    GestureEndEvent, GesturePinchUpdateEvent as _, GestureSwipeUpdateEvent as _, InputBackend, InputEvent, KeyState,
-    KeyboardKeyEvent, PointerAxisEvent, PointerButtonEvent, PointerMotionEvent, Switch, SwitchState,
+    GestureEndEvent, GesturePinchUpdateEvent as _, GestureSwipeUpdateEvent as _, InputBackend, InputEvent, InputTime,
+    KeyState, KeyboardKeyEvent, PointerAxisEvent, PointerButtonEvent, PointerMotionEvent, Switch, SwitchState,
     SwitchToggleEvent as _, TouchEvent,
 };
 use smithay::desktop::{WindowSurfaceType, layer_map_for_output};
-use smithay::input::keyboard::{Keycode, Keysym, KeysymHandle, ModifiersState, keysyms};
+use smithay::input::keyboard::{KeyboardSource, Keycode, Keysym, KeysymHandle, ModifiersState, keysyms};
 use smithay::input::pointer::RelativeMotionEvent;
 use smithay::input::touch::{DownEvent, UpEvent};
 use smithay::output::Output;
@@ -70,27 +70,32 @@ impl State {
             InputEvent::Keyboard { event } => {
                 self.key_from(Some(&event.device().id()));
                 let pressed = event.state() == KeyState::Pressed;
-                self.keyboard_key(event.key_code().raw().saturating_sub(8), pressed, event.time_msec());
+                self.keyboard_key(event.key_code().raw().saturating_sub(8), pressed, event.time().millis());
             }
             InputEvent::PointerMotion { event } => {
-                self.pointer_motion_relative(event.delta(), event.delta_unaccel(), event.time(), event.time_msec());
+                self.pointer_motion_relative(
+                    event.delta(),
+                    event.delta_unaccel(),
+                    event.time().micros(),
+                    event.time().millis(),
+                );
             }
             InputEvent::PointerMotionAbsolute { event } => {
                 let Some(output) = self.az.outputs.first().cloned() else { return };
                 let geo = self.az.output_geometry(&output);
                 let pos = event.position_transformed(geo.size) + geo.loc.to_f64();
-                self.pointer_motion_absolute(pos, event.time_msec());
+                self.pointer_motion_absolute(pos, event.time().millis());
             }
             InputEvent::PointerButton { event } => {
                 let pressed = event.state() == ButtonState::Pressed;
-                self.pointer_button(event.button_code(), pressed, event.time_msec());
+                self.pointer_button(event.button_code(), pressed, event.time().millis());
             }
             InputEvent::PointerAxis { event } => {
                 let source = event.source();
                 let amount = |axis| event.amount(axis);
                 let axis = AxisEvent {
                     source,
-                    time: event.time_msec(),
+                    time: event.time().millis(),
                     h: amount(Axis::Horizontal)
                         .unwrap_or_else(|| event.amount_v120(Axis::Horizontal).unwrap_or(0.0) * 15.0 / 120.0),
                     v: amount(Axis::Vertical)
@@ -108,7 +113,7 @@ impl State {
                     self,
                     &smithay::input::pointer::GestureSwipeBeginEvent {
                         serial: SERIAL_COUNTER.next_serial(),
-                        time: event.time_msec(),
+                        time: event.time(),
                         fingers: event.fingers(),
                     },
                 );
@@ -117,7 +122,7 @@ impl State {
                 let Some(pointer) = self.az.seat.get_pointer() else { return };
                 pointer.gesture_swipe_update(
                     self,
-                    &smithay::input::pointer::GestureSwipeUpdateEvent { time: event.time_msec(), delta: event.delta() },
+                    &smithay::input::pointer::GestureSwipeUpdateEvent { time: event.time(), delta: event.delta() },
                 );
             }
             InputEvent::GestureSwipeEnd { event } => {
@@ -126,7 +131,7 @@ impl State {
                     self,
                     &smithay::input::pointer::GestureSwipeEndEvent {
                         serial: SERIAL_COUNTER.next_serial(),
-                        time: event.time_msec(),
+                        time: event.time(),
                         cancelled: event.cancelled(),
                     },
                 );
@@ -137,7 +142,7 @@ impl State {
                     self,
                     &smithay::input::pointer::GesturePinchBeginEvent {
                         serial: SERIAL_COUNTER.next_serial(),
-                        time: event.time_msec(),
+                        time: event.time(),
                         fingers: event.fingers(),
                     },
                 );
@@ -147,7 +152,7 @@ impl State {
                 pointer.gesture_pinch_update(
                     self,
                     &smithay::input::pointer::GesturePinchUpdateEvent {
-                        time: event.time_msec(),
+                        time: event.time(),
                         delta: event.delta(),
                         scale: event.scale(),
                         rotation: event.rotation(),
@@ -160,7 +165,7 @@ impl State {
                     self,
                     &smithay::input::pointer::GesturePinchEndEvent {
                         serial: SERIAL_COUNTER.next_serial(),
-                        time: event.time_msec(),
+                        time: event.time(),
                         cancelled: event.cancelled(),
                     },
                 );
@@ -171,7 +176,7 @@ impl State {
                     self,
                     &smithay::input::pointer::GestureHoldBeginEvent {
                         serial: SERIAL_COUNTER.next_serial(),
-                        time: event.time_msec(),
+                        time: event.time(),
                         fingers: event.fingers(),
                     },
                 );
@@ -182,7 +187,7 @@ impl State {
                     self,
                     &smithay::input::pointer::GestureHoldEndEvent {
                         serial: SERIAL_COUNTER.next_serial(),
-                        time: event.time_msec(),
+                        time: event.time(),
                         cancelled: event.cancelled(),
                     },
                 );
@@ -191,13 +196,13 @@ impl State {
                 let Some(output) = self.az.outputs.first().cloned() else { return };
                 let geo = self.az.output_geometry(&output);
                 let pos = event.position_transformed(geo.size) + geo.loc.to_f64();
-                self.touch_down(event.slot(), pos, event.time_msec());
+                self.touch_down(event.slot(), pos, event.time().millis());
             }
             InputEvent::TouchUp { event } => {
                 let Some(touch) = self.az.seat.get_touch() else { return };
                 touch.up(
                     self,
-                    &UpEvent { slot: event.slot(), serial: SERIAL_COUNTER.next_serial(), time: event.time_msec() },
+                    &UpEvent { slot: event.slot(), serial: SERIAL_COUNTER.next_serial(), time: event.time() },
                 );
             }
             InputEvent::TouchMotion { event } => {
@@ -209,7 +214,7 @@ impl State {
                 touch.motion(
                     self,
                     under,
-                    &smithay::input::touch::MotionEvent { slot: event.slot(), location: pos, time: event.time_msec() },
+                    &smithay::input::touch::MotionEvent { slot: event.slot(), location: pos, time: event.time() },
                 );
             }
             InputEvent::TouchFrame { .. } => {
@@ -247,7 +252,11 @@ impl State {
             crate::fallback::focus_at(self, pos);
         }
         let under = self.surface_at(pos).map(|(f, o, _)| (f, o));
-        touch.down(self, under, &DownEvent { slot, location: pos, serial: SERIAL_COUNTER.next_serial(), time });
+        touch.down(
+            self,
+            under,
+            &DownEvent { slot, location: pos, serial: SERIAL_COUNTER.next_serial(), time: InputTime::from_millis(time) },
+        );
     }
 
     // ---- pointer -------------------------------------------------------
@@ -264,8 +273,8 @@ impl State {
         // A locked pointer stays put; relative motion still goes out.
         let focus = pointer.current_focus();
         let mut locked = false;
-        if let Some(f) = &focus {
-            with_pointer_constraint(&f.0, &pointer, |c| {
+        if let Some(surface) = focus.as_ref().and_then(|f| f.wl_surface_owned()) {
+            with_pointer_constraint(&surface, &pointer, |c| {
                 if let Some(c) = c
                     && c.is_active()
                     && let PointerConstraint::Locked(_) = &*c
@@ -274,8 +283,13 @@ impl State {
                 }
             });
         }
-        let surface_loc = pointer.current_focus().and_then(|f| self.az.surface_origin(&f.0));
-        pointer.relative_motion(self, focus.zip(surface_loc), &RelativeMotionEvent { delta, delta_unaccel, utime });
+        let surface_loc =
+            pointer.current_focus().and_then(|f| f.wl_surface_owned()).and_then(|s| self.az.surface_origin(&s));
+        pointer.relative_motion(
+            self,
+            focus.zip(surface_loc),
+            &RelativeMotionEvent { delta, delta_unaccel, time: InputTime::from_micros(utime) },
+        );
         if locked {
             pointer.frame(self);
             return;
@@ -304,10 +318,10 @@ impl State {
         }
         // Activate a pointer constraint the client asked for.
         if let Some(pointer) = self.az.seat.get_pointer()
-            && let Some(f) = pointer.current_focus()
-            && crate::recovery::may_constrain(&self.az, &f.0)
+            && let Some(surface) = pointer.current_focus().and_then(|f| f.wl_surface_owned())
+            && crate::recovery::may_constrain(&self.az, &surface)
         {
-            with_pointer_constraint(&f.0, &pointer, |c| {
+            with_pointer_constraint(&surface, &pointer, |c| {
                 if let Some(c) = c
                     && !c.is_active()
                 {
@@ -356,9 +370,9 @@ impl State {
             && let Some(pointer) = self.az.seat.get_pointer()
             && !pointer.is_grabbed()
         {
-            let constrained = pointer.current_focus().is_some_and(|f| {
+            let constrained = pointer.current_focus().and_then(|f| f.wl_surface_owned()).is_some_and(|surface| {
                 let mut active = false;
-                with_pointer_constraint(&f.0, &pointer, |c| active = c.is_some_and(|c| c.is_active()));
+                with_pointer_constraint(&surface, &pointer, |c| active = c.is_some_and(|c| c.is_active()));
                 active
             });
             if !constrained {
@@ -433,16 +447,24 @@ impl State {
         let state = if pressed { KeyState::Pressed } else { KeyState::Released };
         let serial = SERIAL_COUNTER.next_serial();
         // The window with the keys, for keys an app catches over it.
-        let over = keyboard.current_focus().and_then(|f| self.az.window_for_surface(&f.0));
-        let (decision, mods_changed) = keyboard.input_intercept(self, keycode, state, |state, mods, handle| {
-            state.decide_key(keycode, pressed, mods, &handle, over)
-        });
+        let over = keyboard
+            .current_focus()
+            .and_then(|f| f.wl_surface_owned())
+            .and_then(|s| self.az.window_for_surface(&s));
+        let Some((decision, mods_changed)) =
+            keyboard.input_intercept(KeyboardSource::MAIN, self, keycode, state, |state, mods, handle| {
+                state.decide_key(keycode, pressed, mods, &handle, over)
+            })
+        else {
+            return;
+        };
+        let itime = InputTime::from_millis(time);
         match decision {
-            Decision::Forward => keyboard.input_forward(self, keycode, state, serial, time, mods_changed),
+            Decision::Forward => keyboard.input_forward(self, keycode, state, serial, itime, mods_changed),
             Decision::Translate(fake) => {
                 let real = keyboard.modifier_state();
                 keyboard.set_modifier_state(fake);
-                keyboard.input_forward(self, keycode, state, serial, time, true);
+                keyboard.input_forward(self, keycode, state, serial, itime, true);
                 keyboard.set_modifier_state(real);
             }
             Decision::Swallow => {}
@@ -555,6 +577,7 @@ impl State {
         let Some(pointer) = self.az.seat.get_pointer() else { return };
         if pressed {
             self.az.forwarded_buttons.insert(button);
+            self.az.last_button_serial = Some(serial);
         } else {
             self.az.forwarded_buttons.remove(&button);
         }
@@ -563,14 +586,17 @@ impl State {
         } else {
             smithay::backend::input::ButtonState::Released
         };
-        pointer.button(self, &smithay::input::pointer::ButtonEvent { button, state, serial, time });
+        pointer.button(
+            self,
+            &smithay::input::pointer::ButtonEvent { button, state, serial, time: InputTime::from_millis(time) },
+        );
         pointer.frame(self);
     }
 
     /// Asks a window to close.
     pub fn close_window(&mut self, id: WinId) {
         if let Some(m) = self.az.windows.get(&id) {
-            m.toplevel().send_close();
+            m.send_close();
         }
     }
 
@@ -635,7 +661,7 @@ pub fn layer_under(
             let local = pos - out_loc - geo.loc.to_f64();
             if let Some((s, loc)) = l.surface_under(local, WindowSurfaceType::TOPLEVEL | WindowSurfaceType::SUBSURFACE)
             {
-                return Some((Focus(s), loc.to_f64() + geo.loc.to_f64() + out_loc, Owner::Layer));
+                return Some((Focus::Wayland(s), loc.to_f64() + geo.loc.to_f64() + out_loc, Owner::Layer));
             }
         }
     }
@@ -652,7 +678,7 @@ pub fn lock_under(az: &crate::state::Aizome, output: &Output, pos: Point<f64, Lo
         (0, 0),
         WindowSurfaceType::ALL,
     )?;
-    Some((Focus(s), loc.to_f64() + out_loc, Owner::Lock))
+    Some((Focus::Wayland(s), loc.to_f64() + out_loc, Owner::Lock))
 }
 
 /// evdev codes of the modifier keys: Shift, Ctrl, Alt and Super, left and
