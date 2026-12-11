@@ -249,7 +249,7 @@ echo {self.store_path}
     def test_fast_build_budgets_for_both_native_runners(self):
         for machine, workers, worker_mib, jobs, heap_mib in [
             ("x86_64", "12", "4096", "16", 2048),
-            ("aarch64", "2", "2048", "2", 512),
+            ("aarch64", "2", "4096", "2", 512),
         ]:
             with self.subTest(machine=machine), mock.patch.dict(os.environ, self.env), \
                     mock.patch.object(retain.platform, "machine", return_value=machine):
