@@ -21,6 +21,9 @@ use crate::grouped;
 /// One entry's height.
 pub const ROW: f64 = 42.0;
 const PAD: f64 = 10.0;
+/// The tape's bar, which always shows where the view is when there's more
+/// than fits (not only while scrolling).
+const BARS: ScrollBars = ScrollBars::new().always_visible(true);
 
 pub fn tape<Msg: Clone + Send + 'static>(
     entries: Vec<(String, String)>,
@@ -118,7 +121,7 @@ impl<Msg: Clone + Send + 'static> Widget for TapeWidget<Msg> {
         let max = self.max_scroll();
         s.from_end = s.from_end.clamp(0.0, max);
         let top = self.top(s);
-        self.bars = ScrollBars::new().sync(cx, self.bar_metrics(top));
+        self.bars = BARS.sync(cx, self.bar_metrics(top));
         size
     }
 
@@ -172,7 +175,7 @@ impl<Msg: Clone + Send + 'static> Widget for TapeWidget<Msg> {
     }
 
     fn paint_over(&self, cx: &mut PaintCx) {
-        ScrollBars::new().paint(cx);
+        BARS.paint(cx);
     }
 
     fn hash(&self, h: &mut PaintHasher) {
@@ -196,7 +199,7 @@ impl<Msg: Clone + Send + 'static> Widget for TapeWidget<Msg> {
     }
 
     fn event(&mut self, cx: &mut EventCx, event: &Event) -> Status {
-        match ScrollBars::new().event(cx, event) {
+        match BARS.event(cx, event) {
             ScrollBarEvent::ScrollTo { offset, .. } => {
                 let max = self.max_scroll();
                 let s = cx.state::<TapeState>();
@@ -242,7 +245,7 @@ impl<Msg: Clone + Send + 'static> Widget for TapeWidget<Msg> {
                 s.from_end = (s.from_end - delta.y).clamp(0.0, max);
                 if s.from_end != before {
                     let top = self.top(s);
-                    ScrollBars::new().notify_scrolled(cx, self.bar_metrics(top));
+                    BARS.notify_scrolled(cx, self.bar_metrics(top));
                     cx.invalidate();
                 }
                 Status::Handled
@@ -278,7 +281,7 @@ impl<Msg: Clone + Send + 'static> Widget for TapeWidget<Msg> {
                         let top = self.top(&st);
                         *cx.state::<TapeState>() = st;
                         if moved {
-                            ScrollBars::new().notify_scrolled(cx, self.bar_metrics(top));
+                            BARS.notify_scrolled(cx, self.bar_metrics(top));
                         }
                         cx.invalidate();
                         Status::Handled

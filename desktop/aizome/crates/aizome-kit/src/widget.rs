@@ -242,7 +242,9 @@ pub trait Widget: std::any::Any {
 
     /// Whether children may take the pointer at this local position.
     /// A parent can reserve an overlapping control, such as a split's
-    /// grab area, before an interactive child consumes the gesture.
+    /// grab area or a scroll bar, before an interactive child consumes the
+    /// gesture. The reservation covers hover and the left button; other
+    /// buttons, the wheel and drops still reach the children under it.
     fn hit_children(&self, pos: Point) -> bool {
         let _ = pos;
         true
@@ -743,7 +745,7 @@ pub(crate) struct Out {
     pub relayout: bool,
     pub focus: Option<FocusRequest>,
     pub capture: Option<bool>,
-    pub cursor: Option<Cursor>,
+    pub cursor: Option<CursorRequest>,
     pub ime: Option<(bool, Option<Rect>)>,
     pub ticks: Vec<(NodeId, Duration)>,
     pub widget_timers: Vec<(NodeId, u32, Option<Duration>)>,
@@ -753,6 +755,14 @@ pub(crate) struct Out {
     pub begin_move: bool,
     pub drag: Option<sidestep_ui::DragSource>,
     pub handled_by: Option<usize>,
+}
+
+/// The cursor a handler asks for: its own, or that of what's under the
+/// pointer (the hot widget's).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum CursorRequest {
+    Set(Cursor),
+    Hot,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -902,7 +912,14 @@ impl EventCx<'_, '_> {
     }
 
     pub fn set_cursor(&mut self, cursor: Cursor) {
-        self.out.cursor = Some(cursor);
+        self.out.cursor = Some(CursorRequest::Set(cursor));
+    }
+
+    /// Give the cursor back to what's under the pointer (its own
+    /// [`Widget::cursor`]), after showing one of this widget's: it may be
+    /// over a child, or released over another widget after a drag.
+    pub fn reset_cursor(&mut self) {
+        self.out.cursor = Some(CursorRequest::Hot);
     }
 
     /// Take text from input methods, with the caret at `caret` (its own

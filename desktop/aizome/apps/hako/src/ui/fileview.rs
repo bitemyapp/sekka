@@ -425,8 +425,12 @@ impl<Msg: Clone + Send + 'static> ViewWidget<Msg> {
 
     fn bar_metrics(&self, st: &ViewState, t: &aizome_kit::Theme) -> ScrollMetrics {
         let top = self.header(t);
+        // A column's bar stops above the strip's foot: its dividers' grips
+        // and the strip's own bar are there.
+        let bottom =
+            if self.v.layout == Layout::Column { self.v.size.height - super::strip::GRIP } else { self.v.size.height };
         ScrollMetrics::vertical(
-            Rect::new(0.0, top, self.v.size.width, self.v.size.height),
+            Rect::new(0.0, top, self.v.size.width, bottom.max(top)),
             ScrollRange::new(st.offset, st.viewport.height, st.content),
         )
     }

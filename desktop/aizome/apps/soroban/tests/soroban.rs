@@ -379,3 +379,20 @@ fn the_save_sheet_names_the_file_and_asks_before_replacing() {
     assert!(h.program().save.is_none());
     assert_eq!(display(&h).0, "4", "Escape closed the sheet, not cleared the calculator");
 }
+
+#[test]
+fn the_tape_bar_keeps_showing_where_the_view_is() {
+    let mut h = harness();
+    let w = h.window();
+    for i in 1..=24 {
+        h.type_text(w, &format!("{i}+100\n"));
+    }
+    let list = h.find_id(w, "tape-list").expect("the tape");
+    // The bar's lane along the tape's right edge.
+    let lane = aizome_kit::Rect::new(list.x1 - 8.0, list.y0, list.x1, list.y1);
+    h.scroll(w, list.center(), aizome_kit::Vec2::new(0.0, -120.0));
+    let scrolling = h.render_rect(w, lane, 1.0).to_rgba8().expect("rgba");
+    h.advance(Duration::from_secs(3));
+    let resting = h.render_rect(w, lane, 1.0).to_rgba8().expect("rgba");
+    assert!(scrolling == resting, "the tape's bar went once scrolling stopped");
+}
