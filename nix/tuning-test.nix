@@ -111,7 +111,13 @@ pkgs.testers.runNixOSTest {
     # Ubuntu's lowlatency-kernel boot options take effect.
     cmdline = machine.succeed("cat /proc/cmdline")
     assert "preempt=full" in cmdline and "rcu_nocbs=all" in cmdline, cmdline
-    assert "(full)" in machine.succeed("cat /sys/kernel/debug/sched/preempt")
+    if machine.execute("zgrep -qx CONFIG_PREEMPT_DYNAMIC=y /proc/config.gz")[0] == 0:
+        assert "(full)" in machine.succeed("cat /sys/kernel/debug/sched/preempt")
+    else:
+        # The stock generic ARM kernel fixes the preemption model at compile
+        # time. Check its actual model as well as the installed boot option.
+        assert machine.succeed("uname -m").strip() == "aarch64"
+        machine.succeed("zgrep -Ex 'CONFIG_PREEMPT(_LAZY)?=y' /proc/config.gz")
     machine.succeed("journalctl -k | grep 'Offload RCU callbacks from CPUs'")
 
     # mq-deadline for NVMe, BFQ for rotating disks (QEMU's virtio disk).
