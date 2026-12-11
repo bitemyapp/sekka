@@ -21,7 +21,10 @@ use aizome_kit::theme::FontSpec;
 use aizome_kit::widget::{
     Event, EventCx, FocusRing, Focusable, LayoutCx, PaintCx, SemanticRole, Semantics, Status, Widget,
 };
-use aizome_kit::{Align, Constraints, Icon, Image, Layoutable, Point, Rect, Size, Vec2};
+use aizome_kit::{
+    Align, Constraints, Icon, Image, Layoutable, Point, Rect, ScrollBarEvent, ScrollBars, ScrollMetrics, ScrollRange,
+    Size, Vec2,
+};
 
 use super::dnd::{self, Dest, DragEvent, Spot, Spots, Target};
 use super::look;
@@ -267,7 +270,7 @@ impl<Msg: Clone + Send + 'static> From<FileView<Msg>> for Element<Msg> {
             Some((row, el)) => (Some(row), vec![el]),
             None => (None, Vec::new()),
         };
-        let mut el = Element::new(ViewWidget { v, rename_row }, children);
+        let mut el = Element::new(ViewWidget { v, rename_row, bars: ScrollMetrics::default() }, children);
         *el.common_mut() = common;
         el
     }
@@ -276,6 +279,7 @@ impl<Msg: Clone + Send + 'static> From<FileView<Msg>> for Element<Msg> {
 struct ViewWidget<Msg> {
     v: FileView<Msg>,
     rename_row: Option<usize>,
+    bars: ScrollMetrics,
 }
 
 const ICON: f64 = 16.0;
@@ -283,7 +287,6 @@ const CELL_W: f64 = 112.0;
 const CELL_H: f64 = 112.0;
 const BIG_ICON: f64 = 60.0;
 const PAD: f64 = 8.0;
-const LINGER: Duration = Duration::from_millis(900);
 
 #[derive(Default)]
 struct ViewState {
@@ -301,9 +304,6 @@ struct ViewState {
     /// A rubber band, in content points, and the selection it started
     /// from.
     band: Option<(Point, Point, Vec<usize>)>,
-    bar_until: Option<Instant>,
-    /// The scroll bar's thumb being dragged, and where it was taken.
-    thumb: Option<f64>,
 }
 
 #[derive(Clone, Debug)]
@@ -423,10 +423,18 @@ impl<Msg: Clone + Send + 'static> ViewWidget<Msg> {
         self.clamp(st, t);
     }
 
+    fn bar_metrics(&self, st: &ViewState, t: &aizome_kit::Theme) -> ScrollMetrics {
+        let top = self.header(t);
+        ScrollMetrics::vertical(
+            Rect::new(0.0, top, self.v.size.width, self.v.size.height),
+            ScrollRange::new(st.offset, st.viewport.height, st.content),
+        )
+    }
+
     fn scrolled(&self, cx: &mut EventCx) {
-        let now = cx.now();
-        cx.state::<ViewState>().bar_until = Some(now + LINGER);
-        cx.request_tick(LINGER + Duration::from_millis(20));
+        let t = cx.theme().clone();
+        let metrics = self.bar_metrics(cx.state::<ViewState>(), &t);
+        ScrollBars::new().notify_scrolled(cx, metrics);
         cx.relayout();
         cx.invalidate();
     }
@@ -456,19 +464,6 @@ impl<Msg: Clone + Send + 'static> ViewWidget<Msg> {
         self.show_row(st, i, &t);
         self.select(cx, rows, Some(i));
         self.scrolled(cx);
-    }
-
-    fn scroll_bar(&self, st: &ViewState, t: &aizome_kit::Theme, wide: bool) -> Option<(Rect, Rect)> {
-        let (c, v) = (st.content, st.viewport.height);
-        if c <= v + 0.5 || v <= 0.0 {
-            return None;
-        }
-        let w = if wide { 8.0 } else { 4.0 };
-        let top = self.header(t) + 2.0;
-        let track = Rect::new(self.v.size.width - w - 2.0, top, self.v.size.width - 2.0, top + v - 4.0);
-        let len = (track.height() * v / c).max(24.0).min(track.height());
-        let y = track.y0 + (track.height() - len) * (st.offset / (c - v)).clamp(0.0, 1.0);
-        Some((track, Rect::new(track.x0, y.round(), track.x1, (y + len).round())))
     }
 
     fn key(&self, cx: &mut EventCx, k: &aizome_kit::sidestep_ui::KeyEvent) -> Status {
@@ -621,6 +616,8 @@ impl<Msg: Clone + Send + 'static> Widget for ViewWidget<Msg> {
         let max = (content - viewport.height).max(0.0);
         st.offset = st.offset.clamp(0.0, max).round();
         let off = st.offset;
+        let metrics = self.bar_metrics(st, &t);
+        self.bars = ScrollBars::new().sync(cx, metrics);
         if let Some(row) = self.rename_row
             && cx.child_count() > 0
         {
@@ -737,19 +734,7 @@ impl<Msg: Clone + Send + 'static> Widget for ViewWidget<Msg> {
     }
 
     fn paint_over(&self, cx: &mut PaintCx) {
-        let t = cx.theme();
-        let Some(st) = cx.state::<ViewState>() else { return };
-        let visible = st.thumb.is_some() || st.bar_until.is_some_and(|u| cx.now() < u);
-        if !visible {
-            return;
-        }
-        let wide = st.thumb.is_some();
-        if let Some((track, thumb)) = self.scroll_bar(st, t, wide) {
-            if wide {
-                cx.canvas.fill_rect(track, t.sunk().with_alpha(0.7));
-            }
-            cx.canvas.fill_rect(thumb, if wide { t.text3() } else { t.line2().mix(t.text3(), 0.35) });
-        }
+        ScrollBars::new().paint(cx);
     }
 
     fn hash(&self, h: &mut PaintHasher) {
@@ -767,6 +752,10 @@ impl<Msg: Clone + Send + 'static> Widget for ViewWidget<Msg> {
         true
     }
 
+    fn hit_children(&self, pos: Point) -> bool {
+        !self.bars.hits_bar(pos)
+    }
+
     fn hover_paints(&self) -> bool {
         false
     }
@@ -781,12 +770,34 @@ impl<Msg: Clone + Send + 'static> Widget for ViewWidget<Msg> {
 
     fn event(&mut self, cx: &mut EventCx, event: &Event) -> Status {
         let t = cx.theme().clone();
+        // The strip's grips for resizing columns are at the edges' feet.
+        if let Event::PointerDown { pos, .. } = event
+            && self.v.layout == Layout::Column
+            && pos.y >= self.v.size.height - super::strip::GRIP
+            && (pos.x < 5.0 || pos.x > self.v.size.width - 5.0)
+        {
+            return Status::Ignored;
+        }
+        let dragging = {
+            let st = cx.state::<ViewState>();
+            st.band.is_some() || st.press.is_some()
+        };
+        if !dragging || matches!(event, Event::Timer(_)) {
+            match ScrollBars::new().event(cx, event) {
+                ScrollBarEvent::ScrollTo { offset, .. } => {
+                    let st = cx.state::<ViewState>();
+                    st.offset = offset;
+                    self.clamp(st, &t);
+                    cx.relayout();
+                    cx.invalidate();
+                    return Status::Handled;
+                }
+                ScrollBarEvent::Handled => return Status::Handled,
+                ScrollBarEvent::Ignored => {}
+            }
+        }
         match event {
             Event::Focus(_) | Event::WindowFocus(_) => {
-                cx.invalidate();
-                Status::Ignored
-            }
-            Event::Tick => {
                 cx.invalidate();
                 Status::Ignored
             }
@@ -806,26 +817,7 @@ impl<Msg: Clone + Send + 'static> Widget for ViewWidget<Msg> {
             }
             Event::Key(k) if k.pressed => self.key(cx, k),
             Event::PointerDown { pos, button, clicks, mods } => {
-                // The strip's grips for resizing columns are at the edges'
-                // feet.
-                if self.v.layout == Layout::Column
-                    && pos.y >= self.v.size.height - super::strip::GRIP
-                    && (pos.x < 5.0 || pos.x > self.v.size.width - 5.0)
-                {
-                    return Status::Ignored;
-                }
-                let st = cx.state::<ViewState>();
-                let off = st.offset;
-                // The scroll bar.
-                if *button == PointerButton::Left
-                    && let Some((track, thumb)) = self.scroll_bar(st, &t, true)
-                    && track.inflate(2.0, 0.0).contains(*pos)
-                {
-                    let grab = if thumb.contains(*pos) { pos.y - thumb.y0 } else { thumb.height() / 2.0 };
-                    st.thumb = Some(grab);
-                    self.drag_thumb(cx, *pos, &t);
-                    return Status::Handled;
-                }
+                let off = cx.state::<ViewState>().offset;
                 if self.v.layout == Layout::List && pos.y < self.header(&t) {
                     if let Some(key) = self.detail_at(pos.x).and_then(Detail::sort_key) {
                         self.emit(cx, (self.v.handlers.sort)(key));
@@ -907,10 +899,6 @@ impl<Msg: Clone + Send + 'static> Widget for ViewWidget<Msg> {
             }
             Event::PointerMove { pos, .. } => {
                 let st = cx.state::<ViewState>();
-                if st.thumb.is_some() {
-                    self.drag_thumb(cx, *pos, &t);
-                    return Status::Handled;
-                }
                 let off = st.offset;
                 if let Some((a, _, keep)) = st.band.clone() {
                     let z = Point::new(pos.x.clamp(0.0, self.v.size.width), pos.y + off);
@@ -960,10 +948,6 @@ impl<Msg: Clone + Send + 'static> Widget for ViewWidget<Msg> {
             }
             Event::PointerUp { pos, button: PointerButton::Left, mods } => {
                 let st = cx.state::<ViewState>();
-                if st.thumb.take().is_some() {
-                    self.scrolled(cx);
-                    return Status::Handled;
-                }
                 if st.band.take().is_some() {
                     cx.invalidate();
                     return Status::Handled;
@@ -1062,17 +1046,6 @@ impl Geometry {
 }
 
 impl<Msg: Clone + Send + 'static> ViewWidget<Msg> {
-    fn drag_thumb(&self, cx: &mut EventCx, pos: Point, t: &aizome_kit::Theme) {
-        let st = cx.state::<ViewState>();
-        let Some(grab) = st.thumb else { return };
-        let Some((track, thumb)) = self.scroll_bar(st, t, true) else { return };
-        let room = (track.height() - thumb.height()).max(1.0);
-        let f = ((pos.y - grab - track.y0) / room).clamp(0.0, 1.0);
-        st.offset = f * (st.content - st.viewport.height);
-        self.clamp(st, t);
-        self.scrolled(cx);
-    }
-
     /// The name column's width in a list.
     fn name_width(&self) -> f64 {
         let fixed: f64 = self.v.details.iter().filter(|d| **d != Detail::Name).map(|d| d.width()).sum();

@@ -24,6 +24,7 @@ use crate::widget::{
     Event, EventCx, FocusRing, Focusable, LayoutCx, PaintCx, SemanticRole, Semantics, StateView, Status, Widget,
 };
 use crate::widgets::scroll::{Direction, DragOutFn, ScrollState, Scroller, drag_moved, drag_pressed, drag_released};
+use crate::widgets::scrollbar::ScrollMetrics;
 
 /// Which rows are selected, and how the keyboard and pointer change it:
 /// shared by tables and outlines. Rows are numbered as they show.
@@ -324,6 +325,7 @@ impl<Msg> From<Table<Msg>> for Element<Msg> {
             widths: Vec::new(),
             shown: 0..0,
             size: Size::ZERO,
+            bars: ScrollMetrics::default(),
         };
         Element::from_raw(RawElement::new(w, t.common, Vec::new()))
     }
@@ -356,6 +358,7 @@ struct TableWidget {
     shown: std::ops::Range<usize>,
     size: Size,
     reveal: Option<usize>,
+    bars: ScrollMetrics,
 }
 
 const CELL_PAD: f64 = 8.0;
@@ -425,8 +428,10 @@ impl Widget for TableWidget {
             *last += size.width - total;
         }
         let content_w: f64 = self.widths.iter().sum();
-        let body_h = size.height - self.header();
+        let header = self.header();
+        let body_h = (size.height - header).max(0.0);
         let st = cx.state::<ScrollState>();
+        st.viewport_origin = Point::new(0.0, header);
         st.viewport = Size::new(size.width, body_h);
         st.content = Size::new(content_w, self.count as f64 * rh);
         st.clamp();
@@ -434,10 +439,11 @@ impl Widget for TableWidget {
             st.reveal_once(r as u64, r as f64 * rh, (r + 1) as f64 * rh);
         }
         let (offx, offy) = (st.offset.x, st.offset.y);
-        let (moved, bars) = (st.moved_since_laid(), st.bar_tracks());
+        let moved = st.moved_since_laid();
+        self.bars = Scroller { dir: Direction::Both }.sync(cx);
+        let bars = self.bars.tracks();
         if let Some(d) = moved {
             // The header goes sideways with the rows; the rows under it.
-            let header = self.header();
             if d.x != 0.0 {
                 cx.scrolled(Rect::new(0.0, 0.0, size.width, header), Vec2::new(d.x, 0.0), &bars);
             }
@@ -528,6 +534,10 @@ impl Widget for TableWidget {
         true
     }
 
+    fn hit_children(&self, pos: Point) -> bool {
+        !self.bars.hits_bar(pos)
+    }
+
     fn hover_paints(&self) -> bool {
         false
     }
@@ -541,7 +551,11 @@ impl Widget for TableWidget {
     }
 
     fn event(&mut self, cx: &mut EventCx, event: &Event) -> Status {
-        if !matches!(event, Event::Key(_)) && (Scroller { dir: Direction::Both }).event(cx, event) == Status::Handled {
+        let resizing = cx.state::<TableState>().resizing.is_some();
+        if (!resizing || matches!(event, Event::Timer(_)))
+            && !matches!(event, Event::Key(_))
+            && (Scroller { dir: Direction::Both }).event(cx, event) == Status::Handled
+        {
             return Status::Handled;
         }
         let scroll_x = cx.state::<ScrollState>().offset.x;
@@ -837,6 +851,7 @@ impl<Msg> From<TreeView<Msg>> for Element<Msg> {
             selected_rows: Vec::new(),
             shown: 0..0,
             width: 0.0,
+            bars: ScrollMetrics::default(),
         };
         Element::from_raw(RawElement::new(w, t.common, Vec::new()))
     }
@@ -875,6 +890,7 @@ struct TreeWidget {
     selected_rows: Vec<usize>,
     shown: std::ops::Range<usize>,
     width: f64,
+    bars: ScrollMetrics,
 }
 
 const INDENT: f64 = 16.0;
@@ -998,6 +1014,7 @@ impl Widget for TreeWidget {
         ));
         self.width = size.width;
         let st = cx.state::<ScrollState>();
+        st.viewport_origin = Point::ZERO;
         st.viewport = size;
         st.content = Size::new(size.width, self.rows.len() as f64 * rh);
         st.clamp();
@@ -1007,7 +1024,9 @@ impl Widget for TreeWidget {
             st.reveal_once(id, r as f64 * rh, (r + 1) as f64 * rh);
         }
         let off = st.offset.y;
-        let (moved, bars) = (st.moved_since_laid(), st.bar_tracks());
+        let moved = st.moved_since_laid();
+        self.bars = Scroller { dir: Direction::Vertical }.sync(cx);
+        let bars = self.bars.tracks();
         if let Some(d) = moved {
             cx.scrolled(Rect::from_origin_size(Point::ZERO, size), d, &bars);
         }
@@ -1066,6 +1085,10 @@ impl Widget for TreeWidget {
 
     fn hit(&self) -> bool {
         true
+    }
+
+    fn hit_children(&self, pos: Point) -> bool {
+        !self.bars.hits_bar(pos)
     }
 
     fn hover_paints(&self) -> bool {
