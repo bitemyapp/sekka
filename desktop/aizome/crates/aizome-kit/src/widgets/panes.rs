@@ -145,6 +145,11 @@ struct SplitWidget {
     at: f64,
 }
 
+/// How far either side of the rule's middle the divider takes the pointer.
+/// It reaches 3.5pt into the first pane, over the inner end of that pane's
+/// overlay scroll bar (whose track ends 2pt before the rule): the divider
+/// wins there, so a press beside it resizes rather than selecting a
+/// terminal's text (Hotaru's split tests), and the bar keeps the rest.
 const GRAB: f64 = 4.0;
 
 impl SplitWidget {

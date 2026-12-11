@@ -375,3 +375,70 @@ fn typing_fits_the_frame_budget() {
         assert!(p(0.95) < Duration::from_millis(4), "p95 {:?}", p(0.95));
     }
 }
+
+#[test]
+fn long_note_and_sticky_scroll_with_the_scrollbar() {
+    let dir = scratch("scrollbar-note");
+    fill(&dir);
+    let body: String = std::iter::once("# Long note\n".to_owned())
+        .chain((1..=120).map(|i| format!("- [ ] task {i:03}: enough words to keep the note scrolling smoothly\n")))
+        .collect();
+    std::fs::write(dir.join("Notes/Long note.md"), &body).unwrap();
+
+    let mut h = Harness::new(app(&dir, Request::default()));
+    let w = open(&mut h);
+    let id = id_of(&h, "Long note");
+    h.send(Msg::Select(Some(id)));
+    let e = h.find_id(w, "editor").expect("the main editor");
+
+    // Put caret on line 0.
+    h.click(w, Point::new(e.x0 + 80.0, e.y0 + 22.0));
+    let start_sel = h.program().open[&id].content.selection();
+    assert_eq!(h.program().open[&id].content.cursor_position().0, 0);
+
+    // Click near the bottom of the scrollbar track -> scrolls down without moving caret or ticking tasks.
+    h.click(w, Point::new(e.x1 - 4.0, e.y1 - 24.0));
+    assert_eq!(h.program().open[&id].content.selection(), start_sel, "scrollbar click moved caret");
+    assert_eq!(text_of(&h, id), body, "scrollbar click modified note");
+
+    // Clicking inside the visible editor area now lands far down the note.
+    h.click(w, Point::new(e.x0 + 80.0, e.y0 + 24.0));
+    let (line, _) = h.program().open[&id].content.cursor_position();
+    assert!(line > 60, "expected main editor scrollbar to scroll down, got line {line}");
+
+    // Drag the thumb back to the top.
+    h.drag(w, Point::new(e.x1 - 4.0, e.y1 - 24.0), Point::new(e.x1 - 4.0, e.y0 + 8.0), 8);
+    h.click(w, Point::new(e.x0 + 80.0, e.y0 + 22.0));
+    assert_eq!(h.program().open[&id].content.cursor_position().0, 0);
+
+    // Pop out a sticky window and verify its scrollbar works too.
+    h.send(Msg::Sticky(Some(id)));
+    let s = *h.program().stickies.keys().next().expect("sticky window");
+    h.focus_window(s, true);
+    let se = h.find_id(s, "sticky-editor").expect("sticky editor");
+    h.click(s, Point::new(se.x1 - 4.0, se.y1 - 20.0));
+    h.click(s, Point::new(se.x0 + 60.0, se.y0 + 20.0));
+    let (sticky_line, _) = h.program().open[&id].content.cursor_position();
+    assert!(sticky_line > 50, "expected sticky editor scrollbar to scroll down, got line {sticky_line}");
+}
+
+#[test]
+fn many_folders_scroll_in_the_sidebar() {
+    let dir = scratch("scrollbar-folders");
+    fill(&dir);
+    for i in 0..30 {
+        std::fs::create_dir_all(dir.join(format!("Notes/Folder-{i:02}"))).unwrap();
+    }
+    let mut h = Harness::new(app(&dir, Request::default()));
+    let w = open(&mut h);
+    assert!(h.find(w, "Folder-29").is_none(), "Folder-29 should start clipped below the sidebar");
+
+    // Drag the sidebar's right-edge scrollbar down without switching folders.
+    let all_notes = h.find(w, "All Notes").expect("All Notes");
+    let bar_x = all_notes.x1 - 4.0;
+    h.drag(w, Point::new(bar_x, all_notes.y0 + 10.0), Point::new(bar_x, 560.0), 8);
+    assert_eq!(h.program().folder, None, "dragging sidebar scrollbar should not switch folders");
+    let last_after = h.find(w, "Folder-29").expect("Folder-29 should be visible after scrolling");
+    h.click(w, last_after.center());
+    assert_eq!(h.program().folder.as_deref(), Some("Folder-29"));
+}

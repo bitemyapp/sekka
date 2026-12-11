@@ -197,6 +197,24 @@ fn the_tape_recalls_copies_and_saves() {
 }
 
 #[test]
+fn the_tape_scrollbar_clicks_and_drags_without_recalling() {
+    let mut h = harness();
+    let w = h.window();
+    for i in 1..=24 {
+        h.type_text(w, &format!("{i}+100\n"));
+    }
+    assert_eq!(display(&h).0, "124");
+    let list = h.find_id(w, "tape-list").expect("the tape");
+    // Tape auto-scrolls to the bottom; clicking the top of its right-edge scrollbar
+    // scrolls to the earliest entries without recalling any row into the display.
+    h.click(w, aizome_kit::Point::new(list.x1 - 4.0, list.y0 + 10.0));
+    assert_eq!(display(&h).0, "124", "clicking tape scrollbar must not recall an entry");
+    // Clicking the top visible row now recalls one of the earliest entries (1 + 100 = 101).
+    h.click(w, aizome_kit::Point::new(list.x0 + list.width() / 2.0, list.y0 + 20.0));
+    assert_eq!(display(&h).0, "101", "expected earliest tape entry at top after scrollbar click");
+}
+
+#[test]
 fn state_survives_a_restart() {
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("soroban-state");
     let _ = std::fs::remove_dir_all(&dir);
@@ -360,4 +378,21 @@ fn the_save_sheet_names_the_file_and_asks_before_replacing() {
     h.named(w, NamedKey::Escape, Modifiers::NONE);
     assert!(h.program().save.is_none());
     assert_eq!(display(&h).0, "4", "Escape closed the sheet, not cleared the calculator");
+}
+
+#[test]
+fn the_tape_bar_keeps_showing_where_the_view_is() {
+    let mut h = harness();
+    let w = h.window();
+    for i in 1..=24 {
+        h.type_text(w, &format!("{i}+100\n"));
+    }
+    let list = h.find_id(w, "tape-list").expect("the tape");
+    // The bar's lane along the tape's right edge.
+    let lane = aizome_kit::Rect::new(list.x1 - 8.0, list.y0, list.x1, list.y1);
+    h.scroll(w, list.center(), aizome_kit::Vec2::new(0.0, -120.0));
+    let scrolling = h.render_rect(w, lane, 1.0).to_rgba8().expect("rgba");
+    h.advance(Duration::from_secs(3));
+    let resting = h.render_rect(w, lane, 1.0).to_rgba8().expect("rgba");
+    assert!(scrolling == resting, "the tape's bar went once scrolling stopped");
 }

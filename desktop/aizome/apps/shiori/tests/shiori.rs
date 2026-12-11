@@ -905,3 +905,30 @@ fn get_info_says_when_it_was_made() {
         assert!(texts.iter().any(|s| s == t), "no {t} in {texts:?}");
     }
 }
+
+#[test]
+fn scrollbars_click_and_drag_in_both_axes() {
+    let mut r = rig("scrollbars-drag", &[("long.pdf", common::long(10))], &["long.pdf"]);
+    let w = r.h.window();
+    r.h.send(Msg::ZoomBy { window: w, factor: 2.0, at: Point::ZERO });
+    settle(&mut r);
+    let pages = r.h.find_id(w, "pages").expect("pages");
+    let start = doc(&r).scroll;
+
+    // Click near the bottom of the vertical scrollbar track.
+    r.h.click(w, Point::new(pages.x1 - 4.0, pages.y1 - 36.0));
+    settle(&mut r);
+    assert!(doc(&r).selection.is_none(), "vertical scrollbar click must not start text selection");
+    assert!(
+        doc(&r).scroll.1 > start.1 + 1_000.0,
+        "vertical scrollbar did not scroll: {start:?} -> {:?}",
+        doc(&r).scroll
+    );
+
+    // Click near the right end of the horizontal scrollbar track.
+    let mid_x = doc(&r).scroll.0;
+    r.h.click(w, Point::new(pages.x1 - 36.0, pages.y1 - 4.0));
+    settle(&mut r);
+    assert!(doc(&r).selection.is_none(), "horizontal scrollbar click must not start text selection");
+    assert!(doc(&r).scroll.0 > mid_x + 50.0, "horizontal scrollbar did not scroll: {mid_x} -> {}", doc(&r).scroll.0);
+}

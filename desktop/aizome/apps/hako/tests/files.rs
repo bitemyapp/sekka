@@ -1241,3 +1241,74 @@ fn a_question_outlives_its_window() {
     settle(&mut h);
     assert!(h.program().jobs.is_empty());
 }
+
+#[test]
+fn fileview_and_column_strip_scrollbars_click_and_drag() {
+    let s = Sandbox::new("scrollbars");
+    populate(&s);
+    for i in 0..80 {
+        s.file(&format!("home/Documents/item-{i:03}.txt"), "x");
+    }
+    let (mut h, w) = open(&s, "Documents", Layout::List);
+    let list = h.find_id(w, "col-0").expect("list view");
+
+    // Clicking the fileview's vertical scrollbar below the header scrolls without selecting rows.
+    h.click(w, Point::new(list.x1 - 4.0, list.y1 - 20.0));
+    assert!(selected(&h, w).is_empty(), "fileview scrollbar click selected an entry: {:?}", selected(&h, w));
+    // Clicking the bottom visible row now selects a late item, not item-000.
+    h.click(w, Point::new(list.x0 + 60.0, list.y1 - 12.0));
+    let picked = selected(&h, w);
+    assert_eq!(picked.len(), 1);
+    assert!(picked[0].as_str() > "item-040.txt", "expected list scrolled near bottom, selected {picked:?}");
+
+    // Deep nested path in Column view overflows horizontally -> strip scrollbar clicks & scrolls.
+    s.dir("home/d1/d2/d3/d4/d5/d6");
+    s.file("home/d1/d2/d3/d4/d5/d6/leaf.txt", "deep");
+    h.send(Msg::SetLayout(w, Layout::Column));
+    h.send(Msg::GoPath(w, s.home().join("d1/d2/d3/d4/d5/d6/leaf.txt")));
+    settle(&mut h);
+    let col0_before = h.find_id(w, "col-0").expect("col-0");
+    let col5_before = h.find_id(w, "col-5").expect("col-5");
+    // Click near the left end of the horizontal strip scrollbar along the bottom of the column strip.
+    h.click(w, Point::new(col5_before.x0 + 24.0, col5_before.y1 - 4.0));
+    let col0_after = h.find_id(w, "col-0").expect("col-0 after scroll");
+    assert!(
+        col0_after.x0 > col0_before.x0 + 50.0,
+        "column strip scrollbar did not scroll left: {col0_before:?} -> {col0_after:?}"
+    );
+}
+
+#[test]
+fn column_dividers_keep_their_cursor_over_the_strip_scrollbar() {
+    use aizome_kit::sidestep_ui::Cursor;
+    let s = Sandbox::new("grip-cursor");
+    populate(&s);
+    let (mut h, w) = open(&s, "Documents", Layout::List);
+    s.dir("home/d1/d2/d3/d4/d5/d6");
+    s.file("home/d1/d2/d3/d4/d5/d6/leaf.txt", "deep");
+    h.send(Msg::SetLayout(w, Layout::Column));
+    h.send(Msg::GoPath(w, s.home().join("d1/d2/d3/d4/d5/d6/leaf.txt")));
+    settle(&mut h);
+    // The last divider: the last column's left edge, inside the strip (the
+    // strip scrolls sideways to show that column, so its bar runs along the
+    // foot, under the dividers' grips; the first edges in sight can be the
+    // sidebar's split instead).
+    let col = (1..12).filter_map(|k| h.find_id(w, &format!("col-{k}"))).last().expect("the last column");
+    let first = h.find_id(w, "col-0").expect("the first column");
+    assert!(first.x0 < 0.0, "the strip should be scrolled sideways: {first:?}");
+    let x = col.x0;
+    let cursor = |h: &Harness<Hako>| h.platform.cursors.values().copied().last();
+
+    // On a grip, above the strip's bar...
+    h.move_to(w, Point::new(x, col.y1 - 16.0));
+    assert_eq!(cursor(&h), Some(Cursor::ColResize));
+    // ...and further down it, over the bar's strip.
+    h.move_to(w, Point::new(x, col.y1 - 8.0));
+    assert_eq!(cursor(&h), Some(Cursor::ColResize), "the strip's bar took the grip's cursor");
+    // Back up the grip.
+    h.move_to(w, Point::new(x, col.y1 - 16.0));
+    assert_eq!(cursor(&h), Some(Cursor::ColResize));
+    // Off the grip along the bar: the bar's cursor.
+    h.move_to(w, Point::new(x + 40.0, col.y1 - 4.0));
+    assert_eq!(cursor(&h), Some(Cursor::Default));
+}

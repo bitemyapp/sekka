@@ -21,12 +21,7 @@ use crate::menu::{Menu, MenuSpec};
 use crate::widget::{
     Event, EventCx, FocusRing, Focusable, LayoutCx, PaintCx, SemanticAction, SemanticRole, Semantics, Status, Widget,
 };
-
-/// How long scroll bars stay after scrolling stops.
-const LINGER: Duration = Duration::from_millis(900);
-const BAR: f64 = 4.0;
-const BAR_WIDE: f64 = 8.0;
-const MIN_THUMB: f64 = 24.0;
+use crate::widgets::scrollbar::{ScrollAxis, ScrollBarEvent, ScrollBars, ScrollMetrics, ScrollRange};
 
 /// Which ways a view scrolls.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -47,16 +42,15 @@ impl Direction {
     }
 }
 
-/// A scroll view's position, and its bars'.
+/// A scroll view's position and viewport/content dimensions.
 #[derive(Default, Debug)]
 pub(crate) struct ScrollState {
     pub offset: Vec2,
     pub content: Size,
     pub viewport: Size,
-    shown_until: Option<Instant>,
-    /// A bar being dragged (vertical?) and where in its thumb it was taken.
-    drag: Option<(bool, f64)>,
-    hover_bar: bool,
+    /// Top-left of the scrollable viewport inside the widget (e.g. below a
+    /// table's sticky header).
+    pub viewport_origin: Point,
     /// What a program last asked to show (`.reveal(..)`).
     revealed: Option<u64>,
     /// The offset the content was last laid out at.
@@ -72,10 +66,13 @@ impl ScrollState {
         moved
     }
 
-    /// Where the bars draw (at their widest), to draw again when the
-    /// content under them moves.
-    pub fn bar_tracks(&self) -> Vec<Rect> {
-        [self.v_bar(true), self.h_bar(true)].into_iter().flatten().map(|(t, _)| t.inflate(2.0, 2.0)).collect()
+    pub fn metrics(&self, dir: Direction) -> ScrollMetrics {
+        let viewport = Rect::from_origin_size(self.viewport_origin, self.viewport);
+        ScrollMetrics {
+            viewport,
+            vertical: dir.y().then_some(ScrollRange::new(self.offset.y, self.viewport.height, self.content.height)),
+            horizontal: dir.x().then_some(ScrollRange::new(self.offset.x, self.viewport.width, self.content.width)),
+        }
     }
 
     /// Scroll so `top..bottom` (down the content) shows, if `what` isn't
@@ -105,38 +102,9 @@ impl ScrollState {
         let m = self.max();
         self.offset = Vec2::new(self.offset.x.clamp(0.0, m.x).round(), self.offset.y.clamp(0.0, m.y).round());
     }
-
-    fn visible(&self, now: Instant) -> bool {
-        self.drag.is_some() || self.hover_bar || self.shown_until.is_some_and(|t| now < t)
-    }
-
-    /// The vertical bar's track and thumb, in the view's coordinates.
-    fn v_bar(&self, wide: bool) -> Option<(Rect, Rect)> {
-        let (c, v) = (self.content.height, self.viewport.height);
-        if c <= v + 0.5 || v <= 0.0 {
-            return None;
-        }
-        let w = if wide { BAR_WIDE } else { BAR };
-        let track = Rect::new(self.viewport.width - w - 2.0, 2.0, self.viewport.width - 2.0, v - 2.0);
-        let len = (track.height() * v / c).max(MIN_THUMB).min(track.height());
-        let y = track.y0 + (track.height() - len) * (self.offset.y / (c - v)).clamp(0.0, 1.0);
-        Some((track, Rect::new(track.x0, y.round(), track.x1, (y + len).round())))
-    }
-
-    fn h_bar(&self, wide: bool) -> Option<(Rect, Rect)> {
-        let (c, v) = (self.content.width, self.viewport.width);
-        if c <= v + 0.5 || v <= 0.0 {
-            return None;
-        }
-        let w = if wide { BAR_WIDE } else { BAR };
-        let track = Rect::new(2.0, self.viewport.height - w - 2.0, v - 2.0, self.viewport.height - 2.0);
-        let len = (track.width() * v / c).max(MIN_THUMB).min(track.width());
-        let x = track.x0 + (track.width() - len) * (self.offset.x / (c - v)).clamp(0.0, 1.0);
-        Some((track, Rect::new(x.round(), track.y0, (x + len).round(), track.y1)))
-    }
 }
 
-/// What every scrolling widget does with its [`ScrollState`].
+/// What every scrolling widget does with its [`ScrollState`] and [`ScrollBars`].
 pub(crate) struct Scroller {
     pub dir: Direction,
 }
@@ -146,10 +114,15 @@ impl Scroller {
         cx.state::<ScrollState>()
     }
 
+    /// Sync [`ScrollBars`] with the current [`ScrollState`] during layout.
+    pub fn sync(&self, cx: &mut LayoutCx) -> ScrollMetrics {
+        let metrics = cx.state::<ScrollState>().metrics(self.dir);
+        ScrollBars::new().sync(cx, metrics)
+    }
+
     /// Move by `delta`: whether it moved.
     pub fn scroll_by(&self, cx: &mut EventCx, delta: Vec2) -> bool {
         let dir = self.dir;
-        let now = cx.now();
         let st = Scroller::state(cx);
         let before = st.offset;
         let d = Vec2::new(if dir.x() { delta.x } else { 0.0 }, if dir.y() { delta.y } else { 0.0 });
@@ -158,12 +131,9 @@ impl Scroller {
         if st.offset == before {
             return false;
         }
-        st.shown_until = Some(now + LINGER);
-        cx.request_tick(LINGER + Duration::from_millis(20));
-        // The content moves as pixels (the widget's layout says so); the
-        // bars are drawn again.
+        let metrics = st.metrics(dir);
+        ScrollBars::new().notify_scrolled(cx, metrics);
         cx.relayout();
-        self.invalidate_bars(cx);
         true
     }
 
@@ -172,70 +142,39 @@ impl Scroller {
         self.scroll_by(cx, offset - at)
     }
 
+    /// Jump to `offset` from a scroll-bar click or drag without arming the
+    /// linger timer while the drag is active.
+    fn drag_scroll_to(&self, cx: &mut EventCx, axis: ScrollAxis, value: f64) {
+        let dir = self.dir;
+        let st = Scroller::state(cx);
+        let before = st.offset;
+        match axis {
+            ScrollAxis::Vertical if dir.y() => st.offset.y = value,
+            ScrollAxis::Horizontal if dir.x() => st.offset.x = value,
+            _ => return,
+        }
+        st.clamp();
+        if st.offset != before {
+            cx.relayout();
+        }
+    }
+
     /// The scroll's share of an event: wheels, bars, keys. Ignored if it
     /// didn't move (so an outer scroll can).
     pub fn event(&self, cx: &mut EventCx, event: &Event) -> Status {
-        let now = cx.now();
+        match ScrollBars::new().event(cx, event) {
+            ScrollBarEvent::ScrollTo { axis, offset } => {
+                self.drag_scroll_to(cx, axis, offset);
+                return Status::Handled;
+            }
+            ScrollBarEvent::Handled => return Status::Handled,
+            ScrollBarEvent::Ignored => {}
+        }
         match event {
             Event::Scroll { delta, mods, .. } => {
                 // ⇧ turns a wheel sideways.
                 let d = if mods.shift() && delta.x == 0.0 && self.dir.x() { Vec2::new(delta.y, 0.0) } else { *delta };
                 if self.scroll_by(cx, d) { Status::Handled } else { Status::Ignored }
-            }
-            Event::PointerDown { pos, button: PointerButton::Left, .. } => {
-                let st = Scroller::state(cx);
-                if let Some((track, thumb)) = st.v_bar(true).filter(|(t, _)| t.inflate(2.0, 0.0).contains(*pos)) {
-                    let grab = if thumb.contains(*pos) { pos.y - thumb.y0 } else { thumb.height() / 2.0 };
-                    st.drag = Some((true, grab));
-                    let _ = track;
-                    self.drag_to(cx, *pos);
-                    return Status::Handled;
-                }
-                if let Some((_, thumb)) = st.h_bar(true).filter(|(t, _)| t.inflate(0.0, 2.0).contains(*pos)) {
-                    let grab = if thumb.contains(*pos) { pos.x - thumb.x0 } else { thumb.width() / 2.0 };
-                    st.drag = Some((false, grab));
-                    self.drag_to(cx, *pos);
-                    return Status::Handled;
-                }
-                Status::Ignored
-            }
-            Event::PointerMove { pos, .. } => {
-                if Scroller::state(cx).drag.is_some() {
-                    self.drag_to(cx, *pos);
-                    return Status::Handled;
-                }
-                let st = Scroller::state(cx);
-                let near = st.v_bar(true).is_some_and(|(t, _)| t.inflate(4.0, 0.0).contains(*pos))
-                    || st.h_bar(true).is_some_and(|(t, _)| t.inflate(0.0, 4.0).contains(*pos));
-                if near != st.hover_bar {
-                    st.hover_bar = near;
-                    self.invalidate_bars(cx);
-                }
-                Status::Ignored
-            }
-            Event::PointerUp { .. } => {
-                if Scroller::state(cx).drag.take().is_some() {
-                    Scroller::state(cx).shown_until = Some(now + LINGER);
-                    cx.request_tick(LINGER + Duration::from_millis(20));
-                    self.invalidate_bars(cx);
-                    return Status::Handled;
-                }
-                Status::Ignored
-            }
-            Event::PointerLeave => {
-                let st = Scroller::state(cx);
-                if st.hover_bar {
-                    st.hover_bar = false;
-                    self.invalidate_bars(cx);
-                }
-                Status::Ignored
-            }
-            Event::Tick => {
-                // The bars go once scrolling has stopped a while.
-                if !Scroller::state(cx).visible(now) {
-                    self.invalidate_bars(cx);
-                }
-                Status::Ignored
             }
             // Keys scroll a view that has the focus (or anything under the
             // pointer while nothing has it), not one around a control.
@@ -266,37 +205,6 @@ impl Scroller {
         }
     }
 
-    fn drag_to(&self, cx: &mut EventCx, pos: Point) {
-        let st = Scroller::state(cx);
-        let Some((vertical, grab)) = st.drag else { return };
-        let target = if vertical {
-            let Some((track, thumb)) = st.v_bar(true) else { return };
-            let room = (track.height() - thumb.height()).max(1.0);
-            let t = ((pos.y - grab - track.y0) / room).clamp(0.0, 1.0);
-            Vec2::new(st.offset.x, t * (st.content.height - st.viewport.height))
-        } else {
-            let Some((track, thumb)) = st.h_bar(true) else { return };
-            let room = (track.width() - thumb.width()).max(1.0);
-            let t = ((pos.x - grab - track.x0) / room).clamp(0.0, 1.0);
-            Vec2::new(t * (st.content.width - st.viewport.width), st.offset.y)
-        };
-        self.scroll_to(cx, target);
-    }
-
-    fn invalidate_bars(&self, cx: &mut EventCx) {
-        let st = Scroller::state(cx);
-        let mut rects = Vec::new();
-        if let Some((t, _)) = st.v_bar(true) {
-            rects.push(t.inflate(2.0, 2.0));
-        }
-        if let Some((t, _)) = st.h_bar(true) {
-            rects.push(t.inflate(2.0, 2.0));
-        }
-        for r in rects {
-            cx.invalidate_rect(r);
-        }
-    }
-
     /// Show `rect` (window coordinates; the view is at `view`): whether it
     /// had to move.
     pub fn reveal(&self, cx: &mut EventCx, rect: Rect) -> bool {
@@ -321,20 +229,7 @@ impl Scroller {
 
     /// Draw the bars, if they're showing.
     pub fn paint(cx: &mut PaintCx) {
-        let Some(st) = cx.state::<ScrollState>() else { return };
-        if !st.visible(cx.now()) {
-            return;
-        }
-        let t = cx.theme();
-        let wide = st.hover_bar || st.drag.is_some();
-        let thumb_color = if wide { t.text3() } else { t.line2().mix(t.text3(), 0.35) };
-        for bar in [st.v_bar(wide), st.h_bar(wide)].into_iter().flatten() {
-            let (track, thumb) = bar;
-            if wide {
-                cx.canvas.fill_rect(track, t.sunk().with_alpha(0.7));
-            }
-            cx.canvas.fill_rect(thumb, thumb_color);
-        }
+        ScrollBars::new().paint(cx);
     }
 }
 
@@ -379,7 +274,12 @@ impl<Msg> Scroll<Msg> {
 impl<Msg> From<Scroll<Msg>> for Element<Msg> {
     fn from(s: Scroll<Msg>) -> Element<Msg> {
         Element::from_raw(RawElement {
-            widget: Box::new(ScrollWidget { dir: s.dir, shrink_height: s.common.height == Length::Shrink }),
+            widget: Box::new(ScrollWidget {
+                dir: s.dir,
+                shrink_height: s.common.height == Length::Shrink,
+                bars: ScrollMetrics::default(),
+                fixed: Vec::new(),
+            }),
             common: s.common,
             children: vec![s.child],
         })
@@ -389,6 +289,8 @@ impl<Msg> From<Scroll<Msg>> for Element<Msg> {
 struct ScrollWidget {
     dir: Direction,
     shrink_height: bool,
+    bars: ScrollMetrics,
+    fixed: Vec<Rect>,
 }
 
 impl Widget for ScrollWidget {
@@ -414,19 +316,25 @@ impl Widget for ScrollWidget {
             if bc.max.height.is_finite() && !self.shrink_height { view.height } else { content.height },
         ));
         let st = cx.state::<ScrollState>();
+        st.viewport_origin = Point::ZERO;
         st.viewport = size;
         st.content = content;
         st.clamp();
         let offset = st.offset;
         let moved = st.moved_since_laid();
-        let bars = st.bar_tracks();
+        self.bars = Scroller { dir }.sync(cx);
+        self.fixed = self.bars.tracks();
         if cx.child_count() > 0 {
             cx.place_child(0, Point::new(-offset.x, -offset.y));
         }
         if let Some(d) = moved {
-            cx.scrolled(Rect::from_origin_size(Point::ZERO, size), d, &bars);
+            cx.scrolled(Rect::from_origin_size(Point::ZERO, size), d, &self.fixed);
         }
         size
+    }
+
+    fn fixed_over_children(&self) -> &[Rect] {
+        &self.fixed
     }
 
     fn paint_over(&self, cx: &mut PaintCx) {
@@ -439,6 +347,14 @@ impl Widget for ScrollWidget {
 
     fn clips(&self) -> bool {
         true
+    }
+
+    fn hit(&self) -> bool {
+        true
+    }
+
+    fn hit_children(&self, pos: Point) -> bool {
+        !self.bars.hits_bar(pos)
     }
 
     fn solid(&self) -> bool {
@@ -698,6 +614,7 @@ impl<Msg> From<List<Msg>> for Element<Msg> {
             drag_out: l.drag_out,
             shown: 0..0,
             width: 0.0,
+            bars: ScrollMetrics::default(),
         };
         Element::from_raw(RawElement { widget: Box::new(w), common: l.common, children: l.children })
     }
@@ -727,6 +644,7 @@ struct ListWidget {
     drag_out: Option<DragOutFn>,
     shown: std::ops::Range<usize>,
     width: f64,
+    bars: ScrollMetrics,
 }
 
 impl ListWidget {
@@ -820,6 +738,7 @@ impl Widget for ListWidget {
         let height = if bc.max.height.is_finite() { bc.max.height } else { content_h };
         let size = bc.constrain(Size::new(width, height));
         let st = cx.state::<ScrollState>();
+        st.viewport_origin = Point::ZERO;
         st.viewport = size;
         st.content = Size::new(width, content_h);
         st.clamp();
@@ -827,7 +746,9 @@ impl Widget for ListWidget {
             st.reveal_once(r as u64, r as f64 * rh, (r + 1) as f64 * rh);
         }
         let off = st.offset.y;
-        let (moved, bars) = (st.moved_since_laid(), st.bar_tracks());
+        let moved = st.moved_since_laid();
+        self.bars = Scroller { dir: Direction::Vertical }.sync(cx);
+        let bars = self.bars.tracks();
         if let Some(d) = moved {
             cx.scrolled(Rect::from_origin_size(Point::ZERO, size), d, &bars);
         }
@@ -899,6 +820,10 @@ impl Widget for ListWidget {
 
     fn hit(&self) -> bool {
         true
+    }
+
+    fn hit_children(&self, pos: Point) -> bool {
+        !self.bars.hits_bar(pos)
     }
 
     fn hover_paints(&self) -> bool {

@@ -20,7 +20,9 @@ use crate::stats::Stats;
 use crate::text::TextCache;
 use crate::theme::{Appearance, Theme};
 use crate::tree::{NodeId, PaintEnv, Snapshot, Tree};
-use crate::widget::{EditCommand, Env, Event, EventCx, FocusRequest, Focusable, Out, StateMap, Status, Vacant};
+use crate::widget::{
+    CursorRequest, EditCommand, Env, Event, EventCx, FocusRequest, Focusable, Out, StateMap, Status, Vacant,
+};
 use crate::widgets::chrome::{FloatingPanel, Root, SheetLayer};
 use crate::widgets::menus::{MenuBarStrip, MenuLook, MenuView, TooltipView};
 
@@ -1778,6 +1780,10 @@ impl Core {
                 Some(false) => w.active = None,
                 None => {}
             }
+            let cursor = cursor.map(|c| match c {
+                CursorRequest::Set(c) => c,
+                CursorRequest::Hot => w.tree.cursor_of(w.hot),
+            });
             if let Some(c) = cursor
                 && c != w.cursor
             {
@@ -2084,7 +2090,7 @@ impl Core {
                     platform.invalidate(win, w.tree.nodes[i].own_rect());
                 }
             }
-            let cursor = hot_idx.and_then(|i| w.tree.nodes[i].widget.cursor()).unwrap_or(Cursor::Default);
+            let cursor = w.tree.cursor_of(hot);
             if cursor != w.cursor {
                 w.cursor = cursor;
                 platform.set_cursor(win, cursor);
@@ -2164,14 +2170,12 @@ impl Core {
         {
             platform.invalidate(win, w.tree.nodes[i].own_rect());
         }
-        // A press held by what takes only drags can't end here now: while a
-        // button is down the pointer stays the window's, so leaving it means
-        // the compositor took the pointer (a grab of its own), and the
-        // release goes elsewhere. The next press starts afresh.
-        if w.active.and_then(|a| w.tree.get(a)).is_some_and(|i| w.tree.nodes[i].widget.drags_only()) {
-            w.active = None;
-            w.press_under = None;
-        }
+        // While a button is down the pointer stays the window's, so leaving it
+        // means the compositor took the pointer (a grab of its own), and the
+        // matching release goes elsewhere. End any active capture and tell its
+        // owner so drags cannot stick when the pointer returns.
+        let lost_capture = w.active.take();
+        w.press_under = None;
         if let Some((_, token)) = w.tooltip.take() {
             platform.cancel_timer(token);
         }
@@ -2184,6 +2188,14 @@ impl Core {
                 platform.invalidate(win, w.tree.nodes[i].own_rect());
             }
             self.send(win, i, &Event::PointerLeave, platform);
+        }
+        if let Some(id) = lost_capture
+            && let Some(i) = self.wins.get(&win).and_then(|w| w.tree.get(id))
+        {
+            if self.wins[&win].tree.nodes[i].widget.hover_paints() {
+                platform.invalidate(win, self.wins[&win].tree.nodes[i].own_rect());
+            }
+            self.send(win, i, &Event::PointerCancel, platform);
         }
     }
 
