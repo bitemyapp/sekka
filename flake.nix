@@ -78,6 +78,8 @@
       cargoGeigerOverlay = import ./nix/overlays/cargo-geiger.nix;
       cargoGeigerPkgs = pkgs.extend cargoGeigerOverlay;
       discordOverlay = import ./nix/overlays/discord.nix;
+      grubOverlay = import ./nix/overlays/grub.nix;
+      grubPkgs = pkgs.extend grubOverlay;
       tools = import ./nix/tools.nix { inherit pkgs; };
       pushCache = import ./nix/push-cache.nix { inherit pkgs; };
       publishNightly = import ./nix/publish-nightly.nix { inherit pkgs; };
@@ -162,6 +164,7 @@
         pipewireOverlay
         cargoGeigerOverlay
         discordOverlay
+        grubOverlay
       ];
       nixosModules = {
         default = inputs.calamares.nixosModules.default;
@@ -260,6 +263,7 @@
         aizome-fonts = inputs.aizome.packages.${system}.fonts;
         inherit (hyprlandPkgs) aquamarine hyprland;
         inherit (cargoGeigerPkgs) cargo-geiger;
+        inherit (grubPkgs) grub2;
         genkan = calamares;
         vm-fixture = fixture;
         # The catalog installs these same packages (nix/components.nix).
@@ -389,6 +393,16 @@
       };
       checks.${system} = {
         cargo-geiger = self.packages.${system}.cargo-geiger;
+        grub-xfs-btree = import ./nix/grub-xfs-btree-test.nix {
+          inherit pkgs installer;
+          installed = installedDefault;
+          patchedGrub = grubPkgs.grub2;
+          patchedGrubEfi = grubPkgs.grub2_efi;
+        };
+        grub-xfs-btree-vm = import ./nix/grub-xfs-btree-vm-test.nix {
+          inherit pkgs;
+          patchedGrub = grubPkgs.grub2;
+        };
         aizome-media-defaults = import ./nix/aizome-media-defaults-test.nix {
           inherit pkgs inputs installer;
         };
@@ -453,6 +467,7 @@
             "discord-ptb"
             "discord-canary"
             "discord-development"
+            "grub2_efi"
           ];
         };
         ci-cache = import ./nix/ci-cache-test.nix {

@@ -1898,6 +1898,28 @@ both pinned Nixpkgs inputs carry `NixOS/nixpkgs#596428`, while keeping
 `checks.x86_64-linux.discord-startup` so a future Discord or Nixpkgs update
 cannot break startup again.
 
+Sekka also patches GRUB 2.14 (`nix/patches/grub-xfs-btree-bounds.patch`,
+carried by `nix/overlays/grub.nix` and wired into installed systems and live
+media by `modules/grub-fixes.nix`; see `docs/upstream/grub/xfs-btree-bounds.md`).
+Upstream commit `6ccc77b59d16` checked XFS B-tree keys and inline extents in
+`grub_xfs_read_block()` against `node->data + node->data->data_size`, even
+though only the root directory inode lives inside `node->data`; every other
+inode (such as a B-tree `/nix/store` directory) and every interior B-tree block
+lives in its own `grub_malloc()` buffer, so valid XFS B-tree inodes spuriously
+failed with `invalid number of XFS root keys` on legacy BIOS systems (`#520`).
+Using `overrideAttrs` preserves `grub2.override` so `grub2_efi` inherits the
+fix (`checks.x86_64-linux.overlay-contracts` checks both). Because
+`installed-systems` uses UEFI (`systemd-boot`), `grub2` is published as an
+explicit root in `nix/push-cache.nix` and checked by both cache workflows so
+legacy BIOS systems download prebuilt binaries during updates; NixOS's
+`install-grub.pl` automatically reinstalls GRUB when its store path changes.
+`checks.x86_64-linux.grub-xfs-btree` verifies `grub-fstest` on default, compat,
+height-2, and corrupted XFS B-tree images, and
+`checks.x86_64-linux.grub-xfs-btree-vm` boots Generation 1 and Generation 2
+from a real legacy BIOS XFS root disk under SeaBIOS QEMU KVM. Remove the patch,
+overlay, fix module, and explicit `grub2` cache root once Nixpkgs ships a GRUB
+release with the upstream fix, keeping both checks as regression guards.
+
 `https://cache.sekka.computer` serves Sekka's own packages and its patched
 Hyprland stack, so installations and updates download them instead of
 compiling them. It is the Cloudflare R2 bucket `sekka-cache` behind a custom
@@ -1964,7 +1986,7 @@ nix run .#push-cache
 
 It builds `genkan`, `tatami`, `displays`, `wallpapers`, `yukimi`, `kakehashi`, `uta`,
 `uta.source` (Uta's GPL-3.0-only build's sources, published beside it),
-`aquamarine`, `hyprland`, `cargo-geiger`, `tools` and `installed-systems`, then
+`aquamarine`, `hyprland`, `cargo-geiger`, `grub2`, `tools` and `installed-systems`, then
 checks their runtime closures against the upstream caches and Sekka's cache
 before creating any archives. `installed-systems` is an
 installed system for each desktop the media offers (`respin.referenceDesktops`),
