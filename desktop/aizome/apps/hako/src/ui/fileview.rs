@@ -786,7 +786,7 @@ impl<Msg: Clone + Send + 'static> Widget for ViewWidget<Msg> {
             let st = cx.state::<ViewState>();
             st.band.is_some() || st.press.is_some()
         };
-        if !dragging || matches!(event, Event::Timer(_)) {
+        if !dragging || matches!(event, Event::Timer(_) | Event::PointerCancel) {
             match ScrollBars::new().event(cx, event) {
                 ScrollBarEvent::ScrollTo { offset, .. } => {
                     let st = cx.state::<ViewState>();
@@ -967,6 +967,22 @@ impl<Msg: Clone + Send + 'static> Widget for ViewWidget<Msg> {
                     self.select(cx, vec![i], Some(i));
                 }
                 Status::Handled
+            }
+            Event::PointerCancel => {
+                let st = cx.state::<ViewState>();
+                let band = st.band.take().is_some();
+                let press = st.press.take().is_some();
+                let dragging = st.dragging;
+                if dragging {
+                    self.end_drag(cx);
+                    self.emit(cx, (self.v.handlers.drag)(DragEvent::Cancel));
+                }
+                if band || press || dragging {
+                    cx.invalidate();
+                    Status::Handled
+                } else {
+                    Status::Ignored
+                }
             }
             Event::DragOver { pos, urls, .. } => {
                 let off = cx.state::<ViewState>().offset;
