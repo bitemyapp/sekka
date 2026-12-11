@@ -15,7 +15,10 @@
 //! takes some milliseconds, so [`prewarm`] starts it on a background thread
 //! as soon as a program first uses `NSApplication`, `NSColor`, `NSFont` or
 //! `NSParagraphStyle` (their class loaders call it); the first measurement
-//! waits for it only if it hasn't finished yet.
+//! waits for it only if it hasn't finished yet. What fontconfig gives for
+//! each generic family (`system-ui`, `monospace`, `serif`...) and for each
+//! script is asked for only when text first needs it, as each answer sorts
+//! every font the system has (Sukumo's copy of fontique, vendor/README.md).
 
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex, OnceLock, RwLock};
@@ -459,9 +462,16 @@ impl GlyphBoxes {
 /// system's fonts and loaded font files.
 pub struct Shared {
     fcx: Mutex<FontContext>,
-    system: Arc<str>,
-    mono: Arc<str>,
-    serif: Arc<str>,
+    /// The families `SIDESTEP_FONT` and `SIDESTEP_MONO_FONT` installed.
+    system_override: Option<Arc<str>>,
+    mono_override: Option<Arc<str>>,
+    /// The families behind the roles, found when each is first asked for:
+    /// finding one sorts every font the system has (fontconfig's
+    /// `system-ui`, `monospace`, `serif`), and most programs draw with
+    /// families they name.
+    system: OnceLock<Arc<str>>,
+    mono: OnceLock<Arc<str>>,
+    serif: OnceLock<Arc<str>>,
     /// Family names with spaces removed and lowercased, for PostScript
     /// names such as `DejaVuSans-Bold`; built on first use, and again after
     /// fonts are installed.
@@ -496,13 +506,14 @@ const SERIF: &[&str] = &["Noto Serif", "DejaVu Serif", "Liberation Serif", "Free
 
 impl Shared {
     fn open() -> Shared {
-        // fontique asks fontconfig for the generic families as it opens the
-        // collection, and panics if fontconfig has no fonts at all (or
-        // can't be loaded); the font directories are scanned instead then.
+        // If fontconfig can't be loaded or has no fonts, the collection has
+        // no system families (crates.io's fontique panics in the second
+        // case, caught here; Sukumo's copy in vendor/ doesn't), and the font
+        // directories are scanned instead.
         crate::system::load_fontconfig();
         let open = |system_fonts| Collection::new(CollectionOptions { shared: true, system_fonts });
         let mut collection = std::panic::catch_unwind(|| open(true)).unwrap_or_else(|_| open(false));
-        let mut source_cache = SourceCache::new_shared();
+        let source_cache = SourceCache::new_shared();
         if collection.family_names().next().is_none() {
             let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
             let user = home.iter().flat_map(|h| [h.join(".local/share/fonts"), h.join(".fonts")]);
@@ -526,30 +537,13 @@ impl Shared {
         }
         let system_override = register_file(&mut collection, "SIDESTEP_FONT");
         let mono_override = register_file(&mut collection, "SIDESTEP_MONO_FONT");
-        let mut first = |generics: &[GenericFamily], fallback: &str| -> Arc<str> {
-            for &generic in generics {
-                let id = collection.generic_families(generic).next();
-                if let Some(name) = id.and_then(|id| collection.family_name(id)) {
-                    return name.into();
-                }
-            }
-            fallback.into()
-        };
-        let system = system_override
-            .unwrap_or_else(|| first(&[GenericFamily::SystemUi, GenericFamily::SansSerif], "sans-serif"));
-        let mono = mono_override.unwrap_or_else(|| first(&[GenericFamily::Monospace], "monospace"));
-        let serif = first(&[GenericFamily::Serif], "serif");
-        // Warm the source cache with the interface font, which almost
-        // every program draws with first.
-        let mut query = collection.query(&mut source_cache);
-        query.set_families([QueryFamily::Named(&system)]);
-        query.matches_with(|_| QueryStatus::Stop);
-        drop(query);
         Shared {
             fcx: Mutex::new(FontContext { collection, source_cache }),
-            system,
-            mono,
-            serif,
+            system_override,
+            mono_override,
+            system: OnceLock::new(),
+            mono: OnceLock::new(),
+            serif: OnceLock::new(),
             squashed: RwLock::new(None),
         }
     }
@@ -559,11 +553,19 @@ impl Shared {
         self.fcx.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
-    pub fn family_for(&self, design: Design) -> &Arc<str> {
+    pub fn family_for(&self, fcx: &mut FontContext, design: Design) -> &Arc<str> {
         match design {
-            Design::Default | Design::Rounded => &self.system,
-            Design::Monospaced => &self.mono,
-            Design::Serif => &self.serif,
+            Design::Default | Design::Rounded => self.system.get_or_init(|| {
+                self.system_override.clone().unwrap_or_else(|| {
+                    first(&mut fcx.collection, &[GenericFamily::SystemUi, GenericFamily::SansSerif], "sans-serif")
+                })
+            }),
+            Design::Monospaced => self.mono.get_or_init(|| {
+                self.mono_override
+                    .clone()
+                    .unwrap_or_else(|| first(&mut fcx.collection, &[GenericFamily::Monospace], "monospace"))
+            }),
+            Design::Serif => self.serif.get_or_init(|| first(&mut fcx.collection, &[GenericFamily::Serif], "serif")),
         }
     }
 
@@ -576,6 +578,18 @@ impl Shared {
         *self.squashed.write().unwrap_or_else(|e| e.into_inner()) = Some(map.clone());
         map
     }
+}
+
+/// The name of the first family of the first of `generics` that has one,
+/// or `fallback`.
+fn first(collection: &mut Collection, generics: &[GenericFamily], fallback: &str) -> Arc<str> {
+    for &generic in generics {
+        let id = collection.generic_families(generic).next();
+        if let Some(name) = id.and_then(|id| collection.family_name(id)) {
+            return name.into();
+        }
+    }
+    fallback.into()
 }
 
 /// Register the font file an environment variable names, returning its
@@ -754,7 +768,7 @@ const FACES: usize = 512;
 
 fn load_face(fcx: &mut FontContext, spec: &FontSpec) -> Face {
     let family = match &spec.family {
-        Family::System(design) => shared().family_for(*design).clone(),
+        Family::System(design) => shared().family_for(fcx, *design).clone(),
         Family::Named(name) => name.clone(),
         Family::Data(data) if !data.0.collected(fcx) => return file_face(&data.0, spec),
         Family::Data(data) => data.0.family.clone(),
@@ -1128,9 +1142,102 @@ pub fn face_count(bytes: &[u8]) -> u32 {
 /// text sees them. The families they are in; none if `bytes` isn't a font
 /// file.
 pub fn install(bytes: Vec<u8>) -> Vec<Arc<str>> {
+    install_blob(Blob::from(bytes))
+}
+
+/// [`install`] the font file at `path`. When `path` is a non-empty regular
+/// file on a read-only mount (`ST_RDONLY`, such as `/nix/store` for
+/// `$AIZOME_FONT_DIR` and `$HOTARU_FONT_DIR`), it is mapped read-only so its
+/// pages are shared across processes and faulted in on demand. Files on
+/// writable mounts (such as an uninstalled dev build's working-tree fonts or
+/// temporary files), empty files, and non-regular files are read into memory
+/// instead so an in-place rewrite or truncation cannot raise `SIGBUS`.
+///
+/// **Decided on purpose (considered and dismissed):** a privileged user
+/// remounting a read-only store mount read-write and truncating a live font
+/// file in place is theoretically possible, but rare enough in practice that
+/// it does not justify giving up shared file pages or making `install_file`
+/// `unsafe`.
+pub fn install_file(path: &std::path::Path) -> std::io::Result<Vec<Arc<str>>> {
+    Ok(install_blob(load_file_blob(path)?))
+}
+
+fn load_file_blob(path: &std::path::Path) -> std::io::Result<Blob<u8>> {
+    let mut file = std::fs::File::open(path)?;
+    match Mapped::of(&file) {
+        Some(mapped) => Ok(Blob::new(Arc::new(mapped))),
+        None => {
+            let mut bytes = Vec::new();
+            std::io::Read::read_to_end(&mut file, &mut bytes)?;
+            Ok(Blob::from(bytes))
+        }
+    }
+}
+
+/// A file mapped read-only, for as long as this lives.
+struct Mapped {
+    at: std::ptr::NonNull<u8>,
+    len: usize,
+}
+
+// SAFETY: the mapping is read-only and owned by this alone; it is only
+// read through shared slices, from any thread.
+unsafe impl Send for Mapped {}
+unsafe impl Sync for Mapped {}
+
+impl Mapped {
+    /// `file` mapped, if it's a non-empty regular file on a read-only mount
+    /// (`ST_RDONLY`, e.g. `/nix/store`) and mapping it works.
+    fn of(file: &std::fs::File) -> Option<Mapped> {
+        use rustix::fs::{StatVfsMountFlags, fstatvfs};
+        // Only map files on read-only mounts so a writable file overwritten or
+        // truncated in place cannot raise SIGBUS or mutate `&[u8]` under the
+        // shaper. Decided on purpose (considered and dismissed): a privileged
+        // `mount -o remount,rw` followed by in-place truncation of a live store
+        // font is too rare in practice to drop shared mappings or mark the API
+        // `unsafe`.
+        if !fstatvfs(file).ok()?.f_flag.contains(StatVfsMountFlags::RDONLY) {
+            return None;
+        }
+        // SAFETY: `file` is on a read-only mount (`ST_RDONLY`), so its bytes
+        // stay immutable for the lifetime of the mapping under the policy above.
+        unsafe { Self::map_file(file) }
+    }
+
+    /// Map a non-empty regular file read-only.
+    ///
+    /// SAFETY: the caller must ensure `file`'s contents are not modified or
+    /// truncated while the returned `Mapped` is alive.
+    unsafe fn map_file(file: &std::fs::File) -> Option<Mapped> {
+        use rustix::mm::{MapFlags, ProtFlags, mmap};
+        let meta = file.metadata().ok()?;
+        let len = usize::try_from(meta.len()).ok().filter(|&n| n > 0 && meta.is_file())?;
+        // SAFETY: a new read-only mapping of a whole regular file at an address
+        // the kernel chooses; nothing else uses those addresses, and the caller
+        // guarantees immutability until `Drop` unmaps it.
+        let at = unsafe { mmap(std::ptr::null_mut(), len, ProtFlags::READ, MapFlags::SHARED, file, 0) }.ok()?;
+        Some(Mapped { at: std::ptr::NonNull::new(at.cast())?, len })
+    }
+}
+
+impl AsRef<[u8]> for Mapped {
+    fn as_ref(&self) -> &[u8] {
+        // SAFETY: `len` bytes mapped readable at `at` until `drop`.
+        unsafe { std::slice::from_raw_parts(self.at.as_ptr(), self.len) }
+    }
+}
+
+impl Drop for Mapped {
+    fn drop(&mut self) {
+        // SAFETY: the mapping `of` made, which nothing borrows any more.
+        let _ = unsafe { rustix::mm::munmap(self.at.as_ptr().cast(), self.len) };
+    }
+}
+
+fn install_blob(blob: Blob<u8>) -> Vec<Arc<str>> {
     let shared = shared();
     let mut fcx = shared.fcx.lock().unwrap_or_else(|e| e.into_inner());
-    let families = fcx.collection.register_fonts(Blob::from(bytes), None);
+    let families = fcx.collection.register_fonts(blob, None);
     // Names such as `Family-Bold` find the new families too.
     *shared.squashed.write().unwrap_or_else(|e| e.into_inner()) = None;
     let mut names: Vec<Arc<str>> = Vec::new();
@@ -1187,3 +1294,62 @@ const STOPS: [(f64, f64); 9] = [
     (0.56f32 as f64, 800.0),
     (0.62f32 as f64, 900.0),
 ];
+
+#[cfg(test)]
+mod mapped_tests {
+    use super::{Mapped, load_file_blob};
+
+    struct TempFile(std::path::PathBuf);
+    impl Drop for TempFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    #[test]
+    fn maps_only_files_on_readonly_mounts() {
+        let writable = TempFile(std::env::temp_dir().join(format!("sidestep-mapped-rw-{}", std::process::id())));
+        let original = b"writable font payload".repeat(512);
+        std::fs::write(&writable.0, &original).unwrap();
+        let file = std::fs::File::open(&writable.0).unwrap();
+        assert!(Mapped::of(&file).is_none(), "writable file must be read, not mapped");
+        drop(file);
+
+        // Verify the exact install_file loading path reads writable files into
+        // owned memory so truncating the file in place cannot SIGBUS or alter
+        // the loaded blob (independent of global font registrations).
+        let blob = load_file_blob(&writable.0).unwrap();
+        std::fs::write(&writable.0, b"").unwrap();
+        assert_eq!(blob.as_ref(), original.as_slice());
+
+        // Exercise the mmap / AsRef / munmap path directly on a private file we
+        // do not mutate while mapped (including inside Nix build sandboxes,
+        // where nix-daemon bind-mounts store inputs without `ST_RDONLY`).
+        std::fs::write(&writable.0, &original).unwrap();
+        let ro_probe = std::fs::File::open(&writable.0).unwrap();
+        // SAFETY: `writable.0` is private to this test and is not modified
+        // until `mapped` is dropped below.
+        let mapped = unsafe { Mapped::map_file(&ro_probe) }.expect("regular non-empty file maps");
+        assert_eq!(mapped.as_ref(), original.as_slice());
+        drop(mapped);
+        drop(ro_probe);
+
+        // On booted NixOS / Sekka (where `/nix/store` is mounted `ST_RDONLY`),
+        // also exercise the `fstatvfs` gate end-to-end through `Mapped::of`.
+        let ro_candidate = std::env::var_os("AIZOME_FONT_DIR")
+            .map(|d| std::path::PathBuf::from(d).join("Archivo-VF.ttf"))
+            .filter(|p| p.is_file())
+            .or_else(|| std::env::var_os("FONTCONFIG_FILE").map(std::path::PathBuf::from).filter(|p| p.is_file()))
+            .or_else(|| std::fs::canonicalize("/bin/sh").ok().filter(|p| p.is_file()));
+        if let Some(path) = ro_candidate {
+            let file = std::fs::File::open(&path).unwrap();
+            let is_ro =
+                rustix::fs::fstatvfs(&file).is_ok_and(|st| st.f_flag.contains(rustix::fs::StatVfsMountFlags::RDONLY));
+            if is_ro {
+                let mapped = Mapped::of(&file).expect("read-only mount file should map");
+                let bytes = std::fs::read(&path).unwrap();
+                assert_eq!(mapped.as_ref(), bytes.as_slice());
+            }
+        }
+    }
+}
