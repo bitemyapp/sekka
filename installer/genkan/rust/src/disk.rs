@@ -433,33 +433,52 @@ mod tests {
     }
     #[test]
     #[ignore = "requires the marked disposable disks in the storage VM"]
-    fn real_bios_sector_discovery_and_revalidation() {
-        assert_eq!(crate::Firmware::current().unwrap(), crate::Firmware::Bios);
+    fn real_sector_discovery_and_revalidation() {
+        let firmware = crate::Firmware::current().unwrap();
+        assert_eq!(
+            firmware == crate::Firmware::Uefi,
+            cfg!(target_arch = "aarch64")
+        );
         let disks = discover().unwrap();
         let native = disks
             .iter()
-            .find(|d| d.identity.serial == "SEKKA_BIOS4KN_TEST")
+            .find(|d| d.identity.serial == "SEKKA_4KN_TEST")
             .unwrap();
         let emulated = disks
             .iter()
-            .find(|d| d.identity.serial == "SEKKA_BIOS512E_TEST")
+            .find(|d| d.identity.serial == "SEKKA_512E_TEST")
             .unwrap();
-        for disk in [native, emulated] {
+        for (disk, logical) in [(native, "4096"), (emulated, "512")] {
             assert_eq!(disk.identity.bytes, 40 * 1024u64.pow(3));
+            let geometry = output(
+                "lsblk",
+                &["-dno", "LOG-SEC,PHY-SEC", &disk.identity.path],
+                30,
+            )
+            .unwrap();
+            assert_eq!(
+                geometry.split_whitespace().collect::<Vec<_>>(),
+                [logical, "4096"]
+            );
         }
-        assert!(
-            native
-                .blocked
-                .as_deref()
-                .unwrap()
-                .contains("Restart the installation media in UEFI mode")
-        );
-        assert!(
-            revalidate(&native.identity)
-                .unwrap_err()
-                .to_string()
-                .contains("512-byte logical sectors")
-        );
+        if firmware == crate::Firmware::Bios {
+            assert!(
+                native
+                    .blocked
+                    .as_deref()
+                    .unwrap()
+                    .contains("Restart the installation media in UEFI mode")
+            );
+            assert!(
+                revalidate(&native.identity)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("512-byte logical sectors")
+            );
+        } else {
+            assert!(native.blocked.is_none());
+            revalidate(&native.identity).unwrap();
+        }
         assert!(emulated.blocked.is_none());
         revalidate(&emulated.identity).unwrap();
     }
