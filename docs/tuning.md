@@ -79,9 +79,9 @@ two options.
   3476.5 MB/s full, 3474.0 lazy). Nobody has published a desktop latency
   comparison. Root can read the active mode from
   `/sys/kernel/debug/sched/preempt` on kernels with dynamic preemption.
-  The generic ARM64 kernel shipped at 7.3.8 fixes lazy preemption at build
-  time and ignores this option. The QN10's 7.4-rc5 kernel supports the
-  option and reports full preemption at boot.
+  Sekka's ARM kernel (7.4-rc5) supports the option and reports full
+  preemption at boot. A kernel built with a fixed preemption model, such as
+  the generic ARM64 7.3.8, ignores it.
 - `rcu_nocbs=all`. RCU callbacks run in kernel threads rather than at
   interrupt time on the CPU that queued them, so they no longer interrupt the
   task running there. NixOS kernels have `RCU_LAZY`, which batches offloaded

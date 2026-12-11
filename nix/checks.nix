@@ -209,7 +209,14 @@ in
       lts = normal.specialisation.lts_kernel.configuration;
       recovery = normal.specialisation.compatibility.configuration;
     in
-    assert normal.boot.kernelPackages.kernel.version == pkgs.linuxPackages_latest.kernel.version;
+    # The newest stable kernel on PCs; Sekka's one aarch64 kernel on ARM.
+    assert
+      normal.boot.kernelPackages.kernel.version == (
+        if pkgs.stdenv.hostPlatform.isx86_64 then
+          pkgs.linuxPackages_latest.kernel.version
+        else
+          normal.calamares.arm64.kernelPackages.kernel.version
+      );
     assert lts.boot.kernelPackages.kernel.version == pkgs.linuxPackages.kernel.version;
     assert recovery.boot.kernelPackages.kernel.version == normal.boot.kernelPackages.kernel.version;
     assert normal.services.displayManager.defaultSession == "aizome";
@@ -250,10 +257,7 @@ in
     assert builtins.all (
       c:
       builtins.stringLength (menuLabel c) <= 64
-      && pkgs.lib.hasPrefix (
-        pkgs.lib.optionalString c.calamares.asusAscentQn10.enable "ASUS Ascent QN10 | "
-        + c.boot.kernelPackages.kernel.version
-      ) (menuLabel c)
+      && pkgs.lib.hasPrefix c.boot.kernelPackages.kernel.version (menuLabel c)
       && c.isoImage.configurationName == null
       && c.services.libinput.enable
       && c.networking.networkmanager.enable
@@ -748,25 +752,83 @@ in
     pkgs.writeText "nvidia-on-media" latest.hardware.nvidia.package.version;
 }
 // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isAarch64 {
-  qn10-on-media =
+  # Systemd-stub applies a bundled device tree by hardware ID, and boots a
+  # machine it does not know on ACPI as before.
+  aarch64-dtbauto = import ./aarch64-dtbauto-test.nix { inherit pkgs; };
+  # The live media and installed ARM systems share Sekka's aarch64 kernel.
+  # Sekka's boards get their own tree, kernel arguments and no UEFI variable
+  # writes only where Genkan named the board; a kernel tree likewise; other
+  # machines get none of it. This builds the kernel, each board's tree and
+  # the media's device-tree set: the patches apply to a pinned release
+  # candidate (nix/aarch64-kernel.nix), and only a build shows an input
+  # update breaking its configuration, patches or trees.
+  arm-boards =
     let
-      live = installer.config.specialisation.asus_ascent_qn10.configuration;
-      installed =
-        (import ./reference-systems.nix {
-          inherit inputs applicationCatalog system;
-          desktops = [ "aizome" ];
-          asusAscentQn10 = true;
-          redistributable = true;
-        }).systems.aizome.config;
+      inherit (pkgs) lib;
+      live = installer.config;
+      armKernel = live.calamares.arm64.kernelPackages.kernel;
+      reference =
+        arguments:
+        (import ./reference-systems.nix (
+          {
+            inherit inputs applicationCatalog system;
+            desktops = [ "aizome" ];
+            redistributable = true;
+          }
+          // arguments
+        )).systems.aizome.config;
+      boards = import ./aarch64-boards.nix {
+        inherit pkgs;
+        kernel = armKernel;
+      };
+      installed = lib.mapAttrs (name: _: reference { board = name; }) boards;
+      plain = reference { };
+      lts = reference { kernel = "lts"; };
+      tree = live.system.build.sekkaDeviceTrees;
     in
-    assert live.calamares.asusAscentQn10.enable && installed.calamares.asusAscentQn10.enable;
-    assert !installer.config.calamares.asusAscentQn10.enable;
-    assert live.boot.kernelPackages.kernel.outPath == installed.boot.kernelPackages.kernel.outPath;
-    assert builtins.elem "sekka.board=asus-ascent-qn10" live.boot.kernelParams;
-    assert installed.hardware.deviceTree.name == "qcom/glymur-asus-ascent-qn10.dtb";
-    # Build the board kernel, not only its name: its patches apply to a
-    # pinned release candidate (modules/asus-ascent-qn10.nix), and only a
-    # build shows an input update breaking its configuration or patches.
-    pkgs.writeText "qn10-on-media"
-      "${live.boot.kernelPackages.kernel.version} ${live.boot.kernelPackages.kernel}";
+    assert live.boot.kernelPackages.kernel.outPath == armKernel.outPath;
+    assert plain.boot.kernelPackages.kernel.outPath == armKernel.outPath;
+    assert lts.boot.kernelPackages.kernel.version == pkgs.linuxPackages.kernel.version;
+    # NixOS enables hardware.deviceTree on aarch64 by default; none is named.
+    assert lib.all (c: c.hardware.deviceTree.name == null && c.boot.loader.efi.canTouchEfiVariables) [
+      plain
+      lts
+    ];
+    assert lib.all (
+      name:
+      let
+        c = installed.${name};
+        board = boards.${name};
+      in
+      c.boot.kernelPackages.kernel.outPath == armKernel.outPath
+      && c.hardware.deviceTree.enable
+      && c.hardware.deviceTree.name == board.dtb
+      && !c.boot.loader.efi.canTouchEfiVariables
+      && lib.all (p: builtins.elem p c.boot.kernelParams) board.kernelParams
+    ) (lib.attrNames boards);
+    assert !(builtins.elem "efi=noruntime" installed.hp-omnibook-5-16-bf1xxx.boot.kernelParams);
+    pkgs.runCommand "arm-boards"
+      {
+        nativeBuildInputs = [ pkgs.python3 ];
+        boards = builtins.toJSON (lib.mapAttrs (_: board: board.compatible) boards);
+      }
+      ''
+        python3 -I - ${tree}/device-trees.json <<'EOF'
+        import json, os, sys
+        trees = json.load(open(sys.argv[1]))
+        boards = json.loads(os.environ["boards"])
+        assert trees["boards"] == {c: name for name, c in boards.items()}, trees["boards"]
+        # The kernel's own trees for the laptops systemd's database names.
+        assert trees["deviceTrees"]["lenovo,thinkpad-t14s-oled"] == "qcom/x1e78100-lenovo-thinkpad-t14s-oled.dtb"
+        assert trees["deviceTrees"]["hp,elitebook-x-g2q"] == "qcom/glymur-hp-elitebook-x-g2q.dtb"
+        assert len(trees["deviceTrees"]) >= 30, len(trees["deviceTrees"])
+        EOF
+        {
+          echo ${armKernel}
+          ${lib.concatMapStringsSep "\n" (c: "echo ${c.hardware.deviceTree.package}") (
+            lib.attrValues installed
+          )}
+          cat ${tree}/summary.txt
+        } > $out
+      '';
 }

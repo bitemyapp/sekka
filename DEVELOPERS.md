@@ -693,30 +693,92 @@ on the image itself, including the [ARM64 QEMU setup](.agents/skills/sekka-iso-q
 a graphical install, media-free boots, desktop login and updates. Use
 QEMU's timings only for that virtual machine.
 
-**Snapdragon X2 Elite.** Firmware must allow the unsigned ARM64 EFI loader,
-and Linux must have a working hardware description and drivers for the board.
-For the ASUS Ascent QN10, the media carry a second, explicitly selected boot
-path (`calamares.asusAscentQn10.enable`) on Linux 7.4-rc5, pinned in
-`modules/asus-ascent-qn10.nix` rather than following the lock's
-`linux_testing`, with board-scoped patches (`nix/patches/asus-ascent-qn10/`) for `r8169`
-RTL8125BP Ethernet, Glymur PCIe/USB GDSCs, PCIe MPS/halting, Qualcomm SMMU-500,
-M.2 Key E power sequencing, QCC2072 Wi-Fi 7 (`ath12k`) and Bluetooth
-(`hci_qca`/`btqca`), v8 eDP/HDMI PHY (`phy-qcom-edp`), `drm/msm` DP/DPU/UBWC7
-and EL2 Adreno handling, and QN10 QSEECOM/TZMem SCM. Move the pin and the
-patch set together. `checks.aarch64-linux.qn10-on-media` builds this kernel,
-so a patch that stops applying, or a kernel configuration an input update
-breaks, fails the ARM PR check instead of a QN10 owner's update. Sekka compiles the QN10
-device tree (`nix/asus-ascent-qn10-dtb.nix`) from Qualcomm's upstream board,
-carrier, and SoC sources with Type-C host-mode fallback and the ADSP heap
-`no-map` fix, and layers redistributable upstream `linux-firmware` updates
-(`nix/asus-ascent-qn10-firmware.nix`, including the 2026-11-30 QCC2072
-`board-2.bin` for Foxconn NCM820A `17cb:1112` subsystem `105b:e14f` and Glymur
-USB4 firmware) ahead of nixpkgs' locked 20261124 snapshot. The QN10 entry loads
-this tree before starting the kernel. Genkan carries the matching board
-configuration into the installed system when it detects the QN10 compatible
-string. Other computers use firmware-provided hardware descriptions.
-[Upstream QN10 sources](https://github.com/torvalds/linux/commit/dde0308a2f8867806a444df1fdd7e685b1c56d5b) ·
+#### One ARM boot path for every arm64 machine
+
+The ARM media have no per-board boot entries. Hardware falls into three
+kinds, and each entry handles all of them:
+
+- **ACPI machines** (servers, workstations, virtual machines): the firmware
+  describes the machine to Linux, as on a PC.
+- **Boards whose firmware passes its own device tree** (U-Boot): Linux uses
+  that tree.
+- **Snapdragon laptops and mini PCs:** their firmware gives Windows-style
+  ACPI that Linux can barely use. The kernel supports them only through
+  device trees, chosen per model.
+
+Every GRUB entry starts a unified kernel image (`nix/aarch64-uki.nix`)
+rather than a bare kernel. systemd-stub in it computes the machine's
+hardware IDs (CHIDs, from SMBIOS) and, on a match, installs the device tree
+they name before Linux starts. With no match it changes nothing, so the
+first two kinds boot exactly as before. Each image carries, as `.dtbauto`
+sections with a `.hwids` index (`nix/aarch64-device-trees.nix`):
+
+- the kernel's own trees for every machine in systemd's hardware-ID database
+  (`lib/systemd/boot/hwids/aa64` in `systemdUkify`: X1 Elite, X1 Plus and X2
+  Elite laptops and mini PCs);
+- the boards Sekka carries a tree for because the kernel lacks one
+  (`nix/aarch64-boards.nix`, with their IDs in `nix/hwids/`): the ASUS
+  Ascent QN10 and the HP OmniBook 5 16-bf1xxx.
+
+`nix/aarch64-live-menu.nix` rewrites both copies of the GRUB menu
+(`nix/aarch64-grub.py`). Board kernel arguments go only to that board: GRUB
+reads SMBIOS (it loads `smbios.mod` from beside `grub.cfg`, since Nixpkgs'
+GRUB image lacks it) and appends, for example, the QN10's `efi=noruntime`.
+**Show boot messages** repeats the first entry without the splash and with
+`earlycon=efifb keep_bootcon`, so a machine that resets during boot shows
+its last kernel messages on screen. `checks.aarch64-linux.aarch64-dtbauto`
+boots an image from the same builder in QEMU twice: as the SMBIOS
+manufacturer a test tree is bound to, Linux must run on that tree and not
+ACPI; as any other, on ACPI with no tree.
+
+Genkan carries the choice into the installed system. The live system's
+`/etc/sekka/device-trees.json` maps each tree's first compatible to a board
+or a kernel tree path. Genkan writes `calamares.board` or
+`calamares.deviceTree` from the live device tree's first compatible
+(`modules/aarch64-boards.nix`), and nothing for a tree the firmware supplied
+or an ACPI boot. Such a system installs the tree with systemd-boot, the
+Snapdragon stage 1 modules, and the AA64 fallback loader without UEFI
+variable writes, which need the TrustZone's secure app on these machines.
+
+**The ARM kernel.** Media and installed ARM systems run one kernel
+(`nix/aarch64-kernel.nix`, `calamares.arm64.kernelPackages`): Linux
+7.4-rc5 with NixOS's generic aarch64 configuration. Linux 7.3, the stable
+release in the lock, has trees for only three X2 boards and no Mahua laptop.
+The source is pinned rather than following the lock's `linux_testing`; move
+the pin and the patch set together, and return to `linux_latest` once it is
+7.4 or newer. `nix/patches/aarch64-kernel/` adds `r8169` RTL8125BP Ethernet,
+Glymur PCIe/USB GDSCs, PCIe MPS/halting, Qualcomm SMMU-500, M.2 Key E power
+sequencing, QCC2072 Wi-Fi 7 (`ath12k`) and Bluetooth (`hci_qca`/`btqca`),
+v8 eDP/HDMI PHY (`phy-qcom-edp`), `drm/msm` DP/DPU/UBWC7 and EL2 Adreno
+handling, and QN10 QSEECOM/TZMem SCM. 27 of the 31 patches touch only
+Qualcomm drivers; 0001 (`r8169`), 0004 and 0005 (PCIe Maximum Payload Size)
+reach any machine with that hardware, and 0007 only Qualcomm SMMU-500
+domains. `checks.aarch64-linux.arm-boards` builds the kernel, the boards'
+trees and the media's tree set, so a patch that stops applying or a
+configuration an input update breaks fails the ARM PR check.
+
+**ASUS Ascent QN10** (Snapdragon X2 Elite, 18-core Glymur). Sekka compiles
+its tree (`nix/asus-ascent-qn10-dtb.nix`) from Qualcomm's board, carrier and
+SoC sources with a Type-C host-mode fallback and the ADSP heap `no-map` fix,
+and adds redistributable upstream `linux-firmware` updates
+(`nix/asus-ascent-qn10-firmware.nix`: QCC2072 `board-2.bin` for Foxconn
+NCM820A `17cb:1112` subsystem `105b:e14f`, WCN7850 board data, Glymur USB4)
+ahead of nixpkgs' locked 20261124 snapshot, on every Snapdragon tree.
+[QN10 sources](https://github.com/torvalds/linux/commit/dde0308a2f8867806a444df1fdd7e685b1c56d5b) ·
 [Upstream installer test](https://lore.kernel.org/lkml/20261115-qn10-v2-0-19b11603e776@oss.qualcomm.com/T/)
+
+**HP OmniBook 5 16-bf1xxx** (product `D3ZN3UA`, Snapdragon X2 Elite
+X2E-84-100, the 12-core Mahua die). Its only device tree is a community
+bring-up built from this model's ACPI tables and HP's driver pack and run on
+one laptop with BIOS F.06
+([theflyingrahul/linux-hp-omnibook-5-glymur](https://github.com/theflyingrahul/linux-hp-omnibook-5-glymur)).
+`nix/hp-omnibook-5-16-dtb.nix` compiles it against the kernel's own
+`mahua.dtsi` with three of that project's Glymur DT fixes, dropping only its
+overrides of trace and video nodes that qcom-next alone has. A Glymur tree
+(such as the QN10's) resets this laptop. The project reports audio, the NPU
+and suspend not working even on its own kernel, and its GPU support needs
+Mahua patches that 7.4-rc5 lacks. Sekka has not yet booted it on the
+hardware.
 
 The QN10 device tree requests model-specific audio and compute DSP firmware
 under `qcom/glymur/ASUSTeK/QN10/`. The locked linux-firmware package does

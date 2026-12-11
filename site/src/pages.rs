@@ -1156,7 +1156,7 @@ pub fn download(_site: &Site) -> Result<Page> {
 </section>
 <section class="win" aria-labelledby="arm-builds">
   <h2 id="arm-builds">ARM64 UEFI</h2>
-  <p>For computers with 64-bit Arm UEFI firmware. Hardware support varies by board. On an ASUS Ascent QN10, select the experimental <strong>ASUS Ascent QN10</strong> entry in the USB boot menu to load its board-specific kernel and drivers. Try networking and graphics in the live session before installing.</p>
+  <p>For computers with 64-bit Arm UEFI firmware. Choose the default boot entry: on a Snapdragon laptop or mini PC that Linux supports, the image recognizes the model and loads its hardware description by itself. If the screen stays dark or the computer restarts, <strong>Show boot messages</strong> shows where it stops. Try networking and graphics in the live session before installing.</p>
   <p>In Kakehashi, choose <strong>ARM64 UEFI</strong> to see published builds. If you already have the ISO, keep its <code>SHA256SUMS</code> alongside it and use <strong>Choose a file…</strong> to write and verify a USB drive.</p>
   <!--arm-builds--><p>Check the <a href="{NIGHTLY}/aarch64/builds.json">ARM64 download index</a> for qualified images.</p><!--/arm-builds-->
 </section>

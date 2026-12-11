@@ -79,9 +79,10 @@ in
       boot.consoleLogLevel = 3;
       boot.kernelParams = [
         "nowatchdog"
-        # Request full preemption on kernels with dynamic preemption. The
-        # generic ARM 7.3.8 kernel has a fixed lazy model; the QN10 kernel
-        # honors this option. Offload RCU callbacks to kernel threads.
+        # Request full preemption on kernels with dynamic preemption, which
+        # Sekka's ARM kernel has; one built with a fixed model, such as the
+        # generic ARM 7.3.8, ignores it. Offload RCU callbacks to kernel
+        # threads.
         "preempt=full"
         "rcu_nocbs=all"
       ];

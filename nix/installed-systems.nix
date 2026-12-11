@@ -40,9 +40,12 @@ let
       inherit kernel;
       nvidia = true;
     }).systems.${first};
-  qn10 =
+  # An installed system for each board Sekka carries a device tree for, so
+  # their kernel and trees download rather than compile.
+  board =
+    name:
     (reference [ first ] {
-      asusAscentQn10 = true;
+      board = name;
     }).systems.${first};
 in
 pkgs.linkFarm "sekka-installed-systems" (
@@ -71,8 +74,15 @@ pkgs.linkFarm "sekka-installed-systems" (
         "lts"
       ]
   )
-  ++ lib.optional pkgs.stdenv.hostPlatform.isAarch64 {
-    name = "asus-ascent-qn10";
-    path = qn10.config.system.build.toplevel;
-  }
+  ++ lib.optionals pkgs.stdenv.hostPlatform.isAarch64 (
+    map
+      (name: {
+        inherit name;
+        path = (board name).config.system.build.toplevel;
+      })
+      [
+        "asus-ascent-qn10"
+        "hp-omnibook-5-16-bf1xxx"
+      ]
+  )
 )

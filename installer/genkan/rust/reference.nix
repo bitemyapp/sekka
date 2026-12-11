@@ -19,7 +19,12 @@
   unfree ? true,
   stateVersion ? "26.11",
 }:
-{ lib, pkgs, ... }:
+{
+  config,
+  lib,
+  pkgs,
+  ...
+}:
 {
   imports = [
     ./src/applications.nix
@@ -33,7 +38,13 @@
   calamares.bootSplash.enable = true;
   boot.loader.systemd-boot.enable = true;
   boot.loader.efi.canTouchEfiVariables = true;
-  boot.kernelPackages = lib.mkIf (kernel == "latest") pkgs.linuxPackages_latest;
+  # Sekka's one aarch64 kernel on ARM (modules/aarch64-boards.nix).
+  boot.kernelPackages = lib.mkIf (kernel == "latest") (
+    if pkgs.stdenv.hostPlatform.isAarch64 then
+      config.calamares.arm64.kernelPackages
+    else
+      pkgs.linuxPackages_latest
+  );
   # Typical detected hardware: both microcode bundles and common storage drivers.
   hardware.cpu.intel.updateMicrocode = pkgs.stdenv.hostPlatform.isx86_64;
   hardware.cpu.amd.updateMicrocode = pkgs.stdenv.hostPlatform.isx86_64;

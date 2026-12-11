@@ -9,7 +9,7 @@
 {
   environment.systemPackages = [ pkgs.file ];
   imports = [
-    ../../../../modules/asus-ascent-qn10.nix
+    ../../../../modules/aarch64-boards.nix
     ../../../../modules/cargo-geiger-fix.nix
     ../../../../modules/discord-fix.nix
     ./binary-cache.nix

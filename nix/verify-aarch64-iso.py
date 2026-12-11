@@ -1,4 +1,4 @@
-"""Verify the USB partition layout and optical boot record on the finished ISO."""
+"""Verify the USB partition layout, optical boot record and boot path of the finished ISO."""
 
 import filecmp
 import json
@@ -16,7 +16,7 @@ def require(condition, message):
         raise ValueError(message)
 
 
-def verify(path, label, *board_files):
+def verify(path, label, *compatibles):
     with path.open("rb") as image:
         def read_at(offset, size):
             image.seek(offset)
@@ -72,36 +72,87 @@ def verify(path, label, *board_files):
         require(optical_start * 2048 == esp_start * 512, "optical boot points outside the ESP")
 
     with tempfile.TemporaryDirectory() as tmp:
-        loader = Path(tmp) / "BOOTAA64.EFI"
-        subprocess.run(["mcopy", "-i", f"{path}@@{esp_start * 512}",
-                        "::/EFI/BOOT/BOOTAA64.EFI", loader], check=True)
-        data = loader.read_bytes()
-        if board_files:
-            kernel, initrd = board_files
-            root = Path(tmp)
-            # Compare the final ISO's board kernel, stage 1 and GRUB configs
-            # with the selected specialisation and the removable-media ESP.
-            subprocess.run(["xorriso", "-osirrox", "on", "-indev", path,
-                            "-extract", "/EFI/BOOT/grub.cfg", root / "iso.cfg",
-                            "-extract", "/boot/dtb/qcom/glymur-asus-ascent-qn10.dtb", root / "board.dtb",
-                            "-extract", f"/boot/{kernel}", root / "kernel",
-                            "-extract", f"/boot/{initrd}", root / "initrd"], check=True)
-            subprocess.run(["mcopy", "-i", f"{path}@@{esp_start * 512}",
-                            "::/EFI/BOOT/grub.cfg", root / "esp.cfg"], check=True)
-            for actual, expected in [("iso.cfg", root / "esp.cfg"), ("kernel", kernel), ("initrd", initrd)]:
-                require(filecmp.cmp(root / actual, expected, shallow=False),
-                        f"ASUS boot file mismatch: {actual}")
-            compatible = subprocess.check_output(["fdtget", root / "board.dtb", "/", "compatible"], text=True)
-            require(compatible.split() == ["asus,ascent-qn10", "qcom,glymur"], "unexpected ASUS DTB")
-    require(data[:2] == b"MZ", "invalid EFI executable")
+        root = Path(tmp)
+        esp = f"{path}@@{esp_start * 512}"
+        loader = root / "BOOTAA64.EFI"
+        subprocess.run(["mcopy", "-i", esp, "::/EFI/BOOT/BOOTAA64.EFI", loader], check=True)
+        require_aa64_application(loader.read_bytes(), "EFI/BOOT/BOOTAA64.EFI")
+        layout = {"iso_label": label, "iso_start_lba512": data_start, "esp_start_lba512": esp_start,
+                  "eltorito_start_lba2048": optical_start, "efi_loader": "EFI/BOOT/BOOTAA64.EFI"}
+        menu = subprocess.run(["xorriso", "-osirrox", "on", "-indev", path,
+                               "-extract", "/EFI/BOOT/grub.cfg", root / "iso.cfg"],
+                              capture_output=True)
+        if menu.returncode != 0 or not (root / "iso.cfg").exists():
+            require(not compatibles, "the installer image has no GRUB menu")
+            return layout
+        layout["images"] = verify_menu(path, esp, root, compatibles)
+    return layout
+
+
+def require_aa64_application(data, name):
+    require(data[:2] == b"MZ", f"{name}: invalid EFI executable")
     pe, = struct.unpack_from("<I", data, 0x3C)
-    require(data[pe:pe + 4] == b"PE\0\0", "invalid PE signature")
+    require(data[pe:pe + 4] == b"PE\0\0", f"{name}: invalid PE signature")
     machine, = struct.unpack_from("<H", data, pe + 4)
     magic, = struct.unpack_from("<H", data, pe + 24)
     subsystem, = struct.unpack_from("<H", data, pe + 24 + 68)
-    require((machine, magic, subsystem) == (0xAA64, 0x20B, 10), "expected an AA64 EFI application")
-    return {"iso_label": label, "iso_start_lba512": data_start, "esp_start_lba512": esp_start,
-            "eltorito_start_lba2048": optical_start, "efi_loader": "EFI/BOOT/BOOTAA64.EFI"}
+    require((machine, magic, subsystem) == (0xAA64, 0x20B, 10), f"{name}: expected an AA64 EFI application")
+    return pe
+
+
+def pe_sections(data, name):
+    pe = require_aa64_application(data, name)
+    count, = struct.unpack_from("<H", data, pe + 6)
+    optional_size, = struct.unpack_from("<H", data, pe + 20)
+    table = pe + 24 + optional_size
+    sections = []
+    for index in range(count):
+        header = table + 40 * index
+        section = data[header:header + 8].rstrip(b"\0").decode("ascii", "replace")
+        virtual_size, _, raw_size, raw_offset = struct.unpack_from("<IIII", data, header + 8)
+        sections.append((section, data[raw_offset:raw_offset + min(virtual_size, raw_size)]))
+    return sections
+
+
+def verify_menu(path, esp, root, compatibles):
+    # Both copies of the menu, and GRUB's smbios module beside each.
+    subprocess.run(["mcopy", "-i", esp, "::/EFI/BOOT/grub.cfg", root / "esp.cfg"], check=True)
+    require(filecmp.cmp(root / "iso.cfg", root / "esp.cfg", shallow=False),
+            "the ISO and ESP GRUB menus differ")
+    subprocess.run(["mcopy", "-i", esp, "::/EFI/BOOT/arm64-efi/smbios.mod", root / "esp-smbios.mod"], check=True)
+    subprocess.run(["xorriso", "-osirrox", "on", "-indev", path, "-extract",
+                    "/EFI/BOOT/arm64-efi/smbios.mod", root / "iso-smbios.mod"], check=True)
+    require(filecmp.cmp(root / "esp-smbios.mod", root / "iso-smbios.mod", shallow=False),
+            "the ISO and ESP smbios modules differ")
+    menu = (root / "iso.cfg").read_text()
+    lines = [line.split() for line in menu.splitlines()]
+    require("insmod smbios; then" in menu, "the menu does not load the smbios module")
+    require(not any(words[:1] in (["linux"], ["initrd"], ["devicetree"]) for words in lines),
+            "an entry still starts a kernel without its unified kernel image")
+    targets = [words[1] for words in lines if words[:1] == ["chainloader"]]
+    require(targets, "no entry starts a unified kernel image")
+    images = {}
+    for index, target in enumerate(dict.fromkeys(targets)):
+        local = root / f"image-{index}.efi"
+        subprocess.run(["xorriso", "-osirrox", "on", "-indev", path, "-extract", target, local], check=True)
+        sections = pe_sections(local.read_bytes(), target)
+        names = [name for name, _ in sections]
+        for needed in (".linux", ".initrd", ".hwids"):
+            require(names.count(needed) == 1, f"{target}: expected one {needed} section")
+        require(".cmdline" not in names, f"{target}: GRUB passes the command line, so it must not be built in")
+        found = []
+        for name, content in sections:
+            if name == ".dtbauto":
+                dtb = root / f"image-{index}-{len(found)}.dtb"
+                dtb.write_bytes(content)
+                compatible = subprocess.check_output(["fdtget", "-t", "s", dtb, "/", "compatible"], text=True)
+                found.append(compatible.split()[0])
+        require(found, f"{target}: no device trees")
+        images[target] = {"device_trees": len(found), "compatibles": sorted(found)}
+    default = images[targets[0]]["compatibles"]
+    missing = sorted(set(compatibles) - set(default))
+    require(not missing, f"the default entry's image lacks device trees for {missing}")
+    return images
 
 
 if __name__ == "__main__":

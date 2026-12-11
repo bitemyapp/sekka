@@ -42,7 +42,7 @@ let
 in
 {
   imports = [
-    ./asus-ascent-qn10.nix
+    ./aarch64-boards.nix
     ./cargo-geiger-fix.nix
     ./discord-fix.nix
     ./portal-fixes.nix
@@ -214,7 +214,9 @@ in
 
     # Recent laptops need recent DRM, I2C and HID support. Keep the version pinned
     # by our existing lock; the older kernel is an explicitly named fallback.
-    boot.kernelPackages = pkgs.linuxPackages_latest;
+    # ARM media boot Sekka's one aarch64 kernel (nix/aarch64-kernel.nix).
+    boot.kernelPackages =
+      if isx86_64 then pkgs.linuxPackages_latest else config.calamares.arm64.kernelPackages;
     boot.supportedFilesystems = {
       ext4 = true;
       btrfs = true;
@@ -256,15 +258,6 @@ in
     isoImage.prependToMenuLabel = "${config.boot.kernelPackages.kernel.version} Aizome (default) | ";
     isoImage.appendToMenuLabel = lib.mkForce "";
     isoImage.configurationName = lib.mkForce null;
-    # Only this entry supplies the ASUS Ascent's device tree. The public ARM
-    # builder installs it in every GRUB variant of this specialisation.
-    specialisation.asus_ascent_qn10 = lib.mkIf pkgs.stdenv.hostPlatform.isAarch64 {
-      configuration = { config, lib, ... }: {
-        calamares.asusAscentQn10.enable = true;
-        isoImage.prependToMenuLabel = lib.mkForce "ASUS Ascent QN10 | ${config.boot.kernelPackages.kernel.version} Aizome | ";
-        boot.kernelParams = [ "sekka.board=asus-ascent-qn10" ];
-      };
-    };
     specialisation.lts_kernel.configuration =
       {
         config,
@@ -274,6 +267,8 @@ in
       }:
       {
         boot.kernelPackages = lib.mkForce pkgs.linuxPackages;
+        # The LTS kernel lacks some of the Snapdragon stage 1 modules.
+        boot.initrd.allowMissingModules = lib.mkIf (!isx86_64) true;
         isoImage.prependToMenuLabel = lib.mkForce "${config.boot.kernelPackages.kernel.version} Aizome (LTS) | ";
         environment.etc."calamares-nixos/settings.json".text = lib.mkForce (settings "lts");
       };
@@ -316,5 +311,36 @@ in
       "plymouth.ignore-serial-consoles"
     ];
 
+    # One ARM medium for every arm64 machine. Each boot entry starts a unified
+    # kernel image (nix/aarch64-live-menu.nix) that applies the device tree
+    # the machine's hardware IDs name, from these: the kernel's own trees
+    # that systemd's hardware-ID database names, and Sekka's boards. A
+    # machine whose firmware describes it in ACPI or its own device tree
+    # keeps that. Genkan carries a chosen tree into the installed system
+    # through /etc/sekka/device-trees.json.
+    system.build.sekkaDeviceTrees = lib.mkIf (!isx86_64) (
+      import ../nix/aarch64-device-trees.nix {
+        inherit pkgs;
+        inherit (config.boot.kernelPackages) kernel;
+        boards = lib.optionalAttrs (
+          config.boot.kernelPackages.kernel.version == config.calamares.arm64.kernelPackages.kernel.version
+        ) (import ../nix/aarch64-boards.nix {
+          inherit pkgs;
+          inherit (config.boot.kernelPackages) kernel;
+        });
+      }
+    );
+    environment.etc."sekka/device-trees.json" = lib.mkIf (!isx86_64) {
+      source = "${config.system.build.sekkaDeviceTrees}/device-trees.json";
+    };
+    # What a device-tree boot needs to reach the USB medium in stage 1.
+    boot.initrd.availableKernelModules = lib.mkIf (!isx86_64) (
+      import ../nix/aarch64-initrd-modules.nix
+    );
+    # Redistributable upstream linux-firmware updates after nixpkgs'
+    # 20261124 snapshot: QCC2072 and WCN7850 board data and Glymur USB4.
+    hardware.firmware = lib.mkIf (!isx86_64) [
+      (pkgs.callPackage ../nix/asus-ascent-qn10-firmware.nix { })
+    ];
   };
 }

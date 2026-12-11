@@ -94,14 +94,53 @@ impl Template {
     }
 }
 
-// A DT compatible property is a NUL-separated list of exact identifiers.
-fn board_configuration(compatible_path: &Path) -> Result<&'static str> {
-    match fs::read(compatible_path) {
-        Ok(data) if data.split(|b| *b == 0).any(|id| id == b"asus,ascent-qn10") => {
-            Ok("  calamares.asusAscentQn10.enable = true;\n")
-        }
-        Ok(_) => Ok(""),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(""), // ACPI boot
+/// The device trees the ARM media apply by hardware ID, by first compatible
+/// (nix/aarch64-device-trees.nix): boards Sekka carries a tree for, and the
+/// kernel's own trees by path.
+const DEVICE_TREES: &str = "/etc/sekka/device-trees.json";
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct DeviceTrees {
+    boards: std::collections::BTreeMap<String, String>,
+    device_trees: std::collections::BTreeMap<String, String>,
+}
+
+/// The tree the live system booted with, carried into the installed system.
+/// `compatible` is the live tree's compatible property, a NUL-separated list
+/// whose first entry is the one systemd-stub matched. A tree the media did
+/// not choose (the firmware's own) gives nothing, as does an ACPI boot.
+fn board_lines(compatible: &[u8], device_trees: &[u8]) -> Result<String> {
+    let Some(first) = compatible.split(|b| *b == 0).next().filter(|id| !id.is_empty()) else {
+        return Ok(String::new());
+    };
+    let first = std::str::from_utf8(first).context("The live device tree's compatible is not text")?;
+    let trees: DeviceTrees =
+        serde_json::from_slice(device_trees).context("Reading the media's device-tree list")?;
+    if let Some(board) = trees.boards.get(first) {
+        ensure!(
+            !board.is_empty() && board.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'),
+            "Unexpected board name in the media's device-tree list"
+        );
+        return Ok(format!("  calamares.board = {};\n", nix_string(board)));
+    }
+    if let Some(path) = trees.device_trees.get(first) {
+        ensure!(
+            path.ends_with(".dtb")
+                && !path.starts_with('/')
+                && path.split('/').all(|part| !part.is_empty() && part != "." && part != "..")
+                && path.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.-/".contains(&b)),
+            "Unexpected device-tree path in the media's device-tree list"
+        );
+        return Ok(format!("  calamares.deviceTree = {};\n", nix_string(path)));
+    }
+    Ok(String::new())
+}
+
+fn board_configuration() -> Result<String> {
+    match fs::read("/proc/device-tree/compatible") {
+        Ok(compatible) => board_lines(&compatible, &read_trusted(Path::new(DEVICE_TREES))?),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()), // ACPI boot
         Err(e) => Err(e).context("Reading the live system's device tree"),
     }
 }
@@ -119,13 +158,17 @@ pub fn configuration(request: &InstallPlan, ids: &Identities) -> Result<String> 
         Firmware::Bios => format!("boot.loader.grub.enable = true;\n  boot.loader.grub.device = {};\n  boot.loader.grub.useOSProber = false;", q(&request.disk().path)),
     };
     let kernel = match settings.kernel {
+        // Sekka's one aarch64 kernel, which the ARM media boot.
+        Kernel::Latest if cfg!(target_arch = "aarch64") => {
+            "  boot.kernelPackages = config.calamares.arm64.kernelPackages;\n"
+        }
         Kernel::Latest => "  boot.kernelPackages = pkgs.linuxPackages_latest;\n",
         Kernel::Lts => "",
     };
     let board = if cfg!(target_arch = "aarch64") {
-        board_configuration(Path::new("/proc/device-tree/compatible"))?
+        board_configuration()?
     } else {
-        ""
+        String::new()
     };
     let storage = storage_configuration(request, ids)?;
     let graphics = match (&request.graphics().nvidia, request.allow_unfree()) {
@@ -365,22 +408,39 @@ pub fn write_secret(path: &Path, hash: &str) -> Result<()> {
 mod tests {
     use super::*;
     #[test]
-    fn board_configuration_requires_the_exact_qn10_compatible() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("compatible");
-        assert_eq!(board_configuration(&path).unwrap(), "");
-        for compatible in [
-            b"qcom,glymur\0".as_slice(),
-            b"asus,ascent-qn10x\0qcom,glymur\0",
-        ] {
-            fs::write(&path, compatible).unwrap();
-            assert_eq!(board_configuration(&path).unwrap(), "");
-        }
-        fs::write(&path, b"asus,ascent-qn10\0qcom,glymur\0").unwrap();
+    fn live_device_tree_names_the_installed_board_or_tree() {
+        let trees = br#"{
+            "boards": {"asus,ascent-qn10": "asus-ascent-qn10"},
+            "deviceTrees": {"lenovo,thinkpad-t14s-oled": "qcom/x1e78100-lenovo-thinkpad-t14s-oled.dtb"}
+        }"#;
         assert_eq!(
-            board_configuration(&path).unwrap(),
-            "  calamares.asusAscentQn10.enable = true;\n"
+            board_lines(b"asus,ascent-qn10\0qcom,glymur\0", trees).unwrap(),
+            "  calamares.board = \"asus-ascent-qn10\";\n"
         );
+        assert_eq!(
+            board_lines(b"lenovo,thinkpad-t14s-oled\0qcom,x1e78100\0qcom,x1e80100\0", trees).unwrap(),
+            "  calamares.deviceTree = \"qcom/x1e78100-lenovo-thinkpad-t14s-oled.dtb\";\n"
+        );
+        // Only the first compatible, as systemd-stub matched it: a tree the
+        // firmware supplied, an unknown board, or an ACPI boot's empty
+        // compatible configures nothing.
+        for compatible in [
+            b"qcom,glymur\0asus,ascent-qn10\0".as_slice(),
+            b"asus,ascent-qn10x\0qcom,glymur\0",
+            b"raspberrypi,5-model-b\0brcm,bcm2712\0",
+            b"",
+        ] {
+            assert_eq!(board_lines(compatible, trees).unwrap(), "");
+        }
+        for bad in [
+            br#"{"boards": {"x": "Board; evil"}, "deviceTrees": {}}"#.as_slice(),
+            br#"{"boards": {}, "deviceTrees": {"x": "../x.dtb"}}"#,
+            br#"{"boards": {}, "deviceTrees": {"x": "/nix/x.dtb"}}"#,
+            br#"{"boards": {}, "deviceTrees": {"x": "qcom/x.dts"}}"#,
+        ] {
+            assert!(board_lines(b"x\0", bad).is_err());
+        }
+        assert!(board_lines(b"x\0", b"{}").is_err());
     }
 
     #[test]
@@ -497,7 +557,11 @@ mod tests {
             "calamares.bootSplash.enable=true;",
             "boot.loader.systemd-boot.enable=true;",
             "boot.loader.efi.canTouchEfiVariables=true;",
-            "pkgs.linuxPackages_latest",
+            if cfg!(target_arch = "aarch64") {
+                "config.calamares.arm64.kernelPackages"
+            } else {
+                "pkgs.linuxPackages_latest"
+            },
             "options=[\"fmask=0077\"\"dmask=0077\"];",
             "calamares.zswap.enable=",
             "networking.networkmanager.enable=true;",

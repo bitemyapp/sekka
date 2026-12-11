@@ -101,8 +101,18 @@
           inherit buildPkgs;
           pkgs = armPkgs;
           iso = armInstaller.config.system.build.isoImage;
-          contents = armInstaller.config.isoImage.contents;
-          ascent = armInstaller.config.specialisation.asus_ascent_qn10.configuration;
+          contents = import ./nix/aarch64-live-menu.nix {
+            inherit buildPkgs;
+            installer = armInstaller;
+            inherit (armInstaller.config.isoImage) contents;
+          };
+          # Sekka's boards' trees must be in the default entry's image.
+          compatibles = nixpkgs.lib.mapAttrsToList (_: board: board.compatible) (
+            import ./nix/aarch64-boards.nix {
+              pkgs = armPkgs;
+              kernel = null;
+            }
+          );
         };
       armCatalog = platforms.${armSystem}.applicationCatalog;
       platforms = nixpkgs.lib.genAttrs [ system armSystem ] (system: rec {
