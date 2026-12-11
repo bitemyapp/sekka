@@ -11,7 +11,7 @@ let
   arm = installer.pkgs.stdenv.hostPlatform.isAarch64;
   ids = map (app: app.id);
   offline = ids applicationCatalog.preloaded;
-  online = lib.subtractLists offline (ids applicationCatalog.catalog);
+  online = lib.subtractLists offline (ids applicationCatalog.offered);
   lists = map (entry: entry.target) iso.isoImage.contents;
 in
 assert builtins.elem (toString applicationCatalog.cache) (map toString iso.isoImage.storeContents);
@@ -27,6 +27,10 @@ assert
       "uta"
     ]
     && builtins.elem "firefox" offline
+    # No cache has it for ARM: Genkan leaves it out rather than compile it
+    # during installation, while installed-systems still builds it.
+    && !(builtins.elem "libreoffice" (offline ++ online))
+    && builtins.elem "libreoffice" (ids applicationCatalog.catalog)
     && lib.all (id: builtins.elem "/calamares/closures/application-${id}.paths" lists) offline
     && lib.all (id: !(builtins.elem "/calamares/closures/application-${id}.paths" lists)) online
   );

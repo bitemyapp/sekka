@@ -764,5 +764,9 @@ in
     assert live.boot.kernelPackages.kernel.outPath == installed.boot.kernelPackages.kernel.outPath;
     assert builtins.elem "sekka.board=asus-ascent-qn10" live.boot.kernelParams;
     assert installed.hardware.deviceTree.name == "qcom/glymur-asus-ascent-qn10.dtb";
-    pkgs.writeText "qn10-on-media" live.boot.kernelPackages.kernel.version;
+    # Build the board kernel, not only its name: its patches apply to a
+    # pinned release candidate (modules/asus-ascent-qn10.nix), and only a
+    # build shows an input update breaking its configuration or patches.
+    pkgs.writeText "qn10-on-media"
+      "${live.boot.kernelPackages.kernel.version} ${live.boot.kernelPackages.kernel}";
 }

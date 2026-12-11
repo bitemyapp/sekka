@@ -11,6 +11,25 @@ let
     inherit name;
     patch = ../nix/patches/asus-ascent-qn10/${name}.patch;
   };
+  # The board patches below were written and tested against this release
+  # candidate, so its source is pinned rather than taken from whatever
+  # `linux_testing` the lock names. The nightly input update moves that to
+  # each new candidate and, once 7.4 is released, to `linux_latest`; patches
+  # that land upstream meanwhile would stop applying. Move this pin and the
+  # patch set together, and let checks.aarch64-linux.qn10-on-media build it.
+  version = "7.4-rc5";
+  kernel = pkgs.linux_testing.override {
+    argsOverride = {
+      inherit version;
+      modDirVersion = "7.4.0-rc5";
+      # As Nixpkgs fetches release candidates (kernel/mainline.nix), with
+      # the hash its kernels-org.json gave this one.
+      src = pkgs.fetchzip {
+        url = "https://git.kernel.org/torvalds/t/linux-${version}.tar.gz";
+        hash = "sha256:0fdr9q6dgclkv6m60cnm6ili62pv2l5lfzjbbmvl73pgbshb0py9";
+      };
+    };
+  };
 in
 {
   options.calamares.asusAscentQn10.enable = lib.mkEnableOption "ASUS Ascent QN10 board support";
@@ -29,7 +48,7 @@ in
     # 7.4-rc5. Layer the remaining upstream, FROMLIST, and QN10-specific fixes
     # for RTL8125BP Ethernet, Glymur PCIe/USB GDSCs, QCC2072 Wi-Fi/Bluetooth,
     # v8 eDP/HDMI PHY, DPU/UBWC7, Adreno EL2, and QN10 SCM on top.
-    boot.kernelPackages = lib.mkForce pkgs.linuxPackages_testing;
+    boot.kernelPackages = lib.mkForce (pkgs.linuxPackagesFor kernel);
     boot.kernelPatches =
       (map patch [
         "0001-r8169-clear-RxOverflow-before-unmasking-interrupts"
@@ -65,7 +84,7 @@ in
       ])
       # On rc5 the GMU times out during calibration while RPMh holds the GPU
       # rails at their highest corner. Linux 7.4-rc6 includes 89625a08484d.
-      ++ lib.optional (pkgs.linuxPackages_testing.kernel.version == "7.4-rc5") (
+      ++ lib.optional (version == "7.4-rc5") (
         patch "0031-pmdomain-qcom-rpmhpd-allow-GPU-rail-votes-before-sync-state"
       );
 

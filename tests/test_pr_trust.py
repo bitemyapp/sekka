@@ -175,21 +175,25 @@ class RunnerAdmission(unittest.TestCase):
                         f"bitemyapp/sekka/.github/workflows/{workflow}.yml@refs/heads/main"))
             self.assertFalse(self.admitted(event, repository="other/sekka"))
 
-    def test_arm_runner_preserves_its_candidate_workflow(self):
-        topic = "refs/heads/codex/aarch64-install-iso"
+    def test_arm_runner_builds_the_iso_only_by_hand_from_main(self):
+        arm = "aarch64-linux"
         path = "bitemyapp/sekka/.github/workflows/iso.yml@"
-        for ref in [topic, "refs/heads/main"]:
-            workflow = path + ref
-            self.assertTrue(self.admitted("workflow_dispatch", ref, workflow=workflow, system="aarch64-linux"))
-            self.assertEqual(self.admitted("push", ref, workflow=workflow, system="aarch64-linux"), ref == topic)
-            for event in ["pull_request", "pull_request_target", "schedule"]:
-                self.assertFalse(self.admitted(event, ref, workflow=workflow, system="aarch64-linux"))
-            self.assertFalse(self.admitted("workflow_dispatch", ref, workflow=workflow.replace("iso.yml", "cache.yml"),
-                                           system="aarch64-linux"))
-        self.assertFalse(self.admitted("push", topic, workflow=path + "refs/heads/main", system="aarch64-linux"))
-        self.assertFalse(self.admitted("push", topic, workflow=path + topic))
-        self.assertFalse(self.admitted("push", "refs/heads/fork", workflow=path + "refs/heads/fork",
-                                       system="aarch64-linux"))
+        main = "refs/heads/main"
+        self.assertTrue(self.admitted("workflow_dispatch", main, workflow=path + main, system=arm))
+        for event in ["push", "schedule", "pull_request", "pull_request_target", "workflow_run", ""]:
+            self.assertFalse(self.admitted(event, main, workflow=path + main, system=arm))
+        for workflow in ["cache", "nightly", "release", "aizome"]:
+            self.assertFalse(self.admitted("workflow_dispatch", main,
+                                           workflow=f"bitemyapp/sekka/.github/workflows/{workflow}.yml@{main}",
+                                           system=arm))
+        # No other branch, the former porting branch included, brings its
+        # own workflow file to the QN10, whichever file it claims to run.
+        for ref in ["refs/heads/codex/aarch64-install-iso", "refs/heads/fork", "refs/heads/nightly"]:
+            for event in ["push", "workflow_dispatch"]:
+                with self.subTest(ref=ref, event=event):
+                    self.assertFalse(self.admitted(event, ref, workflow=path + ref, system=arm))
+                    self.assertFalse(self.admitted(event, ref, workflow=path + main, system=arm))
+                    self.assertFalse(self.admitted(event, ref, workflow=path + ref))
 
     def test_arm_runner_admits_main_trust_workflow_for_pr_and_manual_checks(self):
         arm = "aarch64-linux"

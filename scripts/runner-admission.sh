@@ -5,20 +5,16 @@ sekka_runner_admitted() {
   [[ ${GITHUB_REPOSITORY:-} == bitemyapp/sekka ]] || return 1
   local main_pr=bitemyapp/sekka/.github/workflows/pr.yml@refs/heads/main
   # The job image supplies its architecture before any checkout or workflow
-  # step. Only the ARM candidate workflow can use the porting branch.
+  # step. The ARM runner takes main's trusted PR gate and hand-started ISO
+  # builds from main, never a workflow file from another branch.
   case ${1:?the runner image supplies its system} in
     aarch64-linux)
-      if [[ ${GITHUB_REF:-} == refs/heads/main && ${GITHUB_WORKFLOW_REF:-} == "$main_pr" ]]; then
-        case ${GITHUB_EVENT_NAME:-} in
-          pull_request_target | workflow_dispatch) return 0 ;;
-        esac
-      fi
-      case "${GITHUB_REF:-}:${GITHUB_EVENT_NAME:-}" in
-        refs/heads/main:workflow_dispatch | refs/heads/codex/aarch64-install-iso:workflow_dispatch | refs/heads/codex/aarch64-install-iso:push) ;;
+      [[ ${GITHUB_REF:-} == refs/heads/main ]] || return 1
+      case "${GITHUB_EVENT_NAME:-}:${GITHUB_WORKFLOW_REF:-}" in
+        "pull_request_target:$main_pr" | "workflow_dispatch:$main_pr") return 0 ;;
+        workflow_dispatch:bitemyapp/sekka/.github/workflows/iso.yml@refs/heads/main) return 0 ;;
         *) return 1 ;;
-      esac
-      [[ ${GITHUB_WORKFLOW_REF:-} == "bitemyapp/sekka/.github/workflows/iso.yml@$GITHUB_REF" ]]
-      return ;;
+      esac ;;
     x86_64-linux) ;;
     *) return 1 ;;
   esac

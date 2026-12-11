@@ -80,15 +80,21 @@ let
   all = evaluate (map (app: app.id) catalog);
   # No application chosen; uta-installation checks the same system.
   empty = evaluate [ ];
+  # What Genkan offers. On ARM it leaves out applications that no cache has
+  # an aarch64-linux build of: choosing one would compile it on the computer
+  # being installed, during installation. LibreOffice had none in
+  # cache.nixos.org at this PR's lock (nixpkgs f13cc226, checked
+  # 2026-12-11), and Sekka's cache builds ARM only with SEKKA_CACHE_AARCH64.
+  # Its CppunitTest suite also crashes qemu-aarch64 in emulated workstation
+  # builds. It stays in `catalog`, so installed-systems still asks push-cache
+  # to build it for ARM; offer it again once a cache has it.
+  uncachedOnArm = [ "libreoffice" ];
+  offered = builtins.filter (app: !armMedia || !builtins.elem app.id uncachedOnArm) catalog;
   # Catalog visibility and offline media contents are separate policies.
   # Download-only apps remain selectable and eligible for the binary cache.
-  # LibreOffice currently has no aarch64-linux substitute in the locked
-  # applications snapshot and hits a qemu-aarch64 internal SIGSEGV during its
-  # CppunitTest suite on emulated x86_64 workstations; keep it download-only on
-  # ARM media so it stays selectable without blocking ISO assembly.
   preloaded = builtins.filter (
-    app: (app.preload or true) && (!armMedia || (redistributable app && app.id != "libreoffice"))
-  ) catalog;
+    app: (app.preload or true) && (!armMedia || redistributable app)
+  ) offered;
   # Every preloaded app installed: the ISO's offline application cache.
   preloadedSystem = evaluateWith armMedia (map (app: app.id) preloaded);
   catalogPackage = import (genkan + "/rust/src/catalog-package.nix") {
@@ -134,6 +140,7 @@ in
 {
   inherit
     catalog
+    offered
     specialArgs
     evaluate
     packageList

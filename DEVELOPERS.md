@@ -634,10 +634,11 @@ ls -lh result-iso-arm64/iso/
 cat result-iso-arm64/nix-support/aarch64-boot-layout.json
 ```
 
-The QN10 builds this same target natively in GitHub Actions. A push to
-`codex/aarch64-install-iso` or a manual run of **Build and check Sekka's
-ISO** on that branch starts the ARM job in `.github/workflows/iso.yml`.
-The preflight compiles and executes an AArch64 program that opens KVM
+The QN10 builds this same target natively in GitHub Actions. A manual run
+of **Build and check Sekka's ISO** from `main` starts the ARM jobs in
+`.github/workflows/iso.yml` beside the PC build. The QN10's admission hook
+refuses that workflow from any other branch, so a topic branch cannot run
+its own workflow file there. The preflight compiles and executes an AArch64 program that opens KVM
 inside the Nix build sandbox. The ISO job verifies the image checksum
 and records the commit, lock checksum, store
 path, byte count and boot layout in the run summary. The ISO stays rooted
@@ -677,7 +678,11 @@ architecture of its own binary. Yukimi and the target's external package sets
 use the same architecture. This follows the pinned ARM package sets, native
 ALSA and systemd-boot setup used by the [Sekka Mac installer](https://github.com/bitemyapp/sekka/tree/18a83be4891dc3b4c2e3dcc8dfd526f7c02e448e/nix/apple-silicon/product).
 Mac provisioning, m1n1, Asahi's kernel and the M3 graphics stack are specific
-to that installer.
+to that installer. On ARM, Genkan leaves out catalog applications that no
+cache has an aarch64-linux build of (`uncachedOnArm` in
+`nix/applications.nix`, currently LibreOffice), since choosing one would
+compile it during installation. They stay in `installed-systems`, so an ARM
+cache builder publishes them; offer one again once a cache has it.
 
 `nix/aarch64-iso.nix` packages the verified compressed store with a GPT
 data partition and an EFI System Partition. The ESP contains
@@ -691,12 +696,16 @@ QEMU's timings only for that virtual machine.
 **Snapdragon X2 Elite.** Firmware must allow the unsigned ARM64 EFI loader,
 and Linux must have a working hardware description and drivers for the board.
 For the ASUS Ascent QN10, the media carry a second, explicitly selected boot
-path (`calamares.asusAscentQn10.enable`) on `linuxPackages_testing` (7.4-rc5)
-with board-scoped patches (`nix/patches/asus-ascent-qn10/`) for `r8169`
+path (`calamares.asusAscentQn10.enable`) on Linux 7.4-rc5, pinned in
+`modules/asus-ascent-qn10.nix` rather than following the lock's
+`linux_testing`, with board-scoped patches (`nix/patches/asus-ascent-qn10/`) for `r8169`
 RTL8125BP Ethernet, Glymur PCIe/USB GDSCs, PCIe MPS/halting, Qualcomm SMMU-500,
 M.2 Key E power sequencing, QCC2072 Wi-Fi 7 (`ath12k`) and Bluetooth
 (`hci_qca`/`btqca`), v8 eDP/HDMI PHY (`phy-qcom-edp`), `drm/msm` DP/DPU/UBWC7
-and EL2 Adreno handling, and QN10 QSEECOM/TZMem SCM. Sekka compiles the QN10
+and EL2 Adreno handling, and QN10 QSEECOM/TZMem SCM. Move the pin and the
+patch set together. `checks.aarch64-linux.qn10-on-media` builds this kernel,
+so a patch that stops applying, or a kernel configuration an input update
+breaks, fails the ARM PR check instead of a QN10 owner's update. Sekka compiles the QN10
 device tree (`nix/asus-ascent-qn10-dtb.nix`) from Qualcomm's upstream board,
 carrier, and SoC sources with Type-C host-mode fallback and the ADSP heap
 `no-map` fix, and layers redistributable upstream `linux-firmware` updates
@@ -4481,7 +4490,7 @@ not publish an ISO or qualify the workstation's already frozen image.
 
 The QN10 uses the build operator's rootless Docker service. With user
 lingering enabled, Docker and its runner supervisor start at boot. Build
-the package on the QN10 from the ARM branch and start one supervisor.
+the package on the QN10 from `main` and start one supervisor.
 
 ```sh
 state="$HOME/sekka-build/runner"
@@ -4495,9 +4504,10 @@ Install the fine-grained repository administration token described in
 owned by the build operator with mode 0600. The supervisor waits for this
 file and rereads it for each registration. Docker restarts the supervisor
 after a reboot. Actions runner settings show `qn10-1-…` with the labels
-`ARM64` and `sekka-builder-arm64`. The immutable hook admits the trusted
-PR workflow from `main`, the ISO workflow on the porting branch, and manual
-ISO builds from `main`.
+`ARM64` and `sekka-builder-arm64`. The immutable hook admits only the
+trusted PR workflow and manual ISO builds, both from `main`. A runner
+installed from an earlier package keeps that package's hook until it is
+upgraded as below.
 
 Each job runs as container UID 30500, mapped to a subordinate host UID
 that the Nix daemon treats as untrusted. Only the supervisor sees the

@@ -51,9 +51,13 @@ class ReleaseAssets(unittest.TestCase):
             self.assertEqual(manifest['system'], 'aarch64-linux')
             self.assertEqual(manifest['iso'], 'sekka-v1-aarch64-linux.iso')
             self.assertEqual(b''.join((assets / part).read_bytes() for part in manifest['parts']), b'ARM candidate')
+            notes = (root / 'output/release-notes.md').read_text()
             for sums in ['ISO-SHA256SUMS-aarch64-linux', 'SHA256SUMS-aarch64-linux']:
                 self.assertTrue((assets / sums).is_file())
-                self.assertIn(sums, (root / 'output/release-notes.md').read_text())
+                self.assertIn(sums, notes)
+            # CI builds these bytes; nothing attached qualifies them.
+            self.assertIn('does **not** certify physical hardware compatibility', notes)
+            self.assertNotIn('qualification evidence', notes)
 
     def test_rejects_missing_multiple_empty_and_invalid_inputs(self):
         with tempfile.TemporaryDirectory() as directory:

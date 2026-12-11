@@ -2,14 +2,12 @@ name: Build and check Sekka's ISO
 
 on:
   workflow_dispatch:
-  push:
-    branches: [codex/aarch64-install-iso]
 
 permissions:
   contents: read
 
 concurrency:
-  group: sekka-iso-${{ github.ref }}
+  group: sekka-iso
   cancel-in-progress: false
 
 jobs:
@@ -74,7 +72,9 @@ jobs:
           } | tee -a "$GITHUB_STEP_SUMMARY"
 
   arm64-preflight:
-    if: ${{ github.ref == 'refs/heads/codex/aarch64-install-iso' || (github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch') }}
+    # Started by hand from main only, like the PC job above; the QN10's
+    # admission hook refuses this workflow from any other branch.
+    if: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' }}
     runs-on: [self-hosted, linux, ARM64, sekka-builder-arm64]
     timeout-minutes: 60
     steps:

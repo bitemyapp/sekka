@@ -98,7 +98,7 @@ Experimental preview for {platform}. Genkan erases an entire selected disk. Read
 {instructions}
 
 Source revision: `{revision}`. External dependencies: attached `flake.lock`.
-See the qualification evidence for this image for its boot, installation and hardware test results.
+The automated component checks and image build passed. This does **not** certify physical hardware compatibility or a complete interactive installation of these exact bytes.
 ''')
 
 

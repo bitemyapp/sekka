@@ -17,7 +17,7 @@ let
 in
 import (if builtins.isPath root then root + "/nix/package.nix" else "${root}/nix/package.nix") {
   inherit pkgs fonts;
-  applicationIds = map (app: app.id) applicationCatalog.catalog;
+  applicationIds = map (app: app.id) applicationCatalog.offered;
   preloadedApplicationIds = map (app: app.id) (
     pkgs.lib.optionals cacheApplications applicationCatalog.preloaded
   );
