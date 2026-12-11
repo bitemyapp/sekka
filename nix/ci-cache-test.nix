@@ -2,12 +2,13 @@
 # This uses the real runner client and an untrusted user of a disposable daemon.
 { pkgs, nixPackage }:
 let
+  system = pkgs.stdenv.hostPlatform.system;
   flake = checks: ''
     {
       outputs = { self }: let
         make = name: script: builtins.derivation {
           inherit name;
-          system = "x86_64-linux";
+          system = "${system}";
           builder = "${pkgs.bash}/bin/bash";
           args = [ "-c" script ];
         };
@@ -15,8 +16,8 @@ let
         check = make "ci-success" "test -e ''${dependency}; echo passed > $out";
         partialInput = make "ci-partial-input" "echo compiled > $out";
       in {
-        checks.x86_64-linux = ${checks};
-        packages.x86_64-linux = {
+        checks.${system} = ${checks};
+        packages.${system} = {
           inherit dependency partialInput;
           fail = make "ci-failure" "echo expected-failure >&2; exit 23";
           unrelated = make "ci-unrelated" "echo unrelated > $out";
@@ -125,8 +126,8 @@ pkgs.testers.runNixOSTest {
     retain = "python3 ${../scripts/ci-retain.py}"
     with subtest("flake check roots its result and build-only dependencies"):
         runner(retain + " main checks flake check --no-update-lock-file -L")
-        check = runner("nix eval --raw .#checks.x86_64-linux.example.outPath")
-        dependency = runner("nix eval --raw .#packages.x86_64-linux.dependency.outPath")
+        check = runner("nix eval --raw .#checks.${system}.example.outPath")
+        dependency = runner("nix eval --raw .#packages.${system}.dependency.outPath")
         unrelated = runner("nix build --no-link --print-out-paths .#unrelated").strip()
         machine.succeed("nix-store --gc")
         machine.succeed(f"test -e {check} && test -e {dependency}")
@@ -144,14 +145,14 @@ pkgs.testers.runNixOSTest {
 
     with subtest("a failed --keep-going check keeps the inputs of the checks that passed"):
         runner(f"if {retain} pr checks flake check --keep-going --no-update-lock-file > /tmp/ci-partial.log 2>&1; then exit 1; fi", "partial")
-        passing = runner("nix eval --raw .#checks.x86_64-linux.passing.outPath", "partial")
-        partial_input = runner("nix eval --raw .#packages.x86_64-linux.partialInput.outPath", "partial")
+        passing = runner("nix eval --raw .#checks.${system}.passing.outPath", "partial")
+        partial_input = runner("nix eval --raw .#packages.${system}.partialInput.outPath", "partial")
         machine.succeed("nix-store --gc")
         machine.succeed(f"test -e {passing} && test -e {partial_input}")
         machine.succeed(f"test -z \"$(find {root}/pr-checks -name success)\"")
 
     with subtest("fast-build links each passing check and keeps its inputs"):
-        runner(f"if {retain} pr packages fast-build --flake .#checks.x86_64-linux --eval-workers 1 > /tmp/ci-fast.log 2>&1; then exit 1; fi", "partial")
+        runner(f"if {retain} pr packages fast-build --flake .#checks.${system} --eval-workers 1 > /tmp/ci-fast.log 2>&1; then exit 1; fi", "partial")
         machine.succeed(f"test -L \"$(find {root}/pr-packages -name result-passing)\"")
         machine.succeed(f"test -z \"$(find {root}/pr-packages -name 'result-failing*')\"")
         machine.succeed(f"test -z \"$(find {root}/pr-packages -name success)\"")
@@ -197,7 +198,7 @@ pkgs.testers.runNixOSTest {
             f" && chown -R runner:users /home/runner/{name}"
             f" && {{ test -e /tmp/{name}-builds || install -m 666 /dev/null /tmp/{name}-builds; }}")
         prefix = plain if name.endswith("-plain") else ""
-        status = runner(f"{prefix}{retain} --retry-failed pr checks fast-build --flake .#checks.x86_64-linux"
+        status = runner(f"{prefix}{retain} --retry-failed pr checks fast-build --flake .#checks.${system}"
                         f" --eval-workers 1 > /tmp/{name}.log 2>&1; echo $?", name)
         log = machine.succeed(f"cat /tmp/{name}.log")
         assert ("nix-fast-build is missing" in log) == bool(prefix), log
@@ -220,7 +221,7 @@ pkgs.testers.runNixOSTest {
             assert "Running failed checks once more: broken." in log, log
             assert built == ["broken", "broken", "steady"], built
             # Its output's path exists all the same: the store has to be asked.
-            broken = runner("nix eval --raw .#checks.x86_64-linux.broken.outPath", f"broken-{kind}")
+            broken = runner("nix eval --raw .#checks.${system}.broken.outPath", f"broken-{kind}")
             machine.succeed(f"test -e {broken}")
 
         with subtest(f"a check that does not evaluate is not run again ({kind})"):
