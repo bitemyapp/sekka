@@ -15,6 +15,7 @@ import gzip
 import json
 import os
 from pathlib import Path
+import platform
 import re
 import shutil
 import stat
@@ -33,13 +34,6 @@ DAY = 86400
 CLOSURES = ".closures"
 # Successful and failed generations each group keeps, newest first.
 KEEP = {"main": (2, 1), "pr": (4, 2)}
-# How nix-fast-build evaluates and builds in a job, whose container has 64 GiB
-# (nix/runner.nix). Evaluation workers are separate processes, each restarted
-# past 4 GiB: all the checks peaked at 25.6 GiB together with 8 workers and
-# 48.6 GiB with 16 (DEVELOPERS.md). The 16 build processes build one derivation
-# each: the 16 concurrent builds the image's NIX_CONFIG allows a slot, two of
-# which share the builder. A workflow's own options come later and win.
-FAST_BUILD = ["--eval-workers", "12", "--eval-max-memory-size", "4096", "-j", "16", "--option", "max-jobs", "1"]
 # What `--retry-failed` asks of each check: the derivation to build again, and
 # the output whose validity in the store says the check has passed. Not under
 # the name outPath: Nix prints a set that has one as that string alone.
@@ -226,12 +220,19 @@ def run(command, out_link=None, tmp=None):
     if command[0] == "fast-build":
         # Evaluation streams into builds: each check starts building as soon
         # as nix-eval-jobs has its derivation, not after the whole flake. Its
-        # workers each start with a small heap; one Nix process's 32 GiB
-        # (GC_INITIAL_HEAP_SIZE in the workflows) each would exhaust the job.
+        # workers each start with a smaller heap than the job's Nix client.
         # Builds go through this job's own client (the runner's Determinate
         # Nix), not the upstream one nix-fast-build puts first on its PATH.
-        argv = ["nix-fast-build", "--nix", shutil.which("nix") or "nix", *FAST_BUILD, *command[1:], "--no-nom"]
-        env = dict(os.environ, GC_INITIAL_HEAP_SIZE=str(2 * 2**30))
+        # wx has 64 GiB per slot. The QN10's one 20 GiB slot shares the
+        # machine with its desktop and its Nix daemon allows two builds.
+        if platform.machine() == "aarch64":
+            workers, worker_mib, jobs, heap_mib = 2, 2048, 2, 512
+        else:
+            workers, worker_mib, jobs, heap_mib = 12, 4096, 16, 2048
+        argv = ["nix-fast-build", "--nix", shutil.which("nix") or "nix",
+                "--eval-workers", str(workers), "--eval-max-memory-size", str(worker_mib),
+                "-j", str(jobs), "--option", "max-jobs", "1", *command[1:], "--no-nom"]
+        env = dict(os.environ, GC_INITIAL_HEAP_SIZE=str(heap_mib * 2**20))
         if out_link:
             argv += ["--out-link", out_link]
             # Its evaluation roots go in a temporary directory: keep that in
@@ -278,10 +279,14 @@ def attempt(parser, args, command):
         returncode = run(command, str(generation / "result"), generation)
         # A failed `flake check --keep-going` or fast-build still links the
         # checks that passed; their inputs are worth keeping for the rerun.
-        try:
-            retain_dependencies(generation)
-        except (OSError, subprocess.CalledProcessError) as error:
-            print(f"::warning::Results stay rooted, but not all of their build inputs: {error}", file=sys.stderr)
+        # Outside the daemon's gcroots tree, only the --out-link paths
+        # registered with the daemon are GC roots. Dependency symlinks
+        # would consume inodes without retaining their targets.
+        if os.environ.get("SEKKA_CI_ROOT_MODE") != "indirect":
+            try:
+                retain_dependencies(generation)
+            except (OSError, subprocess.CalledProcessError) as error:
+                print(f"::warning::Results stay rooted, but not all of their build inputs: {error}", file=sys.stderr)
         if returncode == 0:
             (generation / "success").touch()
     finally:
