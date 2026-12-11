@@ -5069,10 +5069,11 @@ is not included in the ISO or the normal component checks.
 
 `nix build .#yukimi-discover --out-link result-yukimi-discover` runs Yukimi's
 Discover the same way, on a Tatami VM with Genkan's application catalog and
-unfree software allowed. Yukimi makes its package list from the VM's Nixpkgs,
-searches for `steam`, opens the package's details and asks to install Steam
-for everyone. It cancels both the confirmation and the real Polkit prompt,
-checking that neither changes the configuration. The same check covers the
+unfree software allowed. Yukimi searches the VM's Nixpkgs for `steam` and
+opens Steam's details. On x86_64 it requests Steam for everyone. On aarch64
+it checks why Steam is unavailable, then requests the native `steam-acf`
+tool from the same search. Both tests cancel the confirmation and the real
+Polkit prompt and verify that the configuration stays intact. The same check covers the
 application launcher, single-instance page requests, clipboard commands,
 fractional scaling and a smaller display. Tesseract reads the full captures
 and locates clickable labels. Captures are component-test evidence; record
