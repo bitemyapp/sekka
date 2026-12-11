@@ -2,7 +2,7 @@
 //! Exercises the real GTK controls, GIO marshalling and Agent1 over a private
 //! dbus-daemon. No host bus, Bluetooth adapter or saved pairing is accessed.
 use super::*;
-use crate::model::{Objects, Properties};
+use crate::model::{ADAPTER, Objects, Properties};
 use glib::variant::ObjectPath;
 use std::{
     io::{BufRead, BufReader},
@@ -334,6 +334,8 @@ fn bluetooth_window_and_agent_over_private_dbus() {
             .flags(gio::ApplicationFlags::NON_UNIQUE).build();
         app.register(None::<&gio::Cancellable>).unwrap();
         let ui = build(&app);
+        let rfkill_dir = std::env::temp_dir().join(format!("tatami-bt-ui-rfkill-{}", std::process::id()));
+        *ui.rfkill.borrow_mut() = Some((rfkill_dir.join("rfkill"), rfkill_dir.join("sys")));
         watch(&ui, &client);
         let mut owner = gio::bus_own_name_on_connection(&fake.conn, "org.bluez", gio::BusNameOwnerFlags::NONE, |_, _| {}, |_, _| {});
         ui.window.present();

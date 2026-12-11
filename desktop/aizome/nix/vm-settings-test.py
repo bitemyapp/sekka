@@ -1573,7 +1573,9 @@ def controller_named(alias):
     return None
 
 
-@part("Bluetooth: turning it off and on reaches BlueZ; the controller's name too; discovery runs while open")
+@part(
+    "Bluetooth: turning it off and on reaches BlueZ; the controller's name too; discovery runs while open; privacy waits for Restart Bluetooth"
+)
 def bluetooth():
     S.open("bluetooth")
     # The controller the pane shows (after airplane mode, not always BlueZ's
@@ -1599,8 +1601,48 @@ def bluetooth():
     until("the new alias", lambda: "Alias: Alice's Aizome" in show())
     reopen("bluetooth")
     assert S.wait(name="bluetooth-name").get("value") == "Alice's Aizome"
+    bluetooth_privacy(show)
+    # Another pane: Bluetooth's hides, and undoes the discoverability it
+    # asked for again after the restart.
+    S.press("Sound")
+    until("not discoverable with the pane hidden", lambda: "Discoverable: no" in show(), timeout=20)
     S.quit()
     until("discovery stopped with the pane", lambda: "Discovering: no" in show(), timeout=20)
+    # As it was, for what follows: automatic, which has it on again.
+    policy = machine.succeed("cat /run/current-system/sw/share/polkit-1/actions/org.aizome.Bluetooth.policy")
+    helper = re.search(r'exec\.path">([^<]+)<', policy)
+    assert helper, policy
+    machine.succeed(f"{helper.group(1)} set automatic && systemctl restart bluetooth.service")
+    until("privacy on again", lambda: bluetoothd_privacy() == "true", timeout=30)
+
+
+def bluetoothd_privacy():
+    """What bluetoothd started with, as Aizome prepared it: "true" or "false"."""
+    found = re.search(r"^privacy = (\w+)", machine.succeed("cat /run/aizome-bluetooth/state.toml"), re.M)
+    return found and found.group(1)
+
+
+def bluetoothd_pid():
+    return machine.succeed("systemctl show -p MainPID --value bluetooth.service").strip()
+
+
+def bluetooth_privacy(show):
+    """Privacy off from its switch (alice administers the computer: polkit
+    asks nothing), kept for bluetoothd's next start, which only Restart
+    Bluetooth brings; after it the pane looks for devices again."""
+    assert bluetoothd_privacy() == "true", "nothing paired: on"
+    assert S.checked("bluetooth", "privacy") is True
+    pid = bluetoothd_pid()
+    S.click(S.control("bluetooth", "privacy", role="switch"))
+    until("the choice kept", lambda: machine.succeed("cat /var/lib/aizome/bluetooth-privacy || true").strip() == "off")
+    S.wait(text="Restart Bluetooth to change its privacy")
+    assert bluetoothd_pid() == pid and bluetoothd_privacy() == "true", "Bluetooth restarted unasked"
+    S.press("Restart Bluetooth")
+    until("bluetoothd restarted", lambda: bluetoothd_pid() not in (pid, "0"), timeout=30)
+    until("privacy off", lambda: bluetoothd_privacy() == "false", timeout=30)
+    S.gone("the restart card", text="Restart Bluetooth to change its privacy", timeout=30)
+    assert S.checked("bluetooth", "privacy") is False
+    until("discovery again while open", lambda: "Discovering: yes" in show() and "Discoverable: yes" in show(), timeout=30)
 
 
 def outputs():
@@ -1740,17 +1782,162 @@ def printers():
     S.quit()
 
 
+def bluetooth_switches():
+    """Each Bluetooth radio switch (hci0…), and whether it's blocked."""
+    lines = machine.succeed("rfkill -n -o DEVICE,TYPE,SOFT").splitlines()
+    return {dev: soft == "blocked" for dev, kind, soft in (ln.split() for ln in lines if ln.strip()) if kind == "bluetooth"}
+
+
+def controller_switch(mac):
+    """A controller's own radio switch: the kernel names it as BlueZ does the controller (hci0)."""
+    for path in machine.succeed("busctl --system tree --list org.bluez").split():
+        if re.fullmatch(r"/org/bluez/hci\d+", path) and mac in machine.succeed(
+            f"busctl --system get-property org.bluez {path} org.bluez.Adapter1 Address"
+        ):
+            return path.rsplit("/", 1)[1]
+    return None
+
+
+# Last: it restarts the machine.
+@part("Restart: Bluetooth switched off is still off after airplane mode and after a restart; its switch brings it back")
+def bluetooth_stays_off():
+    def switch_off_the_one_shown():
+        before = bluetooth_powered()
+        S.open("bluetooth")
+        S.wait(name="bluetooth-name")
+        switch = S.control("bluetooth", "bluetooth", role="switch")
+        assert switch.get("checked") is True, switch
+        S.click(switch)
+        mac = until(
+            "the shown controller powered off",
+            lambda: (lambda off_now: off_now[0] if len(off_now) == 1 else None)(
+                [m for m, powered in bluetooth_powered().items() if before.get(m) and not powered]
+            ),
+        )
+        # Its own radio switch keeps it off: BlueZ switches every controller
+        # that isn't blocked on again when it starts.
+        until("its radio switch blocked", lambda: bluetooth_switches().get(controller_switch(mac)))
+        S.quit()
+        return mac
+
+    until("both controllers on", lambda: len(bluetooth_powered()) == 2 and all(bluetooth_powered().values()))
+    both = sorted(bluetooth_powered())
+    assert len(both) == 2, both
+    first = switch_off_the_one_shown()
+    other = [m for m in both if m != first][0]
+    expected_mixed = {first: False, other: True}
+    until("BlueZ to say why", lambda: "PowerState: off-blocked" in machine.succeed(f"bluetoothctl show {first}"))
+    # The other controller's switch is left alone.
+    assert sum(bluetooth_switches().values()) == 1, bluetooth_switches()
+    assert bluetooth_powered() == expected_mixed, bluetooth_powered()
+
+    # Invoking #445's Restart Bluetooth while one controller is off must keep
+    # the blocked controller off and resume discovery only on the powered one.
+    S.open("bluetooth")
+    pid = bluetoothd_pid()
+    S.click(S.control("bluetooth", "privacy", role="switch"))
+    S.wait(text="Restart Bluetooth to change its privacy")
+    S.press("Restart Bluetooth")
+    until("bluetoothd restarted", lambda: bluetoothd_pid() not in (pid, "0"), timeout=30)
+    S.gone("the restart card", text="Restart Bluetooth to change its privacy", timeout=30)
+    until("mixed state preserved after restart", lambda: bluetooth_powered() == expected_mixed, timeout=30)
+    until("discovery resumed on powered controller", lambda: "Discovering: yes" in machine.succeed(f"bluetoothctl show {other}"), timeout=30)
+    first_info = machine.succeed(f"bluetoothctl show {first}")
+    assert "Powered: no" in first_info and "Discovering: no" in first_info, first_info
+    assert bluetooth_switches() == {
+        controller_switch(first): True,
+        controller_switch(other): False,
+    }, bluetooth_switches()
+    S.quit()
+
+    # Airplane mode on and off: the Bluetooth that was on comes back, the
+    # controller switched off stays off (BlueZ would switch on whatever is
+    # unblocked).
+    S.open("network")
+    S.click(S.control("network", "airplane", role="switch"))
+    until("every radio off", lambda: "unblocked" not in machine.succeed("rfkill -n -o SOFT"))
+    S.click(S.control("network", "airplane", role="switch"))
+    until("Wi-Fi on", lambda: "enabled" in machine.succeed("nmcli radio wifi"))
+    until("the other controller back on", lambda: bluetooth_powered() == expected_mixed)
+    time.sleep(3)
+    assert bluetooth_powered() == expected_mixed, bluetooth_powered()
+    assert bluetooth_switches() == {
+        controller_switch(first): True,
+        controller_switch(other): False,
+    }, bluetooth_switches()
+    S.quit()
+
+    # The other one off too (the pane shows the first that's on), so that
+    # what the restart must keep doesn't depend on which state file a
+    # virtual controller's switch gets.
+    second = switch_off_the_one_shown()
+    assert second == other, (first, second, other)
+    assert all(bluetooth_switches().values()), bluetooth_switches()
+    # systemd-rfkill saves what it saw once the switches have been quiet
+    # for five seconds.
+    until(
+        "the blocks saved",
+        lambda: (lambda saved: saved and set(saved) == {"1"})(
+            machine.succeed("cat /var/lib/systemd/rfkill/*bluetooth* 2>/dev/null || true").split()
+        ),
+        timeout=30,
+    )
+    machine.succeed("systemctl is-active systemd-rfkill.socket")
+    print(machine.succeed("grep -r . /var/lib/systemd/rfkill/"))
+
+    machine.shutdown()
+    machine.start()
+    session_up()
+    off = {first: False, second: False}
+    until("BlueZ to have both controllers", lambda: set(bluetooth_powered()) == set(off), timeout=60)
+    until(
+        "both blocked again",
+        lambda: all("PowerState: off-blocked" in machine.succeed(f"bluetoothctl show {m}") for m in off),
+        timeout=30,
+    )
+    # Long enough for BlueZ to have switched them on, as it did before.
+    time.sleep(5)
+    assert bluetooth_powered() == off, bluetooth_powered()
+    assert all(bluetooth_switches().values()), bluetooth_switches()
+
+    # The switch brings back ONLY the shown controller, leaving the other
+    # independently disabled controller blocked.
+    S.open("bluetooth")
+    S.wait(name="bluetooth-name")
+    switch = S.control("bluetooth", "bluetooth", role="switch")
+    assert switch.get("checked") is False, switch
+    S.click(switch)
+    turned_on = until(
+        "only the shown controller on",
+        lambda: (lambda on: on[0] if len(on) == 1 else None)(
+            [m for m, powered in bluetooth_powered().items() if powered]
+        ),
+    )
+    still_off = [m for m in both if m != turned_on][0]
+    time.sleep(2)
+    assert bluetooth_powered() == {turned_on: True, still_off: False}, bluetooth_powered()
+    assert bluetooth_switches() == {
+        controller_switch(turned_on): False,
+        controller_switch(still_off): True,
+    }, bluetooth_switches()
+    S.quit()
+
+
+def session_up():
+    """Alice's session, once the machine has started."""
+    machine.wait_for_unit("multi-user.target")
+    machine.wait_until_succeeds("ls /run/user/1000/ | grep -q '^aizome\\..*\\.sock$'", timeout=120)
+    machine.wait_until_succeeds("pgrep -u alice -x aizome-shell", timeout=60)
+    # The welcome tour stays out of the way.
+    machine.sleep(3)
+    for w in ipc("windows")["windows"]:
+        if w["app_id"].startswith("org.aizome.Annai"):
+            ipc(f"close {w['id']}")
+
 
 # The session, then each part.
 
-machine.wait_for_unit("multi-user.target")
-machine.wait_until_succeeds("ls /run/user/1000/ | grep -q '^aizome\\..*\\.sock$'", timeout=120)
-machine.wait_until_succeeds("pgrep -u alice -x aizome-shell", timeout=60)
-# The welcome tour stays out of the way.
-machine.sleep(3)
-for w in ipc("windows")["windows"]:
-    if w["app_id"].startswith("org.aizome.Annai"):
-        ipc(f"close {w['id']}")
+session_up()
 
 with subtest("the session is up"):
     print(json.dumps(ipc("outputs")["outputs"], indent=1))

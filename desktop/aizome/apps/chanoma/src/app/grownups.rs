@@ -1207,11 +1207,14 @@ impl Chanoma {
         self.pairing_session += 1;
         let session = self.pairing_session;
         let tx = self.sender.clone();
-        let bt = aizome_sys::bluetooth::Bluetooth::for_pairing(aizome_sys::Wake::new(move || {
+        let mut bt = aizome_sys::bluetooth::Bluetooth::for_pairing(aizome_sys::Wake::new(move || {
             if let Some(t) = &tx {
                 t.send(Msg::Bluetooth(session));
             }
         }));
+        if let Some((device, sysfs)) = &self.config.rfkill {
+            bt = bt.with_rfkill(device.clone(), sysfs.clone());
+        }
         self.pairing = Some(Pairing {
             bt,
             adapter: None,
