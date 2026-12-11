@@ -297,10 +297,15 @@ pub(crate) fn build(objects: &Objects, generation: u64) -> BluetoothState {
 /// `ConditionPathIsDirectory`).
 pub const SYSFS: &str = "/sys/class/bluetooth";
 
-/// Whether the kernel has Bluetooth: without it, BlueZ not running isn't a
-/// fault to restart from, the computer has no adapter.
+/// Whether the kernel has a Bluetooth controller: without one, BlueZ not
+/// running isn't a fault to restart from, the computer has no adapter.
 pub fn kernel_has_bluetooth() -> bool {
-    std::path::Path::new(SYSFS).is_dir()
+    kernel_has_bluetooth_in(std::path::Path::new(SYSFS))
+}
+
+fn kernel_has_bluetooth_in(sysfs: &std::path::Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(sysfs) else { return false };
+    entries.flatten().any(|entry| entry.file_name().to_str().is_some_and(|name| name.starts_with("hci")))
 }
 
 fn device(path: &str, p: &Props, battery: Option<&Props>) -> Device {
@@ -433,7 +438,7 @@ impl Bluetooth {
                 log::info!("aizome-sys: no system bus for BlueZ: {error}");
                 Bluetooth {
                     bus: None,
-                    model: Arc::new(Model::new(BluetoothState::default(), wake)),
+                    model: Arc::new(Model::new(BluetoothState { looked_up: true, ..BluetoothState::default() }, wake)),
                     stop: Stop::default(),
                     agent: agent::Worker::default(),
                     adapter_ops: AdapterQueue::none(),
@@ -549,8 +554,15 @@ impl Bluetooth {
     /// seconds, as the adapter is set up).
     pub fn set_discoverable(&self, adapter: &str, on: bool) -> Task<()> {
         let adapter = adapter.to_owned();
-        self.adapter_ops
-            .run(&self.bus, self.model.wake(), move |bus| bus.set(BLUEZ, &adapter, IFACE_ADAPTER, "Discoverable", on))
+        self.adapter_ops.run(&self.bus, self.model.wake(), move |bus| {
+            // Address BlueZ by its current unique owner so disabling
+            // discoverability during cleanup never D-Bus-activates a stopped
+            // bluetooth.service.
+            let Some(owner) = bus.owner(BLUEZ) else {
+                return if on { Err(Error::Unavailable("BlueZ".into())) } else { Ok(()) };
+            };
+            bus.set(&owner, &adapter, IFACE_ADAPTER, "Discoverable", on)
+        })
     }
 
     pub fn set_pairable(&self, adapter: &str, on: bool) -> Task<()> {
@@ -568,7 +580,8 @@ impl Bluetooth {
     pub fn start_discovery(&self, adapter: &str) -> Task<()> {
         let adapter = adapter.to_owned();
         self.adapter_ops.run(&self.bus, self.model.wake(), move |bus| {
-            match bus.call_with::<_, ()>(Opts::ACTION, BLUEZ, &adapter, IFACE_ADAPTER, "StartDiscovery", &()) {
+            let Some(owner) = bus.owner(BLUEZ) else { return Err(Error::Unavailable("BlueZ".into())) };
+            match bus.call_with::<_, ()>(Opts::ACTION, &owner, &adapter, IFACE_ADAPTER, "StartDiscovery", &()) {
                 Err(Error::DBus { name, .. }) if name == "org.bluez.Error.InProgress" => Ok(()),
                 other => other,
             }
@@ -578,7 +591,9 @@ impl Bluetooth {
     pub fn stop_discovery(&self, adapter: &str) -> Task<()> {
         let adapter = adapter.to_owned();
         self.adapter_ops.run(&self.bus, self.model.wake(), move |bus| {
-            match bus.call_with::<_, ()>(Opts::ACTION, BLUEZ, &adapter, IFACE_ADAPTER, "StopDiscovery", &()) {
+            // Cleanup must not D-Bus-activate a stopped bluetooth.service.
+            let Some(owner) = bus.owner(BLUEZ) else { return Ok(()) };
+            match bus.call_with::<_, ()>(Opts::ACTION, &owner, &adapter, IFACE_ADAPTER, "StopDiscovery", &()) {
                 Err(Error::DBus { name, .. }) if name == "org.bluez.Error.Failed" => Ok(()),
                 other => other,
             }
@@ -780,5 +795,24 @@ mod tests {
         assert_eq!(DeviceKind::of("", 0, 0x03C1), DeviceKind::Keyboard);
         assert_eq!(DeviceKind::of("", 0, 0x00C0), DeviceKind::Watch);
         assert_eq!(DeviceKind::of("", 0, 0), DeviceKind::Other);
+    }
+
+    #[test]
+    fn kernel_has_bluetooth_requires_hci_entry() {
+        let dir = std::env::temp_dir().join(format!("aizome-sys-bt-sysfs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!kernel_has_bluetooth_in(&dir));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(!kernel_has_bluetooth_in(&dir), "empty /sys/class/bluetooth has no controller");
+        std::fs::create_dir_all(dir.join("hci0")).unwrap();
+        assert!(kernel_has_bluetooth_in(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn missing_bus_marks_state_looked_up() {
+        let bt = Bluetooth::from_connection(Err(Error::Unavailable("bus".into())), Wake::none());
+        let state = bt.snapshot();
+        assert!(state.looked_up && !state.available);
     }
 }

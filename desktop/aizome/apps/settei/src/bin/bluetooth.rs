@@ -151,6 +151,10 @@ fn abort_unprepared(
     };
     if let Err(e) = write(paths.running, &running.to_toml(), 0o644) {
         eprintln!("warning: could not record {}: {e}", paths.running.display());
+        // Don't leave an optimistic or older Running file behind if the write
+        // failed (e.g. ENOSPC): unlinking still succeeds and stops Settings
+        // from trusting stale state.
+        let _ = std::fs::remove_file(paths.running);
     }
     match cleanup_err {
         Some(ce) => Err(format!("{reason} (cleanup failed: {ce}): {}", words(false, Why::Unprepared))),

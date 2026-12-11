@@ -214,8 +214,12 @@ pub fn current_invocation_id() -> Option<String> {
 
 /// FNV-1a 64-bit hash encoded as 16 lowercase hex digits.
 pub fn content_hash(text: &str) -> String {
+    bytes_hash(text.as_bytes())
+}
+
+fn bytes_hash(bytes: &[u8]) -> String {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in text.as_bytes() {
+    for b in bytes {
         hash ^= u64::from(*b);
         hash = hash.wrapping_mul(0x0100_0000_01b3);
     }
@@ -819,19 +823,23 @@ impl Status {
         let now = std::fs::canonicalize(&paths.main_conf).ok().map(|p| p.display().to_string());
         let same_path = running.as_ref().is_some_and(|r| now.as_deref() == Some(r.main_conf.as_str()));
         let (system, now_hash, system_unknown) = match std::fs::read(&paths.main_conf) {
-            Ok(bytes) => match String::from_utf8(bytes) {
-                Ok(text) => match parse_system_privacy(&text) {
-                    Ok(sys) => (sys, Some(content_hash(&text)), false),
-                    Err(_) if same_path => {
+            Ok(bytes) => {
+                let hash = bytes_hash(&bytes);
+                let changed = running.as_ref().and_then(|r| r.main_conf_hash.as_deref()).is_some_and(|old| old != hash);
+                match String::from_utf8(bytes) {
+                    Ok(text) => match parse_system_privacy(&text) {
+                        Ok(sys) => (sys, Some(hash), false),
+                        Err(_) if same_path && !changed => {
+                            (running.as_ref().filter(|r| r.why == Why::System).map(|r| r.privacy), None, false)
+                        }
+                        Err(_) => (None, Some(hash), true),
+                    },
+                    Err(_) if same_path && !changed => {
                         (running.as_ref().filter(|r| r.why == Why::System).map(|r| r.privacy), None, false)
                     }
-                    Err(_) => (None, None, true),
-                },
-                Err(_) if same_path => {
-                    (running.as_ref().filter(|r| r.why == Why::System).map(|r| r.privacy), None, false)
+                    Err(_) => (None, Some(hash), true),
                 }
-                Err(_) => (None, None, true),
-            },
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => (None, Some(content_hash("")), false),
             Err(_) if same_path => (running.as_ref().filter(|r| r.why == Why::System).map(|r| r.privacy), None, false),
             Err(_) => (None, None, true),
@@ -938,7 +946,11 @@ impl Status {
             Choice::On => Some(true),
             Choice::Off => Some(false),
             Choice::Automatic if self.automatic_ready => Some(true),
-            Choice::Automatic => self.running.as_ref().filter(|r| r.why != Why::Chosen).map(|r| r.privacy),
+            Choice::Automatic => self
+                .running
+                .as_ref()
+                .filter(|r| matches!(r.why, Why::NoPairings | Why::AllHaveKey | Why::EarlierPairings))
+                .map(|r| r.privacy),
         }
     }
 
@@ -1294,6 +1306,9 @@ mod tests {
         assert_eq!(Status::new(None, Choice::Automatic, None, None).next(), None);
         let unprepared = Status::new(Some(running(false, Why::Unprepared, Choice::On)), Choice::On, None, None);
         assert!(unprepared.unprepared() && unprepared.next().is_none());
+        let from_system =
+            Status::new(Some(running(true, Why::System, Choice::Automatic)), Choice::Automatic, None, None);
+        assert_eq!((from_system.restart, from_system.next()), (Some(Restart::Update), None));
     }
 
     #[test]
@@ -1535,6 +1550,19 @@ mod tests {
         let edited = Status::read_from(&paths).unwrap();
         assert_eq!((edited.restart, edited.system), (Some(Restart::Update), Some(true)));
         assert!(edited.restart_turns_on());
+
+        // In-place edit to invalid UTF-8 or malformed GKeyFile still triggers Update + conservative warning.
+        std::fs::write(&paths.main_conf, b"# caf\xe9\n[General]\nPrivacy=device\n").unwrap();
+        let non_utf8 = Status::read_from(&paths).unwrap();
+        assert_eq!(non_utf8.restart, Some(Restart::Update));
+        assert!(non_utf8.system_unknown);
+        assert!(non_utf8.restart_turns_on());
+        std::fs::write(&paths.main_conf, "[General\nPrivacy=device\n").unwrap();
+        let malformed = Status::read_from(&paths).unwrap();
+        assert_eq!(malformed.restart, Some(Restart::Update));
+        assert!(malformed.system_unknown);
+        assert!(malformed.restart_turns_on());
+        std::fs::write(&paths.main_conf, "[General]\nPrivacy=device\n").unwrap();
 
         // In-place repair while running Why::Unprepared offers Restart::Update.
         let r_unprep = Running {

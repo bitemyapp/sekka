@@ -393,18 +393,29 @@ impl Bluetooth {
     /// than `keep` (or all tracked adapters when `keep` is `None`).
     fn release_adapters(&mut self, cx: &mut PaneCx<Msg>, keep: Option<&str>) {
         let Bt::Live(b) = &self.bt else { return };
-        let to_stop: Vec<String> =
-            self.discovering_adapters.iter().filter(|p| keep != Some(p.as_str())).cloned().collect();
-        for path in to_stop {
-            self.discovering_adapters.remove(&path);
-            let t = b.stop_discovery(&path);
-            cx.wait(t, |_| Msg::Done(String::new(), String::new(), Ok(())));
-        }
         let to_hide: Vec<String> =
             self.discoverable_adapters.iter().filter(|p| keep != Some(p.as_str())).cloned().collect();
+        let to_stop: Vec<String> =
+            self.discovering_adapters.iter().filter(|p| keep != Some(p.as_str())).cloned().collect();
+        for path in &to_hide {
+            self.discoverable_adapters.remove(path);
+        }
+        for path in &to_stop {
+            self.discovering_adapters.remove(path);
+        }
+        if !b.snapshot().available {
+            return;
+        }
+        // Clear Discoverable before StopDiscovery: if AdapterQueue::DRAIN cuts
+        // off a slow StopDiscovery on exit, Discoverable=false has already run
+        // so the host isn't left discoverable while BlueZ still drops our
+        // discovery session on disconnect.
         for path in to_hide {
-            self.discoverable_adapters.remove(&path);
             let t = b.set_discoverable(&path, false);
+            cx.wait(t, |_| Msg::Done(String::new(), String::new(), Ok(())));
+        }
+        for path in to_stop {
+            let t = b.stop_discovery(&path);
             cx.wait(t, |_| Msg::Done(String::new(), String::new(), Ok(())));
         }
     }
@@ -702,6 +713,10 @@ impl Pane for Bluetooth {
 
     fn system_changed(&mut self, cx: &mut PaneCx<Msg>) {
         let state = self.bt.snapshot();
+        if !state.available {
+            self.discoverable_adapters.clear();
+            self.discovering_adapters.clear();
+        }
         if state.available && state.generation != self.seen_generation {
             self.bluez_back(cx, state.generation);
         } else if state.available && self.showing && self.agent_generation != Some(state.generation) {
@@ -1344,7 +1359,7 @@ fn restart_words(state: &BluetoothState, s: &Status) -> (&'static str, String) {
                     })
                     .collect();
                 if affected.is_empty() {
-                    if state.paired().next().is_none() && unkeyed.is_empty() {
+                    if state.paired().next().is_none() && unkeyed.is_empty() && known.is_empty() {
                         "No devices are paired, so turning privacy on won't affect any existing pairings. \
                          Restarting the computer turns privacy on too."
                             .into()
@@ -1749,7 +1764,7 @@ mod tests {
         // Even with empty startup unkeyed_devices, paired devices still get the
         // conservative warning (Settings cannot verify whether one was re-paired
         // at the same address while privacy was off); only zero paired devices
-        // gets the no-impact copy.
+        // both live and at startup gets the no-impact copy.
         let none_unkeyed =
             Running { unkeyed_devices: Some(Vec::new()), unkeyed_adapters: Some(Vec::new()), ..off.clone() };
         let (_, paired_body) =
@@ -1757,8 +1772,14 @@ mod tests {
         assert!(paired_body.contains("Devices paired while it was off"), "{paired_body}");
         let mut empty_state = state.clone();
         empty_state.devices.clear();
+        // Known devices at startup that are now absent from live BlueZ may live
+        // on an unplugged adapter: stay conservative.
+        let (_, missing_known_body) =
+            super::restart_words(&empty_state, &Status::new(Some(none_unkeyed.clone()), Choice::On, None, None));
+        assert!(missing_known_body.contains("Devices paired while it was off"), "{missing_known_body}");
+        let none_at_all = Running { known_devices: Some(Vec::new()), ..none_unkeyed };
         let (_, empty_body) =
-            super::restart_words(&empty_state, &Status::new(Some(none_unkeyed), Choice::On, None, None));
+            super::restart_words(&empty_state, &Status::new(Some(none_at_all), Choice::On, None, None));
         assert!(empty_body.contains("No devices are paired"), "{empty_body}");
         // Unplugged adapter holding an unkeyed device (empty live list, non-empty
         // startup unkeyed_devices) must stay conservative rather than claiming no impact.
