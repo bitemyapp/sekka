@@ -175,7 +175,7 @@ class RunnerAdmission(unittest.TestCase):
                         f"bitemyapp/sekka/.github/workflows/{workflow}.yml@refs/heads/main"))
             self.assertFalse(self.admitted(event, repository="other/sekka"))
 
-    def test_arm_runner_admits_only_its_candidate_workflow(self):
+    def test_arm_runner_preserves_its_candidate_workflow(self):
         topic = "refs/heads/codex/aarch64-install-iso"
         path = "bitemyapp/sekka/.github/workflows/iso.yml@"
         for ref in [topic, "refs/heads/main"]:
@@ -184,12 +184,29 @@ class RunnerAdmission(unittest.TestCase):
             self.assertEqual(self.admitted("push", ref, workflow=workflow, system="aarch64-linux"), ref == topic)
             for event in ["pull_request", "pull_request_target", "schedule"]:
                 self.assertFalse(self.admitted(event, ref, workflow=workflow, system="aarch64-linux"))
-            self.assertFalse(self.admitted("workflow_dispatch", ref, workflow=workflow.replace("iso.yml", "pr.yml"),
+            self.assertFalse(self.admitted("workflow_dispatch", ref, workflow=workflow.replace("iso.yml", "cache.yml"),
                                            system="aarch64-linux"))
         self.assertFalse(self.admitted("push", topic, workflow=path + "refs/heads/main", system="aarch64-linux"))
         self.assertFalse(self.admitted("push", topic, workflow=path + topic))
         self.assertFalse(self.admitted("push", "refs/heads/fork", workflow=path + "refs/heads/fork",
                                        system="aarch64-linux"))
+
+    def test_arm_runner_admits_main_trust_workflow_for_pr_and_manual_checks(self):
+        arm = "aarch64-linux"
+        for event in ["pull_request_target", "workflow_dispatch"]:
+            with self.subTest(event=event):
+                self.assertTrue(self.admitted(event, system=arm))
+                self.assertFalse(self.admitted(event, system=arm, repository="other/sekka"))
+                for ref in ["refs/pull/233/merge", "refs/heads/codex/aarch64-install-iso", "refs/heads/nightly"]:
+                    self.assertFalse(self.admitted(event, ref=ref, system=arm))
+                    self.assertFalse(self.admitted(event, ref=ref, system=arm,
+                                                   workflow=f"bitemyapp/sekka/.github/workflows/pr.yml@{ref}"))
+                for workflow in ["", "other/sekka/.github/workflows/pr.yml@refs/heads/main",
+                                 "bitemyapp/sekka/.github/workflows/other.yml@refs/heads/main",
+                                 "bitemyapp/sekka/.github/workflows/pr.yml@refs/heads/codex/aarch64-install-iso"]:
+                    self.assertFalse(self.admitted(event, system=arm, workflow=workflow))
+        for event in ["pull_request", "push", "schedule", "workflow_run", "issue_comment", ""]:
+            self.assertFalse(self.admitted(event, system=arm))
 
 
 if __name__ == "__main__":
