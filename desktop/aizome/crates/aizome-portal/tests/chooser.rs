@@ -306,11 +306,57 @@ fn long_filter_name_leaves_action_buttons_usable() {
         let hidden = h.find(w, "Show hidden files").expect("hidden checkbox");
         let cancel = h.find(w, "Cancel").expect("cancel button");
         let save = h.find(w, "Save").expect("save button");
-        assert!(filter.width() <= 220.0, "filter took {}pt at {}pt wide", filter.width(), size.width);
+        assert!(
+            filter.width() >= 80.0 && filter.width() <= 220.0,
+            "filter took {}pt at {}pt wide",
+            filter.width(),
+            size.width
+        );
         assert!(hidden.width() >= 100.0 && hidden.x1 <= cancel.x0, "hidden {hidden:?} cancel {cancel:?}");
         assert!(cancel.width() >= 64.0 && cancel.x1 <= save.x0, "cancel {cancel:?} save {save:?}");
         assert!(save.width() >= 64.0 && save.x1 <= size.width, "save {save:?} window {}", size.width);
     }
+    // At minimum width, the capped filter dropdown remains clickable and opens its menu.
+    let filter = h.find_id(w, "chooser-filter").expect("filter dropdown");
+    h.click(w, filter.center());
+    let popups = h.popups(w);
+    assert_eq!(popups.len(), 1, "clicking capped filter dropdown did not open its menu");
+    let (popup, rect) = popups[0];
+    h.click_popup(popup, aizome_kit::Point::new(rect.width() / 2.0, rect.height() - 12.0));
+    assert_eq!(h.program().browser.filter, Some(1));
     assert!(h.click_text(w, "Save"));
     assert_eq!(uris(&h), [file_uri(&home.path("Downloads/ascii.png"))]);
+}
+
+#[test]
+fn long_filter_and_long_accept_label_keep_hidden_checkbox_usable() {
+    let home = Home::new("long-filter-accept");
+    let mut r = request(Mode::Save, &home.path("Downloads"));
+    r.current_name = Some("ascii.png".into());
+    r.accept_label = Some("Export selected files to this folder".into());
+    r.filters = vec![
+        Filter {
+            name: "*. here's some food for thought! This contemplative #ASCIIart adaptation of #TheThinker".into(),
+            rules: vec![Rule::Glob("*".into())],
+        },
+        Filter { name: "All Files".into(), rules: vec![Rule::Glob("*".into())] },
+    ];
+    let mut h = chooser(&home, r);
+    let w = h.window();
+    h.resize(w, Size::new(860.0, 540.0));
+    let wide_hidden_w = h.find(w, "Show hidden files").expect("hidden checkbox at 860pt").width();
+    h.resize(w, Size::new(560.0, 360.0));
+    let filter = h.find_id(w, "chooser-filter").expect("filter dropdown");
+    let hidden = h.find(w, "Show hidden files").expect("hidden checkbox");
+    let cancel = h.find(w, "Cancel").expect("cancel button");
+    let accept = h.find(w, "Export selected files to this folder").expect("accept button");
+    assert!(filter.width() > 0.0 && filter.x1 <= hidden.x0, "filter {filter:?} hidden {hidden:?}");
+    assert!(
+        (hidden.width() - wide_hidden_w).abs() <= 1.0 && hidden.x1 <= cancel.x0,
+        "hidden crushed from {wide_hidden_w}pt to {hidden:?} beside {cancel:?}"
+    );
+    assert!(cancel.x1 <= accept.x0 && accept.x1 <= 560.0, "cancel {cancel:?} accept {accept:?}");
+    assert!(!h.program().browser.hidden);
+    assert!(h.click_text(w, "Show hidden files"));
+    assert!(h.program().browser.hidden);
 }

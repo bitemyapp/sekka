@@ -4,7 +4,9 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use aizome_kit::Constraints;
 use aizome_kit::prelude::*;
+use aizome_kit::widget::{LayoutCx, Widget};
 use aizome_kit::widgets::layout::Edge;
 use hako::model::entry::SortKey;
 use hako::model::{format, places::PlaceKind};
@@ -258,6 +260,37 @@ fn choices(c: &Chooser) -> Element<Msg> {
 /// "Show hidden files" even at the chooser's minimum width (560pt).
 const FILTER_MAX_WIDTH: f64 = 220.0;
 
+/// Lays out `[filter, hidden]` left-to-right while measuring `hidden` first so
+/// a long filter name combined with a long app-supplied accept label shrinks
+/// the filter dropdown below `FILTER_MAX_WIDTH` instead of crushing the
+/// "Show hidden files" checkbox, while keeping `hidden` beside `filter` when
+/// there is room.
+struct FilterRow {
+    spacing: f64,
+}
+
+impl Widget for FilterRow {
+    fn name(&self) -> &'static str {
+        "ChooserFilterRow"
+    }
+
+    fn layout(&mut self, cx: &mut LayoutCx, bc: Constraints) -> Size {
+        let loose = bc.loosen();
+        let hidden = cx.layout_child(1, loose);
+        let room = if loose.max.width.is_finite() {
+            (loose.max.width - hidden.width - self.spacing).max(0.0)
+        } else {
+            f64::INFINITY
+        };
+        let filter = cx.layout_child(0, loose.with_max_width(room));
+        let h = filter.height.max(hidden.height).max(bc.min.height);
+        cx.place_child(0, Point::new(0.0, ((h - filter.height) * 0.5).round()));
+        cx.place_child(1, Point::new(filter.width + self.spacing, ((h - hidden.height) * 0.5).round()));
+        let w = (filter.width + self.spacing + hidden.width).max(bc.min.width);
+        bc.constrain(Size::new(w, h))
+    }
+}
+
 /// The filter, hidden files, and the buttons.
 fn bottom(c: &Chooser) -> Element<Msg> {
     let b = &c.browser;
@@ -265,17 +298,12 @@ fn bottom(c: &Chooser) -> Element<Msg> {
     let left: Element<Msg> = if b.request.filters.is_empty() {
         container(hidden).width(Length::Fill).align_x(Align::Start).into()
     } else {
-        row![
-            dropdown(b.request.filters.iter().map(|f| f.name.clone()), b.filter)
-                .on_select(Msg::Filter)
-                .id("chooser-filter")
-                .max_width(FILTER_MAX_WIDTH),
-            hidden,
-        ]
-        .spacing(10.0)
-        .align(Align::Center)
-        .width(Length::Fill)
-        .into()
+        let filter: Element<Msg> = dropdown(b.request.filters.iter().map(|f| f.name.clone()), b.filter)
+            .on_select(Msg::Filter)
+            .id("chooser-filter")
+            .max_width(FILTER_MAX_WIDTH)
+            .into();
+        Element::new(FilterRow { spacing: 10.0 }, vec![filter, hidden]).width(Length::Fill)
     };
     row![
         left,
