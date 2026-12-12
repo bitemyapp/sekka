@@ -389,7 +389,10 @@ fn without_bluez_nothing_is_there() {
     std::thread::sleep(std::time::Duration::from_millis(200));
     assert!(!bt.available());
     assert!(bt.snapshot().adapters.is_empty());
-    assert!(bt.register_agent(|_| {}).wait().is_err());
+    assert!(matches!(bt.register_agent(|_| {}).wait(), Err(Error::Unavailable(_))));
+    assert!(bt.stop_discovery(ADAPTER).wait().is_ok());
+    assert!(bt.set_discoverable(ADAPTER, false).wait().is_ok());
+    assert!(bt.unregister_agent().wait().is_ok());
 }
 
 #[test]
