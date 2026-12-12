@@ -342,5 +342,9 @@ in
     hardware.firmware = lib.mkIf (!isx86_64) [
       (pkgs.callPackage ../nix/asus-ascent-qn10-firmware.nix { })
     ];
+    # systemd-stub starts the ARM media, so systemd would refresh the boot
+    # loader's random seed. The media have no writable ESP to keep one on, and
+    # NixOS names /boot as the ESP, so the service would fail on every boot.
+    systemd.services.systemd-boot-random-seed.enable = lib.mkIf (!isx86_64) false;
   };
 }

@@ -720,6 +720,11 @@ sections with a `.hwids` index (`nix/aarch64-device-trees.nix`):
   (`nix/aarch64-boards.nix`, with their IDs in `nix/hwids/`): the ASUS
   Ascent QN10 and the HP OmniBook 5 16-bf1xxx.
 
+IDs that several models share are left out, such as a manufacturer with an
+empty SKU, so an unknown machine boots as its firmware describes it instead
+of on another model's tree. A machine the database knows but the kernel has
+no tree for keeps its entry, for the same reason.
+
 `nix/aarch64-live-menu.nix` rewrites both copies of the GRUB menu
 (`nix/aarch64-grub.py`). Board kernel arguments go only to that board: GRUB
 reads SMBIOS (it loads `smbios.mod` from beside `grub.cfg`, since Nixpkgs'

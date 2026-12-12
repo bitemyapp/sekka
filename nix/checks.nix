@@ -807,21 +807,50 @@ in
       && lib.all (p: builtins.elem p c.boot.kernelParams) board.kernelParams
     ) (lib.attrNames boards);
     assert !(builtins.elem "efi=noruntime" installed.hp-omnibook-5-16-bf1xxx.boot.kernelParams);
+    # The media have no ESP to keep a random seed on; installed systems do.
+    assert !live.systemd.services.systemd-boot-random-seed.enable;
+    assert plain.systemd.services.systemd-boot-random-seed.enable;
     pkgs.runCommand "arm-boards"
       {
         nativeBuildInputs = [ pkgs.python3 ];
         boards = builtins.toJSON (lib.mapAttrs (_: board: board.compatible) boards);
       }
       ''
-        python3 -I - ${tree}/device-trees.json <<'EOF'
-        import json, os, sys
-        trees = json.load(open(sys.argv[1]))
+        python3 -I - ${tree} <<'EOF'
+        import hashlib, json, os, pathlib, sys, uuid
+        tree = pathlib.Path(sys.argv[1])
+        trees = json.loads((tree / "device-trees.json").read_text())
         boards = json.loads(os.environ["boards"])
         assert trees["boards"] == {c: name for name, c in boards.items()}, trees["boards"]
         # The kernel's own trees for the laptops systemd's database names.
         assert trees["deviceTrees"]["lenovo,thinkpad-t14s-oled"] == "qcom/x1e78100-lenovo-thinkpad-t14s-oled.dtb"
         assert trees["deviceTrees"]["hp,elitebook-x-g2q"] == "qcom/glymur-hp-elitebook-x-g2q.dtb"
         assert len(trees["deviceTrees"]) >= 30, len(trees["deviceTrees"])
+        # A hardware ID on the media names one model, so an unknown machine
+        # gets no tree rather than another model's.
+        entries = [json.loads(p.read_text()) for p in (tree / "hwids").glob("*.json")]
+        named_by = {}
+        for entry in entries:
+            for hwid in entry["hwids"]:
+                named_by.setdefault(hwid.lower(), set()).add(entry["compatible"])
+        assert all(len(c) == 1 for c in named_by.values()), named_by
+        namespace = uuid.UUID("70ffd812-4c7f-4c7d-0000-000000000000").bytes
+        for fields in (
+            ("ASUS", ""),
+            ("ASUSTeK COMPUTER INC.", ""),
+            ("Acer", ""),
+            ("HP", "103C_5336AN HP EliteBook"),
+            ("HP", "1234567#ABA"),
+            ("HUAWEI", "C233"),
+            ("HONOR", "C233"),
+            ("Elitegroup Computer Systems Co., LTD.", "6"),
+            ("Qualcomm", "6"),
+            ("Qualcomm", "CRD"),
+        ):
+            digest = hashlib.sha1(namespace + "&".join(fields).encode("utf-16-le")).digest()
+            assert str(uuid.UUID(bytes=digest[:16], version=5)) not in named_by, fields
+        # A machine systemd knows but this kernel has no tree for keeps its entry.
+        assert "acer,swift-go14-01" in {entry["compatible"] for entry in entries}
         EOF
         {
           echo ${armKernel}
