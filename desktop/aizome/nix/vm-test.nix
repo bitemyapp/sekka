@@ -17,6 +17,14 @@ pkgs.testers.runNixOSTest {
     {
       imports = [ self.nixosModules.default ];
       programs.aizome.enable = true;
+      # Opt into test-only compositor IPC hooks (debug-hold-copy) in this VM
+      # via a packaged drop-in so NixOS does not overwrite aizome.service's PATH.
+      systemd.packages = [
+        (pkgs.writeTextDir "lib/systemd/user/aizome.service.d/50-test-ipc.conf" ''
+          [Service]
+          Environment=AIZOME_TEST_IPC=1
+        '')
+      ];
       # Settings takes the time zone over from here (programs.aizome.mutableTimeZone).
       time.timeZone = "Europe/Paris";
 
@@ -59,10 +67,12 @@ pkgs.testers.runNixOSTest {
         # ffprobe, for the screen recording.
         pkgs.ffmpeg
         # Screen sharing as a browser does it: the ScreenCast portal and
-        # its PipeWire stream, read with GStreamer.
+        # its PipeWire stream, read with GStreamer (gst-launch, or its
+        # Python bindings for a reader that pauses).
         (pkgs.writeShellScriptBin "aizome-screencast-check" ''
           export GST_PLUGIN_SYSTEM_PATH_1_0=${pkgs.gst_all_1.gstreamer.out}/lib/gstreamer-1.0:${pkgs.pipewire}/lib/gstreamer-1.0
-          export PATH=${pkgs.gst_all_1.gstreamer.bin}/bin:$PATH
+          export GI_TYPELIB_PATH=${pkgs.gst_all_1.gstreamer.out}/lib/girepository-1.0''${GI_TYPELIB_PATH:+:$GI_TYPELIB_PATH}
+          export PATH=${pkgs.gst_all_1.gstreamer.bin}/bin:${pkgs.pipewire}/bin:$PATH
           exec ${
             pkgs.python3.withPackages (ps: [
               ps.dbus-python
@@ -317,16 +327,17 @@ pkgs.testers.runNixOSTest {
             print(machine.execute(alice(f"{bus}systemctl --user show-environment | grep -E 'XDG_CURRENT|WAYLAND'"))[1])
             print(machine.execute(alice(f"{bus}journalctl --user -u xdg-desktop-portal-wlr --no-pager | tail -30"))[1])
 
-        def share(name, types, pick):
+        def share(name, types, pick, seconds=6, least=least, flags=""):
             """Asks to share; once the picker is up, picks as a person
             would; returns what the portal client said."""
             out = f"/tmp/share-{name}.log"
             events = f"/tmp/share-{name}-events.log"
             detached = "</dev/null >/dev/null 2>&1"
+            check = f"aizome-screencast-check {flags} {seconds} {least} {types}"
             machine.succeed(alice(f"setsid -f sh -c 'timeout 60 aizomectl events > {events} 2>&1' {detached}"))
             machine.wait_until_succeeds(f"test -e {events}", timeout=10)
             machine.succeed(alice(
-                f"{bus}setsid -f sh -c 'aizome-screencast-check 6 {least} {types} > {out} 2>&1; echo exit $? >> {out}' {detached}"
+                f"{bus}setsid -f sh -c '{check} > {out} 2>&1; echo exit $? >> {out}' {detached}"
             ))
             try:
                 machine.wait_until_succeeds(f"grep -q '^pick-started share-' {events}", timeout=60)
@@ -377,6 +388,71 @@ pkgs.testers.runNixOSTest {
         text = share("refused", 3, lambda: as_alice("aizomectl input key escape"))
         assert "response 1" in text and "exit 1" in text, text
         assert sharing() == [], sharing()
+
+    with subtest("a share paused while its first frame is in flight still shows it"):
+        # The portal's stream pauses once as a reader links, often while
+        # the first frame is in flight: the reader links active, then
+        # pauses until it plays. Here that pause is made to land there:
+        # Aizome holds the session's first frame, copied but not yet said
+        # to be ready (aizomectl debug-hold-copy), while the reader pauses
+        # and resumes. Read live, as a player reads, waiting on the clock
+        # for each frame's timestamp.
+        def no_shares():
+            machine.wait_until_succeeds(alice("aizome-shell msg state | grep -q '\"sharing\":\\[\\]'"), timeout=20)
+
+        def click_display():
+            as_alice(f"aizomectl input motion {mode['width'] // 2} {mode['height'] - 40}")
+            as_alice("aizomectl input click")
+
+        # The screen, with the terminal printing the time: frames keep
+        # coming after the resume, the frame held released once the
+        # stream runs again. (A first frame queued unfilled, stamped zero,
+        # once stalled such a reader after one frame.)
+        text = share("live-screen", 1, click_display, flags="--live --pause-first resumed")
+        assert "exit 0" in text and "first frame held" in text, text
+        no_shares()
+
+        # A window that doesn't change, the frame held released while the
+        # stream is paused: Aizome copies a session's later frames only
+        # once its source changes, so the reader sees this one or nothing.
+        # It changes only when told to, through a FIFO.
+        repaint = "/run/user/1000/still-repaint"
+        machine.succeed(alice(f"mkfifo {repaint}"))
+        machine.succeed(alice(
+            f"aizomectl spawn -- foot --app-id=still sh -c 'echo still; while cat {repaint}; do :; done'"
+        ))
+        until("the still window", lambda: any(w["app_id"] == "still" for w in ipc("windows")["windows"]))
+        machine.sleep(1)
+        still = next(w for w in ipc("windows")["windows"] if w["app_id"] == "still")
+
+        def click_still():
+            g = still["geometry"]
+            as_alice(f"aizomectl input motion {g['x'] + g['w'] // 2} {g['y'] + g['h'] // 2}")
+            as_alice("aizomectl input click")
+
+        text = share("live-still-window", 2, click_still, seconds=5, least=1, flags="--live --pause-first paused")
+        assert "exit 0" in text and "first frame held" in text, text
+        no_shares()
+
+        # The same, paused 3 s after the release, then the window changes
+        # once its frame came: a reader that waits on the clock must show
+        # the change at once, not hold it for as long as the pause lasted
+        # (the frame kept over the pause goes out stamped as it's queued).
+        # Under WirePlumber's 5 s: a stream idle that long is suspended,
+        # its buffers removed, and the kept frame with them.
+        flags = f'--live --pause-first paused --pause-seconds 3 --repaint "echo changed > {repaint}"'
+        text = share("live-still-repaint", 2, click_still, seconds=5, least=2, flags=flags)
+        assert "exit 0" in text and "repainted: the next frame" in text, text
+        no_shares()
+
+        # And when the held frame's ready arrives only after the stream resumes
+        # (carrying its pre-pause presentation time), the portal still refreshes
+        # the timestamp so the repaint isn't delayed by the 3 s pause.
+        flags = f'--live --pause-first resumed --pause-seconds 3 --repaint "echo changed-resumed > {repaint}"'
+        text = share("live-still-resumed-repaint", 2, click_still, seconds=5, least=2, flags=flags)
+        assert "exit 0" in text and "repainted: the next frame" in text, text
+        machine.succeed(f"kill {still['pid']}")
+        no_shares()
 
     with subtest("frame times stay inside the budget"):
         print(as_alice("aizomectl stats"))
