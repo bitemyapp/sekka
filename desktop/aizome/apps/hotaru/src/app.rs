@@ -381,6 +381,11 @@ impl Hotaru {
         // chose. The parent PID scopes this to our own PTYs, not terminals
         // later launched from one of them which inherit the environment.
         command.env.push(("HOTARU_SHELL_PARENT".into(), std::process::id().to_string().into()));
+        if let Some(term) = &self.settings.term
+            && !command.env.iter().any(|(key, _)| key == "TERM")
+        {
+            command.env.push(("TERM".into(), term.into()));
+        }
         // The default shell, not a command someone named: the setting's.
         if command.integrate_shell {
             command.program = self.settings.shell_program();

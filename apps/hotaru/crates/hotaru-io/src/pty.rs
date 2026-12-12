@@ -131,6 +131,20 @@ impl Pty {
         }
         // SAFETY: the successful ioctl produced a fresh descriptor.
         let slave = unsafe { OwnedFd::from_raw_fd(slave) };
+        // Linux leaves IUTF8 cleared on freshly allocated PTYs, so canonical
+        // backspace erases a single byte instead of a UTF-8 scalar (and
+        // OpenSSH propagates IUTF8 to remote PTYs in pty-req). Enable it for
+        // this UTF-8 terminal.
+        // SAFETY: zeroed termios is immediately populated by tcgetattr on the
+        // live slave descriptor before modifying c_iflag and applying it.
+        let mut termios: libc::termios = unsafe { std::mem::zeroed() };
+        if unsafe { libc::tcgetattr(slave.as_raw_fd(), &mut termios) } == -1 {
+            return Err(io::Error::last_os_error());
+        }
+        termios.c_iflag |= libc::IUTF8;
+        if unsafe { libc::tcsetattr(slave.as_raw_fd(), libc::TCSANOW, &termios) } == -1 {
+            return Err(io::Error::last_os_error());
+        }
         nonblocking(master.as_fd())?;
         // SAFETY: winsize points at an initialized C struct during the ioctl.
         if unsafe { libc::ioctl(master.as_raw_fd(), libc::TIOCSWINSZ, &winsize) } == -1 {

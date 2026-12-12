@@ -38,7 +38,7 @@ def run(binary, evidence):
     # Record the actual inherited cwd before any user command; do not cd here.
     (home / ".bashrc").write_text("""PS1='HOTARU> '
 PROMPT_COMMAND=
-builtin printf '%s\\0%s\\0%s\\0%s\\0' "$PWD" "$TERM" "$HOTARU_RESOURCES_DIR" "$HOTARU_TERMINFO_DIR" >> "$HOTARU_TEST_STARTUP_RECORD"
+builtin printf '%s\\0%s\\0%s\\0%s\\0%s\\0' "$PWD" "$TERM" "$HOTARU_RESOURCES_DIR" "$HOTARU_TERMINFO_DIR" "${TERMINFO_DIRS-}" >> "$HOTARU_TEST_STARTUP_RECORD"
 """)
     env = dict(os.environ)
     for name in ["DISPLAY", "WAYLAND_DISPLAY", "SWAYSOCK", "AIZOME_SHELL_SOCKET", "AIZOME_SOCKET", "SIDESTEP_BACKEND",
@@ -79,8 +79,8 @@ builtin printf '%s\\0%s\\0%s\\0%s\\0' "$PWD" "$TERM" "$HOTARU_RESOURCES_DIR" "$H
         def startups():
             try: parts = record.read_bytes().split(b"\0")
             except FileNotFoundError: return []
-            if parts[-1] or (len(parts) - 1) % 4: return []
-            return [[field.decode() for field in parts[n:n+4]] for n in range(0, len(parts)-1, 4)]
+            if parts[-1] or (len(parts) - 1) % 5: return []
+            return [[field.decode() for field in parts[n:n+5]] for n in range(0, len(parts)-1, 5)]
 
         def keys(events):
             args = [value for code, modifiers in events for value in [str(code), modifiers]]
@@ -100,10 +100,11 @@ builtin printf '%s\\0%s\\0%s\\0%s\\0' "$PWD" "$TERM" "$HOTARU_RESOURCES_DIR" "$H
         records = startups()
         assert records[0][0] == str(home), records
         assert records[1][0] == str(target), records
-        assert records[0][1] == records[1][1] == "xterm-hotaru", records
+        assert records[0][1] == records[1][1] == "xterm-256color", records
         resources, terminfo = Path(records[0][2]), Path(records[0][3])
         assert resources.is_absolute() and terminfo.is_absolute()
         assert records[0][2:] == records[1][2:]
+        assert records[0][4].startswith(f"{terminfo}:"), records
         resource_hashes = {str(path.relative_to(resources)): hashlib.sha256(path.read_bytes()).hexdigest()
                            for path in resources.rglob("*") if path.is_file()}
         assert "LICENSE-MIT" in resource_hashes and "shell-integration/zsh/.zshenv" in resource_hashes

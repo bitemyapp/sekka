@@ -27,13 +27,11 @@ fn actual_shell_startup() {
             .unwrap()
             .success()
     );
+    let bash = std::env::var_os("HOTARU_TEST_BASH").unwrap_or_else(|| "bash".into());
+    let zsh = std::env::var_os("HOTARU_TEST_ZSH").unwrap_or_else(|| "zsh".into());
     let fish = std::env::var_os("HOTARU_TEST_FISH")
         .expect("HOTARU_TEST_FISH must name the real Fish binary");
-    let shells = [
-        ("bash", "bash".into()),
-        ("zsh", "zsh".into()),
-        ("fish", fish),
-    ];
+    let shells = [("bash", bash), ("zsh", zsh), ("fish", fish)];
     for (name, shell) in shells {
         for mode in [
             "integrated",
@@ -82,7 +80,7 @@ fn actual_shell_startup() {
             .unwrap();
             let script = home.join("commands");
             let mut text = format!(
-                "cd '{}'\nfalse\nprintf 'FINAL_TERM:%s:%s:%s\\n' \"$TERM\" \"$TERM_PROGRAM\" \"$TERM_PROGRAM_VERSION\"\nprintf 'HOOK:%s\\n' \"$_hotaru_{name}_loaded\"\nprintf 'PRESERVED:%s:%s\\n' \"$ENV\" \"$BASH_ENV\"\n",
+                "cd '{}'\nfalse\nprintf 'FINAL_TERM:%s:%s:%s\\n' \"$TERM\" \"$TERM_PROGRAM\" \"$TERM_PROGRAM_VERSION\"\nprintf 'TERMINFO_DIRS:%s\\n' \"$TERMINFO_DIRS\"\nprintf 'HOOK:%s\\n' \"$_hotaru_{name}_loaded\"\nprintf 'PRESERVED:%s:%s\\n' \"$ENV\" \"$BASH_ENV\"\n",
                 cwd.display()
             );
             if mode == "integrated" {
@@ -128,8 +126,12 @@ fn actual_shell_startup() {
                     "{name}/{mode}: {text}"
                 );
                 assert!(
-                    text.contains("FINAL_TERM:xterm-hotaru:Hotaru:0.1.0"),
+                    text.contains("FINAL_TERM:xterm-256color:Hotaru:0.1.0"),
                     "{name}/{mode}: {text}"
+                );
+                assert!(
+                    text.contains(&format!("TERMINFO_DIRS:{}:", terminfo.display())),
+                    "{name}/{mode} missing private terminfo search path: {text}"
                 );
                 assert!(
                     text.contains("PRESERVED:original ENV value:original BASH_ENV value"),

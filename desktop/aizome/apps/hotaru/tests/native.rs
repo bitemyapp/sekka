@@ -2801,6 +2801,34 @@ fn non_typing_and_dead_keys_preserve_selection_until_committed() {
     );
 }
 
+#[test]
+fn panes_default_to_xterm_256color_and_honor_configured_term() {
+    let mut default_cmd = PtyCommand::new("/bin/sh");
+    default_cmd.args = vec!["-c".into(), "printf 'TERM=%s\\n' \"$TERM\"".into()];
+    let mut h = Harness::new(keeping(default_cmd));
+    assert!(
+        h.settle(Duration::from_secs(5), |app| {
+            app.active_pane().unwrap().snapshot.plain_text().contains("TERM=xterm-256color")
+        }),
+        "default pane did not export TERM=xterm-256color: {:?}",
+        h.program().active_pane().unwrap().snapshot.plain_text()
+    );
+    drop(h);
+
+    let mut configured_cmd = PtyCommand::new("/bin/sh");
+    configured_cmd.args = vec!["-c".into(), "printf 'TERM=%s\\n' \"$TERM\"".into()];
+    let mut app = keeping(configured_cmd);
+    app.settings.term = Some("xterm-hotaru".into());
+    let mut h = Harness::new(app);
+    assert!(
+        h.settle(Duration::from_secs(5), |app| {
+            app.active_pane().unwrap().snapshot.plain_text().contains("TERM=xterm-hotaru")
+        }),
+        "configured term setting was not applied: {:?}",
+        h.program().active_pane().unwrap().snapshot.plain_text()
+    );
+}
+
 fn tab_for(h: &Harness<Hotaru>, pane: PaneId) -> TabId {
     h.program().tabs.iter().find(|tab| tab.tree.leaves().contains(&pane)).unwrap().id
 }
