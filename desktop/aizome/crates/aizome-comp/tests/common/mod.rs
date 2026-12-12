@@ -517,6 +517,7 @@ pub enum Cmd {
     Title(String),
     AppId(String),
     Color(u32),
+    Maximize(bool),
     Fullscreen(bool, Option<usize>),
     /// Requests fullscreen and immediately commits the held first frame before
     /// dispatching any reply, exercising the unacked pre-map fullscreen race.
@@ -723,6 +724,14 @@ fn run_client(stream: UnixStream, spec: Spec, rx: Receiver<Cmd>, seen: Arc<Mutex
                 Cmd::Color(c) => {
                     app.spec.color = c;
                     app.needs_draw = true;
+                }
+                Cmd::Maximize(on) => {
+                    let tl = app.toplevel.as_ref().unwrap();
+                    if on {
+                        tl.set_maximized();
+                    } else {
+                        tl.unset_maximized();
+                    }
                 }
                 Cmd::Fullscreen(on, output) => {
                     let tl = app.toplevel.as_ref().unwrap();

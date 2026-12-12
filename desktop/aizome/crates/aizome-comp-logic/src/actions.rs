@@ -673,6 +673,33 @@ pub(crate) fn configure_serial(st: &mut State, id: WinId) -> Option<Serial> {
     if toplevel.is_initial_configure_sent() { toplevel.send_pending_configure() } else { None }
 }
 
+/// The last configure serial sent to `id`, if any.
+fn last_configure_serial(st: &State, id: WinId) -> Option<Serial> {
+    let m = st.az.windows.get(&id)?;
+    with_states(m.toplevel().wl_surface(), |states| {
+        states.data_map.get::<XdgToplevelSurfaceData>().and_then(|d| d.lock().unwrap().configure_serial)
+    })
+}
+
+/// Ensures a client-initiated `xdg_toplevel` state request (`set_maximized`,
+/// `unset_maximized`, `set_fullscreen`, `unset_fullscreen`) receives a
+/// `configure` reply even when the window's state did not change.
+/// This is required by xdg-shell.
+fn ack_state_request(st: &mut State, id: WinId, before: Option<Serial>) {
+    if last_configure_serial(st, id) != before {
+        return;
+    }
+    if configure_serial(st, id).is_some() {
+        return;
+    }
+    if let Some(m) = st.az.windows.get(&id) {
+        let toplevel = m.toplevel();
+        if toplevel.is_initial_configure_sent() {
+            toplevel.send_configure();
+        }
+    }
+}
+
 /// Computes the committed content rectangle for a client commit of `size`,
 /// keeping anchored opposite edges put during interactive resizes and keeping
 /// placed windows (and tiled-origin constrained resizes) inside their display
@@ -1283,8 +1310,16 @@ pub fn toplevel_request(st: &mut State, id: WinId, req: ToplevelRequest) {
         ToplevelRequest::Resize { seat, serial, edges } => {
             crate::grabs::start_client_resize(st, &seat, id, serial, crate::grabs::edges_from_xdg(edges))
         }
-        ToplevelRequest::Maximize(on) => st.set_fill(id, Some(on)),
-        ToplevelRequest::Fullscreen { on, output } => set_fullscreen_on(st, id, Some(on), output, true),
+        ToplevelRequest::Maximize(on) => {
+            let before = last_configure_serial(st, id);
+            st.set_fill(id, Some(on));
+            ack_state_request(st, id, before);
+        }
+        ToplevelRequest::Fullscreen { on, output } => {
+            let before = last_configure_serial(st, id);
+            set_fullscreen_on(st, id, Some(on), output, true);
+            ack_state_request(st, id, before);
+        }
         ToplevelRequest::Minimize => st.minimise(id),
         ToplevelRequest::WindowMenu(location) => {
             let (Some(w), Some(m)) = (st.lg.r().wm.get(id), st.az.windows.get(&id)) else { return };
