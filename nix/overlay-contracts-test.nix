@@ -163,7 +163,21 @@ let
     };
 
   results = map checkPackage checkedNames;
-  allErrors = lib.concatMap (r: r.errors) results;
+  # Both public interfaces install the GRUB overlay. A second copy of the
+  # patch in either target would fail the package's patch phase.
+  grubPatchErrors =
+    lib.concatMap
+      (
+        name:
+        lib.optional
+          (lib.count (p: p == ./patches/grub-xfs-btree-bounds.patch) overlaidPkgs.${name}.patches != 1)
+          "${name}: composing overlays.default with nixosModules.default must apply the XFS patch exactly once"
+      )
+      [
+        "grub2"
+        "grub2_efi"
+      ];
+  allErrors = (lib.concatMap (r: r.errors) results) ++ grubPatchErrors;
 in
 pkgs.runCommand "sekka-overlay-contracts"
   {

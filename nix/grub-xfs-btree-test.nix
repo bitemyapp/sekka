@@ -1,10 +1,11 @@
 # Regression check for Sekka issue #520 / GRUB 2.14 fs/xfs.c B-tree bounds.
 # Verifies:
 # 1. Installed systems and live media evaluate to the patched grub2/grub2_efi.
-# 2. Patched grub-fstest reads files out of B-tree /nix/store directories on
+# 2. The size validators accept exact limits and reject inconsistent geometry.
+# 3. Patched grub-fstest reads files out of B-tree /nix/store directories on
 #    default mkfs.xfs (parent=1, exchange=1, nrext64=1, forkoff!=0),
 #    compat mkfs.xfs (forkoff=0), and height-2 B-trees (u3.bmbt.level=2).
-# 3. Corrupted B-tree root numrecs, interior node numrecs, leaf node numrecs,
+# 4. Corrupted B-tree root numrecs, interior node numrecs, leaf node numrecs,
 #    and inline XFS_INODE_FORMAT_EXT nextents are still rejected.
 {
   pkgs,
@@ -19,15 +20,51 @@ assert installed.pkgs.grub2.outPath == patchedGrub.outPath;
 assert installed.pkgs.grub2_efi.outPath == patchedGrubEfi.outPath;
 assert installer.pkgs.grub2.outPath == patchedGrub.outPath;
 assert installer.pkgs.grub2_efi.outPath == patchedGrubEfi.outPath;
-pkgs.runCommand "sekka-grub-xfs-btree-test"
+pkgs.runCommandCC "sekka-grub-xfs-btree-test"
   {
     nativeBuildInputs = [
       patchedGrub
+      pkgs.patch
       pkgs.xfsprogs
       pkgs.python3
     ];
   }
   ''
+    # Exercise the compiled reader's size arithmetic without parsing a disk.
+    mkdir -p include/grub
+    install -Dm644 ${patchedGrub.src}/grub-core/fs/xfs.c grub-core/fs/xfs.c
+    patch -p1 < ${./patches/grub-xfs-btree-bounds.patch}
+    cat > check-geometry.c <<'C'
+    #include <assert.h>
+    #include <grub/xfs_geometry.h>
+
+    int main(void)
+    {
+        unsigned int bytes;
+
+        assert(grub_xfs_valid_geometry(512, 9, 8, 1));
+        assert(grub_xfs_valid_geometry(4096, 12, 9, 3));
+        assert(grub_xfs_valid_geometry(65536, 16, 11, 5));
+        assert(!grub_xfs_valid_geometry(2048, 12, 9, 3));
+        assert(!grub_xfs_valid_geometry(4096, 12, 7, 5));
+        assert(!grub_xfs_valid_geometry(4096, 12, 12, 0));
+        assert(!grub_xfs_valid_geometry(4096, 12, 9, 4));
+
+        /* Both inode cores, then data forks with a separate attribute fork. */
+        assert(grub_xfs_data_fork_size(256, 100, 0, &bytes) && bytes == 156);
+        assert(grub_xfs_data_fork_size(512, 176, 0, &bytes) && bytes == 336);
+        assert(grub_xfs_data_fork_size(256, 100, 18, &bytes) && bytes == 144);
+        assert(!grub_xfs_data_fork_size(256, 100, 19, &bytes));
+        assert(grub_xfs_data_fork_size(512, 176, 2, &bytes) && bytes == 16);
+        assert(grub_xfs_data_fork_size(512, 176, 41, &bytes) && bytes == 328);
+        assert(!grub_xfs_data_fork_size(512, 176, 42, &bytes));
+        assert(!grub_xfs_data_fork_size(512, 176, 43, &bytes));
+        return 0;
+    }
+    C
+    $CC -Iinclude -std=c11 -Wall -Wextra -Werror check-geometry.c -o check-geometry
+    ./check-geometry
+
         python3 - <<'PYEOF'
     import os
     import shutil

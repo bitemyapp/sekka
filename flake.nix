@@ -399,6 +399,10 @@
           patchedGrub = grubPkgs.grub2;
           patchedGrubEfi = grubPkgs.grub2_efi;
         };
+        grub-xfs-btree-heap-vm = import ./nix/grub-xfs-btree-heap-vm-test.nix {
+          inherit pkgs;
+          patchedGrub = grubPkgs.grub2;
+        };
         grub-xfs-btree-vm = import ./nix/grub-xfs-btree-vm-test.nix {
           inherit pkgs;
           patchedGrub = grubPkgs.grub2;
