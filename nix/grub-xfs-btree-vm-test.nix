@@ -1,178 +1,135 @@
-# Real legacy BIOS (SeaBIOS + i386-pc GRUB 2.14) QEMU KVM regression check for
-# Sekka issue #520:
-# - Formats a GPT disk (bios_grub + default mkfs.xfs root, no separate /boot)
-#   matching an existing unencrypted legacy BIOS Sekka install.
-# - Populates /nix/store into XFS B-tree format (core.format = 3, forkoff > 0)
-#   and runs real `grub-install --target=i386-pc`.
-# - Boots the disk directly from SeaBIOS (no QEMU -kernel/-initrd) and verifies
-#   GRUB 2.14 loads both kernel and initrd for Generation 1.
-# - Grows /nix/store with thousands more entries and a Generation 2 kernel and
-#   initrd (matching an update), exercises a fragmented i386-pc GRUB heap where
-#   `fdiro` lands at a higher address than `node->data` (as happens on real BIOS
-#   multi-region e820 maps and menu/font allocations), reboots from SeaBIOS, and
-#   verifies GRUB 2.14 loads Generation 2 cleanly with zero XFS errors.
+# Legacy BIOS GRUB upgrade on a disposable GPT disk with an XFS root.
 {
   pkgs,
   patchedGrub,
 }:
 let
-  kernel = "${pkgs.linux}/bzImage";
-  makeTestInitrd =
-    marker:
-    pkgs.runCommand "sekka-grub-xfs-initrd-${marker}"
-      {
-        nativeBuildInputs = [
-          pkgs.cpio
-          pkgs.gzip
-          pkgs.python3
+  device = "/dev/disk/by-id/virtio-SEKKA_GRUB_XFS_TEST";
+  installedSystem =
+    generation:
+    (pkgs.nixos {
+      imports = [
+        (pkgs.path + "/nixos/modules/profiles/minimal.nix")
+      ]
+      ++ pkgs.lib.optional (generation == 2) ../modules/grub-fixes.nix;
+      system.stateVersion = "26.11";
+      system.switch.enable = true;
+      fileSystems."/" = {
+        device = "/dev/disk/by-label/SEKKA_XFS";
+        fsType = "xfs";
+      };
+      boot.initrd.availableKernelModules = [
+        "virtio_pci"
+        "virtio_blk"
+      ];
+      boot.initrd.systemd.contents."/etc/sekka-grub-generation".source =
+        pkgs.writeText "sekka-grub-generation" "${toString generation}\n";
+      boot.kernelParams = [
+        "console=ttyS0,115200"
+        "panic=-1"
+      ];
+      networking.useDHCP = false;
+      # Reaching this service requires the real stage-2 system on XFS. The
+      # first boot upgrades itself just as an existing BIOS installation does.
+      systemd.services.verify-grub-upgrade = {
+        wantedBy = [ "multi-user.target" ];
+        after = [
+          "local-fs.target"
+          "nix-daemon.socket"
         ];
-      }
-      ''
-                mkdir -p root/bin root/dev
-                cp ${pkgs.busybox-sandbox-shell}/bin/busybox root/bin/busybox
-                ln -s busybox root/bin/sh
-                printf '%s\n' '${marker}' > root/sekka-marker
-                # Deterministic 1 MiB blob so the initrd spans multiple XFS blocks.
-                python3 -c '
-        with open("root/pad.bin", "wb") as f:
-            seed = ${if marker == "gen1" then "17" else "53"}
-            f.write(bytes(((i * 31 + seed) & 0xFF) for i in range(1024 * 1024)))
-        '
-                cat <<'INIT' > root/init
-        #!/bin/sh
-        read marker < /sekka-marker
-        echo "SEKKA_GRUB_XFS_BOOT_OK marker=$marker"
-        INIT
-                chmod +x root/init
-                (cd root && find . | sort | cpio -o -H newc --quiet | gzip -1 > $out)
-      '';
-  gen1Initrd = makeTestInitrd "gen1";
-  gen2Initrd = makeTestInitrd "gen2";
+        onFailure = [ "poweroff.target" ];
+        serviceConfig = {
+          Type = "oneshot";
+          StandardOutput = "journal+console";
+          StandardError = "journal+console";
+        };
+        path = [
+          pkgs.coreutils
+          pkgs.util-linux
+        ];
+        script = ''
+          test "$(findmnt -nro FSTYPE /)" = xfs
+          test "$(findmnt -nro LABEL /)" = SEKKA_XFS
+          test "$(readlink -f /run/current-system)" = "$(readlink -f /nix/var/nix/profiles/system-${toString generation}-link)"
+          ${pkgs.lib.optionalString (generation == 1) ''
+            # A nonrecursive bind exposes the backing XFS root beneath the
+            # read-only /nix/store mount. Keep NixOS's normal store mount.
+            (
+              root=/run/grub-xfs-root
+              mkdir -p "$root"
+              mount --bind / "$root"
+              trap 'umount "$root"' EXIT
+              printf -v payload '%0256d' 0
+              for ((i = 0; i < 18000; i++)); do
+                printf -v name '%032x-pkg-%05d' "$i" "$i"
+                printf %s "$payload" > "$root/nix/store/$name"
+              done
+              test "$(stat -c %s "/nix/store/$name")" = 256
+              sync -f "$root/nix/store"
+            )
+            read -r next < /var/lib/next-system
+            ${pkgs.nix}/bin/nix-env --profile /nix/var/nix/profiles/system --set "$next"
+            "$next/bin/switch-to-configuration" boot
+          ''}
+          echo SEKKA_GRUB_XFS_BOOT_OK marker=gen${toString generation}
+          ${pkgs.systemd}/bin/systemctl --no-block poweroff
+        '';
+      };
+      boot.loader.timeout = 0;
+      boot.loader.grub = {
+        enable = true;
+        devices = [ device ];
+        splashImage = null;
+        extraConfig = ''
+          serial --unit=0 --speed=115200
+          terminal_output serial console
+        '';
+      };
+    }).config.system.build.toplevel;
+  stockSystem = installedSystem 1;
+  patchedSystem = installedSystem 2;
 in
 pkgs.testers.runNixOSTest {
   name = "grub-xfs-btree-vm";
+  globalTimeout = 900;
   nodes.machine = {
     boot.supportedFilesystems = [ "xfs" ];
     virtualisation = {
-      memorySize = 1024;
+      memorySize = 2048;
+      additionalPaths = [
+        stockSystem
+        patchedSystem
+      ];
       cores = 2;
       emptyDiskImages = [
         {
-          size = 1024;
+          size = 6144;
           driveConfig.deviceExtraOpts.serial = "SEKKA_GRUB_XFS_TEST";
         }
       ];
     };
+    nix.enable = true;
+    nix.settings.experimental-features = [ "nix-command" ];
     environment.systemPackages = [
-      patchedGrub
+      pkgs.nixos-install
       pkgs.parted
-      pkgs.python3
       pkgs.xfsprogs
       pkgs.util-linux
     ];
   };
   testScript = ''
-    import os
-    import subprocess
+    import json
+    ${builtins.readFile ../tests/grub_xfs_boot.py}
 
-    disk_by_id = "/dev/disk/by-id/virtio-SEKKA_GRUB_XFS_TEST"
+    disk_by_id = "${device}"
     qemu = "${pkgs.qemu_kvm}/bin/qemu-system-x86_64"
-    kernel_src = "${kernel}"
-    gen1_initrd = "${gen1Initrd}"
-    gen2_initrd = "${gen2Initrd}"
-    unicode_pf2 = "${patchedGrub}/share/grub/unicode.pf2"
 
-    def write_grub_cfg(uuid: str, default_idx: int) -> None:
-        # In the Gen 2 entry, fill conventional memory (<1 MiB) and leave freed
-        # 704 B slots above the main free block in GRUB's i386-pc heap before
-        # opening the initrd. grub_xfs_mount()'s realloc (~817 B) cannot fit in
-        # a 704 B slot and moves `node->data` lower, while iterate_dir_call_hook()
-        # places `fdiro` (~549 B) in a higher 704 B slot — reproducing the
-        # real-hardware layout where unpatched GRUB 2.14 fails at xfs.c:622.
-        cfg = f"""
-    serial --unit=0 --speed=115200
-    terminal_input serial console
-    insmod gzio
-    insmod part_gpt
-    insmod xfs
-    insmod all_video
-    insmod gfxterm
-    insmod font
-    if loadfont /boot/grub/fonts/unicode.pf2; then
-      set gfxmode=auto
-      terminal_output gfxterm serial
-    else
-      terminal_output serial console
-    fi
-    search --set=drive1 --fs-uuid {uuid}
-    set default={default_idx}
-    set timeout=0
+    def installed_grub(expected: str) -> str:
+        state = machine.succeed("cat /mnt/boot/grub/state").splitlines()
+        assert json.loads(state[5])["grub"] == expected, state
+        machine.succeed(f"cmp /mnt/boot/grub/i386-pc/xfs.mod {expected}/lib/grub/i386-pc/xfs.mod")
+        return machine.succeed(f"sha256sum {disk_by_id}-part1").split()[0]
 
-    menuentry "Sekka Gen 1" {{
-      linux ($drive1)/nix/store/11111111111111111111111111111111-linux-gen1/bzImage console=ttyS0,115200 panic=-1
-      initrd ($drive1)/nix/store/11111111111111111111111111111111-initrd-gen1/initrd
-    }}
-
-    menuentry "Sekka Gen 2" {{
-      linux ($drive1)/nix/store/zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-linux-gen2/bzImage console=ttyS0,115200 panic=-1
-      set _a=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
-      set _q=$_a$_a$_a$_a$_a$_a$_a$_a
-      set _w=$_q$_q$_q$_q$_q$_q$_q$_q
-      set _f=$_w$_w$_w$_w
-      for _i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32; do
-        set _fill_$_i=$_f
-      done
-      set _w0=$_w
-      set _s1=$_q$_a$_a$_a
-      set _w1=$_w
-      set _s2=$_q$_a$_a$_a
-      set _w2=$_w
-      set _s3=$_q$_a$_a$_a
-      set _w3=$_w
-      set _s4=$_q$_a$_a$_a
-      set _w4=$_w
-      set _s5=$_q$_a$_a$_a
-      set _w5=$_w
-      set _s6=$_q$_a$_a$_a
-      set _w6=$_w
-      unset _s6; unset _s5; unset _s4; unset _s3; unset _s2; unset _s1
-      initrd ($drive1)/nix/store/zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-initrd-gen2/initrd
-    }}
-    """
-        machine.succeed(f"cat <<'GRUBCFG' > /mnt/boot/grub/grub.cfg\n{cfg}\nGRUBCFG")
-
-    def boot_seabios_and_verify(qcow2_path: str, expected_marker: str) -> None:
-        cmd = [
-            qemu,
-            "-enable-kvm",
-            "-machine", "pc",
-            "-m", "2048",
-            "-vga", "std",
-            "-display", "none",
-            "-serial", "stdio",
-            "-monitor", "none",
-            "-no-reboot",
-            "-drive", f"file={qcow2_path},format=qcow2,if=ide",
-        ]
-        result = subprocess.run(
-            cmd,
-            text=True,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            timeout=90,
-        )
-        out = result.stdout
-        print(f"=== SeaBIOS boot ({expected_marker}) exit={result.returncode} ===")
-        print(out[-4000:])
-        assert "invalid number of XFS root keys" not in out, f"GRUB XFS B-tree error:\n{out}"
-        assert "invalid number of XFS extents" not in out, f"GRUB XFS extent error:\n{out}"
-        assert "VFS: Unable to mount root fs" not in out, f"Initrd failed to load:\n{out}"
-        assert f"SEKKA_GRUB_XFS_BOOT_OK marker={expected_marker}" in out, (
-            f"Expected boot marker {expected_marker} not found:\n{out}"
-        )
-
-    # Phase 1: format GPT (bios_grub + default XFS root), populate B-tree /nix/store,
-    # install patched i386-pc GRUB 2.14, and configure Generation 1.
     machine.start()
     machine.wait_for_unit("multi-user.target")
     machine.succeed(
@@ -182,69 +139,33 @@ pkgs.testers.runNixOSTest {
     )
     machine.succeed("udevadm settle")
     root_part = f"{disk_by_id}-part2"
-    machine.succeed(f"mkfs.xfs -f {root_part}")
-    uuid = machine.succeed(f"blkid -s UUID -o value {root_part}").strip()
+    machine.succeed(f"mkfs.xfs -f -L SEKKA_XFS {root_part}")
     machine.succeed(f"mkdir -p /mnt && mount {root_part} /mnt")
     machine.succeed(
-        "mkdir -p /mnt/boot/grub/fonts "
-        "/mnt/nix/store/11111111111111111111111111111111-linux-gen1 "
-        "/mnt/nix/store/11111111111111111111111111111111-initrd-gen1"
+        "nixos-install --root /mnt --no-channel-copy --no-root-passwd --system ${stockSystem}",
+        "nix copy --no-check-sigs --to 'local?root=/mnt' ${patchedSystem}",
+        "echo ${patchedSystem} > /mnt/var/lib/next-system",
     )
-    machine.succeed(
-        "python3 -c '"
-        "import os; "
-        "[open(f\"/mnt/nix/store/{i:032x}-gen1-pkg-{i:05d}\", \"wb\").write(b\"a\" * 256) for i in range(3000)]"
-        "'"
-    )
-    machine.succeed(
-        f"cp {kernel_src} /mnt/nix/store/11111111111111111111111111111111-linux-gen1/bzImage && "
-        f"cp {gen1_initrd} /mnt/nix/store/11111111111111111111111111111111-initrd-gen1/initrd && "
-        f"cp {unicode_pf2} /mnt/boot/grub/fonts/unicode.pf2"
-    )
-    machine.succeed(f"grub-install --target=i386-pc --boot-directory=/mnt/boot {disk_by_id}")
-    write_grub_cfg(uuid, 0)
-    machine.succeed("sync && umount /mnt")
-
-    gen1_info = machine.succeed(
-        f"xfs_db -r {root_part} -c 'path /nix/store' -c 'p core.format core.nextents core.forkoff u3.bmbt.level'"
-    )
-    print("=== Gen 1 /nix/store xfs_db ===\n" + gen1_info)
-    assert "core.format = 3 (btree)" in gen1_info, gen1_info
+    initrd1 = machine.succeed("readlink -f ${stockSystem}/initrd").strip()
+    initrd2 = machine.succeed("readlink -f ${patchedSystem}/initrd").strip()
+    assert initrd1 != initrd2, (initrd1, initrd2)
+    old_core = installed_grub("${pkgs.grub2}")
+    machine.succeed("umount -R /mnt")
     machine.shutdown()
-
     qcow2 = str(machine.state_dir / "empty0.qcow2")
-    assert os.path.exists(qcow2), f"Missing disk image {qcow2}"
-    boot_seabios_and_verify(qcow2, "gen1")
+    boot_grub_disk(qemu, qcow2, "gen1", serial="SEKKA_GRUB_XFS_TEST")
 
-    # Phase 2: grow /nix/store and install Generation 2, then reboot from SeaBIOS.
     machine.start()
     machine.wait_for_unit("multi-user.target")
     machine.succeed(f"mount {root_part} /mnt")
-    machine.succeed(
-        "mkdir -p "
-        "/mnt/nix/store/zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-linux-gen2 "
-        "/mnt/nix/store/zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-initrd-gen2"
+    new_core = installed_grub("${patchedGrub}")
+    assert old_core != new_core, "The embedded BIOS GRUB image was not replaced on upgrade"
+    machine.succeed("umount /mnt")
+    info = machine.succeed(
+        f"xfs_db -r {root_part} -c 'path /nix/store' -c 'p core.format core.forkoff'"
     )
-    machine.succeed(
-        "python3 -c '"
-        "import os; "
-        "[open(f\"/mnt/nix/store/{i:032x}-gen2-pkg-{i:05d}\", \"wb\").write(b\"b\" * 256) for i in range(3000, 18000)]"
-        "'"
-    )
-    machine.succeed(
-        f"cp {kernel_src} /mnt/nix/store/zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-linux-gen2/bzImage && "
-        f"cp {gen2_initrd} /mnt/nix/store/zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-initrd-gen2/initrd"
-    )
-    write_grub_cfg(uuid, 1)
-    machine.succeed("sync && umount /mnt")
-
-    gen2_info = machine.succeed(
-        f"xfs_db -r {root_part} -c 'path /nix/store' -c 'p core.format core.nextents core.forkoff u3.bmbt.level'"
-    )
-    print("=== Gen 2 /nix/store xfs_db ===\n" + gen2_info)
-    assert "core.format = 3 (btree)" in gen2_info, gen2_info
+    assert "core.format = 3 (btree)" in info, info
     machine.shutdown()
-
-    boot_seabios_and_verify(qcow2, "gen2")
+    boot_grub_disk(qemu, qcow2, "gen2", serial="SEKKA_GRUB_XFS_TEST")
   '';
 }

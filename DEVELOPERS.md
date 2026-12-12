@@ -1898,27 +1898,33 @@ both pinned Nixpkgs inputs carry `NixOS/nixpkgs#596428`, while keeping
 `checks.x86_64-linux.discord-startup` so a future Discord or Nixpkgs update
 cannot break startup again.
 
-Sekka also patches GRUB 2.14 (`nix/patches/grub-xfs-btree-bounds.patch`,
-carried by `nix/overlays/grub.nix` and wired into installed systems and live
-media by `modules/grub-fixes.nix`; see `docs/upstream/grub/xfs-btree-bounds.md`).
+Sekka also patches GRUB 2.14. `nix/overlays/grub.nix` carries
+`nix/patches/grub-xfs-btree-bounds.patch`, and `modules/grub-fixes.nix`
+applies it to installed systems and live media.
 Upstream commit `6ccc77b59d16` checked XFS B-tree keys and inline extents in
-`grub_xfs_read_block()` against `node->data + node->data->data_size`, even
-though only the root directory inode lives inside `node->data`; every other
-inode (such as a B-tree `/nix/store` directory) and every interior B-tree block
-lives in its own `grub_malloc()` buffer, so valid XFS B-tree inodes spuriously
-failed with `invalid number of XFS root keys` on legacy BIOS systems (`#520`).
+`grub_xfs_read_block()` against the allocation for the mounted filesystem.
+During path lookup, the inode for a directory such as `/nix/store` and the
+external B-tree blocks live in separate buffers. GRUB could therefore reject a
+valid initrd path with `invalid number of XFS root keys` on a legacy BIOS
+system (#520). The patch bounds inline records by the inode's data fork and
+external records by the filesystem block.
 Using `overrideAttrs` preserves `grub2.override` so `grub2_efi` inherits the
-fix (`checks.x86_64-linux.overlay-contracts` checks both). Because
+fix. `checks.x86_64-linux.overlay-contracts` checks that composing the public
+overlay with the installed-system module applies the patch once. Because
 `installed-systems` uses UEFI (`systemd-boot`), `grub2` is published as an
 explicit root in `nix/push-cache.nix` and checked by both cache workflows so
 legacy BIOS systems download prebuilt binaries during updates; NixOS's
 `install-grub.pl` automatically reinstalls GRUB when its store path changes.
 `checks.x86_64-linux.grub-xfs-btree` verifies `grub-fstest` on default, compat,
 height-2, and corrupted XFS B-tree images, and
-`checks.x86_64-linux.grub-xfs-btree-vm` boots Generation 1 and Generation 2
-from a real legacy BIOS XFS root disk under SeaBIOS QEMU KVM. Remove the patch,
-overlay, fix module, and explicit `grub2` cache root once Nixpkgs ships a GRUB
-release with the upstream fix, keeping both checks as regression guards.
+`checks.x86_64-linux.grub-xfs-btree-vm` exercises the transition from stock
+GRUB to the patched package through NixOS bootloader activation. It checks
+the installed state and boots both generations from the disposable XFS disk
+under SeaBIOS. `checks.x86_64-linux.grub-xfs-btree-heap-vm` exercises the
+original fragmented GRUB heap on a separate disk.
+Once Nixpkgs ships a GRUB release with the upstream fix, remove the patch,
+overlay, fix module, and explicit `grub2` cache root, and keep the filesystem
+and boot tests. [GRUB patch notes](docs/upstream/grub/xfs-btree-bounds.md)
 
 `https://cache.sekka.computer` serves Sekka's own packages and its patched
 Hyprland stack, so installations and updates download them instead of

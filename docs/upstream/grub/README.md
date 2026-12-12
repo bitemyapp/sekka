@@ -20,6 +20,9 @@ via `nix/overlays/grub.nix` and `modules/grub-fixes.nix`:
 Remove `nix/patches/grub-xfs-btree-bounds.patch`, `nix/overlays/grub.nix`,
 `modules/grub-fixes.nix`, their imports, and the `grub2` cache publication root
 once Nixpkgs ships a GRUB release that fixes `grub_xfs_read_block()`. Keep
-`checks.x86_64-linux.grub-xfs-btree` and `checks.x86_64-linux.grub-xfs-btree-vm`
-(updating the evaluator assertions to drop the overlay equality check) so a
-future GRUB update cannot regress XFS B-tree reads.
+`checks.x86_64-linux.grub-xfs-btree`, `checks.x86_64-linux.grub-xfs-btree-vm`,
+and `checks.x86_64-linux.grub-xfs-btree-heap-vm` as regression tests.
+Remove the local patch step from the geometry test and
+adapt it to the upstream implementation. Drop the assertions about a distinct
+patched output and the patch count in `overlay-contracts`. The filesystem and
+boot tests should then use the GRUB package that NixOS installs.

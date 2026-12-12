@@ -17,13 +17,12 @@ bounds checks in `grub_xfs_read_block()` (`grub-core/fs/xfs.c`):
 2. In the `XFS_INODE_FORMAT_EXT` branch, it checks
    `node->data + nrec * sizeof(struct grub_xfs_extent) > node->data + node->data->data_size`.
 
-Only the root directory inode (`data->diropen`) lives inside `node->data`. Every
-other directory or file inode is allocated separately via
-`grub_malloc(grub_xfs_fshelp_size(data) + 1)` in `iterate_dir_call_hook()`, and
-every interior B-tree node on subsequent loop iterations lives in the separately
-allocated `leaf = grub_malloc(node->data->bsize)` buffer. Comparing `keys`
-against `node->data + node->data->data_size` therefore compares pointers from
-unrelated heap allocations.
+Path lookup starts at the root inode in `data->diropen`.
+`iterate_dir_call_hook()` allocates a separate inode for each child it visits.
+After lookup, `grub_xfs_open()` copies the selected file inode back into
+`data->diropen`. During the lookup, the keys for a directory such as
+`/nix/store` can therefore lie outside `node->data`. External B-tree blocks
+also have a separate allocation, `leaf`.
 
 Whenever a B-tree inode (such as `/nix/store` on an XFS root filesystem) or an
 interior B-tree block is allocated at a higher address than `node->data`,
@@ -35,13 +34,9 @@ unchecked.
 
 ## What it did in Sekka
 
-On legacy BIOS Sekka installs with an unencrypted XFS root and no separate
-`/boot`, `/nix/store` already enters XFS B-tree format (`core.format = 3`) on
-Generation 1 and grows further on Generation 2. When GRUB's `i386-pc` heap
-places the `/nix/store` `fdiro` allocation above `node->data` (reproduced in
-SeaBIOS QEMU KVM on both default `mkfs.xfs` `parent=1,exchange=1,nrext64=1` and
-compat `parent=0,exchange=0,nrext64=0` filesystems), GRUB fails to open the
-initrd with:
+On the legacy BIOS system in issue #520, GRUB read the kernel and initrd from
+an unencrypted XFS root. When the keys for the `/nix/store` directory landed
+beyond GRUB's calculated limit, opening the initrd failed with this error.
 
 ```text
 error: fs/xfs.c:grub_xfs_read_block:622:invalid number of XFS root keys.
@@ -52,30 +47,38 @@ Linux then boots without an initramfs and panics with
 
 ## The fix
 
-Validate every array in `grub_xfs_read_block()` against the buffer it actually
-lives in:
+The inode's data fork contains either an inline extent array or the B-tree
+root. Its usable space starts after the version-specific inode core. When an
+attribute fork is present, its offset marks the end of the data fork.
+Otherwise the data fork extends to the end of the inode.
 
-- Root B-tree keys and child pointers (`recoffset >= 0`, `nrec <= recoffset`,
-  `(nrec + recoffset) * sizeof(grub_uint64_t)`): validate against
-  `&node->inode + grub_xfs_inode_size(node->data)`, and check
-  `keys <= data_end` before dereferencing `root->numrecs`.
-- Interior B-tree keys and child pointers on subsequent loop iterations:
-  validate against `leaf + node->data->bsize`.
-- Leaf extent array after exiting `while (leaf->level)`: validate
-  `nrec * sizeof(struct grub_xfs_extent)` against `leaf + node->data->bsize`.
-- Inline `XFS_INODE_FORMAT_EXT` extent array: validate
-  `exts + nrec * sizeof(struct grub_xfs_extent)` against
-  `&node->inode + grub_xfs_inode_size(node->data)`.
+The reader checks inline extents against that space. For a B-tree root it
+checks the header, keys, and child pointers. At mount time GRUB verifies that
+the block size agrees with its logarithm and that the inodes fit in the block.
+This guarantees room for the external B-tree header before it reads the
+record count. It then checks the keys and child pointers of an interior block
+or the extents of a leaf against the remaining bytes.
 
 ## Testing
 
-- `checks.x86_64-linux.grub-xfs-btree`: verifies patched `grub-fstest` reads
+- `checks.x86_64-linux.grub-xfs-btree` checks the reader's size calculations
+  at the inode and block boundaries. It verifies that patched `grub-fstest` reads
   files out of B-tree `/nix/store` directories on default `mkfs.xfs`
   (`forkoff > 0`, `level = 1`), compat `mkfs.xfs` (`forkoff = 0`, `level = 1`),
   and height-2 B-trees (`level = 2`), and verifies corrupted root `numrecs`,
   interior node `numrecs`, leaf `numrecs`, and `XFS_INODE_FORMAT_EXT`
   `core.nextents` are still rejected.
-- `checks.x86_64-linux.grub-xfs-btree-vm`: formats a GPT disk (`bios_grub` +
-  default `mkfs.xfs` root), runs real `grub-install --target=i386-pc`, and
-  boots both Generation 1 and Generation 2 kernels and initrds directly under
-  SeaBIOS QEMU KVM.
+- `checks.x86_64-linux.grub-xfs-btree-vm` installs a minimal NixOS generation
+  with stock GRUB on a disposable BIOS/GPT disk. It boots from the XFS root
+  under SeaBIOS and activates the next generation with
+  `switch-to-configuration boot`. The test checks the new package path in
+  `/boot/grub/state`, compares the installed XFS module with the packaged one,
+  and confirms that the embedded BIOS boot image changed. Generation 2 has a
+  distinct initrd and must reach its own userspace on that disk. Both
+  generations must power off without a kernel panic.
+- `checks.x86_64-linux.grub-xfs-btree-heap-vm` exercises the original
+  fragmented-heap case under SeaBIOS on a separate, smaller XFS disk. A large
+  `/nix/store` directory uses a B-tree, and GRUB must read the target initrd
+  from it. The initrd prints a marker and powers off. Whether stock GRUB
+  rejects this directory depends on its heap layout. The failing stock
+  control was observed on `wx-workstation`.
