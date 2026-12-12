@@ -9,6 +9,9 @@ pkgs.testers.runNixOSTest {
   name = "genkan-preflight";
   nodes.machine = {
     virtualisation.diskImage = null;
+    # The ARM firmware starts Linux's EFI stub with the test kernel and
+    # initrd. The only disk is still the marked, disposable installer target.
+    virtualisation.useEFIBoot = pkgs.stdenv.hostPlatform.isAarch64;
     # Preparation reaches the deliberately absent template without networking.
     virtualisation.vlans = [ ];
     virtualisation.memorySize = 2048;
@@ -57,16 +60,29 @@ pkgs.testers.runNixOSTest {
     assert disk["path"] == "/dev/vda", disk
     before = machine.succeed("sha256sum /dev/vda", timeout=180)
     password = "Disposable-VM-Only-123!"
-    request = dict(disk=disk, firmware="bios", filesystem="ext4",
+    firmware = "${if pkgs.stdenv.hostPlatform.isAarch64 then "uefi" else "bios"}"
+    assert (machine.execute("test -d /sys/firmware/efi")[0] == 0) == (firmware == "uefi")
+    request = dict(disk=disk, firmware=firmware, filesystem="ext4",
                    hostname="preflight-test", username="installer", full_name="Installer Test",
                    password=password, locale="en_US.UTF-8", timezone="Etc/UTC",
                    keyboard="us", desktops=["aizome"], default_desktop="aizome", applications=[],
                    copy_wifi=False, wifi_profiles=[], allow_unfree=True, swap=False, tuning=True,
                    confirmation="ERASE /dev/vda")
-    machine.succeed("printf %s " + shlex.quote(json.dumps(request)) + " > /run/request.json")
+    def write_request(values):
+        machine.succeed("printf %s " + shlex.quote(json.dumps(values)) + " > /run/request.json")
+
+    write_request(request)
     machine.succeed("mkdir /run/payload; echo original > /run/payload/data")
     path = machine.succeed("nix-store --add /run/payload").strip()
     command = "calamares-nixos-helper install < /run/request.json"
+
+    if firmware == "uefi":
+        with subtest("a BIOS request is refused on the UEFI ARM installer"):
+            write_request(dict(request, firmware="bios"))
+            error = machine.fail(command, timeout=180)
+            assert "Firmware changed since review" in error, error
+            assert "Checking filesystem support" not in error, error
+            write_request(request)
 
     def configuration_refused():
         output = machine.fail(command, timeout=180)
@@ -100,7 +116,7 @@ pkgs.testers.runNixOSTest {
 
     with subtest("changed target identity is still refused before configuration"):
         stale = dict(request, disk=dict(disk, serial="STALE-IDENTITY"))
-        machine.succeed("printf %s " + shlex.quote(json.dumps(stale)) + " > /run/request.json")
+        write_request(stale)
         output = machine.fail(command, timeout=180)
         assert "Disk identity changed" in output, output
         assert "Checking filesystem support" not in output, output

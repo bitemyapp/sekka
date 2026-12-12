@@ -64,8 +64,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Only the ARM port exposes both sets of outputs until #458 lands.
-        system: ${{ fromJSON((github.event.pull_request.number || inputs.pr) == 458 && '["x86_64-linux","aarch64-linux"]' || '["x86_64-linux"]') }}
+        system: [x86_64-linux, aarch64-linux]
     runs-on: ${{ fromJSON(matrix.system == 'aarch64-linux' && '["self-hosted","linux","ARM64","sekka-builder-arm64"]' || '["self-hosted","linux","x64","sekka-builder"]') }}
     timeout-minutes: 720
     # No environment, publishing secrets, write token or persisted checkout

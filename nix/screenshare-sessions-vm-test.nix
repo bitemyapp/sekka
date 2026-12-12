@@ -69,6 +69,7 @@ let
 in
 pkgs.testers.runNixOSTest {
   name = "hyprland-screenshare-sessions";
+  nodeDefaults = ./vm-explicit-display.nix;
   globalTimeout = 600;
   nodes = {
     fixed = node hyprland;

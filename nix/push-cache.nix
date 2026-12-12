@@ -1,4 +1,4 @@
-# `nix run .#push-cache [FLAKE]`: uploads Sekka's own packages to the public
+# `nix run .#push-cache -- [--dry-run|--check-coverage] [FLAKE]` uploads Sekka's own packages to the public
 # binary cache at https://cache.sekka.computer (Cloudflare R2 bucket
 # sekka-cache), leaving the rest of their closures to cache.nixos.org.
 # DEVELOPERS.md describes the key and credentials it expects. The cache
@@ -21,7 +21,42 @@ pkgs.writeShellApplication {
     pkgs.zstd
   ];
   text = ''
+    action=publish
+    case ''${1:-} in
+      --dry-run|--check-coverage) action=$1; shift ;;
+    esac
+    if (( $# > 1 )) || [[ ''${1:-} == -* ]]; then
+      echo 'Usage: sekka-push-cache [--dry-run|--check-coverage] [FLAKE]' >&2
+      exit 2
+    fi
     flake=''${1:-.}
+    systems=(${pkgs.stdenv.hostPlatform.system})
+    case ''${SEKKA_CACHE_AARCH64:-false} in
+      true) [[ ''${systems[0]} == aarch64-linux ]] || systems+=(aarch64-linux) ;;
+      false) ;;
+      *) echo 'SEKKA_CACHE_AARCH64 must be true or false' >&2; exit 2 ;;
+    esac
+    # Use qualified installables so an x86 cache client can delegate ARM builds
+    # to its Nix daemon. tools contains the x86-only fixture VM utilities.
+    packages=()
+    coverage=()
+    for system in "''${systems[@]}"; do
+      prefix="$flake#packages.$system"
+      for name in genkan tatami displays wallpapers yukimi kakehashi uta uta.source aquamarine hyprland cargo-geiger installed-systems; do
+        packages+=("$prefix.$name")
+      done
+      if [[ $system == x86_64-linux ]]; then
+        packages+=("$prefix.tools")
+      fi
+      coverage+=("$prefix.uta" "$prefix.cargo-geiger" "$prefix.installed-systems")
+      if [[ $system == aarch64-linux ]]; then
+        coverage+=("$prefix.uta.source")
+      fi
+    done
+    case $action in
+      --dry-run) exec nix build --dry-run --no-update-lock-file --no-link "''${packages[@]}" ;;
+      --check-coverage) exec python3 ${preparation}/check_cache_coverage.py "''${coverage[@]}" ;;
+    esac
     config=''${SEKKA_CACHE_CONFIG:-''${XDG_CONFIG_HOME:-$HOME/.config}/sekka-cache}
     key=$config/cache.sekka.computer-1.sec
     endpoint=''${SEKKA_CACHE_ENDPOINT:-https://c408b91e58b3aa56c4f71046fcd416b6.r2.cloudflarestorage.com}
@@ -41,7 +76,7 @@ pkgs.writeShellApplication {
 
     # The packages are evaluated with Nixpkgs' default configuration, which
     # refuses unfree packages. installed-systems is an installed system for
-    # every desktop, the catalog's applications and NVIDIA's driver, which
+    # every desktop, the catalog's applications and, on x86, NVIDIA's driver, which
     # allow only unfree packages anyone may redistribute
     # (nix/redistributable.nix): everything they need that the upstream
     # caches lack, and nothing whose licence forbids publishing it.
@@ -49,11 +84,10 @@ pkgs.writeShellApplication {
     # the ISO. Its build is GPL-3.0-only, so uta.source, the exact sources it
     # was built from (nix/uta.nix), goes beside it. Keep a failed build from
     # being hidden by process substitution.
-    packages=(genkan tatami displays wallpapers yukimi kakehashi uta uta.source aquamarine hyprland cargo-geiger tools installed-systems)
     if [[ -n ''${SEKKA_CI_ROOTS:-} ]]; then
-      build_outputs=$(python3 ${../scripts/ci-retain.py} main packages build --no-update-lock-file --print-out-paths "''${packages[@]/#/$flake#}")
+      build_outputs=$(python3 ${../scripts/ci-retain.py} main packages build --no-update-lock-file --print-out-paths "''${packages[@]}")
     else
-      build_outputs=$(nix build --no-update-lock-file --no-link --print-out-paths "''${packages[@]/#/$flake#}")
+      build_outputs=$(nix build --no-update-lock-file --no-link --print-out-paths "''${packages[@]}")
     fi
     mapfile -t outputs <<< "$build_outputs"
 

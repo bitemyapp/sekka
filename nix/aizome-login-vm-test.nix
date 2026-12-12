@@ -20,6 +20,7 @@ let
 in
 pkgs.testers.runNixOSTest {
   name = "sekka-aizome-login";
+  nodeDefaults = ./vm-explicit-display.nix;
   globalTimeout = 1200;
   node.pkgsReadOnly = false;
   nodes.machine =

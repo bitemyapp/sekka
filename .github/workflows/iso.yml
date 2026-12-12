@@ -70,3 +70,53 @@ jobs:
             find "${outputs[@]}" -maxdepth 2 -name '*.iso' -exec sha256sum {} + -exec du -h {} +
             echo '```'
           } | tee -a "$GITHUB_STEP_SUMMARY"
+
+  arm64-preflight:
+    # Started by hand from main only, like the PC job above; the QN10's
+    # admission hook refuses this workflow from any other branch.
+    if: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' }}
+    runs-on: [self-hosted, linux, ARM64, sekka-builder-arm64]
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Compile and execute an AArch64 KVM probe inside the Nix sandbox
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = aarch64
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test -w "${SEKKA_CI_ROOTS:?missing CI roots mount}"
+          output=$(python3 scripts/ci-retain.py main checks build --impure --file nix/aarch64-runner-probe.nix \
+            --argstr run "$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" --print-build-logs --print-out-paths)
+          tee -a "$GITHUB_STEP_SUMMARY" < "$output"
+
+  iso-arm64:
+    needs: arm64-preflight
+    runs-on: [self-hosted, linux, ARM64, sekka-builder-arm64]
+    timeout-minutes: 1440
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Build the ARM64 installer on the QN10
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(nix eval --no-update-lock-file --raw '.?shallow=1#lib.installedLock.nodes.sekka.locked.rev')" = "$GITHUB_SHA"
+          output=$(python3 scripts/ci-retain.py main iso build --no-update-lock-file \
+            --print-build-logs --print-out-paths '.?shallow=1#packages.aarch64-linux.iso')
+          git diff --exit-code
+          (cd "$output/iso" && sha256sum --check SHA256SUMS)
+          {
+            echo "## ARM64 candidate for $GITHUB_SHA"
+            echo
+            echo '```'
+            echo "$output"
+            sha256sum flake.lock
+            cat "$output/iso/SHA256SUMS"
+            stat --printf '%s bytes %n\n' "$output"/iso/*.iso
+            cat "$output/nix-support/aarch64-boot-layout.json"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

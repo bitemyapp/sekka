@@ -16,6 +16,7 @@ import tempfile
 import time
 import unittest
 
+NATIVE_SYSTEM = f'{os.uname().machine}-linux'
 BIN = Path(sys.argv.pop(1)).resolve()
 NIX = Path(shutil.which('nix')).resolve()
 SHELL = Path(shutil.which('sh')).resolve()
@@ -33,24 +34,24 @@ FLAKE = '''{
   outputs = { dependency, ... }: {
     nixosConfigurations.preflight-host.config.system.build.toplevel = derivation {
       name = "system-fixture";
-      system = "x86_64-linux";
+      system = "@system@";
       builder = "/builder";
       preferLocalBuild = true;
       package = dependency.package;
     };
   };
 }
-'''
+'''.replace('@system@', NATIVE_SYSTEM)
 DEPENDENCY = '''{
   outputs = { ... }: {
     package = derivation {
       name = "cargo-geiger-fixture";
-      system = "x86_64-linux";
+      system = "@system@";
       builder = "/builder";
     };
   };
 }
-'''
+'''.replace('@system@', NATIVE_SYSTEM)
 
 
 # A build put together without a compiler, as an initrd is: stdenvNoCC among
@@ -60,18 +61,18 @@ DEPENDENCY = '''{
 ASSEMBLY = '''package = let
         tool = name: derivation {
           inherit name;
-          system = "x86_64-linux";
+          system = "@system@";
           builder = "/builder";
           outputs = [ "out" "lib" ];
           preferLocalBuild = true;
         };
       in derivation {
         name = "initrd-fixture";
-        system = "x86_64-linux";
+        system = "@system@";
         builder = "/builder";
         stdenv = tool "stdenv-linux-no-cc";
         EXTRA
-      };'''
+      };'''.replace('@system@', NATIVE_SYSTEM)
 
 
 class Preflight(unittest.TestCase):

@@ -26,7 +26,7 @@ class Supervisor(unittest.TestCase):
         self.bin = self.root / "bin"
         self.bin.mkdir()
         self.env = dict(os.environ, PATH=f"{self.bin}:{os.environ['PATH']}",
-                        FIXTURE=str(self.root), SEKKA_RUNNER_UID="30500",
+                        FIXTURE=str(self.root), SEKKA_RUNNER_UID="30500", SEKKA_RUNNER_SYSTEM="x86_64-linux",
                         SEKKA_CI_GIT_CACHE_BASE=str(self.root / "cache"),
                         SEKKA_RUNNER_TOKEN_FILE=str(self.root / "token"),
                         SEKKA_RUNNER_GIT_CACHE_SCRIPT=str(self.bin / "git-cache"))
@@ -139,6 +139,27 @@ test ! -e "$FIXTURE/$SEKKA_RUNNER_SLOT-cache-fails"
         process, _ = self.start("typo")
         self.assertEqual(process.wait(timeout=5), 2)
         self.assertFalse((self.root / "cache").exists())
+
+    def test_arm_slot_routes_only_arm_jobs_and_limits_resources(self):
+        self.env["SEKKA_RUNNER_SYSTEM"] = "aarch64-linux"
+        roots = str(self.root / "operator" / "roots")
+        self.env.update(SEKKA_CI_ROOTS=roots, SEKKA_CI_ROOT_MODE="indirect")
+        process, _ = self.start("2")
+        self.assertEqual(process.wait(timeout=5), 2)
+        self.start("1")
+        args = json.loads(self.wait_for("1-run").read_text())
+        registration = json.loads((self.root / "1-registration").read_text())
+        self.assertEqual(registration["labels"], ["self-hosted", "linux", "ARM64", "sekka-builder-arm64"])
+        self.assertTrue(registration["name"].startswith("qn10-1-"))
+        self.assertEqual(args[args.index("--memory") + 1], "20g")
+        self.assertEqual(args[args.index("--cpus") + 1], "12")
+        self.assertIn("no-new-privileges", args)
+        self.assertIn("--read-only", args)
+        self.assertIn(f"type=bind,src={roots},dst={roots}", args)
+        self.assertIn(f"SEKKA_CI_ROOTS={roots}", args)
+        self.assertIn("SEKKA_CI_ROOT_MODE=indirect", args)
+        self.assertNotIn("/var/run/docker.sock", " ".join(args))
+        self.assertNotIn("/run/secrets", " ".join(args))
 
 
 if __name__ == "__main__":

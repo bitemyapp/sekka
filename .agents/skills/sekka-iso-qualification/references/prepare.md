@@ -9,7 +9,9 @@
    are Sekka source (`desktop/aizome`); read `flake.lock` for the external
    inputs. Build with
    `nix build .#iso --no-update-lock-file --out-link result-iso`. Store the
-   build log and resulting store path. Do not change dependencies mid-run.
+   build log and resulting store path. For generic ARM64 use
+   `.#packages.aarch64-linux.iso` and the ARM64 launch instructions in
+   [direct QEMU](direct-qemu.md). The two legacy BIOS cases apply to PCs. Do not change dependencies mid-run.
    Catalog entries with `"preload": false` in
    `installer/genkan/rust/src/applications.json` (currently Uta and
    Antigravity) are not on the media: Genkan downloads them, or compiles them

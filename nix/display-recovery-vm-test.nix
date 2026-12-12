@@ -32,6 +32,7 @@ in
 assert lib.hasInfix "switch:on:Lid Switch" lidBindings;
 pkgs.testers.runNixOSTest {
   name = "tatami-display-recovery";
+  nodeDefaults = ./vm-explicit-display.nix;
   globalTimeout = 480;
   nodes.machine = { ... }: {
     imports = [ (pkgs.path + "/nixos/tests/common/user-account.nix") ];

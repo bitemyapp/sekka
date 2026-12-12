@@ -15,6 +15,7 @@ let
 in
 pkgs.testers.runNixOSTest {
   name = "sekka-mpv-software";
+  nodeDefaults = ./vm-explicit-display.nix;
   globalTimeout = 600;
   node.pkgsReadOnly = false;
   nodes.machine = { ... }: {

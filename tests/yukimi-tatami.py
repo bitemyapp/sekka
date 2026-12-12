@@ -123,8 +123,10 @@ def click_word(name, word, *, sidebar=False, exact_case=False, aliases=()):
         # The sparse-text pass finds scattered labels. A disabled button's dim
         # label can be misread there in every capture, and the block pass
         # reads it with more confidence.
-        for psm in ("11", "6"):
-            data = ocr(name, "--psm", psm, "tsv")
+        # Local (Sauvola) thresholding also reads white text on an active
+        # blue button when the surrounding dark window defeats global OCR.
+        for options in (("--psm", "11"), ("--psm", "6"), ("--psm", "11", "-c", "thresholding_method=2")):
+            data = ocr(name, *options, "tsv")
             # Tesseract doesn't quote its fields; a word with a quote mark in
             # it is just a word.
             rows = list(csv.DictReader(io.StringIO(data), delimiter="\t", quoting=csv.QUOTE_NONE))
@@ -202,8 +204,21 @@ click_word("before-disabled-personal", "Me")
 assert len(clients()) == before
 assert not tatami.succeed("pgrep -f '[n]ix (shell|profile)' || true").strip()
 configuration = tatami.succeed("sha256sum /etc/nixos/configuration.nix")
+package = "steam"
+if tatami.succeed("uname -m").strip() == "aarch64":
+    # The real Steam client is unavailable on ARM. Its disabled button
+    # explains why, and leaves the details sheet open. The same search also
+    # offers a native package whose system-install path we can exercise.
+    click_word("before-unavailable-steam", "Everyone")
+    capture_until("unavailable-steam", lambda text: "Not available for aarch64-linux" in text
+                  and "32-bit graphics drivers" in text and "install steam" not in text.casefold(), both=True)
+    tatami.fail("pgrep -f '[y]ukimi-helper|[p]kexec'")
+    tatami.send_key("esc")
+    package = "steam-acf"
+    click_word("before-steam-acf-details", package, exact_case=True)
+
 click_word("before-install-everyone", "Everyone")
-capture_until("install-steam", lambda text: "install steam" in text.casefold())
+capture_until("install-" + package, lambda text: "install " + package in text.casefold())
 tatami.send_key("esc")
 time.sleep(1)
 assert tatami.succeed("sha256sum /etc/nixos/configuration.nix") == configuration
@@ -211,9 +226,9 @@ tatami.fail("test -e /etc/nixos/yukimi.nix")
 tatami.fail("pgrep -f '[y]ukimi-helper|[p]kexec'")
 # Reach Tatami's real authentication agent, then dismiss its password dialog.
 # This checks the installed policy/helper path without authorizing a change.
-click_word("before-reopen-steam", "steam", exact_case=True)
+click_word("before-reopen-" + package, package, exact_case=True)
 click_word("before-authentication", "Everyone")
-capture_until("confirm-authentication", lambda text: "install steam" in text.casefold())
+capture_until("confirm-authentication", lambda text: "install " + package in text.casefold())
 tatami.send_key("ret")
 tatami.wait_until_succeeds("pgrep -f '[p]kexec'", timeout=WAIT)
 capture_until("tatami-authentication",

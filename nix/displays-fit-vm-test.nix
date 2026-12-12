@@ -3,6 +3,7 @@
 { pkgs, desktopsModule }:
 pkgs.testers.runNixOSTest {
   name = "tatami-displays-fit";
+  nodeDefaults = ./vm-explicit-display.nix;
   globalTimeout = 600;
   node.pkgsReadOnly = false;
   nodes.machine =

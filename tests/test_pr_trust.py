@@ -143,11 +143,12 @@ class TrustGate(unittest.TestCase):
 
 class RunnerAdmission(unittest.TestCase):
     def admitted(self, event, ref="refs/heads/main", repository=gate.REPOSITORY,
-                 workflow="bitemyapp/sekka/.github/workflows/pr.yml@refs/heads/main"):
+                 workflow="bitemyapp/sekka/.github/workflows/pr.yml@refs/heads/main",
+                 system="x86_64-linux"):
         env = {**os.environ, "GITHUB_REPOSITORY": repository, "GITHUB_REF": ref,
                "GITHUB_EVENT_NAME": event, "GITHUB_WORKFLOW_REF": workflow}
-        return subprocess.run(["bash", "-c", 'source "$1"; sekka_runner_admitted',
-                               "admission-test", str(ROOT / "scripts/runner-admission.sh")],
+        return subprocess.run(["bash", "-c", 'source "$1"; sekka_runner_admitted "$2"',
+                               "admission-test", str(ROOT / "scripts/runner-admission.sh"), system],
                               env=env, check=False).returncode == 0
 
     def test_existing_main_workflows_remain_admitted(self):
@@ -173,6 +174,43 @@ class RunnerAdmission(unittest.TestCase):
                     self.assertTrue(self.admitted(event, workflow=
                         f"bitemyapp/sekka/.github/workflows/{workflow}.yml@refs/heads/main"))
             self.assertFalse(self.admitted(event, repository="other/sekka"))
+
+    def test_arm_runner_builds_the_iso_only_by_hand_from_main(self):
+        arm = "aarch64-linux"
+        path = "bitemyapp/sekka/.github/workflows/iso.yml@"
+        main = "refs/heads/main"
+        self.assertTrue(self.admitted("workflow_dispatch", main, workflow=path + main, system=arm))
+        for event in ["push", "schedule", "pull_request", "pull_request_target", "workflow_run", ""]:
+            self.assertFalse(self.admitted(event, main, workflow=path + main, system=arm))
+        for workflow in ["cache", "nightly", "release", "aizome"]:
+            self.assertFalse(self.admitted("workflow_dispatch", main,
+                                           workflow=f"bitemyapp/sekka/.github/workflows/{workflow}.yml@{main}",
+                                           system=arm))
+        # No other branch, the former porting branch included, brings its
+        # own workflow file to the QN10, whichever file it claims to run.
+        for ref in ["refs/heads/codex/aarch64-install-iso", "refs/heads/fork", "refs/heads/nightly"]:
+            for event in ["push", "workflow_dispatch"]:
+                with self.subTest(ref=ref, event=event):
+                    self.assertFalse(self.admitted(event, ref, workflow=path + ref, system=arm))
+                    self.assertFalse(self.admitted(event, ref, workflow=path + main, system=arm))
+                    self.assertFalse(self.admitted(event, ref, workflow=path + ref))
+
+    def test_arm_runner_admits_main_trust_workflow_for_pr_and_manual_checks(self):
+        arm = "aarch64-linux"
+        for event in ["pull_request_target", "workflow_dispatch"]:
+            with self.subTest(event=event):
+                self.assertTrue(self.admitted(event, system=arm))
+                self.assertFalse(self.admitted(event, system=arm, repository="other/sekka"))
+                for ref in ["refs/pull/233/merge", "refs/heads/codex/aarch64-install-iso", "refs/heads/nightly"]:
+                    self.assertFalse(self.admitted(event, ref=ref, system=arm))
+                    self.assertFalse(self.admitted(event, ref=ref, system=arm,
+                                                   workflow=f"bitemyapp/sekka/.github/workflows/pr.yml@{ref}"))
+                for workflow in ["", "other/sekka/.github/workflows/pr.yml@refs/heads/main",
+                                 "bitemyapp/sekka/.github/workflows/other.yml@refs/heads/main",
+                                 "bitemyapp/sekka/.github/workflows/pr.yml@refs/heads/codex/aarch64-install-iso"]:
+                    self.assertFalse(self.admitted(event, system=arm, workflow=workflow))
+        for event in ["pull_request", "push", "schedule", "workflow_run", "issue_comment", ""]:
+            self.assertFalse(self.admitted(event, system=arm))
 
 
 if __name__ == "__main__":

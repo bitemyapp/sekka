@@ -28,7 +28,7 @@ let
         extra
       ];
     }).config;
-  # As the media and most installed systems are.
+  # Any system whose owner allows unfree software.
   on = alone { nixpkgs.config.allowUnfree = true; };
   # As the systems the binary cache publishes are.
   free = alone { nixpkgs.config.allowUnfree = false; };
@@ -42,6 +42,7 @@ let
   published =
     (import ./reference-systems.nix {
       inherit inputs applicationCatalog;
+      system = pkgs.stdenv.hostPlatform.system;
       desktops = [ "aizome" ];
       redistributable = true;
     }).systems.aizome.config;
@@ -69,7 +70,7 @@ let
   summary = config: {
     chanoma = hasChanoma config;
     browsers = browsers config;
-    unfree = config.nixpkgs.config.allowUnfree;
+    unfree = config.nixpkgs.config.allowUnfree or false;
     pairsAgain = (bluetooth config).JustWorksRepairing or null;
   };
 in
@@ -112,15 +113,22 @@ assert !hasChanoma off && browsers off == [ ];
 assert !(bluetooth off ? JustWorksRepairing) && !(bluetooth off ? FastConnectable);
 assert off.services.openssh.settings.DenyUsers == null;
 assert builtins.elem "aizome-tv-kiosk" off.services.openssh.settings.DenyGroups;
-# The live media and the installed system it carries are as the module
-# alone is.
-assert installer.config.nixpkgs.config.allowUnfree && media.nixpkgs.config.allowUnfree;
-assert hasChanoma installer.config && browsers installer.config == [ "google-chrome" ];
-assert hasChanoma media && browsers media == [ "google-chrome" ];
+# ARM media and its installed system permit only redistributable software.
+assert builtins.all
+  (
+    config:
+    hasChanoma config
+    && (config.nixpkgs.config.allowUnfree or false) == pkgs.stdenv.hostPlatform.isx86_64
+    && browsers config == lib.optional pkgs.stdenv.hostPlatform.isx86_64 "google-chrome"
+  )
+  [
+    installer.config
+    media
+  ];
 assert (bluetooth media).JustWorksRepairing == "always" && (bluetooth media).FastConnectable;
 # The published system allows only redistributable unfree packages:
 # Chanoma with both cores, which no other cache has, and no Chrome.
-assert !published.nixpkgs.config.allowUnfree;
+assert !(published.nixpkgs.config.allowUnfree or false);
 assert hasChanoma published;
 assert published.programs.aizome.chanoma.browser == null && browsers published == [ ];
 assert unfreeCores published == unfreeCores on;

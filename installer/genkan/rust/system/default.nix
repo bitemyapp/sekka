@@ -9,6 +9,7 @@
 {
   environment.systemPackages = [ pkgs.file ];
   imports = [
+    ../../../../modules/aarch64-boards.nix
     ../../../../modules/cargo-geiger-fix.nix
     ../../../../modules/discord-fix.nix
     ./binary-cache.nix

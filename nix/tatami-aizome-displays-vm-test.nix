@@ -65,6 +65,7 @@ let
 in
 pkgs.testers.runNixOSTest {
   name = "sekka-tatami-aizome-displays";
+  nodeDefaults = ./vm-explicit-display.nix;
   globalTimeout = 1800;
   node.pkgsReadOnly = false;
   nodes.machine =
@@ -199,6 +200,8 @@ pkgs.testers.runNixOSTest {
     machine.start()
     machine.wait_for_unit("display-manager.service")
     machine.succeed("grep -q connected /sys/class/drm/card*-Virtual-2/status")
+    # Both connectors must belong to the fixture's one GPU.
+    machine.succeed('set -- /sys/bus/virtio/drivers/virtio_gpu/virtio[0-9]*; test -d "$1" && test "$#" = 1')
     machine.succeed("su - demo -c 'install -Dm644 /etc/test/aizome-settings.toml ~/.config/aizome/settings.toml'")
 
     with subtest("Aizome shows the second display as Settings keeps it"):

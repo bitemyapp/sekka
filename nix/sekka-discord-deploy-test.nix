@@ -179,9 +179,9 @@ let
       cat > $out/flake.nix <<'EOF'
       {
         outputs = { self }: {
-          packages.x86_64-linux.sekka-discord = derivation {
+          packages.${pkgs.stdenv.hostPlatform.system}.sekka-discord = derivation {
             name = "sekka-discord-${version}";
-            system = "x86_64-linux";
+            system = "${pkgs.stdenv.hostPlatform.system}";
             builder = "/bin/busybox";
             args = [ "sh" "-c" "/bin/busybox mkdir -p $out/bin && /bin/busybox cp ''${self}/bin/* $out/bin/" ];
           };

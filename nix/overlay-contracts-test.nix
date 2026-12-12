@@ -31,7 +31,10 @@ let
   };
   overlayNames = builtins.attrNames (composed overlaidPkgs upstreamPkgs);
   checkedNames = lib.unique (
-    builtins.filter (name: upstreamPkgs ? ${name} && overlaidPkgs ? ${name}) (
+    builtins.filter (name:
+      upstreamPkgs ? ${name} && overlaidPkgs ? ${name}
+      && lib.meta.availableOn pkgs.stdenv.hostPlatform upstreamPkgs.${name}
+    ) (
       overlayNames ++ extraPackages
     )
   );

@@ -19,6 +19,7 @@ let
 in
 pkgs.testers.runNixOSTest {
   name = "tatami-network-dns";
+  nodeDefaults = ./vm-explicit-display.nix;
   globalTimeout = 900;
   node.pkgsReadOnly = false;
   nodes.machine = { ... }: {

@@ -34,7 +34,10 @@ pkgs.rustPlatform.buildRustPackage {
   meta = {
     description = "Discord notifications for the Sekka GitHub repository";
     license = pkgs.lib.licenses.asl20;
-    platforms = [ "x86_64-linux" ];
+    platforms = [
+      "x86_64-linux"
+      "aarch64-linux"
+    ];
     mainProgram = "sekka-discord";
   };
 }
