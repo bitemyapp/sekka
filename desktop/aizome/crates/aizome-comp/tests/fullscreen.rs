@@ -98,3 +98,95 @@ fn redundant_state_requests_still_receive_configure_replies() {
     let s = a.wait_seen("redundant set_fullscreen on same output", |s| s.configures > before);
     assert!(s.fullscreen && !s.maximized);
 }
+
+#[test]
+fn redundant_fullscreen_does_not_steal_focus() {
+    let c = Compositor::start(Options { outputs: &["1280x800@1"], ..Default::default() });
+    let a = c.client(Spec::new("fs.player", 0x2255aa));
+    let wa = c.wait_window("fs.player");
+    let _b = c.client(Spec::new("fs.other", 0xaa5522));
+    let wb = c.wait_window("fs.other");
+
+    a.send(Cmd::Fullscreen(true, Some(0)));
+    let s = a.wait_seen("entered fullscreen", |s| s.fullscreen && s.size == (1280, 800));
+    c.ok(aizome_ipc::Request::Focus { id: wb.id });
+    c.wait_windows("other focused", |ws| ws.iter().any(|w| w.id == wb.id && w.focused));
+
+    let before = a.seen().configures.max(s.configures);
+    a.send(Cmd::Fullscreen(true, None));
+    let s = a.wait_seen("redundant fullscreen reply", |s| s.configures > before);
+    assert!(s.fullscreen);
+    c.settle();
+    assert!(c.window("fs.other").unwrap().focused, "redundant set_fullscreen must not steal focus");
+    assert!(!c.window("fs.player").unwrap().focused);
+    assert_eq!(c.window("fs.player").unwrap().id, wa.id);
+}
+
+#[test]
+fn hidden_window_fullscreen_does_not_steal_focus() {
+    let c = Compositor::start(Options { outputs: &["1280x800@1"], ..Default::default() });
+    let a = c.client(Spec::new("hidden.fs", 0x2255aa));
+    let wa = c.wait_window("hidden.fs");
+    let _b = c.client(Spec::new("visible.win", 0xaa5522));
+    let wb = c.wait_window("visible.win");
+
+    c.ok(aizome_ipc::Request::Minimise { id: Some(wa.id) });
+    c.wait_windows("minimised and visible focused", |ws| {
+        ws.iter().any(|w| w.id == wa.id && w.minimised) && ws.iter().any(|w| w.id == wb.id && w.focused)
+    });
+
+    let before = a.seen().configures;
+    a.send(Cmd::Fullscreen(true, Some(0)));
+    a.wait_seen("minimised window received fullscreen configure", |s| s.configures > before && s.fullscreen);
+    c.settle();
+    assert!(c.window("visible.win").unwrap().focused, "minimised window fullscreen must not steal focus");
+    assert!(!c.window("hidden.fs").unwrap().focused);
+}
+
+#[test]
+fn sticky_window_restores_tiled_placement_on_origin_output_after_cross_output_fullscreen() {
+    let c = Compositor::start(Options { outputs: &["1280x800@1", "1024x768@1"], ..Default::default() });
+    let a = c.client(Spec::new("sticky.video", 0x2255aa));
+    let wa = c.wait_window("sticky.video");
+    let filled_on_0 = Rect::new(1, 25, 1278, 774);
+
+    c.ok(aizome_ipc::Request::Sticky { id: Some(wa.id), state: Some(true) });
+    c.ok(aizome_ipc::Request::Fill { id: Some(wa.id), state: Some(true) });
+    a.wait_seen("filled on output 0", |s| s.maximized && s.size == (filled_on_0.w, filled_on_0.h));
+
+    a.send(Cmd::Fullscreen(true, Some(1)));
+    a.wait_seen("fullscreen on output 1", |s| s.fullscreen && s.size == (1024, 768));
+    c.wait_windows("on output 1", |ws| ws[0].geometry == Rect::new(1280, 0, 1024, 768));
+
+    a.send(Cmd::Fullscreen(false, None));
+    a.wait_seen("restored fill on output 0", |s| {
+        s.maximized && !s.fullscreen && s.size == (filled_on_0.w, filled_on_0.h)
+    });
+    let ws = c.wait_windows("ipc filled on output 0", |ws| ws[0].fill && !ws[0].fullscreen);
+    assert_eq!(ws[0].geometry, filled_on_0);
+}
+
+#[test]
+fn fill_from_fullscreen_keeps_decoration_insets_and_ignores_unset_maximized() {
+    let c = Compositor::start(Options { outputs: &["1280x800@1"], ..Default::default() });
+    let a = c.client(Spec::new("fs.fill", 0x2255aa));
+    let wa = c.wait_window("fs.fill");
+    let filled = Rect::new(1, 25, 1278, 774);
+
+    c.ok(aizome_ipc::Request::Fill { id: Some(wa.id), state: Some(true) });
+    a.wait_seen("filled", |s| s.maximized && s.size == (filled.w, filled.h));
+    a.send(Cmd::Fullscreen(true, None));
+    let s = a.wait_seen("fullscreen", |s| s.fullscreen && !s.maximized && s.size == (1280, 800));
+
+    // Client unset_maximized while fullscreen must receive a reply and stay fullscreen.
+    let before = s.configures;
+    a.send(Cmd::Maximize(false));
+    let s = a.wait_seen("unset_maximized reply while fullscreen", |s| s.configures > before);
+    assert!(s.fullscreen && !s.maximized);
+
+    // Direct transition from Fullscreen to Fill must use non-fullscreen decoration insets.
+    c.ok(aizome_ipc::Request::Fill { id: Some(wa.id), state: Some(true) });
+    a.wait_seen("filled from fullscreen", |s| s.maximized && !s.fullscreen && s.size == (filled.w, filled.h));
+    let ws = c.wait_windows("ipc filled with insets", |ws| ws[0].fill && !ws[0].fullscreen);
+    assert_eq!(ws[0].geometry, filled);
+}

@@ -261,8 +261,7 @@ impl Actions for State {
             if let Some(w) = l.wm.get_mut(m)
                 && w.placement != Placement::Free
             {
-                w.placement = Placement::Free;
-                w.restore = None;
+                w.clear_placement();
             }
             l.invalidate_resize(m);
             l.window_changed(m);
@@ -288,8 +287,7 @@ impl Actions for State {
         let members = self.lg.m().wm.set_rect(id, rect);
         for m in members {
             if let Some(w) = self.lg.m().wm.get_mut(m) {
-                w.placement = Placement::Free;
-                w.restore = None;
+                w.clear_placement();
             }
             self.lg.m().invalidate_resize(m);
             self.request_size(m, rect.w, rect.h);
@@ -555,13 +553,37 @@ impl Actions for State {
         }
     }
 
+    /// Work area (excluding menu bar and Deskbar) and framed decoration insets
+    /// for laying out `id` in a non-fullscreen state (`Fill`, `Split`, or
+    /// restored `Free`).
+    ///
+    /// Insets always come from the framed (non-fullscreen) decoration mode of
+    /// the group's showing tab (`g.active`), so transitioning out of fullscreen
+    /// never uses zero fullscreen insets or an inactive tab's decoration mode.
     fn usable_for(&self, id: WinId) -> (Rect, crate::wm::Insets) {
         let l = self.lg.r();
-        let rect = l.wm.get(id).map(|w| w.rect).unwrap_or_default();
-        // Filling and splitting leave the Deskbar clear, on the window's
-        // display.
-        let usable = window_output(self, id).map(|o| window_area(&self.az, &o)).unwrap_or(rect);
-        (usable, l.insets_for(id))
+        let Some(w) = l.wm.get(id) else {
+            return (Rect::default(), crate::decor::insets(true));
+        };
+        let output = match (w.fullscreen(), w.sticky) {
+            // Not fullscreen: use whichever display the window currently shows on.
+            (false, _) => window_output(self, id),
+            // Sticky + fullscreen: `w.rect` may be on another display, so prefer
+            // the origin display from `w.restore`.
+            (true, true) => w.restore.and_then(|r| self.az.output_for_rect(r)).or_else(|| window_output(self, id)),
+            // Non-sticky + fullscreen: prefer its Desk's current display if visible,
+            // else the origin display from `w.restore` (when the Desk is hidden).
+            (true, false) => {
+                l.wm.screen_of(id)
+                    .and_then(|s| self.az.output_by_name(&s.output))
+                    .or_else(|| w.restore.and_then(|r| self.az.output_for_rect(r)))
+                    .or_else(|| window_output(self, id))
+            }
+        };
+        let usable = output.map(|o| window_area(&self.az, &o)).unwrap_or(w.rect);
+        let active = l.wm.group_of(id).map(|g| g.active).unwrap_or(id);
+        let insets = crate::decor::insets(l.wm.get(active).is_none_or(|w| w.ssd));
+        (usable, insets)
     }
 
     fn request_size(&mut self, id: WinId, w: i32, h: i32) {
@@ -1078,22 +1100,49 @@ fn auto_focus_window(st: &mut State, id: WinId) {
 /// free geometry that will be restored on exit. Client-initiated fullscreen
 /// requests must not steal focus from an active floating auth prompt, whereas
 /// explicit user/IPC fullscreen requests keep their normal focus behavior.
+/// When `on` is None, we toggle fullscreen.
 fn set_fullscreen_on(st: &mut State, id: WinId, on: Option<bool>, output: Option<Output>, client_initiated: bool) {
     let Some(w) = st.lg.r().wm.get(id) else { return };
-    let rect = w.rect;
-    let out = output
-        .filter(|o| st.az.outputs.contains(o))
-        .or_else(|| st.az.output_for_rect(rect))
-        .map(|o| st.az.output_rect(&o))
-        .unwrap_or(rect);
-    if let Some(new) = st.lg.m().wm.set_fullscreen(id, on, out) {
-        after_placement(st, id, Some(rect), new);
-        if st.lg.r().wm.get(id).is_some_and(|w| w.fullscreen()) {
-            if !client_initiated {
-                st.focus_window(Some(id));
-            } else if st.lg.r().wm.should_auto_focus(id) {
-                auto_focus_window(st, id);
-            }
+    let old_rect = w.rect;
+    let was_fullscreen = w.fullscreen();
+    let want_fullscreen = on.unwrap_or(!was_fullscreen);
+
+    let new_rect = match (was_fullscreen, want_fullscreen) {
+        // Already not fullscreen: no-op.
+        (false, false) => return,
+        // Entering fullscreen: use explicit output or the window's Desk display.
+        (false, true) => {
+            let out = output
+                .filter(|o| st.az.outputs.contains(o))
+                .or_else(|| window_output(st, id))
+                .map(|o| st.az.output_rect(&o))
+                .unwrap_or(old_rect);
+            st.lg.m().wm.set_fullscreen(id, Some(true), out, Rect::default(), crate::wm::Insets::default())
+        }
+        // Already fullscreen: move only if targeting another output (same output is a no-op).
+        (true, true) => {
+            let out = output
+                .filter(|o| st.az.outputs.contains(o))
+                .or_else(|| st.az.output_for_rect(old_rect))
+                .map(|o| st.az.output_rect(&o))
+                .unwrap_or(old_rect);
+            st.lg.m().wm.set_fullscreen(id, Some(true), out, Rect::default(), crate::wm::Insets::default())
+        }
+        // Leaving fullscreen: restore prior tiled placement on the origin display, or Free.
+        (true, false) => {
+            let (usable, insets) = st.usable_for(id);
+            st.lg.m().wm.set_fullscreen(id, Some(false), old_rect, usable, insets)
+        }
+    };
+
+    let Some(new_rect) = new_rect else { return };
+    after_placement(st, id, Some(old_rect), new_rect);
+
+    if want_fullscreen && st.lg.r().wm.is_shown(id) {
+        if !client_initiated {
+            st.focus_window(Some(id));
+        } else if st.lg.r().wm.should_auto_focus(id) {
+            auto_focus_window(st, id);
         }
     }
 }
@@ -1346,8 +1395,8 @@ pub fn toplevel_request(st: &mut State, id: WinId, req: ToplevelRequest) {
                     }
                     if w.placement != Placement::Free {
                         let old_rect = w.rect;
-                        let restored = w.restore.take().unwrap_or(old_rect);
-                        w.placement = Placement::Free;
+                        let restored = w.restore.unwrap_or(old_rect);
+                        w.clear_placement();
                         w.rect = restored;
                         demoted_placement = Some((old_rect, restored));
                     }
@@ -1444,16 +1493,11 @@ pub fn refit_placed_windows(st: &mut State, output: &Output) {
         let Some(w) = l.wm.get(id) else { continue };
         let insets = l.insets_for(id);
         let placement = w.placement;
-        let area = match placement {
-            Placement::SplitLeft => Rect::new(usable.x, usable.y, usable.w / 2, usable.h),
-            Placement::SplitRight => Rect::new(usable.x + usable.w / 2, usable.y, usable.w - usable.w / 2, usable.h),
-            _ => usable,
-        };
         let old = w.rect;
         let r = match placement {
             Placement::Free => crate::wm::fit_into(old, usable, insets),
             Placement::Fullscreen => out_rect,
-            _ => area.inset(insets),
+            p => p.placed_rect(usable, insets).unwrap(),
         };
         let is_placed = !matches!(placement, Placement::Free | Placement::Fullscreen);
         let target_unchanged = is_placed && l.wins.get(&id).and_then(|d| d.placed_target) == Some(r);

@@ -31,6 +31,23 @@ pub enum Placement {
     Fullscreen,
 }
 
+impl Placement {
+    /// Content rectangle for a tiled placement (`Fill`, `SplitLeft`,
+    /// `SplitRight`) inside `usable` with decoration `insets`.
+    pub fn placed_rect(self, usable: Rect, insets: Insets) -> Option<Rect> {
+        let area = match self {
+            Placement::Fill => usable,
+            Placement::SplitLeft => Rect::new(usable.x, usable.y, usable.w / 2, usable.h),
+            Placement::SplitRight => {
+                let half = usable.w / 2;
+                Rect::new(usable.x + half, usable.y, usable.w - half, usable.h)
+            }
+            Placement::Free | Placement::Fullscreen => return None,
+        };
+        Some(area.inset(insets))
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Side {
     Left,
@@ -78,6 +95,9 @@ pub struct Win {
     pub placement: Placement,
     /// The free rectangle to return to from fill, split or full screen.
     pub restore: Option<Rect>,
+    /// The tiled placement (`Fill`, `SplitLeft`, `SplitRight`) to return to
+    /// when leaving full screen.
+    pub pre_fullscreen: Option<Placement>,
     pub minimised: bool,
     /// Its app is hidden (❖H).
     pub hidden: bool,
@@ -154,6 +174,13 @@ impl Win {
     }
     pub fn fill(&self) -> bool {
         self.placement == Placement::Fill
+    }
+    /// Resets placement state to `Placement::Free`, clearing saved restore
+    /// geometry and pre-fullscreen placement.
+    pub fn clear_placement(&mut self) {
+        self.placement = Placement::Free;
+        self.restore = None;
+        self.pre_fullscreen = None;
     }
     /// Whether it opens where and as large as its app's last window was,
     /// and leaves its own place for the app's next one: an app's ordinary
@@ -363,6 +390,7 @@ impl Model {
                 rect,
                 placement: Placement::Free,
                 restore: None,
+                pre_fullscreen: None,
                 minimised: false,
                 hidden: false,
                 urgent: false,
@@ -853,58 +881,84 @@ impl Model {
         }
     }
 
-    /// Fill on or off (`None` toggles). Returns the window's new rect.
+    /// Fill on or off (`None` toggles). Returns the window's new rect, or
+    /// `None` if nothing changed.
     pub fn set_fill(&mut self, id: WinId, on: Option<bool>, usable: Rect, insets: Insets) -> Option<Rect> {
-        self.generation += 1;
         let w = self.wins.get(&id)?;
-        let on = on.unwrap_or(w.placement != Placement::Fill);
-        self.set_placement(id, if on { Placement::Fill } else { Placement::Free }, usable.inset(insets))
+        let on = on.unwrap_or(!w.fill());
+        if !on && !w.fill() {
+            return None;
+        }
+        let rect = if on { Placement::Fill.placed_rect(usable, insets).unwrap() } else { Rect::default() };
+        self.set_placement(id, if on { Placement::Fill } else { Placement::Free }, rect)
     }
 
     /// Split to one side (again on the same side goes back).
     pub fn set_split(&mut self, id: WinId, side: Side, usable: Rect, insets: Insets) -> Option<Rect> {
-        self.generation += 1;
         let w = self.wins.get(&id)?;
         let want = match side {
             Side::Left => Placement::SplitLeft,
             Side::Right => Placement::SplitRight,
         };
-        let half = usable.w / 2;
-        let area = match side {
-            Side::Left => Rect::new(usable.x, usable.y, half, usable.h),
-            Side::Right => Rect::new(usable.x + half, usable.y, usable.w - half, usable.h),
-        };
         if w.placement == want {
             return self.set_placement(id, Placement::Free, Rect::default());
         }
-        self.set_placement(id, want, area.inset(insets))
+        self.set_placement(id, want, want.placed_rect(usable, insets).unwrap())
     }
 
-    /// Full screen on or off (`None` toggles), covering `output`.
-    pub fn set_fullscreen(&mut self, id: WinId, on: Option<bool>, output: Rect) -> Option<Rect> {
-        self.generation += 1;
+    /// Full screen on or off (`None` toggles), covering `output`. Leaving full
+    /// screen returns to the placement the window had before (`Fill`,
+    /// `SplitLeft`, `SplitRight` inside `usable` with `insets`, or `Free`).
+    /// Returns `None` if nothing changed.
+    pub fn set_fullscreen(
+        &mut self,
+        id: WinId,
+        on: Option<bool>,
+        output: Rect,
+        usable: Rect,
+        insets: Insets,
+    ) -> Option<Rect> {
         let w = self.wins.get(&id)?;
         let on = on.unwrap_or(!w.fullscreen());
-        self.set_placement(id, if on { Placement::Fullscreen } else { Placement::Free }, output)
+        if on {
+            self.set_placement(id, Placement::Fullscreen, output)
+        } else if !w.fullscreen() {
+            None
+        } else {
+            let (target, rect) = w
+                .pre_fullscreen
+                .and_then(|p| p.placed_rect(usable, insets).map(|r| (p, r)))
+                .unwrap_or((Placement::Free, Rect::default()));
+            self.set_placement(id, target, rect)
+        }
     }
 
     /// Moves a window (with its group) into a placement, remembering the
-    /// free rect; `Free` goes back to it.
+    /// free rect; `Free` goes back to it. Returns `None` if nothing changed.
     pub fn set_placement(&mut self, id: WinId, placement: Placement, rect: Rect) -> Option<Rect> {
-        self.generation += 1;
-        let members = self.group_members(id);
         let w = self.wins.get(&id)?;
         if w.placement == placement
-            && placement != Placement::Free
-            && !(placement == Placement::Fullscreen && w.rect != rect)
+            && (placement == Placement::Free || placement != Placement::Fullscreen || w.rect == rect)
         {
-            return Some(w.rect);
+            return None;
         }
         let new_rect = if placement == Placement::Free { w.restore.unwrap_or(w.rect) } else { rect };
         let restore = if w.placement == Placement::Free { Some(w.rect) } else { w.restore };
+        let pre_fullscreen = if placement == Placement::Fullscreen {
+            if w.placement == Placement::Fullscreen {
+                w.pre_fullscreen
+            } else {
+                (w.placement != Placement::Free).then_some(w.placement)
+            }
+        } else {
+            None
+        };
+        let members = self.group_members(id);
+        self.generation += 1;
         for m in members {
             if let Some(w) = self.wins.get_mut(&m) {
                 w.restore = if placement == Placement::Free { None } else { restore };
+                w.pre_fullscreen = pre_fullscreen;
                 w.placement = placement;
                 w.rect = new_rect;
                 w.home = None;
@@ -999,9 +1053,9 @@ impl Model {
                 g
             }
         };
-        let (rect, desk, sticky, placement, restore, offset, frame, home) = {
+        let (rect, desk, sticky, placement, restore, pre_fullscreen, offset, frame, home) = {
             let w = &self.wins[&a];
-            (w.rect, w.desk, w.sticky, w.placement, w.restore, w.tab_offset, w.frame, w.home)
+            (w.rect, w.desk, w.sticky, w.placement, w.restore, w.pre_fullscreen, w.tab_offset, w.frame, w.home)
         };
         for m in &incoming {
             let w = self.wins.get_mut(m).unwrap();
@@ -1011,6 +1065,7 @@ impl Model {
             w.sticky = sticky;
             w.placement = placement;
             w.restore = restore;
+            w.pre_fullscreen = pre_fullscreen;
             w.tab_offset = offset;
             w.minimised = false;
             w.frame = frame;
@@ -1394,10 +1449,8 @@ impl Model {
                     w.restore = home.restore.map(place);
                     w.rect = match w.placement {
                         Placement::Free => place(home.rect),
-                        Placement::Fill => a.inset(insets),
-                        Placement::SplitLeft => Rect::new(a.x, a.y, a.w / 2, a.h).inset(insets),
-                        Placement::SplitRight => Rect::new(a.x + a.w / 2, a.y, a.w - a.w / 2, a.h).inset(insets),
                         Placement::Fullscreen => s.rect,
+                        p => p.placed_rect(a, insets).unwrap(),
                     };
                     // Back where it was laid out: nothing more to keep.
                     w.home = (home.frame != s.usable).then_some(home);
