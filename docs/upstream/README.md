@@ -15,6 +15,7 @@ Smithay it works around each bug in its own code instead;
 
 | Project | Patch | What it fixes | Upstream |
 | --- | --- | --- | --- |
+| GRUB | [xfs-btree-bounds](grub/xfs-btree-bounds.md) | XFS B-tree and inline-extent bounds checks comparing against `node->data` instead of the inode or leaf buffer (`#520`) | Ready to submit to `grub-devel`; affects GRUB 2.14 and upstream `master` (2026-12-11) |
 | Plymouth | [keyboard-removal](plymouth/keyboard-removal.md) | A crash when the GPU's driver takes over, from a keyboard Plymouth had freed | In review since 2026-10-25: [plymouth!519](https://gitlab.freedesktop.org/plymouth/plymouth/-/merge_requests/519) |
 | Plymouth | [console-owner](plymouth/console-owner.md) | Nothing typed reaching Plymouth after the GPU's driver takes over, Esc included | In review since 2026-10-25: [plymouth!520](https://gitlab.freedesktop.org/plymouth/plymouth/-/merge_requests/520) |
 | Plymouth | [abandoned-prompts](plymouth/abandoned-prompts.md) | A question left on the splash after whoever asked it has gone | Not sent: fixed differently on Plymouth's `main` (2026-10-25) |
