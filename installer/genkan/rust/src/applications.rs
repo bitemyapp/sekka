@@ -120,6 +120,19 @@ mod tests {
     }
 
     #[test]
+    fn download_only_discord_phoenix_requires_proprietary_consent() {
+        assert!(ApplicationSelection::parse(vec!["discord-phoenix".into()], false).is_err());
+        let selection = ApplicationSelection::parse(vec!["discord-phoenix".into()], true).unwrap();
+        assert_eq!(selection.ids(), ["discord-phoenix"]);
+        let app = selection.selected()[0];
+        assert!(app.unfree);
+        assert!(!app.preload);
+        assert_eq!(app.source.as_deref(), Some("sekka"));
+        assert_eq!(app.platforms, ["x86_64-linux"]);
+        assert!(!default_selection().contains(&"discord-phoenix".to_string()));
+    }
+
+    #[test]
     fn catalog_has_unique_ids_and_valid_dependencies() {
         let ids: BTreeSet<_> = catalog().iter().map(|app| app.id.as_str()).collect();
         assert_eq!(ids.len(), catalog().len());
