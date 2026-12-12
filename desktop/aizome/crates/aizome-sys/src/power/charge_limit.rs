@@ -9,7 +9,10 @@
 //! thresholds across reboots.
 
 use std::collections::BTreeMap;
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 
@@ -219,6 +222,25 @@ pub fn helper_args(battery: &str, start: Option<u8>, end: u8) -> Vec<String> {
     args
 }
 
+/// One line sent to `aizome-charge-limit session`.
+pub fn session_command(battery: &str, start: Option<u8>, end: u8) -> String {
+    helper_args(battery, start, end).join(" ")
+}
+
+/// Parse one reply line from `aizome-charge-limit session`.
+pub fn parse_session_reply(line: &str) -> Result<()> {
+    let trimmed = line.trim();
+    if trimmed == "ok" {
+        Ok(())
+    } else if let Some(msg) = trimmed.strip_prefix("err ") {
+        Err(Error::Failed(msg.trim().to_owned()))
+    } else if trimmed == "err" {
+        Err(Error::Failed("charge-limit helper failed".into()))
+    } else {
+        Err(Error::Failed(format!("unexpected helper reply: {trimmed}")))
+    }
+}
+
 /// Where the helper lives: `../libexec` beside this executable in Aizome's
 /// package (the path its polkit action names), or the same directory in a
 /// Cargo build.
@@ -231,7 +253,127 @@ fn helper() -> Option<PathBuf> {
         .and_then(|p| p.canonicalize().ok())
 }
 
-/// Ask `aizome-charge-limit` through pkexec to set `battery`'s thresholds.
+fn pkexec_path() -> &'static Path {
+    let wrapper = Path::new("/run/wrappers/bin/pkexec");
+    if wrapper.exists() { wrapper } else { Path::new("pkexec") }
+}
+
+fn map_pkexec_exit(code: Option<i32>, stderr: String) -> Error {
+    match code {
+        Some(126) => Error::Cancelled,
+        Some(127) => Error::NotAuthorized(if stderr.is_empty() {
+            "Not allowed to change the battery charge limit".into()
+        } else {
+            stderr
+        }),
+        _ => Error::Failed(if stderr.is_empty() { "charge-limit helper exited unexpectedly".into() } else { stderr }),
+    }
+}
+
+struct LiveSession {
+    child: Child,
+    stdin: Option<ChildStdin>,
+    stdout: BufReader<ChildStdout>,
+}
+
+impl LiveSession {
+    fn spawn(helper: &Path) -> Result<LiveSession> {
+        let mut child = Command::new(pkexec_path())
+            .arg("--disable-internal-agent")
+            .arg(helper)
+            .arg("session")
+            .env_remove("SHELL")
+            .env("LC_ALL", "C")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| Error::Unavailable(format!("pkexec: {e}")))?;
+
+        let stdin = child.stdin.take().ok_or_else(|| Error::Failed("missing helper stdin".into()))?;
+        let stdout = child.stdout.take().ok_or_else(|| Error::Failed("missing helper stdout".into()))?;
+        let mut stdout = BufReader::new(stdout);
+
+        let mut banner = String::new();
+        let n = stdout.read_line(&mut banner).map_err(|e| Error::Failed(e.to_string()))?;
+        if n > 0 && banner.trim() == "ready" {
+            return Ok(LiveSession { child, stdin: Some(stdin), stdout });
+        }
+
+        drop(stdin);
+        let mut stderr = String::new();
+        if let Some(mut err) = child.stderr.take() {
+            let _ = err.read_to_string(&mut stderr);
+        }
+        let status = child.wait().map_err(|e| Error::Failed(e.to_string()))?;
+        Err(map_pkexec_exit(status.code(), stderr.trim().to_owned()))
+    }
+
+    fn send(&mut self, line: &str) -> std::result::Result<Result<()>, ()> {
+        let Some(stdin) = self.stdin.as_mut() else { return Err(()) };
+        if writeln!(stdin, "{line}").is_err() || stdin.flush().is_err() {
+            return Err(());
+        }
+        let mut reply = String::new();
+        match self.stdout.read_line(&mut reply) {
+            Ok(0) | Err(_) => Err(()),
+            Ok(_) => Ok(parse_session_reply(&reply)),
+        }
+    }
+}
+
+impl Drop for LiveSession {
+    fn drop(&mut self) {
+        // Closing stdin tells `aizome-charge-limit session` to exit cleanly.
+        self.stdin.take();
+        let _ = self.child.wait();
+    }
+}
+
+/// Keeps one `pkexec aizome-charge-limit session` alive while Settings is open
+/// so adjusting the slider/stepper doesn't re-prompt for a password on every
+/// change. Ends cleanly when dropped.
+#[derive(Default)]
+pub struct ChargeLimitSession {
+    live: Mutex<Option<LiveSession>>,
+}
+
+impl ChargeLimitSession {
+    pub fn new() -> Arc<ChargeLimitSession> {
+        Arc::new(ChargeLimitSession::default())
+    }
+
+    /// Apply `battery`'s thresholds, starting the helper session on the first call.
+    pub fn set_limit(self: &Arc<Self>, wake: &Wake, battery: &str, start: Option<u8>, end: u8) -> Task<()> {
+        if !valid_battery_name(battery) {
+            return Task::ready(Err(Error::InvalidArgument(format!("Invalid battery name: {battery}"))));
+        }
+        if let Err(e) = check_thresholds(start, end) {
+            return Task::ready(Err(e));
+        }
+        let Some(helper) = helper() else {
+            return Task::ready(Err(Error::Unavailable(format!("{HELPER} isn't installed"))));
+        };
+        let cmd = session_command(battery, start, end);
+        let session = Arc::clone(self);
+        Task::spawn("charge-limit", wake, move || {
+            let mut guard = session.live.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(live) = guard.as_mut() {
+                if let Ok(result) = live.send(&cmd) {
+                    return result;
+                }
+                // Existing helper exited; fall through and start a fresh session once.
+                *guard = None;
+            }
+            let mut live = LiveSession::spawn(&helper)?;
+            let result = live.send(&cmd).unwrap_or_else(|()| Err(Error::Failed("charge-limit helper exited".into())));
+            *guard = Some(live);
+            result
+        })
+    }
+}
+
+/// Ask `aizome-charge-limit` through pkexec for a single one-shot `set`.
 pub fn set_limit(wake: &Wake, battery: &str, start: Option<u8>, end: u8) -> Task<()> {
     if !valid_battery_name(battery) {
         return Task::ready(Err(Error::InvalidArgument(format!("Invalid battery name: {battery}"))));
@@ -244,29 +386,21 @@ pub fn set_limit(wake: &Wake, battery: &str, start: Option<u8>, end: u8) -> Task
     };
     let args = helper_args(battery, start, end);
     Task::spawn("charge-limit", wake, move || {
-        let wrapper = Path::new("/run/wrappers/bin/pkexec");
-        let pkexec = if wrapper.exists() { wrapper } else { Path::new("pkexec") };
-        let out = std::process::Command::new(pkexec)
+        let out = Command::new(pkexec_path())
             .arg("--disable-internal-agent")
             .arg(helper)
             .args(&args)
             .env_remove("SHELL")
             .env("LC_ALL", "C")
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::piped())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
             .output()
             .map_err(|e| Error::Unavailable(format!("pkexec: {e}")))?;
         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
         match out.status.code() {
             Some(0) => Ok(()),
-            Some(126) => Err(Error::Cancelled),
-            Some(127) => Err(Error::NotAuthorized(if stderr.is_empty() {
-                "Not allowed to change the battery charge limit".into()
-            } else {
-                stderr
-            })),
-            _ => Err(Error::Failed(stderr)),
+            code => Err(map_pkexec_exit(code, stderr)),
         }
     })
 }
@@ -403,5 +537,9 @@ mod tests {
     fn helper_args_formats_with_and_without_start() {
         assert_eq!(helper_args("BAT1", None, 80), ["set", "BAT1", "80"]);
         assert_eq!(helper_args("BAT1", Some(75), 80), ["set", "BAT1", "80", "--start", "75"]);
+        assert_eq!(session_command("BAT1", Some(75), 80), "set BAT1 80 --start 75");
+        assert!(parse_session_reply("ok\n").is_ok());
+        assert_eq!(parse_session_reply("err bad limit\n"), Err(Error::Failed("bad limit".into())));
+        assert!(parse_session_reply("wat\n").is_err());
     }
 }

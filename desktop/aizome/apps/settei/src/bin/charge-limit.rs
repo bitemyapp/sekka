@@ -6,33 +6,38 @@
 //!   thresholds, write `/sys/class/power_supply/<battery>/charge_control_*`,
 //!   and update `/var/lib/aizome/charge-limit.toml` so the limit survives
 //!   reboot (removing the battery's entry when `end == 100`).
+//! - `session`: stay open while Settings is open, announcing `ready` on stdout
+//!   and handling line-delimited `set ...` requests (`ok` / `err <msg>`) until
+//!   stdin closes, so the user is only prompted once per session.
 //! - `restore`: read `/var/lib/aizome/charge-limit.toml` and apply every saved
 //!   battery limit whose sysfs control exists. Missing batteries are skipped so
 //!   boot never fails when hardware changes.
 
 use std::fs::File;
-use std::io::Write;
+use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 
 use aizome_sys::power::charge_limit::{self, STATE_PATH, SYSFS_ROOT, SavedLimits, SavedThreshold};
+
+const LOCK_PATH: &str = "/run/aizome-charge-limit.lock";
 
 fn main() {
     // SAFETY: geteuid has no preconditions.
     if unsafe { libc::geteuid() } != 0 {
         fail("this runs as root, through pkexec");
     }
-    let lock = File::options()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .open("/run/aizome-charge-limit.lock")
-        .unwrap_or_else(|e| fail(&e.to_string()));
-    lock.lock().unwrap_or_else(|e| fail(&e.to_string()));
 
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let result = dispatch(&args, Path::new(SYSFS_ROOT), Path::new(STATE_PATH));
+    let sysfs_root = Path::new(SYSFS_ROOT);
+    let state_path = Path::new(STATE_PATH);
+    let result = if matches!(args.as_slice(), [cmd] if cmd == "session") {
+        let stdin = std::io::stdin();
+        let stdout = std::io::stdout();
+        run_session(BufReader::new(stdin.lock()), stdout.lock(), sysfs_root, state_path, Some(Path::new(LOCK_PATH)))
+    } else {
+        with_lock(Some(Path::new(LOCK_PATH)), || dispatch(&args, sysfs_root, state_path))
+    };
     if let Err(e) = result {
         fail(&e);
     }
@@ -41,6 +46,62 @@ fn main() {
 fn fail(why: &str) -> ! {
     eprintln!("{why}");
     std::process::exit(1);
+}
+
+/// Serialize concurrent sysfs + state updates without holding the lock while
+/// a `session` waits idly for the next UI change.
+fn with_lock<T>(lock_path: Option<&Path>, f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    let _guard = match lock_path {
+        Some(path) => {
+            let file = File::options()
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .mode(0o600)
+                .open(path)
+                .map_err(|e| format!("{}: {e}", path.display()))?;
+            file.lock().map_err(|e| format!("{}: {e}", path.display()))?;
+            Some(file)
+        }
+        None => None,
+    };
+    f()
+}
+
+fn run_session(
+    mut input: impl BufRead,
+    mut output: impl Write,
+    sysfs_root: &Path,
+    state_path: &Path,
+    lock_path: Option<&Path>,
+) -> Result<(), String> {
+    writeln!(output, "ready").map_err(|e| e.to_string())?;
+    output.flush().map_err(|e| e.to_string())?;
+
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let n = input.read_line(&mut line).map_err(|e| e.to_string())?;
+        if n == 0 {
+            return Ok(());
+        }
+        let tokens: Vec<String> = line.split_whitespace().map(str::to_owned).collect();
+        if tokens.is_empty() {
+            continue;
+        }
+        let res = match tokens.first().map(String::as_str) {
+            Some("set") => with_lock(lock_path, || dispatch(&tokens, sysfs_root, state_path)),
+            _ => Err("usage: set <battery> <end> [--start <start>]".into()),
+        };
+        match res {
+            Ok(()) => writeln!(output, "ok").map_err(|e| e.to_string())?,
+            Err(e) => {
+                let single_line = e.replace(['\r', '\n'], " ");
+                writeln!(output, "err {single_line}").map_err(|e| e.to_string())?;
+            }
+        }
+        output.flush().map_err(|e| e.to_string())?;
+    }
 }
 
 fn dispatch(args: &[String], sysfs_root: &Path, state_path: &Path) -> Result<(), String> {
@@ -56,7 +117,7 @@ fn dispatch(args: &[String], sysfs_root: &Path, state_path: &Path) -> Result<(),
             set_limit(sysfs_root, state_path, battery, Some(start), end)
         }
         ["restore"] => restore_limits(sysfs_root, state_path),
-        _ => Err("usage: aizome-charge-limit set <battery> <end> [--start <start>] | restore".into()),
+        _ => Err("usage: aizome-charge-limit set <battery> <end> [--start <start>] | session | restore".into()),
     }
 }
 
@@ -114,6 +175,7 @@ fn write_state(path: &Path, saved: &SavedLimits) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Cursor;
     use std::path::PathBuf;
 
     fn temp_dir(tag: &str) -> PathBuf {
@@ -153,6 +215,32 @@ mod tests {
 
         // Restoring with no state file is a clean no-op.
         dispatch(&args(&["restore"]), &sysfs, &state).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn session_handles_multiple_updates_and_errors_without_exiting() {
+        let dir = temp_dir("session");
+        let sysfs = dir.join("sysfs");
+        let bat = sysfs.join("BAT1");
+        std::fs::create_dir_all(&bat).unwrap();
+        std::fs::write(bat.join("charge_control_start_threshold"), "0\n").unwrap();
+        std::fs::write(bat.join("charge_control_end_threshold"), "100\n").unwrap();
+        let state = dir.join("state/charge-limit.toml");
+        let lock = dir.join("lock");
+
+        let input = Cursor::new("set BAT1 80 --start 75\nset BAT1 150\nset BAT1 60 --start 55\n");
+        let mut output = Vec::new();
+        run_session(input, &mut output, &sysfs, &state, Some(&lock)).unwrap();
+
+        let text = String::from_utf8(output).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines[0], "ready");
+        assert_eq!(lines[1], "ok");
+        assert!(lines[2].starts_with("err "), "expected error reply, got: {:?}", lines[2]);
+        assert_eq!(lines[3], "ok");
+        assert_eq!(std::fs::read_to_string(bat.join("charge_control_end_threshold")).unwrap(), "60\n");
+        assert_eq!(std::fs::read_to_string(bat.join("charge_control_start_threshold")).unwrap(), "55\n");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

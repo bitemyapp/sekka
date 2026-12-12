@@ -530,12 +530,18 @@ fn the_tv_account_is_set_up_and_stays_out_of_the_other_users() {
 
 #[test]
 fn battery_charge_limit_toggles_and_remembers_custom_percentage() {
+    use aizome_kit::layout::Size;
     use settei::panes::battery::Msg;
     let (mut h, path) = common::open("charge-limit", "battery");
     let w = h.window();
+    h.resize(w, Size::new(940.0, 920.0));
     assert!(h.texts(w).iter().any(|t| t == "Limit maximum charge"), "{:?}", h.texts(w));
     assert!(h.texts(w).iter().any(|t| t == "Stop charging at"), "{:?}", h.texts(w));
     assert!(h.texts(w).iter().any(|t| t == "Charging resumes below 75%."), "{:?}", h.texts(w));
+    h.save_png(w, common::shots_dir().join("charge-limit-night.png"), 1.0);
+    h.set_appearance(Appearance { theme: ThemeChoice::Day, ..Appearance::default() });
+    h.save_png(w, common::shots_dir().join("charge-limit-day.png"), 1.0);
+    h.set_appearance(Appearance { theme: ThemeChoice::Night, ..Appearance::default() });
 
     let send = |h: &mut aizome_kit::testing::Harness<settei::Settei>, m: Msg| {
         h.send(settei::AppMsg::Pane("battery", std::sync::Arc::new(m)));

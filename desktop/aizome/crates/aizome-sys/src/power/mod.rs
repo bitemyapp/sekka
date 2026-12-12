@@ -23,8 +23,8 @@ mod upower;
 
 pub use backlight::{Backlight, BacklightDevice, BacklightState, MIN_STEP_FRACTION, stepped as stepped_brightness};
 pub use charge_limit::{
-    ChargeLimit, DEFAULT_END_THRESHOLD, DEFAULT_HYSTERESIS, MIN_END_THRESHOLD, SavedLimits, SavedThreshold,
-    check_thresholds, default_start_for,
+    ChargeLimit, ChargeLimitSession, DEFAULT_END_THRESHOLD, DEFAULT_HYSTERESIS, MIN_END_THRESHOLD, SavedLimits,
+    SavedThreshold, check_thresholds, default_start_for,
 };
 pub(crate) use logind::session_id;
 pub use logind::{Can, Inhibition, Inhibitor, Logind, LogindState, SessionEvent};

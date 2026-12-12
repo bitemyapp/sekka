@@ -14,7 +14,9 @@ use aizome_kit::sidestep_ui::kurbo::BezPath;
 use aizome_kit::text::TextSpec;
 use aizome_kit::widget::{LayoutCx, PaintCx, SemanticRole, Semantics, Widget};
 use aizome_kit::{FontSpec, column, draw, row};
-use aizome_sys::power::charge_limit::{self, ChargeLimit, DEFAULT_END_THRESHOLD, MIN_END_THRESHOLD, default_start_for};
+use aizome_sys::power::charge_limit::{
+    self, ChargeLimit, ChargeLimitSession, DEFAULT_END_THRESHOLD, MIN_END_THRESHOLD, default_start_for,
+};
 use aizome_sys::power::{
     BatteryState, HistoryPoint, PowerDevice, PowerKind, PowerProfiles, Profile, ProfilesState, Upower, UpowerState,
 };
@@ -58,6 +60,9 @@ pub struct Battery {
     limits: Vec<ChargeLimit>,
     /// In-progress slider values per battery, committed on release or Apply.
     limit_drafts: HashMap<String, u8>,
+    /// Keeps one authorized `aizome-charge-limit session` open so subsequent
+    /// slider/stepper changes don't re-prompt for a password.
+    limit_session: Arc<ChargeLimitSession>,
     /// A `aizome-charge-limit` call is in flight.
     limit_busy: bool,
 }
@@ -290,7 +295,7 @@ impl Battery {
             return;
         }
         self.limit_busy = true;
-        let task = charge_limit::set_limit(&cx.wake(), &battery, start, end);
+        let task = self.limit_session.set_limit(&cx.wake(), &battery, start, end);
         cx.wait(task, |r| Msg::LimitDone(r.map_err(|e| e.to_string())));
     }
 }
