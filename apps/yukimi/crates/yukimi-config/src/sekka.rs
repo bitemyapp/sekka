@@ -55,6 +55,39 @@ pub fn early(url: &str) -> bool {
         && (!url.is_github() || url.ref_location == RefLocation::Query)
 }
 
+/// Where a Sekka system's updates come from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Track {
+    /// The nightly ([`NIGHTLY`]), which Sekka systems follow unless told otherwise.
+    Nightly,
+    /// Early updates: Sekka's `main`, chosen on purpose ([`EARLY`]).
+    Early,
+    /// Another branch or ref, chosen in Yukimi's Sources or written by
+    /// hand. `None` is the repository's default branch.
+    Branch(Option<String>),
+    /// One commit, which updates leave where it is.
+    Pinned(String),
+}
+
+/// Where updates take Sekka from, given `inputs.sekka.url`. The addresses
+/// an update moves to the nightly ([`fetched_with_git`]) count as the
+/// nightly already. `None` when the address isn't Sekka's repository.
+pub fn track(url: &str) -> Option<Track> {
+    if early(url) {
+        return Some(Track::Early);
+    }
+    let fetched = fetched_with_git(url);
+    let url = FlakeUrl::parse(fetched.as_deref().unwrap_or(url))?;
+    if !url.is_official("bitemyapp", "sekka") {
+        return None;
+    }
+    Some(match (url.revision, url.reference) {
+        (Some(rev), _) => Track::Pinned(rev),
+        (None, Some(r)) if matches!(r.as_str(), "nightly" | "refs/heads/nightly") => Track::Nightly,
+        (None, reference) => Track::Branch(reference),
+    })
+}
+
 /// Return the flake to update. A system following the installer's original
 /// `github:` address for `main` (or the default branch) follows `nightly`
 /// instead; early updates ([`EARLY`]), custom refs and Git addresses stay as
@@ -402,6 +435,35 @@ mod tests {
                 assert_eq!(prepare(&custom).unwrap(), custom, "{url}");
                 assert_eq!(fetched_with_git(&url), None, "{url}");
             }
+        }
+    }
+
+    #[test]
+    fn where_updates_come_from() {
+        let pin = "2111c84ac0b4555518b9482ec436f813d26905ef";
+        let tarball_pin = format!("github:bitemyapp/sekka/{pin}");
+        let git_pin = format!("git+https://github.com/bitemyapp/sekka?ref=nightly&rev={pin}");
+        let branch = |b: &str| Some(Track::Branch(Some(b.into())));
+        for (url, expected) in [
+            (NIGHTLY, Some(Track::Nightly)),
+            ("git+https://github.com/bitemyapp/sekka?ref=nightly", Some(Track::Nightly)),
+            ("git+https://github.com/bitemyapp/sekka.git?ref=refs%2Fheads%2Fnightly&shallow=1", Some(Track::Nightly)),
+            ("github:bitemyapp/sekka/nightly?dir=sub", Some(Track::Nightly)),
+            // What the installer once wrote, which updating moves to the nightly.
+            ("github:bitemyapp/sekka", Some(Track::Nightly)),
+            ("github:bitemyapp/sekka/main", Some(Track::Nightly)),
+            (EARLY, Some(Track::Early)),
+            (TARBALL_EARLY, Some(Track::Early)),
+            ("git+https://github.com/bitemyapp/sekka?ref=feature%2Fx&shallow=1", branch("feature/x")),
+            ("github:bitemyapp/sekka/topic", branch("topic")),
+            ("github:bitemyapp/sekka?ref=pull%2F348%2Fhead", branch("pull/348/head")),
+            ("git+https://github.com/bitemyapp/sekka", Some(Track::Branch(None))),
+            (tarball_pin.as_str(), Some(Track::Pinned(pin.into()))),
+            (git_pin.as_str(), Some(Track::Pinned(pin.into()))),
+            ("github:someone/sekka/nightly", None),
+            ("path:/home/someone/sekka", None),
+        ] {
+            assert_eq!(track(url), expected, "{url}");
         }
     }
 
