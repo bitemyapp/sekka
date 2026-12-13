@@ -256,65 +256,74 @@ fn choices(c: &Chooser) -> Element<Msg> {
     row(items).spacing(16.0).padding([10.0, 16.0, 0.0, 16.0]).width(Length::Fill).align(Align::Center).into()
 }
 
-/// Cap the filter pop-up so a long app-supplied filter name leaves room for
-/// "Show hidden files" even at the chooser's minimum width (560pt).
-const FILTER_MAX_WIDTH: f64 = 220.0;
+/// The app can supply both the filter names and the accept label. Give
+/// the checkbox its natural width, reserve a usable dropdown if present,
+/// then let the buttons take what they need. The dropdown can use the
+/// remaining space without pushing the buttons off the right edge.
+struct BottomRow;
 
-/// Lays out `[filter, hidden]` left-to-right while measuring `hidden` first so
-/// a long filter name combined with a long app-supplied accept label shrinks
-/// the filter dropdown below `FILTER_MAX_WIDTH` instead of crushing the
-/// "Show hidden files" checkbox, while keeping `hidden` beside `filter` when
-/// there is room.
-struct FilterRow {
-    spacing: f64,
-}
-
-impl Widget for FilterRow {
+impl Widget for BottomRow {
     fn name(&self) -> &'static str {
-        "ChooserFilterRow"
+        "ChooserBottomRow"
     }
 
     fn layout(&mut self, cx: &mut LayoutCx, bc: Constraints) -> Size {
+        const GAP: f64 = 10.0;
+        const FILTER_MIN: f64 = 80.0;
         let loose = bc.loosen();
-        let hidden = cx.layout_child(1, loose);
-        let room = if loose.max.width.is_finite() {
-            (loose.max.width - hidden.width - self.spacing).max(0.0)
+        // Children in tab order: optional filter, checkbox, button row.
+        let filtered = cx.child_count() == 3;
+        let check = usize::from(filtered);
+        let hidden = cx.layout_child(check, loose);
+        let remaining = loose.max.width - hidden.width - GAP;
+        let reserve = if filtered { FILTER_MIN + GAP } else { 0.0 };
+        let buttons = cx.layout_child(check + 1, loose.with_max_width(remaining - reserve));
+        let filter = if filtered {
+            cx.layout_child(0, loose.with_max_width(remaining - buttons.width - GAP))
         } else {
-            f64::INFINITY
+            Size::ZERO
         };
-        let filter = cx.layout_child(0, loose.with_max_width(room));
-        let h = filter.height.max(hidden.height).max(bc.min.height);
-        cx.place_child(0, Point::new(0.0, ((h - filter.height) * 0.5).round()));
-        cx.place_child(1, Point::new(filter.width + self.spacing, ((h - hidden.height) * 0.5).round()));
-        let w = (filter.width + self.spacing + hidden.width).max(bc.min.width);
-        bc.constrain(Size::new(w, h))
+        let x = if filtered { filter.width + GAP } else { 0.0 };
+        let size = bc.constrain(Size::new(
+            x + hidden.width + GAP + buttons.width,
+            filter.height.max(hidden.height).max(buttons.height),
+        ));
+        let centered = |h: f64| ((size.height - h) / 2.0).round();
+        if filtered {
+            cx.place_child(0, Point::new(0.0, centered(filter.height)));
+        }
+        cx.place_child(check, Point::new(x, centered(hidden.height)));
+        cx.place_child(check + 1, Point::new(size.width - buttons.width, centered(buttons.height)));
+        size
     }
 }
 
 /// The filter, hidden files, and the buttons.
 fn bottom(c: &Chooser) -> Element<Msg> {
     let b = &c.browser;
-    let hidden: Element<Msg> = checkbox("Show hidden files", b.hidden).on_toggle(Msg::Hidden).into();
-    let left: Element<Msg> = if b.request.filters.is_empty() {
-        container(hidden).width(Length::Fill).align_x(Align::Start).into()
-    } else {
-        let filter: Element<Msg> = dropdown(b.request.filters.iter().map(|f| f.name.clone()), b.filter)
-            .on_select(Msg::Filter)
-            .id("chooser-filter")
-            .max_width(FILTER_MAX_WIDTH)
-            .into();
-        Element::new(FilterRow { spacing: 10.0 }, vec![filter, hidden]).width(Length::Fill)
-    };
-    row![
-        left,
-        button("Cancel").cancel().on_press(Msg::Cancel),
-        button(b.request.accept()).default().enabled(b.can_accept()).on_press(Msg::Accept),
-    ]
-    .spacing(10.0)
-    .padding([10.0, 16.0, 12.0, 16.0])
-    .width(Length::Fill)
-    .align(Align::Center)
-    .into()
+    let mut items = Vec::new();
+    if !b.request.filters.is_empty() {
+        items.push(
+            dropdown(b.request.filters.iter().map(|f| f.name.clone()), b.filter)
+                .on_select(Msg::Filter)
+                .id("chooser-filter")
+                .max_width(220.0)
+                .into(),
+        );
+    }
+    items.push(checkbox("Show hidden files", b.hidden).on_toggle(Msg::Hidden).into());
+    items.push(
+        row![
+            button("Cancel").cancel().on_press(Msg::Cancel),
+            button(b.request.accept()).default().enabled(b.can_accept()).on_press(Msg::Accept),
+        ]
+        .spacing(10.0)
+        .into(),
+    );
+    container(Element::new(BottomRow, items).width(Length::Fill))
+        .padding([10.0, 16.0, 12.0, 16.0])
+        .width(Length::Fill)
+        .into()
 }
 
 /// Go to Folder, or New Folder.

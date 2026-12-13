@@ -360,3 +360,37 @@ fn long_filter_and_long_accept_label_keep_hidden_checkbox_usable() {
     assert!(h.click_text(w, "Show hidden files"));
     assert!(h.program().browser.hidden);
 }
+
+#[test]
+fn an_extra_long_accept_label_leaves_the_other_controls_usable() {
+    let home = Home::new("long-action");
+    let label = "Save the selected files to the current directory, then return to the application";
+    for filtered in [true, false] {
+        let mut r = request(Mode::Save, &home.path("Downloads"));
+        r.current_name = Some("chosen.txt".into());
+        r.accept_label = Some(label.into());
+        if filtered {
+            r.filters = vec![Filter { name: "All supported file formats".into(), rules: vec![Rule::Glob("*".into())] }];
+        }
+        let mut h = chooser(&home, r);
+        let w = h.window();
+        let wide = h.find(w, label).unwrap();
+        let hidden_width = h.find(w, "Show hidden files").unwrap().width();
+        h.resize(w, Size::new(560.0, 360.0));
+        let hidden = h.find(w, "Show hidden files").unwrap();
+        let cancel = h.find(w, "Cancel").unwrap();
+        let accept = h.find(w, label).unwrap();
+        assert!(hidden.width() >= hidden_width && hidden.x1 <= cancel.x0, "{hidden:?} {cancel:?}");
+        if filtered {
+            let filter = h.find_id(w, "chooser-filter").unwrap();
+            assert!(filter.width() >= 48.0 && filter.x1 <= hidden.x0, "{filter:?} {hidden:?}");
+        }
+        assert!(cancel.width() >= 64.0 && cancel.x1 <= accept.x0);
+        assert!(accept.width() >= 64.0 && accept.x1 <= 560.0 && accept.width() < wide.width());
+        let was_hidden = h.program().browser.hidden;
+        assert!(h.click_text(w, "Show hidden files"));
+        assert_ne!(h.program().browser.hidden, was_hidden);
+        assert!(h.click_text(w, label));
+        assert_eq!(uris(&h), [file_uri(&home.path("Downloads/chosen.txt"))]);
+    }
+}
