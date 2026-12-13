@@ -442,6 +442,7 @@ mod tests {
     fn where_updates_come_from() {
         let pin = "2111c84ac0b4555518b9482ec436f813d26905ef";
         let tarball_pin = format!("github:bitemyapp/sekka/{pin}");
+        let query_pin = format!("github:bitemyapp/sekka?rev={pin}");
         let git_pin = format!("git+https://github.com/bitemyapp/sekka?ref=nightly&rev={pin}");
         let branch = |b: &str| Some(Track::Branch(Some(b.into())));
         for (url, expected) in [
@@ -456,9 +457,11 @@ mod tests {
             (TARBALL_EARLY, Some(Track::Early)),
             ("git+https://github.com/bitemyapp/sekka?ref=feature%2Fx&shallow=1", branch("feature/x")),
             ("github:bitemyapp/sekka/topic", branch("topic")),
+            ("github:bitemyapp/sekka/main?dir=sub", branch("main")),
             ("github:bitemyapp/sekka?ref=pull%2F348%2Fhead", branch("pull/348/head")),
             ("git+https://github.com/bitemyapp/sekka", Some(Track::Branch(None))),
             (tarball_pin.as_str(), Some(Track::Pinned(pin.into()))),
+            (query_pin.as_str(), Some(Track::Pinned(pin.into()))),
             (git_pin.as_str(), Some(Track::Pinned(pin.into()))),
             ("github:someone/sekka/nightly", None),
             ("path:/home/someone/sekka", None),

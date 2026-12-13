@@ -936,9 +936,9 @@ mod tests {
         assert!(warning.contains("does not mean a package is incompatible"));
     }
 
-    fn follow_main(url: &str, sekka: bool) -> String {
+    fn follow(url: &str, branch: &str, sekka: bool) -> String {
         let flake = format!(r#"{{ inputs.sekka.url = "{url}"; }}"#);
-        let request = Request { inputs: vec!["sekka".into()], sekka, follow: Some(("sekka".into(), "main".into())) };
+        let request = Request { inputs: vec!["sekka".into()], sekka, follow: Some(("sekka".into(), branch.into())) };
         let text = prepare_flake(&flake, &request).unwrap();
         edit::string_value(&text, &["inputs", "sekka", "url"]).unwrap().unwrap()
     }
@@ -947,8 +947,8 @@ mod tests {
     fn following_main_unpins_the_same_repository() {
         let url = "git+https://github.com/someone/sekka?dir=sub&ref=main&submodules=1";
         let pin = format!("{url}&rev=2111c84ac0b4555518b9482ec436f813d26905ef");
-        assert_eq!(follow_main(&pin, false), url);
-        assert_eq!(follow_main("github:someone/sekka/nightly", false), "github:someone/sekka/main");
+        assert_eq!(follow(&pin, "main", false), url);
+        assert_eq!(follow("github:someone/sekka/nightly", "main", false), "github:someone/sekka/main");
     }
 
     #[test]
@@ -956,8 +956,8 @@ mod tests {
         let url = "git+https://github.com/bitemyapp/sekka?dir=sub&ref=main&submodules=1";
         let pin = format!("{url}&rev=2111c84ac0b4555518b9482ec436f813d26905ef");
         for sekka_update in [false, true] {
-            assert_eq!(follow_main(&pin, sekka_update), url);
-            let chosen = follow_main("github:bitemyapp/sekka/nightly?dir=sub", sekka_update);
+            assert_eq!(follow(&pin, "main", sekka_update), url);
+            let chosen = follow("github:bitemyapp/sekka/nightly?dir=sub", "main", sekka_update);
             assert_eq!(chosen, "github:bitemyapp/sekka?dir=sub&ref=main");
             assert!(sekka::early(&chosen));
         }
@@ -966,8 +966,26 @@ mod tests {
     #[test]
     fn prepared_branch_is_the_authorized_one() {
         for url in ["github:bitemyapp/sekka/nightly", "github:bitemyapp/sekka/main", sekka::NIGHTLY] {
-            assert_eq!(follow_main(url, true), sekka::EARLY);
-            assert_eq!(follow_main(url, false), sekka::EARLY);
+            assert_eq!(follow(url, "main", true), sekka::EARLY);
+            assert_eq!(follow(url, "main", false), sekka::EARLY);
         }
+    }
+
+    #[test]
+    fn returning_to_nightly_uses_the_final_address_immediately() {
+        let pin = "github:bitemyapp/sekka/2111c84ac0b4555518b9482ec436f813d26905ef";
+        for (url, expected) in [
+            (pin, sekka::NIGHTLY),
+            ("github:bitemyapp/sekka/topic", sekka::NIGHTLY),
+            ("github:bitemyapp/sekka/topic?dir=sub", "github:bitemyapp/sekka/nightly?dir=sub"),
+            (
+                "git+https://github.com/bitemyapp/sekka.git?ref=topic&submodules=1",
+                "git+https://github.com/bitemyapp/sekka.git?ref=nightly&submodules=1",
+            ),
+        ] {
+            assert_eq!(follow(url, "nightly", true), expected, "{url}");
+            assert_eq!(follow(url, "nightly", false), expected, "{url}");
+        }
+        assert_eq!(follow("github:someone/sekka/topic", "nightly", false), "github:someone/sekka/nightly");
     }
 }

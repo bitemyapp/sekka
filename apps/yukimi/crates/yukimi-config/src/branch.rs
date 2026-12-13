@@ -30,19 +30,23 @@ pub fn with(url: &str, branch: &str) -> Option<String> {
 }
 
 /// Choose a branch for a named input in both preflight and the updater.
+/// Use Sekka's Git address now instead of migrating on the next update.
 /// Sekka's old `github:…/main` migrates to nightly, so an explicit choice
 /// of main must use the early Git address or, with custom options, `?ref=main`.
 pub fn for_input(input: &str, url: &str, branch: &str) -> Option<String> {
-    if input == "sekka" && branch == "main" {
+    if input == "sekka" && matches!(branch, "main" | "nightly") {
         let mut source = FlakeUrl::parse(url)?;
         if source.is_github() && source.is_official("bitemyapp", "sekka") {
             if source.options.is_empty() {
-                return Some(crate::sekka::EARLY.to_owned());
+                let url = if branch == "main" { crate::sekka::EARLY } else { crate::sekka::NIGHTLY };
+                return Some(url.to_owned());
             }
-            source.reference = Some(branch.to_owned());
-            source.revision = None;
-            source.ref_location = RefLocation::Query;
-            return source.render();
+            if branch == "main" {
+                source.reference = Some(branch.to_owned());
+                source.revision = None;
+                source.ref_location = RefLocation::Query;
+                return source.render();
+            }
         }
         return source.with_branch(branch);
     }
