@@ -151,9 +151,16 @@ line moves to the top. A program's alternate screen is left alone. View →
 Reset Terminal (⌥❖R) is a hard reset (RIS) for a terminal a program left in a
 strange state, including any escape sequence it was partway through.
 
-Packaged sessions use Hotaru's private terminfo entry. Default Bash, Zsh and
-Fish shells can report their working directory without changing user dotfiles;
-new tabs and splits start in the focused pane's directory, including when
+Hotaru defaults to `TERM=xterm-256color` with `COLORTERM=truecolor` so that
+backspace and line editing work over SSH without installing anything on the
+server. Local programs that rely on terminfo alone may miss features such as
+curly underlines or true color. Packaged Hotaru includes a more detailed entry.
+To use it, set `term = "xterm-hotaru"` in `hotaru.toml` or run a single command
+with `TERM=xterm-hotaru`. Use `TERM=xterm-256color ssh host` when connecting
+to a server without that entry.
+
+Default Bash, Zsh and Fish shells can report their working directory without changing user dotfiles.
+New tabs and splits start in the focused pane's directory, including when
 shell integration is disabled or unavailable. ❖Return opens the first Hotaru
 window in the Desk's folder (home if none is set). On a Desk without a custom
 folder, pressing ❖Return again starts the new tab in the active pane's
@@ -213,6 +220,7 @@ cursor_blink = true
 scrollback = 10000 # Applies to newly created panes.
 copy_format = "mixed" # plain, vt, html, mixed
 # shell = "zsh" # Unset: system default, else installed fish, else $SHELL.
+# term = "xterm-hotaru" # Unset: xterm-256color; private terminfo stays on TERMINFO_DIRS.
 shell_integration = true # Future default-shell panes only.
 clipboard_read = "ask" # allow, ask, deny: programs reading it (OSC 52, 5522).
 clipboard_write = "allow" # allow, ask, deny: programs writing it.
