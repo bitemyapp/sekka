@@ -2,9 +2,8 @@
 //! sysfs and set through logind's `Session.SetBrightness`, which needs no
 //! root and no polkit prompt for the active session's user.
 //!
-//! A thread re-reads the levels when the kernel flags a change (sysfs
-//! notifies `actual_brightness` and `brightness` on changes) and blocks
-//! until then or shutdown.
+//! A thread re-reads the levels when the kernel flags a change (it
+//! notifies `actual_brightness` on changes) and blocks until then or shutdown.
 
 use super::logind::{IFACE_SESSION, LOGIN1, session_path};
 use crate::bus::{Bus, Opts};
@@ -71,14 +70,7 @@ pub(crate) fn read(root: &Path) -> Vec<BacklightDevice> {
         .filter_map(|entry| {
             let dir = entry.path();
             let max_brightness = number(&dir, "max_brightness")?;
-            // What the hardware shows, but a panel that's off (blanked, the
-            // lid shut) reads 0 there: then the level set, which it comes
-            // back at and which the keys step from.
-            let brightness = match (number(&dir, "actual_brightness"), number(&dir, "brightness")) {
-                (Some(0), Some(set)) => set,
-                (Some(actual), _) => actual,
-                (None, set) => set?,
-            };
+            let brightness = number(&dir, "brightness")?;
             Some(BacklightDevice {
                 name: entry.file_name().to_string_lossy().into_owned(),
                 kind: std::fs::read_to_string(dir.join("type"))
@@ -94,25 +86,23 @@ pub(crate) fn read(root: &Path) -> Vec<BacklightDevice> {
     devices
 }
 
-/// The next level for a brightness key: a step of `step` (a fraction of
-/// the maximum), landing on the step grid, never below
-/// [`MIN_STEP_FRACTION`].
-pub fn stepped(device: &BacklightDevice, step: f32) -> u32 {
-    if device.max_brightness == 0 || !step.is_finite() || step == 0.0 {
-        return device.brightness;
+/// The next level for a brightness key: of `steps` evenly spaced levels,
+/// the nearest above the current one, or below it. A backlight with fewer
+/// levels than steps still changes at every press. Never below
+/// [`MIN_STEP_FRACTION`], nor dark.
+pub fn stepped(device: &BacklightDevice, steps: u32, up: bool) -> u32 {
+    let (now, max) = (device.brightness, device.max_brightness);
+    if max == 0 || steps == 0 {
+        return now;
     }
-    let size = step.abs();
-    let steps = device.fraction() / size;
-    let near = steps.round();
-    let base = if (steps - near).abs() < 0.02 {
-        near
-    } else if step > 0.0 {
-        steps.floor()
+    // Step `k` of `steps`, as a level.
+    let level = |k: u32| ((u64::from(k) * u64::from(max) + u64::from(steps) / 2) / u64::from(steps)) as u32;
+    if up {
+        (1..=steps).map(level).find(|&l| l > now).unwrap_or(max)
     } else {
-        steps.ceil()
-    };
-    let fraction = ((base + step.signum()) * size).clamp(MIN_STEP_FRACTION, 1.0);
-    device.level_for(fraction).max(1)
+        let dimmest = device.level_for(MIN_STEP_FRACTION).max(1);
+        (0..steps).rev().map(level).find(|&l| l < now).unwrap_or(0).max(dimmest)
+    }
 }
 
 #[derive(Default)]
@@ -271,15 +261,15 @@ impl Backlight {
         self.apply(device, level)
     }
 
-    /// The brightness keys: step the primary backlight by `step` (`0.05`,
-    /// `-0.05`). The snapshot shows the new level at once; the result is
-    /// the new fraction.
-    pub fn step(&self, step: f32) -> Task<f32> {
+    /// The brightness keys: move the primary backlight to the next of
+    /// `steps` evenly spaced levels, up or down ([`stepped`]). The snapshot
+    /// shows the new level at once; the result is the new fraction.
+    pub fn step(&self, steps: u32, up: bool) -> Task<f32> {
         self.refresh_if_idle();
         let Some(device) = self.model.get().primary().cloned() else {
             return Task::ready(Err(Error::NotFound("no backlight".into())));
         };
-        let level = stepped(&device, step);
+        let level = stepped(&device, steps, up);
         self.apply(device, level)
     }
 
@@ -348,20 +338,16 @@ impl Drop for Backlight {
     }
 }
 
-/// Open every backlight's sysfs brightness attributes and read each once to
-/// arm `sysfs_notify` before the caller reads the published snapshot.
+/// Open every backlight's `actual_brightness` and read it once to arm
+/// `sysfs_notify` before the caller reads the published snapshot. Although the
+/// levels are read from `brightness`, the kernel does not notify that file.
 fn open_and_arm(root: &Path) -> Vec<std::fs::File> {
     use std::io::Read;
     let mut files: Vec<std::fs::File> = std::fs::read_dir(root)
         .into_iter()
         .flatten()
         .flatten()
-        .flat_map(|entry| {
-            let dir = entry.path();
-            ["actual_brightness", "brightness"]
-                .into_iter()
-                .filter_map(move |name| std::fs::File::open(dir.join(name)).ok())
-        })
+        .filter_map(|entry| std::fs::File::open(entry.path().join("actual_brightness")).ok())
         .collect();
     let mut buf = String::new();
     for file in &mut files {
@@ -427,12 +413,37 @@ mod tests {
 
     #[test]
     fn keys_step_on_the_grid_and_never_go_dark() {
-        assert_eq!(stepped(&device(50, 100), 0.05), 55);
-        assert_eq!(stepped(&device(48, 100), 0.05), 50);
-        assert_eq!(stepped(&device(48, 100), -0.05), 45);
-        assert_eq!(stepped(&device(3, 100), -0.05), 1);
-        assert_eq!(stepped(&device(100, 100), 0.05), 100);
-        assert_eq!(stepped(&device(25, 496), 0.05), 50);
+        // Sixteenths of 100: 6, 13, 19, 25, 31, 38, 44, 50, 56, …
+        assert_eq!(stepped(&device(50, 100), 16, true), 56);
+        assert_eq!(stepped(&device(50, 100), 16, false), 44);
+        assert_eq!(stepped(&device(48, 100), 16, true), 50);
+        assert_eq!(stepped(&device(48, 100), 16, false), 44);
+        assert_eq!(stepped(&device(3, 100), 16, false), 1);
+        assert_eq!(stepped(&device(1, 100), 16, false), 1);
+        assert_eq!(stepped(&device(100, 100), 16, true), 100);
+        assert_eq!(stepped(&device(25, 496), 16, true), 31);
+        assert_eq!(stepped(&device(50, 100), 0, true), 50);
+    }
+
+    #[test]
+    fn every_key_press_changes_a_backlight_with_few_levels() {
+        // Sixteen levels (acpi_video0's 0–15) and sixteen steps: two steps
+        // round to level 8, and stepping to the first of them again would
+        // leave the key doing nothing.
+        let mut d = device(0, 15);
+        for level in 1..=15 {
+            d.brightness = stepped(&d, 16, true);
+            assert_eq!(d.brightness, level);
+        }
+        assert_eq!(stepped(&d, 16, true), 15);
+        for level in (1..15).rev() {
+            d.brightness = stepped(&d, 16, false);
+            assert_eq!(d.brightness, level);
+        }
+        assert_eq!(stepped(&d, 16, false), 1, "never dark");
+        // Fewer levels than steps.
+        assert_eq!(stepped(&device(3, 7), 16, true), 4);
+        assert_eq!(stepped(&device(3, 7), 16, false), 2);
     }
 
     #[test]
@@ -442,7 +453,7 @@ mod tests {
             let dir = root.join(name);
             std::fs::create_dir_all(&dir).unwrap();
             std::fs::write(dir.join("max_brightness"), if kind == "raw" { "496\n" } else { "15\n" }).unwrap();
-            std::fs::write(dir.join("actual_brightness"), format!("{now}\n")).unwrap();
+            std::fs::write(dir.join("brightness"), format!("{now}\n")).unwrap();
             std::fs::write(dir.join("type"), format!("{kind}\n")).unwrap();
         }
         std::fs::create_dir_all(root.join("broken")).unwrap();
@@ -467,6 +478,24 @@ mod tests {
         let devices = read(&root);
         std::fs::remove_dir_all(&root).unwrap();
         assert_eq!(devices[0].brightness, 124);
-        assert_eq!(stepped(&devices[0], 0.05), 149);
+        assert_eq!(stepped(&devices[0], 16, true), 155);
+    }
+
+    #[test]
+    fn a_lit_panel_reads_the_level_set_too() {
+        // amdgpu with a firmware brightness curve (a Framework 13's panel):
+        // set to 14746 of 65535, the hardware reports 4369. Stepping from
+        // that, the key for brighter set 10%.
+        let root = std::env::temp_dir().join(format!("aizome-sys-backlight-curve-{}", std::process::id()));
+        let dir = root.join("amdgpu_bl1");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("max_brightness"), "65535\n").unwrap();
+        std::fs::write(dir.join("brightness"), "14746\n").unwrap();
+        std::fs::write(dir.join("actual_brightness"), "4369\n").unwrap();
+        let devices = read(&root);
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(devices[0].brightness, 14746);
+        assert_eq!(stepped(&devices[0], 16, true), 16384);
+        assert_eq!(stepped(&devices[0], 16, false), 12288);
     }
 }

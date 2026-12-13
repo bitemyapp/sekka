@@ -178,17 +178,15 @@ impl Shell {
                 if !self.shows_builtin_panel() {
                     return true;
                 }
-                let up = action == "brightness-up";
-                let mut v = self
+                let v = self
                     .sys
                     .backlight
                     .as_ref()
-                    .and_then(|b| b.snapshot().primary().map(|d| d.fraction()))
+                    .and_then(|b| {
+                        let _ = b.step(SEGMENTS as u32, action == "brightness-up");
+                        b.snapshot().primary().map(|d| d.fraction())
+                    })
                     .unwrap_or(0.5);
-                if let Some(b) = &self.sys.backlight {
-                    let _ = b.step(if up { 0.05 } else { -0.05 });
-                    v = (v + if up { 0.05 } else { -0.05 }).clamp(0.0, 1.0);
-                }
                 Osd { kind: OsdKind::Brightness, value: v, muted: false }
             }
             "kbd-brightness-up" | "kbd-brightness-down" | "kbd-brightness" => {
@@ -243,5 +241,22 @@ mod tests {
         assert_eq!(Osd { kind: OsdKind::Volume, value: 1.0, muted: false }.lit(), 16);
         assert_eq!(Osd { kind: OsdKind::Volume, value: 0.5, muted: true }.lit(), 0);
         assert_eq!(Osd { kind: OsdKind::Volume, value: 0.5, muted: true }.glyph(), Icon::VolumeX);
+    }
+
+    #[test]
+    fn a_brightness_key_is_one_segment() {
+        use aizome_sys::power::{BacklightDevice, stepped_brightness};
+        let lit = |d: &BacklightDevice| Osd { kind: OsdKind::Brightness, value: d.fraction(), muted: false }.lit();
+        for max in [100, 255, 496, 65535] {
+            let mut d = BacklightDevice { name: "b".into(), kind: "raw".into(), brightness: 0, max_brightness: max };
+            for segments in 1..=SEGMENTS {
+                d.brightness = stepped_brightness(&d, SEGMENTS as u32, true);
+                assert_eq!(lit(&d), segments, "brighter, of {max}");
+            }
+            for segments in (1..SEGMENTS).rev() {
+                d.brightness = stepped_brightness(&d, SEGMENTS as u32, false);
+                assert_eq!(lit(&d), segments, "dimmer, of {max}");
+            }
+        }
     }
 }
