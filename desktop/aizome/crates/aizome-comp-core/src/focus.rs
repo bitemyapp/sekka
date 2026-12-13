@@ -152,12 +152,26 @@ impl KeyboardTarget<State> for Focus {
 
 impl PointerTarget<State> for Focus {
     fn enter(&self, seat: &Seat<State>, data: &mut State, event: &MotionEvent) {
+        data.az.pointer_sent = Some((self.clone(), event.location));
         match self {
             Focus::Wayland(s) => PointerTarget::enter(s, seat, data, event),
             Focus::X11(x) => PointerTarget::enter(x, seat, data, event),
         }
     }
     fn motion(&self, seat: &Seat<State>, data: &mut State, event: &MotionEvent) {
+        // Skip redundant motion events when neither the focused surface nor
+        // the surface-local position changed (such as the press-time focus
+        // refresh in `State::pointer_button`). Real focus/origin changes
+        // under a stationary pointer (#177) still enter or update coordinates.
+        match &mut data.az.pointer_sent {
+            Some((focus, location)) if focus == self => {
+                if *location == event.location {
+                    return;
+                }
+                *location = event.location;
+            }
+            sent => *sent = Some((self.clone(), event.location)),
+        }
         match self {
             Focus::Wayland(s) => PointerTarget::motion(s, seat, data, event),
             Focus::X11(x) => PointerTarget::motion(x, seat, data, event),
@@ -236,6 +250,9 @@ impl PointerTarget<State> for Focus {
         }
     }
     fn leave(&self, seat: &Seat<State>, data: &mut State, serial: Serial, time: InputTime) {
+        if data.az.pointer_sent.as_ref().is_some_and(|(focus, _)| focus == self) {
+            data.az.pointer_sent = None;
+        }
         match self {
             Focus::Wayland(s) => PointerTarget::leave(s, seat, data, serial, time),
             Focus::X11(x) => PointerTarget::leave(x, seat, data, serial, time),

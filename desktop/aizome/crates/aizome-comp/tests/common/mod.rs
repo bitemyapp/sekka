@@ -505,6 +505,12 @@ pub struct Seen {
     pub scrolled: f64,
     /// Buttons: (code, pressed).
     pub buttons: Vec<(u32, bool)>,
+    /// Pointer enter events on this surface: (surface_x, surface_y).
+    pub enters: Vec<(f64, f64)>,
+    /// Pointer motions on this surface: (surface_x, surface_y).
+    pub motions: Vec<(f64, f64)>,
+    /// Pointer leave events on this surface.
+    pub leaves: u32,
     /// Text input: enabled (its `enter` came), the text input methods
     /// committed and it applied, and how many `done`s it dropped for a
     /// serial not its own.
@@ -1100,6 +1106,15 @@ impl Dispatch<wayland_client::protocol::wl_pointer::WlPointer, ()> for App {
     ) {
         use wayland_client::protocol::wl_pointer;
         match event {
+            wl_pointer::Event::Enter { surface_x, surface_y, .. } => {
+                app.seen.lock().unwrap().enters.push((surface_x, surface_y));
+            }
+            wl_pointer::Event::Leave { .. } => {
+                app.seen.lock().unwrap().leaves += 1;
+            }
+            wl_pointer::Event::Motion { surface_x, surface_y, .. } => {
+                app.seen.lock().unwrap().motions.push((surface_x, surface_y));
+            }
             wl_pointer::Event::Axis { axis: WEnum::Value(wl_pointer::Axis::VerticalScroll), value, .. } => {
                 app.seen.lock().unwrap().scrolled += value;
             }
@@ -1268,6 +1283,12 @@ pub struct Heard {
     pub keys: Vec<u32>,
     /// Buttons: (code, pressed).
     pub buttons: Vec<(u32, bool)>,
+    /// Pointer enter events on this surface: (surface_x, surface_y).
+    pub enters: Vec<(f64, f64)>,
+    /// Pointer motions on this surface: (surface_x, surface_y).
+    pub motions: Vec<(f64, f64)>,
+    /// Pointer leave events on this surface.
+    pub leaves: u32,
     /// Vertical scrolling, summed.
     pub scrolled: f64,
 }
