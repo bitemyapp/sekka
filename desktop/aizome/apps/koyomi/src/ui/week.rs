@@ -634,7 +634,7 @@ impl<Msg: Send + 'static> Widget for Grid<Msg> {
             }
             Event::PointerLeave => {
                 if std::mem::take(&mut cx.state::<GridState>().edge) {
-                    cx.set_cursor(Cursor::Default);
+                    cx.reset_cursor();
                 }
                 Status::Ignored
             }

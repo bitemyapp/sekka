@@ -280,7 +280,7 @@ impl<Msg: Clone + Send + 'static> Widget for Strip<Msg> {
                 let st = cx.state::<StripState>();
                 if st.near && st.resizing.is_none() {
                     st.near = false;
-                    cx.set_cursor(Cursor::Default);
+                    cx.reset_cursor();
                     cx.invalidate();
                 }
                 Status::Ignored

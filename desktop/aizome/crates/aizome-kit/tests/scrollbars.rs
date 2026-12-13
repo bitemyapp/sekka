@@ -564,9 +564,22 @@ impl Program for SplitApp {
             .padding(8.0),
         )
         .id("left");
-        let right = container(text("Right pane")).width(Fill).height(Fill).id("right");
+        let right = container(text_field("Right pane").id("right")).width(Fill).height(Fill);
         split(left, right).first_size(200.0).on_resize(SplitMsg::Resize).into()
     }
+}
+
+#[test]
+fn leaving_the_divider_restores_the_new_panes_cursor() {
+    let mut h = Harness::new(SplitApp { resized: Vec::new() });
+    let w = h.window();
+    let left = h.find_id(w, "left").unwrap();
+    let right = h.find_id(w, "right").unwrap();
+    let cursor = |h: &Harness<SplitApp>| h.platform.cursors.values().copied().last();
+    h.move_to(w, Point::new(left.x1 + 1.0, left.center().y));
+    assert_eq!(cursor(&h), Some(Cursor::ColResize));
+    h.move_to(w, right.center());
+    assert_eq!(cursor(&h), Some(Cursor::Text));
 }
 
 #[test]

@@ -282,7 +282,7 @@ impl Widget for SplitWidget {
                 if std::mem::take(&mut cx.state::<SplitState>().near) {
                     let d = self.divider(cx.size());
                     cx.invalidate_rect(d);
-                    cx.set_cursor(Cursor::Default);
+                    cx.reset_cursor();
                 }
                 Status::Ignored
             }

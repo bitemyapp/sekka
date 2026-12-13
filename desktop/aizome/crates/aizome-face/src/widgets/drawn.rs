@@ -382,7 +382,7 @@ impl Widget for DrawnWidget {
                 s.from = Some(*pos);
                 s.dragging = false;
                 if self.drag.is_some() {
-                    cx.capture_pointer();
+                    cx.capture_drag(PointerButton::Left);
                 }
                 cx.invalidate();
                 Status::Handled

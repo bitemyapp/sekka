@@ -611,7 +611,7 @@ impl Widget for TableWidget {
             }
             Event::PointerLeave => {
                 if cx.state::<TableState>().near_edge.take().is_some() {
-                    cx.set_cursor(Cursor::Default);
+                    cx.reset_cursor();
                     cx.invalidate_rect(Rect::new(0.0, 0.0, self.size.width, self.header()));
                 }
                 Status::Ignored
