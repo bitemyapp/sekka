@@ -893,6 +893,9 @@ fn sekka_on_another_branch_goes_back_to_the_nightly() {
     assert!(!has(&h, w, "Early updates"));
     assert!(click_last(&mut h, w, "Back to Nightly"));
     assert!(has(&h, w, "Go back to nightly updates?"), "{:?}", h.texts(w));
+    assert!(click_last(&mut h, w, "Cancel"));
+    assert!(has(&h, w, "Sekka follows feature/x"));
+    assert!(click_last(&mut h, w, "Back to Nightly"));
     assert!(ran.lock().unwrap().is_empty());
     assert!(click_last(&mut h, w, "Go Back"));
     assert_eq!(
@@ -908,6 +911,50 @@ fn sekka_on_another_branch_goes_back_to_the_nightly() {
     assert_eq!(h.program().page, Page::Updates);
     assert!(has(&h, w, "Sekka is pinned to 2111c84"), "{:?}", h.texts(w));
     assert!(has(&h, w, "Go back to nightly updates?"), "{:?}", h.texts(w));
+    assert!(ran.lock().unwrap().is_empty());
+}
+
+#[test]
+fn a_locked_revision_does_not_pin_a_followed_branch() {
+    let (mut h, w, ran) = sample(WORKS);
+    h.send(Msg::Show(Page::Updates));
+    h.send(Msg::ChooseBranch("sekka".into()));
+    h.send(Msg::Branches(Ok(vec!["nightly".into()])));
+    let sheet = h.program().branch.as_ref().unwrap().sheet;
+    assert!(has(&h, sheet, "following"));
+    h.send(Msg::Follow("nightly".into()));
+    assert!(h.program().notes.iter().any(|(_, n)| n == "sekka already follows nightly"));
+    assert!(!has(&h, w, "Follow nightly?"));
+    assert!(ran.lock().unwrap().is_empty());
+}
+
+#[test]
+fn a_git_pin_on_nightly_can_follow_nightly_again() {
+    let mut model = aizome_yukimi::fixture::model();
+    let rev = "2111c84ac0b4555518b9482ec436f813d26905ef";
+    model.sekka_url = Some(format!("git+https://github.com/bitemyapp/sekka?ref=nightly&rev={rev}"));
+    let input = model.inputs.iter_mut().find(|i| i.name == "sekka").unwrap();
+    let original = yukimi_config::lock::Locked {
+        kind: "git".into(),
+        url: Some("https://github.com/bitemyapp/sekka".into()),
+        reference: Some("nightly".into()),
+        rev: Some(rev.into()),
+        ..Default::default()
+    };
+    input.locked = Some(original.clone());
+    input.original = Some(original);
+    let (mut h, w, ran) = sample_of(model, WORKS, CHECKED);
+    h.send(Msg::Show(Page::Updates));
+    assert!(has(&h, w, "Sekka is pinned to 2111c84"));
+    assert!(has(&h, w, "2111c84"), "the Sources row shows the pin");
+    h.send(Msg::ChooseBranch("sekka".into()));
+    h.send(Msg::Branches(Ok(vec!["nightly".into()])));
+    let sheet = h.program().branch.as_ref().unwrap().sheet;
+    assert!(h.texts(sheet).iter().any(|t| t.starts_with("sekka is pinned to 2111c84.")));
+    assert!(!has(&h, sheet, "following"));
+    h.send(Msg::Follow("nightly".into()));
+    assert!(has(&h, w, "Follow nightly?"), "{:?}", h.program().notes);
+    assert!(click_last(&mut h, w, "Cancel"));
     assert!(ran.lock().unwrap().is_empty());
 }
 

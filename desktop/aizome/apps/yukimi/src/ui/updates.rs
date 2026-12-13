@@ -13,7 +13,7 @@ use yukimi_system::setup::Kind;
 
 use super::widgets::{monogram, tap};
 use super::{banner, caption, heading, mono, panel, tag};
-use crate::app::{BranchChooser, Msg, Yukimi};
+use crate::app::{BranchChooser, BranchSource, Msg, Yukimi};
 use crate::checks;
 
 /// The toolbar's buttons: check, and update what has a newer version.
@@ -99,6 +99,10 @@ fn status(
     }
 }
 
+fn short_pin(rev: &str) -> &str {
+    rev.get(..7).unwrap_or(rev)
+}
+
 /// The rows for a flake's inputs.
 fn inputs(app: &Yukimi, moves: Option<&BTreeMap<String, Movement>>) -> Vec<Element<Msg>> {
     let model = &app.model;
@@ -143,13 +147,18 @@ fn inputs(app: &Yukimi, moves: Option<&BTreeMap<String, Movement>>) -> Vec<Eleme
                 );
                 let mut branch_button = None;
                 if metadata.branch_changeable() {
-                    let label = metadata.reference.clone().unwrap_or_else(|| "default branch".to_owned());
+                    let (label, symbol) = match BranchSource::of(input) {
+                        BranchSource::Pinned(rev) => (short_pin(&rev).to_owned(), Icon::GitCommitHorizontal),
+                        BranchSource::Branch(name) => {
+                            (name.unwrap_or_else(|| "default branch".to_owned()), Icon::GitBranch)
+                        }
+                    };
                     branch_button = Some(
                         button(label)
                             .plain()
                             .compact()
                             .mono()
-                            .icon(Icon::GitBranch)
+                            .icon(symbol)
                             .on_press(Msg::ChooseBranch(input.name.clone()))
                             .tooltip("Follow another branch")
                             .into(),
@@ -374,7 +383,7 @@ fn early(app: &Yukimi) -> Element<Msg> {
         Some(Track::Pinned(rev)) => {
             return elsewhere(
                 Icon::GitCommitHorizontal,
-                format!("Sekka is pinned to {}", rev.get(..7).unwrap_or(rev.as_str())),
+                format!("Sekka is pinned to {}", short_pin(&rev)),
                 "Updates leave it at that commit, so Sekka's changes don't reach this computer. The nightly brings \
                  them once its checks pass.",
             );
@@ -419,11 +428,16 @@ fn elsewhere(symbol: Icon, title: String, words: &str) -> Element<Msg> {
 /// branches (asked of GitHub in the background), or any branch typed in.
 pub fn branch_sheet(_app: &Yukimi, chooser: &BranchChooser) -> Element<Msg> {
     let input = &chooser.input;
-    let following = chooser.current.as_deref().unwrap_or("its repository's default branch");
+    let source = match &chooser.current {
+        BranchSource::Pinned(rev) => format!("{input} is pinned to {}", short_pin(rev)),
+        BranchSource::Branch(name) => {
+            format!("{input} follows {}", name.as_deref().unwrap_or("its repository's default branch"))
+        }
+    };
     let mut c = column![
         text(format!("Branch for {input}")).size(17.0).weight(700.0),
         text(format!(
-            "{input} follows {following}. Choose another branch, and Yukimi moves {input} to its newest commit; every \
+            "{source}. Choose another branch, and Yukimi moves {input} to its newest commit; every \
              update after that comes from it. Push to that branch, then update here."
         ))
         .wrap()
@@ -464,7 +478,7 @@ pub fn branch_sheet(_app: &Yukimi, chooser: &BranchChooser) -> Element<Msg> {
                             .spacing(10.0)
                             .width(Fill)
                             .height(22.0);
-                    if Some(b) == chooser.current.as_ref() {
+                    if chooser.current.follows(b) {
                         r = r.push(spacer()).push(tag("following", Role::Success));
                     }
                     tap(r).padding([5.0, 12.0]).on_press(Msg::Follow(b.clone())).named(b.clone()).into()

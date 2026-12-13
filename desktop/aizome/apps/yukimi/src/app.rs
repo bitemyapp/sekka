@@ -14,6 +14,7 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use aizome_kit::prelude::*;
+use yukimi_config::lock::Input;
 use yukimi_config::sekka::Track;
 use yukimi_system::catalog::{self, Application};
 use yukimi_system::diff::Diff;
@@ -178,14 +179,33 @@ impl Ticked {
     }
 }
 
+/// What the input asks for. Only an explicit revision in `original` is a
+/// pin. A Git pin can also name a ref, but it doesn't follow that ref.
+pub enum BranchSource {
+    Branch(Option<String>),
+    Pinned(String),
+}
+
+impl BranchSource {
+    pub fn of(input: &Input) -> Self {
+        if let Some(rev) = input.original.as_ref().and_then(|source| source.rev.as_ref()) {
+            return Self::Pinned(rev.clone());
+        }
+        Self::Branch(input.original.as_ref().or(input.locked.as_ref()).and_then(|source| source.reference.clone()))
+    }
+
+    pub fn follows(&self, name: &str) -> bool {
+        matches!(self, Self::Branch(Some(branch)) if branch == name)
+    }
+}
+
 /// Choosing another branch for an input to follow.
 pub struct BranchChooser {
     pub sheet: WindowKey,
     pub input: String,
     /// GitHub's owner and repository, whose branches can be listed.
     pub repo: Option<(String, String)>,
-    /// The branch it follows now.
-    pub current: Option<String>,
+    pub current: BranchSource,
     pub typed: String,
     /// GitHub's answer, once it comes.
     pub branches: Option<Result<Vec<String>, String>>,
@@ -1143,7 +1163,7 @@ impl Yukimi {
     fn choose_branch(&mut self, input: String, cx: &mut Cx<Msg>) {
         let Some(found) = self.model.inputs.iter().find(|i| i.name == input) else { return };
         let Some(locked) = &found.locked else { return };
-        let current = found.original.as_ref().unwrap_or(locked).reference.clone();
+        let current = BranchSource::of(found);
         let repo = locked.github_repo();
         if let Some((owner, name)) = repo.clone()
             && !matches!(self.source, Source::Sample(_))
@@ -1165,7 +1185,7 @@ impl Yukimi {
         }
         cx.close_window(chooser.sheet);
         let input = chooser.input;
-        if Some(&branch) == chooser.current.as_ref() {
+        if chooser.current.follows(&branch) {
             self.note(format!("{input} already follows {branch}"), cx);
             return;
         }
