@@ -868,6 +868,7 @@ fn early_updates_ask_then_follow_sekkas_main() {
     assert!(has(&h, w, "Early updates"));
     h.send(Msg::Early(true));
     assert!(has(&h, w, "Turn on early updates?"), "{:?}", h.texts(w));
+    assert!(h.texts(w).iter().any(|t| t.contains("from nightly to main")));
     assert!(ran.lock().unwrap().is_empty());
     assert!(click_last(&mut h, w, "Turn On"));
     assert_eq!(
@@ -893,6 +894,7 @@ fn sekka_on_another_branch_goes_back_to_the_nightly() {
     assert!(!has(&h, w, "Early updates"));
     assert!(click_last(&mut h, w, "Back to Nightly"));
     assert!(has(&h, w, "Go back to nightly updates?"), "{:?}", h.texts(w));
+    assert!(h.texts(w).iter().any(|t| t.contains("from feature/x to nightly")));
     assert!(click_last(&mut h, w, "Cancel"));
     assert!(has(&h, w, "Sekka follows feature/x"));
     assert!(click_last(&mut h, w, "Back to Nightly"));
@@ -911,6 +913,18 @@ fn sekka_on_another_branch_goes_back_to_the_nightly() {
     assert_eq!(h.program().page, Page::Updates);
     assert!(has(&h, w, "Sekka is pinned to 2111c84"), "{:?}", h.texts(w));
     assert!(has(&h, w, "Go back to nightly updates?"), "{:?}", h.texts(w));
+    assert!(h.texts(w).iter().any(|t| t.contains("from pinned commit 2111c84 to nightly")));
+    assert!(ran.lock().unwrap().is_empty());
+}
+
+#[test]
+fn early_updates_name_the_pin_they_replace() {
+    let mut model = aizome_yukimi::fixture::model();
+    model.sekka_url = Some("github:bitemyapp/sekka/2111c84ac0b4555518b9482ec436f813d26905ef".into());
+    let (mut h, w, ran) = sample_of(model, WORKS, CHECKED);
+    h.send(Msg::Launched(vec!["--early".into()]));
+    assert!(h.texts(w).iter().any(|t| t.contains("from pinned commit 2111c84 to main")));
+    assert!(click_last(&mut h, w, "Cancel"));
     assert!(ran.lock().unwrap().is_empty());
 }
 
@@ -954,6 +968,7 @@ fn a_git_pin_on_nightly_can_follow_nightly_again() {
     assert!(!has(&h, sheet, "following"));
     h.send(Msg::Follow("nightly".into()));
     assert!(has(&h, w, "Follow nightly?"), "{:?}", h.program().notes);
+    assert!(h.texts(w).iter().any(|t| t.contains("from pinned commit 2111c84 to nightly")));
     assert!(click_last(&mut h, w, "Cancel"));
     assert!(ran.lock().unwrap().is_empty());
 }

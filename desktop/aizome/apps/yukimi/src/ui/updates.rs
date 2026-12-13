@@ -13,7 +13,7 @@ use yukimi_system::setup::Kind;
 
 use super::widgets::{monogram, tap};
 use super::{banner, caption, heading, mono, panel, tag};
-use crate::app::{BranchChooser, BranchSource, Msg, Yukimi};
+use crate::app::{BranchChooser, BranchSource, Msg, Yukimi, short_pin};
 use crate::checks;
 
 /// The toolbar's buttons: check, and update what has a newer version.
@@ -97,10 +97,6 @@ fn status(
         Some(Movement::Current) => vec![mono(age).role(Role::Text3).into(), tag("up to date", Role::Success)],
         None => vec![mono(age).role(Role::Text3).into()],
     }
-}
-
-fn short_pin(rev: &str) -> &str {
-    rev.get(..7).unwrap_or(rev)
 }
 
 /// The rows for a flake's inputs.

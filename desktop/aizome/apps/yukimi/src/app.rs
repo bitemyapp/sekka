@@ -179,6 +179,10 @@ impl Ticked {
     }
 }
 
+pub(crate) fn short_pin(rev: &str) -> &str {
+    rev.get(..7).unwrap_or(rev)
+}
+
 /// What the input asks for. Only an explicit revision in `original` is a
 /// pin. A Git pin can also name a ref, but it doesn't follow that ref.
 pub enum BranchSource {
@@ -196,6 +200,13 @@ impl BranchSource {
 
     pub fn follows(&self, name: &str) -> bool {
         matches!(self, Self::Branch(Some(branch)) if branch == name)
+    }
+
+    fn into_label(self) -> String {
+        match self {
+            Self::Branch(name) => name.unwrap_or_else(|| "the repository's default branch".into()),
+            Self::Pinned(rev) => format!("pinned commit {}", short_pin(&rev)),
+        }
     }
 }
 
@@ -1189,12 +1200,13 @@ impl Yukimi {
             self.note(format!("{input} already follows {branch}"), cx);
             return;
         }
+        let current = chooser.current.into_label();
         self.confirm(
             format!("Follow {branch}?"),
             format!(
-                "Yukimi points {input} at the newest commit of {branch} and builds your system with it, which asks for \
-                 an administrator password. Updates of {input} come from {branch} from then on. The current version \
-                 stays in History."
+                "Yukimi will switch {input} from {current} to {branch} and build your system with its newest commit. \
+                 This requires an administrator password. Future updates will follow {branch}. \
+                 The current version stays in History."
             ),
             "Follow".to_owned(),
             Operation::FollowBranch { input, branch },
@@ -1209,30 +1221,38 @@ impl Yukimi {
             return;
         }
         // Sekka on another branch or commit isn't on the nightly either.
-        match (self.model.track(), on) {
+        let current = match (self.model.track(), on) {
             (Some(Track::Early), true) => return self.note("Sekka updates early already", cx),
             (Some(Track::Nightly), false) => return self.note("Sekka updates from the nightly already", cx),
-            _ => {}
-        }
+            (Some(Track::Early), false) => "main".to_owned(),
+            (Some(Track::Nightly), true) => "nightly".to_owned(),
+            (Some(Track::Pinned(rev)), _) => BranchSource::Pinned(rev).into_label(),
+            (Some(Track::Branch(name)), _) => BranchSource::Branch(name).into_label(),
+            (None, _) => "its current source".to_owned(),
+        };
         let (heading, body, action) = if on {
             (
                 "Turn on early updates?",
-                "Sekka's changes then reach this computer as soon as they are merged, before the nightly checks \
-                 run, so now and then something may not work. Whatever Sekka's binary cache doesn't have yet is \
-                 built here, which can take a long time. Yukimi updates now, which asks for an administrator \
-                 password; the version you have now stays in History.",
+                format!(
+                    "Yukimi will switch Sekka from {current} to main. You'll get changes as soon as they merge, \
+                     before the nightly checks run. Some features may stop working. Building packages missing \
+                     from the cache can take a long time. Updating now requires an administrator password. \
+                     The current version stays in History."
+                ),
                 "Turn On",
             )
         } else {
             (
                 "Go back to nightly updates?",
-                "Sekka then updates from the nightly again, once its checks pass. Yukimi moves to the newest \
-                 nightly now, which asks for an administrator password; it may be older than what you have, and \
-                 the version you have now stays in History.",
+                format!(
+                    "Yukimi will switch Sekka from {current} to nightly. The latest nightly has passed its checks \
+                     but may be older than what you have. Updating now requires an administrator password. \
+                     The current version stays in History."
+                ),
                 "Go Back",
             )
         };
-        self.confirm(heading.to_owned(), body.to_owned(), action.to_owned(), Operation::Early { on }, cx);
+        self.confirm(heading.to_owned(), body, action.to_owned(), Operation::Early { on }, cx);
     }
 
     // Desktops.
