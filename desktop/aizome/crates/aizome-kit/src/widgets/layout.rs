@@ -626,9 +626,11 @@ impl Widget for ContainerWidget {
 
     fn edges(&self) -> Padding {
         let s = &self.style;
+        // The accent bar is drawn over the left edge.
+        let bar = s.left_bar.map_or(0.0, |(_, width)| width);
         if s.floating {
             // An edge all round, the highlight inside the top one.
-            return Padding { top: 2.0, ..Padding::all(1.0) };
+            return Padding { top: 2.0, left: bar.max(1.0), ..Padding::all(1.0) };
         }
         let none = Sides { top: false, right: false, bottom: false, left: false };
         let sides = s.edge.map_or(none, |(_, sides)| sides);
@@ -638,7 +640,7 @@ impl Widget for ContainerWidget {
             top: line(sides.top) + line(s.bevel),
             right: line(sides.right),
             bottom: line(sides.bottom),
-            left: line(sides.left),
+            left: line(sides.left).max(bar),
         }
     }
 

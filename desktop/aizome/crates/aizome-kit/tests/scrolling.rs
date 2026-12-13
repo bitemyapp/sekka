@@ -23,6 +23,7 @@ enum Page {
     OverflowingEdge,
     OverflowingFill,
     Well,
+    Barred,
     Framed,
 }
 
@@ -203,26 +204,28 @@ impl Program for Pages {
             // Rows with nothing under them but the well's fill, flush
             // against its edge (as Tansu's SMART attributes are), wider
             // than the well.
-            Page::Well => container(
-                scroll(
-                    column(
-                        (0..80)
-                            .map(|i| {
-                                text(format!("Attribute {i}: a reading wide enough that the well scrolls sideways as well as down"))
-                                    .into()
-                            })
-                            .collect::<Vec<_>>(),
+            Page::Well | Page::Barred => {
+                let well = container(
+                    scroll(
+                        column(
+                            (0..80)
+                                .map(|i| {
+                                    text(format!("Attribute {i}: a reading wide enough that the well scrolls sideways as well as down"))
+                                        .into()
+                                })
+                                .collect::<Vec<_>>(),
+                        )
+                        .spacing(5.0)
+                        .padding(10.0),
                     )
-                    .spacing(5.0)
-                    .padding(10.0),
+                    .both()
+                    .id("view"),
                 )
-                .both()
-                .id("view"),
-            )
-            .fill(Tone::Sunk)
-            .border(Edge::Line)
-            .bevel()
-            .into(),
+                .fill(Tone::Sunk)
+                .border(Edge::Line)
+                .bevel();
+                if self.page == Page::Barred { well.left_bar(Edge::Focus, 3.0).into() } else { well.into() }
+            }
             // A table between edges above and below it (as the file
             // chooser's is).
             Page::Framed => container(
@@ -403,7 +406,7 @@ fn edges_stay_put_pixel_for_pixel_at_each_scale() {
     // that isn't whole pixels again rather than moving it; the testing
     // platform moves it regardless, so whole scales only.)
     for scale in [1.0, 2.0] {
-        for page in [Page::Well, Page::Framed] {
+        for page in [Page::Well, Page::Barred, Page::Framed] {
             let mut h = Harness::new(Pages::new(page));
             let w = h.window();
             h.focus_window(w, true);
