@@ -7,10 +7,19 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 fn command(script: &str) -> PtyCommand {
+    // Exercise the fallback identity independently of dev-shell terminfo.
+    command_with_terminfo(script, Path::new(""))
+}
+
+fn command_with_terminfo(script: &str, directory: &Path) -> PtyCommand {
     let mut command = PtyCommand::new("/bin/sh");
     command.args = vec!["-c".into(), script.into()];
-    // This fixture checks the fallback identity, independently of dev-shell terminfo.
-    command.env.push(("HOTARU_TERMINFO_DIR".into(), "".into()));
+    // Bash honors SHELLOPTS even as sh. Keep xtrace out of the PTY's
+    // combined output so it cannot impersonate a readiness or data marker.
+    command.env.push(("SHELLOPTS".into(), "".into()));
+    command
+        .env
+        .push(("HOTARU_TERMINFO_DIR".into(), directory.as_os_str().into()));
     command
 }
 
@@ -408,17 +417,10 @@ fn default_term_works_on_remote_ssh_host_without_hotaru_terminfo() {
     write_minimal_hotaru_terminfo(&hotaru_ti);
 
     // Spawn a child with HOTARU_TERMINFO_DIR configured, matching packaged Hotaru.
-    let mut probe = PtyCommand::new("/bin/sh");
-    // Bash also honors SHELLOPTS when invoked as sh. In particular, xtrace
-    // would put a trace line before TERM in the PTY's combined output.
-    probe.env.push(("SHELLOPTS".into(), "".into()));
-    probe.args = vec![
-        "-c".into(),
-        "printf '%s\\n%s\\n%s\\n' \"$TERM\" \"${TERMINFO-}\" \"${TERMINFO_DIRS-}\"".into(),
-    ];
-    probe
-        .env
-        .push(("HOTARU_TERMINFO_DIR".into(), hotaru_ti.as_os_str().into()));
+    let probe = command_with_terminfo(
+        "printf '%s\\n%s\\n%s\\n' \"$TERM\" \"${TERMINFO-}\" \"${TERMINFO_DIRS-}\"",
+        &hotaru_ti,
+    );
     let pty = Pty::spawn(probe, PtySize::default()).unwrap();
     let raw = String::from_utf8(collect(&pty)).unwrap();
     let lines: Vec<&str> = raw.lines().collect();
