@@ -3945,3 +3945,196 @@ fn x11_auth_prompt_floats_syncs_above_and_protects_focus() {
     }
     assert!(late_has_above, "late-promoted X11 auth prompt must sync _NET_WM_STATE_ABOVE");
 }
+
+#[test]
+fn x11_presses_under_a_still_pointer_send_no_motion_or_xi2_slave_switch() {
+    // Regression test for Bitwig Studio double-click loss:
+    // A no-op `wl_pointer.motion` injected before each press makes Xwayland
+    // switch the master pointer between `xwayland-pointer` and
+    // `xwayland-relative-pointer` (`XI_DeviceChanged` / `SlaveSwitch`), causing
+    // XI2 clients to drop double-clicks. Exercise real XI2 (Bitwig-style
+    // XI2-only window + root `DEVICE_CHANGED`) at 1.5x HiDPI.
+    use x11rb::protocol::xinput::{self, ConnectionExt as _, EventMask as XiMask, XIEventMask};
+
+    let c = Compositor::start(Options {
+        outputs: &["1920x1200@1.5"],
+        renderer: Some("pixman"),
+        args: &["--with-xwayland"],
+        ..Default::default()
+    });
+    let display = wait_display(&c);
+    let (conn, screen_num) = connect_x11(&display);
+    let screen = &conn.setup().roots[screen_num];
+    let root = screen.root;
+
+    let xi_ver = conn.xinput_xi_query_version(2, 2).unwrap().reply().unwrap();
+    assert!(xi_ver.major_version >= 2, "Xwayland must expose XI2: {xi_ver:?}");
+
+    // Watch master pointer slave switches on root (same as `xinput test-xi2 --root`).
+    conn.xinput_xi_select_events(
+        root,
+        &[XiMask { deviceid: u16::from(xinput::Device::ALL_MASTER), mask: vec![XIEventMask::DEVICE_CHANGED] }],
+    )
+    .unwrap();
+
+    // Bitwig-like XI2-only toplevel (no core pointer mask, no WM_HINTS, no WM_TAKE_FOCUS).
+    let win = conn.generate_id().unwrap();
+    conn.create_window(
+        screen.root_depth,
+        win,
+        root,
+        0,
+        0,
+        400,
+        300,
+        0,
+        WindowClass::INPUT_OUTPUT,
+        screen.root_visual,
+        &CreateWindowAux::new().background_pixel(0x3366cc),
+    )
+    .unwrap();
+    conn.change_property8(PropMode::REPLACE, win, AtomEnum::WM_CLASS, AtomEnum::STRING, b"xi2dbl\0Xi2Dbl")
+        .unwrap();
+    conn.change_property8(PropMode::REPLACE, win, AtomEnum::WM_NAME, AtomEnum::STRING, b"Xi2DoubleClick")
+        .unwrap();
+    conn.xinput_xi_select_events(
+        win,
+        &[XiMask {
+            deviceid: u16::from(xinput::Device::ALL_MASTER),
+            mask: vec![
+                XIEventMask::BUTTON_PRESS
+                    | XIEventMask::BUTTON_RELEASE
+                    | XIEventMask::MOTION
+                    | XIEventMask::DEVICE_CHANGED,
+            ],
+        }],
+    )
+    .unwrap();
+    conn.map_window(win).unwrap();
+    conn.flush().unwrap();
+
+    let w = c.wait_window("Xi2Dbl");
+    c.ok(Request::Focus { id: w.id });
+    let (cx, cy) = centre(&c.window("Xi2Dbl").unwrap());
+    synth(&c, vec![Synthetic::PointerMotion { x: cx, y: cy }]);
+    c.settle();
+    while conn.poll_for_event().unwrap().is_some() {}
+
+    let collect = |conn: &RustConnection, until: &dyn Fn(&[XEvent]) -> bool| -> Vec<XEvent> {
+        let mut evs = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && !until(&evs) {
+            while let Some(ev) = conn.poll_for_event().unwrap() {
+                evs.push(ev);
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        evs
+    };
+
+    // Two clicks under a still pointer (double-click).
+    for _ in 0..2 {
+        synth(
+            &c,
+            vec![
+                Synthetic::PointerButton { button: "left".into(), pressed: true },
+                Synthetic::PointerButton { button: "left".into(), pressed: false },
+            ],
+        );
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    let evs = collect(&conn, &|evs| {
+        evs.iter().filter(|e| matches!(e, XEvent::XinputButtonRelease(_))).count() == 2
+    });
+    let presses: Vec<_> = evs
+        .iter()
+        .filter_map(|e| if let XEvent::XinputButtonPress(b) = e { Some((b.event, b.sourceid)) } else { None })
+        .collect();
+    assert_eq!(presses.len(), 2, "both XI2 presses must reach the window: {evs:?}");
+    assert_eq!(presses[0].0, win);
+    assert_eq!(presses[1].0, win);
+    assert_eq!(presses[0].1, presses[1].1, "both clicks must come from the same XI2 source device: {evs:?}");
+    assert!(
+        !evs.iter().any(|e| matches!(e, XEvent::XinputMotion(_))),
+        "still clicks must not emit spurious XI_Motion: {evs:?}"
+    );
+    // Allow at most the initial switch into the button device before click 1;
+    // zero XI_DeviceChanged may occur between click 1 press and click 2 release.
+    let first_press_idx = evs.iter().position(|e| matches!(e, XEvent::XinputButtonPress(_))).unwrap();
+    let mid_switches: Vec<_> = evs[first_press_idx..]
+        .iter()
+        .filter(|e| matches!(e, XEvent::XinputDeviceChanged(_)))
+        .collect();
+    assert!(
+        mid_switches.is_empty(),
+        "no XI_DeviceChanged (SlaveSwitch) allowed between clicks of a double-click: {evs:?}"
+    );
+
+    // Real pointer movement still reaches the XI2 window.
+    synth(&c, vec![Synthetic::PointerMotion { x: cx + 8.0, y: cy }]);
+    let evs = collect(&conn, &|evs| evs.iter().any(|e| matches!(e, XEvent::XinputMotion(_))));
+    assert!(
+        evs.iter().any(|e| matches!(e, XEvent::XinputMotion(m) if m.event == win)),
+        "a real motion must reach the XI2 window: {evs:?}"
+    );
+}
+
+#[test]
+fn x11_pointer_warp_honored_while_button_held() {
+    // DAWs and audio plugins (Bitwig, JUCE, Serum 2) warp the cursor back to a
+    // knob center while holding the left mouse button (implicit `ClickGrab`).
+    // `PointerWarpHandler::warp_pointer` must update Aizome's compositor pointer
+    // position during `ClickGrab` (per `wp_pointer_warp_v1`), not silently drop
+    // the warp so the cursor snaps back on the next event.
+    let c = Compositor::start(xwayland_opts(&[]));
+    let display = wait_display(&c);
+    let (conn, screen_num) = connect_x11(&display);
+    let win = create_solid_x11_window(&conn, screen_num, 400, 300, 0x226688, "warp\0WarpKnob", "WarpKnob");
+    let w = c.wait_window("WarpKnob");
+    c.ok(Request::Focus { id: w.id });
+    let (cx, cy) = centre(&c.window("WarpKnob").unwrap());
+
+    // Enter window, hold left button (installs ClickGrab), drag away from center.
+    synth(
+        &c,
+        vec![
+            Synthetic::PointerMotion { x: cx, y: cy },
+            Synthetic::PointerButton { button: "left".into(), pressed: true },
+            Synthetic::PointerMotion { x: cx + 60.0, y: cy + 40.0 },
+        ],
+    );
+    c.settle();
+
+    // Warp cursor to surface-local (50, 60) while left button is STILL held.
+    conn.warp_pointer(x11rb::NONE, win, 0, 0, 0, 0, 50, 60).unwrap();
+    conn.flush().unwrap();
+    c.settle();
+    std::thread::sleep(Duration::from_millis(80));
+    c.settle();
+
+    // Release left button, drain prior events, then click WITHOUT moving the pointer:
+    // if Aizome dropped the held-button warp, `pointer_pos` stayed at (cx+60, cy+40)
+    // and this stationary click would snap back there instead of landing at (50, 60).
+    synth(&c, vec![Synthetic::PointerButton { button: "left".into(), pressed: false }]);
+    c.settle();
+    while conn.poll_for_event().unwrap().is_some() {}
+
+    synth(&c, vec![Synthetic::Click { button: "left".into() }]);
+    let mut press = None;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while press.is_none() && Instant::now() < deadline {
+        while let Some(ev) = conn.poll_for_event().unwrap() {
+            if let XEvent::ButtonPress(b) = ev
+                && b.event == win
+            {
+                press = Some((b.event_x, b.event_y));
+            }
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let (px, py) = press.expect("stationary click after held-button warp must arrive");
+    assert!(
+        (px - 50).abs() <= 2 && (py - 60).abs() <= 2,
+        "held-button XWarpPointer must update compositor pointer_pos to ~(50, 60), got ({px}, {py})"
+    );
+}

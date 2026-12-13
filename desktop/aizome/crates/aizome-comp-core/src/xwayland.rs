@@ -1436,7 +1436,15 @@ impl PointerWarpHandler for State {
             return;
         }
         let Some(pointer) = self.az.seat.get_pointer() else { return };
-        if pointer.is_grabbed() {
+        // Per wp_pointer_warp_v1, honor warps while the surface has pointer
+        // focus including under an implicit button-press ClickGrab (used by
+        // DAWs/plugins for infinite knob drags), while still rejecting warps
+        // during compositor move/resize/tab, popup, or DnD grabs.
+        if pointer.is_grabbed()
+            && !pointer
+                .with_grab(|_, g| g.is::<smithay::input::pointer::ClickGrab<State>>())
+                .unwrap_or(false)
+        {
             return;
         }
         // Honor pointer warp only when the requesting surface (or its root) has

@@ -29,5 +29,5 @@ wayland-protocols-misc = { version = "0.3", features = ["client"] }
 png = "0.18"
 libc = "0.2"
 serde_json.workspace = true
-x11rb = "0.14"
+x11rb = { version = "0.14", features = ["xinput"] }
 zbus = { version = "5.19", default-features = false, features = ["async-io", "blocking-api"] }
