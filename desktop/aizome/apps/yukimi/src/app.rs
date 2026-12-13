@@ -1231,13 +1231,19 @@ impl Yukimi {
             (None, _) => "its current source".to_owned(),
         };
         let (heading, body, action) = if on {
+            // A custom GitHub URL such as /main?dir=sub names main without
+            // recording an explicit choice of early updates.
+            let change = if current == "main" {
+                "Sekka will keep following main with early updates enabled.".to_owned()
+            } else {
+                format!("Yukimi will switch Sekka from {current} to main.")
+            };
             (
                 "Turn on early updates?",
                 format!(
-                    "Yukimi will switch Sekka from {current} to main. You'll get changes as soon as they merge, \
-                     before the nightly checks run. Some features may stop working. Building packages missing \
-                     from the cache can take a long time. Updating now requires an administrator password. \
-                     The current version stays in History."
+                    "{change} You'll get changes as soon as they merge, before the nightly checks run. Some \
+                     features may stop working. Building packages missing from the cache can take a long time. \
+                     Updating now requires an administrator password. The current version stays in History."
                 ),
                 "Turn On",
             )

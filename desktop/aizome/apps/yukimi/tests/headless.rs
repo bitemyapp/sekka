@@ -929,6 +929,18 @@ fn early_updates_name_the_pin_they_replace() {
 }
 
 #[test]
+fn early_updates_on_a_custom_main_source_keep_the_same_branch() {
+    let mut model = aizome_yukimi::fixture::model();
+    model.sekka_url = Some("github:bitemyapp/sekka/main?dir=sub".into());
+    let (mut h, w, ran) = sample_of(model, WORKS, CHECKED);
+    h.send(Msg::Launched(vec!["--early".into()]));
+    assert!(!h.texts(w).iter().any(|t| t.contains("from main to main")), "{:?}", h.texts(w));
+    assert!(h.texts(w).iter().any(|t| t.contains("keep following main")));
+    assert!(click_last(&mut h, w, "Cancel"));
+    assert!(ran.lock().unwrap().is_empty());
+}
+
+#[test]
 fn a_locked_revision_does_not_pin_a_followed_branch() {
     let (mut h, w, ran) = sample(WORKS);
     h.send(Msg::Show(Page::Updates));
