@@ -1372,7 +1372,10 @@ fn column_dividers_keep_their_cursor_over_the_strip_scrollbar() {
     let resized = h.program().settings.column_width;
     assert!(resized > before);
     h.leave(w);
-    h.enter(w, grip - Vec2::new(36.0, 0.0));
+    // Empty space on re-entry has no widget to replace a stale resize cursor.
+    h.enter(w, Point::new(1.0, 1.0));
+    assert_eq!(cursor(&h), Some(Cursor::Default));
+    h.move_to(w, grip - Vec2::new(36.0, 0.0));
     assert_eq!(h.program().settings.column_width, resized);
 }
 

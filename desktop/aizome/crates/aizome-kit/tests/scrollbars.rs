@@ -604,6 +604,20 @@ fn leaving_the_divider_restores_the_new_panes_cursor() {
 }
 
 #[test]
+fn a_divider_keeps_its_resize_cursor_while_dragging_across_a_pane() {
+    let mut h = Harness::new(SplitApp { resized: Vec::new() });
+    let w = h.window();
+    let left = h.find_id(w, "left").unwrap();
+    let divider = Point::new(left.x1 + 1.0, left.center().y);
+    let pane = h.find_id(w, "right").unwrap().center();
+    h.press(w, divider, PointerButton::Left, 1);
+    assert_eq!(cursor(&h), Some(Cursor::ColResize));
+    h.move_to(w, pane);
+    assert_eq!(cursor(&h), Some(Cursor::ColResize));
+    h.release(w, pane, PointerButton::Left);
+}
+
+#[test]
 fn a_cancelled_split_drag_does_not_resize_on_reentry() {
     let mut h = Harness::new(SplitApp { resized: Vec::new() });
     let w = h.window();
@@ -797,6 +811,21 @@ impl Program for FieldsScroll {
 }
 
 #[test]
+fn a_thumb_keeps_its_cursor_as_fields_scroll_under_the_pointer() {
+    let mut h = Harness::new(FieldsScroll);
+    let w = h.window();
+    let s = h.find_id(w, "scroller").unwrap();
+    let field = h.find_id(w, "f2").unwrap().center();
+    h.move_to(w, field);
+    h.press(w, Point::new(s.x1 - 4.0, s.y0 + 8.0), PointerButton::Left, 1);
+    assert_eq!(cursor(&h), Some(Cursor::Default));
+    h.move_to(w, field);
+    assert_eq!(cursor(&h), Some(Cursor::Default));
+    h.release(w, field, PointerButton::Left);
+    assert_eq!(cursor(&h), Some(Cursor::Text));
+}
+
+#[test]
 fn scroll_view_hands_the_cursor_back_to_a_child_under_its_hover_strip() {
     let mut h = Harness::new(FieldsScroll);
     let w = h.window();
@@ -871,13 +900,21 @@ fn a_bar_drag_ending_over_another_widget_shows_that_widgets_cursor() {
     assert!(t.y0 >= e.y1, "the target should be below the editor: {t:?} {e:?}");
 
     // Take the editor's thumb and let it go over the target below.
-    h.drag(w, Point::new(e.x1 - 4.0, e.y0 + 8.0), Point::new(e.x1 - 4.0, t.center().y), 6);
+    h.press(w, Point::new(e.x1 - 4.0, e.y0 + 8.0), PointerButton::Left, 1);
+    h.move_to(w, t.center());
+    assert_eq!(cursor(&h), Some(Cursor::Default), "the thumb owns the cursor until release");
+    h.release(w, t.center(), PointerButton::Left);
     assert_eq!(cursor(&h), Some(Cursor::Pointer), "the target's cursor once the drag ends over it");
     assert_eq!(h.program().pressed, 0, "the drag's release must not press the target");
 
     // Back on the editor's text: its own cursor.
     h.move_to(w, e.center());
     assert_eq!(cursor(&h), Some(Cursor::Text));
+
+    // The release handler can still choose a cursor within the same widget.
+    let start = Point::new(e.x1 - 4.0, e.y1 - 8.0);
+    h.drag(w, start, start - Vec2::new(0.0, 30.0), 3);
+    assert_eq!(cursor(&h), Some(Cursor::Default));
 }
 
 // 7. The bar's strip is kept from children for hover and the left button

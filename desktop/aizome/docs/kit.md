@@ -427,10 +427,17 @@ dragging a thumb by hand: call `sync` in `layout`, return
 wheel/key scrolls, route pointer and timer events through `event` before
 content handling, and pass `metrics.tracks()` as `fixed` to `cx.scrolled`.
 
+The hover strip extends two points beyond the press target. If a selection,
+pan or resize takes the press there, call `bars.leave(cx)` when the gesture
+starts. It can end inside the widget without a pointer leave. Keep routing
+timer, leave and cancel events to the bars during the gesture.
+
 Use `cx.capture_drag(PointerButton::Left)` for a drag that belongs to one
 button. Pressing another button during the drag cannot start a second
-gesture or finish the first. Widgets that handle several buttons at once
-can use `cx.capture_pointer()`.
+gesture or finish the first. The drag keeps its cursor as the pointer
+crosses other widgets. On release, `cx.reset_cursor()` restores the cursor
+of the widget under the pointer. Widgets that handle several buttons at
+once can use `cx.capture_pointer()`.
 
 When the window loses pointer capture, `Event::PointerCancel` ends the
 press. Clear pending drags and resizes without committing a click. The kit
