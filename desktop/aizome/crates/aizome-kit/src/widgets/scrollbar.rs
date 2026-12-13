@@ -457,6 +457,23 @@ impl ScrollBars {
         }
     }
 
+    /// Route events when the content can also take a drag. A press just
+    /// beyond a track can widen it without grabbing it. Keep that hover
+    /// for a click, but clear it as soon as a selection, pan or resize
+    /// leaves the strip, even if it never leaves the widget.
+    pub fn event_with_content_drag(&self, cx: &mut EventCx, event: &Event, dragging: bool) -> ScrollBarEvent {
+        if !dragging || matches!(event, Event::Timer(_) | Event::PointerLeave | Event::PointerCancel) {
+            return self.event(cx, event);
+        }
+        if let Event::PointerMove { pos, .. } | Event::PointerUp { pos, .. } = event {
+            let st = cx.state::<ScrollBarState>();
+            if st.hover.is_some() && st.metrics.hover_axis(*pos) != st.hover {
+                self.leave(cx);
+            }
+        }
+        ScrollBarEvent::Ignored
+    }
+
     /// Handle pointer and timer events for the scroll bars.
     pub fn event(&self, cx: &mut EventCx, event: &Event) -> ScrollBarEvent {
         match event {

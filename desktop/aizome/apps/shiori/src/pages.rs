@@ -376,19 +376,17 @@ impl Widget for PagesWidget {
 
     fn event(&mut self, cx: &mut EventCx, event: &Event) -> Status {
         let size = cx.size();
-        if !self.st.dragging || matches!(event, Event::Timer(_) | Event::PointerLeave | Event::PointerCancel) {
-            match ScrollBars::new().event(cx, event) {
-                ScrollBarEvent::ScrollTo { axis, offset } => {
-                    let next = match axis {
-                        ScrollAxis::Vertical => (self.st.scroll.0, offset),
-                        ScrollAxis::Horizontal => (offset, self.st.scroll.1),
-                    };
-                    cx.emit(&MsgFn::new(Msg::ScrollTo(self.st.window, next)));
-                    return Status::Handled;
-                }
-                ScrollBarEvent::Handled => return Status::Handled,
-                ScrollBarEvent::Ignored => {}
+        match ScrollBars::new().event_with_content_drag(cx, event, self.st.dragging) {
+            ScrollBarEvent::ScrollTo { axis, offset } => {
+                let next = match axis {
+                    ScrollAxis::Vertical => (self.st.scroll.0, offset),
+                    ScrollAxis::Horizontal => (offset, self.st.scroll.1),
+                };
+                cx.emit(&MsgFn::new(Msg::ScrollTo(self.st.window, next)));
+                return Status::Handled;
             }
+            ScrollBarEvent::Handled => return Status::Handled,
+            ScrollBarEvent::Ignored => {}
         }
         match pages_event(cx, event, &self.st, self.bar_metrics(size)) {
             Some(m) => {
@@ -462,15 +460,11 @@ fn pages_event(cx: &mut EventCx, ev: &Event, st: &Pages, bars: ScrollMetrics) ->
     let w = st.window;
     match ev {
         Event::PointerDown { pos, button: PointerButton::Left, clicks, mods } => {
-            ScrollBars::new().leave(cx);
             Some(Msg::Press { window: w, at: *pos, clicks: *clicks, shift: mods.shift() })
         }
         // The middle button takes hold of the pages, for moving about
         // them zoomed in without a sideways wheel.
-        Event::PointerDown { pos, button: PointerButton::Middle, .. } if !st.dragging => {
-            ScrollBars::new().leave(cx);
-            Some(Msg::PanStart(w, *pos))
-        }
+        Event::PointerDown { pos, button: PointerButton::Middle, .. } if !st.dragging => Some(Msg::PanStart(w, *pos)),
         Event::PointerMove { pos, .. } if st.dragging => Some(Msg::DragTo(w, *pos)),
         Event::PointerMove { pos, .. } => {
             // The pages take the pointer, so their enclosing drop area's

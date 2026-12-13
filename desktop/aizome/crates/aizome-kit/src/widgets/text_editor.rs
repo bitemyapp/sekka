@@ -1520,19 +1520,17 @@ impl Widget for EditorWidget {
             let st = cx.state::<EditorState>();
             st.drag.is_some() || st.drag_text.is_some()
         };
-        if !dragging || matches!(event, Event::Timer(_) | Event::PointerLeave | Event::PointerCancel) {
-            match Self::scrollbars().event(cx, event) {
-                ScrollBarEvent::ScrollTo { axis: ScrollAxis::Vertical, offset } => {
-                    self.scroll_to_v(cx, offset);
-                    return Status::Handled;
-                }
-                ScrollBarEvent::ScrollTo { axis: ScrollAxis::Horizontal, offset } => {
-                    self.scroll_to_h(cx, offset);
-                    return Status::Handled;
-                }
-                ScrollBarEvent::Handled => return Status::Handled,
-                ScrollBarEvent::Ignored => {}
+        match Self::scrollbars().event_with_content_drag(cx, event, dragging) {
+            ScrollBarEvent::ScrollTo { axis: ScrollAxis::Vertical, offset } => {
+                self.scroll_to_v(cx, offset);
+                return Status::Handled;
             }
+            ScrollBarEvent::ScrollTo { axis: ScrollAxis::Horizontal, offset } => {
+                self.scroll_to_h(cx, offset);
+                return Status::Handled;
+            }
+            ScrollBarEvent::Handled => return Status::Handled,
+            ScrollBarEvent::Ignored => {}
         }
         match event {
             Event::Scroll { delta, mods, .. } => {
@@ -1550,9 +1548,6 @@ impl Widget for EditorWidget {
                     cx.emit_any(msg);
                     return Status::Handled;
                 }
-                // A selection can start in the bar's hover strip and finish
-                // inside the editor without a pointer leave.
-                Self::scrollbars().leave(cx);
                 let text = &self.snap.rope;
                 let r = match clicks {
                     2 => {

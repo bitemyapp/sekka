@@ -155,6 +155,23 @@ fn home_restores_the_whole_first_row_of_a_wrapped_paragraph() {
 }
 
 #[test]
+fn clicking_without_moving_keeps_the_editor_scrollbar_wide() {
+    let (mut h, w, e) = editor(&"line\n".repeat(100), true);
+    let strip = Rect::new(e.x1 - 12.0, e.y1 - 40.0, e.x1, e.y1);
+    let track = |h: &mut Harness<Editor>| h.render_rect(w, strip, 1.0).to_rgba8().unwrap();
+    let idle = track(&mut h);
+    let pos = Point::new(e.x1 - 13.0, e.y0 + 30.0);
+    h.move_to(w, pos);
+    let wide = track(&mut h);
+    assert!(wide != idle);
+    h.press(w, pos, PointerButton::Left, 1);
+    assert!(track(&mut h) == wide);
+    h.release(w, pos, PointerButton::Left);
+    h.advance(LINGER);
+    assert!(track(&mut h) == wide);
+}
+
+#[test]
 fn selecting_just_inside_the_scrollbar_hover_strip_clears_the_track() {
     for cancel in [false, true] {
         let (mut h, w, e) = editor(&"line\n".repeat(100), true);

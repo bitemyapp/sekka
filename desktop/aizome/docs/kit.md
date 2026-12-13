@@ -427,10 +427,11 @@ dragging a thumb by hand: call `sync` in `layout`, return
 wheel/key scrolls, route pointer and timer events through `event` before
 content handling, and pass `metrics.tracks()` as `fixed` to `cx.scrolled`.
 
-The hover strip extends two points beyond the press target. If a selection,
-pan or resize takes the press there, call `bars.leave(cx)` when the gesture
-starts. It can end inside the widget without a pointer leave. Keep routing
-timer, leave and cancel events to the bars during the gesture.
+The hover strip extends two points beyond the press target. If the content
+also supports selection, panning or resizing, use
+`bars.event_with_content_drag(cx, event, dragging)`. A click in that strip
+keeps the bar wide. Dragging away clears the hover even when the pointer
+stays inside the widget.
 
 Use `cx.capture_drag(PointerButton::Left)` for a drag that belongs to one
 button. Pressing another button during the drag cannot start a second
