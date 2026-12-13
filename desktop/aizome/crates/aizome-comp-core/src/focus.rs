@@ -88,9 +88,23 @@ impl KeyboardTarget<State> for Focus {
 
 impl PointerTarget<State> for Focus {
     fn enter(&self, seat: &Seat<State>, data: &mut State, event: &MotionEvent) {
+        data.az.pointer_sent = Some((self.clone(), event.location));
         PointerTarget::enter(&self.0, seat, data, event)
     }
     fn motion(&self, seat: &Seat<State>, data: &mut State, event: &MotionEvent) {
+        // Skip redundant motion events when neither the focused surface nor
+        // the surface-local position changed (such as the press-time focus
+        // refresh in `State::pointer_button`). Real focus/origin changes
+        // under a stationary pointer (#177) still enter or update coordinates.
+        match &mut data.az.pointer_sent {
+            Some((focus, location)) if focus == self => {
+                if *location == event.location {
+                    return;
+                }
+                *location = event.location;
+            }
+            sent => *sent = Some((self.clone(), event.location)),
+        }
         PointerTarget::motion(&self.0, seat, data, event)
     }
     fn relative_motion(&self, seat: &Seat<State>, data: &mut State, event: &RelativeMotionEvent) {
@@ -130,6 +144,9 @@ impl PointerTarget<State> for Focus {
         PointerTarget::gesture_hold_end(&self.0, seat, data, event)
     }
     fn leave(&self, seat: &Seat<State>, data: &mut State, serial: Serial, time: u32) {
+        if data.az.pointer_sent.as_ref().is_some_and(|(focus, _)| focus == self) {
+            data.az.pointer_sent = None;
+        }
         PointerTarget::leave(&self.0, seat, data, serial, time)
     }
 }

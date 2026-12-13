@@ -602,3 +602,115 @@ fn a_window_under_a_resting_pointer_has_it_at_once() {
     let focus = input().pointer_focus;
     assert!(focus.as_deref().is_some_and(|f| f.contains("test.resting")), "{focus:?}");
 }
+
+/// Pressing under a stationary pointer must not emit redundant
+/// `wl_pointer.motion` events when neither the focused surface nor the
+/// surface-local position changed (including after a held drag + release).
+#[test]
+fn stationary_double_click_sends_no_noop_motion() {
+    let c = Compositor::start(Options::default());
+    let a = c.client(Spec::new("org.example.dblclick", 0x2266cc));
+    let w = c.wait_window("org.example.dblclick");
+    let (cx, cy) = centre(&w);
+    motion(&c, cx, cy);
+    a.wait_seen("pointer entered", |s| !s.enters.is_empty());
+    c.settle();
+    let motions_before = a.seen().motions.len();
+
+    for _ in 0..2 {
+        stationary_click(&c);
+    }
+    a.wait_seen("two clicks delivered", |s| s.buttons.len() == 4);
+    assert_eq!(
+        a.seen().motions.len(),
+        motions_before,
+        "stationary presses must not inject redundant wl_pointer.motion: {:?}",
+        a.seen().motions
+    );
+
+    // Real motion (including under an active click grab) still arrives, and a
+    // subsequent stationary click at the new spot still sends no extra motion.
+    c.ok(Request::Synthesize {
+        events: vec![
+            Synthetic::PointerButton { button: "left".into(), pressed: true },
+            Synthetic::PointerMotion { x: cx + 6.0, y: cy + 4.0 },
+            Synthetic::PointerButton { button: "left".into(), pressed: false },
+        ],
+    });
+    a.wait_seen("drag motion and release delivered", |s| s.buttons.len() == 6 && s.motions.len() > motions_before);
+    let motions_after_drag = a.seen().motions.len();
+    stationary_click(&c);
+    a.wait_seen("click after drag delivered", |s| s.buttons.len() == 8);
+    assert_eq!(
+        a.seen().motions.len(),
+        motions_after_drag,
+        "stationary press after drag must not inject redundant wl_pointer.motion: {:?}",
+        a.seen().motions
+    );
+}
+
+/// Leaving a surface clears cached pointer state so re-entering at the exact
+/// same coordinates still sends `enter`, and subsequent motion still arrives.
+#[test]
+fn leave_and_reenter_same_coordinates_clears_cached_motion() {
+    let c = Compositor::start(Options::default());
+    let a = c.client(Spec::new("org.example.reenter", 0x338866));
+    let w = c.wait_window("org.example.reenter");
+    let (cx, cy) = centre(&w);
+    motion(&c, cx, cy);
+    a.wait_seen("first enter", |s| s.enters.len() == 1);
+
+    // Move off the window onto empty desktop, then back to the exact same spot.
+    motion(&c, 2.0, 2.0);
+    a.wait_seen("left window", |s| s.leaves == 1);
+    motion(&c, cx, cy);
+    a.wait_seen("re-entered window", |s| s.enters.len() == 2);
+    c.settle();
+
+    let motions_before = a.seen().motions.len();
+    stationary_click(&c);
+    a.wait_seen("click after re-enter", |s| s.buttons.len() == 2);
+    assert_eq!(a.seen().motions.len(), motions_before, "no-op motion after re-enter must be skipped");
+
+    motion(&c, cx + 10.0, cy);
+    a.wait_seen("real motion after re-enter", |s| s.motions.len() == motions_before + 1);
+}
+
+/// When the same surface moves underneath a stationary pointer (e.g. toggling
+/// Fill), the press-time focus refresh (#177) still delivers the updated
+/// surface-local coordinates before the button press.
+#[test]
+fn moved_surface_under_stationary_pointer_updates_coordinates_before_press() {
+    let c = Compositor::start(Options::default());
+    let a = c.client(Spec::new("org.example.moved", 0x884422));
+    let w = c.wait_window("org.example.moved");
+    let (cx, cy) = centre(&w);
+    motion(&c, cx, cy);
+    a.wait_seen("entered centered window", |s| !s.enters.is_empty());
+    let initial_local = *a.seen().enters.last().unwrap();
+    let motions_before = a.seen().motions.len();
+
+    // Fill shifts the window's origin to the top-left of the usable area while
+    // the pointer stays at global (cx, cy), changing surface-local coordinates.
+    c.ok(Request::Fill { id: Some(w.id), state: Some(true) });
+    c.wait_windows("window filled", |ws| ws.iter().any(|win| win.id == w.id && win.fill));
+    let filled = c.window("org.example.moved").unwrap();
+    assert_ne!(filled.geometry.x, w.geometry.x, "Fill must shift window origin");
+    a.wait_seen("client committed filled size", |s| s.size == (filled.geometry.w, filled.geometry.h));
+    c.settle();
+
+    stationary_click(&c);
+    a.wait_seen("stationary click after Fill delivered", |s| s.buttons.len() == 2);
+    let seen = a.seen();
+    assert!(
+        seen.motions.len() > motions_before,
+        "press-time refresh must still send updated local coords when surface moved: {seen:?}"
+    );
+    let (lx, ly) = *seen.motions.last().unwrap();
+    let expected_x = cx - f64::from(filled.geometry.x);
+    let expected_y = cy - f64::from(filled.geometry.y);
+    assert!(
+        (lx - expected_x).abs() <= 1.0 && (ly - expected_y).abs() <= 1.0,
+        "expected updated local coords ~({expected_x}, {expected_y}), got ({lx}, {ly}) (was {initial_local:?})"
+    );
+}
