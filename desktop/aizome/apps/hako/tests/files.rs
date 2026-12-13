@@ -830,7 +830,8 @@ fn hidden_files_show_on_asking() {
         repeat: false,
         code: hako::ui::keys::KEY_DOT,
         modifiers: Modifiers::SUPER | Modifiers::SHIFT,
-        composing: None, native: Default::default(),
+        composing: None,
+        native: Default::default(),
     };
     assert!(matches!(hako::ui::view::window_key(&k), Some(Msg::ToggleHidden)));
 }
@@ -1302,6 +1303,31 @@ fn fileview_and_column_strip_scrollbars_click_and_drag() {
         col0_after.x0 > col0_before.x0 + 50.0,
         "column strip scrollbar did not scroll left: {col0_before:?} -> {col0_after:?}"
     );
+}
+
+#[test]
+fn dragging_a_file_away_from_the_scrollbar_clears_its_hover() {
+    use std::time::Duration;
+
+    let s = Sandbox::new("file-drag-bar");
+    populate(&s);
+    for i in 0..80 {
+        s.file(&format!("home/Documents/item-{i:03}.txt"), "x");
+    }
+    let (mut h, w) = open(&s, "Documents", Layout::List);
+    let list = h.find_id(w, "col-0").unwrap();
+    // Sample above the row that becomes selected during the drag.
+    let lane = Rect::new(list.x1 - 10.0, list.y0, list.x1, list.y0 + list.height() / 3.0);
+    let bar = |h: &mut Harness<Hako>| h.render_rect(w, lane, 1.0).to_rgba8().unwrap();
+    h.advance(Duration::from_secs(3));
+    let resting = bar(&mut h);
+    let from = Point::new(list.x1 - 13.0, list.center().y);
+    h.move_to(w, from);
+    assert!(bar(&mut h) != resting, "the bar did not widen over the file");
+    // Both ends of the drag are in the list. There is no pointer leave.
+    h.drag(w, from, list.center(), 1);
+    h.advance(Duration::from_secs(3));
+    assert!(bar(&mut h) == resting, "the bar stayed wide after the file drag");
 }
 
 #[test]

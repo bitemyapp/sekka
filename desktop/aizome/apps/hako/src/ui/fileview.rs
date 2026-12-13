@@ -786,7 +786,7 @@ impl<Msg: Clone + Send + 'static> Widget for ViewWidget<Msg> {
             let st = cx.state::<ViewState>();
             st.band.is_some() || st.press.is_some()
         };
-        if !dragging || matches!(event, Event::Timer(_) | Event::PointerCancel) {
+        if !dragging || matches!(event, Event::Timer(_) | Event::PointerLeave | Event::PointerCancel) {
             match ScrollBars::new().event(cx, event) {
                 ScrollBarEvent::ScrollTo { offset, .. } => {
                     let st = cx.state::<ViewState>();
@@ -836,6 +836,9 @@ impl<Msg: Clone + Send + 'static> Widget for ViewWidget<Msg> {
                 let row = self.hit(*pos, off, &t);
                 match button {
                     PointerButton::Left => {
+                        // A file or rubber-band drag can start in the bar's
+                        // hover strip and end without leaving this view.
+                        ScrollBars::new().leave(cx);
                         let Some(i) = row else {
                             // Empty space: nothing selected, and a rubber
                             // band where there's room for one.

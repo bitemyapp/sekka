@@ -963,6 +963,30 @@ fn link_cursor_in_the_scrollbar_hover_strip() {
 }
 
 #[test]
+fn selecting_or_panning_away_from_the_scrollbar_clears_its_hover() {
+    let mut r = rig("bar-hover", &[("long.pdf", common::long(10))], &["long.pdf"]);
+    let h = &mut r.h;
+    let w = h.window();
+    let pages = h.find_id(w, "pages").unwrap();
+    let lane = Rect::new(pages.x1 - 10.0, pages.y0, pages.x1, pages.y1);
+    let bar = |h: &mut Harness<Shiori>| h.render_rect(w, lane, 1.0).to_rgba8().unwrap();
+    let from = Point::new(pages.x1 - 13.0, pages.center().y);
+    // At this zoom the pages fit horizontally. Dragging across the view
+    // leaves the right margin underneath the scrollbar unchanged.
+    for button in [PointerButton::Middle, PointerButton::Left] {
+        h.advance(Duration::from_secs(3));
+        let resting = bar(h);
+        h.move_to(w, from);
+        assert!(bar(h) != resting, "the bar did not widen");
+        h.press(w, from, button, 1);
+        h.move_to(w, pages.center());
+        h.release(w, pages.center(), button);
+        h.advance(Duration::from_secs(3));
+        assert!(bar(h) == resting, "the bar stayed wide after a {button:?} drag");
+    }
+}
+
+#[test]
 fn scrollbars_click_and_drag_in_both_axes() {
     let mut r = rig("scrollbars-drag", &[("long.pdf", common::long(10))], &["long.pdf"]);
     let w = r.h.window();

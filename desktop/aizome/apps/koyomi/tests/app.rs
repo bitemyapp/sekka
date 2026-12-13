@@ -492,8 +492,18 @@ fn event_resize_cursor_in_the_scrollbar_hover_strip() {
     assert_eq!(h.platform.cursors.values().next(), Some(&Cursor::Default));
     h.move_to(w, edge(13.0));
     assert_eq!(h.platform.cursors.values().next(), Some(&Cursor::RowResize));
-    h.drag(w, edge(13.0), edge(13.0) + Vec2::new(0.0, 24.0), 4);
+    let to = Point::new(grid.x0 - 10.0, edge(13.0).y + 24.0);
+    h.drag(w, edge(13.0), to, 4);
     assert_eq!(ends(&h, "Farmers' market"), ["12:00"]);
+
+    // Releasing over the sidebar should leave the bar as thin as when
+    // moving there normally, with the same resized event underneath.
+    let lane = Rect::new(grid.x1 - 10.0, grid.y0, grid.x1, grid.y1);
+    let released = h.render_rect(w, lane, 1.0).to_rgba8().unwrap();
+    h.move_to(w, grid.center());
+    h.move_to(w, to);
+    let resting = h.render_rect(w, lane, 1.0).to_rgba8().unwrap();
+    assert!(released == resting, "the bar stayed wide after resizing an event");
 }
 
 #[test]

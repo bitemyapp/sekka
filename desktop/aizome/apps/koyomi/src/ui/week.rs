@@ -470,7 +470,9 @@ impl<Msg: Send + 'static> Widget for Grid<Msg> {
     }
 
     fn event(&mut self, cx: &mut EventCx, event: &Event) -> Status {
-        if cx.state::<GridState>().drag.is_none() || matches!(event, Event::Timer(_) | Event::PointerCancel) {
+        if cx.state::<GridState>().drag.is_none()
+            || matches!(event, Event::Timer(_) | Event::PointerLeave | Event::PointerCancel)
+        {
             match BARS.event(cx, event) {
                 ScrollBarEvent::ScrollTo { offset, .. } => {
                     let s = offset.clamp(0.0, self.geo.max_scroll()).round();
@@ -494,6 +496,7 @@ impl<Msg: Send + 'static> Widget for Grid<Msg> {
             Event::PointerDown { pos, button: PointerButton::Left, clicks, .. } => {
                 let p = *pos;
                 let Some(col) = self.geo.col_at(p.x) else { return Status::Handled };
+                BARS.leave(cx);
                 let day = self.data.days[col];
                 let minute = self.geo.minute_at(p.y);
                 match self.hit_block(p) {
