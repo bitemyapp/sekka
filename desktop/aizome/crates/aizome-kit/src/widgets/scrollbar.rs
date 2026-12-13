@@ -66,7 +66,7 @@ impl ScrollRange {
     }
 
     pub fn overflows(self) -> bool {
-        self.visible > 0.0 && self.content > self.visible + 0.5
+        self.offset.is_finite() && self.content.is_finite() && self.visible > 0.0 && self.content > self.visible + 0.5
     }
 
     pub fn clamped_offset(self) -> f64 {
@@ -136,11 +136,12 @@ impl ScrollMetrics {
         let vp = self.viewport;
         let w = if wide { BAR_WIDE } else { BAR_THIN };
         let corner = if self.both_overflow() { BAR_WIDE + 2.0 * MARGIN } else { MARGIN };
+        // Reserve a point each for the thumb and its travel on either axis.
         match axis {
             ScrollAxis::Vertical => {
                 let y0 = vp.y0 + MARGIN;
                 let y1 = vp.y1 - corner;
-                if y1 <= y0 + 1.0 || vp.width() <= 1.0 {
+                if y1 < y0 + 2.0 || vp.width() <= 1.0 {
                     return None;
                 }
                 let x1 = (vp.x1 - MARGIN).max(vp.x0 + 1.0);
@@ -154,7 +155,7 @@ impl ScrollMetrics {
             ScrollAxis::Horizontal => {
                 let x0 = vp.x0 + MARGIN;
                 let x1 = vp.x1 - corner;
-                if x1 <= x0 + 1.0 || vp.height() <= 1.0 {
+                if x1 < x0 + 2.0 || vp.height() <= 1.0 {
                     return None;
                 }
                 let y1 = (vp.y1 - MARGIN).max(vp.y0 + 1.0);

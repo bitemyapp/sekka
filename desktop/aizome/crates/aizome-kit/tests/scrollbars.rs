@@ -693,6 +693,21 @@ impl Program for StandaloneBar {
 }
 
 #[test]
+fn invalid_ranges_and_tracks_too_short_for_a_thumb_are_inert() {
+    let viewport = Rect::new(0.0, 0.0, 100.0, 100.0);
+    for range in [ScrollRange::new(0.0, 100.0, f64::INFINITY), ScrollRange::new(f64::NAN, 100.0, 500.0)] {
+        assert!(!ScrollMetrics::vertical(viewport, range).has(ScrollAxis::Vertical));
+    }
+    // Only 1.25 points remain between the margins. Both the rounded thumb
+    // and its travel need at least one point.
+    let range = ScrollRange::new(0.0, 5.25, 40.0);
+    let v = ScrollMetrics::vertical(Rect::new(0.0, 0.0, 20.0, 5.25), range);
+    let h = ScrollMetrics::horizontal(Rect::new(0.0, 0.0, 5.25, 20.0), range);
+    assert!(!v.has(ScrollAxis::Vertical));
+    assert!(!h.has(ScrollAxis::Horizontal));
+}
+
+#[test]
 fn short_tracks_allow_thumb_travel_on_both_axes() {
     let range = ScrollRange::new(0.0, 32.0, 500.0);
     let bars = ScrollMetrics::both(Rect::new(0.0, 0.0, 32.0, 32.0), range, range);
