@@ -4,6 +4,7 @@ use aizome_kit::prelude::*;
 use aizome_kit::sidestep_ui::{Cursor, Key, Modifiers, NamedKey, PointerButton};
 use aizome_kit::testing::Harness;
 use aizome_kit::theme::{Appearance, SizeChoice};
+use aizome_kit::widgets::scrollbar::LINGER;
 use aizome_kit::{EditorAction, EditorContent, LineStyle, Span};
 use std::sync::Arc;
 
@@ -138,6 +139,46 @@ fn offscreen_wrapped_line_reflows_on_size_and_line_height_changes() {
 }
 
 #[test]
+fn home_restores_the_whole_first_row_of_a_wrapped_paragraph() {
+    let (mut h, w, e) = editor(&"A long wrapped paragraph. ".repeat(100), true);
+    // Compare the text away from the blinking caret and the overlay scrollbar.
+    let body = Rect::new(e.x0 + 32.0, e.y0, e.x1 - 16.0, e.y1);
+    let snapshot = |h: &mut Harness<Editor>| h.render_rect(w, body, 1.0).to_rgba8().unwrap();
+    h.click(w, e.origin() + Vec2::new(12.0, 18.0));
+    let fresh = snapshot(&mut h);
+    h.named(w, NamedKey::ArrowRight, Modifiers::NONE);
+    h.scroll(w, e.center(), Vec2::new(0.0, 310.0));
+    assert!(snapshot(&mut h) != fresh);
+    h.named(w, NamedKey::Home, Modifiers::NONE);
+    assert_eq!(h.program().content.selection().head, 0);
+    assert!(snapshot(&mut h) == fresh, "Home left the top row partially scrolled");
+}
+
+#[test]
+fn selecting_just_inside_the_scrollbar_hover_strip_clears_the_track() {
+    for cancel in [false, true] {
+        let (mut h, w, e) = editor(&"line\n".repeat(100), true);
+        // Sample the track below the selection, away from the caret.
+        let strip = Rect::new(e.x1 - 12.0, e.y1 - 40.0, e.x1, e.y1);
+        let track = |h: &mut Harness<Editor>| h.render_rect(w, strip, 1.0).to_rgba8().unwrap();
+        let idle = track(&mut h);
+        let start = Point::new(e.x1 - 13.0, e.y0 + 30.0);
+        h.move_to(w, start);
+        assert!(track(&mut h) != idle, "the hover strip should widen the bar");
+        h.press(w, start, PointerButton::Left, 1);
+        h.move_to(w, e.center());
+        assert!(!h.program().content.selection().is_empty());
+        if cancel {
+            h.leave(w);
+        } else {
+            h.release(w, e.center(), PointerButton::Left);
+        }
+        h.advance(LINGER);
+        assert!(track(&mut h) == idle, "selection left the track visible (cancel={cancel})");
+    }
+}
+
+#[test]
 fn cancelling_a_selection_frees_the_scrollbar() {
     let (mut h, w, e) = editor(&"line\n".repeat(100), true);
     h.press(w, e.origin() + Vec2::new(20.0, 18.0), PointerButton::Left, 1);
@@ -162,6 +203,6 @@ fn page_down_reveals_then_hides_the_scrollbar() {
     }
     let strip = Rect::new(e.x1 - 12.0, e.y0, e.x1, e.y1);
     let bar = h.render_rect(w, strip, 1.0).to_rgba8().unwrap();
-    h.advance(aizome_kit::widgets::scrollbar::LINGER);
+    h.advance(LINGER);
     assert!(bar != h.render_rect(w, strip, 1.0).to_rgba8().unwrap());
 }

@@ -17,7 +17,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use ropey::Rope;
-use sidestep_ui::{Color, Cursor, Ime, Key, Modifiers, NamedKey, PointerButton, TextLayout, Wrap};
+use sidestep_ui::{Caret, Color, Cursor, Ime, Key, Modifiers, NamedKey, PointerButton, TextLayout, Wrap};
 
 use crate::editing::{next_word, prev_word, word_at};
 use crate::editor::{EditorAction, EditorContent, EditorSnapshot, Granularity, Highlighter, Selection};
@@ -684,21 +684,22 @@ impl EditorWidget {
             let len = line_text(&self.snap.rope, l.line).chars().count();
             at >= l.start && at <= l.start + len
         })?;
-        Some(self.line_caret(l, at, preedit_caret))
+        let c = self.line_caret(l, at, preedit_caret);
+        let x = (self.text_x + c.x - self.scroll_x).round();
+        // As tall as the type, centred in its row (the board's caret).
+        let h = (self.line_h * 0.76).round().min(c.height.max(1.0));
+        let y = l.y + c.top + ((c.height - h) / 2.0).max(0.0);
+        Some(Rect::new(x, y.round(), x + 2.0, (y + h).round()))
     }
 
-    fn line_caret(&self, l: &Laid, at: usize, preedit_caret: Option<usize>) -> Rect {
+    /// The caret and its full visual row in the line's layout coordinates.
+    fn line_caret(&self, l: &Laid, at: usize, preedit_caret: Option<usize>) -> Caret {
         let raw = line_text(&self.snap.rope, l.line);
         let mut b = byte_of(&raw, at - l.start);
         if let Some(pre) = &l.preedit {
             b = pre.start + preedit_caret.unwrap_or(pre.len()).min(pre.len());
         }
-        let c = l.layout.caret(b, false);
-        let x = (self.text_x + c.x - self.scroll_x).round();
-        // As tall as the type, centred in its row (the board's caret).
-        let h = (self.line_h * 0.76).round().min(c.height.max(1.0));
-        let y = l.y + c.top + ((c.height - h) / 2.0).max(0.0);
-        Rect::new(x, y.round(), x + 2.0, (y + h).round())
+        l.layout.caret(b, false)
     }
 
     fn emit(&self, cx: &mut EventCx, a: EditorAction) {
@@ -926,7 +927,7 @@ impl EditorWidget {
             let frac_line = (target / lh).clamp(0.0, (lines - 1) as f64);
             let top = (frac_line.floor() as usize).min(lines - 1);
             let frac = frac_line - top as f64;
-            let off = if frac > 0.0 {
+            let off = if self.opts.wrap && frac > 0.0 {
                 let h = self.line_height_for(cx, top).max(lh);
                 (frac * h).min((h - lh).max(0.0)).round()
             } else {
@@ -1198,8 +1199,8 @@ impl Widget for EditorWidget {
                 // caret row without jumping back to the paragraph's start.
                 if reveal && line == caret_line && l.h > self.line_h {
                     let caret = self.line_caret(&l, head, preedit_caret);
-                    let visible = (size.height - 2.0 * pad).max(caret.height());
-                    off = off.max(caret.y1 - visible).min(caret.y0);
+                    let visible = (size.height - 2.0 * pad).max(caret.height);
+                    off = off.max(caret.top + caret.height - visible).min(caret.top);
                 }
                 // Reflow may have shortened the paragraph since we scrolled.
                 off = off.clamp(0.0, (l.h - self.line_h).max(0.0));
@@ -1519,7 +1520,7 @@ impl Widget for EditorWidget {
             let st = cx.state::<EditorState>();
             st.drag.is_some() || st.drag_text.is_some()
         };
-        if !dragging || matches!(event, Event::Timer(_)) {
+        if !dragging || matches!(event, Event::Timer(_) | Event::PointerLeave | Event::PointerCancel) {
             match Self::scrollbars().event(cx, event) {
                 ScrollBarEvent::ScrollTo { axis: ScrollAxis::Vertical, offset } => {
                     self.scroll_to_v(cx, offset);
@@ -1549,6 +1550,9 @@ impl Widget for EditorWidget {
                     cx.emit_any(msg);
                     return Status::Handled;
                 }
+                // A selection can start in the bar's hover strip and finish
+                // inside the editor without a pointer leave.
+                Self::scrollbars().leave(cx);
                 let text = &self.snap.rope;
                 let r = match clicks {
                     2 => {

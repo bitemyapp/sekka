@@ -307,6 +307,27 @@ fn text_editor_100k_line_drag_only_highlights_a_few_viewports() {
     assert!(line > 80_000, "expected scrollbar drag near bottom of 100k doc, landed on line {line}");
 }
 
+#[test]
+fn unwrapped_scrollbar_jump_highlights_the_top_line_once() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // 101 line breaks put the middle of the track halfway through line 50.
+    // Unwrapped scrolling only needs the line number to place it at the top.
+    let hits = Arc::new(AtomicUsize::new(0));
+    let mut h = Harness::new(EditorEdgeApp {
+        doc: EditorContent::new(&"line\n".repeat(101)),
+        wrap: false,
+        highlight_count: hits.clone(),
+        count_line: Some(50),
+    });
+    let w = h.window();
+    let e = h.find_id(w, "edge-ed").unwrap();
+    hits.store(0, Ordering::Relaxed);
+    h.click(w, Point::new(e.x1 - 4.0, e.center().y));
+    assert_eq!(hits.load(Ordering::Relaxed), 1);
+}
+
 // 2. ScrollWidget: full-width children must not steal scrollbar clicks, hover clears on leave,
 //    vertical-only scroll views don't paint horizontal bars, and linger resets properly.
 
