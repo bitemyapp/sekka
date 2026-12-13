@@ -277,16 +277,34 @@ struct Laid {
     key: u64,
 }
 
+impl Laid {
+    fn unwrapped_width(&self) -> f64 {
+        // TextLayout::size excludes trailing spaces, which still take up
+        // editable columns. Only ask for full line metrics when needed.
+        if self.text.ends_with(char::is_whitespace) {
+            self.layout.lines().iter().map(|line| line.x + line.width).fold(0.0, f64::max)
+        } else {
+            self.layout.size().width
+        }
+    }
+}
+
 /// How far a press on the selection moves before it drags the text out.
 const DRAG_SLOP: f64 = 4.0;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct EditorFont {
+    mono: bool,
+    size_bits: u64,
+    line_height_bits: u64,
+}
 
 #[derive(PartialEq, Eq)]
 struct LastExtraKey {
     line_bytes: usize,
     line_sig: u64,
     width_bits: u64,
-    mono: bool,
-    size_bits: u64,
+    font: EditorFont,
     preedit: String,
 }
 
@@ -295,14 +313,29 @@ struct LastExtraCache {
     extra: f64,
 }
 
-#[derive(Default, PartialEq, Eq)]
-struct MaxLineKey {
-    version: u64,
-    len_bytes: usize,
-    len_lines: usize,
-    first_chunk_ptr: usize,
-    mono: bool,
-    size_bits: u64,
+struct WidestLine {
+    font: EditorFont,
+    line: usize,
+    lines: usize,
+    fingerprint: (usize, u64),
+    width: f64,
+}
+
+impl WidestLine {
+    // An edit elsewhere must not shrink the range and pull the view left.
+    // Try the same line first, then its position counted from the end in
+    // case lines were inserted or removed above it.
+    fn retain(mut self, rope: &Rope, font: EditorFont) -> Option<Self> {
+        if self.font != font {
+            return None;
+        }
+        let shifted = rope.len_lines().checked_sub(self.lines - self.line).filter(|&line| line != self.line);
+        self.line = std::iter::once(self.line)
+            .chain(shifted)
+            .find(|&line| rope.get_line(line).is_some_and(|s| line_fingerprint(s) == self.fingerprint))?;
+        self.lines = rope.len_lines();
+        Some(self)
+    }
 }
 
 /// Fast fingerprint for a single rope line: hashes all bytes when short
@@ -315,7 +348,10 @@ fn line_fingerprint(slice: ropey::RopeSlice<'_>) -> (usize, u64) {
     len.hash(&mut fx);
     if len <= 4096 {
         for chunk in slice.chunks() {
-            chunk.hash(&mut fx);
+            // A nearby edit can split a chunk without changing this line.
+            for &byte in chunk.as_bytes() {
+                fx.write_u8(byte);
+            }
         }
     } else {
         if let Some(first) = slice.chunks().next() {
@@ -359,8 +395,7 @@ pub(crate) struct EditorState {
     /// The selection the last layout showed.
     shown_selection: Option<Selection>,
     /// Widest unwrapped line seen for the current document/font state.
-    max_line_w: f64,
-    max_line_key: MaxLineKey,
+    widest: Option<WidestLine>,
     /// Cached extra wrapped height of the off-screen final logical line.
     last_extra_cache: Option<LastExtraCache>,
 }
@@ -794,7 +829,7 @@ impl EditorWidget {
 
     fn horizontal_bounds(&self) -> (f64, f64) {
         let visible_w = (self.size.width - self.text_x - self.opts.padding).max(1.0);
-        let widest = self.lines.iter().map(|l| l.layout.size().width).fold(self.max_line_w, f64::max);
+        let widest = self.max_line_w;
         let content_w = if widest > visible_w - 0.5 { widest + 8.0 } else { widest };
         (visible_w, content_w)
     }
@@ -880,7 +915,12 @@ impl EditorWidget {
         let base_max = (lines - 1) as f64 * lh;
         let total_max = base_max + self.last_extra;
         let target = target_offset.clamp(0.0, total_max);
-        let (top, off) = if target >= base_max {
+        let (top, off) = if self.opts.wrap && target >= total_max {
+            // An off-screen final line was measured without its styles.
+            // At the endpoint it will be visible, so use its actual height.
+            let last = lines - 1;
+            (last, (self.line_height_for(cx, last) - lh).max(0.0).round())
+        } else if target >= base_max {
             (lines - 1, (target - base_max).clamp(0.0, self.last_extra).round())
         } else {
             let frac_line = (target / lh).clamp(0.0, (lines - 1) as f64);
@@ -1171,7 +1211,11 @@ impl Widget for EditorWidget {
             line += 1;
         }
         self.lines = laid;
-        let size_bits = self.opts.size.unwrap_or(0.0).to_bits();
+        let font_key = EditorFont {
+            mono: self.opts.mono,
+            size_bits: font.size.to_bits(),
+            line_height_bits: self.opts.line_height.to_bits(),
+        };
         self.last_extra = if self.opts.wrap && lines > 0 {
             let last_line = lines - 1;
             if let Some(l) = self.lines.last().filter(|l| l.line == last_line) {
@@ -1183,8 +1227,7 @@ impl Widget for EditorWidget {
                     line_bytes,
                     line_sig,
                     width_bits: width.unwrap_or(0.0).to_bits(),
-                    mono: self.opts.mono,
-                    size_bits,
+                    font: font_key,
                     preedit: p.to_owned(),
                 };
                 let cached =
@@ -1208,25 +1251,40 @@ impl Widget for EditorWidget {
         self.scroll_x = scroll_x;
         self.caret = self.caret_rect(head, preedit_caret);
         if !self.opts.wrap {
-            let max_key = MaxLineKey {
-                version: self.snap.version,
-                len_bytes: self.snap.rope.len_bytes(),
-                len_lines: lines,
-                first_chunk_ptr: self.snap.rope.chunks().next().map_or(0, |s| s.as_ptr() as usize),
-                mono: self.opts.mono,
-                size_bits,
-            };
-            let vis_widest = self.lines.iter().map(|l| l.layout.size().width).fold(0.0_f64, f64::max);
-            // Include the caret's right edge so trailing spaces beyond
-            // `TextLayout::size().width` stay reachable horizontally.
+            let rope = &self.snap.rope;
             let caret_right = self.caret.map_or(0.0, |c| (c.x0 - self.text_x + scroll_x + 2.0).max(0.0));
             let st = cx.state::<EditorState>();
-            if st.max_line_key != max_key {
-                st.max_line_key = max_key;
-                st.max_line_w = 0.0;
+            let mut widest = st
+                .widest
+                .take()
+                .and_then(|w| w.retain(rope, font_key))
+                .filter(|w| !self.lines.iter().any(|l| l.line == w.line && l.preedit.is_none()));
+            let mut max_width = widest.as_ref().map_or(0.0, |w| w.width);
+            // Cancelling a composition leaves the document version unchanged.
+            // Count that line for this layout only, including its caret.
+            let mut composed_w = 0.0;
+            let mut new_widest = None;
+            for line in &self.lines {
+                let width = line.unwrapped_width();
+                let width = if line.line == caret_line { width.max(caret_right) } else { width };
+                if line.preedit.is_some() {
+                    composed_w = width;
+                } else if width > max_width {
+                    max_width = width;
+                    new_widest = Some(line.line);
+                }
             }
-            st.max_line_w = st.max_line_w.max(vis_widest).max(caret_right);
-            self.max_line_w = st.max_line_w;
+            if let Some(line) = new_widest {
+                widest = Some(WidestLine {
+                    font: font_key,
+                    line,
+                    lines,
+                    fingerprint: line_fingerprint(rope.line(line)),
+                    width: max_width,
+                });
+            }
+            st.widest = widest;
+            self.max_line_w = max_width.max(composed_w);
         }
         // Sideways, without wrapping: keep the caret in sight.
         if !self.opts.wrap
@@ -1256,6 +1314,7 @@ impl Widget for EditorWidget {
         let mut old = std::mem::take(&mut st.drawn);
         let mut old_caret = st.caret;
         let old_x = std::mem::replace(&mut st.drawn_x, scroll_x);
+        let revealed = reveal && (top, off, scroll_x) != (st.top_line, st.top_offset, st.scroll_x);
         st.top_line = top;
         st.top_offset = off;
         st.scroll_x = scroll_x;
@@ -1269,6 +1328,9 @@ impl Widget for EditorWidget {
         st.caret = self.caret;
         let metrics = self.scroll_metrics(top, off, scroll_x);
         self.bars = Self::scrollbars().sync(cx, metrics);
+        if revealed {
+            Self::scrollbars().notify_scrolled_in_layout(cx, metrics);
+        }
         let full = width_changed || old.is_empty();
         if !full {
             // Scrolled: the lines still showing move as pixels (sideways
