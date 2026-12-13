@@ -257,9 +257,9 @@ fn choices(c: &Chooser) -> Element<Msg> {
 }
 
 /// The app can supply both the filter names and the accept label. Give
-/// the checkbox its natural width, reserve a usable dropdown if present,
+/// the checkbox its natural width, reserve up to 80pt for the dropdown,
 /// then let the buttons take what they need. The dropdown can use the
-/// remaining space without pushing the buttons off the right edge.
+/// remaining space up to its 220pt cap.
 struct BottomRow;
 
 impl Widget for BottomRow {
@@ -276,13 +276,15 @@ impl Widget for BottomRow {
         let check = usize::from(filtered);
         let hidden = cx.layout_child(check, loose);
         let remaining = loose.max.width - hidden.width - GAP;
-        let reserve = if filtered { FILTER_MIN + GAP } else { 0.0 };
+        // A short filter such as "All" needs less than the allowance for
+        // a long name. Leave that space for the app's action label.
+        let mut filter = if filtered { cx.layout_child(0, loose) } else { Size::ZERO };
+        let reserve = if filtered { filter.width.min(FILTER_MIN) + GAP } else { 0.0 };
         let buttons = cx.layout_child(check + 1, loose.with_max_width(remaining - reserve));
-        let filter = if filtered {
-            cx.layout_child(0, loose.with_max_width(remaining - buttons.width - GAP))
-        } else {
-            Size::ZERO
-        };
+        let room = remaining - buttons.width - GAP;
+        if filtered && filter.width > room {
+            filter = cx.layout_child(0, loose.with_max_width(room));
+        }
         let x = if filtered { filter.width + GAP } else { 0.0 };
         let size = bc.constrain(Size::new(
             x + hidden.width + GAP + buttons.width,

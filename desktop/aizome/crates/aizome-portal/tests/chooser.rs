@@ -362,6 +362,25 @@ fn long_filter_and_long_accept_label_keep_hidden_checkbox_usable() {
 }
 
 #[test]
+fn a_short_filter_leaves_room_for_the_full_accept_label() {
+    let home = Home::new("short-filter");
+    let label = "Export all selected files to the current directory";
+    let mut r = request(Mode::Save, &home.path("Downloads"));
+    r.current_name = Some("chosen.txt".into());
+    r.accept_label = Some(label.into());
+    r.filters = vec![Filter { name: "All".into(), rules: vec![Rule::Glob("*".into())] }];
+    let mut h = chooser(&home, r);
+    let w = h.window();
+    let natural = h.find(w, label).unwrap().width();
+    let hidden = h.find(w, "Show hidden files").unwrap();
+    let cancel = h.find(w, "Cancel").unwrap();
+    // Remove only the extra space before Cancel, leaving the usual 10pt gap.
+    let spare = cancel.x0 - hidden.x1 - 10.0;
+    h.resize(w, Size::new((h.size(w).width - spare).max(560.0), 360.0));
+    assert_eq!(h.find(w, label).unwrap().width(), natural);
+}
+
+#[test]
 fn an_extra_long_accept_label_leaves_the_other_controls_usable() {
     let home = Home::new("long-action");
     let label = "Save the selected files to the current directory, then return to the application";
@@ -383,7 +402,7 @@ fn an_extra_long_accept_label_leaves_the_other_controls_usable() {
         assert!(hidden.width() >= hidden_width && hidden.x1 <= cancel.x0, "{hidden:?} {cancel:?}");
         if filtered {
             let filter = h.find_id(w, "chooser-filter").unwrap();
-            assert!(filter.width() >= 48.0 && filter.x1 <= hidden.x0, "{filter:?} {hidden:?}");
+            assert!(filter.width() >= 80.0 && filter.x1 <= hidden.x0, "{filter:?} {hidden:?}");
         }
         assert!(cancel.width() >= 64.0 && cancel.x1 <= accept.x0);
         assert!(accept.width() >= 64.0 && accept.x1 <= 560.0 && accept.width() < wide.width());
