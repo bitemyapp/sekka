@@ -658,6 +658,8 @@ pub fn sync_outputs(state: &mut State) {
         let xft_dpi_scaled = (96.0 * scale * 1024.0).round() as i32;
         let gdk_scale = scale.floor().max(1.0) as i32;
         let gdk_unscaled = (96.0 * (scale / gdk_scale as f64) * 1024.0).round() as i32;
+        let double_click_distance = (5.0 * scale).round().max(5.0) as i32;
+        let dnd_drag_threshold = (8.0 * scale).round().max(8.0) as i32;
         let gtk_theme = if desired.dark { "Adwaita-dark" } else { "Adwaita" };
 
         if let Err(e) = wm.set_xresources(&[
@@ -680,6 +682,9 @@ pub fn sync_outputs(state: &mut State) {
                 ("Gtk/CursorThemeSize".to_string(), XSettingValue::Integer(xcursor_size as i32)),
                 ("Net/ThemeName".to_string(), XSettingValue::String(gtk_theme.to_string())),
                 ("Net/IconThemeName".to_string(), XSettingValue::String("Adwaita".to_string())),
+                ("Net/DoubleClickTime".to_string(), XSettingValue::Integer(400)),
+                ("Net/DoubleClickDistance".to_string(), XSettingValue::Integer(double_click_distance)),
+                ("Net/DndDragThreshold".to_string(), XSettingValue::Integer(dnd_drag_threshold)),
                 ("Gtk/FontName".to_string(), XSettingValue::String("Archivo 11".to_string())),
             ]
             .into_iter(),

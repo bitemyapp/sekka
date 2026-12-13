@@ -3468,6 +3468,9 @@ fn x11_cursor_xsettings_resources_and_ewmh_states() {
         "Gtk/CursorThemeName",
         "Gtk/CursorThemeSize",
         "Net/ThemeName",
+        "Net/DoubleClickTime",
+        "Net/DoubleClickDistance",
+        "Net/DndDragThreshold",
         "Gtk/FontName",
         "Xft/Antialias",
     ] {
@@ -4137,4 +4140,96 @@ fn x11_pointer_warp_honored_while_button_held() {
         (px - 50).abs() <= 2 && (py - 60).abs() <= 2,
         "held-button XWarpPointer must update compositor pointer_pos to ~(50, 60), got ({px}, {py})"
     );
+}
+
+fn parse_xsettings_ints(data: &[u8]) -> std::collections::HashMap<String, i32> {
+    let mut map = std::collections::HashMap::new();
+    if data.len() < 12 {
+        return map;
+    }
+    let le = data[0] == 0;
+    let read_u16 = |b: &[u8]| if le { u16::from_le_bytes([b[0], b[1]]) } else { u16::from_be_bytes([b[0], b[1]]) };
+    let read_u32 =
+        |b: &[u8]| if le { u32::from_le_bytes([b[0], b[1], b[2], b[3]]) } else { u32::from_be_bytes([b[0], b[1], b[2], b[3]]) };
+    let read_i32 =
+        |b: &[u8]| if le { i32::from_le_bytes([b[0], b[1], b[2], b[3]]) } else { i32::from_be_bytes([b[0], b[1], b[2], b[3]]) };
+    let count = read_u32(&data[8..12]) as usize;
+    let mut off = 12usize;
+    for _ in 0..count {
+        if off + 4 > data.len() {
+            break;
+        }
+        let stype = data[off];
+        let name_len = read_u16(&data[off + 2..off + 4]) as usize;
+        off += 4;
+        if off + name_len > data.len() {
+            break;
+        }
+        let name = String::from_utf8_lossy(&data[off..off + name_len]).into_owned();
+        off += name_len + ((4 - (name_len % 4)) % 4);
+        off += 4; // last_change_serial
+        match stype {
+            0 => {
+                if off + 4 > data.len() {
+                    break;
+                }
+                map.insert(name, read_i32(&data[off..off + 4]));
+                off += 4;
+            }
+            1 => {
+                if off + 4 > data.len() {
+                    break;
+                }
+                let vlen = read_u32(&data[off..off + 4]) as usize;
+                off += 4 + vlen + ((4 - (vlen % 4)) % 4);
+            }
+            2 => {
+                off += 8;
+            }
+            _ => break,
+        }
+    }
+    map
+}
+
+#[test]
+fn x11_xsettings_publishes_scale_aware_double_click_and_drag_thresholds() {
+    // At fractional HiDPI (e.g. 1.5x), Gdk/WindowScalingFactor is 1 while
+    // Xwayland scales pointer coordinates by 1.5x, so a normal 4pt hand drift
+    // between clicks becomes 6 X11 px (exceeding GTK's default 5 px threshold)
+    // unless Net/DoubleClickDistance is scaled alongside Net/DoubleClickTime
+    // and Net/DndDragThreshold.
+    for (output_spec, expected_dist, expected_dnd) in [("1280x800@1", 5, 8), ("1920x1200@1.5", 8, 12)] {
+        let c = Compositor::start(Options {
+            outputs: &[output_spec],
+            renderer: Some("pixman"),
+            args: &["--with-xwayland"],
+            ..Default::default()
+        });
+        let display = wait_display(&c);
+        let (conn, _screen_num) = connect_x11(&display);
+        let xsettings_s0 = intern(&conn, "_XSETTINGS_S0");
+        let xsettings_prop = intern(&conn, "_XSETTINGS_SETTINGS");
+
+        let mut ints = std::collections::HashMap::new();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            let owner = conn.get_selection_owner(xsettings_s0).unwrap().reply().unwrap().owner;
+            if owner != x11rb::NONE {
+                let reply = conn
+                    .get_property(false, owner, xsettings_prop, xsettings_prop, 0, 64 * 1024)
+                    .unwrap()
+                    .reply()
+                    .unwrap();
+                ints = parse_xsettings_ints(&reply.value);
+                if ints.contains_key("Net/DoubleClickTime") {
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(ints.get("Net/DoubleClickTime"), Some(&400), "{output_spec}: {ints:?}");
+        assert_eq!(ints.get("Net/DoubleClickDistance"), Some(&expected_dist), "{output_spec}: {ints:?}");
+        assert_eq!(ints.get("Net/DndDragThreshold"), Some(&expected_dnd), "{output_spec}: {ints:?}");
+    }
 }
