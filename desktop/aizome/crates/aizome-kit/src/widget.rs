@@ -43,7 +43,7 @@ pub enum Event {
         button: PointerButton,
         mods: Modifiers,
     },
-    /// The pointer left the widget (it was the one under the pointer).
+    /// The widget stopped being hot or the pointer left its subtree.
     PointerLeave,
     /// The window lost an active pointer capture before its release arrived
     /// (for example, the compositor took the pointer mid-drag).
@@ -748,6 +748,7 @@ pub(crate) struct Out {
     pub relayout: bool,
     pub focus: Option<FocusRequest>,
     pub capture: Option<bool>,
+    pub drag_button: Option<PointerButton>,
     pub cursor: Option<CursorRequest>,
     pub ime: Option<(bool, Option<Rect>)>,
     pub ticks: Vec<(NodeId, Duration)>,
@@ -908,6 +909,13 @@ impl EventCx<'_, '_> {
     /// Keep getting the pointer's moves and its release, wherever it goes.
     pub fn capture_pointer(&mut self) {
         self.out.capture = Some(true);
+    }
+
+    /// Capture a single-button drag. Other buttons cannot start a second
+    /// gesture or end this one while the drag is in progress.
+    pub fn capture_drag(&mut self, button: PointerButton) {
+        self.capture_pointer();
+        self.out.drag_button = Some(button);
     }
 
     pub fn release_pointer(&mut self) {

@@ -427,10 +427,16 @@ dragging a thumb by hand: call `sync` in `layout`, return
 wheel/key scrolls, route pointer and timer events through `event` before
 content handling, and pass `metrics.tracks()` as `fixed` to `cx.scrolled`.
 
+Use `cx.capture_drag(PointerButton::Left)` for a drag that belongs to one
+button. Pressing another button during the drag cannot start a second
+gesture or finish the first. Widgets that handle several buttons at once
+can use `cx.capture_pointer()`.
+
 When the window loses pointer capture, `Event::PointerCancel` ends the
-press. Clear pending drags and resizes without committing a click.
-`Event::PointerLeave` only clears hover because a drag can continue
-outside the widget.
+press. Clear pending drags and resizes without committing a click. The kit
+discards a late release from a cancelled press. `Event::PointerLeave`
+clears hover on the previous hot widget and any ancestors the pointer
+left. A drag can continue outside the widget.
 
 Use `fixed` for drawing that stays over the content, such as a scrollbar
 track. The kit redraws each rectangle at the position supplied. If an

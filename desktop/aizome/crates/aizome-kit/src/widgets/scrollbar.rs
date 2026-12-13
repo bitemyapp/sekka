@@ -493,7 +493,7 @@ impl ScrollBars {
                     });
                     st.hover = Some(axis);
                     st.on_bar = true;
-                    cx.capture_pointer();
+                    cx.capture_drag(PointerButton::Left);
                     cx.set_cursor(Cursor::Default);
                     Self::invalidate_tracks_event(cx, &metrics);
                     return ScrollBarEvent::Handled;
@@ -507,7 +507,7 @@ impl ScrollBars {
                 st.on_bar = true;
                 st.metrics.set_offset(axis, offset);
                 let updated = st.metrics;
-                cx.capture_pointer();
+                cx.capture_drag(PointerButton::Left);
                 cx.set_cursor(Cursor::Default);
                 Self::invalidate_tracks_event(cx, &updated);
                 ScrollBarEvent::ScrollTo { axis, offset }

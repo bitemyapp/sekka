@@ -252,6 +252,10 @@ fn the_month_moves_events_between_days_and_deletes_with_undo() {
     // A lost grab cancels the move, even if a release arrives on return.
     h.press(w, review, PointerButton::Left, 1);
     h.move_to(w, fri.center());
+    // Tapping a second button must not commit the move either.
+    h.press(w, fri.center(), PointerButton::Middle, 1);
+    h.release(w, fri.center(), PointerButton::Middle);
+    assert_eq!(starts(&h, "Design review: Koyomi"), ["2026-10-14T14:00"]);
     h.leave(w);
     h.enter(w, fri.center());
     h.release(w, fri.center(), PointerButton::Left);
@@ -528,4 +532,45 @@ fn time_grid_bar_keeps_showing_where_in_the_day_it_is() {
     h.advance(Duration::from_secs(3));
     let resting = h.render_rect(w, lane, 1.0).to_rgba8().expect("rgba");
     assert!(scrolling == resting, "the grid's bar went once scrolling stopped");
+}
+
+#[test]
+fn losing_capture_in_the_all_day_strip_cancels_the_move() {
+    let mut h = harness("strip-cancel", ThemeChoice::Night);
+    let w = h.window();
+    h.send(Msg::GoTo(date(2026, 10, 21)));
+    h.send(Msg::SetView(View::Week));
+    let strip = h.find_id(w, "all-day").unwrap();
+    let col = (strip.width() - 56.0) / 7.0;
+    let wed = Point::new(strip.x0 + 56.0 + col * 2.5, strip.y0 + 12.0);
+    let mon = wed - Vec2::new(2.0 * col, 0.0);
+    // The offsite spans Wednesday to Friday. If the compositor takes
+    // the release, a fresh click on empty Monday must only select the day.
+    h.press(w, wed, PointerButton::Left, 1);
+    h.move_to(w, mon);
+    h.press(w, mon, PointerButton::Right, 1);
+    h.release(w, mon, PointerButton::Right);
+    h.leave(w);
+    h.enter(w, mon);
+    h.click(w, mon);
+    assert_eq!(starts(&h, "Team offsite, Lisbon"), ["2026-10-21T00:00"]);
+    assert_eq!(h.program().cursor, date(2026, 10, 19));
+}
+
+#[test]
+fn losing_capture_in_the_time_grid_allows_a_fresh_scrollbar_drag() {
+    let mut h = harness("time-grid-cancel", ThemeChoice::Night);
+    let w = h.window();
+    h.send(Msg::SetView(View::Week));
+    let grid = h.find_id(w, "time-grid").unwrap();
+    let review = h.find(w, "Design review: Koyomi").unwrap();
+    h.press(w, review.center(), PointerButton::Left, 1);
+    h.move_to(w, review.center() + Vec2::new(0.0, 48.0));
+    h.leave(w);
+    let bar = Point::new(grid.x1 - 4.0, grid.y0 + 16.0);
+    h.enter(w, bar);
+    h.drag(w, bar, Point::new(bar.x, grid.y1 - 24.0), 8);
+    assert_eq!(starts(&h, "Design review: Koyomi"), ["2026-10-14T14:00"]);
+    assert!(h.program().editor.is_none());
+    assert!(h.find(w, "Design review: Koyomi").unwrap().y0 < review.y0 - 100.0);
 }

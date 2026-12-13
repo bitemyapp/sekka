@@ -659,6 +659,32 @@ fn refreshing_an_ancestor_preserves_or_closes_the_path_and_keyboard_focus() {
 }
 
 #[test]
+fn losing_capture_stops_the_rubber_band_and_file_drag() {
+    let s = Sandbox::new("cancel-files");
+    populate(&s);
+    let (mut h, w) = open(&s, "Documents", Layout::List);
+    h.render(w, 1.0);
+    let first = row_at(&h, w, 0, 0);
+    let last = row_at(&h, w, 0, 2);
+
+    // Start in empty space and draw a band over just the last row.
+    h.press(w, last + Vec2::new(80.0, 48.0), PointerButton::Left, 1);
+    h.move_to(w, last);
+    assert_eq!(selected(&h, w), ["roadmap.md"]);
+    h.leave(w);
+    h.enter(w, first);
+    assert_eq!(selected(&h, w), ["roadmap.md"], "the band kept growing without a button down");
+
+    h.press(w, last, PointerButton::Left, 1);
+    h.move_to(w, first);
+    assert!(h.program().browser(w).unwrap().drag.is_some());
+    h.leave(w);
+    h.enter(w, last);
+    assert!(h.program().browser(w).unwrap().drag.is_none());
+    assert!(h.drags().is_empty(), "capture loss handed the drag to the desktop");
+}
+
+#[test]
 fn drags_move_within_a_disk_and_drops_copy_in() {
     let s = Sandbox::new("drag");
     populate(&s);
@@ -1311,4 +1337,40 @@ fn column_dividers_keep_their_cursor_over_the_strip_scrollbar() {
     // Off the grip along the bar: the bar's cursor.
     h.move_to(w, Point::new(x + 40.0, col.y1 - 4.0));
     assert_eq!(cursor(&h), Some(Cursor::Default));
+
+    // A compositor grab ends a resize without a matching button release.
+    let grip = Point::new(x, col.y1 - 8.0);
+    let before = h.program().settings.column_width;
+    h.press(w, grip, PointerButton::Left, 1);
+    h.move_to(w, grip + Vec2::new(36.0, 0.0));
+    let resized = h.program().settings.column_width;
+    assert!(resized > before);
+    h.leave(w);
+    h.enter(w, grip - Vec2::new(36.0, 0.0));
+    assert_eq!(h.program().settings.column_width, resized);
+}
+
+#[test]
+fn the_column_strip_bar_hides_when_the_pointer_leaves_from_a_column() {
+    use std::time::Duration;
+
+    let s = Sandbox::new("strip-leave");
+    populate(&s);
+    s.dir("home/d1/d2/d3/d4/d5/d6");
+    s.file("home/d1/d2/d3/d4/d5/d6/leaf.txt", "deep");
+    let (mut h, w) = open(&s, "d1/d2/d3/d4/d5/d6/leaf.txt", Layout::Column);
+    let col = h.find_id(w, "col-5").unwrap();
+    let lane = Rect::new(col.x0 + 15.0, col.y1 - 14.0, col.x1 - 15.0, col.y1);
+    h.move_to(w, col.center());
+    h.advance(Duration::from_secs(3));
+    let resting = h.render_rect(w, lane, 1.0).to_rgba8().unwrap();
+
+    // At 13pt the column still takes the press, but the strip's bar widens.
+    h.move_to(w, Point::new(col.center().x, col.y1 - 13.0));
+    let hovered = h.render_rect(w, lane, 1.0).to_rgba8().unwrap();
+    assert!(hovered != resting, "the horizontal bar did not appear");
+    h.move_to(w, Point::new(col.center().x, col.y1 + 6.0));
+    h.advance(Duration::from_secs(3));
+    let after = h.render_rect(w, lane, 1.0).to_rgba8().unwrap();
+    assert!(after == resting, "the horizontal bar stayed wide over the status bar");
 }

@@ -280,18 +280,30 @@ fn text_editor_caret_blink_and_scroll_linger_do_not_interfere() {
 }
 
 #[test]
-fn text_editor_100k_line_scrollbar_drags_fast() {
+fn text_editor_100k_line_drag_only_highlights_a_few_viewports() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     let text: String = (0..100_000).map(|i| format!("line {i}\n")).collect();
-    let mut h = Harness::new(EditorApp::new(&text, true));
+    let hits = Arc::new(AtomicUsize::new(0));
+    let mut h = Harness::new(EditorEdgeApp {
+        doc: EditorContent::new(&text),
+        wrap: true,
+        highlight_count: hits.clone(),
+        count_line: None,
+    });
     let w = h.window();
     h.focus_window(w, true);
-    let e = h.find_id(w, "editor").unwrap();
+    let e = h.find_id(w, "edge-ed").unwrap();
 
-    let started = std::time::Instant::now();
+    hits.store(0, Ordering::Relaxed);
     h.drag(w, Point::new(e.x1 - 4.0, e.y0 + 8.0), Point::new(e.x1 - 4.0, e.y1 - 12.0), 10);
-    assert!(started.elapsed() < Duration::from_secs(3), "100k scrollbar drag was too slow");
+    // Allow several layouts of the 180pt viewport per step, regardless of
+    // machine load. A scan of the lines crossed would cost tens of thousands.
+    let calls = hits.load(Ordering::Relaxed);
+    assert!((1..1_000).contains(&calls), "drag highlighted {calls} lines");
     h.click(w, Point::new(e.x0 + 60.0, e.y0 + 20.0));
-    let (line, _) = h.program().content.cursor_position();
+    let (line, _) = h.program().doc.cursor_position();
     assert!(line > 80_000, "expected scrollbar drag near bottom of 100k doc, landed on line {line}");
 }
 
@@ -901,6 +913,7 @@ struct DragEdgeApp {
     v: f64,
     content: f64,
     parent_releases: usize,
+    button_presses: usize,
     editor: EditorContent,
 }
 
@@ -929,7 +942,7 @@ impl Program for DragEdgeApp {
             DragEdgeMsg::V(v) => self.v = v,
             DragEdgeMsg::Fit => self.content = 100.0,
             DragEdgeMsg::ParentRelease => self.parent_releases += 1,
-            DragEdgeMsg::Button => {}
+            DragEdgeMsg::Button => self.button_presses += 1,
             DragEdgeMsg::Edit(a) => {
                 self.editor.perform(a);
             }
@@ -965,6 +978,7 @@ fn drag_cancels_on_leave_preserves_sibling_cursor_owns_disappearing_release_and_
         v: 5_000.0,
         content: 2_000_200.0,
         parent_releases: 0,
+        button_presses: 0,
         editor: EditorContent::new(&text),
     });
     let w = h.window();
@@ -1033,8 +1047,8 @@ enum EditorEdgeMsg {
 struct EditorEdgeApp {
     doc: EditorContent,
     wrap: bool,
-    highlighted_eof: std::sync::Arc<std::sync::atomic::AtomicUsize>,
-    eof_line: usize,
+    highlight_count: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    count_line: Option<usize>,
 }
 
 impl Program for EditorEdgeApp {
@@ -1054,13 +1068,13 @@ impl Program for EditorEdgeApp {
         }
     }
     fn view(&self, _w: WindowKey) -> Element<Self::Msg> {
-        let eof = self.eof_line;
-        let hits = self.highlighted_eof.clone();
+        let count_line = self.count_line;
+        let hits = self.highlight_count.clone();
         text_editor(&self.doc)
             .wrap(self.wrap)
             .highlighter(
                 std::sync::Arc::new(move |line, _text| {
-                    if line == eof {
+                    if count_line.is_none_or(|i| i == line) {
                         hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     }
                     Vec::new()
@@ -1093,8 +1107,8 @@ fn editor_unwrap_resets_top_offset_skips_eof_highlight_and_keeps_horizontal_scro
     let mut h = Harness::new(EditorEdgeApp {
         doc: EditorContent::new(&lines.join("\n")),
         wrap: true,
-        highlighted_eof: hits.clone(),
-        eof_line,
+        highlight_count: hits.clone(),
+        count_line: Some(eof_line),
     });
     let w = h.window();
     h.focus_window(w, true);
@@ -1156,4 +1170,96 @@ fn nested_scroll_repairs_parent_overlay_scrollbar_on_vertical_scroll() {
     h.scroll(w, outer.center(), Vec2::new(0.0, 96.0));
     let frame = h.check_frame_exact(w, 2.0);
     assert_eq!(frame.differing_pixels, 0, "inner vertical scroll copied outer horizontal scrollbar: {frame:?}");
+}
+
+#[test]
+fn a_cancelled_bar_drag_does_not_click_a_sibling_on_release() {
+    let mut h = Harness::new(DragEdgeApp {
+        v: 0.0,
+        content: 2000.0,
+        parent_releases: 0,
+        button_presses: 0,
+        editor: EditorContent::new(""),
+    });
+    let w = h.window();
+    let bar = h.find_id(w, "bar").unwrap();
+    let button = h.find_id(w, "btn").unwrap().center();
+    h.press(w, Point::new(bar.center().x, bar.y0 + 10.0), PointerButton::Left, 1);
+    h.move_to(w, bar.center());
+    h.leave(w);
+    h.enter(w, button);
+    h.release(w, button, PointerButton::Left);
+    assert_eq!(h.program().button_presses, 0);
+    h.click(w, button);
+    assert_eq!(h.program().button_presses, 1);
+}
+
+#[test]
+fn releasing_a_second_button_does_not_drop_the_scrollbar_drag() {
+    let mut h = Harness::new(DragEdgeApp {
+        v: 0.0,
+        content: 2000.0,
+        parent_releases: 0,
+        button_presses: 0,
+        editor: EditorContent::new(""),
+    });
+    let w = h.window();
+    let bar = h.find_id(w, "bar").unwrap();
+    let button = h.find_id(w, "btn").unwrap().center();
+    let start = Point::new(bar.center().x, bar.y0 + 10.0);
+    h.press(w, start, PointerButton::Left, 1);
+    h.press(w, start, PointerButton::Middle, 1);
+    h.release(w, start, PointerButton::Middle);
+    h.move_to(w, bar.center());
+    assert!(h.program().v > 0.0);
+    h.release(w, button, PointerButton::Left);
+    assert_eq!(h.program().button_presses, 0);
+}
+
+#[test]
+fn leaving_over_a_child_clears_the_parent_bar_hover() {
+    let mut h = Harness::new(SidebarScroll { pressed: Vec::new(), wide: false });
+    let w = h.window();
+    let s = h.find_id(w, "scroller").unwrap();
+    let strip = Rect::new(s.x1 - 10.0, s.y0, s.x1, s.y1);
+    let resting = snap(&mut h, w, strip);
+    // Within the hover strip but outside the hit strip, so the child is hot.
+    h.move_to(w, Point::new(s.x1 - 13.0, s.y0 + 50.0));
+    assert!(diff_pixels(&mut h, w, &resting, strip) > 0);
+    h.leave(w);
+    h.advance(LINGER + Duration::from_millis(100));
+    assert_eq!(diff_pixels(&mut h, w, &resting, strip), 0);
+}
+
+struct ScrollingRows;
+
+impl Program for ScrollingRows {
+    type Msg = ();
+    fn info(&self) -> AppInfo {
+        AppInfo::new("org.aizome.ScrollingRows", "Scrolling rows", "Test")
+    }
+    fn launched(&mut self, cx: &mut Cx<()>) {
+        cx.open_window(WindowSpec::new("Scrolling rows").size(260.0, 180.0));
+    }
+    fn update(&mut self, _msg: (), _cx: &mut Cx<()>) {}
+    fn view(&self, _w: WindowKey) -> Element<()> {
+        virtual_list(12, 100.0, |i| {
+            let row = container(text(format!("Wide row {i}"))).width(520.0).height(100.0);
+            scroll(row).horizontal().id(format!("row-{i}"))
+        })
+        .into()
+    }
+}
+
+#[test]
+fn scrolling_a_row_repairs_the_lists_overlay_bar() {
+    let mut h = Harness::new(ScrollingRows);
+    let w = h.window();
+    let at = h.find_id(w, "row-0").unwrap().center();
+    // Show the list's vertical bar, then move the row beneath it sideways.
+    h.scroll(w, at, Vec2::new(0.0, 10.0));
+    h.check_frame_exact(w, 2.0);
+    h.scroll(w, at, Vec2::new(96.0, 0.0));
+    let frame = h.check_frame_exact(w, 2.0);
+    assert_eq!(frame.differing_pixels, 0, "{frame:?}");
 }

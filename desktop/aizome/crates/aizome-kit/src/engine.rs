@@ -140,6 +140,11 @@ pub(crate) struct Win {
     /// is over beneath it: it shows its hover too.
     pub hot_under: Option<NodeId>,
     pub active: Option<NodeId>,
+    /// A single-button drag ignores other buttons until its release.
+    drag_button: Option<PointerButton>,
+    /// A compositor grab may return the pointer before every button is up.
+    held_buttons: crate::hash::FxHashSet<PointerButton>,
+    cancelled_buttons: crate::hash::FxHashSet<PointerButton>,
     /// A left press taken by what takes only drags
     /// ([`drags_only`](crate::widget::Widget::drags_only)):
     /// it, where, and how many clicks. What's under it gets the press if no
@@ -206,6 +211,9 @@ impl Win {
             hot: None,
             hot_under: None,
             active: None,
+            drag_button: None,
+            held_buttons: Default::default(),
+            cancelled_buttons: Default::default(),
             press_under: None,
             focused: None,
             modal_focus: HashMap::new(),
@@ -1723,6 +1731,7 @@ impl Core {
             relayout,
             focus,
             capture,
+            drag_button,
             cursor,
             ime,
             ticks,
@@ -1776,7 +1785,10 @@ impl Core {
                 w.dirty = true;
             }
             match capture {
-                Some(true) => w.active = w.tree.nodes.get(idx).map(|n| n.id),
+                Some(true) => {
+                    w.active = w.tree.nodes.get(idx).map(|n| n.id);
+                    w.drag_button = drag_button;
+                }
                 Some(false) => w.active = None,
                 None => {}
             }
@@ -2127,7 +2139,23 @@ impl Core {
         if let Some(old) = old
             && let Some(i) = self.wins.get(&win).and_then(|w| w.tree.get(old))
         {
+            self.leave_hot(win, i, platform);
+        }
+    }
+
+    /// Moves bubble, so a parent may be tracking hover while its child is
+    /// hot. Tell the old hot widget and the ancestors the pointer has left.
+    fn leave_hot(&mut self, win: WinId, mut i: usize, platform: &mut dyn Platform) {
+        loop {
             self.send(win, i, &Event::PointerLeave, platform);
+            let Some(w) = self.wins.get(&win) else { return };
+            let Some(parent) = w.tree.nodes.get(i).and_then(|n| n.parent) else { return };
+            if let Some(hot) = w.hot.and_then(|id| w.tree.get(id))
+                && (parent == hot || w.tree.is_ancestor(parent, hot))
+            {
+                return;
+            }
+            i = parent;
         }
     }
 
@@ -2172,9 +2200,14 @@ impl Core {
         }
         // While a button is down the pointer stays the window's, so leaving it
         // means the compositor took the pointer (a grab of its own), and the
-        // matching release goes elsewhere. End any active capture and tell its
-        // owner so drags cannot stick when the pointer returns.
+        // matching release usually goes elsewhere. If it arrives here after
+        // re-entry it must not activate the control now under the pointer.
         let lost_capture = w.active.take();
+        if lost_capture.is_some() {
+            w.cancelled_buttons.extend(w.held_buttons.drain());
+        } else {
+            w.held_buttons.clear();
+        }
         w.press_under = None;
         if let Some((_, token)) = w.tooltip.take() {
             platform.cancel_timer(token);
@@ -2187,7 +2220,7 @@ impl Core {
             if w.tree.nodes[i].widget.hover_paints() {
                 platform.invalidate(win, w.tree.nodes[i].own_rect());
             }
-            self.send(win, i, &Event::PointerLeave, platform);
+            self.leave_hot(win, i, platform);
         }
         if let Some(id) = lost_capture
             && let Some(i) = self.wins.get(&win).and_then(|w| w.tree.get(id))
@@ -2211,6 +2244,25 @@ impl Core {
         let started = Instant::now();
         let Some(w) = self.wins.get_mut(&win) else { return };
         w.pointer = Some(p);
+        if w.cancelled_buttons.remove(&button) && !pressed {
+            return;
+        }
+        // Don't let a middle press start a pan during a scrollbar drag, or
+        // its release end the drag. The second button may come up last.
+        if w.active.is_some() && w.drag_button.is_some_and(|b| b != button) {
+            if pressed {
+                w.cancelled_buttons.insert(button);
+            } else {
+                w.held_buttons.remove(&button);
+            }
+            return;
+        }
+        if pressed {
+            w.held_buttons.insert(button);
+            w.drag_button = None;
+        } else {
+            w.held_buttons.remove(&button);
+        }
         if w.tree.root.is_none() {
             return;
         }

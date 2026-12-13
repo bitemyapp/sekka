@@ -842,6 +842,38 @@ fn keeps_the_sidebar_with_your_place() {
 }
 
 #[test]
+fn losing_capture_cancels_link_presses_selection_and_panning() {
+    let mut r = rig("cancel-pages", &[("sample.pdf", common::sample())], &["sample.pdf"]);
+    let w = r.h.window();
+    let pages = r.h.find_id(w, "pages").unwrap();
+    let (a, _) = text_span(&r, 0, "Visit sekka.computer");
+    let at = view_point(&r, 0, a);
+    r.h.press(w, at, PointerButton::Left, 1);
+    assert!(doc(&r).link_press.is_some());
+    r.h.leave(w);
+    r.h.enter(w, at);
+    assert!(doc(&r).link_press.is_none());
+    assert!(r.h.program().opened.is_empty());
+
+    // A queued autoscroll tick must leave the selection and pages in place.
+    r.h.press(w, at, PointerButton::Left, 1);
+    r.h.move_to(w, Point::new(at.x, pages.y1 + 30.0));
+    assert!(doc(&r).autoscrolling);
+    let (selection, scroll) = (doc(&r).selection, doc(&r).scroll);
+    r.h.leave(w);
+    r.h.advance(Duration::from_millis(300));
+    r.h.enter(w, pages.center());
+    assert_eq!(doc(&r).selection, selection);
+    assert_eq!(doc(&r).scroll, scroll);
+
+    r.h.press(w, pages.center(), PointerButton::Middle, 1);
+    assert!(doc(&r).drag.is_some());
+    r.h.leave(w);
+    r.h.enter(w, pages.center() - Vec2::new(0.0, 60.0));
+    assert_eq!(doc(&r).scroll, scroll, "the pages kept panning without a button down");
+}
+
+#[test]
 fn the_middle_button_moves_the_pages() {
     let mut r = rig("pan", &[("long.pdf", common::long(3))], &["long.pdf"]);
     let w = r.h.window();
@@ -955,4 +987,24 @@ fn scrollbars_click_and_drag_in_both_axes() {
     settle(&mut r);
     assert!(doc(&r).selection.is_none(), "horizontal scrollbar click must not start text selection");
     assert!(doc(&r).scroll.0 > mid_x + 50.0, "horizontal scrollbar did not scroll: {mid_x} -> {}", doc(&r).scroll.0);
+}
+
+#[test]
+fn the_middle_button_cannot_take_over_a_scrollbar_drag() {
+    let mut r = rig("bar-pan", &[("long.pdf", common::long(10))], &["long.pdf"]);
+    let w = r.h.window();
+    r.h.send(Msg::ZoomBy { window: w, factor: 2.0, at: Point::ZERO });
+    settle(&mut r);
+    let pages = r.h.find_id(w, "pages").unwrap();
+    let from = Point::new(pages.x1 - 6.0, pages.center().y);
+    r.h.press(w, from, PointerButton::Left, 1);
+    let before = doc(&r).scroll;
+    r.h.press(w, from, PointerButton::Middle, 1);
+    let to = from + Vec2::new(-100.0, 35.0);
+    r.h.move_to(w, to);
+    let after = doc(&r).scroll;
+    r.h.release(w, to, PointerButton::Middle);
+    r.h.release(w, to, PointerButton::Left);
+    assert_eq!(after.0, before.0, "vertical bar drag panned sideways");
+    assert!(after.1 > before.1, "dragging down should scroll down: {before:?} -> {after:?}");
 }

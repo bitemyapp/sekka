@@ -511,7 +511,7 @@ impl<Msg: Send + 'static> Widget for Grid<Msg> {
                             active: false,
                             ghost: None,
                         });
-                        cx.capture_pointer();
+                        cx.capture_drag(PointerButton::Left);
                         if !b.selected {
                             self.emit(cx, GridAction::Select(Some(b.key)));
                         }
@@ -536,7 +536,7 @@ impl<Msg: Send + 'static> Widget for Grid<Msg> {
                             active: false,
                             ghost: None,
                         });
-                        cx.capture_pointer();
+                        cx.capture_drag(PointerButton::Left);
                         self.emit(cx, GridAction::Day(day));
                     }
                 }
@@ -1113,7 +1113,7 @@ impl<Msg: Send + 'static> Widget for Strip<Msg> {
                     (Some(i), true) => self.emit(cx, GridAction::Open(self.data.bars[i].key)),
                     (Some(i), false) => {
                         cx.state::<StripState>().press = Some((*pos, Some(i)));
-                        cx.capture_pointer();
+                        cx.capture_drag(PointerButton::Left);
                         if !self.data.bars[i].selected {
                             self.emit(cx, GridAction::Select(Some(self.data.bars[i].key)));
                         }
@@ -1159,13 +1159,15 @@ impl<Msg: Send + 'static> Widget for Strip<Msg> {
                 }
                 Status::Handled
             }
-            Event::PointerUp { pos, .. } => {
+            Event::PointerUp { button: PointerButton::Left, .. } | Event::PointerCancel => {
                 let st = std::mem::take(cx.state::<StripState>());
                 cx.release_pointer();
                 if let Some(o) = st.ghost {
                     cx.invalidate_rect(self.ghost_rect(size, o).inflate(2.0, 2.0));
                 }
-                if let (Some((origin, Some(i))), Some(_)) = (st.press, st.ghost) {
+                if let Event::PointerUp { pos, .. } = event
+                    && let (Some((origin, Some(i))), Some(_)) = (st.press, st.ghost)
+                {
                     let bar = &self.data.bars[i];
                     if let (Some(c0), Some(c1)) = (geo.col_at(origin.x.max(GUTTER)), geo.col_at(pos.x.max(GUTTER))) {
                         let shift = c1 as i64 - c0 as i64;

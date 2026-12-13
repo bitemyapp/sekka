@@ -615,6 +615,7 @@ impl<Msg> From<List<Msg>> for Element<Msg> {
             shown: 0..0,
             width: 0.0,
             bars: ScrollMetrics::default(),
+            fixed: Vec::new(),
         };
         Element::from_raw(RawElement { widget: Box::new(w), common: l.common, children: l.children })
     }
@@ -645,6 +646,7 @@ struct ListWidget {
     shown: std::ops::Range<usize>,
     width: f64,
     bars: ScrollMetrics,
+    fixed: Vec<Rect>,
 }
 
 impl ListWidget {
@@ -748,9 +750,9 @@ impl Widget for ListWidget {
         let off = st.offset.y;
         let moved = st.moved_since_laid();
         self.bars = Scroller { dir: Direction::Vertical }.sync(cx);
-        let bars = self.bars.tracks();
+        self.fixed = self.bars.tracks();
         if let Some(d) = moved {
-            cx.scrolled(Rect::from_origin_size(Point::ZERO, size), d, &bars);
+            cx.scrolled(Rect::from_origin_size(Point::ZERO, size), d, &self.fixed);
         }
         let ls = cx.state::<ListState>();
         if ls.cursor.is_some_and(|c| c >= n) {
@@ -789,6 +791,10 @@ impl Widget for ListWidget {
             }
         }
         size
+    }
+
+    fn fixed_over_children(&self) -> &[Rect] {
+        &self.fixed
     }
 
     fn paint(&self, cx: &mut PaintCx) {

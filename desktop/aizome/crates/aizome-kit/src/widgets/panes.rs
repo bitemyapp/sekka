@@ -269,7 +269,7 @@ impl Widget for SplitWidget {
             Event::PointerDown { pos, button: PointerButton::Left, .. } if self.near(*pos) => {
                 let grab = self.along(*pos) - self.at;
                 cx.state::<SplitState>().dragging = Some(grab);
-                cx.capture_pointer();
+                cx.capture_drag(PointerButton::Left);
                 Status::Handled
             }
             Event::PointerUp { .. } | Event::PointerCancel if cx.state::<SplitState>().dragging.is_some() => {

@@ -427,7 +427,7 @@ impl<Msg: Send + 'static> Widget for MonthGrid<Msg> {
                         let selected = chip.selected;
                         let key = chip.key;
                         cx.state::<DragState>().press = Some((p, chip, cell));
-                        cx.capture_pointer();
+                        cx.capture_drag(PointerButton::Left);
                         if !selected {
                             self.emit(cx, GridAction::Select(Some(key)));
                         }

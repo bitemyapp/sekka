@@ -293,7 +293,7 @@ impl<Msg: Clone + Send + 'static> Widget for Strip<Msg> {
                     // columns before it.
                     let left = ((pos.x + off) / self.width).round().max(1.0);
                     cx.state::<StripState>().resizing = Some(left);
-                    cx.capture_pointer();
+                    cx.capture_drag(PointerButton::Left);
                     return Status::Handled;
                 }
                 Status::Ignored

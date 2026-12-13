@@ -619,6 +619,7 @@ impl Widget for TableWidget {
             Event::PointerDown { pos, button: PointerButton::Left, .. } if pos.y < self.header() => {
                 if let Some(c) = self.edge_at(pos.x, scroll_x).filter(|c| c + 1 < self.columns.len()) {
                     cx.state::<TableState>().resizing = Some((c, pos.x, self.widths[c]));
+                    cx.capture_drag(PointerButton::Left);
                     return Status::Handled;
                 }
                 if let Some(c) = self.column_at(pos.x, scroll_x)
