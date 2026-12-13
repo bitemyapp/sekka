@@ -379,6 +379,20 @@ fn wait_for_cursor_row(
     );
 }
 
+fn exit_at_prompt(pty: &Pty, terminal: &mut Terminal, prompt: &str) {
+    wait_for_cursor_row(
+        pty,
+        terminal,
+        prompt.trim_end(),
+        prompt.len(),
+        Duration::from_secs(5),
+    );
+    assert_eq!(pty.write(b"exit\r").unwrap(), 5);
+    // Dropping the PTY reaps asynchronously. Drain to EOF so the shell
+    // finishes saving history before we remove its disposable home.
+    collect(pty);
+}
+
 fn wait_for_screen_contains(
     pty: &Pty,
     terminal: &mut Terminal,
@@ -495,17 +509,16 @@ fn default_term_works_on_remote_ssh_host_without_hotaru_terminfo() {
             let after =
                 wait_for_screen_contains(&pty, &mut terminal, "\nad", Duration::from_secs(5));
             assert!(after.contains("REMOTE> echo ad"), "{after}");
-            let _ = pty.write(b"exit\r");
+            exit_at_prompt(&pty, &mut terminal, "REMOTE> ");
         } else if require_real_shells {
             panic!("HOTARU_REQUIRE_REMOTE_SHELL_REPRO set, but zsh was not found");
         }
 
-        // Verify real remote interactive bash (compiled with readline) recognizes
-        // TERM (enables bracketed paste and updates the cursor/text cleanly on
-        // mid-line backspace), isolated from host /etc/inputrc and ~/.inputrc.
+        // Check mid-line backspace in interactive Bash. Set bracketed paste
+        // explicitly so the readiness check is independent of Readline defaults.
         if let Some(bash) = find_interactive_bash() {
             let inputrc = root.join("inputrc");
-            std::fs::write(&inputrc, "").unwrap();
+            std::fs::write(&inputrc, "set enable-bracketed-paste on\n").unwrap();
             let mut remote = PtyCommand::new(&bash);
             remote.args = vec!["--norc".into(), "--noprofile".into(), "-i".into()];
             remote.env = vec![
@@ -572,7 +585,10 @@ fn default_term_works_on_remote_ssh_host_without_hotaru_terminfo() {
                 "REMOTE$ echo ab".len(),
                 Duration::from_secs(5),
             );
-            let _ = pty.write(b"\x03exit\r");
+            // Submit the edited line. Ctrl-C can discard queued exit input.
+            pty.write(b"\r").unwrap();
+            wait_for_screen_contains(&pty, &mut terminal, "\nabef", Duration::from_secs(5));
+            exit_at_prompt(&pty, &mut terminal, "REMOTE$ ");
         } else if require_real_shells {
             panic!(
                 "HOTARU_REQUIRE_REMOTE_SHELL_REPRO set, but interactive bash (with readline) was not found"
