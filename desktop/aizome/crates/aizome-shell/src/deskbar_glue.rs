@@ -427,9 +427,10 @@ impl Shell {
                     self.deskbar_drag = Some((app, at));
                 }
                 DragPhase::Move(_) => {}
-                DragPhase::End(at) => {
+                DragPhase::End(_) | DragPhase::Cancel => {
                     self.deskbar_visibility.dragging = None;
                     if let Some((source, from)) = self.deskbar_drag.take()
+                        && let DragPhase::End(at) = phase
                         && source == app
                         && (0.0..self.deskbar_width()).contains(&at.x)
                     {
@@ -458,7 +459,7 @@ impl Shell {
                 if matches!(phase, DragPhase::Start(_)) {
                     self.deskbar_visibility.dragging = Some(DragTarget::Window(id));
                 }
-                if matches!(phase, DragPhase::End(_)) {
+                if matches!(phase, DragPhase::End(_) | DragPhase::Cancel) {
                     self.deskbar_visibility.dragging = None;
                     self.arm_deskbar_hide(cx);
                 }
@@ -552,23 +553,23 @@ impl Shell {
                 // Let go over the other half of the main display, the
                 // Deskbar moves to its edge. Until then, where it would go
                 // shows there, lit once letting go would take it.
-                let (DragPhase::Start(p) | DragPhase::Move(p) | DragPhase::End(p)) = phase;
                 let Some((left, screen)) = self.deskbar_left() else { return };
-                let side = if left + p.x < screen / 2.0 { DeskbarSide::Left } else { DeskbarSide::Right };
-                let leaving = side != self.deskbar_cfg.side;
+                let side = |p: Point| if left + p.x < screen / 2.0 { DeskbarSide::Left } else { DeskbarSide::Right };
                 match phase {
-                    DragPhase::Start(_) => self.show_deskbar_landing(leaving, cx),
+                    DragPhase::Cancel => self.end_deskbar_move(cx),
+                    DragPhase::Start(p) => self.show_deskbar_landing(side(p) != self.deskbar_cfg.side, cx),
                     // Only the drag under way: one that ended early (the
                     // pointer went, the screen locked) takes nothing.
-                    DragPhase::Move(_) => {
+                    DragPhase::Move(p) => {
                         if let Some((_, shown)) = &mut self.deskbar_landing {
-                            *shown = leaving;
+                            *shown = side(p) != self.deskbar_cfg.side;
                         }
                     }
-                    DragPhase::End(_) => {
+                    DragPhase::End(p) => {
+                        let side = side(p);
                         let live = self.deskbar_landing.is_some();
                         self.end_deskbar_move(cx);
-                        if live && leaving {
+                        if live && side != self.deskbar_cfg.side {
                             self.run(Action::PlaceDeskbar { side: Some(side), width: None }, cx);
                         }
                     }
@@ -580,6 +581,7 @@ impl Shell {
                 // its size until it's let go, and the width shows over it
                 // meanwhile.
                 let p = match phase {
+                    DragPhase::Cancel => return self.end_deskbar_resize(cx),
                     DragPhase::Start(p) => {
                         self.deskbar_resize = Some((self.deskbar_width(), p.x));
                         return;
