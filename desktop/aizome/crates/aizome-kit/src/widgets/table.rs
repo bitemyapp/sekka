@@ -383,8 +383,11 @@ impl TableWidget {
         self.widths[..c].iter().sum::<f64>() - scroll_x
     }
 
-    fn edge_at(&self, x: f64, scroll_x: f64) -> Option<usize> {
-        (0..self.widths.len()).find(|&c| (self.col_x(c + 1, scroll_x) - x).abs() <= 3.0)
+    fn edge_at(&self, pos: Point, scroll_x: f64) -> Option<usize> {
+        if !self.header_rect().contains(pos) {
+            return None;
+        }
+        (0..self.widths.len().saturating_sub(1)).find(|&c| (self.col_x(c + 1, scroll_x) - pos.x).abs() <= 3.0)
     }
 
     fn column_at(&self, x: f64, scroll_x: f64) -> Option<usize> {
@@ -610,10 +613,7 @@ impl Widget for TableWidget {
                     cx.invalidate();
                     return Status::Handled;
                 }
-                let near = (pos.y < self.header())
-                    .then(|| self.edge_at(pos.x, scroll_x))
-                    .flatten()
-                    .filter(|c| c + 1 < self.columns.len());
+                let near = self.edge_at(*pos, scroll_x);
                 if near != cx.state::<TableState>().near_edge {
                     cx.state::<TableState>().near_edge = near;
                     cx.set_cursor(if near.is_some() { Cursor::ColResize } else { Cursor::Default });
@@ -629,7 +629,7 @@ impl Widget for TableWidget {
                 Status::Ignored
             }
             Event::PointerDown { pos, button: PointerButton::Left, .. } if pos.y < self.header() => {
-                if let Some(c) = self.edge_at(pos.x, scroll_x).filter(|c| c + 1 < self.columns.len()) {
+                if let Some(c) = self.edge_at(*pos, scroll_x) {
                     cx.state::<TableState>().resizing = Some((c, pos.x, self.widths[c]));
                     cx.capture_drag(PointerButton::Left);
                     return Status::Handled;
@@ -646,8 +646,16 @@ impl Widget for TableWidget {
                 }
                 Status::Handled
             }
-            Event::PointerUp { .. } if cx.state::<TableState>().resizing.is_some() => {
-                cx.state::<TableState>().resizing = None;
+            Event::PointerUp { pos, .. } if cx.state::<TableState>().resizing.is_some() => {
+                let near = self.edge_at(*pos, scroll_x);
+                let st = cx.state::<TableState>();
+                st.resizing = None;
+                st.near_edge = near;
+                if near.is_some() {
+                    cx.set_cursor(Cursor::ColResize);
+                } else {
+                    cx.reset_cursor();
+                }
                 cx.invalidate();
                 Status::Handled
             }

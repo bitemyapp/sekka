@@ -273,8 +273,18 @@ impl Widget for SplitWidget {
                 Status::Handled
             }
             Event::PointerUp { .. } | Event::PointerCancel if cx.state::<SplitState>().dragging.is_some() => {
-                cx.state::<SplitState>().dragging = None;
+                // The divider can move under the pointer during layout,
+                // after the last hit test against its previous position.
+                let near = matches!(event, Event::PointerUp { pos, .. } if cx.is_hovered() && self.near(*pos));
+                let st = cx.state::<SplitState>();
+                st.dragging = None;
+                st.near = near;
                 cx.release_pointer();
+                if near {
+                    cx.set_cursor(self.cursor_for());
+                } else {
+                    cx.reset_cursor();
+                }
                 cx.invalidate();
                 Status::Handled
             }

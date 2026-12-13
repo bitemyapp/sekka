@@ -298,9 +298,17 @@ impl<Msg: Clone + Send + 'static> Widget for Strip<Msg> {
                 }
                 Status::Ignored
             }
-            Event::PointerUp { .. } => {
+            Event::PointerUp { pos, .. } => {
                 if cx.state::<StripState>().resizing.take().is_some() {
+                    let near = Rect::from_origin_size(Point::ZERO, cx.size()).contains(*pos)
+                        && self.divider_at(pos.x + off, pos.y, cx.size().height);
+                    cx.state::<StripState>().near = near;
                     cx.release_pointer();
+                    if near {
+                        cx.set_cursor(Cursor::ColResize);
+                    } else {
+                        cx.reset_cursor();
+                    }
                     cx.invalidate();
                     return Status::Handled;
                 }

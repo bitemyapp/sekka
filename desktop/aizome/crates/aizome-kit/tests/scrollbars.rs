@@ -509,19 +509,21 @@ impl Program for TableApp {
 
 #[test]
 fn a_column_resize_released_back_in_the_header_rechecks_the_cursor() {
-    let mut h = Harness::new(TableApp { selected: Vec::new(), sorted: None });
-    let w = h.window();
-    let t = h.find_id(w, "table").unwrap();
-    let grip = Point::new(t.x0 + 200.0, t.y0 + 10.0);
-    h.press(w, grip, PointerButton::Left, 1);
-    // The column cannot shrink beyond its minimum. Return over the title,
-    // away from the divider, before releasing the button.
-    h.move_to(w, Point::new(t.x0 - 10.0, grip.y));
-    let title = Point::new(t.x0 + 5.0, grip.y);
-    h.move_to(w, title);
-    assert_eq!(cursor(&h), Some(Cursor::ColResize));
-    h.release(w, title, PointerButton::Left);
-    assert_eq!(cursor(&h), Some(Cursor::Default));
+    // At 5 points the minimum width stops the divider following the
+    // pointer. At 230 points the divider ends up under the pointer again.
+    for (x, expected) in [(5.0, Cursor::Default), (230.0, Cursor::ColResize)] {
+        let mut h = Harness::new(TableApp { selected: Vec::new(), sorted: None });
+        let w = h.window();
+        let t = h.find_id(w, "table").unwrap();
+        let grip = Point::new(t.x0 + 200.0, t.y0 + 10.0);
+        h.press(w, grip, PointerButton::Left, 1);
+        h.move_to(w, Point::new(t.x0 - 10.0, grip.y));
+        let to = Point::new(t.x0 + x, grip.y);
+        h.move_to(w, to);
+        assert_eq!(cursor(&h), Some(Cursor::ColResize));
+        h.release(w, to, PointerButton::Left);
+        assert_eq!(cursor(&h), Some(expected));
+    }
 }
 
 #[test]
@@ -632,6 +634,7 @@ fn a_divider_keeps_its_resize_cursor_while_dragging_across_a_pane() {
     h.move_to(w, pane);
     assert_eq!(cursor(&h), Some(Cursor::ColResize));
     h.release(w, pane, PointerButton::Left);
+    assert_eq!(cursor(&h), Some(Cursor::ColResize), "the divider moved with the pointer");
 }
 
 #[test]

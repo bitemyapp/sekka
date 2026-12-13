@@ -142,13 +142,17 @@ impl Geo {
     }
 
     fn block_rect(&self, b: &Block) -> Rect {
+        self.block_rect_until(b, b.end as f64)
+    }
+
+    fn block_rect_until(&self, b: &Block, end: f64) -> Rect {
         let (x0, x1) = self.col_x(b.day);
         let inner = (x1 - x0 - 4.0).max(4.0);
         let w = inner / b.cols.max(1) as f64;
         let bx0 = (x0 + 2.0 + w * b.col as f64).round();
         let bx1 = (x0 + 2.0 + w * (b.col + 1) as f64).round() - if b.col + 1 < b.cols { 1.0 } else { 0.0 };
         let y0 = self.y(b.start as f64) + 1.0;
-        let y1 = (self.y(b.end as f64)).max(y0 + MIN_BLOCK);
+        let y1 = self.y(end).max(y0 + MIN_BLOCK);
         Rect::new(bx0, y0, bx1, y1)
     }
 
@@ -596,7 +600,7 @@ impl<Msg: Send + 'static> Widget for Grid<Msg> {
                 self.set_ghost(cx, ghost);
                 Status::Handled
             }
-            Event::PointerUp { button: PointerButton::Left, .. } => {
+            Event::PointerUp { pos, button: PointerButton::Left, .. } => {
                 let Some(d) = cx.state::<GridState>().drag.clone() else { return Status::Ignored };
                 self.set_ghost(cx, None);
                 if let (Some(bl), DragKind::Move) = (d.block.and_then(|i| self.data.blocks.get(i)), d.kind) {
@@ -619,6 +623,17 @@ impl<Msg: Send + 'static> Widget for Grid<Msg> {
                         }
                     }
                     (DragKind::Resize, Some(b)) => {
+                        // The view still contains the old end time. Test the
+                        // grip against the snapped time we're committing.
+                        let r = self.geo.block_rect_until(b, e);
+                        let edge =
+                            cx.is_hovered() && !self.bars.hits_bar(*pos) && r.contains(*pos) && pos.y >= r.y1 - EDGE;
+                        cx.state::<GridState>().edge = edge;
+                        if edge {
+                            cx.set_cursor(Cursor::RowResize);
+                        } else {
+                            cx.reset_cursor();
+                        }
                         let end = at(self.data.days[b.day], e);
                         if end != b.real_end {
                             self.emit(cx, GridAction::Resize { key: b.key, end });

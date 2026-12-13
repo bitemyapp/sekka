@@ -1364,8 +1364,14 @@ fn column_dividers_keep_their_cursor_over_the_strip_scrollbar() {
     h.move_to(w, Point::new(x + 40.0, col.y1 - 4.0));
     assert_eq!(cursor(&h), Some(Cursor::Default));
 
-    // A compositor grab ends a resize without a matching button release.
     let grip = Point::new(x, col.y1 - 8.0);
+    h.press(w, grip, PointerButton::Left, 1);
+    h.move_to(w, Point::new(x, col.y1 + 4.0));
+    h.move_to(w, grip);
+    h.release(w, grip, PointerButton::Left);
+    assert_eq!(cursor(&h), Some(Cursor::ColResize));
+
+    // A compositor grab ends a resize without a matching button release.
     let before = h.program().settings.column_width;
     h.press(w, grip, PointerButton::Left, 1);
     h.move_to(w, grip + Vec2::new(36.0, 0.0));

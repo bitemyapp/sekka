@@ -476,7 +476,7 @@ fn the_sheets_look_finished() {
 }
 
 #[test]
-fn returning_to_the_grid_before_release_drops_the_resize_cursor() {
+fn returning_to_the_grid_before_release_rechecks_the_resize_grip() {
     use aizome_kit::sidestep_ui::Cursor;
 
     let mut h = harness("resize-return", ThemeChoice::Night);
@@ -485,6 +485,12 @@ fn returning_to_the_grid_before_release_drops_the_resize_cursor() {
     let grid = h.find_id(w, "time-grid").unwrap();
     let market = h.find(w, "Farmers' market").unwrap();
     let grip = Point::new(market.center().x, market.y1 - 2.0);
+    // Return to the same grip, then try a release away from the grip.
+    h.press(w, grip, PointerButton::Left, 1);
+    h.move_to(w, Point::new(grid.x0 - 10.0, grip.y));
+    h.move_to(w, grip);
+    h.release(w, grip, PointerButton::Left);
+    assert_eq!(h.platform.cursors.values().next(), Some(&Cursor::RowResize));
     h.press(w, grip, PointerButton::Left, 1);
     h.move_to(w, Point::new(grid.x0 - 10.0, grip.y));
     let above = Point::new(grip.x, market.y0 - 12.0);
