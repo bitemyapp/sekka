@@ -456,6 +456,8 @@ rectangle, the kit redraws the region in full.
 For a parent that paints over its children, `Widget::fixed_over_children`
 gives the kit the parent's local rectangles to repair when a child scrolls
 beneath them. Form boxes use it for the separator rules between rows.
+Tables include both scroll tracks and the sticky header here, even though
+the header moves sideways when the table itself scrolls.
 
 A widget that lies over others and takes only drags says so with
 `drags_only` (the shell's `drawn(..).drags_only()`, such as the Deskbar's

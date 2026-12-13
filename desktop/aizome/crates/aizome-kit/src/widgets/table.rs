@@ -326,6 +326,7 @@ impl<Msg> From<Table<Msg>> for Element<Msg> {
             shown: 0..0,
             size: Size::ZERO,
             bars: ScrollMetrics::default(),
+            fixed: Vec::new(),
         };
         Element::from_raw(RawElement::new(w, t.common, Vec::new()))
     }
@@ -359,6 +360,7 @@ struct TableWidget {
     size: Size,
     reveal: Option<usize>,
     bars: ScrollMetrics,
+    fixed: Vec<Rect>,
 }
 
 const CELL_PAD: f64 = 8.0;
@@ -366,6 +368,10 @@ const CELL_PAD: f64 = 8.0;
 impl TableWidget {
     fn header(&self) -> f64 {
         self.row_height
+    }
+
+    fn header_rect(&self) -> Rect {
+        Rect::new(0.0, 0.0, self.size.width, self.header())
     }
 
     fn picker(&self) -> Picker<'_> {
@@ -441,14 +447,16 @@ impl Widget for TableWidget {
         let (offx, offy) = (st.offset.x, st.offset.y);
         let moved = st.moved_since_laid();
         self.bars = Scroller { dir: Direction::Both }.sync(cx);
-        let bars = self.bars.tracks();
+        self.fixed = self.bars.tracks();
         if let Some(d) = moved {
             // The header goes sideways with the rows; the rows under it.
             if d.x != 0.0 {
-                cx.scrolled(Rect::new(0.0, 0.0, size.width, header), Vec2::new(d.x, 0.0), &bars);
+                cx.scrolled(self.header_rect(), Vec2::new(d.x, 0.0), &self.fixed);
             }
-            cx.scrolled(Rect::new(0.0, header, size.width, size.height), d, &bars);
+            cx.scrolled(Rect::new(0.0, header, size.width, size.height), d, &self.fixed);
         }
+        // When a cell scrolls independently, the header stays put too.
+        self.fixed.push(self.header_rect());
         let first = ((offy / rh).floor().max(0.0) as usize).min(self.count);
         let last = (((offy + body_h) / rh).ceil().max(0.0) as usize).min(self.count);
         self.shown = first..last;
@@ -479,6 +487,10 @@ impl Widget for TableWidget {
         size
     }
 
+    fn fixed_over_children(&self) -> &[Rect] {
+        &self.fixed
+    }
+
     fn paint(&self, cx: &mut PaintCx) {
         let w = self.size.width;
         paint_selection(cx, &self.selected, &self.shown, self.row_height, self.header(), w);
@@ -489,7 +501,7 @@ impl Widget for TableWidget {
         let scroll_x = cx.state::<ScrollState>().map_or(0.0, |s| s.offset.x);
         let near = cx.state::<TableState>().and_then(|s| s.near_edge.or(s.resizing.map(|r| r.0)));
         // The header over the rows.
-        let h = Rect::new(0.0, 0.0, self.size.width, self.header());
+        let h = self.header_rect();
         cx.canvas.fill_rect(h, t.chrome());
         draw::bottom(cx.canvas, h, t.line(), 1.0);
         let spec = TextSpec::new(FontSpec { weight: 600.0, ..FontSpec::ui(t.metrics.small + 1.0) }, t.text3());
@@ -605,14 +617,14 @@ impl Widget for TableWidget {
                 if near != cx.state::<TableState>().near_edge {
                     cx.state::<TableState>().near_edge = near;
                     cx.set_cursor(if near.is_some() { Cursor::ColResize } else { Cursor::Default });
-                    cx.invalidate_rect(Rect::new(0.0, 0.0, self.size.width, self.header()));
+                    cx.invalidate_rect(self.header_rect());
                 }
                 Status::Ignored
             }
             Event::PointerLeave => {
                 if cx.state::<TableState>().near_edge.take().is_some() {
                     cx.reset_cursor();
-                    cx.invalidate_rect(Rect::new(0.0, 0.0, self.size.width, self.header()));
+                    cx.invalidate_rect(self.header_rect());
                 }
                 Status::Ignored
             }
