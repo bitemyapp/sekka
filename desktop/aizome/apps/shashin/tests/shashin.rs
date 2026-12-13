@@ -86,6 +86,20 @@ fn the_neighbours_are_read_ahead() {
 }
 
 #[test]
+fn losing_capture_stops_panning_the_picture() {
+    let mut r = rig("cancel-pan", ThemeChoice::Night, "IMG_2.jpg");
+    let w = r.h.window();
+    r.h.command(w, '0');
+    let before = r.h.program().center;
+    r.h.press(w, Point::new(500.0, 300.0), aizome_kit::sidestep_ui::PointerButton::Left, 1);
+    assert!(r.h.program().panning.is_some());
+    r.h.leave(w);
+    r.h.enter(w, Point::new(400.0, 250.0));
+    r.h.move_to(w, Point::new(300.0, 200.0));
+    assert_eq!(r.h.program().center, before);
+}
+
+#[test]
 fn fits_then_zooms_about_the_pointer_and_pans() {
     let mut r = rig("zoom", ThemeChoice::Night, "IMG_2.jpg");
     let w = r.h.window();

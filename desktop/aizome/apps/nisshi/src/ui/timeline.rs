@@ -46,6 +46,7 @@ pub fn view(n: &Nisshi) -> Element<Msg> {
             match e {
                 Event::PointerDown { pos, button: PointerButton::Left, .. } => Some(Msg::Brush(Brush::Down(at(pos.x)))),
                 Event::PointerMove { pos, .. } if s.brush.is_some() => Some(Msg::Brush(Brush::Move(at(pos.x)))),
+                Event::PointerCancel if s.brush.is_some() => Some(Msg::Brush(Brush::Cancel)),
                 Event::PointerUp { pos, button: PointerButton::Left, .. } if s.brush.is_some() => {
                     Some(Msg::Brush(Brush::Up(at(pos.x))))
                 }
