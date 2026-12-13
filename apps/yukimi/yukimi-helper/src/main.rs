@@ -1016,13 +1016,8 @@ fn change(args: &[String]) -> Result<String> {
                     "flake.nix doesn't give {input}'s address as inputs.{input}.url, so Yukimi can't change it"
                 ))
             })?;
-            // Sekka's main, chosen: early updates, which a Sekka update keeps.
-            let followed = if input == "sekka" && branch == "main" {
-                sekka::EARLY.to_owned()
-            } else {
-                branch::with(&url, branch)
-                    .ok_or_else(|| Failure(format!("{input} comes from {url}, which has no branch to choose")))?
-            };
+            let followed = branch::for_input(input, &url, branch)
+                .ok_or_else(|| Failure(format!("{input} comes from {url}, which has no branch to choose")))?;
             write_file(&setup, &flake_file, &edit::set_string_value(&text, &path, &followed)?)?;
             stage_done(5);
         }

@@ -6,13 +6,14 @@ use std::collections::BTreeMap;
 use aizome_kit::prelude::*;
 use aizome_kit::{column, row};
 use yukimi_config::lock::Movement;
+use yukimi_config::sekka::Track;
 use yukimi_system::completion::{Action, Completion};
 use yukimi_system::human_age;
 use yukimi_system::setup::Kind;
 
 use super::widgets::{monogram, tap};
 use super::{banner, caption, heading, mono, panel, tag};
-use crate::app::{BranchChooser, Msg, Yukimi};
+use crate::app::{BranchChooser, BranchSource, Msg, Yukimi, short_pin};
 use crate::checks;
 
 /// The toolbar's buttons: check, and update what has a newer version.
@@ -142,13 +143,18 @@ fn inputs(app: &Yukimi, moves: Option<&BTreeMap<String, Movement>>) -> Vec<Eleme
                 );
                 let mut branch_button = None;
                 if metadata.branch_changeable() {
-                    let label = metadata.reference.clone().unwrap_or_else(|| "default branch".to_owned());
+                    let (label, symbol) = match BranchSource::of(input) {
+                        BranchSource::Pinned(rev) => (short_pin(&rev).to_owned(), Icon::GitCommitHorizontal),
+                        BranchSource::Branch(name) => {
+                            (name.unwrap_or_else(|| "default branch".to_owned()), Icon::GitBranch)
+                        }
+                    };
                     branch_button = Some(
                         button(label)
                             .plain()
                             .compact()
                             .mono()
-                            .icon(Icon::GitBranch)
+                            .icon(symbol)
                             .on_press(Msg::ChooseBranch(input.name.clone()))
                             .tooltip("Follow another branch")
                             .into(),
@@ -356,9 +362,29 @@ pub fn page(app: &Yukimi) -> Element<Msg> {
 }
 
 /// Early updates: Sekka from its main branch, as soon as changes are
-/// merged, or from the nightly once its checks pass.
+/// merged, or from the nightly once its checks pass. Sekka following
+/// another branch or commit is on neither, and can go back to the nightly.
 fn early(app: &Yukimi) -> Element<Msg> {
-    let on = app.model.early();
+    let on = match app.model.track() {
+        Some(Track::Early) => true,
+        Some(Track::Nightly) | None => false,
+        Some(Track::Branch(branch)) => {
+            return elsewhere(
+                Icon::GitBranch,
+                format!("Sekka follows {}", branch.as_deref().unwrap_or("its repository's default branch")),
+                "Its updates come from that branch instead of the nightly, which moves only once Sekka's checks \
+                 pass. Whatever its binary cache doesn't have yet is built here.",
+            );
+        }
+        Some(Track::Pinned(rev)) => {
+            return elsewhere(
+                Icon::GitCommitHorizontal,
+                format!("Sekka is pinned to {}", short_pin(&rev)),
+                "Updates leave it at that commit, so Sekka's changes don't reach this computer. The nightly brings \
+                 them once its checks pass.",
+            );
+        }
+    };
     let words = if on {
         "Sekka's changes reach this computer as soon as they are merged, before the nightly checks run. Whatever \
          its binary cache doesn't have yet is built here."
@@ -382,15 +408,32 @@ fn early(app: &Yukimi) -> Element<Msg> {
     panel(r).width(Fill).into()
 }
 
+/// Sekka on another branch or commit, and the way back to the nightly.
+fn elsewhere(symbol: Icon, title: String, words: &str) -> Element<Msg> {
+    let r = row![
+        icon(symbol).size(20.0).role(Role::Text3),
+        column![text(title).weight(650.0), text(words).wrap().size(12.0).role(Role::Text2)].spacing(3.0).width(Fill),
+        button("Back to Nightly").on_press(Msg::Early(false)).id("nightly").tooltip("Update Sekka from the nightly"),
+    ]
+    .spacing(12.0)
+    .width(Fill);
+    panel(r).width(Fill).into()
+}
+
 /// Choosing another branch for an input to follow: the repository's
 /// branches (asked of GitHub in the background), or any branch typed in.
 pub fn branch_sheet(_app: &Yukimi, chooser: &BranchChooser) -> Element<Msg> {
     let input = &chooser.input;
-    let following = chooser.current.as_deref().unwrap_or("its repository's default branch");
+    let source = match &chooser.current {
+        BranchSource::Pinned(rev) => format!("{input} is pinned to {}", short_pin(rev)),
+        BranchSource::Branch(name) => {
+            format!("{input} follows {}", name.as_deref().unwrap_or("its repository's default branch"))
+        }
+    };
     let mut c = column![
         text(format!("Branch for {input}")).size(17.0).weight(700.0),
         text(format!(
-            "{input} follows {following}. Choose another branch, and Yukimi moves {input} to its newest commit; every \
+            "{source}. Choose another branch, and Yukimi moves {input} to its newest commit; every \
              update after that comes from it. Push to that branch, then update here."
         ))
         .wrap()
@@ -431,7 +474,7 @@ pub fn branch_sheet(_app: &Yukimi, chooser: &BranchChooser) -> Element<Msg> {
                             .spacing(10.0)
                             .width(Fill)
                             .height(22.0);
-                    if Some(b) == chooser.current.as_ref() {
+                    if chooser.current.follows(b) {
                         r = r.push(spacer()).push(tag("following", Role::Success));
                     }
                     tap(r).padding([5.0, 12.0]).on_press(Msg::Follow(b.clone())).named(b.clone()).into()

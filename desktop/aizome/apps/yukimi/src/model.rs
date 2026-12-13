@@ -13,6 +13,7 @@ use std::sync::Arc;
 use yukimi_config::edit::{self, ListedPackage};
 use yukimi_config::lock::{FlakeLock, Input};
 use yukimi_config::packages::{self, Choices};
+use yukimi_config::sekka::Track;
 use yukimi_store::{Graph, Keep, PathId, Root, RootKind, StoreDb, StorePath, Tally, Usage, roots};
 use yukimi_system::catalog::{self, Application};
 use yukimi_system::channels::{self, Channel};
@@ -388,10 +389,16 @@ impl Model {
         }
     }
 
-    /// Whether Sekka updates early: from its main branch, as soon as
-    /// changes are merged, rather than from the nightly.
-    pub fn early(&self) -> bool {
-        self.sekka_url.as_deref().is_some_and(yukimi_config::sekka::early)
+    /// Where Sekka's updates come from: the nightly, its main branch as
+    /// soon as changes are merged (early updates), or another branch or
+    /// commit. An installer flake from before Sekka gives no address, and
+    /// updating moves it to the nightly. `None` when the address isn't
+    /// Sekka's repository.
+    pub fn track(&self) -> Option<Track> {
+        match &self.sekka_url {
+            Some(url) => yukimi_config::sekka::track(url),
+            None => Some(Track::Nightly),
+        }
     }
 
     /// Sekka already records its evaluated choices at build time. Read

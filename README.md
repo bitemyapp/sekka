@@ -322,7 +322,8 @@ To get changes before the nightly does, turn on **Early updates** in
 Yukimi's Updates page, or run `sekka-update --early`. Updates then
 follow Sekka's `main` branch as soon as changes are merged, before the
 nightly checks run, and anything the binary cache doesn't have yet builds on
-your computer. `sekka-update --nightly` goes back.
+your computer. `sekka-update --nightly` goes back. If Sekka follows another
+branch or commit, the Updates page offers **Back to Nightly** in its place.
 
 Which desktops are installed, which one starts by default, the login
 screen and the boot splash can be changed after installing too: in Aizome's

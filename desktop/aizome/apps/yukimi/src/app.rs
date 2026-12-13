@@ -14,6 +14,8 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use aizome_kit::prelude::*;
+use yukimi_config::lock::Input;
+use yukimi_config::sekka::Track;
 use yukimi_system::catalog::{self, Application};
 use yukimi_system::diff::Diff;
 use yukimi_system::generations::Generation;
@@ -177,14 +179,44 @@ impl Ticked {
     }
 }
 
+pub(crate) fn short_pin(rev: &str) -> &str {
+    rev.get(..7).unwrap_or(rev)
+}
+
+/// What the input asks for. Only an explicit revision in `original` is a
+/// pin. A Git pin can also name a ref, but it doesn't follow that ref.
+pub enum BranchSource {
+    Branch(Option<String>),
+    Pinned(String),
+}
+
+impl BranchSource {
+    pub fn of(input: &Input) -> Self {
+        if let Some(rev) = input.original.as_ref().and_then(|source| source.rev.as_ref()) {
+            return Self::Pinned(rev.clone());
+        }
+        Self::Branch(input.original.as_ref().or(input.locked.as_ref()).and_then(|source| source.reference.clone()))
+    }
+
+    pub fn follows(&self, name: &str) -> bool {
+        matches!(self, Self::Branch(Some(branch)) if branch == name)
+    }
+
+    fn into_label(self) -> String {
+        match self {
+            Self::Branch(name) => name.unwrap_or_else(|| "the repository's default branch".into()),
+            Self::Pinned(rev) => format!("pinned commit {}", short_pin(&rev)),
+        }
+    }
+}
+
 /// Choosing another branch for an input to follow.
 pub struct BranchChooser {
     pub sheet: WindowKey,
     pub input: String,
     /// GitHub's owner and repository, whose branches can be listed.
     pub repo: Option<(String, String)>,
-    /// The branch it follows now.
-    pub current: Option<String>,
+    pub current: BranchSource,
     pub typed: String,
     /// GitHub's answer, once it comes.
     pub branches: Option<Result<Vec<String>, String>>,
@@ -1142,7 +1174,7 @@ impl Yukimi {
     fn choose_branch(&mut self, input: String, cx: &mut Cx<Msg>) {
         let Some(found) = self.model.inputs.iter().find(|i| i.name == input) else { return };
         let Some(locked) = &found.locked else { return };
-        let current = found.original.as_ref().unwrap_or(locked).reference.clone();
+        let current = BranchSource::of(found);
         let repo = locked.github_repo();
         if let Some((owner, name)) = repo.clone()
             && !matches!(self.source, Source::Sample(_))
@@ -1164,16 +1196,17 @@ impl Yukimi {
         }
         cx.close_window(chooser.sheet);
         let input = chooser.input;
-        if Some(&branch) == chooser.current.as_ref() {
+        if chooser.current.follows(&branch) {
             self.note(format!("{input} already follows {branch}"), cx);
             return;
         }
+        let current = chooser.current.into_label();
         self.confirm(
             format!("Follow {branch}?"),
             format!(
-                "Yukimi points {input} at the newest commit of {branch} and builds your system with it, which asks for \
-                 an administrator password. Updates of {input} come from {branch} from then on. The current version \
-                 stays in History."
+                "Yukimi will switch {input} from {current} to {branch} and build your system with its newest commit. \
+                 This requires an administrator password. Future updates will follow {branch}. \
+                 The current version stays in History."
             ),
             "Follow".to_owned(),
             Operation::FollowBranch { input, branch },
@@ -1187,29 +1220,45 @@ impl Yukimi {
             self.note("Only a Sekka system can update early", cx);
             return;
         }
-        if self.model.early() == on {
-            self.note(if on { "Sekka updates early already" } else { "Sekka updates from the nightly already" }, cx);
-            return;
-        }
+        // Sekka on another branch or commit isn't on the nightly either.
+        let current = match (self.model.track(), on) {
+            (Some(Track::Early), true) => return self.note("Sekka updates early already", cx),
+            (Some(Track::Nightly), false) => return self.note("Sekka updates from the nightly already", cx),
+            (Some(Track::Early), false) => "main".to_owned(),
+            (Some(Track::Nightly), true) => "nightly".to_owned(),
+            (Some(Track::Pinned(rev)), _) => BranchSource::Pinned(rev).into_label(),
+            (Some(Track::Branch(name)), _) => BranchSource::Branch(name).into_label(),
+            (None, _) => "its current source".to_owned(),
+        };
         let (heading, body, action) = if on {
+            // A custom GitHub URL such as /main?dir=sub names main without
+            // recording an explicit choice of early updates.
+            let change = if current == "main" {
+                "Sekka will keep following main with early updates enabled.".to_owned()
+            } else {
+                format!("Yukimi will switch Sekka from {current} to main.")
+            };
             (
                 "Turn on early updates?",
-                "Sekka's changes then reach this computer as soon as they are merged, before the nightly checks \
-                 run, so now and then something may not work. Whatever Sekka's binary cache doesn't have yet is \
-                 built here, which can take a long time. Yukimi updates now, which asks for an administrator \
-                 password; the version you have now stays in History.",
+                format!(
+                    "{change} You'll get changes as soon as they merge, before the nightly checks run. Some \
+                     features may stop working. Building packages missing from the cache can take a long time. \
+                     Updating now requires an administrator password. The current version stays in History."
+                ),
                 "Turn On",
             )
         } else {
             (
                 "Go back to nightly updates?",
-                "Sekka then updates from the nightly again, once its checks pass. Yukimi moves to the newest \
-                 nightly now, which asks for an administrator password; it may be older than what you have, and \
-                 the version you have now stays in History.",
+                format!(
+                    "Yukimi will switch Sekka from {current} to nightly. The latest nightly has passed its checks \
+                     but may be older than what you have. Updating now requires an administrator password. \
+                     The current version stays in History."
+                ),
                 "Go Back",
             )
         };
-        self.confirm(heading.to_owned(), body.to_owned(), action.to_owned(), Operation::Early { on }, cx);
+        self.confirm(heading.to_owned(), body, action.to_owned(), Operation::Early { on }, cx);
     }
 
     // Desktops.

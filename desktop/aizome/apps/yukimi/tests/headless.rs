@@ -46,9 +46,18 @@ fn sample_with_check(
     script_text: &'static str,
     check: &'static str,
 ) -> (Harness<Yukimi>, WindowKey, Arc<Mutex<Vec<Operation>>>) {
+    sample_of(aizome_yukimi::fixture::model(), script_text, check)
+}
+
+/// The sample made from `model`.
+fn sample_of(
+    model: aizome_yukimi::model::Model,
+    script_text: &'static str,
+    check: &'static str,
+) -> (Harness<Yukimi>, WindowKey, Arc<Mutex<Vec<Operation>>>) {
     let ran = Arc::new(Mutex::new(Vec::new()));
     let seen = ran.clone();
-    let model = Arc::new(aizome_yukimi::fixture::model());
+    let model = Arc::new(model);
     let runner = Runner::Mock(Arc::new(move |op: &Operation| {
         seen.lock().unwrap().push(op.clone());
         vec![script(if matches!(op, Operation::CheckUpdate { .. }) { check } else { script_text })]
@@ -859,6 +868,7 @@ fn early_updates_ask_then_follow_sekkas_main() {
     assert!(has(&h, w, "Early updates"));
     h.send(Msg::Early(true));
     assert!(has(&h, w, "Turn on early updates?"), "{:?}", h.texts(w));
+    assert!(h.texts(w).iter().any(|t| t.contains("from nightly to main")));
     assert!(ran.lock().unwrap().is_empty());
     assert!(click_last(&mut h, w, "Turn On"));
     assert_eq!(
@@ -871,6 +881,108 @@ fn early_updates_ask_then_follow_sekkas_main() {
     h.send(Msg::Early(false));
     assert!(h.program().notes.iter().any(|(_, n)| n == "Sekka updates from the nightly already"));
     assert_eq!(ran.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn sekka_on_another_branch_goes_back_to_the_nightly() {
+    let mut model = aizome_yukimi::fixture::model();
+    model.sekka_url = Some("git+https://github.com/bitemyapp/sekka?ref=feature%2Fx&shallow=1".into());
+    let (mut h, w, ran) = sample_of(model, WORKS, CHECKED);
+    h.send(Msg::Show(Page::Updates));
+    // Neither the nightly nor early updates: the way back is offered.
+    assert!(has(&h, w, "Sekka follows feature/x"), "{:?}", h.texts(w));
+    assert!(!has(&h, w, "Early updates"));
+    assert!(click_last(&mut h, w, "Back to Nightly"));
+    assert!(has(&h, w, "Go back to nightly updates?"), "{:?}", h.texts(w));
+    assert!(h.texts(w).iter().any(|t| t.contains("from feature/x to nightly")));
+    assert!(click_last(&mut h, w, "Cancel"));
+    assert!(has(&h, w, "Sekka follows feature/x"));
+    assert!(click_last(&mut h, w, "Back to Nightly"));
+    assert!(ran.lock().unwrap().is_empty());
+    assert!(click_last(&mut h, w, "Go Back"));
+    assert_eq!(
+        ran.lock().unwrap().as_slice(),
+        [Operation::CheckUpdate { operation: Box::new(Operation::Early { on: false }) }]
+    );
+
+    // A pinned commit too, and `yukimi --nightly` asks the same.
+    let mut model = aizome_yukimi::fixture::model();
+    model.sekka_url = Some("github:bitemyapp/sekka/2111c84ac0b4555518b9482ec436f813d26905ef".into());
+    let (mut h, w, ran) = sample_of(model, WORKS, CHECKED);
+    h.send(Msg::Launched(vec!["--nightly".into()]));
+    assert_eq!(h.program().page, Page::Updates);
+    assert!(has(&h, w, "Sekka is pinned to 2111c84"), "{:?}", h.texts(w));
+    assert!(has(&h, w, "Go back to nightly updates?"), "{:?}", h.texts(w));
+    assert!(h.texts(w).iter().any(|t| t.contains("from pinned commit 2111c84 to nightly")));
+    assert!(ran.lock().unwrap().is_empty());
+}
+
+#[test]
+fn early_updates_name_the_pin_they_replace() {
+    let mut model = aizome_yukimi::fixture::model();
+    model.sekka_url = Some("github:bitemyapp/sekka/2111c84ac0b4555518b9482ec436f813d26905ef".into());
+    let (mut h, w, ran) = sample_of(model, WORKS, CHECKED);
+    h.send(Msg::Launched(vec!["--early".into()]));
+    assert!(h.texts(w).iter().any(|t| t.contains("from pinned commit 2111c84 to main")));
+    assert!(click_last(&mut h, w, "Cancel"));
+    assert!(ran.lock().unwrap().is_empty());
+}
+
+#[test]
+fn early_updates_on_a_custom_main_source_keep_the_same_branch() {
+    let mut model = aizome_yukimi::fixture::model();
+    model.sekka_url = Some("github:bitemyapp/sekka/main?dir=sub".into());
+    let (mut h, w, ran) = sample_of(model, WORKS, CHECKED);
+    h.send(Msg::Launched(vec!["--early".into()]));
+    assert!(!h.texts(w).iter().any(|t| t.contains("from main to main")), "{:?}", h.texts(w));
+    assert!(h.texts(w).iter().any(|t| t.contains("keep following main")));
+    assert!(click_last(&mut h, w, "Cancel"));
+    assert!(ran.lock().unwrap().is_empty());
+}
+
+#[test]
+fn a_locked_revision_does_not_pin_a_followed_branch() {
+    let (mut h, w, ran) = sample(WORKS);
+    h.send(Msg::Show(Page::Updates));
+    h.send(Msg::ChooseBranch("sekka".into()));
+    h.send(Msg::Branches(Ok(vec!["nightly".into()])));
+    let sheet = h.program().branch.as_ref().unwrap().sheet;
+    assert!(has(&h, sheet, "following"));
+    h.send(Msg::Follow("nightly".into()));
+    assert!(h.program().notes.iter().any(|(_, n)| n == "sekka already follows nightly"));
+    assert!(!has(&h, w, "Follow nightly?"));
+    assert!(ran.lock().unwrap().is_empty());
+}
+
+#[test]
+fn a_git_pin_on_nightly_can_follow_nightly_again() {
+    let mut model = aizome_yukimi::fixture::model();
+    let rev = "2111c84ac0b4555518b9482ec436f813d26905ef";
+    model.sekka_url = Some(format!("git+https://github.com/bitemyapp/sekka?ref=nightly&rev={rev}"));
+    let input = model.inputs.iter_mut().find(|i| i.name == "sekka").unwrap();
+    let original = yukimi_config::lock::Locked {
+        kind: "git".into(),
+        url: Some("https://github.com/bitemyapp/sekka".into()),
+        reference: Some("nightly".into()),
+        rev: Some(rev.into()),
+        ..Default::default()
+    };
+    input.locked = Some(original.clone());
+    input.original = Some(original);
+    let (mut h, w, ran) = sample_of(model, WORKS, CHECKED);
+    h.send(Msg::Show(Page::Updates));
+    assert!(has(&h, w, "Sekka is pinned to 2111c84"));
+    assert!(has(&h, w, "2111c84"), "the Sources row shows the pin");
+    h.send(Msg::ChooseBranch("sekka".into()));
+    h.send(Msg::Branches(Ok(vec!["nightly".into()])));
+    let sheet = h.program().branch.as_ref().unwrap().sheet;
+    assert!(h.texts(sheet).iter().any(|t| t.starts_with("sekka is pinned to 2111c84.")));
+    assert!(!has(&h, sheet, "following"));
+    h.send(Msg::Follow("nightly".into()));
+    assert!(has(&h, w, "Follow nightly?"), "{:?}", h.program().notes);
+    assert!(h.texts(w).iter().any(|t| t.contains("from pinned commit 2111c84 to nightly")));
+    assert!(click_last(&mut h, w, "Cancel"));
+    assert!(ran.lock().unwrap().is_empty());
 }
 
 #[test]
