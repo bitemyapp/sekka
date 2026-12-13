@@ -10,13 +10,13 @@ use std::num::NonZeroUsize;
 use std::ops::Range;
 use std::sync::Arc;
 
-use sidestep_ui::{Alignment, Color, TextLayout, TextStyle, Wrap};
+use sidestep_ui::{Alignment, Color, Cursor, PointerButton, TextLayout, TextStyle, Wrap};
 
-use crate::element::{Common, Element, RawElement};
+use crate::element::{Common, Element, MsgMap, RawElement};
 use crate::hash::{Fx, FxHashMap, PaintHasher};
-use crate::layout::{Constraints, Length, Point, Size};
+use crate::layout::{Constraints, Length, Point, Rect, Size, Vec2};
 use crate::theme::{Family, FontSpec, Role, Theme};
-use crate::widget::{LayoutCx, PaintCx, SemanticRole, Semantics, Widget};
+use crate::widget::{Event, EventCx, LayoutCx, PaintCx, SemanticRole, Semantics, Status, Widget};
 
 /// How a piece of text is set.
 #[derive(Clone, Debug, PartialEq)]
@@ -85,6 +85,8 @@ pub struct Span {
     /// Its colour at this strength (0.0–1.0): a role made quieter (a
     /// heading's #s).
     pub alpha: Option<f32>,
+    /// Where it leads, if it is a link: what [`RichText::on_link`] hears.
+    pub link: Option<Arc<str>>,
 }
 
 impl Span {
@@ -101,6 +103,7 @@ impl Span {
             background: None,
             size: None,
             alpha: None,
+            link: None,
         }
     }
 
@@ -156,6 +159,16 @@ impl Span {
     /// Its colour at `a` of its strength.
     pub fn alpha(mut self, a: f32) -> Span {
         self.alpha = Some(a.clamp(0.0, 1.0));
+        self
+    }
+
+    /// A link to `target`, in the accent colour and underlined. Clicking it
+    /// sends what [`RichText::on_link`] makes of the target. Spans side by
+    /// side with the same target are one link (an address partly in bold).
+    pub fn link(mut self, target: impl Into<Arc<str>>) -> Span {
+        self.link = Some(target.into());
+        self.role = Some(Role::Accent);
+        self.underline = true;
         self
     }
 
@@ -821,6 +834,7 @@ pub struct RichText<Msg> {
     role: Role,
     wrap: bool,
     max_lines: usize,
+    on_link: Option<MsgMap<String>>,
     _m: std::marker::PhantomData<fn() -> Msg>,
 }
 
@@ -834,6 +848,7 @@ pub fn rich_text<Msg>(spans: impl IntoIterator<Item = Span>) -> RichText<Msg> {
         role: Role::Text,
         wrap: false,
         max_lines: 0,
+        on_link: None,
         _m: std::marker::PhantomData,
     }
 }
@@ -861,10 +876,29 @@ impl<Msg> RichText<Msg> {
     }
 }
 
+impl<Msg: Send + 'static> RichText<Msg> {
+    /// Answer clicks on its links: sends `f` of the target the span was
+    /// given ([`Span::link`]). Presses elsewhere in the text go on to what's
+    /// around it, as do right clicks.
+    pub fn on_link(mut self, f: impl Fn(String) -> Msg + 'static) -> Self {
+        self.on_link = Some(MsgMap::new(f));
+        self
+    }
+}
+
 impl<Msg> From<RichText<Msg>> for Element<Msg> {
     fn from(t: RichText<Msg>) -> Element<Msg> {
-        let w =
-            RichWidget { spans: t.spans, base: t.base, role: t.role, wrap: t.wrap, max_lines: t.max_lines, laid: None };
+        let w = RichWidget {
+            links: links_of(&t.spans),
+            spans: t.spans,
+            base: t.base,
+            role: t.role,
+            wrap: t.wrap,
+            max_lines: t.max_lines,
+            on_link: t.on_link,
+            laid: None,
+            top: 0.0,
+        };
         let mut common = t.common;
         if common.width == Length::Shrink && t.wrap {
             common.width = Length::Fill;
@@ -873,13 +907,60 @@ impl<Msg> From<RichText<Msg>> for Element<Msg> {
     }
 }
 
+/// A link in rich text: the bytes of the text it takes up, and its target.
+struct Link {
+    range: Range<usize>,
+    target: Arc<str>,
+}
+
+/// The links of `spans`, in order: neighbours with one target are one link.
+fn links_of(spans: &[Span]) -> Vec<Link> {
+    let mut links: Vec<Link> = Vec::new();
+    let mut at = 0;
+    for s in spans {
+        let range = at..at + s.text.len();
+        at = range.end;
+        let Some(target) = s.link.as_ref().filter(|_| !range.is_empty()) else { continue };
+        match links.last_mut() {
+            Some(l) if l.range.end == range.start && l.target == *target => l.range.end = range.end,
+            _ => links.push(Link { range, target: target.clone() }),
+        }
+    }
+    links
+}
+
+/// The target of the link the pointer went down on, until it comes up.
+#[derive(Default)]
+struct LinkState {
+    pressed: Option<Arc<str>>,
+}
+
 struct RichWidget {
     spans: Vec<Span>,
     base: Option<FontSpec>,
     role: Role,
     wrap: bool,
     max_lines: usize,
+    links: Vec<Link>,
+    on_link: Option<MsgMap<String>>,
     laid: Option<TextLayout>,
+    /// Where its first line starts: the lines are in the middle of what the
+    /// parent gave beyond their height.
+    top: f64,
+}
+
+impl RichWidget {
+    /// The link under `pos`, if it's on the link's own characters: not in
+    /// the room a wrapped line leaves beside them.
+    fn link_at(&self, pos: Point) -> Option<&Link> {
+        use unicode_segmentation::UnicodeSegmentation;
+        let laid = self.laid.as_ref()?;
+        let at = Point::new(pos.x, pos.y - self.top);
+        let on = laid.hit_test(at).character;
+        let link = self.links.iter().find(|l| l.range.contains(&on))?;
+        let end = on + laid.text().get(on..)?.graphemes(true).next()?.len();
+        laid.selection_rects(on..end).iter().any(|r| r.contains(at)).then_some(link)
+    }
 }
 
 impl Widget for RichWidget {
@@ -897,13 +978,14 @@ impl Widget for RichWidget {
         let laid = cx.env.text.layout_spans(theme, &self.spans, &spec, width);
         let s = laid.size();
         self.laid = Some(laid);
-        bc.constrain(Size::new(s.width.ceil(), s.height.ceil()))
+        let size = bc.constrain(Size::new(s.width.ceil(), s.height.ceil()));
+        self.top = ((size.height - s.height) / 2.0).max(0.0).floor();
+        size
     }
 
     fn paint(&self, cx: &mut PaintCx) {
         if let Some(l) = &self.laid {
-            let y = ((cx.size().height - l.size().height) / 2.0).max(0.0).floor();
-            cx.canvas.draw_text(l, Point::new(0.0, y));
+            cx.canvas.draw_text(l, Point::new(0.0, self.top));
         }
     }
 
@@ -912,6 +994,61 @@ impl Widget for RichWidget {
             s.hash_into(h.0);
         }
         h.add(&(self.role, self.wrap, self.max_lines));
+    }
+
+    fn hit(&self) -> bool {
+        self.on_link.is_some() && !self.links.is_empty()
+    }
+
+    fn hover_paints(&self) -> bool {
+        false
+    }
+
+    fn event(&mut self, cx: &mut EventCx, event: &Event) -> Status {
+        let Some(f) = self.on_link.as_ref().filter(|_| !self.links.is_empty()) else { return Status::Ignored };
+        match event {
+            // A press held here hears moves from anywhere: the cursor is
+            // then for what the pointer is over.
+            Event::PointerMove { pos, .. } if cx.is_hovered() => {
+                let over = self.link_at(*pos).is_some();
+                cx.set_cursor(if over { Cursor::Pointer } else { Cursor::Default });
+                Status::Ignored
+            }
+            // ⌃-click asks for the context menu of what's around it.
+            Event::PointerDown { pos, button: PointerButton::Left, mods, .. }
+                if !mods.control() || mods.super_key() =>
+            {
+                let pressed = self.link_at(*pos).map(|l| l.target.clone());
+                let on_link = pressed.is_some();
+                cx.state::<LinkState>().pressed = pressed;
+                if on_link { Status::Handled } else { Status::Ignored }
+            }
+            Event::PointerUp { pos, button: PointerButton::Left, .. } => {
+                let Some(pressed) = cx.state::<LinkState>().pressed.take() else { return Status::Ignored };
+                if self.link_at(*pos).is_some_and(|l| l.target == pressed) {
+                    cx.emit_any(f.make(pressed.to_string()));
+                }
+                Status::Handled
+            }
+            _ => Status::Ignored,
+        }
+    }
+
+    /// Its links, line by line, each by its target.
+    fn parts(&self) -> Vec<(String, Rect)> {
+        let Some(laid) = self.laid.as_ref().filter(|_| !self.links.is_empty()) else { return Vec::new() };
+        let lines = laid.lines();
+        let mut parts = Vec::new();
+        for link in &self.links {
+            for line in &lines {
+                let shown = link.range.start.max(line.range.start)..link.range.end.min(line.range.end);
+                if !shown.is_empty() {
+                    let rects = laid.selection_rects(shown).into_iter();
+                    parts.extend(rects.map(|r| (link.target.to_string(), r + Vec2::new(0.0, self.top))));
+                }
+            }
+        }
+        parts
     }
 
     fn semantics(&self) -> Option<Semantics> {
