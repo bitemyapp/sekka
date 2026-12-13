@@ -27,9 +27,15 @@ fn actual_shell_startup() {
             .unwrap()
             .success()
     );
-    let bash = std::env::var_os("HOTARU_TEST_BASH").unwrap_or_else(|| "bash".into());
-    let zsh = std::env::var_os("HOTARU_TEST_ZSH").unwrap_or_else(|| "zsh".into());
+    let shell = |key: &str, fallback: &str| {
+        std::env::var_os(key)
+            .filter(|path| !path.is_empty())
+            .unwrap_or_else(|| fallback.into())
+    };
+    let bash = shell("HOTARU_TEST_BASH", "bash");
+    let zsh = shell("HOTARU_TEST_ZSH", "zsh");
     let fish = std::env::var_os("HOTARU_TEST_FISH")
+        .filter(|path| !path.is_empty())
         .expect("HOTARU_TEST_FISH must name the real Fish binary");
     let shells = [("bash", bash), ("zsh", zsh), ("fish", fish)];
     for (name, shell) in shells {

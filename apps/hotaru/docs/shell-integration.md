@@ -21,7 +21,9 @@ Terminfo is compiled with `tic -x` and installed under `share/terminfo`; the
 text source is also available for deliberate installation on another machine.
 Users who want Hotaru's private entry locally can opt in with
 `term = "xterm-hotaru"` in `hotaru.toml` or `TERM=xterm-hotaru` per command.
-This slice does not copy terminfo to SSH servers or wrap SSH/sudo commands.
+An explicit override is honored even if the entry is missing. When running
+from source, check that `infocmp -x xterm-hotaru` succeeds in a pane before
+opting in. Hotaru does not copy terminfo to SSH servers or wrap SSH commands.
 
 The `xterm-hotaru` entry is a documented subset of pinned Ghostty's MIT-licensed
 `src/terminfo/ghostty.zig`. It advertises implemented grid, color, underline,
@@ -123,6 +125,18 @@ that sends no reports. Reported paths are not opened during parsing; a later
 spawn reports any failure to enter the selected directory normally.
 
 ## Validation
+
+From the repository root, run the PTY regression in the development shell.
+It simulates a host with only standard terminfo and checks cursor movement
+and backspace in real Bash and Zsh. Set `HOTARU_REQUIRE_REMOTE_SHELL_REPRO`
+to fail the test if either shell or the system terminfo entry is missing.
+Both tests below accept absolute paths in `HOTARU_TEST_BASH` (a build with
+Readline) and `HOTARU_TEST_ZSH` if the desired shells are missing from PATH.
+
+```sh
+HOTARU_REQUIRE_REMOTE_SHELL_REPRO=1 cargo test --locked --manifest-path apps/hotaru/Cargo.toml \
+  -p hotaru-io --test pty default_term_works_on_remote_ssh_host_without_hotaru_terminfo
+```
 
 `hotaru-io/tests/shell.rs` runs real Bash, Zsh and Fish through Hotaru's Linux
 PTY and terminal-core replies in disposable homes. Its 14 cases cover normal,

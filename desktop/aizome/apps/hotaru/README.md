@@ -151,12 +151,16 @@ line moves to the top. A program's alternate screen is left alone. View →
 Reset Terminal (⌥❖R) is a hard reset (RIS) for a terminal a program left in a
 strange state, including any escape sequence it was partway through.
 
-Packaged sessions default to `TERM=xterm-256color` (with `COLORTERM=truecolor`)
-so SSH and remote servers work without missing-terminfo failures, while keeping
-Hotaru's private `xterm-hotaru` terminfo on `TERMINFO_DIRS` for opt-in use
-(`term = "xterm-hotaru"` in `hotaru.toml` or `TERM=xterm-hotaru`). Default Bash, Zsh and
-Fish shells can report their working directory without changing user dotfiles;
-new tabs and splits start in the focused pane's directory, including when
+Hotaru defaults to `TERM=xterm-256color` with `COLORTERM=truecolor` so that
+backspace and line editing work over SSH without installing anything on the
+server. Local programs that rely on terminfo alone may miss features such as
+curly underlines or true color. Packaged Hotaru includes a more detailed entry.
+To use it, set `term = "xterm-hotaru"` in `hotaru.toml` or run a single command
+with `TERM=xterm-hotaru`. Use `TERM=xterm-256color ssh host` when connecting
+to a server without that entry.
+
+Default Bash, Zsh and Fish shells can report their working directory without changing user dotfiles.
+New tabs and splits start in the focused pane's directory, including when
 shell integration is disabled or unavailable. ❖Return opens the first Hotaru
 window in the Desk's folder (home if none is set). On a Desk without a custom
 folder, pressing ❖Return again starts the new tab in the active pane's
