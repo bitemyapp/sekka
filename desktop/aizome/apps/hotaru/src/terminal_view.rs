@@ -1229,6 +1229,15 @@ impl Widget for TerminalView {
                 }
                 cx.release_pointer();
             }
+            Event::PointerCancel => {
+                // Capture was lost, so no button releases will follow. Keep
+                // the current selection without extending it on reentry.
+                let st = cx.state::<ViewState>();
+                st.buttons.clear();
+                st.drag = None;
+                st.link_press = None;
+                self.hover(cx, None, false);
+            }
             Event::PointerLeave => {
                 if let Some(press) = &mut cx.state::<ViewState>().link_press {
                     press.cancelled = true;
