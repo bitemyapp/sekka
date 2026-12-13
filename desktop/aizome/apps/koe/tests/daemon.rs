@@ -187,28 +187,31 @@ impl Harness {
         .unwrap();
     }
 }
+async fn read_http_request(stream: &mut tokio::net::TcpStream) -> Vec<u8> {
+    let mut request = vec![];
+    let mut buffer = [0; 4096];
+    loop {
+        let n = stream.read(&mut buffer).await.unwrap();
+        if n == 0 {
+            break;
+        }
+        request.extend_from_slice(&buffer[..n]);
+        if let Some(end) = request.windows(4).position(|s| s == b"\r\n\r\n") {
+            let header = String::from_utf8_lossy(&request[..end]).to_lowercase();
+            let len: usize = header.lines().find_map(|l| l.strip_prefix("content-length: ")).unwrap().parse().unwrap();
+            if request.len() >= end + 4 + len {
+                break;
+            }
+        }
+    }
+    request
+}
 async fn http_server(delay: Duration, response_body: &'static str) -> (String, tokio::task::JoinHandle<Vec<u8>>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let task = tokio::spawn(async move {
         let (mut stream, _) = listener.accept().await.unwrap();
-        let mut request = vec![];
-        let mut buffer = [0; 4096];
-        loop {
-            let n = stream.read(&mut buffer).await.unwrap();
-            if n == 0 {
-                break;
-            }
-            request.extend_from_slice(&buffer[..n]);
-            if let Some(end) = request.windows(4).position(|s| s == b"\r\n\r\n") {
-                let header = String::from_utf8_lossy(&request[..end]).to_lowercase();
-                let len: usize =
-                    header.lines().find_map(|l| l.strip_prefix("content-length: ")).unwrap().parse().unwrap();
-                if request.len() >= end + 4 + len {
-                    break;
-                }
-            }
-        }
+        let request = read_http_request(&mut stream).await;
         tokio::time::sleep(delay).await;
         let response = format!(
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -1142,8 +1145,8 @@ async fn blank_asr_and_emptied_replacements_publish_calm_notices_and_teaching_ke
     let server = tokio::spawn(async move {
         for _ in 0..3 {
             let (mut stream, _) = listener.accept().await.unwrap();
-            let mut buf = [0_u8; 4096];
-            let _ = stream.read(&mut buf).await;
+            // Consume the upload before closing so an unread body cannot reset the connection.
+            read_http_request(&mut stream).await;
             let body = gate_rx.recv().await.unwrap();
             let resp = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
