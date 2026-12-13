@@ -126,6 +126,12 @@ pub(crate) enum PopupKind {
     Tooltip,
 }
 
+struct CapturedDrag {
+    button: PointerButton,
+    /// Hover changed during capture, possibly back to the same widget.
+    reset_cursor: bool,
+}
+
 pub(crate) struct Win {
     pub id: WinId,
     pub kind: WinKind,
@@ -141,7 +147,7 @@ pub(crate) struct Win {
     pub hot_under: Option<NodeId>,
     pub active: Option<NodeId>,
     /// A single-button drag ignores other buttons until its release.
-    drag_button: Option<PointerButton>,
+    captured_drag: Option<CapturedDrag>,
     /// A compositor grab may return the pointer before every button is up.
     held_buttons: crate::hash::FxHashSet<PointerButton>,
     cancelled_buttons: crate::hash::FxHashSet<PointerButton>,
@@ -211,7 +217,7 @@ impl Win {
             hot: None,
             hot_under: None,
             active: None,
-            drag_button: None,
+            captured_drag: None,
             held_buttons: Default::default(),
             cancelled_buttons: Default::default(),
             press_under: None,
@@ -257,7 +263,9 @@ impl Win {
     fn reset_cursor(&mut self, platform: &mut dyn Platform) {
         // Keep tracking hover during a drag, but let its owner choose the
         // cursor until the button comes up. Relayout can change hot too.
-        if self.drag_button.is_none() {
+        if let Some(drag) = &mut self.captured_drag {
+            drag.reset_cursor = true;
+        } else {
             self.set_cursor(self.tree.cursor_of(self.hot), platform);
         }
     }
@@ -266,7 +274,10 @@ impl Win {
         let active = self.active.take();
         // Restore the destination before dispatching the release. The
         // handler can still refine the cursor, e.g. over an editor's bar.
-        if self.drag_button.take().is_some() && self.hot != active && self.pointer.is_some() {
+        if let Some(drag) = self.captured_drag.take()
+            && (drag.reset_cursor || self.hot != active)
+            && self.pointer.is_some()
+        {
             self.reset_cursor(platform);
         }
         active
@@ -1812,7 +1823,8 @@ impl Core {
             match capture {
                 Some(true) => {
                     w.active = w.tree.nodes.get(idx).map(|n| n.id);
-                    w.drag_button = w.active.and(drag_button);
+                    w.captured_drag =
+                        w.active.and(drag_button).map(|button| CapturedDrag { button, reset_cursor: false });
                 }
                 Some(false) => {
                     w.take_capture(platform);
@@ -2273,7 +2285,7 @@ impl Core {
         }
         // Don't let a middle press start a pan during a scrollbar drag, or
         // its release end the drag. The second button may come up last.
-        if w.active.is_some() && w.drag_button.is_some_and(|b| b != button) {
+        if w.captured_drag.as_ref().is_some_and(|drag| drag.button != button) {
             if pressed {
                 w.cancelled_buttons.insert(button);
             } else {
@@ -2283,7 +2295,7 @@ impl Core {
         }
         if pressed {
             w.held_buttons.insert(button);
-            w.drag_button = None;
+            w.captured_drag = None;
         } else {
             w.held_buttons.remove(&button);
         }

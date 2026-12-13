@@ -508,6 +508,23 @@ impl Program for TableApp {
 }
 
 #[test]
+fn a_column_resize_released_back_in_the_header_rechecks_the_cursor() {
+    let mut h = Harness::new(TableApp { selected: Vec::new(), sorted: None });
+    let w = h.window();
+    let t = h.find_id(w, "table").unwrap();
+    let grip = Point::new(t.x0 + 200.0, t.y0 + 10.0);
+    h.press(w, grip, PointerButton::Left, 1);
+    // The column cannot shrink beyond its minimum. Return over the title,
+    // away from the divider, before releasing the button.
+    h.move_to(w, Point::new(t.x0 - 10.0, grip.y));
+    let title = Point::new(t.x0 + 5.0, grip.y);
+    h.move_to(w, title);
+    assert_eq!(cursor(&h), Some(Cursor::ColResize));
+    h.release(w, title, PointerButton::Left);
+    assert_eq!(cursor(&h), Some(Cursor::Default));
+}
+
+#[test]
 fn a_cancelled_column_resize_does_not_disable_the_scrollbar() {
     let mut h = Harness::new(TableApp { selected: Vec::new(), sorted: None });
     let w = h.window();
@@ -911,9 +928,12 @@ fn a_bar_drag_ending_over_another_widget_shows_that_widgets_cursor() {
     h.move_to(w, e.center());
     assert_eq!(cursor(&h), Some(Cursor::Text));
 
-    // The release handler can still choose a cursor within the same widget.
+    // On returning to the editor the thumb still wins over the text cursor.
     let start = Point::new(e.x1 - 4.0, e.y1 - 8.0);
-    h.drag(w, start, start - Vec2::new(0.0, 30.0), 3);
+    h.press(w, start, PointerButton::Left, 1);
+    h.move_to(w, t.center());
+    h.move_to(w, start);
+    h.release(w, start, PointerButton::Left);
     assert_eq!(cursor(&h), Some(Cursor::Default));
 }
 

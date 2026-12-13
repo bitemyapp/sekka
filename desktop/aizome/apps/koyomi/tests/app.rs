@@ -476,6 +476,25 @@ fn the_sheets_look_finished() {
 }
 
 #[test]
+fn returning_to_the_grid_before_release_drops_the_resize_cursor() {
+    use aizome_kit::sidestep_ui::Cursor;
+
+    let mut h = harness("resize-return", ThemeChoice::Night);
+    let w = h.window();
+    h.send(Msg::SetView(View::Day));
+    let grid = h.find_id(w, "time-grid").unwrap();
+    let market = h.find(w, "Farmers' market").unwrap();
+    let grip = Point::new(market.center().x, market.y1 - 2.0);
+    h.press(w, grip, PointerButton::Left, 1);
+    h.move_to(w, Point::new(grid.x0 - 10.0, grip.y));
+    let above = Point::new(grip.x, market.y0 - 12.0);
+    h.move_to(w, above);
+    assert_eq!(h.platform.cursors.values().next(), Some(&Cursor::RowResize));
+    h.release(w, above, PointerButton::Left);
+    assert_eq!(h.platform.cursors.values().next(), Some(&Cursor::Default));
+}
+
+#[test]
 fn event_resize_cursor_in_the_scrollbar_hover_strip() {
     use aizome_kit::sidestep_ui::Cursor;
 
