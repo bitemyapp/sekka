@@ -2803,30 +2803,28 @@ fn non_typing_and_dead_keys_preserve_selection_until_committed() {
 
 #[test]
 fn panes_default_to_xterm_256color_and_honor_configured_term() {
-    let mut default_cmd = PtyCommand::new("/bin/sh");
-    default_cmd.args = vec!["-c".into(), "printf 'TERM=%s\\n' \"$TERM\"".into()];
-    let mut h = Harness::new(keeping(default_cmd));
-    assert!(
-        h.settle(Duration::from_secs(5), |app| {
-            app.active_pane().unwrap().snapshot.plain_text().contains("TERM=xterm-256color")
-        }),
-        "default pane did not export TERM=xterm-256color: {:?}",
-        h.program().active_pane().unwrap().snapshot.plain_text()
-    );
-    drop(h);
-
-    let mut configured_cmd = PtyCommand::new("/bin/sh");
-    configured_cmd.args = vec!["-c".into(), "printf 'TERM=%s\\n' \"$TERM\"".into()];
-    let mut app = keeping(configured_cmd);
-    app.settings.term = Some("xterm-hotaru".into());
-    let mut h = Harness::new(app);
-    assert!(
-        h.settle(Duration::from_secs(5), |app| {
-            app.active_pane().unwrap().snapshot.plain_text().contains("TERM=xterm-hotaru")
-        }),
-        "configured term setting was not applied: {:?}",
-        h.program().active_pane().unwrap().snapshot.plain_text()
-    );
+    for (setting, explicit, expected) in [
+        (None, None, "xterm-256color"),
+        (Some("xterm-hotaru"), None, "xterm-hotaru"),
+        (Some("xterm-hotaru"), Some("vt100"), "vt100"),
+    ] {
+        let mut command = PtyCommand::new("/bin/sh");
+        command.args = vec!["-c".into(), "printf 'TERM=%s\\n' \"$TERM\"".into()];
+        if let Some(term) = explicit {
+            command.env.push(("TERM".into(), term.into()));
+        }
+        let mut app = keeping(command);
+        app.settings.term = setting.map(String::from);
+        let mut h = Harness::new(app);
+        let line = format!("TERM={expected}");
+        assert!(
+            h.settle(Duration::from_secs(5), |app| {
+                app.active_pane().unwrap().snapshot.plain_text().lines().any(|s| s.trim_end() == line)
+            }),
+            "expected {line} with setting {setting:?} and override {explicit:?}, got {:?}",
+            h.program().active_pane().unwrap().snapshot.plain_text()
+        );
+    }
 }
 
 fn tab_for(h: &Harness<Hotaru>, pane: PaneId) -> TabId {

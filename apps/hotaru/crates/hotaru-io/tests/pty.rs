@@ -277,6 +277,8 @@ fn program_candidates(name: &str) -> Vec<PathBuf> {
 /// readline and never emits bracketed paste.
 fn bash_has_readline(path: &Path) -> bool {
     std::process::Command::new(path)
+        // Noninteractive Bash otherwise sources the developer's BASH_ENV.
+        .env_clear()
         .args(["-c", "help bind >/dev/null 2>&1"])
         .status()
         .is_ok_and(|s| s.success())
@@ -407,6 +409,9 @@ fn default_term_works_on_remote_ssh_host_without_hotaru_terminfo() {
 
     // Spawn a child with HOTARU_TERMINFO_DIR configured, matching packaged Hotaru.
     let mut probe = PtyCommand::new("/bin/sh");
+    // Bash also honors SHELLOPTS when invoked as sh. In particular, xtrace
+    // would put a trace line before TERM in the PTY's combined output.
+    probe.env.push(("SHELLOPTS".into(), "".into()));
     probe.args = vec![
         "-c".into(),
         "printf '%s\\n%s\\n%s\\n' \"$TERM\" \"${TERMINFO-}\" \"${TERMINFO_DIRS-}\"".into(),
@@ -509,6 +514,8 @@ fn default_term_works_on_remote_ssh_host_without_hotaru_terminfo() {
                 ),
                 ("INPUTRC".into(), inputrc.as_os_str().into()),
                 ("PROMPT_COMMAND".into(), "".into()),
+                ("SHELLOPTS".into(), "".into()),
+                ("BASHOPTS".into(), "".into()),
                 ("TERM".into(), exported_term.into()),
                 ("HOTARU_TERMINFO_DIR".into(), "".into()),
                 ("TERMINFO".into(), remote_ti.as_os_str().into()),
