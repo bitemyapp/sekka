@@ -4,7 +4,9 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use aizome_kit::Constraints;
 use aizome_kit::prelude::*;
+use aizome_kit::widget::{LayoutCx, Widget};
 use aizome_kit::widgets::layout::Edge;
 use hako::model::entry::SortKey;
 use hako::model::{format, places::PlaceKind};
@@ -254,23 +256,76 @@ fn choices(c: &Chooser) -> Element<Msg> {
     row(items).spacing(16.0).padding([10.0, 16.0, 0.0, 16.0]).width(Length::Fill).align(Align::Center).into()
 }
 
+/// The app can supply both the filter names and the accept label. Give
+/// the checkbox its natural width, reserve up to 80pt for the dropdown,
+/// then let the buttons take what they need. The dropdown can use the
+/// remaining space up to its 220pt cap.
+struct BottomRow;
+
+impl Widget for BottomRow {
+    fn name(&self) -> &'static str {
+        "ChooserBottomRow"
+    }
+
+    fn layout(&mut self, cx: &mut LayoutCx, bc: Constraints) -> Size {
+        const GAP: f64 = 10.0;
+        const FILTER_MIN: f64 = 80.0;
+        let loose = bc.loosen();
+        // Children in tab order: optional filter, checkbox, button row.
+        let filtered = cx.child_count() == 3;
+        let check = usize::from(filtered);
+        let hidden = cx.layout_child(check, loose);
+        let remaining = loose.max.width - hidden.width - GAP;
+        // A short filter such as "All" needs less than the allowance for
+        // a long name. Leave that space for the app's action label.
+        let mut filter = if filtered { cx.layout_child(0, loose) } else { Size::ZERO };
+        let reserve = if filtered { filter.width.min(FILTER_MIN) + GAP } else { 0.0 };
+        let buttons = cx.layout_child(check + 1, loose.with_max_width(remaining - reserve));
+        let room = remaining - buttons.width - GAP;
+        if filtered && filter.width > room {
+            filter = cx.layout_child(0, loose.with_max_width(room));
+        }
+        let x = if filtered { filter.width + GAP } else { 0.0 };
+        let size = bc.constrain(Size::new(
+            x + hidden.width + GAP + buttons.width,
+            filter.height.max(hidden.height).max(buttons.height),
+        ));
+        let centered = |h: f64| ((size.height - h) / 2.0).round();
+        if filtered {
+            cx.place_child(0, Point::new(0.0, centered(filter.height)));
+        }
+        cx.place_child(check, Point::new(x, centered(hidden.height)));
+        cx.place_child(check + 1, Point::new(size.width - buttons.width, centered(buttons.height)));
+        size
+    }
+}
+
 /// The filter, hidden files, and the buttons.
 fn bottom(c: &Chooser) -> Element<Msg> {
     let b = &c.browser;
-    let mut items: Vec<Element<Msg>> = Vec::new();
+    let mut items = Vec::new();
     if !b.request.filters.is_empty() {
         items.push(
             dropdown(b.request.filters.iter().map(|f| f.name.clone()), b.filter)
                 .on_select(Msg::Filter)
                 .id("chooser-filter")
+                .max_width(220.0)
                 .into(),
         );
     }
     items.push(checkbox("Show hidden files", b.hidden).on_toggle(Msg::Hidden).into());
-    items.push(spacer().into());
-    items.push(button("Cancel").cancel().on_press(Msg::Cancel).into());
-    items.push(button(b.request.accept()).default().enabled(b.can_accept()).on_press(Msg::Accept).into());
-    row(items).spacing(10.0).padding([10.0, 16.0, 12.0, 16.0]).width(Length::Fill).align(Align::Center).into()
+    items.push(
+        row![
+            button("Cancel").cancel().on_press(Msg::Cancel),
+            button(b.request.accept()).default().enabled(b.can_accept()).on_press(Msg::Accept),
+        ]
+        .spacing(10.0)
+        .into(),
+    );
+    container(Element::new(BottomRow, items).width(Length::Fill))
+        .padding([10.0, 16.0, 12.0, 16.0])
+        .width(Length::Fill)
+        .into()
 }
 
 /// Go to Folder, or New Folder.
