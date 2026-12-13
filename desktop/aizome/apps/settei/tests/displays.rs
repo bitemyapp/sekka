@@ -4,6 +4,7 @@
 mod common;
 
 use aizome_kit::layout::Point;
+use aizome_kit::sidestep_ui::PointerButton;
 use aizome_kit::theme::{Appearance, ThemeChoice};
 
 #[test]
@@ -39,6 +40,13 @@ fn dragging_a_display_puts_it_beside_the_other() {
     // The laptop sits left of the 4K display: drag it to the far right.
     let from = Point::new(area.x0 + area.width() * 0.33, area.y0 + area.height() * 0.6);
     let to = Point::new(area.x1 - 20.0, area.y0 + area.height() * 0.5);
+    // A cancelled drag must not apply a display layout on return.
+    h.press(w, from, PointerButton::Left, 1);
+    h.move_to(w, to);
+    h.leave(w);
+    h.enter(w, to);
+    h.release(w, to, PointerButton::Left);
+    assert_eq!(value(&h), before);
     h.drag(w, from, to, 8);
     settle(&mut h, |h| value(h).contains("Built-in Display at 1920"));
     let after = value(&h);

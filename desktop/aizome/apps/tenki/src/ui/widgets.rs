@@ -292,7 +292,7 @@ impl Widget for PlaceList {
                 }
                 Status::Handled
             }
-            Event::PointerUp { button: PointerButton::Left, .. } => {
+            Event::PointerUp { button: PointerButton::Left, .. } | Event::PointerCancel => {
                 let (n, pinned) = (self.n, self.pinned);
                 let st = cx.state::<ListState>();
                 st.press = None;
@@ -300,7 +300,7 @@ impl Widget for PlaceList {
                 cx.release_pointer();
                 if let Some(d) = drag {
                     let to = d.to(n, pinned);
-                    if to != d.from {
+                    if to != d.from && matches!(event, Event::PointerUp { .. }) {
                         emit(cx, &self.on_move, (d.from, to));
                     }
                     cx.set_cursor(Cursor::Default);

@@ -466,7 +466,7 @@ impl<Msg: Send + 'static> Widget for MonthGrid<Msg> {
                 cx.invalidate_rect(self.ghost_rect(*pos));
                 Status::Handled
             }
-            Event::PointerUp { .. } => {
+            Event::PointerUp { .. } | Event::PointerCancel => {
                 let st = std::mem::take(cx.state::<DragState>());
                 cx.release_pointer();
                 if let Some(o) = st.target {
@@ -475,7 +475,8 @@ impl<Msg: Send + 'static> Widget for MonthGrid<Msg> {
                 if let Some(o) = st.at {
                     cx.invalidate_rect(self.ghost_rect(o));
                 }
-                if let (Some((_, chip, home)), Some(target)) = (st.press, st.target)
+                if matches!(event, Event::PointerUp { .. })
+                    && let (Some((_, chip, home)), Some(target)) = (st.press, st.target)
                     && target != home
                     && let (Some(from), Some(to)) =
                         (self.day(home.0, home.1).map(|d| d.date), self.day(target.0, target.1).map(|d| d.date))

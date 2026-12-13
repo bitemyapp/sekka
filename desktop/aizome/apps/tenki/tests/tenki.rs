@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use aizome_kit::sidestep_ui::{Modifiers, NamedKey};
+use aizome_kit::sidestep_ui::{Modifiers, NamedKey, PointerButton};
 use aizome_kit::testing::{Harness, assert_golden};
 use aizome_kit::theme::{Appearance, ThemeChoice};
 use aizome_kit::{Point, Size};
@@ -179,7 +179,16 @@ fn dragging_reorders_places() {
     let w = h.window();
     let from = h.find(w, "Reykjavík").expect("Reykjavík's row");
     let to = h.find(w, "Tokyo").expect("Tokyo's row");
-    h.drag(w, from.center(), Point::new(from.center().x, to.center().y - 10.0), 8);
+    let drop_at = Point::new(from.center().x, to.center().y - 10.0);
+    // Losing the grab restores the rows without reordering the saved places.
+    h.press(w, from.center(), PointerButton::Left, 1);
+    h.move_to(w, drop_at);
+    h.leave(w);
+    h.enter(w, drop_at);
+    h.release(w, drop_at, PointerButton::Left);
+    assert_eq!(names(&h), ["Tokyo", "Chicago", "Reykjavík"]);
+    assert_eq!(s.load_places().unwrap()[0].name, "Tokyo");
+    h.drag(w, from.center(), drop_at, 8);
     assert_eq!(names(&h), ["Reykjavík", "Tokyo", "Chicago"]);
     assert_eq!(s.load_places().unwrap()[0].name, "Reykjavík", "the order is kept");
     // A click without moving only chooses.

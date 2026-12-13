@@ -341,7 +341,7 @@ impl Widget for Arrangement {
     }
 
     fn event(&mut self, cx: &mut EventCx, event: &Event) -> Status {
-        if !self.enabled {
+        if !self.enabled && !matches!(event, Event::PointerCancel) {
             return Status::Ignored;
         }
         let fit = self.fit;
@@ -398,12 +398,12 @@ impl Widget for Arrangement {
                 }
                 Status::Handled
             }
-            Event::PointerUp { button: PointerButton::Left, .. } => {
+            Event::PointerUp { button: PointerButton::Left, .. } | Event::PointerCancel => {
                 let Some(d) = cx.state::<State>().drag.take() else { return Status::Ignored };
                 cx.release_pointer();
                 cx.set_cursor(Cursor::Grab);
                 cx.invalidate();
-                if d.moved {
+                if d.moved && matches!(event, Event::PointerUp { .. }) {
                     let (x, y) = d.fit.to_layout(d.at);
                     let m = self.on_move.make((d.name, x, y));
                     emit(cx, m);

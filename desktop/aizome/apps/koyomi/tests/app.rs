@@ -249,6 +249,13 @@ fn the_month_moves_events_between_days_and_deletes_with_undo() {
     h.click(w, review);
     assert_eq!(h.program().selected.as_ref().map(|s| s.uid.as_str()), Some("review@test"));
     let fri = cell(&h, "Friday 16 October 2026");
+    // A lost grab cancels the move, even if a release arrives on return.
+    h.press(w, review, PointerButton::Left, 1);
+    h.move_to(w, fri.center());
+    h.leave(w);
+    h.enter(w, fri.center());
+    h.release(w, fri.center(), PointerButton::Left);
+    assert_eq!(starts(&h, "Design review: Koyomi"), ["2026-10-14T14:00"]);
     h.drag(w, review, fri.center(), 8);
     assert_eq!(starts(&h, "Design review: Koyomi"), ["2026-10-16T14:00"]);
     // Delete it; undo brings it back.
