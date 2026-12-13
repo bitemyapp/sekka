@@ -649,6 +649,10 @@ impl EditorWidget {
             let len = line_text(&self.snap.rope, l.line).chars().count();
             at >= l.start && at <= l.start + len
         })?;
+        Some(self.line_caret(l, at, preedit_caret))
+    }
+
+    fn line_caret(&self, l: &Laid, at: usize, preedit_caret: Option<usize>) -> Rect {
         let raw = line_text(&self.snap.rope, l.line);
         let mut b = byte_of(&raw, at - l.start);
         if let Some(pre) = &l.preedit {
@@ -659,7 +663,7 @@ impl EditorWidget {
         // As tall as the type, centred in its row (the board's caret).
         let h = (self.line_h * 0.76).round().min(c.height.max(1.0));
         let y = l.y + c.top + ((c.height - h) / 2.0).max(0.0);
-        Some(Rect::new(x, y.round(), x + 2.0, (y + h).round()))
+        Rect::new(x, y.round(), x + 2.0, (y + h).round())
     }
 
     fn emit(&self, cx: &mut EventCx, a: EditorAction) {
@@ -1104,7 +1108,7 @@ impl Widget for EditorWidget {
             top = caret_line.saturating_sub(rows / 3);
             off = 0.0;
         } else if reveal {
-            if caret_line < top || (caret_line == top && off > 0.0) {
+            if caret_line < top {
                 top = caret_line;
                 off = 0.0;
             } else {
@@ -1149,6 +1153,18 @@ impl Widget for EditorWidget {
         while line < lines && y < size.height {
             let p = if line == caret_line { preedit.as_str() } else { "" };
             let mut l = self.lay(t, cx.env.text, line, width, p, focused);
+            if line == top && self.opts.wrap {
+                // A wrapped line can be taller than the window. Reveal its
+                // caret row without jumping back to the paragraph's start.
+                if reveal && line == caret_line && l.h > self.line_h {
+                    let caret = self.line_caret(&l, head, preedit_caret);
+                    let visible = (size.height - 2.0 * pad).max(caret.height());
+                    off = off.max(caret.y1 - visible).min(caret.y0);
+                }
+                // Reflow may have shortened the paragraph since we scrolled.
+                off = off.clamp(0.0, (l.h - self.line_h).max(0.0));
+                y = pad - off;
+            }
             l.y = y.round();
             y += l.h;
             laid.push(l);

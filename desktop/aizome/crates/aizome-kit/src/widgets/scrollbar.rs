@@ -72,6 +72,12 @@ impl ScrollRange {
     pub fn clamped_offset(self) -> f64 {
         self.offset.clamp(0.0, self.max())
     }
+
+    fn thumb_len(self, track: f64) -> f64 {
+        // Even a very short track needs room to move the thumb.
+        let min = MIN_THUMB.min(track / 2.0);
+        (track * self.visible / self.content).max(min).min(track - 1.0)
+    }
 }
 
 /// Viewport and scroll extents for overlay scroll bars, in a widget's local
@@ -140,7 +146,7 @@ impl ScrollMetrics {
                 let x1 = (vp.x1 - MARGIN).max(vp.x0 + 1.0);
                 let x0 = (x1 - w).max(vp.x0);
                 let track = Rect::new(x0, y0, x1, y1);
-                let len = (track.height() * range.visible / range.content).max(MIN_THUMB).min(track.height());
+                let len = range.thumb_len(track.height());
                 let frac = (range.clamped_offset() / range.max()).clamp(0.0, 1.0);
                 let start = track.y0 + (track.height() - len) * frac;
                 Some((track, start, len))
@@ -154,7 +160,7 @@ impl ScrollMetrics {
                 let y1 = (vp.y1 - MARGIN).max(vp.y0 + 1.0);
                 let y0 = (y1 - w).max(vp.y0);
                 let track = Rect::new(x0, y0, x1, y1);
-                let len = (track.width() * range.visible / range.content).max(MIN_THUMB).min(track.width());
+                let len = range.thumb_len(track.width());
                 let frac = (range.clamped_offset() / range.max()).clamp(0.0, 1.0);
                 let start = track.x0 + (track.width() - len) * frac;
                 Some((track, start, len))

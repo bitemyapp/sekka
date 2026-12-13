@@ -552,7 +552,7 @@ impl Widget for TableWidget {
 
     fn event(&mut self, cx: &mut EventCx, event: &Event) -> Status {
         let resizing = cx.state::<TableState>().resizing.is_some();
-        if (!resizing || matches!(event, Event::Timer(_)))
+        if (!resizing || matches!(event, Event::Timer(_) | Event::PointerCancel))
             && !matches!(event, Event::Key(_))
             && (Scroller { dir: Direction::Both }).event(cx, event) == Status::Handled
         {
@@ -560,6 +560,15 @@ impl Widget for TableWidget {
         }
         let scroll_x = cx.state::<ScrollState>().offset.x;
         match event {
+            Event::PointerCancel => {
+                if self.drag_out.is_some() {
+                    let _ = drag_released(cx);
+                }
+                if cx.state::<TableState>().resizing.take().is_some() {
+                    cx.invalidate();
+                }
+                Status::Ignored
+            }
             Event::Focus(_) | Event::WindowFocus(_) => {
                 cx.invalidate();
                 Status::Ignored

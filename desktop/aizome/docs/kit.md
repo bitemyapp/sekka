@@ -419,13 +419,18 @@ to move the pixels and redraws the exposed strips, changed content and
 `fixed` rectangles. The kit's scroll views, lists, tables, outlines and
 editor use this path.
 
-Use [`ScrollBars`] (`ScrollMetrics`, `ScrollRange`, `ScrollBarEvent`) for
+Use `ScrollBars` (`ScrollMetrics`, `ScrollRange`, `ScrollBarEvent`) for
 overlay scroll bars in a custom scrollable widget instead of drawing or
 dragging a thumb by hand: call `sync` in `layout`, return
 `!self.bars.hits_bar(pos)` from `hit_children`, draw with `paint` in
 `paint_over`, call `notify_scrolled` (or `notify_scrolled_in_layout`) on
 wheel/key scrolls, route pointer and timer events through `event` before
 content handling, and pass `metrics.tracks()` as `fixed` to `cx.scrolled`.
+
+When the window loses pointer capture, `Event::PointerCancel` ends the
+press. Clear pending drags and resizes without committing a click.
+`Event::PointerLeave` only clears hover because a drag can continue
+outside the widget.
 
 Use `fixed` for drawing that stays over the content, such as a scrollbar
 track. The kit redraws each rectangle at the position supplied. If an

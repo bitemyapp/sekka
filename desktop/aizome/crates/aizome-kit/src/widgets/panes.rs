@@ -272,7 +272,7 @@ impl Widget for SplitWidget {
                 cx.capture_pointer();
                 Status::Handled
             }
-            Event::PointerUp { .. } if cx.state::<SplitState>().dragging.is_some() => {
+            Event::PointerUp { .. } | Event::PointerCancel if cx.state::<SplitState>().dragging.is_some() => {
                 cx.state::<SplitState>().dragging = None;
                 cx.release_pointer();
                 cx.invalidate();

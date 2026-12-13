@@ -851,6 +851,10 @@ impl Widget for ListWidget {
             {
                 Status::Handled
             }
+            Event::PointerCancel if self.drag_out.is_some() => {
+                let _ = drag_released(cx);
+                Status::Ignored
+            }
             Event::PointerUp { button: PointerButton::Left, .. } if self.drag_out.is_some() => {
                 if let Some(i) = drag_released(cx) {
                     cx.state::<ListState>().anchor = Some(i);

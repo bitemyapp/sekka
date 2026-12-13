@@ -124,6 +124,25 @@ fn text_editor_single_wrapped_paragraph_scrolls_via_scrollbar() {
     h.click(w, Point::new(e.x0 + 60.0, e.y0 + 20.0));
     let head = h.program().content.selection().head;
     assert!(head > 2_000, "expected scrollbar to scroll deep into wrapped single line, got char {head}");
+    // Revealing the new caret must keep the clicked row in view.
+    h.click(w, Point::new(e.x0 + 90.0, e.y0 + 20.0));
+    assert!(h.program().content.selection().head.abs_diff(head) < 20, "the editor jumped after the click");
+}
+
+#[test]
+fn editor_reflow_keeps_the_last_wrapped_row_visible() {
+    let mut h = Harness::new(EditorApp::new(&"paragraph ".repeat(200), true));
+    let w = h.window();
+    let e = h.find_id(w, "editor").unwrap();
+    h.click(w, Point::new(e.x1 - 4.0, e.y1 - 4.0));
+    // A wider window wraps the same paragraph into many fewer rows.
+    // The old offset would put even the last row above the viewport.
+    h.resize(w, Size::new(960.0, 260.0));
+    h.move_to(w, Point::new(50.0, 50.0));
+    h.advance(LINGER + Duration::from_millis(50));
+    let pixels = snap(&mut h, w, Rect::new(0.0, 0.0, 940.0, 120.0));
+    let rgba = pixels.as_chunks::<4>().0;
+    assert!(rgba.iter().any(|p| p != &rgba[0]), "the editor is blank after reflow");
 }
 
 #[test]
@@ -279,6 +298,36 @@ fn text_editor_100k_line_scrollbar_drags_fast() {
 // 2. ScrollWidget: full-width children must not steal scrollbar clicks, hover clears on leave,
 //    vertical-only scroll views don't paint horizontal bars, and linger resets properly.
 
+#[test]
+fn both_scrollbars_take_drags_over_a_draggable_child() {
+    struct Canvas;
+    impl Program for Canvas {
+        type Msg = ();
+        fn info(&self) -> AppInfo {
+            AppInfo::new("org.aizome.Canvas", "Canvas", "Test")
+        }
+        fn launched(&mut self, cx: &mut Cx<()>) {
+            cx.open_window(WindowSpec::new("Canvas").size(400.0, 300.0));
+        }
+        fn update(&mut self, _: (), _: &mut Cx<()>) {
+            panic!("a scrollbar drag reached the canvas");
+        }
+        fn view(&self, _: WindowKey) -> Element<()> {
+            let child = mouse_area(space(0.0)).on_drag(|_| ()).width(2000.0).height(2000.0).id("canvas");
+            scroll(child).both().into()
+        }
+    }
+    let mut h = Harness::new(Canvas);
+    let w = h.window();
+    let before = h.find_id(w, "canvas").unwrap();
+    h.drag(w, Point::new(20.0, 297.0), Point::new(220.0, 297.0), 6);
+    let mid = h.find_id(w, "canvas").unwrap();
+    assert!(mid.x0 < before.x0 && mid.y0 == before.y0);
+    h.drag(w, Point::new(397.0, 20.0), Point::new(397.0, 180.0), 6);
+    let after = h.find_id(w, "canvas").unwrap();
+    assert!(after.y0 < mid.y0 && after.x0 == mid.x0);
+}
+
 struct SidebarScroll {
     pressed: Vec<usize>,
     wide: bool,
@@ -426,6 +475,22 @@ impl Program for TableApp {
 }
 
 #[test]
+fn a_cancelled_column_resize_does_not_disable_the_scrollbar() {
+    let mut h = Harness::new(TableApp { selected: Vec::new(), sorted: None });
+    let w = h.window();
+    let t = h.find_id(w, "table").unwrap();
+    let grip = Point::new(t.x0 + 200.0, t.y0 + 10.0);
+    h.press(w, grip, PointerButton::Left, 1);
+    assert_eq!(cursor(&h), Some(Cursor::ColResize));
+    h.leave(w);
+    let bar = Point::new(t.x1 - 4.0, t.y1 - 30.0);
+    h.enter(w, bar);
+    h.click(w, bar);
+    assert!(h.program().selected.is_empty());
+    assert!(!h.texts(w).iter().any(|s| s == "item-000"));
+}
+
+#[test]
 fn table_scrollbar_clears_sticky_header_and_does_not_select_rows() {
     let mut h = Harness::new(TableApp { selected: Vec::new(), sorted: None });
     let w = h.window();
@@ -490,6 +555,19 @@ impl Program for SplitApp {
         let right = container(text("Right pane")).width(Fill).height(Fill).id("right");
         split(left, right).first_size(200.0).on_resize(SplitMsg::Resize).into()
     }
+}
+
+#[test]
+fn a_cancelled_split_drag_does_not_resize_on_reentry() {
+    let mut h = Harness::new(SplitApp { resized: Vec::new() });
+    let w = h.window();
+    let left = h.find_id(w, "left").unwrap();
+    h.press(w, Point::new(left.x1 + 1.0, left.center().y), PointerButton::Left, 1);
+    h.leave(w);
+    h.enter(w, left.center());
+    h.move_to(w, Point::new(left.x1 - 6.0, left.center().y));
+    assert!(h.program().resized.is_empty());
+    assert_eq!(h.find_id(w, "left").unwrap(), left);
 }
 
 #[test]
@@ -566,6 +644,16 @@ impl Program for StandaloneBar {
         ]
         .into()
     }
+}
+
+#[test]
+fn short_tracks_allow_thumb_travel_on_both_axes() {
+    let range = ScrollRange::new(0.0, 32.0, 500.0);
+    let bars = ScrollMetrics::both(Rect::new(0.0, 0.0, 32.0, 32.0), range, range);
+    let (track, thumb) = bars.bar(ScrollAxis::Vertical, true).unwrap();
+    assert!(thumb.height() > 0.0 && thumb.height() < track.height());
+    let (track, thumb) = bars.bar(ScrollAxis::Horizontal, true).unwrap();
+    assert!(thumb.width() > 0.0 && thumb.width() < track.width());
 }
 
 #[test]
