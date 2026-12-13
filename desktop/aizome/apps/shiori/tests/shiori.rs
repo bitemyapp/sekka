@@ -907,6 +907,30 @@ fn get_info_says_when_it_was_made() {
 }
 
 #[test]
+fn link_cursor_in_the_scrollbar_hover_strip() {
+    use aizome_kit::sidestep_ui::Cursor;
+    use aizome_shiori::app::Hover;
+
+    let mut page = common::Page::letter();
+    let url = "https://sekka.computer/";
+    page.links.push(([0.0, 0.0, 612.0, 792.0], common::LinkTo::Uri(url.into())));
+    let mut r = rig("bar-link", &[("link.pdf", common::pdf(&[page], &[]))], &["link.pdf"]);
+    let w = r.h.window();
+    r.h.send(Msg::ZoomBy { window: w, factor: 2.0, at: Point::ZERO });
+    settle(&mut r);
+    let pages = r.h.find_id(w, "pages").unwrap();
+    let at = |inset| Point::new(pages.x1 - inset, pages.center().y);
+    // The bar takes the press at 11pt, but only widens at 13pt.
+    r.h.move_to(w, at(11.0));
+    assert_eq!(doc(&r).hover, Hover::None);
+    r.h.move_to(w, at(13.0));
+    assert!(matches!(doc(&r).hover, Hover::Link { .. }));
+    assert_eq!(r.h.platform.cursors.values().next(), Some(&Cursor::Pointer));
+    r.h.click(w, at(13.0));
+    assert_eq!(r.h.program().opened, [url]);
+}
+
+#[test]
 fn scrollbars_click_and_drag_in_both_axes() {
     let mut r = rig("scrollbars-drag", &[("long.pdf", common::long(10))], &["long.pdf"]);
     let w = r.h.window();

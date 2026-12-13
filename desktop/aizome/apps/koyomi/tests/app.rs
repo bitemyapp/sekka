@@ -465,6 +465,27 @@ fn the_sheets_look_finished() {
 }
 
 #[test]
+fn event_resize_cursor_in_the_scrollbar_hover_strip() {
+    use aizome_kit::sidestep_ui::Cursor;
+
+    let mut h = harness("grid-bar-cursor", ThemeChoice::Night);
+    let w = h.window();
+    h.send(Msg::SetView(View::Day));
+    let grid = h.find_id(w, "time-grid").unwrap();
+    let market = h.find(w, "Farmers' market").unwrap();
+    let edge = |inset| Point::new(grid.x1 - inset, market.y1 - 2.0);
+    // At 13pt the bar widens but the event still takes the press.
+    h.move_to(w, edge(16.0));
+    assert_eq!(h.platform.cursors.values().next(), Some(&Cursor::RowResize), "{grid:?} {market:?}");
+    h.move_to(w, edge(11.0));
+    assert_eq!(h.platform.cursors.values().next(), Some(&Cursor::Default));
+    h.move_to(w, edge(13.0));
+    assert_eq!(h.platform.cursors.values().next(), Some(&Cursor::RowResize));
+    h.drag(w, edge(13.0), edge(13.0) + Vec2::new(0.0, 24.0), 4);
+    assert_eq!(ends(&h, "Farmers' market"), ["12:00"]);
+}
+
+#[test]
 fn time_grid_scrollbar_scrolls_without_creating_events() {
     let mut h = harness("grid-scrollbar", ThemeChoice::Night);
     let w = h.window();

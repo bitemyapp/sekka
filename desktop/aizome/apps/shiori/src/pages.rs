@@ -226,14 +226,20 @@ fn middle(content: Element<Msg>) -> Element<Msg> {
     container(content).center().width(Fill).height(Fill).into()
 }
 
+fn hover_cursor(hover: Hover) -> Cursor {
+    match hover {
+        Hover::Link { .. } => Cursor::Pointer,
+        Hover::Text => Cursor::Text,
+        Hover::None => Cursor::Default,
+    }
+}
+
 /// The pages, and over them what's wrong if something is.
 pub fn pages_area(app: &Shiori, d: &Doc) -> Element<Msg> {
     let st = pages_of(app, d);
-    let cursor = match (d.drag, d.hover) {
-        (Some(Drag::Pan { .. }), _) => Cursor::Grabbing,
-        (_, Hover::Link { .. }) => Cursor::Pointer,
-        (_, Hover::Text) => Cursor::Text,
-        (_, Hover::None) => Cursor::Default,
+    let cursor = match d.drag {
+        Some(Drag::Pan { .. }) => Cursor::Grabbing,
+        _ => hover_cursor(d.hover),
     };
     let whole = st.whole_hash();
     let pages = Element::new(PagesWidget { st, whole }, Vec::new()).width(Fill).height(Fill).id("pages").label("Pages");
@@ -384,7 +390,7 @@ impl Widget for PagesWidget {
                 ScrollBarEvent::Ignored => {}
             }
         }
-        match pages_event(event, &self.st, self.bar_metrics(size)) {
+        match pages_event(cx, event, &self.st, self.bar_metrics(size)) {
             Some(m) => {
                 cx.emit(&MsgFn::new(m));
                 Status::Handled
@@ -452,7 +458,7 @@ fn hover_at(st: &Pages, pos: Point) -> Hover {
     }
 }
 
-fn pages_event(ev: &Event, st: &Pages, bars: ScrollMetrics) -> Option<Msg> {
+fn pages_event(cx: &mut EventCx, ev: &Event, st: &Pages, bars: ScrollMetrics) -> Option<Msg> {
     let w = st.window;
     match ev {
         Event::PointerDown { pos, button: PointerButton::Left, clicks, mods } => {
@@ -463,7 +469,10 @@ fn pages_event(ev: &Event, st: &Pages, bars: ScrollMetrics) -> Option<Msg> {
         Event::PointerDown { pos, button: PointerButton::Middle, .. } if !st.dragging => Some(Msg::PanStart(w, *pos)),
         Event::PointerMove { pos, .. } if st.dragging => Some(Msg::DragTo(w, *pos)),
         Event::PointerMove { pos, .. } => {
-            let h = if bars.hover_axis(*pos).is_some() { Hover::None } else { hover_at(st, *pos) };
+            // The pages take the pointer, so their enclosing drop area's
+            // cursor doesn't apply. Only a bar that takes the press wins.
+            let h = if bars.hits_bar(*pos) { Hover::None } else { hover_at(st, *pos) };
+            cx.set_cursor(hover_cursor(h));
             (h != st.hover).then_some(Msg::Hover(w, h))
         }
         Event::PointerLeave if st.hover != Hover::None && !st.dragging => Some(Msg::Hover(w, Hover::None)),

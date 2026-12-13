@@ -545,7 +545,7 @@ impl<Msg: Send + 'static> Widget for Grid<Msg> {
             Event::PointerMove { pos, .. } => {
                 let p = *pos;
                 let Some(d) = cx.state::<GridState>().drag.clone() else {
-                    let edge = self.bars.hover_axis(p).is_none() && matches!(self.hit_block(p), Some((_, true)));
+                    let edge = !self.bars.hits_bar(p) && matches!(self.hit_block(p), Some((_, true)));
                     if edge != cx.state::<GridState>().edge {
                         cx.state::<GridState>().edge = edge;
                         cx.set_cursor(if edge { Cursor::RowResize } else { Cursor::Default });
