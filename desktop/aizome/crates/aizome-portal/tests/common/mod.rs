@@ -44,7 +44,9 @@ impl Home {
                 .and_then(|f| f.set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(MODIFIED as u64)))
                 .unwrap();
         }
-        Home(root)
+        // The chooser resolves folders before returning them. Cargo's
+        // temporary directory may itself contain symlinks or `..`.
+        Home(root.canonicalize().unwrap())
     }
 
     pub fn path(&self, rel: &str) -> PathBuf {
