@@ -24,17 +24,17 @@
     "aizu": {
       "flake": false,
       "locked": {
-        "lastModified": 1797006683,
-        "narHash": "sha256-i1LDjww9ycM5GgnYzifSG33M81Y21gs11ji5Q3QD6xU=",
+        "lastModified": 1797187540,
+        "narHash": "sha256-CBjfqk0rlACXXqeGflsaMW6VQQPLJgXiSRWZ2ICB/3A=",
         "owner": "bitemyapp",
         "repo": "Signal-Desktop",
-        "rev": "0cfe9ab79d84487a7a1fa23db8006780e92493f1",
+        "rev": "9274e9c9d34daacc87c7bb4372ec59f09d5f39c4",
         "type": "github"
       },
       "original": {
         "owner": "bitemyapp",
         "repo": "Signal-Desktop",
-        "rev": "0cfe9ab79d84487a7a1fa23db8006780e92493f1",
+        "rev": "9274e9c9d34daacc87c7bb4372ec59f09d5f39c4",
         "type": "github"
       }
     },
