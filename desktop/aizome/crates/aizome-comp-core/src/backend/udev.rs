@@ -45,6 +45,7 @@ use smithay::reexports::calloop::{EventLoop, LoopHandle, RegistrationToken};
 use smithay::reexports::drm::control::{Device as _, ModeTypeFlags, connector, crtc};
 use smithay::reexports::input::{self as libinput, DeviceCapability, Libinput};
 use smithay::reexports::rustix::fs::OFlags;
+use smithay::reexports::udev::{Device as UdevDevice, DeviceType};
 use smithay::reexports::wayland_protocols::wp::presentation_time::server::wp_presentation_feedback;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::DeviceFd;
@@ -189,6 +190,7 @@ struct Device {
     token: RegistrationToken,
     render_node: Option<DrmNode>,
     manager: Manager,
+    scanout: FrameFlags,
     /// Connected connectors and the CRTCs they drive.
     connectors: HashMap<connector::Handle, crtc::Handle>,
     surfaces: HashMap<crtc::Handle, Surface>,
@@ -507,6 +509,7 @@ impl Udev {
         if let Some(o) = az.out.get_mut(output) {
             o.redraw_queued = false;
         }
+        let flags = frame_flags(device.scanout, az.recovery.is_open());
         let result = match (&mut self.renderers, &mut surface.drm) {
             (Renderers::Gles(gpus), SurfaceOutput::Gles(drm)) => {
                 let cross_gpu = render_node != primary;
@@ -539,7 +542,7 @@ impl Udev {
                     Ok(mut r) => {
                         let (mut elements, clear) = scene_for::<_, GlesRenderbuffer>(&mut r, az, output, &scene, clear);
                         crate::blur::prepare(&mut surface.blur_probe, output, &mut elements, Some(render_node));
-                        match drm.render_frame(&mut r, &elements, clear, frame_flags(az)) {
+                        match drm.render_frame(&mut r, &elements, clear, flags) {
                             Ok(res) => {
                                 let damaged = !res.is_empty;
                                 let needs_sync = damaged && res.needs_sync();
@@ -580,7 +583,7 @@ impl Udev {
                 self.thumbs.bake(r, &mut scene, output.current_scale().fractional_scale());
                 let (elements, clear) =
                     scene_for::<_, smithay::reexports::pixman::Image<'static, 'static>>(r, az, output, &scene, clear);
-                match drm.render_frame(r, &elements, clear, frame_flags(az)) {
+                match drm.render_frame(r, &elements, clear, flags) {
                     Ok(res) => {
                         let damaged = !res.is_empty;
                         let states = res.states;
@@ -938,12 +941,25 @@ fn device_added(state: &mut State, node: DrmNode, path: &Path) -> Result<(), Str
             )
         }
     };
+    // Scanout belongs to the card driving the display, which can differ
+    // from the primary GPU. Look it up once, including on hotplug.
+    let pci = UdevDevice::from_devnum(DeviceType::Character, node.dev_id())
+        .ok()
+        .and_then(|card| card.parent_with_subsystem("pci").ok().flatten());
+    let id = pci
+        .as_ref()
+        .and_then(|pci| Some((pci.property_value("PCI_ID")?.to_str()?, pci.attribute_value("revision")?.to_str()?)));
+    let scanout = scanout_flags(id);
+    if scanout != FrameFlags::DEFAULT {
+        info!("{node}: skipping client overlay planes on Radeon RX 9070 XT");
+    }
     u.devices.insert(
         node,
         Device {
             token,
             render_node,
             manager,
+            scanout,
             connectors: HashMap::new(),
             surfaces: HashMap::new(),
             tiles_pending: false,
@@ -1588,10 +1604,19 @@ fn apply_device_settings(d: &mut libinput::Device, input: &aizome_config::Input)
     }
 }
 
-/// Direct scanout (a full-screen client's buffer straight to a plane) is
-/// off while the recovery overlay shows, so it shows above everything.
-fn frame_flags(az: &Aizome) -> FrameFlags {
-    if az.recovery.is_open() { FrameFlags::ALLOW_CURSOR_PLANE_SCANOUT } else { FrameFlags::DEFAULT }
+/// Work around flashes in windowed GPU clients on the RX 9070 XT.
+/// The 9070 and 9070 GRE share its PCI ID but have different revisions
+/// (libdrm's amdgpu.ids).
+fn scanout_flags(pci: Option<(&str, &str)>) -> FrameFlags {
+    match pci {
+        Some(("1002:7550", "0xc0")) => FrameFlags::DEFAULT - FrameFlags::ALLOW_OVERLAY_PLANE_SCANOUT,
+        _ => FrameFlags::DEFAULT,
+    }
+}
+
+/// Keep the recovery overlay above every window by compositing all clients.
+fn frame_flags(scanout: FrameFlags, recovery_open: bool) -> FrameFlags {
+    if recovery_open { FrameFlags::ALLOW_CURSOR_PLANE_SCANOUT } else { scanout }
 }
 
 #[cfg(test)]
@@ -1602,6 +1627,31 @@ mod tests {
     use std::os::fd::OwnedFd;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn rx_9070_xt_composites_windows_but_keeps_fullscreen_and_cursor_scanout() {
+        let flags = scanout_flags(Some(("1002:7550", "0xc0")));
+        assert_eq!(
+            frame_flags(flags, false),
+            FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT | FrameFlags::ALLOW_CURSOR_PLANE_SCANOUT
+        );
+        assert_eq!(frame_flags(flags, true), FrameFlags::ALLOW_CURSOR_PLANE_SCANOUT);
+    }
+
+    #[test]
+    fn other_and_unidentified_cards_keep_the_default_scanout_policy() {
+        for pci in [
+            None,
+            Some(("1002:7550", "0xc2")),
+            Some(("1002:7550", "0xc3")),
+            Some(("1002:744C", "0xc0")),
+            Some(("8086:7550", "0xc0")),
+        ] {
+            let flags = scanout_flags(pci);
+            assert_eq!(frame_flags(flags, false), FrameFlags::DEFAULT, "{pci:?}");
+            assert_eq!(frame_flags(flags, true), FrameFlags::ALLOW_CURSOR_PLANE_SCANOUT, "{pci:?}");
+        }
+    }
 
     /// The fences waited on, by id, in order.
     type Waited = Arc<Mutex<Vec<u8>>>;
