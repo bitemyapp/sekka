@@ -244,7 +244,7 @@ which their Nix check phases run.
   checked device paths.
 - **Kakehashi completion:** the state visitor and phase transitions are
   private; the public completion event takes a drained-report `Exit`.
-- **The program ban:** the helper and window binaries now `forbid` it, so a
+- **The program ban:** the helper binaries now `forbid` it, so a
   local `#[allow]` there is an error (E0453). The libraries keep `deny`,
   because their one process module must start programs.
 - **`unsafe`:** it's confined to one system-call module per crate (Genkan

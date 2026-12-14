@@ -64,8 +64,7 @@ use yukimi_config::{branch, edit, lock};
 use yukimi_helper::change::{Committed, RestorePoint};
 use yukimi_helper::clean::{self as cleaning, Generations, generation_words};
 use yukimi_helper::process::{
-    Failure, Nix, Operation, PATH, Program, Result, command, nix, output, report, stage, stage_done, stop,
-    watch_for_stop,
+    Failure, Nix, Operation, Program, Result, command, nix, output, report, stage, stage_done, stop, watch_for_stop,
 };
 use yukimi_helper::{process, snapshots};
 use yukimi_system::catalog;

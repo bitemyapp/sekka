@@ -153,7 +153,7 @@ fn worker_command(action: Action<'_>, unit: &str, dir: &Path, helper: &Path) -> 
         "--no-ask-password",
         "--service-type=exec",
         "--unit",
-        &unit,
+        unit,
         "--property=StandardInput=null",
         "--property=KillMode=control-group",
         "--property=TimeoutStopSec=infinity",

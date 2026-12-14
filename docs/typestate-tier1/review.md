@@ -211,9 +211,6 @@ These are component checks, with no new ISO or physical-hardware qualification.
 - The fake `lsblk` in `rust/tests/revalidation.rs:65` ignores its device
   argument. `ui/tests/early_confirmation.rs:122` sends `Prepared` through the
   sample link, so the real queued send and its error path aren't tested.
-- `docs/typestate-tier1.md` says the window binaries forbid the program ban.
-  Genkan's window doesn't, and calls `Command::new("systemctl")`. It is
-  unprivileged, so only the doc is wrong.
 
 **aizome-sys and Tansu**
 - `Op::agreement()` (`apps/tansu/src/plan.rs:258`) is public, and the backend
