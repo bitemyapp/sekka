@@ -117,6 +117,26 @@ fn typing_keeps_the_widest_line_in_range_until_it_is_deleted() {
 }
 
 #[test]
+fn typing_beside_a_very_long_line_keeps_it_in_range() {
+    // The rope keeps the end of the first line and the start of the next
+    // ones together: typing there must not lose the first one's width.
+    let row = format!("{}\n", "x".repeat(110));
+    let text = format!("{}\n{}", "x".repeat(5000), row.repeat(60));
+    let (mut h, w, e) = editor(&text, false);
+    h.scroll(w, e.center(), Vec2::new(2000.0, 0.0));
+    h.scroll(w, e.center(), Vec2::new(0.0, 60.0));
+    let y = e.y0 + 40.0;
+    h.click(w, Point::new(e.center().x, y));
+    let (line, col) = h.program().content.cursor_position();
+    assert!((1..8).contains(&line), "line {line} isn't beside the long one");
+    assert_eq!(col, 110);
+    h.key(w, Key::Character("x".into()), Modifiers::NONE);
+    // The caret was at the left edge. It should still be there after typing.
+    h.click(w, Point::new(e.x0 + 24.0, y));
+    assert!(h.program().content.cursor_position().1 >= col - 2, "the view was pulled left");
+}
+
+#[test]
 fn offscreen_wrapped_line_reflows_on_size_and_line_height_changes() {
     let text = format!("{}{}", "short\n".repeat(40), "word ".repeat(1100));
     let large = Appearance { size: SizeChoice::Large, ..Appearance::default() };

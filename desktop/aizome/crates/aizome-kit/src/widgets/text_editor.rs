@@ -338,15 +338,24 @@ impl WidestLine {
     }
 }
 
-/// Fast fingerprint for a single rope line: hashes all bytes when short
-/// (`<= 4096` bytes), and samples chunk pointers + boundary slices in O(1)
-/// when long so editing earlier lines never rescans a multi-megabyte EOF line.
+/// How much of a line its fingerprint reads, and in how many runs when the
+/// line is longer than that.
+const FINGERPRINT_BYTES: usize = 4096;
+const FINGERPRINT_RUNS: usize = 64;
+
+/// Fast fingerprint for a single rope line: all of it when short, and runs
+/// spread evenly from end to end when long, so editing other lines never
+/// rescans a multi-megabyte one. It depends on the line's text alone, not on
+/// where the rope keeps it: a chunk holds the ends of neighbouring lines, so
+/// typing in one moves the other. A change to a long line that keeps its
+/// length and misses every run goes unnoticed while the line is out of
+/// sight.
 fn line_fingerprint(slice: ropey::RopeSlice<'_>) -> (usize, u64) {
     use std::hash::{Hash, Hasher};
     let len = slice.len_bytes();
     let mut fx = Fx::default();
     len.hash(&mut fx);
-    if len <= 4096 {
+    if len <= FINGERPRINT_BYTES {
         for chunk in slice.chunks() {
             // A nearby edit can split a chunk without changing this line.
             for &byte in chunk.as_bytes() {
@@ -354,14 +363,13 @@ fn line_fingerprint(slice: ropey::RopeSlice<'_>) -> (usize, u64) {
             }
         }
     } else {
-        if let Some(first) = slice.chunks().next() {
-            (first.as_ptr() as usize).hash(&mut fx);
-            first.as_bytes()[..first.len().min(64)].hash(&mut fx);
+        let run = FINGERPRINT_BYTES / FINGERPRINT_RUNS;
+        for k in 0..FINGERPRINT_RUNS {
+            let at = (len - run) * k / (FINGERPRINT_RUNS - 1);
+            for byte in slice.bytes_at(at).take(run) {
+                fx.write_u8(byte);
+            }
         }
-        let (last, _, _, _) = slice.chunk_at_byte(len.saturating_sub(1));
-        (last.as_ptr() as usize).hash(&mut fx);
-        let b = last.as_bytes();
-        b[b.len().saturating_sub(64)..].hash(&mut fx);
     }
     (len, fx.finish())
 }
