@@ -442,9 +442,10 @@ once can use `cx.capture_pointer()`.
 
 When the window loses pointer capture, `Event::PointerCancel` ends the
 press. Clear pending drags and resizes without committing a click. The kit
-discards a late release from a cancelled press. `Event::PointerLeave`
-clears hover on the previous hot widget and any ancestors the pointer
-left. A drag can continue outside the widget.
+discards a late release from a cancelled press. It does the same when the
+pressed widget leaves the window, with no event: its state goes with it.
+`Event::PointerLeave` clears hover on the previous hot widget and any
+ancestors the pointer left. A drag can continue outside the widget.
 
 Use `fixed` for drawing that stays over the content, such as a scrollbar
 track. The kit redraws each rectangle at the position supplied. If an

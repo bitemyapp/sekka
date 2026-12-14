@@ -283,6 +283,17 @@ impl Win {
         active
     }
 
+    /// End a press whose widget the new layout left out (its document
+    /// closed, its row scrolled away). Nothing is left to finish it, and
+    /// its release must not click what's under the pointer by then.
+    fn drop_lost_capture(&mut self, platform: &mut dyn Platform) {
+        if self.active.is_some_and(|id| self.tree.get(id).is_none()) {
+            self.take_capture(platform);
+            self.cancelled_buttons.extend(self.held_buttons.drain());
+            self.press_under = None;
+        }
+    }
+
     pub fn key(&self) -> Option<WindowKey> {
         match &self.kind {
             WinKind::App { key, .. } => Some(*key),
@@ -844,6 +855,7 @@ impl Core {
         self.restore_modal_focus(win, platform);
         let Some(w) = self.wins.get_mut(&win) else { return };
         let ahead = w.hidden && w.ahead.is_some();
+        w.drop_lost_capture(platform);
         if let Some(p) = w.pointer {
             self.update_hot(win, p, platform);
         }
@@ -988,7 +1000,9 @@ impl Core {
         for (node, key, after) in widget_timers {
             self.widget_timer(win, node, key, after, platform);
         }
-        if let Some(p) = self.wins.get(&win).and_then(|w| w.pointer) {
+        let Some(w) = self.wins.get_mut(&win) else { return };
+        w.drop_lost_capture(platform);
+        if let Some(p) = w.pointer {
             self.update_hot(win, p, platform);
         }
         self.follow_anchors(win, platform);
@@ -1031,6 +1045,7 @@ impl Core {
         w.dirty = false;
         let live = &w.tree.by_id;
         w.states.retain(|(id, _), _| live.contains_key(id));
+        w.drop_lost_capture(platform);
         let timers = std::mem::take(&mut w.tree.widget_timers);
         self.prune_widget_timers(win, platform);
         for (node, key, after) in timers {
