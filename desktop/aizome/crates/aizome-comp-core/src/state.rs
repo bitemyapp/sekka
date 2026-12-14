@@ -282,6 +282,69 @@ impl Mapped {
             .is_none_or(|x| x.input_model() != smithay::xwayland::xwm::WmInputModel::None)
     }
 
+    /// Whether this window is currently marked modal (X11 `_NET_WM_STATE_MODAL`).
+    pub fn is_modal(&self) -> bool {
+        self.window.x11_surface().is_some_and(|x| x.is_modal())
+    }
+
+    /// The window's transient parent in Aizome, if any.
+    pub fn parent(&self, az: &Aizome) -> Option<WinId> {
+        if let Some(t) = self.window.toplevel() {
+            t.parent().and_then(|p| az.window_for_surface(&p))
+        } else if let Some(x) = self.window.x11_surface() {
+            x.is_transient_for().and_then(|pw| az.xwayland.win_id_for_x11(pw))
+        } else {
+            None
+        }
+    }
+
+    /// The window's role tag (`xdg-toplevel-tag` on Wayland, EWMH window type
+    /// mapping on X11).
+    pub fn tag(&self) -> Option<String> {
+        if let Some(t) = self.window.toplevel() {
+            crate::protocols::toplevel_tag::tag(t)
+        } else if let Some(x) = self.window.x11_surface() {
+            crate::xwayland::x11_tag(x)
+        } else {
+            None
+        }
+    }
+
+    /// Whether per-output Wayland fractional/buffer scales should be pushed to
+    /// this window's surface (`false` for X11 windows, which are scaled globally
+    /// via XWayland's `client_scale` + `XSETTINGS`).
+    pub fn wants_wayland_scale(&self) -> bool {
+        self.window.x11_surface().is_none()
+    }
+
+    /// Wraps a hit-tested `wl_surface` belonging to this window into the right
+    /// `Focus` variant (`Focus::X11` for X11 windows, `Focus::Wayland` for Wayland).
+    pub fn focus_for_surface(&self, surface: WlSurface) -> crate::focus::Focus {
+        if let Some(x) = self.window.x11_surface() {
+            crate::focus::Focus::X11(x.clone())
+        } else {
+            crate::focus::Focus::Wayland(surface)
+        }
+    }
+
+    /// Whether interactive resize anchors use synthetic serial `0` instead of
+    /// an xdg_surface configure serial (true for X11 windows).
+    pub fn uses_synthetic_resize_serial(&self) -> bool {
+        self.window.x11_surface().is_some()
+    }
+
+    /// Whether this window is ready to be adopted during a logic reload
+    /// (Wayland toplevels require a committed buffer; mapped X11 windows may
+    /// have no fresh buffer while minimized or on another Desk).
+    pub fn ready_to_adopt(&self) -> bool {
+        let Some(surface) = self.surface() else { return false };
+        if self.window.x11_surface().is_some() {
+            return true;
+        }
+        smithay::backend::renderer::utils::with_renderer_surface_state(&surface, |s| s.buffer().is_some())
+            .unwrap_or(false)
+    }
+
     /// Snaps a requested content `(w, h)` to an X11 window's `WM_NORMAL_HINTS`
     /// `size_inc` / `base_size` grid (clamped to `size_limits()`). No-op for
     /// Wayland toplevels or X11 windows without `size_inc`.

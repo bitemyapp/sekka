@@ -530,7 +530,7 @@ impl PointerGrab<State> for ResizeGrab {
             data.request_size(m, w, h);
             if let Some(serial) = crate::actions::configure_serial(data, m) {
                 data.lg.m().push_resize_anchor(m, u32::from(serial), anchor);
-            } else if data.az.windows.get(&m).is_some_and(|mm| mm.x11().is_some()) {
+            } else if data.az.windows.get(&m).is_some_and(|mm| mm.uses_synthetic_resize_serial()) {
                 data.lg.m().push_resize_anchor(m, 0, anchor);
             }
         }

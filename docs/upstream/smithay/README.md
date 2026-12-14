@@ -43,8 +43,12 @@ has not cut a release since 0.7.0 and has not reviewed Sekka's upstream PRs
 2. **Workarounds that become droppable on `master`:** `protocols/toplevel_icon.rs`
    (`Smithay#1963`), `protocols/toplevel_tag.rs` (`Smithay#2045`), the IME
    keymap limitation in `docs/compositor.md` (`Smithay#2213`), and potentially
-   `protocols/image_copy_capture.rs` (plus `Smithay#2265`/`#2266`/`#2267` if
-   applied to the fork).
+   `protocols/image_copy_capture.rs`. The in-tree fork already carries
+   `Smithay#2215` (stale IME commits) and `Smithay#2267` (`wl_data_source.target`,
+   now verified in `tests/protocols.rs`), while keeping `toplevel_icon.rs` and
+   `toplevel_tag.rs` untouched on the prototype branch to minimize rebase
+   friction against `main`. (`Smithay#2265` and `#2266` remain unapplied
+   pending hardware cursor validation.)
 3. **Nix build & test wiring decision:** Decide whether `smithay` stays
    first-party in `workspace.nix` (fast Smithay edits, slower Aizome-only Nix
    builds) or moves into an Aizome-specific dependency derivation once patches

@@ -74,9 +74,7 @@ fn plan(st: &State) -> (u64, Vec<(WlSurface, Look)>) {
     ids.sort();
     for id in ids {
         let Some(m) = az.windows.get(&id) else { continue };
-        // X11 windows are scaled globally via XWayland's `client_scale` + XSETTINGS;
-        // sending fractional/buffer scales directly would conflict with client_scale.
-        if m.x11().is_some() {
+        if !m.wants_wayland_scale() {
             continue;
         }
         let Some(surface) = m.surface() else { continue };

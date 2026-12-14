@@ -169,8 +169,7 @@ impl CompositorHandler for State {
                 // A popup maps, resizes and moves by its own commits, which
                 // `publish_view` never sees, so without this it is not told
                 // which output it is on (`wl_surface.enter`) until something
-                // else refreshes outputs. xwayland-satellite 0.8.3 places X11
-                // menus by the popup's output (Supreeeme/xwayland-satellite#528).
+                // else refreshes outputs.
                 if let Some(id) = self.az.window_for_surface(&popup_root) {
                     self.az.dirty_output_windows.insert(id);
                 } else if let Some((root_origin, _, crate::input::Owner::Layer)) = self.az.popup_root(&popup_root) {

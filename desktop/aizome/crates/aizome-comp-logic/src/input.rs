@@ -584,7 +584,7 @@ fn window_under(st: &mut State, id: WinId, pos: Point<f64, Logical>) -> Option<U
     if let Some((s, loc)) =
         m.window.surface_under(pos - origin, WindowSurfaceType::TOPLEVEL | WindowSurfaceType::SUBSURFACE)
     {
-        let focus = if let Some(x11) = m.x11() { Focus::X11(x11.clone()) } else { Focus::Wayland(s) };
+        let focus = m.focus_for_surface(s);
         return Some(Under::Surface(focus, loc.to_f64() + origin, Owner::Window(id)));
     }
     None

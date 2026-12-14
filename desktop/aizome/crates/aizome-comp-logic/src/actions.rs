@@ -5,7 +5,6 @@
 
 use aizome_comp_core::aizome_ipc::{DeskInfo, Event, Rect as IpcRect, WindowInfo};
 use aizome_comp_core::logic::{MapInfo, ToplevelRequest};
-use smithay::backend::renderer::utils::with_renderer_surface_state;
 use smithay::output::Output;
 use smithay::reexports::wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode as DecorationMode;
 use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel;
@@ -98,7 +97,7 @@ impl Actions for State {
             for _ in 0..8 {
                 let modal_child = l.wm.shown_stacking().into_iter().rev().find(|&c| {
                     l.wm.get(c).is_some_and(|w| w.parent == Some(cur))
-                        && self.az.windows.get(&c).and_then(|m| m.x11()).is_some_and(|x| x.is_modal())
+                        && self.az.windows.get(&c).is_some_and(|m| m.is_modal())
                 });
                 match modal_child {
                     Some(child) => {
@@ -1417,7 +1416,7 @@ pub fn toplevel_request(st: &mut State, id: WinId, req: ToplevelRequest) {
             l.window_changed(id);
         }
         ToplevelRequest::ModalChanged => {
-            let is_modal = st.az.windows.get(&id).and_then(|m| m.x11()).is_some_and(|x| x.is_modal());
+            let is_modal = st.az.windows.get(&id).is_some_and(|m| m.is_modal());
             if is_modal
                 && let Some(parent) = st.lg.r().wm.get(id).and_then(|w| w.parent)
                 && st.lg.r().wm.focused() == Some(parent)
@@ -1635,11 +1634,7 @@ pub fn adopt_windows(st: &mut State) {
     }
     for id in ids {
         let Some(m) = st.az.windows.get(&id) else { continue };
-        let Some(surface) = m.surface() else { continue };
-        let has_buffer = with_renderer_surface_state(&surface, |s| s.buffer().is_some()).unwrap_or(false);
-        // Mapped X11 windows (e.g. minimized or on another Desk) may not have a
-        // freshly attached Wayland buffer during a logic reload; keep them.
-        if m.x11().is_none() && !has_buffer {
+        if !m.ready_to_adopt() {
             continue;
         }
         let ssd = m.is_ssd();
@@ -1647,20 +1642,8 @@ pub fn adopt_windows(st: &mut State) {
         let view = m.view.clone();
         let geo = m.window.geometry();
         let pid = st.az.window_pid(id);
-        let parent = if let Some(t) = m.toplevel() {
-            t.parent().and_then(|p| st.az.window_for_surface(&p))
-        } else if let Some(x) = m.x11() {
-            x.is_transient_for().and_then(|pw| st.az.xwayland.win_id_for_x11(pw))
-        } else {
-            None
-        };
-        let tag = if let Some(t) = m.toplevel() {
-            aizome_comp_core::protocols::toplevel_tag::tag(t)
-        } else if let Some(x) = m.x11() {
-            aizome_comp_core::xwayland::x11_tag(x)
-        } else {
-            None
-        };
+        let parent = m.parent(&st.az);
+        let tag = m.tag();
         let l = st.lg.m();
         l.wins.entry(id).or_default();
         if let Some(w) = l.wm.get_mut(id) {

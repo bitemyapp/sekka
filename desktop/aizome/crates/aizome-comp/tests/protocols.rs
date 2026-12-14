@@ -535,8 +535,9 @@ fn drag_and_drop_with_an_icon_and_actions() {
     offer.accept(b.state.entered.unwrap(), Some("text/plain;charset=utf-8".into()));
     offer.set_actions(DndAction::Copy | DndAction::Move, DndAction::Move);
     b.roundtrip();
-    // (smithay doesn't pass wl_data_source.target on; the action it does.)
-    a.wait("the target's choice of action", |s| s.chosen_action == Some(DndAction::Move));
+    a.wait("the target's choice of mime and action", |s| {
+        s.target_mime == Some(Some("text/plain;charset=utf-8".into())) && s.chosen_action == Some(DndAction::Move)
+    });
     b.wait("the action offered", |s| s.source_actions.is_some());
     c.settle();
     let img = c.screenshot();
