@@ -870,6 +870,7 @@ impl SessionLockHandler for State {
     fn lock(&mut self, confirmation: SessionLocker) {
         info!("locking the session");
         self.az.lock = LockState::Locking(confirmation, Instant::now());
+        self.release_session_input_for_lock();
         self.az.queue_redraw_all();
         self.update_keyboard_focus();
         self.az.ipc.emit(&Event::LockStateChanged { locked: true });
