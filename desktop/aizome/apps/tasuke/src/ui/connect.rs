@@ -35,9 +35,12 @@ pub fn view(app: &Tasuke, c: &Connect) -> Element<Msg> {
     let p = c.provider;
     let company = p.company();
     let busy = matches!(c.step, ConnectStep::Checking | ConnectStep::WaitingBrowser);
-    let picker = segmented(["Claude · Anthropic", "GPT · OpenAI"], CloudProvider::ALL.iter().position(|q| *q == p))
-        .on_select(|i| Msg::ConnectProvider(CloudProvider::ALL[i.min(1)]))
-        .enabled(!busy);
+    let picker = segmented(
+        ["Claude · Anthropic", "GPT · OpenAI", "Gemini · Google"],
+        CloudProvider::ALL.iter().position(|q| *q == p),
+    )
+    .on_select(|i| Msg::ConnectProvider(CloudProvider::ALL[i.min(CloudProvider::ALL.len() - 1)]))
+    .enabled(!busy);
     let mut parts: Vec<Element<Msg>> =
         vec![text("Connect a cloud account").size(15.0).weight(700.0).into(), picker.into()];
     if let ConnectStep::Connected { models } = &c.step {
@@ -79,11 +82,100 @@ pub fn view(app: &Tasuke, c: &Connect) -> Element<Msg> {
         );
         return sheet(parts);
     }
-    let command_note = if app.tools_panel.auto_approve_default {
-        "Commands still run on this computer (Auto-run is on in Settings; administrator actions and safety limits still ask)."
-    } else {
-        "Commands still run here, and still wait for your Run."
+    let command_note = match app.tools_panel.permission_mode_default {
+        tasuke_models::PermissionMode::Manual => "Commands still run here, and still wait for your Run.",
+        tasuke_models::PermissionMode::Auto => {
+            "Commands still run on this computer (Auto is on in Tools; irreversible actions, administrator actions, and safety limits still ask)."
+        }
+        tasuke_models::PermissionMode::Bypass => {
+            "Commands still run on this computer (Bypass permissions is on in Tools; administrator actions and hard safety limits still apply)."
+        }
     };
+    if p == CloudProvider::Google {
+        parts.push(
+            text(format!(
+                "Use Google Gemini models via the unmodified official Antigravity CLI over ACP \
+                 (clientInfo.name = \"tasuke\"). Tasuke never reads Google OAuth tokens; Antigravity \
+                 handles sign-in and its own session directly. {command_note}"
+            ))
+            .size(12.5)
+            .role(Role::Text2)
+            .wrap()
+            .line_height(1.45)
+            .into(),
+        );
+        let acp_card = if c.step == ConnectStep::WaitingBrowser {
+            let mut waiting_rows: Vec<Element<Msg>> = vec![
+                text("Google Antigravity (ACP)").size(13.0).weight(600.0).into(),
+                row![
+                    progress_indeterminate().width(90.0),
+                    text("Finish signing in with Google in your browser…").size(12.5).role(Role::Text2),
+                ]
+                .spacing(8.0)
+                .align(Align::Center)
+                .into(),
+            ];
+            if let Some(url) = &c.auth_url {
+                waiting_rows.push(
+                    row![
+                        button("Open in browser")
+                            .icon(Icon::ExternalLink)
+                            .compact()
+                            .on_press(Msg::OpenLink(url.clone()))
+                            .id("connect-google-open"),
+                        button("Copy sign-in link")
+                            .icon(Icon::Copy)
+                            .compact()
+                            .on_press(Msg::Copy(url.clone()))
+                            .id("connect-google-copy"),
+                    ]
+                    .spacing(8.0)
+                    .align(Align::Center)
+                    .into(),
+                );
+            }
+            column_of(waiting_rows).spacing(8.0).width(Fill)
+        } else {
+            let mut rows: Vec<Element<Msg>> = vec![
+                text("Official Antigravity ACP sign-in").size(13.0).weight(600.0).into(),
+                text(
+                    "Opens your browser via the official `antigravity` / `agy` ACP server. Shares your \
+                     desktop keyring's Antigravity sign-in while keeping Tasuke's session data separate."
+                )
+                .size(12.0)
+                .role(Role::Text2)
+                .wrap()
+                .line_height(1.4)
+                .into(),
+            ];
+            if let ConnectStep::Editing { error: Some(err) } = &c.step {
+                rows.push(
+                    text(err.clone()).size(12.0).role(Role::Danger).wrap().line_height(1.4).into(),
+                );
+            }
+            rows.push(
+                row![
+                    button("Continue with Google (ACP)")
+                        .icon(Icon::ExternalLink)
+                        .primary()
+                        .enabled(!busy)
+                        .on_press(Msg::ConnectGoogleAcp)
+                        .id("connect-google-acp"),
+                    spacer(),
+                ]
+                .width(Fill)
+                .into(),
+            );
+            column_of(rows).spacing(8.0).width(Fill)
+        };
+        parts.push(
+            container(acp_card).padding([12.0, 14.0]).fill(Tone::Chrome).border(Edge::Line).width(Fill).into(),
+        );
+        parts.push(
+            row![spacer(), button("Cancel").cancel().on_press(Msg::ConnectClose)].width(Fill).into(),
+        );
+        return sheet(parts);
+    }
     if p == CloudProvider::OpenAi {
         parts.push(
             text(format!(

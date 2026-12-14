@@ -577,8 +577,12 @@ fn use_cloud(ctx: &Context, r: &tasuke_models::CloudModelRef) -> Result {
     eprintln!("What Tasuke sees in a conversation is sent to {company}; tasuke use ID goes back to a local model.");
     let has_openai_sub =
         r.provider == tasuke_models::CloudProvider::OpenAi && tasuke_models::chatgpt::status(&ctx.paths).is_ready();
-    if !has_openai_sub && tasuke_models::secrets::key_for(r.provider).is_none() {
-        if r.provider == tasuke_models::CloudProvider::OpenAi {
+    let has_google_acp =
+        r.provider == tasuke_models::CloudProvider::Google && tasuke_models::acp::probe(&ctx.paths).is_ready();
+    if !has_openai_sub && !has_google_acp && tasuke_models::secrets::key_for(r.provider).is_none() {
+        if r.provider == tasuke_models::CloudProvider::Google {
+            eprintln!("No {company} ACP session is connected yet: tasuke account login google");
+        } else if r.provider == tasuke_models::CloudProvider::OpenAi {
             eprintln!("No {company} account is connected yet: tasuke account login openai (or tasuke account add openai)");
         } else {
             eprintln!("No {company} account is connected yet: tasuke account add {}", r.provider.as_str());

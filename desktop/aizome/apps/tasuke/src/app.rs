@@ -8,7 +8,7 @@
 //! downloaded and pictures shrunk on other threads, and their results
 //! come back as messages.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -19,10 +19,11 @@ use aizome_kit::WindowState;
 use aizome_kit::prelude::*;
 use tasuke_models::{
     ApiKey, Bytes, Catalog, CloudModelInfo, CloudModelRef, CloudProvider, Hardware, McpServerConfig, Measured, ModelId,
-    Preferences, Speeds, ToolsConfig, parse_csv_list,
+    PermissionMode, Preferences, Speeds, ToolsConfig, parse_csv_list,
 };
 
 use crate::agent::{Decision, Event, Level};
+use crate::attachments::{self, Attachment, PasteOutcome, PreparedClip};
 use crate::fixture;
 use crate::models::{self, Install, Installs, Progress};
 use crate::script::Player;
@@ -30,6 +31,9 @@ use crate::thumb::{self, Thumb};
 use crate::time::Clock;
 use crate::transcript::{Millis, Transcript};
 use crate::widgets::follow::Reading;
+
+mod picker;
+pub use picker::{ComposerPanel, ModelChoice, ModelPicker, PickerAction};
 
 pub const APP_ID: &str = "org.aizome.Tasuke";
 
@@ -49,6 +53,17 @@ pub fn title_of(text: &str) -> String {
     }
     let cut: String = line.chars().take(MOST - 1).collect();
     format!("{}…", cut.trim_end())
+}
+
+pub(crate) fn suggested_title_or_short(text: &str) -> String {
+    #[cfg(feature = "live")]
+    {
+        tasuke_agent::session::suggested_title(text)
+    }
+    #[cfg(not(feature = "live"))]
+    {
+        title_of(text)
+    }
 }
 
 /// Turn a picked folder basename (like `wow-quest-pilot` or `QuestPilot`) into
@@ -85,6 +100,7 @@ pub struct ConvId(pub u64);
 pub enum Page {
     Conversation(ConvId),
     Projects,
+    Machines,
     Models,
     /// Every measured model side by side, with the cloud ones for reference.
     Compare,
@@ -99,6 +115,103 @@ pub enum Page {
     Voice,
     /// Generic & cloud provider-specific tool exposure + command auto-approval defaults.
     Tools,
+}
+
+/// Metadata binding a window conversation to a peer `tasuke-daemon` across the
+/// tailnet instead of local disk/in-process execution.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteConv {
+    pub machine: String,
+    pub address: String,
+    pub session_id: Option<String>,
+    pub model_label: Option<String>,
+    /// True while the initial `start_turn` RPC is in flight before peer session assignment.
+    pub starting: bool,
+    /// True while fetching the full remote transcript from the peer daemon.
+    pub loading: bool,
+    /// True when the peer event subscription dropped.
+    pub disconnected: bool,
+}
+
+/// Summary of one saved or running session on a peer machine.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteSessionItem {
+    pub id: String,
+    pub title: String,
+    pub project: Option<String>,
+    pub created: Millis,
+    pub updated: Millis,
+    pub running: bool,
+}
+
+/// UI-facing discovery and capability view for one peer machine.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MachineEntry {
+    pub name: String,
+    pub dns_name: Option<String>,
+    pub address: String,
+    pub online: bool,
+    pub reachable: bool,
+    pub configured: bool,
+    pub hostname: Option<String>,
+    pub model: Option<String>,
+    pub provider: Option<CloudProvider>,
+    pub has_model: bool,
+    pub remote_tools: bool,
+    pub hardware: Option<String>,
+    pub projects: Vec<String>,
+    pub active_turns: usize,
+    pub error: Option<String>,
+    pub sessions: Vec<RemoteSessionItem>,
+    pub subscribed: bool,
+}
+
+impl MachineEntry {
+    pub fn model_display(&self) -> Option<String> {
+        let model = self.model.as_deref().map(str::trim).filter(|s| !s.is_empty())?;
+        Some(match self.provider {
+            Some(p) => format!("{}/{}", p.as_str(), model),
+            None => model.to_owned(),
+        })
+    }
+
+    pub fn can_host_chat(&self) -> bool {
+        self.reachable && self.has_model
+    }
+}
+
+/// Full fleet probe snapshot returned from a background thread.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MachinesSnapshot {
+    pub machines: Vec<MachineEntry>,
+    pub local_remote_enabled: bool,
+    pub local_port: u16,
+}
+
+/// Live fleet panel state rendered on [`Page::Machines`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MachinesPanel {
+    pub machines: Vec<MachineEntry>,
+    pub loading: bool,
+    pub error: Option<String>,
+    pub notice: Option<String>,
+    pub last_checked: Option<Millis>,
+    pub local_remote_enabled: bool,
+    pub local_port: u16,
+}
+
+impl MachinesPanel {
+    pub fn reachable_count(&self) -> usize {
+        self.machines.iter().filter(|m| m.reachable).count()
+    }
+
+    pub fn by_name(&self, name: &str) -> Option<&MachineEntry> {
+        self.machines.iter().find(|m| m.name.eq_ignore_ascii_case(name))
+    }
+
+    pub fn by_name_mut(&mut self, name: &str) -> Option<&mut MachineEntry> {
+        self.machines.iter_mut().find(|m| m.name.eq_ignore_ascii_case(name))
+    }
 }
 
 /// A turn under way.
@@ -116,6 +229,10 @@ pub struct Conversation {
     pub updated: Millis,
     pub transcript: Transcript,
     pub draft: EditorContent,
+    /// Photos and files staged to send with the next message.
+    pub draft_attachments: Vec<Attachment>,
+    /// Inline feedback when a paste/drop/attach skipped a folder or failed.
+    pub draft_notice: Option<String>,
     /// Where it was read to, for when it shows again.
     pub reading: Reading,
     /// Bumped by sending: the transcript goes to its end.
@@ -123,8 +240,10 @@ pub struct Conversation {
     /// The items and runs opened (by key).
     pub open: HashSet<u64>,
     pub act: bool,
-    /// Automatically approve non-refused commands without prompting (requires `act`).
+    /// Legacy flag kept in sync with `permission_mode != PermissionMode::Manual` (requires `act`).
     pub auto_approve: bool,
+    /// Per-conversation approval policy (`Manual`, `Auto`, or `Bypass`).
+    pub permission_mode: PermissionMode,
     pub screen_vision: bool,
     pub clipboard: bool,
     pub desktop: bool,
@@ -136,44 +255,87 @@ pub struct Conversation {
     /// project is interacted with).
     project_set_rev: Option<u64>,
     pub turn: Option<Turn>,
-    /// True while `tasuke-daemon` (voice / CLI) is actively running a turn on
-    /// this conversation's session.
+    /// A successful background reply not yet opened in this window.
+    pub unseen_reply: bool,
+    /// Identity captured before dispatch, for filtering late status updates.
+    turn_model: Option<ModelChoice>,
+    /// True while `tasuke-daemon` (voice / CLI / remote peer) is actively running
+    /// a turn on this conversation's session.
     pub daemon_running: bool,
+    /// Peer daemon binding when this conversation runs on another machine.
+    pub remote: Option<RemoteConv>,
     #[cfg(feature = "live")]
     pub session: Option<tasuke_agent::Session>,
 }
 
 impl Conversation {
+    pub fn latest_model(&self) -> Option<&ModelChoice> {
+        self.transcript.model.as_ref().or_else(|| self.turn.as_ref().and(self.turn_model.as_ref()))
+    }
+
+    fn apply_event(&mut self, mut event: Event, at: Millis) {
+        // Only a window-dispatched turn can inherit its selection. An older
+        // daemon may send a new turn on the same session without metadata.
+        if !self.daemon_running
+            && let Event::TurnStarted { model: slot @ None, .. } = &mut event
+        {
+            slot.clone_from(&self.turn_model);
+        }
+        self.transcript.apply(event, at);
+    }
+
+    fn sync_command_mode(&self) {
+        #[cfg(feature = "live")]
+        if let Some(Turn::Live(live)) = &self.turn {
+            live.set_command_mode(self.act, self.permission_mode);
+        }
+    }
+
     fn new(
         id: ConvId,
         at: Millis,
         act: bool,
-        auto_approve: bool,
+        permission_mode: PermissionMode,
         screen_vision: bool,
         clipboard: bool,
         desktop: bool,
     ) -> Conversation {
+        let effective_mode = if act { permission_mode } else { PermissionMode::Manual };
         Conversation {
             id,
             title: String::new(),
             updated: at,
             transcript: Transcript::new(),
             draft: EditorContent::new(""),
+            draft_attachments: Vec::new(),
+            draft_notice: None,
             reading: Reading::default(),
             sent: 0,
             open: HashSet::new(),
             act,
-            auto_approve: act && auto_approve,
+            auto_approve: effective_mode != PermissionMode::Manual,
+            permission_mode: effective_mode,
             screen_vision,
             clipboard,
             desktop,
             project: None,
             project_set_rev: None,
             turn: None,
+            unseen_reply: false,
+            turn_model: None,
             daemon_running: false,
+            remote: None,
             #[cfg(feature = "live")]
             session: None,
         }
+    }
+
+    pub fn is_remote(&self) -> bool {
+        self.remote.is_some()
+    }
+
+    pub fn remote_machine(&self) -> Option<&str> {
+        self.remote.as_ref().map(|r| r.machine.as_str())
     }
 
     pub fn is_empty(&self) -> bool {
@@ -227,6 +389,7 @@ impl ModelState {
             ModelState::Failed => "couldn't load",
             ModelState::Cloud(CloudProvider::Anthropic) => "in Anthropic's cloud",
             ModelState::Cloud(CloudProvider::OpenAi) => "in OpenAI's cloud",
+            ModelState::Cloud(CloudProvider::Google) => "via Google Antigravity (ACP)",
             ModelState::NoAccount(_) => "account not connected",
         }
     }
@@ -254,11 +417,26 @@ pub enum Account {
         plan_usage: bool,
         api_key_hint: Option<String>,
     },
+    /// Official ACP agent (Google Antigravity) owning its own sign-in.
+    Acp {
+        agent_name: String,
+        connected: bool,
+        binary_missing: bool,
+        error: Option<String>,
+        /// Live models discovered by the same `acp::probe` that checked auth,
+        /// avoiding a second ACP subprocess launch on startup.
+        models: Vec<CloudModelInfo>,
+    },
 }
 
 impl Account {
     pub fn connected(&self) -> bool {
-        matches!(self, Account::Connected { .. } | Account::Subscription { plan_usage: true, .. })
+        matches!(
+            self,
+            Account::Connected { .. }
+                | Account::Subscription { plan_usage: true, .. }
+                | Account::Acp { connected: true, .. }
+        )
     }
 
     pub fn has_api_key(&self) -> bool {
@@ -324,6 +502,7 @@ pub struct Models {
     pub catalog: Catalog,
     pub prefs: Preferences,
     pub installs: Installs,
+    pub recent_models: Vec<ModelChoice>,
     /// The local model in use (none while a cloud model is).
     pub in_use: Option<ModelId>,
     /// The cloud model in use, when it's one.
@@ -331,6 +510,8 @@ pub struct Models {
     pub accounts: Vec<(CloudProvider, Account)>,
     /// Live OpenAI models returned for the connected account (ChatGPT subscription or API key).
     pub openai_models: Vec<CloudModelInfo>,
+    /// Live Google models exposed by the signed-in official Antigravity ACP binary.
+    pub google_models: Vec<CloudModelInfo>,
     /// Speeds timed on this computer (`speeds.toml`).
     pub speeds: Speeds,
     pub timing: Option<Timing>,
@@ -343,6 +524,11 @@ pub struct Models {
     pub idle_minutes: u32,
     /// Something went wrong with the last action (a download, a removal).
     pub problem: Option<String>,
+    /// The role being browsed, or None for Cloud. Independent of the model in use.
+    pub browse_role: Option<tasuke_models::Role>,
+    pub show_hardware: bool,
+    pub show_origins: bool,
+    pub expanded_model: Option<ModelId>,
     /// How the Compare page is sorted and filtered, and its selection.
     pub compare: crate::compare::View,
 }
@@ -395,11 +581,21 @@ impl Models {
         {
             return m.name.clone();
         }
+        if r.provider == CloudProvider::Google {
+            if let Some(m) = self.google_models.iter().find(|m| m.id == r.id) {
+                return m.name.clone();
+            }
+            if r.id == tasuke_models::acp::DEFAULT_MODEL_ID {
+                return "Antigravity Default".into();
+            }
+        }
         r.id.clone()
     }
 
     /// The provider's model that did best in Sekka's evaluations; of equals,
-    /// the catalog's first.
+    /// the catalog's first. The catalog has none of Google's, whose models
+    /// Antigravity lists once it's signed in: its first, or until then its own
+    /// choice.
     pub fn best_cloud(&self, p: CloudProvider) -> Option<CloudModelRef> {
         self.catalog
             .cloud
@@ -412,6 +608,15 @@ impl Models {
                     .unwrap_or(std::cmp::Ordering::Equal)
             })
             .map(|c| CloudModelRef { provider: p, id: c.id.clone() })
+            .or_else(|| {
+                (p == CloudProvider::Google).then(|| CloudModelRef {
+                    provider: p,
+                    id: self
+                        .google_models
+                        .first()
+                        .map_or_else(|| tasuke_models::acp::DEFAULT_MODEL_ID.to_owned(), |m| m.id.clone()),
+                })
+            })
     }
 }
 
@@ -767,10 +972,55 @@ pub enum ToolsField {
     AnthropicMcpAllowed,
 }
 
+/// Window-only defaults, independent of voice and daemon policy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ChatPermissions {
+    pub act: bool,
+    pub mode: PermissionMode,
+    pub screen: bool,
+    pub clipboard: bool,
+    pub desktop: bool,
+}
+
+impl Conversation {
+    pub fn permissions(&self) -> ChatPermissions {
+        ChatPermissions {
+            act: self.act,
+            mode: self.permission_mode,
+            screen: self.screen_vision,
+            clipboard: self.clipboard,
+            desktop: self.desktop,
+        }
+    }
+
+    pub(crate) fn set_permissions(&mut self, p: ChatPermissions) {
+        self.act = p.act;
+        self.permission_mode = if p.act { p.mode } else { PermissionMode::Manual };
+        self.auto_approve = self.act && self.permission_mode != PermissionMode::Manual;
+        self.screen_vision = p.screen;
+        self.clipboard = p.clipboard;
+        self.desktop = p.desktop;
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum PermissionChange {
+    Mode { act: bool, mode: PermissionMode },
+    Screen(bool),
+    Clipboard(bool),
+    Desktop(bool),
+}
+
 /// Editable generic & cloud-provider tool configuration shown on `Page::Tools`.
 #[derive(Clone, Debug, Default)]
 pub struct ToolsPanel {
+    pub chat_defaults: Option<ChatPermissions>,
+    /// Report save failures in the permissions panel independently of draft and paste notices.
+    pub chat_default_error: Option<String>,
+    pub act_default: bool,
+    pub desktop_default: bool,
     pub auto_approve_default: bool,
+    pub permission_mode_default: PermissionMode,
     pub clipboard_default: bool,
     pub confirm_reset: bool,
     pub config: ToolsConfig,
@@ -792,9 +1042,11 @@ pub struct ToolsPanel {
 }
 
 impl ToolsPanel {
-    pub fn from_config(auto_approve: bool, clipboard: bool, config: ToolsConfig) -> ToolsPanel {
+    pub fn from_config(permission_mode: PermissionMode, clipboard: bool, config: ToolsConfig) -> ToolsPanel {
         let mut p = ToolsPanel {
-            auto_approve_default: auto_approve,
+            act_default: true,
+            auto_approve_default: permission_mode != PermissionMode::Manual,
+            permission_mode_default: permission_mode,
             clipboard_default: clipboard,
             config,
             ..ToolsPanel::default()
@@ -816,7 +1068,25 @@ impl ToolsPanel {
 pub enum Msg {
     Show(Page),
     NewConversation,
+    Rename(ConvId),
+    RenameDraft(String),
+    RenameSave,
+    RenameCancel,
     Edit(ConvId, EditorAction),
+    /// Paste from the system clipboard into `ConvId` (plain_text_only when true).
+    Paste(ConvId, bool),
+    /// Worker-thread result of reading the clipboard for `ConvId`.
+    PasteReady(ConvId, PasteOutcome),
+    /// Files or text dropped onto `ConvId`.
+    Drop(ConvId, aizome_kit::widgets::interact::Dropped),
+    /// Open Hako's file picker to attach photos or files to `ConvId`.
+    AttachPick(ConvId),
+    /// Paths returned by Hako's file picker.
+    AttachPicked(ConvId, Result<Vec<PathBuf>, String>),
+    /// Remove staged attachment at `usize` from `ConvId`'s composer.
+    AttachRemove(ConvId, usize),
+    /// Dismiss the composer's inline attachment/paste notice.
+    DismissDraftNotice(ConvId),
     Send(ConvId),
     /// A suggestion pressed: sent as written.
     Suggest(ConvId, String),
@@ -828,8 +1098,17 @@ pub enum Msg {
     Read(ConvId, Reading),
     Act(ConvId, bool),
     AutoApprove(ConvId, bool),
-    /// Unified command mode switch: 0 = Look only, 1 = Ask first, 2 = Auto-run.
+    /// Unified command mode switch: 0 = Look only, 1 = Manual approve, 2 = Auto, 3 = Bypass permissions.
     CommandMode(ConvId, u8),
+    /// Open the switcher for the shared model used for upcoming turns.
+    ModelPickerOpen,
+    ModelPickerQuery(String),
+    ModelPickerMove(i32),
+    ModelPickerHover(Option<usize>),
+    ModelPickerSubmit,
+    ModelPickerSelect(PickerAction),
+    PermissionsOpen(ConvId),
+    ComposerPanelClose,
     ScreenVision(ConvId, bool),
     Clipboard(ConvId, bool),
     Desktop(ConvId, bool),
@@ -845,6 +1124,13 @@ pub enum Msg {
     Thumb(PathBuf, Thumb),
     OpenLink(String),
     Copy(String),
+    /// Copy an image file to the system clipboard (prepared on a worker thread).
+    CopyImage(PathBuf),
+    CopyFile(PathBuf),
+    /// Worker-prepared multi-MIME clipboard payload ready to publish.
+    ClipboardPrepared(Result<PreparedClip, String>),
+    /// The pointer came onto a suggestion, or left them.
+    Hover(Option<&'static str>),
     /// Time to look at the model server again.
     Poll,
     /// What the look found.
@@ -861,6 +1147,10 @@ pub enum Msg {
     Tick,
     // Models.
     Hardware(Box<Hardware>),
+    BrowseModels(Option<tasuke_models::Role>),
+    ShowHardware(bool),
+    ShowOrigins(bool),
+    ToggleModel(ModelId),
     HideOrigin(String, bool),
     Download(ModelId),
     Pause,
@@ -903,6 +1193,10 @@ pub enum Msg {
     ConnectAuthUrl(String),
     /// Result of "Sign in with ChatGPT": account label + available models, or error.
     ConnectChatGptDone(Result<(String, Vec<CloudModelInfo>), String>),
+    /// Start official Google Antigravity ACP sign-in (`authenticate` over ACP stdio).
+    ConnectGoogleAcp,
+    /// Result of official Google Antigravity ACP sign-in: agent name + models, or error.
+    ConnectGoogleAcpDone(Result<(String, Vec<CloudModelInfo>), String>),
     /// The provider's answer: the models the key can use, or why not.
     ConnectChecked(CloudProvider, Result<Vec<String>, String>),
     ConnectClose,
@@ -943,6 +1237,8 @@ pub enum Msg {
     ProjectDelete(String),
     ProjectDeleteConfirm(String),
     ProjectDeleteCancel,
+    ToggleProjectGroup(String),
+    NewUnassignedConversation,
     NewProjectConversation(String),
     SetConversationProject(ConvId, Option<String>),
     ProjectPickerOpen(ProjectPickerTarget),
@@ -1003,6 +1299,7 @@ pub enum Msg {
     VoiceOpenKeyboardSettings,
     // Tools & Settings page.
     ToolsSetDefaultAutoApprove(bool),
+    ToolsSetDefaultPermissionMode(PermissionMode),
     ToolsSetDefaultClipboard(bool),
     ToolsToggleGeneric(&'static str, bool),
     ToolsToggleOpenAi(&'static str, bool),
@@ -1028,6 +1325,35 @@ pub enum Msg {
     ToolsRequestReset,
     ToolsCancelReset,
     ToolsConfirmReset,
+    ToolsResetChatDefaults,
+    // Machines / multi-machine fleet.
+    MachinesRefresh,
+    MachinesLoaded(Result<MachinesSnapshot, String>),
+    NewRemoteConversation(String),
+    OpenRemoteSession {
+        machine: String,
+        session_id: String,
+    },
+    AskLocalAboutMachine(String),
+    SetConversationMachine(ConvId, Option<String>),
+    MachinePickerOpen(ConvId),
+    RemoteTurnStarted {
+        conv_id: ConvId,
+        result: Result<String, String>,
+    },
+    RemoteTranscriptLoaded {
+        conv_id: ConvId,
+        result: Result<(Transcript, Option<String>, Option<String>, Millis, bool), String>,
+    },
+    RemoteActionError(ConvId, String),
+    #[cfg(feature = "live")]
+    RemoteDaemonEvent {
+        machine: String,
+        address: String,
+        event: Box<tasuke_daemon::DaemonEvent>,
+    },
+    RemotePeerConnected(String),
+    RemotePeerDisconnected(String),
     // First run.
     FirstRunDownload,
     /// Sign in with ChatGPT, and use its best model.
@@ -1084,12 +1410,16 @@ pub struct Tasuke {
     pub tables: Vec<TableItem>,
     pub snapshots: Vec<SnapshotItem>,
     pub projects: Vec<ProjectItem>,
+    /// Project slugs, with the empty string reserved for unassigned threads.
+    pub collapsed_projects: BTreeSet<String>,
+    pub sidebar_error: Option<String>,
     /// Slug of the last project started or interacted with, used as the
     /// default when starting a new conversation and persisted in `config.toml`.
     pub last_project: Option<String>,
     /// Monotonically incremented each time `last_project` is recorded or cleared.
     last_project_rev: u64,
     pub project_picker: Option<ProjectPickerState>,
+    pub composer_panel: Option<ComposerPanel>,
     pub project_filter: String,
     pub project_editor_open: bool,
     pub project_editing_id: Option<String>,
@@ -1106,10 +1436,16 @@ pub struct Tasuke {
     pub prompt: crate::prompt::Prompt,
     pub memory_search: String,
     pub memory_scope_filter: Option<String>,
+    pub renaming: Option<ConvId>,
+    pub rename_draft: String,
+    pub rename_error: Option<String>,
     pub memory_draft: String,
     pub memory_draft_project: Option<String>,
     pub voice: VoicePanel,
     pub tools_panel: ToolsPanel,
+    pub machines: MachinesPanel,
+    #[cfg(feature = "live")]
+    pub(crate) peer_subs: HashMap<String, crate::live::PeerSub>,
     pub chip: Chip,
     /// The last finished turn's speed, in tokens a second.
     pub speed: Option<f32>,
@@ -1123,6 +1459,8 @@ pub struct Tasuke {
     pub fixture: Option<String>,
     /// What's open over the composer.
     pub composer_menu: Option<ComposerMenu>,
+    /// What suggestion card the pointer is over.
+    pub hovered: Option<&'static str>,
     /// What the sidebar's conversations are narrowed to.
     pub conversation_search: String,
     /// The model server, polled: a look under way, when the last ended,
@@ -1131,6 +1469,7 @@ pub struct Tasuke {
     polling: bool,
     last_poll: Option<Instant>,
     suspended: bool,
+    pub(crate) build: Option<crate::build_info::BuildInfo>,
     /// The window's title as last set.
     title: String,
     /// Conversations still being read from disk.
@@ -1165,6 +1504,7 @@ pub const FIXTURES: &[&str] = &[
     "memory-table",
     "prompt",
     "voice",
+    "machines",
 ];
 
 impl Tasuke {
@@ -1183,10 +1523,12 @@ impl Tasuke {
                 catalog: Catalog::load_default(),
                 prefs: Preferences::default(),
                 installs: Installs::new(),
+                recent_models: Vec::new(),
                 in_use: None,
                 cloud: None,
                 accounts: Vec::new(),
                 openai_models: Vec::new(),
+                google_models: Vec::new(),
                 speeds: Speeds::default(),
                 timing: None,
                 timing_failed: None,
@@ -1194,6 +1536,10 @@ impl Tasuke {
                 server: String::new(),
                 idle_minutes: 10,
                 problem: None,
+                browse_role: Some(tasuke_models::Role::Assistant),
+                show_hardware: false,
+                show_origins: false,
+                expanded_model: None,
                 compare: crate::compare::View::default(),
             },
             expanded_model_notes: HashSet::new(),
@@ -1204,9 +1550,12 @@ impl Tasuke {
             tables: Vec::new(),
             snapshots: Vec::new(),
             projects: Vec::new(),
+            collapsed_projects: BTreeSet::new(),
+            sidebar_error: None,
             last_project: None,
             last_project_rev: 0,
             project_picker: None,
+            composer_panel: None,
             project_filter: String::new(),
             project_editor_open: false,
             project_editing_id: None,
@@ -1222,10 +1571,16 @@ impl Tasuke {
             prompt: crate::prompt::Prompt::default(),
             memory_search: String::new(),
             memory_scope_filter: None,
+            renaming: None,
+            rename_draft: String::new(),
+            rename_error: None,
             memory_draft: String::new(),
             memory_draft_project: None,
             voice: VoicePanel::default(),
-            tools_panel: ToolsPanel::from_config(false, false, ToolsConfig::default()),
+            tools_panel: ToolsPanel::from_config(PermissionMode::Manual, false, ToolsConfig::default()),
+            machines: MachinesPanel { local_port: 8739, ..MachinesPanel::default() },
+            #[cfg(feature = "live")]
+            peer_subs: HashMap::new(),
             chip: Chip { name: String::new(), state: ModelState::Missing },
             speed: None,
             first_run: None,
@@ -1235,10 +1590,12 @@ impl Tasuke {
             wanted: Vec::new(),
             fixture: None,
             composer_menu: None,
+            hovered: None,
             conversation_search: String::new(),
             polling: false,
             last_poll: None,
             suspended: false,
+            build: None,
             title: String::new(),
             loading: false,
             connect: None,
@@ -1268,6 +1625,16 @@ impl Tasuke {
         };
         t.models.set_account(CloudProvider::Anthropic, anthropic);
         t.models.set_account(CloudProvider::OpenAi, Account::Absent);
+        t.models.set_account(
+            CloudProvider::Google,
+            Account::Acp {
+                agent_name: "Antigravity".into(),
+                connected: false,
+                binary_missing: false,
+                error: None,
+                models: Vec::new(),
+            },
+        );
         if matches!(name, "compare" | "compare-cloud") {
             for key in
                 ["gemma-4-31b", "anthropic/claude-sonnet-5-5"].into_iter().take(if name == "compare" { 1 } else { 2 })
@@ -1346,8 +1713,10 @@ impl Tasuke {
             _ => {}
         }
         for c in all {
-            let id = t.add_conversation(c.at, c.act, false, false, false, c.desktop);
+            let id = t.add_conversation(c.at, c.act, PermissionMode::Manual, false, false, c.desktop);
+            let choice = t.models.current_choice();
             let conv = t.conversation_mut(id).expect("just added");
+            conv.turn_model = choice;
             conv.title = c.title.to_owned();
             conv.transcript.user(c.text, c.at);
             let mut player = Player::new(c.script);
@@ -1356,7 +1725,7 @@ impl Tasuke {
                 while let Some(d) = player.next_in() {
                     at += d.as_millis() as Millis;
                     if let Some(e) = player.advance() {
-                        conv.transcript.apply(e, at);
+                        conv.apply_event(e, at);
                     }
                 }
                 // Earlier conversations were answered Run; the latest two
@@ -1443,6 +1812,63 @@ impl Tasuke {
                 };
                 Page::Voice
             }
+            "machines" => {
+                t.machines = MachinesPanel {
+                    machines: fixture::remote_machines(),
+                    last_checked: Some(n),
+                    local_remote_enabled: false,
+                    local_port: 8739,
+                    ..MachinesPanel::default()
+                };
+                // Settled remote conversation on `sekka-5090`.
+                let settled_id = t.add_conversation(n - 2 * 3_600_000, true, PermissionMode::Manual, false, false, false);
+                let (settled_transcript, _) = fixture::remote_session_replay("rem-s1", n);
+                if let Some(conv) = t.conversation_mut(settled_id) {
+                    conv.title = "Is my graphics card running hot?".into();
+                    conv.project = Some("sekka".into());
+                    conv.transcript = settled_transcript;
+                    conv.remote = Some(RemoteConv {
+                        machine: "sekka-5090".into(),
+                        address: "100.85.67.110:8739".into(),
+                        session_id: Some("rem-s1".into()),
+                        model_label: Some("Gemma 4 31B".into()),
+                        starting: false,
+                        loading: false,
+                        disconnected: false,
+                    });
+                }
+                // Active remote conversation on `sekka-5090` waiting on an approval card.
+                let waiting_id = t.add_conversation(n - 45_000, true, PermissionMode::Manual, false, false, false);
+                if let Some(conv) = t.conversation_mut(waiting_id) {
+                    conv.title = "Clean up journal logs on 5090".into();
+                    conv.project = Some("infra".into());
+                    conv.transcript.user("Clean up journal logs on 5090", n - 45_000);
+                }
+                let mut waiting_player = Player::new(fixture::remote_cleanup());
+                let mut at = n - 45_000;
+                while let Some(d) = waiting_player.next_in() {
+                    at += d.as_millis() as Millis;
+                    if let Some(e) = waiting_player.advance()
+                        && let Some(conv) = t.conversation_mut(waiting_id)
+                    {
+                        conv.apply_event(e, at);
+                    }
+                }
+                if let Some(conv) = t.conversation_mut(waiting_id) {
+                    conv.updated = at.min(n);
+                    conv.turn = Some(Turn::Script(waiting_player));
+                    conv.remote = Some(RemoteConv {
+                        machine: "sekka-5090".into(),
+                        address: "100.85.67.110:8739".into(),
+                        session_id: Some("rem-s2".into()),
+                        model_label: Some("Gemma 4 31B".into()),
+                        starting: false,
+                        loading: false,
+                        disconnected: false,
+                    });
+                }
+                Page::Machines
+            }
             _ => Page::Conversation(t.new_conversation_id()),
         };
         // Pending fixtures stay busy (their turns wait on a card): the
@@ -1521,6 +1947,7 @@ impl Tasuke {
     pub fn live() -> Tasuke {
         let env = crate::live::Env::new();
         let mut t = Tasuke::empty(Backend::Live(env), Clock::system(), false);
+        t.build = Some(crate::build_info::BuildInfo::running());
         crate::live::load(&mut t);
         t
     }
@@ -1538,6 +1965,9 @@ impl Tasuke {
     }
 
     pub fn is_voice_target(&self, c: &Conversation) -> bool {
+        if c.is_remote() {
+            return false;
+        }
         let Some(pinned) = self.voice.voice_session.as_deref() else {
             return false;
         };
@@ -1549,6 +1979,9 @@ impl Tasuke {
     }
 
     pub fn can_pin_for_voice(&self, c: &Conversation) -> bool {
+        if c.is_remote() {
+            return false;
+        }
         match &self.backend {
             Backend::Fixture => !c.is_empty(),
             #[cfg(feature = "live")]
@@ -1564,14 +1997,14 @@ impl Tasuke {
         &mut self,
         at: Millis,
         act: bool,
-        auto_approve: bool,
+        permission_mode: PermissionMode,
         screen_vision: bool,
         clipboard: bool,
         desktop: bool,
     ) -> ConvId {
         self.next_id += 1;
         let id = ConvId(self.next_id);
-        self.conversations.push(Conversation::new(id, at, act, auto_approve, screen_vision, clipboard, desktop));
+        self.conversations.push(Conversation::new(id, at, act, permission_mode, screen_vision, clipboard, desktop));
         id
     }
 
@@ -1581,32 +2014,104 @@ impl Tasuke {
         self.conversations.iter().any(|c| c.turn.is_some() && !c.needs_you())
     }
 
+    pub(crate) fn chat_defaults(&self) -> ChatPermissions {
+        self.tools_panel.chat_defaults.unwrap_or(ChatPermissions {
+            act: self.tools_panel.act_default,
+            mode: self.tools_panel.permission_mode_default,
+            screen: !self.backend.is_fixture(),
+            clipboard: self.tools_panel.clipboard_default,
+            desktop: self.tools_panel.desktop_default,
+        })
+    }
+
+    fn apply_chat_permission(&mut self, id: ConvId, change: PermissionChange) {
+        let mut touched = false;
+        let mut is_remote = false;
+        if let Some(c) = self.conversation_mut(id) {
+            touched = true;
+            is_remote = c.is_remote();
+            let mut mode_changed = false;
+            match change {
+                PermissionChange::Mode { act, mode } => {
+                    c.act = act;
+                    let clamped = if is_remote && mode == PermissionMode::Bypass {
+                        PermissionMode::Auto
+                    } else {
+                        mode
+                    };
+                    c.permission_mode = if act { clamped } else { PermissionMode::Manual };
+                    c.auto_approve = c.act && c.permission_mode != PermissionMode::Manual;
+                    mode_changed = true;
+                }
+                PermissionChange::Screen(on) if !is_remote => c.screen_vision = on,
+                PermissionChange::Clipboard(on) if !is_remote => c.clipboard = on,
+                PermissionChange::Desktop(on) if !is_remote => c.desktop = on,
+                PermissionChange::Screen(_) | PermissionChange::Clipboard(_) | PermissionChange::Desktop(_) => {}
+            }
+            if mode_changed {
+                c.sync_command_mode();
+            }
+        }
+        // Remote chats clamp Bypass->Auto, keep desktop/screen/clipboard off, and
+        // never overwrite the user's local chat defaults.
+        if !touched || is_remote {
+            return;
+        }
+        let mut next = self.chat_defaults();
+        match change {
+            PermissionChange::Mode { act, mode } => {
+                next.act = act;
+                next.mode = if act { mode } else { PermissionMode::Manual };
+            }
+            PermissionChange::Screen(on) => next.screen = on,
+            PermissionChange::Clipboard(on) => next.clipboard = on,
+            PermissionChange::Desktop(on) => next.desktop = on,
+        }
+        self.tools_panel.chat_default_error = None;
+        if self.tools_panel.chat_defaults == Some(next) {
+            return;
+        }
+        let result = match &self.backend {
+            Backend::Fixture => Ok(()),
+            #[cfg(feature = "live")]
+            Backend::Live(env) => crate::live::save_chat_permissions(env, Some(next)),
+        };
+        match result {
+            Ok(()) => self.tools_panel.chat_defaults = Some(next),
+            Err(e) => self.tools_panel.chat_default_error = Some(e),
+        }
+    }
+
+    fn add_new_chat(&mut self) -> ConvId {
+        let p = self.chat_defaults();
+        self.add_conversation(self.now(), p.act, p.mode, p.screen, p.clipboard, p.desktop)
+    }
+
     /// The empty conversation New shows: the one there is, or a new one.
     pub(crate) fn new_conversation_id(&mut self) -> ConvId {
         let default_project = self.default_new_conversation_project();
-        if let Some(existing_id) =
-            self.conversations.iter().rev().find(|c| c.is_empty() && c.turn.is_none()).map(|c| c.id)
+        let defaults = self.chat_defaults();
+        if let Some(existing_id) = self
+            .conversations
+            .iter()
+            .rev()
+            .find(|c| c.is_empty() && c.turn.is_none() && !c.daemon_running && c.remote.is_none())
+            .map(|c| c.id)
         {
             let last_rev = self.last_project_rev;
             if let Some(c) = self.conversation_mut(existing_id)
                 && c.draft.text().trim().is_empty()
-                && c.project_set_rev.is_none_or(|rev| rev < last_rev)
+                && c.draft_attachments.is_empty()
             {
-                c.project = default_project;
-                c.project_set_rev = None;
+                c.set_permissions(defaults);
+                if c.project_set_rev.is_none_or(|rev| rev < last_rev) {
+                    c.project = default_project;
+                    c.project_set_rev = None;
+                }
             }
             return existing_id;
         }
-        let default_vision = !self.backend.is_fixture();
-        let default_clipboard = self.tools_panel.clipboard_default;
-        let default_auto = self.tools_panel.auto_approve_default;
-        let (act, screen_vision, desktop) = self
-            .recent()
-            .first()
-            .map(|c| (c.act || default_auto, c.screen_vision, c.desktop))
-            .unwrap_or((true, default_vision, false));
-        let now = self.now();
-        let id = self.add_conversation(now, act, default_auto, screen_vision, default_clipboard, desktop);
+        let id = self.add_new_chat();
         if let Some(c) = self.conversation_mut(id) {
             c.project = default_project;
         }
@@ -1619,6 +2124,46 @@ impl Tasuke {
 
     pub fn conversation_mut(&mut self, id: ConvId) -> Option<&mut Conversation> {
         self.conversations.iter_mut().find(|c| c.id == id)
+    }
+
+    fn start_group_chat(&mut self, project: Option<String>, cx: &mut Cx<Msg>) {
+        self.project_picker = None;
+        self.set_group_collapsed(project.clone().unwrap_or_default(), false);
+        if let Some(pid) = &project {
+            self.record_last_project(pid);
+        }
+        let set_rev = self.last_project_rev;
+        let id = self.add_new_chat();
+        if let Some(c) = self.conversation_mut(id) {
+            c.project = project;
+            c.project_set_rev = Some(set_rev);
+        }
+        self.page = Page::Conversation(id);
+        cx.focus("composer");
+    }
+
+    fn set_group_collapsed(&mut self, key: String, collapsed: bool) {
+        let changed =
+            if collapsed { self.collapsed_projects.insert(key) } else { self.collapsed_projects.remove(&key) };
+        if !changed {
+            return;
+        }
+        #[cfg(feature = "live")]
+        if let Backend::Live(env) = &self.backend {
+            self.sidebar_error = crate::live::save_collapsed_projects(env, &self.collapsed_projects).err();
+        }
+    }
+
+    fn reveal_group(&mut self, id: ConvId) {
+        if !self.collapsed_projects.is_empty()
+            && let Some(c) = self.conversation(id)
+        {
+            let key = match &c.remote {
+                Some(r) => format!("machine:{}", r.machine),
+                None => c.project.clone().unwrap_or_default(),
+            };
+            self.set_group_collapsed(key, false);
+        }
     }
 
     /// The conversations with something in them, the most recent first.
@@ -1820,6 +2365,7 @@ impl Tasuke {
         for c in &mut self.conversations {
             if c.is_empty()
                 && c.turn.is_none()
+                && c.remote.is_none()
                 && c.draft.text().trim().is_empty()
                 && c.project_set_rev.is_none()
             {
@@ -1844,14 +2390,32 @@ impl Tasuke {
 
     fn want_thumbs(&mut self, cx: &mut Cx<Msg>) {
         let mut paths: Vec<PathBuf> = std::mem::take(&mut self.wanted);
+        let mut push_path = |p: PathBuf| {
+            if !self.thumbs.contains_key(&p) && !paths.contains(&p) {
+                paths.push(p);
+            }
+        };
         for c in &self.conversations {
+            for att in &c.draft_attachments {
+                if att.is_image() {
+                    push_path(att.path.clone());
+                }
+            }
             for i in &c.transcript.items {
-                if let crate::transcript::Body::Tool(t) = &i.body
-                    && let Some(p) = t.output.as_ref().and_then(|o| o.image.clone())
-                    && !self.thumbs.contains_key(&p)
-                    && !paths.contains(&p)
-                {
-                    paths.push(p);
+                match &i.body {
+                    crate::transcript::Body::Tool(t) => {
+                        if let Some(p) = t.output.as_ref().and_then(|o| o.image.clone()) {
+                            push_path(p);
+                        }
+                    }
+                    crate::transcript::Body::User { attachments, .. } => {
+                        for att in attachments {
+                            if att.is_image() {
+                                push_path(att.path.clone());
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
@@ -1879,7 +2443,11 @@ impl Tasuke {
         // it's loaded.
         let mut answering = false;
         let mut starting = false;
+        let mut tps = None;
         for e in events {
+            if let Event::TurnFinished { decode_tps, .. } = &e {
+                tps = *decode_tps;
+            }
             if let Event::Notice { text, .. } = &e
                 && text.starts_with("Starting the model server")
             {
@@ -1887,25 +2455,29 @@ impl Tasuke {
             }
             if matches!(e, Event::TurnFinished { .. } | Event::Error { .. }) {
                 finished = true;
+                c.unseen_reply = matches!(e, Event::TurnFinished { reason: crate::agent::FinishReason::Done, .. });
             }
             if matches!(e, Event::ReasoningDelta { .. } | Event::TextDelta { .. } | Event::ToolCall { .. }) {
                 answering = true;
             }
-            c.transcript.apply(e, now);
+            c.apply_event(e, now);
         }
         c.updated = now;
         let memory_changed = std::mem::take(&mut c.transcript.memory_changed);
-        let tps = c.transcript.decode_tps;
+        let turn_model = c.turn_model.clone();
+        let gui_turn = c.turn.is_some();
         if finished {
             c.turn = None;
         }
-        if let Some(tps) = tps {
-            self.speed = Some(tps);
-        }
-        if (finished || answering) && self.chip.state == ModelState::Loading {
-            self.chip.state = ModelState::Ready;
-        } else if starting && !matches!(self.chip.state, ModelState::Missing) {
-            self.chip.state = ModelState::Loading;
+        if gui_turn && turn_model == self.models.current_choice() {
+            if let Some(tps) = tps {
+                self.speed = Some(tps);
+            }
+            if (finished || answering) && self.chip.state == ModelState::Loading {
+                self.chip.state = ModelState::Ready;
+            } else if starting && !matches!(self.chip.state, ModelState::Missing) {
+                self.chip.state = ModelState::Loading;
+            }
         }
         if memory_changed {
             self.reload_notes(cx);
@@ -1949,7 +2521,7 @@ impl Tasuke {
         if let Backend::Live(env) = &self.backend
             && let Err(e) = crate::live::save_tools(
                 env,
-                self.tools_panel.auto_approve_default,
+                self.tools_panel.permission_mode_default,
                 self.tools_panel.clipboard_default,
                 &self.tools_panel.config,
             )
@@ -1962,7 +2534,7 @@ impl Tasuke {
         let stuck: Vec<(ConvId, bool)> = self
             .conversations
             .iter()
-            .filter(|c| c.daemon_running)
+            .filter(|c| c.daemon_running && c.remote.is_none())
             .map(|c| (c.id, c.turn.is_none() && c.transcript.busy))
             .collect();
         for (id, was_busy) in stuck {
@@ -1978,6 +2550,7 @@ impl Tasuke {
                             text: "Background service stopped before this reply finished.".into(),
                         },
                         Event::TurnFinished {
+                            resolved_model: None,
                             reason: crate::agent::FinishReason::Cancelled,
                             usage: crate::agent::Usage::default(),
                             decode_tps: None,
@@ -2041,6 +2614,7 @@ impl Tasuke {
                     format!("Added Anthropic MCP server {label:?}.")
                 });
             }
+            CloudProvider::Google => {}
         }
         self.save_tools();
     }
@@ -2164,12 +2738,71 @@ impl Tasuke {
         }
     }
 
-    fn send(&mut self, id: ConvId, text: String, cx: &mut Cx<Msg>) {
+    fn send(&mut self, id: ConvId, text: String, attachments: Vec<Attachment>, cx: &mut Cx<Msg>) {
         let text = text.trim().to_owned();
-        if text.is_empty() {
+        if text.is_empty() && attachments.is_empty() {
             return;
         }
         let now = self.now();
+        let remote = self.conversation(id).and_then(|c| c.remote.clone());
+        if let Some(r) = remote {
+            let tools_only = self.machines.by_name(&r.machine).is_some_and(|m| m.reachable && !m.has_model);
+            let mut drop_notice = None;
+            if !attachments.is_empty() {
+                if text.is_empty() {
+                    if let Some(c) = self.conversation_mut(id) {
+                        c.draft_notice = Some("File attachments aren't sent to remote machines yet.".into());
+                    }
+                    return;
+                }
+                drop_notice =
+                    Some("File attachments aren't sent to remote machines yet; sent your message without them.".into());
+            }
+            {
+                let Some(c) = self.conversation_mut(id) else { return };
+                if c.turn.is_some() || c.daemon_running || c.transcript.busy {
+                    return;
+                }
+                if c.title.is_empty() {
+                    c.title = suggested_title_or_short(&text);
+                }
+                c.transcript.user(&text, now);
+                c.turn_model = None;
+                c.draft = EditorContent::new("");
+                c.draft_attachments.clear();
+                c.draft_notice = drop_notice;
+                c.sent += 1;
+                c.updated = now;
+            }
+            if tools_only {
+                if let Some(c) = self.conversation_mut(id) {
+                    c.transcript.apply(
+                        Event::Notice {
+                            level: Level::Warning,
+                            text: format!(
+                                "{} has no model configured. Use a local conversation to run fleet tools on {} instead.",
+                                r.machine, r.machine
+                            ),
+                        },
+                        now,
+                    );
+                }
+                return;
+            }
+            match &self.backend {
+                Backend::Fixture => {
+                    let p = Player::new(fixture::script_for(&text));
+                    if let Some(c) = self.conversation_mut(id) {
+                        c.turn = Some(Turn::Script(p));
+                    }
+                    self.schedule(id, cx);
+                }
+                #[cfg(feature = "live")]
+                Backend::Live(_) => crate::live::start_remote(self, id, &text, cx),
+            }
+            return;
+        }
+
         let fixture = self.backend.is_fixture();
         let missing = self.chip.state == ModelState::Missing && !fixture;
         let no_account = match self.chip.state {
@@ -2177,24 +2810,40 @@ impl Tasuke {
             _ => None,
         };
         let active_project = {
+            let choice = self.models.current_choice();
             let Some(c) = self.conversation_mut(id) else { return };
             if c.turn.is_some() || c.daemon_running || c.transcript.busy {
                 return;
             }
             if c.title.is_empty() {
-                c.title = title_of(&text);
+                c.title = if !text.is_empty() {
+                    suggested_title_or_short(&text)
+                } else if let Some(first) = attachments.first() {
+                    let prefix = if first.is_image() { "Photo" } else { "Attached" };
+                    if attachments.len() == 1 {
+                        title_of(&format!("{prefix}: {}", first.name))
+                    } else {
+                        title_of(&format!("{prefix}: {} (+{} more)", first.name, attachments.len() - 1))
+                    }
+                } else {
+                    String::new()
+                };
             }
             // The composer moves from the middle of the first page to the
             // window's foot: the next words still go to it.
             if c.is_empty() {
                 cx.focus("composer");
             }
-            c.transcript.user(&text, now);
+            c.transcript.user_with_attachments(&text, attachments.clone(), now);
+            c.turn_model = choice;
             c.draft = EditorContent::new("");
+            c.draft_attachments.clear();
+            c.draft_notice = None;
             c.sent += 1;
             c.updated = now;
             c.project.clone()
         };
+        self.want_thumbs(cx);
         if let Some(pid) = active_project {
             self.record_last_project(&pid);
         }
@@ -2236,7 +2885,7 @@ impl Tasuke {
                 self.schedule(id, cx);
             }
             #[cfg(feature = "live")]
-            Backend::Live(_) => crate::live::start(self, id, &text, cx),
+            Backend::Live(_) => crate::live::start(self, id, &text, &attachments, cx),
         }
     }
 
@@ -2309,38 +2958,11 @@ impl Tasuke {
     }
 
     fn use_model(&mut self, id: ModelId) {
-        let name = self.models.catalog.get(&id).map(|e| e.name.clone()).unwrap_or_else(|| id.0.clone());
-        if self.chip.name != name {
-            // The last turn's speed was another model's.
-            self.speed = None;
-        }
-        self.chip = Chip { name, state: ModelState::Asleep };
-        #[cfg(feature = "live")]
-        if let Backend::Live(env) = &self.backend {
-            crate::live::save_model(env, &id);
-        }
-        self.models.in_use = Some(id);
-        self.models.cloud = None;
+        self.select_model(ModelChoice::Local(id));
     }
 
-    /// Make a cloud model Tasuke's, through the person's account.
     pub(crate) fn use_cloud(&mut self, r: CloudModelRef) {
-        let name = self.models.cloud_name(&r);
-        if self.chip.name != name {
-            self.speed = None;
-        }
-        let state = if self.models.account(r.provider).connected() {
-            ModelState::Cloud(r.provider)
-        } else {
-            ModelState::NoAccount(r.provider)
-        };
-        self.chip = Chip { name, state };
-        #[cfg(feature = "live")]
-        if let Backend::Live(env) = &self.backend {
-            crate::live::save_cloud(env, &r);
-        }
-        self.models.in_use = None;
-        self.models.cloud = Some(r);
+        self.select_model(ModelChoice::Cloud(r));
     }
 
     /// The chip, after an account came or went.
@@ -2421,7 +3043,18 @@ impl Program for Tasuke {
     type Msg = Msg;
 
     fn info(&self) -> AppInfo {
-        AppInfo::new(APP_ID, "Tasuke", "Assistant").icon(Icon::MessageSquare)
+        // Aizome focuses a running window by ID before spawning a launcher.
+        // Keep the development shortcut independent of the installed app.
+        let (id, name) = if self.build.as_ref().is_some_and(|b| b.development()) {
+            ("org.aizome.TasukeDev", "Tasuke Dev")
+        } else {
+            (APP_ID, "Tasuke")
+        };
+        let info = AppInfo::new(id, name, "Assistant").icon(Icon::MessageSquare);
+        match &self.build {
+            Some(build) => info.version(build.version.clone()),
+            None => info,
+        }
     }
 
     fn launched(&mut self, cx: &mut Cx<Msg>) {
@@ -2454,15 +3087,23 @@ impl Program for Tasuke {
             Page::Conversation(id) => Some(id),
             _ => None,
         };
-        let busy = current.and_then(|id| self.conversation(id)).is_some_and(|c| c.turn.is_some() || c.daemon_running);
+        let conv = current.and_then(|id| self.conversation(id));
+        let busy = conv.is_some_and(|c| c.turn.is_some() || c.daemon_running);
+        let is_remote = conv.is_some_and(Conversation::is_remote);
         let mut file = Menu::new("File")
             .item(MenuItem::new("New conversation", Msg::NewConversation).shortcut(Shortcut::cmd('N')));
         if let Some(id) = current {
-            if !self.projects.is_empty() {
-                file = file.item(
-                    MenuItem::new("Switch project…", Msg::ProjectPickerOpen(ProjectPickerTarget::Conversation(id)))
-                        .shortcut(Shortcut::cmd('K')),
-                );
+            file = file.item(MenuItem::new("Switch Machine…", Msg::MachinePickerOpen(id)).shortcut(Shortcut::cmd('E').shift()));
+            if !is_remote {
+                file = file.item(MenuItem::new("Switch Model…", Msg::ModelPickerOpen).shortcut(Shortcut::cmd('M').shift()));
+                file =
+                    file.item(MenuItem::new("Attach Photos or Files…", Msg::AttachPick(id)).shortcut(Shortcut::cmd('O')));
+                if !self.projects.is_empty() {
+                    file = file.item(
+                        MenuItem::new("Switch Project…", Msg::ProjectPickerOpen(ProjectPickerTarget::Conversation(id)))
+                            .shortcut(Shortcut::cmd('K')),
+                    );
+                }
             }
             file =
                 file.separator().item(MenuItem::new("Stop", Msg::Stop(id)).shortcut(Shortcut::cmd('.')).enabled(busy));
@@ -2485,21 +3126,28 @@ impl Program for Tasuke {
         }
         // ❖⇧3 to ❖⇧5 are the desktop's, for screenshots.
         let go = Menu::new("Go")
-            .item(MenuItem::new("Settings", Msg::Show(Page::Models)).shortcut(Shortcut::cmd(',')))
-            .separator()
-            .item(MenuItem::new("Model", Msg::Show(Page::Models)).shortcut(Shortcut::cmd('1')))
-            .item(MenuItem::new("Prompt", Msg::Show(Page::Prompt)).shortcut(Shortcut::cmd('2')))
-            .item(MenuItem::new("Voice", Msg::Show(Page::Voice)).shortcut(Shortcut::cmd('3')))
-            .item(MenuItem::new("Permissions", Msg::Show(Page::Tools)).shortcut(Shortcut::cmd('4')))
-            .item(MenuItem::new("Projects", Msg::Show(Page::Projects)).shortcut(Shortcut::cmd('5')))
-            .item(MenuItem::new("Memory", Msg::Show(Page::Memory)).shortcut(Shortcut::cmd('6')))
-            .separator()
-            .item(MenuItem::new("Compare Models", Msg::Show(Page::Compare)).shortcut(Shortcut::cmd('7')));
+            .item(MenuItem::new("Projects", Msg::Show(Page::Projects)).shortcut(Shortcut::cmd('0').shift()))
+            .item(MenuItem::new("Machines", Msg::Show(Page::Machines)).shortcut(Shortcut::cmd('6').shift()))
+            .item(MenuItem::new("Models", Msg::Show(Page::Models)).shortcut(Shortcut::cmd('1').shift()))
+            .item(MenuItem::new("Voice & HUD", Msg::Show(Page::Voice)).shortcut(Shortcut::cmd('2').shift()))
+            .item(MenuItem::new("Memory", Msg::Show(Page::Memory)).shortcut(Shortcut::cmd('3').shift()))
+            .item(MenuItem::new("Compare Models", Msg::Show(Page::Compare)).shortcut(Shortcut::cmd('4').shift()))
+            .item(MenuItem::new("Tools", Msg::Show(Page::Tools)).shortcut(Shortcut::cmd('5').shift()))
+            .item(MenuItem::new("Prompt", Msg::Show(Page::Prompt)).shortcut(Shortcut::cmd('7').shift()));
         MenuBar::standard(&self.info()).with_file_menu(file).with_menu(go)
     }
 
     fn update(&mut self, msg: Msg, cx: &mut Cx<Msg>) {
+        let page = self.page;
         self.handle(msg, cx);
+        if page != self.page || self.project_picker.is_some() || self.connect.is_some() {
+            self.composer_panel = None;
+        }
+        if let Page::Conversation(id) = self.page
+            && let Some(c) = self.conversation_mut(id)
+        {
+            c.unseen_reply = false;
+        }
         let title = self.window_title();
         if title != self.title
             && let Some(w) = self.window
@@ -2531,25 +3179,35 @@ impl Tasuke {
         let page = match (self.first_run.is_some(), self.page) {
             (true, _) => None,
             (_, Page::Projects) => Some("Projects".to_owned()),
-            (_, Page::Models) => Some("Model".to_owned()),
-            (_, Page::Voice) => Some("Voice".to_owned()),
+            (_, Page::Machines) => Some("Machines".to_owned()),
+            (_, Page::Models) => Some("Models".to_owned()),
+            (_, Page::Voice) => Some("Voice & HUD".to_owned()),
             (_, Page::Memory) => Some("Memory".to_owned()),
             (_, Page::Prompt) => Some("System Prompt".to_owned()),
             (_, Page::Backup) => Some("A Backup of the Memory".to_owned()),
             (_, Page::Table) => self.looking.table.as_ref().map(|t| t.name.clone()),
             (_, Page::Tools) => Some("Permissions".to_owned()),
             (_, Page::Compare) => Some("Compare Models".to_owned()),
-            (_, Page::Conversation(id)) => self.conversation(id).map(|c| c.title.clone()).filter(|t| !t.is_empty()),
+            (_, Page::Conversation(id)) => self.conversation(id).and_then(|c| {
+                if !c.title.is_empty() {
+                    Some(c.title.clone())
+                } else {
+                    c.remote.as_ref().map(|r| format!("On {}", r.machine))
+                }
+            }),
         };
+        let name = if self.build.as_ref().is_some_and(|b| b.development()) { "Tasuke DEV" } else { "Tasuke" };
         match page {
-            Some(p) => format!("{p} — Tasuke"),
-            None => "Tasuke".to_owned(),
+            Some(p) => format!("{p} — {name}"),
+            None => name.to_owned(),
         }
     }
 
     fn handle(&mut self, msg: Msg, cx: &mut Cx<Msg>) {
         match msg {
             Msg::Show(page) => {
+                self.composer_panel = None;
+                self.models.show_origins = false;
                 self.project_picker = None;
                 self.composer_menu = None;
                 if page != Page::Voice {
@@ -2567,17 +3225,74 @@ impl Tasuke {
                     self.read_prompt(cx);
                 }
                 if let Page::Conversation(cid) = page {
-                    if let Some(pid) = self.conversation(cid).and_then(|c| c.project.clone()) {
+                    if self.conversation(cid).is_some_and(|c| !c.is_busy() && !c.needs_you()) {
+                        self.reveal_group(cid);
+                    }
+                    if let Some(pid) = self
+                        .conversation(cid)
+                        .filter(|c| !c.is_remote())
+                        .and_then(|c| c.project.clone())
+                    {
                         self.record_last_project(&pid);
                     }
                     cx.focus("composer");
                 }
                 #[cfg(feature = "live")]
-                if page == Page::Voice && matches!(self.backend, Backend::Live(_)) {
-                    cx.spawn(|| Msg::VoiceStatusPolled(Box::new(crate::live::poll_voice())));
+                if let Backend::Live(env) = &self.backend {
+                    if page == Page::Voice {
+                        cx.spawn(|| Msg::VoiceStatusPolled(Box::new(crate::live::poll_voice())));
+                    } else if page == Page::Machines && !self.machines.loading {
+                        let stale = self
+                            .machines
+                            .last_checked
+                            .is_none_or(|t| self.now().saturating_sub(t) >= 15_000);
+                        if stale {
+                            self.machines.loading = true;
+                            self.machines.error = None;
+                            let paths = env.paths.clone();
+                            cx.spawn(move || Msg::MachinesLoaded(crate::live::probe_machines(&paths)));
+                        }
+                    }
                 }
             }
+            Msg::Rename(id) => {
+                if self.conversation(id).is_some_and(Conversation::is_remote) {
+                    return;
+                }
+                self.reveal_group(id);
+                if let Some(c) = self.conversation(id) {
+                    self.rename_draft = c.title.clone();
+                    self.renaming = Some(id);
+                    self.rename_error = None;
+                    cx.focus("rename-session");
+                }
+            }
+            Msg::RenameDraft(value) => {
+                self.rename_draft = value;
+                self.rename_error = None;
+            }
+            Msg::RenameCancel => self.renaming = None,
+            Msg::RenameSave => {
+                let Some(id) = self.renaming else { return };
+                let name = self.rename_draft.trim().to_owned();
+                if name.is_empty() || name.contains(char::is_control) || name.chars().count() > 100 {
+                    self.rename_error = Some("Use 1–100 characters on one line.".into());
+                    return;
+                }
+                if let Some(c) = self.conversation_mut(id) {
+                    #[cfg(feature = "live")]
+                    if let Some(session) = c.session.as_mut()
+                        && let Err(e) = session.rename(&name)
+                    {
+                        self.rename_error = Some(format!("Couldn't save: {e}"));
+                        return;
+                    }
+                    c.title = name;
+                }
+                self.renaming = None;
+            }
             Msg::NewConversation => {
+                self.composer_panel = None;
                 self.project_picker = None;
                 self.composer_menu = None;
                 let id = self.new_conversation_id();
@@ -2587,17 +3302,172 @@ impl Tasuke {
             Msg::Edit(id, action) => {
                 if let Some(c) = self.conversation_mut(id) {
                     c.draft.perform(action);
+                    c.draft_notice = None;
+                }
+            }
+            Msg::Paste(id, plain_only) => {
+                let read = cx.clipboard_read();
+                cx.spawn(move || Msg::PasteReady(id, attachments::read_clipboard_paste(&read, plain_only)));
+            }
+            Msg::PasteReady(id, outcome) => {
+                let mut need_thumbs = false;
+                if let Some(c) = self.conversation_mut(id) {
+                    match outcome {
+                        PasteOutcome::Text(text) => {
+                            let current_text = c.draft.text();
+                            let sel = c.draft.selection();
+                            if let Some(edit) = crate::widgets::lists::paste_url_over_selection(&current_text, sel, &text) {
+                                let end = edit.range.start + edit.text.chars().count();
+                                c.draft.perform(EditorAction::Replace { range: edit.range, text: edit.text });
+                                if edit.selection != aizome_kit::editor::Selection::caret(end) {
+                                    c.draft.perform(EditorAction::Select(edit.selection));
+                                }
+                            } else {
+                                c.draft.perform(EditorAction::Paste(text));
+                            }
+                            c.draft_notice = None;
+                            cx.focus("composer");
+                        }
+                        PasteOutcome::Attachments { items, notice } => {
+                            if c.is_remote() {
+                                c.draft_notice =
+                                    Some("File attachments are only available in local conversations.".into());
+                            } else {
+                                for att in items {
+                                    if !c.draft_attachments.iter().any(|existing| existing.path == att.path) {
+                                        if att.is_image() {
+                                            need_thumbs = true;
+                                        }
+                                        c.draft_attachments.push(att);
+                                    }
+                                }
+                                c.draft_notice = notice;
+                                cx.focus("composer");
+                            }
+                        }
+                        PasteOutcome::Error(err) => {
+                            c.draft_notice = Some(err);
+                        }
+                        PasteOutcome::Empty => {}
+                    }
+                }
+                if need_thumbs {
+                    self.want_thumbs(cx);
+                }
+            }
+            Msg::Drop(id, dropped) => {
+                let paths = attachments::parse_file_urls(&dropped.urls);
+                if !paths.is_empty() {
+                    if self.conversation(id).is_some_and(Conversation::is_remote) {
+                        if let Some(c) = self.conversation_mut(id) {
+                            c.draft_notice =
+                                Some("File attachments are only available in local conversations.".into());
+                        }
+                    } else {
+                        cx.spawn(move || {
+                            let (items, notice) = attachments::attachments_from_paths(paths);
+                            if !items.is_empty() {
+                                Msg::PasteReady(id, PasteOutcome::Attachments { items, notice })
+                            } else if let Some(msg) = notice {
+                                Msg::PasteReady(id, PasteOutcome::Error(msg))
+                            } else {
+                                Msg::PasteReady(id, PasteOutcome::Empty)
+                            }
+                        });
+                    }
+                } else if let Some(text) = dropped.text.filter(|t| !t.is_empty()) {
+                    if let Some(c) = self.conversation_mut(id) {
+                        c.draft.perform(EditorAction::Paste(text));
+                        c.draft_notice = None;
+                        cx.focus("composer");
+                    }
+                }
+            }
+            Msg::AttachPick(id) => {
+                if self.conversation(id).is_some_and(Conversation::is_remote) {
+                    if let Some(c) = self.conversation_mut(id) {
+                        c.draft_notice = Some("File attachments are only available in local conversations.".into());
+                    }
+                    return;
+                }
+                let initial = self
+                    .conversation(id)
+                    .and_then(|c| c.project.as_deref())
+                    .and_then(|pid| self.projects.iter().find(|p| p.id == pid))
+                    .and_then(|p| p.paths.first())
+                    .map(|p| PathBuf::from(&p.path));
+                match &self.backend {
+                    Backend::Fixture => {
+                        if let Some(c) = self.conversation_mut(id) {
+                            c.draft_notice = Some("Attach photos or files by pasting (❖V) or dropping them here.".into());
+                        }
+                    }
+                    #[cfg(feature = "live")]
+                    Backend::Live(_) => {
+                        cx.spawn(move || {
+                            let res = crate::live::pick_files_with_hako(
+                                initial,
+                                "Attach photos or files",
+                                "Attach",
+                            );
+                            Msg::AttachPicked(id, res)
+                        });
+                    }
+                }
+            }
+            Msg::AttachPicked(id, res) => match res {
+                Ok(paths) if paths.is_empty() => {}
+                Ok(paths) => {
+                    cx.spawn(move || {
+                        let (items, notice) = attachments::attachments_from_paths(paths);
+                        if !items.is_empty() {
+                            Msg::PasteReady(id, PasteOutcome::Attachments { items, notice })
+                        } else if let Some(msg) = notice {
+                            Msg::PasteReady(id, PasteOutcome::Error(msg))
+                        } else {
+                            Msg::PasteReady(id, PasteOutcome::Empty)
+                        }
+                    });
+                }
+                Err(e) => {
+                    if let Some(c) = self.conversation_mut(id) {
+                        c.draft_notice = Some(e);
+                    }
+                }
+            },
+            Msg::AttachRemove(id, idx) => {
+                if let Some(c) = self.conversation_mut(id)
+                    && idx < c.draft_attachments.len()
+                {
+                    let removed = c.draft_attachments.remove(idx);
+                    if removed.staged {
+                        let _ = std::fs::remove_file(&removed.path);
+                    }
+                }
+            }
+            Msg::DismissDraftNotice(id) => {
+                if let Some(c) = self.conversation_mut(id) {
+                    c.draft_notice = None;
                 }
             }
             Msg::Send(id) => {
-                let text = self.conversation(id).map(|c| c.draft.text()).unwrap_or_default();
-                self.send(id, text, cx);
+                let (text, atts) = self
+                    .conversation(id)
+                    .map(|c| (c.draft.text(), c.draft_attachments.clone()))
+                    .unwrap_or_default();
+                self.send(id, text, atts, cx);
             }
-            Msg::Suggest(id, text) => self.send(id, text, cx),
-            Msg::ComposerMenu(which) => self.composer_menu = which,
+            Msg::Suggest(id, text) => self.send(id, text, Vec::new(), cx),
+            Msg::ComposerMenu(which) => {
+                if which.is_some() {
+                    self.composer_panel = None;
+                }
+                self.composer_menu = which;
+            }
             Msg::ConversationSearch(words) => self.conversation_search = words,
             Msg::Stop(id) => {
                 let now = self.now();
+                let stream = self.stream.clone();
                 let Some(c) = self.conversation_mut(id) else { return };
                 match c.turn.as_mut() {
                     Some(Turn::Script(p)) => {
@@ -2610,17 +3480,37 @@ impl Tasuke {
                     #[cfg(feature = "live")]
                     Some(Turn::Live(l)) => l.cancel(),
                     None => {
-                        #[cfg(feature = "live")]
-                        if c.daemon_running
-                            && let Some(sid) = c.session.as_ref().map(|s| s.id().clone())
-                        {
-                            crate::live::daemon_cancel(sid);
+                        if let Some(r) = c.remote.as_mut() {
+                            if c.daemon_running {
+                                #[cfg(feature = "live")]
+                                if let Some(sid) = r.session_id.clone() {
+                                    crate::live::remote_cancel(id, r.address.clone(), sid, stream);
+                                } else {
+                                    r.starting = false;
+                                    c.daemon_running = false;
+                                }
+                                #[cfg(not(feature = "live"))]
+                                {
+                                    let _ = (r, stream);
+                                }
+                            }
+                        } else {
+                            #[cfg(feature = "live")]
+                            if c.daemon_running
+                                && let Some(sid) = c.session.as_ref().map(|s| s.id().clone())
+                            {
+                                crate::live::daemon_cancel(sid);
+                            }
                         }
                     }
                 }
             }
             Msg::Retry(id) => {
-                let Some(text) = self.conversation(id).and_then(|c| c.transcript.last_prompt()).map(str::to_owned)
+                let choice = self.models.current_choice();
+                let Some((text, atts)) = self
+                    .conversation(id)
+                    .and_then(|c| c.transcript.last_user())
+                    .map(|(t, a)| (t.to_owned(), a.to_vec()))
                 else {
                     return;
                 };
@@ -2629,8 +3519,43 @@ impl Tasuke {
                 if self.conversation(id).is_none_or(|c| c.turn.is_some() || c.daemon_running) {
                     return;
                 }
+                if let Some(r) = self.conversation(id).and_then(|c| c.remote.clone()) {
+                    if self.machines.by_name(&r.machine).is_some_and(|m| m.reachable && !m.has_model) {
+                        let now = self.now();
+                        if let Some(c) = self.conversation_mut(id) {
+                            c.transcript.apply(
+                                Event::Notice {
+                                    level: Level::Warning,
+                                    text: format!(
+                                        "{} has no model configured. Use a local conversation to run fleet tools on {} instead.",
+                                        r.machine, r.machine
+                                    ),
+                                },
+                                now,
+                            );
+                        }
+                        return;
+                    }
+                    if let Some(c) = self.conversation_mut(id) {
+                        c.turn_model = None;
+                    }
+                    match &self.backend {
+                        Backend::Fixture => {
+                            if let Some(c) = self.conversation_mut(id) {
+                                c.turn = Some(Turn::Script(Player::new(fixture::script_for(&text))));
+                            }
+                            self.schedule(id, cx);
+                        }
+                        #[cfg(feature = "live")]
+                        Backend::Live(_) => crate::live::start_remote(self, id, &text, cx),
+                    }
+                    return;
+                }
                 if let Some(pid) = self.conversation(id).and_then(|c| c.project.clone()) {
                     self.record_last_project(&pid);
+                }
+                if let Some(c) = self.conversation_mut(id) {
+                    c.turn_model = choice;
                 }
                 if self.chip.state == ModelState::Asleep || self.chip.state == ModelState::Off {
                     self.chip.state = ModelState::Loading;
@@ -2643,16 +3568,17 @@ impl Tasuke {
                         self.schedule(id, cx);
                     }
                     #[cfg(feature = "live")]
-                    Backend::Live(_) => crate::live::start(self, id, &text, cx),
+                    Backend::Live(_) => crate::live::start(self, id, &text, &atts, cx),
                 }
             }
             Msg::Decide(id, call, decision) => {
-                let (sent, active_project) = {
+                let stream = self.stream.clone();
+                let (sent, active_project, is_remote) = {
                     let Some(c) = self.conversation_mut(id) else { return };
                     let Some(sent) = c.transcript.decide(&call, decision) else { return };
-                    (sent, c.project.clone())
+                    (sent, c.project.clone(), c.is_remote())
                 };
-                if let Some(pid) = active_project {
+                if !is_remote && let Some(pid) = active_project {
                     self.record_last_project(&pid);
                 }
                 let Some(c) = self.conversation_mut(id) else { return };
@@ -2664,11 +3590,22 @@ impl Tasuke {
                     #[cfg(feature = "live")]
                     Some(Turn::Live(l)) => l.decide(&call, sent),
                     None => {
-                        #[cfg(feature = "live")]
-                        if c.daemon_running
-                            && let Some(sid) = c.session.as_ref().map(|s| s.id().clone())
-                        {
-                            crate::live::daemon_decide(sid, call, sent);
+                        if let Some(r) = c.remote.as_ref() {
+                            #[cfg(feature = "live")]
+                            if c.daemon_running
+                                && let Some(sid) = r.session_id.clone()
+                            {
+                                crate::live::remote_decide(id, r.address.clone(), sid, call, sent, stream);
+                            }
+                            #[cfg(not(feature = "live"))]
+                            let _ = (r, stream);
+                        } else {
+                            #[cfg(feature = "live")]
+                            if c.daemon_running
+                                && let Some(sid) = c.session.as_ref().map(|s| s.id().clone())
+                            {
+                                crate::live::daemon_decide(sid, call, sent);
+                            }
                         }
                     }
                 }
@@ -2686,54 +3623,84 @@ impl Tasuke {
                 }
             }
             Msg::Act(id, on) => {
-                if let Some(c) = self.conversation_mut(id) {
-                    c.act = on;
-                    if !on {
-                        c.auto_approve = false;
-                    }
-                }
+                let mode = if on {
+                    self.conversation(id).map_or(PermissionMode::Manual, |c| c.permission_mode)
+                } else {
+                    PermissionMode::Manual
+                };
+                self.apply_chat_permission(id, PermissionChange::Mode { act: on, mode });
             }
             Msg::AutoApprove(id, on) => {
-                if let Some(c) = self.conversation_mut(id) {
-                    c.auto_approve = on;
-                    if on {
-                        c.act = true;
-                    }
+                let mode = if on { PermissionMode::Auto } else { PermissionMode::Manual };
+                let act = on || self.conversation(id).is_some_and(|c| c.act);
+                self.apply_chat_permission(id, PermissionChange::Mode { act, mode });
+            }
+            Msg::ModelPickerOpen => {
+                if self.first_run.is_some()
+                    || !matches!(self.page, Page::Conversation(id) if self.conversation(id).is_some_and(|c| !c.is_remote()))
+                {
+                    return;
+                }
+                self.project_picker = None;
+                self.composer_menu = None;
+                self.composer_panel = Some(ComposerPanel::Models(ModelPicker::default()));
+                cx.focus("model-picker-search");
+            }
+            Msg::PermissionsOpen(id) => {
+                if self.page != Page::Conversation(id) {
+                    return;
+                }
+                self.project_picker = None;
+                self.composer_menu = None;
+                self.composer_panel = Some(ComposerPanel::Permissions(id));
+                cx.focus("composer-mode");
+            }
+            Msg::ComposerPanelClose => self.close_composer_panel(cx),
+            Msg::ModelPickerQuery(query) => {
+                if let Some(ComposerPanel::Models(p)) = &mut self.composer_panel {
+                    p.query = query;
+                    p.highlighted = 0;
+                    p.hovered = None;
                 }
             }
+            Msg::ModelPickerMove(delta) => {
+                if let Some(ComposerPanel::Models(p)) = &mut self.composer_panel {
+                    let len = self.models.picker_rows(&p.query).len();
+                    p.highlighted = p.highlighted.saturating_add_signed(delta as isize).min(len.saturating_sub(1));
+                    p.hovered = None;
+                }
+            }
+            Msg::ModelPickerHover(row) => {
+                if let Some(ComposerPanel::Models(p)) = &mut self.composer_panel {
+                    p.hovered = row;
+                }
+            }
+            Msg::ModelPickerSubmit => {
+                if let Some(ComposerPanel::Models(p)) = &self.composer_panel
+                    && let Some(row) = self.models.picker_rows(&p.query).get(p.highlighted)
+                {
+                    self.pick_model(row.action.clone(), cx);
+                }
+            }
+            Msg::ModelPickerSelect(action) => self.pick_model(action, cx),
             Msg::CommandMode(id, mode) => {
                 self.composer_menu = None;
-                if let Some(c) = self.conversation_mut(id) {
-                    match mode {
-                        0 => {
-                            c.act = false;
-                            c.auto_approve = false;
-                        }
-                        2 => {
-                            c.act = true;
-                            c.auto_approve = true;
-                        }
-                        _ => {
-                            c.act = true;
-                            c.auto_approve = false;
-                        }
-                    }
-                }
+                let (act, permission_mode) = match mode {
+                    0 => (false, PermissionMode::Manual),
+                    2 => (true, PermissionMode::Auto),
+                    3 => (true, PermissionMode::Bypass),
+                    _ => (true, PermissionMode::Manual),
+                };
+                self.apply_chat_permission(id, PermissionChange::Mode { act, mode: permission_mode });
             }
             Msg::ScreenVision(id, on) => {
-                if let Some(c) = self.conversation_mut(id) {
-                    c.screen_vision = on;
-                }
+                self.apply_chat_permission(id, PermissionChange::Screen(on));
             }
             Msg::Clipboard(id, on) => {
-                if let Some(c) = self.conversation_mut(id) {
-                    c.clipboard = on;
-                }
+                self.apply_chat_permission(id, PermissionChange::Clipboard(on));
             }
             Msg::Desktop(id, on) => {
-                if let Some(c) = self.conversation_mut(id) {
-                    c.desktop = on;
-                }
+                self.apply_chat_permission(id, PermissionChange::Desktop(on));
             }
             Msg::Step(id, generation) => {
                 let Some(c) = self.conversation_mut(id) else { return };
@@ -2768,7 +3735,11 @@ impl Tasuke {
                 self.last_poll = Some(Instant::now());
                 let in_use = self.models.in_use.clone();
                 let installed = in_use.as_ref().is_some_and(|id| self.models.install(id) == Install::Installed);
-                let busy = self.conversations.iter().any(|c| c.turn.is_some() || c.daemon_running);
+                let current = self.models.current_choice();
+                let busy = self
+                    .conversations
+                    .iter()
+                    .any(|c| c.remote.is_none() && ((c.turn.is_some() && c.turn_model == current) || c.daemon_running));
                 // A cloud model's state is its account's, not the server's.
                 if self.models.cloud.is_none() {
                     self.chip.state = crate::server::chip_state(&p, in_use.as_ref(), installed, busy, self.chip.state);
@@ -2791,7 +3762,28 @@ impl Tasuke {
                 self.clear_daemon_turns(cx);
             }
             Msg::Copy(text) => cx.set_clipboard_text(&text),
+            Msg::CopyFile(path) => {
+                cx.spawn(move || Msg::ClipboardPrepared(attachments::prepare_file_clipboard(&path).map(PreparedClip)));
+            }
+            Msg::CopyImage(path) => {
+                cx.spawn(move || {
+                    Msg::ClipboardPrepared(attachments::prepare_image_clipboard(&path).map(PreparedClip))
+                });
+            }
+            Msg::ClipboardPrepared(res) => match res {
+                Ok(clip) => cx.set_prepared_clipboard(clip.0),
+                Err(e) => {
+                    if let Page::Conversation(id) = self.page
+                        && let Some(c) = self.conversation_mut(id)
+                    {
+                        c.draft_notice = Some(format!("Couldn't copy attachment: {e}"));
+                    }
+                }
+            },
             Msg::Tick => {
+                if let Some(build) = &mut self.build {
+                    build.check_for_replacement();
+                }
                 if !self.fixed_clock {
                     self.clock = Clock::system();
                 }
@@ -2802,7 +3794,18 @@ impl Tasuke {
                     self.first_run = Some(FirstRun::Recommend);
                 }
             }
+            Msg::BrowseModels(role) => {
+                self.models.browse_role = role;
+                self.models.show_origins = false;
+                self.models.expanded_model = None;
+            }
+            Msg::ShowHardware(show) => self.models.show_hardware = show,
+            Msg::ShowOrigins(show) => self.models.show_origins = show,
+            Msg::ToggleModel(id) => {
+                self.models.expanded_model = (self.models.expanded_model.as_ref() != Some(&id)).then_some(id);
+            }
             Msg::HideOrigin(origin, hide) => {
+                self.models.expanded_model = None;
                 let list = &mut self.models.prefs.exclude_lineage;
                 list.retain(|o| !o.eq_ignore_ascii_case(&origin));
                 if hide {
@@ -2991,6 +3994,90 @@ impl Tasuke {
                     Err(e) => c.step = ConnectStep::Editing { error: Some(e) },
                 }
             }
+            Msg::ConnectGoogleAcp => {
+                if self.connect.is_none() {
+                    self.open_connect(CloudProvider::Google, None, cx);
+                }
+                let Some(c) = self.connect.as_mut() else { return };
+                if matches!(c.step, ConnectStep::Checking | ConnectStep::WaitingBrowser) {
+                    return;
+                }
+                c.provider = CloudProvider::Google;
+                c.step = ConnectStep::WaitingBrowser;
+                c.auth_url = None;
+                let cancel = Arc::new(AtomicBool::new(false));
+                c.oauth_cancel = Some(cancel.clone());
+                match &self.backend {
+                    Backend::Fixture => cx.spawn(move || {
+                        std::thread::sleep(Duration::from_millis(400));
+                        Msg::ConnectGoogleAcpDone(Ok((
+                            "Antigravity ACP Server".into(),
+                            vec![CloudModelInfo {
+                                id: tasuke_models::acp::DEFAULT_MODEL_ID.into(),
+                                name: "Antigravity Default".into(),
+                                context: None,
+                            }],
+                        )))
+                    }),
+                    #[cfg(feature = "live")]
+                    Backend::Live(_) => {
+                        let stream = self.stream.clone();
+                        cx.spawn(move || {
+                            Msg::ConnectGoogleAcpDone(crate::live::connect_google_acp(cancel, stream))
+                        });
+                    }
+                }
+            }
+            Msg::ConnectGoogleAcpDone(result) => {
+                if let Some(c) = self.connect.as_mut() {
+                    c.auth_url = None;
+                }
+                if let Ok((agent_name, models)) = &result {
+                    self.models.set_account(
+                        CloudProvider::Google,
+                        Account::Acp {
+                            agent_name: agent_name.clone(),
+                            connected: true,
+                            binary_missing: false,
+                            error: None,
+                            models: models.clone(),
+                        },
+                    );
+                    self.models.google_models = models.clone();
+                    self.account_changed();
+                }
+                let Some(c) = self
+                    .connect
+                    .as_mut()
+                    .filter(|c| c.provider == CloudProvider::Google && c.step == ConnectStep::WaitingBrowser)
+                else {
+                    return;
+                };
+                c.oauth_cancel = None;
+                match result {
+                    Ok((_, models)) => {
+                        let names: Vec<String> = models.iter().take(6).map(|m| m.name.clone()).collect();
+                        c.step = ConnectStep::Connected { models: names };
+                        // What was to be used, or if it was only Antigravity's own choice
+                        // (its models weren't known yet), the first it lists now.
+                        if let Some(r) = c.then_use.as_mut() {
+                            if let Some(first) = models.first()
+                                && !models.iter().any(|m| m.id == r.id)
+                            {
+                                r.id = first.id.clone();
+                            }
+                            let r = r.clone();
+                            self.use_cloud(r);
+                            if self.first_run.is_some() {
+                                self.first_run = None;
+                                let id = self.new_conversation_id();
+                                self.page = Page::Conversation(id);
+                            }
+                        }
+                    }
+                    Err(e) => c.step = ConnectStep::Editing { error: Some(e) },
+                }
+            }
             Msg::ConnectChecked(p, result) => {
                 let hint = self.connect.as_ref().filter(|c| c.provider == p).and_then(|c| ApiKey::new(&c.key));
                 if result.is_ok() {
@@ -3045,6 +4132,9 @@ impl Tasuke {
                         cancel.store(true, Ordering::SeqCst);
                     }
                     cx.close_window(c.sheet);
+                    if matches!(self.page, Page::Conversation(_)) {
+                        cx.focus("composer");
+                    }
                 }
             }
             Msg::Disconnect(p) => {
@@ -3061,6 +4151,8 @@ impl Tasuke {
                         if p == CloudProvider::OpenAi {
                             self.models.openai_models.clear();
                             self.voice.openai_api_key_ready = false;
+                        } else if p == CloudProvider::Google {
+                            self.models.google_models.clear();
                         }
                     }
                 }
@@ -3094,8 +4186,23 @@ impl Tasuke {
                     list.iter().any(|(p, a)| *p == CloudProvider::OpenAi && a.connected());
                 self.voice.openai_api_key_ready =
                     list.iter().any(|(p, a)| *p == CloudProvider::OpenAi && a.has_api_key());
+                let mut google_models_update: Option<Vec<CloudModelInfo>> = None;
                 for (p, a) in list {
+                    if p == CloudProvider::Google {
+                        google_models_update = match &a {
+                            Account::Acp { connected: true, models, .. } => Some(models.clone()),
+                            _ => Some(Vec::new()),
+                        };
+                    }
                     self.models.set_account(p, a);
+                }
+                if let Some(models) = google_models_update {
+                    self.models.google_models = models;
+                    if let Some(r) = self.models.cloud.clone()
+                        && r.provider == CloudProvider::Google
+                    {
+                        self.chip.name = self.models.cloud_name(&r);
+                    }
                 }
                 self.account_changed();
                 #[cfg(feature = "live")]
@@ -3568,6 +4675,7 @@ impl Tasuke {
                     return;
                 }
                 self.projects.retain(|p| p.id != id);
+                self.set_group_collapsed(id.clone(), false);
                 let affected_convs: Vec<ConvId> = self
                     .conversations
                     .iter()
@@ -3600,27 +4708,12 @@ impl Tasuke {
                 self.project_notice = Some(format!("Removed project @{id}."));
                 self.reload_notes(cx);
             }
-            Msg::NewProjectConversation(project_id) => {
-                self.project_picker = None;
-                self.record_last_project(&project_id);
-                let set_rev = self.last_project_rev;
-                let default_vision = !self.backend.is_fixture();
-                let default_clipboard = self.tools_panel.clipboard_default;
-                let default_auto = self.tools_panel.auto_approve_default;
-                let (act, screen_vision, desktop) = self
-                    .recent()
-                    .first()
-                    .map(|c| (c.act || default_auto, c.screen_vision, c.desktop))
-                    .unwrap_or((true, default_vision, false));
-                let now = self.now();
-                let id = self.add_conversation(now, act, default_auto, screen_vision, default_clipboard, desktop);
-                if let Some(c) = self.conversation_mut(id) {
-                    c.project = Some(project_id);
-                    c.project_set_rev = Some(set_rev);
-                }
-                self.page = Page::Conversation(id);
-                cx.focus("composer");
+            Msg::ToggleProjectGroup(key) => {
+                let collapsed = self.collapsed_projects.contains(&key);
+                self.set_group_collapsed(key, !collapsed);
             }
+            Msg::NewUnassignedConversation => self.start_group_chat(None, cx),
+            Msg::NewProjectConversation(project_id) => self.start_group_chat(Some(project_id), cx),
             Msg::SetConversationProject(conv_id, project_id) => {
                 if let Some(pid) = project_id.as_deref() {
                     self.record_last_project(pid);
@@ -3630,12 +4723,20 @@ impl Tasuke {
                     c.project = project_id.clone();
                     c.project_set_rev = Some(set_rev);
                 }
+                if self.page == Page::Conversation(conv_id) {
+                    self.reveal_group(conv_id);
+                }
                 #[cfg(feature = "live")]
                 if let Backend::Live(_) = &self.backend {
                     crate::live::set_conversation_project(self, conv_id, project_id);
                 }
             }
             Msg::ProjectPickerOpen(target) => {
+                if let ProjectPickerTarget::Conversation(cid) = target
+                    && self.conversation(cid).is_some_and(Conversation::is_remote)
+                {
+                    return;
+                }
                 if self.project_picker.as_ref().is_some_and(|p| p.target == target) {
                     self.project_picker = None;
                 } else {
@@ -4181,12 +5282,35 @@ impl Tasuke {
                 },
             },
             Msg::ToolsSetDefaultAutoApprove(on) => {
+                let mode = if on { PermissionMode::Auto } else { PermissionMode::Manual };
+                self.tools_panel.act_default = true;
+                self.tools_panel.permission_mode_default = mode;
                 self.tools_panel.auto_approve_default = on;
                 self.tools_panel.notice = Some(if on {
-                    "Auto-approve enabled for new conversations and voice turns (existing chats keep their own switches)."
+                    "Auto permissions enabled for new conversations and push-to-talk turns (existing chats keep their own switches)."
                         .into()
                 } else {
-                    "Auto-approve disabled for new conversations and voice turns.".into()
+                    "Manual approve set for new conversations and push-to-talk turns.".into()
+                });
+                self.save_tools();
+            }
+            Msg::ToolsSetDefaultPermissionMode(mode) => {
+                self.tools_panel.act_default = true;
+                self.tools_panel.permission_mode_default = mode;
+                self.tools_panel.auto_approve_default = mode != PermissionMode::Manual;
+                self.tools_panel.notice = Some(match mode {
+                    PermissionMode::Manual => {
+                        "Manual approve set for new conversations and push-to-talk turns (existing chats keep their own switches)."
+                            .into()
+                    }
+                    PermissionMode::Auto => {
+                        "Auto permissions enabled for new conversations and push-to-talk turns (existing chats keep their own switches)."
+                            .into()
+                    }
+                    PermissionMode::Bypass => {
+                        "Bypass permissions enabled for new conversations and push-to-talk turns (passive wake-word and admin password prompts still apply)."
+                            .into()
+                    }
                 });
                 self.save_tools();
             }
@@ -4292,6 +5416,7 @@ impl Tasuke {
                         parse_csv_list(&self.tools_panel.anthropic_mcp_allowed),
                         "always".to_owned(),
                     ),
+                    CloudProvider::Google => return,
                 };
                 if label.is_empty() || url.is_empty() {
                     let who = if provider == CloudProvider::OpenAi { "OpenAI" } else { "Anthropic" };
@@ -4333,6 +5458,7 @@ impl Tasuke {
                     CloudProvider::Anthropic => {
                         self.tools_panel.config.anthropic.mcp_servers.retain(|s| s.label != label)
                     }
+                    CloudProvider::Google => {}
                 }
                 if !matches!(self.backend, Backend::Fixture) {
                     let lbl = label.clone();
@@ -4352,11 +5478,434 @@ impl Tasuke {
             Msg::ToolsConfirmReset => {
                 self.tools_panel.config.reset_defaults_keeping_mcp();
                 self.tools_panel.auto_approve_default = false;
+                self.tools_panel.permission_mode_default = PermissionMode::Manual;
+                self.tools_panel.chat_defaults = None;
                 self.tools_panel.confirm_reset = false;
                 self.tools_panel.sync_text_fields();
+                #[cfg(feature = "live")]
+                if let Backend::Live(env) = &self.backend {
+                    let _ = crate::live::save_chat_permissions(env, None);
+                }
                 self.tools_panel.notice =
                     Some("Restored default tool settings (your remote MCP servers were kept).".into());
                 self.save_tools();
+            }
+            Msg::ToolsResetChatDefaults => {
+                let result: Result<(), String> = match &self.backend {
+                    Backend::Fixture => Ok(()),
+                    #[cfg(feature = "live")]
+                    Backend::Live(env) => crate::live::save_chat_permissions(env, None),
+                };
+                match result {
+                    Ok(()) => {
+                        self.tools_panel.chat_defaults = None;
+                        self.tools_panel.chat_default_error = None;
+                        self.tools_panel.notice =
+                            Some("New window chats will follow the default permissions below until you change them in a chat.".into());
+                    }
+                    Err(e) => {
+                        self.tools_panel.chat_default_error = Some(e.clone());
+                        self.tools_panel.notice = Some(e);
+                    }
+                }
+            }
+            Msg::MachinesRefresh => {
+                self.machines.notice = None;
+                match &self.backend {
+                    Backend::Fixture => {
+                        self.machines.last_checked = Some(self.now());
+                        self.machines.notice = Some("Checked machines.".into());
+                    }
+                    #[cfg(feature = "live")]
+                    Backend::Live(_) => self.refresh_machines_if_live(cx),
+                }
+            }
+            Msg::MachinesLoaded(res) => {
+                self.machines.loading = false;
+                self.machines.last_checked = Some(self.now());
+                match res {
+                    Ok(mut snap) => {
+                        for m in &mut snap.machines {
+                            if let Some(prev) = self.machines.by_name(&m.name)
+                                && prev.address == m.address
+                            {
+                                m.subscribed = prev.subscribed;
+                            }
+                            for c in &mut self.conversations {
+                                if let Some(r) = &mut c.remote
+                                    && r.machine.eq_ignore_ascii_case(&m.name)
+                                {
+                                    r.address = m.address.clone();
+                                    if m.reachable {
+                                        r.disconnected = false;
+                                        if let Some(label) = m.model_display() {
+                                            r.model_label = Some(label);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        self.machines.machines = snap.machines;
+                        self.machines.local_remote_enabled = snap.local_remote_enabled;
+                        self.machines.local_port = snap.local_port;
+                        self.machines.error = None;
+                        #[cfg(feature = "live")]
+                        if matches!(self.backend, Backend::Live(_)) {
+                            crate::live::sync_peer_subscriptions(self);
+                        }
+                    }
+                    Err(e) => {
+                        self.machines.error = Some(e);
+                    }
+                }
+            }
+            Msg::NewRemoteConversation(machine) => {
+                self.composer_panel = None;
+                self.project_picker = None;
+                let Some(entry) = self.machines.by_name(&machine).cloned() else {
+                    self.machines.notice = Some(format!("Unknown machine {machine:?}."));
+                    return;
+                };
+                if !entry.can_host_chat() {
+                    self.machines.notice = Some(if entry.reachable {
+                        format!(
+                            "{} has no model configured. Use a local chat to run tools on {} instead.",
+                            entry.name, entry.name
+                        )
+                    } else {
+                        format!("{} isn't reachable right now.", entry.name)
+                    });
+                    return;
+                }
+                if let Some(existing) = self
+                    .conversations
+                    .iter()
+                    .rev()
+                    .find(|c| {
+                        c.is_empty()
+                            && !c.is_busy()
+                            && c.remote.as_ref().is_some_and(|r| r.machine.eq_ignore_ascii_case(&entry.name))
+                    })
+                    .map(|c| c.id)
+                {
+                    self.page = Page::Conversation(existing);
+                    cx.focus("composer");
+                    return;
+                }
+                let id = self.add_conversation(self.now(), true, PermissionMode::Manual, false, false, false);
+                let model_label = entry.model_display();
+                if let Some(c) = self.conversation_mut(id) {
+                    c.remote = Some(RemoteConv {
+                        machine: entry.name,
+                        address: entry.address,
+                        session_id: None,
+                        model_label,
+                        starting: false,
+                        loading: false,
+                        disconnected: false,
+                    });
+                }
+                self.page = Page::Conversation(id);
+                cx.focus("composer");
+            }
+            Msg::OpenRemoteSession { machine, session_id } => {
+                self.composer_panel = None;
+                self.project_picker = None;
+                if let Some(existing) = self
+                    .conversations
+                    .iter()
+                    .find(|c| {
+                        c.remote.as_ref().is_some_and(|r| {
+                            r.machine.eq_ignore_ascii_case(&machine)
+                                && r.session_id.as_deref() == Some(session_id.as_str())
+                        })
+                    })
+                    .map(|c| c.id)
+                {
+                    self.page = Page::Conversation(existing);
+                    self.reveal_group(existing);
+                    return;
+                }
+                let entry = self.machines.by_name(&machine).cloned();
+                let summary = entry
+                    .as_ref()
+                    .and_then(|m| m.sessions.iter().find(|s| s.id == session_id))
+                    .cloned();
+                let address = entry.as_ref().map(|m| m.address.clone()).unwrap_or_else(|| machine.clone());
+                let model_label = entry.as_ref().and_then(MachineEntry::model_display);
+                let machine_name = entry.map(|m| m.name).unwrap_or(machine);
+                let updated = summary.as_ref().map_or_else(|| self.now(), |s| s.updated);
+                let running = summary.as_ref().is_some_and(|s| s.running);
+                let id = self.add_conversation(updated, true, PermissionMode::Manual, false, false, false);
+                if let Some(c) = self.conversation_mut(id) {
+                    c.title = summary
+                        .as_ref()
+                        .map(|s| s.title.clone())
+                        .filter(|t| !t.is_empty())
+                        .unwrap_or_else(|| "Remote conversation".to_owned());
+                    c.project = summary.and_then(|s| s.project);
+                    c.daemon_running = running;
+                    c.remote = Some(RemoteConv {
+                        machine: machine_name,
+                        address: address.clone(),
+                        session_id: Some(session_id.clone()),
+                        model_label,
+                        starting: false,
+                        loading: true,
+                        disconnected: false,
+                    });
+                }
+                self.page = Page::Conversation(id);
+                self.reveal_group(id);
+                match &self.backend {
+                    Backend::Fixture => {
+                        let (transcript, still_running) = fixture::remote_session_replay(&session_id, self.now());
+                        if let Some(c) = self.conversation_mut(id) {
+                            c.transcript = transcript;
+                            c.daemon_running = still_running;
+                            if let Some(r) = &mut c.remote {
+                                r.loading = false;
+                            }
+                        }
+                        self.want_thumbs(cx);
+                    }
+                    #[cfg(feature = "live")]
+                    Backend::Live(_) => {
+                        crate::live::fetch_remote_transcript(id, address, session_id, cx);
+                    }
+                }
+            }
+            Msg::AskLocalAboutMachine(machine) => {
+                self.composer_panel = None;
+                self.project_picker = None;
+                let id = self.new_conversation_id();
+                if let Some(c) = self.conversation_mut(id)
+                    && c.draft.text().trim().is_empty()
+                {
+                    c.draft = EditorContent::new(&format!("Check on {machine}: "));
+                }
+                self.page = Page::Conversation(id);
+                cx.focus("composer");
+            }
+            Msg::SetConversationMachine(conv_id, target) => {
+                self.composer_panel = None;
+                let eligible = self
+                    .conversation(conv_id)
+                    .is_some_and(|c| c.is_empty() && !c.is_busy());
+                if !eligible {
+                    return;
+                }
+                match target {
+                    None => {
+                        let defaults = self.chat_defaults();
+                        let default_project = self.default_new_conversation_project();
+                        if let Some(c) = self.conversation_mut(conv_id) {
+                            c.remote = None;
+                            c.project = default_project;
+                            c.project_set_rev = None;
+                            c.set_permissions(defaults);
+                        }
+                    }
+                    Some(machine) => {
+                        let Some(entry) = self.machines.by_name(&machine).filter(|m| m.can_host_chat()).cloned() else {
+                            return;
+                        };
+                        let model_label = entry.model_display();
+                        if let Some(c) = self.conversation_mut(conv_id) {
+                            let mode = if c.permission_mode == PermissionMode::Bypass {
+                                PermissionMode::Auto
+                            } else {
+                                c.permission_mode
+                            };
+                            c.remote = Some(RemoteConv {
+                                machine: entry.name,
+                                address: entry.address,
+                                session_id: None,
+                                model_label,
+                                starting: false,
+                                loading: false,
+                                disconnected: false,
+                            });
+                            c.project = None;
+                            c.project_set_rev = None;
+                            c.draft_attachments.clear();
+                            c.draft_notice = None;
+                            c.screen_vision = false;
+                            c.clipboard = false;
+                            c.desktop = false;
+                            c.permission_mode = if c.act { mode } else { PermissionMode::Manual };
+                            c.auto_approve = c.act && c.permission_mode != PermissionMode::Manual;
+                        }
+                    }
+                }
+                cx.focus("composer");
+            }
+            Msg::MachinePickerOpen(id) => {
+                if self.first_run.is_some() || self.page != Page::Conversation(id) {
+                    return;
+                }
+                if matches!(self.composer_panel, Some(ComposerPanel::Machines(cur)) if cur == id) {
+                    self.close_composer_panel(cx);
+                    return;
+                }
+                self.project_picker = None;
+                self.composer_menu = None;
+                self.composer_panel = Some(ComposerPanel::Machines(id));
+                if self.machines.machines.is_empty() && !self.machines.loading {
+                    self.refresh_machines_if_live(cx);
+                }
+            }
+            Msg::RemoteTurnStarted { conv_id, result } => {
+                let now = self.now();
+                let Some(c) = self.conversation_mut(conv_id) else { return };
+                match result {
+                    Ok(sid) => {
+                        if let Some(r) = &mut c.remote {
+                            r.session_id = Some(sid);
+                            r.starting = false;
+                            r.disconnected = false;
+                        }
+                    }
+                    Err(err) => {
+                        c.daemon_running = false;
+                        if let Some(r) = &mut c.remote {
+                            r.starting = false;
+                        }
+                        c.transcript.apply(Event::Error { text: err, retryable: true }, now);
+                    }
+                }
+            }
+            Msg::RemoteTranscriptLoaded { conv_id, result } => {
+                let now = self.now();
+                let mut need_thumbs = false;
+                if let Some(c) = self.conversation_mut(conv_id) {
+                    if let Some(r) = &mut c.remote {
+                        r.loading = false;
+                    }
+                    match result {
+                        Ok((mut loaded, title, project, updated, running)) => {
+                            if let Some(t) = title.filter(|t| !t.is_empty()) {
+                                c.title = t;
+                            }
+                            if let Some(p) = project {
+                                c.project = Some(p);
+                            }
+                            c.updated = c.updated.max(updated);
+                            // Preserve local button clicks that happened while the transcript RPC was in flight.
+                            let decided: Vec<(String, crate::approval::Gate)> = c
+                                .transcript
+                                .items
+                                .iter()
+                                .filter_map(|item| match &item.body {
+                                    crate::transcript::Body::Tool(t) => t
+                                        .gate
+                                        .as_ref()
+                                        .filter(|g| !g.is_pending())
+                                        .map(|g| (t.call_id.clone(), g.clone())),
+                                    _ => None,
+                                })
+                                .collect();
+                            for (call_id, gate) in decided {
+                                if let Some(tool) = loaded.tool_mut(&call_id)
+                                    && tool.gate.as_ref().is_some_and(crate::approval::Gate::is_pending)
+                                {
+                                    tool.gate = Some(gate);
+                                }
+                            }
+                            let should_replace = !c
+                                .transcript
+                                .items
+                                .iter()
+                                .any(|i| matches!(i.body, crate::transcript::Body::User { .. }))
+                                || loaded.items.len() >= c.transcript.items.len()
+                                || !c.daemon_running;
+                            if should_replace {
+                                c.transcript = loaded;
+                            }
+                            c.daemon_running = running || c.transcript.busy;
+                            need_thumbs = true;
+                        }
+                        Err(e) => {
+                            c.daemon_running = false;
+                            c.transcript.apply(
+                                Event::Notice {
+                                    level: Level::Warning,
+                                    text: format!("Couldn't load remote transcript: {e}"),
+                                },
+                                now,
+                            );
+                        }
+                    }
+                }
+                if need_thumbs {
+                    self.want_thumbs(cx);
+                }
+            }
+            Msg::RemoteActionError(conv_id, err) => {
+                let now = self.now();
+                if let Some(c) = self.conversation_mut(conv_id) {
+                    c.transcript.apply(Event::Notice { level: Level::Warning, text: err }, now);
+                }
+            }
+            #[cfg(feature = "live")]
+            Msg::RemoteDaemonEvent { machine, address, event } => {
+                crate::live::on_remote_daemon_event(self, machine, address, *event, cx);
+            }
+            Msg::RemotePeerConnected(machine) => {
+                if let Some(m) = self.machines.by_name_mut(&machine) {
+                    m.subscribed = true;
+                    m.reachable = true;
+                    m.error = None;
+                }
+                for c in &mut self.conversations {
+                    if let Some(r) = &mut c.remote
+                        && r.machine.eq_ignore_ascii_case(&machine)
+                    {
+                        r.disconnected = false;
+                    }
+                }
+            }
+            Msg::RemotePeerDisconnected(machine) => {
+                if let Some(m) = self.machines.by_name_mut(&machine) {
+                    m.subscribed = false;
+                }
+                let affected: Vec<(ConvId, bool)> = self
+                    .conversations
+                    .iter_mut()
+                    .filter_map(|c| {
+                        let r = c.remote.as_mut()?;
+                        if !r.machine.eq_ignore_ascii_case(&machine) {
+                            return None;
+                        }
+                        r.disconnected = true;
+                        r.starting = false;
+                        let was_running = c.daemon_running;
+                        c.daemon_running = false;
+                        Some((c.id, was_running && c.turn.is_none() && c.transcript.busy))
+                    })
+                    .collect();
+                for (id, was_busy) in affected {
+                    if was_busy {
+                        self.apply(
+                            id,
+                            vec![
+                                Event::Notice {
+                                    level: Level::Warning,
+                                    text: format!(
+                                        "Connection to {machine} dropped; the turn may still be running there. Refresh Machines to reconnect."
+                                    ),
+                                },
+                                Event::TurnFinished {
+                                    resolved_model: None,
+                                    reason: crate::agent::FinishReason::Cancelled,
+                                    usage: crate::agent::Usage::default(),
+                                    decode_tps: None,
+                                },
+                            ],
+                            cx,
+                        );
+                    }
+                }
             }
             Msg::FirstRunDownload => {
                 if let Some(id) = self.first_choice() {
@@ -4385,7 +5934,22 @@ impl Tasuke {
                 self.first_run = None;
                 self.page = Page::Models;
             }
+            Msg::Hover(which) => self.hovered = which,
         }
+    }
+
+    fn refresh_machines_if_live(&mut self, cx: &mut Cx<Msg>) {
+        #[cfg(feature = "live")]
+        if let Backend::Live(env) = &self.backend
+            && !self.machines.loading
+        {
+            self.machines.loading = true;
+            self.machines.error = None;
+            let paths = env.paths.clone();
+            cx.spawn(move || Msg::MachinesLoaded(crate::live::probe_machines(&paths)));
+        }
+        #[cfg(not(feature = "live"))]
+        let _ = cx;
     }
 }
 
@@ -4393,6 +5957,18 @@ impl Tasuke {
 mod tests {
     use super::*;
     use crate::transcript::Body;
+
+    #[test]
+    fn a_legacy_daemon_turn_does_not_inherit_the_windows_previous_model() {
+        let mut t = Tasuke::fixture("day-theme").unwrap();
+        let Page::Conversation(id) = t.page else { panic!() };
+        let c = t.conversation_mut(id).unwrap();
+        assert!(c.latest_model().is_some());
+        c.daemon_running = true;
+        c.transcript.user("Voice prompt", 10);
+        c.apply_event(Event::TurnStarted { turn: 2, model: None }, 10);
+        assert_eq!(c.latest_model(), None);
+    }
 
     #[test]
     fn every_fixture_builds() {
@@ -4427,5 +6003,33 @@ mod tests {
         assert!(t.conversation(first).unwrap().is_empty());
         assert_eq!(t.new_conversation_id(), first, "one empty conversation at a time");
         assert_eq!(t.recent().len(), 6, "empty ones aren't listed");
+    }
+
+    #[test]
+    fn accounts_message_populates_google_models_from_single_acp_probe() {
+        let mut h = aizome_kit::testing::Harness::with(
+            Tasuke::fixture("home").unwrap(),
+            aizome_kit::theme::Appearance::default(),
+            false,
+        );
+        assert!(h.program().models.google_models.is_empty());
+
+        let discovered = vec![
+            CloudModelInfo { id: "gemini-3-pro".into(), name: "Gemini 3 Pro".into(), context: None },
+            CloudModelInfo { id: "gemini-3-flash".into(), name: "Gemini 3 Flash".into(), context: None },
+        ];
+        h.send(Msg::Accounts(vec![(
+            CloudProvider::Google,
+            Account::Acp {
+                agent_name: "Antigravity".into(),
+                connected: true,
+                binary_missing: false,
+                error: None,
+                models: discovered.clone(),
+            },
+        )]));
+
+        assert!(h.program().models.account(CloudProvider::Google).connected());
+        assert_eq!(h.program().models.google_models, discovered);
     }
 }

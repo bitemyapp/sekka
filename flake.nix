@@ -55,6 +55,10 @@
     let
       components = import ./nix/components.nix {
         inherit nixpkgs;
+        sourceInfo = {
+          revision = self.shortRev or self.dirtyShortRev or null;
+          timestamp = self.lastModified or null;
+        };
         inherit (externalInputs)
           applications
           superluminal

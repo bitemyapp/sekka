@@ -2377,6 +2377,78 @@ templates that require alternating roles. The model server explicitly fixes
 its prefill batches, disables the separate host prompt cache and bounds partial
 context checkpoints; the fit accounts for those checkpoints on shared memory.
 
+### Reaching Tasuke on your other machines
+
+`tasuke-daemon` serves its newline-delimited JSON protocol on the user's
+0600 socket (`$XDG_RUNTIME_DIR/tasuke/agent.sock`). With `[remote]` in
+`~/.config/tasuke/config.toml` it also serves the person's other Sekka
+machines across the tailnet (`crates/tasuke-daemon/src/remote.rs`):
+
+```toml
+[remote]
+enabled = true          # off unless set
+# port = 8739           # the default
+# allow = ["someone@example.com"]  # tailnet logins; default: this machine's owner
+# tailscale = "/path/to/tailscale" # default: PATH, then /run/current-system/sw/bin
+```
+
+- **Where it listens.** Only on this machine's own tailnet addresses
+  (`tailscale ip`), never on every interface; binding is retried every
+  30 s until tailscaled is up and signed in.
+- **Who gets in.** Each connection's address goes to `tailscale whois`
+  (cached for a minute). Tagged devices, logins not on the allow list,
+  and connections from this machine's own tailnet addresses (another
+  local user would look like the owner there) are refused.
+- **What they may ask.** Status, conversations and transcripts, starting
+  and cancelling chat turns, approvals, projects and the event stream.
+  Voice, screen capture, alerts, settings reloads and shutdown stay local.
+- **What a remote turn may do.** `run_as_root`, desktop control, screen
+  sight and the clipboard are off, Bypass becomes Auto, the caller can't
+  change the model's endpoint or key, and a root approval can't be
+  answered remotely. The turn's thread sets `PR_SET_NO_NEW_PRIVS`, so
+  every process it starts (an ACP harness included) can't gain
+  privileges: `sudo`, `pkexec` and `su` fail even inside `bash -c`.
+  Root on a remote machine needs its own design. Polkit actions reached
+  over D-Bus (`systemctl` on system units, for example) are still judged
+  by the policy and polkit as for local turns.
+
+`tasuke ask --machine sekka-5090 "…"` runs a turn on that machine's
+daemon and answers its approval cards at this terminal.
+`DaemonClient::machine(host)` is the same client the window will use.
+The protocol version is unchanged; `DaemonStatus` gained `hostname` and
+`capabilities` (`has_model`, `remote_tools`, cached `hardware`, and
+`projects`).
+
+For discovery and model-optional remote tools, `[remote.machines]` maps
+aliases to `host` or `host:port` alongside automatic tailnet peer
+discovery (`Fleet::discover`, usable even when `[remote] enabled = false`
+locally). `tasuke machines [list|status|run]` lists reachable peers,
+inspects node capabilities, and executes sandboxed remote single-tool
+calls (`Request::RunTool` / `Request::ApproveTool`). Single-tool calls
+stay strictly within the five-tool allowlist (`run_command`, `read_file`,
+`write_file`, `edit_file`, `system_usage`), evaluate the target machine's
+own policy and `Bypass -> Auto` ceiling on a fresh `PR_SET_NO_NEW_PRIVS`
+thread, and guard state-changing calls with single-use peer-bound
+approval tokens (`rt_…`).
+
+Local agent turns (via `tasuke-daemon`, `tasuke ask`, `aizome-tasuke`,
+and Antigravity over `tasuke mcp-serve --fleet`) attach a `FleetBridge`
+exposing seven fleet tools (`list_machines`, `machine_run`,
+`machine_read_file`, `machine_write_file`, `machine_edit_file`,
+`machine_dispatch`, and `machine_session`). Remote single-tool calls
+hydrate target-expanded paths and target-computed diffs onto local
+approval cards labelled with `[machine]`. Remote turns and remote
+single-tool calls always clear `Options.fleet = None` (and omit
+`--fleet` for remote ACP harnesses) so work cannot hop transitively
+from machine to machine.
+
+In `aizome-tasuke`, the **Machines** sidebar view probes peers in the
+background, subscribes to reachable peer daemons for live transcripts and
+approval cards, and lets the user start or open conversations directly on
+model-capable peers (or hand off to a prefilled local chat for tools-only
+nodes). Preview the UI offline with
+`cargo run --manifest-path desktop/aizome/Cargo.toml -p aizome-tasuke -- --fixture machines`.
+
 ## Boot splash
 
 Genkan writes `calamares.bootSplash.enable = true;` into every installation; the

@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::event::{Decision, Event};
 use crate::ids::CallId;
@@ -27,7 +27,14 @@ impl Agent {
         let thread = std::thread::Builder::new()
             .name("tasuke-turn".into())
             .spawn(move || {
-                crate::turn::run(&session, &text, options, &ctl);
+                if options.no_new_privs && !forbid_new_privileges() {
+                    crate::turn::refuse(
+                        &ctl,
+                        "Tasuke couldn't give up administrator rights for this turn, so it didn't start.",
+                    );
+                } else {
+                    crate::turn::run(&session, &text, options, &ctl);
+                }
                 ctl.shared.finished.store(true, Ordering::SeqCst);
                 ctl.wake();
             })
@@ -36,12 +43,21 @@ impl Agent {
     }
 }
 
+/// Make this thread, and every thread and process it starts from now on,
+/// unable to gain privileges (`PR_SET_NO_NEW_PRIVS`). It can't be undone,
+/// which is why a turn's own thread is the place for it.
+pub(crate) fn forbid_new_privileges() -> bool {
+    // SAFETY: PR_SET_NO_NEW_PRIVS only sets a flag on the calling thread.
+    unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0 }
+}
+
 type Waker = Box<dyn Fn() + Send + 'static>;
 
 #[derive(Default)]
 pub(crate) struct Shared {
     cancelled: AtomicBool,
     finished: AtomicBool,
+    command_mode: Mutex<Option<(bool, tasuke_models::PermissionMode)>>,
     decisions: Mutex<HashMap<CallId, Decision>>,
     decided: Condvar,
     waker: Mutex<Option<Waker>>,
@@ -56,6 +72,11 @@ pub struct TurnControl {
 }
 
 impl TurnControl {
+    /// Update future tool checks only. Never answer an outstanding approval card.
+    pub fn set_command_mode(&self, act: bool, mode: tasuke_models::PermissionMode) {
+        *self.shared.command_mode.lock().unwrap_or_else(|e| e.into_inner()) = Some((act, mode));
+    }
+
     pub fn decide(&self, id: &CallId, decision: Decision) {
         self.shared.decisions.lock().unwrap_or_else(|e| e.into_inner()).insert(id.clone(), decision);
         self.shared.decided.notify_all();
@@ -138,6 +159,17 @@ pub(crate) struct Control {
 }
 
 impl Control {
+    pub(crate) fn refresh_mode(&self, options: &mut std::borrow::Cow<'_, Options>) {
+        let current = *self.shared.command_mode.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((act, mode)) = current
+            && (act, mode) != (options.act, options.effective_permission_mode())
+        {
+            let o = options.to_mut();
+            o.act = act;
+            o.set_permission_mode(mode);
+        }
+    }
+
     pub(crate) fn send(&self, event: Event) {
         let _ = self.tx.send(event);
         self.wake();
@@ -159,15 +191,24 @@ impl Control {
 
     /// Wait for the person's decision on `id`; `None` when cancelled.
     pub(crate) fn wait_decision(&self, id: &CallId) -> Option<Decision> {
+        self.wait_decision_until(id, None)
+    }
+
+    /// Cancellation and expiry take priority even if an answer is already queued.
+    pub(crate) fn wait_decision_until(&self, id: &CallId, deadline: Option<Instant>) -> Option<Decision> {
         let mut d = self.shared.decisions.lock().unwrap_or_else(|e| e.into_inner());
         loop {
+            let mut wait = Duration::from_millis(500);
+            if let Some(until) = deadline {
+                wait = wait.min(until.saturating_duration_since(Instant::now()));
+            }
+            if self.cancelled() || wait.is_zero() {
+                return None;
+            }
             if let Some(decision) = d.remove(id) {
                 return Some(decision);
             }
-            if self.cancelled() {
-                return None;
-            }
-            d = self.shared.decided.wait_timeout(d, Duration::from_millis(500)).unwrap_or_else(|e| e.into_inner()).0;
+            d = self.shared.decided.wait_timeout(d, wait).unwrap_or_else(|e| e.into_inner()).0;
         }
     }
 
@@ -185,6 +226,27 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
 
     #[test]
+    fn tightening_permissions_is_immediate_and_turn_local() {
+        use tasuke_models::PermissionMode;
+        let (ctl, handle) = Control::for_test();
+        let mut initial = Options::new("http://localhost", "fake");
+        initial.act = true;
+        initial.set_permission_mode(PermissionMode::Bypass);
+        let mut live = std::borrow::Cow::Borrowed(&initial);
+        handle.control().set_command_mode(true, PermissionMode::Manual);
+        ctl.refresh_mode(&mut live);
+        assert_eq!(live.effective_permission_mode(), PermissionMode::Manual);
+        assert!(!live.auto_approve_commands);
+        handle.control().set_command_mode(false, PermissionMode::Manual);
+        ctl.refresh_mode(&mut live);
+        assert!(!live.act);
+        let mut other = std::borrow::Cow::Borrowed(&initial);
+        Control::for_test().0.refresh_mode(&mut other);
+        assert!(other.act);
+        assert_eq!(other.effective_permission_mode(), PermissionMode::Bypass);
+    }
+
+    #[test]
     fn decisions_reach_the_waiting_turn() {
         let (ctl, handle) = Control::for_test();
         let id = CallId::new("c1");
@@ -195,6 +257,27 @@ mod tests {
         std::thread::sleep(Duration::from_millis(50));
         handle.decide(&id, Decision::Allow);
         assert_eq!(waiter.join().unwrap(), Some(Decision::Allow));
+    }
+
+    #[test]
+    fn expired_wait_rejects_a_queued_approval() {
+        let (ctl, handle) = Control::for_test();
+        let id = CallId::new("c1");
+        let deadline = Instant::now();
+        handle.decide(&id, Decision::Allow);
+        assert_eq!(ctl.wait_decision_until(&id, Some(deadline)), None);
+        assert!(!ctl.cancelled());
+    }
+
+    #[test]
+    fn unanswered_wait_wakes_at_deadline_before_the_poll_interval() {
+        let (ctl, _handle) = Control::for_test();
+        let start = Instant::now();
+        let deadline = start + Duration::from_millis(30);
+        assert_eq!(ctl.wait_decision_until(&CallId::new("c1"), Some(deadline)), None);
+        assert!(Instant::now() >= deadline);
+        assert!(start.elapsed() < Duration::from_millis(450));
+        assert!(!ctl.cancelled());
     }
 
     #[test]

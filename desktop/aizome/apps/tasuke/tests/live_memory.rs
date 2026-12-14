@@ -147,5 +147,6 @@ fn the_memory_on_the_disk_is_read_changed_and_gone_back_to() {
     h.send(Msg::MemoryUndo);
     assert_eq!(notes(&h), ["Uses zsh and fish", "The fan is being replaced on Friday"]);
     assert_eq!(store().states()[0].value, "Level 31 in Duskwood, with a mount");
-    std::fs::remove_dir_all(&root).unwrap();
+    drop(h);
+    let _ = std::fs::remove_dir_all(&root);
 }

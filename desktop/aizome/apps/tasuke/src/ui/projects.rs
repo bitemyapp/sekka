@@ -529,6 +529,21 @@ fn choice_row(c: Choice<'_>) -> Element<Msg> {
         .into()
 }
 
+/// Full paths and branch names for compact project labels.
+pub(super) fn append_roots(tip: &mut String, project: &ProjectItem) {
+    for root in &project.paths {
+        tip.push('\n');
+        tip.push_str(&root.path);
+        if let Some(branch) = &root.git_branch {
+            tip.push_str(" · ");
+            tip.push_str(branch);
+        }
+        if !root.exists {
+            tip.push_str(" · missing");
+        }
+    }
+}
+
 pub(crate) fn branch_badge(branch: &str) -> Element<Msg> {
     row![
         icon(Icon::GitBranch).size(12.0).role(Role::Text3),

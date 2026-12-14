@@ -24,6 +24,90 @@ fn current(h: &Harness<Tasuke>) -> tasuke_window::app::ConvId {
 }
 
 #[test]
+fn finished_background_reply_stays_in_place_when_opened() {
+    let mut h = harness("home");
+    let w = h.window();
+    let id = current(&h);
+    h.send(Msg::Suggest(id, "Background reply".into()));
+    h.send(Msg::NewConversation);
+    h.advance(Duration::from_secs(20));
+    let texts_before = h.texts(w);
+    assert!(!texts_before.iter().any(|t| t.eq_ignore_ascii_case("Complete")));
+    assert!(!texts_before.iter().any(|t| t.eq_ignore_ascii_case("Recent")));
+    assert!(h.program().conversation(id).unwrap().unseen_reply);
+    let pos_before = texts_before.iter().position(|t| t == "Background reply").expect("in sidebar");
+
+    assert!(h.click_text(w, "Background reply"));
+    assert_eq!(current(&h), id);
+    assert!(!h.program().conversation(id).unwrap().unseen_reply);
+
+    // Opening the thread clears its unread badge without jumping it elsewhere in the list.
+    let texts_after = h.texts(w);
+    let pos_after = texts_after.iter().position(|t| t == "Background reply").expect("still in sidebar");
+    assert_eq!(pos_before, pos_after);
+}
+
+#[test]
+fn composer_permissions_stick_across_new_conversations() {
+    let mut h = harness("home");
+    let first = current(&h);
+    // Select Bypass (3) and enable Clipboard on the active conversation.
+    h.send(Msg::CommandMode(first, 3));
+    h.send(Msg::Clipboard(first, true));
+    // Start a turn so `first` is no longer empty, then open a new conversation.
+    h.send(Msg::Suggest(first, "Check my config".into()));
+    h.send(Msg::NewConversation);
+    let second = current(&h);
+    assert_ne!(first, second);
+    let c2 = h.program().conversation(second).unwrap();
+    assert!(c2.act);
+    assert_eq!(c2.permission_mode, tasuke_models::PermissionMode::Bypass);
+    assert!(c2.clipboard);
+
+    // Toggling Clipboard inside an older Manual conversation updates Clipboard
+    // without clobbering the remembered Bypass mode for future chats.
+    let older = h
+        .program()
+        .recent()
+        .into_iter()
+        .find(|c| c.id != first && c.id != second && c.permission_mode == tasuke_models::PermissionMode::Manual)
+        .map(|c| c.id);
+    if let Some(old_id) = older {
+        h.send(Msg::Clipboard(old_id, false));
+        h.send(Msg::NewConversation);
+        let third = current(&h);
+        let c3 = h.program().conversation(third).unwrap();
+        assert_eq!(c3.permission_mode, tasuke_models::PermissionMode::Bypass);
+        assert!(!c3.clipboard);
+    }
+}
+
+#[test]
+fn composer_shift_return_continues_numbered_lists_and_undoes_in_one_step() {
+    use aizome_kit::sidestep_ui::{Modifiers, NamedKey};
+
+    let mut h = harness("home");
+    let w = h.window();
+    let id = current(&h);
+    let field = h.find_id(w, "composer").expect("the composer");
+    h.click(w, field.center());
+    h.type_text(w, "1. first");
+    h.named(w, NamedKey::Enter, Modifiers::SHIFT);
+    h.type_text(w, "second");
+    assert_eq!(h.program().conversation(id).unwrap().draft.text(), "1. first\n2. second");
+
+    // Empty item exits the list.
+    h.named(w, NamedKey::Enter, Modifiers::SHIFT);
+    assert_eq!(h.program().conversation(id).unwrap().draft.text(), "1. first\n2. second\n3. ");
+    h.named(w, NamedKey::Enter, Modifiers::SHIFT);
+    assert_eq!(h.program().conversation(id).unwrap().draft.text(), "1. first\n2. second\n");
+
+    // Single undo restores the `3. ` marker.
+    h.command(w, 'z');
+    assert_eq!(h.program().conversation(id).unwrap().draft.text(), "1. first\n2. second\n3. ");
+}
+
+#[test]
 fn a_suggestion_plays_its_turn_and_waits_on_the_card() {
     let mut h = harness("home");
     let w = h.window();
@@ -120,10 +204,15 @@ fn a_thin_laptop_is_shown_accounts_and_not_told_to_download() {
     assert!(h.program().first_run.is_none());
     assert_eq!(h.program().page, Page::Models);
     let texts = h.texts(w);
-    let at = |what: &str| texts.iter().position(|t| t.eq_ignore_ascii_case(what));
-    let (accounts, models) = (at("Your own account"), at("Or on this computer"));
-    assert!(accounts.is_some() && accounts < models, "{texts:?}");
-    assert!(at("Recommended").is_none() && at("Download").is_some(), "{texts:?}");
+    assert!(texts.iter().any(|t| t.contains("slow, and hard on the battery")), "{texts:?}");
+    assert!(texts.iter().any(|t| t == "Best of these"), "{texts:?}");
+    assert!(texts.iter().any(|t| t == "Download"), "{texts:?}");
+    assert!(!texts.iter().any(|t| t.eq_ignore_ascii_case("Recommended")), "{texts:?}");
+    h.send(Msg::BrowseModels(None));
+    let texts = h.texts(w);
+    for company in ["OpenAI", "Anthropic", "Google"] {
+        assert!(texts.iter().any(|t| t.contains(company)), "missing {company} in {texts:?}");
+    }
 }
 
 #[test]
@@ -199,7 +288,32 @@ fn a_check_up_looks_at_a_dozen_things_and_reports_problems_first() {
 }
 
 #[test]
-fn voice_and_memory_pages_have_their_controls() {
+fn tools_follow_sign_in_without_overwriting_image_preferences() {
+    use tasuke_models::{CloudModelRef, CloudProvider};
+    use tasuke_window::app::Account;
+
+    let mut h = harness("home");
+    let w = h.window();
+    let provider = CloudProvider::OpenAi;
+    h.program_mut().models.cloud = Some(CloudModelRef { provider, id: "gpt-6.3-astra".into() });
+    h.program_mut().models.set_account(
+        provider,
+        Account::Subscription { label: "ChatGPT".into(), plan_usage: true, api_key_hint: Some("key".into()) },
+    );
+    h.program_mut().tools_panel.config.openai.image_generation = true;
+    h.send(Msg::Show(Page::Tools));
+    assert!(h.find_id(w, "tool-openai-web_search").is_some());
+    assert!(h.find_id(w, "tool-openai-image_generation").is_none());
+    assert!(h.texts(w).iter().any(|t| t.contains("Image generation will turn back on")));
+    h.send(Msg::ToolsToggleOpenAi("web_search", false));
+    h.send(Msg::Accounts(vec![(provider, Account::Connected { hint: "key".into(), from_env: false })]));
+    assert!(h.find_id(w, "tool-openai-image_generation").is_some());
+    assert!(h.program().tools_panel.config.openai.image_generation);
+    assert!(!h.program().tools_panel.config.openai.web_search);
+}
+
+#[test]
+fn voice_and_memory_pages_expose_jarvis_controls() {
     let mut h = harness("voice");
     let w = h.window();
     assert!(h.texts(w).iter().any(|t| t == "Talk to Tasuke"), "{:?}", h.texts(w));
@@ -258,23 +372,32 @@ fn voice_and_memory_pages_have_their_controls() {
     assert!(h.program().is_voice_target(h.program().conversation(first).unwrap()));
     assert!(!h.program().is_voice_target(h.program().conversation(second).unwrap()));
     assert!(h.texts(w).iter().any(|t| t == "Use for voice"), "{:?}", h.texts(w));
-    // Composer Clipboard chip starts off and stays per-conversation (does not overwrite global default).
+    // Window Clipboard changes leave the agent and voice default alone.
     assert!(!h.program().conversation(second).unwrap().clipboard);
     h.send(Msg::Clipboard(second, true));
     assert!(h.program().conversation(second).unwrap().clipboard);
     assert!(!h.program().tools_panel.clipboard_default);
-    assert!(h.texts(w).iter().any(|t| t == "Clipboard"), "{:?}", h.texts(w));
-    // Unified CommandMode switch updates both act and auto_approve cleanly.
+    h.send(Msg::PermissionsOpen(second));
+    assert!(h.find_id(w, "permission-clipboard").is_some());
+    h.send(Msg::ComposerPanelClose);
+    // Unified CommandMode switch updates act, auto_approve, and permission_mode cleanly.
     h.send(Msg::CommandMode(second, 0));
     assert!(!h.program().conversation(second).unwrap().act);
     assert!(!h.program().conversation(second).unwrap().auto_approve);
+    assert_eq!(h.program().conversation(second).unwrap().permission_mode, tasuke_models::PermissionMode::Manual);
     h.send(Msg::CommandMode(second, 2));
     assert!(h.program().conversation(second).unwrap().act);
     assert!(h.program().conversation(second).unwrap().auto_approve);
+    assert_eq!(h.program().conversation(second).unwrap().permission_mode, tasuke_models::PermissionMode::Auto);
+    h.send(Msg::CommandMode(second, 3));
+    assert!(h.program().conversation(second).unwrap().act);
+    assert!(h.program().conversation(second).unwrap().auto_approve);
+    assert_eq!(h.program().conversation(second).unwrap().permission_mode, tasuke_models::PermissionMode::Bypass);
     h.send(Msg::CommandMode(second, 1));
     assert!(h.program().conversation(second).unwrap().act);
     assert!(!h.program().conversation(second).unwrap().auto_approve);
-    // The voice page shows the pinned target and clears target on New Voice Chat.
+    assert_eq!(h.program().conversation(second).unwrap().permission_mode, tasuke_models::PermissionMode::Manual);
+    // Voice & HUD page shows the pinned target and clears target on New Voice Chat.
     h.send(Msg::Show(Page::Voice));
     assert!(h.texts(w).iter().any(|t| t.starts_with("Voice target:")), "{:?}", h.texts(w));
     h.send(Msg::VoiceNewSession);
@@ -344,7 +467,15 @@ fn voice_and_memory_pages_have_their_controls() {
     assert!(!h.program().conversation(pconv).unwrap().auto_approve);
 
     h.send(Msg::Show(Page::Tools));
-    assert!(h.texts(w).iter().any(|t| t == "Auto-run commands"), "{:?}", h.texts(w));
+    assert!(h.texts(w).iter().any(|t| t == "Tools & Permissions"), "{:?}", h.texts(w));
+    assert!(h.texts(w).iter().any(|t| t == "Voice & background permissions"), "{:?}", h.texts(w));
+    assert!(h.find_id(w, "tools-permission-mode").is_some(), "expected permission mode segmented control");
+    h.send(Msg::ToolsSetDefaultPermissionMode(tasuke_models::PermissionMode::Bypass));
+    assert_eq!(h.program().tools_panel.permission_mode_default, tasuke_models::PermissionMode::Bypass);
+    assert!(h.program().tools_panel.auto_approve_default);
+    h.send(Msg::ToolsSetDefaultPermissionMode(tasuke_models::PermissionMode::Manual));
+    assert_eq!(h.program().tools_panel.permission_mode_default, tasuke_models::PermissionMode::Manual);
+    assert!(!h.program().tools_panel.auto_approve_default);
     h.send(Msg::ToolsToggleGeneric("memory_sql", false));
     h.send(Msg::ToolsToggleOpenAi("code_interpreter", true));
     h.send(Msg::ToolsToggleAnthropic("code_execution", true));
@@ -882,6 +1013,87 @@ fn round2_review_daemon_disconnect_picker_memory_and_voice_invariants() {
     assert!(h.program().tools_panel.clipboard_default);
 }
 
+/// First run's way to a cloud account, with the sheet turned to Google: once
+/// signed in, its model is Tasuke's and first run is over, so Done leads
+/// to a conversation.
+#[test]
+fn first_run_ends_when_google_is_connected() {
+    use tasuke_models::{CloudModelInfo, CloudModelRef, CloudProvider};
+    use tasuke_window::app::ModelState;
+
+    let mut h = harness("first-run");
+    let w = h.window();
+    let google = h.find_id(w, "first-run-google").expect("first-run google").center();
+    h.click(w, google);
+    h.send(Msg::ConnectProvider(CloudProvider::Google));
+    let sheet = h.program().connect.as_ref().unwrap().sheet;
+    assert!(h.find_id(sheet, "connect-google-acp").is_some());
+    h.send(Msg::ConnectGoogleAcp);
+    h.send(Msg::ConnectGoogleAcpDone(Ok((
+        "Antigravity ACP Server".into(),
+        vec![
+            CloudModelInfo { id: "gemini-4-neon-high".into(), name: "Gemini 4 Neon (High)".into(), context: None },
+            CloudModelInfo { id: "gemini-4-carbon-high".into(), name: "Gemini 4 Carbon (High)".into(), context: None },
+        ],
+    ))));
+    let neon = CloudModelRef { provider: CloudProvider::Google, id: "gemini-4-neon-high".into() };
+    assert_eq!(h.program().models.cloud.as_ref(), Some(&neon));
+    assert_eq!(h.program().chip.name, "Gemini 4 Neon (High)");
+    assert_eq!(h.program().chip.state, ModelState::Cloud(CloudProvider::Google));
+    assert!(
+        h.texts(sheet).iter().any(|t| t.starts_with("Tasuke now uses Gemini 4 Neon (High).")),
+        "the sheet says so: {:?}",
+        h.texts(sheet)
+    );
+    h.send(Msg::ConnectClose);
+    assert!(h.program().connect.is_none());
+    assert!(h.program().first_run.is_none(), "first run is over");
+    current(&h);
+    assert!(!h.texts(w).iter().any(|t| t == "Choose another…"), "{:?}", h.texts(w));
+}
+
+/// Looking at Google's side of the sheet doesn't lose that first run is to
+/// use what gets connected.
+#[test]
+fn first_run_still_uses_a_model_after_a_look_at_google() {
+    use tasuke_models::CloudProvider;
+
+    let mut h = harness("first-run");
+    let w = h.window();
+    let google = h.find_id(w, "first-run-google").expect("first-run google").center();
+    h.click(w, google);
+    for p in [CloudProvider::Google, CloudProvider::OpenAi, CloudProvider::Google, CloudProvider::Anthropic] {
+        h.send(Msg::ConnectProvider(p));
+        let then_use = h.program().connect.as_ref().unwrap().then_use.clone();
+        assert_eq!(then_use.map(|r| r.provider), Some(p));
+    }
+}
+
+/// Connected from Models, Google's models are listed and the model in use stays.
+#[test]
+fn google_connected_from_models_keeps_the_model_in_use() {
+    use tasuke_models::{CloudModelInfo, CloudProvider};
+
+    let mut h = harness("home");
+    let before = h.program().models.in_use.clone();
+    assert!(before.is_some());
+    h.send(Msg::Show(Page::Models));
+    h.send(Msg::BrowseModels(None));
+    h.send(Msg::Connect(CloudProvider::Google, None));
+    h.send(Msg::ConnectGoogleAcp);
+    h.send(Msg::ConnectGoogleAcpDone(Ok((
+        "Antigravity ACP Server".into(),
+        vec![CloudModelInfo { id: "gemini-4-neon-high".into(), name: "Gemini 4 Neon (High)".into(), context: None }],
+    ))));
+    assert!(h.program().models.account(CloudProvider::Google).connected());
+    h.send(Msg::ConnectClose);
+    let w = h.window();
+    assert!(h.find(w, "Gemini 4 Neon (High)").is_some());
+    assert!(h.find(w, "Sign out").is_some());
+    assert_eq!(h.program().models.in_use, before);
+    assert_eq!(h.program().models.cloud, None);
+}
+
 #[test]
 fn new_conversation_defaults_to_last_used_or_interacted_project() {
     use tasuke_window::app::{ProjectItem, ProjectPathItem};
@@ -1025,19 +1237,25 @@ fn the_sidebar_finds_conversations() {
     assert!(h.texts(w).iter().any(|t| t == "Clean up old system versions"), "{:?}", h.texts(w));
 }
 
-/// Settings is one page with tabs: pressing one shows it, and the model
-/// comparison is a page under Model with a way back.
+/// Sidebar navigation switches directly between sections, and the model
+/// comparison is a page under Models with a way back.
 #[test]
 fn settings_are_tabs_in_one_place() {
     let mut h = harness("home");
     let w = h.window();
-    assert!(h.click_text(w, "Settings"));
-    assert_eq!(h.program().page, Page::Models);
-    let tabs = h.find_id(w, "settings-tabs").expect("the tabs");
-    h.click(w, aizome_kit::layout::Point::new(tabs.x1 - 20.0, tabs.center().y));
-    assert_eq!(h.program().page, Page::Memory);
-    h.click(w, aizome_kit::layout::Point::new(tabs.x0 + 20.0, tabs.center().y));
-    assert_eq!(h.program().page, Page::Models);
+    for (label, expected) in [
+        ("Models", Page::Models),
+        ("Memory", Page::Memory),
+        ("Tools", Page::Tools),
+        ("Prompt", Page::Prompt),
+        ("Machines", Page::Machines),
+        ("Voice & HUD", Page::Voice),
+        ("Projects", Page::Projects),
+        ("Models", Page::Models),
+    ] {
+        assert!(h.click_text(w, label), "sidebar link {label}");
+        assert_eq!(h.program().page, expected, "{label}");
+    }
     h.send(Msg::Show(Page::Compare));
     let back = h.find_id(w, "compare-back").expect("a way back");
     h.click(w, back.center());
@@ -1230,25 +1448,26 @@ fn opening_a_run_of_looks_leaves_each_look_shut() {
     assert!(!c.transcript.items.iter().any(|i| c.open.contains(&i.id)), "and a look with it");
 }
 
-/// The composer's two menus close for a press anywhere else in the window,
-/// and one gives way to the other.
+/// The composer's menus close on outside interaction and give way to one
+/// another.
 #[test]
 fn the_composers_menus_close_for_a_press_elsewhere() {
     use aizome_kit::layout::Point;
-    use tasuke_window::app::ComposerMenu;
+    use tasuke_window::app::{ComposerMenu, ComposerPanel};
     let mut h = harness("home");
     let w = h.window();
-    let [mode, reach] = ["composer-mode", "composer-reach"].map(|id| h.find_id(w, id).expect(id).center());
-    for at in [mode, reach] {
-        h.click(w, at);
-        assert!(h.program().composer_menu.is_some());
-        assert_eq!(h.popups(w).len(), 1);
-        h.click(w, Point::new(900.0, 700.0));
-        assert_eq!(h.program().composer_menu, None);
-        assert!(h.popups(w).is_empty());
-    }
-    h.click(w, mode);
+    let [perms, reach] = ["composer-permissions", "composer-reach"].map(|id| h.find_id(w, id).expect(id).center());
     h.click(w, reach);
+    assert_eq!(h.program().composer_menu, Some(ComposerMenu::Reach));
+    assert_eq!(h.popups(w).len(), 1);
+    h.click(w, Point::new(900.0, 700.0));
+    assert_eq!(h.program().composer_menu, None);
+    assert!(h.popups(w).is_empty());
+
+    h.click(w, perms);
+    assert!(matches!(h.program().composer_panel, Some(ComposerPanel::Permissions(_))));
+    h.click(w, reach);
+    assert!(h.program().composer_panel.is_none());
     assert_eq!(h.program().composer_menu, Some(ComposerMenu::Reach));
     assert_eq!(h.popups(w).len(), 1);
     // The button that opened it closes it.
@@ -1326,4 +1545,457 @@ fn the_system_prompt_is_changed_and_gone_back_from() {
     send(&mut h, Prompt::Write(EditorAction::Insert(BUILT_IN.into())));
     send(&mut h, Prompt::Save);
     assert_eq!(h.program().prompt.own, None);
+}
+
+#[test]
+fn model_tabs_stay_reachable_and_browsing_does_not_switch_models() {
+    use aizome_kit::layout::{Point, Vec2};
+    use tasuke_models::Role;
+
+    let mut h = harness("models-32gb");
+    let w = h.window();
+    let in_use = h.program().models.in_use.clone();
+    let tabs = h.find_id(w, "model-tabs").unwrap();
+    assert_eq!(h.texts(w).iter().filter(|t| *t == "Qwen4 35B-A3B").count(), 1);
+    assert!(h.find(w, "Compare all").is_some());
+    assert!(h.find(w, "NVIDIA GeForce RTX 5090").is_none());
+    assert!(h.click_text(w, "This computer"));
+    assert!(h.find(w, "NVIDIA GeForce RTX 5090").is_some());
+    assert!(h.click_text(w, "This computer"));
+
+    h.scroll(w, Point::new(800.0, 400.0), Vec2::new(0.0, 4000.0));
+    h.settle(Duration::from_millis(250), |_| false);
+    assert!(h.find(w, "This computer").is_none());
+    assert_eq!(h.find_id(w, "model-tabs"), Some(tabs));
+    assert!(h.find(w, "Origins").is_some());
+    h.click(w, Point::new(tabs.x1 - 15.0, tabs.center().y));
+    assert_eq!(h.program().models.browse_role, None);
+    assert!(h.find(w, "Connect…").is_some());
+    assert!(!h.texts(w).iter().any(|t| t == "Recommended"));
+    h.send(Msg::BrowseModels(Some(Role::Desktop)));
+    assert!(h.find(w, "This computer").is_some());
+    assert!(h.texts(w).iter().any(|t| t.contains("desktop tasks")));
+    h.send(Msg::BrowseModels(Some(Role::Fast)));
+    assert!(h.find(w, "gpt-oss 20B").is_some());
+    assert_eq!(h.program().models.in_use, in_use);
+}
+
+#[test]
+fn alternatives_expand_inline_and_keep_their_install_actions() {
+    let mut h = harness("models-32gb");
+    let w = h.window();
+    let has_details = |h: &Harness<Tasuke>| h.texts(w).iter().any(|t| t.starts_with("By OpenAI ·"));
+    assert!(!has_details(&h));
+    assert!(h.click_text(w, "gpt-oss 20B"));
+    assert!(has_details(&h));
+    assert!(h.click_text(w, "gpt-oss 20B"));
+    assert!(!has_details(&h));
+    assert!(h.click_text(w, "Use"));
+    assert_eq!(h.program().models.in_use.as_ref().unwrap().as_str(), "gpt-oss-20b");
+    assert!(has_details(&h));
+    assert_eq!(h.texts(w).iter().filter(|t| *t == "gpt-oss 20B").count(), 1);
+}
+
+#[test]
+fn origin_filter_and_cloud_keep_an_ongoing_download_accessible() {
+    use aizome_kit::sidestep_ui::{Key, Modifiers, NamedKey};
+
+    let mut h = harness("models-32gb");
+    let w = h.window();
+    assert!(h.click_text(w, "Download"));
+    assert!(h.click_text(w, "Origins"));
+    let (popup, _) = h.popups(w)[0];
+    assert!(h.texts_in(popup).iter().any(|s| s == "China"));
+    // Check the first origin, China, in the popup's own coordinates.
+    h.click_popup(popup, aizome_kit::layout::Point::new(22.0, 53.0));
+    h.popup_keyboard(popup, Key::Named(NamedKey::Escape), Modifiers::NONE);
+    assert!(!h.program().models.show_origins);
+    assert!(h.find(w, "Origins · 1 hidden").is_some());
+    assert!(!h.texts(w).iter().any(|t| t == "Qwen4 35B-A3B"));
+    assert!(h.click_text(w, "Pause"));
+    h.send(Msg::BrowseModels(None));
+    assert!(h.click_text(w, "Resume"));
+    assert!(h.click_text(w, "Cancel"));
+    assert!(h.program().models.download.is_none());
+}
+
+#[test]
+fn rename_updates_sidebar_and_window_title() {
+    let mut h = harness("home");
+    let id = current(&h);
+    h.send(Msg::Suggest(id, "My sound stopped working".into()));
+    h.send(Msg::Rename(id));
+    h.send(Msg::RenameDraft("  Headphones  ".into()));
+    let w = h.window();
+    assert!(h.click_text(w, "Save"));
+    assert_eq!(h.program().window_title(), "Headphones — Tasuke");
+    assert!(h.texts(w).iter().any(|t| t == "Headphones"));
+}
+
+#[test]
+fn inline_picker_preserves_the_draft_selection_attachments_and_focus() {
+    use aizome_kit::sidestep_ui::{Modifiers, NamedKey};
+    use tasuke_window::attachments::Attachment;
+    let mut h = harness("cloud-home");
+    let w = h.window();
+    let id = current(&h);
+    let attachment = Attachment::from_path("Cargo.toml").unwrap();
+    h.program_mut().conversation_mut(id).unwrap().draft_attachments.push(attachment.clone());
+    h.click(w, h.find_id(w, "composer").unwrap().center());
+    h.type_text(w, "hello");
+    h.named(w, NamedKey::ArrowLeft, Modifiers::SHIFT);
+    let before = h.program().conversation(id).unwrap().draft.selection();
+    h.click(w, h.find_id(w, "composer-model").unwrap().center());
+    assert!(h.find_id(w, "model-picker-search").is_some());
+    h.type_text(w, "local");
+    assert!(!h.texts(w).iter().any(|t| t == "Claude Haiku 5.5"));
+    h.named(w, NamedKey::Enter, Modifiers::NONE);
+    assert_eq!(current(&h), id);
+    assert!(h.program().composer_panel.is_none());
+    assert_eq!(h.program().models.in_use.as_ref().unwrap().as_str(), "gemma-4-12b");
+    let c = h.program().conversation(id).unwrap();
+    assert_eq!(c.draft.text(), "hello");
+    assert_eq!(c.draft.selection(), before);
+    assert_eq!(c.draft_attachments, vec![attachment]);
+    h.type_text(w, "!");
+    assert_eq!(h.program().conversation(id).unwrap().draft.text(), "hell!");
+    h.send(Msg::ModelPickerOpen);
+    assert!(h.click_text(w, "Claude Haiku 5.5"));
+    assert_eq!(h.program().models.cloud.as_ref().unwrap().provider, tasuke_models::CloudProvider::Anthropic);
+    assert_eq!(h.program().models.recent_models.len(), 3);
+    assert_eq!(current(&h), id);
+}
+
+#[test]
+fn inline_picker_keyboard_and_dismissal_do_not_send_or_change_models() {
+    use aizome_kit::sidestep_ui::{Modifiers, NamedKey};
+    use tasuke_window::app::ComposerPanel;
+    let mut h = harness("home");
+    let w = h.window();
+    let id = current(&h);
+    let initial = h.program().models.current_choice();
+    h.key(w, aizome_kit::sidestep_ui::Key::Character("M".into()), Modifiers::SUPER | Modifiers::SHIFT);
+    h.type_text(w, "no-such-result");
+    h.named(w, NamedKey::Enter, Modifiers::NONE);
+    assert!(h.texts(w).iter().any(|t| t == "No matching models"));
+    h.named(w, NamedKey::Escape, Modifiers::NONE);
+    assert!(h.program().composer_panel.is_none());
+    h.send(Msg::ModelPickerOpen);
+    h.click(w, aizome_kit::Point::new(900.0, 110.0));
+    assert!(h.program().composer_panel.is_none());
+    assert_eq!(h.program().models.current_choice(), initial);
+    h.click(w, h.find_id(w, "composer-permissions").unwrap().center());
+    assert!(matches!(h.program().composer_panel, Some(ComposerPanel::Permissions(_))));
+    h.click(w, h.find_id(w, "permission-clipboard").unwrap().center());
+    h.click(w, h.find_id(w, "permission-screen").unwrap().center());
+    assert!(h.program().conversation(id).unwrap().clipboard);
+    assert!(h.program().conversation(id).unwrap().screen_vision);
+    assert!(h.click_text(w, "Reset chat defaults"));
+    assert!(h.program().tools_panel.chat_defaults.is_none());
+    assert!(h.program().conversation(id).unwrap().clipboard);
+    h.named(w, NamedKey::Escape, Modifiers::NONE);
+    assert!(h.program().composer_panel.is_none());
+    assert!(h.program().conversation(id).unwrap().is_empty());
+    h.send(Msg::ModelPickerOpen);
+    h.named(w, NamedKey::ArrowDown, Modifiers::NONE);
+    h.named(w, NamedKey::Enter, Modifiers::NONE);
+    assert_eq!(h.program().models.in_use.as_ref().unwrap().as_str(), "gpt-oss-20b");
+}
+
+#[test]
+fn inline_picker_uses_cached_cloud_models_and_handles_connection_cancel() {
+    use tasuke_models::{CloudModelInfo, CloudProvider};
+    use tasuke_window::app::Account;
+    let mut h = harness("home");
+    let w = h.window();
+    let id = current(&h);
+    let initial = h.program().models.current_choice();
+    h.send(Msg::ModelPickerOpen);
+    h.type_text(w, "openai");
+    assert!(h.click_text(w, "Connect OpenAI…"));
+    assert_eq!(h.program().connect.as_ref().unwrap().provider, CloudProvider::OpenAi);
+    h.send(Msg::ConnectClose);
+    assert_eq!(h.program().models.current_choice(), initial);
+    for p in [CloudProvider::OpenAi, CloudProvider::Google] {
+        let models = &mut h.program_mut().models;
+        let discovered = vec![CloudModelInfo { id: "same-id".into(), name: "Shared model".into(), context: None }];
+        if p == CloudProvider::Google {
+            models.set_account(
+                p,
+                Account::Acp {
+                    agent_name: "Antigravity".into(),
+                    connected: true,
+                    binary_missing: false,
+                    error: None,
+                    models: discovered.clone(),
+                },
+            );
+            models.google_models = discovered;
+        } else {
+            models.set_account(p, Account::Connected { hint: "test".into(), from_env: false });
+            models.openai_models = discovered;
+        }
+        h.send(Msg::ModelPickerOpen);
+        h.type_text(w, "same-id");
+        if p == CloudProvider::Google {
+            h.named(w, aizome_kit::sidestep_ui::NamedKey::ArrowDown, aizome_kit::sidestep_ui::Modifiers::NONE);
+        }
+        h.type_text(w, "\n");
+        let r = h.program().models.cloud.as_ref().unwrap();
+        assert_eq!(r.provider, p);
+        assert_eq!(r.id, "same-id");
+        assert_eq!(current(&h), id);
+    }
+    assert_eq!(h.program().models.recent_models.len(), 2);
+}
+
+#[test]
+fn a_late_reply_cannot_overwrite_the_new_models_speed() {
+    let mut h = harness("home");
+    let id = current(&h);
+    h.send(Msg::Suggest(id, "Background reply".into()));
+    h.send(Msg::ModelPickerOpen);
+    h.type_text(h.window(), "gpt-oss-20b\n");
+    h.advance(Duration::from_secs(20));
+    assert!(h.program().conversation(id).unwrap().turn.is_none());
+    assert_eq!(h.program().models.in_use.as_ref().unwrap().as_str(), "gpt-oss-20b");
+    assert_eq!(h.program().speed, None);
+}
+
+#[test]
+fn picker_reveals_keyboard_selection_and_keeps_search_still() {
+    use aizome_kit::sidestep_ui::{Modifiers, NamedKey};
+    use tasuke_models::{CloudModelInfo, CloudProvider};
+    use tasuke_window::app::Account;
+    let mut h = harness("home");
+    let w = h.window();
+    h.resize(w, aizome_kit::Size::new(760.0, 520.0));
+    let models = &mut h.program_mut().models;
+    models.set_account(CloudProvider::OpenAi, Account::Connected { hint: "test".into(), from_env: false });
+    models.openai_models = (0..40)
+        .map(|n| CloudModelInfo { id: format!("special-{n}"), name: format!("Example {n}"), context: None })
+        .collect();
+    h.send(Msg::ModelPickerOpen);
+    let search = h.find_id(w, "model-picker-search").unwrap();
+    h.type_text(w, "openai special");
+    for _ in 0..32 {
+        h.named(w, NamedKey::ArrowDown, Modifiers::NONE);
+    }
+    assert_eq!(h.find_id(w, "model-picker-search").unwrap(), search);
+    let row = h.find(w, "Example 32").unwrap();
+    assert!(row.y0 >= search.y1 && row.y1 < h.find(w, "Manage models…").unwrap().y0);
+    h.named(w, NamedKey::Enter, Modifiers::NONE);
+    assert_eq!(h.program().models.cloud.as_ref().unwrap().id, "special-32");
+    h.send(Msg::ModelPickerOpen);
+    h.send(Msg::Show(Page::Compare));
+    assert!(h.program().composer_panel.is_none());
+}
+
+mod common;
+
+#[test]
+fn project_groups_keep_active_threads_visible_and_ignore_picker_recency() {
+    let app = common::project_threads();
+    let unread = app.recent().into_iter().find(|c| c.unseen_reply).unwrap().id;
+    let active = app.recent().into_iter().find(|c| c.daemon_running).unwrap().id;
+    let pending = app.recent().into_iter().find(|c| c.needs_you() && c.project.is_some()).unwrap().id;
+    let mut h = Harness::with(app, Appearance::default(), false);
+    let w = h.window();
+    let row = |h: &Harness<Tasuke>, id: tasuke_window::app::ConvId| h.find_id(w, &format!("thread-{}", id.0));
+    let pos = |h: &Harness<Tasuke>, id| h.find_id(w, id).unwrap().y0;
+    assert!(row(&h, pending).unwrap().y0 < row(&h, active).unwrap().y0);
+    assert!(row(&h, active).unwrap().y0 < pos(&h, "group-os"));
+    assert!(pos(&h, "group-os") < pos(&h, "group-docs"));
+    assert!(pos(&h, "group-docs") < pos(&h, "group-"));
+    assert!(h.texts(w).iter().any(|t| t == "sekka · feat/desktop +1"));
+    assert!(h.texts(w).iter().any(|t| t.contains("Antigravity · Gemini Pro")));
+    let before = row(&h, unread).unwrap();
+    h.click(w, before.center());
+    assert_eq!(current(&h), unread);
+    assert!(!h.program().conversation(unread).unwrap().unseen_reply);
+    assert_eq!(row(&h, unread), Some(before));
+    assert!(pos(&h, "group-os") < pos(&h, "group-docs"));
+    h.click(w, h.find_id(w, "group-docs").unwrap().center());
+    assert!(row(&h, unread).is_none());
+    assert!(row(&h, pending).is_some());
+    h.send(Msg::Show(Page::Conversation(unread)));
+    assert_eq!(row(&h, unread), Some(before));
+    h.click(w, h.find_id(w, "group-os").unwrap().center());
+    assert!(row(&h, active).is_some());
+    h.click(w, h.find_id(w, "new-in-os").unwrap().center());
+    assert_eq!(h.program().conversation(current(&h)).unwrap().project.as_deref(), Some("os"));
+    assert!(!h.program().collapsed_projects.contains("os"));
+    h.click(w, h.find_id(w, "new-in-").unwrap().center());
+    assert!(h.program().conversation(current(&h)).unwrap().project.is_none());
+}
+
+#[test]
+fn unavailable_project_is_readable_and_detaching_reveals_the_destination() {
+    let mut app = common::project_threads();
+    app.projects.retain(|p| p.id != "os");
+    app.collapsed_projects.insert(String::new());
+    let mut h = Harness::with(app, Appearance::default(), false);
+    let w = h.window();
+    assert!(h.texts(w).iter().any(|t| t == "@os · unavailable"));
+    assert!(h.find_id(w, "new-in-os").is_none());
+    let id = current(&h);
+    h.send(Msg::SetConversationProject(id, None));
+    assert!(!h.program().collapsed_projects.contains(""));
+    assert!(h.find_id(w, &format!("thread-{}", id.0)).is_some());
+    h.click(w, h.find_id(w, "rename-thread").unwrap().center());
+    assert_eq!(h.focused_name(w).as_deref(), Some("rename-session"));
+}
+
+#[test]
+fn changing_the_composer_model_only_affects_later_answers() {
+    use tasuke_models::ModelId;
+    let mut h = harness("home");
+    let id = current(&h);
+    let first = h.program().models.current_choice();
+    h.send(Msg::Suggest(id, "First prompt".into()));
+    h.advance(Duration::from_secs(20));
+    h.send(Msg::Use(ModelId::new("gpt-oss-20b")));
+    let second = h.program().models.current_choice();
+    assert_ne!(first, second);
+    assert_eq!(h.program().conversation(id).unwrap().latest_model(), first.as_ref());
+    h.send(Msg::Suggest(id, "Second prompt".into()));
+    h.advance(Duration::from_secs(20));
+    let c = h.program().conversation(id).unwrap();
+    assert_eq!(c.latest_model(), second.as_ref());
+    let answers: Vec<_> = c
+        .transcript
+        .items
+        .iter()
+        .filter_map(|item| match &item.body {
+            Body::Answer(a) if a.first => Some(a.model.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(answers, [first, second]);
+}
+
+#[test]
+fn compact_scrolled_sidebar_keeps_the_unread_row_and_its_neighbors_in_place() {
+    use aizome_kit::layout::{Point, Vec2};
+    let app = common::project_threads();
+    let unread = app.recent().into_iter().find(|c| c.unseen_reply).unwrap().id;
+    let mut h = Harness::with(app, Appearance::default(), false);
+    let w = h.window();
+    h.resize(w, aizome_kit::Size::new(760.0, 520.0));
+    h.scroll(w, Point::new(150.0, 225.0), Vec2::new(0.0, 1000.0));
+    h.settle(Duration::from_millis(500), |_| false);
+    let row = format!("thread-{}", unread.0);
+    let before = h.find_id(w, &row).unwrap();
+    let next_group = h.find_id(w, "group-").unwrap();
+    h.click(w, before.center());
+    assert_eq!(current(&h), unread);
+    assert_eq!(h.find_id(w, &row), Some(before));
+    assert_eq!(h.find_id(w, "group-"), Some(next_group));
+}
+
+#[test]
+fn machines_page_starts_remote_chat_guards_tools_only_and_handles_approvals() {
+    use tasuke_window::app::ComposerPanel;
+    let mut app = Tasuke::fixture("machines").expect("machines fixture");
+    // Simulate a laptop with no local model downloaded: remote chats must still work.
+    app.chip.state = tasuke_window::app::ModelState::Missing;
+    app.chip.name.clear();
+    let mut h = harness_from(app);
+    let w = h.window();
+
+    let texts = h.texts(w);
+    assert!(texts.iter().any(|t| t == "sekka-5090"), "{texts:?}");
+    assert!(texts.iter().any(|t| t == "Ready"), "{texts:?}");
+    assert!(texts.iter().any(|t| t == "sekka-mini8600"), "{texts:?}");
+    assert!(texts.iter().any(|t| t == "Tools only"), "{texts:?}");
+    assert!(texts.iter().any(|t| t == "work-laptop"), "{texts:?}");
+    assert!(texts.iter().any(|t| t == "Offline"), "{texts:?}");
+
+    // Tools-only peers open a prefilled local conversation instead of a direct remote chat.
+    assert!(h.find_id(w, "machine-chat-sekka-mini8600").is_none());
+    let tools_btn = h.find_id(w, "machine-tools-sekka-mini8600").expect("tools-only action");
+    h.click(w, tools_btn.center());
+    let local_id = current(&h);
+    let local_c = h.program().conversation(local_id).unwrap();
+    assert!(!local_c.is_remote());
+    assert!(local_c.draft.text().contains("sekka-mini8600"));
+
+    // Empty local conversations can open the composer machine picker and switch target in place.
+    let machine_btn = h.find_id(w, "composer-machine").expect("composer machine button");
+    h.click(w, machine_btn.center());
+    assert!(matches!(h.program().composer_panel, Some(ComposerPanel::Machines(id)) if id == local_id));
+    let remote_row = h.find_id(w, "composer-machine-sekka-5090").expect("sekka-5090 option");
+    h.click(w, remote_row.center());
+    assert!(h.program().composer_panel.is_none());
+    assert_eq!(h.program().conversation(local_id).unwrap().remote_machine(), Some("sekka-5090"));
+
+    let machine_btn = h.find_id(w, "composer-machine").expect("composer machine button on remote empty chat");
+    h.click(w, machine_btn.center());
+    assert!(matches!(h.program().composer_panel, Some(ComposerPanel::Machines(id)) if id == local_id));
+    let local_row = h.find_id(w, "composer-machine-local").expect("This computer option");
+    h.click(w, local_row.center());
+    assert!(h.program().composer_panel.is_none());
+    assert!(!h.program().conversation(local_id).unwrap().is_remote());
+
+    // Starting a new remote chat from Machines works even when no local model exists.
+    h.send(Msg::Show(Page::Machines));
+    let chat_btn = h.find_id(w, "machine-chat-sekka-5090").expect("New chat button");
+    h.click(w, chat_btn.center());
+    let rem_id = current(&h);
+    assert_eq!(h.program().conversation(rem_id).unwrap().remote_machine(), Some("sekka-5090"));
+
+    // Remote permissions panel omits Bypass, Screen, Clipboard, and Desktop control,
+    // clamps Bypass -> Auto, and leaves local chat defaults untouched.
+    h.send(Msg::PermissionsOpen(rem_id));
+    assert!(h.find_id(w, "permission-desktop").is_none());
+    assert!(h.find_id(w, "permission-screen").is_none());
+    h.send(Msg::CommandMode(rem_id, 3));
+    let rem_c = h.program().conversation(rem_id).unwrap();
+    assert_eq!(rem_c.permission_mode, tasuke_models::PermissionMode::Auto);
+    assert!(!rem_c.desktop && !rem_c.screen_vision && !rem_c.clipboard);
+    assert!(h.program().tools_panel.chat_defaults.is_none());
+    h.send(Msg::ComposerPanelClose);
+
+    // Sending on the remote chat plays through to an approval card and answers Run.
+    h.send(Msg::Edit(rem_id, aizome_kit::EditorAction::Insert("Clean old journal logs".into())));
+    h.send(Msg::Send(rem_id));
+    h.advance(Duration::from_secs(20));
+    let pending = h
+        .program()
+        .conversation(rem_id)
+        .unwrap()
+        .transcript
+        .pending_approval()
+        .map(|t| t.call_id.clone())
+        .expect("remote approval card");
+    assert!(h.click_text(w, "Run"));
+    h.advance(Duration::from_secs(20));
+    let finished = h.program().conversation(rem_id).unwrap();
+    assert!(!finished.is_busy());
+    assert_eq!(finished.transcript.tool(&pending).unwrap().state, ToolState::Done { exit: Some(0) });
+
+    // Non-empty remote conversation: picking This computer starts a fresh local chat without altering rem_id.
+    let machine_btn = h.find_id(w, "composer-machine").expect("composer machine on non-empty remote chat");
+    h.click(w, machine_btn.center());
+    assert!(matches!(h.program().composer_panel, Some(ComposerPanel::Machines(id)) if id == rem_id));
+    let local_row = h.find_id(w, "composer-machine-local").expect("This computer option");
+    h.click(w, local_row.center());
+    let fresh_id = current(&h);
+    assert_ne!(fresh_id, rem_id);
+    assert!(!h.program().conversation(fresh_id).unwrap().is_remote());
+    assert_eq!(h.program().conversation(rem_id).unwrap().remote_machine(), Some("sekka-5090"));
+
+    // Picking a tools-only peer from the composer opens a prefilled local conversation.
+    h.send(Msg::Edit(fresh_id, aizome_kit::EditorAction::Replace { range: 0..h.program().conversation(fresh_id).unwrap().draft.text().len(), text: String::new() }));
+    let machine_btn = h.find_id(w, "composer-machine").expect("composer machine on local chat");
+    h.click(w, machine_btn.center());
+    let tools_row = h.find_id(w, "composer-machine-sekka-mini8600").expect("tools-only peer row");
+    h.click(w, tools_row.center());
+    let tools_conv = current(&h);
+    assert!(!h.program().conversation(tools_conv).unwrap().is_remote());
+    assert!(h.program().conversation(tools_conv).unwrap().draft.text().contains("sekka-mini8600"));
+}
+
+fn harness_from(app: Tasuke) -> Harness<Tasuke> {
+    Harness::with(app, Appearance::default(), false)
 }

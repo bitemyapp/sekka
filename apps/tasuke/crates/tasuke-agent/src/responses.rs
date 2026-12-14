@@ -118,7 +118,9 @@ pub(crate) fn body_with_tools(
         body.insert("max_output_tokens".into(), json!(max_tokens.0.max(MAX_OUTPUT_TOKENS)));
     }
     let mut all_tools: Vec<Value> = tools.iter().filter_map(tool).collect();
-    let (builtins, extra_includes) = provider_tools::openai_builtin_tools(openai_tools, screen, desktop_active, act);
+    // Also cover callers outside the turn loop, before building includes or resolving MCP tokens.
+    let effective = openai_tools.for_model(model, subscription_sharing);
+    let (builtins, extra_includes) = provider_tools::openai_builtin_tools(&effective, screen, desktop_active, act);
     all_tools.extend(builtins);
     if !all_tools.is_empty() {
         body.insert("tools".into(), Value::Array(all_tools));
@@ -144,6 +146,23 @@ pub(crate) fn body_with_tools(
     Value::Object(body)
 }
 
+/// Handle new model restrictions only when the error explicitly rejects an
+/// offered built-in. Never drop functions or guess from a parameter error.
+pub(crate) fn unsupported_tool(body: &Value, message: &str) -> Option<&'static tasuke_models::ToolSpec> {
+    let tools = body.get("tools")?.as_array()?;
+    let message = message.to_ascii_lowercase();
+    tasuke_models::OPENAI_TOOL_SPECS.iter().find(|spec| {
+        let kind = match spec.id {
+            "hosted_shell" => "shell",
+            "computer_use" => "computer_use_preview",
+            id => id,
+        };
+        tools.iter().any(|t| t["type"] == kind)
+            && (message.contains(&format!("tool '{kind}' is not supported"))
+                || message.contains(&format!("does not support the '{kind}' tool")))
+    })
+}
+
 /// A tool's chat-completions schema as a Responses function tool.
 fn tool(t: &Value) -> Option<Value> {
     let f = t.get("function")?;
@@ -160,20 +179,43 @@ fn user_content(content: &Content) -> Vec<Value> {
     match content {
         Content::Text(t) if t.is_empty() => Vec::new(),
         Content::Text(t) => vec![json!({"type": "input_text", "text": t})],
-        Content::Parts(parts) => parts
-            .iter()
-            .filter_map(|p| match p {
-                Part::Text { text } if text.is_empty() => None,
-                Part::Text { text } => Some(json!({"type": "input_text", "text": text})),
-                Part::Image { path } => Some(match std::fs::read(path) {
-                    Ok(bytes) => {
-                        let mime = crate::vision::media_type_for(&bytes, path);
-                        json!({"type": "input_image", "image_url": format!("data:{mime};base64,{}", base64(&bytes))})
+        Content::Parts(parts) => {
+            let mut out = Vec::new();
+            for p in parts {
+                match p {
+                    Part::Text { text } if text.is_empty() => {}
+                    Part::Text { text } => out.push(json!({"type": "input_text", "text": text})),
+                    Part::Image { path } => out.push(match std::fs::read(path) {
+                        Ok(bytes) => {
+                            let mime = crate::vision::media_type_for(&bytes, path);
+                            json!({"type": "input_image", "image_url": format!("data:{mime};base64,{}", base64(&bytes))})
+                        }
+                        Err(_) => json!({"type": "input_text", "text": "[an attached image that is no longer on disk]"}),
+                    }),
+                    Part::File { path, name, mime } => {
+                        if mime == "application/pdf"
+                            && let Ok(bytes) = std::fs::read(path)
+                            && bytes.len() <= crate::chat::INLINE_PDF_LIMIT
+                        {
+                            out.push(json!({
+                                "type": "input_file",
+                                "filename": name,
+                                "file_data": format!("data:application/pdf;base64,{}", base64(&bytes)),
+                            }));
+                            out.push(json!({
+                                "type": "input_text",
+                                "text": format!("[Attached PDF: {name} ({} bytes) at {}]", bytes.len(), path.display()),
+                            }));
+                        } else {
+                            let text =
+                                crate::chat::format_file_part_text(path, name, mime, crate::chat::INLINE_TEXT_LIMIT * 2);
+                            out.push(json!({"type": "input_text", "text": text}));
+                        }
                     }
-                    Err(_) => json!({"type": "input_text", "text": "[a screenshot that is no longer on disk]"}),
-                }),
-            })
-            .collect(),
+                }
+            }
+            out
+        }
     }
 }
 
@@ -430,6 +472,15 @@ mod tests {
     fn schema() -> Value {
         json!({"type": "function", "function": {"name": "run_command", "description": "Run a command.",
                "parameters": {"type": "object", "properties": {"command": {"type": "string"}}}}})
+    }
+
+    #[test]
+    fn only_explicitly_rejected_builtins_are_paused() {
+        let body = json!({"tools": [{"type": "function"}, {"type": "shell"}]});
+        assert_eq!(unsupported_tool(&body, "Tool 'shell' is not supported").unwrap().id, "hosted_shell");
+        assert!(unsupported_tool(&body, "Tool 'function' is not supported").is_none());
+        assert!(unsupported_tool(&body, "Tool 'web_search' is not supported").is_none());
+        assert!(unsupported_tool(&body, "Invalid parameter for tool 'shell'").is_none());
     }
 
     #[test]

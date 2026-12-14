@@ -64,6 +64,17 @@ in
     # The command, the polkit action (share/polkit-1/actions) and the skills.
     environment.systemPackages = [ cfg.package ];
 
+    # The window can come from a different flake input than the daemon.
+    # Match the running binary to its package, including standalone overrides.
+    environment.etc."tasuke/builds.json".text = builtins.toJSON (
+      builtins.listToAttrs (
+        map (pkg: {
+          name = builtins.unsafeDiscardStringContext (baseNameOf (toString pkg));
+          value = pkg.tasukeSourceInfo;
+        }) (builtins.filter (pkg: (pkg.tasukeSourceInfo or null) != null) config.environment.systemPackages)
+      )
+    );
+
     # The helper runs through pkexec, which works only through NixOS's setuid
     # wrapper; recent NixOS has it only when something asks for it.
     security.polkit = {

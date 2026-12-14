@@ -7,14 +7,15 @@ use std::path::PathBuf;
 use tasuke_daemon::DaemonClient;
 use tasuke_models::{
     ANTHROPIC_TOOL_SPECS, CloudProvider, Config, GENERIC_TOOL_SPECS, McpServerConfig, OPENAI_TOOL_SPECS, Paths,
-    parse_csv_list, secrets,
+    PermissionMode, parse_csv_list, secrets,
 };
 
 const USAGE: &str = "\
 usage: tasuke tools [SUBCOMMAND] [options]
 
-  [list] [--json]                             show auto-approve & all generic/OpenAI/Anthropic tools
-  auto-approve on|off                         toggle default automatic permission for commands
+  [list] [--json]                             show permissions & all generic/OpenAI/Anthropic tools
+  permissions manual|auto|bypass              set default permission mode (manual, auto, or bypass)
+  auto-approve on|off                         legacy alias for permissions auto|manual
   enable generic|openai|anthropic TOOL_ID     expose a tool to agents
   disable generic|openai|anthropic TOOL_ID    hide a tool from agents
   openai search-size low|medium|high          set OpenAI web_search context size
@@ -111,16 +112,28 @@ fn inner(args: &[String]) -> Result<(), ToolsErr> {
             Ok(())
         }
         "reset" => {
-            cfg.agent.auto_approve_commands = false;
+            cfg.agent.set_permission_mode(PermissionMode::Manual);
             cfg.tools.reset_defaults_keeping_mcp();
             save_and_reload(&cfg)?;
             println!("Reset tool toggles and options to defaults (existing MCP servers were kept).");
             Ok(())
         }
+        "permissions" | "permission" | "mode" => {
+            let v = tail.first().ok_or_else(|| usage("permissions needs manual, auto, or bypass"))?;
+            let mode = PermissionMode::parse(v)
+                .ok_or_else(|| usage(format!("expected manual, auto, or bypass, got {v:?}")))?;
+            cfg.agent.set_permission_mode(mode);
+            if mode != PermissionMode::Manual {
+                cfg.agent.act = true;
+            }
+            save_and_reload(&cfg)?;
+            println!("Permissions: {} ({}).", mode.label(), mode.as_str());
+            Ok(())
+        }
         "auto-approve" => {
             let v = tail.first().ok_or_else(|| usage("auto-approve needs on or off"))?;
             let on = parse_bool(v).map_err(usage)?;
-            cfg.agent.auto_approve_commands = on;
+            cfg.agent.set_permission_mode(if on { PermissionMode::Auto } else { PermissionMode::Manual });
             if on {
                 cfg.agent.act = true;
             }
@@ -234,6 +247,7 @@ fn inner(args: &[String]) -> Result<(), ToolsErr> {
             let list = match provider {
                 CloudProvider::OpenAi => &mut cfg.tools.openai.mcp_servers,
                 CloudProvider::Anthropic => &mut cfg.tools.anthropic.mcp_servers,
+                CloudProvider::Google => unreachable!("validated above"),
             };
             match action {
                 "add" => {
@@ -351,18 +365,22 @@ fn print_list(cfg: &Config, as_json: bool) {
                 srv.authorization_token = Some("***".into());
             }
         }
+        let mode = cfg.agent.effective_permission_mode();
         let out = serde_json::json!({
             "act": cfg.agent.act,
+            "permission_mode": mode.as_str(),
             "auto_approve_commands": cfg.agent.auto_approve_commands,
             "tools": redacted_tools,
         });
         println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
         return;
     }
+    let mode = cfg.agent.effective_permission_mode();
     println!(
-        "Command permissions: Act={}, Auto-approve commands={}",
+        "Command permissions: Act={}, Mode={} ({})",
         if cfg.agent.act { "on" } else { "off" },
-        if cfg.agent.auto_approve_commands { "on" } else { "off" }
+        mode.label(),
+        mode.as_str()
     );
     println!("\nGeneric tools ({}/{}):", cfg.tools.generic.enabled_count(), GENERIC_TOOL_SPECS.len());
     for s in GENERIC_TOOL_SPECS {

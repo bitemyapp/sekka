@@ -140,6 +140,7 @@ pub fn timing(key: &str, catalog: &Catalog, hw: &Hardware) -> Option<Measured> {
         return Some(match r.provider {
             CloudProvider::Anthropic => made(74.3, 1180, None, 331, "Anthropic".into()),
             CloudProvider::OpenAi => made(96.1, 2240, None, 402, "OpenAI".into()),
+            CloudProvider::Google => made(85.0, 950, None, 350, "Google".into()),
         });
     }
     let entry = catalog.get(&ModelId::new(key))?;
@@ -153,6 +154,7 @@ pub fn account_models(p: CloudProvider) -> Vec<String> {
     let names: &[&str] = match p {
         CloudProvider::Anthropic => &["Claude Fable 5.1", "Claude Opus 5.5", "Claude Sonnet 5.5", "Claude Haiku 5.5"],
         CloudProvider::OpenAi => &["GPT-6 Astra", "GPT-6.1 Terra", "GPT-6 Luna"],
+        CloudProvider::Google => &["Antigravity Default"],
     };
     names.iter().map(|n| (*n).to_owned()).collect()
 }
@@ -567,7 +569,15 @@ pub fn server_down() -> Script {
                 retryable: true,
             },
         )
-        .event(20, Event::TurnFinished { reason: FinishReason::Failed, usage: Usage::default(), decode_tps: None })
+        .event(
+            20,
+            Event::TurnFinished {
+                reason: FinishReason::Failed,
+                usage: Usage::default(),
+                decode_tps: None,
+                resolved_model: None,
+            },
+        )
         .build()
 }
 
@@ -603,11 +613,150 @@ pub fn unscripted() -> Script {
         .build()
 }
 
+/// Inspect systemd journal usage on `sekka-5090` and ask to vacuum old logs.
+pub fn remote_cleanup() -> Script {
+    Builder::new()
+        .start()
+        .think("Check disk space and journal size on sekka-5090 first, then ask before cleaning anything.")
+        .look("r1", "run_command", json!({"command": "df -h / /nix", "purpose": "Check disk usage on sekka-5090"}), DF, Some(0), 70)
+        .look(
+            "r2",
+            "run_command",
+            json!({"command": "journalctl --disk-usage", "purpose": "See how much space old journal logs use"}),
+            "Archived and active journals take up 4.6G in the file system.",
+            Some(0),
+            90,
+        )
+        .say("Journals on **sekka-5090** are using **4.6 GB**. Vacuuming logs older than 14 days keeps recent diagnostics while freeing about 4.1 GB.")
+        .ask(
+            "r3",
+            "run_command",
+            json!({
+                "command": "journalctl --vacuum-time=14d",
+                "purpose": "Remove systemd journal logs older than 14 days on sekka-5090"
+            }),
+            Approval::Ask { reason: "journalctl --vacuum-time deletes archived system logs".into() },
+        )
+        .runs("r3", "Vacuuming done, freed 4.1G of archived journals.", Some(0), 1200)
+        .say("Done on **sekka-5090**: **4.1 GB freed**.")
+        .finish(72.0)
+        .otherwise("r3")
+        .say("Left journal logs untouched on **sekka-5090**.")
+        .finish(72.0)
+        .then()
+        .build()
+}
+
+/// Sample peer machines shown in the `machines` fixture.
+pub fn remote_machines() -> Vec<crate::app::MachineEntry> {
+    use crate::app::{MachineEntry, RemoteSessionItem};
+    let n = CLOCK.now;
+    vec![
+        MachineEntry {
+            name: "sekka-5090".into(),
+            dns_name: Some("sekka-5090.tailnet.ts.net".into()),
+            address: "100.85.67.110:8739".into(),
+            online: true,
+            reachable: true,
+            configured: false,
+            hostname: Some("sekka-5090".into()),
+            model: Some("gemma-4-31b".into()),
+            provider: None,
+            has_model: true,
+            remote_tools: true,
+            hardware: Some("NVIDIA GeForce RTX 5090 32 GB · 64 GB RAM".into()),
+            projects: vec!["sekka".into(), "infra".into()],
+            active_turns: 1,
+            error: None,
+            sessions: vec![
+                RemoteSessionItem {
+                    id: "rem-s2".into(),
+                    title: "Clean up journal logs on 5090".into(),
+                    project: Some("infra".into()),
+                    created: n - 45_000,
+                    updated: n - 20_000,
+                    running: true,
+                },
+                RemoteSessionItem {
+                    id: "rem-s1".into(),
+                    title: "Is my graphics card running hot?".into(),
+                    project: Some("sekka".into()),
+                    created: n - 2 * HOUR,
+                    updated: n - 2 * HOUR + 12_000,
+                    running: false,
+                },
+            ],
+            subscribed: true,
+        },
+        MachineEntry {
+            name: "sekka-mini8600".into(),
+            dns_name: Some("sekka-mini8600.tailnet.ts.net".into()),
+            address: "100.98.212.70:8739".into(),
+            online: true,
+            reachable: true,
+            configured: false,
+            hostname: Some("sekka-mini8600".into()),
+            model: None,
+            provider: None,
+            has_model: false,
+            remote_tools: true,
+            hardware: Some("AMD Radeon 780M · 32 GB RAM".into()),
+            projects: Vec::new(),
+            active_turns: 0,
+            error: None,
+            sessions: Vec::new(),
+            subscribed: true,
+        },
+        MachineEntry {
+            name: "work-laptop".into(),
+            dns_name: None,
+            address: "100.77.12.9:8739".into(),
+            online: false,
+            reachable: false,
+            configured: false,
+            hostname: None,
+            model: None,
+            provider: None,
+            has_model: false,
+            remote_tools: false,
+            hardware: None,
+            projects: Vec::new(),
+            active_turns: 0,
+            error: None,
+            sessions: Vec::new(),
+            subscribed: false,
+        },
+    ]
+}
+
+/// Replay a scripted transcript for opening a fixture remote session.
+pub fn remote_session_replay(session_id: &str, now: Millis) -> (crate::transcript::Transcript, bool) {
+    let mut t = crate::transcript::Transcript::new();
+    let script = if session_id == "rem-s1" {
+        t.user("Is my graphics card running hot?", now - 2 * HOUR);
+        gpu_heat()
+    } else {
+        t.user("Clean up journal logs on 5090", now - 45_000);
+        remote_cleanup()
+    };
+    let mut player = crate::script::Player::new(script);
+    let mut at = now - 45_000;
+    while let Some(d) = player.next_in() {
+        at += d.as_millis() as Millis;
+        if let Some(e) = player.advance() {
+            t.apply(e, at);
+        }
+    }
+    (t, !player.is_done())
+}
+
 /// The script for a message, in a fixture: a suggestion's, or none.
 pub fn script_for(text: &str) -> Script {
     let t = text.to_lowercase();
     if t.contains("check-up") || t.contains("checkup") {
         checkup()
+    } else if t.contains("journal") {
+        remote_cleanup()
     } else if t.contains("disk") {
         disk()
     } else if t.contains("day theme") {

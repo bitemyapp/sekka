@@ -132,9 +132,9 @@ pub fn devices(hw: &Hardware) -> Vec<Device> {
     out
 }
 
-/// Where a model can live on this machine, and how much of it: the
-/// sentence under the summary.
-pub fn budget_words(hw: &Hardware) -> String {
+type Budget<'a> = (Bytes, &'a Gpu);
+
+fn gpu_budgets(hw: &Hardware) -> (Option<Budget<'_>>, Option<Budget<'_>>) {
     // As `fit` places models: a GPU with its own memory first (the largest
     // budget), then unified memory, then the processor.
     let dedicated = hw
@@ -143,6 +143,22 @@ pub fn budget_words(hw: &Hardware) -> String {
         .filter_map(|g| fit::gpu_budget(g, fit::MemoryBasis::Total).map(|b| (b, g)))
         .max_by_key(|(b, _)| *b);
     let unified = hw.gpus.iter().filter_map(|g| fit::unified_budget(g, hw).map(|b| (b, g))).max_by_key(|(b, _)| *b);
+    (dedicated, unified)
+}
+
+pub fn machine_summary(hw: &Hardware) -> String {
+    let (dedicated, unified) = gpu_budgets(hw);
+    let (device, budget) = match dedicated.or(unified) {
+        Some((budget, gpu)) => (short_gpu_name(gpu), budget),
+        None => ("CPU".to_owned(), fit::ram_budget(hw)),
+    };
+    format!("{device} · {} for models · {} RAM", size(budget), installed_size(hw.ram.total))
+}
+
+/// Where a model can live on this machine, and how much of it: the
+/// sentence under the summary.
+pub fn budget_words(hw: &Hardware) -> String {
+    let (dedicated, unified) = gpu_budgets(hw);
     match (dedicated, unified) {
         (Some((b, g)), shared) => {
             let total = g.dedicated_total().unwrap_or_default();
@@ -609,25 +625,21 @@ fn card(
     }
 }
 
-/// The page's sections, one per role, each ranked by `recommend`.
-pub fn sections(
+/// Rank only the role being browsed.
+pub fn section(
+    role: Role,
     hw: &Hardware,
     catalog: &Catalog,
     prefs: &Preferences,
     installs: &Installs,
     in_use: Option<&ModelId>,
-) -> Vec<Section> {
-    Role::ALL
+) -> Section {
+    let (title, about) = role_title(role);
+    let cards = recommend(hw, catalog, role, prefs)
         .iter()
-        .map(|&role| {
-            let (title, about) = role_title(role);
-            let cards = recommend(hw, catalog, role, prefs)
-                .iter()
-                .filter_map(|r| catalog.get(&r.id).map(|e| card(e, r, catalog, hw, installs, in_use)))
-                .collect();
-            Section { role, title, about, cards }
-        })
-        .collect()
+        .filter_map(|r| catalog.get(&r.id).map(|e| card(e, r, catalog, hw, installs, in_use)))
+        .collect();
+    Section { role, title, about, cards }
 }
 
 /// The origins a person can hide models by, as the catalog has them.
@@ -831,9 +843,8 @@ mod tests {
     fn every_role_has_a_recommendation_on_each_fixture_machine() {
         let catalog = Catalog::load_default();
         for hw in [fixture::laptop_8gb(), fixture::desktop_32gb(), fixture::apu_128gb()] {
-            let s = sections(&hw, &catalog, &Preferences::default(), &Installs::new(), None);
-            assert_eq!(s.len(), 3);
-            for sec in &s {
+            for role in Role::ALL {
+                let sec = section(role, &hw, &catalog, &Preferences::default(), &Installs::new(), None);
                 assert!(!sec.cards.is_empty(), "{:?} on {}", sec.role, hw.gpus[0].name);
                 assert!(!sec.cards[0].maker.is_empty() && !sec.cards[0].licence.is_empty());
             }
@@ -845,7 +856,8 @@ mod tests {
         let catalog = Catalog::load_default();
         let hw = fixture::desktop_32gb();
         let prefs = Preferences { exclude_lineage: vec!["China".into()] };
-        for s in sections(&hw, &catalog, &prefs, &Installs::new(), None) {
+        for role in Role::ALL {
+            let s = section(role, &hw, &catalog, &prefs, &Installs::new(), None);
             assert!(s.cards.iter().all(|c| !c.origin.contains("China")), "{:?}", s.role);
         }
         assert!(origins(&catalog).contains(&"China".to_owned()));

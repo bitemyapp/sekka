@@ -118,7 +118,7 @@ Sensitive read paths need approval too. The policy has exhaustive unit tests; wh
 
 ```rust
 pub enum Event {
-    TurnStarted { turn: u32 },
+    TurnStarted { turn: TurnNumber, provider: Option<CloudProvider>, model: Option<String> },
     ReasoningDelta { text: String },
     TextDelta { text: String },
     ToolCall { id: String, call: ToolCall, needs: Approval },  // Approval::None | Ask { reason } | AskRoot { reason }
@@ -126,7 +126,7 @@ pub enum Event {
     ToolOutput { id: String, output: ToolOutput },            // text (capped), exit code, optional image path
     MemoryChanged,
     Notice { level: Level, text: String },                    // context trimmed, step budget hit, model loading…
-    TurnFinished { reason: FinishReason, usage: Usage, decode_tps: Option<f32> },
+    TurnFinished { reason: FinishReason, usage: Usage, decode_tps: Option<f32>, resolved_model: Option<String> },
     Error { text: String, retryable: bool },
 }
 ```
@@ -211,12 +211,12 @@ tasuke ask [--act] [--desktop] [--approve never|ask|all] [--model ID|anthropic/I
 
 The window follows Omperor's principles (`~/work/omperor-aizome/docs/PRODUCT_DIRECTION.md`): conversation at the centre, evidence inline and inspectable, nothing modal except short decisions, and state retained when switching.
 
-- **Sidebar:** New, a search over titles and what was said, and the conversations: those waiting for an answer first, then by when. At its foot, a download while there is one, and Settings.
-- **First page:** indigo cloth with a sashiko stitch, one pattern for each day of the week (`ui/cloth.rs`); the composer lies over its edge, with things to ask under it and the line saying what leaves the computer.
-- **Conversation:** one column at one text size, read like a document. What was asked is in bold with a rule at its left; what came of it follows, each step with a glyph for how it went. Decided on purpose: a redesign that set questions as headings and hung the answers on a drawn thread was tried (December 2026) and taken back.
-  - Markdown answers.
+- **Sidebar.** Waiting for you (with amber marks) and Working stay above settled conversations, with search over titles and what was said. Each thread appears once. Project groups follow their newest settled conversation, with No project last; settled remote conversations group under their peer machine (`machine:<name>`). Opening a thread clears its unread dot without changing its position. Collapsed project slugs live in `[window].collapsed_projects`, with the empty string for No project. Each group's plus button starts a conversation there. Projects, Machines, Models, Tools, Prompt, Voice & HUD and Memory stay below the list. Compare Models opens from the Go menu and the Models page.
+- **Conversation header.** The project picker sits beside the title, primary folder and branch. Rename and voice controls act on this conversation.
+- **Conversation & Transcript:**
+  - Markdown answers read like a document. What was asked is in bold with a rule at its left; the answer and tool steps follow, using provider/model metadata from turn events when known. The composer selection applies to future sends.
   - Each tool call is a compact line (verb and command or target, then its state), opening to the full output. Looks in a row fold into "Looked at 6 things".
-  - Approval cards are inline, edged in amber while they wait. They show the purpose, the command in monospace, and why approval is needed. The buttons are **Run** / **Run as administrator** and **Don't run**, with no default button, and no key answers them. Answered, a card stays, saying what was decided and what came of it.
+  - Approval cards are inline, edged in amber while they wait. They show the command in monospace, the purpose, and why approval is needed. The buttons are **Run** / **Run as administrator** and **Don't run**, with no default button, and no key answers them. Answered, a card stays in place.
   - Screenshots show as thumbnails.
 - **Composer:** two controls open over it. One says how far it may go (Look only, Ask first, Auto-run); the other what it may use besides commands (the screen, the clipboard, the mouse and keys). Under it, the project and the model with its state: loading, ready, or asleep (it loads on send), plus speed; a cloud model's says whose cloud or that its account isn't connected. Stop is there while a turn runs. It has the keyboard when the window opens, and keeps it as it moves from the first page to the window's foot.
 - **Settings** is one page with tabs: Model, Prompt, Voice, Permissions, Projects, Memory (❖1 to ❖6; the desktop keeps ❖⇧3 to ❖⇧5 for screenshots). ❖S saves what is being written on them.
@@ -268,3 +268,14 @@ What Tasuke took, with attribution where code came over (Omperor is MIT OR Apach
 - skills read **by section**, so a small model doesn't spend a third of its context on one guide.
 
 What Tasuke deliberately didn't take: skills the agent writes for itself (what enters the context must be checked against the source, and small models write unreliable procedures), approval by a second model (weaker than the default-deny policy), messaging gateways (a remote way in to an agent that can act as root), and a 64K-token minimum context.
+
+## Other machines (since 2026-12-12)
+
+Tasuke is becoming the place to talk to all of a person's Sekka machines at once: the window (and a coordinating agent) starts and watches turns on each machine's own daemon, and each turn runs there, behind that machine's policy and approvals. This revisits the stance above on remote ways in, so the way in is narrow:
+
+- The first transport is the tailnet. The daemon listens only on its tailnet addresses, and `tailscale whois` must name an allowed login (by default the machine's owner). A Sekka account with a relay is meant to replace it behind the same gate.
+- A remote caller gets conversations, chat turns, approvals, fleet tools, and the event stream; voice, screen capture and shutdown stay on the machine.
+- A remote turn can't become root: no `run_as_root`, no remote yes to a root approval, and `PR_SET_NO_NEW_PRIVS` on everything it starts. Desktop control, screen sight and the clipboard are off, and Bypass becomes Auto.
+- In `aizome-tasuke`, **Machines** lists discovered peers, distinguishes model-capable nodes (which can host direct remote conversations synced live over peer daemon subscriptions) from tools-only nodes (operated via local conversations using fleet tools), and surfaces remote running turns and approval cards right alongside local threads in the sidebar.
+
+DEVELOPERS.md ("Reaching Tasuke on your other machines") has the settings and limits.

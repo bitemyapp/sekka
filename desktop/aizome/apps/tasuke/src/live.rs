@@ -9,6 +9,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::TryRecvError;
 
 use aizome_kit::MsgSender;
@@ -20,12 +21,25 @@ use tasuke_models::{
 
 use crate::agent::{Approval, Decision, Event, FinishReason, Level, Outcome, ToolCall, ToolOutput, Usage};
 use crate::app::{
-    Account, Backend, Chip, ConvId, DownloadNews, ModelState, Msg, Note, ProjectItem, ProjectPathItem, SnapshotItem,
-    StateItem, TableItem, Tasuke, Turn, VoicePanel, VoiceStatus,
+    Account, Backend, Chip, ConvId, DownloadNews, MachineEntry, MachinesSnapshot, ModelState, Msg, Note, ProjectItem,
+    ProjectPathItem, RemoteConv, RemoteSessionItem, SnapshotItem, StateItem, TableItem, Tasuke, Turn, VoicePanel,
+    VoiceStatus,
 };
 use crate::memory::{BackupsRead, Cell, Contents, Row, Rows};
 use crate::models::{Install, install_of};
 use crate::transcript::{Millis, Transcript};
+
+/// Handle owning the cancellation flag for one persistent peer daemon subscription thread.
+pub struct PeerSub {
+    pub address: String,
+    pub stop: Arc<AtomicBool>,
+}
+
+impl Drop for PeerSub {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
 
 /// Where Tasuke's files are.
 pub struct Env {
@@ -72,6 +86,10 @@ pub struct Live {
 }
 
 impl Live {
+    pub fn set_command_mode(&self, act: bool, mode: tasuke_models::PermissionMode) {
+        self.handle.control().set_command_mode(act, mode);
+    }
+
     /// The events that arrived, in the window's terms.
     pub fn drain(&self) -> Vec<Event> {
         let mut out = Vec::new();
@@ -86,6 +104,7 @@ impl Live {
                         && self.handle.is_finished()
                     {
                         out.push(Event::TurnFinished {
+                            resolved_model: None,
                             reason: FinishReason::Failed,
                             usage: Usage::default(),
                             decode_tps: None,
@@ -114,7 +133,13 @@ impl Live {
 /// An agent event as the window has it.
 pub fn map(e: agent::Event) -> Event {
     match e {
-        agent::Event::TurnStarted { turn } => Event::TurnStarted { turn: turn.0 },
+        agent::Event::TurnStarted { turn, provider, model } => Event::TurnStarted {
+            turn: turn.0,
+            model: model.map(|id| match provider {
+                Some(provider) => crate::app::ModelChoice::Cloud(tasuke_models::CloudModelRef { provider, id }),
+                None => crate::app::ModelChoice::Local(ModelId::new(id)),
+            }),
+        },
         agent::Event::ReasoningDelta { text } => Event::ReasoningDelta { text },
         agent::Event::TextDelta { text } => Event::TextDelta { text },
         agent::Event::ToolCall { id, call, needs } => {
@@ -162,7 +187,8 @@ pub fn map(e: agent::Event) -> Event {
             },
             text,
         },
-        agent::Event::TurnFinished { reason, usage, decode_tps } => Event::TurnFinished {
+        agent::Event::TurnFinished { reason, usage, decode_tps, resolved_model } => Event::TurnFinished {
+            resolved_model,
             reason: match reason {
                 agent::FinishReason::Answered => FinishReason::Done,
                 agent::FinishReason::Length => FinishReason::Length,
@@ -189,6 +215,19 @@ pub fn load(t: &mut Tasuke) {
     let Backend::Live(env) = &t.backend else { return };
     let config = env.config();
     t.models.prefs = config.recommend.clone();
+    t.collapsed_projects = config
+        .other
+        .get("window")
+        .and_then(|w| w.get("collapsed_projects"))
+        .and_then(|v| v.clone().try_into().ok())
+        .unwrap_or_default();
+    t.models.recent_models = config
+        .other
+        .get("window")
+        .and_then(|w| w.get("recent_models"))
+        .and_then(|v| v.clone().try_into().ok())
+        .unwrap_or_default();
+    t.models.recent_models.truncate(4);
     t.models.in_use = config.model.id.clone().filter(|_| config.model.provider.is_none());
     t.models.idle_minutes = config.server.idle_minutes;
     t.models.speeds = tasuke_models::Speeds::load(&tasuke_models::Speeds::path(&env.paths));
@@ -216,11 +255,21 @@ pub fn load(t: &mut Tasuke) {
     }
     t.voice = load_voice_panel(&env.paths, &config);
     t.tools_panel = crate::app::ToolsPanel::from_config(
-        config.agent.auto_approve_commands,
+        config.agent.effective_permission_mode(),
         config.agent.clipboard,
         config.tools.clone(),
     );
+    t.tools_panel.act_default = config.agent.act;
+    t.tools_panel.desktop_default = config.agent.desktop_control;
+    t.tools_panel.chat_defaults = config
+        .other
+        .get("window")
+        .and_then(|w| w.get("chat_permissions"))
+        .and_then(|v| v.clone().try_into().ok());
     t.last_project = read_last_project(&config);
+    let remote = tasuke_daemon::remote::RemoteSettings::load(&env.paths);
+    t.machines.local_remote_enabled = remote.enabled;
+    t.machines.local_port = remote.port();
     t.loading = true;
     let id = t.new_conversation_id();
     t.page = crate::app::Page::Conversation(id);
@@ -346,9 +395,10 @@ pub fn replay_inner(entries: Vec<agent::Entry>, at: Millis, still_running: bool)
     };
     for entry in entries {
         match entry {
-            agent::Entry::User { text, at: when, .. } => {
+            agent::Entry::User { text, attachments, at: when, .. } => {
                 flush(&mut t, &mut pending);
-                t.user(&text, millis(when));
+                let items = attachments.into_iter().map(crate::attachments::Attachment::from_agent).collect();
+                t.user_with_attachments(&text, items, millis(when));
             }
             agent::Entry::Event { event, .. } => match (map(event), pending.as_mut()) {
                 (Event::TextDelta { text }, Some(Event::TextDelta { text: so_far })) => so_far.push_str(&text),
@@ -370,7 +420,15 @@ pub fn replay_inner(entries: Vec<agent::Entry>, at: Millis, still_running: bool)
     // A turn the window didn't see end (and that isn't currently running in
     // `tasuke-daemon`) is over; keep live daemon turns open so Approve/Stop work.
     if t.busy && !still_running {
-        t.apply(Event::TurnFinished { reason: FinishReason::Cancelled, usage: Usage::default(), decode_tps: None }, at);
+        t.apply(
+            Event::TurnFinished {
+                reason: FinishReason::Cancelled,
+                usage: Usage::default(),
+                decode_tps: None,
+                resolved_model: None,
+            },
+            at,
+        );
     }
     t
 }
@@ -397,28 +455,34 @@ fn read(data: &agent::DataDir) -> Loaded {
 
 /// The conversations and notes read: into the sidebar and Memory.
 pub fn loaded(t: &mut Tasuke, l: Loaded, cx: &mut Cx<Msg>) {
-    let (act, auto_approve, screen_vision, clipboard, desktop) = t
-        .recent()
-        .first()
-        .map(|c| (c.act, c.auto_approve, c.screen_vision, c.clipboard, c.desktop))
-        .unwrap_or_else(|| {
-            let Backend::Live(env) = &t.backend else { return (true, false, true, false, false) };
-            let c = env.config();
-            (
-                c.agent.act,
-                c.agent.auto_approve_commands,
-                true,
-                c.agent.clipboard,
-                c.agent.desktop_control,
-            )
-        });
+    let Backend::Live(env) = &t.backend else { return };
+    let agent = env.config().agent;
+    let chat_defaults = t.chat_defaults();
     let mut active_daemon_conv: Option<ConvId> = None;
     for (s, transcript, running) in l.conversations {
         // A conversation started before the read finished is already here.
         if t.conversations.iter().any(|c| c.session.as_ref().is_some_and(|held| held.id() == s.id())) {
             continue;
         }
-        let id = t.add_conversation(millis(s.updated()), act, auto_approve, screen_vision, clipboard, desktop);
+        let id = if running {
+            t.add_conversation(
+                millis(s.updated()),
+                agent.act,
+                agent.effective_permission_mode(),
+                true,
+                agent.clipboard,
+                agent.desktop_control,
+            )
+        } else {
+            t.add_conversation(
+                millis(s.updated()),
+                chat_defaults.act,
+                chat_defaults.mode,
+                chat_defaults.screen,
+                chat_defaults.clipboard,
+                chat_defaults.desktop,
+            )
+        };
         if let Some(c) = t.conversation_mut(id) {
             c.title = s.title().to_owned();
             c.project = s.project().map(str::to_owned);
@@ -459,12 +523,17 @@ pub fn loaded(t: &mut Tasuke, l: Loaded, cx: &mut Cx<Msg>) {
 }
 
 /// After the window opens: read the conversations and notes, probe the
-/// hardware, and subscribe to live events from `tasuke-daemon`.
+/// hardware, discover peer machines, and subscribe to live events from `tasuke-daemon`.
 pub fn launched(t: &mut Tasuke, cx: &mut Cx<Msg>) {
     if let Backend::Live(env) = &t.backend {
         let data = env.data.clone();
         cx.spawn(move || Msg::Loaded(Box::new(read(&data))));
         subscribe_daemon(cx.stream());
+        if std::env::var_os("TASUKE_DISABLE_FLEET").is_none() {
+            t.machines.loading = true;
+            let paths = env.paths.clone();
+            cx.spawn(move || Msg::MachinesLoaded(probe_machines(&paths)));
+        }
     }
     t.models.battery = has_battery(std::path::Path::new("/sys/class/power_supply"));
     cx.spawn(|| Msg::Hardware(Box::new(Hardware::detect())));
@@ -515,14 +584,26 @@ fn ensure_session_conv(t: &mut Tasuke, session_id: &agent::SessionId, running: b
     let session = agent::Session::load(&env.data, session_id).ok()?;
     let transcript = replay_inner(session.transcript().unwrap_or_default(), millis(session.created()), running);
     let c = env.config();
-    let id = t.add_conversation(
-        millis(session.updated()),
-        c.agent.act,
-        c.agent.auto_approve_commands,
-        true,
-        c.agent.clipboard,
-        c.agent.desktop_control,
-    );
+    let chat_defaults = t.chat_defaults();
+    let id = if running {
+        t.add_conversation(
+            millis(session.updated()),
+            c.agent.act,
+            c.agent.effective_permission_mode(),
+            true,
+            c.agent.clipboard,
+            c.agent.desktop_control,
+        )
+    } else {
+        t.add_conversation(
+            millis(session.updated()),
+            chat_defaults.act,
+            chat_defaults.mode,
+            chat_defaults.screen,
+            chat_defaults.clipboard,
+            chat_defaults.desktop,
+        )
+    };
     if let Some(conv) = t.conversation_mut(id) {
         conv.title = session.title().to_owned();
         conv.project = session.project().map(str::to_owned);
@@ -553,7 +634,7 @@ pub fn on_daemon_event(t: &mut Tasuke, ev: tasuke_daemon::DaemonEvent, cx: &mut 
                 }
                 c.daemon_running = true;
                 if c.title.is_empty() {
-                    c.title = crate::app::title_of(&text);
+                    c.title = agent::session::suggested_title(&text);
                 }
                 let already_last = matches!(
                     c.transcript.items.last().map(|i| &i.body),
@@ -686,6 +767,539 @@ pub fn daemon_decide(session_id: agent::SessionId, call_id: String, decision: De
     });
 }
 
+/// Discover tailnet and configured peers and fetch recent sessions for reachable nodes.
+pub fn probe_machines(paths: &Paths) -> Result<MachinesSnapshot, String> {
+    use std::cmp::Reverse;
+    use std::time::Duration;
+
+    let remote = tasuke_daemon::remote::RemoteSettings::load(paths);
+    let local_remote_enabled = remote.enabled;
+    let local_port = remote.port();
+    let discovered = tasuke_daemon::Fleet::from_paths(paths)
+        .discover()
+        .map_err(|e| e.to_string())?;
+
+    let mut sessions_by_idx: Vec<Vec<RemoteSessionItem>> = vec![Vec::new(); discovered.len()];
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = discovered
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| m.reachable)
+            .map(|(idx, m)| {
+                let addr = m.address.clone();
+                scope.spawn(move || {
+                    let list = tasuke_daemon::DaemonClient::machine(&addr)
+                        .with_timeout(Duration::from_secs(2))
+                        .list_sessions()
+                        .unwrap_or_default();
+                    let mut items: Vec<RemoteSessionItem> = list
+                        .into_iter()
+                        .map(|s| RemoteSessionItem {
+                            id: s.id.as_str().to_owned(),
+                            title: s.title,
+                            project: s.project,
+                            created: millis(s.created),
+                            updated: millis(s.updated),
+                            running: s.running,
+                        })
+                        .collect();
+                    items.sort_by_key(|s| (!s.running, Reverse(s.updated)));
+                    items.truncate(8);
+                    (idx, items)
+                })
+            })
+            .collect();
+
+        for h in handles {
+            if let Ok((idx, items)) = h.join() {
+                sessions_by_idx[idx] = items;
+            }
+        }
+    });
+
+    let machines = discovered
+        .into_iter()
+        .zip(sessions_by_idx)
+        .map(|(m, sessions)| {
+            let status = m.status;
+            let hostname = status.as_ref().and_then(|s| s.hostname.clone());
+            let model = status.as_ref().and_then(|s| s.model.clone());
+            let provider = status.as_ref().and_then(|s| s.provider);
+            let caps = status.as_ref().and_then(|s| s.capabilities.as_ref());
+            let has_model = caps.map(|c| c.has_model).unwrap_or_else(|| model.is_some());
+            let remote_tools = caps.map(|c| c.remote_tools).unwrap_or(false);
+            let hardware = caps.and_then(|c| c.hardware.clone());
+            let projects = caps.map(|c| c.projects.clone()).unwrap_or_default();
+            let active_turns = status.as_ref().map_or(0, |s| s.active_turns);
+            MachineEntry {
+                name: m.name,
+                dns_name: m.dns_name,
+                address: m.address,
+                online: m.online,
+                reachable: m.reachable,
+                configured: m.configured,
+                hostname,
+                model,
+                provider,
+                has_model,
+                remote_tools,
+                hardware,
+                projects,
+                active_turns,
+                error: m.error,
+                sessions,
+                subscribed: false,
+            }
+        })
+        .collect();
+
+    Ok(MachinesSnapshot { machines, local_remote_enabled, local_port })
+}
+
+/// Reconcile background peer subscription threads against reachable nodes and
+/// any open remote conversations.
+pub fn sync_peer_subscriptions(t: &mut Tasuke) {
+    let Some(stream) = t.stream().cloned() else { return };
+    let mut desired: HashMap<String, (String, String)> = HashMap::new();
+    for m in &t.machines.machines {
+        if m.reachable {
+            desired.insert(m.name.to_ascii_lowercase(), (m.name.clone(), m.address.clone()));
+        }
+    }
+    for c in &t.conversations {
+        if let Some(r) = &c.remote {
+            desired
+                .entry(r.machine.to_ascii_lowercase())
+                .or_insert_with(|| (r.machine.clone(), r.address.clone()));
+        }
+    }
+    t.peer_subs.retain(|key, sub| desired.get(key).is_some_and(|(_, addr)| addr == &sub.address));
+    for (key, (machine, address)) in desired {
+        if t.peer_subs.contains_key(&key) {
+            continue;
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        subscribe_peer(machine, address.clone(), stop.clone(), stream.clone());
+        t.peer_subs.insert(key, PeerSub { address, stop });
+    }
+}
+
+fn subscribe_peer(machine: String, address: String, stop: Arc<AtomicBool>, stream: MsgSender<Msg>) {
+    use std::io;
+    use std::time::Duration;
+
+    let _ = std::thread::Builder::new().name(format!("tasuke-peer-sub-{machine}")).spawn(move || {
+        while !stop.load(Ordering::Relaxed) {
+            let client = tasuke_daemon::DaemonClient::machine(&address).with_timeout(Duration::from_secs(5));
+            match client.subscribe(None) {
+                Ok(mut sub) => {
+                    let _ = sub.set_read_timeout(Some(Duration::from_secs(2)));
+                    if !stream.send(Msg::RemotePeerConnected(machine.clone())) {
+                        return;
+                    }
+                    while !stop.load(Ordering::Relaxed) {
+                        match sub.next_event() {
+                            Ok(Some(event)) => {
+                                if !stream.send(Msg::RemoteDaemonEvent {
+                                    machine: machine.clone(),
+                                    address: address.clone(),
+                                    event: Box::new(event),
+                                }) {
+                                    return;
+                                }
+                            }
+                            Ok(None) => break,
+                            Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {
+                                continue;
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    if !stop.load(Ordering::Relaxed) && !stream.send(Msg::RemotePeerDisconnected(machine.clone())) {
+                        return;
+                    }
+                }
+                Err(_) => {}
+            }
+            for _ in 0..8 {
+                if stop.load(Ordering::Relaxed) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(250));
+            }
+        }
+    });
+}
+
+/// Replay transcript entries fetched from a peer daemon using [`replay_inner`].
+pub fn replay_remote_entries(
+    entries: Vec<tasuke_daemon::TranscriptEntry>,
+    at: Millis,
+    still_running: bool,
+) -> Transcript {
+    let converted = entries
+        .into_iter()
+        .map(|entry| match entry {
+            tasuke_daemon::TranscriptEntry::User { turn, text, attachments, at } => {
+                agent::Entry::User { turn, text, attachments, at }
+            }
+            tasuke_daemon::TranscriptEntry::Event { turn, event } => agent::Entry::Event { turn, event },
+        })
+        .collect();
+    replay_inner(converted, at, still_running)
+}
+
+fn find_remote_conv(t: &Tasuke, machine: &str, session_id: &agent::SessionId) -> Option<ConvId> {
+    t.conversations
+        .iter()
+        .find(|c| {
+            c.remote.as_ref().is_some_and(|r| {
+                r.machine.eq_ignore_ascii_case(machine) && r.session_id.as_deref() == Some(session_id.as_str())
+            })
+        })
+        .map(|c| c.id)
+}
+
+fn ensure_remote_conv(
+    t: &mut Tasuke,
+    machine: &str,
+    address: &str,
+    session_id: &agent::SessionId,
+    running: bool,
+    cx: &mut Cx<Msg>,
+) -> ConvId {
+    if let Some(id) = find_remote_conv(t, machine, session_id) {
+        return id;
+    }
+    let entry = t.machines.by_name(machine).cloned();
+    let summary = entry
+        .as_ref()
+        .and_then(|m| m.sessions.iter().find(|s| s.id == session_id.as_str()))
+        .cloned();
+    let model_label = entry.as_ref().and_then(MachineEntry::model_display);
+    let updated = summary.as_ref().map_or_else(|| t.now(), |s| s.updated);
+    let id = t.add_conversation(updated, true, tasuke_models::PermissionMode::Manual, false, false, false);
+    if let Some(c) = t.conversation_mut(id) {
+        c.title = summary
+            .as_ref()
+            .map(|s| s.title.clone())
+            .filter(|title| !title.is_empty())
+            .unwrap_or_else(|| format!("Session on {machine}"));
+        c.project = summary.and_then(|s| s.project);
+        c.daemon_running = running;
+        c.remote = Some(RemoteConv {
+            machine: entry.map(|m| m.name).unwrap_or_else(|| machine.to_owned()),
+            address: address.to_owned(),
+            session_id: Some(session_id.as_str().to_owned()),
+            model_label,
+            starting: false,
+            loading: true,
+            disconnected: false,
+        });
+    }
+    fetch_remote_transcript(id, address.to_owned(), session_id.as_str().to_owned(), cx);
+    id
+}
+
+fn update_machine_session(
+    t: &mut Tasuke,
+    machine: &str,
+    session_id: &agent::SessionId,
+    running: Option<bool>,
+    prompt: Option<(&str, Millis)>,
+) {
+    let Some(m) = t.machines.by_name_mut(machine) else { return };
+    if let Some(item) = m.sessions.iter_mut().find(|s| s.id == session_id.as_str()) {
+        if let Some(r) = running {
+            item.running = r;
+        }
+        if let Some((text, at)) = prompt {
+            if item.title.is_empty() {
+                item.title = agent::session::suggested_title(text);
+            }
+            item.updated = item.updated.max(at);
+        }
+    } else if let Some((text, at)) = prompt {
+        m.sessions.insert(
+            0,
+            RemoteSessionItem {
+                id: session_id.as_str().to_owned(),
+                title: agent::session::suggested_title(text),
+                project: None,
+                created: at,
+                updated: at,
+                running: running.unwrap_or(true),
+            },
+        );
+        m.sessions.truncate(8);
+    }
+    m.active_turns = match running {
+        Some(true) => m.sessions.iter().filter(|s| s.running).count().max(1),
+        _ => m.sessions.iter().filter(|s| s.running).count(),
+    };
+}
+
+/// Apply one real-time event received from a peer daemon's subscription stream.
+pub fn on_remote_daemon_event(
+    t: &mut Tasuke,
+    machine: String,
+    address: String,
+    ev: tasuke_daemon::DaemonEvent,
+    cx: &mut Cx<Msg>,
+) {
+    use tasuke_daemon::DaemonEvent;
+    match ev {
+        DaemonEvent::TurnPrompt { session_id, text, at, .. } => {
+            let when = millis(at);
+            let existing = find_remote_conv(t, &machine, &session_id).or_else(|| {
+                // Bind an outbound `NewRemoteConversation` whose initial `start_turn`
+                // response has not arrived back yet.
+                t.conversations
+                    .iter()
+                    .find(|c| {
+                        c.remote.as_ref().is_some_and(|r| {
+                            r.machine.eq_ignore_ascii_case(&machine) && r.session_id.is_none() && r.starting
+                        }) && c.transcript.last_user().is_some_and(|(u, _)| u == text)
+                    })
+                    .map(|c| c.id)
+            });
+            let id = existing.unwrap_or_else(|| {
+                let id = t.add_conversation(t.now(), true, tasuke_models::PermissionMode::Manual, false, false, false);
+                let model_label = t.machines.by_name(&machine).and_then(MachineEntry::model_display);
+                if let Some(c) = t.conversation_mut(id) {
+                    c.remote = Some(RemoteConv {
+                        machine: machine.clone(),
+                        address: address.clone(),
+                        session_id: Some(session_id.as_str().to_owned()),
+                        model_label,
+                        starting: false,
+                        loading: false,
+                        disconnected: false,
+                    });
+                }
+                id
+            });
+            let now = t.now();
+            if let Some(c) = t.conversation_mut(id) {
+                if let Some(r) = &mut c.remote {
+                    r.session_id = Some(session_id.as_str().to_owned());
+                    r.address = address.clone();
+                    r.starting = false;
+                    r.disconnected = false;
+                }
+                c.daemon_running = true;
+                if c.title.is_empty() {
+                    c.title = agent::session::suggested_title(&text);
+                }
+                let already_last = matches!(
+                    c.transcript.items.last().map(|i| &i.body),
+                    Some(crate::transcript::Body::User { text: prev, .. }) if prev == &text
+                );
+                if !already_last {
+                    c.transcript.user(&text, when);
+                }
+                c.sent += 1;
+                c.updated = now;
+            }
+            update_machine_session(t, &machine, &session_id, Some(true), Some((&text, when)));
+        }
+        DaemonEvent::TurnEvent { session_id, event, .. } => {
+            let finished = matches!(event, agent::Event::TurnFinished { .. } | agent::Event::Error { .. });
+            let id = ensure_remote_conv(t, &machine, &address, &session_id, !finished, cx);
+            if !finished && let Some(c) = t.conversation_mut(id) {
+                c.daemon_running = true;
+            }
+            // Deduplicate pending approval ToolCall replays from subscribe snapshots
+            // when the call is already present from GetTranscript.
+            if let agent::Event::ToolCall { id: call_id, .. } = &event
+                && t.conversation(id).is_some_and(|c| c.transcript.tool(call_id.as_str()).is_some())
+            {
+                return;
+            }
+            t.apply(id, vec![map(event)], cx);
+            if finished {
+                if let Some(c) = t.conversation_mut(id) {
+                    c.daemon_running = false;
+                    if let Some(r) = &mut c.remote {
+                        r.starting = false;
+                    }
+                }
+                update_machine_session(t, &machine, &session_id, Some(false), None);
+            }
+        }
+        DaemonEvent::SessionUpdated { session_id, running } => {
+            update_machine_session(t, &machine, &session_id, Some(running), None);
+            if let Some(id) = find_remote_conv(t, &machine, &session_id) {
+                let need_reload = t.conversation(id).is_some_and(|c| {
+                    let not_loading = c.remote.as_ref().is_none_or(|r| !r.loading);
+                    not_loading && ((running && c.is_empty()) || (!running && c.transcript.busy))
+                });
+                if let Some(c) = t.conversation_mut(id) {
+                    c.daemon_running = running;
+                    if need_reload && let Some(r) = &mut c.remote {
+                        r.loading = true;
+                    }
+                }
+                if need_reload {
+                    fetch_remote_transcript(id, address, session_id.as_str().to_owned(), cx);
+                }
+            } else if running {
+                let starting_pending = t.conversations.iter().any(|c| {
+                    c.remote.as_ref().is_some_and(|r| {
+                        r.machine.eq_ignore_ascii_case(&machine) && r.session_id.is_none() && r.starting
+                    })
+                });
+                if !starting_pending {
+                    let _ = ensure_remote_conv(t, &machine, &address, &session_id, true, cx);
+                }
+            }
+        }
+        DaemonEvent::SessionProjectChanged { session_id, project_id } => {
+            if let Some(id) = find_remote_conv(t, &machine, &session_id)
+                && let Some(c) = t.conversation_mut(id)
+            {
+                c.project = project_id.clone();
+            }
+            if let Some(m) = t.machines.by_name_mut(&machine)
+                && let Some(s) = m.sessions.iter_mut().find(|s| s.id == session_id.as_str())
+            {
+                s.project = project_id;
+            }
+        }
+        DaemonEvent::VoiceStateChanged { .. }
+        | DaemonEvent::VoiceSessionChanged { .. }
+        | DaemonEvent::VisionCaptured { .. }
+        | DaemonEvent::WatcherAlert { .. } => {}
+    }
+}
+
+/// Submit a prompt to a peer `tasuke-daemon` asynchronously; streamed events arrive
+/// over the peer's subscription socket while `RemoteTurnStarted` binds its session id.
+pub fn start_remote(t: &mut Tasuke, id: ConvId, text: &str, cx: &mut Cx<Msg>) {
+    let Some((address, existing_sid, act, permission_mode, project)) = t.conversation(id).and_then(|c| {
+        let r = c.remote.as_ref()?;
+        Some((
+            r.address.clone(),
+            r.session_id.clone(),
+            c.act,
+            c.permission_mode,
+            c.project.clone(),
+        ))
+    }) else {
+        return;
+    };
+    sync_peer_subscriptions(t);
+    if let Some(c) = t.conversation_mut(id) {
+        c.daemon_running = true;
+        if let Some(r) = &mut c.remote {
+            if r.session_id.is_none() {
+                r.starting = true;
+            }
+            r.disconnected = false;
+        }
+    }
+    let prompt = text.to_owned();
+    let mode = if permission_mode == tasuke_models::PermissionMode::Bypass {
+        tasuke_models::PermissionMode::Auto
+    } else {
+        permission_mode
+    };
+    cx.spawn(move || {
+        use std::time::Duration;
+        let sid_opt = match existing_sid {
+            Some(raw) => match agent::SessionId::parse(&raw) {
+                Some(parsed) => Some(parsed),
+                None => return Msg::RemoteTurnStarted { conv_id: id, result: Err(format!("invalid session id {raw:?}")) },
+            },
+            None => None,
+        };
+        let overrides = tasuke_daemon::TurnOverrides {
+            act: Some(act),
+            permission_mode: Some(mode),
+            desktop_control: Some(false),
+            screen_vision: Some(false),
+            clipboard: Some(false),
+            tts_output: Some(false),
+            project,
+            ..tasuke_daemon::TurnOverrides::default()
+        };
+        let res = tasuke_daemon::DaemonClient::machine(&address)
+            .with_timeout(Duration::from_secs(10))
+            .start_turn(sid_opt, prompt, tasuke_daemon::TurnSource::Chat, overrides, None)
+            .map(|(sid, _)| sid.as_str().to_owned())
+            .map_err(|e| e.to_string());
+        Msg::RemoteTurnStarted { conv_id: id, result: res }
+    });
+}
+
+/// Fetch a peer session's full saved transcript and current status off the UI thread.
+pub fn fetch_remote_transcript(conv_id: ConvId, address: String, session_id: String, cx: &mut Cx<Msg>) {
+    cx.spawn(move || {
+        use std::time::Duration;
+        let Some(sid) = agent::SessionId::parse(&session_id) else {
+            return Msg::RemoteTranscriptLoaded {
+                conv_id,
+                result: Err(format!("invalid remote session id {session_id:?}")),
+            };
+        };
+        let client = tasuke_daemon::DaemonClient::machine(&address).with_timeout(Duration::from_secs(5));
+        let sessions = client.list_sessions().unwrap_or_default();
+        let meta = sessions.into_iter().find(|s| s.id == sid);
+        let running = meta.as_ref().is_some_and(|s| s.running);
+        let created = meta.as_ref().map_or(0, |s| millis(s.created));
+        let updated = meta.as_ref().map_or(created, |s| millis(s.updated));
+        let title = meta.as_ref().map(|s| s.title.clone());
+        let project = meta.and_then(|s| s.project);
+        let res = client
+            .get_transcript(sid)
+            .map(|entries| (replay_remote_entries(entries, created, running), title, project, updated, running))
+            .map_err(|e| e.to_string());
+        Msg::RemoteTranscriptLoaded { conv_id, result: res }
+    });
+}
+
+pub fn remote_decide(
+    conv_id: ConvId,
+    address: String,
+    session_id: String,
+    call_id: String,
+    decision: Decision,
+    stream: Option<MsgSender<Msg>>,
+) {
+    let d = match decision {
+        Decision::Allow => agent::Decision::Allow,
+        Decision::Deny { note } => agent::Decision::Deny { note },
+    };
+    let _ = std::thread::Builder::new().name("tasuke-gui-remote-decide".into()).spawn(move || {
+        let Some(sid) = agent::SessionId::parse(&session_id) else { return };
+        if let Err(e) = tasuke_daemon::DaemonClient::machine(&address)
+            .with_timeout(std::time::Duration::from_secs(5))
+            .decide(sid, agent::CallId::new(call_id), d)
+            && let Some(s) = stream
+        {
+            s.send(Msg::RemoteActionError(conv_id, format!("Couldn't send decision to peer: {e}")));
+        }
+    });
+}
+
+pub fn remote_cancel(
+    conv_id: ConvId,
+    address: String,
+    session_id: String,
+    stream: Option<MsgSender<Msg>>,
+) {
+    let _ = std::thread::Builder::new().name("tasuke-gui-remote-cancel".into()).spawn(move || {
+        let Some(sid) = agent::SessionId::parse(&session_id) else { return };
+        if let Err(e) = tasuke_daemon::DaemonClient::machine(&address)
+            .with_timeout(std::time::Duration::from_secs(5))
+            .cancel(sid)
+            && let Some(s) = stream
+        {
+            s.send(Msg::RemoteActionError(conv_id, format!("Couldn't stop turn on peer: {e}")));
+        }
+    });
+}
+
 /// Each provider's account: ChatGPT subscription OAuth (for OpenAI),
 /// a key in the keyring, or the provider's environment variable.
 pub fn accounts() -> Vec<(CloudProvider, Account)> {
@@ -693,7 +1307,38 @@ pub fn accounts() -> Vec<(CloudProvider, Account)> {
     CloudProvider::ALL
         .iter()
         .map(|&p| {
-            let a = if p == CloudProvider::OpenAi
+            let a = if p == CloudProvider::Google {
+                match tasuke_models::acp::probe(&paths) {
+                    tasuke_models::AcpStatus::Ready { agent_name, models, .. } => Account::Acp {
+                        agent_name,
+                        connected: true,
+                        binary_missing: false,
+                        error: None,
+                        models,
+                    },
+                    tasuke_models::AcpStatus::NotSignedIn { agent_name, .. } => Account::Acp {
+                        agent_name,
+                        connected: false,
+                        binary_missing: false,
+                        error: None,
+                        models: Vec::new(),
+                    },
+                    tasuke_models::AcpStatus::BinaryMissing => Account::Acp {
+                        agent_name: "Antigravity".into(),
+                        connected: false,
+                        binary_missing: true,
+                        error: None,
+                        models: Vec::new(),
+                    },
+                    tasuke_models::AcpStatus::Error(e) => Account::Acp {
+                        agent_name: "Antigravity".into(),
+                        connected: false,
+                        binary_missing: false,
+                        error: Some(e),
+                        models: Vec::new(),
+                    },
+                }
+            } else if p == CloudProvider::OpenAi
                 && let tasuke_models::ChatGptStatus::SignedIn { label, plan_usage, .. } =
                     tasuke_models::chatgpt::status(&paths)
             {
@@ -711,6 +1356,29 @@ pub fn accounts() -> Vec<(CloudProvider, Account)> {
             (p, a)
         })
         .collect()
+}
+
+/// Complete official Google Antigravity ACP sign-in (`authenticate` over ACP stdio)
+/// and return the models exposed to `clientInfo.name = "tasuke"`.
+pub fn connect_google_acp(
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    stream: Option<MsgSender<Msg>>,
+) -> Result<(String, Vec<tasuke_models::CloudModelInfo>), String> {
+    let paths = Paths::from_env();
+    match tasuke_models::acp::login_with_url_callback(&paths, &cancel, |url| {
+        if let Some(s) = &stream {
+            let _ = s.send(Msg::ConnectAuthUrl(url.to_owned()));
+        }
+    })? {
+        tasuke_models::AcpStatus::Ready { agent_name, models, .. } => Ok((agent_name, models)),
+        tasuke_models::AcpStatus::NotSignedIn { .. } => {
+            Err("Sign-in finished, but Antigravity ACP still requires authentication.".into())
+        }
+        tasuke_models::AcpStatus::BinaryMissing => {
+            Err("Antigravity CLI (`antigravity` or `agy`) wasn't found on PATH. Install Antigravity from Sekka's catalog first.".into())
+        }
+        tasuke_models::AcpStatus::Error(e) => Err(e),
+    }
 }
 
 /// Complete OpenAI's official "Sign in with ChatGPT" browser OAuth flow and
@@ -755,6 +1423,12 @@ pub fn connect(p: CloudProvider, key: &ApiKey) -> Result<Vec<String>, String> {
 /// ChatGPT subscription is active.
 pub fn disconnect(p: CloudProvider) -> Vec<(CloudProvider, Account)> {
     let paths = Paths::from_env();
+    if p == CloudProvider::Google {
+        if let Err(e) = tasuke_models::acp::logout(&paths) {
+            log::warn!("signing out of Antigravity ACP: {e}");
+        }
+        return accounts();
+    }
     if p == CloudProvider::OpenAi
         && matches!(tasuke_models::chatgpt::status(&paths), tasuke_models::ChatGptStatus::SignedIn { .. })
     {
@@ -826,12 +1500,50 @@ pub fn measure(
     });
 }
 
-/// Start a turn of `id` with `text`.
-pub fn start(t: &mut Tasuke, id: ConvId, text: &str, cx: &mut Cx<Msg>) {
+/// Apply catalog capabilities (vision, coords, reasoning, sampling) for a local model.
+fn apply_catalog_options(options: &mut agent::Options, catalog: &tasuke_models::Catalog) {
+    if options.provider.is_some() {
+        return;
+    }
+    let Some(entry) = catalog.get(&tasuke_models::ModelId::new(options.model.clone())) else {
+        return;
+    };
+    options.vision = entry.vision.is_some();
+    if let Some(v) = entry.vision {
+        options.coords = match v.coords {
+            tasuke_models::Coords::Pixel => agent::Coords::Pixel,
+            tasuke_models::Coords::Norm1000 => agent::Coords::Norm1000,
+            tasuke_models::Coords::Norm1 => agent::Coords::Norm1,
+        };
+    }
+    options.keep_reasoning |= entry.keep_reasoning;
+    for (k, v) in &entry.sampling {
+        if let Ok(j) = serde_json::to_value(v) {
+            options.request_params.entry(k.clone()).or_insert(j);
+        }
+    }
+    if !entry.template_kwargs.is_empty()
+        && !options.request_params.contains_key("chat_template_kwargs")
+        && let Ok(j) = serde_json::to_value(&entry.template_kwargs)
+    {
+        options.request_params.insert("chat_template_kwargs".into(), j);
+    }
+}
+
+/// Start a turn of `id` with `text` and optional `attachments`.
+pub fn start(
+    t: &mut Tasuke,
+    id: ConvId,
+    text: &str,
+    attachments: &[crate::attachments::Attachment],
+    cx: &mut Cx<Msg>,
+) {
     let Backend::Live(env) = &t.backend else { return };
     let stream = t.stream().cloned();
     let data = env.data.clone();
+    let paths = env.paths.clone();
     let tools_cfg = t.tools_panel.config.clone();
+    let catalog = t.models.catalog.clone();
     let Some(c) = t.conversation_mut(id) else { return };
     if c.session.is_none() {
         match agent::Session::create_in_project(&data, c.project.as_deref()) {
@@ -847,14 +1559,17 @@ pub fn start(t: &mut Tasuke, id: ConvId, text: &str, cx: &mut Cx<Msg>) {
     }
     let Some(session) = &c.session else { return };
     let mut options = agent::Options::from_config();
+    apply_catalog_options(&mut options, &catalog);
     options.act = c.act;
-    options.auto_approve_commands = c.auto_approve;
+    options.set_permission_mode(c.permission_mode);
     options.tools = tools_cfg;
     options.desktop_control = c.desktop;
     options.screen_vision = c.screen_vision;
     options.clipboard = c.clipboard;
     options.project = c.project.clone();
     options.vision_policy = if c.screen_vision { agent::VisionPolicy::Auto } else { agent::VisionPolicy::Off };
+    options.attachments = attachments.iter().map(crate::attachments::Attachment::to_agent).collect();
+    options.fleet = Some(std::sync::Arc::new(tasuke_daemon::DaemonFleetBridge::from_paths(&paths)));
     let handle = agent::Agent::start(session, text, options);
     if let Some(s) = stream {
         handle.set_waker(move || {
@@ -1177,6 +1892,31 @@ pub(crate) fn read_last_project(config: &Config) -> Option<String> {
         .map(str::to_owned)
 }
 
+pub fn save_collapsed_projects(env: &Env, groups: &std::collections::BTreeSet<String>) -> Result<(), String> {
+    let mut cfg = env.load_config_checked()?;
+    let window = cfg
+        .other
+        .entry("window".to_owned())
+        .or_insert_with(|| toml::Value::Table(toml::Table::new()))
+        .as_table_mut()
+        .ok_or("Cannot save sidebar: invalid [window] configuration")?;
+    window.insert("collapsed_projects".into(), toml::Value::try_from(groups).map_err(|e| e.to_string())?);
+    cfg.save(&env.paths).map_err(|e| format!("Could not save sidebar: {e}"))
+}
+
+pub fn save_chat_permissions(env: &Env, pin: Option<crate::app::ChatPermissions>) -> Result<(), String> {
+    let mut cfg = env.load_config_checked()?;
+    let window = cfg.other.entry("window".to_owned())
+        .or_insert_with(|| toml::Value::Table(toml::Table::new()))
+        .as_table_mut().ok_or("Cannot save permissions: invalid [window] configuration")?;
+    if let Some(p) = pin {
+        window.insert("chat_permissions".to_owned(), toml::Value::try_from(p).map_err(|e| e.to_string())?);
+    } else {
+        window.remove("chat_permissions");
+    }
+    cfg.save(&env.paths).map_err(|e| format!("Could not save chat permissions: {e}"))
+}
+
 /// Persist (or clear) `[window].last_project` in `config.toml` without
 /// clobbering malformed files or other config sections.
 pub fn save_last_project(env: &Env, project: Option<&str>) {
@@ -1308,6 +2048,83 @@ pub fn pick_folders_with_hako(
         let Some(raw) = u.as_str() else { continue };
         if let Some(path) = decode_file_uri(raw) {
             picked.push(inspect_folder_item(&path));
+        }
+    }
+    Ok(picked)
+}
+
+/// Open Aizome's native Hako file chooser (`aizome-portal --file-chooser`) in
+/// multi-file mode so the person can attach photos or other files. Returns an
+/// empty `Vec` if cancelled.
+pub fn pick_files_with_hako(
+    initial_dir: Option<std::path::PathBuf>,
+    title: &str,
+    accept_label: &str,
+) -> Result<Vec<std::path::PathBuf>, String> {
+    use std::io::Write;
+    use std::os::unix::ffi::OsStrExt;
+    use std::process::{Command, Stdio};
+
+    let start_dir = initial_dir.filter(|p| p.is_dir()).or_else(|| {
+        std::env::var_os("HOME").map(std::path::PathBuf::from)
+    });
+
+    let mut req = serde_json::json!({
+        "mode": "open",
+        "app_id": crate::app::APP_ID,
+        "parent_window": "",
+        "title": title,
+        "accept_label": accept_label,
+        "multiple": true,
+        "directory": false,
+    });
+    if let Some(dir) = &start_dir {
+        req["current_folder"] = serde_json::json!(dir.as_os_str().as_bytes());
+    }
+    let payload = serde_json::to_vec(&req).map_err(|e| format!("request serialization failed: {e}"))?;
+
+    let mut child = Command::new("aizome-portal")
+        .arg("--file-chooser")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .or_else(|_| {
+            Command::new("/run/current-system/sw/bin/aizome-portal")
+                .arg("--file-chooser")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+        })
+        .map_err(|e| format!("couldn't open Hako file picker (aizome-portal): {e}"))?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(&payload).map_err(|e| format!("couldn't send picker request: {e}"))?;
+    }
+    let output = child.wait_with_output().map_err(|e| format!("file picker failed: {e}"))?;
+    if !output.status.success() {
+        let err = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        return Err(if err.is_empty() {
+            format!("file picker exited with {}", output.status)
+        } else {
+            format!("file picker failed: {err}")
+        });
+    }
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let trimmed = stdout.trim();
+    if trimmed.is_empty() || trimmed == "null" {
+        return Ok(Vec::new());
+    }
+    let val: serde_json::Value =
+        serde_json::from_str(trimmed).map_err(|e| format!("couldn't read file picker answer: {e}"))?;
+    let uris = val.get("uris").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+    let mut picked = Vec::new();
+    for u in uris {
+        let Some(raw) = u.as_str() else { continue };
+        if let Some(path) = decode_file_uri(raw) {
+            picked.push(path);
         }
     }
     Ok(picked)
@@ -1466,13 +2283,19 @@ pub fn save_voice(env: &Env, panel: &VoicePanel) -> Result<(), String> {
     Ok(())
 }
 
-/// Persist `[agent].auto_approve_commands`, `[agent].clipboard`, and `[tools]`
-/// to `config.toml` and notify `tasuke-daemon` to reload live.
-pub fn save_tools(env: &Env, auto_approve: bool, clipboard: bool, tools: &tasuke_models::ToolsConfig) -> Result<(), String> {
+/// Persist `[agent].permission_mode` (and legacy `auto_approve_commands`),
+/// `[agent].clipboard`, and `[tools]` to `config.toml` and notify `tasuke-daemon`
+/// to reload live.
+pub fn save_tools(
+    env: &Env,
+    permission_mode: tasuke_models::PermissionMode,
+    clipboard: bool,
+    tools: &tasuke_models::ToolsConfig,
+) -> Result<(), String> {
     let mut cfg = env.load_config_checked()?;
-    cfg.agent.auto_approve_commands = auto_approve;
+    cfg.agent.set_permission_mode(permission_mode);
     cfg.agent.clipboard = clipboard;
-    if auto_approve {
+    if permission_mode != tasuke_models::PermissionMode::Manual {
         cfg.agent.act = true;
     }
     cfg.tools = tools.clone();
@@ -1763,35 +2586,27 @@ pub fn test_vision(full_screen: bool) -> Result<String, String> {
     ))
 }
 
-pub fn save_model(env: &Env, id: &ModelId) {
-    let mut c = match env.load_config_checked() {
-        Ok(c) => c,
-        Err(e) => {
-            log::warn!("{e}");
-            return;
-        }
-    };
-    c.model.id = Some(id.clone());
-    c.model.provider = None;
-    if let Err(e) = c.save(&env.paths) {
-        log::warn!("saving the model choice: {e}");
-    }
-}
-
-/// A cloud model as the choice (`tasuke use anthropic/claude-…`).
-pub fn save_cloud(env: &Env, r: &tasuke_models::CloudModelRef) {
-    let mut c = match env.load_config_checked() {
-        Ok(c) => c,
-        Err(e) => {
-            log::warn!("{e}");
-            return;
-        }
-    };
-    c.model.id = Some(ModelId::new(r.id.clone()));
-    c.model.provider = Some(r.provider);
-    if let Err(e) = c.save(&env.paths) {
-        log::warn!("saving the model choice: {e}");
-    }
+/// The route and the picker's history must agree after a restart.
+pub fn save_model(
+    env: &Env,
+    choice: &crate::app::ModelChoice,
+    recent: &[crate::app::ModelChoice],
+) -> Result<(), String> {
+    use crate::app::ModelChoice;
+    let mut c = env.load_config_checked()?;
+    c.model.id = Some(match choice {
+        ModelChoice::Local(id) => id.clone(),
+        ModelChoice::Cloud(r) => ModelId::new(r.id.clone()),
+    });
+    c.model.provider = choice.provider();
+    let window = c
+        .other
+        .entry("window".to_owned())
+        .or_insert_with(|| toml::Value::Table(toml::Table::new()))
+        .as_table_mut()
+        .ok_or("Cannot save model: invalid [window] configuration")?;
+    window.insert("recent_models".into(), toml::Value::try_from(recent).map_err(|e| e.to_string())?);
+    c.save(&env.paths).map_err(|e| format!("Could not save the model choice: {e}"))
 }
 
 pub fn save_prefs(env: &Env, prefs: &Preferences) {
@@ -1924,6 +2739,7 @@ mod tests {
         let Event::ToolOutput { output, .. } = out else { panic!() };
         assert!(output.refused());
         let end = map(agent::Event::TurnFinished {
+            resolved_model: None,
             reason: agent::FinishReason::Answered,
             usage: agent::Usage::default(),
             decode_tps: Some(70.0),
@@ -1945,13 +2761,58 @@ mod tests {
     }
 
     #[test]
+    fn replay_preserves_each_answer_model_including_acp_fallback_and_legacy_turns() {
+        use crate::app::ModelChoice;
+        use crate::transcript::Body;
+        let mut entries = Vec::new();
+        for (n, provider, model, resolved) in [
+            (1, None, None, None),
+            (2, None, Some("local-model"), None),
+            (3, Some(CloudProvider::Google), Some("requested"), Some("retained")),
+        ] {
+            let turn = agent::TurnNumber(n);
+            entries.push(agent::Entry::User {
+                turn,
+                text: "Hello".into(),
+                attachments: vec![],
+                at: agent::Timestamp::now(),
+            });
+            for event in [
+                agent::Event::TurnStarted { turn, provider, model: model.map(str::to_owned) },
+                agent::Event::TextDelta { text: "Answer".into() },
+                agent::Event::TurnFinished {
+                    reason: agent::FinishReason::Answered,
+                    usage: agent::Usage::default(),
+                    decode_tps: None,
+                    resolved_model: resolved.map(str::to_owned),
+                },
+            ] {
+                entries.push(agent::Entry::Event { turn, event });
+            }
+        }
+        let t = replay_inner(entries, 0, false);
+        let models: Vec<_> = t
+            .items
+            .iter()
+            .filter_map(|item| match &item.body {
+                Body::Answer(a) => Some(a.model.clone()),
+                _ => None,
+            })
+            .collect();
+        let acp =
+            ModelChoice::Cloud(tasuke_models::CloudModelRef { provider: CloudProvider::Google, id: "retained".into() });
+        assert_eq!(models, [None, Some(ModelChoice::Local(ModelId::new("local-model"))), Some(acp.clone())]);
+        assert_eq!(t.model, Some(acp));
+    }
+
+    #[test]
     fn replay_inner_keeps_pending_approval_open_while_daemon_turn_is_running() {
         let now = agent::Timestamp::now();
         let entries = vec![
-            agent::Entry::User { turn: agent::TurnNumber(1), text: "Restart pipewire".into(), at: now },
+            agent::Entry::User { turn: agent::TurnNumber(1), text: "Restart pipewire".into(), attachments: vec![], at: now },
             agent::Entry::Event {
                 turn: agent::TurnNumber(1),
-                event: agent::Event::TurnStarted { turn: agent::TurnNumber(1) },
+                event: agent::Event::TurnStarted { turn: agent::TurnNumber(1), provider: None, model: None },
             },
             agent::Entry::Event {
                 turn: agent::TurnNumber(1),
@@ -1979,7 +2840,7 @@ mod tests {
     }
 
     #[test]
-    fn save_tools_refuses_to_overwrite_malformed_config_toml() {
+    fn tools_and_sidebar_refuse_to_overwrite_malformed_config_toml() {
         let dir = std::env::temp_dir().join(format!("tasuke-live-malformed-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let paths = Paths::under(&dir);
@@ -1992,7 +2853,96 @@ mod tests {
             server: tasuke_models::Server::new(&paths, &Config::default()),
             paths: paths.clone(),
         };
-        let err = save_tools(&env, true, false, &tasuke_models::ToolsConfig::default()).unwrap_err();
+        assert!(save_collapsed_projects(&env, &Default::default()).is_err());
+        let err = save_tools(&env, tasuke_models::PermissionMode::Auto, false, &tasuke_models::ToolsConfig::default())
+            .unwrap_err();
+        assert!(err.contains("Refusing to overwrite malformed"), "{err}");
+        assert_eq!(std::fs::read_to_string(paths.config_file()).unwrap(), broken);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sticky_chat_permissions_survive_restart_without_changing_voice() {
+        use crate::app::{ChatPermissions, Page};
+        use crate::time::Clock;
+        let dir = std::env::temp_dir().join(format!("tasuke-sticky-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        let paths = Paths::under(&dir);
+        std::fs::create_dir_all(&paths.config_dir).unwrap();
+        let env = || Env {
+            data: agent::DataDir::new(dir.join("data")),
+            server: tasuke_models::Server::new(&paths, &Config::default()),
+            paths: paths.clone(),
+        };
+        let original = env().config().agent;
+        let restart = || {
+            let mut app = Tasuke::empty(Backend::Live(env()), Clock::system(), false);
+            load(&mut app);
+            let Page::Conversation(id) = app.page else { panic!() };
+            app.conversation(id).unwrap().permissions()
+        };
+        let initial = restart();
+        for (act, mode) in [(true, tasuke_models::PermissionMode::Bypass), (false, tasuke_models::PermissionMode::Manual)] {
+            let p = ChatPermissions { act, mode, screen: false, clipboard: true, desktop: true };
+            save_chat_permissions(&env(), Some(p)).unwrap();
+            assert_eq!(restart(), p);
+            let agent = env().config().agent;
+            assert_eq!(agent.effective_permission_mode(), original.effective_permission_mode());
+            assert_eq!(agent.clipboard, original.clipboard);
+            assert_eq!(agent.desktop_control, original.desktop_control);
+        }
+        save_chat_permissions(&env(), None).unwrap();
+        assert_eq!(restart(), initial);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn saved_model_and_recent_choices_round_trip_with_window_settings() {
+        use crate::app::ModelChoice;
+        use crate::time::Clock;
+        let dir = std::env::temp_dir().join(format!("tasuke-recent-models-{}", std::process::id()));
+        let paths = Paths::under(&dir);
+        std::fs::create_dir_all(&paths.config_dir).unwrap();
+        let env = || Env {
+            data: agent::DataDir::new(dir.join("data")),
+            server: tasuke_models::Server::new(&paths, &Config::default()),
+            paths: paths.clone(),
+        };
+        save_last_project(&env(), Some("example"));
+        let groups = ["".to_owned(), "example".to_owned()].into_iter().collect();
+        save_collapsed_projects(&env(), &groups).unwrap();
+        let local = ModelChoice::Local(ModelId::new("gemma-4-31b"));
+        let cloud = ModelChoice::Cloud(tasuke_models::CloudModelRef {
+            provider: CloudProvider::Google,
+            id: "acp/model-id".into(),
+        });
+        for choices in [vec![cloud.clone(), local.clone()], vec![local, cloud]] {
+            save_model(&env(), &choices[0], &choices).unwrap();
+            let mut app = Tasuke::empty(Backend::Live(env()), Clock::system(), false);
+            load(&mut app);
+            assert_eq!(app.models.current_choice().as_ref(), choices.first());
+            assert_eq!(app.models.recent_models, choices);
+            assert_eq!(app.collapsed_projects, groups);
+            assert_eq!(app.last_project.as_deref(), Some("example"));
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn save_model_surfaces_malformed_config_error() {
+        let dir = std::env::temp_dir().join(format!("tasuke-save-model-bad-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let paths = Paths::under(&dir);
+        std::fs::create_dir_all(&paths.config_dir).unwrap();
+        let broken = "[model\nid = \"bad\"\n";
+        std::fs::write(paths.config_file(), broken).unwrap();
+        let env = Env {
+            data: agent::DataDir::new(dir.join("data")),
+            server: tasuke_models::Server::new(&paths, &Config::default()),
+            paths: paths.clone(),
+        };
+        let err = save_model(&env, &crate::app::ModelChoice::Local(ModelId::new("gemma-4-31b")), &[]).unwrap_err();
         assert!(err.contains("Refusing to overwrite malformed"), "{err}");
         assert_eq!(std::fs::read_to_string(paths.config_file()).unwrap(), broken);
         let _ = std::fs::remove_dir_all(&dir);
@@ -2057,10 +3007,10 @@ mod tests {
         load(&mut fresh);
         let Page::Conversation(fresh_blank) = fresh.page else { panic!() };
         assert_eq!(fresh.conversation(fresh_blank).unwrap().project, None);
-        let old_cid = fresh.add_conversation(1_000, true, false, true, false, false);
+        let old_cid = fresh.add_conversation(1_000, true, tasuke_models::PermissionMode::Manual, true, false, false);
         fresh.conversation_mut(old_cid).unwrap().transcript.user("old", 1_000);
         fresh.conversation_mut(old_cid).unwrap().project = Some("sekka-os".into());
-        let new_cid = fresh.add_conversation(2_000, true, false, true, false, false);
+        let new_cid = fresh.add_conversation(2_000, true, tasuke_models::PermissionMode::Manual, true, false, false);
         fresh.conversation_mut(new_cid).unwrap().transcript.user("new", 2_000);
         fresh.conversation_mut(new_cid).unwrap().project = Some("other".into());
         fresh.projects = app.projects.clone();

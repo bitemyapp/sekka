@@ -34,8 +34,8 @@ log.workspace = true
 env_logger.workspace = true
 libc = "0.2"
 pulldown-cmark = { version = "0.13.4", default-features = false }
-# Screenshots, decoded to make their thumbnails (PNG and JPEG).
-image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+# Screenshots and pasted/attached photos, decoded for thumbnails and PNG clipboard normalization.
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp", "bmp"] }
 png = "0.18"
 # The UI-independent libraries the window shares with the `tasuke` CLI.
 tasuke-models = { path = "../../../../apps/tasuke/crates/tasuke-models" }
