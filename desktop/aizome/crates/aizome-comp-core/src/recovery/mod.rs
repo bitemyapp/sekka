@@ -613,6 +613,8 @@ pub(crate) fn key(
     let r = &mut state.az.recovery;
     if !pressed {
         if r.swallow_keys.remove(&code) {
+            state.az.suppressed_keys.remove(&keycode);
+            state.az.translated_keys.remove(&keycode);
             return Some(Decision::Swallow);
         }
         if r.open {
@@ -633,20 +635,10 @@ pub(crate) fn key(
     if !r.open {
         return None;
     }
-    r.swallow_keys.insert(code);
-    let sym = syms.iter().map(|s| s.raw()).find(|s| {
-        !matches!(
-            *s,
-            keysyms::KEY_Control_L
-                | keysyms::KEY_Control_R
-                | keysyms::KEY_Alt_L
-                | keysyms::KEY_Alt_R
-                | keysyms::KEY_Shift_L
-                | keysyms::KEY_Shift_R
-                | keysyms::KEY_Super_L
-                | keysyms::KEY_Super_R
-        )
-    });
+    if !syms.iter().any(|s| s.is_modifier_key()) {
+        r.swallow_keys.insert(code);
+    }
+    let sym = syms.iter().copied().find(|s| !s.is_modifier_key()).map(Keysym::raw);
     if let Some(sym) = sym {
         key_open(state, sym, mods, delete);
     }

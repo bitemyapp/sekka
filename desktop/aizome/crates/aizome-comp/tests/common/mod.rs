@@ -494,6 +494,10 @@ pub struct Seen {
     pub group_at_keys: Vec<u32>,
     pub keymaps: u32,
     pub keyboard_focus: bool,
+    /// Evdev keycodes received in the latest `wl_keyboard.enter`.
+    pub enter_keys: Vec<u32>,
+    /// Number of `wl_keyboard.enter` events received.
+    pub enters: u32,
     /// Vertical scrolling received, summed.
     pub scrolled: f64,
     /// Buttons: (code, pressed).
@@ -1056,7 +1060,11 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for App {
     ) {
         let mut seen = app.seen.lock().unwrap();
         match event {
-            wl_keyboard::Event::Enter { .. } => seen.keyboard_focus = true,
+            wl_keyboard::Event::Enter { keys, .. } => {
+                seen.keyboard_focus = true;
+                seen.enters += 1;
+                seen.enter_keys = keys.as_chunks::<4>().0.iter().copied().map(u32::from_ne_bytes).collect();
+            }
             wl_keyboard::Event::Leave { .. } => seen.keyboard_focus = false,
             wl_keyboard::Event::Modifiers { mods_depressed, mods_locked, group, .. } => {
                 seen.mods = mods_depressed;

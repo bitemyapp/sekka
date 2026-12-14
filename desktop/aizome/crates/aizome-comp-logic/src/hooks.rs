@@ -116,6 +116,7 @@ fn quiesce(st: &mut State) {
     let l = st.lg.m();
     l.interactive = Default::default();
     l.pending_action = None;
+    l.pending_switcher_close = None;
     l.anims = Default::default();
     let access = std::mem::take(&mut l.access);
     for t in access.slow.into_values().flatten() {
@@ -238,6 +239,9 @@ fn decide_key(st: &mut State, ev: &KeyEvent<'_>) -> KeyDecision {
 }
 
 fn key_action(st: &mut State) {
+    if let Some(activate) = st.lg.m().pending_switcher_close.take() {
+        crate::overlays::close_switcher(st, activate);
+    }
     if let Some(a) = st.lg.m().pending_action.take() {
         st.run_action(a);
     }

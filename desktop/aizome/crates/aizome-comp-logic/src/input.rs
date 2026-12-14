@@ -284,7 +284,13 @@ impl InputExt for State {
         // Overlays (switcher, overview, marking menu, area picker) take
         // keys first, releases of ❖ included.
         if let Some(d) = crate::overlays::key(self, syms, m, pressed, ev.utf8) {
-            if pressed && let KeyDecision::Swallow | KeyDecision::Act = d {
+            if !pressed {
+                self.az.translated_keys.remove(&keycode);
+            } else if matches!(d, KeyDecision::Swallow | KeyDecision::Act) && !syms.iter().any(|s| s.is_modifier_key())
+            {
+                // Modifiers are never suppressed across overlay close: if one
+                // stays held when the overlay closes, the newly focused client
+                // must receive its release and updated modifier mask.
                 self.az.suppressed_keys.insert(keycode);
             }
             return d;
@@ -326,7 +332,9 @@ impl InputExt for State {
             // Inhibitors (VMs, remote desktops) take everything but the
             // core's keys.
             if !inhibited && !keep_for_app {
-                self.az.suppressed_keys.insert(keycode);
+                if !syms.iter().any(|s| s.is_modifier_key()) {
+                    self.az.suppressed_keys.insert(keycode);
+                }
                 self.lg.m().pending_action = Some(action);
                 return KeyDecision::Act;
             }
@@ -665,9 +673,17 @@ fn decor_press(st: &mut State, id: WinId, hit: Hit, button: u32, pos: Point<f64,
 /// (tapped again, it lets go); that key then comes with it.
 fn sticky_key(st: &mut State, code: u32, pressed: bool, time: u32) {
     if !st.az.settings.input.keyboard.sticky_keys() {
-        let a = &mut st.lg.m().access;
-        a.latched.clear();
-        a.alone = None;
+        let applied = {
+            let a = &mut st.lg.m().access;
+            a.latched.clear();
+            a.alone = None;
+            std::mem::take(&mut a.applied)
+        };
+        for (_, mods) in applied {
+            for m in mods.into_iter().rev() {
+                st.key_through(m, false, time);
+            }
+        }
         return st.key_through(code, pressed, time);
     }
     if MODIFIER_KEYS.contains(&code) {
