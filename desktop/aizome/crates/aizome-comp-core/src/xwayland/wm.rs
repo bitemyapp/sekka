@@ -61,17 +61,19 @@ fn clamp_to_normal_hints(x11: &X11Surface, (w, h): (i32, i32)) -> (i32, i32) {
             (None, None) => val,
         };
         if let Some(step) = step.filter(|&s| s > 1) {
-            let b = b.unwrap_or(0).max(0);
-            let lo_bound = lo.unwrap_or(1);
-            let hi_bound = hi.unwrap_or(i32::MAX).max(lo_bound);
-            let delta = (clamped - b).max(0);
+            let b = i64::from(b.unwrap_or(0).max(0));
+            let step = i64::from(step);
+            let lo_bound = i64::from(lo.unwrap_or(1));
+            let hi_bound = i64::from(hi.unwrap_or(i32::MAX)).max(lo_bound);
+            let delta = (i64::from(clamped) - b).max(0);
             let snapped = b + (delta / step) * step;
-            if snapped < lo_bound {
+            let res = if snapped < lo_bound {
                 let steps_up = (lo_bound - b + step - 1).max(0) / step;
                 (b + steps_up * step).min(hi_bound)
             } else {
                 snapped.clamp(lo_bound, hi_bound)
-            }
+            };
+            res.clamp(1, i64::from(i32::MAX)) as i32
         } else {
             clamped
         }
@@ -110,7 +112,10 @@ fn map_x11_window(state: &mut State, x11: X11Surface) {
     let ssd = x11_is_ssd(&x11);
     let geo = x11.last_configure();
     let ext = x11.frame_extents();
-    let content_size = ((geo.size.w - ext.left - ext.right).max(1), (geo.size.h - ext.top - ext.bottom).max(1));
+    let content_size = (
+        geo.size.w.saturating_sub(ext.left).saturating_sub(ext.right).max(1),
+        geo.size.h.saturating_sub(ext.top).saturating_sub(ext.bottom).max(1),
+    );
     let size = clamp_to_normal_hints(&x11, content_size);
     let pending = state.az.xwayland.pending_states.remove(&xid).unwrap_or_default();
     let fullscreen = pending.fullscreen.unwrap_or_else(|| x11.is_fullscreen());
@@ -338,8 +343,12 @@ impl XwmHandler for State {
                 && let Some(m) = self.az.windows.get(&id)
             {
                 let cur = m.view.rect;
-                let req_w = w.map(|v| (v as i32 - ext.left - ext.right).max(1)).unwrap_or(cur.w.max(1));
-                let req_h = h.map(|v| (v as i32 - ext.top - ext.bottom).max(1)).unwrap_or(cur.h.max(1));
+                let req_w = w
+                    .map(|v| (v.min(i32::MAX as u32) as i32).saturating_sub(ext.left).saturating_sub(ext.right).max(1))
+                    .unwrap_or(cur.w.max(1));
+                let req_h = h
+                    .map(|v| (v.min(i32::MAX as u32) as i32).saturating_sub(ext.top).saturating_sub(ext.bottom).max(1))
+                    .unwrap_or(cur.h.max(1));
                 self.toplevel_request(id, ToplevelRequest::ClientResize { w: req_w, h: req_h });
                 if window.last_configure() != prev_last {
                     self.redraw_window_now(id);

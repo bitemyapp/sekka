@@ -391,8 +391,11 @@ pub fn override_redirect_under(state: &State, pos: Point<f64, Logical>) -> Optio
 pub fn x11_wire_rect(x11: &X11Surface, rect: crate::Rect) -> Rectangle<i32, Logical> {
     let ext = x11.frame_extents();
     Rectangle::new(
-        Point::from((rect.x - ext.left, rect.y - ext.top)),
-        Size::from(((rect.w + ext.left + ext.right).max(1), (rect.h + ext.top + ext.bottom).max(1))),
+        Point::from((rect.x.saturating_sub(ext.left), rect.y.saturating_sub(ext.top))),
+        Size::from((
+            rect.w.saturating_add(ext.left).saturating_add(ext.right).max(1),
+            rect.h.saturating_add(ext.top).saturating_add(ext.bottom).max(1),
+        )),
     )
 }
 
@@ -413,7 +416,7 @@ pub fn sync_x11_position(x11: &X11Surface, x: i32, y: i32) {
         return;
     }
     let ext = x11.frame_extents();
-    let target = Rectangle::new(Point::from((x - ext.left, y - ext.top)), cur.size);
+    let target = Rectangle::new(Point::from((x.saturating_sub(ext.left), y.saturating_sub(ext.top))), cur.size);
     if cur != target {
         let _ = x11.configure(target);
     }

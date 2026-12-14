@@ -2024,11 +2024,14 @@ impl X11Surface {
         .map(|reply| {
             reply.and_then(|reply| {
                 reply.value32().and_then(|mut values| {
+                    // Cap client-supplied frame extents to prevent arithmetic
+                    // overflow in compositor geometry calculations.
+                    const MAX_FRAME_EXTENT: u32 = 4096;
                     Some(FrameExtents::new(
-                        (values.next()? as i32).max(0),
-                        (values.next()? as i32).max(0),
-                        (values.next()? as i32).max(0),
-                        (values.next()? as i32).max(0),
+                        values.next()?.min(MAX_FRAME_EXTENT) as i32,
+                        values.next()?.min(MAX_FRAME_EXTENT) as i32,
+                        values.next()?.min(MAX_FRAME_EXTENT) as i32,
+                        values.next()?.min(MAX_FRAME_EXTENT) as i32,
                     ))
                 })
             })

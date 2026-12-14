@@ -358,52 +358,40 @@ impl Mapped {
             if step <= 1 {
                 return clamped;
             }
-            let delta = (clamped - b).max(0);
+            let b = i64::from(b);
+            let step = i64::from(step);
+            let lo = i64::from(lo);
+            let hi = i64::from(hi).max(lo);
+            let delta = (i64::from(clamped) - b).max(0);
             let snapped = b + (delta / step) * step;
-            if snapped < lo {
+            let res = if snapped < lo {
                 let steps_up = (lo - b + step - 1).max(0) / step;
-                (b + steps_up * step).min(hi.max(lo))
+                (b + steps_up * step).min(hi)
             } else {
-                snapped.clamp(lo, hi.max(lo))
-            }
+                snapped.clamp(lo, hi)
+            };
+            res.clamp(1, i64::from(i32::MAX)) as i32
         };
         (snap_dim(w, base.0, inc.w, min_w, max_w), snap_dim(h, base.1, inc.h, min_h, max_h))
     }
 
     /// Whether a committed X11 content size `committed` satisfies a requested
-    /// size `wanted` (accounting for `WM_NORMAL_HINTS` `size_inc` rounding and
-    /// `min_size`/`max_size` clamping so placed/split `xterm`/Emacs windows
-    /// settle cleanly without waiting forever for an unachievable pixel size).
+    /// size `wanted` (accounting for exact `WM_NORMAL_HINTS` `size_inc` grid
+    /// snapping and `min_size`/`max_size` clamping so placed/split `xterm`/Emacs
+    /// windows settle cleanly without settling on a stale non-grid-aligned buffer).
     pub fn x11_size_matches_request(&self, committed: (i32, i32), wanted: (i32, i32)) -> bool {
         if committed == wanted {
             return true;
         }
-        let Some(x) = self.window.x11_surface() else { return false };
-        let snapped = self.snap_size(wanted.0, wanted.1);
-        if committed == snapped {
+        if self.window.x11_surface().is_none() {
+            return false;
+        }
+        if committed == self.snap_size(wanted.0, wanted.1) {
             return true;
         }
         let ((min_w, min_h), (max_w, max_h)) = self.size_limits();
         let clamped = (wanted.0.clamp(min_w, max_w.max(min_w)), wanted.1.clamp(min_h, max_h.max(min_h)));
-        if committed == clamped {
-            return true;
-        }
-        if let Some(inc) = x.size_inc() {
-            let ok_w = if inc.w > 1 {
-                committed.0 <= clamped.0 && clamped.0 - committed.0 < inc.w
-            } else {
-                committed.0 == clamped.0
-            };
-            let ok_h = if inc.h > 1 {
-                committed.1 <= clamped.1 && clamped.1 - committed.1 < inc.h
-            } else {
-                committed.1 == clamped.1
-            };
-            if ok_w && ok_h {
-                return true;
-            }
-        }
-        false
+        committed == clamped
     }
 }
 
