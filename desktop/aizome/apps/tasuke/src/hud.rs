@@ -1,4 +1,4 @@
-//! Click-through, non-focus-stealing Jarvis HUD overlay (`aizome-tasuke --hud`).
+//! The voice overlay: click-through, and never taking the focus (`aizome-tasuke --hud`).
 //!
 //! Subscribes to `tasuke-daemon` over `$XDG_RUNTIME_DIR/tasuke/agent.sock` and
 //! renders a compact status pill + streaming response card on Aizome's
@@ -18,7 +18,7 @@ pub use tasuke_daemon::{HudInstanceLock, acquire_hud_lock, hud_pid_path, running
 
 pub const HUD_WIDTH: f64 = 380.0;
 pub const HUD_COMPACT_HEIGHT: f64 = 58.0;
-pub const HUD_MAX_HEIGHT: f64 = 292.0;
+pub const HUD_MAX_HEIGHT: f64 = 372.0;
 const AUTO_HIDE_REPLY: Duration = Duration::from_secs(6);
 const AUTO_HIDE_ALERT: Duration = Duration::from_secs(8);
 const MAX_REPLY_CHARS: usize = 320;
@@ -213,7 +213,7 @@ impl HudState {
         if self.visible && self.voice_state != VoiceState::Idle {
             self.voice_state = VoiceState::Idle;
             self.tool_note = None;
-            self.notice = Some("Background service disconnected.".into());
+            self.notice = Some("Voice stopped: its background service disconnected.".into());
             self.hide_generation += 1;
             Some(AUTO_HIDE_REPLY)
         } else if self.visible {
@@ -250,10 +250,7 @@ impl HudState {
     }
 
     pub fn has_turn_content(&self) -> bool {
-        !self.reply.trim().is_empty()
-            || self.prompt.is_some()
-            || self.tool_note.is_some()
-            || self.notice.is_some()
+        !self.reply.trim().is_empty() || self.prompt.is_some() || self.tool_note.is_some() || self.notice.is_some()
     }
 
     pub fn pill(&self) -> (Icon, Role, &'static str) {
@@ -267,9 +264,9 @@ impl HudState {
         }
         match self.voice_state {
             VoiceState::Listening => (Icon::Mic, Role::Accent, "Listening"),
-            VoiceState::Transcribing => (Icon::Activity, Role::Accent, "Transcribing…"),
+            VoiceState::Transcribing => (Icon::Activity, Role::Accent, "Writing it down…"),
             VoiceState::Thinking => (Icon::Activity, Role::Accent, "Thinking…"),
-            VoiceState::AwaitingApproval => (Icon::TriangleAlert, Role::Warning, "Needs approval"),
+            VoiceState::AwaitingApproval => (Icon::TriangleAlert, Role::Warning, "Waiting for you"),
             VoiceState::Speaking => (Icon::Volume2, Role::Accent, "Speaking"),
             VoiceState::Idle => {
                 if self.notice.is_some() {
@@ -281,44 +278,46 @@ impl HudState {
         }
     }
 
-    /// Estimated height in points that fits the current HUD content without
-    /// clipping the newest text at the bottom or leaving excessive dead space.
+    /// The surface's height: an estimate of the card's, with room to spare.
+    /// What the card doesn't fill is see-through.
     pub fn preferred_height(&self) -> f64 {
         if !self.has_body() {
             return HUD_COMPACT_HEIGHT;
         }
-        // Padding (24) + header row (~18) + small safety slack (6).
-        let mut h = 48.0;
+        // The tab (26), the body's padding (22), and room to spare.
+        let mut h = 72.0;
         let line_count = |s: &str, chars_per_line: usize| -> f64 {
             let n = s.chars().count();
             n.div_ceil(chars_per_line).max(1) as f64
         };
         if let Some((_, title, body)) = &self.alert {
             if self.has_turn_content() {
-                h += 22.0 + line_count(title, 48) * 16.0 + line_count(body, 52) * 15.5;
+                h += 24.0 + line_count(title, 44) * 18.0 + line_count(body, 50) * 17.5;
             } else {
-                h += 6.0 + line_count(title, 50) * 17.5;
-                h += 6.0 + line_count(body, 54) * 16.5;
+                h += 7.0 + line_count(title, 46) * 18.0;
+                h += 7.0 + line_count(body, 50) * 18.0;
             }
         }
         if let Some(prompt) = &self.prompt {
-            h += 6.0 + line_count(prompt, 54) * 16.0;
+            h += 7.0 + line_count(prompt, 44) * 18.5;
         }
         if let Some(tool) = &self.tool_note {
-            h += 6.0 + line_count(tool, 54) * 16.0;
+            h += 7.0 + line_count(tool, 52) * 17.5;
         }
         if !self.reply.trim().is_empty() {
             let shown = tail_chars(self.reply.trim(), MAX_REPLY_CHARS);
-            h += 6.0 + line_count(&shown, 52) * 17.5;
+            h += 7.0 + line_count(&shown, 48) * 18.5;
         }
         if let Some(notice) = &self.notice {
-            h += 6.0 + line_count(notice, 50) * 17.0;
+            // A command waiting has a box of its own.
+            let boxed = if self.voice_state == VoiceState::AwaitingApproval { 40.0 } else { 0.0 };
+            h += 7.0 + boxed + line_count(notice, 46) * 18.0;
         }
         h.clamp(HUD_COMPACT_HEIGHT + 24.0, HUD_MAX_HEIGHT).ceil()
     }
 }
 
-/// Live `aizome-kit` layer-shell program rendering the Jarvis HUD.
+/// Live `aizome-kit` layer-shell program drawing the voice overlay.
 pub struct HudApp {
     socket: PathBuf,
     state: HudState,
@@ -357,7 +356,7 @@ impl HudApp {
             .margins(Margins::new(36, 20, 0, 0))
             .keyboard(KeyboardInteractivity::None);
         let mut spec = WindowSpec::layer(opts, HUD_WIDTH, height);
-        spec.title = "Tasuke HUD".to_owned();
+        spec.title = "Tasuke".to_owned();
         let w = cx.open_window(spec);
         // Empty input region => 100% click-through over fullscreen/borderless games.
         cx.set_input_region(w, Some(Vec::new()));
@@ -370,7 +369,7 @@ impl Program for HudApp {
     type Msg = HudMsg;
 
     fn info(&self) -> AppInfo {
-        AppInfo::new("org.sekka.TasukeHud", "Tasuke HUD", "Assistant Overlay").icon(Icon::Mic)
+        AppInfo::new("org.sekka.TasukeHud", "Tasuke", "Voice overlay").icon(Icon::Mic)
     }
 
     fn quit_when_last_window_closes(&self) -> bool {
@@ -445,87 +444,90 @@ impl Program for HudApp {
     }
 }
 
-/// Render the Jarvis HUD card for any program message type (used live and by
-/// golden look tests).
+/// The overlay's card, for any program's messages (the overlay draws it,
+/// and the golden look tests do): a tab saying how it is, amber when the
+/// next move is the person's; what was asked, as a heading; then what's
+/// being said. It's as tall as what's in it: the surface around it is
+/// see-through.
 pub fn render_hud_card<M: 'static>(state: &HudState) -> Element<M> {
-    let (glyph, role, label) = state.pill();
-    let mut header_items: Vec<Element<M>> = vec![
-        icon(glyph).size(15.0).role(role).into(),
-        text(label).size(13.0).weight(700.0).into(),
-    ];
-    if let Some(win) = &state.vision_badge {
-        header_items.push(spacer().into());
-        header_items.push(
-            row![icon(Icon::Camera).size(12.0).role(Role::Text3), text(win.clone()).size(11.0).role(Role::Text3)]
-                .spacing(4.0)
-                .into(),
+    use aizome_kit::widgets::layout::column as column_of;
+    let (glyph, _, label) = state.pill();
+    let waits = state.voice_state == VoiceState::AwaitingApproval;
+    let (tone, ink) = if waits { (Tone::Focus, Role::OnFocus) } else { (Tone::Selection, Role::OnSelection) };
+    let tab = container(
+        row![icon(glyph).size(14.0).role(ink), text(label).size(12.5).weight(650.0).role(ink)]
+            .spacing(7.0)
+            .align(Align::Center),
+    )
+    .padding([5.0, 12.0])
+    .fill(tone);
+    let mut head = row![tab].align(Align::Center).width(Fill);
+    if let Some(seen) = &state.vision_badge {
+        head = head.push(spacer()).push(
+            row![icon(Icon::Camera).size(12.0).role(Role::Text3), text(seen.clone()).size(11.5).role(Role::Text3)]
+                .spacing(5.0)
+                .align(Align::Center)
+                .padding([0.0, 12.0]),
         );
     }
-    let header = aizome_kit::widgets::layout::row(header_items).spacing(8.0);
 
-    let mut body_rows: Vec<Element<M>> = vec![header.into()];
-    if let Some((level, title, body)) = &state.alert {
+    let para = |words: String, size: f64, role: Role| -> Element<M> {
+        text(words).size(size).role(role).wrap().line_height(1.42).into()
+    };
+    let mut body: Vec<Element<M>> = Vec::new();
+    if let Some((level, title, words)) = &state.alert {
+        let (a_glyph, a_role) = match level {
+            Level::Warning => (Icon::TriangleAlert, Role::Warning),
+            Level::Info => (Icon::Bell, Role::Accent),
+        };
+        let title = text(title.clone()).size(13.0).weight(650.0).wrap();
         if state.has_turn_content() {
-            let (a_icon, a_role) = match level {
-                Level::Warning => (Icon::CircleAlert, Role::Warning),
-                Level::Info => (Icon::Bell, Role::Accent),
-            };
-            body_rows.push(
-                container(
-                    aizome_kit::widgets::layout::column(vec![
-                        row![icon(a_icon).size(12.5).role(a_role), text(title.clone()).size(12.0).weight(600.0).wrap()]
-                            .spacing(6.0)
-                            .align(Align::Center)
-                            .into(),
-                        text(body.clone()).size(11.5).role(Role::Text2).wrap().line_height(1.3).into(),
-                    ])
-                    .spacing(3.0),
-                )
-                .padding([6.0, 8.0])
-                .fill(Tone::Sunk)
-                .border(Edge::Line)
-                .width(Fill)
-                .into(),
-            );
+            let alert = column_of(vec![
+                row![icon(a_glyph).size(13.0).role(a_role), title].spacing(7.0).align(Align::Center).into(),
+                para(words.clone(), 12.0, Role::Text2),
+            ])
+            .spacing(2.0)
+            .width(Fill);
+            body.push(container(alert).padding([7.0, 10.0]).fill(Tone::Sunk).border(Edge::Line).width(Fill).into());
         } else {
-            body_rows.push(text(title.clone()).size(12.5).weight(600.0).wrap().into());
-            body_rows.push(text(body.clone()).size(12.0).role(Role::Text2).wrap().line_height(1.35).into());
+            body.push(title.into());
+            body.push(para(words.clone(), 12.5, Role::Text2));
         }
     }
     if let Some(prompt) = &state.prompt {
-        body_rows.push(text(format!("“{prompt}”")).size(11.5).role(Role::Text2).wrap().into());
+        body.push(text(prompt.clone()).size(13.5).weight(650.0).wrap().line_height(1.35).into());
     }
     if let Some(tool) = &state.tool_note {
-        body_rows.push(text(tool.clone()).size(11.5).role(Role::Accent).wrap().into());
+        body.push(para(tool.clone(), 12.0, Role::Text3));
     }
     if !state.reply.trim().is_empty() {
-        let shown = tail_chars(state.reply.trim(), MAX_REPLY_CHARS);
-        body_rows.push(text(shown).size(12.5).wrap().line_height(1.38).into());
+        body.push(para(tail_chars(state.reply.trim(), MAX_REPLY_CHARS), 13.0, Role::Text));
     }
     if let Some(notice) = &state.notice {
-        if state.voice_state == VoiceState::AwaitingApproval {
-            if let Some((cmd, tail)) = notice.split_once(" — ") {
-                let mut chars = tail.chars();
-                let tail_fmt = match chars.next() {
-                    Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
-                    None => String::new(),
-                };
-                body_rows.push(text(cmd.to_owned()).mono().size(12.0).role(Role::Text).wrap().line_height(1.35).into());
-                body_rows.push(text(tail_fmt).size(11.5).role(Role::Text3).wrap().line_height(1.35).into());
-            } else {
-                body_rows.push(text(notice.clone()).size(12.5).wrap().line_height(1.38).into());
+        match notice.split_once(" — ") {
+            Some((command, then)) if waits => {
+                let command = command.strip_prefix("Run ").unwrap_or(command);
+                body.push(
+                    container(text(command.to_owned()).mono().size(12.0).wrap().line_height(1.4))
+                        .padding([7.0, 10.0])
+                        .fill(Tone::Sunk)
+                        .border(Edge::Line)
+                        .width(Fill)
+                        .into(),
+                );
+                let mut c = then.chars();
+                let then: String = c.next().into_iter().flat_map(char::to_uppercase).chain(c).collect();
+                body.push(para(then, 12.0, Role::Text2));
             }
-        } else {
-            body_rows.push(text(notice.clone()).size(12.0).role(Role::Warning).wrap().into());
+            _ => body.push(para(notice.clone(), 12.5, if waits { Role::Text } else { Role::Text2 })),
         }
     }
 
-    container(aizome_kit::widgets::layout::column(body_rows).spacing(6.0))
-        .padding([12.0, 14.0, 14.0, 14.0])
-        .floating()
-        .width(Fill)
-        .height(Fill)
-        .into()
+    let mut card = vec![head.into()];
+    if !body.is_empty() {
+        card.push(column_of(body).spacing(7.0).padding([9.0, 14.0, 13.0, 14.0]).width(Fill).into());
+    }
+    container(container(column_of(card).width(Fill)).floating().width(Fill)).width(Fill).height(Fill).into()
 }
 
 fn truncate_chars(s: &str, max: usize) -> String {
@@ -558,7 +560,7 @@ mod tests {
         let mut hud = HudState::default();
         assert!(!hud.visible);
 
-        // PTT starts -> immediately visible pill, no auto-hide yet.
+        // The shortcut -> immediately visible tab, no auto-hide yet.
         assert!(hud.apply(DaemonEvent::VoiceStateChanged { state: VoiceState::Listening, detail: None }).is_none());
         assert!(hud.visible);
         assert_eq!(hud.pill().2, "Listening");
@@ -643,14 +645,15 @@ mod tests {
         });
 
         // AwaitingApproval surfaces warning pill and expanded height without auto-hiding.
-        assert!(hud
-            .apply(DaemonEvent::VoiceStateChanged {
+        assert!(
+            hud.apply(DaemonEvent::VoiceStateChanged {
                 state: VoiceState::AwaitingApproval,
                 detail: Some("Run command needs your approval in Tasuke".into()),
             })
-            .is_none());
+            .is_none()
+        );
         assert!(hud.visible);
-        assert_eq!(hud.pill().2, "Needs approval");
+        assert_eq!(hud.pill().2, "Waiting for you");
         assert!(hud.preferred_height() > HUD_COMPACT_HEIGHT);
 
         // Long 320-char reply grows preferred_height above legacy 188 px cap to prevent clipping.
@@ -704,10 +707,7 @@ mod tests {
     #[test]
     fn hud_program_stays_alive_when_overlay_hides() {
         let app = HudApp::new(None);
-        assert!(
-            !app.quit_when_last_window_closes(),
-            "HUD process must not exit when its layer surface auto-hides"
-        );
+        assert!(!app.quit_when_last_window_closes(), "HUD process must not exit when its layer surface auto-hides");
     }
 
     #[test]

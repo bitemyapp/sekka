@@ -1,938 +1,541 @@
-//! Projects: named workspaces grouping code directories and repositories
-//! picked through Hako so conversations automatically know the right working
-//! directory, git branch, top-level files, and project-scoped SQLite memories.
+//! The projects' page of the settings (folders grouped under a name, so a
+//! conversation runs its commands there and keeps its notes together), and
+//! the palette that chooses one.
 
 use aizome_kit::prelude::*;
+use aizome_kit::widgets::controls::Button;
 use aizome_kit::widgets::layout::{column as column_of, row as row_of, stack as stack_of};
 use aizome_kit::{column, row};
 
-use super::WIDE;
 use super::models::tag;
+use super::{note, page, panel, para};
 use crate::app::{
     Msg, Page, PickFolderTarget, ProjectItem, ProjectPathItem, ProjectPickerState, ProjectPickerTarget, Tasuke,
 };
 
+/// The button that asks for a folder, and what it says meanwhile.
+fn pick(app: &Tasuke, words: &'static str, target: PickFolderTarget) -> Button<Msg> {
+    button(if app.project_picking { "Choosing…" } else { words })
+        .icon(Icon::FolderPlus)
+        .enabled(!app.project_picking)
+        .on_press(Msg::ProjectPickFolders(target))
+}
+
 pub fn view(app: &Tasuke) -> Element<Msg> {
-    let pick_label = if app.project_picking { "Choosing in Hako…" } else { "Add project from folder…" };
-
-    let mut header_row = row![
-        column![
-            text("Projects").size(22.0).weight(700.0),
-            text(
-                "Choose a folder or repository. Tasuke picks up its branch, runs commands there, and keeps its notes \
-                 together."
-            )
-            .size(13.0)
-            .role(Role::Text2)
-            .wrap()
-            .line_height(1.4),
-        ]
-        .spacing(4.0)
-        .width(Fill),
-    ]
-    .spacing(12.0)
-    .align(Align::Start)
-    .width(Fill);
-
-    if !app.projects.is_empty() && !app.project_editor_open {
-        header_row = header_row.push(
-            button("Create manually")
-                .icon(Icon::Plus)
-                .on_press(Msg::ProjectOpenNew)
-                .id("projects-header-manual"),
-        );
-        header_row = header_row.push(
-            button(pick_label)
-                .icon(Icon::FolderPlus)
-                .primary()
-                .enabled(!app.project_picking)
-                .on_press(Msg::ProjectPickFolders(PickFolderTarget::Draft))
-                .id("projects-header-pick"),
-        );
+    let mut parts: Vec<Element<Msg>> = Vec::new();
+    if let Some(words) = &app.project_notice {
+        parts.push(panel(note(Icon::Info, Role::Accent, words.clone())));
     }
-
-    let mut sections: Vec<Element<Msg>> = vec![header_row.into()];
-
-    if let Some(notice) = &app.project_notice {
-        sections.push(
-            container(
-                row![
-                    icon(Icon::Info).size(14.0).role(Role::Accent),
-                    text(notice.clone()).size(12.5).wrap().line_height(1.35).width(Fill),
-                ]
-                .spacing(8.0)
-                .align(Align::Center)
-                .width(Fill),
-            )
-            .padding([9.0, 14.0])
-            .fill(Tone::Chrome)
-            .border(Edge::Line)
+    if app.project_editor_open {
+        parts.push(editor(app));
+    }
+    if app.projects.is_empty() {
+        if !app.project_editor_open {
+            parts.push(none_yet(app));
+        }
+        return page("projects", parts);
+    }
+    if !app.project_editor_open {
+        parts.push(
+            row![
+                para("A conversation in a project runs its commands there, and keeps its notes to it.").width(Fill),
+                button("New project…").on_press(Msg::ProjectOpenNew).id("projects-header-manual"),
+                pick(app, "Add a folder…", PickFolderTarget::Draft).primary().id("projects-header-pick"),
+            ]
+            .spacing(8.0)
+            .align(Align::Center)
             .width(Fill)
             .into(),
         );
     }
-
-    if app.project_editor_open {
-        sections.push(editor_card(app));
-    }
-
-    if app.projects.is_empty() {
-        if !app.project_editor_open {
-            sections.push(empty_hero(app));
-        }
-    } else {
-        let visible = app.projects_mru(&app.project_filter);
-        let filter_trimmed = app.project_filter.trim();
-        let count_text = if filter_trimmed.is_empty() {
-            match app.projects.len() {
-                1 => "1 project · recent first".to_owned(),
-                n => format!("{n} projects · recent first"),
-            }
-        } else {
-            format!("{} of {} projects", visible.len(), app.projects.len())
-        };
-        sections.push(
+    let found = app.projects_mru(&app.project_filter);
+    let query = app.project_filter.trim();
+    let count = match (query.is_empty(), app.projects.len()) {
+        (true, 1) => "1 project".to_owned(),
+        (true, n) => format!("{n} projects"),
+        (false, n) => format!("{} of {n} projects", found.len()),
+    };
+    if app.projects.len() > 3 || !query.is_empty() {
+        parts.push(
             row![
                 search_field(&app.project_filter)
-                    .placeholder("Filter projects by name, @slug, or folder…")
+                    .placeholder("Search by name or folder")
                     .on_change(Msg::ProjectListFilter)
                     .width(Fill)
                     .id("projects-list-filter"),
-                text(count_text).size(12.0).role(Role::Text3),
+                text(count).mono().size(11.5).role(Role::Text3),
             ]
             .spacing(12.0)
             .align(Align::Center)
             .width(Fill)
             .into(),
         );
-        if visible.is_empty() {
-            sections.push(
-                container(
-                    row![
-                        icon(Icon::Search).size(15.0).role(Role::Text3),
-                        text(format!("No projects match \"{filter_trimmed}\"."))
-                            .size(13.0)
-                            .role(Role::Text2)
-                            .width(Fill),
-                        button("Clear filter")
-                            .compact()
-                            .on_press(Msg::ProjectListFilter(String::new())),
-                    ]
-                    .spacing(10.0)
-                    .align(Align::Center)
-                    .width(Fill),
-                )
-                .padding([16.0, 16.0])
-                .fill(Tone::Chrome)
-                .border(Edge::Line)
-                .width(Fill)
-                .into(),
-            );
-        } else {
-            let cards: Vec<Element<Msg>> = visible.into_iter().map(|p| project_card(app, p)).collect();
-            sections.push(column_of(cards).spacing(14.0).width(Fill).into());
-        }
     }
-
-    scroll(
-        container(column_of(sections).spacing(20.0).max_width(WIDE))
-            .align_x(Align::Center)
-            .padding([24.0, 32.0, 32.0, 32.0])
+    if found.is_empty() {
+        parts.push(panel(
+            row![
+                text(format!("No project matches “{query}”.")).size(13.0).role(Role::Text3).width(Fill),
+                button("Clear").compact().on_press(Msg::ProjectListFilter(String::new())),
+            ]
+            .align(Align::Center)
             .width(Fill),
-    )
-    .key("projects")
-    .into()
+        ));
+    }
+    parts.extend(found.into_iter().map(|p| card(app, p)));
+    page("projects", parts)
 }
 
-fn empty_hero(app: &Tasuke) -> Element<Msg> {
-    let pick_label = if app.project_picking { "Choosing folder…" } else { "Choose folder…" };
+/// The page before there's a project.
+fn none_yet(app: &Tasuke) -> Element<Msg> {
     container(
         column![
-            container(icon(Icon::FolderGit).size(26.0).role(Role::Accent))
-                .padding(12.0)
-                .fill(Tone::Raised)
-                .border(Edge::Line),
-            text("Add your first project").size(16.0).weight(700.0),
+            icon(Icon::FolderGit).size(26.0).role(Role::Accent),
+            text("Add your first project").size(18.0).weight(700.0),
             text(
-                "Pick a directory in Hako to create your first project, or set one up manually and attach folders \
-                 later."
+                "Choose a folder you work in. Conversations about it run their commands there, know its branch, and \
+                 keep their notes to it."
             )
             .size(13.0)
             .role(Role::Text2)
             .wrap()
-            .line_height(1.45)
-            .center(),
-            container(
-                row![
-                    button(pick_label)
-                        .icon(Icon::FolderPlus)
-                        .primary()
-                        .enabled(!app.project_picking)
-                        .on_press(Msg::ProjectPickFolders(PickFolderTarget::Draft))
-                        .id("project-empty-pick"),
-                    button("Create manually")
-                        .icon(Icon::Plus)
-                        .on_press(Msg::ProjectOpenNew)
-                        .id("project-empty-manual"),
-                ]
-                .spacing(10.0)
-                .align(Align::Center),
-            )
-            .padding([6.0, 0.0, 0.0, 0.0]),
+            .line_height(1.5)
+            .center()
+            .max_width(420.0),
+            row![
+                pick(app, "Choose folder…", PickFolderTarget::Draft).primary().id("project-empty-pick"),
+                button("Without a folder").on_press(Msg::ProjectOpenNew).id("project-empty-manual"),
+            ]
+            .spacing(8.0)
+            .padding([8.0, 0.0, 0.0, 0.0]),
         ]
-        .spacing(12.0)
-        .align(Align::Center)
-        .max_width(480.0),
+        .spacing(10.0)
+        .align(Align::Center),
     )
     .center()
-    .padding([40.0, 28.0])
-    .fill(Tone::Chrome)
+    .padding([56.0, 28.0])
     .border(Edge::Line)
     .width(Fill)
     .into()
 }
 
-fn editor_card(app: &Tasuke) -> Element<Msg> {
-    let heading = match &app.project_editing_id {
-        Some(id) => format!("Edit project @{id}"),
-        None => "New project".to_owned(),
-    };
-    let can_save = !app.project_draft_name.trim().is_empty();
-    let pick_label = if app.project_picking {
-        "Choosing in Hako…"
-    } else if app.project_draft_folders.is_empty() {
-        "Choose folder…"
-    } else {
-        "Add folder…"
-    };
-
-    let choose_btn = button(pick_label)
-        .icon(Icon::FolderPlus)
-        .compact()
-        .enabled(!app.project_picking)
-        .on_press(Msg::ProjectPickFolders(PickFolderTarget::Draft))
-        .id("project-draft-pick");
-
-    let folder_list: Element<Msg> = if app.project_draft_folders.is_empty() {
-        container(
-            row![
-                icon(Icon::Folder).size(14.0).role(Role::Text3),
-                text("No folders attached yet. Choose one or more directories using the file manager (Hako).")
-                    .size(12.5)
-                    .role(Role::Text3)
-                    .wrap()
-                    .width(Fill),
-            ]
-            .spacing(8.0)
-            .align(Align::Center)
-            .width(Fill),
-        )
-        .padding([12.0, 14.0])
-        .fill(Tone::Surface)
-        .border(Edge::Line)
+/// A row of a form as wide as it: a label over its field.
+fn field(label: &'static str, control: impl Into<Element<Msg>>) -> Element<Msg> {
+    column![text(label).size(12.5).role(Role::Text2), control.into()]
+        .spacing(6.0)
+        .padding([10.0, 12.0])
         .width(Fill)
         .into()
-    } else {
-        let multi = app.project_draft_folders.len() > 1;
-        let mut rows: Vec<Element<Msg>> = Vec::new();
-        for (idx, item) in app.project_draft_folders.iter().enumerate() {
-            if idx > 0 {
-                rows.push(divider().edge(Edge::Line).into());
-            }
-            rows.push(draft_folder_row(idx, item, multi));
-        }
-        container(column_of(rows).spacing(8.0).width(Fill))
-            .padding([10.0, 12.0])
-            .fill(Tone::Surface)
-            .border(Edge::Line)
-            .width(Fill)
-            .into()
-    };
+}
 
-    let folder_overlaps: Vec<(String, String)> = app
+fn editor(app: &Tasuke) -> Element<Msg> {
+    let editing = app.project_editing_id.is_some();
+    let many = app.project_draft_folders.len() > 1;
+    let mut folders: Vec<Element<Msg>> = app
         .project_draft_folders
         .iter()
-        .filter_map(|df| {
-            app.projects
-                .iter()
-                .find(|p| {
-                    app.project_editing_id.as_deref() != Some(p.id.as_str())
-                        && p.paths.iter().any(|ep| ep.path == df.path)
-                })
-                .map(|p| (shorten_home(&df.path), format!("{} (@{})", p.name, p.id)))
+        .enumerate()
+        .map(|(i, f)| {
+            let mut end: Vec<Element<Msg>> = Vec::new();
+            if many && i > 0 {
+                end.push(
+                    button("Put first")
+                        .plain()
+                        .compact()
+                        .on_press(Msg::ProjectDraftMakePrimary(i))
+                        .tooltip("Commands run in the first folder")
+                        .into(),
+                );
+            }
+            end.push(icon_button(Icon::X).on_press(Msg::ProjectDraftRemoveFolder(i)).tooltip("Take it out").into());
+            folder_line(f, many && i == 0, end)
         })
         .collect();
-
-    let mut folder_section_items: Vec<Element<Msg>> = vec![
-        row![
-            column![
-                field_label("Folders"),
-                text("First folder sets the default working directory for commands.")
-                    .size(11.5)
-                    .role(Role::Text3),
-            ]
-            .spacing(2.0)
-            .width(Fill),
-            choose_btn,
-        ]
-        .spacing(10.0)
-        .align(Align::Center)
-        .width(Fill)
-        .into(),
-        folder_list,
-    ];
-    for (folder_disp, owner) in folder_overlaps {
-        folder_section_items.push(
-            container(
-                row![
-                    icon(Icon::TriangleAlert).size(14.0).role(Role::Warning),
-                    text(format!("{folder_disp} already belongs to {owner}."))
-                        .size(12.0)
-                        .wrap()
-                        .width(Fill),
-                ]
-                .spacing(8.0)
-                .align(Align::Center)
-                .width(Fill),
-            )
-            .padding([8.0, 10.0])
-            .fill(Tone::Sunk)
-            .border(Edge::Line)
-            .width(Fill)
-            .into(),
-        );
+    for f in &app.project_draft_folders {
+        let owner = app
+            .projects
+            .iter()
+            .find(|p| app.project_editing_id.as_deref() != Some(&p.id) && p.paths.iter().any(|e| e.path == f.path));
+        if let Some(p) = owner {
+            let words = format!("{} is already in {}.", shorten_home(&f.path), p.name);
+            folders.push(container(note(Icon::TriangleAlert, Role::Warning, words)).padding([4.0, 0.0]).into());
+        }
     }
-
-    let save_btn = button(if app.project_editing_id.is_some() { "Save changes" } else { "Create project" })
-        .icon(Icon::Check)
+    let add = if folders.is_empty() { "Choose folder…" } else { "Add another…" };
+    folders.push(pick(app, add, PickFolderTarget::Draft).compact().id("project-draft-pick").into());
+    let save = button(if editing { "Save" } else { "Create" })
         .primary()
-        .enabled(can_save)
+        .enabled(!app.project_draft_name.trim().is_empty())
         .on_press(Msg::ProjectCreate)
         .id("project-save");
-
-    container(
-        column![
-            row![
-                icon(Icon::FolderGit).size(15.0).role(Role::Accent),
-                text(heading).size(15.0).weight(700.0),
-                spacer(),
-                icon_button(Icon::X)
-                    .on_press(Msg::ProjectCancelEdit)
-                    .tooltip("Close editor")
-                    .id("project-cancel"),
-            ]
-            .spacing(8.0)
-            .align(Align::Center)
-            .width(Fill),
-            divider().edge(Edge::Line),
-            column![
-                field_label("Name"),
+    form_section(
+        if editing { "Edit the project" } else { "New project" },
+        vec![
+            field(
+                "Name",
                 text_field(&app.project_draft_name)
-                    .placeholder("e.g. WoW Quest Pilot")
+                    .placeholder("What you call it")
                     .on_change(Msg::ProjectDraftName)
                     .on_submit(Msg::ProjectCreate)
                     .width(Fill)
                     .id("project-name"),
-            ]
-            .spacing(5.0)
-            .width(Fill),
-            column![
-                field_label("Description (optional)"),
+            ),
+            field(
+                "What it is (optional)",
                 text_field(&app.project_draft_desc)
-                    .placeholder("What this project contains or how Tasuke should think about it")
+                    .placeholder("Tasuke reads this before it answers")
                     .on_change(Msg::ProjectDraftDesc)
                     .on_submit(Msg::ProjectCreate)
                     .width(Fill)
                     .id("project-desc"),
-            ]
-            .spacing(5.0)
-            .width(Fill),
-            column_of(folder_section_items).spacing(6.0).width(Fill),
-            row![spacer(), button("Cancel").on_press(Msg::ProjectCancelEdit), save_btn]
-                .spacing(8.0)
-                .align(Align::Center)
-                .width(Fill),
-        ]
-        .spacing(14.0)
-        .width(Fill),
-    )
-    .padding([16.0, 18.0])
-    .fill(Tone::Chrome)
-    .border(Edge::Line2)
-    .width(Fill)
-    .into()
-}
-
-fn draft_folder_row(idx: usize, item: &ProjectPathItem, multi: bool) -> Element<Msg> {
-    let icon_kind = if item.git_branch.is_some() { Icon::FolderGit } else { Icon::Folder };
-    let icon_role = if item.exists { Role::Accent } else { Role::Warning };
-    let display = shorten_home(&item.path);
-
-    let mut cols: Vec<Element<Msg>> = vec![
-        icon(icon_kind).size(14.0).role(icon_role).into(),
-        text(display).size(12.5).weight(500.0).into(),
-    ];
-    if let Some(br) = &item.git_branch {
-        cols.push(branch_badge(br));
-    }
-    if !item.exists {
-        cols.push(tag("missing", Role::Warning));
-    }
-    if multi && idx == 0 {
-        cols.push(tag("Primary", Role::Accent));
-    }
-    cols.push(spacer().into());
-    if multi && idx > 0 {
-        cols.push(
-            button("Make primary")
-                .compact()
-                .on_press(Msg::ProjectDraftMakePrimary(idx))
-                .into(),
-        );
-    }
-    cols.push(
-        icon_button(Icon::X)
-            .on_press(Msg::ProjectDraftRemoveFolder(idx))
-            .tooltip("Remove folder")
+            ),
+            field(
+                if many { "Folders (commands run in the first)" } else { "Folders" },
+                column_of(folders).spacing(4.0).width(Fill),
+            ),
+            container(
+                row![spacer(), button("Cancel").cancel().on_press(Msg::ProjectCancelEdit).id("project-cancel"), save]
+                    .spacing(8.0)
+                    .width(Fill),
+            )
+            .padding([10.0, 12.0])
+            .width(Fill)
             .into(),
-    );
-    row_of(cols).spacing(8.0).align(Align::Center).width(Fill).into()
+        ],
+    )
 }
 
-fn project_card(app: &Tasuke, p: &ProjectItem) -> Element<Msg> {
-    let conv_count = app.conversations.iter().filter(|c| c.project.as_deref() == Some(&p.id)).count();
-    let mem_count = app.notes.iter().filter(|n| n.projects.iter().any(|np| np == &p.id)).count();
-
-    let mut meta: Vec<Element<Msg>> = vec![tag(&format!("@{}", p.id), Role::Accent)];
-    if conv_count > 0 {
-        meta.push(tag(
-            &format!("{conv_count} conversation{}", if conv_count == 1 { "" } else { "s" }),
-            Role::Text2,
-        ));
+/// A folder: where it is, its branch, whether it's gone.
+fn folder_line(f: &ProjectPathItem, first: bool, end: Vec<Element<Msg>>) -> Element<Msg> {
+    let glyph = if f.git_branch.is_some() { Icon::FolderGit } else { Icon::Folder };
+    let mut line: Vec<Element<Msg>> = vec![
+        icon(glyph).size(15.0).role(if f.exists { Role::Text2 } else { Role::Warning }).into(),
+        text(shorten_home(&f.path)).mono().size(12.0).into(),
+    ];
+    line.extend(f.git_branch.as_deref().map(branch_badge));
+    if !f.exists {
+        line.push(tag("Not there now", Role::Warning));
     }
-    if mem_count > 0 {
-        meta.push(tag(&format!("{mem_count} note{}", if mem_count == 1 { "" } else { "s" }), Role::Text2));
+    if first {
+        line.push(text("commands run here").size(11.5).role(Role::Text3).into());
     }
+    line.push(spacer().into());
+    line.extend(end);
+    row_of(line).spacing(8.0).align(Align::Center).height(28.0).width(Fill).into()
+}
 
-    let mut body: Vec<Element<Msg>> = vec![
+fn counted(n: usize, one: &str, many: &str) -> String {
+    if n == 1 { format!("1 {one}") } else { format!("{n} {many}") }
+}
+
+fn card(app: &Tasuke, p: &ProjectItem) -> Element<Msg> {
+    let talks = app.conversations.iter().filter(|c| c.project.as_deref() == Some(&p.id)).count();
+    let notes = app.notes.iter().filter(|n| n.projects.iter().any(|np| np == &p.id)).count();
+    let mut about = vec![format!("@{}", p.id)];
+    if talks > 0 {
+        about.push(counted(talks, "conversation", "conversations"));
+    }
+    if notes > 0 {
+        about.push(counted(notes, "note", "notes"));
+    }
+    let mut head =
+        column![text(p.name.clone()).size(15.0).weight(650.0), text(about.join(" · ")).size(11.5).role(Role::Text3),]
+            .spacing(2.0);
+    if !p.description.is_empty() {
+        head = head.push(container(para(p.description.clone())).padding([4.0, 0.0, 0.0, 0.0]));
+    }
+    let mut rows: Vec<Element<Msg>> = vec![
         row![
-            container(icon(Icon::FolderGit).size(16.0).role(Role::Accent))
-                .padding(7.0)
-                .fill(Tone::Raised)
-                .border(Edge::Line),
-            column![
-                text(p.name.clone()).size(15.0).weight(700.0),
-                row_of(meta).spacing(6.0).align(Align::Center),
-            ]
-            .spacing(4.0)
-            .width(Fill),
-            button("New conversation")
-                .icon(Icon::MessageSquare)
-                .compact()
-                .on_press(Msg::NewProjectConversation(p.id.clone())),
-            button("Edit").icon(Icon::Pencil).compact().on_press(Msg::ProjectEdit(p.id.clone())),
-            icon_button(Icon::Trash)
-                .on_press(Msg::ProjectDelete(p.id.clone()))
-                .tooltip("Remove project"),
+            head.width(Fill),
+            button("New conversation").icon(Icon::SquarePen).on_press(Msg::NewProjectConversation(p.id.clone())),
+            icon_button(Icon::Pencil).on_press(Msg::ProjectEdit(p.id.clone())).tooltip("Edit"),
+            icon_button(Icon::Trash).on_press(Msg::ProjectDelete(p.id.clone())).tooltip("Remove it"),
         ]
-        .spacing(8.0)
-        .align(Align::Center)
+        .spacing(6.0)
+        .align(Align::Start)
+        .padding([12.0, 10.0, 12.0, 12.0])
         .width(Fill)
         .into(),
     ];
-
     if app.project_pending_delete.as_deref() == Some(p.id.as_str()) {
-        let impact = match (conv_count, mem_count) {
-            (0, 0) => format!("Remove “{}”?", p.name),
-            (c, 0) => format!(
-                "Remove “{}”? {c} conversation{} will be detached.",
-                p.name,
-                if c == 1 { "" } else { "s" }
-            ),
-            (0, m) => format!(
-                "Remove “{}”? {m} note{} will become global.",
-                p.name,
-                if m == 1 { "" } else { "s" }
-            ),
-            (c, m) => format!(
-                "Remove “{}”? {c} conversation{} will be detached; {m} note{} will become global.",
-                p.name,
-                if c == 1 { "" } else { "s" },
-                if m == 1 { "" } else { "s" }
-            ),
-        };
-        body.push(
+        let mut words = format!("Remove “{}”? Its folders stay where they are.", p.name);
+        if talks > 0 || notes > 0 {
+            let mut kept = Vec::new();
+            if talks > 0 {
+                kept.push(counted(talks, "conversation", "conversations"));
+            }
+            if notes > 0 {
+                kept.push(counted(notes, "note", "notes"));
+            }
+            words.push_str(&format!(" You keep the {}, outside any project.", kept.join(" and ")));
+        }
+        rows.push(
             container(
                 row![
-                    icon(Icon::TriangleAlert).size(14.0).role(Role::Warning),
-                    text(impact).size(12.5).wrap().width(Fill),
-                    button("Remove project")
+                    note(Icon::TriangleAlert, Role::Warning, words),
+                    button("Remove")
                         .destructive()
-                        .compact()
                         .on_press(Msg::ProjectDeleteConfirm(p.id.clone()))
                         .id("project-delete-confirm"),
-                    button("Cancel")
-                        .compact()
-                        .on_press(Msg::ProjectDeleteCancel)
-                        .id("project-delete-cancel"),
+                    button("Cancel").on_press(Msg::ProjectDeleteCancel).id("project-delete-cancel"),
                 ]
                 .spacing(8.0)
                 .align(Align::Center)
                 .width(Fill),
             )
-            .padding([9.0, 12.0])
-            .fill(Tone::Sunk)
-            .border(Edge::Line2)
+            .padding([10.0, 12.0])
+            .fill(Tone::Raised)
             .width(Fill)
             .into(),
         );
     }
-
-    if !p.description.is_empty() {
-        body.push(text(p.description.clone()).size(12.5).role(Role::Text2).wrap().line_height(1.4).into());
-    }
-
-    let multi = p.paths.len() > 1;
-    let mut folder_rows: Vec<Element<Msg>> = Vec::new();
-    if p.paths.is_empty() {
-        folder_rows.push(
-            row![
-                icon(Icon::Folder).size(13.5).role(Role::Text3),
-                text("No folders attached yet.").size(12.0).role(Role::Text3),
-            ]
-            .spacing(8.0)
-            .align(Align::Center)
-            .into(),
-        );
-    } else {
-        for (idx, item) in p.paths.iter().enumerate() {
-            if idx > 0 {
-                folder_rows.push(divider().edge(Edge::Line).into());
-            }
-            let icon_kind = if item.git_branch.is_some() { Icon::FolderGit } else { Icon::Folder };
-            let icon_role = if item.exists { Role::Accent } else { Role::Warning };
-            let mut r: Vec<Element<Msg>> = vec![
-                icon(icon_kind).size(14.0).role(icon_role).into(),
-                text(shorten_home(&item.path)).size(12.5).into(),
-            ];
-            if let Some(br) = &item.git_branch {
-                r.push(branch_badge(br));
-            }
-            if !item.exists {
-                r.push(tag("missing", Role::Warning));
-            }
-            if multi && idx == 0 {
-                r.push(tag("Primary", Role::Text2));
-            }
-            r.push(spacer().into());
-            r.push(
+    let many = p.paths.len() > 1;
+    let mut folders: Vec<Element<Msg>> = p
+        .paths
+        .iter()
+        .enumerate()
+        .map(|(i, f)| {
+            let mut end: Vec<Element<Msg>> = vec![
                 icon_button(Icon::FolderOpen)
-                    .on_press(Msg::ProjectOpenInHako(item.path.clone()))
-                    .tooltip("Open folder in Hako")
+                    .on_press(Msg::ProjectOpenInHako(f.path.clone()))
+                    .enabled(f.exists)
+                    .tooltip("Open it in Hako")
                     .into(),
-            );
-            if multi {
-                r.push(
+            ];
+            if many {
+                end.push(
                     icon_button(Icon::X)
-                        .on_press(Msg::ProjectRemoveFolder(p.id.clone(), item.path.clone()))
-                        .tooltip("Remove folder from project")
+                        .on_press(Msg::ProjectRemoveFolder(p.id.clone(), f.path.clone()))
+                        .tooltip("Take it out of the project")
                         .into(),
                 );
             }
-            folder_rows.push(row_of(r).spacing(8.0).align(Align::Center).width(Fill).into());
-        }
-    }
-
-    let add_label = if app.project_picking { "Choosing in Hako…" } else { "Add folder…" };
-    folder_rows.push(divider().edge(Edge::Line).into());
-    folder_rows.push(
-        row![
-            button(add_label)
-                .icon(Icon::FolderPlus)
-                .plain()
-                .compact()
-                .enabled(!app.project_picking)
-                .on_press(Msg::ProjectPickFolders(PickFolderTarget::Project(p.id.clone()))),
-            spacer(),
-        ]
-        .width(Fill)
+            folder_line(f, many && i == 0, end)
+        })
+        .collect();
+    folders.push(
+        pick(
+            app,
+            if folders.is_empty() { "Choose a folder…" } else { "Add a folder…" },
+            PickFolderTarget::Project(p.id.clone()),
+        )
+        .plain()
+        .compact()
         .into(),
     );
-    body.push(
-        container(column_of(folder_rows).spacing(8.0).width(Fill))
-            .padding([10.0, 12.0])
-            .fill(Tone::Surface)
-            .border(Edge::Line)
-            .width(Fill)
-            .into(),
-    );
-
-    container(column_of(body).spacing(12.0).width(Fill))
-        .padding([16.0, 18.0])
-        .fill(Tone::Chrome)
-        .border(Edge::Line)
-        .width(Fill)
-        .key(p.id.as_str())
-        .into()
+    rows.push(column_of(folders).spacing(2.0).padding([8.0, 8.0, 8.0, 12.0]).width(Fill).into());
+    form_section("", rows).key(p.id.as_str())
 }
 
-/// Compact pop-up trigger button that opens the searchable MRU project picker.
-/// Constant width regardless of how many projects exist.
-pub(crate) fn selector_trigger(
-    label: &str,
-    active: bool,
-    open: bool,
-    on_press: Msg,
-    id: &'static str,
-) -> Element<Msg> {
-    let lead_role = if active || open { Role::Accent } else { Role::Text3 };
-    let text_role = if active { Role::Text } else { Role::Text2 };
-    let border = if open {
-        Edge::Focus
-    } else if active {
-        Edge::Line2
-    } else {
-        Edge::Line
-    };
-    let chip = container(
-        row![
-            icon(Icon::FolderGit).size(13.5).role(lead_role),
-            text(label.to_owned()).size(12.5).weight(if active { 600.0 } else { 500.0 }).role(text_role),
-            icon(Icon::ChevronsUpDown).size(13.0).role(Role::Text3),
-        ]
-        .spacing(6.0)
-        .align(Align::Center),
-    )
-    .padding([4.0, 9.0])
-    .fill(Tone::Raised)
-    .border(border)
-    .bevel();
-    mouse_area(chip)
-        .on_press(on_press)
-        .cursor(aizome_kit::sidestep_ui::Cursor::Pointer)
-        .id(id)
-        .into()
+/// The button that opens the palette of projects: one width of words
+/// however many there are.
+pub(crate) fn selector_trigger(label: &str, active: bool, open: bool, on_press: Msg, id: &'static str) -> Element<Msg> {
+    let role = if active { Role::Text } else { Role::Text2 };
+    let chip = row![
+        icon(Icon::FolderGit).size(13.0).role(if active { Role::Accent } else { Role::Text3 }),
+        text(label.to_owned()).size(12.0).weight(550.0).role(role),
+        icon(Icon::ChevronsUpDown).size(12.0).role(Role::Text3),
+    ]
+    .spacing(6.0)
+    .align(Align::Center)
+    .padding([0.0, 6.0])
+    .height(24.0);
+    Element::from(crate::widgets::tap::tap(chip, on_press).chosen(open).named(label)).id(id)
 }
 
-/// Floating searchable MRU project picker overlay mounted in `ui/mod.rs`.
+/// The palette of projects, over the page: near its top and in its middle
+/// whatever asked for it, the best match ready for Return.
 pub(crate) fn picker_overlay(app: &Tasuke, picker: &ProjectPickerState) -> Element<Msg> {
     let clock = app.clock();
-    let q_trim = picker.query.trim();
-    let q_lo = q_trim.to_ascii_lowercase();
-    let matches = app.projects_mru(&picker.query);
-
-    let (title, current_id, anchor_align, top_pad, left_pad) = match picker.target {
-        ProjectPickerTarget::Conversation(cid) => {
-            let cur = app.conversation(cid).and_then(|c| c.project.as_deref());
-            ("Switch project", cur, Align::Start, 46.0, 20.0)
-        }
-        ProjectPickerTarget::MemoryDraft => {
-            ("Save note to", app.memory_draft_project.as_deref(), Align::Center, 132.0, 20.0)
-        }
-        ProjectPickerTarget::MemoryFilter => {
-            ("Filter memory by project", app.memory_scope_filter.as_deref(), Align::Center, 132.0, 20.0)
-        }
+    let query = picker.query.trim();
+    let found = app.projects_mru(&picker.query);
+    let (title, current) = match picker.target {
+        ProjectPickerTarget::Conversation(id) => ("Work in", app.conversation(id).and_then(|c| c.project.as_deref())),
+        ProjectPickerTarget::MemoryDraft => ("Remember it in", app.memory_draft_project.as_deref()),
+        ProjectPickerTarget::MemoryEdit => (
+            "Remember it in",
+            match &app.looking.edit {
+                Some(crate::memory::Edit::Note { global: false, projects, .. }) => projects.first().map(String::as_str),
+                _ => None,
+            },
+        ),
+        ProjectPickerTarget::MemoryFilter => ("Show the notes of", app.memory_scope_filter.as_deref()),
     };
-
     let choices = app.picker_choices(picker);
-    let active_key = choices.get(picker.highlighted).map(|(k, _)| k.as_str());
-
+    let ready = choices.get(picker.highlighted).map(|(k, _)| k.as_str());
+    // What isn't a project comes first, in the order the keys go through.
     let mut rows: Vec<Element<Msg>> = Vec::new();
-    let mut special_added = false;
-    let matches_kw = |kws: &[&str]| q_lo.is_empty() || kws.iter().any(|k| k.contains(&q_lo));
-
-    match picker.target {
-        ProjectPickerTarget::Conversation(_) => {
-            if matches_kw(&["none", "no project", "clear", "detach", "general"]) {
-                rows.push(special_picker_row(
-                    "__none__",
-                    "No project",
-                    "General conversation without repository context",
-                    current_id.is_none(),
-                    picker.hovered.as_deref() == Some("__none__") || active_key == Some("__none__"),
-                    None,
-                ));
-                special_added = true;
-            }
-        }
-        ProjectPickerTarget::MemoryDraft => {
-            if matches_kw(&["global", "all sessions", "shared", "none"]) {
-                rows.push(special_picker_row(
-                    "__global__",
-                    "Global (all sessions)",
-                    "Shared across every conversation and project",
-                    current_id.is_none(),
-                    picker.hovered.as_deref() == Some("__global__") || active_key == Some("__global__"),
-                    None,
-                ));
-                special_added = true;
-            }
-        }
-        ProjectPickerTarget::MemoryFilter => {
-            if matches_kw(&["all", "all memories", "everything"]) {
-                rows.push(special_picker_row(
-                    "__all__",
-                    "All memories",
-                    "Global, project, and session notes",
-                    current_id.is_none(),
-                    picker.hovered.as_deref() == Some("__all__") || active_key == Some("__all__"),
-                    None,
-                ));
-                special_added = true;
-            }
-            if matches_kw(&["global", "global only", "shared"]) {
-                rows.push(special_picker_row(
-                    "__global__",
-                    "Global only",
-                    "Notes shared across all sessions",
-                    current_id == Some("global"),
-                    picker.hovered.as_deref() == Some("__global__") || active_key == Some("__global__"),
-                    Some("global".to_owned()),
-                ));
-                special_added = true;
-            }
-        }
-    }
-
-    if !matches.is_empty() {
-        if special_added {
-            rows.push(container(divider().edge(Edge::Line)).padding([4.0, 4.0]).width(Fill).into());
-        }
-        let section_title = if q_trim.is_empty() {
-            "Projects".to_owned()
-        } else {
-            format!("Matching projects ({})", matches.len())
+    for (key, choice) in choices.iter().filter(|(k, _)| k.starts_with("__")) {
+        let (label, about) = match (key.as_str(), picker.target) {
+            ("__none__", _) => ("No project", "Commands run in your home folder"),
+            ("__all__", _) => ("All of them", "Every note, wherever it belongs"),
+            (_, ProjectPickerTarget::MemoryFilter) => ("Not in a project", "Notes for everywhere"),
+            _ => ("Everywhere", "Every conversation has it"),
         };
-        rows.push(aizome_kit::caption(section_title));
-        for proj in &matches {
-            let selected = current_id == Some(proj.id.as_str());
-            let is_active = active_key == Some(proj.id.as_str());
-            let hovered = picker.hovered.as_deref() == Some(proj.id.as_str()) || is_active;
-            let recency = app.project_recency(proj);
-            let when = (recency > 0).then(|| clock.brief(recency));
-            let enter_hint = is_active;
-            rows.push(project_picker_row(proj, selected, hovered, enter_hint, when));
-        }
-    } else if !special_added {
+        rows.push(choice_row(Choice {
+            key,
+            glyph: Icon::CircleMinus,
+            label,
+            about: about.to_owned(),
+            branch: None,
+            when: None,
+            now: current == choice.as_deref(),
+            ready: ready == Some(key),
+            over: picker.hovered.as_deref() == Some(key),
+            choice: choice.clone(),
+        }));
+    }
+    if !found.is_empty() {
+        rows.push(aizome_kit::caption("Projects"));
+    }
+    for p in &found {
+        let used = app.project_recency(p);
+        let about = match p.paths.first() {
+            Some(f) => compact_path(&f.path, 44),
+            None => p.description.clone(),
+        };
+        rows.push(choice_row(Choice {
+            key: &p.id,
+            glyph: Icon::FolderGit,
+            label: &p.name,
+            about,
+            branch: p.paths.first().and_then(|f| f.git_branch.as_deref()),
+            when: (used > 0).then(|| clock.brief(used)),
+            now: current == Some(p.id.as_str()),
+            ready: ready == Some(p.id.as_str()),
+            over: picker.hovered.as_deref() == Some(p.id.as_str()),
+            choice: Some(p.id.clone()),
+        }));
+    }
+    if rows.is_empty() {
         rows.push(
-            container(
-                column![
-                    icon(Icon::Search).size(16.0).role(Role::Text3),
-                    text(format!("No projects match \"{q_trim}\".")).size(12.5).role(Role::Text2),
-                    text("Try a project name, @slug, folder path, or git branch.")
-                        .size(11.5)
-                        .role(Role::Text3),
-                ]
-                .spacing(4.0)
-                .align(Align::Center),
-            )
-            .center()
-            .padding([22.0, 12.0])
-            .width(Fill)
-            .into(),
+            container(text(format!("No project matches “{query}”.")).size(13.0).role(Role::Text3))
+                .center()
+                .padding([24.0, 12.0])
+                .width(Fill)
+                .into(),
         );
     }
-
-    let list_body = scroll(column_of(rows).spacing(2.0).width(Fill))
-        .height(Shrink)
-        .max_height(320.0)
-        .width(Fill)
-        .key("project-picker-list");
-
-    let footer_summary = if q_trim.is_empty() {
-        let base = match app.projects.len() {
-            1 => "1 project".to_owned(),
-            n => format!("{n} projects"),
-        };
-        if matches.len() > 5 { format!("{base} · scroll or ↑↓") } else { base }
-    } else {
-        format!("{} of {} projects", matches.len(), app.projects.len())
+    let count = match (query.is_empty(), app.projects.len()) {
+        (true, 1) => "1 project".to_owned(),
+        (true, n) => format!("{n} projects"),
+        (false, n) => format!("{} of {n} projects", found.len()),
     };
-
-    let panel = container(
+    let palette = container(
         column![
             row![
-                icon(Icon::FolderGit).size(14.5).role(Role::Accent),
-                text(title).size(13.5).weight(700.0),
-                spacer(),
+                text(title).size(13.5).weight(650.0).width(Fill),
                 icon_button(Icon::X)
                     .cancel()
                     .on_press(Msg::ProjectPickerClose)
-                    .tooltip("Close (Esc)")
+                    .tooltip("Close")
                     .id("project-picker-close"),
             ]
-            .spacing(8.0)
             .align(Align::Center)
+            .padding([8.0, 8.0, 8.0, 14.0])
             .width(Fill),
-            search_field(&picker.query)
-                .placeholder("Filter by project name, @slug, or folder…")
-                .on_change(Msg::ProjectPickerQuery)
-                .on_arrow(Msg::ProjectPickerMove)
-                .on_submit(Msg::ProjectPickerSubmit)
+            container(
+                search_field(&picker.query)
+                    .placeholder("Search by name, folder or branch")
+                    .on_change(Msg::ProjectPickerQuery)
+                    .on_arrow(Msg::ProjectPickerMove)
+                    .on_submit(Msg::ProjectPickerSubmit)
+                    .width(Fill)
+                    .id("project-picker-search"),
+            )
+            .padding([0.0, 12.0, 10.0, 12.0])
+            .width(Fill),
+            divider().edge(Edge::Line),
+            scroll(column_of(rows).padding([6.0, 0.0]).width(Fill))
+                .height(Shrink)
+                .max_height(336.0)
                 .width(Fill)
-                .id("project-picker-search"),
-            list_body,
+                .key("project-picker-list"),
             divider().edge(Edge::Line),
             row![
-                text(footer_summary).size(11.5).role(Role::Text3),
-                spacer(),
-                button("Manage projects…")
-                    .icon(Icon::FolderGit)
-                    .compact()
-                    .on_press(Msg::Show(Page::Projects)),
+                text(count).mono().size(11.0).role(Role::Text3).width(Fill),
+                button("Edit projects").plain().compact().on_press(Msg::Show(Page::Projects)),
             ]
-            .spacing(8.0)
             .align(Align::Center)
+            .padding([6.0, 8.0, 6.0, 14.0])
             .width(Fill),
         ]
-        .spacing(9.0)
-        .padding([12.0, 12.0, 10.0, 12.0])
         .width(Fill),
     )
     .floating()
-    .width(440.0);
-
-    let backdrop = mouse_area(container(space(0.0)).width(Fill).height(Fill))
+    .width(480.0);
+    let away = mouse_area(container(space(0.0)).width(Fill).height(Fill))
         .on_press(Msg::ProjectPickerClose)
         .width(Fill)
         .height(Fill);
-
-    let positioned = container(panel)
-        .padding([top_pad, 20.0, 20.0, left_pad])
-        .align_x(anchor_align)
-        .align_y(Align::Start)
-        .width(Fill)
-        .height(Fill);
-
-    stack_of(vec![backdrop.into(), positioned.into()]).width(Fill).height(Fill).into()
+    let placed = container(palette).padding([72.0, 24.0, 24.0, 24.0]).align_x(Align::Center).width(Fill).height(Fill);
+    stack_of(vec![away.into(), placed.into()]).width(Fill).height(Fill).into()
 }
 
-fn special_picker_row(
-    key: &'static str,
-    label: &str,
-    detail: &str,
-    selected: bool,
-    hovered: bool,
-    choice: Option<String>,
-) -> Element<Msg> {
-    let lead_icon = if selected { Icon::Check } else { Icon::CircleMinus };
-    let lead_role = if selected { Role::Accent } else { Role::Text3 };
-    let mut row_box = container(
-        row![
-            icon(lead_icon).size(14.0).role(lead_role),
-            column![
-                text(label.to_owned()).size(13.0).weight(if selected { 600.0 } else { 500.0 }),
-                text(detail.to_owned()).size(11.5).role(Role::Text3),
-            ]
-            .spacing(1.5)
-            .width(Fill),
-        ]
-        .spacing(10.0)
-        .align(Align::Center)
-        .width(Fill),
-    )
-    .padding([7.0, 10.0])
-    .width(Fill);
-
-    if selected {
-        row_box = row_box.fill(Tone::Chrome).border(Edge::Line2);
-    } else if hovered {
-        row_box = row_box.fill(Tone::Surface);
-    }
-
-    mouse_area(row_box)
-        .on_press(Msg::ProjectPickerSelect(choice))
-        .on_hover(move |inside| Msg::ProjectPickerHover(inside.then(|| key.to_owned())))
-        .cursor(aizome_kit::sidestep_ui::Cursor::Pointer)
-        .width(Fill)
-        .key(key)
-        .into()
-}
-
-fn project_picker_row(
-    proj: &ProjectItem,
-    selected: bool,
-    hovered: bool,
-    enter_hint: bool,
+/// A row of the palette.
+struct Choice<'a> {
+    key: &'a str,
+    glyph: Icon,
+    label: &'a str,
+    about: String,
+    branch: Option<&'a str>,
     when: Option<String>,
-) -> Element<Msg> {
-    let lead_icon = if selected { Icon::Check } else { Icon::FolderGit };
-    let lead_role = if selected { Role::Accent } else { Role::Text2 };
-
-    let mut title_line: Vec<Element<Msg>> = vec![
-        text(proj.name.clone()).size(13.0).weight(600.0).into(),
-        text(format!("@{}", proj.id)).size(11.5).role(Role::Text3).into(),
-    ];
-    if enter_hint {
-        title_line.push(tag("↵", Role::Accent));
-    }
-    title_line.push(spacer().into());
-    if let Some(w) = when {
-        title_line.push(text(w).size(11.0).role(Role::Text3).into());
-    }
-
-    let mut sub_line: Vec<Element<Msg>> = Vec::new();
-    if let Some(first) = proj.paths.first() {
-        sub_line.push(text(compact_path(&first.path, 38)).size(11.5).role(Role::Text3).into());
-        if let Some(br) = &first.git_branch {
-            sub_line.push(branch_badge(br));
-        }
-        if proj.paths.len() > 1 {
-            sub_line.push(text(format!("+{}", proj.paths.len() - 1)).size(11.0).role(Role::Text3).into());
-        }
-    } else if !proj.description.is_empty() {
-        sub_line.push(text(proj.description.clone()).size(11.5).role(Role::Text3).into());
-    }
-
-    let mut text_col: Vec<Element<Msg>> = vec![row_of(title_line).spacing(6.0).align(Align::Center).width(Fill).into()];
-    if !sub_line.is_empty() {
-        text_col.push(row_of(sub_line).spacing(6.0).align(Align::Center).width(Fill).into());
-    }
-
-    let mut row_box = container(
-        row![
-            icon(lead_icon).size(14.5).role(lead_role),
-            column_of(text_col).spacing(2.5).width(Fill),
-        ]
-        .spacing(10.0)
-        .align(Align::Center)
-        .width(Fill),
-    )
-    .padding([7.0, 10.0])
-    .width(Fill);
-
-    if selected {
-        row_box = row_box.fill(Tone::Chrome).border(Edge::Line2);
-    } else if hovered {
-        row_box = row_box.fill(Tone::Surface);
-    }
-
-    let hover_id = proj.id.clone();
-    mouse_area(row_box)
-        .on_press(Msg::ProjectPickerSelect(Some(proj.id.clone())))
-        .on_hover(move |inside| Msg::ProjectPickerHover(inside.then(|| hover_id.clone())))
-        .cursor(aizome_kit::sidestep_ui::Cursor::Pointer)
-        .width(Fill)
-        .key(format!("picker-{}", proj.id))
-        .into()
+    /// What's chosen now.
+    now: bool,
+    /// What Return chooses.
+    ready: bool,
+    /// Under the pointer.
+    over: bool,
+    choice: Option<String>,
 }
 
-fn field_label(label: &str) -> Element<Msg> {
-    text(label.to_owned()).size(12.0).weight(600.0).role(Role::Text2).into()
+fn choice_row(c: Choice<'_>) -> Element<Msg> {
+    // On the selection's indigo, every word is in its own ink.
+    let ink = |role: Role| if c.ready { Role::OnSelection } else { role };
+    let mut about = c.about;
+    if let Some(b) = c.branch {
+        about = if about.is_empty() { b.to_owned() } else { format!("{about} · {b}") };
+    }
+    let mut line = row![
+        icon(if c.now { Icon::Check } else { c.glyph }).size(15.0).role(ink(if c.now {
+            Role::Accent
+        } else {
+            Role::Text3
+        })),
+        column![
+            text(c.label.to_owned()).size(13.5).weight(if c.now { 650.0 } else { 550.0 }).role(ink(Role::Text)),
+            text(about).size(11.5).role(ink(Role::Text3)),
+        ]
+        .spacing(1.0)
+        .width(Fill),
+    ]
+    .spacing(12.0)
+    .align(Align::Center);
+    if let Some(when) = c.when {
+        line = line.push(text(when).mono().size(11.0).role(ink(Role::Text3)));
+    }
+    let mut boxed = container(line.width(Fill)).padding([6.0, 14.0]).width(Fill);
+    if c.ready {
+        boxed = boxed.fill(Tone::Selection);
+    } else if c.over {
+        boxed = boxed.fill(Tone::Chrome);
+    }
+    let key = c.key.to_owned();
+    mouse_area(boxed)
+        .on_press(Msg::ProjectPickerSelect(c.choice))
+        .on_hover(move |inside| Msg::ProjectPickerHover(inside.then(|| key.clone())))
+        .cursor(aizome_kit::sidestep_ui::Cursor::Pointer)
+        .width(Fill)
+        .key(c.key)
+        .into()
 }
 
 pub(crate) fn branch_badge(branch: &str) -> Element<Msg> {
-    container(
-        row![
-            icon(Icon::GitBranch).size(11.0).role(Role::Accent),
-            text(branch.to_owned()).size(11.0).role(Role::Accent),
-        ]
-        .spacing(4.0)
-        .align(Align::Center),
-    )
-    .padding([2.0, 7.0])
-    .fill(Tone::Raised)
-    .border(Edge::Line)
+    row![
+        icon(Icon::GitBranch).size(12.0).role(Role::Text3),
+        text(branch.to_owned()).mono().size(11.0).role(Role::Text2),
+    ]
+    .spacing(4.0)
+    .align(Align::Center)
     .into()
 }
 

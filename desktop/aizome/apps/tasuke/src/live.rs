@@ -7,6 +7,8 @@
 //! `TurnFinished` (or `Error`), a call that asks waits for `decide` with
 //! its id, and `cancel` ends a turn that is waiting or running.
 
+use std::collections::HashMap;
+use std::sync::Arc;
 use std::sync::mpsc::TryRecvError;
 
 use aizome_kit::MsgSender;
@@ -21,6 +23,7 @@ use crate::app::{
     Account, Backend, Chip, ConvId, DownloadNews, ModelState, Msg, Note, ProjectItem, ProjectPathItem, SnapshotItem,
     StateItem, TableItem, Tasuke, Turn, VoicePanel, VoiceStatus,
 };
+use crate::memory::{BackupsRead, Cell, Contents, Row, Rows};
 use crate::models::{Install, install_of};
 use crate::transcript::{Millis, Transcript};
 
@@ -450,7 +453,9 @@ pub fn loaded(t: &mut Tasuke, l: Loaded, cx: &mut Cx<Msg>) {
         t.record_last_project_from_daemon(&pid);
     }
     t.reconcile_last_project_after_load();
-    let _ = cx;
+    if t.page == crate::app::Page::Memory {
+        t.look_at_backups(cx);
+    }
 }
 
 /// After the window opens: read the conversations and notes, probe the
@@ -461,8 +466,19 @@ pub fn launched(t: &mut Tasuke, cx: &mut Cx<Msg>) {
         cx.spawn(move || Msg::Loaded(Box::new(read(&data))));
         subscribe_daemon(cx.stream());
     }
+    t.models.battery = has_battery(std::path::Path::new("/sys/class/power_supply"));
     cx.spawn(|| Msg::Hardware(Box::new(Hardware::detect())));
     cx.spawn(|| Msg::Accounts(accounts()));
+}
+
+/// Whether a battery runs this computer at times. A mouse's or a headset's,
+/// which the kernel lists beside it, has the scope `Device`.
+fn has_battery(power_supplies: &std::path::Path) -> bool {
+    let says = |dir: &std::path::Path, what: &str| std::fs::read_to_string(dir.join(what)).unwrap_or_default();
+    std::fs::read_dir(power_supplies).into_iter().flatten().flatten().any(|e| {
+        let dir = e.path();
+        says(&dir, "type").trim() == "Battery" && says(&dir, "scope").trim() != "Device"
+    })
 }
 
 /// Keep a background subscription to `tasuke-daemon` so voice/CLI turns,
@@ -852,40 +868,78 @@ pub fn start(t: &mut Tasuke, id: ConvId, text: &str, cx: &mut Cx<Msg>) {
     let _ = cx;
 }
 
+/// The system prompt as it's kept, and what's added to it in a new
+/// conversation with `tools`. Off the window's thread: it reads the skills
+/// and the memory.
+pub fn read_prompt(paths: &Paths, tools: tasuke_models::ToolsConfig) -> crate::prompt::PromptRead {
+    let mut options = agent::Options::from_config();
+    options.tools = tools;
+    let added = agent::added_to_prompt(&options).into_iter().map(|p| (p.about.to_owned(), p.words)).collect();
+    crate::prompt::PromptRead { own: tasuke_models::prompt::own(paths).map_err(|e| e.to_string()), added }
+}
+
+/// Keep `own` as the system prompt, or go back to the built-in one.
+pub fn keep_prompt(env: &Env, own: Option<&str>) -> Result<(), String> {
+    match own {
+        Some(text) => tasuke_models::prompt::keep(&env.paths, text),
+        None => tasuke_models::prompt::forget(&env.paths),
+    }
+    .map_err(|e| e.to_string())
+}
+
 /// The notes, working state, custom tables, and backup snapshots in `memory.db`.
 pub fn memory_snapshot(env: &Env) -> MemorySnapshot {
     memory_in(&env.data)
 }
 
+fn note(n: &agent::Note) -> Note {
+    Note {
+        id: n.id.as_str().to_owned(),
+        text: n.text.clone(),
+        created: millis(n.created),
+        category: n.category.clone(),
+        tags: n.tags.clone(),
+        pinned: n.pinned,
+        global: n.global,
+        projects: n.projects.clone(),
+        sessions: n.sessions.clone(),
+    }
+}
+
+fn state(s: &agent::StateEntry) -> StateItem {
+    StateItem { scope: s.scope.clone(), key: s.key.clone(), value: s.value.clone() }
+}
+
+fn table(t: agent::CustomTable) -> TableItem {
+    TableItem { name: t.name, kind: t.kind, columns: t.columns, row_count: t.row_count }
+}
+
+/// A project; `look` at its folders on this computer, if it's one here now.
+fn project(p: &agent::Project, look: bool) -> ProjectItem {
+    ProjectItem {
+        id: p.id.clone(),
+        name: p.name.clone(),
+        paths: p
+            .paths
+            .iter()
+            .map(|path| ProjectPathItem {
+                path: path.display().to_string(),
+                exists: !look || path.is_dir(),
+                git_branch: look.then(|| agent::projects::inspect_git_branch(path)).flatten(),
+            })
+            .collect(),
+        description: p.description.clone(),
+        last_used: millis(p.updated),
+    }
+}
+
 fn memory_in(data: &agent::DataDir) -> MemorySnapshot {
     agent::Memory::load(data)
-        .map(|m| {
-            let notes = m
-                .list()
-                .iter()
-                .map(|n| Note {
-                    id: n.id.as_str().to_owned(),
-                    text: n.text.clone(),
-                    created: millis(n.created),
-                    category: n.category.clone(),
-                    tags: n.tags.clone(),
-                    pinned: n.pinned,
-                    global: n.global,
-                    projects: n.projects.clone(),
-                    sessions: n.sessions.clone(),
-                })
-                .collect();
-            let states = m
-                .states()
-                .iter()
-                .map(|s| StateItem { scope: s.scope.clone(), key: s.key.clone(), value: s.value.clone() })
-                .collect();
-            let tables = m
-                .custom_tables()
-                .into_iter()
-                .map(|t| TableItem { name: t.name, kind: t.kind, columns: t.columns, row_count: t.row_count })
-                .collect();
-            let snapshots = m
+        .map(|m| MemorySnapshot {
+            notes: m.list().iter().map(note).collect(),
+            states: m.states().iter().map(state).collect(),
+            tables: m.custom_tables().into_iter().map(table).collect(),
+            snapshots: m
                 .list_snapshots()
                 .into_iter()
                 .map(|s| SnapshotItem {
@@ -895,37 +949,160 @@ fn memory_in(data: &agent::DataDir) -> MemorySnapshot {
                     label: s.label,
                     bytes: s.bytes,
                 })
-                .collect();
-            let projects = m
-                .projects()
-                .iter()
-                .map(|p| ProjectItem {
-                    id: p.id.clone(),
-                    name: p.name.clone(),
-                    paths: p
-                        .paths
-                        .iter()
-                        .map(|path| ProjectPathItem {
-                            path: path.display().to_string(),
-                            exists: path.is_dir(),
-                            git_branch: agent::projects::inspect_git_branch(path),
-                        })
-                        .collect(),
-                    description: p.description.clone(),
-                    last_used: millis(p.updated),
-                })
-                .collect();
-            MemorySnapshot { notes, states, tables, snapshots, projects }
+                .collect(),
+            projects: m.projects().iter().map(|p| project(p, true)).collect(),
         })
         .unwrap_or_default()
 }
 
-pub fn forget(env: &Env, id: &str) {
-    if let Ok(mut m) = agent::Memory::load(&env.data)
-        && let Err(e) = m.remove(&agent::NoteId::new(id))
-    {
-        log::warn!("forgetting {id}: {e}");
+/// Do `f` to the memory on this computer.
+fn with_memory<T>(
+    data: &agent::DataDir,
+    f: impl FnOnce(&mut agent::Memory) -> Result<T, agent::MemoryError>,
+) -> Result<T, String> {
+    agent::Memory::load(data).and_then(|mut m| f(&mut m)).map_err(|e| e.to_string())
+}
+
+/// What's in each of `backups`, and what's in the tables now. The hourly,
+/// the daily and the weekly backup are often one file by several names,
+/// which is read once.
+pub fn read_backups(data: &agent::DataDir, backups: &[String]) -> BackupsRead {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(m) = agent::Memory::load(data) else { return BackupsRead::default() };
+    let figures = |tables: Vec<agent::TableContents>| tables.into_iter().map(|t| (table(t.table), t.digest));
+    let mut seen: HashMap<(u64, u64), Result<Arc<Contents>, String>> = HashMap::new();
+    let read = |file: &String| {
+        let c = m.backup_contents(file).map_err(|e| e.to_string())?;
+        Ok(Arc::new(Contents {
+            notes: c.notes.iter().map(note).collect(),
+            states: c.states.iter().map(state).collect(),
+            projects: c.projects.iter().map(|p| project(p, false)).collect(),
+            tables: figures(c.tables).collect(),
+        }))
+    };
+    let backups = backups
+        .iter()
+        .map(|file| {
+            let is = std::fs::metadata(m.backup_dir().join(file)).map(|f| (f.dev(), f.ino()));
+            let contents = match is {
+                Ok(is) => seen.entry(is).or_insert_with(|| read(file)).clone(),
+                Err(e) => Err(e.to_string()),
+            };
+            (file.clone(), contents)
+        })
+        .collect();
+    let tables = m.table_contents().map(|t| figures(t).map(|(t, d)| (t.name, d)).collect()).unwrap_or_default();
+    BackupsRead { backups, tables }
+}
+
+pub fn table_rows(
+    data: &agent::DataDir,
+    backup: Option<&str>,
+    name: &str,
+    find: &str,
+    sort: Option<(String, bool)>,
+    limit: usize,
+) -> Result<Rows, String> {
+    let look = agent::TableLook { table: name.to_owned(), find: find.to_owned(), sort, limit };
+    let got = with_memory(data, |m| m.table_rows(backup, &look))?;
+    let rows = got.rows.into_iter().map(|r| Row { id: r.id, cells: r.cells.into_iter().map(cell).collect() });
+    Ok(Rows {
+        rows: rows.collect(),
+        found: got.found,
+        editable: got.editable && backup.is_none(),
+        number: got.number,
+        table: table(got.table),
+    })
+}
+
+fn cell(c: agent::Cell) -> Cell {
+    match c {
+        agent::Cell::Null => Cell::Null,
+        agent::Cell::Integer(i) => Cell::Integer(i),
+        agent::Cell::Real(f) => Cell::Real(f),
+        agent::Cell::Text(t) => Cell::Text(t),
+        agent::Cell::Blob(b) => Cell::Blob(b),
     }
+}
+
+fn kept_cell(c: &Cell) -> agent::Cell {
+    match c {
+        Cell::Null => agent::Cell::Null,
+        Cell::Integer(i) => agent::Cell::Integer(*i),
+        Cell::Real(f) => agent::Cell::Real(*f),
+        Cell::Text(t) => agent::Cell::Text(t.clone()),
+        Cell::Blob(b) => agent::Cell::Blob(b.clone()),
+    }
+}
+
+const NO_ROW: &str = "this row can't be changed by itself";
+
+pub fn edit_row(env: &Env, table: &str, row: Option<i64>, changes: &[(String, Cell)]) -> Result<(), String> {
+    let row = row.ok_or(NO_ROW)?;
+    let changes: Vec<_> = changes.iter().map(|(c, v)| (c.clone(), kept_cell(v))).collect();
+    with_memory(&env.data, |m| m.edit_row(table, row, &changes))
+}
+
+pub fn delete_row(env: &Env, table: &str, row: Option<i64>) -> Result<(), String> {
+    let row = row.ok_or(NO_ROW)?;
+    with_memory(&env.data, |m| m.delete_row(table, row).map(|_| ()))
+}
+
+/// Put a row back as it was: one that was `deleted`, or one written over.
+pub fn put_row_back(env: &Env, table: &str, row: &Row, deleted: bool) -> Result<(), String> {
+    let cells: Vec<_> = row.cells.iter().map(kept_cell).collect();
+    with_memory(&env.data, |m| {
+        if deleted {
+            return m.put_row_back(table, &agent::TableRow { id: row.id, cells });
+        }
+        let look = agent::TableLook { table: table.to_owned(), limit: 1, ..agent::TableLook::default() };
+        let columns = m.table_rows(None, &look)?.table.columns;
+        let changes: Vec<_> = columns.into_iter().zip(cells).collect();
+        m.edit_row(table, row.id.unwrap_or_default(), &changes)
+    })
+}
+
+/// Put one table back as it is in a backup. What's here is backed up first:
+/// the name of that backup.
+pub fn bring_back_table(env: &Env, backup: &str, table: &str) -> Result<String, String> {
+    with_memory(&env.data, |m| m.bring_back_table(backup, table).map(|s| s.filename))
+}
+
+pub fn forget(env: &Env, id: &str) -> Result<(), String> {
+    with_memory(&env.data, |m| m.remove(&agent::NoteId::new(id)).map(|_| ()))
+}
+
+pub fn edit_note(env: &Env, n: &Note) -> Result<(), String> {
+    let edit = agent::NoteEdit {
+        text: n.text.clone(),
+        category: n.category.clone(),
+        tags: n.tags.clone(),
+        pinned: n.pinned,
+        global: n.global,
+        projects: n.projects.clone(),
+    };
+    with_memory(&env.data, |m| m.edit_note(&agent::NoteId::new(&n.id), &edit).map(|_| ()))
+}
+
+/// Put a note back as it was, with its id and its date.
+pub fn put_note_back(env: &Env, n: &Note) -> Result<(), String> {
+    let kept = agent::Note {
+        id: agent::NoteId::new(&n.id),
+        text: n.text.clone(),
+        created: agent::Timestamp((n.created / 1000).max(0) as u64),
+        category: n.category.clone(),
+        tags: n.tags.clone(),
+        pinned: n.pinned,
+        access_count: 0,
+        global: n.global,
+        projects: n.projects.clone(),
+        sessions: n.sessions.clone(),
+    };
+    with_memory(&env.data, |m| m.put_note_back(&kept).map(|_| ()))
+}
+
+pub fn set_state(env: &Env, s: &StateItem) -> Result<(), String> {
+    with_memory(&env.data, |m| m.set_state(&s.scope, &s.key, &s.value).map(|_| ()))
 }
 
 pub fn remember_note(env: &Env, text: &str, project: Option<&str>) {
@@ -937,22 +1114,6 @@ pub fn remember_note(env: &Env, text: &str, project: Option<&str>) {
         if let Err(e) = res {
             log::warn!("remembering note: {e}");
         }
-    }
-}
-
-pub fn restore_note(env: &Env, note: &Note) {
-    if let Ok(mut m) = agent::Memory::load(&env.data)
-        && let Err(e) = m.add_scoped(
-            &note.text,
-            &note.category,
-            &note.tags,
-            note.pinned,
-            Some(note.global),
-            &note.projects,
-            &note.sessions,
-        )
-    {
-        log::warn!("restoring note: {e}");
     }
 }
 
@@ -1204,12 +1365,20 @@ pub fn set_conversation_project(t: &mut Tasuke, conv_id: ConvId, project_id: Opt
     }
 }
 
-pub fn clear_state(env: &Env, scope: &str, key: &str) {
-    if let Ok(mut m) = agent::Memory::load(&env.data)
-        && let Err(e) = m.delete_state(scope, key)
-    {
-        log::warn!("clearing state {scope}:{key}: {e}");
-    }
+pub fn clear_state(env: &Env, scope: &str, key: &str) -> Result<(), String> {
+    with_memory(&env.data, |m| m.delete_state(scope, key).map(|_| ()))
+}
+
+/// Put a project back as it was in a backup.
+pub fn put_project_back(
+    env: &Env,
+    id: &str,
+    name: &str,
+    paths: &[String],
+    description: &str,
+) -> Result<(), String> {
+    let paths: Vec<std::path::PathBuf> = paths.iter().map(std::path::PathBuf::from).collect();
+    with_memory(&env.data, |m| m.upsert_project(id, name, &paths, description).map(|_| ()))
 }
 
 pub fn save_snapshot(env: &Env) -> Result<String, String> {
@@ -1435,7 +1604,7 @@ pub fn set_voice_session(session_id: Option<String>) -> Result<String, String> {
     }
     client.set_voice_session(parsed).map_err(|e| format_daemon_error(&e))?;
     Ok(if session_id.is_some() {
-        "Pinned Jarvis voice turns to this conversation.".into()
+        "What you say next continues this conversation.".into()
     } else {
         "Cleared pinned voice conversation — next voice turn will start a new conversation.".into()
     })
@@ -1452,7 +1621,7 @@ pub fn stop_daemon() -> Result<String, String> {
 pub fn launch_hud() -> Result<String, String> {
     use std::process::{Command, Stdio};
     if crate::hud::running_hud_pid().is_some() {
-        return Ok("Jarvis HUD is already running.".into());
+        return Ok("The overlay is already on.".into());
     }
     let exe = std::env::current_exe().unwrap_or_else(|_| std::path::PathBuf::from("aizome-tasuke"));
     let mut child = Command::new(exe)
@@ -1461,30 +1630,30 @@ pub fn launch_hud() -> Result<String, String> {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .map_err(|e| format!("Could not launch Jarvis HUD: {e}"))?;
+        .map_err(|e| format!("The overlay couldn't start: {e}"))?;
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(600);
     while std::time::Instant::now() < deadline {
         if let Ok(Some(status)) = child.try_wait() {
             if crate::hud::running_hud_pid().is_some() {
-                return Ok("Jarvis HUD is already running.".into());
+                return Ok("The overlay is already on.".into());
             }
-            return Err(format!("Jarvis HUD exited immediately ({status})."));
+            return Err(format!("The overlay stopped as it started ({status})."));
         }
         if crate::hud::running_hud_pid().is_some() {
             return Ok(
-                "Jarvis HUD running in the background (shows automatically when voice or alerts fire).".into(),
+                "The overlay is on. It shows when you speak, and when something needs you.".into(),
             );
         }
         std::thread::sleep(std::time::Duration::from_millis(25));
     }
-    Ok("Jarvis HUD starting in the background (shows automatically when voice or alerts fire).".into())
+    Ok("The overlay is starting. It shows when you speak, and when something needs you.".into())
 }
 
 pub fn close_hud() -> Result<String, String> {
     if crate::hud::stop_running_hud() {
-        Ok("Closed Jarvis HUD.".into())
+        Ok("The overlay is off.".into())
     } else {
-        Ok("Jarvis HUD is not running.".into())
+        Ok("The overlay isn't on.".into())
     }
 }
 
@@ -1718,6 +1887,26 @@ mod tests {
         assert_eq!(bad.name, "invalid");
         assert_eq!(bad.describe().target, "frobnicate");
         assert!(!bad.looks_only(&Approval::None), "a call that couldn't be read isn't folded away");
+    }
+
+    #[test]
+    fn a_mouses_battery_doesnt_make_a_laptop() {
+        let dir = std::env::temp_dir().join(format!("tasuke-power-{}", std::process::id()));
+        let supply = |name: &str, kind: &str, scope: Option<&str>| {
+            let d = dir.join(name);
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join("type"), format!("{kind}\n")).unwrap();
+            if let Some(s) = scope {
+                std::fs::write(d.join("scope"), format!("{s}\n")).unwrap();
+            }
+        };
+        assert!(!has_battery(&dir), "nothing listed");
+        supply("AC", "Mains", None);
+        supply("hidpp_battery_0", "Battery", Some("Device"));
+        assert!(!has_battery(&dir));
+        supply("BAT0", "Battery", None);
+        assert!(has_battery(&dir));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

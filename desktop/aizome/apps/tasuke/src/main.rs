@@ -10,7 +10,7 @@ fn help() -> String {
          Tasuke 助: Sekka's private assistant, running on this computer.\n\n\
          \x20 --fixture NAME   show made-up data instead of this computer's; NAME is one of\n\
          \x20                  {}\n\
-         \x20 --hud            run the click-through Jarvis voice/status overlay\n\
+         \x20 --hud            run the click-through voice overlay\n\
          \x20 --socket PATH    override tasuke-daemon socket path (with --hud)\n\
          \x20 -h, --help       show this\n",
         FIXTURES.join(", ")
@@ -46,7 +46,7 @@ fn main() {
 #[cfg(feature = "live")]
 fn run_hud(socket: Option<std::path::PathBuf>) {
     let Some(_lock) = tasuke_window::hud::acquire_hud_lock() else {
-        eprintln!("Jarvis HUD is already running.");
+        eprintln!("The overlay is already on.");
         return;
     };
     aizome_kit::run(tasuke_window::hud::HudApp::new(socket));

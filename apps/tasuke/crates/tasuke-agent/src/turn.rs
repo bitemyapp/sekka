@@ -206,7 +206,7 @@ impl<'a> Loop<'a> {
         {
             let text = o.auth_error.clone().unwrap_or_else(|| {
                 format!(
-                    "No {} account is connected: connect it in Models, or choose a local model.",
+                    "No {} account is connected: connect it in Settings, or choose a local model.",
                     p.company()
                 )
             });
@@ -215,22 +215,11 @@ impl<'a> Loop<'a> {
         }
         self.ensure_server(out);
         let n_ctx = self.client.context_size().unwrap_or(o.context_fallback);
-        let (project_block, memory) = Memory::load(&o.data_dir)
-            .map(|m| {
-                let pblock = o
-                    .project
-                    .as_deref()
-                    .and_then(|pid| m.project(pid))
-                    .map(crate::projects::project_context_block)
-                    .unwrap_or_default();
-                let mblock = m.prompt_block_for(o.project.as_deref(), o.session.as_ref().map(|s| s.as_str()));
-                (pblock, mblock)
-            })
-            .unwrap_or_default();
+        let (project_block, memory) = context::remembered(o);
         // Fixed for the whole turn, so llama.cpp's prompt cache keeps hitting: a
         // note remembered now reaches the prompt from the next turn (the tool's
         // result already tells the model).
-        let system = context::system_prompt_with_project(o, &project_block, &memory);
+        let system = context::system_prompt(o, &project_block, &memory);
         let mut desktop_asked = false;
         let mut malformed = 0;
         let mut pause_continuations = 0u32;

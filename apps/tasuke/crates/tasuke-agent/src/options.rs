@@ -223,6 +223,8 @@ pub struct Options {
     pub context_fallback: Tokens,
     /// The most tokens one reply may have.
     pub max_output_tokens: Tokens,
+    /// The person's own system prompt, in place of the built-in one.
+    pub prompt: Option<String>,
     /// Extra fields for every chat request: sampling, `chat_template_kwargs`.
     pub request_params: serde_json::Map<String, serde_json::Value>,
     /// Send the model's reasoning back with its tool calls (gpt-oss's harmony format wants it).
@@ -283,6 +285,7 @@ impl Options {
             desktop_only: false,
             context_fallback: Tokens(32768),
             max_output_tokens: Tokens(8192),
+            prompt: None,
             request_params: serde_json::Map::new(),
             keep_reasoning: false,
             skills: Skills::default(),
@@ -302,7 +305,7 @@ impl Options {
 
     /// The user's settings (`~/.config/tasuke/config.toml`), the router's
     /// API key file (or, for a cloud model, the account's key from the
-    /// keyring), the installed skills.
+    /// keyring), the person's own system prompt, the installed skills.
     pub fn from_config() -> Options {
         let config = Config::load();
         let port = config.server.port.unwrap_or(DEFAULT_PORT);
@@ -337,6 +340,10 @@ impl Options {
         if let Some(t) = config.agent.tts_output {
             o.tts_output = t;
         }
+        o.prompt = tasuke_models::prompt::own(&tasuke_models::Paths::from_env()).unwrap_or_else(|e| {
+            log::warn!("reading prompt.md, so the built-in prompt is used: {e}");
+            None
+        });
         o.skills = Skills::discover();
         o
     }

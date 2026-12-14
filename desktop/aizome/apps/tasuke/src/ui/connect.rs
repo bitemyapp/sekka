@@ -8,6 +8,7 @@ use aizome_kit::{column, row};
 use tasuke_models::CloudProvider;
 
 use crate::app::{Account, Connect, ConnectStep, Msg, Tasuke};
+use crate::models::Install;
 
 const WIDTH: f64 = 500.0;
 
@@ -55,10 +56,15 @@ pub fn view(app: &Tasuke, c: &Connect) -> Element<Msg> {
             .into(),
         );
         if let Some(r) = &c.then_use {
+            let back = if app.models.installs.values().any(|i| *i == Install::Installed) {
+                "Settings has the others, and the models on this computer are still there to go back to."
+            } else {
+                "Settings has the others."
+            };
             parts.push(
                 text(format!(
                     "Tasuke now uses {}. What you ask, and what Tasuke sees while it works, goes to {company}. \
-                     Models has the others, and the models on this computer are still there to go back to.",
+                     {back}",
                     app.models.cloud_name(r)
                 ))
                 .size(12.5)
@@ -74,7 +80,7 @@ pub fn view(app: &Tasuke, c: &Connect) -> Element<Msg> {
         return sheet(parts);
     }
     let command_note = if app.tools_panel.auto_approve_default {
-        "Commands still run on this computer (Auto-run is on in Tools; administrator actions and safety limits still ask)."
+        "Commands still run on this computer (Auto-run is on in Settings; administrator actions and safety limits still ask)."
     } else {
         "Commands still run here, and still wait for your Run."
     };
@@ -162,7 +168,7 @@ pub fn view(app: &Tasuke, c: &Connect) -> Element<Msg> {
                 .wrap()
                 .line_height(1.4),
                 row![
-                    button("Continue with ChatGPT")
+                    button("Sign in with ChatGPT")
                         .icon(Icon::ExternalLink)
                         .primary()
                         .enabled(!busy)
@@ -175,9 +181,13 @@ pub fn view(app: &Tasuke, c: &Connect) -> Element<Msg> {
             .spacing(8.0)
             .width(Fill)
         };
-        parts.push(
-            container(sub_card).padding([12.0, 14.0]).fill(Tone::Chrome).border(Edge::Line).width(Fill).into(),
-        );
+        parts.push(container(sub_card).padding([12.0, 14.0]).fill(Tone::Chrome).border(Edge::Line).width(Fill).into());
+        // One thing at a time: a key is the other way, once this one is
+        // given up.
+        if c.step == ConnectStep::WaitingBrowser {
+            parts.push(row![spacer(), button("Cancel").cancel().on_press(Msg::ConnectClose)].width(Fill).into());
+            return sheet(parts);
+        }
         parts.push(
             row![
                 divider().edge(Edge::Line),

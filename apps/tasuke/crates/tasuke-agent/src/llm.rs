@@ -84,7 +84,7 @@ impl std::fmt::Display for LlmError {
             LlmError::ContextFull(e) => write!(f, "the conversation is longer than the model's context: {e}"),
             LlmError::Http { status, body } => write!(f, "the model server answered {status}: {body}"),
             LlmError::Auth(e) => {
-                write!(f, "authentication was refused ({e}); connect or sign in again in Models")
+                write!(f, "authentication was refused ({e}); connect or sign in again in Settings")
             }
             LlmError::Stream(e) => write!(f, "the model's reply broke off: {e}"),
             LlmError::Degenerate(e) => write!(f, "the model got stuck repeating itself ({e})"),

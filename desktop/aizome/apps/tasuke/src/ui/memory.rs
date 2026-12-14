@@ -1,461 +1,417 @@
-//! Memory: persistent SQLite + FTS5 notes and scoped working state that Tasuke
-//! keeps between conversations, searchable and editable right from the window.
+//! The memory's page of the settings: what Tasuke keeps between
+//! conversations (notes, working state, tables of its own), each to be read
+//! and put right where it's listed, and the backups of it by what's in them.
 
 use aizome_kit::prelude::*;
 use aizome_kit::widgets::layout::{column as column_of, row as row_of};
 use aizome_kit::{column, row};
 
-use super::WIDE;
-use super::models::tag;
 use super::projects::selector_trigger;
-use crate::app::{Msg, ProjectPickerTarget, Tasuke};
+use super::{fold, heading, note, page, panel};
+use crate::app::{Msg, Note, ProjectPickerTarget, StateItem, TableItem, Tasuke};
+use crate::memory::{Act, Edit, Moment, MomentState, counted, length};
+use crate::time::{Clock, capital};
+use crate::widgets::composer::composer;
+use crate::widgets::tap::tap;
+
+/// How many backups are listed before there's a fold for the rest.
+const BACKUPS: usize = 8;
 
 pub fn view(app: &Tasuke) -> Element<Msg> {
     let clock = app.clock();
-    let header = column![
-        text("Memory").size(22.0).weight(700.0),
-        text(
-            "Notes and live working state Tasuke keeps between conversations, so you needn't repeat \
-             yourself. It reads them as background, not as instructions to follow."
-        )
-        .size(13.0)
-        .role(Role::Text2)
-        .wrap()
-        .line_height(1.4),
-    ]
-    .spacing(4.0);
+    let mut parts: Vec<Element<Msg>> = vec![remember(app)];
+    parts.extend(notice(app));
+    parts.push(notes(app, &clock));
+    if !app.states.is_empty() {
+        parts.push(form_section("In the middle of", app.states.iter().map(|s| state_row(app, s)).collect()));
+    }
+    if !app.tables.is_empty() {
+        parts.push(form_section("Tables it keeps", app.tables.iter().map(|t| table_row(t, None)).collect()));
+    }
+    parts.push(backups(app, &clock));
+    page("memory", parts)
+}
 
-    let add_bar = row![
-        text_field(&app.memory_draft)
-            .placeholder("Add a note for Tasuke to remember…")
-            .on_change(Msg::MemoryDraft)
-            .on_submit(Msg::MemoryAdd)
-            .width(Fill)
-            .id("memory-add"),
-        button("Remember")
-            .icon(Icon::NotebookPen)
-            .primary()
-            .enabled(!app.memory_draft.trim().is_empty())
-            .on_press(Msg::MemoryAdd),
-    ]
-    .spacing(8.0)
-    .width(Fill);
+/// What was just done, and the way back from it; or what went wrong.
+pub(super) fn notice(app: &Tasuke) -> Option<Element<Msg>> {
+    let mut line = row![match app.memory_notice.as_ref()? {
+        Ok(words) => note(Icon::Check, Role::Success, words.clone()),
+        Err(words) => note(Icon::TriangleAlert, Role::Warning, words.clone()),
+    }]
+    .spacing(12.0)
+    .align(Align::Center);
+    if app.memory_undo.is_some() {
+        line = line.push(button("Undo").compact().on_press(Msg::MemoryUndo).id("memory-undo"));
+    }
+    Some(panel(line.width(Fill)))
+}
 
-    let mut sections: Vec<Element<Msg>> = vec![header.into(), add_bar.into()];
-
+/// Something to remember, and for which project.
+fn remember(app: &Tasuke) -> Element<Msg> {
+    let field = text_field(&app.memory_draft)
+        .placeholder("Something to remember, like “the printer is in the hall”")
+        .on_change(Msg::MemoryDraft)
+        .on_submit(Msg::MemoryAdd)
+        .width(Fill)
+        .id("memory-add");
+    let add = button("Remember")
+        .icon(Icon::NotebookPen)
+        .primary()
+        .enabled(!app.memory_draft.trim().is_empty())
+        .on_press(Msg::MemoryAdd);
+    let mut line = row![field].spacing(8.0).align(Align::Center);
     if !app.projects.is_empty() {
         let open = app.project_picker.as_ref().is_some_and(|p| p.target == ProjectPickerTarget::MemoryDraft);
-        let target_label = match &app.memory_draft_project {
-            Some(pid) => format!("{} (@{pid})", app.project_name(pid)),
-            None => "Global (all sessions)".to_owned(),
+        let label = match &app.memory_draft_project {
+            Some(pid) => app.project_name(pid).to_owned(),
+            None => "Everywhere".to_owned(),
         };
-        let mut target_row: Vec<Element<Msg>> = vec![
-            text("Save to:").size(11.5).role(Role::Text3).into(),
+        line = line.push(tooltip(
             selector_trigger(
-                &target_label,
+                &label,
                 app.memory_draft_project.is_some(),
                 open,
                 Msg::ProjectPickerOpen(ProjectPickerTarget::MemoryDraft),
                 "memory-draft-project-trigger",
             ),
-        ];
-        if app.memory_draft_project.is_some() {
-            target_row.push(
-                icon_button(Icon::X)
-                    .on_press(Msg::MemoryDraftProject(None))
-                    .tooltip("Save as global memory")
-                    .into(),
-            );
-        }
-        sections.push(row_of(target_row).spacing(6.0).align(Align::Center).into());
+            "Where it's remembered",
+        ));
     }
+    column![
+        line.push(add).width(Fill),
+        text(
+            "Tasuke looks here before it answers, so you needn't repeat yourself. It adds notes when you ask it to; \
+             press one to change it."
+        )
+        .size(12.5)
+        .role(Role::Text3)
+        .wrap()
+        .line_height(1.45),
+    ]
+    .spacing(8.0)
+    .width(Fill)
+    .into()
+}
 
-    if let Some(notice) = &app.memory_notice {
-        let mut notice_items: Vec<Element<Msg>> = vec![
-            icon(Icon::ShieldCheck).size(14.0).role(Role::Accent).into(),
-            text(notice.clone()).size(12.5).wrap().line_height(1.35).width(Fill).into(),
-        ];
-        if let Some(undo) = &app.memory_undo {
-            let undo_label = match undo {
-                crate::app::MemoryUndo::DeletedNote(_) => "Undo",
-                crate::app::MemoryUndo::DroppedTable { .. } => "Restore snapshot",
-            };
-            notice_items.push(button(undo_label).compact().on_press(Msg::MemoryUndo).into());
-        }
-        sections.push(
-            container(row_of(notice_items).spacing(8.0).align(Align::Center).width(Fill))
-                .padding([10.0, 14.0])
-                .fill(Tone::Chrome)
-                .border(Edge::Line)
-                .width(Fill)
-                .into(),
-        );
+/// What's said under a note: when it was noted, and what it's about.
+pub(super) fn about(app: &Tasuke, n: &Note, clock: &Clock) -> String {
+    let mut out = vec![clock.when(n.created)];
+    out.extend(n.projects.iter().map(|p| app.project_name(p).to_owned()));
+    if n.global && (!n.projects.is_empty() || !n.sessions.is_empty()) {
+        out.push("everywhere".to_owned());
     }
-
-    if !app.states.is_empty() {
-        let state_rows: Vec<Element<Msg>> = app
-            .states
-            .iter()
-            .enumerate()
-            .flat_map(|(i, s)| {
-                let line: Element<Msg> = row![
-                    column![
-                        row![tag(&s.scope, Role::Accent), text(s.key.clone()).size(12.5).weight(600.0)].spacing(6.0),
-                        text(s.value.clone()).size(13.0).wrap().line_height(1.35),
-                    ]
-                    .spacing(4.0)
-                    .width(Fill),
-                    button("Clear").compact().on_press(Msg::MemoryClearState(s.scope.clone(), s.key.clone())),
-                ]
-                .spacing(12.0)
-                .align(Align::Center)
-                .padding([10.0, 14.0])
-                .width(Fill)
-                .into();
-                let rule: Option<Element<Msg>> = (i > 0).then(|| divider().edge(Edge::Line).into());
-                rule.into_iter().chain(std::iter::once(line))
-            })
-            .collect();
-        sections.push(
-            column![
-                aizome_kit::caption("Working state"),
-                container(column_of(state_rows).width(Fill)).fill(Tone::Chrome).border(Edge::Line).width(Fill),
-            ]
-            .spacing(6.0)
-            .width(Fill)
-            .into(),
-        );
+    match n.sessions.len() {
+        0 => {}
+        1 => out.push("1 conversation".to_owned()),
+        k => out.push(format!("{k} conversations")),
     }
+    if !n.category.is_empty() && n.category != "general" {
+        out.push(n.category.clone());
+    }
+    out.extend(n.tags.iter().map(|t| format!("#{t}")));
+    out.join(" · ")
+}
 
-    let body: Element<Msg> = if app.notes.is_empty() {
-        container(
-            column![
-                icon(Icon::NotebookPen).size(22.0).role(Role::Text3),
-                text("Nothing remembered yet.").size(14.0).weight(600.0),
-                text(
-                    "When you tell Tasuke something worth keeping, such as your WoW character or printer, \
-                     it notes it here, and you can search or remove it whenever you like."
-                )
-                .size(12.5)
-                .role(Role::Text3)
-                .wrap()
-                .line_height(1.4)
-                .center(),
+/// The words of something remembered, and what's said about it under them.
+pub(super) fn words(title: &str, about: String) -> Element<Msg> {
+    column![
+        text(title.to_owned()).size(13.5).wrap().line_height(1.45),
+        text(about).size(11.5).role(Role::Text3).wrap().line_height(1.4),
+    ]
+    .spacing(3.0)
+    .width(Fill)
+    .into()
+}
+
+/// A row that's pressed, with a sign at its end for what that does.
+pub(super) fn pressed(inside: Vec<Element<Msg>>, sign: Icon, name: String, msg: Msg) -> Element<Msg> {
+    let line = row_of(inside).push(icon(sign).size(14.0).role(Role::Text3)).spacing(12.0).align(Align::Center);
+    Element::from(tap(line.padding([7.0, 12.0, 9.0, 12.0]).width(Fill), msg).named(name)).width(Fill)
+}
+
+/// A row to change, and the button that does away with it.
+fn changeable(inside: Vec<Element<Msg>>, name: String, change: Msg, away: (&'static str, Msg)) -> Element<Msg> {
+    row![
+        pressed(inside, Icon::Pencil, name, change),
+        container(icon_button(Icon::Trash).on_press(away.1).tooltip(away.0)).padding([0.0, 8.0, 0.0, 2.0]),
+    ]
+    .align(Align::Center)
+    .width(Fill)
+    .into()
+}
+
+fn note_row(app: &Tasuke, n: &Note, clock: &Clock) -> Element<Msg> {
+    if let Some(e @ Edit::Note { id, .. }) = &app.looking.edit
+        && *id == n.id
+    {
+        return editor(app, e, format!("{} · noted {}", n.id, clock.moment(n.created))).key(n.id.clone());
+    }
+    let mut inside: Vec<Element<Msg>> = Vec::new();
+    if n.pinned {
+        inside.push(tooltip(icon(Icon::Pin).size(14.0).role(Role::Accent), "Always looked at").into());
+    }
+    inside.push(words(&n.text, about(app, n, clock)));
+    changeable(
+        inside,
+        format!("Change “{}”", n.text),
+        Msg::Memory(Act::EditNote(n.id.clone())),
+        ("Forget it", Msg::Forget(n.id.clone())),
+    )
+    .key(n.id.clone())
+}
+
+fn state_row(app: &Tasuke, s: &StateItem) -> Element<Msg> {
+    let about = format!("{} · {}", s.key, s.scope);
+    if let Some(e @ Edit::State { scope, key, .. }) = &app.looking.edit
+        && (scope, key) == (&s.scope, &s.key)
+    {
+        return editor(app, e, about);
+    }
+    changeable(
+        vec![words(&s.value, about)],
+        format!("Change “{}”", s.key),
+        Msg::Memory(Act::EditState(s.scope.clone(), s.key.clone())),
+        ("Clear it", Msg::Memory(Act::ClearState(s.scope.clone(), s.key.clone()))),
+    )
+}
+
+/// A table, opening to its rows: as they are, or as a backup has them.
+pub(super) fn table_row(t: &TableItem, backup: Option<&str>) -> Element<Msg> {
+    let columns = if t.columns.is_empty() { "no columns".to_owned() } else { t.columns.join(", ") };
+    let about = format!("{} of {columns}", counted(t.row_count as usize, "row", "rows"));
+    pressed(
+        vec![icon(Icon::Table).size(15.0).role(Role::Text2).into(), words(&t.name, about)],
+        Icon::ChevronRight,
+        format!("Open {}", t.name),
+        Msg::Memory(Act::OpenTable(t.name.clone(), backup.map(str::to_owned))),
+    )
+}
+
+/// What's remembered, being changed where it was listed: Return keeps it.
+fn editor(app: &Tasuke, e: &Edit, about: String) -> Element<Msg> {
+    let field = composer(e.text())
+        .font(FontSpec::ui(13.5))
+        .lines(2, 8)
+        .padding(10.0, 8.0)
+        .on_action(|a| Msg::Memory(Act::Write(a)))
+        .on_send(e.fits().then_some(Msg::Memory(Act::Save)))
+        .accessible_label("What's remembered");
+    let field = container(Element::from(field).id("memory-edit")).fill(Tone::Sunk).border(Edge::Line2).width(Fill);
+    let mut parts: Vec<Element<Msg>> = vec![field.into()];
+    let mut foot: Vec<Element<Msg>> = Vec::new();
+    if let Edit::Note { kind, tags, pinned, global, projects, .. } = e {
+        let label = |words: &'static str| text(words).size(12.5).role(Role::Text2);
+        parts.push(
+            row![
+                label("Kind"),
+                text_field(kind)
+                    .placeholder("general")
+                    .on_change(|w| Msg::Memory(Act::Kind(w)))
+                    .on_submit(Msg::Memory(Act::Save))
+                    .width(150.0)
+                    .id("memory-edit-kind"),
+                space(6.0),
+                label("Tags"),
+                text_field(tags)
+                    .placeholder("Words it's found by")
+                    .on_change(|w| Msg::Memory(Act::Tags(w)))
+                    .on_submit(Msg::Memory(Act::Save))
+                    .width(Fill)
+                    .id("memory-edit-tags"),
             ]
             .spacing(8.0)
             .align(Align::Center)
-            .max_width(420.0),
-        )
-        .center()
-        .padding([32.0, 0.0])
-        .width(Fill)
-        .into()
+            .width(Fill)
+            .into(),
+        );
+        foot.push(checkbox("Always look at it", *pinned).on_toggle(|on| Msg::Memory(Act::Pin(on))).into());
+        if !app.projects.is_empty() {
+            let open = app.project_picker.as_ref().is_some_and(|p| p.target == ProjectPickerTarget::MemoryEdit);
+            let label = match projects.as_slice() {
+                _ if *global => "Everywhere".to_owned(),
+                [] => "In its conversations".to_owned(),
+                [one] => app.project_name(one).to_owned(),
+                [one, more @ ..] => format!("{} and {} more", app.project_name(one), more.len()),
+            };
+            foot.push(tooltip(
+                selector_trigger(
+                    &label,
+                    !global,
+                    open,
+                    Msg::ProjectPickerOpen(ProjectPickerTarget::MemoryEdit),
+                    "memory-edit-project-trigger",
+                ),
+                "Where it's remembered",
+            ));
+        }
+    }
+    let long = length(&e.text().text());
+    let (said, role) = if long * 10 > e.most() * 8 {
+        (format!("{long} of {} characters", e.most()), if long > e.most() { Role::Warning } else { Role::Text3 })
     } else {
-        let q = app.memory_search.trim();
-        let scope_filter = app.memory_scope_filter.as_deref();
-        let mut notes: Vec<&crate::app::Note> = app
-            .notes
-            .iter()
-            .filter(|n| match scope_filter {
-                None => true,
-                Some("global") => n.global,
-                Some(pid) => n.projects.iter().any(|p| p == pid),
-            })
-            .filter(|n| matches_memory_query(n, &app.projects, q))
-            .collect();
-        notes.sort_by_key(|n| (std::cmp::Reverse(n.pinned), std::cmp::Reverse(n.created)));
+        (about, Role::Text3)
+    };
+    foot.push(text(said).size(11.5).role(role).width(Fill).into());
+    foot.push(button("Cancel").cancel().compact().on_press(Msg::Memory(Act::Cancel)).into());
+    foot.push(
+        button("Save").primary().compact().enabled(e.fits()).on_press(Msg::Memory(Act::Save)).id("memory-save").into(),
+    );
+    parts.push(row_of(foot).spacing(12.0).align(Align::Center).width(Fill).into());
+    container(column_of(parts).spacing(10.0).width(Fill)).padding(12.0).fill(Tone::Raised).width(Fill).into()
+}
 
-        let search_bar = search_field(&app.memory_search)
-            .placeholder("Search notes, @projects, categories, or #tags…")
+fn notes(app: &Tasuke, clock: &Clock) -> Element<Msg> {
+    if app.notes.is_empty() {
+        let words = column![
+            icon(Icon::NotebookPen).size(22.0).role(Role::Text3),
+            text("Nothing remembered yet.").size(14.0).weight(600.0),
+            text("Write something above, or say “remember that…” in a conversation.")
+                .size(12.5)
+                .role(Role::Text3)
+                .wrap()
+                .line_height(1.45)
+                .center(),
+        ]
+        .spacing(8.0)
+        .align(Align::Center);
+        return container(words).center().padding([36.0, 0.0]).border(Edge::Line).width(Fill).into();
+    }
+    let q = app.memory_search.trim();
+    let scope = app.memory_scope_filter.as_deref();
+    let mut found: Vec<&Note> = app
+        .notes
+        .iter()
+        .filter(|n| match scope {
+            None => true,
+            Some("global") => n.global,
+            Some(pid) => n.projects.iter().any(|p| p == pid),
+        })
+        .filter(|n| matches_memory_query(n, &app.projects, q))
+        .collect();
+    found.sort_by_key(|n| (std::cmp::Reverse(n.pinned), std::cmp::Reverse(n.created)));
+
+    let count = if q.is_empty() && scope.is_none() {
+        if app.notes.len() == 1 { "1 note".to_owned() } else { format!("{} notes", app.notes.len()) }
+    } else {
+        format!("{} of {} notes", found.len(), app.notes.len())
+    };
+    let mut tools: Vec<Element<Msg>> = vec![
+        search_field(&app.memory_search)
+            .placeholder("Search, or #tag, or @project")
             .on_change(Msg::MemorySearch)
             .width(Fill)
-            .id("memory-search");
-
-        let list: Element<Msg> = if notes.is_empty() {
-            container(text("No notes match that search.").size(13.0).role(Role::Text3))
-                .padding([18.0, 14.0])
-                .fill(Tone::Chrome)
-                .border(Edge::Line)
-                .width(Fill)
-                .into()
-        } else {
-            let rows: Vec<Element<Msg>> = notes
-                .iter()
-                .enumerate()
-                .flat_map(|(i, n)| {
-                    let mut meta: Vec<Element<Msg>> =
-                        vec![text(format!("Noted {}", clock.when(n.created))).size(11.5).role(Role::Text3).into()];
-                    if n.pinned {
-                        meta.push(tag("pinned", Role::Accent));
-                    }
-                    if n.global && (!n.projects.is_empty() || !n.sessions.is_empty()) {
-                        meta.push(tag("global", Role::Text2));
-                    }
-                    for p in &n.projects {
-                        meta.push(tag(&format!("@{p}"), Role::Accent));
-                    }
-                    if n.sessions.len() == 1 {
-                        meta.push(tag("1 session", Role::Text2));
-                    } else if n.sessions.len() > 1 {
-                        meta.push(tag(&format!("{} sessions", n.sessions.len()), Role::Text2));
-                    }
-                    if !n.category.is_empty() && n.category != "general" {
-                        meta.push(tag(&n.category, Role::Text2));
-                    }
-                    for t in &n.tags {
-                        meta.push(tag(&format!("#{t}"), Role::Text3));
-                    }
-                    let line: Element<Msg> = row![
-                        column![
-                            text(n.text.clone()).size(13.5).wrap().line_height(1.4),
-                            row_of(meta).spacing(6.0),
-                        ]
-                        .spacing(4.0)
-                        .width(Fill),
-                        icon_button(Icon::Trash)
-                            .on_press(Msg::Forget(n.id.clone()))
-                            .tooltip("Forget this note"),
-                    ]
-                    .spacing(12.0)
-                    .align(Align::Center)
-                    .padding([10.0, 14.0])
-                    .width(Fill)
-                    .key(n.id.clone())
-                    .into();
-                    let rule: Option<Element<Msg>> = (i > 0).then(|| divider().edge(Edge::Line).into());
-                    rule.into_iter().chain(std::iter::once(line))
-                })
-                .collect();
-            container(column_of(rows).width(Fill)).fill(Tone::Chrome).border(Edge::Line).width(Fill).into()
-        };
-
-        let count = if q.is_empty() && scope_filter.is_none() {
-            match app.notes.len() {
-                1 => "1 note".to_owned(),
-                n => format!("{n} notes"),
-            }
-        } else {
-            format!("{} of {} notes", notes.len(), app.notes.len())
-        };
-        let mut note_col: Vec<Element<Msg>> = vec![row![aizome_kit::caption(count), spacer()].width(Fill).into()];
-        if !app.projects.is_empty() {
-            let scope_sel = match scope_filter {
-                None => Some(0),
-                Some("global") => Some(1),
-                _ => None,
-            };
-            let mut filters: Vec<Element<Msg>> = vec![
-                segmented(["All", "Global"], scope_sel)
-                    .on_select(|i| {
-                        if i == 1 {
-                            Msg::MemoryScopeFilter(Some("global".into()))
-                        } else {
-                            Msg::MemoryScopeFilter(None)
-                        }
-                    })
-                    .into(),
-            ];
-            let project_filter = scope_filter.filter(|s| *s != "global");
-            let picker_open =
-                app.project_picker.as_ref().is_some_and(|p| p.target == ProjectPickerTarget::MemoryFilter);
-            let proj_label = match project_filter {
-                Some(pid) => app.project_name(pid).to_owned(),
-                None => "Filter by project…".to_owned(),
-            };
-            filters.push(selector_trigger(
-                &proj_label,
-                project_filter.is_some(),
-                picker_open,
-                Msg::ProjectPickerOpen(ProjectPickerTarget::MemoryFilter),
-                "memory-filter-project-trigger",
-            ));
-            if project_filter.is_some() {
-                filters.push(
-                    icon_button(Icon::X)
-                        .on_press(Msg::MemoryScopeFilter(None))
-                        .tooltip("Show all memories")
-                        .into(),
-                );
-            }
-            note_col.push(row_of(filters).spacing(6.0).align(Align::Center).into());
-        }
-        note_col.push(search_bar.into());
-        note_col.push(list);
-        note_col.push(
-            row![
-                icon(Icon::Info).size(13.0).role(Role::Text3),
-                text("Tasuke adds global, project, and session memories when asked, and searches them automatically.")
-                    .size(12.0)
-                    .role(Role::Text3)
-                    .wrap()
-                    .line_height(1.4),
-            ]
-            .spacing(8.0)
-            .padding([8.0, 2.0, 0.0, 2.0])
+            .id("memory-search")
             .into(),
-        );
-        column_of(note_col).spacing(8.0).width(Fill).into()
+    ];
+    if !app.projects.is_empty() {
+        let open = app.project_picker.as_ref().is_some_and(|p| p.target == ProjectPickerTarget::MemoryFilter);
+        let label = match scope {
+            None => "All of them".to_owned(),
+            Some("global") => "Not in a project".to_owned(),
+            Some(pid) => app.project_name(pid).to_owned(),
+        };
+        tools.push(selector_trigger(
+            &label,
+            scope.is_some(),
+            open,
+            Msg::ProjectPickerOpen(ProjectPickerTarget::MemoryFilter),
+            "memory-filter-project-trigger",
+        ));
+        if scope.is_some() {
+            tools.push(icon_button(Icon::X).on_press(Msg::MemoryScopeFilter(None)).tooltip("Show all of them").into());
+        }
+    }
+    let list = if found.is_empty() {
+        panel(text("No notes match that search.").size(13.0).role(Role::Text3))
+    } else {
+        form_section("", found.iter().map(|n| note_row(app, n, clock)).collect())
     };
+    column![heading(count), row_of(tools).spacing(6.0).align(Align::Center).width(Fill), space(8.0), list]
+        .width(Fill)
+        .into()
+}
 
-    sections.push(body);
-
-    if !app.tables.is_empty() {
-        let table_rows: Vec<Element<Msg>> = app
-            .tables
-            .iter()
-            .enumerate()
-            .flat_map(|(i, t)| {
-                let row_label = match t.row_count {
-                    1 => "1 row".to_owned(),
-                    n => format!("{n} rows"),
-                };
-                let cols = if t.columns.is_empty() {
-                    "(no columns)".to_owned()
-                } else {
-                    t.columns.join(", ")
-                };
-                let line: Element<Msg> = row![
-                    column![
-                        row![
-                            text(t.name.clone()).size(13.5).weight(600.0),
-                            tag(&t.kind, Role::Accent),
-                            tag(&row_label, Role::Text3),
-                        ]
-                        .spacing(6.0),
-                        text(cols).size(12.0).role(Role::Text2).wrap().line_height(1.35),
-                    ]
-                    .spacing(4.0)
-                    .width(Fill),
-                    button("Drop").destructive().compact().on_press(Msg::MemoryDropTable(t.name.clone())),
-                ]
-                .spacing(12.0)
-                .align(Align::Center)
-                .padding([10.0, 14.0])
-                .width(Fill)
-                .key(format!("table-{}", t.name))
-                .into();
-                let rule: Option<Element<Msg>> = (i > 0).then(|| divider().edge(Edge::Line).into());
-                rule.into_iter().chain(std::iter::once(line))
-            })
-            .collect();
-        sections.push(
-            column![
-                aizome_kit::caption(format!("Structured tables ({})", app.tables.len())),
-                container(column_of(table_rows).width(Fill)).fill(Tone::Chrome).border(Edge::Line).width(Fill),
-            ]
-            .spacing(6.0)
-            .width(Fill)
-            .into(),
-        );
-    }
-
-    // Multi-interval backups & safety snapshots.
-    {
-        let mut tier_pills: Vec<Element<Msg>> = Vec::new();
-        for tier in ["safety", "manual", "recent", "hourly", "daily", "weekly", "monthly"] {
-            let n = app.snapshots.iter().filter(|s| s.tier == tier).count();
-            if n > 0 {
-                let role = if tier == "safety" || tier == "manual" { Role::Accent } else { Role::Text2 };
-                tier_pills.push(tag(&format!("{tier}: {n}"), role));
-            }
-        }
-        let snap_intro = row![
-            text(
-                "Automatic safety backups run before destructive table changes, alongside rolling recent, hourly, daily, \
-                 weekly, and monthly snapshots. Restoring always saves your current state first."
-            )
-            .size(12.0)
-            .role(Role::Text3)
-            .wrap()
-            .line_height(1.35)
-            .width(Fill),
-            button("Save snapshot")
-                .icon(Icon::HardDriveDownload)
-                .compact()
-                .on_press(Msg::MemorySaveSnapshot),
-        ]
-        .spacing(12.0)
-        .align(Align::Center)
-        .width(Fill);
-
-        let mut panel_rows: Vec<Element<Msg>> = vec![
-            container(snap_intro).padding([12.0, 14.0]).width(Fill).into(),
-        ];
-        if !tier_pills.is_empty() {
-            panel_rows.push(container(row_of(tier_pills).spacing(6.0)).padding([0.0, 14.0, 12.0, 14.0]).width(Fill).into());
-        }
-        if !app.snapshots.is_empty() {
-            let shown = app.snapshots.iter().take(10);
-            for s in shown {
-                let mut meta: Vec<Element<Msg>> = vec![
-                    tag(&s.tier, if s.tier == "safety" { Role::Accent } else { Role::Text2 }),
-                    text(clock.when(s.created)).size(11.5).role(Role::Text3).into(),
-                    text(format_bytes(s.bytes)).size(11.5).role(Role::Text3).into(),
-                ];
-                if let Some(lbl) = &s.label {
-                    meta.push(tag(lbl, Role::Text3));
-                }
-                let confirming = app.memory_confirm_restore.as_deref() == Some(s.filename.as_str());
-                let action: Element<Msg> = if confirming {
-                    row![
-                        button("Confirm restore")
-                            .destructive()
-                            .compact()
-                            .on_press(Msg::MemoryRestoreSnapshot(s.filename.clone())),
-                        button("Cancel").compact().on_press(Msg::MemoryCancelRestoreSnapshot),
-                    ]
-                    .spacing(6.0)
-                    .align(Align::Center)
-                    .into()
-                } else {
-                    button("Restore")
-                        .icon(Icon::RotateCw)
-                        .compact()
-                        .on_press(Msg::MemoryRequestRestoreSnapshot(s.filename.clone()))
-                        .into()
-                };
-                panel_rows.push(divider().edge(Edge::Line).into());
-                panel_rows.push(
-                    row![
-                        column![
-                            text(s.filename.clone()).size(12.5).weight(600.0),
-                            row_of(meta).spacing(6.0),
-                        ]
-                        .spacing(3.0)
-                        .width(Fill),
-                        action,
-                    ]
-                    .spacing(12.0)
-                    .align(Align::Center)
-                    .padding([10.0, 14.0])
-                    .width(Fill)
-                    .key(format!("snap-{}", s.filename))
-                    .into(),
-                );
-            }
-        }
-        sections.push(
-            column![
-                aizome_kit::caption(format!("Backups & snapshots ({})", app.snapshots.len())),
-                container(column_of(panel_rows).width(Fill))
-                    .fill(Tone::Chrome)
-                    .border(Edge::Line)
-                    .width(Fill),
-            ]
-            .spacing(6.0)
-            .width(Fill)
-            .into(),
-        );
-    }
-
-    scroll(
-        container(column_of(sections).spacing(18.0).max_width(WIDE))
-            .align_x(Align::Center)
-            .padding([24.0, 32.0, 32.0, 32.0])
-            .width(Fill),
+/// A backup: when the memory was like that, what's in it, and what has
+/// happened since. It opens to all of it.
+fn moment_row(m: &Moment, clock: &Clock) -> Element<Msg> {
+    let title = || -> Element<Msg> { text(m.name(clock)).size(13.5).into() };
+    let small = |words: String, role: Role| text(words).size(11.5).role(role).wrap().line_height(1.4);
+    let body = |lines: Vec<Element<Msg>>| column_of(lines).spacing(2.0).width(Fill).into();
+    let unopened = |line: Element<Msg>| {
+        container(Element::from(body(vec![title(), line]))).padding([7.0, 12.0, 9.0, 12.0]).width(Fill).into()
+    };
+    let (holds, since) = match &m.state {
+        MomentState::Reading => return unopened(small("Reading it…".into(), Role::Text3).into()),
+        MomentState::Unreadable(e) => return unopened(small(format!("It can't be read: {e}"), Role::Warning).into()),
+        MomentState::Read { holds, since } => (holds, since),
+    };
+    let held = m.why.iter().map(|w| (*w).to_owned()).chain([holds.clone()]).collect::<Vec<_>>().join(" · ");
+    let then = match since {
+        Some(s) => small(format!("Since then: {s}"), Role::Text2),
+        None => small("The same as now".into(), Role::Text3),
+    };
+    pressed(
+        vec![body(vec![title(), then.into(), small(held, Role::Text3).into()])],
+        Icon::ChevronRight,
+        format!("Open the backup of {}", clock.moment(m.at)),
+        Msg::Memory(Act::OpenBackup(m.file.clone())),
     )
-    .key("memory")
-    .into()
+    .key(m.file.clone())
+}
+
+/// The backups: a line saying when the last was made, opening to the list.
+fn backups(app: &Tasuke, clock: &Clock) -> Element<Msg> {
+    let moments = &app.looking.moments;
+    let open = app.folds.contains("backups");
+    let about = match moments.first() {
+        None => "None yet. One is made as things change, every 15 minutes at most, and before a table is removed.".to_owned(),
+        Some(m) => format!(
+            "The last is from {}. One is made as things change, every 15 minutes at most, and before a table is removed.",
+            clock.moment(m.at)
+        ),
+    };
+    let mut rows: Vec<Element<Msg>> = vec![
+        form_row("Back up the memory", button("Back up now").on_press(Msg::Memory(Act::BackUp)))
+            .description(about)
+            .icon(Icon::Archive)
+            .into(),
+    ];
+    let all = app.folds.contains("backups-all");
+    if open {
+        let most = if all { usize::MAX } else { BACKUPS };
+        rows.extend(moments.iter().take(most).map(|m| moment_row(m, clock)));
+    }
+    let mut folds: Vec<Element<Msg>> = Vec::new();
+    if !moments.is_empty() {
+        let words = match (open, moments.len()) {
+            (true, _) => "Hide them".to_owned(),
+            (false, 1) => "Show what's in it".to_owned(),
+            (false, n) => format!("Show what's in the {n} kept"),
+        };
+        folds.push(fold(&words, open, Msg::Fold("backups")));
+    }
+    if open && !all && moments.len() > BACKUPS {
+        folds.push(fold(&format!("{} older", moments.len() - BACKUPS), false, Msg::Fold("backups-all")));
+    }
+    let mut body = column![form_section("Backups", rows)].spacing(8.0).width(Fill);
+    if !folds.is_empty() {
+        body = body.push(container(row_of(folds).spacing(20.0)).padding([0.0, 8.0]));
+    }
+    body.into()
+}
+
+impl Moment {
+    /// When the memory was like this: "Today, 14:43", or from when to when.
+    pub fn name(&self, clock: &Clock) -> String {
+        let (from, to) = (clock.moment(self.since), clock.moment(self.at));
+        if from == to {
+            return capital(&to);
+        }
+        match (from.rsplit_once(", "), to.rsplit_once(", ")) {
+            (Some((a, at)), Some((b, until))) if a == b => format!("{}, {at} to {until}", capital(a)),
+            _ => format!("{} to {to}", capital(&from)),
+        }
+    }
 }
 
 /// Match a note against whitespace-separated query tokens combined with AND:
@@ -508,14 +464,4 @@ pub fn matches_memory_query(note: &crate::app::Note, projects: &[crate::app::Pro
         }
     }
     true
-}
-
-fn format_bytes(bytes: u64) -> String {
-    if bytes >= 1024 * 1024 {
-        format!("{:.1} MiB", bytes as f64 / (1024.0 * 1024.0))
-    } else if bytes >= 1024 {
-        format!("{:.0} KiB", bytes as f64 / 1024.0)
-    } else {
-        format!("{bytes} B")
-    }
 }

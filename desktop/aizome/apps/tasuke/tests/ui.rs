@@ -6,8 +6,10 @@ use std::time::Duration;
 
 use aizome_kit::testing::Harness;
 use aizome_kit::theme::Appearance;
+use tasuke_models::CloudProvider;
 use tasuke_window::agent::Decision;
-use tasuke_window::app::{Msg, Page, Tasuke};
+use tasuke_window::app::{Account, Msg, Page, Tasuke};
+use tasuke_window::memory::{Act, Kept};
 use tasuke_window::transcript::{Body, ToolState};
 
 fn harness(fixture: &str) -> Harness<Tasuke> {
@@ -105,6 +107,54 @@ fn a_download_runs_to_the_end_and_is_used() {
 }
 
 #[test]
+fn a_thin_laptop_is_shown_accounts_and_not_told_to_download() {
+    let mut h = harness("first-run-laptop");
+    let w = h.window();
+    let texts = h.texts(w);
+    assert!(texts.iter().any(|t| t == "Sign in with ChatGPT"), "{texts:?}");
+    assert!(texts.iter().any(|t| t == "Claude"), "{texts:?}");
+    assert!(!texts.iter().any(|t| t.starts_with("Download")), "{texts:?}");
+    assert!(texts.iter().any(|t| t.contains("slow, and hard on the battery")), "{texts:?}");
+    // Running one here is still a press away, after the accounts.
+    assert!(h.click_text(w, "See the models"));
+    assert!(h.program().first_run.is_none());
+    assert_eq!(h.program().page, Page::Models);
+    let texts = h.texts(w);
+    let at = |what: &str| texts.iter().position(|t| t.eq_ignore_ascii_case(what));
+    let (accounts, models) = (at("Your own account"), at("Or on this computer"));
+    assert!(accounts.is_some() && accounts < models, "{texts:?}");
+    assert!(at("Recommended").is_none() && at("Download").is_some(), "{texts:?}");
+}
+
+#[test]
+fn signing_in_with_chatgpt_on_the_first_page_ends_in_a_conversation() {
+    for name in ["first-run", "first-run-laptop"] {
+        let mut h = harness(name);
+        let w = h.window();
+        assert!(h.click_text(w, "Sign in with ChatGPT"), "{name}");
+        let sheet = h.program().connect.as_ref().expect("the sheet says what it waits for").sheet;
+        let texts = h.texts(sheet);
+        assert!(!texts.iter().any(|t| t == "Paste it here."), "one thing at a time: {texts:?}");
+        assert!(h.settle(Duration::from_secs(5), |t| t.first_run.is_none()), "{name}");
+        assert!(matches!(h.program().page, Page::Conversation(_)));
+        assert_eq!(h.program().models.cloud.as_ref().map(|r| r.id.as_str()), Some("gpt-6.1-terra"));
+    }
+}
+
+#[test]
+fn an_account_connected_before_only_needs_using() {
+    let mut h = harness("first-run-laptop");
+    let w = h.window();
+    h.program_mut()
+        .models
+        .set_account(CloudProvider::Anthropic, Account::Connected { hint: "sk-ant-…7a3f".into(), from_env: true });
+    h.send(Msg::Tick);
+    assert!(h.click_text(w, "Use Claude"), "{:?}", h.texts(w));
+    assert!(h.program().first_run.is_none() && h.program().connect.is_none());
+    assert_eq!(h.program().models.cloud.as_ref().map(|r| r.provider), Some(CloudProvider::Anthropic));
+}
+
+#[test]
 fn a_server_that_cant_be_reached_offers_retry_and_the_error_stays() {
     let mut h = harness("server-down");
     let w = h.window();
@@ -149,11 +199,11 @@ fn a_check_up_looks_at_a_dozen_things_and_reports_problems_first() {
 }
 
 #[test]
-fn voice_and_memory_pages_expose_jarvis_controls() {
+fn voice_and_memory_pages_have_their_controls() {
     let mut h = harness("voice");
     let w = h.window();
-    assert!(h.texts(w).iter().any(|t| t == "Voice & HUD"), "{:?}", h.texts(w));
-    assert!(h.texts(w).iter().any(|t| t.contains("Kokoro (CPU)")), "{:?}", h.texts(w));
+    assert!(h.texts(w).iter().any(|t| t == "Talk to Tasuke"), "{:?}", h.texts(w));
+    assert!(h.texts(w).iter().any(|t| t == "Speaks with"), "{:?}", h.texts(w));
     h.send(Msg::VoiceTrigger(2));
     assert_eq!(h.program().voice.trigger, 2);
     h.send(Msg::VoiceChimeStyle(2));
@@ -172,7 +222,11 @@ fn voice_and_memory_pages_expose_jarvis_controls() {
     assert_eq!(h.program().voice.shortcuts.push_to_talk.as_deref(), Some("Alt+Super+T"));
     h.send(Msg::VoiceRecordShortcut(tasuke_window::shortcuts::ShortcutAction::PushToTalk));
     assert_eq!(h.focused_name(w).as_deref(), Some("voice-shortcut-recorder"));
-    h.key(w, aizome_kit::sidestep_ui::Key::Named(aizome_kit::sidestep_ui::NamedKey::Pause), aizome_kit::sidestep_ui::Modifiers::NONE);
+    h.key(
+        w,
+        aizome_kit::sidestep_ui::Key::Named(aizome_kit::sidestep_ui::NamedKey::Pause),
+        aizome_kit::sidestep_ui::Modifiers::NONE,
+    );
     assert_eq!(h.program().voice.shortcuts.push_to_talk.as_deref(), Some("Pause"));
     // Attempting to bind Push-to-Talk onto Interrupt's chord shows inline conflict confirmation.
     h.send(Msg::VoiceRecordShortcut(tasuke_window::shortcuts::ShortcutAction::PushToTalk));
@@ -198,7 +252,7 @@ fn voice_and_memory_pages_expose_jarvis_controls() {
     assert!(h.texts(w).iter().any(|t| t == "Use for voice"), "{:?}", h.texts(w));
     h.send(Msg::VoicePinConversation(first));
     assert!(h.program().is_voice_target(h.program().conversation(first).unwrap()));
-    assert!(h.texts(w).iter().any(|t| t == "Voice target"), "{:?}", h.texts(w));
+    assert!(h.texts(w).iter().any(|t| t == "Voice continues here"), "{:?}", h.texts(w));
     // Reading another conversation leaves the pin untouched on `first`.
     h.send(Msg::Show(Page::Conversation(second)));
     assert!(h.program().is_voice_target(h.program().conversation(first).unwrap()));
@@ -220,7 +274,7 @@ fn voice_and_memory_pages_expose_jarvis_controls() {
     h.send(Msg::CommandMode(second, 1));
     assert!(h.program().conversation(second).unwrap().act);
     assert!(!h.program().conversation(second).unwrap().auto_approve);
-    // Voice & HUD page shows the pinned target and clears target on New Voice Chat.
+    // The voice page shows the pinned target and clears target on New Voice Chat.
     h.send(Msg::Show(Page::Voice));
     assert!(h.texts(w).iter().any(|t| t.starts_with("Voice target:")), "{:?}", h.texts(w));
     h.send(Msg::VoiceNewSession);
@@ -233,9 +287,12 @@ fn voice_and_memory_pages_expose_jarvis_controls() {
     assert_eq!(h.program().notes.len(), before + 1);
     h.send(Msg::MemorySearch("Frost spec".into()));
     assert!(h.texts(w).iter().any(|t| t.contains("Prefers Frost spec")), "{:?}", h.texts(w));
-    h.send(Msg::MemorySaveSnapshot);
+    h.send(Msg::Memory(Act::BackUp));
     assert_eq!(h.program().snapshots.len(), 1);
-    assert!(h.texts(w).iter().any(|t| t.contains("manual-snapshot-1.db")), "{:?}", h.texts(w));
+    // The copies stay folded away until asked for.
+    assert!(!h.texts(w).iter().any(|t| t == "The same as now"), "{:?}", h.texts(w));
+    h.send(Msg::Fold("backups"));
+    assert!(h.texts(w).iter().any(|t| t == "The same as now"), "{:?}", h.texts(w));
 
     // Projects page: pick a folder via Hako picker, save a project, edit it, start a project chat, and filter Memory.
     h.send(Msg::Show(Page::Projects));
@@ -275,7 +332,7 @@ fn voice_and_memory_pages_expose_jarvis_controls() {
     assert!(h.texts(w).iter().any(|t| t.contains("Stockades addon")), "{:?}", h.texts(w));
     assert!(!h.texts(w).iter().any(|t| t.contains("Prefers Frost spec")), "{:?}", h.texts(w));
 
-    // Composer Auto-run toggle + Tools & Permissions settings page.
+    // Composer Auto-run toggle + the Permissions page.
     h.send(Msg::Show(Page::Conversation(pconv)));
     h.send(Msg::Act(pconv, false));
     assert!(!h.program().conversation(pconv).unwrap().act);
@@ -287,7 +344,6 @@ fn voice_and_memory_pages_expose_jarvis_controls() {
     assert!(!h.program().conversation(pconv).unwrap().auto_approve);
 
     h.send(Msg::Show(Page::Tools));
-    assert!(h.texts(w).iter().any(|t| t == "Tools & Permissions"), "{:?}", h.texts(w));
     assert!(h.texts(w).iter().any(|t| t == "Auto-run commands"), "{:?}", h.texts(w));
     h.send(Msg::ToolsToggleGeneric("memory_sql", false));
     h.send(Msg::ToolsToggleOpenAi("code_interpreter", true));
@@ -344,11 +400,7 @@ fn project_selector_scales_with_mru_order_and_live_filtering() {
         app.projects.push(ProjectItem {
             id: id.into(),
             name: name.into(),
-            paths: vec![ProjectPathItem {
-                path: path.into(),
-                exists: true,
-                git_branch: branch.map(str::to_owned),
-            }],
+            paths: vec![ProjectPathItem { path: path.into(), exists: true, git_branch: branch.map(str::to_owned) }],
             description: format!("{name} workspace"),
             last_used: now - hours_ago * 3_600_000,
         });
@@ -399,10 +451,18 @@ fn project_selector_scales_with_mru_order_and_live_filtering() {
     // Escape closes the picker when query is empty (and clears query first when non-empty).
     h.send(Msg::ProjectPickerOpen(ProjectPickerTarget::Conversation(cid)));
     h.send(Msg::ProjectPickerQuery("sek".into()));
-    h.key(w, aizome_kit::sidestep_ui::Key::Named(aizome_kit::sidestep_ui::NamedKey::Escape), aizome_kit::sidestep_ui::Modifiers::NONE);
+    h.key(
+        w,
+        aizome_kit::sidestep_ui::Key::Named(aizome_kit::sidestep_ui::NamedKey::Escape),
+        aizome_kit::sidestep_ui::Modifiers::NONE,
+    );
     assert!(h.program().project_picker.is_some());
     assert_eq!(h.program().project_picker.as_ref().unwrap().query, "");
-    h.key(w, aizome_kit::sidestep_ui::Key::Named(aizome_kit::sidestep_ui::NamedKey::Escape), aizome_kit::sidestep_ui::Modifiers::NONE);
+    h.key(
+        w,
+        aizome_kit::sidestep_ui::Key::Named(aizome_kit::sidestep_ui::NamedKey::Escape),
+        aizome_kit::sidestep_ui::Modifiers::NONE,
+    );
     assert!(h.program().project_picker.is_none());
 
     // Detaching via typing "none" + Enter clears the conversation project cleanly.
@@ -649,7 +709,7 @@ fn round1_review_safety_and_ux_invariants() {
     vh.send(Msg::VoiceWakePhrases(" ,  ".into()));
     vh.send(Msg::VoiceSaveConfig);
     assert!(vh.program().voice.notice_is_error);
-    assert_eq!(vh.program().voice.notice.as_deref(), Some("Enter at least one wake phrase."));
+    assert_eq!(vh.program().voice.notice.as_deref(), Some("It needs at least one wake word."));
 
     // 7. ChatGPT Sign out preserves separate OpenAI API key; RemoveApiKey removes only the key.
     vh.send(Msg::RemoveApiKey(CloudProvider::OpenAi));
@@ -696,7 +756,7 @@ fn round1_review_safety_and_ux_invariants() {
 #[test]
 fn round2_review_daemon_disconnect_picker_memory_and_voice_invariants() {
     use tasuke_models::CloudProvider;
-    use tasuke_window::app::{Note, ProjectItem, ProjectPickerTarget, SnapshotItem};
+    use tasuke_window::app::{Note, ProjectItem, ProjectPickerTarget};
 
     // 1. Daemon disconnect / Stop Service unsticks a conversation with an active daemon turn.
     let mut app = Tasuke::fixture("voice").expect("voice fixture");
@@ -771,20 +831,21 @@ fn round2_review_daemon_disconnect_picker_memory_and_voice_invariants() {
     assert!(h.texts(w).iter().any(|t| t.contains("Rust desk setup")));
     h.send(Msg::MemorySearch(String::new()));
 
-    // 4. Snapshot restore requires explicit inline confirmation.
-    let now = h.program().now();
-    h.program_mut().snapshots.push(SnapshotItem {
-        filename: "daily-2026-12-07.db".into(),
-        tier: "daily".into(),
-        created: now,
-        label: None,
-        bytes: 4096,
-    });
-    h.send(Msg::MemoryRequestRestoreSnapshot("daily-2026-12-07.db".into()));
-    assert_eq!(h.program().memory_confirm_restore.as_deref(), Some("daily-2026-12-07.db"));
-    assert!(h.texts(w).iter().any(|t| t == "Confirm restore"), "{:?}", h.texts(w));
-    h.send(Msg::MemoryCancelRestoreSnapshot);
-    assert!(h.program().memory_confirm_restore.is_none());
+    // 4. Going back to a backup says what's in it first, and can be undone.
+    h.send(Msg::Memory(Act::BackUp));
+    let file = h.program().snapshots[0].filename.clone();
+    let had = h.program().notes.len();
+    h.send(Msg::MemoryDraft("Written after the backup".into()));
+    h.send(Msg::MemoryAdd);
+    h.send(Msg::Memory(Act::OpenBackup(file.clone())));
+    assert_eq!(h.program().page, Page::Backup);
+    for words in ["Added since", "Written after the backup"] {
+        assert!(h.texts(w).iter().any(|t| t.eq_ignore_ascii_case(words)), "{words}: {:?}", h.texts(w));
+    }
+    h.send(Msg::Memory(Act::GoBackTo(file)));
+    assert_eq!((h.program().page, h.program().notes.len()), (Page::Memory, had));
+    h.send(Msg::MemoryUndo);
+    assert_eq!(h.program().notes.len(), had + 1);
 
     // 5. ChatGPT OAuth auth URL surfaces Open & Copy buttons while waiting for browser.
     h.send(Msg::Connect(CloudProvider::OpenAi, None));
@@ -923,4 +984,258 @@ fn new_conversation_defaults_to_last_used_or_interacted_project() {
     h.send(Msg::NewConversation);
     let blank4 = current(&h);
     assert_eq!(h.program().conversation(blank4).unwrap().project, None);
+}
+
+/// The message box is in the middle of the first page and at the window's
+/// foot in a conversation: whatever moves it there, what's typed next goes
+/// in it.
+#[test]
+fn the_message_box_keeps_the_keyboard_as_it_moves() {
+    let mut h = harness("home");
+    let w = h.window();
+    h.type_text(w, "What's a swap file?");
+    h.type_text(w, "\n");
+    h.advance(Duration::from_secs(20));
+    let id = current(&h);
+    assert!(!h.program().conversation(id).unwrap().is_empty());
+    h.type_text(w, "And is mine in use?");
+    assert_eq!(h.program().conversation(id).unwrap().draft.text().trim(), "And is mine in use?");
+
+    h.send(Msg::NewConversation);
+    let fresh = current(&h);
+    assert_ne!(fresh, id);
+    h.type_text(w, "Hello");
+    assert_eq!(h.program().conversation(fresh).unwrap().draft.text().trim(), "Hello");
+}
+
+/// Searching the conversations looks in what was said too, and says so
+/// when there's nothing.
+#[test]
+fn the_sidebar_finds_conversations() {
+    let mut h = harness("home");
+    let w = h.window();
+    assert!(h.texts(w).iter().any(|t| t == "WAITING FOR YOU"), "{:?}", h.texts(w));
+    h.send(Msg::ConversationSearch("sound".into()));
+    let titles = h.texts(w);
+    assert!(titles.iter().any(|t| t == "My sound stopped working"), "{titles:?}");
+    assert!(!titles.iter().any(|t| t == "Clean up old system versions"), "{titles:?}");
+    h.send(Msg::ConversationSearch("zebra".into()));
+    assert!(h.texts(w).iter().any(|t| t.contains("zebra")), "{:?}", h.texts(w));
+    h.send(Msg::ConversationSearch(String::new()));
+    assert!(h.texts(w).iter().any(|t| t == "Clean up old system versions"), "{:?}", h.texts(w));
+}
+
+/// Settings is one page with tabs: pressing one shows it, and the model
+/// comparison is a page under Model with a way back.
+#[test]
+fn settings_are_tabs_in_one_place() {
+    let mut h = harness("home");
+    let w = h.window();
+    assert!(h.click_text(w, "Settings"));
+    assert_eq!(h.program().page, Page::Models);
+    let tabs = h.find_id(w, "settings-tabs").expect("the tabs");
+    h.click(w, aizome_kit::layout::Point::new(tabs.x1 - 20.0, tabs.center().y));
+    assert_eq!(h.program().page, Page::Memory);
+    h.click(w, aizome_kit::layout::Point::new(tabs.x0 + 20.0, tabs.center().y));
+    assert_eq!(h.program().page, Page::Models);
+    h.send(Msg::Show(Page::Compare));
+    let back = h.find_id(w, "compare-back").expect("a way back");
+    h.click(w, back.center());
+    assert_eq!(h.program().page, Page::Models);
+}
+
+/// Opening the projects over a conversation already in one, then Return:
+/// the project used before it, not none.
+#[test]
+fn switching_projects_is_one_key_and_return() {
+    use tasuke_window::app::{ProjectItem, ProjectPickerTarget};
+    let mut h = harness("home");
+    let w = h.window();
+    for (id, at) in [("sekka", 300), ("hako", 200), ("koe", 100)] {
+        h.program_mut().projects.push(ProjectItem {
+            id: id.into(),
+            name: id.into(),
+            paths: Vec::new(),
+            description: String::new(),
+            last_used: at,
+        });
+    }
+    let id = current(&h);
+    let project = |h: &Harness<Tasuke>| h.program().conversation(id).unwrap().project.clone();
+    h.send(Msg::SetConversationProject(id, Some("sekka".into())));
+    h.send(Msg::ProjectPickerOpen(ProjectPickerTarget::Conversation(id)));
+    h.type_text(w, "\n");
+    assert_eq!(project(&h).as_deref(), Some("hako"));
+    h.send(Msg::ProjectPickerOpen(ProjectPickerTarget::Conversation(id)));
+    h.type_text(w, "\n");
+    assert_eq!(project(&h).as_deref(), Some("sekka"), "and back");
+}
+
+/// What's remembered is put right where it's listed, and everything done to
+/// it can be undone.
+#[test]
+fn what_is_remembered_is_changed_where_it_is_listed() {
+    use aizome_kit::EditorAction;
+    let app = Tasuke::fixture("memory").expect("a fixture");
+    let mut h = Harness::with(app, Appearance::default(), false);
+    let w = h.window();
+    let act = |h: &mut Harness<Tasuke>, a: Act| h.send(Msg::Memory(a));
+    let note = |h: &Harness<Tasuke>| h.program().notes.iter().find(|n| n.id == "m3").unwrap().clone();
+    let before = note(&h);
+
+    // Pressing a note opens it there, with the caret at its end.
+    assert!(h.click_text(w, "Uses fish as their shell."));
+    assert!(h.find_id(w, "memory-edit").is_some());
+    h.type_text(w, " And tmux.");
+    act(&mut h, Act::Tags("#Shell, terminal".into()));
+    act(&mut h, Act::Kind("Preference".into()));
+    act(&mut h, Act::Pin(true));
+    let save = h.find_id(w, "memory-save").expect("a button to keep it");
+    h.click(w, save.center());
+    let after = note(&h);
+    assert_eq!(after.text, "Uses fish as their shell. And tmux.");
+    assert_eq!((after.tags.join(" ").as_str(), after.category.as_str(), after.pinned), ("shell terminal", "preference", true));
+    assert_eq!((after.created, h.program().looking.edit.is_none()), (before.created, true));
+    h.send(Msg::MemoryUndo);
+    assert_eq!(note(&h), before);
+
+    // One that's empty, or too long, isn't kept; leaving it alone keeps it.
+    act(&mut h, Act::EditNote("m3".into()));
+    act(&mut h, Act::Write(EditorAction::SelectAll));
+    act(&mut h, Act::Write(EditorAction::Insert("word ".repeat(120))));
+    assert!(h.texts(w).iter().any(|t| t == "599 of 500 characters"), "{:?}", h.texts(w));
+    act(&mut h, Act::Save);
+    assert!(h.program().looking.edit.is_some());
+    act(&mut h, Act::Cancel);
+    assert_eq!(note(&h), before);
+
+    // What it's in the middle of is changed and cleared the same way.
+    let state = |h: &Harness<Tasuke>| h.program().states.first().map(|s| s.value.clone());
+    let was = state(&h);
+    act(&mut h, Act::EditState("wow".into(), "character".into()));
+    h.type_text(w, " in Booty Bay");
+    act(&mut h, Act::Save);
+    assert!(state(&h).unwrap().ends_with("(42g) in Booty Bay"), "{:?}", state(&h));
+    h.send(Msg::MemoryUndo);
+    assert_eq!(state(&h), was);
+    act(&mut h, Act::ClearState("wow".into(), "character".into()));
+    assert_eq!(state(&h), None);
+    h.send(Msg::MemoryUndo);
+    assert_eq!(state(&h), was);
+}
+
+/// The copies of one backup are one line, saying what's different, and it
+/// opens to what's in it.
+#[test]
+fn a_backup_says_what_is_in_it() {
+    let app = Tasuke::fixture("memory").expect("a fixture");
+    let mut h = Harness::with(app, Appearance::default(), false);
+    let w = h.window();
+    h.send(Msg::Fold("backups"));
+    let all = h.texts(w).join("\n");
+    assert_eq!(h.program().snapshots.len(), 6);
+    assert_eq!(h.program().looking.moments.len(), 3, "{all}");
+    assert!(all.contains("The same as now"), "{all}");
+    assert!(all.contains("Since then: 1 note added, 1 forgotten, 1 changed, “character” changed, table quests changed"), "{all}");
+    assert!(!all.contains(".db"), "no file's name is shown: {all}");
+
+    h.send(Msg::Memory(Act::OpenBackup(tasuke_window::fixture::BACKUP.into())));
+    let all = h.texts(w).join("\n");
+    for words in ["The laptop's fan is being replaced on Friday.", "Uses zsh as their shell.", "Uses fish as their shell."] {
+        assert!(all.contains(words), "{words}: {all}");
+    }
+    // One note is brought back without the rest.
+    let gone = h.program().looking.read[tasuke_window::fixture::BACKUP].as_ref().unwrap().notes[4].clone();
+    h.send(Msg::Memory(Act::BringBack(Box::new(Kept::Note(gone.clone())))));
+    assert!(h.program().notes.contains(&gone));
+    assert_eq!(h.program().states[0].value, "Level 34 Frost Mage in Stranglethorn Vale (42g)");
+    assert_eq!(h.program().page, Page::Backup);
+
+    // One that's changed is put back over what's here, and that's undone.
+    let table = h.program().looking.read[tasuke_window::fixture::BACKUP].as_ref().unwrap().tables[0].0.clone();
+    h.send(Msg::Memory(Act::BringBack(Box::new(Kept::Table(table)))));
+    assert_eq!(h.program().tables[0].row_count, 4);
+    h.send(Msg::MemoryUndo);
+    assert_eq!(h.program().tables[0].row_count, 7);
+
+    // Its table opens as it was then, to read only.
+    h.send(Msg::Memory(Act::OpenTable("quests".into(), Some(tasuke_window::fixture::BACKUP.into()))));
+    h.send(Msg::Memory(Act::ChooseRow(Some(0))));
+    assert_eq!(h.program().looking.table.as_ref().unwrap().found().unwrap().rows.len(), 4);
+    assert!(h.find_id(w, "row-save").is_none() && h.find_id(w, "row-delete").is_none());
+    let back = h.find_id(w, "table-back").expect("a way back");
+    h.click(w, back.center());
+    assert_eq!(h.program().page, Page::Backup);
+}
+
+/// A table's row is written over and deleted from its page, and put back.
+#[test]
+fn a_row_of_a_table_is_changed() {
+    use tasuke_window::memory::Cell;
+    let app = Tasuke::fixture("memory-table").expect("a fixture");
+    let mut h = Harness::with(app, Appearance::default(), false);
+    let w = h.window();
+    let rows = |h: &Harness<Tasuke>| h.program().looking.table.as_ref().unwrap().found().unwrap().rows.clone();
+    let before = rows(&h);
+    h.send(Msg::Memory(Act::WriteCell(3, "36".into())));
+    h.send(Msg::Memory(Act::WriteCell(4, String::new())));
+    let save = h.find_id(w, "row-save").expect("a button to keep it");
+    h.click(w, save.center());
+    assert_eq!(rows(&h)[4].cells[3..], [Cell::Integer(36), Cell::Text(String::new())]);
+    let open = |h: &Harness<Tasuke>| h.program().looking.table.as_ref().unwrap().chosen;
+    assert_eq!(open(&h), Some(4), "it's still the row that's open");
+    // Its own number isn't for writing.
+    h.send(Msg::Memory(Act::WriteCell(0, "12".into())));
+    assert!(h.program().looking.table.as_ref().unwrap().rewritten().is_none());
+    h.send(Msg::MemoryUndo);
+    assert_eq!(rows(&h), before);
+    h.send(Msg::Memory(Act::ChooseRow(Some(1))));
+    h.send(Msg::Memory(Act::DeleteRow));
+    assert_eq!(rows(&h).len(), before.len() - 1);
+    h.send(Msg::MemoryUndo);
+    assert_eq!(rows(&h), before);
+}
+
+/// The system prompt is written over in the settings, and the built-in one
+/// gone back to, with the person's own words to be had back.
+#[test]
+fn the_system_prompt_is_changed_and_gone_back_from() {
+    use aizome_kit::EditorAction;
+    use tasuke_models::prompt::BUILT_IN;
+    use tasuke_window::prompt::Act as Prompt;
+    let mut h = harness("prompt");
+    let w = h.window();
+    let send = |h: &mut Harness<Tasuke>, a: Prompt| h.send(Msg::Prompt(a));
+    let there = |h: &Harness<Tasuke>, id: &str| h.find_id(w, id).is_some();
+    assert!(h.texts(w).iter().any(|t| t == "Built in"), "{:?}", h.texts(w));
+    assert!(h.program().prompt.unsaved().is_none() && !there(&h, "prompt-built-in"));
+
+    send(&mut h, Prompt::Write(EditorAction::SelectAll));
+    send(&mut h, Prompt::Write(EditorAction::Insert("Answer in French.".into())));
+    assert!(h.texts(w).iter().any(|t| t == "3 words · not saved yet"), "{:?}", h.texts(w));
+    // It's still being written after a look at another page.
+    h.send(Msg::Show(Page::Tools));
+    h.send(Msg::Show(Page::Prompt));
+    h.command(w, 's');
+    assert_eq!(h.program().prompt.own.as_deref(), Some("Answer in French."));
+    assert!(h.texts(w).iter().any(|t| t == "Yours"), "{:?}", h.texts(w));
+
+    let back = h.find_id(w, "prompt-built-in").expect("a way back");
+    h.click(w, back.center());
+    assert_eq!((h.program().prompt.own.clone(), h.program().prompt.text.text()), (None, BUILT_IN.to_owned()));
+    let undo = h.find_id(w, "prompt-undo").expect("and back again");
+    h.click(w, undo.center());
+    assert_eq!(h.program().prompt.text.text(), "Answer in French.");
+
+    // Nothing at all isn't a prompt, and the built-in words are the built-in one.
+    send(&mut h, Prompt::Write(EditorAction::SelectAll));
+    send(&mut h, Prompt::Write(EditorAction::Insert(" ".into())));
+    send(&mut h, Prompt::Save);
+    assert_eq!(h.program().prompt.own.as_deref(), Some("Answer in French."));
+    send(&mut h, Prompt::StartOver);
+    assert_eq!(h.program().prompt.text.text(), "Answer in French.");
+    send(&mut h, Prompt::Write(EditorAction::SelectAll));
+    send(&mut h, Prompt::Write(EditorAction::Insert(BUILT_IN.into())));
+    send(&mut h, Prompt::Save);
+    assert_eq!(h.program().prompt.own, None);
 }

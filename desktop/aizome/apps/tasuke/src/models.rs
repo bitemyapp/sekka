@@ -13,7 +13,7 @@ use std::time::Duration;
 use tasuke_models::fit::{self, KvCacheType, Need};
 use tasuke_models::{
     Bytes, Catalog, Entry, Fit, Gpu, GpuMemory, GpuVendor, Hardware, InstallState, ModelId, Preferences,
-    Recommendation, Role, Tally, recommend,
+    Recommendation, Role, Tally, comfortable, recommend,
 };
 
 /// A size as a person reads it: "8 GB", "7.4 GB", "512 MB". Memory is
@@ -45,7 +45,10 @@ pub fn installed_size(b: Bytes) -> String {
 
 /// A GPU's name without its maker's prefix: "RTX 4060 Laptop GPU".
 pub fn short_gpu_name(g: &Gpu) -> String {
-    let n = g.name.trim();
+    let n = plain_name(&g.name);
+    if n == "Intel Graphics" {
+        return n;
+    }
     for prefix in ["NVIDIA GeForce ", "NVIDIA ", "AMD Radeon ", "AMD ", "Intel "] {
         if let Some(rest) = n.strip_prefix(prefix) {
             return match prefix {
@@ -54,7 +57,19 @@ pub fn short_gpu_name(g: &Gpu) -> String {
             };
         }
     }
-    n.to_owned()
+    n
+}
+
+/// A part's name as people say it: no PCI numbers, trademark signs or clock
+/// speeds ("Intel Graphics [8086:b090]", "Intel(R) Core(TM) Ultra 7 365").
+pub fn plain_name(name: &str) -> String {
+    let name = match name.rfind(" [") {
+        Some(at) if name.ends_with(']') && name[at..].contains(':') => &name[..at],
+        _ => name,
+    };
+    let name = name.split(" @ ").next().unwrap_or(name);
+    let name = name.replace("(R)", "").replace("(TM)", "").replace("(tm)", "");
+    name.split_whitespace().filter(|w| *w != "CPU").collect::<Vec<_>>().join(" ")
 }
 
 /// One line of the hardware summary.
@@ -64,7 +79,7 @@ pub struct Device {
     pub name: String,
     /// Its memory, in words: "8 GB of its own", "shares 128 GB".
     pub memory: String,
-    /// Plain notes: "drives the display", "unified memory".
+    /// Plain notes: "drives the display".
     pub tags: Vec<String>,
 }
 
@@ -89,10 +104,7 @@ pub fn devices(hw: &Hardware) -> Vec<Device> {
             GpuMemory::Dedicated { total, .. } => {
                 (DeviceKind::Gpu, format!("{} of its own memory", installed_size(total)))
             }
-            GpuMemory::Unified { .. } => {
-                tags.push("unified memory".to_owned());
-                (DeviceKind::UnifiedGpu, format!("shares the {} of memory", installed_size(hw.ram.total)))
-            }
+            GpuMemory::Unified { .. } => (DeviceKind::UnifiedGpu, "shares this computer's memory".to_owned()),
             GpuMemory::Unknown => (DeviceKind::Gpu, "memory not reported".to_owned()),
         };
         let vendor = match g.vendor {
@@ -100,7 +112,7 @@ pub fn devices(hw: &Hardware) -> Vec<Device> {
             v => format!("{} ", v.label()),
         };
         let name = if g.name.starts_with(vendor.trim()) { g.name.clone() } else { format!("{vendor}{}", g.name) };
-        out.push(Device { kind, name, memory, tags });
+        out.push(Device { kind, name: plain_name(&name), memory, tags });
     }
     out.push(Device {
         kind: DeviceKind::Memory,
@@ -110,7 +122,12 @@ pub fn devices(hw: &Hardware) -> Vec<Device> {
     });
     if !hw.cpu.model.is_empty() {
         let cores = format!("{} cores", hw.cpu.physical_cores);
-        out.push(Device { kind: DeviceKind::Processor, name: hw.cpu.model.clone(), memory: cores, tags: Vec::new() });
+        out.push(Device {
+            kind: DeviceKind::Processor,
+            name: plain_name(&hw.cpu.model),
+            memory: cores,
+            tags: Vec::new(),
+        });
     }
     out
 }
@@ -156,7 +173,8 @@ pub fn budget_words(hw: &Hardware) -> String {
             short_gpu_name(g)
         ),
         (None, None) => format!(
-            "No GPU a model can use was found, so models run on the processor, in up to {} of memory.",
+            "{} run on the processor, in up to {} of memory.",
+            if hw.gpus.is_empty() { "No GPU was found, so models" } else { "Models can't use this GPU, so they" },
             size(fit::ram_budget(hw))
         ),
     }
@@ -618,9 +636,40 @@ pub fn origins(catalog: &Catalog) -> Vec<String> {
     set.into_iter().collect()
 }
 
-/// The model to suggest on first run: the assistant role's first.
+/// The model to suggest on first run, beside a cloud account: the assistant
+/// role's first that this computer runs comfortably. None on one that would
+/// run them all on its processor, or slowly.
 pub fn first_choice(hw: &Hardware, catalog: &Catalog, prefs: &Preferences) -> Option<Recommendation> {
-    recommend(hw, catalog, Role::Assistant, prefs).into_iter().next()
+    recommend(hw, catalog, Role::Assistant, prefs).into_iter().find(comfortable)
+}
+
+/// Why no model is suggested here, for someone who'd rather not use a cloud
+/// account. None when there is one to suggest.
+pub fn why_not_here(hw: &Hardware, battery: bool, catalog: &Catalog, prefs: &Preferences) -> Option<&'static str> {
+    let recs = recommend(hw, catalog, Role::Assistant, prefs);
+    if recs.iter().any(comfortable) {
+        return None;
+    }
+    Some(match recs.first().map(|r| r.fit) {
+        None => "None of the models Sekka has tried runs well enough in this computer's memory to be useful.",
+        Some(Fit::Cpu { .. }) if hw.gpus.iter().any(|g| !g.integrated) => {
+            "A good model doesn't fit this computer's graphics card, so one would run on the processor, \
+             slowly."
+        }
+        Some(Fit::Cpu { .. }) if battery => {
+            "This computer has no graphics card a model can use, so one would run on the processor: slow, and hard on \
+             the battery."
+        }
+        Some(Fit::Cpu { .. }) => {
+            "This computer has no graphics card a model can use, so one would run on the processor, slowly."
+        }
+        Some(_) => "A good model only partly fits this computer's graphics memory, so it would be slow.",
+    })
+}
+
+/// Whether every cloud model Sekka measured fixed every fault.
+pub fn cloud_fixed_everything(catalog: &Catalog) -> bool {
+    !catalog.cloud.is_empty() && catalog.cloud.iter().all(|c| c.faults.passed == c.faults.total)
 }
 
 #[cfg(test)]
@@ -671,6 +720,42 @@ mod tests {
         let w = budget_words(&both);
         assert!(w.starts_with("A model can use up to 27.8 GB on the RTX 5090"), "{w}");
         assert!(w.contains("doesn't fit there can use up to"), "{w}");
+    }
+
+    #[test]
+    fn only_a_computer_that_runs_one_comfortably_is_told_to() {
+        let catalog = Catalog::load_default();
+        let prefs = Preferences::default();
+        for hw in [fixture::laptop_8gb(), fixture::desktop_32gb(), fixture::apu_128gb()] {
+            assert!(first_choice(&hw, &catalog, &prefs).is_some(), "{hw:?}");
+            assert_eq!(why_not_here(&hw, true, &catalog, &prefs), None);
+        }
+        // The same card with half the memory still holds one; with little, none.
+        let mut less = fixture::laptop_8gb();
+        less.ram.total = Bytes::gib(16);
+        assert!(first_choice(&less, &catalog, &prefs).is_some());
+        less.ram.total = Bytes::gib(4);
+        assert!(why_not_here(&less, true, &catalog, &prefs).unwrap().starts_with("None of the models"));
+        // Models do run on this one, at a speed the list allows, on its processor.
+        let thin = fixture::laptop_integrated();
+        assert!(!recommend(&thin, &catalog, Role::Assistant, &prefs).is_empty());
+        assert_eq!(first_choice(&thin, &catalog, &prefs), None);
+        let why = why_not_here(&thin, true, &catalog, &prefs).unwrap();
+        assert!(why.contains("processor") && why.contains("battery"), "{why}");
+        assert!(!why_not_here(&thin, false, &catalog, &prefs).unwrap().contains("battery"));
+        // One with next to no memory.
+        let mut small = fixture::laptop_integrated();
+        small.ram.total = Bytes::gib(8);
+        assert!(why_not_here(&small, true, &catalog, &prefs).unwrap().starts_with("None of the models"));
+    }
+
+    #[test]
+    fn parts_go_by_the_names_people_use() {
+        assert_eq!(plain_name("Intel Graphics [8086:b090]"), "Intel Graphics");
+        assert_eq!(plain_name("Intel(R) Core(TM) Ultra 7 365"), "Intel Core Ultra 7 365");
+        assert_eq!(plain_name("Intel(R) Core(TM) i7-8650U CPU @ 1.90GHz"), "Intel Core i7-8650U");
+        assert_eq!(plain_name("AMD Ryzen 7 9800X3D 8-Core Processor"), "AMD Ryzen 7 9800X3D 8-Core Processor");
+        assert_eq!(plain_name("NVIDIA GeForce RTX 4060 Laptop GPU"), "NVIDIA GeForce RTX 4060 Laptop GPU");
     }
 
     #[test]

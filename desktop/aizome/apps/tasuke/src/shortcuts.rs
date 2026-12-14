@@ -1,6 +1,6 @@
 //! Global keyboard shortcuts for Tasuke voice controls, stored in Aizome's
 //! shared `~/.config/aizome/settings.toml` (`[keys.bindings]`) so they appear
-//! and stay editable in both Tasuke's Voice & HUD page and Settings (Settei).
+//! and stay editable in both Tasuke's Voice page and the system's Settings (Settei).
 
 use std::collections::BTreeMap;
 use std::path::Path;

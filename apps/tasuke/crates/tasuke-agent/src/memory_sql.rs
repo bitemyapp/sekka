@@ -367,13 +367,13 @@ pub(crate) fn register_regexp(conn: &Connection) -> Result<(), MemoryError> {
     Ok(())
 }
 
-fn install_timeout_handler(conn: &Connection, timeout: Duration) -> Result<(), MemoryError> {
+pub(crate) fn install_timeout_handler(conn: &Connection, timeout: Duration) -> Result<(), MemoryError> {
     let deadline = Instant::now() + timeout;
     conn.progress_handler(1000, Some(move || Instant::now() >= deadline))?;
     Ok(())
 }
 
-fn clear_progress_handler(conn: &Connection) {
+pub(crate) fn clear_progress_handler(conn: &Connection) {
     let _ = conn.progress_handler(0, None::<fn() -> bool>);
 }
 
@@ -444,7 +444,7 @@ fn is_fts_shadow_of(lower_name: &str, vtabs: &HashSet<String>) -> bool {
     false
 }
 
-fn quote_ident(name: &str) -> String {
+pub(crate) fn quote_ident(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
 
@@ -1328,42 +1328,43 @@ pub(crate) fn restore_snapshot(
     backup_dir: &Path,
     filename: &str,
 ) -> Result<SnapshotInfo, MemoryError> {
-    if filename.is_empty()
-        || filename.contains('/')
-        || filename.contains('\\')
-        || filename.contains("..")
-        || !filename.ends_with(".db")
-    {
-        return Err(MemoryError::Corrupt(format!("invalid snapshot filename {filename:?}")));
-    }
-    let snap_path = backup_dir.join(filename);
-    if !snap_path.is_file() {
-        return Err(MemoryError::Corrupt(format!("snapshot {filename:?} not found")));
-    }
+    let snap_path = crate::memory_look::backup_path(backup_dir, filename)?;
 
-    // Validate the snapshot before touching the live database.
-    {
-        let check = Connection::open_with_flags(
-            &snap_path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )
+    // Held open from here on: saving the current state below drops the oldest
+    // safety snapshot, which may be this one, and opening it again by name
+    // would then make an empty database and restore that.
+    let snap = crate::memory_look::open_backup(&snap_path)
         .map_err(|e| MemoryError::Corrupt(format!("couldn't open snapshot: {e}")))?;
-        let status: String = check
-            .query_row("PRAGMA quick_check", [], |r| r.get(0))
-            .map_err(|e| MemoryError::Corrupt(format!("snapshot integrity check failed: {e}")))?;
-        if !status.eq_ignore_ascii_case("ok") {
-            return Err(MemoryError::Corrupt(format!("snapshot failed integrity check: {status}")));
-        }
+    // Validate the snapshot before touching the live database.
+    let status: String = snap
+        .query_row("PRAGMA quick_check", [], |r| r.get(0))
+        .map_err(|e| MemoryError::Corrupt(format!("snapshot integrity check failed: {e}")))?;
+    if !status.eq_ignore_ascii_case("ok") {
+        return Err(MemoryError::Corrupt(format!("snapshot failed integrity check: {status}")));
     }
 
     // Always save current state before overwriting it.
     let pre = create_snapshot(conn, backup_dir, SnapshotTier::Safety, Some("pre-restore"), Timestamp::now())?;
 
     // Atomically restore over live database via SQLite's online Backup API.
-    conn.restore(MAIN_DB, &snap_path, None::<fn(rusqlite::backup::Progress)>)?;
+    copy_over(&snap, conn)?;
     ensure_internal_tables(conn)?;
     let _ = record_audit(conn, "restore_snapshot", filename, 0, Some(&pre.filename));
     Ok(pre)
+}
+
+/// Make `to` hold what `from` does, all of it or nothing.
+fn copy_over(from: &Connection, to: &mut Connection) -> Result<(), MemoryError> {
+    let copy = rusqlite::backup::Backup::new(from, to)?;
+    for wait in 0..=20 {
+        // All the pages at once: it only stops short while someone else is
+        // using the memory.
+        if copy.step(-1)? == rusqlite::backup::StepResult::Done {
+            return Ok(());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10 * wait));
+    }
+    Err(MemoryError::Busy)
 }
 
 fn tier_is_due(tier: SnapshotTier, existing: &[SnapshotInfo], now: Timestamp) -> bool {

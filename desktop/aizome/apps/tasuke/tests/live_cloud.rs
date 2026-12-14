@@ -1,7 +1,9 @@
 //! The window with a Claude account, on the real agent: Use on a Claude
 //! model opens the sheet, a wrong key is turned away, the right one is
 //! checked and kept, the model is timed, a question is answered through
-//! it, and Disconnect forgets the key.
+//! it, the system prompt written in the settings is what it's sent from
+//! the next message until the built-in one is gone back to, and Disconnect
+//! forgets the key.
 //!
 //! Nothing leaves the computer: a stand-in Messages API answers on
 //! localhost, and a stand-in secret-tool keeps the key as a file, both
@@ -16,16 +18,18 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use aizome_kit::EditorAction;
 use aizome_kit::testing::Harness;
 use aizome_kit::theme::Appearance;
 use tasuke_models::{CloudModelRef, CloudProvider};
 use tasuke_window::app::{Account, ConnectStep, ModelState, Msg, Page, Tasuke};
+use tasuke_window::prompt::Act as Prompt;
 use tasuke_window::transcript::Body;
 
 const KEY: &str = "sk-ant-api03-fixture-key-7a3f";
 
-/// One request's first line and headers (its body read and dropped).
-fn request(s: &mut TcpStream) -> (String, String) {
+/// One request's first line, headers and body.
+fn request(s: &mut TcpStream) -> (String, String, String) {
     let mut r = BufReader::new(s.try_clone().expect("clone"));
     let mut first = String::new();
     r.read_line(&mut first).expect("request line");
@@ -43,12 +47,12 @@ fn request(s: &mut TcpStream) -> (String, String) {
     }
     let mut body = vec![0; length];
     let _ = r.read_exact(&mut body);
-    (first, headers)
+    (first, headers, String::from_utf8_lossy(&body).into_owned())
 }
 
 fn answer(mut s: TcpStream, seen: &Mutex<Vec<String>>) {
-    let (first, headers) = request(&mut s);
-    seen.lock().unwrap().push(first.trim().to_owned());
+    let (first, headers, asked) = request(&mut s);
+    seen.lock().unwrap().push(format!("{}\n{asked}", first.trim()));
     if !headers.contains(&format!("x-api-key: {KEY}")) {
         let body = r#"{"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key"}}"#;
         let _ = write!(s, "HTTP/1.1 401 Unauthorized\r\ncontent-length: {}\r\n\r\n{body}", body.len());
@@ -78,7 +82,7 @@ fn answer(mut s: TcpStream, seen: &Mutex<Vec<String>>) {
     send(r#"{"type":"message_stop"}"#.into());
 }
 
-/// A stand-in Anthropic API; what it was asked, by request line.
+/// A stand-in Anthropic API; what it was asked, each request's line and body.
 fn fake_anthropic() -> (String, Arc<Mutex<Vec<String>>>) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
     let addr = listener.local_addr().expect("addr");
@@ -203,6 +207,34 @@ fn a_claude_account_is_connected_timed_used_and_disconnected() {
     );
     let asked: Vec<String> = seen.lock().unwrap().clone();
     assert!(asked.iter().filter(|l| l.starts_with("POST /v1/messages")).count() >= 2, "timed and asked: {asked:?}");
+
+    // The system prompt rewritten in the settings, and gone back from: what
+    // Claude is sent in the same conversation.
+    let told = |h: &mut Harness<Tasuke>| -> String {
+        h.send(Msg::Suggest(id, "And now?".into()));
+        assert!(h.settle(Duration::from_secs(30), |t| t.conversation(id).is_some_and(|c| c.turn.is_none())));
+        let seen = seen.lock().unwrap();
+        let last = seen.iter().rfind(|l| l.starts_with("POST /v1/messages")).expect("it was asked");
+        let body: serde_json::Value = serde_json::from_str(last.split_once('\n').unwrap().1).expect("JSON");
+        // A prompt changed in the middle costs Claude its earlier thinking,
+        // not the answer.
+        assert_eq!(body["thinking"]["block_binding"]["prefix_mismatch_behavior"], "drop_block");
+        body["system"].as_str().expect("a system prompt").to_owned()
+    };
+    let cloud = "You run in Anthropic's cloud";
+    assert!(told(&mut h).starts_with(tasuke_models::prompt::BUILT_IN));
+    h.send(Msg::Show(Page::Prompt));
+    assert!(h.settle(Duration::from_secs(10), |t| !t.prompt.added.is_empty()));
+    assert!(h.program().prompt.added[0].1.starts_with(cloud), "{:?}", h.program().prompt.added);
+    h.send(Msg::Prompt(Prompt::Write(EditorAction::SelectAll)));
+    h.send(Msg::Prompt(Prompt::Write(EditorAction::Insert("Answer in French.\n".into()))));
+    h.send(Msg::Prompt(Prompt::Save));
+    assert_eq!(std::fs::read_to_string(config.join("tasuke/prompt.md")).unwrap(), "Answer in French.\n");
+    let mine = told(&mut h);
+    assert!(mine.starts_with(&format!("Answer in French.\n\n{cloud}")) && !mine.contains("You are Tasuke"), "{mine}");
+    h.send(Msg::Prompt(Prompt::UseBuiltIn));
+    assert!(!config.join("tasuke/prompt.md").exists());
+    assert!(told(&mut h).starts_with(tasuke_models::prompt::BUILT_IN));
 
     // Disconnected: the key is gone, and the chip says so.
     h.send(Msg::Disconnect(CloudProvider::Anthropic));

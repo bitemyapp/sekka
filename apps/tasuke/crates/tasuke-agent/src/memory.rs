@@ -4,7 +4,7 @@
 //! - **Notes** (`notes` + `notes_fts` FTS5 index): durable facts, preferences,
 //!   hardware details, and game/project notes searchable by BM25 full-text
 //!   ranking (`recall_memory`). The person sees them in the Memory list and
-//!   can remove any; the prompt frames them as notes, not instructions.
+//!   can change or remove any; the prompt frames them as notes, not instructions.
 //! - **Working state** (`kv_state`): compact scoped key-value state (for
 //!   example `scope = "wow"`, `key = "character"` or `"active_quests"`) that
 //!   lets Jarvis track live context across sessions and dropped screenshots
@@ -23,11 +23,12 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
 use crate::ids::{NoteId, Timestamp};
+pub use crate::memory_look::{Cell, MemoryContents, TableContents, TableLook, TableRow, TableRows};
 pub use crate::memory_sql::{
     AuditEntry, CustomTable, NoteHistoryEntry, SnapshotInfo, SnapshotTier, SqlClass, SqlExecResult, SqlQueryResult,
     StateHistoryEntry, is_protected_table,
 };
-use crate::memory_sql;
+use crate::{memory_look, memory_sql};
 use crate::options::DataDir;
 pub use crate::projects::{Project, expand_project_path, inspect_git_branch, normalize_project_id, project_context_block};
 
@@ -61,6 +62,17 @@ pub struct Note {
     /// Session IDs this memory is tagged as relevant to (may span multiple sessions).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sessions: Vec<String>,
+}
+
+/// What a person can change about a note.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NoteEdit {
+    pub text: String,
+    pub category: String,
+    pub tags: Vec<String>,
+    pub pinned: bool,
+    pub global: bool,
+    pub projects: Vec<String>,
 }
 
 impl Note {
@@ -146,6 +158,10 @@ pub enum MemoryError {
     },
     Full,
     AlreadyExists(String),
+    /// What was asked for (a row, a table) has gone since it was shown.
+    NotThere(&'static str),
+    /// Someone else has been using the memory for too long.
+    Busy,
 }
 
 impl std::fmt::Display for MemoryError {
@@ -162,6 +178,8 @@ impl std::fmt::Display for MemoryError {
             MemoryError::AlreadyExists(id) => {
                 write!(f, "a project named '@{id}' already exists — edit it instead or pick a different name")
             }
+            MemoryError::NotThere(what) => write!(f, "{what} isn't there any more"),
+            MemoryError::Busy => write!(f, "something else is using the memory; try again in a moment"),
         }
     }
 }
@@ -240,71 +258,10 @@ impl Memory {
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
-             PRAGMA foreign_keys = ON;
-             CREATE TABLE IF NOT EXISTS notes (
-                 id            TEXT PRIMARY KEY,
-                 text          TEXT NOT NULL,
-                 category      TEXT NOT NULL DEFAULT 'general',
-                 tags          TEXT NOT NULL DEFAULT '',
-                 pinned        INTEGER NOT NULL DEFAULT 0,
-                 created       INTEGER NOT NULL,
-                 updated       INTEGER NOT NULL,
-                 last_accessed INTEGER NOT NULL,
-                 access_count  INTEGER NOT NULL DEFAULT 0
-             );
-             CREATE VIRTUAL TABLE IF NOT EXISTS notes_fts USING fts5(
-                 text,
-                 category,
-                 tags,
-                 content='notes',
-                 content_rowid='rowid',
-                 tokenize='porter unicode61'
-             );
-             CREATE TRIGGER IF NOT EXISTS notes_ai AFTER INSERT ON notes BEGIN
-                 INSERT INTO notes_fts(rowid, text, category, tags)
-                 VALUES (new.rowid, new.text, new.category, new.tags);
-             END;
-             CREATE TRIGGER IF NOT EXISTS notes_ad AFTER DELETE ON notes BEGIN
-                 INSERT INTO notes_fts(notes_fts, rowid, text, category, tags)
-                 VALUES ('delete', old.rowid, old.text, old.category, old.tags);
-             END;
-             CREATE TRIGGER IF NOT EXISTS notes_au AFTER UPDATE ON notes BEGIN
-                 INSERT INTO notes_fts(notes_fts, rowid, text, category, tags)
-                 VALUES ('delete', old.rowid, old.text, old.category, old.tags);
-                 INSERT INTO notes_fts(rowid, text, category, tags)
-                 VALUES (new.rowid, new.text, new.category, new.tags);
-             END;
-             CREATE TABLE IF NOT EXISTS kv_state (
-                 scope   TEXT NOT NULL,
-                 key     TEXT NOT NULL,
-                 value   TEXT NOT NULL,
-                 updated INTEGER NOT NULL,
-                 PRIMARY KEY (scope, key)
-             );
-             CREATE TABLE IF NOT EXISTS projects (
-                 id          TEXT PRIMARY KEY,
-                 name        TEXT NOT NULL,
-                 paths       TEXT NOT NULL DEFAULT '[]',
-                 description TEXT NOT NULL DEFAULT '',
-                 created     INTEGER NOT NULL,
-                 updated     INTEGER NOT NULL
-             );
-             CREATE TABLE IF NOT EXISTS note_projects (
-                 note_id    TEXT NOT NULL REFERENCES notes(id) ON DELETE CASCADE,
-                 project_id TEXT NOT NULL,
-                 PRIMARY KEY (note_id, project_id)
-             );
-             CREATE INDEX IF NOT EXISTS idx_note_projects_project ON note_projects(project_id);
-             CREATE TABLE IF NOT EXISTS note_sessions (
-                 note_id    TEXT NOT NULL REFERENCES notes(id) ON DELETE CASCADE,
-                 session_id TEXT NOT NULL,
-                 PRIMARY KEY (note_id, session_id)
-             );
-             CREATE INDEX IF NOT EXISTS idx_note_sessions_session ON note_sessions(session_id);",
+             PRAGMA foreign_keys = ON;",
         )
         .map_err(|e| MemoryError::Corrupt(e.to_string()))?;
-        migrate_scope_columns(&conn)?;
-        memory_sql::ensure_internal_tables(&conn)?;
+        ensure_schema(&conn)?;
 
         let mut mem = Memory {
             path,
@@ -340,80 +297,9 @@ impl Memory {
     }
 
     fn reload_cache(&mut self) -> Result<(), MemoryError> {
-        let mut proj_map: HashMap<String, Vec<String>> = HashMap::new();
-        {
-            let mut ps = self.conn.prepare(
-                "SELECT note_id, project_id FROM note_projects ORDER BY note_id ASC, project_id ASC",
-            )?;
-            let rows = ps.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
-            for row in rows {
-                let (nid, pid) = row?;
-                proj_map.entry(nid).or_default().push(pid);
-            }
-        }
-
-        let mut sess_map: HashMap<String, Vec<String>> = HashMap::new();
-        {
-            let mut ss = self.conn.prepare(
-                "SELECT note_id, session_id FROM note_sessions ORDER BY note_id ASC, session_id ASC",
-            )?;
-            let rows = ss.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
-            for row in rows {
-                let (nid, sid) = row?;
-                sess_map.entry(nid).or_default().push(sid);
-            }
-        }
-
-        let mut stmt = self.conn.prepare(
-            "SELECT id, text, created, category, tags, pinned, access_count, scope
-             FROM notes ORDER BY created ASC, rowid ASC",
-        )?;
-        let rows = stmt.query_map([], row_to_note)?;
-        let mut notes = rows.collect::<Result<Vec<_>, _>>()?;
-        for n in &mut notes {
-            if let Some(ps) = proj_map.remove(n.id.as_str()) {
-                n.projects = ps;
-            }
-            if let Some(ss) = sess_map.remove(n.id.as_str()) {
-                n.sessions = ss;
-            }
-        }
-        self.notes = notes;
-
-        let mut s_stmt = self.conn.prepare(
-            "SELECT scope, key, value, updated FROM kv_state ORDER BY scope ASC, key ASC",
-        )?;
-        let s_rows = s_stmt.query_map([], |r| {
-            Ok(StateEntry {
-                scope: r.get(0)?,
-                key: r.get(1)?,
-                value: r.get(2)?,
-                updated: Timestamp(r.get::<_, i64>(3)?.max(0) as u64),
-            })
-        })?;
-        self.states = s_rows.collect::<Result<Vec<_>, _>>()?;
-
-        let mut p_stmt = self.conn.prepare(
-            "SELECT id, name, paths, description, created, updated
-             FROM projects ORDER BY updated DESC, LOWER(name) ASC, id ASC",
-        )?;
-        let p_rows = p_stmt.query_map([], |r| {
-            let paths_json: String = r.get(2)?;
-            let paths: Vec<PathBuf> = serde_json::from_str::<Vec<String>>(&paths_json)
-                .unwrap_or_default()
-                .into_iter()
-                .map(PathBuf::from)
-                .collect();
-            Ok(Project {
-                id: r.get(0)?,
-                name: r.get(1)?,
-                paths,
-                description: r.get(3)?,
-                created: Timestamp(r.get::<_, i64>(4)?.max(0) as u64),
-                updated: Timestamp(r.get::<_, i64>(5)?.max(0) as u64),
-            })
-        })?;
-        self.projects = p_rows.collect::<Result<Vec<_>, _>>()?;
+        self.notes = read_notes(&self.conn)?;
+        self.states = read_states(&self.conn)?;
+        self.projects = read_projects(&self.conn)?;
         Ok(())
     }
 
@@ -660,14 +546,7 @@ impl Memory {
         projects: &[String],
         sessions: &[String],
     ) -> Result<NoteId, MemoryError> {
-        let text = normalize_whitespace(text);
-        if text.is_empty() {
-            return Err(MemoryError::Empty);
-        }
-        let chars = text.chars().count();
-        if chars > MAX_NOTE_CHARS {
-            return Err(MemoryError::TooLong { chars });
-        }
+        let text = clean_note_text(text)?;
         let clean_projects = clean_project_list(projects);
         let clean_sessions = clean_session_list(sessions);
         let is_global = global.unwrap_or(clean_projects.is_empty() && clean_sessions.is_empty());
@@ -683,14 +562,8 @@ impl Memory {
             return Err(MemoryError::Full);
         }
         let category = normalize_token(category, "general");
-        let clean_tags: Vec<String> = tags
-            .iter()
-            .map(|t| normalize_token(t, ""))
-            .filter(|t| !t.is_empty())
-            .collect();
-        let tags_str = clean_tags.join(" ");
-        let next = self.notes.iter().filter_map(|n| n.id.as_str().strip_prefix('m')?.parse::<u32>().ok()).max();
-        let id = NoteId::new(format!("m{}", next.map_or(1, |n| n + 1)));
+        let tags_str = clean_tags(tags).join(" ");
+        let id = self.next_note_id();
         let now = Timestamp::now().0 as i64;
         let scope = if is_global { "global" } else { "scoped" };
 
@@ -777,6 +650,108 @@ impl Memory {
             .find(|n| n.id == *id)
             .cloned()
             .ok_or_else(|| MemoryError::Corrupt(format!("there is no note {id}")))
+    }
+
+    /// Change a note in place: it keeps its id, when it was made and the
+    /// conversations it's about, and how it was is kept in the history. A
+    /// note for no project and no conversation is for everywhere, so none is
+    /// left where nothing finds it.
+    pub fn edit_note(&mut self, id: &NoteId, edit: &NoteEdit) -> Result<Note, MemoryError> {
+        let old = self.notes.iter().find(|n| n.id == *id).cloned().ok_or(MemoryError::NotThere("the note"))?;
+        let projects = clean_project_list(&edit.projects);
+        let new = Note {
+            text: clean_note_text(&edit.text)?,
+            category: normalize_token(&edit.category, "general"),
+            tags: clean_tags(&edit.tags),
+            pinned: edit.pinned,
+            global: edit.global || (projects.is_empty() && old.sessions.is_empty()),
+            projects,
+            ..old.clone()
+        };
+        if new != old {
+            self.maybe_snapshot_auto();
+            self.write_note(&new, true)?;
+        }
+        Ok(new)
+    }
+
+    /// Put a note back as it was: one that was forgotten, one that was
+    /// edited, or one out of a backup. It keeps its id unless another note
+    /// has taken that since, and when it was made.
+    pub fn put_note_back(&mut self, note: &Note) -> Result<NoteId, MemoryError> {
+        let mut note = Note { text: clean_note_text(&note.text)?, tags: clean_tags(&note.tags), ..note.clone() };
+        let held = self.notes.iter().find(|n| n.id == note.id);
+        let here = held.is_some_and(|n| n.created == note.created);
+        if !here {
+            if let Some(same) = self.notes.iter().find(|n| n.text == note.text) {
+                return Ok(same.id.clone());
+            }
+            if self.notes.len() >= MAX_NOTES {
+                return Err(MemoryError::Full);
+            }
+            if held.is_some() {
+                note.id = self.next_note_id();
+            }
+        }
+        if held.is_none_or(|n| *n != note) {
+            self.write_note(&note, here)?;
+        }
+        Ok(note.id)
+    }
+
+    /// Write all of a note, over the one with its id if `over`, which goes to
+    /// the history.
+    fn write_note(&mut self, n: &Note, over: bool) -> Result<(), MemoryError> {
+        let now = Timestamp::now().0 as i64;
+        let id = n.id.as_str();
+        let scope = if n.global { "global" } else { "scoped" };
+        let tx = self.conn.transaction()?;
+        if over {
+            tx.execute(
+                "INSERT INTO _tasuke_note_history (note_id, text, category, tags, pinned, created, archived_at, action)
+                 SELECT id, text, category, tags, pinned, created, ?2, 'edited' FROM notes WHERE id = ?1",
+                params![id, now],
+            )?;
+        }
+        tx.execute(
+            "INSERT INTO notes (id, text, category, tags, pinned, created, updated, last_accessed, access_count, scope)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7, ?8, ?9)
+             ON CONFLICT(id) DO UPDATE SET
+                 text = excluded.text,
+                 category = excluded.category,
+                 tags = excluded.tags,
+                 pinned = excluded.pinned,
+                 updated = excluded.updated,
+                 scope = excluded.scope",
+            params![
+                id,
+                n.text,
+                n.category,
+                n.tags.join(" "),
+                i64::from(n.pinned),
+                n.created.0 as i64,
+                now,
+                n.access_count as i64,
+                scope
+            ],
+        )?;
+        tx.execute("DELETE FROM note_projects WHERE note_id = ?1", params![id])?;
+        for p in &n.projects {
+            tx.execute("INSERT OR IGNORE INTO note_projects (note_id, project_id) VALUES (?1, ?2)", params![id, p])?;
+        }
+        tx.execute("DELETE FROM note_sessions WHERE note_id = ?1", params![id])?;
+        for s in &n.sessions {
+            tx.execute("INSERT OR IGNORE INTO note_sessions (note_id, session_id) VALUES (?1, ?2)", params![id, s])?;
+        }
+        tx.commit()?;
+        self.reload_cache()?;
+        self.maybe_snapshot_auto();
+        Ok(())
+    }
+
+    fn next_note_id(&self) -> NoteId {
+        let last = self.notes.iter().filter_map(|n| n.id.as_str().strip_prefix('m')?.parse::<u32>().ok()).max();
+        NoteId::new(format!("m{}", last.map_or(1, |n| n + 1)))
     }
 
     /// Remove a note by id, archiving the deleted record in `_tasuke_note_history`
@@ -1128,8 +1103,59 @@ impl Memory {
     pub fn restore_snapshot(&mut self, filename: &str) -> Result<SnapshotInfo, MemoryError> {
         let backup_dir = self.backup_dir();
         let pre = memory_sql::restore_snapshot(&mut self.conn, &backup_dir, filename)?;
+        // The backup may be older than some of the tables.
+        ensure_schema(&self.conn)?;
         self.reload_cache()?;
         Ok(pre)
+    }
+
+    /// The tables Tasuke made, with a figure for what's in each to compare
+    /// with a backup's.
+    pub fn table_contents(&self) -> Result<Vec<TableContents>, MemoryError> {
+        memory_look::tables(&memory_look::open_live(&self.path)?)
+    }
+
+    /// All that's in a backup, without touching it or the memory.
+    pub fn backup_contents(&self, filename: &str) -> Result<MemoryContents, MemoryError> {
+        let path = memory_look::backup_path(&self.backup_dir(), filename)?;
+        memory_look::contents(&memory_look::open_backup(&path)?)
+    }
+
+    /// Put one table back as it is in a backup, and leave the rest alone.
+    /// What's here is backed up first, and that backup given.
+    pub fn bring_back_table(&mut self, filename: &str, table: &str) -> Result<SnapshotInfo, MemoryError> {
+        let path = memory_look::backup_path(&self.backup_dir(), filename)?;
+        // Opened first: the backup made of what's here may push this one out.
+        let then = memory_look::open_backup(&path)?;
+        let before = self.create_snapshot(SnapshotTier::Safety, Some("pre-restore"))?;
+        memory_look::bring_back_table(&mut self.conn, &then, table)?;
+        self.reload_cache()?;
+        Ok(before)
+    }
+
+    /// Rows of a table Tasuke made, as it is or as it was in a backup.
+    pub fn table_rows(&self, backup: Option<&str>, look: &TableLook) -> Result<TableRows, MemoryError> {
+        let conn = match backup {
+            Some(name) => memory_look::open_backup(&memory_look::backup_path(&self.backup_dir(), name)?)?,
+            None => memory_look::open_live(&self.path)?,
+        };
+        memory_look::rows(&conn, look)
+    }
+
+    /// Change some columns of one row of a table Tasuke made.
+    pub fn edit_row(&mut self, table: &str, row: i64, changes: &[(String, Cell)]) -> Result<(), MemoryError> {
+        self.maybe_snapshot_auto();
+        memory_look::edit_row(&mut self.conn, table, row, changes)
+    }
+
+    /// Delete one row of a table Tasuke made; [`Memory::put_row_back`] undoes it.
+    pub fn delete_row(&mut self, table: &str, row: i64) -> Result<TableRow, MemoryError> {
+        self.maybe_snapshot_auto();
+        memory_look::delete_row(&mut self.conn, table, row)
+    }
+
+    pub fn put_row_back(&mut self, table: &str, row: &TableRow) -> Result<(), MemoryError> {
+        memory_look::put_row_back(&mut self.conn, table, row)
     }
 
     /// Recent entries from `_tasuke_audit` (newest first).
@@ -1137,7 +1163,7 @@ impl Memory {
         memory_sql::list_audit(&self.conn, limit)
     }
 
-    /// Recent deleted notes archived in `_tasuke_note_history` (newest first).
+    /// Recent deleted and edited notes as they were, archived in `_tasuke_note_history` (newest first).
     pub fn note_history(&self, limit: usize) -> Result<Vec<NoteHistoryEntry>, MemoryError> {
         memory_sql::list_note_history(&self.conn, limit)
     }
@@ -1275,6 +1301,85 @@ fn format_prompt_note(n: &Note) -> String {
     format!("- [{}] {}", parts.join(" "), n.text)
 }
 
+/// Whether `table` has a column called `column` (and so is there at all).
+fn has_column(conn: &Connection, table: &str, column: &str) -> Result<bool, MemoryError> {
+    Ok(conn.prepare("SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2")?.exists([table, column])?)
+}
+
+/// Each note's links in `table`, by the note's id.
+fn read_links(conn: &Connection, table: &str, column: &str) -> Result<HashMap<String, Vec<String>>, MemoryError> {
+    let mut links: HashMap<String, Vec<String>> = HashMap::new();
+    if has_column(conn, table, column)? {
+        let mut stmt =
+            conn.prepare(&format!("SELECT note_id, {column} FROM {table} ORDER BY note_id ASC, {column} ASC"))?;
+        for row in stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+            let (note, to) = row?;
+            links.entry(note).or_default().push(to);
+        }
+    }
+    Ok(links)
+}
+
+/// The notes in the memory `conn` is open on, oldest first. It may be a
+/// backup from before notes belonged to anything.
+pub(crate) fn read_notes(conn: &Connection) -> Result<Vec<Note>, MemoryError> {
+    let mut projects = read_links(conn, "note_projects", "project_id")?;
+    let mut sessions = read_links(conn, "note_sessions", "session_id")?;
+    let scope = if has_column(conn, "notes", "scope")? { "scope" } else { "'global'" };
+    let mut stmt = conn.prepare(&format!(
+        "SELECT id, text, created, category, tags, pinned, access_count, {scope}
+         FROM notes ORDER BY created ASC, rowid ASC"
+    ))?;
+    let mut notes = stmt.query_map([], row_to_note)?.collect::<Result<Vec<_>, _>>()?;
+    for n in &mut notes {
+        n.projects = projects.remove(n.id.as_str()).unwrap_or_default();
+        n.sessions = sessions.remove(n.id.as_str()).unwrap_or_default();
+    }
+    Ok(notes)
+}
+
+/// The working state in the memory `conn` is open on.
+pub(crate) fn read_states(conn: &Connection) -> Result<Vec<StateEntry>, MemoryError> {
+    let mut stmt = conn.prepare("SELECT scope, key, value, updated FROM kv_state ORDER BY scope ASC, key ASC")?;
+    let rows = stmt.query_map([], |r| {
+        Ok(StateEntry {
+            scope: r.get(0)?,
+            key: r.get(1)?,
+            value: r.get(2)?,
+            updated: Timestamp(r.get::<_, i64>(3)?.max(0) as u64),
+        })
+    })?;
+    Ok(rows.collect::<Result<Vec<_>, _>>()?)
+}
+
+/// The projects in the memory `conn` is open on, the last used first.
+pub(crate) fn read_projects(conn: &Connection) -> Result<Vec<Project>, MemoryError> {
+    if !has_column(conn, "projects", "id")? {
+        return Ok(Vec::new());
+    }
+    let mut stmt = conn.prepare(
+        "SELECT id, name, paths, description, created, updated
+         FROM projects ORDER BY updated DESC, LOWER(name) ASC, id ASC",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        let paths_json: String = r.get(2)?;
+        let paths: Vec<PathBuf> = serde_json::from_str::<Vec<String>>(&paths_json)
+            .unwrap_or_default()
+            .into_iter()
+            .map(PathBuf::from)
+            .collect();
+        Ok(Project {
+            id: r.get(0)?,
+            name: r.get(1)?,
+            paths,
+            description: r.get(3)?,
+            created: Timestamp(r.get::<_, i64>(4)?.max(0) as u64),
+            updated: Timestamp(r.get::<_, i64>(5)?.max(0) as u64),
+        })
+    })?;
+    Ok(rows.collect::<Result<Vec<_>, _>>()?)
+}
+
 fn row_to_note(r: &rusqlite::Row<'_>) -> rusqlite::Result<Note> {
     let id_str: String = r.get(0)?;
     let text: String = r.get(1)?;
@@ -1297,6 +1402,76 @@ fn row_to_note(r: &rusqlite::Row<'_>) -> rusqlite::Result<Note> {
         projects: Vec::new(),
         sessions: Vec::new(),
     })
+}
+
+/// The tables a memory has, made where they're missing: in a new one, and in
+/// one that came back from a backup older than some of them.
+fn ensure_schema(conn: &Connection) -> Result<(), MemoryError> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS notes (
+             id            TEXT PRIMARY KEY,
+             text          TEXT NOT NULL,
+             category      TEXT NOT NULL DEFAULT 'general',
+             tags          TEXT NOT NULL DEFAULT '',
+             pinned        INTEGER NOT NULL DEFAULT 0,
+             created       INTEGER NOT NULL,
+             updated       INTEGER NOT NULL,
+             last_accessed INTEGER NOT NULL,
+             access_count  INTEGER NOT NULL DEFAULT 0
+         );
+         CREATE VIRTUAL TABLE IF NOT EXISTS notes_fts USING fts5(
+             text,
+             category,
+             tags,
+             content='notes',
+             content_rowid='rowid',
+             tokenize='porter unicode61'
+         );
+         CREATE TRIGGER IF NOT EXISTS notes_ai AFTER INSERT ON notes BEGIN
+             INSERT INTO notes_fts(rowid, text, category, tags)
+             VALUES (new.rowid, new.text, new.category, new.tags);
+         END;
+         CREATE TRIGGER IF NOT EXISTS notes_ad AFTER DELETE ON notes BEGIN
+             INSERT INTO notes_fts(notes_fts, rowid, text, category, tags)
+             VALUES ('delete', old.rowid, old.text, old.category, old.tags);
+         END;
+         CREATE TRIGGER IF NOT EXISTS notes_au AFTER UPDATE ON notes BEGIN
+             INSERT INTO notes_fts(notes_fts, rowid, text, category, tags)
+             VALUES ('delete', old.rowid, old.text, old.category, old.tags);
+             INSERT INTO notes_fts(rowid, text, category, tags)
+             VALUES (new.rowid, new.text, new.category, new.tags);
+         END;
+         CREATE TABLE IF NOT EXISTS kv_state (
+             scope   TEXT NOT NULL,
+             key     TEXT NOT NULL,
+             value   TEXT NOT NULL,
+             updated INTEGER NOT NULL,
+             PRIMARY KEY (scope, key)
+         );
+         CREATE TABLE IF NOT EXISTS projects (
+             id          TEXT PRIMARY KEY,
+             name        TEXT NOT NULL,
+             paths       TEXT NOT NULL DEFAULT '[]',
+             description TEXT NOT NULL DEFAULT '',
+             created     INTEGER NOT NULL,
+             updated     INTEGER NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS note_projects (
+             note_id    TEXT NOT NULL REFERENCES notes(id) ON DELETE CASCADE,
+             project_id TEXT NOT NULL,
+             PRIMARY KEY (note_id, project_id)
+         );
+         CREATE INDEX IF NOT EXISTS idx_note_projects_project ON note_projects(project_id);
+         CREATE TABLE IF NOT EXISTS note_sessions (
+             note_id    TEXT NOT NULL REFERENCES notes(id) ON DELETE CASCADE,
+             session_id TEXT NOT NULL,
+             PRIMARY KEY (note_id, session_id)
+         );
+         CREATE INDEX IF NOT EXISTS idx_note_sessions_session ON note_sessions(session_id);",
+    )
+    .map_err(|e| MemoryError::Corrupt(e.to_string()))?;
+    migrate_scope_columns(conn)?;
+    memory_sql::ensure_internal_tables(conn)
 }
 
 fn migrate_scope_columns(conn: &Connection) -> Result<(), MemoryError> {
@@ -1325,6 +1500,26 @@ fn clean_session_list(items: &[String]) -> Vec<String> {
         let s = raw.trim();
         if !s.is_empty() && s.len() <= 80 && !out.iter().any(|x| x == s) {
             out.push(s.to_owned());
+        }
+    }
+    out
+}
+
+/// A note's words as they're kept, if they can be.
+fn clean_note_text(text: &str) -> Result<String, MemoryError> {
+    let text = normalize_whitespace(text);
+    match text.chars().count() {
+        0 => Err(MemoryError::Empty),
+        chars if chars > MAX_NOTE_CHARS => Err(MemoryError::TooLong { chars }),
+        _ => Ok(text),
+    }
+}
+
+fn clean_tags(tags: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for t in tags.iter().map(|t| normalize_token(t, "")) {
+        if !t.is_empty() && !out.contains(&t) {
+            out.push(t);
         }
     }
     out
@@ -1853,6 +2048,259 @@ mod tests {
         assert_eq!(updated.paths, vec![std::path::PathBuf::from("/home/callen/work/sekka")]);
         assert_eq!(updated.description, "Sekka distro");
 
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_note_is_changed_in_place_and_put_back() {
+        let dir = temp_dir("edit");
+        let p = dir.join("memory.db");
+        let mut m = Memory::load_from(&p).unwrap();
+        let id = m
+            .add_scoped("Uses fish as their shell", "general", &[], false, Some(false), &["sekka".into()], &["s-1".into()])
+            .unwrap();
+        let before = m.list()[0].clone();
+        let edit = NoteEdit {
+            text: "  Uses   zsh as their shell ".into(),
+            category: "Preference".into(),
+            tags: vec!["Shell".into(), "shell".into(), " ".into()],
+            pinned: true,
+            global: false,
+            projects: Vec::new(),
+        };
+        let after = m.edit_note(&id, &edit).unwrap();
+        assert_eq!((after.text.as_str(), after.category.as_str()), ("Uses zsh as their shell", "preference"));
+        assert_eq!((after.tags.as_slice(), after.pinned), (["shell".to_owned()].as_slice(), true));
+        assert_eq!((&after.id, after.created, &after.sessions), (&before.id, before.created, &before.sessions));
+        // It still belongs to a conversation, so it isn't for everywhere.
+        assert!(!after.global && after.projects.is_empty());
+        let mut m = Memory::load_from(&p).unwrap();
+        assert_eq!(m.list(), [after]);
+        assert_eq!(m.search("zsh", None, 5).unwrap().len(), 1);
+        assert!(m.search("fish", None, 5).unwrap().is_empty(), "what it said isn't found any more");
+        let kept = m.note_history(10).unwrap();
+        assert_eq!((kept[0].text.as_str(), kept[0].action.as_str()), ("Uses fish as their shell", "edited"));
+
+        for bad in ["  ", &"x".repeat(MAX_NOTE_CHARS + 1)] {
+            assert!(m.edit_note(&id, &NoteEdit { text: bad.into(), ..edit.clone() }).is_err());
+        }
+        assert!(matches!(m.edit_note(&NoteId::new("m9"), &edit), Err(MemoryError::NotThere(_))));
+
+        // Undone, it's all as it was.
+        assert_eq!(m.put_note_back(&before).unwrap(), id);
+        assert_eq!(Memory::load_from(&p).unwrap().list()[0].projects, before.projects);
+        assert_eq!(m.list()[0].text, before.text);
+
+        // Forgotten and put back, it keeps its id and its date, unless another
+        // note has the id by now.
+        m.remove(&id).unwrap();
+        assert_eq!(m.put_note_back(&before).unwrap(), id);
+        assert_eq!(m.list()[0].created, before.created);
+        m.remove(&id).unwrap();
+        m.conn.execute("UPDATE notes SET created = created - 5", []).unwrap();
+        assert_eq!(m.add("Another").unwrap(), id);
+        m.conn.execute("UPDATE notes SET created = created + 5", []).unwrap();
+        m.reload_cache().unwrap();
+        assert_eq!(m.put_note_back(&before).unwrap().as_str(), "m2");
+        assert_eq!(m.list().len(), 2);
+
+        // A note for nothing in particular is for everywhere.
+        let other = m.edit_note(&id, &NoteEdit { text: "Another one".into(), ..NoteEdit::default() }).unwrap();
+        assert!(other.global);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_backup_is_read_without_touching_it() {
+        let dir = temp_dir("look in a backup");
+        let p = dir.join("memory.db");
+        let cancel = AtomicBool::new(false);
+        let mut m = Memory::load_from(&p).unwrap();
+        m.add_scoped("Level 34", "game", &["wow".into()], true, Some(false), &["wow".into()], &[]).unwrap();
+        m.set_state("wow", "zone", "Duskwood").unwrap();
+        m.upsert_project("wow", "WoW", &["/home/x/wow".into()], "").unwrap();
+        m.exec_sql("CREATE TABLE quests (id INTEGER PRIMARY KEY, name TEXT); INSERT INTO quests VALUES (1, 'Hogger')", false, &cancel)
+            .unwrap();
+        let snap = m.create_snapshot(SnapshotTier::Manual, None).unwrap();
+        let files = |dir: &Path| {
+            let mut names: Vec<_> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name()).collect();
+            names.sort();
+            names
+        };
+        let kept = files(&m.backup_dir());
+
+        let then = m.backup_contents(&snap.filename).unwrap();
+        assert_eq!(then.notes, m.list());
+        assert_eq!(then.states, m.states());
+        assert_eq!(then.projects, m.projects());
+        assert_eq!(then.tables, m.table_contents().unwrap());
+
+        m.exec_sql("UPDATE quests SET name = 'Hogger again' WHERE id = 1", false, &cancel).unwrap();
+        let now = m.table_contents().unwrap();
+        assert_eq!(now[0].table, then.tables[0].table, "as many rows and columns");
+        assert_ne!(now[0].digest, then.tables[0].digest, "with something else in them");
+        let look = TableLook { table: "quests".into(), limit: 10, ..TableLook::default() };
+        let name = |backup: Option<&str>| m.table_rows(backup, &look).unwrap().rows[0].cells[1].clone();
+        assert_eq!(name(Some(&snap.filename)), Cell::Text("Hogger".into()));
+        assert_eq!(name(None), Cell::Text("Hogger again".into()));
+        assert_eq!(files(&m.backup_dir()), kept, "no file is left beside it");
+        for bad in ["../memory.db", "nothing.db", ""] {
+            assert!(m.backup_contents(bad).is_err());
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// From before notes belonged to projects and conversations.
+    #[test]
+    fn an_older_backup_is_read_and_gone_back_to() {
+        let dir = temp_dir("older");
+        let p = dir.join("memory.db");
+        let mut m = Memory::load_from(&p).unwrap();
+        m.add("Newer").unwrap();
+        std::fs::create_dir_all(m.backup_dir()).unwrap();
+        let name = "daily-20260101-000000Z-1767225600.db";
+        Connection::open(m.backup_dir().join(name))
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE notes (id TEXT PRIMARY KEY, text TEXT NOT NULL, category TEXT NOT NULL DEFAULT 'general',
+                     tags TEXT NOT NULL DEFAULT '', pinned INTEGER NOT NULL DEFAULT 0, created INTEGER NOT NULL,
+                     updated INTEGER NOT NULL, last_accessed INTEGER NOT NULL, access_count INTEGER NOT NULL DEFAULT 0);
+                 CREATE TABLE kv_state (scope TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL,
+                     updated INTEGER NOT NULL, PRIMARY KEY (scope, key));
+                 INSERT INTO notes (id, text, created, updated, last_accessed) VALUES ('m1', 'Older', 5, 5, 5);",
+            )
+            .unwrap();
+        let then = m.backup_contents(name).unwrap();
+        assert_eq!(then.notes[0].text, "Older");
+        assert!(then.notes[0].global && then.projects.is_empty());
+        let pre = m.restore_snapshot(name).unwrap();
+        assert_eq!(m.list(), then.notes);
+        m.add("And it still takes notes").unwrap();
+        assert_eq!(m.search("notes", None, 5).unwrap().len(), 1);
+        m.restore_snapshot(&pre.filename).unwrap();
+        assert_eq!(m.list()[0].text, "Newer");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Backing up what's here before going back pushes the oldest such backup
+    /// out, which may be the one gone back to.
+    #[test]
+    fn the_oldest_safety_backup_is_gone_back_to() {
+        let dir = temp_dir("oldest");
+        let mut m = Memory::load_from(dir.join("memory.db")).unwrap();
+        m.add("From the start").unwrap();
+        for i in 0..SnapshotTier::Safety.keep_limit() as u64 {
+            m.create_snapshot_at(SnapshotTier::Safety, None, Timestamp(1_000 + i)).unwrap();
+        }
+        let oldest = m.list_snapshots().pop().unwrap();
+        m.add("Since").unwrap();
+        m.restore_snapshot(&oldest.filename).unwrap();
+        assert_eq!(m.list().iter().map(|n| n.text.as_str()).collect::<Vec<_>>(), ["From the start"]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn one_table_is_brought_back_without_the_rest() {
+        let dir = temp_dir("one table");
+        let cancel = AtomicBool::new(false);
+        let mut m = Memory::load_from(dir.join("memory.db")).unwrap();
+        m.exec_sql(
+            "CREATE TABLE zones (id INTEGER PRIMARY KEY, name TEXT);
+             CREATE TABLE quests (id INTEGER PRIMARY KEY, name TEXT, zone INTEGER REFERENCES zones(id) ON DELETE CASCADE);
+             CREATE INDEX quests_by_name ON quests (name);
+             CREATE VIEW names AS SELECT name FROM quests;
+             INSERT INTO zones VALUES (1, 'Duskwood'), (2, 'Westfall');
+             INSERT INTO quests VALUES (7, 'Hogger', 1), (9, 'Stalvan', 2);",
+            false,
+            &cancel,
+        )
+        .unwrap();
+        let then = m.create_snapshot(SnapshotTier::Manual, None).unwrap();
+        let was = m.table_contents().unwrap();
+        m.exec_sql("UPDATE zones SET name = 'Elsewhere' WHERE id = 1; INSERT INTO zones VALUES (3, 'New')", false, &cancel).unwrap();
+        m.add("Written since").unwrap();
+
+        // One that others refer to: their rows stay.
+        let before = m.bring_back_table(&then.filename, "zones").unwrap();
+        assert_eq!(m.table_contents().unwrap(), was);
+        assert_eq!(m.list().len(), 1, "the notes are left alone");
+        assert_eq!(m.backup_contents(&before.filename).unwrap().tables[2].table.row_count, 3, "what was here is kept");
+
+        // One that's gone, with its index and its rows' numbers.
+        m.drop_custom_table("quests").unwrap();
+        m.drop_custom_table("names").unwrap();
+        m.bring_back_table(&then.filename, "quests").unwrap();
+        m.bring_back_table(&then.filename, "names").unwrap();
+        assert_eq!(m.table_contents().unwrap(), was);
+        let index: i64 =
+            m.conn.query_row("SELECT COUNT(*) FROM sqlite_master WHERE name = 'quests_by_name'", [], |r| r.get(0)).unwrap();
+        assert_eq!(index, 1);
+        let look = TableLook { table: "quests".into(), limit: 9, ..TableLook::default() };
+        let quests = m.table_rows(None, &look).unwrap();
+        assert_eq!((quests.number, quests.rows[0].id), (Some(0), Some(7)));
+        assert!(m.bring_back_table(&then.filename, "nothing").is_err());
+        assert!(m.bring_back_table(&then.filename, "notes").is_err(), "only tables of Tasuke's own");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_tables_rows_are_found_changed_and_put_back() {
+
+        let dir = temp_dir("rows");
+        let cancel = AtomicBool::new(false);
+        let mut m = Memory::load_from(dir.join("memory.db")).unwrap();
+        m.exec_sql(
+            "CREATE TABLE quests (name TEXT UNIQUE, zone TEXT, xp INTEGER, rowid TEXT);
+             INSERT INTO quests VALUES ('Hogger', 'Elwynn', 420, 'a'), ('100% wool', 'Duskwood', 80, 'b'),
+                 ('Wool_gathering', 'Elwynn', NULL, 'c');
+             CREATE VIEW elwynn AS SELECT name FROM quests WHERE zone = 'Elwynn';
+             CREATE TABLE pairs (a TEXT PRIMARY KEY, b TEXT) WITHOUT ROWID;
+             INSERT INTO pairs VALUES ('x', 'y');",
+            false,
+            &cancel,
+        )
+        .unwrap();
+        let look = |find: &str, sort: Option<(&str, bool)>| TableLook {
+            table: "quests".into(),
+            find: find.into(),
+            sort: sort.map(|(c, up)| (c.to_owned(), up)),
+            limit: 2,
+        };
+        let names = |r: &TableRows| r.rows.iter().map(|r| r.cells[0].clone()).collect::<Vec<_>>();
+        let text = |t: &str| Cell::Text(t.into());
+        let all = m.table_rows(None, &look("", None)).unwrap();
+        assert_eq!((all.found, all.rows.len(), all.editable), (3, 2, true));
+        assert_eq!(all.table.columns, ["name", "zone", "xp", "rowid"]);
+        assert_eq!(names(&m.table_rows(None, &look("elwynn HOG", None)).unwrap()), [text("Hogger")]);
+        assert_eq!(names(&m.table_rows(None, &look("0%", None)).unwrap()), [text("100% wool")]);
+        assert_eq!(names(&m.table_rows(None, &look("l_g", None)).unwrap()), [text("Wool_gathering")]);
+        let by_xp = m.table_rows(None, &look("", Some(("xp", false)))).unwrap();
+        assert_eq!(names(&by_xp), [text("Hogger"), text("100% wool")]);
+        for (table, columns) in [("elwynn", 1), ("pairs", 2)] {
+            let r = m.table_rows(None, &TableLook { table: table.into(), limit: 9, ..TableLook::default() }).unwrap();
+            assert!(!r.editable && r.rows.iter().all(|r| r.id.is_none() && r.cells.len() == columns), "{r:?}");
+            assert!(m.delete_row(table, 1).is_err());
+        }
+
+        // A number written as text is a number again in a column of them.
+        let row = all.rows[0].id.unwrap();
+        m.edit_row("quests", row, &[("xp".into(), text("500")), ("zone".into(), Cell::Null)]).unwrap();
+        let changed = m.table_rows(None, &look("hogger", None)).unwrap().rows[0].clone();
+        assert_eq!(changed.cells[1..3], [Cell::Null, Cell::Integer(500)]);
+        assert!(m.edit_row("quests", row, &[("name".into(), text("100% wool"))]).is_err(), "two of one name");
+        assert!(m.edit_row("quests", 99, &[("xp".into(), Cell::Null)]).is_err());
+        assert!(m.edit_row("quests", row, &[("nothing".into(), Cell::Null)]).is_err());
+
+        let gone = m.delete_row("quests", row).unwrap();
+        assert_eq!(gone, changed);
+        assert_eq!(m.table_rows(None, &look("", None)).unwrap().found, 2);
+        m.put_row_back("quests", &gone).unwrap();
+        assert_eq!(m.table_rows(None, &look("hogger", None)).unwrap().rows, [gone]);
+        // Its own tables aren't reached this way.
+        for own in ["notes", "kv_state", "_tasuke_audit"] {
+            assert!(m.table_rows(None, &TableLook { table: own.into(), limit: 1, ..TableLook::default() }).is_err());
+            assert!(m.delete_row(own, 1).is_err());
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

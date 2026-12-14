@@ -2067,6 +2067,8 @@ mod tests {
         client.reload_config().unwrap();
 
         let err = client.voice_speak("Hello OpenAI").unwrap_err().to_string();
+        // Without `pw-play` nothing ever called the server: let it go.
+        let _ = std::net::TcpStream::connect(addr);
         let _ = srv.join();
         // Either `pw-play` is absent in minimal test sandboxes or the 401 body is surfaced —
         // in neither case may VoiceSpeak silently report Ok(()).

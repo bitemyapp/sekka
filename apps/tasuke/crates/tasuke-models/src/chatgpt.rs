@@ -266,7 +266,7 @@ impl fmt::Display for SignInError {
                 f,
                 "signed in to ChatGPT, but ChatGPT plan usage wasn't enabled; allow plan usage when signing in, or connect an OpenAI API key instead"
             ),
-            SignInError::ReauthRequired(m) => write!(f, "ChatGPT session expired ({m}); sign in again in Models"),
+            SignInError::ReauthRequired(m) => write!(f, "ChatGPT session expired ({m}); sign in again in Settings"),
             SignInError::Network(m) => write!(f, "couldn't reach OpenAI authentication: {m}"),
             SignInError::Protocol(m) => write!(f, "unexpected OpenAI sign-in response: {m}"),
             SignInError::Storage(m) => write!(f, "couldn't save ChatGPT credentials: {m}"),

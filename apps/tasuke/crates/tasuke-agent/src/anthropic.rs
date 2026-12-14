@@ -34,11 +34,6 @@ fn falls_back(model: &str) -> bool {
 }
 
 /// The `anthropic-beta` header the request needs for model + enabled tools.
-#[cfg(test)]
-pub(crate) fn betas(model: &str) -> Option<&'static str> {
-    falls_back(model).then_some("server-side-fallback-2026-07-01")
-}
-
 pub(crate) fn betas_with_tools(
     model: &str,
     anthropic_tools: &AnthropicToolsConfig,
@@ -48,6 +43,9 @@ pub(crate) fn betas_with_tools(
     let mut list: Vec<&'static str> = Vec::new();
     if falls_back(model) {
         list.push("server-side-fallback-2026-07-01");
+    }
+    if adaptive(model) {
+        list.push("thinking-binding-controls-2026-08-01");
     }
     let built = provider_tools::anthropic_builtin_tools(model, anthropic_tools, (1440, 900), desktop_active, act);
     for b in built.betas {
@@ -127,8 +125,18 @@ pub(crate) fn body_with_tools(
         body.insert("mcp_servers".into(), Value::Array(built.mcp_servers));
     }
     if adaptive(model) {
-        // A readable summary for the folded "Thinking" line.
-        body.insert("thinking".into(), json!({"type": "adaptive", "display": "summarized"}));
+        // A readable summary for the folded "Thinking" line. Claude's earlier
+        // thinking holds only for the system prompt and tools it had then; a
+        // note or the prompt changed in the middle of a conversation costs it
+        // that thinking, where unset it could refuse the whole request.
+        body.insert(
+            "thinking".into(),
+            json!({
+                "type": "adaptive",
+                "display": "summarized",
+                "block_binding": {"prefix_mismatch_behavior": "drop_block"},
+            }),
+        );
     }
     if let Some(effort) = params.get("effort").and_then(Value::as_str) {
         body.insert("output_config".into(), json!({"effort": effort}));
@@ -443,7 +451,9 @@ mod tests {
         let b = body("claude-sonnet-5-5", &messages, &[schema()], Tokens(4096), &Map::new());
         assert_eq!(b["system"], "You are Tasuke.");
         assert_eq!(b["max_tokens"], 32_000, "room for thinking");
-        assert_eq!(b["thinking"], json!({"type": "adaptive", "display": "summarized"}));
+        assert_eq!(b["thinking"]["type"], "adaptive");
+        assert_eq!(b["thinking"]["display"], "summarized");
+        assert_eq!(b["thinking"]["block_binding"]["prefix_mismatch_behavior"], "drop_block");
         assert_eq!(b["fallbacks"], "default");
         let m = b["messages"].as_array().expect("messages");
         assert_eq!(m.len(), 3, "user, assistant, then the results and the screen as one user turn");
@@ -458,8 +468,11 @@ mod tests {
         assert!(b.get("temperature").is_none(), "sampling settings are refused on current models");
         let haiku = body("claude-haiku-5-5", &messages, &[], Tokens(4096), &Map::new());
         assert!(haiku.get("fallbacks").is_none());
-        assert_eq!(betas("claude-haiku-5-5"), None);
-        assert_eq!(betas("claude-opus-5-5"), Some("server-side-fallback-2026-07-01"));
+        let plain = AnthropicToolsConfig { web_search: false, web_fetch: false, ..AnthropicToolsConfig::default() };
+        let betas = |model: &str| betas_with_tools(model, &plain, false, true).unwrap_or_default();
+        assert_eq!(betas("claude-haiku-5-5"), "thinking-binding-controls-2026-08-01");
+        assert_eq!(betas("claude-opus-5-5"), "server-side-fallback-2026-07-01,thinking-binding-controls-2026-08-01");
+        assert_eq!(betas("claude-haiku-4-5"), "");
         assert!(body("claude-haiku-4-5", &messages, &[], Tokens(4096), &Map::new()).get("thinking").is_none());
     }
 

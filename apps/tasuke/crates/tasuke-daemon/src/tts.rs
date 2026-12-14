@@ -1273,11 +1273,11 @@ pub fn engine_statuses(cfg: &TtsConfig, paths: &Paths, check_keyring: bool) -> V
 fn missing_openai_key_message(paths: &Paths) -> String {
     if matches!(chatgpt::status(paths), ChatGptStatus::SignedIn { .. }) {
         "OpenAI Speech (/v1/audio/speech) requires an OpenAI Platform API key — ChatGPT subscription sign-in only \
-         covers GPT chat models. Add an OpenAI API key in Voice & HUD or Models (or run `tasuke account add openai`), \
+         covers GPT chat models. Add an OpenAI API key in Tasuke's Settings, under Voice (or run `tasuke account add openai`), \
          or choose a local voice engine (Kokoro, Pocket, Phonon, Qwen3, or Chatterbox)."
             .into()
     } else {
-        "OpenAI Speech requires an OpenAI Platform API key. Add one in Voice & HUD or Models (or run `tasuke account \
+        "OpenAI Speech requires an OpenAI Platform API key. Add one in Tasuke's Settings, under Voice (or run `tasuke account \
          add openai`), or choose a local voice engine (Kokoro, Pocket, Phonon, Qwen3, or Chatterbox)."
             .into()
     }

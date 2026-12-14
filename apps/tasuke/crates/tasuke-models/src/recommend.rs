@@ -35,6 +35,10 @@ use crate::units::{Bytes, ModelId, TokensPerSecond};
 pub const CLOSE: f64 = 0.05;
 /// Slower than this, a model isn't worth recommending.
 pub const MIN_USEFUL_DECODE: TokensPerSecond = TokensPerSecond(10.0);
+/// What a model that isn't wholly in a GPU's own memory must be estimated at
+/// to be put to someone as a match for a cloud account: a fix takes a few
+/// thousand tokens, so a minute or two of writing.
+pub const COMFORTABLE_DECODE: TokensPerSecond = TokensPerSecond(25.0);
 /// The share of faults a model must fix to lead the `fast` list.
 pub const FAST_FLOOR: f64 = 2.0 / 3.0;
 
@@ -155,6 +159,20 @@ pub fn fast_enough(entry: &Entry, fit: &Fit, hw: &Hardware, catalog: &Catalog) -
         Fit::Gpu { .. } => true,
         Fit::TooLarge { .. } => false,
         _ => fit::estimate_decode(entry, fit, hw, &catalog.reference).is_some_and(|s| s >= MIN_USEFUL_DECODE),
+    }
+}
+
+/// Whether a recommendation is worth putting to someone who could use a
+/// cloud account instead. On the processor it never is: it reads the long
+/// prompts an assistant works from slowly too, takes most of the memory and
+/// empties a laptop's battery.
+pub fn comfortable(rec: &Recommendation) -> bool {
+    match rec.fit {
+        Fit::Gpu { .. } => true,
+        Fit::Unified { .. } | Fit::GpuWithExpertOffload { .. } => {
+            rec.estimated_decode.is_some_and(|s| s >= COMFORTABLE_DECODE)
+        }
+        Fit::Cpu { .. } | Fit::TooLarge { .. } => false,
     }
 }
 
@@ -306,6 +324,17 @@ mod tests {
         assert!(recs.iter().all(|r| matches!(r.fit, Fit::Cpu { .. })), "{recs:?}");
         assert!(recs.iter().all(|r| r.estimated_decode.is_some_and(|s| s >= MIN_USEFUL_DECODE)), "{recs:?}");
         assert!(!recs.iter().any(|r| r.id.as_str() == "gemma-4-31b"));
+    }
+
+    #[test]
+    fn the_processor_is_never_a_match_for_an_account() {
+        let catalog = Catalog::load_default();
+        let recs = recommend(&machine("AMD Radeon 610M", None, 64), &catalog, Role::Assistant, &Preferences::default());
+        assert!(recs.iter().any(|r| r.estimated_decode.is_some_and(|s| s >= MIN_USEFUL_DECODE)));
+        assert!(!recs.iter().any(comfortable), "{recs:?}");
+        // A Strix Halo's 256 GB/s of shared memory is.
+        let halo = machine("AMD Radeon 8060S", Some(256.0), 128);
+        assert!(recommend(&halo, &catalog, Role::Assistant, &Preferences::default()).iter().any(comfortable));
     }
 
     #[test]

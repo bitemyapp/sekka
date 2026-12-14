@@ -25,6 +25,28 @@ fn every_fixture_in_night_and_day() {
     }
 }
 
+/// The first page in the smallest window, where the two choices stand one
+/// above the other or just fit, and while the browser is signing in.
+#[test]
+fn the_first_page_small_and_signing_in() {
+    for (theme, theme_name) in THEMES {
+        let app = Tasuke::fixture("first-run").expect("a fixture");
+        let mut h = Harness::with(app, Appearance { theme, ..Appearance::default() }, false);
+        let w = h.window();
+        h.resize(w, aizome_kit::layout::Size::new(760.0, 520.0));
+        assert_golden(&mut h, w, format!("tests/snapshots/first-run-small-{theme_name}.png"), 1.0);
+
+        // Still waiting: what a live sign-in says once the browser has opened.
+        let mut app = Tasuke::fixture("connect").expect("a fixture");
+        let c = app.connect.as_mut().expect("the sheet");
+        (c.provider, c.step) = (tasuke_models::CloudProvider::OpenAi, tasuke_window::app::ConnectStep::WaitingBrowser);
+        c.auth_url = Some("https://auth.openai.com/oauth/authorize?client_id=example".into());
+        let mut h = Harness::with(app, Appearance { theme, ..Appearance::default() }, false);
+        let w = h.window();
+        assert_golden(&mut h, w, format!("tests/snapshots/connect-waiting-{theme_name}.png"), 1.0);
+    }
+}
+
 /// The Compare page scrolled to the selected model's details: what can be
 /// done with it (download, use, connect its account) and its timing.
 #[test]
@@ -79,8 +101,8 @@ fn projects_page_in_night_and_day() {
     }
 }
 
-/// Scrolled Voice & HUD page showing the 3-tier speech engine picker, voice grid,
-/// and inline preview status, plus Pocket missing-engine callout.
+/// The Voice page scrolled to its speech: what it speaks with, its voice and
+/// the preview, then an engine that isn't there and why.
 #[test]
 fn voice_tts_section_in_night_and_day() {
     use tasuke_window::app::Msg;
@@ -107,7 +129,8 @@ fn voice_tts_section_in_night_and_day() {
     }
 }
 
-/// Tools & Permissions page (default permissions, built-in tools, and provider tools).
+/// The Permissions page: how conversations start, its own tools, then the
+/// cloud's, with a server added.
 #[test]
 fn tools_page_in_night_and_day() {
     use tasuke_window::app::{Msg, Page};
@@ -126,10 +149,67 @@ fn tools_page_in_night_and_day() {
         let w = h.window();
         h.send(Msg::Show(Page::Tools));
         assert_golden(&mut h, w, format!("tests/snapshots/tools-{theme_name}.png"), 1.0);
+
+        h.send(Msg::Fold("tools-mcp"));
+        h.scroll(w, aizome_kit::layout::Point::new(800.0, 400.0), aizome_kit::layout::Vec2::new(0.0, 8000.0));
+        h.settle(Duration::from_millis(200), |_| false);
+        assert_golden(&mut h, w, format!("tests/snapshots/tools-cloud-{theme_name}.png"), 1.0);
     }
 }
 
-/// Composer under-row with pinned Voice target (verifying zero horizontal overflow inside 720px).
+/// The Memory page with a note open to be changed, its backups unfolded,
+/// and a table as a backup has it.
+#[test]
+fn memory_being_changed_in_night_and_day() {
+    use tasuke_window::app::Msg;
+    use tasuke_window::memory::Act;
+    for (theme, theme_name) in THEMES {
+        let open = |name: &str| {
+            let app = Tasuke::fixture(name).expect("a fixture");
+            Harness::with(app, Appearance { theme, ..Appearance::default() }, false)
+        };
+        let mut h = open("memory");
+        let w = h.window();
+        h.send(Msg::Memory(Act::EditNote("m4".into())));
+        h.settle(Duration::from_millis(200), |_| false);
+        assert_golden(&mut h, w, format!("tests/snapshots/memory-edit-{theme_name}.png"), 1.0);
+
+        let mut h = open("memory");
+        let w = h.window();
+        h.send(Msg::Memory(Act::ClearState("wow".into(), "character".into())));
+        h.send(Msg::Fold("backups"));
+        h.scroll(w, aizome_kit::layout::Point::new(800.0, 400.0), aizome_kit::layout::Vec2::new(0.0, 4000.0));
+        h.settle(Duration::from_millis(200), |_| false);
+        assert_golden(&mut h, w, format!("tests/snapshots/memory-backups-{theme_name}.png"), 1.0);
+    }
+}
+
+/// The system prompt, the person's own and being written, then what Tasuke
+/// adds to it.
+#[test]
+fn a_prompt_of_ones_own_in_night_and_day() {
+    use aizome_kit::EditorAction;
+    use tasuke_window::app::Msg;
+    use tasuke_window::prompt::Act;
+    for (theme, theme_name) in THEMES {
+        let mut app = Tasuke::fixture("prompt").expect("a fixture");
+        app.prompt.own = Some("Answer in French.".into());
+        let mut h = Harness::with(app, Appearance { theme, ..Appearance::default() }, false);
+        let w = h.window();
+        h.send(Msg::Prompt(Act::UseBuiltIn));
+        h.send(Msg::Prompt(Act::Undo));
+        h.send(Msg::Prompt(Act::Write(EditorAction::Insert("Always say which model you are.\n\n".into()))));
+        h.send(Msg::Fold("prompt-added"));
+        h.settle(Duration::from_millis(200), |_| false);
+        assert_golden(&mut h, w, format!("tests/snapshots/prompt-own-{theme_name}.png"), 1.0);
+        h.scroll(w, aizome_kit::layout::Point::new(1166.0, 700.0), aizome_kit::layout::Vec2::new(0.0, 4000.0));
+        h.settle(Duration::from_millis(200), |_| false);
+        assert_golden(&mut h, w, format!("tests/snapshots/prompt-added-{theme_name}.png"), 1.0);
+    }
+}
+
+/// The composer of the conversation voice goes on in: all its controls in
+/// the reading column's width.
 #[test]
 fn composer_with_voice_target_in_night_and_day() {
     use tasuke_window::app::{Msg, Page};
@@ -146,7 +226,7 @@ fn composer_with_voice_target_in_night_and_day() {
 
 #[cfg(feature = "live")]
 #[test]
-fn jarvis_hud_expanded_in_night_and_day() {
+fn voice_overlay_in_night_and_day() {
     use aizome_kit::prelude::*;
     use tasuke_daemon::VoiceState;
     use tasuke_window::hud::{HUD_WIDTH, HudState, render_hud_card};
@@ -156,10 +236,10 @@ fn jarvis_hud_expanded_in_night_and_day() {
     impl Program for HudPreview {
         type Msg = ();
         fn info(&self) -> AppInfo {
-            AppInfo::new("org.sekka.TasukeHudTest", "Tasuke HUD", "Preview")
+            AppInfo::new("org.sekka.TasukeHudTest", "Tasuke", "Preview")
         }
         fn launched(&mut self, cx: &mut Cx<()>) {
-            cx.open_window(WindowSpec::new("Tasuke HUD").size(HUD_WIDTH, self.0.preferred_height()));
+            cx.open_window(WindowSpec::new("Tasuke").size(HUD_WIDTH, self.0.preferred_height()));
         }
         fn update(&mut self, _msg: (), _cx: &mut Cx<()>) {}
         fn view(&self, _window: WindowKey) -> Element<()> {
@@ -195,8 +275,23 @@ fn jarvis_hud_expanded_in_night_and_day() {
     }
 }
 
-/// Conversation view with 12 projects and the searchable MRU project picker
-/// open over the conversation header.
+/// What the composer's two controls open, over a conversation with a command
+/// waiting.
+#[test]
+fn composer_menus_in_night_and_day() {
+    use tasuke_window::app::{ComposerMenu, Msg};
+    for (theme, theme_name) in THEMES {
+        for (menu, name) in [(ComposerMenu::Mode, "mode"), (ComposerMenu::Reach, "reach")] {
+            let app = Tasuke::fixture("diagnose").expect("diagnose fixture");
+            let mut h = Harness::with(app, Appearance { theme, ..Appearance::default() }, false);
+            let w = h.window();
+            h.send(Msg::ComposerMenu(Some(menu)));
+            assert_golden(&mut h, w, format!("tests/snapshots/composer-{name}-{theme_name}.png"), 1.0);
+        }
+    }
+}
+
+/// A conversation with 12 projects and the palette of them open over it.
 #[test]
 fn project_picker_in_night_and_day() {
     use tasuke_window::app::{Msg, Page, ProjectItem, ProjectPathItem, ProjectPickerTarget};
@@ -209,7 +304,13 @@ fn project_picker_in_night_and_day() {
             ("hako", "Hako Files", "/home/alice/work/hako", Some("feat/picker"), 3 * 3_600_000),
             ("koe-voice", "Koe Voice", "/home/alice/work/koe", Some("main"), 7 * 3_600_000),
             ("aizome-kit", "Aizome Kit", "/home/alice/work/aizome-kit", Some("main"), 19 * 3_600_000),
-            ("quest-sync", "Quest Sync Addon", "/home/alice/.local/share/Steam/steamapps/compatdata/3008944542/pfx/drive_c/World of Warcraft/Interface/AddOns/QuestSync", Some("dev"), 28 * 3_600_000),
+            (
+                "quest-sync",
+                "Quest Sync Addon",
+                "/home/alice/.local/share/Steam/steamapps/compatdata/3008944542/pfx/drive_c/World of Warcraft/Interface/AddOns/QuestSync",
+                Some("dev"),
+                28 * 3_600_000,
+            ),
             ("billing-api", "Billing API", "/home/alice/work/billing-api", Some("release"), 48 * 3_600_000),
             ("edge-proxy", "Edge Proxy", "/home/alice/work/edge-proxy", Some("main"), 72 * 3_600_000),
             ("fleet-ops", "Fleet Ops", "/home/alice/work/fleet-ops", Some("ops"), 96 * 3_600_000),
@@ -221,11 +322,7 @@ fn project_picker_in_night_and_day() {
             app.projects.push(ProjectItem {
                 id: id.into(),
                 name: name.into(),
-                paths: vec![ProjectPathItem {
-                    path: path.into(),
-                    exists: true,
-                    git_branch: branch.map(str::to_owned),
-                }],
+                paths: vec![ProjectPathItem { path: path.into(), exists: true, git_branch: branch.map(str::to_owned) }],
                 description: format!("{name} workspace"),
                 last_used: now - age_ms,
             });
