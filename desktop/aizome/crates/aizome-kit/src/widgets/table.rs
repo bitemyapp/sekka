@@ -550,7 +550,9 @@ impl Widget for TableWidget {
     }
 
     fn hit_children(&self, pos: Point) -> bool {
-        !self.bars.hits_bar(pos)
+        // Rows scroll under the header: a control in one is out of sight
+        // there, and the header's clicks are the header's.
+        pos.y >= self.header() && !self.bars.hits_bar(pos)
     }
 
     fn hover_paints(&self) -> bool {
@@ -647,7 +649,9 @@ impl Widget for TableWidget {
                 Status::Handled
             }
             Event::PointerUp { pos, .. } if cx.state::<TableState>().resizing.is_some() => {
-                let near = self.edge_at(*pos, scroll_x);
+                // Something over the table may have the pointer by now (a
+                // divider's band beside it).
+                let near = if cx.is_hovered() { self.edge_at(*pos, scroll_x) } else { None };
                 let st = cx.state::<TableState>();
                 st.resizing = None;
                 st.near_edge = near;

@@ -187,19 +187,23 @@ impl ScrollMetrics {
 
     /// Click/drag hit strip for `axis`, flush to the viewport's trailing edge.
     pub fn hit_rect(&self, axis: ScrollAxis) -> Option<Rect> {
-        let (track, _) = self.bar(axis, true)?;
-        Some(match axis {
-            ScrollAxis::Vertical => Rect::new(track.x0 - HIT_PAD, track.y0, self.viewport.x1, track.y1),
-            ScrollAxis::Horizontal => Rect::new(track.x0, track.y0 - HIT_PAD, track.x1, self.viewport.y1),
-        })
+        self.strip(axis, HIT_PAD)
     }
 
     /// Hover-reveal strip for `axis`, flush to the viewport's trailing edge.
     pub fn hover_rect(&self, axis: ScrollAxis) -> Option<Rect> {
+        self.strip(axis, HOVER_PAD)
+    }
+
+    /// The wide track of `axis` with `pad` more inward, out to the
+    /// viewport's trailing edge. It stays in the viewport however small
+    /// that is: past it is something else's (a table's header).
+    fn strip(&self, axis: ScrollAxis, pad: f64) -> Option<Rect> {
         let (track, _) = self.bar(axis, true)?;
+        let vp = self.viewport;
         Some(match axis {
-            ScrollAxis::Vertical => Rect::new(track.x0 - HOVER_PAD, track.y0, self.viewport.x1, track.y1),
-            ScrollAxis::Horizontal => Rect::new(track.x0, track.y0 - HOVER_PAD, track.x1, self.viewport.y1),
+            ScrollAxis::Vertical => Rect::new((track.x0 - pad).max(vp.x0), track.y0, vp.x1, track.y1),
+            ScrollAxis::Horizontal => Rect::new(track.x0, (track.y0 - pad).max(vp.y0), track.x1, vp.y1),
         })
     }
 
