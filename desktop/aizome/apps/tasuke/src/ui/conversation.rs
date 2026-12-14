@@ -8,21 +8,20 @@ use aizome_kit::prelude::*;
 use aizome_kit::widgets::layout::{column as column_of, row as row_of};
 use aizome_kit::{column, row, stack};
 
-use super::cards::{self, Strand};
+use super::cards;
 use super::projects::selector_trigger;
 use super::{READING, cloth};
 use crate::app::{ComposerMenu, ConvId, Conversation, ModelState, Msg, Page, ProjectPickerTarget, Tasuke};
 use crate::fold::{self, Row};
 use crate::markdown::view::{self as md, Look};
-use crate::transcript::{Body, Millis};
+use crate::transcript::Body;
 use crate::widgets::composer::composer;
 use crate::widgets::follow::follow_scroll;
 use crate::widgets::prose::prose;
 use crate::widgets::tap::tap;
-use crate::widgets::thread::{self, GUTTER, Knot, Margin};
 
 /// Answers' text size.
-pub(crate) const ANSWER: f64 = 14.5;
+pub(crate) const ANSWER: f64 = 14.0;
 /// The room either side of what's read.
 const SIDE: f64 = 32.0;
 
@@ -200,132 +199,68 @@ pub(crate) fn state_glyph(s: ModelState) -> (Icon, Role) {
 
 // The transcript.
 
-/// Something in the transcript: what the person asked, or a row of the
-/// turn that answered it.
-enum Part {
-    Asked(Element<Msg>),
-    Told(Strand),
-}
-
-/// Room above a row: questions well apart, blocks apart, steps together
-/// (their lines have room of their own).
+/// Room above a row: messages apart, steps together.
 fn gap(prev: Option<&Body>, this: &Body) -> f64 {
+    // A card (a call that asked) and a picture stand apart; steps don't.
     let step = |b: &Body| match b {
-        Body::Tool(t) => !t.gate.as_ref().is_some_and(|g| g.is_pending()) && t.call.name != "screenshot",
+        Body::Tool(t) => t.gate.is_none() && t.call.name != "screenshot",
         Body::Reasoning(_) | Body::Notice { .. } => true,
         _ => false,
     };
     match (prev, this) {
         (None, _) => 0.0,
-        (_, Body::User { .. }) => 30.0,
-        (Some(p), t) if step(p) && step(t) => 0.0,
-        (Some(Body::User { .. }), t) if step(t) => 12.0,
-        (Some(Body::User { .. }), _) => 16.0,
-        (Some(p), t) if step(p) || step(t) => 10.0,
+        (_, Body::User { .. }) => 28.0,
+        (Some(Body::User { .. }), _) => 18.0,
+        (Some(p), t) if step(p) && step(t) => 4.0,
         _ => 14.0,
     }
 }
 
-/// What was asked, as the heading of what follows: large when it's short,
-/// at reading size when it's a letter.
-fn asked(app: &Tasuke, words: &str, at: Millis, first: bool) -> Element<Msg> {
-    let short = words.chars().count() <= 140 && !words.trim().contains('\n');
-    let (size, weight) = if short { (19.0, 650.0) } else { (ANSWER, 500.0) };
-    let line =
-        row![
-            prose([(Span::new(words.to_owned()).weight(weight), None)])
-                .font(FontSpec::ui(size))
-                .line_height(if short { 1.35 } else { 1.5 }),
-            container(text(app.clock().brief(at)).mono().size(11.0).role(Role::Text3)).padding([
-                if short { 7.0 } else { 4.0 },
-                0.0,
-                0.0,
-                0.0
-            ]),
-        ]
-        .spacing(20.0)
-        .align(Align::Start)
-        .width(Fill);
-    if first { line.into() } else { column![divider().edge(Edge::Line), line].spacing(24.0).width(Fill).into() }
-}
-
 fn transcript(app: &Tasuke, c: &Conversation) -> Element<Msg> {
     let items = &c.transcript.items;
+    let rows = fold::rows(items);
     let answer = look(Role::Text, ANSWER);
-    let mut parts: Vec<(u64, f64, Part)> = Vec::with_capacity(items.len() + 1);
+    let mut children: Vec<Element<Msg>> = Vec::with_capacity(rows.len() + 1);
     let mut prev: Option<&Body> = None;
-    for r in &fold::rows(items) {
-        match r {
+    for r in &rows {
+        let (first, el, key) = match r {
             Row::Item(i) => {
                 let item = &items[*i];
-                let part = match &item.body {
-                    Body::User { text, at } => Part::Asked(asked(app, text, *at, *i == 0)),
-                    _ => Part::Told(told(app, c, *i, &answer)),
-                };
-                parts.push((item.id, gap(prev, &item.body), part));
-                prev = Some(&item.body);
+                (&item.body, item_view(app, c, *i, &answer), item.id)
             }
             Row::Looked(run) => {
-                let g = gap(prev, &items[run.items[0]].body);
-                for (n, (key, strand)) in cards::looked(c, run).into_iter().enumerate() {
-                    parts.push((key, if n == 0 { g } else { 0.0 }, Part::Told(strand)));
-                }
-                prev = run.items.last().map(|&i| &items[i].body);
-            }
-        }
-    }
-    let sewing = c.is_busy() && !c.needs_you();
-    let last = parts.len().wrapping_sub(1);
-    let told: Vec<bool> = parts.iter().map(|(_, _, p)| matches!(p, Part::Told(_))).collect();
-    let mut rows: Vec<Element<Msg>> = Vec::with_capacity(parts.len() + 1);
-    for (i, (key, g, part)) in parts.into_iter().enumerate() {
-        let (m, body) = match part {
-            Part::Asked(e) => (None, e),
-            Part::Told(s) => {
-                let above = i > 0 && told[i - 1];
-                let below = told.get(i + 1).copied().unwrap_or(false) || i == last && sewing;
-                (Some(Margin { knot: s.knot, at: g + s.at, above, below, sewing: false }), s.body)
+                let first = &items[run.items[0]].body;
+                (first, cards::looked(c, run), run.key)
             }
         };
-        rows.push(beside(m, g, body).key(key));
+        let g = gap(prev, first);
+        prev = Some(match r {
+            Row::Item(i) => &items[*i].body,
+            Row::Looked(run) => &items[*run.items.last().expect("a run has items")].body,
+        });
+        children.push(container(el).padding([g, 0.0, 0.0, 0.0]).width(Fill).key(key).into());
     }
-    if sewing {
-        let m = Margin {
-            knot: Knot::None,
-            at: 2.0,
-            above: told.last().copied().unwrap_or(false),
-            below: false,
-            sewing: true,
-        };
-        let words = text(working(app, c)).size(12.5).role(Role::Text3);
-        let body = container(words).padding([8.0, 0.0, 0.0, 0.0]).height(46.0);
-        rows.push(beside(Some(m), 0.0, body.into()).key("sewing"));
+    if let Some(w) = working(app, c) {
+        children.push(container(w).padding([12.0, 0.0, 0.0, 0.0]).key("working").into());
     }
     let id = c.id;
-    // The thread's margin hangs left of what's read, so a question, its
-    // answer and the composer under them all start at one edge.
-    let content = container(column_of(rows).max_width(READING + GUTTER))
+    let content = container(column_of(children).max_width(READING))
         .align_x(Align::Center)
-        .padding([30.0, SIDE, 34.0, SIDE - GUTTER])
+        .padding([24.0, 32.0, 28.0, 32.0])
         .width(Fill);
     let scroller: Element<Msg> =
         follow_scroll(content).scroll_to_end(c.sent).restore(c.reading).on_read(move |r| Msg::Read(id, r)).into();
     scroller.key(("transcript", id.0))
 }
 
-/// A row with its margin, `g` under the row above.
-fn beside(m: Option<Margin>, g: f64, body: Element<Msg>) -> Element<Msg> {
-    let left = match m {
-        Some(m) => thread::margin(m),
-        None => container(space(0.0)).width(GUTTER).into(),
-    };
-    row![left, container(body).padding([g, 0.0, 0.0, 0.0]).width(Fill)].align(Align::Start).width(Fill).into()
-}
-
-/// What to say at the thread's loose end, when the row above doesn't say
-/// what's going on.
-fn working(app: &Tasuke, c: &Conversation) -> &'static str {
-    let said = match c.transcript.items.last().map(|i| &i.body) {
+/// While a turn runs with nothing showing it yet: what it's doing.
+fn working(app: &Tasuke, c: &Conversation) -> Option<Element<Msg>> {
+    c.turn.as_ref()?;
+    if c.needs_you() {
+        return None;
+    }
+    let last = c.transcript.items.last().map(|i| &i.body);
+    let streaming = match last {
         Some(Body::Answer(a)) => a.open,
         Some(Body::Reasoning(r)) => r.ended.is_none(),
         Some(Body::Tool(t)) => t.state.is_open(),
@@ -333,38 +268,46 @@ fn working(app: &Tasuke, c: &Conversation) -> &'static str {
         Some(Body::Notice { text, .. }) => text.ends_with('…'),
         _ => false,
     };
-    match app.chip.state {
-        _ if said => "",
-        ModelState::Loading => "Waking the model…",
-        _ => "Working…",
+    if streaming {
+        return None;
     }
+    let words = if app.chip.state == ModelState::Loading { "Waking the model…" } else { "Working…" };
+    Some(
+        row![icon(Icon::Hourglass).size(14.0).role(Role::Accent), text(words).size(12.5).role(Role::Text3)]
+            .spacing(8.0)
+            .into(),
+    )
 }
 
-fn told(app: &Tasuke, c: &Conversation, index: usize, answer: &Look<Msg>) -> Strand {
+fn item_view(app: &Tasuke, c: &Conversation, index: usize, answer: &Look<Msg>) -> Element<Msg> {
     let items = &c.transcript.items;
     let item = &items[index];
-    let next = items.get(index + 1).map(|i| &i.body);
     match &item.body {
-        Body::User { .. } => unreachable!("what was asked isn't a row of the turn"),
+        Body::User { text, .. } => container(
+            prose([(Span::new(text.clone()).weight(600.0), None)]).font(FontSpec::ui(ANSWER)).line_height(1.4),
+        )
+        .edges(Edge::Line2, Sides::LEFT)
+        .padding([2.0, 0.0, 2.0, 12.0])
+        .width(Fill)
+        .into(),
+        // Copy is offered on a turn's last answer, once the turn is over:
+        // what the model says between steps is narration.
+        Body::Answer(a)
+            if a.open
+                || c.is_busy() && index + 1 == items.len()
+                || items.get(index + 1).is_some_and(|n| !matches!(n.body, Body::User { .. })) =>
+        {
+            md::doc(&a.doc, answer)
+        }
         Body::Answer(a) => {
-            // What the model says between steps is narration; the answer
-            // is what a turn ends on, and can be copied once it's over.
-            let narration = next.is_some_and(|n| !matches!(n, Body::User { .. }));
-            let doc = md::doc(&a.doc, answer);
-            let over = !narration && !a.open && !(c.is_busy() && next.is_none());
-            let body = if over {
-                let copy =
-                    icon_button(Icon::Copy).on_press(Msg::Copy(a.text.clone())).tooltip("Copy the answer as Markdown");
-                column![doc, row![spacer(), copy]].spacing(2.0).width(Fill).into()
-            } else {
-                doc
-            };
-            Strand { knot: if narration { Knot::Small } else { Knot::Answer }, at: 15.5, body }
+            let copy =
+                icon_button(Icon::Copy).on_press(Msg::Copy(a.text.clone())).tooltip("Copy the answer as Markdown");
+            column![md::doc(&a.doc, answer), row![spacer(), copy]].spacing(2.0).width(Fill).into()
         }
         Body::Reasoning(r) => cards::reasoning(c, item.id, r),
         Body::Tool(t) => cards::tool(app, c, item.id, t),
         Body::Notice { level, text } => {
-            let now = match next {
+            let now = match items.get(index + 1).map(|i| &i.body) {
                 Some(Body::Error { .. }) => cards::NoticeNow::Failed,
                 None if c.is_busy() => cards::NoticeNow::Going,
                 _ => cards::NoticeNow::Over,

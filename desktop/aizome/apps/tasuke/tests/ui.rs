@@ -1214,6 +1214,22 @@ fn what_a_backup_has_opens_where_it_is_now() {
     assert!(h.find_id(w, "memory-edit").is_some(), "it's open to be changed: {:?}", h.texts(w));
 }
 
+/// A run of looks opens to one line for each, and not its first one's
+/// output as well: that opens by itself.
+#[test]
+fn opening_a_run_of_looks_leaves_each_look_shut() {
+    let mut h = harness("checkup");
+    let w = h.window();
+    let id = current(&h);
+    let texts = h.texts(w);
+    let line = texts.iter().find(|t| t.starts_with("Looked at 11 things")).expect("a run of looks");
+    assert!(h.click_text(w, line));
+    assert!(h.texts(w).len() > texts.len());
+    let c = h.program().conversation(id).unwrap();
+    assert_eq!(c.open.len(), 1, "the run opened");
+    assert!(!c.transcript.items.iter().any(|i| c.open.contains(&i.id)), "and a look with it");
+}
+
 /// The composer's two menus close for a press anywhere else in the window,
 /// and one gives way to the other.
 #[test]

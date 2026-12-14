@@ -5,4 +5,3 @@ pub mod follow;
 pub mod halves;
 pub mod prose;
 pub mod tap;
-pub mod thread;
