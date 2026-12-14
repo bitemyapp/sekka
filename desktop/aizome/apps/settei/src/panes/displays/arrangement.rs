@@ -401,7 +401,7 @@ impl Widget for Arrangement {
             Event::PointerUp { button: PointerButton::Left, .. } | Event::PointerCancel => {
                 let Some(d) = cx.state::<State>().drag.take() else { return Status::Ignored };
                 cx.release_pointer();
-                cx.set_cursor(Cursor::Grab);
+                cx.reset_cursor();
                 cx.invalidate();
                 if d.moved && matches!(event, Event::PointerUp { .. }) {
                     let (x, y) = d.fit.to_layout(d.at);

@@ -303,7 +303,7 @@ impl Widget for PlaceList {
                     if to != d.from && matches!(event, Event::PointerUp { .. }) {
                         emit(cx, &self.on_move, (d.from, to));
                     }
-                    cx.set_cursor(Cursor::Default);
+                    cx.reset_cursor();
                     cx.relayout();
                     cx.invalidate();
                 }

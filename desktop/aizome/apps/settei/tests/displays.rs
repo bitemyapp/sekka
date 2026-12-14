@@ -54,6 +54,26 @@ fn dragging_a_display_puts_it_beside_the_other() {
     h.save_png(w, common::shots_dir().join("displays-dragged.png"), 1.0);
 }
 
+#[test]
+fn a_display_let_go_elsewhere_leaves_no_grab_cursor() {
+    use aizome_kit::sidestep_ui::Cursor;
+
+    let (mut h, _) = common::open("displays-cursor", "displays");
+    let w = h.window();
+    settle(&mut h, |h| has(h, "Use as"));
+    let area = h.find_id(w, "entry:displays.arrangement").expect("the arrangement");
+    let from = Point::new(area.x0 + area.width() * 0.33, area.y0 + area.height() * 0.6);
+    let sidebar = Point::new(60.0, 300.0);
+    let cursor = |h: &aizome_kit::testing::Harness<settei::Settei>| h.platform.cursors.values().copied().last();
+    h.move_to(w, from);
+    assert_eq!(cursor(&h), Some(Cursor::Grab));
+    h.press(w, from, PointerButton::Left, 1);
+    h.move_to(w, Point::new(from.x + 12.0, from.y));
+    h.move_to(w, sidebar);
+    h.release(w, sidebar, PointerButton::Left);
+    assert_eq!(cursor(&h), Some(Cursor::Default));
+}
+
 /// Let background work (sample tasks, the sample compositor) come back:
 /// flush the window until `until` holds, up to two seconds.
 fn settle(

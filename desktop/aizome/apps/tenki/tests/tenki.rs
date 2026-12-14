@@ -200,6 +200,22 @@ fn dragging_reorders_places() {
 }
 
 #[test]
+fn a_place_let_go_over_the_search_field_shows_its_cursor() {
+    use aizome_kit::sidestep_ui::Cursor;
+
+    let r = recorded();
+    let mut h = launch(&r, Some(three_places("drag-cursor")), ThemeChoice::Night);
+    let w = h.window();
+    let from = h.find(w, "Reykjavík").expect("Reykjavík's row").center();
+    let field = h.find_id(w, "search").expect("the search field").center();
+    h.press(w, from, PointerButton::Left, 1);
+    h.move_to(w, field);
+    assert_eq!(h.platform.cursors.values().copied().last(), Some(Cursor::Grabbing));
+    h.release(w, field, PointerButton::Left);
+    assert_eq!(h.platform.cursors.values().copied().last(), Some(Cursor::Text));
+}
+
+#[test]
 fn the_keyboard_chooses_moves_and_removes() {
     let r = recorded();
     let mut h = launch(&r, Some(three_places("keys")), ThemeChoice::Night);
