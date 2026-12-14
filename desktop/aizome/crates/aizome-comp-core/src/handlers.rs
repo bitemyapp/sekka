@@ -321,7 +321,10 @@ impl PointerConstraintsHandler for State {
     fn new_constraint(&mut self, surface: &WlSurface, pointer: &PointerHandle<Self>) {
         // Asked for anew: a reset no longer holds it off.
         crate::recovery::constraint_requested(&mut self.az, surface);
-        if pointer.current_focus().is_some_and(|f| f.is_wl_surface(surface)) {
+        if crate::recovery::may_constrain(&self.az, surface)
+            && pointer.current_focus().is_some_and(|f| f.is_wl_surface(surface))
+            && self.pointer_in_constraint(surface, pointer)
+        {
             with_pointer_constraint(surface, pointer, |c| {
                 if let Some(c) = c {
                     c.activate();
@@ -438,25 +441,30 @@ impl smithay::wayland::xdg_system_bell::XdgSystemBellHandler for State {
 
 impl crate::state::Aizome {
     /// Where a surface's origin is in the global layout (windows, X11
-    /// override-redirect windows, and layer surfaces).
+    /// override-redirect windows, and layer surfaces, including subsurface
+    /// offsets).
     pub fn surface_origin(&self, surface: &WlSurface) -> Option<Point<f64, Logical>> {
+        let mut offset = Point::<i32, Logical>::from((0, 0));
         let mut root = surface.clone();
         while let Some(p) = get_parent(&root) {
+            offset += with_states(&root, |s| {
+                s.cached_state.get::<smithay::wayland::compositor::SubsurfaceCachedState>().current().location
+            });
             root = p;
         }
         if let Some(id) = self.window_for_surface(&root) {
             let m = self.windows.get(&id)?;
             let (rect, geo) = (m.view.rect, m.window.geometry());
-            return Some(Point::from(((rect.x - geo.loc.x) as f64, (rect.y - geo.loc.y) as f64)));
+            return Some(Point::from(((rect.x - geo.loc.x + offset.x) as f64, (rect.y - geo.loc.y + offset.y) as f64)));
         }
         if let Some(x11) = self.x11_override_redirect.iter().find(|w| w.wl_surface().as_ref() == Some(&root)) {
-            return Some(x11.last_configure().loc.to_f64());
+            return Some((x11.last_configure().loc + offset).to_f64());
         }
         for o in &self.outputs {
             let map = smithay::desktop::layer_map_for_output(o);
             if let Some(l) = map.layer_for_surface(&root, smithay::desktop::WindowSurfaceType::TOPLEVEL) {
                 let g = map.layer_geometry(l)?;
-                return Some((g.loc + o.current_location()).to_f64());
+                return Some((g.loc + o.current_location() + offset).to_f64());
             }
         }
         None

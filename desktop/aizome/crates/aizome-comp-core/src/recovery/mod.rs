@@ -784,10 +784,11 @@ pub fn constraint_requested(az: &mut crate::state::Aizome, surface: &WlSurface) 
     }
 }
 
-/// Whether a surface's pointer constraint may come on (not after Reset
-/// Input, until the surface is clicked or asks for a new one).
+/// Whether a surface's pointer constraint may come on (not while the session
+/// is locked, and not after Reset Input until the surface is clicked or asks
+/// for a new one).
 pub fn may_constrain(az: &crate::state::Aizome, surface: &WlSurface) -> bool {
-    az.recovery.unconstrained.as_ref() != Some(surface)
+    !az.lock.is_locked() && az.recovery.unconstrained.as_ref() != Some(surface)
 }
 
 /// A button: true when the overlay took it (a press while open, or the
