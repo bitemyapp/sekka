@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use aizome_config::Settings;
 use aizome_theme::Palette;
 use smithay::desktop::utils::output_update;
-use smithay::desktop::{PopupManager, Window, layer_map_for_output};
+use smithay::desktop::{LayerSurface, PopupManager, Window, layer_map_for_output};
 use smithay::input::keyboard::{Keycode, XkbConfig};
 use smithay::input::pointer::CursorImageStatus;
 use smithay::input::{Seat, SeatState};
@@ -347,6 +347,26 @@ pub struct State {
     pub lg: LogicHost,
 }
 
+/// Scope for [`Aizome::visit_surfaces`].
+#[derive(Clone, Copy)]
+pub enum SurfaceScope<'a> {
+    AllOutputs,
+    ForOutput(&'a Output),
+}
+
+/// Every client surface category tracked by the compositor. Match exhaustively
+/// (no wildcards) so adding a new surface kind triggers a compile error at
+/// every post-frame, pacing, and output teardown consumer.
+pub enum SurfaceEntry<'a> {
+    Window(&'a Mapped),
+    Layer(&'a LayerSurface),
+    X11OverrideRedirect(&'a X11Surface),
+    Lock(&'a Output, &'a LockSurface),
+    Cursor(&'a WlSurface),
+    DndIcon(&'a WlSurface),
+    Unmapped(&'a Unmapped),
+}
+
 // Protocol states live here to keep their globals alive; not all are read.
 #[allow(dead_code)]
 pub struct Aizome {
@@ -389,7 +409,7 @@ pub struct Aizome {
     pub xwayland_keyboard_grab: XWaylandKeyboardGrabState,
     pub xwayland: crate::xwayland::XWaylandManager,
     /// Override-redirect X11 windows (menus, tooltips, popups), bottom-to-top.
-    pub x11_override_redirect: Vec<X11Surface>,
+    pub x11_override_redirect: Vec<crate::xwayland::OverrideRedirect>,
     pub cursor_shape: CursorShapeManagerState,
     pub single_pixel: SinglePixelBufferState,
     pub text_input: TextInputManagerState,
@@ -914,7 +934,7 @@ impl State {
             self.unmap_window(id);
         }
         self.az.unmapped.retain(|u| u.window.toplevel().is_some_and(|t| t.alive()));
-        self.az.x11_override_redirect.retain(|w| w.alive());
+        crate::xwayland::reap_dead_override_redirects(self);
     }
 
     /// Takes in what the logic says about the windows: each one's place
@@ -1223,10 +1243,56 @@ impl Aizome {
     /// Updates `wl_surface.enter` / `leave` for all mapped X11 override-redirect
     /// windows from their exact global render origins.
     pub fn refresh_override_redirect_outputs(&self) {
-        for x11 in &self.x11_override_redirect {
-            if let Some(wl) = x11.wl_surface() {
-                self.update_surface_tree_outputs(&wl, x11.last_configure().loc, true);
+        for or in &self.x11_override_redirect {
+            if let Some(wl) = or.wl_surface() {
+                self.update_surface_tree_outputs(&wl, or.surface.last_configure().loc, true);
             }
+        }
+    }
+
+    /// Visits every client surface category tracked by the compositor so
+    /// post-frame, pacing, and output teardown loops share one canonical
+    /// enumeration (exhaustive `match` on [`SurfaceEntry`] makes forgetting a
+    /// surface kind a compile-time error).
+    pub fn visit_surfaces(&self, scope: SurfaceScope<'_>, mut f: impl FnMut(SurfaceEntry<'_>)) {
+        for m in self.windows.values() {
+            f(SurfaceEntry::Window(m));
+        }
+        for or in &self.x11_override_redirect {
+            f(SurfaceEntry::X11OverrideRedirect(&or.surface));
+        }
+        match scope {
+            SurfaceScope::ForOutput(output) => {
+                let map = layer_map_for_output(output);
+                for layer in map.layers() {
+                    f(SurfaceEntry::Layer(layer));
+                }
+                drop(map);
+                if let Some(lock) = self.out.get(output).and_then(|o| o.lock_surface.as_ref()) {
+                    f(SurfaceEntry::Lock(output, lock));
+                }
+            }
+            SurfaceScope::AllOutputs => {
+                for output in &self.outputs {
+                    let map = layer_map_for_output(output);
+                    for layer in map.layers() {
+                        f(SurfaceEntry::Layer(layer));
+                    }
+                    drop(map);
+                    if let Some(lock) = self.out.get(output).and_then(|o| o.lock_surface.as_ref()) {
+                        f(SurfaceEntry::Lock(output, lock));
+                    }
+                }
+            }
+        }
+        if let CursorImageStatus::Surface(s) = &self.cursor_status {
+            f(SurfaceEntry::Cursor(s));
+        }
+        if let Some(icon) = &self.dnd_icon {
+            f(SurfaceEntry::DndIcon(icon));
+        }
+        for u in &self.unmapped {
+            f(SurfaceEntry::Unmapped(u));
         }
     }
 

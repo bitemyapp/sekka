@@ -200,7 +200,7 @@ pub fn surface_at(st: &mut State, pos: Point<f64, Logical>) -> Option<SurfaceAt>
         return Some(u);
     }
     if let Some((f, o)) = crate::xwayland::override_redirect_under(st, pos) {
-        return Some((f, o, Owner::Layer));
+        return Some((f, o, Owner::OverrideRedirect));
     }
     if let Some(u) = crate::input::layer_under(&output, &[Layer::Top], pos, out_loc) {
         return Some(u);

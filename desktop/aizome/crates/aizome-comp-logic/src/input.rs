@@ -532,10 +532,12 @@ impl InputExt for State {
         }
         // X11 override-redirect windows (menus, tooltips, popups) sit below
         // shell overlays, Wayland popups, and Overlay-layer surfaces, above windows.
-        if !self.lg.r().overlays.covers_desktop(&output)
+        let sliding = self.lg.r().anims.desk_on(&output.name()).is_some();
+        if !sliding
+            && !self.lg.r().overlays.covers_desktop(&output)
             && let Some((f, o)) = aizome_comp_core::xwayland::override_redirect_under(self, pos)
         {
-            return Under::Surface(f, o, Owner::Layer);
+            return Under::Surface(f, o, Owner::OverrideRedirect);
         }
         let l = self.lg.r();
         let shown = l.wm.shown_stacking();

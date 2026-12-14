@@ -173,9 +173,9 @@ pub fn popup_items(az: &Aizome, output: &Output, scale: f64, skip_windows: bool,
 /// rendered above windows/popups and below drag icons and recovery overlays.
 pub fn x11_override_redirect_items(az: &Aizome, output: &Output, scale: f64, out: &mut Scene) {
     let geo = az.output_geometry(output);
-    for x11 in az.x11_override_redirect.iter().rev() {
-        let Some(surface) = x11.wl_surface() else { continue };
-        let wgeo = x11.last_configure();
+    for or in az.x11_override_redirect.iter().rev() {
+        let Some(surface) = or.wl_surface() else { continue };
+        let wgeo = or.surface.last_configure();
         if !wgeo.overlaps(geo) {
             continue;
         }

@@ -42,6 +42,7 @@ pub const BTN_MIDDLE: u32 = 0x112;
 pub enum Owner {
     Window(WinId),
     Layer,
+    OverrideRedirect,
     Lock,
 }
 

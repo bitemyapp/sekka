@@ -12,13 +12,11 @@ use smithay::backend::allocator::dmabuf::Dmabuf;
 use smithay::backend::renderer::damage::OutputDamageTracker;
 use smithay::backend::renderer::element::RenderElementStates;
 use smithay::backend::renderer::{Bind, ExportMem, ImportAll, ImportMem, Offscreen, Renderer};
-use smithay::desktop::layer_map_for_output;
 use smithay::desktop::utils::{
     OutputPresentationFeedback, send_frames_surface_tree, surface_presentation_feedback_flags_from_states,
     surface_primary_scanout_output, take_presentation_feedback_surface_tree, update_surface_primary_scanout_output,
     with_surfaces_surface_tree,
 };
-use smithay::input::pointer::CursorImageStatus;
 use smithay::output::Output;
 use smithay::reexports::wayland_protocols::wp::presentation_time::server::wp_presentation_feedback;
 use smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer;
@@ -27,7 +25,7 @@ use smithay::utils::{Buffer as BufferCoords, Rectangle, Size, Transform};
 
 use crate::render::{OutputElement, scene_elements};
 use crate::scene::Scene;
-use crate::state::Aizome;
+use crate::state::{Aizome, SurfaceEntry, SurfaceScope};
 
 pub enum Backend {
     Headless(headless::Headless),
@@ -340,24 +338,22 @@ pub fn post_frame(az: &mut Aizome, output: &Output, frame: &Frame, presented: bo
 
 fn update_primary_outputs(az: &Aizome, output: &Output, states: &RenderElementStates) {
     let compare = smithay::backend::renderer::element::default_primary_scanout_output_compare;
-    for m in az.windows.values() {
-        m.window.with_surfaces(|surface, data| {
+    az.visit_surfaces(SurfaceScope::ForOutput(output), |entry| match entry {
+        SurfaceEntry::Window(m) => m.window.with_surfaces(|surface, data| {
             update_surface_primary_scanout_output(surface, output, data, None, states, compare);
-        });
-    }
-    let map = layer_map_for_output(output);
-    for layer in map.layers() {
-        layer.with_surfaces(|surface, data| {
+        }),
+        SurfaceEntry::Layer(layer) => layer.with_surfaces(|surface, data| {
             update_surface_primary_scanout_output(surface, output, data, None, states, compare);
-        });
-    }
-    for x11 in &az.x11_override_redirect {
-        if let Some(surface) = x11.wl_surface() {
-            with_surfaces_surface_tree(&surface, |surface, data| {
-                update_surface_primary_scanout_output(surface, output, data, None, states, compare);
-            });
+        }),
+        SurfaceEntry::X11OverrideRedirect(x11) => {
+            if let Some(surface) = x11.wl_surface() {
+                with_surfaces_surface_tree(&surface, |surface, data| {
+                    update_surface_primary_scanout_output(surface, output, data, None, states, compare);
+                });
+            }
         }
-    }
+        SurfaceEntry::Lock(_, _) | SurfaceEntry::Cursor(_) | SurfaceEntry::DndIcon(_) | SurfaceEntry::Unmapped(_) => {}
+    });
 }
 
 /// Frame callbacks for everything visible on an output (and, now and
@@ -368,61 +364,62 @@ pub fn send_frames(az: &Aizome, output: &Output) {
     // The render states account for occlusion, subsurfaces, thumbnails and
     // other outputs. A logically shown window may be fully covered by a
     // fullscreen client, as may the shell's top/background layers.
-    for m in az.windows.values() {
-        m.window.send_frame(output, time, throttle, surface_primary_scanout_output);
-    }
-    let map = layer_map_for_output(output);
-    for layer in map.layers() {
-        layer.send_frame(output, time, throttle, surface_primary_scanout_output);
-    }
-    drop(map);
-    for x11 in &az.x11_override_redirect {
-        if let Some(surface) = x11.wl_surface() {
-            send_frames_surface_tree(&surface, output, time, throttle, surface_primary_scanout_output);
+    az.visit_surfaces(SurfaceScope::ForOutput(output), |entry| match entry {
+        SurfaceEntry::Window(m) => {
+            m.window.send_frame(output, time, throttle, surface_primary_scanout_output);
         }
-    }
-    if let Some(lock) = az.out.get(output).and_then(|o| o.lock_surface.as_ref()) {
-        send_frames_surface_tree(lock.wl_surface(), output, time, throttle, |_, _| Some(output.clone()));
-    }
-    if let CursorImageStatus::Surface(s) = &az.cursor_status {
-        send_frames_surface_tree(s, output, time, throttle, |_, _| Some(output.clone()));
-    }
-    if let Some(icon) = &az.dnd_icon {
-        send_frames_surface_tree(icon, output, time, throttle, |_, _| Some(output.clone()));
-    }
-    for u in &az.unmapped {
-        if let Some(t) = u.window.toplevel() {
-            send_frames_surface_tree(t.wl_surface(), output, time, throttle, |_, _| Some(output.clone()));
+        SurfaceEntry::Layer(layer) => {
+            layer.send_frame(output, time, throttle, surface_primary_scanout_output);
         }
-    }
+        SurfaceEntry::X11OverrideRedirect(x11) => {
+            if let Some(surface) = x11.wl_surface() {
+                send_frames_surface_tree(&surface, output, time, throttle, surface_primary_scanout_output);
+            }
+        }
+        SurfaceEntry::Lock(_, lock) => {
+            send_frames_surface_tree(lock.wl_surface(), output, time, throttle, |_, _| Some(output.clone()));
+        }
+        SurfaceEntry::Cursor(s) => {
+            send_frames_surface_tree(s, output, time, throttle, |_, _| Some(output.clone()));
+        }
+        SurfaceEntry::DndIcon(icon) => {
+            send_frames_surface_tree(icon, output, time, throttle, |_, _| Some(output.clone()));
+        }
+        SurfaceEntry::Unmapped(u) => {
+            if let Some(t) = u.window.toplevel() {
+                send_frames_surface_tree(t.wl_surface(), output, time, throttle, |_, _| Some(output.clone()));
+            }
+        }
+    });
 }
 
 pub fn take_feedback(az: &Aizome, output: &Output, states: &RenderElementStates) -> OutputPresentationFeedback {
     let mut feedback = OutputPresentationFeedback::new(output);
-    for m in az.windows.values() {
-        if m.view.shown {
-            m.window.take_presentation_feedback(&mut feedback, surface_primary_scanout_output, |surface, _| {
+    az.visit_surfaces(SurfaceScope::ForOutput(output), |entry| match entry {
+        SurfaceEntry::Window(m) => {
+            if m.view.shown {
+                m.window.take_presentation_feedback(&mut feedback, surface_primary_scanout_output, |surface, _| {
+                    surface_presentation_feedback_flags_from_states(surface, None, states)
+                });
+            }
+        }
+        SurfaceEntry::Layer(layer) => {
+            layer.take_presentation_feedback(&mut feedback, surface_primary_scanout_output, |surface, _| {
                 surface_presentation_feedback_flags_from_states(surface, None, states)
             });
         }
-    }
-    let map = layer_map_for_output(output);
-    for layer in map.layers() {
-        layer.take_presentation_feedback(&mut feedback, surface_primary_scanout_output, |surface, _| {
-            surface_presentation_feedback_flags_from_states(surface, None, states)
-        });
-    }
-    drop(map);
-    for x11 in &az.x11_override_redirect {
-        if let Some(surface) = x11.wl_surface() {
-            take_presentation_feedback_surface_tree(
-                &surface,
-                &mut feedback,
-                surface_primary_scanout_output,
-                |surface, _| surface_presentation_feedback_flags_from_states(surface, None, states),
-            );
+        SurfaceEntry::X11OverrideRedirect(x11) => {
+            if let Some(surface) = x11.wl_surface() {
+                take_presentation_feedback_surface_tree(
+                    &surface,
+                    &mut feedback,
+                    surface_primary_scanout_output,
+                    |surface, _| surface_presentation_feedback_flags_from_states(surface, None, states),
+                );
+            }
         }
-    }
+        SurfaceEntry::Lock(_, _) | SurfaceEntry::Cursor(_) | SurfaceEntry::DndIcon(_) | SurfaceEntry::Unmapped(_) => {}
+    });
     feedback
 }
 

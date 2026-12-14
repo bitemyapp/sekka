@@ -506,14 +506,16 @@ impl State {
         if let Some(o) = lock_out {
             self.az.queue_redraw(&o);
         }
-        if let Some(geo) = self
-            .az
-            .x11_override_redirect
-            .iter()
-            .find(|w| w.wl_surface().as_ref() == Some(surface))
-            .map(|w| w.last_configure())
-        {
-            self.az.update_surface_tree_outputs(surface, geo.loc, true);
+        if let Some(or) = self.az.x11_override_redirect.iter_mut().find(|w| w.wl_surface().as_ref() == Some(surface)) {
+            let geo = or.surface.last_configure();
+            let cur_size = with_renderer_surface_state(surface, |s| s.surface_size()).flatten();
+            let size_changed = cur_size.is_some() && or.last_surface_size != cur_size;
+            if size_changed {
+                or.last_surface_size = cur_size;
+            }
+            if size_changed {
+                self.az.update_surface_tree_outputs(surface, geo.loc, true);
+            }
             self.az.queue_redraw_rect(crate::state::to_rect(geo));
         }
     }
