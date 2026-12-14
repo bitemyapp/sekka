@@ -1035,9 +1035,11 @@ impl X11Wm {
         // We need this for the commit hook.
         client_data.user_data().insert_if_missing(|| id);
 
+        let (transfer_watchdog_ping, transfer_watchdog_source) = ping::make_ping()?;
+
         let clipboard = XWmSelection::new(&conn, &screen, &atoms, atoms.CLIPBOARD)?;
         let primary = XWmSelection::new(&conn, &screen, &atoms, atoms.PRIMARY)?;
-        let dnd = XWmDnd::new(&conn, &screen, &atoms)?;
+        let dnd = XWmDnd::new(&conn, &screen, &atoms, transfer_watchdog_ping.clone())?;
         let wm_window = OwnedX11Window::new(win, &conn);
 
         let (focus_release, focus_release_source) = FocusReleaseHandle::new(&conn)?;
@@ -1066,7 +1068,6 @@ impl X11Wm {
             }
         })?;
 
-        let (transfer_watchdog_ping, transfer_watchdog_source) = ping::make_ping()?;
         let watchdog_handle = handle.downgrade();
         let transfer_watchdog_ping_token = handle.insert_source(transfer_watchdog_source, move |_, _, data| {
             let Some(lh) = watchdog_handle.upgrade() else { return };
@@ -1164,6 +1165,14 @@ impl X11Wm {
 
     pub(super) fn arm_transfer_watchdog(&self) {
         self.transfer_watchdog_ping.ping();
+    }
+
+    pub(super) fn disarm_transfer_watchdog_if_idle<D>(&mut self, loop_handle: &LoopHandle<'_, D>) {
+        if self.next_transfer_deadline().is_none()
+            && let Some(token) = self.transfer_watchdog_timer_token.take()
+        {
+            loop_handle.remove(token);
+        }
     }
 
     fn next_transfer_deadline(&self) -> Option<Instant> {
@@ -1495,15 +1504,20 @@ impl X11Wm {
         };
 
         if let Some(mime_types) = mime_types {
+            selection.proxy_requested = true;
             selection.mime_types = mime_types;
             self.conn
                 .set_selection_owner(*selection.window, selection.atom, x11rb::CURRENT_TIME)?;
             self.conn.flush()?;
-        } else if selection.owner_state.is_wayland_proxy() {
-            selection.mime_types = Vec::new();
-            self.conn
-                .set_selection_owner(x11rb::NONE, selection.atom, selection.timestamp())?;
-            self.conn.flush()?;
+        } else {
+            let was_proxy = selection.owner_state.is_wayland_proxy() || selection.proxy_requested;
+            selection.proxy_requested = false;
+            if was_proxy {
+                selection.mime_types = Vec::new();
+                self.conn
+                    .set_selection_owner(x11rb::NONE, selection.atom, selection.timestamp())?;
+                self.conn.flush()?;
+            }
         }
 
         Ok(())
@@ -1757,7 +1771,8 @@ where
     D: 'static,
 {
     let xwm = state.xwm_state(xwm_id);
-    let _guard = xwm.span.enter();
+    let span = xwm.span.clone();
+    let _guard = span.enter();
     let conn = xwm.conn.clone();
 
     let mut should_ignore = false;
@@ -2243,17 +2258,28 @@ where
                 OwnerTransition::BecameWaylandProxy => {
                     selection.offered_atoms.clear();
                     selection.abort_incoming(loop_handle);
+                    if !selection.proxy_requested {
+                        // Wayland cleared the selection before our async
+                        // `SetSelectionOwner` round-trip completed; immediately
+                        // release X11 ownership so no stale proxy lingers.
+                        conn.set_selection_owner(x11rb::NONE, selection.atom, n.timestamp)?;
+                        conn.flush()?;
+                    }
+                    xwm.disarm_transfer_watchdog_if_idle(loop_handle);
                     return Ok(());
                 }
                 OwnerTransition::ClearedFromX11Client => {
+                    selection.proxy_requested = false;
                     selection.offered_atoms.clear();
                     selection.abort_incoming(loop_handle);
-                    let selection = selection.type_().unwrap();
+                    let selection_ty = selection.type_().unwrap();
+                    xwm.disarm_transfer_watchdog_if_idle(loop_handle);
                     drop(_guard);
-                    state.cleared_selection(xwm_id, selection);
+                    state.cleared_selection(xwm_id, selection_ty);
                     return Ok(());
                 }
                 OwnerTransition::BecameX11Client { .. } => {
+                    selection.proxy_requested = false;
                     selection.offered_atoms.clear();
                     selection.abort_incoming(loop_handle);
                     // Query the new selection's TARGETS, which triggers SelectionNotify.
@@ -2265,6 +2291,7 @@ where
                         n.timestamp,
                     )?;
                     conn.flush()?;
+                    xwm.disarm_transfer_watchdog_if_idle(loop_handle);
                 }
             }
         }
@@ -2283,6 +2310,7 @@ where
                     if let Some(transfer) = selection.incoming.remove(&n.requestor) {
                         transfer.destroy(loop_handle);
                     }
+                    xwm.disarm_transfer_watchdog_if_idle(loop_handle);
                 }
                 SelectionNotifyKind::Data { target, .. } if target == xwm.atoms.TARGETS => {
                     if let Some(prop) = conn
@@ -2298,31 +2326,10 @@ where
                     {
                         if prop.type_ == AtomEnum::ATOM.into() {
                             if let Some(values) = prop.value32() {
-                                let mut mime_types = Vec::new();
-                                selection.offered_atoms.clear();
-                                for val in values {
-                                    if val == xwm.atoms.TARGETS
-                                        || val == xwm.atoms.TIMESTAMP
-                                        || val == xwm.atoms.MULTIPLE
-                                        || val == xwm.atoms.DELETE
-                                        || val == xwm.atoms.SAVE_TARGETS
-                                    {
-                                        continue;
-                                    }
-                                    let Some(mime) = mime_from_atom(val, &conn, &xwm.atoms)? else {
-                                        continue;
-                                    };
-                                    if matches!(
-                                        mime.as_str(),
-                                        "TARGETS" | "TIMESTAMP" | "MULTIPLE" | "DELETE" | "SAVE_TARGETS"
-                                    ) {
-                                        continue;
-                                    }
-                                    selection.offered_atoms.entry(mime.clone()).or_insert(val);
-                                    if !mime_types.contains(&mime) {
-                                        mime_types.push(mime);
-                                    }
-                                }
+                                let raw_atoms: Vec<u32> = values.collect();
+                                let (mime_types, offered_atoms) =
+                                    resolve_offered_mime_types(&raw_atoms, &conn, &xwm.atoms)?;
+                                selection.offered_atoms = offered_atoms;
 
                                 if let Some(selection) = selection.type_() {
                                     drop(_guard);
@@ -2332,7 +2339,7 @@ where
                         }
                     }
                 }
-                SelectionNotifyKind::Data { property, .. } => {
+                SelectionNotifyKind::Data { property, target } => {
                     let transfer = if let Some(transfer) = selection.incoming.get_mut(&n.requestor) {
                         transfer
                     } else {
@@ -2353,17 +2360,19 @@ where
                             .insert_source(
                                 Generic::new(fd, Interest::WRITE, Mode::Level),
                                 move |_, fd, data| {
-                                    let xwm = data.xwm_state(xwm_id);
-                                    let conn = &xwm.conn;
-                                    let atoms = &xwm.atoms;
+                                    let Some(xwm) = data.try_xwm_state(xwm_id) else {
+                                        return Ok(PostAction::Remove);
+                                    };
+                                    let conn = xwm.conn.clone();
+                                    let atoms = xwm.atoms;
                                     let selection = match atom {
-                                        x if x == xwm.atoms.CLIPBOARD => &mut xwm.clipboard,
-                                        x if x == xwm.atoms.PRIMARY => &mut xwm.primary,
-                                        x if x == xwm.atoms.XdndSelection => &mut xwm.dnd.selection,
+                                        x if x == atoms.CLIPBOARD => &mut xwm.clipboard,
+                                        x if x == atoms.PRIMARY => &mut xwm.primary,
+                                        x if x == atoms.XdndSelection => &mut xwm.dnd.selection,
                                         _ => unreachable!(),
                                     };
                                     if let Some(transfer) = selection.incoming.get_mut(&incoming_window) {
-                                        match write_selection_callback(fd.as_fd(), conn, atoms, transfer) {
+                                        match write_selection_callback(fd.as_fd(), &conn, &atoms, transfer) {
                                             Ok(IncomingAction::WaitForWritable) => {
                                                 return Ok(PostAction::Continue);
                                             }
@@ -2376,6 +2385,7 @@ where
                                                     .remove(&incoming_window)
                                                     .unwrap()
                                                     .destroy(&loop_handle_clone);
+                                                xwm.disarm_transfer_watchdog_if_idle(&loop_handle_clone);
                                             }
                                         };
                                     }
@@ -2390,6 +2400,8 @@ where
                             window,
                             incr: false,
                             source_data: std::collections::VecDeque::new(),
+                            total_bytes: 0,
+                            latin1_to_utf8: target == u32::from(AtomEnum::STRING),
                             incr_done: false,
                             last_activity: Instant::now(),
                         };
@@ -2405,7 +2417,7 @@ where
                             property,
                             AtomEnum::ANY,
                             0,
-                            0x1fffffff,
+                            MAX_SELECTION_LONG_LENGTH,
                         )?
                         .reply_unchecked()?
                     {
@@ -2414,13 +2426,22 @@ where
                             transfer.incr = true;
                             return Ok(());
                         } else if transfer.token.is_some() {
-                            transfer.read_selection_prop(prop);
-                            let _ = loop_handle.enable(transfer.token.as_ref().unwrap());
+                            if type_ == u32::from(AtomEnum::STRING) {
+                                transfer.latin1_to_utf8 = true;
+                            }
+                            if transfer.read_selection_prop(prop) {
+                                let _ = loop_handle.enable(transfer.token.as_ref().unwrap());
+                            } else if let Some(transfer) = selection.incoming.remove(&n.requestor) {
+                                transfer.destroy(loop_handle);
+                                xwm.disarm_transfer_watchdog_if_idle(loop_handle);
+                            }
                         } else {
                             selection.incoming.remove(&n.requestor);
+                            xwm.disarm_transfer_watchdog_if_idle(loop_handle);
                         }
                     } else if let Some(transfer) = selection.incoming.remove(&n.requestor) {
                         transfer.destroy(loop_handle);
+                        xwm.disarm_transfer_watchdog_if_idle(loop_handle);
                     }
                 }
             }
@@ -2485,11 +2506,18 @@ where
                         }
 
                         let mut targets = vec![xwm.atoms.TARGETS, xwm.atoms.TIMESTAMP];
+                        let push_unique = |targets: &mut Vec<u32>, atom: u32| {
+                            if !targets.contains(&atom) {
+                                targets.push(atom);
+                            }
+                        };
                         for mime in &selection.mime_types {
-                            if let Some(atom) = atom_from_mime(mime, &conn, &xwm.atoms).ok().flatten() {
-                                if !targets.contains(&atom) {
-                                    targets.push(atom);
-                                }
+                            if mime == "text/plain;charset=utf-8" {
+                                push_unique(&mut targets, xwm.atoms.UTF8_STRING);
+                                push_unique(&mut targets, xwm.atoms.TEXT_PLAIN_UTF8);
+                                push_unique(&mut targets, AtomEnum::STRING.into());
+                            } else if let Some(atom) = atom_from_mime(mime, &conn, &xwm.atoms).ok().flatten() {
+                                push_unique(&mut targets, atom);
                             }
                         }
                         trace!(requstor = n.requestor, ?targets, "Sending TARGETS");
@@ -2522,17 +2550,33 @@ where
                         send_selection_notify_resp(&conn, &n, true)?;
                     }
                     target => {
-                        let Some(mime_type) = mime_from_atom(target, &conn, &xwm.atoms)? else {
-                            debug!("Unable to determine mime type from atom: {}", target);
-                            send_selection_notify_resp(&conn, &n, false)?;
-                            return Ok(());
+                        let mime_type = if target == u32::from(AtomEnum::STRING) {
+                            if selection
+                                .mime_types
+                                .iter()
+                                .any(|m| m == "text/plain;charset=utf-8")
+                            {
+                                "text/plain;charset=utf-8".to_string()
+                            } else if selection.mime_types.iter().any(|m| m == "text/plain") {
+                                "text/plain".to_string()
+                            } else {
+                                warn!("STRING requested by X client but no text mime offered");
+                                send_selection_notify_resp(&conn, &n, false)?;
+                                return Ok(());
+                            }
+                        } else {
+                            let Some(mime_type) = mime_from_atom(target, &conn, &xwm.atoms)? else {
+                                debug!("Unable to determine mime type from atom: {}", target);
+                                send_selection_notify_resp(&conn, &n, false)?;
+                                return Ok(());
+                            };
+                            if !selection.mime_types.contains(&mime_type) {
+                                warn!(mime_type, "Mime type requested by X client not offered",);
+                                send_selection_notify_resp(&conn, &n, false)?;
+                                return Ok(());
+                            }
+                            mime_type
                         };
-
-                        if !selection.mime_types.contains(&mime_type) {
-                            warn!(mime_type, "Mime type requested by X client not offered",);
-                            send_selection_notify_resp(&conn, &n, false)?;
-                            return Ok(());
-                        }
 
                         // Keep `send_fd` blocking (standard Wayland `wl_data_source.send`
                         // contract so >64 KiB writers like `wl-copy` or screenshot-to-clipboard
@@ -2561,21 +2605,25 @@ where
 
                         let requestor = n.requestor;
                         let atom = selection.atom;
+                        let loop_handle_clone = loop_handle.clone();
 
                         let token = loop_handle.insert_source(
                             Generic::new(recv_fd, Interest::READ, Mode::Level),
                             move |_, fd, data| {
-                                let xwm = data.xwm_state(xwm_id);
+                                let Some(xwm) = data.try_xwm_state(xwm_id) else {
+                                    return Ok(PostAction::Remove);
+                                };
+                                let conn = xwm.conn.clone();
+                                let atoms = xwm.atoms;
                                 let selection = match atom {
-                                    x if x == xwm.atoms.CLIPBOARD => &mut xwm.clipboard,
-                                    x if x == xwm.atoms.PRIMARY => &mut xwm.primary,
-                                    x if x == xwm.atoms.XdndSelection => &mut xwm.dnd.selection,
+                                    x if x == atoms.CLIPBOARD => &mut xwm.clipboard,
+                                    x if x == atoms.PRIMARY => &mut xwm.primary,
+                                    x if x == atoms.XdndSelection => &mut xwm.dnd.selection,
                                     _ => unreachable!(),
                                 };
 
                                 if let Some(transfer) = selection.outgoing.get_mut(&requestor) {
-                                    match read_selection_callback(&xwm.conn, &xwm.atoms, fd.as_fd(), transfer)
-                                    {
+                                    match read_selection_callback(&conn, &atoms, fd.as_fd(), transfer) {
                                         Ok(OutgoingAction::WaitForReadable) => {
                                             return Ok(PostAction::Continue);
                                         } // transfer ongoing
@@ -2585,11 +2633,13 @@ where
                                         Ok(OutgoingAction::Done) => {
                                             let _ = transfer.token.take();
                                             selection.outgoing.remove(&requestor);
+                                            xwm.disarm_transfer_watchdog_if_idle(&loop_handle_clone);
                                         }
                                         Err(err) => {
                                             warn!(?err, "Transfer aborted");
                                             let _ = transfer.token.take();
                                             selection.outgoing.remove(&requestor);
+                                            xwm.disarm_transfer_watchdog_if_idle(&loop_handle_clone);
                                         }
                                         Ok(OutgoingAction::DoneReading) => {
                                             let _ = transfer.token.take();
@@ -2656,7 +2706,7 @@ where
                                 xwm.atoms._WL_SELECTION,
                                 AtomEnum::ANY,
                                 0,
-                                0x1fffffff,
+                                MAX_SELECTION_LONG_LENGTH,
                             )?
                             .reply_unchecked()?
                         {
@@ -2666,16 +2716,22 @@ where
                                 debug!(?transfer, "Incr Transfer complete!");
                                 if transfer.source_data.is_empty() {
                                     selection.incoming.remove(&n.window).unwrap().destroy(loop_handle);
+                                    xwm.disarm_transfer_watchdog_if_idle(loop_handle);
                                 } else {
                                     transfer.incr_done = true;
                                 }
-                            } else {
-                                transfer.read_selection_prop(prop);
+                            } else if transfer.read_selection_prop(prop) {
                                 if let Some(token) = transfer.token.as_ref() {
                                     let _ = loop_handle.enable(token);
                                 } else {
                                     selection.incoming.remove(&n.window);
+                                    xwm.disarm_transfer_watchdog_if_idle(loop_handle);
                                 }
+                            } else {
+                                let _ = conn.delete_property(*transfer.window, xwm.atoms._WL_SELECTION);
+                                let _ = conn.flush();
+                                selection.incoming.remove(&n.window).unwrap().destroy(loop_handle);
+                                xwm.disarm_transfer_watchdog_if_idle(loop_handle);
                             }
                         }
                     }
@@ -2719,6 +2775,7 @@ where
                         if let Some(transfer) = selection.outgoing.remove(&n.window) {
                             transfer.destroy(loop_handle);
                         }
+                        xwm.disarm_transfer_watchdog_if_idle(loop_handle);
                     } else if transfer.needs_more_data() {
                         if let Some(token) = transfer.token.as_ref() {
                             let _ = loop_handle.enable(token);
@@ -3244,6 +3301,93 @@ fn send_configure_notify(
     Ok(())
 }
 
+/// Resolves an X11 `TARGETS` or `XdndTypeList` atom list into deduplicated
+/// Wayland MIME types + preferred-atom mapping in a single pipelined X11
+/// round-trip, capping unique atoms at `MAX_TARGETS_ATOMS` and falling back
+/// from legacy `STRING` to `text/plain;charset=utf-8` when no UTF-8 target is
+/// advertised.
+pub(super) fn resolve_offered_mime_types(
+    raw_atoms: &[u32],
+    conn: &impl ConnectionExt,
+    atoms: &Atoms,
+) -> Result<(Vec<String>, HashMap<String, u32>), ConnectionError> {
+    let string_atom: u32 = AtomEnum::STRING.into();
+    let mut unique_atoms = Vec::new();
+    let mut seen_atoms = std::collections::HashSet::new();
+    let mut saw_string = false;
+
+    for &atom in raw_atoms {
+        if atom == 0
+            || atom == atoms.TARGETS
+            || atom == atoms.TIMESTAMP
+            || atom == atoms.MULTIPLE
+            || atom == atoms.DELETE
+            || atom == atoms.SAVE_TARGETS
+        {
+            continue;
+        }
+        if atom == string_atom {
+            saw_string = true;
+            continue;
+        }
+        if seen_atoms.insert(atom) {
+            if unique_atoms.len() >= MAX_TARGETS_ATOMS {
+                break;
+            }
+            unique_atoms.push(atom);
+        }
+    }
+
+    // Pipeline all unknown `GetAtomName` queries into a single round-trip.
+    let mut cookies = Vec::new();
+    for &atom in &unique_atoms {
+        if atom != atoms.TEXT && atom != atoms.UTF8_STRING && atom != atoms.TEXT_PLAIN_UTF8 {
+            cookies.push((atom, conn.get_atom_name(atom)?));
+        }
+    }
+    let mut resolved = HashMap::with_capacity(cookies.len());
+    for (atom, cookie) in cookies {
+        if let Some(name) = cookie
+            .reply_unchecked()?
+            .and_then(|reply| String::from_utf8(reply.name).ok())
+        {
+            resolved.insert(atom, name);
+        }
+    }
+
+    let mut mime_types = Vec::new();
+    let mut offered_atoms = HashMap::new();
+    for atom in unique_atoms {
+        let mime = if atom == atoms.TEXT {
+            "text/plain".to_string()
+        } else if atom == atoms.UTF8_STRING || atom == atoms.TEXT_PLAIN_UTF8 {
+            "text/plain;charset=utf-8".to_string()
+        } else if let Some(name) = resolved.remove(&atom) {
+            name
+        } else {
+            continue;
+        };
+        if matches!(
+            mime.as_str(),
+            "TARGETS" | "TIMESTAMP" | "MULTIPLE" | "DELETE" | "SAVE_TARGETS"
+        ) {
+            continue;
+        }
+        if !offered_atoms.contains_key(&mime) {
+            offered_atoms.insert(mime.clone(), atom);
+            mime_types.push(mime);
+        }
+    }
+
+    // Legacy ICCCM X11 owners (xterm, Motif, Tcl/Tk) often advertise only `STRING`.
+    if saw_string && !offered_atoms.contains_key("text/plain;charset=utf-8") {
+        offered_atoms.insert("text/plain;charset=utf-8".to_string(), string_atom);
+        mime_types.push("text/plain;charset=utf-8".to_string());
+    }
+
+    Ok((mime_types, offered_atoms))
+}
+
 fn mime_from_atom(
     atom: u32,
     conn: &impl ConnectionExt,
@@ -3251,7 +3395,9 @@ fn mime_from_atom(
 ) -> Result<Option<String>, ConnectionError> {
     Ok(match atom {
         x if x == atoms.TEXT => Some("text/plain".to_string()),
-        x if x == atoms.UTF8_STRING => Some("text/plain;charset=utf-8".to_string()),
+        x if x == atoms.UTF8_STRING || x == atoms.TEXT_PLAIN_UTF8 => {
+            Some("text/plain;charset=utf-8".to_string())
+        }
         x => conn
             .get_atom_name(x)?
             .reply_unchecked()?

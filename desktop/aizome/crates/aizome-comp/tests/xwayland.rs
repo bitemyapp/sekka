@@ -185,6 +185,7 @@ struct WlProbe {
     configured: bool,
     pointer_serial: Option<u32>,
     button_serial: Option<u32>,
+    button_releases: usize,
     pointer_entered: bool,
     // Selection / clipboard
     selection_offer: Option<wl_data_offer::WlDataOffer>,
@@ -318,6 +319,9 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WlProbe {
             wl_pointer::Event::Button { serial, state: WEnum::Value(wl_pointer::ButtonState::Pressed), .. } => {
                 p.pointer_serial = Some(serial);
                 p.button_serial = Some(serial);
+            }
+            wl_pointer::Event::Button { state: WEnum::Value(wl_pointer::ButtonState::Released), .. } => {
+                p.button_releases += 1;
             }
             _ => {}
         }
@@ -4491,4 +4495,483 @@ fn x11_wayland_focus_switch_causes_no_x11_stacking_churn() {
     }
     assert_eq!(stacking_updates, 0, "Wayland-only focus switches must not rewrite _NET_CLIENT_LIST_STACKING");
     assert_eq!(xwin_configures, 0, "Wayland-only focus switches must not restack/reconfigure X11 windows");
+}
+
+#[test]
+fn x11_xdnd_cannot_hijack_wayland_click_grab() {
+    // Regression test for S-1: an X11 client asserting `XdndSelection` while a
+    // Wayland surface holds a left-button `ClickGrab` must NOT hijack that grab
+    // into an X11 `DnDGrab`.
+    let c = Compositor::start(xwayland_opts(&[]));
+    let display = wait_display(&c);
+    let (conn, screen_num) = connect_x11(&display);
+    let xwin = create_solid_x11_window(&conn, screen_num, 220, 160, 0xaa3344, "hijack\0Hijack", "Hijack");
+    let xw = c.wait_window("Hijack");
+    c.ok(Request::Move { id: Some(xw.id), x: 80, y: 80 });
+
+    let mut wl = WlClient::new(&c, "org.example.wlclickvictim", 0x3366cc, (280, 220));
+    let w_wl = c.wait_window("org.example.wlclickvictim");
+    c.ok(Request::Move { id: Some(w_wl.id), x: 420, y: 120 });
+    c.ok(Request::Focus { id: w_wl.id });
+    c.settle();
+
+    let (vx, vy) = centre(&c.window("org.example.wlclickvictim").unwrap());
+    // Press left button on the Wayland window so the seat holds a Wayland ClickGrab.
+    synth(
+        &c,
+        vec![
+            Synthetic::PointerMotion { x: vx, y: vy },
+            Synthetic::PointerButton { button: "left".into(), pressed: true },
+        ],
+    );
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while wl.state.button_serial.is_none() && Instant::now() < deadline {
+        wl.pump();
+    }
+    assert!(wl.state.button_serial.is_some(), "Wayland victim must receive button press");
+
+    // Hostile X11 client asserts XdndSelection mid-ClickGrab.
+    let xdnd_sel = intern(&conn, "XdndSelection");
+    conn.set_selection_owner(xwin, xdnd_sel, x11rb::CURRENT_TIME).unwrap();
+    conn.flush().unwrap();
+    c.settle();
+    wl.pump();
+
+    // Pointer must NOT have been hijacked into a DnDGrab; releasing on the Wayland
+    // window must still deliver motion + release (no DnD enter on Wayland).
+    let releases_before = wl.state.button_releases;
+    synth(
+        &c,
+        vec![
+            Synthetic::PointerMotion { x: vx + 10.0, y: vy + 10.0 },
+            Synthetic::PointerButton { button: "left".into(), pressed: false },
+        ],
+    );
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while wl.state.button_releases == releases_before && Instant::now() < deadline {
+        wl.pump();
+    }
+    assert!(
+        wl.state.button_releases > releases_before,
+        "Wayland victim must still receive button release (ClickGrab not hijacked by XdndSelection)"
+    );
+    assert!(wl.state.dnd_offer.is_none(), "Wayland victim must not receive a spoofed X11 DnD offer");
+}
+
+#[test]
+fn x11_legacy_string_and_literal_utf8_clipboard_and_incr_epipe_abort() {
+    // Regression test for C-10 + S-6:
+    // 1) Legacy X11 owner offering only `STRING` (ISO-8859-1) pastes into Wayland as UTF-8.
+    // 2) Wayland UTF-8 clipboard advertises UTF8_STRING, literal `text/plain;charset=utf-8`,
+    //    and `STRING`, serving UTF-8 for literal UTF-8 and ISO-8859-1 for `STRING`.
+    // 3) Closing the Wayland reader fd mid-INCR aborts the incoming X11 transfer immediately
+    //    (destroying the requestor window instead of buffering chunks for 10 s).
+    let c = Compositor::start(xwayland_opts(&[]));
+    let display = wait_display(&c);
+    let (conn, screen_num) = connect_x11(&display);
+    let xwin = create_solid_x11_window(&conn, screen_num, 260, 180, 0x3377aa, "strclip\0StrClip", "StrClip");
+    let xw = c.wait_window("StrClip");
+
+    let mut wl = WlClient::new(&c, "org.example.strclip", 0x44aa55, (260, 180));
+    let w_wl = c.wait_window("org.example.strclip");
+    c.ok(Request::Focus { id: w_wl.id });
+    c.settle();
+
+    let clipboard = intern(&conn, "CLIPBOARD");
+    let targets = intern(&conn, "TARGETS");
+    let utf8_string = intern(&conn, "UTF8_STRING");
+    let literal_utf8 = intern(&conn, "text/plain;charset=utf-8");
+    let incr = intern(&conn, "INCR");
+    let string_atom: u32 = AtomEnum::STRING.into();
+
+    // --- Part 1: Legacy X11 owner offering ONLY `STRING` with Latin-1 "caf\xe9" ---
+    conn.set_selection_owner(xwin, clipboard, x11rb::CURRENT_TIME).unwrap();
+    conn.flush().unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        wl.pump();
+        while let Some(ev) = conn.poll_for_event().unwrap() {
+            if let XEvent::SelectionRequest(req) = ev
+                && req.selection == clipboard
+                && req.target == targets
+            {
+                let prop = if req.property == x11rb::NONE { req.target } else { req.property };
+                conn.change_property32(PropMode::REPLACE, req.requestor, prop, AtomEnum::ATOM, &[targets, string_atom])
+                    .unwrap();
+                let notify = x11rb::protocol::xproto::SelectionNotifyEvent {
+                    response_type: x11rb::protocol::xproto::SELECTION_NOTIFY_EVENT,
+                    sequence: 0,
+                    time: req.time,
+                    requestor: req.requestor,
+                    selection: req.selection,
+                    target: req.target,
+                    property: prop,
+                };
+                conn.send_event(false, req.requestor, EventMask::NO_EVENT, notify).unwrap();
+                conn.flush().unwrap();
+            }
+        }
+        if wl.state.selection_offer.is_some()
+            && wl.state.selection_mimes.iter().any(|m| m == "text/plain;charset=utf-8")
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert!(
+        wl.state.selection_mimes.iter().any(|m| m == "text/plain;charset=utf-8"),
+        "STRING-only X11 owner must map to text/plain;charset=utf-8 on Wayland: {:?}",
+        wl.state.selection_mimes
+    );
+
+    let offer = wl.state.selection_offer.clone().unwrap();
+    let (mut reader, writer) = os_pipe_pair();
+    offer.receive("text/plain;charset=utf-8".into(), writer.as_fd());
+    drop(writer);
+    wl.pump();
+
+    let received = Arc::new(Mutex::new(None::<Vec<u8>>));
+    let received_bg = received.clone();
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = reader.read_to_end(&mut buf);
+        *received_bg.lock().unwrap() = Some(buf);
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while received.lock().unwrap().is_none() && Instant::now() < deadline {
+        wl.pump();
+        while let Some(ev) = conn.poll_for_event().unwrap() {
+            if let XEvent::SelectionRequest(req) = ev
+                && req.selection == clipboard
+                && req.target == string_atom
+            {
+                let prop = if req.property == x11rb::NONE { req.target } else { req.property };
+                conn.change_property8(PropMode::REPLACE, req.requestor, prop, AtomEnum::STRING, b"caf\xe9")
+                    .unwrap();
+                let notify = x11rb::protocol::xproto::SelectionNotifyEvent {
+                    response_type: x11rb::protocol::xproto::SELECTION_NOTIFY_EVENT,
+                    sequence: 0,
+                    time: req.time,
+                    requestor: req.requestor,
+                    selection: req.selection,
+                    target: req.target,
+                    property: prop,
+                };
+                conn.send_event(false, req.requestor, EventMask::NO_EVENT, notify).unwrap();
+                conn.flush().unwrap();
+            }
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert_eq!(
+        received.lock().unwrap().as_deref(),
+        Some("café".as_bytes()),
+        "ISO-8859-1 STRING payload must transcode to UTF-8 for Wayland"
+    );
+
+    // --- Part 2: Wayland UTF-8 -> X11 TARGETS, literal `text/plain;charset=utf-8`, and `STRING` ---
+    let (sx, sy) = centre(&c.window("org.example.strclip").unwrap());
+    wl.state.button_serial = None;
+    synth(
+        &c,
+        vec![
+            Synthetic::PointerMotion { x: sx, y: sy },
+            Synthetic::PointerButton { button: "left".into(), pressed: true },
+            Synthetic::PointerButton { button: "left".into(), pressed: false },
+        ],
+    );
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while wl.state.button_serial.is_none() && Instant::now() < deadline {
+        wl.pump();
+    }
+    let serial = wl.state.button_serial.expect("click serial");
+    let src = wl.ddm.create_data_source(&wl.qh, ());
+    src.offer("text/plain;charset=utf-8".into());
+    wl.dd.set_selection(Some(&src), serial);
+    wl.pump();
+    c.settle();
+
+    c.ok(Request::Focus { id: xw.id });
+    c.settle();
+
+    let out_prop = intern(&conn, "AIZOME_STR_TEST");
+    conn.convert_selection(xwin, clipboard, targets, out_prop, x11rb::CURRENT_TIME).unwrap();
+    conn.flush().unwrap();
+    let mut offered_targets: Option<Vec<u32>> = None;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while offered_targets.is_none() && Instant::now() < deadline {
+        wl.pump();
+        while let Some(ev) = conn.poll_for_event().unwrap() {
+            if let XEvent::SelectionNotify(sn) = ev
+                && sn.requestor == xwin
+                && sn.target == targets
+            {
+                let reply = conn.get_property(true, xwin, out_prop, AtomEnum::ATOM, 0, 128).unwrap().reply().unwrap();
+                offered_targets = Some(reply.value32().unwrap().collect());
+            }
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    let offered_targets = offered_targets.expect("TARGETS reply");
+    assert!(offered_targets.contains(&utf8_string), "TARGETS must include UTF8_STRING");
+    assert!(offered_targets.contains(&literal_utf8), "TARGETS must include literal text/plain;charset=utf-8");
+    assert!(offered_targets.contains(&string_atom), "TARGETS must include STRING");
+
+    // Request literal `text/plain;charset=utf-8` -> exact UTF-8.
+    let fetch_target = |target: u32, wl: &mut WlClient| -> Vec<u8> {
+        conn.convert_selection(xwin, clipboard, target, out_prop, x11rb::CURRENT_TIME).unwrap();
+        conn.flush().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            wl.pump();
+            for (_mime, fd) in wl.state.send_requests.drain(..) {
+                use std::io::Write;
+                let mut f = std::fs::File::from(fd);
+                let _ = f.write_all("résumé".as_bytes());
+            }
+            while let Some(ev) = conn.poll_for_event().unwrap() {
+                if let XEvent::SelectionNotify(sn) = ev
+                    && sn.requestor == xwin
+                    && sn.target == target
+                {
+                    assert_ne!(sn.property, x11rb::NONE, "target {target} conversion must succeed");
+                    let reply = conn.get_property(true, xwin, out_prop, AtomEnum::ANY, 0, 4096).unwrap().reply().unwrap();
+                    return reply.value;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        panic!("timed out fetching target {target}");
+    };
+    assert_eq!(fetch_target(literal_utf8, &mut wl), "résumé".as_bytes());
+    assert_eq!(fetch_target(string_atom, &mut wl), b"r\xe9sum\xe9");
+
+    // --- Part 3: Incoming INCR EPIPE aborts immediately ---
+    c.ok(Request::Focus { id: w_wl.id });
+    c.settle();
+    // Drain the Part-2 Wayland offer sent upon focus before X11 takes CLIPBOARD.
+    wl.pump();
+    wl.state.selection_offer = None;
+    wl.state.selection_mimes.clear();
+    conn.set_selection_owner(xwin, clipboard, x11rb::CURRENT_TIME).unwrap();
+    conn.flush().unwrap();
+
+    let mut saw_part3_targets = false;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        wl.pump();
+        while let Some(ev) = conn.poll_for_event().unwrap() {
+            if let XEvent::SelectionRequest(req) = ev
+                && req.selection == clipboard
+                && req.target == targets
+            {
+                saw_part3_targets = true;
+                let prop = if req.property == x11rb::NONE { req.target } else { req.property };
+                conn.change_property32(PropMode::REPLACE, req.requestor, prop, AtomEnum::ATOM, &[targets, utf8_string])
+                    .unwrap();
+                let notify = x11rb::protocol::xproto::SelectionNotifyEvent {
+                    response_type: x11rb::protocol::xproto::SELECTION_NOTIFY_EVENT,
+                    sequence: 0,
+                    time: req.time,
+                    requestor: req.requestor,
+                    selection: req.selection,
+                    target: req.target,
+                    property: prop,
+                };
+                conn.send_event(false, req.requestor, EventMask::NO_EVENT, notify).unwrap();
+                conn.flush().unwrap();
+            }
+        }
+        if saw_part3_targets && wl.state.selection_offer.is_some() && !wl.state.selection_mimes.is_empty() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+
+    let offer = wl.state.selection_offer.clone().unwrap();
+    let (reader, writer) = os_pipe_pair();
+    offer.receive("text/plain;charset=utf-8".into(), writer.as_fd());
+    drop(writer);
+    // Immediately close reader so the compositor hits EPIPE on the first INCR chunk write.
+    drop(reader);
+    wl.pump();
+
+    let mut req_win = None;
+    let mut requestor_destroyed = false;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline && !requestor_destroyed {
+        wl.pump();
+        while let Some(ev) = conn.poll_for_event().unwrap() {
+            match ev {
+                XEvent::SelectionRequest(req) if req.selection == clipboard && req.target == utf8_string => {
+                    req_win = Some(req.requestor);
+                    let _ = conn.change_window_attributes(
+                        req.requestor,
+                        &x11rb::protocol::xproto::ChangeWindowAttributesAux::new()
+                            .event_mask(EventMask::STRUCTURE_NOTIFY),
+                    );
+                    let prop = if req.property == x11rb::NONE { req.target } else { req.property };
+                    conn.change_property32(PropMode::REPLACE, req.requestor, prop, incr, &[128 * 1024]).unwrap();
+                    let notify = x11rb::protocol::xproto::SelectionNotifyEvent {
+                        response_type: x11rb::protocol::xproto::SELECTION_NOTIFY_EVENT,
+                        sequence: 0,
+                        time: req.time,
+                        requestor: req.requestor,
+                        selection: req.selection,
+                        target: req.target,
+                        property: prop,
+                    };
+                    conn.send_event(false, req.requestor, EventMask::NO_EVENT, notify).unwrap();
+                    conn.flush().unwrap();
+                    std::thread::sleep(Duration::from_millis(40));
+                    let _ = conn.change_property8(PropMode::REPLACE, req.requestor, prop, utf8_string, b"chunk-1");
+                    let _ = conn.flush();
+                }
+                XEvent::DestroyNotify(dn) if Some(dn.window) == req_win => {
+                    requestor_destroyed = true;
+                }
+                _ => {}
+            }
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert!(req_win.is_some(), "X11 owner must receive INCR SelectionRequest");
+    assert!(
+        requestor_destroyed,
+        "EPIPE on incoming INCR must destroy requestor window immediately instead of waiting for 10s watchdog"
+    );
+}
+
+#[test]
+fn x11_rapid_selection_set_and_clear_does_not_leave_stale_proxy() {
+    // Regression test for S-7: setting and immediately clearing a Wayland
+    // selection before XFixesSelectionNotify returns must not leave the XWM
+    // proxy window owning X11 CLIPBOARD.
+    let c = Compositor::start(xwayland_opts(&[]));
+    let display = wait_display(&c);
+    let (conn, screen_num) = connect_x11(&display);
+    let _xwin = create_solid_x11_window(&conn, screen_num, 220, 160, 0x226688, "clr\0Clr", "Clr");
+    let _xw = c.wait_window("Clr");
+
+    let mut wl = WlClient::new(&c, "org.example.rapidclear", 0x66aa44, (220, 160));
+    let w_wl = c.wait_window("org.example.rapidclear");
+    c.ok(Request::Focus { id: w_wl.id });
+    c.settle();
+
+    let (sx, sy) = centre(&c.window("org.example.rapidclear").unwrap());
+    wl.state.button_serial = None;
+    synth(
+        &c,
+        vec![
+            Synthetic::PointerMotion { x: sx, y: sy },
+            Synthetic::PointerButton { button: "left".into(), pressed: true },
+            Synthetic::PointerButton { button: "left".into(), pressed: false },
+        ],
+    );
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while wl.state.button_serial.is_none() && Instant::now() < deadline {
+        wl.pump();
+    }
+    let serial = wl.state.button_serial.expect("click serial");
+    let src = wl.ddm.create_data_source(&wl.qh, ());
+    src.offer("text/plain;charset=utf-8".into());
+    // Set and clear back-to-back in one flush before X11 round-trips complete.
+    wl.dd.set_selection(Some(&src), serial);
+    wl.dd.set_selection(None, serial);
+    wl.pump();
+    c.settle();
+
+    let clipboard = intern(&conn, "CLIPBOARD");
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut owner = u32::MAX;
+    while Instant::now() < deadline {
+        owner = conn.get_selection_owner(clipboard).unwrap().reply().unwrap().owner;
+        if owner == x11rb::NONE {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(owner, x11rb::NONE, "rapid Wayland set+clear must not leave a stale X11 CLIPBOARD proxy owner");
+}
+
+#[test]
+fn x11_churn_50_managed_and_50_or_windows_no_fd_thread_or_state_leaks() {
+    // Regression test for S-3 + S-5 + resource hygiene: opening and closing 50
+    // managed X11 windows and 50 OR popups must not leak compositor fds,
+    // threads, or stale window entries.
+    let c = Compositor::start(xwayland_opts(&[]));
+    let display = wait_display(&c);
+    let (conn, screen_num) = connect_x11(&display);
+    let screen = &conn.setup().roots[screen_num];
+
+    // Warm up Xwayland & settle baseline fd/thread counts.
+    let warmup = create_solid_x11_window(&conn, screen_num, 200, 160, 0x334455, "warm\0Warm", "Warm");
+    let _ = c.wait_window("Warm");
+    conn.destroy_window(warmup).unwrap();
+    conn.flush().unwrap();
+    c.wait_windows("warmup closed", |ws| ws.is_empty());
+    c.settle();
+
+    let count_dir = |path: String| std::fs::read_dir(path).unwrap().count();
+    let baseline_fds = count_dir(format!("/proc/{}/fd", c.pid()));
+    let baseline_threads = count_dir(format!("/proc/{}/task", c.pid()));
+
+    // Churn 50 managed windows + 50 OR popups in batches of 5.
+    for batch in 0..10 {
+        let mut managed = Vec::with_capacity(5);
+        let mut ors = Vec::with_capacity(5);
+        for j in 0..5 {
+            let idx = batch * 5 + j;
+            let title = format!("Churn{idx}");
+            let win = create_solid_x11_window(&conn, screen_num, 180, 120, 0x446688, "churn\0Churn", &title);
+            managed.push(win);
+
+            let or = conn.generate_id().unwrap();
+            conn.create_window(
+                screen.root_depth,
+                or,
+                screen.root,
+                (50 + j * 20) as i16,
+                (50 + j * 15) as i16,
+                80,
+                50,
+                0,
+                WindowClass::INPUT_OUTPUT,
+                screen.root_visual,
+                &CreateWindowAux::new().override_redirect(1).background_pixel(0x88aa44),
+            )
+            .unwrap();
+            conn.map_window(or).unwrap();
+            fill_x11_window(&conn, or, 80, 50, 0x88aa44);
+            ors.push(or);
+        }
+        conn.flush().unwrap();
+        let last_title = format!("Churn{}", batch * 5 + 4);
+        c.wait_windows(&last_title, |ws| ws.iter().any(|w| w.title == last_title));
+
+        for or in ors {
+            conn.unmap_window(or).unwrap();
+            conn.destroy_window(or).unwrap();
+        }
+        for win in managed {
+            conn.destroy_window(win).unwrap();
+        }
+        conn.flush().unwrap();
+        c.wait_windows("batch closed", |ws| ws.is_empty());
+    }
+    c.settle();
+
+    let after_fds = count_dir(format!("/proc/{}/fd", c.pid()));
+    let after_threads = count_dir(format!("/proc/{}/task", c.pid()));
+    assert!(
+        after_fds <= baseline_fds + 8,
+        "compositor fd count leaked during 50+50 X11 churn: baseline={baseline_fds}, after={after_fds}"
+    );
+    assert!(
+        after_threads <= baseline_threads + 1,
+        "compositor thread count grew during 50+50 X11 churn: baseline={baseline_threads}, after={after_threads}"
+    );
+    assert!(c.windows().is_empty(), "all churned X11 windows must be removed");
 }

@@ -11,7 +11,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use calloop::LoopHandle;
+use calloop::{LoopHandle, ping};
 use portable_atomic::AtomicF64;
 use rustix::fs::OFlags;
 use smallvec::SmallVec;
@@ -44,7 +44,7 @@ use crate::{
     xwayland::{
         X11Surface, XwmHandler,
         xwm::{
-            Atoms, OwnedX11Window, XwmId, atom_from_mime, mime_from_atom,
+            Atoms, OwnedX11Window, XwmId, atom_from_mime, resolve_offered_mime_types,
             selection::{PendingTransfer, XWmSelection},
         },
     },
@@ -598,10 +598,16 @@ pub struct XWmDnd {
     pub active_offer: Option<XwmActiveOffer>,
     pub active_drag: Option<XwmActiveDrag>,
     pub xdnd_active: Arc<AtomicBool>,
+    pub transfer_watchdog_ping: ping::Ping,
 }
 
 impl XWmDnd {
-    pub fn new(conn: &Arc<RustConnection>, screen: &Screen, atoms: &Atoms) -> Result<Self, ReplyOrIdError> {
+    pub fn new(
+        conn: &Arc<RustConnection>,
+        screen: &Screen,
+        atoms: &Atoms,
+        transfer_watchdog_ping: ping::Ping,
+    ) -> Result<Self, ReplyOrIdError> {
         let selection = XWmSelection::new(conn, screen, atoms, atoms.XdndSelection)?;
 
         conn.change_property32(
@@ -618,6 +624,7 @@ impl XWmDnd {
             active_offer: None,
             active_drag: None,
             xdnd_active: Arc::new(AtomicBool::new(false)),
+            transfer_watchdog_ping,
         })
     }
 
@@ -736,7 +743,9 @@ impl XWmDnd {
         <D as SeatHandler>::PointerFocus: DndFocus<D>,
         <D as SeatHandler>::TouchFocus: DndFocus<D>,
     {
-        let xwm = data.xwm_state(id);
+        let Some(xwm) = data.try_xwm_state(id) else {
+            return Ok(());
+        };
         xwm.dnd.expire_stale_offer();
         xwm.dnd.selection.prune_expired_pending();
 
@@ -784,15 +793,32 @@ impl XWmDnd {
         }
 
         trace!("New XDND selection from {}", event.owner);
-        // Check if we have an active pointer or touch button grab.
+        // Only start an X11 drag if the seat currently holds a left-button
+        // `ClickGrab` (or non-DnD touch grab) whose focus is an X11 surface of
+        // this XWM. This prevents an X11 client from hijacking a Wayland
+        // client's `ClickGrab`, popup grab, Wayland `DnDGrab`, or compositor
+        // move/resize/tab grab by asserting `XdndSelection`.
         let ptr_grab = data
             .seat_state()
             .seats
             .iter()
             .flat_map(|seat| {
                 seat.get_pointer().and_then(|ptr| {
-                    ptr.with_grab(|serial, grab| (seat.clone(), serial, grab.start_data().clone()))
-                        .filter(|(_, _, start_data)| start_data.button == BTN_LEFT)
+                    ptr.with_grab(|serial, grab| {
+                        let start_data = grab.start_data();
+                        if grab.is::<crate::input::pointer::ClickGrab<D>>()
+                            && start_data.button == BTN_LEFT
+                            && start_data
+                                .focus
+                                .as_ref()
+                                .is_some_and(|(f, _)| f.is_x11_surface(id))
+                        {
+                            Some((seat.clone(), serial, start_data.clone()))
+                        } else {
+                            None
+                        }
+                    })
+                    .flatten()
                 })
             })
             .max_by(|(_, s1, _), (_, s2, _)| s1.partial_cmp(s2).unwrap_or(cmp::Ordering::Equal));
@@ -803,7 +829,21 @@ impl XWmDnd {
             .iter()
             .flat_map(|seat| {
                 seat.get_touch().and_then(|touch| {
-                    touch.with_grab(|serial, grab| (seat.clone(), serial, grab.start_data().clone()))
+                    touch
+                        .with_grab(|serial, grab| {
+                            let start_data = grab.start_data();
+                            if grab.is::<crate::input::touch::TouchDownGrab<D>>()
+                                && start_data
+                                    .focus
+                                    .as_ref()
+                                    .is_some_and(|(f, _)| f.is_x11_surface(id))
+                            {
+                                Some((seat.clone(), serial, start_data.clone()))
+                            } else {
+                                None
+                            }
+                        })
+                        .flatten()
                 })
             })
             .max_by(|(_, s1, _), (_, s2, _)| s1.partial_cmp(s2).unwrap_or(cmp::Ordering::Equal));
@@ -814,7 +854,9 @@ impl XWmDnd {
 
         // Create an InputOnly override-redirect drop proxy so it never allocates a
         // backing X11 surface or churns visibility of windows underneath.
-        let xwm = data.xwm_state(id);
+        let Some(xwm) = data.try_xwm_state(id) else {
+            return Ok(());
+        };
         let window = xwm.conn.generate_id()?;
         xwm.conn.create_window(
             0,
@@ -876,34 +918,44 @@ impl XWmDnd {
             target: window.clone(),
             state: state.clone(),
             pending_transfers: xwm.dnd.selection.pending_transfers.clone(),
+            transfer_watchdog_ping: xwm.dnd.transfer_watchdog_ping.clone(),
         };
 
         // Install the DnDGrab and record which seat/serial owns it so XdndLeave
         // or XdndSelection loss can cancel the Wayland grab immediately.
         let active_grab = match (ptr_grab, touch_grab) {
             (Some((seat, s1, start_data)), Some((_, s2, _))) if s1 >= s2 => {
+                let Some(pointer) = seat.get_pointer() else {
+                    return Ok(());
+                };
                 let grab = DnDGrab::new_pointer(dh, start_data, source, seat.clone());
                 let seat_name = seat.name().to_owned();
-                seat.get_pointer().unwrap().set_grab(data, grab, s1, Focus::Keep);
+                pointer.set_grab(data, grab, s1, Focus::Keep);
                 ActiveDragGrab::Pointer { seat_name, serial: s1 }
             }
             (Some((seat, serial, start_data)), None) => {
+                let Some(pointer) = seat.get_pointer() else {
+                    return Ok(());
+                };
                 let grab = DnDGrab::new_pointer(dh, start_data, source, seat.clone());
                 let seat_name = seat.name().to_owned();
-                seat.get_pointer()
-                    .unwrap()
-                    .set_grab(data, grab, serial, Focus::Keep);
+                pointer.set_grab(data, grab, serial, Focus::Keep);
                 ActiveDragGrab::Pointer { seat_name, serial }
             }
             (_, Some((seat, serial, start_data))) => {
+                let Some(touch) = seat.get_touch() else {
+                    return Ok(());
+                };
                 let grab = DnDGrab::new_touch(dh, start_data, source, seat.clone());
                 let seat_name = seat.name().to_owned();
-                seat.get_touch().unwrap().set_grab(data, grab, serial);
+                touch.set_grab(data, grab, serial);
                 ActiveDragGrab::Touch { seat_name, serial }
             }
-            (None, None) => unreachable!(),
+            (None, None) => return Ok(()),
         };
-        let xwm = data.xwm_state(id);
+        let Some(xwm) = data.try_xwm_state(id) else {
+            return Ok(());
+        };
         xwm.dnd.active_drag = Some(XwmActiveDrag {
             target: window,
             owner: event.owner,
@@ -1112,7 +1164,7 @@ impl XWmDnd {
                         self.selection.atoms.XdndTypeList,
                         AtomEnum::ANY,
                         0,
-                        0x1fffffff,
+                        4096,
                     )?
                     .reply_unchecked()?;
                 let Some(reply) = reply else {
@@ -1124,31 +1176,8 @@ impl XWmDnd {
                 values.filter(|&a| a != 0).collect()
             };
 
-            let mut mimes = Vec::new();
-            let mut offered_atoms = HashMap::new();
-            for atom in raw_atoms {
-                if atom == self.selection.atoms.TARGETS
-                    || atom == self.selection.atoms.TIMESTAMP
-                    || atom == self.selection.atoms.DELETE
-                    || atom == self.selection.atoms.MULTIPLE
-                    || atom == self.selection.atoms.SAVE_TARGETS
-                {
-                    continue;
-                }
-                let Some(mime) = mime_from_atom(atom, &self.selection.conn, &self.selection.atoms)? else {
-                    continue;
-                };
-                if matches!(
-                    mime.as_str(),
-                    "DELETE" | "TIMESTAMP" | "TARGETS" | "MULTIPLE" | "SAVE_TARGETS"
-                ) {
-                    continue;
-                }
-                offered_atoms.entry(mime.clone()).or_insert(atom);
-                if !mimes.contains(&mime) {
-                    mimes.push(mime);
-                }
-            }
+            let (mimes, offered_atoms) =
+                resolve_offered_mime_types(&raw_atoms, &self.selection.conn, &self.selection.atoms)?;
 
             drag_state.metadata.mime_types = mimes;
             drag_state.offered_atoms = offered_atoms;
@@ -1203,6 +1232,7 @@ impl XWmDnd {
                     self.selection.conn.setup().roots[0].root,
                     &self.selection.atoms,
                     &drag.pending_transfers,
+                    &self.transfer_watchdog_ping,
                     &mime_type,
                     preferred_atom,
                     fd,
@@ -1337,6 +1367,7 @@ impl XWmDnd {
                 conn.setup().roots[0].root,
                 atoms,
                 &drag.pending_transfers,
+                &self.transfer_watchdog_ping,
                 &mime_type,
                 preferred_atom,
                 fd,
@@ -1365,6 +1396,7 @@ fn request_x11_dnd_transfer(
     root: X11Window,
     atoms: &Atoms,
     pending_transfers: &Arc<Mutex<HashMap<X11Window, PendingTransfer>>>,
+    transfer_watchdog_ping: &ping::Ping,
     mime_type: &str,
     preferred_atom: Option<Atom>,
     fd: OwnedFd,
@@ -1409,6 +1441,7 @@ fn request_x11_dnd_transfer(
         return Err(err.into());
     }
     conn.flush()?;
+    transfer_watchdog_ping.ping();
     Ok(true)
 }
 
@@ -1531,6 +1564,7 @@ pub struct XwmDndSource {
 
     state: Arc<Mutex<XwmSourceState>>,
     pending_transfers: Arc<Mutex<HashMap<X11Window, PendingTransfer>>>,
+    transfer_watchdog_ping: ping::Ping,
 }
 
 impl Drop for XwmDndSource {
@@ -1604,6 +1638,7 @@ impl Source for XwmDndSource {
                     self.root,
                     &self.atoms,
                     &self.pending_transfers,
+                    &self.transfer_watchdog_ping,
                     mime_type,
                     preferred_atom,
                     fd,
@@ -2306,6 +2341,10 @@ impl<D: XwmHandler + SeatHandler> DndFocus<D> for X11Surface {
             }
             DropAction::NoOp => {}
         }
+    }
+
+    fn is_x11_surface(&self, xwm: XwmId) -> bool {
+        self.xwm_id() == Some(xwm)
     }
 }
 

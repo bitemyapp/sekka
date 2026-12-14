@@ -221,11 +221,13 @@ where
             zwp_xwayland_keyboard_grab_manager_v1::Request::GrabKeyboard { id, surface, seat } => {
                 let grab = data_init.init(id, GlobalData);
                 if let Some(focus) = state.keyboard_focus_for_xsurface(&surface) {
+                    let Some(seat) = Seat::from_resource(&seat) else {
+                        return;
+                    };
                     let grab = XWaylandKeyboardGrab {
                         grab,
                         start_data: keyboard::GrabStartData { focus: Some(focus) },
                     };
-                    let seat = Seat::from_resource(&seat).unwrap();
                     state.grab(surface, seat, grab);
                 }
             }

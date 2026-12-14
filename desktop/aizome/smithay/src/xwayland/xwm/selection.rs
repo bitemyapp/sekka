@@ -32,6 +32,17 @@ use crate::{
 // and there is no way to query the maximum size, you just get a non-descriptive `Length` error...
 pub const INCR_CHUNK_SIZE: usize = 64 * 1024;
 
+/// Maximum number of unique MIME target atoms accepted from an X11 `TARGETS` or
+/// `XdndTypeList` property to bound atom lookup work and memory.
+pub const MAX_TARGETS_ATOMS: usize = 256;
+
+/// Maximum total size of an incoming X11 selection transfer (64 MiB).
+pub const MAX_SELECTION_BYTES: usize = 64 * 1024 * 1024;
+
+/// `long_length` (in 32-bit units) passed to `GetProperty` for incoming X11
+/// selection payloads so a hostile X11 owner cannot force unbounded allocation.
+pub const MAX_SELECTION_LONG_LENGTH: u32 = (MAX_SELECTION_BYTES / 4) as u32;
+
 /// Pending incoming selection requests older than this are pruned so a hung
 /// X11 selection owner cannot leak `OwnedX11Window` + `OwnedFd` indefinitely.
 pub const PENDING_TRANSFER_TIMEOUT: Duration = Duration::from_secs(10);
@@ -497,6 +508,9 @@ pub struct XWmSelection {
     pub atoms: Atoms,
     pub window: OwnedX11Window,
     pub owner_state: SelectionOwner,
+    /// Tracks whether the Wayland side currently wants us to hold X11 selection
+    /// ownership, even before the async `XFixesSelectionNotify` round-trip arrives.
+    pub proxy_requested: bool,
     pub mime_types: Vec<String>,
     /// Maps each advertised Wayland MIME type back to the exact X11 target atom
     /// the current X11 selection owner offered (e.g. literal `text/plain` vs
@@ -514,6 +528,8 @@ pub struct IncomingTransfer {
 
     pub incr: bool,
     pub source_data: VecDeque<u8>,
+    pub total_bytes: usize,
+    pub latin1_to_utf8: bool,
     pub incr_done: bool,
     pub last_activity: Instant,
 }
@@ -525,15 +541,53 @@ impl fmt::Debug for IncomingTransfer {
             .field("window", &self.window)
             .field("incr", &self.incr)
             .field("source_data_len", &self.source_data.len())
+            .field("total_bytes", &self.total_bytes)
+            .field("latin1_to_utf8", &self.latin1_to_utf8)
             .field("incr_done", &self.incr_done)
             .finish()
     }
 }
 
 impl IncomingTransfer {
-    pub fn read_selection_prop(&mut self, reply: GetPropertyReply) {
+    /// Appends a received X11 property payload, enforcing `MAX_SELECTION_BYTES`
+    /// and transcoding ISO-8859-1 `STRING` payloads to UTF-8 when requested.
+    ///
+    /// Returns `false` if the transfer exceeded `MAX_SELECTION_BYTES` and must be
+    /// aborted.
+    pub fn read_selection_prop(&mut self, reply: GetPropertyReply) -> bool {
         self.last_activity = Instant::now();
-        self.source_data.extend(&reply.value);
+        if reply.bytes_after > 0 {
+            warn!(
+                bytes_after = reply.bytes_after,
+                "Incoming X11 selection property exceeded maximum size; aborting transfer"
+            );
+            return false;
+        }
+        let added = reply.value.len();
+        if self.total_bytes.saturating_add(added) > MAX_SELECTION_BYTES {
+            warn!(
+                total_bytes = self.total_bytes,
+                added,
+                max = MAX_SELECTION_BYTES,
+                "Incoming X11 selection transfer exceeded size cap; aborting transfer"
+            );
+            return false;
+        }
+        self.total_bytes += added;
+        if self.latin1_to_utf8 && reply.value.iter().any(|&b| b >= 0x80) {
+            let mut buf = [0u8; 4];
+            for &b in &reply.value {
+                if b < 0x80 {
+                    self.source_data.push_back(b);
+                } else {
+                    let s = (b as char).encode_utf8(&mut buf);
+                    self.source_data.extend(s.as_bytes());
+                }
+            }
+        } else {
+            self.source_data.extend(&reply.value);
+        }
+        true
     }
 
     pub fn write_selection(&mut self, fd: BorrowedFd<'_>) -> std::io::Result<bool> {
@@ -581,6 +635,9 @@ pub struct OutgoingTransfer {
     pub source_data: VecDeque<u8>,
     pub request: SelectionRequestEvent,
     pub property: Atom,
+    pub utf8_to_latin1: bool,
+    pending_utf8: [u8; 4],
+    pending_utf8_len: usize,
     pub last_activity: Instant,
 }
 
@@ -593,6 +650,7 @@ impl fmt::Debug for OutgoingTransfer {
             .field("source_data_len", &self.source_data.len())
             .field("request", &self.request)
             .field("property", &self.property)
+            .field("utf8_to_latin1", &self.utf8_to_latin1)
             .finish()
     }
 }
@@ -600,6 +658,7 @@ impl fmt::Debug for OutgoingTransfer {
 impl OutgoingTransfer {
     pub fn new(conn: Arc<RustConnection>, request: SelectionRequestEvent) -> Self {
         let property = effective_request_property(request.property, request.target);
+        let utf8_to_latin1 = request.target == Atom::from(AtomEnum::STRING);
         Self {
             conn,
             token: None,
@@ -607,7 +666,68 @@ impl OutgoingTransfer {
             source_data: VecDeque::new(),
             request,
             property,
+            utf8_to_latin1,
+            pending_utf8: [0; 4],
+            pending_utf8_len: 0,
             last_activity: Instant::now(),
+        }
+    }
+
+    pub fn push_bytes(&mut self, chunk: &[u8]) {
+        if !self.utf8_to_latin1 {
+            self.source_data.extend(chunk);
+            return;
+        }
+        // Fast path: pure ASCII with no buffered incomplete UTF-8 sequence.
+        if self.pending_utf8_len == 0 && chunk.is_ascii() {
+            self.source_data.extend(chunk);
+            return;
+        }
+        let mut combined = Vec::with_capacity(self.pending_utf8_len + chunk.len());
+        combined.extend_from_slice(&self.pending_utf8[..self.pending_utf8_len]);
+        combined.extend_from_slice(chunk);
+        self.pending_utf8_len = 0;
+
+        let mut slice = combined.as_slice();
+        while !slice.is_empty() {
+            match std::str::from_utf8(slice) {
+                Ok(valid) => {
+                    for ch in valid.chars() {
+                        let code = ch as u32;
+                        self.source_data.push_back(if code <= 0xFF { code as u8 } else { b'?' });
+                    }
+                    break;
+                }
+                Err(err) => {
+                    let valid = &slice[..err.valid_up_to()];
+                    // SAFETY: `valid_up_to()` guarantees valid UTF-8 prefix.
+                    for ch in std::str::from_utf8(valid).unwrap().chars() {
+                        let code = ch as u32;
+                        self.source_data.push_back(if code <= 0xFF { code as u8 } else { b'?' });
+                    }
+                    slice = &slice[err.valid_up_to()..];
+                    match err.error_len() {
+                        Some(invalid_len) => {
+                            self.source_data.push_back(b'?');
+                            slice = &slice[invalid_len..];
+                        }
+                        None => {
+                            // Incomplete UTF-8 sequence at end of chunk; save up to 3 bytes.
+                            let n = slice.len().min(self.pending_utf8.len());
+                            self.pending_utf8[..n].copy_from_slice(&slice[..n]);
+                            self.pending_utf8_len = n;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn flush_pending_utf8_eof(&mut self) {
+        if self.pending_utf8_len > 0 {
+            self.source_data.push_back(b'?');
+            self.pending_utf8_len = 0;
         }
     }
 
@@ -782,6 +902,7 @@ impl XWmSelection {
             atoms: *atoms,
             window: OwnedX11Window::new(window, conn),
             owner_state: SelectionOwner::None,
+            proxy_requested: false,
             mime_types: Vec::new(),
             offered_atoms: HashMap::new(),
             pending_transfers: Arc::new(Mutex::new(HashMap::new())),
@@ -992,7 +1113,7 @@ pub fn read_selection_callback(
     transfer.last_activity = Instant::now();
 
     if len > 0 {
-        transfer.source_data.extend(&buf[..len]);
+        transfer.push_bytes(&buf[..len]);
         let buffered = transfer.source_data.len();
         let step = transfer.phase.with_typed(|st| match st {
             OutgoingPhaseAny::ReadingDirect(s) => {
@@ -1052,6 +1173,7 @@ pub fn read_selection_callback(
             | OutgoingStep::WaitForDelete { .. } => return Ok(OutgoingAction::DoneReading),
         }
     } else {
+        transfer.flush_pending_utf8_eof();
         let buffered = transfer.source_data.len();
         let step = transfer.phase.with_typed(|st| match st {
             OutgoingPhaseAny::ReadingDirect(s) => {
@@ -1131,15 +1253,13 @@ pub fn write_selection_callback(
         }
         Ok(false) => Ok(IncomingAction::WaitForWritable),
         Err(err) => {
-            warn!(?err, "Transfer errored");
+            warn!(?err, "Transfer errored; aborting incoming selection transfer");
+            transfer.source_data.clear();
             if transfer.incr {
-                // even if it failed, we still need to drain the incr transfer
-                conn.delete_property(*transfer.window, atoms._WL_SELECTION)?;
-                conn.flush()?;
-                Ok(IncomingAction::WaitForProperty)
-            } else {
-                Ok(IncomingAction::Done)
+                let _ = conn.delete_property(*transfer.window, atoms._WL_SELECTION);
+                let _ = conn.flush();
             }
+            Ok(IncomingAction::Done)
         }
     }
 }

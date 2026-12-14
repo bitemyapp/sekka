@@ -492,6 +492,10 @@ impl DndFocus<State> for Focus {
             _ => {}
         }
     }
+
+    fn is_x11_surface(&self, xwm: smithay::xwayland::xwm::XwmId) -> bool {
+        matches!(self, Focus::X11(x) if x.xwm_id() == Some(xwm))
+    }
 }
 
 /// The popup grab in force (an xdg_popup.grab): its root surface (the

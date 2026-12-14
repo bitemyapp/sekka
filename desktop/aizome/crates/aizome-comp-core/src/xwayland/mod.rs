@@ -106,7 +106,7 @@ pub struct XWaylandManager {
     pub(super) next_allowed_spawn: Option<Instant>,
     pub(super) backoff: Duration,
     /// Last applied scale/cursor/theme snapshot so we don't spam XSETTINGS/RESOURCE_MANAGER.
-    pub(super) last_settings: Option<settings::SyncedX11Settings>,
+    last_settings: Option<settings::SyncedX11Settings>,
     pub(super) last_primary: Option<String>,
     /// Last synced bottom-to-top X11 stacking order so Wayland-only focus
     /// changes skip redundant `X11Wm::update_stacking_order_upwards` calls.

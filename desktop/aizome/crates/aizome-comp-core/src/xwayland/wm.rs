@@ -470,15 +470,32 @@ impl XwmHandler for State {
         _timestamp: u32,
         currently_active_window: Option<X11Surface>,
     ) {
-        let Some(id) = self.az.xwayland.win_id_for_x11(window.window_id()) else { return };
-        // Only grant focus change without urgency if the claimed active window
-        // actually holds keyboard focus right now (prevents background focus stealing).
-        let valid = currently_active_window.as_ref().is_some_and(|claimed| {
-            self.az
-                .seat
-                .get_keyboard()
-                .and_then(|k| k.current_focus())
-                .is_some_and(|f| matches!(f, Focus::X11(ref cur) if cur.window_id() == claimed.window_id()))
+        let req_xid = window.window_id();
+        let Some(id) = self.az.xwayland.win_id_for_x11(req_xid) else { return };
+        // Do not trust client-supplied `currently_active_window` alone: any X11
+        // app can read `_NET_ACTIVE_WINDOW` from root and echo it back to steal
+        // focus. Allow focus transfer without urgency only when the currently
+        // focused X11 window is the same window, belongs to the same
+        // authoritative XRes PID (same app), or shares a transient parent/child
+        // link with the requested window. Otherwise mark urgent without stealing.
+        let focused_x11 = self.az.seat.get_keyboard().and_then(|k| k.current_focus()).and_then(|f| match f {
+            Focus::X11(cur) => Some(cur),
+            Focus::Wayland(_) => None,
+        });
+        let valid = focused_x11.is_some_and(|cur| {
+            let cur_xid = cur.window_id();
+            if cur_xid == req_xid {
+                return true;
+            }
+            if window.is_transient_for() == Some(cur_xid) || cur.is_transient_for() == Some(req_xid) {
+                return true;
+            }
+            let req_pid = self.az.xwayland.cached_pid(req_xid);
+            let cur_pid = self.az.xwayland.cached_pid(cur_xid);
+            if req_pid.is_some() && req_pid == cur_pid {
+                return currently_active_window.as_ref().is_none_or(|c| c.window_id() == cur_xid);
+            }
+            false
         });
         self.toplevel_request(id, ToplevelRequest::Activate { valid });
     }
@@ -531,11 +548,7 @@ impl XwmHandler for State {
             }),
         };
         if let Some(bytes) = compositor_bytes {
-            std::thread::spawn(move || {
-                use std::io::Write;
-                let mut f = std::fs::File::from(fd);
-                let _ = f.write_all(&bytes);
-            });
+            crate::handlers::stream_bytes_to_fd(&self.az.lh, bytes, fd);
             return;
         }
         match selection {

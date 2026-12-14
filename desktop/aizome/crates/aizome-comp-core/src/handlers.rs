@@ -104,6 +104,95 @@ pub enum SelectionData {
     X11,
 }
 
+/// Streams an in-memory selection payload (e.g. a screenshot PNG) to `fd`
+/// without spawning OS threads, using non-blocking writes on calloop with an
+/// idle timeout so slow or stalled readers cannot exhaust threads or fds.
+pub(crate) fn stream_bytes_to_fd(
+    lh: &smithay::reexports::calloop::LoopHandle<'static, State>,
+    bytes: Arc<Vec<u8>>,
+    fd: OwnedFd,
+) {
+    use std::cell::Cell;
+    use std::io::Write;
+    use std::os::fd::AsRawFd;
+    use std::rc::Rc;
+    use std::time::{Duration, Instant};
+
+    use smithay::reexports::calloop::generic::Generic;
+    use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
+    use smithay::reexports::calloop::{Interest, Mode, PostAction, RegistrationToken};
+
+    const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
+
+    let file = std::fs::File::from(fd);
+    // SAFETY: `file` owns a valid open file descriptor.
+    let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) };
+    if flags >= 0 {
+        unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) };
+    }
+
+    let mut offset = 0usize;
+    while offset < bytes.len() {
+        match (&file).write(&bytes[offset..]) {
+            Ok(0) => return,
+            Ok(n) => offset += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+            Err(_) => return,
+        }
+    }
+    if offset >= bytes.len() {
+        return;
+    }
+
+    let last_activity = Rc::new(Cell::new(Instant::now()));
+    let timer_slot: Rc<Cell<Option<RegistrationToken>>> = Rc::new(Cell::new(None));
+    let fd_slot: Rc<Cell<Option<RegistrationToken>>> = Rc::new(Cell::new(None));
+
+    let last_activity_w = last_activity.clone();
+    let timer_slot_w = timer_slot.clone();
+    let fd_slot_w = fd_slot.clone();
+
+    let Ok(fd_token) = lh.insert_source(Generic::new(file, Interest::WRITE, Mode::Level), move |_, file, state| {
+        while offset < bytes.len() {
+            match (&**file).write(&bytes[offset..]) {
+                Ok(0) => break,
+                Ok(n) => {
+                    offset += n;
+                    last_activity_w.set(Instant::now());
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return Ok(PostAction::Continue),
+                Err(_) => break,
+            }
+        }
+        fd_slot_w.set(None);
+        if let Some(t) = timer_slot_w.take() {
+            state.az.lh.remove(t);
+        }
+        Ok(PostAction::Remove)
+    }) else {
+        return;
+    };
+    fd_slot.set(Some(fd_token));
+
+    let timer_slot_t = timer_slot.clone();
+    if let Ok(t_token) = lh.insert_source(Timer::from_duration(STREAM_IDLE_TIMEOUT), move |_, _, state| {
+        let elapsed = last_activity.get().elapsed();
+        if elapsed >= STREAM_IDLE_TIMEOUT {
+            timer_slot_t.set(None);
+            if let Some(ft) = fd_slot.take() {
+                state.az.lh.remove(ft);
+            }
+            TimeoutAction::Drop
+        } else {
+            TimeoutAction::ToDuration(STREAM_IDLE_TIMEOUT - elapsed)
+        }
+    }) {
+        timer_slot.set(Some(t_token));
+    }
+}
+
 impl SelectionHandler for State {
     type SelectionUserData = SelectionData;
 
@@ -126,13 +215,7 @@ impl SelectionHandler for State {
     ) {
         match data {
             SelectionData::Bytes(bytes) => {
-                let bytes = bytes.clone();
-                // Write on a thread: the reader may be slow, and it mustn't stall us.
-                std::thread::spawn(move || {
-                    use std::io::Write;
-                    let mut f = std::fs::File::from(fd);
-                    let _ = f.write_all(&bytes);
-                });
+                stream_bytes_to_fd(&self.az.lh, bytes.clone(), fd);
             }
             SelectionData::X11 => {
                 if let Some(wm) = self.az.xwayland.wm.as_mut()

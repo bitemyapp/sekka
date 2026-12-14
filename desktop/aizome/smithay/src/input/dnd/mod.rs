@@ -134,6 +134,15 @@ pub trait DndFocus<D: SeatHandler>: WaylandFocus + IsAlive + PartialEq {
     /// An active Drag'n'Drop operation, which has previously
     /// entered the client, has been dropped.
     fn drop<S: Source>(&self, data: &mut D, offer: Option<&mut Self::OfferData<S>>, seat: &Seat<D>);
+
+    /// Whether this target is an X11 surface owned by `xwm`.
+    ///
+    /// Used by `XWmDnd` to verify that an incoming `XdndSelection` claim came
+    /// from an active button grab on an X11 surface of this XWM rather than a
+    /// Wayland client or compositor grab.
+    fn is_x11_surface(&self, _xwm: crate::xwayland::xwm::XwmId) -> bool {
+        false
+    }
 }
 #[cfg(not(feature = "xwayland"))]
 /// A potential Drag'n'Drop target
