@@ -132,6 +132,7 @@ impl CompositorHandler for State {
             self.backend.release_shm_after_import(surface, &fresh_shm);
         }
 
+        let mut handled = false;
         let mut root = surface.clone();
         if !is_sync_subsurface(surface) {
             while let Some(parent) = get_parent(&root) {
@@ -140,10 +141,12 @@ impl CompositorHandler for State {
             if let Some(i) =
                 self.az.unmapped.iter().position(|u| u.window.toplevel().is_some_and(|t| t.wl_surface() == &root))
             {
+                handled = true;
                 if &root == surface {
                     self.commit_unmapped(i);
                 }
             } else if let Some(id) = self.az.window_for_surface(&root) {
+                handled = true;
                 self.commit_mapped(id, &root == surface);
             }
         }
@@ -183,8 +186,9 @@ impl CompositorHandler for State {
             }
         }
 
-        self.commit_layer(surface);
-        self.commit_misc(surface);
+        if !handled && !self.commit_layer(surface) {
+            self.commit_misc(surface);
+        }
         self.point_at_new_surface();
     }
 }
@@ -366,7 +370,7 @@ impl State {
         }
     }
 
-    fn commit_layer(&mut self, surface: &WlSurface) {
+    fn commit_layer(&mut self, surface: &WlSurface) -> bool {
         type LayerLayout = (
             smithay::utils::Size<i32, Logical>,
             Option<smithay::utils::Size<i32, Logical>>,
@@ -387,7 +391,7 @@ impl State {
             .find(|o| layer_map_for_output(o).layer_for_surface(surface, WindowSurfaceType::TOPLEVEL).is_some())
             .cloned()
         else {
-            return;
+            return false;
         };
         let surface_size = with_renderer_surface_state(surface, |s| s.surface_size()).flatten();
         let (initial_sent, layout, unchanged) = with_states(surface, |s| {
@@ -459,6 +463,7 @@ impl State {
         }
         self.update_keyboard_focus();
         self.az.queue_redraw(&output);
+        true
     }
 
     fn commit_misc(&mut self, surface: &WlSurface) {

@@ -114,6 +114,9 @@ pub struct XWaylandManager {
     /// Last applied scale/cursor/theme snapshot so we don't spam XSETTINGS/RESOURCE_MANAGER.
     last_settings: Option<SyncedX11Settings>,
     last_primary: Option<String>,
+    /// Last synced bottom-to-top X11 stacking order so Wayland-only focus
+    /// changes skip redundant `X11Wm::update_stacking_order_upwards` calls.
+    last_stacking: Vec<X11Window>,
 }
 
 impl XWaylandManager {
@@ -158,6 +161,7 @@ impl XWaylandManager {
             }
             keep
         });
+        self.last_stacking.clear();
     }
 }
 
@@ -372,6 +376,7 @@ fn spawn_xwayland(state: &mut State, sockets: XWaylandSockets) {
                     state.az.xwayland.wm = Some(wm);
                     state.az.xwayland.last_settings = None;
                     state.az.xwayland.last_primary = None;
+                    state.az.xwayland.last_stacking.clear();
                     sync_outputs(state);
                     sync_stacking(state);
                     sync_initial_selections(state);
@@ -496,6 +501,7 @@ fn teardown_xwayland(state: &mut State) {
     state.az.xwayland.or_rects.clear();
     state.az.xwayland.last_settings = None;
     state.az.xwayland.last_primary = None;
+    state.az.xwayland.last_stacking.clear();
 
     let or_windows: Vec<_> = state.az.x11_override_redirect.drain(..).collect();
     for s in or_windows {
@@ -632,6 +638,9 @@ fn schedule_lazy_socket_rearm(state: &mut State, display_num: Option<u32>, remai
 /// `XSETTINGS` (scale, cursor theme/size, GTK theme/font, Xft), and RandR
 /// primary output whenever outputs, settings, or `X11Wm` change.
 pub fn sync_outputs(state: &mut State) {
+    if state.az.xwayland.wm.is_none() {
+        return;
+    }
     let primary = state.az.primary_output();
     let scale = desired_scale(state);
     let primary_name = primary.as_ref().map(|o| o.name());
@@ -766,7 +775,9 @@ pub fn sync_cursor(state: &mut State) {
 /// are placed strictly beneath every shown X11 window so X11 pointer routing
 /// never delivers a click to a hidden window.
 pub fn sync_stacking(state: &mut State) {
-    let Some(wm) = state.az.xwayland.wm.as_mut() else { return };
+    if state.az.xwayland.wm.is_none() {
+        return;
+    }
     let shown = &state.az.view.stacking;
     let mut unshown: Vec<(WinId, &X11Surface)> = state
         .az
@@ -781,11 +792,18 @@ pub fn sync_stacking(state: &mut State) {
         .map(|(_, x)| x.clone())
         .chain(shown.iter().filter_map(|id| state.az.windows.get(id).and_then(|m| m.x11()).cloned()))
         .collect();
-    if !order.is_empty()
-        && let Err(e) = wm.update_stacking_order_upwards(order.iter())
-    {
-        debug!("syncing X11 stacking order: {e}");
+    let xids: Vec<X11Window> = order.iter().map(X11Surface::window_id).collect();
+    if xids == state.az.xwayland.last_stacking {
+        return;
     }
+    if !order.is_empty() {
+        let Some(wm) = state.az.xwayland.wm.as_mut() else { return };
+        if let Err(e) = wm.update_stacking_order_upwards(order.iter()) {
+            debug!("syncing X11 stacking order: {e}");
+            return;
+        }
+    }
+    state.az.xwayland.last_stacking = xids;
 }
 
 /// Derives an Aizome `app_id` for an X11 window (`WM_CLASS` class, else instance).
@@ -945,24 +963,23 @@ pub fn override_redirect_under(state: &State, pos: Point<f64, Logical>) -> Optio
         return None;
     }
     for x11 in state.az.x11_override_redirect.iter().rev() {
+        let geo = x11.last_configure();
+        let origin = geo.loc.to_f64();
+        let local = pos - origin;
+        if local.x < 0.0 || local.y < 0.0 || local.x >= geo.size.w as f64 || local.y >= geo.size.h as f64 {
+            continue;
+        }
         if x11.window_type() == Some(WmWindowType::Dnd) {
             continue;
         }
         let Some(wl_surface) = x11.wl_surface() else { continue };
-        let geo = x11.last_configure();
-        let origin = geo.loc.to_f64();
-        let local = pos - origin;
-        if local.x >= 0.0
-            && local.y >= 0.0
-            && local.x < geo.size.w as f64
-            && local.y < geo.size.h as f64
-            && smithay::desktop::utils::under_from_surface_tree(
-                &wl_surface,
-                local,
-                (0, 0),
-                smithay::desktop::WindowSurfaceType::ALL,
-            )
-            .is_some()
+        if smithay::desktop::utils::under_from_surface_tree(
+            &wl_surface,
+            local,
+            (0, 0),
+            smithay::desktop::WindowSurfaceType::ALL,
+        )
+        .is_some()
         {
             return Some((Focus::X11(x11.clone()), origin));
         }
@@ -1146,8 +1163,8 @@ impl XwmHandler for State {
                 };
                 if target.size.w > 0 && target.size.h > 0 && target != last {
                     let _ = window.configure(target);
+                    self.redraw_window_now(id);
                 }
-                self.redraw_window_now(id);
                 return;
             }
         }

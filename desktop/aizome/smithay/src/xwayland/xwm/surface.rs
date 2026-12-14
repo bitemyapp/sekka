@@ -38,7 +38,7 @@ use std::{
     borrow::Cow,
     collections::HashSet,
     sync::{
-        Arc, Mutex, MutexGuard, Weak,
+        Arc, Mutex, Weak,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
@@ -795,6 +795,18 @@ impl X11Surface {
                 let is_extended = matches!(counter, SyncRequestCounter::Extended(_));
                 state.sync_tracker.set_extended(is_extended);
 
+                // Lazily arm the XSync counter alarm only when a sync request
+                // is actually in flight so idle/animating GTK/Qt/Chromium
+                // windows do not wake the compositor twice per paint.
+                if let Err(err) = self.init_sync_alarm(state) {
+                    state.sync_counter = None;
+                    return Err(match err {
+                        ReplyOrIdError::ConnectionError(e) => SyncRequestError::Connection(e),
+                        ReplyOrIdError::X11Error(e) => SyncRequestError::X11(e),
+                        ReplyOrIdError::IdsExhausted => SyncRequestError::IdsExhausted,
+                    });
+                }
+
                 // Arm timeout BEFORE mutating counter/sending wire messages so any error
                 // leaves state untouched and commits unpaused.
                 self.init_sync_timeout(state, timeout)?;
@@ -867,9 +879,10 @@ impl X11Surface {
 
     /// Creates a sync alarm for the specified counter.
     ///
-    /// This causes the X server to send us an X event every time the client increments the
-    /// counter by at least +1.
-    fn init_sync_alarm(&self, state: &mut MutexGuard<'_, SharedSurfaceState>) -> Result<(), ReplyOrIdError> {
+    /// Armed lazily by [`send_sync_request`] and torn down once no sync request
+    /// is pending, so extended sync counters do not wake the compositor on every
+    /// normal client paint.
+    fn init_sync_alarm(&self, state: &mut SharedSurfaceState) -> Result<(), ReplyOrIdError> {
         if let Some(counter) = &state.sync_counter {
             if state.sync_alarm.is_none() {
                 let conn = self.conn.upgrade().ok_or(ConnectionError::UnknownError)?;
@@ -910,14 +923,18 @@ impl X11Surface {
         Ok(())
     }
 
-    /// Destroys the counter sync alarm and finishes any in-flight sync.
-    fn destroy_sync_alarm(&self, state: &mut MutexGuard<'_, SharedSurfaceState>) {
+    fn destroy_sync_alarm_only(&self, state: &mut SharedSurfaceState) {
         if let Some(sync_alarm) = state.sync_alarm.take() {
             if let Some(conn) = self.conn.upgrade() {
                 let _ = conn.sync_destroy_alarm(sync_alarm);
                 let _ = conn.flush();
             }
         }
+    }
+
+    /// Destroys the counter sync alarm and finishes any in-flight sync.
+    fn destroy_sync_alarm(&self, state: &mut SharedSurfaceState) {
+        self.destroy_sync_alarm_only(state);
         self.finish_pending_sync(state);
     }
 
@@ -1036,6 +1053,9 @@ impl X11Surface {
             state.last_configure = pending_configure;
         }
         self.destroy_sync_timeout(state);
+        if state.buffered_configure.is_none() {
+            self.destroy_sync_alarm_only(state);
+        }
         self.set_allow_commits(state, true);
     }
 
@@ -1126,39 +1146,30 @@ impl X11Surface {
         state: &mut SharedSurfaceState,
         wl_surface: &WlSurface,
     ) {
+        if state.opaque_region.is_some() {
+            state.opaque_region_dirty = true;
+        }
         let hook_id = {
             let state = Arc::downgrade(&self.state);
-            let conn = self.conn.clone();
-            let window = self.window;
-            let property_atom = self.atoms._NET_WM_OPAQUE_REGION;
-            let client_scale = self.client_scale.clone();
 
             compositor::add_pre_commit_hook::<D, _>(wl_surface, move |_, _, wl_surface| {
                 if let Some(state) = state.upgrade() {
-                    let update_opaque_region_if_needed = || {
-                        if state.lock().unwrap().opaque_region_dirty {
-                            if let Some(conn) = conn.upgrade() {
-                                if let Ok(opaque_region) =
-                                    fetch_opaque_regions(&conn, window, property_atom, client_scale.as_ref())
-                                {
-                                    let mut state = state.lock().unwrap();
-                                    state.opaque_region = opaque_region;
-                                    state.opaque_region_dirty = false;
-                                    return Some(state.opaque_region.clone());
-                                }
-                            }
+                    let updated = {
+                        let mut guard = state.lock().unwrap();
+                        if guard.opaque_region_dirty {
+                            guard.opaque_region_dirty = false;
+                            Some(guard.opaque_region.clone())
+                        } else {
+                            None
                         }
-                        None
                     };
-
-                    let opaque_region = update_opaque_region_if_needed()
-                        .unwrap_or_else(|| state.lock().unwrap().opaque_region.clone());
-
-                    compositor::with_states(wl_surface, |states| {
-                        let mut guard = states.cached_state.get::<SurfaceAttributes>();
-                        let attrs = guard.pending();
-                        attrs.opaque_region = opaque_region;
-                    });
+                    if let Some(opaque_region) = updated {
+                        compositor::with_states(wl_surface, |states| {
+                            let mut guard = states.cached_state.get::<SurfaceAttributes>();
+                            let attrs = guard.pending();
+                            attrs.opaque_region = opaque_region;
+                        });
+                    }
                 }
             })
         };
@@ -1186,25 +1197,13 @@ impl X11Surface {
             let xdnd_active = self.xdnd_active.clone();
 
             compositor::add_pre_commit_hook::<D, _>(wl_surface, move |_, _, _| {
-                let (Some(state_arc), Some(user_data)) = (weak_state.upgrade(), weak_user_data.upgrade())
-                else {
+                let Some(state_arc) = weak_state.upgrade() else {
                     return;
                 };
-                let surface = X11Surface {
-                    instance_id,
-                    xwm,
-                    client_scale: client_scale.clone(),
-                    window,
-                    focus_release: focus_release.clone(),
-                    conn: conn.clone(),
-                    atoms,
-                    servertime_counter,
-                    state: state_arc,
-                    xdnd_active: xdnd_active.clone(),
-                    user_data,
-                };
+                // Fast path: steady-state X11 frames have no buffered sync configure;
+                // avoid cloning Arcs and constructing a temporary X11Surface.
                 let (buffered_configure, timeout) = {
-                    let mut state = surface.state.lock().unwrap();
+                    let mut state = state_arc.lock().unwrap();
                     let buffered_configure = if !state.sync_tracker.is_in_flight()
                         && state
                             .buffered_configure
@@ -1218,6 +1217,22 @@ impl X11Surface {
                 };
 
                 if let Some(buffered_configure) = buffered_configure {
+                    let Some(user_data) = weak_user_data.upgrade() else {
+                        return;
+                    };
+                    let surface = X11Surface {
+                        instance_id,
+                        xwm,
+                        client_scale: client_scale.clone(),
+                        window,
+                        focus_release: focus_release.clone(),
+                        conn: conn.clone(),
+                        atoms,
+                        servertime_counter,
+                        state: state_arc,
+                        xdnd_active: xdnd_active.clone(),
+                        user_data,
+                    };
                     if let Err(err) = surface.configure_with_sync(buffered_configure, Some(timeout)) {
                         tracing::info!(
                             "Failed to send buffered surface configure/sync for window 0x{:08x}: {err}",
@@ -1561,27 +1576,28 @@ impl X11Surface {
     ///
     /// Allows the client to e.g. stop rendering.
     pub fn set_hidden(&self, suspended: bool) -> Result<(), ConnectionError> {
-        if suspended {
-            self.change_net_state(&[self.atoms._NET_WM_STATE_HIDDEN], &[])?;
+        let changed = if suspended {
+            self.change_net_state(&[self.atoms._NET_WM_STATE_HIDDEN], &[])?
         } else {
-            self.change_net_state(&[], &[self.atoms._NET_WM_STATE_HIDDEN])?;
-        }
+            self.change_net_state(&[], &[self.atoms._NET_WM_STATE_HIDDEN])?
+        };
 
-        if let Some(conn) = self.conn.upgrade() {
-            if self.state.lock().unwrap().mapped_onto.is_some() {
-                let wm_state = if suspended {
-                    3u32 /*IconicState*/
-                } else {
-                    1u32 /*NormalState*/
-                };
-                conn.change_property32(
-                    PropMode::REPLACE,
-                    self.window,
-                    self.atoms.WM_STATE,
-                    self.atoms.WM_STATE,
-                    &[wm_state, 0 /*WINDOW_NONE*/],
-                )?;
-            }
+        if changed
+            && let Some(conn) = self.conn.upgrade()
+            && self.state.lock().unwrap().mapped_onto.is_some()
+        {
+            let wm_state = if suspended {
+                3u32 /*IconicState*/
+            } else {
+                1u32 /*NormalState*/
+            };
+            conn.change_property32(
+                PropMode::REPLACE,
+                self.window,
+                self.atoms.WM_STATE,
+                self.atoms.WM_STATE,
+                &[wm_state, 0 /*WINDOW_NONE*/],
+            )?;
         }
         Ok(())
     }
@@ -1698,7 +1714,7 @@ impl X11Surface {
             })
     }
 
-    fn change_net_state(&self, added: &[Atom], removed: &[Atom]) -> Result<(), ConnectionError> {
+    fn change_net_state(&self, added: &[Atom], removed: &[Atom]) -> Result<bool, ConnectionError> {
         let mut state = self.state.lock().unwrap();
 
         let mut changed = false;
@@ -1728,7 +1744,7 @@ impl X11Surface {
             )?;
         }
 
-        Ok(())
+        Ok(changed)
     }
 
     /// Input handling model requested by the underlying X11 window.
@@ -1748,6 +1764,18 @@ impl X11Surface {
     }
 
     pub(super) fn update_properties(&self) -> Result<(), ConnectionError> {
+        let is_or = self.state.lock().unwrap().override_redirect;
+        if is_or {
+            // Override-redirect windows (menus, tooltips, DnD icons) do not use
+            // managed WM hints, protocols/sync counters, startup IDs, or frame
+            // extents; keep CreateNotify lightweight.
+            self.update_net_window_type()?;
+            self.update_transient_for()?;
+            self.update_pid()?;
+            self.update_opacity()?;
+            self.update_opaque_region()?;
+            return Ok(());
+        }
         self.update_title()?;
         self.update_class()?;
         self.update_protocols()?;
@@ -1760,17 +1788,23 @@ impl X11Surface {
         self.update_startup_id()?;
         self.update_pid()?;
         self.update_opacity()?;
+        self.update_opaque_region()?;
+        self.update_toolkit_frame_extents()?;
+        Ok(())
+    }
+
+    fn update_opaque_region(&self) -> Result<(), ConnectionError> {
         if let Some(conn) = self.conn.upgrade() {
-            let mut state = self.state.lock().unwrap();
-            state.opaque_region = fetch_opaque_regions(
+            let opaque_region = fetch_opaque_regions(
                 &conn,
                 self.window,
                 self.atoms._NET_WM_OPAQUE_REGION,
                 self.client_scale.as_ref(),
             )?;
-            state.opaque_region_dirty = false;
+            let mut state = self.state.lock().unwrap();
+            state.opaque_region = opaque_region;
+            state.opaque_region_dirty = true;
         }
-        self.update_toolkit_frame_extents()?;
         Ok(())
     }
 
@@ -1821,9 +1855,7 @@ impl X11Surface {
                 Ok(Some(WmWindowProperty::Opacity))
             }
             atom if atom == self.atoms._NET_WM_OPAQUE_REGION => {
-                let mut state = self.state.lock().unwrap();
-                state.opaque_region = None;
-                state.opaque_region_dirty = true;
+                self.update_opaque_region()?;
                 Ok(None)
             }
             atom if atom == self.atoms._GTK_FRAME_EXTENTS => {
@@ -2042,19 +2074,13 @@ impl X11Surface {
                 state.sync_counter = counter;
                 self.destroy_sync_alarm(&mut state);
             }
-
-            if let Err(err) = self.init_sync_alarm(&mut state) {
-                state.sync_counter = None;
-                match err {
-                    ReplyOrIdError::ConnectionError(err) => Err(err),
-                    _ => Err(ConnectionError::UnknownError),
-                }
-            } else {
-                Ok(())
-            }
+            // Do NOT arm the XSync counter alarm eagerly here; `send_sync_request`
+            // arms it lazily when `configure_with_sync` is actually used and
+            // `finish_pending_sync` disarms it on ack/timeout.
+            Ok(())
         } else {
             state.sync_counter = None;
-            let _ = self.init_sync_alarm(&mut state);
+            self.destroy_sync_alarm(&mut state);
             Ok(())
         }
     }
@@ -2087,10 +2113,10 @@ impl X11Surface {
     }
 
     fn update_title(&self) -> Result<(), ConnectionError> {
-        let title = self
-            .read_window_property_string(self.atoms._NET_WM_NAME)?
-            .or(self.read_window_property_string(AtomEnum::WM_NAME)?)
-            .unwrap_or_default();
+        let title = match self.read_window_property_string(self.atoms._NET_WM_NAME)? {
+            Some(title) => title,
+            None => self.read_window_property_string(AtomEnum::WM_NAME)?.unwrap_or_default(),
+        };
 
         let mut state = self.state.lock().unwrap();
         state.title = title;
@@ -2716,6 +2742,11 @@ impl WaylandFocus for X11Surface {
     }
 }
 
+/// Upper bound on `_NET_WM_OPAQUE_REGION` cardinals read from an untrusted X11
+/// client (4096 u32s = 1024 rectangles). Oversized/truncated regions are
+/// discarded rather than risking OOM on the compositor thread.
+const MAX_OPAQUE_REGION_U32S: u32 = 4096;
+
 fn fetch_opaque_regions(
     conn: &Arc<RustConnection>,
     window: X11Window,
@@ -2723,11 +2754,26 @@ fn fetch_opaque_regions(
     client_scale: Option<&Arc<AtomicF64>>,
 ) -> Result<Option<RegionAttributes>, ConnectionError> {
     let reply = conn
-        .get_property(false, window, property_atom, AtomEnum::CARDINAL, 0, u32::MAX)?
+        .get_property(
+            false,
+            window,
+            property_atom,
+            AtomEnum::CARDINAL,
+            0,
+            MAX_OPAQUE_REGION_U32S,
+        )?
         .reply_unchecked()?;
 
     let opaque_region = reply
         .and_then(|reply| {
+            if reply.bytes_after > 0 {
+                tracing::warn!(
+                    window,
+                    bytes_after = reply.bytes_after,
+                    "discarding oversized _NET_WM_OPAQUE_REGION property"
+                );
+                return None;
+            }
             reply.value32().map(|values| {
                 let client_scale = client_scale
                     .as_ref()

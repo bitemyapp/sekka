@@ -1033,6 +1033,10 @@ impl XWmDnd {
         sent_drop
     }
 
+    pub fn has_active_offer(&self) -> bool {
+        self.active_offer.is_some()
+    }
+
     pub fn handle_finished(&mut self, status_msg: ClientMessageData) {
         let mut finish_offer = false;
         if let Some(offer) = self.active_offer.as_ref() {
@@ -1678,6 +1682,7 @@ struct XwmOfferState {
     supported_actions: SmallVec<[DndAction; 3]>,
     primary_mime: Option<String>,
     mime_atoms: Vec<Atom>,
+    endpoint_cache: HashMap<X11Window, Option<TargetEndpoint>>,
 
     last_pos: Point<f64, Logical>,
     pos_cached: Option<Point<f64, Logical>>,
@@ -1764,14 +1769,36 @@ fn xdnd_endpoint_of(
     )))
 }
 
+fn xdnd_endpoint_of_cached(
+    window: X11Window,
+    cache: &mut HashMap<X11Window, Option<TargetEndpoint>>,
+    conn: &impl ConnectionExt,
+    atoms: &Atoms,
+) -> Result<Option<TargetEndpoint>, ConnectionError> {
+    if let Some(cached) = cache.get(&window) {
+        return Ok(*cached);
+    }
+    let ep = xdnd_endpoint_of(window, conn, atoms)?;
+    // Cap cache size per drag to stay bounded on pathological window trees.
+    if cache.len() < 256 {
+        cache.insert(window, ep);
+    }
+    Ok(ep)
+}
+
 /// Walk down the X11 child window hierarchy under `(root_x, root_y)` starting at
 /// `top_window`, returning the deepest `XdndAware` window (essential for embedded
 /// plugin windows such as VST3 editors inside DAW host windows).
+///
+/// Reuses `cache` for per-window `XdndProxy`/`XdndAware` property results across
+/// motions within the same drag so steady-state motion only issues
+/// `translate_coordinates` queries.
 fn find_xdnd_endpoint(
     root: X11Window,
     top_window: X11Window,
     root_x: i32,
     root_y: i32,
+    cache: &mut HashMap<X11Window, Option<TargetEndpoint>>,
     conn: &impl ConnectionExt,
     atoms: &Atoms,
 ) -> Result<Option<TargetEndpoint>, ConnectionError> {
@@ -1779,7 +1806,7 @@ fn find_xdnd_endpoint(
     let src_y = root_y.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
 
     let mut current = top_window;
-    let mut best = xdnd_endpoint_of(current, conn, atoms)?;
+    let mut best = xdnd_endpoint_of_cached(current, cache, conn, atoms)?;
 
     for _ in 0..MAX_CHILD_TRAVERSAL_DEPTH {
         let Some(reply) = conn
@@ -1792,7 +1819,7 @@ fn find_xdnd_endpoint(
             break;
         }
         current = reply.child;
-        if let Some(ep) = xdnd_endpoint_of(current, conn, atoms)? {
+        if let Some(ep) = xdnd_endpoint_of_cached(current, cache, conn, atoms)? {
             best = Some(ep);
         }
     }
@@ -1823,7 +1850,7 @@ fn collect_xdnd_mime_atoms(
         // Also expose literal `text/plain;charset=utf-8` alongside `UTF8_STRING`
         // for GTK/Qt/Electron X11 targets that look up the MIME name directly.
         if mime == "text/plain;charset=utf-8" {
-            let literal = conn.intern_atom(false, mime.as_bytes())?.reply()?.atom;
+            let literal = atoms.TEXT_PLAIN_UTF8;
             if literal != AtomEnum::NONE.into() && !result.contains(&literal) {
                 result.push(literal);
             }
@@ -1955,7 +1982,7 @@ impl<D: XwmHandler + SeatHandler> DndFocus<D> for X11Surface {
         data: &mut D,
         _dh: &DisplayHandle,
         source: Arc<S>,
-        seat: &Seat<D>,
+        _seat: &Seat<D>,
         location: Point<f64, Logical>,
         _serial: &Serial,
     ) -> Option<Self::OfferData<S>> {
@@ -1989,13 +2016,16 @@ impl<D: XwmHandler + SeatHandler> DndFocus<D> for X11Surface {
                 let _ = xwm.conn.flush();
             }
 
+            let client_scale = xwm.client_scale.load(Ordering::Acquire);
             let root_loc = (self.last_configure().loc + location.to_i32_round())
-                .to_client_precise_round::<_, i32>(xwm.client_scale.load(Ordering::Acquire));
+                .to_client_precise_round::<_, i32>(client_scale);
+            let mut endpoint_cache = HashMap::new();
             let endpoint = find_xdnd_endpoint(
                 xwm.screen.root,
                 self.window_id(),
                 root_loc.x,
                 root_loc.y,
+                &mut endpoint_cache,
                 &xwm.conn,
                 &self.atoms,
             )
@@ -2033,15 +2063,32 @@ impl<D: XwmHandler + SeatHandler> DndFocus<D> for X11Surface {
                     .unwrap_or(DndAction::None)
             };
 
-            let mut offer = XwmOfferData {
+            let mut phase = OfferPhase::new(OfferCtx::default());
+            phase.with_typed(|st| match st {
+                OfferPhaseAny::HoverIdle(s) => (s.on_motion().into(), ()),
+                other => (other, ()),
+            });
+            send_xdnd_position(
+                &xwm.conn,
+                *xwm.dnd.selection.window,
+                &endpoint,
+                self,
+                location,
+                initial_action,
+                &xwm.atoms,
+                client_scale,
+            );
+
+            let offer = XwmOfferData {
                 state: Arc::new(Mutex::new(XwmOfferState {
                     endpoint,
-                    phase: OfferPhase::new(OfferCtx::default()),
+                    phase,
 
                     preferred_action: initial_action,
                     supported_actions: metadata.dnd_actions,
                     primary_mime,
                     mime_atoms,
+                    endpoint_cache,
 
                     last_pos: location,
                     pos_cached: None,
@@ -2057,7 +2104,6 @@ impl<D: XwmHandler + SeatHandler> DndFocus<D> for X11Surface {
                 source: offer.source.clone(),
             });
 
-            DndFocus::motion(self, data, Some(&mut offer), seat, location, InputTime::now());
             Some(offer)
         }
     }
@@ -2098,14 +2144,19 @@ impl<D: XwmHandler + SeatHandler> DndFocus<D> for X11Surface {
         // child drop targets (e.g., VST3 plugins) retargets cleanly.
         let root_loc = (self.last_configure().loc + location.to_i32_round())
             .to_client_precise_round::<_, i32>(client_scale);
-        if let Ok(Some(new_endpoint)) = find_xdnd_endpoint(
-            xwm.screen.root,
-            self.window_id(),
-            root_loc.x,
-            root_loc.y,
-            &xwm.conn,
-            &self.atoms,
-        ) {
+        let endpoint_res = {
+            let cache = &mut state.endpoint_cache;
+            find_xdnd_endpoint(
+                xwm.screen.root,
+                self.window_id(),
+                root_loc.x,
+                root_loc.y,
+                cache,
+                &xwm.conn,
+                &self.atoms,
+            )
+        };
+        if let Ok(Some(new_endpoint)) = endpoint_res {
             if new_endpoint != state.endpoint {
                 send_xdnd_leave(&xwm.conn, *xwm.dnd.selection.window, &state.endpoint, &self.atoms);
                 if send_xdnd_enter(

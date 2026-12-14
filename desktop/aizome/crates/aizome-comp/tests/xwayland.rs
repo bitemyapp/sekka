@@ -4382,3 +4382,113 @@ fn x11_override_redirect_repaints_after_move_and_resize_at_hidpi() {
     }
     panic!("HiDPI OR window remained visible after unmap");
 }
+
+fn frames_rendered(c: &Compositor) -> u64 {
+    match c.request(Request::Stats { reset: false }) {
+        aizome_ipc::Response::Stats { stats } => stats.outputs.iter().map(|o| o.frames_rendered).sum(),
+        r => panic!("unexpected Stats response: {r:?}"),
+    }
+}
+
+#[test]
+fn x11_idle_window_and_or_popup_produce_no_frames() {
+    // Verify idle-means-no-frames both before Xwayland activates (lazy mode)
+    // and while an idle managed X11 window + idle X11 OR popup are open.
+    let c = Compositor::start(xwayland_opts(&[]));
+    let display = wait_display(&c);
+    assert!(find_xwayland_children(c.pid()).is_empty(), "lazy mode must not spawn Xwayland eagerly");
+    c.settle();
+    let lazy_before = frames_rendered(&c);
+    std::thread::sleep(Duration::from_millis(350));
+    assert_eq!(frames_rendered(&c), lazy_before, "lazy mode must stay strictly idle with 0 extra frames");
+    assert!(find_xwayland_children(c.pid()).is_empty(), "idle wait must not spawn Xwayland");
+
+    let (conn, screen_num) = connect_x11(&display);
+    let _main = create_solid_x11_window(&conn, screen_num, 360, 260, 0x2233dd, "idle\0Idle", "Idle");
+    let w = c.wait_window("Idle");
+
+    let screen = &conn.setup().roots[screen_num];
+    let popup = conn.generate_id().unwrap();
+    conn.create_window(
+        screen.root_depth,
+        popup,
+        screen.root,
+        (w.geometry.x + 30) as i16,
+        (w.geometry.y + 30) as i16,
+        120,
+        80,
+        0,
+        WindowClass::INPUT_OUTPUT,
+        screen.root_visual,
+        &CreateWindowAux::new().override_redirect(1).background_pixel(0x22dd44).event_mask(EventMask::EXPOSURE),
+    )
+    .unwrap();
+    conn.map_window(popup).unwrap();
+    fill_x11_window(&conn, popup, 120, 80, 0x22dd44);
+    wait_pixel(&c, w.geometry.x + 80, w.geometry.y + 60, rgb(0x22dd44), Duration::from_secs(5), "OR popup visible");
+    c.settle();
+
+    let active_before = frames_rendered(&c);
+    std::thread::sleep(Duration::from_millis(450));
+    let active_after = frames_rendered(&c);
+    assert_eq!(
+        active_after, active_before,
+        "idle X11 window + idle OR popup must produce 0 extra frames (before={active_before}, after={active_after})"
+    );
+
+    // Drawing into the OR popup must still trigger a frame promptly.
+    fill_x11_window(&conn, popup, 120, 80, 0xdd2233);
+    wait_pixel(&c, w.geometry.x + 80, w.geometry.y + 60, rgb(0xdd2233), Duration::from_secs(2), "OR redraw works");
+    assert!(frames_rendered(&c) > active_after);
+}
+
+#[test]
+fn x11_wayland_focus_switch_causes_no_x11_stacking_churn() {
+    // Switching focus between Wayland windows must not trigger X11 GrabServer /
+    // restack / _NET_CLIENT_LIST_STACKING writes when the X11 stacking order is
+    // unchanged.
+    let c = Compositor::start(xwayland_opts(&[]));
+    let display = wait_display(&c);
+    let (conn, screen_num) = connect_x11(&display);
+    let screen = &conn.setup().roots[screen_num];
+    let xwin = create_solid_x11_window(&conn, screen_num, 300, 220, 0x2244aa, "stack\0Stack", "Stack");
+    let _xw = c.wait_window("Stack");
+
+    let _wl_a = c.client(Spec::new("org.example.wlA", 0x33aa44).size(300, 220));
+    let wa = c.wait_window("org.example.wlA");
+    let _wl_b = c.client(Spec::new("org.example.wlB", 0xaa4433).size(300, 220));
+    let wb = c.wait_window("org.example.wlB");
+    c.settle();
+
+    let net_stacking = intern(&conn, "_NET_CLIENT_LIST_STACKING");
+    conn.change_window_attributes(
+        screen.root,
+        &x11rb::protocol::xproto::ChangeWindowAttributesAux::new().event_mask(EventMask::PROPERTY_CHANGE),
+    )
+    .unwrap();
+    conn.flush().unwrap();
+    c.settle();
+    while conn.poll_for_event().unwrap().is_some() {}
+
+    for i in 0..8 {
+        let target = if i % 2 == 0 { wa.id } else { wb.id };
+        c.ok(Request::Focus { id: target });
+    }
+    c.settle();
+
+    let mut stacking_updates = 0usize;
+    let mut xwin_configures = 0usize;
+    while let Some(ev) = conn.poll_for_event().unwrap() {
+        match ev {
+            XEvent::PropertyNotify(p) if p.window == screen.root && p.atom == net_stacking => {
+                stacking_updates += 1;
+            }
+            XEvent::ConfigureNotify(cfg) if cfg.window == xwin => {
+                xwin_configures += 1;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(stacking_updates, 0, "Wayland-only focus switches must not rewrite _NET_CLIENT_LIST_STACKING");
+    assert_eq!(xwin_configures, 0, "Wayland-only focus switches must not restack/reconfigure X11 windows");
+}

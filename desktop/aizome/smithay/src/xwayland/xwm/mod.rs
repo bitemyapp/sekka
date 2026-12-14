@@ -218,6 +218,7 @@ mod atoms {
             // data formats
             UTF8_STRING,
             TEXT,
+            TEXT_PLAIN_UTF8: b"text/plain;charset=utf-8",
 
             // client -> server
             WM_NAME,
@@ -1290,41 +1291,38 @@ impl X11Wm {
         order: impl Iterator<Item = &'a W>,
         direction: StackingDirection,
     ) -> Result<(), ConnectionError> {
-        let _guard = scopeguard::guard((), |_| {
-            let _ = self.conn.ungrab_server();
-            let _ = self.conn.flush();
-        });
-        self.conn.grab_server()?;
+        // Index live windows once so pruning and stacking computation avoid
+        // repeated O(N) scans and heap allocations while holding a server grab.
+        let live_windows: HashMap<X11Window, &X11Surface> =
+            self.windows.iter().map(|s| (s.window_id(), s)).collect();
 
-        // Prune any ghost entries from client_list_stacking first so indices always
+        // Prune any ghost entries from client_list_stacking first so indices
         // correspond 1:1 with live `self.windows` entries.
         self.client_list_stacking
-            .retain(|w| self.windows.iter().any(|s| s.window_id() == *w));
+            .retain(|w| live_windows.contains_key(w));
 
         let mut last_pos = None;
-        let mut changed = false;
+        let mut ops: Vec<(X11Window, X11Window)> = Vec::new();
 
         for relatable in order {
-            let stacking_ordered_elems: Vec<&X11Surface> = self
+            let pos = self
                 .client_list_stacking
                 .iter()
-                .filter_map(|w| self.windows.iter().find(|s| s.window_id() == *w))
-                .collect();
-            let pos = stacking_ordered_elems.iter().position(|w| relatable.is_window(w));
+                .position(|w| live_windows.get(w).is_some_and(|s| relatable.is_window(s)));
             if let (Some(pos), Some(last_pos)) = (pos, last_pos) {
                 if direction.pos_comparator(pos, last_pos) {
-                    let sibling = stacking_ordered_elems[last_pos];
                     let sibling_id = self.client_list_stacking[last_pos];
-                    let elem = stacking_ordered_elems[pos];
                     let elem_id = self.client_list_stacking.remove(pos);
-                    self.conn.configure_window(
-                        elem.mapped_window_id().unwrap_or(elem_id),
-                        &ConfigureWindowAux::new()
-                            .sibling(sibling.mapped_window_id().unwrap_or(sibling_id))
-                            .stack_mode(direction.stack_mode()),
-                    )?;
+                    let sibling_wire = live_windows
+                        .get(&sibling_id)
+                        .and_then(|s| s.mapped_window_id())
+                        .unwrap_or(sibling_id);
+                    let elem_wire = live_windows
+                        .get(&elem_id)
+                        .and_then(|s| s.mapped_window_id())
+                        .unwrap_or(elem_id);
+                    ops.push((elem_wire, sibling_wire));
                     self.client_list_stacking.insert(last_pos, elem_id);
-                    changed = true;
                     continue;
                 }
             }
@@ -1334,15 +1332,32 @@ impl X11Wm {
             }
         }
 
-        if changed {
-            self.conn.change_property32(
-                PropMode::REPLACE,
-                self.screen.root,
-                self.atoms._NET_CLIENT_LIST_STACKING,
-                AtomEnum::WINDOW,
-                &self.client_list_stacking,
+        if ops.is_empty() {
+            return Ok(());
+        }
+
+        let _guard = scopeguard::guard((), |_| {
+            let _ = self.conn.ungrab_server();
+            let _ = self.conn.flush();
+        });
+        self.conn.grab_server()?;
+
+        let stack_mode = direction.stack_mode();
+        for (elem_wire, sibling_wire) in ops {
+            self.conn.configure_window(
+                elem_wire,
+                &ConfigureWindowAux::new()
+                    .sibling(sibling_wire)
+                    .stack_mode(stack_mode),
             )?;
         }
+        self.conn.change_property32(
+            PropMode::REPLACE,
+            self.screen.root,
+            self.atoms._NET_CLIENT_LIST_STACKING,
+            AtomEnum::WINDOW,
+            &self.client_list_stacking,
+        )?;
         Ok(())
     }
 
@@ -1614,7 +1629,11 @@ impl X11Wm {
             .randr_get_output_primary(self.screen.root)?
             .reply()?
             .output;
-        if current_primary == x11rb::NONE {
+        self.get_randr_output_name(current_primary)
+    }
+
+    fn get_randr_output_name(&self, output: u32) -> Result<Option<String>, ReplyError> {
+        if output == x11rb::NONE {
             return Ok(None);
         }
 
@@ -1624,13 +1643,9 @@ impl X11Wm {
             .reply()?;
         let info = self
             .conn
-            .randr_get_output_info(current_primary, res.config_timestamp)?
+            .randr_get_output_info(output, res.config_timestamp)?
             .reply()?;
-        Ok(Some(
-            std::str::from_utf8(&info.name)
-                .expect("X11 protocol violation, output name not utf-8")
-                .to_string(),
-        ))
+        Ok(Some(String::from_utf8_lossy(&info.name).into_owned()))
     }
 
     /// Updates the primary output as advertised by xrandr
@@ -1806,10 +1821,9 @@ where
                 return Ok(());
             }
 
-            let geo = conn.get_geometry(n.window)?.reply()?;
             let geometry = Rectangle::<i32, Client>::new(
-                (geo.x as i32, geo.y as i32).into(),
-                (geo.width as i32, geo.height as i32).into(),
+                (n.x as i32, n.y as i32).into(),
+                (n.width as i32, n.height as i32).into(),
             )
             .to_f64()
             .to_logical(xwm.client_scale.load(Ordering::Acquire))
@@ -2747,12 +2761,14 @@ where
             }
         }
         Event::ClientMessage(msg) => {
-            if let Some(reply) = conn.get_atom_name(msg.type_)?.reply_unchecked()? {
-                trace!(
-                    event = %String::from_utf8_lossy(&reply.name),
-                    message = ?msg,
-                    "got X11 client event message",
-                );
+            if tracing::enabled!(tracing::Level::TRACE) {
+                if let Some(reply) = conn.get_atom_name(msg.type_)?.reply_unchecked()? {
+                    trace!(
+                        event = %String::from_utf8_lossy(&reply.name),
+                        message = ?msg,
+                        "got X11 client event message",
+                    );
+                }
             }
             match msg.type_ {
                 x if x == xwm.atoms.WL_SURFACE_ID => {
@@ -3062,11 +3078,13 @@ where
                         }
 
                         _ => {
-                            let name = conn
-                                .get_atom_name(data[0])?
-                                .reply_unchecked()?
-                                .map(|r| String::from_utf8_lossy(&r.name).into_owned());
-                            debug!("Unhandled WM_PROTOCOLS client msg of type {:?}", name);
+                            if tracing::enabled!(tracing::Level::DEBUG) {
+                                let name = conn
+                                    .get_atom_name(data[0])?
+                                    .reply_unchecked()?
+                                    .map(|r| String::from_utf8_lossy(&r.name).into_owned());
+                                debug!("Unhandled WM_PROTOCOLS client msg of type {:?}", name);
+                            }
                         }
                     }
                 }
@@ -3092,6 +3110,11 @@ where
                 }
                 x if x == xwm.atoms.XdndFinished => {
                     xwm.dnd.handle_finished(msg.data);
+                    if !xwm.dnd.has_active_offer()
+                        && let Some(tok) = xwm.offer_expiry_timer_token.take()
+                    {
+                        loop_handle.remove(tok);
+                    }
                 }
                 // Dnd events incoming
                 x if x == xwm.atoms.XdndEnter => {
@@ -3121,11 +3144,13 @@ where
                     xwm.dnd.handle_drop(msg.window, msg.data)?;
                 }
                 x => {
-                    let name = conn
-                        .get_atom_name(x)?
-                        .reply_unchecked()?
-                        .map(|r| String::from_utf8_lossy(&r.name).into_owned());
-                    debug!("Unhandled client msg of type {:?}", name);
+                    if tracing::enabled!(tracing::Level::DEBUG) {
+                        let name = conn
+                            .get_atom_name(x)?
+                            .reply_unchecked()?
+                            .map(|r| String::from_utf8_lossy(&r.name).into_owned());
+                        debug!("Unhandled client msg of type {:?}", name);
+                    }
                 }
             }
         }
@@ -3138,7 +3163,7 @@ where
                     .output;
                 if current_primary != xwm.randr_primary {
                     xwm.randr_primary = current_primary;
-                    match xwm.get_randr_primary_output() {
+                    match xwm.get_randr_output_name(current_primary) {
                         Ok(primary_name) => {
                             drop(_guard);
                             state.randr_primary_output_change(xwm_id, primary_name);
