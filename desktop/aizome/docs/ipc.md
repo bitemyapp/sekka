@@ -105,6 +105,8 @@ Protocol version: **1** (`version` reports it).
 `Synthetic` events, tagged by `type`:
 
 - `pointer-motion {x, y}`: to a point in the global layout (points);
+- `pointer-motion-relative {dx, dy, dx_unaccel?, dy_unaccel?}`: by a relative
+  delta (points), as a mouse moves (`aizomectl input motion-relative DX DY`);
 - `pointer-button {button, pressed}`: `"left"`, `"right"`, `"middle"` or
   an evdev code;
 - `click {button}`;

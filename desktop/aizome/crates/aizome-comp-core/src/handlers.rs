@@ -20,7 +20,7 @@ use smithay::reexports::wayland_server::protocol::wl_data_source::WlDataSource;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::reexports::wayland_server::{Client, DataInit, Dispatch, DisplayHandle};
 use smithay::utils::{Logical, Point, Rectangle};
-use smithay::wayland::compositor::{get_parent, with_states};
+use smithay::wayland::compositor::{SubsurfaceCachedState, get_parent, with_states};
 use smithay::wayland::dmabuf::{DmabufGlobal, DmabufHandler, DmabufState, ImportNotifier};
 use smithay::wayland::foreign_toplevel_list::{ForeignToplevelListHandler, ForeignToplevelListState};
 use smithay::wayland::fractional_scale::{FractionalScaleHandler, with_fractional_scale};
@@ -253,13 +253,7 @@ impl PointerConstraintsHandler for State {
     fn new_constraint(&mut self, surface: &WlSurface, pointer: &PointerHandle<Self>) {
         // Asked for anew: a reset no longer holds it off.
         crate::recovery::constraint_requested(&mut self.az, surface);
-        if pointer.current_focus().is_some_and(|f| &f.0 == surface) {
-            with_pointer_constraint(surface, pointer, |c| {
-                if let Some(c) = c {
-                    c.activate();
-                }
-            });
-        }
+        self.maybe_activate_constraint(surface, pointer, self.az.pointer_pos);
     }
 
     fn cursor_position_hint(
@@ -268,13 +262,17 @@ impl PointerConstraintsHandler for State {
         pointer: &PointerHandle<Self>,
         location: Point<f64, Logical>,
     ) {
+        if self.az.lock.is_locked() || self.az.recovery.open || !location.x.is_finite() || !location.y.is_finite() {
+            return;
+        }
         let active = with_pointer_constraint(surface, pointer, |c| c.is_some_and(|c| c.is_active()));
         if !active {
             return;
         }
         if let Some(origin) = self.az.surface_origin(surface) {
-            pointer.set_location(origin + location);
-            self.az.pointer_pos = origin + location;
+            let pos = self.clamp_to_outputs(origin + location);
+            pointer.set_location(pos);
+            self.az.pointer_pos = pos;
         }
     }
 }
@@ -391,26 +389,50 @@ impl ForeignToplevelListHandler for State {
 }
 
 impl crate::state::Aizome {
-    /// Where a surface's origin is in the global layout (windows and
-    /// layer surfaces).
+    /// Where a surface's origin is in the global layout (windows, popups,
+    /// layer surfaces and lock surfaces, subsurfaces included).
     pub fn surface_origin(&self, surface: &WlSurface) -> Option<Point<f64, Logical>> {
+        let mut root = surface.clone();
+        let mut sub_offset = Point::<i32, Logical>::from((0, 0));
+        while let Some(p) = get_parent(&root) {
+            sub_offset += with_states(&root, |s| s.cached_state.get::<SubsurfaceCachedState>().current().location);
+            root = p;
+        }
+        let root_origin = if let Some(id) = self.window_for_surface(&root) {
+            let m = self.windows.get(&id)?;
+            if !m.view.shown {
+                return None;
+            }
+            let (rect, geo) = (m.view.rect, m.window.geometry());
+            Point::from((rect.x - geo.loc.x, rect.y - geo.loc.y))
+        } else if let Some(placed) = self.placed_popups().into_iter().find(|p| p.popup.wl_surface() == &root) {
+            placed.loc
+        } else if let Some(loc) = self.outputs.iter().find_map(|o| {
+            let map = smithay::desktop::layer_map_for_output(o);
+            let l = map.layer_for_surface(&root, smithay::desktop::WindowSurfaceType::TOPLEVEL)?;
+            if !crate::focus::layer_mapped(l) {
+                return None;
+            }
+            Some(map.layer_geometry(l)?.loc + self.output_geometry(o).loc)
+        }) {
+            loc
+        } else if self.lock.is_locked() {
+            let (o, _) =
+                self.out.iter().find(|(_, o)| o.lock_surface.as_ref().is_some_and(|l| l.wl_surface() == &root))?;
+            self.output_geometry(o).loc
+        } else {
+            return None;
+        };
+        Some((root_origin + sub_offset).to_f64())
+    }
+
+    /// Whether `surface` (or its subsurface root) belongs to a lock surface.
+    pub fn is_lock_surface(&self, surface: &WlSurface) -> bool {
         let mut root = surface.clone();
         while let Some(p) = get_parent(&root) {
             root = p;
         }
-        if let Some(id) = self.window_for_surface(&root) {
-            let m = self.windows.get(&id)?;
-            let (rect, geo) = (m.view.rect, m.window.geometry());
-            return Some(Point::from(((rect.x - geo.loc.x) as f64, (rect.y - geo.loc.y) as f64)));
-        }
-        for o in &self.outputs {
-            let map = smithay::desktop::layer_map_for_output(o);
-            if let Some(l) = map.layer_for_surface(&root, smithay::desktop::WindowSurfaceType::TOPLEVEL) {
-                let g = map.layer_geometry(l)?;
-                return Some((g.loc + o.current_location()).to_f64());
-            }
-        }
-        None
+        self.out.values().any(|o| o.lock_surface.as_ref().is_some_and(|l| l.wl_surface() == &root))
     }
 }
 

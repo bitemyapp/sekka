@@ -16,12 +16,15 @@ use smithay::backend::input::{
     KeyboardKeyEvent, PointerAxisEvent, PointerButtonEvent, PointerMotionEvent, Switch, SwitchState,
     SwitchToggleEvent as _, TouchEvent,
 };
+use smithay::backend::renderer::utils::with_renderer_surface_state;
 use smithay::desktop::{WindowSurfaceType, layer_map_for_output};
 use smithay::input::keyboard::{Keycode, Keysym, KeysymHandle, ModifiersState, keysyms};
-use smithay::input::pointer::RelativeMotionEvent;
+use smithay::input::pointer::{ButtonEvent, CursorImageStatus, MotionEvent, PointerHandle, RelativeMotionEvent};
 use smithay::input::touch::{DownEvent, UpEvent};
 use smithay::output::Output;
-use smithay::utils::{Logical, Point, SERIAL_COUNTER};
+use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
+use smithay::utils::{Logical, Point, Rectangle, SERIAL_COUNTER};
+use smithay::wayland::compositor::{RectangleKind, RegionAttributes, SurfaceAttributes, with_states};
 use smithay::wayland::pointer_constraints::{PointerConstraint, with_pointer_constraint};
 use smithay::wayland::shell::wlr_layer::Layer;
 
@@ -259,34 +262,64 @@ impl State {
         utime: u64,
         time: u32,
     ) {
+        self.note_activity();
         let Some(pointer) = self.az.seat.get_pointer() else { return };
         let pos = pointer.current_location();
+        if self.az.recovery.open {
+            self.move_pointer_to(pos + delta, time);
+            return;
+        }
+        let focus = pointer.current_focus().filter(|f| !self.az.lock.is_locked() || self.az.is_lock_surface(&f.0));
+        let surface_loc = focus.as_ref().and_then(|f| self.az.surface_origin(&f.0));
         // A locked pointer stays put; relative motion still goes out.
-        let focus = pointer.current_focus();
         let mut locked = false;
-        if let Some(f) = &focus {
+        if !self.az.lock.is_locked()
+            && let Some(f) = &focus
+        {
+            let allowed = surface_loc.is_some() && crate::recovery::may_constrain(&self.az, &f.0);
             with_pointer_constraint(&f.0, &pointer, |c| {
                 if let Some(c) = c
                     && c.is_active()
-                    && let PointerConstraint::Locked(_) = &*c
                 {
-                    locked = true;
+                    if !allowed {
+                        c.deactivate();
+                    } else if let PointerConstraint::Locked(_) = &*c {
+                        locked = true;
+                    }
                 }
             });
         }
-        let surface_loc = pointer.current_focus().and_then(|f| self.az.surface_origin(&f.0));
-        pointer.relative_motion(self, focus.zip(surface_loc), &RelativeMotionEvent { delta, delta_unaccel, utime });
+        if let Some((f, loc)) = focus.zip(surface_loc) {
+            pointer.relative_motion(self, Some((f, loc)), &RelativeMotionEvent { delta, delta_unaccel, utime });
+        }
         if locked {
             pointer.frame(self);
             return;
         }
-        self.pointer_motion_absolute(pos + delta, time);
+        self.move_pointer_to(pos + delta, time);
     }
 
     /// The pointer moves to a point in the global layout (kept on the
-    /// outputs).
+    /// outputs, and inside any active confinement).
     pub fn pointer_motion_absolute(&mut self, pos: Point<f64, Logical>, time: u32) {
         self.note_activity();
+        self.move_pointer_to(pos, time);
+    }
+
+    /// Places the pointer without recording user activity (also used when
+    /// reconciling pointer focus or constraints across unlock and region
+    /// commits).
+    pub(crate) fn move_pointer_to(&mut self, mut pos: Point<f64, Logical>, time: u32) {
+        if !self.az.recovery.open
+            && let Some(pointer) = self.az.seat.get_pointer()
+            && let Some(f) = pointer.current_focus()
+        {
+            match self.constrain_active_motion(&f.0, &pointer, pos) {
+                ActiveConstraintMotion::Locked => return,
+                ActiveConstraintMotion::Clamped(clamped) => pos = clamped,
+                ActiveConstraintMotion::Free => {}
+            }
+        }
         let pos = self.clamp_to_outputs(pos);
         let old = self.az.pointer_pos;
         self.az.pointer_pos = pos;
@@ -302,24 +335,239 @@ impl State {
         if self.az.lock.is_locked() {
             self.update_keyboard_focus();
         }
-        // Activate a pointer constraint the client asked for.
+        // Activate a pointer constraint the client asked for, once the
+        // pointer lies within its effective constraint region.
         if let Some(pointer) = self.az.seat.get_pointer()
             && let Some(f) = pointer.current_focus()
-            && crate::recovery::may_constrain(&self.az, &f.0)
         {
-            with_pointer_constraint(&f.0, &pointer, |c| {
-                if let Some(c) = c
-                    && !c.is_active()
-                {
-                    c.activate();
-                }
-            });
+            self.maybe_activate_constraint(&f.0, &pointer, pos);
         }
         for p in [old, pos] {
             if let Some(o) = self.az.output_at(p) {
                 self.az.queue_redraw(&o);
             }
         }
+    }
+
+    /// Activates an inactive pointer constraint on `surface` when allowed,
+    /// focused, and `pos` lies inside its effective constraint region.
+    pub(crate) fn maybe_activate_constraint(
+        &self,
+        surface: &WlSurface,
+        pointer: &PointerHandle<Self>,
+        pos: Point<f64, Logical>,
+    ) {
+        if !crate::recovery::may_constrain(&self.az, surface) {
+            return;
+        }
+        if !pointer.current_focus().is_some_and(|f| &f.0 == surface) {
+            return;
+        }
+        if self.lg.pointer_grab.is_some_and(|s| pointer.has_grab(s)) {
+            return;
+        }
+        if !with_pointer_constraint(surface, pointer, |c| c.is_some_and(|c| !c.is_active())) {
+            return;
+        }
+        // Read surface state before `with_pointer_constraint`, which holds
+        // Smithay's per-surface user-data mutex.
+        let Some(origin) = self.az.surface_origin(surface) else { return };
+        let Some(size) = with_renderer_surface_state(surface, |s| s.surface_size()).flatten() else { return };
+        if size.w <= 0 || size.h <= 0 {
+            return;
+        }
+        let input_region = with_states(surface, |states| {
+            states.cached_state.get::<SurfaceAttributes>().current().input_region.clone()
+        });
+        with_pointer_constraint(surface, pointer, |c| {
+            if let Some(c) = c
+                && !c.is_active()
+            {
+                let rects = effective_region_rects(Rectangle::from_size(size), input_region.as_ref(), c.region());
+                if region_contains_point(&rects, input_region.as_ref(), pos - origin) {
+                    c.activate();
+                }
+            }
+        });
+    }
+
+    fn constrain_active_motion(
+        &self,
+        surface: &WlSurface,
+        pointer: &PointerHandle<Self>,
+        pos: Point<f64, Logical>,
+    ) -> ActiveConstraintMotion {
+        if self.lg.pointer_grab.is_some_and(|s| pointer.has_grab(s)) {
+            return ActiveConstraintMotion::Free;
+        }
+        if !with_pointer_constraint(surface, pointer, |c| c.is_some_and(|c| c.is_active())) {
+            return ActiveConstraintMotion::Free;
+        }
+        let allowed = crate::recovery::may_constrain(&self.az, surface);
+        let origin = self.az.surface_origin(surface);
+        let size = with_renderer_surface_state(surface, |s| s.surface_size()).flatten();
+        let input_region = with_states(surface, |states| {
+            states.cached_state.get::<SurfaceAttributes>().current().input_region.clone()
+        });
+        with_pointer_constraint(surface, pointer, |c| {
+            let Some(c) = c else { return ActiveConstraintMotion::Free };
+            if !c.is_active() {
+                return ActiveConstraintMotion::Free;
+            }
+            let (Some(origin), Some(size)) = (origin.filter(|_| allowed), size.filter(|s| s.w > 0 && s.h > 0)) else {
+                c.deactivate();
+                return ActiveConstraintMotion::Free;
+            };
+            match &*c {
+                PointerConstraint::Locked(_) => ActiveConstraintMotion::Locked,
+                PointerConstraint::Confined(confined) => {
+                    let rects =
+                        effective_region_rects(Rectangle::from_size(size), input_region.as_ref(), confined.region());
+                    if rects.is_empty() {
+                        c.deactivate();
+                        return ActiveConstraintMotion::Free;
+                    }
+                    let local = pos - origin;
+                    if region_contains_point(&rects, input_region.as_ref(), local) {
+                        return ActiveConstraintMotion::Clamped(pos);
+                    }
+                    match clamp_point_to_region(&rects, local) {
+                        Some(clamped) => ActiveConstraintMotion::Clamped(origin + clamped),
+                        None => {
+                            c.deactivate();
+                            ActiveConstraintMotion::Free
+                        }
+                    }
+                }
+            }
+        })
+    }
+
+    /// Reconciles the focused surface's pointer constraint after commits and
+    /// window layout updates (region edits, resizes, hidden/minimised windows).
+    pub(crate) fn reconcile_pointer_constraint(&mut self) {
+        if self.az.recovery.open {
+            return;
+        }
+        let Some(pointer) = self.az.seat.get_pointer() else { return };
+        let Some(focus) = pointer.current_focus() else { return };
+        let surface = focus.0;
+        if !with_pointer_constraint(&surface, &pointer, |c| c.is_some()) {
+            return;
+        }
+        let allowed = crate::recovery::may_constrain(&self.az, &surface);
+        let origin = self.az.surface_origin(&surface);
+        let size = with_renderer_surface_state(&surface, |s| s.surface_size()).flatten();
+        let input_region = with_states(&surface, |states| {
+            states.cached_state.get::<SurfaceAttributes>().current().input_region.clone()
+        });
+        let pos = self.az.pointer_pos;
+        let compositor_grab = self.lg.pointer_grab.is_some_and(|s| pointer.has_grab(s));
+
+        let warp = with_pointer_constraint(&surface, &pointer, |c| {
+            let c = c?;
+            let (Some(origin), Some(size)) = (origin.filter(|_| allowed), size.filter(|s| s.w > 0 && s.h > 0)) else {
+                if c.is_active() {
+                    c.deactivate();
+                }
+                return None;
+            };
+            let rects = effective_region_rects(Rectangle::from_size(size), input_region.as_ref(), c.region());
+            if rects.is_empty() {
+                if c.is_active() {
+                    c.deactivate();
+                }
+                return None;
+            }
+            let local = pos - origin;
+            let inside = region_contains_point(&rects, input_region.as_ref(), local);
+            if !c.is_active() {
+                if inside && !compositor_grab {
+                    c.activate();
+                }
+                return None;
+            }
+            if !compositor_grab && matches!(&*c, PointerConstraint::Confined(_)) && !inside {
+                return match clamp_point_to_region(&rects, local) {
+                    Some(clamped) => Some(origin + clamped),
+                    None => {
+                        c.deactivate();
+                        None
+                    }
+                };
+            }
+            None
+        });
+
+        if let Some(target) = warp {
+            let time = self.az.start.elapsed().as_millis() as u32;
+            self.move_pointer_to(target, time);
+        }
+    }
+
+    /// Releases client constraints, focus and grabs when the session locks,
+    /// so nothing beneath the lock screen keeps the cursor trapped or hears
+    /// motion, buttons, touches or keys meant for the prompt.
+    pub fn release_input_for_lock(&mut self) {
+        if self.az.popup_grab.is_some() {
+            self.dismiss_popup_grab();
+            self.az.popup_grab = None;
+        }
+        self.az.dnd_icon = None;
+        self.az.layer_focus = None;
+        self.az.recovery.held_constraint = None;
+
+        let time = self.az.start.elapsed().as_millis() as u32;
+        if let Some(pointer) = self.az.seat.get_pointer() {
+            let prev_focus = pointer.current_focus().map(|f| f.0);
+            let grab_focus = pointer.grab_start_data().and_then(|d| d.focus).map(|(f, _)| f.0);
+            let location = pointer.current_location();
+            // Leave every surface before ending a grab, so an active drag and
+            // drop cancels instead of dropping on whatever was under the pointer.
+            pointer.motion(self, None, &MotionEvent { location, serial: SERIAL_COUNTER.next_serial(), time });
+            if pointer.is_grabbed() {
+                pointer.unset_grab(self, SERIAL_COUNTER.next_serial(), time);
+                pointer.motion(self, None, &MotionEvent { location, serial: SERIAL_COUNTER.next_serial(), time });
+            }
+            for surface in [prev_focus, grab_focus].into_iter().flatten() {
+                with_pointer_constraint(&surface, &pointer, |c| {
+                    if let Some(c) = c
+                        && c.is_active()
+                    {
+                        c.deactivate();
+                    }
+                });
+            }
+            let held: Vec<u32> = self.az.forwarded_buttons.drain().collect();
+            for button in held {
+                pointer.button(
+                    self,
+                    &ButtonEvent { button, state: ButtonState::Released, serial: SERIAL_COUNTER.next_serial(), time },
+                );
+            }
+            if pointer.is_grabbed() {
+                pointer.unset_grab(self, SERIAL_COUNTER.next_serial(), time);
+            }
+            pointer.frame(self);
+        }
+
+        if let Some(touch) = self.az.seat.get_touch() {
+            touch.cancel(self);
+            if touch.is_grabbed() {
+                touch.unset_grab(self);
+            }
+        }
+
+        if let Some(keyboard) = self.az.seat.get_keyboard()
+            && keyboard.is_grabbed()
+        {
+            keyboard.unset_grab(self);
+        }
+
+        if !self.az.recovery.open {
+            self.az.cursor_override = None;
+        }
+        self.az.cursor_status = CursorImageStatus::default_named();
     }
 
     pub fn clamp_to_outputs(&self, pos: Point<f64, Logical>) -> Point<f64, Logical> {
@@ -362,7 +610,7 @@ impl State {
                 active
             });
             if !constrained {
-                self.pointer_motion_absolute(self.az.pointer_pos, time);
+                self.move_pointer_to(self.az.pointer_pos, time);
             }
         }
         if self.lg.healthy() {
@@ -658,3 +906,176 @@ pub fn lock_under(az: &crate::state::Aizome, output: &Output, pos: Point<f64, Lo
 /// evdev codes of the modifier keys: Shift, Ctrl, Alt and Super, left and
 /// right.
 pub const MODIFIER_KEYS: [u32; 8] = [42, 54, 29, 97, 56, 100, 125, 126];
+
+enum ActiveConstraintMotion {
+    Free,
+    Locked,
+    Clamped(Point<f64, Logical>),
+}
+
+/// Evaluates `bounds ∩ input_region ∩ constraint_region` into non-empty,
+/// pairwise-disjoint surface-local rectangles. A `None` region means the
+/// whole `bounds`.
+pub(crate) fn effective_region_rects(
+    bounds: Rectangle<i32, Logical>,
+    input_region: Option<&RegionAttributes>,
+    constraint_region: Option<&RegionAttributes>,
+) -> Vec<Rectangle<i32, Logical>> {
+    if bounds.size.w <= 0 || bounds.size.h <= 0 {
+        return Vec::new();
+    }
+    let input = region_to_rects(bounds, input_region);
+    let Some(creg) = constraint_region else {
+        return input;
+    };
+    let constraint = region_to_rects(bounds, Some(creg));
+    let mut out = Vec::new();
+    for a in &input {
+        for b in &constraint {
+            if let Some(i) = a.intersection(*b) {
+                out.push(i);
+            }
+        }
+    }
+    out
+}
+
+fn region_to_rects(bounds: Rectangle<i32, Logical>, region: Option<&RegionAttributes>) -> Vec<Rectangle<i32, Logical>> {
+    let Some(region) = region else {
+        return vec![bounds];
+    };
+    let mut rects: Vec<Rectangle<i32, Logical>> = Vec::new();
+    for &(kind, rect) in &region.rects {
+        let Some(clipped) = rect.intersection(bounds) else { continue };
+        match kind {
+            RectangleKind::Add => {
+                let added = clipped.subtract_rects(rects.iter().filter(|r| r.overlaps_or_touches(clipped)).copied());
+                rects.extend(added);
+            }
+            RectangleKind::Subtract => {
+                rects = Rectangle::subtract_rects_many_in_place(rects, [clipped]);
+            }
+        }
+    }
+    rects
+}
+
+/// Whether `local` lies inside the effective constraint rectangles (and,
+/// when the surface has an explicit `input_region`, matches Smithay's
+/// `to_i32_round()` hit-testing boundary so a confined cursor never leaves
+/// the surface).
+pub(crate) fn region_contains_point(
+    rects: &[Rectangle<i32, Logical>],
+    input_region: Option<&RegionAttributes>,
+    local: Point<f64, Logical>,
+) -> bool {
+    if !local.x.is_finite() || !local.y.is_finite() {
+        return false;
+    }
+    rects.iter().any(|r| r.to_f64().contains(local)) && input_region.is_none_or(|ir| ir.contains(local.to_i32_round()))
+}
+
+/// Clamps a surface-local point to the nearest point inside `rects`. Each
+/// non-empty integer rectangle `[x, x + w) × [y, y + h)` clamps out-of-bounds
+/// coordinates to `[x, x + w - 1] × [y, y + h - 1]` (as `clamp_to_outputs`
+/// does), keeping the result strictly inside both `Rectangle<f64>::contains`
+/// and `to_i32_round()` region checks.
+pub(crate) fn clamp_point_to_region(
+    rects: &[Rectangle<i32, Logical>],
+    local: Point<f64, Logical>,
+) -> Option<Point<f64, Logical>> {
+    if !local.x.is_finite() || !local.y.is_finite() {
+        return rects.iter().find(|r| r.size.w > 0 && r.size.h > 0).map(|r| r.loc.to_f64());
+    }
+    let mut best = None;
+    let mut best_d = f64::MAX;
+    for r in rects {
+        if r.size.w <= 0 || r.size.h <= 0 {
+            continue;
+        }
+        let x = local.x.clamp(r.loc.x as f64, (r.loc.x + r.size.w - 1) as f64);
+        let y = local.y.clamp(r.loc.y as f64, (r.loc.y + r.size.h - 1) as f64);
+        let d = (x - local.x).powi(2) + (y - local.y).powi(2);
+        if d < best_d {
+            best_d = d;
+            best = Some(Point::from((x, y)));
+        }
+    }
+    best
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rect(x: i32, y: i32, w: i32, h: i32) -> Rectangle<i32, Logical> {
+        Rectangle::new((x, y).into(), (w, h).into())
+    }
+
+    fn region(ops: &[(RectangleKind, Rectangle<i32, Logical>)]) -> RegionAttributes {
+        RegionAttributes { rects: ops.to_vec() }
+    }
+
+    #[test]
+    fn default_constraint_region_uses_surface_bounds_and_clamps_inside_edges() {
+        let bounds = rect(0, 0, 400, 300);
+        let rects = effective_region_rects(bounds, None, None);
+        assert_eq!(rects, vec![bounds]);
+
+        assert!(region_contains_point(&rects, None, Point::from((0.0, 0.0))));
+        assert!(region_contains_point(&rects, None, Point::from((399.75, 299.5))));
+        assert!(!region_contains_point(&rects, None, Point::from((400.0, 100.0))));
+        assert!(!region_contains_point(&rects, None, Point::from((-0.1, 100.0))));
+
+        let br = clamp_point_to_region(&rects, Point::from((900.0, 700.0))).unwrap();
+        assert_eq!(br, Point::from((399.0, 299.0)));
+        assert!(region_contains_point(&rects, None, br));
+
+        let tl = clamp_point_to_region(&rects, Point::from((-40.0, -15.0))).unwrap();
+        assert_eq!(tl, Point::from((0.0, 0.0)));
+        assert!(region_contains_point(&rects, None, tl));
+
+        assert!(effective_region_rects(rect(0, 0, 0, 300), None, None).is_empty());
+        assert_eq!(clamp_point_to_region(&[], Point::from((10.0, 10.0))), None);
+    }
+
+    #[test]
+    fn effective_region_intersects_bounds_input_region_and_constraint_region() {
+        let bounds = rect(0, 0, 400, 300);
+        let input = region(&[(RectangleKind::Add, rect(20, 30, 200, 200))]);
+        let constraint = region(&[(RectangleKind::Add, rect(100, 50, 400, 100))]);
+        let rects = effective_region_rects(bounds, Some(&input), Some(&constraint));
+        assert_eq!(rects, vec![rect(100, 50, 120, 100)]);
+
+        // Inside constraint_region (x = 250), outside input_region (x < 220).
+        assert!(!region_contains_point(&rects, Some(&input), Point::from((250.0, 100.0))));
+        // Near the input_region boundary where Smithay's `to_i32_round()` leaves `[20, 220)`.
+        assert!(!region_contains_point(&rects, Some(&input), Point::from((219.6, 100.0))));
+        let clamped = clamp_point_to_region(&rects, Point::from((250.0, 100.0))).unwrap();
+        assert_eq!(clamped, Point::from((219.0, 100.0)));
+        assert!(region_contains_point(&rects, Some(&input), clamped));
+    }
+
+    #[test]
+    fn multi_rect_unions_and_subtracted_holes_contain_and_clamp_to_nearest_wall() {
+        let bounds = rect(0, 0, 100, 100);
+        // L-shape: `[0, 50) × [0, 100) ∪ [50, 100) × [50, 100)`.
+        let l_shape = region(&[(RectangleKind::Add, rect(0, 0, 50, 100)), (RectangleKind::Add, rect(50, 50, 50, 50))]);
+        let l_rects = effective_region_rects(bounds, None, Some(&l_shape));
+        // Sub-pixel motion across the shared seam stays inside without a gap.
+        assert!(region_contains_point(&l_rects, None, Point::from((49.6, 75.0))));
+        assert!(region_contains_point(&l_rects, None, Point::from((50.2, 75.0))));
+        // Moving into the upper-right cutout slides along the nearer vertical wall.
+        assert!(!region_contains_point(&l_rects, None, Point::from((60.0, 20.0))));
+        assert_eq!(clamp_point_to_region(&l_rects, Point::from((60.0, 20.0))), Some(Point::from((49.0, 20.0))));
+
+        // Outer square `[0, 100) × [0, 100)` with a `[30, 70) × [30, 70)` hole.
+        let ring =
+            region(&[(RectangleKind::Add, rect(0, 0, 100, 100)), (RectangleKind::Subtract, rect(30, 30, 40, 40))]);
+        let ring_rects = effective_region_rects(bounds, None, Some(&ring));
+        assert!(!region_contains_point(&ring_rects, None, Point::from((35.0, 50.0))));
+        let stopped = clamp_point_to_region(&ring_rects, Point::from((35.0, 50.0))).unwrap();
+        assert_eq!(stopped, Point::from((29.0, 50.0)));
+        assert!(region_contains_point(&ring_rects, None, stopped));
+    }
+}

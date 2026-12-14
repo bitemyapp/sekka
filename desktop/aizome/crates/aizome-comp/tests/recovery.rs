@@ -21,13 +21,18 @@ use aizome_ipc::{InputState, RecoveryState, Request, Response, Synthetic};
 use common::*;
 use wayland_client::globals::{GlobalListContents, registry_queue_init};
 use wayland_client::protocol::{
-    wl_buffer, wl_compositor, wl_keyboard, wl_pointer, wl_registry, wl_seat, wl_shm, wl_shm_pool, wl_surface,
+    wl_buffer, wl_compositor, wl_keyboard, wl_pointer, wl_region, wl_registry, wl_seat, wl_shm, wl_shm_pool,
+    wl_subcompositor, wl_subsurface, wl_surface,
 };
 use wayland_client::{Connection, Dispatch, EventQueue, QueueHandle, WEnum};
+use wayland_protocols::ext::idle_notify::v1::client::{ext_idle_notification_v1, ext_idle_notifier_v1};
 use wayland_protocols::wp::keyboard_shortcuts_inhibit::zv1::client::{
     zwp_keyboard_shortcuts_inhibit_manager_v1, zwp_keyboard_shortcuts_inhibitor_v1,
 };
-use wayland_protocols::wp::pointer_constraints::zv1::client::{zwp_locked_pointer_v1, zwp_pointer_constraints_v1};
+use wayland_protocols::wp::pointer_constraints::zv1::client::{
+    zwp_confined_pointer_v1, zwp_locked_pointer_v1, zwp_pointer_constraints_v1,
+};
+use wayland_protocols::wp::relative_pointer::zv1::client::{zwp_relative_pointer_manager_v1, zwp_relative_pointer_v1};
 use wayland_protocols::xdg::decoration::zv1::client::{zxdg_decoration_manager_v1, zxdg_toplevel_decoration_v1};
 use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
 
@@ -43,6 +48,10 @@ fn chord(c: &Compositor, keys: &str) {
 
 fn motion(c: &Compositor, x: i32, y: i32) {
     synth(c, vec![Synthetic::PointerMotion { x: x as f64, y: y as f64 }]);
+}
+
+fn motion_rel(c: &Compositor, dx: f64, dy: f64) {
+    synth(c, vec![Synthetic::PointerMotionRelative { dx, dy, dx_unaccel: None, dy_unaccel: None }]);
 }
 
 fn button(c: &Compositor, button: &str, pressed: bool) {
@@ -429,6 +438,182 @@ fn ipc_names_unknown_actions() {
     assert!(!recovery(&c).open);
 }
 
+#[test]
+fn session_lock_deactivates_pointer_constraints_clears_grabs_and_blocks_relative_motion() {
+    let c = Compositor::start(Options::default());
+    let game = Probe::spawn(&c, ProbeSpec::new("org.example.Fps", 0x3366ff));
+    let w = c.wait_window("org.example.Fps");
+    let (cx, cy) = (w.geometry.x + w.geometry.w / 2, w.geometry.y + w.geometry.h / 2);
+
+    motion(&c, cx, cy);
+    game.wait("pointer entered", |s| s.pointer_focus);
+    game.send(PCmd::HideCursor);
+    game.send(PCmd::LockPointer);
+    button(&c, "left", true);
+    game.wait("pointer locked with left button held", |s| s.locked && s.buttons == [(0x110, true)]);
+    wait("cursor hidden and grab active", 5, || {
+        let st = input(&c);
+        (st.pointer_constraint.as_deref() == Some("locked")
+            && st.pointer_grab.is_some()
+            && st.pressed_buttons == [0x110]
+            && st.cursor_hidden)
+            .then_some(())
+    });
+
+    motion_rel(&c, 18.0, -7.0);
+    game.wait("relative motion delivered while unlocked", |s| s.relative_motions == [(18.0, -7.0)]);
+
+    // Lock the session while the game holds a locked pointer, hidden cursor,
+    // and an active button grab.
+    let lock = LockClient::spawn(&c, 0x3a0b2c);
+    wait("session locked", 10, || (*lock.locked.lock().unwrap() == Some(true)).then_some(()));
+    game.wait("pointer unlocked and left game", |s| !s.locked && !s.pointer_focus);
+    assert_eq!(game.seen().unlocked_count, 1, "expected exactly one unlocked event");
+
+    let st = input(&c);
+    assert_eq!(st.pointer_constraint, None, "{st:?}");
+    assert_eq!(st.pointer_grab, None, "{st:?}");
+    assert!(st.pressed_buttons.is_empty(), "{st:?}");
+    assert!(!st.cursor_hidden, "hidden game cursor must not carry onto the lock screen: {st:?}");
+
+    // Relative motion moves freely onto the lock prompt and leaks nothing to the game.
+    let rel_before = game.seen().relative_motions.len();
+    motion_rel(&c, 40.0, 25.0);
+    wait("pointer focused lock screen", 5, || {
+        (input(&c).pointer_focus.as_deref() == Some("the lock screen on HEADLESS-1")).then_some(())
+    });
+    synth(&c, vec![Synthetic::Click { button: "left".into() }]);
+    lock.wait_heard("click reached lock screen", |h| h.buttons == [(0x110, true), (0x110, false)]);
+    assert_eq!(game.seen().relative_motions.len(), rel_before, "relative motion leaked behind the lock screen");
+
+    // Re-requesting confinement while locked must stay inactive.
+    game.send(PCmd::UnlockPointer);
+    game.send(PCmd::ConfinePointer(None));
+    c.settle();
+    assert!(!game.seen().confined);
+    assert_eq!(input(&c).pointer_constraint, None);
+
+    // Unlocking restores pointer focus to the window beneath the cursor and
+    // reactivates its persistent constraint.
+    lock.unlock();
+    game.wait("persistent confinement activates after unlock", |s| s.pointer_focus && s.confined);
+    assert_eq!(input(&c).pointer_constraint.as_deref(), Some("confined"));
+    button(&c, "left", false);
+}
+
+#[test]
+fn locked_pointer_relative_motion_resets_idle_activity() {
+    let c = Compositor::start(Options::default());
+    let game = Probe::spawn(&c, ProbeSpec::new("org.example.MouseLook", 0x2255aa));
+    let w = c.wait_window("org.example.MouseLook");
+    let (cx, cy) = (w.geometry.x + w.geometry.w / 2, w.geometry.y + w.geometry.h / 2);
+
+    motion(&c, cx, cy);
+    game.send(PCmd::LockPointer);
+    game.wait("pointer locked", |s| s.locked);
+    game.send(PCmd::WatchIdle { timeout_ms: 350 });
+    game.wait("idle watcher armed", |s| s.idle_armed);
+
+    // Pump relative mouse-look alone for >3x the idle timeout: must not go idle.
+    let started = Instant::now();
+    let mut sent = 0usize;
+    while started.elapsed() < Duration::from_millis(1100) {
+        motion_rel(&c, 6.0, -3.0);
+        sent += 1;
+        std::thread::sleep(Duration::from_millis(70));
+        assert_eq!(game.seen().idled, 0, "session went idle during locked relative mouse motion");
+    }
+    game.wait("all relative deltas received", |s| s.relative_motions.len() >= sent);
+    assert_eq!(game.seen().idled, 0);
+    assert_eq!(input(&c).pointer_constraint.as_deref(), Some("locked"));
+
+    // Once motion stops, idleness fires, and a locked relative move resumes it.
+    game.wait("idle after mouse stops", |s| s.idled == 1);
+    motion_rel(&c, 4.0, 2.0);
+    game.wait("resumed by locked relative motion", |s| s.resumed == 1);
+}
+
+#[test]
+fn confined_pointer_activates_only_in_effective_region_and_clamps_motion() {
+    let c = Compositor::start(Options::default());
+    let app = Probe::spawn(&c, ProbeSpec::new("org.example.Rts", 0x228866));
+    let w = c.wait_window("org.example.Rts");
+    let (ox, oy) = (w.geometry.x, w.geometry.y);
+
+    // Effective region = input `[0, 190) × [0, 300)` ∩ confine `[80, 220) × [60, 180)`
+    //                  = `[80, 190) × [60, 180)`.
+    app.send(PCmd::SetInputRegion(Some(vec![(true, 0, 0, 190, 300)])));
+    motion(&c, ox + 20, oy + 20);
+    app.wait("pointer entered outside confine region", |s| s.pointer_focus && s.pointer_pos == Some((20.0, 20.0)));
+    app.send(PCmd::ConfinePointer(Some(vec![(true, 80, 60, 140, 120)])));
+    c.settle();
+    assert!(!app.seen().confined, "activated outside constraint region");
+    assert_eq!(input(&c).pointer_constraint, None);
+
+    // Still outside `[80, 190) × [60, 180)`.
+    motion(&c, ox + 50, oy + 40);
+    c.settle();
+    assert!(!app.seen().confined);
+
+    // Entering the effective region activates confinement.
+    motion(&c, ox + 120, oy + 100);
+    app.wait("confined inside region", |s| s.confined);
+    assert_eq!(input(&c).pointer_constraint.as_deref(), Some("confined"));
+
+    // Large relative delta past bottom-right clamps at `(189, 179)` (respecting
+    // the 190px input-region width as well as the 180px constraint bottom).
+    motion_rel(&c, 500.0, 400.0);
+    app.wait("clamped to bottom-right of effective region", |s| s.pointer_pos == Some((189.0, 179.0)));
+    assert!(app.seen().confined);
+    assert_eq!(input(&c).pointer_focus.as_deref(), Some("org.example.Rts"));
+
+    // Dragging with a held button (client ClickGrab) still clamps to `(80, 60)`.
+    button(&c, "left", true);
+    motion_rel(&c, -500.0, -400.0);
+    app.wait("clamped to top-left while dragging", |s| s.pointer_pos == Some((80.0, 60.0)));
+    button(&c, "left", false);
+    assert!(app.seen().confined);
+
+    // Subtracting a central hole `[110, 150) × [90, 140)` blocks entry into the hole.
+    app.send(PCmd::SetConfineRegion(Some(vec![(true, 80, 60, 140, 120), (false, 110, 90, 40, 50)])));
+    c.settle();
+    motion(&c, ox + 95, oy + 110);
+    app.wait("positioned left of hole", |s| s.pointer_pos == Some((95.0, 110.0)));
+    motion_rel(&c, 30.0, 0.0);
+    app.wait("stopped at hole wall", |s| s.pointer_pos == Some((109.0, 110.0)));
+
+    // Shrinking the confined region so the cursor is outside warps it inside.
+    app.send(PCmd::SetConfineRegion(Some(vec![(true, 130, 100, 50, 60)])));
+    app.wait("warped into shrunk region", |s| s.pointer_pos == Some((130.0, 110.0)));
+    assert!(app.seen().confined);
+}
+
+#[test]
+fn subsurface_pointer_confinement_uses_subsurface_origin() {
+    let c = Compositor::start(Options::default());
+    let app = Probe::spawn(&c, ProbeSpec::new("org.example.Sub", 0x445588));
+    let w = c.wait_window("org.example.Sub");
+    let (ox, oy) = (w.geometry.x, w.geometry.y);
+
+    app.send(PCmd::AddSubsurface { x: 40, y: 30, w: 120, h: 100 });
+    app.wait("subsurface ready", |s| s.subsurface_ready);
+    app.send(PCmd::ConfineSubsurface(Some(vec![(true, 10, 15, 80, 60)])));
+    c.settle();
+
+    // Over parent and over subsurface margin outside `[10, 90) × [15, 75)`: inactive.
+    motion(&c, ox + 15, oy + 15);
+    motion(&c, ox + 40 + 5, oy + 30 + 5);
+    c.settle();
+    assert!(!app.seen().confined);
+
+    // Entering the subsurface's confined region activates and clamps in subsurface space.
+    motion(&c, ox + 40 + 30, oy + 30 + 30);
+    app.wait("subsurface confined", |s| s.confined);
+    motion_rel(&c, 300.0, 300.0);
+    app.wait("clamped in subsurface local coords", |s| s.pointer_pos == Some((89.0, 74.0)));
+    assert!(app.seen().confined);
+}
+
 // ---- the app Force Quit kills, in a process of its own ------------------------------
 
 struct ChildApp(Child);
@@ -496,24 +681,51 @@ impl ProbeSpec {
 #[derive(Clone, Debug, Default)]
 struct PSeen {
     keyboard_focus: bool,
+    pointer_focus: bool,
+    pointer_pos: Option<(f64, f64)>,
+    relative_motions: Vec<(f64, f64)>,
     /// Keys pressed (evdev).
     keys: Vec<u32>,
     /// Buttons: (code, pressed).
     buttons: Vec<(u32, bool)>,
     locked: bool,
+    unlocked_count: u32,
+    confined: bool,
+    unconfined_count: u32,
     inhibited: bool,
     fullscreen: bool,
     moved_with: Option<u32>,
     /// It has taken MoveAfterRelease.
     armed: bool,
+    idle_armed: bool,
+    idled: u32,
+    resumed: u32,
+    subsurface_ready: bool,
 }
+
+type RegionOp = (bool, i32, i32, i32, i32);
 
 enum PCmd {
     /// Stop reading the connection (no pongs, no events), as a client
     /// whose thread is blocked.
     Freeze,
     Thaw,
+    HideCursor,
     LockPointer,
+    UnlockPointer,
+    ConfinePointer(Option<Vec<RegionOp>>),
+    SetConfineRegion(Option<Vec<RegionOp>>),
+    SetInputRegion(Option<Vec<RegionOp>>),
+    AddSubsurface {
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+    },
+    ConfineSubsurface(Option<Vec<RegionOp>>),
+    WatchIdle {
+        timeout_ms: u32,
+    },
     /// After the next press is released, ask to move with its serial.
     MoveAfterRelease,
     Quit,
@@ -567,12 +779,20 @@ impl Drop for Probe {
 struct PApp {
     spec: ProbeSpec,
     seen: Arc<Mutex<PSeen>>,
+    compositor: wl_compositor::WlCompositor,
+    subcompositor: Option<wl_subcompositor::WlSubcompositor>,
     shm: wl_shm::WlShm,
     surface: wl_surface::WlSurface,
+    subsurface: Option<(wl_surface::WlSurface, wl_subsurface::WlSubsurface)>,
     toplevel: xdg_toplevel::XdgToplevel,
     seat: wl_seat::WlSeat,
     pointer: Option<wl_pointer::WlPointer>,
+    enter_serial: u32,
     constraints: Option<zwp_pointer_constraints_v1::ZwpPointerConstraintsV1>,
+    locked_handle: Option<zwp_locked_pointer_v1::ZwpLockedPointerV1>,
+    confined_handle: Option<zwp_confined_pointer_v1::ZwpConfinedPointerV1>,
+    idle_notifier: Option<ext_idle_notifier_v1::ExtIdleNotifierV1>,
+    idle_note: Option<ext_idle_notification_v1::ExtIdleNotificationV1>,
     configured: bool,
     size: (i32, i32),
     move_after_release: bool,
@@ -580,16 +800,38 @@ struct PApp {
     quit: bool,
 }
 
+fn build_region(
+    compositor: &wl_compositor::WlCompositor,
+    qh: &QueueHandle<PApp>,
+    ops: Option<&[RegionOp]>,
+) -> Option<wl_region::WlRegion> {
+    let ops = ops?;
+    let r = compositor.create_region(qh, ());
+    for &(add, x, y, w, h) in ops {
+        if add {
+            r.add(x, y, w, h);
+        } else {
+            r.subtract(x, y, w, h);
+        }
+    }
+    Some(r)
+}
+
 fn run_probe(stream: UnixStream, spec: ProbeSpec, rx: Receiver<PCmd>, seen: Arc<Mutex<PSeen>>) {
     let conn = Connection::from_socket(stream).expect("connection");
     let (globals, mut queue): (_, EventQueue<PApp>) = registry_queue_init(&conn).expect("registry");
     let qh = queue.handle();
     let compositor: wl_compositor::WlCompositor = globals.bind(&qh, 4..=6, ()).unwrap();
+    let subcompositor: Option<wl_subcompositor::WlSubcompositor> = globals.bind(&qh, 1..=1, ()).ok();
     let shm: wl_shm::WlShm = globals.bind(&qh, 1..=1, ()).unwrap();
     let wm: xdg_wm_base::XdgWmBase = globals.bind(&qh, 1..=6, ()).unwrap();
     let seat: wl_seat::WlSeat = globals.bind(&qh, 5..=9, ()).unwrap();
     let _keyboard = seat.get_keyboard(&qh, ());
     let pointer = seat.get_pointer(&qh, ());
+    let rel_mgr: Option<zwp_relative_pointer_manager_v1::ZwpRelativePointerManagerV1> =
+        globals.bind(&qh, 1..=1, ()).ok();
+    let _rel_pointer = rel_mgr.as_ref().map(|m| m.get_relative_pointer(&pointer, &qh, ()));
+    let idle_notifier: Option<ext_idle_notifier_v1::ExtIdleNotifierV1> = globals.bind(&qh, 1..=1, ()).ok();
     let deco: Option<zxdg_decoration_manager_v1::ZxdgDecorationManagerV1> =
         if spec.ssd { globals.bind(&qh, 1..=1, ()).ok() } else { None };
     let inhibit_mgr: Option<zwp_keyboard_shortcuts_inhibit_manager_v1::ZwpKeyboardShortcutsInhibitManagerV1> =
@@ -613,12 +855,20 @@ fn run_probe(stream: UnixStream, spec: ProbeSpec, rx: Receiver<PCmd>, seen: Arc<
         size: spec.size,
         spec,
         seen,
+        compositor,
+        subcompositor,
         shm,
         surface,
+        subsurface: None,
         toplevel,
         seat,
         pointer: Some(pointer),
+        enter_serial: 0,
         constraints,
+        locked_handle: None,
+        confined_handle: None,
+        idle_notifier,
+        idle_note: None,
         configured: false,
         move_after_release: false,
         pressed_serial: None,
@@ -630,17 +880,112 @@ fn run_probe(stream: UnixStream, spec: ProbeSpec, rx: Receiver<PCmd>, seen: Arc<
             match cmd {
                 PCmd::Freeze => frozen = true,
                 PCmd::Thaw => frozen = false,
+                PCmd::HideCursor => {
+                    if let Some(p) = &app.pointer {
+                        p.set_cursor(app.enter_serial, None, 0, 0);
+                    }
+                }
                 PCmd::LockPointer => {
+                    if let Some(old) = app.locked_handle.take() {
+                        old.destroy();
+                    }
                     if let (Some(c), Some(p)) = (&app.constraints, &app.pointer) {
-                        c.lock_pointer(
+                        app.locked_handle = Some(c.lock_pointer(
                             &app.surface,
                             p,
                             None,
                             zwp_pointer_constraints_v1::Lifetime::Persistent,
                             &qh,
                             (),
-                        );
+                        ));
                         app.surface.commit();
+                    }
+                }
+                PCmd::UnlockPointer => {
+                    if let Some(old) = app.locked_handle.take() {
+                        old.destroy();
+                    }
+                    if let Some(old) = app.confined_handle.take() {
+                        old.destroy();
+                    }
+                    app.seen.lock().unwrap().locked = false;
+                    app.seen.lock().unwrap().confined = false;
+                    app.surface.commit();
+                }
+                PCmd::ConfinePointer(ops) => {
+                    if let Some(old) = app.confined_handle.take() {
+                        old.destroy();
+                    }
+                    if let (Some(c), Some(p)) = (&app.constraints, &app.pointer) {
+                        let reg = build_region(&app.compositor, &qh, ops.as_deref());
+                        app.confined_handle = Some(c.confine_pointer(
+                            &app.surface,
+                            p,
+                            reg.as_ref(),
+                            zwp_pointer_constraints_v1::Lifetime::Persistent,
+                            &qh,
+                            (),
+                        ));
+                        if let Some(r) = reg {
+                            r.destroy();
+                        }
+                        app.surface.commit();
+                    }
+                }
+                PCmd::SetConfineRegion(ops) => {
+                    if let Some(confined) = &app.confined_handle {
+                        let reg = build_region(&app.compositor, &qh, ops.as_deref());
+                        confined.set_region(reg.as_ref());
+                        if let Some(r) = reg {
+                            r.destroy();
+                        }
+                        app.surface.commit();
+                    }
+                }
+                PCmd::SetInputRegion(ops) => {
+                    let reg = build_region(&app.compositor, &qh, ops.as_deref());
+                    app.surface.set_input_region(reg.as_ref());
+                    if let Some(r) = reg {
+                        r.destroy();
+                    }
+                    app.surface.commit();
+                }
+                PCmd::AddSubsurface { x, y, w, h } => {
+                    if let Some(subcomp) = &app.subcompositor {
+                        let sub_wl = app.compositor.create_surface(&qh, ());
+                        let sub = subcomp.get_subsurface(&sub_wl, &app.surface, &qh, ());
+                        sub.set_position(x, y);
+                        sub.set_desync();
+                        draw_solid(&app.shm, &sub_wl, (w, h), 0x88aa44, &qh);
+                        app.surface.commit();
+                        app.subsurface = Some((sub_wl, sub));
+                        app.seen.lock().unwrap().subsurface_ready = true;
+                    }
+                }
+                PCmd::ConfineSubsurface(ops) => {
+                    if let Some(old) = app.confined_handle.take() {
+                        old.destroy();
+                    }
+                    if let (Some(c), Some(p), Some((sub_wl, _))) = (&app.constraints, &app.pointer, &app.subsurface) {
+                        let reg = build_region(&app.compositor, &qh, ops.as_deref());
+                        app.confined_handle = Some(c.confine_pointer(
+                            sub_wl,
+                            p,
+                            reg.as_ref(),
+                            zwp_pointer_constraints_v1::Lifetime::Persistent,
+                            &qh,
+                            (),
+                        ));
+                        if let Some(r) = reg {
+                            r.destroy();
+                        }
+                        sub_wl.commit();
+                    }
+                }
+                PCmd::WatchIdle { timeout_ms } => {
+                    if let Some(n) = &app.idle_notifier {
+                        app.idle_note = Some(n.get_idle_notification(timeout_ms, &app.seat, &qh, ()));
+                        app.seen.lock().unwrap().idle_armed = true;
                     }
                 }
                 PCmd::MoveAfterRelease => {
@@ -671,29 +1016,41 @@ fn run_probe(stream: UnixStream, spec: ProbeSpec, rx: Receiver<PCmd>, seen: Arc<
             break;
         }
     }
+    if let Some((sub_wl, sub)) = app.subsurface.take() {
+        sub.destroy();
+        sub_wl.destroy();
+    }
     app.toplevel.destroy();
     xs.destroy();
     app.surface.destroy();
     let _ = conn.flush();
 }
 
+fn draw_solid(
+    shm: &wl_shm::WlShm,
+    surface: &wl_surface::WlSurface,
+    (w, h): (i32, i32),
+    color: u32,
+    qh: &QueueHandle<PApp>,
+) {
+    let len = (w * h * 4) as usize;
+    // Safety: memfd_create with a static name.
+    let fd = unsafe { OwnedFd::from_raw_fd(libc::memfd_create(c"aizome-probe".as_ptr(), 0)) };
+    let mut file = std::fs::File::from(fd);
+    let px = [color as u8, (color >> 8) as u8, (color >> 16) as u8, 0xff];
+    let data: Vec<u8> = std::iter::repeat_n(px, (w * h) as usize).flatten().collect();
+    std::io::Write::write_all(&mut file, &data).unwrap();
+    let pool = shm.create_pool(file.as_fd(), len as i32, qh, ());
+    let buffer = pool.create_buffer(0, w, h, w * 4, wl_shm::Format::Argb8888, qh, ());
+    pool.destroy();
+    surface.attach(Some(&buffer), 0, 0);
+    surface.damage_buffer(0, 0, w, h);
+    surface.commit();
+}
+
 impl PApp {
     fn draw(&mut self, qh: &QueueHandle<PApp>) {
-        let (w, h) = self.size;
-        let len = (w * h * 4) as usize;
-        // Safety: memfd_create with a static name.
-        let fd = unsafe { OwnedFd::from_raw_fd(libc::memfd_create(c"aizome-probe".as_ptr(), 0)) };
-        let mut file = std::fs::File::from(fd);
-        let c = self.spec.color;
-        let px = [c as u8, (c >> 8) as u8, (c >> 16) as u8, 0xff];
-        let data: Vec<u8> = std::iter::repeat_n(px, (w * h) as usize).flatten().collect();
-        std::io::Write::write_all(&mut file, &data).unwrap();
-        let pool = self.shm.create_pool(file.as_fd(), len as i32, qh, ());
-        let buffer = pool.create_buffer(0, w, h, w * 4, wl_shm::Format::Argb8888, qh, ());
-        pool.destroy();
-        self.surface.attach(Some(&buffer), 0, 0);
-        self.surface.damage_buffer(0, 0, w, h);
-        self.surface.commit();
+        draw_solid(&self.shm, &self.surface, self.size, self.spec.color, qh);
     }
 }
 
@@ -718,14 +1075,19 @@ macro_rules! ignore {
 }
 ignore!(
     wl_compositor::WlCompositor,
+    wl_subcompositor::WlSubcompositor,
+    wl_subsurface::WlSubsurface,
+    wl_region::WlRegion,
     wl_shm::WlShm,
     wl_shm_pool::WlShmPool,
     wl_surface::WlSurface,
     wl_seat::WlSeat,
+    ext_idle_notifier_v1::ExtIdleNotifierV1,
     zxdg_decoration_manager_v1::ZxdgDecorationManagerV1,
     zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1,
     zwp_keyboard_shortcuts_inhibit_manager_v1::ZwpKeyboardShortcutsInhibitManagerV1,
-    zwp_pointer_constraints_v1::ZwpPointerConstraintsV1
+    zwp_pointer_constraints_v1::ZwpPointerConstraintsV1,
+    zwp_relative_pointer_manager_v1::ZwpRelativePointerManagerV1
 );
 
 impl Dispatch<wl_buffer::WlBuffer, ()> for PApp {
@@ -829,20 +1191,35 @@ impl Dispatch<wl_pointer::WlPointer, ()> for PApp {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        if let wl_pointer::Event::Button { serial, button, state: WEnum::Value(state), .. } = e {
-            let pressed = state == wl_pointer::ButtonState::Pressed;
-            app.seen.lock().unwrap().buttons.push((button, pressed));
-            if pressed {
-                app.pressed_serial = Some(serial);
-            } else if app.move_after_release
-                && let Some(s) = app.pressed_serial.take()
-            {
-                // As a client whose UI thread was busy: the press is
-                // long released when it gets round to it.
-                app.move_after_release = false;
-                app.toplevel._move(&app.seat, s);
-                app.seen.lock().unwrap().moved_with = Some(s);
+        match e {
+            wl_pointer::Event::Enter { serial, surface_x, surface_y, .. } => {
+                app.enter_serial = serial;
+                let mut seen = app.seen.lock().unwrap();
+                seen.pointer_focus = true;
+                seen.pointer_pos = Some((surface_x, surface_y));
             }
+            wl_pointer::Event::Leave { .. } => {
+                app.seen.lock().unwrap().pointer_focus = false;
+            }
+            wl_pointer::Event::Motion { surface_x, surface_y, .. } => {
+                app.seen.lock().unwrap().pointer_pos = Some((surface_x, surface_y));
+            }
+            wl_pointer::Event::Button { serial, button, state: WEnum::Value(state), .. } => {
+                let pressed = state == wl_pointer::ButtonState::Pressed;
+                app.seen.lock().unwrap().buttons.push((button, pressed));
+                if pressed {
+                    app.pressed_serial = Some(serial);
+                } else if app.move_after_release
+                    && let Some(s) = app.pressed_serial.take()
+                {
+                    // As a client whose UI thread was busy: the press is
+                    // long released when it gets round to it.
+                    app.move_after_release = false;
+                    app.toplevel._move(&app.seat, s);
+                    app.seen.lock().unwrap().moved_with = Some(s);
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -870,7 +1247,68 @@ impl Dispatch<zwp_locked_pointer_v1::ZwpLockedPointerV1, ()> for PApp {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        let locked = matches!(e, zwp_locked_pointer_v1::Event::Locked);
-        app.seen.lock().unwrap().locked = locked;
+        let mut seen = app.seen.lock().unwrap();
+        match e {
+            zwp_locked_pointer_v1::Event::Locked => seen.locked = true,
+            zwp_locked_pointer_v1::Event::Unlocked => {
+                seen.locked = false;
+                seen.unlocked_count += 1;
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<zwp_confined_pointer_v1::ZwpConfinedPointerV1, ()> for PApp {
+    fn event(
+        app: &mut Self,
+        _: &zwp_confined_pointer_v1::ZwpConfinedPointerV1,
+        e: zwp_confined_pointer_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let mut seen = app.seen.lock().unwrap();
+        match e {
+            zwp_confined_pointer_v1::Event::Confined => seen.confined = true,
+            zwp_confined_pointer_v1::Event::Unconfined => {
+                seen.confined = false;
+                seen.unconfined_count += 1;
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<zwp_relative_pointer_v1::ZwpRelativePointerV1, ()> for PApp {
+    fn event(
+        app: &mut Self,
+        _: &zwp_relative_pointer_v1::ZwpRelativePointerV1,
+        e: zwp_relative_pointer_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let zwp_relative_pointer_v1::Event::RelativeMotion { dx, dy, .. } = e {
+            app.seen.lock().unwrap().relative_motions.push((dx, dy));
+        }
+    }
+}
+
+impl Dispatch<ext_idle_notification_v1::ExtIdleNotificationV1, ()> for PApp {
+    fn event(
+        app: &mut Self,
+        _: &ext_idle_notification_v1::ExtIdleNotificationV1,
+        e: ext_idle_notification_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let mut seen = app.seen.lock().unwrap();
+        match e {
+            ext_idle_notification_v1::Event::Idled => seen.idled += 1,
+            ext_idle_notification_v1::Event::Resumed => seen.resumed += 1,
+            _ => {}
+        }
     }
 }
