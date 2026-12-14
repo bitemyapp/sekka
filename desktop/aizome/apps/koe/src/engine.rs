@@ -163,6 +163,11 @@ impl Recognizer {
         params.set_translate(self.config.translate);
         params.set_no_context(true);
         params.set_no_timestamps(true);
+        // whisper.cpp decodes a piece again, warmer, when it doubts the words.
+        // Its own first step, 0.2, finds the same words and then trusts them:
+        // it judges the odds after the temperature has sharpened them. From
+        // 0.5 it also leaves out the hints, so it does start afresh.
+        params.set_temperature_inc(0.5);
         params.set_print_special(false);
         params.set_print_progress(false);
         params.set_print_realtime(false);
@@ -171,16 +176,29 @@ impl Recognizer {
         // whisper-rs 0.16's closure adapter boxes a trait object but casts its
         // pointer to the concrete closure type. Avoid that mismatched layout
         // (and leaked allocation) by passing a stable atomic directly.
-        // SAFETY: cancel owns the pointee throughout this synchronous full()
+        // SAFETY: cancel owns the pointee throughout each synchronous full()
         // call, including all callbacks. Whisper invokes this callback only
-        // during the call; the function cannot panic or mutate model state.
+        // during a call; the function cannot panic or mutate model state.
         unsafe {
             params.set_abort_callback(Some(should_abort));
             params.set_abort_callback_user_data(Arc::as_ptr(&cancel).cast_mut().cast());
         }
-        state.full(params, samples).context("Whisper inference failed")?;
-        ensure!(!cancel.load(Ordering::Relaxed), "cancelled");
-        Ok(state.as_iter().map(|s| s.to_string()).collect::<String>())
+        // Given more than 30 s, whisper.cpp would cut every 30 s, through
+        // words, and prompt each window with the text of the one before. A
+        // window that starts inside a word can come back as a word or two,
+        // the rest of its 30 s lost, and take the next ones with it. Cut at
+        // pauses instead, and recognise each piece on its own.
+        let mut text = String::new();
+        for (i, piece) in audio::pieces(samples).into_iter().enumerate() {
+            if i == 1 && self.config.language == "auto" {
+                // A recording is in the language it starts in.
+                params.set_language(whisper_rs::get_lang_str(state.full_lang_id_from_state()));
+            }
+            state.full(params.clone(), piece).context("Whisper inference failed")?;
+            ensure!(!cancel.load(Ordering::Relaxed), "cancelled");
+            text.extend(state.as_iter().map(|s| s.to_string()));
+        }
+        Ok(text)
     }
     async fn http(&self, samples: &[f32], cancel: Arc<AtomicBool>) -> Result<String> {
         let c = &self.config.http;
