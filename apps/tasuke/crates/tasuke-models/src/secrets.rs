@@ -77,6 +77,60 @@ pub fn clear(provider: CloudProvider) -> io::Result<()> {
     }
 }
 
+fn mcp_attributes<'a>(provider: CloudProvider, server_label: &'a str) -> [&'a str; 8] {
+    ["application", "tasuke", "kind", "mcp_token", "provider", provider.as_str(), "server", server_label]
+}
+
+/// Store a remote MCP server's bearer token in the desktop keyring.
+pub fn store_mcp_token(provider: CloudProvider, server_label: &str, token: &str) -> io::Result<()> {
+    let clean = token.trim();
+    if clean.is_empty() {
+        return clear_mcp_token(provider, server_label);
+    }
+    let label = format!("Tasuke: {} MCP token ({server_label})", provider.company());
+    let mut child = Command::new(tool())
+        .arg("store")
+        .arg(format!("--label={label}"))
+        .args(mcp_attributes(provider, server_label))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    child.stdin.take().expect("piped").write_all(clean.as_bytes())?;
+    let out = child.wait_with_output()?;
+    if out.status.success() { Ok(()) } else { Err(io::Error::other(failure("store", &out.stderr))) }
+}
+
+/// Look up a remote MCP server's bearer token from the desktop keyring.
+pub fn lookup_mcp_token(provider: CloudProvider, server_label: &str) -> Option<String> {
+    let out = Command::new(tool())
+        .arg("lookup")
+        .args(mcp_attributes(provider, server_label))
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let s = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    (!s.is_empty()).then_some(s)
+}
+
+/// Remove a remote MCP server's bearer token from the desktop keyring.
+pub fn clear_mcp_token(provider: CloudProvider, server_label: &str) -> io::Result<()> {
+    let out = Command::new(tool())
+        .arg("clear")
+        .args(mcp_attributes(provider, server_label))
+        .stdin(Stdio::null())
+        .output()?;
+    if out.status.success() || out.status.code() == Some(1) && out.stderr.is_empty() {
+        Ok(())
+    } else {
+        Err(io::Error::other(failure("clear", &out.stderr)))
+    }
+}
+
 fn failure(what: &str, stderr: &[u8]) -> String {
     let e = String::from_utf8_lossy(stderr);
     let e = e.trim();

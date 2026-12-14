@@ -36,6 +36,7 @@ pub struct Popover<Msg> {
     anchor: RawElement,
     content: RawElement,
     open: bool,
+    above: bool,
     on_dismiss: Option<MsgFn>,
     _m: PhantomData<fn() -> Msg>,
 }
@@ -48,12 +49,20 @@ pub fn popover<Msg>(anchor: impl Into<Element<Msg>>, content: impl Into<Element<
         anchor: anchor.into().raw,
         content: content.into().raw,
         open,
+        above: false,
         on_dismiss: None,
         _m: PhantomData,
     }
 }
 
 impl<Msg: Clone + Send + 'static> Popover<Msg> {
+    /// Over its anchor rather than under it, for a control at the foot of
+    /// a window (the screen's edges still turn it round).
+    pub fn above(mut self) -> Self {
+        self.above = true;
+        self
+    }
+
     /// Sent when it's dismissed (a click elsewhere, Escape): close it.
     pub fn on_dismiss(mut self, msg: Msg) -> Self {
         self.on_dismiss = Some(MsgFn::new(msg));
@@ -64,7 +73,12 @@ impl<Msg: Clone + Send + 'static> Popover<Msg> {
 impl<Msg> From<Popover<Msg>> for Element<Msg> {
     fn from(p: Popover<Msg>) -> Element<Msg> {
         let w = PopoverWidget {
-            content: Some(PopoverContent { content: p.content, open: p.open, on_dismiss: p.on_dismiss }),
+            content: Some(PopoverContent {
+                content: p.content,
+                open: p.open,
+                above: p.above,
+                on_dismiss: p.on_dismiss,
+            }),
         };
         Element::from_raw(RawElement { widget: Box::new(w), common: p.common, children: vec![p.anchor] })
     }

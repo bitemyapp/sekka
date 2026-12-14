@@ -17,9 +17,10 @@ import argparse
 import json
 import os
 import signal
+import socket
 import subprocess
 import sys
-import threading
+import concurrent.futures
 import time
 import tomllib
 import urllib.error
@@ -163,7 +164,26 @@ def health(port):
         return False
 
 
-def start(m, port, parallel, ctx, extra, wait=1800, total=None, kv="q8_0"):
+def cuda_memory(pid):
+    """NVIDIA process memory, or None when CUDA/telemetry is unavailable."""
+    try:
+        result = subprocess.run(["nvidia-smi", "--query-compute-apps=pid,used_memory",
+                                 "--format=csv,noheader,nounits"], capture_output=True, text=True,
+                                timeout=5)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if result.returncode:
+        return None
+    for line in result.stdout.splitlines():
+        process, _, value = line.partition(",")
+        if process.strip() == str(pid) and value.strip().isdigit():
+            return int(value.strip())
+    return None
+
+
+def start(m, port, parallel, ctx, extra, wait=1800, total=None, kv="q8_0", require_cuda=False):
+    if require_cuda and m["engine"] != "llama.cpp":
+        sys.exit("--require-cuda currently supports the native llama.cpp process only")
     stop(quiet=True, port=port)
     for f in files_of(m):
         if not path_of(m, f).exists():
@@ -177,14 +197,18 @@ def start(m, port, parallel, ctx, extra, wait=1800, total=None, kv="q8_0"):
     out = open(log, "w")
     print(" ".join(argv), file=out, flush=True)
     proc = subprocess.Popen(argv, stdout=out, stderr=subprocess.STDOUT, start_new_session=True)
+    out.close()
     state_file(port).write_text(json.dumps({"pid": proc.pid, "model": m["name"], "engine": m["engine"], "port": port,
                                  "parallel": parallel, "ctx": ctx, "argv": argv, "log": str(log),
-                                 "started": time.time()}))
+                                 "started": time.time(), "execution_host": socket.gethostname()}))
     deadline = time.monotonic() + wait
     while time.monotonic() < deadline:
         if proc.poll() is not None:
             sys.exit(f"the server exited ({proc.returncode}); see {log}:\n" + log.read_text()[-3000:])
         if health(port):
+            if require_cuda and not cuda_memory(proc.pid):
+                stop(quiet=True, port=port)
+                sys.exit(f"no NVIDIA process allocation: refusing CPU fallback or unavailable telemetry; see {log}")
             print(f"{m['name']} is up on http://127.0.0.1:{port}/v1 ({m['engine']}, {parallel} slots of {ctx} tokens)")
             return
         time.sleep(2)
@@ -236,6 +260,8 @@ def stream_once(port, name, max_tokens, prompt=BENCH_PROMPT, params=None):
             if not line.startswith("data:") or line == "data: [DONE]":
                 continue
             d = json.loads(line[5:])
+            if d.get("error"):
+                raise RuntimeError(f"benchmark stream failed: {d['error']}")
             usage = d.get("usage") or usage
             timings = d.get("timings") or timings
             for c in d.get("choices") or []:
@@ -246,7 +272,9 @@ def stream_once(port, name, max_tokens, prompt=BENCH_PROMPT, params=None):
                         first = time.monotonic()
     end = time.monotonic()
     n = (usage or {}).get("completion_tokens") or (timings or {}).get("predicted_n") or pieces
-    ttft = (first or end) - t0
+    if not n or first is None:
+        raise RuntimeError("benchmark stream returned no generated tokens")
+    ttft = first - t0
     decode = (n - 1) / max(end - (first or end), 1e-6)
     if timings and timings.get("predicted_per_second"):
         decode = timings["predicted_per_second"]
@@ -268,26 +296,24 @@ def long_context(port, name, tokens=16000):
 
 
 def bench(port, name, max_tokens=512, concurrency=(1, 4)):
-    stream_once(port, name, 32)  # warm up
-    results = {"long_context": long_context(port, name)}
+    # A long retained slot can distort short-request decode, even when idle.
+    # Measure short prompts first, and propagate every worker's exception.
+    stream_once(port, name, 32)
+    results = {"protocol": "short-before-long-v2"}
     for c in concurrency:
-        runs = []
-
-        def one():
-            runs.append(stream_once(port, name, max_tokens))
-
+        if c < 1:
+            raise ValueError("benchmark concurrency must be positive")
         t0 = time.monotonic()
-        threads = [threading.Thread(target=one) for _ in range(c)]
-        for t in threads:
-            t.start()
-        for t in threads:
-            t.join()
+        with concurrent.futures.ThreadPoolExecutor(max_workers=c) as pool:
+            runs = list(pool.map(lambda _: stream_once(port, name, max_tokens), range(c)))
         wall = time.monotonic() - t0
         results[f"concurrency_{c}"] = {
             "per_stream_decode_tps": round(sum(r["decode_tps"] for r in runs) / len(runs), 1),
-            "aggregate_tps": round(sum(r["tokens"] for r in runs) / wall, 1),
+            "aggregate_tps": round(sum(r["tokens"] for r in runs) / max(wall, 1e-6), 1),
             "ttft": round(sum(r["ttft"] for r in runs) / len(runs), 3),
+            "streams": runs,
         }
+    results["long_context"] = long_context(port, name)
     return results
 
 
@@ -305,6 +331,7 @@ def main():
     s.add_argument("--total-ctx", type=int, help="llama.cpp: tokens of KV for all slots together "
                    "(default: the model's total_ctx, else parallel × ctx)")
     s.add_argument("--kv", default="q8_0", help="llama.cpp KV cache type (q8_0 halves F16's memory)")
+    s.add_argument("--require-cuda", action="store_true", help="reject CPU fallback or unavailable NVIDIA process telemetry")
     s.add_argument("--plain", action="store_true", help="leave out the model's own server arguments "
                    "(models.toml `args`, such as speculative decoding), to measure without them")
     s.add_argument("extra", nargs="*", help="further server arguments, after --")
@@ -330,7 +357,7 @@ def main():
         m = model(a.model)
         if a.plain:
             m["args"] = []
-        start(m, a.port, a.parallel, a.ctx, a.extra, total=a.total_ctx, kv=a.kv)
+        start(m, a.port, a.parallel, a.ctx, a.extra, total=a.total_ctx, kv=a.kv, require_cuda=a.require_cuda)
     elif a.cmd == "stop":
         stop(port=a.port)
     elif a.cmd == "bench":

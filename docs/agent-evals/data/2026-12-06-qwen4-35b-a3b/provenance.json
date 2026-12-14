@@ -1,0 +1,112 @@
+{
+  "date_utc": "2026-12-06",
+  "model_manifest": {
+    "repo": "unsloth/Qwen4-35B-A3B-GGUF",
+    "revision": "85a51187d937d87d799be9a10fa30732ee31432c",
+    "files": {
+      "UD-IQ4_NL/Qwen4-35B-A3B-UD-IQ4_NL-00001-of-00002.gguf": {
+        "size": 21581766752,
+        "sha256": "0a424f33976fab7bd827b2234482eb53e1b330bda3fc8a9c2d0fdb0c8c67c71b",
+        "url": "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/85a51187d937d87d799be9a10fa30732ee31432c/UD-IQ4_NL/Qwen4-35B-A3B-UD-IQ4_NL-00001-of-00002.gguf"
+      },
+      "UD-IQ4_NL/Qwen4-35B-A3B-UD-IQ4_NL-00002-of-00002.gguf": {
+        "size": 11520258240,
+        "sha256": "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4",
+        "url": "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/85a51187d937d87d799be9a10fa30732ee31432c/UD-IQ4_NL/Qwen4-35B-A3B-UD-IQ4_NL-00002-of-00002.gguf"
+      },
+      "mmproj-BF16.gguf": {
+        "size": 902822144,
+        "sha256": "db3ccef727493272bd338ca87a3e186caaf5fe442118de1c561f7e07ac15a70e",
+        "url": "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/85a51187d937d87d799be9a10fa30732ee31432c/mmproj-BF16.gguf"
+      }
+    }
+  },
+  "grounding": {
+    "answer": {
+      "clock": [
+        1380.0,
+        11.0
+      ],
+      "trash": [
+        39.0,
+        243.0
+      ],
+      "toolchest": [
+        40.0,
+        11.0
+      ]
+    },
+    "mean_error_px": {
+      "pixel": 21,
+      "norm1000": 202,
+      "norm1": 756582
+    },
+    "coords": "pixel",
+    "params": {
+      "max_tokens": 4096,
+      "temperature": 0.0
+    },
+    "image_sha256": "d1a73b16c84aeeba96dc0f0dcabb6a288d5ab5a8a80a008b4cdd18c9911715a8"
+  },
+  "runtime_provenance": "https://github.com/ggml-org/llama.cpp/releases/tag/b13034\n572e68fff0b18ab136dc9d6b2f2862a9598bc24fc4a0af247e256a4d172d79b9  llama-b13034-bin-ubuntu-cuda-12.8-x64.tar.gz\n79a8ad62c2acd94f4819f3fb81c1b48d21546cf200b907126f332ed0733644b9  cudart-llama-b13034-bin-ubuntu-cuda-12.8-x64.tar.gz\nac0a9125316f23a52e4bf115ec17411f7248f9548c937f2c31ee149eba2e2205  upstream/llama-server\n32bab84b60af7f7cb18394f37830c987e7d945f494463a76dbd837cf1728225e  upstream/libllama-server-impl.so\nf648fcbf48ba2d41faff8793a6ab98a8a5399f07d11d278d7b38d1c2ddd373b6  upstream/libggml-cuda.so\nc89e35ae1b9dcffb5776d6968c28019bb8a5de2a5beb3cc607b3d4f7f8186b01  bin/llama-server\nAvailable devices:\n  CUDA0: NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition (97300 MiB, 96558 MiB free)\n",
+  "server_launch": {
+    "pid": 1728634,
+    "model": "qwen4-35b-a3b",
+    "engine": "llama.cpp",
+    "port": 18128,
+    "parallel": 2,
+    "ctx": 32768,
+    "argv": [
+      "/home/callen/work/tasuke-qwen4-20261206/llama-runtime/bin/llama-server",
+      "--model",
+      "/home/callen/work/tasuke-qwen4-20261206/quality/cache/qwen4-35b-a3b/Qwen4-35B-A3B-UD-IQ4_NL-00001-of-00002.gguf",
+      "--alias",
+      "qwen4-35b-a3b",
+      "--host",
+      "127.0.0.1",
+      "--port",
+      "18128",
+      "--jinja",
+      "--n-gpu-layers",
+      "999",
+      "--flash-attn",
+      "on",
+      "--ctx-size",
+      "65536",
+      "--parallel",
+      "2",
+      "--kv-unified",
+      "--kv-unified-per-slot",
+      "32768",
+      "--cache-type-k",
+      "q8_0",
+      "--cache-type-v",
+      "q8_0",
+      "--metrics",
+      "--no-webui",
+      "--mmproj",
+      "/home/callen/work/tasuke-qwen4-20261206/quality/cache/qwen4-35b-a3b/mmproj-BF16.gguf",
+      "--load-mode",
+      "mmap",
+      "--lazy-mode",
+      "on",
+      "-ot",
+      "per_layer_token_embd=CPU",
+      "--fit",
+      "off",
+      "--cache-ram",
+      "0",
+      "--ctx-checkpoints",
+      "4",
+      "--batch-size",
+      "2048",
+      "--ubatch-size",
+      "512"
+    ],
+    "log": "/home/callen/work/tasuke-qwen4-20261206/quality/cache/server-qwen4-35b-a3b-18128.log",
+    "started": 1796594356.7305565,
+    "execution_host": "theophrastus"
+  },
+  "tasuke_store_path": "/nix/store/y7yr08qwvgfrvfb0b9asspx9gmd85pw5-tasuke-0.1.0",
+  "eval_driver_store_path": "/nix/store/h37rd6sma5li8svnvnwbakni7kqj8yva-nixos-test-driver-sekka-agent-eval"
+}

@@ -183,8 +183,61 @@ pub fn auth_headers(provider: CloudProvider, key: &ApiKey) -> Vec<(&'static str,
 /// The Messages API version Tasuke speaks.
 pub const ANTHROPIC_VERSION: &str = "2026-10-21";
 
-/// Check a key by listing the account's models: free, and proof that the
-/// key works. The models come back newest first, chat models only.
+/// How a cloud provider is authenticated for a request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CloudAuth {
+    /// A standard developer API key (from the keyring or environment variable).
+    ApiKey {
+        key: ApiKey,
+        from_env: bool,
+    },
+    /// A ChatGPT Plus/Pro/Workspace subscription authorized via "Sign in with ChatGPT".
+    ChatGptSubscription {
+        access_token: ApiKey,
+        label: String,
+        email: Option<String>,
+        client_id: String,
+    },
+}
+
+impl CloudAuth {
+    pub fn bearer(&self) -> &ApiKey {
+        match self {
+            CloudAuth::ApiKey { key, .. } => key,
+            CloudAuth::ChatGptSubscription { access_token, .. } => access_token,
+        }
+    }
+
+    pub fn is_subscription(&self) -> bool {
+        matches!(self, CloudAuth::ChatGptSubscription { .. })
+    }
+}
+
+/// Resolve credentials for `provider`: for OpenAI, an active ChatGPT
+/// subscription session (refreshing automatically when near expiry) takes
+/// precedence over an API key in the keyring or `OPENAI_API_KEY`.
+pub fn auth_for(provider: CloudProvider, paths: &crate::config::Paths) -> Result<Option<CloudAuth>, crate::chatgpt::SignInError> {
+    if provider == CloudProvider::OpenAi
+        && let Some((access_token, account)) = crate::chatgpt::active_access_token(paths)?
+    {
+        return Ok(Some(CloudAuth::ChatGptSubscription {
+            access_token,
+            label: account.label(),
+            email: account.email,
+            client_id: account.client_id,
+        }));
+    }
+    if let Some(key) = crate::secrets::lookup(provider) {
+        return Ok(Some(CloudAuth::ApiKey { key, from_env: false }));
+    }
+    if let Some(key) = std::env::var(provider.env_var()).ok().and_then(|k| ApiKey::new(&k)) {
+        return Ok(Some(CloudAuth::ApiKey { key, from_env: true }));
+    }
+    Ok(None)
+}
+
+/// Check a key or OAuth bearer token by listing the account's models: free,
+/// and proof that the credential works.
 pub fn check(provider: CloudProvider, key: &ApiKey) -> Result<Vec<CloudModelInfo>, CheckError> {
     let config = ureq::Agent::config_builder()
         .http_status_as_error(false)
@@ -192,7 +245,11 @@ pub fn check(provider: CloudProvider, key: &ApiKey) -> Result<Vec<CloudModelInfo
         .timeout_global(Some(Duration::from_secs(30)))
         .build();
     let agent = ureq::Agent::new_with_config(config);
-    let mut req = agent.get(format!("{}/models?limit=100", provider.api_base()));
+    let url = match provider {
+        CloudProvider::Anthropic => format!("{}/models?limit=100", provider.api_base()),
+        CloudProvider::OpenAi => format!("{}/models", provider.api_base()),
+    };
+    let mut req = agent.get(url);
     for (k, v) in auth_headers(provider, key) {
         req = req.header(k, &v);
     }
@@ -203,6 +260,7 @@ pub fn check(provider: CloudProvider, key: &ApiKey) -> Result<Vec<CloudModelInfo
     let message = v
         .pointer("/error/message")
         .and_then(Value::as_str)
+        .or_else(|| v.get("detail").and_then(Value::as_str))
         .map(str::to_owned)
         .unwrap_or_else(|| text.chars().take(200).collect());
     match status {
@@ -216,8 +274,40 @@ pub fn check(provider: CloudProvider, key: &ApiKey) -> Result<Vec<CloudModelInfo
     }
 }
 
-/// The chat models in a `/v1/models` answer.
+/// The chat models in a `/v1/models` answer. Supports both API-key responses
+/// (`data[].id`) and ChatGPT plan OAuth responses (`models[].slug`).
 pub fn models_of(provider: CloudProvider, v: &Value) -> Vec<CloudModelInfo> {
+    if provider == CloudProvider::OpenAi
+        && let Some(models) = v.get("models").and_then(Value::as_array)
+    {
+        return models
+            .iter()
+            .filter_map(|m| {
+                // Keep models marked visible for list display when `visibility` is present.
+                if let Some(vis) = m.get("visibility").and_then(Value::as_str)
+                    && vis != "list"
+                {
+                    return None;
+                }
+                let id = m.get("slug").or_else(|| m.get("id")).and_then(Value::as_str)?.to_owned();
+                if id.is_empty() {
+                    return None;
+                }
+                let name = m
+                    .get("display_name")
+                    .or_else(|| m.get("name"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| id.clone());
+                let context = m
+                    .get("context_window")
+                    .or_else(|| m.get("max_input_tokens"))
+                    .and_then(Value::as_u64);
+                Some(CloudModelInfo { id, name, context })
+            })
+            .collect();
+    }
     let items = v.get("data").and_then(Value::as_array).cloned().unwrap_or_default();
     let mut out: Vec<(i64, CloudModelInfo)> = items
         .iter()
@@ -315,6 +405,15 @@ mod tests {
         ]});
         let m = models_of(CloudProvider::OpenAi, &openai);
         assert_eq!(m.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), ["gpt-6.1-terra", "gpt-6-luna"]);
+        let chatgpt = json!({"models": [
+            {"slug": "gpt-6.2-sol", "display_name": "GPT-6.2 Sol", "visibility": "list", "context_window": 272000},
+            {"slug": "internal-hidden", "display_name": "Hidden", "visibility": "hide"},
+            {"slug": "gpt-6.1-terra", "display_name": "GPT-6.1 Terra", "visibility": "list"},
+        ]});
+        let cm = models_of(CloudProvider::OpenAi, &chatgpt);
+        assert_eq!(cm.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), ["gpt-6.2-sol", "gpt-6.1-terra"]);
+        assert_eq!(cm[0].name, "GPT-6.2 Sol");
+        assert_eq!(cm[0].context, Some(272_000));
     }
 
     #[test]

@@ -9,6 +9,7 @@
 //! convention ([`crate::Coords`]).
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
@@ -18,6 +19,9 @@ use crate::event::{MouseButton, ScreenPoint};
 use crate::exec;
 use crate::ids::MarkId;
 use crate::options::Options;
+use crate::vision::{
+    self, CaptureTarget, CapturedFrame, CropRect, DEFAULT_CROP_MAX_WIDTH, DEFAULT_PREFLIGHT_MAX_AGE,
+};
 
 /// What models are shown at most, in pixels across: bigger screenshots
 /// are scaled down by a whole factor (sharp text, and Gemma's and Qwen's
@@ -90,9 +94,14 @@ pub(crate) struct Desktop<'a> {
     options: &'a Options,
     cancel: &'a AtomicBool,
     shots: PathBuf,
+    turn: u32,
     shot_count: u32,
     pub frame: Option<Frame>,
     pub marks: Vec<Mark>,
+    /// Latest native-resolution frame in RAM for read-only vision (`look_at_screen` / `zoom_screen`).
+    vision_frame: Option<Arc<CapturedFrame>>,
+    /// The overview `(width, height)` the model saw for `vision_frame`, so `zoom_screen` maps cleanly.
+    vision_overview: Option<(u32, u32)>,
     /// Where Tasuke last put the pointer, in layout points: an open menu's
     /// place follows from it (see [`popup_origin`]).
     pointer: std::cell::Cell<Option<ScreenPoint>>,
@@ -100,7 +109,111 @@ pub(crate) struct Desktop<'a> {
 
 impl<'a> Desktop<'a> {
     pub(crate) fn new(options: &'a Options, cancel: &'a AtomicBool, shots: PathBuf) -> Desktop<'a> {
-        Desktop { options, cancel, shots, shot_count: 0, frame: None, marks: Vec::new(), pointer: Default::default() }
+        Desktop {
+            options,
+            cancel,
+            shots,
+            turn: 1,
+            shot_count: 0,
+            frame: None,
+            marks: Vec::new(),
+            vision_frame: None,
+            vision_overview: None,
+            pointer: Default::default(),
+        }
+    }
+
+    /// Scope saved screenshot filenames to `turn` so a later turn in the same
+    /// session never overwrites an earlier turn's persisted image bytes (which
+    /// would invalidate append-only cloud thinking signatures and prompt cache).
+    pub(crate) fn options(&self) -> &Options {
+        self.options
+    }
+
+    pub(crate) fn with_turn(mut self, turn: u32) -> Desktop<'a> {
+        self.turn = turn.max(1);
+        self
+    }
+
+    /// Seed the turn with a frame already captured in RAM (e.g., at speech start).
+    pub(crate) fn attach_preflight(&mut self, frame: Arc<CapturedFrame>) {
+        self.vision_frame = Some(frame);
+        self.vision_overview = None;
+    }
+
+    pub(crate) fn cached_vision_frame(&self) -> Option<Arc<CapturedFrame>> {
+        self.vision_frame.clone()
+    }
+
+    pub(crate) fn vision_overview_size(&self) -> Option<(u32, u32)> {
+        self.vision_overview
+    }
+
+    /// Capture (or reuse a fresh preflight frame) and write a token-frugal JPEG
+    /// overview for read-only vision.
+    pub(crate) fn look_at_screen(
+        &mut self,
+        target: CaptureTarget,
+        fresh: bool,
+        max_width: u32,
+    ) -> Result<(Observation, Arc<CapturedFrame>), String> {
+        let reuse = !fresh
+            && self.vision_overview.is_none()
+            && self
+                .vision_frame
+                .as_ref()
+                .is_some_and(|f| f.target == target && f.age() <= DEFAULT_PREFLIGHT_MAX_AGE);
+        let frame = if reuse {
+            self.vision_frame.clone().expect("checked")
+        } else {
+            let captured = Arc::new(vision::capture_frame(0, &self.options.aizomectl, target, self.cancel)?);
+            self.vision_frame = Some(captured.clone());
+            captured
+        };
+        self.shot_count += 1;
+        let saved =
+            frame.write_overview(&self.shots, &format!("t{}-vision-{:03}", self.turn, self.shot_count), max_width)?;
+        self.vision_overview = Some((saved.width, saved.height));
+        let place = frame.window.as_ref().map(|w| w.summary()).unwrap_or_else(|| "screen".into());
+        let text = format!(
+            "Read-only view of {place} ({}×{} overview from {}×{} native, ~{} vision tokens). \
+             Use zoom_screen(x, y, width, height) in overview pixel coordinates to read fine text at native resolution.",
+            saved.width, saved.height, frame.width, frame.height, saved.estimated_tokens
+        );
+        if let Some(buf) = &self.options.vision_buffer
+            && let Some(sid) = &self.options.session
+        {
+            buf.mark_sent(sid, &frame);
+        }
+        Ok((Observation { text, image: Some(saved.path) }, frame))
+    }
+
+    /// Crop a rectangle straight from the cached native-resolution RGBA buffer
+    /// in RAM (capturing first if none is cached), returning a crisp 1:1 JPEG.
+    pub(crate) fn zoom_screen(&mut self, rect: CropRect) -> Result<Observation, String> {
+        let frame = match &self.vision_frame {
+            Some(f) => f.clone(),
+            None => {
+                let captured =
+                    Arc::new(vision::capture_frame(0, &self.options.aizomectl, CaptureTarget::FocusedWindow, self.cancel)?);
+                self.vision_frame = Some(captured.clone());
+                captured
+            }
+        };
+        self.shot_count += 1;
+        let saved = frame.write_crop(
+            &self.shots,
+            &format!("t{}-zoom-{:03}", self.turn, self.shot_count),
+            self.vision_overview,
+            rect,
+            DEFAULT_CROP_MAX_WIDTH,
+        )?;
+        let place = frame.window.as_ref().map(|w| w.summary()).unwrap_or_else(|| "screen".into());
+        let text = format!(
+            "Native-resolution crop of {place} at ({}, {}) {}×{} -> {}×{} (~{} vision tokens).",
+            rect.x, rect.y, rect.width, rect.height, saved.width, saved.height, saved.estimated_tokens
+        );
+        Ok(Observation { text, image: Some(saved.path) })
     }
 
     fn aizomectl(&self, args: &[&str]) -> Result<String, String> {
@@ -258,7 +371,7 @@ impl<'a> Desktop<'a> {
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
             .unwrap_or_else(std::env::temp_dir);
-        let raw = tmp.join(format!("tasuke-shot-{}-{}.png", std::process::id(), self.shot_count));
+        let raw = tmp.join(format!("tasuke-shot-{}-t{}-{}.png", std::process::id(), self.turn, self.shot_count));
         let (output, area) = self.screen().unwrap_or((String::new(), Area { x: 0.0, y: 0.0, w: 1440.0, h: 900.0 }));
         let raw_s = raw.to_string_lossy().into_owned();
         let mut args = vec!["screenshot"];
@@ -289,7 +402,7 @@ impl<'a> Desktop<'a> {
                 img.draw_mark(m.id.0, x, y, w, h);
             }
         }
-        let path = self.shots.join(format!("screen-{:03}.png", self.shot_count));
+        let path = self.shots.join(format!("t{}-screen-{:03}.png", self.turn, self.shot_count));
         img.write(&path)?;
         self.frame = Some(frame);
         Ok(path)
@@ -333,6 +446,11 @@ impl<'a> Desktop<'a> {
             // No screenshot yet: take the numbers as points.
             None => ScreenPoint { x, y },
         }
+    }
+
+    pub(crate) fn move_pointer(&self, at: ScreenPoint) -> Result<(), String> {
+        self.pointer.set(Some(at));
+        self.aizomectl(&["input", "motion", &fmt(at.x), &fmt(at.y)]).map(|_| ())
     }
 
     pub(crate) fn click(&self, at: ScreenPoint, button: MouseButton, count: u32) -> Result<(), String> {

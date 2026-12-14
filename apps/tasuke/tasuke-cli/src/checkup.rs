@@ -172,6 +172,15 @@ fn notify_desktop(title: &str, body: &str) {
     if !status.is_ok_and(|s| s.success()) {
         eprintln!("tasuke checkup: the notification couldn't be shown");
     }
+    // Also surface the alert on the Jarvis HUD when the background daemon is running.
+    let level = if title.contains("needs attention") {
+        tasuke_agent::Level::Warning
+    } else {
+        tasuke_agent::Level::Info
+    };
+    let _ = tasuke_daemon::DaemonClient::default_user()
+        .with_timeout(Duration::from_secs(2))
+        .notify("checkup", level, title, body);
 }
 
 #[cfg(test)]

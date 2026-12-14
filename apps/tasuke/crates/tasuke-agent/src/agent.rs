@@ -47,6 +47,30 @@ pub(crate) struct Shared {
     waker: Mutex<Option<Waker>>,
 }
 
+/// Cloneable control side of a running turn (`decide` / `cancel` without
+/// owning the event receiver, so a daemon can relay events while answering
+/// approvals concurrently).
+#[derive(Clone)]
+pub struct TurnControl {
+    shared: Arc<Shared>,
+}
+
+impl TurnControl {
+    pub fn decide(&self, id: &CallId, decision: Decision) {
+        self.shared.decisions.lock().unwrap_or_else(|e| e.into_inner()).insert(id.clone(), decision);
+        self.shared.decided.notify_all();
+    }
+
+    pub fn cancel(&self) {
+        self.shared.cancelled.store(true, Ordering::SeqCst);
+        self.shared.decided.notify_all();
+    }
+
+    pub fn is_finished(&self) -> bool {
+        self.shared.finished.load(Ordering::SeqCst)
+    }
+}
+
 /// A running turn.
 pub struct TurnHandle {
     events: Receiver<Event>,
@@ -55,6 +79,17 @@ pub struct TurnHandle {
 }
 
 impl TurnHandle {
+    /// Split into a cloneable control handle and the event stream (plus join
+    /// handle), for multi-client daemons that relay events on one thread while
+    /// accepting `decide` and `cancel` from others.
+    pub fn split(mut self) -> (TurnControl, Receiver<Event>, Option<JoinHandle<()>>) {
+        (TurnControl { shared: self.shared }, self.events, self.thread.take())
+    }
+
+    /// A cloneable handle for `decide` and `cancel`.
+    pub fn control(&self) -> TurnControl {
+        TurnControl { shared: self.shared.clone() }
+    }
     /// The turn's events, in order. The channel closes when the turn ends.
     pub fn events(&self) -> &Receiver<Event> {
         &self.events

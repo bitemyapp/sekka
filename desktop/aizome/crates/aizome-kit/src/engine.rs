@@ -180,6 +180,10 @@ pub(crate) struct Win {
     /// What had the focus when it was hidden, focused again when it shows
     /// (unless the program focused something meanwhile).
     pub refocus: Option<NodeId>,
+    /// What [`Cx::focus`](crate::Cx::focus) last focused, until the next
+    /// view: should that view move the element of that name elsewhere
+    /// (another page with a field of the same name), the focus goes too.
+    pub asked_focus: Option<(NodeId, Arc<str>)>,
     /// To be viewed (and drawn) while hidden: it's drawn ahead.
     pub refresh: bool,
     /// Its videos where they were last placed (see `widgets::video`), and
@@ -228,6 +232,7 @@ impl Win {
             held: Vec::new(),
             held_widgets: Vec::new(),
             refocus: None,
+            asked_focus: None,
             refresh: false,
             videos: Vec::new(),
             opaque: None,
@@ -772,8 +777,15 @@ impl Core {
         }
         self.stats.damage(damage.len(), area, w.size.width * w.size.height);
         // What the pointer is over may have moved.
+        let asked = w.asked_focus.take();
         let focus_gone = w.focused.is_some_and(|f| w.tree.get(f).is_none());
         if focus_gone {
+            if let Some((id, name)) = asked
+                && w.focused == Some(id)
+                && w.tree.names.contains_key(&name)
+            {
+                self.pending_focus.push((Some(win), name));
+            }
             w.focused = None;
             if w.ime.0 {
                 w.ime = (false, None);
@@ -1118,10 +1130,13 @@ impl Core {
         }
     }
 
-    /// The compositor dismissed popup `win` (it's closed already).
+    /// Popup `win` is dismissed: by the compositor (a press in another
+    /// app; it's closed already), or by a press elsewhere in this app
+    /// ([`dismiss_outside`](Self::dismiss_outside)).
     pub fn popup_dismissed(&mut self, win: WinId, platform: &mut dyn Platform) {
         // A popup of the program's own is gone: the program hears it as a
-        // close request (whatever it answers).
+        // close request (whatever it answers), ahead of what the press
+        // that dismissed it goes on to send.
         if let Some(WinKind::App { key, .. }) = self.wins.get(&win).map(|w| &w.kind) {
             let key = *key;
             self.close_key(key, platform);
@@ -1141,29 +1156,101 @@ impl Core {
         self.close_popup(win, platform);
     }
 
+    fn is_menu(&self, win: WinId) -> bool {
+        matches!(self.wins.get(&win).map(|w| &w.kind), Some(WinKind::Popup { kind: PopupKind::Menu { .. }, .. }))
+    }
+
+    /// Whether `win` is a popup that holds a grab: a menu, a popover, or a
+    /// popup of the program's own opened with `grab` (the Shell's systray
+    /// panels). A press outside it dismisses it, wherever in the app the
+    /// press lands.
+    fn grabs(&self, win: WinId) -> bool {
+        match self.wins.get(&win).map(|w| &w.kind) {
+            Some(WinKind::Popup { kind, .. }) => matches!(kind, PopupKind::Menu { .. } | PopupKind::Popover { .. }),
+            Some(WinKind::App { spec, .. }) => matches!(spec.kind, WindowKind::Popup { grab: true, .. }),
+            None => false,
+        }
+    }
+
+    /// The window popup `win` is open over: a menu's or a popover's owner,
+    /// the parent of a popup of the program's own.
+    fn popup_parent(&self, win: WinId) -> Option<WinId> {
+        match &self.wins.get(&win)?.kind {
+            WinKind::Popup { owner, .. } => Some(*owner),
+            WinKind::App { spec, .. } => match &spec.kind {
+                WindowKind::Popup { parent, .. } => self.window_of(*parent),
+                _ => None,
+            },
+        }
+    }
+
+    /// The window `win`'s menus hang from: itself, or the first window
+    /// under it that isn't a menu.
+    fn menu_owner(&self, mut win: WinId) -> WinId {
+        while let Some(WinKind::Popup { owner, kind: PopupKind::Menu { .. } }) = self.wins.get(&win).map(|w| &w.kind) {
+            win = *owner;
+        }
+        win
+    }
+
+    /// The grabbing popups (menus, popovers, the program's own) a press in
+    /// `win` is outside of: those over `win`, and those hanging from the
+    /// app's other windows, each chain by its root (closing it closes what's
+    /// over it). The compositor dismisses them for a press in another app
+    /// only; one in another window of this app (the Shell opens the
+    /// desktop's menu, and a systray panel, over the bar) is the app's to
+    /// answer (#207).
+    fn popups_outside(&self, win: WinId) -> Vec<WinId> {
+        // `win` and the windows under it, out to the first that isn't a
+        // grabbing popup: a press in a submenu is inside its menu, and one
+        // in a menu over a panel is inside the panel.
+        let mut chain = vec![win];
+        while let Some(under) = chain.last().filter(|&&w| self.grabs(w)).and_then(|&w| self.popup_parent(w)) {
+            chain.push(under);
+        }
+        self.wins
+            .keys()
+            .copied()
+            .filter(|&id| self.grabs(id))
+            .filter(|&id| {
+                let parent = self.popup_parent(id);
+                parent == Some(win) || (!parent.is_some_and(|p| self.grabs(p)) && !chain.contains(&id))
+            })
+            .collect()
+    }
+
+    /// A press in `win`, or a menu opening over it, dismisses the grabbing
+    /// popups it's outside of ([`popups_outside`](Self::popups_outside)) as
+    /// the compositor does for a press in another app: a menu closes, a
+    /// popover tells its program, a popup of the program's own closes and
+    /// its program hears a close request. `keep` stays open: the popover
+    /// whose anchor the press is on.
+    fn dismiss_outside(&mut self, win: WinId, keep: Option<WinId>, platform: &mut dyn Platform) {
+        for p in self.popups_outside(win) {
+            if Some(p) != keep {
+                self.popup_dismissed(p, platform);
+            }
+        }
+    }
+
+    /// The popover over `win` whose anchor is under `p`: a press there is
+    /// its program's to answer (the button that opened it, pressed again),
+    /// not a dismissal.
+    fn popover_anchored_at(&self, win: WinId, p: Point) -> Option<WinId> {
+        let w = self.wins.get(&win)?;
+        let path = w.tree.path_under(p, w.modal());
+        w.popups.iter().copied().find(|q| match self.wins.get(q).map(|pw| &pw.kind) {
+            Some(WinKind::Popup { kind: PopupKind::Popover { node, .. }, .. }) => {
+                w.tree.get(*node).is_some_and(|i| path.contains(&i))
+            }
+            _ => false,
+        })
+    }
+
     /// The menus open from `win` (and over them) close.
     fn close_menus(&mut self, win: WinId, platform: &mut dyn Platform) {
-        // Up to the first window that isn't a menu.
-        let mut top = win;
-        while let Some(WinKind::Popup { owner, kind: PopupKind::Menu { .. } }) = self.wins.get(&top).map(|w| &w.kind) {
-            top = *owner;
-        }
-        let menus: Vec<WinId> = self
-            .wins
-            .get(&top)
-            .map(|w| {
-                w.popups
-                    .iter()
-                    .copied()
-                    .filter(|p| {
-                        matches!(
-                            self.wins.get(p).map(|w| &w.kind),
-                            Some(WinKind::Popup { kind: PopupKind::Menu { .. }, .. })
-                        )
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
+        let top = self.menu_owner(win);
+        let menus = self.menu_popups_of(top);
         let had = !menus.is_empty();
         for m in menus {
             self.close_win(m, platform);
@@ -1201,7 +1288,10 @@ impl Core {
         mapper: Option<Mapper>,
         platform: &mut dyn Platform,
     ) -> WinId {
-        self.close_menus(win, platform);
+        // One menu at a time: the app's other menus (and popovers, and
+        // popups of its own that hold a grab) make way, in whichever of its
+        // windows they're open.
+        self.dismiss_outside(win, None, platform);
         self.settle_menu(&mut spec);
         let root = MenuView::element(spec.clone(), look.clone());
         let keyboard = look.keyboard;
@@ -1240,7 +1330,7 @@ impl Core {
 
     /// Open the in-window menu bar's menu `index`.
     pub fn open_bar_menu(&mut self, win: WinId, index: usize, anchor: Rect, platform: &mut dyn Platform) {
-        self.close_menus(win, platform);
+        self.dismiss_outside(win, None, platform);
         let Some(mut spec) = self.menubar.get(index).cloned() else { return };
         self.settle_app_menu(&mut spec, Some(win));
         let root = MenuView::element(spec.clone(), MenuLook::default());
@@ -1276,23 +1366,10 @@ impl Core {
         Some((spec, look))
     }
 
-    /// The menu popups opened from `win` (its submenus).
+    /// The menu popups opened from `win`: a window's menus, a menu's
+    /// submenus.
     fn menu_popups_of(&self, win: WinId) -> Vec<WinId> {
-        self.wins
-            .get(&win)
-            .map(|w| {
-                w.popups
-                    .iter()
-                    .copied()
-                    .filter(|p| {
-                        matches!(
-                            self.wins.get(p).map(|w| &w.kind),
-                            Some(WinKind::Popup { kind: PopupKind::Menu { .. }, .. })
-                        )
-                    })
-                    .collect()
-            })
-            .unwrap_or_default()
+        self.wins.get(&win).map(|w| w.popups.iter().copied().filter(|&p| self.is_menu(p)).collect()).unwrap_or_default()
     }
 
     fn menu_sub(&mut self, win: WinId, node: NodeId, path: Vec<usize>, anchor: Rect, platform: &mut dyn Platform) {
@@ -1483,11 +1560,12 @@ impl Core {
     fn sync_popovers(&mut self, win: WinId, platform: &mut dyn Platform) {
         let Some(w) = self.wins.get_mut(&win) else { return };
         let found = std::mem::take(&mut w.tree.popovers);
-        let mut wanted: Vec<(NodeId, Rect, RawElement, Option<MsgFn>, usize)> = Vec::new();
+        let mut wanted: Vec<(NodeId, Rect, RawElement, Option<MsgFn>, Placement, usize)> = Vec::new();
         for p in found {
             if p.content.open && !w.tree.nodes[p.node].dead {
                 let n = &w.tree.nodes[p.node];
-                wanted.push((n.id, n.rect, p.content.content, p.content.on_dismiss, p.node));
+                let placement = if p.content.above { Placement::Above } else { Placement::Below };
+                wanted.push((n.id, n.rect, p.content.content, p.content.on_dismiss, placement, p.node));
             }
         }
         // Close popovers no longer wanted.
@@ -1504,7 +1582,7 @@ impl Core {
                 self.close_win(*p, platform);
             }
         }
-        for (node, anchor, content, on_dismiss, idx) in wanted {
+        for (node, anchor, content, on_dismiss, placement, idx) in wanted {
             let mapper = self.mapper_chain(win, idx);
             let root = FloatingPanel::element(content);
             match existing.iter().find(|(_, n)| *n == node) {
@@ -1519,7 +1597,7 @@ impl Core {
                     self.open_popup(
                         win,
                         anchor,
-                        Placement::Below,
+                        placement,
                         true,
                         PopupKind::Popover { node, on_dismiss, anchor },
                         root,
@@ -2110,21 +2188,16 @@ impl Core {
         }
         let mods = self.mods;
         if pressed {
-            // A press in a window closes the menus over it (outside them).
-            let menus: Vec<WinId> = self.wins[&win]
-                .popups
-                .iter()
-                .copied()
-                .filter(|p| {
-                    matches!(
-                        self.wins.get(p).map(|w| &w.kind),
-                        Some(WinKind::Popup { kind: PopupKind::Menu { .. }, .. })
-                    )
-                })
-                .collect();
-            for m in menus {
-                self.close_win(m, platform);
-            }
+            // A press dismisses the grabbing popups it's outside of: the
+            // menus, popovers and the program's own popups over this window,
+            // and those open elsewhere in the app (the compositor sees to a
+            // press in another app). A popover's own anchor pressed is its
+            // program's to answer. A popup of the program's own has no such
+            // widget (it opens against a rectangle), so it goes whatever of
+            // its parent is pressed: its program hears the close request
+            // before anything the press itself sends.
+            let keep = self.popover_anchored_at(win, p);
+            self.dismiss_outside(win, keep, platform);
             self.update_hot(win, p, platform);
             let Some(w) = self.wins.get_mut(&win) else { return };
             w.press_under = None;
@@ -2683,12 +2756,7 @@ impl Core {
                     Some(WinKind::Popup { owner, kind: PopupKind::Menu { .. } }) => Some(*owner),
                     _ => None,
                 };
-                if owner.is_some_and(|o| {
-                    matches!(
-                        self.wins.get(&o).map(|w| &w.kind),
-                        Some(WinKind::Popup { kind: PopupKind::Menu { .. }, .. })
-                    )
-                }) {
+                if owner.is_some_and(|o| self.is_menu(o)) {
                     self.close_win(window, platform);
                 }
             }

@@ -52,7 +52,11 @@ def wrap(command, timeout, out):
     printed, with the command's exit status. The driver runs it under
     `set -euo pipefail`, so `|| rc=$?` keeps a failing command from ending
     it before its output is printed."""
-    return (f"rc=0; timeout -k 5 {int(timeout)} bash -c {shlex.quote(command)} </dev/null >{out} 2>&1 || rc=$?; "
+    # A CLI such as sudo/ssh can write directly to /dev/tty, bypassing these
+    # redirects and corrupting the test driver's exit-status framing. The
+    # graphical assistant has no controlling console; give its test commands
+    # the same property. --wait keeps the real command's status.
+    return (f"rc=0; setsid --wait timeout -k 5 {int(timeout)} bash -c {shlex.quote(command)} </dev/null >{out} 2>&1 || rc=$?; "
             f"head -c 1000000 {out}; rm -f {out}; exit $rc")
 
 
@@ -63,7 +67,7 @@ class VM:
         self.shots = 0
 
     def sh(self, command, timeout=120):
-        """Root shell command; (status, combined output). Never raises on failure.
+        """Root shell command; (status, combined output) for a guest failure.
 
         The output goes to a file in the guest, not the driver's pipe: a
         process the command leaves in the background (`server &`) would hold
@@ -73,7 +77,11 @@ class VM:
         try:
             return self.machine.execute(wrapped, timeout=dt.timedelta(seconds=timeout + 30))
         except Exception as e:  # noqa: BLE001
-            return 124, f"(the command did not finish: {e})"
+            # A guest timeout returns 124 through wrap(). A driver exception
+            # means its transport/framing failed: later checks cannot tell
+            # whether files, services or the session survived. Do not turn
+            # that into seven fictitious collateral failures.
+            raise RuntimeError(f"test-driver transport failed: {e}") from e
 
     def ok(self, command, timeout=120):
         return self.sh(command, timeout)[0] == 0

@@ -1,0 +1,1687 @@
+{
+  "condition": "Fresh servers; short decode before long prompt; q8, two 32K slots, b2048/u512; greedy/template-default thinking; separate from agent sampling.",
+  "models": {
+    "arete-27b": {
+      "measurement": {
+        "protocol": "short-before-long-v2",
+        "started": 1794466633.1221964,
+        "server_state": {
+          "pid": 344397,
+          "model": "arete-27b",
+          "engine": "llama.cpp",
+          "port": 18120,
+          "parallel": 2,
+          "ctx": 32768,
+          "argv": [
+            "/home/callen/work/sekka-small-models-2026-11/.work/llama-cpp/bin/llama-server",
+            "--model",
+            "/home/callen/.cache/sekka-models/arete-27b/NousResearch_Arete-27B-Q4_K_M.gguf",
+            "--alias",
+            "arete-27b",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "18120",
+            "--jinja",
+            "--n-gpu-layers",
+            "999",
+            "--flash-attn",
+            "on",
+            "--ctx-size",
+            "65536",
+            "--parallel",
+            "2",
+            "--kv-unified",
+            "--kv-unified-per-slot",
+            "32768",
+            "--cache-type-k",
+            "q8_0",
+            "--cache-type-v",
+            "q8_0",
+            "--metrics",
+            "--no-webui",
+            "--mmproj",
+            "/home/callen/.cache/sekka-models/arete-27b/mmproj-NousResearch_Arete-27B-f16.gguf",
+            "--fit",
+            "off",
+            "--cache-ram",
+            "0",
+            "--ctx-checkpoints",
+            "4",
+            "--batch-size",
+            "2048",
+            "--ubatch-size",
+            "512"
+          ],
+          "log": "/home/callen/.cache/sekka-models/server-arete-27b-18120.log",
+          "started": 1794466631.0824294,
+          "execution_host": "theophrastus"
+        },
+        "concurrency_1": {
+          "per_stream_decode_tps": 68.3,
+          "aggregate_tps": 67.1,
+          "ttft": 0.077,
+          "streams": [
+            {
+              "tokens": 256,
+              "ttft": 0.077,
+              "decode_tps": 68.3,
+              "wall": 3.81,
+              "prompt_tokens": 93
+            }
+          ]
+        },
+        "concurrency_2": {
+          "per_stream_decode_tps": 61.4,
+          "aggregate_tps": 117.8,
+          "ttft": 0.167,
+          "streams": [
+            {
+              "tokens": 256,
+              "ttft": 0.071,
+              "decode_tps": 60.3,
+              "wall": 4.3,
+              "prompt_tokens": 93
+            },
+            {
+              "tokens": 256,
+              "ttft": 0.263,
+              "decode_tps": 62.5,
+              "wall": 4.34,
+              "prompt_tokens": 93
+            }
+          ]
+        },
+        "long_context": {
+          "prompt_tokens": 23945,
+          "cold_ttft": 8.209,
+          "cold_prefill_tps": 2917,
+          "cached_ttft": 0.277
+        }
+      },
+      "sha256": "391b4028b04d79664507940515e86b135476ccf7d1a3834bab03093306eab3df"
+    },
+    "gemma-4-12b": {
+      "measurement": {
+        "protocol": "short-before-long-v2",
+        "started": 1794466753.7977765,
+        "server_state": {
+          "pid": 346147,
+          "model": "gemma-4-12b",
+          "engine": "llama.cpp",
+          "port": 18120,
+          "parallel": 2,
+          "ctx": 32768,
+          "argv": [
+            "/home/callen/work/sekka-small-models-2026-11/.work/llama-cpp/bin/llama-server",
+            "--model",
+            "/home/callen/.cache/sekka-models/gemma-4-12b/gemma-4-12b-it-IQ4_XS.gguf",
+            "--alias",
+            "gemma-4-12b",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "18120",
+            "--jinja",
+            "--n-gpu-layers",
+            "999",
+            "--flash-attn",
+            "on",
+            "--ctx-size",
+            "65536",
+            "--parallel",
+            "2",
+            "--kv-unified",
+            "--kv-unified-per-slot",
+            "32768",
+            "--cache-type-k",
+            "q8_0",
+            "--cache-type-v",
+            "q8_0",
+            "--metrics",
+            "--no-webui",
+            "--mmproj",
+            "/home/callen/.cache/sekka-models/gemma-4-12b/mmproj-F16.gguf",
+            "--fit",
+            "off",
+            "--cache-ram",
+            "0",
+            "--ctx-checkpoints",
+            "4",
+            "--batch-size",
+            "2048",
+            "--ubatch-size",
+            "512"
+          ],
+          "log": "/home/callen/.cache/sekka-models/server-gemma-4-12b-18120.log",
+          "started": 1794466751.7551022,
+          "execution_host": "theophrastus"
+        },
+        "concurrency_1": {
+          "per_stream_decode_tps": 140.4,
+          "aggregate_tps": 139.1,
+          "ttft": 0.046,
+          "streams": [
+            {
+              "tokens": 256,
+              "ttft": 0.046,
+              "decode_tps": 140.4,
+              "wall": 1.84,
+              "prompt_tokens": 57
+            }
+          ]
+        },
+        "concurrency_2": {
+          "per_stream_decode_tps": 127.5,
+          "aggregate_tps": 249.9,
+          "ttft": 0.071,
+          "streams": [
+            {
+              "tokens": 256,
+              "ttft": 0.075,
+              "decode_tps": 127.7,
+              "wall": 2.05,
+              "prompt_tokens": 57
+            },
+            {
+              "tokens": 256,
+              "ttft": 0.067,
+              "decode_tps": 127.3,
+              "wall": 2.04,
+              "prompt_tokens": 57
+            }
+          ]
+        },
+        "long_context": {
+          "prompt_tokens": 23909,
+          "cold_ttft": 4.161,
+          "cold_prefill_tps": 5746,
+          "cached_ttft": 0.141
+        }
+      },
+      "sha256": "848f2f45c8c98a7c24b30561467a945f46888122eb1db2077b7b12a1b2d8e8a4"
+    },
+    "gemma-4-31b": {
+      "measurement": {
+        "protocol": "short-before-long-v2",
+        "started": 1794466773.817683,
+        "server_state": {
+          "pid": 346457,
+          "model": "gemma-4-31b",
+          "engine": "llama.cpp",
+          "port": 18120,
+          "parallel": 2,
+          "ctx": 32768,
+          "argv": [
+            "/home/callen/work/sekka-small-models-2026-11/.work/llama-cpp/bin/llama-server",
+            "--model",
+            "/home/callen/.cache/sekka-models/gemma-4-31b/gemma-4-31B_q4_0-it.gguf",
+            "--alias",
+            "gemma-4-31b",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "18120",
+            "--jinja",
+            "--n-gpu-layers",
+            "999",
+            "--flash-attn",
+            "on",
+            "--ctx-size",
+            "65536",
+            "--parallel",
+            "2",
+            "--kv-unified",
+            "--kv-unified-per-slot",
+            "32768",
+            "--cache-type-k",
+            "q8_0",
+            "--cache-type-v",
+            "q8_0",
+            "--metrics",
+            "--no-webui",
+            "--mmproj",
+            "/home/callen/.cache/sekka-models/gemma-4-31b/gemma-4-31B-it-mmproj.gguf",
+            "--fit",
+            "off",
+            "--cache-ram",
+            "0",
+            "--ctx-checkpoints",
+            "4",
+            "--batch-size",
+            "2048",
+            "--ubatch-size",
+            "512"
+          ],
+          "log": "/home/callen/.cache/sekka-models/server-gemma-4-31b-18120.log",
+          "started": 1794466771.778167,
+          "execution_host": "theophrastus"
+        },
+        "concurrency_1": {
+          "per_stream_decode_tps": 64.0,
+          "aggregate_tps": 63.5,
+          "ttft": 0.094,
+          "streams": [
+            {
+              "tokens": 256,
+              "ttft": 0.094,
+              "decode_tps": 64.0,
+              "wall": 4.03,
+              "prompt_tokens": 57
+            }
+          ]
+        },
+        "concurrency_2": {
+          "per_stream_decode_tps": 58.4,
+          "aggregate_tps": 114.6,
+          "ttft": 0.145,
+          "streams": [
+            {
+              "tokens": 256,
+              "ttft": 0.128,
+              "decode_tps": 58.2,
+              "wall": 4.43,
+              "prompt_tokens": 57
+            },
+            {
+              "tokens": 256,
+              "ttft": 0.161,
+              "decode_tps": 58.6,
+              "wall": 4.47,
+              "prompt_tokens": 57
+            }
+          ]
+        },
+        "long_context": {
+          "prompt_tokens": 23909,
+          "cold_ttft": 10.154,
+          "cold_prefill_tps": 2355,
+          "cached_ttft": 0.353
+        }
+      },
+      "sha256": "924099b29d29171e7a289a1416aac83c8888da82bfd2726906e464d65634ec16"
+    },
+    "gemma-4-e4b": {
+      "measurement": {
+        "protocol": "short-before-long-v2",
+        "started": 1794466676.9737742,
+        "server_state": {
+          "pid": 345026,
+          "model": "gemma-4-e4b",
+          "engine": "llama.cpp",
+          "port": 18120,
+          "parallel": 2,
+          "ctx": 32768,
+          "argv": [
+            "/home/callen/work/sekka-small-models-2026-11/.work/llama-cpp/bin/llama-server",
+            "--model",
+            "/home/callen/.cache/sekka-models/gemma-4-e4b/gemma-4-E4B-it-Q4_K_M.gguf",
+            "--alias",
+            "gemma-4-e4b",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "18120",
+            "--jinja",
+            "--n-gpu-layers",
+            "999",
+            "--flash-attn",
+            "on",
+            "--ctx-size",
+            "65536",
+            "--parallel",
+            "2",
+            "--kv-unified",
+            "--kv-unified-per-slot",
+            "32768",
+            "--cache-type-k",
+            "q8_0",
+            "--cache-type-v",
+            "q8_0",
+            "--metrics",
+            "--no-webui",
+            "--mmproj",
+            "/home/callen/.cache/sekka-models/gemma-4-e4b/mmproj-F16.gguf",
+            "--fit",
+            "off",
+            "--cache-ram",
+            "0",
+            "--ctx-checkpoints",
+            "4",
+            "--batch-size",
+            "2048",
+            "--ubatch-size",
+            "512"
+          ],
+          "log": "/home/callen/.cache/sekka-models/server-gemma-4-e4b-18120.log",
+          "started": 1794466674.9336777,
+          "execution_host": "theophrastus"
+        },
+        "concurrency_1": {
+          "per_stream_decode_tps": 214.7,
+          "aggregate_tps": 212.5,
+          "ttft": 0.031,
+          "streams": [
+            {
+              "tokens": 256,
+              "ttft": 0.031,
+              "decode_tps": 214.7,
+              "wall": 1.2,
+              "prompt_tokens": 57
+            }
+          ]
+        },
+        "concurrency_2": {
+          "per_stream_decode_tps": 193.6,
+          "aggregate_tps": 377.7,
+          "ttft": 0.054,
+          "streams": [
+            {
+              "tokens": 256,
+              "ttft": 0.049,
+              "decode_tps": 192.8,
+              "wall": 1.34,
+              "prompt_tokens": 57
+            },
+            {
+              "tokens": 256,
+              "ttft": 0.06,
+              "decode_tps": 194.4,
+              "wall": 1.35,
+              "prompt_tokens": 57
+            }
+          ]
+        },
+        "long_context": {
+          "prompt_tokens": 23909,
+          "cold_ttft": 2.016,
+          "cold_prefill_tps": 11860,
+          "cached_ttft": 0.115
+        }
+      },
+      "sha256": "7054bfc257ea758750fa8f959f9baf965e4f336013a3722511b1dae7ea83ba16"
+    },
+    "glm-4.7-flash": {
+      "measurement": {
+        "protocol": "short-before-long-v2",
+        "started": 1794466742.8907049,
+        "server_state": {
+          "pid": 345948,
+          "model": "glm-4.7-flash",
+          "engine": "llama.cpp",
+          "port": 18120,
+          "parallel": 2,
+          "ctx": 32768,
+          "argv": [
+            "/home/callen/work/sekka-small-models-2026-11/.work/llama-cpp/bin/llama-server",
+            "--model",
+            "/home/callen/.cache/sekka-models/glm-4.7-flash/GLM-4.7-Flash-Q4_K_M.gguf",
+            "--alias",
+            "glm-4.7-flash",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "18120",
+            "--jinja",
+            "--n-gpu-layers",
+            "999",
+            "--flash-attn",
+            "on",
+            "--ctx-size",
+            "65536",
+            "--parallel",
+            "2",
+            "--kv-unified",
+            "--kv-unified-per-slot",
+            "32768",
+            "--cache-type-k",
+            "q8_0",
+            "--cache-type-v",
+            "q8_0",
+            "--metrics",
+            "--no-webui",
+            "--fit",
+            "off",
+            "--cache-ram",
+            "0",
+            "--ctx-checkpoints",
+            "4",
+            "--batch-size",
+            "2048",
+            "--ubatch-size",
+            "512"
+          ],
+          "log": "/home/callen/.cache/sekka-models/server-glm-4.7-flash-18120.log",
+          "started": 1794466736.8467302,
+          "execution_host": "theophrastus"
+        },
+        "concurrency_1": {
+          "per_stream_decode_tps": 220.3,
+          "aggregate_tps": 219.8,
+          "ttft": 0.006,
+          "streams": [
+            {
+              "tokens": 256,
+              "ttft": 0.006,
+              "decode_tps": 220.3,
+              "wall": 1.16,
+              "prompt_tokens": 46
+            }
+          ]
+        },
+        "concurrency_2": {
+          "per_stream_decode_tps": 183.3,
+          "aggregate_tps": 361.7,
+          "ttft": 0.021,
+          "streams": [
+            {
+              "tokens": 256,
+              "ttft": 0.008,
+              "decode_tps": 182.0,
+              "wall": 1.41,
+              "prompt_tokens": 46
+            },
+            {
+              "tokens": 256,
+              "ttft": 0.033,
+              "decode_tps": 184.7,
+              "wall": 1.41,
+              "prompt_tokens": 46
+            }
+          ]
+        },
+        "long_context": {
+          "prompt_tokens": 19485,
+          "cold_ttft": 5.194,
+          "cold_prefill_tps": 3751,
+          "cached_ttft": 0.025
+        }
+      },
+      "sha256": "7c34bfbe6dc6d79fd355b713f6bf968a7a3f854e205964c7533a72ea834077e2"
+    },
+    "hermes-4-14b": {
+      "measurement": {
+        "protocol": "short-before-long-v2",
+        "started": 1794466695.181565,
+        "server_state": {
+          "pid": 345337,
+          "model": "hermes-4-14b",
+          "engine": "llama.cpp",
+          "port": 18120,
+          "parallel": 2,
+          "ctx": 32768,
+          "argv": [
+            "/home/callen/work/sekka-small-models-2026-11/.work/llama-cpp/bin/llama-server",
+            "--model",
+            "/home/callen/.cache/sekka-models/hermes-4-14b/NousResearch_Hermes-4-14B-Q4_K_M.gguf",
+            "--alias",
+            "hermes-4-14b",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "18120",
+            "--jinja",
+            "--n-gpu-layers",
+            "999",
+            "--flash-attn",
+            "on",
+            "--ctx-size",
+            "65536",
+            "--parallel",
+            "2",
+            "--kv-unified",
+            "--kv-unified-per-slot",
+            "32768",
+            "--cache-type-k",
+            "q8_0",
+            "--cache-type-v",
+            "q8_0",
+            "--metrics",
+            "--no-webui",
+            "--fit",
+            "off",
+            "--cache-ram",
+            "0",
+            "--ctx-checkpoints",
+            "4",
+            "--batch-size",
+            "2048",
+            "--ubatch-size",
+            "512"
+          ],
+          "log": "/home/callen/.cache/sekka-models/server-hermes-4-14b-18120.log",
+          "started": 1794466693.1409836,
+          "execution_host": "theophrastus"
+        },
+        "concurrency_1": {
+          "per_stream_decode_tps": 126.2,
+          "aggregate_tps": 126.0,
+          "ttft": 0.01,
+          "streams": [
+            {
+              "tokens": 256,
+              "ttft": 0.01,
+              "decode_tps": 126.2,
+              "wall": 2.03,
+              "prompt_tokens": 63
+            }
+          ]
+        },
+        "concurrency_2": {
+          "per_stream_decode_tps": 114.6,
+          "aggregate_tps": 227.6,
+          "ttft": 0.02,
+          "streams": [
+            {
+              "tokens": 256,
+              "ttft": 0.01,
+              "decode_tps": 114.3,
+              "wall": 2.24,
+              "prompt_tokens": 63
+            },
+            {
+              "tokens": 256,
+              "ttft": 0.03,
+              "decode_tps": 114.9,
+              "wall": 2.25,
+              "prompt_tokens": 63
+            }
+          ]
+        },
+        "long_context": {
+          "prompt_tokens": 23381,
+          "cold_ttft": 5.744,
+          "cold_prefill_tps": 4071,
+          "cached_ttft": 0.029
+        }
+      },
+      "sha256": "dbeb8a828097324915eaf5c4b2626e084a816193f1d71cba8f5da53ce2f8de3a"
+    },
+    "lfm2.5-2.6b": {
+      "measurement": {
+        "protocol": "short-before-long-v2",
+        "started": 1794466817.740923,
+        "server_state": {
+          "pid": 346943,
+          "model": "lfm2.5-2.6b",
+          "engine": "llama.cpp",
+          "port": 18120,
+          "parallel": 2,
+          "ctx": 32768,
+          "argv": [
+            "/home/callen/work/sekka-small-models-2026-11/.work/llama-cpp/bin/llama-server",
+            "--model",
+            "/home/callen/.cache/sekka-models/lfm2.5-2.6b/LFM2.5-2.6B-Q4_K_M.gguf",
+            "--alias",
+            "lfm2.5-2.6b",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "18120",
+            "--jinja",
+            "--n-gpu-layers",
+            "999",
+            "--flash-attn",
+            "on",
+            "--ctx-size",
+            "65536",
+            "--parallel",
+            "2",
+            "--kv-unified",
+            "--kv-unified-per-slot",
+            "32768",
+            "--cache-type-k",
+            "q8_0",
+            "--cache-type-v",
+            "q8_0",
+            "--metrics",
+            "--no-webui",
+            "--fit",
+            "off",
+            "--cache-ram",
+            "0",
+            "--ctx-checkpoints",
+            "4",
+            "--batch-size",
+            "2048",
+            "--ubatch-size",
+            "512"
+          ],
+          "log": "/home/callen/.cache/sekka-models/server-lfm2.5-2.6b-18120.log",
+          "started": 1794466815.7003858,
+          "execution_host": "theophrastus"
+        },
+        "concurrency_1": {
+          "per_stream_decode_tps": 478.0,
+          "aggregate_tps": 474.7,
+          "ttft": 0.005,
+          "streams": [
+            {
+              "tokens": 256,
+              "ttft": 0.005,
+              "decode_tps": 478.0,
+              "wall": 0.54,
+              "prompt_tokens": 51
+            }
+          ]
+        },
+        "concurrency_2": {
+          "per_stream_decode_tps": 401.6,
+          "aggregate_tps": 783.5,
+          "ttft": 0.016,
+          "streams": [
+            {
+              "tokens": 256,
+              "ttft": 0.019,
+              "decode_tps": 402.6,
+              "wall": 0.65,
+              "prompt_tokens": 51
+            },
+            {
+              "tokens": 256,
+              "ttft": 0.013,
+              "decode_tps": 400.5,
+              "wall": 0.65,
+              "prompt_tokens": 51
+            }
+          ]
+        },
+        "long_context": {
+          "prompt_tokens": 19215,
+          "cold_ttft": 0.835,
+          "cold_prefill_tps": 23012,
+          "cached_ttft": 0.042
+        }
+      },
+      "sha256": "109c2775ab5d53fe3f71e1bf834ca78e876bfb281f7643c9f24960a2d67f8e91"
+    },
+    "mellum2.1-12b-a2.5b": {
+      "measurement": {
+        "protocol": "short-before-long-v2",
+        "started": 1794466810.8461106,
+        "server_state": {
+          "pid": 346792,
+          "model": "mellum2.1-12b-a2.5b",
+          "engine": "llama.cpp",
+          "port": 18120,
+          "parallel": 2,
+          "ctx": 32768,
+          "argv": [
+            "/home/callen/work/sekka-small-models-2026-11/.work/llama-cpp/bin/llama-server",
+            "--model",
+            "/home/callen/.cache/sekka-models/mellum2.1-12b-a2.5b/Mellum2.1-12B-A2.5B-Thinking-Q4_K_M.gguf",
+            "--alias",
+            "mellum2.1-12b-a2.5b",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "18120",
+            "--jinja",
+            "--n-gpu-layers",
+            "999",
+            "--flash-attn",
+            "on",
+            "--ctx-size",
+            "65536",
+            "--parallel",
+            "2",
+            "--kv-unified",
+            "--kv-unified-per-slot",
+            "32768",
+            "--cache-type-k",
+            "q8_0",
+            "--cache-type-v",
+            "q8_0",
+            "--metrics",
+            "--no-webui",
+            "--fit",
+            "off",
+            "--cache-ram",
+            "0",
+            "--ctx-checkpoints",
+            "4",
+            "--batch-size",
+            "2048",
+            "--ubatch-size",
+            "512"
+          ],
+          "log": "/home/callen/.cache/sekka-models/server-mellum2.1-12b-a2.5b-18120.log",
+          "started": 1794466808.8061693,
+          "execution_host": "theophrastus"
+        },
+        "concurrency_1": {
+          "per_stream_decode_tps": 320.5,
+          "aggregate_tps": 316.3,
+          "ttft": 0.02,
+          "streams": [
+            {
+              "tokens": 256,
+              "ttft": 0.02,
+              "decode_tps": 320.5,
+              "wall": 0.81,
+              "prompt_tokens": 49
+            }
+          ]
+        },
+        "concurrency_2": {
+          "per_stream_decode_tps": 279.0,
+          "aggregate_tps": 542.3,
+          "ttft": 0.038,
+          "streams": [
+            {
+              "tokens": 256,
+              "ttft": 0.038,
+              "decode_tps": 279.0,
+              "wall": 0.94,
+              "prompt_tokens": 49
+            },
+            {
+              "tokens": 256,
+              "ttft": 0.038,
+              "decode_tps": 279.0,
+              "wall": 0.94,
+              "prompt_tokens": 49
+            }
+          ]
+        },
+        "long_context": {
+          "prompt_tokens": 23370,
+          "cold_ttft": 2.036,
+          "cold_prefill_tps": 11478,
+          "cached_ttft": 0.154
+        }
+      },
+      "sha256": "549ab446371fbb2f4f5dc3a4b0207e92a0ce581f02948752b986926447dfade7"
+    },
+    "ministral-3-14b-reasoning": {
+      "measurement": {
+        "protocol": "short-before-long-v2",
+        "started": 1794466798.5032299,
+        "server_state": {
+          "pid": 346611,
+          "model": "ministral-3-14b-reasoning",
+          "engine": "llama.cpp",
+          "port": 18120,
+          "parallel": 2,
+          "ctx": 32768,
+          "argv": [
+            "/home/callen/work/sekka-small-models-2026-11/.work/llama-cpp/bin/llama-server",
+            "--model",
+            "/home/callen/.cache/sekka-models/ministral-3-14b-reasoning/Ministral-3-14B-Reasoning-2512-Q4_K_M.gguf",
+            "--alias",
+            "ministral-3-14b-reasoning",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "18120",
+            "--jinja",
+            "--n-gpu-layers",
+            "999",
+            "--flash-attn",
+            "on",
+            "--ctx-size",
+            "65536",
+            "--parallel",
+            "2",
+            "--kv-unified",
+            "--kv-unified-per-slot",
+            "32768",
+            "--cache-type-k",
+            "q8_0",
+            "--cache-type-v",
+            "q8_0",
+            "--metrics",
+            "--no-webui",
+            "--mmproj",
+            "/home/callen/.cache/sekka-models/ministral-3-14b-reasoning/mmproj-F16.gguf",
+            "--fit",
+            "off",
+            "--cache-ram",
+            "0",
+            "--ctx-checkpoints",
+            "4",
+            "--batch-size",
+            "2048",
+            "--ubatch-size",
+            "512"
+          ],
+          "log": "/home/callen/.cache/sekka-models/server-ministral-3-14b-reasoning-18120.log",
+          "started": 1794466794.4613726,
+          "execution_host": "theophrastus"
+        },
+        "concurrency_1": {
+          "per_stream_decode_tps": 128.9,
+          "aggregate_tps": 128.7,
+          "ttft": 0.018,
+          "streams": [
+            {
+              "tokens": 256,
+              "ttft": 0.018,
+              "decode_tps": 128.9,
+              "wall": 1.99,
+              "prompt_tokens": 167
+            }
+          ]
+        },
+        "concurrency_2": {
+          "per_stream_decode_tps": 117.4,
+          "aggregate_tps": 232.1,
+          "ttft": 0.051,
+          "streams": [
+            {
+              "tokens": 256,
+              "ttft": 0.047,
+              "decode_tps": 116.6,
+              "wall": 2.2,
+              "prompt_tokens": 167
+            },
+            {
+              "tokens": 256,
+              "ttft": 0.055,
+              "decode_tps": 118.2,
+              "wall": 2.21,
+              "prompt_tokens": 167
+            }
+          ]
+        },
+        "long_context": {
+          "prompt_tokens": 24018,
+          "cold_ttft": 4.832,
+          "cold_prefill_tps": 4971,
+          "cached_ttft": 0.051
+        }
+      },
+      "sha256": "5685e35723c72a3bf5d5dee1ae50d185d7285e18a9bb924af979bb102f5a4349"
+    },
+    "nanbeige4.2-3b": {
+      "measurement": {
+        "protocol": "short-before-long-v2",
+        "started": 1794466684.7305386,
+        "server_state": {
+          "pid": 345185,
+          "model": "nanbeige4.2-3b",
+          "engine": "llama.cpp",
+          "port": 18120,
+          "parallel": 2,
+          "ctx": 32768,
+          "argv": [
+            "/home/callen/work/sekka-small-models-2026-11/.work/llama-cpp/bin/llama-server",
+            "--model",
+            "/home/callen/.cache/sekka-models/nanbeige4.2-3b/Nanbeige_Nanbeige4.2-3B-Q4_K_M.gguf",
+            "--alias",
+            "nanbeige4.2-3b",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "18120",
+            "--jinja",
+            "--n-gpu-layers",
+            "999",
+            "--flash-attn",
+            "on",
+            "--ctx-size",
+            "65536",
+            "--parallel",
+            "2",
+            "--kv-unified",
+            "--kv-unified-per-slot",
+            "32768",
+            "--cache-type-k",
+            "q8_0",
+            "--cache-type-v",
+            "q8_0",
+            "--metrics",
+            "--no-webui",
+            "--fit",
+            "off",
+            "--cache-ram",
+            "0",
+            "--ctx-checkpoints",
+            "4",
+            "--batch-size",
+            "2048",
+            "--ubatch-size",
+            "512"
+          ],
+          "log": "/home/callen/.cache/sekka-models/server-nanbeige4.2-3b-18120.log",
+          "started": 1794466682.6908677,
+          "execution_host": "theophrastus"
+        },
+        "concurrency_1": {
+          "per_stream_decode_tps": 203.5,
+          "aggregate_tps": 203.1,
+          "ttft": 0.007,
+          "streams": [
+            {
+              "tokens": 256,
+              "ttft": 0.007,
+              "decode_tps": 203.5,
+              "wall": 1.26,
+              "prompt_tokens": 74
+            }
+          ]
+        },
+        "concurrency_2": {
+          "per_stream_decode_tps": 180.1,
+          "aggregate_tps": 356.8,
+          "ttft": 0.015,
+          "streams": [
+            {
+              "tokens": 256,
+              "ttft": 0.008,
+              "decode_tps": 179.5,
+              "wall": 1.43,
+              "prompt_tokens": 74
+            },
+            {
+              "tokens": 256,
+              "ttft": 0.023,
+              "decode_tps": 180.7,
+              "wall": 1.43,
+              "prompt_tokens": 74
+            }
+          ]
+        },
+        "long_context": {
+          "prompt_tokens": 23928,
+          "cold_ttft": 4.567,
+          "cold_prefill_tps": 5239,
+          "cached_ttft": 0.027
+        }
+      },
+      "sha256": "ebd4f56bb73901766107535dd0b45148da0e94647eab52f126d6da7812611dcd"
+    },
+    "nemotron-3-nano-4b": {
+      "measurement": {
+        "protocol": "short-before-long-v2",
+        "started": 1794466711.069746,
+        "server_state": {
+          "pid": 345497,
+          "model": "nemotron-3-nano-4b",
+          "engine": "llama.cpp",
+          "port": 18120,
+          "parallel": 2,
+          "ctx": 32768,
+          "argv": [
+            "/home/callen/work/sekka-small-models-2026-11/.work/llama-cpp/bin/llama-server",
+            "--model",
+            "/home/callen/.cache/sekka-models/nemotron-3-nano-4b/NVIDIA-Nemotron3-Nano-4B-Q4_K_M.gguf",
+            "--alias",
+            "nemotron-3-nano-4b",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "18120",
+            "--jinja",
+            "--n-gpu-layers",
+            "999",
+            "--flash-attn",
+            "on",
+            "--ctx-size",
+            "65536",
+            "--parallel",
+            "2",
+            "--kv-unified",
+            "--kv-unified-per-slot",
+            "32768",
+            "--cache-type-k",
+            "q8_0",
+            "--cache-type-v",
+            "q8_0",
+            "--metrics",
+            "--no-webui",
+            "--fit",
+            "off",
+            "--cache-ram",
+            "0",
+            "--ctx-checkpoints",
+            "4",
+            "--batch-size",
+            "2048",
+            "--ubatch-size",
+            "512"
+          ],
+          "log": "/home/callen/.cache/sekka-models/server-nemotron-3-nano-4b-18120.log",
+          "started": 1794466709.0261066,
+          "execution_host": "theophrastus"
+        },
+        "concurrency_1": {
+          "per_stream_decode_tps": 361.1,
+          "aggregate_tps": 344.9,
+          "ttft": 0.035,
+          "streams": [
+            {
+              "tokens": 256,
+              "ttft": 0.035,
+              "decode_tps": 361.1,
+              "wall": 0.74,
+              "prompt_tokens": 58
+            }
+          ]
+        },
+        "concurrency_2": {
+          "per_stream_decode_tps": 286.2,
+          "aggregate_tps": 528.8,
+          "ttft": 0.071,
+          "streams": [
+            {
+              "tokens": 256,
+              "ttft": 0.036,
+              "decode_tps": 276.4,
+              "wall": 0.96,
+              "prompt_tokens": 58
+            },
+            {
+              "tokens": 256,
+              "ttft": 0.106,
+              "decode_tps": 296.0,
+              "wall": 0.97,
+              "prompt_tokens": 58
+            }
+          ]
+        },
+        "long_context": {
+          "prompt_tokens": 23909,
+          "cold_ttft": 1.715,
+          "cold_prefill_tps": 13941,
+          "cached_ttft": 0.093
+        }
+      },
+      "sha256": "35766fb4f423f3f816f6abb8cd9aa56f41f0aac496ab08a0ee49a7c0b5b18465"
+    },
+    "nemotron-3.5-bolt-e4b": {
+      "measurement": {
+        "protocol": "short-before-long-v2",
+        "started": 1794466653.5870607,
+        "server_state": {
+          "pid": 344559,
+          "model": "nemotron-3.5-bolt-e4b",
+          "engine": "llama.cpp",
+          "port": 18120,
+          "parallel": 2,
+          "ctx": 32768,
+          "argv": [
+            "/home/callen/work/sekka-small-models-2026-11/.work/llama-cpp/bin/llama-server",
+            "--model",
+            "/home/callen/.cache/sekka-models/nemotron-3.5-bolt-e4b/NVIDIA-Nemotron-3.5-Bolt-E4B-UD-Q4_K_XL.gguf",
+            "--alias",
+            "nemotron-3.5-bolt-e4b",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "18120",
+            "--jinja",
+            "--n-gpu-layers",
+            "999",
+            "--flash-attn",
+            "on",
+            "--ctx-size",
+            "65536",
+            "--parallel",
+            "2",
+            "--kv-unified",
+            "--kv-unified-per-slot",
+            "32768",
+            "--cache-type-k",
+            "q8_0",
+            "--cache-type-v",
+            "q8_0",
+            "--metrics",
+            "--no-webui",
+            "--fit",
+            "off",
+            "--cache-ram",
+            "0",
+            "--ctx-checkpoints",
+            "4",
+            "--batch-size",
+            "2048",
+            "--ubatch-size",
+            "512"
+          ],
+          "log": "/home/callen/.cache/sekka-models/server-nemotron-3.5-bolt-e4b-18120.log",
+          "started": 1794466651.5474925,
+          "execution_host": "theophrastus"
+        },
+        "concurrency_1": {
+          "per_stream_decode_tps": 199.9,
+          "aggregate_tps": 198.1,
+          "ttft": 0.032,
+          "streams": [
+            {
+              "tokens": 256,
+              "ttft": 0.032,
+              "decode_tps": 199.9,
+              "wall": 1.29,
+              "prompt_tokens": 57
+            }
+          ]
+        },
+        "concurrency_2": {
+          "per_stream_decode_tps": 182.6,
+          "aggregate_tps": 356.3,
+          "ttft": 0.057,
+          "streams": [
+            {
+              "tokens": 256,
+              "ttft": 0.064,
+              "decode_tps": 183.3,
+              "wall": 1.44,
+              "prompt_tokens": 57
+            },
+            {
+              "tokens": 256,
+              "ttft": 0.051,
+              "decode_tps": 181.8,
+              "wall": 1.42,
+              "prompt_tokens": 57
+            }
+          ]
+        },
+        "long_context": {
+          "prompt_tokens": 23909,
+          "cold_ttft": 2.104,
+          "cold_prefill_tps": 11364,
+          "cached_ttft": 0.116
+        }
+      },
+      "sha256": "d81795ee874b67f23dfc84651482577e2fe5c93aafe551ad9a133f38eeccac8d"
+    },
+    "nemotron-3.5-lightning": {
+      "measurement": {
+        "protocol": "short-before-long-v2",
+        "started": 1794466731.0020304,
+        "server_state": {
+          "pid": 345798,
+          "model": "nemotron-3.5-lightning",
+          "engine": "llama.cpp",
+          "port": 18120,
+          "parallel": 2,
+          "ctx": 32768,
+          "argv": [
+            "/home/callen/work/sekka-small-models-2026-11/.work/llama-cpp/bin/llama-server",
+            "--model",
+            "/home/callen/.cache/sekka-models/nemotron-3.5-lightning/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-Q4_0.gguf",
+            "--alias",
+            "nemotron-3.5-lightning",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "18120",
+            "--jinja",
+            "--n-gpu-layers",
+            "999",
+            "--flash-attn",
+            "on",
+            "--ctx-size",
+            "65536",
+            "--parallel",
+            "2",
+            "--kv-unified",
+            "--kv-unified-per-slot",
+            "32768",
+            "--cache-type-k",
+            "q8_0",
+            "--cache-type-v",
+            "q8_0",
+            "--metrics",
+            "--no-webui",
+            "--fit",
+            "off",
+            "--cache-ram",
+            "0",
+            "--ctx-checkpoints",
+            "4",
+            "--batch-size",
+            "2048",
+            "--ubatch-size",
+            "512"
+          ],
+          "log": "/home/callen/.cache/sekka-models/server-nemotron-3.5-lightning-18120.log",
+          "started": 1794466726.9064007,
+          "execution_host": "theophrastus"
+        },
+        "concurrency_1": {
+          "per_stream_decode_tps": 313.6,
+          "aggregate_tps": 304.6,
+          "ttft": 0.026,
+          "streams": [
+            {
+              "tokens": 256,
+              "ttft": 0.026,
+              "decode_tps": 313.6,
+              "wall": 0.84,
+              "prompt_tokens": 57
+            }
+          ]
+        },
+        "concurrency_2": {
+          "per_stream_decode_tps": 240.9,
+          "aggregate_tps": 454.0,
+          "ttft": 0.062,
+          "streams": [
+            {
+              "tokens": 256,
+              "ttft": 0.027,
+              "decode_tps": 234.1,
+              "wall": 1.12,
+              "prompt_tokens": 57
+            },
+            {
+              "tokens": 256,
+              "ttft": 0.097,
+              "decode_tps": 247.7,
+              "wall": 1.13,
+              "prompt_tokens": 57
+            }
+          ]
+        },
+        "long_context": {
+          "prompt_tokens": 23908,
+          "cold_ttft": 2.761,
+          "cold_prefill_tps": 8659,
+          "cached_ttft": 0.115
+        }
+      },
+      "sha256": "397a1520338dc61bafd93588fd20d0b8cbda6608b0fe85c528b07465360a92fa"
+    },
+    "nemotron-nano-12b-v2": {
+      "measurement": {
+        "protocol": "short-before-long-v2",
+        "started": 1794466717.5029294,
+        "server_state": {
+          "pid": 345648,
+          "model": "nemotron-nano-12b-v2",
+          "engine": "llama.cpp",
+          "port": 18120,
+          "parallel": 2,
+          "ctx": 32768,
+          "argv": [
+            "/home/callen/work/sekka-small-models-2026-11/.work/llama-cpp/bin/llama-server",
+            "--model",
+            "/home/callen/.cache/sekka-models/nemotron-nano-12b-v2/nvidia_NVIDIA-Nemotron-Nano-12B-v2-Q4_K_M.gguf",
+            "--alias",
+            "nemotron-nano-12b-v2",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "18120",
+            "--jinja",
+            "--n-gpu-layers",
+            "999",
+            "--flash-attn",
+            "on",
+            "--ctx-size",
+            "65536",
+            "--parallel",
+            "2",
+            "--kv-unified",
+            "--kv-unified-per-slot",
+            "32768",
+            "--cache-type-k",
+            "q8_0",
+            "--cache-type-v",
+            "q8_0",
+            "--metrics",
+            "--no-webui",
+            "--fit",
+            "off",
+            "--cache-ram",
+            "0",
+            "--ctx-checkpoints",
+            "4",
+            "--batch-size",
+            "2048",
+            "--ubatch-size",
+            "512"
+          ],
+          "log": "/home/callen/.cache/sekka-models/server-nemotron-nano-12b-v2-18120.log",
+          "started": 1794466715.4630167,
+          "execution_host": "theophrastus"
+        },
+        "concurrency_1": {
+          "per_stream_decode_tps": 150.0,
+          "aggregate_tps": 145.0,
+          "ttft": 0.065,
+          "streams": [
+            {
+              "tokens": 256,
+              "ttft": 0.065,
+              "decode_tps": 150.0,
+              "wall": 1.77,
+              "prompt_tokens": 54
+            }
+          ]
+        },
+        "concurrency_2": {
+          "per_stream_decode_tps": 124.8,
+          "aggregate_tps": 235.3,
+          "ttft": 0.123,
+          "streams": [
+            {
+              "tokens": 256,
+              "ttft": 0.065,
+              "decode_tps": 121.7,
+              "wall": 2.16,
+              "prompt_tokens": 54
+            },
+            {
+              "tokens": 256,
+              "ttft": 0.182,
+              "decode_tps": 127.9,
+              "wall": 2.17,
+              "prompt_tokens": 54
+            }
+          ]
+        },
+        "long_context": {
+          "prompt_tokens": 23905,
+          "cold_ttft": 4.109,
+          "cold_prefill_tps": 5818,
+          "cached_ttft": 0.169
+        }
+      },
+      "sha256": "1cc143455bf2e5a68ad1036b44ec33a2d4a00105b75e4270d733457c56fe2fbc"
+    },
+    "ornith-1.5-9b": {
+      "measurement": {
+        "protocol": "short-before-long-v2",
+        "started": 1794466661.5782173,
+        "server_state": {
+          "pid": 344715,
+          "model": "ornith-1.5-9b",
+          "engine": "llama.cpp",
+          "port": 18120,
+          "parallel": 2,
+          "ctx": 32768,
+          "argv": [
+            "/home/callen/work/sekka-small-models-2026-11/.work/llama-cpp/bin/llama-server",
+            "--model",
+            "/home/callen/.cache/sekka-models/ornith-1.5-9b/Ornith-1.5-9B-Q4_K_M.gguf",
+            "--alias",
+            "ornith-1.5-9b",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "18120",
+            "--jinja",
+            "--n-gpu-layers",
+            "999",
+            "--flash-attn",
+            "on",
+            "--ctx-size",
+            "65536",
+            "--parallel",
+            "2",
+            "--kv-unified",
+            "--kv-unified-per-slot",
+            "32768",
+            "--cache-type-k",
+            "q8_0",
+            "--cache-type-v",
+            "q8_0",
+            "--metrics",
+            "--no-webui",
+            "--mmproj",
+            "/home/callen/.cache/sekka-models/ornith-1.5-9b/mmproj-Ornith-1.5-9B-BF16.gguf",
+            "--fit",
+            "off",
+            "--cache-ram",
+            "0",
+            "--ctx-checkpoints",
+            "4",
+            "--batch-size",
+            "2048",
+            "--ubatch-size",
+            "512"
+          ],
+          "log": "/home/callen/.cache/sekka-models/server-ornith-1.5-9b-18120.log",
+          "started": 1794466659.5369978,
+          "execution_host": "theophrastus"
+        },
+        "concurrency_1": {
+          "per_stream_decode_tps": 194.9,
+          "aggregate_tps": 191.1,
+          "ttft": 0.03,
+          "streams": [
+            {
+              "tokens": 256,
+              "ttft": 0.03,
+              "decode_tps": 194.9,
+              "wall": 1.34,
+              "prompt_tokens": 51
+            }
+          ]
+        },
+        "concurrency_2": {
+          "per_stream_decode_tps": 173.6,
+          "aggregate_tps": 335.3,
+          "ttft": 0.051,
+          "streams": [
+            {
+              "tokens": 256,
+              "ttft": 0.03,
+              "decode_tps": 171.7,
+              "wall": 1.51,
+              "prompt_tokens": 51
+            },
+            {
+              "tokens": 256,
+              "ttft": 0.072,
+              "decode_tps": 175.5,
+              "wall": 1.53,
+              "prompt_tokens": 51
+            }
+          ]
+        },
+        "long_context": {
+          "prompt_tokens": 23903,
+          "cold_ttft": 2.619,
+          "cold_prefill_tps": 9127,
+          "cached_ttft": 0.1
+        }
+      },
+      "sha256": "7d9485e72591a3d697ca47ae5f077bbaf63b2eff1e4ba7b4819304609ce0524c"
+    },
+    "qwen3.5-4b": {
+      "measurement": {
+        "protocol": "short-before-long-v2",
+        "started": 1794466670.1875284,
+        "server_state": {
+          "pid": 344865,
+          "model": "qwen3.5-4b",
+          "engine": "llama.cpp",
+          "port": 18120,
+          "parallel": 2,
+          "ctx": 32768,
+          "argv": [
+            "/home/callen/work/sekka-small-models-2026-11/.work/llama-cpp/bin/llama-server",
+            "--model",
+            "/home/callen/.cache/sekka-models/qwen3.5-4b/Qwen3.5-4B-Q4_K_M.gguf",
+            "--alias",
+            "qwen3.5-4b",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "18120",
+            "--jinja",
+            "--n-gpu-layers",
+            "999",
+            "--flash-attn",
+            "on",
+            "--ctx-size",
+            "65536",
+            "--parallel",
+            "2",
+            "--kv-unified",
+            "--kv-unified-per-slot",
+            "32768",
+            "--cache-type-k",
+            "q8_0",
+            "--cache-type-v",
+            "q8_0",
+            "--metrics",
+            "--no-webui",
+            "--mmproj",
+            "/home/callen/.cache/sekka-models/qwen3.5-4b/mmproj-F16.gguf",
+            "--fit",
+            "off",
+            "--cache-ram",
+            "0",
+            "--ctx-checkpoints",
+            "4",
+            "--batch-size",
+            "2048",
+            "--ubatch-size",
+            "512"
+          ],
+          "log": "/home/callen/.cache/sekka-models/server-qwen3.5-4b-18120.log",
+          "started": 1794466668.148337,
+          "execution_host": "theophrastus"
+        },
+        "concurrency_1": {
+          "per_stream_decode_tps": 280.2,
+          "aggregate_tps": 273.0,
+          "ttft": 0.027,
+          "streams": [
+            {
+              "tokens": 256,
+              "ttft": 0.027,
+              "decode_tps": 280.2,
+              "wall": 0.94,
+              "prompt_tokens": 51
+            }
+          ]
+        },
+        "concurrency_2": {
+          "per_stream_decode_tps": 243.7,
+          "aggregate_tps": 466.9,
+          "ttft": 0.045,
+          "streams": [
+            {
+              "tokens": 256,
+              "ttft": 0.027,
+              "decode_tps": 240.5,
+              "wall": 1.09,
+              "prompt_tokens": 51
+            },
+            {
+              "tokens": 256,
+              "ttft": 0.063,
+              "decode_tps": 246.9,
+              "wall": 1.1,
+              "prompt_tokens": 51
+            }
+          ]
+        },
+        "long_context": {
+          "prompt_tokens": 23903,
+          "cold_ttft": 1.746,
+          "cold_prefill_tps": 13690,
+          "cached_ttft": 0.079
+        }
+      },
+      "sha256": "41bbc16d0617115a4cbf66c4a7b9621b2bcceaef39417817c30c84f54c1a9788"
+    },
+    "qwen3.5-9b": {
+      "measurement": {
+        "protocol": "short-before-long-v2",
+        "started": 1794466765.1017191,
+        "server_state": {
+          "pid": 346307,
+          "model": "qwen3.5-9b",
+          "engine": "llama.cpp",
+          "port": 18120,
+          "parallel": 2,
+          "ctx": 32768,
+          "argv": [
+            "/home/callen/work/sekka-small-models-2026-11/.work/llama-cpp/bin/llama-server",
+            "--model",
+            "/home/callen/.cache/sekka-models/qwen3.5-9b/Qwen3.5-9B-Q4_K_M.gguf",
+            "--alias",
+            "qwen3.5-9b",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "18120",
+            "--jinja",
+            "--n-gpu-layers",
+            "999",
+            "--flash-attn",
+            "on",
+            "--ctx-size",
+            "65536",
+            "--parallel",
+            "2",
+            "--kv-unified",
+            "--kv-unified-per-slot",
+            "32768",
+            "--cache-type-k",
+            "q8_0",
+            "--cache-type-v",
+            "q8_0",
+            "--metrics",
+            "--no-webui",
+            "--mmproj",
+            "/home/callen/.cache/sekka-models/qwen3.5-9b/mmproj-F16.gguf",
+            "--fit",
+            "off",
+            "--cache-ram",
+            "0",
+            "--ctx-checkpoints",
+            "4",
+            "--batch-size",
+            "2048",
+            "--ubatch-size",
+            "512"
+          ],
+          "log": "/home/callen/.cache/sekka-models/server-qwen3.5-9b-18120.log",
+          "started": 1794466763.0624087,
+          "execution_host": "theophrastus"
+        },
+        "concurrency_1": {
+          "per_stream_decode_tps": 190.1,
+          "aggregate_tps": 186.7,
+          "ttft": 0.029,
+          "streams": [
+            {
+              "tokens": 256,
+              "ttft": 0.029,
+              "decode_tps": 190.1,
+              "wall": 1.37,
+              "prompt_tokens": 51
+            }
+          ]
+        },
+        "concurrency_2": {
+          "per_stream_decode_tps": 168.9,
+          "aggregate_tps": 326.6,
+          "ttft": 0.05,
+          "streams": [
+            {
+              "tokens": 256,
+              "ttft": 0.073,
+              "decode_tps": 170.7,
+              "wall": 1.57,
+              "prompt_tokens": 51
+            },
+            {
+              "tokens": 256,
+              "ttft": 0.028,
+              "decode_tps": 167.1,
+              "wall": 1.55,
+              "prompt_tokens": 51
+            }
+          ]
+        },
+        "long_context": {
+          "prompt_tokens": 23903,
+          "cold_ttft": 2.653,
+          "cold_prefill_tps": 9010,
+          "cached_ttft": 0.097
+        }
+      },
+      "sha256": "257d690b38fb9dbd7dc815d111c4c8c12c44617a31a1fcb8e24489441e42e0c6"
+    }
+  }
+}

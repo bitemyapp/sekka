@@ -13,8 +13,12 @@ mod args;
 mod ask;
 mod bench;
 mod checkup;
+mod daemon;
+mod memory;
 mod models;
+mod projects;
 mod table;
+mod tools_cmd;
 
 const USAGE: &str = "\
 usage: tasuke COMMAND [options]
@@ -28,9 +32,11 @@ usage: tasuke COMMAND [options]
   use ID                               make it Tasuke's model
   use anthropic/ID | openai/ID         use a cloud model through your own account
   account [list] [--json]              the Claude and OpenAI accounts connected
+  account login [openai] [--new]       sign in with your ChatGPT subscription (OAuth)
   account add anthropic|openai         connect one: paste an API key, checked and
                                        kept in the desktop's keyring
-  account remove anthropic|openai      disconnect it
+  account remove anthropic|openai [--subscription|--key]
+                                       disconnect an account (or only ChatGPT / API key)
   bench [ID|anthropic/ID|openai/ID] [--json]
                                        time a model here (default: Tasuke's own)
   server start [--foreground]          start the model server (the user unit
@@ -38,8 +44,21 @@ usage: tasuke COMMAND [options]
   server stop                          stop it
   server status [--json]               whether it runs, and what it serves
   server exec                          become the model server (the unit runs this)
-  ask [--act] [--desktop] [--approve never|ask|all]
-      [--base-url URL --model NAME] \"request\"
+  daemon start|stop|restart|run|status|watch
+                                       manage or inspect the background agent daemon
+  sessions [list] [--json]             list saved conversations (with IDs and projects)
+  hud [open|close|status]              open, close, or check the click-through Jarvis HUD
+  voice start|stop|toggle|interrupt|speak|chime|session|config|engines|status
+                                       control hands-free Jarvis voice capture, config, and TTS
+  memory [list|search|add|tag|forget|state|tables|sql|snapshots|restore|history]
+                                       inspect, query, snapshot, or tag memory
+  project [list|add|set|add-path|remove-path|remove|attach|detach]
+                                       manage workspace projects and session repo context
+  tools [list|auto-approve|enable|disable|openai|anthropic|mcp|reset]
+                                       configure automatic command approval and generic/cloud tools
+  vision preflight|capture             test low-latency read-only screen capture
+  ask [--act] [--desktop] [--screen-vision] [--voice|--tts] [--daemon]
+      [--approve never|ask|all] [--base-url URL --model NAME] \"request\"
                                        ask Tasuke from the terminal
   checkup [--notify]                   look over the system's health, changing nothing
 ";
@@ -57,6 +76,14 @@ fn main() -> ExitCode {
         }
         "ask" => ask::run(rest),
         "checkup" => checkup::run(rest),
+        "daemon" => daemon::run_daemon(rest),
+        "sessions" | "session" => daemon::run_sessions(rest),
+        "hud" => daemon::run_hud(rest),
+        "voice" => daemon::run_voice(rest),
+        "memory" => memory::run(rest),
+        "project" | "projects" => projects::run(rest),
+        "tools" | "tool" => tools_cmd::run(rest),
+        "vision" => daemon::run_vision(rest),
         "hardware" | "recommend" | "models" | "download" | "remove" | "use" | "server" | "account" | "bench" => {
             let result = match command.as_str() {
                 "account" => accounts::run(rest.to_vec()),

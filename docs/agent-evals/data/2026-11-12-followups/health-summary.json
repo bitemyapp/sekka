@@ -1,0 +1,11 @@
+{
+  "samples": 293,
+  "telemetry_errors": 0,
+  "first_time": 1794469705.773451,
+  "last_time": 1794475551.7772295,
+  "interval_seconds": 20,
+  "max_temperature_c": 83.0,
+  "max_gpu_used_mib": 7938.0,
+  "max_power_w": 300.26,
+  "notes": "Sampled temperature, utilization, memory and power; thermal-throttle flags were not continuously recorded."
+}

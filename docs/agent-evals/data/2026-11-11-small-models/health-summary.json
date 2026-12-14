@@ -1,0 +1,14 @@
+{
+  "execution_host": "theophrastus",
+  "samples": 1033,
+  "first_unix_time": 1794451228.7048604,
+  "last_unix_time": 1794466908.1985145,
+  "driver_or_telemetry_errors": 0,
+  "max_temperature_c": 88.0,
+  "samples_with_thermal_flags": 950,
+  "thermal_slowdown_samples": 0,
+  "samples_with_power_cap_flag": 950,
+  "power_cap_samples": 291,
+  "raw_log_sha256": "c20e977f83f2c07988913e672411b81a91e681b88713bfe1446a6f5b3fb8ce7d",
+  "nominal_sample_seconds": 15
+}

@@ -1,0 +1,344 @@
+{
+  "arete-27b": {
+    "repository": "bartowski/NousResearch_Arete-27B-GGUF",
+    "revision": "9762c8502a79bd2b8634735d75f426b9febe092c",
+    "files": [
+      {
+        "kind": "file",
+        "filename": "NousResearch_Arete-27B-Q4_K_M.gguf",
+        "bytes": 17203416064,
+        "sha256": "6f186a1fe0c4f741acb3a35b5df96bc2fc7279651f48500246e56079418f091b"
+      },
+      {
+        "kind": "mmproj",
+        "filename": "mmproj-NousResearch_Arete-27B-f16.gguf",
+        "bytes": 927607104,
+        "sha256": "0c9844f4193e2d25642dc62c5921aef23fd71855b8283cb2b2543a77934966f8"
+      }
+    ]
+  },
+  "gemma-4-12b": {
+    "repository": "unsloth/gemma-4-12b-it-GGUF",
+    "revision": "fc034cfff751157913579611efad8462ac1be606",
+    "files": [
+      {
+        "kind": "file",
+        "filename": "gemma-4-12b-it-IQ4_XS.gguf",
+        "bytes": 6375734080,
+        "sha256": "b0037d0e0de0290177045ca214b2a0fb1079d18bde57842b3ca32f5b0cd76774"
+      },
+      {
+        "kind": "mmproj",
+        "filename": "mmproj-F16.gguf",
+        "bytes": 175115840,
+        "sha256": "91f086971e56d7a7d8d39e271873fccdb49541bd259d6e02c401a4f1cb7a219e"
+      }
+    ]
+  },
+  "gemma-4-26b-a4b": {
+    "repository": "google/gemma-4-26B-A4B-it-qat-q4_0-gguf",
+    "revision": "d1c082be9cf3c8a514acf63b8761f4b41935842e",
+    "files": [
+      {
+        "kind": "file",
+        "filename": "gemma-4-26B_q4_0-it.gguf",
+        "bytes": 14439363584,
+        "sha256": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d"
+      },
+      {
+        "kind": "mmproj",
+        "filename": "gemma-4-26B-it-mmproj.gguf",
+        "bytes": 1194828160,
+        "sha256": "a359953a076b877db30c31dbbb4c6d93b4a6e017ee5db5784247e4d4c0dd4f3b"
+      }
+    ]
+  },
+  "gemma-4-31b": {
+    "repository": "google/gemma-4-31B-it-qat-q4_0-gguf",
+    "revision": "59dde24573e7e61570dba08b18a2e1fe246955ed",
+    "files": [
+      {
+        "kind": "file",
+        "filename": "gemma-4-31B_q4_0-it.gguf",
+        "bytes": 17651001568,
+        "sha256": "179cfb99212709597eae5929112cfca677e1bbf566178b479ae1da0c4772874b"
+      },
+      {
+        "kind": "mmproj",
+        "filename": "gemma-4-31B-it-mmproj.gguf",
+        "bytes": 1200726368,
+        "sha256": "6bd60bdb958548b4093196d38744b0f2290c12503a3fddd7486bffa9c5eb07a4"
+      }
+    ]
+  },
+  "gemma-4-e4b": {
+    "repository": "unsloth/gemma-4-E4B-it-GGUF",
+    "revision": "bfc15c382204943c3a8fff0c750b94ae2364d7a3",
+    "files": [
+      {
+        "kind": "file",
+        "filename": "gemma-4-E4B-it-Q4_K_M.gguf",
+        "bytes": 4977171584,
+        "sha256": "85a896a047553e842f25297ee5b031d64ff30147d9c4af17b1e4b394cd1fab87"
+      },
+      {
+        "kind": "mmproj",
+        "filename": "mmproj-F16.gguf",
+        "bytes": 990372672,
+        "sha256": "ddf46c21d7078e95338cfc22306b19b276a29a5ad089023449dd54d4b6170a51"
+      }
+    ]
+  },
+  "glm-4.7-flash": {
+    "repository": "unsloth/GLM-4.7-Flash-GGUF",
+    "revision": "0d32489ecb9db6d2a4fc93bd27ef01519f95474d",
+    "files": [
+      {
+        "kind": "file",
+        "filename": "GLM-4.7-Flash-Q4_K_M.gguf",
+        "bytes": 18312339808,
+        "sha256": "29837ed2c0fc5f51981adf8ac8083fcf80743c598381f13e9f06cbad0498b174"
+      }
+    ]
+  },
+  "granite-4.0-h-tiny": {
+    "repository": "ibm-granite/granite-4.0-h-tiny-GGUF",
+    "revision": "08d5a8a9741dd5c1a95d2d39e25253226aa1464e",
+    "files": [
+      {
+        "kind": "file",
+        "filename": "granite-4.0-h-tiny-Q4_K_M.gguf",
+        "bytes": 4230976352,
+        "sha256": "5a38b08c441ae1adbafb1d2b8a7167e0d48734d83af68b268cefea1eec553dcd"
+      }
+    ]
+  },
+  "hermes-4-14b": {
+    "repository": "bartowski/NousResearch_Hermes-4-14B-GGUF",
+    "revision": "0693c8f45031215d6734406947e6b43d1b3ee0de",
+    "files": [
+      {
+        "kind": "file",
+        "filename": "NousResearch_Hermes-4-14B-Q4_K_M.gguf",
+        "bytes": 9001753536,
+        "sha256": "7ad9be1e446e3da0c149fdf55284c90be666d3e13c6e2581587853f4f9538073"
+      }
+    ]
+  },
+  "lfm2.5-2.6b": {
+    "repository": "LiquidAI/LFM2.5-2.6B-GGUF",
+    "revision": "e7caca5d835a3901a8e0d63e94009429bafafdfc",
+    "files": [
+      {
+        "kind": "file",
+        "filename": "LFM2.5-2.6B-Q4_K_M.gguf",
+        "bytes": 1674455040,
+        "sha256": "02a8b7e17487d326e46d68ce0ba24211e1b80a14c4cd0597fa73c1cd697f52ed"
+      }
+    ]
+  },
+  "mellum2.1-12b-a2.5b": {
+    "repository": "JetBrains/Mellum2.1-12B-A2.5B-Thinking-GGUF",
+    "revision": "4159d684ffdb09ba89dc2a58feb3e75c54eef036",
+    "files": [
+      {
+        "kind": "file",
+        "filename": "Mellum2.1-12B-A2.5B-Thinking-Q4_K_M.gguf",
+        "bytes": 8071295264,
+        "sha256": "ecc4d5b8107fc219e23c494b2d107552137637b6c6002ee713e0ba8af7fa2755"
+      }
+    ]
+  },
+  "ministral-3-14b-reasoning": {
+    "repository": "unsloth/Ministral-3-14B-Reasoning-2512-GGUF",
+    "revision": "2d687ca0523d4d87469835433b53642dfae83152",
+    "files": [
+      {
+        "kind": "file",
+        "filename": "Ministral-3-14B-Reasoning-2512-Q4_K_M.gguf",
+        "bytes": 8239066304,
+        "sha256": "f577390559b89ebdbfe52cc234ea334649c24e6003ffa4b6a2474c5e2a47aa17"
+      },
+      {
+        "kind": "mmproj",
+        "filename": "mmproj-F16.gguf",
+        "bytes": 878053536,
+        "sha256": "bede7910d6910471425fb31904b7aa4a2db2734dc7881b59e1be49804349ef21"
+      }
+    ]
+  },
+  "ministral-3-8b-instruct": {
+    "repository": "unsloth/Ministral-3-8B-Instruct-2512-GGUF",
+    "revision": "3731507ec3e867db16d620f73e14d689125758f4",
+    "files": [
+      {
+        "kind": "file",
+        "filename": "Ministral-3-8B-Instruct-2512-Q4_K_M.gguf",
+        "bytes": 5198386720,
+        "sha256": "5dbc3647eb563b9f8d3c70ec3d906cce84b86bb35c5e0b8a36e7df3937ab7174"
+      },
+      {
+        "kind": "mmproj",
+        "filename": "mmproj-F16.gguf",
+        "bytes": 857077920,
+        "sha256": "35f84351450a8935b4bb8f683c123f9a4949699baaf9e206db7816cd7b78f74d"
+      }
+    ]
+  },
+  "nanbeige4.2-3b": {
+    "repository": "bartowski/Nanbeige_Nanbeige4.2-3B-GGUF",
+    "revision": "17562eefe9752007209148d5f7a6e275fc8d8077",
+    "files": [
+      {
+        "kind": "file",
+        "filename": "Nanbeige_Nanbeige4.2-3B-Q4_K_M.gguf",
+        "bytes": 2684023968,
+        "sha256": "b92d2e35c9876b0c4bc671996360204f4149d0546c23d5954d5eb3b106c81f24"
+      }
+    ]
+  },
+  "nemotron-3-nano-4b": {
+    "repository": "nvidia/NVIDIA-Nemotron-3-Nano-4B-GGUF",
+    "revision": "ba223d14e45525f7fae81db77ea8cabeb2fc6c25",
+    "files": [
+      {
+        "kind": "file",
+        "filename": "NVIDIA-Nemotron3-Nano-4B-Q4_K_M.gguf",
+        "bytes": 2837072864,
+        "sha256": "be5d9a656a51922f24f1f09a759cebb694e1f5d9728bf0ef9f8c972c5a0b5ef2"
+      }
+    ]
+  },
+  "nemotron-3.5-bolt-e4b": {
+    "repository": "unsloth/NVIDIA-Nemotron-3.5-Bolt-E4B-GGUF",
+    "revision": "b738967d6da3441a7d1c71fcec15e49e32e16ecd",
+    "files": [
+      {
+        "kind": "file",
+        "filename": "NVIDIA-Nemotron-3.5-Bolt-E4B-UD-Q4_K_XL.gguf",
+        "bytes": 5060482240,
+        "sha256": "84ff34f5834b929043f5ae74799e8d562d4056998f6a5923ceb44831e8ad84d6"
+      }
+    ]
+  },
+  "nemotron-3.5-lightning": {
+    "repository": "ggml-org/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-GGUF",
+    "revision": "8cd082170ed313484be1cf44f256a5caa2cfdad3",
+    "files": [
+      {
+        "kind": "file",
+        "filename": "NVIDIA-Nemotron-3.5-Lightning-30B-A3B-Q4_0.gguf",
+        "bytes": 18898091584,
+        "sha256": "61f87e75974e4b535dcdf9aad056541a9514f1dfa4538b463b081d19b7a00e3c"
+      }
+    ]
+  },
+  "nemotron-dory-4b": {
+    "repository": "nvidia/NVIDIA-Nemotron-Labs-Dory1.0-4B-GGUF",
+    "revision": "df53755cb8741843af8e019e088819fbef17e29b",
+    "files": [
+      {
+        "kind": "file",
+        "filename": "NVIDIA-Nemotron-Labs-Dory1.0-4B-Q5_K_M.gguf",
+        "bytes": 3673288864,
+        "sha256": "96080be49ffd67b916018b7bdef8c484762576fb52780e10ab98ac4978a660e0"
+      }
+    ]
+  },
+  "nemotron-nano-12b-v2": {
+    "repository": "bartowski/nvidia_NVIDIA-Nemotron-Nano-12B-v2-GGUF",
+    "revision": "3b29fb40f461e365c311e2cc3f27e42972e25457",
+    "files": [
+      {
+        "kind": "file",
+        "filename": "nvidia_NVIDIA-Nemotron-Nano-12B-v2-Q4_K_M.gguf",
+        "bytes": 7494497792,
+        "sha256": "1ad1588e11778deb39a597523a4985289ce93626ae67bb3d762797b7c22dd28f"
+      }
+    ]
+  },
+  "ornith-1.5-9b": {
+    "repository": "ornith-ai/Ornith-1.5-9B-GGUF",
+    "revision": "abdd624b12ebf020b767fff532ff44fe552b28c3",
+    "files": [
+      {
+        "kind": "file",
+        "filename": "Ornith-1.5-9B-Q4_K_M.gguf",
+        "bytes": 5780090816,
+        "sha256": "70c112196e0b7023803c9762752e46d29e612a92c83f995bc3ba1ceb07e8fab6"
+      },
+      {
+        "kind": "mmproj",
+        "filename": "mmproj-Ornith-1.5-9B-BF16.gguf",
+        "bytes": 921704672,
+        "sha256": "626f9f90627402a6bf4a999111d0fbd69b5fcca7aa8ba089d69e5f10e8858e1d"
+      }
+    ]
+  },
+  "phi-4-mini-instruct": {
+    "repository": "bartowski/microsoft_Phi-4-mini-instruct-GGUF",
+    "revision": "7ff82c2aaa4dde30121698a973765f39be5288c0",
+    "files": [
+      {
+        "kind": "file",
+        "filename": "microsoft_Phi-4-mini-instruct-Q4_K_M.gguf",
+        "bytes": 2491874688,
+        "sha256": "01999f17c39cc3074afae5e9c539bc82d45f2dd7faa3917c66cbef76fce8c0c2"
+      }
+    ]
+  },
+  "qwen3.5-4b": {
+    "repository": "unsloth/Qwen3.5-4B-GGUF",
+    "revision": "e87f176479d0855a907a41277aca2f8ee7a09523",
+    "files": [
+      {
+        "kind": "file",
+        "filename": "Qwen3.5-4B-Q4_K_M.gguf",
+        "bytes": 2740937888,
+        "sha256": "00fe7986ff5f6b463e62455821146049db6f9313603938a70800d1fb69ef11a4"
+      },
+      {
+        "kind": "mmproj",
+        "filename": "mmproj-F16.gguf",
+        "bytes": 672423616,
+        "sha256": "cd88edcf8d031894960bb0c9c5b9b7e1fea6ebee02b9f7ce925a00d12891f864"
+      }
+    ]
+  },
+  "qwen3.5-9b": {
+    "repository": "unsloth/Qwen3.5-9B-GGUF",
+    "revision": "3885219b6810b007914f3a7950a8d1b469d598a5",
+    "files": [
+      {
+        "kind": "file",
+        "filename": "Qwen3.5-9B-Q4_K_M.gguf",
+        "bytes": 5680522464,
+        "sha256": "03b74727a860a56338e042c4420bb3f04b2fec5734175f4cb9fa853daf52b7e8"
+      },
+      {
+        "kind": "mmproj",
+        "filename": "mmproj-F16.gguf",
+        "bytes": 918166080,
+        "sha256": "f70dc3509053962b0d0d3ee8a7eacebf5d60aa560cad78254ae8698516ae029f"
+      }
+    ]
+  },
+  "qwen3.8-27b": {
+    "repository": "unsloth/Qwen3.8-27B-GGUF",
+    "revision": "4ca720788d1e01f1bff70c033e0d0028fd02e502",
+    "files": [
+      {
+        "kind": "file",
+        "filename": "Qwen3.8-27B-UD-Q6_K.gguf",
+        "bytes": 21983677344,
+        "sha256": "c9c206812fbe4ac7b76a729e25928b63f2ae89d37f69da7a71c20aec763cd436"
+      },
+      {
+        "kind": "mmproj",
+        "filename": "mmproj-F16.gguf",
+        "bytes": 927607488,
+        "sha256": "cbb841a9ee0636b2ec172f5bb8df2ea8dfeb01e90fe7c6126581d662a0b4e43e"
+      }
+    ]
+  }
+}

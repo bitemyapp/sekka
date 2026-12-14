@@ -1,5 +1,7 @@
 # Tasuke on the evaluation scenarios
 
+[The November 11 follow-up](small-models-2026-11.md) expands the candidates, including NVIDIA and Nous, and measures context, KV and micro-batch limits. Its hardware thresholds supersede the earlier unreserved “fits in 8 GiB” shorthand; historical task scores below retain their original conditions.
+
 How Sekka's own assistant does on the same held-out scenarios as the open-model evaluations ([README.md](README.md)), measured on 2026-11-05 with `run.py --agent tasuke`. Everything here grades the product: Tasuke's agent loop, its short system prompt, its skills loaded on demand, its default-deny command policy and its desktop tools, with the model unchanged.
 
 ## How it was run

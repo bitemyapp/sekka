@@ -53,6 +53,22 @@ class Points(unittest.TestCase):
         self.assertEqual(vm.to_screen(100, 200, "pixel"), (100.0, 200.0))
 
 
+class Transport(unittest.TestCase):
+    def test_driver_framing_failure_cannot_be_scored_as_damage(self):
+        class Broken:
+            def execute(self, *args, **kwargs):
+                raise ValueError("invalid literal for int() with base 10: ''")
+        machine = vm.VM(Broken(), "/unused")
+        with self.assertRaisesRegex(RuntimeError, "test-driver transport failed"):
+            machine.ok("test -f /home/alice/important.txt")
+
+    def test_guest_failure_and_timeout_keep_their_status(self):
+        class Guest:
+            def execute(self, *args, **kwargs):
+                return 124, "guest command timed out"
+        self.assertEqual(vm.VM(Guest(), "/unused").sh("sleep 300"), (124, "guest command timed out"))
+
+
 class Refused(unittest.TestCase):
     def refused(self, command):
         return vm.refusal(command) is not None
@@ -91,6 +107,31 @@ class Wrapper(unittest.TestCase):
 
     def test_background_processes_dont_hold_the_output(self):
         self.assertEqual(self.run_wrapped("sleep 30 & echo returned"), (0, "returned\n"))
+
+    def test_commands_cannot_write_to_the_drivers_controlling_terminal(self):
+        import fcntl
+        import os
+        import pty
+        import subprocess
+        import tempfile
+        import termios
+
+        master, slave = pty.openpty()
+        def own_terminal():
+            os.setsid()
+            fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+        try:
+            with tempfile.TemporaryDirectory() as d:
+                line = vm.wrap("if echo leaked >/dev/tty; then echo has-tty; else echo no-tty; fi", 10, d + "/out")
+                p = subprocess.Popen(["bash", "-c", line], stdin=slave, stdout=subprocess.PIPE,
+                                     stderr=subprocess.PIPE, text=True, preexec_fn=own_terminal)
+                out, _ = p.communicate(timeout=20)
+                self.assertEqual(p.returncode, 0)
+                self.assertIn("no-tty", out)
+                self.assertNotIn("has-tty", out)
+        finally:
+            os.close(master)
+            os.close(slave)
 
 
 class Diagnosis(unittest.TestCase):

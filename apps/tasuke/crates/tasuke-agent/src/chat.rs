@@ -103,6 +103,11 @@ pub struct Message {
     pub tool_calls: Vec<WireCall>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_call_id: Option<CallId>,
+    /// Optional wire-specific tool output item for provider-native client tools
+    /// (e.g. OpenAI `local_shell_call_output`, `apply_patch_call_output`,
+    /// `computer_call_output`, `mcp_approval_response`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wire_output: Option<serde_json::Value>,
     /// A cloud model's reply as its API gave it, replayed unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub raw: Option<RawTurn>,
@@ -125,7 +130,27 @@ impl Message {
         Message { tool_call_id: Some(id), ..Message::new(Role::Tool, Content::Text(text.into())) }
     }
 
+    pub fn tool_with_wire(id: CallId, text: impl Into<String>, wire_output: serde_json::Value) -> Message {
+        Message {
+            tool_call_id: Some(id),
+            wire_output: Some(wire_output),
+            ..Message::new(Role::Tool, Content::Text(text.into()))
+        }
+    }
+
+    pub fn tool_parts(id: CallId, parts: Vec<Part>) -> Message {
+        Message { tool_call_id: Some(id), ..Message::new(Role::Tool, Content::Parts(parts)) }
+    }
+
     pub fn new(role: Role, content: Content) -> Message {
-        Message { role, content, reasoning: None, tool_calls: Vec::new(), tool_call_id: None, raw: None }
+        Message {
+            role,
+            content,
+            reasoning: None,
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+            wire_output: None,
+            raw: None,
+        }
     }
 }

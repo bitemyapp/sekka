@@ -268,11 +268,62 @@ impl ToolCall {
             "remember" => {
                 d(Icon::NotebookPen, "Remembering", "Remembered", self.arg("text").unwrap_or("").to_owned(), false)
             }
+            "tag_memory" => d(Icon::Tag, "Tagging memory", "Tagged memory", self.arg("id").unwrap_or("").to_owned(), false),
             "forget" => d(Icon::NotebookPen, "Forgetting", "Forgot", self.arg("id").unwrap_or("").to_owned(), false),
+            "recall_memory" => d(
+                Icon::Search,
+                "Searching memory for",
+                "Searched memory for",
+                self.arg("query").unwrap_or("").to_owned(),
+                false,
+            ),
+            "update_state" => {
+                let target = match (self.arg("scope"), self.arg("key")) {
+                    (Some(s), Some(k)) => format!("{s}:{k}"),
+                    _ => String::new(),
+                };
+                d(Icon::NotebookPen, "Updating state", "Updated state", target, false)
+            }
+            "memory_query" => d(
+                Icon::Search,
+                "Querying memory",
+                "Queried memory",
+                self.arg("sql").unwrap_or("").to_owned(),
+                true,
+            ),
+            "memory_exec" => Described {
+                purpose: self.arg("purpose").filter(|s| !s.is_empty()).map(str::to_owned),
+                kind: Kind::Command,
+                ..d(
+                    Icon::HardDrive,
+                    "Updating memory SQL",
+                    "Updated memory SQL",
+                    self.arg("sql").unwrap_or("").to_owned(),
+                    true,
+                )
+            },
+            "read_clipboard" => d(
+                Icon::Copy,
+                "Reading the clipboard",
+                "Read the clipboard",
+                String::new(),
+                false,
+            ),
             "screenshot" => Described {
                 kind: Kind::Desktop,
                 ..d(Icon::Camera, "Looking at the screen", "Looked at the screen", String::new(), false)
             },
+            "look_at_screen" => Described {
+                kind: Kind::Desktop,
+                ..d(Icon::Camera, "Looking at the window", "Looked at the window", String::new(), false)
+            },
+            "zoom_screen" => {
+                let target = match (self.num("x"), self.num("y"), self.num("width"), self.num("height")) {
+                    (Some(x), Some(y), Some(w), Some(h)) => format!("({x:.0}, {y:.0}) {w:.0}×{h:.0}"),
+                    _ => String::new(),
+                };
+                Described { kind: Kind::Desktop, ..d(Icon::Camera, "Zooming in on", "Zoomed in on", target, false) }
+            }
             "list_windows" => Described {
                 kind: Kind::Desktop,
                 ..d(Icon::AppWindow, "Listing windows", "Listed the windows", String::new(), false)
@@ -327,6 +378,50 @@ impl ToolCall {
                 self.num("seconds").map(|s| format!("{s:.0} s")).unwrap_or_default(),
                 false,
             ),
+            "apply_patch" => {
+                let path = self.arg("path").unwrap_or("").to_owned();
+                let diff = self.arg("diff").unwrap_or("").to_owned();
+                Described {
+                    kind: Kind::FileChange { path: path.clone(), diff },
+                    ..d(Icon::Pencil, "Patching", "Patched", path, true)
+                }
+            }
+            "str_replace_based_edit_tool" => {
+                let cmd = self.arg("command").unwrap_or("edit");
+                let path = self.arg("path").unwrap_or("").to_owned();
+                let diff = self.arg("diff").unwrap_or("").to_owned();
+                if cmd == "view" {
+                    d(Icon::FileText, "Viewing", "Viewed", path, true)
+                } else {
+                    Described {
+                        kind: Kind::FileChange { path: path.clone(), diff },
+                        ..d(Icon::Pencil, "Editing", "Edited", path, true)
+                    }
+                }
+            }
+            "memory" => {
+                let cmd = self.arg("command").unwrap_or("view");
+                let path = self.arg("path").unwrap_or("/memories");
+                d(Icon::NotebookPen, "Updating file memory", "Updated file memory", format!("{cmd} {path}"), false)
+            }
+            "computer" => Described {
+                kind: Kind::Desktop,
+                ..d(
+                    Icon::MousePointer,
+                    "Controlling desktop",
+                    "Controlled desktop",
+                    self.arg("action").unwrap_or("action").to_owned(),
+                    false,
+                )
+            },
+            "mcp_approval" => {
+                let srv = self.arg("server_label").unwrap_or("mcp");
+                let tool = self.arg("tool_name").unwrap_or("tool");
+                Described {
+                    kind: Kind::Command,
+                    ..d(Icon::Plug, "Calling MCP tool", "Called MCP tool", format!("{srv}/{tool}"), true)
+                }
+            }
             // A call the agent couldn't read: the tool it named.
             "invalid" => {
                 d(Icon::CircleAlert, "Trying", "Couldn’t use", self.arg("name").unwrap_or("a tool").to_owned(), true)
@@ -343,7 +438,15 @@ impl ToolCall {
         *needs == Approval::None
             && matches!(
                 self.name.as_str(),
-                "run_command" | "read_file" | "system_usage" | "load_skill" | "list_windows" | "ui_elements"
+                "run_command"
+                    | "read_file"
+                    | "system_usage"
+                    | "load_skill"
+                    | "recall_memory"
+                    | "memory_query"
+                    | "read_clipboard"
+                    | "list_windows"
+                    | "ui_elements"
             )
     }
 }

@@ -25,6 +25,16 @@ impl Clock {
         Clock { now, offset: local_offset(now / 1000) }
     }
 
+    /// Today's weekday, Monday 0.
+    pub fn weekday(&self) -> usize {
+        weekday(self.day(self.now))
+    }
+
+    /// How many local days ago `at` was: 0 today, 1 yesterday.
+    pub fn days_ago(&self, at: Millis) -> i64 {
+        self.day(self.now) - self.day(at)
+    }
+
     /// The local day `at` falls on, counted from 1 January 1970.
     fn day(&self, at: Millis) -> i64 {
         (at.div_euclid(1000) + i64::from(self.offset)).div_euclid(DAY)
@@ -60,6 +70,18 @@ impl Clock {
         }
     }
 
+    /// The day and the time: "today, 14:43", "Mon, 09:05", "28 Oct, 18:30".
+    pub fn moment(&self, at: Millis) -> String {
+        let day = match self.days_ago(at) {
+            ..=0 => "today".to_owned(),
+            1 => "yesterday".to_owned(),
+            2..7 => WEEKDAYS[weekday(self.day(at))].to_owned(),
+            _ => self.date(at),
+        };
+        let second = self.second_of_day(at);
+        format!("{day}, {:02}:{:02}", second / 3600, second / 60 % 60)
+    }
+
     /// "28 Oct", with the year when it isn't this year's.
     pub fn date(&self, at: Millis) -> String {
         let (y, m, d) = civil(self.day(at));
@@ -76,6 +98,12 @@ impl Clock {
             _ => "Good evening",
         }
     }
+}
+
+/// `words` with a capital, to start a sentence or a title.
+pub fn capital(words: &str) -> String {
+    let mut cs = words.chars();
+    cs.next().map(|c| c.to_uppercase().collect::<String>() + cs.as_str()).unwrap_or_default()
 }
 
 /// Monday 0 … Sunday 6 of a day counted from 1970-01-01 (a Thursday).
@@ -151,6 +179,15 @@ mod tests {
         assert_eq!(NOW.when(ago(DAY)), "yesterday");
         assert_eq!(NOW.when(ago(4 * DAY)), "4 days ago");
         assert_eq!(NOW.when(ago(30 * DAY)), "6 Oct");
+    }
+
+    #[test]
+    fn the_moment_a_backup_was_made() {
+        assert_eq!(NOW.moment(ago(3600)), "today, 20:30");
+        assert_eq!(NOW.moment(ago(22 * 3600)), "yesterday, 23:30");
+        assert_eq!(NOW.moment(ago(3 * DAY)), "Mon, 21:30");
+        assert_eq!(NOW.moment(ago(9 * DAY + 60 * 60 * 14)), "27 Oct, 07:30");
+        assert_eq!(capital(&NOW.moment(ago(0))), "Today, 21:30");
     }
 
     #[test]

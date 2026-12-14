@@ -1,0 +1,10 @@
+[models.inkling-2-mini]
+repo = "ggml-org/Inkling-2-Mini-GGUF"
+revision = "db61c5b492a6a034d986328d28274af0a439aa6c"
+file = "Inkling-2-Mini-IQ4_NL.gguf"
+mmproj = "mmproj-Inkling-2-Mini-Q8_0.gguf"
+size_gb = 17.628
+engine = "llama.cpp"
+vision = true
+keep_reasoning = true
+params = { temperature = 1.0, min_p = 0.0, top_k = 0, top_p = 1.0, chat_template_kwargs = { reasoning_effort = "high" } }

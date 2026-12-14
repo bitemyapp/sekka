@@ -1,0 +1,26 @@
+[
+  {
+    "path": "models/Inkling-2-Mini-UD-Q4_K_XL.gguf",
+    "url": "https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/resolve/ea0c79b2ecd73669e774c8519b79bfabfddbc027/Inkling-2-Mini-UD-Q4_K_XL.gguf",
+    "sha256": "e62d463c135ffe283df8d94b279a96ca145ac128b52ce854478613045bf4de15",
+    "bytes": 17629759456
+  },
+  {
+    "path": "models/dspark-Inkling-2-Mini-Q8_0.gguf",
+    "url": "https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/resolve/ea0c79b2ecd73669e774c8519b79bfabfddbc027/dspark-Inkling-2-Mini-Q8_0.gguf",
+    "sha256": "2ec78510da837e8fc3be54a14757a0c5fbd2d8d9e85a0d92853fafdf674f3773",
+    "bytes": 402278560
+  },
+  {
+    "path": "models/mmproj-F16.gguf",
+    "url": "https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/resolve/ea0c79b2ecd73669e774c8519b79bfabfddbc027/mmproj-F16.gguf",
+    "sha256": "3bff75ffeb2d6e0371ba7bd42e30d26a7d98aea681fa44b03b5a20891cfa2c5f",
+    "bytes": 639348160
+  },
+  {
+    "path": "release/app-b12588-mix-c0c3de8-linux-x64-cuda13-portable.tar.gz",
+    "url": "https://github.com/unslothai/llama.cpp/releases/download/b12588-mix-c0c3de8/app-b12588-mix-c0c3de8-linux-x64-cuda13-portable.tar.gz",
+    "sha256": "6c1985d2d75c9cc6b299891d557aca70843ba5ccb68f14863a50687048cfdd48",
+    "bytes": 419623585
+  }
+]

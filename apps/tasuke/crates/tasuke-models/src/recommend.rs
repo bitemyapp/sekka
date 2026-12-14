@@ -35,6 +35,10 @@ use crate::units::{Bytes, ModelId, TokensPerSecond};
 pub const CLOSE: f64 = 0.05;
 /// Slower than this, a model isn't worth recommending.
 pub const MIN_USEFUL_DECODE: TokensPerSecond = TokensPerSecond(10.0);
+/// What a model that isn't wholly in a GPU's own memory must be estimated at
+/// to be put to someone as a match for a cloud account: a fix takes a few
+/// thousand tokens, so a minute or two of writing.
+pub const COMFORTABLE_DECODE: TokensPerSecond = TokensPerSecond(25.0);
 /// The share of faults a model must fix to lead the `fast` list.
 pub const FAST_FLOOR: f64 = 2.0 / 3.0;
 
@@ -99,27 +103,49 @@ pub fn best_budget(hw: &Hardware) -> Bytes {
     gpus.max().unwrap_or(Bytes::ZERO)
 }
 
-/// The curated default for `role` on `hw`: the default with the largest
-/// tier the machine reaches, whose model fits on a GPU (or in unified memory),
-/// with or without some experts in system RAM: on 8 GiB cards the curated
-/// choice is a mixture of experts placed that way, deliberately.
+/// All curated choices for `role` on `hw` at the highest tier the machine
+/// reaches where at least one choice fits (in catalog order).
+pub fn curated_defaults<'c>(
+    hw: &Hardware,
+    catalog: &'c Catalog,
+    role: Role,
+    prefs: &Preferences,
+) -> Vec<&'c crate::catalog::CuratedDefault> {
+    let budget = best_budget(hw);
+    let mut candidates: Vec<_> = catalog.defaults.iter().filter(|d| d.role == role && d.min_budget <= budget).collect();
+    // Stable sort keeps catalog order within each tier (primary choice first).
+    candidates.sort_by_key(|d| std::cmp::Reverse(d.min_budget));
+    let mut best_tier: Option<Bytes> = None;
+    let mut picked = Vec::new();
+    for d in candidates {
+        if let Some(tier) = best_tier
+            && d.min_budget != tier
+        {
+            break;
+        }
+        let usable = catalog.get(&d.model).is_some_and(|e| {
+            let fit = fit::fit(e, hw, FitOptions::default());
+            !excluded(e, prefs)
+                && matches!(fit, Fit::Gpu { .. } | Fit::Unified { .. } | Fit::GpuWithExpertOffload { .. })
+                && fast_enough(e, &fit, hw, catalog)
+        });
+        if usable {
+            best_tier.get_or_insert(d.min_budget);
+            picked.push(d);
+        }
+    }
+    picked
+}
+
+/// The primary curated default for `role` on `hw`: the first choice in
+/// [`curated_defaults`], what first run offers by default.
 pub fn curated_default<'c>(
     hw: &Hardware,
     catalog: &'c Catalog,
     role: Role,
     prefs: &Preferences,
 ) -> Option<&'c crate::catalog::CuratedDefault> {
-    let budget = best_budget(hw);
-    let mut candidates: Vec<_> = catalog.defaults.iter().filter(|d| d.role == role && d.min_budget <= budget).collect();
-    candidates.sort_by_key(|d| std::cmp::Reverse(d.min_budget));
-    candidates.into_iter().find(|d| {
-        catalog.get(&d.model).is_some_and(|e| {
-            let fit = fit::fit(e, hw, FitOptions::default());
-            !excluded(e, prefs)
-                && matches!(fit, Fit::Gpu { .. } | Fit::Unified { .. } | Fit::GpuWithExpertOffload { .. })
-                && fast_enough(e, &fit, hw, catalog)
-        })
-    })
+    curated_defaults(hw, catalog, role, prefs).into_iter().next()
 }
 
 fn excluded(entry: &Entry, prefs: &Preferences) -> bool {
@@ -136,9 +162,23 @@ pub fn fast_enough(entry: &Entry, fit: &Fit, hw: &Hardware, catalog: &Catalog) -
     }
 }
 
+/// Whether a recommendation is worth putting to someone who could use a
+/// cloud account instead. On the processor it never is: it reads the long
+/// prompts an assistant works from slowly too, takes most of the memory and
+/// empties a laptop's battery.
+pub fn comfortable(rec: &Recommendation) -> bool {
+    match rec.fit {
+        Fit::Gpu { .. } => true,
+        Fit::Unified { .. } | Fit::GpuWithExpertOffload { .. } => {
+            rec.estimated_decode.is_some_and(|s| s >= COMFORTABLE_DECODE)
+        }
+        Fit::Cpu { .. } | Fit::TooLarge { .. } => false,
+    }
+}
+
 /// Ranked recommendations for `role` on `hw`; empty when nothing fits.
 pub fn recommend(hw: &Hardware, catalog: &Catalog, role: Role, prefs: &Preferences) -> Vec<Recommendation> {
-    let default = curated_default(hw, catalog, role, prefs);
+    let defaults = curated_defaults(hw, catalog, role, prefs);
     let mut recs: Vec<Recommendation> = catalog
         .models
         .iter()
@@ -152,7 +192,7 @@ pub fn recommend(hw: &Hardware, catalog: &Catalog, role: Role, prefs: &Preferenc
                 return None;
             }
             let speed = fit::estimate_decode(e, &fit, hw, &catalog.reference);
-            let is_default = default.is_some_and(|d| d.model == e.id);
+            let is_default = defaults.iter().any(|d| d.model == e.id);
             Some(Recommendation {
                 id: e.id.clone(),
                 role,
@@ -174,14 +214,19 @@ pub fn recommend(hw: &Hardware, catalog: &Catalog, role: Role, prefs: &Preferenc
         r.basis = basis;
     }
     rank(&mut recs, role);
-    // The curated choice leads: it is what first run downloads.
-    if let Some(i) = recs.iter().position(|r| r.curated_default) {
-        let r = recs.remove(i);
-        recs.insert(0, r);
+    // The curated choices lead in catalog order: the first is what first run downloads.
+    let mut lead = 0;
+    for d in &defaults {
+        if let Some(i) = recs[lead..].iter().position(|r| r.id == d.model) {
+            let r = recs.remove(lead + i);
+            recs.insert(lead, r);
+            lead += 1;
+        }
     }
     for r in &mut recs {
         let e = catalog.get(&r.id).expect("from the catalog");
-        r.why = why(e, r, role, hw, default.filter(|d| d.model == r.id).map(|d| d.why.as_str()));
+        let default_why = defaults.iter().find(|d| d.model == r.id).map(|d| d.why.as_str());
+        r.why = why(e, r, role, hw, default_why);
     }
     recs
 }
@@ -282,6 +327,17 @@ mod tests {
     }
 
     #[test]
+    fn the_processor_is_never_a_match_for_an_account() {
+        let catalog = Catalog::load_default();
+        let recs = recommend(&machine("AMD Radeon 610M", None, 64), &catalog, Role::Assistant, &Preferences::default());
+        assert!(recs.iter().any(|r| r.estimated_decode.is_some_and(|s| s >= MIN_USEFUL_DECODE)));
+        assert!(!recs.iter().any(comfortable), "{recs:?}");
+        // A Strix Halo's 256 GB/s of shared memory is.
+        let halo = machine("AMD Radeon 8060S", Some(256.0), 128);
+        assert!(recommend(&halo, &catalog, Role::Assistant, &Preferences::default()).iter().any(comfortable));
+    }
+
+    #[test]
     fn unified_memory_is_held_to_the_same_speed() {
         // A Phoenix laptop with 32 GB: a dense 31B would fit, at about 3 tokens/s.
         let hw = machine("AMD Radeon 760M/780M", Some(89.6), 32);
@@ -334,5 +390,56 @@ mod tests {
         let catalog = Catalog::load_default();
         let d = curated_default(&hw, &catalog, Role::Assistant, &Preferences::default()).unwrap();
         assert_eq!(d.model.as_str(), "gemma-4-31b");
+    }
+
+    #[test]
+    fn qwen4_is_co_recommended_alongside_gemma_on_32gb_gpus_only() {
+        let catalog = Catalog::load_default();
+        let make_gpu = |vram_gib: u64, ram_gib: u64, bw: f64| Hardware {
+            gpus: vec![Gpu {
+                vendor: GpuVendor::Nvidia,
+                name: format!("NVIDIA GeForce RTX ({vram_gib} GB)"),
+                memory: GpuMemory::Dedicated { total: Bytes::gib(vram_gib), free: Bytes::gib(vram_gib) },
+                drives_display: true,
+                integrated: false,
+                bandwidth: Some(BytesPerSecond::gb_per_s(bw)),
+                pci: None,
+                device_index: Some(0),
+                compute_capability: None,
+            }],
+            ram: Ram { total: Bytes::gib(ram_gib), available: Bytes::gib(ram_gib / 2) },
+            cpu: Cpu { model: "AMD Ryzen".into(), physical_cores: 8, logical_cores: 16, ..Cpu::default() },
+            notes: Vec::new(),
+        };
+
+        // 32 GiB display GPU: Gemma 4 31B and Qwen4 35B-A3B are co-recommended for assistant & desktop.
+        let rtx5090 = make_gpu(32, 64, 1792.0);
+        for role in [Role::Assistant, Role::Desktop] {
+            let defaults = curated_defaults(&rtx5090, &catalog, role, &Preferences::default());
+            let ids: Vec<&str> = defaults.iter().map(|d| d.model.as_str()).collect();
+            assert_eq!(ids, vec!["gemma-4-31b", "qwen4-35b-a3b"], "{role:?}");
+            let recs = recommend(&rtx5090, &catalog, role, &Preferences::default());
+            assert_eq!(recs[0].id.as_str(), "gemma-4-31b");
+            assert_eq!(recs[1].id.as_str(), "qwen4-35b-a3b");
+            assert!(recs[0].curated_default && recs[1].curated_default);
+            assert!(recs[2..].iter().all(|r| !r.curated_default));
+        }
+
+        // Hiding China origin leaves Gemma 4 31B as the sole curated default.
+        let no_china = Preferences { exclude_lineage: vec!["China".into()] };
+        let defaults = curated_defaults(&rtx5090, &catalog, Role::Assistant, &no_china);
+        assert_eq!(defaults.iter().map(|d| d.model.as_str()).collect::<Vec<_>>(), vec!["gemma-4-31b"]);
+
+        // 8 GiB display GPU with 32 GiB RAM: Gemma 26B-A4B stays sole curated default;
+        // Qwen4 still fits via expert offload (without draft) under "Also fits".
+        let laptop_32ram = make_gpu(8, 32, 256.0);
+        let defaults = curated_defaults(&laptop_32ram, &catalog, Role::Assistant, &Preferences::default());
+        assert_eq!(defaults.iter().map(|d| d.model.as_str()).collect::<Vec<_>>(), vec!["gemma-4-26b-a4b"]);
+        let qwen4 = catalog.get(&ModelId::new("qwen4-35b-a3b")).unwrap();
+        assert!(matches!(fit::fit(qwen4, &laptop_32ram, FitOptions::default()), Fit::GpuWithExpertOffload { .. }));
+
+        // 8 GiB display GPU with only 16 GiB RAM: cannot hold ~17.5 GiB of offloaded experts.
+        let laptop_16ram = make_gpu(8, 16, 256.0);
+        assert!(matches!(fit::fit(qwen4, &laptop_16ram, FitOptions::default()), Fit::TooLarge { .. }));
     }
 }

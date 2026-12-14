@@ -1,0 +1,72 @@
+{
+  "measured": false,
+  "source": "final tasuke-models fit with synthetic display GPUs and 32 GiB system RAM",
+  "plans": [
+    {
+      "vram_gib": 8,
+      "model": "gemma-4-26b-a4b",
+      "cpu_block_boundary": 29,
+      "system_ram_gib": 32,
+      "context": 65536,
+      "ubatch": 512,
+      "cpu_expert_layers": 29,
+      "gpu_bytes": 5975219072,
+      "ram_bytes": 13807532544
+    },
+    {
+      "vram_gib": 8,
+      "model": "nemotron-3.5-lightning",
+      "cpu_block_boundary": 48,
+      "system_ram_gib": 32,
+      "context": 65536,
+      "ubatch": 2048,
+      "cpu_expert_layers": 21,
+      "gpu_bytes": 5576326720,
+      "ram_bytes": 15942680576
+    },
+    {
+      "vram_gib": 12,
+      "model": "gemma-4-26b-a4b",
+      "cpu_block_boundary": 23,
+      "system_ram_gib": 32,
+      "context": 65536,
+      "ubatch": 2048,
+      "cpu_expert_layers": 23,
+      "gpu_bytes": 10120898432,
+      "ram_bytes": 11942899200
+    },
+    {
+      "vram_gib": 12,
+      "model": "nemotron-3.5-lightning",
+      "cpu_block_boundary": 35,
+      "system_ram_gib": 32,
+      "context": 65536,
+      "ubatch": 2048,
+      "cpu_expert_layers": 15,
+      "gpu_bytes": 9886760512,
+      "ram_bytes": 11632246784
+    },
+    {
+      "vram_gib": 16,
+      "model": "gemma-4-26b-a4b",
+      "cpu_block_boundary": 14,
+      "system_ram_gib": 32,
+      "context": 65536,
+      "ubatch": 2048,
+      "cpu_expert_layers": 14,
+      "gpu_bytes": 13974813056,
+      "ram_bytes": 8088984576
+    },
+    {
+      "vram_gib": 16,
+      "model": "nemotron-3.5-lightning",
+      "cpu_block_boundary": 23,
+      "system_ram_gib": 32,
+      "context": 65536,
+      "ubatch": 2048,
+      "cpu_expert_layers": 10,
+      "gpu_bytes": 13478788672,
+      "ram_bytes": 8040218624
+    }
+  ]
+}

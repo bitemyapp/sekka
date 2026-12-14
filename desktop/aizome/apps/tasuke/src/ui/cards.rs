@@ -15,6 +15,7 @@ use crate::fold::Run;
 use crate::thumb::{self, Thumb};
 use crate::transcript::{Body, Reasoning, Tool, ToolState};
 use crate::widgets::prose::prose;
+use crate::widgets::tap::tap;
 
 /// Where a step's details start, under its glyph.
 const INDENT: f64 = 22.0;
@@ -26,9 +27,9 @@ fn chevron(open: bool) -> Element<Msg> {
     icon(if open { Icon::ChevronDown } else { Icon::ChevronRight }).size(13.0).role(Role::Faint).into()
 }
 
-/// A line that opens and closes with a click.
+/// A line that opens and closes.
 fn opener(line: impl Into<Element<Msg>>, conv: ConvId, key: u64) -> Element<Msg> {
-    mouse_area(line).on_press(Msg::Toggle(conv, key)).cursor(Cursor::Pointer).width(Fill).into()
+    Element::from(tap(line, Msg::Toggle(conv, key)).bleed(6.0)).width(Fill)
 }
 
 pub fn reasoning(c: &Conversation, key: u64, r: &Reasoning) -> Element<Msg> {
@@ -221,10 +222,12 @@ fn step(c: &Conversation, key: u64, t: &Tool) -> Element<Msg> {
 }
 
 /// A run of looking: "Looked at 6 things", opening to each.
-pub fn looked(_app: &Tasuke, c: &Conversation, run: &Run) -> Element<Msg> {
+pub fn looked(c: &Conversation, run: &Run) -> Element<Msg> {
     let items = &c.transcript.items;
     let h = run.headline(items);
-    let open = c.open.contains(&run.key);
+    // Its own key: its first item has one too, and opens by itself.
+    let key = run.key | 1 << 63;
+    let open = c.open.contains(&key);
     let (glyph, role) = if h.open {
         (Icon::CircleDot, Role::Accent)
     } else if h.failed > 0 {
@@ -245,7 +248,7 @@ pub fn looked(_app: &Tasuke, c: &Conversation, run: &Run) -> Element<Msg> {
     .spacing(8.0)
     .padding([3.0, 0.0])
     .width(Fill);
-    let head = opener(line, c.id, run.key);
+    let head = opener(line, c.id, key);
     if !open {
         return head;
     }
@@ -325,38 +328,27 @@ fn approval(c: &Conversation, key: u64, t: &Tool, g: &Gate) -> Element<Msg> {
         _ => parts.push(code_box(&d.target)),
     }
     if let Gate::Pending { reason, root } = g {
-        let why = format!("Why it asks: {}.", clause(reason));
+        let why = if *root {
+            format!("Asks because {}. You'll be asked for your password.", clause(reason))
+        } else {
+            format!("Why it asks: {}.", clause(reason))
+        };
         parts.push(
             row![
-                super::lead(icon(Icon::Info).size(13.0).role(Role::Text3)),
+                super::lead(icon(if *root { Icon::Lock } else { Icon::Info }).size(13.0).role(Role::Text3)),
                 text(why).size(12.0).role(Role::Text2).wrap().line_height(1.4)
             ]
             .spacing(8.0)
             .align(Align::Start)
             .into(),
         );
-        if *root {
-            parts.push(
-                row![
-                    super::lead(icon(Icon::Lock).size(13.0).role(Role::Text3)),
-                    text("After you choose Run as administrator, the system asks for your password.")
-                        .size(12.0)
-                        .role(Role::Text2)
-                        .wrap()
-                        .line_height(1.4),
-                ]
-                .spacing(8.0)
-                .align(Align::Start)
-                .into(),
-            );
-        }
         let run = if *root { "Run as administrator" } else { "Run" };
         let call = t.call_id.clone();
         let id = c.id;
         parts.push(
             row![
-                button(run).on_press(Msg::Decide(id, call.clone(), Decision::Allow)),
-                button("Don't run").on_press(Msg::Decide(id, call, Decision::Deny { note: None })),
+                button(run).icon(Icon::Play).on_press(Msg::Decide(id, call.clone(), Decision::Allow)),
+                button("Don't run").icon(Icon::X).on_press(Msg::Decide(id, call, Decision::Deny { note: None })),
             ]
             .spacing(8.0)
             .padding([4.0, 0.0, 0.0, 0.0])
@@ -512,7 +504,7 @@ pub fn error(conv: ConvId, words: &str, retryable: bool) -> Element<Msg> {
     }
     if server {
         lines = lines.push(
-            text("Models shows the server's state. Retry sends your message again.")
+            text("Settings → Model shows the server's state. Retry sends your message again.")
                 .size(12.0)
                 .role(Role::Text3)
                 .wrap()
@@ -521,7 +513,7 @@ pub fn error(conv: ConvId, words: &str, retryable: bool) -> Element<Msg> {
     }
     let mut buttons = aizome_kit::widgets::layout::row(Vec::new()).spacing(6.0);
     if server {
-        buttons = buttons.push(button("Models").on_press(Msg::Show(crate::app::Page::Models)));
+        buttons = buttons.push(button("Look at the model").on_press(Msg::Show(crate::app::Page::Models)));
     }
     if retryable {
         buttons = buttons.push(button("Retry").icon(Icon::RotateCw).on_press(Msg::Retry(conv)));

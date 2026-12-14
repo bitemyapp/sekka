@@ -50,6 +50,14 @@ in
         after `[server] idle_minutes` in ~/.config/tasuke/config.toml.
       '';
     };
+    daemon.startOnLogin = lib.mkOption {
+      type = lib.types.bool;
+      default = true;
+      description = ''
+        Start Tasuke's persistent background agent & vision daemon
+        (tasuke-agent.service on $XDG_RUNTIME_DIR/tasuke/agent.sock) on login.
+      '';
+    };
   };
 
   config = lib.mkIf cfg.enable {
@@ -89,6 +97,30 @@ in
         # Children (one per loaded model) stop with the router.
         KillMode = "control-group";
         TimeoutStopSec = 30;
+      };
+    };
+
+    # Persistent background agent daemon: owns sessions, concurrent turns,
+    # preflight vision capture, and multi-client event streaming.
+    # Tied to graphical-session.target so WAYLAND_DISPLAY is exported for
+    # screen sight (aizomectl) and clipboard (wl-paste).
+    systemd.user.services.tasuke-agent = {
+      description = "Tasuke's background agent and vision daemon";
+      documentation = [ "https://github.com/bitemyapp/sekka/tree/main/apps/tasuke" ];
+      aliases = [ "tasuke-daemon.service" ];
+      partOf = [ "graphical-session.target" ];
+      wantedBy = lib.optional cfg.daemon.startOnLogin "graphical-session.target";
+      after = [
+        "graphical-session.target"
+        "tasuke-llm.service"
+      ];
+      path = [ "/run/current-system/sw" ];
+      serviceConfig = {
+        ExecStart = "${lib.getExe' cfg.package "tasuke-daemon"}";
+        Restart = "on-failure";
+        RestartSec = 2;
+        Nice = 5;
+        TimeoutStopSec = 10;
       };
     };
 

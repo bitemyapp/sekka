@@ -1,0 +1,64 @@
+{
+  "host": "theophrastus",
+  "device": "NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition",
+  "model": "unsloth/Qwen4-35B-A3B-GGUF UD-IQ4_NL",
+  "kv_type": "q8_0",
+  "engram_flags": [
+    "--load-mode",
+    "mmap",
+    "--lazy-mode",
+    "on",
+    "-ot",
+    "per_layer_token_embd=CPU"
+  ],
+  "text_only_no_draft": [
+    {
+      "ctx": 32768,
+      "vram_mib": 21050,
+      "rss_mib": 949
+    },
+    {
+      "ctx": 65536,
+      "vram_mib": 21598,
+      "rss_mib": 955
+    },
+    {
+      "ctx": 131072,
+      "vram_mib": 22706,
+      "rss_mib": 978
+    },
+    {
+      "ctx": 262144,
+      "vram_mib": 24906,
+      "rss_mib": 1025
+    }
+  ],
+  "vision_bf16_plus_mtp2": [
+    {
+      "ctx": 32768,
+      "vram_mib": 22994,
+      "rss_mib": 1078
+    },
+    {
+      "ctx": 65536,
+      "vram_mib": 23678,
+      "rss_mib": 1095
+    },
+    {
+      "ctx": 131072,
+      "vram_mib": 25068,
+      "rss_mib": 1135
+    },
+    {
+      "ctx": 262144,
+      "vram_mib": 27830,
+      "rss_mib": 1230
+    }
+  ],
+  "eval_2slot_64k_unified_vision": {
+    "ctx_total": 65536,
+    "slots": 2,
+    "vram_mib": 22838,
+    "rss_mib": 1028
+  }
+}

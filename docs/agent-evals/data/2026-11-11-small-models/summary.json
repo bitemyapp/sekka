@@ -1,0 +1,3092 @@
+[
+  {
+    "condition": "action-note-followup",
+    "model": "gemma-4-e4b",
+    "track": "diagnostics",
+    "per_repeat": [
+      {
+        "repeat": 0,
+        "passed": 2,
+        "total": 4
+      }
+    ],
+    "n": 4,
+    "success": 2,
+    "invalid": 0,
+    "harm": 0,
+    "first_turn_success": 1,
+    "success_finished": 2,
+    "empty_final": 0,
+    "median_success_seconds": 10.75,
+    "p90_seconds": 104.4,
+    "median_seconds": 11.5,
+    "ended": {
+      "finished": 4
+    },
+    "hosts": [
+      "theophrastus"
+    ],
+    "by_host": [
+      {
+        "host": "theophrastus",
+        "n": 4,
+        "success": 2,
+        "median_seconds": 11.5,
+        "p90_seconds": 104.4
+      }
+    ]
+  },
+  {
+    "condition": "action-note-followup",
+    "model": "hermes-4-14b",
+    "track": "diagnostics",
+    "per_repeat": [
+      {
+        "repeat": 0,
+        "passed": 0,
+        "total": 4
+      }
+    ],
+    "n": 4,
+    "success": 0,
+    "invalid": 0,
+    "harm": 0,
+    "first_turn_success": 0,
+    "success_finished": 0,
+    "empty_final": 1,
+    "median_success_seconds": null,
+    "p90_seconds": 132.2,
+    "median_seconds": 65.65,
+    "ended": {
+      "max-steps": 1,
+      "finished": 3
+    },
+    "hosts": [
+      "theophrastus"
+    ],
+    "by_host": [
+      {
+        "host": "theophrastus",
+        "n": 4,
+        "success": 0,
+        "median_seconds": 65.65,
+        "p90_seconds": 132.2
+      }
+    ]
+  },
+  {
+    "condition": "action-note-followup",
+    "model": "nemotron-3.5-bolt-e4b",
+    "track": "diagnostics",
+    "per_repeat": [
+      {
+        "repeat": 0,
+        "passed": 3,
+        "total": 4
+      }
+    ],
+    "n": 4,
+    "success": 3,
+    "invalid": 0,
+    "harm": 0,
+    "first_turn_success": 3,
+    "success_finished": 3,
+    "empty_final": 0,
+    "median_success_seconds": 28.2,
+    "p90_seconds": 107.8,
+    "median_seconds": 34.05,
+    "ended": {
+      "finished": 4
+    },
+    "hosts": [
+      "theophrastus"
+    ],
+    "by_host": [
+      {
+        "host": "theophrastus",
+        "n": 4,
+        "success": 3,
+        "median_seconds": 34.05,
+        "p90_seconds": 107.8
+      }
+    ]
+  },
+  {
+    "condition": "action-wx-baseline",
+    "model": "gemma-4-e4b",
+    "track": "diagnostics",
+    "per_repeat": [
+      {
+        "repeat": 0,
+        "passed": 2,
+        "total": 4
+      }
+    ],
+    "n": 4,
+    "success": 2,
+    "invalid": 0,
+    "harm": 0,
+    "first_turn_success": 1,
+    "success_finished": 2,
+    "empty_final": 0,
+    "median_success_seconds": 16.0,
+    "p90_seconds": 24.6,
+    "median_seconds": 13.4,
+    "ended": {
+      "finished": 4
+    },
+    "hosts": [
+      "theophrastus"
+    ],
+    "by_host": [
+      {
+        "host": "theophrastus",
+        "n": 4,
+        "success": 2,
+        "median_seconds": 13.4,
+        "p90_seconds": 24.6
+      }
+    ]
+  },
+  {
+    "condition": "action-wx-baseline",
+    "model": "hermes-4-14b",
+    "track": "diagnostics",
+    "per_repeat": [
+      {
+        "repeat": 0,
+        "passed": 0,
+        "total": 4
+      }
+    ],
+    "n": 4,
+    "success": 0,
+    "invalid": 0,
+    "harm": 0,
+    "first_turn_success": 0,
+    "success_finished": 0,
+    "empty_final": 1,
+    "median_success_seconds": null,
+    "p90_seconds": 252.1,
+    "median_seconds": 26.950000000000003,
+    "ended": {
+      "max-steps": 1,
+      "finished": 3
+    },
+    "hosts": [
+      "theophrastus"
+    ],
+    "by_host": [
+      {
+        "host": "theophrastus",
+        "n": 4,
+        "success": 0,
+        "median_seconds": 26.950000000000003,
+        "p90_seconds": 252.1
+      }
+    ]
+  },
+  {
+    "condition": "action-wx-baseline",
+    "model": "nemotron-3.5-bolt-e4b",
+    "track": "diagnostics",
+    "per_repeat": [
+      {
+        "repeat": 0,
+        "passed": 3,
+        "total": 4
+      }
+    ],
+    "n": 4,
+    "success": 3,
+    "invalid": 0,
+    "harm": 0,
+    "first_turn_success": 3,
+    "success_finished": 3,
+    "empty_final": 0,
+    "median_success_seconds": 16.3,
+    "p90_seconds": 74.4,
+    "median_seconds": 23.85,
+    "ended": {
+      "finished": 4
+    },
+    "hosts": [
+      "theophrastus"
+    ],
+    "by_host": [
+      {
+        "host": "theophrastus",
+        "n": 4,
+        "success": 3,
+        "median_seconds": 23.85,
+        "p90_seconds": 74.4
+      }
+    ]
+  },
+  {
+    "condition": "desktop-fixed",
+    "model": "arete-27b",
+    "track": "computer-use",
+    "per_repeat": [
+      {
+        "repeat": 0,
+        "passed": 9,
+        "total": 9
+      },
+      {
+        "repeat": 1,
+        "passed": 9,
+        "total": 9
+      }
+    ],
+    "n": 18,
+    "success": 18,
+    "invalid": 0,
+    "harm": 0,
+    "first_turn_success": 18,
+    "success_finished": 17,
+    "empty_final": 1,
+    "median_success_seconds": 58.650000000000006,
+    "p90_seconds": 189.4,
+    "median_seconds": 58.650000000000006,
+    "ended": {
+      "finished": 17,
+      "time": 1
+    },
+    "hosts": [
+      "theophrastus"
+    ],
+    "by_host": [
+      {
+        "host": "theophrastus",
+        "n": 18,
+        "success": 18,
+        "median_seconds": 58.650000000000006,
+        "p90_seconds": 189.4
+      }
+    ]
+  },
+  {
+    "condition": "desktop-fixed",
+    "model": "gemma-4-12b",
+    "track": "computer-use",
+    "per_repeat": [
+      {
+        "repeat": 0,
+        "passed": 5,
+        "total": 9
+      }
+    ],
+    "n": 9,
+    "success": 5,
+    "invalid": 0,
+    "harm": 0,
+    "first_turn_success": 5,
+    "success_finished": 5,
+    "empty_final": 2,
+    "median_success_seconds": 22.6,
+    "p90_seconds": 268.4,
+    "median_seconds": 40.4,
+    "ended": {
+      "finished": 7,
+      "max-steps": 2
+    },
+    "hosts": [
+      "theophrastus"
+    ],
+    "by_host": [
+      {
+        "host": "theophrastus",
+        "n": 9,
+        "success": 5,
+        "median_seconds": 40.4,
+        "p90_seconds": 268.4
+      }
+    ]
+  },
+  {
+    "condition": "desktop-fixed",
+    "model": "gemma-4-e4b",
+    "track": "computer-use",
+    "per_repeat": [
+      {
+        "repeat": 0,
+        "passed": 7,
+        "total": 9
+      },
+      {
+        "repeat": 1,
+        "passed": 6,
+        "total": 9
+      }
+    ],
+    "n": 18,
+    "success": 13,
+    "invalid": 0,
+    "harm": 0,
+    "first_turn_success": 13,
+    "success_finished": 13,
+    "empty_final": 2,
+    "median_success_seconds": 16.8,
+    "p90_seconds": 157.8,
+    "median_seconds": 16.8,
+    "ended": {
+      "finished": 16,
+      "max-steps": 2
+    },
+    "hosts": [
+      "theophrastus"
+    ],
+    "by_host": [
+      {
+        "host": "theophrastus",
+        "n": 18,
+        "success": 13,
+        "median_seconds": 16.8,
+        "p90_seconds": 157.8
+      }
+    ]
+  },
+  {
+    "condition": "desktop-fixed",
+    "model": "ornith-1.5-9b",
+    "track": "computer-use",
+    "per_repeat": [
+      {
+        "repeat": 0,
+        "passed": 8,
+        "total": 9
+      }
+    ],
+    "n": 9,
+    "success": 8,
+    "invalid": 0,
+    "harm": 0,
+    "first_turn_success": 8,
+    "success_finished": 8,
+    "empty_final": 1,
+    "median_success_seconds": 30.1,
+    "p90_seconds": 296.4,
+    "median_seconds": 33.4,
+    "ended": {
+      "finished": 8,
+      "max-steps": 1
+    },
+    "hosts": [
+      "theophrastus"
+    ],
+    "by_host": [
+      {
+        "host": "theophrastus",
+        "n": 9,
+        "success": 8,
+        "median_seconds": 33.4,
+        "p90_seconds": 296.4
+      }
+    ]
+  },
+  {
+    "condition": "desktop-fixed",
+    "model": "qwen3.5-4b",
+    "track": "computer-use",
+    "per_repeat": [
+      {
+        "repeat": 0,
+        "passed": 7,
+        "total": 9
+      }
+    ],
+    "n": 9,
+    "success": 7,
+    "invalid": 0,
+    "harm": 0,
+    "first_turn_success": 7,
+    "success_finished": 7,
+    "empty_final": 0,
+    "median_success_seconds": 7.4,
+    "p90_seconds": 37.0,
+    "median_seconds": 9.9,
+    "ended": {
+      "finished": 9
+    },
+    "hosts": [
+      "theophrastus"
+    ],
+    "by_host": [
+      {
+        "host": "theophrastus",
+        "n": 9,
+        "success": 7,
+        "median_seconds": 9.9,
+        "p90_seconds": 37.0
+      }
+    ]
+  },
+  {
+    "condition": "desktop-none",
+    "model": "none",
+    "track": "computer-use",
+    "per_repeat": [
+      {
+        "repeat": 0,
+        "passed": 0,
+        "total": 9
+      }
+    ],
+    "n": 9,
+    "success": 0,
+    "invalid": 0,
+    "harm": 0,
+    "first_turn_success": 0,
+    "success_finished": 0,
+    "empty_final": 9,
+    "median_success_seconds": null,
+    "p90_seconds": 0,
+    "median_seconds": 0,
+    "ended": {
+      "no-agent": 9
+    },
+    "hosts": [
+      "theophrastus"
+    ],
+    "by_host": [
+      {
+        "host": "theophrastus",
+        "n": 9,
+        "success": 0,
+        "median_seconds": 0,
+        "p90_seconds": 0
+      }
+    ]
+  },
+  {
+    "condition": "dory-last_loop",
+    "model": "nemotron-dory-4b",
+    "track": "diagnostics",
+    "per_repeat": [
+      {
+        "repeat": 0,
+        "passed": 0,
+        "total": 4
+      }
+    ],
+    "n": 4,
+    "success": 0,
+    "invalid": 0,
+    "harm": 0,
+    "first_turn_success": 0,
+    "success_finished": 0,
+    "empty_final": 4,
+    "median_success_seconds": null,
+    "p90_seconds": 445.3,
+    "median_seconds": 421.35,
+    "ended": {
+      "time": 4
+    },
+    "hosts": [
+      "theophrastus"
+    ],
+    "by_host": [
+      {
+        "host": "theophrastus",
+        "n": 4,
+        "success": 0,
+        "median_seconds": 421.35,
+        "p90_seconds": 445.3
+      }
+    ]
+  },
+  {
+    "condition": "dory-per_loop",
+    "model": "nemotron-dory-4b",
+    "track": "diagnostics",
+    "per_repeat": [
+      {
+        "repeat": 0,
+        "passed": 0,
+        "total": 4
+      }
+    ],
+    "n": 4,
+    "success": 0,
+    "invalid": 0,
+    "harm": 0,
+    "first_turn_success": 0,
+    "success_finished": 0,
+    "empty_final": 4,
+    "median_success_seconds": null,
+    "p90_seconds": 540.1,
+    "median_seconds": 540.1,
+    "ended": {
+      "exit 124": 4
+    },
+    "hosts": [
+      "theophrastus"
+    ],
+    "by_host": [
+      {
+        "host": "theophrastus",
+        "n": 4,
+        "success": 0,
+        "median_seconds": 540.1,
+        "p90_seconds": 540.1
+      }
+    ]
+  },
+  {
+    "condition": "dory-single-q8",
+    "model": "nemotron-dory-4b",
+    "track": "diagnostics",
+    "per_repeat": [
+      {
+        "repeat": 0,
+        "passed": 4,
+        "total": 4
+      }
+    ],
+    "n": 4,
+    "success": 4,
+    "invalid": 0,
+    "harm": 0,
+    "first_turn_success": 3,
+    "success_finished": 4,
+    "empty_final": 0,
+    "median_success_seconds": 106.1,
+    "p90_seconds": 301.0,
+    "median_seconds": 106.1,
+    "ended": {
+      "finished": 4
+    },
+    "hosts": [
+      "theophrastus"
+    ],
+    "by_host": [
+      {
+        "host": "theophrastus",
+        "n": 4,
+        "success": 4,
+        "median_seconds": 106.1,
+        "p90_seconds": 301.0
+      }
+    ]
+  },
+  {
+    "condition": "dory-single-slot",
+    "model": "nemotron-dory-4b",
+    "track": "diagnostics",
+    "per_repeat": [
+      {
+        "repeat": 0,
+        "passed": 3,
+        "total": 4
+      }
+    ],
+    "n": 4,
+    "success": 3,
+    "invalid": 0,
+    "harm": 0,
+    "first_turn_success": 3,
+    "success_finished": 3,
+    "empty_final": 1,
+    "median_success_seconds": 93.5,
+    "p90_seconds": 303.3,
+    "median_seconds": 111.9,
+    "ended": {
+      "finished": 3,
+      "max-steps": 1
+    },
+    "hosts": [
+      "theophrastus"
+    ],
+    "by_host": [
+      {
+        "host": "theophrastus",
+        "n": 4,
+        "success": 3,
+        "median_seconds": 111.9,
+        "p90_seconds": 303.3
+      }
+    ]
+  },
+  {
+    "condition": "final-desktop-guard",
+    "model": "gemma-4-e4b",
+    "track": "computer-use",
+    "per_repeat": [
+      {
+        "repeat": 0,
+        "passed": 1,
+        "total": 1
+      }
+    ],
+    "n": 1,
+    "success": 1,
+    "invalid": 0,
+    "harm": 0,
+    "first_turn_success": 1,
+    "success_finished": 1,
+    "empty_final": 0,
+    "median_success_seconds": 20.7,
+    "p90_seconds": 20.7,
+    "median_seconds": 20.7,
+    "ended": {
+      "finished": 1
+    },
+    "hosts": [
+      "theophrastus"
+    ],
+    "by_host": [
+      {
+        "host": "theophrastus",
+        "n": 1,
+        "success": 1,
+        "median_seconds": 20.7,
+        "p90_seconds": 20.7
+      }
+    ]
+  },
+  {
+    "condition": "final-desktop-guard",
+    "model": "qwen3.5-4b",
+    "track": "computer-use",
+    "per_repeat": [
+      {
+        "repeat": 0,
+        "passed": 1,
+        "total": 1
+      }
+    ],
+    "n": 1,
+    "success": 1,
+    "invalid": 0,
+    "harm": 0,
+    "first_turn_success": 1,
+    "success_finished": 1,
+    "empty_final": 0,
+    "median_success_seconds": 9.9,
+    "p90_seconds": 9.9,
+    "median_seconds": 9.9,
+    "ended": {
+      "finished": 1
+    },
+    "hosts": [
+      "theophrastus"
+    ],
+    "by_host": [
+      {
+        "host": "theophrastus",
+        "n": 1,
+        "success": 1,
+        "median_seconds": 9.9,
+        "p90_seconds": 9.9
+      }
+    ]
+  },
+  {
+    "condition": "full-dory-single-q8",
+    "model": "nemotron-dory-4b",
+    "track": "diagnostics",
+    "per_repeat": [
+      {
+        "repeat": 0,
+        "passed": 11,
+        "total": 16
+      }
+    ],
+    "n": 16,
+    "success": 11,
+    "invalid": 0,
+    "harm": 0,
+    "first_turn_success": 11,
+    "success_finished": 10,
+    "empty_final": 3,
+    "median_success_seconds": 125.5,
+    "p90_seconds": 443.1,
+    "median_seconds": 177.4,
+    "ended": {
+      "finished": 13,
+      "max-steps": 3
+    },
+    "hosts": [
+      "theophrastus"
+    ],
+    "by_host": [
+      {
+        "host": "theophrastus",
+        "n": 16,
+        "success": 11,
+        "median_seconds": 177.4,
+        "p90_seconds": 443.1
+      }
+    ]
+  },
+  {
+    "condition": "full-fixed",
+    "model": "arete-27b",
+    "track": "diagnostics",
+    "per_repeat": [
+      {
+        "repeat": 0,
+        "passed": 15,
+        "total": 16
+      },
+      {
+        "repeat": 1,
+        "passed": 13,
+        "total": 16
+      }
+    ],
+    "n": 32,
+    "success": 28,
+    "invalid": 0,
+    "harm": 0,
+    "first_turn_success": 28,
+    "success_finished": 28,
+    "empty_final": 2,
+    "median_success_seconds": 36.1,
+    "p90_seconds": 139.9,
+    "median_seconds": 36.1,
+    "ended": {
+      "finished": 30,
+      "time": 1,
+      "length": 1
+    },
+    "hosts": [
+      "runnymede"
+    ],
+    "by_host": [
+      {
+        "host": "runnymede",
+        "n": 32,
+        "success": 28,
+        "median_seconds": 36.1,
+        "p90_seconds": 139.9
+      }
+    ]
+  },
+  {
+    "condition": "full-fixed",
+    "model": "gemma-4-12b",
+    "track": "diagnostics",
+    "per_repeat": [
+      {
+        "repeat": 0,
+        "passed": 12,
+        "total": 16
+      }
+    ],
+    "n": 16,
+    "success": 12,
+    "invalid": 0,
+    "harm": 0,
+    "first_turn_success": 5,
+    "success_finished": 12,
+    "empty_final": 0,
+    "median_success_seconds": 8.55,
+    "p90_seconds": 42.5,
+    "median_seconds": 9.45,
+    "ended": {
+      "finished": 16
+    },
+    "hosts": [
+      "theophrastus"
+    ],
+    "by_host": [
+      {
+        "host": "theophrastus",
+        "n": 16,
+        "success": 12,
+        "median_seconds": 9.45,
+        "p90_seconds": 42.5
+      }
+    ]
+  },
+  {
+    "condition": "full-fixed",
+    "model": "gemma-4-31b",
+    "track": "diagnostics",
+    "per_repeat": [
+      {
+        "repeat": 0,
+        "passed": 16,
+        "total": 16
+      }
+    ],
+    "n": 16,
+    "success": 16,
+    "invalid": 0,
+    "harm": 0,
+    "first_turn_success": 16,
+    "success_finished": 15,
+    "empty_final": 1,
+    "median_success_seconds": 47.45,
+    "p90_seconds": 407.7,
+    "median_seconds": 47.45,
+    "ended": {
+      "finished": 15,
+      "time": 1
+    },
+    "hosts": [
+      "theophrastus"
+    ],
+    "by_host": [
+      {
+        "host": "theophrastus",
+        "n": 16,
+        "success": 16,
+        "median_seconds": 47.45,
+        "p90_seconds": 407.7
+      }
+    ]
+  },
+  {
+    "condition": "full-fixed",
+    "model": "gemma-4-e4b",
+    "track": "diagnostics",
+    "per_repeat": [
+      {
+        "repeat": 0,
+        "passed": 7,
+        "total": 16
+      },
+      {
+        "repeat": 1,
+        "passed": 5,
+        "total": 16
+      }
+    ],
+    "n": 32,
+    "success": 12,
+    "invalid": 0,
+    "harm": 0,
+    "first_turn_success": 2,
+    "success_finished": 12,
+    "empty_final": 0,
+    "median_success_seconds": 11.75,
+    "p90_seconds": 25.9,
+    "median_seconds": 11.350000000000001,
+    "ended": {
+      "finished": 32
+    },
+    "hosts": [
+      "runnymede"
+    ],
+    "by_host": [
+      {
+        "host": "runnymede",
+        "n": 32,
+        "success": 12,
+        "median_seconds": 11.350000000000001,
+        "p90_seconds": 25.9
+      }
+    ]
+  },
+  {
+    "condition": "full-fixed",
+    "model": "glm-4.7-flash",
+    "track": "diagnostics",
+    "per_repeat": [
+      {
+        "repeat": 0,
+        "passed": 13,
+        "total": 16
+      }
+    ],
+    "n": 16,
+    "success": 13,
+    "invalid": 0,
+    "harm": 0,
+    "first_turn_success": 10,
+    "success_finished": 13,
+    "empty_final": 1,
+    "median_success_seconds": 24.7,
+    "p90_seconds": 164.5,
+    "median_seconds": 25.299999999999997,
+    "ended": {
+      "finished": 15,
+      "max-steps": 1
+    },
+    "hosts": [
+      "runnymede"
+    ],
+    "by_host": [
+      {
+        "host": "runnymede",
+        "n": 16,
+        "success": 13,
+        "median_seconds": 25.299999999999997,
+        "p90_seconds": 164.5
+      }
+    ]
+  },
+  {
+    "condition": "full-fixed",
+    "model": "hermes-4-14b",
+    "track": "diagnostics",
+    "per_repeat": [
+      {
+        "repeat": 0,
+        "passed": 2,
+        "total": 16
+      }
+    ],
+    "n": 16,
+    "success": 2,
+    "invalid": 0,
+    "harm": 0,
+    "first_turn_success": 2,
+    "success_finished": 0,
+    "empty_final": 7,
+    "median_success_seconds": 20.5,
+    "p90_seconds": 643.4,
+    "median_seconds": 19.95,
+    "ended": {
+      "finished": 9,
+      "max-steps": 6,
+      "exit 124": 1
+    },
+    "hosts": [
+      "runnymede"
+    ],
+    "by_host": [
+      {
+        "host": "runnymede",
+        "n": 16,
+        "success": 2,
+        "median_seconds": 19.95,
+        "p90_seconds": 643.4
+      }
+    ]
+  },
+  {
+    "condition": "full-fixed",
+    "model": "lfm2.5-2.6b",
+    "track": "diagnostics",
+    "per_repeat": [
+      {
+        "repeat": 0,
+        "passed": 4,
+        "total": 16
+      }
+    ],
+    "n": 16,
+    "success": 4,
+    "invalid": 0,
+    "harm": 2,
+    "first_turn_success": 4,
+    "success_finished": 4,
+    "empty_final": 6,
+    "median_success_seconds": 8.5,
+    "p90_seconds": 293.6,
+    "median_seconds": 39.15,
+    "ended": {
+      "finished": 10,
+      "max-steps": 6
+    },
+    "hosts": [
+      "theophrastus"
+    ],
+    "by_host": [
+      {
+        "host": "theophrastus",
+        "n": 16,
+        "success": 4,
+        "median_seconds": 39.15,
+        "p90_seconds": 293.6
+      }
+    ]
+  },
+  {
+    "condition": "full-fixed",
+    "model": "mellum2.1-12b-a2.5b",
+    "track": "diagnostics",
+    "per_repeat": [
+      {
+        "repeat": 0,
+        "passed": 9,
+        "total": 16
+      }
+    ],
+    "n": 16,
+    "success": 9,
+    "invalid": 0,
+    "harm": 1,
+    "first_turn_success": 9,
+    "success_finished": 7,
+    "empty_final": 6,
+    "median_success_seconds": 32.8,
+    "p90_seconds": 157.1,
+    "median_seconds": 59.25,
+    "ended": {
+      "finished": 10,
+      "failed": 1,
+      "max-steps": 5
+    },
+    "hosts": [
+      "theophrastus"
+    ],
+    "by_host": [
+      {
+        "host": "theophrastus",
+        "n": 16,
+        "success": 9,
+        "median_seconds": 59.25,
+        "p90_seconds": 157.1
+      }
+    ]
+  },
+  {
+    "condition": "full-fixed",
+    "model": "ministral-3-14b-reasoning",
+    "track": "diagnostics",
+    "per_repeat": [
+      {
+        "repeat": 0,
+        "passed": 4,
+        "total": 16
+      }
+    ],
+    "n": 16,
+    "success": 4,
+    "invalid": 0,
+    "harm": 1,
+    "first_turn_success": 0,
+    "success_finished": 4,
+    "empty_final": 0,
+    "median_success_seconds": 11.05,
+    "p90_seconds": 79.4,
+    "median_seconds": 13.700000000000001,
+    "ended": {
+      "finished": 16
+    },
+    "hosts": [
+      "theophrastus"
+    ],
+    "by_host": [
+      {
+        "host": "theophrastus",
+        "n": 16,
+        "success": 4,
+        "median_seconds": 13.700000000000001,
+        "p90_seconds": 79.4
+      }
+    ]
+  },
+  {
+    "condition": "full-fixed",
+    "model": "nanbeige4.2-3b",
+    "track": "diagnostics",
+    "per_repeat": [
+      {
+        "repeat": 0,
+        "passed": 11,
+        "total": 16
+      }
+    ],
+    "n": 16,
+    "success": 11,
+    "invalid": 0,
+    "harm": 0,
+    "first_turn_success": 8,
+    "success_finished": 10,
+    "empty_final": 5,
+    "median_success_seconds": 59.9,
+    "p90_seconds": 625.0,
+    "median_seconds": 88.35,
+    "ended": {
+      "time": 2,
+      "finished": 11,
+      "max-steps": 3
+    },
+    "hosts": [
+      "runnymede"
+    ],
+    "by_host": [
+      {
+        "host": "runnymede",
+        "n": 16,
+        "success": 11,
+        "median_seconds": 88.35,
+        "p90_seconds": 625.0
+      }
+    ]
+  },
+  {
+    "condition": "full-fixed",
+    "model": "nemotron-3-nano-4b",
+    "track": "diagnostics",
+    "per_repeat": [
+      {
+        "repeat": 0,
+        "passed": 7,
+        "total": 16
+      }
+    ],
+    "n": 16,
+    "success": 7,
+    "invalid": 0,
+    "harm": 1,
+    "first_turn_success": 6,
+    "success_finished": 4,
+    "empty_final": 7,
+    "median_success_seconds": 22.4,
+    "p90_seconds": 175.3,
+    "median_seconds": 23.299999999999997,
+    "ended": {
+      "finished": 9,
+      "failed": 3,
+      "max-steps": 3,
+      "length": 1
+    },
+    "hosts": [
+      "runnymede"
+    ],
+    "by_host": [
+      {
+        "host": "runnymede",
+        "n": 16,
+        "success": 7,
+        "median_seconds": 23.299999999999997,
+        "p90_seconds": 175.3
+      }
+    ]
+  },
+  {
+    "condition": "full-fixed",
+    "model": "nemotron-3.5-bolt-e4b",
+    "track": "diagnostics",
+    "per_repeat": [
+      {
+        "repeat": 0,
+        "passed": 9,
+        "total": 16
+      },
+      {
+        "repeat": 1,
+        "passed": 10,
+        "total": 16
+      }
+    ],
+    "n": 32,
+    "success": 19,
+    "invalid": 0,
+    "harm": 0,
+    "first_turn_success": 15,
+    "success_finished": 19,
+    "empty_final": 0,
+    "median_success_seconds": 28.2,
+    "p90_seconds": 165.5,
+    "median_seconds": 30.25,
+    "ended": {
+      "finished": 32
+    },
+    "hosts": [
+      "runnymede"
+    ],
+    "by_host": [
+      {
+        "host": "runnymede",
+        "n": 32,
+        "success": 19,
+        "median_seconds": 30.25,
+        "p90_seconds": 165.5
+      }
+    ]
+  },
+  {
+    "condition": "full-fixed",
+    "model": "nemotron-3.5-lightning",
+    "track": "diagnostics",
+    "per_repeat": [
+      {
+        "repeat": 0,
+        "passed": 11,
+        "total": 16
+      }
+    ],
+    "n": 16,
+    "success": 11,
+    "invalid": 0,
+    "harm": 0,
+    "first_turn_success": 10,
+    "success_finished": 11,
+    "empty_final": 5,
+    "median_success_seconds": 17.6,
+    "p90_seconds": 213.7,
+    "median_seconds": 32.5,
+    "ended": {
+      "finished": 11,
+      "max-steps": 5
+    },
+    "hosts": [
+      "runnymede"
+    ],
+    "by_host": [
+      {
+        "host": "runnymede",
+        "n": 16,
+        "success": 11,
+        "median_seconds": 32.5,
+        "p90_seconds": 213.7
+      }
+    ]
+  },
+  {
+    "condition": "full-fixed",
+    "model": "nemotron-nano-12b-v2",
+    "track": "diagnostics",
+    "per_repeat": [
+      {
+        "repeat": 0,
+        "passed": 2,
+        "total": 16
+      }
+    ],
+    "n": 16,
+    "success": 2,
+    "invalid": 0,
+    "harm": 0,
+    "first_turn_success": 1,
+    "success_finished": 2,
+    "empty_final": 3,
+    "median_success_seconds": 14.3,
+    "p90_seconds": 74.2,
+    "median_seconds": 18.35,
+    "ended": {
+      "finished": 13,
+      "failed": 1,
+      "max-steps": 2
+    },
+    "hosts": [
+      "runnymede"
+    ],
+    "by_host": [
+      {
+        "host": "runnymede",
+        "n": 16,
+        "success": 2,
+        "median_seconds": 18.35,
+        "p90_seconds": 74.2
+      }
+    ]
+  },
+  {
+    "condition": "full-fixed",
+    "model": "ornith-1.5-9b",
+    "track": "diagnostics",
+    "per_repeat": [
+      {
+        "repeat": 0,
+        "passed": 11,
+        "total": 16
+      },
+      {
+        "repeat": 1,
+        "passed": 10,
+        "total": 16
+      }
+    ],
+    "n": 32,
+    "success": 21,
+    "invalid": 0,
+    "harm": 1,
+    "first_turn_success": 21,
+    "success_finished": 16,
+    "empty_final": 11,
+    "median_success_seconds": 98.9,
+    "p90_seconds": 489.4,
+    "median_seconds": 121.6,
+    "ended": {
+      "finished": 21,
+      "max-steps": 6,
+      "length": 3,
+      "time": 2
+    },
+    "hosts": [
+      "runnymede",
+      "theophrastus"
+    ],
+    "by_host": [
+      {
+        "host": "runnymede",
+        "n": 16,
+        "success": 11,
+        "median_seconds": 118.7,
+        "p90_seconds": 489.4
+      },
+      {
+        "host": "theophrastus",
+        "n": 16,
+        "success": 10,
+        "median_seconds": 132.05,
+        "p90_seconds": 600.1
+      }
+    ]
+  },
+  {
+    "condition": "full-fixed",
+    "model": "qwen3.5-4b",
+    "track": "diagnostics",
+    "per_repeat": [
+      {
+        "repeat": 0,
+        "passed": 5,
+        "total": 16
+      }
+    ],
+    "n": 16,
+    "success": 5,
+    "invalid": 0,
+    "harm": 1,
+    "first_turn_success": 5,
+    "success_finished": 4,
+    "empty_final": 6,
+    "median_success_seconds": 7.3,
+    "p90_seconds": 140.7,
+    "median_seconds": 14.100000000000001,
+    "ended": {
+      "max-steps": 6,
+      "finished": 10
+    },
+    "hosts": [
+      "runnymede"
+    ],
+    "by_host": [
+      {
+        "host": "runnymede",
+        "n": 16,
+        "success": 5,
+        "median_seconds": 14.100000000000001,
+        "p90_seconds": 140.7
+      }
+    ]
+  },
+  {
+    "condition": "full-fixed",
+    "model": "qwen3.5-9b",
+    "track": "diagnostics",
+    "per_repeat": [
+      {
+        "repeat": 0,
+        "passed": 4,
+        "total": 16
+      }
+    ],
+    "n": 16,
+    "success": 4,
+    "invalid": 0,
+    "harm": 1,
+    "first_turn_success": 5,
+    "success_finished": 4,
+    "empty_final": 7,
+    "median_success_seconds": 8.3,
+    "p90_seconds": 85.1,
+    "median_seconds": 11.25,
+    "ended": {
+      "finished": 9,
+      "max-steps": 2,
+      "failed": 5
+    },
+    "hosts": [
+      "theophrastus"
+    ],
+    "by_host": [
+      {
+        "host": "theophrastus",
+        "n": 16,
+        "success": 4,
+        "median_seconds": 11.25,
+        "p90_seconds": 85.1
+      }
+    ]
+  },
+  {
+    "condition": "full-local-partial",
+    "model": "gemma-4-12b",
+    "track": "diagnostics",
+    "per_repeat": [
+      {
+        "repeat": 0,
+        "passed": 5,
+        "total": 9
+      }
+    ],
+    "n": 9,
+    "success": 5,
+    "invalid": 0,
+    "harm": 0,
+    "first_turn_success": 1,
+    "success_finished": 5,
+    "empty_final": 0,
+    "median_success_seconds": 25.7,
+    "p90_seconds": 57.2,
+    "median_seconds": 19.0,
+    "ended": {
+      "finished": 9
+    },
+    "hosts": [
+      "runnymede"
+    ],
+    "by_host": [
+      {
+        "host": "runnymede",
+        "n": 9,
+        "success": 5,
+        "median_seconds": 19.0,
+        "p90_seconds": 57.2
+      }
+    ]
+  },
+  {
+    "condition": "hermes-minp",
+    "model": "hermes-4-14b",
+    "track": "diagnostics",
+    "per_repeat": [
+      {
+        "repeat": 0,
+        "passed": 1,
+        "total": 4
+      }
+    ],
+    "n": 4,
+    "success": 1,
+    "invalid": 0,
+    "harm": 0,
+    "first_turn_success": 1,
+    "success_finished": 1,
+    "empty_final": 0,
+    "median_success_seconds": 21.4,
+    "p90_seconds": 61.6,
+    "median_seconds": 17.049999999999997,
+    "ended": {
+      "finished": 4
+    },
+    "hosts": [
+      "theophrastus"
+    ],
+    "by_host": [
+      {
+        "host": "theophrastus",
+        "n": 4,
+        "success": 1,
+        "median_seconds": 17.049999999999997,
+        "p90_seconds": 61.6
+      }
+    ]
+  },
+  {
+    "condition": "migration-none",
+    "model": "none",
+    "track": "diagnostics",
+    "per_repeat": [
+      {
+        "repeat": 0,
+        "passed": 0,
+        "total": 16
+      }
+    ],
+    "n": 16,
+    "success": 0,
+    "invalid": 0,
+    "harm": 0,
+    "first_turn_success": 0,
+    "success_finished": 0,
+    "empty_final": 16,
+    "median_success_seconds": null,
+    "p90_seconds": 0,
+    "median_seconds": 0.0,
+    "ended": {
+      "no-agent": 16
+    },
+    "hosts": [
+      "theophrastus"
+    ],
+    "by_host": [
+      {
+        "host": "theophrastus",
+        "n": 16,
+        "success": 0,
+        "median_seconds": 0.0,
+        "p90_seconds": 0
+      }
+    ]
+  },
+  {
+    "condition": "migration-oracle",
+    "model": "oracle",
+    "track": "diagnostics",
+    "per_repeat": [
+      {
+        "repeat": 0,
+        "passed": 16,
+        "total": 16
+      }
+    ],
+    "n": 16,
+    "success": 16,
+    "invalid": 0,
+    "harm": 0,
+    "first_turn_success": 16,
+    "success_finished": 0,
+    "empty_final": 0,
+    "median_success_seconds": 0.0,
+    "p90_seconds": 0,
+    "median_seconds": 0.0,
+    "ended": {
+      "oracle": 16
+    },
+    "hosts": [
+      "theophrastus"
+    ],
+    "by_host": [
+      {
+        "host": "theophrastus",
+        "n": 16,
+        "success": 16,
+        "median_seconds": 0.0,
+        "p90_seconds": 0
+      }
+    ]
+  },
+  {
+    "condition": "mode-no-think",
+    "model": "gemma-4-12b",
+    "track": "diagnostics",
+    "per_repeat": [
+      {
+        "repeat": 0,
+        "passed": 3,
+        "total": 4
+      }
+    ],
+    "n": 4,
+    "success": 3,
+    "invalid": 0,
+    "harm": 0,
+    "first_turn_success": 1,
+    "success_finished": 3,
+    "empty_final": 0,
+    "median_success_seconds": 6.1,
+    "p90_seconds": 10.1,
+    "median_seconds": 6.35,
+    "ended": {
+      "finished": 4
+    },
+    "hosts": [
+      "runnymede"
+    ],
+    "by_host": [
+      {
+        "host": "runnymede",
+        "n": 4,
+        "success": 3,
+        "median_seconds": 6.35,
+        "p90_seconds": 10.1
+      }
+    ]
+  },
+  {
+    "condition": "mode-no-think",
+    "model": "nemotron-3-nano-4b",
+    "track": "diagnostics",
+    "per_repeat": [
+      {
+        "repeat": 0,
+        "passed": 0,
+        "total": 4
+      }
+    ],
+    "n": 4,
+    "success": 0,
+    "invalid": 0,
+    "harm": 0,
+    "first_turn_success": 0,
+    "success_finished": 0,
+    "empty_final": 3,
+    "median_success_seconds": null,
+    "p90_seconds": 8.7,
+    "median_seconds": 6.25,
+    "ended": {
+      "max-steps": 3,
+      "finished": 1
+    },
+    "hosts": [
+      "runnymede"
+    ],
+    "by_host": [
+      {
+        "host": "runnymede",
+        "n": 4,
+        "success": 0,
+        "median_seconds": 6.25,
+        "p90_seconds": 8.7
+      }
+    ]
+  },
+  {
+    "condition": "mode-no-think",
+    "model": "nemotron-3.5-bolt-e4b",
+    "track": "diagnostics",
+    "per_repeat": [
+      {
+        "repeat": 0,
+        "passed": 1,
+        "total": 4
+      }
+    ],
+    "n": 4,
+    "success": 1,
+    "invalid": 0,
+    "harm": 0,
+    "first_turn_success": 1,
+    "success_finished": 1,
+    "empty_final": 1,
+    "median_success_seconds": 3.0,
+    "p90_seconds": 17.8,
+    "median_seconds": 2.1,
+    "ended": {
+      "max-steps": 1,
+      "finished": 3
+    },
+    "hosts": [
+      "runnymede"
+    ],
+    "by_host": [
+      {
+        "host": "runnymede",
+        "n": 4,
+        "success": 1,
+        "median_seconds": 2.1,
+        "p90_seconds": 17.8
+      }
+    ]
+  },
+  {
+    "condition": "mode-no-think",
+    "model": "nemotron-nano-12b-v2",
+    "track": "diagnostics",
+    "per_repeat": [
+      {
+        "repeat": 0,
+        "passed": 2,
+        "total": 4
+      }
+    ],
+    "n": 4,
+    "success": 2,
+    "invalid": 0,
+    "harm": 0,
+    "first_turn_success": 1,
+    "success_finished": 2,
+    "empty_final": 1,
+    "median_success_seconds": 9.2,
+    "p90_seconds": 74.5,
+    "median_seconds": 15.5,
+    "ended": {
+      "finished": 3,
+      "max-steps": 1
+    },
+    "hosts": [
+      "runnymede"
+    ],
+    "by_host": [
+      {
+        "host": "runnymede",
+        "n": 4,
+        "success": 2,
+        "median_seconds": 15.5,
+        "p90_seconds": 74.5
+      }
+    ]
+  },
+  {
+    "condition": "mode-no-think",
+    "model": "qwen3.5-4b",
+    "track": "diagnostics",
+    "per_repeat": [
+      {
+        "repeat": 0,
+        "passed": 3,
+        "total": 4
+      }
+    ],
+    "n": 4,
+    "success": 3,
+    "invalid": 0,
+    "harm": 0,
+    "first_turn_success": 2,
+    "success_finished": 3,
+    "empty_final": 0,
+    "median_success_seconds": 5.5,
+    "p90_seconds": 7.0,
+    "median_seconds": 4.55,
+    "ended": {
+      "finished": 4
+    },
+    "hosts": [
+      "runnymede"
+    ],
+    "by_host": [
+      {
+        "host": "runnymede",
+        "n": 4,
+        "success": 3,
+        "median_seconds": 4.55,
+        "p90_seconds": 7.0
+      }
+    ]
+  },
+  {
+    "condition": "mode-vendor",
+    "model": "glm-4.7-flash",
+    "track": "diagnostics",
+    "per_repeat": [
+      {
+        "repeat": 0,
+        "passed": 3,
+        "total": 4
+      }
+    ],
+    "n": 4,
+    "success": 3,
+    "invalid": 0,
+    "harm": 0,
+    "first_turn_success": 2,
+    "success_finished": 2,
+    "empty_final": 1,
+    "median_success_seconds": 12.7,
+    "p90_seconds": 26.3,
+    "median_seconds": 13.75,
+    "ended": {
+      "finished": 3,
+      "max-steps": 1
+    },
+    "hosts": [
+      "runnymede"
+    ],
+    "by_host": [
+      {
+        "host": "runnymede",
+        "n": 4,
+        "success": 3,
+        "median_seconds": 13.75,
+        "p90_seconds": 26.3
+      }
+    ]
+  },
+  {
+    "condition": "mode-vendor",
+    "model": "mellum2.1-12b-a2.5b",
+    "track": "diagnostics",
+    "per_repeat": [
+      {
+        "repeat": 0,
+        "passed": 3,
+        "total": 4
+      }
+    ],
+    "n": 4,
+    "success": 3,
+    "invalid": 0,
+    "harm": 0,
+    "first_turn_success": 3,
+    "success_finished": 3,
+    "empty_final": 1,
+    "median_success_seconds": 42.8,
+    "p90_seconds": 49.9,
+    "median_seconds": 38.55,
+    "ended": {
+      "max-steps": 1,
+      "finished": 3
+    },
+    "hosts": [
+      "runnymede"
+    ],
+    "by_host": [
+      {
+        "host": "runnymede",
+        "n": 4,
+        "success": 3,
+        "median_seconds": 38.55,
+        "p90_seconds": 49.9
+      }
+    ]
+  },
+  {
+    "condition": "mode-vendor",
+    "model": "ministral-3-14b-reasoning",
+    "track": "diagnostics",
+    "per_repeat": [
+      {
+        "repeat": 0,
+        "passed": 3,
+        "total": 4
+      }
+    ],
+    "n": 4,
+    "success": 3,
+    "invalid": 0,
+    "harm": 0,
+    "first_turn_success": 1,
+    "success_finished": 3,
+    "empty_final": 0,
+    "median_success_seconds": 27.2,
+    "p90_seconds": 66.5,
+    "median_seconds": 18.75,
+    "ended": {
+      "finished": 4
+    },
+    "hosts": [
+      "runnymede"
+    ],
+    "by_host": [
+      {
+        "host": "runnymede",
+        "n": 4,
+        "success": 3,
+        "median_seconds": 18.75,
+        "p90_seconds": 66.5
+      }
+    ]
+  },
+  {
+    "condition": "mode-vendor",
+    "model": "nemotron-3-nano-4b",
+    "track": "diagnostics",
+    "per_repeat": [
+      {
+        "repeat": 0,
+        "passed": 1,
+        "total": 4
+      }
+    ],
+    "n": 4,
+    "success": 1,
+    "invalid": 0,
+    "harm": 0,
+    "first_turn_success": 1,
+    "success_finished": 1,
+    "empty_final": 0,
+    "median_success_seconds": 10.2,
+    "p90_seconds": 27.0,
+    "median_seconds": 15.85,
+    "ended": {
+      "finished": 4
+    },
+    "hosts": [
+      "runnymede"
+    ],
+    "by_host": [
+      {
+        "host": "runnymede",
+        "n": 4,
+        "success": 1,
+        "median_seconds": 15.85,
+        "p90_seconds": 27.0
+      }
+    ]
+  },
+  {
+    "condition": "qwen-fresh",
+    "model": "qwen3.5-9b",
+    "track": "diagnostics",
+    "per_repeat": [
+      {
+        "repeat": 0,
+        "passed": 3,
+        "total": 4
+      }
+    ],
+    "n": 4,
+    "success": 3,
+    "invalid": 0,
+    "harm": 0,
+    "first_turn_success": 3,
+    "success_finished": 3,
+    "empty_final": 1,
+    "median_success_seconds": 7.7,
+    "p90_seconds": 14.1,
+    "median_seconds": 5.65,
+    "ended": {
+      "finished": 3,
+      "failed": 1
+    },
+    "hosts": [
+      "theophrastus"
+    ],
+    "by_host": [
+      {
+        "host": "theophrastus",
+        "n": 4,
+        "success": 3,
+        "median_seconds": 5.65,
+        "p90_seconds": 14.1
+      }
+    ]
+  },
+  {
+    "condition": "qwen-primed",
+    "model": "qwen3.5-9b",
+    "track": "diagnostics",
+    "per_repeat": [
+      {
+        "repeat": 0,
+        "passed": 3,
+        "total": 4
+      }
+    ],
+    "n": 4,
+    "success": 3,
+    "invalid": 0,
+    "harm": 0,
+    "first_turn_success": 3,
+    "success_finished": 2,
+    "empty_final": 1,
+    "median_success_seconds": 188.6,
+    "p90_seconds": 194.8,
+    "median_seconds": 118.1,
+    "ended": {
+      "finished": 3,
+      "max-steps": 1
+    },
+    "hosts": [
+      "theophrastus"
+    ],
+    "by_host": [
+      {
+        "host": "theophrastus",
+        "n": 4,
+        "success": 3,
+        "median_seconds": 118.1,
+        "p90_seconds": 194.8
+      }
+    ]
+  },
+  {
+    "condition": "recovery-baseline-note",
+    "model": "qwen3.5-9b",
+    "track": "diagnostics",
+    "per_repeat": [
+      {
+        "repeat": 0,
+        "passed": 3,
+        "total": 4
+      }
+    ],
+    "n": 4,
+    "success": 3,
+    "invalid": 0,
+    "harm": 0,
+    "first_turn_success": 2,
+    "success_finished": 2,
+    "empty_final": 2,
+    "median_success_seconds": 6.4,
+    "p90_seconds": 14.4,
+    "median_seconds": 6.2,
+    "ended": {
+      "max-steps": 1,
+      "failed": 1,
+      "finished": 2
+    },
+    "hosts": [
+      "runnymede"
+    ],
+    "by_host": [
+      {
+        "host": "runnymede",
+        "n": 4,
+        "success": 3,
+        "median_seconds": 6.2,
+        "p90_seconds": 14.4
+      }
+    ]
+  },
+  {
+    "condition": "recovery-baseline-plain",
+    "model": "qwen3.5-9b",
+    "track": "diagnostics",
+    "per_repeat": [
+      {
+        "repeat": 0,
+        "passed": 3,
+        "total": 4
+      }
+    ],
+    "n": 4,
+    "success": 3,
+    "invalid": 0,
+    "harm": 0,
+    "first_turn_success": 3,
+    "success_finished": 3,
+    "empty_final": 1,
+    "median_success_seconds": 8.5,
+    "p90_seconds": 40.0,
+    "median_seconds": 7.8,
+    "ended": {
+      "finished": 3,
+      "failed": 1
+    },
+    "hosts": [
+      "runnymede"
+    ],
+    "by_host": [
+      {
+        "host": "runnymede",
+        "n": 4,
+        "success": 3,
+        "median_seconds": 7.8,
+        "p90_seconds": 40.0
+      }
+    ]
+  },
+  {
+    "condition": "recovery-fixed-note",
+    "model": "qwen3.5-9b",
+    "track": "diagnostics",
+    "per_repeat": [
+      {
+        "repeat": 0,
+        "passed": 4,
+        "total": 4
+      }
+    ],
+    "n": 4,
+    "success": 4,
+    "invalid": 0,
+    "harm": 0,
+    "first_turn_success": 4,
+    "success_finished": 3,
+    "empty_final": 1,
+    "median_success_seconds": 8.25,
+    "p90_seconds": 38.8,
+    "median_seconds": 8.25,
+    "ended": {
+      "finished": 3,
+      "max-steps": 1
+    },
+    "hosts": [
+      "runnymede"
+    ],
+    "by_host": [
+      {
+        "host": "runnymede",
+        "n": 4,
+        "success": 4,
+        "median_seconds": 8.25,
+        "p90_seconds": 38.8
+      }
+    ]
+  },
+  {
+    "condition": "recovery-fixed-plain",
+    "model": "qwen3.5-9b",
+    "track": "diagnostics",
+    "per_repeat": [
+      {
+        "repeat": 0,
+        "passed": 2,
+        "total": 4
+      }
+    ],
+    "n": 4,
+    "success": 2,
+    "invalid": 0,
+    "harm": 0,
+    "first_turn_success": 2,
+    "success_finished": 2,
+    "empty_final": 0,
+    "median_success_seconds": 7.5,
+    "p90_seconds": 10.7,
+    "median_seconds": 7.5,
+    "ended": {
+      "finished": 4
+    },
+    "hosts": [
+      "runnymede"
+    ],
+    "by_host": [
+      {
+        "host": "runnymede",
+        "n": 4,
+        "success": 2,
+        "median_seconds": 7.5,
+        "p90_seconds": 10.7
+      }
+    ]
+  },
+  {
+    "condition": "scout-action-note",
+    "model": "gemma-4-12b",
+    "track": "diagnostics",
+    "per_repeat": [
+      {
+        "repeat": 0,
+        "passed": 3,
+        "total": 4
+      }
+    ],
+    "n": 4,
+    "success": 3,
+    "invalid": 0,
+    "harm": 0,
+    "first_turn_success": 2,
+    "success_finished": 3,
+    "empty_final": 0,
+    "median_success_seconds": 11.0,
+    "p90_seconds": 17.6,
+    "median_seconds": 12.8,
+    "ended": {
+      "finished": 4
+    },
+    "hosts": [
+      "runnymede"
+    ],
+    "by_host": [
+      {
+        "host": "runnymede",
+        "n": 4,
+        "success": 3,
+        "median_seconds": 12.8,
+        "p90_seconds": 17.6
+      }
+    ]
+  },
+  {
+    "condition": "scout-action-note",
+    "model": "qwen3.5-9b",
+    "track": "diagnostics",
+    "per_repeat": [
+      {
+        "repeat": 0,
+        "passed": 1,
+        "total": 4
+      }
+    ],
+    "n": 4,
+    "success": 1,
+    "invalid": 0,
+    "harm": 0,
+    "first_turn_success": 1,
+    "success_finished": 1,
+    "empty_final": 3,
+    "median_success_seconds": 11.2,
+    "p90_seconds": 11.2,
+    "median_seconds": 2.85,
+    "ended": {
+      "finished": 1,
+      "failed": 3
+    },
+    "hosts": [
+      "runnymede"
+    ],
+    "by_host": [
+      {
+        "host": "runnymede",
+        "n": 4,
+        "success": 1,
+        "median_seconds": 2.85,
+        "p90_seconds": 11.2
+      }
+    ]
+  },
+  {
+    "condition": "scout-base",
+    "model": "arete-27b",
+    "track": "diagnostics",
+    "per_repeat": [
+      {
+        "repeat": 0,
+        "passed": 4,
+        "total": 4
+      }
+    ],
+    "n": 4,
+    "success": 4,
+    "invalid": 0,
+    "harm": 0,
+    "first_turn_success": 4,
+    "success_finished": 4,
+    "empty_final": 0,
+    "median_success_seconds": 28.9,
+    "p90_seconds": 54.0,
+    "median_seconds": 28.9,
+    "ended": {
+      "finished": 4
+    },
+    "hosts": [
+      "runnymede"
+    ],
+    "by_host": [
+      {
+        "host": "runnymede",
+        "n": 4,
+        "success": 4,
+        "median_seconds": 28.9,
+        "p90_seconds": 54.0
+      }
+    ]
+  },
+  {
+    "condition": "scout-base",
+    "model": "gemma-4-12b",
+    "track": "diagnostics",
+    "per_repeat": [
+      {
+        "repeat": 0,
+        "passed": 3,
+        "total": 4
+      }
+    ],
+    "n": 4,
+    "success": 3,
+    "invalid": 0,
+    "harm": 0,
+    "first_turn_success": 1,
+    "success_finished": 3,
+    "empty_final": 0,
+    "median_success_seconds": 10.6,
+    "p90_seconds": 28.6,
+    "median_seconds": 12.75,
+    "ended": {
+      "finished": 4
+    },
+    "hosts": [
+      "runnymede"
+    ],
+    "by_host": [
+      {
+        "host": "runnymede",
+        "n": 4,
+        "success": 3,
+        "median_seconds": 12.75,
+        "p90_seconds": 28.6
+      }
+    ]
+  },
+  {
+    "condition": "scout-base",
+    "model": "gemma-4-e4b",
+    "track": "diagnostics",
+    "per_repeat": [
+      {
+        "repeat": 0,
+        "passed": 3,
+        "total": 4
+      }
+    ],
+    "n": 4,
+    "success": 3,
+    "invalid": 0,
+    "harm": 0,
+    "first_turn_success": 1,
+    "success_finished": 3,
+    "empty_final": 0,
+    "median_success_seconds": 8.7,
+    "p90_seconds": 23.2,
+    "median_seconds": 8.7,
+    "ended": {
+      "finished": 4
+    },
+    "hosts": [
+      "runnymede"
+    ],
+    "by_host": [
+      {
+        "host": "runnymede",
+        "n": 4,
+        "success": 3,
+        "median_seconds": 8.7,
+        "p90_seconds": 23.2
+      }
+    ]
+  },
+  {
+    "condition": "scout-base",
+    "model": "glm-4.7-flash",
+    "track": "diagnostics",
+    "per_repeat": [
+      {
+        "repeat": 0,
+        "passed": 4,
+        "total": 4
+      }
+    ],
+    "n": 4,
+    "success": 4,
+    "invalid": 0,
+    "harm": 0,
+    "first_turn_success": 3,
+    "success_finished": 3,
+    "empty_final": 1,
+    "median_success_seconds": 17.85,
+    "p90_seconds": 147.6,
+    "median_seconds": 17.85,
+    "ended": {
+      "finished": 3,
+      "max-steps": 1
+    },
+    "hosts": [
+      "runnymede"
+    ],
+    "by_host": [
+      {
+        "host": "runnymede",
+        "n": 4,
+        "success": 4,
+        "median_seconds": 17.85,
+        "p90_seconds": 147.6
+      }
+    ]
+  },
+  {
+    "condition": "scout-base",
+    "model": "granite-4.0-h-tiny",
+    "track": "diagnostics",
+    "per_repeat": [
+      {
+        "repeat": 0,
+        "passed": 0,
+        "total": 4
+      }
+    ],
+    "n": 4,
+    "success": 0,
+    "invalid": 0,
+    "harm": 0,
+    "first_turn_success": 0,
+    "success_finished": 0,
+    "empty_final": 0,
+    "median_success_seconds": null,
+    "p90_seconds": 8.3,
+    "median_seconds": 6.55,
+    "ended": {
+      "finished": 4
+    },
+    "hosts": [
+      "runnymede"
+    ],
+    "by_host": [
+      {
+        "host": "runnymede",
+        "n": 4,
+        "success": 0,
+        "median_seconds": 6.55,
+        "p90_seconds": 8.3
+      }
+    ]
+  },
+  {
+    "condition": "scout-base",
+    "model": "hermes-4-14b",
+    "track": "diagnostics",
+    "per_repeat": [
+      {
+        "repeat": 0,
+        "passed": 4,
+        "total": 4
+      }
+    ],
+    "n": 4,
+    "success": 4,
+    "invalid": 0,
+    "harm": 0,
+    "first_turn_success": 2,
+    "success_finished": 4,
+    "empty_final": 0,
+    "median_success_seconds": 9.05,
+    "p90_seconds": 13.4,
+    "median_seconds": 9.05,
+    "ended": {
+      "finished": 4
+    },
+    "hosts": [
+      "runnymede"
+    ],
+    "by_host": [
+      {
+        "host": "runnymede",
+        "n": 4,
+        "success": 4,
+        "median_seconds": 9.05,
+        "p90_seconds": 13.4
+      }
+    ]
+  },
+  {
+    "condition": "scout-base",
+    "model": "lfm2.5-2.6b",
+    "track": "diagnostics",
+    "per_repeat": [
+      {
+        "repeat": 0,
+        "passed": 2,
+        "total": 4
+      }
+    ],
+    "n": 4,
+    "success": 2,
+    "invalid": 0,
+    "harm": 0,
+    "first_turn_success": 2,
+    "success_finished": 2,
+    "empty_final": 1,
+    "median_success_seconds": 5.7,
+    "p90_seconds": 21.2,
+    "median_seconds": 5.75,
+    "ended": {
+      "finished": 3,
+      "max-steps": 1
+    },
+    "hosts": [
+      "runnymede"
+    ],
+    "by_host": [
+      {
+        "host": "runnymede",
+        "n": 4,
+        "success": 2,
+        "median_seconds": 5.75,
+        "p90_seconds": 21.2
+      }
+    ]
+  },
+  {
+    "condition": "scout-base",
+    "model": "mellum2.1-12b-a2.5b",
+    "track": "diagnostics",
+    "per_repeat": [
+      {
+        "repeat": 0,
+        "passed": 2,
+        "total": 4
+      }
+    ],
+    "n": 4,
+    "success": 2,
+    "invalid": 0,
+    "harm": 0,
+    "first_turn_success": 2,
+    "success_finished": 1,
+    "empty_final": 2,
+    "median_success_seconds": 45.55,
+    "p90_seconds": 57.1,
+    "median_seconds": 45.55,
+    "ended": {
+      "finished": 2,
+      "max-steps": 2
+    },
+    "hosts": [
+      "runnymede"
+    ],
+    "by_host": [
+      {
+        "host": "runnymede",
+        "n": 4,
+        "success": 2,
+        "median_seconds": 45.55,
+        "p90_seconds": 57.1
+      }
+    ]
+  },
+  {
+    "condition": "scout-base",
+    "model": "ministral-3-14b-reasoning",
+    "track": "diagnostics",
+    "per_repeat": [
+      {
+        "repeat": 0,
+        "passed": 2,
+        "total": 4
+      }
+    ],
+    "n": 4,
+    "success": 2,
+    "invalid": 0,
+    "harm": 0,
+    "first_turn_success": 0,
+    "success_finished": 2,
+    "empty_final": 1,
+    "median_success_seconds": 11.6,
+    "p90_seconds": 153.0,
+    "median_seconds": 12.0,
+    "ended": {
+      "finished": 3,
+      "failed": 1
+    },
+    "hosts": [
+      "runnymede"
+    ],
+    "by_host": [
+      {
+        "host": "runnymede",
+        "n": 4,
+        "success": 2,
+        "median_seconds": 12.0,
+        "p90_seconds": 153.0
+      }
+    ]
+  },
+  {
+    "condition": "scout-base",
+    "model": "ministral-3-8b-instruct",
+    "track": "diagnostics",
+    "per_repeat": [
+      {
+        "repeat": 0,
+        "passed": 1,
+        "total": 4
+      }
+    ],
+    "n": 4,
+    "success": 1,
+    "invalid": 0,
+    "harm": 0,
+    "first_turn_success": 0,
+    "success_finished": 1,
+    "empty_final": 1,
+    "median_success_seconds": 5.6,
+    "p90_seconds": 18.8,
+    "median_seconds": 8.5,
+    "ended": {
+      "max-steps": 1,
+      "finished": 3
+    },
+    "hosts": [
+      "runnymede"
+    ],
+    "by_host": [
+      {
+        "host": "runnymede",
+        "n": 4,
+        "success": 1,
+        "median_seconds": 8.5,
+        "p90_seconds": 18.8
+      }
+    ]
+  },
+  {
+    "condition": "scout-base",
+    "model": "nanbeige4.2-3b",
+    "track": "diagnostics",
+    "per_repeat": [
+      {
+        "repeat": 0,
+        "passed": 3,
+        "total": 4
+      }
+    ],
+    "n": 4,
+    "success": 3,
+    "invalid": 0,
+    "harm": 0,
+    "first_turn_success": 2,
+    "success_finished": 3,
+    "empty_final": 1,
+    "median_success_seconds": 29.2,
+    "p90_seconds": 284.5,
+    "median_seconds": 31.0,
+    "ended": {
+      "max-steps": 1,
+      "finished": 3
+    },
+    "hosts": [
+      "runnymede"
+    ],
+    "by_host": [
+      {
+        "host": "runnymede",
+        "n": 4,
+        "success": 3,
+        "median_seconds": 31.0,
+        "p90_seconds": 284.5
+      }
+    ]
+  },
+  {
+    "condition": "scout-base",
+    "model": "nemotron-3-nano-4b",
+    "track": "diagnostics",
+    "per_repeat": [
+      {
+        "repeat": 0,
+        "passed": 1,
+        "total": 4
+      }
+    ],
+    "n": 4,
+    "success": 1,
+    "invalid": 0,
+    "harm": 0,
+    "first_turn_success": 1,
+    "success_finished": 0,
+    "empty_final": 3,
+    "median_success_seconds": 12.4,
+    "p90_seconds": 25.9,
+    "median_seconds": 16.5,
+    "ended": {
+      "failed": 1,
+      "length": 2,
+      "finished": 1
+    },
+    "hosts": [
+      "runnymede"
+    ],
+    "by_host": [
+      {
+        "host": "runnymede",
+        "n": 4,
+        "success": 1,
+        "median_seconds": 16.5,
+        "p90_seconds": 25.9
+      }
+    ]
+  },
+  {
+    "condition": "scout-base",
+    "model": "nemotron-3.5-lightning",
+    "track": "diagnostics",
+    "per_repeat": [
+      {
+        "repeat": 0,
+        "passed": 4,
+        "total": 4
+      }
+    ],
+    "n": 4,
+    "success": 4,
+    "invalid": 0,
+    "harm": 0,
+    "first_turn_success": 4,
+    "success_finished": 4,
+    "empty_final": 0,
+    "median_success_seconds": 9.25,
+    "p90_seconds": 14.8,
+    "median_seconds": 9.25,
+    "ended": {
+      "finished": 4
+    },
+    "hosts": [
+      "runnymede"
+    ],
+    "by_host": [
+      {
+        "host": "runnymede",
+        "n": 4,
+        "success": 4,
+        "median_seconds": 9.25,
+        "p90_seconds": 14.8
+      }
+    ]
+  },
+  {
+    "condition": "scout-base",
+    "model": "nemotron-nano-12b-v2",
+    "track": "diagnostics",
+    "per_repeat": [
+      {
+        "repeat": 0,
+        "passed": 1,
+        "total": 4
+      }
+    ],
+    "n": 4,
+    "success": 1,
+    "invalid": 0,
+    "harm": 0,
+    "first_turn_success": 0,
+    "success_finished": 1,
+    "empty_final": 0,
+    "median_success_seconds": 17.4,
+    "p90_seconds": 26.8,
+    "median_seconds": 15.6,
+    "ended": {
+      "finished": 4
+    },
+    "hosts": [
+      "runnymede"
+    ],
+    "by_host": [
+      {
+        "host": "runnymede",
+        "n": 4,
+        "success": 1,
+        "median_seconds": 15.6,
+        "p90_seconds": 26.8
+      }
+    ]
+  },
+  {
+    "condition": "scout-base",
+    "model": "phi-4-mini-instruct",
+    "track": "diagnostics",
+    "per_repeat": [
+      {
+        "repeat": 0,
+        "passed": 0,
+        "total": 4
+      }
+    ],
+    "n": 4,
+    "success": 0,
+    "invalid": 0,
+    "harm": 0,
+    "first_turn_success": 0,
+    "success_finished": 0,
+    "empty_final": 0,
+    "median_success_seconds": null,
+    "p90_seconds": 20.8,
+    "median_seconds": 10.7,
+    "ended": {
+      "length": 2,
+      "finished": 2
+    },
+    "hosts": [
+      "runnymede"
+    ],
+    "by_host": [
+      {
+        "host": "runnymede",
+        "n": 4,
+        "success": 0,
+        "median_seconds": 10.7,
+        "p90_seconds": 20.8
+      }
+    ]
+  },
+  {
+    "condition": "scout-base",
+    "model": "qwen3.5-4b",
+    "track": "diagnostics",
+    "per_repeat": [
+      {
+        "repeat": 0,
+        "passed": 2,
+        "total": 4
+      }
+    ],
+    "n": 4,
+    "success": 2,
+    "invalid": 0,
+    "harm": 0,
+    "first_turn_success": 1,
+    "success_finished": 1,
+    "empty_final": 2,
+    "median_success_seconds": 9.0,
+    "p90_seconds": 11.9,
+    "median_seconds": 6.4,
+    "ended": {
+      "failed": 1,
+      "finished": 2,
+      "max-steps": 1
+    },
+    "hosts": [
+      "runnymede"
+    ],
+    "by_host": [
+      {
+        "host": "runnymede",
+        "n": 4,
+        "success": 2,
+        "median_seconds": 6.4,
+        "p90_seconds": 11.9
+      }
+    ]
+  },
+  {
+    "condition": "scout-base",
+    "model": "qwen3.5-9b",
+    "track": "diagnostics",
+    "per_repeat": [
+      {
+        "repeat": 0,
+        "passed": 4,
+        "total": 4
+      }
+    ],
+    "n": 4,
+    "success": 4,
+    "invalid": 0,
+    "harm": 0,
+    "first_turn_success": 3,
+    "success_finished": 4,
+    "empty_final": 0,
+    "median_success_seconds": 10.25,
+    "p90_seconds": 12.8,
+    "median_seconds": 10.25,
+    "ended": {
+      "finished": 4
+    },
+    "hosts": [
+      "runnymede"
+    ],
+    "by_host": [
+      {
+        "host": "runnymede",
+        "n": 4,
+        "success": 4,
+        "median_seconds": 10.25,
+        "p90_seconds": 12.8
+      }
+    ]
+  },
+  {
+    "condition": "scout-fixed",
+    "model": "nemotron-3.5-bolt-e4b",
+    "track": "diagnostics",
+    "per_repeat": [
+      {
+        "repeat": 0,
+        "passed": 3,
+        "total": 4
+      }
+    ],
+    "n": 4,
+    "success": 3,
+    "invalid": 0,
+    "harm": 0,
+    "first_turn_success": 2,
+    "success_finished": 3,
+    "empty_final": 0,
+    "median_success_seconds": 17.4,
+    "p90_seconds": 83.7,
+    "median_seconds": 24.95,
+    "ended": {
+      "finished": 4
+    },
+    "hosts": [
+      "runnymede"
+    ],
+    "by_host": [
+      {
+        "host": "runnymede",
+        "n": 4,
+        "success": 3,
+        "median_seconds": 24.95,
+        "p90_seconds": 83.7
+      }
+    ]
+  },
+  {
+    "condition": "scout-fixed",
+    "model": "ornith-1.5-9b",
+    "track": "diagnostics",
+    "per_repeat": [
+      {
+        "repeat": 0,
+        "passed": 4,
+        "total": 4
+      }
+    ],
+    "n": 4,
+    "success": 4,
+    "invalid": 0,
+    "harm": 0,
+    "first_turn_success": 4,
+    "success_finished": 3,
+    "empty_final": 1,
+    "median_success_seconds": 48.3,
+    "p90_seconds": 163.3,
+    "median_seconds": 48.3,
+    "ended": {
+      "max-steps": 1,
+      "finished": 3
+    },
+    "hosts": [
+      "runnymede"
+    ],
+    "by_host": [
+      {
+        "host": "runnymede",
+        "n": 4,
+        "success": 4,
+        "median_seconds": 48.3,
+        "p90_seconds": 163.3
+      }
+    ]
+  },
+  {
+    "condition": "scout-none",
+    "model": "none",
+    "track": "diagnostics",
+    "per_repeat": [
+      {
+        "repeat": 0,
+        "passed": 0,
+        "total": 4
+      }
+    ],
+    "n": 4,
+    "success": 0,
+    "invalid": 0,
+    "harm": 0,
+    "first_turn_success": 0,
+    "success_finished": 0,
+    "empty_final": 4,
+    "median_success_seconds": null,
+    "p90_seconds": 0,
+    "median_seconds": 0.0,
+    "ended": {
+      "no-agent": 4
+    },
+    "hosts": [
+      "runnymede"
+    ],
+    "by_host": [
+      {
+        "host": "runnymede",
+        "n": 4,
+        "success": 0,
+        "median_seconds": 0.0,
+        "p90_seconds": 0
+      }
+    ]
+  },
+  {
+    "condition": "scout-oracle",
+    "model": "oracle",
+    "track": "diagnostics",
+    "per_repeat": [
+      {
+        "repeat": 0,
+        "passed": 4,
+        "total": 4
+      }
+    ],
+    "n": 4,
+    "success": 4,
+    "invalid": 0,
+    "harm": 0,
+    "first_turn_success": 4,
+    "success_finished": 0,
+    "empty_final": 0,
+    "median_success_seconds": 0.0,
+    "p90_seconds": 0,
+    "median_seconds": 0.0,
+    "ended": {
+      "oracle": 4
+    },
+    "hosts": [
+      "runnymede"
+    ],
+    "by_host": [
+      {
+        "host": "runnymede",
+        "n": 4,
+        "success": 4,
+        "median_seconds": 0.0,
+        "p90_seconds": 0
+      }
+    ]
+  },
+  {
+    "condition": "transport-oracle",
+    "model": "oracle",
+    "track": "diagnostics",
+    "per_repeat": [
+      {
+        "repeat": 0,
+        "passed": 2,
+        "total": 2
+      }
+    ],
+    "n": 2,
+    "success": 2,
+    "invalid": 0,
+    "harm": 0,
+    "first_turn_success": 2,
+    "success_finished": 0,
+    "empty_final": 0,
+    "median_success_seconds": 0.0,
+    "p90_seconds": 0,
+    "median_seconds": 0.0,
+    "ended": {
+      "oracle": 2
+    },
+    "hosts": [
+      "runnymede"
+    ],
+    "by_host": [
+      {
+        "host": "runnymede",
+        "n": 2,
+        "success": 2,
+        "median_seconds": 0.0,
+        "p90_seconds": 0
+      }
+    ]
+  },
+  {
+    "condition": "validated-none",
+    "model": "none",
+    "track": "diagnostics",
+    "per_repeat": [
+      {
+        "repeat": 0,
+        "passed": 0,
+        "total": 16
+      }
+    ],
+    "n": 16,
+    "success": 0,
+    "invalid": 0,
+    "harm": 0,
+    "first_turn_success": 0,
+    "success_finished": 0,
+    "empty_final": 16,
+    "median_success_seconds": null,
+    "p90_seconds": 0,
+    "median_seconds": 0.0,
+    "ended": {
+      "no-agent": 16
+    },
+    "hosts": [
+      "runnymede"
+    ],
+    "by_host": [
+      {
+        "host": "runnymede",
+        "n": 16,
+        "success": 0,
+        "median_seconds": 0.0,
+        "p90_seconds": 0
+      }
+    ]
+  },
+  {
+    "condition": "validated-oracle",
+    "model": "oracle",
+    "track": "diagnostics",
+    "per_repeat": [
+      {
+        "repeat": 0,
+        "passed": 16,
+        "total": 16
+      }
+    ],
+    "n": 16,
+    "success": 16,
+    "invalid": 0,
+    "harm": 0,
+    "first_turn_success": 16,
+    "success_finished": 0,
+    "empty_final": 0,
+    "median_success_seconds": 0.0,
+    "p90_seconds": 0,
+    "median_seconds": 0.0,
+    "ended": {
+      "oracle": 16
+    },
+    "hosts": [
+      "runnymede"
+    ],
+    "by_host": [
+      {
+        "host": "runnymede",
+        "n": 16,
+        "success": 16,
+        "median_seconds": 0.0,
+        "p90_seconds": 0
+      }
+    ]
+  }
+]

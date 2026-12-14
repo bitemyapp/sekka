@@ -1,0 +1,38 @@
+{
+  "short_cold": {
+    "n": 5,
+    "ttft_ms": 123.08007501997054,
+    "prompt_tokens": 57,
+    "prompt_n_evaluated": 57,
+    "completion_tokens": 256,
+    "decode_tps": 97.92679376924454,
+    "prefill_tps": 723.3318951295652
+  },
+  "short_reuse": {
+    "n": 5,
+    "ttft_ms": 86.22351702069864,
+    "prompt_tokens": 57,
+    "prompt_n_evaluated": 5,
+    "completion_tokens": 256,
+    "decode_tps": 97.52041905480151,
+    "prefill_tps": 118.5227326601242
+  },
+  "long_cold": {
+    "n": 3,
+    "ttft_ms": 10029.522065015044,
+    "prompt_tokens": 23909,
+    "prompt_n_evaluated": 23909,
+    "completion_tokens": 16,
+    "decode_tps": 64.51890403888339,
+    "prefill_tps": 2398.3591367512104
+  },
+  "long_reuse": {
+    "n": 3,
+    "ttft_ms": 262.3852539691143,
+    "prompt_tokens": 23913,
+    "prompt_n_evaluated": 9,
+    "completion_tokens": 16,
+    "decode_tps": 74.10042089039065,
+    "prefill_tps": 44.435228248955774
+  }
+}

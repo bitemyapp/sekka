@@ -7,11 +7,26 @@ use std::path::{Path, PathBuf};
 /// The most of a skill that enters the context.
 const MAX_SKILL_BYTES: usize = 48 * 1024;
 
+/// First-party Sekka and Aizome skills compiled in as a fallback when no
+/// on-disk copy is found in `$TASUKE_SKILLS_DIRS`, `<prefix>/share/tasuke/skills`,
+/// or `$XDG_DATA_DIRS/tasuke/skills`. On-disk copies always take precedence.
+const BUILTIN_SKILLS: &[(&str, &str)] = &[
+    ("aizome-apps", include_str!("../../../skills/aizome-apps/SKILL.md")),
+    ("aizome-computer-use", include_str!("../../../skills/aizome-computer-use/SKILL.md")),
+    ("aizome-desktop", include_str!("../../../skills/aizome-desktop/SKILL.md")),
+    ("aizome-settings", include_str!("../../../skills/aizome-settings/SKILL.md")),
+    ("sekka-basics", include_str!("../../../skills/sekka-basics/SKILL.md")),
+    ("sekka-checkup", include_str!("../../../skills/sekka-checkup/SKILL.md")),
+    ("sekka-maintenance", include_str!("../../../skills/sekka-maintenance/SKILL.md")),
+    ("sekka-troubleshooting", include_str!("../../../skills/sekka-troubleshooting/SKILL.md")),
+];
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Skill {
     pub name: String,
     pub description: String,
     pub path: PathBuf,
+    builtin: Option<&'static str>,
 }
 
 /// The skills found, by name; the first directory listed wins a name.
@@ -21,13 +36,16 @@ pub struct Skills {
 }
 
 impl Skills {
-    /// The directories in `$TASUKE_SKILLS_DIRS` (colon-separated), else [`Skills::default_dirs`].
+    /// The directories in `$TASUKE_SKILLS_DIRS` (colon-separated), else
+    /// [`Skills::default_dirs`] with compiled-in first-party skills as fallback.
     pub fn discover() -> Skills {
-        let dirs: Vec<PathBuf> = match std::env::var_os("TASUKE_SKILLS_DIRS").filter(|v| !v.is_empty()) {
-            Some(v) => std::env::split_paths(&v).collect(),
-            None => Skills::default_dirs(),
-        };
-        Skills::discover_in(&dirs)
+        match std::env::var_os("TASUKE_SKILLS_DIRS").filter(|v| !v.is_empty()) {
+            Some(v) => {
+                let dirs: Vec<PathBuf> = std::env::split_paths(&v).collect();
+                Skills::discover_in(&dirs)
+            }
+            None => Skills::discover_in_with_builtins(&Skills::default_dirs()),
+        }
     }
 
     /// The installed share directory beside the executable
@@ -60,7 +78,7 @@ impl Skills {
                     let text = std::fs::read_to_string(&file).ok()?;
                     let fallback = e.file_name().to_string_lossy().into_owned();
                     let (name, description) = front_matter(&text, &fallback)?;
-                    Some(Skill { name, description, path: file })
+                    Some(Skill { name, description, path: file, builtin: None })
                 })
                 .collect();
             found.sort_by(|a, b| a.name.cmp(&b.name));
@@ -68,6 +86,25 @@ impl Skills {
                 if !skills.iter().any(|k| k.name == s.name) {
                     skills.push(s);
                 }
+            }
+        }
+        skills.sort_by(|a, b| a.name.cmp(&b.name));
+        Skills { skills }
+    }
+
+    /// Discover skills from `dirs` (first directory wins), then fill in any
+    /// first-party built-in skills not already present on disk.
+    pub fn discover_in_with_builtins(dirs: &[PathBuf]) -> Skills {
+        let mut skills = Skills::discover_in(dirs).skills;
+        for &(fallback, raw) in BUILTIN_SKILLS {
+            let Some((name, description)) = front_matter(raw, fallback) else { continue };
+            if !skills.iter().any(|k| k.name == name) {
+                skills.push(Skill {
+                    name,
+                    description,
+                    path: PathBuf::from(format!("builtin://{fallback}/SKILL.md")),
+                    builtin: Some(raw),
+                });
             }
         }
         skills.sort_by(|a, b| a.name.cmp(&b.name));
@@ -93,7 +130,10 @@ impl Skills {
             let names: Vec<&str> = self.skills.iter().map(|s| s.name.as_str()).collect();
             return Err(format!("there is no skill named {name:?}; the skills are: {}", names.join(", ")));
         };
-        let text = std::fs::read_to_string(&skill.path).map_err(|e| format!("{}: {e}", skill.path.display()))?;
+        let text = match skill.builtin {
+            Some(raw) => raw.to_owned(),
+            None => std::fs::read_to_string(&skill.path).map_err(|e| format!("{}: {e}", skill.path.display()))?,
+        };
         let mut body = strip_front_matter(&text).trim_start().to_owned();
         if body.len() > MAX_SKILL_BYTES {
             let mut cut = MAX_SKILL_BYTES;
@@ -317,10 +357,35 @@ mod tests {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../skills");
         let skills = Skills::discover_in(std::slice::from_ref(&dir));
         assert!(!skills.index().is_empty(), "no skills in {}", dir.display());
+        let builtins = Skills::discover_in_with_builtins(&[]);
         for s in skills.index() {
             assert!(!s.description.is_empty(), "{}", s.name);
             assert!(!s.description.starts_with('>'), "{}", s.name);
             assert!(skills.load(&s.name).unwrap().len() > 100, "{}", s.name);
+            assert!(
+                builtins.get(&s.name).is_some(),
+                "skill {} exists on disk but is missing from BUILTIN_SKILLS",
+                s.name
+            );
         }
+    }
+
+    #[test]
+    fn builtin_skills_supply_fallback_and_disk_overrides() {
+        let builtins = Skills::discover_in_with_builtins(&[]);
+        assert!(builtins.get("aizome-settings").is_some());
+        let body = builtins.load("aizome-settings").unwrap();
+        assert!(body.contains("settings.toml"), "{body}");
+        assert!(body.contains("aizomectl reload-config"), "{body}");
+
+        let (root, dirs) = fixture(&[(
+            "override",
+            &[("aizome-settings", "---\nname: aizome-settings\ndescription: Custom override.\n---\nCustom body.")],
+        )]);
+        let merged = Skills::discover_in_with_builtins(&dirs);
+        assert_eq!(merged.get("aizome-settings").unwrap().description, "Custom override.");
+        assert_eq!(merged.load("aizome-settings").unwrap(), "Custom body.");
+        assert!(merged.get("aizome-desktop").is_some());
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

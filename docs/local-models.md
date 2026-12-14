@@ -1,5 +1,7 @@
 # Open models on a local GPU
 
+[The November 11 small-model and memory study](agent-evals/small-models-2026-11.md) expands the candidates, including NVIDIA and Nous, and measures context, KV and micro-batch limits. Its hardware thresholds supersede the earlier unreserved “fits in 8 GiB” shorthand; historical task scores below retain their original conditions.
+
 Which runtimes serve open models fastest on a Sekka workstation, and which models are worth running there for agent work. Measured on runnymede: an RTX 5090 (32 GB, SM120), a Ryzen 7 9800X3D, 60 GB of RAM, NixOS (Sekka), NVIDIA driver 615.78 with CUDA 13.4, in November 2026. How well the models do as agents is in [agent-evals](agent-evals/README.md).
 
 `nix/local-models.nix` builds llama.cpp and `sekka-model-server`; `tests/agent-evals/models.toml` pins every model by revision and file:
@@ -66,7 +68,7 @@ Candidates were chosen in November 2026 from model cards, the Hugging Face API (
 | Holo4-35B-A3B | Q4_K_M (21.3) + mmproj | 3B / 35B MoE (computer use) | yes | Apache-2.0 | OSWorld 80.8 |
 | Holo4-27B | Q4_K_M (16.9) + mmproj | 27B dense (computer use) | yes | CC-BY-NC-4.0 | OSWorld 85.2 |
 
-Left out: models too large for 32 GB at a useful precision (DeepSeek-V4-Flash, GLM-5.3-Flash, Qwen3.5-122B, Nemotron 3 Super, Qwen3.8-Flash-Next), older or weaker agents (Devstral Small 2, GLM-4.7-Flash, Laguna XS 2.1, OpenCUA, UI-TARS-1.5), and Ollama, which ignores `tool_choice`.
+Left out: models too large for 32 GB at a useful precision (DeepSeek-V4-Flash, GLM-5.3-Flash, Qwen3.5-122B, Nemotron 3 Super, Qwen3.8-Flash-Next), candidates not included in that initial round (Devstral Small 2, GLM-4.7-Flash, Laguna XS 2.1, OpenCUA, UI-TARS-1.5), and Ollama, which ignores `tool_choice`.
 
 ## Measured speed of each model
 

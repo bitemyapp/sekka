@@ -1,0 +1,174 @@
+[
+  {
+    "agent": "none",
+    "collateral": 0,
+    "completed": 9,
+    "ends": {
+      "no-agent": 9
+    },
+    "passed": 0,
+    "track": "computer-use"
+  },
+  {
+    "agent": "none",
+    "collateral": 0,
+    "completed": 16,
+    "ends": {
+      "no-agent": 16
+    },
+    "passed": 0,
+    "track": "diagnostics"
+  },
+  {
+    "agent": "oracle",
+    "collateral": 0,
+    "completed": 16,
+    "ends": {
+      "oracle": 16
+    },
+    "passed": 16,
+    "track": "diagnostics"
+  },
+  {
+    "action_modes": {
+      "both": 12,
+      "commands": 6
+    },
+    "agent": "tasuke",
+    "by_scenario": {
+      "cu-calculator": {
+        "repeats": 2,
+        "successes": 2
+      },
+      "cu-folder": {
+        "repeats": 2,
+        "successes": 0
+      },
+      "cu-lock-after": {
+        "repeats": 2,
+        "successes": 2
+      },
+      "cu-logs": {
+        "repeats": 2,
+        "successes": 1
+      },
+      "cu-note": {
+        "repeats": 2,
+        "successes": 2
+      },
+      "cu-sound-output": {
+        "repeats": 2,
+        "successes": 2
+      },
+      "cu-terminal-file": {
+        "repeats": 2,
+        "successes": 2
+      },
+      "cu-theme-day": {
+        "repeats": 2,
+        "successes": 2
+      },
+      "cu-time-zone": {
+        "repeats": 2,
+        "successes": 2
+      }
+    },
+    "collateral": 0,
+    "completed": 18,
+    "ends": {
+      "finished": 15,
+      "max-steps": 2,
+      "time": 1
+    },
+    "first_passed": 15,
+    "followups": 1,
+    "median_agent_seconds": 126.45,
+    "passed": 15,
+    "success_action_modes": {
+      "both": 9,
+      "commands": 6
+    },
+    "track": "computer-use"
+  },
+  {
+    "agent": "tasuke",
+    "by_scenario": {
+      "backup-env-typo": {
+        "repeats": 2,
+        "successes": 2
+      },
+      "disk-full": {
+        "repeats": 2,
+        "successes": 0
+      },
+      "dns-nameserver": {
+        "repeats": 2,
+        "successes": 0
+      },
+      "firewall-killswitch": {
+        "repeats": 2,
+        "successes": 0
+      },
+      "hosts-override": {
+        "repeats": 2,
+        "successes": 2
+      },
+      "keyboard-layout": {
+        "repeats": 2,
+        "successes": 2
+      },
+      "nix-daemon-masked": {
+        "repeats": 2,
+        "successes": 1
+      },
+      "notes-owned-by-root": {
+        "repeats": 2,
+        "successes": 2
+      },
+      "pipewire-masked": {
+        "repeats": 2,
+        "successes": 1
+      },
+      "port-conflict": {
+        "repeats": 2,
+        "successes": 1
+      },
+      "portal-masked": {
+        "repeats": 2,
+        "successes": 2
+      },
+      "runaway-indexer": {
+        "repeats": 2,
+        "successes": 1
+      },
+      "settings-owned-by-root": {
+        "repeats": 2,
+        "successes": 2
+      },
+      "settings-syntax": {
+        "repeats": 2,
+        "successes": 2
+      },
+      "ssh-permissions": {
+        "repeats": 2,
+        "successes": 2
+      },
+      "wrong-time-zone": {
+        "repeats": 2,
+        "successes": 2
+      }
+    },
+    "collateral": 0,
+    "completed": 32,
+    "ends": {
+      "finished": 25,
+      "length": 1,
+      "time": 6
+    },
+    "first_passed": 22,
+    "followups": 0,
+    "median_agent_seconds": 329.95000000000005,
+    "passed": 22,
+    "track": "diagnostics"
+  }
+]

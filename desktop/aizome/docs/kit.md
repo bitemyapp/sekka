@@ -83,7 +83,7 @@ What `launched` and `update` act with:
 
 | | |
 |---|---|
-| `open_window(WindowSpec) -> WindowKey` | `WindowSpec::new(title).size(w, h).min_size(..).max_size(..).resizable(b)`, `.dialog(parent)`, `.utility()`, `.foreign_parent(handle)` (over another program's window, by the handle it exported: a portal dialog's `wayland:<handle>`), `WindowSpec::layer(LayerOptions, w, h)`, `WindowSpec::lock(output)`. Sizes are the content's: where the kit draws the menu bar in the window (no Aizome shell), the bar comes on top. |
+| `open_window(WindowSpec) -> WindowKey` | `WindowSpec::new(title).size(w, h).min_size(..).max_size(..).resizable(b)`, `.dialog(parent)`, `.utility()`, `.foreign_parent(handle)` (over another program's window, by the handle it exported: a portal dialog's `wayland:<handle>`), `WindowSpec::layer(LayerOptions, w, h)`, `WindowSpec::lock(output)`, `.kind(WindowKind::Popup { parent, anchor, placement, grab })` (a popup of the program's own against a rectangle of one of its windows, its content `view(key)`: the shell's systray panels). Sizes are the content's: where the kit draws the menu bar in the window (no Aizome shell), the bar comes on top. A popup opened with `grab` closes at a press outside it, in another app or anywhere else in this one (what opened it included), and when a menu opens elsewhere in the app; the program hears `close_requested` for it before anything the press itself sends, so a button that toggles it can tell that its own press closed it. |
 | `close_window(key)`, `set_title(key, t)`, `request_size`, `minimise`, `set_fullscreen(key, on)`, `activate(key)`, `windows()`, `key_window()` | `activate` brings a window forward (a one-instance app hearing its second launch); `key_window` is the window with the keyboard (or the last that had it), the one a document app's menu commands are for. |
 | `show_window(key)`, `hide_window(key)`, `prepare_window(key, scale) -> bool` | A window opened hidden (`.hidden()` on its `WindowSpec`) or hidden since isn't viewed, its widgets' ticks wait and its focus leaves it (coming back when it shows); shown, it's as it was. `prepare_window` draws a hidden window ahead of its next showing at the scale it'll show at: laid out at once, drawn offscreen at idle in bands of about a millisecond, again when asked, when its focus moves or the theme changes. Shown at that size and scale, its first frame copies the pictures in and draws only what changed since, rather than rasterising all of it (the shell's palette: see `ahead.rs`). The pictures hold the window's pixels while it's hidden. |
 | `spawn(\|\| msg)` | Work on the kit's thread pool; its result comes back as a message. |
@@ -95,7 +95,7 @@ What `launched` and `update` act with:
 | `element_rect(window, name)` | Where the element given `.id(name)` is in a window, as last laid out (to put something by it without a press: the shell's panels asked for over its socket). |
 | `theme() -> &Theme`, `quit()` | |
 | `show_context_menu(window, at, Menu)` | A menu at a point. |
-| `show_menu(window, anchor_rect, Menu, MenuStyle)` | A menu anchored to any rectangle of any window (the shell's bar menus). |
+| `show_menu(window, anchor_rect, Menu, MenuStyle)` | A menu anchored to any rectangle of any window (the shell's bar menus). One menu is open at a time: one opening closes another (and dismisses a popover, and a popup of the program's own that holds a grab), and a press outside it closes it, in whichever of the app's windows it lands (the compositor closes menus for a press in another app only). |
 | `show_sheet(parent) -> WindowKey` | A sheet over a window: its content is `view(key)`; close it with `close_window`. |
 | `alert(window, Alert)` | Title, message, buttons; Return and Escape press the default and cancel ones. |
 | `open_panel(window, FileDialog, \|paths\| msg)`, `save_panel(…)` | File panels. |
@@ -134,7 +134,7 @@ when the weight is written in the code, so that zero fails to build), and points
 | `container(el)` | `.padding`, `.fill(Tone::Chrome)`, `.border(Edge::Line)`, `.edges(Edge::BevelLo, Sides::BOTTOM)`, `.bevel()` (the top highlight), `.floating()` (raised, `bevel_lo` edge and the hard shadow), `.center()`, `.align_x/.align_y`, `.clip()`. |
 | `scroll(el)` | `.horizontal()`, `.both()`. Momentum from touchpads, thin overlay bars that show while it moves and drag, Page Up/Down, Home/End, the arrows (when it has the focus, or nothing does). A control focused out of sight is scrolled into view. |
 | `split(a, b)` | A divider to drag; `.vertical()`, `.ratio(r)`, `.first_size(p)`, `.min_sizes(a, b)`, `.on_resize(f)`. |
-| `sidebar_layout(sidebar, content)` | Settings' and Files' layout: a 200pt `sunk` sidebar (draggable) beside the content. Fill it with `caption("System")` and `sidebar_item(Icon::Wifi, "Network", selected).on_press(msg).detail("3")`. |
+| `sidebar_layout(sidebar, content)` | Settings' and Files' layout: a 200pt `sunk` sidebar (draggable) beside the content. Fill it with `caption("System")` and `sidebar_item(Icon::Wifi, "Network", selected).on_press(msg).detail("3")`. `.mark(role)` puts a small square of that colour before the label, for a row that has something for the person. |
 | `spacer()`, `space(p)`, `divider()` | A stretch along a row or column; a fixed gap; a 1pt rule (`.vertical()`, `.engraved()`). |
 
 ### Text and pictures
@@ -288,7 +288,7 @@ a `bevel_lo` bottom): compact pop-ups, `button(..).toolbar()`,
 
 | | |
 |---|---|
-| `popover(anchor, content, open).on_dismiss(msg)` | Content in a floating popup under the anchor (raised, the hard shadow) while `open`; a click elsewhere or Escape sends `on_dismiss`. It takes the keyboard (Tab moves within it), resizes with its content, and follows its anchor when that moves. |
+| `popover(anchor, content, open).on_dismiss(msg)` | Content in a floating popup under the anchor (raised, the hard shadow) while `open`, or over it with `.above()` (for what sits at a window's foot); a click elsewhere (in any of the app's windows, or another app's) or Escape sends `on_dismiss`, and so does a menu opening; a click on the anchor is the program's (a toggle). It takes the keyboard (Tab moves within it), resizes with its content, and follows its anchor when that moves. |
 | `context_menu(el, Menu)` | The menu on a right click (or ⌃-click). |
 | `tooltip(el, "text")` (or `.tooltip(..)`) | After the pointer rests 650 ms. |
 | `mouse_area(el)` | `.on_press`, `.on_release`, `.on_double_click`, `.on_right_click(\|at\| ..)`, `.on_hover(\|in\| ..)`, `.on_move`, `.on_drag(\|DragEvent\| ..)`, `.on_drop(\|Dropped { urls, text, .. }\| ..)` (files and text from other programs, and this program's own drags out), `.drag_out(\|\| DragSource)` (pressed and moved four points, it goes out as the desktop's drag; `on_drag` hears no more of that press), `.cursor(c)`. |
@@ -434,6 +434,9 @@ elsewhere), the press is over and the next one starts afresh.
 - Menus' shortcuts come before the focused widget: ❖ (Super) is the command
   key. With nothing focused, keys go to what's under the pointer (a scroll
   view pages).
+- `cx.focus("name")` focuses what has `.id("name")`, now or once it shows.
+  When the same update's view has that name somewhere else (another page
+  with a field of the same name), the focus goes there.
 
 ## Menus
 

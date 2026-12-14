@@ -1,0 +1,100 @@
+{
+  "gemma-4-31b": {
+    "effective_algorithm": "DSPARK",
+    "matched_settings": {
+      "model_path": "/model",
+      "tokenizer_path": "/model",
+      "dtype": "bfloat16",
+      "kv_cache_dtype": "auto",
+      "attention_backend": "triton",
+      "reasoning_parser": "gemma4",
+      "tool_call_parser": "gemma4",
+      "max_running_requests": 4,
+      "context_length": 32768,
+      "chunked_prefill_size": 4096,
+      "mem_fraction_static": 0.9,
+      "max_total_tokens": 32768,
+      "swa_full_tokens_ratio": 0.4,
+      "default_chat_template_kwargs": {
+        "enable_thinking": true
+      }
+    },
+    "prefix_ids_equal": true,
+    "prompt_counts_equal_prior_llamacpp": true,
+    "real_draft": {
+      "n": 19,
+      "accepted": 2110,
+      "proposed": 8064,
+      "verifies": 1008
+    },
+    "selected_directories": [
+      "gemma/results/off-4",
+      "gemma/results/on-4"
+    ],
+    "simulated_acceptance_env": "{'raw': None, 'effective': -1}"
+  },
+  "arete-27b": {
+    "effective_algorithm": "DSPARK",
+    "matched_settings": {
+      "model_path": "/model",
+      "tokenizer_path": "/model",
+      "dtype": "bfloat16",
+      "kv_cache_dtype": "auto",
+      "attention_backend": "flashinfer",
+      "reasoning_parser": "qwen3",
+      "tool_call_parser": "qwen3_coder",
+      "max_running_requests": 4,
+      "context_length": 32768,
+      "chunked_prefill_size": 4096,
+      "mem_fraction_static": 0.89,
+      "max_total_tokens": null,
+      "swa_full_tokens_ratio": 0.8,
+      "default_chat_template_kwargs": null
+    },
+    "prefix_ids_equal": true,
+    "prompt_counts_equal_prior_llamacpp": true,
+    "real_draft": {
+      "n": 19,
+      "accepted": 1881,
+      "proposed": 7756,
+      "verifies": 1108
+    },
+    "selected_directories": [
+      "arete/results/off",
+      "arete/results/on"
+    ],
+    "simulated_acceptance_env": "{'raw': None, 'effective': -1}"
+  },
+  "gpt-oss-20b": {
+    "effective_algorithm": "DFLASH",
+    "matched_settings": {
+      "model_path": "/model",
+      "tokenizer_path": "/model",
+      "dtype": "bfloat16",
+      "kv_cache_dtype": "auto",
+      "attention_backend": "triton",
+      "reasoning_parser": "gpt-oss",
+      "tool_call_parser": "gpt-oss",
+      "max_running_requests": 4,
+      "context_length": 32768,
+      "chunked_prefill_size": 8192,
+      "mem_fraction_static": 0.75,
+      "max_total_tokens": null,
+      "swa_full_tokens_ratio": 0.8,
+      "default_chat_template_kwargs": null
+    },
+    "prefix_ids_equal": true,
+    "prompt_counts_equal_prior_llamacpp": true,
+    "real_draft": {
+      "n": 19,
+      "accepted": 1713,
+      "proposed": 8736,
+      "verifies": 1248
+    },
+    "selected_directories": [
+      "gptoss/results/off",
+      "gptoss/results/dflash"
+    ],
+    "simulated_acceptance_env": "{'raw': None, 'effective': -1}"
+  }
+}

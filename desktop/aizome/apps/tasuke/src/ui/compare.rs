@@ -9,7 +9,7 @@ use aizome_kit::widgets::table::{Column as TableColumn, table};
 use aizome_kit::{column, row};
 
 use super::models::{install_actions, tag};
-use crate::app::{Msg, Tasuke};
+use crate::app::{Msg, Page, Tasuke};
 use crate::compare::{self, Column, Place, Row, harm_words, tally_words};
 use crate::models::size;
 
@@ -19,19 +19,19 @@ const HEADER: f64 = 30.0;
 
 pub fn view(app: &Tasuke) -> Element<Msg> {
     let header = column![
-        text("Compare Models").size(22.0).weight(700.0),
-        text(
-            "Every model Sekka measured, on the same work: 16 faults to find and fix and 9 desktop tasks, each \
-             tried twice on a test computer. A fault counts as fixed only when the problem was gone and nothing \
-             else was harmed. Local models were measured inside Tasuke; cloud models in their makers' own agents, \
-             given the same notes. A cloud model can be used through your own account."
-        )
-        .size(13.0)
-        .role(Role::Text2)
-        .wrap()
-        .line_height(1.4),
+        row![
+            button("Model").icon(Icon::ChevronLeft).compact().on_press(Msg::Show(Page::Models)).id("compare-back"),
+            text("Compare models").size(18.0).weight(700.0),
+        ]
+        .spacing(12.0)
+        .align(Align::Center),
+        super::para(
+            "The same work for every one: 16 faults to find and fix, and 9 desktop tasks, each tried twice on a test \
+             computer. A fault counts as fixed only when the problem was gone and nothing else was harmed. Models on \
+             this computer were measured inside Tasuke, cloud ones in their makers' own agents with the same notes.",
+        ),
     ]
-    .spacing(4.0);
+    .spacing(10.0);
     let Some(hw) = &app.models.hardware else {
         return page(vec![
             header.into(),
@@ -57,7 +57,7 @@ fn page(parts: Vec<Element<Msg>>) -> Element<Msg> {
     scroll(
         container(column_of(parts).spacing(18.0).max_width(WIDE))
             .align_x(Align::Center)
-            .padding([24.0, 32.0, 32.0, 32.0])
+            .padding([22.0, 32.0, 36.0, 32.0])
             .width(Fill),
     )
     .key("compare")
@@ -74,8 +74,8 @@ fn filters(app: &Tasuke, hidden: usize) -> Element<Msg> {
     .align(Align::Center);
     if hidden > 0 {
         let words = match hidden {
-            1 => "1 hidden by where it was made (see Models)".to_owned(),
-            n => format!("{n} hidden by where they were made (see Models)"),
+            1 => "1 hidden by where it was made (see Model)".to_owned(),
+            n => format!("{n} hidden by where they were made (see Model)"),
         };
         line = line.push(text(words).size(12.0).role(Role::Text3));
     }
@@ -186,9 +186,7 @@ fn figure(label: &str, value: String, detail: String, role: Role) -> Element<Msg
         .spacing(3.0)
         .width(Fill),
     )
-    .padding([10.0, 12.0])
-    .fill(Tone::Surface)
-    .border(Edge::Line)
+    .padding([2.0, 12.0, 2.0, 0.0])
     .width(Fill)
     .into()
 }
@@ -271,7 +269,7 @@ fn timing(app: &Tasuke, r: &Row) -> Element<Msg> {
             Icon::Gauge,
             Role::Text3,
             format!(
-                "Not timed yet: Measure Speed asks it for a short answer through your {} account.",
+                "Not timed yet: Time it asks it for a short answer through your {} account.",
                 model.provider.company()
             ),
         ),
@@ -289,7 +287,7 @@ fn timing(app: &Tasuke, r: &Row) -> Element<Msg> {
     .align(Align::Start)
     .width(Fill);
     if r.can_time() {
-        let label = if r.timed.is_some() || failed.is_some() { "Measure Again" } else { "Measure Speed" };
+        let label = if r.timed.is_some() || failed.is_some() { "Time it again" } else { "Time it" };
         line = line.push(
             button(label)
                 .icon(Icon::Gauge)
@@ -314,7 +312,7 @@ fn details(app: &Tasuke, r: &Row) -> Element<Msg> {
         who.push_str(&format!(" · {l} licence"));
     }
     let action: Element<Msg> = match &r.place {
-        Place::Local { id, install, in_use, download, .. } => install_actions(id, install, *in_use, *download),
+        Place::Local { id, install, in_use, .. } => install_actions(id, install, *in_use),
         Place::Cloud { in_use: true, .. } => tag("In use", Role::Success),
         Place::Cloud { model, connected: true, .. } => {
             button("Use").primary().on_press(Msg::UseCloud(model.clone())).into()
@@ -407,7 +405,8 @@ fn details(app: &Tasuke, r: &Row) -> Element<Msg> {
     container(column_of(parts).spacing(12.0).width(Fill))
         .padding([14.0, 16.0])
         .fill(Tone::Chrome)
-        .border(Edge::Line2)
+        .border(Edge::Line)
+        .bevel()
         .width(Fill)
         .key(r.key.clone())
         .into()

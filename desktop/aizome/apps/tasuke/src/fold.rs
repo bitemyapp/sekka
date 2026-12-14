@@ -53,9 +53,14 @@ impl Headline {
         }
     }
 
-    /// The targets, as the line shows them after the words.
+    /// The targets, as the line shows them after the words (first two plus "+N more").
     pub fn summary(&self) -> String {
-        self.targets.join(" · ")
+        match self.targets.len() {
+            0 => String::new(),
+            1 => self.targets[0].clone(),
+            2 => format!("{} · {}", self.targets[0], self.targets[1]),
+            n => format!("{} · {} · +{} more", self.targets[0], self.targets[1], n - 2),
+        }
     }
 }
 

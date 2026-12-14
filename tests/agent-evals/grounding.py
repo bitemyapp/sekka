@@ -9,6 +9,7 @@ norm1000 or norm1), for models.toml's `coords`.
 
 import argparse
 import base64
+import hashlib
 import json
 import re
 import sys
@@ -37,14 +38,30 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("model")
     ap.add_argument("--base-url", default="http://127.0.0.1:8080/v1")
+    ap.add_argument("--max-tokens", type=int, default=4096)
+    ap.add_argument("--param", action="append", default=[], metavar="KEY=JSON",
+                    help="explicit serving-mode parameter, for example chat_template_kwargs")
+    ap.add_argument("--response-out", type=Path, help="save the raw response even if coordinates are absent")
     a = ap.parse_args()
+    if a.max_tokens < 1:
+        ap.error("max-tokens must be positive")
+    params = {"max_tokens": a.max_tokens, "temperature": 0.0}
+    for value in a.param:
+        try:
+            key, raw = value.split("=", 1)
+            params[key] = json.loads(raw)
+        except (ValueError, json.JSONDecodeError):
+            ap.error("--param must be KEY=JSON")
     png = SHOT.read_bytes()
     ask = ("This screenshot is 1440 × 900 pixels. Give the pixel coordinates of the center of each of these, as "
            "JSON with integer pixel values, like {\"clock\": [x, y], ...}:\n"
            + "\n".join(f"- {k}: {d}" for k, (d, _) in TARGETS.items()))
     content = [{"type": "text", "text": ask},
                {"type": "image_url", "image_url": {"url": "data:image/png;base64," + base64.b64encode(png).decode()}}]
-    r = Client(a.base_url, a.model).chat([{"role": "user", "content": content}], max_tokens=4096, temperature=0.0)
+    r = Client(a.base_url, a.model).chat([{"role": "user", "content": content}], **params)
+    provenance = {"params": params, "image_sha256": hashlib.sha256(png).hexdigest()}
+    if a.response_out:
+        a.response_out.write_text(json.dumps({**provenance, "response": r}, indent=2) + "\n")
     text = r["choices"][0]["message"].get("content") or ""
     found = {}
     for k in TARGETS:
@@ -59,7 +76,8 @@ def main():
                for k, (_, t) in TARGETS.items() if k in found]
         scores[name] = sum(err) / len(err)
     best = min(scores, key=scores.get)
-    print(json.dumps({"answer": found, "mean_error_px": {k: round(v) for k, v in scores.items()}, "coords": best}))
+    print(json.dumps({"answer": found, "mean_error_px": {k: round(v) for k, v in scores.items()},
+                      "coords": best, **provenance}))
 
 
 if __name__ == "__main__":

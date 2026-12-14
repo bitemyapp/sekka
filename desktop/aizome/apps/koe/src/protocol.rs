@@ -34,6 +34,7 @@ pub struct Request {
 pub enum RequestCommand {
     Control(Action),
     Vocabulary(VocabularyRequest),
+    Capture(CaptureRequest),
 }
 
 impl Request {
@@ -42,6 +43,9 @@ impl Request {
     }
     pub fn vocabulary(request: VocabularyRequest) -> Self {
         Self { command: RequestCommand::Vocabulary(request), version: VERSION }
+    }
+    pub fn capture(request: CaptureRequest) -> Self {
+        Self { command: RequestCommand::Capture(request), version: VERSION }
     }
     pub fn action(&self) -> Option<Action> {
         match self.command {
@@ -52,6 +56,12 @@ impl Request {
     pub fn vocabulary_command(&self) -> Option<&VocabularyRequest> {
         match &self.command {
             RequestCommand::Vocabulary(request) => Some(request),
+            _ => None,
+        }
+    }
+    pub fn capture_command(&self) -> Option<&CaptureRequest> {
+        match &self.command {
+            RequestCommand::Capture(request) => Some(request),
             _ => None,
         }
     }
@@ -66,6 +76,12 @@ enum VocabularyAction {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum CaptureAction {
+    Capture,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged, deny_unknown_fields)]
 enum WireRequest {
     Vocabulary {
@@ -74,12 +90,20 @@ enum WireRequest {
         version: u32,
         vocabulary: VocabularyRequest,
     },
+    Capture {
+        action: CaptureAction,
+        #[serde(default = "version")]
+        version: u32,
+        capture: CaptureRequest,
+    },
     Control {
         action: Action,
         #[serde(default = "version")]
         version: u32,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         vocabulary: Option<()>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        capture: Option<()>,
     },
 }
 fn version() -> u32 {
@@ -92,18 +116,68 @@ impl From<WireRequest> for Request {
             WireRequest::Vocabulary { vocabulary, version, .. } => {
                 Self { version, command: RequestCommand::Vocabulary(vocabulary) }
             }
+            WireRequest::Capture { capture, version, .. } => {
+                Self { version, command: RequestCommand::Capture(capture) }
+            }
         }
     }
 }
 impl From<Request> for WireRequest {
     fn from(request: Request) -> Self {
         match request.command {
-            RequestCommand::Control(action) => Self::Control { action, version: request.version, vocabulary: None },
+            RequestCommand::Control(action) => {
+                Self::Control { action, version: request.version, vocabulary: None, capture: None }
+            }
             RequestCommand::Vocabulary(vocabulary) => {
                 Self::Vocabulary { action: VocabularyAction::Vocabulary, version: request.version, vocabulary }
             }
+            RequestCommand::Capture(capture) => {
+                Self::Capture { action: CaptureAction::Capture, version: request.version, capture }
+            }
         }
     }
+}
+
+/// Assistant speech capture sink: uses Koe's resident recognizer and vocabulary
+/// without touching the clipboard, focused window, `last`, or notifications.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "command", rename_all = "kebab-case", deny_unknown_fields)]
+pub enum CaptureRequest {
+    Start {
+        token: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        silence_seconds: Option<f32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_seconds: Option<u64>,
+    },
+    Stop {
+        token: String,
+    },
+    Poll {
+        token: String,
+    },
+    Cancel {
+        token: String,
+    },
+    /// Transcribe a caller-owned 16 kHz mono signed-16-bit PCM file directly.
+    TranscribePcm {
+        token: String,
+        path: std::path::PathBuf,
+        /// Optional per-utterance Whisper prompt hint (e.g. wake-word names like `"Tasuke"`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prompt: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CaptureReply {
+    pub done: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -190,6 +264,9 @@ pub struct Status {
     /// Only explicit teaching sessions retain audio for review in memory.
     #[serde(default)]
     pub teaching: bool,
+    /// True while an assistant consumer (such as Tasuke voice mode) owns capture.
+    #[serde(default)]
+    pub assistant_capture: bool,
     /// The resident model runs on a graphics card (else the processor).
     #[serde(default)]
     pub gpu: bool,
@@ -206,10 +283,12 @@ pub struct Response {
     pub error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub vocabulary: Option<VocabularyReply>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub capture: Option<CaptureReply>,
 }
 impl Response {
     pub fn status(status: Status) -> Self {
-        Self { version: VERSION, ok: true, status, text: None, error: None, vocabulary: None }
+        Self { version: VERSION, ok: true, status, text: None, error: None, vocabulary: None, capture: None }
     }
 }
 
@@ -227,10 +306,28 @@ mod request_tests {
             serde_json::from_value::<Request>(vocabulary).unwrap().command,
             RequestCommand::Vocabulary(VocabularyRequest::Library)
         ));
+        let capture =
+            serde_json::json!({"action":"capture","version":1,"capture":{"command":"start","token":"tasuke-1"}});
+        assert_eq!(
+            serde_json::to_value(Request::capture(CaptureRequest::Start {
+                token: "tasuke-1".into(),
+                silence_seconds: None,
+                max_seconds: None,
+            }))
+            .unwrap(),
+            capture
+        );
+        assert!(matches!(
+            serde_json::from_value::<Request>(capture).unwrap().command,
+            RequestCommand::Capture(CaptureRequest::Start { .. })
+        ));
         for invalid in [
             serde_json::json!({"action":"vocabulary"}),
             serde_json::json!({"action":"vocabulary","vocabulary":null}),
+            serde_json::json!({"action":"capture"}),
+            serde_json::json!({"action":"capture","capture":null}),
             serde_json::json!({"action":"status","vocabulary":{"command":"library"}}),
+            serde_json::json!({"action":"status","capture":{"command":"poll","token":"x"}}),
             serde_json::json!({"action":"status","unexpected":true}),
         ] {
             assert!(serde_json::from_value::<Request>(invalid).is_err());

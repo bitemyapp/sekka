@@ -1,0 +1,2077 @@
+{
+  "model": "hermes-4-14b",
+  "started": 1794466705.7911468,
+  "requests": [
+    {
+      "body": {
+        "model": "hermes-4-14b",
+        "messages": [
+          {
+            "role": "system",
+            "content": "You are a tool-using assistant. Use the available tools when asked."
+          },
+          {
+            "role": "user",
+            "content": "Call run_command once with command 'printf hello' and purpose 'Check the tool interface'. Do not answer in prose."
+          }
+        ],
+        "tools": [
+          {
+            "type": "function",
+            "function": {
+              "name": "run_command",
+              "description": "Run a shell command.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "command": {
+                    "type": "string"
+                  },
+                  "purpose": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "command",
+                  "purpose"
+                ]
+              }
+            }
+          }
+        ],
+        "temperature": 0,
+        "seed": 29,
+        "min_p": 0,
+        "max_tokens": 512,
+        "verbose": true,
+        "cache_prompt": false,
+        "stream": false,
+        "stream_options": {
+          "include_usage": true
+        }
+      },
+      "response": {
+        "choices": [
+          {
+            "finish_reason": "tool_calls",
+            "index": 0,
+            "message": {
+              "role": "assistant",
+              "content": "",
+              "tool_calls": [
+                {
+                  "type": "function",
+                  "function": {
+                    "name": "run_command",
+                    "arguments": "{\"command\": \"printf hello\", \"purpose\": \"Check the tool interface\"}"
+                  },
+                  "id": "GxYO3XIbaMxxKvNC2amVP1pb8FtEtBcx"
+                }
+              ]
+            }
+          }
+        ],
+        "created": 1794466706,
+        "model": "hermes-4-14b",
+        "system_fingerprint": "b11960-8642541",
+        "object": "chat.completion",
+        "usage": {
+          "completion_tokens": 30,
+          "prompt_tokens": 203,
+          "total_tokens": 233,
+          "prompt_tokens_details": {
+            "cached_tokens": 0
+          }
+        },
+        "id": "chatcmpl-Az8N1XIOZfSCS33BPX9K90kpltALCJQk",
+        "__verbose": {
+          "index": 0,
+          "content": "<tool_call>\n{\"name\": \"run_command\", \"arguments\": {\"command\": \"printf hello\", \"purpose\": \"Check the tool interface\"}}\n</tool_call>",
+          "tokens": [],
+          "id_slot": 1,
+          "stop": true,
+          "model": "hermes-4-14b",
+          "tokens_predicted": 30,
+          "tokens_evaluated": 203,
+          "generation_settings": {
+            "seed": 29,
+            "temperature": 0.0,
+            "dynatemp_range": 0.0,
+            "dynatemp_exponent": 1.0,
+            "top_k": 40,
+            "top_p": 0.949999988079071,
+            "min_p": 0.0,
+            "top_n_sigma": -1.0,
+            "xtc_probability": 0.0,
+            "xtc_threshold": 0.10000000149011612,
+            "typical_p": 1.0,
+            "repeat_last_n": 64,
+            "repeat_penalty": 1.0,
+            "presence_penalty": 0.0,
+            "frequency_penalty": 0.0,
+            "dry_multiplier": 0.0,
+            "dry_base": 1.75,
+            "dry_allowed_length": 2,
+            "dry_penalty_last_n": 64,
+            "dry_sequence_breakers": [
+              "\n",
+              ":",
+              "\"",
+              "*"
+            ],
+            "mirostat": 0,
+            "mirostat_tau": 5.0,
+            "mirostat_eta": 0.10000000149011612,
+            "adaptive_target": -1.0,
+            "adaptive_decay": 0.8999999761581421,
+            "stop": [],
+            "max_tokens": 512,
+            "n_predict": 512,
+            "n_keep": 0,
+            "n_discard": 0,
+            "ignore_eos": false,
+            "stream": false,
+            "logit_bias": [],
+            "n_probs": 0,
+            "min_keep": 0,
+            "grammar": "char ::= [^\"\\\\\\x7F\\x00-\\x1F] | [\\\\] ([\"\\\\bfnrt] | \"u\" [0-9a-fA-F]{4})\njson-array ::= \"[\" space (\"]\" | json-value (space \",\" space json-value)* space \"]\")\njson-bool ::= \"true\" | \"false\"\njson-null ::= \"null\"\njson-number ::= \"-\"? (\"0\" | [1-9] [0-9]*) (\".\" [0-9]+)? ((\"e\" | \"E\") [+-]? [0-9]+)?\njson-object ::= \"{\" space (\"}\" | json-string space \":\" space json-value (space \",\" space json-string space \":\" space json-value)* space \"}\")\njson-string ::= \"\\\"\" ( [^\"\\\\] | \"\\\\\" ( [\"\\\\/ bfnrt] | \"u\" [0-9a-fA-F]{4} ) )* \"\\\"\"\njson-value ::= json-object | json-array | json-string | json-number | json-bool | json-null\nroot ::= tool-call | tool-calls\nspace ::= | \" \" | \"\\n\"{1,2} [ \\t]{0,20}\nstring ::= \"\\\"\" char* \"\\\"\"\ntool-0 ::= \"{\" space \"\\\"name\\\"\" space \":\" space (\"\\\"\" \"run_command\" \"\\\"\") space \",\" space \"\\\"arguments\\\"\" space \":\" space tool-0-schema space \"}\"\ntool-0-schema ::= \"{\" space tool-0-schema-command-kv \",\" space tool-0-schema-purpose-kv space \"}\"\ntool-0-schema-command-kv ::= \"\\\"command\\\"\" space \":\" space string\ntool-0-schema-purpose-kv ::= \"\\\"purpose\\\"\" space \":\" space string\ntool-call ::= \"<tool_call>\\n\" space (tool-0) (space \",\" space (tool-0))* space \"</tool_call>\"\ntool-calls ::= (tool-call? space)+\n",
+            "grammar_lazy": true,
+            "grammar_triggers": [
+              {
+                "type": 1,
+                "value": "<tool_call>\n"
+              }
+            ],
+            "preserved_tokens": [
+              151657,
+              151658
+            ],
+            "chat_format": "peg-native",
+            "reasoning_format": "deepseek",
+            "reasoning_in_content": false,
+            "generation_prompt": "<|im_start|>assistant\n",
+            "samplers": [
+              "penalties",
+              "dry",
+              "top_n_sigma",
+              "top_k",
+              "typ_p",
+              "top_p",
+              "min_p",
+              "xtc",
+              "temperature"
+            ],
+            "speculative.types": "none",
+            "timings_per_token": false,
+            "post_sampling_probs": false,
+            "backend_sampling": false,
+            "lora": []
+          },
+          "prompt": "<|im_start|>system\nYou are a tool-using assistant. Use the available tools when asked.\n\n# Tools\n\nYou are a function calling AI model. You may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"run_command\", \"description\": \"Run a shell command.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"command\": {\"type\": \"string\"}, \"purpose\": {\"type\": \"string\"}}, \"required\": [\"command\", \"purpose\"]}}}\n</tools>\n\nFor each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:\n<tool_call>\n{\"name\": \"<function-name>\", \"arguments\": <args-json-object>}\n</tool_call><|im_end|>\n<|im_start|>user\nCall run_command once with command 'printf hello' and purpose 'Check the tool interface'. Do not answer in prose.<|im_end|>\n<|im_start|>assistant\n",
+          "has_new_line": true,
+          "truncated": false,
+          "stop_type": "eos",
+          "stopping_word": "",
+          "tokens_cached": 232,
+          "timings": {
+            "cache_n": 0,
+            "prompt_n": 203,
+            "prompt_ms": 72.554,
+            "prompt_per_token_ms": 0.3574088669950739,
+            "prompt_per_second": 2797.9160349532763,
+            "predicted_n": 30,
+            "predicted_ms": 359.091,
+            "predicted_per_token_ms": 12.38244827586207,
+            "predicted_per_second": 80.75947322544981
+          }
+        },
+        "timings": {
+          "cache_n": 0,
+          "prompt_n": 203,
+          "prompt_ms": 72.554,
+          "prompt_per_token_ms": 0.3574088669950739,
+          "prompt_per_second": 2797.9160349532763,
+          "predicted_n": 30,
+          "predicted_ms": 359.091,
+          "predicted_per_token_ms": 12.38244827586207,
+          "predicted_per_second": 80.75947322544981
+        }
+      }
+    },
+    {
+      "body": {
+        "model": "hermes-4-14b",
+        "messages": [
+          {
+            "role": "system",
+            "content": "You are a tool-using assistant. Use the available tools when asked."
+          },
+          {
+            "role": "user",
+            "content": "Call run_command once with command 'printf hello' and purpose 'Check the tool interface'. Do not answer in prose."
+          }
+        ],
+        "tools": [
+          {
+            "type": "function",
+            "function": {
+              "name": "run_command",
+              "description": "Run a shell command.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "command": {
+                    "type": "string"
+                  },
+                  "purpose": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "command",
+                  "purpose"
+                ]
+              }
+            }
+          }
+        ],
+        "temperature": 0,
+        "seed": 29,
+        "min_p": 0,
+        "max_tokens": 512,
+        "verbose": true,
+        "cache_prompt": false,
+        "stream": true,
+        "stream_options": {
+          "include_usage": true
+        }
+      },
+      "response": [
+        {
+          "choices": [
+            {
+              "finish_reason": null,
+              "index": 0,
+              "delta": {
+                "role": "assistant",
+                "content": null
+              }
+            }
+          ],
+          "created": 1794466706,
+          "id": "chatcmpl-uFSl21LnuLy76sMX01whhkIigItUBBzE",
+          "model": "hermes-4-14b",
+          "system_fingerprint": "b11960-8642541",
+          "object": "chat.completion.chunk"
+        },
+        {
+          "choices": [
+            {
+              "finish_reason": null,
+              "index": 0,
+              "delta": {
+                "tool_calls": [
+                  {
+                    "index": 0,
+                    "id": "F8qQb7Tu7nxRDSRHY9jHOGvoeewmLFHe",
+                    "type": "function",
+                    "function": {
+                      "name": "run_command",
+                      "arguments": "{"
+                    }
+                  }
+                ]
+              }
+            }
+          ],
+          "created": 1794466706,
+          "id": "chatcmpl-uFSl21LnuLy76sMX01whhkIigItUBBzE",
+          "model": "hermes-4-14b",
+          "system_fingerprint": "b11960-8642541",
+          "object": "chat.completion.chunk"
+        },
+        {
+          "choices": [
+            {
+              "finish_reason": null,
+              "index": 0,
+              "delta": {
+                "tool_calls": [
+                  {
+                    "index": 0,
+                    "function": {
+                      "arguments": "\""
+                    }
+                  }
+                ]
+              }
+            }
+          ],
+          "created": 1794466706,
+          "id": "chatcmpl-uFSl21LnuLy76sMX01whhkIigItUBBzE",
+          "model": "hermes-4-14b",
+          "system_fingerprint": "b11960-8642541",
+          "object": "chat.completion.chunk"
+        },
+        {
+          "choices": [
+            {
+              "finish_reason": null,
+              "index": 0,
+              "delta": {
+                "tool_calls": [
+                  {
+                    "index": 0,
+                    "function": {
+                      "arguments": "command"
+                    }
+                  }
+                ]
+              }
+            }
+          ],
+          "created": 1794466706,
+          "id": "chatcmpl-uFSl21LnuLy76sMX01whhkIigItUBBzE",
+          "model": "hermes-4-14b",
+          "system_fingerprint": "b11960-8642541",
+          "object": "chat.completion.chunk"
+        },
+        {
+          "choices": [
+            {
+              "finish_reason": null,
+              "index": 0,
+              "delta": {
+                "tool_calls": [
+                  {
+                    "index": 0,
+                    "function": {
+                      "arguments": "\":"
+                    }
+                  }
+                ]
+              }
+            }
+          ],
+          "created": 1794466706,
+          "id": "chatcmpl-uFSl21LnuLy76sMX01whhkIigItUBBzE",
+          "model": "hermes-4-14b",
+          "system_fingerprint": "b11960-8642541",
+          "object": "chat.completion.chunk"
+        },
+        {
+          "choices": [
+            {
+              "finish_reason": null,
+              "index": 0,
+              "delta": {
+                "tool_calls": [
+                  {
+                    "index": 0,
+                    "function": {
+                      "arguments": " \""
+                    }
+                  }
+                ]
+              }
+            }
+          ],
+          "created": 1794466706,
+          "id": "chatcmpl-uFSl21LnuLy76sMX01whhkIigItUBBzE",
+          "model": "hermes-4-14b",
+          "system_fingerprint": "b11960-8642541",
+          "object": "chat.completion.chunk"
+        },
+        {
+          "choices": [
+            {
+              "finish_reason": null,
+              "index": 0,
+              "delta": {
+                "tool_calls": [
+                  {
+                    "index": 0,
+                    "function": {
+                      "arguments": "printf"
+                    }
+                  }
+                ]
+              }
+            }
+          ],
+          "created": 1794466706,
+          "id": "chatcmpl-uFSl21LnuLy76sMX01whhkIigItUBBzE",
+          "model": "hermes-4-14b",
+          "system_fingerprint": "b11960-8642541",
+          "object": "chat.completion.chunk"
+        },
+        {
+          "choices": [
+            {
+              "finish_reason": null,
+              "index": 0,
+              "delta": {
+                "tool_calls": [
+                  {
+                    "index": 0,
+                    "function": {
+                      "arguments": " hello"
+                    }
+                  }
+                ]
+              }
+            }
+          ],
+          "created": 1794466706,
+          "id": "chatcmpl-uFSl21LnuLy76sMX01whhkIigItUBBzE",
+          "model": "hermes-4-14b",
+          "system_fingerprint": "b11960-8642541",
+          "object": "chat.completion.chunk"
+        },
+        {
+          "choices": [
+            {
+              "finish_reason": null,
+              "index": 0,
+              "delta": {
+                "tool_calls": [
+                  {
+                    "index": 0,
+                    "function": {
+                      "arguments": "\","
+                    }
+                  }
+                ]
+              }
+            }
+          ],
+          "created": 1794466706,
+          "id": "chatcmpl-uFSl21LnuLy76sMX01whhkIigItUBBzE",
+          "model": "hermes-4-14b",
+          "system_fingerprint": "b11960-8642541",
+          "object": "chat.completion.chunk"
+        },
+        {
+          "choices": [
+            {
+              "finish_reason": null,
+              "index": 0,
+              "delta": {
+                "tool_calls": [
+                  {
+                    "index": 0,
+                    "function": {
+                      "arguments": " \""
+                    }
+                  }
+                ]
+              }
+            }
+          ],
+          "created": 1794466706,
+          "id": "chatcmpl-uFSl21LnuLy76sMX01whhkIigItUBBzE",
+          "model": "hermes-4-14b",
+          "system_fingerprint": "b11960-8642541",
+          "object": "chat.completion.chunk"
+        },
+        {
+          "choices": [
+            {
+              "finish_reason": null,
+              "index": 0,
+              "delta": {
+                "tool_calls": [
+                  {
+                    "index": 0,
+                    "function": {
+                      "arguments": "purpose"
+                    }
+                  }
+                ]
+              }
+            }
+          ],
+          "created": 1794466706,
+          "id": "chatcmpl-uFSl21LnuLy76sMX01whhkIigItUBBzE",
+          "model": "hermes-4-14b",
+          "system_fingerprint": "b11960-8642541",
+          "object": "chat.completion.chunk"
+        },
+        {
+          "choices": [
+            {
+              "finish_reason": null,
+              "index": 0,
+              "delta": {
+                "tool_calls": [
+                  {
+                    "index": 0,
+                    "function": {
+                      "arguments": "\":"
+                    }
+                  }
+                ]
+              }
+            }
+          ],
+          "created": 1794466706,
+          "id": "chatcmpl-uFSl21LnuLy76sMX01whhkIigItUBBzE",
+          "model": "hermes-4-14b",
+          "system_fingerprint": "b11960-8642541",
+          "object": "chat.completion.chunk"
+        },
+        {
+          "choices": [
+            {
+              "finish_reason": null,
+              "index": 0,
+              "delta": {
+                "tool_calls": [
+                  {
+                    "index": 0,
+                    "function": {
+                      "arguments": " \""
+                    }
+                  }
+                ]
+              }
+            }
+          ],
+          "created": 1794466706,
+          "id": "chatcmpl-uFSl21LnuLy76sMX01whhkIigItUBBzE",
+          "model": "hermes-4-14b",
+          "system_fingerprint": "b11960-8642541",
+          "object": "chat.completion.chunk"
+        },
+        {
+          "choices": [
+            {
+              "finish_reason": null,
+              "index": 0,
+              "delta": {
+                "tool_calls": [
+                  {
+                    "index": 0,
+                    "function": {
+                      "arguments": "Check"
+                    }
+                  }
+                ]
+              }
+            }
+          ],
+          "created": 1794466706,
+          "id": "chatcmpl-uFSl21LnuLy76sMX01whhkIigItUBBzE",
+          "model": "hermes-4-14b",
+          "system_fingerprint": "b11960-8642541",
+          "object": "chat.completion.chunk"
+        },
+        {
+          "choices": [
+            {
+              "finish_reason": null,
+              "index": 0,
+              "delta": {
+                "tool_calls": [
+                  {
+                    "index": 0,
+                    "function": {
+                      "arguments": " the"
+                    }
+                  }
+                ]
+              }
+            }
+          ],
+          "created": 1794466706,
+          "id": "chatcmpl-uFSl21LnuLy76sMX01whhkIigItUBBzE",
+          "model": "hermes-4-14b",
+          "system_fingerprint": "b11960-8642541",
+          "object": "chat.completion.chunk"
+        },
+        {
+          "choices": [
+            {
+              "finish_reason": null,
+              "index": 0,
+              "delta": {
+                "tool_calls": [
+                  {
+                    "index": 0,
+                    "function": {
+                      "arguments": " tool"
+                    }
+                  }
+                ]
+              }
+            }
+          ],
+          "created": 1794466706,
+          "id": "chatcmpl-uFSl21LnuLy76sMX01whhkIigItUBBzE",
+          "model": "hermes-4-14b",
+          "system_fingerprint": "b11960-8642541",
+          "object": "chat.completion.chunk"
+        },
+        {
+          "choices": [
+            {
+              "finish_reason": null,
+              "index": 0,
+              "delta": {
+                "tool_calls": [
+                  {
+                    "index": 0,
+                    "function": {
+                      "arguments": " interface"
+                    }
+                  }
+                ]
+              }
+            }
+          ],
+          "created": 1794466706,
+          "id": "chatcmpl-uFSl21LnuLy76sMX01whhkIigItUBBzE",
+          "model": "hermes-4-14b",
+          "system_fingerprint": "b11960-8642541",
+          "object": "chat.completion.chunk"
+        },
+        {
+          "choices": [
+            {
+              "finish_reason": null,
+              "index": 0,
+              "delta": {
+                "tool_calls": [
+                  {
+                    "index": 0,
+                    "function": {
+                      "arguments": "\"}"
+                    }
+                  }
+                ]
+              }
+            }
+          ],
+          "created": 1794466706,
+          "id": "chatcmpl-uFSl21LnuLy76sMX01whhkIigItUBBzE",
+          "model": "hermes-4-14b",
+          "system_fingerprint": "b11960-8642541",
+          "object": "chat.completion.chunk"
+        },
+        {
+          "choices": [
+            {
+              "finish_reason": "tool_calls",
+              "index": 0,
+              "delta": {}
+            }
+          ],
+          "created": 1794466706,
+          "id": "chatcmpl-uFSl21LnuLy76sMX01whhkIigItUBBzE",
+          "model": "hermes-4-14b",
+          "system_fingerprint": "b11960-8642541",
+          "object": "chat.completion.chunk",
+          "__verbose": {
+            "index": 0,
+            "content": "",
+            "tokens": [],
+            "id_slot": 1,
+            "stop": true,
+            "model": "hermes-4-14b",
+            "tokens_predicted": 30,
+            "tokens_evaluated": 203,
+            "generation_settings": {
+              "seed": 29,
+              "temperature": 0.0,
+              "dynatemp_range": 0.0,
+              "dynatemp_exponent": 1.0,
+              "top_k": 40,
+              "top_p": 0.949999988079071,
+              "min_p": 0.0,
+              "top_n_sigma": -1.0,
+              "xtc_probability": 0.0,
+              "xtc_threshold": 0.10000000149011612,
+              "typical_p": 1.0,
+              "repeat_last_n": 64,
+              "repeat_penalty": 1.0,
+              "presence_penalty": 0.0,
+              "frequency_penalty": 0.0,
+              "dry_multiplier": 0.0,
+              "dry_base": 1.75,
+              "dry_allowed_length": 2,
+              "dry_penalty_last_n": 64,
+              "dry_sequence_breakers": [
+                "\n",
+                ":",
+                "\"",
+                "*"
+              ],
+              "mirostat": 0,
+              "mirostat_tau": 5.0,
+              "mirostat_eta": 0.10000000149011612,
+              "adaptive_target": -1.0,
+              "adaptive_decay": 0.8999999761581421,
+              "stop": [],
+              "max_tokens": 512,
+              "n_predict": 512,
+              "n_keep": 0,
+              "n_discard": 0,
+              "ignore_eos": false,
+              "stream": true,
+              "logit_bias": [],
+              "n_probs": 0,
+              "min_keep": 0,
+              "grammar": "char ::= [^\"\\\\\\x7F\\x00-\\x1F] | [\\\\] ([\"\\\\bfnrt] | \"u\" [0-9a-fA-F]{4})\njson-array ::= \"[\" space (\"]\" | json-value (space \",\" space json-value)* space \"]\")\njson-bool ::= \"true\" | \"false\"\njson-null ::= \"null\"\njson-number ::= \"-\"? (\"0\" | [1-9] [0-9]*) (\".\" [0-9]+)? ((\"e\" | \"E\") [+-]? [0-9]+)?\njson-object ::= \"{\" space (\"}\" | json-string space \":\" space json-value (space \",\" space json-string space \":\" space json-value)* space \"}\")\njson-string ::= \"\\\"\" ( [^\"\\\\] | \"\\\\\" ( [\"\\\\/ bfnrt] | \"u\" [0-9a-fA-F]{4} ) )* \"\\\"\"\njson-value ::= json-object | json-array | json-string | json-number | json-bool | json-null\nroot ::= tool-call | tool-calls\nspace ::= | \" \" | \"\\n\"{1,2} [ \\t]{0,20}\nstring ::= \"\\\"\" char* \"\\\"\"\ntool-0 ::= \"{\" space \"\\\"name\\\"\" space \":\" space (\"\\\"\" \"run_command\" \"\\\"\") space \",\" space \"\\\"arguments\\\"\" space \":\" space tool-0-schema space \"}\"\ntool-0-schema ::= \"{\" space tool-0-schema-command-kv \",\" space tool-0-schema-purpose-kv space \"}\"\ntool-0-schema-command-kv ::= \"\\\"command\\\"\" space \":\" space string\ntool-0-schema-purpose-kv ::= \"\\\"purpose\\\"\" space \":\" space string\ntool-call ::= \"<tool_call>\\n\" space (tool-0) (space \",\" space (tool-0))* space \"</tool_call>\"\ntool-calls ::= (tool-call? space)+\n",
+              "grammar_lazy": true,
+              "grammar_triggers": [
+                {
+                  "type": 1,
+                  "value": "<tool_call>\n"
+                }
+              ],
+              "preserved_tokens": [
+                151657,
+                151658
+              ],
+              "chat_format": "peg-native",
+              "reasoning_format": "deepseek",
+              "reasoning_in_content": false,
+              "generation_prompt": "<|im_start|>assistant\n",
+              "samplers": [
+                "penalties",
+                "dry",
+                "top_n_sigma",
+                "top_k",
+                "typ_p",
+                "top_p",
+                "min_p",
+                "xtc",
+                "temperature"
+              ],
+              "speculative.types": "none",
+              "timings_per_token": false,
+              "post_sampling_probs": false,
+              "backend_sampling": false,
+              "lora": []
+            },
+            "prompt": "<|im_start|>system\nYou are a tool-using assistant. Use the available tools when asked.\n\n# Tools\n\nYou are a function calling AI model. You may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"run_command\", \"description\": \"Run a shell command.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"command\": {\"type\": \"string\"}, \"purpose\": {\"type\": \"string\"}}, \"required\": [\"command\", \"purpose\"]}}}\n</tools>\n\nFor each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:\n<tool_call>\n{\"name\": \"<function-name>\", \"arguments\": <args-json-object>}\n</tool_call><|im_end|>\n<|im_start|>user\nCall run_command once with command 'printf hello' and purpose 'Check the tool interface'. Do not answer in prose.<|im_end|>\n<|im_start|>assistant\n",
+            "has_new_line": true,
+            "truncated": false,
+            "stop_type": "eos",
+            "stopping_word": "",
+            "tokens_cached": 232,
+            "timings": {
+              "cache_n": 0,
+              "prompt_n": 203,
+              "prompt_ms": 78.452,
+              "prompt_per_token_ms": 0.3864630541871921,
+              "prompt_per_second": 2587.5694692295924,
+              "predicted_n": 30,
+              "predicted_ms": 365.085,
+              "predicted_per_token_ms": 12.589137931034482,
+              "predicted_per_second": 79.43355656901818
+            }
+          }
+        },
+        {
+          "choices": [],
+          "created": 1794466706,
+          "id": "chatcmpl-uFSl21LnuLy76sMX01whhkIigItUBBzE",
+          "model": "hermes-4-14b",
+          "system_fingerprint": "b11960-8642541",
+          "object": "chat.completion.chunk",
+          "usage": {
+            "completion_tokens": 30,
+            "prompt_tokens": 203,
+            "total_tokens": 233,
+            "prompt_tokens_details": {
+              "cached_tokens": 0
+            }
+          },
+          "timings": {
+            "cache_n": 0,
+            "prompt_n": 203,
+            "prompt_ms": 78.452,
+            "prompt_per_token_ms": 0.3864630541871921,
+            "prompt_per_second": 2587.5694692295924,
+            "predicted_n": 30,
+            "predicted_ms": 365.085,
+            "predicted_per_token_ms": 12.589137931034482,
+            "predicted_per_second": 79.43355656901818
+          }
+        }
+      ]
+    },
+    {
+      "body": {
+        "model": "hermes-4-14b",
+        "messages": [
+          {
+            "role": "system",
+            "content": "You are a tool-using assistant. Use the available tools when asked."
+          },
+          {
+            "role": "user",
+            "content": "Call run_command twice in this response: first with command 'printf hello', then with command 'pwd'. Give each a short purpose. Do not answer in prose."
+          }
+        ],
+        "tools": [
+          {
+            "type": "function",
+            "function": {
+              "name": "run_command",
+              "description": "Run a shell command.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "command": {
+                    "type": "string"
+                  },
+                  "purpose": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "command",
+                  "purpose"
+                ]
+              }
+            }
+          }
+        ],
+        "temperature": 0,
+        "seed": 29,
+        "min_p": 0,
+        "max_tokens": 512,
+        "verbose": true,
+        "cache_prompt": false,
+        "stream": false,
+        "stream_options": {
+          "include_usage": true
+        }
+      },
+      "response": {
+        "choices": [
+          {
+            "finish_reason": "tool_calls",
+            "index": 0,
+            "message": {
+              "role": "assistant",
+              "content": "",
+              "tool_calls": [
+                {
+                  "type": "function",
+                  "function": {
+                    "name": "run_command",
+                    "arguments": "{\"command\": \"printf hello\", \"purpose\": \"Print 'hello' to the console\"}"
+                  },
+                  "id": "1Fk3NBHjpPEtyFXwRh1jYzM0fnIVUX5S"
+                },
+                {
+                  "type": "function",
+                  "function": {
+                    "name": "run_command",
+                    "arguments": "{\"command\": \"pwd\", \"purpose\": \"Print the current working directory\"}"
+                  },
+                  "id": "BQGDHhTNM8WrUtUldQu3u99rNfv8blus"
+                }
+              ]
+            }
+          }
+        ],
+        "created": 1794466707,
+        "model": "hermes-4-14b",
+        "system_fingerprint": "b11960-8642541",
+        "object": "chat.completion",
+        "usage": {
+          "completion_tokens": 63,
+          "prompt_tokens": 212,
+          "total_tokens": 275,
+          "prompt_tokens_details": {
+            "cached_tokens": 0
+          }
+        },
+        "id": "chatcmpl-Bozv05Kz6t52ypwz4G9d4wFyMdItXihA",
+        "__verbose": {
+          "index": 0,
+          "content": "<tool_call>\n{\"name\": \"run_command\", \"arguments\": {\"command\": \"printf hello\", \"purpose\": \"Print 'hello' to the console\"}}\n</tool_call>\n<tool_call>\n{\"name\": \"run_command\", \"arguments\": {\"command\": \"pwd\", \"purpose\": \"Print the current working directory\"}}\n</tool_call>",
+          "tokens": [],
+          "id_slot": 1,
+          "stop": true,
+          "model": "hermes-4-14b",
+          "tokens_predicted": 63,
+          "tokens_evaluated": 212,
+          "generation_settings": {
+            "seed": 29,
+            "temperature": 0.0,
+            "dynatemp_range": 0.0,
+            "dynatemp_exponent": 1.0,
+            "top_k": 40,
+            "top_p": 0.949999988079071,
+            "min_p": 0.0,
+            "top_n_sigma": -1.0,
+            "xtc_probability": 0.0,
+            "xtc_threshold": 0.10000000149011612,
+            "typical_p": 1.0,
+            "repeat_last_n": 64,
+            "repeat_penalty": 1.0,
+            "presence_penalty": 0.0,
+            "frequency_penalty": 0.0,
+            "dry_multiplier": 0.0,
+            "dry_base": 1.75,
+            "dry_allowed_length": 2,
+            "dry_penalty_last_n": 64,
+            "dry_sequence_breakers": [
+              "\n",
+              ":",
+              "\"",
+              "*"
+            ],
+            "mirostat": 0,
+            "mirostat_tau": 5.0,
+            "mirostat_eta": 0.10000000149011612,
+            "adaptive_target": -1.0,
+            "adaptive_decay": 0.8999999761581421,
+            "stop": [],
+            "max_tokens": 512,
+            "n_predict": 512,
+            "n_keep": 0,
+            "n_discard": 0,
+            "ignore_eos": false,
+            "stream": false,
+            "logit_bias": [],
+            "n_probs": 0,
+            "min_keep": 0,
+            "grammar": "char ::= [^\"\\\\\\x7F\\x00-\\x1F] | [\\\\] ([\"\\\\bfnrt] | \"u\" [0-9a-fA-F]{4})\njson-array ::= \"[\" space (\"]\" | json-value (space \",\" space json-value)* space \"]\")\njson-bool ::= \"true\" | \"false\"\njson-null ::= \"null\"\njson-number ::= \"-\"? (\"0\" | [1-9] [0-9]*) (\".\" [0-9]+)? ((\"e\" | \"E\") [+-]? [0-9]+)?\njson-object ::= \"{\" space (\"}\" | json-string space \":\" space json-value (space \",\" space json-string space \":\" space json-value)* space \"}\")\njson-string ::= \"\\\"\" ( [^\"\\\\] | \"\\\\\" ( [\"\\\\/ bfnrt] | \"u\" [0-9a-fA-F]{4} ) )* \"\\\"\"\njson-value ::= json-object | json-array | json-string | json-number | json-bool | json-null\nroot ::= tool-call | tool-calls\nspace ::= | \" \" | \"\\n\"{1,2} [ \\t]{0,20}\nstring ::= \"\\\"\" char* \"\\\"\"\ntool-0 ::= \"{\" space \"\\\"name\\\"\" space \":\" space (\"\\\"\" \"run_command\" \"\\\"\") space \",\" space \"\\\"arguments\\\"\" space \":\" space tool-0-schema space \"}\"\ntool-0-schema ::= \"{\" space tool-0-schema-command-kv \",\" space tool-0-schema-purpose-kv space \"}\"\ntool-0-schema-command-kv ::= \"\\\"command\\\"\" space \":\" space string\ntool-0-schema-purpose-kv ::= \"\\\"purpose\\\"\" space \":\" space string\ntool-call ::= \"<tool_call>\\n\" space (tool-0) (space \",\" space (tool-0))* space \"</tool_call>\"\ntool-calls ::= (tool-call? space)+\n",
+            "grammar_lazy": true,
+            "grammar_triggers": [
+              {
+                "type": 1,
+                "value": "<tool_call>\n"
+              }
+            ],
+            "preserved_tokens": [
+              151657,
+              151658
+            ],
+            "chat_format": "peg-native",
+            "reasoning_format": "deepseek",
+            "reasoning_in_content": false,
+            "generation_prompt": "<|im_start|>assistant\n",
+            "samplers": [
+              "penalties",
+              "dry",
+              "top_n_sigma",
+              "top_k",
+              "typ_p",
+              "top_p",
+              "min_p",
+              "xtc",
+              "temperature"
+            ],
+            "speculative.types": "none",
+            "timings_per_token": false,
+            "post_sampling_probs": false,
+            "backend_sampling": false,
+            "lora": []
+          },
+          "prompt": "<|im_start|>system\nYou are a tool-using assistant. Use the available tools when asked.\n\n# Tools\n\nYou are a function calling AI model. You may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"run_command\", \"description\": \"Run a shell command.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"command\": {\"type\": \"string\"}, \"purpose\": {\"type\": \"string\"}}, \"required\": [\"command\", \"purpose\"]}}}\n</tools>\n\nFor each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:\n<tool_call>\n{\"name\": \"<function-name>\", \"arguments\": <args-json-object>}\n</tool_call><|im_end|>\n<|im_start|>user\nCall run_command twice in this response: first with command 'printf hello', then with command 'pwd'. Give each a short purpose. Do not answer in prose.<|im_end|>\n<|im_start|>assistant\n",
+          "has_new_line": true,
+          "truncated": false,
+          "stop_type": "eos",
+          "stopping_word": "",
+          "tokens_cached": 274,
+          "timings": {
+            "cache_n": 0,
+            "prompt_n": 212,
+            "prompt_ms": 80.234,
+            "prompt_per_token_ms": 0.37846226415094336,
+            "prompt_per_second": 2642.271356282873,
+            "predicted_n": 63,
+            "predicted_ms": 780.223,
+            "predicted_per_token_ms": 12.58424193548387,
+            "predicted_per_second": 79.46446080159134
+          }
+        },
+        "timings": {
+          "cache_n": 0,
+          "prompt_n": 212,
+          "prompt_ms": 80.234,
+          "prompt_per_token_ms": 0.37846226415094336,
+          "prompt_per_second": 2642.271356282873,
+          "predicted_n": 63,
+          "predicted_ms": 780.223,
+          "predicted_per_token_ms": 12.58424193548387,
+          "predicted_per_second": 79.46446080159134
+        }
+      }
+    },
+    {
+      "body": {
+        "model": "hermes-4-14b",
+        "messages": [
+          {
+            "role": "system",
+            "content": "You are a tool-using assistant. Use the available tools when asked."
+          },
+          {
+            "role": "user",
+            "content": "Call run_command twice in this response: first with command 'printf hello', then with command 'pwd'. Give each a short purpose. Do not answer in prose."
+          }
+        ],
+        "tools": [
+          {
+            "type": "function",
+            "function": {
+              "name": "run_command",
+              "description": "Run a shell command.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "command": {
+                    "type": "string"
+                  },
+                  "purpose": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "command",
+                  "purpose"
+                ]
+              }
+            }
+          }
+        ],
+        "temperature": 0,
+        "seed": 29,
+        "min_p": 0,
+        "max_tokens": 512,
+        "verbose": true,
+        "cache_prompt": false,
+        "stream": true,
+        "stream_options": {
+          "include_usage": true
+        }
+      },
+      "response": [
+        {
+          "choices": [
+            {
+              "finish_reason": null,
+              "index": 0,
+              "delta": {
+                "role": "assistant",
+                "content": null
+              }
+            }
+          ],
+          "created": 1794466707,
+          "id": "chatcmpl-cQk554W8RZJMV0etQTXWJujoJZieq6Bt",
+          "model": "hermes-4-14b",
+          "system_fingerprint": "b11960-8642541",
+          "object": "chat.completion.chunk"
+        },
+        {
+          "choices": [
+            {
+              "finish_reason": null,
+              "index": 0,
+              "delta": {
+                "tool_calls": [
+                  {
+                    "index": 0,
+                    "id": "375hhPl0kUTaEHlVb4ttCqPepoutQ7uT",
+                    "type": "function",
+                    "function": {
+                      "name": "run_command",
+                      "arguments": "{"
+                    }
+                  }
+                ]
+              }
+            }
+          ],
+          "created": 1794466707,
+          "id": "chatcmpl-cQk554W8RZJMV0etQTXWJujoJZieq6Bt",
+          "model": "hermes-4-14b",
+          "system_fingerprint": "b11960-8642541",
+          "object": "chat.completion.chunk"
+        },
+        {
+          "choices": [
+            {
+              "finish_reason": null,
+              "index": 0,
+              "delta": {
+                "tool_calls": [
+                  {
+                    "index": 0,
+                    "function": {
+                      "arguments": "\""
+                    }
+                  }
+                ]
+              }
+            }
+          ],
+          "created": 1794466707,
+          "id": "chatcmpl-cQk554W8RZJMV0etQTXWJujoJZieq6Bt",
+          "model": "hermes-4-14b",
+          "system_fingerprint": "b11960-8642541",
+          "object": "chat.completion.chunk"
+        },
+        {
+          "choices": [
+            {
+              "finish_reason": null,
+              "index": 0,
+              "delta": {
+                "tool_calls": [
+                  {
+                    "index": 0,
+                    "function": {
+                      "arguments": "command"
+                    }
+                  }
+                ]
+              }
+            }
+          ],
+          "created": 1794466707,
+          "id": "chatcmpl-cQk554W8RZJMV0etQTXWJujoJZieq6Bt",
+          "model": "hermes-4-14b",
+          "system_fingerprint": "b11960-8642541",
+          "object": "chat.completion.chunk"
+        },
+        {
+          "choices": [
+            {
+              "finish_reason": null,
+              "index": 0,
+              "delta": {
+                "tool_calls": [
+                  {
+                    "index": 0,
+                    "function": {
+                      "arguments": "\":"
+                    }
+                  }
+                ]
+              }
+            }
+          ],
+          "created": 1794466707,
+          "id": "chatcmpl-cQk554W8RZJMV0etQTXWJujoJZieq6Bt",
+          "model": "hermes-4-14b",
+          "system_fingerprint": "b11960-8642541",
+          "object": "chat.completion.chunk"
+        },
+        {
+          "choices": [
+            {
+              "finish_reason": null,
+              "index": 0,
+              "delta": {
+                "tool_calls": [
+                  {
+                    "index": 0,
+                    "function": {
+                      "arguments": " \""
+                    }
+                  }
+                ]
+              }
+            }
+          ],
+          "created": 1794466707,
+          "id": "chatcmpl-cQk554W8RZJMV0etQTXWJujoJZieq6Bt",
+          "model": "hermes-4-14b",
+          "system_fingerprint": "b11960-8642541",
+          "object": "chat.completion.chunk"
+        },
+        {
+          "choices": [
+            {
+              "finish_reason": null,
+              "index": 0,
+              "delta": {
+                "tool_calls": [
+                  {
+                    "index": 0,
+                    "function": {
+                      "arguments": "printf"
+                    }
+                  }
+                ]
+              }
+            }
+          ],
+          "created": 1794466707,
+          "id": "chatcmpl-cQk554W8RZJMV0etQTXWJujoJZieq6Bt",
+          "model": "hermes-4-14b",
+          "system_fingerprint": "b11960-8642541",
+          "object": "chat.completion.chunk"
+        },
+        {
+          "choices": [
+            {
+              "finish_reason": null,
+              "index": 0,
+              "delta": {
+                "tool_calls": [
+                  {
+                    "index": 0,
+                    "function": {
+                      "arguments": " hello"
+                    }
+                  }
+                ]
+              }
+            }
+          ],
+          "created": 1794466707,
+          "id": "chatcmpl-cQk554W8RZJMV0etQTXWJujoJZieq6Bt",
+          "model": "hermes-4-14b",
+          "system_fingerprint": "b11960-8642541",
+          "object": "chat.completion.chunk"
+        },
+        {
+          "choices": [
+            {
+              "finish_reason": null,
+              "index": 0,
+              "delta": {
+                "tool_calls": [
+                  {
+                    "index": 0,
+                    "function": {
+                      "arguments": "\","
+                    }
+                  }
+                ]
+              }
+            }
+          ],
+          "created": 1794466707,
+          "id": "chatcmpl-cQk554W8RZJMV0etQTXWJujoJZieq6Bt",
+          "model": "hermes-4-14b",
+          "system_fingerprint": "b11960-8642541",
+          "object": "chat.completion.chunk"
+        },
+        {
+          "choices": [
+            {
+              "finish_reason": null,
+              "index": 0,
+              "delta": {
+                "tool_calls": [
+                  {
+                    "index": 0,
+                    "function": {
+                      "arguments": " \""
+                    }
+                  }
+                ]
+              }
+            }
+          ],
+          "created": 1794466707,
+          "id": "chatcmpl-cQk554W8RZJMV0etQTXWJujoJZieq6Bt",
+          "model": "hermes-4-14b",
+          "system_fingerprint": "b11960-8642541",
+          "object": "chat.completion.chunk"
+        },
+        {
+          "choices": [
+            {
+              "finish_reason": null,
+              "index": 0,
+              "delta": {
+                "tool_calls": [
+                  {
+                    "index": 0,
+                    "function": {
+                      "arguments": "purpose"
+                    }
+                  }
+                ]
+              }
+            }
+          ],
+          "created": 1794466707,
+          "id": "chatcmpl-cQk554W8RZJMV0etQTXWJujoJZieq6Bt",
+          "model": "hermes-4-14b",
+          "system_fingerprint": "b11960-8642541",
+          "object": "chat.completion.chunk"
+        },
+        {
+          "choices": [
+            {
+              "finish_reason": null,
+              "index": 0,
+              "delta": {
+                "tool_calls": [
+                  {
+                    "index": 0,
+                    "function": {
+                      "arguments": "\":"
+                    }
+                  }
+                ]
+              }
+            }
+          ],
+          "created": 1794466707,
+          "id": "chatcmpl-cQk554W8RZJMV0etQTXWJujoJZieq6Bt",
+          "model": "hermes-4-14b",
+          "system_fingerprint": "b11960-8642541",
+          "object": "chat.completion.chunk"
+        },
+        {
+          "choices": [
+            {
+              "finish_reason": null,
+              "index": 0,
+              "delta": {
+                "tool_calls": [
+                  {
+                    "index": 0,
+                    "function": {
+                      "arguments": " \""
+                    }
+                  }
+                ]
+              }
+            }
+          ],
+          "created": 1794466707,
+          "id": "chatcmpl-cQk554W8RZJMV0etQTXWJujoJZieq6Bt",
+          "model": "hermes-4-14b",
+          "system_fingerprint": "b11960-8642541",
+          "object": "chat.completion.chunk"
+        },
+        {
+          "choices": [
+            {
+              "finish_reason": null,
+              "index": 0,
+              "delta": {
+                "tool_calls": [
+                  {
+                    "index": 0,
+                    "function": {
+                      "arguments": "Print"
+                    }
+                  }
+                ]
+              }
+            }
+          ],
+          "created": 1794466707,
+          "id": "chatcmpl-cQk554W8RZJMV0etQTXWJujoJZieq6Bt",
+          "model": "hermes-4-14b",
+          "system_fingerprint": "b11960-8642541",
+          "object": "chat.completion.chunk"
+        },
+        {
+          "choices": [
+            {
+              "finish_reason": null,
+              "index": 0,
+              "delta": {
+                "tool_calls": [
+                  {
+                    "index": 0,
+                    "function": {
+                      "arguments": " '"
+                    }
+                  }
+                ]
+              }
+            }
+          ],
+          "created": 1794466707,
+          "id": "chatcmpl-cQk554W8RZJMV0etQTXWJujoJZieq6Bt",
+          "model": "hermes-4-14b",
+          "system_fingerprint": "b11960-8642541",
+          "object": "chat.completion.chunk"
+        },
+        {
+          "choices": [
+            {
+              "finish_reason": null,
+              "index": 0,
+              "delta": {
+                "tool_calls": [
+                  {
+                    "index": 0,
+                    "function": {
+                      "arguments": "hello"
+                    }
+                  }
+                ]
+              }
+            }
+          ],
+          "created": 1794466707,
+          "id": "chatcmpl-cQk554W8RZJMV0etQTXWJujoJZieq6Bt",
+          "model": "hermes-4-14b",
+          "system_fingerprint": "b11960-8642541",
+          "object": "chat.completion.chunk"
+        },
+        {
+          "choices": [
+            {
+              "finish_reason": null,
+              "index": 0,
+              "delta": {
+                "tool_calls": [
+                  {
+                    "index": 0,
+                    "function": {
+                      "arguments": "'"
+                    }
+                  }
+                ]
+              }
+            }
+          ],
+          "created": 1794466707,
+          "id": "chatcmpl-cQk554W8RZJMV0etQTXWJujoJZieq6Bt",
+          "model": "hermes-4-14b",
+          "system_fingerprint": "b11960-8642541",
+          "object": "chat.completion.chunk"
+        },
+        {
+          "choices": [
+            {
+              "finish_reason": null,
+              "index": 0,
+              "delta": {
+                "tool_calls": [
+                  {
+                    "index": 0,
+                    "function": {
+                      "arguments": " to"
+                    }
+                  }
+                ]
+              }
+            }
+          ],
+          "created": 1794466707,
+          "id": "chatcmpl-cQk554W8RZJMV0etQTXWJujoJZieq6Bt",
+          "model": "hermes-4-14b",
+          "system_fingerprint": "b11960-8642541",
+          "object": "chat.completion.chunk"
+        },
+        {
+          "choices": [
+            {
+              "finish_reason": null,
+              "index": 0,
+              "delta": {
+                "tool_calls": [
+                  {
+                    "index": 0,
+                    "function": {
+                      "arguments": " the"
+                    }
+                  }
+                ]
+              }
+            }
+          ],
+          "created": 1794466707,
+          "id": "chatcmpl-cQk554W8RZJMV0etQTXWJujoJZieq6Bt",
+          "model": "hermes-4-14b",
+          "system_fingerprint": "b11960-8642541",
+          "object": "chat.completion.chunk"
+        },
+        {
+          "choices": [
+            {
+              "finish_reason": null,
+              "index": 0,
+              "delta": {
+                "tool_calls": [
+                  {
+                    "index": 0,
+                    "function": {
+                      "arguments": " console"
+                    }
+                  }
+                ]
+              }
+            }
+          ],
+          "created": 1794466707,
+          "id": "chatcmpl-cQk554W8RZJMV0etQTXWJujoJZieq6Bt",
+          "model": "hermes-4-14b",
+          "system_fingerprint": "b11960-8642541",
+          "object": "chat.completion.chunk"
+        },
+        {
+          "choices": [
+            {
+              "finish_reason": null,
+              "index": 0,
+              "delta": {
+                "tool_calls": [
+                  {
+                    "index": 0,
+                    "function": {
+                      "arguments": "\"}"
+                    }
+                  }
+                ]
+              }
+            }
+          ],
+          "created": 1794466708,
+          "id": "chatcmpl-cQk554W8RZJMV0etQTXWJujoJZieq6Bt",
+          "model": "hermes-4-14b",
+          "system_fingerprint": "b11960-8642541",
+          "object": "chat.completion.chunk"
+        },
+        {
+          "choices": [
+            {
+              "finish_reason": null,
+              "index": 0,
+              "delta": {
+                "tool_calls": [
+                  {
+                    "index": 1,
+                    "id": "rE1dy0l85PEhgMVsXolS1eEMVX9klNbW",
+                    "type": "function",
+                    "function": {
+                      "name": "run_command",
+                      "arguments": "{"
+                    }
+                  }
+                ]
+              }
+            }
+          ],
+          "created": 1794466708,
+          "id": "chatcmpl-cQk554W8RZJMV0etQTXWJujoJZieq6Bt",
+          "model": "hermes-4-14b",
+          "system_fingerprint": "b11960-8642541",
+          "object": "chat.completion.chunk"
+        },
+        {
+          "choices": [
+            {
+              "finish_reason": null,
+              "index": 0,
+              "delta": {
+                "tool_calls": [
+                  {
+                    "index": 1,
+                    "function": {
+                      "arguments": "\""
+                    }
+                  }
+                ]
+              }
+            }
+          ],
+          "created": 1794466708,
+          "id": "chatcmpl-cQk554W8RZJMV0etQTXWJujoJZieq6Bt",
+          "model": "hermes-4-14b",
+          "system_fingerprint": "b11960-8642541",
+          "object": "chat.completion.chunk"
+        },
+        {
+          "choices": [
+            {
+              "finish_reason": null,
+              "index": 0,
+              "delta": {
+                "tool_calls": [
+                  {
+                    "index": 1,
+                    "function": {
+                      "arguments": "command"
+                    }
+                  }
+                ]
+              }
+            }
+          ],
+          "created": 1794466708,
+          "id": "chatcmpl-cQk554W8RZJMV0etQTXWJujoJZieq6Bt",
+          "model": "hermes-4-14b",
+          "system_fingerprint": "b11960-8642541",
+          "object": "chat.completion.chunk"
+        },
+        {
+          "choices": [
+            {
+              "finish_reason": null,
+              "index": 0,
+              "delta": {
+                "tool_calls": [
+                  {
+                    "index": 1,
+                    "function": {
+                      "arguments": "\":"
+                    }
+                  }
+                ]
+              }
+            }
+          ],
+          "created": 1794466708,
+          "id": "chatcmpl-cQk554W8RZJMV0etQTXWJujoJZieq6Bt",
+          "model": "hermes-4-14b",
+          "system_fingerprint": "b11960-8642541",
+          "object": "chat.completion.chunk"
+        },
+        {
+          "choices": [
+            {
+              "finish_reason": null,
+              "index": 0,
+              "delta": {
+                "tool_calls": [
+                  {
+                    "index": 1,
+                    "function": {
+                      "arguments": " \""
+                    }
+                  }
+                ]
+              }
+            }
+          ],
+          "created": 1794466708,
+          "id": "chatcmpl-cQk554W8RZJMV0etQTXWJujoJZieq6Bt",
+          "model": "hermes-4-14b",
+          "system_fingerprint": "b11960-8642541",
+          "object": "chat.completion.chunk"
+        },
+        {
+          "choices": [
+            {
+              "finish_reason": null,
+              "index": 0,
+              "delta": {
+                "tool_calls": [
+                  {
+                    "index": 1,
+                    "function": {
+                      "arguments": "pwd"
+                    }
+                  }
+                ]
+              }
+            }
+          ],
+          "created": 1794466708,
+          "id": "chatcmpl-cQk554W8RZJMV0etQTXWJujoJZieq6Bt",
+          "model": "hermes-4-14b",
+          "system_fingerprint": "b11960-8642541",
+          "object": "chat.completion.chunk"
+        },
+        {
+          "choices": [
+            {
+              "finish_reason": null,
+              "index": 0,
+              "delta": {
+                "tool_calls": [
+                  {
+                    "index": 1,
+                    "function": {
+                      "arguments": "\","
+                    }
+                  }
+                ]
+              }
+            }
+          ],
+          "created": 1794466708,
+          "id": "chatcmpl-cQk554W8RZJMV0etQTXWJujoJZieq6Bt",
+          "model": "hermes-4-14b",
+          "system_fingerprint": "b11960-8642541",
+          "object": "chat.completion.chunk"
+        },
+        {
+          "choices": [
+            {
+              "finish_reason": null,
+              "index": 0,
+              "delta": {
+                "tool_calls": [
+                  {
+                    "index": 1,
+                    "function": {
+                      "arguments": " \""
+                    }
+                  }
+                ]
+              }
+            }
+          ],
+          "created": 1794466708,
+          "id": "chatcmpl-cQk554W8RZJMV0etQTXWJujoJZieq6Bt",
+          "model": "hermes-4-14b",
+          "system_fingerprint": "b11960-8642541",
+          "object": "chat.completion.chunk"
+        },
+        {
+          "choices": [
+            {
+              "finish_reason": null,
+              "index": 0,
+              "delta": {
+                "tool_calls": [
+                  {
+                    "index": 1,
+                    "function": {
+                      "arguments": "purpose"
+                    }
+                  }
+                ]
+              }
+            }
+          ],
+          "created": 1794466708,
+          "id": "chatcmpl-cQk554W8RZJMV0etQTXWJujoJZieq6Bt",
+          "model": "hermes-4-14b",
+          "system_fingerprint": "b11960-8642541",
+          "object": "chat.completion.chunk"
+        },
+        {
+          "choices": [
+            {
+              "finish_reason": null,
+              "index": 0,
+              "delta": {
+                "tool_calls": [
+                  {
+                    "index": 1,
+                    "function": {
+                      "arguments": "\":"
+                    }
+                  }
+                ]
+              }
+            }
+          ],
+          "created": 1794466708,
+          "id": "chatcmpl-cQk554W8RZJMV0etQTXWJujoJZieq6Bt",
+          "model": "hermes-4-14b",
+          "system_fingerprint": "b11960-8642541",
+          "object": "chat.completion.chunk"
+        },
+        {
+          "choices": [
+            {
+              "finish_reason": null,
+              "index": 0,
+              "delta": {
+                "tool_calls": [
+                  {
+                    "index": 1,
+                    "function": {
+                      "arguments": " \""
+                    }
+                  }
+                ]
+              }
+            }
+          ],
+          "created": 1794466708,
+          "id": "chatcmpl-cQk554W8RZJMV0etQTXWJujoJZieq6Bt",
+          "model": "hermes-4-14b",
+          "system_fingerprint": "b11960-8642541",
+          "object": "chat.completion.chunk"
+        },
+        {
+          "choices": [
+            {
+              "finish_reason": null,
+              "index": 0,
+              "delta": {
+                "tool_calls": [
+                  {
+                    "index": 1,
+                    "function": {
+                      "arguments": "Print"
+                    }
+                  }
+                ]
+              }
+            }
+          ],
+          "created": 1794466708,
+          "id": "chatcmpl-cQk554W8RZJMV0etQTXWJujoJZieq6Bt",
+          "model": "hermes-4-14b",
+          "system_fingerprint": "b11960-8642541",
+          "object": "chat.completion.chunk"
+        },
+        {
+          "choices": [
+            {
+              "finish_reason": null,
+              "index": 0,
+              "delta": {
+                "tool_calls": [
+                  {
+                    "index": 1,
+                    "function": {
+                      "arguments": " the"
+                    }
+                  }
+                ]
+              }
+            }
+          ],
+          "created": 1794466708,
+          "id": "chatcmpl-cQk554W8RZJMV0etQTXWJujoJZieq6Bt",
+          "model": "hermes-4-14b",
+          "system_fingerprint": "b11960-8642541",
+          "object": "chat.completion.chunk"
+        },
+        {
+          "choices": [
+            {
+              "finish_reason": null,
+              "index": 0,
+              "delta": {
+                "tool_calls": [
+                  {
+                    "index": 1,
+                    "function": {
+                      "arguments": " current"
+                    }
+                  }
+                ]
+              }
+            }
+          ],
+          "created": 1794466708,
+          "id": "chatcmpl-cQk554W8RZJMV0etQTXWJujoJZieq6Bt",
+          "model": "hermes-4-14b",
+          "system_fingerprint": "b11960-8642541",
+          "object": "chat.completion.chunk"
+        },
+        {
+          "choices": [
+            {
+              "finish_reason": null,
+              "index": 0,
+              "delta": {
+                "tool_calls": [
+                  {
+                    "index": 1,
+                    "function": {
+                      "arguments": " working"
+                    }
+                  }
+                ]
+              }
+            }
+          ],
+          "created": 1794466708,
+          "id": "chatcmpl-cQk554W8RZJMV0etQTXWJujoJZieq6Bt",
+          "model": "hermes-4-14b",
+          "system_fingerprint": "b11960-8642541",
+          "object": "chat.completion.chunk"
+        },
+        {
+          "choices": [
+            {
+              "finish_reason": null,
+              "index": 0,
+              "delta": {
+                "tool_calls": [
+                  {
+                    "index": 1,
+                    "function": {
+                      "arguments": " directory"
+                    }
+                  }
+                ]
+              }
+            }
+          ],
+          "created": 1794466708,
+          "id": "chatcmpl-cQk554W8RZJMV0etQTXWJujoJZieq6Bt",
+          "model": "hermes-4-14b",
+          "system_fingerprint": "b11960-8642541",
+          "object": "chat.completion.chunk"
+        },
+        {
+          "choices": [
+            {
+              "finish_reason": null,
+              "index": 0,
+              "delta": {
+                "tool_calls": [
+                  {
+                    "index": 1,
+                    "function": {
+                      "arguments": "\"}"
+                    }
+                  }
+                ]
+              }
+            }
+          ],
+          "created": 1794466708,
+          "id": "chatcmpl-cQk554W8RZJMV0etQTXWJujoJZieq6Bt",
+          "model": "hermes-4-14b",
+          "system_fingerprint": "b11960-8642541",
+          "object": "chat.completion.chunk"
+        },
+        {
+          "choices": [
+            {
+              "finish_reason": "tool_calls",
+              "index": 0,
+              "delta": {}
+            }
+          ],
+          "created": 1794466708,
+          "id": "chatcmpl-cQk554W8RZJMV0etQTXWJujoJZieq6Bt",
+          "model": "hermes-4-14b",
+          "system_fingerprint": "b11960-8642541",
+          "object": "chat.completion.chunk",
+          "__verbose": {
+            "index": 0,
+            "content": "",
+            "tokens": [],
+            "id_slot": 1,
+            "stop": true,
+            "model": "hermes-4-14b",
+            "tokens_predicted": 63,
+            "tokens_evaluated": 212,
+            "generation_settings": {
+              "seed": 29,
+              "temperature": 0.0,
+              "dynatemp_range": 0.0,
+              "dynatemp_exponent": 1.0,
+              "top_k": 40,
+              "top_p": 0.949999988079071,
+              "min_p": 0.0,
+              "top_n_sigma": -1.0,
+              "xtc_probability": 0.0,
+              "xtc_threshold": 0.10000000149011612,
+              "typical_p": 1.0,
+              "repeat_last_n": 64,
+              "repeat_penalty": 1.0,
+              "presence_penalty": 0.0,
+              "frequency_penalty": 0.0,
+              "dry_multiplier": 0.0,
+              "dry_base": 1.75,
+              "dry_allowed_length": 2,
+              "dry_penalty_last_n": 64,
+              "dry_sequence_breakers": [
+                "\n",
+                ":",
+                "\"",
+                "*"
+              ],
+              "mirostat": 0,
+              "mirostat_tau": 5.0,
+              "mirostat_eta": 0.10000000149011612,
+              "adaptive_target": -1.0,
+              "adaptive_decay": 0.8999999761581421,
+              "stop": [],
+              "max_tokens": 512,
+              "n_predict": 512,
+              "n_keep": 0,
+              "n_discard": 0,
+              "ignore_eos": false,
+              "stream": true,
+              "logit_bias": [],
+              "n_probs": 0,
+              "min_keep": 0,
+              "grammar": "char ::= [^\"\\\\\\x7F\\x00-\\x1F] | [\\\\] ([\"\\\\bfnrt] | \"u\" [0-9a-fA-F]{4})\njson-array ::= \"[\" space (\"]\" | json-value (space \",\" space json-value)* space \"]\")\njson-bool ::= \"true\" | \"false\"\njson-null ::= \"null\"\njson-number ::= \"-\"? (\"0\" | [1-9] [0-9]*) (\".\" [0-9]+)? ((\"e\" | \"E\") [+-]? [0-9]+)?\njson-object ::= \"{\" space (\"}\" | json-string space \":\" space json-value (space \",\" space json-string space \":\" space json-value)* space \"}\")\njson-string ::= \"\\\"\" ( [^\"\\\\] | \"\\\\\" ( [\"\\\\/ bfnrt] | \"u\" [0-9a-fA-F]{4} ) )* \"\\\"\"\njson-value ::= json-object | json-array | json-string | json-number | json-bool | json-null\nroot ::= tool-call | tool-calls\nspace ::= | \" \" | \"\\n\"{1,2} [ \\t]{0,20}\nstring ::= \"\\\"\" char* \"\\\"\"\ntool-0 ::= \"{\" space \"\\\"name\\\"\" space \":\" space (\"\\\"\" \"run_command\" \"\\\"\") space \",\" space \"\\\"arguments\\\"\" space \":\" space tool-0-schema space \"}\"\ntool-0-schema ::= \"{\" space tool-0-schema-command-kv \",\" space tool-0-schema-purpose-kv space \"}\"\ntool-0-schema-command-kv ::= \"\\\"command\\\"\" space \":\" space string\ntool-0-schema-purpose-kv ::= \"\\\"purpose\\\"\" space \":\" space string\ntool-call ::= \"<tool_call>\\n\" space (tool-0) (space \",\" space (tool-0))* space \"</tool_call>\"\ntool-calls ::= (tool-call? space)+\n",
+              "grammar_lazy": true,
+              "grammar_triggers": [
+                {
+                  "type": 1,
+                  "value": "<tool_call>\n"
+                }
+              ],
+              "preserved_tokens": [
+                151657,
+                151658
+              ],
+              "chat_format": "peg-native",
+              "reasoning_format": "deepseek",
+              "reasoning_in_content": false,
+              "generation_prompt": "<|im_start|>assistant\n",
+              "samplers": [
+                "penalties",
+                "dry",
+                "top_n_sigma",
+                "top_k",
+                "typ_p",
+                "top_p",
+                "min_p",
+                "xtc",
+                "temperature"
+              ],
+              "speculative.types": "none",
+              "timings_per_token": false,
+              "post_sampling_probs": false,
+              "backend_sampling": false,
+              "lora": []
+            },
+            "prompt": "<|im_start|>system\nYou are a tool-using assistant. Use the available tools when asked.\n\n# Tools\n\nYou are a function calling AI model. You may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"run_command\", \"description\": \"Run a shell command.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"command\": {\"type\": \"string\"}, \"purpose\": {\"type\": \"string\"}}, \"required\": [\"command\", \"purpose\"]}}}\n</tools>\n\nFor each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:\n<tool_call>\n{\"name\": \"<function-name>\", \"arguments\": <args-json-object>}\n</tool_call><|im_end|>\n<|im_start|>user\nCall run_command twice in this response: first with command 'printf hello', then with command 'pwd'. Give each a short purpose. Do not answer in prose.<|im_end|>\n<|im_start|>assistant\n",
+            "has_new_line": true,
+            "truncated": false,
+            "stop_type": "eos",
+            "stopping_word": "",
+            "tokens_cached": 274,
+            "timings": {
+              "cache_n": 0,
+              "prompt_n": 212,
+              "prompt_ms": 79.743,
+              "prompt_per_token_ms": 0.3761462264150943,
+              "prompt_per_second": 2658.5405615539926,
+              "predicted_n": 63,
+              "predicted_ms": 780.795,
+              "predicted_per_token_ms": 12.593467741935482,
+              "predicted_per_second": 79.40624619778559
+            }
+          }
+        },
+        {
+          "choices": [],
+          "created": 1794466708,
+          "id": "chatcmpl-cQk554W8RZJMV0etQTXWJujoJZieq6Bt",
+          "model": "hermes-4-14b",
+          "system_fingerprint": "b11960-8642541",
+          "object": "chat.completion.chunk",
+          "usage": {
+            "completion_tokens": 63,
+            "prompt_tokens": 212,
+            "total_tokens": 275,
+            "prompt_tokens_details": {
+              "cached_tokens": 0
+            }
+          },
+          "timings": {
+            "cache_n": 0,
+            "prompt_n": 212,
+            "prompt_ms": 79.743,
+            "prompt_per_token_ms": 0.3761462264150943,
+            "prompt_per_second": 2658.5405615539926,
+            "predicted_n": 63,
+            "predicted_ms": 780.795,
+            "predicted_per_token_ms": 12.593467741935482,
+            "predicted_per_second": 79.40624619778559
+          }
+        }
+      ]
+    }
+  ]
+}

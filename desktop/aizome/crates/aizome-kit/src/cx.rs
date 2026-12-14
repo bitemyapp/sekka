@@ -356,6 +356,10 @@ impl<Msg: Clone + Send + 'static> Cx<'_, Msg> {
         };
         for w in wins {
             if self.core.focus_name(w, name, self.platform) {
+                // The view this update makes may have it elsewhere.
+                if let Some(w) = self.core.wins.get_mut(&w) {
+                    w.asked_focus = w.focused.map(|id| (id, name.into()));
+                }
                 return;
             }
         }

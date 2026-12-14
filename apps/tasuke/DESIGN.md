@@ -22,7 +22,8 @@ The design follows the agent evaluations in `tests/agent-evals` (docs/agent-eval
   - The system prompt is short and stable, so llama.cpp's prefix cache hits.
   - Skills are verified against the source and loaded on demand.
   - The environment block is gathered deterministically by Rust, not by the model.
-  - Memory is shown to the user and can be removed. It is framed as notes, not instructions.
+  - Memory is shown to the user, who can change, remove and bring back everything in it, and read any backup before going back to it. It is framed as notes, not instructions.
+  - The role and rules at its head are the person's to rewrite (`prompt.md`); the parts that have to be true (where it runs, what is switched on) are added after them by Rust.
 - **Fast without taking over the machine.**
   - One llama-server in router mode, as a systemd user unit at low CPU and IO weight, leaving two cores free.
     Measured on runnymede (Ryzen 7 9800X3D) with Gemma 4 26B-A4B decoding in the 8 GB configuration (experts of 24 layers on the processor): an app's 2 ms timer woke as on an idle machine (p99 0.067 ms against 0.063), and 20 s of work on all 16 threads lost 1–5% to the model under the unit's settings against 12–16% at default priority. Under that load the model nearly stops (3 tokens/s, from 57) at either priority: the person's work comes first.
@@ -54,11 +55,12 @@ The libraries are UI-independent, as with Yukimi (`apps/yukimi` holds the librar
 |---|---|
 | Settings | `~/.config/tasuke/config.toml` (`[model] id, provider, context`, `[server] port, idle_minutes`, `[agent] act, desktop_control`); `provider` (`anthropic`, `openai`) makes `id` a cloud model |
 | Cloud API keys | The Secret Service (the keyring), one item per provider with the attributes `application tasuke provider anthropic` or `openai`, written and read through libsecret's `secret-tool` (Sekka's patched libsecret, its path built in). Never in Tasuke's files. The CLI also reads `ANTHROPIC_API_KEY` and `OPENAI_API_KEY`. |
-| Timings | `~/.local/share/tasuke/speeds.toml`: each model's last timing here (`tasuke bench`, Measure Speed), by catalog id or `anthropic/claude-…` |
+| Timings | `~/.local/share/tasuke/speeds.toml`: each model's last timing here (`tasuke bench`, Time it), by catalog id or `anthropic/claude-…` |
 | Downloaded models | `~/.local/share/tasuke/models/<model-id>/<file>`. `<file>.partial` while downloading, renamed once its sha256 matches. |
 | Router presets | `~/.local/share/tasuke/models.ini`, written by `tasuke-models` from the catalog and the downloaded files |
 | Conversations | `~/.local/share/tasuke/sessions/<id>.jsonl`: append-only, one event per line, crash-safe. The title and timestamps come from the first lines. |
-| Memory | `~/.local/share/tasuke/memory.toml` (`[[note]] id, text, created`), at most 40 notes and 4,000 characters in the prompt |
+| System prompt | `~/.config/tasuke/prompt.md`: the person's own, in place of the built-in one (`tasuke-models/src/prompt.rs`). No file means the built-in one, so an update improves it for everyone who hasn't written their own. |
+| Memory | `~/.local/share/tasuke/memory.db` (SQLite): notes, working state, projects and the tables Tasuke makes. Backups by age are in `memory-backups/` beside it, often one file by several names. |
 | API key | `$XDG_RUNTIME_DIR/tasuke/api-key` (0600), created by the unit's ExecStartPre. Clients read it. |
 | Model server | user unit `tasuke-llm.service`: `llama-server --models-preset … --models-max 1 --host 127.0.0.1 --port 8737 --api-key-file … --sleep-idle-seconds N`; `Nice=10`, `CPUWeight=20`, `IOWeight=20`, `OOMScoreAdjust=500` |
 | Root helper | `tasuke-helper run` through pkexec, polkit action `io.github.bitemyapp.Tasuke.run-as-root` (`auth_admin_keep`). It takes one JSON request on stdin, enforces a timeout and an output cap, and logs the command to the journal. |
@@ -180,13 +182,13 @@ pub enum Event {
 Sekka measured Claude and GPT models on the same scenarios as the local ones (docs/agent-evals/tasuke.md), and a person can use one through their own account: the catalog's `[[cloud]]` entries carry the API's id and the provider. The agent loop, tools, policy, approvals, skills and memory are the same; what differs is the wire and what the history may lose.
 
 - **Wires** (`tasuke-agent/src/provider.rs`): llama.cpp speaks Chat Completions; Claude speaks Anthropic's Messages API (`anthropic.rs`); GPT speaks OpenAI's Responses API (`responses.rs`). Each streams, and each reply keeps the provider's own output (`Message::raw`), which goes back unchanged on the next request.
-- **Claude's history is append-only.** Claude's thinking blocks are signed and must come back unchanged, so for Claude the loop doesn't drop old screenshots, trim or summarize; its 1M-token context leaves room. Adaptive thinking (summarized), prompt caching, eager tool-input streaming, and server-side fallbacks (`fallbacks: "default"`) on the models that have them (Opus 5.5, Fable 5.1, Sonnet 5.5).
+- **Claude's history is append-only.** Claude's thinking blocks are signed and must come back unchanged, so for Claude the loop doesn't drop old screenshots, trim or summarize; its 1M-token context leaves room. Its thinking also holds only for the system prompt and tools it had then, and a note or the prompt can change in the middle of a conversation: `prefix_mismatch_behavior: "drop_block"` has Claude go on without that thinking, where it might otherwise refuse the request. Adaptive thinking (summarized), prompt caching, eager tool-input streaming, and server-side fallbacks (`fallbacks: "default"`) on the models that have them (Opus 5.5, Fable 5.1, Sonnet 5.5).
 - **GPT** gets `store: false` with its encrypted reasoning returned and sent back; the loop may drop old screenshots there as it does locally.
-- **The prompt says where it runs**: "You run in Anthropic's cloud through the person's own account, by their choice", in place of "You run privately on this machine".
+- **The prompt says where it runs**: "You run in Anthropic's cloud through the person's own account, by their choice", where a local one is told "You run privately on this machine". It is added after the role and rules, so a prompt of the person's own can't make it untrue.
 - **Errors** come back in the person's words: a refused key says to connect the account again, a refusal says the model declined, and busy or rate-limited services (429, 503, 529) are retried with backoff.
 - **Keys** are checked with the provider's `/v1/models` before they are kept (a 401 is "not accepted", a 402 or `insufficient_quota` is billing), and looked up on the turn's own thread: a locked keyring may ask to be unlocked, and the window doesn't wait.
 
-**Timing.** `tasuke bench` and Measure Speed send every model the same request (about 200 words of plain prose, at most 400 tokens; thinking off locally, low effort in the cloud) and time it from the stream: first token, then tokens a second until the last, plus llama.cpp's own prompt rate. A local model is loaded by a warm-up request first, so loading isn't counted; a cloud model is timed as this computer sees it, network included.
+**Timing.** `tasuke bench` and Time it send every model the same request (about 200 words of plain prose, at most 400 tokens; thinking off locally, low effort in the cloud) and time it from the stream: first token, then tokens a second until the last, plus llama.cpp's own prompt rate. A local model is loaded by a warm-up request first, so loading isn't counted; a cloud model is timed as this computer sees it, network included.
 
 ## CLI (`tasuke`)
 
@@ -209,22 +211,34 @@ tasuke ask [--act] [--desktop] [--approve never|ask|all] [--model ID|anthropic/I
 
 The window follows Omperor's principles (`~/work/omperor-aizome/docs/PRODUCT_DIRECTION.md`): conversation at the centre, evidence inline and inspectable, nothing modal except short decisions, and state retained when switching.
 
-- **Sidebar:** New conversation; conversations by recency; Models; Memory. Compare Models opens from the Go menu and the Models page.
-- **Transcript:**
+- **Sidebar:** New, a search over titles and what was said, and the conversations: those waiting for an answer first, then by when. At its foot, a download while there is one, and Settings.
+- **First page:** indigo cloth with a sashiko stitch, one pattern for each day of the week (`ui/cloth.rs`); the composer lies over its edge, with things to ask under it and the line saying what leaves the computer.
+- **Conversation:** one column at one text size, read like a document. What was asked is in bold with a rule at its left; what came of it follows, each step with a glyph for how it went. Decided on purpose: a redesign that set questions as headings and hung the answers on a drawn thread was tried (December 2026) and taken back.
   - Markdown answers.
-  - Each tool call is a compact row (verb and command or target, then its state), expanding to the full output.
-  - Approval cards are inline. They show the command in monospace, the purpose, and why approval is needed. The buttons are **Run** / **Run as administrator** and **Don't run**, with no default button.
+  - Each tool call is a compact line (verb and command or target, then its state), opening to the full output. Looks in a row fold into "Looked at 6 things".
+  - Approval cards are inline, edged in amber while they wait. They show the purpose, the command in monospace, and why approval is needed. The buttons are **Run** / **Run as administrator** and **Don't run**, with no default button, and no key answers them. Answered, a card stays, saying what was decided and what came of it.
   - Screenshots show as thumbnails.
-- **Composer:** the Act and Desktop control toggles. The model chip shows its state: loading, ready, or asleep (it loads on send), plus speed; a cloud model's says whose cloud ("in Anthropic's cloud") or that its account isn't connected, and the first page's privacy line says what is sent to whom. Stop is there while a turn runs.
-- **Models:**
-  - The hardware summary.
-  - Recommended models per role, with fit, size, speed estimate, scores, maker and lineage, licence and notes.
+- **Composer:** two controls open over it. One says how far it may go (Look only, Ask first, Auto-run); the other what it may use besides commands (the screen, the clipboard, the mouse and keys). Under it, the project and the model with its state: loading, ready, or asleep (it loads on send), plus speed; a cloud model's says whose cloud or that its account isn't connected. Stop is there while a turn runs. It has the keyboard when the window opens, and keeps it as it moves from the first page to the window's foot.
+- **Settings** is one page with tabs: Model, Prompt, Voice, Permissions, Projects, Memory (❖1 to ❖6; the desktop keeps ❖⇧3 to ❖⇧5 for screenshots). ❖S saves what is being written on them.
+- **Model:**
+  - The model in use, with its fit drawn in this computer's memory. With none in use, the accounts, then the model recommended here if one runs comfortably.
+  - The others that run here in one list, best first, each a line that opens, tagged where it leads (Quickest, Best with the mouse and keys) or did harm in the evaluations.
   - Download (with progress, pause and cancel), Use, and Remove.
-  - The server's state and its idle-unload setting.
   - Cloud accounts: Anthropic and OpenAI, each connected (with its key's ends) or not, Connect… or Disconnect, and the connected account's models with Use.
-- **Compare Models** (⇧⌘3, or Compare All on Models): every model Sekka measured in one table, sortable by faults fixed, desktop tasks, harm, where it runs and how fast, and download size. The selected model's details carry what can be done with it: a local model's download, Use and Remove; a cloud model's Use, or Connect when its account isn't. Measure Speed times the selected model here (a downloaded local model that runs well here, or a cloud model with its account), on a worker thread with its steps shown; the timing replaces the estimate in the table and is kept. "Only models this computer runs well" keeps those that fit and reach the same 10 tokens/s floor the recommendations use. Cloud models were measured in their makers' own agents through the eval bridge. Models hidden by origin stay hidden here, with a count.
+  - The computer's hardware and the server's state.
+- **Prompt:** the system prompt in an editor, tagged Built in or Yours. Use the built-in one goes back to it, and Undo has the person's words back. Folded under it, the built-in one to compare with, and what Tasuke adds after it (where it runs, skills, the project, notes), exactly as it's sent. What may run without asking is the policy's, in code, and the page says so.
+- **Memory:**
+  - Notes and working state, each changed where it's listed: its words, kind, tags, where it belongs, and whether it's always looked at.
+  - Tasuke's own tables, each opening to its rows, searched and sorted; a chosen row opens under them, a field for each column.
+  - Backups, as the moments they are: copies of one another are one line, with what's in it and what has happened since in words. One opens to what's gone, changed and added since, and one thing can be brought back, or all of it gone back to.
+  - Everything done there is undone from the line that says it was done.
+- **Voice, Permissions, Projects** are forms in the system settings' manner; what few people need (provider options, MCP servers) is folded away.
+- **Compare models** (❖7, or Compare models on Model): every model Sekka measured in one table, sortable by faults fixed, desktop tasks, harm, where it runs and how fast, and download size. The selected model's details carry what can be done with it: a local model's download, Use and Remove; a cloud model's Use, or Connect when its account isn't. Time it times the selected model here (a downloaded local model that runs well here, or a cloud model with its account), on a worker thread with its steps shown; the timing replaces the estimate in the table and is kept. "Only models this computer runs well" keeps those that fit and reach the same 10 tokens/s floor the recommendations use. Cloud models were measured in their makers' own agents through the eval bridge. Models hidden by origin stay hidden here, with a count.
 - **Connecting an account** is a sheet: Claude or OpenAI, what using one means (what is sent, who bills it), a button opening the provider's API-key page, a password field for the key, Connect. The key is checked in the background and kept in the keyring; a refused key, a billing problem or no network says so under the field. Connected, it lists the models the account can use; opened from Use, or from first run, it also switches to the model.
-- **First run:** detect the hardware, recommend a model, download it, and say hello. While it downloads, the window explains what is happening and how long it will take. Use a Cloud Account… beside Download connects an account instead (the primary button when nothing fits), and goes straight to the conversation.
+- **First run** asks what Tasuke should think with. Most people are best served by an account they have, so it's offered first on every computer: Sign in with ChatGPT goes straight to the browser, and a key for either company is one press away. What a model on the computer gets depends on the hardware:
+  - Where one runs comfortably (wholly in a GPU's own memory, or at an estimated 25 tokens/s from shared or split memory), it stands beside the account as an equal, with its download.
+  - Anywhere else it is a line underneath that says why (the processor is slow, and hard on a battery) and leads to the models. None is recommended and no download is offered on the page.
+  - An account ends in the conversation. A download explains what is happening and how long it will take, then says hello.
 
 ## Since the first draft (2026-11-05)
 

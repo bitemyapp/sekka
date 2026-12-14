@@ -1,0 +1,20 @@
+{
+  "device": "cpu",
+  "precision": "torch.bfloat16",
+  "input_shape": [
+    3,
+    5376
+  ],
+  "vocabulary": 262144,
+  "logits_compared": 786432,
+  "draft_uses_unscaled_embedding": true,
+  "target_uses_unchanged_scaled_embedding": true,
+  "draft_equals_target": true,
+  "target_before_equals_after": true,
+  "max_abs_diff": 0.0,
+  "argmax": [
+    235430,
+    132724,
+    104902
+  ]
+}
