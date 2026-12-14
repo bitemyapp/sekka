@@ -109,6 +109,49 @@ pub struct Config {
     pub other: toml::Table,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ThinkingEffort {
+    Off,
+    Low,
+    Medium,
+    High,
+    XHigh,
+}
+
+impl ThinkingEffort {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ThinkingEffort::Off => "off",
+            ThinkingEffort::Low => "low",
+            ThinkingEffort::Medium => "medium",
+            ThinkingEffort::High => "high",
+            ThinkingEffort::XHigh => "xhigh",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ThinkingEffort::Off => "Off",
+            ThinkingEffort::Low => "Low",
+            ThinkingEffort::Medium => "Medium",
+            ThinkingEffort::High => "High",
+            ThinkingEffort::XHigh => "XHigh",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<ThinkingEffort> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "off" | "none" => Some(ThinkingEffort::Off),
+            "low" => Some(ThinkingEffort::Low),
+            "medium" | "med" => Some(ThinkingEffort::Medium),
+            "high" => Some(ThinkingEffort::High),
+            "xhigh" | "max" => Some(ThinkingEffort::XHigh),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ModelConfig {
     /// The model the assistant uses (`tasuke use ID`).
@@ -121,6 +164,9 @@ pub struct ModelConfig {
     /// Override the catalog's default context.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context: Option<ContextTokens>,
+    /// Preferred thinking / reasoning effort (`off`, `low`, `medium`, `high`, `xhigh`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<ThinkingEffort>,
     #[serde(flatten)]
     pub other: toml::Table,
 }
@@ -335,12 +381,15 @@ mod tests {
         assert!(!c.agent.act);
         assert_eq!(c.recommend.exclude_lineage, ["Alibaba"]);
         c.model.context = Some(ContextTokens::k(64));
+        c.model.effort = Some(ThinkingEffort::High);
         c.save_to(&path).unwrap();
         let text = fs::read_to_string(&path).unwrap();
         assert!(text.contains("future = 1"), "{text}");
         assert!(text.contains("width = 900"), "{text}");
+        assert!(text.contains("effort = \"high\""), "{text}");
         let again = Config::load_from(&path).unwrap();
         assert_eq!(again, c);
+        assert_eq!(again.model.effort, Some(ThinkingEffort::High));
     }
 
     #[test]

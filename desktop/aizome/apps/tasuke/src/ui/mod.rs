@@ -3,6 +3,7 @@
 
 mod backup;
 mod bar;
+mod brand_icons;
 mod cards;
 mod cloth;
 mod compare;
@@ -65,13 +66,13 @@ pub fn view(app: &Tasuke) -> Element<Msg> {
     if let Some(picker) = &app.project_picker {
         layers.push(projects::picker_overlay(app, picker));
     } else if let Some(panel) = &app.composer_panel {
-        let (body, align_end, width) = match panel {
-            ComposerPanel::Models(picker) => (Some(model_picker::panel(app, picker)), false, 394.0),
-            ComposerPanel::Machines(id) => (app.conversation(*id).map(|c| machines::picker_panel(app, c)), false, 360.0),
-            ComposerPanel::Permissions(id) => (app.conversation(*id).map(|c| permissions::panel(app, c)), true, 350.0),
+        let (body, align_end, max_w, fixed_w) = match panel {
+            ComposerPanel::Models(picker) => (Some(model_picker::panel(app, picker)), false, Some(540.0), None),
+            ComposerPanel::Machines(id) => (app.conversation(*id).map(|c| machines::picker_panel(app, c)), false, None, Some(360.0)),
+            ComposerPanel::Permissions(id) => (app.conversation(*id).map(|c| permissions::panel(app, c)), true, None, Some(350.0)),
         };
         if let Some(body) = body {
-            layers.push(composer_overlay(body, align_end, width));
+            layers.push(composer_overlay(body, align_end, max_w, fixed_w));
         }
     }
     sidebar_layout(sidebar(app), stack_of(layers).width(Fill).height(Fill))
@@ -84,14 +85,19 @@ fn close_panel() -> Element<Msg> {
     icon_button(Icon::X).cancel().on_press(Msg::ComposerPanelClose).label("Close").tooltip("Close (Esc)").into()
 }
 
-fn composer_overlay(body: Element<Msg>, align_end: bool, width: f64) -> Element<Msg> {
+fn composer_overlay(body: Element<Msg>, align_end: bool, max_w: Option<f64>, fixed_w: Option<f64>) -> Element<Msg> {
     let backdrop = mouse_area(container(space(0.0)).width(Fill).height(Fill))
         .on_press(Msg::ComposerPanelClose)
         .width(Fill)
         .height(Fill);
     // Anchor to the control strip, whose baseline stays fixed as the draft grows.
-    let panel = container(container(body).padding(12.0).width(Fill)).floating().width(width);
-    let anchor = container(panel).width(READING).align_x(if align_end { Align::End } else { Align::Start });
+    let inner = container(body).padding(12.0).width(Fill);
+    let panel = match (max_w, fixed_w) {
+        (Some(max), _) => container(inner).floating().width(Fill).max_width(max),
+        (_, Some(w)) => container(inner).floating().width(w),
+        _ => container(inner).floating().width(394.0),
+    };
+    let anchor = container(panel).width(Fill).max_width(READING).align_x(if align_end { Align::End } else { Align::Start });
     let positioned = container(anchor)
         .padding([8.0, 32.0, 58.0, 32.0])
         .align_x(Align::Center)

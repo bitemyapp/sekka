@@ -1660,6 +1660,8 @@ fn inline_picker_preserves_the_draft_selection_attachments_and_focus() {
     h.type_text(w, "!");
     assert_eq!(h.program().conversation(id).unwrap().draft.text(), "hell!");
     h.send(Msg::ModelPickerOpen);
+    let anthropic_tab = h.find_id(w, "model-provider-anthropic").expect("anthropic provider tab");
+    h.click(w, anthropic_tab.center());
     assert!(h.click_text(w, "Claude Haiku 5.5"));
     assert_eq!(h.program().models.cloud.as_ref().unwrap().provider, tasuke_models::CloudProvider::Anthropic);
     assert_eq!(h.program().models.recent_models.len(), 3);
@@ -1994,6 +1996,81 @@ fn machines_page_starts_remote_chat_guards_tools_only_and_handles_approvals() {
     let tools_conv = current(&h);
     assert!(!h.program().conversation(tools_conv).unwrap().is_remote());
     assert!(h.program().conversation(tools_conv).unwrap().draft.text().contains("sekka-mini8600"));
+}
+
+#[test]
+fn layered_model_picker_company_tabs_google_variants_and_thinking() {
+    use tasuke_models::{CloudModelInfo, CloudProvider, ThinkingEffort};
+    use tasuke_window::app::{Account, ComposerPanel, PickerProvider};
+
+    let mut h = harness("home");
+    let w = h.window();
+    let id = current(&h);
+
+    let g_models = vec![
+        CloudModelInfo { id: "gemini-4-neon-low".into(), name: "Gemini 4 Neon (Low)".into(), context: None },
+        CloudModelInfo { id: "gemini-4-neon-medium".into(), name: "Gemini 4 Neon (Medium)".into(), context: None },
+        CloudModelInfo { id: "gemini-4-neon-high".into(), name: "Gemini 4 Neon (High)".into(), context: None },
+        CloudModelInfo { id: "gemini-4-neon-xhigh".into(), name: "Gemini 4 Neon (XHigh)".into(), context: None },
+        CloudModelInfo { id: "gemini-pro-orchestrator-neon".into(), name: "Orchestrator (Neon)".into(), context: None },
+    ];
+    {
+        let m = &mut h.program_mut().models;
+        m.set_account(CloudProvider::OpenAi, Account::Connected { hint: "test".into(), from_env: false });
+        m.set_account(CloudProvider::Anthropic, Account::Connected { hint: "test".into(), from_env: false });
+        m.set_account(
+            CloudProvider::Google,
+            Account::Acp {
+                agent_name: "Antigravity".into(),
+                connected: true,
+                binary_missing: false,
+                error: None,
+                models: g_models.clone(),
+            },
+        );
+        m.google_models = g_models;
+    }
+
+    // Open picker from local model -> defaults to Local tab and hides other companies' rows.
+    h.click(w, h.find_id(w, "composer-model").expect("composer-model").center());
+    assert!(matches!(h.program().composer_panel, Some(ComposerPanel::Models(ref p)) if p.provider == PickerProvider::Local));
+    assert!(h.texts(w).iter().any(|t| t == "Gemma 4 31B"));
+    assert!(h.texts(w).iter().any(|t| t == "gpt-oss 20B"));
+    assert!(!h.texts(w).iter().any(|t| t == "Gemini 4 Neon" || t == "Claude Sonnet 5.5"));
+
+    // Toggle thinking Off / On on local model directly in the static right column.
+    let off_btn = h.find_id(w, "thinking-off").expect("thinking-off");
+    h.click(w, off_btn.center());
+    assert_eq!(h.program().models.effort, Some(ThinkingEffort::Off));
+    let on_btn = h.find_id(w, "thinking-high").expect("thinking-high");
+    h.click(w, on_btn.center());
+    assert_eq!(h.program().models.effort, Some(ThinkingEffort::High));
+
+    // Switch to Anthropic tab -> only Anthropic models show.
+    h.click(w, h.find_id(w, "model-provider-anthropic").expect("anthropic tab").center());
+    assert!(h.texts(w).iter().any(|t| t == "Claude Sonnet 5.5"));
+    assert!(!h.texts(w).iter().any(|t| t == "gpt-oss 20B" || t == "Gemini 4 Neon"));
+
+    // Switch to Google tab -> collapsed Gemini 4 Neon appears once; pick it.
+    h.click(w, h.find_id(w, "model-provider-google").expect("google tab").center());
+    let texts = h.texts(w);
+    assert_eq!(texts.iter().filter(|t| t.as_str() == "Gemini 4 Neon").count(), 1, "{texts:?}");
+    assert!(h.click_text(w, "Gemini 4 Neon"));
+    assert!(h.program().composer_panel.is_none());
+    let chosen = h.program().models.cloud.as_ref().expect("google chosen");
+    assert_eq!(chosen.provider, CloudProvider::Google);
+    assert_eq!(chosen.id, "gemini-4-neon-high");
+    assert_eq!(current(&h), id);
+
+    // Reopen picker -> opens on Google tab, static right Thinking panel switches variants live.
+    h.send(Msg::ModelPickerOpen);
+    assert!(matches!(h.program().composer_panel, Some(ComposerPanel::Models(ref p)) if p.provider == PickerProvider::Google));
+    let xhigh_btn = h.find_id(w, "thinking-xhigh").expect("thinking-xhigh");
+    h.click(w, xhigh_btn.center());
+    assert_eq!(h.program().models.cloud.as_ref().unwrap().id, "gemini-4-neon-xhigh");
+    let low_btn = h.find_id(w, "thinking-low").expect("thinking-low");
+    h.click(w, low_btn.center());
+    assert_eq!(h.program().models.cloud.as_ref().unwrap().id, "gemini-4-neon-low");
 }
 
 fn harness_from(app: Tasuke) -> Harness<Tasuke> {

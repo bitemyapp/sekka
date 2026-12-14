@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use serde::Deserialize;
-use tasuke_models::{CloudProvider, PermissionMode, ToolsConfig};
+use tasuke_models::{CloudProvider, PermissionMode, ThinkingEffort, ToolsConfig};
 
 use crate::ids::{StepBudget, Tokens};
 use crate::provider::Wire;
@@ -233,6 +233,8 @@ pub struct Options {
     pub prompt: Option<String>,
     /// Extra fields for every chat request: sampling, `chat_template_kwargs`.
     pub request_params: serde_json::Map<String, serde_json::Value>,
+    /// Preferred thinking / reasoning effort (`None` leaves provider default).
+    pub thinking_effort: Option<ThinkingEffort>,
     /// Send the model's reasoning back with its tool calls (gpt-oss's harmony format wants it).
     pub keep_reasoning: bool,
     pub skills: Skills,
@@ -299,6 +301,7 @@ impl Options {
             max_output_tokens: Tokens(8192),
             prompt: None,
             request_params: serde_json::Map::new(),
+            thinking_effort: None,
             keep_reasoning: false,
             skills: Skills::default(),
             session: None,
@@ -328,6 +331,7 @@ impl Options {
         if let Some(p) = config.model.provider.as_deref().and_then(CloudProvider::parse) {
             o.use_cloud(p, &model);
         }
+        o.apply_thinking_effort(config.model.effort);
         if let Some(c) = config.model.context {
             o.context_fallback = Tokens(c);
         }
@@ -400,6 +404,51 @@ impl Options {
         // Local sampling settings mean nothing to a cloud API (and Claude refuses them).
         self.request_params.clear();
         self.keep_reasoning = false;
+    }
+
+    /// Translate `effort` into provider-specific `request_params` (OpenAI reasoning effort,
+    /// Anthropic adaptive effort / off flag, or local `enable_thinking`).
+    pub fn apply_thinking_effort(&mut self, effort: Option<ThinkingEffort>) {
+        self.thinking_effort = effort;
+        let Some(effort) = effort else { return };
+        match self.provider {
+            Some(CloudProvider::Anthropic) => {
+                if effort == ThinkingEffort::Off {
+                    self.request_params.insert("thinking_off".into(), serde_json::json!(true));
+                    self.request_params.remove("effort");
+                } else {
+                    self.request_params.remove("thinking_off");
+                    let wire = if effort == ThinkingEffort::XHigh { "max" } else { effort.as_str() };
+                    self.request_params.insert("effort".into(), serde_json::json!(wire));
+                }
+            }
+            Some(CloudProvider::OpenAi) => {
+                let wire = if effort == ThinkingEffort::Off { "low" } else { effort.as_str() };
+                self.request_params.insert("effort".into(), serde_json::json!(wire));
+            }
+            Some(CloudProvider::Google) => {
+                // Antigravity ACP chooses effort via the model variant slug.
+            }
+            None => {
+                if effort == ThinkingEffort::Off {
+                    let kwargs = self
+                        .request_params
+                        .entry("chat_template_kwargs".to_owned())
+                        .or_insert_with(|| serde_json::json!({}));
+                    if !kwargs.is_object() {
+                        *kwargs = serde_json::json!({});
+                    }
+                    if let Some(obj) = kwargs.as_object_mut() {
+                        obj.insert("enable_thinking".into(), serde_json::json!(false));
+                    }
+                } else if let Some(obj) =
+                    self.request_params.get_mut("chat_template_kwargs").and_then(serde_json::Value::as_object_mut)
+                    && obj.get("enable_thinking").and_then(serde_json::Value::as_bool) == Some(false)
+                {
+                    obj.insert("enable_thinking".into(), serde_json::json!(true));
+                }
+            }
+        }
     }
 
     /// A cloud model's key or ChatGPT subscription OAuth token, unless one was
@@ -482,6 +531,7 @@ pub struct ModelConfig {
     /// "anthropic" or "openai" when `id` is a cloud model.
     pub provider: Option<String>,
     pub context: Option<u64>,
+    pub effort: Option<ThinkingEffort>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -582,5 +632,25 @@ mod tests {
             Coords::Affine { x: Axis { scale: 1.45, offset: 8.0 }, y: Axis { scale: 0.99, offset: -32.0 } }
         );
         assert!(toml::from_str::<M>("coords = \"feet\"").is_err());
+    }
+
+    #[test]
+    fn apply_thinking_effort_translates_for_each_backend() {
+        let mut o = Options::new("http://127.0.0.1:8737/v1", "gemma-4-31b");
+        o.apply_thinking_effort(Some(ThinkingEffort::Off));
+        assert_eq!(o.request_params["chat_template_kwargs"]["enable_thinking"], serde_json::json!(false));
+        o.apply_thinking_effort(Some(ThinkingEffort::High));
+        assert_eq!(o.request_params["chat_template_kwargs"]["enable_thinking"], serde_json::json!(true));
+
+        o.use_cloud(CloudProvider::Anthropic, "claude-opus-5-5");
+        o.apply_thinking_effort(Some(ThinkingEffort::XHigh));
+        assert_eq!(o.request_params["effort"], serde_json::json!("max"));
+        o.apply_thinking_effort(Some(ThinkingEffort::Off));
+        assert_eq!(o.request_params["thinking_off"], serde_json::json!(true));
+        assert!(o.request_params.get("effort").is_none());
+
+        o.use_cloud(CloudProvider::OpenAi, "gpt-6.1-terra");
+        o.apply_thinking_effort(Some(ThinkingEffort::Medium));
+        assert_eq!(o.request_params["effort"], serde_json::json!("medium"));
     }
 }

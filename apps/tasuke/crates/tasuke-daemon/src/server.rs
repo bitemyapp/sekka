@@ -327,6 +327,7 @@ impl Inner {
         if let Some(p) = overrides.provider {
             let model = overrides.model.as_deref().unwrap_or(&o.model).to_owned();
             o.use_cloud(p, &model);
+            o.apply_thinking_effort(o.thinking_effort);
         } else if let Some(m) = &overrides.model {
             o.model = m.clone();
             if o.provider.is_none() {
@@ -408,6 +409,7 @@ fn apply_catalog_entry(o: &mut Options, entry: &tasuke_models::Entry) {
     {
         o.request_params.insert("chat_template_kwargs".into(), v);
     }
+    o.apply_thinking_effort(o.thinking_effort);
 }
 
 struct SocketGuard {

@@ -422,3 +422,45 @@ fn composer_machine_picker_in_night_and_day() {
         assert_golden(&mut h, w, format!("tests/snapshots/machine-picker-{name}.png"), 1.0);
     }
 }
+
+/// Layered 3-column model picker with all 4 providers connected and Google variants grouped.
+#[test]
+fn model_picker_google_in_night_and_day() {
+    use tasuke_models::{CloudModelInfo, CloudProvider};
+    use tasuke_window::app::{Account, Msg, PickerProvider};
+    for (theme, name) in THEMES {
+        let mut app = Tasuke::fixture("home").expect("home fixture");
+        let g_models = vec![
+            CloudModelInfo { id: "gemini-4-neon-low".into(), name: "Gemini 4 Neon (Low)".into(), context: None },
+            CloudModelInfo { id: "gemini-4-neon-medium".into(), name: "Gemini 4 Neon (Medium)".into(), context: None },
+            CloudModelInfo { id: "gemini-4-neon-high".into(), name: "Gemini 4 Neon (High)".into(), context: None },
+            CloudModelInfo { id: "gemini-4-neon-xhigh".into(), name: "Gemini 4 Neon (XHigh)".into(), context: None },
+            CloudModelInfo { id: "gemini-4-carbon-low".into(), name: "Gemini 4 Carbon (Low)".into(), context: None },
+            CloudModelInfo { id: "gemini-4-carbon-medium".into(), name: "Gemini 4 Carbon (Medium)".into(), context: None },
+            CloudModelInfo { id: "gemini-4-carbon-high".into(), name: "Gemini 4 Carbon (High)".into(), context: None },
+            CloudModelInfo { id: "gemini-pro-orchestrator-neon".into(), name: "Orchestrator (Neon)".into(), context: None },
+            CloudModelInfo { id: "claude-opus-5-5-low".into(), name: "Claude Opus 5.5 (Low)".into(), context: None },
+            CloudModelInfo { id: "claude-opus-5-5-high".into(), name: "Claude Opus 5.5 (High)".into(), context: None },
+        ];
+        app.models.set_account(CloudProvider::OpenAi, Account::Connected { hint: "demo".into(), from_env: false });
+        app.models.set_account(CloudProvider::Anthropic, Account::Connected { hint: "demo".into(), from_env: false });
+        app.models.set_account(
+            CloudProvider::Google,
+            Account::Acp {
+                agent_name: "Antigravity".into(),
+                connected: true,
+                binary_missing: false,
+                error: None,
+                models: g_models.clone(),
+            },
+        );
+        app.models.google_models = g_models;
+        let mut h = Harness::with(app, Appearance { theme, ..Appearance::default() }, false);
+        let w = h.window();
+        h.send(Msg::ModelPickerOpen);
+        h.send(Msg::ModelPickerProvider(PickerProvider::Google));
+        assert!(h.click_text(w, "Gemini 4 Neon"));
+        h.send(Msg::ModelPickerOpen);
+        assert_golden(&mut h, w, format!("tests/snapshots/model-picker-google-{name}.png"), 1.0);
+    }
+}

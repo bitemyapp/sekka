@@ -33,7 +33,7 @@ use crate::transcript::{Millis, Transcript};
 use crate::widgets::follow::Reading;
 
 mod picker;
-pub use picker::{ComposerPanel, ModelChoice, ModelPicker, PickerAction};
+pub use picker::{ComposerPanel, ModelChoice, ModelPicker, PickerAction, PickerProvider, strip_effort_label};
 
 pub const APP_ID: &str = "org.aizome.Tasuke";
 
@@ -503,6 +503,8 @@ pub struct Models {
     pub prefs: Preferences,
     pub installs: Installs,
     pub recent_models: Vec<ModelChoice>,
+    /// Preferred thinking / reasoning effort (`None` uses model/provider default).
+    pub effort: Option<tasuke_models::ThinkingEffort>,
     /// The local model in use (none while a cloud model is).
     pub in_use: Option<ModelId>,
     /// The cloud model in use, when it's one.
@@ -1102,11 +1104,13 @@ pub enum Msg {
     CommandMode(ConvId, u8),
     /// Open the switcher for the shared model used for upcoming turns.
     ModelPickerOpen,
+    ModelPickerProvider(PickerProvider),
     ModelPickerQuery(String),
     ModelPickerMove(i32),
     ModelPickerHover(Option<usize>),
     ModelPickerSubmit,
     ModelPickerSelect(PickerAction),
+    SetThinkingEffort(tasuke_models::ThinkingEffort),
     PermissionsOpen(ConvId),
     ComposerPanelClose,
     ScreenVision(ConvId, bool),
@@ -1524,6 +1528,7 @@ impl Tasuke {
                 prefs: Preferences::default(),
                 installs: Installs::new(),
                 recent_models: Vec::new(),
+                effort: None,
                 in_use: None,
                 cloud: None,
                 accounts: Vec::new(),
@@ -3643,8 +3648,19 @@ impl Tasuke {
                 }
                 self.project_picker = None;
                 self.composer_menu = None;
-                self.composer_panel = Some(ComposerPanel::Models(ModelPicker::default()));
+                let current = self.models.current_choice();
+                self.composer_panel = Some(ComposerPanel::Models(ModelPicker::for_current(current.as_ref())));
                 cx.focus("model-picker-search");
+            }
+            Msg::ModelPickerProvider(provider) => {
+                if let Some(ComposerPanel::Models(p)) = &mut self.composer_panel {
+                    p.provider = provider;
+                    p.query.clear();
+                    p.highlighted = 0;
+                    p.hovered = None;
+                    p.error = None;
+                    cx.focus("model-picker-search");
+                }
             }
             Msg::PermissionsOpen(id) => {
                 if self.page != Page::Conversation(id) {
@@ -3665,7 +3681,7 @@ impl Tasuke {
             }
             Msg::ModelPickerMove(delta) => {
                 if let Some(ComposerPanel::Models(p)) = &mut self.composer_panel {
-                    let len = self.models.picker_rows(&p.query).len();
+                    let len = self.models.picker_rows_for(p.provider, &p.query).len();
                     p.highlighted = p.highlighted.saturating_add_signed(delta as isize).min(len.saturating_sub(1));
                     p.hovered = None;
                 }
@@ -3677,12 +3693,13 @@ impl Tasuke {
             }
             Msg::ModelPickerSubmit => {
                 if let Some(ComposerPanel::Models(p)) = &self.composer_panel
-                    && let Some(row) = self.models.picker_rows(&p.query).get(p.highlighted)
+                    && let Some(row) = self.models.picker_rows_for(p.provider, &p.query).get(p.highlighted)
                 {
                     self.pick_model(row.action.clone(), cx);
                 }
             }
             Msg::ModelPickerSelect(action) => self.pick_model(action, cx),
+            Msg::SetThinkingEffort(effort) => self.set_thinking_effort(effort),
             Msg::CommandMode(id, mode) => {
                 self.composer_menu = None;
                 let (act, permission_mode) = match mode {

@@ -124,7 +124,8 @@ pub(crate) fn body_with_tools(
     if !built.mcp_servers.is_empty() {
         body.insert("mcp_servers".into(), Value::Array(built.mcp_servers));
     }
-    if adaptive(model) {
+    let thinking_off = params.get("thinking_off").and_then(Value::as_bool) == Some(true);
+    if adaptive(model) && !thinking_off {
         // A readable summary for the folded "Thinking" line. Claude's earlier
         // thinking holds only for the system prompt and tools it had then; a
         // note or the prompt changed in the middle of a conversation costs it
@@ -503,6 +504,24 @@ mod tests {
         assert_eq!(betas("claude-opus-5-5"), "server-side-fallback-2026-07-01,thinking-binding-controls-2026-08-01");
         assert_eq!(betas("claude-haiku-4-5"), "");
         assert!(body("claude-haiku-4-5", &messages, &[], Tokens(4096), &Map::new()).get("thinking").is_none());
+
+        let mut effort_params = Map::new();
+        effort_params.insert("effort".into(), json!("max"));
+        let with_effort = body("claude-opus-5-5", &messages, &[], Tokens(4096), &effort_params);
+        assert_eq!(with_effort["output_config"], json!({"effort": "max"}));
+        assert_eq!(
+            with_effort["thinking"],
+            json!({
+                "type": "adaptive",
+                "display": "summarized",
+                "block_binding": {"prefix_mismatch_behavior": "drop_block"},
+            })
+        );
+
+        let mut off_params = Map::new();
+        off_params.insert("thinking_off".into(), json!(true));
+        let suppressed = body("claude-opus-5-5", &messages, &[], Tokens(4096), &off_params);
+        assert!(suppressed.get("thinking").is_none());
     }
 
     #[test]

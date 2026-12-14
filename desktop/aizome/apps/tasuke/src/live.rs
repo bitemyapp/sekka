@@ -245,6 +245,7 @@ pub fn load(t: &mut Tasuke) {
         state: if installed { ModelState::Asleep } else { ModelState::Missing },
     };
     // A cloud model: its account is looked up once the window is open.
+    t.models.effort = config.model.effort;
     if let (Some(p), Some(id)) = (config.model.provider, config.model.id.clone()) {
         let r = tasuke_models::CloudModelRef { provider: p, id: id.0 };
         t.chip = Chip { name: t.models.cloud_name(&r), state: ModelState::Cloud(p) };
@@ -1528,6 +1529,7 @@ fn apply_catalog_options(options: &mut agent::Options, catalog: &tasuke_models::
     {
         options.request_params.insert("chat_template_kwargs".into(), j);
     }
+    options.apply_thinking_effort(options.thinking_effort);
 }
 
 /// Start a turn of `id` with `text` and optional `attachments`.
@@ -1544,6 +1546,7 @@ pub fn start(
     let paths = env.paths.clone();
     let tools_cfg = t.tools_panel.config.clone();
     let catalog = t.models.catalog.clone();
+    let effort = t.models.effort;
     let Some(c) = t.conversation_mut(id) else { return };
     if c.session.is_none() {
         match agent::Session::create_in_project(&data, c.project.as_deref()) {
@@ -1559,7 +1562,9 @@ pub fn start(
     }
     let Some(session) = &c.session else { return };
     let mut options = agent::Options::from_config();
+    options.thinking_effort = effort;
     apply_catalog_options(&mut options, &catalog);
+    options.apply_thinking_effort(effort);
     options.act = c.act;
     options.set_permission_mode(c.permission_mode);
     options.tools = tools_cfg;
@@ -2590,6 +2595,7 @@ pub fn test_vision(full_screen: bool) -> Result<String, String> {
 pub fn save_model(
     env: &Env,
     choice: &crate::app::ModelChoice,
+    effort: Option<tasuke_models::ThinkingEffort>,
     recent: &[crate::app::ModelChoice],
 ) -> Result<(), String> {
     use crate::app::ModelChoice;
@@ -2599,6 +2605,7 @@ pub fn save_model(
         ModelChoice::Cloud(r) => ModelId::new(r.id.clone()),
     });
     c.model.provider = choice.provider();
+    c.model.effort = effort;
     let window = c
         .other
         .entry("window".to_owned())
@@ -2917,11 +2924,15 @@ mod tests {
             provider: CloudProvider::Google,
             id: "acp/model-id".into(),
         });
-        for choices in [vec![cloud.clone(), local.clone()], vec![local, cloud]] {
-            save_model(&env(), &choices[0], &choices).unwrap();
+        for (choices, effort) in [
+            (vec![cloud.clone(), local.clone()], Some(tasuke_models::ThinkingEffort::XHigh)),
+            (vec![local, cloud], Some(tasuke_models::ThinkingEffort::Off)),
+        ] {
+            save_model(&env(), &choices[0], effort, &choices).unwrap();
             let mut app = Tasuke::empty(Backend::Live(env()), Clock::system(), false);
             load(&mut app);
             assert_eq!(app.models.current_choice().as_ref(), choices.first());
+            assert_eq!(app.models.effort, effort);
             assert_eq!(app.models.recent_models, choices);
             assert_eq!(app.collapsed_projects, groups);
             assert_eq!(app.last_project.as_deref(), Some("example"));
@@ -2942,7 +2953,7 @@ mod tests {
             server: tasuke_models::Server::new(&paths, &Config::default()),
             paths: paths.clone(),
         };
-        let err = save_model(&env, &crate::app::ModelChoice::Local(ModelId::new("gemma-4-31b")), &[]).unwrap_err();
+        let err = save_model(&env, &crate::app::ModelChoice::Local(ModelId::new("gemma-4-31b")), None, &[]).unwrap_err();
         assert!(err.contains("Refusing to overwrite malformed"), "{err}");
         assert_eq!(std::fs::read_to_string(paths.config_file()).unwrap(), broken);
         let _ = std::fs::remove_dir_all(&dir);
