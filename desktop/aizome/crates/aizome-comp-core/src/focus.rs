@@ -734,6 +734,25 @@ impl State {
         }
     }
 
+    /// Cancels the active logic pointer grab if it wraps a grab of type `G`
+    /// satisfying `pred`.
+    pub fn cancel_logic_pointer_grab_if<G: PointerGrab<State> + 'static>(
+        &mut self,
+        pred: impl FnOnce(&G) -> bool,
+    ) -> bool {
+        let Some(pointer) = self.az.seat.get_pointer() else { return false };
+        let matches = pointer
+            .with_grab(|_, g| g.downcast_ref::<Guarded<G>>().is_some_and(|w| pred(&w.inner)))
+            .unwrap_or(false);
+        if matches {
+            let serial = SERIAL_COUNTER.next_serial();
+            let time = smithay::backend::input::InputTime::from_millis(self.az.start.elapsed().as_millis() as u32);
+            pointer.unset_grab(self, serial, time);
+            self.lg.pointer_grab = None;
+        }
+        matches
+    }
+
     /// Whether the seat's pointer is currently held by a compositor logic grab
     /// (move, resize, tab slide, box click, marking menu) rather than a
     /// client's implicit click grab.

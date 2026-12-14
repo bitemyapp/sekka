@@ -681,7 +681,7 @@ pub(crate) fn configure_serial(st: &mut State, id: WinId) -> Option<Serial> {
     let size = requested.or_else(|| (placement != Placement::Free).then_some((rect.w, rect.h)));
     let bounds = st.az.output_for_rect(rect).map(|o| window_area(&st.az, &o));
     let insets = l.insets_for(id);
-    let hidden = parked || w.minimised || w.hidden;
+    let hidden = parked || !l.wm.is_shown(id);
     if let Some(toplevel) = m.toplevel().cloned() {
         toplevel.with_pending_state(|s| {
             use xdg_toplevel::State as S;
@@ -1549,7 +1549,20 @@ pub fn toplevel_request(st: &mut State, id: WinId, req: ToplevelRequest) {
                 after_placement(st, id, Some(old), desired);
             }
         }
-        ToplevelRequest::Decorations => st.configure(id),
+        ToplevelRequest::Decorations => {
+            if let Some(ssd) = st.az.windows.get(&id).map(|m| m.is_ssd()) {
+                let l = st.lg.m();
+                if l.wm.get(id).is_some_and(|w| w.ssd != ssd) {
+                    let old = l.wm.get(id).map(|w| w.rect).unwrap();
+                    if let Some(w) = l.wm.get_mut(id) {
+                        w.ssd = ssd;
+                    }
+                    l.window_changed(id);
+                    st.az.queue_redraw_rect(old);
+                }
+            }
+            st.configure(id);
+        }
     }
 }
 

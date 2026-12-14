@@ -1080,17 +1080,22 @@ impl State {
         let stacking_changed = view.stacking != self.az.view.stacking;
         let mut moved = stacking_changed;
         let mut x11_moved: Vec<(X11Surface, Rect, bool)> = Vec::new();
+        let mut x11_hidden_changed: Vec<(X11Surface, bool)> = Vec::new();
         for (id, w) in windows {
             if let Some(m) = self.az.windows.get_mut(&id)
                 && m.view != w
             {
                 let rect_changed = m.view.rect != w.rect;
                 let size_changed = m.view.rect.w != w.rect.w || m.view.rect.h != w.rect.h;
-                moved |= rect_changed || m.view.shown != w.shown;
-                if rect_changed
-                    && let Some(x11) = m.x11()
-                {
-                    x11_moved.push((x11.clone(), w.rect, size_changed));
+                let shown_changed = m.view.shown != w.shown;
+                moved |= rect_changed || shown_changed;
+                if let Some(x11) = m.x11() {
+                    if rect_changed {
+                        x11_moved.push((x11.clone(), w.rect, size_changed));
+                    }
+                    if shown_changed {
+                        x11_hidden_changed.push((x11.clone(), !w.shown));
+                    }
                 }
                 m.view = w;
             }
@@ -1099,6 +1104,9 @@ impl State {
             self.az.window_outputs_dirty = true;
         }
         self.az.view = view;
+        for (x11, hidden) in x11_hidden_changed {
+            let _ = x11.set_hidden(hidden);
+        }
         for (x11, rect, size_changed) in x11_moved {
             if size_changed {
                 crate::xwayland::sync_x11_geometry(&x11, rect);
