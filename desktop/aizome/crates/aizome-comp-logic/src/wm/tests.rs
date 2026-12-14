@@ -1173,3 +1173,141 @@ fn external_auth_prompts_float_and_keep_focus_against_startup_windows() {
     m.focus(Some(browser));
     assert!(m.should_auto_focus(later));
 }
+
+#[test]
+fn stack_after_inserts_beside_host_so_closing_returns_focus_to_host() {
+    let mut m = model();
+    let chrome = add(&mut m, "google-chrome");
+    let telegram = add(&mut m, "org.telegram.desktop");
+    let discord = add(&mut m, "discord");
+    let aizu = add(&mut m, "org.aizome.Aizu");
+    m.stack(chrome, telegram).unwrap();
+    m.stack(chrome, discord).unwrap();
+    m.stack(chrome, aizu).unwrap();
+    assert_eq!(m.group_of(chrome).unwrap().members, vec![chrome, telegram, discord, aizu]);
+
+    // Focused in the middle of a mixed-app stack: a new same-app window joins
+    // right after its host tab, not at the end beside an unrelated app.
+    m.focus(Some(telegram));
+    let viewer = open(&mut m, "org.telegram.desktop", Role::Ordinary, None);
+    assert_eq!(m.tab_host(viewer), Some(telegram));
+    m.stack_after(telegram, viewer).unwrap();
+    assert_eq!(m.group_of(chrome).unwrap().members, vec![chrome, telegram, viewer, discord, aizu]);
+    assert_eq!(m.focused(), Some(viewer));
+
+    // A nested same-app window opened from `viewer` lands beside `viewer`, and
+    // closing both unwinds cleanly back to `telegram`.
+    let viewer2 = open(&mut m, "org.telegram.desktop", Role::Ordinary, None);
+    assert_eq!(m.tab_host(viewer2), Some(viewer));
+    m.stack_after(viewer, viewer2).unwrap();
+    assert_eq!(m.group_of(chrome).unwrap().members, vec![chrome, telegram, viewer, viewer2, discord, aizu]);
+    assert_eq!(m.remove(viewer2), Refocus::To(Some(viewer)));
+    m.focus(Some(viewer));
+    assert_eq!(m.remove(viewer), Refocus::To(Some(telegram)));
+    m.focus(Some(telegram));
+    assert_eq!(m.group_of(chrome).unwrap().members, vec![chrome, telegram, discord, aizu]);
+
+    // Host at index 0: new tab lands at index 1, close returns to index 0.
+    m.focus(Some(chrome));
+    let chrome2 = open(&mut m, "google-chrome", Role::Ordinary, None);
+    m.stack_after(chrome, chrome2).unwrap();
+    assert_eq!(m.group_of(chrome).unwrap().members, vec![chrome, chrome2, telegram, discord, aizu]);
+    assert_eq!(m.remove(chrome2), Refocus::To(Some(chrome)));
+    m.focus(Some(chrome));
+
+    // Host at the last index: new tab lands after it, close returns to it.
+    m.focus(Some(aizu));
+    let aizu2 = open(&mut m, "org.aizome.Aizu", Role::Ordinary, None);
+    m.stack_after(aizu, aizu2).unwrap();
+    assert_eq!(m.group_of(chrome).unwrap().members, vec![chrome, telegram, discord, aizu, aizu2]);
+    assert_eq!(m.remove(aizu2), Refocus::To(Some(aizu)));
+    m.focus(Some(aizu));
+
+    // An unshown (hidden/minimised) focused window must not host auto-tabs.
+    m.get_mut(aizu).unwrap().hidden = true;
+    let aizu3 = open(&mut m, "org.aizome.Aizu", Role::Ordinary, None);
+    assert_eq!(m.tab_host(aizu3), None);
+}
+
+#[test]
+fn closing_active_tab_skips_hidden_or_minimised_neighbours_in_group() {
+    // Hidden left neighbour: skip left to a visible tab instead of vanishing
+    // the group.
+    let mut m = model();
+    let a = add(&mut m, "a");
+    let b = add(&mut m, "b");
+    let c = add(&mut m, "c");
+    m.stack(a, b).unwrap();
+    m.stack(a, c).unwrap();
+    m.hide_app("b");
+    m.focus(Some(c));
+    assert_eq!(m.remove(c), Refocus::To(Some(a)));
+    assert!(m.is_shown(a));
+
+    // Minimised left neighbour with a visible right neighbour: pick the right
+    // neighbour.
+    let mut m = model();
+    let a = add(&mut m, "a");
+    let b = add(&mut m, "b");
+    let c = add(&mut m, "c");
+    m.stack(a, b).unwrap();
+    m.stack(a, c).unwrap();
+    m.minimise(a);
+    m.focus(Some(b));
+    assert_eq!(m.remove(b), Refocus::To(Some(c)));
+    assert!(m.is_shown(c));
+}
+
+#[test]
+fn hiding_an_app_in_a_mixed_app_group_switches_to_a_visible_sibling() {
+    let mut m = model();
+    let chrome = add(&mut m, "chrome");
+    let telegram = add(&mut m, "telegram");
+    let discord = add(&mut m, "discord");
+    m.stack(chrome, telegram).unwrap();
+    m.stack(chrome, discord).unwrap();
+    m.focus(Some(telegram));
+
+    // Hiding Telegram switches the group to Chrome instead of hiding Chrome
+    // and Discord along with Telegram.
+    assert_eq!(m.hide_app("telegram"), Refocus::To(Some(chrome)));
+    assert_eq!(m.group_of(chrome).unwrap().active, chrome);
+    assert!(m.is_shown(chrome));
+    assert!(!m.is_shown(telegram));
+
+    // `hide_others` targeting a non-active tab in the group activates that
+    // tab so the kept app does not vanish.
+    m.show_app("telegram");
+    m.focus(Some(telegram));
+    assert_eq!(m.hide_others("chrome"), Refocus::To(Some(chrome)));
+    assert_eq!(m.group_of(chrome).unwrap().active, chrome);
+    assert!(m.is_shown(chrome));
+
+    // When every tab of a group belongs to the hidden app, keep `active` so
+    // unhiding restores the same tab.
+    let mut m = model();
+    let t1 = add(&mut m, "telegram");
+    let t2 = add(&mut m, "telegram");
+    m.stack(t1, t2).unwrap();
+    m.focus(Some(t2));
+    assert_eq!(m.hide_app("telegram"), Refocus::To(None));
+    assert_eq!(m.group_of(t1).unwrap().active, t2);
+    m.show_app("telegram");
+    assert!(m.is_shown(t2));
+}
+
+#[test]
+fn stacking_propagates_float_from_the_target_group() {
+    let mut m = model();
+    let a = add(&mut m, "a");
+    let b = add(&mut m, "b");
+    m.get_mut(a).unwrap().float = true;
+    m.stack(a, b).unwrap();
+    assert!(m.get(b).unwrap().float);
+
+    let c = add(&mut m, "c");
+    let d = add(&mut m, "d");
+    m.get_mut(d).unwrap().float = true;
+    m.stack(c, d).unwrap();
+    assert!(!m.get(d).unwrap().float);
+}
