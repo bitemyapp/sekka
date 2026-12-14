@@ -55,6 +55,10 @@ pub struct FieldSeen {
     pub menu_shown: bool,
     /// The compositor closed the menu (popup_done).
     pub menu_dismissed: bool,
+    /// The modifiers held, as the keyboard last said.
+    pub mods: u32,
+    /// Buttons pressed and let go, whichever surface had the pointer.
+    pub buttons: Vec<(u32, bool)>,
 }
 
 impl FieldSeen {
@@ -373,6 +377,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for App {
                 let to = seen.focus.unwrap_or_default();
                 seen.keys.push((to, key));
             }
+            wl_keyboard::Event::Modifiers { mods_depressed, .. } => app.seen.lock().unwrap().mods = mods_depressed,
             _ => {}
         }
     }
@@ -387,6 +392,9 @@ impl Dispatch<wl_pointer::WlPointer, ()> for App {
         _: &Connection,
         qh: &QueueHandle<Self>,
     ) {
+        if let wl_pointer::Event::Button { button, state: WEnum::Value(state), .. } = event {
+            app.seen.lock().unwrap().buttons.push((button, state == wl_pointer::ButtonState::Pressed));
+        }
         match event {
             wl_pointer::Event::Enter { serial, surface, surface_x, surface_y } if surface == app.surface => {
                 app.serial = serial;
