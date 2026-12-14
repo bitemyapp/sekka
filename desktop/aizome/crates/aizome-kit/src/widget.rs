@@ -411,6 +411,8 @@ pub enum FocusRing {
 pub struct PopoverContent {
     pub content: RawElement,
     pub open: bool,
+    /// Over its anchor rather than under it.
+    pub above: bool,
     pub on_dismiss: Option<MsgFn>,
 }
 

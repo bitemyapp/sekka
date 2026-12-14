@@ -297,6 +297,7 @@ impl Widget for SplitWidget {
 pub struct SidebarItem<Msg> {
     pub(crate) common: Common,
     icon: Option<Icon>,
+    mark: Option<Role>,
     label: Arc<str>,
     selected: bool,
     detail: Option<Arc<str>>,
@@ -314,6 +315,7 @@ pub fn sidebar_item<Msg>(
     SidebarItem {
         common: Common::sized(Length::Fill, Length::Shrink),
         icon: icon.into(),
+        mark: None,
         label: label.into(),
         selected,
         detail: None,
@@ -330,6 +332,13 @@ impl<Msg: Clone + Send + 'static> SidebarItem<Msg> {
 }
 
 impl<Msg> SidebarItem<Msg> {
+    /// A small square before the label, in `role`: something here waits,
+    /// or is under way.
+    pub fn mark(mut self, role: Role) -> Self {
+        self.mark = Some(role);
+        self
+    }
+
     /// Quiet text at the right end (a count, a state).
     pub fn detail(mut self, d: impl Into<Arc<str>>) -> Self {
         self.detail = Some(d.into());
@@ -341,6 +350,7 @@ impl<Msg> From<SidebarItem<Msg>> for Element<Msg> {
     fn from(s: SidebarItem<Msg>) -> Element<Msg> {
         let w = SidebarItemWidget {
             icon: s.icon,
+            mark: s.mark,
             label: s.label,
             selected: s.selected,
             detail: s.detail,
@@ -352,6 +362,7 @@ impl<Msg> From<SidebarItem<Msg>> for Element<Msg> {
 
 struct SidebarItemWidget {
     icon: Option<Icon>,
+    mark: Option<Role>,
     label: Arc<str>,
     selected: bool,
     detail: Option<Arc<str>>,
@@ -387,6 +398,12 @@ impl Widget for SidebarItemWidget {
             i.draw(cx.canvas, Point::new(x, ((r.height() - 16.0) / 2.0).round()), 16.0, c);
             x += 24.0;
         }
+        if let Some(role) = self.mark {
+            let side = 8.0;
+            let y = ((r.height() - side) / 2.0).round();
+            cx.canvas.fill_rect(Rect::new(x, y, x + side, y + side), t.role(role));
+            x += side + 8.0;
+        }
         let mut right = r.x1 - 10.0;
         if let Some(d) = &self.detail {
             let spec = TextSpec::new(
@@ -404,7 +421,7 @@ impl Widget for SidebarItemWidget {
     }
 
     fn hash(&self, h: &mut PaintHasher) {
-        h.str(&self.label).add(&(self.icon, self.selected, self.detail.as_deref()));
+        h.str(&self.label).add(&(self.icon, self.mark, self.selected, self.detail.as_deref()));
     }
 
     fn hit(&self) -> bool {

@@ -180,6 +180,10 @@ pub(crate) struct Win {
     /// What had the focus when it was hidden, focused again when it shows
     /// (unless the program focused something meanwhile).
     pub refocus: Option<NodeId>,
+    /// What [`Cx::focus`](crate::Cx::focus) last focused, until the next
+    /// view: should that view move the element of that name elsewhere
+    /// (another page with a field of the same name), the focus goes too.
+    pub asked_focus: Option<(NodeId, Arc<str>)>,
     /// To be viewed (and drawn) while hidden: it's drawn ahead.
     pub refresh: bool,
     /// Its videos where they were last placed (see `widgets::video`), and
@@ -228,6 +232,7 @@ impl Win {
             held: Vec::new(),
             held_widgets: Vec::new(),
             refocus: None,
+            asked_focus: None,
             refresh: false,
             videos: Vec::new(),
             opaque: None,
@@ -772,8 +777,15 @@ impl Core {
         }
         self.stats.damage(damage.len(), area, w.size.width * w.size.height);
         // What the pointer is over may have moved.
+        let asked = w.asked_focus.take();
         let focus_gone = w.focused.is_some_and(|f| w.tree.get(f).is_none());
         if focus_gone {
+            if let Some((id, name)) = asked
+                && w.focused == Some(id)
+                && w.tree.names.contains_key(&name)
+            {
+                self.pending_focus.push((Some(win), name));
+            }
             w.focused = None;
             if w.ime.0 {
                 w.ime = (false, None);
@@ -1483,11 +1495,12 @@ impl Core {
     fn sync_popovers(&mut self, win: WinId, platform: &mut dyn Platform) {
         let Some(w) = self.wins.get_mut(&win) else { return };
         let found = std::mem::take(&mut w.tree.popovers);
-        let mut wanted: Vec<(NodeId, Rect, RawElement, Option<MsgFn>, usize)> = Vec::new();
+        let mut wanted: Vec<(NodeId, Rect, RawElement, Option<MsgFn>, Placement, usize)> = Vec::new();
         for p in found {
             if p.content.open && !w.tree.nodes[p.node].dead {
                 let n = &w.tree.nodes[p.node];
-                wanted.push((n.id, n.rect, p.content.content, p.content.on_dismiss, p.node));
+                let placement = if p.content.above { Placement::Above } else { Placement::Below };
+                wanted.push((n.id, n.rect, p.content.content, p.content.on_dismiss, placement, p.node));
             }
         }
         // Close popovers no longer wanted.
@@ -1504,7 +1517,7 @@ impl Core {
                 self.close_win(*p, platform);
             }
         }
-        for (node, anchor, content, on_dismiss, idx) in wanted {
+        for (node, anchor, content, on_dismiss, placement, idx) in wanted {
             let mapper = self.mapper_chain(win, idx);
             let root = FloatingPanel::element(content);
             match existing.iter().find(|(_, n)| *n == node) {
@@ -1519,7 +1532,7 @@ impl Core {
                     self.open_popup(
                         win,
                         anchor,
-                        Placement::Below,
+                        placement,
                         true,
                         PopupKind::Popover { node, on_dismiss, anchor },
                         root,
