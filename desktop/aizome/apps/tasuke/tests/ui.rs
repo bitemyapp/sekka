@@ -1168,6 +1168,78 @@ fn a_backup_says_what_is_in_it() {
     assert_eq!(h.program().page, Page::Backup);
 }
 
+/// A backup with a project in it and no notes says so, and the project opens
+/// on its page rather than leading nowhere; so does a note still remembered.
+#[test]
+fn what_a_backup_has_opens_where_it_is_now() {
+    use std::sync::Arc;
+    use tasuke_window::app::ProjectItem;
+    use tasuke_window::memory::Contents;
+    let mut app = Tasuke::fixture("memory").expect("a fixture");
+    let file = tasuke_window::fixture::BACKUP;
+    let name = "WoW Quest Pilot";
+    app.projects = vec![ProjectItem {
+        id: "wow-quest-pilot".into(),
+        name: name.into(),
+        paths: Vec::new(),
+        description: "Classic WoW leveling addons".into(),
+        last_used: 0,
+    }];
+    (app.notes, app.states, app.tables) = Default::default();
+    app.looking.figures.clear();
+    app.snapshots.retain(|s| s.filename == file);
+    let then = Contents { projects: app.projects.clone(), ..Contents::default() };
+    app.looking.read = [(file.to_owned(), Ok(Arc::new(then)))].into();
+    let mut h = Harness::with(app, Appearance::default(), false);
+    let w = h.window();
+    h.send(Msg::Show(Page::Memory));
+    h.send(Msg::Memory(Act::OpenBackup(file.into())));
+    let all = h.texts(w).join("\n");
+    assert!(all.contains("It's the same as what Tasuke remembers now."), "{all}");
+    assert!(all.contains("There were no notes then, only your projects."), "{all}");
+    assert!(h.click_text(w, name), "{all}");
+    assert_eq!(h.program().page, Page::Projects);
+    let all = h.texts(w).join("\n");
+    assert!(all.contains(name) && all.contains("New conversation"), "{all}");
+
+    let mut h = harness("memory");
+    let w = h.window();
+    h.send(Msg::MemorySearch("nothing like it".into()));
+    h.send(Msg::Memory(Act::OpenBackup(file.into())));
+    assert!(!h.texts(w).join("\n").contains("There were no notes then"));
+    h.send(Msg::Fold("backup-same"));
+    let note = h.program().notes[0].clone();
+    assert!(h.click_text(w, &note.text), "{:?}", h.texts(w));
+    assert_eq!(h.program().page, Page::Memory);
+    assert!(h.find_id(w, "memory-edit").is_some(), "it's open to be changed: {:?}", h.texts(w));
+}
+
+/// The composer's two menus close for a press anywhere else in the window,
+/// and one gives way to the other.
+#[test]
+fn the_composers_menus_close_for_a_press_elsewhere() {
+    use aizome_kit::layout::Point;
+    use tasuke_window::app::ComposerMenu;
+    let mut h = harness("home");
+    let w = h.window();
+    let [mode, reach] = ["composer-mode", "composer-reach"].map(|id| h.find_id(w, id).expect(id).center());
+    for at in [mode, reach] {
+        h.click(w, at);
+        assert!(h.program().composer_menu.is_some());
+        assert_eq!(h.popups(w).len(), 1);
+        h.click(w, Point::new(900.0, 700.0));
+        assert_eq!(h.program().composer_menu, None);
+        assert!(h.popups(w).is_empty());
+    }
+    h.click(w, mode);
+    h.click(w, reach);
+    assert_eq!(h.program().composer_menu, Some(ComposerMenu::Reach));
+    assert_eq!(h.popups(w).len(), 1);
+    // The button that opened it closes it.
+    h.click(w, reach);
+    assert_eq!(h.program().composer_menu, None);
+}
+
 /// A table's row is written over and deleted from its page, and put back.
 #[test]
 fn a_row_of_a_table_is_changed() {

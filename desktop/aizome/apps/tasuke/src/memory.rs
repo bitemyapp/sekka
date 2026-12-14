@@ -580,6 +580,8 @@ pub enum Act {
     OpenBackup(String),
     GoBackTo(String),
     BringBack(Box<Kept>),
+    /// Show something a backup has where it's kept now.
+    OpenNow(Box<Kept>),
     // Tables.
     /// A table's name, and the backup it's in.
     OpenTable(String, Option<String>),
@@ -926,6 +928,24 @@ impl Tasuke {
                 self.looking.backup = Some(file);
                 self.folds.remove("backup-same");
                 self.page = Page::Backup;
+            }
+            Act::OpenNow(k) => {
+                let page = if matches!(*k, Kept::Project(_)) { Page::Projects } else { Page::Memory };
+                self.update(Msg::Show(page), cx);
+                match *k {
+                    Kept::Note(n) => {
+                        // Whatever is being searched for mustn't hide it.
+                        self.memory_search.clear();
+                        self.memory_scope_filter = None;
+                        self.memory_act(Act::EditNote(n.id), cx);
+                    }
+                    Kept::State(s) => self.memory_act(Act::EditState(s.scope, s.key), cx),
+                    // Found by its name among many.
+                    Kept::Project(p) => {
+                        self.project_filter = if self.projects.len() > 3 { p.name } else { String::new() };
+                    }
+                    Kept::Table(t) => self.memory_act(Act::OpenTable(t.name, None), cx),
+                }
             }
             Act::GoBackTo(file) => {
                 let Some(moment) = self.looking.moments.iter().find(|m| m.file == file) else { return };

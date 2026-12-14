@@ -6,7 +6,7 @@ use aizome_kit::prelude::*;
 use aizome_kit::widgets::layout::row as row_of;
 use aizome_kit::{column, row};
 
-use super::memory::{about, notice, table_row, words};
+use super::memory::{about, notice, pressed, table_row, words};
 use super::{fold, note, page, para};
 use crate::app::{Msg, Note, Page, ProjectItem, StateItem, TableItem, Tasuke};
 use crate::memory::{Act, Contents, Difference, Kept, MomentState, counted};
@@ -48,6 +48,9 @@ pub fn view(app: &Tasuke) -> Element<Msg> {
     parts.extend(notice(app));
     if d.is_none() {
         parts.push(note(Icon::CircleCheck, Role::Success, "It's the same as what Tasuke remembers now."));
+    }
+    if then.notes.is_empty() && then.states.is_empty() && then.tables.is_empty() && !then.projects.is_empty() {
+        parts.push(para("There were no notes then, only your projects."));
     }
 
     let file = &moment.file;
@@ -160,13 +163,27 @@ fn bring(k: Kept) -> Msg {
     Msg::Memory(Act::BringBack(Box::new(k)))
 }
 
+/// Something that's brought back when it's gone (`back`), and otherwise opens
+/// where it's kept now, to be read whole and changed.
+fn row_of_kept(glyph: Icon, title: &str, about: String, k: Kept, back: bool) -> Element<Msg> {
+    if back {
+        return kept(glyph, title, about, None, Some(k));
+    }
+    pressed(
+        vec![icon(glyph).size(15.0).role(Role::Text3).into(), words(title, about)],
+        Icon::ChevronRight,
+        format!("Open “{title}”"),
+        Msg::Memory(Act::OpenNow(Box::new(k))),
+    )
+}
+
 fn note_row(app: &Tasuke, n: &Note, clock: &Clock, back: bool) -> Element<Msg> {
-    kept(Icon::StickyNote, &n.text, about(app, n, clock), None, back.then(|| Kept::Note(n.clone())))
+    row_of_kept(Icon::StickyNote, &n.text, about(app, n, clock), Kept::Note(n.clone()), back)
 }
 
 fn state_row(s: &StateItem, back: bool) -> Element<Msg> {
     let about = format!("{} · {}", s.key, s.scope);
-    kept(Icon::Clock, &s.value, about, None, back.then(|| Kept::State(s.clone())))
+    row_of_kept(Icon::Clock, &s.value, about, Kept::State(s.clone()), back)
 }
 
 fn about_project(p: &ProjectItem) -> String {
@@ -177,5 +194,5 @@ fn about_project(p: &ProjectItem) -> String {
 }
 
 fn project_row(p: &ProjectItem, back: bool) -> Element<Msg> {
-    kept(Icon::FolderGit, &p.name, about_project(p), None, back.then(|| Kept::Project(p.clone())))
+    row_of_kept(Icon::FolderGit, &p.name, about_project(p), Kept::Project(p.clone()), back)
 }

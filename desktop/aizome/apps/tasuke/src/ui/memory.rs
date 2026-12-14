@@ -270,7 +270,8 @@ fn notes(app: &Tasuke, clock: &Clock) -> Element<Msg> {
                 .role(Role::Text3)
                 .wrap()
                 .line_height(1.45)
-                .center(),
+                .center()
+                .max_width(420.0),
         ]
         .spacing(8.0)
         .align(Align::Center);
