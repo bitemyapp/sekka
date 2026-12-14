@@ -207,7 +207,7 @@ fn column_strip_scrollbar_passes_wheel_and_drop_and_composites_over_preview() {
     let mut h = harness(&s, ThemeChoice::Night);
     let w = h.window();
     h.focus_window(w, true);
-    h.send(Msg::GoPath(w, preview_file));
+    h.send(Msg::GoPath(w, preview_file.clone()));
     settle(&mut h);
 
     // Columns overflow horizontally (home -> a -> b -> c -> preview).
@@ -217,7 +217,6 @@ fn column_strip_scrollbar_passes_wheel_and_drop_and_composites_over_preview() {
 
     let win = h.size(w);
     let col_c = h.find_id(w, "col-3").expect("column c visible");
-    let preview_title = h.find(w, "z-long-preview.txt").expect("preview title visible");
     let bar_y = col_c.y1 - 4.0;
 
     // 1. Vertical wheel 4pt above the bottom of the tall file column still
@@ -242,12 +241,18 @@ fn column_strip_scrollbar_passes_wheel_and_drop_and_composites_over_preview() {
     // 3. Scroll strip slightly left then back right so the horizontal scrollbar
     //    is visible over the preview, paint baseline, then scroll the preview
     //    vertically and verify exact compositing (no stale thumb pixels copied).
-    let preview_pt = Point::new(preview_title.center().x, col_c.y1 - 60.0);
+    //    The drop chose the dropped file: show the long one again first.
+    h.send(Msg::GoPath(w, preview_file));
+    settle(&mut h);
+    assert!(h.texts(w).iter().any(|t| t.contains("preview line 00")));
+    let col_c = h.find_id(w, "col-3").expect("column c visible");
+    let preview_pt = Point::new(col_c.x1 + 60.0, col_c.y1 - 60.0);
     h.scroll(w, preview_pt, Vec2::new(-30.0, 0.0));
     h.scroll(w, preview_pt, Vec2::new(30.0, 0.0));
     h.check_frame_exact(w, 2.0);
     h.scroll(w, preview_pt, Vec2::new(0.0, 96.0));
     let frame = h.check_frame_exact(w, 2.0);
+    assert!(frame.copied_pixels > 0, "the preview didn't scroll as pixels: {frame:?}");
     assert_eq!(
         frame.differing_pixels, 0,
         "vertical preview scroll copied horizontal strip scrollbar pixels: {frame:?}"
@@ -264,4 +269,58 @@ fn column_strip_scrollbar_passes_wheel_and_drop_and_composites_over_preview() {
     h.release(w, Point::new(thumb_pt.x, thumb_pt.y - 2.0), PointerButton::Left);
     let after_drag = h.find(w, "z-long-preview.txt").map(|r| r.x0);
     assert_eq!(before_drag, after_drag, "pressing horizontal thumb after auto-follow jumped columns");
+}
+
+#[test]
+fn scrolling_the_preview_leaves_the_dividers_grip_in_place() {
+    use aizome_kit::{Point, Vec2};
+
+    let s = Sandbox::new("preview-grip");
+    populate(&s);
+    let text: String = (0..40).map(|i| format!("preview line {i:02}: some wrapped text content\n")).collect();
+    let file = s.file("home/long-preview.txt", &text);
+    let mut h = harness(&s, ThemeChoice::Night);
+    let w = h.window();
+    h.focus_window(w, true);
+    h.send(Msg::GoPath(w, file));
+    settle(&mut h);
+    // One column and the preview fit, so the strip has no bar to repair
+    // the foot of the preview for.
+    let col = h.find_id(w, "col-0").expect("the column");
+    let at = Point::new(col.x1 + 60.0, col.y1 - 60.0);
+    h.move_to(w, at);
+    h.check_frame_exact(w, 2.0);
+    for dy in [10.0, 24.0, 40.0] {
+        h.scroll(w, at, Vec2::new(0.0, dy));
+        let frame = h.check_frame_exact(w, 2.0);
+        assert!(frame.copied_pixels > 0, "{frame:?}");
+        assert_eq!(frame.differing_pixels, 0, "the preview took the grip along: {frame:?}");
+    }
+}
+
+#[test]
+fn leaving_a_grip_for_the_rename_field_shows_the_fields_cursor() {
+    use aizome_kit::Point;
+    use aizome_kit::sidestep_ui::Cursor;
+
+    let s = Sandbox::new("grip-rename");
+    populate(&s);
+    for i in 0..60 {
+        s.file(&format!("home/many/item-{i:02}.txt"), "row\n");
+    }
+    let mut h = harness(&s, ThemeChoice::Night);
+    let w = h.window();
+    h.focus_window(w, true);
+    h.send(Msg::GoPath(w, s.home().join("many/item-59.txt")));
+    settle(&mut h);
+    h.send(Msg::StartRename(w));
+    settle(&mut h);
+    // The last file's at the foot of its column, beside the grip.
+    let col = h.find_id(w, "col-1").expect("the column");
+    let field = h.find_id(w, "rename").expect("the field");
+    let y = field.center().y;
+    h.move_to(w, Point::new(col.x1 - 1.0, y));
+    assert_eq!(h.platform.cursors.values().copied().last(), Some(Cursor::ColResize));
+    h.move_to(w, Point::new(field.x1 - 4.0, y));
+    assert_eq!(h.platform.cursors.values().copied().last(), Some(Cursor::Text));
 }

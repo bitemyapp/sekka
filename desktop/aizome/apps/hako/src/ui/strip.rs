@@ -80,6 +80,16 @@ impl<Msg: Clone + Send + 'static> Strip<Msg> {
         )
     }
 
+    /// Where the dividers in sight are, across a strip scrolled to `offset`.
+    fn dividers(&self, offset: f64) -> impl Iterator<Item = f64> + '_ {
+        (1..self.n).map(move |i| self.x_of(i) - offset).filter(|&x| x > 0.0 && x < self.viewport)
+    }
+
+    /// The grip drawn at the foot of the divider at `x`.
+    fn grip(&self, x: f64) -> Rect {
+        Rect::new(x - 4.0, self.height - GRIP + 5.0, x + 4.0, self.height - 5.0)
+    }
+
     /// Whether `x` (content points) at `y` is on a divider's grip, at
     /// its foot.
     fn divider_at(&self, x: f64, y: f64, height: f64) -> bool {
@@ -136,7 +146,10 @@ impl<Msg: Clone + Send + 'static> Widget for Strip<Msg> {
         }
         let off = st.offset;
         self.bars = ScrollBars::new().sync(cx, self.bar_metrics(off));
+        // The grips too: a preview scrolls under its divider's.
         self.fixed = self.bars.tracks();
+        let grips: Vec<Rect> = self.dividers(off).map(|x| self.grip(x)).collect();
+        self.fixed.extend(grips);
         for i in 0..n {
             let w = if i + 1 == n { last.max(size.width - self.x_of(i) + off) } else { self.width };
             cx.layout_child(i, Constraints::tight(Size::new(w, size.height)));
@@ -156,16 +169,13 @@ impl<Msg: Clone + Send + 'static> Widget for Strip<Msg> {
         let st = cx.state::<StripState>();
         let off = st.map_or(0.0, |s| s.offset);
         let near = st.is_some_and(|s| s.near || s.resizing.is_some());
-        for i in 1..self.n {
-            let x = self.x_of(i) - off;
-            if x <= 0.0 || x >= b.x1 {
-                continue;
-            }
+        for x in self.dividers(off) {
             cx.canvas.fill_rect(Rect::new(x - 1.0, 0.0, x, b.y1), if near { t.focus() } else { t.line() });
             // The grip at its foot: two short rules either side.
             let g = if near { t.focus() } else { t.text3() };
-            for dx in [-4.0, 3.0] {
-                cx.canvas.fill_rect(Rect::new(x + dx, b.y1 - GRIP + 5.0, x + dx + 1.0, b.y1 - 5.0), g);
+            let grip = self.grip(x);
+            for x0 in [grip.x0, grip.x1 - 1.0] {
+                cx.canvas.fill_rect(Rect::new(x0, grip.y0, x0 + 1.0, grip.y1), g);
             }
         }
         ScrollBars::new().paint(cx);
@@ -263,7 +273,7 @@ impl<Msg: Clone + Send + 'static> Widget for Strip<Msg> {
                 if near != st.near {
                     st.near = near;
                     if !near {
-                        cx.set_cursor(Cursor::Default);
+                        cx.reset_cursor();
                     }
                     cx.invalidate();
                 }

@@ -1278,6 +1278,7 @@ fn nested_scroll_repairs_parent_overlay_scrollbar_on_vertical_scroll() {
     h.check_frame_exact(w, 2.0);
     h.scroll(w, outer.center(), Vec2::new(0.0, 96.0));
     let frame = h.check_frame_exact(w, 2.0);
+    assert!(frame.copied_pixels > 0, "{frame:?}");
     assert_eq!(frame.differing_pixels, 0, "inner vertical scroll copied outer horizontal scrollbar: {frame:?}");
 }
 
@@ -1370,5 +1371,6 @@ fn scrolling_a_row_repairs_the_lists_overlay_bar() {
     h.check_frame_exact(w, 2.0);
     h.scroll(w, at, Vec2::new(96.0, 0.0));
     let frame = h.check_frame_exact(w, 2.0);
+    assert!(frame.copied_pixels > 0, "{frame:?}");
     assert_eq!(frame.differing_pixels, 0, "{frame:?}");
 }
