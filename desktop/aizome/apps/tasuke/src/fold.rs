@@ -115,7 +115,10 @@ pub fn rows(items: &[Item]) -> Vec<Row> {
 /// file's name.
 fn brief(t: &Tool) -> String {
     let target = t.described.target.lines().next().unwrap_or("").trim();
-    let target = if t.call.name == "read_file" { target.rsplit('/').next().unwrap_or(target) } else { target };
+    let is_read = t.call.name == "read_file"
+        || (t.call.name == "acp_tool"
+            && t.call.args.get("kind").and_then(|v| v.as_str()) == Some("read"));
+    let target = if is_read { target.rsplit('/').next().unwrap_or(target) } else { target };
     const MOST: usize = 40;
     if target.chars().count() > MOST {
         let cut: String = target.chars().take(MOST - 1).collect();
@@ -241,5 +244,49 @@ mod tests {
         let Row::Looked(grown) = rows(&t.items)[0].clone() else { panic!() };
         assert_eq!(grown.key, first.key);
         assert_eq!(grown.items.len(), 3);
+    }
+
+    #[test]
+    fn consecutive_acp_looks_fold_while_mutations_break_the_run() {
+        let mut t = Transcript::new();
+        t.user("Check the repo", 0);
+        t.apply(
+            Event::ToolCall {
+                id: "acp1".into(),
+                call: ToolCall::new(
+                    "acp_tool",
+                    json!({"title": "mcp_tasuke_recall_memory", "kind": "other", "detail": "naming", "read_only": true}),
+                ),
+                needs: Approval::None,
+            },
+            1,
+        );
+        t.apply(
+            Event::ToolCall {
+                id: "acp2".into(),
+                call: ToolCall::new(
+                    "acp_tool",
+                    json!({"title": "/home/u/src/session.rs", "kind": "read", "detail": "", "read_only": true}),
+                ),
+                needs: Approval::None,
+            },
+            2,
+        );
+        t.apply(
+            Event::ToolCall {
+                id: "acp3".into(),
+                call: ToolCall::new(
+                    "acp_tool",
+                    json!({"title": "/home/u/src/session.rs", "kind": "edit", "detail": "", "read_only": false}),
+                ),
+                needs: Approval::Ask { reason: "edit".into() },
+            },
+            3,
+        );
+        assert_eq!(shape(&t), ["item 0", "looked [1, 2]", "item 3"]);
+        let Row::Looked(run) = &rows(&t.items)[1] else { panic!() };
+        let h = run.headline(&t.items);
+        assert_eq!(h.words(), "Looking at 2 things…");
+        assert_eq!(h.targets, ["naming", "session.rs"]);
     }
 }

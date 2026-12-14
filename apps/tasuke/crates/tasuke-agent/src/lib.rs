@@ -47,11 +47,13 @@ pub mod root;
 pub mod session;
 pub mod skills;
 mod textcalls;
+pub mod title;
 mod tools;
 mod turn;
 mod usage;
 pub mod vision;
 
+pub use acp::shutdown_warm_acp;
 pub use agent::{Agent, TurnControl, TurnHandle};
 pub use chat::{Attachment, Part};
 pub use context::{PromptPart, added_to_prompt};
@@ -71,4 +73,5 @@ pub use memory::{
 pub use options::{Axis, Config, Coords, DEFAULT_PORT, DataDir, Options, read_api_key};
 pub use session::{Entry, Session};
 pub use skills::{Skill, Skills};
+pub use title::{generate_title, sanitize_title};
 pub use vision::{CaptureTarget, CapturedFrame, CropRect, PreflightInfo, VisionBuffer, VisionPolicy, WindowContext};

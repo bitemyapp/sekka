@@ -1533,7 +1533,7 @@ mod tests {
         assert!(seen[2].contains("looked") && seen[2].contains("They said: not now"));
         // The session can be read back and continued.
         let again = Session::load(&dir, session.id()).unwrap();
-        assert_eq!(again.title(), "check things");
+        assert_eq!(again.title(), "Check things");
         let (history, last) = again.history().unwrap();
         assert_eq!(last, TurnNumber(1));
         assert_eq!(history.len(), 6);

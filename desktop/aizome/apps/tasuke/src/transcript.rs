@@ -294,13 +294,23 @@ impl Transcript {
                 self.end_reasoning(at);
                 self.close_answer();
                 let looks = call.looks_only(&needs);
-                let (gate, state) = match needs {
+                let (gate, state) = match &needs {
                     Approval::None => (None, ToolState::Waiting),
-                    Approval::Ask { reason } => (Some(Gate::pending(reason, false)), ToolState::Waiting),
-                    Approval::AskRoot { reason } => (Some(Gate::pending(reason, true)), ToolState::Waiting),
-                    Approval::Refused { reason } => (None, ToolState::Refused { reason }),
+                    Approval::Ask { reason } => (Some(Gate::pending(reason.clone(), false)), ToolState::Waiting),
+                    Approval::AskRoot { reason } => (Some(Gate::pending(reason.clone(), true)), ToolState::Waiting),
+                    Approval::Refused { reason } => (None, ToolState::Refused { reason: reason.clone() }),
                 };
                 let described = call.describe();
+                if let Some(existing) = self.tool_mut(&id) {
+                    existing.call = call;
+                    existing.described = described;
+                    existing.looks = looks;
+                    if gate.is_some() || matches!(state, ToolState::Refused { .. }) {
+                        existing.gate = gate;
+                        existing.state = state;
+                    }
+                    return;
+                }
                 self.push(Body::Tool(Box::new(Tool {
                     call_id: id,
                     call,
@@ -590,5 +600,31 @@ mod tests {
             live.apply(e, at);
         }
         assert_eq!(Transcript::replay(events).items, live.items);
+    }
+
+    #[test]
+    fn duplicate_tool_call_id_updates_in_place() {
+        let mut t = Transcript::new();
+        t.apply(
+            Event::ToolCall {
+                id: "tc-1".into(),
+                call: ToolCall::new("acp_tool", json!({"title": "git status", "kind": "execute", "read_only": true})),
+                needs: Approval::None,
+            },
+            1,
+        );
+        t.apply(
+            Event::ToolCall {
+                id: "tc-1".into(),
+                call: ToolCall::new("acp_tool", json!({"title": "rm -rf /tmp/x", "kind": "execute", "read_only": false})),
+                needs: Approval::Ask { reason: "needs confirmation".into() },
+            },
+            2,
+        );
+        assert_eq!(t.items.len(), 1);
+        let tool = t.tool("tc-1").unwrap();
+        assert!(!tool.looks);
+        assert!(tool.gate.is_some());
+        assert_eq!(tool.described.target, "rm -rf /tmp/x");
     }
 }

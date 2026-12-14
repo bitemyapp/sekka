@@ -50,8 +50,12 @@ pub(crate) enum Record {
         text: String,
         keep: usize,
     },
-    /// A user-supplied name always takes precedence over the suggested title.
-    Title { title: String },
+    /// A user-supplied (or background LLM-generated) name taking precedence over the placeholder.
+    Title {
+        title: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        auto: bool,
+    },
     /// Project attached to (or detached from) this session.
     Project {
         project: Option<String>,
@@ -76,6 +80,8 @@ pub struct Session {
     id: SessionId,
     path: PathBuf,
     title: String,
+    title_explicit: bool,
+    title_manual: bool,
     project: Option<String>,
     created: Timestamp,
     updated: Timestamp,
@@ -105,7 +111,16 @@ impl Session {
             f.write_all(format!("{pline}\n").as_bytes())?;
         }
         f.sync_all()?;
-        Ok(Session { id, path, title: String::new(), project: clean_project, created, updated: created })
+        Ok(Session {
+            id,
+            path,
+            title: String::new(),
+            title_explicit: false,
+            title_manual: false,
+            project: clean_project,
+            created,
+            updated: created,
+        })
     }
 
     pub fn load(dir: &DataDir, id: &SessionId) -> io::Result<Session> {
@@ -124,6 +139,8 @@ impl Session {
             .unwrap_or_default();
         let mut created = None;
         let mut title = String::new();
+        let mut title_explicit = false;
+        let mut title_manual = false;
         let mut project = None;
         let file = File::open(&path)?;
         for (idx, line) in BufReader::new(file).lines().enumerate() {
@@ -143,13 +160,26 @@ impl Session {
                     Record::User { text, attachments, .. } if title.is_empty() => {
                         title = make_title_with_attachments(&text, &attachments);
                     }
-                    Record::Title { title: name } => title = name,
+                    Record::Title { title: name, auto } => {
+                        title = name;
+                        title_explicit = true;
+                        title_manual = !auto;
+                    }
                     Record::Project { project: p, .. } => project = p,
                     _ => {}
                 }
             }
         }
-        Ok(Session { id, path, title, project, created: created.unwrap_or(updated), updated })
+        Ok(Session {
+            id,
+            path,
+            title,
+            title_explicit,
+            title_manual,
+            project,
+            created: created.unwrap_or(updated),
+            updated,
+        })
     }
 
     /// Every conversation, the most recently changed first.
@@ -185,9 +215,17 @@ impl Session {
         &self.id
     }
 
-    /// The first request's first line, shortened; empty until there is one.
+    /// The first request's first line, shortened, or its saved title; empty until there is one.
     pub fn title(&self) -> &str {
         &self.title
+    }
+
+    pub fn has_explicit_title(&self) -> bool {
+        self.title_explicit
+    }
+
+    pub fn has_manual_title(&self) -> bool {
+        self.title_manual
     }
 
     /// Persist a manual rename without adding anything to the chat history.
@@ -197,10 +235,36 @@ impl Session {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "Use a single line of 1–100 characters."));
         }
         let mut writer = Writer::open(self)?;
-        writer.append(&Record::Title { title: title.to_owned() })?;
+        writer.append(&Record::Title { title: title.to_owned(), auto: false })?;
         writer.sync()?;
         self.title = title.to_owned();
+        self.title_explicit = true;
+        self.title_manual = true;
         Ok(())
+    }
+
+    /// Persist a background-generated conversation title unless a manual rename already exists
+    /// (or always overwrite when `force` is true).
+    pub fn set_auto_title(&mut self, title: &str, force: bool) -> io::Result<bool> {
+        let title = title.trim();
+        if title.is_empty() || title.contains(char::is_control) || title.chars().count() > 100 {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "Invalid generated title."));
+        }
+        if !force
+            && let Ok(records) = read_records(&self.path)
+            && records.iter().any(|r| matches!(r, Record::Title { auto: false, .. }))
+        {
+            self.title_explicit = true;
+            self.title_manual = true;
+            return Ok(false);
+        }
+        let mut writer = Writer::open(self)?;
+        writer.append(&Record::Title { title: title.to_owned(), auto: true })?;
+        writer.sync()?;
+        self.title = title.to_owned();
+        self.title_explicit = true;
+        self.title_manual = false;
+        Ok(true)
     }
 
     /// Project slug attached to this session, if any.
@@ -291,17 +355,35 @@ impl Session {
 /// what the person asked, where the words matched, and the changes that
 /// ran with their approval. At most `limit` characters, for the model.
 pub fn search(dir: &DataDir, query: &str, exclude: Option<&SessionId>, limit: usize) -> String {
+    let trimmed_query = query.trim();
+    let recent_mode = matches!(trimmed_query.to_ascii_lowercase().as_str(), "*" | "recent" | "latest");
     let words: Vec<String> = query
         .to_lowercase()
         .split(|c: char| !c.is_alphanumeric() && c != '-' && c != '.')
         .filter(|w| w.len() > 2)
         .map(str::to_owned)
         .collect();
-    if words.is_empty() {
+    if words.is_empty() && !recent_mode {
         return "Give a few words to search for.".into();
     }
+    let sessions = Session::list(dir).unwrap_or_default();
+    let format_recent = |limit_left: usize| -> String {
+        let mut out = String::new();
+        for s in sessions.iter().filter(|s| exclude != Some(&s.id)).take(5) {
+            let line = format!("{} — {}\n", day(s.updated), s.title);
+            if out.len() + line.len() > limit_left {
+                break;
+            }
+            out.push_str(&line);
+        }
+        out
+    };
+    if recent_mode {
+        let list = format_recent(limit);
+        return if list.is_empty() { "No earlier conversations found.".into() } else { list };
+    }
     let mut hits = Vec::new();
-    for s in Session::list(dir).unwrap_or_default() {
+    for s in &sessions {
         if exclude == Some(&s.id) {
             continue;
         }
@@ -327,7 +409,7 @@ pub fn search(dir: &DataDir, query: &str, exclude: Option<&SessionId>, limit: us
                 _ => {}
             }
         }
-        let text = format!("{}\n{}\n{}", asked.join("\n"), said, changed.join("\n"));
+        let text = format!("{}\n{}\n{}\n{}", s.title, asked.join("\n"), said, changed.join("\n"));
         let lower = text.to_lowercase();
         let score = words.iter().filter(|w| lower.contains(w.as_str())).count();
         if score == 0 {
@@ -344,7 +426,12 @@ pub fn search(dir: &DataDir, query: &str, exclude: Option<&SessionId>, limit: us
         ));
     }
     if hits.is_empty() {
-        return format!("No earlier conversation mentions {query:?}.");
+        let recent = format_recent(limit.saturating_sub(120));
+        return if recent.is_empty() {
+            format!("No earlier conversation mentions {query:?}.")
+        } else {
+            format!("No earlier conversation mentions {query:?}.\n\nRecent conversations:\n{recent}")
+        };
     }
     hits.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
     let mut out = String::new();
@@ -391,51 +478,61 @@ fn day(t: Timestamp) -> String {
     }
 }
 
-/// Keep short prompts intact. For longer requests, extract the topic locally
-/// so even offline and failed turns have a useful name.
+/// Keep short prompts and clean first clauses intact rather than stripping stop words.
 pub fn suggested_title(text: &str) -> String {
     let line = text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
-    // Prefer an explicitly suggested name over keywords.
+    if line.is_empty() {
+        return String::new();
+    }
+    // Prefer an explicitly suggested name over general heuristics.
     if let Some((before, rest)) = line.split_once(['"', '“'])
         && let Some((name, _)) = rest.split_once(['"', '”'])
-        && matches!(before.split_whitespace().next_back().map(str::to_ascii_lowercase).as_deref(),
-            Some("name" | "title" | "session" | "conversation" | "called" | "named" | "titled"))
-        && !name.trim().is_empty() && name.chars().count() <= TITLE_CHARS
+        && matches!(
+            before.split_whitespace().next_back().map(str::to_ascii_lowercase).as_deref(),
+            Some("name" | "title" | "session" | "conversation" | "called" | "named" | "titled")
+        )
+        && !name.trim().is_empty()
+        && name.chars().count() <= TITLE_CHARS
     {
         return name.trim().to_owned();
     }
-    if line.split_whitespace().take(8).count() < 8 {
-        return make_title(line);
-    }
-    let topic = line.split(['?', '!']).next().unwrap_or(line);
-    let mut words = Vec::new();
-    for token in topic.split_whitespace().take(64) {
-        let word = token.trim_matches(|c: char| !c.is_alphanumeric() && !matches!(c, '+' | '#'));
-        let lower = word.to_ascii_lowercase();
-        if matches!(lower.as_str(),
-            "" | "a" | "an" | "the" | "and" | "or" | "of" | "how" | "why" | "what" | "where" | "when"
-            | "can" | "could" | "would" | "should" | "do" | "does" | "did" | "is" | "are" | "be" | "was"
-            | "i" | "i'm" | "my" | "me" | "you" | "we" | "our" | "it" | "this" | "that" | "themselves"
-            | "for" | "to" | "in" | "on" | "with" | "at" | "up" | "please" | "help" | "need" | "want"
-            | "have" | "way" | "come" | "like" | "hey" | "just" | "there" | "about" | "some" | "get"
-        ) {
-            continue;
+    let collapsed = line.split_whitespace().collect::<Vec<_>>().join(" ");
+    let first_clause = split_first_sentence(&collapsed).unwrap_or(&collapsed);
+    let candidate = if first_clause.chars().count() >= 12 && first_clause.chars().count() <= TITLE_CHARS {
+        first_clause
+    } else {
+        &collapsed
+    };
+    let cased = sentence_case_first_word(candidate);
+    make_title(&cased)
+}
+
+fn split_first_sentence(s: &str) -> Option<&str> {
+    let mut iter = s.char_indices().peekable();
+    while let Some((idx, ch)) = iter.next() {
+        if matches!(ch, '?' | '!') {
+            return Some(s[..=idx].trim());
         }
-        let mut chars = word.chars();
-        let Some(first) = chars.next() else { continue };
-        let label = if chars.clone().any(char::is_uppercase) {
-            word.to_owned()
-        } else {
-            format!("{}{}", first.to_uppercase(), chars.as_str())
-        };
-        if !words.contains(&label) {
-            words.push(label);
-        }
-        if words.len() == 5 {
-            break;
+        if ch == '.' && iter.peek().is_none_or(|(_, next)| next.is_whitespace()) {
+            return Some(s[..idx].trim());
         }
     }
-    if words.len() < 2 { make_title(line) } else { make_title(&words.join(" ")) }
+    None
+}
+
+fn sentence_case_first_word(s: &str) -> String {
+    let first = s.split_whitespace().next().unwrap_or("");
+    let looks_literal = first.starts_with(['/', '~', '-', '.'])
+        || first.contains("://")
+        || first.chars().skip(1).any(char::is_uppercase);
+    if looks_literal {
+        return s.to_owned();
+    }
+    let mut chars = s.chars();
+    match chars.next() {
+        Some(ch) if ch.is_lowercase() => format!("{}{}", ch.to_uppercase(), chars.as_str()),
+        _ => s.to_owned(),
+    }
 }
 
 pub(crate) fn make_title(text: &str) -> String {
@@ -728,14 +825,30 @@ mod tests {
             suggested_title(r#"For Tasuke, can we have it name the session "Tasuke Session Autonaming"?"#),
             "Tasuke Session Autonaming"
         );
-        let prompt = "Could you please help me fix the Bluetooth audio on my laptop?";
-        assert_eq!(suggested_title(prompt), "Fix Bluetooth Audio Laptop");
+        let prompt = "could you please help me fix the Bluetooth audio on my laptop?";
+        assert_eq!(suggested_title(prompt), "Could you please help me fix the Bluetooth audio on my…");
+        assert_eq!(suggested_title("is the naming convention fixed?"), "Is the naming convention fixed?");
         let dir = temp_dir();
         let mut s = Session::create(&dir).unwrap();
+        assert!(!s.has_explicit_title());
+        assert!(!s.has_manual_title());
+        assert!(s.set_auto_title("Auto Title", false).unwrap());
+        let loaded = Session::load(&dir, s.id()).unwrap();
+        assert_eq!(loaded.title(), "Auto Title");
+        assert!(loaded.has_explicit_title());
+        assert!(!loaded.has_manual_title());
+
         s.rename("First name").unwrap();
         s.rename("  My headphones  ").unwrap();
         assert!(s.rename(" ").is_err());
+        assert!(!s.set_auto_title("Should Not Clobber", false).unwrap());
         assert_eq!(Session::load(&dir, s.id()).unwrap().title(), "My headphones");
+        assert!(Session::load(&dir, s.id()).unwrap().has_manual_title());
+
+        assert!(s.set_auto_title("Regenerated Title", true).unwrap());
+        let reloaded = Session::load(&dir, s.id()).unwrap();
+        assert_eq!(reloaded.title(), "Regenerated Title");
+        assert!(!reloaded.has_manual_title());
     }
 
     #[test]

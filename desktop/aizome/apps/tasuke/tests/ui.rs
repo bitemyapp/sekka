@@ -2073,6 +2073,30 @@ fn layered_model_picker_company_tabs_google_variants_and_thinking() {
     assert_eq!(h.program().models.cloud.as_ref().unwrap().id, "gemini-4-neon-low");
 }
 
+#[test]
+fn title_generated_updates_window_title_and_respects_manual_rename() {
+    let mut h = harness("home");
+    let id = current(&h);
+    h.send(Msg::Suggest(id, "is the naming convention fixed?".into()));
+
+    // Automatic title applies before any manual rename.
+    h.send(Msg::TitleGenerated(id, "Session Autonaming Fix".into(), false));
+    assert_eq!(h.program().window_title(), "Session Autonaming Fix — Tasuke");
+
+    // Once the user saves a manual name, non-forced auto-titles are ignored.
+    h.send(Msg::Rename(id));
+    h.send(Msg::RenameDraft("Custom Thread Name".into()));
+    let w = h.window();
+    assert!(h.click_text(w, "Save"));
+    h.send(Msg::TitleGenerated(id, "Overwrite Attempt".into(), false));
+    assert_eq!(h.program().window_title(), "Custom Thread Name — Tasuke");
+
+    // An explicit Regenerate title (`force = true`) replaces the manual title.
+    h.send(Msg::TitleGenerated(id, "Regenerated Thread Title".into(), true));
+    assert_eq!(h.program().window_title(), "Regenerated Thread Title — Tasuke");
+    assert!(!h.program().conversation(id).unwrap().title_manual);
+}
+
 fn harness_from(app: Tasuke) -> Harness<Tasuke> {
     Harness::with(app, Appearance::default(), false)
 }

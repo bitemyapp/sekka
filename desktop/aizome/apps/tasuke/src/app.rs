@@ -225,6 +225,10 @@ pub enum Turn {
 pub struct Conversation {
     pub id: ConvId,
     pub title: String,
+    /// True once the user explicitly saved a custom name for this conversation.
+    pub title_manual: bool,
+    /// True once an LLM title has been persisted or requested for this conversation.
+    pub title_generated: bool,
     /// When it last changed: the sidebar's order.
     pub updated: Millis,
     pub transcript: Transcript,
@@ -304,6 +308,8 @@ impl Conversation {
         Conversation {
             id,
             title: String::new(),
+            title_manual: false,
+            title_generated: false,
             updated: at,
             transcript: Transcript::new(),
             draft: EditorContent::new(""),
@@ -1074,6 +1080,8 @@ pub enum Msg {
     RenameDraft(String),
     RenameSave,
     RenameCancel,
+    RegenerateTitle(ConvId),
+    TitleGenerated(ConvId, String, bool),
     Edit(ConvId, EditorAction),
     /// Paste from the system clipboard into `ConvId` (plain_text_only when true).
     Paste(ConvId, bool),
@@ -2444,14 +2452,18 @@ impl Tasuke {
         let now = self.now();
         let Some(c) = self.conversation_mut(id) else { return };
         let mut finished = false;
+        let mut finished_done = false;
         // The model answering (thinking, writing, asking for a tool) means
         // it's loaded.
         let mut answering = false;
         let mut starting = false;
         let mut tps = None;
         for e in events {
-            if let Event::TurnFinished { decode_tps, .. } = &e {
+            if let Event::TurnFinished { decode_tps, reason, .. } = &e {
                 tps = *decode_tps;
+                if *reason == crate::agent::FinishReason::Done {
+                    finished_done = true;
+                }
             }
             if let Event::Notice { text, .. } = &e
                 && text.starts_with("Starting the model server")
@@ -2471,8 +2483,13 @@ impl Tasuke {
         let memory_changed = std::mem::take(&mut c.transcript.memory_changed);
         let turn_model = c.turn_model.clone();
         let gui_turn = c.turn.is_some();
+        let want_auto_title =
+            finished_done && gui_turn && c.remote.is_none() && !c.title_manual && !c.title_generated;
         if finished {
             c.turn = None;
+        }
+        if want_auto_title {
+            c.title_generated = true;
         }
         if gui_turn && turn_model == self.models.current_choice() {
             if let Some(tps) = tps {
@@ -2483,6 +2500,10 @@ impl Tasuke {
             } else if starting && !matches!(self.chip.state, ModelState::Missing) {
                 self.chip.state = ModelState::Loading;
             }
+        }
+        if want_auto_title {
+            #[cfg(feature = "live")]
+            crate::live::generate_title(self, id, false, cx);
         }
         if memory_changed {
             self.reload_notes(cx);
@@ -3293,8 +3314,41 @@ impl Tasuke {
                         return;
                     }
                     c.title = name;
+                    c.title_manual = true;
+                    c.title_generated = true;
                 }
                 self.renaming = None;
+            }
+            Msg::RegenerateTitle(id) => {
+                let can_regen = self.conversation(id).is_some_and(|c| !c.is_remote() && !c.is_empty());
+                if !can_regen {
+                    return;
+                }
+                #[cfg(feature = "live")]
+                if matches!(self.backend, Backend::Live(_)) {
+                    crate::live::generate_title(self, id, true, cx);
+                }
+                let _ = cx;
+            }
+            Msg::TitleGenerated(id, title, force) => {
+                if self.renaming == Some(id) {
+                    return;
+                }
+                if let Some(c) = self.conversation_mut(id)
+                    && (force || !c.title_manual)
+                {
+                    #[cfg(feature = "live")]
+                    if let Some(session) = c.session.as_mut()
+                        && let Ok(false) = session.set_auto_title(&title, force)
+                    {
+                        return;
+                    }
+                    c.title = title;
+                    c.title_generated = true;
+                    if force {
+                        c.title_manual = false;
+                    }
+                }
             }
             Msg::NewConversation => {
                 self.composer_panel = None;

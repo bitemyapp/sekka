@@ -10,9 +10,10 @@
 use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::process::CommandExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Stdio};
 use std::sync::mpsc::{self, Receiver};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -31,6 +32,11 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(20);
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
 const CANCEL_GRACE: Duration = Duration::from_millis(500);
 const SHUTDOWN_GRACE: Duration = Duration::from_millis(400);
+const DEFAULT_ACP_IDLE_SECS: u64 = 900;
+const MAX_WARM_ENTRIES: usize = 2;
+const REAPER_MIN_SLEEP: Duration = Duration::from_millis(50);
+const REAPER_MAX_SLEEP: Duration = Duration::from_secs(5);
+const TITLE_TIMEOUT: Duration = Duration::from_secs(20);
 
 struct AcpOut<'a> {
     ctl: &'a Control,
@@ -145,7 +151,47 @@ impl AcpProcess {
         stdin.flush().map_err(|e| format!("flushing ACP server: {e}"))
     }
 
+    fn initialize(&mut self, ctl: Option<&Control>, timeout: Duration) -> Result<(), RpcError> {
+        let init_id = self.alloc_id();
+        let init_req = acp_model::initialize_request(init_id);
+        self.write_json(&init_req).map_err(RpcError::Transport)?;
+        let deadline = Instant::now() + timeout;
+        loop {
+            if ctl.is_some_and(Control::cancelled) {
+                return Err(RpcError::Cancelled);
+            }
+            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                return Err(RpcError::Transport("Antigravity ACP server timed out during initialize".into()));
+            };
+            match self.rx.recv_timeout(rem.min(POLL_INTERVAL)) {
+                Ok(msg) if msg.get("id").and_then(Value::as_u64) == Some(init_id) => {
+                    if let Some(err) = msg.get("error") {
+                        let code = err.get("code").and_then(Value::as_i64).unwrap_or(0);
+                        let message = err.get("message").and_then(Value::as_str).unwrap_or("initialize failed").to_owned();
+                        return Err(RpcError::Server { code, message });
+                    }
+                    return Ok(());
+                }
+                Ok(_) => continue,
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(RpcError::Transport("Antigravity ACP server exited during initialize".into()));
+                }
+            }
+        }
+    }
+
     fn call(&mut self, method: &str, params: Value, ctl: &Control, timeout: Duration) -> Result<Value, RpcError> {
+        self.call_opt(method, params, Some(ctl), timeout)
+    }
+
+    fn call_opt(
+        &mut self,
+        method: &str,
+        params: Value,
+        ctl: Option<&Control>,
+        timeout: Duration,
+    ) -> Result<Value, RpcError> {
         let id = self.alloc_id();
         let req = json!({
             "jsonrpc": "2.0",
@@ -156,7 +202,7 @@ impl AcpProcess {
         self.write_json(&req).map_err(RpcError::Transport)?;
         let deadline = Instant::now() + timeout;
         loop {
-            if ctl.cancelled() {
+            if ctl.is_some_and(Control::cancelled) {
                 return Err(RpcError::Cancelled);
             }
             let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
@@ -185,6 +231,23 @@ impl AcpProcess {
         }
     }
 
+    fn is_alive(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
+
+    fn drain_and_check_alive(&mut self) -> bool {
+        if !self.is_alive() {
+            return false;
+        }
+        loop {
+            match self.rx.try_recv() {
+                Ok(_) => continue,
+                Err(mpsc::TryRecvError::Empty) => return true,
+                Err(mpsc::TryRecvError::Disconnected) => return false,
+            }
+        }
+    }
+
     fn shutdown(mut self) {
         // Close stdin first so the ACP server sees EOF, then terminate the entire
         // process group (SIGTERM -> grace -> SIGKILL) so no helper subprocesses survive.
@@ -193,6 +256,183 @@ impl AcpProcess {
         if let Some(r) = self.reader.take() {
             let _ = r.join();
         }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct WarmKey {
+    spec_id: &'static str,
+    binary_path: PathBuf,
+    bypass_permissions: bool,
+    config_dir: PathBuf,
+    data_dir: PathBuf,
+    runtime_dir: PathBuf,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct LoadedSession {
+    session_id: String,
+    cwd: String,
+    mcp_key: String,
+    resolved_model: Option<String>,
+    mode_id: Option<&'static str>,
+    model_id: String,
+}
+
+struct WarmEntry {
+    key: WarmKey,
+    proc: AcpProcess,
+    last_session: Option<LoadedSession>,
+    idle_since: Instant,
+}
+
+#[derive(Default)]
+struct WarmPoolState {
+    entries: Vec<WarmEntry>,
+    reaper_started: bool,
+}
+
+static WARM_POOL: OnceLock<Mutex<WarmPoolState>> = OnceLock::new();
+
+fn warm_pool() -> &'static Mutex<WarmPoolState> {
+    WARM_POOL.get_or_init(|| Mutex::new(WarmPoolState::default()))
+}
+
+fn acp_idle_timeout() -> Duration {
+    match std::env::var("TASUKE_ACP_IDLE_SECS") {
+        Ok(raw) => match raw.trim().parse::<u64>() {
+            Ok(0) => Duration::ZERO,
+            Ok(secs) => Duration::from_secs(secs),
+            Err(_) => Duration::from_secs(DEFAULT_ACP_IDLE_SECS),
+        },
+        Err(_) => Duration::from_secs(DEFAULT_ACP_IDLE_SECS),
+    }
+}
+
+fn acp_pool_disabled() -> bool {
+    if let Ok(v) = std::env::var("TASUKE_ACP_DISABLE_POOL") {
+        let v = v.trim();
+        if v == "1" || v.eq_ignore_ascii_case("true") {
+            return true;
+        }
+    }
+    acp_idle_timeout().is_zero()
+}
+
+fn take_warm(key: &WarmKey) -> Option<(AcpProcess, Option<LoadedSession>)> {
+    if acp_pool_disabled() {
+        return None;
+    }
+    let timeout = acp_idle_timeout();
+    let now = Instant::now();
+    let (matched, to_shutdown) = {
+        let mut state = warm_pool().lock().unwrap_or_else(|e| e.into_inner());
+        let mut stale = Vec::new();
+        let mut i = 0;
+        while i < state.entries.len() {
+            if timeout.is_zero() || now.saturating_duration_since(state.entries[i].idle_since) >= timeout {
+                stale.push(state.entries.remove(i));
+            } else {
+                i += 1;
+            }
+        }
+        let found = state.entries.iter().rposition(|e| e.key == *key).map(|idx| state.entries.remove(idx));
+        (found, stale)
+    };
+    for entry in to_shutdown {
+        entry.proc.shutdown();
+    }
+    let mut entry = matched?;
+    if entry.proc.drain_and_check_alive() {
+        Some((entry.proc, entry.last_session))
+    } else {
+        entry.proc.shutdown();
+        None
+    }
+}
+
+fn park_warm(key: WarmKey, mut proc: AcpProcess, last_session: LoadedSession) {
+    if acp_pool_disabled() || !proc.drain_and_check_alive() {
+        proc.shutdown();
+        return;
+    }
+    let evicted = {
+        let mut state = warm_pool().lock().unwrap_or_else(|e| e.into_inner());
+        let mut removed = Vec::new();
+        let mut i = 0;
+        while i < state.entries.len() {
+            if !state.entries[i].proc.drain_and_check_alive() {
+                removed.push(state.entries.remove(i));
+            } else {
+                i += 1;
+            }
+        }
+        while state.entries.len() >= MAX_WARM_ENTRIES {
+            removed.push(state.entries.remove(0));
+        }
+        state.entries.push(WarmEntry {
+            key,
+            proc,
+            last_session: Some(last_session),
+            idle_since: Instant::now(),
+        });
+        if !state.reaper_started {
+            state.reaper_started = true;
+            let _ = std::thread::Builder::new().name("tasuke-acp-reaper".into()).spawn(run_acp_reaper);
+        }
+        removed
+    };
+    for entry in evicted {
+        entry.proc.shutdown();
+    }
+}
+
+fn run_acp_reaper() {
+    loop {
+        let sleep_for = {
+            let timeout = acp_idle_timeout();
+            let now = Instant::now();
+            let (expired, next) = {
+                let mut state = warm_pool().lock().unwrap_or_else(|e| e.into_inner());
+                let mut expired = Vec::new();
+                let mut i = 0;
+                while i < state.entries.len() {
+                    let is_stale = timeout.is_zero()
+                        || now.saturating_duration_since(state.entries[i].idle_since) >= timeout
+                        || !state.entries[i].proc.drain_and_check_alive();
+                    if is_stale {
+                        expired.push(state.entries.remove(i));
+                    } else {
+                        i += 1;
+                    }
+                }
+                let next = if state.entries.is_empty() || timeout.is_zero() {
+                    REAPER_MAX_SLEEP
+                } else {
+                    timeout.clamp(REAPER_MIN_SLEEP, REAPER_MAX_SLEEP)
+                };
+                (expired, next)
+            };
+            for entry in expired {
+                entry.proc.shutdown();
+            }
+            next
+        };
+        std::thread::sleep(sleep_for);
+    }
+}
+
+/// Shut down any idle warm ACP child processes retained for fast consecutive turns.
+pub fn shutdown_warm_acp() {
+    let Some(pool) = WARM_POOL.get() else {
+        return;
+    };
+    let drained = {
+        let mut state = pool.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut state.entries)
+    };
+    for entry in drained {
+        entry.proc.shutdown();
     }
 }
 
@@ -259,6 +499,15 @@ pub(crate) fn run(
     out.finish(reason, Usage::default());
 }
 
+enum AttemptOutcome {
+    Finished {
+        reason: FinishReason,
+        assistant_text: String,
+        park: Option<(AcpProcess, LoadedSession)>,
+    },
+    RetryCold,
+}
+
 fn run_inner(
     spec: WrapperSpec,
     session: &Session,
@@ -267,13 +516,13 @@ fn run_inner(
     ctl: &Control,
     out: &mut AcpOut<'_>,
 ) -> (FinishReason, String) {
-    if spec.find_binary().is_none() {
+    let Some(binary_path) = spec.find_binary() else {
         out.send(Event::Error {
             text: spec.install_hint.into(),
             retryable: false,
         });
         return (FinishReason::Failed, String::new());
-    }
+    };
 
     let paths = Paths {
         config_dir: Paths::from_env().config_dir,
@@ -283,52 +532,81 @@ fn run_inner(
 
     let perm_mode = options.effective_permission_mode();
     let bypass_permissions = spec.should_pass_bypass_flag(options.act, perm_mode);
-    let mut proc = match AcpProcess::spawn(spec, &paths, bypass_permissions) {
-        Ok(p) => p,
-        Err(e) => {
-            out.send(Event::Error { text: e, retryable: true });
-            return (FinishReason::Failed, String::new());
-        }
+    let warm_key = WarmKey {
+        spec_id: spec.id,
+        binary_path,
+        bypass_permissions,
+        config_dir: paths.config_dir.clone(),
+        data_dir: paths.data_dir.clone(),
+        runtime_dir: paths.runtime_dir.clone(),
     };
 
-    // 1. Honest ACP initialize handshake (`clientInfo.name = "tasuke"`).
-    let init_id = proc.alloc_id();
-    let init_req = acp_model::initialize_request(init_id);
-    if let Err(e) = proc.write_json(&init_req) {
-        proc.shutdown();
-        out.send(Event::Error { text: e, retryable: true });
-        return (FinishReason::Failed, String::new());
-    }
-    let init_deadline = Instant::now() + HANDSHAKE_TIMEOUT;
-    loop {
-        if ctl.cancelled() {
-            proc.shutdown();
-            return (FinishReason::Cancelled, String::new());
-        }
-        let Some(rem) = init_deadline.checked_duration_since(Instant::now()) else {
-            proc.shutdown();
-            out.send(Event::Error { text: "Antigravity ACP server timed out during initialize".into(), retryable: true });
-            return (FinishReason::Failed, String::new());
-        };
-        match proc.rx.recv_timeout(rem.min(POLL_INTERVAL)) {
-            Ok(msg) if msg.get("id").and_then(Value::as_u64) == Some(init_id) => {
-                if let Some(err) = msg.get("error") {
-                    let m = err.get("message").and_then(Value::as_str).unwrap_or("initialize failed");
-                    proc.shutdown();
-                    out.send(Event::Error { text: format!("Antigravity ACP initialize failed: {m}"), retryable: false });
-                    return (FinishReason::Failed, String::new());
+    for attempt in 0..2 {
+        let allow_warm = attempt == 0;
+        match run_attempt(spec, &paths, &warm_key, perm_mode, bypass_permissions, session, text, options, ctl, out, allow_warm) {
+            AttemptOutcome::RetryCold => continue,
+            AttemptOutcome::Finished { reason, assistant_text, park } => {
+                if let Some((proc, loaded)) = park {
+                    park_warm(warm_key, proc, loaded);
                 }
-                break;
-            }
-            Ok(_) => continue,
-            Err(mpsc::RecvTimeoutError::Timeout) => continue,
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                proc.shutdown();
-                out.send(Event::Error { text: "Antigravity ACP server exited during initialize".into(), retryable: true });
-                return (FinishReason::Failed, String::new());
+                return (reason, assistant_text);
             }
         }
     }
+
+    (FinishReason::Failed, String::new())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_attempt(
+    spec: WrapperSpec,
+    paths: &Paths,
+    warm_key: &WarmKey,
+    perm_mode: PermissionMode,
+    bypass_permissions: bool,
+    session: &Session,
+    text: &str,
+    options: &Options,
+    ctl: &Control,
+    out: &mut AcpOut<'_>,
+    allow_warm: bool,
+) -> AttemptOutcome {
+    let warm = if allow_warm { take_warm(warm_key) } else { None };
+    let used_warm = warm.is_some();
+    let (mut proc, last_session) = match warm {
+        Some((p, ls)) => (p, ls),
+        None => {
+            let mut p = match AcpProcess::spawn(spec, paths, bypass_permissions) {
+                Ok(p) => p,
+                Err(e) => {
+                    out.send(Event::Error { text: e, retryable: true });
+                    return AttemptOutcome::Finished { reason: FinishReason::Failed, assistant_text: String::new(), park: None };
+                }
+            };
+            // 1. Honest ACP initialize handshake (`clientInfo.name = "tasuke"`).
+            match p.initialize(Some(ctl), HANDSHAKE_TIMEOUT) {
+                Ok(()) => {}
+                Err(RpcError::Cancelled) => {
+                    p.shutdown();
+                    return AttemptOutcome::Finished { reason: FinishReason::Cancelled, assistant_text: String::new(), park: None };
+                }
+                Err(RpcError::Server { message, .. }) => {
+                    p.shutdown();
+                    out.send(Event::Error {
+                        text: format!("Antigravity ACP initialize failed: {message}"),
+                        retryable: false,
+                    });
+                    return AttemptOutcome::Finished { reason: FinishReason::Failed, assistant_text: String::new(), park: None };
+                }
+                Err(RpcError::Transport(e)) => {
+                    p.shutdown();
+                    out.send(Event::Error { text: e, retryable: true });
+                    return AttemptOutcome::Finished { reason: FinishReason::Failed, assistant_text: String::new(), park: None };
+                }
+            }
+            (p, None)
+        }
+    };
 
     // 2. Resume existing ACP session for this conversation, or start a new one.
     let cwd: PathBuf = options
@@ -342,9 +620,28 @@ fn run_inner(
     } else {
         Vec::new()
     };
+    let mcp_key = serde_json::to_string(&mcp_servers).unwrap_or_default();
+
+    let model = options.model.trim();
+    let existing_id = session.acp_session_id();
+    let cached = last_session.as_ref().filter(|ls| {
+        Some(ls.session_id.as_str()) == existing_id.as_deref()
+            && ls.cwd == cwd_str
+            && ls.mcp_key == mcp_key
+            && !(model == spec.default_model_slug
+                && !ls.model_id.is_empty()
+                && ls.model_id != spec.default_model_slug)
+    });
 
     let mut acp_session_id = None;
-    if let Some(existing_id) = session.acp_session_id() {
+    let mut prev_mode_id: Option<&'static str> = None;
+    let mut prev_model_id: Option<String> = None;
+    if let Some(ls) = cached {
+        acp_session_id = Some(ls.session_id.clone());
+        out.resolved_model = ls.resolved_model.clone();
+        prev_mode_id = ls.mode_id;
+        prev_model_id = Some(ls.model_id.clone());
+    } else if let Some(existing_id) = existing_id {
         let load_params = json!({
             "sessionId": existing_id,
             "cwd": cwd_str,
@@ -357,7 +654,11 @@ fn run_inner(
             }
             Err(RpcError::Cancelled) => {
                 proc.shutdown();
-                return (FinishReason::Cancelled, String::new());
+                return AttemptOutcome::Finished { reason: FinishReason::Cancelled, assistant_text: String::new(), park: None };
+            }
+            Err(RpcError::Transport(_)) if allow_warm && used_warm && !proc.is_alive() => {
+                proc.shutdown();
+                return AttemptOutcome::RetryCold;
             }
             Err(_) => {
                 // Fall back cleanly to creating a fresh ACP session.
@@ -393,7 +694,7 @@ fn run_inner(
                         text: "Antigravity ACP returned no sessionId".into(),
                         retryable: false,
                     });
-                    return (FinishReason::Failed, String::new());
+                    return AttemptOutcome::Finished { reason: FinishReason::Failed, assistant_text: String::new(), park: None };
                 };
                 out.record(&Record::AcpSession { session_id: sid.to_owned(), at: Timestamp::now() });
                 out.resolved_model = acp_model::parse_session_models(&res).1;
@@ -401,7 +702,7 @@ fn run_inner(
             }
             Err(RpcError::Cancelled) => {
                 proc.shutdown();
-                return (FinishReason::Cancelled, String::new());
+                return AttemptOutcome::Finished { reason: FinishReason::Cancelled, assistant_text: String::new(), park: None };
             }
             Err(RpcError::Server { code, message }) => {
                 proc.shutdown();
@@ -411,12 +712,15 @@ fn run_inner(
                     format!("Antigravity ACP session/new failed: {message}")
                 };
                 out.send(Event::Error { text: friendly, retryable: false });
-                return (FinishReason::Failed, String::new());
+                return AttemptOutcome::Finished { reason: FinishReason::Failed, assistant_text: String::new(), park: None };
             }
             Err(RpcError::Transport(e)) => {
                 proc.shutdown();
+                if allow_warm && used_warm {
+                    return AttemptOutcome::RetryCold;
+                }
                 out.send(Event::Error { text: e, retryable: true });
-                return (FinishReason::Failed, String::new());
+                return AttemptOutcome::Finished { reason: FinishReason::Failed, assistant_text: String::new(), park: None };
             }
         }
     }
@@ -424,31 +728,65 @@ fn run_inner(
     let acp_sid = acp_session_id.expect("acp_session_id set above");
 
     // 2b. Align the wrapped agent's ACP execution mode with Tasuke's Act / PermissionMode.
-    if spec.capabilities.session_modes {
+    let active_mode_id = if spec.capabilities.session_modes {
         let acp_mode_id = spec.acp_mode_id(options.act, perm_mode);
-        let set_mode_params = json!({
-            "sessionId": acp_sid,
-            "modeId": acp_mode_id,
-        });
-        if let Err(RpcError::Cancelled) = proc.call("session/set_mode", set_mode_params, ctl, HANDSHAKE_TIMEOUT) {
-            proc.shutdown();
-            return (FinishReason::Cancelled, String::new());
+        if prev_mode_id != Some(acp_mode_id) {
+            let set_mode_params = json!({
+                "sessionId": acp_sid,
+                "modeId": acp_mode_id,
+            });
+            match proc.call("session/set_mode", set_mode_params, ctl, HANDSHAKE_TIMEOUT) {
+                Ok(_) => {}
+                Err(RpcError::Cancelled) => {
+                    proc.shutdown();
+                    return AttemptOutcome::Finished { reason: FinishReason::Cancelled, assistant_text: String::new(), park: None };
+                }
+                Err(RpcError::Transport(e)) => {
+                    proc.shutdown();
+                    if allow_warm && used_warm {
+                        return AttemptOutcome::RetryCold;
+                    }
+                    out.send(Event::Error { text: e, retryable: true });
+                    return AttemptOutcome::Finished { reason: FinishReason::Failed, assistant_text: String::new(), park: None };
+                }
+                Err(_) => {}
+            }
         }
-    }
+        Some(acp_mode_id)
+    } else {
+        None
+    };
 
     // 3. Optional model selection (only when user picked a specific model id).
-    let model = options.model.trim();
+    let mut cached_model_id = if model == spec.default_model_slug { model.to_owned() } else { String::new() };
     if !model.is_empty() && model != spec.default_model_slug {
-        let set_params = json!({
-            "sessionId": acp_sid,
-            "modelId": model,
-        });
-        match proc.call("session/set_model", set_params, ctl, HANDSHAKE_TIMEOUT) {
-            Ok(res) => out.resolved_model = acp_model::parse_session_models(&res).1.or_else(|| Some(model.to_owned())),
-            Err(error) => {
-                // Never credit a rejected selection with the answer.
-                out.resolved_model.get_or_insert_with(|| spec.default_model_slug.to_owned());
-                if let RpcError::Server { message, .. } = error {
+        if prev_model_id.as_deref() == Some(model) {
+            cached_model_id = model.to_owned();
+        } else {
+            let set_params = json!({
+                "sessionId": acp_sid,
+                "modelId": model,
+            });
+            match proc.call("session/set_model", set_params, ctl, HANDSHAKE_TIMEOUT) {
+                Ok(res) => {
+                    out.resolved_model = acp_model::parse_session_models(&res).1.or_else(|| Some(model.to_owned()));
+                    cached_model_id = model.to_owned();
+                }
+                Err(RpcError::Cancelled) => {
+                    proc.shutdown();
+                    return AttemptOutcome::Finished { reason: FinishReason::Cancelled, assistant_text: String::new(), park: None };
+                }
+                Err(RpcError::Transport(e)) => {
+                    proc.shutdown();
+                    if allow_warm && used_warm {
+                        return AttemptOutcome::RetryCold;
+                    }
+                    out.send(Event::Error { text: e, retryable: true });
+                    return AttemptOutcome::Finished { reason: FinishReason::Failed, assistant_text: String::new(), park: None };
+                }
+                Err(RpcError::Server { message, .. }) => {
+                    // Never credit a rejected selection with the answer.
+                    out.resolved_model.get_or_insert_with(|| spec.default_model_slug.to_owned());
                     out.send(Event::Notice {
                         level: Level::Warning,
                         text: format!("Antigravity kept its current model (could not select {model}: {message})."),
@@ -526,13 +864,17 @@ fn run_inner(
     });
     if let Err(e) = proc.write_json(&prompt_req) {
         proc.shutdown();
+        if allow_warm && used_warm {
+            return AttemptOutcome::RetryCold;
+        }
         out.send(Event::Error { text: e, retryable: true });
-        return (FinishReason::Failed, String::new());
+        return AttemptOutcome::Finished { reason: FinishReason::Failed, assistant_text: String::new(), park: None };
     }
 
     // 5. Stream notifications, handle permission requests, and wait for prompt completion.
     let mut assistant_text = String::new();
     let mut announced_tools: HashSet<String> = HashSet::new();
+    let mut emitted_any = false;
     let mut cancel_deadline: Option<Instant> = None;
     let mut idle_deadline = Instant::now().checked_add(options.request_timeout);
     let wall_deadline = options.time_limit.and_then(|limit| Instant::now().checked_add(limit));
@@ -577,6 +919,10 @@ fn run_inner(
                 if cancel_deadline.is_some() {
                     break FinishReason::Cancelled;
                 }
+                if allow_warm && used_warm && !emitted_any {
+                    proc.shutdown();
+                    return AttemptOutcome::RetryCold;
+                }
                 out.send(Event::Error {
                     text: "Antigravity ACP server disconnected before finishing the turn".into(),
                     retryable: true,
@@ -610,9 +956,11 @@ fn run_inner(
         };
         match method {
             "session/update" => {
+                emitted_any = true;
                 handle_session_update(&msg, &mut assistant_text, &mut announced_tools, out);
             }
             "session/request_permission" => {
+                emitted_any = true;
                 if let Some(req_id) = msg.get("id").cloned() {
                     handle_permission_request(
                         req_id,
@@ -645,8 +993,157 @@ fn run_inner(
         }
     };
 
+    if reason == FinishReason::Answered && !acp_pool_disabled() && proc.is_alive() {
+        let loaded = LoadedSession {
+            session_id: acp_sid,
+            cwd: cwd_str,
+            mcp_key,
+            resolved_model: out.resolved_model.clone(),
+            mode_id: active_mode_id,
+            model_id: cached_model_id,
+        };
+        return AttemptOutcome::Finished { reason, assistant_text, park: Some((proc, loaded)) };
+    }
+
     proc.shutdown();
-    (reason, assistant_text)
+    AttemptOutcome::Finished { reason, assistant_text, park: None }
+}
+
+/// Generate a short thread title through an isolated tool-free Antigravity ACP pass.
+pub(crate) fn generate_title_acp(spec: WrapperSpec, options: &Options, prompt_text: &str) -> Option<String> {
+    if spec.find_binary().is_none() {
+        return None;
+    }
+    let paths = Paths {
+        config_dir: Paths::from_env().config_dir,
+        data_dir: options.data_dir.path().to_path_buf(),
+        runtime_dir: Paths::from_env().runtime_dir,
+    };
+    let mut proc = AcpProcess::spawn(spec, &paths, false).ok()?;
+    if proc.initialize(None, TITLE_TIMEOUT).is_err() {
+        proc.shutdown();
+        return None;
+    }
+
+    let cwd = options.working_dir.clone().filter(|d| d.is_dir()).unwrap_or_else(home_dir);
+    let mut new_params = json!({
+        "cwd": cwd.display().to_string(),
+        "mcpServers": [],
+    });
+    if spec.capabilities.system_prompt_append {
+        new_params["_meta"] = json!({
+            "antigravity": {
+                "systemPrompt": {
+                    "append": "Generate only a concise 3-6 word plain-text conversation title with no tools, markdown, or quotes.",
+                }
+            }
+        });
+    }
+    let Ok(new_res) = proc.call_opt("session/new", new_params, None, TITLE_TIMEOUT) else {
+        proc.shutdown();
+        return None;
+    };
+    let Some(sid) = new_res
+        .get("sessionId")
+        .or_else(|| new_res.get("session_id"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+    else {
+        proc.shutdown();
+        return None;
+    };
+
+    if spec.capabilities.session_modes {
+        let _ = proc.call_opt("session/set_mode", json!({ "sessionId": sid, "modeId": "plan" }), None, TITLE_TIMEOUT);
+    }
+
+    let prompt_id = proc.alloc_id();
+    let req = json!({
+        "jsonrpc": "2.0",
+        "id": prompt_id,
+        "method": "session/prompt",
+        "params": {
+            "sessionId": sid,
+            "prompt": [{"type": "text", "text": prompt_text}],
+        }
+    });
+    if proc.write_json(&req).is_err() {
+        proc.shutdown();
+        return None;
+    }
+
+    let mut raw_title = String::new();
+    let deadline = Instant::now() + TITLE_TIMEOUT;
+    loop {
+        let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+            break;
+        };
+        match proc.rx.recv_timeout(rem.min(POLL_INTERVAL)) {
+            Ok(msg) => {
+                if msg.get("id").and_then(Value::as_u64) == Some(prompt_id) {
+                    break;
+                }
+                match msg.get("method").and_then(Value::as_str) {
+                    Some("session/update") => {
+                        let update = msg
+                            .pointer("/params/update")
+                            .or_else(|| msg.get("params"))
+                            .unwrap_or(&Value::Null);
+                        let kind = update
+                            .get("sessionUpdate")
+                            .or_else(|| update.get("session_update"))
+                            .or_else(|| update.get("type"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        if kind == "agent_message_chunk"
+                            && let Some(t) = extract_content_text(update.get("content"))
+                        {
+                            raw_title.push_str(&t);
+                        }
+                    }
+                    Some("session/request_permission") => {
+                        if let Some(req_id) = msg.get("id") {
+                            let reject_id = msg
+                                .pointer("/params/options")
+                                .and_then(Value::as_array)
+                                .and_then(|opts| {
+                                    opts.iter()
+                                        .find(|o| {
+                                            matches!(o.get("kind").and_then(Value::as_str), Some("reject_once" | "reject_always"))
+                                        })
+                                        .and_then(|o| o.get("optionId").and_then(Value::as_str))
+                                });
+                            let outcome = match reject_id {
+                                Some(id) => json!({"outcome": "selected", "optionId": id}),
+                                None => json!({"outcome": "cancelled"}),
+                            };
+                            let _ = proc.write_json(&json!({
+                                "jsonrpc": "2.0",
+                                "id": req_id,
+                                "result": { "outcome": outcome },
+                            }));
+                        }
+                    }
+                    Some(method) => {
+                        if let Some(req_id) = msg.get("id") {
+                            let _ = proc.write_json(&json!({
+                                "jsonrpc": "2.0",
+                                "id": req_id,
+                                "error": { "code": -32601, "message": format!("Method not found: {method}") },
+                            }));
+                        }
+                    }
+                    None => {}
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+
+    proc.shutdown();
+    crate::title::sanitize_title(&raw_title)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -683,6 +1180,13 @@ fn send_session_cancel(proc: &mut AcpProcess, session_id: &str) {
 
 fn build_appended_context(options: &Options, mcp_attached: bool) -> String {
     let mut sections = Vec::new();
+    if let Some(custom) = options.prompt.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        sections.push(custom.to_owned());
+    }
+    sections.push(
+        "Tasuke desktop context: lead with a brief, direct answer. Avoid exhaustive multi-step repo or memory searches when a short lookup or direct question clarifies what the person meant (especially when no project is selected)."
+            .to_owned(),
+    );
     if !options.act {
         sections.push(
             "Act is off (read-only mode): only inspect, explain, and answer questions. Do not modify files or run state-changing commands."
@@ -755,13 +1259,14 @@ fn handle_session_update(
                 .unwrap_or("acp-tool")
                 .to_owned();
             if announced_tools.insert(tid.clone()) {
-                let title = update.get("title").and_then(Value::as_str).unwrap_or("Antigravity action").to_owned();
+                let raw_title = update.get("title").and_then(Value::as_str).unwrap_or("Antigravity action");
                 let tkind = update.get("kind").and_then(Value::as_str).unwrap_or("other").to_owned();
-                let detail = summarize_raw_value(update.get("rawInput").or_else(|| update.get("raw_input")));
+                let raw_input = update.get("rawInput").or_else(|| update.get("raw_input"));
+                let (title, detail, read_only) = classify_acp_tool(raw_title, &tkind, raw_input, &home_dir());
                 let id = CallId::new(tid);
                 out.send(Event::ToolCall {
                     id: id.clone(),
-                    call: ToolCall::AcpTool { title, kind: tkind, detail },
+                    call: ToolCall::AcpTool { title, kind: tkind, detail, read_only },
                     needs: Approval::None,
                 });
                 out.send(Event::ToolStarted { id });
@@ -809,9 +1314,10 @@ fn handle_permission_request(
         .and_then(Value::as_str)
         .map(str::to_owned)
         .unwrap_or_else(|| format!("acp-perm-{req_id}"));
-    let title = tc.get("title").and_then(Value::as_str).unwrap_or("Antigravity action").to_owned();
+    let raw_title = tc.get("title").and_then(Value::as_str).unwrap_or("Antigravity action");
     let kind = tc.get("kind").and_then(Value::as_str).unwrap_or("other").to_owned();
-    let detail = summarize_raw_value(tc.get("rawInput").or_else(|| tc.get("raw_input")));
+    let raw_input = tc.get("rawInput").or_else(|| tc.get("raw_input"));
+    let (title, detail, read_only) = classify_acp_tool(raw_title, &kind, raw_input, &home_dir());
 
     let opts = params.get("options").and_then(Value::as_array).cloned().unwrap_or_default();
     // Iterate `kinds` in preference order so `allow_once` always wins over `allow_always`
@@ -849,7 +1355,7 @@ fn handle_permission_request(
         }));
         out.send(Event::ToolCall {
             id: call_id.clone(),
-            call: ToolCall::AcpTool { title, kind, detail },
+            call: ToolCall::AcpTool { title, kind, detail, read_only },
             needs: Approval::Refused { reason: reason.into() },
         });
         out.send(Event::ToolOutput {
@@ -868,7 +1374,7 @@ fn handle_permission_request(
     let bypass = options.effective_permission_mode() == PermissionMode::Bypass && allow_id.is_some();
     out.send(Event::ToolCall {
         id: call_id.clone(),
-        call: ToolCall::AcpTool { title, kind, detail },
+        call: ToolCall::AcpTool { title, kind, detail, read_only },
         needs: if bypass {
             Approval::None
         } else {
@@ -925,6 +1431,134 @@ fn handle_permission_request(
     }
 }
 
+fn str_field<'a>(v: &'a Value, keys: &[&str]) -> Option<&'a str> {
+    keys.iter().find_map(|k| v.get(*k).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()))
+}
+
+fn is_readonly_mcp_tool(tool_name: &str, raw_input: Option<&Value>, home: &Path) -> bool {
+    match tool_name {
+        "search_conversations"
+        | "recall_memory"
+        | "memory_query"
+        | "system_usage"
+        | "load_skill"
+        | "read_clipboard"
+        | "list_machines"
+        | "machine_read_file"
+        | "machine_session" => true,
+        "machine_run" => raw_input
+            .and_then(|v| str_field(v, &["command", "CommandLine", "cmd"]))
+            .is_some_and(|cmd| crate::policy::classify_command(cmd, home) == Approval::None),
+        _ => false,
+    }
+}
+
+fn mcp_detail_summary(tool_name: &str, raw_input: Option<&Value>) -> String {
+    let Some(v) = raw_input else { return String::new() };
+    match tool_name {
+        "search_conversations" | "recall_memory" => {
+            str_field(v, &["query", "toolSummary"]).unwrap_or_default().to_owned()
+        }
+        "memory_query" | "memory_exec" => str_field(v, &["sql", "toolSummary"]).unwrap_or_default().to_owned(),
+        "load_skill" => {
+            let name = str_field(v, &["name"]).unwrap_or_default();
+            match str_field(v, &["section"]) {
+                Some(sec) if !name.is_empty() => format!("{name} ({sec})"),
+                _ => name.to_owned(),
+            }
+        }
+        "remember" => str_field(v, &["text", "toolSummary"]).unwrap_or_default().to_owned(),
+        "tag_memory" | "forget" => str_field(v, &["id", "toolSummary"]).unwrap_or_default().to_owned(),
+        "update_state" => match (str_field(v, &["scope"]), str_field(v, &["key"])) {
+            (Some(s), Some(k)) => format!("{s}:{k}"),
+            _ => String::new(),
+        },
+        "machine_run" | "machine_read_file" | "machine_write_file" | "machine_edit_file" | "machine_dispatch"
+        | "machine_session" => {
+            let machine = str_field(v, &["machine"]).unwrap_or("peer");
+            let arg = str_field(v, &["command", "CommandLine", "path", "Path", "request", "session_id", "toolSummary"])
+                .unwrap_or("");
+            if arg.is_empty() { format!("[{machine}]") } else { format!("[{machine}] {arg}") }
+        }
+        _ => str_field(v, &["toolSummary", "description", "query", "path", "command"])
+            .map(str::to_owned)
+            .unwrap_or_else(|| summarize_raw_value(Some(v))),
+    }
+}
+
+/// Normalize an ACP `tool_call` into `(clean_title, clean_detail, read_only)` so
+/// Tasuke folds read-only inspections, avoids duplicated titles, and never dumps
+/// raw JSON blobs into the transcript.
+pub(crate) fn classify_acp_tool(
+    raw_title: &str,
+    kind: &str,
+    raw_input: Option<&Value>,
+    home: &Path,
+) -> (String, String, bool) {
+    let raw_title = raw_title.trim();
+    if let Some(pos) = raw_title.find("mcp_tasuke_") {
+        let rest = &raw_title[pos + "mcp_tasuke_".len()..];
+        let tool_name: String = rest.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+        let detail = mcp_detail_summary(&tool_name, raw_input);
+        let read_only = is_readonly_mcp_tool(&tool_name, raw_input, home);
+        return (format!("mcp_tasuke_{tool_name}"), detail, read_only);
+    }
+
+    if kind == "execute" {
+        let cmd = raw_input
+            .and_then(|v| str_field(v, &["command", "CommandLine", "cmd"]))
+            .unwrap_or(raw_title);
+        let read_only = !cmd.is_empty() && crate::policy::classify_command(cmd, home) == Approval::None;
+        return (cmd.to_owned(), String::new(), read_only);
+    }
+
+    if matches!(kind, "read" | "search" | "fetch" | "think") {
+        let extracted = raw_input
+            .and_then(|v| {
+                str_field(
+                    v,
+                    &["path", "Path", "AbsolutePath", "TargetFile", "file_path", "url", "Url", "query", "Query", "Pattern", "pattern", "toolSummary"],
+                )
+            })
+            .map(str::to_owned)
+            .unwrap_or_else(|| summarize_raw_value(raw_input));
+        let title_clean = if kind == "read" {
+            raw_title.strip_prefix("File ").unwrap_or(raw_title)
+        } else {
+            raw_title
+        };
+        if kind == "read" && !extracted.is_empty() {
+            return (extracted, String::new(), true);
+        }
+        if extracted.is_empty() || extracted == title_clean || extracted == raw_title {
+            return (title_clean.to_owned(), String::new(), true);
+        }
+        return (title_clean.to_owned(), extracted, true);
+    }
+
+    if matches!(kind, "edit" | "write" | "delete") {
+        let extracted = raw_input
+            .and_then(|v| str_field(v, &["path", "Path", "AbsolutePath", "TargetFile", "file_path", "toolSummary"]))
+            .map(str::to_owned)
+            .unwrap_or_else(|| summarize_raw_value(raw_input));
+        let title_clean = raw_title.strip_prefix("File ").unwrap_or(raw_title);
+        if !extracted.is_empty() && (raw_title.starts_with("File ") || extracted == title_clean) {
+            return (extracted, String::new(), false);
+        }
+        if extracted.is_empty() || extracted == title_clean {
+            return (title_clean.to_owned(), String::new(), false);
+        }
+        return (title_clean.to_owned(), extracted, false);
+    }
+
+    let summary = raw_input
+        .and_then(|v| str_field(v, &["toolSummary", "description", "query", "path", "Path", "command", "CommandLine"]))
+        .map(str::to_owned)
+        .unwrap_or_else(|| summarize_raw_value(raw_input));
+    let detail = if summary == raw_title { String::new() } else { summary };
+    (raw_title.to_owned(), detail, false)
+}
+
 fn extract_content_text(content: Option<&Value>) -> Option<String> {
     let c = content?;
     if let Some(s) = c.as_str() {
@@ -933,14 +1567,16 @@ fn extract_content_text(content: Option<&Value>) -> Option<String> {
     if let Some(t) = c.get("text").and_then(Value::as_str) {
         return Some(t.to_owned());
     }
+    if let Some(inner) = c.get("content")
+        && let Some(t) = extract_content_text(Some(inner))
+    {
+        return Some(t);
+    }
     if let Some(arr) = c.as_array() {
-        let joined: Vec<&str> = arr
+        let joined: Vec<String> = arr
             .iter()
-            .filter_map(|item| {
-                item.get("text")
-                    .or_else(|| item.pointer("/content/text"))
-                    .and_then(Value::as_str)
-            })
+            .filter_map(|item| extract_content_text(Some(item)))
+            .filter(|s| !s.is_empty())
             .collect();
         if !joined.is_empty() {
             return Some(joined.join("\n"));
@@ -955,7 +1591,20 @@ fn extract_tool_output(update: &Value) -> String {
     {
         return t;
     }
-    summarize_raw_value(update.get("rawOutput").or_else(|| update.get("raw_output")))
+    if let Some(raw) = update.get("rawOutput").or_else(|| update.get("raw_output")) {
+        if let Some(t) = extract_content_text(Some(raw))
+            && !t.trim().is_empty()
+        {
+            return t;
+        }
+        if let Some(t) = str_field(raw, &["output", "stdout", "result", "message"])
+            && !t.trim().is_empty()
+        {
+            return t.to_owned();
+        }
+        return summarize_raw_value(Some(raw));
+    }
+    String::new()
 }
 
 fn summarize_raw_value(v: Option<&Value>) -> String {
@@ -966,11 +1615,11 @@ fn summarize_raw_value(v: Option<&Value>) -> String {
     if let Some(s) = v.as_str() {
         return s.to_owned();
     }
-    if let Some(cmd) = v.get("command").or_else(|| v.get("CommandLine")).and_then(Value::as_str) {
-        return cmd.to_owned();
-    }
-    if let Some(path) = v.get("path").or_else(|| v.get("Path")).and_then(Value::as_str) {
-        return path.to_owned();
+    if let Some(s) = str_field(
+        v,
+        &["command", "CommandLine", "cmd", "path", "Path", "AbsolutePath", "TargetFile", "file_path", "toolSummary", "query"],
+    ) {
+        return s.to_owned();
     }
     let s = v.to_string();
     if s == "{}" || s == "[]" {
@@ -1083,7 +1732,7 @@ done
                 Event::ReasoningDelta { text } if text.contains("Thinking via ACP") => saw_thought = true,
                 Event::TextDelta { text } => saw_text.push_str(&text),
                 Event::ToolCall { id, call: ToolCall::AcpTool { title, .. }, needs } if needs.asks() => {
-                    assert_eq!(title, "List files");
+                    assert_eq!(title, "ls -la");
                     saw_perm_ask = true;
                     // With no wall limit the idle timer must restart after a slow approval.
                     std::thread::sleep(Duration::from_millis(350));
@@ -1124,6 +1773,7 @@ done
         } if id == "gemini-3-pro")));
 
         // SAFETY: guarded by ENV_LOCK.
+        shutdown_warm_acp();
         unsafe {
             std::env::remove_var("TASUKE_ANTIGRAVITY_BIN");
             std::env::remove_var("TASUKE_MCP_BIN");
@@ -1188,6 +1838,7 @@ done
             assert_eq!(cancel["method"], "session/cancel");
         }
         // SAFETY: guarded by ENV_LOCK.
+        shutdown_warm_acp();
         unsafe { std::env::remove_var("TASUKE_ANTIGRAVITY_BIN") };
         let _ = fs::remove_dir_all(&root);
     }
@@ -1255,6 +1906,7 @@ done
         assert!(!args.contains("--dangerously-skip-permissions"), "act=false must never pass bypass flag: {args}");
 
         // SAFETY: guarded by ENV_LOCK.
+        shutdown_warm_acp();
         unsafe {
             std::env::remove_var("TASUKE_ANTIGRAVITY_BIN");
             std::env::remove_var("TASUKE_MCP_BIN");
@@ -1330,6 +1982,7 @@ done
         assert!(seen_bypass.contains(r#""optionId":"allow-1""#), "{seen_bypass}");
 
         // SAFETY: guarded by ENV_LOCK.
+        shutdown_warm_acp();
         unsafe {
             std::env::remove_var("TASUKE_ANTIGRAVITY_BIN");
             std::env::remove_var("TASUKE_MCP_BIN");
@@ -1425,10 +2078,281 @@ done
         assert!(dead, "grandchild process {grandchild_pid} survived ACP shutdown");
 
         // SAFETY: guarded by ENV_LOCK.
+        shutdown_warm_acp();
         unsafe {
             std::env::remove_var("TASUKE_ANTIGRAVITY_BIN");
             std::env::remove_var("TASUKE_MCP_BIN");
         }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn classify_acp_tool_normalizes_mcp_exec_read_and_mcp_output() {
+        let home = PathBuf::from("/home/scott");
+        let (title, detail, ro) = classify_acp_tool(
+            "Run mcp_tasuke_search_conversations",
+            "other",
+            Some(&json!({"query": "naming convention", "toolSummary": "Search"})),
+            &home,
+        );
+        assert_eq!((title.as_str(), detail.as_str(), ro), ("mcp_tasuke_search_conversations", "naming convention", true));
+
+        let (title, detail, ro) = classify_acp_tool(
+            "ls -la /home/scott",
+            "execute",
+            Some(&json!({"CommandLine": "ls -la /home/scott"})),
+            &home,
+        );
+        assert_eq!((title.as_str(), detail.as_str(), ro), ("ls -la /home/scott", "", true));
+
+        let (title, detail, ro) = classify_acp_tool(
+            "rm -rf /tmp/test",
+            "execute",
+            Some(&json!({"command": "rm -rf /tmp/test"})),
+            &home,
+        );
+        assert_eq!((title.as_str(), detail.as_str(), ro), ("rm -rf /tmp/test", "", false));
+
+        let (title, detail, ro) = classify_acp_tool(
+            "File apps/tasuke/src/session.rs",
+            "read",
+            Some(&json!({"AbsolutePath": "/home/scott/apps/tasuke/src/session.rs"})),
+            &home,
+        );
+        assert_eq!((title.as_str(), detail.as_str(), ro), ("/home/scott/apps/tasuke/src/session.rs", "", true));
+
+        let extracted = extract_tool_output(&json!({
+            "rawOutput": {"content": [{"type": "text", "text": "Match 1"}, {"type": "text", "text": "Match 2"}]}
+        }));
+        assert_eq!(extracted, "Match 1\nMatch 2");
+    }
+
+    fn make_warm_mock_acp(dir: &Path, reply_text: &str) -> PathBuf {
+        let bin = dir.join("mock-warm-antigravity");
+        let log = dir.join("acp-seen.jsonl");
+        let spawns = dir.join("acp-spawns.txt");
+        let script = format!(
+            r#"#!/bin/sh
+printf '%s\n' "$$" >> "{spawns}"
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "{log}"
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"protocolVersion":1,"agentInfo":{{"name":"Mock Warm Antigravity","version":"1.0"}}}}}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*|*'"method":"session/load"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"sessionId":"acp-sess-warm","models":{{"currentModelId":"default"}}}}}}\n' "$id"
+      ;;
+    *'"method":"session/set_mode"'*|*'"method":"session/set_model"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{}}}}\n' "$id"
+      ;;
+    *'"method":"session/prompt"'*)
+      printf '%s\n' '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"acp-sess-warm","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"{reply}"}}}}}}}}'
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"stopReason":"end_turn"}}}}\n' "$id"
+      ;;
+  esac
+done
+"#,
+            spawns = spawns.display(),
+            log = log.display(),
+            reply = reply_text,
+        );
+        fs::write(&bin, script).unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+        bin
+    }
+
+    fn wait_pid_dead(pid: libc::pid_t) -> bool {
+        for _ in 0..30 {
+            // SAFETY: signal 0 tests whether the PID exists.
+            if unsafe { libc::kill(pid, 0) } != 0 {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        false
+    }
+
+    #[test]
+    fn warm_acp_reuses_process_and_refreshes_on_act_change() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        shutdown_warm_acp();
+        let root = std::env::temp_dir().join(format!("tasuke-agent-acp-warm-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let bin = make_warm_mock_acp(&root, "Warm reply");
+        let fake_tasuke = root.join("tasuke");
+        fs::write(&fake_tasuke, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&fake_tasuke, fs::Permissions::from_mode(0o755)).unwrap();
+        // SAFETY: guarded by ENV_LOCK.
+        unsafe {
+            std::env::set_var("TASUKE_ANTIGRAVITY_BIN", &bin);
+            std::env::set_var("TASUKE_MCP_BIN", &fake_tasuke);
+            std::env::remove_var("TASUKE_ACP_DISABLE_POOL");
+            std::env::remove_var("TASUKE_ACP_IDLE_SECS");
+        }
+
+        let data_dir = DataDir::new(root.join("data"));
+        let session = Session::create(&data_dir).unwrap();
+
+        let run_turn = |act: bool| {
+            let reloaded = Session::load(&data_dir, session.id()).unwrap();
+            let mut opts = Options::new("", "gemini-4-neon-high");
+            opts.data_dir = data_dir.clone();
+            opts.act = act;
+            opts.use_cloud(tasuke_models::CloudProvider::Google, "gemini-4-neon-high");
+            let handle = Agent::start(&reloaded, "ping", opts);
+            let mut text = String::new();
+            let mut finished = None;
+            for ev in handle.events() {
+                match ev {
+                    Event::TextDelta { text: d } => text.push_str(&d),
+                    Event::TurnFinished { reason, .. } => finished = Some(reason),
+                    Event::Error { text: e, .. } => panic!("unexpected ACP error: {e}"),
+                    _ => {}
+                }
+            }
+            handle.join();
+            assert_eq!(text, "Warm reply");
+            assert_eq!(finished, Some(FinishReason::Answered));
+        };
+
+        // Turn 1: spawns once, initialize, session/new, set_mode, set_model.
+        run_turn(true);
+        // Turn 2: same session & act -> reuses warm process AND skips initialize, session/load, set_mode, set_model.
+        run_turn(true);
+        let spawns_after_two = fs::read_to_string(root.join("acp-spawns.txt")).unwrap();
+        assert_eq!(spawns_after_two.lines().count(), 1, "expected 1 warm spawn across two turns: {spawns_after_two}");
+        let seen_after_two = fs::read_to_string(root.join("acp-seen.jsonl")).unwrap();
+        assert_eq!(seen_after_two.matches(r#""method":"initialize""#).count(), 1, "{seen_after_two}");
+        assert_eq!(seen_after_two.matches(r#""method":"session/load""#).count(), 0, "{seen_after_two}");
+        assert_eq!(seen_after_two.matches(r#""method":"session/set_model""#).count(), 1, "{seen_after_two}");
+
+        // Turn 3: act flips false -> reuses SAME warm process, refreshes session/load with --read-only & plan mode.
+        run_turn(false);
+        let spawns_after_three = fs::read_to_string(root.join("acp-spawns.txt")).unwrap();
+        assert_eq!(spawns_after_three.lines().count(), 1, "{spawns_after_three}");
+        let seen_after_three = fs::read_to_string(root.join("acp-seen.jsonl")).unwrap();
+        assert_eq!(seen_after_three.matches(r#""method":"initialize""#).count(), 1, "{seen_after_three}");
+        assert_eq!(seen_after_three.matches(r#""method":"session/load""#).count(), 1, "{seen_after_three}");
+        assert!(seen_after_three.contains(r#""modeId":"plan""#), "{seen_after_three}");
+
+        shutdown_warm_acp();
+        // SAFETY: guarded by ENV_LOCK.
+        unsafe {
+            std::env::remove_var("TASUKE_ANTIGRAVITY_BIN");
+            std::env::remove_var("TASUKE_MCP_BIN");
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn warm_acp_recovers_if_parked_process_died_and_shutdown_cleans_up() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        shutdown_warm_acp();
+        let root = std::env::temp_dir().join(format!("tasuke-agent-acp-recover-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let bin = make_warm_mock_acp(&root, "Recovered reply");
+        let fake_tasuke = root.join("tasuke");
+        fs::write(&fake_tasuke, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&fake_tasuke, fs::Permissions::from_mode(0o755)).unwrap();
+        // SAFETY: guarded by ENV_LOCK.
+        unsafe {
+            std::env::set_var("TASUKE_ANTIGRAVITY_BIN", &bin);
+            std::env::set_var("TASUKE_MCP_BIN", &fake_tasuke);
+            std::env::remove_var("TASUKE_ACP_DISABLE_POOL");
+            std::env::remove_var("TASUKE_ACP_IDLE_SECS");
+        }
+
+        let data_dir = DataDir::new(root.join("data"));
+        let session = Session::create(&data_dir).unwrap();
+        let run_once = || {
+            let reloaded = Session::load(&data_dir, session.id()).unwrap();
+            let mut opts = Options::new("", "default");
+            opts.data_dir = data_dir.clone();
+            opts.use_cloud(tasuke_models::CloudProvider::Google, "default");
+            let handle = Agent::start(&reloaded, "hello", opts);
+            let mut finished = None;
+            for ev in handle.events() {
+                if let Event::TurnFinished { reason, .. } = ev {
+                    finished = Some(reason);
+                } else if let Event::Error { text, .. } = ev {
+                    panic!("unexpected ACP error: {text}");
+                }
+            }
+            handle.join();
+            assert_eq!(finished, Some(FinishReason::Answered));
+        };
+
+        run_once();
+        let pid1: libc::pid_t = fs::read_to_string(root.join("acp-spawns.txt")).unwrap().trim().parse().unwrap();
+        // Simulate external death of the idle ACP daemon (turns into a zombie until `take_warm` reaps it).
+        // SAFETY: killing test-owned mock child PID.
+        unsafe { libc::kill(pid1, libc::SIGKILL) };
+        let mut exited = false;
+        for _ in 0..30 {
+            let gone = unsafe { libc::kill(pid1, 0) } != 0;
+            let zombie = fs::read_to_string(format!("/proc/{pid1}/stat"))
+                .ok()
+                .is_some_and(|s| s.rsplit_once(')').is_some_and(|(_, rest)| rest.trim_start().starts_with('Z')));
+            if gone || zombie {
+                exited = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(exited, "mock child {pid1} did not exit after SIGKILL");
+
+        // Turn 2 should detect & reap the dead warm child and cold-respawn transparently.
+        run_once();
+        assert!(wait_pid_dead(pid1), "take_warm should have reaped exited warm ACP child {pid1}");
+        let spawns = fs::read_to_string(root.join("acp-spawns.txt")).unwrap();
+        let pids: Vec<libc::pid_t> = spawns.lines().map(|l| l.trim().parse().unwrap()).collect();
+        assert_eq!(pids.len(), 2, "expected respawn after warm process died: {spawns}");
+
+        shutdown_warm_acp();
+        assert!(wait_pid_dead(pids[1]), "shutdown_warm_acp must kill warm ACP child {}", pids[1]);
+
+        // SAFETY: guarded by ENV_LOCK.
+        unsafe {
+            std::env::remove_var("TASUKE_ANTIGRAVITY_BIN");
+            std::env::remove_var("TASUKE_MCP_BIN");
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn generate_title_acp_returns_clean_title_and_shuts_down() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        shutdown_warm_acp();
+        let root = std::env::temp_dir().join(format!("tasuke-agent-acp-title-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let bin = make_warm_mock_acp(&root, r#"\"Fix Login Bug\"\n"#);
+        // SAFETY: guarded by ENV_LOCK.
+        unsafe {
+            std::env::set_var("TASUKE_ANTIGRAVITY_BIN", &bin);
+        }
+
+        let mut opts = Options::new("", "gemini-4-neon-high");
+        opts.data_dir = DataDir::new(root.join("data"));
+        opts.use_cloud(tasuke_models::CloudProvider::Google, "gemini-4-neon-high");
+
+        let spec = WrapperSpec::ANTIGRAVITY;
+        let title = generate_title_acp(spec, &opts, "summarize");
+        assert_eq!(title.as_deref(), Some("Fix Login Bug"));
+
+        let seen = fs::read_to_string(root.join("acp-seen.jsonl")).unwrap();
+        assert!(seen.contains(r#""mcpServers":[]"#), "{seen}");
+        assert!(seen.contains(r#""modeId":"plan""#), "{seen}");
+
+        let pid: libc::pid_t = fs::read_to_string(root.join("acp-spawns.txt")).unwrap().trim().parse().unwrap();
+        assert!(wait_pid_dead(pid), "title ACP process {pid} should exit after answering");
+
+        // SAFETY: guarded by ENV_LOCK.
+        unsafe { std::env::remove_var("TASUKE_ANTIGRAVITY_BIN") };
         let _ = fs::remove_dir_all(&root);
     }
 }

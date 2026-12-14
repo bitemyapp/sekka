@@ -232,13 +232,10 @@ impl ToolCall {
                 ..d(Icon::SquareTerminal, "Running", "Ran", self.arg("command").unwrap_or("").to_owned(), true)
             },
             "acp_tool" => {
-                let title = self.arg("title").unwrap_or("Antigravity action");
-                let detail = self.arg("detail").unwrap_or("");
-                let target = if detail.is_empty() { title.to_owned() } else { format!("{title}: {detail}") };
-                Described {
-                    kind: Kind::Other,
-                    ..d(Icon::Cloud, "Running (ACP)", "Ran (ACP)", target, !detail.is_empty())
-                }
+                let raw_title = self.arg("title").unwrap_or("Antigravity action");
+                let kind = self.arg("kind").unwrap_or("other");
+                let raw_detail = self.arg("detail").unwrap_or("");
+                describe_acp(raw_title, kind, raw_detail)
             }
             "run_as_root" => Described {
                 kind: Kind::RootCommand,
@@ -512,24 +509,210 @@ impl ToolCall {
     /// without asking, which it does only for read-only ones. Screenshots,
     /// notes and desktop actions show on their own.
     pub fn looks_only(&self, needs: &Approval) -> bool {
-        *needs == Approval::None
-            && matches!(
-                self.name.as_str(),
-                "run_command"
-                    | "read_file"
-                    | "system_usage"
-                    | "load_skill"
-                    | "recall_memory"
-                    | "memory_query"
-                    | "read_clipboard"
-                    | "list_windows"
-                    | "ui_elements"
-                    | "list_machines"
-                    | "machine_run"
-                    | "machine_read_file"
-                    | "machine_session"
-            )
+        if *needs != Approval::None {
+            return false;
+        }
+        if self.name == "acp_tool" {
+            return acp_is_looks_only(&self.args);
+        }
+        matches!(
+            self.name.as_str(),
+            "run_command"
+                | "read_file"
+                | "system_usage"
+                | "load_skill"
+                | "recall_memory"
+                | "memory_query"
+                | "read_clipboard"
+                | "list_windows"
+                | "ui_elements"
+                | "list_machines"
+                | "machine_run"
+                | "machine_read_file"
+                | "machine_session"
+        )
     }
+}
+
+fn acp_mcp_tool_name(title: &str) -> Option<&str> {
+    let pos = title.find("mcp_tasuke_")?;
+    let rest = &title[pos + "mcp_tasuke_".len()..];
+    let len = rest.find(|c: char| !c.is_ascii_alphanumeric() && c != '_').unwrap_or(rest.len());
+    Some(&rest[..len])
+}
+
+fn clean_acp_detail(tool_name: Option<&str>, raw_detail: &str) -> String {
+    let trimmed = raw_detail.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if trimmed.starts_with('{')
+        && let Ok(v) = serde_json::from_str::<Value>(trimmed)
+    {
+        let pick = |keys: &[&str]| -> Option<&str> {
+            keys.iter().find_map(|k| v.get(*k).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()))
+        };
+        if matches!(
+            tool_name,
+            Some("machine_run" | "machine_read_file" | "machine_write_file" | "machine_edit_file" | "machine_dispatch" | "machine_session")
+        ) {
+            let machine = pick(&["machine"]).unwrap_or("peer");
+            let arg = pick(&["command", "path", "request", "session_id", "toolSummary"]).unwrap_or("");
+            return if arg.is_empty() { format!("[{machine}]") } else { format!("[{machine}] {arg}") };
+        }
+        if tool_name == Some("update_state")
+            && let (Some(s), Some(k)) = (pick(&["scope"]), pick(&["key"]))
+        {
+            return format!("{s}:{k}");
+        }
+        if let Some(s) = pick(&["query", "sql", "name", "text", "id", "command", "path", "toolSummary"]) {
+            return s.to_owned();
+        }
+    }
+    trimmed.to_owned()
+}
+
+fn deduplicate_acp_target(title: &str, detail: &str) -> String {
+    let t = title.trim();
+    let d = detail.trim();
+    if d.is_empty() || d == t {
+        t.to_owned()
+    } else if t.starts_with("File ") || t.is_empty() {
+        d.to_owned()
+    } else {
+        format!("{t}: {d}")
+    }
+}
+
+fn describe_acp(raw_title: &str, kind: &str, raw_detail: &str) -> Described {
+    let make = |icon, doing, done, target: String, code, k| Described {
+        icon,
+        doing,
+        done,
+        target,
+        code,
+        purpose: None,
+        kind: k,
+    };
+    if let Some(tool) = acp_mcp_tool_name(raw_title) {
+        let clean = clean_acp_detail(Some(tool), raw_detail);
+        return match tool {
+            "search_conversations" => {
+                make(Icon::Search, "Searching conversations for", "Searched conversations for", clean, false, Kind::Other)
+            }
+            "recall_memory" => {
+                make(Icon::Search, "Searching memory for", "Searched memory for", clean, false, Kind::Other)
+            }
+            "memory_query" => make(Icon::Search, "Querying memory", "Queried memory", clean, true, Kind::Other),
+            "system_usage" => make(
+                Icon::Activity,
+                "Looking at",
+                "Looked at",
+                "memory, processes and disks".into(),
+                false,
+                Kind::Other,
+            ),
+            "load_skill" => make(Icon::BookOpen, "Reading notes on", "Read notes on", clean, false, Kind::Other),
+            "read_clipboard" => make(Icon::Copy, "Reading the clipboard", "Read the clipboard", String::new(), false, Kind::Other),
+            "look_at_screen" => {
+                make(Icon::Camera, "Looking at the window", "Looked at the window", String::new(), false, Kind::Desktop)
+            }
+            "zoom_screen" => make(Icon::Camera, "Zooming in on", "Zoomed in on", clean, false, Kind::Desktop),
+            "remember" => make(Icon::NotebookPen, "Remembering", "Remembered", clean, false, Kind::Other),
+            "forget" => make(Icon::NotebookPen, "Forgetting", "Forgot", clean, false, Kind::Other),
+            "tag_memory" => make(Icon::Tag, "Tagging memory", "Tagged memory", clean, false, Kind::Other),
+            "update_state" => make(Icon::NotebookPen, "Updating state", "Updated state", clean, false, Kind::Other),
+            "memory_exec" => {
+                make(Icon::HardDrive, "Updating memory SQL", "Updated memory SQL", clean, true, Kind::Command)
+            }
+            "list_machines" => {
+                make(Icon::HardDrive, "Listing fleet machines", "Listed fleet machines", String::new(), false, Kind::Other)
+            }
+            "machine_run" => make(Icon::SquareTerminal, "Running", "Ran", clean, true, Kind::Command),
+            "machine_read_file" => make(Icon::FileText, "Reading", "Read", clean, true, Kind::Other),
+            "machine_write_file" => make(Icon::Pencil, "Writing", "Wrote", clean, true, Kind::Other),
+            "machine_edit_file" => make(Icon::Pencil, "Changing", "Changed", clean, true, Kind::Other),
+            "machine_dispatch" => make(Icon::Cloud, "Dispatching to", "Dispatched to", clean, false, Kind::Command),
+            "machine_session" => make(Icon::LayoutList, "Inspecting", "Inspected", clean, false, Kind::Other),
+            other => make(
+                Icon::Wrench,
+                "Using",
+                "Used",
+                if clean.is_empty() { other.to_owned() } else { format!("{other}: {clean}") },
+                false,
+                Kind::Other,
+            ),
+        };
+    }
+
+    let detail = clean_acp_detail(None, raw_detail);
+    match kind {
+        "execute" => {
+            let cmd = if detail.is_empty() || raw_title.len() >= detail.len() { raw_title.trim() } else { detail.trim() };
+            let target = if cmd == detail.trim() || detail.is_empty() { cmd.to_owned() } else { deduplicate_acp_target(raw_title, &detail) };
+            make(Icon::SquareTerminal, "Running", "Ran", target, true, Kind::Command)
+        }
+        "read" => {
+            let target = if !detail.is_empty() && raw_title.starts_with("File ") {
+                detail
+            } else {
+                deduplicate_acp_target(raw_title.strip_prefix("File ").unwrap_or(raw_title), &detail)
+            };
+            make(Icon::FileText, "Reading", "Read", target, true, Kind::Other)
+        }
+        "search" => {
+            make(Icon::Search, "Searching", "Searched", deduplicate_acp_target(raw_title, &detail), false, Kind::Other)
+        }
+        "edit" | "write" => {
+            let target = if !detail.is_empty() && raw_title.starts_with("File ") {
+                detail
+            } else {
+                deduplicate_acp_target(raw_title.strip_prefix("File ").unwrap_or(raw_title), &detail)
+            };
+            make(Icon::Pencil, "Editing", "Edited", target, true, Kind::Other)
+        }
+        _ => {
+            let target = deduplicate_acp_target(raw_title, &detail);
+            make(Icon::Cloud, "Running", "Ran", target, !detail.is_empty(), Kind::Other)
+        }
+    }
+}
+
+fn acp_is_looks_only(args: &Value) -> bool {
+    if let Some(b) = args.get("read_only").and_then(Value::as_bool) {
+        return b;
+    }
+    let kind = args.get("kind").and_then(Value::as_str).unwrap_or("");
+    if matches!(kind, "read" | "search" | "fetch" | "think") {
+        return true;
+    }
+    let title = args.get("title").and_then(Value::as_str).unwrap_or("");
+    if let Some(tool) = acp_mcp_tool_name(title) {
+        if matches!(
+            tool,
+            "search_conversations"
+                | "recall_memory"
+                | "memory_query"
+                | "system_usage"
+                | "load_skill"
+                | "read_clipboard"
+                | "list_machines"
+                | "machine_read_file"
+                | "machine_session"
+        ) {
+            return true;
+        }
+        return false;
+    }
+    #[cfg(feature = "live")]
+    if kind == "execute" {
+        let detail = args.get("detail").and_then(Value::as_str).unwrap_or("");
+        let cmd = if !detail.trim().is_empty() && title.trim().is_empty() { detail } else { title };
+        let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/"));
+        return !cmd.trim().is_empty()
+            && tasuke_agent::policy::classify_command(cmd, &home) == tasuke_agent::Approval::None;
+    }
+    false
 }
 
 #[cfg(test)]
@@ -573,5 +756,45 @@ mod tests {
         let Kind::FileChange { path, diff } = medit.kind else { panic!() };
         assert_eq!(path, "[sekka-5090] /etc/hosts");
         assert_eq!(diff, "-a\n+b\n");
+    }
+
+    #[test]
+    fn acp_tools_describe_cleanly_and_classify_reads_for_folding() {
+        let search = ToolCall::new(
+            "acp_tool",
+            json!({
+                "title": "Run mcp_tasuke_search_conversations",
+                "kind": "other",
+                "detail": r#"{"query":"naming convention","toolSummary":"Search conversations"}"#,
+            }),
+        );
+        let d = search.describe();
+        assert_eq!(d.done, "Searched conversations for");
+        assert_eq!(d.target, "naming convention");
+        assert!(search.looks_only(&Approval::None));
+
+        let mem = ToolCall::new(
+            "acp_tool",
+            json!({"title": "mcp_tasuke_remember", "kind": "other", "detail": "Uses fish", "read_only": false}),
+        );
+        assert_eq!(mem.describe().done, "Remembered");
+        assert!(!mem.looks_only(&Approval::None));
+
+        let exec = ToolCall::new(
+            "acp_tool",
+            json!({"title": "ls -la /tmp", "kind": "execute", "detail": "ls -la /tmp", "read_only": true}),
+        );
+        let ed = exec.describe();
+        assert_eq!((ed.done, ed.target.as_str(), ed.code), ("Ran", "ls -la /tmp", true));
+        assert!(exec.looks_only(&Approval::None));
+        assert!(!exec.looks_only(&Approval::Ask { reason: "confirm".into() }));
+
+        let read = ToolCall::new(
+            "acp_tool",
+            json!({"title": "File apps/tasuke/src/session.rs", "kind": "read", "detail": "/home/u/session.rs", "read_only": true}),
+        );
+        let rd = read.describe();
+        assert_eq!((rd.done, rd.target.as_str()), ("Read", "/home/u/session.rs"));
+        assert!(read.looks_only(&Approval::None));
     }
 }

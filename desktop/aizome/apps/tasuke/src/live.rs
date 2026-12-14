@@ -486,6 +486,8 @@ pub fn loaded(t: &mut Tasuke, l: Loaded, cx: &mut Cx<Msg>) {
         };
         if let Some(c) = t.conversation_mut(id) {
             c.title = s.title().to_owned();
+            c.title_manual = s.has_manual_title();
+            c.title_generated = s.has_explicit_title();
             c.project = s.project().map(str::to_owned);
             c.transcript = transcript;
             c.daemon_running = running;
@@ -607,6 +609,8 @@ fn ensure_session_conv(t: &mut Tasuke, session_id: &agent::SessionId, running: b
     };
     if let Some(conv) = t.conversation_mut(id) {
         conv.title = session.title().to_owned();
+        conv.title_manual = session.has_manual_title();
+        conv.title_generated = session.has_explicit_title();
         conv.project = session.project().map(str::to_owned);
         conv.transcript = transcript;
         conv.daemon_running = running;
@@ -716,6 +720,8 @@ pub fn on_daemon_event(t: &mut Tasuke, ev: tasuke_daemon::DaemonEvent, cx: &mut 
                     if !title.is_empty() {
                         c.title = title;
                     }
+                    c.title_manual = session.has_manual_title();
+                    c.title_generated = session.has_explicit_title();
                     c.transcript = transcript;
                     c.updated = updated;
                     c.session = Some(session);
@@ -1586,6 +1592,40 @@ pub fn start(
         t.chip.state = ModelState::Loading;
     }
     let _ = cx;
+}
+
+/// Generate a clean short conversation title off the UI thread and persist it
+/// to `session` as an automatic `Record::Title`.
+pub fn generate_title(t: &Tasuke, id: ConvId, force: bool, cx: &mut Cx<Msg>) {
+    let Backend::Live(env) = &t.backend else { return };
+    let Some(c) = t.conversation(id).filter(|c| !c.is_remote() && c.session.is_some()) else { return };
+    if !force && c.title_manual {
+        return;
+    }
+    let user_prompt = c
+        .transcript
+        .items
+        .iter()
+        .find_map(|item| match &item.body {
+            crate::transcript::Body::User { text, .. } if !text.trim().is_empty() => Some(text.clone()),
+            _ => None,
+        });
+    let Some(user_prompt) = user_prompt else { return };
+    let assistant_reply = c.transcript.items.iter().find_map(|item| match &item.body {
+        crate::transcript::Body::Answer(a) if !a.text.trim().is_empty() => Some(a.text.clone()),
+        _ => None,
+    });
+    let data = env.data.clone();
+    let catalog = t.models.catalog.clone();
+    cx.spawn(move || {
+        let mut opts = agent::Options::from_config();
+        opts.data_dir = data;
+        apply_catalog_options(&mut opts, &catalog);
+        match agent::generate_title(&opts, &user_prompt, assistant_reply.as_deref()) {
+            Some(title) => Msg::TitleGenerated(id, title, force),
+            None => Msg::Tick,
+        }
+    });
 }
 
 /// The system prompt as it's kept, and what's added to it in a new

@@ -310,6 +310,8 @@ pub enum ToolCall {
         kind: String,
         #[serde(default, skip_serializing_if = "String::is_empty")]
         detail: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        read_only: bool,
     },
     /// Discover peer Sekka machines and their capabilities.
     ListMachines,
@@ -500,7 +502,14 @@ impl ToolCall {
             ToolCall::McpApproval { server_label, tool_name, .. } => {
                 format!("Approve MCP tool {server_label}/{tool_name}")
             }
-            ToolCall::AcpTool { title, .. } => first_line(title),
+            ToolCall::AcpTool { title, detail, .. } => {
+                let clean = title.strip_prefix("Run ").unwrap_or(title);
+                if detail.is_empty() || detail == title || detail == clean {
+                    first_line(clean)
+                } else {
+                    format!("{}: {}", first_line(clean), first_line(detail))
+                }
+            }
             ToolCall::ListMachines => "List fleet machines".into(),
             ToolCall::MachineRun { machine, command, .. } => format!("[{machine}] Run {}", first_line(command)),
             ToolCall::MachineReadFile { machine, path, .. } => format!("[{machine}] Read {}", first_line(path)),

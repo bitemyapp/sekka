@@ -313,7 +313,9 @@ fn thread(app: &Tasuke, c: &Conversation, project: Option<&ProjectItem>, selecte
     if c.is_remote() {
         item.into()
     } else {
-        let menu = Menu::new("Conversation").item(MenuItem::new("Rename…", Msg::Rename(c.id)));
+        let menu = Menu::new("Conversation")
+            .item(MenuItem::new("Rename…", Msg::Rename(c.id)))
+            .item(MenuItem::new("Regenerate title", Msg::RegenerateTitle(c.id)));
         context_menu(item, menu).width(Fill).into()
     }
 }

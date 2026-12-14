@@ -220,7 +220,10 @@ fn a_claude_account_is_connected_timed_used_and_disconnected() {
         h.send(Msg::Suggest(id, "And now?".into()));
         assert!(h.settle(Duration::from_secs(30), |t| t.conversation(id).is_some_and(|c| c.turn.is_none())));
         let seen = seen.lock().unwrap();
-        let last = seen.iter().rfind(|l| l.starts_with("POST /v1/messages")).expect("it was asked");
+        let last = seen
+            .iter()
+            .rfind(|l| l.starts_with("POST /v1/messages") && l.contains("And now?"))
+            .expect("it was asked");
         let body: serde_json::Value = serde_json::from_str(last.split_once('\n').unwrap().1).expect("JSON");
         // A prompt changed in the middle costs Claude its earlier thinking,
         // not the answer.
