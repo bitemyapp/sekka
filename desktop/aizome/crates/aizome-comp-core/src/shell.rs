@@ -501,14 +501,15 @@ impl State {
         if let Some(o) = lock_out {
             self.az.queue_redraw(&o);
         }
-        if let Some(rect) = self
+        if let Some(geo) = self
             .az
             .x11_override_redirect
             .iter()
             .find(|w| w.wl_surface().as_ref() == Some(surface))
-            .map(|w| crate::state::to_rect(w.last_configure()))
+            .map(|w| w.last_configure())
         {
-            self.az.queue_redraw_rect(rect);
+            self.az.update_surface_tree_outputs(surface, geo.loc, true);
+            self.az.queue_redraw_rect(crate::state::to_rect(geo));
         }
     }
 

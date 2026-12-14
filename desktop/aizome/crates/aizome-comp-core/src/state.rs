@@ -1220,9 +1220,20 @@ impl Aizome {
         }
     }
 
+    /// Updates `wl_surface.enter` / `leave` for all mapped X11 override-redirect
+    /// windows from their exact global render origins.
+    pub fn refresh_override_redirect_outputs(&self) {
+        for x11 in &self.x11_override_redirect {
+            if let Some(wl) = x11.wl_surface() {
+                self.update_surface_tree_outputs(&wl, x11.last_configure().loc, true);
+            }
+        }
+    }
+
     /// Updates which outputs each dirty window's surfaces (and popups) are on.
     pub fn refresh_window_outputs(&mut self) {
-        let ids: Vec<WinId> = if self.window_outputs_dirty {
+        let all_dirty = self.window_outputs_dirty;
+        let ids: Vec<WinId> = if all_dirty {
             self.window_outputs_dirty = false;
             self.dirty_output_windows.clear();
             self.windows.keys().copied().collect()
@@ -1233,6 +1244,9 @@ impl Aizome {
         };
         for id in ids {
             self.refresh_mapped_window_outputs(id);
+        }
+        if all_dirty {
+            self.refresh_override_redirect_outputs();
         }
     }
 

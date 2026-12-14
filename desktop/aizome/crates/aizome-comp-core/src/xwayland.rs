@@ -497,9 +497,12 @@ fn teardown_xwayland(state: &mut State) {
     state.az.xwayland.last_settings = None;
     state.az.xwayland.last_primary = None;
 
-    let or_rects: Vec<_> = state.az.x11_override_redirect.drain(..).map(|s| to_rect(s.last_configure())).collect();
-    for r in or_rects {
-        state.az.queue_redraw_rect(r);
+    let or_windows: Vec<_> = state.az.x11_override_redirect.drain(..).collect();
+    for s in or_windows {
+        if let Some(wl) = s.wl_surface() {
+            state.az.leave_surface_tree(&wl);
+        }
+        state.az.queue_redraw_rect(to_rect(s.last_configure()));
     }
 
     let x11_ids: Vec<WinId> = state.az.xwayland.by_x11_window.values().copied().collect();
@@ -988,7 +991,11 @@ impl XWaylandShellHandler for State {
             return;
         }
         if surface.is_override_redirect() {
-            self.az.queue_redraw_rect(to_rect(surface.last_configure()));
+            let geo = surface.last_configure();
+            if self.az.x11_override_redirect.iter().any(|w| w.window_id() == xid) {
+                self.az.update_surface_tree_outputs(&wl_surface, geo.loc, true);
+            }
+            self.az.queue_redraw_rect(to_rect(geo));
         }
     }
 }
@@ -1033,9 +1040,13 @@ impl XwmHandler for State {
     fn mapped_override_redirect_window(&mut self, _xwm: XwmId, window: X11Surface) {
         let xid = window.window_id();
         self.az.x11_override_redirect.retain(|w| w.window_id() != xid);
-        let rect = to_rect(window.last_configure());
+        let geo = window.last_configure();
+        let rect = to_rect(geo);
         if let Some(old) = self.az.xwayland.or_rects.insert(xid, rect) {
             self.az.queue_redraw_rect(old);
+        }
+        if let Some(wl) = window.wl_surface() {
+            self.az.update_surface_tree_outputs(&wl, geo.loc, true);
         }
         self.az.x11_override_redirect.push(window);
         self.az.queue_redraw_rect(rect);
@@ -1051,10 +1062,11 @@ impl XwmHandler for State {
                 self.az.queue_redraw_rect(old);
             }
             self.az.queue_redraw_rect(to_rect(window.last_configure()));
-            if let Some(ref surface) = window.wl_surface()
-                && self.az.xwayland.kb_grab.as_ref().is_some_and(|(_, s, _)| s == surface)
-            {
-                release_keyboard_grab_if_ours(self);
+            if let Some(ref surface) = window.wl_surface() {
+                self.az.leave_surface_tree(surface);
+                if self.az.xwayland.kb_grab.as_ref().is_some_and(|(_, s, _)| s == surface) {
+                    release_keyboard_grab_if_ours(self);
+                }
             }
             self.update_keyboard_focus();
         }
@@ -1081,10 +1093,11 @@ impl XwmHandler for State {
                 self.az.queue_redraw_rect(old);
             }
             self.az.queue_redraw_rect(to_rect(window.last_configure()));
-            if let Some(ref surface) = window.wl_surface()
-                && self.az.xwayland.kb_grab.as_ref().is_some_and(|(_, s, _)| s == surface)
-            {
-                release_keyboard_grab_if_ours(self);
+            if let Some(ref surface) = window.wl_surface() {
+                self.az.leave_surface_tree(surface);
+                if self.az.xwayland.kb_grab.as_ref().is_some_and(|(_, s, _)| s == surface) {
+                    release_keyboard_grab_if_ours(self);
+                }
             }
             self.update_keyboard_focus();
         }
@@ -1164,7 +1177,7 @@ impl XwmHandler for State {
     ) {
         if window.is_override_redirect() {
             let xid = window.window_id();
-            if let Some(pos) = self.az.x11_override_redirect.iter().position(|w| w.window_id() == xid) {
+            let is_mapped = if let Some(pos) = self.az.x11_override_redirect.iter().position(|w| w.window_id() == xid) {
                 let w = self.az.x11_override_redirect.remove(pos);
                 if let Some(above_id) = above
                     && let Some(idx) = self.az.x11_override_redirect.iter().position(|w| w.window_id() == above_id)
@@ -1173,6 +1186,12 @@ impl XwmHandler for State {
                 } else {
                     self.az.x11_override_redirect.push(w);
                 }
+                true
+            } else {
+                false
+            };
+            if is_mapped && let Some(wl) = window.wl_surface() {
+                self.az.update_surface_tree_outputs(&wl, geometry.loc, true);
             }
             let new_rect = to_rect(geometry);
             if let Some(old) = self.az.xwayland.or_rects.insert(xid, new_rect) {

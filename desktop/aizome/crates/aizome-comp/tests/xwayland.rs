@@ -4233,3 +4233,152 @@ fn x11_xsettings_publishes_scale_aware_double_click_and_drag_thresholds() {
         assert_eq!(ints.get("Net/DndDragThreshold"), Some(&expected_dnd), "{output_spec}: {ints:?}");
     }
 }
+
+fn fill_x11_window(conn: &RustConnection, win: XWindow, w: u16, h: u16, color: u32) {
+    let gc = conn.generate_id().unwrap();
+    conn.create_gc(gc, win, &CreateGCAux::new().foreground(color)).unwrap();
+    conn.poly_fill_rectangle(win, gc, &[XRect { x: 0, y: 0, width: w, height: h }]).unwrap();
+    conn.free_gc(gc).unwrap();
+    conn.flush().unwrap();
+}
+
+fn wait_pixel(c: &Compositor, x: i32, y: i32, want: [u8; 3], timeout: Duration, label: &str) {
+    let deadline = Instant::now() + timeout;
+    let mut last = [0u8; 3];
+    while Instant::now() < deadline {
+        last = c.screenshot().px(x, y);
+        if last == want {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    panic!("{label}: pixel ({x}, {y}) expected {want:?}, last saw {last:?} after {timeout:?}");
+}
+
+#[test]
+fn x11_override_redirect_popup_repaints_after_map() {
+    // Regression test for frozen X11 override-redirect menus/tooltips:
+    // Xwayland commits one buffer per X window and waits for `wl_surface.frame`
+    // before committing any subsequent X11 damage. OR windows live in
+    // `az.x11_override_redirect` (not `az.windows`), so `update_primary_outputs`,
+    // `send_frames`, `take_feedback`, and `pacing::each_surface` must all cover them.
+    let c = Compositor::start(xwayland_opts(&[]));
+    let display = wait_display(&c);
+    let (conn, screen_num) = connect_x11(&display);
+    let _main = create_solid_x11_window(&conn, screen_num, 360, 260, 0x2233dd, "host\0Host", "Host");
+    let w = c.wait_window("Host");
+
+    let screen = &conn.setup().roots[screen_num];
+    let popup = conn.generate_id().unwrap();
+    let px = (w.geometry.x + 40) as i16;
+    let py = (w.geometry.y + 40) as i16;
+    conn.create_window(
+        screen.root_depth,
+        popup,
+        screen.root,
+        px,
+        py,
+        140,
+        90,
+        0,
+        WindowClass::INPUT_OUTPUT,
+        screen.root_visual,
+        &CreateWindowAux::new().override_redirect(1).background_pixel(0x22dd44).event_mask(EventMask::EXPOSURE),
+    )
+    .unwrap();
+    conn.map_window(popup).unwrap();
+    fill_x11_window(&conn, popup, 140, 90, 0x22dd44);
+
+    let sx = w.geometry.x + 90;
+    let sy = w.geometry.y + 70;
+    wait_pixel(&c, sx, sy, rgb(0x22dd44), Duration::from_secs(5), "initial OR map green");
+
+    // Second frame after map: without `send_frames` covering OR surfaces,
+    // Xwayland never receives a frame callback and the screen stays green forever.
+    fill_x11_window(&conn, popup, 140, 90, 0xdd2233);
+    wait_pixel(&c, sx, sy, rgb(0xdd2233), Duration::from_secs(2), "OR repaint red");
+
+    // Rapid multi-frame sequence: all 4 sequential repaints must reach the screen
+    // well faster than the 995 ms occluded fallback throttle, proving
+    // `update_primary_outputs` populated `surface_primary_scanout_output` from
+    // `frame.states` for OR `SceneItem::Surface` elements.
+    let rapid_start = Instant::now();
+    for (i, color) in [0xeeaa11u32, 0x22ccdd, 0xcc22dd, 0xf0f022].into_iter().enumerate() {
+        fill_x11_window(&conn, popup, 140, 90, color);
+        wait_pixel(&c, sx, sy, rgb(color), Duration::from_secs(2), &format!("rapid OR repaint #{i}"));
+    }
+    let rapid_elapsed = rapid_start.elapsed();
+    assert!(
+        rapid_elapsed < Duration::from_millis(900),
+        "4 sequential OR repaints took {rapid_elapsed:?} (>= 900 ms) — primary scanout output may be missing (995 ms throttle fallback)"
+    );
+}
+
+#[test]
+fn x11_override_redirect_repaints_after_move_and_resize_at_hidpi() {
+    // Verify OR frame callbacks, damage, and `wl_surface.enter` / `leave` across
+    // map, repaint, move+resize (`configure_notify`), and unmap on a HiDPI 1.5x output.
+    let c = Compositor::start(Options {
+        outputs: &["1920x1200@1.5"],
+        renderer: Some("pixman"),
+        args: &["--with-xwayland"],
+        ..Default::default()
+    });
+    let display = wait_display(&c);
+    let (conn, screen_num) = connect_x11(&display);
+    let _main = create_solid_x11_window(&conn, screen_num, 600, 420, 0x2233dd, "host\0Host", "Host");
+    let _w = c.wait_window("Host");
+
+    let screen = &conn.setup().roots[screen_num];
+    let popup = conn.generate_id().unwrap();
+    // At 1920x1200@1.5, Xwayland client_scale is 1.5, so X11 pixels match physical
+    // screenshot pixels 1:1.
+    conn.create_window(
+        screen.root_depth,
+        popup,
+        screen.root,
+        150,
+        150,
+        180,
+        120,
+        0,
+        WindowClass::INPUT_OUTPUT,
+        screen.root_visual,
+        &CreateWindowAux::new().override_redirect(1).background_pixel(0x22dd44).event_mask(EventMask::EXPOSURE),
+    )
+    .unwrap();
+    conn.map_window(popup).unwrap();
+    fill_x11_window(&conn, popup, 180, 120, 0x22dd44);
+    wait_pixel(&c, 240, 210, rgb(0x22dd44), Duration::from_secs(5), "HiDPI OR initial green");
+
+    fill_x11_window(&conn, popup, 180, 120, 0xdd2233);
+    wait_pixel(&c, 240, 210, rgb(0xdd2233), Duration::from_secs(2), "HiDPI OR repaint red");
+
+    // Move and resize the OR window to a non-overlapping rectangle, then repaint twice.
+    conn.configure_window(
+        popup,
+        &x11rb::protocol::xproto::ConfigureWindowAux::new().x(420).y(270).width(240).height(150),
+    )
+    .unwrap();
+    fill_x11_window(&conn, popup, 240, 150, 0xeeaa11);
+    wait_pixel(&c, 540, 345, rgb(0xeeaa11), Duration::from_secs(2), "HiDPI OR moved+resized amber");
+
+    let old_px = c.screenshot().px(240, 210);
+    assert_ne!(old_px, rgb(0xdd2233), "old OR position must be redrawn after move");
+    assert_ne!(old_px, rgb(0xeeaa11), "old OR position must not show moved OR content");
+
+    fill_x11_window(&conn, popup, 240, 150, 0x22ccdd);
+    wait_pixel(&c, 540, 345, rgb(0x22ccdd), Duration::from_secs(2), "HiDPI OR post-move repaint cyan");
+
+    // Unmap and verify the OR surface disappears cleanly.
+    conn.unmap_window(popup).unwrap();
+    conn.flush().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        if c.screenshot().px(540, 345) != rgb(0x22ccdd) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    panic!("HiDPI OR window remained visible after unmap");
+}

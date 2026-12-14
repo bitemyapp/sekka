@@ -14,8 +14,9 @@ use smithay::backend::renderer::element::RenderElementStates;
 use smithay::backend::renderer::{Bind, ExportMem, ImportAll, ImportMem, Offscreen, Renderer};
 use smithay::desktop::layer_map_for_output;
 use smithay::desktop::utils::{
-    OutputPresentationFeedback, surface_presentation_feedback_flags_from_states, surface_primary_scanout_output,
-    update_surface_primary_scanout_output,
+    OutputPresentationFeedback, send_frames_surface_tree, surface_presentation_feedback_flags_from_states,
+    surface_primary_scanout_output, take_presentation_feedback_surface_tree, update_surface_primary_scanout_output,
+    with_surfaces_surface_tree,
 };
 use smithay::input::pointer::CursorImageStatus;
 use smithay::output::Output;
@@ -350,6 +351,13 @@ fn update_primary_outputs(az: &Aizome, output: &Output, states: &RenderElementSt
             update_surface_primary_scanout_output(surface, output, data, None, states, compare);
         });
     }
+    for x11 in &az.x11_override_redirect {
+        if let Some(surface) = x11.wl_surface() {
+            with_surfaces_surface_tree(&surface, |surface, data| {
+                update_surface_primary_scanout_output(surface, output, data, None, states, compare);
+            });
+        }
+    }
 }
 
 /// Frame callbacks for everything visible on an output (and, now and
@@ -368,22 +376,23 @@ pub fn send_frames(az: &Aizome, output: &Output) {
         layer.send_frame(output, time, throttle, surface_primary_scanout_output);
     }
     drop(map);
+    for x11 in &az.x11_override_redirect {
+        if let Some(surface) = x11.wl_surface() {
+            send_frames_surface_tree(&surface, output, time, throttle, surface_primary_scanout_output);
+        }
+    }
     if let Some(lock) = az.out.get(output).and_then(|o| o.lock_surface.as_ref()) {
-        smithay::desktop::utils::send_frames_surface_tree(lock.wl_surface(), output, time, throttle, |_, _| {
-            Some(output.clone())
-        });
+        send_frames_surface_tree(lock.wl_surface(), output, time, throttle, |_, _| Some(output.clone()));
     }
     if let CursorImageStatus::Surface(s) = &az.cursor_status {
-        smithay::desktop::utils::send_frames_surface_tree(s, output, time, throttle, |_, _| Some(output.clone()));
+        send_frames_surface_tree(s, output, time, throttle, |_, _| Some(output.clone()));
     }
     if let Some(icon) = &az.dnd_icon {
-        smithay::desktop::utils::send_frames_surface_tree(icon, output, time, throttle, |_, _| Some(output.clone()));
+        send_frames_surface_tree(icon, output, time, throttle, |_, _| Some(output.clone()));
     }
     for u in &az.unmapped {
         if let Some(t) = u.window.toplevel() {
-            smithay::desktop::utils::send_frames_surface_tree(t.wl_surface(), output, time, throttle, |_, _| {
-                Some(output.clone())
-            });
+            send_frames_surface_tree(t.wl_surface(), output, time, throttle, |_, _| Some(output.clone()));
         }
     }
 }
@@ -402,6 +411,17 @@ pub fn take_feedback(az: &Aizome, output: &Output, states: &RenderElementStates)
         layer.take_presentation_feedback(&mut feedback, surface_primary_scanout_output, |surface, _| {
             surface_presentation_feedback_flags_from_states(surface, None, states)
         });
+    }
+    drop(map);
+    for x11 in &az.x11_override_redirect {
+        if let Some(surface) = x11.wl_surface() {
+            take_presentation_feedback_surface_tree(
+                &surface,
+                &mut feedback,
+                surface_primary_scanout_output,
+                |surface, _| surface_presentation_feedback_flags_from_states(surface, None, states),
+            );
+        }
     }
     feedback
 }

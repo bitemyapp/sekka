@@ -236,6 +236,11 @@ fn each_surface(az: &Aizome, f: &mut dyn FnMut(&WlSurface, &SurfaceData, Shown))
     for m in az.windows.values() {
         m.window.with_surfaces(|s, d| f(s, d, primary(s, d)));
     }
+    for x11 in &az.x11_override_redirect {
+        if let Some(surface) = x11.wl_surface() {
+            with_surfaces_surface_tree(&surface, |s, d| f(s, d, primary(s, d)));
+        }
+    }
     for output in &az.outputs {
         let map = layer_map_for_output(output);
         for layer in map.layers() {

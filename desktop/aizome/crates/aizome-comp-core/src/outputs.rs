@@ -96,6 +96,11 @@ pub fn detach(az: &mut Aizome, output: &Output) {
             smithay::desktop::utils::output_update(output, None, popup.wl_surface());
         }
     }
+    for x11 in &az.x11_override_redirect {
+        if let Some(wl) = x11.wl_surface() {
+            smithay::desktop::utils::output_update(output, None, &wl);
+        }
+    }
     let mut map = layer_map_for_output(output);
     let layers: Vec<_> = map.layers().cloned().collect();
     let mut layer_popups = Vec::new();
