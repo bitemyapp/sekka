@@ -141,6 +141,26 @@ pub fn dmabuf_target<R: Bind<Dmabuf>>(device: u64, renderer: &R) -> Option<Dmabu
     (!formats.is_empty()).then_some(DmabufTarget { device, formats })
 }
 
+/// Returns whether an X11 override-redirect popup belongs to the managed X11
+/// window `x11` (either explicitly transient for it, or owned by the same
+/// local PID and overlapping its bounds).
+fn x11_or_belongs_to_window(
+    az: &Aizome,
+    x11: &smithay::xwayland::X11Surface,
+    win_rect: crate::Rect,
+    or: &crate::xwayland::OverrideRedirect,
+) -> bool {
+    if or.surface.window_type() == Some(smithay::xwayland::xwm::WmWindowType::Dnd) {
+        return false;
+    }
+    if or.surface.is_transient_for() == Some(x11.window_id()) {
+        return true;
+    }
+    let win_pid = az.xwayland.cached_pid(x11.window_id()).or_else(|| x11.pid().map(|p| p as i32));
+    let or_pid = or.surface.pid().map(|p| p as i32);
+    win_pid.is_some() && win_pid == or_pid && or.last_rect.intersects(win_rect)
+}
+
 /// A number that changes whenever what a source shows may have: an
 /// output's count of frames that drew something; a hash of a window's
 /// surfaces' commits (its popups' too), its size and its scale. `None`
@@ -173,6 +193,20 @@ pub fn source_serial(az: &Aizome, source: &Source) -> Option<u64> {
             }
             for p in az.placed_popups().into_iter().filter(|p| p.owner == Owner::Window(*id)) {
                 commits(p.popup.wl_surface());
+            }
+            if let (Some(x11), Some(rect)) = (m.x11(), az.window_rect(*id)) {
+                for or in &az.x11_override_redirect {
+                    if x11_or_belongs_to_window(az, x11, rect, or)
+                        && let Some(s) = or.wl_surface()
+                    {
+                        commits(&s);
+                    }
+                }
+                for or in &az.x11_override_redirect {
+                    if x11_or_belongs_to_window(az, x11, rect, or) {
+                        (or.last_rect.x, or.last_rect.y).hash(&mut h);
+                    }
+                }
             }
             Some(h.finish())
         }
@@ -264,6 +298,20 @@ where
             let scale = stream.scale;
             let mut out = Vec::new();
             // Its popups in front, newest first, clipped to the window.
+            if let Some(x11) = m.x11() {
+                for or in az.x11_override_redirect.iter().rev() {
+                    if x11_or_belongs_to_window(az, x11, rect, or)
+                        && let Some(surface) = or.wl_surface()
+                    {
+                        let loc = (or.surface.last_configure().loc - origin).to_f64().to_physical_precise_round(scale);
+                        out.extend(
+                            render_elements_from_surface_tree(renderer, &surface, loc, scale, 1.0, Kind::Unspecified)
+                                .into_iter()
+                                .map(OutputElement::Surface),
+                        );
+                    }
+                }
+            }
             for p in az.placed_popups().into_iter().rev().filter(|p| p.owner == Owner::Window(*id)) {
                 let loc = (p.loc - origin).to_f64().to_physical_precise_round(scale);
                 out.extend(

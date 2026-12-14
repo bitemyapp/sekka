@@ -999,6 +999,21 @@ fn force_quit(state: &mut State, app: &str) -> Result<String, String> {
         p
     };
     if pids.is_empty() {
+        // Remote or containerized X11 clients may have no local PID from XRes;
+        // fall back to `XKillClient` on their X11 windows so Force Quit works.
+        let x11_wins: Vec<_> = state
+            .az
+            .windows_of_app(app)
+            .into_iter()
+            .filter_map(|w| state.az.windows.get(&w).and_then(|m| m.x11()).cloned())
+            .collect();
+        if !x11_wins.is_empty() {
+            let name = state.az.recovery.names.get(app).cloned().unwrap_or_else(|| app.to_string());
+            for x11 in x11_wins {
+                let _ = x11.kill_client();
+            }
+            return Ok(format!("Stopping {name}"));
+        }
         return Err(format!("{app} has no process to stop"));
     }
     let Some(procinfo) = &state.az.recovery.procinfo else { return Err("the process thread isn't running".into()) };
@@ -1024,8 +1039,12 @@ fn disconnect_lingering(state: &mut State, app: &str, pids: &[i32]) {
         let Some(surface) = m.surface() else { continue };
         if let Ok(client) = state.az.dh.get_client(surface.id()) {
             // Never disconnect Xwayland itself: its single Wayland connection
-            // carries every X11 app.
+            // carries every X11 app. Disconnect the lingering X11 client via
+            // `XKillClient` instead.
             if state.az.xwayland.is_xwayland_client(&client) {
+                if let Some(x11) = m.x11() {
+                    let _ = x11.kill_client();
+                }
                 continue;
             }
             let pid = client.get_credentials(&state.az.dh).ok().map(|c| c.pid);

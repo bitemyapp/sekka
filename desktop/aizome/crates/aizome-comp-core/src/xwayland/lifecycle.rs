@@ -240,6 +240,7 @@ pub(super) fn teardown_xwayland(state: &mut State) {
         clear_primary_selection(&dh, &seat);
     }
     state.az.xwayland.pending_map.clear();
+    state.az.xwayland.pending_states.clear();
     state.az.xwayland.last_settings = None;
     state.az.xwayland.last_primary = None;
     state.az.xwayland.last_stacking.clear();

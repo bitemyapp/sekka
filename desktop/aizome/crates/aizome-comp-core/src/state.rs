@@ -272,6 +272,76 @@ impl Mapped {
             });
         }
     }
+
+    /// Whether this window accepts keyboard focus (`false` for X11 ICCCM
+    /// `WmInputModel::None` windows such as `xeyes`, `xclock`, or non-focusable
+    /// toolbars).
+    pub fn accepts_focus(&self) -> bool {
+        self.window
+            .x11_surface()
+            .is_none_or(|x| x.input_model() != smithay::xwayland::xwm::WmInputModel::None)
+    }
+
+    /// Snaps a requested content `(w, h)` to an X11 window's `WM_NORMAL_HINTS`
+    /// `size_inc` / `base_size` grid (clamped to `size_limits()`). No-op for
+    /// Wayland toplevels or X11 windows without `size_inc`.
+    pub fn snap_size(&self, w: i32, h: i32) -> (i32, i32) {
+        let Some(x) = self.window.x11_surface() else { return (w, h) };
+        let Some(inc) = x.size_inc() else { return (w, h) };
+        let base = x.base_size().map(|s| (s.w.max(0), s.h.max(0))).unwrap_or((0, 0));
+        let ((min_w, min_h), (max_w, max_h)) = self.size_limits();
+        let snap_dim = |val: i32, b: i32, step: i32, lo: i32, hi: i32| -> i32 {
+            let clamped = val.clamp(lo, hi.max(lo));
+            if step <= 1 {
+                return clamped;
+            }
+            let delta = (clamped - b).max(0);
+            let snapped = b + (delta / step) * step;
+            if snapped < lo {
+                let steps_up = (lo - b + step - 1).max(0) / step;
+                (b + steps_up * step).min(hi.max(lo))
+            } else {
+                snapped.clamp(lo, hi.max(lo))
+            }
+        };
+        (snap_dim(w, base.0, inc.w, min_w, max_w), snap_dim(h, base.1, inc.h, min_h, max_h))
+    }
+
+    /// Whether a committed X11 content size `committed` satisfies a requested
+    /// size `wanted` (accounting for `WM_NORMAL_HINTS` `size_inc` rounding and
+    /// `min_size`/`max_size` clamping so placed/split `xterm`/Emacs windows
+    /// settle cleanly without waiting forever for an unachievable pixel size).
+    pub fn x11_size_matches_request(&self, committed: (i32, i32), wanted: (i32, i32)) -> bool {
+        if committed == wanted {
+            return true;
+        }
+        let Some(x) = self.window.x11_surface() else { return false };
+        let snapped = self.snap_size(wanted.0, wanted.1);
+        if committed == snapped {
+            return true;
+        }
+        let ((min_w, min_h), (max_w, max_h)) = self.size_limits();
+        let clamped = (wanted.0.clamp(min_w, max_w.max(min_w)), wanted.1.clamp(min_h, max_h.max(min_h)));
+        if committed == clamped {
+            return true;
+        }
+        if let Some(inc) = x.size_inc() {
+            let ok_w = if inc.w > 1 {
+                committed.0 <= clamped.0 && clamped.0 - committed.0 < inc.w
+            } else {
+                committed.0 == clamped.0
+            };
+            let ok_h = if inc.h > 1 {
+                committed.1 <= clamped.1 && clamped.1 - committed.1 < inc.h
+            } else {
+                committed.1 == clamped.1
+            };
+            if ok_w && ok_h {
+                return true;
+            }
+        }
+        false
+    }
 }
 
 /// What the compositor keeps per output.
@@ -796,6 +866,10 @@ impl State {
             // An output that came while the displays are off, or a panel
             // behind the closed lid, goes dark before its first frame.
             self.apply_power();
+            // Flush Wayland output/xdg-output changes to Xwayland BEFORE
+            // syncing RandR primary output so Xwayland sees the updated
+            // wl_output list first.
+            self.flush_clients();
             crate::xwayland::sync_outputs(self);
             self.lg_call((), |vt, st| (vt.outputs_changed)(st));
             if self.az.lock.is_locked() {

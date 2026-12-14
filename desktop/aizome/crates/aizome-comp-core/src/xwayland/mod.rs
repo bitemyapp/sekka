@@ -22,7 +22,7 @@ use tracing::{debug, info, warn};
 
 use crate::WinId;
 use crate::focus::Focus;
-use crate::state::{State, from_rect, to_rect};
+use crate::state::{State, to_rect};
 
 pub use self::settings::{sync_cursor, sync_outputs};
 
@@ -37,6 +37,16 @@ pub enum XWaylandMode {
     Lazy,
     /// Spawn `Xwayland` immediately at compositor startup (`--eager-xwayland`).
     Eager,
+}
+
+/// Pre-map `_NET_WM_STATE` / `WM_CHANGE_STATE` client messages received before
+/// an X11 window finishes mapping into Aizome (applied in `map_x11_window`).
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct PendingX11States {
+    pub fullscreen: Option<bool>,
+    pub maximized: Option<bool>,
+    pub sticky: Option<bool>,
+    pub minimized: Option<bool>,
 }
 
 /// Consolidated per-window state for a mapped managed X11 window.
@@ -90,6 +100,9 @@ pub struct XWaylandManager {
     /// Managed X11 windows waiting for either `map_window_request` or
     /// `wl_surface` association via `xwayland-shell-v1`.
     pub(super) pending_map: Vec<X11Surface>,
+    /// Pre-map EWMH state requests (`_NET_WM_STATE` / `WM_CHANGE_STATE`) sent
+    /// before the window joined `managed`.
+    pub(super) pending_states: HashMap<X11Window, PendingX11States>,
     /// Consolidated state for mapped managed X11 windows (WinId, cached PID,
     /// pending `_NET_WM_PING` timestamp).
     pub(super) managed: HashMap<X11Window, ManagedX11>,
@@ -372,10 +385,21 @@ pub fn override_redirect_under(state: &State, pos: Point<f64, Logical>) -> Optio
     None
 }
 
+/// Expands Aizome's content-space rectangle outward by an X11 window's
+/// `_GTK_FRAME_EXTENTS` into X11 protocol wire space (`XConfigureWindow`),
+/// keeping `Window::geometry()` (content) and X11 wire geometry aligned.
+pub fn x11_wire_rect(x11: &X11Surface, rect: crate::Rect) -> Rectangle<i32, Logical> {
+    let ext = x11.frame_extents();
+    Rectangle::new(
+        Point::from((rect.x - ext.left, rect.y - ext.top)),
+        Size::from(((rect.w + ext.left + ext.right).max(1), (rect.h + ext.top + ext.bottom).max(1))),
+    )
+}
+
 /// Syncs a mapped X11 window's position & size to X11 whenever Aizome updates
 /// its geometry (`configure` or a size change in `publish_view`).
 pub fn sync_x11_geometry(x11: &X11Surface, rect: crate::Rect) {
-    let target = from_rect(rect);
+    let target = x11_wire_rect(x11, rect);
     if x11.last_configure() != target {
         let _ = x11.configure(target);
     }
@@ -388,7 +412,8 @@ pub fn sync_x11_position(x11: &X11Surface, x: i32, y: i32) {
     if cur.size.w <= 0 || cur.size.h <= 0 {
         return;
     }
-    let target = Rectangle::new(Point::from((x, y)), cur.size);
+    let ext = x11.frame_extents();
+    let target = Rectangle::new(Point::from((x - ext.left, y - ext.top)), cur.size);
     if cur != target {
         let _ = x11.configure(target);
     }

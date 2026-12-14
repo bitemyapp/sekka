@@ -109,6 +109,7 @@ fn focus(st: &mut State, id: Option<WinId>) {
         st.az.layer_focus = None;
     }
     st.az.window_outputs_dirty = true;
+    crate::xwayland::sync_stacking(st);
     st.update_keyboard_focus();
     st.az.queue_redraw_all();
 }

@@ -4975,3 +4975,526 @@ fn x11_churn_50_managed_and_50_or_windows_no_fd_thread_or_state_leaks() {
     );
     assert!(c.windows().is_empty(), "all churned X11 windows must be removed");
 }
+
+#[test]
+fn x11_no_input_window_does_not_steal_keyboard_focus() {
+    // Regression test for C-1: ICCCM WmInputModel::None (WM_HINTS InputHint=0,
+    // no WM_TAKE_FOCUS, e.g. xeyes/xclock/floating toolbars) must not steal
+    // keyboard focus on map or pointer click.
+    let c = Compositor::start(xwayland_opts(&[]));
+    let display = wait_display(&c);
+    let (conn, screen_num) = connect_x11(&display);
+    let screen = &conn.setup().roots[screen_num];
+
+    let _main = create_solid_x11_window(&conn, screen_num, 300, 220, 0x2244aa, "main\0MainApp", "MainApp");
+    let w_main = c.wait_window("MainApp");
+    c.ok(Request::Move { id: Some(w_main.id), x: 60, y: 80 });
+    c.settle();
+    assert!(c.window("MainApp").unwrap().focused);
+
+    // Create a No-Input X11 window (`WM_HINTS` flags = InputHint (1), input = 0, no WM_TAKE_FOCUS).
+    let no_in = conn.generate_id().unwrap();
+    conn.create_window(
+        screen.root_depth,
+        no_in,
+        screen.root,
+        0,
+        0,
+        200,
+        140,
+        0,
+        WindowClass::INPUT_OUTPUT,
+        screen.root_visual,
+        &CreateWindowAux::new().background_pixel(0x44aa66),
+    )
+    .unwrap();
+    conn.change_property8(PropMode::REPLACE, no_in, AtomEnum::WM_CLASS, AtomEnum::STRING, b"noin\0NoInput")
+        .unwrap();
+    conn.change_property8(PropMode::REPLACE, no_in, AtomEnum::WM_NAME, AtomEnum::STRING, b"NoInput")
+        .unwrap();
+    let wm_hints: [u32; 9] = [1 /* InputHint */, 0 /* input = False */, 1, 0, 0, 0, 0, 0, 0];
+    conn.change_property32(PropMode::REPLACE, no_in, AtomEnum::WM_HINTS, AtomEnum::WM_HINTS, &wm_hints).unwrap();
+    conn.map_window(no_in).unwrap();
+    fill_x11_window(&conn, no_in, 200, 140, 0x44aa66);
+
+    let w_no = c.wait_window("NoInput");
+    c.ok(Request::Move { id: Some(w_no.id), x: 460, y: 120 });
+    c.settle();
+    assert!(c.window("MainApp").unwrap().focused, "No-Input X11 window must not steal focus on map");
+    assert!(!c.window("NoInput").unwrap().focused, "No-Input X11 window must not be focused on map");
+
+    // Clicking inside NoInput must raise it without stealing focus from MainApp.
+    let (nx, ny) = centre(&c.window("NoInput").unwrap());
+    synth(
+        &c,
+        vec![
+            Synthetic::PointerMotion { x: nx, y: ny },
+            Synthetic::PointerButton { button: "left".into(), pressed: true },
+            Synthetic::PointerButton { button: "left".into(), pressed: false },
+        ],
+    );
+    c.settle();
+    assert!(c.window("MainApp").unwrap().focused, "clicking a No-Input X11 window must not steal keyboard focus");
+    assert!(!c.window("NoInput").unwrap().focused, "No-Input X11 window must stay unfocused after click");
+}
+
+#[test]
+fn x11_wm_take_focus_delivers_nonzero_timestamp() {
+    // Regression test for C-2: GloballyActive / LocallyActive X11 windows
+    // (Java Swing, JetBrains IDEs, Tk, Wine) must receive WM_TAKE_FOCUS with a
+    // real non-zero X11 server timestamp, not CurrentTime (0).
+    let c = Compositor::start(xwayland_opts(&[]));
+    let display = wait_display(&c);
+    let (conn, screen_num) = connect_x11(&display);
+    let screen = &conn.setup().roots[screen_num];
+
+    let win = conn.generate_id().unwrap();
+    conn.create_window(
+        screen.root_depth,
+        win,
+        screen.root,
+        0,
+        0,
+        280,
+        200,
+        0,
+        WindowClass::INPUT_OUTPUT,
+        screen.root_visual,
+        &CreateWindowAux::new()
+            .background_pixel(0x336699)
+            .event_mask(EventMask::FOCUS_CHANGE | EventMask::STRUCTURE_NOTIFY),
+    )
+    .unwrap();
+    conn.change_property8(PropMode::REPLACE, win, AtomEnum::WM_CLASS, AtomEnum::STRING, b"tf\0TakeFocus")
+        .unwrap();
+    conn.change_property8(PropMode::REPLACE, win, AtomEnum::WM_NAME, AtomEnum::STRING, b"TakeFocus")
+        .unwrap();
+    let wm_hints: [u32; 9] = [1 /* InputHint */, 0 /* GloballyActive */, 1, 0, 0, 0, 0, 0, 0];
+    conn.change_property32(PropMode::REPLACE, win, AtomEnum::WM_HINTS, AtomEnum::WM_HINTS, &wm_hints).unwrap();
+    let wm_protocols = intern(&conn, "WM_PROTOCOLS");
+    let wm_take_focus = intern(&conn, "WM_TAKE_FOCUS");
+    let wm_delete = intern(&conn, "WM_DELETE_WINDOW");
+    conn.change_property32(PropMode::REPLACE, win, wm_protocols, AtomEnum::ATOM, &[wm_take_focus, wm_delete])
+        .unwrap();
+    conn.map_window(win).unwrap();
+    fill_x11_window(&conn, win, 280, 200, 0x336699);
+
+    let w = c.wait_window("TakeFocus");
+    c.ok(Request::Focus { id: w.id });
+    c.settle();
+
+    let mut take_focus_ts = None;
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while take_focus_ts.is_none() && Instant::now() < deadline {
+        while let Some(ev) = conn.poll_for_event().unwrap() {
+            if let XEvent::ClientMessage(cm) = ev
+                && cm.window == win
+                && cm.type_ == wm_protocols
+                && cm.data.as_data32()[0] == wm_take_focus
+            {
+                take_focus_ts = Some(cm.data.as_data32()[1]);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    let ts = take_focus_ts.expect("GloballyActive X11 window must receive WM_TAKE_FOCUS");
+    assert_ne!(ts, 0, "WM_TAKE_FOCUS timestamp must be a non-zero X11 server timestamp (not CurrentTime)");
+}
+
+#[test]
+fn x11_or_popup_keyboard_grab_from_pointer_focus_and_restore() {
+    // Regression test for C-3: an X11 OR popup opened while pointer is on an
+    // X11 window (even if a Wayland window held keyboard focus) may grab the
+    // keyboard, and ungrabbing must immediately clear the grab and restore focus.
+    let c = Compositor::start(xwayland_opts(&[]));
+    let display = wait_display(&c);
+    let (conn, screen_num) = connect_x11(&display);
+    let screen = &conn.setup().roots[screen_num];
+
+    let _xwin = create_solid_x11_window(&conn, screen_num, 260, 180, 0x4466aa, "orparent\0OrParent", "OrParent");
+    let xw = c.wait_window("OrParent");
+    c.ok(Request::Move { id: Some(xw.id), x: 80, y: 100 });
+
+    let _wl = c.client(Spec::new("org.example.wlkb", 0xaa6644).size(260, 180));
+    let w_wl = c.wait_window("org.example.wlkb");
+    c.ok(Request::Move { id: Some(w_wl.id), x: 500, y: 100 });
+    c.ok(Request::Focus { id: w_wl.id });
+    c.settle();
+    assert!(c.window("org.example.wlkb").unwrap().focused);
+
+    // Hover pointer over the unfocused X11 window (keyboard focus stays on Wayland).
+    let (px, py) = centre(&c.window("OrParent").unwrap());
+    synth(&c, vec![Synthetic::PointerMotion { x: px, y: py }]);
+    c.settle();
+
+    // Open an X11 OR menu under pointer and grab keyboard.
+    let popup = conn.generate_id().unwrap();
+    conn.create_window(
+        screen.root_depth,
+        popup,
+        screen.root,
+        (px as i32 - 20) as i16,
+        (py as i32 - 20) as i16,
+        120,
+        80,
+        0,
+        WindowClass::INPUT_OUTPUT,
+        screen.root_visual,
+        &CreateWindowAux::new().override_redirect(1).background_pixel(0x22dd44),
+    )
+    .unwrap();
+    conn.map_window(popup).unwrap();
+    fill_x11_window(&conn, popup, 120, 80, 0x22dd44);
+    wait_pixel(&c, px as i32, py as i32, rgb(0x22dd44), Duration::from_secs(4), "OR menu visible");
+
+    conn.grab_keyboard(
+        false,
+        popup,
+        x11rb::CURRENT_TIME,
+        x11rb::protocol::xproto::GrabMode::ASYNC,
+        x11rb::protocol::xproto::GrabMode::ASYNC,
+    )
+    .unwrap()
+    .reply()
+    .unwrap();
+    conn.flush().unwrap();
+
+    let input_state = |c: &Compositor| -> aizome_ipc::InputState {
+        match c.request(Request::InputState) {
+            aizome_ipc::Response::InputState { state } => state,
+            other => panic!("unexpected InputState: {other:?}"),
+        }
+    };
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while !input_state(&c).keyboard_grab && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        input_state(&c).keyboard_grab,
+        "OR popup opened while pointer is on X11 must be allowed to acquire XWaylandKeyboardGrab"
+    );
+
+    // Ungrab keyboard -> grab clears immediately and focus restores to Wayland window.
+    conn.ungrab_keyboard(x11rb::CURRENT_TIME).unwrap();
+    conn.flush().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while input_state(&c).keyboard_grab && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(!input_state(&c).keyboard_grab, "XUngrabKeyboard must release OR popup keyboard grab");
+    assert!(c.window("org.example.wlkb").unwrap().focused, "focused window must remain intact after OR ungrab");
+}
+
+#[test]
+fn x11_window_xid_reuse_resets_state_after_withdraw() {
+    // Regression test for C-4: withdrawing a fullscreen X11 window (ICCCM 4.1.4)
+    // and re-mapping the SAME XID without _NET_WM_STATE_FULLSCREEN must not
+    // inherit stale fullscreen state from its previous lifetime.
+    let c = Compositor::start(xwayland_opts(&[]));
+    let display = wait_display(&c);
+    let (conn, screen_num) = connect_x11(&display);
+    let screen = &conn.setup().roots[screen_num];
+    let net_wm_state = intern(&conn, "_NET_WM_STATE");
+    let net_fs = intern(&conn, "_NET_WM_STATE_FULLSCREEN");
+
+    let win = conn.generate_id().unwrap();
+    conn.create_window(
+        screen.root_depth,
+        win,
+        screen.root,
+        0,
+        0,
+        300,
+        200,
+        0,
+        WindowClass::INPUT_OUTPUT,
+        screen.root_visual,
+        &CreateWindowAux::new().background_pixel(0x5533aa),
+    )
+    .unwrap();
+    conn.change_property8(PropMode::REPLACE, win, AtomEnum::WM_CLASS, AtomEnum::STRING, b"reuse\0ReuseXid")
+        .unwrap();
+    conn.change_property8(PropMode::REPLACE, win, AtomEnum::WM_NAME, AtomEnum::STRING, b"ReuseXid")
+        .unwrap();
+    conn.change_property32(PropMode::REPLACE, win, net_wm_state, AtomEnum::ATOM, &[net_fs]).unwrap();
+    conn.map_window(win).unwrap();
+    fill_x11_window(&conn, win, 300, 200, 0x5533aa);
+
+    c.wait_windows("ReuseXid maps fullscreen", |ws| {
+        ws.iter().any(|w| w.app_id == "ReuseXid" && w.fullscreen)
+    });
+
+    // Withdraw window per ICCCM §4.1.4 (UnmapWindow + synthetic UnmapNotify to root).
+    conn.unmap_window(win).unwrap();
+    let unmap_ev = x11rb::protocol::xproto::UnmapNotifyEvent {
+        response_type: x11rb::protocol::xproto::UNMAP_NOTIFY_EVENT,
+        sequence: 0,
+        event: screen.root,
+        window: win,
+        from_configure: false,
+    };
+    conn.send_event(false, screen.root, EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY, unmap_ev)
+        .unwrap();
+    conn.flush().unwrap();
+    c.wait_windows("ReuseXid withdrawn", |ws| ws.is_empty());
+
+    // Client clears _NET_WM_STATE and re-maps the same XID.
+    conn.delete_property(win, net_wm_state).unwrap();
+    conn.map_window(win).unwrap();
+    fill_x11_window(&conn, win, 300, 200, 0x33aa55);
+
+    let remapped = c.wait_window("ReuseXid");
+    assert!(!remapped.fullscreen, "re-mapped XID must not inherit stale FULLSCREEN state from prior map");
+}
+
+#[test]
+fn x11_gtk_frame_extents_aligns_configure_and_fill() {
+    // Regression test for C-5: an X11 CSD window with `_GTK_FRAME_EXTENTS` must
+    // keep Aizome's `m.view.rect` in content space while expanding outbound X11
+    // configures outward by the shadow extents so Fill fills the usable area
+    // cleanly without shrinking by the shadow margins.
+    let c = Compositor::start(xwayland_opts(&[]));
+    let display = wait_display(&c);
+    let (conn, screen_num) = connect_x11(&display);
+    let screen = &conn.setup().roots[screen_num];
+    let gtk_extents = intern(&conn, "_GTK_FRAME_EXTENTS");
+    let motif = intern(&conn, "_MOTIF_WM_HINTS");
+
+    let win = conn.generate_id().unwrap();
+    conn.create_window(
+        screen.root_depth,
+        win,
+        screen.root,
+        0,
+        0,
+        340, // 300 content + 20 left + 20 right
+        240, // 200 content + 10 top + 30 bottom
+        0,
+        WindowClass::INPUT_OUTPUT,
+        screen.root_visual,
+        &CreateWindowAux::new()
+            .background_pixel(0x2266aa)
+            .event_mask(EventMask::STRUCTURE_NOTIFY),
+    )
+    .unwrap();
+    conn.change_property8(PropMode::REPLACE, win, AtomEnum::WM_CLASS, AtomEnum::STRING, b"gtkcsd\0GtkCsd")
+        .unwrap();
+    conn.change_property8(PropMode::REPLACE, win, AtomEnum::WM_NAME, AtomEnum::STRING, b"GtkCsd")
+        .unwrap();
+    // CSD via _MOTIF_WM_HINTS (flags = MWM_HINTS_DECORATIONS (2), decorations = 0).
+    conn.change_property32(PropMode::REPLACE, win, motif, motif, &[2, 0, 0, 0, 0]).unwrap();
+    // _GTK_FRAME_EXTENTS = [left, right, top, bottom].
+    conn.change_property32(PropMode::REPLACE, win, gtk_extents, AtomEnum::CARDINAL, &[20, 20, 10, 30]).unwrap();
+    conn.map_window(win).unwrap();
+    fill_x11_window(&conn, win, 340, 240, 0x2266aa);
+
+    let w = c.wait_window("GtkCsd");
+    assert_eq!((w.geometry.w, w.geometry.h), (300, 200), "initial mapped geometry must subtract _GTK_FRAME_EXTENTS");
+
+    // Fill: X11 wire configure must expand outward by [20, 20, 10, 30].
+    c.ok(Request::Fill { id: Some(w.id), state: Some(true) });
+    c.settle();
+    let filled = c.window("GtkCsd").unwrap();
+    assert!(filled.fill);
+
+    let mut saw_expanded = false;
+    let expected_w = (filled.geometry.w + 40) as u16;
+    let expected_h = (filled.geometry.h + 40) as u16;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline && !saw_expanded {
+        while let Some(ev) = conn.poll_for_event().unwrap() {
+            if let XEvent::ConfigureNotify(cfg) = ev
+                && cfg.window == win
+                && cfg.width == expected_w
+                && cfg.height == expected_h
+            {
+                saw_expanded = true;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert!(
+        saw_expanded,
+        "X11 wire ConfigureNotify for Fill must expand content {}x{} by _GTK_FRAME_EXTENTS to {expected_w}x{expected_h}",
+        filled.geometry.w, filled.geometry.h
+    );
+}
+
+#[test]
+fn x11_pre_map_fullscreen_client_message_honored() {
+    // Regression test for C-6: a `_NET_WM_STATE` ClientMessage sent before the
+    // X11 window completes mapping must be queued and applied when it maps.
+    let c = Compositor::start(xwayland_opts(&[]));
+    let display = wait_display(&c);
+    let (conn, screen_num) = connect_x11(&display);
+    let screen = &conn.setup().roots[screen_num];
+    let net_wm_state = intern(&conn, "_NET_WM_STATE");
+    let net_fs = intern(&conn, "_NET_WM_STATE_FULLSCREEN");
+
+    let win = conn.generate_id().unwrap();
+    conn.create_window(
+        screen.root_depth,
+        win,
+        screen.root,
+        0,
+        0,
+        320,
+        240,
+        0,
+        WindowClass::INPUT_OUTPUT,
+        screen.root_visual,
+        &CreateWindowAux::new().background_pixel(0x883355),
+    )
+    .unwrap();
+    conn.change_property8(PropMode::REPLACE, win, AtomEnum::WM_CLASS, AtomEnum::STRING, b"premsg\0PreMsgFs")
+        .unwrap();
+    conn.change_property8(PropMode::REPLACE, win, AtomEnum::WM_NAME, AtomEnum::STRING, b"PreMsgFs")
+        .unwrap();
+    // Send _NET_WM_STATE ADD FULLSCREEN ClientMessage BEFORE mapping.
+    let msg = ClientMessageEvent::new(32, win, net_wm_state, [1, net_fs, 0, 1, 0]);
+    conn.send_event(false, screen.root, EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY, msg)
+        .unwrap();
+    conn.map_window(win).unwrap();
+    fill_x11_window(&conn, win, 320, 240, 0x883355);
+
+    c.wait_windows("PreMsgFs opens fullscreen", |ws| {
+        ws.iter().any(|w| w.app_id == "PreMsgFs" && w.fullscreen)
+    });
+}
+
+#[test]
+fn x11_resize_inc_window_settles_after_split() {
+    // Regression test for C-7: an X11 window with WM_NORMAL_HINTS PResizeInc
+    // (e.g. xterm/Emacs) that commits a cell-snapped buffer smaller than the
+    // exact Split rect must settle cleanly without hanging on requested_size.
+    let c = Compositor::start(xwayland_opts(&[]));
+    let display = wait_display(&c);
+    let (conn, screen_num) = connect_x11(&display);
+    let screen = &conn.setup().roots[screen_num];
+
+    let win = conn.generate_id().unwrap();
+    conn.create_window(
+        screen.root_depth,
+        win,
+        screen.root,
+        0,
+        0,
+        220, // base 20 + 10 * 20
+        200, // base 20 + 9 * 20
+        0,
+        WindowClass::INPUT_OUTPUT,
+        screen.root_visual,
+        &CreateWindowAux::new()
+            .background_pixel(0x224433)
+            .event_mask(EventMask::STRUCTURE_NOTIFY),
+    )
+    .unwrap();
+    conn.change_property8(PropMode::REPLACE, win, AtomEnum::WM_CLASS, AtomEnum::STRING, b"xterm\0CellTerm")
+        .unwrap();
+    conn.change_property8(PropMode::REPLACE, win, AtomEnum::WM_NAME, AtomEnum::STRING, b"CellTerm")
+        .unwrap();
+    // WM_SIZE_HINTS: flags = PMinSize (1<<4) | PResizeInc (1<<6) | PBaseSize (1<<8).
+    // Fields: [flags, x, y, w, h, min_w, min_h, max_w, max_h, width_inc, height_inc, min_num, min_den, max_num, max_den, base_w, base_h, win_gravity]
+    let hints: [u32; 18] = [
+        (1 << 4) | (1 << 6) | (1 << 8),
+        0, 0, 0, 0,
+        100, 100, // min
+        0, 0,     // max
+        20, 20,   // size_inc
+        0, 0, 0, 0,
+        20, 20,   // base_size
+        0,
+    ];
+    conn.change_property32(PropMode::REPLACE, win, AtomEnum::WM_NORMAL_HINTS, AtomEnum::WM_SIZE_HINTS, &hints)
+        .unwrap();
+    conn.map_window(win).unwrap();
+    fill_x11_window(&conn, win, 220, 200, 0x224433);
+
+    let w = c.wait_window("CellTerm");
+    c.ok(Request::Split { id: Some(w.id), side: aizome_ipc::Side::Left });
+    c.settle();
+
+    // Simulate xterm snapping its buffer size down to base_size + n * size_inc
+    // and committing the snapped geometry.
+    let split = c.window("CellTerm").unwrap();
+    let snap_w = 20 + ((split.geometry.w - 20) / 20) * 20;
+    let snap_h = 20 + ((split.geometry.h - 20) / 20) * 20;
+    conn.configure_window(
+        win,
+        &x11rb::protocol::xproto::ConfigureWindowAux::new().width(snap_w as u32).height(snap_h as u32),
+    )
+    .unwrap();
+    fill_x11_window(&conn, win, snap_w as u16, snap_h as u16, 0x224433);
+    c.settle();
+
+    // Subsequent resize must still take effect cleanly (not blocked by an unsettled request).
+    c.ok(Request::Fill { id: Some(w.id), state: Some(true) });
+    c.wait_windows("CellTerm transitions cleanly to Fill", |ws| {
+        ws.iter().any(|win| win.id == w.id && win.fill)
+    });
+}
+
+#[test]
+fn x11_dynamic_modal_unminimize_and_demands_attention() {
+    // Regression test for C-9: runtime _NET_WM_STATE_MODAL, WM_CHANGE_STATE
+    // IconicState -> NormalState (unminimize), and _NET_WM_STATE_DEMANDS_ATTENTION.
+    let c = Compositor::start(xwayland_opts(&[]));
+    let display = wait_display(&c);
+    let (conn, screen_num) = connect_x11(&display);
+    let screen = &conn.setup().roots[screen_num];
+    let net_wm_state = intern(&conn, "_NET_WM_STATE");
+    let net_modal = intern(&conn, "_NET_WM_STATE_MODAL");
+    let net_urgent = intern(&conn, "_NET_WM_STATE_DEMANDS_ATTENTION");
+    let wm_change_state = intern(&conn, "WM_CHANGE_STATE");
+
+    let parent = create_solid_x11_window(&conn, screen_num, 360, 260, 0x3355aa, "pwin\0DynParent", "DynParent");
+    let wp = c.wait_window("DynParent");
+    let child = create_solid_x11_window(&conn, screen_num, 220, 150, 0xaa5533, "cwin\0DynChild", "DynChild");
+    conn.change_property32(PropMode::REPLACE, child, AtomEnum::WM_TRANSIENT_FOR, AtomEnum::WINDOW, &[parent])
+        .unwrap();
+    conn.flush().unwrap();
+    let wc = c.wait_window("DynChild");
+
+    // Focus parent first, then dynamically mark child MODAL -> child takes focus.
+    c.ok(Request::Focus { id: wp.id });
+    c.settle();
+    assert!(c.window("DynParent").unwrap().focused);
+
+    let add_modal = ClientMessageEvent::new(32, child, net_wm_state, [1, net_modal, 0, 1, 0]);
+    conn.send_event(false, screen.root, EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY, add_modal)
+        .unwrap();
+    conn.flush().unwrap();
+    c.wait_windows("DynChild focused when dynamically marked modal", |ws| {
+        ws.iter().any(|w| w.id == wc.id && w.focused)
+    });
+
+    // Minimize via WM_CHANGE_STATE = IconicState (3), then restore via NormalState (1).
+    let iconic = ClientMessageEvent::new(32, child, wm_change_state, [3, 0, 0, 0, 0]);
+    conn.send_event(false, screen.root, EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY, iconic)
+        .unwrap();
+    conn.flush().unwrap();
+    c.wait_windows("DynChild minimized", |ws| ws.iter().any(|w| w.id == wc.id && w.minimised));
+
+    let normal = ClientMessageEvent::new(32, child, wm_change_state, [1, 0, 0, 0, 0]);
+    conn.send_event(false, screen.root, EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY, normal)
+        .unwrap();
+    conn.flush().unwrap();
+    c.wait_windows("DynChild unminimized", |ws| ws.iter().any(|w| w.id == wc.id && !w.minimised));
+
+    // Dynamic DEMANDS_ATTENTION set & clear on unfocused parent.
+    let add_urg = ClientMessageEvent::new(32, parent, net_wm_state, [1, net_urgent, 0, 1, 0]);
+    conn.send_event(false, screen.root, EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY, add_urg)
+        .unwrap();
+    conn.flush().unwrap();
+    c.wait_windows("DynParent demands attention", |ws| {
+        ws.iter().any(|w| w.id == wp.id && w.urgent && !w.focused)
+    });
+
+    let rem_urg = ClientMessageEvent::new(32, parent, net_wm_state, [0, net_urgent, 0, 1, 0]);
+    conn.send_event(false, screen.root, EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY, rem_urg)
+        .unwrap();
+    conn.flush().unwrap();
+    c.wait_windows("DynParent clears demands attention", |ws| {
+        ws.iter().any(|w| w.id == wp.id && !w.urgent)
+    });
+}

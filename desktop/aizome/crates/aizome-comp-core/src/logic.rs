@@ -165,6 +165,14 @@ pub enum ToplevelRequest {
         output: Option<Output>,
     },
     Minimize,
+    /// Client asked to restore from minimized (`WM_CHANGE_STATE` `NormalState`).
+    Unminimize,
+    /// Client set or cleared `_NET_WM_STATE_DEMANDS_ATTENTION`.
+    DemandsAttention(bool),
+    /// X11 `_NET_WM_STATE_MODAL` toggled at runtime.
+    ModalChanged,
+    /// Client cancelled an in-progress `_NET_WM_MOVERESIZE` operation.
+    CancelMoveResize,
     /// The window menu, at a point relative to the window's geometry.
     WindowMenu(Point<i32, Logical>),
     AppIdChanged(String),

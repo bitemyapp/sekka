@@ -6,8 +6,8 @@ use smithay::xwayland::X11Surface;
 use smithay::xwayland::xwm::settings::Value as XSettingValue;
 use tracing::debug;
 
-use super::primary_scale_for;
-use crate::state::{State, from_rect};
+use super::{primary_scale_for, x11_wire_rect};
+use crate::state::State;
 
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct SyncedX11Settings {
@@ -118,7 +118,7 @@ pub fn sync_outputs(state: &mut State) {
                     .filter_map(|m| m.x11().map(|x| (x.clone(), m.view.rect)))
                     .collect();
                 for (x11, rect) in x11_wins {
-                    let target = if rect.w > 0 && rect.h > 0 { from_rect(rect) } else { x11.last_configure() };
+                    let target = if rect.w > 0 && rect.h > 0 { x11_wire_rect(&x11, rect) } else { x11.last_configure() };
                     let _ = x11.configure(target);
                 }
             }

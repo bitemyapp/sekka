@@ -1226,7 +1226,8 @@ pub fn window_mapped(st: &mut State, id: WinId, info: &MapInfo) {
         st.request_size(id, rect.w, rect.h);
     }
     st.az.window_outputs_dirty = true;
-    if st.lg.r().wm.should_auto_focus(id) {
+    let accepts_focus = st.az.windows.get(&id).is_none_or(|m| m.accepts_focus());
+    if accepts_focus && st.lg.r().wm.should_auto_focus(id) {
         auto_focus_window(st, id);
     }
     st.configure(id);
@@ -1308,7 +1309,9 @@ pub fn window_committed(st: &mut State, id: WinId, is_root: bool) {
             st.redraw_window(id);
             return;
         }
-        let settled = requested.is_none_or(|wanted| size == wanted);
+        let settled = requested.is_none_or(|wanted| {
+            st.az.windows.get(&id).is_some_and(|m| m.x11_size_matches_request(size, wanted))
+        });
         let anchor = l.anchor_for_serial(id, Some(0), settled);
         (settled, anchor)
     };
@@ -1400,6 +1403,29 @@ pub fn toplevel_request(st: &mut State, id: WinId, req: ToplevelRequest) {
         ToplevelRequest::Sticky(on) => st.set_sticky(id, Some(on)),
         ToplevelRequest::Fullscreen { on, output } => set_fullscreen_on(st, id, Some(on), output, true),
         ToplevelRequest::Minimize => st.minimise(id),
+        ToplevelRequest::Unminimize => {
+            if st.lg.r().wm.get(id).is_some_and(|w| w.minimised) {
+                st.unminimise(id);
+            }
+        }
+        ToplevelRequest::DemandsAttention(on) => {
+            let l = st.lg.m();
+            let already_focused = l.wm.focused() == Some(id);
+            if let Some(w) = l.wm.get_mut(id) {
+                w.urgent = on && !already_focused;
+            }
+            l.window_changed(id);
+        }
+        ToplevelRequest::ModalChanged => {
+            let is_modal = st.az.windows.get(&id).and_then(|m| m.x11()).is_some_and(|x| x.is_modal());
+            if is_modal
+                && let Some(parent) = st.lg.r().wm.get(id).and_then(|w| w.parent)
+                && st.lg.r().wm.focused() == Some(parent)
+            {
+                st.focus_window(Some(parent));
+            }
+        }
+        ToplevelRequest::CancelMoveResize => crate::grabs::cancel_for_window(st, id),
         ToplevelRequest::WindowMenu(location) => {
             let (Some(w), Some(m)) = (st.lg.r().wm.get(id), st.az.windows.get(&id)) else { return };
             let geo = m.window.geometry();
@@ -1611,7 +1637,9 @@ pub fn adopt_windows(st: &mut State) {
         let Some(m) = st.az.windows.get(&id) else { continue };
         let Some(surface) = m.surface() else { continue };
         let has_buffer = with_renderer_surface_state(&surface, |s| s.buffer().is_some()).unwrap_or(false);
-        if !has_buffer {
+        // Mapped X11 windows (e.g. minimized or on another Desk) may not have a
+        // freshly attached Wayland buffer during a logic reload; keep them.
+        if m.x11().is_none() && !has_buffer {
             continue;
         }
         let ssd = m.is_ssd();

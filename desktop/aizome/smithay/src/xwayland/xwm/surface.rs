@@ -39,7 +39,7 @@ use std::{
     collections::HashSet,
     sync::{
         Arc, Mutex, Weak,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -221,6 +221,7 @@ pub struct X11Surface {
     client_scale: Option<Arc<AtomicF64>>,
     window: X11Window,
     focus_release: Option<super::FocusReleaseHandle>,
+    last_x11_timestamp: Arc<AtomicU32>,
     pub(super) conn: Weak<RustConnection>,
     pub(super) atoms: super::Atoms,
     servertime_counter: Option<Counter>,
@@ -540,6 +541,9 @@ impl X11Surface {
             })),
             xdnd_active,
             focus_release: xwm.map(|wm| wm.focus_release.clone()),
+            last_x11_timestamp: xwm
+                .map(|wm| wm.last_x11_timestamp.clone())
+                .unwrap_or_else(|| Arc::new(AtomicU32::new(x11rb::CURRENT_TIME))),
             user_data: Arc::new(UserDataMap::new()),
         }
     }
@@ -1191,6 +1195,7 @@ impl X11Surface {
             let client_scale = self.client_scale.clone();
             let window = self.window;
             let focus_release = self.focus_release.clone();
+            let last_x11_timestamp = self.last_x11_timestamp.clone();
             let conn = self.conn.clone();
             let atoms = self.atoms;
             let servertime_counter = self.servertime_counter;
@@ -1226,6 +1231,7 @@ impl X11Surface {
                         client_scale: client_scale.clone(),
                         window,
                         focus_release: focus_release.clone(),
+                        last_x11_timestamp: last_x11_timestamp.clone(),
                         conn: conn.clone(),
                         atoms,
                         servertime_counter,
@@ -1419,6 +1425,52 @@ impl X11Surface {
             .map(|s| s.to_f64().to_logical(client_scale).to_i32_round());
         std::mem::drop(state);
         res.or_else(|| self.min_size())
+    }
+
+    /// Returns the resize size increment (`WM_NORMAL_HINTS` `PResizeInc`) of the
+    /// underlying X11 window in logical coordinates, if positive.
+    pub fn size_inc(&self) -> Option<Size<i32, Logical>> {
+        let client_scale = self
+            .client_scale
+            .as_ref()
+            .map(|s| s.load(Ordering::Acquire))
+            .unwrap_or(1.);
+        let state = self.state.lock().unwrap();
+        state
+            .normal_hints
+            .as_ref()
+            .and_then(|hints| hints.size_increment)
+            .map(Size::<i32, Client>::from)
+            .map(|s| s.to_f64().to_logical(client_scale).to_i32_round())
+            .filter(|s| s.w > 0 || s.h > 0)
+    }
+
+    /// Forcefully disconnects the X11 client owning this window via `XKillClient`.
+    pub fn kill_client(&self) -> Result<(), ConnectionError> {
+        if let Some(conn) = self.conn.upgrade() {
+            conn.kill_client(self.window)?;
+            conn.flush()?;
+        }
+        Ok(())
+    }
+
+    /// Resets transient per-map state (in-flight ping/configure/sync alarms)
+    /// when a managed X11 window is withdrawn so XID reuse starts cleanly.
+    pub(super) fn reset_on_withdraw(&self, conn: &RustConnection) {
+        let (sync_alarm, timeout_alarm) = {
+            let mut state = self.state.lock().unwrap();
+            state.pending_ping_timestamp = None;
+            state.pending_configure = None;
+            state.buffered_configure = None;
+            state.sync_tracker.clear();
+            (state.sync_alarm.take(), state.sync_timeout_alarm.take())
+        };
+        if let Some(alarm) = sync_alarm {
+            let _ = conn.sync_destroy_alarm(alarm);
+        }
+        if let Some(alarm) = timeout_alarm {
+            let _ = conn.sync_destroy_alarm(alarm);
+        }
     }
 
     /// Returns if the window is in the maximized state
@@ -2413,11 +2465,12 @@ impl<D: SeatHandler + 'static> KeyboardTarget<D> for X11Surface {
             }
 
             if send_take_focus {
+                let ts = self.last_x11_timestamp.load(Ordering::Acquire);
                 let event = ClientMessageEvent::new(
                     32,
                     self.window,
                     self.atoms.WM_PROTOCOLS,
-                    [self.atoms.WM_TAKE_FOCUS, x11rb::CURRENT_TIME, 0, 0, 0],
+                    [self.atoms.WM_TAKE_FOCUS, ts, 0, 0, 0],
                 );
                 if let Err(err) = conn.send_event(false, self.window, EventMask::NO_EVENT, event) {
                     warn!(
@@ -2469,6 +2522,9 @@ impl<D: SeatHandler + 'static> KeyboardTarget<D> for X11Surface {
         serial: Serial,
         time: InputTime,
     ) {
+        if self.input_model() == WmInputModel::None {
+            return;
+        }
         let mut xstate = self.state.lock().unwrap();
         if let Some(surface) = xstate.wl_surface.as_ref() {
             KeyboardTarget::key(surface, seat, data, key, state, serial, time)

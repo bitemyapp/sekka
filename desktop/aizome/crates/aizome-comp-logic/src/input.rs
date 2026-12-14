@@ -156,8 +156,9 @@ impl InputExt for State {
                     return;
                 }
                 Under::Surface(_, _, Owner::Window(id)) => {
+                    let accepts_focus = self.az.windows.get(&id).is_none_or(|m| m.accepts_focus());
                     let l = self.lg.r();
-                    if l.wm.focused() != Some(id) || !l.wm.is_shown(id) {
+                    if accepts_focus && (l.wm.focused() != Some(id) || !l.wm.is_shown(id)) {
                         self.focus_window(Some(id));
                     } else {
                         let l = self.lg.m();
@@ -167,7 +168,7 @@ impl InputExt for State {
                         l.wm.raise(id);
                         self.redraw_window(id);
                     }
-                    if self.az.layer_focus.take().is_some() {
+                    if accepts_focus && self.az.layer_focus.take().is_some() {
                         self.update_keyboard_focus();
                     }
                 }
@@ -244,6 +245,7 @@ impl InputExt for State {
 
     fn logic_touch_down(&mut self, pos: Point<f64, Logical>) {
         if let Under::Surface(_, _, Owner::Window(id)) = self.under(pos)
+            && self.az.windows.get(&id).is_none_or(|m| m.accepts_focus())
             && self.lg.r().wm.focused() != Some(id)
         {
             self.focus_window(Some(id));

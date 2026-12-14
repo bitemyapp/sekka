@@ -10,7 +10,7 @@ use x11rb::{
     errors::{ConnectionError, ReplyOrIdError},
     protocol::{
         xfixes::{ConnectionExt as _, SelectionEventMask},
-        xproto::{AtomEnum, ConnectionExt as _, PropMode, Window, WindowClass},
+        xproto::{AtomEnum, ClientMessageEvent, ConnectionExt as _, EventMask, PropMode, Window, WindowClass},
     },
     rust_connection::RustConnection,
     wrapper::ConnectionExt as _,
@@ -21,6 +21,7 @@ use crate::xwayland::xwm::OwnedX11Window;
 #[derive(Debug)]
 pub(super) struct XSettings {
     pub(super) window: OwnedX11Window,
+    root: Window,
     atoms: super::Atoms,
     values: HashMap<String, Setting>,
     current_serial: u32,
@@ -117,11 +118,13 @@ impl XSettings {
 
         let mut this = XSettings {
             window: OwnedX11Window::new(win, conn),
+            root,
             atoms: *atoms,
             values: HashMap::default(),
             current_serial: 0,
         };
         this.update(conn)?;
+        this.announce_manager(conn)?;
         Ok(this)
     }
 
@@ -188,9 +191,21 @@ impl XSettings {
         Ok(())
     }
 
+    fn announce_manager(&self, conn: &RustConnection) -> Result<(), ConnectionError> {
+        let msg = ClientMessageEvent::new(
+            32,
+            self.root,
+            self.atoms.MANAGER,
+            [x11rb::CURRENT_TIME, self.atoms._XSETTINGS_S0, *self.window, 0, 0],
+        );
+        conn.send_event(false, self.root, EventMask::STRUCTURE_NOTIFY, msg)?;
+        Ok(())
+    }
+
     pub(super) fn reclaim_owner(&mut self, conn: &RustConnection) -> Result<(), ConnectionError> {
         conn.set_selection_owner(*self.window, self.atoms._XSETTINGS_S0, x11rb::CURRENT_TIME)?;
         self.update(conn)?;
+        self.announce_manager(conn)?;
         conn.flush()?;
         Ok(())
     }

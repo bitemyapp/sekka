@@ -1047,21 +1047,66 @@ impl XWmDnd {
                     OfferPhaseAny::Closed(s) => (s.into(), StatusAction::Idle),
                 });
 
-                let endpoint = offer_state.endpoint;
+                let mut endpoint = offer_state.endpoint;
                 match action {
                     StatusAction::SendQueuedPosition => {
                         if let Some(pos) = queued_pos {
+                            let scale = client_scale.load(Ordering::Acquire);
                             offer_state.last_pos = pos;
-                            send_xdnd_position(
+                            // Re-check nested XdndAware child windows on queued
+                            // motion so fast drags across embedded plugin/child
+                            // drop targets still retarget cleanly.
+                            let root_loc = (offer.top_level.last_configure().loc + pos.to_i32_round())
+                                .to_client_precise_round::<_, i32>(scale);
+                            let root = self.selection.conn.setup().roots[0].root;
+                            if let Ok(Some(new_endpoint)) = find_xdnd_endpoint(
+                                root,
+                                offer.top_level.window_id(),
+                                root_loc.x,
+                                root_loc.y,
+                                &mut offer_state.endpoint_cache,
                                 &self.selection.conn,
-                                *self.selection.window,
-                                &endpoint,
-                                &offer.top_level,
-                                pos,
-                                offer_state.preferred_action,
                                 atoms,
-                                client_scale.load(Ordering::Acquire),
-                            );
+                            ) && new_endpoint != endpoint
+                            {
+                                send_xdnd_leave(&self.selection.conn, *self.selection.window, &endpoint, atoms);
+                                if send_xdnd_enter(
+                                    &self.selection.conn,
+                                    *self.selection.window,
+                                    &new_endpoint,
+                                    &offer_state.mime_atoms,
+                                    atoms,
+                                )
+                                .is_ok()
+                                {
+                                    endpoint = new_endpoint;
+                                    offer_state.endpoint = new_endpoint;
+                                    offer_state.phase.retarget();
+                                    offer_state.phase.with_typed(|st| match st {
+                                        OfferPhaseAny::HoverIdle(s) => (s.on_motion().into(), ()),
+                                        other => (other, ()),
+                                    });
+                                    offer.source.accepted(None);
+                                    offer.source.choose_action(DndAction::None);
+                                } else {
+                                    offer_state.phase.force_close();
+                                    offer.source.accepted(None);
+                                    offer.source.choose_action(DndAction::None);
+                                    close_offer = true;
+                                }
+                            }
+                            if !close_offer {
+                                send_xdnd_position(
+                                    &self.selection.conn,
+                                    *self.selection.window,
+                                    &endpoint,
+                                    &offer.top_level,
+                                    pos,
+                                    offer_state.preferred_action,
+                                    atoms,
+                                    scale,
+                                );
+                            }
                         }
                     }
                     StatusAction::SendDrop => {
@@ -1214,9 +1259,12 @@ impl XWmDnd {
             // Copy is always safe & supported on XDND; avoid advertising Move to Wayland
             // targets unless explicitly negotiated safely.
             let mut actions = SmallVec::from_elem(DndAction::Copy, 1);
-            if drag_state.version > 1 && DndAction::from_x(data[4], &self.selection.atoms) == DndAction::Move
-            {
-                actions.push(DndAction::Move);
+            if drag_state.version > 1 {
+                match DndAction::from_x(data[4], &self.selection.atoms) {
+                    DndAction::Move => actions.push(DndAction::Move),
+                    DndAction::Ask => actions.push(DndAction::Ask),
+                    _ => {}
+                }
             }
 
             drag_state.last_timestamp = Some(data[3]);

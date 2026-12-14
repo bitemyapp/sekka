@@ -395,6 +395,23 @@ pub fn start_resize(
     state.set_logic_pointer_grab(grab, serial, PointerFocusMode::Clear);
 }
 
+/// Cancels an active compositor move or resize pointer grab targeting `win`
+/// (e.g. X11 `_NET_WM_MOVERESIZE_CANCEL`).
+pub fn cancel_for_window(state: &mut State, win: WinId) {
+    let Some(pointer) = state.az.seat.get_pointer() else { return };
+    let matches = pointer
+        .with_grab(|_, g| {
+            g.downcast_ref::<MoveGrab>().is_some_and(|m| m.win == win)
+                || g.downcast_ref::<ResizeGrab>().is_some_and(|r| r.win == win)
+        })
+        .unwrap_or(false);
+    if matches {
+        let serial = smithay::utils::SERIAL_COUNTER.next_serial();
+        let time = smithay::backend::input::InputTime::from_millis(state.az.start.elapsed().as_millis() as u32);
+        pointer.unset_grab(state, serial, time);
+    }
+}
+
 /// The size limits a client set.
 pub fn size_limits(state: &State, win: WinId) -> ResizeLimits {
     let Some(m) = state.az.windows.get(&win) else {
@@ -484,6 +501,7 @@ impl PointerGrab<State> for ResizeGrab {
         }
         let limits = size_limits(data, self.win);
         let (w, h) = clamp_resize_size(r, self.edges, w, h, limits, self.bounds);
+        let (w, h) = data.az.windows.get(&self.win).map(|m| m.snap_size(w, h)).unwrap_or((w, h));
         let anchor = self.anchor(true);
         for m in data.lg.m().wm.group_members(self.win) {
             let current_rev = data.lg.m().data(m).geom_rev;
