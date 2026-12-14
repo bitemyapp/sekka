@@ -43,6 +43,8 @@ pub enum Event {
         level: Level,
         text: String,
     },
+    /// The turn is over: it is saved, and its session is free for the next one
+    /// (unless this turn was refused because another was running there).
     TurnFinished {
         reason: FinishReason,
         usage: Usage,

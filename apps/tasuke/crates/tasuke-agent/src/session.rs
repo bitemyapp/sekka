@@ -375,9 +375,9 @@ fn read_records(path: &Path) -> io::Result<Vec<Record>> {
     Ok(out)
 }
 
-/// Advisory exclusive lock held for the duration of one running turn on a
-/// session so the desktop window and background daemon can never interleave
-/// writes into the same `.jsonl` transcript.
+/// Advisory exclusive lock held while a turn runs on a session, so the desktop
+/// window and background daemon can never interleave writes into the same
+/// `.jsonl` transcript. Let go just before [`Event::TurnFinished`] is sent.
 pub struct SessionTurnLock {
     file: File,
 }

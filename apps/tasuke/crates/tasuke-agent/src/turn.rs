@@ -16,7 +16,7 @@ use crate::ids::{CallId, Timestamp, Tokens, TurnNumber, random_hex};
 use crate::llm::{Client, Delta, LlmError};
 use crate::memory::Memory;
 use crate::options::Options;
-use crate::session::{Record, Session, Writer};
+use crate::session::{Record, Session, SessionTurnLock, Writer};
 use crate::textcalls;
 use crate::tools;
 
@@ -38,6 +38,8 @@ struct Out<'a> {
     writer: Option<Writer>,
     turn: TurnNumber,
     pending: Option<Event>,
+    /// Keeps other turns out of the session while this one writes to it.
+    lock: Option<SessionTurnLock>,
 }
 
 impl Out<'_> {
@@ -78,17 +80,25 @@ impl Out<'_> {
         history.push(m);
     }
 
-    fn finish(&mut self, reason: FinishReason, usage: Usage, decode_tps: Option<f32>) {
-        self.send(Event::TurnFinished { reason, usage, decode_tps });
+    /// End the turn. Whoever hears [`Event::TurnFinished`] may start the next
+    /// turn at once, so by then this one is on disk and the session is unlocked.
+    /// Takes `self`: nothing is written once the lock is let go.
+    fn finish(mut self, reason: FinishReason, usage: Usage, decode_tps: Option<f32>) {
+        let event = Event::TurnFinished { reason, usage, decode_tps };
         self.flush();
+        self.record(&Record::Event { turn: self.turn, event: event.clone() });
         if let Some(w) = &mut self.writer {
             let _ = w.sync();
         }
+        let Out { ctl, writer, lock, .. } = self;
+        drop(writer);
+        drop(lock);
+        ctl.send(event);
     }
 }
 
 pub(crate) fn run(session: &Session, text: &str, mut options: Options, ctl: &Control) {
-    let _session_lock = match session.try_lock_turn() {
+    let lock = match session.try_lock_turn() {
         Ok(Some(lock)) => Some(lock),
         Ok(None) => {
             ctl.send(Event::Error {
@@ -134,7 +144,7 @@ pub(crate) fn run(session: &Session, text: &str, mut options: Options, ctl: &Con
             None
         }
     };
-    let mut out = Out { ctl, writer, turn, pending: None };
+    let mut out = Out { ctl, writer, turn, pending: None, lock };
     out.record(&Record::User { turn, text: text.to_owned(), at: Timestamp::now() });
     out.send(Event::TurnStarted { turn });
 
@@ -756,8 +766,11 @@ mod tests {
     use super::*;
     use crate::agent::TurnHandle;
     use crate::options::DataDir;
+    use crate::session::Entry;
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::TcpListener;
+    use std::sync::mpsc::Receiver;
+    use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
     /// A server that answers each chat request with the next scripted SSE
@@ -1036,7 +1049,6 @@ mod tests {
 
     #[test]
     fn claude_second_turn_with_screen_vision_preserves_opening_message_prefix() {
-        use std::sync::Arc;
         let (url, server) = serve(vec![
             sse_claude(None, "First answer."),
             sse_claude(None, "Second answer."),
@@ -1270,6 +1282,111 @@ mod tests {
             matches!(events.last(), Some(Event::TurnFinished { reason: FinishReason::StepBudget, .. })),
             "{events:?}"
         );
+        std::fs::remove_dir_all(dir.path()).ok();
+    }
+
+    /// Run a turn on this thread and try the session's lock the moment its
+    /// `TurnFinished` can be heard: the waker runs on the turn's own thread,
+    /// right after each event is sent. Gives the events, whether the lock was
+    /// free then, and what the session file held then.
+    fn run_and_lock_when_finished(session: &Session, options: Options) -> (Vec<Event>, bool, Vec<Entry>) {
+        let (ctl, handle) = Control::for_test();
+        let arriving = Arc::new(Mutex::new(None::<Receiver<Event>>));
+        let heard = Arc::new(Mutex::new((Vec::new(), None)));
+        handle.set_waker({
+            let (arriving, heard, session) = (arriving.clone(), heard.clone(), session.clone());
+            move || {
+                let (arriving, mut heard) = (arriving.lock().unwrap(), heard.lock().unwrap());
+                for e in arriving.iter().flat_map(|events| events.try_iter()) {
+                    if matches!(e, Event::TurnFinished { .. }) {
+                        let free = session.try_lock_turn().unwrap().is_some();
+                        heard.1 = Some((free, session.transcript().unwrap_or_default()));
+                    }
+                    heard.0.push(e);
+                }
+            }
+        });
+        *arriving.lock().unwrap() = Some(handle.split().1);
+        run(session, "hi", options, &ctl);
+        let mut heard = heard.lock().unwrap();
+        let (free, saved) = heard.1.take().expect("the turn said it finished");
+        (std::mem::take(&mut heard.0), free, saved)
+    }
+
+    #[test]
+    fn a_finished_turn_is_saved_and_unlocked_before_anyone_hears_of_it() {
+        let refusal = sse_text("").replace("\"stop\"", "\"refusal\"");
+        let (url, server) = serve(vec![sse_text("Hello."), refusal, sse_text("Hello again.")]);
+        let (o, dir) = options(&url);
+        let session = Session::create(&dir).unwrap();
+        for (turn, reason) in [(1, FinishReason::Answered), (2, FinishReason::Failed)] {
+            let (events, free, saved) = run_and_lock_when_finished(&session, o.clone());
+            assert!(matches!(events.last(), Some(Event::TurnFinished { reason: r, .. }) if *r == reason), "{events:?}");
+            assert!(free, "{reason:?}: the session was still locked");
+            // The whole turn is in the file by then, in the order it happened.
+            let saved: Vec<Event> = saved
+                .into_iter()
+                .filter_map(|e| match e {
+                    Entry::Event { turn: t, event } if t == TurnNumber(turn) => Some(event),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(saved, events, "{reason:?}");
+        }
+
+        // A conversation that can't be saved still ends, and lets go.
+        std::fs::remove_file(session.path()).unwrap();
+        let (events, free, _) = run_and_lock_when_finished(&session, o);
+        assert!(matches!(&events[0], Event::Notice { text, .. } if text.contains("can't be saved")), "{events:?}");
+        assert!(free, "unsaved: the session was still locked");
+        server.join().unwrap();
+        std::fs::remove_dir_all(dir.path()).ok();
+    }
+
+    #[test]
+    fn a_message_sent_as_soon_as_a_turn_ends_is_answered() {
+        const TURNS: usize = 25;
+        let (url, server) = serve(vec![sse_text("Hello."); TURNS]);
+        let (o, dir) = options(&url);
+        let session = Session::create(&dir).unwrap();
+        for i in 1..=TURNS {
+            // Like the window: the next message goes out on `TurnFinished`,
+            // without waiting for this turn's thread.
+            let turn = crate::Agent::start(&session, "And now?", o.clone());
+            let mut events = Vec::new();
+            for e in turn.events() {
+                events.push(e);
+                if matches!(events.last(), Some(Event::TurnFinished { .. })) {
+                    break;
+                }
+            }
+            assert!(
+                matches!(events.last(), Some(Event::TurnFinished { reason: FinishReason::Answered, .. })),
+                "message {i}: {events:?}"
+            );
+        }
+        assert_eq!(server.join().unwrap().len(), TURNS);
+        std::fs::remove_dir_all(dir.path()).ok();
+    }
+
+    #[test]
+    fn a_turn_is_refused_while_another_runs_and_writes_nothing() {
+        let (o, dir) = options("http://127.0.0.1:9/v1");
+        let session = Session::create(&dir).unwrap();
+        let before = std::fs::read(session.path()).unwrap();
+        let running = session.try_lock_turn().unwrap().expect("the running turn's lock");
+        let (events, free, _) = run_and_lock_when_finished(&session, o);
+        assert!(
+            matches!(
+                &events[..],
+                [Event::Error { text, retryable: true }, Event::TurnFinished { reason: FinishReason::Cancelled, .. }]
+                    if text.contains("Another turn is already running")
+            ),
+            "{events:?}"
+        );
+        assert!(!free, "the running turn keeps its lock");
+        assert_eq!(std::fs::read(session.path()).unwrap(), before);
+        drop(running);
         std::fs::remove_dir_all(dir.path()).ok();
     }
 
