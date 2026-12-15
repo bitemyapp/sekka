@@ -57,6 +57,40 @@ jobs:
           rustup toolchain install stable --profile minimal
           rustup default stable
           rustc --version
+      # A doctest marked ```compile_fail,E0599 must fail with that error, but
+      # rustdoc checks the code only when it runs as nightly: on stable, any
+      # error passes the test. The Nix checks give rustdoc RUSTC_BOOTSTRAP=1
+      # through a shell script (nix/checked-doctests.sh), which Windows can't
+      # start as a program, and they compile none of the Windows or macOS
+      # code. So here rustdoc is a small program that sets it, for rustdoc
+      # alone: given to cargo, it would reach build scripts that probe for
+      # nightly features. The Test step's doctests run through it.
+      - name: Check doctest error codes
+        run: |
+          set -euo pipefail
+          checked=$RUNNER_TEMP/checked-rustdoc
+          cat >"$checked.rs" <<'RS'
+          use std::process::{Command, exit};
+
+          fn main() {
+              let status = Command::new("rustdoc").args(std::env::args_os().skip(1)).env("RUSTC_BOOTSTRAP", "1").status();
+              exit(status.ok().and_then(|status| status.code()).unwrap_or(1));
+          }
+          RS
+          rustc --edition 2021 -o "$checked.exe" "$checked.rs"
+          # The wrong code must fail and the right one pass, or no
+          # compile_fail test's code is being checked.
+          for code in E0308 E0425; do
+            # shellcheck disable=SC2016 # the backticks are the doctest's fence
+            printf '//! ```compile_fail,%s\n//! let x: u8 = missing;\n//! ```\n' "$code" >"$RUNNER_TEMP/expect_$code.rs"
+          done
+          if "$checked.exe" --test --edition 2021 "$RUNNER_TEMP/expect_E0308.rs" >/dev/null 2>&1 ||
+            ! "$checked.exe" --test --edition 2021 "$RUNNER_TEMP/expect_E0425.rs" >/dev/null 2>&1; then
+            echo "rustdoc isn't checking compile_fail error codes" >&2
+            exit 1
+          fi
+          if command -v cygpath >/dev/null; then checked=$(cygpath -w "$checked"); fi
+          echo "RUSTDOC=$checked.exe" >>"$GITHUB_ENV"
       - name: Test
         run: cargo test --workspace --locked
       - name: Build

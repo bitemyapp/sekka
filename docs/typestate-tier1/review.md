@@ -133,7 +133,7 @@ metadata in its dependency-cache guard. Linting production libraries and
 binaries fixed that without weakening the guard or removing integration tests.
 These are component checks, with no new ISO or physical-hardware qualification.
 
-### Follow-up fix, 2026-12-14
+### Follow-up fixes, 2026-12-14
 
 - **A Tansu resize could stop with the partition resized and the filesystem
   not.** UDisks aligns the size a partition is resized to up to the disk's
@@ -150,16 +150,36 @@ These are component checks, with no new ISO or physical-hardware qualification.
   for a size UDisks won't report. What it leaves: if the fitting step itself
   fails on such a disk, the pending resize is dropped instead of kept, since
   a later run can't tell the partition's size from another tool's resize.
+- **Hako looked at every mounted filesystem for each item it forgot.**
+  `Trash::forget` checked its proof's can against `cans()`, which reads the
+  mount table and looks for a Trash folder at the top of every filesystem.
+  Put Back and deleting from the Trash call it once for each item, so a
+  filesystem that doesn't answer held up every one. It now asks `has_can`,
+  which says the same from a look at the can named: none for the home trash,
+  and one at its own filesystem's top folder for any other. On
+  `wx-workstation`, with ten filesystems mounted, 2,000 checks took 411 ms
+  the old way and under a tenth of a millisecond this way.
+- **Nothing checked the error codes of Kakehashi's Windows-only doctests.**
+  The Nix checks compile none of that code, and the workflow's `cargo test`
+  ran rustdoc as stable, where a `compile_fail` test passes on any error. The
+  workflow now gives rustdoc `RUSTC_BOOTSTRAP=1` on all three runners, after
+  showing that a wrong code fails. It does so through a small program, since
+  Windows can't start the Nix checks' shell script as one.
 
-It was reproduced in the `tansu-resize` VM check, changed for the run to use
+The resize fix was reproduced in the `tansu-resize` VM check
+, changed for the run to use
 a `scsi_debug` disk with a 4 MiB optimal I/O size (UDisks 2.11.2). Before the
 fix the grow stopped with that error. With it, the grow and the shrink each
 ended the partition 3 MiB past the size asked for, with the filesystem fitted
 and the files intact. That variant isn't in the tree. The 33553920 bytes some
 USB bridges report doesn't set this off: libfdisk ignores that value. The
 aizome-sys and Tansu tests, Clippy, the checked-code doctests and the
-unchanged `tansu-resize` check passed on `wx-workstation`. These are component
-and VM checks, with no ISO or physical-disk qualification.
+unchanged `tansu-resize` check passed on `wx-workstation`. So did Hako's
+tests, Clippy and checked-code doctests. The workflow's new step was run there
+as written, on Linux: Kakehashi's doctests passed through it, and one given a
+wrong code failed through it and passed without it. Its macOS and Windows
+runs are the workflow's own. These are component and VM checks, with no ISO or
+physical-disk qualification.
 
 ## Lower severity
 

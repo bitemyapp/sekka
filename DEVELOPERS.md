@@ -753,7 +753,9 @@ The Nix checks run them that way: each Rust package's check sources
 `nix/checked-doctests.sh`, which gives `RUSTC_BOOTSTRAP=1` to rustdoc alone
 and stops if a wrong code would still pass. Aizome's and Sukumo's checks run
 the doctests of every crate with a `compile_fail` one; the other packages'
-`cargo test` runs all their doctests.
+`cargo test` runs all their doctests. Kakehashi's workflow does the same on
+GitHub's Linux, macOS and Windows runners, with a small program in rustdoc's
+place: it is the only check of the codes of its Windows-only doctests.
 `docs/typestate-tier1.md` lists the machines done so far and what their types
 still can't rule out.
 
