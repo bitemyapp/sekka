@@ -374,6 +374,20 @@ impl Trash {
         out
     }
 
+    /// Whether `can` is one of this Trash's cans: what `cans()` listing it
+    /// would say, from a look at the named can alone. The home trash takes
+    /// no look, and another can only one at its own filesystem's top folder,
+    /// where listing every can looks at the top of every filesystem mounted
+    /// (and waits on one that doesn't answer).
+    pub fn has_can(&self, can: &Can) -> bool {
+        let Some(top) = &can.topdir else { return *can == self.home_can() };
+        let is_top = match &self.topdirs {
+            Some(tops) => tops.contains(top),
+            None => mount_points().contains(top),
+        };
+        is_top && self.topdir_cans(top).contains(can)
+    }
+
     /// The cans there are at a filesystem's top folder: its shared
     /// `.Trash/$uid` (if `.Trash` is fit for use) and its `.Trash-$uid`.
     fn topdir_cans(&self, top: &Path) -> Vec<Can> {
@@ -493,8 +507,9 @@ impl Trash {
     pub fn forget(&self, gone: Gone) {
         let Gone { can, name, info } = gone;
         // Only in one of this Trash's cans (an entry's can is a public
-        // field, so a proof could name any folder).
-        if !self.cans().contains(&can) {
+        // field, so a proof could name any folder). Asked of the can named:
+        // this runs once for each item put back or deleted.
+        if !self.has_can(&can) {
             return;
         }
         let path = can.info().join(info_name(&name));
@@ -972,6 +987,56 @@ mod tests {
             let e = tr.trash(&p).unwrap_err().to_string();
             assert!(e.contains(why), "{}: {e}", p.display());
         }
+    }
+
+    #[test]
+    fn a_can_is_known_from_a_look_at_it_alone() {
+        let t = TempDir::new("trash-known-cans");
+        let (top, other) = (t.dir("volume"), t.dir("other"));
+        let tr = Trash { topdirs: Some(vec![top.clone()]), ..trash_in(&t) };
+        let can_at = |top: &Path| Can { root: top.join(format!(".Trash-{}", tr.uid)), topdir: Some(top.to_path_buf()) };
+        for top in [&top, &other] {
+            fs::create_dir_all(can_at(top).files()).unwrap();
+            fs::create_dir_all(can_at(top).info()).unwrap();
+        }
+        let named = [
+            tr.home_can(),
+            can_at(&top),
+            // Made like a can, at the top of no filesystem of this Trash's.
+            can_at(&other),
+            // Another folder at the right top.
+            Can { root: top.join("elsewhere"), topdir: Some(top.clone()) },
+            // Each can's folder, named as the other kind.
+            Can { root: tr.home_can().root, topdir: Some(top.clone()) },
+            Can { root: can_at(&top).root, topdir: None },
+        ];
+        // What listing every can says of each, without listing them.
+        let listed = tr.cans();
+        for can in &named {
+            assert_eq!(tr.has_can(can), listed.contains(can), "{can:?}");
+        }
+        assert_eq!(named.iter().filter(|can| tr.has_can(can)).count(), 2, "its own two, and no other");
+
+        // So a proof naming a folder that isn't one of them forgets nothing
+        // there, and one naming a can of its own is taken.
+        let entry_in = |can: Can| {
+            let info = can.info().join("a.trashinfo");
+            fs::write(&info, "[Trash Info]\nPath=a\nDeletionDate=2020-01-01T00:00:00\n").unwrap();
+            Entry {
+                name: "a".into(),
+                file: can.files().join("a"),
+                info: Some(info),
+                original: None,
+                deleted: None,
+                can,
+                is_dir: false,
+            }
+        };
+        let (foreign, own) = (entry_in(can_at(&other)), entry_in(can_at(&top)));
+        tr.forget(foreign.gone().expect("nothing is at its name"));
+        assert!(foreign.info.as_ref().unwrap().exists(), "another folder's info stays");
+        tr.forget(own.gone().expect("nothing is at its name"));
+        assert!(!own.info.as_ref().unwrap().exists(), "its own can's info goes");
     }
 
     #[test]
