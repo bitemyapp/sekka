@@ -195,7 +195,11 @@ let
     NIXOS_OZONE_WL = "1";
     MOZ_ENABLE_WAYLAND = "1";
     QT_QPA_PLATFORM = "wayland;xcb";
-    QT_QPA_PLATFORMTHEME = "gtk3";
+    # Qt 5 and Qt 6 apps open and save files and folders through the
+    # FileChooser portal (aizome-portal, Hako's chooser) and follow Aizome's
+    # Night/Day colour scheme through the Settings portal, without loading
+    # GTK 3's platform theme or its direct GtkFileChooserDialog.
+    QT_QPA_PLATFORMTHEME = "xdgdesktopportal";
     # GTK 3 apps and Firefox open and save through the portal, so in
     # Aizome's own chooser (Chromium, Electron apps and sandboxed apps
     # always ask the portal).
@@ -1015,6 +1019,16 @@ in
       ];
       configPackages = [ cfg.package ];
     };
+    # Expose GTK 3 and desktop GSettings schemas in XDG_DATA_DIRS so any
+    # program that opens a direct GTK 3 file chooser or reads GSettings
+    # without wrapGAppsHook (for example under an explicit
+    # QT_QPA_PLATFORMTHEME=gtk3 override or third-party GTK 3 binaries)
+    # finds org.gtk.Settings.FileChooser instead of aborting in GIO.
+    # Both packages are already in xdg-desktop-portal-gtk's closure.
+    environment.sessionVariables.XDG_DATA_DIRS = [
+      "${pkgs.gtk3}/share/gsettings-schemas/${pkgs.gtk3.name}"
+      "${pkgs.gsettings-desktop-schemas}/share/gsettings-schemas/${pkgs.gsettings-desktop-schemas.name}"
+    ];
     # Terminal applications open in Hotaru, Aizome's terminal, in Aizome
     # sessions. foot stays installed, as a choice in Settei's Default Apps
     # and the fallback; a person's own xdg-terminals.list comes first.
