@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use aizome_sys::Task;
 use aizome_sys::disks::{
-    Confirm, CreatePartition, DeletePartition, DisksState, Erase, Format, FormatSpec, NewPartitionTable,
+    Confirm, CreatePartition, DeletePartition, DisksState, Erase, FitFilesystem, Format, FormatSpec, NewPartitionTable,
     PartitionEntry, Relabel, Repair, Resize, SelfTest, SmartAttribute, TableKind,
 };
 use tansu::app::Opening;
@@ -113,6 +113,9 @@ impl Backend for Slow {
     }
     fn resize_filesystem(&self, confirm: Confirm<Resize, Queued>, size: u64) -> Task<()> {
         self.inner.resize_filesystem(confirm, size)
+    }
+    fn fit_filesystem(&self, confirm: Confirm<FitFilesystem, Queued>) -> Task<()> {
+        self.inner.fit_filesystem(confirm)
     }
     fn repair(&self, confirm: Confirm<Repair, Queued>) -> Task<bool> {
         self.inner.repair(confirm)

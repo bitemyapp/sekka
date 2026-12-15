@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use aizome_sys::Task;
 use aizome_sys::disks::{
-    Confirm, CreatePartition, DeletePartition, Disks, DisksState, Format, FormatSpec, NewPartitionTable,
+    Confirm, CreatePartition, DeletePartition, Disks, DisksState, FitFilesystem, Format, FormatSpec, NewPartitionTable,
     PartitionEntry, Relabel, Repair, Resize, SelfTest, SmartAttribute, TableKind,
 };
 
@@ -55,6 +55,9 @@ pub trait Backend {
     fn format(&self, confirm: Confirm<Format, Queued>, spec: FormatSpec) -> Task<()>;
     fn resize_partition(&self, confirm: Confirm<Resize, Queued>, size: u64) -> Task<()>;
     fn resize_filesystem(&self, confirm: Confirm<Resize, Queued>, size: u64) -> Task<()>;
+    /// Fit the filesystem to its partition, once the resize's partition step
+    /// has moved the partition's end ([`Op::fit`](crate::plan::Op::fit)).
+    fn fit_filesystem(&self, confirm: Confirm<FitFilesystem, Queued>) -> Task<()>;
     fn repair(&self, confirm: Confirm<Repair, Queued>) -> Task<bool>;
     /// The check and repair that starts an ext resize, held as the resize is.
     fn repair_before_resize(&self, confirm: Confirm<Resize, Queued>) -> Task<bool>;
@@ -137,6 +140,9 @@ impl Backend for Disks {
     }
     fn resize_filesystem(&self, confirm: Confirm<Resize, Queued>, size: u64) -> Task<()> {
         Disks::resize_filesystem(self, confirm, size)
+    }
+    fn fit_filesystem(&self, confirm: Confirm<FitFilesystem, Queued>) -> Task<()> {
+        Disks::fit_filesystem(self, confirm)
     }
     fn repair(&self, confirm: Confirm<Repair, Queued>) -> Task<bool> {
         Disks::repair(self, confirm)

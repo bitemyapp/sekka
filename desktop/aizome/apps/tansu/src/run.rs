@@ -8,7 +8,10 @@
 //! (another stick in the same port, a partition moved) is refused rather
 //! than changed. Each token is held to what the operation's steps keep (a
 //! resize keeps the filesystem, not its size), and made when its step
-//! starts, so an operation late in a long run isn't refused as too old.
+//! starts, so an operation late in a long run isn't refused as too old. A
+//! resize's last step, fitting the filesystem to the partition, gets its
+//! token only from the partition step done before it in the same run
+//! ([`Op::fit`](crate::plan::Op::fit)).
 //!
 //! Each step waits until UDisks reports its effect before the next starts,
 //! so a new partition is made in space a deletion has freed, not in space
@@ -23,7 +26,7 @@ use aizome_sys::disks::{BlockDevice, DisksState, Erase, FormatSpec};
 use crate::backend::Backend;
 use crate::fs;
 use crate::layout::MIB;
-use crate::plan::{Agreement, Creating, Made, Op, OpKind, Plan, Words};
+use crate::plan::{Agreement, Creating, Made, Moved, Moving, Op, OpKind, Plan, Words};
 
 /// How long a step waits for UDisks to report what it did.
 const SETTLE: Duration = Duration::from_secs(15);
@@ -45,12 +48,15 @@ pub struct Item {
     agreed: Option<BlockDevice>,
     /// What a step made (a new partition).
     made: Option<Made>,
+    /// That its partition step moved the partition's end (a resize's).
+    moved: Option<Moved>,
 }
 
 enum InFlight {
     Unit(Task<()>),
     Bool(Task<bool>),
     Made(Creating),
+    Moving(Moving),
 }
 
 /// What the next step waits to see.
@@ -59,7 +65,7 @@ enum Expect {
     Present(String),
     Table { disk: String, kind: String },
     Fs { block: String, fs: String, old_uuid: String },
-    Size { block: String, size: u64 },
+    Size { block: String, size: u64, was: Option<u64> },
     Label { block: String, label: String },
     Partition { block: String, type_id: Option<String>, flags: Option<u64> },
 }
@@ -75,9 +81,13 @@ impl Expect {
             Expect::Fs { block, fs, old_uuid } => {
                 s.block(block).is_some_and(|b| &b.id_type == fs && (old_uuid.is_empty() || &b.id_uuid != old_uuid))
             }
-            Expect::Size { block, size } => {
-                s.block(block).and_then(|b| b.partition.as_ref()).is_some_and(|p| p.size.abs_diff(*size) <= MIB)
-            }
+            // UDisks aligns the size it is asked for up to the disk's optimal
+            // I/O size, which can end the partition MiBs past `size`: a size
+            // that changed shows the step's effect as well.
+            Expect::Size { block, size, was } => s
+                .block(block)
+                .and_then(|b| b.partition.as_ref())
+                .is_some_and(|p| p.size.abs_diff(*size) <= MIB || was.is_some_and(|was| p.size != was)),
             Expect::Label { block, label } => s.block(block).is_some_and(|b| &b.id_label == label),
             Expect::Partition { block, type_id, flags } => {
                 s.block(block).and_then(|b| b.partition.as_ref()).is_some_and(|p| {
@@ -134,6 +144,7 @@ impl Run {
                 status: Status::Waiting,
                 agreed: state.block(op.target()).cloned(),
                 made: None,
+                moved: None,
             })
             .collect();
         Run {
@@ -187,6 +198,7 @@ impl Run {
                     InFlight::Unit(t) => t.is_done(),
                     InFlight::Bool(t) => t.is_done(),
                     InFlight::Made(c) => c.is_done(),
+                    InFlight::Moving(m) => m.is_done(),
                 };
                 if !done {
                     return changed;
@@ -202,6 +214,13 @@ impl Run {
                         Ok(made) => {
                             self.after = Some(Expect::Present(made.path().to_owned()));
                             self.items[self.current].made = Some(made);
+                            Ok(())
+                        }
+                        Err(e) => Err(e.to_string()),
+                    },
+                    Some(InFlight::Moving(m)) => match m.take().unwrap_or(Err(aizome_sys::Error::Cancelled)) {
+                        Ok(moved) => {
+                            self.items[self.current].moved = Some(moved);
                             Ok(())
                         }
                         Err(e) => Err(e.to_string()),
@@ -339,11 +358,14 @@ impl Run {
                 let fs_type = item.agreed.as_ref().map(|b| b.id_type.clone()).unwrap_or_default();
                 let has_fs = !fs_type.is_empty();
                 let check = fs::check_before_resize(&fs_type);
-                // Every step, the check before it included, is held as the
-                // resize is: to the partition's place and filesystem, and to
-                // a size of `from` or `to`, between which the steps (or an
-                // earlier run's) move it. At another size, another tool
-                // resized it, and growing it from `from` could shrink it.
+                // Every step up to the partition step, the check before it
+                // included, is held as the resize is: to the partition's
+                // place and filesystem, and to a size of `from` or `to`,
+                // between which the steps (or an earlier run's) move it. At
+                // another size, another tool resized it, and growing it from
+                // `from` could shrink it. The step after the partition step
+                // is held to the filesystem alone, as UDisks may have ended
+                // the partition past `to`, and takes that step's proof.
                 let steps: &[&str] = match (to > from, has_fs, check) {
                     // Grow: check ext before changing either size, then the
                     // partition and the filesystem into the added space.
@@ -357,23 +379,30 @@ impl Run {
                     (false, false, _) => &["part"],
                 };
                 let Some(what) = steps.get(step).copied() else { return Ok(Step::Finished) };
-                let Agreement::Resize(c) = item.op.agreement() else { return Err(unconfirmed()) };
+                let fit = || item.moved.as_ref().and_then(|moved| item.op.fit(moved)).ok_or_else(unconfirmed);
                 match what {
-                    "repair" => Ok(Step::Start(
-                        InFlight::Bool(backend.repair_before_resize(c)),
-                        None,
-                        "Checking the filesystem…".into(),
-                    )),
-                    "part" => unit(
-                        backend.resize_partition(c, to),
-                        Some(Expect::Size { block: target, size: to }),
-                        "Moving the partition's end…",
-                    ),
-                    "fs" if to > from => unit(backend.resize_filesystem(c, 0), None, "Growing the filesystem…"),
+                    "repair" => {
+                        let Agreement::Resize(c) = item.op.agreement() else { return Err(unconfirmed()) };
+                        Ok(Step::Start(
+                            InFlight::Bool(backend.repair_before_resize(c)),
+                            None,
+                            "Checking the filesystem…".into(),
+                        ))
+                    }
+                    "part" => {
+                        let was = state.block(&target).and_then(|b| b.partition.as_ref()).map(|p| p.size);
+                        Ok(Step::Start(
+                            InFlight::Moving(item.op.start_move(backend)?),
+                            Some(Expect::Size { block: target, size: to, was }),
+                            "Moving the partition's end…".into(),
+                        ))
+                    }
+                    "fs" if to > from => unit(backend.fit_filesystem(fit()?), None, "Growing the filesystem…"),
                     "fs" => {
+                        let Agreement::Resize(c) = item.op.agreement() else { return Err(unconfirmed()) };
                         unit(backend.resize_filesystem(c, to.saturating_sub(MIB)), None, "Shrinking the filesystem…")
                     }
-                    _ => unit(backend.resize_filesystem(c, 0), None, "Fitting the filesystem to the partition…"),
+                    _ => unit(backend.fit_filesystem(fit()?), None, "Fitting the filesystem to the partition…"),
                 }
             }
             OpKind::Label { label } => match step {

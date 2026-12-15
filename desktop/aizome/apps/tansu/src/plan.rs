@@ -22,8 +22,8 @@
 
 use aizome_sys::Task;
 use aizome_sys::disks::{
-    Confirm, CreatePartition, DeletePartition, DisksState, Encryption, Erase, Format, FormatSpec, Holds, Identity,
-    NewPartitionTable, PartitionEntry, Relabel, Repair, Resize, TableKind, format_size,
+    Confirm, CreatePartition, DeletePartition, DisksState, Encryption, Erase, FitFilesystem, Format, FormatSpec, Holds,
+    Identity, NewPartitionTable, PartitionEntry, Relabel, Repair, Resize, TableKind, format_size,
 };
 
 use crate::backend::Backend;
@@ -133,7 +133,8 @@ pub enum Agreement {
     Create(Confirm<CreatePartition, Queued>),
     Delete(Confirm<DeletePartition, Queued>),
     Format(Confirm<Format, Queued>),
-    /// Every step of a resize, the check before it included.
+    /// The steps of a resize up to its partition step, the check before it
+    /// included. The step after that one has its own ([`Op::fit`]).
     Resize(Confirm<Resize, Queued>),
     Label(Confirm<Relabel, Queued>),
     Flags(Confirm<PartitionEntry, Queued>),
@@ -188,6 +189,31 @@ impl Made {
     pub fn path(&self) -> &str {
         &self.path
     }
+}
+
+/// A resize's partition step under way: only [`Op::start_move`] starts one.
+pub struct Moving {
+    op: u64,
+    task: Task<()>,
+}
+
+impl Moving {
+    pub fn is_done(&self) -> bool {
+        self.task.is_done()
+    }
+
+    /// Once done: that it moved the partition's end, or why it didn't.
+    pub fn take(&self) -> Option<Result<Moved, aizome_sys::Error>> {
+        self.task.take().map(|r| r.map(|()| Moved { op: self.op }))
+    }
+}
+
+/// That an operation's partition step has moved its partition's end in this
+/// run, for the step after it (fitting the filesystem to the partition):
+/// only [`Moving::take`] gives one.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Moved {
+    op: u64,
 }
 
 impl Op {
@@ -267,6 +293,55 @@ impl Op {
             OpKind::Flags { .. } => Agreement::Flags(Confirm::new(seen(), Queued(()))),
             OpKind::Repair => Agreement::Repair(Confirm::new(seen(), Queued(()))),
         }
+    }
+
+    /// Starts the partition step of a [`OpKind::Resize`], held as the resize
+    /// is: to the size the partition was queued at, or the one it goes to.
+    pub fn start_move(&self, backend: &dyn Backend) -> Result<Moving, String> {
+        let (OpKind::Resize { to, .. }, Agreement::Resize(confirm)) = (&self.kind, self.agreement()) else {
+            return Err("It doesn't resize a partition.".into());
+        };
+        Ok(Moving { op: self.id, task: backend.resize_partition(confirm, *to) })
+    }
+
+    /// The confirmation for fitting the filesystem to the partition, the
+    /// step after this resize's partition step. It holds the partition to
+    /// its place and its filesystem, and to no size: UDisks aligns the size
+    /// it is asked for up to the disk's optimal I/O size, so the partition
+    /// step may have ended the partition past the size queued, and this step
+    /// can't move the partition's end. Every step before it is held to the
+    /// sizes queued ([`agreement`](Self::agreement)), so a partition another
+    /// tool resized is refused before anything is changed. Only this
+    /// operation's own partition step, done in this run, gives what it
+    /// takes:
+    ///
+    /// ```compile_fail,E0451
+    /// use tansu::plan::Moved;
+    /// let _ = Moved { op: 1 };
+    /// ```
+    ///
+    /// ```compile_fail,E0308
+    /// use tansu::backend::Backend;
+    /// use tansu::plan::{Agreement, Op};
+    /// fn f(backend: &dyn Backend, resize_op: &Op) {
+    ///     if let Agreement::Resize(c) = resize_op.agreement() {
+    ///         let _ = backend.fit_filesystem(c);
+    ///     }
+    /// }
+    /// ```
+    ///
+    /// ```
+    /// use tansu::backend::Backend;
+    /// use tansu::plan::{Moved, Op};
+    /// fn fit(backend: &dyn Backend, resize_op: &Op, moved: &Moved) {
+    ///     if let Some(c) = resize_op.fit(moved) {
+    ///         let _ = backend.fit_filesystem(c);
+    ///     }
+    /// }
+    /// ```
+    pub fn fit(&self, moved: &Moved) -> Option<Confirm<FitFilesystem, Queued>> {
+        let ours = matches!(self.kind, OpKind::Resize { .. }) && moved.op == self.id;
+        ours.then(|| Confirm::new(self.seen.clone(), Queued(())))
     }
 
     /// Starts making the new partition of a [`OpKind::Create`], on its disk

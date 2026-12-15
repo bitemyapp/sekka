@@ -133,6 +133,34 @@ metadata in its dependency-cache guard. Linting production libraries and
 binaries fixed that without weakening the guard or removing integration tests.
 These are component checks, with no new ISO or physical-hardware qualification.
 
+### Follow-up fix, 2026-12-14
+
+- **A Tansu resize could stop with the partition resized and the filesystem
+  not.** UDisks aligns the size a partition is resized to up to the disk's
+  optimal I/O size where that is over 1 MiB (a RAID stripe, a network disk's
+  object size), so there the partition step ends the partition past the size
+  queued. `Confirm::resize` took that for another tool's resize and refused
+  the step after it, fitting the filesystem to the partition: "changed since
+  you agreed to resize it". Main finishes such a resize. That step now has
+  its own confirmation, `FitFilesystem`, held to the partition's place and
+  filesystem and to no size. Tansu makes it only from the proof its own
+  partition step returns (`Op::fit` takes a `Moved`), so every step before it
+  is still held to the sizes queued, and a partition another tool resized is
+  refused before anything changes. The run also no longer waits 15 seconds
+  for a size UDisks won't report. What it leaves: if the fitting step itself
+  fails on such a disk, the pending resize is dropped instead of kept, since
+  a later run can't tell the partition's size from another tool's resize.
+
+It was reproduced in the `tansu-resize` VM check, changed for the run to use
+a `scsi_debug` disk with a 4 MiB optimal I/O size (UDisks 2.11.2). Before the
+fix the grow stopped with that error. With it, the grow and the shrink each
+ended the partition 3 MiB past the size asked for, with the filesystem fitted
+and the files intact. That variant isn't in the tree. The 33553920 bytes some
+USB bridges report doesn't set this off: libfdisk ignores that value. The
+aizome-sys and Tansu tests, Clippy, the checked-code doctests and the
+unchanged `tansu-resize` check passed on `wx-workstation`. These are component
+and VM checks, with no ISO or physical-disk qualification.
+
 ## Lower severity
 
 **Kakehashi**

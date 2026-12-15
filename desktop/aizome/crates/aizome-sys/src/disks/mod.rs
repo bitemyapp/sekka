@@ -42,8 +42,8 @@ pub mod types;
 
 pub use automount::{Automount, Opening, Outcome};
 pub use confirm::{
-    AsSeen, Change, ChangePassphrase, Confirm, CreatePartition, DeletePartition, Format, Holds, Identity,
-    NewPartitionTable, PartitionEntry, Relabel, Repair, Resize,
+    AsSeen, Change, ChangePassphrase, Confirm, CreatePartition, DeletePartition, FitFilesystem, Format, Holds,
+    Identity, NewPartitionTable, PartitionEntry, Relabel, Repair, Resize,
 };
 pub use model::{
     BlockDevice, DisksState, Drive, Encrypted, Filesystem, FreeSpace, Health, Job, LoopDevice, Partition,
@@ -711,6 +711,16 @@ impl Disks {
     pub fn resize_filesystem<B: Send + 'static>(&self, confirm: Confirm<Resize, B>, size: u64) -> Task<()> {
         self.confirmed(confirm, move |bus, block, _| {
             bus.call_with(LONG, UDISKS, block, IFACE_FILESYSTEM, "Resize", &(size, empty()))
+        })
+    }
+
+    /// Fit a filesystem to its partition, as confirmed: the step after a
+    /// resize's partition step ([`resize_partition`](Self::resize_partition)),
+    /// which may have ended the partition past the size asked for. Held to
+    /// the filesystem, not to a size ([`FitFilesystem`]).
+    pub fn fit_filesystem<B: Send + 'static>(&self, confirm: Confirm<FitFilesystem, B>) -> Task<()> {
+        self.confirmed(confirm, move |bus, block, _| {
+            bus.call_with(LONG, UDISKS, block, IFACE_FILESYSTEM, "Resize", &(0u64, empty()))
         })
     }
 

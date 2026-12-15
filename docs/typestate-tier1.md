@@ -324,6 +324,12 @@ port, or a stick moved to another port, no longer matches.
 - Operations whose device is gone or replaced are dropped with a notice.
 - So is a pending resize whose partition another tool has resized since,
   and a run agreed to before that refuses it at its first step.
+- UDisks can end a resized partition past the size asked for: it aligns the
+  size up to the disk's optimal I/O size where that is over 1 MiB (a RAID
+  stripe, a network disk's object size). The run fits the filesystem to the
+  partition where it ended. If that last step fails, the pending resize is
+  dropped with the same notice, since a later run can't tell that size from
+  another tool's resize: queue the resize again.
 - A sheet whose target is gone keeps its title, says why, and can only be
   cancelled.
 
@@ -361,7 +367,9 @@ port, or a stick moved to another port, no longer matches.
 - **Aizome-sys's API:** `Destructive` is now `Change`, and making partitions,
   labels, partition type, name and flags, and passphrase changes now needs a
   confirmation. A resize's is made with `Confirm::resize`, which takes the
-  sizes it goes between; `Confirm::new` makes the others (`AsSeen`). Only
+  sizes it goes between; `Confirm::new` makes the others (`AsSeen`). Fitting
+  the filesystem to the partition, the step after a resize's partition step,
+  has its own (`FitFilesystem`, with `fit_filesystem`), held to no size. Only
   Tansu calls it.
 
 ## Checks

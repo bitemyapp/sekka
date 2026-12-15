@@ -8,9 +8,9 @@ use std::sync::Arc;
 
 use aizome_sys::disks::types::{flag_names, partition_type_name, type_for_filesystem};
 use aizome_sys::disks::{
-    BlockDevice, Change, Confirm, CreatePartition, DeletePartition, DisksState, Drive, Encrypted, Filesystem, Format,
-    FormatSpec, Job, LoopDevice, NewPartitionTable, Partition, PartitionEntry, PartitionTable, Relabel, Repair, Resize,
-    Rotation, SelfTest, Smart, SmartAttribute, Swap, TableKind, Usage,
+    BlockDevice, Change, Confirm, CreatePartition, DeletePartition, DisksState, Drive, Encrypted, Filesystem,
+    FitFilesystem, Format, FormatSpec, Job, LoopDevice, NewPartitionTable, Partition, PartitionEntry, PartitionTable,
+    Relabel, Repair, Resize, Rotation, SelfTest, Smart, SmartAttribute, Swap, TableKind, Usage,
 };
 use aizome_sys::{Error, Task};
 
@@ -33,6 +33,9 @@ pub struct Mock {
     /// the second.
     fail: RefCell<Option<(String, String)>>,
     serial: Cell<u32>,
+    /// What a resized partition's size is aligned up to, if anything
+    /// ([`Mock::align_resizes`]).
+    grain: Cell<u64>,
 }
 
 impl Default for Mock {
@@ -49,7 +52,15 @@ impl Mock {
             log: RefCell::default(),
             fail: RefCell::default(),
             serial: Cell::new(0),
+            grain: Cell::new(0),
         }
+    }
+
+    /// Resize partitions as UDisks does on a disk whose optimal I/O size is
+    /// `grain` bytes, over 1 MiB: a size that isn't a multiple of it is taken
+    /// up to the next one.
+    pub fn align_resizes(&self, grain: u64) {
+        self.grain.set(grain);
     }
 
     /// Make the next `call` (`"Format"`, `"Delete"`…) fail with `message`.
@@ -556,6 +567,28 @@ impl Backend for Mock {
                     return Err(Error::InvalidArgument("There isn't that much free space after the partition".into()));
                 }
             }
+            // libblockdev's `bd_part_resize_part` aligns the size up to
+            // libfdisk's grain. Past the space there is, it takes all there
+            // is when that is within 4 MiB, and fails otherwise.
+            let grain = self.grain.get();
+            let mut size = size;
+            if grain > 0 && !size.is_multiple_of(grain) {
+                let end = part.offset + part.size;
+                let state = self.state.borrow().clone();
+                let room = state
+                    .free_space(&part.table)
+                    .iter()
+                    .find(|f| f.offset >= end && f.offset <= end + MIB)
+                    .map_or(0, |f| f.offset + f.size - end);
+                let (aligned, max) = ((size + grain) / grain * grain, part.size + room);
+                size = match aligned.checked_sub(max) {
+                    Some(over) if aligned > part.size && over > 4 * MIB => {
+                        return Err(Error::Failed(format!("Requested size {aligned} is bigger than max size ({max})")));
+                    }
+                    Some(_) if aligned > part.size => max,
+                    _ => aligned,
+                };
+            }
             self.change(|s| {
                 if let Some(b) = s.blocks.iter_mut().find(|b| b.path == path) {
                     b.size = size;
@@ -578,6 +611,24 @@ impl Backend for Mock {
                     let whole = b.size;
                     if let Some(f) = &mut b.filesystem {
                         f.size = Some(if size == 0 { whole } else { size });
+                    }
+                }
+            });
+            Ok(())
+        });
+        ready(r)
+    }
+
+    fn fit_filesystem(&self, confirm: Confirm<FitFilesystem, Queued>) -> Task<()> {
+        let path = confirm.block().to_owned();
+        // UDisks's call is the same one: `Filesystem.Resize` of 0 bytes.
+        let r = self.call(format!("ResizeFilesystem(0) {}", self.device(&path))).and_then(|()| {
+            let path = self.confirmed(confirm)?.path;
+            self.change(|s| {
+                if let Some(b) = s.blocks.iter_mut().find(|b| b.path == path) {
+                    let whole = b.size;
+                    if let Some(f) = &mut b.filesystem {
+                        f.size = Some(whole);
                     }
                 }
             });

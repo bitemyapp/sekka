@@ -25,7 +25,11 @@
 //! place, so it can follow a format of the same partition in one plan. A
 //! resize holds a partition to its filesystem and to the two sizes it goes
 //! between ([`Confirm::resize`]): its steps move it from one to the other,
-//! and any other size is another tool's resize. A confirmation is used
+//! and any other size is another tool's resize. The step after its
+//! partition step, fitting the filesystem to the partition, is held to the
+//! filesystem alone ([`FitFilesystem`]): UDisks may end the partition past
+//! the size asked for, and that step can't move the partition's end. A
+//! confirmation is used
 //! once: it is moved into the call, and spent by [`Confirm::check`], whose
 //! proof ([`Confirmed`]) carries the device as it is now. The operation
 //! acts on that device, not on one passed beside it.
@@ -40,6 +44,10 @@
 //!   hand) confirms whatever is there. This module can't know when the
 //!   person looked; the caller's brand must keep its other code from making
 //!   confirmations (Tansu's are branded by its queued operations).
+//! - Whether a [`FitFilesystem`] confirmation follows the caller's own
+//!   partition step. Made before it, it would let a partition another tool
+//!   resized have its filesystem fitted to it. The caller's brand must keep
+//!   that order too (Tansu's takes the partition step's proof).
 //! - A card swapped for another in the same reader faster than the kernel
 //!   polls for media (about two seconds) may keep the reader's
 //!   `TimeMediaDetected`; then only the partitions' and filesystems' UUIDs
@@ -99,6 +107,16 @@ pub struct DeletePartition;
 /// size: the steps of one resize (or an earlier run's) move it from one to
 /// the other. Confirmed with both ([`Confirm::resize`]).
 pub struct Resize;
+/// Fit a filesystem to its partition: the step after a resize's partition
+/// step. Held to the filesystem and not to a size. UDisks aligns the size it
+/// is asked for up to the disk's optimal I/O size where that is over 1 MiB (a
+/// RAID volume's stripe, a network disk's object size), so the partition
+/// step can end the partition past the size the person chose, and fitting
+/// the filesystem to the partition can't move the partition's end, wherever
+/// it is. The caller is to make this
+/// confirmation only once its own partition step is done: until then, a size
+/// that isn't one of the resize's is another tool's.
+pub struct FitFilesystem;
 /// Repair a filesystem: the repair may discard what it can't save.
 pub struct Repair;
 /// Make a partition in a disk's free space (and perhaps a filesystem in
@@ -129,6 +147,12 @@ impl Change for DeletePartition {
     const REFUSED_IN_USE: bool = true;
 }
 impl Change for Resize {
+    const WHAT: &'static str = "resize";
+    const HOLDS: Holds = Holds::Contents;
+    const REFUSED_IN_USE: bool = true;
+}
+impl Change for FitFilesystem {
+    // The person agreed to a resize; this is its last step.
     const WHAT: &'static str = "resize";
     const HOLDS: Holds = Holds::Contents;
     const REFUSED_IN_USE: bool = true;
@@ -166,6 +190,7 @@ pub trait AsSeen: Change {}
 impl AsSeen for Format {}
 impl AsSeen for NewPartitionTable {}
 impl AsSeen for DeletePartition {}
+impl AsSeen for FitFilesystem {}
 impl AsSeen for Repair {}
 impl AsSeen for CreatePartition {}
 impl AsSeen for Relabel {}
@@ -464,12 +489,14 @@ impl<Op: AsSeen, B> Confirm<Op, B> {
 
 impl<B> Confirm<Resize, B> {
     /// The person agreed to resize the partition they saw (`seen`, as for
-    /// [`Confirm::new`]) from `from` bytes, its size then, to `to`. Each
-    /// step's check holds the partition to one of those sizes, allowing the
-    /// MiB that aligning its end may move it, but never past a grow's target:
-    /// a partition another tool resized meanwhile (grown past `to`, say)
-    /// isn't resized from a size it no longer has, which would shrink it
-    /// under its filesystem. A resize
+    /// [`Confirm::new`]) from `from` bytes, its size then, to `to`. The
+    /// check of each step taken with it holds the partition to one of those
+    /// sizes, allowing the MiB that aligning its end may move it, but never
+    /// past a grow's target: a partition another tool resized meanwhile
+    /// (grown past `to`, say) isn't resized from a size it no longer has,
+    /// which would shrink it under its filesystem. The partition step itself
+    /// may end the partition past `to`, so the step after it is confirmed
+    /// apart ([`FitFilesystem`]). A resize
     /// can't be confirmed without them:
     ///
     /// ```compile_fail,E0599
@@ -727,6 +754,31 @@ mod tests {
         assert!(matches!(grow().check(&at(200 * MIB)), Err(Error::InvalidArgument(_))));
         // Or shrank it, to neither size.
         assert!(grow().check(&at(80 * MIB)).is_err());
+    }
+
+    #[test]
+    fn fitting_the_filesystem_holds_the_partition_to_no_size() {
+        const MIB: u64 = 1 << 20;
+        let part = |size: u64, uuid: &str| BlockDevice {
+            size,
+            partition: Some(Partition { table: "/b/sdb".into(), number: 1, offset: MIB, size, ..Default::default() }),
+            ..block(uuid)
+        };
+        let seen = on(stick(), vec![part(100 * MIB, "aaaa")]).identity("/b/sdb1").unwrap();
+        let fit = || Confirm::<FitFilesystem, ()>::new(seen.clone(), ());
+        // The partition step ended it past the 160 MiB asked for, as UDisks
+        // does where the disk's optimal I/O size isn't a divisor of that:
+        // the resize's own confirmation refuses it, this one doesn't.
+        for extra in [0, 1, MIB, 31 * MIB] {
+            let landed = on(stick(), vec![part(160 * MIB + extra, "aaaa")]);
+            assert!(fit().check(&landed).is_ok(), "{extra} past");
+            assert_eq!(Confirm::resize(seen.clone(), 100 * MIB, 160 * MIB, ()).check(&landed).is_ok(), extra == 0);
+        }
+        // It is still held to the filesystem, and to the partition's place.
+        assert!(fit().check(&on(stick(), vec![part(160 * MIB, "bbbb")])).is_err());
+        let mut moved = part(160 * MIB, "aaaa");
+        moved.partition.as_mut().unwrap().offset = 2 * MIB;
+        assert!(fit().check(&on(stick(), vec![moved])).is_err());
     }
 }
 #[cfg(test)]
