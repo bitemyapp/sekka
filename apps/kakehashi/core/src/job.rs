@@ -39,7 +39,7 @@
 //! )).unwrap();
 //! let exit = reports.finish(Ran::Failed("the helper was killed".into()));
 //! job.handle(Event::Exited(exit), Instant::now());
-//! let JobState::Ended(End::Failed(failure)) = job.stored() else { panic!() };
+//! let Some(JobState::Ended(End::Failed(failure))) = job.read(None, Some) else { panic!() };
 //! assert!(failure.touched(), "the drive was partly written");
 //! ```
 
@@ -351,10 +351,10 @@ pub enum End {
 /// ```
 /// use kakehashi_core::job::{End, Failure, Job, JobState};
 /// fn failure(job: &Job) -> Option<&Failure> {
-///     match job.stored() {
+///     job.read(None, |state| match state {
 ///         JobState::Ended(End::Failed(failure)) => Some(failure),
 ///         _ => None,
-///     }
+///     })
 /// }
 /// ```
 #[derive(Debug)]
@@ -376,6 +376,10 @@ impl Failure {
 
 aizome_typestate::machine! {
     /// A write as the window follows it.
+    ///
+    /// A step of the job that panics part-way leaves it interrupted: nothing
+    /// knows where the write got to. It takes no more events, Stop isn't
+    /// offered, and it isn't counted as over, as the helper may be writing.
     pub struct Job over Write {
         /// Where the job is, for drawing it.
         #[derive(Debug)]
@@ -498,7 +502,7 @@ impl Job {
     /// ```compile_fail,E0624
     /// use kakehashi_core::job::Job;
     /// fn bypass(job: &mut Job) {
-    ///     job.with_typed(|state| (state, ()));
+    ///     job.with_typed((), |state| (state, ()));
     /// }
     /// ```
     ///
@@ -535,7 +539,7 @@ impl Job {
     /// // No poll read the last report. Finishing the file drains it first.
     /// let reports = ProgressFile::new(&dir);
     /// job.handle(Event::Exited(reports.finish(Ran::Exited(1))), Instant::now());
-    /// assert!(matches!(job.stored(), JobState::Ended(End::Failed(f)) if f.touched()));
+    /// assert!(matches!(job.read(None, Some), Some(JobState::Ended(End::Failed(f))) if f.touched()));
     /// ```
     pub fn handle(&mut self, event: Event, now: Instant) {
         match event {
@@ -556,7 +560,8 @@ impl Job {
     /// helper. A late `NotStarted` cannot claim that the drive was untouched:
     /// reports may still be unread.
     fn step(&mut self, step: Step, now: Instant) {
-        self.with_typed(|state| {
+        // A job interrupted by a panic takes no more events.
+        self.with_typed((), |state| {
             let next: JobAny<'_> = match (state, step) {
                 (JobAny::Running(s), Step::Report(r)) => s.report(r, now).into(),
                 (JobAny::Authorizing(s), Step::Report(r)) => s.report(r, now).into(),
@@ -583,7 +588,8 @@ impl Job {
     /// Stops the write, while preparing or while the helper runs; not while
     /// the system's prompt is up, nor once the helper's final report is in.
     pub fn stop(&mut self) {
-        self.with_typed(|mut state| {
+        // Nor can it be stopped from here: nothing knows where it got to.
+        self.with_typed((), |mut state| {
             match &mut state {
                 JobAny::Preparing(s) => s.stop(),
                 JobAny::Running(s) if !s.data.is_final() => s.stop(),
@@ -596,16 +602,17 @@ impl Job {
 
     /// Whether [`stop`](Self::stop) would stop it.
     pub fn can_stop(&self) -> bool {
-        match self.stored() {
+        self.read(false, |state| match state {
             JobState::Preparing(()) => true,
             JobState::Running(pass) => !pass.is_final(),
             JobState::Authorizing(()) | JobState::Ended(_) => false,
-        }
+        })
     }
 
     /// Whether the job is over: the helper exited or never started.
     pub fn is_ended(&self) -> bool {
-        matches!(self.stored(), JobState::Ended(_))
+        // An interrupted job is not known to be over: the helper may be writing.
+        self.read(false, |state| matches!(state, JobState::Ended(_)))
     }
 }
 
@@ -650,8 +657,32 @@ mod tests {
         job
     }
 
+    /// The job's state, in tests that never interrupt it.
+    fn state(job: &Job) -> &JobState {
+        job.read(None, Some).expect("the job was interrupted")
+    }
+
+    #[test]
+    fn a_step_that_panics_leaves_the_job_interrupted_for_good() {
+        let mut job = run(vec![Event::Authorizing, report(WRITING)]);
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            job.with_typed((), |_state| panic!("a bug in a transition"));
+        }));
+        assert!(caught.is_err());
+        // In no state: not back at `Preparing`, which would read as "nothing has started".
+        assert!(job.read(None, Some).is_none());
+        assert!(!job.is_ended());
+        assert!(!job.can_stop());
+        // No report, Stop or exit moves it again.
+        job.handle(report(Progress::Finished { ejected: true, note: None }), Instant::now());
+        job.stop();
+        assert!(!job.ctx().cancelling());
+        job.handle(exited(Ran::Exited(0)), Instant::now());
+        assert!(job.read(None, Some).is_none());
+    }
+
     fn failure(job: &Job) -> (&str, bool) {
-        match job.stored() {
+        match state(job) {
             JobState::Ended(End::Failed(f)) => (f.message(), f.touched()),
             other @ (JobState::Preparing(_) | JobState::Authorizing(_) | JobState::Running(_) | JobState::Ended(_)) => {
                 panic!("not failed: {other:?}")
@@ -667,7 +698,7 @@ mod tests {
         let job = job(&dir);
         assert_eq!(job.ctx().drive().serial, "4C53");
         assert_eq!(job.ctx().image(), "sekka.iso");
-        assert!(matches!(job.stored(), JobState::Preparing(())));
+        assert!(matches!(state(&job), JobState::Preparing(())));
     }
 
     #[test]
@@ -723,7 +754,7 @@ mod tests {
             report(Progress::Finished { ejected: true, note: None }),
             exited(Ran::Failed("the helper was killed".into())),
         ]);
-        assert!(matches!(job.stored(), JobState::Ended(End::Finished { ejected: true, .. })));
+        assert!(matches!(state(&job), JobState::Ended(End::Finished { ejected: true, .. })));
         let job = run(vec![
             Event::Authorizing,
             report(Progress::Preparing),
@@ -742,7 +773,7 @@ mod tests {
         let job = run(vec![Event::Authorizing, exited(Ran::Exited(2))]);
         assert_eq!(failure(&job), ("The helper stopped (code 2) without saying why.", false));
         let job = run(vec![Event::Authorizing, exited(Ran::Declined)]);
-        assert!(matches!(job.stored(), JobState::Ended(End::Declined)));
+        assert!(matches!(state(&job), JobState::Ended(End::Declined)));
     }
 
     #[test]
@@ -768,11 +799,11 @@ mod tests {
         let mut job = run(vec![Event::Authorizing]);
         job.handle(report(Progress::Writing { done: 8, total: 100 }), t0);
         job.handle(report(Progress::Writing { done: 50, total: 100 }), t0 + Duration::from_secs(1));
-        let JobState::Running(pass) = job.stored() else { panic!() };
+        let JobState::Running(pass) = state(&job) else { panic!() };
         assert_eq!(pass.from(), Some((8, t0)));
         let t1 = t0 + Duration::from_secs(2);
         job.handle(report(Progress::Verifying { done: 8, total: 100 }), t1);
-        let JobState::Running(pass) = job.stored() else { panic!() };
+        let JobState::Running(pass) = state(&job) else { panic!() };
         assert_eq!(pass.from(), Some((8, t1)));
     }
 

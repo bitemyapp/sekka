@@ -55,7 +55,7 @@ fn list_and_choose(k: &mut Kakehashi, drive: Drive) {
 }
 
 fn failure(k: &Kakehashi) -> (String, bool) {
-    match k.job.as_ref().map(|j| j.stored()) {
+    match k.job.as_ref().and_then(|j| j.read(None, Some)) {
         Some(JobState::Ended(End::Failed(f))) => (f.message().to_owned(), f.touched()),
         other => panic!("the job did not end as Failed: {other:?}"),
     }

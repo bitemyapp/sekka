@@ -19,9 +19,12 @@
 //! 4. The hottest event is routed first.
 //! 5. The typed transitions are the only way to change a state: fields stay
 //!    private, and code outside the machine's module reaches the typed states
-//!    only through `with_typed`. A step that must end in a commit or a restore
-//!    is a consuming method, with [`Unsettled`] running the restore on the
-//!    paths the types can't close (an early return, a panic).
+//!    only through `with_typed`. A transition that panics part-way leaves the
+//!    machine interrupted, in no state: `with_typed` and `read` take what it
+//!    answers from then on, so no caller forgets that case. A step that must
+//!    end in a commit or a restore is a consuming method, with [`Unsettled`]
+//!    running the restore on the paths the types can't close (an early
+//!    return, a panic).
 //!
 //! Everything here is `#[inline]` or generic, so a program compiles only the
 //! parts it uses.

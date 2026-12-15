@@ -930,8 +930,12 @@ impl Kakehashi {
                     )
                 })
         };
-        match job.stored() {
-            JobState::Preparing(()) => {
+        // The arms draw, so the two answers can't be two values: the choice is
+        // rebuilt as an `Option`, and both of its arms are written out.
+        match job.read(None, Some) {
+            // A step of the job panicked part-way: nothing knows where the write got to.
+            None => s = s.child(failed("Kakehashi lost track of this write.", true)),
+            Some(JobState::Preparing(())) => {
                 s = s.child(
                     h_flex()
                         .gap_2()
@@ -939,7 +943,7 @@ impl Kakehashi {
                         .child(div().text_sm().child("Preparing and checking the image…")),
                 )
             }
-            JobState::Authorizing(()) => {
+            Some(JobState::Authorizing(())) => {
                 s = s.child(
                     h_flex()
                         .gap_2()
@@ -947,12 +951,12 @@ impl Kakehashi {
                         .child(div().text_sm().child("Waiting for an administrator's permission…")),
                 )
             }
-            JobState::Ended(End::Declined) => {
+            Some(JobState::Ended(End::Declined)) => {
                 s = s.child(div().text_sm().child("Permission wasn't given, so nothing was written."))
             }
-            JobState::Ended(End::Finished { ejected, note }) => s = s.child(finished(*ejected, note)),
-            JobState::Ended(End::Failed(failure)) => s = s.child(failed(failure.message(), failure.touched())),
-            JobState::Running(pass) => match pass.last() {
+            Some(JobState::Ended(End::Finished { ejected, note })) => s = s.child(finished(*ejected, note)),
+            Some(JobState::Ended(End::Failed(failure))) => s = s.child(failed(failure.message(), failure.touched())),
+            Some(JobState::Running(pass)) => match pass.last() {
                 Progress::Preparing => {
                     s = s.child(h_flex().gap_2().child(Spinner::new().small()).child(div().text_sm().child(
                         if cfg!(target_os = "macos") {

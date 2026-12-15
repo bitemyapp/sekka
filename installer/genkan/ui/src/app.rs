@@ -815,14 +815,16 @@ impl Genkan {
 
     /// The review worker is checking the settings and starting the helper.
     pub fn reviewing(&self) -> bool {
-        matches!(self.flow.stored(), FlowState::Checking(()))
+        self.flow
+            .read(false, |state| matches!(state, FlowState::Checking(())))
     }
 
     /// The person confirmed and the helper hasn't finished: the window stays
-    /// open.
+    /// open. A review interrupted by a panic counts too: nothing knows
+    /// whether its helper is erasing the disk.
     #[deny(clippy::wildcard_enum_match_arm)]
     pub fn installing(&self) -> bool {
-        match self.flow.stored() {
+        self.flow.read(true, |state| match state {
             FlowState::Queued(_) | FlowState::Installing(_) => true,
             FlowState::Failed(failure) => failure.helper_running(),
             FlowState::Editing(())
@@ -831,48 +833,52 @@ impl Genkan {
             | FlowState::Ready(_)
             | FlowState::Unprepared(_)
             | FlowState::Installed(()) => false,
-        }
+        })
     }
 
     pub fn completed(&self) -> bool {
-        matches!(self.flow.stored(), FlowState::Installed(()))
+        self.flow
+            .read(false, |state| matches!(state, FlowState::Installed(())))
     }
 
     pub fn failed(&self) -> bool {
-        matches!(self.flow.stored(), FlowState::Failed(_))
+        self.flow
+            .read(false, |state| matches!(state, FlowState::Failed(_)))
     }
 
     /// The helper has prepared, and waits for the confirmation.
     pub fn prepared(&self) -> bool {
-        matches!(self.flow.stored(), FlowState::Ready(_))
+        self.flow
+            .read(false, |state| matches!(state, FlowState::Ready(_)))
     }
 
     /// The plan on the Review page.
     pub fn review(&self) -> Option<&Review> {
-        match self.flow.stored() {
+        self.flow.read(None, |state| match state {
             FlowState::Preparing(pending) | FlowState::Queued(pending) => Some(pending.review()),
             FlowState::Ready(primed) => Some(primed.review()),
             FlowState::Unprepared(review) => Some(review.as_ref()),
             _ => None,
-        }
+        })
     }
 
     pub fn prep_state(&self) -> PrepState {
-        match self.flow.stored() {
+        // Not `Failed` for an interrupted review: that page says nothing was written.
+        self.flow.read(PrepState::Working, |state| match state {
             FlowState::Ready(_) => PrepState::Done,
             FlowState::Unprepared(_) => PrepState::Failed,
             _ => PrepState::Working,
-        }
+        })
     }
 
     /// The last step the helper reported: 0 before the first, 7 once done.
     pub fn install_step(&self) -> u8 {
-        match self.flow.stored() {
+        self.flow.read(0, |state| match state {
             FlowState::Installing(running) => running.step().unwrap_or(0),
             FlowState::Failed(failure) => failure.step().unwrap_or(0),
             FlowState::Installed(()) => 7,
             _ => 0,
-        }
+        })
     }
 
     /// Whether the installation reached the disk: the helper reported a
@@ -994,7 +1000,7 @@ impl Genkan {
     /// Leaves the review, dropping its helper, which withdraws the
     /// unconfirmed request. Nothing once the person has confirmed.
     fn withdraw(&mut self) {
-        self.flow.with_typed(|state| {
+        self.flow.with_typed((), |state| {
             let state = match state {
                 FlowAny::Preparing(preparing) => preparing.withdraw().into(),
                 FlowAny::Ready(ready) => ready.withdraw().into(),
@@ -1003,7 +1009,10 @@ impl Genkan {
             };
             (state, ())
         });
-        if matches!(self.flow.stored(), FlowState::Editing(())) {
+        if self
+            .flow
+            .read(false, |state| matches!(state, FlowState::Editing(())))
+        {
             self.review_ticket = None;
         }
     }
@@ -1732,7 +1741,12 @@ impl Genkan {
     // ---- Review -----------------------------------------------------------
 
     fn start_review(&mut self, cx: &mut Cx<Msg>) {
-        if !matches!(self.flow.stored(), FlowState::Editing(())) {
+        // Only from the pages: not from a later stage, nor once a panic has
+        // interrupted the review.
+        if !self
+            .flow
+            .read(false, |state| matches!(state, FlowState::Editing(())))
+        {
             return;
         }
         // In order, stopping at the first that fails, so the field it points
@@ -1803,14 +1817,18 @@ impl Genkan {
             git_email,
         };
         self.stop_warm(cx);
-        let ticket = self.flow.with_typed(|state| match state {
+        let started = self.flow.with_typed(None, |state| match state {
             FlowAny::Editing(editing) => {
                 let (checking, ticket) = editing.review();
-                (checking.into(), ticket)
+                (checking.into(), Some(ticket))
             }
             // Only from the pages, as the check above says.
             _ => unreachable!(),
         });
+        // An interrupted review starts nothing; the check above turned it away.
+        let Some(ticket) = started else {
+            return;
+        };
         self.review_ticket = Some(ticket);
         self.activity = Some(Activity {
             text: "Checking your settings…".into(),
@@ -1840,7 +1858,7 @@ impl Genkan {
     /// prepares, or back to the pages with what failed.
     fn reviewed(&mut self, answer: Fresh<ReviewRequest, ReviewAnswer>, cx: &mut Cx<Msg>) {
         self.activity = None;
-        let (moved, refused) = self.moved(|state| match state {
+        let (moved, refused) = self.moved(None, |state| match state {
             FlowAny::Checking(checking) => match checking.answered(answer) {
                 Ok(preparing) => (preparing.into(), None),
                 Err((editing, error)) => (editing.into(), Some(error)),
@@ -1859,7 +1877,11 @@ impl Genkan {
         if !moved {
             return;
         }
-        match self.flow.stored() {
+        // A review that moved is in a stage; an interrupted one moves nowhere.
+        let Some(stage) = self.flow.read(None, Some) else {
+            return;
+        };
+        match stage {
             FlowState::Preparing(pending) => {
                 let review = pending.review().clone();
                 self.show_review(&review);
@@ -1875,20 +1897,24 @@ impl Genkan {
     }
 
     /// Runs `transition` on the review: whether it moved to another stage,
-    /// and what the transition said. The pages follow the stage reached.
+    /// and what the transition said. The pages follow the stage reached. A
+    /// review interrupted by a panic runs no transition: it moves nowhere,
+    /// and says `interrupted`.
     fn moved<R>(
         &mut self,
+        interrupted: R,
         transition: impl for<'s> FnOnce(FlowAny<'s>) -> (FlowAny<'s>, R),
     ) -> (bool, R) {
-        let before = std::mem::discriminant(self.flow.stored());
-        let said = self.flow.with_typed(transition);
-        (std::mem::discriminant(self.flow.stored()) != before, said)
+        let stage = |flow: &Flow| flow.read(None, |state| Some(std::mem::discriminant(state)));
+        let before = stage(&self.flow);
+        let said = self.flow.with_typed(interrupted, transition);
+        (stage(&self.flow) != before, said)
     }
 
     /// A preview's sample review, with no helper behind it.
     pub(crate) fn show_sample_review(&mut self, review: Review) {
         self.show_review(&review);
-        let ticket = self.flow.with_typed(|state| match state {
+        let ticket = self.flow.with_typed(None, |state| match state {
             FlowAny::Editing(editing) => {
                 let (preparing, ticket) = editing.sample(Box::new(review));
                 (preparing.into(), Some(ticket))
@@ -1916,10 +1942,9 @@ impl Genkan {
 
     pub fn confirmation_ready(&self) -> bool {
         self.consent
-            && matches!(
-                self.flow.stored(),
-                FlowState::Preparing(_) | FlowState::Ready(_)
-            )
+            && self.flow.read(false, |state| {
+                matches!(state, FlowState::Preparing(_) | FlowState::Ready(_))
+            })
             && !self.phrase.is_empty()
             && self.erase == self.phrase
     }
@@ -1997,7 +2022,7 @@ impl Genkan {
             return;
         }
         let typed = self.erase.clone();
-        let (moved, ()) = self.moved(|state| {
+        let (moved, ()) = self.moved((), |state| {
             let state = match state {
                 FlowAny::Ready(ready) => match ready.confirm(&typed) {
                     Ok(installing) => installing.into(),
@@ -2017,7 +2042,12 @@ impl Genkan {
             };
             (state, ())
         });
-        match self.flow.stored() {
+        // An interrupted review takes no confirmation: `confirmation_ready`
+        // already turned it away.
+        let Some(stage) = self.flow.read(None, Some) else {
+            return;
+        };
+        match stage {
             FlowState::Installing(_) if moved => {
                 self.forget_secrets();
                 self.begin_install("Starting the installation…", cx);
@@ -2122,7 +2152,10 @@ impl Genkan {
             // What the helper is doing, the most frequent: the pages say it,
             // and the review stays where it is.
             Helper::Event(Event::Log { line }) => {
-                if matches!(self.flow.stored(), FlowState::Preparing(_)) {
+                if self
+                    .flow
+                    .read(false, |state| matches!(state, FlowState::Preparing(_)))
+                {
                     self.preparation.subtitle = line.clone();
                 }
                 self.append_log(&line);
@@ -2134,7 +2167,10 @@ impl Genkan {
                 }
             }
             Helper::Event(Event::Caching { read, total }) => {
-                if matches!(self.flow.stored(), FlowState::Preparing(_)) {
+                if self
+                    .flow
+                    .read(false, |state| matches!(state, FlowState::Preparing(_)))
+                {
                     self.preparation.progress = (total > 0).then(|| read as f64 / total as f64);
                     self.preparation.subtitle =
                         format!("{} of {} read into memory", size(read), size(total));
@@ -2147,21 +2183,24 @@ impl Genkan {
                 self.append_log(&format!("{stage}: {seconds:.1} s"));
             }
             Helper::Event(Event::Preparing { message }) => {
-                match self.flow.stored() {
-                    FlowState::Queued(_) => {
+                // The arms change the pages, so the choice is an `Option`,
+                // with both of its sides written out.
+                match self.flow.read(None, Some) {
+                    Some(FlowState::Queued(_)) => {
                         self.install_message = format!("Finishing preparation: {message}");
                     }
-                    FlowState::Preparing(_) => {
+                    Some(FlowState::Preparing(_)) => {
                         self.preparation.title = message.clone();
                         self.preparation.subtitle.clear();
                     }
-                    _ => {}
+                    // Another stage, or an interrupted review: the pages stay.
+                    Some(_) | None => {}
                 }
                 self.append_log(&message);
             }
             Helper::Prepared(ready) => {
                 let summary = ready.summary().clone();
-                let (moved, ()) = self.moved(|state| {
+                let (moved, ()) = self.moved((), |state| {
                     let state = match state {
                         FlowAny::Preparing(preparing) => match preparing.prepared(&said) {
                             Ok(ready) => ready.into(),
@@ -2184,7 +2223,7 @@ impl Genkan {
             }
             // A preview's sample: a running helper's comes with its proof.
             Helper::Event(Event::Prepared { summary }) => {
-                let (moved, ()) = self.moved(|state| {
+                let (moved, ()) = self.moved((), |state| {
                     let state = match state {
                         FlowAny::Preparing(preparing) => match preparing.sampled(&said) {
                             Ok(ready) => ready.into(),
@@ -2207,7 +2246,7 @@ impl Genkan {
                 self.prepped(moved, &summary, cx);
             }
             Helper::Event(Event::Progress { message, .. }) => {
-                self.moved(|state| {
+                self.moved((), |state| {
                     let state = match state {
                         FlowAny::Installing(installing) => installing.progress(&said).into(),
                         FlowAny::Editing(s) => s.into(),
@@ -2225,7 +2264,7 @@ impl Genkan {
                 self.install_message = message;
             }
             Helper::Event(Event::Complete) => {
-                let (moved, ()) = self.moved(|state| {
+                let (moved, ()) = self.moved((), |state| {
                     let state = match state {
                         FlowAny::Installing(installing) => either(installing.complete(&said)),
                         FlowAny::Editing(s) => s.into(),
@@ -2256,7 +2295,11 @@ impl Genkan {
         if !moved {
             return;
         }
-        match self.flow.stored() {
+        // A review that moved is in a stage; an interrupted one moves nowhere.
+        let Some(stage) = self.flow.read(None, Some) else {
+            return;
+        };
+        match stage {
             FlowState::Ready(_) => self.show_prepared(summary),
             FlowState::Installing(_) => {
                 self.show_prepared(summary);
@@ -2283,7 +2326,7 @@ impl Genkan {
     fn stopped(&mut self, said: &Said, why: Stop, cx: &mut Cx<Msg>) {
         let exited = matches!(why, Stop::Exited(_));
         let cancelled = matches!(why, Stop::Cancelled);
-        let (moved, ()) = self.moved(|state| {
+        let (moved, ()) = self.moved((), |state| {
             let state = match state {
                 // The helper stopped before the review opened.
                 FlowAny::Checking(checking) => either(checking.stopped(said)),
@@ -2311,7 +2354,11 @@ impl Genkan {
             Stop::Failed(message) => Some(message),
             Stop::Exited(result) => result.err(),
         };
-        match self.flow.stored() {
+        // A review that moved is in a stage; an interrupted one moves nowhere.
+        let Some(stage) = self.flow.read(None, Some) else {
+            return;
+        };
+        match stage {
             FlowState::Editing(()) => self.helper_left_early(message, cx),
             FlowState::Unprepared(_) if cancelled => self.show_unprepared(
                 "Preparation cancelled",
@@ -2764,6 +2811,27 @@ mod tests {
         let app = Genkan::with_zones(None, String::new(), None);
         assert_eq!(app.desktops, [Desktop::Aizome, Desktop::Tatami]);
         assert_eq!(app.default_choice, Some(Desktop::Aizome));
+    }
+    #[test]
+    fn a_review_interrupted_by_a_panic_keeps_the_window_open() {
+        let mut app = Genkan::with_zones(None, String::new(), None);
+        assert!(!app.installing());
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            app.flow
+                .with_typed((), |_state| panic!("a bug in a transition"));
+        }));
+        assert!(caught.is_err());
+        // Nothing knows whether a helper is erasing the disk: the window
+        // stays, the sidebar stays locked, and no stage is claimed.
+        assert!(app.installing() && app.locked());
+        assert!(!app.reviewing() && !app.completed() && !app.failed() && !app.prepared());
+        assert!(app.review().is_none());
+        assert!(matches!(app.prep_state(), PrepState::Working));
+        assert_eq!(app.install_step(), 0);
+        assert!(!app.confirmation_ready());
+        // No transition runs again.
+        app.withdraw();
+        assert!(app.installing());
     }
     #[test]
     fn steps_have_unique_names() {

@@ -72,12 +72,14 @@ aizome_typestate::machine! {
     /// module can't match it, as the check that took a failed read for one
     /// under way once matched `None` (GEN-28). It gets a [`SwapSize`], with no
     /// shortcut past its states; a `_` arm in a match on it is the one way
-    /// left to collapse them, which no type stops:
+    /// left to collapse them, which no type stops. A read whose step panicked
+    /// part-way is said like a failed one: it isn't read again, and swap
+    /// stays off.
     ///
     /// ```compile_fail,E0603,E0624
     /// use genkan::ram::{Memory, MemoryState};
     /// fn still_reading(memory: &Memory) -> bool {
-    ///     !matches!(memory.stored(), MemoryState::Known(_))
+    ///     memory.read(true, |state| !matches!(state, MemoryState::Known(_)))
     /// }
     /// ```
     ///
@@ -111,10 +113,15 @@ aizome_typestate::machine! {
     }
 }
 
+/// Why a read whose step panicked part-way gives no size, said where a
+/// failed read's error is.
+const INTERRUPTED: &str = "the read was interrupted";
+
 impl Memory {
     /// Starts the one read: its ticket, the first time.
     pub(crate) fn ask(&mut self) -> Option<Ticket<MemoryRead>> {
-        self.with_typed(|state| match state {
+        // An interrupted read isn't started again.
+        self.with_typed(None, |state| match state {
             MemoryAny::Unasked(unasked) => {
                 let (reading, ticket) = unasked.ask();
                 (reading.into(), Some(ticket))
@@ -130,7 +137,7 @@ impl Memory {
         let Ok(fresh) = self.ctx().check_answer(answer) else {
             return;
         };
-        self.with_typed(|state| match state {
+        self.with_typed((), |state| match state {
             MemoryAny::Reading(reading) => (reading.answered(fresh).into(), ()),
             other @ (MemoryAny::Unasked(_) | MemoryAny::Known(_) | MemoryAny::Unreadable(_)) => {
                 (other, ())
@@ -144,39 +151,51 @@ impl Memory {
         if !on {
             return SwapSize::Off;
         }
-        match self.stored() {
-            MemoryState::Known(info) => SwapSize::Known(memory::swap_bytes(info.total)),
-            MemoryState::Unasked(()) | MemoryState::Reading(()) => SwapSize::Reading,
-            MemoryState::Unreadable(error) => SwapSize::Unreadable(error.clone()),
-        }
+        self.read_else(
+            || SwapSize::Unreadable(INTERRUPTED.into()),
+            |state| match state {
+                MemoryState::Known(info) => SwapSize::Known(memory::swap_bytes(info.total)),
+                MemoryState::Unasked(()) | MemoryState::Reading(()) => SwapSize::Reading,
+                MemoryState::Unreadable(error) => SwapSize::Unreadable(error.clone()),
+            },
+        )
     }
 
     /// The Disk page's line about the swap partition.
     pub fn swap_note(&self) -> String {
         const ZSWAP: &str = "zswap compresses pages in RAM before they reach the disk, and hibernation can resume from it.";
-        match self.stored() {
-            MemoryState::Known(info) => format!(
-                "A {} swap partition matching installed memory. {ZSWAP}",
-                size(memory::swap_bytes(info.total))
-            ),
-            MemoryState::Unasked(()) | MemoryState::Reading(()) => {
-                format!("Matches installed memory. {ZSWAP}")
-            }
-            MemoryState::Unreadable(error) => format!(
+        let unreadable = |error: &str| {
+            format!(
                 "Installed memory could not be read ({error}), so a swap partition can't be sized and stays off."
-            ),
-        }
+            )
+        };
+        self.read_else(
+            || unreadable(INTERRUPTED),
+            |state| match state {
+                MemoryState::Known(info) => format!(
+                    "A {} swap partition matching installed memory. {ZSWAP}",
+                    size(memory::swap_bytes(info.total))
+                ),
+                MemoryState::Unasked(()) | MemoryState::Reading(()) => {
+                    format!("Matches installed memory. {ZSWAP}")
+                }
+                MemoryState::Unreadable(error) => unreadable(error),
+            },
+        )
     }
 
     /// The sidebar's line about this computer's memory.
     pub fn summary(&self) -> String {
-        match self.stored() {
-            MemoryState::Known(info) => format!("{} of memory", size(info.total)),
-            MemoryState::Unasked(()) | MemoryState::Reading(()) => {
-                "Reading installed memory…".into()
-            }
-            MemoryState::Unreadable(_) => "Installed memory unknown".into(),
-        }
+        self.read_else(
+            || "Installed memory unknown".into(),
+            |state| match state {
+                MemoryState::Known(info) => format!("{} of memory", size(info.total)),
+                MemoryState::Unasked(()) | MemoryState::Reading(()) => {
+                    "Reading installed memory…".into()
+                }
+                MemoryState::Unreadable(_) => "Installed memory unknown".into(),
+            },
+        )
     }
 }
 
@@ -196,5 +215,32 @@ impl<'s> Reading<'s> {
             Ok(info) => Read::Known(Known::enter(self.ctx, info)),
             Err(error) => Read::Unreadable(Unreadable::enter(self.ctx, error)),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_read_interrupted_by_a_panic_is_said_like_a_failed_one() {
+        let mut memory = Memory::new(Generation::new());
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            memory.with_typed((), |_state| panic!("a bug in a transition"));
+        }));
+        assert!(caught.is_err());
+        // It isn't read again, and swap stays off.
+        assert!(memory.ask().is_none());
+        assert_eq!(
+            memory.swap_size(true),
+            SwapSize::Unreadable("the read was interrupted".into())
+        );
+        assert_eq!(memory.swap_size(false), SwapSize::Off);
+        assert_eq!(memory.summary(), "Installed memory unknown");
+        assert!(
+            memory
+                .swap_note()
+                .starts_with("Installed memory could not be read (the read was interrupted)")
+        );
     }
 }

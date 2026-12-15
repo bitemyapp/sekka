@@ -181,6 +181,49 @@ wrong code failed through it and passed without it. Its macOS and Windows
 runs are the workflow's own. These are component and VM checks, with no ISO or
 physical-disk qualification.
 
+### A panic part-way through a transition, 2026-12-15
+
+- **A machine read after one of its transitions panicked said it had not
+  started.** `with_typed` moves the state out so that the transition owns
+  it, and held the machine's first state in its place meanwhile. After a
+  panic Kakehashi's job read as preparing, Genkan's review as on the pages
+  and Hako's history as idle. Nothing catches a panic around these windows
+  today, so no shipped path read a machine in that condition. Code that
+  outlives a panic would have. A machine is now interrupted from the moment
+  a transition panics, and stays so: it runs no transition again.
+- **Interruption is an argument, not a variant of the state.**
+  `read(interrupted, live)` replaces `stored()`, and
+  `with_typed(interrupted, f)` takes the same first argument: what the call
+  answers for an interrupted machine. A variant would have been left out by
+  every `matches!`, `if let` and match on a tuple, all of which
+  `clippy::wildcard_enum_match_arm` passes. A call without the argument
+  doesn't compile. What each machine answers:
+  - Kakehashi's job takes no more events, offers no Stop and isn't over. The
+    window says it lost track of the write, and counts the drive as partly
+    written.
+  - Genkan's review counts as installing, so the window stays open and the
+    sidebar locked. It claims no stage, shows no review and takes no
+    confirmation.
+  - Genkan's memory read is said like a failed one, so swap stays off, and
+    it isn't asked again.
+  - Hako's history offers nothing to undo or redo, records no new step, and
+    files a late result as stale.
+- **A `Copy` state is marked only if the transition unwinds**, through an
+  `Unsettled` guard, so the path that doesn't panic stores once, as before.
+  The wrap machine from the macro's docs was built with and without the
+  guard (x86-64, release). A transition that can't panic compiled to the
+  same instructions. One that can gained three to five instructions on the
+  unwind path and none on the other. A machine is no larger for it.
+- **What it leaves.** Six matches whose arms change the window can't give
+  two values, so they rebuild the choice with `read(None, Some)` and write
+  both sides: one in Kakehashi's window and five in Genkan's. The five
+  machines in #298 need the same change when that branch is rebased.
+
+Each machine has a test that panics inside a transition and reads the machine
+afterwards. The typestate crate's, Hako's, Kakehashi's and Genkan's tests,
+Clippy and checked-code doctests passed on `wx-workstation`. These are
+component checks: no Nix check, VM or ISO was run for this change.
+
 ## Lower severity
 
 **Kakehashi**

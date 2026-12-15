@@ -73,7 +73,7 @@ workspaces. Their Nix sources add only that directory. Everything in it is
 
 | Piece | What it gives | Used by |
 |---|---|---|
-| `machine!` | One struct per state over a borrowed context, with private fields. Also the stored state (one byte when states carry no data), the typed state and `with_typed`, whose `for<'s>` keeps a state from moving between machines. Opt-in parts: `branches`, `stored(Copy)`, `access(...)`, `new(...)`, `with_typed(...)` | Kakehashi job, Hako undo, Genkan review flow and memory read |
+| `machine!` | One struct per state over a borrowed context, with private fields. Also the stored state (one byte when states carry no data), the typed state and `with_typed`, whose `for<'s>` keeps a state from moving between machines. A transition that panics part-way leaves a machine interrupted, in no state: `with_typed` and the read-only `read` take what such a machine answers as an argument, so no caller can leave it out. Opt-in parts: `branches`, `stored(Copy)`, `access(...)`, `new(...)`, `with_typed(...)` | Kakehashi job, Hako undo, Genkan review flow and memory read |
 | `Generation`, `Ticket`, `Answer`, `Fresh` | An answer to a superseded request is dropped, and a transition can take only an answer proven fresh, with the proof bound to that answer | Genkan, Hako, Kakehashi |
 | `Reviewed<T, B>`, `Confirmed<T, B>`, `SameTarget<F>` | A destructive step acts on the target the person or record reviewed, re-identified when it acts (`confirm`, `recheck`). The brand `B` lets only the reviewing code make a review | aizome-sys (and through it Tansu), Kakehashi, Genkan, Hako; Yukimi uses `SameTarget` alone, for generations |
 | `Unsettled<T, F>` | A value spent through a named step, or by its fallback when dropped. It covers the paths types can't close, such as an early return or a panic | Yukimi, Hako |
@@ -208,6 +208,28 @@ takes a proof only the comparison makes.
     component Nix checks run it, with positive and negative lint sentinels.
     Genkan's `installing()` query names every flow state under the same deny.
   - **Still open:** an arm that names a state and hands it back unchanged.
+    The lint also sees only a `match` on the state itself. It passes a `_`
+    inside a match on a tuple, which Kakehashi's `step` is, and it passes
+    `matches!`, `if let` and `==`, which ask about one state and say nothing
+    of the rest.
+- **A transition that panics part-way** leaves a machine in neither state:
+  the one it was given went with the panic, and the one it was moving to was
+  never handed back. `with_typed` used to hold the machine's first state
+  meanwhile, so a machine read after such a panic said nothing had started.
+  **Closed:** the machine is then interrupted, for good, and runs no
+  transition again. That isn't a variant of the state, which the reads the
+  lint passes could leave out. `with_typed` and the read-only `read` take
+  what an interrupted machine answers as an argument, and a call without it
+  doesn't compile. Kakehashi's job isn't over and can't be stopped. Genkan's
+  review counts as installing, so the window stays, and its memory read is
+  said like a failed one. Hako's history offers nothing to undo or redo. A
+  `Copy` state is marked only when the transition unwinds, so the path that
+  doesn't panic stores once, as before.
+  - **Still open:** where a match's arms act on the window, they can't be
+    two values, so the choice is rebuilt with `read(None, Some)`. That is an
+    ordinary `Option`, and an `if let` can read one side of it. Nothing
+    catches a panic around these machines' windows today, so a transition's
+    panic still ends the program: this is for code that outlives one.
 - **GEN-28:** a caller could collapse the swap partition's size into
   "reading". **Closed:** it's an enum (`Off`, `Known`, `Reading`,
   `Unreadable`) with no shortcuts, so a caller must match it, and

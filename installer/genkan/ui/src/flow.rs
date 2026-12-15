@@ -126,6 +126,11 @@ impl Failure {
 aizome_typestate::machine! {
     /// The review and the installation, from the wizard's pages to the
     /// installation's outcome.
+    ///
+    /// A step that panics part-way leaves the review interrupted: no
+    /// transition runs again, and no stage is claimed. The window counts it
+    /// as installing, as nothing knows whether its helper is erasing the
+    /// disk.
     pub struct Flow over Generation<ReviewRequest> {
         /// Where the review is, with that stage's data.
         stored FlowState;
@@ -563,10 +568,10 @@ mod tests {
     #[test]
     fn a_helper_that_stops_before_the_review_opens_leaves_no_review() {
         let mut flow = Flow::new(Generation::new());
-        let ticket = flow.with_typed(|state| match state {
+        let ticket = flow.with_typed(None, |state| match state {
             FlowAny::Editing(editing) => {
                 let (checking, ticket) = editing.review();
-                (checking.into(), ticket)
+                (checking.into(), Some(ticket))
             }
             FlowAny::Checking(_)
             | FlowAny::Preparing(_)
@@ -577,9 +582,10 @@ mod tests {
             | FlowAny::Installed(_)
             | FlowAny::Failed(_) => unreachable!("a new flow starts on the pages"),
         });
+        let ticket = ticket.expect("a new flow is not interrupted");
         let exited = HelperAnswer::new(ticket, Helper::Finished(Err("pkexec failed".into())));
         let said = flow.ctx().check_answer(exited).ok().unwrap();
-        flow.with_typed(|state| match state {
+        flow.with_typed((), |state| match state {
             FlowAny::Checking(checking) => (checking.stopped(&said).ok().unwrap().into(), ()),
             other @ (FlowAny::Editing(_)
             | FlowAny::Preparing(_)
@@ -590,7 +596,10 @@ mod tests {
             | FlowAny::Installed(_)
             | FlowAny::Failed(_)) => (other, ()),
         });
-        assert!(matches!(flow.stored(), FlowState::Editing(())));
+        assert!(matches!(
+            flow.read(None, Some),
+            Some(FlowState::Editing(()))
+        ));
         let late = ReviewAnswer::new(ticket, Err("late".into()));
         assert!(flow.ctx().check_answer(late).is_err());
     }

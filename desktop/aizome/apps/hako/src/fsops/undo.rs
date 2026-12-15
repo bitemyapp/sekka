@@ -154,6 +154,10 @@ aizome_typestate::machine! {
     /// redone (or undone again), and what wasn't stays where it was, unless
     /// a second try carried out nothing either, when it's left out and the
     /// person told ([`Filed::Dropped`]).
+    ///
+    /// A step of the history that panics part-way leaves it interrupted: the
+    /// stacks may be half changed, so it offers nothing to undo or redo from
+    /// then on, and records nothing more.
     #[derive(Debug)]
     pub struct History over Stacks {
         #[derive(Debug)]
@@ -431,7 +435,8 @@ impl History {
         if step.record.is_empty() {
             return;
         }
-        self.with_typed(|s| {
+        // An interrupted history records nothing more.
+        self.with_typed((), |s| {
             let next = match s {
                 HistoryAny::Idle(s) => s.push(step).into(),
                 HistoryAny::Undoing(s) => s.push(step).into(),
@@ -441,25 +446,27 @@ impl History {
         });
     }
 
-    /// What Undo would undo, unless an undo or redo is being carried out.
+    /// What Undo would undo, unless an undo or redo is being carried out or
+    /// the history was interrupted.
     pub fn undo_label(&self) -> Option<&str> {
-        match self.stored() {
+        self.read(None, |state| match state {
             HistoryState::Idle(()) => self.ctx().undo.last().map(|h| h.step.label.as_str()),
             HistoryState::Undoing(_) | HistoryState::Redoing(_) => None,
-        }
+        })
     }
 
-    /// What Redo would redo, unless an undo or redo is being carried out.
+    /// What Redo would redo, unless an undo or redo is being carried out or
+    /// the history was interrupted.
     pub fn redo_label(&self) -> Option<&str> {
-        match self.stored() {
+        self.read(None, |state| match state {
             HistoryState::Idle(()) => self.ctx().redo.last().map(|h| h.step.label.as_str()),
             HistoryState::Undoing(_) | HistoryState::Redoing(_) => None,
-        }
+        })
     }
 
     /// Begin undoing the last step, unless an undo or redo is running.
     pub fn begin_undo(&mut self) -> Option<Inversion> {
-        self.with_typed(|s| match s {
+        self.with_typed(None, |s| match s {
             HistoryAny::Idle(s) => match s.undo() {
                 Ok((undoing, inversion)) => (undoing.into(), Some(inversion)),
                 Err(idle) => (idle.into(), None),
@@ -471,7 +478,7 @@ impl History {
     /// Begin redoing the last step undone, unless an undo or redo is
     /// running.
     pub fn begin_redo(&mut self) -> Option<Inversion> {
-        self.with_typed(|s| match s {
+        self.with_typed(None, |s| match s {
             HistoryAny::Idle(s) => match s.redo() {
                 Ok((redoing, inversion)) => (redoing.into(), Some(inversion)),
                 Err(idle) => (idle.into(), None),
@@ -508,7 +515,8 @@ impl History {
     }
 
     fn file(&mut self, inverted: Inverted) -> Filed {
-        self.with_typed(|s| match s {
+        // An interrupted history has no undo or redo in flight to file it under.
+        self.with_typed(Filed::Stale, |s| match s {
             HistoryAny::Undoing(s) => match s.check(inverted) {
                 Ok(fresh) => {
                     let (idle, filed) = s.finish(fresh);
@@ -1289,6 +1297,27 @@ mod tests {
     }
 
     #[test]
+    fn a_step_that_panics_leaves_the_history_interrupted_for_good() {
+        let t = TempDir::new("undo-interrupted");
+        let mut h = History::default();
+        let made = t.file("home/made.txt", "m");
+        h.push(step(Record::Made { paths: vec![made.clone()] }, "Made"));
+        assert_eq!(h.undo_label(), Some("Made"));
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            h.with_typed((), |_s| panic!("a bug in a transition"));
+        }));
+        assert!(caught.is_err());
+        // Nothing is offered, begun or recorded from then on.
+        assert_eq!(h.undo_label(), None);
+        assert_eq!(h.redo_label(), None);
+        assert!(h.begin_undo().is_none());
+        assert!(h.begin_redo().is_none());
+        h.push(step(Record::Made { paths: vec![made] }, "Made again"));
+        assert_eq!(h.undo_label(), None);
+        assert_eq!(h.ctx().undo.len(), 1, "the step from before the panic is all the stack holds");
+    }
+
+    #[test]
     fn redone_steps_keep_the_depth() {
         let t = TempDir::new("undo-depth");
         let tr = trash(&t);
@@ -1304,7 +1333,7 @@ mod tests {
                 failed: false,
             });
         }
-        h.with_typed(|s| match s {
+        h.with_typed((), |s| match s {
             HistoryAny::Idle(s) => {
                 s.ctx.undo = full;
                 (s.into(), ())
