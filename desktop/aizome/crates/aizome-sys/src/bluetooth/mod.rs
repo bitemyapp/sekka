@@ -13,16 +13,22 @@
 //!
 //! Needs BlueZ on the system bus (`hardware.bluetooth.enable`). With no
 //! BlueZ, [`Bluetooth::available`] is false and the snapshot is empty.
+//!
+//! [`privacy`] is bluetoothd's LE privacy, which Aizome chooses each time it
+//! starts, and which Settings changes through `aizome-bluetooth`.
 
 pub mod agent;
+pub mod privacy;
 
 pub use agent::{PairingPrompt, PairingRequest, PairingResponse, Responder};
 
 use crate::bus::{self, Bus, Event, Objects, Opts, Props, PropsExt, signals_from};
 use crate::error::{Error, Result};
+use crate::network::{Radio, RadioKind, rfkill};
 use crate::service::{Model, Stop, Task, Wake, service_handle};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use zbus::zvariant::ObjectPath;
 
 pub(crate) const BLUEZ: &str = "org.bluez";
@@ -40,6 +46,13 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 pub struct BluetoothState {
     /// BlueZ is running.
     pub available: bool,
+    /// Whether BlueZ has been looked for on the bus yet: until it has,
+    /// `available` is false because nothing is known, not because BlueZ
+    /// isn't running.
+    pub looked_up: bool,
+    /// Incremented each time `org.bluez` appears on the bus, so a fast
+    /// restart that coalesces `available` transitions is still detected.
+    pub generation: u64,
     pub adapters: Vec<Adapter>,
     /// Known and discovered devices: connected first, then paired, then by
     /// name.
@@ -98,6 +111,8 @@ pub struct Adapter {
     /// BlueZ's `PowerState`: `on`, `off`, `off-enabling`, `on-disabling`,
     /// `off-blocked` (rfkill).
     pub power_state: String,
+    /// True when a hardware radio switch (`hard=1`) blocks this adapter.
+    pub hard_blocked: bool,
     pub discoverable: bool,
     /// Seconds; 0 means forever.
     pub discoverable_timeout: u32,
@@ -250,7 +265,7 @@ impl DeviceKind {
 }
 
 /// Build the state from BlueZ's objects.
-pub(crate) fn build(objects: &Objects) -> BluetoothState {
+pub(crate) fn build(objects: &Objects, generation: u64) -> BluetoothState {
     let adapters = objects
         .with(IFACE_ADAPTER)
         .map(|(path, p)| Adapter {
@@ -262,6 +277,7 @@ pub(crate) fn build(objects: &Objects) -> BluetoothState {
             power_state: p
                 .opt_str("PowerState")
                 .unwrap_or_else(|| if p.bool("Powered") { "on".into() } else { "off".into() }),
+            hard_blocked: false,
             discoverable: p.bool("Discoverable"),
             discoverable_timeout: p.u32("DiscoverableTimeout"),
             pairable: p.bool("Pairable"),
@@ -278,7 +294,23 @@ pub(crate) fn build(objects: &Objects) -> BluetoothState {
             .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
             .then_with(|| a.address.cmp(&b.address))
     });
-    BluetoothState { available: true, adapters, devices }
+    BluetoothState { available: true, looked_up: true, generation, adapters, devices }
+}
+
+/// The kernel's Bluetooth devices. It's there once an adapter's driver has
+/// loaded Bluetooth, and bluetooth.service starts only then (its
+/// `ConditionPathIsDirectory`).
+pub const SYSFS: &str = "/sys/class/bluetooth";
+
+/// Whether the kernel has a Bluetooth controller: without one, BlueZ not
+/// running isn't a fault to restart from, the computer has no adapter.
+pub fn kernel_has_bluetooth() -> bool {
+    kernel_has_bluetooth_in(std::path::Path::new(SYSFS))
+}
+
+fn kernel_has_bluetooth_in(sysfs: &std::path::Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(sysfs) else { return false };
+    entries.flatten().any(|entry| entry.file_name().to_str().is_some_and(|name| name.starts_with("hci")))
 }
 
 fn device(path: &str, p: &Props, battery: Option<&Props>) -> Device {
@@ -311,13 +343,89 @@ fn device(path: &str, p: &Props, battery: Option<&Props>) -> Device {
     }
 }
 
+/// Single-threaded FIFO queue for adapter visibility/discovery D-Bus mutations
+/// so `stop_discovery` / `set_discoverable(false)` never overtake an earlier
+/// `start_discovery` / `set_discoverable(true)`. Dropped, it lets what's
+/// queued finish (Settings undoing discoverability as its window closes),
+/// for [`AdapterQueue::DRAIN`] at most: whoever drops it may be an app's UI
+/// thread (Chanoma leaving its pairing screen), and a BlueZ that doesn't
+/// answer would otherwise hold it for each call's whole timeout.
+struct AdapterQueue {
+    tx: Option<std::sync::mpsc::Sender<Box<dyn FnOnce() + Send>>>,
+    /// Disconnected by the worker once it has run everything sent.
+    drained: Option<std::sync::mpsc::Receiver<()>>,
+}
+
+impl AdapterQueue {
+    /// How long a drop waits for what's queued.
+    const DRAIN: Duration = Duration::from_secs(2);
+
+    fn new() -> Self {
+        let (tx, rx) = std::sync::mpsc::channel::<Box<dyn FnOnce() + Send>>();
+        let (finished, drained) = std::sync::mpsc::channel::<()>();
+        let spawned = std::thread::Builder::new().name("bluez-adapter-ops".into()).spawn(move || {
+            while let Ok(job) = rx.recv() {
+                job();
+            }
+            drop(finished);
+        });
+        match spawned {
+            Ok(_) => Self { tx: Some(tx), drained: Some(drained) },
+            Err(_) => Self::none(),
+        }
+    }
+
+    /// No worker: each call runs on a thread of its own.
+    fn none() -> Self {
+        Self { tx: None, drained: None }
+    }
+
+    fn run<T: Send + 'static>(
+        &self,
+        bus: &Option<Bus>,
+        wake: Wake,
+        work: impl FnOnce(&Bus) -> Result<T> + Send + 'static,
+    ) -> Task<T> {
+        let Some(bus) = bus.clone() else {
+            return Task::ready(Err(Error::Unavailable("BlueZ".into())));
+        };
+        let Some(tx) = self.tx.as_ref() else {
+            return bus::spawn(&Some(bus), "BlueZ", wake, work);
+        };
+        let (task, done) = Task::pending(wake);
+        let sent = tx.send(Box::new(move || done.finish(work(&bus))));
+        if sent.is_err() {
+            return Task::ready(Err(Error::Unavailable("BlueZ".into())));
+        }
+        task
+    }
+}
+
+impl Drop for AdapterQueue {
+    fn drop(&mut self) {
+        self.tx.take();
+        if let Some(drained) = self.drained.take() {
+            // Disconnected as soon as the worker is done; past the deadline
+            // it finishes on its own.
+            let _ = drained.recv_timeout(Self::DRAIN);
+        }
+    }
+}
+
 /// BlueZ: adapters and devices.
 pub struct Bluetooth {
     bus: Option<Bus>,
     model: Arc<Model<BluetoothState>>,
     stop: Stop,
     agent: agent::Worker,
-    rfkill: std::path::PathBuf,
+    adapter_ops: AdapterQueue,
+    /// `/dev/rfkill`.
+    rfkill: PathBuf,
+    /// `/sys/class/rfkill`.
+    rfkill_sysfs: PathBuf,
+    /// Shared airplane-mode record cleared when Bluetooth is explicitly turned
+    /// back on (so a subsequent Off cannot resurrect stale airplane-mode entry).
+    airplane_record: Option<PathBuf>,
 }
 
 service_handle!(Bluetooth, BluetoothState);
@@ -341,10 +449,13 @@ impl Bluetooth {
                 log::info!("aizome-sys: no system bus for BlueZ: {error}");
                 Bluetooth {
                     bus: None,
-                    model: Arc::new(Model::new(BluetoothState::default(), wake)),
+                    model: Arc::new(Model::new(BluetoothState { looked_up: true, ..BluetoothState::default() }, wake)),
                     stop: Stop::default(),
                     agent: agent::Worker::default(),
-                    rfkill: crate::network::rfkill::DEVICE.into(),
+                    adapter_ops: AdapterQueue::none(),
+                    rfkill: rfkill::DEVICE.into(),
+                    rfkill_sysfs: rfkill::SYSFS.into(),
+                    airplane_record: None,
                 }
             }
         }
@@ -357,6 +468,7 @@ impl Bluetooth {
         let mut objects = Objects::default();
         let mut present = false;
         let mut dirty = false;
+        let mut generation: u64 = 0;
         let follower_model = model.clone();
         bus::follow(
             bus.clone(),
@@ -367,6 +479,7 @@ impl Bluetooth {
             move |bus, event| match event {
                 Event::Appeared => {
                     present = true;
+                    generation = generation.wrapping_add(1);
                     objects = Objects::load(bus, BLUEZ, "/").unwrap_or_else(|error| {
                         log::warn!("aizome-sys: reading BlueZ's objects: {error}");
                         Objects::default()
@@ -376,7 +489,11 @@ impl Bluetooth {
                 Event::Vanished => {
                     present = false;
                     objects = Objects::default();
-                    follower_model.set_if_changed(BluetoothState::default());
+                    follower_model.set_if_changed(BluetoothState {
+                        looked_up: true,
+                        generation,
+                        ..BluetoothState::default()
+                    });
                 }
                 Event::Signal(msg) => {
                     let applied = objects.apply(&msg);
@@ -387,7 +504,7 @@ impl Bluetooth {
                 }
                 Event::Idle => {
                     if present && dirty {
-                        follower_model.set_if_changed(build(&objects));
+                        follower_model.set_if_changed(build(&objects, generation));
                         dirty = false;
                     }
                 }
@@ -398,19 +515,39 @@ impl Bluetooth {
             model,
             stop,
             agent: agent::Worker::default(),
-            rfkill: crate::network::rfkill::DEVICE.into(),
+            adapter_ops: AdapterQueue::new(),
+            rfkill: rfkill::DEVICE.into(),
+            rfkill_sysfs: rfkill::SYSFS.into(),
+            airplane_record: Some(crate::network::RadioPaths::default().bluetooth_off),
         }
     }
 
-    /// Use `device` instead of `/dev/rfkill` to unblock Bluetooth (tests).
-    pub fn with_rfkill_device(mut self, device: std::path::PathBuf) -> Bluetooth {
+    /// Use `device` instead of `/dev/rfkill` and `sysfs` instead of
+    /// `/sys/class/rfkill` for the radio switches (tests: switching an
+    /// adapter writes to them and never touches the host airplane-mode record).
+    pub fn with_rfkill(mut self, device: PathBuf, sysfs: PathBuf) -> Bluetooth {
         self.rfkill = device;
+        self.rfkill_sysfs = sysfs;
+        self.airplane_record = None;
+        self
+    }
+
+    /// Point Bluetooth power transitions at an explicit airplane-mode record
+    /// path (for isolated cross-service tests).
+    pub fn with_airplane_record(mut self, path: PathBuf) -> Bluetooth {
+        self.airplane_record = Some(path);
         self
     }
 
     /// Whether BlueZ is running.
     pub fn available(&self) -> bool {
         self.model.get().available
+    }
+
+    /// Whether `adapter`'s own switch or a platform Bluetooth switch is
+    /// hard-blocked (`hard=1` in `/sys/class/rfkill`).
+    pub fn is_hard_blocked(&self, adapter: &str) -> bool {
+        is_hard_blocked_in(&self.rfkill_sysfs, adapter)
     }
 
     fn task<T: Send + 'static>(&self, work: impl FnOnce(&Bus) -> Result<T> + Send + 'static) -> Task<T> {
@@ -428,27 +565,84 @@ impl Bluetooth {
         self.task(move |bus| bus.set(BLUEZ, &path, iface, name, value))
     }
 
-    /// Switch an adapter on or off. An adapter a radio switch keeps off
-    /// (`PowerState` `off-blocked`) is unblocked through `/dev/rfkill`
-    /// first, as a Bluetooth switch in the UI means.
+    /// Switch an adapter on or off, serialized through [`AdapterQueue`] so
+    /// rapid toggles never overtake each other.
+    ///
+    /// Off also soft-blocks the adapter's own radio switch through
+    /// `/dev/rfkill` (re-resolved after `Powered=false` and verified in sysfs).
+    /// BlueZ keeps no record of `Powered` and switches every unblocked adapter
+    /// on when it starts (`AutoEnable`), so blocking the controller keeps it
+    /// off across BlueZ restarts and reboots (subject to `systemd-rfkill`'s
+    /// state file and save delay). Where the switch can't be blocked the
+    /// adapter still goes off until BlueZ next starts.
+    ///
+    /// On unblocks only this adapter's own radio switch (plus any soft-blocked
+    /// platform-wide Bluetooth switch, never other independently disabled
+    /// controllers) before ensuring `Powered=true` within a bounded deadline.
     pub fn set_powered(&self, adapter: &str, on: bool) -> Task<()> {
-        let blocked = on && self.snapshot().adapter(adapter).is_some_and(Adapter::blocked);
         let adapter = adapter.to_owned();
         let device = self.rfkill.clone();
-        self.task(move |bus| {
-            if blocked {
-                crate::network::rfkill::block_type(&device, crate::network::rfkill::TYPE_BLUETOOTH, false)?;
-                // BlueZ notices the unblock and the adapter comes back first.
-                std::thread::sleep(Duration::from_millis(300));
+        let sysfs = self.rfkill_sysfs.clone();
+        let airplane_record = self.airplane_record.clone();
+        self.adapter_ops.run(&self.bus, self.model.wake(), move |bus| {
+            if !on {
+                bus.set(BLUEZ, &adapter, IFACE_ADAPTER, "Powered", false)?;
+                // Re-resolve after the D-Bus round trip: Linux accepts OP_CHANGE
+                // for an absent index without error, so verify the switch stayed
+                // soft-blocked in sysfs before treating the block as established.
+                let kept = match own_switch(&sysfs, &adapter) {
+                    Some(s) => rfkill::send(&device, &[rfkill::block_one_event(s.index, rfkill::TYPE_BLUETOOTH, true)])
+                        .and_then(|()| {
+                            if own_switch(&sysfs, &adapter).is_some_and(|after| after.soft_blocked) {
+                                Ok(())
+                            } else {
+                                Err(Error::Failed(format!("radio switch {} did not stay blocked", s.index)))
+                            }
+                        }),
+                    None => Err(Error::NotFound(format!("no radio switch for {adapter}"))),
+                };
+                if let Err(error) = kept {
+                    log::warn!("aizome-sys: {adapter} is off, but only until BlueZ next starts: {error}");
+                }
+                if let Some(record) = &airplane_record {
+                    crate::network::record_bluetooth_off_if_airplane(record, &sysfs, &adapter, Some(bus));
+                }
+                return Ok(());
             }
-            bus.set(BLUEZ, &adapter, IFACE_ADAPTER, "Powered", on)
+
+            let own = own_switch(&sysfs, &adapter);
+            if own.as_ref().is_some_and(|s| s.hard_blocked) {
+                return Err(hardware_blocked_error());
+            }
+
+            let mut unblocked = false;
+            if let Some(s) = &own
+                && s.soft_blocked
+            {
+                rfkill::send(&device, &[rfkill::block_one_event(s.index, rfkill::TYPE_BLUETOOTH, false)])?;
+                unblocked = true;
+            }
+            ensure_powered_on(bus, &adapter, &device, &sysfs, unblocked, POWER_ON_TIMEOUT)?;
+            if let Some(record) = &airplane_record {
+                crate::network::clear_airplane_record(record);
+            }
+            Ok(())
         })
     }
 
     /// Let other devices find this one (for `DiscoverableTimeout`
     /// seconds, as the adapter is set up).
     pub fn set_discoverable(&self, adapter: &str, on: bool) -> Task<()> {
-        self.set(adapter, IFACE_ADAPTER, "Discoverable", on)
+        let adapter = adapter.to_owned();
+        self.adapter_ops.run(&self.bus, self.model.wake(), move |bus| {
+            // Address BlueZ by its current unique owner so disabling
+            // discoverability during cleanup never D-Bus-activates a stopped
+            // bluetooth.service.
+            let Some(owner) = bus.owner(BLUEZ) else {
+                return if on { Err(Error::Unavailable("BlueZ".into())) } else { Ok(()) };
+            };
+            bus.set(&owner, &adapter, IFACE_ADAPTER, "Discoverable", on)
+        })
     }
 
     pub fn set_pairable(&self, adapter: &str, on: bool) -> Task<()> {
@@ -465,8 +659,9 @@ impl Bluetooth {
     /// is called or this process leaves the bus.
     pub fn start_discovery(&self, adapter: &str) -> Task<()> {
         let adapter = adapter.to_owned();
-        self.task(move |bus| {
-            match bus.call_with::<_, ()>(Opts::ACTION, BLUEZ, &adapter, IFACE_ADAPTER, "StartDiscovery", &()) {
+        self.adapter_ops.run(&self.bus, self.model.wake(), move |bus| {
+            let Some(owner) = bus.owner(BLUEZ) else { return Err(Error::Unavailable("BlueZ".into())) };
+            match bus.call_with::<_, ()>(Opts::ACTION, &owner, &adapter, IFACE_ADAPTER, "StartDiscovery", &()) {
                 Err(Error::DBus { name, .. }) if name == "org.bluez.Error.InProgress" => Ok(()),
                 other => other,
             }
@@ -475,8 +670,10 @@ impl Bluetooth {
 
     pub fn stop_discovery(&self, adapter: &str) -> Task<()> {
         let adapter = adapter.to_owned();
-        self.task(move |bus| {
-            match bus.call_with::<_, ()>(Opts::ACTION, BLUEZ, &adapter, IFACE_ADAPTER, "StopDiscovery", &()) {
+        self.adapter_ops.run(&self.bus, self.model.wake(), move |bus| {
+            // Cleanup must not D-Bus-activate a stopped bluetooth.service.
+            let Some(owner) = bus.owner(BLUEZ) else { return Ok(()) };
+            match bus.call_with::<_, ()>(Opts::ACTION, &owner, &adapter, IFACE_ADAPTER, "StopDiscovery", &()) {
                 Err(Error::DBus { name, .. }) if name == "org.bluez.Error.Failed" => Ok(()),
                 other => other,
             }
@@ -578,6 +775,181 @@ fn pair(bus: &Bus, device: &str) -> Result<()> {
     }
 }
 
+/// An adapter's own radio switch: the kernel names it after the controller
+/// (`hci0`), which is the last part of BlueZ's path for the adapter.
+fn own_switch(sysfs: &Path, adapter: &str) -> Option<Radio> {
+    let name = adapter.rsplit('/').next()?;
+    rfkill::read_sysfs_named(sysfs)
+        .into_iter()
+        .find(|(n, radio)| n == name && radio.kind == RadioKind::Bluetooth)
+        .map(|(_, radio)| radio)
+}
+
+/// Whether `adapter`'s own radio switch is hard-blocked (`hard=1`) in `sysfs`.
+/// When `adapter` has its own `hciN` switch, unrelated laptop-internal platform
+/// switches (such as `tpacpi_bluetooth_sw`) do not falsely report an external
+/// USB dongle as hard-blocked; fall back to platform Bluetooth switches only
+/// when no per-controller `hciN` switch exists.
+fn is_hard_blocked_in(sysfs: &Path, adapter: &str) -> bool {
+    let name = adapter.rsplit('/').next().unwrap_or_default();
+    let switches: Vec<(String, Radio)> =
+        rfkill::read_sysfs_named(sysfs).into_iter().filter(|(_, r)| r.kind == RadioKind::Bluetooth).collect();
+    if let Some((_, own)) = switches.iter().find(|(n, _)| n == name) {
+        return own.hard_blocked;
+    }
+    switches.iter().any(|(n, r)| !rfkill::is_hci_name(n) && r.hard_blocked)
+}
+
+fn hardware_blocked_error() -> Error {
+    Error::DBus { name: "org.bluez.Error.Blocked".into(), message: "Blocked through hardware radio switch".into() }
+}
+
+/// Only called when BlueZ itself rejected power-on with `Blocked` even after
+/// the controller's own `hciN` switch was unblocked: check non-`hciN` platform
+/// Bluetooth switches for hardware block or lift soft-blocked platform switches.
+fn try_unblock_platform_switches(device: &Path, sysfs: &Path) -> Result<bool> {
+    let platform: Vec<Radio> = rfkill::read_sysfs_named(sysfs)
+        .into_iter()
+        .filter(|(n, r)| r.kind == RadioKind::Bluetooth && !rfkill::is_hci_name(n))
+        .map(|(_, r)| r)
+        .collect();
+    if platform.iter().any(|r| r.hard_blocked) {
+        return Err(hardware_blocked_error());
+    }
+    let events: Vec<[u8; 8]> = platform
+        .iter()
+        .filter(|r| r.soft_blocked)
+        .map(|r| rfkill::block_one_event(r.index, rfkill::TYPE_BLUETOOTH, false))
+        .collect();
+    if events.is_empty() {
+        return Ok(false);
+    }
+    rfkill::send(device, &events)?;
+    Ok(true)
+}
+
+const POWER_ON_TIMEOUT: Duration = Duration::from_secs(5);
+const POWER_POLL_INTERVAL: Duration = Duration::from_millis(50);
+
+fn is_busy(err: &Error) -> bool {
+    matches!(err, Error::DBus { name, .. } if name == "org.bluez.Error.Busy")
+}
+
+fn is_blocked(err: &Error) -> bool {
+    matches!(err, Error::DBus { name, .. } if name == "org.bluez.Error.Blocked")
+}
+
+fn remaining_until(deadline: Instant) -> Result<Duration> {
+    deadline.checked_duration_since(Instant::now()).filter(|d| !d.is_zero()).ok_or(Error::Timeout)
+}
+
+fn set_powered_within(bus: &Bus, adapter: &str, deadline: Instant) -> Result<()> {
+    let timeout = remaining_until(deadline)?;
+    let value: zbus::zvariant::Value<'_> = true.into();
+    bus.call_with(
+        Opts::long(timeout),
+        BLUEZ,
+        adapter,
+        "org.freedesktop.DBus.Properties",
+        "Set",
+        &(IFACE_ADAPTER, "Powered", value),
+    )
+}
+
+fn get_prop_within<R>(bus: &Bus, adapter: &str, name: &str, deadline: Instant) -> Result<R>
+where
+    R: TryFrom<zbus::zvariant::OwnedValue>,
+    R::Error: Into<zbus::zvariant::Error>,
+{
+    let timeout = remaining_until(deadline)?;
+    let value: zbus::zvariant::OwnedValue = bus.call_with(
+        Opts { timeout, interactive: false },
+        BLUEZ,
+        adapter,
+        "org.freedesktop.DBus.Properties",
+        "Get",
+        &(IFACE_ADAPTER, name),
+    )?;
+    R::try_from(value).map_err(|e| Error::from(e.into()))
+}
+
+/// Wait within a single bounded `timeout` for `adapter` to settle on when BlueZ
+/// answers `Busy` (`off-enabling` or `on-disabling`) or `Blocked` right after
+/// rfkill unblocking. Checks `PowerState` before `Powered` so BlueZ's
+/// `(Powered=true, PowerState="on-disabling")` transition is not mistaken for
+/// success, and bounds every D-Bus call to the remaining deadline.
+fn ensure_powered_on(
+    bus: &Bus,
+    adapter: &str,
+    device: &Path,
+    sysfs: &Path,
+    mut unblocked: bool,
+    timeout: Duration,
+) -> Result<()> {
+    let deadline = Instant::now() + timeout;
+    let mut platform_checked = false;
+    let mut last_err = match set_powered_within(bus, adapter, deadline) {
+        Ok(()) => return Ok(()),
+        Err(err) if is_busy(&err) => err,
+        Err(err) if is_blocked(&err) => {
+            if !platform_checked {
+                platform_checked = true;
+                if try_unblock_platform_switches(device, sysfs)? {
+                    unblocked = true;
+                }
+            }
+            if !unblocked {
+                return Err(err);
+            }
+            err
+        }
+        Err(err) => return Err(err),
+    };
+    let mut settled_retries: u8 = 0;
+    loop {
+        if own_switch(sysfs, adapter).is_some_and(|s| s.hard_blocked) {
+            return Err(hardware_blocked_error());
+        }
+        let state: String = get_prop_within(bus, adapter, "PowerState", deadline).unwrap_or_default();
+        let powered: bool = get_prop_within(bus, adapter, "Powered", deadline)?;
+        match state.as_str() {
+            "on" => return Ok(()),
+            "off-enabling" | "on-disabling" => {}
+            "off-blocked" => {
+                if !platform_checked {
+                    platform_checked = true;
+                    if try_unblock_platform_switches(device, sysfs)? {
+                        unblocked = true;
+                    }
+                }
+                if !unblocked {
+                    return Err(last_err);
+                }
+            }
+            "" if powered => return Ok(()),
+            _ if powered => return Ok(()),
+            _ => {
+                if settled_retries >= 3 {
+                    return Err(last_err);
+                }
+                settled_retries += 1;
+                match set_powered_within(bus, adapter, deadline) {
+                    Ok(()) => return Ok(()),
+                    Err(err) if is_busy(&err) || (unblocked && is_blocked(&err)) => last_err = err,
+                    Err(err) => return Err(err),
+                }
+            }
+        }
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return Err(last_err);
+        };
+        if remaining.is_zero() {
+            return Err(last_err);
+        }
+        std::thread::sleep(POWER_POLL_INTERVAL.min(remaining));
+    }
+}
+
 fn connect(bus: &Bus, device: &str) -> Result<()> {
     match bus.call_with::<_, ()>(Opts::long(CONNECT_TIMEOUT), BLUEZ, device, IFACE_DEVICE, "Connect", &()) {
         Err(Error::DBus { name, .. }) if name == "org.bluez.Error.AlreadyConnected" => Ok(()),
@@ -593,6 +965,29 @@ mod tests {
 
     fn props(entries: Vec<(&str, OwnedValue)>) -> Props {
         entries.into_iter().map(|(k, v)| (k.to_owned(), v)).collect()
+    }
+
+    #[test]
+    fn a_dropped_queue_lets_its_calls_finish_but_waits_only_so_long() {
+        use std::time::Instant;
+        // A call BlueZ answers: done before the drop returns.
+        let queue = AdapterQueue::new();
+        let (ran, done) = std::sync::mpsc::channel();
+        let job = move || {
+            std::thread::sleep(Duration::from_millis(50));
+            let _ = ran.send(());
+        };
+        queue.tx.as_ref().unwrap().send(Box::new(job)).unwrap();
+        drop(queue);
+        assert!(done.try_recv().is_ok());
+        // One BlueZ doesn't answer: the drop returns at the deadline.
+        let queue = AdapterQueue::new();
+        let stuck = || std::thread::sleep(AdapterQueue::DRAIN * 3);
+        queue.tx.as_ref().unwrap().send(Box::new(stuck)).unwrap();
+        let dropped = Instant::now();
+        drop(queue);
+        let waited = dropped.elapsed();
+        assert!(waited >= AdapterQueue::DRAIN && waited < AdapterQueue::DRAIN * 2, "{waited:?}");
     }
 
     #[test]
@@ -634,7 +1029,7 @@ mod tests {
                 ("Paired", owned(true)),
             ]),
         );
-        let state = build(&objects);
+        let state = build(&objects, 1);
         let names: Vec<&str> = state.devices.iter().map(|d| d.name.as_str()).collect();
         assert_eq!(names, ["WH-1000XM4", "Keyboard K380", "AA-AA-AA-AA-AA-AA"]);
         assert_eq!(state.devices[0].kind, DeviceKind::Headphones);
@@ -648,6 +1043,39 @@ mod tests {
     }
 
     #[test]
+    fn hard_block_detection_matches_own_or_platform_switch_only() {
+        let dir = std::env::temp_dir().join(format!("aizome-sys-bt-hard-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mk = |idx: u32, name: &str, hard: &str| {
+            let sw = dir.join(format!("rfkill{idx}"));
+            std::fs::create_dir_all(&sw).unwrap();
+            for (k, v) in [
+                ("index", idx.to_string()),
+                ("name", name.into()),
+                ("type", "bluetooth".into()),
+                ("soft", "0".into()),
+                ("hard", hard.into()),
+            ] {
+                std::fs::write(sw.join(k), format!("{v}\n")).unwrap();
+            }
+        };
+        mk(0, "hci0", "0");
+        mk(1, "hci1", "1");
+        assert!(!is_hard_blocked_in(&dir, "/org/bluez/hci0"), "another controller's hard block must not affect hci0");
+        assert!(is_hard_blocked_in(&dir, "/org/bluez/hci1"));
+        mk(2, "tpacpi_bluetooth_sw", "1");
+        assert!(
+            !is_hard_blocked_in(&dir, "/org/bluez/hci0"),
+            "unrelated laptop-internal platform hard block must not override hci0's own unblocked switch"
+        );
+        assert!(
+            is_hard_blocked_in(&dir, "/org/bluez/hci2"),
+            "platform hard block applies when no per-controller switch exists"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn kinds_from_class_and_appearance() {
         assert_eq!(DeviceKind::of("", 0x5a020c, 0), DeviceKind::Phone);
         assert_eq!(DeviceKind::of("", 0x240404, 0), DeviceKind::Headset);
@@ -655,5 +1083,24 @@ mod tests {
         assert_eq!(DeviceKind::of("", 0, 0x03C1), DeviceKind::Keyboard);
         assert_eq!(DeviceKind::of("", 0, 0x00C0), DeviceKind::Watch);
         assert_eq!(DeviceKind::of("", 0, 0), DeviceKind::Other);
+    }
+
+    #[test]
+    fn kernel_has_bluetooth_requires_hci_entry() {
+        let dir = std::env::temp_dir().join(format!("aizome-sys-bt-sysfs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!kernel_has_bluetooth_in(&dir));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(!kernel_has_bluetooth_in(&dir), "empty /sys/class/bluetooth has no controller");
+        std::fs::create_dir_all(dir.join("hci0")).unwrap();
+        assert!(kernel_has_bluetooth_in(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn missing_bus_marks_state_looked_up() {
+        let bt = Bluetooth::from_connection(Err(Error::Unavailable("bus".into())), Wake::none());
+        let state = bt.snapshot();
+        assert!(state.looked_up && !state.available);
     }
 }

@@ -304,6 +304,8 @@ pub(crate) struct Registration {
 }
 
 pub(crate) fn register(bus: &Bus, prompt: Prompt) -> Result<Registration> {
+    let owner = bus.owner(BLUEZ).ok_or_else(|| Error::Unavailable("BlueZ".into()))?;
+    let path = ObjectPath::try_from(AGENT_PATH)?;
     let conn = bus.connection().clone();
     let agent = Agent { bus: bus.clone(), prompt, current: Mutex::new(None) };
     zbus::block_on(async {
@@ -311,16 +313,18 @@ pub(crate) fn register(bus: &Bus, prompt: Prompt) -> Result<Registration> {
         let _ = server.remove::<Agent, _>(AGENT_PATH).await;
         server.at(AGENT_PATH, agent).await
     })?;
-    crate::bus::wait_until_serving(bus, AGENT_PATH)?;
-    let path = ObjectPath::try_from(AGENT_PATH)?;
+    if let Err(error) = crate::bus::wait_until_serving(bus, AGENT_PATH) {
+        let _ = zbus::block_on(conn.object_server().remove::<Agent, _>(AGENT_PATH));
+        return Err(error);
+    }
     let registered = bus
-        .call::<_, ()>(BLUEZ, "/org/bluez", "org.bluez.AgentManager1", "RegisterAgent", &(&path, CAPABILITY))
+        .call::<_, ()>(&owner, "/org/bluez", "org.bluez.AgentManager1", "RegisterAgent", &(&path, CAPABILITY))
         .or_else(|error| match &error {
             Error::DBus { name, .. } if name == "org.bluez.Error.AlreadyExists" => Ok(()),
             _ => Err(error),
         })
         .and_then(|()| {
-            bus.call::<_, ()>(BLUEZ, "/org/bluez", "org.bluez.AgentManager1", "RequestDefaultAgent", &(&path,))
+            bus.call::<_, ()>(&owner, "/org/bluez", "org.bluez.AgentManager1", "RequestDefaultAgent", &(&path,))
         });
     if let Err(error) = registered {
         let _ = zbus::block_on(conn.object_server().remove::<Agent, _>(AGENT_PATH));
@@ -331,9 +335,11 @@ pub(crate) fn register(bus: &Bus, prompt: Prompt) -> Result<Registration> {
 
 impl Drop for Registration {
     fn drop(&mut self) {
-        if let Ok(path) = ObjectPath::try_from(AGENT_PATH) {
+        // Address BlueZ by its current unique owner so unregistering during
+        // cleanup never D-Bus-activates a stopped bluetooth.service.
+        if let (Some(owner), Ok(path)) = (self.bus.owner(BLUEZ), ObjectPath::try_from(AGENT_PATH)) {
             let _ =
-                self.bus.call::<_, ()>(BLUEZ, "/org/bluez", "org.bluez.AgentManager1", "UnregisterAgent", &(&path,));
+                self.bus.call::<_, ()>(&owner, "/org/bluez", "org.bluez.AgentManager1", "UnregisterAgent", &(&path,));
         }
         let conn = self.bus.connection().clone();
         let _ = zbus::block_on(async move { conn.object_server().remove::<Agent, _>(AGENT_PATH).await });

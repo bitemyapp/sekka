@@ -310,6 +310,7 @@ fn config(dirs: Dirs, cores: PathBuf, clock: ManualClock) -> Config {
         drives: false,
         tv: false,
         after_crash: None,
+        rfkill: Some((root.join("rfkill-device"), root.join("rfkill-sysfs"))),
     }
 }
 

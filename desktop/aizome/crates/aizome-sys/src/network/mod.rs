@@ -70,15 +70,24 @@ pub struct RadioPaths {
     /// BlueZ's adapters switched off instead): the adapters it switched off,
     /// one per line, to switch on again. Gone while it's off.
     pub fallback: PathBuf,
+    /// The Bluetooth radio switches that were off already when airplane
+    /// mode went on (their names, one per line), to leave off when it ends.
+    /// Kept across restarts, as the radios' blocks are.
+    pub bluetooth_off: PathBuf,
 }
 
 impl Default for RadioPaths {
     fn default() -> RadioPaths {
-        let runtime = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let dir = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from);
+        let runtime = dir("XDG_RUNTIME_DIR").unwrap_or_else(std::env::temp_dir);
+        let state = dir("XDG_STATE_HOME")
+            .or_else(|| dir("HOME").map(|home| home.join(".local/state")))
+            .unwrap_or_else(|| runtime.clone());
         RadioPaths {
             device: rfkill::DEVICE.into(),
             sysfs: rfkill::SYSFS.into(),
             fallback: runtime.join("aizome-airplane-mode"),
+            bluetooth_off: state.join("aizome/airplane-mode-bluetooth-off"),
         }
     }
 }
@@ -126,11 +135,187 @@ fn airplane_without_rfkill(bus: &Bus, fallback: &Path, on: bool) -> Result<()> {
     Ok(())
 }
 
-/// Whether airplane mode is on: every radio blocked, or (without rfkill)
-/// NetworkManager's Wi-Fi off since airplane mode turned it off.
-fn airplane(radios: &[Radio], fallback: &Path, wifi_enabled: bool) -> bool {
-    (!radios.is_empty() && radios.iter().all(|r| r.soft_blocked || r.hard_blocked))
-        || (!wifi_enabled && fallback.exists())
+/// Stable identity of a Bluetooth rfkill switch so restoring airplane mode
+/// keeps the right controller off even if USB controllers enumerate in a
+/// different `hciN` order across a reboot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct BtIdentity {
+    mac: Option<String>,
+    dev: Option<String>,
+    name: Option<String>,
+}
+
+impl BtIdentity {
+    fn from_switch(sw: &rfkill::SysfsRadio, bluez_addrs: &HashMap<String, String>) -> Self {
+        let mac = bluez_addrs.get(&sw.name).cloned().or_else(|| sw.address.clone());
+        let dev = sw.device_path.clone();
+        let name = (!sw.name.is_empty()).then(|| sw.name.clone());
+        Self { mac, dev, name }
+    }
+
+    fn format(&self) -> Option<String> {
+        let mut parts = Vec::new();
+        if let Some(mac) = &self.mac {
+            parts.push(format!("mac:{mac}"));
+        }
+        if let Some(dev) = &self.dev {
+            parts.push(format!("dev:{dev}"));
+        }
+        if parts.is_empty() {
+            // Only static non-hci platform switch names (e.g. `tpacpi_bluetooth_sw`)
+            // can safely match by name; bare `hciN` names can swap across re-enumeration.
+            let name = self.name.as_deref().filter(|n| !rfkill::is_hci_name(n))?;
+            parts.push(format!("name:{name}"));
+        }
+        Some(parts.join("|"))
+    }
+
+    fn parse(line: &str) -> Option<Self> {
+        let line = line.trim();
+        if line.is_empty() || line == "airplane=1" {
+            return None;
+        }
+        let mut id = Self { mac: None, dev: None, name: None };
+        if line.contains(':') {
+            for part in line.split('|') {
+                if let Some(v) = part.strip_prefix("mac:").filter(|v| !v.is_empty()) {
+                    id.mac = Some(v.to_ascii_uppercase());
+                } else if let Some(v) = part.strip_prefix("dev:").filter(|v| !v.is_empty()) {
+                    id.dev = Some(v.to_owned());
+                } else if let Some(v) = part.strip_prefix("name:").filter(|v| !v.is_empty()) {
+                    id.name = Some(v.to_owned());
+                }
+            }
+        } else {
+            // Backwards compatibility with legacy bare `hciN` records.
+            id.name = Some(line.to_owned());
+        }
+        (id.mac.is_some() || id.dev.is_some() || id.name.is_some()).then_some(id)
+    }
+
+    /// Match a saved entry against a live switch. When stable identity
+    /// (`mac` or `dev`) was recorded, never fall back to a bare `hciN` name
+    /// match against a different controller.
+    fn matches(&self, live: &Self) -> bool {
+        if let (Some(a), Some(b)) = (&self.mac, &live.mac) {
+            return a.eq_ignore_ascii_case(b);
+        }
+        if let (Some(a), Some(b)) = (&self.dev, &live.dev) {
+            return a == b;
+        }
+        if self.mac.is_none()
+            && self.dev.is_none()
+            && let (Some(a), Some(b)) = (&self.name, &live.name)
+        {
+            return a == b;
+        }
+        false
+    }
+}
+
+/// Live BlueZ adapter addresses keyed by controller basename (`hci0` -> `AA:BB:...`).
+/// Checks `bus.owner(BLUEZ)` first so reading never D-Bus-activates a stopped BlueZ.
+fn bluez_addresses(bus: Option<&Bus>) -> HashMap<String, String> {
+    let Some(bus) = bus else { return HashMap::new() };
+    let Some(owner) = bus.owner(BLUEZ) else { return HashMap::new() };
+    let Ok(objects) = Objects::load(bus, &owner, "/") else { return HashMap::new() };
+    objects
+        .with(IFACE_ADAPTER)
+        .filter_map(|(path, props)| {
+            let name = path.rsplit('/').next()?.to_owned();
+            let addr = props.str("Address").trim().to_ascii_uppercase();
+            (!name.is_empty() && !addr.is_empty()).then_some((name, addr))
+        })
+        .collect()
+}
+
+/// Write the explicit airplane-mode record atomically (header `airplane=1`
+/// plus one line per Bluetooth switch that was already soft-blocked).
+fn write_airplane_record(path: &Path, off: &[BtIdentity]) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let mut lines = Vec::with_capacity(off.len() + 1);
+    lines.push("airplane=1".to_owned());
+    for entry in off {
+        if let Some(formatted) = entry.format() {
+            lines.push(formatted);
+        }
+    }
+    let body = format!("{}\n", lines.join("\n"));
+    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+    std::fs::write(&tmp, body)?;
+    std::fs::rename(&tmp, path)
+}
+
+fn read_airplane_record(path: &Path) -> Option<Vec<BtIdentity>> {
+    let text = std::fs::read_to_string(path).ok()?;
+    Some(text.lines().filter_map(BtIdentity::parse).collect())
+}
+
+/// Process-wide lock shared by [`Network`] and [`crate::bluetooth::Bluetooth`]
+/// when reading or mutating the airplane-mode record.
+static AIRPLANE_LOCK: Mutex<()> = Mutex::new(());
+
+/// Serialize airplane-mode transitions across threads and processes (e.g.
+/// Settings and `aizome-shell`).
+fn with_airplane_lock<T>(record_path: &Path, work: impl FnOnce() -> T) -> T {
+    use std::os::fd::AsRawFd;
+    let _guard = lock(&AIRPLANE_LOCK);
+    let lock_path = record_path.with_extension("lock");
+    let _file_lock = (|| -> Option<std::fs::File> {
+        if let Some(dir) = lock_path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let file = std::fs::OpenOptions::new().create(true).write(true).truncate(false).open(&lock_path).ok()?;
+        // SAFETY: valid open fd for flock.
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+        (rc == 0).then_some(file)
+    })();
+    work()
+}
+
+/// Remove the explicit airplane-mode record when the user turns a radio back on
+/// directly (breaking out of airplane mode), so a later manual Bluetooth Off
+/// does not resurrect the stale entry record.
+pub(crate) fn clear_airplane_record(record_path: &Path) {
+    with_airplane_lock(record_path, || {
+        let _ = std::fs::remove_file(record_path);
+    });
+}
+
+/// If an explicit airplane-mode record is currently present (e.g. after an
+/// external rfkill unblock), add `adapter` to the record's off-list when the
+/// user switches that adapter off so exiting airplane mode keeps it off.
+pub(crate) fn record_bluetooth_off_if_airplane(record_path: &Path, sysfs: &Path, adapter: &str, bus: Option<&Bus>) {
+    with_airplane_lock(record_path, || {
+        let Some(mut off) = read_airplane_record(record_path) else { return };
+        let adapter_name = adapter.rsplit('/').next().unwrap_or_default();
+        let switches = rfkill::read_sysfs_detailed(sysfs);
+        let Some(sw) = switches.iter().find(|s| s.radio.kind == RadioKind::Bluetooth && s.name == adapter_name) else {
+            return;
+        };
+        let addrs = bluez_addresses(bus);
+        let id = BtIdentity::from_switch(sw, &addrs);
+        if id.format().is_some() && !off.iter().any(|existing| existing.matches(&id)) {
+            off.push(id);
+            let _ = write_airplane_record(record_path, &off);
+        }
+    });
+}
+
+/// Whether airplane mode is on: explicitly entered through rfkill (while
+/// radios remain blocked), through the no-rfkill fallback, or every radio is
+/// blocked by a hardware switch. Independent soft-blocks of Wi-Fi and
+/// Bluetooth do not manufacture airplane mode.
+fn airplane(radios: &[Radio], fallback: &Path, record: &Path, wifi_enabled: bool) -> bool {
+    if record.exists() {
+        return radios.is_empty() || radios.iter().all(|r| r.soft_blocked || r.hard_blocked);
+    }
+    if !wifi_enabled && fallback.exists() {
+        return true;
+    }
+    !radios.is_empty() && radios.iter().all(|r| r.hard_blocked)
 }
 
 /// NetworkManager: devices, Wi-Fi, VPNs.
@@ -172,11 +357,12 @@ impl Network {
             let shared = shared_radios.clone();
             let model = model.clone();
             let fallback = radios.fallback.clone();
+            let bluetooth_off = radios.bluetooth_off.clone();
             rfkill::watch(radios.device.clone(), stop.clone(), move |now| {
                 *lock(&shared) = now.clone();
                 if model.get().available {
                     model.update(|state| {
-                        state.airplane_mode = airplane(&now, &fallback, state.wifi_enabled);
+                        state.airplane_mode = airplane(&now, &fallback, &bluetooth_off, state.wifi_enabled);
                         state.radios = now;
                     });
                 }
@@ -188,6 +374,7 @@ impl Network {
             settings: HashMap::new(),
             radios: shared_radios,
             fallback: radios.fallback.clone(),
+            bluetooth_off: radios.bluetooth_off.clone(),
             model: model.clone(),
             dirty: false,
             present: false,
@@ -209,12 +396,26 @@ impl Network {
 
     /// Turn Wi-Fi on or off.
     pub fn set_wifi_enabled(&self, on: bool) -> Task<()> {
-        self.task(move |bus| bus.set(NM, NM_PATH, NM, "WirelessEnabled", on))
+        let record = self.radios.bluetooth_off.clone();
+        self.task(move |bus| {
+            bus.set(NM, NM_PATH, NM, "WirelessEnabled", on)?;
+            if on {
+                clear_airplane_record(&record);
+            }
+            Ok(())
+        })
     }
 
     /// Turn mobile broadband on or off.
     pub fn set_wwan_enabled(&self, on: bool) -> Task<()> {
-        self.task(move |bus| bus.set(NM, NM_PATH, NM, "WwanEnabled", on))
+        let record = self.radios.bluetooth_off.clone();
+        self.task(move |bus| {
+            bus.set(NM, NM_PATH, NM, "WwanEnabled", on)?;
+            if on {
+                clear_airplane_record(&record);
+            }
+            Ok(())
+        })
     }
 
     /// Turn networking as a whole on or off.
@@ -225,33 +426,136 @@ impl Network {
     /// Airplane mode: block (or unblock) every radio through rfkill; where
     /// rfkill can't be written, switch NetworkManager's Wi-Fi and mobile
     /// radios and BlueZ's adapters off instead (and those back on after).
+    ///
+    /// Bluetooth that was off already when airplane mode went on stays off
+    /// when it ends (only radios that should return are unblocked, so off
+    /// Bluetooth adapters receive no transient unblock). Repeated `false`
+    /// calls are idempotent no-ops.
     pub fn set_airplane_mode(&self, on: bool) -> Task<()> {
-        let device = self.radios.device.clone();
-        let fallback = self.radios.fallback.clone();
+        let RadioPaths { device, sysfs, fallback, bluetooth_off } = self.radios.clone();
         let wake = self.model.wake();
         let bus = self.bus.clone();
         let model = self.model.clone();
-        Task::spawn("airplane mode", &wake, move || match rfkill::block_all(&device, on) {
-            Ok(()) => {
-                // Turned off through rfkill after the fallback: what the
-                // fallback switched off comes back too.
-                if !on
-                    && fallback.exists()
-                    && let Some(bus) = &bus
-                {
-                    airplane_without_rfkill(bus, &fallback, false)?;
+        Task::spawn("airplane mode", &wake, move || {
+            with_airplane_lock(&bluetooth_off, || {
+                let sysfs_readable = std::fs::read_dir(&sysfs).is_ok();
+                let switches = rfkill::read_sysfs_detailed(&sysfs);
+                if on {
+                    // Record off Bluetooth switches BEFORE mutating rfkill so a
+                    // crash or concurrent exit cannot lose them. Preserve an
+                    // existing record if already in airplane mode with all
+                    // radios still blocked; refresh it if radios were unblocked
+                    // externally.
+                    let had_record = bluetooth_off.exists();
+                    let any_unblocked = switches.iter().any(|s| !s.radio.soft_blocked && !s.radio.hard_blocked);
+                    let (off, wrote_record) = if !had_record || any_unblocked {
+                        let addrs = bluez_addresses(bus.as_ref());
+                        let off: Vec<BtIdentity> = switches
+                            .iter()
+                            .filter(|s| s.radio.kind == RadioKind::Bluetooth && s.radio.soft_blocked)
+                            .map(|s| BtIdentity::from_switch(s, &addrs))
+                            .filter(|id| id.format().is_some())
+                            .collect();
+                        if let Err(e) = write_airplane_record(&bluetooth_off, &off) {
+                            return Err(Error::Failed(format!("could not save airplane mode state: {e}")));
+                        }
+                        (off, !had_record)
+                    } else {
+                        (read_airplane_record(&bluetooth_off).unwrap_or_default(), false)
+                    };
+                    // When no Bluetooth controller needs to stay off, use
+                    // OP_CHANGE_ALL(ALL, 1) (and OP_CHANGE_ALL(ALL, 0) on exit)
+                    // so global kernel defaults stay symmetric. When a Bluetooth
+                    // controller is already off, avoid poisoning the kernel's
+                    // global Bluetooth default (`rfkill_global_states[BT]`) so
+                    // newly attached USB Bluetooth radios are not stranded
+                    // blocked after airplane mode exits.
+                    let events: Vec<[u8; 8]> = if off.is_empty() {
+                        vec![rfkill::block_all_event(true)]
+                    } else {
+                        let mut ev: Vec<[u8; 8]> =
+                            rfkill::NON_BT_TYPES.iter().map(|&t| rfkill::block_type_event(t, true)).collect();
+                        for s in switches.iter().filter(|s| s.radio.kind == RadioKind::Bluetooth) {
+                            ev.push(rfkill::block_one_event(s.radio.index, rfkill::TYPE_BLUETOOTH, true));
+                        }
+                        ev
+                    };
+                    match rfkill::send(&device, &events) {
+                        Ok(()) => {
+                            model.update(|s| s.airplane_mode = true);
+                            Ok(())
+                        }
+                        Err(error) if rfkill::is_permission(&error) => {
+                            if wrote_record {
+                                let _ = std::fs::remove_file(&bluetooth_off);
+                            }
+                            let bus = bus.ok_or_else(|| Error::Unavailable("NetworkManager".into()))?;
+                            airplane_without_rfkill(&bus, &fallback, true)?;
+                            model.update(|s| s.airplane_mode = true);
+                            Ok(())
+                        }
+                        Err(error) => {
+                            if wrote_record {
+                                let _ = std::fs::remove_file(&bluetooth_off);
+                            }
+                            Err(error)
+                        }
+                    }
+                } else {
+                    let saved_off = read_airplane_record(&bluetooth_off);
+                    let has_fallback = fallback.exists();
+                    // Idempotent exit: if airplane mode was not explicitly
+                    // entered, do nothing so independent radio blocks stay intact.
+                    if saved_off.is_none() && !has_fallback {
+                        return Ok(());
+                    }
+                    if let Some(off) = saved_off {
+                        let events: Vec<[u8; 8]> = if off.is_empty() {
+                            vec![rfkill::block_all_event(false)]
+                        } else {
+                            if !sysfs_readable {
+                                return Err(Error::Failed(format!(
+                                    "cannot read {} to preserve off Bluetooth radios on airplane-mode exit",
+                                    sysfs.display()
+                                )));
+                            }
+                            let addrs = bluez_addresses(bus.as_ref());
+                            let mut ev: Vec<[u8; 8]> =
+                                rfkill::NON_BT_TYPES.iter().map(|&t| rfkill::block_type_event(t, false)).collect();
+                            for s in switches.iter().filter(|s| s.radio.kind == RadioKind::Bluetooth) {
+                                let id = BtIdentity::from_switch(s, &addrs);
+                                if !off.iter().any(|saved| saved.matches(&id)) {
+                                    ev.push(rfkill::block_one_event(s.radio.index, rfkill::TYPE_BLUETOOTH, false));
+                                }
+                            }
+                            ev
+                        };
+                        if !events.is_empty() {
+                            match rfkill::send(&device, &events) {
+                                Ok(()) => {}
+                                Err(error) if rfkill::is_permission(&error) => {
+                                    let bus = bus.ok_or_else(|| Error::Unavailable("NetworkManager".into()))?;
+                                    airplane_without_rfkill(&bus, &fallback, false)?;
+                                    let _ = std::fs::remove_file(&bluetooth_off);
+                                    model.update(|s| {
+                                        s.airplane_mode = airplane(&s.radios, &fallback, &bluetooth_off, s.wifi_enabled)
+                                    });
+                                    return Ok(());
+                                }
+                                Err(error) => return Err(error),
+                            }
+                        }
+                        let _ = std::fs::remove_file(&bluetooth_off);
+                    }
+                    // Turned off through rfkill after the fallback: what the
+                    // fallback switched off comes back too.
+                    if has_fallback && let Some(bus) = &bus {
+                        airplane_without_rfkill(bus, &fallback, false)?;
+                    }
+                    model.update(|s| s.airplane_mode = airplane(&s.radios, &fallback, &bluetooth_off, s.wifi_enabled));
+                    Ok(())
                 }
-                Ok(())
-            }
-            Err(error) if rfkill::is_permission(&error) => {
-                let bus = bus.ok_or_else(|| Error::Unavailable("NetworkManager".into()))?;
-                airplane_without_rfkill(&bus, &fallback, on)?;
-                // Shown at once (NetworkManager says Wi-Fi is off a moment
-                // later), so the switch doesn't spring back.
-                model.update(|s| s.airplane_mode = on || airplane(&s.radios, &fallback, s.wifi_enabled));
-                Ok(())
-            }
-            Err(error) => Err(error),
+            })
         })
     }
 
@@ -504,6 +808,8 @@ struct Follower {
     radios: Arc<Mutex<Vec<Radio>>>,
     /// Airplane mode turned on without rfkill ([`RadioPaths::fallback`]).
     fallback: PathBuf,
+    /// Explicit airplane-mode record ([`RadioPaths::bluetooth_off`]).
+    bluetooth_off: PathBuf,
     model: Arc<Model<NetworkState>>,
     dirty: bool,
     present: bool,
@@ -575,7 +881,7 @@ impl Follower {
                 if self.present && self.dirty {
                     let radios = lock(&self.radios).clone();
                     let mut state = build(&self.objects, &self.settings, &radios);
-                    state.airplane_mode |= !state.wifi_enabled && self.fallback.exists();
+                    state.airplane_mode = airplane(&radios, &self.fallback, &self.bluetooth_off, state.wifi_enabled);
                     self.model.set_if_changed(state);
                     self.dirty = false;
                 }

@@ -657,9 +657,12 @@ impl Program for Settei {
         MenuBar::standard(&self.info()).with_menu(view).with_menu(go)
     }
 
-    fn close_requested(&mut self, window: WindowKey, _cx: &mut Cx<AppMsg>) -> bool {
+    fn close_requested(&mut self, window: WindowKey, cx: &mut Cx<AppMsg>) -> bool {
         if self.sheet.is_some_and(|(_, w)| w == window) {
             self.sheet = None;
+        } else if self.started {
+            self.panes[self.current].hidden_any(cx, &mut self.shared);
+            self.started = false;
         }
         true
     }
