@@ -68,8 +68,7 @@ jobs:
       - name: Check doctest error codes
         run: |
           set -euo pipefail
-          checked=$RUNNER_TEMP/checked-rustdoc
-          cat >"$checked.rs" <<'RS'
+          cat >"$RUNNER_TEMP/checked-rustdoc.rs" <<'RS'
           use std::process::{Command, exit};
 
           fn main() {
@@ -77,20 +76,27 @@ jobs:
               exit(status.ok().and_then(|status| status.code()).unwrap_or(1));
           }
           RS
-          rustc --edition 2021 -o "$checked.exe" "$checked.rs"
-          # The wrong code must fail and the right one pass, or no
+          checked=$RUNNER_TEMP/checked-rustdoc.exe
+          rustc --edition 2021 -o "$checked" "$RUNNER_TEMP/checked-rustdoc.rs"
+          # Windows gets the path with its drive letter and one kind of
+          # slash. cygpath is asked about the whole name: asked about a name
+          # without ".exe" beside a file that has one, it adds it.
+          if command -v cygpath >/dev/null; then checked=$(cygpath -m "$checked"); fi
+          # Through cargo, as the Test step runs them: a doctest with the
+          # wrong code must fail and one with the right code pass, or no
           # compile_fail test's code is being checked.
           for code in E0308 E0425; do
+            mkdir -p "$RUNNER_TEMP/expect-$code/src"
+            printf '[package]\nname = "expect"\nversion = "0.0.0"\nedition = "2021"\n' >"$RUNNER_TEMP/expect-$code/Cargo.toml"
             # shellcheck disable=SC2016 # the backticks are the doctest's fence
-            printf '//! ```compile_fail,%s\n//! let x: u8 = missing;\n//! ```\n' "$code" >"$RUNNER_TEMP/expect_$code.rs"
+            printf '//! ```compile_fail,%s\n//! let x: u8 = missing;\n//! ```\n' "$code" >"$RUNNER_TEMP/expect-$code/src/lib.rs"
           done
-          if "$checked.exe" --test --edition 2021 "$RUNNER_TEMP/expect_E0308.rs" >/dev/null 2>&1 ||
-            ! "$checked.exe" --test --edition 2021 "$RUNNER_TEMP/expect_E0425.rs" >/dev/null 2>&1; then
-            echo "rustdoc isn't checking compile_fail error codes" >&2
+          if RUSTDOC=$checked cargo test --doc --manifest-path "$RUNNER_TEMP/expect-E0308/Cargo.toml" >/dev/null 2>&1; then
+            echo "a compile_fail doctest with the wrong error code passed" >&2
             exit 1
           fi
-          if command -v cygpath >/dev/null; then checked=$(cygpath -w "$checked"); fi
-          echo "RUSTDOC=$checked.exe" >>"$GITHUB_ENV"
+          RUSTDOC=$checked cargo test --doc --manifest-path "$RUNNER_TEMP/expect-E0425/Cargo.toml"
+          echo "RUSTDOC=$checked" >>"$GITHUB_ENV"
       - name: Test
         run: cargo test --workspace --locked
       - name: Build
