@@ -1,0 +1,51 @@
+ggml-vulkan: keep NVIDIA's scratch memory small
+
+Once a compute shader has been busy for a while, NVIDIA's Vulkan driver
+compiles it again on a thread of its own. The cooperative-matrix multiply
+(VK_NV_cooperative_matrix2) comes out needing up to 8 KiB of scratch memory
+on every lane of the card, where the first build needs little, and the driver
+keeps that much reserved until the process exits: Koe with the Base model
+grew from 368 MiB to between 1,860 and 4,930 MiB within a hundred
+dictations (RTX PRO 6000, driver 615.78.08), and to 4.4 GiB on an RTX 5090.
+The same code on CUDA doesn't grow.
+
+The scratch grows with the loop unrolled by hand in the multiply's fast path
+and with its tile size, so take neither the fast path nor the larger tiles.
+That costs Koe 7 to 11 ms a dictation: decided on purpose (koe.md).
+The extension is NVIDIA's own: other cards run other shaders, unchanged.
+
+Drop this once ggml or the driver no longer needs it. ggml still had the
+loop on 2026-12-14. To measure, see koe.md, "Memory on NVIDIA cards".
+
+diff --git a/whisper.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/whisper.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index deed505..09d4b66 100644
+--- a/whisper.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/whisper.cpp/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -6640,6 +6640,11 @@ static vk_pipeline ggml_vk_guess_matmul_pipeline(ggml_backend_vk_context * ctx,
+     VK_LOG_DEBUG("ggml_vk_guess_matmul_pipeline(" << m << ", " << n << ", " << aligned << ", " << ggml_type_name(src0_type) << ", " << ggml_type_name(src1_type) << ")");
+ 
+     if (ctx->device->coopmat2) {
++        // Sekka, decided on purpose (Koe's docs/koe.md): the small tile always. The
++        // driver's recompiled shader takes scratch memory in proportion to the
++        // tile, on every lane of the card.
++        return aligned ? mmp->a_s : mmp->s;
++
+         const uint32_t shader_core_count = ctx->device->shader_core_count;
+         const uint32_t tiles_l = CEIL_DIV(m, mmp->a_l->wg_denoms[0]) * CEIL_DIV(n, mmp->a_l->wg_denoms[1]);
+         const uint32_t tiles_m = CEIL_DIV(m, mmp->a_m->wg_denoms[0]) * CEIL_DIV(n, mmp->a_m->wg_denoms[1]);
+diff --git a/whisper.cpp/ggml/src/ggml-vulkan/vulkan-shaders/mul_mm_cm2.comp b/whisper.cpp/ggml/src/ggml-vulkan/vulkan-shaders/mul_mm_cm2.comp
+index b6614d2..0aca3f8 100644
+--- a/whisper.cpp/ggml/src/ggml-vulkan/vulkan-shaders/mul_mm_cm2.comp
++++ b/whisper.cpp/ggml/src/ggml-vulkan/vulkan-shaders/mul_mm_cm2.comp
+@@ -295,7 +295,10 @@ void main() {
+ 
+     tensorViewNV<2, false, 1, 0> tensorViewTranspose = createTensorViewNV(2, false, 1, 0);
+ 
+-#if !defined(MUL_MAT_ID)
++// Sekka, decided on purpose (Koe's docs/koe.md): left out. NVIDIA's driver
++// recompiles the loops unrolled here into gigabytes of scratch memory once the
++// shader is busy; the block after this does the same work.
++#if 0
+ 
+     const uint START_ALIGN_K = 256;
+     // For Qi_K (block size 256), unroll whole 256 element tiles.
