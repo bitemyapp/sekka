@@ -8,6 +8,10 @@ bugs can wipe the wrong disk, lose files, or leave a system that doesn't boot.
 Every tier 1 bug is fixed. For each one, the code that made the mistake no
 longer compiles, and a `compile_fail` doctest shows it.
 
+The [follow-up review](typestate-tier1/review-by-construction.md) covers
+remaining failure cases, which ones Rust could rule out and what those
+changes would cost.
+
 ## The machines and their bugs
 
 | Component | Machine | Bug | Fixed | Mistake rejected at compile time |
