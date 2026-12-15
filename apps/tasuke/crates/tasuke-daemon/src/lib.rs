@@ -11,10 +11,13 @@
 
 pub mod chime;
 pub mod client;
+pub mod fleet;
 pub mod kokoro;
 pub mod pocket;
 pub mod protocol;
+pub mod remote;
 pub mod server;
+mod stream;
 pub mod tts;
 pub mod voice;
 
@@ -23,11 +26,12 @@ pub use client::{
     DaemonClient, EventSubscription, HudInstanceLock, acquire_hud_lock, format_daemon_error, hud_pid_path,
     restart_daemon_service, running_hud_pid, start_daemon_service, stop_daemon_service, stop_running_hud,
 };
+pub use fleet::{DaemonFleetBridge, Fleet, MachineInfo};
 pub use kokoro::{KOKORO_VOICES, resolve_speaker};
 pub use pocket::POCKET_VOICES;
 pub use protocol::{
-    DaemonEvent, DaemonStatus, PROTOCOL_VERSION, Request, Response, ResponseData, SessionSummary, TranscriptEntry,
-    TtsEngineStatus, TurnOverrides, TurnSource,
+    DaemonEvent, DaemonStatus, NodeCapabilities, PROTOCOL_VERSION, RemoteToolResult, Request, Response, ResponseData,
+    SessionSummary, TranscriptEntry, TtsEngineStatus, TurnOverrides, TurnSource,
 };
 pub use server::{DaemonConfig, DaemonHandle, default_socket_path};
 pub use tts::{

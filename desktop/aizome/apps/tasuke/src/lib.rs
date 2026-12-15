@@ -7,6 +7,8 @@
 pub mod agent;
 pub mod app;
 pub mod approval;
+pub mod attachments;
+mod build_info;
 pub mod compare;
 pub mod diff;
 pub mod fixture;

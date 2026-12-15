@@ -74,5 +74,18 @@ fn a_turn_runs_on_the_agent_and_its_events_reach_the_window() {
     assert!(!h.program().loading);
     let saved = std::fs::read_dir(data.join("tasuke/sessions")).unwrap().count();
     assert!(saved >= 1, "the conversation is saved");
+    // The user edited config.toml while the window was open. A failed
+    // choice must leave both the displayed model and the file untouched.
+    let path = config.join("tasuke/config.toml");
+    let broken = "[model";
+    std::fs::write(&path, broken).unwrap();
+    h.program_mut().models.installs.insert(ModelId::new("gemma-4-31b"), tasuke_window::models::Install::Installed);
+    h.send(Msg::ModelPickerOpen);
+    h.send(Msg::ModelPickerQuery("gemma-4-31b".into()));
+    h.send(Msg::ModelPickerSubmit);
+    assert!(h.texts(h.window()).iter().any(|t| t.contains("Refusing to overwrite malformed")));
+    assert_eq!(h.program().chip.name, "Gemma 4 12B");
+    assert!(h.program().models.recent_models.is_empty());
+    assert_eq!(std::fs::read_to_string(path).unwrap(), broken);
     let _ = std::fs::remove_dir_all(&root);
 }

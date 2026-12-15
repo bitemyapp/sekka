@@ -63,8 +63,7 @@ fn compare_details_in_night_and_day() {
     }
 }
 
-/// Models with a Claude account connected and its model in use, scrolled to
-/// the accounts.
+/// The Cloud tab with a Claude account connected and its model in use.
 #[test]
 fn cloud_accounts_in_night_and_day() {
     for (theme, theme_name) in THEMES {
@@ -72,8 +71,7 @@ fn cloud_accounts_in_night_and_day() {
         let mut h = Harness::with(app, Appearance { theme, ..Appearance::default() }, false);
         let w = h.window();
         h.send(tasuke_window::app::Msg::Show(tasuke_window::app::Page::Models));
-        h.scroll(w, aizome_kit::layout::Point::new(1166.0, 400.0), aizome_kit::layout::Vec2::new(0.0, 8000.0));
-        h.settle(Duration::from_millis(500), |_| false);
+        h.send(tasuke_window::app::Msg::BrowseModels(None));
         assert_golden(&mut h, w, format!("tests/snapshots/models-accounts-{theme_name}.png"), 1.0);
     }
 }
@@ -208,8 +206,7 @@ fn a_prompt_of_ones_own_in_night_and_day() {
     }
 }
 
-/// The composer of the conversation voice goes on in: all its controls in
-/// the reading column's width.
+/// Voice target in the conversation header.
 #[test]
 fn composer_with_voice_target_in_night_and_day() {
     use tasuke_window::app::{Msg, Page};
@@ -275,19 +272,17 @@ fn voice_overlay_in_night_and_day() {
     }
 }
 
-/// What the composer's two controls open, over a conversation with a command
+/// What the composer's reach control opens, over a conversation with a command
 /// waiting.
 #[test]
 fn composer_menus_in_night_and_day() {
     use tasuke_window::app::{ComposerMenu, Msg};
     for (theme, theme_name) in THEMES {
-        for (menu, name) in [(ComposerMenu::Mode, "mode"), (ComposerMenu::Reach, "reach")] {
-            let app = Tasuke::fixture("diagnose").expect("diagnose fixture");
-            let mut h = Harness::with(app, Appearance { theme, ..Appearance::default() }, false);
-            let w = h.window();
-            h.send(Msg::ComposerMenu(Some(menu)));
-            assert_golden(&mut h, w, format!("tests/snapshots/composer-{name}-{theme_name}.png"), 1.0);
-        }
+        let app = Tasuke::fixture("diagnose").expect("diagnose fixture");
+        let mut h = Harness::with(app, Appearance { theme, ..Appearance::default() }, false);
+        let w = h.window();
+        h.send(Msg::ComposerMenu(Some(ComposerMenu::Reach)));
+        assert_golden(&mut h, w, format!("tests/snapshots/composer-reach-{theme_name}.png"), 1.0);
     }
 }
 
@@ -335,5 +330,95 @@ fn project_picker_in_night_and_day() {
         let w = h.window();
         h.send(Msg::ProjectPickerOpen(ProjectPickerTarget::Conversation(cid)));
         assert_golden(&mut h, w, format!("tests/snapshots/project-picker-{theme_name}.png"), 1.0);
+    }
+}
+
+#[test]
+fn composer_panels_in_night_and_day() {
+    use tasuke_window::app::{Msg, Page};
+    for (theme, name) in THEMES {
+        let app = Tasuke::fixture("cloud-home").unwrap();
+        let mut h = Harness::with(app, Appearance { theme, ..Appearance::default() }, false);
+        let w = h.window();
+        let Page::Conversation(id) = h.program().page else { panic!() };
+        h.send(Msg::ModelPickerOpen);
+        assert_golden(&mut h, w, format!("tests/snapshots/model-picker-{name}.png"), 1.0);
+        h.send(Msg::ComposerPanelClose);
+        h.send(Msg::CommandMode(id, 3));
+        h.send(Msg::ScreenVision(id, true));
+        h.send(Msg::Clipboard(id, true));
+        h.send(Msg::PermissionsOpen(id));
+        assert_golden(&mut h, w, format!("tests/snapshots/permissions-picker-{name}.png"), 1.0);
+    }
+}
+
+#[test]
+fn compact_composer_in_night_and_day() {
+    use tasuke_window::app::{Msg, Page};
+    for (theme, name) in THEMES {
+        let app = Tasuke::fixture("cloud-home").unwrap();
+        let mut h = Harness::with(app, Appearance { theme, ..Appearance::default() }, false);
+        let w = h.window();
+        h.resize(w, aizome_kit::Size::new(760.0, 520.0));
+        let Page::Conversation(id) = h.program().page else { panic!() };
+        h.send(Msg::CommandMode(id, 3));
+        h.send(Msg::ScreenVision(id, true));
+        h.send(Msg::Clipboard(id, true));
+        h.send(Msg::Desktop(id, true));
+        h.send(Msg::Edit(id, aizome_kit::EditorAction::Insert("Review this patch".into())));
+        assert_golden(&mut h, w, format!("tests/snapshots/compact-composer-{name}.png"), 1.0);
+    }
+}
+
+mod common;
+
+#[test]
+fn project_threads_in_night_and_day() {
+    use tasuke_window::app::Msg;
+    for (theme, name) in THEMES {
+        let app = common::project_threads();
+        let mut h = Harness::with(app, Appearance { theme, ..Appearance::default() }, false);
+        let w = h.window();
+        h.settle(Duration::from_secs(10), |t| t.thumbs.values().all(|t| !matches!(t, Thumb::Loading)));
+        h.send(Msg::ToggleProjectGroup("docs".into()));
+        assert_golden(&mut h, w, format!("tests/snapshots/project-threads-{name}.png"), 1.0);
+        let tasuke_window::app::Page::Conversation(id) = h.program().page else { unreachable!() };
+        h.send(Msg::VoicePinConversation(id));
+        h.resize(w, aizome_kit::Size::new(760.0, 520.0));
+        assert_golden(&mut h, w, format!("tests/snapshots/compact-project-{name}.png"), 1.0);
+    }
+}
+
+/// Remote conversation on `sekka-5090` waiting on a streamed command approval card.
+#[test]
+fn remote_conversation_in_night_and_day() {
+    use tasuke_window::app::{Msg, Page};
+    for (theme, name) in THEMES {
+        let app = Tasuke::fixture("machines").expect("machines fixture");
+        let rem_id = app
+            .conversations
+            .iter()
+            .find(|c| c.remote_machine() == Some("sekka-5090") && c.needs_you())
+            .expect("waiting remote conversation")
+            .id;
+        let mut h = Harness::with(app, Appearance { theme, ..Appearance::default() }, false);
+        let w = h.window();
+        h.send(Msg::Show(Page::Conversation(rem_id)));
+        assert_golden(&mut h, w, format!("tests/snapshots/remote-conversation-{name}.png"), 1.0);
+    }
+}
+
+/// Composer inline Machines picker open over an empty local conversation.
+#[test]
+fn composer_machine_picker_in_night_and_day() {
+    use tasuke_window::app::{Msg, Page};
+    for (theme, name) in THEMES {
+        let app = Tasuke::fixture("machines").expect("machines fixture");
+        let mut h = Harness::with(app, Appearance { theme, ..Appearance::default() }, false);
+        let w = h.window();
+        h.send(Msg::NewConversation);
+        let Page::Conversation(id) = h.program().page else { panic!("expected conversation") };
+        h.send(Msg::MachinePickerOpen(id));
+        assert_golden(&mut h, w, format!("tests/snapshots/machine-picker-{name}.png"), 1.0);
     }
 }

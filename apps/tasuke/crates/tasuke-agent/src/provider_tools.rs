@@ -21,12 +21,7 @@ pub(crate) struct AnthropicBuiltins {
     pub betas: Vec<&'static str>,
 }
 
-/// Whether `model` supports Claude 4.6+ / 5+ server tool versions (`20260120` / `20260209`).
-pub(crate) fn anthropic_supports_2026_tools(model: &str) -> bool {
-    let tail = model.trim_start_matches("claude-");
-    ["opus-4-6", "opus-4-7", "opus-4-8", "sonnet-4-6"].iter().any(|m| tail.starts_with(m))
-        || tail.split('-').nth(1).and_then(|v| v.parse::<u32>().ok()).is_some_and(|major| major >= 5)
-}
+pub(crate) use tasuke_models::tools_config::anthropic_supports_2026_tools;
 
 /// Build OpenAI Responses API built-in tool objects and corresponding `include`
 /// fields for stateless (`store: false`) multi-turn replay.

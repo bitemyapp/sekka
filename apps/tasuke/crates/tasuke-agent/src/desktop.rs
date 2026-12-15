@@ -130,6 +130,10 @@ impl<'a> Desktop<'a> {
         self.options
     }
 
+    pub(crate) fn shots_dir(&self) -> &Path {
+        &self.shots
+    }
+
     pub(crate) fn with_turn(mut self, turn: u32) -> Desktop<'a> {
         self.turn = turn.max(1);
         self

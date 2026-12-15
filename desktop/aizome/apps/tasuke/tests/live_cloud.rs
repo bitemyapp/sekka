@@ -22,7 +22,7 @@ use aizome_kit::EditorAction;
 use aizome_kit::testing::Harness;
 use aizome_kit::theme::Appearance;
 use tasuke_models::{CloudModelRef, CloudProvider};
-use tasuke_window::app::{Account, ConnectStep, ModelState, Msg, Page, Tasuke};
+use tasuke_window::app::{Account, ConnectStep, ModelChoice, ModelState, Msg, Page, Tasuke};
 use tasuke_window::prompt::Act as Prompt;
 use tasuke_window::transcript::Body;
 
@@ -205,6 +205,12 @@ fn a_claude_account_is_connected_timed_used_and_disconnected() {
         "{:?}",
         c.transcript.items
     );
+    let model = ModelChoice::Cloud(sonnet.clone());
+    assert_eq!(c.latest_model(), Some(&model));
+    let saved = c.session.as_ref().unwrap().transcript().unwrap();
+    let replay = tasuke_window::live::replay(saved, 0);
+    assert_eq!(replay.model.as_ref(), Some(&model));
+    assert!(replay.items.iter().any(|i| matches!(&i.body, Body::Answer(a) if a.model.as_ref() == Some(&model))));
     let asked: Vec<String> = seen.lock().unwrap().clone();
     assert!(asked.iter().filter(|l| l.starts_with("POST /v1/messages")).count() >= 2, "timed and asked: {asked:?}");
 

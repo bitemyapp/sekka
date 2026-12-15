@@ -18,6 +18,7 @@ use serde_json::Value;
 pub enum Event {
     TurnStarted {
         turn: u32,
+        model: Option<crate::app::ModelChoice>,
     },
     ReasoningDelta {
         text: String,
@@ -47,6 +48,7 @@ pub enum Event {
         reason: FinishReason,
         usage: Usage,
         decode_tps: Option<f32>,
+        resolved_model: Option<String>,
     },
     Error {
         text: String,
@@ -229,6 +231,15 @@ impl ToolCall {
                 kind: Kind::Command,
                 ..d(Icon::SquareTerminal, "Running", "Ran", self.arg("command").unwrap_or("").to_owned(), true)
             },
+            "acp_tool" => {
+                let title = self.arg("title").unwrap_or("Antigravity action");
+                let detail = self.arg("detail").unwrap_or("");
+                let target = if detail.is_empty() { title.to_owned() } else { format!("{title}: {detail}") };
+                Described {
+                    kind: Kind::Other,
+                    ..d(Icon::Cloud, "Running (ACP)", "Ran (ACP)", target, !detail.is_empty())
+                }
+            }
             "run_as_root" => Described {
                 kind: Kind::RootCommand,
                 ..d(
@@ -422,6 +433,72 @@ impl ToolCall {
                     ..d(Icon::Plug, "Calling MCP tool", "Called MCP tool", format!("{srv}/{tool}"), true)
                 }
             }
+            "list_machines" => d(
+                Icon::HardDrive,
+                "Listing fleet machines",
+                "Listed fleet machines",
+                String::new(),
+                false,
+            ),
+            "machine_run" => {
+                let machine = self.arg("machine").unwrap_or("machine");
+                let command = self.arg("command").unwrap_or("");
+                Described {
+                    kind: Kind::Command,
+                    ..d(Icon::SquareTerminal, "Running", "Ran", format!("[{machine}] {command}"), true)
+                }
+            }
+            "machine_read_file" => {
+                let machine = self.arg("machine").unwrap_or("machine");
+                let path = self.arg("path").unwrap_or("");
+                d(Icon::FileText, "Reading", "Read", format!("[{machine}] {path}"), true)
+            }
+            "machine_write_file" => {
+                let machine = self.arg("machine").unwrap_or("machine");
+                let path = self.arg("path").unwrap_or("");
+                let label = format!("[{machine}] {path}");
+                let diff = self
+                    .arg("diff")
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| crate::diff::unified("", self.arg("content").unwrap_or("")));
+                Described {
+                    kind: Kind::FileChange { path: label.clone(), diff },
+                    ..d(Icon::Pencil, "Writing", "Wrote", label, true)
+                }
+            }
+            "machine_edit_file" => {
+                let machine = self.arg("machine").unwrap_or("machine");
+                let path = self.arg("path").unwrap_or("");
+                let label = format!("[{machine}] {path}");
+                let diff = self
+                    .arg("diff")
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| {
+                        crate::diff::unified(self.arg("old").unwrap_or(""), self.arg("new").unwrap_or(""))
+                    });
+                Described {
+                    kind: Kind::FileChange { path: label.clone(), diff },
+                    ..d(Icon::Pencil, "Changing", "Changed", label, true)
+                }
+            }
+            "machine_dispatch" => {
+                let machine = self.arg("machine").unwrap_or("machine");
+                let req = self.arg("request").unwrap_or("");
+                Described {
+                    kind: Kind::Command,
+                    ..d(Icon::Cloud, "Dispatching to", "Dispatched to", format!("[{machine}] {req}"), false)
+                }
+            }
+            "machine_session" => {
+                let machine = self.arg("machine").unwrap_or("machine");
+                let target = match self.arg("session_id").filter(|s| !s.is_empty()) {
+                    Some(sid) => format!("[{machine}] {sid}"),
+                    None => format!("[{machine}] sessions"),
+                };
+                d(Icon::LayoutList, "Inspecting", "Inspected", target, false)
+            }
             // A call the agent couldn't read: the tool it named.
             "invalid" => {
                 d(Icon::CircleAlert, "Trying", "Couldn’t use", self.arg("name").unwrap_or("a tool").to_owned(), true)
@@ -447,6 +524,10 @@ impl ToolCall {
                     | "read_clipboard"
                     | "list_windows"
                     | "ui_elements"
+                    | "list_machines"
+                    | "machine_run"
+                    | "machine_read_file"
+                    | "machine_session"
             )
     }
 }
@@ -475,5 +556,22 @@ mod tests {
         assert!(diff.contains("-a = 1") && diff.contains("+a = 2"), "{diff}");
         // A tool the window doesn't know still shows, by its name.
         assert_eq!(ToolCall::new("frobnicate", json!({})).describe().target, "frobnicate");
+
+        let mrun = ToolCall::new(
+            "machine_run",
+            json!({"machine": "mini8600", "command": "uptime", "purpose": "check"}),
+        )
+        .describe();
+        assert_eq!(mrun.kind, Kind::Command);
+        assert_eq!(mrun.target, "[mini8600] uptime");
+
+        let medit = ToolCall::new(
+            "machine_edit_file",
+            json!({"machine": "sekka-5090", "path": "/etc/hosts", "old": "a", "new": "b", "diff": "-a\n+b\n"}),
+        )
+        .describe();
+        let Kind::FileChange { path, diff } = medit.kind else { panic!() };
+        assert_eq!(path, "[sekka-5090] /etc/hosts");
+        assert_eq!(diff, "-a\n+b\n");
     }
 }

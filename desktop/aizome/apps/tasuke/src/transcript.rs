@@ -12,6 +12,7 @@ use std::sync::Arc;
 
 use crate::agent::{Approval, Described, Event, FinishReason, Level, Outcome, ToolCall, ToolOutput};
 use crate::approval::Gate;
+use crate::attachments::Attachment;
 use crate::markdown::{self, Doc};
 
 /// Milliseconds since the Unix epoch.
@@ -28,6 +29,7 @@ pub struct Item {
 pub enum Body {
     User {
         text: String,
+        attachments: Vec<Attachment>,
         at: Millis,
     },
     Answer(Answer),
@@ -47,6 +49,7 @@ pub enum Body {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Answer {
+    pub model: Option<crate::app::ModelChoice>,
     pub text: String,
     pub doc: Arc<Doc>,
     /// Still being written.
@@ -135,6 +138,9 @@ impl ToolState {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Transcript {
     pub items: Vec<Item>,
+    /// Identity from this turn's events. Legacy sessions can lack it.
+    pub model: Option<crate::app::ModelChoice>,
+    turn_start: usize,
     /// A turn is under way.
     pub busy: bool,
     /// The last finished turn's decode speed, in tokens a second.
@@ -167,9 +173,15 @@ impl Transcript {
 
     /// The person's message, as it's sent.
     pub fn user(&mut self, text: &str, at: Millis) {
+        self.user_with_attachments(text, Vec::new(), at);
+    }
+
+    /// The person's message with optional photo/file attachments.
+    pub fn user_with_attachments(&mut self, text: &str, attachments: Vec<Attachment>, at: Millis) {
         self.end_reasoning(at);
         self.close_answer();
-        self.push(Body::User { text: text.to_owned(), at });
+        self.model = None;
+        self.push(Body::User { text: text.to_owned(), attachments, at });
         self.revision += 1;
     }
 
@@ -177,6 +189,14 @@ impl Transcript {
     pub fn last_prompt(&self) -> Option<&str> {
         self.items.iter().rev().find_map(|i| match &i.body {
             Body::User { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+    }
+
+    /// The person's last message and its attachments: what Retry sends again.
+    pub fn last_user(&self) -> Option<(&str, &[Attachment])> {
+        self.items.iter().rev().find_map(|i| match &i.body {
+            Body::User { text, attachments, .. } => Some((text.as_str(), attachments.as_slice())),
             _ => None,
         })
     }
@@ -239,7 +259,11 @@ impl Transcript {
     pub fn apply(&mut self, event: Event, at: Millis) {
         self.revision += 1;
         match event {
-            Event::TurnStarted { .. } => self.busy = true,
+            Event::TurnStarted { model, .. } => {
+                self.busy = true;
+                self.turn_start = self.items.len();
+                self.model = model;
+            }
             Event::ReasoningDelta { text } => {
                 self.close_answer();
                 match self.items.last_mut() {
@@ -264,7 +288,7 @@ impl Transcript {
                 let first = !self.answered();
                 let text = text.trim_start().to_owned();
                 let doc = Arc::new(markdown::parse(&text));
-                self.push(Body::Answer(Answer { text, doc, open: true, first }));
+                self.push(Body::Answer(Answer { text, doc, open: true, first, model: self.model.clone() }));
             }
             Event::ToolCall { id, call, needs } => {
                 self.end_reasoning(at);
@@ -326,7 +350,16 @@ impl Transcript {
                 self.end_reasoning(at);
                 self.push(Body::Notice { level, text });
             }
-            Event::TurnFinished { reason, decode_tps, .. } => {
+            Event::TurnFinished { reason, decode_tps, resolved_model, .. } => {
+                // ACP can retain a different model than the one requested.
+                if let (Some(id), Some(crate::app::ModelChoice::Cloud(r))) = (resolved_model, &mut self.model) {
+                    r.id = id;
+                    for item in &mut self.items[self.turn_start..] {
+                        if let Body::Answer(a) = &mut item.body {
+                            a.model.clone_from(&self.model);
+                        }
+                    }
+                }
                 self.finish(at);
                 if decode_tps.is_some() {
                     self.decode_tps = decode_tps;
@@ -382,7 +415,12 @@ mod tests {
     use crate::agent::{Decision, Usage};
 
     fn finished() -> Event {
-        Event::TurnFinished { reason: FinishReason::Done, usage: Usage::default(), decode_tps: Some(70.4) }
+        Event::TurnFinished {
+            reason: FinishReason::Done,
+            usage: Usage::default(),
+            decode_tps: Some(70.4),
+            resolved_model: None,
+        }
     }
 
     fn texts(t: &Transcript) -> Vec<String> {
@@ -403,7 +441,7 @@ mod tests {
     fn deltas_fold_into_reasoning_then_an_answer() {
         let mut t = Transcript::new();
         t.user("Why is it slow?", 0);
-        t.apply(Event::TurnStarted { turn: 1 }, 10);
+        t.apply(Event::TurnStarted { turn: 1, model: None }, 10);
         t.apply(Event::ReasoningDelta { text: "Let me ".into() }, 100);
         t.apply(Event::ReasoningDelta { text: "look.".into() }, 900);
         t.apply(Event::TextDelta { text: "It's **swap**".into() }, 4100);
@@ -474,7 +512,7 @@ mod tests {
     #[test]
     fn an_approval_waits_then_runs_once_allowed() {
         let mut t = Transcript::new();
-        t.apply(Event::TurnStarted { turn: 1 }, 0);
+        t.apply(Event::TurnStarted { turn: 1, model: None }, 0);
         t.apply(
             Event::ToolCall {
                 id: "fix".into(),
@@ -500,7 +538,7 @@ mod tests {
             call: ToolCall::new("write_file", json!({"path": "/tmp/x", "content": "y"})),
             needs: Approval::Ask { reason: "It writes a file".into() },
         };
-        t.apply(Event::TurnStarted { turn: 1 }, 0);
+        t.apply(Event::TurnStarted { turn: 1, model: None }, 0);
         t.apply(ask("one"), 1);
         t.decide("one", Decision::Deny { note: None });
         assert_eq!(t.tool("one").unwrap().state, ToolState::Denied);
@@ -514,7 +552,15 @@ mod tests {
         );
         assert_eq!(t.tool("one").unwrap().state, ToolState::Denied);
         t.apply(ask("two"), 3);
-        t.apply(Event::TurnFinished { reason: FinishReason::Cancelled, usage: Usage::default(), decode_tps: None }, 4);
+        t.apply(
+            Event::TurnFinished {
+                reason: FinishReason::Cancelled,
+                usage: Usage::default(),
+                decode_tps: None,
+                resolved_model: None,
+            },
+            4,
+        );
         let two = t.tool("two").unwrap();
         assert_eq!((two.gate.clone(), two.state.clone()), (Some(Gate::Withdrawn), ToolState::Stopped));
         assert_eq!(texts(&t).last().unwrap(), "notice: Stopped.");
@@ -525,7 +571,7 @@ mod tests {
     fn an_error_ends_the_turn_and_retry_sends_the_last_message_again() {
         let mut t = Transcript::new();
         t.user("Free some disk space", 0);
-        t.apply(Event::TurnStarted { turn: 1 }, 1);
+        t.apply(Event::TurnStarted { turn: 1, model: None }, 1);
         t.apply(Event::Error { text: "The model server stopped answering.".into(), retryable: true }, 2);
         assert!(!t.busy);
         assert_eq!(t.last_prompt(), Some("Free some disk space"));
@@ -534,8 +580,11 @@ mod tests {
 
     #[test]
     fn a_session_replays_to_the_same_transcript() {
-        let events =
-            vec![(0, Event::TurnStarted { turn: 1 }), (5, Event::TextDelta { text: "Hello".into() }), (9, finished())];
+        let events = vec![
+            (0, Event::TurnStarted { turn: 1, model: None }),
+            (5, Event::TextDelta { text: "Hello".into() }),
+            (9, finished()),
+        ];
         let mut live = Transcript::new();
         for (at, e) in events.clone() {
             live.apply(e, at);

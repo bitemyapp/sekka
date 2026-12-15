@@ -64,6 +64,7 @@
   noto-fonts-cjk-sans,
   version ? "0.1.0",
   rev ? null,
+  sourceInfo ? null,
 }:
 let
   source = runCommand "aizome-source" { } ''
@@ -352,6 +353,9 @@ rustPlatform.buildRustPackage {
   passthru = {
     providedSessions = [ "aizome" ];
     inherit buildEnv;
+    # Keep the revision outside the derivation. Unrelated Git commits must
+    # not invalidate Aizome's filtered sources or rebuild the desktop.
+    tasukeSourceInfo = sourceInfo;
   };
 
   meta = {

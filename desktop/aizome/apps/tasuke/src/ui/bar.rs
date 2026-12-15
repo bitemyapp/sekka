@@ -117,7 +117,7 @@ fn swatch(p: Part) -> Element<Msg> {
 }
 
 /// What each part is, with its size.
-pub fn legend(b: &FitBar) -> Element<Msg> {
+pub fn legend(b: &FitBar, label_width: Length) -> Element<Msg> {
     let items: Vec<Element<Msg>> = b
         .parts
         .iter()
@@ -130,7 +130,9 @@ pub fn legend(b: &FitBar) -> Element<Msg> {
             {
                 words.push_str(&format!(" ({ctx} tokens)"));
             }
-            row![swatch(p), text(words).size(11.5).role(Role::Text3)].spacing(5.0).into()
+            // The model and context labels can share the available room in narrow panes.
+            let width = if matches!(p, Part::Weights | Part::Context) { label_width } else { Length::Shrink };
+            row![swatch(p), text(words).size(11.5).role(Role::Text3).wrap()].spacing(5.0).width(width).into()
         })
         .collect();
     row_of(items).spacing(14.0).into()
@@ -145,7 +147,7 @@ pub fn verdict(b: &FitBar) -> Element<Msg> {
         Verdict::Processor => (Icon::Cpu, Role::Warning),
         Verdict::TooLarge => (Icon::CircleX, Role::Danger),
     };
-    row![icon(glyph).size(14.0).role(role), text(b.words()).size(12.5).role(Role::Text)].spacing(7.0).into()
+    row![icon(glyph).size(14.0).role(role), text(b.words()).size(12.5).role(Role::Text).wrap()].spacing(7.0).into()
 }
 
 /// For a model split between the GPU and system memory, the memory side:

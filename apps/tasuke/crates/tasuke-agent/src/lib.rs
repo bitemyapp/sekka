@@ -19,6 +19,7 @@
 //!
 //! See apps/tasuke/DESIGN.md.
 
+mod acp;
 mod agent;
 mod anthropic;
 pub mod bench;
@@ -27,8 +28,11 @@ mod context;
 mod desktop;
 mod event;
 mod exec;
+pub mod fleet_bridge;
+pub mod harness;
 mod ids;
 mod llm;
+pub mod mcp_bridge;
 pub mod memory;
 mod memory_look;
 mod memory_sql;
@@ -37,6 +41,7 @@ pub mod policy;
 pub mod projects;
 mod provider;
 mod provider_tools;
+pub mod remote_tool;
 mod responses;
 pub mod root;
 pub mod session;
@@ -48,9 +53,14 @@ mod usage;
 pub mod vision;
 
 pub use agent::{Agent, TurnControl, TurnHandle};
+pub use chat::{Attachment, Part};
 pub use context::{PromptPart, added_to_prompt};
 pub use event::{
     Approval, Decision, Event, FinishReason, Level, MouseButton, ScreenPoint, ToolCall, ToolOutput, ToolStatus, Usage,
+};
+pub use fleet_bridge::{
+    FleetBridge, FleetDispatchOptions, FleetDispatchResult, FleetMachineSummary, FleetSessionDetail, FleetSessionSummary,
+    FleetToolOutcome,
 };
 pub use ids::{CallId, NoteId, SessionId, StepBudget, Timestamp, Tokens, TurnNumber};
 pub use memory::{

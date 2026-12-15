@@ -315,8 +315,12 @@ fn approval(c: &Conversation, key: u64, t: &Tool, g: &Gate) -> Element<Msg> {
         _ => "Run this command?",
     };
     let (glyph, role) = if pending { (Icon::Shield, Role::Warning) } else { (Icon::ShieldCheck, Role::Text3) };
-    let mut parts: Vec<Element<Msg>> =
-        vec![row![icon(glyph).size(16.0).role(role), text(question).size(14.0).weight(650.0)].spacing(8.0).into()];
+    let mut head_items: Vec<Element<Msg>> =
+        vec![icon(glyph).size(16.0).role(role).into(), text(question).size(14.0).weight(650.0).into()];
+    if let Some(r) = &c.remote {
+        head_items.push(super::models::tag(&r.machine, Role::Accent));
+    }
+    let mut parts: Vec<Element<Msg>> = vec![aizome_kit::widgets::layout::row(head_items).spacing(8.0).align(Align::Center).into()];
     if let Some(p) = &d.purpose {
         parts.push(prose([(Span::new(p.clone()), None)]).font(FontSpec::ui(13.5)).line_height(1.45).into());
     }
@@ -328,8 +332,17 @@ fn approval(c: &Conversation, key: u64, t: &Tool, g: &Gate) -> Element<Msg> {
         _ => parts.push(code_box(&d.target)),
     }
     if let Gate::Pending { reason, root } = g {
+        let remote_machine = c.remote_machine();
         let why = if *root {
-            format!("Asks because {}. You'll be asked for your password.", clause(reason))
+            if let Some(machine) = remote_machine {
+                format!(
+                    "Asks because {}. Running as administrator can only be confirmed directly on {}.",
+                    clause(reason),
+                    machine
+                )
+            } else {
+                format!("Asks because {}. You'll be asked for your password.", clause(reason))
+            }
         } else {
             format!("Why it asks: {}.", clause(reason))
         };
@@ -343,11 +356,12 @@ fn approval(c: &Conversation, key: u64, t: &Tool, g: &Gate) -> Element<Msg> {
             .into(),
         );
         let run = if *root { "Run as administrator" } else { "Run" };
+        let allow_enabled = !(*root && remote_machine.is_some());
         let call = t.call_id.clone();
         let id = c.id;
         parts.push(
             row![
-                button(run).icon(Icon::Play).on_press(Msg::Decide(id, call.clone(), Decision::Allow)),
+                button(run).icon(Icon::Play).enabled(allow_enabled).on_press(Msg::Decide(id, call.clone(), Decision::Allow)),
                 button("Don't run").icon(Icon::X).on_press(Msg::Decide(id, call, Decision::Deny { note: None })),
             ]
             .spacing(8.0)
@@ -417,11 +431,17 @@ fn screenshot(app: &Tasuke, c: &Conversation, key: u64, t: &Tool) -> Element<Msg
             let size = img.size();
             let framed =
                 container(image(img.clone()).width(size.width).height(size.height)).border(Edge::Line).padding(1.0);
-            mouse_area(framed)
-                .on_press(Msg::OpenLink(format!("file://{}", path.display())))
+            let url = format!("file://{}", path.display());
+            let menu = Menu::new("Screenshot")
+                .item(MenuItem::new("Copy Image", Msg::CopyImage(path.clone())))
+                .item(MenuItem::new("Copy Path", Msg::Copy(path.display().to_string())))
+                .separator()
+                .item(MenuItem::new("Open", Msg::OpenLink(url.clone())));
+            let clickable = mouse_area(framed)
+                .on_press(Msg::OpenLink(url))
                 .cursor(Cursor::Pointer)
-                .tooltip("Open the screenshot")
-                .into()
+                .tooltip("Open the screenshot (right-click to copy)");
+            context_menu(clickable, menu).into()
         }
         Some(Thumb::Missing(why)) => text(why.clone()).size(12.0).role(Role::Text3).into(),
         _ => container(text("Loading the picture…").size(12.0).role(Role::Text3))
