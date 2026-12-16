@@ -394,13 +394,17 @@ current, not through messages.
 
 Chanoma talks directly to Linux `/dev/cec*` adapters (`cec.rs`) on a
 background thread, without external CEC libraries. Aizome's NixOS module
-installs a udev rule (`SUBSYSTEM=="cec", TAG+="uaccess"`) when Chanoma is
-enabled so local seat users — including the `tv` kiosk account, which is
-not in `video` — can open CEC adapters as they appear. Stock NixOS kernels
-(`linuxPackages_latest`) already enable `CONFIG_DRM_DISPLAY_DP_AUX_CEC=y`
-and `CONFIG_CEC_CORE=m`, so DisplayPort-to-HDMI adapters with DP-AUX CEC
-tunneling as well as USB CEC bridges expose `/dev/cec*` out of the box
-without custom kernel patches.
+installs `70-chanoma-cec.rules` when Chanoma is enabled. It tags CEC
+adapters with `uaccess` before systemd's `73-seat-late.rules` grants the
+active user access. This lets the `tv` account open an adapter plugged in
+after login without joining the `video` group.
+
+The rule applies once Linux exposes a `/dev/cec*` device. Stock NixOS
+kernels (`linuxPackages_latest`) enable `CONFIG_DRM_DISPLAY_DP_AUX_CEC=y`
+and `CONFIG_CEC_CORE=m` for DisplayPort-to-HDMI adapters with DP-AUX CEC
+tunneling. Some [USB bridges](https://docs.kernel.org/admin-guide/media/cec.html#usb-cec-dongles)
+need `inputattach` to create the device and a separate step to set its
+HDMI physical address.
 
 - **Discovery and logical address.** The thread watches `/dev` with
   `inotify` (`IN_CREATE | IN_ATTRIB | IN_DELETE | IN_MOVED_TO`, retrying
@@ -1568,6 +1572,19 @@ network and switch it to Chanoma's HDMI input (`webos.rs`, `app/webos.rs`):
   `--no-webos` disables LG webOS network activity (and headless tests
   always set `Config::webos = false`).
 
+#### Controller-only onboarding proposal
+
+Consider offering to pair the first controller and enable the TV account
+during installation in Genkan or on first boot in Aizome. If pairing
+happens in the installer, check that the controller reconnects after
+booting into the installed system.
+
+Once the first controller is paired, a family should be able to put the
+mouse and keyboard away for good. Test the whole path with just that
+controller, from choosing how to sign in and setting the grown-ups' PIN
+to resolving a TV remote conflict, retrying a failed step and getting
+back Home.
+
 ## Checking it
 
 ```sh
@@ -1904,9 +1921,8 @@ cargo run --release -p aizome-chanoma --example library -- FOLDER… \
   and wake debounce; headless integration tests in `tests/chanoma.rs`
   verify the *Settings › Chanoma* toggle persistence and adapter status,
   TV remote navigation, and all wake triggers; and
-  `checks.aizome-chanoma-defaults` verifies the `SUBSYSTEM=="cec",
-  TAG+="uaccess"` udev rule is installed when `chanoma.enable = true` and
-  omitted when `false`.
+  `checks.aizome-chanoma-defaults` checks the CEC rule and its early
+  filename when Chanoma is enabled and its absence when disabled.
 
 Not yet checked: a physical controller (Bluetooth pairing, and the
 mappings of real pads: Xbox, PlayStation, Switch Pro, 8BitDo), the

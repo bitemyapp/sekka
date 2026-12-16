@@ -688,14 +688,19 @@ in
       options btusb enable_autosuspend=0
     '';
     # Allow local desktop and TV sessions to update controller player
-    # indicator LEDs (hid-nintendo, hid-playstation, xpad) and open
-    # HDMI-CEC adapters (/dev/cec*).
+    # indicator LEDs (hid-nintendo, hid-playstation, xpad).
     services.udev.extraRules = lib.mkIf cfg.chanoma.enable ''
       ACTION=="add|change", SUBSYSTEM=="leds", KERNEL=="*player*", RUN+="${pkgs.coreutils}/bin/chmod -f 0666 /sys%p/brightness"
       ACTION=="add|change", SUBSYSTEM=="leds", KERNEL=="*rgb:indicator*", RUN+="${pkgs.coreutils}/bin/chmod -f 0666 /sys%p/brightness /sys%p/multi_intensity"
       ACTION=="add|change", SUBSYSTEM=="leds", KERNEL=="xpad*", RUN+="${pkgs.coreutils}/bin/chmod -f 0666 /sys%p/brightness"
-      SUBSYSTEM=="cec", TAG+="uaccess"
     '';
+    # Tag HDMI-CEC adapters before 73-seat-late.rules grants the active
+    # user access on hotplug. The TV account isn't in the video group.
+    services.udev.packages = lib.mkIf cfg.chanoma.enable [
+      (pkgs.writeTextDir "lib/udev/rules.d/70-chanoma-cec.rules" ''
+        SUBSYSTEM=="cec", TAG+="uaccess"
+      '')
+    ];
     systemd.user.generators = lib.mkIf cfg.chanoma.enable { aizome-tv-units = tvUnits; };
     # The TV account's drives, for every account to read
     # (chanoma.shareTvDrives): UDisks keeps to a /run/media/USER that's
