@@ -5,11 +5,13 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use aizome_gamepad::{PadEvent, Pads};
 use aizome_kit::prelude::*;
 use aizome_kit::{Anchors, Image, KeyboardInteractivity, Layer, LayerOptions, Margins, Menu, MenuItem, MenuStyle};
+use aizome_sofa::webos::{Controller as WebOsController, SavedTv, SwitchOutcome, Target as WebOsTarget, WebOsError};
+use aizome_sys::power::{Logind, SessionEvent};
 use aizome_sys::tv::{Auth, TvAccount};
 
 use crate::clock::Now;
@@ -20,6 +22,10 @@ use crate::pads::{Couch, Spot};
 use crate::sessions::{Kind, Session};
 use crate::sofa;
 use crate::users::{Accounts, User};
+
+/// How long untouched on the login screen before the next mouse, keyboard, or
+/// controller input wakes a paired LG webOS TV and switches its HDMI input.
+pub const WEBOS_IDLE_WAKE: Duration = Duration::from_secs(15);
 
 /// Where the login is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -106,6 +112,8 @@ pub enum Msg {
     Pointer,
     /// The TV account's Start (it has nothing to sign in with).
     StartTv,
+    /// systemd-logind reported a session or power event (such as resume).
+    PowerEvent,
 }
 
 /// A display's wallpaper: which file, at what size in pixels, and the
@@ -153,6 +161,16 @@ pub struct Greeter {
     /// The game controllers, and what they've brought up.
     pub couch: Couch,
     pads: Option<Pads>,
+    /// Paired LG webOS TV target synced from Chanoma, when enabled.
+    pub webos_target: Option<WebOsTarget>,
+    /// Debounced background worker for LG webOS Wake-on-LAN + SSAP input switching.
+    webos: WebOsController,
+    /// Number of LG webOS wake requests dispatched by the greeter.
+    pub webos_wakes: u64,
+    /// Last user or controller activity on the login screen, for idle-wake detection.
+    pub last_input: Instant,
+    /// systemd-logind follower (without a sleep delay inhibitor) for resume.
+    pub logind: Option<Logind>,
     /// The TV account's session, whatever's picked: Chanoma alone.
     pub tv_session: Session,
 }
@@ -222,6 +240,11 @@ impl Greeter {
             power_error: None,
             couch: Couch::default(),
             pads: None,
+            webos_target: None,
+            webos: WebOsController::default(),
+            webos_wakes: 0,
+            last_input: Instant::now(),
+            logind: None,
             tv_session,
         }
     }
@@ -347,6 +370,7 @@ impl Greeter {
             if self.demo {
                 log::info!("would start {:?} with {:?}", launch.cmd, launch.env);
             }
+            self.stop_webos();
             cx.quit();
         }
     }
@@ -550,6 +574,89 @@ impl Greeter {
         }
     }
 
+    /// Load the paired LG webOS TV config synced from Chanoma, subscribe to
+    /// logind resume events (without taking a sleep delay inhibitor), and wake
+    /// the television when the login screen appears.
+    fn start_webos(&mut self, cx: &mut Cx<Msg>) {
+        if !self.cfg.webos {
+            return;
+        }
+        let Some(saved) = SavedTv::load(&self.cfg.webos_config) else {
+            return;
+        };
+        let Some(target) = saved.to_target() else {
+            return;
+        };
+        log::info!("aizome-greeter: LG webOS TV configured ({}, HDMI {})", target.ip, target.hdmi_input);
+        self.webos_target = Some(target);
+        if self.live {
+            let tx = cx.stream();
+            self.logind = Some(Logind::new(aizome_sys::Wake::new(move || {
+                tx.send(Msg::PowerEvent);
+            })));
+        }
+        self.maybe_wake_webos();
+    }
+
+    fn stop_webos(&mut self) {
+        self.logind = None;
+    }
+
+    /// Wake the paired LG webOS TV and switch its HDMI input over LAN.
+    pub fn maybe_wake_webos(&mut self) {
+        if !self.cfg.webos {
+            return;
+        }
+        let Some(target) = self.webos_target.clone() else {
+            return;
+        };
+        self.webos_wakes += 1;
+        if !self.live {
+            return;
+        }
+        self.webos.trigger(target, false, |res| match res {
+            Ok(SwitchOutcome::AlreadyOnInput(n)) => {
+                log::info!("aizome-greeter: LG TV already on HDMI {n}");
+            }
+            Ok(SwitchOutcome::Switched(n)) => {
+                log::info!("aizome-greeter: switched LG TV to HDMI {n}");
+            }
+            Err(WebOsError::PairingExpired) => {
+                log::warn!("aizome-greeter: LG TV pairing key expired; re-pair in Chanoma");
+            }
+            Err(e) => {
+                log::warn!("aizome-greeter: LG TV wake/switch failed: {e}");
+            }
+        });
+    }
+
+    /// Record user or controller input on the login screen, waking the paired
+    /// LG webOS TV on explicit wake/Home presses or after [`WEBOS_IDLE_WAKE`]
+    /// untouched.
+    pub(crate) fn note_user_input(&mut self, home: bool) {
+        let now = Instant::now();
+        let was_idle = now.saturating_duration_since(self.last_input) >= WEBOS_IDLE_WAKE;
+        self.last_input = now;
+        if home || was_idle {
+            self.maybe_wake_webos();
+        }
+    }
+
+    /// Handle a systemd-logind session/power event.
+    pub fn on_power_event(&mut self, event: SessionEvent) {
+        if event == SessionEvent::Resumed {
+            log::info!("aizome-greeter: system resumed from suspend");
+            self.maybe_wake_webos();
+        }
+    }
+
+    fn power_changed(&mut self) {
+        let events = self.logind.as_ref().map_or_else(Vec::new, Logind::take_events);
+        for event in events {
+            self.on_power_event(event);
+        }
+    }
+
     /// Listen to the game controllers (holding none: nothing else reads
     /// them here).
     fn start_pads(&mut self, cx: &mut Cx<Msg>) {
@@ -621,6 +728,7 @@ impl Program for Greeter {
         cx.set_appearance(aizome_kit::theme::Appearance::default());
         self.start_greetd(cx);
         self.start_pads(cx);
+        self.start_webos(cx);
         self.sync_windows(cx);
         self.load_avatars(cx);
         if self.stage == Stage::Password && self.tv_auth() == Some(Auth::None) {
@@ -668,13 +776,19 @@ impl Program for Greeter {
                 | Msg::Pointer
                 | Msg::StartTv
         ) {
+            self.note_user_input(false);
             self.leave_couch();
         }
         match msg {
             Msg::Nothing => {}
             Msg::Pad(e) => self.pad(e, cx),
-            Msg::Sofa(t) => self.sofa_click(t, cx),
+            Msg::PowerEvent => self.power_changed(),
+            Msg::Sofa(t) => {
+                self.note_user_input(false);
+                self.sofa_click(t, cx);
+            }
             Msg::Help => {
+                self.note_user_input(false);
                 self.couch.power = None;
                 self.couch.help = !self.couch.help;
             }
@@ -686,6 +800,7 @@ impl Program for Greeter {
                 self.login.lost(&why);
                 if self.live && !self.demo {
                     // greetd starts the greeter again.
+                    self.stop_webos();
                     cx.quit();
                 }
             }

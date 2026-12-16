@@ -88,7 +88,7 @@ explicitly (and Chanoma also looks in NixOS's profiles).
 | `folders.rs` | Adding a folder: the places to start from, the folders that look like a collection, a folder's folders and what's directly in each, what the files index knows of one |
 | `art.rs` | Games' pictures beyond those beside them: what `gamelist.xml` names, and box art fetched from libretro-thumbnails and kept |
 | `watch.rs` | Chanoma starting again after a crash, saying what happened |
-| `webos.rs` | LG webOS TV LAN control: DRM EDID HDMI port detection, SSDP discovery, `/proc/net/arp` MAC lookup, Wake-on-LAN, and a pure-Rust RFC 6455 WebSocket + SSAP client (`wss://:3001`, `ws://:3000` fallback) |
+| `webos` (`aizome-sofa`) | Shared LG webOS TV LAN control: DRM EDID HDMI port detection, SSDP discovery, `/proc/net/arp` MAC lookup, Wake-on-LAN, and a pure-Rust RFC 6455 WebSocket + SSAP client (`wss://:3001`, `ws://:3000` fallback), also used by `aizome-greeter` |
 | `app/` | The program: screens, input, home shelves, playing, settings, time, search, a forgotten PIN, LG TV setup and triggers |
 | `ui/` | What's drawn: a 1920 × 1080 stage scaled to the screen |
 
@@ -1497,14 +1497,18 @@ network and switch it to Chanoma's HDMI input (`webos.rs`, `app/webos.rs`):
   - controller connection (`PadEvent::Connected`);
   - pressing Home (`Input::Home` / `Button::Guide`) or the first user or
     controller input after 60 seconds of idle.
-  A wake sends a short UDP port 9 Wake-on-LAN magic packet burst if a
-  MAC is known, retries SSAP briefly while the TV leaves standby,
-  registers with the saved `client_key`, sends a best-effort
-  `turnOnScreen` (for OLED Screen-Off / Always Ready standby), checks
-  `getForegroundAppInfo` so an already-selected HDMI input is left alone,
-  and otherwise switches via `ssap://tv/switchInput` with
-  `ssap://system.launcher/launch` fallback. A 9-second cooldown and
-  single in-flight worker prevent event bursts from stacking sockets.
+  A wake sends a UDP port 9 Wake-on-LAN magic packet burst if a MAC is
+  known (re-sending every 2 s while waiting for the TV or network link
+  after boot/resume), retries SSAP while the TV leaves standby, registers
+  with the saved `client_key`, sends a best-effort `turnOnScreen` (for
+  OLED Screen-Off / Always Ready standby), checks `getForegroundAppInfo`
+  so an already-selected HDMI input is left alone, and otherwise switches
+  via `ssap://tv/switchInput` with `ssap://system.launcher/launch`
+  fallback. A 9-second cooldown and single in-flight worker prevent event
+  bursts from stacking sockets. Pairing, changing the HDMI input, toggling
+  auto-wake, or forgetting the TV also syncs the target to the login
+  screen's unprivileged `aizome-greeter-tv.socket` helper so
+  `aizome-greeter` wakes and switches the LG TV before sign-in too.
   `--no-webos` disables LG webOS network activity (and headless tests
   always set `Config::webos = false`).
 

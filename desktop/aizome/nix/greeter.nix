@@ -44,7 +44,7 @@ let
         "${x11Session}"
       ];
       hidden_users = config.services.displayManager.hiddenUsers;
-      inherit (g) power controllers;
+      inherit (g) power controllers webos;
       # SDL's controller database: buttons by where they are, for
       # controllers whose drivers name them their own way.
       controller_database = "${pkgs.sdl_gamecontrollerdb}/share/gamecontrollerdb.txt";
@@ -123,6 +123,14 @@ in
         and types passwords on an on-screen keyboard (and the TV account's
         PIN on Chanoma's PIN pad). A button at the top right says how.'';
     };
+    webos = lib.mkOption {
+      type = lib.types.bool;
+      default = true;
+      description = ''
+        Wake a paired LG webOS television over the local network (Wake-on-LAN
+        and SSAP HDMI input switching) at the login screen, using the TV
+        paired in Chanoma. Does nothing when no LG TV has been paired.'';
+    };
   };
 
   config = lib.mkIf (cfg.enable && g.enable) {
@@ -178,5 +186,56 @@ in
     services.xserver.displayManager.startx.enable = lib.mkIf g.x11 true;
     # Who logged in last and each person's session (nothing secret).
     systemd.tmpfiles.rules = [ "d /var/lib/aizome-greeter 0700 greeter greeter -" ];
+    # Unprivileged socket-activated helper so Chanoma (TV account or wheel
+    # admin) can sync its paired LG webOS TV target into the greeter's private
+    # state (`/var/lib/aizome-greeter/lg-tv.json`, mode 0600) without exposing
+    # the pairing key to other users or granting the greeter access to homes.
+    systemd.sockets.aizome-greeter-tv = lib.mkIf g.webos {
+      description = "LG webOS TV configuration for Aizome's login screen";
+      wantedBy = [ "sockets.target" ];
+      socketConfig = {
+        ListenStream = "/run/aizome/greeter-tv.sock";
+        SocketUser = "greeter";
+        SocketGroup = "greeter";
+        SocketMode = "0666";
+        DirectoryMode = "0755";
+      };
+    };
+    systemd.services.aizome-greeter-tv = lib.mkIf g.webos {
+      description = "LG webOS TV configuration helper for Aizome's login screen";
+      after = [ "systemd-tmpfiles-setup.service" ];
+      serviceConfig = {
+        ExecStart = "${cfg.package}/bin/aizome-greeter --serve-tv-config";
+        User = "greeter";
+        Group = "greeter";
+        CapabilityBoundingSet = "";
+        NoNewPrivileges = true;
+        PrivateDevices = true;
+        PrivateNetwork = true;
+        PrivateTmp = true;
+        ProtectClock = true;
+        ProtectControlGroups = true;
+        ProtectHome = true;
+        ProtectHostname = true;
+        ProtectKernelLogs = true;
+        ProtectKernelModules = true;
+        ProtectKernelTunables = true;
+        ProtectProc = "invisible";
+        ProtectSystem = "strict";
+        ReadWritePaths = [ "/var/lib/aizome-greeter" ];
+        RestrictAddressFamilies = "AF_UNIX";
+        RestrictNamespaces = true;
+        RestrictRealtime = true;
+        RestrictSUIDSGID = true;
+        LockPersonality = true;
+        MemoryDenyWriteExecute = true;
+        SystemCallArchitectures = "native";
+        SystemCallFilter = [
+          "@system-service"
+          "~@privileged @resources"
+        ];
+        UMask = "0077";
+      };
+    };
   };
 }

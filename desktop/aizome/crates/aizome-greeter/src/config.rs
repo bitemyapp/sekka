@@ -42,6 +42,10 @@ pub struct Config {
     pub hostname: Option<String>,
     /// Take game controllers: nothing shows until one is pressed (`pads`).
     pub controllers: bool,
+    /// Wake a paired LG webOS TV and switch its HDMI input over LAN.
+    pub webos: bool,
+    /// Private LG webOS TV configuration synced from Chanoma.
+    pub webos_config: PathBuf,
     /// SDL's controller database, for controllers whose drivers name their
     /// buttons their own way (else `$AIZOME_GAMECONTROLLERDB`).
     pub controller_database: Option<PathBuf>,
@@ -78,6 +82,8 @@ impl Default for Config {
             state: "/var/lib/aizome-greeter/state.toml".into(),
             hostname: None,
             controllers: true,
+            webos: true,
+            webos_config: aizome_sofa::webos::GREETER_TV_PATH.into(),
             controller_database: None,
             tv_session: vec!["/run/current-system/sw/bin/aizome-chanoma-session".into()],
         }

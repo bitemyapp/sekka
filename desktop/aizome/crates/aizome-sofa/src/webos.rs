@@ -11,6 +11,8 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, UdpSocket};
+use std::os::unix::fs::OpenOptionsExt as _;
+use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -21,6 +23,7 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::{ClientConfig, ClientConnection, DigitallySignedStruct, SignatureScheme, StreamOwned};
 use rustls_pki_types::{CertificateDer, ServerName, UnixTime};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 /// Default LG webOS SSAP ports: modern webOS 6+/22+ requires TLS on 3001,
@@ -38,15 +41,28 @@ const MAX_HTTP_HEADERS: usize = 16 * 1024;
 /// Maximum SSDP device description XML size (64 KiB).
 const MAX_SSDP_XML: u64 = 64 * 1024;
 
-/// How long to keep retrying SSAP connection while a TV wakes out of standby.
-const WAKE_RETRY_WINDOW: Duration = Duration::from_secs(12);
+/// How long to keep retrying SSAP connection while a TV wakes out of standby
+/// (or while the host's network link finishes coming up after boot/resume).
+const WAKE_RETRY_WINDOW: Duration = Duration::from_secs(15);
 const WAKE_RETRY_DELAY: Duration = Duration::from_millis(750);
+/// Re-send Wake-on-LAN periodically while waiting for the TV's SSAP port so
+/// cold-boot link bring-up or dropped UDP packets still wake the television.
+const WOL_RETRY_INTERVAL: Duration = Duration::from_secs(2);
 const CONNECT_TIMEOUT: Duration = Duration::from_millis(2500);
 const IO_TIMEOUT: Duration = Duration::from_secs(4);
 /// How long pairing waits for someone to click Accept on the TV screen.
 const PAIR_TIMEOUT: Duration = Duration::from_secs(60);
 /// Default cooldown between automatic wake & switch attempts.
 pub const COOLDOWN: Duration = Duration::from_secs(9);
+
+/// Private greeter-owned copy of the paired LG webOS TV configuration
+/// (`0600 greeter:greeter`), written only by `aizome-greeter --serve-tv-config`.
+pub const GREETER_TV_PATH: &str = "/var/lib/aizome-greeter/lg-tv.json";
+/// Socket-activated channel (`aizome-greeter-tv.socket`) used by Chanoma to
+/// publish LG TV pairing updates to the unprivileged greeter service.
+pub const GREETER_TV_SOCKET: &str = "/run/aizome/greeter-tv.sock";
+/// Maximum serialized [`SavedTv`] payload accepted over [`GREETER_TV_SOCKET`].
+pub const MAX_SAVED_TV_BYTES: usize = 4096;
 
 /// Minimal LG webOS permissions needed for power and HDMI input switching.
 const SSAP_PERMISSIONS: &[&str] =
@@ -1363,35 +1379,64 @@ fn pair_at(
 /// `target.hdmi_input` if it is not already displaying that HDMI input.
 pub fn wake_and_switch(target: &Target) -> Result<SwitchOutcome, WebOsError> {
     let ip_addr: IpAddr = target.ip.trim().parse().map_err(|_| WebOsError::InvalidAddress(target.ip.clone()))?;
-    if let Some(mac) = target.mac.as_deref().and_then(parse_mac) {
-        let ipv4 = match ip_addr {
-            IpAddr::V4(v4) => Some(v4),
-            IpAddr::V6(_) => None,
-        };
-        if let Err(e) = send_wol(mac, ipv4) {
-            log::warn!("chanoma: webos WOL to {} failed: {e}", target.ip);
+    let wol_mac = target.mac.as_deref().and_then(parse_mac);
+    let ipv4 = match ip_addr {
+        IpAddr::V4(v4) => Some(v4),
+        IpAddr::V6(_) => None,
+    };
+    let send_wol_once = || {
+        if let Some(mac) = wol_mac
+            && let Err(e) = send_wol(mac, ipv4)
+        {
+            log::warn!("webos: WOL to {} failed: {e}", target.ip);
         }
-    }
-    wake_and_switch_at(Endpoint::Tv(ip_addr), target, WAKE_RETRY_WINDOW, WAKE_RETRY_DELAY)
+    };
+    send_wol_once();
+    wake_and_switch_with_wol(
+        Endpoint::Tv(ip_addr),
+        target,
+        WAKE_RETRY_WINDOW,
+        WAKE_RETRY_DELAY,
+        WOL_RETRY_INTERVAL,
+        send_wol_once,
+    )
 }
 
+#[cfg(test)]
 fn wake_and_switch_at(
     endpoint: Endpoint,
     target: &Target,
     retry_window: Duration,
     retry_delay: Duration,
 ) -> Result<SwitchOutcome, WebOsError> {
+    wake_and_switch_with_wol(endpoint, target, retry_window, retry_delay, Duration::from_secs(3600), || {})
+}
+
+fn wake_and_switch_with_wol(
+    endpoint: Endpoint,
+    target: &Target,
+    retry_window: Duration,
+    retry_delay: Duration,
+    wol_interval: Duration,
+    mut on_wol_retry: impl FnMut(),
+) -> Result<SwitchOutcome, WebOsError> {
     if target.client_key.trim().is_empty() {
         return Err(WebOsError::PairingExpired);
     }
     let hdmi = target.hdmi_input.clamp(1, 4);
     let connect_deadline = Instant::now() + retry_window;
+    let mut last_wol = Instant::now();
     let mut ws = loop {
         match endpoint.connect(CONNECT_TIMEOUT, IO_TIMEOUT) {
             Ok(client) => break client,
             Err(e) => {
-                if Instant::now() >= connect_deadline {
+                let now = Instant::now();
+                if now >= connect_deadline {
                     return Err(e);
+                }
+                if now.saturating_duration_since(last_wol) >= wol_interval {
+                    on_wol_retry();
+                    last_wol = now;
                 }
                 std::thread::sleep(retry_delay);
             }
@@ -1550,7 +1595,7 @@ impl Controller {
         }
         self.last_attempt = Some(now);
         let flag = self.in_flight.clone();
-        let spawned = std::thread::Builder::new().name("chanoma-webos".into()).spawn(move || {
+        let spawned = std::thread::Builder::new().name("aizome-webos".into()).spawn(move || {
             struct Guard(Arc<AtomicBool>);
             impl Drop for Guard {
                 fn drop(&mut self) {
@@ -1566,6 +1611,150 @@ impl Controller {
             return false;
         }
         true
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Persisted LG TV target shared with the login screen
+// ---------------------------------------------------------------------------
+
+/// Serialized LG webOS TV pairing record synced from Chanoma to the login
+/// screen's private state (`/var/lib/aizome-greeter/lg-tv.json`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SavedTv {
+    pub enabled: bool,
+    pub ip: String,
+    pub mac: String,
+    pub name: String,
+    pub client_key: String,
+    pub hdmi_input: u8,
+}
+
+impl SavedTv {
+    pub fn is_paired(&self) -> bool {
+        !self.ip.trim().is_empty() && !self.client_key.trim().is_empty()
+    }
+
+    /// Normalize and validate fields before persisting to greeter state.
+    /// An unpaired or disabled record returns `Ok(None)` so callers know to
+    /// clear the greeter's copy (dropping any saved `client_key`).
+    pub fn validated(&self) -> Result<Option<SavedTv>, String> {
+        if !self.enabled || !self.is_paired() {
+            return Ok(None);
+        }
+        let ip_str = self.ip.trim();
+        let addr: Ipv4Addr = ip_str.parse().map_err(|_| format!("invalid TV IPv4 address: {ip_str}"))?;
+        if addr.is_unspecified() || addr.is_broadcast() {
+            return Err(format!("invalid TV IPv4 address: {ip_str}"));
+        }
+        let mac_str = self.mac.trim();
+        let mac = if mac_str.is_empty() {
+            String::new()
+        } else {
+            let parsed = parse_mac(mac_str).ok_or_else(|| format!("invalid TV MAC address: {mac_str}"))?;
+            format_mac(parsed)
+        };
+        let key = self.client_key.trim();
+        if key.is_empty() || key.len() > 256 || !key.bytes().all(|b| b.is_ascii_graphic()) {
+            return Err("invalid LG webOS client key".into());
+        }
+        let name: String = self.name.trim().chars().filter(|c| !c.is_control()).take(128).collect();
+        Ok(Some(SavedTv {
+            enabled: true,
+            ip: addr.to_string(),
+            mac,
+            name,
+            client_key: key.to_owned(),
+            hdmi_input: self.hdmi_input.clamp(1, 4),
+        }))
+    }
+
+    /// Convert an enabled, valid record into a wake/switch [`Target`].
+    pub fn to_target(&self) -> Option<Target> {
+        let valid = self.validated().ok()??;
+        Some(Target {
+            ip: valid.ip,
+            mac: (!valid.mac.is_empty()).then_some(valid.mac),
+            client_key: valid.client_key,
+            hdmi_input: valid.hdmi_input,
+        })
+    }
+
+    /// Read and validate a [`SavedTv`] file (`None` if absent, disabled, or invalid).
+    pub fn load(path: &Path) -> Option<SavedTv> {
+        let bytes = std::fs::read(path).ok()?;
+        if bytes.len() > MAX_SAVED_TV_BYTES {
+            log::warn!("webos: ignoring oversized config {}", path.display());
+            return None;
+        }
+        let parsed: SavedTv = serde_json::from_slice(&bytes).ok()?;
+        match parsed.validated() {
+            Ok(v) => v,
+            Err(e) => {
+                log::warn!("webos: ignoring invalid config {}: {e}", path.display());
+                None
+            }
+        }
+    }
+
+    /// Atomically write a validated [`SavedTv`] with mode `0600` (refusing symlinks),
+    /// or remove `path` when disabled/unpaired.
+    pub fn write_or_remove(&self, path: &Path) -> io::Result<()> {
+        let valid = self.validated().map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        let Some(clean) = valid else {
+            return match std::fs::remove_file(path) {
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(e),
+            };
+        };
+        if let Ok(meta) = std::fs::symlink_metadata(path)
+            && meta.file_type().is_symlink()
+        {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "refusing to overwrite symlink"));
+        }
+        let parent = path.parent().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "no parent dir"))?;
+        std::fs::create_dir_all(parent)?;
+        let json = serde_json::to_vec(&clean).map_err(io::Error::other)?;
+        let tmp = parent.join(format!(".lg-tv.json.tmp.{}", std::process::id()));
+        let _ = std::fs::remove_file(&tmp);
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&tmp)?;
+        f.write_all(&json)?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(&tmp, path)
+    }
+}
+
+/// Publish `tv` to the login screen's socket-activated helper ([`GREETER_TV_SOCKET`]).
+pub fn publish_greeter_tv(tv: &SavedTv) -> Result<(), String> {
+    publish_greeter_tv_to(Path::new(GREETER_TV_SOCKET), tv)
+}
+
+/// Publish `tv` to a specific greeter sync Unix socket path.
+pub fn publish_greeter_tv_to(socket: &Path, tv: &SavedTv) -> Result<(), String> {
+    let payload = serde_json::to_vec(tv).map_err(|e| format!("serialize: {e}"))?;
+    let mut stream = UnixStream::connect(socket).map_err(|e| format!("connect {}: {e}", socket.display()))?;
+    let timeout = Some(Duration::from_secs(2));
+    let _ = stream.set_read_timeout(timeout);
+    let _ = stream.set_write_timeout(timeout);
+    stream.write_all(&payload).map_err(|e| format!("write: {e}"))?;
+    let _ = stream.shutdown(std::net::Shutdown::Write);
+    let mut reply = String::new();
+    let _ = stream.take(256).read_to_string(&mut reply);
+    let trimmed = reply.trim();
+    if trimmed == "ok" {
+        Ok(())
+    } else if trimmed.is_empty() {
+        Err("greeter TV helper closed without reply".into())
+    } else {
+        Err(trimmed.to_owned())
     }
 }
 
@@ -2061,5 +2250,62 @@ WAKEUP: MAC=a8:23:fe:11:22:33;Timeout=10\r\n\
             let _ = tx2.send(r);
         }));
         assert!(matches!(rx2.recv_timeout(Duration::from_secs(2)).unwrap(), Err(WebOsError::InvalidAddress(_))));
+    }
+
+    #[test]
+    fn wake_retries_wol_periodically_while_waiting_for_tv() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener); // Closed port so connect fails and retries until deadline.
+        let target = Target { ip: "127.0.0.1".into(), mac: None, client_key: "k".into(), hdmi_input: 2 };
+        let mut wol_retries = 0usize;
+        let res = wake_and_switch_with_wol(
+            Endpoint::Plain(addr),
+            &target,
+            Duration::from_millis(180),
+            Duration::from_millis(20),
+            Duration::from_millis(50),
+            || wol_retries += 1,
+        );
+        assert!(res.is_err());
+        assert!(wol_retries >= 2, "expected periodic WoL retries while TV unreachable, got {wol_retries}");
+    }
+
+    #[test]
+    fn saved_tv_validates_writes_0600_and_clears_when_disabled() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = std::env::temp_dir().join(format!("aizome-webos-saved-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("lg-tv.json");
+
+        let tv = SavedTv {
+            enabled: true,
+            ip: "192.168.1.50".into(),
+            mac: "A8-23-FE-11-22-33".into(),
+            name: "LG OLED".into(),
+            client_key: "deadbeef1234".into(),
+            hdmi_input: 2,
+        };
+        tv.write_or_remove(&path).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+
+        let loaded = SavedTv::load(&path).expect("loaded saved TV");
+        assert_eq!(loaded.mac, "a8:23:fe:11:22:33");
+        assert_eq!(loaded.to_target().unwrap().hdmi_input, 2);
+
+        // Disabling removes the file so the client key isn't left behind.
+        SavedTv { enabled: false, ..tv.clone() }.write_or_remove(&path).unwrap();
+        assert!(!path.exists());
+        assert!(SavedTv::load(&path).is_none());
+
+        // Invalid IP / MAC / key rejected cleanly.
+        assert!(SavedTv { ip: "0.0.0.0".into(), ..tv.clone() }.validated().is_err());
+        assert!(SavedTv { mac: "not-a-mac".into(), ..tv.clone() }.validated().is_err());
+        assert!(SavedTv { client_key: "bad key\n".into(), ..tv }.validated().is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

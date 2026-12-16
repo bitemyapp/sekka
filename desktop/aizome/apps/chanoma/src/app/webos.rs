@@ -17,7 +17,7 @@ use crate::pad::Family;
 use crate::rules::LgTvSettings;
 use crate::ui::keyboard::{Key, Keyboard, Typed};
 use crate::ui::signin::SignIn;
-use crate::webos::{Controller, DiscoveredTv, EdidLgTv, PairResult, SwitchOutcome, Target, WebOsError};
+use crate::webos::{Controller, DiscoveredTv, EdidLgTv, PairResult, SavedTv, SwitchOutcome, Target, WebOsError};
 
 /// Live LG webOS LAN state held by [`Chanoma`].
 #[derive(Default)]
@@ -79,9 +79,34 @@ impl Chanoma {
         self.logind = Some(aizome_sys::power::Logind::new(aizome_sys::Wake::new(move || {
             t.send(Msg::Power);
         })));
+        if self.settings.lg_tv.is_paired() {
+            self.sync_greeter_tv();
+        }
         if self.config.tv {
             self.maybe_wake_tv(false, cx);
         }
+    }
+
+    /// Publish the paired LG webOS TV state to `aizome-greeter`'s socket-activated
+    /// helper so the login screen can wake and switch the TV before sign-in.
+    pub fn sync_greeter_tv(&self) {
+        if !self.config.webos {
+            return;
+        }
+        let lg = &self.settings.lg_tv;
+        let saved = SavedTv {
+            enabled: lg.enabled,
+            ip: lg.ip.clone(),
+            mac: lg.mac.clone(),
+            name: lg.name.clone(),
+            client_key: lg.client_key.clone(),
+            hdmi_input: lg.clamped_hdmi(),
+        };
+        let _ = std::thread::Builder::new().name("chanoma-greeter-tv".into()).spawn(move || {
+            if let Err(e) = crate::webos::publish_greeter_tv(&saved) {
+                log::debug!("chanoma: greeter LG TV sync skipped: {e}");
+            }
+        });
     }
 
     /// Handle systemd-logind session events (waking the TV on system resume).
@@ -263,6 +288,7 @@ impl Chanoma {
                 self.lgtv.expired_notified = false;
                 self.lgtv.discovered.clear();
                 self.save_settings();
+                self.sync_greeter_tv();
                 let label = self.settings.lg_tv.display_name().to_owned();
                 log::info!("chanoma: paired LG TV {label} ({})", self.settings.lg_tv.ip);
                 self.toast_note(crate::ui::Note::Tv, format!("Paired {label}"), cx);
@@ -299,6 +325,7 @@ impl Chanoma {
         self.lgtv.expired_notified = false;
         self.lgtv.last_error = None;
         self.save_settings();
+        self.sync_greeter_tv();
         self.toast_note(crate::ui::Note::Tv, "LG TV forgotten", cx);
         if self.grownups.sub == Some(Sub::LgTv) {
             self.grownups.row = self.grownups_page().first_row();

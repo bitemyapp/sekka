@@ -1187,8 +1187,9 @@ impl Chanoma {
                         Act::None,
                     ));
                     rows.push((
-                        Row::new("Auto-wake & switch TV", Value::Switch(s.lg_tv.enabled))
-                            .detail("Wake TV and switch to this HDMI input on launch, resume, or controller wake"),
+                        Row::new("Auto-wake & switch TV", Value::Switch(s.lg_tv.enabled)).detail(
+                            "Wake TV and switch to this HDMI input on login screen, launch, resume, or controller wake",
+                        ),
                         Act::LgTvToggle,
                     ));
                     let hdmi_detail = match &self.lgtv.edid {
@@ -1551,6 +1552,7 @@ impl Chanoma {
             Act::LgTvHdmi => {
                 self.settings.lg_tv.hdmi_input = cycle(&[1u8, 2, 3, 4], self.settings.lg_tv.clamped_hdmi(), forward);
                 self.save_settings();
+                self.sync_greeter_tv();
                 return;
             }
             _ => return,
@@ -1771,6 +1773,7 @@ impl Chanoma {
             Act::LgTvToggle => {
                 self.settings.lg_tv.enabled = !self.settings.lg_tv.enabled;
                 self.save_settings();
+                self.sync_greeter_tv();
             }
             Act::LgTvHdmi => self.change(act, true, cx),
             Act::LgTvTest => self.maybe_wake_tv(true, cx),

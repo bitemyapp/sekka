@@ -19,6 +19,7 @@
 pub mod keyboard;
 pub mod look;
 pub mod pinpad;
+pub mod webos;
 
 use aizome_kit::layout::{Point, Rect, Size};
 use aizome_kit::sidestep_ui::Canvas;
