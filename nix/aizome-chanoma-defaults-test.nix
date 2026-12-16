@@ -36,6 +36,10 @@ let
     nixpkgs.config.allowUnfree = true;
     programs.aizome.chanoma.enable = false;
   };
+  noUpdates = alone {
+    nixpkgs.config.allowUnfree = true;
+    programs.aizome.chanoma.allowSystemUpdates = false;
+  };
   media = references.systems.aizome.config;
   # The same installed system as the binary cache publishes it
   # (packages.installed-systems).
@@ -114,6 +118,13 @@ assert builtins.elem "aizome-tv-kiosk" on.services.openssh.settings.DenyGroups;
 assert on.systemd.services ? aizome-tv-drives && on.systemd.paths ? aizome-tv-drives;
 assert !(lib.any (lib.hasInfix "/run/media/tv") on.systemd.tmpfiles.rules);
 assert !(off.systemd.services ? aizome-tv-drives) && !(off.systemd.paths ? aizome-tv-drives);
+# Scoped controller-only system updates from Chanoma: granted only to the
+# zero-argument Chanoma update action (never full Yukimi), and removed when
+# Chanoma or allowSystemUpdates is disabled.
+assert lib.hasInfix "org.aizome.Chanoma.update-system" on.security.polkit.extraConfig;
+assert !(lib.hasInfix "io.github.bitemyapp.Yukimi.change-system" on.security.polkit.extraConfig);
+assert !(lib.hasInfix "org.aizome.Chanoma.update-system" off.security.polkit.extraConfig);
+assert !(lib.hasInfix "org.aizome.Chanoma.update-system" noUpdates.security.polkit.extraConfig);
 # Where unfree packages are refused it still comes, without the browser
 # and those two cores.
 assert hasChanoma free;

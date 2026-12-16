@@ -28,9 +28,24 @@ pub enum Art {
     Waiting,
     /// Something went wrong.
     Oops,
+    /// Updating the system.
+    Update,
+    /// Update completed.
+    Done,
+    /// Restart needed to finish updating.
+    Restart,
     /// Press this button (setting a controller's buttons up): drawn as
     /// the controller's family prints it.
     Press(Button, Family),
+}
+
+/// A horizontal progress bar shown on full-screen status screens (system updates).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct ProgressBar {
+    /// Filled fraction in thousandths (`0..=1000`), or `None` when unknown.
+    pub permille: Option<u16>,
+    /// Secondary line below the bar (e.g. download/build summary).
+    pub summary: String,
 }
 
 /// A circular idle countdown shown below the prompt (button remapping's
@@ -54,6 +69,8 @@ pub struct Message {
     pub lines: Vec<String>,
     /// Optional circular countdown ring and explanation.
     pub countdown: Option<Countdown>,
+    /// Optional horizontal progress bar and summary line.
+    pub progress: Option<ProgressBar>,
     pub actions: Vec<String>,
 }
 
@@ -64,10 +81,20 @@ const BODY_W: f64 = 1080.0;
 const LINE_H: f64 = 50.0;
 const COUNTDOWN_H: f64 = 104.0;
 const COUNTDOWN_R: f64 = 34.0;
+const PROGRESS_H: f64 = 96.0;
+const PROGRESS_W: f64 = 760.0;
 
 impl Message {
     pub fn new(art: Art, title: impl Into<String>, body: impl Into<String>) -> Message {
-        Message { art, title: title.into(), body: body.into(), lines: Vec::new(), countdown: None, actions: Vec::new() }
+        Message {
+            art,
+            title: title.into(),
+            body: body.into(),
+            lines: Vec::new(),
+            countdown: None,
+            progress: None,
+            actions: Vec::new(),
+        }
     }
 
     pub fn actions(mut self, a: &[&str]) -> Message {
@@ -75,12 +102,13 @@ impl Message {
         self
     }
 
-    /// Where the words, list and countdown end: the words' lines estimated
-    /// generously (a hit test has no fonts to measure with).
+    /// Where the words, list, progress bar and countdown end: the words' lines
+    /// estimated generously (a hit test has no fonts to measure with).
     fn body_bottom(&self) -> f64 {
         let lines = if self.body.is_empty() { 0.0 } else { (self.body.chars().count() as f64 / 64.0).ceil() };
         let cd = if self.countdown.is_some() { COUNTDOWN_H } else { 0.0 };
-        BODY_TOP + 42.0 * lines + LINE_H * self.lines.len().min(6) as f64 + cd
+        let pb = if self.progress.is_some() { PROGRESS_H } else { 0.0 };
+        BODY_TOP + 42.0 * lines + LINE_H * self.lines.len().min(6) as f64 + cd + pb
     }
 
     fn action_rect(&self, i: usize) -> Rect {
@@ -112,14 +140,55 @@ impl Message {
                 }
             }
             Art::Oops => icon(c, Icon::TriangleAlert, at, 120.0, theme.role(Role::Danger)),
+            Art::Update => icon(c, Icon::Download, at, 120.0, theme.focus()),
+            Art::Done => icon(c, Icon::CircleCheck, at, 120.0, theme.role(Role::Success)),
+            Art::Restart => icon(c, Icon::RotateCw, at, 120.0, theme.role(Role::Warning)),
             Art::Press(b, family) => button_glyph(c, theme, family, b, at, 80.0),
         }
         let title = fit_text(theme, &self.title, W - 2.0 * 160.0, font(HEADLINE + 8.0, BOLD));
         text_centred(c, theme, &title, Point::new(W / 2.0, TITLE_Y), font(HEADLINE + 8.0, BOLD), theme.text());
         let mut y =
             paragraph(c, theme, &self.body, W / 2.0, BODY_TOP, BODY_W, font(BODY + 2.0, REGULAR), theme.text2());
+        if let Some(pb) = &self.progress {
+            let bar_y = y + 20.0;
+            let bar_x = (W - PROGRESS_W) / 2.0;
+            let track = Rect::new(bar_x, bar_y, bar_x + PROGRESS_W, bar_y + 18.0);
+            well(c, theme, track);
+            if let Some(permille) = pb.permille {
+                let frac = (f64::from(permille.min(1000)) / 1000.0).clamp(0.0, 1.0);
+                let fill_w = (PROGRESS_W * frac).round();
+                if fill_w > 0.0 {
+                    c.fill_rect(Rect::new(track.x0, track.y0, track.x0 + fill_w, track.y1), theme.focus());
+                }
+            } else {
+                // Indeterminate: a calm centred accent bar (Aizome doesn't spin).
+                let seg_w = (PROGRESS_W * 0.28).round();
+                let seg_x = (W - seg_w) / 2.0;
+                c.fill_rect(Rect::new(seg_x, track.y0, seg_x + seg_w, track.y1), theme.selection());
+            }
+            if !pb.summary.is_empty() {
+                let summary = fit_text(theme, &pb.summary, BODY_W, font(SMALL + 2.0, REGULAR));
+                text_centred(
+                    c,
+                    theme,
+                    &summary,
+                    Point::new(W / 2.0, bar_y + 52.0),
+                    font(SMALL + 2.0, REGULAR),
+                    theme.text3(),
+                );
+            }
+            y += PROGRESS_H;
+        }
         for l in self.lines.iter().take(6) {
-            text_centred(c, theme, l, Point::new(W / 2.0, y + LINE_H / 2.0 + 8.0), font(BODY, MEDIUM), theme.text());
+            let line = fit_text(theme, l, BODY_W, font(BODY, MEDIUM));
+            text_centred(
+                c,
+                theme,
+                &line,
+                Point::new(W / 2.0, y + LINE_H / 2.0 + 8.0),
+                font(BODY, MEDIUM),
+                theme.text(),
+            );
             y += LINE_H;
         }
         if let Some(cd) = &self.countdown {

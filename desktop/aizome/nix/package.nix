@@ -254,7 +254,7 @@ let
         ${testEnvironment}
         ${test} --no-run -p aizome-kit --lib
         ${test} --no-run -p aizome-sys -p aizome-shell -p aizome-hako --lib
-        ${test} --no-run -p aizome-chanoma --lib
+        ${test} --no-run -p aizome-chanoma --lib --bin aizome-chanoma-update
         ${test} --no-run -p aizome-gamepad -p aizome-sofa -p aizome-greeter --lib
         ${cargo}/bin/cargo test --offline --target ${target} --release --no-run -p aizome-comp-process-tests --lib
         runHook postCheck
@@ -300,9 +300,9 @@ rustPlatform.buildRustPackage (
       # saver that keeps the screen awake for a video answers real callers
       # on a bus of the test's own, as Files' show-in-folder service does.
       ${test} -p aizome-sys -p aizome-shell -p aizome-hako --lib --test file_manager --test screensaver
-      # Chanoma: its rules, controllers and frontend, and whole evenings
-      # played through a core of its tests' own (tests/chanoma.rs).
-      ${test} -p aizome-chanoma --lib --test chanoma
+      # Chanoma: its rules, controllers, scoped update helper and frontend, and
+      # whole evenings played through a core of its tests' own (tests/chanoma.rs).
+      ${test} -p aizome-chanoma --lib --bin aizome-chanoma-update --test chanoma
       # Controllers and the login screen with one: layouts, the PIN's ten
       # digits and chords, common pads through SDL's own database, and the
       # greeter's screens.
@@ -389,8 +389,13 @@ rustPlatform.buildRustPackage (
       ln -s ${yukimi}/bin/aizome-yukimi $out/bin/aizome-yukimi
       ln -sf ${yukimi}/share/applications/org.aizome.Yukimi.desktop $out/share/applications/
       ln -sf ${yukimi}/share/icons/hicolor/scalable/apps/org.aizome.Yukimi.svg $out/share/icons/hicolor/scalable/apps/
-      mkdir -p $chanoma/bin $chanoma/share/applications $chanoma/share/icons/hicolor/scalable/apps
+      mkdir -p $chanoma/bin $chanoma/libexec $chanoma/share/applications $chanoma/share/icons/hicolor/scalable/apps $chanoma/share/polkit-1/actions
       mv $out/bin/aizome-chanoma $chanoma/bin/
+      # Chanoma's scoped system update helper, run as root only through pkexec
+      # under its own polkit action, which names it by this path.
+      mv $out/bin/aizome-chanoma-update $chanoma/libexec/
+      substitute apps/chanoma/data/org.aizome.Chanoma.Update.policy.in $chanoma/share/polkit-1/actions/org.aizome.Chanoma.Update.policy \
+        --subst-var-by helper $chanoma/libexec/aizome-chanoma-update
       mv $out/share/applications/org.aizome.Chanoma.desktop $chanoma/share/applications/
       mv $out/share/icons/hicolor/scalable/apps/org.aizome.Chanoma.svg $chanoma/share/icons/hicolor/scalable/apps/
       # The TV account's session: the compositor alone with Chanoma.

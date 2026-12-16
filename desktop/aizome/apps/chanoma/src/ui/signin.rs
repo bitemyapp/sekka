@@ -17,12 +17,15 @@ pub struct SignIn {
     /// What went wrong, or that it's being checked.
     pub error: Option<String>,
     pub checking: bool,
+    /// Optional header icon and colour (defaults to a warning lock).
+    pub icon: Option<(Icon, Role)>,
 }
 
 impl SignIn {
     pub fn paint(&self, c: &mut Canvas, theme: &Theme) {
         let mid = W / 2.0;
-        icon(c, Icon::Lock, Point::new(mid, 150.0), 64.0, theme.role(Role::Warning));
+        let (glyph, role) = self.icon.unwrap_or((Icon::Lock, Role::Warning));
+        icon(c, glyph, Point::new(mid, 150.0), 64.0, theme.role(role));
         text_centred(c, theme, &self.title, Point::new(mid, 232.0), font(HEADLINE - 4.0, BOLD), theme.text());
         let mut y = 292.0;
         for l in &self.lines {

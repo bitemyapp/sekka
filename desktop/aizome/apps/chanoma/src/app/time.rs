@@ -47,9 +47,11 @@ impl Chanoma {
         if self.dirty_usage && self.usage_saved.is_none_or(|t| now.duration_since(t) >= Duration::from_secs(30)) {
             self.save_usage();
         }
-        // Grown-up mode locks itself, untouched, but not under a film.
+        // Grown-up mode locks itself, untouched, but not under a film or a
+        // running system update.
         if let Some(t) = self.grownup
             && !self.playing()
+            && !self.updating()
             && now.duration_since(t) >= Duration::from_secs(u64::from(self.settings.relock_minutes) * 60)
             && self.settings.setup_done
         {

@@ -1316,6 +1316,57 @@ group on NixOS, and `useradd` won't make an account whose group is
 already there, so the account could otherwise be removed once and never
 made again.
 
+### System updates
+
+In grown-up mode, Settings › Chanoma › *System updates* (`updates.rs`,
+`app/updates.rs`) checks upstream sources without administrator rights,
+shows whether an update or restart is pending, lets a grown-up install
+system updates and restart (or log out on the TV account) using only a
+game controller, and on Sekka systems includes an *Advanced › Update
+branch* submenu to choose or type which `bitemyapp/sekka` branch updates
+follow. Kids cannot open Settings or confirm the update, branch-switch,
+or restart prompts; grown-up mode's idle relock pauses while an update
+is actively running and resumes once it finishes.
+
+Rather than giving the TV account `sudo`, `wheel`, or access to
+`io.github.bitemyapp.Yukimi.change-system` (which accepts package lists,
+arbitrary input URLs, system choices such as `calamares.autoLogin`, lock
+files, rollback and deletion), Chanoma ships a dedicated scoped helper,
+`aizome-chanoma-update` (`src/bin/update.rs`), installed in
+`$chanoma/libexec/` under its own polkit action
+`org.aizome.Chanoma.update-system`:
+
+- **Polkit scope** (`programs.aizome.chanoma.allowSystemUpdates`, on by
+  default when Chanoma is enabled): authorizes
+  `org.aizome.Chanoma.update-system` without a password prompt only for
+  a local, active session belonging to `aizome-tv-kiosk` or `wheel`.
+  Other local accounts still authenticate as an administrator
+  (`auth_admin_keep`), and remote or inactive sessions are denied.
+  Setting `programs.aizome.chanoma.allowSystemUpdates = false` removes
+  the rule completely.
+- **Helper enforcement**: as root, `aizome-chanoma-update` accepts only
+  empty args/`update` or `follow <branch>` where `<branch>` is strictly
+  validated as a plain branch name on `bitemyapp/sekka` (rejecting
+  `refs/…` such as `refs/pull/…` so untrusted pull-request refs can
+  never be fetched), verifies that an `aizome-tv-kiosk` caller matches
+  the root-owned non-symlink `/var/lib/aizome/tv-account.toml`, checks
+  that `/etc/yukimi/system.json` and the NixOS configuration directory
+  and files are owned by root and not group- or world-writable (wheel
+  callers may own their own non-world-writable flake), resolves
+  `yukimi-helper` solely from root-owned `/nix/store/` paths, clears the
+  inherited environment, and `exec`s `yukimi-helper` with fixed
+  automatic-mode update arguments (`change --sekka [--follow sekka=<branch>]
+  --mode auto`, `change --update <locked root inputs> --mode auto`, or
+  `change --channels --mode auto`).
+- **Transaction safety**: `yukimi-helper` handles locking
+  (`/run/lock/yukimi.lock`), isolated execution in a transient systemd
+  service (`yukimi-operation-*.service`), disk-space checks, clean
+  cancellation via stdin EOF before activation commit, rollback on
+  failure, and `--mode auto` boot preparation whenever kernel, initrd,
+  or session-critical services change. Restarting afterwards goes
+  through `systemd-logind` (`org.freedesktop.login1.Manager.Reboot`),
+  so another signed-in session still blocks an unauthenticated reboot.
+
 ## Checking it
 
 ```sh

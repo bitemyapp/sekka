@@ -63,6 +63,14 @@ pub enum Do {
     ResetLayout,
     ChangePin,
     Lock,
+    /// Download and install system updates (grown-up settings).
+    UpdateSystem,
+    /// Switch the tracked Sekka branch and update (grown-up advanced settings).
+    SwitchBranch,
+    /// Type a custom Sekka branch name using the on-screen keyboard.
+    EditBranch,
+    /// Restart the computer to finish a prepared system update.
+    Restart,
     LogOut,
     Leave,
 }
@@ -83,6 +91,10 @@ impl Do {
             Do::ResetLayout => Icon::RefreshCw,
             Do::ChangePin => Icon::KeyRound,
             Do::Lock => Icon::Lock,
+            Do::UpdateSystem => Icon::Download,
+            Do::SwitchBranch => Icon::GitBranch,
+            Do::EditBranch => Icon::Keyboard,
+            Do::Restart => Icon::RotateCw,
             Do::LogOut | Do::Leave => Icon::LogOut,
         }
     }
@@ -104,6 +116,10 @@ impl Do {
             Do::ResetLayout => "Reset",
             Do::ChangePin => "Change",
             Do::Lock => "Lock",
+            Do::UpdateSystem => "Update",
+            Do::SwitchBranch => "Switch",
+            Do::EditBranch => "Type",
+            Do::Restart => "Restart",
             Do::LogOut => "Log out",
             Do::Leave => "Leave",
         }
@@ -113,7 +129,9 @@ impl Do {
     /// as the picker's plus; removing red.
     fn ink(self, theme: &Theme) -> aizome_kit::Color {
         match self {
-            Do::Add | Do::Allow => theme.role(Role::Success),
+            Do::Add | Do::Allow | Do::UpdateSystem => theme.role(Role::Success),
+            Do::SwitchBranch => theme.role(Role::Accent),
+            Do::Restart => theme.role(Role::Warning),
             Do::Remove => theme.role(Role::Danger),
             _ => theme.text(),
         }

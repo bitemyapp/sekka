@@ -35,6 +35,7 @@ pub const SECTIONS: [&str; 8] =
 /// The sections opened by number.
 pub const FOLDERS: usize = 4;
 pub const CONTROLLERS: usize = 5;
+pub const CHANOMA: usize = 7;
 
 /// Each section's icon and the colour of its square, as Settei's side list
 /// has them.
@@ -82,6 +83,10 @@ pub enum Sub {
     Folder(usize),
     /// One connected controller: status, button labels, vibration test, remapping.
     Controller(u32),
+    /// System updates: check upstream, apply scoped updates, restart when needed.
+    Updates,
+    /// Advanced: choose which `bitemyapp/sekka` branch system updates follow.
+    UpdateBranch,
 }
 
 /// Looking for games on the drives.
@@ -169,6 +174,12 @@ enum Act {
     ChangePin,
     Relock,
     Lock,
+    CheckUpdates,
+    UpdateSystem,
+    SelectBranch(String),
+    TypeBranch,
+    RefreshBranches,
+    RestartSystem,
     Leave,
 }
 
@@ -509,6 +520,9 @@ impl Chanoma {
         if let Some(s) = section {
             self.grownups = State { section: s, ..State::default() };
         }
+        if !self.updates.inspected {
+            self.refresh_update_status();
+        }
         self.go(Screen::GrownUps, cx);
         self.focus = self.grownups.focus();
     }
@@ -790,6 +804,9 @@ impl Chanoma {
                 rows.push((Row::new("Lock now", Value::Do(Do::Lock)).detail("Back to kids' mode"), Act::Lock));
             }
             _ => {
+                rows.push((Row::heading("System"), Act::None));
+                rows.push((self.updates_summary_row(), Act::Open(Sub::Updates)));
+                rows.push((Row::heading("Chanoma"), Act::None));
                 let leave = if self.config.tv {
                     Row::new("Log Out", Value::Do(Do::LogOut)).detail("Back to the login screen")
                 } else {
@@ -1048,6 +1065,32 @@ impl Chanoma {
                     ));
                 }
             }
+            Sub::Updates => {
+                use super::updates::UpdatesRowAct;
+                for (row, act) in self.updates_sub_rows() {
+                    let act = match act {
+                        UpdatesRowAct::None => Act::None,
+                        UpdatesRowAct::Check => Act::CheckUpdates,
+                        UpdatesRowAct::Update => Act::UpdateSystem,
+                        UpdatesRowAct::OpenBranch => Act::Open(Sub::UpdateBranch),
+                        UpdatesRowAct::Restart => Act::RestartSystem,
+                        UpdatesRowAct::LogOut => Act::Leave,
+                    };
+                    rows.push((row, act));
+                }
+            }
+            Sub::UpdateBranch => {
+                use super::updates::BranchRowAct;
+                for (row, act) in self.update_branch_sub_rows() {
+                    let act = match act {
+                        BranchRowAct::None => Act::None,
+                        BranchRowAct::Select(branch) => Act::SelectBranch(branch),
+                        BranchRowAct::TypeCustom => Act::TypeBranch,
+                        BranchRowAct::Refresh => Act::RefreshBranches,
+                    };
+                    rows.push((row, act));
+                }
+            }
         }
         rows
     }
@@ -1114,6 +1157,8 @@ impl Chanoma {
                     .unwrap_or_else(|| "Controller".into());
                 format!("Controllers › {name}")
             }
+            Some(Sub::Updates) => "Chanoma › System updates".into(),
+            Some(Sub::UpdateBranch) => "System updates › Update branch".into(),
             None if self.settings.setup_done => "Settings".into(),
             None => "Set up Chanoma".into(),
         };
@@ -1209,6 +1254,14 @@ impl Chanoma {
 
     /// Back from a page opened from a row, to that row.
     fn close_sub(&mut self) {
+        if self.grownups.sub == Some(Sub::UpdateBranch) {
+            self.grownups.sub = Some(Sub::Updates);
+            self.grownups.first = 0;
+            let page = self.grownups_page();
+            self.grownups.row =
+                page.rows.iter().position(|r| r.label == "Update branch").unwrap_or_else(|| page.first_row());
+            return;
+        }
         self.grownups.sub = None;
         self.grownups.row = self.grownups.back_to;
         self.grownups.first = 0;
@@ -1371,6 +1424,17 @@ impl Chanoma {
                 self.settings.games_allowed.extend(keys);
                 self.save_settings();
             }
+            Act::Open(Sub::Updates) => {
+                self.enter_updates_page(cx);
+                self.open_sub(Sub::Updates);
+                self.focus_updates_row();
+            }
+            Act::Open(Sub::UpdateBranch) => {
+                self.enter_update_branch_page(cx);
+                self.grownups.sub = Some(Sub::UpdateBranch);
+                self.grownups.first = 0;
+                self.grownups.row = self.grownups_page().first_row();
+            }
             Act::Open(sub) => self.open_sub(sub),
             Act::FindGames => {
                 self.find_games();
@@ -1472,6 +1536,12 @@ impl Chanoma {
             // be enough to take the PIN over.
             Act::ChangePin => self.ask_pin(super::AfterPin::NewPin, cx),
             Act::Lock => self.lock(cx),
+            Act::CheckUpdates => self.check_system_updates(cx),
+            Act::UpdateSystem => self.open_menu(super::MenuKind::UpdateSystem, cx),
+            Act::SelectBranch(branch) => self.confirm_follow_branch(branch, cx),
+            Act::TypeBranch => self.start_branch_input(cx),
+            Act::RefreshBranches => self.fetch_update_branches(cx),
+            Act::RestartSystem => self.open_menu(super::MenuKind::Restart, cx),
             Act::Leave => {
                 self.leave_grownups(cx);
                 self.shutdown();
