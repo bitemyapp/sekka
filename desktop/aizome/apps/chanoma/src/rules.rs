@@ -272,6 +272,10 @@ pub struct CustomService {
     pub url: String,
 }
 
+fn yes() -> bool {
+    true
+}
+
 /// Everything the grown-ups set.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -322,6 +326,9 @@ pub struct Settings {
     pub controller_labels: BTreeMap<String, ButtonLabels>,
     /// The browser services open in (a command); none to find Chrome.
     pub browser: Option<String>,
+    /// Wake the television and switch its input with HDMI-CEC One Touch Play.
+    #[serde(default = "yes")]
+    pub cec_wake: bool,
     /// A grown-up has been through the first setup.
     pub setup_done: bool,
 }
@@ -352,6 +359,7 @@ impl Default for Settings {
             confirm: Confirm::Auto,
             controller_labels: BTreeMap::new(),
             browser: None,
+            cec_wake: true,
             setup_done: false,
         }
     }
@@ -651,5 +659,6 @@ mod tests {
         assert_eq!(s.services, vec!["netflix".to_owned()]);
         assert!(s.setup_done && s.pin.is_none() && s.relock_minutes == 15);
         assert_eq!(s.new_films, NewGames::Ask);
+        assert!(s.cec_wake);
     }
 }

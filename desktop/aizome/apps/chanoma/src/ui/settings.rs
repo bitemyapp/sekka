@@ -64,6 +64,7 @@ pub enum Do {
     ResetLayout,
     ChangePin,
     Lock,
+    WakeTv,
     LogOut,
     Leave,
 }
@@ -84,6 +85,7 @@ impl Do {
             Do::ResetLayout => Icon::RefreshCw,
             Do::ChangePin => Icon::KeyRound,
             Do::Lock => Icon::Lock,
+            Do::WakeTv => Icon::Tv,
             Do::LogOut | Do::Leave => Icon::LogOut,
         }
     }
@@ -104,6 +106,7 @@ impl Do {
             Do::ResetLayout => "Reset",
             Do::ChangePin => "Change",
             Do::Lock => "Lock",
+            Do::WakeTv => "Wake TV",
             Do::LogOut => "Log out",
             Do::Leave => "Leave",
         }

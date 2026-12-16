@@ -14,6 +14,7 @@ all from a controller, with a grown-up's PIN on what kids may do.
                  read no controllers (a preview beside a desktop that has them)
   --no-drives    leave drives plugged in for someone to open (Chanoma opens
                  them as it starts and as they come)
+  --no-cec       do not open HDMI-CEC adapters or watch for system resume
   --reset-pin    forget the grown-ups' PIN (the next start asks for a new
                  one), for a grown-up who has forgotten it
   --tv           the TV account's Chanoma (its session is Chanoma alone):
@@ -62,6 +63,7 @@ fn main() {
     config.silent = args.iter().any(|a| a == "--silent");
     config.pads = !args.iter().any(|a| a == "--no-controllers");
     config.drives = !args.iter().any(|a| a == "--no-drives");
+    config.cec = !args.iter().any(|a| a == "--no-cec");
     config.tv = args.iter().any(|a| a == "--tv");
     config.signals = true;
     let mut app = Chanoma::new(config);
