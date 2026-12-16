@@ -269,7 +269,7 @@ pub fn from_database(entry: &str, caps: &Caps) -> Mapping {
 /// The kernel's gamepad layout, with Microsoft's left and top buttons put
 /// back where they are.
 pub fn from_kernel(caps: &Caps) -> Mapping {
-    let xbox = caps.driver == "xpad" || caps.id.vendor == 0x045e;
+    let xbox = caps.driver == "xpad" || caps.driver == "xpadneo" || caps.id.vendor == 0x045e;
     let (north, west) = if xbox { (BTN_WEST, BTN_NORTH) } else { (BTN_NORTH, BTN_WEST) };
     let mut binds = Vec::new();
     let mut key = |code: u16, b: Button| {
@@ -455,6 +455,24 @@ mod tests {
         assert_eq!(bind(&ps, Output::Button(Button::West)), Some(Input::Key(BTN_WEST)), "the square");
         assert_eq!(bind(&ps, Output::Axis(Axis::RightX)), Some(Input::Abs { code: ABS_RX, half: 0, invert: false }));
         assert_eq!(bind(&ps, Output::Axis(Axis::L2)), Some(Input::Abs { code: ABS_Z, half: 0, invert: false }));
+        // xpadneo exposes Bluetooth Xbox Series controllers with standard xpad axes.
+        let xpadneo = Caps {
+            name: "Xbox Wireless Controller".into(),
+            id: InputId { bustype: BUS_BLUETOOTH, vendor: 0x045e, product: 0x028e, version: 0x1130 },
+            keys: Bits::with(&[
+                BTN_SOUTH, BTN_EAST, BTN_NORTH, BTN_WEST, BTN_TL, BTN_TR, BTN_SELECT, BTN_START, BTN_MODE, BTN_THUMBL,
+                BTN_THUMBR,
+            ]),
+            abs: Bits::with(&[ABS_X, ABS_Y, ABS_Z, ABS_RX, ABS_RY, ABS_RZ, ABS_HAT0X, ABS_HAT0Y]),
+            driver: "xpadneo".into(),
+            ..Caps::default()
+        };
+        let m = resolve(&xpadneo, &HashMap::new(), &db);
+        assert_eq!(bind(&m, Output::Button(Button::West)), Some(Input::Key(BTN_NORTH)));
+        assert_eq!(bind(&m, Output::Button(Button::North)), Some(Input::Key(BTN_WEST)));
+        assert_eq!(bind(&m, Output::Axis(Axis::RightX)), Some(Input::Abs { code: ABS_RX, half: 0, invert: false }));
+        assert_eq!(bind(&m, Output::Axis(Axis::L2)), Some(Input::Abs { code: ABS_Z, half: 0, invert: false }));
+        assert_eq!(bind(&m, Output::Axis(Axis::R2)), Some(Input::Abs { code: ABS_RZ, half: 0, invert: false }));
     }
 
     #[test]

@@ -14,7 +14,7 @@
 //! (it also lifts bedtime for that long), or unlock grown-up mode, where
 //! nothing is limited until it locks again.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
@@ -208,6 +208,63 @@ pub enum NewGames {
 /// Which button says yes in Chanoma's menus (and the login screen's).
 pub use crate::pad::Confirm;
 
+/// Which face-button labels and colours to show for a controller.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ButtonLabels {
+    /// Detect from the controller's maker and name.
+    #[default]
+    Auto,
+    /// A on the right, B on the bottom (Nintendo layout).
+    Nintendo,
+    /// A on the bottom, B on the right (Xbox).
+    Xbox,
+    /// Cross, circle, square, triangle (PlayStation).
+    PlayStation,
+    /// Positional dots, no letters.
+    Generic,
+}
+
+impl ButtonLabels {
+    pub const ALL: [ButtonLabels; 5] = [
+        ButtonLabels::Auto,
+        ButtonLabels::Nintendo,
+        ButtonLabels::Xbox,
+        ButtonLabels::PlayStation,
+        ButtonLabels::Generic,
+    ];
+
+    /// Resolve against the controller's auto-detected family.
+    pub fn resolve(self, detected: crate::pad::Family) -> crate::pad::Family {
+        use crate::pad::Family;
+        match self {
+            ButtonLabels::Auto => detected,
+            ButtonLabels::Nintendo => Family::Nintendo,
+            ButtonLabels::Xbox => Family::Xbox,
+            ButtonLabels::PlayStation => Family::PlayStation,
+            ButtonLabels::Generic => Family::Generic,
+        }
+    }
+
+    /// Short name for the detected or chosen family.
+    pub fn family_name(family: crate::pad::Family) -> &'static str {
+        use crate::pad::Family;
+        match family {
+            Family::Nintendo => "Nintendo (A right)",
+            Family::Xbox => "Xbox (A bottom)",
+            Family::PlayStation => "PlayStation",
+            Family::Generic | Family::Keyboard => "Positions",
+        }
+    }
+
+    pub fn choice_label(self, detected: crate::pad::Family) -> String {
+        match self {
+            ButtonLabels::Auto => format!("Auto ({})", Self::family_name(detected)),
+            other => Self::family_name(other.resolve(detected)).to_owned(),
+        }
+    }
+}
+
 /// A site a grown-up added.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct CustomService {
@@ -260,6 +317,9 @@ pub struct Settings {
     /// Minutes untouched before grown-up mode locks again.
     pub relock_minutes: u32,
     pub confirm: Confirm,
+    /// Per-controller button label overrides, keyed by SDL GUID.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub controller_labels: BTreeMap<String, ButtonLabels>,
     /// The browser services open in (a command); none to find Chrome.
     pub browser: Option<String>,
     /// A grown-up has been through the first setup.
@@ -290,6 +350,7 @@ impl Default for Settings {
             limits: Limits::default(),
             relock_minutes: 15,
             confirm: Confirm::Auto,
+            controller_labels: BTreeMap::new(),
             browser: None,
             setup_done: false,
         }

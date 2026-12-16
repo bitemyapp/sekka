@@ -233,6 +233,13 @@ let
     paths = map coreLibraries (lib.reverseList cfg.chanoma.cores);
     postBuild = lib.optionalString (cfg.chanoma.cores == [ ]) "mkdir -p $out/lib/retroarch/cores";
   };
+  bluetoothControllers = cfg.chanoma.enable && config.hardware.bluetooth.enable;
+  # NixOS's xpadneo module turns Bluetooth on unconditionally. Basing its
+  # enable option on Bluetooth would recurse. Supply just the driver by
+  # default and leave explicit choices (including false) to that module.
+  defaultXpadneo =
+    bluetoothControllers
+    && options.hardware.xpadneo.enable.highestPrio == (lib.mkOptionDefault false).priority;
   # Desktop launchers use the catalog's keyring policy. Chanoma opens
   # its own profiles through CHANOMA_BROWSER above.
   withKeyring = import ../../../installer/genkan/rust/src/keyring.nix { inherit lib pkgs; };
@@ -600,10 +607,56 @@ in
     # (docs/chanoma.md, "Decided on purpose"), and Sekka's
     # nix/aizome-chanoma-defaults-test.nix fails without it. One system
     # sets either back with hardware.bluetooth.settings.General.
-    hardware.bluetooth.settings.General = lib.mkIf cfg.chanoma.enable {
-      FastConnectable = lib.mkDefault true;
-      JustWorksRepairing = lib.mkDefault "always";
+    hardware.bluetooth.settings = lib.mkIf bluetoothControllers {
+      General = {
+        FastConnectable = lib.mkDefault true;
+        JustWorksRepairing = lib.mkDefault "always";
+        # Exposes GATT Battery1 reporting and modern BLE interfaces for controllers.
+        Experimental = lib.mkDefault true;
+      };
+      # Interlaced page scan for faster Classic Bluetooth reconnects when a
+      # sleeping controller (8BitDo, Switch Pro, DualSense) wakes up.
+      BR = {
+        PageScanType = lib.mkDefault 1;
+      };
+      # Low-latency BLE link parameters (units of 1.25 ms: 8.75-11.25 ms,
+      # zero skipped connection events, 2 s supervision timeout) for BLE
+      # controllers such as Xbox Series X|S and BLE 8BitDo modes.
+      LE = {
+        MinConnectionInterval = lib.mkDefault 7;
+        MaxConnectionInterval = lib.mkDefault 9;
+        ConnectionLatency = lib.mkDefault 0;
+        ConnectionSupervisionTimeout = lib.mkDefault 200;
+      };
+      # NixOS derives Policy.AutoEnable from hardware.bluetooth.powerOnBoot.
+      # Leave Classic HID out of ReconnectUUIDs so outbound retries cannot
+      # collide with the controller's own reconnect.
     };
+    # Modern BLE HOGP controllers use userspace uhid; never drop idle pads
+    # from the host side (controllers manage their own sleep).
+    hardware.bluetooth.input = lib.mkIf bluetoothControllers {
+      General = {
+        UserspaceHID = lib.mkDefault true;
+        IdleTimeout = lib.mkDefault 0;
+      };
+    };
+    # Load uhid ahead of BlueZ for UserspaceHID and xpadneo for Xbox
+    # controller rumble, battery reports and button mappings.
+    boot.kernelModules = lib.mkIf bluetoothControllers (
+      [ "uhid" ] ++ lib.optional defaultXpadneo "hid_xpadneo"
+    );
+    boot.extraModulePackages = lib.mkIf defaultXpadneo [ config.boot.kernelPackages.xpadneo ];
+    # Keep USB Bluetooth adapters from autosuspending mid-handshake.
+    boot.extraModprobeConfig = lib.mkIf bluetoothControllers ''
+      options btusb enable_autosuspend=0
+    '';
+    # Allow local desktop and TV sessions to update controller player
+    # indicator LEDs (hid-nintendo, hid-playstation, xpad).
+    services.udev.extraRules = lib.mkIf cfg.chanoma.enable ''
+      ACTION=="add|change", SUBSYSTEM=="leds", KERNEL=="*player*", RUN+="${pkgs.coreutils}/bin/chmod -f 0666 /sys%p/brightness"
+      ACTION=="add|change", SUBSYSTEM=="leds", KERNEL=="*rgb:indicator*", RUN+="${pkgs.coreutils}/bin/chmod -f 0666 /sys%p/brightness /sys%p/multi_intensity"
+      ACTION=="add|change", SUBSYSTEM=="leds", KERNEL=="xpad*", RUN+="${pkgs.coreutils}/bin/chmod -f 0666 /sys%p/brightness"
+    '';
     systemd.user.generators = lib.mkIf cfg.chanoma.enable { aizome-tv-units = tvUnits; };
     # The TV account's drives, for every account to read
     # (chanoma.shareTvDrives): UDisks keeps to a /run/media/USER that's

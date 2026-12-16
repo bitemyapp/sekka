@@ -22,7 +22,27 @@ use std::sync::{Arc, Mutex, mpsc};
 use zbus::zvariant::{ObjectPath, OwnedObjectPath};
 
 const AGENT_PATH: &str = "/org/aizome/bluetooth/agent";
-const CAPABILITY: &str = "KeyboardDisplay";
+
+/// What the pairing agent can show or take from the person, as BlueZ's
+/// `RegisterAgent` capability string.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AgentCapability {
+    /// Can show codes and take typed ones (desktop settings).
+    #[default]
+    KeyboardDisplay,
+    /// Can neither show nor take codes: SSP and LE pairing select Just Works
+    /// without prompting for a passkey (a television pairing controllers).
+    NoInputNoOutput,
+}
+
+impl AgentCapability {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            AgentCapability::KeyboardDisplay => "KeyboardDisplay",
+            AgentCapability::NoInputNoOutput => "NoInputNoOutput",
+        }
+    }
+}
 
 /// What BlueZ asks of the person.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -234,16 +254,16 @@ pub(crate) struct Worker {
 }
 
 enum Op {
-    Register(Bus, Prompt, Done<()>),
+    Register(Bus, AgentCapability, Prompt, Done<()>),
     Unregister(Done<()>),
 }
 
 impl Worker {
     /// Serves the agent and makes it BlueZ's default (replacing one
     /// registered before); the task says how it went.
-    pub(crate) fn register(&self, bus: &Bus, prompt: Prompt, wake: Wake) -> Task<()> {
+    pub(crate) fn register(&self, bus: &Bus, capability: AgentCapability, prompt: Prompt, wake: Wake) -> Task<()> {
         let (task, done) = Task::pending(wake);
-        self.send(Op::Register(bus.clone(), prompt, done));
+        self.send(Op::Register(bus.clone(), capability, prompt, done));
         task
     }
 
@@ -277,10 +297,10 @@ fn serve(ops: mpsc::Receiver<Op>) {
     let mut current: Option<Registration> = None;
     for op in ops {
         match op {
-            Op::Register(bus, prompt, done) => {
+            Op::Register(bus, capability, prompt, done) => {
                 // The one before goes first (its Drop unregisters it).
                 current = None;
-                match register(&bus, prompt) {
+                match register(&bus, capability, prompt) {
                     Ok(r) => {
                         current = Some(r);
                         done.finish(Ok(()));
@@ -303,7 +323,7 @@ pub(crate) struct Registration {
     bus: Bus,
 }
 
-pub(crate) fn register(bus: &Bus, prompt: Prompt) -> Result<Registration> {
+pub(crate) fn register(bus: &Bus, capability: AgentCapability, prompt: Prompt) -> Result<Registration> {
     let conn = bus.connection().clone();
     let agent = Agent { bus: bus.clone(), prompt, current: Mutex::new(None) };
     zbus::block_on(async {
@@ -314,7 +334,7 @@ pub(crate) fn register(bus: &Bus, prompt: Prompt) -> Result<Registration> {
     crate::bus::wait_until_serving(bus, AGENT_PATH)?;
     let path = ObjectPath::try_from(AGENT_PATH)?;
     let registered = bus
-        .call::<_, ()>(BLUEZ, "/org/bluez", "org.bluez.AgentManager1", "RegisterAgent", &(&path, CAPABILITY))
+        .call::<_, ()>(BLUEZ, "/org/bluez", "org.bluez.AgentManager1", "RegisterAgent", &(&path, capability.as_str()))
         .or_else(|error| match &error {
             Error::DBus { name, .. } if name == "org.bluez.Error.AlreadyExists" => Ok(()),
             _ => Err(error),

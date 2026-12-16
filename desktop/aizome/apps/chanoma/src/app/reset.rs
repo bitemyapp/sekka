@@ -98,7 +98,7 @@ impl Chanoma {
     pub fn reset_keyboard(&self) -> Option<Keyboard> {
         let r = self.reset.as_ref()?;
         let family = match self.family {
-            Family::Keyboard => self.controllers.first().map_or(Family::Generic, |p| p.family),
+            Family::Keyboard => self.controllers.first().map_or(Family::Generic, |p| self.controller_family(p)),
             f => f,
         };
         let n = r.password.chars().count();

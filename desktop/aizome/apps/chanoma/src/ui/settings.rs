@@ -51,8 +51,16 @@ pub enum Do {
     Allow,
     KeepFromKids,
     Pair,
-    /// A controller's buttons.
+    /// Manage a paired Bluetooth controller (connect, forget and pair again, forget).
+    Manage,
+    /// Remap a controller's buttons.
     SetUp,
+    /// Pulse a controller's vibration motors.
+    TestRumble,
+    /// Swap this controller into Player 1.
+    MakePlayerOne,
+    /// Restore a controller's default button mapping.
+    ResetLayout,
     ChangePin,
     Lock,
     LogOut,
@@ -69,7 +77,10 @@ impl Do {
             Do::Allow => Icon::Eye,
             Do::KeepFromKids => Icon::EyeOff,
             Do::Pair => Icon::Bluetooth,
+            Do::Manage => Icon::Settings,
             Do::SetUp => Icon::SlidersHorizontal,
+            Do::TestRumble | Do::MakePlayerOne => Icon::Gamepad2,
+            Do::ResetLayout => Icon::RefreshCw,
             Do::ChangePin => Icon::KeyRound,
             Do::Lock => Icon::Lock,
             Do::LogOut | Do::Leave => Icon::LogOut,
@@ -86,7 +97,11 @@ impl Do {
             Do::Allow => "Allow",
             Do::KeepFromKids => "Keep from kids",
             Do::Pair => "Pair",
-            Do::SetUp => "Set up",
+            Do::Manage => "Options",
+            Do::SetUp => "Remap",
+            Do::TestRumble => "Test",
+            Do::MakePlayerOne => "Make Player 1",
+            Do::ResetLayout => "Reset",
             Do::ChangePin => "Change",
             Do::Lock => "Lock",
             Do::LogOut => "Log out",

@@ -249,6 +249,7 @@ fn controller(id: u32, family: Family) -> PadInfo {
         family,
         bluetooth: true,
         guid: String::new(),
+        uniq: String::new(),
         battery: Some((80, false)),
         source: aizome_gamepad::mapping::Source::Database,
         rumble: true,

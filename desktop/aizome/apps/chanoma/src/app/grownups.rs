@@ -11,20 +11,23 @@
 //! at once or one by one, the shoulder buttons running down the list a
 //! letter at a time.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use aizome_kit::prelude::*;
+use aizome_sys::Task;
+use aizome_sys::bluetooth::BluetoothState;
 
 use super::{Chanoma, Input, Msg, Screen};
 use crate::clock::minute_label;
 use crate::pad::mapping::{Input as PadInput, Mapping, Output, Source};
-use crate::pad::{Axis, Button, Dir};
-use crate::rules::{Bedtime, Confirm, CustomService, NewGames};
+use crate::pad::{Axis, Button, Dir, PadInfo};
+use crate::rules::{Bedtime, ButtonLabels, Confirm, CustomService, NewGames};
 use crate::services::{CATALOG, ForKids};
 use crate::ui::Focus;
-use crate::ui::screens::{Art, Message};
+use crate::ui::screens::{Art, Countdown, Message};
 use crate::ui::settings::{Do, Page, Row, Value};
 
 pub const SECTIONS: [&str; 8] =
@@ -77,6 +80,8 @@ pub enum Sub {
     Found,
     /// One of the folders: what it holds, looking again, removing it.
     Folder(usize),
+    /// One connected controller: status, button labels, vibration test, remapping.
+    Controller(u32),
 }
 
 /// Looking for games on the drives.
@@ -156,6 +161,10 @@ enum Act {
     TryDrive(usize),
     Pair,
     SetUp(u32),
+    ControllerLabels(u32),
+    TestRumble(u32),
+    MakePlayerOne(u32),
+    ResetLayout(u32),
     Confirm,
     ChangePin,
     Relock,
@@ -197,25 +206,196 @@ fn cycle<T: PartialEq + Copy>(options: &[T], v: T, forward: bool) -> T {
     options[if forward { (i + 1) % n } else { (i + n - 1) % n }]
 }
 
-/// Pairing controllers: BlueZ, and what's been tried.
+/// What a Bluetooth device action is doing right now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PairOp {
+    Pair,
+    Connect,
+    Disconnect,
+    Forget,
+    /// Forget a stale bond so the controller can be paired fresh.
+    Repair,
+}
+
+impl PairOp {
+    fn verb(self) -> &'static str {
+        match self {
+            PairOp::Pair => "Pairing…",
+            PairOp::Connect => "Connecting…",
+            PairOp::Disconnect => "Disconnecting…",
+            PairOp::Forget | PairOp::Repair => "Forgetting…",
+        }
+    }
+}
+
+/// The paired device whose options menu is open.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PairMenuDevice {
+    pub path: String,
+    pub name: String,
+    pub connected: bool,
+    pub trusted: bool,
+}
+
+/// How long an ACL-connected controller with no evdev pad waits before Chanoma
+/// kicks BlueZ's HID profile open once.
+const ACL_STUCK_WAIT: Duration = Duration::from_secs(3);
+
+/// Passive background Bluetooth watcher for couch-TV sessions (never runs
+/// discovery, never registers an agent, and NEVER calls outbound `Connect()` on
+/// disconnected devices — inbound Classic HID and kernel BLE HOGP auto-connect
+/// fail with `EINPROGRESS (114)` if a client holds an outbound `Connect()` lock).
+pub struct CouchBt {
+    pub bt: aizome_sys::bluetooth::Bluetooth,
+    powered_tried: bool,
+    pub pending_acl: HashMap<String, Instant>,
+    /// Devices already kicked once during their current `Connected == true`
+    /// epoch (cleared when `Connected` drops or the evdev pad comes up).
+    acl_kicked: HashSet<String>,
+}
+
+impl CouchBt {
+    pub fn start(tx: aizome_kit::MsgSender<Msg>) -> CouchBt {
+        let bt = aizome_sys::bluetooth::Bluetooth::new(aizome_sys::Wake::new(move || {
+            tx.send(Msg::BtWatch);
+        }));
+        CouchBt { bt, powered_tried: false, pending_acl: HashMap::new(), acl_kicked: HashSet::new() }
+    }
+}
+
+/// Pairing and managing Bluetooth controllers.
 pub struct Pairing {
     pub bt: aizome_sys::bluetooth::Bluetooth,
     pub adapter: Option<String>,
     /// How far the adapter has got towards looking for controllers.
     pub search: Search,
-    /// Devices whose Pair request has not yet completed.
-    pub pending: HashSet<String>,
-    /// Successful requests whose BlueZ snapshot may still say unpaired.
-    paired: HashSet<String>,
-    /// What each found controller is doing, for the list.
-    pub status: Vec<(String, String)>,
+    agent: AgentState,
+    /// Only the current adapter's request may advance the search.
+    radio: Option<Task<()>>,
+    /// The single device action currently in flight.
+    pub busy: Option<(String, PairOp)>,
+    /// The device allowed to auto-accept BlueZ agent prompts while pairing
+    /// (shared with the agent callback thread).
+    target: Arc<Mutex<Option<String>>>,
+    /// Already paired & trusted devices allowed to authorize HID/HOGP services
+    /// without prompting (shared with the agent callback thread).
+    trusted: Arc<Mutex<HashSet<String>>>,
+    /// Last error per device path, shown on its row until retried or removed.
+    pub errors: HashMap<String, String>,
+    /// Whether non-controller nearby Bluetooth devices are also listed.
+    pub show_all: bool,
+    /// Keep the actions and the rows shown to the user together until the
+    /// next refresh. BlueZ's worker can publish a new snapshot at any time.
+    rows: Vec<(Row, PairAct)>,
+    /// Keep the selection through transient status screens during a restart.
+    selected: PairAct,
+    pub(super) revision: u64,
+    /// Selected row and scroll offset in the pairing page.
+    pub row: usize,
+    pub first: usize,
+    /// The paired controller whose options menu is currently open.
+    pub menu_device: Option<PairMenuDevice>,
     pub connected: usize,
+}
+
+enum AgentState {
+    Idle,
+    Registering(Task<()>),
+    Ready,
+    Failed(String),
+}
+
+impl Pairing {
+    fn select_row(&mut self, row: usize) {
+        if row != self.row {
+            self.revision += 1;
+            self.row = row;
+        }
+        match &self.rows[row].1 {
+            PairAct::None | PairAct::Busy(_) | PairAct::RetryAgent | PairAct::RetryRadio => {}
+            action => self.selected = action.clone(),
+        }
+    }
+
+    // Task completion wakes the same Bluetooth listener as a device change.
+    // When BlueZ goes away, discard its pending reply as well as its agent.
+    fn update_agent(&mut self, available: bool) {
+        if !available {
+            self.agent = AgentState::Idle;
+            return;
+        }
+        if matches!(self.agent, AgentState::Idle) {
+            self.agent = AgentState::Registering(register_controller_agent(self));
+        }
+        if let AgentState::Registering(task) = &self.agent
+            && let Some(result) = task.take()
+        {
+            self.agent = match result {
+                Ok(()) => AgentState::Ready,
+                Err(e) => {
+                    log::warn!("chanoma: registering the Bluetooth agent: {e}");
+                    AgentState::Failed(bluetooth_reason(&e))
+                }
+            };
+        }
+    }
+
+    fn restart_search(&mut self) {
+        if self.search == Search::Looking
+            && self.busy.is_none()
+            && let Some(adapter) = &self.adapter
+        {
+            self.search = Search::Stopping;
+            self.radio = Some(self.bt.stop_discovery(adapter));
+        }
+    }
+
+    fn update_search(&mut self, state: &BluetoothState) {
+        if self.adapter.as_deref().is_some_and(|path| state.adapter(path).is_none()) {
+            self.adapter = None;
+            self.radio = None;
+            self.search = Search::Idle;
+        }
+        if self.adapter.is_none() {
+            self.adapter = state.default_adapter().map(|a| a.path.clone());
+        }
+        let Some(a) = self.adapter.as_deref().and_then(|path| state.adapter(path)) else { return };
+        if self.busy.is_some() {
+            return;
+        }
+        if let Some(task) = &self.radio {
+            let Some(result) = task.take() else { return };
+            self.radio = None;
+            match (self.search, result) {
+                (Search::SwitchingOn, Ok(())) => {} // Wait for Powered too.
+                (Search::Stopping, Ok(())) => self.search = Search::Idle,
+                (Search::Asked, Ok(())) => self.search = Search::Looking,
+                (step, Err(e)) => {
+                    log::warn!("chanoma: Bluetooth {step:?}: {e}");
+                    self.search = if a.powered { Search::Refused } else { Search::Off };
+                    return;
+                }
+                _ => return,
+            }
+        }
+        // There is at most one radio operation in flight. In particular,
+        // StartDiscovery during StopDiscovery can report InProgress for the
+        // old scan, leaving no scan at all when the stop completes.
+        let (search, ask) = self.search.step(a.powered);
+        self.search = search;
+        self.radio = ask.map(|ask| match ask {
+            Ask::SwitchOn => self.bt.set_powered(&a.path, true),
+            Ask::Look => self.bt.start_discovery(&a.path),
+        });
+    }
 }
 
 /// How far the pairing screen's adapter has got towards looking for
 /// controllers. BlueZ refuses to look with an adapter that is off, so an
 /// adapter found off is switched on first, and the search is asked for
 /// only once BlueZ says it is on ([`Chanoma::bluetooth_changed`]).
+/// While a pairing or connection handshake runs, scanning is paused so
+/// inquiry/LE scans don't contend with the radio.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Search {
     /// Nothing asked of the adapter yet.
@@ -228,6 +408,10 @@ pub enum Search {
     /// On, and asked to look; BlueZ hasn't answered.
     Asked,
     Looking,
+    /// A restart waits for StopDiscovery to finish before looking again.
+    Stopping,
+    /// Paused while a pairing or connection handshake is in flight.
+    Paused,
     /// On, and BlueZ wouldn't look: asked again when BlueZ next changes.
     Refused,
 }
@@ -237,7 +421,7 @@ impl Search {
     /// the search stands then, and what to ask of BlueZ, if anything.
     pub fn step(self, powered: bool) -> (Search, Option<Ask>) {
         match (self, powered) {
-            (Search::Asked | Search::Looking, true) => (self, None),
+            (Search::Asked | Search::Looking | Search::Stopping | Search::Paused, true) => (self, None),
             (_, true) => (Search::Asked, Some(Ask::Look)),
             (Search::Idle, false) => (Search::SwitchingOn, Some(Ask::SwitchOn)),
             (Search::SwitchingOn, false) => (self, None),
@@ -252,6 +436,34 @@ impl Search {
 pub enum Ask {
     SwitchOn,
     Look,
+}
+
+/// What pressing a row on the pairing page does.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PairAct {
+    None,
+    RetryRadio,
+    RetryAgent,
+    LookAgain,
+    ToggleShowAll,
+    Pair(String),
+    Manage(String),
+    Busy(String),
+}
+
+impl PairAct {
+    fn actionable(&self) -> bool {
+        !matches!(self, Self::None | Self::Busy(_))
+    }
+
+    // Follow a controller through the handshake and into the paired list.
+    // A previously paired device never silently turns into a Pair action.
+    fn follows(&self, selected: &Self) -> bool {
+        match (self, selected) {
+            (Self::Manage(path) | Self::Busy(path), Self::Pair(old) | Self::Manage(old)) => path == old,
+            _ => self == selected,
+        }
+    }
 }
 
 /// Setting a controller's buttons up: which it is and what's been pressed.
@@ -287,8 +499,10 @@ const STEPS: [(&str, Output); 19] = [
     ("the right stick to the right", Output::Axis(Axis::RightX)),
     ("the right stick down", Output::Axis(Axis::RightY)),
 ];
-/// A step with nothing pressed goes by after this (the controller hasn't it).
-const STEP_WAIT: Duration = Duration::from_secs(8);
+/// Idle wait before opening the Skip / Cancel modal while remapping buttons.
+pub const STEP_WAIT: Duration = Duration::from_secs(6);
+/// Redraw cadence for the circular countdown ring while remapping.
+const SETUP_TICK: Duration = Duration::from_millis(150);
 
 impl Chanoma {
     pub fn open_grownups(&mut self, section: Option<usize>, cx: &mut Cx<Msg>) {
@@ -518,25 +732,41 @@ impl Chanoma {
                 ));
             }
             5 => {
-                rows.push((Row::heading("Connected"), Act::None));
+                let heading = if self.controllers.len() > 1 {
+                    "Connected · press any button on a controller to see which one is in hand"
+                } else {
+                    "Connected"
+                };
+                rows.push((Row::heading(heading), Act::None));
                 if self.controllers.is_empty() {
                     rows.push((Row::new("No controllers are on", Value::None), Act::None));
                 }
                 for p in &self.controllers {
-                    let battery =
-                        p.battery.map_or(String::new(), |(b, c)| format!(", {b}%{}", if c { " charging" } else { "" }));
-                    let how = match p.source {
-                        Source::SetUp => "buttons set up here",
-                        Source::Database => "buttons known",
-                        Source::Kernel => "buttons as Linux says",
+                    let duplicate_name = self.controllers.iter().filter(|c| c.name == p.name).count() > 1;
+                    let short_id = if duplicate_name && p.bluetooth && p.uniq.len() >= 5 {
+                        format!(" ({})", p.uniq[p.uniq.len() - 5..].to_ascii_uppercase())
+                    } else {
+                        String::new()
                     };
-                    rows.push((
-                        Row::new(format!("Player {}: {}", p.slot + 1, p.name), Value::Do(Do::SetUp)).detail(format!(
-                            "{}{battery}, {how}. Set up its buttons…",
-                            if p.bluetooth { "Bluetooth" } else { "USB" }
-                        )),
-                        Act::SetUp(p.id),
-                    ));
+                    let battery = p
+                        .battery
+                        .map_or(String::new(), |(b, c)| format!(" · {b}%{}", if c { " charging" } else { "" }));
+                    let how = match p.source {
+                        Source::SetUp => "Custom button layout",
+                        Source::Database => "Standard layout",
+                        Source::Kernel => "Linux default layout",
+                    };
+                    let labels = ButtonLabels::family_name(self.controller_family(p));
+                    let mut row =
+                        Row::new(format!("Player {}: {}{short_id}", p.slot + 1, p.name), Value::Open(String::new()))
+                            .detail(format!(
+                                "{}{battery} · {labels} · {how}",
+                                if p.bluetooth { "Bluetooth" } else { "USB" }
+                            ));
+                    if self.in_hand == Some(p.id) && self.family != crate::pad::Family::Keyboard {
+                        row = row.badge("In hand");
+                    }
+                    rows.push((row, Act::Open(Sub::Controller(p.id))));
                 }
                 rows.push((Row::new("Pair a controller…", Value::Do(Do::Pair)).detail("Bluetooth"), Act::Pair));
                 let confirm = match s.confirm {
@@ -545,8 +775,9 @@ impl Chanoma {
                     Confirm::Right => "Right button",
                 };
                 rows.push((
-                    Row::new("The button that says yes", Value::Choice(confirm.into()))
-                        .detail("As printed: right on Nintendo's, bottom on others"),
+                    Row::new("The button that says yes", Value::Choice(confirm.into())).detail(
+                        "As printed uses A on the right for Nintendo, A at the bottom for Xbox and ✕ for PlayStation",
+                    ),
                     Act::Confirm,
                 ));
             }
@@ -601,9 +832,39 @@ impl Chanoma {
         let page = self.grownups_page();
         let back = if !self.settings.setup_done && !self.grownups.in_list { "Done" } else { "Back" };
         let mut h = self.hints(page.ok_word(self.grownups.focus()).unwrap_or_default(), Some(back));
+        // On a connected controller row with vibration, North buzzes THAT pad
+        // so you can tell identical controllers apart right from the list.
+        if self.grownups.in_list
+            && let Some(id) = self.focused_buzzable_controller()
+            && self.controllers.iter().any(|c| c.id == id && c.rumble)
+        {
+            h.push((Button::North, "Buzz".into()));
+        }
         // Nothing to say where it does nothing.
         h.retain(|(_, word)| !word.is_empty());
         h
+    }
+
+    fn focused_buzzable_controller(&self) -> Option<u32> {
+        if let Some(Sub::Controller(id)) = self.grownups.sub {
+            return Some(id);
+        }
+        let rows = self.list_rows();
+        match rows.get(self.grownups.row).map(|(_, a)| a) {
+            Some(Act::Open(Sub::Controller(id))) => Some(*id),
+            _ => None,
+        }
+    }
+
+    fn buzz_controller(&mut self, id: u32, cx: &mut Cx<Msg>) {
+        let Some(p) = self.controllers.iter().find(|c| c.id == id).cloned() else { return };
+        if !p.rumble {
+            return;
+        }
+        if let Some(pads) = &self.pads {
+            pads.rumble(p.slot, 0x8000, 0x8000, 220);
+        }
+        self.toast_note(crate::ui::Note::Controller, format!("Buzzed Player {}: {}", p.slot + 1, p.name), cx);
     }
 
     /// Each system with games found (shown or not), and how many.
@@ -715,6 +976,79 @@ impl Chanoma {
                     Act::RemoveFolder(*i),
                 ));
             }
+            Sub::Controller(id) => {
+                let Some(p) = self.controllers.iter().find(|c| c.id == *id) else {
+                    rows.push((Row::heading("Controller"), Act::None));
+                    rows.push((Row::new("Controller disconnected", Value::None), Act::None));
+                    return rows;
+                };
+                let transport = if p.bluetooth { "Bluetooth" } else { "USB" };
+                let battery =
+                    p.battery.map_or(String::new(), |(b, c)| format!(" · {b}%{}", if c { " charging" } else { "" }));
+                let addr = if p.bluetooth && !p.uniq.is_empty() {
+                    format!(" · {}", p.uniq.to_uppercase())
+                } else {
+                    String::new()
+                };
+                let how = match p.source {
+                    Source::SetUp => "Custom button layout",
+                    Source::Database => "Standard layout",
+                    Source::Kernel => "Linux default layout",
+                };
+                let in_hand = self.in_hand == Some(p.id) && self.family != crate::pad::Family::Keyboard;
+                let hand_note = if in_hand {
+                    " · This is the controller in your hand".to_owned()
+                } else if self.family != crate::pad::Family::Keyboard
+                    && let Some(other) = self.in_hand.and_then(|hid| self.controllers.iter().find(|c| c.id == hid))
+                {
+                    format!(" · Currently pressing Player {}", other.slot + 1)
+                } else {
+                    String::new()
+                };
+                rows.push((Row::heading(format!("Player {}", p.slot + 1)), Act::None));
+                let mut status = Row::new(transport, Value::Note(how.into()))
+                    .detail(format!("{}{battery}{addr}{hand_note}", p.name));
+                if in_hand {
+                    status = status.badge("In hand");
+                }
+                rows.push((status, Act::None));
+                if p.slot > 0 {
+                    rows.push((
+                        Row::new("Make Player 1", Value::Do(Do::MakePlayerOne))
+                            .detail("Swap this controller into the Player 1 slot"),
+                        Act::MakePlayerOne(p.id),
+                    ));
+                }
+                let override_choice = self.settings.controller_labels.get(&p.guid).copied().unwrap_or_default();
+                rows.push((
+                    Row::new("Button labels", Value::Choice(override_choice.choice_label(p.family)))
+                        .detail("Controls the button letters and shapes shown on screen, and 'As printed' confirm"),
+                    Act::ControllerLabels(p.id),
+                ));
+                if p.rumble {
+                    rows.push((
+                        Row::new("Test vibration", Value::Do(Do::TestRumble))
+                            .detail("Give this controller a short buzz to check it"),
+                        Act::TestRumble(p.id),
+                    ));
+                } else {
+                    rows.push((Row::new("Vibration", Value::Note("Not supported".into())), Act::None));
+                }
+                rows.push((Row::heading("Button remapping"), Act::None));
+                rows.push((
+                    Row::new("Remap buttons…", Value::Do(Do::SetUp)).detail(
+                        "Walk through each button and stick one by one. Stop pressing anything to cancel or skip.",
+                    ),
+                    Act::SetUp(p.id),
+                ));
+                if self.layouts.contains_key(&p.guid) {
+                    rows.push((
+                        Row::new("Reset button layout", Value::Do(Do::ResetLayout))
+                            .detail("Go back to the standard layout for this controller"),
+                        Act::ResetLayout(p.id),
+                    ));
+                }
+            }
         }
         rows
     }
@@ -771,6 +1105,15 @@ impl Chanoma {
             Some(Sub::Folder(i)) => {
                 let name = self.settings.folders.get(*i).map(|f| self.said(f).0).unwrap_or_default();
                 format!("Folders › {name}")
+            }
+            Some(Sub::Controller(id)) => {
+                let name = self
+                    .controllers
+                    .iter()
+                    .find(|c| c.id == *id)
+                    .map(|c| c.name.clone())
+                    .unwrap_or_else(|| "Controller".into());
+                format!("Controllers › {name}")
             }
             None if self.settings.setup_done => "Settings".into(),
             None => "Set up Chanoma".into(),
@@ -850,6 +1193,11 @@ impl Chanoma {
                     self.do_row(act, cx);
                 }
             }
+            Input::Alt => {
+                if let Some(id) = self.focused_buzzable_controller() {
+                    self.buzz_controller(id, cx);
+                }
+            }
             _ => {}
         }
         let page = self.grownups_page();
@@ -914,6 +1262,20 @@ impl Chanoma {
                 self.settings.confirm =
                     cycle(&[Confirm::Auto, Confirm::Bottom, Confirm::Right], self.settings.confirm, forward);
             }
+            Act::ControllerLabels(id) => {
+                if let Some(p) = self.controllers.iter().find(|c| c.id == id).cloned() {
+                    let cur = self.settings.controller_labels.get(&p.guid).copied().unwrap_or_default();
+                    let next = cycle(&ButtonLabels::ALL, cur, forward);
+                    if next == ButtonLabels::Auto {
+                        self.settings.controller_labels.remove(&p.guid);
+                    } else {
+                        self.settings.controller_labels.insert(p.guid.clone(), next);
+                    }
+                    if self.in_hand == Some(id) {
+                        self.family = self.controller_family(&p);
+                    }
+                }
+            }
             Act::Relock => self.settings.relock_minutes = cycle(&RELOCKS, self.settings.relock_minutes, forward),
             _ => return,
         }
@@ -930,6 +1292,7 @@ impl Chanoma {
             | Act::NewGames
             | Act::NewFilms
             | Act::Confirm
+            | Act::ControllerLabels(_)
             | Act::Relock => {
                 self.change(act, true, cx);
             }
@@ -1080,6 +1443,32 @@ impl Chanoma {
             Act::TryDrive(i) => self.try_drive_again(i, cx),
             Act::Pair => self.start_pairing(cx),
             Act::SetUp(id) => self.start_setup(id, cx),
+            Act::TestRumble(id) => self.buzz_controller(id, cx),
+            Act::MakePlayerOne(id) => {
+                if let Some(p) = self.controllers.iter().find(|c| c.id == id).cloned() {
+                    if let Some(pads) = &self.pads {
+                        pads.make_player_one(id);
+                    } else if let Some(target_idx) = self.controllers.iter().position(|c| c.id == id) {
+                        let old = self.controllers[target_idx].slot;
+                        if let Some(j) = self.controllers.iter().position(|c| c.slot == 0) {
+                            self.controllers[j].slot = old;
+                        }
+                        self.controllers[target_idx].slot = 0;
+                        self.controllers.sort_by_key(|c| c.slot);
+                    }
+                    self.toast_note(crate::ui::Note::Controller, format!("Player 1 is now {}", p.name), cx);
+                }
+            }
+            Act::ResetLayout(id) => {
+                if let Some(p) = self.controllers.iter().find(|c| c.id == id).cloned() {
+                    self.layouts.remove(&p.guid);
+                    super::state::save_layouts(&self.config.dirs, &self.layouts);
+                    if let Some(pads) = &self.pads {
+                        pads.set_layouts(self.layouts.clone());
+                    }
+                    self.toast_note(crate::ui::Note::Controller, format!("Reset {} to default layout", p.name), cx);
+                }
+            }
             // The PIN there is comes first: grown-up mode left on mustn't
             // be enough to take the PIN over.
             Act::ChangePin => self.ask_pin(super::AfterPin::NewPin, cx),
@@ -1212,162 +1601,558 @@ impl Chanoma {
                 t.send(Msg::Bluetooth(session));
             }
         }));
-        self.pairing = Some(Pairing {
+        let target = Arc::new(Mutex::new(None::<String>));
+        let trusted = Arc::new(Mutex::new(HashSet::new()));
+        let pairing = Pairing {
             bt,
             adapter: None,
             search: Search::Idle,
-            pending: HashSet::new(),
-            paired: HashSet::new(),
-            status: Vec::new(),
+            agent: AgentState::Idle,
+            radio: None,
+            busy: None,
+            target,
+            trusted,
+            errors: HashMap::new(),
+            show_all: false,
+            rows: Vec::new(),
+            selected: PairAct::None,
+            revision: 0,
+            row: 0,
+            first: 0,
+            menu_device: None,
             connected: 0,
-        });
+        };
+        self.pairing = Some(pairing);
         self.go(Screen::Pairing, cx);
-        self.bluetooth_changed(session, cx);
+        self.bluetooth_changed(session);
     }
 
-    pub fn bluetooth_changed(&mut self, session: u64, cx: &mut Cx<Msg>) {
+    pub fn bluetooth_changed(&mut self, session: u64) {
         if session != self.pairing_session {
             return;
         }
         let Some(p) = &mut self.pairing else { return };
         let state = p.bt.snapshot();
-        // An adapter that went away (unplugged, BlueZ restarted) took its
-        // search with it: the one found next starts from the beginning.
-        if p.adapter.as_deref().is_some_and(|path| state.adapter(path).is_none()) {
-            p.adapter = None;
-            p.search = Search::Idle;
-        }
-        if p.adapter.is_none() {
-            p.adapter = state.default_adapter().map(|a| a.path.clone());
-        }
-        // Switched on first, and looked with only once BlueZ says it is on.
-        // Asked for both at once, the search can reach an adapter that is
-        // still off, BlueZ refuses it, and nothing asks again.
-        if let Some(a) = p.adapter.as_deref().and_then(|path| state.adapter(path)) {
-            let (search, ask) = p.search.step(a.powered);
-            p.search = search;
-            match ask {
-                Some(Ask::SwitchOn) => {
-                    let task = p.bt.set_powered(&a.path, true);
-                    cx.spawn(move || Msg::SwitchedOn(session, task.wait().map_err(|e| e.to_string())));
+        {
+            let mut trusted = p.trusted.lock().unwrap_or_else(|e| e.into_inner());
+            trusted.clear();
+            for d in &state.devices {
+                if d.paired && d.trusted {
+                    trusted.insert(d.path.clone());
                 }
-                Some(Ask::Look) => {
-                    let task = p.bt.start_discovery(&a.path);
-                    cx.spawn(move || Msg::Searching(session, task.wait().map_err(|e| e.to_string())));
-                }
-                None => {}
             }
         }
-        let mut status = Vec::new();
-        for d in state.devices.iter().filter(|d| d.kind == aizome_sys::bluetooth::DeviceKind::Gamepad) {
-            let name = if d.name.is_empty() { d.address.clone() } else { d.name.clone() };
-            let what = if d.connected {
-                "connected"
-            } else if d.paired {
-                "paired: press its middle button"
-            } else {
-                "pairing…"
-            };
-            status.push((name, what.to_owned()));
-            if !d.paired && !p.paired.contains(&d.path) && p.pending.insert(d.path.clone()) {
-                let task = p.bt.pair_only(&d.path);
-                let path = d.path.clone();
-                cx.spawn(move || Msg::Paired(session, path, task.wait().map_err(|e| e.to_string())));
-            }
-        }
-        p.status = status;
+        p.update_agent(state.available);
+        p.update_search(&state);
+        self.sync_bt_controllers();
+        self.refresh_pairing_rows(&state);
     }
 
-    /// BlueZ answered the request to switch the adapter on. Switched on, the
-    /// search still waits for BlueZ to say so
-    /// ([`Chanoma::bluetooth_changed`]).
-    pub fn switched_on(&mut self, session: u64, result: Result<(), String>) {
+    pub fn bluetooth_done(
+        &mut self,
+        session: u64,
+        device: String,
+        name: String,
+        op: PairOp,
+        result: Result<(), String>,
+        cx: &mut Cx<Msg>,
+    ) {
         if session != self.pairing_session {
             return;
         }
         let Some(p) = &mut self.pairing else { return };
-        if let Err(e) = result {
-            log::warn!("chanoma: switching Bluetooth on: {e}");
-            if p.search == Search::SwitchingOn {
-                p.search = Search::Off;
-            }
-        }
-    }
-
-    /// BlueZ answered the request to look for controllers.
-    pub fn searching(&mut self, session: u64, result: Result<(), String>) {
-        if session != self.pairing_session {
+        let Some((busy_path, busy_op)) = p.busy.as_ref().cloned() else { return };
+        if busy_path != device || busy_op != op {
             return;
         }
-        let Some(p) = &mut self.pairing else { return };
-        if p.search != Search::Asked {
-            return;
-        }
-        p.search = match result {
-            Ok(()) => Search::Looking,
-            Err(e) => {
-                log::warn!("chanoma: looking for controllers: {e}");
-                Search::Refused
-            }
-        };
-    }
-
-    pub fn paired(&mut self, session: u64, device: String, result: Result<(), String>, cx: &mut Cx<Msg>) {
-        if session != self.pairing_session {
-            return;
-        }
-        let Some(p) = &mut self.pairing else { return };
-        if !p.pending.remove(&device) {
-            return;
-        }
+        p.busy = None;
+        *p.target.lock().unwrap_or_else(|e| e.into_inner()) = None;
         match result {
             Ok(()) => {
-                p.paired.insert(device.clone());
-                // Trusted, it reconnects by itself whenever it's switched on.
-                drop(p.bt.set_trusted(&device, true));
-                let task = p.bt.connect(&device);
-                cx.spawn(move || {
-                    let _ = task.wait();
-                    Msg::Bluetooth(session)
-                });
+                p.errors.remove(&device);
+                match op {
+                    PairOp::Pair => self.toast_note(crate::ui::Note::Controller, format!("{name} paired"), cx),
+                    PairOp::Connect => self.toast_note(crate::ui::Note::Controller, format!("{name} connected"), cx),
+                    PairOp::Disconnect => {
+                        self.toast_note(crate::ui::Note::Controller, format!("{name} disconnected"), cx)
+                    }
+                    PairOp::Forget => self.toast_note(crate::ui::Note::Controller, format!("Forgot {name}"), cx),
+                    PairOp::Repair => {
+                        p.restart_search();
+                        self.toast_note(
+                            crate::ui::Note::Controller,
+                            format!("Forgot {name} — put it in pairing mode"),
+                            cx,
+                        );
+                    }
+                }
             }
             Err(e) => {
-                log::warn!("chanoma: pairing {device}: {e}");
+                log::warn!("chanoma: Bluetooth {op:?} on {device}: {e}");
+                // A failed first connection can remove the new bond and
+                // its row before this reply arrives.
+                let action = match op {
+                    PairOp::Pair => "pair",
+                    PairOp::Connect => "connect to",
+                    PairOp::Disconnect => "disconnect",
+                    PairOp::Forget | PairOp::Repair => "forget",
+                };
+                let message = format!("Couldn't {action} {name} — {e}");
+                if matches!(op, PairOp::Pair | PairOp::Connect) {
+                    p.errors.insert(device, e);
+                }
+                self.toast_note(crate::ui::Note::Controller, message, cx);
             }
         }
+        if let Some(p) = &mut self.pairing
+            && p.search == Search::Paused
+        {
+            p.search = Search::Idle;
+        }
+        self.bluetooth_changed(session);
     }
 
-    pub fn pairing_message(&self) -> Message {
-        let mut m = Message::new(
-            Art::Controller,
-            "Pair a controller",
-            "Put it in pairing mode: hold Share and the PS button on a PlayStation controller, the pair button on top of an Xbox controller, or the sync button on a Switch Pro. It pairs by itself.",
-        )
-        .actions(&["Done"]);
-        let Some(p) = &self.pairing else { return m };
+    fn pairing_rows(&self, state: &BluetoothState) -> Vec<(Row, PairAct)> {
+        let mut rows = Vec::new();
+        let Some(p) = &self.pairing else { return rows };
         if p.adapter.is_none() {
-            m.lines.push("No Bluetooth here".into());
-            return m;
+            rows.push((Row::heading("Bluetooth"), PairAct::None));
+            rows.push((
+                Row::new("No Bluetooth here", Value::None).detail("Connect a Bluetooth adapter to pair controllers"),
+                PairAct::None,
+            ));
+            return rows;
         }
-        // What the adapter is doing, while that isn't looking.
-        let radio = match p.search {
-            Search::Idle | Search::SwitchingOn => Some("Switching Bluetooth on…"),
-            Search::Off => Some("Bluetooth is off"),
-            Search::Refused => Some("Bluetooth isn't looking for controllers"),
-            Search::Asked | Search::Looking => None,
+        match p.search {
+            Search::Idle | Search::SwitchingOn => {
+                rows.push((Row::heading("Bluetooth"), PairAct::None));
+                rows.push((Row::new("Switching Bluetooth on…", Value::None), PairAct::None));
+                return rows;
+            }
+            Search::Off => {
+                rows.push((Row::heading("Bluetooth"), PairAct::None));
+                rows.push((
+                    Row::new("Bluetooth is off", Value::Do(Do::TryAgain))
+                        .detail("Press to try switching Bluetooth on again"),
+                    PairAct::RetryRadio,
+                ));
+                return rows;
+            }
+            Search::Refused => {
+                rows.push((Row::heading("Bluetooth"), PairAct::None));
+                rows.push((
+                    Row::new("Bluetooth isn't looking for controllers", Value::Do(Do::TryAgain))
+                        .detail("Press to try looking again"),
+                    PairAct::RetryRadio,
+                ));
+                return rows;
+            }
+            Search::Asked | Search::Looking | Search::Paused | Search::Stopping => {}
+        }
+        if let AgentState::Failed(reason) = &p.agent {
+            rows.push((Row::heading("Bluetooth"), PairAct::None));
+            rows.push((
+                Row::new("Couldn't set up pairing", Value::Do(Do::TryAgain)).detail(reason.clone()),
+                PairAct::RetryAgent,
+            ));
+            return rows;
+        }
+        if !matches!(p.agent, AgentState::Ready) || matches!(p.search, Search::Asked | Search::Stopping) {
+            rows.push((Row::heading("Bluetooth"), PairAct::None));
+            rows.push((Row::new("Getting ready to pair…", Value::None), PairAct::None));
+            return rows;
+        }
+
+        let mut nearby_pads: Vec<&aizome_sys::bluetooth::Device> = state
+            .devices
+            .iter()
+            .filter(|d| {
+                !d.paired && d.is_controller() && (d.has_name || d.kind == aizome_sys::bluetooth::DeviceKind::Gamepad)
+            })
+            .collect();
+        nearby_pads.sort_by(|a, b| {
+            b.rssi
+                .unwrap_or(i16::MIN)
+                .cmp(&a.rssi.unwrap_or(i16::MIN))
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+        });
+
+        rows.push((Row::heading("Nearby controllers"), PairAct::None));
+        if nearby_pads.is_empty() {
+            rows.push((
+                Row::new("Looking for controllers…", Value::None).detail(
+                    "Put your controller in pairing mode, then choose it below · 8BitDo: Start+Y or Start+X, then hold Pair · Xbox: hold Pair · Switch: hold Sync",
+                ),
+                PairAct::None,
+            ));
+        } else {
+            for d in &nearby_pads {
+                rows.push(nearby_device_row(p, d));
+            }
+        }
+
+        let paired: Vec<&aizome_sys::bluetooth::Device> =
+            state.devices.iter().filter(|d| d.paired && (d.is_controller() || p.show_all)).collect();
+        if !paired.is_empty() {
+            rows.push((Row::heading("Paired controllers"), PairAct::None));
+            for d in &paired {
+                rows.push(paired_device_row(p, d, live_controller_for(&self.controllers, d)));
+            }
+        }
+
+        if p.show_all {
+            let mut others: Vec<&aizome_sys::bluetooth::Device> =
+                state.devices.iter().filter(|d| !d.paired && !d.is_controller() && d.has_name).collect();
+            others.sort_by(|a, b| {
+                b.rssi
+                    .unwrap_or(i16::MIN)
+                    .cmp(&a.rssi.unwrap_or(i16::MIN))
+                    .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            });
+            rows.push((Row::heading("Other nearby Bluetooth devices"), PairAct::None));
+            if others.is_empty() {
+                rows.push((Row::new("None found yet", Value::None), PairAct::None));
+            } else {
+                for d in &others {
+                    rows.push(nearby_device_row(p, d));
+                }
+            }
+        }
+
+        rows.push((Row::heading("More"), PairAct::None));
+        rows.push((
+            Row::new("Show other Bluetooth devices", Value::Switch(p.show_all))
+                .detail("Turn on if your controller doesn't appear under Nearby controllers"),
+            PairAct::ToggleShowAll,
+        ));
+        rows.push((
+            Row::new("Look again", Value::Do(Do::LookAgain)).detail("Restart Bluetooth discovery"),
+            PairAct::LookAgain,
+        ));
+        rows
+    }
+
+    pub fn pairing_page(&self) -> Page {
+        let (rows, row, first, note) = match &self.pairing {
+            None => (Vec::new(), 0, 0, String::new()),
+            Some(p) => {
+                let note = if let Some((_, op)) = &p.busy {
+                    op.verb().to_owned()
+                } else if p.adapter.is_none() {
+                    "No Bluetooth".into()
+                } else {
+                    match p.search {
+                        Search::Idle | Search::SwitchingOn => "Switching Bluetooth on…".into(),
+                        Search::Off => "Bluetooth is off".into(),
+                        Search::Refused => "Couldn't look".into(),
+                        _ if matches!(p.agent, AgentState::Failed(_)) => "Couldn't set up pairing".into(),
+                        Search::Asked | Search::Stopping | Search::Looking => "Looking…".into(),
+                        Search::Paused => "Paused".into(),
+                    }
+                };
+                (p.rows.iter().map(|(r, _)| r.clone()).collect(), p.row, p.first, note)
+            }
         };
-        m.lines.extend(radio.map(str::to_owned));
-        m.lines.extend(p.status.iter().map(|(n, s)| format!("{n}: {s}")));
-        if m.lines.is_empty() {
-            m.lines.push("Looking…".into());
+        let mut page = Page {
+            title: "Controllers › Pair a controller".into(),
+            sections: SECTIONS.iter().map(|s| (*s).to_owned()).collect(),
+            icons: SECTION_ICONS.to_vec(),
+            section: CONTROLLERS,
+            rows,
+            first,
+            note,
+        };
+        if !page.rows.is_empty() {
+            page.first = page.first_for(row);
         }
-        m
+        page
+    }
+
+    pub fn pairing_hints(&self, page: &Page) -> Vec<(Button, String)> {
+        let mut h = self.hints(page.ok_word(self.focus).unwrap_or_default(), Some("Back"));
+        h.retain(|(_, word)| !word.is_empty());
+        h
+    }
+
+    /// Resolve selection against the same actions the user saw. A device's
+    /// signal strength (and thus its position) can change between presses.
+    pub(super) fn refresh_pairing_rows(&mut self, state: &BluetoothState) {
+        // BlueZ can report an ACL connection before HID is usable. Clear
+        // the error once a live input device appears, or the row goes away.
+        if let Some(p) = &mut self.pairing {
+            p.errors.retain(|path, _| {
+                state.device(path).is_some_and(|d| live_controller_for(&self.controllers, d).is_none())
+            });
+        }
+        let rows = self.pairing_rows(state);
+        let Some(p) = &mut self.pairing else { return };
+        let position = |act: &PairAct| rows.iter().position(|(_, a)| a.follows(act));
+        let row = match &p.selected {
+            // Never let OK on a vanished controller pair its replacement.
+            act @ (PairAct::Pair(_) | PairAct::Manage(_)) => position(act).or_else(|| position(&PairAct::LookAgain)),
+            PairAct::None => None,
+            act => position(act),
+        }
+        .or_else(|| rows.iter().position(|(row, _)| !row.heading))
+        .unwrap_or(0);
+        if p.rows.iter().map(|(_, a)| a).ne(rows.iter().map(|(_, a)| a)) {
+            p.revision += 1;
+        }
+        p.rows = rows;
+        p.select_row(row);
+        self.sync_pairing_focus();
+    }
+
+    fn sync_pairing_focus(&mut self) {
+        let first = self.pairing_page().first;
+        if let Some(p) = &mut self.pairing {
+            p.first = first;
+            self.focus = Focus { row: p.row, col: 1 };
+        }
     }
 
     pub fn pairing_input(&mut self, i: Input, cx: &mut Cx<Msg>) {
-        if matches!(i, Input::Ok | Input::Back) {
-            self.stop_pairing(cx);
+        let Some(p) = &mut self.pairing else { return };
+        match i {
+            Input::Dir(Dir::Up | Dir::Down) => {
+                // Skip headings and passive status rows in the requested
+                // direction, including an empty "Other nearby" section.
+                let actionable = |&idx: &usize| p.rows[idx].1.actionable();
+                let next = if i == Input::Dir(Dir::Up) {
+                    (0..p.row).rev().find(actionable)
+                } else {
+                    (p.row + 1..p.rows.len()).find(actionable)
+                };
+                if let Some(row) = next {
+                    p.select_row(row);
+                    self.sync_pairing_focus();
+                }
+            }
+            Input::Back | Input::Dir(Dir::Left) => self.stop_pairing(cx),
+            Input::Dir(Dir::Right) | Input::Ok => {
+                if let Some((_, act)) = p.rows.get(p.row)
+                    && (i == Input::Ok || *act == PairAct::ToggleShowAll)
+                {
+                    let act = act.clone();
+                    self.do_pair_row(act, cx);
+                }
+            }
+            _ => {}
         }
+    }
+
+    pub(super) fn pairing_click(&mut self, row: usize, cx: &mut Cx<Msg>) {
+        let Some(p) = &mut self.pairing else { return };
+        if let Some((_, act)) = p.rows.get(row)
+            && act.actionable()
+        {
+            p.select_row(row);
+            self.sync_pairing_focus();
+            self.input(Input::Ok, cx);
+        }
+    }
+
+    fn do_pair_row(&mut self, act: PairAct, cx: &mut Cx<Msg>) {
+        let Some(p) = &mut self.pairing else { return };
+        match act {
+            PairAct::None | PairAct::Busy(_) => return,
+            PairAct::RetryRadio => p.search = Search::Idle,
+            PairAct::RetryAgent => p.agent = AgentState::Idle,
+            PairAct::LookAgain => p.restart_search(),
+            PairAct::ToggleShowAll => p.show_all = !p.show_all,
+            PairAct::Pair(path) => return self.run_pair_op(path, PairOp::Pair, cx),
+            PairAct::Manage(path) => {
+                if p.busy.is_some() {
+                    return;
+                }
+                let state = p.bt.snapshot();
+                let Some(d) = state.device(&path).filter(|d| d.paired) else {
+                    return self.bluetooth_changed(self.pairing_session);
+                };
+                let name = if d.name.is_empty() { d.address.clone() } else { d.name.clone() };
+                p.menu_device = Some(PairMenuDevice { path, name, connected: d.connected, trusted: d.trusted });
+                p.revision += 1;
+                return self.open_menu(super::MenuKind::BluetoothDevice, cx);
+            }
+        }
+        self.bluetooth_changed(self.pairing_session);
+    }
+
+    pub fn bluetooth_menu(&self) -> (String, Vec<&'static str>) {
+        let Some(dev) = self.pairing.as_ref().and_then(|p| p.menu_device.as_ref()) else {
+            return (String::new(), Vec::new());
+        };
+        let items = if dev.connected {
+            vec!["Disconnect", "Forget controller"]
+        } else if !dev.trusted {
+            // An untrusted paired entry is almost always an incomplete pairing:
+            // offer a clean re-pair first.
+            vec!["Forget and pair again", "Connect", "Forget controller"]
+        } else {
+            vec!["Connect", "Forget and pair again", "Forget controller"]
+        };
+        (dev.name.clone(), items)
+    }
+
+    pub fn bluetooth_menu_chosen(&mut self, choice: usize, cx: &mut Cx<Msg>) {
+        let Some(dev) = self.pairing.as_ref().and_then(|p| p.menu_device.clone()) else { return };
+        let op = match (dev.connected, dev.trusted, choice) {
+            (true, _, 0) => PairOp::Disconnect,
+            (true, _, _) => PairOp::Forget,
+            (false, false, 0) => PairOp::Repair,
+            (false, false, 1) => PairOp::Connect,
+            (false, false, _) => PairOp::Forget,
+            (false, true, 0) => PairOp::Connect,
+            (false, true, 1) => PairOp::Repair,
+            (false, true, _) => PairOp::Forget,
+        };
+        self.run_pair_op(dev.path, op, cx);
+    }
+
+    /// Passive couch-TV Bluetooth watcher: keep the adapter powered on so
+    /// incoming Classic HID reconnects and kernel BLE HOGP auto-connects work
+    /// without a mouse or keyboard, and if a controller's ACL link sits
+    /// `Connected = true` without a live evdev pad for 3 s, kick HID open once.
+    ///
+    /// Never calls outbound `Connect()` on disconnected (`!d.connected`)
+    /// devices: BlueZ keeps stale `RSSI` cached during discovery and refuses
+    /// real inbound HID reconnects with `Operation already in progress (114)`
+    /// while an outbound `Connect()` is running.
+    pub fn bt_watch_tick(&mut self) {
+        self.sync_bt_controllers();
+        if self.pairing.is_some() {
+            return;
+        }
+        let Some(w) = &mut self.bt_watch else { return };
+        let state = w.bt.snapshot();
+        if !state.available {
+            return;
+        }
+        if !w.powered_tried
+            && let Some(a) = state.default_adapter()
+            && !a.powered
+        {
+            w.powered_tried = true;
+            drop(w.bt.set_powered(&a.path, true));
+            return;
+        }
+        let now = Instant::now();
+        let mut to_kick: Vec<String> = Vec::new();
+        for d in &state.devices {
+            if !d.paired || !d.trusted || !d.is_controller() {
+                continue;
+            }
+            if !d.connected {
+                w.pending_acl.remove(&d.path);
+                w.acl_kicked.remove(&d.path);
+                continue;
+            }
+            if live_controller_for(&self.controllers, d).is_some() {
+                w.pending_acl.remove(&d.path);
+                w.acl_kicked.remove(&d.path);
+            } else if !w.acl_kicked.contains(&d.path) {
+                let since = *w.pending_acl.entry(d.path.clone()).or_insert(now);
+                if now.duration_since(since) >= ACL_STUCK_WAIT {
+                    to_kick.push(d.path.clone());
+                }
+            }
+        }
+        w.pending_acl.retain(|path, _| state.device(path).is_some_and(|d| d.connected));
+        w.acl_kicked.retain(|path| state.device(path).is_some_and(|d| d.connected));
+        for path in to_kick {
+            w.acl_kicked.insert(path.clone());
+            log::info!("chanoma: kicking HID profile on ACL-connected controller {path}");
+            drop(w.bt.connect(&path));
+        }
+    }
+
+    /// The freshest BlueZ snapshot available to Chanoma (from the passive
+    /// couch watcher or the active pairing screen).
+    fn bluetooth_snapshot(&self) -> Option<Arc<aizome_sys::bluetooth::BluetoothState>> {
+        self.bt_watch.as_ref().map(|w| w.bt.snapshot()).or_else(|| self.pairing.as_ref().map(|p| p.bt.snapshot()))
+    }
+
+    /// Enrich a Bluetooth controller's display name, family, and battery from
+    /// BlueZ D-Bus:
+    /// - Replaces generic BLE HOGP kernel fallbacks like `bluez-hog-device`
+    ///   (and honours user-set BlueZ aliases) with BlueZ's `Alias`/`Name`.
+    /// - Falls back to BlueZ's GATT `org.bluez.Battery1` percentage when
+    ///   kernel sysfs `power_supply` has no battery reading.
+    pub(super) fn enrich_controller_from_bt(&self, pad: &mut PadInfo) {
+        let Some(state) = self.bluetooth_snapshot() else { return };
+        let sysfs = self.sysfs_battery.get(&pad.id).copied().flatten();
+        enrich_pad_with_bt_state(pad, sysfs, &state);
+    }
+
+    /// Refresh all connected Bluetooth controllers from the latest BlueZ
+    /// snapshot (picking up `Alias` renames, BLE HOGP names, and GATT battery
+    /// updates as `PropertiesChanged` arrives).
+    pub(super) fn sync_bt_controllers(&mut self) {
+        let Some(state) = self.bluetooth_snapshot() else { return };
+        if !state.available {
+            return;
+        }
+        let mut active_updated = None;
+        for pad in &mut self.controllers {
+            let sysfs = self.sysfs_battery.get(&pad.id).copied().flatten();
+            enrich_pad_with_bt_state(pad, sysfs, &state);
+            if self.in_hand == Some(pad.id) && self.family != crate::pad::Family::Keyboard {
+                active_updated = Some(pad.clone());
+            }
+        }
+        if let Some(pad) = active_updated {
+            self.family = self.controller_family(&pad);
+        }
+    }
+
+    /// Give haptic & toast confirmation when a newly paired controller becomes
+    /// ready as a working gamepad while the pairing screen is open.
+    pub(super) fn pairing_controller_ready(&mut self, info: &PadInfo, cx: &mut Cx<Msg>) {
+        if self.screen != Screen::Pairing || !info.bluetooth {
+            return;
+        }
+        if info.rumble
+            && let Some(pads) = &self.pads
+        {
+            pads.rumble(info.slot, 0x6000, 0x6000, 150);
+        }
+        self.toast_note(crate::ui::Note::Controller, format!("Player {}: {} ready", info.slot + 1, info.name), cx);
+    }
+
+    fn run_pair_op(&mut self, path: String, op: PairOp, cx: &mut Cx<Msg>) {
+        let session = self.pairing_session;
+        let Some(p) = &mut self.pairing else { return };
+        if p.busy.is_some() || !matches!(p.agent, AgentState::Ready) || p.search != Search::Looking {
+            return;
+        }
+        // The worker may already have a newer snapshot than the one on
+        // screen. Revalidate the chosen path, never the row number.
+        let state = p.bt.snapshot();
+        let Some(d) = state.device(&path).filter(|d| d.paired == (op != PairOp::Pair)) else {
+            return self.bluetooth_changed(session);
+        };
+        // Keep the displayed name even if BlueZ removes the device.
+        let name = if d.name.is_empty() { d.address.clone() } else { d.name.clone() };
+        p.errors.remove(&path);
+        p.busy = Some((path.clone(), op));
+        if matches!(op, PairOp::Pair | PairOp::Connect) {
+            p.search = Search::Paused;
+            *p.target.lock().unwrap_or_else(|e| e.into_inner()) = Some(path.clone());
+        }
+        let task = match op {
+            PairOp::Pair => p.bt.pair_controller(&path),
+            PairOp::Connect => p.bt.connect_controller(&path),
+            PairOp::Disconnect => p.bt.disconnect(&path),
+            PairOp::Forget | PairOp::Repair => p.bt.remove(&path),
+        };
+        cx.spawn(move || Msg::BluetoothDone {
+            session,
+            device: path,
+            name,
+            op,
+            result: task.wait().map_err(|e| bluetooth_reason(&e)),
+        });
+        self.refresh_pairing_rows(&state);
     }
 
     pub fn stop_pairing(&mut self, cx: &mut Cx<Msg>) {
@@ -1376,23 +2161,29 @@ impl Chanoma {
 
     pub(super) fn end_pairing(&mut self) {
         let Some(pairing) = self.pairing.take() else { return };
+        *pairing.target.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        pairing.trusted.lock().unwrap_or_else(|e| e.into_inner()).clear();
         if let Some(adapter) = &pairing.adapter {
             drop(pairing.bt.stop_discovery(adapter));
         }
-        for device in &pairing.pending {
+        if let Some((device, PairOp::Pair)) = &pairing.busy {
             drop(pairing.bt.cancel_pairing(device));
         }
+        drop(pairing.bt.unregister_agent());
     }
 
     // Setting a controller's buttons up.
 
     pub fn start_setup(&mut self, pad: u32, cx: &mut Cx<Msg>) {
         let Some(info) = self.controllers.iter().find(|p| p.id == pad).cloned() else { return };
+        let family = self.controller_family(&info);
+        self.setup_session += 1;
+        let session = self.setup_session;
         self.setup = Some(PadSetUp {
             pad,
             guid: info.guid.clone(),
             name: info.name.clone(),
-            family: info.family,
+            family,
             step: 0,
             binds: Vec::new(),
             since: Instant::now(),
@@ -1401,6 +2192,7 @@ impl Chanoma {
             p.raw(true);
         }
         self.go(Screen::SetUpPad, cx);
+        cx.after(SETUP_TICK, Msg::SetupTick(session));
     }
 
     pub fn setup_message(&self) -> Message {
@@ -1420,8 +2212,19 @@ impl Chanoma {
         let mut m = Message::new(
             art,
             format!("{verb} {what}"),
-            format!("Setting up {}: {} of {}. Not there? Wait, and it's skipped.", s.name, s.step + 1, STEPS.len()),
+            format!("Remapping {} · step {} of {}", s.name, s.step + 1, STEPS.len()),
         );
+        if self.modal.is_none() {
+            let remaining = STEP_WAIT.saturating_sub(s.since.elapsed());
+            let permille =
+                ((remaining.as_secs_f64() / STEP_WAIT.as_secs_f64()) * 1000.0).round().clamp(0.0, 1000.0) as u16;
+            let seconds = remaining.as_secs_f64().ceil().clamp(1.0, STEP_WAIT.as_secs() as f64) as u8;
+            m.countdown = Some(Countdown {
+                permille,
+                seconds,
+                label: format!("Don't press anything for {seconds}s to open the Cancel / Skip menu"),
+            });
+        }
         m.actions = vec!["Skip".into(), "Cancel".into()];
         m
     }
@@ -1436,8 +2239,22 @@ impl Chanoma {
         }
     }
 
-    pub fn cancel_setup(&mut self, cx: &mut Cx<Msg>) {
+    /// Return from remapping to the controller's settings page (or Controllers
+    /// if the pad disconnected).
+    fn return_from_setup(&mut self, pad: Option<u32>, cx: &mut Cx<Msg>) {
+        let still_here = pad.filter(|id| self.controllers.iter().any(|c| c.id == *id));
         self.open_grownups(Some(CONTROLLERS), cx);
+        if let Some(id) = still_here {
+            self.grownups.in_list = true;
+            self.grownups.row = self.controllers.iter().position(|c| c.id == id).map_or(1, |i| i + 1);
+            self.open_sub(Sub::Controller(id));
+            self.focus = self.grownups.focus();
+        }
+    }
+
+    pub fn cancel_setup(&mut self, cx: &mut Cx<Msg>) {
+        let pad = self.setup.as_ref().map(|s| s.pad);
+        self.return_from_setup(pad, cx);
     }
 
     fn setup_next(&mut self, cx: &mut Cx<Msg>) {
@@ -1445,11 +2262,14 @@ impl Chanoma {
         s.step += 1;
         s.since = Instant::now();
         if s.step < STEPS.len() {
+            self.setup_session += 1;
+            cx.after(SETUP_TICK, Msg::SetupTick(self.setup_session));
             return;
         }
         let s = self.setup.take().expect("set up above");
+        let pad = Some(s.pad);
         let mapping = Mapping { binds: s.binds, source: Source::SetUp };
-        self.open_grownups(Some(CONTROLLERS), cx);
+        self.return_from_setup(pad, cx);
         if !super::state::usable_layout(&mapping) {
             self.toast_note(
                 crate::ui::Note::Controller,
@@ -1467,6 +2287,9 @@ impl Chanoma {
     }
 
     pub fn setup_raw(&mut self, id: u32, input: PadInput, cx: &mut Cx<Msg>) {
+        if self.modal.is_some() {
+            return;
+        }
         let Some(s) = &mut self.setup else { return };
         if s.pad != id || s.since.elapsed() < Duration::from_millis(250) {
             return;
@@ -1492,11 +2315,228 @@ impl Chanoma {
         self.setup_next(cx);
     }
 
-    /// Skip a step nothing was pressed for.
-    pub fn setup_tick(&mut self, cx: &mut Cx<Msg>) {
-        if self.setup.as_ref().is_some_and(|s| s.since.elapsed() >= STEP_WAIT) {
-            self.setup_next(cx);
+    /// Open the controller-navigable Cancel / Skip modal once nothing has been
+    /// pressed for [`STEP_WAIT`].
+    pub fn setup_tick(&mut self, session: Option<u64>, cx: &mut Cx<Msg>) {
+        if session.is_some_and(|s| s != self.setup_session) {
+            return;
         }
+        if self.screen != Screen::SetUpPad || self.modal.is_some() {
+            return;
+        }
+        if self.setup.as_ref().is_some_and(|s| s.since.elapsed() >= STEP_WAIT) {
+            if let Some(p) = &self.pads {
+                p.raw(false);
+            }
+            self.open_menu(super::MenuKind::SetupPause, cx);
+        } else if session.is_some() {
+            cx.after(SETUP_TICK, Msg::SetupTick(self.setup_session));
+        }
+    }
+
+    pub fn setup_pause_menu(&self) -> (String, String, Vec<&'static str>) {
+        let Some(s) = &self.setup else {
+            return ("Remapping paused".into(), String::new(), vec!["Cancel remapping"]);
+        };
+        let (what, _) = STEPS[s.step.min(STEPS.len() - 1)];
+        let subtitle = format!("No input for {what} (step {} of {})", s.step + 1, STEPS.len());
+        let items = if s.binds.is_empty() {
+            vec!["Cancel remapping", "Skip this button", "Keep waiting"]
+        } else {
+            vec!["Skip this button", "Cancel remapping", "Keep waiting"]
+        };
+        ("Remapping paused".into(), subtitle, items)
+    }
+
+    pub fn setup_pause_chosen(&mut self, choice: usize, cx: &mut Cx<Msg>) {
+        let empty = self.setup.as_ref().is_none_or(|s| s.binds.is_empty());
+        let action = match (empty, choice) {
+            (true, 0) | (false, 1) => 0, // Cancel
+            (true, 1) | (false, 0) => 1, // Skip
+            _ => 2,                      // Keep waiting
+        };
+        match action {
+            0 => {
+                self.cancel_setup(cx);
+                self.toast_note(crate::ui::Note::Controller, "Button remapping cancelled", cx);
+            }
+            1 => {
+                if let Some(p) = &self.pads {
+                    p.raw(true);
+                }
+                self.setup_next(cx);
+            }
+            _ => {
+                if let Some(s) = &mut self.setup {
+                    s.since = Instant::now();
+                }
+                if let Some(p) = &self.pads {
+                    p.raw(true);
+                }
+                self.setup_session += 1;
+                cx.after(SETUP_TICK, Msg::SetupTick(self.setup_session));
+            }
+        }
+    }
+}
+
+fn register_controller_agent(p: &Pairing) -> Task<()> {
+    use aizome_sys::bluetooth::{AgentCapability, PairingRequest, PairingResponse, UUID_HID, UUID_HOGP};
+    let target = p.target.clone();
+    let trusted = p.trusted.clone();
+    // Register with KeyboardDisplay (not NoInputNoOutput): for the controller
+    // the user chose to pair, BlueZ still runs Just Works and calls our agent
+    // (which accepts immediately with no prompt), AND legacy PIN "0000" pads
+    // work; meanwhile unsolicited incoming connections (such as a forgotten
+    // controller trying to reconnect before you hold Pair) must ask our agent
+    // and are cleanly rejected instead of being auto-accepted into a broken
+    // "Paired, not connected" state.
+    p.bt.register_agent_with(AgentCapability::KeyboardDisplay, move |prompt| {
+        let expected = target.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let is_target = expected.as_deref() == Some(prompt.device.as_str());
+        let is_trusted = trusted.lock().unwrap_or_else(|e| e.into_inner()).contains(&prompt.device);
+        match prompt.request {
+            PairingRequest::Authorize | PairingRequest::Confirm(_) if is_target => {
+                prompt.responder.accept();
+            }
+            PairingRequest::AuthorizeService(ref uuid)
+                if is_target
+                    || (is_trusted
+                        && (uuid.eq_ignore_ascii_case(UUID_HID) || uuid.eq_ignore_ascii_case(UUID_HOGP))) =>
+            {
+                prompt.responder.accept();
+            }
+            PairingRequest::PinCode if is_target => {
+                prompt.responder.respond(PairingResponse::PinCode("0000".into()));
+            }
+            PairingRequest::Cancelled | PairingRequest::DisplayPinCode(_) | PairingRequest::DisplayPasskey { .. } => {}
+            _ => prompt.responder.reject(),
+        }
+    })
+}
+
+fn nearby_device_row(p: &Pairing, d: &aizome_sys::bluetooth::Device) -> (Row, PairAct) {
+    let name = if d.name.is_empty() { d.address.clone() } else { d.name.clone() };
+    if let Some((busy_path, op)) = &p.busy
+        && busy_path == &d.path
+    {
+        return (
+            Row::new(name, Value::Note(op.verb().into())).detail(d.address.clone()),
+            PairAct::Busy(d.path.clone()),
+        );
+    }
+    if let Some(err) = p.errors.get(&d.path) {
+        return (
+            Row::new(name, Value::Do(Do::TryAgain)).detail(format!("Couldn't pair: {err}")),
+            PairAct::Pair(d.path.clone()),
+        );
+    }
+    let detail = if d.is_controller() {
+        format!("Ready to pair · {}", d.address)
+    } else {
+        format!("Bluetooth device · {}", d.address)
+    };
+    (Row::new(name, Value::Do(Do::Pair)).detail(detail), PairAct::Pair(d.path.clone()))
+}
+
+/// The live evdev controller corresponding to BlueZ device `d`, if ready.
+fn live_controller_for<'a>(controllers: &'a [PadInfo], d: &aizome_sys::bluetooth::Device) -> Option<&'a PadInfo> {
+    controllers.iter().find(|c| {
+        c.bluetooth
+            && ((!c.uniq.is_empty() && c.uniq.eq_ignore_ascii_case(&d.address))
+                || (c.uniq.is_empty() && !d.name.is_empty() && c.name.eq_ignore_ascii_case(&d.name)))
+    })
+}
+
+fn paired_device_row(p: &Pairing, d: &aizome_sys::bluetooth::Device, live: Option<&PadInfo>) -> (Row, PairAct) {
+    let name = if d.name.is_empty() { d.address.clone() } else { d.name.clone() };
+    if let Some((busy_path, op)) = &p.busy
+        && busy_path == &d.path
+    {
+        return (
+            Row::new(name, Value::Note(op.verb().into())).detail(d.address.clone()),
+            PairAct::Busy(d.path.clone()),
+        );
+    }
+    let detail = if let Some(err) = p.errors.get(&d.path) {
+        format!("Couldn't connect: {err} · Press for options")
+    } else if let Some(pad) = live {
+        let battery = pad
+            .battery
+            .map(|(b, c)| format!(" · {b}%{}", if c { " charging" } else { "" }))
+            .or_else(|| d.battery.map(|b| format!(" · {b}%")))
+            .unwrap_or_default();
+        format!("Working as Player {}{battery} · Press for Disconnect or Forget", pad.slot + 1)
+    } else if d.connected {
+        match d.battery {
+            Some(b) => format!("Connected · {b}% · Waiting for controller input…"),
+            None => "Connected · Waiting for controller input…".into(),
+        }
+    } else if !d.trusted {
+        "Incomplete pairing · Press for Forget and pair again".into()
+    } else {
+        "Paired, not connected · Press for Connect, or Forget and pair again".into()
+    };
+    let mut row = Row::new(name, Value::Do(Do::Manage)).detail(detail);
+    if let Some(pad) = live {
+        row = row.badge(format!("Player {}", pad.slot + 1));
+    } else if d.connected {
+        row = row.badge("Connected");
+    }
+    (row, PairAct::Manage(d.path.clone()))
+}
+
+fn enrich_pad_with_bt_state(
+    pad: &mut PadInfo,
+    sysfs_battery: Option<(u8, bool)>,
+    state: &aizome_sys::bluetooth::BluetoothState,
+) {
+    if !pad.bluetooth || pad.uniq.is_empty() {
+        return;
+    }
+    let Some(d) = state.devices.iter().find(|d| d.address.eq_ignore_ascii_case(&pad.uniq)) else {
+        return;
+    };
+    if d.has_name {
+        let name = d.name.trim();
+        if !name.is_empty() && !name.eq_ignore_ascii_case("bluez-hog-device") {
+            pad.name = name.to_owned();
+            pad.family = pad.family.refine_with_name(&pad.name);
+        }
+    }
+    pad.battery = sysfs_battery.or_else(|| d.battery.map(|pct| (pct, false)));
+}
+
+fn bluetooth_reason(e: &aizome_sys::Error) -> String {
+    use aizome_sys::Error;
+    match e {
+        Error::Rejected(_) => "pairing was refused — put it in pairing mode and try again".into(),
+        Error::Timeout => "it didn't answer — hold its pair button until the lights flash".into(),
+        Error::Unavailable(_) => "Bluetooth isn't running".into(),
+        Error::DBus { name, message }
+            if name.ends_with("AuthenticationFailed") || name.ends_with("AuthenticationRejected") =>
+        {
+            if message.is_empty() {
+                "pairing was refused — put it in pairing mode and try again".into()
+            } else {
+                message.clone()
+            }
+        }
+        Error::DBus { name, .. } if name.ends_with("AuthenticationCanceled") => "pairing was cancelled".into(),
+        Error::DBus { name, .. } if name.ends_with("InProgress") => {
+            "Bluetooth is busy — wait a moment and try again".into()
+        }
+        Error::DBus { name, message }
+            if name.ends_with("Failed")
+                && (message.to_ascii_lowercase().contains("page-timeout")
+                    || message.to_ascii_lowercase().contains("host is down")) =>
+        {
+            "controller didn't answer — turn it on and try again".into()
+        }
+        Error::DBus { name, .. } if name.ends_with("ConnectionAttemptFailed") || name.ends_with("Failed") => {
+            "it didn't accept the connection — try Forget and pair again".into()
+        }
+        other => other.to_string(),
     }
 }
 
@@ -1521,6 +2561,7 @@ mod tests {
         assert_eq!(Idle.step(true), (Asked, Some(Ask::Look)));
         assert_eq!(Asked.step(true), (Asked, None));
         assert_eq!(Looking.step(true), (Looking, None));
+        assert_eq!(Stopping.step(true), (Stopping, None));
         // Off: switched on once, and not asked to look until it is on.
         assert_eq!(Idle.step(false), (SwitchingOn, Some(Ask::SwitchOn)));
         assert_eq!(SwitchingOn.step(false), (SwitchingOn, None));
@@ -1530,9 +2571,11 @@ mod tests {
         assert_eq!(Off.step(true), (Asked, Some(Ask::Look)));
         // Refused while on: asked again when BlueZ next changes.
         assert_eq!(Refused.step(true), (Asked, Some(Ask::Look)));
+        // Paused while pairing stays paused while on; going off ends it.
+        assert_eq!(Paused.step(true), (Paused, None));
         // Switched off under a search: that search is over, and nothing
         // switches it back on.
-        for was in [Asked, Looking, Refused] {
+        for was in [Asked, Looking, Stopping, Paused, Refused] {
             assert_eq!(was.step(false), (Off, None), "{was:?}");
         }
     }

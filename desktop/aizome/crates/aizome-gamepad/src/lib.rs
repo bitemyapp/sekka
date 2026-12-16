@@ -26,7 +26,7 @@ use std::collections::{HashMap, HashSet};
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -153,28 +153,52 @@ pub enum Family {
 
 impl Family {
     pub fn of(caps: &Caps) -> Family {
-        let name = caps.name.to_ascii_lowercase();
-        match caps.id.vendor {
-            0x045e => return Family::Xbox,
-            0x054c => return Family::PlayStation,
-            0x057e => return Family::Nintendo,
-            _ => {}
+        let family = match (caps.id.vendor, caps.id.product) {
+            // Ultimate 2C Wireless over USB / 2.4 GHz and Bluetooth,
+            // including when the login screen only has a generic name.
+            (0x2dc8, 0x310a | 0x301b) => return Family::Xbox,
+            (0x045e, _) => Family::Xbox,
+            (0x054c, _) => Family::PlayStation,
+            (0x057e, _) => Family::Nintendo,
+            _ if caps.driver == "xpad" => Family::Xbox,
+            _ => Family::Generic,
+        };
+        family.refine_with_name(&caps.name)
+    }
+
+    /// Refine a controller's family once a better human name arrives (for
+    /// example from BlueZ when kernel evdev only reported `bluez-hog-device`).
+    /// Preserves an existing specific vendor family when the user renames a
+    /// controller to an arbitrary alias.
+    pub fn refine_with_name(self, name: &str) -> Family {
+        let lower = name.to_ascii_lowercase();
+        let xbox = lower.contains("xbox") || lower.contains("x-box");
+        // Some Nintendo-lettered models identify as Microsoft in XInput
+        // mode. The 8BitDo brand alone doesn't tell us where A is.
+        if matches!(self, Family::Generic | Family::Xbox)
+            && !xbox
+            && (lower.contains("sn30")
+                || lower.contains("sf30")
+                || lower.contains("8bitdo pro 2")
+                || lower.contains("8bitdo ultimate 2c bluetooth"))
+        {
+            return Family::Nintendo;
         }
-        if caps.driver == "xpad" || name.contains("xbox") || name.contains("x-box") {
+        if self != Family::Generic {
+            return self;
+        }
+        if xbox || lower.contains("8bitdo ultimate 2c wireless") || lower.contains("8bitdo ultimate 2c wired") {
             Family::Xbox
-        } else if name.contains("dualsense")
-            || name.contains("dualshock")
-            || name.contains("ps4")
-            || name.contains("ps5")
+        } else if lower.contains("dualsense")
+            || lower.contains("dualshock")
+            || lower.contains("ps4")
+            || lower.contains("ps5")
         {
             Family::PlayStation
-        } else if name.contains("pro controller") || name.contains("joy-con") || name.contains("nintendo")
-            // 8BitDo's are lettered as Nintendo's are.
-            || caps.id.vendor == 0x2dc8
-        {
+        } else if lower.contains("pro controller") || lower.contains("joy-con") || lower.contains("nintendo") {
             Family::Nintendo
         } else {
-            Family::Generic
+            self
         }
     }
 }
@@ -194,6 +218,8 @@ pub struct PadInfo {
     pub bluetooth: bool,
     /// SDL's identifier, for setting its buttons up.
     pub guid: String,
+    /// Bluetooth address or USB serial, when the kernel reports one.
+    pub uniq: String,
     /// Percent, and whether it's charging.
     pub battery: Option<(u8, bool)>,
     pub source: Source,
@@ -437,13 +463,14 @@ pub const HOME_CHORD: Duration = Duration::from_millis(1000);
 /// How often batteries are read.
 const BATTERY_EVERY: Duration = Duration::from_secs(30);
 /// How often devices that couldn't be opened yet are tried again.
-const RETRY_EVERY: Duration = Duration::from_secs(2);
+const RETRY_EVERY: Duration = Duration::from_millis(250);
 
 enum Cmd {
     Grab(bool),
     Rumble { slot: usize, strong: u16, weak: u16, ms: u16 },
     Raw(bool),
     Layouts(HashMap<String, Mapping>),
+    MakePlayerOne(u32),
     Stop,
 }
 
@@ -538,6 +565,12 @@ impl Pads {
     pub fn set_layouts(&self, layouts: HashMap<String, Mapping>) {
         self.send(Cmd::Layouts(layouts));
     }
+
+    /// Move controller `id` to Player 1 (swapping with whichever controller
+    /// currently holds slot 0).
+    pub fn make_player_one(&self, id: u32) {
+        self.send(Cmd::MakePlayerOne(id));
+    }
 }
 
 impl Drop for Pads {
@@ -570,6 +603,7 @@ impl Pad {
             family: Family::of(&self.dev.caps),
             bluetooth: self.dev.caps.bluetooth(),
             guid: mapping::guid(&self.dev.caps.id),
+            uniq: self.dev.caps.uniq.clone(),
             battery: self.battery,
             source: self.mapping.source,
             rumble: self.dev.caps.rumble,
@@ -595,12 +629,15 @@ impl Pad {
     }
 }
 
+type EventSink = Arc<Mutex<Box<dyn Fn(PadEvent) + Send>>>;
+
 struct Worker {
     config: Config,
     shared: Arc<Shared>,
     cmds: Arc<Mutex<Vec<Cmd>>>,
     wake: Option<std::os::fd::OwnedFd>,
-    send: Box<dyn Fn(PadEvent) + Send>,
+    send: EventSink,
+    sysfs_tx: Option<mpsc::SyncSender<Vec<(u32, PathBuf, usize)>>>,
     pads: Vec<Pad>,
     /// Event nodes that aren't controllers, until they go.
     ignored: HashSet<PathBuf>,
@@ -623,12 +660,44 @@ impl Worker {
         send: Box<dyn Fn(PadEvent) + Send>,
     ) -> Worker {
         let grab = config.grab;
+        let send = Arc::new(Mutex::new(send));
+        // Sync player LEDs and read sysfs HID batteries on a dedicated
+        // background thread so slow Bluetooth HIDP GET_REPORT timeouts (e.g.
+        // 8BitDo SN30 Pro on hid-microsoft) never delay PadEvent::Connected or
+        // stall input.
+        let (sysfs_tx, sysfs_rx) = mpsc::sync_channel::<Vec<(u32, PathBuf, usize)>>(1);
+        let sysfs_send = send.clone();
+        let sysfs_tx = std::thread::Builder::new()
+            .name("aizome-gamepad-sysfs".into())
+            .spawn(move || {
+                let mut known_battery: HashMap<u32, Option<(u8, bool)>> = HashMap::new();
+                let mut known_slot: HashMap<u32, usize> = HashMap::new();
+                for batch in sysfs_rx {
+                    let active: HashSet<u32> = batch.iter().map(|(id, _, _)| *id).collect();
+                    known_battery.retain(|id, _| active.contains(id));
+                    known_slot.retain(|id, _| active.contains(id));
+                    for (id, path, slot) in batch {
+                        if known_slot.insert(id, slot) != Some(slot) && slot < SLOTS {
+                            evdev::set_player_leds(&path, slot);
+                        }
+                        let b = evdev::battery_of(&path);
+                        let prev = known_battery.insert(id, b);
+                        if prev != Some(b) && (prev.is_some() || b.is_some()) {
+                            let f = sysfs_send.lock().unwrap_or_else(|e| e.into_inner());
+                            f(PadEvent::Battery { id, battery: b });
+                        }
+                    }
+                }
+            })
+            .ok()
+            .map(|_| sysfs_tx);
         Worker {
             config,
             shared,
             cmds,
             wake,
             send,
+            sysfs_tx,
             pads: Vec::new(),
             ignored: HashSet::new(),
             pending: HashSet::new(),
@@ -673,8 +742,18 @@ impl Worker {
     }
 
     fn consider(&mut self, path: &Path) {
-        if self.ignored.contains(path) || self.pads.iter().any(|p| p.dev.path == path) {
+        if self.ignored.contains(path) {
             return;
+        }
+        if let Some(i) = self.pads.iter().position(|p| p.dev.path == path) {
+            // A kernel HID driver rebind (e.g. hid-generic -> hid-microsoft /
+            // xpadneo) can recreate the exact same /dev/input/eventN path in
+            // milliseconds. If the inode changed, drop the stale fd and open
+            // the replacement immediately.
+            if same_device_inode(self.pads[i].dev.fd.as_raw_fd(), path) {
+                return;
+            }
+            self.remove(i);
         }
         match Device::open(path) {
             Ok(dev) => {
@@ -712,7 +791,6 @@ impl Worker {
             dev.grab(true);
         }
         let mapping = mapping::resolve(&dev.caps, &self.config.layouts, &self.config.database);
-        let battery = evdev::battery_of(&dev.path);
         let mut pad = Pad {
             id: self.next_id,
             slot,
@@ -722,7 +800,7 @@ impl Worker {
             published: (0, [0.0; 6]),
             repeater: nav::Repeater::default(),
             chord_since: None,
-            battery,
+            battery: None,
         };
         self.next_id += 1;
         pad.resync();
@@ -734,10 +812,11 @@ impl Worker {
             pad.mapping.source,
             slot + 1
         );
-        (self.send)(PadEvent::Connected(pad.info()));
+        emit(&self.send, PadEvent::Connected(pad.info()));
         self.pads.push(pad);
         let i = self.pads.len() - 1;
         self.publish(i, Instant::now());
+        self.batteries();
     }
 
     fn remove(&mut self, i: usize) {
@@ -746,7 +825,7 @@ impl Worker {
         if pad.slot < SLOTS {
             self.shared.set(pad.slot, false, 0, [0.0; 6]);
         }
-        (self.send)(PadEvent::Disconnected { id: pad.id, slot: pad.slot });
+        emit(&self.send, PadEvent::Disconnected { id: pad.id, slot: pad.slot });
     }
 
     /// Tell what changed on pad `i` since last told.
@@ -762,7 +841,7 @@ impl Worker {
         for b in Button::ALL {
             let (was, is) = (before & b.bit() != 0, buttons & b.bit() != 0);
             if was != is {
-                (self.send)(PadEvent::Button { id: pad.id, slot: pad.slot, button: b, pressed: is });
+                emit(&self.send, PadEvent::Button { id: pad.id, slot: pad.slot, button: b, pressed: is });
             }
         }
         // Select and Start held together: Home, once.
@@ -774,20 +853,22 @@ impl Worker {
         }
         let dir = pad.repeater.update(pad.state.arrows(), axes[0], axes[1], now);
         if let Some(dir) = dir {
-            (self.send)(PadEvent::Nav { id: pad.id, slot: pad.slot, dir, repeat: false });
+            emit(&self.send, PadEvent::Nav { id: pad.id, slot: pad.slot, dir, repeat: false });
         }
     }
 
     fn timers(&mut self, now: Instant) {
         for pad in &mut self.pads {
             while let Some(dir) = pad.repeater.tick(now) {
-                (self.send)(PadEvent::Nav { id: pad.id, slot: pad.slot, dir, repeat: true });
+                let id = pad.id;
+                let slot = pad.slot;
+                emit(&self.send, PadEvent::Nav { id, slot, dir, repeat: true });
             }
             if pad.chord_since.is_some_and(|t| now >= t + HOME_CHORD) {
                 // Far in the future: once per hold.
                 pad.chord_since = Some(now + Duration::from_secs(86_400 * 365));
                 for pressed in [true, false] {
-                    (self.send)(PadEvent::Button { id: pad.id, slot: pad.slot, button: Button::Guide, pressed });
+                    emit(&self.send, PadEvent::Button { id: pad.id, slot: pad.slot, button: Button::Guide, pressed });
                 }
             }
         }
@@ -798,13 +879,41 @@ impl Worker {
     }
 
     fn batteries(&mut self) {
-        for pad in &mut self.pads {
-            let b = evdev::battery_of(&pad.dev.path);
-            if b != pad.battery {
-                pad.battery = b;
-                (self.send)(PadEvent::Battery { id: pad.id, battery: b });
+        if let Some(tx) = &self.sysfs_tx {
+            let batch: Vec<(u32, PathBuf, usize)> =
+                self.pads.iter().map(|p| (p.id, p.dev.path.clone(), p.slot)).collect();
+            let _ = tx.try_send(batch);
+        }
+    }
+
+    fn make_player_one(&mut self, id: u32) {
+        let Some(target_idx) = self.pads.iter().position(|p| p.id == id) else { return };
+        let old_slot = self.pads[target_idx].slot;
+        if old_slot == 0 {
+            return;
+        }
+        let other_idx = self.pads.iter().position(|p| p.slot == 0);
+        self.pads[target_idx].slot = 0;
+        if let Some(j) = other_idx {
+            self.pads[j].slot = old_slot;
+        }
+        self.seats.clear();
+        for p in &self.pads {
+            if p.slot < SLOTS {
+                let key =
+                    if p.dev.caps.uniq.is_empty() { mapping::guid(&p.dev.caps.id) } else { p.dev.caps.uniq.clone() };
+                self.seats.insert(key, p.slot);
             }
         }
+        for slot in 0..SLOTS {
+            self.shared.set(slot, false, 0, [0.0; 6]);
+        }
+        let now = Instant::now();
+        for i in 0..self.pads.len() {
+            emit(&self.send, PadEvent::Connected(self.pads[i].info()));
+            self.publish(i, now);
+        }
+        self.batteries();
     }
 
     fn commands(&mut self) -> bool {
@@ -836,10 +945,11 @@ impl Worker {
                     }
                     for i in 0..self.pads.len() {
                         let info = self.pads[i].info();
-                        (self.send)(PadEvent::Connected(info));
+                        emit(&self.send, PadEvent::Connected(info));
                         self.publish(i, Instant::now());
                     }
                 }
+                Cmd::MakePlayerOne(id) => self.make_player_one(id),
                 Cmd::Stop => return false,
             }
         }
@@ -879,9 +989,9 @@ impl Worker {
                     self.remove(i);
                 }
             } else {
-                // Its permissions change after it appears (logind's ACL):
-                // a node that couldn't be opened is tried again.
-                if mask & libc::IN_ATTRIB != 0 {
+                // A new node or updated ACL (logind's uaccess): retry even if
+                // an earlier device at the same path was ignored.
+                if mask & (libc::IN_CREATE | libc::IN_MOVED_TO | libc::IN_ATTRIB) != 0 {
                     self.ignored.remove(&path);
                 }
                 self.consider(&path);
@@ -916,7 +1026,7 @@ impl Worker {
                     if self.raw
                         && let Some(input) = raw_input(ev, &pad.dev.caps)
                     {
-                        (self.send)(PadEvent::Raw { id: pad.id, input });
+                        emit(&self.send, PadEvent::Raw { id: pad.id, input });
                     }
                     changed |= pad.state.feed(ev, &pad.dev.caps, &pad.mapping);
                 }
@@ -990,6 +1100,21 @@ impl Worker {
             }
         }
     }
+}
+
+fn emit(send: &EventSink, ev: PadEvent) {
+    let f = send.lock().unwrap_or_else(|e| e.into_inner());
+    f(ev);
+}
+
+/// Whether `fd` still refers to the same inode currently at `path`.
+fn same_device_inode(fd: std::os::fd::RawFd, path: &Path) -> bool {
+    let Ok(c) = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()) else { return false };
+    let mut fd_stat: libc::stat = unsafe { std::mem::zeroed() };
+    let mut path_stat: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: valid fd, valid C string, and zeroed stat structs.
+    let ok = unsafe { libc::fstat(fd, &mut fd_stat) == 0 && libc::stat(c.as_ptr(), &mut path_stat) == 0 };
+    ok && fd_stat.st_dev == path_stat.st_dev && fd_stat.st_ino == path_stat.st_ino
 }
 
 /// An input pressed or pushed far enough to mean it, while setting up.
@@ -1092,10 +1217,49 @@ mod tests {
             ..Caps::default()
         };
         assert_eq!(Family::of(&named(0x045e, "Xbox Wireless Controller", "")), Family::Xbox);
+        assert_eq!(Family::of(&named(0x045e, "8Bitdo SN30 Pro", "microsoft")), Family::Nintendo);
+        assert_eq!(Family::of(&named(0x045e, "8BitDo SN30 Pro", "xpadneo")), Family::Nintendo);
+        assert_eq!(Family::of(&named(0x2dc8, "8BitDo Xbox One SN30 Pro", "")), Family::Xbox);
         assert_eq!(Family::of(&named(0x054c, "Wireless Controller", "")), Family::PlayStation);
         assert_eq!(Family::of(&named(0x057e, "Pro Controller", "nintendo")), Family::Nintendo);
         assert_eq!(Family::of(&named(0x2dc8, "8BitDo Pro 2", "")), Family::Nintendo);
         assert_eq!(Family::of(&named(0x0e6f, "PDP Wired Controller", "xpad")), Family::Xbox);
         assert_eq!(Family::of(&named(0x1234, "USB Gamepad", "hid-generic")), Family::Generic);
+        assert_eq!(Family::Xbox.refine_with_name("8BitDo SN30 Pro"), Family::Nintendo);
+        assert_eq!(Family::Xbox.refine_with_name("8BitDo SN30 Pro for Xbox"), Family::Xbox);
+        assert_eq!(Family::Xbox.refine_with_name("8BitDo Ultimate 2C"), Family::Xbox);
+        assert_eq!(Family::of(&named(0x2dc8, "8BitDo Gamepad", "")), Family::Generic);
+        assert_eq!(Family::Xbox.refine_with_name("Dad's Controller"), Family::Xbox);
+        assert_eq!(Family::Generic.refine_with_name("Xbox Wireless Controller"), Family::Xbox);
+        assert_eq!(Family::Generic.refine_with_name("DualSense Wireless Controller"), Family::PlayStation);
+    }
+
+    #[test]
+    fn ultimate_2c_uses_the_letters_printed_on_each_edition() {
+        // xpad's USB name and the shorter Bluetooth name describe the
+        // same Wireless model. The Bluetooth edition is a different pad.
+        let mut caps = Caps {
+            name: "8BitDo Ultimate 2C Wireless Controller".into(),
+            driver: "xpad".into(),
+            id: InputId { bustype: BUS_USB, vendor: 0x2dc8, product: 0x310a, ..InputId::default() },
+            ..Caps::default()
+        };
+        let wireless = Family::of(&caps);
+        assert_eq!(wireless, Family::Xbox);
+        assert_eq!(Confirm::Auto.ok(wireless), Button::South);
+        assert_eq!(Confirm::Auto.back(wireless), Button::East);
+        assert_eq!(wireless.refine_with_name(&caps.name), Family::Xbox);
+        assert_eq!(Family::Generic.refine_with_name("8BitDo Ultimate 2C Wireless"), Family::Xbox);
+
+        caps.name = "bluez-hog-device".into();
+        caps.driver.clear();
+        caps.id.bustype = BUS_BLUETOOTH;
+        caps.id.product = 0x301b;
+        assert_eq!(Family::of(&caps), Family::Xbox);
+
+        let switch = Family::Generic.refine_with_name("8BitDo Ultimate 2C Bluetooth Controller");
+        assert_eq!(switch, Family::Nintendo);
+        assert_eq!(Confirm::Auto.ok(switch), Button::East);
+        assert_eq!(Confirm::Auto.back(switch), Button::South);
     }
 }

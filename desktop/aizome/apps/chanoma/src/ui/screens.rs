@@ -5,7 +5,8 @@
 
 use aizome_kit::Icon;
 use aizome_kit::layout::{Point, Rect};
-use aizome_kit::sidestep_ui::Canvas;
+use aizome_kit::sidestep_ui::kurbo::{BezPath, Circle};
+use aizome_kit::sidestep_ui::{Canvas, LineCap, StrokeStyle};
 use aizome_kit::theme::{Role, Theme};
 
 use super::look::*;
@@ -32,6 +33,18 @@ pub enum Art {
     Press(Button, Family),
 }
 
+/// A circular idle countdown shown below the prompt (button remapping's
+/// hands-off bail-out timer).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Countdown {
+    /// Fraction of time remaining, in thousandths (`0..=1000`).
+    pub permille: u16,
+    /// Whole seconds remaining (rounded up), drawn inside the circle.
+    pub seconds: u8,
+    /// Plain-language explanation beside the circle.
+    pub label: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Message {
     pub art: Art,
@@ -39,6 +52,8 @@ pub struct Message {
     pub body: String,
     /// A list under the words (controllers found, …).
     pub lines: Vec<String>,
+    /// Optional circular countdown ring and explanation.
+    pub countdown: Option<Countdown>,
     pub actions: Vec<String>,
 }
 
@@ -47,10 +62,12 @@ const TITLE_Y: f64 = 450.0;
 const BODY_TOP: f64 = 494.0;
 const BODY_W: f64 = 1080.0;
 const LINE_H: f64 = 50.0;
+const COUNTDOWN_H: f64 = 104.0;
+const COUNTDOWN_R: f64 = 34.0;
 
 impl Message {
     pub fn new(art: Art, title: impl Into<String>, body: impl Into<String>) -> Message {
-        Message { art, title: title.into(), body: body.into(), lines: Vec::new(), actions: Vec::new() }
+        Message { art, title: title.into(), body: body.into(), lines: Vec::new(), countdown: None, actions: Vec::new() }
     }
 
     pub fn actions(mut self, a: &[&str]) -> Message {
@@ -58,11 +75,12 @@ impl Message {
         self
     }
 
-    /// Where the words and the list end: the words' lines estimated
+    /// Where the words, list and countdown end: the words' lines estimated
     /// generously (a hit test has no fonts to measure with).
     fn body_bottom(&self) -> f64 {
         let lines = if self.body.is_empty() { 0.0 } else { (self.body.chars().count() as f64 / 64.0).ceil() };
-        BODY_TOP + 42.0 * lines + LINE_H * self.lines.len().min(6) as f64
+        let cd = if self.countdown.is_some() { COUNTDOWN_H } else { 0.0 };
+        BODY_TOP + 42.0 * lines + LINE_H * self.lines.len().min(6) as f64 + cd
     }
 
     fn action_rect(&self, i: usize) -> Rect {
@@ -103,6 +121,37 @@ impl Message {
         for l in self.lines.iter().take(6) {
             text_centred(c, theme, l, Point::new(W / 2.0, y + LINE_H / 2.0 + 8.0), font(BODY, MEDIUM), theme.text());
             y += LINE_H;
+        }
+        if let Some(cd) = &self.countdown {
+            let cy = y + COUNTDOWN_H / 2.0 + 8.0;
+            let label_font = font(SMALL + 2.0, REGULAR);
+            let label_w = measure(theme, &cd.label, label_font).width;
+            let gap = 24.0;
+            let total = COUNTDOWN_R * 2.0 + gap + label_w;
+            let cx = W / 2.0 - total / 2.0 + COUNTDOWN_R;
+            let center = Point::new(cx, cy);
+            let stroke = 6.0;
+            c.stroke(&Circle::new(center, COUNTDOWN_R), &StrokeStyle::new(stroke), theme.line2());
+            let frac = (f64::from(cd.permille.min(1000)) / 1000.0).clamp(0.0, 1.0);
+            if frac > 0.0 {
+                let ink = if cd.seconds <= 2 { theme.role(Role::Warning) } else { theme.focus() };
+                let steps = ((frac * 64.0).ceil() as usize).max(2);
+                let sweep = frac * std::f64::consts::TAU;
+                let mut arc = BezPath::new();
+                for i in 0..=steps {
+                    let a = -std::f64::consts::FRAC_PI_2 + sweep * (i as f64 / steps as f64);
+                    let pt = Point::new(cx + COUNTDOWN_R * a.cos(), cy + COUNTDOWN_R * a.sin());
+                    if i == 0 {
+                        arc.move_to(pt);
+                    } else {
+                        arc.line_to(pt);
+                    }
+                }
+                c.stroke(&arc, &StrokeStyle::new(stroke).with_cap(LineCap::Round), ink);
+            }
+            text_centred(c, theme, &cd.seconds.to_string(), center, mono(BODY, BOLD), theme.text());
+            let lx = cx + COUNTDOWN_R + gap;
+            text_mid(c, theme, &cd.label, lx, cy, label_font, theme.text2());
         }
         for (i, a) in self.actions.iter().enumerate() {
             button(c, theme, self.action_rect(i), a, focus.row == i);

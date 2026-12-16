@@ -57,11 +57,27 @@ fn pads() -> Vec<Pad> {
             triggers: true,
         },
         Pad {
+            name: "Xbox Series X|S controller (Bluetooth, xpadneo)",
+            id: id(BUS_BLUETOOTH, 0x045e, 0x028e, 0x1130),
+            keys: xpad_keys.clone(),
+            abs: xpad_abs.clone(),
+            driver: "xpadneo",
+            triggers: true,
+        },
+        Pad {
             name: "Xbox 360 controller (xpad), as 8BitDo's pads in X-input mode",
             id: id(BUS_USB, 0x045e, 0x028e, 0x0114),
             keys: xpad_keys.clone(),
             abs: xpad_abs,
             driver: "xpad",
+            triggers: true,
+        },
+        Pad {
+            name: "8BitDo SN30 Pro (Bluetooth, D-Input, hid-generic)",
+            id: id(BUS_BLUETOOTH, 0x2dc8, 0x6101, 0x0100),
+            keys: (BTN_SOUTH..=BTN_THUMBR).collect(),
+            abs: [stick(ABS_X), stick(ABS_Y), stick(ABS_Z), stick(ABS_RZ), hat(ABS_HAT0X), hat(ABS_HAT0Y)].to_vec(),
+            driver: "hid-generic",
             triggers: true,
         },
         Pad {

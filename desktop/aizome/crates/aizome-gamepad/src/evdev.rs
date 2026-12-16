@@ -318,14 +318,14 @@ fn ioctl_string(fd: RawFd, request: u64) -> String {
     CStr::from_bytes_until_nul(&buf).map(|c| c.to_string_lossy().into_owned()).unwrap_or_default()
 }
 
-fn bits(fd: RawFd, ev: u16, len: usize) -> Bits {
+fn bits(fd: RawFd, ev: u16, len: usize) -> std::io::Result<Bits> {
     let mut b = vec![0u8; len];
     // SAFETY: the request's length is the buffer's.
     let n = unsafe { libc::ioctl(fd, eviocgbit(u64::from(ev), len as u64) as _, b.as_mut_ptr()) };
     if n < 0 {
-        b.fill(0);
+        return Err(std::io::Error::last_os_error());
     }
-    Bits(b)
+    Ok(Bits(b))
 }
 
 fn abs_info(fd: RawFd, code: u16) -> Option<AbsInfo> {
@@ -340,10 +340,10 @@ fn caps_of(fd: RawFd) -> std::io::Result<Caps> {
     if unsafe { libc::ioctl(fd, EVIOCGID as _, &mut id) } != 0 {
         return Err(std::io::Error::last_os_error());
     }
-    let types = bits(fd, 0, 4);
-    let keys = if types.has(EV_KEY) { bits(fd, EV_KEY, usize::from(KEY_MAX / 8 + 1)) } else { Bits::default() };
-    let abs = if types.has(EV_ABS) { bits(fd, EV_ABS, usize::from(ABS_MAX / 8 + 1)) } else { Bits::default() };
-    let ff = if types.has(EV_FF) { bits(fd, EV_FF, 16) } else { Bits::default() };
+    let types = bits(fd, 0, 4)?;
+    let keys = if types.has(EV_KEY) { bits(fd, EV_KEY, usize::from(KEY_MAX / 8 + 1))? } else { Bits::default() };
+    let abs = if types.has(EV_ABS) { bits(fd, EV_ABS, usize::from(ABS_MAX / 8 + 1))? } else { Bits::default() };
+    let ff = if types.has(EV_FF) { bits(fd, EV_FF, 16)? } else { Bits::default() };
     let mut props = vec![0u8; 4];
     // SAFETY: the request's length is the buffer's.
     unsafe { libc::ioctl(fd, eviocgprop(4) as _, props.as_mut_ptr()) };
@@ -393,6 +393,80 @@ pub fn battery_of(path: &Path) -> Option<(u8, bool)> {
     Some((percent.min(100), charging))
 }
 
+/// Desired brightness for a single controller LED entry (`name`) given 0-based
+/// player `slot` (`0..4`). Returns `None` for unrelated LEDs (keyboard caps
+/// lock, mute, etc.).
+fn player_led_brightness(name: &str, slot: usize) -> Option<u8> {
+    let lower = name.to_ascii_lowercase();
+    // USB xpad (Xbox 360 / 8BitDo USB X-Input): xpadN (2=P1, 3=P2, 4=P3, 5=P4)
+    if lower.starts_with("xpad") && !lower.contains(':') {
+        return Some((2 + slot.min(3)) as u8);
+    }
+    // Both HID drivers use player-N. Nintendo's four player lights are
+    // green. Its blue player-5 is the Home button and must be left alone.
+    let (group, suffix) = lower.rsplit_once(":player")?;
+    let hyphenated = suffix.strip_prefix('-');
+    let n = hyphenated.unwrap_or(suffix).parse::<usize>().ok()?;
+    if hyphenated.is_none() || group.ends_with(":green") {
+        // Also accept the older unhyphenated player1..4 names.
+        return (1..=4).contains(&n).then_some(u8::from(n <= slot.min(3) + 1));
+    }
+    if !group.ends_with(":white") || !(1..=5).contains(&n) {
+        return None;
+    }
+    // DualSense has five white player lights.
+    let on = match slot {
+        0 => n == 3,
+        1 => n == 2 || n == 4,
+        2 => n == 1 || n == 3 || n == 5,
+        _ => n == 1 || n == 2 || n == 4 || n == 5,
+    };
+    Some(u8::from(on))
+}
+
+/// Desired RGB lightbar values (0..=255) for `slot` (`hid-playstation`).
+fn player_rgb(slot: usize) -> (u8, u8, u8) {
+    match slot {
+        0 => (0, 64, 255),
+        1 => (255, 24, 24),
+        2 => (0, 210, 64),
+        _ => (180, 32, 255),
+    }
+}
+
+/// Best-effort sync of hardware player indicator LEDs for the controller at
+/// `path` (`/dev/input/eventN`) to 0-based player `slot`. Silently no-ops on
+/// controllers without kernel LEDs (e.g. Xbox One / 8BitDo X-Input Bluetooth)
+/// or without write permission.
+pub fn set_player_leds(path: &Path, slot: usize) {
+    let Some(name) = path.file_name() else { return };
+    let base = Path::new("/sys/class/input").join(name);
+    for rel in ["device/device/leds", "device/leds"] {
+        let dir = base.join(rel);
+        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        let (r, g, b) = player_rgb(slot);
+        for entry in entries.flatten() {
+            let led_path = entry.path();
+            let led_name = entry.file_name().to_string_lossy().into_owned();
+            if let Some(val) = player_led_brightness(&led_name, slot) {
+                let _ = std::fs::write(led_path.join("brightness"), format!("{val}\n"));
+                continue;
+            }
+            let lower = led_name.to_ascii_lowercase();
+            if lower.ends_with(":rgb:indicator") {
+                let _ = std::fs::write(led_path.join("multi_intensity"), format!("{r} {g} {b}\n"));
+                let _ = std::fs::write(led_path.join("brightness"), "255\n");
+            } else if lower.ends_with(":red") {
+                let _ = std::fs::write(led_path.join("brightness"), format!("{r}\n"));
+            } else if lower.ends_with(":green") {
+                let _ = std::fs::write(led_path.join("brightness"), format!("{g}\n"));
+            } else if lower.ends_with(":blue") {
+                let _ = std::fs::write(led_path.join("brightness"), format!("{b}\n"));
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -424,5 +498,49 @@ mod tests {
         assert!(!keyboard.is_controller());
         let sensors = Caps { keys: Bits::default(), ..pad.clone() };
         assert!(!sensors.is_controller());
+    }
+
+    #[test]
+    fn switch_pro_player_leds_light_in_order() {
+        let patterns = [[1, 0, 0, 0], [1, 1, 0, 0], [1, 1, 1, 0], [1, 1, 1, 1]];
+        for (slot, expected) in patterns.into_iter().enumerate() {
+            let lights =
+                [1, 2, 3, 4].map(|n| player_led_brightness(&format!("0005:057E:2009.0001:green:player-{n}"), slot));
+            assert_eq!(lights, expected.map(Some), "player {}", slot + 1);
+        }
+    }
+
+    #[test]
+    fn switch_pro_home_light_is_never_a_player_indicator() {
+        for slot in 0..4 {
+            // Even writing zero would turn off a Home light set by another app.
+            assert_eq!(player_led_brightness("0005:057E:2009.0001:blue:player-5", slot), None);
+        }
+    }
+
+    #[test]
+    fn dualsense_keeps_its_five_light_patterns() {
+        let patterns = [[0, 0, 1, 0, 0], [0, 1, 0, 1, 0], [1, 0, 1, 0, 1], [1, 1, 0, 1, 1]];
+        for (slot, expected) in patterns.into_iter().enumerate() {
+            let lights =
+                [1, 2, 3, 4, 5].map(|n| player_led_brightness(&format!("0005:054C:0CE6.0002:white:player-{n}"), slot));
+            assert_eq!(lights, expected.map(Some), "player {}", slot + 1);
+        }
+    }
+
+    #[test]
+    fn legacy_player_names_and_xpad_leds_keep_their_patterns() {
+        assert_eq!(player_led_brightness("0005:057E:2009.0001:blue:player1", 0), Some(1));
+        assert_eq!(player_led_brightness("0005:057E:2009.0001:blue:player2", 0), Some(0));
+        assert_eq!(player_led_brightness("0005:057E:2009.0001:blue:player2", 1), Some(1));
+        // xpad: 2=P1, 3=P2
+        assert_eq!(player_led_brightness("xpad0", 0), Some(2));
+        assert_eq!(player_led_brightness("xpad1", 1), Some(3));
+        // Unrelated LEDs ignored
+        assert_eq!(player_led_brightness("input1::capslock", 0), None);
+        assert_eq!(player_led_brightness("input1:green:player-5", 3), None);
+        assert_eq!(player_led_brightness("input1:white:player-0", 0), None);
+        assert_eq!(player_led_brightness("input1:amber:player-1", 0), None);
+        assert_eq!(player_led_brightness("input1:green:player-two", 0), None);
     }
 }
