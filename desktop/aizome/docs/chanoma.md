@@ -218,6 +218,9 @@ list, a menu or the tabs, only say there's more that way.
 
 ### Controllers
 
+The [controller profiles proposal](chanoma-controller-profiles.md) describes
+matching controller types and setting preferences in a future Advanced menu.
+
 Chanoma reads controllers' event devices itself (`crates/aizome-gamepad`,
 which the login screen shares, listening without grabbing), on a thread of
 its own, rather than through a library, because it **grabs** them (`EVIOCGRAB`):
