@@ -160,7 +160,9 @@ enum Act {
     ChangePin,
     Relock,
     Lock,
+    CecEnabled,
     CecWake,
+    RetryCec,
     WakeTv,
     Leave,
 }
@@ -569,16 +571,32 @@ impl Chanoma {
                 };
                 rows.push((leave, Act::Leave));
                 rows.push((Row::heading("Television"), Act::None));
-                rows.push((
-                    Row::new("Wake TV with HDMI-CEC", Value::Switch(s.cec_wake)).detail(self.cec_status_detail()),
-                    Act::CecWake,
-                ));
-                if self.cec_ready() {
+                let (label, detail) = if !self.config.cec && self.cec.is_none() {
+                    ("Use HDMI-CEC next time", "Off for this session (--no-cec)")
+                } else if s.cec_enabled {
+                    ("Use HDMI-CEC", "Chanoma uses the TV remote. Turn off to give other apps control.")
+                } else {
+                    ("Use HDMI-CEC", "Let Chanoma control the TV and use its remote")
+                };
+                rows.push((Row::new(label, Value::Switch(s.cec_enabled)).detail(detail), Act::CecEnabled));
+                if s.cec_enabled {
                     rows.push((
-                        Row::new("Wake TV now", Value::Do(Do::WakeTv))
-                            .detail("Send HDMI-CEC Image View On and Active Source"),
-                        Act::WakeTv,
+                        Row::new("Wake TV with HDMI-CEC", Value::Switch(s.cec_wake)).detail(self.cec_status_detail()),
+                        Act::CecWake,
                     ));
+                    if self.cec_ready() {
+                        rows.push((
+                            Row::new("Wake TV now", Value::Do(Do::WakeTv))
+                                .detail("Turn on the TV and switch to Chanoma"),
+                            Act::WakeTv,
+                        ));
+                    }
+                    if let Some((first, others)) = self.cec_problems.split_first() {
+                        rows.push((Row::new("Retry HDMI-CEC", Value::Do(Do::TryAgain)).detail(first), Act::RetryCec));
+                        for problem in others {
+                            rows.push((Row::new("Another HDMI-CEC problem", Value::None).detail(problem), Act::None));
+                        }
+                    }
                 }
                 rows.push((Row::heading("About"), Act::None));
                 rows.push((Row::new("Version", Value::Note(env!("CARGO_PKG_VERSION").into())), Act::None));
@@ -591,6 +609,21 @@ impl Chanoma {
             }
         }
         rows
+    }
+
+    /// When an adapter changes, its retry or wake row may go away under
+    /// the controller. Keep the focus on a visible row.
+    pub(super) fn refresh_cec_focus(&mut self) {
+        if self.screen != Screen::GrownUps || !self.grownups.in_list || self.grownups.section != SECTIONS.len() - 1 {
+            return;
+        }
+        let rows = self.list_rows();
+        if rows.get(self.grownups.row).is_none_or(|(row, _)| row.heading)
+            && let Some(i) = rows.iter().position(|(_, act)| matches!(act, Act::CecWake))
+        {
+            self.grownups.row = i;
+            self.focus = self.grownups.focus();
+        }
     }
 
     /// The rows showing: a page opened from a row's, else the section's.
@@ -1099,9 +1132,26 @@ impl Chanoma {
             // be enough to take the PIN over.
             Act::ChangePin => self.ask_pin(super::AfterPin::NewPin, cx),
             Act::Lock => self.lock(cx),
+            Act::CecEnabled => {
+                self.settings.cec_enabled = !self.settings.cec_enabled;
+                if self.settings.cec_enabled {
+                    self.start_cec(cx);
+                } else {
+                    self.stop_cec();
+                }
+                self.save_settings();
+            }
             Act::CecWake => {
                 self.settings.cec_wake = !self.settings.cec_wake;
                 self.save_settings();
+            }
+            Act::RetryCec => {
+                self.toast_note(crate::ui::Note::Tv, super::CEC_RETRYING, cx);
+                if let Some(cec) = &self.cec {
+                    cec.retry();
+                } else {
+                    self.start_cec(cx);
+                }
             }
             Act::WakeTv => self.wake_tv_now(cx),
             Act::Leave => {

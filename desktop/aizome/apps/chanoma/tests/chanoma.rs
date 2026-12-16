@@ -3204,6 +3204,104 @@ fn a_lock_kept_from_a_clock_that_ran_ahead_lasts_no_longer_than_the_longest() {
 }
 
 #[test]
+fn hdmi_cec_can_be_stopped_and_started_with_just_the_controller() {
+    use aizome_chanoma::app::grownups::SECTIONS;
+    use aizome_chanoma::cec::Event as CecEvent;
+
+    let (dirs, cores) = household("cec-switch", |_| {});
+    let open = || {
+        let mut cfg = config(dirs.clone(), cores.clone(), ManualClock::at(2026, 10, 31, 17, 0));
+        cfg.tv = true;
+        let mut h = harness(cfg);
+        let nav =
+            |h: &mut Harness<Chanoma>, dir| h.send(Msg::Pad(PadEvent::Nav { id: 1, slot: 0, dir, repeat: false }));
+        for _ in 1..h.program().home_view().shelves.len() {
+            nav(&mut h, Dir::Down);
+        }
+        press(&mut h, Button::South);
+        type_pin(&mut h, PIN);
+        until(&mut h, |a| a.is_grownup());
+        press(&mut h, Button::South);
+        for _ in 1..SECTIONS.len() {
+            nav(&mut h, Dir::Down);
+        }
+        nav(&mut h, Dir::Right);
+        nav(&mut h, Dir::Down);
+        assert_eq!(row_on(&h).label, "Use HDMI-CEC next time");
+        assert!(row_on(&h).detail.contains("--no-cec"));
+        h
+    };
+    let mut h = open();
+    assert_eq!(row_on(&h).value, Value::Switch(true));
+    let before_toast = h.program().toast.clone();
+    press(&mut h, Button::South);
+    assert_eq!(h.program().toast, before_toast, "leave unrelated notifications alone");
+    assert_eq!(row_on(&h).value, Value::Switch(false));
+    assert!(!h.program().grownups_page().rows.iter().any(|r| r.label == "Wake TV with HDMI-CEC"));
+    let before = h.program().cec_wakes;
+    h.program_mut().on_power_event(aizome_sys::power::SessionEvent::Resumed);
+    assert_eq!(h.program().cec_wakes, before);
+    h.send(Msg::Cec(0, CecEvent::Input(Input::Home)));
+    assert_eq!(h.program().screen, Screen::GrownUps, "an old remote press must not leave Settings");
+    press(&mut h, Button::South);
+    h.send(Msg::Cec(0, CecEvent::Input(Input::Home)));
+    assert_eq!(h.program().screen, Screen::GrownUps, "events from the previous worker stay stale after re-enabling");
+    press(&mut h, Button::South);
+    drop(h);
+
+    let mut h = open();
+    assert_eq!(row_on(&h).value, Value::Switch(false), "kept across restarts");
+    press(&mut h, Button::South);
+    assert_eq!(row_on(&h).value, Value::Switch(true));
+    assert!(h.program().settings.cec_wake, "the separate wake choice is kept");
+    assert!(h.program().cec.is_none() && h.program().logind.is_none(), "--no-cec still wins");
+}
+
+#[test]
+fn hdmi_cec_problems_are_nonblocking_and_can_be_retried_from_settings() {
+    use aizome_chanoma::app::grownups::SECTIONS;
+    use aizome_chanoma::cec::Cec;
+
+    let (dirs, cores) = household("cec-retry", |_| {});
+    let mut h = harness(config(dirs, cores, ManualClock::at(2026, 10, 31, 17, 0)));
+    // Exercise the real command pipe and inotify without opening host devices.
+    // A regular file named cec0 fails the first ioctl with ENOTTY.
+    let dir = temp("cec-adapters");
+    let adapter = dir.join("cec0");
+    std::fs::write(&adapter, []).unwrap();
+    let tx = h.program().sender.clone().unwrap();
+    h.program_mut().cec = Some(
+        Cec::start(dir.clone(), move |e| {
+            tx.send(Msg::Cec(0, e));
+        })
+        .unwrap(),
+    );
+    until(&mut h, |a| a.toast.as_ref().is_some_and(|t| t.0.contains("Settings")));
+    assert_eq!(h.program().screen, Screen::Home);
+    assert!(h.program().modal.is_none());
+    into_settings(&mut h);
+    to_section(&mut h, SECTIONS.len() - 1);
+    to_row(&mut h, "Retry HDMI-CEC");
+    assert!(row_on(&h).detail.contains("cec0"));
+    assert!(row_on(&h).detail.contains("doesn't support TV control"));
+    assert_eq!(ok_hint(&h).as_deref(), Some("Try again"));
+    press(&mut h, Button::South);
+    until(&mut h, |a| a.toast.as_ref().is_some_and(|t| t.0 == "HDMI-CEC still couldn't connect"));
+    assert_eq!(row_on(&h).label, "Retry HDMI-CEC");
+    std::fs::remove_file(&adapter).unwrap();
+    until(&mut h, |a| !a.grownups_page().rows.iter().any(|r| r.label == "Retry HDMI-CEC"));
+    assert_eq!(row_on(&h).label, "Wake TV with HDMI-CEC", "focus stays visible when Retry disappears");
+    std::fs::write(&adapter, []).unwrap();
+    until(&mut h, |a| a.grownups_page().rows.iter().any(|r| r.label == "Retry HDMI-CEC"));
+    to_row(&mut h, "Use HDMI-CEC");
+    press(&mut h, Button::South);
+    assert!(h.program().cec.is_none());
+    assert!(h.program().toast.is_none(), "stopping HDMI-CEC dismisses its notification");
+    assert!(!h.program().grownups_page().rows.iter().any(|r| r.label == "Retry HDMI-CEC"));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn hdmi_cec_settings_toggle_persists_and_shows_adapter_status() {
     use aizome_chanoma::app::grownups::SECTIONS;
     use aizome_chanoma::cec::{AdapterInfo, CEC_LOG_ADDR_PLAYBACK_1, CEC_PHYS_ADDR_INVALID, Event as CecEvent};
@@ -3236,14 +3334,14 @@ fn hdmi_cec_settings_toggle_persists_and_shows_adapter_status() {
         log_addr: None,
         can_transmit: true,
     };
-    h.send(Msg::Cec(CecEvent::Adapters(vec![unready.clone()])));
+    h.send(Msg::Cec(0, CecEvent::Adapters(vec![unready.clone()])));
     assert_eq!(row_on(&h).detail, "DP-1: waiting for HDMI connection");
     assert!(!h.program().grownups_page().rows.iter().any(|r| r.label == "Wake TV now"));
 
     // Adapter acquires physical and logical addresses: detail updates and
     // "Wake TV now" appears.
     let ready = AdapterInfo { phys_addr: 0x1000, log_addr: Some(CEC_LOG_ADDR_PLAYBACK_1), ..unready };
-    h.send(Msg::Cec(CecEvent::Adapters(vec![ready])));
+    h.send(Msg::Cec(0, CecEvent::Adapters(vec![ready])));
     assert_eq!(row_on(&h).detail, "Connected via DP-1 (1.0.0.0)");
     to_row(&mut h, "Wake TV now");
     assert_eq!(row_on(&h).value, Value::Do(Do::WakeTv));
@@ -3263,7 +3361,7 @@ fn hdmi_cec_settings_toggle_persists_and_shows_adapter_status() {
     assert!(saved.cec_wake);
 
     // Adapter removed: status returns to undetected and "Wake TV now" hides.
-    h.send(Msg::Cec(CecEvent::Adapters(Vec::new())));
+    h.send(Msg::Cec(0, CecEvent::Adapters(Vec::new())));
     assert_eq!(row_on(&h).detail, "No HDMI-CEC adapter detected");
     assert!(!h.program().grownups_page().rows.iter().any(|r| r.label == "Wake TV now"));
 }
@@ -3283,25 +3381,25 @@ fn hdmi_cec_remote_input_drives_chanoma_navigation() {
     assert_eq!(h.program().focus.row, 0);
 
     // Navigate down to More -> Grown-ups using CEC remote arrows + Select.
-    h.send(Msg::Cec(CecEvent::Input(Input::Dir(Dir::Down))));
+    h.send(Msg::Cec(0, CecEvent::Input(Input::Dir(Dir::Down))));
     assert_eq!(h.program().focus.row, 1);
     assert_eq!(h.program().family, Family::Keyboard);
-    h.send(Msg::Cec(CecEvent::Input(Input::Dir(Dir::Down))));
+    h.send(Msg::Cec(0, CecEvent::Input(Input::Dir(Dir::Down))));
     assert_eq!(h.program().focus.row, 2);
-    h.send(Msg::Cec(CecEvent::Input(Input::Ok)));
+    h.send(Msg::Cec(0, CecEvent::Input(Input::Ok)));
     assert!(matches!(h.program().modal, Some(Modal::Pin { .. })));
 
     // Enter PIN using CEC remote digit keys 0-9.
     for d in PIN.bytes() {
-        h.send(Msg::Cec(CecEvent::Input(Input::Digit(d - b'0'))));
+        h.send(Msg::Cec(0, CecEvent::Input(Input::Digit(d - b'0'))));
     }
     until(&mut h, |a| a.is_grownup());
     assert!(h.program().modal.is_none());
 
     // Open Settings and jump straight back Home with the remote's Home key.
-    h.send(Msg::Cec(CecEvent::Input(Input::Ok)));
+    h.send(Msg::Cec(0, CecEvent::Input(Input::Ok)));
     assert_eq!(h.program().screen, Screen::GrownUps);
-    h.send(Msg::Cec(CecEvent::Input(Input::Home)));
+    h.send(Msg::Cec(0, CecEvent::Input(Input::Home)));
     assert_eq!(h.program().screen, Screen::Home);
 }
 
@@ -3330,11 +3428,11 @@ fn hdmi_cec_wakes_on_tv_launch_resume_controller_home_and_idle() {
     until(&mut tv, |a| a.scanned);
     assert_eq!(tv.program().cec_wakes, 0);
     let unready = AdapterInfo { phys_addr: CEC_PHYS_ADDR_INVALID, log_addr: None, ..ready_adapter.clone() };
-    tv.send(Msg::Cec(CecEvent::Adapters(vec![unready])));
+    tv.send(Msg::Cec(0, CecEvent::Adapters(vec![unready])));
     assert_eq!(tv.program().cec_wakes, 0, "must wait for valid physical and logical addresses");
-    tv.send(Msg::Cec(CecEvent::Adapters(vec![ready_adapter.clone()])));
+    tv.send(Msg::Cec(0, CecEvent::Adapters(vec![ready_adapter.clone()])));
     assert_eq!(tv.program().cec_wakes, 1, "--tv launch triggers wake once adapter is ready");
-    tv.send(Msg::Cec(CecEvent::Adapters(vec![ready_adapter.clone()])));
+    tv.send(Msg::Cec(0, CecEvent::Adapters(vec![ready_adapter.clone()])));
     assert_eq!(tv.program().cec_wakes, 1, "launch wake fires once");
 
     // 2. Non-`--tv` mode: no automatic launch wake, but wakes on controller
@@ -3344,7 +3442,7 @@ fn hdmi_cec_wakes_on_tv_launch_resume_controller_home_and_idle() {
     let w = h.window();
     h.resize(w, Size::new(1920.0, 1080.0));
     until(&mut h, |a| a.scanned);
-    h.send(Msg::Cec(CecEvent::Adapters(vec![ready_adapter])));
+    h.send(Msg::Cec(0, CecEvent::Adapters(vec![ready_adapter])));
     assert_eq!(h.program().cec_wakes, 0, "desktop launch does not wake TV automatically");
 
     // Controller connection wakes TV.

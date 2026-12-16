@@ -266,6 +266,9 @@ pub struct Settings {
     pub confirm: Confirm,
     /// The browser services open in (a command); none to find Chrome.
     pub browser: Option<String>,
+    /// Let Chanoma take control of HDMI-CEC adapters and listen to the TV remote.
+    #[serde(default = "yes")]
+    pub cec_enabled: bool,
     /// Wake the television and switch its input with HDMI-CEC One Touch Play.
     #[serde(default = "yes")]
     pub cec_wake: bool,
@@ -298,6 +301,7 @@ impl Default for Settings {
             relock_minutes: 15,
             confirm: Confirm::Auto,
             browser: None,
+            cec_enabled: true,
             cec_wake: true,
             setup_done: false,
         }
@@ -598,6 +602,7 @@ mod tests {
         assert_eq!(s.services, vec!["netflix".to_owned()]);
         assert!(s.setup_done && s.pin.is_none() && s.relock_minutes == 15);
         assert_eq!(s.new_films, NewGames::Ask);
+        assert!(s.cec_enabled);
         assert!(s.cec_wake);
     }
 }

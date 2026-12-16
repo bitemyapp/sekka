@@ -78,7 +78,7 @@ explicitly (and Chanoma also looks in NixOS's profiles).
 | Module | |
 |---|---|
 | `pad/` | Controllers from `/dev/input`: hot-plug through inotify, the exclusive grab, player slots, mappings, menu navigation with repeat, batteries, rumble |
-| `cec.rs` | HDMI-CEC from `/dev/cec*`: inotify hot-plug, Playback logical address, One Touch Play wake, passive bus replies, TV remote keys |
+| `cec.rs`, `cec/control.rs` | HDMI-CEC adapter discovery, takeover and restoration, One Touch Play, bus replies and TV remote keys |
 | `retro/` | The libretro frontend: the C interface, the host (callbacks, environment, core options), the cores' log (`log.c`, in C for printf's arguments), the calls into cores with their C++ exceptions caught (`guard.cpp`), video, OpenGL for the cores that draw with it, sound, the consoles' BIOS images, and a session thread per game |
 | `browser.rs` | Services in Chrome: profiles, kiosk flags, the window followed through the compositor's IPC, input through it |
 | `devtools.rs` | Services kept to their sites, and Chanoma's keyboard asking and typing on their pages, over the browser's DevTools pipe |
@@ -265,6 +265,17 @@ current, not through messages.
 
 ### HDMI-CEC
 
+Chanoma takes control of the TV remote automatically while it's running.
+A grown-up can turn off *Use HDMI-CEC* under *Settings › Chanoma ›
+Television* with the controller. That gives the adapter back right away
+and keeps the choice for next time. Turning off *Wake TV with HDMI-CEC*
+alone keeps the remote working. The `--no-cec` launch option leaves
+adapters alone for just that session.
+
+If Chanoma can't take control, the game controller still works. A note
+points to *Settings › Chanoma*, where *Retry HDMI-CEC* shows the reason
+and tries the affected adapters again. A working adapter stays connected.
+
 Chanoma talks directly to Linux `/dev/cec*` adapters (`cec.rs`) on a
 background thread, without external CEC libraries. Aizome's NixOS module
 installs `70-chanoma-cec.rules` when Chanoma is enabled. It tags CEC
@@ -287,6 +298,14 @@ HDMI physical address.
   name `"Chanoma"` (falling back to unregistered if the playback slots are
   full, and leaving `CEC_LOG_ADDRS_FL_ALLOW_RC_PASSTHRU` off so TV remote
   keys aren't duplicated through `rc-core`).
+- **Giving the adapter back.** Before changing an adapter, Chanoma saves
+  its logical address configuration in memory. It holds exclusive access
+  while changing the setup and keeps exclusive delivery of remote keys
+  during use. On a failed takeover, normal exit or switch-off, it restores
+  the old setup on that same open device, leaving any newer configuration
+  alone. Linux assigns the addresses again, so their numbers can change.
+  A crash, forced termination, unplugged adapter or driver error can
+  prevent restoration.
 - **One Touch Play.** When *Wake TV with HDMI-CEC* is enabled in *Settings ›
   Chanoma* (on by default), Chanoma sends `<Image View On>` to the TV
   followed by broadcast `<Active Source>` (debounced with a 5-second
@@ -1620,10 +1639,12 @@ cargo run --release -p aizome-chanoma --example library -- FOLDER… \
 
 - **HDMI-CEC**: unit tests in `cec.rs` verify exact `<linux/cec.h>` struct
   sizes, field offsets, and ioctl request numbers, One Touch Play frames,
-  passive bus replies and active-source tracking, TV remote key mapping,
-  and wake debounce; headless integration tests in `tests/chanoma.rs`
-  verify the *Settings › Chanoma* toggle persistence and adapter status,
-  TV remote navigation, and all wake triggers; and
+  passive bus replies and active-source tracking, TV remote key mapping
+  and wake debounce. A simulated adapter in `cec/control.rs` exercises
+  takeover, reconnects, rollback and guarded restoration. Headless tests
+  in `tests/chanoma.rs` cover the saved switches, controller retry with
+  the worker watching a temporary directory, adapter status, TV remote
+  navigation and wake triggers.
   `checks.aizome-chanoma-defaults` checks the CEC rule and its early
   filename when Chanoma is enabled and its absence when disabled.
 

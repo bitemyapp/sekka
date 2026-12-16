@@ -13,6 +13,7 @@
 //!   claims a `Playback` logical address with OSD name `"Chanoma"` (respecting
 //!   `CEC_CAP_LOG_ADDRS` and `CEC_CAP_TRANSMIT`, without enabling `rc-core`
 //!   passthrough so remote presses aren't duplicated as keyboard events).
+//!   The previous setup is restored on close if ours is still in place.
 //! - **One Touch Play**: [`Cec::wake_tv`] sends `<Image View On>` to the TV
 //!   and broadcasts `<Active Source>`, debounced by [`WAKE_COOLDOWN`].
 //! - **Passive responder & remote**: answers `<Request Active Source>` (while
@@ -20,8 +21,11 @@
 //!   `<Give OSD Name>`, and `<Menu Request>`, and turns `<User Control
 //!   Pressed>` remote codes into Chanoma [`Input`] events.
 
-use std::collections::HashSet;
+mod control;
+
+use std::collections::{BTreeMap, HashSet};
 use std::ffi::{CStr, CString, OsStr};
+use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -60,6 +64,8 @@ pub const CEC_LOG_ADDR_TYPE_PLAYBACK: u8 = 3;
 
 pub const CEC_MODE_NO_INITIATOR: u32 = 0x0;
 pub const CEC_MODE_INITIATOR: u32 = 0x1;
+pub const CEC_MODE_EXCL_INITIATOR: u32 = 0x2;
+pub const CEC_MODE_EXCL_FOLLOWER: u32 = 0x2 << 4;
 pub const CEC_MODE_NO_FOLLOWER: u32 = 0x0 << 4;
 pub const CEC_MODE_FOLLOWER: u32 = 0x1 << 4;
 
@@ -528,14 +534,6 @@ fn log_addr_from(addrs: &CecLogAddrs, mask: u16) -> Option<u8> {
     (mask != 0).then(|| mask.trailing_zeros() as u8)
 }
 
-fn already_chanoma_playback(addrs: &CecLogAddrs) -> bool {
-    addrs.num_log_addrs > 0
-        && addrs.log_addr_mask != 0
-        && addrs.flags & CEC_LOG_ADDRS_FL_CONFIG_FAILED == 0
-        && addrs.log_addr_type[0] == CEC_LOG_ADDR_TYPE_PLAYBACK
-        && cstr_field(&addrs.osd_name) == OSD_NAME
-}
-
 // --- Public state & worker handle ---
 
 /// Summary of a detected `/dev/cec*` adapter, for Chanoma's UI and wake logic.
@@ -576,47 +574,59 @@ impl AdapterInfo {
 pub enum Event {
     /// The set of detected adapters or their readiness changed.
     Adapters(Vec<AdapterInfo>),
+    /// Adapters that couldn't be acquired. Empty once resolved or unplugged.
+    Problems(Vec<String>),
     /// A TV remote button press translated to a Chanoma [`Input`].
     Input(Input),
 }
 
 enum Cmd {
     Wake { force: bool },
+    Retry,
     Stop,
 }
 
 /// Background `/dev/cec*` worker thread handle.
 pub struct Cec {
     cmds: Arc<Mutex<Vec<Cmd>>>,
-    wake: Option<OwnedFd>,
+    wake: OwnedFd,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Cec {
     /// Watch `dir` (normally `/dev`) for `/dev/cec*` adapters, reporting
     /// adapter state changes and TV remote inputs through `send`.
-    pub fn start(dir: PathBuf, send: impl Fn(Event) + Send + 'static) -> Cec {
+    pub fn start(dir: PathBuf, send: impl Fn(Event) + Send + 'static) -> io::Result<Cec> {
         let cmds = Arc::new(Mutex::new(Vec::new()));
         let mut fds = [0; 2];
-        // SAFETY: pipe2 writes two fresh descriptors, owned immediately below.
-        let piped = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) } == 0;
-        let (read, write) = if piped {
-            // SAFETY: just created by pipe2, uniquely owned here.
-            unsafe { (Some(OwnedFd::from_raw_fd(fds[0])), Some(OwnedFd::from_raw_fd(fds[1]))) }
-        } else {
-            (None, None)
-        };
+        // SAFETY: pipe2 writes two descriptors, owned immediately on success.
+        if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: just created by pipe2, uniquely owned here.
+        let (read, write) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
         let worker = Worker::new(dir, cmds.clone(), read, Box::new(send));
-        let thread = std::thread::Builder::new().name("chanoma-cec".into()).spawn(move || worker.run()).ok();
-        Cec { cmds, wake: write, thread }
+        let thread = std::thread::Builder::new().name("chanoma-cec".into()).spawn(move || worker.run())?;
+        Ok(Cec { cmds, wake: write, thread: Some(thread) })
     }
 
     fn send(&self, cmd: Cmd) {
         self.cmds.lock().unwrap_or_else(|e| e.into_inner()).push(cmd);
-        if let Some(w) = &self.wake {
+        // A full pipe already has a wake queued. Retry an interrupted write
+        // so the worker always sees Stop before we join it.
+        loop {
             // SAFETY: writing a single wake byte to the pipe's write end.
-            unsafe { libc::write(w.as_raw_fd(), [1u8].as_ptr().cast(), 1) };
+            if unsafe { libc::write(self.wake.as_raw_fd(), [1u8].as_ptr().cast(), 1) } >= 0
+                || io::Error::last_os_error().kind() != io::ErrorKind::Interrupted
+            {
+                break;
+            }
         }
+    }
+
+    /// Retry failed adapters without disturbing the ones already in use.
+    pub fn retry(&self) {
+        self.send(Cmd::Retry);
     }
 
     /// Ask the TV to turn on and switch to this HDMI input (One Touch Play),
@@ -644,17 +654,13 @@ impl Drop for Cec {
 // --- Kernel device wrapper ---
 
 struct Adapter {
-    fd: OwnedFd,
+    control: control::Control,
     path: PathBuf,
     caps: CecCaps,
     driver: String,
     name: String,
     phys_addr: u16,
-    log_addr_mask: u16,
     log_addr: Option<u8>,
-    /// Physical address we already asked the kernel to claim a logical address
-    /// for, so repeated state events don't re-trigger `CEC_ADAP_S_LOG_ADDRS`.
-    claimed_for_phys: Option<u16>,
     /// Whether Chanoma considers itself the active HDMI source on this bus.
     active: bool,
 }
@@ -674,42 +680,20 @@ impl Adapter {
         let driver = cstr_field(&caps.driver);
         let name = cstr_field(&caps.name);
 
-        if caps.capabilities & CEC_CAP_TRANSMIT != 0 {
-            let mut mode = CEC_MODE_INITIATOR | CEC_MODE_FOLLOWER;
-            // SAFETY: CEC_S_MODE takes a pointer to a u32 mode bitmask.
-            if unsafe { libc::ioctl(fd.as_raw_fd(), CEC_S_MODE as _, &mut mode) } != 0 {
-                let err = std::io::Error::last_os_error();
-                log::warn!(
-                    "chanoma: {}: CEC_S_MODE follower failed ({err}); falling back to initiator",
-                    path.display()
-                );
-                let mut fallback = CEC_MODE_INITIATOR | CEC_MODE_NO_FOLLOWER;
-                // SAFETY: same as above.
-                let _ = unsafe { libc::ioctl(fd.as_raw_fd(), CEC_S_MODE as _, &mut fallback) };
-            }
-        }
-
-        let phys_addr = ioctl_phys_addr(fd.as_raw_fd()).unwrap_or(CEC_PHYS_ADDR_INVALID);
-        let log_addrs = ioctl_get_log_addrs(fd.as_raw_fd()).unwrap_or_default();
-        let log_addr_mask = log_addrs.log_addr_mask;
-        let log_addr = log_addr_from(&log_addrs, log_addr_mask);
-
-        let mut adapter = Adapter {
-            fd,
+        Ok(Adapter {
+            control: control::Control::new(fd),
             path: path.to_owned(),
             caps,
             driver,
             name,
-            phys_addr,
-            log_addr_mask,
-            log_addr,
-            claimed_for_phys: None,
-            active: true,
-        };
-        if adapter.phys_addr != CEC_PHYS_ADDR_INVALID {
-            adapter.ensure_logical_addr();
-        }
-        Ok(adapter)
+            phys_addr: CEC_PHYS_ADDR_INVALID,
+            log_addr: None,
+            active: false,
+        })
+    }
+
+    fn fd(&self) -> RawFd {
+        self.control.fd.as_raw_fd()
     }
 
     fn can_transmit(&self) -> bool {
@@ -735,63 +719,37 @@ impl Adapter {
         self.can_transmit() && self.phys_addr != CEC_PHYS_ADDR_INVALID && self.log_addr.is_some()
     }
 
-    /// Claim a Playback logical address if the adapter has a valid physical
-    /// address and supports userspace logical address configuration.
-    fn ensure_logical_addr(&mut self) {
-        if self.phys_addr == CEC_PHYS_ADDR_INVALID {
-            self.claimed_for_phys = None;
-            self.log_addr_mask = 0;
-            self.log_addr = None;
-            return;
+    /// State events can describe the previous owner's address or our own
+    /// clear. Read the latest kernel state after draining them as a batch.
+    fn refresh(&mut self) -> io::Result<()> {
+        loop {
+            let mut ev = CecEvent::default();
+            // SAFETY: CEC_DQEVENT fills struct cec_event.
+            if unsafe { libc::ioctl(self.fd(), CEC_DQEVENT as _, &mut ev) } != 0 {
+                let err = io::Error::last_os_error();
+                match err.kind() {
+                    io::ErrorKind::WouldBlock => break,
+                    io::ErrorKind::Interrupted => continue,
+                    _ => return Err(err),
+                }
+            }
+            if ev.event == CEC_EVENT_LOST_MSGS {
+                // SAFETY: CEC_EVENT_LOST_MSGS selects lost_msgs.
+                let lost = unsafe { ev.payload.lost_msgs };
+                log::debug!("chanoma: {}: lost {lost} CEC messages", self.path.display());
+            }
         }
-        let current = ioctl_get_log_addrs(self.fd.as_raw_fd()).unwrap_or_default();
-        if !self.can_log_addrs() {
-            self.log_addr_mask = current.log_addr_mask;
-            self.log_addr = log_addr_from(&current, current.log_addr_mask);
-            self.claimed_for_phys = Some(self.phys_addr);
-            return;
+        let phys = ioctl_phys_addr(self.fd())?;
+        if phys != self.phys_addr {
+            self.active = false;
         }
-        if already_chanoma_playback(&current) {
-            self.log_addr_mask = current.log_addr_mask;
-            self.log_addr = log_addr_from(&current, current.log_addr_mask);
-            self.claimed_for_phys = Some(self.phys_addr);
-            return;
-        }
-        if self.claimed_for_phys == Some(self.phys_addr) {
-            return;
-        }
-        self.claimed_for_phys = Some(self.phys_addr);
-        // The kernel returns EBUSY if num_log_addrs > 0 when setting new
-        // logical addresses; clear any previous configuration first.
-        if current.num_log_addrs > 0 {
-            let mut clear = CecLogAddrs::default();
-            // SAFETY: CEC_ADAP_S_LOG_ADDRS reads/writes struct cec_log_addrs.
-            let _ = unsafe { libc::ioctl(self.fd.as_raw_fd(), CEC_ADAP_S_LOG_ADDRS as _, &mut clear) };
-        }
-        let mut req = playback_log_addrs(CEC_OP_CEC_VERSION_2_0);
-        // SAFETY: CEC_ADAP_S_LOG_ADDRS reads/writes struct cec_log_addrs.
-        let mut rc = unsafe { libc::ioctl(self.fd.as_raw_fd(), CEC_ADAP_S_LOG_ADDRS as _, &mut req) };
-        if rc != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINVAL) {
-            req = playback_log_addrs(CEC_OP_CEC_VERSION_1_4);
-            // SAFETY: same as above.
-            rc = unsafe { libc::ioctl(self.fd.as_raw_fd(), CEC_ADAP_S_LOG_ADDRS as _, &mut req) };
-        }
-        if rc == 0 {
-            self.log_addr_mask = req.log_addr_mask;
-            self.log_addr = log_addr_from(&req, req.log_addr_mask);
-            log::info!(
-                "chanoma: {}: claiming CEC Playback address at {} (mask {:#06x})",
-                self.path.display(),
-                format_phys_addr(self.phys_addr),
-                self.log_addr_mask
-            );
+        self.phys_addr = phys;
+        self.log_addr = if phys != CEC_PHYS_ADDR_INVALID && self.can_transmit() {
+            self.control.refresh(self.can_log_addrs())?
         } else {
-            let err = std::io::Error::last_os_error();
-            log::warn!("chanoma: {}: CEC_ADAP_S_LOG_ADDRS failed: {err}", self.path.display());
-            // Keep any already-valid logical address reported by the adapter.
-            self.log_addr_mask = current.log_addr_mask;
-            self.log_addr = log_addr_from(&current, current.log_addr_mask);
-        }
+            None
+        };
+        Ok(())
     }
 
     fn transmit(&self, mut msg: CecMsg) {
@@ -799,7 +757,7 @@ impl Adapter {
             return;
         }
         // SAFETY: CEC_TRANSMIT reads and updates struct cec_msg.
-        let rc = unsafe { libc::ioctl(self.fd.as_raw_fd(), CEC_TRANSMIT as _, &mut msg) };
+        let rc = unsafe { libc::ioctl(self.fd(), CEC_TRANSMIT as _, &mut msg) };
         if rc != 0 {
             let err = std::io::Error::last_os_error();
             log::debug!("chanoma: {}: CEC_TRANSMIT {:02x?} failed: {err}", self.path.display(), msg.bytes());
@@ -843,15 +801,6 @@ fn ioctl_phys_addr(fd: RawFd) -> std::io::Result<u16> {
     Ok(phys)
 }
 
-fn ioctl_get_log_addrs(fd: RawFd) -> std::io::Result<CecLogAddrs> {
-    let mut addrs = CecLogAddrs::default();
-    // SAFETY: CEC_ADAP_G_LOG_ADDRS fills struct cec_log_addrs.
-    if unsafe { libc::ioctl(fd, CEC_ADAP_G_LOG_ADDRS as _, &mut addrs) } != 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    Ok(addrs)
-}
-
 fn fatal_ioctl_err(err: &std::io::Error) -> bool {
     matches!(err.raw_os_error(), Some(libc::ENODEV | libc::EBADF | libc::EIO | libc::ENXIO))
 }
@@ -861,18 +810,19 @@ fn fatal_ioctl_err(err: &std::io::Error) -> bool {
 struct Worker {
     dir: PathBuf,
     cmds: Arc<Mutex<Vec<Cmd>>>,
-    wake: Option<OwnedFd>,
+    wake: OwnedFd,
     send: Box<dyn Fn(Event) + Send>,
     inotify: Option<OwnedFd>,
     adapters: Vec<Adapter>,
     pending: HashSet<PathBuf>,
+    problems: BTreeMap<PathBuf, String>,
     last_published: Vec<AdapterInfo>,
     wake_gate: WakeGate,
     pending_wake_until: Option<Instant>,
 }
 
 impl Worker {
-    fn new(dir: PathBuf, cmds: Arc<Mutex<Vec<Cmd>>>, wake: Option<OwnedFd>, send: Box<dyn Fn(Event) + Send>) -> Worker {
+    fn new(dir: PathBuf, cmds: Arc<Mutex<Vec<Cmd>>>, wake: OwnedFd, send: Box<dyn Fn(Event) + Send>) -> Worker {
         Worker {
             dir,
             cmds,
@@ -881,6 +831,7 @@ impl Worker {
             inotify: None,
             adapters: Vec::new(),
             pending: HashSet::new(),
+            problems: BTreeMap::new(),
             last_published: Vec::new(),
             wake_gate: WakeGate::new(WAKE_COOLDOWN),
             pending_wake_until: None,
@@ -919,36 +870,72 @@ impl Worker {
     }
 
     fn consider(&mut self, path: &Path, now: Instant) {
-        if self.adapters.iter().any(|a| a.path == path) {
+        if self.adapters.iter().any(|a| a.path == path)
+            || (self.problems.contains_key(path) && !self.pending.contains(path))
+        {
             return;
         }
-        match Adapter::open(path) {
-            Ok(adapter) => {
-                self.pending.remove(path);
-                log::info!(
-                    "chanoma: HDMI-CEC adapter {} ({}, driver {}, phys {})",
-                    adapter.path.display(),
-                    adapter.name,
-                    adapter.driver,
-                    format_phys_addr(adapter.phys_addr)
-                );
-                let idx = self.adapters.len();
-                self.adapters.push(adapter);
-                // Drain any initial state-change event queued on open.
-                if !self.drain_events(idx, now) {
-                    self.remove(idx);
-                    return;
+        self.try_open(path, now);
+    }
+
+    fn try_open(&mut self, path: &Path, now: Instant) {
+        let mut adapter = match Adapter::open(path) {
+            Ok(adapter) => adapter,
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+                // The node can appear before its seat ACL. Give udev a
+                // chance before reporting an error and keep watching it.
+                if !self.pending.insert(path.to_owned()) {
+                    self.problem(path, Some(e));
                 }
-                self.publish_adapters();
-                self.try_pending_wake(now);
+                return;
             }
-            Err(e) if e.raw_os_error() == Some(libc::ENOENT) => {
+            Err(e) => {
                 self.pending.remove(path);
+                self.problem(path, Some(e));
+                return;
             }
-            Err(_) => {
-                self.pending.insert(path.to_owned());
-            }
+        };
+        self.pending.remove(path);
+        if let Err(err) = adapter.refresh() {
+            drop(adapter);
+            self.problem(path, Some(err));
+            return;
         }
+        log::info!(
+            "chanoma: HDMI-CEC adapter {} ({}, driver {}, phys {})",
+            path.display(),
+            adapter.name,
+            adapter.driver,
+            format_phys_addr(adapter.phys_addr)
+        );
+        self.adapters.push(adapter);
+        self.problem(path, None);
+        self.publish_adapters();
+        self.try_pending_wake(now);
+    }
+
+    /// A failed claim closes its fd (rolling back any changes). Don't take
+    /// over again until the user retries or the device is reconnected.
+    fn problem(&mut self, path: &Path, error: Option<io::Error>) {
+        let error = error.filter(|err| !matches!(err.raw_os_error(), Some(libc::ENOENT | libc::ENODEV)));
+        if let Some(err) = error {
+            let reason = match err.raw_os_error() {
+                Some(libc::EBUSY) => "The TV adapter is busy. Try again in a moment.".to_owned(),
+                Some(libc::EACCES | libc::EPERM) => "Permission to use this adapter was denied".to_owned(),
+                Some(libc::ENOTTY | libc::EINVAL) => "This adapter doesn't support TV control".to_owned(),
+                Some(_) => "The TV adapter didn't respond".to_owned(),
+                None => err.to_string(),
+            };
+            let message = format!("{} — {reason}", path.file_name().unwrap_or_default().to_string_lossy());
+            if self.problems.get(path) == Some(&message) {
+                return;
+            }
+            log::warn!("chanoma: {}: {err}", path.display());
+            self.problems.insert(path.to_owned(), message);
+        } else if self.problems.remove(path).is_none() {
+            return;
+        }
+        (self.send)(Event::Problems(self.problems.values().cloned().collect()));
     }
 
     fn remove(&mut self, i: usize) {
@@ -1000,15 +987,23 @@ impl Worker {
     }
 
     fn commands(&mut self, now: Instant) -> bool {
-        if let Some(w) = &self.wake {
-            let mut buf = [0u8; 64];
-            // SAFETY: draining the wake pipe into a valid buffer.
-            while unsafe { libc::read(w.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) } > 0 {}
-        }
+        let mut buf = [0u8; 64];
+        // SAFETY: draining the wake pipe into a valid buffer.
+        while unsafe { libc::read(self.wake.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) } > 0 {}
         let cmds = std::mem::take(&mut *self.cmds.lock().unwrap_or_else(|e| e.into_inner()));
         for cmd in cmds {
             match cmd {
                 Cmd::Wake { force } => self.handle_wake(force, now),
+                Cmd::Retry => {
+                    let before = self.problems.clone();
+                    for path in before.keys() {
+                        self.try_open(path, now);
+                    }
+                    // A retry that hits the same error still needs an answer.
+                    if self.problems == before {
+                        (self.send)(Event::Problems(self.problems.values().cloned().collect()));
+                    }
+                }
                 Cmd::Stop => return false,
             }
         }
@@ -1044,6 +1039,7 @@ impl Worker {
         for (mask, path) in seen {
             if mask & libc::IN_DELETE != 0 {
                 self.pending.remove(&path);
+                self.problem(&path, None);
                 if let Some(i) = self.adapters.iter().position(|a| a.path == path) {
                     self.remove(i);
                 }
@@ -1053,80 +1049,13 @@ impl Worker {
         }
     }
 
-    /// Drain queued CEC events (`CEC_DQEVENT`); returns `false` if the device
-    /// disappeared.
-    fn drain_events(&mut self, i: usize, now: Instant) -> bool {
-        let mut changed = false;
-        let mut became_ready = false;
-        loop {
-            let mut ev = CecEvent::default();
-            // SAFETY: CEC_DQEVENT fills struct cec_event.
-            let rc = unsafe { libc::ioctl(self.adapters[i].fd.as_raw_fd(), CEC_DQEVENT as _, &mut ev) };
-            if rc != 0 {
-                let err = std::io::Error::last_os_error();
-                if matches!(err.raw_os_error(), Some(libc::EAGAIN)) {
-                    break;
-                }
-                if matches!(err.raw_os_error(), Some(libc::EINTR)) {
-                    continue;
-                }
-                if fatal_ioctl_err(&err) {
-                    return false;
-                }
-                break;
-            }
-            match ev.event {
-                CEC_EVENT_STATE_CHANGE => {
-                    // SAFETY: `ev.event == CEC_EVENT_STATE_CHANGE` selects `state_change`.
-                    let sc = unsafe { ev.payload.state_change };
-                    let a = &mut self.adapters[i];
-                    let was_ready = a.is_ready();
-                    let prev = (a.phys_addr, a.log_addr_mask, a.log_addr);
-                    if sc.phys_addr != a.phys_addr {
-                        a.claimed_for_phys = None;
-                    }
-                    a.phys_addr = sc.phys_addr;
-                    a.log_addr_mask = sc.log_addr_mask;
-                    if sc.phys_addr == CEC_PHYS_ADDR_INVALID {
-                        a.log_addr = None;
-                        a.active = false;
-                    } else if sc.log_addr_mask == 0 {
-                        a.log_addr = None;
-                        a.ensure_logical_addr();
-                    } else {
-                        let addrs = ioctl_get_log_addrs(a.fd.as_raw_fd()).unwrap_or_default();
-                        a.log_addr = log_addr_from(&addrs, sc.log_addr_mask);
-                        if !already_chanoma_playback(&addrs) && a.can_log_addrs() {
-                            a.ensure_logical_addr();
-                        }
-                    }
-                    changed |= prev != (a.phys_addr, a.log_addr_mask, a.log_addr);
-                    became_ready |= !was_ready && a.is_ready();
-                }
-                CEC_EVENT_LOST_MSGS => {
-                    // SAFETY: `ev.event == CEC_EVENT_LOST_MSGS` selects `lost_msgs`.
-                    let lost = unsafe { ev.payload.lost_msgs };
-                    log::debug!("chanoma: {}: lost {lost} CEC messages", self.adapters[i].path.display());
-                }
-                _ => {}
-            }
-        }
-        if changed {
-            self.publish_adapters();
-        }
-        if became_ready {
-            self.try_pending_wake(now);
-        }
-        true
-    }
-
     /// Drain received CEC messages (`CEC_RECEIVE`); returns `false` if the
     /// device disappeared.
     fn drain_messages(&mut self, i: usize) -> bool {
         loop {
             let mut msg = CecMsg::default();
             // SAFETY: CEC_RECEIVE fills struct cec_msg.
-            let rc = unsafe { libc::ioctl(self.adapters[i].fd.as_raw_fd(), CEC_RECEIVE as _, &mut msg) };
+            let rc = unsafe { libc::ioctl(self.adapters[i].fd(), CEC_RECEIVE as _, &mut msg) };
             if rc != 0 {
                 let err = std::io::Error::last_os_error();
                 if matches!(err.raw_os_error(), Some(libc::EAGAIN)) {
@@ -1177,35 +1106,40 @@ impl Worker {
             };
             let mut fds: Vec<libc::pollfd> = Vec::with_capacity(self.adapters.len() + 2);
             let fd_of = |fd: &Option<OwnedFd>| fd.as_ref().map_or(-1, AsRawFd::as_raw_fd);
-            fds.push(libc::pollfd { fd: fd_of(&self.wake), events: libc::POLLIN, revents: 0 });
+            fds.push(libc::pollfd { fd: self.wake.as_raw_fd(), events: libc::POLLIN, revents: 0 });
             fds.push(libc::pollfd { fd: fd_of(&self.inotify), events: libc::POLLIN, revents: 0 });
             for a in &self.adapters {
-                fds.push(libc::pollfd { fd: a.fd.as_raw_fd(), events: libc::POLLIN | libc::POLLPRI, revents: 0 });
+                fds.push(libc::pollfd { fd: a.fd(), events: libc::POLLIN | libc::POLLPRI, revents: 0 });
             }
             // SAFETY: every fd in `fds` stays valid across poll().
             let n = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout) };
             let now = Instant::now();
             if n > 0 {
-                if fds[0].revents != 0 && !self.commands(now) {
-                    return;
-                }
                 for (i, pfd) in fds[2..].iter().enumerate().rev() {
                     let pri = pfd.revents & libc::POLLPRI != 0;
                     let readable = pfd.revents & libc::POLLIN != 0;
                     let broken = pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0;
-                    let mut alive = true;
                     if pri {
-                        alive &= self.drain_events(i, now);
+                        if let Err(err) = self.adapters[i].refresh() {
+                            let path = self.adapters[i].path.clone();
+                            self.remove(i);
+                            self.problem(&path, Some(err));
+                            continue;
+                        }
+                        self.publish_adapters();
+                        self.try_pending_wake(now);
                     }
-                    if alive && readable {
-                        alive &= self.drain_messages(i);
-                    }
-                    if !alive || (broken && !pri && !readable) {
+                    if (readable && !self.drain_messages(i)) || (broken && !pri && !readable) {
                         self.remove(i);
                     }
                 }
                 if fds[1].revents != 0 {
                     self.inotify_events(now);
+                }
+                // Apply adapter state changes before a simultaneous wake
+                // or a retry that can add another descriptor.
+                if fds[0].revents != 0 && !self.commands(now) {
+                    return;
                 }
             } else if n < 0 && std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
                 std::thread::sleep(Duration::from_millis(50));
@@ -1452,7 +1386,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("chanoma-cec-empty-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let cec = Cec::start(dir.clone(), |_| {});
+        let cec = Cec::start(dir.clone(), |_| {}).unwrap();
         cec.wake_tv();
         cec.wake_tv_now();
         drop(cec);
