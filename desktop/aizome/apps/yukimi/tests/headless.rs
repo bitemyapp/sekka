@@ -1332,8 +1332,24 @@ fn user_profile_overrides_warn_inspect_upgrade_rollback_and_remove_without_root(
         h.texts(sheet)
     );
     assert!(!has(&h, sheet, "Upgrade"));
-    assert!(h.click_text(sheet, "Close"));
+    // Clicking "Remove from Profile…" closes the inspector and asks first with a destructive button.
+    assert!(h.click_text(sheet, "Remove from Profile…"), "{:?}", h.texts(sheet));
     assert!(h.program().user_package.is_none());
+    assert!(has(&h, w, "Remove aizome-koe from your profile?"), "{:?}", h.texts(w));
+    // Pressing Return must not trigger the destructive removal.
+    h.named(w, aizome_kit::sidestep_ui::NamedKey::Enter, aizome_kit::sidestep_ui::Modifiers::default());
+    assert!(ran.lock().unwrap().is_empty(), "Enter must not trigger destructive removal");
+    assert!(click_last(&mut h, w, "Cancel"));
+    assert!(ran.lock().unwrap().is_empty());
+
+    // Confirming single-row user-profile removal runs RemoveForMe without root.
+    h.send(Msg::Remove(aizome_yukimi::app::Removal::ForMe("aizome-koe".into())));
+    assert!(has(&h, w, "Remove aizome-koe from your profile?"), "{:?}", h.texts(w));
+    assert!(click_last(&mut h, w, "Remove"));
+    settle(&mut h, |a| a.job.as_ref().is_some_and(|j| j.outcome.is_some()));
+    h.advance(Duration::from_secs(1));
+    assert_eq!(ran.lock().unwrap().as_slice(), [Operation::RemoveForMe { name: "aizome-koe".into() }]);
+    assert!(!ran.lock().unwrap()[0].is_system());
 
     // Inspecting a flake package offers Upgrade and runs it as a non-system user operation.
     h.send(Msg::InspectUserPackage("just".into()));
@@ -1341,8 +1357,8 @@ fn user_profile_overrides_warn_inspect_upgrade_rollback_and_remove_without_root(
     assert!(h.click_text(sheet, "Upgrade"));
     settle(&mut h, |a| a.job.as_ref().is_some_and(|j| j.outcome.is_some()));
     h.advance(Duration::from_secs(1));
-    assert_eq!(ran.lock().unwrap().as_slice(), [Operation::UpgradeForMe { names: vec!["just".into()] }]);
-    assert!(!ran.lock().unwrap()[0].is_system());
+    assert_eq!(ran.lock().unwrap().last(), Some(&Operation::UpgradeForMe { names: vec!["just".into()] }));
+    assert!(!ran.lock().unwrap().last().unwrap().is_system());
 
     // Inspecting an older Nixpkgs snapshot offers Match System Nixpkgs.
     h.send(Msg::InspectUserPackage("btop".into()));
@@ -1355,9 +1371,12 @@ fn user_profile_overrides_warn_inspect_upgrade_rollback_and_remove_without_root(
         Some(&Operation::MatchSystemNixpkgs { name: "btop".into(), attr: "btop".into(), unfree: false })
     );
 
-    // Bulk override removal asks for confirmation (no password) and removes both overrides together.
+    // Bulk override removal uses a destructive confirmation modal (Enter does not confirm).
+    let before_bulk = ran.lock().unwrap().len();
     h.send(Msg::RemoveUserOverrides);
     assert!(has(&h, w, "Remove 2 overriding packages from your profile?"), "{:?}", h.texts(w));
+    h.named(w, aizome_kit::sidestep_ui::NamedKey::Enter, aizome_kit::sidestep_ui::Modifiers::default());
+    assert_eq!(ran.lock().unwrap().len(), before_bulk, "Enter must not trigger bulk override removal");
     assert!(click_last(&mut h, w, "Remove"));
     settle(&mut h, |a| a.job.as_ref().is_some_and(|j| j.outcome.is_some()));
     h.advance(Duration::from_secs(1));
@@ -1378,10 +1397,13 @@ fn user_profile_overrides_warn_inspect_upgrade_rollback_and_remove_without_root(
     h.advance(Duration::from_secs(1));
     assert_eq!(ran.lock().unwrap().last(), Some(&Operation::RollbackUserProfile { generation: Some(83) }));
 
+    let before_wipe = ran.lock().unwrap().len();
     h.send(Msg::OpenUserProfileHistory);
     let sheet = h.program().user_profile_history.unwrap();
     assert!(h.click_text(sheet, "Clear Old Generations…"));
     assert!(has(&h, w, "Clear 1 old profile generation?"), "{:?}", h.texts(w));
+    h.named(w, aizome_kit::sidestep_ui::NamedKey::Enter, aizome_kit::sidestep_ui::Modifiers::default());
+    assert_eq!(ran.lock().unwrap().len(), before_wipe, "Enter must not trigger wipe-history");
     assert!(click_last(&mut h, w, "Clear"));
     settle(&mut h, |a| a.job.as_ref().is_some_and(|j| j.outcome.is_some()));
     assert_eq!(ran.lock().unwrap().last(), Some(&Operation::WipeUserProfileHistory));

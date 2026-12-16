@@ -422,7 +422,7 @@ pub fn user_package_sheet(app: &Yukimi, name: &str, sheet: WindowKey) -> Element
         );
     }
     actions = actions.push(
-        button("Remove from Profile")
+        button("Remove from Profile…")
             .destructive()
             .icon(Icon::Trash)
             .on_press(Msg::Remove(Removal::ForMe(element.name.clone()))),

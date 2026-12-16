@@ -959,6 +959,25 @@ impl Yukimi {
         cx.alert(self.window, alert);
     }
 
+    /// Ask before a destructive operation: the confirming button is marked
+    /// destructive (not the default Return action), so an accidental keypress
+    /// or misclick can't trigger it immediately.
+    fn confirm_destructive(
+        &mut self,
+        heading: String,
+        body: String,
+        action: String,
+        operation: Operation,
+        cx: &mut Cx<Msg>,
+    ) {
+        if let Some(why) = self.cannot_run(&operation) {
+            self.note(why, cx);
+            return;
+        }
+        let alert = Alert::new(heading, body).cancel_button("Cancel").destructive_button(action, Msg::Run(operation));
+        cx.alert(self.window, alert);
+    }
+
     /// Ask before deleting generations: what they give back and when, and
     /// whether to collect garbage now to get it.
     fn ask_delete(&mut self, numbers: Vec<u32>, cx: &mut Cx<Msg>) {
@@ -1140,7 +1159,38 @@ impl Yukimi {
         let mine = &model.configured.yukimi;
         let (what, change) = match removal {
             Removal::ForMe(name) => {
-                cx.send(Msg::Run(Operation::RemoveForMe { name }));
+                self.close_user_package(cx);
+                let found = model.user_packages.iter().find(|e| e.name == name);
+                let title = found.map_or(name.as_str(), |e| e.display_name());
+                let body = match found {
+                    Some(el) if el.shadows_system() => {
+                        let names: Vec<String> = el.shadows.iter().map(|s| s.name.clone()).collect();
+                        format!(
+                            "Takes {title} out of your own Nix profile so the running system's versions take over \
+                             again ({}). No password is needed, and the previous profile generation stays in Profile \
+                             History.",
+                            crate::ui::short_list(&names, 4)
+                        )
+                    }
+                    Some(el) if el.origin() == yukimi_system::profile::Origin::StorePath => {
+                        format!(
+                            "Takes {title} out of your own Nix profile. It was installed from a pinned Nix store \
+                             path, so you can bring this build back from Profile History if needed. No password is \
+                             needed."
+                        )
+                    }
+                    _ => format!(
+                        "Takes {title} out of your own Nix profile. No password is needed, and the previous profile \
+                         generation stays in Profile History."
+                    ),
+                };
+                self.confirm_destructive(
+                    format!("Remove {title} from your profile?"),
+                    body,
+                    "Remove".to_owned(),
+                    Operation::RemoveForMe { name },
+                    cx,
+                );
                 return;
             }
             Removal::Program(program) => {
@@ -1860,7 +1910,13 @@ impl Program for Yukimi {
                      History.",
                     crate::ui::short_list(&names, 4),
                 );
-                self.confirm(heading, body, "Remove".to_owned(), Operation::RemoveUserPackages { names }, cx);
+                self.confirm_destructive(
+                    heading,
+                    body,
+                    "Remove".to_owned(),
+                    Operation::RemoveUserPackages { names },
+                    cx,
+                );
             }
             Msg::RollbackUserProfile(generation) => {
                 let target = generation.or_else(|| self.model.user_profile_previous_generation().map(|g| g.number));
@@ -1891,7 +1947,7 @@ impl Program for Yukimi {
                 } else {
                     format!("Clear {old} old profile generations?")
                 };
-                self.confirm(
+                self.confirm_destructive(
                     heading,
                     "Removes non-current generations of your own Nix profile so you can no longer roll back to them. \
                      Your current profile packages stay as they are, and no password is needed."
