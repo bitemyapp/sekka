@@ -36,6 +36,17 @@ let
     nixpkgs.config.allowUnfree = true;
     programs.aizome.chanoma.enable = false;
   };
+  greeterOnly = alone {
+    nixpkgs.config.allowUnfree = true;
+    programs.aizome.chanoma.enable = false;
+    programs.aizome.greeter.enable = true;
+  };
+  greeterNoCec = alone {
+    nixpkgs.config.allowUnfree = true;
+    programs.aizome.chanoma.enable = false;
+    programs.aizome.greeter.enable = true;
+    programs.aizome.greeter.cec = false;
+  };
   media = references.systems.aizome.config;
   # The same installed system as the binary cache publishes it
   # (packages.installed-systems).
@@ -124,6 +135,9 @@ assert
 assert !hasChanoma off && browsers off == [ ];
 assert !(bluetooth off ? JustWorksRepairing) && !(bluetooth off ? FastConnectable);
 assert cecRules off == [ ];
+# The login greeter also needs seat uaccess on /dev/cec* unless CEC is disabled there.
+assert cecRules greeterOnly == earlyCecRule;
+assert cecRules greeterNoCec == [ ];
 assert off.services.openssh.settings.DenyUsers == null;
 assert builtins.elem "aizome-tv-kiosk" off.services.openssh.settings.DenyGroups;
 # The live media and the installed system it carries are as the module
