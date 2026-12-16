@@ -309,6 +309,19 @@ impl Chanoma {
         self.picker_focus();
     }
 
+    /// Scroll either the places sidebar or the folder list with the mouse wheel.
+    pub fn picker_scroll(&mut self, in_side: bool, steps: isize, cx: &mut Cx<Msg>) {
+        if let Some(p) = &mut self.picker {
+            p.in_places = in_side;
+        } else {
+            return;
+        }
+        let dir = if steps > 0 { Dir::Down } else { Dir::Up };
+        for _ in 0..steps.unsigned_abs() {
+            self.picker_input(Input::Dir(dir), cx);
+        }
+    }
+
     /// A click: a place, or a row of the list.
     pub fn picker_click(&mut self, place: Option<usize>, row: Option<usize>, cx: &mut Cx<Msg>) {
         let Some(p) = &mut self.picker else { return };

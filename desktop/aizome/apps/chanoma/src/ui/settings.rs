@@ -171,7 +171,7 @@ pub struct Page {
 const SIDE_W: f64 = 400.0;
 const ROW_H: f64 = 96.0;
 const HEAD_H: f64 = 74.0;
-const LIST_X: f64 = MARGIN + SIDE_W + 48.0;
+pub const LIST_X: f64 = MARGIN + SIDE_W + 48.0;
 const LIST_TOP: f64 = TOP + 20.0;
 const LIST_BOTTOM: f64 = H - 120.0;
 

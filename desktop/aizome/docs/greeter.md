@@ -50,6 +50,16 @@ with the same pieces (`aizome-face`).
   PIN pad, sent as soon as it's as long as the one set. A key typed or the
   pointer moved (off the controller's panels) puts it all away, and the
   login screen is the keyboard's and the mouse's again.
+- **HDMI-CEC television control** (`aizome_sofa::cec`). When a `/dev/cec*`
+  adapter is present (such as a DP/USB-C-to-HDMI adapter with DP-AUX CEC
+  tunneling or a USB CEC bridge) and `cec` is enabled, the login screen
+  wakes the television and switches to its HDMI input on startup, after
+  system resume, when a game controller connects, or on activity after
+  60 s idle. The television's remote control (arrows, OK, Back, Home,
+  digits, Clear) navigates people, the on-screen keyboard, the TV
+  account's Start or PIN pad, and the power menu without needing a
+  controller or keyboard. On login, the greeter releases `/dev/cec*`
+  before greetd starts the session.
 
 Whoever logged in last starts at their password. Other displays show the
 wallpaper and the time.
@@ -146,6 +156,7 @@ Its keys:
 | `wallpaper` | `auto` | `night`, `day` or `auto` |
 | `power` | true | the power menu |
 | `controllers` | true | a game controller works it (`programs.aizome.greeter.controllers`) |
+| `cec` | true | HDMI-CEC wake, input switch, and TV remote navigation (`programs.aizome.greeter.cec`) |
 | `controller_database` | SDL's, from nixpkgs | for controllers whose drivers name their buttons their own way |
 | `tv_session` | `aizome-chanoma-session` | the TV account's session |
 | `compositor`, `compositor_settings` | Aizome's, with the system's keyboard layout | |

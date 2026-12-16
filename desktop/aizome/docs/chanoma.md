@@ -78,7 +78,7 @@ explicitly (and Chanoma also looks in NixOS's profiles).
 | Module | |
 |---|---|
 | `pad/` | Controllers from `/dev/input`: hot-plug through inotify, the exclusive grab, player slots, mappings, menu navigation with repeat, batteries, rumble |
-| `cec.rs`, `cec/control.rs` | HDMI-CEC adapter discovery, takeover and restoration, One Touch Play, bus replies and TV remote keys |
+| `cec.rs` | Bridge to [`aizome_sofa::cec`] for HDMI-CEC adapter discovery, takeover and restoration, One Touch Play, bus replies and TV remote keys |
 | `retro/` | The libretro frontend: the C interface, the host (callbacks, environment, core options), the cores' log (`log.c`, in C for printf's arguments), the calls into cores with their C++ exceptions caught (`guard.cpp`), video, OpenGL for the cores that draw with it, sound, the consoles' BIOS images, and a session thread per game |
 | `browser.rs` | Services in Chrome: profiles, kiosk flags, the window followed through the compositor's IPC, input through it |
 | `devtools.rs` | Services kept to their sites, and Chanoma's keyboard asking and typing on their pages, over the browser's DevTools pipe |
@@ -402,12 +402,14 @@ If Chanoma can't take control, the game controller still works. A note
 points to *Settings › Chanoma*, where *Retry HDMI-CEC* shows the reason
 and tries the affected adapters again. A working adapter stays connected.
 
-Chanoma talks directly to Linux `/dev/cec*` adapters (`cec.rs`) on a
-background thread, without external CEC libraries. Aizome's NixOS module
-installs `70-chanoma-cec.rules` when Chanoma is enabled. It tags CEC
-adapters with `uaccess` before systemd's `73-seat-late.rules` grants the
-active user access. This lets the `tv` account open an adapter plugged in
-after login without joining the `video` group.
+Chanoma talks directly to Linux `/dev/cec*` adapters through the shared
+`aizome-sofa::cec` worker (also used by `aizome-greeter` on the login
+screen) on a background thread, without external CEC libraries. Aizome's
+NixOS module installs `70-chanoma-cec.rules` when Chanoma or the greeter's
+CEC support is enabled. It tags CEC adapters with `uaccess` before
+systemd's `73-seat-late.rules` grants the active user access. This lets
+both `greeter` and the `tv` account open an adapter plugged in after login
+without joining the `video` group.
 
 The rule applies once Linux exposes a `/dev/cec*` device. Stock NixOS
 kernels (`linuxPackages_latest`) enable `CONFIG_DRM_DISPLAY_DP_AUX_CEC=y`
@@ -1855,16 +1857,20 @@ cargo run --release -p aizome-chanoma --example library -- FOLDER… \
   they showed. Two end users' reviews of the build before are in
   `docs/chanoma-user-review.md`.
 
-- **HDMI-CEC**: unit tests in `cec.rs` verify exact `<linux/cec.h>` struct
-  sizes, field offsets, and ioctl request numbers, One Touch Play frames,
-  passive bus replies and active-source tracking, TV remote key mapping
-  and wake debounce. A simulated adapter in `cec/control.rs` exercises
-  takeover, reconnects, rollback and guarded restoration. Headless tests
-  in `tests/chanoma.rs` cover the saved switches, controller retry with
-  the worker watching a temporary directory, adapter status, TV remote
-  navigation and wake triggers.
+- **HDMI-CEC**: unit tests in `aizome-sofa::cec` verify exact `<linux/cec.h>`
+  struct sizes, field offsets, and ioctl request numbers, One Touch Play
+  frames (including `<Menu Status: Activated>`), passive bus replies
+  (including `<Give Deck Status>`), active-source tracking, TV remote key
+  and deck-control mapping, and wake debounce. A simulated adapter in
+  `aizome-sofa::cec::control` exercises takeover, reconnects, rollback,
+  greeter-to-Chanoma handoff, and guarded restoration. Headless tests in
+  `tests/chanoma.rs` and `aizome-greeter/tests/screens.rs` cover the saved
+  switches, controller retry with the worker watching a temporary
+  directory, adapter status, TV remote navigation in both the greeter and
+  Chanoma, wake triggers, and mouse wheel scrolling across shelves,
+  settings, and menus.
   `checks.aizome-chanoma-defaults` checks the CEC rule and its early
-  filename when Chanoma is enabled and its absence when disabled.
+  filename across Chanoma and greeter configurations.
 
 Not yet checked: a physical controller (Bluetooth pairing, and the
 mappings of real pads: Xbox, PlayStation, Switch Pro, 8BitDo), the

@@ -13,3 +13,6 @@ aizome-kit.workspace = true
 aizome-theme.workspace = true
 # Buttons by where they are, and which of them a controller has.
 aizome-gamepad.workspace = true
+# Linux HDMI-CEC (/dev/cec*) ioctls, inotify, poll, and logging.
+libc = "0.2"
+log.workspace = true

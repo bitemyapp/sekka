@@ -91,6 +91,12 @@ pub const LOOK_SAID: Duration = Duration::from_secs(8);
 /// over HDMI-CEC again.
 pub const CEC_IDLE_WAKE: Duration = Duration::from_secs(60);
 const CEC_RETRYING: &str = "Trying HDMI-CEC again…";
+/// One discrete mouse wheel detent (`aizome_kit::LINE`) moves one row or shelf.
+const SCROLL_STEP: f64 = aizome_kit::LINE;
+/// Reset leftover fractional scroll after a brief pause.
+const SCROLL_RESET: Duration = Duration::from_millis(300);
+/// Maximum steps taken from a single scroll event.
+const SCROLL_MAX_STEPS: isize = 12;
 
 /// What menus hear, from a controller or the keyboard.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -123,6 +129,13 @@ pub enum Msg {
     Pad(PadEvent),
     Input(Input),
     Click(Target),
+    /// Mouse wheel or touchpad scroll over the stage or overlay menu.
+    Scroll {
+        pos: Point,
+        size: Size,
+        delta: Vec2,
+        shift: bool,
+    },
     /// The pointer moved over Chanoma: in the bar's band at the top, or
     /// under it.
     Moved {
@@ -623,6 +636,9 @@ pub struct Chanoma {
     pub cec_launch_wake_pending: bool,
     /// systemd-logind follower (without a sleep delay inhibitor) for resume.
     pub logind: Option<aizome_sys::power::Logind>,
+    /// Accumulated fractional wheel/touchpad scroll delta between steps.
+    scroll_accum: Vec2,
+    scroll_at: Option<Instant>,
 }
 
 impl Chanoma {
@@ -755,6 +771,8 @@ impl Chanoma {
             cec_wakes: 0,
             cec_launch_wake_pending,
             logind: None,
+            scroll_accum: Vec2::ZERO,
+            scroll_at: None,
             config,
         }
     }
@@ -1125,7 +1143,7 @@ impl Chanoma {
         }
         let session = self.cec_session;
         let tx = cx.stream();
-        match crate::cec::Cec::start(PathBuf::from("/dev"), move |e| {
+        match crate::cec::Cec::start(PathBuf::from("/dev"), crate::cec::CHANOMA_OSD_NAME, move |e| {
             tx.send(Msg::Cec(session, e));
         }) {
             Ok(cec) => self.cec = Some(cec),
@@ -1221,6 +1239,17 @@ impl Chanoma {
         self.toast_note(ui::Note::Tv, "Asked the TV to wake up", cx);
     }
 
+    /// Record user or controller input, waking the TV on Home or on the first
+    /// input after [`CEC_IDLE_WAKE`] untouched.
+    pub(crate) fn note_user_input(&mut self, home: bool) {
+        let now = Instant::now();
+        let was_idle = now.saturating_duration_since(self.last_input) >= CEC_IDLE_WAKE;
+        self.last_input = now;
+        if home || was_idle {
+            self.maybe_wake_tv();
+        }
+    }
+
     /// Wake the TV on Home or on the first user/controller input after
     /// [`CEC_IDLE_WAKE`] untouched.
     fn maybe_wake_tv_on_input(&mut self, msg: &Msg, idle: Duration) {
@@ -1229,6 +1258,13 @@ impl Chanoma {
                 !(self.setup.as_ref().is_some_and(|s| s.pad == *id) && self.modal.is_none())
             }
             Msg::Input(Input::Home) => true,
+            Msg::Cec(session, crate::cec::Event::Input(k))
+                if self.settings.cec_enabled
+                    && *session == self.cec_session
+                    && crate::cec::to_input(*k) == Input::Home =>
+            {
+                true
+            }
             Msg::Click(Target::Hint(Button::Guide)) => true,
             Msg::PairingClick { session, revision, modal, target: Target::Hint(Button::Guide) } => {
                 *session == self.pairing_session
@@ -1241,7 +1277,12 @@ impl Chanoma {
             Msg::Pad(PadEvent::Nav { id, .. } | PadEvent::Button { id, pressed: true, .. }) => {
                 !(self.setup.as_ref().is_some_and(|s| s.pad == *id) && self.modal.is_none())
             }
-            Msg::Input(_) | Msg::Click(_) | Msg::Moved { .. } => true,
+            Msg::Input(_) | Msg::Click(_) | Msg::Scroll { .. } | Msg::Moved { .. } => true,
+            Msg::Cec(session, crate::cec::Event::Input(_))
+                if self.settings.cec_enabled && *session == self.cec_session =>
+            {
+                true
+            }
             Msg::PairingClick { session, revision, modal, .. } => {
                 *session == self.pairing_session
                     && self.modal.is_some() == *modal
@@ -1279,8 +1320,8 @@ impl Chanoma {
                     self.maybe_wake_tv();
                 }
             }
-            crate::cec::Event::Input(i) => {
-                self.last_input = Instant::now();
+            crate::cec::Event::Input(k) => {
+                let i = crate::cec::to_input(k);
                 cx.hide_cursor_until_moved();
                 if self.controllers.is_empty() {
                     self.family = Family::Keyboard;
@@ -2142,6 +2183,151 @@ impl Chanoma {
         }
     }
 
+    /// Scroll shelves, grids, settings lists, folder picker, or modal menus
+    /// with a mouse wheel or touchpad so Chanoma stays fully navigable with
+    /// just a mouse.
+    fn scroll(&mut self, pos: Point, size: Size, delta: Vec2, shift: bool, cx: &mut Cx<Msg>) {
+        // Shift turns a vertical mouse wheel sideways (for horizontal shelves).
+        let (dx, dy) = if shift && delta.x == 0.0 { (delta.y, 0.0) } else { (delta.x, delta.y) };
+        if dx == 0.0 && dy == 0.0 {
+            return;
+        }
+        let now = Instant::now();
+        if self.scroll_at.is_some_and(|t| now.saturating_duration_since(t) >= SCROLL_RESET) {
+            self.scroll_accum = Vec2::ZERO;
+        }
+        if (dx > 0.0 && self.scroll_accum.x < 0.0) || (dx < 0.0 && self.scroll_accum.x > 0.0) {
+            self.scroll_accum.x = 0.0;
+        }
+        if (dy > 0.0 && self.scroll_accum.y < 0.0) || (dy < 0.0 && self.scroll_accum.y > 0.0) {
+            self.scroll_accum.y = 0.0;
+        }
+        self.scroll_accum += Vec2::new(dx, dy);
+        self.scroll_at = Some(now);
+        let take_steps = |acc: &mut f64| -> isize {
+            let raw = (*acc / SCROLL_STEP).trunc() as isize;
+            if raw != 0 {
+                *acc -= raw as f64 * SCROLL_STEP;
+            }
+            raw.clamp(-SCROLL_MAX_STEPS, SCROLL_MAX_STEPS)
+        };
+        let steps_x = take_steps(&mut self.scroll_accum.x);
+        let steps_y = take_steps(&mut self.scroll_accum.y);
+        if steps_x == 0 && steps_y == 0 {
+            return;
+        }
+        self.touched();
+        if self.site.is_some() {
+            return;
+        }
+        if let Some(modal) = &self.modal {
+            if matches!(modal, Modal::Menu { .. }) && steps_y != 0 {
+                let dir = if steps_y > 0 { Dir::Down } else { Dir::Up };
+                for _ in 0..steps_y.unsigned_abs() {
+                    self.modal_input(Input::Dir(dir), cx);
+                }
+            }
+            return;
+        }
+        let design = ui::Fit::of_size(size).to_design(pos);
+        match self.screen.clone() {
+            Screen::Home if self.splash.is_none() => {
+                if steps_y != 0 {
+                    let dir = if steps_y > 0 { Dir::Down } else { Dir::Up };
+                    for _ in 0..steps_y.unsigned_abs() {
+                        self.home_input(Input::Dir(dir), cx);
+                    }
+                }
+                if steps_x != 0 {
+                    if steps_y == 0
+                        && let Some((row, _)) = self.home_view().hit(self.focus, design)
+                        && row != self.focus.row
+                    {
+                        self.focus.row = row;
+                        self.focus.col = self.home_cols.get(row).copied().unwrap_or(0);
+                        self.clamp_home_focus();
+                    }
+                    let dir = if steps_x > 0 { Dir::Right } else { Dir::Left };
+                    for _ in 0..steps_x.unsigned_abs() {
+                        self.home_input(Input::Dir(dir), cx);
+                    }
+                }
+            }
+            Screen::GrownUps if steps_y != 0 => {
+                let in_side = design.x < ui::settings::LIST_X - 24.0 && self.grownups.sub.is_none();
+                if in_side {
+                    self.grownups.in_list = false;
+                    let dir = if steps_y > 0 { Dir::Down } else { Dir::Up };
+                    for _ in 0..steps_y.unsigned_abs() {
+                        self.grownups_input(Input::Dir(dir), cx);
+                    }
+                } else {
+                    let page = self.grownups_page();
+                    if page.rows.is_empty() {
+                        return;
+                    }
+                    if !self.grownups.in_list {
+                        self.grownups.in_list = true;
+                        self.grownups.row = page.first_row();
+                    }
+                    let down = steps_y > 0;
+                    for _ in 0..steps_y.unsigned_abs() {
+                        self.grownups.row = page.next(self.grownups.row, down);
+                    }
+                    self.grownups.first = page.first_for(self.grownups.row.min(page.rows.len() - 1));
+                    self.focus = self.grownups.focus();
+                }
+            }
+            Screen::Folders if steps_y != 0 => {
+                let in_side = design.x < ui::picker::LIST_X - 24.0;
+                self.picker_scroll(in_side, steps_y, cx);
+            }
+            Screen::Games => {
+                if steps_y != 0 {
+                    let dir = if steps_y > 0 { Dir::Down } else { Dir::Up };
+                    for _ in 0..steps_y.unsigned_abs() {
+                        self.games_input(Input::Dir(dir), cx);
+                    }
+                }
+                if steps_x != 0 {
+                    let dir = if steps_x > 0 { Dir::Right } else { Dir::Left };
+                    for _ in 0..steps_x.unsigned_abs() {
+                        self.games_input(Input::Dir(dir), cx);
+                    }
+                }
+            }
+            Screen::Episodes(s) => {
+                if steps_y != 0 {
+                    let dir = if steps_y > 0 { Dir::Down } else { Dir::Up };
+                    for _ in 0..steps_y.unsigned_abs() {
+                        self.episodes_input(s, Input::Dir(dir), cx);
+                    }
+                }
+                if steps_x != 0 {
+                    let dir = if steps_x > 0 { Dir::Right } else { Dir::Left };
+                    for _ in 0..steps_x.unsigned_abs() {
+                        self.episodes_input(s, Input::Dir(dir), cx);
+                    }
+                }
+            }
+            Screen::Search if self.search.as_ref().is_some_and(|s| s.keys.is_none()) => {
+                if steps_y != 0 {
+                    let dir = if steps_y > 0 { Dir::Down } else { Dir::Up };
+                    for _ in 0..steps_y.unsigned_abs() {
+                        self.search_input(Input::Dir(dir), cx);
+                    }
+                }
+                if steps_x != 0 {
+                    let dir = if steps_x > 0 { Dir::Right } else { Dir::Left };
+                    for _ in 0..steps_x.unsigned_abs() {
+                        self.search_input(Input::Dir(dir), cx);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
     // What's drawn.
 
     pub fn chrome(&self, hints: Vec<(Button, String)>) -> Chrome {
@@ -2359,6 +2545,9 @@ impl Chanoma {
                     Some((session, revision, modal)) => Msg::PairingClick { session, revision, modal, target },
                     None => Msg::Click(target),
                 }),
+                WEvent::Scroll { pos, delta, mods, .. } => {
+                    Some(Msg::Scroll { pos: *pos, size, delta: *delta, shift: mods.shift() })
+                }
                 // Over a game or a film: the bar comes down.
                 WEvent::PointerMove { pos, .. } if matches!(s.view, View::Clear | View::Saver(_)) => {
                     Some(Msg::Moved { in_bar: ui::in_top_bar(size, *pos) })
@@ -2538,6 +2727,9 @@ impl Chanoma {
             .on_event(|e, size, s: &Scene| match e {
                 WEvent::Key(k) => Chanoma::key(k).map(Msg::Input),
                 WEvent::PointerDown { pos, .. } => s.hit(size, *pos).map(Msg::Click),
+                WEvent::Scroll { pos, delta, mods, .. } => {
+                    Some(Msg::Scroll { pos: *pos, size, delta: *delta, shift: mods.shift() })
+                }
                 WEvent::PointerMove { pos, .. } => Some(Msg::Moved { in_bar: ui::in_top_bar(size, *pos) }),
                 WEvent::PointerLeave => Some(Msg::Left),
                 _ => None,
@@ -2774,6 +2966,7 @@ impl Chanoma {
                     self.click(target, cx);
                 }
             }
+            Msg::Scroll { pos, size, delta, shift } => self.scroll(pos, size, delta, shift, cx),
             Msg::Moved { in_bar } => self.pointer_moved(in_bar, cx),
             Msg::Left => {
                 if self.screen == Screen::Watching && self.bar_until.take().is_some() {

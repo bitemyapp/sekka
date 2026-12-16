@@ -44,7 +44,7 @@ let
         "${x11Session}"
       ];
       hidden_users = config.services.displayManager.hiddenUsers;
-      inherit (g) power controllers;
+      inherit (g) power controllers cec;
       # SDL's controller database: buttons by where they are, for
       # controllers whose drivers name them their own way.
       controller_database = "${pkgs.sdl_gamecontrollerdb}/share/gamecontrollerdb.txt";
@@ -122,6 +122,14 @@ in
         one of its buttons is pressed, then it moves between the people
         and types passwords on an on-screen keyboard (and the TV account's
         PIN on Chanoma's PIN pad). A button at the top right says how.'';
+    };
+    cec = lib.mkOption {
+      type = lib.types.bool;
+      default = true;
+      description = ''
+        Use HDMI-CEC (`/dev/cec*`) on the login screen to wake the
+        television, switch to this HDMI input, and let the television's
+        remote navigate login.'';
     };
   };
 

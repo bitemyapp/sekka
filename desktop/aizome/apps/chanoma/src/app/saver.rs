@@ -41,9 +41,13 @@ impl Chanoma {
     /// (the answer: whether `msg` is done with).
     pub(super) fn input_seen(&mut self, msg: &Msg, _cx: &mut Cx<Msg>) -> bool {
         let pad = match msg {
-            Msg::Pad(PadEvent::Connected(_) | PadEvent::Nav { .. } | PadEvent::Button { pressed: true, .. })
-            | Msg::Cec(crate::cec::Event::Input(_)) => true,
-            Msg::Input(_) | Msg::Click(_) | Msg::Moved { .. } => false,
+            Msg::Pad(PadEvent::Connected(_) | PadEvent::Nav { .. } | PadEvent::Button { pressed: true, .. }) => true,
+            Msg::Cec(session, crate::cec::Event::Input(_))
+                if self.settings.cec_enabled && *session == self.cec_session =>
+            {
+                true
+            }
+            Msg::Input(_) | Msg::Click(_) | Msg::Scroll { .. } | Msg::Moved { .. } => false,
             _ => return false,
         };
         self.last_input = Instant::now();

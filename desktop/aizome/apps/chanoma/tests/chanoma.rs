@@ -4662,7 +4662,7 @@ fn left_alone_chanoma_shows_its_screensaver_and_the_press_that_ends_it_does_noth
 #[test]
 fn hdmi_cec_can_be_stopped_and_started_with_just_the_controller() {
     use aizome_chanoma::app::grownups::SECTIONS;
-    use aizome_chanoma::cec::Event as CecEvent;
+    use aizome_chanoma::cec::{Event as CecEvent, RemoteKey};
 
     let (dirs, cores) = household("cec-switch", |_| {});
     let open = || {
@@ -4697,10 +4697,10 @@ fn hdmi_cec_can_be_stopped_and_started_with_just_the_controller() {
     let before = h.program().cec_wakes;
     h.program_mut().on_power_event(aizome_sys::power::SessionEvent::Resumed);
     assert_eq!(h.program().cec_wakes, before);
-    h.send(Msg::Cec(0, CecEvent::Input(Input::Home)));
+    h.send(Msg::Cec(0, CecEvent::Input(RemoteKey::Home)));
     assert_eq!(h.program().screen, Screen::GrownUps, "an old remote press must not leave Settings");
     press(&mut h, Button::South);
-    h.send(Msg::Cec(0, CecEvent::Input(Input::Home)));
+    h.send(Msg::Cec(0, CecEvent::Input(RemoteKey::Home)));
     assert_eq!(h.program().screen, Screen::GrownUps, "events from the previous worker stay stale after re-enabling");
     press(&mut h, Button::South);
     drop(h);
@@ -4727,7 +4727,7 @@ fn hdmi_cec_problems_are_nonblocking_and_can_be_retried_from_settings() {
     std::fs::write(&adapter, []).unwrap();
     let tx = h.program().sender.clone().unwrap();
     h.program_mut().cec = Some(
-        Cec::start(dir.clone(), move |e| {
+        Cec::start(dir.clone(), aizome_chanoma::cec::CHANOMA_OSD_NAME, move |e| {
             tx.send(Msg::Cec(0, e));
         })
         .unwrap(),
@@ -4824,7 +4824,7 @@ fn hdmi_cec_settings_toggle_persists_and_shows_adapter_status() {
 
 #[test]
 fn hdmi_cec_remote_input_drives_chanoma_navigation() {
-    use aizome_chanoma::cec::Event as CecEvent;
+    use aizome_chanoma::cec::{Event as CecEvent, RemoteKey};
 
     let (dirs, cores) = household("cec-remote", |_| {});
     let clock = ManualClock::at(2026, 10, 31, 17, 0);
@@ -4837,25 +4837,25 @@ fn hdmi_cec_remote_input_drives_chanoma_navigation() {
     assert_eq!(h.program().focus.row, 0);
 
     // Navigate down to More -> Grown-ups using CEC remote arrows + Select.
-    h.send(Msg::Cec(0, CecEvent::Input(Input::Dir(Dir::Down))));
+    h.send(Msg::Cec(0, CecEvent::Input(RemoteKey::Dir(Dir::Down))));
     assert_eq!(h.program().focus.row, 1);
     assert_eq!(h.program().family, Family::Keyboard);
-    h.send(Msg::Cec(0, CecEvent::Input(Input::Dir(Dir::Down))));
+    h.send(Msg::Cec(0, CecEvent::Input(RemoteKey::Dir(Dir::Down))));
     assert_eq!(h.program().focus.row, 2);
-    h.send(Msg::Cec(0, CecEvent::Input(Input::Ok)));
+    h.send(Msg::Cec(0, CecEvent::Input(RemoteKey::Ok)));
     assert!(matches!(h.program().modal, Some(Modal::Pin { .. })));
 
     // Enter PIN using CEC remote digit keys 0-9.
     for d in PIN.bytes() {
-        h.send(Msg::Cec(0, CecEvent::Input(Input::Digit(d - b'0'))));
+        h.send(Msg::Cec(0, CecEvent::Input(RemoteKey::Digit(d - b'0'))));
     }
     until(&mut h, |a| a.is_grownup());
     assert!(h.program().modal.is_none());
 
     // Open Settings and jump straight back Home with the remote's Home key.
-    h.send(Msg::Cec(0, CecEvent::Input(Input::Ok)));
+    h.send(Msg::Cec(0, CecEvent::Input(RemoteKey::Ok)));
     assert_eq!(h.program().screen, Screen::GrownUps);
-    h.send(Msg::Cec(0, CecEvent::Input(Input::Home)));
+    h.send(Msg::Cec(0, CecEvent::Input(RemoteKey::Home)));
     assert_eq!(h.program().screen, Screen::Home);
 }
 
@@ -4950,4 +4950,82 @@ fn hdmi_cec_wakes_on_tv_launch_resume_controller_home_and_idle() {
     press(&mut h, Button::Guide);
     h.program_mut().on_power_event(SessionEvent::Resumed);
     assert_eq!(h.program().cec_wakes, 5);
+}
+
+#[test]
+fn mouse_wheel_scrolls_home_shelves_settings_and_menus() {
+    use aizome_kit::layout::Vec2;
+
+    let (dirs, cores) = household("mouse-scroll", |_| {});
+    let mut h = Harness::new(Chanoma::new(config(dirs, cores, ManualClock::at(2026, 10, 31, 17, 0))));
+    let w = h.window();
+    h.resize(w, Size::new(1920.0, 1080.0));
+    until(&mut h, |a| a.scanned);
+    assert_eq!(h.program().screen, Screen::Home);
+    assert_eq!(h.program().focus.row, 0);
+
+    // Scrolling down with a mouse wheel moves down Home shelves until the
+    // bottom shelf (More -> Grown-ups) is focused and visible.
+    let shelves = h.program().home_view().shelves.len();
+    assert!(shelves >= 3);
+    for expected in 1..shelves {
+        h.scroll(w, Point::new(960.0, 540.0), Vec2::new(0.0, aizome_kit::LINE));
+        assert_eq!(h.program().focus.row, expected);
+    }
+    assert_eq!(h.program().home_view().top, shelves - 2, "bottom shelf scrolled into view");
+
+    // Fractional touchpad increments accumulate without jumping early.
+    h.scroll(w, Point::new(960.0, 540.0), Vec2::new(0.0, -15.0));
+    assert_eq!(h.program().focus.row, shelves - 1);
+    h.scroll(w, Point::new(960.0, 540.0), Vec2::new(0.0, -30.0));
+    assert_eq!(h.program().focus.row, shelves - 2);
+
+    // Scroll back up to Watch (row 0, which has multiple tiles) and scroll
+    // horizontally with both native horizontal wheel and Shift+vertical wheel.
+    for _ in 0..(shelves - 2) {
+        h.scroll(w, Point::new(960.0, 540.0), Vec2::new(0.0, -aizome_kit::LINE));
+    }
+    assert_eq!(h.program().focus.row, 0);
+    assert!(h.program().home_view().shelves[0].tiles.len() >= 2);
+    let col_before = h.program().focus.col;
+    h.scroll(w, Point::new(300.0, 280.0), Vec2::new(aizome_kit::LINE, 0.0));
+    assert_eq!(h.program().focus.col, col_before + 1);
+    h.send(Msg::Scroll {
+        pos: Point::new(300.0, 280.0),
+        size: Size::new(1920.0, 1080.0),
+        delta: Vec2::new(0.0, -aizome_kit::LINE),
+        shift: true,
+    });
+    assert_eq!(h.program().focus.col, col_before);
+
+    // Unlock grown-up mode, open Settings, and scroll both sidebar and list.
+    into_settings(&mut h);
+    assert_eq!(h.program().screen, Screen::GrownUps);
+    let sec0 = h.program().grownups.section;
+    // Scroll over the left sidebar (x < LIST_X): moves between sections.
+    h.scroll(w, Point::new(250.0, 500.0), Vec2::new(0.0, aizome_kit::LINE));
+    assert_eq!(h.program().grownups.section, sec0 + 1);
+    assert!(!h.program().grownups.in_list);
+    // Scroll over the right list (x >= LIST_X): focuses and scrolls rows
+    // without bouncing back out to the sidebar when scrolling past the top.
+    h.scroll(w, Point::new(1000.0, 500.0), Vec2::new(0.0, aizome_kit::LINE));
+    assert!(h.program().grownups.in_list);
+    let row_after_down = h.program().grownups.row;
+    h.scroll(w, Point::new(1000.0, 500.0), Vec2::new(0.0, -aizome_kit::LINE * 4.0));
+    assert!(h.program().grownups.in_list, "scrolling up stays in the list");
+    assert!(h.program().grownups.row <= row_after_down);
+
+    // Modal menus also scroll with the wheel.
+    h.program_mut().modal = Some(Modal::Menu {
+        menu: aizome_chanoma::ui::menu::Menu::new(
+            "More time?",
+            &["15 more minutes", "30 more minutes", "An hour more"],
+        ),
+        kind: MenuKind::Time,
+    });
+    h.program_mut().modal_focus = 0;
+    h.scroll(w, Point::new(960.0, 540.0), Vec2::new(0.0, aizome_kit::LINE));
+    assert_eq!(h.program().modal_focus, 1);
+    h.scroll(w, Point::new(960.0, 540.0), Vec2::new(0.0, -aizome_kit::LINE));
+    assert_eq!(h.program().modal_focus, 0);
 }

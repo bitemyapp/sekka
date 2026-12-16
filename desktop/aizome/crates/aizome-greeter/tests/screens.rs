@@ -484,3 +484,140 @@ fn the_tv_accounts_pin_typed_wrong_is_refused_as_a_pin() {
     }));
     assert!(h.texts(w).iter().any(|t| t == "Your password will expire in 3 days"), "{:?}", h.texts(w));
 }
+
+#[test]
+fn hdmi_cec_wakes_tv_on_greeter_launch_resume_controller_home_and_idle() {
+    use aizome_sofa::cec::{
+        self, AdapterInfo, CEC_LOG_ADDR_PLAYBACK_1, CEC_PHYS_ADDR_INVALID, Event as CecEvent, RemoteKey,
+    };
+    use aizome_sys::power::SessionEvent;
+    use std::time::{Duration, Instant};
+
+    let ready = AdapterInfo {
+        path: PathBuf::from("/dev/cec0"),
+        driver: "i915".into(),
+        name: "DP-1".into(),
+        phys_addr: 0x2000,
+        log_addr: Some(CEC_LOG_ADDR_PLAYBACK_1),
+        can_transmit: true,
+    };
+    let unready = AdapterInfo { phys_addr: CEC_PHYS_ADDR_INVALID, log_addr: None, ..ready.clone() };
+
+    let mut h = greeter(State::default(), people());
+    assert_eq!(h.program().cec_wakes, 0);
+    // Launch wake waits until a CEC adapter has valid physical + logical addresses.
+    h.send(Msg::Cec(CecEvent::Adapters(vec![unready])));
+    assert_eq!(h.program().cec_wakes, 0);
+    h.send(Msg::Cec(CecEvent::Adapters(vec![ready.clone()])));
+    assert_eq!(h.program().cec_wakes, 1, "greeter launch wakes TV once adapter is ready");
+    // Repeated adapter updates do not re-fire launch wake.
+    h.send(Msg::Cec(CecEvent::Adapters(vec![ready.clone()])));
+    assert_eq!(h.program().cec_wakes, 1);
+
+    // Controller connect wakes the TV without prematurely showing couch rings.
+    h.send(Msg::Pad(PadEvent::Connected(controller(1, Family::Xbox))));
+    assert_eq!(h.program().cec_wakes, 2);
+    assert!(!h.program().couch.active);
+
+    // System resume wakes the TV; PrepareForSleep does not.
+    h.program_mut().on_power_event(SessionEvent::PrepareForSleep);
+    assert_eq!(h.program().cec_wakes, 2);
+    h.program_mut().on_power_event(SessionEvent::Resumed);
+    assert_eq!(h.program().cec_wakes, 3);
+
+    // Active input within IDLE_WAKE doesn't re-wake; first input after IDLE_WAKE does.
+    h.send(Msg::Cec(CecEvent::Input(RemoteKey::Dir(Dir::Right))));
+    assert_eq!(h.program().cec_wakes, 3);
+    h.program_mut().last_input = Instant::now() - (cec::IDLE_WAKE + Duration::from_secs(1));
+    h.send(Msg::Cec(CecEvent::Input(RemoteKey::Dir(Dir::Left))));
+    assert_eq!(h.program().cec_wakes, 4);
+
+    // Home on the TV remote or Guide on a controller wakes immediately.
+    h.send(Msg::Cec(CecEvent::Input(RemoteKey::Home)));
+    assert_eq!(h.program().cec_wakes, 5);
+    press(&mut h, Button::Guide);
+    assert_eq!(h.program().cec_wakes, 6);
+
+    // With `cfg.cec = false`, none of the triggers wake the TV.
+    let mut cfg = config();
+    cfg.cec = false;
+    let accounts = Accounts { tv: None, visible: people() };
+    let mut off =
+        Harness::new(Greeter::with(cfg, State::default(), accounts, sessions(), "tv-box".into(), false, false));
+    off.send(Msg::Cec(CecEvent::Adapters(vec![ready])));
+    off.send(Msg::Pad(PadEvent::Connected(controller(1, Family::Xbox))));
+    off.program_mut().on_power_event(SessionEvent::Resumed);
+    assert_eq!(off.program().cec_wakes, 0);
+}
+
+#[test]
+fn tv_remote_navigates_people_pin_password_and_tv_start_in_greeter() {
+    use aizome_sofa::cec::{Event as CecEvent, RemoteKey};
+
+    // 1. TV account with no auth starts on a single OK from the TV remote.
+    let mut users = people();
+    users.push(tv_user(Auth::None, None));
+    let mut state = State::default();
+    state.logged_in("tv", "chanoma");
+    let mut h = greeter(state, users);
+    assert!(h.program().tv_start());
+    assert!(!h.program().couch.active);
+    h.send(Msg::Cec(CecEvent::Input(RemoteKey::Ok)));
+    assert!(h.program().couch.active);
+    assert_eq!(h.program().login.user.as_deref(), Some("tv"), "TV Start launches on first remote OK");
+
+    // 2. From People with no controllers connected: navigate to TV (PIN),
+    //    enter digits with the TV remote, fix a typo with Erase, and submit.
+    let mut users = people();
+    users.push(tv_user(Auth::Pin, Some(4)));
+    let mut h = greeter(State::default(), users);
+    assert_eq!(h.program().stage, Stage::People);
+    assert_eq!(h.program().selected, 0);
+    for _ in 0..3 {
+        h.send(Msg::Cec(CecEvent::Input(RemoteKey::Dir(Dir::Right))));
+    }
+    assert!(h.program().couch.active);
+    assert_eq!(h.program().selected, 3);
+    h.send(Msg::Cec(CecEvent::Input(RemoteKey::Ok)));
+    assert_eq!(h.program().stage, Stage::Password);
+    assert_eq!(h.program().login.user.as_deref(), Some("tv"));
+    asks_password(&mut h);
+    assert!(h.program().couch.pin);
+    for key in [RemoteKey::Digit(1), RemoteKey::Digit(2), RemoteKey::Digit(9), RemoteKey::Erase, RemoteKey::Digit(3)] {
+        h.send(Msg::Cec(CecEvent::Input(key)));
+    }
+    assert_eq!(h.program().password, "123");
+    h.send(Msg::Cec(CecEvent::Input(RemoteKey::Digit(4))));
+    assert!(h.program().password.is_empty(), "4-digit PIN auto-submits");
+    assert_eq!(h.program().login.step, Step::Waiting);
+
+    // 3. Back from Password returns to People; pick a regular user, type via
+    //    on-screen keyboard, and reach the power menu with the TV remote.
+    let mut h = greeter(State::default(), people());
+    h.send(Msg::Cec(CecEvent::Input(RemoteKey::Dir(Dir::Right))));
+    assert_eq!(h.program().selected, 1);
+    h.send(Msg::Cec(CecEvent::Input(RemoteKey::Ok)));
+    asks_password(&mut h);
+    assert!(h.program().couch.keys.is_some());
+    // Type 'q', 'w', digit '5', erase '5', close keyboard with Back, return to People with Back.
+    h.send(Msg::Cec(CecEvent::Input(RemoteKey::Ok)));
+    h.send(Msg::Cec(CecEvent::Input(RemoteKey::Dir(Dir::Right))));
+    h.send(Msg::Cec(CecEvent::Input(RemoteKey::Ok)));
+    h.send(Msg::Cec(CecEvent::Input(RemoteKey::Digit(5))));
+    assert_eq!(h.program().password, "qw5");
+    h.send(Msg::Cec(CecEvent::Input(RemoteKey::Erase)));
+    assert_eq!(h.program().password, "qw");
+    h.send(Msg::Cec(CecEvent::Input(RemoteKey::Back)));
+    assert!(h.program().couch.keys.is_none());
+    h.send(Msg::Cec(CecEvent::Input(RemoteKey::Back)));
+    assert_eq!(h.program().stage, Stage::People);
+    // Navigate up to top bar -> right to Power -> OK opens power menu.
+    h.send(Msg::Cec(CecEvent::Input(RemoteKey::Dir(Dir::Up))));
+    assert_eq!(h.program().couch.spot, Spot::Controllers);
+    h.send(Msg::Cec(CecEvent::Input(RemoteKey::Dir(Dir::Right))));
+    assert_eq!(h.program().couch.spot, Spot::Power);
+    h.send(Msg::Cec(CecEvent::Input(RemoteKey::Ok)));
+    assert_eq!(h.program().couch.power, Some(0));
+    h.send(Msg::Cec(CecEvent::Input(RemoteKey::Back)));
+    assert_eq!(h.program().couch.power, None);
+}
