@@ -566,6 +566,7 @@ impl Chanoma {
             // Home on the keyboard, kept from the page by the compositor:
             // as the controller's Home button, the menu with the way home.
             browser::Event::Home => {
+                self.note_user_input(true);
                 self.family = Family::Keyboard;
                 self.input(Input::Home, cx);
             }

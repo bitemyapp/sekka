@@ -559,6 +559,8 @@ dependencies = [
  "aizome-gamepad",
  "aizome-kit",
  "aizome-theme",
+ "libc",
+ "log",
 ]
 
 [[package]]

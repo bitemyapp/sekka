@@ -308,6 +308,7 @@ fn config(dirs: Dirs, cores: PathBuf, clock: ManualClock) -> Config {
         mounts: vec![root.join("media")],
         mpris: false,
         drives: false,
+        cec: false,
         tv: false,
         after_crash: None,
     }
@@ -3119,10 +3120,12 @@ fn every_settings_row_says_what_pressing_it_does() {
     input(&mut h, Input::Back);
     assert!(!h.program().grownups.in_list);
 
-    // Chanoma: the way out says so; the version is only a note.
+    // Chanoma: the way out says so; HDMI-CEC toggle switches; the version is only a note.
     to_section(&mut h, SECTIONS.len() - 1);
     to_row(&mut h, "Leave Chanoma");
     assert_eq!(ok_hint(&h).as_deref(), Some("Leave"));
+    to_row(&mut h, "Wake TV with HDMI-CEC");
+    assert_eq!(ok_hint(&h).as_deref(), Some("Turn off"));
     to_row(&mut h, "Version");
     assert_eq!(ok_hint(&h), None);
 }
@@ -4199,4 +4202,375 @@ fn a_lock_kept_from_a_clock_that_ran_ahead_lasts_no_longer_than_the_longest() {
     assert_eq!(h.program().lockout.wait(now), Some(MAX_LOCK_SECS));
     let saved: Lockout = aizome_chanoma::store::read(&dirs.state.join("lockout.json"));
     assert_eq!((saved.failures, saved.until), (3, now + MAX_LOCK_SECS));
+}
+
+#[test]
+fn hdmi_cec_can_be_stopped_and_started_with_just_the_controller() {
+    use aizome_chanoma::app::grownups::SECTIONS;
+    use aizome_chanoma::cec::{Event as CecEvent, RemoteKey};
+
+    let (dirs, cores) = household("cec-switch", |_| {});
+    let open = || {
+        let mut cfg = config(dirs.clone(), cores.clone(), ManualClock::at(2026, 10, 31, 17, 0));
+        cfg.tv = true;
+        let mut h = harness(cfg);
+        let nav =
+            |h: &mut Harness<Chanoma>, dir| h.send(Msg::Pad(PadEvent::Nav { id: 1, slot: 0, dir, repeat: false }));
+        for _ in 1..h.program().home_view().shelves.len() {
+            nav(&mut h, Dir::Down);
+        }
+        press(&mut h, Button::South);
+        type_pin(&mut h, PIN);
+        until(&mut h, |a| a.is_grownup());
+        press(&mut h, Button::South);
+        for _ in 1..SECTIONS.len() {
+            nav(&mut h, Dir::Down);
+        }
+        nav(&mut h, Dir::Right);
+        nav(&mut h, Dir::Down);
+        assert_eq!(row_on(&h).label, "Use HDMI-CEC next time");
+        assert!(row_on(&h).detail.contains("--no-cec"));
+        h
+    };
+    let mut h = open();
+    assert_eq!(row_on(&h).value, Value::Switch(true));
+    let before_toast = h.program().toast.clone();
+    press(&mut h, Button::South);
+    assert_eq!(h.program().toast, before_toast, "leave unrelated notifications alone");
+    assert_eq!(row_on(&h).value, Value::Switch(false));
+    assert!(!h.program().grownups_page().rows.iter().any(|r| r.label == "Wake TV with HDMI-CEC"));
+    let before = h.program().cec_wakes;
+    h.program_mut().on_power_event(aizome_sys::power::SessionEvent::Resumed);
+    assert_eq!(h.program().cec_wakes, before);
+    h.send(Msg::Cec(0, CecEvent::Input(RemoteKey::Home)));
+    assert_eq!(h.program().screen, Screen::GrownUps, "an old remote press must not leave Settings");
+    press(&mut h, Button::South);
+    h.send(Msg::Cec(0, CecEvent::Input(RemoteKey::Home)));
+    assert_eq!(h.program().screen, Screen::GrownUps, "events from the previous worker stay stale after re-enabling");
+    press(&mut h, Button::South);
+    drop(h);
+
+    let mut h = open();
+    assert_eq!(row_on(&h).value, Value::Switch(false), "kept across restarts");
+    press(&mut h, Button::South);
+    assert_eq!(row_on(&h).value, Value::Switch(true));
+    assert!(h.program().settings.cec_wake, "the separate wake choice is kept");
+    assert!(h.program().cec.is_none() && h.program().logind.is_none(), "--no-cec still wins");
+}
+
+#[test]
+fn hdmi_cec_problems_are_nonblocking_and_can_be_retried_from_settings() {
+    use aizome_chanoma::app::grownups::SECTIONS;
+    use aizome_chanoma::cec::Cec;
+
+    let (dirs, cores) = household("cec-retry", |_| {});
+    let mut h = harness(config(dirs, cores, ManualClock::at(2026, 10, 31, 17, 0)));
+    // Exercise the real command pipe and inotify without opening host devices.
+    // A regular file named cec0 fails the first ioctl with ENOTTY.
+    let dir = temp("cec-adapters");
+    let adapter = dir.join("cec0");
+    std::fs::write(&adapter, []).unwrap();
+    let tx = h.program().sender.clone().unwrap();
+    h.program_mut().cec = Some(
+        Cec::start(dir.clone(), aizome_chanoma::cec::CHANOMA_OSD_NAME, move |e| {
+            tx.send(Msg::Cec(0, e));
+        })
+        .unwrap(),
+    );
+    until(&mut h, |a| a.toast.as_ref().is_some_and(|t| t.0.contains("Settings")));
+    assert_eq!(h.program().screen, Screen::Home);
+    assert!(h.program().modal.is_none());
+    into_settings(&mut h);
+    to_section(&mut h, SECTIONS.len() - 1);
+    to_row(&mut h, "Retry HDMI-CEC");
+    assert!(row_on(&h).detail.contains("cec0"));
+    assert!(row_on(&h).detail.contains("doesn't support TV control"));
+    assert_eq!(ok_hint(&h).as_deref(), Some("Try again"));
+    press(&mut h, Button::South);
+    until(&mut h, |a| a.toast.as_ref().is_some_and(|t| t.0 == "HDMI-CEC still couldn't connect"));
+    assert_eq!(row_on(&h).label, "Retry HDMI-CEC");
+    std::fs::remove_file(&adapter).unwrap();
+    until(&mut h, |a| !a.grownups_page().rows.iter().any(|r| r.label == "Retry HDMI-CEC"));
+    assert_eq!(row_on(&h).label, "Wake TV with HDMI-CEC", "focus stays visible when Retry disappears");
+    std::fs::write(&adapter, []).unwrap();
+    until(&mut h, |a| a.grownups_page().rows.iter().any(|r| r.label == "Retry HDMI-CEC"));
+    to_row(&mut h, "Use HDMI-CEC");
+    press(&mut h, Button::South);
+    assert!(h.program().cec.is_none());
+    assert!(h.program().toast.is_none(), "stopping HDMI-CEC dismisses its notification");
+    assert!(!h.program().grownups_page().rows.iter().any(|r| r.label == "Retry HDMI-CEC"));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn hdmi_cec_settings_toggle_persists_and_shows_adapter_status() {
+    use aizome_chanoma::app::grownups::SECTIONS;
+    use aizome_chanoma::cec::{AdapterInfo, CEC_LOG_ADDR_PLAYBACK_1, CEC_PHYS_ADDR_INVALID, Event as CecEvent};
+
+    let (dirs, cores) = household("cec-settings", |_| {});
+    let clock = ManualClock::at(2026, 10, 31, 17, 0);
+    let mut h = harness(config(dirs.clone(), cores, clock));
+    into_settings(&mut h);
+    to_section(&mut h, SECTIONS.len() - 1);
+
+    // No adapter detected: toggle is on by default, no "Wake TV now" row yet.
+    to_row(&mut h, "Wake TV with HDMI-CEC");
+    assert_eq!(row_on(&h).value, Value::Switch(true));
+    assert_eq!(row_on(&h).detail, "No HDMI-CEC adapter detected");
+    assert!(!h.program().grownups_page().rows.iter().any(|r| r.label == "Wake TV now"));
+
+    // Toggle off and verify persistence to settings.json.
+    input(&mut h, Input::Ok);
+    assert!(!h.program().settings.cec_wake);
+    assert_eq!(row_on(&h).value, Value::Switch(false));
+    let saved: Settings = aizome_chanoma::store::read(&dirs.settings());
+    assert!(!saved.cec_wake);
+
+    // Adapter present without a physical address yet.
+    let unready = AdapterInfo {
+        path: PathBuf::from("/dev/cec0"),
+        driver: "i915".into(),
+        name: "DP-1".into(),
+        phys_addr: CEC_PHYS_ADDR_INVALID,
+        log_addr: None,
+        can_transmit: true,
+    };
+    h.send(Msg::Cec(0, CecEvent::Adapters(vec![unready.clone()])));
+    assert_eq!(row_on(&h).detail, "DP-1: waiting for HDMI connection");
+    assert!(!h.program().grownups_page().rows.iter().any(|r| r.label == "Wake TV now"));
+
+    // Adapter acquires physical and logical addresses: detail updates and
+    // "Wake TV now" appears.
+    let ready = AdapterInfo { phys_addr: 0x1000, log_addr: Some(CEC_LOG_ADDR_PLAYBACK_1), ..unready };
+    h.send(Msg::Cec(0, CecEvent::Adapters(vec![ready])));
+    assert_eq!(row_on(&h).detail, "Connected via DP-1 (1.0.0.0)");
+    to_row(&mut h, "Wake TV now");
+    assert_eq!(row_on(&h).value, Value::Do(Do::WakeTv));
+    assert_eq!(ok_hint(&h).as_deref(), Some("Wake TV"));
+
+    // Manual "Wake TV now" works even when automatic wake is off.
+    let before = h.program().cec_wakes;
+    input(&mut h, Input::Ok);
+    assert_eq!(h.program().cec_wakes, before + 1);
+    assert_eq!(h.program().toast.as_ref().map(|t| t.0.as_str()), Some("Asked the TV to wake up"));
+
+    // Toggle back on and verify persistence.
+    to_row(&mut h, "Wake TV with HDMI-CEC");
+    input(&mut h, Input::Ok);
+    assert!(h.program().settings.cec_wake);
+    let saved: Settings = aizome_chanoma::store::read(&dirs.settings());
+    assert!(saved.cec_wake);
+
+    // Adapter removed: status returns to undetected and "Wake TV now" hides.
+    h.send(Msg::Cec(0, CecEvent::Adapters(Vec::new())));
+    assert_eq!(row_on(&h).detail, "No HDMI-CEC adapter detected");
+    assert!(!h.program().grownups_page().rows.iter().any(|r| r.label == "Wake TV now"));
+}
+
+#[test]
+fn hdmi_cec_remote_input_drives_chanoma_navigation() {
+    use aizome_chanoma::cec::{Event as CecEvent, RemoteKey};
+
+    let (dirs, cores) = household("cec-remote", |_| {});
+    let clock = ManualClock::at(2026, 10, 31, 17, 0);
+    // Start with no controller connected so TV remote input alone drives it.
+    let mut h = Harness::new(Chanoma::new(config(dirs, cores, clock)));
+    let w = h.window();
+    h.resize(w, Size::new(1920.0, 1080.0));
+    until(&mut h, |a| a.scanned);
+    assert_eq!(h.program().screen, Screen::Home);
+    assert_eq!(h.program().focus.row, 0);
+
+    // Navigate down to More -> Grown-ups using CEC remote arrows + Select.
+    h.send(Msg::Cec(0, CecEvent::Input(RemoteKey::Dir(Dir::Down))));
+    assert_eq!(h.program().focus.row, 1);
+    assert_eq!(h.program().family, Family::Keyboard);
+    h.send(Msg::Cec(0, CecEvent::Input(RemoteKey::Dir(Dir::Down))));
+    assert_eq!(h.program().focus.row, 2);
+    h.send(Msg::Cec(0, CecEvent::Input(RemoteKey::Ok)));
+    assert!(matches!(h.program().modal, Some(Modal::Pin { .. })));
+
+    // Enter PIN using CEC remote digit keys 0-9.
+    for d in PIN.bytes() {
+        h.send(Msg::Cec(0, CecEvent::Input(RemoteKey::Digit(d - b'0'))));
+    }
+    until(&mut h, |a| a.is_grownup());
+    assert!(h.program().modal.is_none());
+
+    // Open Settings and jump straight back Home with the remote's Home key.
+    h.send(Msg::Cec(0, CecEvent::Input(RemoteKey::Ok)));
+    assert_eq!(h.program().screen, Screen::GrownUps);
+    h.send(Msg::Cec(0, CecEvent::Input(RemoteKey::Home)));
+    assert_eq!(h.program().screen, Screen::Home);
+}
+
+#[test]
+fn hdmi_cec_wakes_on_tv_launch_resume_controller_home_and_idle() {
+    use aizome_chanoma::app::CEC_IDLE_WAKE;
+    use aizome_chanoma::cec::{AdapterInfo, CEC_LOG_ADDR_PLAYBACK_1, CEC_PHYS_ADDR_INVALID, Event as CecEvent};
+    use aizome_sys::power::SessionEvent;
+
+    let ready_adapter = AdapterInfo {
+        path: PathBuf::from("/dev/cec0"),
+        driver: "i915".into(),
+        name: "DP-1".into(),
+        phys_addr: 0x1000,
+        log_addr: Some(CEC_LOG_ADDR_PLAYBACK_1),
+        can_transmit: true,
+    };
+
+    // 1. `--tv` mode wakes as soon as a CEC adapter has valid physical + logical addresses.
+    let (dirs, cores) = household("cec-tv-launch", |_| {});
+    let mut cfg = config(dirs, cores, ManualClock::at(2026, 10, 31, 17, 0));
+    cfg.tv = true;
+    let mut tv = Harness::new(Chanoma::new(cfg));
+    let w = tv.window();
+    tv.resize(w, Size::new(1920.0, 1080.0));
+    until(&mut tv, |a| a.scanned);
+    assert_eq!(tv.program().cec_wakes, 0);
+    let unready = AdapterInfo { phys_addr: CEC_PHYS_ADDR_INVALID, log_addr: None, ..ready_adapter.clone() };
+    tv.send(Msg::Cec(0, CecEvent::Adapters(vec![unready])));
+    assert_eq!(tv.program().cec_wakes, 0, "must wait for valid physical and logical addresses");
+    tv.send(Msg::Cec(0, CecEvent::Adapters(vec![ready_adapter.clone()])));
+    assert_eq!(tv.program().cec_wakes, 1, "--tv launch triggers wake once adapter is ready");
+    tv.send(Msg::Cec(0, CecEvent::Adapters(vec![ready_adapter.clone()])));
+    assert_eq!(tv.program().cec_wakes, 1, "launch wake fires once");
+
+    // 2. Non-`--tv` mode: no automatic launch wake, but wakes on controller
+    //    connect, resume, Home, and first input after >= 60 s idle.
+    let (dirs, cores) = household("cec-triggers", |_| {});
+    let mut h = Harness::new(Chanoma::new(config(dirs, cores, ManualClock::at(2026, 10, 31, 17, 0))));
+    let w = h.window();
+    h.resize(w, Size::new(1920.0, 1080.0));
+    until(&mut h, |a| a.scanned);
+    h.send(Msg::Cec(0, CecEvent::Adapters(vec![ready_adapter])));
+    assert_eq!(h.program().cec_wakes, 0, "desktop launch does not wake TV automatically");
+
+    // Controller connection wakes TV.
+    let pad = PadInfo {
+        id: 1,
+        slot: 0,
+        name: "Xbox Wireless Controller".into(),
+        family: Family::Xbox,
+        bluetooth: true,
+        guid: String::new(),
+        uniq: String::new(),
+        battery: Some((80, false)),
+        source: aizome_chanoma::pad::mapping::Source::Database,
+        rumble: true,
+        buttons: Button::all_bits(),
+    };
+    h.send(Msg::Pad(PadEvent::Connected(pad.clone())));
+    assert_eq!(h.program().cec_wakes, 1);
+
+    // Active navigation (< 60 s idle) does not trigger wake.
+    input(&mut h, Input::Dir(Dir::Down));
+    assert_eq!(h.program().cec_wakes, 1);
+
+    // First input after >= 60 s idle triggers wake; subsequent input does not.
+    h.program_mut().last_input = Instant::now() - (CEC_IDLE_WAKE + Duration::from_secs(1));
+    input(&mut h, Input::Dir(Dir::Up));
+    assert_eq!(h.program().cec_wakes, 2);
+    input(&mut h, Input::Dir(Dir::Down));
+    assert_eq!(h.program().cec_wakes, 2);
+
+    // Home input and controller Guide button both trigger wake (only on press).
+    input(&mut h, Input::Home);
+    assert_eq!(h.program().cec_wakes, 3);
+    press(&mut h, Button::Guide);
+    assert_eq!(h.program().cec_wakes, 4);
+
+    // System resume triggers wake; PrepareForSleep does not.
+    h.program_mut().on_power_event(SessionEvent::PrepareForSleep);
+    assert_eq!(h.program().cec_wakes, 4);
+    h.program_mut().on_power_event(SessionEvent::Resumed);
+    assert_eq!(h.program().cec_wakes, 5);
+
+    // With `cec_wake` disabled, none of the automatic triggers fire.
+    h.program_mut().settings.cec_wake = false;
+    h.send(Msg::Pad(PadEvent::Connected(pad)));
+    h.program_mut().last_input = Instant::now() - (CEC_IDLE_WAKE + Duration::from_secs(1));
+    input(&mut h, Input::Dir(Dir::Down));
+    input(&mut h, Input::Home);
+    press(&mut h, Button::Guide);
+    h.program_mut().on_power_event(SessionEvent::Resumed);
+    assert_eq!(h.program().cec_wakes, 5);
+}
+
+#[test]
+fn mouse_wheel_scrolls_home_shelves_settings_and_menus() {
+    use aizome_kit::layout::Vec2;
+
+    let (dirs, cores) = household("mouse-scroll", |_| {});
+    let mut h = Harness::new(Chanoma::new(config(dirs, cores, ManualClock::at(2026, 10, 31, 17, 0))));
+    let w = h.window();
+    h.resize(w, Size::new(1920.0, 1080.0));
+    until(&mut h, |a| a.scanned);
+    assert_eq!(h.program().screen, Screen::Home);
+    assert_eq!(h.program().focus.row, 0);
+
+    // Scrolling down with a mouse wheel moves down Home shelves until the
+    // bottom shelf (More -> Grown-ups) is focused and visible.
+    let shelves = h.program().home_view().shelves.len();
+    assert!(shelves >= 3);
+    for expected in 1..shelves {
+        h.scroll(w, Point::new(960.0, 540.0), Vec2::new(0.0, aizome_kit::LINE));
+        assert_eq!(h.program().focus.row, expected);
+    }
+    assert_eq!(h.program().home_view().top, shelves - 2, "bottom shelf scrolled into view");
+
+    // Fractional touchpad increments accumulate without jumping early.
+    h.scroll(w, Point::new(960.0, 540.0), Vec2::new(0.0, -15.0));
+    assert_eq!(h.program().focus.row, shelves - 1);
+    h.scroll(w, Point::new(960.0, 540.0), Vec2::new(0.0, -30.0));
+    assert_eq!(h.program().focus.row, shelves - 2);
+
+    // Scroll back up to Watch (row 0, which has multiple tiles) and scroll
+    // horizontally with both native horizontal wheel and Shift+vertical wheel.
+    for _ in 0..(shelves - 2) {
+        h.scroll(w, Point::new(960.0, 540.0), Vec2::new(0.0, -aizome_kit::LINE));
+    }
+    assert_eq!(h.program().focus.row, 0);
+    assert!(h.program().home_view().shelves[0].tiles.len() >= 2);
+    let col_before = h.program().focus.col;
+    h.scroll(w, Point::new(300.0, 280.0), Vec2::new(aizome_kit::LINE, 0.0));
+    assert_eq!(h.program().focus.col, col_before + 1);
+    h.send(Msg::Scroll {
+        pos: Point::new(300.0, 280.0),
+        size: Size::new(1920.0, 1080.0),
+        delta: Vec2::new(0.0, -aizome_kit::LINE),
+        shift: true,
+    });
+    assert_eq!(h.program().focus.col, col_before);
+
+    // Unlock grown-up mode, open Settings, and scroll both sidebar and list.
+    into_settings(&mut h);
+    assert_eq!(h.program().screen, Screen::GrownUps);
+    let sec0 = h.program().grownups.section;
+    // Scroll over the left sidebar (x < LIST_X): moves between sections.
+    h.scroll(w, Point::new(250.0, 500.0), Vec2::new(0.0, aizome_kit::LINE));
+    assert_eq!(h.program().grownups.section, sec0 + 1);
+    assert!(!h.program().grownups.in_list);
+    // Scroll over the right list (x >= LIST_X): focuses and scrolls rows
+    // without bouncing back out to the sidebar when scrolling past the top.
+    h.scroll(w, Point::new(1000.0, 500.0), Vec2::new(0.0, aizome_kit::LINE));
+    assert!(h.program().grownups.in_list);
+    let row_after_down = h.program().grownups.row;
+    h.scroll(w, Point::new(1000.0, 500.0), Vec2::new(0.0, -aizome_kit::LINE * 4.0));
+    assert!(h.program().grownups.in_list, "scrolling up stays in the list");
+    assert!(h.program().grownups.row <= row_after_down);
+
+    // Modal menus also scroll with the wheel.
+    h.program_mut().modal = Some(Modal::Menu {
+        menu: aizome_chanoma::ui::menu::Menu::new(
+            "More time?",
+            &["15 more minutes", "30 more minutes", "An hour more"],
+        ),
+        kind: MenuKind::Time,
+    });
+    h.program_mut().modal_focus = 0;
+    h.scroll(w, Point::new(960.0, 540.0), Vec2::new(0.0, aizome_kit::LINE));
+    assert_eq!(h.program().modal_focus, 1);
+    h.scroll(w, Point::new(960.0, 540.0), Vec2::new(0.0, -aizome_kit::LINE));
+    assert_eq!(h.program().modal_focus, 0);
 }

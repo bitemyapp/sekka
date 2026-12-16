@@ -82,6 +82,16 @@ const BAR_SHOWS_OVER_PAGE: Duration = Duration::from_secs(8);
 /// How long what a look through the folders found stays in the header:
 /// longer than a toast, which may cover it.
 pub const LOOK_SAID: Duration = Duration::from_secs(8);
+/// How long untouched before the next user or controller input wakes the TV
+/// over HDMI-CEC again.
+pub const CEC_IDLE_WAKE: Duration = Duration::from_secs(60);
+const CEC_RETRYING: &str = "Trying HDMI-CEC again…";
+/// One discrete mouse wheel detent (`aizome_kit::LINE`) moves one row or shelf.
+const SCROLL_STEP: f64 = aizome_kit::LINE;
+/// Reset leftover fractional scroll after a brief pause.
+const SCROLL_RESET: Duration = Duration::from_millis(300);
+/// Maximum steps taken from a single scroll event.
+const SCROLL_MAX_STEPS: isize = 12;
 
 /// What menus hear, from a controller or the keyboard.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -114,6 +124,13 @@ pub enum Msg {
     Pad(PadEvent),
     Input(Input),
     Click(Target),
+    /// Mouse wheel or touchpad scroll over the stage or overlay menu.
+    Scroll {
+        pos: Point,
+        size: Size,
+        delta: Vec2,
+        shift: bool,
+    },
     /// The pointer moved over Chanoma: in the bar's band at the top, or
     /// under it.
     Moved {
@@ -196,6 +213,10 @@ pub enum Msg {
     Outputs,
     /// Ask the page what has its keyboard (for Chanoma's).
     AskPage,
+    /// An HDMI-CEC adapter update or TV remote key press, with the worker's number.
+    Cec(u64, crate::cec::Event),
+    /// systemd-logind reported a session or power event (such as resume).
+    Power,
     /// Another launch: come forward.
     Activate,
     Quit,
@@ -365,6 +386,9 @@ pub struct Config {
     /// Open the drives plugged in, as Chanoma starts and as they come
     /// (UDisks), so their folders are there without anyone opening them.
     pub drives: bool,
+    /// Open HDMI-CEC adapters (`/dev/cec*`) and watch systemd-logind for
+    /// system resume (off in headless tests).
+    pub cec: bool,
     /// The TV account's Chanoma (`--tv`, `aizome_sys::tv`): its session is
     /// Chanoma alone, so leaving logs out, kids may too, and a forgotten PIN
     /// is forgotten from a grown-up's own account.
@@ -411,6 +435,7 @@ impl Config {
             },
             mpris: true,
             drives: true,
+            cec: true,
             tv: false,
             after_crash: None,
         }
@@ -547,6 +572,25 @@ pub struct Chanoma {
     pub keyboard_watch: Option<aizome_kit::TimerHandle>,
     /// The drives, opened as they come ([`drives`]).
     pub drives: drives::Drives,
+    /// HDMI-CEC worker thread (`/dev/cec*`), when enabled.
+    pub cec: Option<crate::cec::Cec>,
+    /// Discard messages already in flight when the worker was stopped.
+    cec_session: u64,
+    /// Adapter failures that can be retried from Settings.
+    cec_problems: Vec<String>,
+    /// Currently detected HDMI-CEC adapters.
+    pub cec_adapters: Vec<crate::cec::AdapterInfo>,
+    /// Number of HDMI-CEC wake requests dispatched by Chanoma.
+    pub cec_wakes: u64,
+    /// In `--tv` mode, wake the TV as soon as a CEC adapter becomes ready.
+    pub cec_launch_wake_pending: bool,
+    /// Last user or controller activity, for idle-wake detection.
+    pub last_input: Instant,
+    /// systemd-logind follower (without a sleep delay inhibitor) for resume.
+    pub logind: Option<aizome_sys::power::Logind>,
+    /// Accumulated fractional wheel/touchpad scroll delta between steps.
+    scroll_accum: Vec2,
+    scroll_at: Option<Instant>,
 }
 
 impl Chanoma {
@@ -582,6 +626,7 @@ impl Chanoma {
             Some(what) => Screen::Problem("Chanoma started again".into(), what.clone()),
             None => Screen::Home,
         };
+        let cec_launch_wake_pending = config.tv && settings.cec_enabled;
         Chanoma {
             unreadable,
             unsaved: None,
@@ -664,6 +709,16 @@ impl Chanoma {
             stage_asked: "",
             keyboard_watch: None,
             drives: drives::Drives::load(&config.dirs),
+            cec: None,
+            cec_session: 0,
+            cec_problems: Vec::new(),
+            cec_adapters: Vec::new(),
+            cec_wakes: 0,
+            cec_launch_wake_pending,
+            last_input: Instant::now(),
+            logind: None,
+            scroll_accum: Vec2::ZERO,
+            scroll_at: None,
             config,
         }
     }
@@ -1027,6 +1082,157 @@ impl Chanoma {
         }
     }
 
+    /// Start TV control if the saved preference and launch options allow it.
+    fn start_cec(&mut self, cx: &mut Cx<Msg>) {
+        if !self.config.cec || !self.settings.cec_enabled {
+            return;
+        }
+        let session = self.cec_session;
+        let tx = cx.stream();
+        match crate::cec::Cec::start(PathBuf::from("/dev"), crate::cec::CHANOMA_OSD_NAME, move |e| {
+            tx.send(Msg::Cec(session, e));
+        }) {
+            Ok(cec) => self.cec = Some(cec),
+            Err(e) => {
+                self.show_cec_problems(vec![format!("Couldn't start HDMI-CEC: {e}")], cx);
+                return;
+            }
+        }
+        self.show_cec_problems(Vec::new(), cx);
+        // Watch for system resume without taking a sleep delay inhibitor.
+        let tx = cx.stream();
+        self.logind = Some(aizome_sys::power::Logind::new(aizome_sys::Wake::new(move || {
+            tx.send(Msg::Power);
+        })));
+    }
+
+    fn stop_cec(&mut self) {
+        self.cec_session += 1;
+        self.cec = None;
+        self.logind = None;
+        self.cec_launch_wake_pending = false;
+        self.cec_adapters.clear();
+        self.cec_problems.clear();
+        if self.toast.as_ref().is_some_and(|t| t.1 == ui::Note::Tv) {
+            self.toast = None;
+        }
+    }
+
+    fn show_cec_problems(&mut self, problems: Vec<String>, cx: &mut Cx<Msg>) {
+        let retry = self.toast.as_ref().is_some_and(|t| t.0 == CEC_RETRYING);
+        if !retry && problems == self.cec_problems {
+            return;
+        }
+        self.cec_problems = problems;
+        self.refresh_cec_focus();
+        if !self.cec_problems.is_empty() {
+            let message = if retry {
+                "HDMI-CEC still couldn't connect"
+            } else {
+                "HDMI-CEC needs attention. See Settings › Chanoma"
+            };
+            self.toast_note(ui::Note::Tv, message, cx);
+        } else if self.toast.as_ref().is_some_and(|t| t.1 == ui::Note::Tv) {
+            self.toast = None;
+            self.sync_hud(cx);
+        }
+    }
+
+    /// Whether at least one HDMI-CEC adapter has a valid physical and logical
+    /// address and can transmit.
+    pub fn cec_ready(&self) -> bool {
+        self.cec_adapters.iter().any(crate::cec::AdapterInfo::ready)
+    }
+
+    /// Status summary shown under *Settings › Chanoma › Wake TV with HDMI-CEC*.
+    pub fn cec_status_detail(&self) -> String {
+        if let Some(a) = self.cec_adapters.iter().find(|a| a.ready()) {
+            return format!("Connected via {} ({})", a.label(), a.phys_addr_label());
+        }
+        if !self.cec_problems.is_empty() {
+            return "TV control unavailable. See below to try again.".into();
+        }
+        let Some(a) = self.cec_adapters.first() else {
+            return "No HDMI-CEC adapter detected".into();
+        };
+        if !a.can_transmit {
+            format!("{}: transmit not supported", a.label())
+        } else if a.phys_addr == crate::cec::CEC_PHYS_ADDR_INVALID {
+            format!("{}: waiting for HDMI connection", a.label())
+        } else {
+            format!("{}: claiming CEC address…", a.label())
+        }
+    }
+
+    /// Wake the television over HDMI-CEC if the setting allows it.
+    pub fn maybe_wake_tv(&mut self) {
+        if !self.settings.cec_enabled || !self.settings.cec_wake {
+            return;
+        }
+        self.cec_wakes += 1;
+        if let Some(cec) = &self.cec {
+            cec.wake_tv();
+        }
+    }
+
+    /// Manually wake the television right now from *Settings › Chanoma*,
+    /// regardless of the automatic-wake toggle or cooldown.
+    pub fn wake_tv_now(&mut self, cx: &mut Cx<Msg>) {
+        self.cec_wakes += 1;
+        if let Some(cec) = &self.cec {
+            cec.wake_tv_now();
+        }
+        self.toast_note(ui::Note::Tv, "Asked the TV to wake up", cx);
+    }
+
+    /// Record user or controller input, waking the TV on Home or on the first
+    /// input after [`CEC_IDLE_WAKE`] untouched.
+    pub(crate) fn note_user_input(&mut self, home: bool) {
+        let now = Instant::now();
+        let was_idle = now.saturating_duration_since(self.last_input) >= CEC_IDLE_WAKE;
+        self.last_input = now;
+        if home || was_idle {
+            self.maybe_wake_tv();
+        }
+    }
+
+    /// Handle a systemd-logind session/power event.
+    pub fn on_power_event(&mut self, event: aizome_sys::power::SessionEvent) {
+        if event == aizome_sys::power::SessionEvent::Resumed {
+            self.maybe_wake_tv();
+        }
+    }
+
+    fn power_changed(&mut self) {
+        let events = self.logind.as_ref().map_or_else(Vec::new, aizome_sys::power::Logind::take_events);
+        for event in events {
+            self.on_power_event(event);
+        }
+    }
+
+    fn cec_event(&mut self, event: crate::cec::Event, cx: &mut Cx<Msg>) {
+        match event {
+            crate::cec::Event::Problems(problems) => self.show_cec_problems(problems, cx),
+            crate::cec::Event::Adapters(adapters) => {
+                self.cec_adapters = adapters;
+                self.refresh_cec_focus();
+                if self.cec_launch_wake_pending && self.cec_ready() {
+                    self.cec_launch_wake_pending = false;
+                    self.maybe_wake_tv();
+                }
+            }
+            crate::cec::Event::Input(k) => {
+                let i = crate::cec::to_input(k);
+                self.note_user_input(i == Input::Home);
+                cx.hide_cursor_until_moved();
+                if self.controllers.is_empty() {
+                    self.family = Family::Keyboard;
+                }
+                self.input(i, cx);
+            }
+        }
+    }
+
     // Input.
 
     fn pad(&mut self, e: PadEvent, cx: &mut Cx<Msg>) {
@@ -1062,6 +1268,8 @@ impl Chanoma {
                     self.pairing_controller_ready(&ready, cx);
                 }
                 self.restore_home_marks(&marks);
+                self.last_input = Instant::now();
+                self.maybe_wake_tv();
             }
             PadEvent::Disconnected { id, slot } => {
                 let marks = self.home_marks();
@@ -1104,6 +1312,7 @@ impl Chanoma {
                 if self.setup.as_ref().is_some_and(|s| s.pad == id) && self.modal.is_none() {
                     return;
                 }
+                self.note_user_input(false);
                 self.family = self.family_of(id);
                 self.in_hand = Some(id);
                 // A PIN's arrows are the direction pad's presses, once
@@ -1129,6 +1338,9 @@ impl Chanoma {
                 }
                 if self.setup.as_ref().is_some_and(|s| s.pad == id) && self.modal.is_none() {
                     return;
+                }
+                if pressed {
+                    self.note_user_input(button == Button::Guide);
                 }
                 let family = self.family_of(id);
                 self.family = family;
@@ -1821,6 +2033,158 @@ impl Chanoma {
         }
     }
 
+    /// Scroll shelves, grids, settings lists, folder picker, or modal menus
+    /// with a mouse wheel or touchpad so Chanoma stays fully navigable with
+    /// just a mouse.
+    fn scroll(&mut self, pos: Point, size: Size, delta: Vec2, shift: bool, cx: &mut Cx<Msg>) {
+        // Shift turns a vertical mouse wheel sideways (for horizontal shelves).
+        let (dx, dy) = if shift && delta.x == 0.0 { (delta.y, 0.0) } else { (delta.x, delta.y) };
+        if dx == 0.0 && dy == 0.0 {
+            return;
+        }
+        let now = Instant::now();
+        if self.scroll_at.is_some_and(|t| now.saturating_duration_since(t) >= SCROLL_RESET) {
+            self.scroll_accum = Vec2::ZERO;
+        }
+        if (dx > 0.0 && self.scroll_accum.x < 0.0) || (dx < 0.0 && self.scroll_accum.x > 0.0) {
+            self.scroll_accum.x = 0.0;
+        }
+        if (dy > 0.0 && self.scroll_accum.y < 0.0) || (dy < 0.0 && self.scroll_accum.y > 0.0) {
+            self.scroll_accum.y = 0.0;
+        }
+        self.scroll_accum += Vec2::new(dx, dy);
+        self.scroll_at = Some(now);
+        let take_steps = |acc: &mut f64| -> isize {
+            let raw = (*acc / SCROLL_STEP).trunc() as isize;
+            if raw != 0 {
+                *acc -= raw as f64 * SCROLL_STEP;
+            }
+            raw.clamp(-SCROLL_MAX_STEPS, SCROLL_MAX_STEPS)
+        };
+        let steps_x = take_steps(&mut self.scroll_accum.x);
+        let steps_y = take_steps(&mut self.scroll_accum.y);
+        if steps_x == 0 && steps_y == 0 {
+            return;
+        }
+        self.note_user_input(false);
+        self.touched();
+        if self.site.is_some() {
+            return;
+        }
+        if let Some(modal) = &self.modal {
+            if matches!(modal, Modal::Menu { .. }) && steps_y != 0 {
+                let dir = if steps_y > 0 { Dir::Down } else { Dir::Up };
+                for _ in 0..steps_y.unsigned_abs() {
+                    self.modal_input(Input::Dir(dir), cx);
+                }
+            }
+            return;
+        }
+        let design = ui::Fit::of_size(size).to_design(pos);
+        match self.screen.clone() {
+            Screen::Home if self.splash.is_none() => {
+                if steps_y != 0 {
+                    let dir = if steps_y > 0 { Dir::Down } else { Dir::Up };
+                    for _ in 0..steps_y.unsigned_abs() {
+                        self.home_input(Input::Dir(dir), cx);
+                    }
+                }
+                if steps_x != 0 {
+                    if steps_y == 0
+                        && let Some((row, _)) = self.home_view().hit(self.focus, design)
+                        && row != self.focus.row
+                    {
+                        self.focus.row = row;
+                        self.focus.col = self.home_cols.get(row).copied().unwrap_or(0);
+                        self.clamp_home_focus();
+                    }
+                    let dir = if steps_x > 0 { Dir::Right } else { Dir::Left };
+                    for _ in 0..steps_x.unsigned_abs() {
+                        self.home_input(Input::Dir(dir), cx);
+                    }
+                }
+            }
+            Screen::GrownUps if steps_y != 0 => {
+                let in_side = design.x < ui::settings::LIST_X - 24.0 && self.grownups.sub.is_none();
+                if in_side {
+                    self.grownups.in_list = false;
+                    let dir = if steps_y > 0 { Dir::Down } else { Dir::Up };
+                    for _ in 0..steps_y.unsigned_abs() {
+                        self.grownups_input(Input::Dir(dir), cx);
+                    }
+                } else {
+                    let page = self.grownups_page();
+                    if page.rows.is_empty() {
+                        return;
+                    }
+                    if !self.grownups.in_list {
+                        self.grownups.in_list = true;
+                        self.grownups.row = page.first_row();
+                    }
+                    let down = steps_y > 0;
+                    for _ in 0..steps_y.unsigned_abs() {
+                        self.grownups.row = page.next(self.grownups.row, down);
+                    }
+                    self.grownups.first = page.first_for(self.grownups.row.min(page.rows.len() - 1));
+                    self.focus = self.grownups.focus();
+                }
+            }
+            Screen::Folders if steps_y != 0 => {
+                let in_side = design.x < ui::picker::LIST_X - 24.0;
+                self.picker_scroll(in_side, steps_y, cx);
+            }
+            Screen::Pairing if steps_y != 0 => {
+                let dir = if steps_y > 0 { Dir::Down } else { Dir::Up };
+                for _ in 0..steps_y.unsigned_abs() {
+                    self.pairing_input(Input::Dir(dir), cx);
+                }
+            }
+            Screen::Games => {
+                if steps_y != 0 {
+                    let dir = if steps_y > 0 { Dir::Down } else { Dir::Up };
+                    for _ in 0..steps_y.unsigned_abs() {
+                        self.games_input(Input::Dir(dir), cx);
+                    }
+                }
+                if steps_x != 0 {
+                    let dir = if steps_x > 0 { Dir::Right } else { Dir::Left };
+                    for _ in 0..steps_x.unsigned_abs() {
+                        self.games_input(Input::Dir(dir), cx);
+                    }
+                }
+            }
+            Screen::Episodes(s) => {
+                if steps_y != 0 {
+                    let dir = if steps_y > 0 { Dir::Down } else { Dir::Up };
+                    for _ in 0..steps_y.unsigned_abs() {
+                        self.episodes_input(s, Input::Dir(dir), cx);
+                    }
+                }
+                if steps_x != 0 {
+                    let dir = if steps_x > 0 { Dir::Right } else { Dir::Left };
+                    for _ in 0..steps_x.unsigned_abs() {
+                        self.episodes_input(s, Input::Dir(dir), cx);
+                    }
+                }
+            }
+            Screen::Search if self.search.as_ref().is_some_and(|s| s.keys.is_none()) => {
+                if steps_y != 0 {
+                    let dir = if steps_y > 0 { Dir::Down } else { Dir::Up };
+                    for _ in 0..steps_y.unsigned_abs() {
+                        self.search_input(Input::Dir(dir), cx);
+                    }
+                }
+                if steps_x != 0 {
+                    let dir = if steps_x > 0 { Dir::Right } else { Dir::Left };
+                    for _ in 0..steps_x.unsigned_abs() {
+                        self.search_input(Input::Dir(dir), cx);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
     // What's drawn.
 
     pub fn chrome(&self, hints: Vec<(Button, String)>) -> Chrome {
@@ -2038,6 +2402,9 @@ impl Chanoma {
                     Some((session, revision, modal)) => Msg::PairingClick { session, revision, modal, target },
                     None => Msg::Click(target),
                 }),
+                WEvent::Scroll { pos, delta, mods, .. } => {
+                    Some(Msg::Scroll { pos: *pos, size, delta: *delta, shift: mods.shift() })
+                }
                 // Over a game or a film: the bar comes down.
                 WEvent::PointerMove { pos, .. } if s.view == View::Clear => {
                     Some(Msg::Moved { in_bar: ui::in_top_bar(size, *pos) })
@@ -2213,6 +2580,9 @@ impl Chanoma {
             .on_event(|e, size, s: &Scene| match e {
                 WEvent::Key(k) => Chanoma::key(k).map(Msg::Input),
                 WEvent::PointerDown { pos, .. } => s.hit(size, *pos).map(Msg::Click),
+                WEvent::Scroll { pos, delta, mods, .. } => {
+                    Some(Msg::Scroll { pos: *pos, size, delta: *delta, shift: mods.shift() })
+                }
                 WEvent::PointerMove { pos, .. } => Some(Msg::Moved { in_bar: ui::in_top_bar(size, *pos) }),
                 WEvent::PointerLeave => Some(Msg::Left),
                 _ => None,
@@ -2353,6 +2723,7 @@ impl Program for Chanoma {
         if self.config.drives {
             self.drives.watch(tx.clone());
         }
+        self.start_cec(cx);
         self.outputs_changed(cx);
         self.start_splash(cx);
         if self.config.scan {
@@ -2425,15 +2796,18 @@ impl Chanoma {
                 }
             }
             Msg::Input(i) => {
+                self.note_user_input(i == Input::Home);
                 self.family = Family::Keyboard;
                 self.input(i, cx);
             }
             Msg::Click(t) => {
+                self.note_user_input(matches!(t, Target::Hint(Button::Guide)));
                 if self.pairing.is_none() {
                     self.click(t, cx);
                 }
             }
             Msg::PairingClick { session, revision, modal, target } => {
+                self.note_user_input(matches!(target, Target::Hint(Button::Guide)));
                 // A menu item and a device row can have the same index.
                 if session == self.pairing_session
                     && self.modal.is_some() == modal
@@ -2442,6 +2816,7 @@ impl Chanoma {
                     self.click(target, cx);
                 }
             }
+            Msg::Scroll { pos, size, delta, shift } => self.scroll(pos, size, delta, shift, cx),
             Msg::Moved { in_bar } => self.pointer_moved(in_bar, cx),
             Msg::Left => {
                 if self.screen == Screen::Watching && self.bar_until.take().is_some() {
@@ -2589,6 +2964,12 @@ impl Chanoma {
                 }
             }
             Msg::AskPage => self.ask_page(cx),
+            Msg::Cec(session, e) => {
+                if self.settings.cec_enabled && session == self.cec_session {
+                    self.cec_event(e, cx);
+                }
+            }
+            Msg::Power => self.power_changed(),
             Msg::Activate => cx.activate(self.window),
             Msg::Quit => {
                 self.shutdown();
@@ -2617,6 +2998,7 @@ impl Chanoma {
     }
 
     pub fn shutdown(&mut self) {
+        self.stop_cec();
         self.end_pairing();
         // One still starting may never come back to be stopped.
         match self.game.take() {
@@ -2708,7 +3090,7 @@ mod tests {
     #[test]
     fn nintendos_controllers_say_yes_on_the_right() {
         let dirs = Dirs::under(&std::env::temp_dir().join(format!("chanoma-unit-{}", std::process::id())));
-        let app = Chanoma::new(Config { dirs, scan: false, pads: false, ..Config::standard() });
+        let app = Chanoma::new(Config { dirs, scan: false, pads: false, cec: false, ..Config::standard() });
         assert_eq!(app.ok_button(Family::Xbox), Button::South);
         assert_eq!(app.ok_button(Family::Nintendo), Button::East);
         assert_eq!(app.back_button(Family::Nintendo), Button::South);
@@ -2718,7 +3100,7 @@ mod tests {
     fn box_art_missing_by_the_databases_name_is_asked_for_by_the_files() {
         let dirs = Dirs::under(&std::env::temp_dir().join(format!("chanoma-unit-art-{}", std::process::id())));
         let art = dirs.art();
-        let mut app = Chanoma::new(Config { dirs, scan: false, pads: false, ..Config::standard() });
+        let mut app = Chanoma::new(Config { dirs, scan: false, pads: false, cec: false, ..Config::standard() });
         let g = crate::library::Game {
             key: "dreamcast/Crazy Taxi (USA).chd".into(),
             title: "Crazy Taxi".into(),
@@ -2748,7 +3130,8 @@ mod tests {
         std::fs::create_dir_all(root.join("bios")).unwrap();
         std::fs::write(root.join("bios/scph5501.bin"), b"a console's own").unwrap();
         let dirs = Dirs::under(&root);
-        let mut app = Chanoma::new(Config { dirs: dirs.clone(), scan: false, pads: false, ..Config::standard() });
+        let mut app =
+            Chanoma::new(Config { dirs: dirs.clone(), scan: false, pads: false, cec: false, ..Config::standard() });
         app.settings.folders = vec![games.clone()];
         let g = crate::library::Game {
             key: "psx/Test Quest (USA).cue".into(),

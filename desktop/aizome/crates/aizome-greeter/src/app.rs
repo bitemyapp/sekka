@@ -5,11 +5,13 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use aizome_gamepad::{PadEvent, Pads};
 use aizome_kit::prelude::*;
 use aizome_kit::{Anchors, Image, KeyboardInteractivity, Layer, LayerOptions, Margins, Menu, MenuItem, MenuStyle};
+use aizome_sofa::cec::{self, AdapterInfo as CecAdapterInfo, Cec, Event as CecEvent};
+use aizome_sys::power::{Logind, SessionEvent};
 use aizome_sys::tv::{Auth, TvAccount};
 
 use crate::clock::Now;
@@ -106,6 +108,10 @@ pub enum Msg {
     Pointer,
     /// The TV account's Start (it has nothing to sign in with).
     StartTv,
+    /// An HDMI-CEC adapter update or television remote button press.
+    Cec(CecEvent),
+    /// systemd-logind reported a session or power event (such as resume).
+    PowerEvent,
 }
 
 /// A display's wallpaper: which file, at what size in pixels, and the
@@ -153,6 +159,18 @@ pub struct Greeter {
     /// The game controllers, and what they've brought up.
     pub couch: Couch,
     pads: Option<Pads>,
+    /// HDMI-CEC worker thread (`/dev/cec*`), when enabled.
+    cec: Option<Cec>,
+    /// Currently detected HDMI-CEC adapters.
+    pub cec_adapters: Vec<CecAdapterInfo>,
+    /// Number of HDMI-CEC One Touch Play wakes dispatched by the greeter.
+    pub cec_wakes: u64,
+    /// Wake the TV once an HDMI-CEC adapter becomes ready after startup.
+    pub cec_launch_wake_pending: bool,
+    /// Last user, controller, or TV remote input, for idle-wake detection.
+    pub last_input: Instant,
+    /// systemd-logind follower (without a sleep delay inhibitor) for resume.
+    logind: Option<Logind>,
     /// The TV account's session, whatever's picked: Chanoma alone.
     pub tv_session: Session,
 }
@@ -194,6 +212,7 @@ impl Greeter {
         } else {
             Stage::People
         };
+        let cec_launch_wake_pending = cfg.cec;
         Greeter {
             session_of: state.sessions.clone().into_iter().collect(),
             cfg,
@@ -222,6 +241,12 @@ impl Greeter {
             power_error: None,
             couch: Couch::default(),
             pads: None,
+            cec: None,
+            cec_adapters: Vec::new(),
+            cec_wakes: 0,
+            cec_launch_wake_pending,
+            last_input: Instant::now(),
+            logind: None,
             tv_session,
         }
     }
@@ -347,6 +372,9 @@ impl Greeter {
             if self.demo {
                 log::info!("would start {:?} with {:?}", launch.cmd, launch.env);
             }
+            // Release /dev/cec* before greetd starts the user's session
+            // (such as Chanoma), restoring any prior adapter setup cleanly.
+            self.stop_cec();
             cx.quit();
         }
     }
@@ -566,6 +594,98 @@ impl Greeter {
         }));
     }
 
+    /// Watch `/dev/cec*` adapters to wake the TV and receive TV remote input,
+    /// and watch systemd-logind for system resume (without inhibiting sleep).
+    fn start_cec(&mut self, cx: &mut Cx<Msg>) {
+        if !self.live || self.demo || !self.cfg.cec {
+            return;
+        }
+        let out = cx.stream();
+        match Cec::start(PathBuf::from("/dev"), cec::GREETER_OSD_NAME, move |e| {
+            out.send(Msg::Cec(e));
+        }) {
+            Ok(c) => self.cec = Some(c),
+            Err(e) => {
+                log::warn!("greeter: couldn't start HDMI-CEC: {e}");
+                return;
+            }
+        }
+        let out = cx.stream();
+        self.logind = Some(Logind::new(aizome_sys::Wake::new(move || {
+            out.send(Msg::PowerEvent);
+        })));
+    }
+
+    fn stop_cec(&mut self) {
+        self.cec = None;
+        self.logind = None;
+        self.cec_launch_wake_pending = false;
+        self.cec_adapters.clear();
+    }
+
+    /// Whether at least one HDMI-CEC adapter has valid physical and logical
+    /// addresses and can transmit.
+    pub fn cec_ready(&self) -> bool {
+        self.cec_adapters.iter().any(CecAdapterInfo::ready)
+    }
+
+    /// Ask the television to turn on and switch to this HDMI input over CEC.
+    pub fn maybe_wake_tv(&mut self) {
+        if !self.cfg.cec {
+            return;
+        }
+        self.cec_wakes += 1;
+        if let Some(cec) = &self.cec {
+            cec.wake_tv();
+        }
+    }
+
+    /// Record human input, waking the TV on Home/Guide or on the first input
+    /// after [`cec::IDLE_WAKE`] untouched.
+    pub(crate) fn note_user_input(&mut self, home: bool) {
+        let now = Instant::now();
+        let was_idle = now.saturating_duration_since(self.last_input) >= cec::IDLE_WAKE;
+        self.last_input = now;
+        if home || was_idle {
+            self.maybe_wake_tv();
+        }
+    }
+
+    /// Handle a systemd-logind session/power event.
+    pub fn on_power_event(&mut self, event: SessionEvent) {
+        if event == SessionEvent::Resumed {
+            self.maybe_wake_tv();
+        }
+    }
+
+    fn power_changed(&mut self) {
+        let events = self.logind.as_ref().map_or_else(Vec::new, Logind::take_events);
+        for event in events {
+            self.on_power_event(event);
+        }
+    }
+
+    fn cec_event(&mut self, event: CecEvent, cx: &mut Cx<Msg>) {
+        match event {
+            CecEvent::Adapters(adapters) => {
+                self.cec_adapters = adapters;
+                if self.cec_launch_wake_pending && self.cec_ready() {
+                    self.cec_launch_wake_pending = false;
+                    self.maybe_wake_tv();
+                }
+            }
+            CecEvent::Problems(problems) => {
+                for p in problems {
+                    log::warn!("greeter: HDMI-CEC: {p}");
+                }
+            }
+            CecEvent::Input(key) => {
+                self.note_user_input(key == cec::RemoteKey::Home);
+                self.remote(key, cx);
+            }
+        }
+    }
+
     fn start_greetd(&mut self, cx: &mut Cx<Msg>) {
         if !self.live {
             return;
@@ -621,6 +741,7 @@ impl Program for Greeter {
         cx.set_appearance(aizome_kit::theme::Appearance::default());
         self.start_greetd(cx);
         self.start_pads(cx);
+        self.start_cec(cx);
         self.sync_windows(cx);
         self.load_avatars(cx);
         if self.stage == Stage::Password && self.tv_auth() == Some(Auth::None) {
@@ -668,13 +789,20 @@ impl Program for Greeter {
                 | Msg::Pointer
                 | Msg::StartTv
         ) {
+            self.note_user_input(false);
             self.leave_couch();
         }
         match msg {
             Msg::Nothing => {}
             Msg::Pad(e) => self.pad(e, cx),
-            Msg::Sofa(t) => self.sofa_click(t, cx),
+            Msg::Cec(e) => self.cec_event(e, cx),
+            Msg::PowerEvent => self.power_changed(),
+            Msg::Sofa(t) => {
+                self.note_user_input(false);
+                self.sofa_click(t, cx);
+            }
             Msg::Help => {
+                self.note_user_input(false);
                 self.couch.power = None;
                 self.couch.help = !self.couch.help;
             }
@@ -686,6 +814,7 @@ impl Program for Greeter {
                 self.login.lost(&why);
                 if self.live && !self.demo {
                     // greetd starts the greeter again.
+                    self.stop_cec();
                     cx.quit();
                 }
             }

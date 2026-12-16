@@ -22,6 +22,7 @@
 
 use aizome_gamepad::{Button, Confirm, Dir, Family, PadEvent, PadInfo};
 use aizome_kit::prelude::*;
+use aizome_sofa::cec::RemoteKey;
 use aizome_sofa::keyboard::{Action, Edit, Field, Keyboard, Typed};
 use aizome_sofa::pinpad::{Chorded, Chords};
 use aizome_sys::tv::Auth;
@@ -130,6 +131,8 @@ impl Greeter {
                 self.couch.pads.retain(|p| p.id != info.id);
                 self.couch.pads.push(info);
                 self.couch.pads.sort_by_key(|p| p.slot);
+                self.last_input = std::time::Instant::now();
+                self.maybe_wake_tv();
             }
             PadEvent::Disconnected { id, .. } => {
                 self.couch.pads.retain(|p| p.id != id);
@@ -145,6 +148,7 @@ impl Greeter {
             }
             PadEvent::Raw { .. } => {}
             PadEvent::Nav { id, dir, .. } => {
+                self.note_user_input(false);
                 self.couch.in_hand = Some(id);
                 if std::mem::take(&mut self.couch.swallow_nav) || self.wake(cx) {
                     return;
@@ -157,6 +161,9 @@ impl Greeter {
                 self.nav(dir, cx);
             }
             PadEvent::Button { id, button, pressed, .. } => {
+                if pressed {
+                    self.note_user_input(button == Button::Guide);
+                }
                 self.couch.in_hand = Some(id);
                 if pressed {
                     self.couch.swallow_nav = false;
@@ -184,6 +191,85 @@ impl Greeter {
                 }
                 self.button(button, cx);
             }
+        }
+    }
+
+    /// A television remote press over HDMI-CEC: activates the sofa UI if not
+    /// already showing and immediately acts on navigation, selection, and
+    /// digits so the login screen works from a TV remote alone.
+    pub fn remote(&mut self, key: RemoteKey, cx: &mut Cx<Msg>) {
+        let was_inactive = !self.couch.active;
+        if was_inactive {
+            log::info!("greeter: television remote input");
+            cx.hide_cursor_until_moved();
+            self.couch.active = true;
+            self.couch.spot = self.main_spot();
+            if key == RemoteKey::Back {
+                self.go_back(cx);
+                return;
+            }
+            self.bring_up_typing(cx);
+            // When pressing OK just opened the keyboard or PIN pad for a
+            // password/PIN stage, don't immediately press its first key or
+            // submit an empty PIN.
+            if key == RemoteKey::Ok && (self.couch.keys.is_some() || self.couch.pin) {
+                return;
+            }
+        }
+        if key == RemoteKey::Home {
+            self.button(Button::Guide, cx);
+            return;
+        }
+        if self.couch.pin {
+            match key {
+                RemoteKey::Digit(d) => {
+                    if let Some(b) = aizome_sofa::pinpad::button_of(d) {
+                        self.pin_press(b, cx);
+                    }
+                }
+                RemoteKey::Dir(Dir::Up) => self.pin_press(Button::Up, cx),
+                RemoteKey::Dir(Dir::Down) => self.pin_press(Button::Down, cx),
+                RemoteKey::Dir(Dir::Left) => self.pin_press(Button::Left, cx),
+                RemoteKey::Dir(Dir::Right) => self.pin_press(Button::Right, cx),
+                RemoteKey::Prev => self.pin_press(Button::L1, cx),
+                RemoteKey::Next => self.pin_press(Button::R1, cx),
+                RemoteKey::Space => self.pin_press(Button::West, cx),
+                RemoteKey::Erase => self.erase(),
+                RemoteKey::Ok => self.button(self.couch.ok(), cx),
+                RemoteKey::Back => self.button(self.couch.back(), cx),
+                RemoteKey::Home => unreachable!(),
+            }
+            return;
+        }
+        match key {
+            RemoteKey::Dir(dir) => self.nav(dir, cx),
+            RemoteKey::Ok | RemoteKey::Space => self.button(self.couch.ok(), cx),
+            RemoteKey::Back => self.button(self.couch.back(), cx),
+            RemoteKey::Erase => {
+                if self.couch.keys.is_some() || matches!(self.stage, Stage::Password | Stage::Name) {
+                    self.typed(Typed::Edit(Edit::Backspace), cx);
+                } else {
+                    self.button(self.couch.back(), cx);
+                }
+            }
+            RemoteKey::Digit(d) => {
+                if self.couch.keys.is_some()
+                    || (matches!(self.stage, Stage::Password | Stage::Name) && !self.tv_start())
+                {
+                    self.typed(Typed::Text(d.to_string()), cx);
+                }
+            }
+            RemoteKey::Prev => match self.couch.spot {
+                Spot::People if self.couch.power.is_none() && !self.couch.help => self.previous_person(),
+                Spot::Session if self.couch.power.is_none() && !self.couch.help => self.step_session(false),
+                _ => self.nav(Dir::Left, cx),
+            },
+            RemoteKey::Next => match self.couch.spot {
+                Spot::People if self.couch.power.is_none() && !self.couch.help => self.next_person(),
+                Spot::Session if self.couch.power.is_none() && !self.couch.help => self.step_session(true),
+                _ => self.nav(Dir::Right, cx),
+            },
+            RemoteKey::Home => unreachable!(),
         }
     }
 

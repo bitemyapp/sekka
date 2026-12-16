@@ -527,6 +527,8 @@ pub enum Note {
     Outside,
     /// A drive that couldn't be opened.
     Drive,
+    /// Television / HDMI-CEC status.
+    Tv,
 }
 
 /// A note at the top, over whatever shows: a floating panel with a rail
@@ -542,6 +544,7 @@ pub fn toast(c: &mut Canvas, theme: &Theme, t: &str, note: Note) {
         Note::Home => (Icon::House, theme.text2()),
         Note::Outside => (Icon::Shield, theme.text2()),
         Note::Drive => (Icon::HardDrive, theme.role(Role::Warning)),
+        Note::Tv => (Icon::Tv, theme.text2()),
     };
     // As wide as it says, but never past the margins: a long one is cut.
     let chrome_w = RAIL + 32.0 + 36.0 + 20.0 + 40.0;
