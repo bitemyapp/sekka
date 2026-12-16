@@ -198,6 +198,10 @@ with subtest("the controller types Alice's password on the on-screen keyboard"):
     machine.screenshot("tv-greeter-keyboard")
     pad("tap start")
     until("Alice's desktop", lambda: machine.execute("pgrep -u alice -x aizome")[0] == 0)
+    # Alice is a regular (non-wheel) user: polkit must not auto-authorize
+    # Chanoma's scoped system update helper for her.
+    alice_pid = machine.succeed("pgrep -u alice -x aizome | head -n1").strip()
+    machine.fail(f"pkcheck -a org.aizome.Chanoma.update-system -p {alice_pid}")
     until(
         "Alice's login starting what every account's does",
         lambda: user_units("alice", "is-active desktop-errand.service") == "active",
@@ -239,6 +243,29 @@ with subtest("the TV account's session is Chanoma alone"):
     )
     time.sleep(2)
     machine.screenshot("tv-chanoma-welcome")
+
+with subtest("the TV account can authorize only Chanoma's scoped system update action"):
+    policy = machine.succeed("cat /run/current-system/sw/share/polkit-1/actions/org.aizome.Chanoma.Update.policy")
+    assert "org.aizome.Chanoma.update-system" in policy, policy
+    m = re.search(r'<annotate key="org\.freedesktop\.policykit\.exec\.path">([^<]+)</annotate>', policy)
+    assert m is not None, policy
+    helper = m.group(1).strip()
+    assert helper.startswith("/nix/store/") and helper.endswith("/libexec/aizome-chanoma-update"), helper
+    machine.succeed(f"test -x {shlex.quote(helper)}")
+    # Active local TV kiosk session is authorized for Chanoma's zero-arg
+    # update action, and NEVER for admin actions like TV account management
+    # or full Yukimi change-system.
+    chanoma_pid = machine.succeed("pgrep -u tv -f aizome-chanoma | head -n1").strip()
+    machine.succeed(f"pkcheck -a org.aizome.Chanoma.update-system -p {chanoma_pid}")
+    machine.fail(f"pkcheck -a org.aizome.Settei.tv-account -p {chanoma_pid}")
+    machine.fail(f"pkcheck -a io.github.bitemyapp.Yukimi.change-system -p {chanoma_pid}")
+    # Non-session processes running as tv (e.g. background/inactive) are NOT
+    # auto-authorized by polkit.
+    machine.fail("runuser -u tv -- sh -c 'pkcheck -a org.aizome.Chanoma.update-system -p $$'")
+    # The helper itself refuses non-root execution and all untrusted arguments.
+    machine.fail(f"runuser -u tv -- {shlex.quote(helper)}")
+    machine.fail(f"{shlex.quote(helper)} --packages htop")
+    machine.fail(f"{shlex.quote(helper)} --follow sekka=main")
 
 with subtest("the controller sets Chanoma up, and it's kids' mode"):
     pad("tap south")

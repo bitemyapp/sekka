@@ -91,6 +91,9 @@ dependencies = [
  "serde_json",
  "sha2",
  "ureq",
+ "yukimi-config",
+ "yukimi-store",
+ "yukimi-system",
  "zbus",
 ]
 

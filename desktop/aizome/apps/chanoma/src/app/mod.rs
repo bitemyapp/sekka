@@ -24,6 +24,7 @@ pub mod splash;
 pub mod state;
 pub mod time;
 pub mod typing;
+pub mod updates;
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -187,6 +188,12 @@ pub enum Msg {
     Outputs,
     /// Ask the page what has its keyboard (for Chanoma's).
     AskPage,
+    /// Upstream check for system updates finished.
+    UpdateChecked(u64, Result<crate::updates::CheckSummary, String>),
+    /// Live progress or completion event from the system updater.
+    UpdateEvent(u64, crate::updates::UpdateEvent),
+    /// Result of asking systemd-logind to restart the computer.
+    RebootDone(Result<(), String>),
     /// Another launch: come forward.
     Activate,
     Quit,
@@ -218,6 +225,8 @@ pub enum Screen {
     Search,
     /// Signing in with the computer's account, the PIN forgotten.
     Reset,
+    /// Downloading and installing a system update (grown-ups only).
+    Updating,
     /// Something went wrong: what.
     Problem(String, String),
 }
@@ -265,7 +274,15 @@ impl Modal {
         match self {
             Modal::Pin { pin, after } => pin.new || *after == AfterPin::NewPin,
             Modal::Menu { kind, .. } => {
-                matches!(kind, MenuKind::Time | MenuKind::Remove(_) | MenuKind::BluetoothDevice | MenuKind::SetupPause)
+                matches!(
+                    kind,
+                    MenuKind::Time
+                        | MenuKind::Remove(_)
+                        | MenuKind::BluetoothDevice
+                        | MenuKind::SetupPause
+                        | MenuKind::UpdateSystem
+                        | MenuKind::Restart
+                )
             }
         }
     }
@@ -292,6 +309,10 @@ pub enum MenuKind {
     BluetoothDevice,
     /// Idle pause while remapping a controller's buttons (cancel, skip, or keep waiting).
     SetupPause,
+    /// Confirm starting a system update from grown-up settings.
+    UpdateSystem,
+    /// Confirm restarting the computer to finish a prepared system update.
+    Restart,
     /// A game is taking a long time to start: stop it, or keep waiting.
     Slow,
 }
@@ -344,6 +365,8 @@ pub struct Config {
     /// and what checks its password, for a forgotten PIN.
     pub account: (String, String),
     pub authenticator: std::sync::Arc<dyn aizome_sys::pam::Authenticator>,
+    /// System update checks, scoped root updates, and logind reboot.
+    pub updater: std::sync::Arc<dyn crate::updates::Backend>,
     /// Clocks count 24 hours, as the menu bar's does unless it's set to
     /// twelve.
     pub h24: bool,
@@ -389,6 +412,7 @@ impl Config {
             signals: false,
             account: aizome_sys::pam::current_user(),
             authenticator: std::sync::Arc::new(aizome_sys::pam::Pam::new("aizome")),
+            updater: std::sync::Arc::new(crate::updates::SystemBackend::new()),
             h24: aizome_config::Settings::load_or_default().menubar_settings().clock == aizome_config::ClockFormat::H24,
             home: std::env::var_os("HOME").map_or_else(|| PathBuf::from("/"), PathBuf::from),
             mounts: {
@@ -538,6 +562,8 @@ pub struct Chanoma {
     pub keyboard_watch: Option<aizome_kit::TimerHandle>,
     /// The drives, opened as they come ([`drives`]).
     pub drives: drives::Drives,
+    /// System updates state for grown-up settings.
+    pub updates: updates::UpdatesState,
 }
 
 impl Chanoma {
@@ -655,6 +681,7 @@ impl Chanoma {
             stage_asked: "",
             keyboard_watch: None,
             drives: drives::Drives::load(&config.dirs),
+            updates: updates::UpdatesState::default(),
             config,
         }
     }
@@ -828,8 +855,13 @@ impl Chanoma {
         {
             self.go(Screen::Home, cx);
         }
-        if matches!(self.screen, Screen::GrownUps | Screen::Pairing | Screen::SetUpPad | Screen::Folders) {
+        if matches!(
+            self.screen,
+            Screen::GrownUps | Screen::Pairing | Screen::SetUpPad | Screen::Folders | Screen::Updating
+        ) && !self.updating()
+        {
             self.picker = None;
+            self.updates.job = None;
             self.leave_grownups(cx);
             self.go(Screen::Home, cx);
         }
@@ -1220,6 +1252,7 @@ impl Chanoma {
             Screen::Folders => self.picker_input(i, cx),
             Screen::Search => self.search_input(i, cx),
             Screen::Reset => self.reset_input(i, cx),
+            Screen::Updating => self.updating_input(i, cx),
             // The settings can't be read: the one way on is a grown-up's
             // sign-in (on the TV account, from their own account instead).
             Screen::Problem(..) if self.unreadable => {
@@ -1243,6 +1276,19 @@ impl Chanoma {
             Screen::Film => self.open_menu(MenuKind::Film, cx),
             Screen::SetUpPad => self.cancel_setup(cx),
             Screen::Pairing => self.stop_pairing(cx),
+            Screen::Updating => {
+                if self.updates.committing() {
+                    self.toast_note(ui::Note::Outside, "Finishing the update — don't turn off the TV", cx);
+                } else if self.updates.stopping() {
+                    self.toast_note(ui::Note::Outside, "Stopping the update…", cx);
+                } else if self.updates.running() {
+                    self.toast_note(ui::Note::Outside, "Choose Stop to cancel the update", cx);
+                } else {
+                    self.updates.job = None;
+                    self.leave_grownups(cx);
+                    self.go(Screen::Home, cx);
+                }
+            }
             Screen::GrownUps | Screen::Folders => {
                 self.picker = None;
                 self.leave_grownups(cx);
@@ -1318,6 +1364,11 @@ impl Chanoma {
                 let (title, subtitle, items) = self.setup_pause_menu();
                 Menu::new(title, &items).with_subtitle(subtitle)
             }
+            MenuKind::UpdateSystem => Menu::new("Update the system?", &["Update now", "Cancel"])
+                .with_subtitle("Downloads and applies system updates. Nothing restarts on its own."),
+            // Not now comes first so an extra tap never reboots the TV unexpectedly.
+            MenuKind::Restart => Menu::new("Restart the computer?", &["Not now", "Restart now"])
+                .with_subtitle("Finishes applying the prepared system update"),
             // A start this long is more likely stuck than slow: stopping
             // comes first. The game's name beside, where it fits.
             MenuKind::Slow => {
@@ -1389,8 +1440,15 @@ impl Chanoma {
     fn menu_chosen(&mut self, kind: MenuKind, choice: usize, cx: &mut Cx<Msg>) {
         // A grown-up's menu answers to a grown-up only, however it came to
         // be showing.
-        if matches!(kind, MenuKind::Time | MenuKind::Remove(_) | MenuKind::BluetoothDevice | MenuKind::SetupPause)
-            && !self.is_grownup()
+        if matches!(
+            kind,
+            MenuKind::Time
+                | MenuKind::Remove(_)
+                | MenuKind::BluetoothDevice
+                | MenuKind::SetupPause
+                | MenuKind::UpdateSystem
+                | MenuKind::Restart
+        ) && !self.is_grownup()
         {
             return self.close_modal(cx);
         }
@@ -1423,6 +1481,20 @@ impl Chanoma {
             (MenuKind::SetupPause, c) => {
                 self.close_modal(cx);
                 self.setup_pause_chosen(c, cx);
+            }
+            (MenuKind::UpdateSystem, 0) => {
+                self.close_modal(cx);
+                self.start_system_update(cx);
+            }
+            (MenuKind::UpdateSystem, _) => {
+                self.close_modal(cx);
+            }
+            (MenuKind::Restart, 1) => {
+                self.close_modal(cx);
+                self.reboot_system(cx);
+            }
+            (MenuKind::Restart, _) => {
+                self.close_modal(cx);
             }
             (MenuKind::Slow, 0) => {
                 self.modal = None;
@@ -2169,6 +2241,12 @@ impl Chanoma {
                 ch.banner = None;
                 self.stage(self.scene(View::Message(m), Some(ch)))
             }
+            Screen::Updating => {
+                let m = self.updating_message();
+                let mut ch = self.chrome_titled(self.updating_hints());
+                ch.banner = None;
+                self.stage(self.scene(View::Message(m), Some(ch)))
+            }
             Screen::Problem(title, body) => {
                 // Settings that can't be read: the way on is to sign in,
                 // and on the TV account there's none from here.
@@ -2549,6 +2627,9 @@ impl Chanoma {
                 }
             }
             Msg::AskPage => self.ask_page(cx),
+            Msg::UpdateChecked(generation, result) => self.update_checked(generation, result),
+            Msg::UpdateEvent(id, event) => self.update_event(id, event, cx),
+            Msg::RebootDone(result) => self.reboot_done(result, cx),
             Msg::Activate => cx.activate(self.window),
             Msg::Quit => {
                 self.shutdown();

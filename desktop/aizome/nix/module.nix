@@ -480,6 +480,26 @@ in
           can be read from a grown-up's account without unplugging it.
         '';
       };
+      allowSystemUpdates = lib.mkOption {
+        type = lib.types.bool;
+        default = true;
+        description = ''
+          Let a local active TV account (`aizome-tv-kiosk`) or administrator
+          (`wheel`) run Chanoma's scoped system update helper
+          (`org.aizome.Chanoma.update-system`) without an administrator
+          password prompt, so grown-ups can keep a couch HTPC patched from
+          Chanoma's Settings using only a game controller.
+
+          The helper accepts no untrusted arguments, verifies root ownership
+          of `/etc/nixos` and `/etc/yukimi/system.json`, and delegates only
+          the fixed automatic-mode update transaction (`--sekka`,
+          `--update`, or `--channels`, always with `--mode auto`) to
+          `yukimi-helper`. It never grants `sudo`, package installation,
+          branch switching, configuration editing, or generation deletion.
+          Set to `false` to require administrator authentication for all
+          updates from Chanoma.
+        '';
+      };
       autostart = lib.mkOption {
         type = lib.types.bool;
         default = false;
@@ -1054,6 +1074,18 @@ in
           if (subject.local && subject.active && subject.isInGroup("wheel") &&
               (settings.indexOf(action.id) >= 0 ||
                action.id.indexOf("org.freedesktop.NetworkManager.") == 0)) {
+            return polkit.Result.YES;
+          }
+        });
+      ''
+      + lib.optionalString (cfg.chanoma.enable && cfg.chanoma.allowSystemUpdates) ''
+        // Grown-ups in Chanoma on a local active TV kiosk or wheel session
+        // can run the zero-argument scoped system update helper without a
+        // keyboard password prompt (programs.aizome.chanoma.allowSystemUpdates).
+        polkit.addRule(function (action, subject) {
+          if (action.id == "org.aizome.Chanoma.update-system" &&
+              subject.local && subject.active &&
+              (subject.isInGroup("aizome-tv-kiosk") || subject.isInGroup("wheel"))) {
             return polkit.Result.YES;
           }
         });

@@ -15,6 +15,12 @@ path = "src/lib.rs"
 name = "aizome-chanoma"
 path = "src/main.rs"
 
+# Scoped system updater for grown-up profiles, run as root through pkexec
+# under org.aizome.Chanoma.update-system (src/bin/update.rs).
+[[bin]]
+name = "aizome-chanoma-update"
+path = "src/bin/update.rs"
+
 [dependencies]
 aizome-kit.workspace = true
 # The mark, and the clock as the menu bar sets it.
@@ -35,6 +41,11 @@ aizome-mpris = { path = "../../crates/aizome-mpris" }
 # Finding games in big collections and on drives: the files index the apps
 # share, which reads again only folders that changed.
 aizome-index = { path = "../../crates/aizome-index" }
+# System update checks, completion state, and Yukimi progress parsing (shared
+# with aizome-yukimi; yukimi-store keeps bundled SQLite matching aizome-index).
+yukimi-config = { path = "../../../../apps/yukimi/crates/yukimi-config" }
+yukimi-store = { path = "../../../../apps/yukimi/crates/yukimi-store", features = ["bundled"] }
+yukimi-system = { path = "../../../../apps/yukimi/crates/yukimi-system" }
 serde.workspace = true
 serde_json.workspace = true
 log.workspace = true

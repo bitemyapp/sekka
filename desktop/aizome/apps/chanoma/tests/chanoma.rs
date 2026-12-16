@@ -301,6 +301,7 @@ fn config(dirs: Dirs, cores: PathBuf, clock: ManualClock) -> Config {
         signals: false,
         account: ("ann".into(), "Ann".into()),
         authenticator: std::sync::Arc::new(aizome_sys::pam::Fixed("hunter2".into())),
+        updater: std::sync::Arc::new(aizome_chanoma::updates::SystemBackend::new()),
         h24: true,
         // Beside the cores: a home and a folder drives appear in, for the
         // folder picker.
@@ -3840,4 +3841,309 @@ fn a_lock_kept_from_a_clock_that_ran_ahead_lasts_no_longer_than_the_longest() {
     assert_eq!(h.program().lockout.wait(now), Some(MAX_LOCK_SECS));
     let saved: Lockout = aizome_chanoma::store::read(&dirs.state.join("lockout.json"));
     assert_eq!((saved.failures, saved.until), (3, now + MAX_LOCK_SECS));
+}
+
+#[derive(Clone)]
+enum FakeUpdateRun {
+    /// Emit progress snapshots, wait on a gate, then finish with `outcome`.
+    Gated {
+        release: Arc<AtomicBool>,
+        commit: Arc<AtomicBool>,
+        stop_seen: Arc<AtomicBool>,
+        outcome: Result<aizome_chanoma::updates::UpdateDone, String>,
+    },
+    AuthFailed(aizome_chanoma::updates::AuthorizationFailure),
+}
+
+struct FakeUpdater {
+    status: Mutex<aizome_chanoma::updates::StatusSnapshot>,
+    check_result: Mutex<Result<aizome_chanoma::updates::CheckSummary, String>>,
+    run_mode: Mutex<FakeUpdateRun>,
+    run_count: AtomicU32,
+    reboot_count: AtomicU32,
+    reboot_result: Mutex<Result<(), String>>,
+}
+
+impl FakeUpdater {
+    fn sekka(available: usize, run_mode: FakeUpdateRun) -> Arc<Self> {
+        use aizome_chanoma::updates::{CheckSummary, SourceKind, StatusSnapshot};
+        Arc::new(Self {
+            status: Mutex::new(StatusSnapshot {
+                source: SourceKind::Sekka { branch: "nightly".into(), migrating: false },
+                helper_available: true,
+                completion: yukimi_system::completion::Completion::default(),
+                chanoma_restart_needed: false,
+            }),
+            check_result: Mutex::new(Ok(CheckSummary {
+                when: 1_800_000_000,
+                of: "sekka".into(),
+                available,
+                updated_names: if available > 0 { vec!["Sekka".into()] } else { Vec::new() },
+                older: Vec::new(),
+                failures: Vec::new(),
+            })),
+            run_mode: Mutex::new(run_mode),
+            run_count: AtomicU32::new(0),
+            reboot_count: AtomicU32::new(0),
+            reboot_result: Mutex::new(Ok(())),
+        })
+    }
+}
+
+impl aizome_chanoma::updates::Backend for FakeUpdater {
+    fn inspect(&self) -> aizome_chanoma::updates::StatusSnapshot {
+        self.status.lock().unwrap().clone()
+    }
+
+    fn check(&self, _cache_dir: &Path) -> Result<aizome_chanoma::updates::CheckSummary, String> {
+        self.check_result.lock().unwrap().clone()
+    }
+
+    fn run_update(
+        &self,
+        stop: yukimi_system::nix::Stop,
+        send: Box<dyn Fn(aizome_chanoma::updates::UpdateEvent) + Send>,
+    ) {
+        use aizome_chanoma::updates::{ProgressSnapshot, UpdateEvent};
+        self.run_count.fetch_add(1, Ordering::SeqCst);
+        let mode = self.run_mode.lock().unwrap().clone();
+        send(UpdateEvent::Started);
+        match mode {
+            FakeUpdateRun::AuthFailed(f) => send(UpdateEvent::AuthorizationFailed(f)),
+            FakeUpdateRun::Gated { release, commit, stop_seen, outcome } => {
+                send(UpdateEvent::Progress(ProgressSnapshot {
+                    current: Some("Downloading sekka".into()),
+                    summary: "Downloaded 1 of 4 (120 MB of 480 MB)".into(),
+                    fraction: Some(0.25),
+                    lines: vec!["fetching Git repository 'https://github.com/bitemyapp/sekka'".into()],
+                    committing: false,
+                }));
+                let mut committed = false;
+                while !release.load(Ordering::SeqCst) {
+                    if stop.requested() {
+                        stop_seen.store(true, Ordering::SeqCst);
+                        send(UpdateEvent::Done(Err("Stopped".into())));
+                        return;
+                    }
+                    if commit.load(Ordering::SeqCst) && !committed {
+                        committed = true;
+                        send(UpdateEvent::Progress(ProgressSnapshot {
+                            current: Some("Setting it up for the next start".into()),
+                            summary: String::new(),
+                            fraction: Some(0.95),
+                            lines: Vec::new(),
+                            committing: true,
+                        }));
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                if let Ok(done) = &outcome {
+                    let mut st = self.status.lock().unwrap();
+                    st.completion = done.completion.clone();
+                    st.chanoma_restart_needed = done.chanoma_restart_needed;
+                }
+                send(UpdateEvent::Done(outcome));
+            }
+        }
+    }
+
+    fn reboot(&self) -> Result<(), String> {
+        self.reboot_count.fetch_add(1, Ordering::SeqCst);
+        self.reboot_result.lock().unwrap().clone()
+    }
+}
+
+#[test]
+fn grown_ups_can_check_and_install_system_updates_with_a_controller() {
+    use aizome_chanoma::app::grownups::{CHANOMA, Sub};
+    use aizome_chanoma::updates::UpdateDone;
+    use yukimi_system::completion::{Action, Completion};
+
+    let release = Arc::new(AtomicBool::new(false));
+    let commit = Arc::new(AtomicBool::new(false));
+    let stop_seen = Arc::new(AtomicBool::new(false));
+    let updater = FakeUpdater::sekka(
+        1,
+        FakeUpdateRun::Gated {
+            release: release.clone(),
+            commit: commit.clone(),
+            stop_seen: stop_seen.clone(),
+            outcome: Ok(UpdateDone {
+                completion: Completion::new(Action::Reboot, "The kernel changed."),
+                chanoma_restart_needed: false,
+            }),
+        },
+    );
+
+    let (dirs, cores) = household("updates-flow", |_| {});
+    let clock = ManualClock::at(2026, 10, 31, 17, 0);
+    let mut cfg = config(dirs, cores, clock);
+    cfg.tv = true;
+    cfg.updater = updater.clone();
+    let mut h = harness(cfg);
+
+    // Kids' mode has no direct access to Settings or system updates.
+    assert!(!h.program().is_grownup());
+    assert_eq!(h.program().screen, Screen::Home);
+
+    // Grown-up unlocks with PIN and navigates to Chanoma › System updates.
+    into_settings(&mut h);
+    to_section(&mut h, CHANOMA);
+    to_row(&mut h, "System updates");
+    input(&mut h, Input::Ok);
+    assert_eq!(h.program().grownups.sub, Some(Sub::Updates));
+
+    // Automatic check finds the Sekka update and focuses "Update system".
+    until(&mut h, |a| !a.updates.checking && a.updates.check.is_some());
+    let rows = h.program().grownups_page().rows;
+    assert!(rows.iter().any(|r| r.label == "System update available"));
+    assert_eq!(rows[h.program().grownups.row].label, "Update system");
+
+    // Pressing Ok opens confirmation modal; Cancel leaves updater untouched.
+    input(&mut h, Input::Ok);
+    assert!(matches!(h.program().modal, Some(Modal::Menu { kind: MenuKind::UpdateSystem, .. })));
+    input(&mut h, Input::Dir(Dir::Down));
+    input(&mut h, Input::Ok);
+    assert!(h.program().modal.is_none());
+    assert_eq!(updater.run_count.load(Ordering::SeqCst), 0);
+
+    // Confirming "Update now" transitions to Screen::Updating and streams progress.
+    input(&mut h, Input::Ok);
+    assert!(matches!(h.program().modal, Some(Modal::Menu { kind: MenuKind::UpdateSystem, .. })));
+    input(&mut h, Input::Ok);
+    assert_eq!(h.program().screen, Screen::Updating);
+    until(&mut h, |a| a.updating_message().progress.as_ref().and_then(|p| p.permille) == Some(250));
+    assert_eq!(h.program().updating_message().actions, vec!["Stop"]);
+
+    // Accidental Back or Home while updating does not abort or leave the screen.
+    input(&mut h, Input::Back);
+    assert_eq!(h.program().screen, Screen::Updating);
+    assert!(!stop_seen.load(Ordering::SeqCst));
+    input(&mut h, Input::Home);
+    assert_eq!(h.program().screen, Screen::Updating);
+    assert!(!stop_seen.load(Ordering::SeqCst));
+
+    // Grown-up mode does NOT auto-relock while a system update is running.
+    h.program_mut().grownup = Some(Instant::now() - Duration::from_secs(16 * 60));
+    h.send(Msg::Tick);
+    assert!(h.program().is_grownup(), "update keeps grown-up mode unlocked while running");
+    assert_eq!(h.program().screen, Screen::Updating);
+
+    // Once committed, Stop is no longer offered.
+    commit.store(true, Ordering::SeqCst);
+    until(&mut h, |a| a.updates.committing());
+    assert!(h.program().updating_message().actions.is_empty());
+
+    // Completion needing a reboot offers Restart now and Later.
+    release.store(true, Ordering::SeqCst);
+    until(&mut h, |a| !a.updates.running());
+    let msg = h.program().updating_message();
+    assert_eq!(msg.title, "Restart to finish updating");
+    assert_eq!(msg.actions, vec!["Restart now", "Later"]);
+
+    // Choosing Restart now asks for confirmation with "Not now" safely focused first.
+    input(&mut h, Input::Ok);
+    assert!(matches!(
+        &h.program().modal,
+        Some(Modal::Menu { kind: MenuKind::Restart, menu }) if menu.items == ["Not now", "Restart now"]
+    ));
+    // Pressing Ok immediately chooses "Not now" — no accidental reboot.
+    input(&mut h, Input::Ok);
+    assert_eq!(updater.reboot_count.load(Ordering::SeqCst), 0);
+
+    // Choosing "Later" returns to Sub::Updates with "Restart now" ready.
+    input(&mut h, Input::Dir(Dir::Right));
+    input(&mut h, Input::Ok);
+    assert_eq!(h.program().screen, Screen::GrownUps);
+    assert_eq!(h.program().grownups.sub, Some(Sub::Updates));
+    let rows = h.program().grownups_page().rows;
+    assert_eq!(rows[h.program().grownups.row].label, "Restart now");
+
+    // Confirming "Restart now" in the modal triggers logind reboot.
+    input(&mut h, Input::Ok);
+    assert!(matches!(h.program().modal, Some(Modal::Menu { kind: MenuKind::Restart, .. })));
+    input(&mut h, Input::Dir(Dir::Down));
+    input(&mut h, Input::Ok);
+    until(&mut h, |_| updater.reboot_count.load(Ordering::SeqCst) == 1);
+}
+
+#[test]
+fn system_updates_can_be_stopped_and_surface_permission_and_logout_states() {
+    use aizome_chanoma::app::grownups::{CHANOMA, Sub};
+    use aizome_chanoma::updates::{AuthorizationFailure, UpdateDone};
+    use yukimi_system::completion::Completion;
+
+    let release = Arc::new(AtomicBool::new(false));
+    let commit = Arc::new(AtomicBool::new(false));
+    let stop_seen = Arc::new(AtomicBool::new(false));
+    let updater = FakeUpdater::sekka(
+        1,
+        FakeUpdateRun::Gated {
+            release: release.clone(),
+            commit: commit.clone(),
+            stop_seen: stop_seen.clone(),
+            outcome: Ok(UpdateDone { completion: Completion::default(), chanoma_restart_needed: true }),
+        },
+    );
+
+    let (dirs, cores) = household("updates-stop-auth", |_| {});
+    let clock = ManualClock::at(2026, 10, 31, 17, 0);
+    let mut cfg = config(dirs, cores, clock);
+    cfg.tv = true;
+    cfg.updater = updater.clone();
+    let mut h = harness(cfg);
+
+    into_settings(&mut h);
+    to_section(&mut h, CHANOMA);
+    to_row(&mut h, "System updates");
+    input(&mut h, Input::Ok);
+    until(&mut h, |a| !a.updates.checking && a.updates.check.is_some());
+
+    // Start update and explicitly stop it before commit.
+    input(&mut h, Input::Ok);
+    input(&mut h, Input::Ok);
+    until(&mut h, |a| a.updating_message().actions == vec!["Stop"]);
+    input(&mut h, Input::Ok);
+    until(&mut h, |a| !a.updates.running());
+    assert!(stop_seen.load(Ordering::SeqCst));
+    assert_eq!(h.program().updating_message().title, "Update stopped");
+    assert_eq!(h.program().updating_message().actions, vec!["Try again", "Back"]);
+
+    // Retry when allowSystemUpdates is disabled on the TV account: honest
+    // permission message with no rollback claim.
+    *updater.run_mode.lock().unwrap() = FakeUpdateRun::AuthFailed(AuthorizationFailure::Unavailable);
+    input(&mut h, Input::Ok);
+    until(&mut h, |a| !a.updates.running());
+    let denied = h.program().updating_message();
+    assert_eq!(denied.title, "Permission needed");
+    assert!(denied.body.contains("allowSystemUpdates"));
+    assert!(denied.body.contains("Nothing was changed"));
+    assert_eq!(denied.actions, vec!["Back"]);
+
+    // Back returns to Sub::Updates.
+    input(&mut h, Input::Ok);
+    assert_eq!(h.program().screen, Screen::GrownUps);
+    assert_eq!(h.program().grownups.sub, Some(Sub::Updates));
+
+    // A live switch that updates Chanoma itself offers "Log out now" on TV.
+    release.store(true, Ordering::SeqCst);
+    *updater.run_mode.lock().unwrap() = FakeUpdateRun::Gated {
+        release: release.clone(),
+        commit: commit.clone(),
+        stop_seen: Arc::new(AtomicBool::new(false)),
+        outcome: Ok(UpdateDone { completion: Completion::default(), chanoma_restart_needed: true }),
+    };
+    to_row(&mut h, "Update system");
+    input(&mut h, Input::Ok);
+    input(&mut h, Input::Ok);
+    until(&mut h, |a| !a.updates.running());
+    let applied = h.program().updating_message();
+    assert_eq!(applied.title, "Update applied");
+    assert_eq!(applied.actions, vec!["Log out now", "Later"]);
+
+    // Once finished (not actively running), idle timeout DOES relock to kids' mode.
+    h.program_mut().grownup = Some(Instant::now() - Duration::from_secs(16 * 60));
+    h.send(Msg::Tick);
+    assert!(!h.program().is_grownup());
+    assert_eq!(h.program().screen, Screen::Home);
 }
