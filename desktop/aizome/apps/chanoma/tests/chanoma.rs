@@ -308,6 +308,7 @@ fn config(dirs: Dirs, cores: PathBuf, clock: ManualClock) -> Config {
         mounts: vec![root.join("media")],
         mpris: false,
         drives: false,
+        webos: false,
         tv: false,
         after_crash: None,
         compositor: false,
@@ -3515,8 +3516,22 @@ fn every_settings_row_says_what_pressing_it_does() {
     input(&mut h, Input::Back);
     assert!(!h.program().grownups.in_list);
 
-    // Chanoma: the way out says so; the version is only a note.
+    // Chanoma: LG TV (LAN) opens its sub-page; the way out says so; the
+    // version is only a note.
     to_section(&mut h, SECTIONS.len() - 1);
+    to_row(&mut h, "LG TV (LAN)");
+    assert_eq!(row_on(&h).value, Value::Open("Not set up".into()));
+    assert_eq!(ok_hint(&h).as_deref(), Some("Open"));
+    input(&mut h, Input::Dir(Dir::Right));
+    assert_eq!(h.program().grownups_page().title, "Chanoma › LG TV (LAN)");
+    to_row(&mut h, "Find LG TV on network");
+    assert_eq!(row_on(&h).value, Value::Do(Do::FindTv));
+    assert_eq!(ok_hint(&h).as_deref(), Some("Find"));
+    to_row(&mut h, "Enter TV IP address…");
+    assert_eq!(row_on(&h).value, Value::Do(Do::EnterIp));
+    assert_eq!(ok_hint(&h).as_deref(), Some("Enter"));
+    input(&mut h, Input::Dir(Dir::Left));
+    assert_eq!(row_on(&h).label, "LG TV (LAN)");
     to_row(&mut h, "Leave Chanoma");
     assert_eq!(ok_hint(&h).as_deref(), Some("Leave"));
     to_row(&mut h, "Version");
@@ -4654,4 +4669,139 @@ fn left_alone_chanoma_shows_its_screensaver_and_the_press_that_ends_it_does_noth
     h.send(Msg::Pad(PadEvent::Button { id: 1, slot: 0, button: Button::Down, pressed: true }));
     h.send(Msg::Pad(PadEvent::Nav { id: 1, slot: 0, dir: Dir::Down, repeat: false }));
     assert_eq!(h.program().grownups.section, 1);
+}
+
+#[test]
+fn lg_tv_settings_rows_hdmi_persistence_toggle_and_forget() {
+    use aizome_chanoma::app::grownups::SECTIONS;
+    use aizome_chanoma::rules::LgTvSettings;
+    use aizome_chanoma::webos::{DiscoveredTv, EdidLgTv};
+
+    let (dirs, cores) = household("lgtv", |_| {});
+    let clock = ManualClock::at(2026, 10, 31, 17, 0);
+    let mut h = harness(config(dirs.clone(), cores.clone(), clock));
+    assert!(h.program().logind.is_none(), "headless tests never touch logind");
+
+    // Simulate EDID detection of an LG TV on HDMI 2 before opening settings.
+    h.program_mut().lgtv.edid =
+        Some(EdidLgTv { name: Some("LG TV SSCR2".into()), physical_address: Some([2, 0, 0, 0]), hdmi_input: Some(2) });
+
+    into_settings(&mut h);
+    to_section(&mut h, SECTIONS.len() - 1);
+    to_row(&mut h, "LG TV (LAN)");
+    assert!(row_on(&h).detail.contains("HDMI 2"));
+    input(&mut h, Input::Ok);
+    assert_eq!(h.program().grownups_page().title, "Chanoma › LG TV (LAN)");
+
+    // Unpaired rows: discovery + manual IP fallback.
+    to_row(&mut h, "Find LG TV on network");
+    assert_eq!(row_on(&h).value, Value::Do(Do::FindTv));
+    // Manual IP screen: invalid address shows an error; Back returns cleanly.
+    to_row(&mut h, "Enter TV IP address…");
+    input(&mut h, Input::Ok);
+    assert_eq!(h.program().screen, Screen::TvIp);
+    assert!(matches!(h.program().overlay(), Some(aizome_chanoma::ui::Overlay::Keyboard(_))));
+    for ch in "999.1.2.3".chars() {
+        input(&mut h, if ch.is_ascii_digit() { Input::Digit(ch as u8 - b'0') } else { Input::Typed(ch) });
+    }
+    input(&mut h, Input::Menu);
+    assert_eq!(h.program().screen, Screen::TvIp);
+    assert!(h.program().tv_ip_view().error.is_some());
+    input(&mut h, Input::Back);
+    assert_eq!(h.program().screen, Screen::GrownUps);
+    assert_eq!(h.program().grownups_page().title, "Chanoma › LG TV (LAN)");
+
+    // Discovered LG TVs appear as one-press pairing rows.
+    h.send(Msg::WebOsFound(Ok(vec![DiscoveredTv {
+        ip: "192.168.1.50".into(),
+        name: "[LG] webOS TV OLED65C3PUA".into(),
+        mac: Some("a8:23:fe:11:22:33".into()),
+    }])));
+    to_row(&mut h, "[LG] webOS TV OLED65C3PUA");
+    assert_eq!(row_on(&h).value, Value::Do(Do::PairTv));
+    assert_eq!(ok_hint(&h).as_deref(), Some("Pair"));
+    assert!(row_on(&h).detail.contains("192.168.1.50") && row_on(&h).detail.contains("a8:23:fe:11:22:33"));
+
+    // Paired state persisted to chanoma.json.
+    {
+        let p = h.program_mut();
+        p.settings.lg_tv = LgTvSettings {
+            enabled: true,
+            ip: "192.168.1.50".into(),
+            mac: "a8:23:fe:11:22:33".into(),
+            name: "[LG] webOS TV OLED65C3PUA".into(),
+            client_key: "deadbeef1234".into(),
+            hdmi_input: 2,
+        };
+        p.save_settings();
+    }
+    h.send(Msg::Tick);
+
+    // Status row: TV name, IP, MAC, HDMI input; does nothing when pressed.
+    to_row(&mut h, "[LG] webOS TV OLED65C3PUA");
+    assert_eq!(row_on(&h).value, Value::Note("HDMI 2".into()));
+    assert_eq!(ok_hint(&h), None);
+    assert!(row_on(&h).detail.contains("192.168.1.50") && row_on(&h).detail.contains("a8:23:fe:11:22:33"));
+
+    // Auto-wake & switch toggle persists.
+    to_row(&mut h, "Auto-wake & switch TV");
+    assert_eq!(row_on(&h).value, Value::Switch(true));
+    assert_eq!(ok_hint(&h).as_deref(), Some("Turn off"));
+    input(&mut h, Input::Ok);
+    assert_eq!(row_on(&h).value, Value::Switch(false));
+    assert_eq!(ok_hint(&h).as_deref(), Some("Turn on"));
+    let saved: Settings = aizome_chanoma::store::read(&dirs.settings());
+    assert!(!saved.lg_tv.enabled);
+    input(&mut h, Input::Ok);
+    assert!(h.program().settings.lg_tv.enabled);
+
+    // HDMI input choice notes EDID auto-detect and persists across restarts.
+    to_row(&mut h, "HDMI input");
+    assert_eq!(row_on(&h).value, Value::Choice("HDMI 2".into()));
+    assert!(row_on(&h).detail.contains("EDID auto-detected HDMI 2"));
+    assert_eq!(ok_hint(&h).as_deref(), Some("Change"));
+    input(&mut h, Input::Dir(Dir::Right));
+    assert_eq!(row_on(&h).value, Value::Choice("HDMI 3".into()));
+    input(&mut h, Input::Ok);
+    assert_eq!(row_on(&h).value, Value::Choice("HDMI 4".into()));
+    input(&mut h, Input::Dir(Dir::Left));
+    assert_eq!(row_on(&h).value, Value::Choice("HDMI 3".into()));
+    let saved: Settings = aizome_chanoma::store::read(&dirs.settings());
+    assert_eq!(saved.lg_tv.hdmi_input, 3);
+
+    // Test wake & switch row is an action.
+    to_row(&mut h, "Test wake & switch");
+    assert_eq!(row_on(&h).value, Value::Do(Do::TestTv));
+    assert_eq!(ok_hint(&h).as_deref(), Some("Test"));
+
+    // Reload Chanoma from disk to confirm persistence.
+    let clock2 = ManualClock::at(2026, 10, 31, 17, 5);
+    let mut h2 = harness(config(dirs.clone(), cores, clock2));
+    assert!(h2.program().settings.lg_tv.is_paired());
+    assert_eq!(h2.program().settings.lg_tv.hdmi_input, 3);
+    assert!(h2.program().settings.lg_tv.enabled);
+
+    // Forget LG TV asks first ("Keep it" first, "Forget LG TV" second).
+    into_settings(&mut h2);
+    to_section(&mut h2, SECTIONS.len() - 1);
+    to_row(&mut h2, "LG TV (LAN)");
+    assert_eq!(row_on(&h2).value, Value::Open("HDMI 3".into()));
+    input(&mut h2, Input::Ok);
+    to_row(&mut h2, "Forget LG TV");
+    assert_eq!(row_on(&h2).value, Value::Do(Do::Forget));
+    assert_eq!(ok_hint(&h2).as_deref(), Some("Forget"));
+    input(&mut h2, Input::Ok);
+    assert!(matches!(h2.program().modal, Some(Modal::Menu { .. })));
+    // First choice is "Keep it".
+    input(&mut h2, Input::Ok);
+    assert!(h2.program().settings.lg_tv.is_paired(), "Keep it keeps the paired TV");
+    // Second choice forgets and persists.
+    input(&mut h2, Input::Ok);
+    input(&mut h2, Input::Dir(Dir::Down));
+    input(&mut h2, Input::Ok);
+    assert!(!h2.program().settings.lg_tv.is_paired());
+    let saved: Settings = aizome_chanoma::store::read(&dirs.settings());
+    assert!(!saved.lg_tv.is_paired());
+    to_row(&mut h2, "Find LG TV on network");
+    assert_eq!(row_on(&h2).value, Value::Do(Do::FindTv));
 }

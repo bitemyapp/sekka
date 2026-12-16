@@ -62,6 +62,11 @@ roxmltree = "0.21"
 # Which system's a CHD disc is (a Saturn's, a PlayStation's), from its
 # first sectors: CHD's codecs in Rust, the encoders left out.
 chd = { version = "0.4", default-features = false, features = ["std", "fast_lzma"] }
+# LG webOS LAN control (SSAP over wss://:3001 and ws://:3000): already locked
+# in the workspace for ureq, with ring as the TLS provider so nothing new is fetched.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+rustls-pki-types = { version = "1", default-features = false, features = ["std"] }
+base64 = "0.23"
 
 [dev-dependencies]
 # A fake BlueZ on a private bus, for the pairing screen's test, which runs

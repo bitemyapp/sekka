@@ -272,6 +272,52 @@ pub struct CustomService {
     pub url: String,
 }
 
+/// An LG webOS television controlled over the local network (Wake-on-LAN and
+/// HDMI input switching).
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LgTvSettings {
+    /// Wake the TV and switch to Chanoma's HDMI input automatically when paired.
+    pub enabled: bool,
+    pub ip: String,
+    pub mac: String,
+    pub name: String,
+    pub client_key: String,
+    /// HDMI input (`1..=4`), auto-defaulted from display EDID when detected.
+    pub hdmi_input: u8,
+}
+
+impl Default for LgTvSettings {
+    fn default() -> LgTvSettings {
+        LgTvSettings {
+            enabled: true,
+            ip: String::new(),
+            mac: String::new(),
+            name: String::new(),
+            client_key: String::new(),
+            hdmi_input: 1,
+        }
+    }
+}
+
+impl LgTvSettings {
+    pub fn is_paired(&self) -> bool {
+        !self.ip.trim().is_empty() && !self.client_key.trim().is_empty()
+    }
+
+    pub fn display_name(&self) -> &str {
+        if self.name.trim().is_empty() { self.ip.trim() } else { self.name.trim() }
+    }
+
+    pub fn clamped_hdmi(&self) -> u8 {
+        self.hdmi_input.clamp(1, 4)
+    }
+
+    pub fn forget(&mut self, default_hdmi: u8) {
+        *self = LgTvSettings { hdmi_input: default_hdmi.clamp(1, 4), ..LgTvSettings::default() };
+    }
+}
+
 /// Everything the grown-ups set.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -322,6 +368,8 @@ pub struct Settings {
     pub controller_labels: BTreeMap<String, ButtonLabels>,
     /// The browser services open in (a command); none to find Chrome.
     pub browser: Option<String>,
+    /// LG webOS TV wake and HDMI input switching over the local network.
+    pub lg_tv: LgTvSettings,
     /// A grown-up has been through the first setup.
     pub setup_done: bool,
 }
@@ -352,6 +400,7 @@ impl Default for Settings {
             confirm: Confirm::Auto,
             controller_labels: BTreeMap::new(),
             browser: None,
+            lg_tv: LgTvSettings::default(),
             setup_done: false,
         }
     }
@@ -651,5 +700,8 @@ mod tests {
         assert_eq!(s.services, vec!["netflix".to_owned()]);
         assert!(s.setup_done && s.pin.is_none() && s.relock_minutes == 15);
         assert_eq!(s.new_films, NewGames::Ask);
+        assert_eq!(s.lg_tv, LgTvSettings::default());
+        assert!(!s.lg_tv.is_paired());
+        assert_eq!(s.lg_tv.clamped_hdmi(), 1);
     }
 }

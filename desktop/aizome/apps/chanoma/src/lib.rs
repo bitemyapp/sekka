@@ -37,6 +37,7 @@ pub mod signals;
 pub mod store;
 pub mod ui;
 pub mod watch;
+pub mod webos;
 pub mod zip;
 
 pub use app::{Chanoma, Config, Msg};

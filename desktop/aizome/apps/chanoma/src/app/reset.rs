@@ -76,11 +76,20 @@ impl Chanoma {
 
     pub fn reset_view(&self) -> SignIn {
         let Some(r) = &self.reset else {
-            return SignIn { title: String::new(), lines: Vec::new(), error: None, checking: false };
+            return SignIn {
+                icon: Icon::Lock,
+                role: Role::Warning,
+                title: String::new(),
+                lines: Vec::new(),
+                error: None,
+                checking: false,
+            };
         };
         let who = if r.name == r.login { r.login.clone() } else { format!("{} ({})", r.name, r.login) };
         let wait = self.lockout.wait(self.now_secs());
         SignIn {
+            icon: Icon::Lock,
+            role: Role::Warning,
             title: if self.unreadable { "Set Chanoma up again" } else { "Forgot the PIN?" }.into(),
             lines: vec![
                 format!("Sign in with the password of this computer's account, {who},"),
