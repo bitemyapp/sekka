@@ -90,6 +90,7 @@ pub const LOOK_SAID: Duration = Duration::from_secs(8);
 /// How long untouched before the next user or controller input wakes the TV
 /// over HDMI-CEC again.
 pub const CEC_IDLE_WAKE: Duration = Duration::from_secs(60);
+const CEC_RETRYING: &str = "Trying HDMI-CEC again…";
 
 /// What menus hear, from a controller or the keyboard.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -212,8 +213,8 @@ pub enum Msg {
     Outputs,
     /// Ask the page what has its keyboard (for Chanoma's).
     AskPage,
-    /// An HDMI-CEC adapter update or TV remote key press.
-    Cec(crate::cec::Event),
+    /// An HDMI-CEC adapter update or TV remote key press, with the worker's number.
+    Cec(u64, crate::cec::Event),
     /// systemd-logind reported a session or power event (such as resume).
     Power,
     /// Another launch: come forward.
@@ -610,6 +611,10 @@ pub struct Chanoma {
     pub drives: drives::Drives,
     /// HDMI-CEC worker thread (`/dev/cec*`), when enabled.
     pub cec: Option<crate::cec::Cec>,
+    /// Discard messages already in flight when the worker was stopped.
+    cec_session: u64,
+    /// Adapter failures that can be retried from Settings.
+    cec_problems: Vec<String>,
     /// Currently detected HDMI-CEC adapters.
     pub cec_adapters: Vec<crate::cec::AdapterInfo>,
     /// Number of HDMI-CEC wake requests dispatched by Chanoma.
@@ -653,7 +658,7 @@ impl Chanoma {
             Some(what) => Screen::Problem("Chanoma started again".into(), what.clone()),
             None => Screen::Home,
         };
-        let cec_launch_wake_pending = config.tv;
+        let cec_launch_wake_pending = config.tv && settings.cec_enabled;
         Chanoma {
             unreadable,
             unsaved: None,
@@ -744,6 +749,8 @@ impl Chanoma {
             keyboard_watch: None,
             drives: drives::Drives::load(&config.dirs),
             cec: None,
+            cec_session: 0,
+            cec_problems: Vec::new(),
             cec_adapters: Vec::new(),
             cec_wakes: 0,
             cec_launch_wake_pending,
@@ -1111,6 +1118,62 @@ impl Chanoma {
         }
     }
 
+    /// Start TV control if the saved preference and launch options allow it.
+    fn start_cec(&mut self, cx: &mut Cx<Msg>) {
+        if !self.config.cec || !self.settings.cec_enabled {
+            return;
+        }
+        let session = self.cec_session;
+        let tx = cx.stream();
+        match crate::cec::Cec::start(PathBuf::from("/dev"), move |e| {
+            tx.send(Msg::Cec(session, e));
+        }) {
+            Ok(cec) => self.cec = Some(cec),
+            Err(e) => {
+                self.show_cec_problems(vec![format!("Couldn't start HDMI-CEC: {e}")], cx);
+                return;
+            }
+        }
+        self.show_cec_problems(Vec::new(), cx);
+        // Watch for system resume without taking a sleep delay inhibitor.
+        let tx = cx.stream();
+        self.logind = Some(aizome_sys::power::Logind::new(aizome_sys::Wake::new(move || {
+            tx.send(Msg::Power);
+        })));
+    }
+
+    fn stop_cec(&mut self) {
+        self.cec_session += 1;
+        self.cec = None;
+        self.logind = None;
+        self.cec_launch_wake_pending = false;
+        self.cec_adapters.clear();
+        self.cec_problems.clear();
+        if self.toast.as_ref().is_some_and(|t| t.1 == ui::Note::Tv) {
+            self.toast = None;
+        }
+    }
+
+    fn show_cec_problems(&mut self, problems: Vec<String>, cx: &mut Cx<Msg>) {
+        let retry = self.toast.as_ref().is_some_and(|t| t.0 == CEC_RETRYING);
+        if !retry && problems == self.cec_problems {
+            return;
+        }
+        self.cec_problems = problems;
+        self.refresh_cec_focus();
+        if !self.cec_problems.is_empty() {
+            let message = if retry {
+                "HDMI-CEC still couldn't connect"
+            } else {
+                "HDMI-CEC needs attention. See Settings › Chanoma"
+            };
+            self.toast_note(ui::Note::Tv, message, cx);
+        } else if self.toast.as_ref().is_some_and(|t| t.1 == ui::Note::Tv) {
+            self.toast = None;
+            self.sync_hud(cx);
+        }
+    }
+
     /// Whether at least one HDMI-CEC adapter has a valid physical and logical
     /// address and can transmit.
     pub fn cec_ready(&self) -> bool {
@@ -1121,6 +1184,9 @@ impl Chanoma {
     pub fn cec_status_detail(&self) -> String {
         if let Some(a) = self.cec_adapters.iter().find(|a| a.ready()) {
             return format!("Connected via {} ({})", a.label(), a.phys_addr_label());
+        }
+        if !self.cec_problems.is_empty() {
+            return "TV control unavailable. See below to try again.".into();
         }
         let Some(a) = self.cec_adapters.first() else {
             return "No HDMI-CEC adapter detected".into();
@@ -1136,7 +1202,7 @@ impl Chanoma {
 
     /// Wake the television over HDMI-CEC if the setting allows it.
     pub fn maybe_wake_tv(&mut self) {
-        if !self.settings.cec_wake {
+        if !self.settings.cec_enabled || !self.settings.cec_wake {
             return;
         }
         self.cec_wakes += 1;
@@ -1204,8 +1270,10 @@ impl Chanoma {
 
     fn cec_event(&mut self, event: crate::cec::Event, cx: &mut Cx<Msg>) {
         match event {
+            crate::cec::Event::Problems(problems) => self.show_cec_problems(problems, cx),
             crate::cec::Event::Adapters(adapters) => {
                 self.cec_adapters = adapters;
+                self.refresh_cec_focus();
                 if self.cec_launch_wake_pending && self.cec_ready() {
                     self.cec_launch_wake_pending = false;
                     self.maybe_wake_tv();
@@ -2611,17 +2679,7 @@ impl Program for Chanoma {
             self.drives.watch(tx.clone());
         }
         self.keep_awake();
-        if self.config.cec {
-            let t = tx.clone();
-            self.cec = Some(crate::cec::Cec::start(PathBuf::from("/dev"), move |e| {
-                t.send(Msg::Cec(e));
-            }));
-            let t = tx.clone();
-            // Watch for system resume without taking a sleep delay inhibitor.
-            self.logind = Some(aizome_sys::power::Logind::new(aizome_sys::Wake::new(move || {
-                t.send(Msg::Power);
-            })));
-        }
+        self.start_cec(cx);
         self.outputs_changed(cx);
         self.start_splash(cx);
         if self.config.scan {
@@ -2867,7 +2925,11 @@ impl Chanoma {
                 }
             }
             Msg::AskPage => self.ask_page(cx),
-            Msg::Cec(e) => self.cec_event(e, cx),
+            Msg::Cec(session, e) => {
+                if self.settings.cec_enabled && session == self.cec_session {
+                    self.cec_event(e, cx);
+                }
+            }
             Msg::Power => self.power_changed(),
             Msg::Activate => cx.activate(self.window),
             Msg::Quit => {
@@ -2897,8 +2959,7 @@ impl Chanoma {
     }
 
     pub fn shutdown(&mut self) {
-        self.cec = None;
-        self.logind = None;
+        self.stop_cec();
         self.end_pairing();
         // One still starting may never come back to be stopped.
         match self.game.take() {
