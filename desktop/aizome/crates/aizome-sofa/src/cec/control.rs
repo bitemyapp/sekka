@@ -1,6 +1,6 @@
 //! One open adapter, from the first valid HDMI connection to close.
 //! The logical address configuration belongs to the adapter, so closing
-//! our fd alone would leave the next application with Chanoma's settings.
+//! our fd alone would leave the next application with our settings.
 
 use std::io;
 
@@ -74,12 +74,13 @@ struct Session {
 
 pub(super) struct Control<D: Device = OwnedFd> {
     pub(super) fd: D,
+    osd_name: String,
     session: Option<Session>,
 }
 
 impl<D: Device> Control<D> {
-    pub(super) fn new(fd: D) -> Self {
-        Self { fd, session: None }
+    pub(super) fn new(fd: D, osd_name: impl Into<String>) -> Self {
+        Self { fd, osd_name: osd_name.into(), session: None }
     }
 
     /// Called on a valid physical address, including after an HDMI reconnect.
@@ -109,10 +110,10 @@ impl<D: Device> Control<D> {
         self.fd.mode(EXCLUSIVE)?;
         let current = self.fd.read()?;
         let original = settings(current);
-        let playback = playback_log_addrs(CEC_OP_CEC_VERSION_2_0);
+        let playback = playback_log_addrs(CEC_OP_CEC_VERSION_2_0, &self.osd_name);
         let reuse = !configurable
             || (current.flags & CEC_LOG_ADDRS_FL_CONFIG_FAILED == 0
-                && (original == playback || original == playback_log_addrs(CEC_OP_CEC_VERSION_1_4)));
+                && (original == playback || original == playback_log_addrs(CEC_OP_CEC_VERSION_1_4, &self.osd_name)));
         let applied = if reuse {
             if current.num_log_addrs == 0 {
                 return Err(io::Error::other("This adapter has no TV control address"));
@@ -132,7 +133,7 @@ impl<D: Device> Control<D> {
             if matches!(&result, Err(e) if e.raw_os_error() == Some(libc::EINVAL))
                 && self.fd.read().is_ok_and(|c| c.num_log_addrs == 0)
             {
-                requested = playback_log_addrs(CEC_OP_CEC_VERSION_1_4);
+                requested = playback_log_addrs(CEC_OP_CEC_VERSION_1_4, &self.osd_name);
                 result = self.fd.write(requested);
             }
             match result {
@@ -141,7 +142,7 @@ impl<D: Device> Control<D> {
                     // A failed enable can still leave the request installed.
                     // We still hold both exclusive modes here.
                     if let Err(e) = self.restore(&Session { original, applied: requested }, true) {
-                        log::warn!("chanoma: could not roll back HDMI-CEC setup: {e}");
+                        log::warn!("cec ({}): could not roll back HDMI-CEC setup: {e}", self.osd_name);
                     }
                     return Err(err);
                 }
@@ -181,7 +182,7 @@ impl<D: Device> Drop for Control<D> {
         if let Some(session) = &self.session
             && let Err(err) = self.restore(session, false)
         {
-            log::warn!("chanoma: could not restore HDMI-CEC settings: {err}");
+            log::warn!("cec ({}): could not restore HDMI-CEC settings: {err}", self.osd_name);
         }
     }
 }
@@ -243,8 +244,7 @@ mod tests {
     }
 
     fn player() -> CecLogAddrs {
-        let mut previous = playback_log_addrs(CEC_OP_CEC_VERSION_2_0);
-        previous.osd_name[..7].copy_from_slice(b"Player\0");
+        let mut previous = playback_log_addrs(CEC_OP_CEC_VERSION_2_0, "Player");
         previous.vendor_id = 0x12_34_56;
         previous.flags |= CEC_LOG_ADDRS_FL_ALLOW_RC_PASSTHRU;
         previous.log_addr[0] = 8;
@@ -256,9 +256,9 @@ mod tests {
     fn close_restores_the_first_snapshot_even_after_reconnecting() {
         let bus = Bus::default();
         bus.current.set(player());
-        let mut control = Control::new(&bus);
+        let mut control = Control::new(&bus, CHANOMA_OSD_NAME);
         assert_eq!(control.refresh(true).unwrap(), None);
-        let ours = playback_log_addrs(CEC_OP_CEC_VERSION_2_0);
+        let ours = playback_log_addrs(CEC_OP_CEC_VERSION_2_0, CHANOMA_OSD_NAME);
         assert_eq!(bus.current.get(), ours);
         assert_eq!(bus.mode.get(), CEC_MODE_INITIATOR | CEC_MODE_EXCL_FOLLOWER);
         for address in [4, 8] {
@@ -278,7 +278,7 @@ mod tests {
     #[test]
     fn close_leaves_an_empty_adapter_empty_and_retries_a_pending_claim() {
         let bus = Bus::default();
-        let mut control = Control::new(&bus);
+        let mut control = Control::new(&bus, CHANOMA_OSD_NAME);
         control.refresh(true).unwrap();
         bus.fail_clear.set(Some(libc::EBUSY));
         drop(control);
@@ -287,12 +287,13 @@ mod tests {
 
     #[test]
     fn another_setup_wins_even_with_the_same_name_or_a_cleared_adapter() {
-        for external in
-            [CecLogAddrs::default(), CecLogAddrs { vendor_id: 7, ..playback_log_addrs(CEC_OP_CEC_VERSION_2_0) }]
-        {
+        for external in [
+            CecLogAddrs::default(),
+            CecLogAddrs { vendor_id: 7, ..playback_log_addrs(CEC_OP_CEC_VERSION_2_0, CHANOMA_OSD_NAME) },
+        ] {
             let bus = Bus::default();
             bus.current.set(player());
-            let mut control = Control::new(&bus);
+            let mut control = Control::new(&bus, CHANOMA_OSD_NAME);
             control.refresh(true).unwrap();
             bus.current.set(external);
             drop(control);
@@ -307,7 +308,7 @@ mod tests {
         bus.current.set(player());
         // HDMI reconnected and Linux is reclaiming the old setup.
         bus.fail_clear.set(Some(libc::EBUSY));
-        let mut control = Control::new(&bus);
+        let mut control = Control::new(&bus, CHANOMA_OSD_NAME);
         assert_eq!(control.refresh(true).unwrap(), None);
         // Another initiator holds the adapter briefly at shutdown.
         bus.busy.set(true);
@@ -318,7 +319,7 @@ mod tests {
     #[test]
     fn a_changed_configuration_stops_remote_input_until_a_retry() {
         let bus = Bus::default();
-        let mut control = Control::new(&bus);
+        let mut control = Control::new(&bus, CHANOMA_OSD_NAME);
         control.refresh(true).unwrap();
         bus.current.set(player());
         assert!(control.refresh(true).is_err());
@@ -332,13 +333,13 @@ mod tests {
             let bus = Bus::default();
             bus.current.set(player());
             bus.fail_set.set(Some(errno));
-            let mut control = Control::new(&bus);
+            let mut control = Control::new(&bus, CHANOMA_OSD_NAME);
             assert!(control.refresh(true).is_err());
             assert_eq!(bus.current.get(), settings(player()));
             drop(control);
-            let mut retry = Control::new(&bus);
+            let mut retry = Control::new(&bus, CHANOMA_OSD_NAME);
             retry.refresh(true).unwrap();
-            assert_eq!(bus.current.get(), playback_log_addrs(CEC_OP_CEC_VERSION_2_0));
+            assert_eq!(bus.current.get(), playback_log_addrs(CEC_OP_CEC_VERSION_2_0, CHANOMA_OSD_NAME));
             drop(retry);
             assert_eq!(bus.current.get(), settings(player()));
         }
@@ -349,7 +350,7 @@ mod tests {
         let bus = Bus::default();
         bus.current.set(player());
         bus.fail_set.set(Some(libc::EINVAL));
-        let mut control = Control::new(&bus);
+        let mut control = Control::new(&bus, CHANOMA_OSD_NAME);
         assert_eq!(control.refresh(true).unwrap(), None);
         let mut failed = bus.current.get();
         assert_eq!(failed.cec_version, CEC_OP_CEC_VERSION_1_4);
@@ -365,16 +366,32 @@ mod tests {
         let bus = Bus::default();
         bus.current.set(player());
         bus.busy.set(true);
-        assert!(Control::new(&bus).refresh(true).is_err());
+        assert!(Control::new(&bus, CHANOMA_OSD_NAME).refresh(true).is_err());
         bus.busy.set(false);
         bus.read_error.set(true);
-        assert!(Control::new(&bus).refresh(true).is_err());
+        assert!(Control::new(&bus, CHANOMA_OSD_NAME).refresh(true).is_err());
         bus.read_error.set(false);
-        assert_eq!(Control::new(&bus).refresh(false).unwrap(), Some(8));
+        assert_eq!(Control::new(&bus, CHANOMA_OSD_NAME).refresh(false).unwrap(), Some(8));
         assert!(bus.writes.borrow().is_empty());
         bus.fail_clear.set(Some(libc::EIO));
-        assert!(Control::new(&bus).refresh(true).is_err());
+        assert!(Control::new(&bus, CHANOMA_OSD_NAME).refresh(true).is_err());
         assert_eq!(bus.current.get(), player());
         assert_eq!(bus.writes.borrow().len(), 1);
+    }
+
+    #[test]
+    fn greeter_to_chanoma_handoff_restores_cleanly_between_owners() {
+        let bus = Bus::default();
+        let mut greeter = Control::new(&bus, GREETER_OSD_NAME);
+        greeter.refresh(true).unwrap();
+        assert_eq!(cstr_field(&bus.current.get().osd_name), GREETER_OSD_NAME);
+        drop(greeter);
+        assert_eq!(bus.current.get(), CecLogAddrs::default());
+
+        let mut chanoma = Control::new(&bus, CHANOMA_OSD_NAME);
+        chanoma.refresh(true).unwrap();
+        assert_eq!(cstr_field(&bus.current.get().osd_name), CHANOMA_OSD_NAME);
+        drop(chanoma);
+        assert_eq!(bus.current.get(), CecLogAddrs::default());
     }
 }

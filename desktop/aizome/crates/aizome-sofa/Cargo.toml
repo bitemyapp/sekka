@@ -13,8 +13,9 @@ aizome-kit.workspace = true
 aizome-theme.workspace = true
 # Buttons by where they are, and which of them a controller has.
 aizome-gamepad.workspace = true
-# LG webOS LAN control (Wake-on-LAN, EDID, SSDP, SSAP over wss://:3001 /
-# ws://:3000), shared by Chanoma and the login screen.
+# Linux HDMI-CEC (/dev/cec*) and LG webOS LAN control (Wake-on-LAN, EDID,
+# SSDP, SSAP over wss://:3001 / ws://:3000), shared by Chanoma and the login
+# screen.
 base64 = "0.23"
 libc = "0.2"
 log.workspace = true

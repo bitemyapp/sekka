@@ -47,7 +47,7 @@ impl Chanoma {
             {
                 true
             }
-            Msg::Input(_) | Msg::Click(_) | Msg::Moved { .. } => false,
+            Msg::Input(_) | Msg::Click(_) | Msg::Scroll { .. } | Msg::Moved { .. } => false,
             _ => return false,
         };
         self.last_input = Instant::now();

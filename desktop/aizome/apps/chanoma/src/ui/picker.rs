@@ -64,7 +64,7 @@ pub struct Picker {
 const SIDE_W: f64 = 400.0;
 const PLACE_H: f64 = 78.0;
 const ROW_H: f64 = 92.0;
-const LIST_X: f64 = MARGIN + SIDE_W + 48.0;
+pub const LIST_X: f64 = MARGIN + SIDE_W + 48.0;
 const CRUMBS_Y: f64 = TOP + 30.0;
 const LIST_TOP: f64 = TOP + 72.0;
 const LIST_BOTTOM: f64 = H - 120.0;

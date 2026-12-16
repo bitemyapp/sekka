@@ -42,6 +42,8 @@ pub struct Config {
     pub hostname: Option<String>,
     /// Take game controllers: nothing shows until one is pressed (`pads`).
     pub controllers: bool,
+    /// Use HDMI-CEC (`/dev/cec*`) to wake the television and read its remote.
+    pub cec: bool,
     /// Wake a paired LG webOS TV and switch its HDMI input over LAN.
     pub webos: bool,
     /// Private LG webOS TV configuration synced from Chanoma.
@@ -82,6 +84,7 @@ impl Default for Config {
             state: "/var/lib/aizome-greeter/state.toml".into(),
             hostname: None,
             controllers: true,
+            cec: true,
             webos: true,
             webos_config: aizome_sofa::webos::GREETER_TV_PATH.into(),
             controller_database: None,

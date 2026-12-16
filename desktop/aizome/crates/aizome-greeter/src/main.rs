@@ -8,7 +8,7 @@ use aizome_greeter::config::{CONFIG, Config};
 
 fn main() {
     let mut config = PathBuf::from(CONFIG);
-    let (mut nested, mut demo, mut no_webos, mut serve_tv_config) = (false, false, false, false);
+    let (mut nested, mut demo, mut no_cec, mut no_webos, mut serve_tv_config) = (false, false, false, false, false);
     let mut session: Option<String> = None;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
@@ -23,6 +23,7 @@ fn main() {
                 None => usage(2),
             },
             "--demo" => demo = true,
+            "--no-cec" => no_cec = true,
             "--no-webos" => no_webos = true,
             "--serve-tv-config" => serve_tv_config = true,
             "-h" | "--help" => usage(0),
@@ -43,6 +44,9 @@ fn main() {
         log::error!("{e}; using the defaults");
         Config::default()
     });
+    if no_cec || nested {
+        cfg.cec = false;
+    }
     if no_webos || nested {
         cfg.webos = false;
     }

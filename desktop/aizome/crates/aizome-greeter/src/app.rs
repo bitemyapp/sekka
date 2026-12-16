@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use aizome_gamepad::{PadEvent, Pads};
 use aizome_kit::prelude::*;
 use aizome_kit::{Anchors, Image, KeyboardInteractivity, Layer, LayerOptions, Margins, Menu, MenuItem, MenuStyle};
+use aizome_sofa::cec::{self, AdapterInfo as CecAdapterInfo, Cec, Event as CecEvent};
 use aizome_sofa::webos::{Controller as WebOsController, SavedTv, SwitchOutcome, Target as WebOsTarget, WebOsError};
 use aizome_sys::power::{Logind, SessionEvent};
 use aizome_sys::tv::{Auth, TvAccount};
@@ -112,6 +113,8 @@ pub enum Msg {
     Pointer,
     /// The TV account's Start (it has nothing to sign in with).
     StartTv,
+    /// An HDMI-CEC adapter update or television remote button press.
+    Cec(CecEvent),
     /// systemd-logind reported a session or power event (such as resume).
     PowerEvent,
 }
@@ -161,13 +164,21 @@ pub struct Greeter {
     /// The game controllers, and what they've brought up.
     pub couch: Couch,
     pads: Option<Pads>,
+    /// HDMI-CEC worker thread (`/dev/cec*`), when enabled.
+    cec: Option<Cec>,
+    /// Currently detected HDMI-CEC adapters.
+    pub cec_adapters: Vec<CecAdapterInfo>,
+    /// Number of HDMI-CEC One Touch Play wakes dispatched by the greeter.
+    pub cec_wakes: u64,
+    /// Wake the TV once an HDMI-CEC adapter becomes ready after startup.
+    pub cec_launch_wake_pending: bool,
     /// Paired LG webOS TV target synced from Chanoma, when enabled.
     pub webos_target: Option<WebOsTarget>,
     /// Debounced background worker for LG webOS Wake-on-LAN + SSAP input switching.
     webos: WebOsController,
     /// Number of LG webOS wake requests dispatched by the greeter.
     pub webos_wakes: u64,
-    /// Last user or controller activity on the login screen, for idle-wake detection.
+    /// Last user, controller, or TV remote input, for idle-wake detection.
     pub last_input: Instant,
     /// systemd-logind follower (without a sleep delay inhibitor) for resume.
     pub logind: Option<Logind>,
@@ -212,6 +223,7 @@ impl Greeter {
         } else {
             Stage::People
         };
+        let cec_launch_wake_pending = cfg.cec;
         Greeter {
             session_of: state.sessions.clone().into_iter().collect(),
             cfg,
@@ -240,6 +252,10 @@ impl Greeter {
             power_error: None,
             couch: Couch::default(),
             pads: None,
+            cec: None,
+            cec_adapters: Vec::new(),
+            cec_wakes: 0,
+            cec_launch_wake_pending,
             webos_target: None,
             webos: WebOsController::default(),
             webos_wakes: 0,
@@ -370,6 +386,9 @@ impl Greeter {
             if self.demo {
                 log::info!("would start {:?} with {:?}", launch.cmd, launch.env);
             }
+            // Release /dev/cec* before greetd starts the user's session
+            // (such as Chanoma), restoring any prior adapter setup cleanly.
+            self.stop_cec();
             self.stop_webos();
             cx.quit();
         }
@@ -574,6 +593,15 @@ impl Greeter {
         }
     }
 
+    fn ensure_logind(&mut self, cx: &mut Cx<Msg>) {
+        if self.live && self.logind.is_none() {
+            let tx = cx.stream();
+            self.logind = Some(Logind::new(aizome_sys::Wake::new(move || {
+                tx.send(Msg::PowerEvent);
+            })));
+        }
+    }
+
     /// Load the paired LG webOS TV config synced from Chanoma, subscribe to
     /// logind resume events (without taking a sleep delay inhibitor), and wake
     /// the television when the login screen appears.
@@ -589,12 +617,7 @@ impl Greeter {
         };
         log::info!("aizome-greeter: LG webOS TV configured ({}, HDMI {})", target.ip, target.hdmi_input);
         self.webos_target = Some(target);
-        if self.live {
-            let tx = cx.stream();
-            self.logind = Some(Logind::new(aizome_sys::Wake::new(move || {
-                tx.send(Msg::PowerEvent);
-            })));
-        }
+        self.ensure_logind(cx);
         self.maybe_wake_webos();
     }
 
@@ -630,33 +653,6 @@ impl Greeter {
         });
     }
 
-    /// Record user or controller input on the login screen, waking the paired
-    /// LG webOS TV on explicit wake/Home presses or after [`WEBOS_IDLE_WAKE`]
-    /// untouched.
-    pub(crate) fn note_user_input(&mut self, home: bool) {
-        let now = Instant::now();
-        let was_idle = now.saturating_duration_since(self.last_input) >= WEBOS_IDLE_WAKE;
-        self.last_input = now;
-        if home || was_idle {
-            self.maybe_wake_webos();
-        }
-    }
-
-    /// Handle a systemd-logind session/power event.
-    pub fn on_power_event(&mut self, event: SessionEvent) {
-        if event == SessionEvent::Resumed {
-            log::info!("aizome-greeter: system resumed from suspend");
-            self.maybe_wake_webos();
-        }
-    }
-
-    fn power_changed(&mut self) {
-        let events = self.logind.as_ref().map_or_else(Vec::new, Logind::take_events);
-        for event in events {
-            self.on_power_event(event);
-        }
-    }
-
     /// Listen to the game controllers (holding none: nothing else reads
     /// them here).
     fn start_pads(&mut self, cx: &mut Cx<Msg>) {
@@ -671,6 +667,100 @@ impl Greeter {
         self.pads = Some(Pads::start(config, move |e| {
             out.send(Msg::Pad(e));
         }));
+    }
+
+    /// Watch `/dev/cec*` adapters to wake the TV and receive TV remote input,
+    /// and watch systemd-logind for system resume (without inhibiting sleep).
+    fn start_cec(&mut self, cx: &mut Cx<Msg>) {
+        if !self.live || self.demo || !self.cfg.cec {
+            return;
+        }
+        let out = cx.stream();
+        match Cec::start(PathBuf::from("/dev"), cec::GREETER_OSD_NAME, move |e| {
+            out.send(Msg::Cec(e));
+        }) {
+            Ok(c) => self.cec = Some(c),
+            Err(e) => {
+                log::warn!("greeter: couldn't start HDMI-CEC: {e}");
+                return;
+            }
+        }
+        self.ensure_logind(cx);
+    }
+
+    fn stop_cec(&mut self) {
+        self.cec = None;
+        self.logind = None;
+        self.cec_launch_wake_pending = false;
+        self.cec_adapters.clear();
+    }
+
+    /// Whether at least one HDMI-CEC adapter has valid physical and logical
+    /// addresses and can transmit.
+    pub fn cec_ready(&self) -> bool {
+        self.cec_adapters.iter().any(CecAdapterInfo::ready)
+    }
+
+    /// Ask the television to turn on and switch to this HDMI input over CEC.
+    pub fn maybe_wake_tv(&mut self) {
+        if !self.cfg.cec {
+            return;
+        }
+        self.cec_wakes += 1;
+        if let Some(cec) = &self.cec {
+            cec.wake_tv();
+        }
+    }
+
+    /// Record human input, waking the TV over HDMI-CEC and/or paired LG webOS
+    /// LAN on explicit Home/Guide/wake presses or after idle.
+    pub(crate) fn note_user_input(&mut self, home: bool) {
+        let now = Instant::now();
+        let elapsed = now.saturating_duration_since(self.last_input);
+        self.last_input = now;
+        if home || elapsed >= cec::IDLE_WAKE {
+            self.maybe_wake_tv();
+        }
+        if home || elapsed >= WEBOS_IDLE_WAKE {
+            self.maybe_wake_webos();
+        }
+    }
+
+    /// Handle a systemd-logind session/power event.
+    pub fn on_power_event(&mut self, event: SessionEvent) {
+        if event == SessionEvent::Resumed {
+            log::info!("aizome-greeter: system resumed from suspend");
+            self.maybe_wake_tv();
+            self.maybe_wake_webos();
+        }
+    }
+
+    fn power_changed(&mut self) {
+        let events = self.logind.as_ref().map_or_else(Vec::new, Logind::take_events);
+        for event in events {
+            self.on_power_event(event);
+        }
+    }
+
+    fn cec_event(&mut self, event: CecEvent, cx: &mut Cx<Msg>) {
+        match event {
+            CecEvent::Adapters(adapters) => {
+                self.cec_adapters = adapters;
+                if self.cec_launch_wake_pending && self.cec_ready() {
+                    self.cec_launch_wake_pending = false;
+                    self.maybe_wake_tv();
+                }
+            }
+            CecEvent::Problems(problems) => {
+                for p in problems {
+                    log::warn!("greeter: HDMI-CEC: {p}");
+                }
+            }
+            CecEvent::Input(key) => {
+                self.note_user_input(key == cec::RemoteKey::Home);
+                self.remote(key, cx);
+            }
+        }
     }
 
     fn start_greetd(&mut self, cx: &mut Cx<Msg>) {
@@ -728,6 +818,7 @@ impl Program for Greeter {
         cx.set_appearance(aizome_kit::theme::Appearance::default());
         self.start_greetd(cx);
         self.start_pads(cx);
+        self.start_cec(cx);
         self.start_webos(cx);
         self.sync_windows(cx);
         self.load_avatars(cx);
@@ -782,6 +873,7 @@ impl Program for Greeter {
         match msg {
             Msg::Nothing => {}
             Msg::Pad(e) => self.pad(e, cx),
+            Msg::Cec(e) => self.cec_event(e, cx),
             Msg::PowerEvent => self.power_changed(),
             Msg::Sofa(t) => {
                 self.note_user_input(false);
@@ -800,6 +892,7 @@ impl Program for Greeter {
                 self.login.lost(&why);
                 if self.live && !self.demo {
                     // greetd starts the greeter again.
+                    self.stop_cec();
                     self.stop_webos();
                     cx.quit();
                 }

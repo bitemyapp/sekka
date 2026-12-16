@@ -8,6 +8,9 @@
 //! - [`pinpad`]: a PIN pressed on the controller's buttons, each standing
 //!   for a digit, with chords for a controller short of buttons, and the
 //!   pad that takes it.
+//! - [`cec`]: Linux HDMI-CEC (`/dev/cec*`): waking the television with One
+//!   Touch Play, answering bus queries as a Playback device, and decoding
+//!   the television's remote control.
 //!
 //! Everything is drawn on a 1920 × 1080 design ([`W`], [`H`]) that the
 //! program scales to its surface with [`Fit`]: a television across a room
@@ -16,6 +19,7 @@
 //! text box, a password, a PIN); these only show it and turn presses into
 //! it.
 
+pub mod cec;
 pub mod keyboard;
 pub mod look;
 pub mod pinpad;
