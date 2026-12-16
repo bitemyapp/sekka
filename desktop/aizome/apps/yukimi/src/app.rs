@@ -342,6 +342,22 @@ pub enum Msg {
     Filter(String),
     ShowAll,
     Remove(Removal),
+    /// Inspect an entry in the current user's Nix profile.
+    InspectUserPackage(String),
+    /// Open the user's Nix profile generation history sheet.
+    OpenUserProfileHistory,
+    /// Upgrade one flake-installed package in the current user's Nix profile.
+    UpgradeForMe(String),
+    /// Upgrade every upgradeable flake-installed package in the current user's Nix profile.
+    UpgradeAllForMe,
+    /// Reinstall a user-profile package from the running system's current Nixpkgs.
+    MatchSystemNixpkgs(String),
+    /// Ask to remove all active user-profile packages currently overriding the system.
+    RemoveUserOverrides,
+    /// Ask to roll back the current user's Nix profile (previous generation, or `Some(n)`).
+    RollbackUserProfile(Option<u32>),
+    /// Ask to delete non-current generations of the current user's Nix profile.
+    WipeUserProfileHistory,
 
     // History.
     ToggleGeneration(u32),
@@ -456,6 +472,10 @@ pub struct Yukimi {
     searcher: Option<mpsc::Sender<Query>>,
     /// A package's details, in a sheet.
     pub details: Option<(WindowKey, Package)>,
+    /// A user-profile package's inspector sheet, keyed by its profile entry name.
+    pub user_package: Option<(WindowKey, String)>,
+    /// The user's Nix profile generation history sheet.
+    pub user_profile_history: Option<WindowKey>,
 
     pub filter: String,
     pub show_all: bool,
@@ -543,6 +563,8 @@ impl Yukimi {
             found: None,
             searcher: None,
             details: None,
+            user_package: None,
+            user_profile_history: None,
             filter: String::new(),
             show_all: false,
             opened: BTreeSet::new(),
@@ -639,6 +661,11 @@ impl Yukimi {
         let store = model.store.clone();
         self.model = Arc::new(model);
         self.loading = false;
+        if let Some((_, name)) = &self.user_package
+            && !self.model.user_packages.iter().any(|e| e.name == *name)
+        {
+            self.close_user_package(cx);
+        }
         // What has been applied is no longer a change.
         let configured = self.model.configured.choices.clone();
         self.draft.retain(|setting, values| configured.get(setting) != Some(values));
@@ -820,6 +847,8 @@ impl Yukimi {
             return;
         }
         self.close_details(cx);
+        self.close_user_package(cx);
+        self.close_user_profile_history(cx);
         if let Some(sheet) = self.job_sheet.take() {
             cx.close_window(sheet);
         }
@@ -1042,6 +1071,18 @@ impl Yukimi {
 
     fn close_details(&mut self, cx: &mut Cx<Msg>) {
         if let Some((sheet, _)) = self.details.take() {
+            cx.close_window(sheet);
+        }
+    }
+
+    fn close_user_package(&mut self, cx: &mut Cx<Msg>) {
+        if let Some((sheet, _)) = self.user_package.take() {
+            cx.close_window(sheet);
+        }
+    }
+
+    fn close_user_profile_history(&mut self, cx: &mut Cx<Msg>) {
+        if let Some(sheet) = self.user_profile_history.take() {
             cx.close_window(sheet);
         }
     }
@@ -1724,6 +1765,8 @@ impl Program for Yukimi {
             }
             Msg::Open(package) => {
                 self.close_details(cx);
+                self.close_user_package(cx);
+                self.close_user_profile_history(cx);
                 let sheet = cx.show_sheet(self.window);
                 self.details = Some((sheet, package));
             }
@@ -1744,6 +1787,8 @@ impl Program for Yukimi {
             }
             Msg::InstallForEveryone(attr) => {
                 self.close_details(cx);
+                self.close_user_package(cx);
+                self.close_user_profile_history(cx);
                 match catalog::needing_system(&self.model.catalog, &attr).cloned() {
                     Some(app) => self.install_app(&app, cx),
                     None => self.install_for_everyone(attr, cx),
@@ -1761,6 +1806,101 @@ impl Program for Yukimi {
             }
             Msg::ShowAll => self.show_all = true,
             Msg::Remove(removal) => self.remove(removal, cx),
+            Msg::InspectUserPackage(name) => {
+                if self.model.user_packages.iter().any(|e| e.name == name) {
+                    self.close_user_package(cx);
+                    let sheet = cx.show_sheet(self.window);
+                    self.user_package = Some((sheet, name));
+                }
+            }
+            Msg::OpenUserProfileHistory => {
+                self.close_user_profile_history(cx);
+                let sheet = cx.show_sheet(self.window);
+                self.user_profile_history = Some(sheet);
+            }
+            Msg::UpgradeForMe(name) => {
+                if self.model.user_packages.iter().any(|e| e.name == name && e.can_upgrade()) {
+                    self.run(Operation::UpgradeForMe { names: vec![name] }, cx);
+                }
+            }
+            Msg::UpgradeAllForMe => {
+                let names: Vec<String> =
+                    self.model.upgradeable_user_packages().into_iter().map(|e| e.name.clone()).collect();
+                if !names.is_empty() {
+                    self.run(Operation::UpgradeForMe { names }, cx);
+                }
+            }
+            Msg::MatchSystemNixpkgs(name) => {
+                let found = self
+                    .model
+                    .user_packages
+                    .iter()
+                    .find(|e| e.name == name)
+                    .and_then(|e| e.package_attr().map(str::to_owned));
+                if let Some(attr) = found {
+                    let unfree = self.index.as_ref().and_then(|i| i.get(&attr)).is_some_and(|p| p.unfree);
+                    self.run(Operation::MatchSystemNixpkgs { name, attr, unfree }, cx);
+                }
+            }
+            Msg::RemoveUserOverrides => {
+                let names: Vec<String> =
+                    self.model.shadowing_user_packages().into_iter().map(|e| e.name.clone()).collect();
+                if names.is_empty() {
+                    return;
+                }
+                let shadowed = crate::ui::short_list(&self.model.shadowed_names(), 4);
+                let heading = if names.len() == 1 {
+                    format!("Remove {} from your profile?", names[0])
+                } else {
+                    format!("Remove {} overriding packages from your profile?", names.len())
+                };
+                let body = format!(
+                    "Takes {} out of your own Nix profile so the running system's versions take over again \
+                     ({shadowed}). No password is needed, and the previous profile generation stays in Profile \
+                     History.",
+                    crate::ui::short_list(&names, 4),
+                );
+                self.confirm(heading, body, "Remove".to_owned(), Operation::RemoveUserPackages { names }, cx);
+            }
+            Msg::RollbackUserProfile(generation) => {
+                let target = generation.or_else(|| self.model.user_profile_previous_generation().map(|g| g.number));
+                let Some(n) = target else {
+                    self.note("There is no earlier profile generation to return to", cx);
+                    return;
+                };
+                self.close_user_profile_history(cx);
+                self.confirm(
+                    format!("Return your profile to generation {n}?"),
+                    "Switches your own Nix profile back to this generation. System packages are untouched, newer \
+                     profile generations stay available, and no password is needed."
+                        .to_owned(),
+                    "Return".to_owned(),
+                    Operation::RollbackUserProfile { generation },
+                    cx,
+                );
+            }
+            Msg::WipeUserProfileHistory => {
+                let old = self.model.user_profile_old_generations();
+                if old == 0 {
+                    self.note("No older profile generations to clear", cx);
+                    return;
+                }
+                self.close_user_profile_history(cx);
+                let heading = if old == 1 {
+                    "Clear 1 old profile generation?".to_owned()
+                } else {
+                    format!("Clear {old} old profile generations?")
+                };
+                self.confirm(
+                    heading,
+                    "Removes non-current generations of your own Nix profile so you can no longer roll back to them. \
+                     Your current profile packages stay as they are, and no password is needed."
+                        .to_owned(),
+                    "Clear".to_owned(),
+                    Operation::WipeUserProfileHistory,
+                    cx,
+                );
+            }
 
             Msg::ToggleGeneration(number) => self.toggle_generation(number, cx),
             Msg::Changes(number, changes) => {
@@ -1894,6 +2034,12 @@ impl Program for Yukimi {
                 if self.details.as_ref().is_some_and(|(s, _)| *s == sheet) {
                     self.details = None;
                 }
+                if self.user_package.as_ref().is_some_and(|(s, _)| *s == sheet) {
+                    self.user_package = None;
+                }
+                if self.user_profile_history == Some(sheet) {
+                    self.user_profile_history = None;
+                }
                 if self.branch.as_ref().is_some_and(|b| b.sheet == sheet) {
                     self.branch = None;
                 }
@@ -1954,6 +2100,12 @@ impl Program for Yukimi {
         }
         if self.details.as_ref().is_some_and(|(s, _)| *s == window) {
             self.details = None;
+        }
+        if self.user_package.as_ref().is_some_and(|(s, _)| *s == window) {
+            self.user_package = None;
+        }
+        if self.user_profile_history == Some(window) {
+            self.user_profile_history = None;
         }
         if self.comparison.as_ref().is_some_and(|c| c.sheet == window) {
             self.comparison = None;

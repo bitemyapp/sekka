@@ -5,12 +5,13 @@
 use std::collections::BTreeSet;
 
 use aizome_kit::prelude::*;
-use aizome_kit::row;
+use aizome_kit::{column, row};
 use yukimi_config::edit::ListedPackage;
-use yukimi_system::human_size;
+use yukimi_system::profile::{self, Element as ProfileElement, Origin};
+use yukimi_system::{human_age, human_size};
 
 use super::widgets::{monogram, tap};
-use super::{banner, empty, group, item_row, link, mono, pending, tag};
+use super::{banner, caption, empty, group, item_row, link, mono, pending, short_list, tag};
 use crate::app::{Msg, Page, Removal, Yukimi};
 use crate::model::SystemPackage;
 
@@ -91,32 +92,432 @@ fn added(app: &Yukimi) -> Element<Msg> {
     )
 }
 
+fn user_package_subtitle(app: &Yukimi, element: &ProfileElement) -> (String, Role) {
+    let model = &app.model;
+    let found = element.package_attr().and_then(|attr| app.index.as_ref().and_then(|i| i.get(attr)));
+    let (mut line, role) = if element.shadows_system() {
+        let names: Vec<String> = element.shadows.iter().map(|s| s.name.clone()).collect();
+        let mut s = format!("Overrides system: {}", short_list(&names, 3));
+        if element.origin() == Origin::StorePath {
+            s.push_str(" · pinned store path");
+        }
+        (s, Role::Warning)
+    } else if let Some(pkg) = found {
+        let mut s = pkg.description.clone();
+        if element.from_older_nixpkgs(model.nixpkgs.as_deref()) {
+            if !s.is_empty() {
+                s.push_str(" · ");
+            }
+            s.push_str("from an older system Nixpkgs");
+        }
+        (s, Role::Text3)
+    } else if element.origin() == Origin::StorePath {
+        let s = if !element.commands.is_empty() {
+            format!("Pinned store path · provides {}", short_list(&element.commands, 3))
+        } else if !element.applications.is_empty() {
+            format!("Pinned store path · provides {}", short_list(&element.applications, 2))
+        } else {
+            "Pinned store path (doesn't update with the system)".to_owned()
+        };
+        (s, Role::Text3)
+    } else if let Some(url) = &element.original_url {
+        let s = if !element.commands.is_empty() {
+            format!("{url} · provides {}", short_list(&element.commands, 3))
+        } else {
+            url.clone()
+        };
+        (s, Role::Text3)
+    } else {
+        ("In your user Nix profile".to_owned(), Role::Text3)
+    };
+
+    if !element.active {
+        line = format!("Inactive · {line}");
+    }
+    (line, role)
+}
+
+fn user_package_row(app: &Yukimi, element: &ProfileElement) -> Element<Msg> {
+    let model = &app.model;
+    let title = element.display_name().to_owned();
+    let (subtitle, subtitle_role) = user_package_subtitle(app, element);
+    let version = if !element.version().is_empty() {
+        element.version().to_owned()
+    } else {
+        element
+            .package_attr()
+            .and_then(|attr| app.index.as_ref().and_then(|i| i.get(attr)))
+            .map(|p| p.version.clone())
+            .unwrap_or_default()
+    };
+
+    let mut right: Vec<Element<Msg>> = Vec::new();
+    if !element.active {
+        right.push(tag("inactive", Role::Text3));
+    }
+    if element.shadows_system() {
+        right.push(tag("overrides system", Role::Warning));
+    } else if element.origin() == Origin::StorePath {
+        right.push(tag("pinned build", Role::Text3));
+    } else if element.from_older_nixpkgs(model.nixpkgs.as_deref()) {
+        right.push(tag("older nixpkgs", Role::Warning));
+    }
+    if !version.is_empty() {
+        right.push(mono(version).role(Role::Text3).into());
+    }
+    if element.can_upgrade() {
+        right.push(
+            icon_button(Icon::RefreshCw)
+                .plain()
+                .on_press(Msg::UpgradeForMe(element.name.clone()))
+                .tooltip("Upgrade from its flake")
+                .into(),
+        );
+    }
+    right.push(
+        icon_button(Icon::Info)
+            .plain()
+            .on_press(Msg::InspectUserPackage(element.name.clone()))
+            .tooltip("Inspect in your profile")
+            .into(),
+    );
+    right.push(remove_button("Remove from your profile", Msg::Remove(Removal::ForMe(element.name.clone()))));
+
+    let mut words = column![text(title.clone()).weight(600.0)].spacing(2.0).width(Fill);
+    if !subtitle.is_empty() {
+        words = words.push(text(subtitle).size(12.0).role(subtitle_role).wrap());
+    }
+    let main: Element<Msg> = tap(row![monogram(&title, 28.0), words].spacing(12.0).width(Fill))
+        .on_press(Msg::InspectUserPackage(element.name.clone()))
+        .named(format!("Inspect {title}"))
+        .into();
+
+    container(super::widgets::adapt(main, right, 8.0, 200.0)).padding([8.0, 12.0]).min_height(44.0).width(Fill).into()
+}
+
 /// What the current user installed for themselves.
 fn just_for_you(app: &Yukimi) -> Element<Msg> {
     let model = &app.model;
     let mut rows = Vec::new();
     if model.user_packages.is_empty() {
         rows.push(empty("None yet."));
+    } else {
+        // Put packages overriding the running system first so they're obvious immediately.
+        let mut elements: Vec<&ProfileElement> = model.user_packages.iter().collect();
+        elements.sort_by_key(|e| !e.shadows_system());
+        for element in elements {
+            rows.push(user_package_row(app, element));
+        }
     }
-    for element in &model.user_packages {
-        let title = element.package_attr().unwrap_or(&element.name).to_owned();
-        let fallback = (
-            element.original_url.clone().unwrap_or_default(),
-            element.store_paths.first().map(|p| p.version().to_owned()).unwrap_or_default(),
+
+    let description = match &model.user_profile_path {
+        Some(path) => {
+            let shown = profile::display_path(path);
+            let gens = model.user_profile_generations.len();
+            let gen_note = match (model.user_profile_current_generation(), gens) {
+                (Some(cur), n) if n > 1 => format!(" (generation {}, {n} kept)", cur.number),
+                (Some(cur), _) => format!(" (generation {})", cur.number),
+                (None, n) if n > 0 => format!(" ({n} kept)"),
+                _ => String::new(),
+            };
+            format!(
+                "Installed in {shown}{gen_note}. Takes precedence over system packages on PATH; no password needed."
+            )
+        }
+        None => "Installed into your own profile with nix profile. No password needed.".to_owned(),
+    };
+
+    let mut tools: Vec<Element<Msg>> = Vec::new();
+    let upgradeable = model.upgradeable_user_packages();
+    if !upgradeable.is_empty() {
+        let label = if upgradeable.len() == 1 {
+            "Upgrade 1 Flake Package".to_owned()
+        } else {
+            format!("Upgrade {} Flake Packages", upgradeable.len())
+        };
+        tools.push(
+            button(label)
+                .plain()
+                .compact()
+                .icon(Icon::RefreshCw)
+                .on_press(Msg::UpgradeAllForMe)
+                .tooltip("Run nix profile upgrade on flake-installed packages in your profile")
+                .into(),
         );
-        rows.push(package_row(
-            app,
-            &title,
-            Some(fallback),
-            vec![remove_button("Remove from your profile", Msg::Remove(Removal::ForMe(element.name.clone())))],
-        ));
     }
-    group(
-        "Just for you",
-        Some("Installed into your own profile with nix profile. No password needed.".to_owned()),
-        None,
-        rows,
-    )
+    if !model.user_profile_generations.is_empty() {
+        let label = if model.user_profile_generations.len() == 1 {
+            "Profile history (1)".to_owned()
+        } else {
+            format!("Profile history ({})", model.user_profile_generations.len())
+        };
+        tools.push(link(&label, Msg::OpenUserProfileHistory));
+    }
+    let trailing = (!tools.is_empty()).then(|| row(tools).spacing(12.0).into());
+
+    group("Just for you", Some(description), trailing, rows)
+}
+
+/// Sheet inspecting one package in the current user's Nix profile: its origin,
+/// store paths, exposed commands, any system files it shadows, and actions.
+pub fn user_package_sheet(app: &Yukimi, name: &str, sheet: WindowKey) -> Element<Msg> {
+    let model = &app.model;
+    let Some(element) = model.user_packages.iter().find(|e| e.name == name) else {
+        return container(
+            column![
+                text("Package no longer in your profile").size(17.0).weight(700.0),
+                row![spacer(), button("Close").cancel().on_press(Msg::CloseSheet(sheet))].width(Fill),
+            ]
+            .spacing(12.0)
+            .width(Fill),
+        )
+        .padding(20.0)
+        .width(520.0)
+        .into();
+    };
+
+    let title = element.display_name().to_owned();
+    let version = element.version();
+    let subtitle_mono = match (version.is_empty(), element.name == title) {
+        (false, true) => version.to_owned(),
+        (false, false) => format!("{} · {}", element.name, version),
+        (true, _) => element.name.clone(),
+    };
+
+    let mut header = column![
+        row![
+            monogram(&title, 48.0),
+            column![text(title.clone()).size(20.0).weight(700.0), mono(subtitle_mono)].spacing(3.0),
+        ]
+        .spacing(14.0),
+    ]
+    .spacing(10.0)
+    .width(Fill);
+
+    let mut badges: Vec<Element<Msg>> = vec![tag("just for you", Role::Accent)];
+    if element.shadows_system() {
+        badges.push(tag("overrides system", Role::Warning));
+    }
+    match element.origin() {
+        Origin::Flake => badges.push(tag("flake", Role::Accent)),
+        Origin::PinnedFlake => badges.push(tag(
+            if element.from_older_nixpkgs(model.nixpkgs.as_deref()) { "older nixpkgs" } else { "pinned flake" },
+            if element.from_older_nixpkgs(model.nixpkgs.as_deref()) { Role::Warning } else { Role::Text3 },
+        )),
+        Origin::StorePath => {
+            badges.push(tag("pinned store path", if element.shadows_system() { Role::Warning } else { Role::Text3 }))
+        }
+    }
+    if !element.active {
+        badges.push(tag("inactive", Role::Text3));
+    }
+    header = header.push(row(badges).spacing(6.0));
+
+    let mut body = column(Vec::new()).spacing(14.0).width(Fill);
+    if element.shadows_system() {
+        body = body.push(banner(
+            Icon::TriangleAlert,
+            Role::Warning,
+            "Your user Nix profile comes ahead of /run/current-system/sw in your session, so these system files are \
+             hidden behind your profile's copy until this package is removed."
+                .to_owned(),
+        ));
+        let shadow_rows: Vec<Element<Msg>> = element
+            .shadows
+            .iter()
+            .map(|s| {
+                column![
+                    row![text(s.name.clone()).mono().weight(600.0), spacer(), tag(s.kind.label(), Role::Warning),]
+                        .spacing(8.0)
+                        .width(Fill),
+                    row![
+                        text("Your profile").size(11.5).role(Role::Text3).width(84.0),
+                        text(s.user_target.display().to_string()).mono().size(11.5).width(Fill).wrap().selectable(),
+                    ]
+                    .spacing(8.0)
+                    .width(Fill),
+                    row![
+                        text("System").size(11.5).role(Role::Text3).width(84.0),
+                        text(s.system_target.display().to_string()).mono().size(11.5).width(Fill).wrap().selectable(),
+                    ]
+                    .spacing(8.0)
+                    .width(Fill),
+                ]
+                .spacing(4.0)
+                .padding([8.0, 12.0])
+                .width(Fill)
+                .into()
+            })
+            .collect();
+        body =
+            body.push(column![caption("Overrides on this system"), super::list(shadow_rows)].spacing(6.0).width(Fill));
+    }
+
+    let fact = |label: &str, value: String| -> Element<Msg> {
+        row![
+            text(label.to_owned()).size(12.0).role(Role::Text3).width(104.0),
+            text(value).mono().size(12.0).width(Fill).wrap().selectable(),
+        ]
+        .spacing(10.0)
+        .padding([7.0, 12.0])
+        .width(Fill)
+        .into()
+    };
+
+    let mut facts: Vec<Element<Msg>> = Vec::new();
+    facts.push(fact("Entry name", element.name.clone()));
+    let origin_text = match element.origin() {
+        Origin::Flake => "Unlocked flake (upgrades with nix profile upgrade)".to_owned(),
+        Origin::PinnedFlake if element.from_older_nixpkgs(model.nixpkgs.as_deref()) => {
+            "Pinned to an older system Nixpkgs snapshot".to_owned()
+        }
+        Origin::PinnedFlake => "Pinned flake or Nixpkgs snapshot".to_owned(),
+        Origin::StorePath => "Pinned Nix store path (never updates automatically)".to_owned(),
+    };
+    facts.push(fact("Origin", origin_text));
+    if let Some(path) = &model.user_profile_path {
+        facts.push(fact("Profile", profile::display_path(path)));
+    }
+    if let Some(url) = &element.original_url {
+        facts.push(fact("Flake", url.clone()));
+    }
+    if let Some(url) = &element.url
+        && element.original_url.as_deref() != Some(url.as_str())
+    {
+        facts.push(fact("Locked URL", url.clone()));
+    }
+    if let Some(attr) = &element.attr_path {
+        facts.push(fact("Attribute", attr.clone()));
+    }
+    if let Some(priority) = element.priority {
+        facts.push(fact("Priority", priority.to_string()));
+    }
+    if !element.commands.is_empty() {
+        facts.push(fact("Commands", element.commands.join(", ")));
+    }
+    if !element.applications.is_empty() {
+        facts.push(fact("Desktop apps", element.applications.join(", ")));
+    }
+    for (i, sp) in element.store_paths.iter().enumerate() {
+        let label = if i == 0 { "Store path" } else { "" };
+        facts.push(fact(label, sp.as_str().to_owned()));
+    }
+    body = body.push(column![caption("Profile entry"), super::list(facts)].spacing(6.0).width(Fill));
+
+    let mut actions =
+        row![button("Close").cancel().on_press(Msg::CloseSheet(sheet)), spacer()].spacing(8.0).width(Fill);
+    if element.can_upgrade() {
+        actions = actions.push(
+            button("Upgrade")
+                .icon(Icon::RefreshCw)
+                .on_press(Msg::UpgradeForMe(element.name.clone()))
+                .tooltip("Fetch and switch to the latest build from its flake"),
+        );
+    } else if element.from_older_nixpkgs(model.nixpkgs.as_deref()) {
+        actions = actions.push(
+            button("Match System Nixpkgs")
+                .icon(Icon::RefreshCw)
+                .on_press(Msg::MatchSystemNixpkgs(element.name.clone()))
+                .tooltip("Rebuild this package from the running system's Nixpkgs"),
+        );
+    }
+    actions = actions.push(
+        button("Remove from Profile")
+            .destructive()
+            .icon(Icon::Trash)
+            .on_press(Msg::Remove(Removal::ForMe(element.name.clone()))),
+    );
+
+    let content = column![header, scroll(body).width(Fill).height(Fill), divider().edge(Edge::Line), actions,]
+        .spacing(12.0)
+        .width(Fill)
+        .height(Fill);
+    container(content).padding(20.0).width(640.0).height(580.0).into()
+}
+
+/// Sheet listing the current user's Nix profile generations, with rollback and
+/// history clean-up actions (no administrator password required).
+pub fn user_profile_history_sheet(app: &Yukimi, sheet: WindowKey) -> Element<Msg> {
+    let model = &app.model;
+    let path_note =
+        model.user_profile_path.as_deref().map(profile::display_path).unwrap_or_else(|| "~/.nix-profile".to_owned());
+
+    let mut top_actions: Vec<Element<Msg>> = Vec::new();
+    if model.user_profile_can_rollback() {
+        top_actions.push(
+            button("Roll Back to Previous…")
+                .icon(Icon::Undo2)
+                .on_press(Msg::RollbackUserProfile(None))
+                .tooltip("Switch your user profile back to its previous generation")
+                .into(),
+        );
+    }
+    if model.user_profile_old_generations() > 0 {
+        top_actions.push(
+            button("Clear Old Generations…")
+                .destructive()
+                .icon(Icon::Trash)
+                .on_press(Msg::WipeUserProfileHistory)
+                .tooltip("Delete non-current generations of your user profile")
+                .into(),
+        );
+    }
+
+    let mut rows: Vec<Element<Msg>> = Vec::new();
+    if model.user_profile_generations.is_empty() {
+        rows.push(empty("No profile generations found."));
+    } else {
+        for generation in model.user_profile_generations.iter().rev() {
+            let mut trailing: Vec<Element<Msg>> = Vec::new();
+            if generation.current {
+                trailing.push(tag("current", Role::Success));
+            } else {
+                trailing.push(
+                    button("Return…")
+                        .compact()
+                        .icon(Icon::Undo2)
+                        .on_press(Msg::RollbackUserProfile(Some(generation.number)))
+                        .into(),
+                );
+            }
+            let meta = if generation.created > 0 {
+                format!("{}  ·  {}", human_age(generation.created, app.now()), generation.target.hash())
+            } else {
+                generation.target.hash().to_owned()
+            };
+            rows.push(item_row(
+                None,
+                text(format!("Generation {}", generation.number)).weight(600.0).into(),
+                Some(text(meta).mono().size(11.5).role(Role::Text3).into()),
+                trailing,
+            ));
+        }
+    }
+
+    let mut content = column![
+        text("Your Nix Profile History").size(18.0).weight(700.0),
+        text(format!(
+            "Kept versions of {path_note}. Every nix profile change saves the previous generation here. Returning or \
+             clearing old generations only affects your own profile and needs no password."
+        ))
+        .size(12.5)
+        .role(Role::Text2)
+        .wrap(),
+    ]
+    .spacing(12.0)
+    .width(Fill)
+    .height(Fill);
+
+    if !top_actions.is_empty() {
+        content = content.push(row(top_actions).spacing(8.0));
+    }
+
+    content = content
+        .push(scroll(super::list(rows)).width(Fill).height(Fill))
+        .push(divider().edge(Edge::Line))
+        .push(row![spacer(), button("Close").cancel().on_press(Msg::CloseSheet(sheet))].width(Fill));
+
+    container(content).padding(20.0).width(620.0).height(480.0).into()
 }
 
 /// A package list written in the main configuration file: for everyone
@@ -279,6 +680,19 @@ pub fn page(app: &Yukimi) -> Element<Msg> {
             format!("{why}. Add ./yukimi.nix to its imports to install for everyone.")
         };
         c = c.push(banner(Icon::TriangleAlert, Role::Warning, words));
+    }
+    let shadowing = model.shadowing_user_packages();
+    if !shadowing.is_empty() {
+        let label = if shadowing.len() == 1 {
+            "Remove Override…".to_owned()
+        } else {
+            format!("Remove {} Overrides…", shadowing.len())
+        };
+        if let Some(warning) =
+            super::shadow_banner(app, button(label).icon(Icon::Trash).on_press(Msg::RemoveUserOverrides).into())
+        {
+            c = c.push(warning);
+        }
     }
     c = c.push(added(app));
     c = c.push(just_for_you(app));

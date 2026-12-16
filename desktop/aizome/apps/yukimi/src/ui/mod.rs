@@ -46,6 +46,14 @@ pub fn view(app: &Yukimi, window: WindowKey) -> Element<Msg> {
     {
         return discover::details(app, package, *sheet);
     }
+    if let Some((sheet, name)) = &app.user_package
+        && *sheet == window
+    {
+        return installed::user_package_sheet(app, name, *sheet);
+    }
+    if app.user_profile_history == Some(window) {
+        return installed::user_profile_history_sheet(app, window);
+    }
     if let Some(chooser) = &app.branch
         && chooser.sheet == window
     {
@@ -423,6 +431,53 @@ pub fn banner<Msg: 'static>(icon_name: Icon, role: Role, words: String) -> Eleme
             .spacing(10.0)
             .width(Fill),
     )
+}
+
+/// Format up to `limit` names as `a, b, c` or `a, b, c, and N more`.
+pub fn short_list(items: &[String], limit: usize) -> String {
+    if items.len() <= limit {
+        items.join(", ")
+    } else {
+        format!("{}, and {} more", items[..limit].join(", "), items.len() - limit)
+    }
+}
+
+/// Warning banner shown when active user-profile packages override different
+/// builds in `/run/current-system/sw`.
+pub fn shadow_banner(app: &Yukimi, trailing: Element<Msg>) -> Option<Element<Msg>> {
+    let shadowing = app.model.shadowing_user_packages();
+    if shadowing.is_empty() {
+        return None;
+    }
+    let names = app.model.shadowed_names();
+    let shown = short_list(&names, 3);
+    let words = if shadowing.len() == 1 {
+        format!(
+            "1 package in your user Nix profile overrides the system ({shown}). System updates won't take effect for \
+             it until it is removed from your profile."
+        )
+    } else {
+        format!(
+            "{} packages in your user Nix profile override the system ({shown}). System updates won't take effect for \
+             them until they are removed from your profile.",
+            shadowing.len()
+        )
+    };
+    Some(widgets::noted(
+        Role::Warning,
+        widgets::adapt(
+            row![
+                icon(Icon::TriangleAlert).size(16.0).role(Role::Warning),
+                text(words).wrap().role(Role::Text).width(Fill),
+            ]
+            .spacing(10.0)
+            .width(Fill)
+            .into(),
+            vec![trailing],
+            10.0,
+            240.0,
+        ),
+    ))
 }
 
 /// A plain button that goes somewhere: "See what's installed →".

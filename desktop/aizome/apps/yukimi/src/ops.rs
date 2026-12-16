@@ -59,6 +59,18 @@ pub enum Operation {
     InstallForMe { attr: String, unfree: bool },
     /// Remove a package from the current user's profile.
     RemoveForMe { name: String },
+    /// Remove several packages from the current user's profile in one generation.
+    RemoveUserPackages { names: Vec<String> },
+    /// Upgrade one or more flake-installed packages in the current user's profile.
+    UpgradeForMe { names: Vec<String> },
+    /// Replace a Nixpkgs-snapshot package in the current user's profile with the
+    /// running system's current Nixpkgs build.
+    MatchSystemNixpkgs { name: String, attr: String, unfree: bool },
+    /// Roll back the current user's Nix profile to its previous generation, or
+    /// to a specific generation number.
+    RollbackUserProfile { generation: Option<u32> },
+    /// Delete non-current generations of the current user's Nix profile.
+    WipeUserProfileHistory,
     /// Install or remove for everyone; `what` names it for the dialog.
     ChangeSystem { change: SystemChange, what: String, adding: bool },
     /// Update some of a flake's inputs.
@@ -107,6 +119,20 @@ impl Operation {
             Operation::CheckedUpdate { operation, .. } => operation.title(),
             Operation::InstallForMe { attr, .. } => format!("Installing {attr} for you"),
             Operation::RemoveForMe { name } => format!("Removing {name}"),
+            Operation::RemoveUserPackages { names } => match names.as_slice() {
+                [one] => format!("Removing {one}"),
+                _ => format!("Removing {} packages from your profile", names.len()),
+            },
+            Operation::UpgradeForMe { names } => match names.as_slice() {
+                [one] => format!("Upgrading {one}"),
+                _ => format!("Upgrading {} packages in your profile", names.len()),
+            },
+            Operation::MatchSystemNixpkgs { attr, .. } => format!("Updating {attr} to system Nixpkgs"),
+            Operation::RollbackUserProfile { generation: Some(n) } => {
+                format!("Returning your profile to generation {n}")
+            }
+            Operation::RollbackUserProfile { generation: None } => "Rolling back your profile".to_owned(),
+            Operation::WipeUserProfileHistory => "Clearing old profile generations".to_owned(),
             Operation::ChangeSystem { what, adding: true, .. } => format!("Installing {what} for everyone"),
             Operation::ChangeSystem { what, adding: false, .. } => format!("Removing {what}"),
             Operation::UpdateFlake { .. } | Operation::UpdateChannels => "Updating your system".to_owned(),
@@ -130,6 +156,22 @@ impl Operation {
             Operation::CheckedUpdate { operation, .. } => operation.done(),
             Operation::InstallForMe { attr, .. } => format!("{attr} is installed for you"),
             Operation::RemoveForMe { name } => format!("{name} is removed"),
+            Operation::RemoveUserPackages { names } => match names.as_slice() {
+                [one] => format!("{one} is removed"),
+                _ => format!("{} packages removed from your profile", names.len()),
+            },
+            Operation::UpgradeForMe { names } => match names.as_slice() {
+                [one] => format!("{one} is up to date"),
+                _ => "Your profile packages are up to date".to_owned(),
+            },
+            Operation::MatchSystemNixpkgs { attr, .. } => format!("{attr} now matches your system's Nixpkgs"),
+            Operation::RollbackUserProfile { generation: Some(n) } => {
+                format!("Your profile is on generation {n}")
+            }
+            Operation::RollbackUserProfile { generation: None } => {
+                "Your profile returned to its previous generation".to_owned()
+            }
+            Operation::WipeUserProfileHistory => "Old profile generations are removed".to_owned(),
             Operation::ChangeSystem { what, adding: true, .. } => format!("{what} is installed for everyone"),
             Operation::ChangeSystem { what, adding: false, .. } => format!("{what} is removed"),
             Operation::UpdateSekka { .. } => "Update prepared; checking completion".to_owned(),
@@ -198,7 +240,17 @@ impl Operation {
 
     /// Whether this changes the whole system (and asks for a password).
     pub fn is_system(&self) -> bool {
-        !matches!(self, Operation::InstallForMe { .. } | Operation::RemoveForMe { .. } | Operation::CheckUpdate { .. })
+        !matches!(
+            self,
+            Operation::InstallForMe { .. }
+                | Operation::RemoveForMe { .. }
+                | Operation::RemoveUserPackages { .. }
+                | Operation::UpgradeForMe { .. }
+                | Operation::MatchSystemNixpkgs { .. }
+                | Operation::RollbackUserProfile { .. }
+                | Operation::WipeUserProfileHistory
+                | Operation::CheckUpdate { .. }
+        )
     }
 
     pub fn is_update(&self) -> bool {
@@ -245,7 +297,13 @@ impl Operation {
         let mut push = |items: &[&str]| a.extend(items.iter().map(|s| (*s).to_owned()));
         match self {
             Operation::CheckUpdate { .. } | Operation::CheckedUpdate { .. } => unreachable!(),
-            Operation::InstallForMe { .. } | Operation::RemoveForMe { .. } => {}
+            Operation::InstallForMe { .. }
+            | Operation::RemoveForMe { .. }
+            | Operation::RemoveUserPackages { .. }
+            | Operation::UpgradeForMe { .. }
+            | Operation::MatchSystemNixpkgs { .. }
+            | Operation::RollbackUserProfile { .. }
+            | Operation::WipeUserProfileHistory => {}
             Operation::ChangeSystem { change, .. } => {
                 push(&["change"]);
                 if let Some(packages) = &change.packages {
@@ -335,6 +393,61 @@ impl Operation {
             Operation::RemoveForMe { name } => {
                 let mut c = nix::command();
                 c.args(["profile", "remove", "--log-format", "internal-json", "-v", name]);
+                vec![step(Run { command: c, as_root: false })]
+            }
+            Operation::RemoveUserPackages { names } => {
+                let mut c = nix::command();
+                c.args(["profile", "remove", "--log-format", "internal-json", "-v"]);
+                c.args(names);
+                vec![step(Run { command: c, as_root: false })]
+            }
+            Operation::UpgradeForMe { names } => {
+                let mut c = nix::command();
+                c.args(["profile", "upgrade", "--log-format", "internal-json", "-v"]);
+                if names.is_empty() {
+                    c.arg("--all");
+                } else {
+                    c.args(names);
+                }
+                vec![step(Run { command: c, as_root: false })]
+            }
+            Operation::MatchSystemNixpkgs { name, attr, unfree } => {
+                // Build the replacement first so a failed build never removes the existing entry.
+                let installable = format!("{}#{attr}", model.nixpkgs_ref());
+                let mut build = nix::command();
+                build.args(["build", "--no-link", "--log-format", "internal-json", "-v"]);
+                if *unfree {
+                    build.env("NIXPKGS_ALLOW_UNFREE", "1").arg("--impure");
+                }
+                build.arg(&installable);
+
+                let mut remove = nix::command();
+                remove.args(["profile", "remove", "--log-format", "internal-json", "-v", name]);
+
+                let mut install = nix::command();
+                install.args(["profile", "install", "--log-format", "internal-json", "-v"]);
+                if *unfree {
+                    install.env("NIXPKGS_ALLOW_UNFREE", "1").arg("--impure");
+                }
+                install.arg(installable);
+
+                vec![
+                    step(Run { command: build, as_root: false }),
+                    step(Run { command: remove, as_root: false }),
+                    step(Run { command: install, as_root: false }),
+                ]
+            }
+            Operation::RollbackUserProfile { generation } => {
+                let mut c = nix::command();
+                c.args(["profile", "rollback", "--log-format", "internal-json", "-v"]);
+                if let Some(n) = generation {
+                    c.args(["--to", &n.to_string()]);
+                }
+                vec![step(Run { command: c, as_root: false })]
+            }
+            Operation::WipeUserProfileHistory => {
+                let mut c = nix::command();
+                c.args(["profile", "wipe-history", "--log-format", "internal-json", "-v"]);
                 vec![step(Run { command: c, as_root: false })]
             }
             Operation::UpdateFlake { inputs } => update_steps(self, model, inputs),
@@ -627,6 +740,72 @@ mod tests {
         assert_eq!(choose.done(), "The desktops and the login screen changed");
         let try_it = try_command("nixpkgs", "cowsay", "cowsay", false);
         assert_eq!(try_it, ["env", "nix", "shell", "nixpkgs#cowsay", "--command", "cowsay"]);
+
+        // User-profile operations never escalate to root or invoke yukimi-helper.
+        let remove_many =
+            Operation::RemoveUserPackages { names: vec!["aizome-koe".into(), "discord-startup-fix".into()] };
+        assert!(!remove_many.is_system());
+        assert!(remove_many.helper_args(None).is_empty());
+        let run = remove_many.steps(&model).remove(0)().unwrap().unwrap();
+        assert!(!run.as_root);
+        assert!(args(run).ends_with(&[
+            "remove".into(),
+            "--log-format".into(),
+            "internal-json".into(),
+            "-v".into(),
+            "aizome-koe".into(),
+            "discord-startup-fix".into()
+        ]));
+
+        let upgrade = Operation::UpgradeForMe { names: vec!["just".into()] };
+        assert!(!upgrade.is_system());
+        let run = upgrade.steps(&model).remove(0)().unwrap().unwrap();
+        assert!(!run.as_root);
+        assert!(args(run).ends_with(&[
+            "upgrade".into(),
+            "--log-format".into(),
+            "internal-json".into(),
+            "-v".into(),
+            "just".into()
+        ]));
+
+        let match_sys = Operation::MatchSystemNixpkgs { name: "btop".into(), attr: "btop".into(), unfree: false };
+        assert!(!match_sys.is_system());
+        let mut steps = match_sys.steps(&model);
+        assert_eq!(steps.len(), 3);
+        let build_run = steps.remove(0)().unwrap().unwrap();
+        let remove_run = steps.remove(0)().unwrap().unwrap();
+        let install_run = steps.remove(0)().unwrap().unwrap();
+        assert!(!build_run.as_root && !remove_run.as_root && !install_run.as_root);
+        assert!(args(build_run).contains(&"build".to_owned()));
+        assert!(args(remove_run).ends_with(&["btop".to_owned()]));
+        assert!(
+            args(install_run).ends_with(&["path:/nix/store/0123456789abcdfghijklmnpqrsvwxyz-source#btop".to_owned()])
+        );
+
+        let rb = Operation::RollbackUserProfile { generation: Some(82) };
+        assert!(!rb.is_system());
+        let run = rb.steps(&model).remove(0)().unwrap().unwrap();
+        assert!(!run.as_root);
+        assert!(args(run).ends_with(&[
+            "rollback".into(),
+            "--log-format".into(),
+            "internal-json".into(),
+            "-v".into(),
+            "--to".into(),
+            "82".into()
+        ]));
+
+        let wipe = Operation::WipeUserProfileHistory;
+        assert!(!wipe.is_system());
+        let run = wipe.steps(&model).remove(0)().unwrap().unwrap();
+        assert!(!run.as_root);
+        assert!(args(run).ends_with(&[
+            "wipe-history".into(),
+            "--log-format".into(),
+            "internal-json".into(),
+            "-v".into()
+        ]));
     }
 
     #[test]

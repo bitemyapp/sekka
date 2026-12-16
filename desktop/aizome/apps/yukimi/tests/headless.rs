@@ -1176,3 +1176,214 @@ fn authentication_failure_offers_an_explicit_retry_and_runs_it_once() {
     settle(&mut h, |a| a.job.as_ref().is_some_and(|j| j.outcome.is_some()));
     assert_eq!(ran.lock().unwrap().as_slice(), [operation.clone(), operation]);
 }
+
+#[test]
+fn user_profile_overrides_warn_inspect_upgrade_rollback_and_remove_without_root() {
+    use std::path::PathBuf;
+
+    use yukimi_store::StorePath;
+    use yukimi_system::generations::Generation;
+    use yukimi_system::profile::{Element, Shadow, ShadowKind};
+
+    const H1: &str = "0123456789abcdfghijklmnpqrsvwxyz";
+    const H2: &str = "zyxwvsrqpnmlkjihgfdcba9876543210";
+    const H3: &str = "11111111111111111111111111111111";
+
+    let mut model = aizome_yukimi::fixture::model();
+    model.user_profile_path = Some(PathBuf::from("/home/callen/.local/state/nix/profiles/profile"));
+    model.user_profile_generations = vec![
+        Generation {
+            number: 83,
+            link: PathBuf::from("/home/callen/.local/state/nix/profiles/profile-83-link"),
+            target: StorePath::parse(&format!("/nix/store/{H1}-profile")).unwrap(),
+            created: aizome_yukimi::fixture::NOW - 7200,
+            nixos_version: None,
+            kernel_version: None,
+            current: false,
+            active: false,
+            booted: false,
+        },
+        Generation {
+            number: 84,
+            link: PathBuf::from("/home/callen/.local/state/nix/profiles/profile-84-link"),
+            target: StorePath::parse(&format!("/nix/store/{H2}-profile")).unwrap(),
+            created: aizome_yukimi::fixture::NOW - 60,
+            nixos_version: None,
+            kernel_version: None,
+            current: true,
+            active: true,
+            booted: false,
+        },
+    ];
+    model.user_packages = vec![
+        Element {
+            name: "aizome-koe".into(),
+            attr_path: None,
+            original_url: None,
+            url: None,
+            priority: Some(5),
+            store_paths: vec![StorePath::parse(&format!("/nix/store/{H1}-aizome-koe-0.1.0")).unwrap()],
+            active: true,
+            commands: vec!["aizome-koe".into()],
+            applications: Vec::new(),
+            shadows: vec![Shadow {
+                kind: ShadowKind::Command,
+                name: "aizome-koe".into(),
+                user_target: PathBuf::from(format!("/nix/store/{H1}-aizome-koe-0.1.0/bin/aizome-koe")),
+                system_target: PathBuf::from(format!("/nix/store/{H2}-aizome-0.1.0/bin/aizome-koe")),
+            }],
+        },
+        Element {
+            name: "discord-startup-fix".into(),
+            attr_path: None,
+            original_url: None,
+            url: None,
+            priority: Some(5),
+            store_paths: vec![StorePath::parse(&format!("/nix/store/{H1}-discord-startup-fix")).unwrap()],
+            active: true,
+            commands: vec!["Discord".into(), "discord".into()],
+            applications: Vec::new(),
+            shadows: vec![Shadow {
+                kind: ShadowKind::Command,
+                name: "discord".into(),
+                user_target: PathBuf::from(format!("/nix/store/{H1}-discord-startup-fix/bin/discord")),
+                system_target: PathBuf::from(format!("/nix/store/{H2}-discord-1.0.171/bin/discord")),
+            }],
+        },
+        Element {
+            name: "just".into(),
+            attr_path: Some("legacyPackages.x86_64-linux.just".into()),
+            original_url: Some("flake:nixpkgs".into()),
+            url: Some("github:NixOS/nixpkgs/abc".into()),
+            priority: Some(5),
+            store_paths: vec![StorePath::parse(&format!("/nix/store/{H1}-just-1.58.0")).unwrap()],
+            active: true,
+            commands: vec!["just".into()],
+            applications: Vec::new(),
+            shadows: Vec::new(),
+        },
+        Element {
+            name: "btop".into(),
+            attr_path: Some("legacyPackages.x86_64-linux.btop".into()),
+            original_url: Some(format!("path:/nix/store/{H3}-source")),
+            url: Some(format!("path:/nix/store/{H3}-source")),
+            priority: Some(5),
+            store_paths: vec![StorePath::parse(&format!("/nix/store/{H1}-btop-1.4.5")).unwrap()],
+            active: true,
+            commands: vec!["btop".into()],
+            applications: Vec::new(),
+            shadows: Vec::new(),
+        },
+    ];
+
+    let ran = Arc::new(Mutex::new(Vec::new()));
+    let record = ran.clone();
+    let runner = Runner::Mock(Arc::new(move |op| {
+        record.lock().unwrap().push(op.clone());
+        vec![Box::new(move || {
+            let mut command = std::process::Command::new("sh");
+            command.args(["-c", WORKS]);
+            Ok(Some(Run { command, as_root: false }))
+        })]
+    }));
+    let mut app = Yukimi::with(Source::Sample(Arc::new(model)), runner, Clock::Fixed(aizome_yukimi::fixture::NOW, 21));
+    app.index = Some(Arc::new(aizome_yukimi::fixture::index()));
+    let mut h = Harness::new(app);
+    let w = h.window();
+
+    // Overview surfaces the system override warning and links directly to Installed.
+    assert!(
+        h.texts(w).iter().any(|t| t.contains("2 packages in your user Nix profile override the system")),
+        "{:?}",
+        h.texts(w)
+    );
+    assert!(h.texts(w).iter().any(|t| t.contains("2 overriding the system")), "{:?}", h.texts(w));
+    assert!(h.click_text(w, "Manage in Installed →"));
+    assert_eq!(h.program().page, Page::Installed);
+
+    // Updates also warns so users don't wonder why system updates didn't take effect.
+    h.send(Msg::Show(Page::Updates));
+    assert!(
+        h.texts(w).iter().any(|t| t.contains("2 packages in your user Nix profile override the system")),
+        "{:?}",
+        h.texts(w)
+    );
+
+    // Installed shows the override banner, tags, upgrade button, and profile history link.
+    h.send(Msg::Show(Page::Installed));
+    assert!(has(&h, w, "Remove 2 Overrides…"), "{:?}", h.texts(w));
+    assert!(has(&h, w, "overrides system"), "{:?}", h.texts(w));
+    assert!(has(&h, w, "older nixpkgs"), "{:?}", h.texts(w));
+    assert!(has(&h, w, "Upgrade 1 Flake Package"), "{:?}", h.texts(w));
+    assert!(has(&h, w, "Profile history (2) →"), "{:?}", h.texts(w));
+
+    // Inspecting a shadowing store-path package shows both user & system paths and no Upgrade button.
+    h.send(Msg::InspectUserPackage("aizome-koe".into()));
+    let sheet = h.program().user_package.as_ref().unwrap().0;
+    assert!(has(&h, sheet, "OVERRIDES ON THIS SYSTEM"), "{:?}", h.texts(sheet));
+    assert!(
+        h.texts(sheet).iter().any(|t| t.contains(&format!("/nix/store/{H1}-aizome-koe-0.1.0/bin/aizome-koe"))),
+        "{:?}",
+        h.texts(sheet)
+    );
+    assert!(
+        h.texts(sheet).iter().any(|t| t.contains(&format!("/nix/store/{H2}-aizome-0.1.0/bin/aizome-koe"))),
+        "{:?}",
+        h.texts(sheet)
+    );
+    assert!(!has(&h, sheet, "Upgrade"));
+    assert!(h.click_text(sheet, "Close"));
+    assert!(h.program().user_package.is_none());
+
+    // Inspecting a flake package offers Upgrade and runs it as a non-system user operation.
+    h.send(Msg::InspectUserPackage("just".into()));
+    let sheet = h.program().user_package.as_ref().unwrap().0;
+    assert!(h.click_text(sheet, "Upgrade"));
+    settle(&mut h, |a| a.job.as_ref().is_some_and(|j| j.outcome.is_some()));
+    h.advance(Duration::from_secs(1));
+    assert_eq!(ran.lock().unwrap().as_slice(), [Operation::UpgradeForMe { names: vec!["just".into()] }]);
+    assert!(!ran.lock().unwrap()[0].is_system());
+
+    // Inspecting an older Nixpkgs snapshot offers Match System Nixpkgs.
+    h.send(Msg::InspectUserPackage("btop".into()));
+    let sheet = h.program().user_package.as_ref().unwrap().0;
+    assert!(h.click_text(sheet, "Match System Nixpkgs"), "{:?}", h.texts(sheet));
+    settle(&mut h, |a| a.job.as_ref().is_some_and(|j| j.outcome.is_some()));
+    h.advance(Duration::from_secs(1));
+    assert_eq!(
+        ran.lock().unwrap().last(),
+        Some(&Operation::MatchSystemNixpkgs { name: "btop".into(), attr: "btop".into(), unfree: false })
+    );
+
+    // Bulk override removal asks for confirmation (no password) and removes both overrides together.
+    h.send(Msg::RemoveUserOverrides);
+    assert!(has(&h, w, "Remove 2 overriding packages from your profile?"), "{:?}", h.texts(w));
+    assert!(click_last(&mut h, w, "Remove"));
+    settle(&mut h, |a| a.job.as_ref().is_some_and(|j| j.outcome.is_some()));
+    h.advance(Duration::from_secs(1));
+    assert_eq!(
+        ran.lock().unwrap().last(),
+        Some(&Operation::RemoveUserPackages { names: vec!["aizome-koe".into(), "discord-startup-fix".into()] })
+    );
+
+    // Profile history sheet lists kept generations and runs rollback and wipe-history as user operations.
+    h.send(Msg::OpenUserProfileHistory);
+    let sheet = h.program().user_profile_history.unwrap();
+    assert!(has(&h, sheet, "Generation 84"), "{:?}", h.texts(sheet));
+    assert!(has(&h, sheet, "Generation 83"), "{:?}", h.texts(sheet));
+    assert!(h.click_text(sheet, "Return…"));
+    assert!(has(&h, w, "Return your profile to generation 83?"), "{:?}", h.texts(w));
+    assert!(click_last(&mut h, w, "Return"));
+    settle(&mut h, |a| a.job.as_ref().is_some_and(|j| j.outcome.is_some()));
+    h.advance(Duration::from_secs(1));
+    assert_eq!(ran.lock().unwrap().last(), Some(&Operation::RollbackUserProfile { generation: Some(83) }));
+
+    h.send(Msg::OpenUserProfileHistory);
+    let sheet = h.program().user_profile_history.unwrap();
+    assert!(h.click_text(sheet, "Clear Old Generations…"));
+    assert!(has(&h, w, "Clear 1 old profile generation?"), "{:?}", h.texts(w));
+    assert!(click_last(&mut h, w, "Clear"));
+    settle(&mut h, |a| a.job.as_ref().is_some_and(|j| j.outcome.is_some()));
+    assert_eq!(ran.lock().unwrap().last(), Some(&Operation::WipeUserProfileHistory));
+    assert!(ran.lock().unwrap().iter().all(|op| !op.is_system()));
+}
