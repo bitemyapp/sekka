@@ -377,6 +377,9 @@ pub struct Settings {
     pub browser: Option<String>,
     /// LG webOS TV wake and HDMI input switching over the local network.
     pub lg_tv: LgTvSettings,
+    /// Let Chanoma take control of HDMI-CEC adapters and listen to the TV remote.
+    #[serde(default = "yes")]
+    pub cec_enabled: bool,
     /// Wake the television and switch its input with HDMI-CEC One Touch Play.
     #[serde(default = "yes")]
     pub cec_wake: bool,
@@ -412,6 +415,7 @@ impl Default for Settings {
             controller_labels: BTreeMap::new(),
             browser: None,
             lg_tv: LgTvSettings::default(),
+            cec_enabled: true,
             cec_wake: true,
             setup_done: false,
         }
@@ -715,6 +719,7 @@ mod tests {
         assert_eq!(s.lg_tv, LgTvSettings::default());
         assert!(!s.lg_tv.is_paired());
         assert_eq!(s.lg_tv.clamped_hdmi(), 1);
+        assert!(s.cec_enabled);
         assert!(s.cec_wake);
     }
 }
