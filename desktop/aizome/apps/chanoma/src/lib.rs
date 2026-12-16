@@ -4,6 +4,9 @@
 //!
 //! - [`pad`]: controllers, read from their event devices and held
 //!   exclusively while Chanoma runs.
+//! - [`cec`]: HDMI-CEC (`/dev/cec*`): waking the television with One Touch
+//!   Play, answering bus queries as a Playback device, and reading TV remote
+//!   keys.
 //! - [`retro`]: games, through libretro cores Chanoma drives itself.
 //! - [`browser`]: services, full screen in a browser the controller drives
 //!   through the compositor; [`devtools`] keeps its pages to the
@@ -20,6 +23,7 @@
 pub mod app;
 pub mod art;
 pub mod browser;
+pub mod cec;
 pub mod clock;
 pub mod collection;
 pub mod devtools;

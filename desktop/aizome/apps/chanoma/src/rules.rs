@@ -318,6 +318,10 @@ impl LgTvSettings {
     }
 }
 
+fn yes() -> bool {
+    true
+}
+
 /// Everything the grown-ups set.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -373,6 +377,9 @@ pub struct Settings {
     pub browser: Option<String>,
     /// LG webOS TV wake and HDMI input switching over the local network.
     pub lg_tv: LgTvSettings,
+    /// Wake the television and switch its input with HDMI-CEC One Touch Play.
+    #[serde(default = "yes")]
+    pub cec_wake: bool,
     /// A grown-up has been through the first setup.
     pub setup_done: bool,
 }
@@ -405,6 +412,7 @@ impl Default for Settings {
             controller_labels: BTreeMap::new(),
             browser: None,
             lg_tv: LgTvSettings::default(),
+            cec_wake: true,
             setup_done: false,
         }
     }
@@ -707,5 +715,6 @@ mod tests {
         assert_eq!(s.lg_tv, LgTvSettings::default());
         assert!(!s.lg_tv.is_paired());
         assert_eq!(s.lg_tv.clamped_hdmi(), 1);
+        assert!(s.cec_wake);
     }
 }

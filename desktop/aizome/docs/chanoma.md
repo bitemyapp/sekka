@@ -78,6 +78,7 @@ explicitly (and Chanoma also looks in NixOS's profiles).
 | Module | |
 |---|---|
 | `pad/` | Controllers from `/dev/input`: hot-plug through inotify, the exclusive grab, player slots, mappings, menu navigation with repeat, batteries, rumble |
+| `cec.rs` | HDMI-CEC from `/dev/cec*`: inotify hot-plug, Playback logical address, One Touch Play wake, passive bus replies, TV remote keys |
 | `retro/` | The libretro frontend: the C interface, the host (callbacks, environment, core options), the cores' log (`log.c`, in C for printf's arguments), the calls into cores with their C++ exceptions caught (`guard.cpp`), video, OpenGL for the cores that draw with it, sound, the consoles' BIOS images, and a session thread per game |
 | `browser.rs` | Services in Chrome: profiles, kiosk flags, the window followed through the compositor's IPC, input through it |
 | `devtools.rs` | Services kept to their sites, and Chanoma's keyboard asking and typing on their pages, over the browser's DevTools pipe |
@@ -388,6 +389,44 @@ account's Chanoma starts without one.
 
 Games read the controllers' state from shared atomics the thread keeps
 current, not through messages.
+
+### HDMI-CEC
+
+Chanoma talks directly to Linux `/dev/cec*` adapters (`cec.rs`) on a
+background thread, without external CEC libraries. Aizome's NixOS module
+installs a udev rule (`SUBSYSTEM=="cec", TAG+="uaccess"`) when Chanoma is
+enabled so local seat users — including the `tv` kiosk account, which is
+not in `video` — can open CEC adapters as they appear. Stock NixOS kernels
+(`linuxPackages_latest`) already enable `CONFIG_DRM_DISPLAY_DP_AUX_CEC=y`
+and `CONFIG_CEC_CORE=m`, so DisplayPort-to-HDMI adapters with DP-AUX CEC
+tunneling as well as USB CEC bridges expose `/dev/cec*` out of the box
+without custom kernel patches.
+
+- **Discovery and logical address.** The thread watches `/dev` with
+  `inotify` (`IN_CREATE | IN_ATTRIB | IN_DELETE | IN_MOVED_TO`, retrying
+  when logind's `uaccess` ACL arrives). Once an adapter reports a valid
+  physical address (`!= 0xFFFF`, including across `CEC_EVENT_STATE_CHANGE`
+  updates), Chanoma claims a `Playback Device` logical address with OSD
+  name `"Chanoma"` (falling back to unregistered if the playback slots are
+  full, and leaving `CEC_LOG_ADDRS_FL_ALLOW_RC_PASSTHRU` off so TV remote
+  keys aren't duplicated through `rc-core`).
+- **One Touch Play.** When *Wake TV with HDMI-CEC* is enabled in *Settings ›
+  Chanoma* (on by default), Chanoma sends `<Image View On>` to the TV
+  followed by broadcast `<Active Source>` (debounced with a 5-second
+  cooldown) on: launching in `--tv` mode (as soon as an adapter has valid
+  physical and logical addresses), system resume from suspend via
+  `systemd-logind` `PrepareForSleep(false)` (without holding a sleep delay
+  inhibitor), a controller connecting, pressing Home (`Input::Home` /
+  `Button::Guide`), or the first user/controller input after at least 60
+  seconds idle. *Settings › Chanoma* shows the detected adapter and
+  physical address (or *No HDMI-CEC adapter detected*) and offers a manual
+  *Wake TV now* action whenever an adapter is ready.
+- **Bus replies and TV remote.** While running, Chanoma answers
+  `<Request Active Source>` (while active), `<Give Device Power Status>`,
+  `<Give Physical Address>`, `<Give OSD Name>`, and `<Menu Request>`, and
+  translates `<User Control Pressed>` remote keys (arrows, Select/Enter,
+  Exit/Return, Root/Contents Menu, Play/Pause, and digits 0–9) into
+  Chanoma's normal input path.
 
 ### The way home
 
@@ -1859,11 +1898,22 @@ cargo run --release -p aizome-chanoma --example library -- FOLDER… \
   they showed. Two end users' reviews of the build before are in
   `docs/chanoma-user-review.md`.
 
+- **HDMI-CEC**: unit tests in `cec.rs` verify exact `<linux/cec.h>` struct
+  sizes, field offsets, and ioctl request numbers, One Touch Play frames,
+  passive bus replies and active-source tracking, TV remote key mapping,
+  and wake debounce; headless integration tests in `tests/chanoma.rs`
+  verify the *Settings › Chanoma* toggle persistence and adapter status,
+  TV remote navigation, and all wake triggers; and
+  `checks.aizome-chanoma-defaults` verifies the `SUBSYSTEM=="cec",
+  TAG+="uaccess"` udev rule is installed when `chanoma.enable = true` and
+  omitted when `false`.
+
 Not yet checked: a physical controller (Bluetooth pairing, and the
 mappings of real pads: Xbox, PlayStation, Switch Pro, 8BitDo), the
 Bluetooth pairing screen against BlueZ itself (its test's is a
-stand-in), DRM services (Netflix and the like) in Google Chrome, sound,
-the ISO, or a television. These need doing before calling any of it
+stand-in), physical HDMI-CEC hardware (a real TV, DP-AUX CEC adapter, or
+USB-CEC bridge), DRM services (Netflix and the like) in Google Chrome,
+sound, the ISO, or a television. These need doing before calling any of it
 tested on hardware.
 
 ## Decided on purpose

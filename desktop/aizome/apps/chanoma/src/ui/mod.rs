@@ -557,7 +557,7 @@ pub enum Note {
     Outside,
     /// A drive that couldn't be opened.
     Drive,
-    /// LG webOS TV wake, input switch, or pairing.
+    /// Television status (LG webOS LAN or HDMI-CEC).
     Tv,
 }
 

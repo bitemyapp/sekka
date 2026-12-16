@@ -111,8 +111,14 @@ impl Chanoma {
 
     /// Handle systemd-logind session events (waking the TV on system resume).
     pub fn power_changed(&mut self, cx: &mut Cx<Msg>) {
-        let Some(logind) = &self.logind else { return };
-        let resumed = logind.take_events().into_iter().any(|e| e == aizome_sys::power::SessionEvent::Resumed);
+        let events = self.logind.as_ref().map_or_else(Vec::new, aizome_sys::power::Logind::take_events);
+        let mut resumed = false;
+        for event in events {
+            if event == aizome_sys::power::SessionEvent::Resumed {
+                resumed = true;
+            }
+            self.on_power_event(event);
+        }
         if resumed {
             log::info!("chanoma: system resumed from suspend");
             self.maybe_wake_tv(false, cx);
