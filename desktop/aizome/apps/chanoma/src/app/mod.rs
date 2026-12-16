@@ -155,7 +155,12 @@ pub enum Msg {
     SwitchedOn(u64, Result<(), String>),
     /// BlueZ's answer to looking for controllers with it.
     Searching(u64, Result<(), String>),
-    Paired(u64, String, Result<(), String>),
+    /// BlueZ's answer to pairing, connecting, disconnecting or forgetting a device.
+    BluetoothDone(u64, String, grownups::PairOp, Result<(), String>),
+    /// Passive couch-TV Bluetooth watcher noticed a state change.
+    BtWatch,
+    /// Smooth redraw & idle-bail-out tick while remapping a controller's buttons.
+    SetupTick(u64),
     /// The drives changed, or one finished opening.
     Drives,
     /// Drives finished opening, or couldn't be opened.
@@ -259,7 +264,9 @@ impl Modal {
     fn grown_ups(&self) -> bool {
         match self {
             Modal::Pin { pin, after } => pin.new || *after == AfterPin::NewPin,
-            Modal::Menu { kind, .. } => matches!(kind, MenuKind::Time | MenuKind::Remove(_)),
+            Modal::Menu { kind, .. } => {
+                matches!(kind, MenuKind::Time | MenuKind::Remove(_) | MenuKind::BluetoothDevice | MenuKind::SetupPause)
+            }
         }
     }
 }
@@ -281,6 +288,10 @@ pub enum MenuKind {
     NoController,
     /// A grown-up asked to remove something: asked again.
     Remove(Removal),
+    /// Actions on a paired Bluetooth controller (connect, forget and pair again, forget).
+    BluetoothDevice,
+    /// Idle pause while remapping a controller's buttons (cancel, skip, or keep waiting).
+    SetupPause,
     /// A game is taking a long time to start: stop it, or keep waiting.
     Slow,
 }
@@ -422,6 +433,10 @@ pub struct Chanoma {
     pub pads: Option<Pads>,
     pub shared: Arc<Shared>,
     pub controllers: Vec<PadInfo>,
+    /// Last battery reading reported by kernel sysfs `power_supply` per pad id
+    /// (preferred over BlueZ `Battery1` when present because sysfs includes
+    /// charging state).
+    pub(super) sysfs_battery: HashMap<u32, Option<(u8, bool)>>,
     /// The controller used last: whose buttons the hints show.
     pub family: Family,
     /// And which one it was, for the buttons it has.
@@ -493,11 +508,14 @@ pub struct Chanoma {
     pub sender: Option<MsgSender<Msg>>,
     pub pairing: Option<grownups::Pairing>,
     pairing_session: u64,
+    /// Passive couch-TV Bluetooth watcher (keeps adapter on, kicks stuck ACL).
+    pub bt_watch: Option<grownups::CouchBt>,
     /// Choosing a folder.
     pub picker: Option<picker::Picker>,
     pub search: Option<search::Search>,
     pub reset: Option<reset::Reset>,
     pub setup: Option<grownups::PadSetUp>,
+    pub(super) setup_session: u64,
     /// Looking for games on the drives, and what was found.
     pub finding: Option<grownups::Finding>,
     /// How far looking through the folders has got, while it goes.
@@ -571,6 +589,7 @@ impl Chanoma {
             pads: None,
             shared: Arc::new(Shared::default()),
             controllers: Vec::new(),
+            sysfs_battery: HashMap::new(),
             family: Family::Generic,
             in_hand: None,
             chords: ui::pinpad::Chords::default(),
@@ -619,6 +638,7 @@ impl Chanoma {
             sender: None,
             pairing: None,
             pairing_session: 0,
+            bt_watch: None,
             picker: None,
             search: None,
             reset: None,
@@ -628,6 +648,7 @@ impl Chanoma {
             look_said: None,
             looks_said: 0,
             setup: None,
+            setup_session: 0,
             finding: None,
             site: None,
             instance: None,
@@ -715,8 +736,14 @@ impl Chanoma {
         self.settings.confirm.back(family)
     }
 
+    /// The effective button label family for `pad` (respecting per-controller
+    /// overrides in Settings).
+    pub fn controller_family(&self, pad: &PadInfo) -> Family {
+        self.settings.controller_labels.get(&pad.guid).copied().unwrap_or_default().resolve(pad.family)
+    }
+
     fn family_of(&self, id: u32) -> Family {
-        self.controllers.iter().find(|p| p.id == id).map_or(Family::Generic, |p| p.family)
+        self.controllers.iter().find(|p| p.id == id).map_or(Family::Generic, |p| self.controller_family(p))
     }
 
     /// The buttons controller `id` has (every one, for one not known).
@@ -765,6 +792,9 @@ impl Chanoma {
             Screen::Games => self.focus = Focus { row: 0, col: self.games_focus },
             Screen::Episodes(_) => self.focus = Focus { row: 0, col: self.episode_focus },
             Screen::GrownUps => self.focus = Focus { row: self.grownups.section, col: 0 },
+            Screen::Pairing => {
+                self.focus = Focus { row: self.pairing.as_ref().map_or(0, |p| p.row), col: 1 };
+            }
             _ => {}
         }
         self.stage_asked = "";
@@ -992,12 +1022,17 @@ impl Chanoma {
 
     fn pad(&mut self, e: PadEvent, cx: &mut Cx<Msg>) {
         match e {
-            PadEvent::Connected(info) => {
+            PadEvent::Connected(mut info) => {
                 let marks = self.home_marks();
                 let player_one = info.slot == 0;
+                let was_known = self.controllers.iter().any(|p| p.id == info.id);
+                self.sysfs_battery.insert(info.id, info.battery);
+                self.enrich_controller_from_bt(&mut info);
+                let effective_family = self.controller_family(&info);
                 self.controllers.retain(|p| p.id != info.id);
-                self.family = info.family;
+                self.family = effective_family;
                 self.in_hand = Some(info.id);
+                let ready = info.clone();
                 self.controllers.push(info);
                 self.controllers.sort_by_key(|p| p.slot);
                 // Player 1 back: the game carries on by itself.
@@ -1007,15 +1042,28 @@ impl Chanoma {
                 if let Some(p) = self.pairing.as_mut() {
                     p.connected += 1;
                 }
+                if !was_known {
+                    self.pairing_controller_ready(&ready, cx);
+                }
                 self.restore_home_marks(&marks);
             }
             PadEvent::Disconnected { id, slot } => {
                 let marks = self.home_marks();
                 self.controllers.retain(|p| p.id != id);
+                self.sysfs_battery.remove(&id);
                 self.chords.forget(id);
                 if self.setup.as_ref().is_some_and(|s| s.pad == id) {
+                    if self.modal_is(MenuKind::SetupPause) {
+                        self.modal = None;
+                    }
                     self.cancel_setup(cx);
                     self.toast_note(ui::Note::Controller, "Controller disconnected. Its layout was kept.", cx);
+                }
+                if self.screen == Screen::GrownUps && self.grownups.sub == Some(grownups::Sub::Controller(id)) {
+                    self.grownups.sub = None;
+                    self.grownups.row = self.grownups_page().first_row();
+                    self.focus = self.grownups.focus();
+                    self.toast_note(ui::Note::Controller, "Controller disconnected", cx);
                 }
                 self.restore_home_marks(&marks);
                 // A game whose player 1 went: wait for them.
@@ -1024,15 +1072,20 @@ impl Chanoma {
                 }
             }
             PadEvent::Battery { id, battery } => {
+                self.sysfs_battery.insert(id, battery);
                 if let Some(p) = self.controllers.iter_mut().find(|p| p.id == id) {
                     p.battery = battery;
                 }
+                self.sync_bt_controllers();
             }
             PadEvent::Raw { id, input } => self.setup_raw(id, input, cx),
             PadEvent::Nav { id, dir, .. } => {
                 // The pointer goes while the controller's in hand, as on a console.
                 cx.hide_cursor_until_moved();
-                if self.setup.as_ref().is_some_and(|s| s.pad == id) {
+                // While remapping raw inputs, ignore normal nav — EXCEPT when
+                // the idle Cancel / Skip modal is open so the controller can
+                // choose Cancel or Skip cleanly without a keyboard/mouse.
+                if self.setup.as_ref().is_some_and(|s| s.pad == id) && self.modal.is_none() {
                     return;
                 }
                 self.family = self.family_of(id);
@@ -1058,7 +1111,7 @@ impl Chanoma {
                 if pressed {
                     cx.hide_cursor_until_moved();
                 }
-                if self.setup.as_ref().is_some_and(|s| s.pad == id) {
+                if self.setup.as_ref().is_some_and(|s| s.pad == id) && self.modal.is_none() {
                     return;
                 }
                 let family = self.family_of(id);
@@ -1257,6 +1310,14 @@ impl Chanoma {
                 };
                 Menu::new(format!("Remove {name}?"), &["Keep it", "Remove it from Chanoma"]).with_subtitle(note)
             }
+            MenuKind::BluetoothDevice => {
+                let (title, items) = self.bluetooth_menu();
+                Menu::new(title, &items)
+            }
+            MenuKind::SetupPause => {
+                let (title, subtitle, items) = self.setup_pause_menu();
+                Menu::new(title, &items).with_subtitle(subtitle)
+            }
             // A start this long is more likely stuck than slow: stopping
             // comes first. The game's name beside, where it fits.
             MenuKind::Slow => {
@@ -1307,6 +1368,12 @@ impl Chanoma {
                     Input::Back if matches!(kind, MenuKind::Subtitles | MenuKind::Audio) => {
                         self.open_menu(MenuKind::Film, cx);
                     }
+                    // Pressing Back or Home on the remapping pause modal cancels remapping.
+                    Input::Back | Input::Home if kind == MenuKind::SetupPause => {
+                        self.close_modal(cx);
+                        self.cancel_setup(cx);
+                        self.toast_note(ui::Note::Controller, "Button remapping cancelled", cx);
+                    }
                     Input::Back | Input::Home => self.close_modal(cx),
                     Input::Ok => {
                         let choice = self.modal_focus;
@@ -1322,7 +1389,9 @@ impl Chanoma {
     fn menu_chosen(&mut self, kind: MenuKind, choice: usize, cx: &mut Cx<Msg>) {
         // A grown-up's menu answers to a grown-up only, however it came to
         // be showing.
-        if matches!(kind, MenuKind::Time | MenuKind::Remove(_)) && !self.is_grownup() {
+        if matches!(kind, MenuKind::Time | MenuKind::Remove(_) | MenuKind::BluetoothDevice | MenuKind::SetupPause)
+            && !self.is_grownup()
+        {
             return self.close_modal(cx);
         }
         match (kind, choice) {
@@ -1346,6 +1415,14 @@ impl Chanoma {
             (MenuKind::Remove(what), _) => {
                 self.close_modal(cx);
                 self.remove(what, cx);
+            }
+            (MenuKind::BluetoothDevice, c) => {
+                self.close_modal(cx);
+                self.bluetooth_menu_chosen(c, cx);
+            }
+            (MenuKind::SetupPause, c) => {
+                self.close_modal(cx);
+                self.setup_pause_chosen(c, cx);
             }
             (MenuKind::Slow, 0) => {
                 self.modal = None;
@@ -1705,13 +1782,20 @@ impl Chanoma {
             (Target::Item(i), false) => {
                 match self.screen {
                     Screen::Games | Screen::Episodes(_) | Screen::Search => self.focus.col = i,
-                    Screen::GrownUps => self.focus = Focus { row: i, col: 1 },
+                    Screen::GrownUps | Screen::Pairing => self.focus = Focus { row: i, col: 1 },
                     _ => self.focus.row = i,
                 }
                 if self.screen == Screen::GrownUps {
                     self.grownups.set_focus(self.focus);
+                } else if self.screen == Screen::Pairing
+                    && let Some(p) = &mut self.pairing
+                {
+                    p.row = i;
                 }
                 self.input(Input::Ok, cx);
+            }
+            (Target::Section(i), false) if self.screen == Screen::Pairing => {
+                self.open_grownups(Some(i), cx);
             }
             (Target::Section(i), false) => {
                 self.focus = Focus { row: i, col: 0 };
@@ -1762,7 +1846,12 @@ impl Chanoma {
             pads: self
                 .controllers
                 .iter()
-                .map(|p| PadBadge { slot: p.slot, family: p.family, battery: p.battery })
+                .map(|p| PadBadge {
+                    slot: p.slot,
+                    family: self.controller_family(p),
+                    battery: p.battery,
+                    active: self.in_hand == Some(p.id) && self.family != Family::Keyboard,
+                })
                 .collect(),
             hints,
             family: self.family,
@@ -1872,7 +1961,7 @@ impl Chanoma {
                 // The hints in the controller's buttons, though a keyboard
                 // was used last (it types into the page, not here).
                 let family = match self.family {
-                    Family::Keyboard => self.controllers.first().map_or(Family::Generic, |p| p.family),
+                    Family::Keyboard => self.controllers.first().map_or(Family::Generic, |p| self.controller_family(p)),
                     f => f,
                 };
                 Some(Overlay::Keyboard(ui::keyboard::Keyboard {
@@ -2071,8 +2160,8 @@ impl Chanoma {
                 self.stage(self.scene(view, Some(self.chrome_titled(self.picker_hints()))))
             }
             Screen::Pairing => {
-                let m = self.pairing_message();
-                self.stage(self.scene(View::Message(m), Some(self.chrome(self.hints("Done", None)))))
+                let p = self.pairing_page();
+                self.stage(self.scene(View::Settings(p), Some(self.chrome_titled(self.pairing_hints()))))
             }
             Screen::SetUpPad => {
                 let m = self.setup_message();
@@ -2227,6 +2316,7 @@ impl Program for Chanoma {
             });
             self.shared = pads.shared.clone();
             self.pads = Some(pads);
+            self.start_bt_watch();
         }
         if self.config.mpris {
             let (t, clock) = (tx.clone(), self.film_clock.clone());
@@ -2388,7 +2478,9 @@ impl Chanoma {
             Msg::Bluetooth(session) => self.bluetooth_changed(session, cx),
             Msg::SwitchedOn(session, r) => self.switched_on(session, r),
             Msg::Searching(session, r) => self.searching(session, r),
-            Msg::Paired(session, device, r) => self.paired(session, device, r, cx),
+            Msg::BluetoothDone(session, device, op, r) => self.bluetooth_done(session, device, op, r, cx),
+            Msg::BtWatch => self.bt_watch_tick(),
+            Msg::SetupTick(session) => self.setup_tick(Some(session), cx),
             Msg::Drives => self.drives_changed(cx),
             Msg::Opened(outcomes) => self.opened(outcomes, cx),
             Msg::Listed(reading, listing, inside) => self.listed(reading, listing, inside),
@@ -2474,6 +2566,16 @@ impl Chanoma {
     }
 
     /// Put away what's playing before going (Leave, or the window closed).
+    /// Start the passive background Bluetooth watcher for couch-TV controller
+    /// auto-reconnection (no discovery, no pairing agent).
+    pub fn start_bt_watch(&mut self) {
+        if self.bt_watch.is_none()
+            && let Some(tx) = self.sender.clone()
+        {
+            self.bt_watch = Some(grownups::CouchBt::start(tx));
+        }
+    }
+
     pub fn shutdown(&mut self) {
         self.end_pairing();
         // One still starting may never come back to be stopped.

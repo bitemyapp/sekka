@@ -600,10 +600,61 @@ in
     # (docs/chanoma.md, "Decided on purpose"), and Sekka's
     # nix/aizome-chanoma-defaults-test.nix fails without it. One system
     # sets either back with hardware.bluetooth.settings.General.
-    hardware.bluetooth.settings.General = lib.mkIf cfg.chanoma.enable {
-      FastConnectable = lib.mkDefault true;
-      JustWorksRepairing = lib.mkDefault "always";
+    hardware.bluetooth.settings = lib.mkIf cfg.chanoma.enable {
+      General = {
+        FastConnectable = lib.mkDefault true;
+        JustWorksRepairing = lib.mkDefault "always";
+        # Exposes GATT Battery1 reporting and modern BLE interfaces for controllers.
+        Experimental = lib.mkDefault true;
+      };
+      # Interlaced page scan for faster Classic Bluetooth reconnects when a
+      # sleeping controller (8BitDo, Switch Pro, DualSense) wakes up.
+      BR = {
+        PageScanType = lib.mkDefault 1;
+      };
+      # Low-latency BLE link parameters (units of 1.25 ms: 8.75-11.25 ms,
+      # zero skipped connection events, 2 s supervision timeout) for BLE
+      # controllers such as Xbox Series X|S and BLE 8BitDo modes.
+      LE = {
+        MinConnectionInterval = lib.mkDefault 7;
+        MaxConnectionInterval = lib.mkDefault 9;
+        ConnectionLatency = lib.mkDefault 0;
+        ConnectionSupervisionTimeout = lib.mkDefault 200;
+      };
+      # Auto-power adapters on boot/resume so paired controllers can reconnect
+      # from the couch without a mouse or keyboard. Classic HID (0x1124) is
+      # intentionally NOT added to ReconnectUUIDs: Classic HID controllers
+      # initiate reconnects themselves, and outbound BlueZ Connect() retries
+      # collide with inbound connects (EINPROGRESS / 114).
+      Policy = {
+        AutoEnable = lib.mkDefault true;
+      };
     };
+    # Modern BLE HOGP controllers use userspace uhid; never drop idle pads
+    # from the host side (controllers manage their own sleep).
+    hardware.bluetooth.input = lib.mkIf cfg.chanoma.enable {
+      General = {
+        UserspaceHID = lib.mkDefault true;
+        IdleTimeout = lib.mkDefault 0;
+      };
+    };
+    # Load uhid ahead of BlueZ (for UserspaceHID) and keep USB Bluetooth
+    # adapters from autosuspending mid-handshake or dropping controllers.
+    boot.kernelModules = lib.mkIf cfg.chanoma.enable [ "uhid" ];
+    boot.extraModprobeConfig = lib.mkIf cfg.chanoma.enable ''
+      options btusb enable_autosuspend=0
+    '';
+    # Allow local desktop and TV sessions to update controller player
+    # indicator LEDs (hid-nintendo, hid-playstation, xpad).
+    services.udev.extraRules = lib.mkIf cfg.chanoma.enable ''
+      ACTION=="add|change", SUBSYSTEM=="leds", KERNEL=="*player*", RUN+="${pkgs.coreutils}/bin/chmod -f 0666 /sys%p/brightness"
+      ACTION=="add|change", SUBSYSTEM=="leds", KERNEL=="*rgb:indicator*", RUN+="${pkgs.coreutils}/bin/chmod -f 0666 /sys%p/brightness /sys%p/multi_intensity"
+      ACTION=="add|change", SUBSYSTEM=="leds", KERNEL=="xpad*", RUN+="${pkgs.coreutils}/bin/chmod -f 0666 /sys%p/brightness"
+    '';
+    # xpadneo gives Xbox One / Series X|S Bluetooth controllers (and 8BitDo
+    # controllers in X-Input Bluetooth mode) working rumble, battery reporting
+    # and consistent button/axis mappings.
+    hardware.xpadneo.enable = lib.mkIf cfg.chanoma.enable (lib.mkDefault true);
     systemd.user.generators = lib.mkIf cfg.chanoma.enable { aizome-tv-units = tvUnits; };
     # The TV account's drives, for every account to read
     # (chanoma.shareTvDrives): UDisks keeps to a /run/media/USER that's

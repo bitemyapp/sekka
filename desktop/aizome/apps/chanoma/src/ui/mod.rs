@@ -52,6 +52,8 @@ pub struct PadBadge {
     pub slot: usize,
     pub family: Family,
     pub battery: Option<(u8, bool)>,
+    /// Whether this controller is the one currently in hand (sent the last input).
+    pub active: bool,
 }
 
 /// The header and footer most screens wear.
@@ -625,15 +627,34 @@ pub fn paint_chrome(c: &mut Canvas, theme: &Theme, ch: &Chrome) {
         right -= w + 44.0 + 48.0;
     }
     for p in ch.pads.iter().rev() {
+        let bat_w = if p.battery.is_some() { 32.0 + 10.0 } else { 0.0 };
+        let num = format!("{}", p.slot + 1);
+        let num_spec = mono(SMALL, if p.active { BOLD } else { MEDIUM });
+        let num_w = measure(theme, &num, num_spec).width;
+        let pad_w = 36.0 + 8.0 + num_w + bat_w;
+        let pad_x = if p.active { 12.0 } else { 0.0 };
+        let inner_right = right - pad_x;
+        let left_edge = (inner_right - pad_w - pad_x).round();
+        if p.active {
+            let r = Rect::new(left_edge, HEAD_Y - 26.0, right.round(), HEAD_Y + 26.0);
+            face(c, theme, r, theme.raised(), theme.focus());
+        }
+        let mut x = inner_right;
         if let Some((pct, charging)) = p.battery {
             let (glyph, color) = battery(theme, pct, charging);
-            icon(c, glyph, Point::new(right - 16.0, HEAD_Y), 32.0, color);
-            right -= 32.0 + 10.0;
+            icon(c, glyph, Point::new(x - 16.0, HEAD_Y), 32.0, color);
+            x -= 32.0 + 10.0;
         }
-        right -=
-            text_right(c, theme, &format!("{}", p.slot + 1), right, HEAD_Y, mono(SMALL, MEDIUM), theme.text2()) + 8.0;
-        icon(c, Icon::Gamepad2, Point::new(right - 18.0, HEAD_Y), 36.0, theme.text2());
-        right -= 36.0 + 32.0;
+        let ink = if p.active { theme.text() } else { theme.text2() };
+        x -= text_right(c, theme, &num, x, HEAD_Y, num_spec, ink) + 8.0;
+        icon(
+            c,
+            Icon::Gamepad2,
+            Point::new(x - 18.0, HEAD_Y),
+            36.0,
+            if p.active { theme.focus() } else { theme.text2() },
+        );
+        right = left_edge - 28.0;
     }
     if ch.grownup {
         right = chip(c, theme, "Grown-up", right - 16.0, HEAD_Y, 18.0).x0;

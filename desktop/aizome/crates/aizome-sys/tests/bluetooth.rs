@@ -2,7 +2,7 @@
 
 mod common;
 
-use aizome_sys::bluetooth::{Bluetooth, DeviceKind, PairingRequest, PairingResponse};
+use aizome_sys::bluetooth::{AgentCapability, Bluetooth, DeviceKind, PairingRequest, PairingResponse};
 use aizome_sys::{Error, Wake};
 use common::{eventually, path};
 use std::sync::{Arc, Mutex};
@@ -16,11 +16,19 @@ const FOUND: &str = "/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF";
 
 #[derive(Default)]
 struct Shared {
-    /// The registered agent: its bus name and path.
-    agent: Option<(String, OwnedObjectPath)>,
+    /// The registered agent: its bus name, path and capability.
+    agent: Option<(String, OwnedObjectPath, String)>,
     default_agent: bool,
     /// A busy bluetoothd: how long registering an agent takes.
     slow: std::time::Duration,
+    /// Whether `Trusted` was already true when `Pair` was invoked.
+    trusted_before_pair: bool,
+    /// If true, `Pair` leaves `Connected = true` transiently (as Classic ACL does).
+    acl_connected_after_pair: bool,
+    /// Number of times `Connect` was invoked on the device.
+    connect_calls: usize,
+    /// If true, `Connect` fails with `org.bluez.Error.Failed`.
+    fail_connect: bool,
 }
 
 struct AgentManager {
@@ -35,11 +43,11 @@ impl AgentManager {
         capability: String,
         #[zbus(header)] header: zbus::message::Header<'_>,
     ) -> fdo::Result<()> {
-        assert_eq!(capability, "KeyboardDisplay");
+        assert!(matches!(capability.as_str(), "KeyboardDisplay" | "NoInputNoOutput"), "capability {capability}");
         let slow = self.shared.lock().unwrap().slow;
         std::thread::sleep(slow);
         let sender = header.sender().map(|s| s.to_string()).unwrap_or_default();
-        self.shared.lock().unwrap().agent = Some((sender, agent));
+        self.shared.lock().unwrap().agent = Some((sender, agent, capability));
         Ok(())
     }
     fn request_default_agent(&self, _agent: OwnedObjectPath) {
@@ -126,6 +134,7 @@ impl Adapter {
 enum BluezError {
     AuthenticationRejected(String),
     AuthenticationCanceled(String),
+    Failed(String),
 }
 
 struct Device {
@@ -134,7 +143,7 @@ struct Device {
     icon: String,
     paired: std::sync::atomic::AtomicBool,
     trusted: bool,
-    connected: bool,
+    connected: std::sync::atomic::AtomicBool,
     shared: Option<Arc<Mutex<Shared>>>,
 }
 
@@ -146,7 +155,7 @@ impl Device {
             icon: icon.into(),
             paired: paired.into(),
             trusted: false,
-            connected: false,
+            connected: false.into(),
             shared: None,
         }
     }
@@ -188,7 +197,7 @@ impl Device {
     }
     #[zbus(property)]
     fn connected(&self) -> bool {
-        self.connected
+        self.connected.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Ask the registered agent to confirm 123456.
@@ -198,8 +207,15 @@ impl Device {
         #[zbus(header)] header: zbus::message::Header<'_>,
         #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
     ) -> Result<(), BluezError> {
+        let acl_connected = if let Some(shared) = &self.shared {
+            let mut s = shared.lock().unwrap();
+            s.trusted_before_pair = self.trusted;
+            s.acl_connected_after_pair
+        } else {
+            false
+        };
         let agent = self.shared.as_ref().and_then(|s| s.lock().unwrap().agent.clone());
-        let Some((sender, agent_path)) = agent else {
+        let Some((sender, agent_path, _)) = agent else {
             return Err(BluezError::AuthenticationRejected("no agent".into()));
         };
         let me = header.path().map(|p| p.to_owned()).unwrap();
@@ -216,6 +232,10 @@ impl Device {
             Ok(_) => {
                 self.paired.store(true, std::sync::atomic::Ordering::SeqCst);
                 let _ = self.paired_changed(&emitter).await;
+                if acl_connected {
+                    self.connected.store(true, std::sync::atomic::Ordering::SeqCst);
+                    let _ = self.connected_changed(&emitter).await;
+                }
                 Ok(())
             }
             Err(zbus::Error::MethodError(name, _, _)) if name.as_str() == "org.bluez.Error.Rejected" => {
@@ -225,14 +245,26 @@ impl Device {
         }
     }
 
-    async fn connect(&mut self, #[zbus(signal_emitter)] emitter: SignalEmitter<'_>) -> fdo::Result<()> {
-        self.connected = true;
-        self.connected_changed(&emitter).await?;
+    async fn connect(&mut self, #[zbus(signal_emitter)] emitter: SignalEmitter<'_>) -> Result<(), BluezError> {
+        let fail = if let Some(shared) = &self.shared {
+            let mut s = shared.lock().unwrap();
+            s.connect_calls += 1;
+            s.fail_connect
+        } else {
+            false
+        };
+        if fail {
+            self.connected.store(false, std::sync::atomic::Ordering::SeqCst);
+            let _ = self.connected_changed(&emitter).await;
+            return Err(BluezError::Failed("br-connection-create-socket".into()));
+        }
+        self.connected.store(true, std::sync::atomic::Ordering::SeqCst);
+        let _ = self.connected_changed(&emitter).await;
         Ok(())
     }
 
     async fn disconnect(&mut self, #[zbus(signal_emitter)] emitter: SignalEmitter<'_>) -> fdo::Result<()> {
-        self.connected = false;
+        self.connected.store(false, std::sync::atomic::Ordering::SeqCst);
         self.connected_changed(&emitter).await?;
         Ok(())
     }
@@ -433,7 +465,7 @@ fn a_cancel_from_bluez_names_the_device_it_was_about() {
     bt.register_agent(move |p| seen.lock().unwrap().push(p)).wait().unwrap();
     let pairing = bt.pair(SPEAKER);
     assert!(eventually(|| prompts.lock().unwrap().len() == 1));
-    let (sender, agent) = shared.lock().unwrap().agent.clone().unwrap();
+    let (sender, agent, _) = shared.lock().unwrap().agent.clone().unwrap();
     fake.call_method(Some(sender.as_str()), agent.as_str(), Some("org.bluez.Agent1"), "Cancel", &()).unwrap();
     assert!(eventually(|| prompts.lock().unwrap().len() == 2));
     {
@@ -445,4 +477,61 @@ fn a_cancel_from_bluez_names_the_device_it_was_about() {
     let first = prompts.lock().unwrap().remove(0);
     first.responder.reject();
     assert!(pairing.wait().is_err());
+}
+
+#[test]
+fn pair_controller_registers_no_input_agent_pauses_discovery_and_trusts_first() {
+    let bus = test_bus!();
+    let (_fake, shared) = serve(&bus);
+    let bt = Bluetooth::with_bus(bus.bus(), Wake::none());
+    assert!(eventually(|| bt.available()));
+
+    bt.register_agent_with(AgentCapability::NoInputNoOutput, |p| p.responder.accept()).wait().unwrap();
+    assert_eq!(shared.lock().unwrap().agent.as_ref().map(|a| a.2.as_str()), Some("NoInputNoOutput"));
+
+    bt.start_discovery(ADAPTER).wait().unwrap();
+    assert!(eventually(|| bt.snapshot().default_adapter().is_some_and(|a| a.discovering)));
+
+    bt.pair_controller(SPEAKER).wait().unwrap();
+    assert!(shared.lock().unwrap().trusted_before_pair, "controller trusted before pairing");
+    assert!(eventually(|| bt.snapshot().default_adapter().is_some_and(|a| !a.discovering)));
+    assert!(eventually(|| bt.snapshot().device(SPEAKER).is_some_and(|d| d.paired && d.trusted && d.connected)));
+}
+
+#[test]
+fn pair_controller_rolls_back_trust_when_pairing_fails() {
+    let bus = test_bus!();
+    let (_fake, _shared) = serve(&bus);
+    let bt = Bluetooth::with_bus(bus.bus(), Wake::none());
+    assert!(eventually(|| bt.available()));
+    bt.register_agent_with(AgentCapability::NoInputNoOutput, drop).wait().unwrap();
+
+    assert!(bt.pair_controller(SPEAKER).wait().is_err());
+    assert!(eventually(|| bt.snapshot().device(SPEAKER).is_some_and(|d| !d.paired && !d.trusted)));
+}
+
+#[test]
+fn pair_controller_still_connects_profiles_when_acl_is_temporarily_up() {
+    let bus = test_bus!();
+    let (_fake, shared) = serve(&bus);
+    shared.lock().unwrap().acl_connected_after_pair = true;
+    let bt = Bluetooth::with_bus(bus.bus(), Wake::none());
+    assert!(eventually(|| bt.available()));
+    bt.register_agent(|p| p.responder.accept()).wait().unwrap();
+
+    bt.pair_controller(SPEAKER).wait().unwrap();
+    assert_eq!(shared.lock().unwrap().connect_calls, 1, "Connect() must still run to bring up HID profiles");
+}
+
+#[test]
+fn pair_controller_removes_half_paired_device_when_connect_fails() {
+    let bus = test_bus!();
+    let (_fake, shared) = serve(&bus);
+    shared.lock().unwrap().fail_connect = true;
+    let bt = Bluetooth::with_bus(bus.bus(), Wake::none());
+    assert!(eventually(|| bt.available()));
+    bt.register_agent(|p| p.responder.accept()).wait().unwrap();
+
+    assert!(bt.pair_controller(SPEAKER).wait().is_err());
+    assert!(eventually(|| bt.snapshot().device(SPEAKER).is_none()), "half-paired device should be removed");
 }

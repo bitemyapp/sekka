@@ -229,12 +229,83 @@ A controller that comes back (by its Bluetooth address or USB serial)
 keeps its player number.
 
 *Pair a controller…* (`app/grownups.rs`) talks to BlueZ through
-`aizome-sys`, as Settings does. An adapter found off is switched on
-first, and BlueZ is asked to look for controllers only once it says the
-adapter is on (`Search`): asked for both at once, the search could reach
-an adapter that was still off, be refused, and never be asked again,
-with the screen saying *Looking…* all the while. The screen says what
-the adapter is doing until it is looking.
+`aizome-sys`, on its own private system-bus connection so its discovery
+and agent lifecycle belong to the pairing screen alone. While open, it
+registers a `KeyboardDisplay` `org.bluez.Agent1` scoped to the controller
+the user explicitly chose: Just Works pairing, legacy `"0000"` PINs, and
+Classic HID/HOGP `AuthorizeService` succeed without prompts (including in
+the TV account's kiosk session where no desktop Settings window is
+running), while unsolicited incoming connections (such as a forgotten
+controller trying to reconnect before you hold Pair) are rejected rather
+than auto-accepted into a broken "Paired, not connected" state. An
+adapter found off is switched on first, and BlueZ is asked to look for
+controllers (`Transport = auto`, both Classic and BLE) only once it says
+the adapter is on (`Search`). Controllers are recognised by their BlueZ
+icon, LE appearance, Classic class (with gamepad bits checked ahead of
+keyboard/pointing bits) or known controller names (8BitDo, Switch Pro,
+Xbox, DualSense/DualShock…), and a *Show other Bluetooth devices* switch
+exposes every named nearby device so an unrecognised pad is never hidden.
+Pairing one controller pauses discovery first, marks it trusted ahead of
+`Pair` (rolling trust back on failure) so Classic HID handshakes aren't
+refused, waits briefly for `ServicesResolved`, then explicitly connects
+profiles with retries (even when the temporary pairing ACL link still
+reports `Connected = true`), rolling back the bond if a fresh pairing
+fails to connect. Paired controllers show whether they are working live
+as a player (matching evdev `uniq` to the Bluetooth address) and offer a
+menu to *Connect*, *Forget and pair again*, *Disconnect* or *Forget*.
+
+Connected controllers open a dedicated per-controller settings page
+(*Controllers › `<Name>`*) with status, *Make Player 1* (for Players 2–4,
+swapping slots and updating hardware player LEDs), per-model *Button labels*
+override (Auto, Nintendo, Xbox, PlayStation, Positions; 8BitDo pads in
+X-Input mode are auto-detected as Nintendo-lettered despite spoofing
+Microsoft's `0x045e` vendor ID), a *Test vibration* action, a clearly
+labeled *Remap buttons…* entry, and *Reset button layout*. On the
+*Controllers* list and in the top header bar, whichever controller is
+currently sending input gets an *In hand* badge and a highlighted header
+pill, identically named Bluetooth pads show their trailing MAC bytes
+(e.g. `(A6:15)`), and pressing *Buzz* (`North`/X/Y) vibrates the focused
+controller directly from the list so players can tell controllers apart
+even when a controller's firmware does not support per-player LEDs (such as
+8BitDo SN30 Pro in X-Input mode). For controllers whose kernel driver
+exposes player LEDs (`hid-nintendo` Switch Pro / 8BitDo Switch mode
+`Start + Y`, `hid-playstation` DualSense player LEDs and lightbar, and
+`xpad`), `aizome-gamepad` updates sysfs player LEDs automatically on a
+background thread (using a udev rule granting non-root write access to
+gamepad player LEDs) alongside non-blocking battery sysfs reads so
+Bluetooth `HIDP GET_REPORT` timeouts never delay controller detection or
+stall input. During button remapping, a circular 6-second idle countdown
+pauses raw capture and opens a controller-navigable modal to cancel, skip,
+or keep waiting so a user is never trapped without a keyboard or mouse.
+
+Outside the pairing screen, a passive couch-TV Bluetooth watcher (`CouchBt`,
+running with no discovery and no pairing agent) keeps the adapter powered
+on so BlueZ's inbound Classic HID server and kernel BLE HOGP auto-connect
+accept paired, trusted controllers as soon as they wake up, enriches
+connected Bluetooth controllers with BlueZ's `Alias`/`Name` (replacing
+generic BLE HOGP evdev names such as `bluez-hog-device` and honouring
+custom aliases) and GATT `org.bluez.Battery1` percentage when kernel
+sysfs `power_supply` has no reading, and kicks HID open once if an ACL
+link sits `Connected = true` without an evdev gamepad for 3 s. Chanoma intentionally never initiates outbound `Device1.Connect()`
+on disconnected devices (and `module.nix` keeps Classic HID `00001124` out
+of BlueZ `[Policy] ReconnectUUIDs`), because outbound `Connect()` retries
+hold BlueZ's HID control lock and make `profiles/input/server.c` refuse a
+waking controller's own inbound reconnect with `EINPROGRESS (114)`.
+
+The module enables `hardware.xpadneo` (for Xbox One / Series X|S
+Bluetooth controllers and 8BitDo X-Input Bluetooth mode: rumble, battery
+reporting and standard mappings), loads `uhid`, disables `btusb` USB
+autosuspend (`enable_autosuspend=0`), enables BlueZ `Experimental`,
+configures `[BR]` interlaced page scanning (`PageScanType = 1`) and
+`[Policy] AutoEnable = true`, sets low-latency BLE connection intervals
+(`MinConnectionInterval = 7`, `MaxConnectionInterval = 9`,
+`ConnectionLatency = 0`, `ConnectionSupervisionTimeout = 200`), installs
+udev rules for gamepad player LEDs, and configures `input.conf` with
+`UserspaceHID = true` and `IdleTimeout = 0`. BlueZ's `Privacy` stays at
+its `off` default to avoid BlueZ 5.8x reconnect regressions on mice and
+headsets; an older Xbox Series firmware that drops after ~150 s without
+host IRK exchange can be updated or run with
+`hardware.bluetooth.settings.General.Privacy = "device"`.
 
 Buttons are named by position (`South` is the bottom face button). The
 mapping is, in order: one set up in Chanoma's settings for that model

@@ -179,7 +179,7 @@ impl Chanoma {
         let s = self.search.as_ref()?;
         let keys = s.keys.as_ref()?;
         let family = match self.family {
-            Family::Keyboard => self.controllers.first().map_or(Family::Generic, |p| p.family),
+            Family::Keyboard => self.controllers.first().map_or(Family::Generic, |p| self.controller_family(p)),
             f => f,
         };
         let n = s.query.chars().count();

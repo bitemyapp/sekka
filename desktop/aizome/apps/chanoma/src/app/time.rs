@@ -61,7 +61,8 @@ impl Chanoma {
         }
         self.bar_tick(cx);
         self.film_tick();
-        self.setup_tick(cx);
+        self.setup_tick(None, cx);
+        self.bt_watch_tick();
         self.check_gate(cx);
     }
 

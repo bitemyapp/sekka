@@ -324,6 +324,7 @@ fn harness(config: Config) -> Harness<Chanoma> {
         family: Family::Xbox,
         bluetooth: true,
         guid: String::new(),
+        uniq: String::new(),
         battery: Some((80, false)),
         source: aizome_chanoma::pad::mapping::Source::Database,
         rumble: true,
@@ -520,6 +521,7 @@ fn a_pin_is_the_same_presses_on_any_controller() {
         family: Family::Nintendo,
         bluetooth: true,
         guid: String::new(),
+        uniq: String::new(),
         battery: None,
         source: aizome_chanoma::pad::mapping::Source::Database,
         rumble: false,
@@ -578,6 +580,7 @@ fn a_pad_without_triggers_presses_nine_and_zero_as_chords() {
         family: Family::Nintendo,
         bluetooth: true,
         guid: String::new(),
+        uniq: String::new(),
         battery: None,
         source: aizome_chanoma::pad::mapping::Source::Database,
         rumble: false,
@@ -1361,23 +1364,99 @@ fn incomplete_controller_setup_keeps_the_previous_layout() {
     let mut h = harness(config(dirs.clone(), cores, clock));
     into_settings(&mut h);
     to_section(&mut h, 5);
+    // Choosing a connected controller opens its dedicated settings sub-page,
+    // NOT button remapping directly.
     to_row(&mut h, "Player 1: Xbox Wireless Controller");
+    input(&mut h, Input::Ok);
+    assert_eq!(h.program().screen, Screen::GrownUps);
+    assert_eq!(h.program().grownups_page().title, "Controllers › Xbox Wireless Controller");
+
+    // Enter the clearly labeled Remap buttons… entry.
+    to_row(&mut h, "Remap buttons…");
+    input(&mut h, Input::Ok);
+    assert_eq!(h.program().screen, Screen::SetUpPad);
+    assert!(h.program().setup_message().countdown.is_some(), "countdown ring is shown while waiting");
+
+    // Idle timeout opens the controller-navigable Cancel / Skip modal,
+    // defaulting to "Cancel remapping" when nothing has been mapped yet.
+    h.program_mut().setup.as_mut().unwrap().since = Instant::now() - Duration::from_secs(7);
+    h.send(Msg::Tick);
+    assert!(matches!(h.program().modal, Some(Modal::Menu { kind: MenuKind::SetupPause, .. })));
+    // The controller being remapped itself can press OK on the modal to cancel.
+    press_on(&mut h, 1, Button::South);
+    assert_eq!(h.program().screen, Screen::GrownUps);
+    assert!(h.program().setup.is_none());
+    assert_eq!(h.program().grownups_page().title, "Controllers › Xbox Wireless Controller");
+    assert_eq!(h.program().layouts, layouts);
+
+    // Skipping all 19 steps via the idle modal still keeps the previous layout.
+    to_row(&mut h, "Remap buttons…");
     input(&mut h, Input::Ok);
     assert_eq!(h.program().screen, Screen::SetUpPad);
     for _ in 0..19 {
-        h.program_mut().setup.as_mut().unwrap().since = Instant::now() - Duration::from_secs(9);
+        h.program_mut().setup.as_mut().unwrap().since = Instant::now() - Duration::from_secs(7);
         h.send(Msg::Tick);
+        assert!(matches!(h.program().modal, Some(Modal::Menu { kind: MenuKind::SetupPause, .. })));
+        // When binds is empty, 0 = Cancel remapping, 1 = Skip this button.
+        h.send(Msg::Pad(PadEvent::Nav { id: 1, slot: 0, dir: Dir::Down, repeat: false }));
+        press_on(&mut h, 1, Button::South);
     }
     assert_eq!(h.program().screen, Screen::GrownUps);
     assert_eq!(h.program().layouts, layouts);
     assert_eq!(load_layouts(&dirs), layouts);
-    to_section(&mut h, 5);
-    to_row(&mut h, "Player 1: Xbox Wireless Controller");
+
+    // Disconnecting mid-remap cancels cleanly and keeps the saved layout.
+    to_row(&mut h, "Remap buttons…");
     input(&mut h, Input::Ok);
+    assert_eq!(h.program().screen, Screen::SetUpPad);
     h.send(Msg::Pad(PadEvent::Disconnected { id: 1, slot: 0 }));
     assert_eq!(h.program().screen, Screen::GrownUps);
     assert!(h.program().setup.is_none());
     assert_eq!(load_layouts(&dirs), layouts);
+}
+
+#[test]
+fn controller_submenu_overrides_button_labels_and_keeps_confirm_consistent() {
+    let (dirs, cores) = household("pad-labels", |_| {});
+    let clock = ManualClock::at(2026, 10, 31, 17, 0);
+    let mut h = harness(config(dirs, cores, clock));
+    let sn30 = PadInfo {
+        id: 2,
+        slot: 1,
+        name: "8Bitdo SN30 Pro".into(),
+        family: Family::Nintendo,
+        bluetooth: true,
+        guid: "050000005e040000e002000003090000".into(),
+        uniq: "e4:17:d8:99:a6:15".into(),
+        battery: Some((52, false)),
+        source: aizome_chanoma::pad::mapping::Source::Database,
+        rumble: true,
+        buttons: aizome_chanoma::pad::Button::all_bits(),
+    };
+    h.send(Msg::Pad(PadEvent::Connected(sn30)));
+    // Out of the box ("As printed"), Nintendo/8BitDo confirms on East (A) and cancels on South (B).
+    assert_eq!(h.program().family, Family::Nintendo);
+    assert_eq!(h.program().ok_button(h.program().family), Button::East);
+    assert_eq!(h.program().back_button(h.program().family), Button::South);
+
+    into_settings(&mut h);
+    to_section(&mut h, 5);
+    to_row(&mut h, "Player 2: 8Bitdo SN30 Pro");
+    input(&mut h, Input::Ok);
+    assert_eq!(h.program().screen, Screen::GrownUps);
+    assert_eq!(h.program().grownups_page().title, "Controllers › 8Bitdo SN30 Pro");
+    to_row(&mut h, "Button labels");
+    // Use the SN30 Pro itself (id 2) to cycle Auto -> Nintendo -> Xbox; confirm & glyphs follow immediately.
+    h.send(Msg::Pad(PadEvent::Nav { id: 2, slot: 1, dir: Dir::Right, repeat: false }));
+    assert_eq!(h.program().family, Family::Nintendo);
+    h.send(Msg::Pad(PadEvent::Nav { id: 2, slot: 1, dir: Dir::Right, repeat: false }));
+    assert_eq!(h.program().family, Family::Xbox);
+    assert_eq!(h.program().ok_button(h.program().family), Button::South);
+    // Back to Auto (Nintendo) via Left twice.
+    h.send(Msg::Pad(PadEvent::Nav { id: 2, slot: 1, dir: Dir::Left, repeat: false }));
+    h.send(Msg::Pad(PadEvent::Nav { id: 2, slot: 1, dir: Dir::Left, repeat: false }));
+    assert_eq!(h.program().family, Family::Nintendo);
+    assert_eq!(h.program().ok_button(h.program().family), Button::East);
 }
 
 #[test]
@@ -1403,23 +1482,24 @@ fn idle_relock_ends_controller_pairing_and_discards_its_replies() {
         assert_eq!(h.program().screen, Screen::Pairing);
     };
     let device = "/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF";
+    let pair_op = aizome_chanoma::app::grownups::PairOp::Pair;
     open(&mut h);
-    h.program_mut().pairing.as_mut().unwrap().pending.insert(device.into());
+    h.program_mut().pairing.as_mut().unwrap().busy = Some((device.into(), pair_op));
     h.program_mut().grownup = Some(Instant::now() - Duration::from_secs(16 * 60));
     h.send(Msg::Tick);
     assert_eq!(h.program().screen, Screen::Home);
     assert!(h.program().pairing.is_none(), "the old pairing screen and its requests are closed");
     h.send(Msg::Bluetooth(1));
-    h.send(Msg::Paired(1, device.into(), Ok(())));
+    h.send(Msg::BluetoothDone(1, device.into(), pair_op, Ok(())));
     assert!(h.program().pairing.is_none());
 
     // A late reply for the same device cannot finish a later session's request.
     open(&mut h);
-    h.program_mut().pairing.as_mut().unwrap().pending.insert(device.into());
-    h.send(Msg::Paired(1, device.into(), Ok(())));
-    assert!(h.program().pairing.as_ref().unwrap().pending.contains(device));
-    h.send(Msg::Paired(2, device.into(), Ok(())));
-    assert!(!h.program().pairing.as_ref().unwrap().pending.contains(device));
+    h.program_mut().pairing.as_mut().unwrap().busy = Some((device.into(), pair_op));
+    h.send(Msg::BluetoothDone(1, device.into(), pair_op, Ok(())));
+    assert_eq!(h.program().pairing.as_ref().unwrap().busy, Some((device.into(), pair_op)));
+    h.send(Msg::BluetoothDone(2, device.into(), pair_op, Ok(())));
+    assert!(h.program().pairing.as_ref().unwrap().busy.is_none());
 }
 
 /// A BlueZ of the test's own, on a bus of the test's own: one adapter that
@@ -1484,17 +1564,49 @@ mod bluez {
         }
     }
 
-    /// What the adapter was asked.
+    /// What the adapter and agent manager were asked.
     #[derive(Default)]
     pub struct Asked {
         pub switch_on: bool,
         /// Searches refused because it was off.
         pub refused: u32,
         pub looking: bool,
+        pub stop_count: u32,
+        pub removed: Vec<String>,
+        pub agent: Option<(String, zbus::zvariant::OwnedObjectPath, String)>,
+        pub default_agent: bool,
+        pub trusted_before_pair: bool,
+        pub paused_before_pair: bool,
+        pub confirmed_via_agent: bool,
+        pub connects: Vec<String>,
+    }
+
+    pub struct AgentManager {
+        pub asked: Arc<Mutex<Asked>>,
+    }
+
+    #[zbus::interface(name = "org.bluez.AgentManager1")]
+    impl AgentManager {
+        fn register_agent(
+            &self,
+            agent: zbus::zvariant::OwnedObjectPath,
+            capability: String,
+            #[zbus(header)] header: zbus::message::Header<'_>,
+        ) {
+            let sender = header.sender().map(|s| s.to_string()).unwrap_or_default();
+            self.asked.lock().unwrap().agent = Some((sender, agent, capability));
+        }
+        fn request_default_agent(&self, _agent: zbus::zvariant::OwnedObjectPath) {
+            self.asked.lock().unwrap().default_agent = true;
+        }
+        fn unregister_agent(&self, _agent: zbus::zvariant::OwnedObjectPath) {
+            self.asked.lock().unwrap().agent = None;
+        }
     }
 
     pub struct Adapter {
         pub powered: bool,
+        pub pairable: bool,
         pub asked: Arc<Mutex<Asked>>,
     }
 
@@ -1502,6 +1614,7 @@ mod bluez {
     #[zbus(prefix = "org.bluez.Error")]
     pub enum Error {
         NotReady(String),
+        AuthenticationRejected(String),
     }
 
     #[zbus::interface(name = "org.bluez.Adapter1")]
@@ -1520,6 +1633,14 @@ mod bluez {
             self.asked.lock().unwrap().switch_on |= on;
         }
         #[zbus(property)]
+        fn pairable(&self) -> bool {
+            self.pairable
+        }
+        #[zbus(property)]
+        fn set_pairable(&mut self, on: bool) {
+            self.pairable = on;
+        }
+        #[zbus(property)]
         fn power_state(&self) -> String {
             if self.powered { "on" } else { "off" }.into()
         }
@@ -1527,34 +1648,193 @@ mod bluez {
         fn discovering(&self) -> bool {
             self.asked.lock().unwrap().looking
         }
-        fn start_discovery(&self) -> Result<(), Error> {
-            let mut asked = self.asked.lock().unwrap();
-            if !self.powered {
-                asked.refused += 1;
-                return Err(Error::NotReady("Resource Not Ready".into()));
+        async fn start_discovery(
+            &self,
+            #[zbus(signal_emitter)] emitter: zbus::object_server::SignalEmitter<'_>,
+        ) -> Result<(), Error> {
+            {
+                let mut asked = self.asked.lock().unwrap();
+                if !self.powered {
+                    asked.refused += 1;
+                    return Err(Error::NotReady("Resource Not Ready".into()));
+                }
+                asked.looking = true;
             }
-            asked.looking = true;
+            let _ = self.discovering_changed(&emitter).await;
             Ok(())
         }
-        fn stop_discovery(&self) {
-            self.asked.lock().unwrap().looking = false;
+        async fn stop_discovery(&self, #[zbus(signal_emitter)] emitter: zbus::object_server::SignalEmitter<'_>) {
+            {
+                let mut asked = self.asked.lock().unwrap();
+                asked.looking = false;
+                asked.stop_count += 1;
+            }
+            let _ = self.discovering_changed(&emitter).await;
+        }
+        async fn remove_device(
+            &self,
+            device: zbus::zvariant::OwnedObjectPath,
+            #[zbus(object_server)] server: &zbus::object_server::ObjectServer,
+        ) {
+            self.asked.lock().unwrap().removed.push(device.to_string());
+            let _ = server.remove::<Device, _>(device.as_str()).await;
+        }
+    }
+
+    pub struct Device {
+        pub address: String,
+        pub name: String,
+        pub icon: String,
+        pub class: u32,
+        pub paired: bool,
+        pub trusted: bool,
+        pub connected: bool,
+        pub asked: Arc<Mutex<Asked>>,
+    }
+
+    #[zbus::interface(name = "org.bluez.Device1")]
+    impl Device {
+        #[zbus(property)]
+        fn address(&self) -> String {
+            self.address.clone()
+        }
+        #[zbus(property)]
+        fn name(&self) -> String {
+            self.name.clone()
+        }
+        #[zbus(property)]
+        fn alias(&self) -> String {
+            self.name.clone()
+        }
+        #[zbus(property)]
+        fn icon(&self) -> String {
+            self.icon.clone()
+        }
+        #[zbus(property)]
+        fn class(&self) -> u32 {
+            self.class
+        }
+        #[zbus(property)]
+        fn adapter(&self) -> zbus::zvariant::OwnedObjectPath {
+            zbus::zvariant::OwnedObjectPath::try_from(ADAPTER).unwrap()
+        }
+        #[zbus(property)]
+        fn paired(&self) -> bool {
+            self.paired
+        }
+        #[zbus(property)]
+        fn trusted(&self) -> bool {
+            self.trusted
+        }
+        #[zbus(property)]
+        fn set_trusted(&mut self, on: bool) {
+            self.trusted = on;
+        }
+        #[zbus(property)]
+        fn connected(&self) -> bool {
+            self.connected
+        }
+        async fn pair(
+            &mut self,
+            #[zbus(connection)] conn: &zbus::Connection,
+            #[zbus(header)] header: zbus::message::Header<'_>,
+            #[zbus(signal_emitter)] emitter: zbus::object_server::SignalEmitter<'_>,
+        ) -> Result<(), Error> {
+            let agent = {
+                let mut asked = self.asked.lock().unwrap();
+                asked.trusted_before_pair = self.trusted;
+                asked.paused_before_pair = !asked.looking;
+                asked.agent.clone()
+            };
+            let Some((sender, path, _)) = agent else {
+                return Err(Error::AuthenticationRejected("no agent".into()));
+            };
+            let me = header.path().map(|p| p.to_owned()).unwrap();
+            let reply = conn
+                .call_method(
+                    Some(sender.as_str()),
+                    path.as_str(),
+                    Some("org.bluez.Agent1"),
+                    "RequestConfirmation",
+                    &(me, 123456u32),
+                )
+                .await;
+            if reply.is_err() {
+                return Err(Error::AuthenticationRejected("rejected".into()));
+            }
+            self.asked.lock().unwrap().confirmed_via_agent = true;
+            self.paired = true;
+            let _ = self.paired_changed(&emitter).await;
+            Ok(())
+        }
+        async fn connect(
+            &mut self,
+            #[zbus(header)] header: zbus::message::Header<'_>,
+            #[zbus(signal_emitter)] emitter: zbus::object_server::SignalEmitter<'_>,
+        ) {
+            if let Some(p) = header.path() {
+                self.asked.lock().unwrap().connects.push(p.to_string());
+            }
+            self.connected = true;
+            let _ = self.connected_changed(&emitter).await;
+        }
+        async fn disconnect(&mut self, #[zbus(signal_emitter)] emitter: zbus::object_server::SignalEmitter<'_>) {
+            self.connected = false;
+            let _ = self.connected_changed(&emitter).await;
+        }
+    }
+
+    pub struct Battery {
+        pub percentage: u8,
+    }
+
+    #[zbus::interface(name = "org.bluez.Battery1")]
+    impl Battery {
+        #[zbus(property)]
+        fn percentage(&self) -> u8 {
+            self.percentage
         }
     }
 
     /// Serve it on the bus at `address`.
     pub fn serve(address: &str) -> (zbus::blocking::Connection, Arc<Mutex<Asked>>) {
+        serve_with(address, false, Vec::new())
+    }
+
+    pub fn serve_with(
+        address: &str,
+        powered: bool,
+        devices: Vec<(&str, &str, &str, &str, u32, bool)>,
+    ) -> (zbus::blocking::Connection, Arc<Mutex<Asked>>) {
         let asked = Arc::new(Mutex::new(Asked::default()));
-        let conn = zbus::blocking::connection::Builder::address(address)
+        let mut builder = zbus::blocking::connection::Builder::address(address)
             .unwrap()
             .name("org.bluez")
             .unwrap()
             .serve_at("/", zbus::fdo::ObjectManager)
             .unwrap()
-            .serve_at(ADAPTER, Adapter { powered: false, asked: asked.clone() })
+            .serve_at("/org/bluez", AgentManager { asked: asked.clone() })
             .unwrap()
-            .build()
+            .serve_at(ADAPTER, Adapter { powered, pairable: true, asked: asked.clone() })
             .unwrap();
-        (conn, asked)
+        for (path, addr, name, icon, class, paired) in devices {
+            builder = builder
+                .serve_at(
+                    path,
+                    Device {
+                        address: addr.into(),
+                        name: name.into(),
+                        icon: icon.into(),
+                        class,
+                        paired,
+                        trusted: paired,
+                        connected: false,
+                        asked: asked.clone(),
+                    },
+                )
+                .unwrap();
+        }
+        (builder.build().unwrap(), asked)
     }
 
     /// The adapter is on now, and says so.
@@ -1563,6 +1843,42 @@ mod bluez {
         let mut adapter = iface.get_mut();
         adapter.powered = true;
         zbus::block_on(adapter.powered_changed(iface.signal_emitter())).unwrap();
+    }
+
+    /// Simulate an inbound ACL connection from a paired controller (setting
+    /// `Connected = true` on BlueZ without an evdev device yet).
+    pub fn set_connected(conn: &zbus::blocking::Connection, path: &str, connected: bool) {
+        let iface = conn.object_server().interface::<_, Device>(path).unwrap();
+        let mut dev = iface.get_mut();
+        dev.connected = connected;
+        zbus::block_on(dev.connected_changed(iface.signal_emitter())).unwrap();
+    }
+
+    /// Expose or update a GATT `org.bluez.Battery1` percentage on a device.
+    pub fn set_battery(conn: &zbus::blocking::Connection, path: &str, percentage: u8) {
+        if let Ok(iface) = conn.object_server().interface::<_, Battery>(path) {
+            let mut b = iface.get_mut();
+            b.percentage = percentage;
+            zbus::block_on(b.percentage_changed(iface.signal_emitter())).unwrap();
+        } else {
+            conn.object_server().at(path, Battery { percentage }).unwrap();
+        }
+    }
+
+    /// Announce a live RSSI for a device via BlueZ's `PropertiesChanged` signal,
+    /// as BlueZ leaves cached on paired devices during discovery.
+    pub fn announce_rssi(conn: &zbus::blocking::Connection, path: &str, rssi: i16) {
+        let mut changed: std::collections::HashMap<&str, zbus::zvariant::Value<'_>> = std::collections::HashMap::new();
+        changed.insert("RSSI", zbus::zvariant::Value::I16(rssi));
+        let invalidated: Vec<&str> = Vec::new();
+        conn.emit_signal(
+            None::<&str>,
+            path,
+            "org.freedesktop.DBus.Properties",
+            "PropertiesChanged",
+            &("org.bluez.Device1", changed, invalidated),
+        )
+        .unwrap();
     }
 }
 
@@ -1595,7 +1911,9 @@ fn pairing_waits_for_bluetooth_to_be_on_before_it_looks() {
     input(&mut h, Input::Ok);
     assert_eq!(h.program().screen, Screen::Pairing);
     let search = |a: &Chanoma| a.pairing.as_ref().map(|p| p.search);
-    let lines = |h: &Harness<Chanoma>| h.program().pairing_message().lines;
+    let labels = |h: &Harness<Chanoma>| {
+        h.program().pairing_page().rows.into_iter().filter(|r| !r.heading).map(|r| r.label).collect::<Vec<_>>()
+    };
 
     // Found off: asked to switch on, and nothing else while it is off.
     until(&mut h, |a| search(a) == Some(Search::SwitchingOn));
@@ -1603,14 +1921,337 @@ fn pairing_waits_for_bluetooth_to_be_on_before_it_looks() {
     h.settle(Duration::from_millis(300), |_| false);
     assert_eq!(search(h.program()), Some(Search::SwitchingOn));
     assert_eq!(asked.lock().unwrap().refused, 0, "an adapter that is off is not asked to look");
-    assert_eq!(lines(&h), ["Switching Bluetooth on…"]);
+    assert_eq!(labels(&h), ["Switching Bluetooth on…"]);
 
     // On: now it looks, and says so.
     bluez::switch_on(&fake);
     until(&mut h, |a| search(a) == Some(Search::Looking));
     assert!(asked.lock().unwrap().looking, "the adapter is looking");
     assert_eq!(asked.lock().unwrap().refused, 0);
-    assert_eq!(lines(&h), ["Looking…"]);
+    assert!(labels(&h).iter().any(|l| l == "Looking for controllers…"), "{:?}", labels(&h));
+}
+
+/// The pairing screen registers a `NoInputNoOutput` agent, surfaces controllers
+/// even when they advertise a keyboard class (8BitDo), pauses discovery while
+/// pairing, trusts before pairing, auto-confirms via its agent, and can forget
+/// stale paired controllers to pair them fresh.
+#[test]
+fn pairing_registers_agent_pairs_8bitdo_and_forgets_stale_xbox() {
+    use aizome_chanoma::app::grownups::Search;
+    const MARK: &str = "CHANOMA_TEST_BLUEZ_PAIR";
+    if std::env::var_os(MARK).is_none() {
+        let Some(bus) = bluez::TestBus::start("pairing-flow") else { return };
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "pairing_registers_agent_pairs_8bitdo_and_forgets_stale_xbox", "--nocapture"])
+            .env("DBUS_SYSTEM_BUS_ADDRESS", &bus.address)
+            .env(MARK, "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    let sn30 = "/org/bluez/hci0/dev_E4_17_D8_01_02_03";
+    let xbox = "/org/bluez/hci0/dev_C8_3F_26_AA_BB_CC";
+    let speaker = "/org/bluez/hci0/dev_11_22_33_44_55_66";
+    let (_fake, asked) = bluez::serve_with(
+        &std::env::var("DBUS_SYSTEM_BUS_ADDRESS").unwrap(),
+        true,
+        vec![
+            // 8BitDo SN30 Pro advertising a keyboard class (0x002540) and no icon.
+            (sn30, "E4:17:D8:01:02:03", "8BitDo SN30 Pro", "", 0x002540, false),
+            // Already-paired Xbox controller with a stale bond.
+            (xbox, "C8:3F:26:AA:BB:CC", "Xbox Wireless Controller", "input-gaming", 0x002508, true),
+            // Unrelated speaker, hidden unless "Show other Bluetooth devices" is on.
+            (speaker, "11:22:33:44:55:66", "Living Room Speaker", "audio-speakers", 0x240414, false),
+        ],
+    );
+    let (dirs, cores) = household("pairing-flow", |_| {});
+    let mut h = harness(config(dirs, cores, ManualClock::at(2026, 10, 31, 17, 0)));
+    into_settings(&mut h);
+    to_section(&mut h, 5);
+    to_row(&mut h, "Pair a controller…");
+    input(&mut h, Input::Ok);
+    assert_eq!(h.program().screen, Screen::Pairing);
+
+    until(&mut h, |a| a.pairing.as_ref().is_some_and(|p| p.search == Search::Looking));
+    assert!(eventually(|| asked.lock().unwrap().agent.as_ref().is_some_and(|a| a.2 == "KeyboardDisplay")));
+    assert!(asked.lock().unwrap().default_agent);
+
+    let rows = |h: &Harness<Chanoma>| h.program().pairing_page().rows;
+    // SN30 Pro is discovered and auto-focused despite Class 0x002540; speaker is hidden.
+    assert!(rows(&h).iter().any(|r| r.label == "8BitDo SN30 Pro"));
+    assert!(rows(&h).iter().any(|r| r.label == "Xbox Wireless Controller"));
+    assert!(!rows(&h).iter().any(|r| r.label == "Living Room Speaker"));
+    let focused = h.program().pairing.as_ref().unwrap().row;
+    assert_eq!(rows(&h)[focused].label, "8BitDo SN30 Pro");
+
+    // One press pairs, trusts before Pair, pauses discovery, confirms through the agent, and connects.
+    input(&mut h, Input::Ok);
+    until(&mut h, |a| {
+        a.pairing.as_ref().is_some_and(|p| {
+            p.busy.is_none() && p.bt.snapshot().device(sn30).is_some_and(|d| d.paired && d.trusted && d.connected)
+        })
+    });
+    {
+        let a = asked.lock().unwrap();
+        assert!(a.trusted_before_pair, "controller must be trusted before Pair()");
+        assert!(a.paused_before_pair, "discovery must pause while Pair() runs");
+        assert!(a.confirmed_via_agent, "pairing must confirm through Chanoma's agent");
+    }
+    // Discovery resumes after pairing finishes.
+    until(&mut h, |a| a.pairing.as_ref().is_some_and(|p| p.search == Search::Looking));
+
+    // Selecting the stale paired Xbox controller opens its menu;
+    // 0 = Connect, 1 = Forget and pair again, 2 = Forget controller (trusted paired entry).
+    let xbox_row = rows(&h).iter().position(|r| r.label == "Xbox Wireless Controller").unwrap();
+    h.program_mut().pairing.as_mut().unwrap().row = xbox_row;
+    input(&mut h, Input::Ok);
+    assert!(matches!(h.program().modal, Some(Modal::Menu { kind: MenuKind::BluetoothDevice, .. })));
+    input(&mut h, Input::Dir(Dir::Down));
+    input(&mut h, Input::Ok);
+    until(&mut h, |a| a.pairing.as_ref().is_some_and(|p| p.busy.is_none() && p.bt.snapshot().device(xbox).is_none()));
+    assert!(asked.lock().unwrap().removed.iter().any(|r| r == xbox));
+
+    // Toggling "Show other Bluetooth devices" reveals the speaker.
+    let show_all_row = rows(&h).iter().position(|r| r.label == "Show other Bluetooth devices").unwrap();
+    h.program_mut().pairing.as_mut().unwrap().row = show_all_row;
+    input(&mut h, Input::Ok);
+    assert!(rows(&h).iter().any(|r| r.label == "Living Room Speaker"));
+
+    // Leaving the pairing screen unregisters the agent.
+    input(&mut h, Input::Back);
+    assert_eq!(h.program().screen, Screen::GrownUps);
+    assert!(eventually(|| asked.lock().unwrap().agent.is_none()));
+}
+
+/// Stale RSSI on disconnected paired controllers must NEVER trigger outbound
+/// `Device1.Connect()` calls (which collide with inbound Classic HID reconnects
+/// via `EINPROGRESS (114)` and stall the UI in `Connecting…`). Meanwhile, if a
+/// paired controller's ACL connects (`Connected = true`) without an evdev pad
+/// appearing, the passive couch watcher kicks HID open exactly once.
+#[test]
+fn couch_watcher_never_blocks_inbound_reconnect_and_kicks_stuck_acl_once() {
+    use aizome_chanoma::app::grownups::Search;
+    const MARK: &str = "CHANOMA_TEST_BLUEZ_COUCH";
+    if std::env::var_os(MARK).is_none() {
+        let Some(bus) = bluez::TestBus::start("pairing-couch") else { return };
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "couch_watcher_never_blocks_inbound_reconnect_and_kicks_stuck_acl_once", "--nocapture"])
+            .env("DBUS_SYSTEM_BUS_ADDRESS", &bus.address)
+            .env(MARK, "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    let sn30 = "/org/bluez/hci0/dev_E4_17_D8_99_A6_15";
+    let (fake, asked) = bluez::serve_with(
+        &std::env::var("DBUS_SYSTEM_BUS_ADDRESS").unwrap(),
+        true,
+        vec![(sn30, "E4:17:D8:99:A6:15", "8Bitdo SN30 Pro", "input-gaming", 0x002508, true)],
+    );
+    let (dirs, cores) = household("pairing-couch", |_| {});
+    let mut h = harness(config(dirs, cores, ManualClock::at(2026, 10, 31, 17, 0)));
+    assert_eq!(h.program().screen, Screen::Home);
+    h.program_mut().start_bt_watch();
+
+    // Cached/stale RSSI on a disconnected controller must NEVER trigger
+    // outbound Connect() from CouchBt on Home.
+    h.settle(Duration::from_millis(150), |_| false);
+    bluez::announce_rssi(&fake, sn30, -98);
+    h.settle(Duration::from_millis(250), |_| false);
+    h.send(Msg::Tick);
+    assert!(asked.lock().unwrap().connects.is_empty(), "stale RSSI must never trigger outbound Connect()");
+    assert!(!asked.lock().unwrap().looking, "passive couch watcher never runs discovery");
+
+    // Same on Pair a controller…: stale RSSI must never loop Connecting…
+    into_settings(&mut h);
+    to_section(&mut h, 5);
+    to_row(&mut h, "Pair a controller…");
+    input(&mut h, Input::Ok);
+    until(&mut h, |a| a.pairing.as_ref().is_some_and(|p| p.search == Search::Looking));
+    bluez::announce_rssi(&fake, sn30, -95);
+    h.settle(Duration::from_millis(250), |_| false);
+    assert!(h.program().pairing.as_ref().unwrap().busy.is_none());
+    assert!(asked.lock().unwrap().connects.is_empty());
+
+    // Leave back to Home and simulate an inbound ACL link stuck without evdev.
+    input(&mut h, Input::Back);
+    input(&mut h, Input::Back);
+    input(&mut h, Input::Back);
+    assert_eq!(h.program().screen, Screen::Home);
+    bluez::set_connected(&fake, sn30, true);
+    until(&mut h, |a| a.bt_watch.as_ref().is_some_and(|w| w.pending_acl.contains_key(sn30)));
+    assert!(asked.lock().unwrap().connects.is_empty(), "waits before kicking ACL");
+
+    // Once ACL_STUCK_WAIT elapses with still no evdev pad, CouchBt kicks
+    // Connect() once — and does NOT loop on subsequent ticks.
+    h.program_mut().bt_watch.as_mut().unwrap().pending_acl.insert(sn30.into(), Instant::now() - Duration::from_secs(5));
+    h.send(Msg::Tick);
+    until(&mut h, |_| asked.lock().unwrap().connects.len() == 1);
+    for _ in 0..3 {
+        h.send(Msg::Tick);
+        h.settle(Duration::from_millis(100), |_| false);
+    }
+    assert_eq!(asked.lock().unwrap().connects.len(), 1, "ACL kick must fire at most once per connection");
+}
+
+/// BLE HOGP controllers whose kernel evdev reports the generic fallback
+/// `bluez-hog-device` (and no sysfs `power_supply`) pick up their real name
+/// and GATT `Battery1` percentage from BlueZ D-Bus, while kernel sysfs battery
+/// readings still win when present.
+#[test]
+fn bluez_enriches_hogp_controller_name_and_gatt_battery() {
+    const MARK: &str = "CHANOMA_TEST_BLUEZ_HOGP";
+    if std::env::var_os(MARK).is_none() {
+        let Some(bus) = bluez::TestBus::start("pairing-hogp") else { return };
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "bluez_enriches_hogp_controller_name_and_gatt_battery", "--nocapture"])
+            .env("DBUS_SYSTEM_BUS_ADDRESS", &bus.address)
+            .env(MARK, "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    let xbox = "/org/bluez/hci0/dev_AC_8E_BD_64_65_93";
+    let ble_8bitdo = "/org/bluez/hci0/dev_E4_17_D8_22_33_44";
+    let (fake, _asked) = bluez::serve_with(
+        &std::env::var("DBUS_SYSTEM_BUS_ADDRESS").unwrap(),
+        true,
+        vec![
+            (xbox, "AC:8E:BD:64:65:93", "Xbox Wireless Controller", "input-gaming", 0, true),
+            (ble_8bitdo, "E4:17:D8:22:33:44", "8BitDo Ultimate 2C", "input-gaming", 0, true),
+        ],
+    );
+    bluez::set_battery(&fake, xbox, 76);
+
+    let (dirs, cores) = household("pairing-hogp", |_| {});
+    let mut h = harness(config(dirs, cores, ManualClock::at(2026, 10, 31, 17, 0)));
+    h.program_mut().start_bt_watch();
+    until(&mut h, |a| {
+        a.bt_watch.as_ref().is_some_and(|w| w.bt.snapshot().device(xbox).is_some_and(|d| d.battery == Some(76)))
+    });
+
+    // Xbox Series BLE HOGP arrives with kernel fallback "bluez-hog-device" and no sysfs battery.
+    h.send(Msg::Pad(PadEvent::Connected(PadInfo {
+        id: 2,
+        slot: 1,
+        name: "bluez-hog-device".into(),
+        family: Family::Xbox,
+        bluetooth: true,
+        guid: "050000005e040000130b000023050000".into(),
+        uniq: "ac:8e:bd:64:65:93".into(),
+        battery: None,
+        source: aizome_chanoma::pad::mapping::Source::Database,
+        rumble: true,
+        buttons: aizome_chanoma::pad::Button::all_bits(),
+    })));
+    let pad = h.program().controllers.iter().find(|p| p.id == 2).unwrap();
+    assert_eq!(pad.name, "Xbox Wireless Controller");
+    assert_eq!(pad.family, Family::Xbox);
+    assert_eq!(pad.battery, Some((76, false)));
+    assert_eq!(h.program().chrome(Vec::new()).pads[1].battery, Some((76, false)));
+
+    // Live GATT Battery1 change propagates into controllers and the header badge.
+    bluez::set_battery(&fake, xbox, 42);
+    until(&mut h, |a| a.controllers.iter().find(|p| p.id == 2).is_some_and(|p| p.battery == Some((42, false))));
+    assert_eq!(h.program().chrome(Vec::new()).pads[1].battery, Some((42, false)));
+
+    // Kernel sysfs battery (with charging state) takes precedence over BlueZ Battery1.
+    h.send(Msg::Pad(PadEvent::Battery { id: 2, battery: Some((88, true)) }));
+    assert_eq!(h.program().controllers.iter().find(|p| p.id == 2).unwrap().battery, Some((88, true)));
+
+    // An 8BitDo BLE HOGP pad spoofing Microsoft's VID with "bluez-hog-device"
+    // upgrades its family to Nintendo once BlueZ provides its real name.
+    h.send(Msg::Pad(PadEvent::Connected(PadInfo {
+        id: 3,
+        slot: 2,
+        name: "bluez-hog-device".into(),
+        family: Family::Xbox,
+        bluetooth: true,
+        guid: "050000005e040000e002000003090000".into(),
+        uniq: "e4:17:d8:22:33:44".into(),
+        battery: None,
+        source: aizome_chanoma::pad::mapping::Source::Database,
+        rumble: true,
+        buttons: aizome_chanoma::pad::Button::all_bits(),
+    })));
+    let pad3 = h.program().controllers.iter().find(|p| p.id == 3).unwrap();
+    assert_eq!(pad3.name, "8BitDo Ultimate 2C");
+    assert_eq!(pad3.family, Family::Nintendo);
+    assert_eq!(h.program().family, Family::Nintendo);
+}
+
+#[test]
+fn multi_controller_in_hand_buzz_and_make_player_one() {
+    let (dirs, cores) = household("multi-pad", |_| {});
+    let clock = ManualClock::at(2026, 10, 31, 17, 0);
+    let mut h = harness(config(dirs, cores, clock));
+    // Replace the default single Xbox pad with two identically named 8BitDo SN30 Pros.
+    h.send(Msg::Pad(PadEvent::Disconnected { id: 1, slot: 0 }));
+    let sn30 = |id: u32, slot: usize, uniq: &str| PadInfo {
+        id,
+        slot,
+        name: "8Bitdo SN30 Pro".into(),
+        family: Family::Nintendo,
+        bluetooth: true,
+        guid: "050000005e040000e002000003090000".into(),
+        uniq: uniq.into(),
+        battery: Some((80, false)),
+        source: aizome_chanoma::pad::mapping::Source::Database,
+        rumble: true,
+        buttons: aizome_chanoma::pad::Button::all_bits(),
+    };
+    h.send(Msg::Pad(PadEvent::Connected(sn30(10, 0, "e4:17:d8:99:a6:15"))));
+    h.send(Msg::Pad(PadEvent::Connected(sn30(11, 1, "e4:17:d8:b7:90:00"))));
+
+    into_settings(&mut h);
+    to_section(&mut h, 5);
+
+    // Multi-controller hint heading and short Bluetooth MAC suffixes distinguish identical pads.
+    let page = h.program().grownups_page();
+    assert!(
+        page.rows.iter().any(|r| r.heading && r.label.contains("press any button")),
+        "multi-controller hint heading shown"
+    );
+    assert!(page.rows.iter().any(|r| r.label == "Player 1: 8Bitdo SN30 Pro (A6:15)"));
+    assert!(page.rows.iter().any(|r| r.label == "Player 2: 8Bitdo SN30 Pro (90:00)"));
+
+    // Pressing a button on Player 2 marks Player 2 "In hand" and highlights its header pill.
+    h.send(Msg::Pad(PadEvent::Nav { id: 11, slot: 1, dir: Dir::Down, repeat: false }));
+    let page = h.program().grownups_page();
+    let p1 = page.rows.iter().find(|r| r.label.contains("A6:15")).unwrap();
+    let p2 = page.rows.iter().find(|r| r.label.contains("90:00")).unwrap();
+    assert_eq!(p1.badge.as_deref(), None);
+    assert_eq!(p2.badge.as_deref(), Some("In hand"));
+    let chrome = h.program().chrome(Vec::new());
+    assert!(!chrome.pads[0].active);
+    assert!(chrome.pads[1].active);
+
+    // Focusing a rumble-capable controller row exposes the Buzz hint and buzzes on Alt (North).
+    to_row(&mut h, "Player 2: 8Bitdo SN30 Pro (90:00)");
+    assert!(
+        h.program().grownups_hints().iter().any(|(b, w)| *b == Button::North && w == "Buzz"),
+        "Buzz footer hint shown on controller row"
+    );
+    input(&mut h, Input::Alt);
+    assert_eq!(toast(&h), Some("Buzzed Player 2: 8Bitdo SN30 Pro"));
+
+    // Opening Player 2's sub-page offers "Make Player 1", swapping slot 1 -> slot 0.
+    input(&mut h, Input::Ok);
+    assert_eq!(h.program().grownups_page().title, "Controllers › 8Bitdo SN30 Pro");
+    to_row(&mut h, "Make Player 1");
+    input(&mut h, Input::Ok);
+    assert_eq!(toast(&h), Some("Player 1 is now 8Bitdo SN30 Pro"));
+    assert_eq!(h.program().controllers[0].id, 11);
+    assert_eq!(h.program().controllers[0].slot, 0);
+    assert_eq!(h.program().controllers[1].id, 10);
+    assert_eq!(h.program().controllers[1].slot, 1);
+    assert!(
+        !h.program().grownups_page().rows.iter().any(|r| r.label == "Make Player 1"),
+        "Player 1 no longer shows Make Player 1"
+    );
 }
 
 /// Wait up to 20 seconds for `condition` (another process answers in real
@@ -2262,6 +2903,7 @@ fn games_say_what_the_databases_know_and_two_controllers_bring_their_games() {
         family: Family::Nintendo,
         bluetooth: true,
         guid: String::new(),
+        uniq: String::new(),
         battery: Some((60, false)),
         source: aizome_chanoma::pad::mapping::Source::Database,
         rumble: true,

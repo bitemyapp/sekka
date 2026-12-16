@@ -16,11 +16,12 @@
 
 pub mod agent;
 
-pub use agent::{PairingPrompt, PairingRequest, PairingResponse, Responder};
+pub use agent::{AgentCapability, PairingPrompt, PairingRequest, PairingResponse, Responder};
 
 use crate::bus::{self, Bus, Event, Objects, Opts, Props, PropsExt, signals_from};
 use crate::error::{Error, Result};
 use crate::service::{Model, Stop, Task, Wake, service_handle};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 use zbus::zvariant::ObjectPath;
@@ -30,10 +31,21 @@ const IFACE_ADAPTER: &str = "org.bluez.Adapter1";
 const IFACE_DEVICE: &str = "org.bluez.Device1";
 const IFACE_BATTERY: &str = "org.bluez.Battery1";
 
+/// Bluetooth Classic Human Interface Device profile UUID (`0x1124`).
+pub const UUID_HID: &str = "00001124-0000-1000-8000-00805f9b34fb";
+/// Bluetooth Low Energy HID-over-GATT profile UUID (`0x1812`).
+pub const UUID_HOGP: &str = "00001812-0000-1000-8000-00805f9b34fb";
+
 /// How long pairing may take: the person has to read and confirm a code.
 const PAIR_TIMEOUT: Duration = Duration::from_secs(90);
 /// Connecting to a device that is off takes BlueZ a while to give up.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+/// Wait between retries of a transient profile/connection error right after pairing.
+const CONNECT_RETRY_DELAYS: [Duration; 3] =
+    [Duration::from_millis(400), Duration::from_millis(700), Duration::from_millis(1000)];
+/// How long to wait for BlueZ to finish resolving SDP/GATT services after `Pair()`.
+const SERVICES_WAIT_STEPS: usize = 10;
+const SERVICES_WAIT_STEP: Duration = Duration::from_millis(150);
 
 /// What BlueZ reports.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -141,6 +153,55 @@ pub struct Device {
     pub uuids: Vec<String>,
 }
 
+impl Device {
+    /// Whether BlueZ reports a Bluetooth Classic HID or BLE HID-over-GATT UUID.
+    pub fn is_hid(&self) -> bool {
+        self.uuids.iter().any(|u| u.eq_ignore_ascii_case(UUID_HID) || u.eq_ignore_ascii_case(UUID_HOGP))
+    }
+
+    /// Whether this device is a game controller: by BlueZ's icon, LE
+    /// appearance or Classic class, or by a known controller name (some 8BitDo
+    /// and BLE gamepads omit gamepad class/appearance until connected or set
+    /// the peripheral keyboard bit).
+    pub fn is_controller(&self) -> bool {
+        if self.kind == DeviceKind::Gamepad {
+            return true;
+        }
+        if !matches!(self.kind, DeviceKind::Other | DeviceKind::Keyboard) {
+            return false;
+        }
+        let name = self.name.to_ascii_lowercase();
+        const NOT_CONTROLLER: &[&str] = &["keyboard", "mouse", "headset", "headphone", "earbud", "speaker", "audio"];
+        if NOT_CONTROLLER.iter().any(|word| name.contains(word)) {
+            return false;
+        }
+        const MARKERS: &[&str] = &[
+            "8bitdo",
+            "sn30",
+            "sf30",
+            "m30",
+            "pro controller",
+            "joy-con",
+            "xbox",
+            "dualsense",
+            "dualshock",
+            "wireless controller",
+            "gamepad",
+            "joystick",
+            "stadia",
+            "gamesir",
+            "gulikit",
+            "flydigi",
+            "powera",
+            "horipad",
+            "retro-bit",
+            "nimbus",
+            "stratus",
+        ];
+        MARKERS.iter().any(|marker| name.contains(marker))
+    }
+}
+
 /// What kind of device it is, from BlueZ's icon or the class of device.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum DeviceKind {
@@ -173,7 +234,7 @@ impl DeviceKind {
             "audio-input-microphone" => return DeviceKind::Microphone,
             "input-keyboard" => return DeviceKind::Keyboard,
             "input-mouse" => return DeviceKind::Mouse,
-            "input-gaming" => return DeviceKind::Gamepad,
+            "input-gaming" | "input-joystick" => return DeviceKind::Gamepad,
             "input-tablet" => return DeviceKind::Tablet,
             "phone" => return DeviceKind::Phone,
             "computer" => return DeviceKind::Computer,
@@ -211,12 +272,15 @@ impl DeviceKind {
                 12 | 15 => DeviceKind::Tv,
                 _ => DeviceKind::Speaker,
             },
-            5 => match (class >> 6) & 0x3 {
-                1 => DeviceKind::Keyboard,
-                2 => DeviceKind::Mouse,
-                _ => match (class >> 2) & 0xF {
-                    1 | 2 => DeviceKind::Gamepad,
-                    5 => DeviceKind::Tablet,
+            // Peripheral minor bits 2-5 (joystick/gamepad/tablet) are
+            // independent of bits 6-7 (keyboard/pointing): a controller with a
+            // touchpad or keyboard bit set is still a gamepad.
+            5 => match (class >> 2) & 0xF {
+                1 | 2 => DeviceKind::Gamepad,
+                5 => DeviceKind::Tablet,
+                _ => match (class >> 6) & 0x3 {
+                    1 => DeviceKind::Keyboard,
+                    2 => DeviceKind::Mouse,
                     _ => DeviceKind::Other,
                 },
             },
@@ -466,6 +530,11 @@ impl Bluetooth {
     pub fn start_discovery(&self, adapter: &str) -> Task<()> {
         let adapter = adapter.to_owned();
         self.task(move |bus| {
+            // Ask for dual-mode discovery (BR/EDR + LE) so Classic and BLE
+            // controllers are both found; ignore unsupported/mock adapters.
+            let filter = HashMap::from([("Transport", zbus::zvariant::Value::from("auto"))]);
+            let _ =
+                bus.call_with::<_, ()>(Opts::QUERY, BLUEZ, &adapter, IFACE_ADAPTER, "SetDiscoveryFilter", &(filter,));
             match bus.call_with::<_, ()>(Opts::ACTION, BLUEZ, &adapter, IFACE_ADAPTER, "StartDiscovery", &()) {
                 Err(Error::DBus { name, .. }) if name == "org.bluez.Error.InProgress" => Ok(()),
                 other => other,
@@ -475,24 +544,78 @@ impl Bluetooth {
 
     pub fn stop_discovery(&self, adapter: &str) -> Task<()> {
         let adapter = adapter.to_owned();
-        self.task(move |bus| {
-            match bus.call_with::<_, ()>(Opts::ACTION, BLUEZ, &adapter, IFACE_ADAPTER, "StopDiscovery", &()) {
-                Err(Error::DBus { name, .. }) if name == "org.bluez.Error.Failed" => Ok(()),
-                other => other,
-            }
-        })
+        self.task(move |bus| stop_discovery_now(bus, &adapter))
     }
 
     /// Pair with a device, trust it (so it may reconnect by itself) and
-    /// connect. The agent ([`register_agent`](Bluetooth::register_agent))
+    /// connect. Pauses active discovery on its adapter while pairing to avoid
+    /// radio contention. The agent ([`register_agent`](Bluetooth::register_agent))
     /// is asked for codes as needed; a refused code ends in
     /// [`Error::Rejected`].
     pub fn pair(&self, device: &str) -> Task<()> {
+        let state = self.snapshot();
+        let pause = state
+            .device(device)
+            .and_then(|d| state.adapter(&d.adapter))
+            .filter(|a| a.discovering)
+            .map(|a| a.path.clone());
         let device = device.to_owned();
         self.task(move |bus| {
+            if let Some(adapter) = &pause {
+                let _ = stop_discovery_now(bus, adapter);
+            }
             pair(bus, &device)?;
             bus.set(BLUEZ, &device, IFACE_DEVICE, "Trusted", true)?;
-            connect(bus, &device)
+            connect_with_retry(bus, &device, false, &CONNECT_RETRY_DELAYS)
+        })
+    }
+
+    /// Pair a game controller reliably: ensure the adapter is pairable, pause
+    /// discovery during the handshake, mark the device trusted ahead of pairing
+    /// so Classic HID profile authorization does not reject incoming channels
+    /// (rolling trust back if pairing fails), wait briefly for SDP/GATT
+    /// services to resolve, then connect HID/HOGP with retries. If a brand-new
+    /// pairing still fails to connect, remove the half-baked bond so the
+    /// controller isn't stranded in a "Paired, not connected" state.
+    pub fn pair_controller(&self, device: &str) -> Task<()> {
+        let state = self.snapshot();
+        let adapter = state.device(device).map(|d| d.adapter.clone()).filter(|a| !a.is_empty());
+        let need_pairable = adapter.as_deref().and_then(|a| state.adapter(a)).is_some_and(|a| !a.pairable);
+        let pause = adapter.as_deref().and_then(|a| state.adapter(a)).is_some_and(|a| a.discovering);
+        let was_trusted = state.device(device).is_some_and(|d| d.trusted);
+        let was_paired = state.device(device).is_some_and(|d| d.paired);
+        let device = device.to_owned();
+        self.task(move |bus| {
+            if let Some(adapter) = &adapter {
+                if need_pairable {
+                    let _ = bus.set(BLUEZ, adapter, IFACE_ADAPTER, "Pairable", true);
+                }
+                if pause {
+                    let _ = stop_discovery_now(bus, adapter);
+                }
+            }
+            if !was_trusted {
+                let _ = bus.set(BLUEZ, &device, IFACE_DEVICE, "Trusted", true);
+            }
+            if let Err(error) = pair(bus, &device) {
+                if !was_trusted && !bus.get::<bool>(BLUEZ, &device, IFACE_DEVICE, "Paired").unwrap_or(false) {
+                    let _ = bus.set(BLUEZ, &device, IFACE_DEVICE, "Trusted", false);
+                }
+                return Err(error);
+            }
+            bus.set(BLUEZ, &device, IFACE_DEVICE, "Trusted", true)?;
+            if let Err(error) = connect_with_retry(bus, &device, false, &CONNECT_RETRY_DELAYS) {
+                if !was_paired
+                    && !bus.get::<bool>(BLUEZ, &device, IFACE_DEVICE, "Connected").unwrap_or(false)
+                    && let Some(adapter) = &adapter
+                    && let Ok(path) = ObjectPath::try_from(device.as_str())
+                {
+                    let _ =
+                        bus.call_with::<_, ()>(Opts::ACTION, BLUEZ, adapter, IFACE_ADAPTER, "RemoveDevice", &(path,));
+                }
+                return Err(error);
+            }
+            Ok(())
         })
     }
 
@@ -513,6 +636,26 @@ impl Bluetooth {
     pub fn connect(&self, device: &str) -> Task<()> {
         let device = device.to_owned();
         self.task(move |bus| connect(bus, &device))
+    }
+
+    /// Connect an already-paired controller reliably: pause active discovery,
+    /// ensure the device is trusted, and retry once for transient profile
+    /// settlement errors (without retrying full HCI page timeouts).
+    pub fn connect_controller(&self, device: &str) -> Task<()> {
+        let state = self.snapshot();
+        let pause = state
+            .device(device)
+            .and_then(|d| state.adapter(&d.adapter))
+            .filter(|a| a.discovering)
+            .map(|a| a.path.clone());
+        let device = device.to_owned();
+        self.task(move |bus| {
+            if let Some(adapter) = &pause {
+                let _ = stop_discovery_now(bus, adapter);
+            }
+            let _ = bus.set(BLUEZ, &device, IFACE_DEVICE, "Trusted", true);
+            connect_with_retry(bus, &device, false, &[Duration::from_millis(600)])
+        })
     }
 
     pub fn disconnect(&self, device: &str) -> Task<()> {
@@ -548,15 +691,26 @@ impl Bluetooth {
         })
     }
 
-    /// Serve the pairing agent and make it BlueZ's default: each request
-    /// for a PIN, a passkey or a confirmation goes to `prompt`, which shows
-    /// it and answers through the prompt's [`Responder`] when the person
-    /// does. Replaces an agent registered before. Fails when BlueZ isn't
+    /// Serve the pairing agent and make it BlueZ's default (`KeyboardDisplay`):
+    /// each request for a PIN, a passkey or a confirmation goes to `prompt`,
+    /// which shows it and answers through the prompt's [`Responder`] when the
+    /// person does. Replaces an agent registered before. Fails when BlueZ isn't
     /// running. It takes a few round trips to BlueZ, made on the agent's
     /// own thread: this returns at once.
     pub fn register_agent(&self, prompt: impl Fn(PairingPrompt) + Send + Sync + 'static) -> Task<()> {
+        self.register_agent_with(AgentCapability::KeyboardDisplay, prompt)
+    }
+
+    /// Serve the pairing agent with an explicit BlueZ I/O capability (such as
+    /// [`AgentCapability::NoInputNoOutput`] for a television pairing game
+    /// controllers without codes).
+    pub fn register_agent_with(
+        &self,
+        capability: AgentCapability,
+        prompt: impl Fn(PairingPrompt) + Send + Sync + 'static,
+    ) -> Task<()> {
         let Some(bus) = self.bus.as_ref() else { return Task::ready(Err(Error::Unavailable("BlueZ".into()))) };
-        self.agent.register(bus, Arc::new(prompt), self.model.wake())
+        self.agent.register(bus, capability, Arc::new(prompt), self.model.wake())
     }
 
     /// Stop serving the agent (after any registration asked for before).
@@ -571,6 +725,15 @@ impl Drop for Bluetooth {
     }
 }
 
+fn stop_discovery_now(bus: &Bus, adapter: &str) -> Result<()> {
+    match bus.call_with::<_, ()>(Opts::ACTION, BLUEZ, adapter, IFACE_ADAPTER, "StopDiscovery", &()) {
+        Err(Error::DBus { name, .. }) if name == "org.bluez.Error.Failed" || name == "org.bluez.Error.NotReady" => {
+            Ok(())
+        }
+        other => other,
+    }
+}
+
 fn pair(bus: &Bus, device: &str) -> Result<()> {
     match bus.call_with(Opts::long(PAIR_TIMEOUT), BLUEZ, device, IFACE_DEVICE, "Pair", &()) {
         Err(Error::DBus { name, .. }) if name == "org.bluez.Error.AlreadyExists" => Ok(()),
@@ -582,6 +745,67 @@ fn connect(bus: &Bus, device: &str) -> Result<()> {
     match bus.call_with::<_, ()>(Opts::long(CONNECT_TIMEOUT), BLUEZ, device, IFACE_DEVICE, "Connect", &()) {
         Err(Error::DBus { name, .. }) if name == "org.bluez.Error.AlreadyConnected" => Ok(()),
         other => other,
+    }
+}
+
+/// Wait briefly for BlueZ to finish resolving SDP/GATT services after `Pair()`.
+/// Calling `Connect()` before `ServicesResolved` settles is a common cause of
+/// transient HID `Function not implemented` / `Failed` errors on 8BitDo and
+/// Xbox controllers.
+fn wait_for_services_resolved(bus: &Bus, device: &str) {
+    for _ in 0..SERVICES_WAIT_STEPS {
+        match bus.get::<bool>(BLUEZ, device, IFACE_DEVICE, "ServicesResolved") {
+            Ok(true) | Err(_) => return,
+            Ok(false) => std::thread::sleep(SERVICES_WAIT_STEP),
+        }
+    }
+}
+
+/// Whether a BlueZ `Connect()` D-Bus error is a brief settlement hiccup worth
+/// retrying, as opposed to an unreachable/powered-off device (`page-timeout` /
+/// `Host is down`) or an explicit cancellation.
+fn is_transient_connect_error(name: &str, message: &str) -> bool {
+    if matches!(name, "org.bluez.Error.InProgress" | "org.bluez.Error.NotReady") {
+        return true;
+    }
+    if name != "org.bluez.Error.Failed" {
+        return false;
+    }
+    let lower = message.to_ascii_lowercase();
+    !lower.contains("page-timeout")
+        && !lower.contains("host is down")
+        && !lower.contains("canceled")
+        && !lower.contains("aborted")
+}
+
+/// Connect a device's profiles, retrying transient BlueZ settlement errors.
+///
+/// Right after `Pair()` (`allow_skip_if_connected == false`), BlueZ often still
+/// reports `Connected == true` from the temporary pairing ACL link even though
+/// the HID/HOGP profile is not open yet; always call `Connect()` in that case
+/// (`AlreadyConnected` is treated as success).
+fn connect_with_retry(bus: &Bus, device: &str, allow_skip_if_connected: bool, delays: &[Duration]) -> Result<()> {
+    if allow_skip_if_connected
+        && bus.get::<bool>(BLUEZ, device, IFACE_DEVICE, "Connected").unwrap_or(false)
+        && bus.get::<bool>(BLUEZ, device, IFACE_DEVICE, "ServicesResolved").unwrap_or(true)
+    {
+        return Ok(());
+    }
+    if !allow_skip_if_connected {
+        wait_for_services_resolved(bus, device);
+    }
+    let mut attempt = 0;
+    loop {
+        match connect(bus, device) {
+            Ok(()) => return Ok(()),
+            Err(Error::DBus { ref name, ref message })
+                if attempt < delays.len() && is_transient_connect_error(name, message) =>
+            {
+                std::thread::sleep(delays[attempt]);
+                attempt += 1;
+            }
+            Err(error) => return Err(error),
+        }
     }
 }
 
@@ -652,8 +876,43 @@ mod tests {
         assert_eq!(DeviceKind::of("", 0x5a020c, 0), DeviceKind::Phone);
         assert_eq!(DeviceKind::of("", 0x240404, 0), DeviceKind::Headset);
         assert_eq!(DeviceKind::of("", 0x002580, 0), DeviceKind::Mouse);
+        assert_eq!(DeviceKind::of("", 0x002540, 0), DeviceKind::Keyboard);
+        // Gamepad bits 2-5 win even when keyboard or pointing bits 6-7 are set
+        // (DualSense touchpad, 8BitDo combo classes).
+        assert_eq!(DeviceKind::of("", 0x002508, 0), DeviceKind::Gamepad);
+        assert_eq!(DeviceKind::of("", 0x000508, 0), DeviceKind::Gamepad);
+        assert_eq!(DeviceKind::of("", 0x002548, 0), DeviceKind::Gamepad);
+        assert_eq!(DeviceKind::of("", 0x002588, 0), DeviceKind::Gamepad);
+        assert_eq!(DeviceKind::of("input-joystick", 0, 0), DeviceKind::Gamepad);
         assert_eq!(DeviceKind::of("", 0, 0x03C1), DeviceKind::Keyboard);
+        assert_eq!(DeviceKind::of("", 0, 0x03C4), DeviceKind::Gamepad);
         assert_eq!(DeviceKind::of("", 0, 0x00C0), DeviceKind::Watch);
         assert_eq!(DeviceKind::of("", 0, 0), DeviceKind::Other);
+    }
+
+    #[test]
+    fn controllers_are_recognised_even_without_gamepad_class() {
+        let dev = |name: &str, kind: DeviceKind| Device { name: name.into(), kind, ..Device::default() };
+        assert!(dev("8BitDo SN30 Pro", DeviceKind::Other).is_controller());
+        assert!(dev("8BitDo SN30 Pro", DeviceKind::Keyboard).is_controller());
+        assert!(dev("Pro Controller", DeviceKind::Other).is_controller());
+        assert!(dev("Xbox Wireless Controller", DeviceKind::Other).is_controller());
+        assert!(dev("DualSense Wireless Controller", DeviceKind::Gamepad).is_controller());
+        // Keyboards and headsets from controller brands are not controllers.
+        assert!(!dev("8BitDo Retro Mechanical Keyboard", DeviceKind::Keyboard).is_controller());
+        assert!(!dev("Xbox Wireless Headset", DeviceKind::Headset).is_controller());
+        assert!(!dev("Xbox Wireless Headset", DeviceKind::Other).is_controller());
+        assert!(!dev("WH-1000XM5", DeviceKind::Headphones).is_controller());
+    }
+
+    #[test]
+    fn page_timeout_is_not_retried_as_transient_connect_error() {
+        assert!(!is_transient_connect_error("org.bluez.Error.Failed", "br-connection-page-timeout"));
+        assert!(!is_transient_connect_error("org.bluez.Error.Failed", "Host is down (112)"));
+        assert!(!is_transient_connect_error("org.bluez.Error.Failed", "br-connection-canceled"));
+        assert!(is_transient_connect_error("org.bluez.Error.Failed", "br-connection-profile-unavailable"));
+        assert!(is_transient_connect_error("org.bluez.Error.Failed", "Function not implemented"));
+        assert!(is_transient_connect_error("org.bluez.Error.InProgress", "Operation already in progress"));
+        assert!(is_transient_connect_error("org.bluez.Error.NotReady", "Resource Not Ready"));
     }
 }

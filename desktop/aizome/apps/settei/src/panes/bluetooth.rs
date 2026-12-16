@@ -457,8 +457,9 @@ impl Pane for Bluetooth {
     }
 
     fn system_changed(&mut self, cx: &mut PaneCx<Msg>) {
-        // BlueZ's adapter may only be known a moment after the pane shows.
-        if self.showing && !self.looking {
+        // BlueZ's adapter may only be known a moment after the pane shows;
+        // don't restart discovery while a pairing is running.
+        if self.showing && !self.looking && self.busy.is_empty() {
             self.look(cx, false);
         }
         // A code shown to a device that paired by itself (it started it):
@@ -531,6 +532,9 @@ impl Pane for Bluetooth {
                 self.busy.insert(d.clone());
                 match &self.bt {
                     Bt::Live(b) => {
+                        // `pair` pauses discovery to avoid radio contention;
+                        // `Msg::Done` resumes it when no pairing is left.
+                        self.looking = false;
                         let t = b.pair(&d);
                         self.act(cx, PAIRING, &d, t);
                     }
@@ -639,6 +643,9 @@ impl Pane for Bluetooth {
                         None => what,
                     };
                     cx.failed(&what, reason(&e));
+                }
+                if self.showing && !self.looking && self.busy.is_empty() {
+                    self.look(cx, false);
                 }
             }
         }
