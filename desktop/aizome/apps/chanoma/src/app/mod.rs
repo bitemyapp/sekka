@@ -82,6 +82,9 @@ const BAR_SHOWS_OVER_PAGE: Duration = Duration::from_secs(8);
 /// How long what a look through the folders found stays in the header:
 /// longer than a toast, which may cover it.
 pub const LOOK_SAID: Duration = Duration::from_secs(8);
+/// How long untouched before the next user or controller input wakes the TV
+/// over HDMI-CEC again.
+pub const CEC_IDLE_WAKE: Duration = Duration::from_secs(60);
 
 /// What menus hear, from a controller or the keyboard.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -182,6 +185,10 @@ pub enum Msg {
     Outputs,
     /// Ask the page what has its keyboard (for Chanoma's).
     AskPage,
+    /// An HDMI-CEC adapter update or TV remote key press.
+    Cec(crate::cec::Event),
+    /// systemd-logind reported a session or power event (such as resume).
+    Power,
     /// Another launch: come forward.
     Activate,
     Quit,
@@ -345,6 +352,9 @@ pub struct Config {
     /// Open the drives plugged in, as Chanoma starts and as they come
     /// (UDisks), so their folders are there without anyone opening them.
     pub drives: bool,
+    /// Open HDMI-CEC adapters (`/dev/cec*`) and watch systemd-logind for
+    /// system resume (off in headless tests).
+    pub cec: bool,
     /// The TV account's Chanoma (`--tv`, `aizome_sys::tv`): its session is
     /// Chanoma alone, so leaving logs out, kids may too, and a forgotten PIN
     /// is forgotten from a grown-up's own account.
@@ -391,6 +401,7 @@ impl Config {
             },
             mpris: true,
             drives: true,
+            cec: true,
             tv: false,
             after_crash: None,
         }
@@ -520,6 +531,18 @@ pub struct Chanoma {
     pub keyboard_watch: Option<aizome_kit::TimerHandle>,
     /// The drives, opened as they come ([`drives`]).
     pub drives: drives::Drives,
+    /// HDMI-CEC worker thread (`/dev/cec*`), when enabled.
+    pub cec: Option<crate::cec::Cec>,
+    /// Currently detected HDMI-CEC adapters.
+    pub cec_adapters: Vec<crate::cec::AdapterInfo>,
+    /// Number of HDMI-CEC wake requests dispatched by Chanoma.
+    pub cec_wakes: u64,
+    /// In `--tv` mode, wake the TV as soon as a CEC adapter becomes ready.
+    pub cec_launch_wake_pending: bool,
+    /// Last user or controller activity, for idle-wake detection.
+    pub last_input: Instant,
+    /// systemd-logind follower (without a sleep delay inhibitor) for resume.
+    pub logind: Option<aizome_sys::power::Logind>,
 }
 
 impl Chanoma {
@@ -555,6 +578,7 @@ impl Chanoma {
             Some(what) => Screen::Problem("Chanoma started again".into(), what.clone()),
             None => Screen::Home,
         };
+        let cec_launch_wake_pending = config.tv;
         Chanoma {
             unreadable,
             unsaved: None,
@@ -634,6 +658,12 @@ impl Chanoma {
             stage_asked: "",
             keyboard_watch: None,
             drives: drives::Drives::load(&config.dirs),
+            cec: None,
+            cec_adapters: Vec::new(),
+            cec_wakes: 0,
+            cec_launch_wake_pending,
+            last_input: Instant::now(),
+            logind: None,
             config,
         }
     }
@@ -988,6 +1018,95 @@ impl Chanoma {
         }
     }
 
+    /// Whether at least one HDMI-CEC adapter has a valid physical and logical
+    /// address and can transmit.
+    pub fn cec_ready(&self) -> bool {
+        self.cec_adapters.iter().any(crate::cec::AdapterInfo::ready)
+    }
+
+    /// Status summary shown under *Settings › Chanoma › Wake TV with HDMI-CEC*.
+    pub fn cec_status_detail(&self) -> String {
+        if let Some(a) = self.cec_adapters.iter().find(|a| a.ready()) {
+            return format!("Connected via {} ({})", a.label(), a.phys_addr_label());
+        }
+        let Some(a) = self.cec_adapters.first() else {
+            return "No HDMI-CEC adapter detected".into();
+        };
+        if !a.can_transmit {
+            format!("{}: transmit not supported", a.label())
+        } else if a.phys_addr == crate::cec::CEC_PHYS_ADDR_INVALID {
+            format!("{}: waiting for HDMI connection", a.label())
+        } else {
+            format!("{}: claiming CEC address…", a.label())
+        }
+    }
+
+    /// Wake the television over HDMI-CEC if the setting allows it.
+    pub fn maybe_wake_tv(&mut self) {
+        if !self.settings.cec_wake {
+            return;
+        }
+        self.cec_wakes += 1;
+        if let Some(cec) = &self.cec {
+            cec.wake_tv();
+        }
+    }
+
+    /// Manually wake the television right now from *Settings › Chanoma*,
+    /// regardless of the automatic-wake toggle or cooldown.
+    pub fn wake_tv_now(&mut self, cx: &mut Cx<Msg>) {
+        self.cec_wakes += 1;
+        if let Some(cec) = &self.cec {
+            cec.wake_tv_now();
+        }
+        self.toast_note(ui::Note::Tv, "Asked the TV to wake up", cx);
+    }
+
+    /// Record user or controller input, waking the TV on Home or on the first
+    /// input after [`CEC_IDLE_WAKE`] untouched.
+    pub(crate) fn note_user_input(&mut self, home: bool) {
+        let now = Instant::now();
+        let was_idle = now.saturating_duration_since(self.last_input) >= CEC_IDLE_WAKE;
+        self.last_input = now;
+        if home || was_idle {
+            self.maybe_wake_tv();
+        }
+    }
+
+    /// Handle a systemd-logind session/power event.
+    pub fn on_power_event(&mut self, event: aizome_sys::power::SessionEvent) {
+        if event == aizome_sys::power::SessionEvent::Resumed {
+            self.maybe_wake_tv();
+        }
+    }
+
+    fn power_changed(&mut self) {
+        let events = self.logind.as_ref().map_or_else(Vec::new, aizome_sys::power::Logind::take_events);
+        for event in events {
+            self.on_power_event(event);
+        }
+    }
+
+    fn cec_event(&mut self, event: crate::cec::Event, cx: &mut Cx<Msg>) {
+        match event {
+            crate::cec::Event::Adapters(adapters) => {
+                self.cec_adapters = adapters;
+                if self.cec_launch_wake_pending && self.cec_ready() {
+                    self.cec_launch_wake_pending = false;
+                    self.maybe_wake_tv();
+                }
+            }
+            crate::cec::Event::Input(i) => {
+                self.last_input = Instant::now();
+                cx.hide_cursor_until_moved();
+                if self.controllers.is_empty() {
+                    self.family = Family::Keyboard;
+                }
+                self.input(i, cx);
+            }
+        }
+    }
+
     // Input.
 
     fn pad(&mut self, e: PadEvent, cx: &mut Cx<Msg>) {
@@ -1008,6 +1127,8 @@ impl Chanoma {
                     p.connected += 1;
                 }
                 self.restore_home_marks(&marks);
+                self.last_input = Instant::now();
+                self.maybe_wake_tv();
             }
             PadEvent::Disconnected { id, slot } => {
                 let marks = self.home_marks();
@@ -1035,6 +1156,7 @@ impl Chanoma {
                 if self.setup.as_ref().is_some_and(|s| s.pad == id) {
                     return;
                 }
+                self.note_user_input(false);
                 self.family = self.family_of(id);
                 self.in_hand = Some(id);
                 // A PIN's arrows are the direction pad's presses, once
@@ -1060,6 +1182,9 @@ impl Chanoma {
                 }
                 if self.setup.as_ref().is_some_and(|s| s.pad == id) {
                     return;
+                }
+                if pressed {
+                    self.note_user_input(button == Button::Guide);
                 }
                 let family = self.family_of(id);
                 self.family = family;
@@ -2243,6 +2368,17 @@ impl Program for Chanoma {
         if self.config.drives {
             self.drives.watch(tx.clone());
         }
+        if self.config.cec {
+            let t = tx.clone();
+            self.cec = Some(crate::cec::Cec::start(PathBuf::from("/dev"), move |e| {
+                t.send(Msg::Cec(e));
+            }));
+            let t = tx.clone();
+            // Watch for system resume without taking a sleep delay inhibitor.
+            self.logind = Some(aizome_sys::power::Logind::new(aizome_sys::Wake::new(move || {
+                t.send(Msg::Power);
+            })));
+        }
         self.outputs_changed(cx);
         self.start_splash(cx);
         if self.config.scan {
@@ -2308,10 +2444,14 @@ impl Chanoma {
         match msg {
             Msg::Pad(e) => self.pad(e, cx),
             Msg::Input(i) => {
+                self.note_user_input(i == Input::Home);
                 self.family = Family::Keyboard;
                 self.input(i, cx);
             }
-            Msg::Click(t) => self.click(t, cx),
+            Msg::Click(t) => {
+                self.note_user_input(matches!(t, Target::Hint(Button::Guide)));
+                self.click(t, cx);
+            }
             Msg::Moved { in_bar } => self.pointer_moved(in_bar, cx),
             Msg::Left => {
                 if self.screen == Screen::Watching && self.bar_until.take().is_some() {
@@ -2457,6 +2597,8 @@ impl Chanoma {
                 }
             }
             Msg::AskPage => self.ask_page(cx),
+            Msg::Cec(e) => self.cec_event(e, cx),
+            Msg::Power => self.power_changed(),
             Msg::Activate => cx.activate(self.window),
             Msg::Quit => {
                 self.shutdown();
@@ -2475,6 +2617,8 @@ impl Chanoma {
 
     /// Put away what's playing before going (Leave, or the window closed).
     pub fn shutdown(&mut self) {
+        self.cec = None;
+        self.logind = None;
         self.end_pairing();
         // One still starting may never come back to be stopped.
         match self.game.take() {
@@ -2566,7 +2710,7 @@ mod tests {
     #[test]
     fn nintendos_controllers_say_yes_on_the_right() {
         let dirs = Dirs::under(&std::env::temp_dir().join(format!("chanoma-unit-{}", std::process::id())));
-        let app = Chanoma::new(Config { dirs, scan: false, pads: false, ..Config::standard() });
+        let app = Chanoma::new(Config { dirs, scan: false, pads: false, cec: false, ..Config::standard() });
         assert_eq!(app.ok_button(Family::Xbox), Button::South);
         assert_eq!(app.ok_button(Family::Nintendo), Button::East);
         assert_eq!(app.back_button(Family::Nintendo), Button::South);
@@ -2576,7 +2720,7 @@ mod tests {
     fn box_art_missing_by_the_databases_name_is_asked_for_by_the_files() {
         let dirs = Dirs::under(&std::env::temp_dir().join(format!("chanoma-unit-art-{}", std::process::id())));
         let art = dirs.art();
-        let mut app = Chanoma::new(Config { dirs, scan: false, pads: false, ..Config::standard() });
+        let mut app = Chanoma::new(Config { dirs, scan: false, pads: false, cec: false, ..Config::standard() });
         let g = crate::library::Game {
             key: "dreamcast/Crazy Taxi (USA).chd".into(),
             title: "Crazy Taxi".into(),
@@ -2606,7 +2750,8 @@ mod tests {
         std::fs::create_dir_all(root.join("bios")).unwrap();
         std::fs::write(root.join("bios/scph5501.bin"), b"a console's own").unwrap();
         let dirs = Dirs::under(&root);
-        let mut app = Chanoma::new(Config { dirs: dirs.clone(), scan: false, pads: false, ..Config::standard() });
+        let mut app =
+            Chanoma::new(Config { dirs: dirs.clone(), scan: false, pads: false, cec: false, ..Config::standard() });
         app.settings.folders = vec![games.clone()];
         let g = crate::library::Game {
             key: "psx/Test Quest (USA).cue".into(),

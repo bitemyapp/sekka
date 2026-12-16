@@ -604,6 +604,12 @@ in
       FastConnectable = lib.mkDefault true;
       JustWorksRepairing = lib.mkDefault "always";
     };
+    # Local seat users (including the TV account, which isn't in `video`)
+    # may open HDMI-CEC adapters (/dev/cec*) so Chanoma can wake the
+    # television and read its remote.
+    services.udev.extraRules = lib.mkIf cfg.chanoma.enable ''
+      SUBSYSTEM=="cec", TAG+="uaccess"
+    '';
     systemd.user.generators = lib.mkIf cfg.chanoma.enable { aizome-tv-units = tvUnits; };
     # The TV account's drives, for every account to read
     # (chanoma.shareTvDrives): UDisks keeps to a /run/media/USER that's

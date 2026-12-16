@@ -55,6 +55,8 @@ let
       map lib.getName (packages config)
     );
   bluetooth = config: config.hardware.bluetooth.settings.General or { };
+  hasCecUdev =
+    config: lib.hasInfix ''SUBSYSTEM=="cec", TAG+="uaccess"'' config.services.udev.extraRules;
   # The two cores whose licences forbid selling them, which anyone may
   # redistribute.
   unfreeCores =
@@ -80,6 +82,8 @@ assert browsers on == [ "google-chrome" ];
 # decided on purpose (desktop/aizome/docs/chanoma.md, "Decided on
 # purpose"): a change that takes it out is not a fix, and fails here.
 assert (bluetooth on).JustWorksRepairing == "always" && (bluetooth on).FastConnectable;
+# Local seat users (including the TV account) may open /dev/cec* adapters.
+assert hasCecUdev on;
 # The desktop entry uses the catalog's keyring wrapper. The TV keeps
 # its own browser profiles and receives the raw executable by store path.
 assert lib.all (p: toString p != toString on.programs.aizome.chanoma.browser) (packages on);
@@ -100,6 +104,7 @@ assert !(off.systemd.services ? aizome-tv-drives) && !(off.systemd.paths ? aizom
 # Where unfree packages are refused it still comes, without the browser
 # and those two cores.
 assert hasChanoma free;
+assert hasCecUdev free;
 assert free.programs.aizome.chanoma.browser == null && browsers free == [ ];
 assert unfreeCores free == [ ];
 assert
@@ -110,18 +115,22 @@ assert
 # Left out, all of it goes.
 assert !hasChanoma off && browsers off == [ ];
 assert !(bluetooth off ? JustWorksRepairing) && !(bluetooth off ? FastConnectable);
+assert !hasCecUdev off;
 assert off.services.openssh.settings.DenyUsers == null;
 assert builtins.elem "aizome-tv-kiosk" off.services.openssh.settings.DenyGroups;
 # The live media and the installed system it carries are as the module
 # alone is.
 assert installer.config.nixpkgs.config.allowUnfree && media.nixpkgs.config.allowUnfree;
 assert hasChanoma installer.config && browsers installer.config == [ "google-chrome" ];
+assert hasCecUdev installer.config;
 assert hasChanoma media && browsers media == [ "google-chrome" ];
 assert (bluetooth media).JustWorksRepairing == "always" && (bluetooth media).FastConnectable;
+assert hasCecUdev media;
 # The published system allows only redistributable unfree packages:
 # Chanoma with both cores, which no other cache has, and no Chrome.
 assert !published.nixpkgs.config.allowUnfree;
 assert hasChanoma published;
+assert hasCecUdev published;
 assert published.programs.aizome.chanoma.browser == null && browsers published == [ ];
 assert unfreeCores published == unfreeCores on;
 pkgs.writeText "aizome-chanoma-defaults.json" (

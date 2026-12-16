@@ -55,6 +55,7 @@ pub enum Do {
     SetUp,
     ChangePin,
     Lock,
+    WakeTv,
     LogOut,
     Leave,
 }
@@ -72,6 +73,7 @@ impl Do {
             Do::SetUp => Icon::SlidersHorizontal,
             Do::ChangePin => Icon::KeyRound,
             Do::Lock => Icon::Lock,
+            Do::WakeTv => Icon::Tv,
             Do::LogOut | Do::Leave => Icon::LogOut,
         }
     }
@@ -89,6 +91,7 @@ impl Do {
             Do::SetUp => "Set up",
             Do::ChangePin => "Change",
             Do::Lock => "Lock",
+            Do::WakeTv => "Wake TV",
             Do::LogOut => "Log out",
             Do::Leave => "Leave",
         }

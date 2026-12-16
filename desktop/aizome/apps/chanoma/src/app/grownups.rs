@@ -160,6 +160,8 @@ enum Act {
     ChangePin,
     Relock,
     Lock,
+    CecWake,
+    WakeTv,
     Leave,
 }
 
@@ -566,6 +568,19 @@ impl Chanoma {
                     Row::new("Leave Chanoma", Value::Do(Do::Leave)).detail("Back to the desktop")
                 };
                 rows.push((leave, Act::Leave));
+                rows.push((Row::heading("Television"), Act::None));
+                rows.push((
+                    Row::new("Wake TV with HDMI-CEC", Value::Switch(s.cec_wake)).detail(self.cec_status_detail()),
+                    Act::CecWake,
+                ));
+                if self.cec_ready() {
+                    rows.push((
+                        Row::new("Wake TV now", Value::Do(Do::WakeTv))
+                            .detail("Send HDMI-CEC Image View On and Active Source"),
+                        Act::WakeTv,
+                    ));
+                }
+                rows.push((Row::heading("About"), Act::None));
                 rows.push((Row::new("Version", Value::Note(env!("CARGO_PKG_VERSION").into())), Act::None));
                 // The databases' licence asks for their credit.
                 rows.push((
@@ -1084,6 +1099,11 @@ impl Chanoma {
             // be enough to take the PIN over.
             Act::ChangePin => self.ask_pin(super::AfterPin::NewPin, cx),
             Act::Lock => self.lock(cx),
+            Act::CecWake => {
+                self.settings.cec_wake = !self.settings.cec_wake;
+                self.save_settings();
+            }
+            Act::WakeTv => self.wake_tv_now(cx),
             Act::Leave => {
                 self.leave_grownups(cx);
                 self.shutdown();
