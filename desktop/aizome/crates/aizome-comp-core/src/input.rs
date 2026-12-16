@@ -383,7 +383,8 @@ impl State {
             if let Some(c) = c
                 && !c.is_active()
             {
-                let rects = effective_region_rects(Rectangle::from_size(size), input_region.as_ref(), c.region());
+                let rects =
+                    self.effective_output_rects(origin, Rectangle::from_size(size), input_region.as_ref(), c.region());
                 if region_contains_point(&rects, input_region.as_ref(), pos - origin) {
                     c.activate();
                 }
@@ -421,18 +422,33 @@ impl State {
             match &*c {
                 PointerConstraint::Locked(_) => ActiveConstraintMotion::Locked,
                 PointerConstraint::Confined(confined) => {
-                    let rects =
-                        effective_region_rects(Rectangle::from_size(size), input_region.as_ref(), confined.region());
+                    let rects = self.effective_output_rects(
+                        origin,
+                        Rectangle::from_size(size),
+                        input_region.as_ref(),
+                        confined.region(),
+                    );
                     if rects.is_empty() {
                         c.deactivate();
                         return ActiveConstraintMotion::Free;
                     }
                     let local = pos - origin;
                     if region_contains_point(&rects, input_region.as_ref(), local) {
-                        return ActiveConstraintMotion::Clamped(pos);
+                        let global = self.clamp_to_outputs(pos);
+                        if region_contains_point(&rects, input_region.as_ref(), global - origin) {
+                            return ActiveConstraintMotion::Clamped(global);
+                        }
                     }
                     match clamp_point_to_region(&rects, local) {
-                        Some(clamped) => ActiveConstraintMotion::Clamped(origin + clamped),
+                        Some(clamped) => {
+                            let global = self.clamp_to_outputs(origin + clamped);
+                            if region_contains_point(&rects, input_region.as_ref(), global - origin) {
+                                ActiveConstraintMotion::Clamped(global)
+                            } else {
+                                c.deactivate();
+                                ActiveConstraintMotion::Free
+                            }
+                        }
                         None => {
                             c.deactivate();
                             ActiveConstraintMotion::Free
@@ -472,7 +488,8 @@ impl State {
                 }
                 return None;
             };
-            let rects = effective_region_rects(Rectangle::from_size(size), input_region.as_ref(), c.region());
+            let rects =
+                self.effective_output_rects(origin, Rectangle::from_size(size), input_region.as_ref(), c.region());
             if rects.is_empty() {
                 if c.is_active() {
                     c.deactivate();
@@ -489,7 +506,15 @@ impl State {
             }
             if !compositor_grab && matches!(&*c, PointerConstraint::Confined(_)) && !inside {
                 return match clamp_point_to_region(&rects, local) {
-                    Some(clamped) => Some(origin + clamped),
+                    Some(clamped) => {
+                        let global = self.clamp_to_outputs(origin + clamped);
+                        if region_contains_point(&rects, input_region.as_ref(), global - origin) {
+                            Some(global)
+                        } else {
+                            c.deactivate();
+                            None
+                        }
+                    }
                     None => {
                         c.deactivate();
                         None
@@ -503,6 +528,34 @@ impl State {
             let time = self.az.start.elapsed().as_millis() as u32;
             self.move_pointer_to(target, time);
         }
+    }
+
+    /// Intersects `effective_region_rects` with the active output geometries in
+    /// surface-local coordinates so pointer confinement only considers reachable
+    /// on-screen points (preventing off-screen warp/clamp redraw storms).
+    fn effective_output_rects(
+        &self,
+        origin: Point<f64, Logical>,
+        bounds: Rectangle<i32, Logical>,
+        input_region: Option<&RegionAttributes>,
+        constraint_region: Option<&RegionAttributes>,
+    ) -> Vec<Rectangle<i32, Logical>> {
+        let base = effective_region_rects(bounds, input_region, constraint_region);
+        if base.is_empty() || self.az.outputs.is_empty() {
+            return Vec::new();
+        }
+        let origin_i = Point::<i32, Logical>::from((origin.x.round() as i32, origin.y.round() as i32));
+        let mut out: Vec<Rectangle<i32, Logical>> = Vec::new();
+        for o in &self.az.outputs {
+            let mut g = self.az.output_geometry(o);
+            g.loc -= origin_i;
+            for r in &base {
+                let Some(clipped) = r.intersection(g) else { continue };
+                let added = clipped.subtract_rects(out.iter().filter(|e| e.overlaps(clipped)).copied());
+                out.extend(added);
+            }
+        }
+        out
     }
 
     /// Releases client constraints, focus and grabs when the session locks,
@@ -946,10 +999,13 @@ fn region_to_rects(bounds: Rectangle<i32, Logical>, region: Option<&RegionAttrib
     };
     let mut rects: Vec<Rectangle<i32, Logical>> = Vec::new();
     for &(kind, rect) in &region.rects {
+        if rect.size.w <= 0 || rect.size.h <= 0 {
+            continue;
+        }
         let Some(clipped) = rect.intersection(bounds) else { continue };
         match kind {
             RectangleKind::Add => {
-                let added = clipped.subtract_rects(rects.iter().filter(|r| r.overlaps_or_touches(clipped)).copied());
+                let added = clipped.subtract_rects(rects.iter().filter(|r| r.overlaps(clipped)).copied());
                 rects.extend(added);
             }
             RectangleKind::Subtract => {
@@ -988,15 +1044,17 @@ pub(crate) fn clamp_point_to_region(
         return rects.iter().find(|r| r.size.w > 0 && r.size.h > 0).map(|r| r.loc.to_f64());
     }
     let mut best = None;
-    let mut best_d = f64::MAX;
+    let mut best_d = f64::INFINITY;
     for r in rects {
         if r.size.w <= 0 || r.size.h <= 0 {
             continue;
         }
-        let x = local.x.clamp(r.loc.x as f64, (r.loc.x + r.size.w - 1) as f64);
-        let y = local.y.clamp(r.loc.y as f64, (r.loc.y + r.size.h - 1) as f64);
-        let d = (x - local.x).powi(2) + (y - local.y).powi(2);
-        if d < best_d {
+        let max_x = (i64::from(r.loc.x) + i64::from(r.size.w) - 1) as f64;
+        let max_y = (i64::from(r.loc.y) + i64::from(r.size.h) - 1) as f64;
+        let x = local.x.clamp(r.loc.x as f64, max_x);
+        let y = local.y.clamp(r.loc.y as f64, max_y);
+        let d = (x - local.x).hypot(y - local.y);
+        if best.is_none() || d < best_d {
             best_d = d;
             best = Some(Point::from((x, y)));
         }
@@ -1077,5 +1135,32 @@ mod tests {
         let stopped = clamp_point_to_region(&ring_rects, Point::from((35.0, 50.0))).unwrap();
         assert_eq!(stopped, Point::from((29.0, 50.0)));
         assert!(region_contains_point(&ring_rects, None, stopped));
+    }
+
+    #[test]
+    fn clamp_point_to_region_handles_huge_finite_coordinates() {
+        let bounds = rect(0, 0, 400, 300);
+        let rects = effective_region_rects(bounds, None, None);
+        let clamped = clamp_point_to_region(&rects, Point::from((1e200, 1e200)));
+        assert_eq!(clamped, Some(Point::from((399.0, 299.0))));
+    }
+
+    #[test]
+    fn effective_region_ignores_negative_size_rects() {
+        let bounds = rect(0, 0, 400, 300);
+        // Construct negative-size rects by mutating fields (bypassing
+        // Size::new's debug_assert!), matching what a client can send in
+        // release builds.
+        let mut neg_add = rect(100, 100, 0, 50);
+        neg_add.size.w = -50;
+        let mut neg_sub = rect(20, 20, 30, 0);
+        neg_sub.size.h = -10;
+        let malicious = region(&[
+            (RectangleKind::Add, neg_add),
+            (RectangleKind::Add, rect(10, 10, 80, 60)),
+            (RectangleKind::Subtract, neg_sub),
+        ]);
+        let rects = effective_region_rects(bounds, None, Some(&malicious));
+        assert_eq!(rects, vec![rect(10, 10, 80, 60)]);
     }
 }

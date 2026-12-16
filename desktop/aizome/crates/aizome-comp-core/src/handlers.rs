@@ -5,6 +5,7 @@ use std::os::fd::OwnedFd;
 use std::sync::Arc;
 
 use smithay::backend::allocator::dmabuf::Dmabuf;
+use smithay::backend::renderer::utils::with_renderer_surface_state;
 use smithay::desktop::PopupKind;
 use smithay::input::pointer::{CursorImageStatus, PointerHandle};
 use smithay::input::{Seat, SeatHandler, SeatState};
@@ -395,6 +396,7 @@ impl crate::state::Aizome {
         let mut root = surface.clone();
         let mut sub_offset = Point::<i32, Logical>::from((0, 0));
         while let Some(p) = get_parent(&root) {
+            with_renderer_surface_state(&root, |s| s.surface_size()).flatten()?;
             sub_offset += with_states(&root, |s| s.cached_state.get::<SubsurfaceCachedState>().current().location);
             root = p;
         }
@@ -417,8 +419,12 @@ impl crate::state::Aizome {
         }) {
             loc
         } else if self.lock.is_locked() {
-            let (o, _) =
-                self.out.iter().find(|(_, o)| o.lock_surface.as_ref().is_some_and(|l| l.wl_surface() == &root))?;
+            let o = self.outputs.iter().find(|o| {
+                self.out
+                    .get(*o)
+                    .and_then(|st| st.lock_surface.as_ref())
+                    .is_some_and(|l| l.alive() && l.wl_surface() == &root)
+            })?;
             self.output_geometry(o).loc
         } else {
             return None;
@@ -426,13 +432,19 @@ impl crate::state::Aizome {
         Some((root_origin + sub_offset).to_f64())
     }
 
-    /// Whether `surface` (or its subsurface root) belongs to a lock surface.
+    /// Whether `surface` (or its subsurface root) belongs to a lock surface on
+    /// an active output.
     pub fn is_lock_surface(&self, surface: &WlSurface) -> bool {
         let mut root = surface.clone();
         while let Some(p) = get_parent(&root) {
             root = p;
         }
-        self.out.values().any(|o| o.lock_surface.as_ref().is_some_and(|l| l.wl_surface() == &root))
+        self.outputs.iter().any(|o| {
+            self.out
+                .get(o)
+                .and_then(|st| st.lock_surface.as_ref())
+                .is_some_and(|l| l.alive() && l.wl_surface() == &root)
+        })
     }
 }
 

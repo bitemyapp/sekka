@@ -614,6 +614,39 @@ fn subsurface_pointer_confinement_uses_subsurface_origin() {
     assert!(app.seen().confined);
 }
 
+#[test]
+fn offscreen_confined_region_deactivates_without_motion_storm() {
+    let c = Compositor::start(Options::default());
+    let app = Probe::spawn(&c, ProbeSpec::new("org.example.Edge", 0x3377aa));
+    let w = c.wait_window("org.example.Edge");
+
+    // Place the 400x300 window straddling the right edge of the 1280x800 output:
+    // `[1000, 1280)` is on-screen (local x in `[0, 280)`), `[1280, 1400)` is off-screen.
+    c.ok(Request::Move { id: Some(w.id), x: 1000, y: 200 });
+    c.wait_windows("window moved near right edge", |ws| {
+        ws.iter().any(|win| win.id == w.id && win.geometry.x == 1000 && win.geometry.y == 200)
+    });
+
+    motion(&c, 1150, 300);
+    app.wait("pointer entered on-screen portion", |s| s.pointer_focus && s.pointer_pos == Some((150.0, 100.0)));
+    app.send(PCmd::ConfinePointer(None));
+    app.wait("confined on visible portion", |s| s.confined);
+
+    // Move the confinement region completely off-screen (`[300, 400)` -> global `[1300, 1400)`).
+    // Reconciling must deactivate confinement instead of looping warp -> clamp_to_outputs forever.
+    app.send(PCmd::SetConfineRegion(Some(vec![(true, 300, 0, 100, 300)])));
+    app.wait("off-screen confinement deactivated", |s| !s.confined && s.unconfined_count >= 1);
+    assert_eq!(input(&c).pointer_constraint, None);
+
+    let motions_after = app.seen().motion_count;
+    std::thread::sleep(Duration::from_millis(250));
+    assert_eq!(
+        app.seen().motion_count,
+        motions_after,
+        "reconcile_pointer_constraint kept emitting pointer motion events"
+    );
+}
+
 // ---- the app Force Quit kills, in a process of its own ------------------------------
 
 struct ChildApp(Child);
@@ -683,6 +716,7 @@ struct PSeen {
     keyboard_focus: bool,
     pointer_focus: bool,
     pointer_pos: Option<(f64, f64)>,
+    motion_count: usize,
     relative_motions: Vec<(f64, f64)>,
     /// Keys pressed (evdev).
     keys: Vec<u32>,
@@ -1202,7 +1236,9 @@ impl Dispatch<wl_pointer::WlPointer, ()> for PApp {
                 app.seen.lock().unwrap().pointer_focus = false;
             }
             wl_pointer::Event::Motion { surface_x, surface_y, .. } => {
-                app.seen.lock().unwrap().pointer_pos = Some((surface_x, surface_y));
+                let mut seen = app.seen.lock().unwrap();
+                seen.pointer_pos = Some((surface_x, surface_y));
+                seen.motion_count += 1;
             }
             wl_pointer::Event::Button { serial, button, state: WEnum::Value(state), .. } => {
                 let pressed = state == wl_pointer::ButtonState::Pressed;
