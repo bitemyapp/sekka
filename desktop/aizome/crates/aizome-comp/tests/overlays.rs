@@ -950,11 +950,18 @@ fn switcher_from_terminal_with_command_key_translation_clears_shift_and_enter_ke
     term.wait_seen("foot focused", |s| s.keyboard_focus);
 
     let browser_enters = browser.seen().enters;
+    let browser_releases = browser.seen().released_keys.len();
     c.ok(Request::Synthesize {
         events: vec![key("super", true), key("tab", true), key("tab", false), key("super", false)],
     });
     let s = browser.wait_seen("browser focused from foot", |s| s.enters > browser_enters && s.keyboard_focus);
     assert!(s.enter_keys.is_empty(), "Super from foot leaked into browser enter: {:?}", s.enter_keys);
+    assert_eq!(
+        s.released_keys.len(),
+        browser_releases,
+        "stray key release leaked to browser on switcher close: {:?}",
+        &s.released_keys[browser_releases..]
+    );
     assert_eq!(type_x(&c, &browser), 0, "x in browser after switching from foot must be unmodified");
 
     // Switch back to foot, then hold Shift while switching back out to browser.
@@ -979,4 +986,76 @@ fn switcher_from_terminal_with_command_key_translation_clears_shift_and_enter_ke
     c.ok(Request::Synthesize { events: vec![key("shift", false)] });
     browser.wait_seen("Shift cleared in browser", |s| s.mods == 0);
     assert_eq!(type_x(&c, &browser), 0);
+}
+
+/// An input method that keeps its keyboard grab while deactivated (or has not
+/// yet processed `deactivate` during a fast Super+Tab) must receive pre-overlay
+/// modifier releases so its modifier mask clears instead of staying stuck on
+/// Super.
+#[test]
+fn holding_input_method_clears_super_after_switcher() {
+    use common::text::*;
+
+    let c = Compositor::start(Options::default());
+    let ime = InputMethod::spawn_holding(&c);
+    let _other = TextApp::spawn_as(&c, "org.example.other", false);
+    c.wait_window("org.example.other");
+    let app = TextApp::spawn(&c, false);
+    c.wait_window(APP_ID);
+    app.wait("chat focused", |s| s.focus == Some("window"));
+    ime.wait("holding IME grabbed keyboard", |s| s.active && s.grabbed);
+
+    // Super goes down while IME holds the grab (for a non-kit app, Super is
+    // translated to Ctrl = 4 on the wire), Tab opens the switcher (focus ->
+    // None while the holding IME keeps its grab), Tab comes up (suppressed,
+    // must not leak to IME), then Super comes up (closes switcher and focuses
+    // the other text app).
+    c.ok(Request::Synthesize { events: vec![key("super", true)] });
+    ime.wait("IME received Super/Ctrl modifier", |s| s.mods != 0);
+    c.ok(Request::Synthesize { events: vec![key("tab", true), key("tab", false), key("super", false)] });
+    ime.wait("IME re-activated on destination field", |s| s.active && s.activations >= 2);
+    ime.wait("IME modifiers cleared after Super release", |s| s.mods == 0);
+
+    // Typing 'f' through the holding IME must arrive with zero modifiers (not Ctrl+f / Super+f).
+    tap(&c, "f");
+    let s = ime.wait("f reached IME", |s| s.key_mods.iter().any(|(k, _)| *k == 33));
+    assert!(
+        s.key_mods.iter().any(|(k, m)| *k == 33 && *m == 0),
+        "holding IME saw 'f' with stuck modifiers: {:?}",
+        s.key_mods
+    );
+    assert!(!s.keys.contains(&15), "suppressed Tab press leaked to IME: {:?}", s.keys);
+}
+
+/// An OnDemand layer surface that was clicked must yield keyboard focus while
+/// an overlay such as the switcher is open (regression for `layer_focus` vs
+/// `view.grabs_keyboard` ordering).
+#[test]
+fn on_demand_layer_surface_loses_focus_while_switcher_is_open() {
+    use common::layer::*;
+
+    let c = Compositor::start(Options::default());
+    let a = c.client(Spec::new("org.example.alpha", 0x2222cc));
+    c.wait_window("org.example.alpha");
+    let _b = c.client(Spec::new("org.example.beta", 0x22cc22));
+    c.wait_window("org.example.beta");
+    let shell = ShellClient::spawn(&c);
+    shell.layer(
+        LayerSpec::new("panel", Layer::Top, KeyboardInteractivity::OnDemand)
+            .anchor(Anchor::Top | Anchor::Left, (200, 40)),
+    );
+    c.settle();
+
+    // Click the OnDemand layer surface so `layer_focus` points at it.
+    c.ok(Request::Synthesize {
+        events: vec![Synthetic::PointerMotion { x: 40.0, y: 20.0 }, Synthetic::Click { button: "left".into() }],
+    });
+    shell.wait("OnDemand layer focused", |s| s.focus.as_deref() == Some("panel"));
+
+    // Open switcher: layer surface must lose keyboard focus immediately.
+    c.ok(Request::Synthesize { events: vec![key("super", true), key("tab", true), key("tab", false)] });
+    shell.wait("switcher took keyboard from OnDemand layer", |s| s.focus.is_none());
+    c.ok(Request::Synthesize { events: vec![key("super", false)] });
+    a.wait_seen("alpha focused after switcher", |s| s.keyboard_focus);
+    assert!(a.seen().enter_keys.is_empty(), "stale keys leaked into enter: {:?}", a.seen().enter_keys);
 }

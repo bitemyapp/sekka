@@ -335,7 +335,7 @@ impl InputExt for State {
                 if !syms.iter().any(|s| s.is_modifier_key()) {
                     self.az.suppressed_keys.insert(keycode);
                 }
-                self.lg.m().pending_action = Some(action);
+                self.lg.m().pending_action = Some(crate::PendingKeyAction::Binding(action));
                 return KeyDecision::Act;
             }
         }

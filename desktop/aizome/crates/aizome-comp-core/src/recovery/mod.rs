@@ -213,6 +213,14 @@ pub struct Recovery {
     gpu_warm: Option<(Vec<u32>, aizome_theme::Palette)>,
 }
 
+impl Recovery {
+    /// Whether `keycode` was pressed into the recovery overlay and its release
+    /// should remain swallowed.
+    pub(crate) fn is_swallowed(&self, keycode: Keycode) -> bool {
+        self.swallow_keys.contains(&keycode.raw())
+    }
+}
+
 impl Default for Recovery {
     fn default() -> Recovery {
         Recovery {

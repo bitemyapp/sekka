@@ -485,6 +485,8 @@ pub struct Seen {
     pub decoration_server_side: Option<bool>,
     /// Keys pressed (evdev codes) with the modifiers held then.
     pub keys: Vec<(u32, u32)>,
+    /// Keys released (evdev codes).
+    pub released_keys: Vec<u32>,
     pub mods: u32,
     /// Locked modifiers (Caps Lock is 2) and the layout in use (its
     /// index), now and as each of `keys` came, and keymaps received.
@@ -551,12 +553,19 @@ pub enum Cmd {
     /// Maps an unmapped window's toplevel again: the tag if any, the
     /// commit that asks for a configure, and a frame once that comes, of
     /// this size unless the compositor names one.
-    Remap { tag: Option<String>, size: (i32, i32) },
+    Remap {
+        tag: Option<String>,
+        size: (i32, i32),
+    },
     /// Gives the window's surface a new toplevel (and `xdg_surface`) in
     /// place of the one it has, which is destroyed: this title, the tag if
     /// any, and the commit that asks for a configure. A surface that has
     /// drawn must be unmapped first.
-    Renew { title: String, tag: Option<String>, size: (i32, i32) },
+    Renew {
+        title: String,
+        tag: Option<String>,
+        size: (i32, i32),
+    },
     Quit,
 }
 
@@ -1079,6 +1088,9 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for App {
                 seen.locked_at_keys.push(l);
                 let g = seen.group;
                 seen.group_at_keys.push(g);
+            }
+            wl_keyboard::Event::Key { key, state: WEnum::Value(wl_keyboard::KeyState::Released), .. } => {
+                seen.released_keys.push(key);
             }
             _ => {}
         }

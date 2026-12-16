@@ -440,6 +440,11 @@ impl State {
         // The window with the keys, for keys an app catches over it.
         let focus_before = keyboard.current_focus();
         let over = focus_before.as_ref().and_then(|f| self.az.window_for_surface(&f.0));
+        // Remember whether this release belongs to a key pressed into an
+        // overlay/binding/recovery before `input_intercept` removes it from
+        // `suppressed_keys` / `recovery.swallow_keys`.
+        let was_suppressed =
+            !pressed && (self.az.suppressed_keys.contains(&keycode) || self.az.recovery.is_swallowed(keycode));
         let ((decision, is_modifier), mods_changed) =
             keyboard.input_intercept(self, keycode, state, |state, mods, handle| {
                 let mut syms: Vec<Keysym> = Vec::new();
@@ -460,19 +465,27 @@ impl State {
                 keyboard.set_modifier_state(real);
             }
             Decision::Swallow | Decision::Logic | Decision::Core(_) => {
-                // Keep smithay's `forwarded_pressed_keys` in sync when no
-                // client has focus and no grab is active: calling
-                // `input_forward` with `mods_changed = false` updates
-                // `forwarded_pressed_keys` without emitting Wayland events.
-                // On release, this clears keys originally forwarded before an
-                // overlay took focus (e.g. Shift, Super, or movement keys).
-                // On press, this tracks modifiers held down while an overlay
-                // is open so the next `wl_keyboard.enter` matches live mods.
-                if keyboard.current_focus().is_none()
-                    && !keyboard.is_grabbed()
-                    && (!pressed || (is_modifier && !self.az.suppressed_keys.contains(&keycode)))
-                {
-                    keyboard.input_forward(self, keycode, state, serial, time, false);
+                // Keep smithay's `forwarded_pressed_keys` (and any holding
+                // `InputMethodKeyboardGrab`) in sync while no client surface
+                // has focus:
+                // - A pre-overlay release (`!pressed && !was_suppressed`, such
+                //   as Super, Shift, or movement keys held before opening an
+                //   overlay) runs `input_forward` with `mods_changed` even when
+                //   an IME grab is still attached, clearing both smithay's
+                //   `forwarded_pressed_keys` and the IME's modifier mask.
+                //   Under DefaultGrab with focus `None`, smithay sends no
+                //   Wayland events.
+                // - Suppressed releases and modifiers pressed while an overlay
+                //   is open only sync `forwarded_pressed_keys` when ungrabbed
+                //   so suppressed overlay keys never leak to a deactivated IME.
+                if keyboard.current_focus().is_none() {
+                    if !pressed && !was_suppressed {
+                        keyboard.input_forward(self, keycode, state, serial, time, mods_changed);
+                    } else if !keyboard.is_grabbed()
+                        && (!pressed || (is_modifier && !self.az.suppressed_keys.contains(&keycode)))
+                    {
+                        keyboard.input_forward(self, keycode, state, serial, time, false);
+                    }
                 }
                 match decision {
                     Decision::Swallow => {}
