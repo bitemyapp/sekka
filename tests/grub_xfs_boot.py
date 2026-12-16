@@ -1,7 +1,9 @@
 import subprocess
 
 
-def boot_grub_disk(qemu: str, image: str, marker: str, *, serial: str | None = None) -> None:
+def boot_grub_disk(
+    qemu: str, image: str, marker: str, *, serial: str | None = None, other_image: str | None = None
+) -> None:
     if serial is None:
         # Preserve the IDE controller and SeaBIOS memory map of the regression
         # fixture, including its network option ROM. It boots only the disk.
@@ -11,6 +13,11 @@ def boot_grub_disk(qemu: str, image: str, marker: str, *, serial: str | None = N
             "-nic", "none",
             "-drive", f"file={image},format=qcow2,if=none,id=osdisk",
             "-device", f"virtio-blk-pci,drive=osdisk,serial={serial}",
+        ]
+    if other_image is not None:
+        devices += [
+            "-drive", f"file={other_image},format=qcow2,if=none,id=otherdisk",
+            "-device", "virtio-blk-pci,drive=otherdisk,serial=SEKKA_OTHER_DRIVE",
         ]
     cmd = [
         qemu, "-enable-kvm", "-machine", "pc", "-m", "2048", "-vga", "std",
@@ -31,8 +38,15 @@ def boot_grub_disk(qemu: str, image: str, marker: str, *, serial: str | None = N
 
     out = result.stdout
     print(f"SeaBIOS boot ({marker}) exit={result.returncode}")
+    messages = (
+        "SEKKA_GRUB_XFS_BOOT_OK",
+        "installing the GRUB 2 boot loader",
+        "GRUB loaded initrd",
+        "Refusing to install BIOS GRUB",
+        "Installing the Genkan boot configuration",
+    )
     for line in out.splitlines():
-        if "SEKKA_GRUB_XFS_BOOT_OK" in line or "installing the GRUB 2 boot loader" in line:
+        if any(message in line for message in messages):
             print(line)
     print(out[-4000:])
     assert "invalid number of XFS root keys" not in out, out

@@ -70,11 +70,15 @@ or the extents of a leaf against the remaining bytes.
   `core.nextents` are still rejected.
 - `checks.x86_64-linux.grub-xfs-btree-vm` installs a minimal NixOS generation
   with stock GRUB on a disposable BIOS/GPT disk. It boots from the XFS root
-  under SeaBIOS and activates the next generation with
-  `switch-to-configuration boot`. The test checks the new package path in
+  under SeaBIOS with a second disk occupying the old kernel device name.
+  The test checks that a different filesystem mounted at `/boot` stops
+  activation. It restores the correct mount, activates the next generation
+  with `switch-to-configuration boot`, and verifies that the second disk
+  is byte-for-byte unchanged. The test checks the new package path in
   `/boot/grub/state`, compares the installed XFS module with the packaged one,
-  and confirms that the embedded BIOS boot image changed. Generation 2 has a
-  distinct initrd and must reach its own userspace on that disk. Both
+  and confirms that the embedded BIOS boot image changed. Each initrd
+  writes its generation to `/run` before switching to the installed system.
+  Userspace must find the matching marker before reporting success. Both
   generations must power off without a kernel panic.
 - `checks.x86_64-linux.grub-xfs-btree-heap-vm` exercises the original
   fragmented-heap case under SeaBIOS on a separate, smaller XFS disk. A large

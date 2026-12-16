@@ -12,6 +12,7 @@
     ../../../../modules/cargo-geiger-fix.nix
     ../../../../modules/discord-fix.nix
     ../../../../modules/grub-fixes.nix
+    ./bios-grub.nix
     ./binary-cache.nix
     ./boot-splash
     ./desktops.nix
