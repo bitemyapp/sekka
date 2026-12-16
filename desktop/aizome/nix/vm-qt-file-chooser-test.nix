@@ -26,7 +26,9 @@ let
         #include <QApplication>
         #include <QFileDialog>
         #include <QFile>
+        #include <QGuiApplication>
         #include <QMainWindow>
+        #include <QStyleHints>
         #include <QTextStream>
         #include <QTimer>
 
@@ -44,20 +46,34 @@ let
           window.resize(480, 320);
           window.show();
 
-          QTimer::singleShot(150, &window, [&]() {
+          QTimer::singleShot(350, &window, [&]() {
             QString result;
             if (mode == QStringLiteral("open")) {
               result = QFileDialog::getOpenFileName(&window, QStringLiteral("Probe Open"), dir);
             } else if (mode == QStringLiteral("folder")) {
               result = QFileDialog::getExistingDirectory(&window, QStringLiteral("Probe Folder"), dir);
+            } else if (mode == QStringLiteral("scheme")) {
+              switch (QGuiApplication::styleHints()->colorScheme()) {
+                case Qt::ColorScheme::Dark:
+                  result = QStringLiteral("dark");
+                  break;
+                case Qt::ColorScheme::Light:
+                  result = QStringLiteral("light");
+                  break;
+                case Qt::ColorScheme::Unknown:
+                  result = QStringLiteral("unknown");
+                  break;
+              }
             } else {
               app.exit(2);
               return;
             }
             QFile out(outPath);
-            if (out.open(QIODevice::WriteOnly | QIODevice::Truncate | QIODevice::Text)) {
-              QTextStream(&out) << result << "\n";
+            if (!out.open(QIODevice::WriteOnly | QIODevice::Truncate | QIODevice::Text)) {
+              app.exit(3);
+              return;
             }
+            QTextStream(&out) << result << "\n";
             app.exit(0);
           });
           return app.exec();
@@ -70,7 +86,7 @@ let
 in
 pkgs.testers.runNixOSTest {
   name = "aizome-qt-file-chooser";
-  globalTimeout = 300;
+  globalTimeout = 420;
   nodes.machine =
     { lib, ... }:
     {
