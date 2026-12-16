@@ -775,8 +775,9 @@ impl Chanoma {
                     Confirm::Right => "Right button",
                 };
                 rows.push((
-                    Row::new("The button that says yes", Value::Choice(confirm.into()))
-                        .detail("As printed: right (A) on Nintendo & 8BitDo, bottom (A/✕) on Xbox & PlayStation"),
+                    Row::new("The button that says yes", Value::Choice(confirm.into())).detail(
+                        "As printed uses A on the right for Nintendo, A at the bottom for Xbox and ✕ for PlayStation",
+                    ),
                     Act::Confirm,
                 ));
             }
@@ -1643,8 +1644,6 @@ impl Chanoma {
         }
         p.update_agent(state.available);
         p.update_search(&state);
-        // Drop errors for devices that vanished or connected.
-        p.errors.retain(|path, _| state.device(path).is_some_and(|d| !d.connected));
         self.sync_bt_controllers();
         self.refresh_pairing_rows(&state);
     }
@@ -1653,6 +1652,7 @@ impl Chanoma {
         &mut self,
         session: u64,
         device: String,
+        name: String,
         op: PairOp,
         result: Result<(), String>,
         cx: &mut Cx<Msg>,
@@ -1667,13 +1667,6 @@ impl Chanoma {
         }
         p.busy = None;
         *p.target.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        let name =
-            p.bt.snapshot()
-                .device(&device)
-                .map(|d| d.name.clone())
-                .filter(|n| !n.is_empty())
-                .or_else(|| p.menu_device.as_ref().filter(|m| m.path == device).map(|m| m.name.clone()))
-                .unwrap_or_else(|| "Controller".into());
         match result {
             Ok(()) => {
                 p.errors.remove(&device);
@@ -1696,7 +1689,19 @@ impl Chanoma {
             }
             Err(e) => {
                 log::warn!("chanoma: Bluetooth {op:?} on {device}: {e}");
-                p.errors.insert(device, e);
+                // A failed first connection can remove the new bond and
+                // its row before this reply arrives.
+                let action = match op {
+                    PairOp::Pair => "pair",
+                    PairOp::Connect => "connect to",
+                    PairOp::Disconnect => "disconnect",
+                    PairOp::Forget | PairOp::Repair => "forget",
+                };
+                let message = format!("Couldn't {action} {name} — {e}");
+                if matches!(op, PairOp::Pair | PairOp::Connect) {
+                    p.errors.insert(device, e);
+                }
+                self.toast_note(crate::ui::Note::Controller, message, cx);
             }
         }
         if let Some(p) = &mut self.pairing
@@ -1791,7 +1796,7 @@ impl Chanoma {
         if !paired.is_empty() {
             rows.push((Row::heading("Paired controllers"), PairAct::None));
             for d in &paired {
-                rows.push(paired_device_row(p, d, self.live_controller_for(d)));
+                rows.push(paired_device_row(p, d, live_controller_for(&self.controllers, d)));
             }
         }
 
@@ -1872,6 +1877,13 @@ impl Chanoma {
     /// Resolve selection against the same actions the user saw. A device's
     /// signal strength (and thus its position) can change between presses.
     pub(super) fn refresh_pairing_rows(&mut self, state: &BluetoothState) {
+        // BlueZ can report an ACL connection before HID is usable. Clear
+        // the error once a live input device appears, or the row goes away.
+        if let Some(p) = &mut self.pairing {
+            p.errors.retain(|path, _| {
+                state.device(path).is_some_and(|d| live_controller_for(&self.controllers, d).is_none())
+            });
+        }
         let rows = self.pairing_rows(state);
         let Some(p) = &mut self.pairing else { return };
         let position = |act: &PairAct| rows.iter().position(|(_, a)| a.follows(act));
@@ -2035,12 +2047,7 @@ impl Chanoma {
                 w.acl_kicked.remove(&d.path);
                 continue;
             }
-            let live = self.controllers.iter().any(|c| {
-                c.bluetooth
-                    && ((!c.uniq.is_empty() && c.uniq.eq_ignore_ascii_case(&d.address))
-                        || (c.uniq.is_empty() && !d.name.is_empty() && c.name.eq_ignore_ascii_case(&d.name)))
-            });
-            if live {
+            if live_controller_for(&self.controllers, d).is_some() {
                 w.pending_acl.remove(&d.path);
                 w.acl_kicked.remove(&d.path);
             } else if !w.acl_kicked.contains(&d.path) {
@@ -2098,15 +2105,6 @@ impl Chanoma {
         }
     }
 
-    /// The live evdev controller corresponding to BlueZ device `d`, if ready.
-    fn live_controller_for(&self, d: &aizome_sys::bluetooth::Device) -> Option<&PadInfo> {
-        self.controllers.iter().find(|c| {
-            c.bluetooth
-                && ((!c.uniq.is_empty() && c.uniq.eq_ignore_ascii_case(&d.address))
-                    || (c.uniq.is_empty() && !d.name.is_empty() && c.name.eq_ignore_ascii_case(&d.name)))
-        })
-    }
-
     /// Give haptic & toast confirmation when a newly paired controller becomes
     /// ready as a working gamepad while the pairing screen is open.
     pub(super) fn pairing_controller_ready(&mut self, info: &PadInfo, cx: &mut Cx<Msg>) {
@@ -2130,9 +2128,11 @@ impl Chanoma {
         // The worker may already have a newer snapshot than the one on
         // screen. Revalidate the chosen path, never the row number.
         let state = p.bt.snapshot();
-        if !state.device(&path).is_some_and(|d| d.paired == (op != PairOp::Pair)) {
+        let Some(d) = state.device(&path).filter(|d| d.paired == (op != PairOp::Pair)) else {
             return self.bluetooth_changed(session);
-        }
+        };
+        // Keep the displayed name even if BlueZ removes the device.
+        let name = if d.name.is_empty() { d.address.clone() } else { d.name.clone() };
         p.errors.remove(&path);
         p.busy = Some((path.clone(), op));
         if matches!(op, PairOp::Pair | PairOp::Connect) {
@@ -2145,7 +2145,13 @@ impl Chanoma {
             PairOp::Disconnect => p.bt.disconnect(&path),
             PairOp::Forget | PairOp::Repair => p.bt.remove(&path),
         };
-        cx.spawn(move || Msg::BluetoothDone(session, path, op, task.wait().map_err(|e| bluetooth_reason(&e))));
+        cx.spawn(move || Msg::BluetoothDone {
+            session,
+            device: path,
+            name,
+            op,
+            result: task.wait().map_err(|e| bluetooth_reason(&e)),
+        });
         self.refresh_pairing_rows(&state);
     }
 
@@ -2433,6 +2439,15 @@ fn nearby_device_row(p: &Pairing, d: &aizome_sys::bluetooth::Device) -> (Row, Pa
     (Row::new(name, Value::Do(Do::Pair)).detail(detail), PairAct::Pair(d.path.clone()))
 }
 
+/// The live evdev controller corresponding to BlueZ device `d`, if ready.
+fn live_controller_for<'a>(controllers: &'a [PadInfo], d: &aizome_sys::bluetooth::Device) -> Option<&'a PadInfo> {
+    controllers.iter().find(|c| {
+        c.bluetooth
+            && ((!c.uniq.is_empty() && c.uniq.eq_ignore_ascii_case(&d.address))
+                || (c.uniq.is_empty() && !d.name.is_empty() && c.name.eq_ignore_ascii_case(&d.name)))
+    })
+}
+
 fn paired_device_row(p: &Pairing, d: &aizome_sys::bluetooth::Device, live: Option<&PadInfo>) -> (Row, PairAct) {
     let name = if d.name.is_empty() { d.address.clone() } else { d.name.clone() };
     if let Some((busy_path, op)) = &p.busy
@@ -2444,7 +2459,7 @@ fn paired_device_row(p: &Pairing, d: &aizome_sys::bluetooth::Device, live: Optio
         );
     }
     let detail = if let Some(err) = p.errors.get(&d.path) {
-        format!("Couldn't connect: {err} · Press for Connect or Forget and pair again")
+        format!("Couldn't connect: {err} · Press for options")
     } else if let Some(pad) = live {
         let battery = pad
             .battery

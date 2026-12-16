@@ -241,17 +241,21 @@ than auto-accepted into a broken "Paired, not connected" state. An
 adapter found off is switched on first, and BlueZ is asked to look for
 controllers (`Transport = auto`, both Classic and BLE) only once it says
 the adapter is on (`Search`). Controllers are recognised by their BlueZ
-icon, LE appearance, Classic class (with gamepad bits checked ahead of
-keyboard/pointing bits) or known controller names (8BitDo, Switch Pro,
-Xbox, DualSense/DualShock…), and a *Show other Bluetooth devices* switch
-exposes every named nearby device so an unrecognised pad is never hidden.
+icon, LE appearance, Classic class (an explicit gamepad or joystick
+subtype takes precedence over a mouse or keyboard icon) or known
+controller names (8BitDo, Switch Pro, Xbox, DualSense/DualShock…). The
+*Show other Bluetooth devices* switch exposes every named nearby device
+so an unrecognised pad is never hidden.
 Pairing one controller pauses discovery first, marks it trusted ahead of
 `Pair` (rolling trust back on failure) so Classic HID handshakes aren't
 refused, waits briefly for `ServicesResolved`, then explicitly connects
 profiles with retries (even when the temporary pairing ACL link still
 reports `Connected = true`), rolling back the bond if a fresh pairing
-fails to connect. Paired controllers show whether they are working live
-as a player (matching evdev `uniq` to the Bluetooth address) and offer a
+fails to connect. A failure notice names the controller even if removing
+the bond removes its row. A connection error on a remaining row clears
+on retry or when a live gamepad appears. Paired controllers show whether
+they are working as a player (matching evdev `uniq` to the Bluetooth
+address) and offer a
 menu to *Connect*, *Forget and pair again*, *Disconnect* or *Forget*.
 
 The screen waits for BlueZ to accept the agent and start discovery before
@@ -270,11 +274,14 @@ connection or remove the new bond after cancellation.
 Connected controllers open a dedicated per-controller settings page
 (*Controllers › `<Name>`*) with status, *Make Player 1* (for Players 2–4,
 swapping slots and updating hardware player LEDs), per-model *Button labels*
-override (Auto, Nintendo, Xbox, PlayStation, Positions; 8BitDo pads in
-X-Input mode are auto-detected as Nintendo-lettered despite spoofing
-Microsoft's `0x045e` vendor ID), a *Test vibration* action, a clearly
-labeled *Remap buttons…* entry, and *Reset button layout*. On the
-*Controllers* list and in the top header bar, whichever controller is
+override (Auto, Nintendo, Xbox, PlayStation, Positions), a *Test vibration*
+action, *Remap buttons…* and *Reset button layout*. Slot and layout
+changes keep each connected pad's battery reading and charging state.
+Auto recognises Nintendo lettering on the 8BitDo SN30 Pro even in XInput
+mode. The Ultimate 2C Wireless has A at the bottom, while the Ultimate 2C
+Bluetooth edition for Switch has A on the right.
+
+On the *Controllers* list and in the top header bar, whichever controller is
 currently sending input gets an *In hand* badge and a highlighted header
 pill, identically named Bluetooth pads show their trailing MAC bytes
 (e.g. `(A6:15)`), and pressing *Buzz* (`North`/X/Y) vibrates the focused
@@ -305,12 +312,17 @@ of BlueZ `[Policy] ReconnectUUIDs`), because outbound `Connect()` retries
 hold BlueZ's HID control lock and make `profiles/input/server.c` refuse a
 waking controller's own inbound reconnect with `EINPROGRESS (114)`.
 
-The module enables `hardware.xpadneo` (for Xbox One / Series X|S
-Bluetooth controllers and 8BitDo X-Input Bluetooth mode: rumble, battery
-reporting and standard mappings), loads `uhid`, disables `btusb` USB
+With Bluetooth enabled, Chanoma loads the xpadneo driver by default for
+rumble, battery reporting and standard mappings. Set
+`hardware.xpadneo.enable = false` to omit it or enable the upstream
+module explicitly to customise its driver settings. Disabling Bluetooth
+skips Chanoma's driver and radio defaults. NixOS derives BlueZ's
+`Policy.AutoEnable` from `hardware.bluetooth.powerOnBoot`.
+
+The Bluetooth configuration also loads `uhid`, disables `btusb` USB
 autosuspend (`enable_autosuspend=0`), enables BlueZ `Experimental`,
-configures `[BR]` interlaced page scanning (`PageScanType = 1`) and
-`[Policy] AutoEnable = true`, sets low-latency BLE connection intervals
+configures `[BR]` interlaced page scanning (`PageScanType = 1`),
+sets low-latency BLE connection intervals
 (`MinConnectionInterval = 7`, `MaxConnectionInterval = 9`,
 `ConnectionLatency = 0`, `ConnectionSupervisionTimeout = 200`), installs
 udev rules for gamepad player LEDs, and configures `input.conf` with

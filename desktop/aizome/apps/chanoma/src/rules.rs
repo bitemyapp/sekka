@@ -215,7 +215,7 @@ pub enum ButtonLabels {
     /// Detect from the controller's maker and name.
     #[default]
     Auto,
-    /// A on the right, B on the bottom (Nintendo & 8BitDo).
+    /// A on the right, B on the bottom (Nintendo layout).
     Nintendo,
     /// A on the bottom, B on the right (Xbox).
     Xbox,

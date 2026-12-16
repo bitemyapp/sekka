@@ -36,6 +36,14 @@ let
     nixpkgs.config.allowUnfree = true;
     programs.aizome.chanoma.enable = false;
   };
+  noBluetooth = alone { hardware.bluetooth.enable = false; };
+  poweredOff = alone { hardware.bluetooth.powerOnBoot = false; };
+  noXpadneo = alone { hardware.xpadneo.enable = false; };
+  custom = alone {
+    hardware.bluetooth.settings.Policy.AutoEnable = false;
+    hardware.xpadneo.enable = true;
+    hardware.xpadneo.settings.disable_deadzones = 1;
+  };
   media = references.systems.aizome.config;
   # The same installed system as the binary cache publishes it
   # (packages.installed-systems).
@@ -59,6 +67,19 @@ let
   bluetoothLe = config: config.hardware.bluetooth.settings.LE or { };
   bluetoothPolicy = config: config.hardware.bluetooth.settings.Policy or { };
   bluetoothInput = config: config.hardware.bluetooth.input.General or { };
+  # NixOS merges powerOnBoot into the rendered BlueZ configuration.
+  autoEnable =
+    config: expected:
+    builtins.elem "AutoEnable=${lib.boolToString expected}" (
+      lib.splitString "\n" config.environment.etc."bluetooth/main.conf".source.text
+    );
+  xpadneo =
+    config: expected:
+    let
+      count = if expected then 1 else 0;
+    in
+    lib.count (m: m == "hid_xpadneo") config.boot.kernelModules == count
+    && lib.count (p: lib.getName p == "xpadneo") config.boot.extraModulePackages == count;
   # The two cores whose licences forbid selling them, which anyone may
   # redistribute.
   unfreeCores =
@@ -91,12 +112,22 @@ assert
   && (bluetoothLe on).MaxConnectionInterval == 9
   && (bluetoothLe on).ConnectionLatency == 0
   && (bluetoothLe on).ConnectionSupervisionTimeout == 200;
-assert (bluetoothPolicy on).AutoEnable && !(bluetoothPolicy on ? ReconnectUUIDs);
+assert autoEnable on true && !(bluetoothPolicy on ? ReconnectUUIDs);
 assert (bluetoothInput on).UserspaceHID && (bluetoothInput on).IdleTimeout == 0;
 assert builtins.elem "uhid" on.boot.kernelModules;
 assert lib.hasInfix "options btusb enable_autosuspend=0" on.boot.extraModprobeConfig;
 assert lib.hasInfix "KERNEL==\"*player*\"" on.services.udev.extraRules;
-assert on.hardware.xpadneo.enable;
+assert xpadneo on true;
+# With Chanoma still installed, keep each Bluetooth and driver opt-out.
+assert !noBluetooth.hardware.bluetooth.enable && xpadneo noBluetooth false;
+assert !(noBluetooth.environment.etc ? "bluetooth/main.conf");
+assert !(builtins.elem "uhid" noBluetooth.boot.kernelModules);
+assert !(lib.hasInfix "options btusb enable_autosuspend=0" noBluetooth.boot.extraModprobeConfig);
+assert
+  poweredOff.hardware.bluetooth.enable && autoEnable poweredOff false && xpadneo poweredOff true;
+assert noXpadneo.hardware.bluetooth.enable && xpadneo noXpadneo false;
+assert autoEnable custom false && xpadneo custom true;
+assert lib.hasInfix "options hid_xpadneo disable_deadzones=1" custom.boot.extraModprobeConfig;
 # The desktop entry uses the catalog's keyring wrapper. The TV keeps
 # its own browser profiles and receives the raw executable by store path.
 assert lib.all (p: toString p != toString on.programs.aizome.chanoma.browser) (packages on);
@@ -136,7 +167,7 @@ assert
 assert !(builtins.elem "uhid" off.boot.kernelModules);
 assert !(lib.hasInfix "options btusb enable_autosuspend=0" off.boot.extraModprobeConfig);
 assert !(lib.hasInfix "KERNEL==\"*player*\"" off.services.udev.extraRules);
-assert !off.hardware.xpadneo.enable;
+assert xpadneo off false;
 assert off.services.openssh.settings.DenyUsers == null;
 assert builtins.elem "aizome-tv-kiosk" off.services.openssh.settings.DenyGroups;
 # The live media and the installed system it carries are as the module
@@ -145,7 +176,7 @@ assert installer.config.nixpkgs.config.allowUnfree && media.nixpkgs.config.allow
 assert hasChanoma installer.config && browsers installer.config == [ "google-chrome" ];
 assert hasChanoma media && browsers media == [ "google-chrome" ];
 assert (bluetooth media).JustWorksRepairing == "always" && (bluetooth media).FastConnectable;
-assert media.hardware.xpadneo.enable;
+assert xpadneo media true;
 # The published system allows only redistributable unfree packages:
 # Chanoma with both cores, which no other cache has, and no Chrome.
 assert !published.nixpkgs.config.allowUnfree;

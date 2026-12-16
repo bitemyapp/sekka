@@ -225,13 +225,16 @@ pub enum DeviceKind {
 }
 
 impl DeviceKind {
-    /// From BlueZ's `Icon` property, else the `Class` of device.
+    /// From BlueZ's `Icon`, LE `Appearance` or Classic `Class` of device.
     pub fn of(icon: &str, class: u32, appearance: u32) -> DeviceKind {
         match icon {
             "audio-headset" => return DeviceKind::Headset,
             "audio-headphones" => return DeviceKind::Headphones,
             "audio-card" | "audio-speakers" => return DeviceKind::Speaker,
             "audio-input-microphone" => return DeviceKind::Microphone,
+            // BlueZ can choose an icon from the keyboard or pointing bits
+            // even when the peripheral subtype identifies a controller.
+            "input-keyboard" | "input-mouse" if Self::from_class(class) == Self::Gamepad => return Self::Gamepad,
             "input-keyboard" => return DeviceKind::Keyboard,
             "input-mouse" => return DeviceKind::Mouse,
             "input-gaming" | "input-joystick" => return DeviceKind::Gamepad,
@@ -259,6 +262,10 @@ impl DeviceKind {
             0x025 => return DeviceKind::Headphones,
             _ => {}
         }
+        Self::from_class(class)
+    }
+
+    fn from_class(class: u32) -> DeviceKind {
         // Classic class of device: major class in bits 8–12.
         match (class >> 8) & 0x1F {
             1 => DeviceKind::Computer,
@@ -905,6 +912,19 @@ mod tests {
         assert_eq!(DeviceKind::of("", 0, 0x03C4), DeviceKind::Gamepad);
         assert_eq!(DeviceKind::of("", 0, 0x00C0), DeviceKind::Watch);
         assert_eq!(DeviceKind::of("", 0, 0), DeviceKind::Other);
+    }
+
+    #[test]
+    fn controller_class_takes_precedence_over_generic_input_icons() {
+        for (icon, class) in [("input-mouse", 0x002588), ("input-keyboard", 0x002548), ("input-mouse", 0x002584)] {
+            let kind = DeviceKind::of(icon, class, 0);
+            assert_eq!(kind, DeviceKind::Gamepad, "{icon} {class:#x}");
+            assert!(Device { kind, ..Device::default() }.is_controller());
+        }
+        assert_eq!(DeviceKind::of("input-mouse", 0x002580, 0), DeviceKind::Mouse);
+        assert_eq!(DeviceKind::of("input-keyboard", 0x002540, 0), DeviceKind::Keyboard);
+        // A matching minor class outside the peripheral category is unrelated.
+        assert_eq!(DeviceKind::of("input-mouse", 0x000408, 0), DeviceKind::Mouse);
     }
 
     #[test]

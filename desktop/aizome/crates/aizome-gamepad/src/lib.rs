@@ -153,35 +153,17 @@ pub enum Family {
 
 impl Family {
     pub fn of(caps: &Caps) -> Family {
-        let name = caps.name.to_ascii_lowercase();
-        // 8BitDo controllers in X-Input mode spoof Microsoft's vendor ID
-        // (0x045e) while keeping Nintendo-style face lettering (A right,
-        // B bottom), except the explicitly Xbox-branded models.
-        if (name.contains("8bitdo") || name.contains("sn30") || name.contains("sf30")) && !name.contains("xbox") {
-            return Family::Nintendo;
-        }
-        match caps.id.vendor {
-            0x045e => return Family::Xbox,
-            0x054c => return Family::PlayStation,
-            0x057e => return Family::Nintendo,
-            _ => {}
-        }
-        if caps.driver == "xpad" || name.contains("xbox") || name.contains("x-box") {
-            Family::Xbox
-        } else if name.contains("dualsense")
-            || name.contains("dualshock")
-            || name.contains("ps4")
-            || name.contains("ps5")
-        {
-            Family::PlayStation
-        } else if name.contains("pro controller") || name.contains("joy-con") || name.contains("nintendo")
-            // 8BitDo's are lettered as Nintendo's are.
-            || caps.id.vendor == 0x2dc8
-        {
-            Family::Nintendo
-        } else {
-            Family::Generic
-        }
+        let family = match (caps.id.vendor, caps.id.product) {
+            // Ultimate 2C Wireless over USB / 2.4 GHz and Bluetooth,
+            // including when the login screen only has a generic name.
+            (0x2dc8, 0x310a | 0x301b) => return Family::Xbox,
+            (0x045e, _) => Family::Xbox,
+            (0x054c, _) => Family::PlayStation,
+            (0x057e, _) => Family::Nintendo,
+            _ if caps.driver == "xpad" => Family::Xbox,
+            _ => Family::Generic,
+        };
+        family.refine_with_name(&caps.name)
     }
 
     /// Refine a controller's family once a better human name arrives (for
@@ -190,13 +172,22 @@ impl Family {
     /// controller to an arbitrary alias.
     pub fn refine_with_name(self, name: &str) -> Family {
         let lower = name.to_ascii_lowercase();
-        if (lower.contains("8bitdo") || lower.contains("sn30") || lower.contains("sf30")) && !lower.contains("xbox") {
+        let xbox = lower.contains("xbox") || lower.contains("x-box");
+        // Some Nintendo-lettered models identify as Microsoft in XInput
+        // mode. The 8BitDo brand alone doesn't tell us where A is.
+        if matches!(self, Family::Generic | Family::Xbox)
+            && !xbox
+            && (lower.contains("sn30")
+                || lower.contains("sf30")
+                || lower.contains("8bitdo pro 2")
+                || lower.contains("8bitdo ultimate 2c bluetooth"))
+        {
             return Family::Nintendo;
         }
         if self != Family::Generic {
             return self;
         }
-        if lower.contains("xbox") || lower.contains("x-box") {
+        if xbox || lower.contains("8bitdo ultimate 2c wireless") || lower.contains("8bitdo ultimate 2c wired") {
             Family::Xbox
         } else if lower.contains("dualsense")
             || lower.contains("dualshock")
@@ -1234,9 +1225,41 @@ mod tests {
         assert_eq!(Family::of(&named(0x2dc8, "8BitDo Pro 2", "")), Family::Nintendo);
         assert_eq!(Family::of(&named(0x0e6f, "PDP Wired Controller", "xpad")), Family::Xbox);
         assert_eq!(Family::of(&named(0x1234, "USB Gamepad", "hid-generic")), Family::Generic);
-        assert_eq!(Family::Xbox.refine_with_name("8BitDo Ultimate 2C"), Family::Nintendo);
+        assert_eq!(Family::Xbox.refine_with_name("8BitDo SN30 Pro"), Family::Nintendo);
+        assert_eq!(Family::Xbox.refine_with_name("8BitDo SN30 Pro for Xbox"), Family::Xbox);
+        assert_eq!(Family::Xbox.refine_with_name("8BitDo Ultimate 2C"), Family::Xbox);
+        assert_eq!(Family::of(&named(0x2dc8, "8BitDo Gamepad", "")), Family::Generic);
         assert_eq!(Family::Xbox.refine_with_name("Dad's Controller"), Family::Xbox);
         assert_eq!(Family::Generic.refine_with_name("Xbox Wireless Controller"), Family::Xbox);
         assert_eq!(Family::Generic.refine_with_name("DualSense Wireless Controller"), Family::PlayStation);
+    }
+
+    #[test]
+    fn ultimate_2c_uses_the_letters_printed_on_each_edition() {
+        // xpad's USB name and the shorter Bluetooth name describe the
+        // same Wireless model. The Bluetooth edition is a different pad.
+        let mut caps = Caps {
+            name: "8BitDo Ultimate 2C Wireless Controller".into(),
+            driver: "xpad".into(),
+            id: InputId { bustype: BUS_USB, vendor: 0x2dc8, product: 0x310a, ..InputId::default() },
+            ..Caps::default()
+        };
+        let wireless = Family::of(&caps);
+        assert_eq!(wireless, Family::Xbox);
+        assert_eq!(Confirm::Auto.ok(wireless), Button::South);
+        assert_eq!(Confirm::Auto.back(wireless), Button::East);
+        assert_eq!(wireless.refine_with_name(&caps.name), Family::Xbox);
+        assert_eq!(Family::Generic.refine_with_name("8BitDo Ultimate 2C Wireless"), Family::Xbox);
+
+        caps.name = "bluez-hog-device".into();
+        caps.driver.clear();
+        caps.id.bustype = BUS_BLUETOOTH;
+        caps.id.product = 0x301b;
+        assert_eq!(Family::of(&caps), Family::Xbox);
+
+        let switch = Family::Generic.refine_with_name("8BitDo Ultimate 2C Bluetooth Controller");
+        assert_eq!(switch, Family::Nintendo);
+        assert_eq!(Confirm::Auto.ok(switch), Button::East);
+        assert_eq!(Confirm::Auto.back(switch), Button::South);
     }
 }

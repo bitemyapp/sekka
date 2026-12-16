@@ -1434,7 +1434,7 @@ fn controller_submenu_overrides_button_labels_and_keeps_confirm_consistent() {
         buttons: aizome_chanoma::pad::Button::all_bits(),
     };
     h.send(Msg::Pad(PadEvent::Connected(sn30)));
-    // Out of the box ("As printed"), Nintendo/8BitDo confirms on East (A) and cancels on South (B).
+    // Out of the box ("As printed"), the SN30 Pro confirms on East (A) and cancels on South (B).
     assert_eq!(h.program().family, Family::Nintendo);
     assert_eq!(h.program().ok_button(h.program().family), Button::East);
     assert_eq!(h.program().back_button(h.program().family), Button::South);
@@ -1483,6 +1483,13 @@ fn idle_relock_ends_controller_pairing_and_discards_its_replies() {
     };
     let device = "/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF";
     let pair_op = aizome_chanoma::app::grownups::PairOp::Pair;
+    let done = |session| Msg::BluetoothDone {
+        session,
+        device: device.into(),
+        name: "Controller".into(),
+        op: pair_op,
+        result: Ok(()),
+    };
     open(&mut h);
     h.program_mut().pairing.as_mut().unwrap().busy = Some((device.into(), pair_op));
     h.program_mut().grownup = Some(Instant::now() - Duration::from_secs(16 * 60));
@@ -1490,15 +1497,15 @@ fn idle_relock_ends_controller_pairing_and_discards_its_replies() {
     assert_eq!(h.program().screen, Screen::Home);
     assert!(h.program().pairing.is_none(), "the old pairing screen and its requests are closed");
     h.send(Msg::Bluetooth(1));
-    h.send(Msg::BluetoothDone(1, device.into(), pair_op, Ok(())));
+    h.send(done(1));
     assert!(h.program().pairing.is_none());
 
     // A late reply for the same device cannot finish a later session's request.
     open(&mut h);
     h.program_mut().pairing.as_mut().unwrap().busy = Some((device.into(), pair_op));
-    h.send(Msg::BluetoothDone(1, device.into(), pair_op, Ok(())));
+    h.send(done(1));
     assert_eq!(h.program().pairing.as_ref().unwrap().busy, Some((device.into(), pair_op)));
-    h.send(Msg::BluetoothDone(2, device.into(), pair_op, Ok(())));
+    h.send(done(2));
     assert!(h.program().pairing.as_ref().unwrap().busy.is_none());
 }
 
@@ -1631,6 +1638,7 @@ mod bluez {
         pub default_agent: bool,
         pub trusted_before_pair: bool,
         pub paused_before_pair: bool,
+        pub fail_connect: bool,
         pub confirmed_via_agent: bool,
         pub services: Reply,
         pub connects: Vec<String>,
@@ -1851,12 +1859,16 @@ mod bluez {
             &mut self,
             #[zbus(header)] header: zbus::message::Header<'_>,
             #[zbus(signal_emitter)] emitter: zbus::object_server::SignalEmitter<'_>,
-        ) {
+        ) -> Result<(), Error> {
+            if self.asked.lock().unwrap().fail_connect {
+                return Err(Error::AuthenticationRejected("could not connect".into()));
+            }
             if let Some(p) = header.path() {
                 self.asked.lock().unwrap().connects.push(p.to_string());
             }
             self.connected = true;
             let _ = self.connected_changed(&emitter).await;
+            Ok(())
         }
         async fn disconnect(&mut self, #[zbus(signal_emitter)] emitter: zbus::object_server::SignalEmitter<'_>) {
             self.connected = false;
@@ -2002,6 +2014,58 @@ fn nearby_pads(address: &str) -> (zbus::blocking::Connection, Arc<Mutex<bluez::A
             (XBOX, "C8:3F:26:AA:BB:CC", "Xbox Wireless Controller", "input-gaming", 0x002508, false),
         ],
     )
+}
+
+#[test]
+fn pairing_shows_gamepads_with_a_bluez_mouse_icon() {
+    let Some(address) = bluez::private_bus("icon") else { return };
+    let (_fake, _) = bluez::serve_with(
+        &address,
+        true,
+        vec![(XBOX, "C8:3F:26:AA:BB:CC", "Wireless Controller", "input-mouse", 0x002588, false)],
+    );
+    let mut h = open_pairing();
+    until(&mut h, |a| pairing_shows(a, "Look again"));
+    assert!(pairing_shows(h.program(), "Wireless Controller"));
+}
+
+#[test]
+fn pairing_explains_a_failed_connection_after_removing_the_fresh_bond() {
+    let Some(address) = bluez::private_bus("notice") else { return };
+    let (_fake, asked) = nearby_pads(&address);
+    asked.lock().unwrap().fail_connect = true;
+    let mut h = open_pairing();
+    until(&mut h, |a| pairing_shows(a, "8BitDo SN30 Pro"));
+    input(&mut h, Input::Ok);
+    until(&mut h, |a| {
+        a.pairing.as_ref().is_some_and(|p| p.busy.is_none() && p.bt.snapshot().device(SN30).is_none())
+            && pairing_shows(a, "Look again")
+    });
+    assert!(asked.lock().unwrap().removed.iter().any(|d| d == SN30));
+    assert!(!pairing_shows(h.program(), "8BitDo SN30 Pro"));
+    let message = toast(&h).expect("removing the row must leave a failure notice");
+    assert!(message.contains("Couldn't") && message.contains("8BitDo SN30 Pro"), "{message}");
+}
+
+#[test]
+fn pairing_keeps_a_profile_error_until_the_controller_is_ready() {
+    let Some(address) = bluez::private_bus("profile") else { return };
+    let (fake, asked) = nearby_pads(&address);
+    // The temporary Bluetooth link is up, but opening HID still fails.
+    bluez::set_connected(&fake, SN30, true);
+    asked.lock().unwrap().fail_connect = true;
+    let mut h = open_pairing();
+    until(&mut h, |a| pairing_shows(a, "8BitDo SN30 Pro"));
+    input(&mut h, Input::Ok);
+    until(&mut h, |a| a.pairing.as_ref().unwrap().busy.is_none() && pairing_shows(a, "Look again"));
+    let detail = |a: &Chanoma| a.pairing_page().rows.into_iter().find(|r| r.label == "8BitDo SN30 Pro").unwrap().detail;
+    assert!(detail(h.program()).contains("Couldn't connect"));
+    let mut info = h.program().controllers[0].clone();
+    info.id = 2;
+    info.slot = 1;
+    info.uniq = "e4:17:d8:01:02:03".into();
+    h.send(Msg::Pad(PadEvent::Connected(info)));
+    assert!(detail(h.program()).contains("Working as Player 2"));
 }
 
 #[test]
@@ -2358,12 +2422,14 @@ fn bluez_enriches_hogp_controller_name_and_gatt_battery() {
     }
     let xbox = "/org/bluez/hci0/dev_AC_8E_BD_64_65_93";
     let ble_8bitdo = "/org/bluez/hci0/dev_E4_17_D8_22_33_44";
+    let wireless = "/org/bluez/hci0/dev_E4_17_D8_22_33_45";
     let (fake, _asked) = bluez::serve_with(
         &std::env::var("DBUS_SYSTEM_BUS_ADDRESS").unwrap(),
         true,
         vec![
             (xbox, "AC:8E:BD:64:65:93", "Xbox Wireless Controller", "input-gaming", 0, true),
-            (ble_8bitdo, "E4:17:D8:22:33:44", "8BitDo Ultimate 2C", "input-gaming", 0, true),
+            (ble_8bitdo, "E4:17:D8:22:33:44", "8BitDo SN30 Pro", "input-gaming", 0, true),
+            (wireless, "E4:17:D8:22:33:45", "8BitDo Ultimate 2C Wireless", "input-gaming", 0, true),
         ],
     );
     bluez::set_battery(&fake, xbox, 76);
@@ -2404,6 +2470,15 @@ fn bluez_enriches_hogp_controller_name_and_gatt_battery() {
     h.send(Msg::Pad(PadEvent::Battery { id: 2, battery: Some((88, true)) }));
     assert_eq!(h.program().controllers.iter().find(|p| p.id == 2).unwrap().battery, Some((88, true)));
 
+    // A layout refresh has no new sysfs reading. Only an explicit Battery
+    // update should clear the cached reading and fall back to GATT.
+    let mut refresh = h.program().controllers[1].clone();
+    refresh.battery = None;
+    h.send(Msg::Pad(PadEvent::Connected(refresh)));
+    assert_eq!(h.program().chrome(Vec::new()).pads[1].battery, Some((88, true)));
+    h.send(Msg::Pad(PadEvent::Battery { id: 2, battery: None }));
+    assert_eq!(h.program().chrome(Vec::new()).pads[1].battery, Some((42, false)));
+
     // An 8BitDo BLE HOGP pad spoofing Microsoft's VID with "bluez-hog-device"
     // upgrades its family to Nintendo once BlueZ provides its real name.
     h.send(Msg::Pad(PadEvent::Connected(PadInfo {
@@ -2420,9 +2495,51 @@ fn bluez_enriches_hogp_controller_name_and_gatt_battery() {
         buttons: aizome_chanoma::pad::Button::all_bits(),
     })));
     let pad3 = h.program().controllers.iter().find(|p| p.id == 3).unwrap();
-    assert_eq!(pad3.name, "8BitDo Ultimate 2C");
+    assert_eq!(pad3.name, "8BitDo SN30 Pro");
     assert_eq!(pad3.family, Family::Nintendo);
     assert_eq!(h.program().family, Family::Nintendo);
+
+    // An Ultimate 2C Wireless has A on the bottom even after BlueZ
+    // supplies its name. The 8BitDo brand alone cannot decide the layout.
+    let mut pad4 = pad3.clone();
+    pad4.id = 4;
+    pad4.slot = 3;
+    pad4.uniq = "e4:17:d8:22:33:45".into();
+    pad4.guid = "05000000c82d00001b30000001000000".into();
+    pad4.name = "bluez-hog-device".into();
+    pad4.family = Family::Xbox;
+    h.send(Msg::Pad(PadEvent::Connected(pad4)));
+    let app = h.program();
+    assert_eq!(app.controllers[3].name, "8BitDo Ultimate 2C Wireless");
+    assert_eq!(app.family, Family::Xbox);
+    assert_eq!(app.ok_button(app.family), Button::South);
+    assert_eq!(app.back_button(app.family), Button::East);
+}
+
+#[test]
+fn swapping_player_numbers_preserves_each_battery_and_the_controller_in_hand() {
+    let (dirs, cores) = household("slot-battery", |_| {});
+    let mut h = harness(config(dirs, cores, ManualClock::at(2026, 10, 31, 17, 0)));
+    let mut one = h.program().controllers[0].clone();
+    one.battery = None;
+    let mut two = one.clone();
+    two.id = 2;
+    two.slot = 1;
+    h.send(Msg::Pad(PadEvent::Connected(two.clone())));
+    h.send(Msg::Pad(PadEvent::Battery { id: 1, battery: Some((88, true)) }));
+    h.send(Msg::Pad(PadEvent::Battery { id: 2, battery: Some((35, false)) }));
+    // The worker re-emits Connected for both slots, without a battery sample.
+    two.slot = 0;
+    one.slot = 1;
+    h.send(Msg::Pad(PadEvent::Connected(two)));
+    h.send(Msg::Pad(PadEvent::Connected(one.clone())));
+    let chrome = h.program().chrome(Vec::new());
+    assert_eq!(chrome.pads[0].battery, Some((35, false)));
+    assert_eq!(chrome.pads[1].battery, Some((88, true)));
+    assert_eq!(h.program().in_hand, Some(2));
+    h.send(Msg::Pad(PadEvent::Disconnected { id: 1, slot: 1 }));
+    h.send(Msg::Pad(PadEvent::Connected(one)));
+    assert_eq!(h.program().controllers[1].battery, None);
 }
 
 #[test]

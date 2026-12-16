@@ -159,7 +159,13 @@ pub enum Msg {
         target: Target,
     },
     /// BlueZ's answer to pairing, connecting, disconnecting or forgetting a device.
-    BluetoothDone(u64, String, grownups::PairOp, Result<(), String>),
+    BluetoothDone {
+        session: u64,
+        device: String,
+        name: String,
+        op: grownups::PairOp,
+        result: Result<(), String>,
+    },
     /// Passive couch-TV Bluetooth watcher noticed a state change.
     BtWatch,
     /// Smooth redraw & idle-bail-out tick while remapping a controller's buttons.
@@ -1029,12 +1035,19 @@ impl Chanoma {
                 let marks = self.home_marks();
                 let player_one = info.slot == 0;
                 let was_known = self.controllers.iter().any(|p| p.id == info.id);
-                self.sysfs_battery.insert(info.id, info.battery);
+                // Slot and layout changes re-emit Connected without a new
+                // sample. The sysfs worker only publishes changes.
+                if was_known && info.battery.is_none() {
+                    info.battery = self.sysfs_battery.get(&info.id).copied().flatten();
+                } else {
+                    self.sysfs_battery.insert(info.id, info.battery);
+                }
                 self.enrich_controller_from_bt(&mut info);
-                let effective_family = self.controller_family(&info);
+                if !was_known || (self.in_hand == Some(info.id) && self.family != Family::Keyboard) {
+                    self.family = self.controller_family(&info);
+                    self.in_hand = Some(info.id);
+                }
                 self.controllers.retain(|p| p.id != info.id);
-                self.family = effective_family;
-                self.in_hand = Some(info.id);
                 let ready = info.clone();
                 self.controllers.push(info);
                 self.controllers.sort_by_key(|p| p.slot);
@@ -1042,10 +1055,10 @@ impl Chanoma {
                 if player_one && self.modal_is(MenuKind::NoController) {
                     self.close_modal(cx);
                 }
-                if let Some(p) = self.pairing.as_mut() {
-                    p.connected += 1;
-                }
                 if !was_known {
+                    if let Some(p) = self.pairing.as_mut() {
+                        p.connected += 1;
+                    }
                     self.pairing_controller_ready(&ready, cx);
                 }
                 self.restore_home_marks(&marks);
@@ -2503,7 +2516,9 @@ impl Chanoma {
             Msg::CueTick => self.schedule_cues(cx),
             Msg::Mpris(a) => self.on_mpris(a, cx),
             Msg::Bluetooth(session) => self.bluetooth_changed(session),
-            Msg::BluetoothDone(session, device, op, r) => self.bluetooth_done(session, device, op, r, cx),
+            Msg::BluetoothDone { session, device, name, op, result } => {
+                self.bluetooth_done(session, device, name, op, result, cx);
+            }
             Msg::BtWatch => self.bt_watch_tick(),
             Msg::SetupTick(session) => self.setup_tick(Some(session), cx),
             Msg::Drives => self.drives_changed(cx),
