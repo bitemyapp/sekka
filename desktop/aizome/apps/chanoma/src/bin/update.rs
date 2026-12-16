@@ -5,8 +5,10 @@
 //!
 //! Why this exists instead of giving the TV account `sudo` or access to
 //! `io.github.bitemyapp.Yukimi.change-system`:
-//! - Accepts zero untrusted arguments (no `--packages`, `--programs`,
-//!   `--choose`, `--follow`, `--lock`, `rollback`, `clean`, or `delete`).
+//! - Accepts only no arguments (`update`) or `follow <branch>` for a validated
+//!   maintainer branch on `bitemyapp/sekka` (no `--packages`, `--programs`,
+//!   `--choose`, `--lock`, arbitrary `--follow`, `refs/pull/...`, `rollback`,
+//!   `clean`, or `delete`).
 //! - Verifies as root that the system configuration (`/etc/nixos` or the
 //!   configured flake directory) and `/etc/yukimi/system.json` cannot be
 //!   modified by an unprivileged user (and for `aizome-tv-kiosk` callers,
@@ -16,10 +18,10 @@
 //! - Resolves `yukimi-helper` only from the root-owned Polkit action or
 //!   `/run/current-system/sw/bin/yukimi-helper` inside `/nix/store/`.
 //! - Clears the inherited environment and `exec`s `yukimi-helper` with fixed
-//!   automatic-mode update arguments (`--sekka`, `--update <movable inputs>`,
-//!   or `--channels`, always with `--mode auto`), preserving `stdin` (pipe
-//!   close cancellation before commit), `stdout` (JSON completion report), and
-//!   `stderr` (`@nix` progress log).
+//!   automatic-mode update arguments (`--sekka`, `--sekka --follow sekka=…`,
+//!   `--update <movable inputs>`, or `--channels`, always with `--mode auto`),
+//!   preserving `stdin` (pipe close cancellation before commit), `stdout`
+//!   (JSON completion report), and `stderr` (`@nix` progress log).
 
 use std::collections::BTreeSet;
 use std::os::unix::fs::MetadataExt;
@@ -29,7 +31,7 @@ use std::process::{Command, ExitCode};
 
 use aizome_sys::tv::{self, TvAccount};
 use yukimi_config::lock::FlakeLock;
-use yukimi_config::{packages, sekka};
+use yukimi_config::{branch, edit, packages, sekka};
 use yukimi_system::setup::{FACTS, Kind, Setup};
 
 const YUKIMI_ACTION: &str = "io.github.bitemyapp.Yukimi.change-system";
@@ -61,10 +63,28 @@ impl Caller {
     }
 }
 
-fn parse_args(args: &[String]) -> Result<(), String> {
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Action {
+    Update,
+    Follow(String),
+}
+
+/// Only plain branch names on `bitemyapp/sekka` are allowed — never full refs
+/// such as `refs/pull/<n>/head`, which could reference untrusted external PRs.
+fn valid_sekka_branch(name: &str) -> bool {
+    branch::valid(name) && !name.starts_with("refs/")
+}
+
+fn parse_args(args: &[String]) -> Result<Action, String> {
     match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
-        [] | ["update"] => Ok(()),
-        _ => Err("aizome-chanoma-update takes no arguments (or only 'update')".into()),
+        [] | ["update"] => Ok(Action::Update),
+        ["follow", target] => {
+            if !valid_sekka_branch(target) {
+                return Err(format!("Not a valid Sekka branch name: {target:?}"));
+            }
+            Ok(Action::Follow(target.to_owned()))
+        }
+        _ => Err("usage: aizome-chanoma-update [update | follow <branch>]".into()),
     }
 }
 
@@ -287,10 +307,42 @@ fn verify_configuration(
 
 /// Compute the fixed `yukimi-helper` arguments solely from root's inspection
 /// of the verified system configuration.
-fn plan_helper_args(setup: &Setup) -> Result<Vec<String>, String> {
-    match setup.kind {
-        Kind::Channels => Ok(vec!["change".into(), "--channels".into(), "--mode".into(), "auto".into()]),
-        Kind::Flake => {
+fn plan_helper_args(setup: &Setup, action: &Action) -> Result<Vec<String>, String> {
+    match (setup.kind, action) {
+        (Kind::Channels, Action::Update) => {
+            Ok(vec!["change".into(), "--channels".into(), "--mode".into(), "auto".into()])
+        }
+        (Kind::Channels, Action::Follow(_)) => {
+            Err("Switching Sekka branches is only supported on a Sekka flake installation".into())
+        }
+        (Kind::Flake, Action::Follow(target)) => {
+            if !valid_sekka_branch(target) {
+                return Err(format!("Not a valid Sekka branch name: {target:?}"));
+            }
+            let flake_path = setup.dir.join("flake.nix");
+            let flake_text =
+                std::fs::read_to_string(&flake_path).map_err(|e| format!("Reading {}: {e}", flake_path.display()))?;
+            if !sekka::supported(&flake_text) {
+                return Err("Switching update branches from Chanoma is only supported on Sekka flakes".into());
+            }
+            // Verify the prepared Sekka URL can safely switch to `target` without changing the repository.
+            let prepared = sekka::prepare(&flake_text)?;
+            let url = edit::string_value(&prepared, &["inputs", "sekka", "url"])
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| "flake.nix has no inputs.sekka.url to switch".to_owned())?;
+            if branch::for_input("sekka", &url, target).is_none() {
+                return Err(format!("inputs.sekka.url ({url}) cannot follow branch {target:?}"));
+            }
+            Ok(vec![
+                "change".into(),
+                "--sekka".into(),
+                "--follow".into(),
+                format!("sekka={target}"),
+                "--mode".into(),
+                "auto".into(),
+            ])
+        }
+        (Kind::Flake, Action::Update) => {
             let flake_path = setup.dir.join("flake.nix");
             let flake_text =
                 std::fs::read_to_string(&flake_path).map_err(|e| format!("Reading {}: {e}", flake_path.display()))?;
@@ -372,11 +424,11 @@ fn run() -> Result<(), String> {
         return Err("aizome-chanoma-update runs as root, through pkexec".into());
     }
     let args: Vec<String> = std::env::args().skip(1).collect();
-    parse_args(&args)?;
+    let action = parse_args(&args)?;
     let caller = caller_from_env()?;
     let setup = Setup::detect();
     verify_configuration(&setup, Path::new(FACTS), &caller, 0, None)?;
-    let helper_args = plan_helper_args(&setup)?;
+    let helper_args = plan_helper_args(&setup, &action)?;
     let dirs = ACTION_DIRS.map(Path::new);
     let helper = find_trusted_yukimi_helper(&dirs, Path::new(YUKIMI_FALLBACK), 0, true, None)?;
 
@@ -458,13 +510,30 @@ mod tests {
 
     #[test]
     fn rejects_untrusted_arguments() {
-        assert!(parse_args(&[]).is_ok());
-        assert!(parse_args(&["update".into()]).is_ok());
+        assert_eq!(parse_args(&[]).unwrap(), Action::Update);
+        assert_eq!(parse_args(&["update".into()]).unwrap(), Action::Update);
+        assert_eq!(parse_args(&["follow".into(), "nightly".into()]).unwrap(), Action::Follow("nightly".into()));
+        assert_eq!(
+            parse_args(&["follow".into(), "chanoma-system-updates".into()]).unwrap(),
+            Action::Follow("chanoma-system-updates".into())
+        );
+        assert_eq!(
+            parse_args(&["follow".into(), "feature/test-1".into()]).unwrap(),
+            Action::Follow("feature/test-1".into())
+        );
         for bad in [
             vec!["--packages", "htop"],
             vec!["change", "--sekka"],
             vec!["update", "--mode", "switch"],
             vec!["--follow", "sekka=main"],
+            vec!["follow"],
+            vec!["follow", ""],
+            vec!["follow", "-main"],
+            vec!["follow", "refs/pull/123/head"],
+            vec!["follow", "refs/heads/main"],
+            vec!["follow", "a..b"],
+            vec!["follow", "sekka=main"],
+            vec!["follow", "main", "extra"],
             vec!["--choose", "calamares.autoLogin=tv"],
             vec!["--lock", "/tmp/evil.lock"],
             vec!["rollback", "1"],
@@ -565,12 +634,16 @@ mod tests {
     #[test]
     fn plans_fixed_update_args_for_sekka_flake_and_channels() {
         let sb = Sandbox::new("plan");
-        // Channels setup -> --channels
+        // Channels setup -> --channels; follow rejected.
         sb.write("channels/configuration.nix", "{ imports = [ ./hardware-configuration.nix ]; }", 0o644);
         let channels_setup = Setup::detect_in(&sb.root.join("channels"), Default::default(), "htpc");
-        assert_eq!(plan_helper_args(&channels_setup).unwrap(), ["change", "--channels", "--mode", "auto"]);
+        assert_eq!(
+            plan_helper_args(&channels_setup, &Action::Update).unwrap(),
+            ["change", "--channels", "--mode", "auto"]
+        );
+        assert!(plan_helper_args(&channels_setup, &Action::Follow("main".into())).is_err());
 
-        // Sekka flake -> --sekka
+        // Sekka flake -> --sekka, and follow switches only the sekka input.
         sb.write(
             "sekka/flake.nix",
             r#"{
@@ -583,9 +656,18 @@ mod tests {
             0o644,
         );
         let sekka_setup = Setup::detect_in(&sb.root.join("sekka"), Default::default(), "htpc");
-        assert_eq!(plan_helper_args(&sekka_setup).unwrap(), ["change", "--sekka", "--mode", "auto"]);
+        assert_eq!(plan_helper_args(&sekka_setup, &Action::Update).unwrap(), ["change", "--sekka", "--mode", "auto"]);
+        assert_eq!(
+            plan_helper_args(&sekka_setup, &Action::Follow("main".into())).unwrap(),
+            ["change", "--sekka", "--follow", "sekka=main", "--mode", "auto"]
+        );
+        assert_eq!(
+            plan_helper_args(&sekka_setup, &Action::Follow("chanoma-system-updates".into())).unwrap(),
+            ["change", "--sekka", "--follow", "sekka=chanoma-system-updates", "--mode", "auto"]
+        );
+        assert!(plan_helper_args(&sekka_setup, &Action::Follow("refs/pull/1/head".into())).is_err());
 
-        // Generic flake -> --update <movable root inputs>
+        // Generic flake -> --update <movable root inputs>; follow rejected.
         sb.write(
             "flake/flake.nix",
             "{ inputs.nixpkgs.url = \"github:NixOS/nixpkgs/nixos-unstable\"; outputs = _: {}; }",
@@ -618,9 +700,10 @@ mod tests {
         );
         let generic_setup = Setup::detect_in(&sb.root.join("flake"), Default::default(), "htpc");
         assert_eq!(
-            plan_helper_args(&generic_setup).unwrap(),
+            plan_helper_args(&generic_setup, &Action::Update).unwrap(),
             ["change", "--update", "aizome,nixpkgs", "--mode", "auto"]
         );
+        assert!(plan_helper_args(&generic_setup, &Action::Follow("main".into())).is_err());
     }
 
     #[test]

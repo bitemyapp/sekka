@@ -6,9 +6,10 @@
   <vendor>Aizome</vendor>
   <vendor_url>https://github.com/bitemyapp/sekka/tree/main/desktop/aizome</vendor_url>
   <icon_name>org.aizome.Chanoma</icon_name>
-  <!-- Chanoma's scoped system update helper: accepts no untrusted arguments,
-       checks configuration integrity as root, and delegates only the fixed
-       automatic system update transaction to yukimi-helper. -->
+  <!-- Chanoma's scoped system update helper: accepts only `update` or
+       `follow <branch>` (plain branch name on bitemyapp/sekka, rejecting
+       refs/...), checks configuration integrity as root, and delegates only
+       automatic system update transactions to yukimi-helper. -->
   <action id="org.aizome.Chanoma.update-system">
     <description>Update the system from Chanoma</description>
     <message>Chanoma needs administrator permission to update the system</message>

@@ -490,14 +490,16 @@ in
           password prompt, so grown-ups can keep a couch HTPC patched from
           Chanoma's Settings using only a game controller.
 
-          The helper accepts no untrusted arguments, verifies root ownership
-          of `/etc/nixos` and `/etc/yukimi/system.json`, and delegates only
-          the fixed automatic-mode update transaction (`--sekka`,
-          `--update`, or `--channels`, always with `--mode auto`) to
-          `yukimi-helper`. It never grants `sudo`, package installation,
-          branch switching, configuration editing, or generation deletion.
-          Set to `false` to require administrator authentication for all
-          updates from Chanoma.
+          The helper accepts only `update` (the default) or `follow <branch>`
+          (strictly validated as a plain branch name on `bitemyapp/sekka`,
+          rejecting `refs/…` such as pull-request refs), verifies root
+          ownership of `/etc/nixos` and `/etc/yukimi/system.json`, and
+          delegates only automatic-mode updates (`--sekka`, optionally with
+          `--follow sekka=<branch>`, or `--update` / `--channels`, always with
+          `--mode auto`) to `yukimi-helper`. It never grants `sudo`, package
+          installation, arbitrary repository URLs, configuration editing, or
+          generation deletion. Set to `false` to require administrator
+          authentication for all updates from Chanoma.
         '';
       };
       autostart = lib.mkOption {

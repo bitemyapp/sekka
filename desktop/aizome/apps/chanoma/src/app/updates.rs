@@ -4,18 +4,23 @@
 
 use std::collections::VecDeque;
 
+use aizome_kit::Icon;
 use aizome_kit::prelude::*;
+use aizome_kit::theme::Role;
 use yukimi_system::completion::Action;
 use yukimi_system::nix;
 
 use super::grownups::Sub;
 use super::{Chanoma, Input, MenuKind, Msg, Screen};
-use crate::pad::{Button, Dir};
+use crate::devtools::Field;
+use crate::pad::{Button, Dir, Family};
+use crate::ui::keyboard::{Key, Keyboard, Typed};
 use crate::ui::screens::{Art, Message, ProgressBar};
 use crate::ui::settings::{Do, Row, Value};
+use crate::ui::signin::SignIn;
 use crate::updates::{
     AuthorizationFailure, CheckSummary, SourceKind, StatusSnapshot, UpdateDone, UpdateEvent, completion_message,
-    explain_failure, load_cached,
+    explain_failure, load_cached, valid_sekka_branch,
 };
 
 const MAX_LOG_LINES: usize = 60;
@@ -29,9 +34,24 @@ pub struct UpdatesState {
     pub checking: bool,
     pub check_error: Option<String>,
     pub check_gen: u64,
+    pub branches: Vec<String>,
+    pub branches_loaded: bool,
+    pub branches_loading: bool,
+    pub branches_error: Option<String>,
+    pub branches_gen: u64,
+    pub pending_branch: Option<String>,
+    pub branch_input: Option<BranchInput>,
     pub job: Option<UpdateJob>,
     pub job_gen: u64,
     pub rebooting: bool,
+}
+
+/// Typing a custom `bitemyapp/sekka` branch name on `Screen::UpdateBranchInput`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BranchInput {
+    pub text: String,
+    pub keys: Keyboard,
+    pub error: Option<String>,
 }
 
 impl UpdatesState {
@@ -51,6 +71,7 @@ impl UpdatesState {
 
 pub struct UpdateJob {
     pub id: u64,
+    pub branch: Option<String>,
     pub phase: JobPhase,
 }
 
@@ -130,15 +151,26 @@ impl Chanoma {
         cx.spawn(move || Msg::UpdateChecked(generation, backend.check(&cache)));
     }
 
-    /// Focus the first actionable row on `Sub::Updates` (e.g. "Update system"
-    /// or "Restart now") when focus would otherwise rest on a non-interactive
-    /// status row or heading.
+    /// Focus the first actionable status row on `Sub::Updates` (e.g. "Update
+    /// system", "Restart now", or "Check again") when focus would otherwise
+    /// rest on a non-interactive row or heading, without jumping down into the
+    /// `Advanced` section while a check is still in flight.
     pub(super) fn focus_updates_row(&mut self) {
         if self.screen == Screen::GrownUps && self.grownups.sub == Some(Sub::Updates) {
             let page = self.grownups_page();
-            let focus_actionable =
-                page.rows.iter().position(|r| !r.heading && !matches!(r.value, Value::None | Value::Note(_)));
-            if page.rows.get(self.grownups.row).is_none_or(|r| r.heading || matches!(r.value, Value::None)) {
+            let status_end = page
+                .rows
+                .iter()
+                .position(|r| r.heading && matches!(r.label.as_str(), "About" | "Advanced"))
+                .unwrap_or(page.rows.len());
+            let focus_actionable = page.rows[..status_end]
+                .iter()
+                .position(|r| !r.heading && !matches!(r.value, Value::None | Value::Note(_)));
+            if page
+                .rows
+                .get(self.grownups.row)
+                .is_none_or(|r| r.heading || matches!(r.value, Value::None | Value::Note(_)))
+            {
                 self.grownups.row = focus_actionable.unwrap_or_else(|| page.first_row());
                 self.focus = self.grownups.focus();
             }
@@ -165,16 +197,33 @@ impl Chanoma {
     /// Start the privileged system update transaction and move to the
     /// full-screen progress screen.
     pub fn start_system_update(&mut self, cx: &mut Cx<Msg>) {
+        self.start_system_update_on_branch(None, cx);
+    }
+
+    /// Start a privileged system update, optionally switching the tracked
+    /// `bitemyapp/sekka` branch to `branch` first.
+    pub fn start_system_update_on_branch(&mut self, branch: Option<String>, cx: &mut Cx<Msg>) {
         if !self.is_grownup() || self.updates.running() {
+            return;
+        }
+        if let Some(ref b) = branch
+            && !valid_sekka_branch(b)
+        {
+            self.toast_note(crate::ui::Note::Outside, format!("Invalid branch name: {b}"), cx);
             return;
         }
         self.updates.job_gen += 1;
         let id = self.updates.job_gen;
         let stop = nix::Stop::new(false);
+        let initial_status = match &branch {
+            Some(target) => format!("Switching Sekka updates to {target}…"),
+            None => "Starting system update…".into(),
+        };
         self.updates.job = Some(UpdateJob {
             id,
+            branch: branch.clone(),
             phase: JobPhase::Running {
-                status: "Starting system update…".into(),
+                status: initial_status,
                 summary: String::new(),
                 fraction: None,
                 log: VecDeque::new(),
@@ -188,6 +237,7 @@ impl Chanoma {
             Some(tx) => {
                 let _ = std::thread::Builder::new().name("chanoma-update".into()).spawn(move || {
                     backend.run_update(
+                        branch,
                         stop,
                         Box::new(move |event| {
                             tx.send(Msg::UpdateEvent(id, event));
@@ -200,6 +250,228 @@ impl Chanoma {
                 self.update_event(id, UpdateEvent::Done(Err("Chanoma's event loop is not running".into())), cx);
             }
         }
+    }
+
+    /// Called when opening `Sub::UpdateBranch`: refresh local branch status and
+    /// fetch available `bitemyapp/sekka` branches if not already loaded.
+    pub fn enter_update_branch_page(&mut self, cx: &mut Cx<Msg>) {
+        self.refresh_update_status();
+        if !self.updates.branches_loaded && !self.updates.branches_loading {
+            self.fetch_update_branches(cx);
+        }
+    }
+
+    /// Fetch remote branch names from `bitemyapp/sekka` in the background.
+    pub fn fetch_update_branches(&mut self, cx: &mut Cx<Msg>) {
+        if self.updates.branches_loading {
+            return;
+        }
+        self.updates.branches_gen += 1;
+        let generation = self.updates.branches_gen;
+        self.updates.branches_loading = true;
+        self.updates.branches_error = None;
+        let backend = self.config.updater.clone();
+        cx.spawn(move || Msg::UpdateBranches(generation, backend.branches()));
+    }
+
+    pub fn update_branches_loaded(&mut self, generation: u64, result: Result<Vec<String>, String>) {
+        if generation != self.updates.branches_gen {
+            return;
+        }
+        self.updates.branches_loading = false;
+        match result {
+            Ok(mut branches) => {
+                branches.retain(|b| valid_sekka_branch(b));
+                branches.sort();
+                branches.dedup();
+                self.updates.branches = branches;
+                self.updates.branches_loaded = true;
+                self.updates.branches_error = None;
+            }
+            Err(why) => {
+                self.updates.branches_error = Some(why);
+            }
+        }
+    }
+
+    /// Open the confirmation modal before switching to `branch`.
+    pub fn confirm_follow_branch(&mut self, branch: String, cx: &mut Cx<Msg>) {
+        if !self.is_grownup() {
+            return;
+        }
+        let branch = branch.trim().to_owned();
+        if !valid_sekka_branch(&branch) {
+            self.toast_note(crate::ui::Note::Outside, format!("Invalid branch name: {branch}"), cx);
+            return;
+        }
+        if self.updates.status.source.sekka_branch() == Some(branch.as_str()) {
+            self.toast_note(crate::ui::Note::Outside, format!("Already following {branch}"), cx);
+            return;
+        }
+        self.updates.pending_branch = Some(branch);
+        self.open_menu(MenuKind::FollowBranch, cx);
+    }
+
+    /// Title, subtitle, and choices for `MenuKind::FollowBranch`.
+    /// "Not now" comes first so an extra tap never switches branches by accident.
+    pub fn follow_branch_menu(&self) -> (String, String, [&'static str; 2]) {
+        let target = self.updates.pending_branch.as_deref().unwrap_or("nightly");
+        let current = self.updates.status.source.sekka_branch().unwrap_or("nightly");
+        let title = format!("Follow {target}?");
+        let subtitle = format!(
+            "Advanced: switches Sekka updates from {current} to {target} and updates the system. Nothing restarts on its own."
+        );
+        (title, subtitle, ["Not now", "Switch and update"])
+    }
+
+    /// Confirmed in `MenuKind::FollowBranch`: switch to the pending branch and
+    /// update the system.
+    pub fn follow_branch_confirmed(&mut self, cx: &mut Cx<Msg>) {
+        let Some(target) = self.updates.pending_branch.take() else { return };
+        self.updates.branch_input = None;
+        self.start_system_update_on_branch(Some(target), cx);
+    }
+
+    /// Open the on-screen keyboard screen to type a custom Sekka branch name.
+    pub fn start_branch_input(&mut self, cx: &mut Cx<Msg>) {
+        if !self.is_grownup() {
+            return;
+        }
+        self.updates.branch_input = Some(BranchInput { text: String::new(), keys: Keyboard::new(None), error: None });
+        self.go(Screen::UpdateBranchInput, cx);
+        self.sync_hud(cx);
+    }
+
+    pub fn branch_input_view(&self) -> SignIn {
+        let current = self.updates.status.source.sekka_branch().unwrap_or("nightly");
+        let error = self.updates.branch_input.as_ref().and_then(|b| b.error.clone());
+        SignIn {
+            title: "Custom update branch".into(),
+            lines: vec![
+                format!("Currently following {current} on bitemyapp/sekka."),
+                "Advanced: enter a branch name (for example, nightly or main).".into(),
+            ],
+            error,
+            checking: false,
+            icon: Some((Icon::GitBranch, Role::Accent)),
+        }
+    }
+
+    pub fn branch_keyboard(&self) -> Option<Keyboard> {
+        let b = self.updates.branch_input.as_ref()?;
+        let family = match self.family {
+            Family::Keyboard => self.controllers.first().map_or(Family::Generic, |p| self.controller_family(p)),
+            f => f,
+        };
+        let n = b.text.chars().count();
+        Some(Keyboard {
+            family,
+            ok: self.ok_button(family),
+            back: self.back_button(family),
+            fixed_caret: true,
+            field: Some(Field {
+                label: "Sekka branch".into(),
+                text: b.text.clone(),
+                length: n,
+                caret: n,
+                secret: false,
+            }),
+            ..b.keys.clone()
+        })
+    }
+
+    pub fn branch_input(&mut self, i: Input, cx: &mut Cx<Msg>) {
+        let keyboard = self.family == Family::Keyboard;
+        let Some(b) = &mut self.updates.branch_input else { return };
+        match i {
+            Input::Dir(d) => b.keys.step(d),
+            Input::Ok if keyboard => self.submit_branch_input(cx),
+            Input::Ok => {
+                let key = b.keys.key();
+                self.branch_key(key, cx);
+            }
+            Input::Typed(c) => self.branch_type(&c.to_string()),
+            Input::Digit(d) => self.branch_type(&d.to_string()),
+            Input::Space => {
+                b.error = Some("Branch names can't contain spaces".into());
+            }
+            Input::Erase => {
+                b.text.pop();
+                b.error = None;
+            }
+            Input::Menu => self.submit_branch_input(cx),
+            Input::Back => self.leave_branch_input(cx),
+            _ => {}
+        }
+    }
+
+    pub fn branch_click_key(&mut self, n: usize, cx: &mut Cx<Msg>) {
+        let Some(b) = &mut self.updates.branch_input else { return };
+        b.keys.go_to(n);
+        let key = b.keys.key();
+        self.branch_key(key, cx);
+    }
+
+    fn branch_key(&mut self, key: Key, cx: &mut Cx<Msg>) {
+        let Some(b) = &mut self.updates.branch_input else { return };
+        match b.keys.press(key) {
+            Some(Typed::Text(t)) if t.chars().any(char::is_whitespace) => {
+                b.error = Some("Branch names can't contain spaces".into());
+            }
+            Some(Typed::Text(t)) => self.branch_type(&t),
+            Some(Typed::Edit(crate::devtools::Key::Backspace)) => {
+                b.text.pop();
+                b.error = None;
+            }
+            Some(Typed::Edit(crate::devtools::Key::Enter)) => self.submit_branch_input(cx),
+            _ => {}
+        }
+    }
+
+    fn branch_type(&mut self, t: &str) {
+        if let Some(b) = &mut self.updates.branch_input {
+            if t.chars().any(char::is_whitespace) {
+                b.error = Some("Branch names can't contain spaces".into());
+                return;
+            }
+            b.text.push_str(t);
+            b.error = None;
+        }
+    }
+
+    fn submit_branch_input(&mut self, cx: &mut Cx<Msg>) {
+        let current = self.updates.status.source.sekka_branch().map(str::to_owned);
+        let Some(b) = &mut self.updates.branch_input else { return };
+        let candidate = b.text.trim().to_owned();
+        if candidate.is_empty() {
+            b.error = Some("Type a branch name on bitemyapp/sekka".into());
+            return;
+        }
+        if candidate.starts_with("refs/") {
+            b.error = Some("Use a branch name like main or nightly — refs/… paths aren't allowed".into());
+            return;
+        }
+        if !valid_sekka_branch(&candidate) {
+            b.error = Some("Not a valid branch name (no spaces, .., or leading -)".into());
+            return;
+        }
+        if current.as_deref() == Some(candidate.as_str()) {
+            b.error = Some(format!("Already following {candidate}"));
+            return;
+        }
+        b.error = None;
+        self.confirm_follow_branch(candidate, cx);
+    }
+
+    fn leave_branch_input(&mut self, cx: &mut Cx<Msg>) {
+        self.updates.branch_input = None;
+        self.go(Screen::GrownUps, cx);
+        self.grownups.section = super::grownups::CHANOMA;
+        self.grownups.sub = Some(Sub::UpdateBranch);
+        self.grownups.in_list = true;
+        let page = self.grownups_page();
+        self.grownups.row = self.grownups.row.min(page.rows.len().saturating_sub(1));
+        self.focus = self.grownups.focus();
     }
 
     pub fn update_event(&mut self, id: u64, event: UpdateEvent, cx: &mut Cx<Msg>) {
@@ -216,7 +488,10 @@ impl Chanoma {
                     && let JobPhase::Running { status, stop, .. } = &mut job.phase
                     && !stop.requested()
                 {
-                    *status = "Starting system update…".into();
+                    *status = match &job.branch {
+                        Some(target) => format!("Switching Sekka updates to {target}…"),
+                        None => "Starting system update…".into(),
+                    };
                 }
             }
             UpdateEvent::Progress(snap) => {
@@ -267,14 +542,19 @@ impl Chanoma {
                 };
                 match result {
                     Ok(done) => {
+                        // Re-read local status so a branch switch updates the displayed branch immediately.
+                        self.refresh_update_status();
                         self.updates.status.completion = done.completion.clone();
                         self.updates.status.chanoma_restart_needed = done.chanoma_restart_needed;
-                        // An update just succeeded: invalidate the cached "available" count.
-                        if let Some(check) = &mut self.updates.check {
-                            check.available = 0;
-                            check.updated_names.clear();
-                            check.when = now;
-                        }
+                        let subject = self.updates.status.source.subject();
+                        self.updates.check = Some(CheckSummary {
+                            when: now,
+                            of: subject,
+                            available: 0,
+                            updated_names: Vec::new(),
+                            older: Vec::new(),
+                            failures: Vec::new(),
+                        });
                         if let Some(job) = self.updates.job.as_mut() {
                             job.phase = JobPhase::Done(done);
                         }
@@ -473,6 +753,106 @@ impl Chanoma {
             rows.push((Row::new("Update source", Value::Note(source_label)).detail(helper_note), UpdatesRowAct::None));
         }
 
+        if let SourceKind::Sekka { branch, .. } = &st.status.source {
+            rows.push((Row::heading("Advanced"), UpdatesRowAct::None));
+            if st.status.helper_available {
+                rows.push((
+                    Row::new("Update branch", Value::Open(branch.clone()))
+                        .detail("Advanced · choose which bitemyapp/sekka branch updates follow (default: nightly)"),
+                    UpdatesRowAct::OpenBranch,
+                ));
+            } else {
+                rows.push((
+                    Row::new("Update branch", Value::Note(branch.clone()))
+                        .detail("Changing branches needs Chanoma's update helper"),
+                    UpdatesRowAct::None,
+                ));
+            }
+        }
+
+        rows
+    }
+
+    /// Rows for `Sub::UpdateBranch` ("System updates › Update branch").
+    pub(super) fn update_branch_sub_rows(&self) -> Vec<(Row, BranchRowAct)> {
+        let st = &self.updates;
+        let current = st.status.source.sekka_branch().unwrap_or("nightly");
+        let mut rows = Vec::new();
+
+        if current != "nightly" && current != "main" {
+            rows.push((Row::heading("Currently following"), BranchRowAct::None));
+            rows.push((
+                Row::new(current, Value::Note("Current".into()))
+                    .detail("Custom branch on bitemyapp/sekka")
+                    .badge("Current"),
+                BranchRowAct::None,
+            ));
+        }
+
+        rows.push((Row::heading("Recommended"), BranchRowAct::None));
+        for (name, desc) in [("nightly", "Default rolling Sekka builds"), ("main", "Mainline Sekka development branch")]
+        {
+            if current == name {
+                rows.push((
+                    Row::new(name, Value::Note("Current".into())).detail(desc).badge("Current"),
+                    BranchRowAct::None,
+                ));
+            } else {
+                rows.push((
+                    Row::new(name, Value::Do(Do::SwitchBranch)).detail(desc),
+                    BranchRowAct::Select(name.to_owned()),
+                ));
+            }
+        }
+
+        rows.push((Row::heading("Custom branch (advanced)"), BranchRowAct::None));
+        rows.push((
+            Row::new("Type a branch name…", Value::Do(Do::EditBranch))
+                .detail("Advanced · enter any branch on bitemyapp/sekka; experimental branches may be unstable"),
+            BranchRowAct::TypeCustom,
+        ));
+
+        rows.push((Row::heading("Other branches on bitemyapp/sekka"), BranchRowAct::None));
+        if st.branches_loading {
+            rows.push((
+                Row::new("Loading branches…", Value::None).detail("Reading branches from github.com/bitemyapp/sekka"),
+                BranchRowAct::None,
+            ));
+        } else if let Some(err) = &st.branches_error {
+            rows.push((Row::new("Couldn't load branch list", Value::None).detail(err.clone()), BranchRowAct::None));
+            rows.push((
+                Row::new("Try loading branches again", Value::Do(Do::TryAgain))
+                    .detail("You can still pick nightly, main, or type a branch name above"),
+                BranchRowAct::Refresh,
+            ));
+        } else {
+            let mut others: Vec<&String> = st
+                .branches
+                .iter()
+                .filter(|b| b.as_str() != "nightly" && b.as_str() != "main" && b.as_str() != current)
+                .collect();
+            others.sort();
+            if others.is_empty() {
+                rows.push((
+                    Row::new("No other branches found", Value::None).detail("Only nightly and main were returned"),
+                    BranchRowAct::None,
+                ));
+            } else {
+                for branch in others {
+                    rows.push((
+                        Row::new(branch.clone(), Value::Do(Do::SwitchBranch))
+                            .detail("Advanced · experimental or feature branch"),
+                        BranchRowAct::Select(branch.clone()),
+                    ));
+                }
+            }
+            rows.push((
+                Row::new("Refresh branch list", Value::Do(Do::LookAgain))
+                    .detail("Check github.com/bitemyapp/sekka for new branches"),
+                BranchRowAct::Refresh,
+            ));
+        }
+
         rows
     }
 
@@ -515,11 +895,13 @@ impl Chanoma {
         match &job.phase {
             JobPhase::Running { status, summary, fraction, log, committing, stop } => {
                 let title = if *committing {
-                    "Finishing the update"
+                    if job.branch.is_some() { "Finishing the switch".into() } else { "Finishing the update".into() }
                 } else if stop.requested() {
-                    "Stopping update…"
+                    if job.branch.is_some() { "Stopping branch switch…".into() } else { "Stopping update…".into() }
+                } else if let Some(target) = &job.branch {
+                    format!("Switching to {target}")
                 } else {
-                    "Updating the system"
+                    "Updating the system".into()
                 };
                 let bar_summary = if *committing {
                     "Don't turn off the TV while the new system is activated.".to_owned()
@@ -545,7 +927,15 @@ impl Chanoma {
                     Action::Unknown => Art::Oops,
                     _ => Art::Done,
                 };
-                let (title, body) = completion_message(&done.completion, self.config.tv, done.chanoma_restart_needed);
+                let (mut title, mut body) =
+                    completion_message(&done.completion, self.config.tv, done.chanoma_restart_needed);
+                if let Some(target) = &job.branch {
+                    if done.completion.action == Action::None {
+                        title = format!("Now following {target}");
+                    } else {
+                        body = format!("Now following {target}. {body}");
+                    }
+                }
                 let mut m = Message::new(art, title, body);
                 m.actions = actions;
                 m
@@ -598,7 +988,10 @@ impl Chanoma {
                         self.shutdown();
                         cx.quit();
                     }
-                    UpdateAction::TryAgain => self.start_system_update(cx),
+                    UpdateAction::TryAgain => {
+                        let branch = self.updates.job.as_ref().and_then(|j| j.branch.clone());
+                        self.start_system_update_on_branch(branch, cx);
+                    }
                     UpdateAction::Done => self.leave_updating(cx),
                 }
             }
@@ -625,6 +1018,16 @@ pub(super) enum UpdatesRowAct {
     None,
     Check,
     Update,
+    OpenBranch,
     Restart,
     LogOut,
+}
+
+/// Actions offered on `Sub::UpdateBranch`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum BranchRowAct {
+    None,
+    Select(String),
+    TypeCustom,
+    Refresh,
 }

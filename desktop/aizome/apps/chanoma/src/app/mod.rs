@@ -190,6 +190,8 @@ pub enum Msg {
     AskPage,
     /// Upstream check for system updates finished.
     UpdateChecked(u64, Result<crate::updates::CheckSummary, String>),
+    /// Available `bitemyapp/sekka` branches fetched for the advanced branch picker.
+    UpdateBranches(u64, Result<Vec<String>, String>),
     /// Live progress or completion event from the system updater.
     UpdateEvent(u64, crate::updates::UpdateEvent),
     /// Result of asking systemd-logind to restart the computer.
@@ -227,6 +229,8 @@ pub enum Screen {
     Reset,
     /// Downloading and installing a system update (grown-ups only).
     Updating,
+    /// Typing a custom Sekka branch name (grown-ups advanced updates).
+    UpdateBranchInput,
     /// Something went wrong: what.
     Problem(String, String),
 }
@@ -281,6 +285,7 @@ impl Modal {
                         | MenuKind::BluetoothDevice
                         | MenuKind::SetupPause
                         | MenuKind::UpdateSystem
+                        | MenuKind::FollowBranch
                         | MenuKind::Restart
                 )
             }
@@ -311,6 +316,8 @@ pub enum MenuKind {
     SetupPause,
     /// Confirm starting a system update from grown-up settings.
     UpdateSystem,
+    /// Confirm switching Sekka's tracking branch and updating.
+    FollowBranch,
     /// Confirm restarting the computer to finish a prepared system update.
     Restart,
     /// A game is taking a long time to start: stop it, or keep waiting.
@@ -857,11 +864,18 @@ impl Chanoma {
         }
         if matches!(
             self.screen,
-            Screen::GrownUps | Screen::Pairing | Screen::SetUpPad | Screen::Folders | Screen::Updating
+            Screen::GrownUps
+                | Screen::Pairing
+                | Screen::SetUpPad
+                | Screen::Folders
+                | Screen::Updating
+                | Screen::UpdateBranchInput
         ) && !self.updating()
         {
             self.picker = None;
             self.updates.job = None;
+            self.updates.branch_input = None;
+            self.updates.pending_branch = None;
             self.leave_grownups(cx);
             self.go(Screen::Home, cx);
         }
@@ -1193,7 +1207,9 @@ impl Chanoma {
             Button::R1 => Some(Input::Next),
             Button::North => Some(Input::Alt),
             // Searching, the left face button takes a letter back.
-            Button::West if matches!(self.screen, Screen::Search | Screen::Reset) => Some(Input::Erase),
+            Button::West if matches!(self.screen, Screen::Search | Screen::Reset | Screen::UpdateBranchInput) => {
+                Some(Input::Erase)
+            }
             _ => None,
         }
     }
@@ -1209,7 +1225,7 @@ impl Chanoma {
         let i = match i {
             _ if matches!(self.modal, Some(Modal::Pin { .. })) => i,
             // Searching, Backspace takes a letter back and the space bar types.
-            _ if matches!(self.screen, Screen::Search | Screen::Reset) => i,
+            _ if matches!(self.screen, Screen::Search | Screen::Reset | Screen::UpdateBranchInput) => i,
             Input::Erase => Input::Back,
             Input::Space => Input::Ok,
             _ => i,
@@ -1253,6 +1269,7 @@ impl Chanoma {
             Screen::Search => self.search_input(i, cx),
             Screen::Reset => self.reset_input(i, cx),
             Screen::Updating => self.updating_input(i, cx),
+            Screen::UpdateBranchInput => self.branch_input(i, cx),
             // The settings can't be read: the one way on is a grown-up's
             // sign-in (on the TV account, from their own account instead).
             Screen::Problem(..) if self.unreadable => {
@@ -1289,8 +1306,9 @@ impl Chanoma {
                     self.go(Screen::Home, cx);
                 }
             }
-            Screen::GrownUps | Screen::Folders => {
+            Screen::GrownUps | Screen::Folders | Screen::UpdateBranchInput => {
                 self.picker = None;
+                self.updates.branch_input = None;
                 self.leave_grownups(cx);
                 self.go(Screen::Home, cx);
             }
@@ -1366,6 +1384,10 @@ impl Chanoma {
             }
             MenuKind::UpdateSystem => Menu::new("Update the system?", &["Update now", "Cancel"])
                 .with_subtitle("Downloads and applies system updates. Nothing restarts on its own."),
+            MenuKind::FollowBranch => {
+                let (title, subtitle, items) = self.follow_branch_menu();
+                Menu::new(title, &items).with_subtitle(subtitle)
+            }
             // Not now comes first so an extra tap never reboots the TV unexpectedly.
             MenuKind::Restart => Menu::new("Restart the computer?", &["Not now", "Restart now"])
                 .with_subtitle("Finishes applying the prepared system update"),
@@ -1447,6 +1469,7 @@ impl Chanoma {
                 | MenuKind::BluetoothDevice
                 | MenuKind::SetupPause
                 | MenuKind::UpdateSystem
+                | MenuKind::FollowBranch
                 | MenuKind::Restart
         ) && !self.is_grownup()
         {
@@ -1487,6 +1510,14 @@ impl Chanoma {
                 self.start_system_update(cx);
             }
             (MenuKind::UpdateSystem, _) => {
+                self.close_modal(cx);
+            }
+            (MenuKind::FollowBranch, 1) => {
+                self.close_modal(cx);
+                self.follow_branch_confirmed(cx);
+            }
+            (MenuKind::FollowBranch, _) => {
+                self.updates.pending_branch = None;
                 self.close_modal(cx);
             }
             (MenuKind::Restart, 1) => {
@@ -1876,6 +1907,7 @@ impl Chanoma {
             }
             (Target::Key(k), false) if self.screen == Screen::Search => self.search_click_key(k, cx),
             (Target::Key(k), false) if self.screen == Screen::Reset => self.reset_click_key(k, cx),
+            (Target::Key(k), false) if self.screen == Screen::UpdateBranchInput => self.branch_click_key(k, cx),
             (Target::Key(k), false) => self.keyboard_click(k, cx),
         }
     }
@@ -2047,6 +2079,7 @@ impl Chanoma {
                 self.search_keyboard().map(Overlay::Keyboard)
             }
             None if self.screen == Screen::Reset => self.reset_keyboard().map(Overlay::Keyboard),
+            None if self.screen == Screen::UpdateBranchInput => self.branch_keyboard().map(Overlay::Keyboard),
             None if self.bar_until.is_some() => Some(Overlay::Top(self.top_bar())),
             None => self.toast.as_ref().map(|(t, n, _)| Overlay::Toast(t.clone(), *n)),
         }
@@ -2246,6 +2279,11 @@ impl Chanoma {
                 let mut ch = self.chrome_titled(self.updating_hints());
                 ch.banner = None;
                 self.stage(self.scene(View::Message(m), Some(ch)))
+            }
+            Screen::UpdateBranchInput => {
+                let mut ch = self.chrome_titled(Vec::new());
+                ch.banner = None;
+                self.stage(self.scene(View::SignIn(self.branch_input_view()), Some(ch)))
             }
             Screen::Problem(title, body) => {
                 // Settings that can't be read: the way on is to sign in,
@@ -2628,6 +2666,7 @@ impl Chanoma {
             }
             Msg::AskPage => self.ask_page(cx),
             Msg::UpdateChecked(generation, result) => self.update_checked(generation, result),
+            Msg::UpdateBranches(generation, result) => self.update_branches_loaded(generation, result),
             Msg::UpdateEvent(id, event) => self.update_event(id, event, cx),
             Msg::RebootDone(result) => self.reboot_done(result, cx),
             Msg::Activate => cx.activate(self.window),

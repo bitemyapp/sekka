@@ -10,7 +10,8 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use yukimi_config::lock::{FlakeLock, Input, Movement};
-use yukimi_config::sekka;
+use yukimi_config::sekka::{self, Track};
+use yukimi_config::{branch, edit};
 use yukimi_system::channels;
 use yukimi_system::completion::{self, Action, Completion};
 use yukimi_system::log::Progress;
@@ -35,6 +36,12 @@ const ACTION_DIRS: [&str; 3] =
 pub const STALE_AFTER: i64 = 10 * 60;
 /// How often live progress snapshots are sent to the UI.
 const PROGRESS_EVERY: Duration = Duration::from_millis(150);
+
+/// Whether `name` is a valid plain Sekka branch name (rejecting `refs/…` such
+/// as `refs/pull/…`, matching `aizome-chanoma-update`).
+pub fn valid_sekka_branch(name: &str) -> bool {
+    branch::valid(name) && !name.starts_with("refs/")
+}
 
 /// What kind of system configuration Chanoma will update.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -64,10 +71,17 @@ impl SourceKind {
 
     pub fn subject(&self) -> String {
         match self {
-            SourceKind::Sekka { .. } => "sekka".into(),
+            SourceKind::Sekka { branch, .. } => format!("sekka:{branch}"),
             SourceKind::Flake { dir, .. } => dir.clone(),
             SourceKind::Channels { .. } => "channels".into(),
             SourceKind::Unavailable(_) => String::new(),
+        }
+    }
+
+    pub fn sekka_branch(&self) -> Option<&str> {
+        match self {
+            SourceKind::Sekka { branch, .. } => Some(branch.as_str()),
+            _ => None,
         }
     }
 }
@@ -182,7 +196,8 @@ pub enum UpdateEvent {
 pub trait Backend: Send + Sync {
     fn inspect(&self) -> StatusSnapshot;
     fn check(&self, cache_dir: &Path) -> Result<CheckSummary, String>;
-    fn run_update(&self, stop: nix::Stop, send: Box<dyn Fn(UpdateEvent) + Send>);
+    fn branches(&self) -> Result<Vec<String>, String>;
+    fn run_update(&self, branch: Option<String>, stop: nix::Stop, send: Box<dyn Fn(UpdateEvent) + Send>);
     fn reboot(&self) -> Result<(), String>;
 }
 
@@ -217,7 +232,17 @@ impl Backend for SystemBackend {
         Ok(summary)
     }
 
-    fn run_update(&self, stop: nix::Stop, send: Box<dyn Fn(UpdateEvent) + Send>) {
+    fn branches(&self) -> Result<Vec<String>, String> {
+        fetch_sekka_branches()
+    }
+
+    fn run_update(&self, branch: Option<String>, stop: nix::Stop, send: Box<dyn Fn(UpdateEvent) + Send>) {
+        if let Some(target) = &branch
+            && !valid_sekka_branch(target)
+        {
+            send(UpdateEvent::Done(Err(format!("Not a valid Sekka branch name: {target:?}"))));
+            return;
+        }
         let helper = match find_chanoma_helper() {
             Ok(path) => path,
             Err(why) => {
@@ -230,6 +255,9 @@ impl Backend for SystemBackend {
             return;
         }
         let mut command = pkexec_command(&helper);
+        if let Some(target) = &branch {
+            command.arg("follow").arg(target);
+        }
         // Never send SIGTERM to root pkexec/helper; closing stdin requests
         // clean cancellation before commit.
         stop.signal(false);
@@ -329,9 +357,22 @@ fn inspect_source(setup: &Setup) -> SourceKind {
             if sekka::supported(&flake_text) {
                 let sekka_input = inputs.iter().find(|i| i.name == "sekka");
                 let migrating = sekka_input.is_none();
-                let branch = sekka_input
-                    .and_then(|i| i.original.as_ref().or(i.locked.as_ref()))
-                    .and_then(|s| s.reference.clone())
+                let branch = edit::string_value(&flake_text, &["inputs", "sekka", "url"])
+                    .ok()
+                    .flatten()
+                    .and_then(|url| sekka::track(&url))
+                    .map(|track| match track {
+                        Track::Nightly => "nightly".to_owned(),
+                        Track::Early => "main".to_owned(),
+                        Track::Branch(Some(b)) => b.strip_prefix("refs/heads/").unwrap_or(&b).to_owned(),
+                        Track::Branch(None) => "main".to_owned(),
+                        Track::Pinned(rev) => rev[..rev.len().min(7)].to_owned(),
+                    })
+                    .or_else(|| {
+                        sekka_input
+                            .and_then(|i| i.original.as_ref().or(i.locked.as_ref()))
+                            .and_then(|s| s.reference.clone())
+                    })
                     .unwrap_or_else(|| "nightly".into());
                 return SourceKind::Sekka { branch, migrating };
             }
@@ -347,6 +388,43 @@ fn read_flake_inputs(dir: &Path) -> Vec<Input> {
         .and_then(|text| FlakeLock::parse(&text).ok())
         .map(|lock| lock.inputs())
         .unwrap_or_default()
+}
+
+/// Fetch maintainer branches on `bitemyapp/sekka` from GitHub (up to 3 pages
+/// of 100 branches, stopping early on the last page).
+fn fetch_sekka_branches() -> Result<Vec<String>, String> {
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(15)))
+        .user_agent(concat!("chanoma/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .into();
+    let mut names = Vec::new();
+    for page in 1..=3u32 {
+        let url = format!("https://api.github.com/repos/bitemyapp/sekka/branches?per_page=100&page={page}");
+        let response = agent.get(&url).header("Accept", "application/vnd.github+json").call().map_err(|e| match e {
+            ureq::Error::StatusCode(403 | 429) => "GitHub's hourly limit of 60 checks was reached".to_owned(),
+            ureq::Error::StatusCode(code) => format!("api.github.com answered with HTTP {code}"),
+            other => format!("Couldn't reach api.github.com: {other}"),
+        })?;
+        let text = response.into_body().read_to_string().map_err(|e| e.to_string())?;
+        let body: serde_json::Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+        let Some(entries) = body.as_array() else {
+            return Err("GitHub's branch list couldn't be read".into());
+        };
+        for item in entries {
+            if let Some(name) = item["name"].as_str()
+                && valid_sekka_branch(name)
+            {
+                names.push(name.to_owned());
+            }
+        }
+        if entries.len() < 100 {
+            break;
+        }
+    }
+    names.sort();
+    names.dedup();
+    Ok(names)
 }
 
 fn check_setup(setup: &Setup, of: &str, cache_dir: &Path) -> Result<CheckSummary, String> {

@@ -252,7 +252,7 @@ with subtest("the TV account can authorize only Chanoma's scoped system update a
     helper = m.group(1).strip()
     assert helper.startswith("/nix/store/") and helper.endswith("/libexec/aizome-chanoma-update"), helper
     machine.succeed(f"test -x {shlex.quote(helper)}")
-    # Active local TV kiosk session is authorized for Chanoma's zero-arg
+    # Active local TV kiosk session is authorized for Chanoma's scoped
     # update action, and NEVER for admin actions like TV account management
     # or full Yukimi change-system.
     chanoma_pid = machine.succeed("pgrep -u tv -f aizome-chanoma | head -n1").strip()
@@ -262,10 +262,15 @@ with subtest("the TV account can authorize only Chanoma's scoped system update a
     # Non-session processes running as tv (e.g. background/inactive) are NOT
     # auto-authorized by polkit.
     machine.fail("runuser -u tv -- sh -c 'pkcheck -a org.aizome.Chanoma.update-system -p $$'")
-    # The helper itself refuses non-root execution and all untrusted arguments.
+    # The helper itself refuses non-root execution, unknown flags, and
+    # invalid/untrusted branch targets (such as GitHub refs/pull/... refs).
     machine.fail(f"runuser -u tv -- {shlex.quote(helper)}")
     machine.fail(f"{shlex.quote(helper)} --packages htop")
     machine.fail(f"{shlex.quote(helper)} --follow sekka=main")
+    machine.fail(f"{shlex.quote(helper)} follow refs/pull/1/head")
+    machine.fail(f"{shlex.quote(helper)} follow -bad")
+    machine.fail(f"{shlex.quote(helper)} follow a..b")
+    machine.fail(f"{shlex.quote(helper)} follow main extra")
 
 with subtest("the controller sets Chanoma up, and it's kids' mode"):
     pad("tap south")
