@@ -294,7 +294,12 @@ exposes player LEDs (`hid-nintendo` Switch Pro / 8BitDo Switch mode
 background thread (using a udev rule granting non-root write access to
 gamepad player LEDs) alongside non-blocking battery sysfs reads so
 Bluetooth `HIDP GET_REPORT` timeouts never delay controller detection or
-stall input. During button remapping, a circular 6-second idle countdown
+stall input. Both HID drivers use `player-N` names. The four green
+Nintendo lights fill in order and the five white DualSense lights use
+Sony's patterns. Nintendo's blue `player-5` belongs to the Home button
+and Chanoma leaves it alone.
+
+During button remapping, a circular 6-second idle countdown
 pauses raw capture and opens a controller-navigable modal to cancel, skip,
 or keep waiting so a user is never trapped without a keyboard or mouse.
 

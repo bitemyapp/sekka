@@ -398,32 +398,30 @@ pub fn battery_of(path: &Path) -> Option<(u8, bool)> {
 /// lock, mute, etc.).
 fn player_led_brightness(name: &str, slot: usize) -> Option<u8> {
     let lower = name.to_ascii_lowercase();
-    // hid-nintendo (Switch Pro, Joy-Con, 8BitDo Switch mode): *:player1..4
-    if let Some(rest) = lower.rsplit_once(":player").map(|(_, r)| r) {
-        if let Ok(n) = rest.parse::<usize>()
-            && (1..=4).contains(&n)
-        {
-            return Some(u8::from(n <= (slot + 1).min(4)));
-        }
-        // hid-playstation (DualSense): *:player-1..5
-        if let Some(num) = rest.strip_prefix('-')
-            && let Ok(n) = num.parse::<usize>()
-            && (1..=5).contains(&n)
-        {
-            let on = match slot {
-                0 => n == 3,
-                1 => n == 2 || n == 4,
-                2 => n == 1 || n == 3 || n == 5,
-                _ => n == 1 || n == 2 || n == 4 || n == 5,
-            };
-            return Some(u8::from(on));
-        }
-    }
     // USB xpad (Xbox 360 / 8BitDo USB X-Input): xpadN (2=P1, 3=P2, 4=P3, 5=P4)
     if lower.starts_with("xpad") && !lower.contains(':') {
         return Some((2 + slot.min(3)) as u8);
     }
-    None
+    // Both HID drivers use player-N. Nintendo's four player lights are
+    // green. Its blue player-5 is the Home button and must be left alone.
+    let (group, suffix) = lower.rsplit_once(":player")?;
+    let hyphenated = suffix.strip_prefix('-');
+    let n = hyphenated.unwrap_or(suffix).parse::<usize>().ok()?;
+    if hyphenated.is_none() || group.ends_with(":green") {
+        // Also accept the older unhyphenated player1..4 names.
+        return (1..=4).contains(&n).then_some(u8::from(n <= slot.min(3) + 1));
+    }
+    if !group.ends_with(":white") || !(1..=5).contains(&n) {
+        return None;
+    }
+    // DualSense has five white player lights.
+    let on = match slot {
+        0 => n == 3,
+        1 => n == 2 || n == 4,
+        2 => n == 1 || n == 3 || n == 5,
+        _ => n == 1 || n == 2 || n == 4 || n == 5,
+    };
+    Some(u8::from(on))
 }
 
 /// Desired RGB lightbar values (0..=255) for `slot` (`hid-playstation`).
@@ -503,23 +501,46 @@ mod tests {
     }
 
     #[test]
-    fn player_leds_match_nintendo_playstation_and_xpad_patterns() {
-        // hid-nintendo (Switch Pro / 8BitDo Switch mode): lights LEDs 1..=player
+    fn switch_pro_player_leds_light_in_order() {
+        let patterns = [[1, 0, 0, 0], [1, 1, 0, 0], [1, 1, 1, 0], [1, 1, 1, 1]];
+        for (slot, expected) in patterns.into_iter().enumerate() {
+            let lights =
+                [1, 2, 3, 4].map(|n| player_led_brightness(&format!("0005:057E:2009.0001:green:player-{n}"), slot));
+            assert_eq!(lights, expected.map(Some), "player {}", slot + 1);
+        }
+    }
+
+    #[test]
+    fn switch_pro_home_light_is_never_a_player_indicator() {
+        for slot in 0..4 {
+            // Even writing zero would turn off a Home light set by another app.
+            assert_eq!(player_led_brightness("0005:057E:2009.0001:blue:player-5", slot), None);
+        }
+    }
+
+    #[test]
+    fn dualsense_keeps_its_five_light_patterns() {
+        let patterns = [[0, 0, 1, 0, 0], [0, 1, 0, 1, 0], [1, 0, 1, 0, 1], [1, 1, 0, 1, 1]];
+        for (slot, expected) in patterns.into_iter().enumerate() {
+            let lights =
+                [1, 2, 3, 4, 5].map(|n| player_led_brightness(&format!("0005:054C:0CE6.0002:white:player-{n}"), slot));
+            assert_eq!(lights, expected.map(Some), "player {}", slot + 1);
+        }
+    }
+
+    #[test]
+    fn legacy_player_names_and_xpad_leds_keep_their_patterns() {
         assert_eq!(player_led_brightness("0005:057E:2009.0001:blue:player1", 0), Some(1));
         assert_eq!(player_led_brightness("0005:057E:2009.0001:blue:player2", 0), Some(0));
-        assert_eq!(player_led_brightness("0005:057E:2009.0001:blue:player1", 1), Some(1));
         assert_eq!(player_led_brightness("0005:057E:2009.0001:blue:player2", 1), Some(1));
-        assert_eq!(player_led_brightness("0005:057E:2009.0001:blue:player3", 1), Some(0));
-        // hid-playstation DualSense: P1 = [3], P2 = [2, 4]
-        assert_eq!(player_led_brightness("0005:054C:0CE6.0002:white:player-3", 0), Some(1));
-        assert_eq!(player_led_brightness("0005:054C:0CE6.0002:white:player-2", 0), Some(0));
-        assert_eq!(player_led_brightness("0005:054C:0CE6.0002:white:player-2", 1), Some(1));
-        assert_eq!(player_led_brightness("0005:054C:0CE6.0002:white:player-4", 1), Some(1));
-        assert_eq!(player_led_brightness("0005:054C:0CE6.0002:white:player-3", 1), Some(0));
         // xpad: 2=P1, 3=P2
         assert_eq!(player_led_brightness("xpad0", 0), Some(2));
         assert_eq!(player_led_brightness("xpad1", 1), Some(3));
         // Unrelated LEDs ignored
         assert_eq!(player_led_brightness("input1::capslock", 0), None);
+        assert_eq!(player_led_brightness("input1:green:player-5", 3), None);
+        assert_eq!(player_led_brightness("input1:white:player-0", 0), None);
+        assert_eq!(player_led_brightness("input1:amber:player-1", 0), None);
+        assert_eq!(player_led_brightness("input1:green:player-two", 0), None);
     }
 }
