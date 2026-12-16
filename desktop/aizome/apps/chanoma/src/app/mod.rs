@@ -151,10 +151,13 @@ pub enum Msg {
     /// The desktop's media controls (a media key) ask something of the film.
     Mpris(aizome_mpris::Action),
     Bluetooth(u64),
-    /// BlueZ's answer to switching the pairing screen's adapter on.
-    SwitchedOn(u64, Result<(), String>),
-    /// BlueZ's answer to looking for controllers with it.
-    Searching(u64, Result<(), String>),
+    /// Which pairing list was on screen when the pointer went down.
+    PairingClick {
+        session: u64,
+        revision: u64,
+        modal: bool,
+        target: Target,
+    },
     /// BlueZ's answer to pairing, connecting, disconnecting or forgetting a device.
     BluetoothDone(u64, String, grownups::PairOp, Result<(), String>),
     /// Passive couch-TV Bluetooth watcher noticed a state change.
@@ -1774,6 +1777,7 @@ impl Chanoma {
                 self.want_art(cx);
             }
             (Target::Item(i), false) if self.screen == Screen::Folders => self.picker_click(None, Some(i), cx),
+            (Target::Item(i), false) if self.screen == Screen::Pairing => self.pairing_click(i, cx),
             (Target::Tile(row, col), false) => {
                 self.focus = Focus { row, col };
                 self.remember_home_focus();
@@ -1782,15 +1786,11 @@ impl Chanoma {
             (Target::Item(i), false) => {
                 match self.screen {
                     Screen::Games | Screen::Episodes(_) | Screen::Search => self.focus.col = i,
-                    Screen::GrownUps | Screen::Pairing => self.focus = Focus { row: i, col: 1 },
+                    Screen::GrownUps => self.focus = Focus { row: i, col: 1 },
                     _ => self.focus.row = i,
                 }
                 if self.screen == Screen::GrownUps {
                     self.grownups.set_focus(self.focus);
-                } else if self.screen == Screen::Pairing
-                    && let Some(p) = &mut self.pairing
-                {
-                    p.row = i;
                 }
                 self.input(Input::Ok, cx);
             }
@@ -2014,11 +2014,17 @@ impl Chanoma {
     }
 
     fn stage(&self, scene: Scene) -> Element<Msg> {
+        let pairing = self.pairing.as_ref().map(|p| (self.pairing_session, p.revision, self.modal.is_some()));
         canvas(scene, |c, b, s: &Scene, theme| s.paint(c, b, theme))
             .parts(|s: &Scene, size| s.parts(size))
-            .on_event(|e, size, s: &Scene| match e {
-                WEvent::Key(k) => Chanoma::key(k).map(Msg::Input),
-                WEvent::PointerDown { pos, .. } => s.hit(size, *pos).map(Msg::Click),
+            .on_event(move |e, size, s: &Scene| match e {
+                WEvent::Key(k) => Chanoma::key(k)
+                    .filter(|i| !(pairing.is_some() && k.repeat && matches!(i, Input::Ok | Input::Space)))
+                    .map(Msg::Input),
+                WEvent::PointerDown { pos, .. } => s.hit(size, *pos).map(|target| match pairing {
+                    Some((session, revision, modal)) => Msg::PairingClick { session, revision, modal, target },
+                    None => Msg::Click(target),
+                }),
                 // Over a game or a film: the bar comes down.
                 WEvent::PointerMove { pos, .. } if s.view == View::Clear => {
                     Some(Msg::Moved { in_bar: ui::in_top_bar(size, *pos) })
@@ -2161,7 +2167,8 @@ impl Chanoma {
             }
             Screen::Pairing => {
                 let p = self.pairing_page();
-                self.stage(self.scene(View::Settings(p), Some(self.chrome_titled(self.pairing_hints()))))
+                let hints = self.pairing_hints(&p);
+                self.stage(self.scene(View::Settings(p), Some(self.chrome_titled(hints))))
             }
             Screen::SetUpPad => {
                 let m = self.setup_message();
@@ -2396,12 +2403,32 @@ impl Chanoma {
     /// couldn't be saved while it did.
     fn handle(&mut self, msg: Msg, cx: &mut Cx<Msg>) {
         match msg {
-            Msg::Pad(e) => self.pad(e, cx),
+            Msg::Pad(e) => {
+                let changed =
+                    matches!(&e, PadEvent::Connected(_) | PadEvent::Disconnected { .. } | PadEvent::Battery { .. });
+                self.pad(e, cx);
+                if changed && let Some(p) = &self.pairing {
+                    self.refresh_pairing_rows(&p.bt.snapshot());
+                }
+            }
             Msg::Input(i) => {
                 self.family = Family::Keyboard;
                 self.input(i, cx);
             }
-            Msg::Click(t) => self.click(t, cx),
+            Msg::Click(t) => {
+                if self.pairing.is_none() {
+                    self.click(t, cx);
+                }
+            }
+            Msg::PairingClick { session, revision, modal, target } => {
+                // A menu item and a device row can have the same index.
+                if session == self.pairing_session
+                    && self.modal.is_some() == modal
+                    && self.pairing.as_ref().is_some_and(|p| p.revision == revision)
+                {
+                    self.click(target, cx);
+                }
+            }
             Msg::Moved { in_bar } => self.pointer_moved(in_bar, cx),
             Msg::Left => {
                 if self.screen == Screen::Watching && self.bar_until.take().is_some() {
@@ -2475,9 +2502,7 @@ impl Chanoma {
             Msg::Film(e) => self.film_event(e, cx),
             Msg::CueTick => self.schedule_cues(cx),
             Msg::Mpris(a) => self.on_mpris(a, cx),
-            Msg::Bluetooth(session) => self.bluetooth_changed(session, cx),
-            Msg::SwitchedOn(session, r) => self.switched_on(session, r),
-            Msg::Searching(session, r) => self.searching(session, r),
+            Msg::Bluetooth(session) => self.bluetooth_changed(session),
             Msg::BluetoothDone(session, device, op, r) => self.bluetooth_done(session, device, op, r, cx),
             Msg::BtWatch => self.bt_watch_tick(),
             Msg::SetupTick(session) => self.setup_tick(Some(session), cx),

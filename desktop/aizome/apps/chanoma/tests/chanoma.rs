@@ -1509,7 +1509,9 @@ fn idle_relock_ends_controller_pairing_and_discards_its_replies() {
 mod bluez {
     use std::io::{BufRead, BufReader};
     use std::process::{Child, Command, Stdio};
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
+    use std::task::{Context, Poll, Waker};
 
     pub const ADAPTER: &str = "/org/bluez/hci0";
 
@@ -1564,6 +1566,52 @@ mod bluez {
         }
     }
 
+    /// Give only this test a private system bus. The parent keeps it alive.
+    pub fn private_bus(tag: &str) -> Option<String> {
+        const MARK: &str = "CHANOMA_TEST_BLUEZ_CASE";
+        if std::env::var(MARK).as_deref() == Ok(tag) {
+            return Some(std::env::var("DBUS_SYSTEM_BUS_ADDRESS").unwrap());
+        }
+        let bus = TestBus::start(tag)?;
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
+            .env("DBUS_SYSTEM_BUS_ADDRESS", &bus.address)
+            .env(MARK, tag)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        None
+    }
+
+    /// Hold a single reply until the test releases it. Other D-Bus requests
+    /// can still arrive, as they do while BlueZ waits for the radio.
+    #[derive(Default)]
+    pub enum Reply {
+        #[default]
+        Ready,
+        Hold,
+        Waiting(Waker),
+    }
+
+    impl Reply {
+        fn poll(&mut self, cx: &Context<'_>) -> Poll<()> {
+            if matches!(self, Self::Ready) {
+                return Poll::Ready(());
+            }
+            *self = Self::Waiting(cx.waker().clone());
+            Poll::Pending
+        }
+
+        pub fn waiting(&self) -> bool {
+            matches!(self, Self::Waiting(_))
+        }
+
+        pub fn release(&mut self) {
+            let Self::Waiting(waker) = std::mem::take(self) else { panic!("no reply pending") };
+            waker.wake();
+        }
+    }
+
     /// What the adapter and agent manager were asked.
     #[derive(Default)]
     pub struct Asked {
@@ -1571,13 +1619,20 @@ mod bluez {
         /// Searches refused because it was off.
         pub refused: u32,
         pub looking: bool,
+        pub delay_discovering_signal: bool,
         pub stop_count: u32,
+        pub stops: Reply,
+        pub overlapping_starts: u32,
         pub removed: Vec<String>,
         pub agent: Option<(String, zbus::zvariant::OwnedObjectPath, String)>,
+        pub registration: Reply,
+        pub refuse_registration: bool,
+        pub registrations: u32,
         pub default_agent: bool,
         pub trusted_before_pair: bool,
         pub paused_before_pair: bool,
         pub confirmed_via_agent: bool,
+        pub services: Reply,
         pub connects: Vec<String>,
     }
 
@@ -1587,14 +1642,21 @@ mod bluez {
 
     #[zbus::interface(name = "org.bluez.AgentManager1")]
     impl AgentManager {
-        fn register_agent(
+        async fn register_agent(
             &self,
             agent: zbus::zvariant::OwnedObjectPath,
             capability: String,
             #[zbus(header)] header: zbus::message::Header<'_>,
-        ) {
+        ) -> Result<(), Error> {
+            std::future::poll_fn(|cx| self.asked.lock().unwrap().registration.poll(cx)).await;
+            let mut asked = self.asked.lock().unwrap();
+            asked.registrations += 1;
+            if asked.refuse_registration {
+                return Err(Error::NotReady("Agent manager not ready".into()));
+            }
             let sender = header.sender().map(|s| s.to_string()).unwrap_or_default();
-            self.asked.lock().unwrap().agent = Some((sender, agent, capability));
+            asked.agent = Some((sender, agent, capability));
+            Ok(())
         }
         fn request_default_agent(&self, _agent: zbus::zvariant::OwnedObjectPath) {
             self.asked.lock().unwrap().default_agent = true;
@@ -1614,6 +1676,7 @@ mod bluez {
     #[zbus(prefix = "org.bluez.Error")]
     pub enum Error {
         NotReady(String),
+        InProgress(String),
         AuthenticationRejected(String),
     }
 
@@ -1658,12 +1721,20 @@ mod bluez {
                     asked.refused += 1;
                     return Err(Error::NotReady("Resource Not Ready".into()));
                 }
+                if asked.looking {
+                    asked.overlapping_starts += 1;
+                    return Err(Error::InProgress("Already discovering".into()));
+                }
                 asked.looking = true;
+                if asked.delay_discovering_signal {
+                    return Ok(());
+                }
             }
             let _ = self.discovering_changed(&emitter).await;
             Ok(())
         }
         async fn stop_discovery(&self, #[zbus(signal_emitter)] emitter: zbus::object_server::SignalEmitter<'_>) {
+            std::future::poll_fn(|cx| self.asked.lock().unwrap().stops.poll(cx)).await;
             {
                 let mut asked = self.asked.lock().unwrap();
                 asked.looking = false;
@@ -1686,7 +1757,7 @@ mod bluez {
         pub name: String,
         pub icon: String,
         pub class: u32,
-        pub paired: bool,
+        pub paired: AtomicBool,
         pub trusted: bool,
         pub connected: bool,
         pub asked: Arc<Mutex<Asked>>,
@@ -1720,7 +1791,7 @@ mod bluez {
         }
         #[zbus(property)]
         fn paired(&self) -> bool {
-            self.paired
+            self.paired.load(Ordering::SeqCst)
         }
         #[zbus(property)]
         fn trusted(&self) -> bool {
@@ -1734,8 +1805,17 @@ mod bluez {
         fn connected(&self) -> bool {
             self.connected
         }
+        #[zbus(property)]
+        async fn services_resolved(&self) -> bool {
+            if self.paired() {
+                std::future::poll_fn(|cx| self.asked.lock().unwrap().services.poll(cx)).await;
+            }
+            true
+        }
+        // The agent asks for the device's Alias during Pair, so keep the
+        // device readable for the duration of the call.
         async fn pair(
-            &mut self,
+            &self,
             #[zbus(connection)] conn: &zbus::Connection,
             #[zbus(header)] header: zbus::message::Header<'_>,
             #[zbus(signal_emitter)] emitter: zbus::object_server::SignalEmitter<'_>,
@@ -1763,7 +1843,7 @@ mod bluez {
                 return Err(Error::AuthenticationRejected("rejected".into()));
             }
             self.asked.lock().unwrap().confirmed_via_agent = true;
-            self.paired = true;
+            self.paired.store(true, Ordering::SeqCst);
             let _ = self.paired_changed(&emitter).await;
             Ok(())
         }
@@ -1826,7 +1906,7 @@ mod bluez {
                         name: name.into(),
                         icon: icon.into(),
                         class,
-                        paired,
+                        paired: paired.into(),
                         trusted: paired,
                         connected: false,
                         asked: asked.clone(),
@@ -1882,34 +1962,218 @@ mod bluez {
     }
 }
 
-/// With Bluetooth off, the pairing screen switches it on and looks for
-/// controllers once it is on. Asked to look while still off, BlueZ refuses,
-/// and the screen said "Looking…" over an adapter that never looked.
-#[test]
-fn pairing_waits_for_bluetooth_to_be_on_before_it_looks() {
-    use aizome_chanoma::app::grownups::Search;
-    // The pairing screen takes the system bus: a bus of the test's own, in a
-    // process of its own, so no other test's environment changes.
-    const MARK: &str = "CHANOMA_TEST_BLUEZ";
-    if std::env::var_os(MARK).is_none() {
-        let Some(bus) = bluez::TestBus::start("pairing-off") else { return };
-        let status = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "pairing_waits_for_bluetooth_to_be_on_before_it_looks", "--nocapture"])
-            .env("DBUS_SYSTEM_BUS_ADDRESS", &bus.address)
-            .env(MARK, "1")
-            .status()
-            .unwrap();
-        assert!(status.success());
-        return;
-    }
-    let (fake, asked) = bluez::serve(&std::env::var("DBUS_SYSTEM_BUS_ADDRESS").unwrap());
-    let (dirs, cores) = household("pairing-off", |_| {});
+fn open_pairing() -> Harness<Chanoma> {
+    let (dirs, cores) = household("pairing", |_| {});
     let mut h = harness(config(dirs, cores, ManualClock::at(2026, 10, 31, 17, 0)));
     into_settings(&mut h);
     to_section(&mut h, 5);
     to_row(&mut h, "Pair a controller…");
     input(&mut h, Input::Ok);
     assert_eq!(h.program().screen, Screen::Pairing);
+    h
+}
+
+fn pairing_shows(a: &Chanoma, label: &str) -> bool {
+    a.pairing_page().rows.iter().any(|r| r.label == label)
+}
+
+fn to_pairing_row(h: &mut Harness<Chanoma>, label: &str) {
+    let rows = h.program().pairing_page().rows;
+    let target = rows.iter().position(|r| r.label == label).unwrap_or_else(|| panic!("missing {label}"));
+    for _ in 0..=rows.len() {
+        let focused = h.program().focus.row;
+        if focused == target {
+            return;
+        }
+        input(h, Input::Dir(if focused < target { Dir::Down } else { Dir::Up }));
+    }
+    panic!("D-pad couldn't reach {label}");
+}
+
+const SN30: &str = "/org/bluez/hci0/dev_E4_17_D8_01_02_03";
+const XBOX: &str = "/org/bluez/hci0/dev_C8_3F_26_AA_BB_CC";
+
+fn nearby_pads(address: &str) -> (zbus::blocking::Connection, Arc<Mutex<bluez::Asked>>) {
+    bluez::serve_with(
+        address,
+        true,
+        vec![
+            (SN30, "E4:17:D8:01:02:03", "8BitDo SN30 Pro", "", 0x002540, false),
+            (XBOX, "C8:3F:26:AA:BB:CC", "Xbox Wireless Controller", "input-gaming", 0x002508, false),
+        ],
+    )
+}
+
+#[test]
+fn pairing_keeps_the_selected_device_when_signal_strength_changes() {
+    let Some(address) = bluez::private_bus("signal") else { return };
+    let (fake, asked) = nearby_pads(&address);
+    let mut h = open_pairing();
+    until(&mut h, |a| pairing_shows(a, "Xbox Wireless Controller"));
+    to_pairing_row(&mut h, "Xbox Wireless Controller");
+
+    // The Xbox moves ahead of the 8BitDo while the user is deciding.
+    bluez::announce_rssi(&fake, XBOX, -25);
+    until(&mut h, |a| {
+        a.pairing_page().rows.iter().find(|r| !r.heading).is_some_and(|r| r.label == "Xbox Wireless Controller")
+    });
+    assert_eq!(h.program().pairing_page().rows[h.program().focus.row].label, "Xbox Wireless Controller");
+    input(&mut h, Input::Ok);
+    until(&mut h, |_| !asked.lock().unwrap().connects.is_empty());
+    assert_eq!(asked.lock().unwrap().connects, [XBOX]);
+}
+
+#[test]
+fn pairing_wont_accept_a_replacement_when_the_selected_controller_vanishes() {
+    let Some(address) = bluez::private_bus("vanish") else { return };
+    let (fake, _) = nearby_pads(&address);
+    let mut h = open_pairing();
+    until(&mut h, |a| pairing_shows(a, "8BitDo SN30 Pro"));
+    to_pairing_row(&mut h, "8BitDo SN30 Pro");
+    fake.object_server().remove::<bluez::Device, _>(SN30).unwrap();
+    until(&mut h, |a| !pairing_shows(a, "8BitDo SN30 Pro") && pairing_shows(a, "Xbox Wireless Controller"));
+    input(&mut h, Input::Ok);
+    assert!(h.program().pairing.as_ref().unwrap().busy.is_none(), "the Xbox needs its own selection");
+}
+
+#[test]
+fn pairing_dpad_can_pass_an_empty_other_devices_section() {
+    let Some(address) = bluez::private_bus("dpad") else { return };
+    let (_fake, _) = nearby_pads(&address);
+    let mut h = open_pairing();
+    until(&mut h, |a| pairing_shows(a, "8BitDo SN30 Pro"));
+    to_pairing_row(&mut h, "Show other Bluetooth devices");
+    input(&mut h, Input::Ok);
+    assert!(pairing_shows(h.program(), "None found yet"));
+    to_pairing_row(&mut h, "Xbox Wireless Controller");
+    to_pairing_row(&mut h, "Look again");
+    to_pairing_row(&mut h, "Show other Bluetooth devices");
+    input(&mut h, Input::Ok);
+    assert!(!pairing_shows(h.program(), "None found yet"));
+}
+
+#[test]
+fn pairing_waits_for_agent_registration_before_offering_controllers() {
+    use aizome_chanoma::app::grownups::Search;
+    let Some(address) = bluez::private_bus("wait-agent") else { return };
+    let (_fake, asked) = nearby_pads(&address);
+    asked.lock().unwrap().registration = bluez::Reply::Hold;
+    let mut h = open_pairing();
+    until(&mut h, |a| {
+        a.pairing.as_ref().unwrap().search == Search::Looking && asked.lock().unwrap().registration.waiting()
+    });
+    assert!(!pairing_shows(h.program(), "8BitDo SN30 Pro"));
+    input(&mut h, Input::Ok);
+    assert!(h.program().pairing.as_ref().unwrap().busy.is_none(), "OK cannot pair without an agent");
+    asked.lock().unwrap().registration.release();
+    until(&mut h, |a| pairing_shows(a, "8BitDo SN30 Pro"));
+    input(&mut h, Input::Ok);
+    until(&mut h, |_| asked.lock().unwrap().confirmed_via_agent);
+    assert_eq!(asked.lock().unwrap().registrations, 1);
+}
+
+#[test]
+fn pairing_pauses_a_scan_even_before_its_discovering_signal_arrives() {
+    let Some(address) = bluez::private_bus("pending-signal") else { return };
+    let (_fake, asked) = nearby_pads(&address);
+    asked.lock().unwrap().delay_discovering_signal = true;
+    let mut h = open_pairing();
+    until(&mut h, |a| pairing_shows(a, "8BitDo SN30 Pro"));
+    assert!(asked.lock().unwrap().looking);
+    input(&mut h, Input::Ok);
+    until(&mut h, |_| asked.lock().unwrap().confirmed_via_agent);
+    assert!(asked.lock().unwrap().paused_before_pair);
+}
+
+#[test]
+fn pairing_can_retry_a_refused_agent_registration() {
+    let Some(address) = bluez::private_bus("retry-agent") else { return };
+    let (_fake, asked) = nearby_pads(&address);
+    asked.lock().unwrap().refuse_registration = true;
+    let mut h = open_pairing();
+    until(&mut h, |a| pairing_shows(a, "Couldn't set up pairing"));
+    assert!(!pairing_shows(h.program(), "8BitDo SN30 Pro"));
+    asked.lock().unwrap().refuse_registration = false;
+    input(&mut h, Input::Ok);
+    until(&mut h, |a| pairing_shows(a, "8BitDo SN30 Pro"));
+    assert_eq!(asked.lock().unwrap().registrations, 2);
+    assert!(asked.lock().unwrap().default_agent);
+}
+
+#[test]
+fn pairing_back_during_service_resolution_prevents_a_late_connect() {
+    let Some(address) = bluez::private_bus("back") else { return };
+    let (fake, asked) = nearby_pads(&address);
+    let mut h = open_pairing();
+    until(&mut h, |a| pairing_shows(a, "8BitDo SN30 Pro"));
+    let owner = asked.lock().unwrap().agent.as_ref().unwrap().0.clone();
+    asked.lock().unwrap().services = bluez::Reply::Hold;
+    input(&mut h, Input::Ok);
+    until(&mut h, |_| asked.lock().unwrap().services.waiting());
+    assert!(asked.lock().unwrap().confirmed_via_agent);
+    assert_eq!(h.program().pairing_page().rows[h.program().focus.row].label, "8BitDo SN30 Pro");
+    input(&mut h, Input::Back);
+    assert_eq!(h.program().screen, Screen::GrownUps);
+    asked.lock().unwrap().services.release();
+
+    // The private connection lives until the worker has finished. Wait for
+    // it to close before asserting that no further operations were issued.
+    let dbus = zbus::blocking::fdo::DBusProxy::new(&fake).unwrap();
+    assert!(eventually(|| !dbus.name_has_owner(owner.as_str().try_into().unwrap()).unwrap()));
+    let a = asked.lock().unwrap();
+    assert!(a.connects.is_empty());
+    assert!(a.removed.is_empty());
+}
+
+/// Exercise a slow StopDiscovery. BlueZ reports InProgress to a second start
+/// from the same client while it is waiting for that stop to finish.
+fn restart_discovery(h: &mut Harness<Chanoma>, asked: &Mutex<bluez::Asked>) {
+    use aizome_chanoma::app::grownups::Search;
+    let stops = asked.lock().unwrap().stop_count;
+    asked.lock().unwrap().stops = bluez::Reply::Hold;
+    input(h, Input::Ok);
+    until(h, |_| asked.lock().unwrap().stops.waiting());
+    assert_eq!(h.program().pairing.as_ref().unwrap().search, Search::Stopping);
+    asked.lock().unwrap().stops.release();
+    until(h, |a| a.pairing.as_ref().unwrap().search == Search::Looking && asked.lock().unwrap().looking);
+    let a = asked.lock().unwrap();
+    assert_eq!(a.stop_count, stops + 1);
+    assert_eq!(a.overlapping_starts, 0);
+}
+
+#[test]
+fn pairing_look_again_waits_for_the_previous_scan_to_stop() {
+    let Some(address) = bluez::private_bus("look-again") else { return };
+    let (_fake, asked) = nearby_pads(&address);
+    let mut h = open_pairing();
+    until(&mut h, |a| pairing_shows(a, "8BitDo SN30 Pro"));
+    to_pairing_row(&mut h, "Look again");
+    restart_discovery(&mut h, &asked);
+    assert_eq!(h.program().pairing_page().rows[h.program().focus.row].label, "Look again");
+}
+
+#[test]
+fn pairing_click_uses_the_device_in_the_displayed_row() {
+    let Some(address) = bluez::private_bus("click") else { return };
+    let (_fake, asked) = nearby_pads(&address);
+    let mut h = open_pairing();
+    until(&mut h, |a| pairing_shows(a, "Xbox Wireless Controller"));
+    // The first pad is focused. Click the second instead.
+    let w = h.window();
+    h.click(w, Point::new(960.0, 405.0));
+    until(&mut h, |_| !asked.lock().unwrap().connects.is_empty());
+    assert_eq!(asked.lock().unwrap().connects, [XBOX]);
+}
+
+/// With Bluetooth off, the pairing screen switches it on and looks for
+/// controllers once it is on. Asked to look while still off, BlueZ refuses,
+/// and the screen said "Looking…" over an adapter that never looked.
+#[test]
+fn pairing_waits_for_bluetooth_to_be_on_before_it_looks() {
+    use aizome_chanoma::app::grownups::Search;
+    let Some(address) = bluez::private_bus("pairing-off") else { return };
+    let (fake, asked) = bluez::serve(&address);
+    let mut h = open_pairing();
     let search = |a: &Chanoma| a.pairing.as_ref().map(|p| p.search);
     let labels = |h: &Harness<Chanoma>| {
         h.program().pairing_page().rows.into_iter().filter(|r| !r.heading).map(|r| r.label).collect::<Vec<_>>()
@@ -1925,55 +2189,35 @@ fn pairing_waits_for_bluetooth_to_be_on_before_it_looks() {
 
     // On: now it looks, and says so.
     bluez::switch_on(&fake);
-    until(&mut h, |a| search(a) == Some(Search::Looking));
+    until(&mut h, |a| search(a) == Some(Search::Looking) && pairing_shows(a, "Looking for controllers…"));
     assert!(asked.lock().unwrap().looking, "the adapter is looking");
     assert_eq!(asked.lock().unwrap().refused, 0);
     assert!(labels(&h).iter().any(|l| l == "Looking for controllers…"), "{:?}", labels(&h));
 }
 
-/// The pairing screen registers a `NoInputNoOutput` agent, surfaces controllers
+/// The pairing screen registers a `KeyboardDisplay` agent, surfaces controllers
 /// even when they advertise a keyboard class (8BitDo), pauses discovery while
 /// pairing, trusts before pairing, auto-confirms via its agent, and can forget
 /// stale paired controllers to pair them fresh.
 #[test]
 fn pairing_registers_agent_pairs_8bitdo_and_forgets_stale_xbox() {
     use aizome_chanoma::app::grownups::Search;
-    const MARK: &str = "CHANOMA_TEST_BLUEZ_PAIR";
-    if std::env::var_os(MARK).is_none() {
-        let Some(bus) = bluez::TestBus::start("pairing-flow") else { return };
-        let status = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "pairing_registers_agent_pairs_8bitdo_and_forgets_stale_xbox", "--nocapture"])
-            .env("DBUS_SYSTEM_BUS_ADDRESS", &bus.address)
-            .env(MARK, "1")
-            .status()
-            .unwrap();
-        assert!(status.success());
-        return;
-    }
-    let sn30 = "/org/bluez/hci0/dev_E4_17_D8_01_02_03";
-    let xbox = "/org/bluez/hci0/dev_C8_3F_26_AA_BB_CC";
+    let Some(address) = bluez::private_bus("pairing-flow") else { return };
     let speaker = "/org/bluez/hci0/dev_11_22_33_44_55_66";
     let (_fake, asked) = bluez::serve_with(
-        &std::env::var("DBUS_SYSTEM_BUS_ADDRESS").unwrap(),
+        &address,
         true,
         vec![
             // 8BitDo SN30 Pro advertising a keyboard class (0x002540) and no icon.
-            (sn30, "E4:17:D8:01:02:03", "8BitDo SN30 Pro", "", 0x002540, false),
+            (SN30, "E4:17:D8:01:02:03", "8BitDo SN30 Pro", "", 0x002540, false),
             // Already-paired Xbox controller with a stale bond.
-            (xbox, "C8:3F:26:AA:BB:CC", "Xbox Wireless Controller", "input-gaming", 0x002508, true),
+            (XBOX, "C8:3F:26:AA:BB:CC", "Xbox Wireless Controller", "input-gaming", 0x002508, true),
             // Unrelated speaker, hidden unless "Show other Bluetooth devices" is on.
             (speaker, "11:22:33:44:55:66", "Living Room Speaker", "audio-speakers", 0x240414, false),
         ],
     );
-    let (dirs, cores) = household("pairing-flow", |_| {});
-    let mut h = harness(config(dirs, cores, ManualClock::at(2026, 10, 31, 17, 0)));
-    into_settings(&mut h);
-    to_section(&mut h, 5);
-    to_row(&mut h, "Pair a controller…");
-    input(&mut h, Input::Ok);
-    assert_eq!(h.program().screen, Screen::Pairing);
-
-    until(&mut h, |a| a.pairing.as_ref().is_some_and(|p| p.search == Search::Looking));
+    let mut h = open_pairing();
+    until(&mut h, |a| pairing_shows(a, "8BitDo SN30 Pro"));
     assert!(eventually(|| asked.lock().unwrap().agent.as_ref().is_some_and(|a| a.2 == "KeyboardDisplay")));
     assert!(asked.lock().unwrap().default_agent);
 
@@ -1982,14 +2226,14 @@ fn pairing_registers_agent_pairs_8bitdo_and_forgets_stale_xbox() {
     assert!(rows(&h).iter().any(|r| r.label == "8BitDo SN30 Pro"));
     assert!(rows(&h).iter().any(|r| r.label == "Xbox Wireless Controller"));
     assert!(!rows(&h).iter().any(|r| r.label == "Living Room Speaker"));
-    let focused = h.program().pairing.as_ref().unwrap().row;
+    let focused = h.program().focus.row;
     assert_eq!(rows(&h)[focused].label, "8BitDo SN30 Pro");
 
     // One press pairs, trusts before Pair, pauses discovery, confirms through the agent, and connects.
     input(&mut h, Input::Ok);
     until(&mut h, |a| {
         a.pairing.as_ref().is_some_and(|p| {
-            p.busy.is_none() && p.bt.snapshot().device(sn30).is_some_and(|d| d.paired && d.trusted && d.connected)
+            p.busy.is_none() && p.bt.snapshot().device(SN30).is_some_and(|d| d.paired && d.trusted && d.connected)
         })
     });
     {
@@ -2003,18 +2247,16 @@ fn pairing_registers_agent_pairs_8bitdo_and_forgets_stale_xbox() {
 
     // Selecting the stale paired Xbox controller opens its menu;
     // 0 = Connect, 1 = Forget and pair again, 2 = Forget controller (trusted paired entry).
-    let xbox_row = rows(&h).iter().position(|r| r.label == "Xbox Wireless Controller").unwrap();
-    h.program_mut().pairing.as_mut().unwrap().row = xbox_row;
+    to_pairing_row(&mut h, "Xbox Wireless Controller");
     input(&mut h, Input::Ok);
     assert!(matches!(h.program().modal, Some(Modal::Menu { kind: MenuKind::BluetoothDevice, .. })));
     input(&mut h, Input::Dir(Dir::Down));
-    input(&mut h, Input::Ok);
-    until(&mut h, |a| a.pairing.as_ref().is_some_and(|p| p.busy.is_none() && p.bt.snapshot().device(xbox).is_none()));
-    assert!(asked.lock().unwrap().removed.iter().any(|r| r == xbox));
+    restart_discovery(&mut h, &asked);
+    until(&mut h, |a| a.pairing.as_ref().is_some_and(|p| p.busy.is_none() && p.bt.snapshot().device(XBOX).is_none()));
+    assert!(asked.lock().unwrap().removed.iter().any(|r| r == XBOX));
 
     // Toggling "Show other Bluetooth devices" reveals the speaker.
-    let show_all_row = rows(&h).iter().position(|r| r.label == "Show other Bluetooth devices").unwrap();
-    h.program_mut().pairing.as_mut().unwrap().row = show_all_row;
+    to_pairing_row(&mut h, "Show other Bluetooth devices");
     input(&mut h, Input::Ok);
     assert!(rows(&h).iter().any(|r| r.label == "Living Room Speaker"));
 

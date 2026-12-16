@@ -29,6 +29,8 @@ struct Shared {
     connect_calls: usize,
     /// If true, `Connect` fails with `org.bluez.Error.Failed`.
     fail_connect: bool,
+    /// Hold a connection reply until the pairing screen has gone away.
+    hold_connect: bool,
 }
 
 struct AgentManager {
@@ -247,9 +249,9 @@ impl Device {
 
     async fn connect(&mut self, #[zbus(signal_emitter)] emitter: SignalEmitter<'_>) -> Result<(), BluezError> {
         let fail = if let Some(shared) = &self.shared {
-            let mut s = shared.lock().unwrap();
-            s.connect_calls += 1;
-            s.fail_connect
+            shared.lock().unwrap().connect_calls += 1;
+            assert!(eventually(|| !shared.lock().unwrap().hold_connect));
+            shared.lock().unwrap().fail_connect
         } else {
             false
         };
@@ -534,4 +536,36 @@ fn pair_controller_removes_half_paired_device_when_connect_fails() {
 
     assert!(bt.pair_controller(SPEAKER).wait().is_err());
     assert!(eventually(|| bt.snapshot().device(SPEAKER).is_none()), "half-paired device should be removed");
+}
+
+#[test]
+fn closing_the_controller_screen_stops_retries_and_preserves_the_bond() {
+    let bus = test_bus!();
+    let (_fake, shared) = serve(&bus);
+    shared.lock().unwrap().fail_connect = true;
+
+    // Leave with Connect in flight, first when pairing and then when
+    // reconnecting the same controller from a new screen.
+    for attempt in 1..=2 {
+        let bt = Bluetooth::with_bus(bus.bus(), Wake::none());
+        assert!(eventually(|| bt.available()));
+        shared.lock().unwrap().hold_connect = true;
+        let task = if attempt == 1 {
+            bt.register_agent(|p| p.responder.accept()).wait().unwrap();
+            bt.pair_controller(SPEAKER)
+        } else {
+            assert!(bt.snapshot().device(SPEAKER).is_some_and(|d| d.paired && d.trusted));
+            bt.connect_controller(SPEAKER)
+        };
+        assert!(eventually(|| shared.lock().unwrap().connect_calls == attempt));
+        drop(bt);
+        shared.lock().unwrap().hold_connect = false;
+        assert_eq!(task.wait(), Err(Error::Cancelled));
+        assert_eq!(shared.lock().unwrap().connect_calls, attempt);
+    }
+
+    shared.lock().unwrap().fail_connect = false;
+    let bt = Bluetooth::with_bus(bus.bus(), Wake::none());
+    assert!(eventually(|| bt.snapshot().device(SPEAKER).is_some_and(|d| d.paired && d.trusted)));
+    bt.connect_controller(SPEAKER).wait().unwrap();
 }

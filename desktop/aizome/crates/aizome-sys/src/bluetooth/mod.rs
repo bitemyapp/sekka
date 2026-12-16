@@ -566,7 +566,8 @@ impl Bluetooth {
             }
             pair(bus, &device)?;
             bus.set(BLUEZ, &device, IFACE_DEVICE, "Trusted", true)?;
-            connect_with_retry(bus, &device, false, &CONNECT_RETRY_DELAYS)
+            // Settings lets the operation finish even after its pane closes.
+            connect_with_retry(bus, &device, &Stop::default(), &CONNECT_RETRY_DELAYS)
         })
     }
 
@@ -577,39 +578,51 @@ impl Bluetooth {
     /// services to resolve, then connect HID/HOGP with retries. If a brand-new
     /// pairing still fails to connect, remove the half-baked bond so the
     /// controller isn't stranded in a "Paired, not connected" state.
+    /// Dropping the pairing screen's Bluetooth handle cancels subsequent
+    /// steps. Use [`Self::cancel_pairing`] for a Pair already sent to BlueZ.
     pub fn pair_controller(&self, device: &str) -> Task<()> {
         let state = self.snapshot();
         let adapter = state.device(device).map(|d| d.adapter.clone()).filter(|a| !a.is_empty());
         let need_pairable = adapter.as_deref().and_then(|a| state.adapter(a)).is_some_and(|a| !a.pairable);
-        let pause = adapter.as_deref().and_then(|a| state.adapter(a)).is_some_and(|a| a.discovering);
         let was_trusted = state.device(device).is_some_and(|d| d.trusted);
         let was_paired = state.device(device).is_some_and(|d| d.paired);
+        let stop = self.stop.clone();
         let device = device.to_owned();
         self.task(move |bus| {
             if let Some(adapter) = &adapter {
                 if need_pairable {
+                    check_active(&stop)?;
                     let _ = bus.set(BLUEZ, adapter, IFACE_ADAPTER, "Pairable", true);
                 }
-                if pause {
-                    let _ = stop_discovery_now(bus, adapter);
-                }
+                // StartDiscovery may have succeeded before the Discovering
+                // signal arrives. Stop this client's scan either way.
+                check_active(&stop)?;
+                let _ = stop_discovery_now(bus, adapter);
             }
             if !was_trusted {
+                check_active(&stop)?;
                 let _ = bus.set(BLUEZ, &device, IFACE_DEVICE, "Trusted", true);
             }
-            if let Err(error) = pair(bus, &device) {
+            if let Err(error) = check_active(&stop).and_then(|()| pair(bus, &device)) {
+                // Also undo provisional trust if the screen closed during
+                // the Trusted write, before Pair could start.
                 if !was_trusted && !bus.get::<bool>(BLUEZ, &device, IFACE_DEVICE, "Paired").unwrap_or(false) {
                     let _ = bus.set(BLUEZ, &device, IFACE_DEVICE, "Trusted", false);
                 }
                 return Err(error);
             }
+            check_active(&stop)?;
             bus.set(BLUEZ, &device, IFACE_DEVICE, "Trusted", true)?;
-            if let Err(error) = connect_with_retry(bus, &device, false, &CONNECT_RETRY_DELAYS) {
+            if let Err(error) = connect_with_retry(bus, &device, &stop, &CONNECT_RETRY_DELAYS) {
+                check_active(&stop)?;
                 if !was_paired
                     && !bus.get::<bool>(BLUEZ, &device, IFACE_DEVICE, "Connected").unwrap_or(false)
                     && let Some(adapter) = &adapter
                     && let Ok(path) = ObjectPath::try_from(device.as_str())
                 {
+                    // The device path can already belong to a new session
+                    // by the time the Connected query returns.
+                    check_active(&stop)?;
                     let _ =
                         bus.call_with::<_, ()>(Opts::ACTION, BLUEZ, adapter, IFACE_ADAPTER, "RemoveDevice", &(path,));
                 }
@@ -641,20 +654,20 @@ impl Bluetooth {
     /// Connect an already-paired controller reliably: pause active discovery,
     /// ensure the device is trusted, and retry once for transient profile
     /// settlement errors (without retrying full HCI page timeouts).
+    /// Dropping the Bluetooth handle stops the retries.
     pub fn connect_controller(&self, device: &str) -> Task<()> {
         let state = self.snapshot();
-        let pause = state
-            .device(device)
-            .and_then(|d| state.adapter(&d.adapter))
-            .filter(|a| a.discovering)
-            .map(|a| a.path.clone());
+        let adapter = state.device(device).map(|d| d.adapter.clone()).filter(|a| !a.is_empty());
         let device = device.to_owned();
+        let stop = self.stop.clone();
         self.task(move |bus| {
-            if let Some(adapter) = &pause {
+            if let Some(adapter) = &adapter {
+                check_active(&stop)?;
                 let _ = stop_discovery_now(bus, adapter);
             }
+            check_active(&stop)?;
             let _ = bus.set(BLUEZ, &device, IFACE_DEVICE, "Trusted", true);
-            connect_with_retry(bus, &device, false, &[Duration::from_millis(600)])
+            connect_with_retry(bus, &device, &stop, &[Duration::from_millis(600)])
         })
     }
 
@@ -748,17 +761,27 @@ fn connect(bus: &Bus, device: &str) -> Result<()> {
     }
 }
 
+/// A task owns a bus connection even after its pairing screen has gone.
+/// Check the handle's lifetime between blocking calls and before mutations.
+fn check_active(stop: &Stop) -> Result<()> {
+    if stop.stopped() { Err(Error::Cancelled) } else { Ok(()) }
+}
+
 /// Wait briefly for BlueZ to finish resolving SDP/GATT services after `Pair()`.
 /// Calling `Connect()` before `ServicesResolved` settles is a common cause of
 /// transient HID `Function not implemented` / `Failed` errors on 8BitDo and
 /// Xbox controllers.
-fn wait_for_services_resolved(bus: &Bus, device: &str) {
+fn wait_for_services_resolved(bus: &Bus, device: &str, stop: &Stop) -> Result<()> {
     for _ in 0..SERVICES_WAIT_STEPS {
-        match bus.get::<bool>(BLUEZ, device, IFACE_DEVICE, "ServicesResolved") {
-            Ok(true) | Err(_) => return,
-            Ok(false) => std::thread::sleep(SERVICES_WAIT_STEP),
+        check_active(stop)?;
+        if !matches!(bus.get::<bool>(BLUEZ, device, IFACE_DEVICE, "ServicesResolved"), Ok(false)) {
+            break;
+        }
+        if stop.wait_timeout(SERVICES_WAIT_STEP) {
+            return Err(Error::Cancelled);
         }
     }
+    Ok(())
 }
 
 /// Whether a BlueZ `Connect()` D-Bus error is a brief settlement hiccup worth
@@ -780,28 +803,22 @@ fn is_transient_connect_error(name: &str, message: &str) -> bool {
 
 /// Connect a device's profiles, retrying transient BlueZ settlement errors.
 ///
-/// Right after `Pair()` (`allow_skip_if_connected == false`), BlueZ often still
-/// reports `Connected == true` from the temporary pairing ACL link even though
-/// the HID/HOGP profile is not open yet; always call `Connect()` in that case
-/// (`AlreadyConnected` is treated as success).
-fn connect_with_retry(bus: &Bus, device: &str, allow_skip_if_connected: bool, delays: &[Duration]) -> Result<()> {
-    if allow_skip_if_connected
-        && bus.get::<bool>(BLUEZ, device, IFACE_DEVICE, "Connected").unwrap_or(false)
-        && bus.get::<bool>(BLUEZ, device, IFACE_DEVICE, "ServicesResolved").unwrap_or(true)
-    {
-        return Ok(());
-    }
-    if !allow_skip_if_connected {
-        wait_for_services_resolved(bus, device);
-    }
+/// Right after `Pair()`, BlueZ can report `Connected == true` for the temporary
+/// ACL link before the HID/HOGP profile opens. Always call `Connect()` in that
+/// case and treat `AlreadyConnected` as success.
+fn connect_with_retry(bus: &Bus, device: &str, stop: &Stop, delays: &[Duration]) -> Result<()> {
+    wait_for_services_resolved(bus, device, stop)?;
     let mut attempt = 0;
     loop {
+        check_active(stop)?;
         match connect(bus, device) {
             Ok(()) => return Ok(()),
             Err(Error::DBus { ref name, ref message })
                 if attempt < delays.len() && is_transient_connect_error(name, message) =>
             {
-                std::thread::sleep(delays[attempt]);
+                if stop.wait_timeout(delays[attempt]) {
+                    return Err(Error::Cancelled);
+                }
                 attempt += 1;
             }
             Err(error) => return Err(error),

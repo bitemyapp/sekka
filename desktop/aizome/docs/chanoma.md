@@ -254,6 +254,19 @@ fails to connect. Paired controllers show whether they are working live
 as a player (matching evdev `uniq` to the Bluetooth address) and offer a
 menu to *Connect*, *Forget and pair again*, *Disconnect* or *Forget*.
 
+The screen waits for BlueZ to accept the agent and start discovery before
+offering devices. A failed registration offers *Try again*. Each row keeps
+the action for its BlueZ device path, so changing signal strength can move
+a controller without changing which one OK will pair. If the selected
+controller disappears, focus moves to *Look again*. The D-pad skips
+headings and empty sections. Both *Look again* and *Forget and pair again*
+wait for the previous scan to stop before starting a new one.
+
+Leaving the screen asks BlueZ to cancel a pending pairing and stops the
+worker between calls, including during service resolution and retry delays.
+A call already sent to BlueZ may finish. The old worker won't retry a
+connection or remove the new bond after cancellation.
+
 Connected controllers open a dedicated per-controller settings page
 (*Controllers › `<Name>`*) with status, *Make Player 1* (for Players 2–4,
 swapping slots and updating hardware player LEDs), per-model *Button labels*
