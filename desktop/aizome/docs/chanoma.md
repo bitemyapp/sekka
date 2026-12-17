@@ -228,8 +228,10 @@ while a service's page is open, Chrome's Gamepad API would otherwise also
 act on presses Chanoma turns into keys. Devices are found with inotify on
 `/dev/input`, retried when logind's ACL arrives (`IN_ATTRIB`), and told
 apart from keyboards, touchpads and motion sensors by their capabilities.
-A controller that comes back (by its Bluetooth address or USB serial)
-keeps its player number.
+Connected controllers always fill player slots contiguously from Player 1:
+when a controller disconnects, remaining controllers automatically shift up
+(for example, Player 2 becomes Player 1) and their hardware player LEDs
+update to match.
 
 A Bluetooth controller that asks not to bond (8BitDo's in Switch mode,
 as a "Pro Controller") still has its pairing key kept, so it reconnects
@@ -288,10 +290,14 @@ A call already sent to BlueZ may finish. The old worker won't retry a
 connection or remove the new bond after cancellation.
 
 Connected controllers open a dedicated per-controller settings page
-(*Controllers › `<Name>`*) with status, *Make Player 1* (for Players 2–4,
-swapping slots and updating hardware player LEDs), per-model *Button labels*
+(*Controllers › `<Name>`*) with status, *Player slot* (when multiple
+controllers are connected, swapping across active player slots and updating
+hardware player LEDs), per-model *Button labels*
 override (Auto, Nintendo, Xbox, PlayStation, Positions), a *Test vibration*
-action, *Remap buttons…* and *Reset button layout*. Slot and layout
+action, *Remap buttons…* and *Reset button layout*. When two or more
+controllers are connected, the *Controllers* section also offers a *Player
+order* page where every connected controller's player slot can be changed
+side by side with left/right (and buzzed with *Buzz*). Slot and layout
 changes keep each connected pad's battery reading and charging state.
 Auto recognises Nintendo lettering on the 8BitDo SN30 Pro even in XInput
 mode. The Ultimate 2C Wireless has A at the bottom, while the Ultimate 2C

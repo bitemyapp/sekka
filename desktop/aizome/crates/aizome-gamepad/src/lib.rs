@@ -470,7 +470,7 @@ enum Cmd {
     Rumble { slot: usize, strong: u16, weak: u16, ms: u16 },
     Raw(bool),
     Layouts(HashMap<String, Mapping>),
-    MakePlayerOne(u32),
+    SetPlayerSlot { id: u32, slot: usize },
     Stop,
 }
 
@@ -566,10 +566,16 @@ impl Pads {
         self.send(Cmd::Layouts(layouts));
     }
 
+    /// Move controller `id` to player slot `slot` (0-based, clamped to active
+    /// players `0..SLOTS`), swapping with whichever controller holds it.
+    pub fn set_player_slot(&self, id: u32, slot: usize) {
+        self.send(Cmd::SetPlayerSlot { id, slot });
+    }
+
     /// Move controller `id` to Player 1 (swapping with whichever controller
     /// currently holds slot 0).
     pub fn make_player_one(&self, id: u32) {
-        self.send(Cmd::MakePlayerOne(id));
+        self.set_player_slot(id, 0);
     }
 }
 
@@ -643,8 +649,8 @@ struct Worker {
     ignored: HashSet<PathBuf>,
     /// Nodes that couldn't be opened yet (their permissions come later).
     pending: HashSet<PathBuf>,
-    /// Each controller's last player number, by its address or serial.
-    seats: HashMap<String, usize>,
+    /// A slot or device change still needs sending to the sysfs LED/battery thread.
+    sysfs_dirty: bool,
     next_id: u32,
     grab: bool,
     raw: bool,
@@ -701,7 +707,7 @@ impl Worker {
             pads: Vec::new(),
             ignored: HashSet::new(),
             pending: HashSet::new(),
-            seats: HashMap::new(),
+            sysfs_dirty: false,
             next_id: 1,
             grab,
             raw: false,
@@ -774,19 +780,9 @@ impl Worker {
     }
 
     fn add(&mut self, dev: Device) {
-        let key = if dev.caps.uniq.is_empty() { mapping::guid(&dev.caps.id) } else { dev.caps.uniq.clone() };
         let taken: HashSet<usize> = self.pads.iter().map(|p| p.slot).collect();
-        let slot = match self.seats.get(&key) {
-            Some(s) if !taken.contains(s) => *s,
-            _ => match (0..SLOTS).find(|s| !taken.contains(s)) {
-                Some(s) => s,
-                // More controllers than players: the fifth isn't one.
-                None => SLOTS,
-            },
-        };
-        if slot < SLOTS {
-            self.seats.insert(key, slot);
-        }
+        // Fill the lowest free player slot (0..SLOTS); beyond four, overflow.
+        let slot = (0..SLOTS).find(|s| !taken.contains(s)).unwrap_or(SLOTS);
         if self.grab {
             dev.grab(true);
         }
@@ -826,6 +822,13 @@ impl Worker {
             self.shared.set(pad.slot, false, 0, [0.0; 6]);
         }
         emit(&self.send, PadEvent::Disconnected { id: pad.id, slot: pad.slot });
+        let mut slots: Vec<usize> = self.pads.iter().map(|p| p.slot).collect();
+        let changed = compact_slots(&mut slots);
+        if !changed.is_empty() {
+            self.apply_slot_changes(&slots, &changed);
+        } else {
+            self.batteries();
+        }
     }
 
     /// Tell what changed on pad `i` since last told.
@@ -879,41 +882,54 @@ impl Worker {
     }
 
     fn batteries(&mut self) {
-        if let Some(tx) = &self.sysfs_tx {
-            let batch: Vec<(u32, PathBuf, usize)> =
-                self.pads.iter().map(|p| (p.id, p.dev.path.clone(), p.slot)).collect();
-            let _ = tx.try_send(batch);
+        let Some(tx) = &self.sysfs_tx else {
+            self.sysfs_dirty = false;
+            return;
+        };
+        let batch: Vec<(u32, PathBuf, usize)> = self.pads.iter().map(|p| (p.id, p.dev.path.clone(), p.slot)).collect();
+        match tx.try_send(batch) {
+            Ok(()) | Err(mpsc::TrySendError::Disconnected(_)) => self.sysfs_dirty = false,
+            Err(mpsc::TrySendError::Full(_)) => self.sysfs_dirty = true,
         }
     }
 
-    fn make_player_one(&mut self, id: u32) {
-        let Some(target_idx) = self.pads.iter().position(|p| p.id == id) else { return };
-        let old_slot = self.pads[target_idx].slot;
-        if old_slot == 0 {
-            return;
-        }
-        let other_idx = self.pads.iter().position(|p| p.slot == 0);
-        self.pads[target_idx].slot = 0;
-        if let Some(j) = other_idx {
-            self.pads[j].slot = old_slot;
-        }
-        self.seats.clear();
-        for p in &self.pads {
-            if p.slot < SLOTS {
-                let key =
-                    if p.dev.caps.uniq.is_empty() { mapping::guid(&p.dev.caps.id) } else { p.dev.caps.uniq.clone() };
-                self.seats.insert(key, p.slot);
+    fn apply_slot_changes(&mut self, slots: &[usize], changed: &[usize]) {
+        for &idx in changed {
+            self.pads[idx].slot = slots[idx];
+            if self.pads[idx].slot < SLOTS {
+                log::info!(
+                    "gamepad: controller {} is now player {}",
+                    self.pads[idx].dev.caps.name,
+                    self.pads[idx].slot + 1
+                );
+            } else {
+                log::info!("gamepad: controller {} moved out of player slots", self.pads[idx].dev.caps.name);
             }
         }
         for slot in 0..SLOTS {
             self.shared.set(slot, false, 0, [0.0; 6]);
         }
-        let now = Instant::now();
-        for i in 0..self.pads.len() {
-            emit(&self.send, PadEvent::Connected(self.pads[i].info()));
-            self.publish(i, now);
+        for p in &self.pads {
+            if p.slot < SLOTS {
+                self.shared.set(p.slot, true, p.state.buttons(), p.state.axes());
+            }
+        }
+        // Emit in ascending player-slot order so Player 1 arrives first.
+        let mut ordered: Vec<usize> = changed.to_vec();
+        ordered.sort_by_key(|&idx| (self.pads[idx].slot, self.pads[idx].id));
+        for idx in ordered {
+            emit(&self.send, PadEvent::Connected(self.pads[idx].info()));
         }
         self.batteries();
+    }
+
+    fn set_player_slot(&mut self, id: u32, target_slot: usize) {
+        let Some(target_idx) = self.pads.iter().position(|p| p.id == id) else { return };
+        let mut slots: Vec<usize> = self.pads.iter().map(|p| p.slot).collect();
+        let changed = assign_slot(&mut slots, target_idx, target_slot);
+        if !changed.is_empty() {
+            self.apply_slot_changes(&slots, &changed);
+        }
     }
 
     fn commands(&mut self) -> bool {
@@ -949,7 +965,7 @@ impl Worker {
                         self.publish(i, Instant::now());
                     }
                 }
-                Cmd::MakePlayerOne(id) => self.make_player_one(id),
+                Cmd::SetPlayerSlot { id, slot } => self.set_player_slot(id, slot),
                 Cmd::Stop => return false,
             }
         }
@@ -1046,7 +1062,7 @@ impl Worker {
         loop {
             let now = Instant::now();
             let mut wake_at = battery_at;
-            if !self.pending.is_empty() || self.inotify.is_none() {
+            if !self.pending.is_empty() || self.inotify.is_none() || self.sysfs_dirty {
                 wake_at = wake_at.min(retry_at);
             }
             if let Some(d) = self.deadline() {
@@ -1089,6 +1105,9 @@ impl Worker {
                 battery_at = now + BATTERY_EVERY;
             }
             if now >= retry_at {
+                if self.sysfs_dirty {
+                    self.batteries();
+                }
                 if self.inotify.is_none() {
                     self.scan();
                 } else {
@@ -1105,6 +1124,46 @@ impl Worker {
 fn emit(send: &EventSink, ev: PadEvent) {
     let f = send.lock().unwrap_or_else(|e| e.into_inner());
     f(ev);
+}
+
+/// Compact active player slots into contiguous `0..N` (up to `SLOTS`, leaving
+/// any further controllers at `SLOTS`), preserving relative player order.
+/// Returns the indices whose slot changed.
+fn compact_slots(slots: &mut [usize]) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..slots.len()).collect();
+    order.sort_by_key(|&idx| (slots[idx], idx));
+    let mut changed = Vec::new();
+    for (rank, idx) in order.into_iter().enumerate() {
+        let next = rank.min(SLOTS);
+        if slots[idx] != next {
+            slots[idx] = next;
+            changed.push(idx);
+        }
+    }
+    changed
+}
+
+/// Move `slots[target_idx]` to `requested_slot` (clamped to the contiguous
+/// active range `0..slots.len().min(SLOTS)`), swapping with whichever entry
+/// currently holds that slot. Returns the indices whose slot changed.
+fn assign_slot(slots: &mut [usize], target_idx: usize, requested_slot: usize) -> Vec<usize> {
+    let active = slots.len().min(SLOTS);
+    if target_idx >= slots.len() || active == 0 {
+        return Vec::new();
+    }
+    let target_slot = requested_slot.min(active - 1);
+    let old_slot = slots[target_idx];
+    if old_slot == target_slot {
+        return Vec::new();
+    }
+    let other_idx = slots.iter().position(|&s| s == target_slot);
+    slots[target_idx] = target_slot;
+    let mut changed = vec![target_idx];
+    if let Some(j) = other_idx {
+        slots[j] = old_slot;
+        changed.push(j);
+    }
+    changed
 }
 
 /// Whether `fd` still refers to the same inode currently at `path`.
@@ -1261,5 +1320,59 @@ mod tests {
         assert_eq!(switch, Family::Nintendo);
         assert_eq!(Confirm::Auto.ok(switch), Button::East);
         assert_eq!(Confirm::Auto.back(switch), Button::South);
+    }
+
+    #[test]
+    fn compact_slots_promotes_remaining_players_without_holes() {
+        // Player 1 disconnects while Player 2 and Player 3 remain: both shift up.
+        let mut slots = vec![1, 2];
+        assert_eq!(compact_slots(&mut slots), vec![0, 1]);
+        assert_eq!(slots, vec![0, 1]);
+
+        // Player 2 disconnects while Player 1 and Player 3 remain: only Player 3 shifts.
+        let mut slots = vec![0, 2];
+        assert_eq!(compact_slots(&mut slots), vec![1]);
+        assert_eq!(slots, vec![0, 1]);
+
+        // Last player disconnects: remaining stay put with no spurious updates.
+        let mut slots = vec![0, 1];
+        assert!(compact_slots(&mut slots).is_empty());
+        assert_eq!(slots, vec![0, 1]);
+
+        // A 5th overflow controller (slot == SLOTS) promotes to Player 4 when a
+        // player slot opens, while a 6th stays in overflow.
+        let mut slots = vec![1, 2, 3, SLOTS, SLOTS];
+        assert_eq!(compact_slots(&mut slots), vec![0, 1, 2, 3]);
+        assert_eq!(slots, vec![0, 1, 2, 3, SLOTS]);
+
+        // Preserves relative player order even when Vec order differs from slot order.
+        let mut slots = vec![2, 1];
+        assert_eq!(compact_slots(&mut slots), vec![1, 0]);
+        assert_eq!(slots, vec![1, 0]);
+    }
+
+    #[test]
+    fn assign_slot_swaps_within_active_player_range() {
+        // Move Player 3 into Player 1: swaps with Player 1, leaves Player 2 alone.
+        let mut slots = vec![0, 1, 2];
+        assert_eq!(assign_slot(&mut slots, 2, 0), vec![2, 0]);
+        assert_eq!(slots, vec![2, 1, 0]);
+
+        // Move current Player 1 (index 2) into Player 2: swaps with Player 2.
+        assert_eq!(assign_slot(&mut slots, 2, 1), vec![2, 1]);
+        assert_eq!(slots, vec![2, 0, 1]);
+
+        // Same slot is a no-op.
+        assert!(assign_slot(&mut slots, 2, 1).is_empty());
+
+        // Requested slot beyond connected controller count clamps to active range (0..N).
+        let mut two = vec![0, 1];
+        assert_eq!(assign_slot(&mut two, 0, 3), vec![0, 1]);
+        assert_eq!(two, vec![1, 0]);
+
+        // An overflow controller swapped into Player 2 moves the previous Player 2 out.
+        let mut five = vec![0, 1, 2, 3, SLOTS];
+        assert_eq!(assign_slot(&mut five, 4, 1), vec![4, 1]);
+        assert_eq!(five, vec![0, SLOTS, 2, 3, 1]);
     }
 }
