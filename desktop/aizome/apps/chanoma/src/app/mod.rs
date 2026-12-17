@@ -474,6 +474,9 @@ pub struct Chanoma {
     pub splash: Option<splash::Splash>,
     /// The screensaver: since when it shows, if it does.
     pub saver: Option<Instant>,
+    /// D-pad direction already consumed when a button press woke the
+    /// screensaver, so the paired `PadEvent::Nav` does not also move focus.
+    pub(super) saver_swallow_nav: Option<(u32, Dir)>,
     /// The last press, click or move of anyone's.
     pub last_input: Instant,
     /// When the compositor was last told of a controller's presses.
@@ -643,6 +646,7 @@ impl Chanoma {
             scan_generation: 0,
             splash: None,
             saver: None,
+            saver_swallow_nav: None,
             last_input: Instant::now(),
             activity_told: None,
             pads: None,

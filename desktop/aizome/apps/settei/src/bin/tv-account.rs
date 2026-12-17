@@ -384,8 +384,20 @@ fn follow_sound(tv: &Account, others: &[&Account]) -> Result<(), String> {
     if sound_changed(tv).is_some_and(|own| own >= when) {
         return Ok(());
     }
+    // Read all source files first and distinguish a genuinely missing file
+    // (`NotFound`) from an unreadable file or symlink, so a read error never
+    // deletes the TV account's working sound configuration.
+    let mut staged = Vec::with_capacity(SOUND_FILES.len());
     for name in SOUND_FILES {
-        let read = as_account(from, || read_plain(&from.home.join(SOUND_DIR).join(name))).ok();
+        let src = from.home.join(SOUND_DIR).join(name);
+        let read = as_account(from, || match read_plain(&src) {
+            Ok(data) => Ok(Some(data)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(format!("{}: {e}", src.display())),
+        })?;
+        staged.push((name, read));
+    }
+    for (name, read) in staged {
         let to = tv.home.join(SOUND_DIR).join(name);
         as_account(tv, || match read {
             // Its date kept: the TV account's is as new as it, no newer.
@@ -413,6 +425,18 @@ fn settings_of(a: &Account) -> Result<Option<(toml::Table, std::time::SystemTime
     Ok(Some((text.parse::<toml::Table>().map_err(|e| format!("{}: {e}", path.display()))?, t)))
 }
 
+/// Candidate `[[outputs]]` array validated against `aizome_config::OutputConfig`.
+#[derive(serde::Deserialize)]
+struct ValidOutputs {
+    #[allow(dead_code)]
+    outputs: Vec<aizome_config::OutputConfig>,
+}
+
+fn valid_outputs(outputs: &toml::Value) -> bool {
+    let table = toml::Table::from_iter([("outputs".to_owned(), outputs.clone())]);
+    toml::Value::Table(table).try_into::<ValidOutputs>().is_ok()
+}
+
 fn follow_displays(tv: &Account, others: &[&Account]) -> Result<(), String> {
     // Each account's displays as they were set up when last followed: one
     // whose are as they were hasn't set them up since, whatever else of its
@@ -422,7 +446,10 @@ fn follow_displays(tv: &Account, others: &[&Account]) -> Result<(), String> {
         .and_then(|(bytes, _)| String::from_utf8(bytes).ok()?.parse::<toml::Table>().ok())
         .and_then(|t| t.get("accounts")?.as_table().cloned())
         .unwrap_or_default();
-    let mut now = toml::Table::new();
+    // Keep the last known digest for any account whose settings cannot be
+    // observed right now so a temporarily missing or unreadable file does not
+    // undo the TV account's own display choice when it returns.
+    let mut now = seen.clone();
     let mut newest: Option<(&Account, toml::Value, std::time::SystemTime)> = None;
     for a in others {
         let Some((table, t)) = settings_of(a).ok().flatten() else { continue };
@@ -430,6 +457,9 @@ fn follow_displays(tv: &Account, others: &[&Account]) -> Result<(), String> {
             continue;
         };
         let outputs = toml::Value::Array(outputs.clone());
+        if !valid_outputs(&outputs) {
+            continue;
+        }
         let kept = toml::Value::String(digest(&outputs)?);
         if seen.get(&a.name) != Some(&kept) && newest.as_ref().is_none_or(|(_, _, n)| t >= *n) {
             newest = Some((*a, outputs, t));
@@ -559,12 +589,67 @@ mod tests {
         write_plain(&sound(&tv, "default-nodes"), b"[default-nodes]\nsink=usb\n", at(50)).unwrap();
         follow_sound(&tv, &[&alice, &bob]).unwrap();
         assert_eq!(std::fs::read(sound(&tv, "default-nodes")).unwrap(), b"[default-nodes]\nsink=usb\n");
-        // A link in an account's files is never followed.
+        // A link in an account's files is never followed and leaves the TV's
+        // working sound files untouched.
         std::fs::remove_file(sound(&bob, "default-nodes")).unwrap();
         std::os::unix::fs::symlink("/etc/passwd", sound(&bob, "default-nodes")).unwrap();
         write_plain(&sound(&bob, "default-profile"), b"[default-profile]\n", at(60)).unwrap();
-        follow_sound(&tv, &[&alice, &bob]).unwrap();
-        assert!(!sound(&tv, "default-nodes").exists());
+        assert!(follow_sound(&tv, &[&alice, &bob]).is_err());
+        assert_eq!(std::fs::read(sound(&tv, "default-nodes")).unwrap(), b"[default-nodes]\nsink=usb\n");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Unreadable desktop sound files, temporarily missing desktop settings,
+    /// and invalid `[[outputs]]` entries must never corrupt or undo the TV's
+    /// working configuration.
+    #[test]
+    fn follow_preserves_tv_state_on_unreadable_missing_or_invalid_desktop_files() {
+        use std::time::{Duration, SystemTime};
+        let root = std::env::temp_dir().join(format!("tv-account-review-fixes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        // SAFETY: getuid and getgid have no preconditions.
+        let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
+        let account = |name: &str| Account { name: name.into(), uid, gid, home: root.join(name) };
+        let (tv, admin) = (account("tv"), account("admin"));
+        let at = |secs: u64| Some(SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000 + secs));
+        let sound = |a: &Account, name: &str| a.home.join(SOUND_DIR).join(name);
+
+        // 1. Unreadable desktop default-routes does not delete TV's working routes.
+        write_plain(&sound(&tv, "default-routes"), b"[default-routes]\nroute=hdmi\n", at(10)).unwrap();
+        write_plain(&sound(&admin, "default-nodes"), b"[default-nodes]\nsink=hdmi\n", at(20)).unwrap();
+        let bad_routes = sound(&admin, "default-routes");
+        write_plain(&bad_routes, b"[default-routes]\n", at(15)).unwrap();
+        std::fs::set_permissions(&bad_routes, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let sound_res = follow_sound(&tv, &[&admin]);
+        std::fs::set_permissions(&bad_routes, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(sound_res.is_err(), "unreadable source audio file must fail instead of deleting TV routes");
+        assert_eq!(std::fs::read(sound(&tv, "default-routes")).unwrap(), b"[default-routes]\nroute=hdmi\n");
+
+        // 2. Desktop settings temporarily going missing does not undo a TV display choice.
+        let scale_of =
+            |a: &Account| aizome_config::Settings::load_from(&a.home.join(SETTINGS)).unwrap().outputs[0].scale;
+        let set_scale = |a: &Account, scale: &str, t: u64| {
+            let text = format!("[[outputs]]\nname = \"HDMI-A-1\"\nscale = {scale}\n");
+            write_plain(&a.home.join(SETTINGS), text.as_bytes(), at(t)).unwrap();
+        };
+        set_scale(&admin, "2.0", 30);
+        follow_displays(&tv, &[&admin]).unwrap();
+        assert_eq!(scale_of(&tv), Some(2.0));
+        set_scale(&tv, "1.5", 40);
+        let away = root.join("admin-settings.away");
+        std::fs::rename(admin.home.join(SETTINGS), &away).unwrap();
+        follow_displays(&tv, &[&admin]).unwrap();
+        assert_eq!(scale_of(&tv), Some(1.5));
+        std::fs::rename(&away, admin.home.join(SETTINGS)).unwrap();
+        follow_displays(&tv, &[&admin]).unwrap();
+        assert_eq!(scale_of(&tv), Some(1.5), "restoring the identical desktop file keeps the TV's choice");
+
+        // 3. A desktop [[outputs]] typo (e.g. scale = "2x") is ignored and never
+        //    makes the TV's settings unreadable by aizome_config::Settings.
+        write_plain(&admin.home.join(SETTINGS), b"[[outputs]]\nname = \"HDMI-A-1\"\nscale = \"2x\"\n", at(50)).unwrap();
+        follow_displays(&tv, &[&admin]).unwrap();
+        assert_eq!(scale_of(&tv), Some(1.5), "invalid desktop output entry must not overwrite TV settings");
+
         std::fs::remove_dir_all(&root).unwrap();
     }
 

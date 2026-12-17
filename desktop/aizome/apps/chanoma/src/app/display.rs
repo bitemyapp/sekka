@@ -48,8 +48,14 @@ pub struct Keep {
     pub name: String,
     pub mode: Mode,
     pub scale: f64,
-    /// Since when it's been asked about (once the change is made).
+    /// Since when it's been asked about (once the change is made), or since
+    /// rollback began.
     pub since: Instant,
+    /// Whether rollback to the previous mode/scale is in progress (kept until
+    /// confirmed so transient mode-list failures can recover).
+    pub restoring: bool,
+    /// Whether the user has already been notified of a rollback failure.
+    pub warned: bool,
 }
 
 /// Which of a display's settings a row steps.
@@ -232,7 +238,9 @@ fn take(list: &mut [OutputInfo], req: &Request) -> Result<(), String> {
 
 /// The display's entry in the settings' `[[outputs]]`, made if there's
 /// none, as Settings finds and makes it: by make, model and serial, or
-/// by its connector for a display that doesn't say what it is.
+/// by its connector for a display that doesn't say what it is. Placed
+/// ahead of any broader entry that also matches `o` so `Settings::output`
+/// (first-match lookup) resolves to the newly saved choice on reload.
 fn entry<'a>(entries: &'a mut Vec<OutputConfig>, o: &OutputInfo) -> &'a mut OutputConfig {
     let known = |s: &str| !s.is_empty() && !s.eq_ignore_ascii_case("unknown");
     let identified = known(&o.make) && known(&o.model);
@@ -246,16 +254,33 @@ fn entry<'a>(entries: &'a mut Vec<OutputConfig>, o: &OutputInfo) -> &'a mut Outp
             e.name.as_deref() == Some(o.name.as_str()) && e.make.is_none() && e.model.is_none()
         }
     };
+    let first_match = entries.iter().position(|e| e.matches(&o.name, &o.make, &o.model, &o.serial));
     let i = match entries.iter().position(owns) {
-        Some(i) => i,
+        Some(i) => {
+            if let Some(m) = first_match
+                && m < i
+            {
+                let item = entries.remove(i);
+                entries.insert(m, item);
+                m
+            } else {
+                i
+            }
+        }
         None if identified => {
-            entries.push(OutputConfig {
+            let new = OutputConfig {
                 make: Some(o.make.clone()),
                 model: Some(o.model.clone()),
                 serial: Some(o.serial.clone()).filter(|s| !s.is_empty()),
                 ..OutputConfig::default()
-            });
-            entries.len() - 1
+            };
+            if let Some(m) = first_match {
+                entries.insert(m, new);
+                m
+            } else {
+                entries.push(new);
+                entries.len() - 1
+            }
         }
         // Ahead of entries by make and model, which would match it first.
         None => {
@@ -311,7 +336,14 @@ impl Chanoma {
         let change = if what == Setting::Size {
             Change::Size
         } else {
-            self.displays.keep = Some(Keep { name: name.to_owned(), mode: now, scale: o.scale, since: Instant::now() });
+            self.displays.keep = Some(Keep {
+                name: name.to_owned(),
+                mode: now,
+                scale: o.scale,
+                since: Instant::now(),
+                restoring: false,
+                warned: false,
+            });
             Change::Asks
         };
         self.send_display(request(name, mode.as_ref(), scale), change, cx);
@@ -351,7 +383,13 @@ impl Chanoma {
         match result {
             Err(e) => {
                 log::warn!("chanoma: changing {name}: {e}");
-                self.toast("Couldn't change the display", cx);
+                let show_toast = match change {
+                    Change::Back => self.displays.keep.as_mut().is_none_or(|k| !std::mem::replace(&mut k.warned, true)),
+                    _ => true,
+                };
+                if show_toast {
+                    self.toast("Couldn't change the display", cx);
+                }
                 // It may have changed all the same (its list asked for after
                 // lost, or the answer): back at once, over a new connection,
                 // and the list comes with that.
@@ -370,7 +408,9 @@ impl Chanoma {
                         }
                         self.open_menu(MenuKind::KeepDisplay, cx);
                     }
-                    Change::Back => {}
+                    Change::Back => {
+                        self.displays.keep = None;
+                    }
                 }
             }
         }
@@ -378,24 +418,46 @@ impl Chanoma {
 
     /// Kept: in Aizome's settings, for the sessions to come.
     pub(super) fn keep_display(&mut self) {
-        if let Some(k) = self.displays.keep.take() {
+        if let Some(k) = self.displays.keep.take()
+            && !k.restoring
+        {
             self.save_display(&k.name);
         }
     }
 
-    /// Back as the display was (the settings still say so).
+    /// Back as the display was (the settings still say so). Kept until
+    /// restoration succeeds so a transient failure can recover on retry.
     pub(super) fn display_back(&mut self, cx: &mut Cx<Msg>) {
-        let Some(k) = self.displays.keep.take() else { return };
+        let Some(k) = &mut self.displays.keep else { return };
+        if !k.restoring {
+            k.restoring = true;
+            k.since = Instant::now();
+        }
+        let (name, mode, scale) = (k.name.clone(), k.mode.clone(), k.scale);
         if matches!(self.modal, Some(Modal::Menu { kind: MenuKind::KeepDisplay, .. })) {
             self.close_modal(cx);
         }
-        self.send_display(request(&k.name, Some(&k.mode), Some(k.scale)), Change::Back, cx);
+        self.send_display(request(&name, Some(&mode), Some(scale)), Change::Back, cx);
     }
 
-    /// Each second: the time left to keep a change, and back when it's up.
+    /// Each second: the time left to keep a change, and back when it's up
+    /// (retrying a failed rollback until the previous mode is restored).
     pub(super) fn display_tick(&mut self, cx: &mut Cx<Msg>) {
         let Some(k) = &self.displays.keep else { return };
         if self.displays.busy {
+            return;
+        }
+        if k.restoring {
+            let restored = self.display(&k.name).is_some_and(|o| {
+                o.current_mode.as_ref().is_some_and(|m| {
+                    (m.width, m.height) == (k.mode.width, k.mode.height) && (m.refresh - k.mode.refresh).abs() < 10
+                }) && (o.scale - k.scale).abs() < 1e-3
+            });
+            if restored {
+                self.displays.keep = None;
+            } else {
+                self.display_back(cx);
+            }
             return;
         }
         let left = KEEP_FOR.saturating_sub(k.since.elapsed());
@@ -504,11 +566,26 @@ mod tests {
         entry(&mut entries, &o).scale = Some(2.5);
         assert_eq!(entries.len(), 2);
         assert_eq!(entries[1].scale, Some(2.5));
-        // Another of the same model with a serial is a display of its own.
+        // Another of the same model with a serial is a display of its own and
+        // wins first-match lookup over the no-serial entry.
         let other = OutputInfo { serial: "123".into(), ..tv() };
         entry(&mut entries, &other).scale = Some(1.0);
         assert_eq!(entries.len(), 3);
-        assert_eq!(entries[2].serial.as_deref(), Some("123"));
+        let resolved = |entries: &[OutputConfig], o: &OutputInfo| {
+            let s = aizome_config::Settings { outputs: entries.to_vec(), ..aizome_config::Settings::default() };
+            s.output(&o.name, &o.make, &o.model, &o.serial).and_then(|e| e.scale)
+        };
+        assert_eq!(resolved(&entries, &other), Some(1.0));
+        assert_eq!(resolved(&entries, &o), Some(2.5));
+        // Saving an identified TV ahead of an existing connector profile makes
+        // the saved 2x profile win on reload while keeping the fallback for
+        // other displays on that connector.
+        let mut with_connector =
+            vec![OutputConfig { name: Some("HDMI-A-1".into()), scale: Some(1.0), ..OutputConfig::default() }];
+        entry(&mut with_connector, &o).scale = Some(2.0);
+        assert_eq!(resolved(&with_connector, &o), Some(2.0));
+        let another_tv = OutputInfo { make: "SAM".into(), model: "Other TV".into(), ..tv() };
+        assert_eq!(resolved(&with_connector, &another_tv), Some(1.0));
         // One that doesn't say what it is: by its connector, first.
         let unknown = OutputInfo { make: String::new(), model: String::new(), ..tv() };
         entry(&mut entries, &unknown).scale = Some(2.0);

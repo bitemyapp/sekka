@@ -1511,6 +1511,56 @@ fn display_settings_go_back_unless_a_new_resolution_is_kept() {
     assert_eq!(saved(&file), Some((Some("3840x2160@120".into()), Some(2.0))));
 }
 
+/// If rolling back a display change fails because the previous mode is
+/// transiently missing, Chanoma keeps the recovery record and restores it
+/// once the mode returns.
+#[test]
+fn a_failed_display_restore_keeps_trying_until_the_previous_mode_returns() {
+    use aizome_chanoma::app::grownups::DISPLAY;
+    use aizome_ipc::{Mode, OutputInfo};
+    let mode = |width, height, hz: i32, preferred| Mode { width, height, refresh: hz * 1000, preferred };
+    let full_modes = vec![mode(3840, 2160, 60, true), mode(1920, 1080, 60, false)];
+    let tv = OutputInfo {
+        name: "HDMI-A-1".into(),
+        make: "GSM".into(),
+        model: "LG TV SSCR2".into(),
+        enabled: true,
+        current_mode: Some(mode(3840, 2160, 60, true)),
+        modes: full_modes.clone(),
+        scale: 2.0,
+        ..OutputInfo::default()
+    };
+    let (dirs, cores) = household("display-restore-retry", |_| {});
+    let mut h = harness(config(dirs, cores, ManualClock::at(2026, 10, 31, 17, 0)));
+    h.send(Msg::Displays(Ok(vec![tv])));
+    into_settings(&mut h);
+    to_section(&mut h, DISPLAY);
+    to_row(&mut h, "Resolution");
+    // Switch from 2160p to 1080p.
+    input(&mut h, Input::Dir(Dir::Left));
+    assert!(h.program().displays.keep.is_some());
+    // Temporarily remove 2160p from advertised modes and press Back.
+    if let Some(Ok(list)) = &mut h.program_mut().displays.listed {
+        list[0].modes.retain(|m| m.height != 2160);
+    }
+    let asks_before = h.program().displays.asked.len();
+    input(&mut h, Input::Back);
+    assert_eq!(h.program().displays.asked.len(), asks_before + 1);
+    assert!(
+        h.program().displays.keep.as_ref().is_some_and(|k| k.restoring),
+        "failed restore must keep its recovery record"
+    );
+    // Restore 2160p to the advertised modes and advance ticks: rollback succeeds.
+    if let Some(Ok(list)) = &mut h.program_mut().displays.listed {
+        list[0].modes = full_modes;
+    }
+    h.send(Msg::Tick);
+    assert!(h.program().displays.keep.is_none(), "recovery record clears once restored");
+    let current = h.program().display("HDMI-A-1").and_then(|o| o.current_mode.as_ref()).unwrap();
+    assert_eq!((current.width, current.height), (3840, 2160));
+    assert!((h.program().display("HDMI-A-1").unwrap().scale - 2.0).abs() < 1e-3);
+}
+
 /// A new resolution the compositor made, its list of displays lost after:
 /// the display still goes back as it was.
 #[test]
@@ -4472,6 +4522,7 @@ fn left_alone_chanoma_shows_its_screensaver_and_the_press_that_ends_it_does_noth
         family: Family::Xbox,
         bluetooth: true,
         guid: String::new(),
+        uniq: String::new(),
         battery: Some((80, false)),
         source: aizome_chanoma::pad::mapping::Source::Database,
         rumble: true,
@@ -4480,4 +4531,19 @@ fn left_alone_chanoma_shows_its_screensaver_and_the_press_that_ends_it_does_noth
     h.send(Msg::Pad(PadEvent::Connected(pad)));
     assert!(h.program().saver.is_none(), "a controller switched on ends it");
     assert!(h.program().controllers.iter().any(|p| p.id == 2), "and is counted");
+
+    // In Settings, a D-pad press produces both Button(Down, pressed) and Nav(Down):
+    // waking the screensaver must consume both so focus stays on section 0.
+    into_settings(&mut h);
+    assert_eq!(h.program().grownups.section, 0);
+    h.send(Msg::Tick);
+    assert!(h.program().saver.is_some());
+    h.send(Msg::Pad(PadEvent::Button { id: 1, slot: 0, button: Button::Down, pressed: true }));
+    h.send(Msg::Pad(PadEvent::Nav { id: 1, slot: 0, dir: Dir::Down, repeat: false }));
+    assert!(h.program().saver.is_none());
+    assert_eq!(h.program().grownups.section, 0, "wake D-pad press must not also move Settings focus");
+    // The next D-pad press moves normally.
+    h.send(Msg::Pad(PadEvent::Button { id: 1, slot: 0, button: Button::Down, pressed: true }));
+    h.send(Msg::Pad(PadEvent::Nav { id: 1, slot: 0, dir: Dir::Down, repeat: false }));
+    assert_eq!(h.program().grownups.section, 1);
 }

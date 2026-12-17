@@ -18,12 +18,22 @@ use std::time::{Duration, Instant};
 use aizome_kit::prelude::*;
 
 use super::{Chanoma, Msg};
-use crate::pad::PadEvent;
+use crate::pad::{Button, Dir, PadEvent};
 
 /// Untouched this long, the screensaver comes.
 pub const AFTER: Duration = Duration::from_secs(5 * 60);
 /// The compositor is told of a controller's presses this often at most.
 const TELL_EVERY: Duration = Duration::from_secs(10);
+
+fn button_dir(b: Button) -> Option<Dir> {
+    match b {
+        Button::Up => Some(Dir::Up),
+        Button::Down => Some(Dir::Down),
+        Button::Left => Some(Dir::Left),
+        Button::Right => Some(Dir::Right),
+        _ => None,
+    }
+}
 
 impl Chanoma {
     /// Someone pressed, clicked or moved something (`msg`): the
@@ -41,8 +51,23 @@ impl Chanoma {
         }
         if self.saver.take().is_some() {
             log::info!("chanoma: screensaver off");
+            self.saver_swallow_nav = match msg {
+                Msg::Pad(PadEvent::Button { id, button, pressed: true, .. }) => {
+                    button_dir(*button).map(|dir| (*id, dir))
+                }
+                _ => None,
+            };
             // A controller switched on is still one to count.
             return !matches!(msg, Msg::Pad(PadEvent::Connected(_)));
+        }
+        if let Msg::Pad(PadEvent::Nav { id, dir, repeat: false, .. }) = msg
+            && self.saver_swallow_nav == Some((*id, *dir))
+        {
+            self.saver_swallow_nav = None;
+            return true;
+        }
+        if !matches!(msg, Msg::Moved { .. }) {
+            self.saver_swallow_nav = None;
         }
         false
     }
