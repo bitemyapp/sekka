@@ -44,6 +44,17 @@ let
     hardware.xpadneo.enable = true;
     hardware.xpadneo.settings.disable_deadzones = 1;
   };
+  greeterOnly = alone {
+    nixpkgs.config.allowUnfree = true;
+    programs.aizome.chanoma.enable = false;
+    programs.aizome.greeter.enable = true;
+  };
+  greeterNoCec = alone {
+    nixpkgs.config.allowUnfree = true;
+    programs.aizome.chanoma.enable = false;
+    programs.aizome.greeter.enable = true;
+    programs.aizome.greeter.cec = false;
+  };
   media = references.systems.aizome.config;
   # The same installed system as the binary cache publishes it
   # (packages.installed-systems).
@@ -81,6 +92,16 @@ let
     in
     lib.count (m: m == "hid_xpadneo") config.boot.kernelModules == count
     && lib.count (p: lib.getName p == "xpadneo") config.boot.extraModulePackages == count;
+  # udev consumes the tag in 73-seat-late.rules. Check the destination as
+  # well as the rule so moving it to extraRules (99-local.rules) fails.
+  cecRules =
+    config:
+    map (p: p.destination) (
+      lib.filter (
+        p: builtins.elem ''SUBSYSTEM=="cec", TAG+="uaccess"'' (lib.splitString "\n" (p.text or ""))
+      ) config.services.udev.packages
+    );
+  earlyCecRule = [ "/lib/udev/rules.d/70-chanoma-cec.rules" ];
   # The two cores whose licences forbid selling them, which anyone may
   # redistribute.
   unfreeCores =
@@ -128,6 +149,8 @@ assert builtins.elem "uhid" on.boot.kernelModules;
 assert lib.hasInfix "options btusb enable_autosuspend=0" on.boot.extraModprobeConfig;
 assert lib.hasInfix "KERNEL==\"*player*\"" on.services.udev.extraRules;
 assert xpadneo on true;
+# Local seat users (including the TV account) may open /dev/cec* adapters.
+assert cecRules on == earlyCecRule;
 # With Chanoma still installed, keep each Bluetooth and driver opt-out.
 assert
   !noBluetooth.hardware.bluetooth.enable && xpadneo noBluetooth false && bondedOnly noBluetooth;
@@ -160,6 +183,7 @@ assert !(off.systemd.services ? aizome-tv-drives) && !(off.systemd.paths ? aizom
 # Where unfree packages are refused it still comes, without the browser
 # and those two cores.
 assert hasChanoma free;
+assert cecRules free == earlyCecRule;
 assert free.programs.aizome.chanoma.browser == null && browsers free == [ ];
 assert unfreeCores free == [ ];
 assert
@@ -181,20 +205,27 @@ assert !(builtins.elem "uhid" off.boot.kernelModules);
 assert !(lib.hasInfix "options btusb enable_autosuspend=0" off.boot.extraModprobeConfig);
 assert !(lib.hasInfix "KERNEL==\"*player*\"" off.services.udev.extraRules);
 assert xpadneo off false;
+assert cecRules off == [ ];
+# The login greeter also needs seat uaccess on /dev/cec* unless CEC is disabled there.
+assert cecRules greeterOnly == earlyCecRule;
+assert cecRules greeterNoCec == [ ];
 assert off.services.openssh.settings.DenyUsers == null;
 assert builtins.elem "aizome-tv-kiosk" off.services.openssh.settings.DenyGroups;
 # The live media and the installed system it carries are as the module
 # alone is.
 assert installer.config.nixpkgs.config.allowUnfree && media.nixpkgs.config.allowUnfree;
 assert hasChanoma installer.config && browsers installer.config == [ "google-chrome" ];
+assert cecRules installer.config == earlyCecRule;
 assert hasChanoma media && browsers media == [ "google-chrome" ];
 assert (bluetooth media).JustWorksRepairing == "always" && (bluetooth media).FastConnectable;
 assert xpadneo media true;
 assert !(bondedOnly media);
+assert cecRules media == earlyCecRule;
 # The published system allows only redistributable unfree packages:
 # Chanoma with both cores, which no other cache has, and no Chrome.
 assert !published.nixpkgs.config.allowUnfree;
 assert hasChanoma published;
+assert cecRules published == earlyCecRule;
 assert published.programs.aizome.chanoma.browser == null && browsers published == [ ];
 assert unfreeCores published == unfreeCores on;
 pkgs.writeText "aizome-chanoma-defaults.json" (

@@ -694,6 +694,14 @@ in
       ACTION=="add|change", SUBSYSTEM=="leds", KERNEL=="*rgb:indicator*", RUN+="${pkgs.coreutils}/bin/chmod -f 0666 /sys%p/brightness /sys%p/multi_intensity"
       ACTION=="add|change", SUBSYSTEM=="leds", KERNEL=="xpad*", RUN+="${pkgs.coreutils}/bin/chmod -f 0666 /sys%p/brightness"
     '';
+    # Tag HDMI-CEC adapters before 73-seat-late.rules grants the active
+    # user access on hotplug. Neither the greeter nor the TV account is
+    # in the video group.
+    services.udev.packages = lib.mkIf (cfg.chanoma.enable || (cfg.greeter.enable && cfg.greeter.cec)) [
+      (pkgs.writeTextDir "lib/udev/rules.d/70-chanoma-cec.rules" ''
+        SUBSYSTEM=="cec", TAG+="uaccess"
+      '')
+    ];
     systemd.user.generators = lib.mkIf cfg.chanoma.enable { aizome-tv-units = tvUnits; };
     # The TV account's drives, for every account to read
     # (chanoma.shareTvDrives): UDisks keeps to a /run/media/USER that's

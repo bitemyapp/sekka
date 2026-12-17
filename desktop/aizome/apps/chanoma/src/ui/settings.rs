@@ -64,6 +64,7 @@ pub enum Do {
     ResetLayout,
     ChangePin,
     Lock,
+    WakeTv,
     LogOut,
     Leave,
 }
@@ -84,6 +85,7 @@ impl Do {
             Do::ResetLayout => Icon::RefreshCw,
             Do::ChangePin => Icon::KeyRound,
             Do::Lock => Icon::Lock,
+            Do::WakeTv => Icon::Tv,
             Do::LogOut | Do::Leave => Icon::LogOut,
         }
     }
@@ -104,6 +106,7 @@ impl Do {
             Do::ResetLayout => "Reset",
             Do::ChangePin => "Change",
             Do::Lock => "Lock",
+            Do::WakeTv => "Wake TV",
             Do::LogOut => "Log out",
             Do::Leave => "Leave",
         }
@@ -168,7 +171,7 @@ pub struct Page {
 const SIDE_W: f64 = 400.0;
 const ROW_H: f64 = 96.0;
 const HEAD_H: f64 = 74.0;
-const LIST_X: f64 = MARGIN + SIDE_W + 48.0;
+pub const LIST_X: f64 = MARGIN + SIDE_W + 48.0;
 const LIST_TOP: f64 = TOP + 20.0;
 const LIST_BOTTOM: f64 = H - 120.0;
 
