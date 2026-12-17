@@ -40,7 +40,7 @@ use aizome_kit::widget::{Event as WEvent, FocusRing};
 use aizome_kit::{Anchors, KeyboardInteractivity, Layer, LayerOptions, WindowState, over_video};
 
 use crate::clock::{Clock, Local, SystemClock};
-use crate::library::Library;
+use crate::library::{Library, ScanMode};
 use crate::pad::mapping::{Database, Mapping};
 use crate::pad::{Button, Dir, Family, PadEvent, PadInfo, Pads, Shared};
 use crate::rules::{Gate, Lockout, Settings, Usage};
@@ -132,6 +132,8 @@ pub enum Msg {
     /// What the folders hold: as the files index knew it, or (`true`) read
     /// again.
     Scanned(u64, Arc<Library>, bool),
+    /// The mounts this scan uses for the saved folders.
+    FoldersResolved(u64, crate::volumes::Bindings, Vec<(PathBuf, Option<PathBuf>)>),
     /// What a look found has been in the header long enough.
     LookSaid(u64),
     /// Starting has shown long enough ([`splash`]).
@@ -286,19 +288,12 @@ impl Modal {
     fn grown_ups(&self) -> bool {
         match self {
             Modal::Pin { pin, after } => pin.new || *after == AfterPin::NewPin,
-            Modal::Menu { kind, .. } => matches!(
-                kind,
-                MenuKind::Time
-                    | MenuKind::Remove(_)
-                    | MenuKind::BluetoothDevice
-                    | MenuKind::SetupPause
-                    | MenuKind::KeepDisplay
-            ),
+            Modal::Menu { kind, .. } => kind.grown_ups(),
         }
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MenuKind {
     /// Over a game: keep playing, start again, stop.
     Game,
@@ -319,11 +314,27 @@ pub enum MenuKind {
     BluetoothDevice,
     /// Idle pause while remapping a controller's buttons (cancel, skip, or keep waiting).
     SetupPause,
+    /// Confirm unmounting the particular volume shown in Folders.
+    Unmount(drives::MountedDrive),
     /// A game is taking a long time to start: stop it, or keep waiting.
     Slow,
     /// A display's new resolution or refresh rate: keep it, or go back
     /// (by itself, unanswered).
     KeepDisplay,
+}
+
+impl MenuKind {
+    fn grown_ups(&self) -> bool {
+        matches!(
+            self,
+            Self::Time
+                | Self::Remove(_)
+                | Self::BluetoothDevice
+                | Self::SetupPause
+                | Self::Unmount(_)
+                | Self::KeepDisplay
+        )
+    }
 }
 
 /// What a grown-up may remove from the settings.
@@ -470,6 +481,7 @@ pub struct Chanoma {
     pub scanned: bool,
     /// Only the latest scan may update the library and its progress.
     pub scan_generation: u64,
+    resolved_folders: HashMap<PathBuf, Option<PathBuf>>,
     /// Starting, Chanoma's name up until Home has its games.
     pub splash: Option<splash::Splash>,
     /// The screensaver: since when it shows, if it does.
@@ -644,6 +656,7 @@ impl Chanoma {
             shown: Vec::new(),
             scanned: false,
             scan_generation: 0,
+            resolved_folders: HashMap::new(),
             splash: None,
             saver: None,
             saver_swallow_nav: None,
@@ -1405,6 +1418,9 @@ impl Chanoma {
                 let (title, subtitle, items) = self.setup_pause_menu();
                 Menu::new(title, &items).with_subtitle(subtitle)
             }
+            MenuKind::Unmount(ref drive) => {
+                Menu::new(format!("Unmount {}?", drive.name), &["Keep mounted", "Unmount volume"])
+            }
             // A start this long is more likely stuck than slow: stopping
             // comes first. The game's name beside, where it fits.
             MenuKind::Slow => {
@@ -1482,15 +1498,7 @@ impl Chanoma {
     fn menu_chosen(&mut self, kind: MenuKind, choice: usize, cx: &mut Cx<Msg>) {
         // A grown-up's menu answers to a grown-up only, however it came to
         // be showing.
-        if matches!(
-            kind,
-            MenuKind::Time
-                | MenuKind::Remove(_)
-                | MenuKind::BluetoothDevice
-                | MenuKind::SetupPause
-                | MenuKind::KeepDisplay
-        ) && !self.is_grownup()
-        {
+        if kind.grown_ups() && !self.is_grownup() {
             return self.close_modal(cx);
         }
         match (kind, choice) {
@@ -1522,6 +1530,13 @@ impl Chanoma {
             (MenuKind::SetupPause, c) => {
                 self.close_modal(cx);
                 self.setup_pause_chosen(c, cx);
+            }
+            (MenuKind::Unmount(drive), choice) => {
+                self.close_modal(cx);
+                self.focus = self.grownups.focus();
+                if choice == 1 {
+                    self.unmount_drive(drive, cx);
+                }
             }
             (MenuKind::Slow, 0) => {
                 self.modal = None;
@@ -2550,6 +2565,16 @@ impl Chanoma {
             }
             Msg::Edge => self.edge_reached(cx),
             Msg::Tick => self.tick(cx),
+            Msg::FoldersResolved(generation, bindings, folders) => {
+                if generation != self.scan_generation {
+                    return;
+                }
+                self.resolved_folders = folders.into_iter().collect();
+                if self.settings.folder_volumes != bindings {
+                    self.settings.folder_volumes = bindings;
+                    self.save_settings();
+                }
+            }
             Msg::Scanned(generation, lib, fresh) => {
                 if generation != self.scan_generation {
                     return;
@@ -2557,7 +2582,7 @@ impl Chanoma {
                 if fresh && self.look_shown {
                     self.say_look(&lib, cx);
                 }
-                self.library = lib;
+                self.replace_library(lib);
                 if fresh {
                     self.looking = None;
                     self.look_shown = false;
@@ -2626,7 +2651,7 @@ impl Chanoma {
             Msg::BtWatch => self.bt_watch_tick(),
             Msg::SetupTick(session) => self.setup_tick(Some(session), cx),
             Msg::Drives => self.drives_changed(cx),
-            Msg::Opened(outcomes) => self.opened(outcomes, cx),
+            Msg::Opened(outcomes) => self.opened(outcomes, false, cx),
             Msg::Listed(reading, listing, inside) => self.listed(reading, listing, inside),
             Msg::Known(reading, known) => self.known(reading, known),
             Msg::Suggested(s) => self.suggested(s, cx),
@@ -2753,6 +2778,10 @@ impl Chanoma {
     /// index knows at once, then what's there now (only folders that
     /// changed are read again).
     pub fn rescan(&mut self, cx: &mut Cx<Msg>) {
+        self.scan_folders(ScanMode::Changed, cx);
+    }
+
+    fn scan_folders(&mut self, mode: ScanMode, cx: &mut Cx<Msg>) {
         self.scan_generation += 1;
         let generation = self.scan_generation;
         self.looking = None;
@@ -2762,34 +2791,89 @@ impl Chanoma {
             s.scan_due = true;
         }
         let folders = self.settings.folders.clone();
+        let previous_bindings = self.settings.folder_volumes.clone();
+        let mounts = self.config.mounts.clone();
+        let disks = self.drives.disks.as_ref().map(|d| d.snapshot()).unwrap_or_default();
         let cores = self.config.core_dirs.clone();
         let metadata = self.config.metadata.clone();
         let dirs = self.config.dirs.clone();
-        let scan = move |index: &mut aizome_index::Index,
-                         catalogs: &mut crate::metadata::Catalogs,
-                         refresh: bool,
-                         progress: crate::library::Progress| {
-            Arc::new(crate::library::scan(index, &folders, &cores, metadata.as_deref(), catalogs, refresh, progress))
-        };
-        match self.sender.clone() {
-            Some(tx) => {
-                let _ = std::thread::Builder::new().name("chanoma-scan".into()).spawn(move || {
-                    let mut index = dirs.open_index();
-                    // The databases read once, for both looks.
-                    let mut catalogs = crate::metadata::Catalogs::default();
-                    tx.send(Msg::Scanned(generation, scan(&mut index, &mut catalogs, false, &|_| {}), false));
-                    // How far the look has got, for Home and the settings.
-                    let tell = |l: &crate::library::Look| {
-                        tx.send(Msg::Looking(generation, l.clone()));
-                    };
-                    tx.send(Msg::Scanned(generation, scan(&mut index, &mut catalogs, true, &tell), true));
-                });
-            }
-            None => cx.spawn(move || {
-                let mut catalogs = crate::metadata::Catalogs::default();
-                Msg::Scanned(generation, scan(&mut dirs.open_index(), &mut catalogs, true, &|_| {}), true)
-            }),
+        let tx = cx.stream();
+        // A large USB scan can take minutes. Keep it off the kit's small
+        // shared pool so the folder picker and PIN prompt stay responsive.
+        let worker = std::thread::Builder::new().name("chanoma-scan".into()).spawn(move || {
+            let mut bindings = previous_bindings.clone();
+            let paths = crate::volumes::resolve(&folders, &mut bindings, &mounts, &disks);
+            // A path-only setting may come with a partial index from a
+            // previous version. Verify the entries on the identified drive.
+            let mode = if bindings != previous_bindings { ScanMode::Full } else { mode };
+            let folders: Vec<_> = folders.into_iter().zip(paths).collect();
+            tx.send(Msg::FoldersResolved(generation, bindings, folders.clone()));
+            let mut index = dirs.open_index();
+            let mut catalogs = crate::metadata::Catalogs::default();
+            let mut scan = |how, progress: crate::library::Progress| {
+                Arc::new(crate::library::scan_resolved(
+                    &mut index,
+                    &folders,
+                    &cores,
+                    metadata.as_deref(),
+                    &mut catalogs,
+                    how,
+                    progress,
+                ))
+            };
+            tx.send(Msg::Scanned(generation, scan(ScanMode::Cached, &|_| {}), false));
+            let tell = |l: &crate::library::Look| {
+                tx.send(Msg::Looking(generation, l.clone()));
+            };
+            tx.send(Msg::Scanned(generation, scan(mode, &tell), true));
+        });
+        if let Err(err) = worker {
+            log::error!("chanoma: couldn't start the folder scan: {err}");
+            self.toast("Couldn't start checking your folders", cx);
         }
+    }
+
+    /// Episode pages and the active film use shelf indices. A drive coming
+    /// or going can change what those indices refer to between two frames.
+    fn replace_library(&mut self, library: Arc<Library>) {
+        let grownup = self.is_grownup();
+        let remap = |screen: &mut Screen| {
+            let Screen::Episodes(index) = screen else { return false };
+            if *index == usize::MAX {
+                return false; // The whole films and shows grid.
+            }
+            let next = self.library.shelves.get(*index).and_then(|old| {
+                library.shelves.iter().position(|s| s.key == old.key && (grownup || self.settings.film_allowed(&s.key)))
+            });
+            *index = next.unwrap_or(usize::MAX);
+            next.is_none()
+        };
+        if remap(&mut self.screen) {
+            self.focus = Focus::default();
+            self.episode_focus = 0;
+        }
+        if let Some(search) = &mut self.search
+            && remap(&mut search.from)
+        {
+            self.episode_focus = 0;
+        }
+        if let Some(film) = &mut self.film {
+            film.shelf = library.shelves.iter().position(|s| s.videos.iter().any(|v| v.path == film.path));
+        }
+        self.library = library;
+    }
+
+    /// A known volume may be absent while its old directory still exists.
+    fn folder_at<'a>(&'a self, saved: &'a PathBuf) -> Option<&'a PathBuf> {
+        match self.resolved_folders.get(saved) {
+            Some(at) => at.as_ref(),
+            None if self.settings.folder_volumes.contains_key(saved) => None,
+            None => Some(saved),
+        }
+    }
+
+    fn physical_folders(&self) -> Vec<PathBuf> {
+        self.settings.folders.iter().filter_map(|f| self.folder_at(f).cloned()).collect()
     }
 
     /// Work out again which games show ([`crate::collection`]), after the

@@ -297,12 +297,13 @@ impl FakeFs {
     }
     async fn unmount(
         &mut self,
-        _options: HashMap<String, OwnedValue>,
+        options: HashMap<String, OwnedValue>,
         #[zbus(header)] header: zbus::message::Header<'_>,
         #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
     ) -> fdo::Result<()> {
         let me = header.path().map(|p| p.to_string()).unwrap_or_default();
-        note(&self.log, format!("Unmount {me}"));
+        let action = if option_bool(&options, "force") == Some(true) { "ForceUnmount" } else { "Unmount" };
+        note(&self.log, format!("{action} {me}"));
         self.mount_points.clear();
         self.mount_points_changed(&emitter).await?;
         Ok(())
@@ -627,6 +628,34 @@ fn mounting_and_safe_removal() {
     assert_eq!(tail.len(), 4, "{calls:?}");
     assert!(tail[..2].iter().all(|c| c.starts_with("Unmount")));
     assert_eq!(&tail[2..], ["Lock", "PowerOff"]);
+}
+
+#[test]
+fn a_confirmed_unmount_rechecks_the_live_device_before_sending_the_request() {
+    let bus = test_bus!();
+    let (fake, log) = serve(&bus);
+    let disks = start(&bus);
+    let block = block_path("sdb1");
+    let at = disks.mount(&block).wait().unwrap();
+    let original = disks.snapshot().block(&block).unwrap().id_uuid.clone();
+    let unmount = |uuid: &str| {
+        let (expected, at, uuid) = (block.clone(), at.clone(), uuid.to_owned());
+        disks
+            .unmount_if(&block, move |state| {
+                state.block(&expected).is_some_and(|b| {
+                    b.id_uuid == uuid && b.filesystem.as_ref().is_some_and(|f| f.mount_points.as_slice() == [at])
+                })
+            })
+            .wait()
+    };
+    log.lock().unwrap().calls.clear();
+    // A new device occupies the old path before its property-change
+    // signal arrives. Only re-reading the manager can detect it.
+    fake.object_server().interface::<_, FakeBlock>(block.as_str()).unwrap().get_mut().id_uuid = "replacement".into();
+    assert!(matches!(unmount(&original), Err(Error::InvalidArgument(_))));
+    assert!(calls(&log).is_empty());
+    unmount("replacement").unwrap();
+    assert_eq!(calls(&log), [format!("Unmount {block}")]);
 }
 
 #[test]

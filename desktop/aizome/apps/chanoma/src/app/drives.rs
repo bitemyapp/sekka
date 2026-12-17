@@ -12,7 +12,8 @@
 //! and why, with a way to try again.
 
 use std::collections::{BTreeSet, HashSet};
-use std::path::Path;
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
 
 use aizome_kit::MsgSender;
 use aizome_kit::prelude::*;
@@ -35,6 +36,86 @@ pub struct Unopened {
     pub why: String,
 }
 
+/// The filesystem and mount the user chose. The kernel mount ID changes
+/// on every re-mount, even when a card reader reuses the same block path.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MountedDrive {
+    pub block: String,
+    pub uuid: String,
+    pub at: PathBuf,
+    pub name: String,
+    pub drive_id: String,
+    pub mount_id: u64,
+}
+
+struct Unmount {
+    drive: MountedDrive,
+    /// After success keep it pending until UDisks reports the mount gone.
+    task: Option<aizome_sys::Task<()>>,
+}
+
+fn mount_id(at: &Path) -> Option<u64> {
+    let path = std::ffi::CString::new(at.as_os_str().as_bytes()).ok()?;
+    // SAFETY: statx writes into this buffer only for the duration of the
+    // call; the C string remains valid throughout.
+    let mut stat: libc::statx = unsafe { std::mem::zeroed() };
+    let flags = libc::AT_NO_AUTOMOUNT | libc::AT_STATX_DONT_SYNC;
+    for mask in [libc::STATX_MNT_ID_UNIQUE, libc::STATX_MNT_ID] {
+        let rc = unsafe { libc::statx(libc::AT_FDCWD, path.as_ptr(), flags, mask, &mut stat) };
+        if rc == 0 && stat.stx_mask & mask != 0 {
+            return Some(stat.stx_mnt_id);
+        }
+    }
+    None
+}
+
+fn unmountable(
+    state: &DisksState,
+    login: &str,
+    home: &Path,
+    mount_id: impl Fn(&Path) -> Option<u64>,
+) -> Vec<MountedDrive> {
+    if Path::new(login).file_name() != Some(std::ffi::OsStr::new(login)) {
+        return Vec::new();
+    }
+    let mut seen = HashSet::new();
+    let system_drive = state.system_volume(&home.to_string_lossy()).and_then(|v| v.drive);
+    let roots = [Path::new("/run/media").join(login), Path::new("/media").join(login)];
+    state
+        .volumes()
+        .into_iter()
+        .filter_map(|v| {
+            let block = state.block(&v.block)?;
+            let drive = state.drive_of(block)?;
+            if v.image_file.is_some()
+                || system_drive.as_ref() == Some(&drive.path)
+                || !(drive.removable
+                    || drive.media_removable
+                    || matches!(drive.connection_bus.as_str(), "usb" | "sdio" | "ieee1394" | "thunderbolt"))
+            {
+                return None;
+            }
+            // UDisks unmounts a filesystem, not a caller-specified mount
+            // point. Other mounts of this block must be left alone.
+            let [at] = block.filesystem.as_ref()?.mount_points.as_slice() else { return None };
+            let at = Path::new(at);
+            if !roots.iter().any(|r| at.parent() == Some(r.as_path())) {
+                return None;
+            }
+            let drive_id = [&drive.wwn, &drive.serial, &drive.id, &drive.path].into_iter().find(|id| !id.is_empty())?;
+            Some(MountedDrive {
+                block: v.block,
+                uuid: block.id_uuid.clone(),
+                at: at.to_owned(),
+                name: v.name,
+                drive_id: drive_id.clone(),
+                mount_id: mount_id(at)?,
+            })
+        })
+        .filter(|d| seen.insert(d.mount_id))
+        .collect()
+}
+
 /// The drives said not to open, each once until it opens.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Warned {
@@ -51,6 +132,11 @@ pub struct Drives {
     pub elsewhere: HashSet<String>,
     /// UDisks's drives looked at once (those to open are being opened).
     pub looked: bool,
+    /// Mounted blocks, their UUIDs and locations. Changes in free space or
+    /// UDisks job progress need no new scan.
+    mounted: Vec<(String, String, String)>,
+    available: Vec<MountedDrive>,
+    unmounts: Vec<Unmount>,
     path: std::path::PathBuf,
 }
 
@@ -120,20 +206,95 @@ impl Drives {
 }
 
 impl Chanoma {
+    /// Mounted removable filesystems in this account's own media folders.
+    pub fn mounted_drives(&self) -> Vec<MountedDrive> {
+        self.drives.available.clone()
+    }
+
+    pub fn unmounting(&self, drive: &MountedDrive) -> bool {
+        self.drives.unmounts.iter().any(|u| u.drive.block == drive.block)
+    }
+
+    pub fn unmount_drive(&mut self, drive: MountedDrive, cx: &mut Cx<Msg>) {
+        if !self.is_grownup() || self.unmounting(&drive) {
+            return;
+        }
+        if !self.drives.available.contains(&drive) {
+            self.toast_note(ui::Note::Drive, "That drive is no longer mounted there", cx);
+            return;
+        }
+        let Some(disks) = &self.drives.disks else { return };
+        let expected = drive.clone();
+        let login = self.config.account.0.clone();
+        let home = self.config.home.clone();
+        let task = disks
+            .unmount_if(&drive.block, move |state| unmountable(state, &login, &home, mount_id).contains(&expected));
+        self.drives.unmounts.push(Unmount { drive, task: Some(task) });
+    }
+
+    fn finished_unmounts(&mut self, cx: &mut Cx<Msg>) {
+        let mut notes = Vec::new();
+        self.drives.unmounts.retain_mut(|u| {
+            let Some(task) = &u.task else { return self.drives.available.contains(&u.drive) };
+            match task.take() {
+                None => true,
+                Some(Ok(())) => {
+                    log::info!("chanoma: unmounted {} from {}", u.drive.name, u.drive.at.display());
+                    notes.push(format!("Unmounted {}", u.drive.name));
+                    u.task = None;
+                    self.drives.available.contains(&u.drive)
+                }
+                Some(Err(error)) => {
+                    log::warn!("chanoma: couldn't unmount {}: {error}", u.drive.name);
+                    let why = if matches!(&error, aizome_sys::Error::DBus { name, .. } if name.ends_with(".DeviceBusy"))
+                    {
+                        "It's in use. Close anything using the drive and try again".into()
+                    } else {
+                        error.to_string()
+                    };
+                    notes.push(format!("Couldn't unmount {}: {why}", u.drive.name));
+                    false
+                }
+            }
+        });
+        for note in notes {
+            self.toast_note(ui::Note::Drive, note, cx);
+        }
+    }
+
     /// UDisks said something: open what's new, and take in what opened.
     pub fn drives_changed(&mut self, cx: &mut Cx<Msg>) {
         let Some(disks) = &self.drives.disks else { return };
         let mut outcomes = self.drives.automount.update(disks);
-        outcomes.extend(elsewhere(&disks.snapshot(), &mut self.drives.elsewhere));
+        let state = disks.snapshot();
+        self.drives.available = unmountable(&state, &self.config.account.0, &self.config.home, mount_id);
+        self.drives.available.retain(|d| !self.drives.automount.opening().iter().any(|o| o.volume.block == d.block));
+        outcomes.extend(elsewhere(&state, &mut self.drives.elsewhere));
         self.drives.looked |= disks.available();
-        self.opened(outcomes, cx);
+        let roots = &self.config.mounts;
+        let mut mounted = Vec::new();
+        for b in &state.blocks {
+            if let Some(fs) = &b.filesystem {
+                for at in &fs.mount_points {
+                    if roots.iter().any(|r| Path::new(at).starts_with(r)) {
+                        mounted.push((b.path.clone(), b.id_uuid.clone(), at.clone()));
+                    }
+                }
+            }
+        }
+        mounted.sort();
+        let changed = self.drives.mounted != mounted;
+        self.drives.mounted = mounted;
+        let media_folders = self.settings.folders.iter().any(|f| roots.iter().any(|r| f.starts_with(r)));
+        self.opened(outcomes, changed && media_folders, cx);
+        self.finished_unmounts(cx);
         self.splash_check();
     }
 
     /// Drives that finished opening: their folders come back, and those
     /// that couldn't be opened are said (each once).
-    pub fn opened(&mut self, outcomes: Vec<Outcome>, cx: &mut Cx<Msg>) {
-        let mut any = false;
+    pub fn opened(&mut self, outcomes: Vec<Outcome>, mounts_changed: bool, cx: &mut Cx<Msg>) {
+        let mut any = mounts_changed;
         let mut said = Vec::new();
         let mut changed = false;
         for o in outcomes {
@@ -192,6 +353,49 @@ mod tests {
     use super::*;
     use aizome_sys::disks::{BlockDevice, Drive, Filesystem};
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn only_this_accounts_mounted_external_filesystems_can_be_unmounted() {
+        let disk = |id: &str, drive: &str, mounts: &[&str]| BlockDevice {
+            path: id.into(),
+            drive: Some(drive.into()),
+            id_label: "Games".into(),
+            filesystem: Some(Filesystem {
+                mount_points: mounts.iter().map(|m| m.to_string()).collect(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let state = DisksState {
+            available: true,
+            drives: vec![
+                Drive { path: "usb".into(), connection_bus: "usb".into(), serial: "123".into(), ..Default::default() },
+                Drive { path: "boot-usb".into(), removable: true, ..Default::default() },
+                Drive { path: "internal".into(), connection_bus: "ata".into(), ..Default::default() },
+            ],
+            blocks: vec![
+                disk("root", "boot-usb", &["/"]),
+                disk("boot-sibling", "boot-usb", &["/run/media/tv/boot-sibling"]),
+                disk("ok", "usb", &["/run/media/tv/Games"]),
+                disk("alias-of-ok", "usb", &["/run/media/tv/Games"]),
+                disk("ok2", "usb", &["/media/tv/Games1"]),
+                disk("unmounted", "usb", &[]),
+                disk("internal", "internal", &["/run/media/tv/internal"]),
+                disk("other-user", "usb", &["/run/media/other/Games"]),
+                disk("shared", "usb", &["/mnt/drive"]),
+                disk("also-in-use", "usb", &["/run/media/tv/drive", "/srv/library"]),
+            ],
+            ..Default::default()
+        };
+        let read =
+            |id| unmountable(&state, "tv", Path::new("/home/tv"), |p| Some(if p.ends_with("Games1") { 2 } else { id }));
+        let found = read(1);
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0].at, Path::new("/run/media/tv/Games"));
+        assert_eq!(found[0].drive_id, "123", "preserve identity even without a filesystem UUID");
+        assert_eq!(found[1].at, Path::new("/media/tv/Games1"));
+        assert_ne!(found[0], read(3)[0], "a replacement mount at the same path is a new selection");
+    }
 
     #[test]
     fn a_drive_open_in_another_accounts_folder_is_said_once_while_it_stays_there() {
