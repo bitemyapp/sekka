@@ -130,6 +130,8 @@ impl Greeter {
                 self.couch.pads.retain(|p| p.id != info.id);
                 self.couch.pads.push(info);
                 self.couch.pads.sort_by_key(|p| p.slot);
+                self.last_input = std::time::Instant::now();
+                self.maybe_wake_webos();
             }
             PadEvent::Disconnected { id, .. } => {
                 self.couch.pads.retain(|p| p.id != id);
@@ -146,7 +148,9 @@ impl Greeter {
             PadEvent::Raw { .. } => {}
             PadEvent::Nav { id, dir, .. } => {
                 self.couch.in_hand = Some(id);
-                if std::mem::take(&mut self.couch.swallow_nav) || self.wake(cx) {
+                let woke = self.wake(cx);
+                self.note_user_input(woke);
+                if std::mem::take(&mut self.couch.swallow_nav) || woke {
                     return;
                 }
                 // The PIN's arrows are the direction pad's presses, once
@@ -165,9 +169,13 @@ impl Greeter {
                 if self.couch.pin {
                     let have = self.couch.have();
                     let chorded = self.couch.chords.button(id, have, button, pressed);
-                    if pressed && self.wake(cx) {
-                        self.couch.swallow_nav = arrow;
-                        return;
+                    if pressed {
+                        let woke = self.wake(cx);
+                        self.note_user_input(woke || button == Button::Guide);
+                        if woke {
+                            self.couch.swallow_nav = arrow;
+                            return;
+                        }
                     }
                     return match chorded {
                         Chorded::Digit(b) => self.pin_press(b, cx),
@@ -178,7 +186,9 @@ impl Greeter {
                 if !pressed {
                     return;
                 }
-                if self.wake(cx) {
+                let woke = self.wake(cx);
+                self.note_user_input(woke || button == Button::Guide);
+                if woke {
                     self.couch.swallow_nav = arrow;
                     return;
                 }

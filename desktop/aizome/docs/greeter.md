@@ -104,8 +104,11 @@ the first person's session.
   (logind gives the person at the login screen them), AccountsService's pictures and
   public display scales, and
   its own state, `/var/lib/aizome-greeter/state.toml` (mode 0700, the
-  greeter's). The state holds who logged in last and each person's
-  session, nothing secret. Nothing in people's homes is read.
+  greeter's) and, when an LG webOS TV has been paired in Chanoma, its
+  private copy `/var/lib/aizome-greeter/lg-tv.json` (mode 0600, written
+  by the unprivileged socket-activated `aizome-greeter-tv.service` only
+  for root, the TV account, or `wheel` administrators). Nothing in
+  people's homes is read.
 - **What it can do.** Power actions go to logind through `systemctl`, and
   polkit lets the person at the login screen take them.
 
@@ -146,6 +149,8 @@ Its keys:
 | `wallpaper` | `auto` | `night`, `day` or `auto` |
 | `power` | true | the power menu |
 | `controllers` | true | a game controller works it (`programs.aizome.greeter.controllers`) |
+| `webos` | true | wake a paired LG webOS TV and switch its HDMI input over LAN (`programs.aizome.greeter.webos`) |
+| `webos_config` | `/var/lib/aizome-greeter/lg-tv.json` | private LG TV target synced from Chanoma |
 | `controller_database` | SDL's, from nixpkgs | for controllers whose drivers name their buttons their own way |
 | `tv_session` | `aizome-chanoma-session` | the TV account's session |
 | `compositor`, `compositor_settings` | Aizome's, with the system's keyboard layout | |

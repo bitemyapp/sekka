@@ -8,7 +8,7 @@ use aizome_greeter::config::{CONFIG, Config};
 
 fn main() {
     let mut config = PathBuf::from(CONFIG);
-    let (mut nested, mut demo) = (false, false);
+    let (mut nested, mut demo, mut no_webos, mut serve_tv_config) = (false, false, false, false);
     let mut session: Option<String> = None;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
@@ -23,6 +23,8 @@ fn main() {
                 None => usage(2),
             },
             "--demo" => demo = true,
+            "--no-webos" => no_webos = true,
+            "--serve-tv-config" => serve_tv_config = true,
             "-h" | "--help" => usage(0),
             "-V" | "--version" => {
                 println!("aizome-greeter {}", env!("CARGO_PKG_VERSION"));
@@ -32,12 +34,18 @@ fn main() {
         }
     }
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+    if serve_tv_config {
+        std::process::exit(aizome_greeter::webos_sync::serve_systemd(aizome_greeter::webos_sync::default_path()));
+    }
     // A broken configuration mustn't keep anyone from logging in: say so,
     // and come up with the defaults.
-    let cfg = Config::load(&config).unwrap_or_else(|e| {
+    let mut cfg = Config::load(&config).unwrap_or_else(|e| {
         log::error!("{e}; using the defaults");
         Config::default()
     });
+    if no_webos || nested {
+        cfg.webos = false;
+    }
     if let Some(id) = session {
         std::process::exit(start_session(&cfg, &id));
     }

@@ -26,6 +26,7 @@ pub mod splash;
 pub mod state;
 pub mod time;
 pub mod typing;
+pub mod webos;
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -87,6 +88,8 @@ const HOME_HELD: Duration = Duration::from_secs(1);
 /// How long what a look through the folders found stays in the header:
 /// longer than a toast, which may cover it.
 pub const LOOK_SAID: Duration = Duration::from_secs(8);
+/// Idle time before the next user/controller input wakes a paired LG TV.
+const TV_IDLE_WAKE: Duration = Duration::from_secs(60);
 
 /// What menus hear, from a controller or the keyboard.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -209,6 +212,16 @@ pub enum Msg {
     Outputs,
     /// Ask the page what has its keyboard (for Chanoma's).
     AskPage,
+    /// systemd-logind session/power events (system resume).
+    Power,
+    /// LG webOS SSDP discovery finished.
+    WebOsFound(Result<Vec<crate::webos::DiscoveredTv>, String>),
+    /// The LG TV is showing the pairing confirmation prompt on screen.
+    WebOsPrompt(u64),
+    /// LG webOS pairing completed or failed.
+    WebOsPaired(u64, Result<crate::webos::PairResult, crate::webos::WebOsError>),
+    /// LG webOS wake & switch finished (`bool`: manual test vs automatic).
+    WebOsWake(bool, Result<crate::webos::SwitchOutcome, crate::webos::WebOsError>),
     /// Another launch: come forward.
     Activate,
     Quit,
@@ -240,6 +253,8 @@ pub enum Screen {
     Search,
     /// Signing in with the computer's account, the PIN forgotten.
     Reset,
+    /// Entering an LG TV's IP address on screen.
+    TvIp,
     /// Something went wrong: what.
     Problem(String, String),
 }
@@ -333,6 +348,8 @@ pub enum Removal {
     Folder(usize),
     /// A website added, by its place.
     Site(usize),
+    /// The paired LG webOS TV.
+    LgTv,
 }
 
 /// What the program runs with: real devices, or a test's stand-ins.
@@ -386,6 +403,9 @@ pub struct Config {
     /// Open the drives plugged in, as Chanoma starts and as they come
     /// (UDisks), so their folders are there without anyone opening them.
     pub drives: bool,
+    /// Control a paired LG webOS TV over the local network (EDID detection,
+    /// SSDP, Wake-on-LAN, SSAP, and logind resume wake).
+    pub webos: bool,
     /// The TV account's Chanoma (`--tv`, `aizome_sys::tv`): its session is
     /// Chanoma alone, so leaving logs out, kids may too, and a forgotten PIN
     /// is forgotten from a grown-up's own account.
@@ -441,6 +461,7 @@ impl Config {
             },
             mpris: true,
             drives: true,
+            webos: true,
             tv: false,
             after_crash: None,
             compositor: true,
@@ -597,6 +618,12 @@ pub struct Chanoma {
     pub keyboard_watch: Option<aizome_kit::TimerHandle>,
     /// The drives, opened as they come ([`drives`]).
     pub drives: drives::Drives,
+    /// systemd-logind watcher for wake-on-resume (only started when `config.webos` is true).
+    pub logind: Option<aizome_sys::power::Logind>,
+    /// LG webOS TV discovery, pairing, and wake/switch controller.
+    pub lgtv: webos::LgTvState,
+    /// Manual LG TV IP address prompt.
+    pub tv_ip: Option<webos::TvIpPrompt>,
 }
 
 impl Chanoma {
@@ -721,6 +748,9 @@ impl Chanoma {
             stage_asked: "",
             keyboard_watch: None,
             drives: drives::Drives::load(&config.dirs),
+            logind: None,
+            lgtv: webos::LgTvState::default(),
+            tv_ip: None,
             config,
         }
     }
@@ -876,6 +906,33 @@ impl Chanoma {
         }
     }
 
+    /// Wake the paired LG TV on Home or on the first user/controller input
+    /// after being idle for at least [`TV_IDLE_WAKE`].
+    fn maybe_wake_tv_on_input(&mut self, msg: &Msg, idle: Duration, cx: &mut Cx<Msg>) {
+        let is_home = match msg {
+            Msg::Pad(PadEvent::Button { button: Button::Guide, pressed: true, .. }) => self.setup.is_none(),
+            Msg::Input(Input::Home) => true,
+            Msg::Click(Target::Hint(Button::Guide)) => self.pairing.is_none(),
+            Msg::PairingClick { session, revision, modal, target: Target::Hint(Button::Guide) } => {
+                *session == self.pairing_session
+                    && self.modal.is_some() == *modal
+                    && self.pairing.as_ref().is_some_and(|p| p.revision == *revision)
+            }
+            _ => false,
+        };
+        let is_activity = matches!(
+            msg,
+            Msg::Pad(PadEvent::Nav { .. } | PadEvent::Button { pressed: true, .. })
+                | Msg::Input(_)
+                | Msg::Click(_)
+                | Msg::PairingClick { .. }
+                | Msg::Moved { .. }
+        );
+        if is_home || (is_activity && idle >= TV_IDLE_WAKE) {
+            self.maybe_wake_tv(false, cx);
+        }
+    }
+
     pub fn lock(&mut self, cx: &mut Cx<Msg>) {
         self.grownup = None;
         log::info!("chanoma: kids' mode");
@@ -894,8 +951,11 @@ impl Chanoma {
         {
             self.go(Screen::Home, cx);
         }
-        if matches!(self.screen, Screen::GrownUps | Screen::Pairing | Screen::SetUpPad | Screen::Folders) {
+        if matches!(self.screen, Screen::GrownUps | Screen::Pairing | Screen::SetUpPad | Screen::Folders | Screen::TvIp)
+        {
             self.picker = None;
+            self.tv_ip = None;
+            self.cancel_lgtv_pair();
             self.leave_grownups(cx);
             self.go(Screen::Home, cx);
         }
@@ -1121,6 +1181,7 @@ impl Chanoma {
                     self.pairing_controller_ready(&ready, cx);
                 }
                 self.restore_home_marks(&marks);
+                self.maybe_wake_tv(false, cx);
             }
             PadEvent::Disconnected { id, slot } => {
                 let marks = self.home_marks();
@@ -1269,7 +1330,7 @@ impl Chanoma {
             Button::R1 => Some(Input::Next),
             Button::North => Some(Input::Alt),
             // Searching, the left face button takes a letter back.
-            Button::West if matches!(self.screen, Screen::Search | Screen::Reset) => Some(Input::Erase),
+            Button::West if matches!(self.screen, Screen::Search | Screen::Reset | Screen::TvIp) => Some(Input::Erase),
             _ => None,
         }
     }
@@ -1285,7 +1346,7 @@ impl Chanoma {
         let i = match i {
             _ if matches!(self.modal, Some(Modal::Pin { .. })) => i,
             // Searching, Backspace takes a letter back and the space bar types.
-            _ if matches!(self.screen, Screen::Search | Screen::Reset) => i,
+            _ if matches!(self.screen, Screen::Search | Screen::Reset | Screen::TvIp) => i,
             Input::Erase => Input::Back,
             Input::Space => Input::Ok,
             _ => i,
@@ -1328,6 +1389,7 @@ impl Chanoma {
             Screen::Folders => self.picker_input(i, cx),
             Screen::Search => self.search_input(i, cx),
             Screen::Reset => self.reset_input(i, cx),
+            Screen::TvIp => self.tv_ip_input(i, cx),
             // The settings can't be read: the one way on is a grown-up's
             // sign-in (on the TV account, from their own account instead).
             Screen::Problem(..) if self.unreadable => {
@@ -1351,8 +1413,10 @@ impl Chanoma {
             Screen::Film => self.open_menu(MenuKind::Film, cx),
             Screen::SetUpPad => self.cancel_setup(cx),
             Screen::Pairing => self.stop_pairing(cx),
-            Screen::GrownUps | Screen::Folders => {
+            Screen::GrownUps | Screen::Folders | Screen::TvIp => {
                 self.picker = None;
+                self.tv_ip = None;
+                self.cancel_lgtv_pair();
                 self.leave_grownups(cx);
                 self.go(Screen::Home, cx);
             }
@@ -1407,17 +1471,22 @@ impl Chanoma {
                     .with_subtitle("Turn it on again to carry on")
             }
             // Keeping it comes first: a press too many keeps it.
-            MenuKind::Remove(what) => {
-                let (name, note) = match what {
-                    Removal::Folder(i) => {
-                        (self.settings.folders.get(i).map(|f| self.said(f).0).unwrap_or_default(), "Files stay put")
-                    }
-                    Removal::Site(i) => {
-                        (self.settings.custom_services.get(i).map(|c| c.name.clone()).unwrap_or_default(), "")
-                    }
-                };
-                Menu::new(format!("Remove {name}?"), &["Keep it", "Remove it from Chanoma"]).with_subtitle(note)
-            }
+            MenuKind::Remove(what) => match what {
+                Removal::Folder(i) => {
+                    let name = self.settings.folders.get(i).map(|f| self.said(f).0).unwrap_or_default();
+                    Menu::new(format!("Remove {name}?"), &["Keep it", "Remove it from Chanoma"])
+                        .with_subtitle("Files stay put")
+                }
+                Removal::Site(i) => {
+                    let name = self.settings.custom_services.get(i).map(|c| c.name.clone()).unwrap_or_default();
+                    Menu::new(format!("Remove {name}?"), &["Keep it", "Remove it from Chanoma"])
+                }
+                Removal::LgTv => {
+                    let name = self.settings.lg_tv.display_name().to_owned();
+                    Menu::new(format!("Forget {name}?"), &["Keep it", "Forget LG TV"])
+                        .with_subtitle("You can pair it again later")
+                }
+            },
             MenuKind::BluetoothDevice => {
                 let (title, items) = self.bluetooth_menu();
                 Menu::new(title, &items)
@@ -1930,6 +1999,7 @@ impl Chanoma {
             }
             (Target::Key(k), false) if self.screen == Screen::Search => self.search_click_key(k, cx),
             (Target::Key(k), false) if self.screen == Screen::Reset => self.reset_click_key(k, cx),
+            (Target::Key(k), false) if self.screen == Screen::TvIp => self.tv_ip_click_key(k, cx),
             (Target::Key(k), false) => self.keyboard_click(k, cx),
         }
     }
@@ -2101,6 +2171,7 @@ impl Chanoma {
                 self.search_keyboard().map(Overlay::Keyboard)
             }
             None if self.screen == Screen::Reset => self.reset_keyboard().map(Overlay::Keyboard),
+            None if self.screen == Screen::TvIp => self.tv_ip_keyboard().map(Overlay::Keyboard),
             None if self.bar_until.is_some() => Some(Overlay::Top(self.top_bar())),
             None => self.toast.as_ref().map(|(t, n, _)| Overlay::Toast(t.clone(), *n)),
         }
@@ -2253,6 +2324,11 @@ impl Chanoma {
                 let mut ch = self.chrome_titled(Vec::new());
                 ch.banner = None;
                 self.stage(self.scene(View::SignIn(self.reset_view()), Some(ch)))
+            }
+            Screen::TvIp => {
+                let mut ch = self.chrome_titled(Vec::new());
+                ch.banner = None;
+                self.stage(self.scene(View::SignIn(self.tv_ip_view()), Some(ch)))
             }
             Screen::Episodes(s) => {
                 let g = self.episodes_view(*s);
@@ -2471,6 +2547,7 @@ impl Program for Chanoma {
             self.drives.watch(tx.clone());
         }
         self.keep_awake();
+        self.init_webos(tx.clone(), cx);
         self.outputs_changed(cx);
         self.start_splash(cx);
         if self.config.scan {
@@ -2533,6 +2610,8 @@ impl Chanoma {
     /// Handle a message. [`Program::update`] does, and then says what
     /// couldn't be saved while it did.
     fn handle(&mut self, msg: Msg, cx: &mut Cx<Msg>) {
+        let idle = self.last_input.elapsed();
+        self.maybe_wake_tv_on_input(&msg, idle, cx);
         if self.input_seen(&msg, cx) {
             return;
         }
@@ -2714,6 +2793,11 @@ impl Chanoma {
                 }
             }
             Msg::AskPage => self.ask_page(cx),
+            Msg::Power => self.power_changed(cx),
+            Msg::WebOsFound(res) => self.lgtv_found(res, cx),
+            Msg::WebOsPrompt(session) => self.lgtv_prompted(session, cx),
+            Msg::WebOsPaired(session, res) => self.lgtv_paired(session, res, cx),
+            Msg::WebOsWake(manual, res) => self.webos_wake_done(manual, res, cx),
             Msg::Activate => cx.activate(self.window),
             Msg::Quit => {
                 self.shutdown();
@@ -2743,6 +2827,8 @@ impl Chanoma {
 
     pub fn shutdown(&mut self) {
         self.end_pairing();
+        self.cancel_lgtv_pair();
+        self.logind = None;
         // One still starting may never come back to be stopped.
         match self.game.take() {
             Some(g) if g.started => g.session.stop(true),
@@ -2833,7 +2919,7 @@ mod tests {
     #[test]
     fn nintendos_controllers_say_yes_on_the_right() {
         let dirs = Dirs::under(&std::env::temp_dir().join(format!("chanoma-unit-{}", std::process::id())));
-        let app = Chanoma::new(Config { dirs, scan: false, pads: false, ..Config::standard() });
+        let app = Chanoma::new(Config { dirs, scan: false, pads: false, webos: false, ..Config::standard() });
         assert_eq!(app.ok_button(Family::Xbox), Button::South);
         assert_eq!(app.ok_button(Family::Nintendo), Button::East);
         assert_eq!(app.back_button(Family::Nintendo), Button::South);
@@ -2843,7 +2929,7 @@ mod tests {
     fn box_art_missing_by_the_databases_name_is_asked_for_by_the_files() {
         let dirs = Dirs::under(&std::env::temp_dir().join(format!("chanoma-unit-art-{}", std::process::id())));
         let art = dirs.art();
-        let mut app = Chanoma::new(Config { dirs, scan: false, pads: false, ..Config::standard() });
+        let mut app = Chanoma::new(Config { dirs, scan: false, pads: false, webos: false, ..Config::standard() });
         let g = crate::library::Game {
             key: "dreamcast/Crazy Taxi (USA).chd".into(),
             title: "Crazy Taxi".into(),
@@ -2873,7 +2959,8 @@ mod tests {
         std::fs::create_dir_all(root.join("bios")).unwrap();
         std::fs::write(root.join("bios/scph5501.bin"), b"a console's own").unwrap();
         let dirs = Dirs::under(&root);
-        let mut app = Chanoma::new(Config { dirs: dirs.clone(), scan: false, pads: false, ..Config::standard() });
+        let mut app =
+            Chanoma::new(Config { dirs: dirs.clone(), scan: false, pads: false, webos: false, ..Config::standard() });
         app.settings.folders = vec![games.clone()];
         let g = crate::library::Game {
             key: "psx/Test Quest (USA).cue".into(),

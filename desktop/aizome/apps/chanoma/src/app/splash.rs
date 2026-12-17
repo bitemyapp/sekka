@@ -98,7 +98,8 @@ mod tests {
     fn app(here: bool) -> Chanoma {
         let dirs =
             crate::store::Dirs::under(&std::env::temp_dir().join(format!("chanoma-splash-{}", std::process::id())));
-        let mut app = Chanoma::new(crate::Config { dirs, scan: false, pads: false, ..crate::Config::standard() });
+        let mut app =
+            Chanoma::new(crate::Config { dirs, scan: false, pads: false, webos: false, ..crate::Config::standard() });
         let folder = PathBuf::from("/run/media/ann/Stick/roms");
         app.settings.folders = vec![folder.clone()];
         app.library = Arc::new(Library { held: vec![Held { folder, here, ..Held::default() }], ..Library::default() });

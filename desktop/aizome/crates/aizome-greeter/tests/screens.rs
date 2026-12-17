@@ -78,6 +78,7 @@ fn config() -> Config {
         x11_prefix: vec!["startx".into(), "/usr/bin/env".into()],
         wallpaper_night: wallpaper(),
         wallpaper_day: wallpaper(),
+        webos: false,
         ..Config::default()
     }
 }
@@ -483,4 +484,88 @@ fn the_tv_accounts_pin_typed_wrong_is_refused_as_a_pin() {
         auth_message: "Your password will expire in 3 days".into(),
     }));
     assert!(h.texts(w).iter().any(|t| t == "Your password will expire in 3 days"), "{:?}", h.texts(w));
+}
+
+#[test]
+fn greeter_wakes_paired_lg_webos_tv_on_launch_resume_controller_and_idle() {
+    use std::time::{Duration, Instant};
+
+    use aizome_gamepad::{Button, Dir, Family, PadEvent};
+    use aizome_greeter::app::WEBOS_IDLE_WAKE;
+    use aizome_sofa::webos::SavedTv;
+    use aizome_sys::power::SessionEvent;
+
+    let dir = std::env::temp_dir().join(format!("aizome-greeter-webos-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let tv_path = dir.join("lg-tv.json");
+    SavedTv {
+        enabled: true,
+        ip: "192.168.1.50".into(),
+        mac: "a8:23:fe:11:22:33".into(),
+        name: "LG OLED".into(),
+        client_key: "deadbeef1234".into(),
+        hdmi_input: 2,
+    }
+    .write_or_remove(&tv_path)
+    .unwrap();
+
+    // 1. With webos enabled and a saved paired TV: wakes on launch.
+    let mut cfg = config();
+    cfg.webos = true;
+    cfg.webos_config = tv_path.clone();
+    let users = people();
+    let accounts = Accounts { tv: None, visible: users };
+    let mut h =
+        Harness::new(Greeter::with(cfg, State::default(), accounts, sessions(), "tanaris".into(), false, false));
+    h.set_outputs(vec![output()]);
+    assert_eq!(h.program().webos_target.as_ref().map(|t| t.hdmi_input), Some(2));
+    assert_eq!(h.program().webos_wakes, 1, "launch wakes paired LG TV");
+    assert!(h.program().logind.is_none(), "headless tests never touch logind");
+
+    // 2. Active mouse/keyboard activity within WEBOS_IDLE_WAKE does not spam wakes.
+    h.send(Msg::Pointer);
+    h.send(Msg::Next);
+    assert_eq!(h.program().webos_wakes, 1);
+
+    // 3. First mouse movement or keypress after >= WEBOS_IDLE_WAKE triggers wake.
+    h.program_mut().last_input = Instant::now() - (WEBOS_IDLE_WAKE + Duration::from_secs(1));
+    h.send(Msg::Pointer);
+    assert_eq!(h.program().webos_wakes, 2);
+    h.send(Msg::Pointer);
+    assert_eq!(h.program().webos_wakes, 2, "subsequent mouse move stays quiet");
+
+    // 4. Controller connect, first couch press, and Guide button wake immediately.
+    h.send(Msg::Pad(PadEvent::Connected(controller(1, Family::Nintendo))));
+    assert_eq!(h.program().webos_wakes, 3);
+    // First button press wakes the couch UI and wakes the TV once.
+    press(&mut h, Button::South);
+    assert_eq!(h.program().webos_wakes, 4);
+    // Subsequent nav within idle window does not wake.
+    push(&mut h, Dir::Right);
+    assert_eq!(h.program().webos_wakes, 4);
+    // Guide button wakes explicitly on press (not release).
+    press(&mut h, Button::Guide);
+    assert_eq!(h.program().webos_wakes, 5);
+
+    // 5. System resume wakes; PrepareForSleep does not.
+    h.program_mut().on_power_event(SessionEvent::PrepareForSleep);
+    assert_eq!(h.program().webos_wakes, 5);
+    h.program_mut().on_power_event(SessionEvent::Resumed);
+    assert_eq!(h.program().webos_wakes, 6);
+
+    // 6. With webos disabled (--no-webos / webos = false): no target loaded and no wakes.
+    let mut off = config();
+    off.webos = false;
+    off.webos_config = tv_path;
+    let accounts2 = Accounts { tv: None, visible: people() };
+    let mut h2 =
+        Harness::new(Greeter::with(off, State::default(), accounts2, sessions(), "tanaris".into(), false, false));
+    h2.set_outputs(vec![output()]);
+    assert!(h2.program().webos_target.is_none());
+    assert_eq!(h2.program().webos_wakes, 0);
+    h2.program_mut().on_power_event(SessionEvent::Resumed);
+    assert_eq!(h2.program().webos_wakes, 0);
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

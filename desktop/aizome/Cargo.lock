@@ -560,6 +560,15 @@ dependencies = [
  "aizome-gamepad",
  "aizome-kit",
  "aizome-theme",
+ "base64 0.23.1",
+ "libc",
+ "log",
+ "roxmltree 0.21.1",
+ "rustls",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "ureq",
 ]
 
 [[package]]

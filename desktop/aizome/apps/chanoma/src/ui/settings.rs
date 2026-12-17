@@ -56,6 +56,18 @@ pub enum Do {
     Pair,
     /// Manage a paired Bluetooth controller (connect, forget and pair again, forget).
     Manage,
+    /// Discover LG webOS TVs on the local network.
+    FindTv,
+    /// Pair with an LG webOS TV over the local network.
+    PairTv,
+    /// Enter a TV's IP address on screen.
+    EnterIp,
+    /// Send a test Wake-on-LAN and HDMI input switch.
+    TestTv,
+    /// Forget a paired TV (after asking).
+    Forget,
+    /// Cancel an in-progress TV pairing attempt.
+    Cancel,
     /// Remap a controller's buttons.
     SetUp,
     /// Pulse a controller's vibration motors.
@@ -79,6 +91,12 @@ impl Do {
             Do::KeepFromKids => Icon::EyeOff,
             Do::Pair => Icon::Bluetooth,
             Do::Manage => Icon::Settings,
+            Do::FindTv => Icon::Search,
+            Do::PairTv => Icon::Tv,
+            Do::EnterIp => Icon::Keyboard,
+            Do::TestTv => Icon::Power,
+            Do::Forget => Icon::Trash,
+            Do::Cancel => Icon::X,
             Do::SetUp => Icon::SlidersHorizontal,
             Do::TestRumble => Icon::Gamepad2,
             Do::ResetLayout => Icon::RefreshCw,
@@ -99,6 +117,12 @@ impl Do {
             Do::KeepFromKids => "Keep from kids",
             Do::Pair => "Pair",
             Do::Manage => "Options",
+            Do::FindTv => "Find",
+            Do::PairTv => "Pair",
+            Do::EnterIp => "Enter",
+            Do::TestTv => "Test",
+            Do::Forget => "Forget",
+            Do::Cancel => "Cancel",
             Do::SetUp => "Remap",
             Do::TestRumble => "Test",
             Do::ResetLayout => "Reset",
@@ -114,7 +138,7 @@ impl Do {
     fn ink(self, theme: &Theme) -> aizome_kit::Color {
         match self {
             Do::Add | Do::Allow => theme.role(Role::Success),
-            Do::Remove => theme.role(Role::Danger),
+            Do::Remove | Do::Forget => theme.role(Role::Danger),
             _ => theme.text(),
         }
     }

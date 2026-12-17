@@ -88,7 +88,8 @@ explicitly (and Chanoma also looks in NixOS's profiles).
 | `folders.rs` | Adding a folder: the places to start from, the folders that look like a collection, a folder's folders and what's directly in each, what the files index knows of one |
 | `art.rs` | Games' pictures beyond those beside them: what `gamelist.xml` names, and box art fetched from libretro-thumbnails and kept |
 | `watch.rs` | Chanoma starting again after a crash, saying what happened |
-| `app/` | The program: screens, input, home shelves, playing, settings, time, search, a forgotten PIN |
+| `webos` (`aizome-sofa`) | Shared LG webOS TV LAN control: DRM EDID HDMI port detection, SSDP discovery, `/proc/net/arp` MAC lookup, Wake-on-LAN, and a pure-Rust RFC 6455 WebSocket + SSAP client (`wss://:3001`, `ws://:3000` fallback), also used by `aizome-greeter` |
+| `app/` | The program: screens, input, home shelves, playing, settings, time, search, a forgotten PIN, LG TV setup and triggers |
 | `ui/` | What's drawn: a 1920 × 1080 stage scaled to the screen |
 
 ### Starting
@@ -1450,6 +1451,67 @@ group on NixOS, and `useradd` won't make an account whose group is
 already there, so the account could otherwise be removed once and never
 made again.
 
+### LG TV (LAN)
+
+On computers connected to an LG webOS television over HDMI where HDMI-CEC
+is unavailable or unreliable, Chanoma can wake the TV over the local
+network and switch it to Chanoma's HDMI input (`webos.rs`, `app/webos.rs`):
+
+- **TV settings required.** On the LG TV, turn on *Mobile TV On* (under
+  *General › External Devices › TV On With Mobile* — *Turn on via Wi-Fi*
+  and/or *Turn on via Bluetooth* / Wake-on-LAN) and *LG Connect Apps*
+  (under *Network* on older webOS releases). The computer and TV must be
+  on the same local network.
+- **Finding and pairing** (*Settings › Chanoma › LG TV (LAN)*):
+  - *Find LG TV on network* broadcasts SSDP `M-SEARCH` queries
+    (`urn:lge-com:service:webos-second-screen:1`, `MediaRenderer:1`,
+    `ssdp:all`), reads the TV's friendly name from its UPnP XML on the
+    answering IP, and looks up its MAC address (from SSDP `WAKEUP` or
+    `/proc/net/arp`). Selecting a discovered TV starts SSAP `PROMPT`
+    pairing and asks the user to choose *Accept* for `"Chanoma"` on the
+    TV screen.
+  - *Enter TV IP address…* provides a controller-, keyboard-, and
+    mouse-navigable on-screen keyboard fallback when SSDP is blocked or
+    the TV is on a separate multicast domain. After pairing succeeds, the
+    TV's MAC address is read from `/proc/net/arp` for Wake-on-LAN.
+- **EDID HDMI port auto-detection.** When enabled, Chanoma scans
+  connected `/sys/class/drm/card*-*/edid` connectors for an LG display
+  (`GSM`, manufacturer ID `0x1e 0x6d`) and parses its CEA-861 HDMI 1.4
+  Vendor-Specific Data Block (`03 0c 00 <AB> <CD>`) to infer the TV's
+  HDMI input (`1`–`4`, defaulting to `HDMI 1` if unavailable). Grown-ups
+  can override the port under *HDMI input*.
+- **Protocol and security boundaries.** Connections try `wss://<ip>:3001`
+  first (required by modern webOS 6+/22+) using `rustls` with a custom
+  certificate verifier strictly scoped to local LG TV LAN connections
+  (accepting the TV's self-signed certificate while still verifying TLS
+  handshake signatures), falling back to `ws://<ip>:3000` on older webOS
+  3–5 models. Saved TV settings (`lg_tv` in `chanoma.json`) keep the IP,
+  MAC, name, `client_key`, HDMI port, and auto-wake toggle; all fields
+  default cleanly for backwards compatibility with older config files.
+- **Wake and switch flow.** When paired and *Auto-wake & switch TV* is
+  on, Chanoma wakes and switches the TV on:
+  - Chanoma launch in `--tv` mode;
+  - system resume from suspend (`aizome_sys::power::Logind`'s
+    `SessionEvent::Resumed`, subscribed without holding a sleep delay
+    inhibitor);
+  - controller connection (`PadEvent::Connected`);
+  - pressing Home (`Input::Home` / `Button::Guide`) or the first user or
+    controller input after 60 seconds of idle.
+  A wake sends a UDP port 9 Wake-on-LAN magic packet burst if a MAC is
+  known (re-sending every 2 s while waiting for the TV or network link
+  after boot/resume), retries SSAP while the TV leaves standby, registers
+  with the saved `client_key`, sends a best-effort `turnOnScreen` (for
+  OLED Screen-Off / Always Ready standby), checks `getForegroundAppInfo`
+  so an already-selected HDMI input is left alone, and otherwise switches
+  via `ssap://tv/switchInput` with `ssap://system.launcher/launch`
+  fallback. A 9-second cooldown and single in-flight worker prevent event
+  bursts from stacking sockets. Pairing, changing the HDMI input, toggling
+  auto-wake, or forgetting the TV also syncs the target to the login
+  screen's unprivileged `aizome-greeter-tv.socket` helper so
+  `aizome-greeter` wakes and switches the LG TV before sign-in too.
+  `--no-webos` disables LG webOS network activity (and headless tests
+  always set `Config::webos = false`).
+
 ## Checking it
 
 ```sh
@@ -1997,3 +2059,11 @@ for the first three, a test named with each of the others.
   in: a choice is kept per show or film. Choosing a language hasn't been
   tried on a film with several sound tracks; the engine's test media
   have one each, so the matching is checked in unit tests only.
+- LG webOS LAN wake and HDMI input switching has been verified with unit
+  tests (real `LG TV SSCR2` EDID parsing, MAC/WOL magic packet encoding,
+  `/proc/net/arp` and SSDP XML parsing, RFC 6455 handshake/framing,
+  local loopback mock SSAP pairing/rejection/expired-key/already-on-HDMI/
+  switch+fallback servers, and controller cooldown) and headless
+  settings integration tests; live end-to-end validation against a
+  physical LG webOS TV on the LAN requires an LG TV with *Mobile TV On*
+  enabled on the same network.

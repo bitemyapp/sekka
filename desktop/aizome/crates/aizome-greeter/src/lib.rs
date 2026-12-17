@@ -15,16 +15,19 @@ pub mod sessions;
 pub mod sofa;
 pub mod users;
 pub mod view;
+pub mod webos_sync;
 
 pub const USAGE: &str = "\
-usage: aizome-greeter [--config PATH] [--nested] [--demo] | --session ID
+usage: aizome-greeter [--config PATH] [--nested] [--demo] [--no-webos] | --session ID | --serve-tv-config
 
 Aizome's login screen, run by greetd as its greeter. It starts Aizome's
 compositor for itself (without the shell) and stops it on the way out.
 
-  --config PATH   the configuration (default /etc/aizome/greeter.toml)
-  --nested        show in the current Wayland session instead of starting
-                  a compositor (to look at it)
-  --demo          pretend to be greetd: anyone, with the password aizome
-  --session ID    start session ID at once (what logging in by itself runs)
+  --config PATH      the configuration (default /etc/aizome/greeter.toml)
+  --nested           show in the current Wayland session instead of starting
+                     a compositor (to look at it)
+  --demo             pretend to be greetd: anyone, with the password aizome
+  --no-webos         disable LG webOS LAN wake and input switching
+  --session ID       start session ID at once (what logging in by itself runs)
+  --serve-tv-config  socket-activated helper for aizome-greeter-tv.socket
 ";

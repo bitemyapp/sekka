@@ -12,6 +12,8 @@ use super::look::*;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct SignIn {
+    pub icon: Icon,
+    pub role: Role,
     pub title: String,
     pub lines: Vec<String>,
     /// What went wrong, or that it's being checked.
@@ -22,7 +24,7 @@ pub struct SignIn {
 impl SignIn {
     pub fn paint(&self, c: &mut Canvas, theme: &Theme) {
         let mid = W / 2.0;
-        icon(c, Icon::Lock, Point::new(mid, 150.0), 64.0, theme.role(Role::Warning));
+        icon(c, self.icon, Point::new(mid, 150.0), 64.0, theme.role(self.role));
         text_centred(c, theme, &self.title, Point::new(mid, 232.0), font(HEADLINE - 4.0, BOLD), theme.text());
         let mut y = 292.0;
         for l in &self.lines {

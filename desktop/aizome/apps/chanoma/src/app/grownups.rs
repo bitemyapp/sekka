@@ -98,6 +98,8 @@ pub enum Sub {
     Controller(u32),
     /// Reorder all connected controllers across player slots on one page.
     PlayerOrder,
+    /// LG webOS TV wake and HDMI input switching over the local network.
+    LgTv,
 }
 
 /// Looking for games on the drives.
@@ -193,6 +195,15 @@ enum Act {
     Volume,
     Mute,
     Leave,
+    /// LG webOS TV (LAN) actions.
+    LgTvScan,
+    LgTvPairDiscovered(usize),
+    LgTvEnterIp,
+    LgTvCancelPair,
+    LgTvToggle,
+    LgTvHdmi,
+    LgTvTest,
+    LgTvForget,
 }
 
 const LIMITS: [Option<u32>; 9] =
@@ -827,6 +838,26 @@ impl Chanoma {
             DISPLAY => self.display_rows(&mut rows),
             SOUND => self.sound_rows(&mut rows),
             _ => {
+                let tv_note = if s.lg_tv.is_paired() {
+                    if s.lg_tv.enabled { format!("HDMI {}", s.lg_tv.clamped_hdmi()) } else { "Off".into() }
+                } else {
+                    "Not set up".into()
+                };
+                let tv_detail = if s.lg_tv.is_paired() {
+                    format!(
+                        "{} · {}",
+                        s.lg_tv.display_name(),
+                        if s.lg_tv.enabled { "Auto-wake & switch on" } else { "Auto-wake & switch off" }
+                    )
+                } else if let Some(edid) = &self.lgtv.edid {
+                    match edid.hdmi_input {
+                        Some(p) => format!("LG TV detected on HDMI {p} · Set up wake and input switching"),
+                        None => "LG display detected · Set up wake and input switching".into(),
+                    }
+                } else {
+                    "Wake an LG webOS TV and switch to this HDMI input over the network".into()
+                };
+                rows.push((Row::new("LG TV (LAN)", Value::Open(tv_note)).detail(tv_detail), Act::Open(Sub::LgTv)));
                 let leave = if self.config.tv {
                     Row::new("Log Out", Value::Do(Do::LogOut)).detail("Back to the login screen")
                 } else {
@@ -1141,6 +1172,126 @@ impl Chanoma {
                     rows.push((row, Act::ControllerSlot(p.id)));
                 }
             }
+            Sub::LgTv => {
+                if s.lg_tv.is_paired() {
+                    let hdmi = s.lg_tv.clamped_hdmi();
+                    rows.push((Row::heading("Paired TV"), Act::None));
+                    let mac_note = if s.lg_tv.mac.trim().is_empty() {
+                        "MAC unknown (Wake-on-LAN unavailable)".to_owned()
+                    } else {
+                        format!("MAC {}", s.lg_tv.mac.trim())
+                    };
+                    rows.push((
+                        Row::new(s.lg_tv.display_name().to_owned(), Value::Note(format!("HDMI {hdmi}")))
+                            .detail(format!("{} · {mac_note} · HDMI {hdmi}", s.lg_tv.ip.trim())),
+                        Act::None,
+                    ));
+                    rows.push((
+                        Row::new("Auto-wake & switch TV", Value::Switch(s.lg_tv.enabled)).detail(
+                            "Wake TV and switch to this HDMI input on login screen, launch, resume, or controller wake",
+                        ),
+                        Act::LgTvToggle,
+                    ));
+                    let hdmi_detail = match &self.lgtv.edid {
+                        Some(edid) if edid.hdmi_input.is_some() => {
+                            let port = edid.hdmi_input.unwrap();
+                            match edid.name.as_deref() {
+                                Some(name) => format!("EDID auto-detected HDMI {port} ({name})"),
+                                None => format!("EDID auto-detected HDMI {port}"),
+                            }
+                        }
+                        _ => "Which HDMI port on the LG TV this computer is plugged into".into(),
+                    };
+                    rows.push((
+                        Row::new("HDMI input", Value::Choice(format!("HDMI {hdmi}"))).detail(hdmi_detail),
+                        Act::LgTvHdmi,
+                    ));
+                    if self.lgtv.testing {
+                        rows.push((
+                            Row::new("Test wake & switch", Value::Note("Waking…".into()))
+                                .detail("Sending Wake-on-LAN and switching HDMI input…"),
+                            Act::None,
+                        ));
+                    } else {
+                        rows.push((
+                            Row::new("Test wake & switch", Value::Do(Do::TestTv))
+                                .detail("Send Wake-on-LAN and switch the TV to the chosen HDMI input now"),
+                            Act::LgTvTest,
+                        ));
+                    }
+                    rows.push((
+                        Row::new("Forget LG TV", Value::Do(Do::Forget))
+                            .detail("Remove saved TV address, MAC and pairing key"),
+                        Act::LgTvForget,
+                    ));
+                } else if let Some(pairing) = &self.lgtv.pairing {
+                    rows.push((Row::heading("Pairing LG TV"), Act::None));
+                    let (label, detail) = if pairing.prompted {
+                        ("Waiting for your TV…", "Choose Accept on your LG TV screen to finish pairing Chanoma")
+                    } else {
+                        (
+                            "Connecting to LG TV…",
+                            "Make sure the TV is on, on the same network, and Mobile TV On is enabled",
+                        )
+                    };
+                    rows.push((Row::new(label, Value::Note(pairing.ip.clone())).detail(detail), Act::None));
+                    rows.push((Row::new("Cancel pairing", Value::Do(Do::Cancel)), Act::LgTvCancelPair));
+                } else {
+                    rows.push((Row::heading("Set up an LG webOS TV"), Act::None));
+                    if self.lgtv.scanning {
+                        rows.push((
+                            Row::new("Find LG TV on network", Value::Note("Searching…".into()))
+                                .detail("Looking for LG webOS TVs on the local network…"),
+                            Act::None,
+                        ));
+                    } else {
+                        let scan_detail = if self.lgtv.scanned && self.lgtv.discovered.is_empty() {
+                            "No LG TVs answered. Turn on the TV and Mobile TV On / LG Connect Apps, or enter its IP."
+                                .to_owned()
+                        } else if let Some(edid) = &self.lgtv.edid {
+                            match (edid.name.as_deref(), edid.hdmi_input) {
+                                (Some(name), Some(p)) => {
+                                    format!("EDID detected {name} on HDMI {p} · Turn on Mobile TV On / LG Connect Apps")
+                                }
+                                (_, Some(p)) => {
+                                    format!("EDID detected LG TV on HDMI {p} · Turn on Mobile TV On / LG Connect Apps")
+                                }
+                                _ => "Turn on Mobile TV On / LG Connect Apps in the TV's network settings".to_owned(),
+                            }
+                        } else {
+                            "Turn on Mobile TV On / LG Connect Apps in the TV's network settings".to_owned()
+                        };
+                        rows.push((
+                            Row::new("Find LG TV on network", Value::Do(Do::FindTv)).detail(scan_detail),
+                            Act::LgTvScan,
+                        ));
+                    }
+                    if !self.lgtv.discovered.is_empty() {
+                        rows.push((Row::heading("LG TVs found"), Act::None));
+                        for (i, tv) in self.lgtv.discovered.iter().enumerate() {
+                            let detail = match &tv.mac {
+                                Some(mac) => format!("{} · MAC {mac} · Press to pair", tv.ip),
+                                None => format!("{} · Press to pair", tv.ip),
+                            };
+                            rows.push((
+                                Row::new(tv.display_name().to_owned(), Value::Do(Do::PairTv)).detail(detail),
+                                Act::LgTvPairDiscovered(i),
+                            ));
+                        }
+                    }
+                    if let Some(err) = &self.lgtv.last_error {
+                        rows.push((
+                            Row::new("Last attempt", Value::Note("Failed".into())).detail(err.clone()),
+                            Act::None,
+                        ));
+                    }
+                    rows.push((
+                        Row::new("Enter TV IP address…", Value::Do(Do::EnterIp))
+                            .detail("Type the TV's local IP address (for example, 192.168.1.50)"),
+                        Act::LgTvEnterIp,
+                    ));
+                }
+            }
         }
         rows
     }
@@ -1208,6 +1359,7 @@ impl Chanoma {
                 format!("Controllers › {name}")
             }
             Some(Sub::PlayerOrder) => "Controllers › Player order".into(),
+            Some(Sub::LgTv) => "Chanoma › LG TV (LAN)".into(),
             None if self.settings.setup_done => "Settings".into(),
             None => "Set up Chanoma".into(),
         };
@@ -1303,6 +1455,9 @@ impl Chanoma {
 
     /// Back from a page opened from a row, to that row.
     fn close_sub(&mut self) {
+        if self.grownups.sub == Some(Sub::LgTv) {
+            self.cancel_lgtv_pair();
+        }
         self.grownups.sub = None;
         self.grownups.row = self.grownups.back_to;
         self.grownups.first = 0;
@@ -1392,6 +1547,12 @@ impl Chanoma {
             }
             Act::Display(name, what) => {
                 self.step_display(&name, what, forward, cx);
+                return;
+            }
+            Act::LgTvHdmi => {
+                self.settings.lg_tv.hdmi_input = cycle(&[1u8, 2, 3, 4], self.settings.lg_tv.clamped_hdmi(), forward);
+                self.save_settings();
+                self.sync_greeter_tv();
                 return;
             }
             _ => return,
@@ -1601,6 +1762,22 @@ impl Chanoma {
                 self.shutdown();
                 cx.quit();
             }
+            Act::LgTvScan => self.start_lgtv_scan(cx),
+            Act::LgTvPairDiscovered(i) => {
+                if let Some(tv) = self.lgtv.discovered.get(i).cloned() {
+                    self.start_lgtv_pair(tv.ip, tv.name, tv.mac, cx);
+                }
+            }
+            Act::LgTvEnterIp => self.open_tv_ip(cx),
+            Act::LgTvCancelPair => self.cancel_lgtv_pair(),
+            Act::LgTvToggle => {
+                self.settings.lg_tv.enabled = !self.settings.lg_tv.enabled;
+                self.save_settings();
+                self.sync_greeter_tv();
+            }
+            Act::LgTvHdmi => self.change(act, true, cx),
+            Act::LgTvTest => self.maybe_wake_tv(true, cx),
+            Act::LgTvForget => self.open_menu(super::MenuKind::Remove(super::Removal::LgTv), cx),
             Act::None => {}
         }
     }
@@ -1620,6 +1797,7 @@ impl Chanoma {
                 self.save_settings();
                 self.toast(format!("Removed {}", c.name), cx);
             }
+            super::Removal::LgTv => self.forget_lgtv(cx),
             _ => {}
         }
         let page = self.grownups_page();
