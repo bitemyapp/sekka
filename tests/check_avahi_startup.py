@@ -10,6 +10,7 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
+import platform
 import subprocess
 
 
@@ -35,6 +36,9 @@ def run_case(args, name, executable, early_hup, expect_failure):
     )
     # These are exported library symbols, so the packaged, stripped executable
     # can be tested directly. In particular, no signal handler is injected.
+    # Without debug types, GDB must read daemon_signal_next's integer result
+    # from the native ABI's return register after 'finish'.
+    return_register = {"aarch64": "x0", "x86_64": "rax"}[platform.machine()]
     trigger = "signal SIGHUP" if early_hup else "continue"
     (case / "test.gdb").write_text(
         """set pagination off
@@ -53,7 +57,7 @@ printf "PID_PUBLISHED\\n"
 break daemon_signal_init
 """
         + trigger
-        + """
+        + f"""
 python
 if gdb.selected_inferior().pid == 0:
     gdb.execute("quit 77")
@@ -68,7 +72,7 @@ disable 3
 break daemon_signal_next
 signal SIGHUP
 finish
-printf "QUEUED_SIGNAL=%d\\n", $rax
+printf "QUEUED_SIGNAL=%d\\n", ${return_register}
 disable 4
 enable 3
 continue

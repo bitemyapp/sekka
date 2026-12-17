@@ -22,6 +22,7 @@
 }:
 pkgs.testers.runNixOSTest {
   name = "sekka-aizome-automatic-login";
+  nodeDefaults = ./vm-explicit-display.nix;
   globalTimeout = 1500;
   node.pkgsReadOnly = false;
   nodes.machine =

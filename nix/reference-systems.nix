@@ -6,6 +6,7 @@
 # still choosing.
 {
   inputs,
+  system ? "x86_64-linux",
   applicationCatalog,
   desktops,
   # The catalog's applications each system has.
@@ -19,9 +20,11 @@
   kernel ? "latest",
   # Genkan's NVIDIA choice: the driver, built for the kernel.
   nvidia ? false,
+  # A board whose device tree Sekka carries (nix/aarch64-boards.nix), on
+  # aarch64-linux only.
+  board ? null,
 }:
 let
-  system = "x86_64-linux";
   inherit (inputs.nixpkgs) lib;
   pkgs = inputs.nixpkgs.legacyPackages.${system};
   redistributes = import ./redistributable.nix { inherit lib; };
@@ -60,7 +63,10 @@ let
         )
         # Defined only when asked, so `extendModules` can still turn it on
         # (checks.binary-cache does).
-        { calamares.nvidia.enable = lib.mkIf nvidia true; }
+        {
+          calamares.nvidia.enable = lib.mkIf nvidia true;
+          calamares.board = lib.mkIf (board != null) board;
+        }
         inputs.tatami.nixosModules.default
         inputs.yukimi.nixosModules.default
         inputs.aizome.nixosModules.default

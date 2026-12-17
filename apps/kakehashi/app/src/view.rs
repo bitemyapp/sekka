@@ -18,9 +18,10 @@ use gpui_kit::{
     PathPromptOptions, Render, SharedString, StatefulInteractiveElement as _, Styled as _, Task, Window, div,
 };
 use kakehashi_core::image::{self, Cancelled};
-use kakehashi_core::nightly::{self, Build, Fetch, NIGHTLY};
+use kakehashi_core::nightly::{self, Build, Fetch, Target};
 use kakehashi_core::write::{Plan, Progress, TAIL};
 use kakehashi_core::{Drive, human, platform};
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -34,13 +35,13 @@ const REFRESH: Duration = Duration::from_secs(2);
 const REPORT: Duration = Duration::from_millis(100);
 
 enum Msg {
-    Builds(Result<Vec<Build>, String>),
+    Builds { target: Target, result: Result<Vec<Build>, String> },
     Drives(Result<Vec<Drive>, String>),
     Hashed { path: PathBuf, done: u64 },
     HashDone { path: PathBuf, result: Result<(String, Option<(String, PathBuf)>), String> },
     Holds { path: PathBuf, drive: Option<String> },
-    Fetch { id: String, fetch: Fetch },
-    Fetched { id: String, result: Result<PathBuf, String> },
+    Fetch { request: Arc<AtomicBool>, fetch: Fetch },
+    Fetched { request: Arc<AtomicBool>, result: Result<PathBuf, String> },
     Authorizing,
     Job(Progress),
     JobEnded(Ran),
@@ -79,6 +80,7 @@ struct Image {
     /// The whole drive the image is on, which is never offered.
     holds: Option<String>,
     check: Check,
+    official: bool,
     cancel: Arc<AtomicBool>,
 }
 
@@ -88,6 +90,13 @@ struct Download {
     /// Bytes and time when downloading began, for the rate.
     from: Option<(u64, Instant)>,
     cancel: Arc<AtomicBool>,
+}
+
+impl Download {
+    // A stopped worker may report after its replacement has started, even for the same build.
+    fn owns(&self, request: &Arc<AtomicBool>) -> bool {
+        Arc::ptr_eq(&self.cancel, request)
+    }
 }
 
 enum Stage {
@@ -111,7 +120,8 @@ struct Job {
 pub struct Kakehashi {
     tx: mpsc::Sender<Msg>,
     rx: mpsc::Receiver<Msg>,
-    builds: Loading<Vec<Build>>,
+    target: Target,
+    builds: HashMap<Target, Loading<Vec<Build>>>,
     image: Option<Image>,
     download: Option<Download>,
     drives: Loading<Vec<Drive>>,
@@ -162,7 +172,8 @@ impl Kakehashi {
         let mut this = Kakehashi {
             tx,
             rx,
-            builds: Loading::Pending,
+            target: Target::default(),
+            builds: HashMap::new(),
             image: None,
             download: None,
             drives: Loading::Pending,
@@ -181,11 +192,28 @@ impl Kakehashi {
     }
 
     fn load_builds(&mut self) {
-        self.builds = Loading::Pending;
+        let target = self.target;
+        if matches!(self.builds.get(&target), Some(Loading::Pending)) {
+            return;
+        }
+        self.builds.insert(target, Loading::Pending);
         let tx = self.tx.clone();
         std::thread::spawn(move || {
-            let _ = tx.send(Msg::Builds(nightly::builds(NIGHTLY).map_err(|e| format!("{e:#}"))));
+            let result = nightly::builds(target.base()).map_err(|e| format!("{e:#}"));
+            let _ = tx.send(Msg::Builds { target, result });
         });
+    }
+
+    fn select_target(&mut self, target: Target) {
+        if target == self.target || self.download.is_some() {
+            return;
+        }
+        self.target = target;
+        self.image.take_if(|image| image.official);
+        self.error = None;
+        if !self.builds.contains_key(&target) {
+            self.load_builds();
+        }
     }
 
     fn list_drives(&mut self) {
@@ -217,11 +245,14 @@ impl Kakehashi {
 
     fn apply(&mut self, msg: Msg) {
         match msg {
-            Msg::Builds(result) => {
-                self.builds = match result {
-                    Ok(builds) => Loading::Ready(builds),
-                    Err(e) => Loading::Failed(e),
-                }
+            Msg::Builds { target, result } => {
+                self.builds.insert(
+                    target,
+                    match result {
+                        Ok(builds) => Loading::Ready(builds),
+                        Err(e) => Loading::Failed(e),
+                    },
+                );
             }
             Msg::Drives(result) => {
                 self.listing = false;
@@ -266,8 +297,8 @@ impl Kakehashi {
                     image.holds = drive;
                 }
             }
-            Msg::Fetch { id, fetch } => {
-                if let Some(download) = self.download.as_mut().filter(|d| d.build.id == id) {
+            Msg::Fetch { request, fetch } => {
+                if let Some(download) = self.download.as_mut().filter(|d| d.owns(&request)) {
                     if let Fetch::Downloading { done, .. } = fetch
                         && download.from.is_none()
                     {
@@ -276,8 +307,8 @@ impl Kakehashi {
                     download.fetch = Some(fetch);
                 }
             }
-            Msg::Fetched { id, result } => {
-                let Some(download) = self.download.take_if(|d| d.build.id == id) else { return };
+            Msg::Fetched { request, result } => {
+                let Some(download) = self.download.take_if(|d| d.owns(&request)) else { return };
                 match result {
                     Ok(path) => {
                         let source = "the list of builds at downloads.sekka.computer".to_owned();
@@ -347,6 +378,7 @@ impl Kakehashi {
             bytes,
             sha: known.as_ref().map(|(sha, _)| sha.clone()),
             holds: None,
+            official: known.is_some(),
             check,
             cancel: cancel.clone(),
         });
@@ -409,18 +441,17 @@ impl Kakehashi {
         self.error = None;
         let cancel = Arc::new(AtomicBool::new(false));
         self.download = Some(Download { build: build.clone(), fetch: None, from: None, cancel: cancel.clone() });
-        let (tx, dir) = (self.tx.clone(), self.downloads.clone());
+        let (tx, dir, target) = (self.tx.clone(), self.downloads.clone(), self.target);
         std::thread::spawn(move || {
             let mut last = Instant::now() - REPORT;
-            let id = build.id.clone();
             let result = nightly::download(
                 &build,
-                NIGHTLY,
+                target.base(),
                 &dir,
                 &mut |fetch| {
                     if last.elapsed() >= REPORT {
                         last = Instant::now();
-                        let _ = tx.send(Msg::Fetch { id: id.clone(), fetch });
+                        let _ = tx.send(Msg::Fetch { request: cancel.clone(), fetch });
                     }
                 },
                 &|| cancel.load(Ordering::Relaxed),
@@ -430,7 +461,7 @@ impl Kakehashi {
                 Err(e) if e.is::<Cancelled>() => Err("The download was stopped; starting it again resumes it.".into()),
                 Err(e) => Err(format!("{e:#}")),
             };
-            let _ = tx.send(Msg::Fetched { id: build.id, result });
+            let _ = tx.send(Msg::Fetched { request: cancel, result });
         });
     }
 
@@ -635,7 +666,9 @@ impl Render for Kakehashi {
                 if this.job.is_none()
                     && let Some(path) = paths.paths().first()
                 {
-                    this.download = None;
+                    if let Some(download) = this.download.take() {
+                        download.cancel.store(true, Ordering::Relaxed);
+                    }
                     this.choose_image(path.clone(), None);
                     cx.notify();
                 }
@@ -675,9 +708,23 @@ impl Kakehashi {
         let mut s = section("1  Image", cx);
 
         // Sekka's nightly builds.
-        let mut nightlies = v_flex().gap_2();
-        match &self.builds {
-            Loading::Pending => {
+        let mut targets = h_flex().gap_2();
+        for (target, label) in [(Target::X86_64, "PC (x86-64)"), (Target::Aarch64, "ARM64 UEFI")] {
+            targets = targets.child(
+                Button::new(label)
+                    .label(label)
+                    .small()
+                    .when(self.target == target, |b| b.primary())
+                    .disabled(self.download.is_some())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.select_target(target);
+                        cx.notify();
+                    })),
+            );
+        }
+        let mut nightlies = v_flex().gap_2().child(targets);
+        match self.builds.get(&self.target) {
+            None | Some(Loading::Pending) => {
                 nightlies = nightlies.child(
                     h_flex()
                         .gap_2()
@@ -685,7 +732,7 @@ impl Kakehashi {
                         .child(div().text_sm().child("Looking for nightly builds…")),
                 )
             }
-            Loading::Failed(e) => {
+            Some(Loading::Failed(e)) => {
                 nightlies = nightlies.child(
                     h_flex()
                         .gap_2()
@@ -703,10 +750,11 @@ impl Kakehashi {
                         ))),
                 )
             }
-            Loading::Ready(builds) if builds.is_empty() => {
-                nightlies = nightlies.child(div().text_sm().child("No nightly build has been published yet."))
+            Some(Loading::Ready(builds)) if builds.is_empty() => {
+                nightlies =
+                    nightlies.child(div().text_sm().child("No nightly build has been published for this target yet."))
             }
-            Loading::Ready(builds) => {
+            Some(Loading::Ready(builds)) => {
                 let now = when::now();
                 let busy = self.download.is_some();
                 for (i, build) in builds.iter().enumerate() {
@@ -743,7 +791,7 @@ impl Kakehashi {
                                     ))),
                             )
                             .child(
-                                Button::new(SharedString::from(format!("get-{}", build.id)))
+                                Button::new(SharedString::from(format!("get-{:?}-{}", self.target, build.id)))
                                     .label(if chosen { "Chosen" } else { "Download" })
                                     .small()
                                     .when(newest && !chosen, |b| b.primary())
@@ -1085,5 +1133,33 @@ impl Kakehashi {
             )));
         }
         s.into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn late_progress_and_completions_cannot_claim_another_download() {
+        let download = |arch| Download {
+            build: Build {
+                id: "shared-build-id".into(),
+                revision: "abc".into(),
+                uploaded: "2026-11-29T00:00:00Z".into(),
+                iso: format!("builds/shared-build-id/sekka-{arch}-linux.iso"),
+                bytes: 3,
+                sha256: "a".repeat(64),
+            },
+            fetch: None,
+            from: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+        };
+        let pc = download("x86_64");
+        let stopped_arm = download("aarch64");
+        let active_arm = download("aarch64");
+        assert!(active_arm.owns(&active_arm.cancel.clone()));
+        assert!(!active_arm.owns(&pc.cancel));
+        assert!(!active_arm.owns(&stopped_arm.cancel));
     }
 }

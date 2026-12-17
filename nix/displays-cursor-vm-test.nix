@@ -8,6 +8,7 @@
 # cursor: focusing a window in Hyprland warps the cursor to its middle.
 pkgs.testers.runNixOSTest {
   name = "tatami-displays-cursor";
+  nodeDefaults = ./vm-explicit-display.nix;
   globalTimeout = 900;
   nodes.machine = { ... }: {
     imports = [ (pkgs.path + "/nixos/tests/common/user-account.nix") ];

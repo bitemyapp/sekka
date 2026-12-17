@@ -195,6 +195,8 @@ in
       graphics = {
         package = toString config.hardware.graphics.package;
         extraPackages = map toString config.hardware.graphics.extraPackages;
+      }
+      // lib.optionalAttrs pkgs.stdenv.hostPlatform.isx86 {
         package32 = toString config.hardware.graphics.package32;
         extraPackages32 = map toString config.hardware.graphics.extraPackages32;
       };

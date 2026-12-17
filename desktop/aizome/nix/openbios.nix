@@ -24,6 +24,13 @@ stdenvNoCC.mkDerivation {
   pname = "psx-openbios";
   version = "0-unstable-2026-11-01";
 
+  # The installed files are the same MIPS ROM and license on every host.
+  # A native build can seed the verified output for other architectures.
+  # When updating the source or toolchain, verify the ROM and license from
+  # a clean build and update this recursive package hash if they change.
+  outputHashMode = "recursive";
+  outputHash = "sha256-WuDL/FKLc3HJpwf3IJE8LYDtylNWaIHPMI8RS28qfJA=";
+
   src = fetchFromGitHub {
     owner = "pcsx-redux";
     repo = "nugget";

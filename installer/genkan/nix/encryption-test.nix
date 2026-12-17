@@ -61,16 +61,21 @@ pkgs.testers.runNixOSTest {
   name = "genkan-encrypted-storage";
   nodes = {
     uefi = node "uefi";
+  }
+  // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isx86_64 {
     bios = node "bios";
   };
   enableOCR = true;
   testScript = { nodes, ... }: ''
     for machine, firmware, system, fstab in [
-        (bios, "bios", "${nodes.bios.specialisation.encrypted.configuration.system.build.toplevel}", "${nodes.bios.specialisation.encrypted.configuration.environment.etc.fstab.source}"),
+        ${pkgs.lib.optionalString (nodes ? bios)
+          ''(bios, "bios", "${nodes.bios.specialisation.encrypted.configuration.system.build.toplevel}", "${nodes.bios.specialisation.encrypted.configuration.environment.etc.fstab.source}"),''
+        }
         (uefi, "uefi", "${nodes.uefi.specialisation.encrypted.configuration.system.build.toplevel}", "${nodes.uefi.specialisation.encrypted.configuration.environment.etc.fstab.source}"),
     ]:
         machine.start()
         machine.wait_for_unit("multi-user.target")
+        assert (machine.execute("test -d /sys/firmware/efi")[0] == 0) == (firmware == "uefi")
         assert int(machine.succeed("lsblk -bdno DISC-GRAN /dev/vdb").strip()) > 0
         print(machine.succeed(f"GENKAN_TEST_FIRMWARE={firmware} storage-tests install::encryption_tests::encrypted_storage_matrix --ignored --nocapture", timeout=1200))
         # A real installation's activation writes fstab. The storage-only

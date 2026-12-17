@@ -37,11 +37,17 @@ mod handler {
             .map(|v| v.to_string())
             .unwrap_or_else(|_| shared::NIGHTLY.to_owned());
         let mut body = page.text().await?;
-        let (list, cache) = list(&base).await;
-        if let Some(list) = list {
-            if let Some(filled) = render::fill(&body, &list) {
+        let (pc_list, cache) = list(&base).await;
+        if let Some(list) = pc_list {
+            if let Some(filled) = render::fill(&body, render::PC, &list) {
                 body = filled;
             }
+        }
+        if body.contains(render::ARM.0)
+            && let (Some(arm_list), _) = list(&format!("{base}/aarch64")).await
+            && let Some(filled) = render::fill(&body, render::ARM, &arm_list)
+        {
+            body = filled;
         }
         let headers = page.headers().clone();
         headers.delete("content-length")?;

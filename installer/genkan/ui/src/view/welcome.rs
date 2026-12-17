@@ -57,10 +57,15 @@ pub fn page() -> Element<Msg> {
     .spacing(12.0)
     .align(Align::Start)
     .width(Fill);
+    let firmware = if cfg!(target_arch = "aarch64") {
+        "ARM64 UEFI"
+    } else {
+        "UEFI or legacy BIOS"
+    };
     let warning = container(
         row![
             icon(Icon::TriangleAlert).size(18.0).role(Role::Warning),
-            text("This installer erases one whole disk: GPT with ext4, Btrfs or XFS, UEFI or legacy BIOS. It does not support manual partitioning, keeping another operating system, or offline installation. Back up your data before continuing.")
+            text(format!("This installer erases one whole disk and creates a GPT layout with ext4, Btrfs or XFS for {firmware}. Back up your data and connect to the network before continuing. Manual partitioning and dual boot are unsupported."))
                 .wrap()
                 .width(Fill),
         ]

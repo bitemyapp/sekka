@@ -12,7 +12,7 @@ The new implementation is GPL-3.0-or-later. It has no upstream endorsement.
 
 ## Supported first-release workflow
 
-- x86_64 NixOS live ISO; network connection required. The live desktop is Aizome.
+- Sekka live ISO for x86_64 or aarch64; network connection required. The live desktop is Aizome.
 - Multi-select installed desktops: the Wayland desktops Aizome, Plasma, GNOME,
   vanilla Hyprland and Tatami (a Hyprland desktop inspired by Omarchy), and
   Xfce as the one X11 desktop, with an explicit default login session. Aizome
@@ -28,7 +28,7 @@ The new implementation is GPL-3.0-or-later. It has no upstream endorsement.
   app for seeing what is installed, finding and installing packages,
   updating, returning to an earlier generation and cleaning up the store,
   without editing configuration.
-- Guided erase of one whole disk, GPT, ext4 (default), Btrfs or XFS, EFI/systemd-boot or BIOS/GRUB.
+- Guided erase of one whole disk, GPT, ext4 (default), Btrfs or XFS, UEFI/systemd-boot, or BIOS/GRUB on x86_64.
 - A swap partition matched to installed RAM, with zswap and hibernation resume
   (default on), and CachyOS-inspired kernel, memory, I/O and service defaults
   (default on). Both are reviewed choices with an opt-out.

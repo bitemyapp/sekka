@@ -9,7 +9,7 @@ let
       marker = "/tmp/runner-cancel-" + label;
       build = name: script: builtins.derivation {
         inherit name;
-        system = "x86_64-linux";
+        system = "${pkgs.stdenv.hostPlatform.system}";
         builder = "/bin/sh";
         args = [ "-c" script ];
       };

@@ -10,9 +10,12 @@
   ...
 }:
 let
+  inherit (pkgs.stdenv.hostPlatform) system isx86_64;
   calamares = import ../nix/calamares.nix {
     inherit pkgs;
     source = inputs.calamares;
+    inherit applicationCatalog;
+    inherit (config.respin) cacheApplications;
     fonts = inputs.aizome.packages.${pkgs.stdenv.hostPlatform.system}.fonts;
   };
   diagnostics = import ../nix/live-diagnostics.nix { inherit pkgs; };
@@ -21,9 +24,10 @@ let
   # by store path: the media already carry them for the prebuilt systems.
   wallpapers = inputs.tatami.packages.${pkgs.stdenv.hostPlatform.system}.wallpapers;
   wallpaper = file: "${wallpapers}/share/backgrounds/tatami/${file}";
-  applicationCatalog = import ../nix/applications.nix { inherit inputs; };
+  applicationCatalog = import ../nix/applications.nix { inherit inputs system; };
   references = import ../nix/reference-systems.nix {
-    inherit inputs applicationCatalog;
+    inherit inputs applicationCatalog system;
+    redistributable = pkgs.stdenv.hostPlatform.isAarch64;
     desktops = config.respin.referenceDesktops;
   };
   settings =
@@ -38,6 +42,7 @@ let
 in
 {
   imports = [
+    ./aarch64-boards.nix
     ./cargo-geiger-fix.nix
     ./discord-fix.nix
     ./portal-fixes.nix
@@ -172,19 +177,18 @@ in
     hardware.enableRedistributableFirmware = true;
     # Universal media can carry both bundles; early boot applies only the update
     # matching the CPU. Installed systems use upstream vendor detection.
-    hardware.cpu.intel.updateMicrocode = true;
-    hardware.cpu.amd.updateMicrocode = true;
+    hardware.cpu.intel.updateMicrocode = isx86_64;
+    hardware.cpu.amd.updateMicrocode = isx86_64;
     # NVIDIA's own driver (latest release, open kernel modules) instead of
     # nouveau, which can hang hybrid laptops when a program wakes the NVIDIA
     # GPU. Machines without one simply do not load it. The installed system's
     # calamares.nvidia module chooses the same package, so installations copy
     # it from the media: NVIDIA's packages are not in the public binary cache.
-    services.xserver.videoDrivers = [
-      "nvidia"
+    services.xserver.videoDrivers = lib.optional isx86_64 "nvidia" ++ [
       "modesetting"
       "fbdev"
     ];
-    hardware.nvidia = {
+    hardware.nvidia = lib.mkIf isx86_64 {
       package = config.boot.kernelPackages.nvidiaPackages.latest;
       open = true;
       modesetting.enable = true;
@@ -192,7 +196,6 @@ in
       # preserved, as installed systems do (calamares.nvidia).
       powerManagement.enable = true;
     };
-    nixpkgs.config.allowUnfree = true;
     services.libinput.enable = true;
     # Compressed RAM swap for the live session, with CachyOS's zram values.
     # Evaluating a desktop system needs a few GiB, and the live store itself
@@ -211,7 +214,9 @@ in
 
     # Recent laptops need recent DRM, I2C and HID support. Keep the version pinned
     # by our existing lock; the older kernel is an explicitly named fallback.
-    boot.kernelPackages = pkgs.linuxPackages_latest;
+    # ARM media boot Sekka's one aarch64 kernel (nix/aarch64-kernel.nix).
+    boot.kernelPackages =
+      if isx86_64 then pkgs.linuxPackages_latest else config.calamares.arm64.kernelPackages;
     boot.supportedFilesystems = {
       ext4 = true;
       btrfs = true;
@@ -244,8 +249,10 @@ in
     # by the installer to warm the page cache for the current selection.
     isoImage.contents = references.lists;
     isoImage.edition = lib.mkForce "aizome-determinate-rust";
-    isoImage.volumeID = "nixos-determinate-x86_64";
-    image.baseName = lib.mkForce "sekka-${config.system.nixos.label}-x86_64-linux";
+    isoImage.volumeID = "nixos-determinate-${pkgs.stdenv.hostPlatform.parsed.cpu.name}";
+    # The upstream graphical base enables Memtest86+ even on ARM.
+    boot.loader.grub.memtest86.enable = lib.mkIf (!isx86_64) (lib.mkForce false);
+    image.baseName = lib.mkForce "sekka-${config.system.nixos.label}-${system}";
     # Put the distinguishing information FIRST. The upstream menu appends the
     # distro/revision; our old long branding hid kernel versions on small screens.
     isoImage.prependToMenuLabel = "${config.boot.kernelPackages.kernel.version} Aizome (default) | ";
@@ -260,6 +267,8 @@ in
       }:
       {
         boot.kernelPackages = lib.mkForce pkgs.linuxPackages;
+        # The LTS kernel lacks some of the Snapdragon stage 1 modules.
+        boot.initrd.allowMissingModules = lib.mkIf (!isx86_64) true;
         isoImage.prependToMenuLabel = lib.mkForce "${config.boot.kernelPackages.kernel.version} Aizome (LTS) | ";
         environment.etc."calamares-nixos/settings.json".text = lib.mkForce (settings "lts");
       };
@@ -286,7 +295,8 @@ in
         LIBGL_ALWAYS_SOFTWARE=1
       '';
     };
-    isoImage.squashfsCompression = "zstd -Xcompression-level 6";
+    isoImage.squashfsCompression = "zstd -Xcompression-level 6"
+      + lib.optionalString pkgs.stdenv.hostPlatform.isAarch64 " -exit-on-error";
     # Keep preload-eligible packages and a prebuilt installed system for every desktop
     # in the read-only store, without adding them to the live session. An
     # installation then copies from the media instead of downloading into RAM.
@@ -296,10 +306,45 @@ in
     # machines. Plymouth would show only text with one named; the splash
     # stays on the display.
     boot.kernelParams = [
-      "console=ttyS0,115200n8"
+      "console=${if pkgs.stdenv.hostPlatform.isAarch64 then "ttyAMA0" else "ttyS0"},115200n8"
       "console=tty0"
       "plymouth.ignore-serial-consoles"
     ];
 
+    # One ARM medium for every arm64 machine. Each boot entry starts a unified
+    # kernel image (nix/aarch64-live-menu.nix) that applies the device tree
+    # the machine's hardware IDs name, from these: the kernel's own trees
+    # that systemd's hardware-ID database names, and Sekka's boards. A
+    # machine whose firmware describes it in ACPI or its own device tree
+    # keeps that. Genkan carries a chosen tree into the installed system
+    # through /etc/sekka/device-trees.json.
+    system.build.sekkaDeviceTrees = lib.mkIf (!isx86_64) (
+      import ../nix/aarch64-device-trees.nix {
+        inherit pkgs;
+        inherit (config.boot.kernelPackages) kernel;
+        boards = lib.optionalAttrs (
+          config.boot.kernelPackages.kernel.version == config.calamares.arm64.kernelPackages.kernel.version
+        ) (import ../nix/aarch64-boards.nix {
+          inherit pkgs;
+          inherit (config.boot.kernelPackages) kernel;
+        });
+      }
+    );
+    environment.etc."sekka/device-trees.json" = lib.mkIf (!isx86_64) {
+      source = "${config.system.build.sekkaDeviceTrees}/device-trees.json";
+    };
+    # What a device-tree boot needs to reach the USB medium in stage 1.
+    boot.initrd.availableKernelModules = lib.mkIf (!isx86_64) (
+      import ../nix/aarch64-initrd-modules.nix
+    );
+    # Redistributable upstream linux-firmware updates after nixpkgs'
+    # 20261124 snapshot: QCC2072 and WCN7850 board data and Glymur USB4.
+    hardware.firmware = lib.mkIf (!isx86_64) [
+      (pkgs.callPackage ../nix/asus-ascent-qn10-firmware.nix { })
+    ];
+    # systemd-stub starts the ARM media, so systemd would refresh the boot
+    # loader's random seed. The media have no writable ESP to keep one on, and
+    # NixOS names /boot as the ESP, so the service would fail on every boot.
+    systemd.services.systemd-boot-random-seed.enable = lib.mkIf (!isx86_64) false;
   };
 }

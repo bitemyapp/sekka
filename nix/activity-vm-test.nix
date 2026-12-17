@@ -51,6 +51,7 @@ let
 in
 pkgs.testers.runNixOSTest {
   name = "tatami-activity";
+  nodeDefaults = ./vm-explicit-display.nix;
   enableOCR = true;
   globalTimeout = 1500;
   node.pkgsReadOnly = false;

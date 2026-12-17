@@ -21,15 +21,23 @@ def prepare(source, destination, tag, chunk_size=CHUNK):
         raise ValueError('Expected a v-prefixed release tag')
     images = sorted(source.glob('*.iso'))
     if len(images) != 1:
-        raise ValueError('Expected exactly one x86_64 ISO')
+        raise ValueError('Expected exactly one Sekka ISO')
     if chunk_size <= 0 or images[0].stat().st_size == 0:
         raise ValueError('ISO and chunk size must be nonempty')
     if destination.exists():
         raise ValueError('Output directory already exists; inspect or remove it first')
+    original = images[0]
+    match = re.fullmatch(r'sekka-.+-(x86_64-linux|aarch64-linux)\.iso', original.name)
+    if not match:
+        raise ValueError('Expected a Sekka ISO with its target architecture in the filename')
+    system = match[1]
+    platform = 'ARM64 UEFI systems' if system == 'aarch64-linux' else 'x86_64 PCs'
+    suffix = '-aarch64-linux' if system == 'aarch64-linux' else ''
+    sums = f'SHA256SUMS{suffix}'
+    iso_sums = f'ISO-SHA256SUMS{suffix}'
     assets = destination / 'assets'
     assets.mkdir(parents=True)
-    original = images[0]
-    filename = f'sekka-{tag}-x86_64-linux.iso'
+    filename = f'sekka-{tag}-{system}.iso'
     size = original.stat().st_size
     parts = []
     if size <= chunk_size:
@@ -48,24 +56,24 @@ def prepare(source, destination, tag, chunk_size=CHUNK):
                 parts.append(name)
                 index += 1
     iso_hash = digest(original)
-    (assets / 'SHA256SUMS').write_text(''.join(f'{digest(assets / name)}  {name}\n' for name in parts))
-    (assets / 'ISO-SHA256SUMS').write_text(f'{iso_hash}  {filename}\n')
+    (assets / sums).write_text(''.join(f'{digest(assets / name)}  {name}\n' for name in parts))
+    (assets / iso_sums).write_text(f'{iso_hash}  {filename}\n')
     revision = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip()
-    (assets / 'manifest.json').write_text(json.dumps({
-        'tag': tag, 'revision': revision, 'system': 'x86_64-linux',
+    (assets / f'manifest{suffix}.json').write_text(json.dumps({
+        'tag': tag, 'revision': revision, 'system': system,
         'iso': filename, 'bytes': size, 'sha256': iso_hash, 'parts': parts,
     }, indent=2) + '\n')
     shutil.copyfile('flake.lock', assets / 'flake.lock')
-    instructions = f'Download `{filename}` and verify it against `ISO-SHA256SUMS`.'
+    instructions = f'Download `{filename}` and verify it against `{iso_sums}`.'
     if len(parts) > 1:
-        instructions = f'''The ISO exceeds GitHub's per-file limit. Download **every** `{filename}.part-*` file, `SHA256SUMS`, and `ISO-SHA256SUMS` into one folder. Join the parts before writing a USB drive.
+        instructions = f'''The ISO exceeds GitHub's per-file limit. Download **every** `{filename}.part-*` file, `{sums}`, and `{iso_sums}` into one folder. Join the parts before writing a USB drive.
 
 On Linux or macOS:
 
 ```sh
-shasum -a 256 -c SHA256SUMS
+shasum -a 256 -c {sums}
 cat {filename}.part-* > {filename}
-shasum -a 256 -c ISO-SHA256SUMS
+shasum -a 256 -c {iso_sums}
 ```
 
 On Windows, use PowerShell in that folder:
@@ -85,7 +93,7 @@ Get-FileHash '{filename}' -Algorithm SHA256
 The resulting SHA-256 must equal `{iso_hash}`.'''
     (destination / 'release-notes.md').write_text(f'''# Sekka {tag}
 
-Experimental preview for x86_64 PCs. Genkan erases an entire selected disk. Read the [limitations](https://github.com/bitemyapp/sekka#why-you-shouldnt-use-sekka-yet) before installing; use a disposable VM or spare computer.
+Experimental preview for {platform}. Genkan erases an entire selected disk. Read the [limitations](https://github.com/bitemyapp/sekka#why-you-shouldnt-use-sekka-yet) before installing; use a disposable VM or spare computer.
 
 {instructions}
 

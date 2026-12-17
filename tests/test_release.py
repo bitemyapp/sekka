@@ -21,7 +21,7 @@ class ReleaseAssets(unittest.TestCase):
                 source = root / 'source'
                 source.mkdir()
                 data = bytes(range(size))
-                (source / 'test.iso').write_bytes(data)
+                (source / 'sekka-test-x86_64-linux.iso').write_bytes(data)
                 with patch.object(release.subprocess, 'check_output', return_value='a' * 40):
                     release.prepare(source, root / 'output', 'v0.0.1-preview', chunk)
                 assets = root / 'output/assets'
@@ -33,10 +33,31 @@ class ReleaseAssets(unittest.TestCase):
                 for line in (assets / 'SHA256SUMS').read_text().splitlines():
                     checksum, name = line.split('  ')
                     self.assertEqual(release.digest(assets / name), checksum)
-                self.assertEqual((source / 'test.iso').read_bytes(), data)
+                self.assertEqual((source / 'sekka-test-x86_64-linux.iso').read_bytes(), data)
                 self.assertEqual((assets / 'flake.lock').read_bytes(), (ROOT / 'flake.lock').read_bytes())
                 with self.assertRaises(ValueError):
                     release.prepare(source, root / 'output', 'v0.0.1', chunk)
+
+    def test_arm_release_assets(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / 'source'
+            source.mkdir()
+            (source / 'sekka-test-aarch64-linux.iso').write_bytes(b'ARM candidate')
+            with patch.object(release.subprocess, 'check_output', return_value='a' * 40):
+                release.prepare(source, root / 'output', 'v1', 5)
+            assets = root / 'output/assets'
+            manifest = json.loads((assets / 'manifest-aarch64-linux.json').read_text())
+            self.assertEqual(manifest['system'], 'aarch64-linux')
+            self.assertEqual(manifest['iso'], 'sekka-v1-aarch64-linux.iso')
+            self.assertEqual(b''.join((assets / part).read_bytes() for part in manifest['parts']), b'ARM candidate')
+            notes = (root / 'output/release-notes.md').read_text()
+            for sums in ['ISO-SHA256SUMS-aarch64-linux', 'SHA256SUMS-aarch64-linux']:
+                self.assertTrue((assets / sums).is_file())
+                self.assertIn(sums, notes)
+            # CI builds these bytes; nothing attached qualifies them.
+            self.assertIn('does **not** certify physical hardware compatibility', notes)
+            self.assertNotIn('qualification evidence', notes)
 
     def test_rejects_missing_multiple_empty_and_invalid_inputs(self):
         with tempfile.TemporaryDirectory() as directory:

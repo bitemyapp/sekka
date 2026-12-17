@@ -23,6 +23,7 @@ let
 in
 pkgs.testers.runNixOSTest {
   name = "tatami-background-validation";
+  nodeDefaults = ./vm-explicit-display.nix;
   enableOCR = true;
   extraPythonPackages = p: [ p.pillow ];
   globalTimeout = 300;

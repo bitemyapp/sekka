@@ -5,16 +5,38 @@
 { pkgs }:
 let
   fetch = url: hash: pkgs.fetchurl { inherit url hash; };
+  cpu = pkgs.stdenv.hostPlatform.parsed.cpu.name;
+  assets =
+    {
+      x86_64 = {
+        runtimeArch = "x64";
+        loader = "/lib64/ld-linux-x86-64.so.2";
+        rustAnalyzer = "sha256-j94cna6BRZ+Y6Z7trjZUhGqRZqvqaGMGwm5XdzvlWNo=";
+        node = "sha256-bBcqmrZxj3uAH7WnvUhq8u5eMnWAhqBLhPzOKqdwleY=";
+        packageVersionServer = "sha256-e7GeDYC0EzFwO2Jv8mW0KoLnoCG2EiGaNgG30Kel2bY=";
+        codelldb = "sha256-HNfzhlmAIrUaW5O5/6I+gSsj9RnP4YMzhOxL70v9G+E=";
+      };
+      aarch64 = {
+        runtimeArch = "arm64";
+        loader = "/lib/ld-linux-aarch64.so.1";
+        rustAnalyzer = "sha256-0x7jhKt4i5q9jnqo4TIvI+bNQxBHHTc+mnnORlbiGJY=";
+        node = "sha256-26v3ocv5R+YFn/rSwnuABB25feoeVTtir97n8T/KM24=";
+        packageVersionServer = "sha256-t9kA6FoBZobofy5oY9zn2PgfmUf3TzN4y7yX09K9e9s=";
+        codelldb = "sha256-CIf2fUQFVGF4lCZvgHBrcAkHw2uV5uSdI7laDgUxgQE=";
+      };
+    }
+    .${cpu};
   # Zed's Rust language server: GitHub's generic build of a recent release
   # (Zed takes the newest; crates/languages/src/rust.rs).
-  rustAnalyzer = fetch "https://github.com/rust-lang/rust-analyzer/releases/download/2026-10-19/rust-analyzer-x86_64-unknown-linux-gnu.gz" "sha256-j94cna6BRZ+Y6Z7trjZUhGqRZqvqaGMGwm5XdzvlWNo=";
+  rustAnalyzer = fetch "https://github.com/rust-lang/rust-analyzer/releases/download/2026-10-19/rust-analyzer-${cpu}-unknown-linux-gnu.gz" assets.rustAnalyzer;
   # Zed's Node.js, when there is no suitable one on PATH, and what Node
   # version managers install: it needs libstdc++.
-  node = fetch "https://nodejs.org/dist/v24.22.1/node-v24.22.1-linux-x64.tar.xz" "sha256-bBcqmrZxj3uAH7WnvUhq8u5eMnWAhqBLhPzOKqdwleY=";
+  nodeName = "node-v24.22.1-linux-${assets.runtimeArch}";
+  node = fetch "https://nodejs.org/dist/v24.22.1/${nodeName}.tar.xz" assets.node;
   # Version hints in package.json; it needs OpenSSL 3.
-  packageVersionServer = fetch "https://github.com/zed-industries/package-version-server/releases/download/v0.0.10/package-version-server-x86_64-unknown-linux-gnu.tar.gz" "sha256-e7GeDYC0EzFwO2Jv8mW0KoLnoCG2EiGaNgG30Kel2bY=";
+  packageVersionServer = fetch "https://github.com/zed-industries/package-version-server/releases/download/v0.0.10/package-version-server-${cpu}-unknown-linux-gnu.tar.gz" assets.packageVersionServer;
   # Zed's debugger for Rust, C and C++, with its own LLDB and Python.
-  codelldb = fetch "https://github.com/vadimcn/codelldb/releases/download/v1.12.3/codelldb-linux-x64.vsix" "sha256-HNfzhlmAIrUaW5O5/6I+gSsj9RnP4YMzhOxL70v9G+E=";
+  codelldb = fetch "https://github.com/vadimcn/codelldb/releases/download/v1.12.3/codelldb-linux-${assets.runtimeArch}.vsix" assets.codelldb;
   # ~/.local/share/zed as Zed leaves it, with the files unchanged: no
   # fixup phase patches them.
   zed = pkgs.runCommand "zed-downloads" { nativeBuildInputs = [ pkgs.unzip ]; } ''
@@ -55,7 +77,7 @@ pkgs.testers.runNixOSTest {
     machine.wait_for_unit("multi-user.target")
 
     # nix-ld, not NixOS's stub, is the generic loader.
-    assert "nix-ld" in machine.succeed("readlink -f /lib64/ld-linux-x86-64.so.2")
+    assert "nix-ld" in machine.succeed("readlink -f ${assets.loader}")
 
     home = "/home/alice"
     data = f"{home}/.local/share/zed"
@@ -76,7 +98,7 @@ pkgs.testers.runNixOSTest {
         return machine.succeed("su - alice -c " + shlex.quote(command))
 
     analyzer = f"{data}/languages/rust-analyzer/rust-analyzer-2026-10-19"
-    node = f"{data}/node/node-v24.22.1-linux-x64/bin/node"
+    node = f"{data}/node/${nodeName}/bin/node"
     lldb = f"{data}/debug_adapters/CodeLLDB/extension"
 
     # Each finds every library it asks for through the generic loader:

@@ -35,6 +35,7 @@ let
 in
 pkgs.testers.runNixOSTest {
   name = "genkan-keyboard";
+  nodeDefaults = ./vm-explicit-display.nix;
   globalTimeout = 1800;
   node.pkgsReadOnly = false;
   nodes.aizome =

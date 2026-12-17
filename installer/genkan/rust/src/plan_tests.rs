@@ -389,7 +389,11 @@ fn plan_keeps_settings_used_at_parse_and_wire_cannot_inject_them() {
     settings.test_diagnostics = false;
     let text = render(&plan);
     assert!(text.contains("grub.device = \"/dev/vda\""));
-    assert!(text.contains("linuxPackages_latest"));
+    assert!(text.contains(if cfg!(target_arch = "aarch64") {
+        "boot.kernelPackages = config.calamares.arm64.kernelPackages;"
+    } else {
+        "boot.kernelPackages = pkgs.linuxPackages_latest;"
+    }));
     assert!(text.contains("qemuGuest.enable = true"));
 }
 

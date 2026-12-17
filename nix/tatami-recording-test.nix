@@ -17,6 +17,7 @@ let
 in
 pkgs.testers.runNixOSTest {
   name = "tatami-recording-audio";
+  nodeDefaults = ./vm-explicit-display.nix;
   globalTimeout = 480;
   nodes.machine = {
     imports = [ (pkgs.path + "/nixos/tests/common/user-account.nix") ];

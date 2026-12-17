@@ -101,6 +101,13 @@ merely the short ID's name:
 | Q6 | `Q6.applications`, `Q6.updates`, `Q6.rollback`, `Q6.persistence`, `Q6.recovery` |
 | Q7 | `Q7.final-rerun` |
 
+For the generic ARM64 UEFI image, include `"system": "aarch64-linux"` in
+`candidate`. Mark Q1.bios-usb and Q2.gui-bios in the working ledger as
+inapplicable because this firmware has no legacy PC BIOS. Omit those two
+rows from the passing report. Both USB mass storage and optical UEFI boot
+are required. The validator binds the report to `packages.aarch64-linux.iso`
+when invoked with `--system aarch64-linux`.
+
 For example, Q1.boot-entries includes every advertised entry, including both
 sufficient-memory and insufficient-memory copy-to-RAM behavior. Q2.storage-matrix
 links individual cases, their restrictions, and actual resulting boot evidence.

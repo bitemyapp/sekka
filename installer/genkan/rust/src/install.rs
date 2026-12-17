@@ -335,7 +335,7 @@ pub fn prepare(plan: &InstallPlan) -> Result<Prepared> {
         "Username is already reserved by the live system"
     );
     ensure!(
-        plan.firmware() == Firmware::current(),
+        plan.firmware() == Firmware::current()?,
         "Firmware changed since review"
     );
     let lock = installer_lock()?;

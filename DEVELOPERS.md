@@ -620,6 +620,208 @@ nix build .#iso --no-update-lock-file --out-link result-iso
 
 The ISO is under `result-iso/iso/`. `nix build .#installed-lock` exposes the lock shipped to the installed machine. `nix fmt` formats Nix files supplied to it.
 
+### ARM64 UEFI install media
+
+Build the generic ARM64 installer from a clean topic commit with the root lock.
+Use an aarch64-linux Nix builder or an x86_64 workstation configured to run
+aarch64-linux derivations through QEMU user emulation. Selecting a flake
+attribute alone does not give an x86_64 daemon that capability.
+
+```sh
+nix build --no-update-lock-file .#packages.aarch64-linux.iso --out-link result-iso-arm64
+ls -lh result-iso-arm64/iso/
+(cd result-iso-arm64/iso && sha256sum -c SHA256SUMS)
+cat result-iso-arm64/nix-support/aarch64-boot-layout.json
+```
+
+The QN10 builds this same target natively in GitHub Actions. A manual run
+of **Build and check Sekka's ISO** from `main` starts the ARM jobs in
+`.github/workflows/iso.yml` beside the PC build. The QN10's admission hook
+refuses that workflow from any other branch, so a topic branch cannot run
+its own workflow file there. The preflight compiles and executes an AArch64 program that opens KVM
+inside the Nix build sandbox. The ISO job verifies the image checksum
+and records the commit, lock checksum, store
+path, byte count and boot layout in the run summary. The ISO stays rooted
+on the QN10 so the qualification workstation can copy those exact bytes.
+See [Setting up the QN10 runner](#setting-up-the-qn10-runner).
+
+On an x86_64 Linux host with unprivileged user namespaces and namespaced
+binfmt_misc, the repository also provides the isolated build used for this
+port. From the repository root run the following, choosing a directory outside
+the checkout with room for a separate Nix store.
+
+```sh
+scripts/build-aarch64-iso.sh "$HOME/sekka-arm-build" --max-jobs 6 --cores 12
+(cd "$HOME/sekka-arm-build/iso" && sha256sum -c "$HOME/sekka-arm-build/SHA256SUMS")
+```
+
+The helper obtains static QEMU from the locked Nixpkgs, registers it inside
+a private namespace and builds the ARM system in a sandbox. It selects
+`packages.x86_64-linux.iso-aarch64` to assemble the ARM payload with native
+workstation tools. Full store readback caught intermittent file corruption
+when compressing under QEMU user emulation. Both build targets verify every
+serialized store path before producing the image. Reusing the build directory
+reuses realized dependencies. Chanoma's free PlayStation firmware contains the
+same MIPS binary and license on both hosts. The helper builds its hash-pinned
+output natively on x86 and copies it into the ARM store, avoiding an emulated
+MIPS cross-compiler bootstrap. The directory's `iso/` link contains the ISO
+and its `SHA256SUMS`. Keep the isolated store and its GC root through qualification. The
+workstation publisher resolves files in its normal Nix store. When staging
+for publication, copy the tested output from the private store with
+`nix copy --from "local?root=$HOME/sekka-arm-build/store" "$(readlink "$HOME/sekka-arm-build/iso-root")"`
+and recheck its SHA-256. A trusted local copy may require a trusted Nix user
+or the workstation's signing key.
+
+The public image uses Sekka's live Aizome session, Genkan, desktop reference
+closures and application catalog. Genkan renders the installed flake for the
+architecture of its own binary. Yukimi and the target's external package sets
+use the same architecture. This follows the pinned ARM package sets, native
+ALSA and systemd-boot setup used by the [Sekka Mac installer](https://github.com/bitemyapp/sekka/tree/18a83be4891dc3b4c2e3dcc8dfd526f7c02e448e/nix/apple-silicon/product).
+Mac provisioning, m1n1, Asahi's kernel and the M3 graphics stack are specific
+to that installer. On ARM, Genkan leaves out catalog applications that no
+cache has an aarch64-linux build of (`uncachedOnArm` in
+`nix/applications.nix`, currently LibreOffice), since choosing one would
+compile it during installation. They stay in `installed-systems`, so an ARM
+cache builder publishes them; offer one again once a cache has it.
+
+`nix/aarch64-iso.nix` packages the verified compressed store with a GPT
+data partition and an EFI System Partition. The ESP contains
+`EFI/BOOT/BOOTAA64.EFI` and supplies the optical El Torito boot entry.
+The builder inspects the serialized ISO, both GPT headers, ISO labels and
+the EFI executable. Run the [qualification procedure](.agents/skills/sekka-iso-qualification/SKILL.md)
+on the image itself, including the [ARM64 QEMU setup](.agents/skills/sekka-iso-qualification/references/direct-qemu.md),
+a graphical install, media-free boots, desktop login and updates. Use
+QEMU's timings only for that virtual machine.
+
+#### One ARM boot path for every arm64 machine
+
+The ARM media have no per-board boot entries. Hardware falls into three
+kinds, and each entry handles all of them:
+
+- **ACPI machines** (servers, workstations, virtual machines): the firmware
+  describes the machine to Linux, as on a PC.
+- **Boards whose firmware passes its own device tree** (U-Boot): Linux uses
+  that tree.
+- **Snapdragon laptops and mini PCs:** their firmware gives Windows-style
+  ACPI that Linux can barely use. The kernel supports them only through
+  device trees, chosen per model.
+
+Every GRUB entry starts a unified kernel image (`nix/aarch64-uki.nix`)
+rather than a bare kernel. systemd-stub in it computes the machine's
+hardware IDs (CHIDs, from SMBIOS) and, on a match, installs the device tree
+they name before Linux starts. With no match it changes nothing, so the
+first two kinds boot exactly as before. Each image carries, as `.dtbauto`
+sections with a `.hwids` index (`nix/aarch64-device-trees.nix`):
+
+- the kernel's own trees for every machine in systemd's hardware-ID database
+  (`lib/systemd/boot/hwids/aa64` in `systemdUkify`: X1 Elite, X1 Plus and X2
+  Elite laptops and mini PCs);
+- the boards Sekka carries a tree for because the kernel lacks one
+  (`nix/aarch64-boards.nix`, with their IDs in `nix/hwids/`): the ASUS
+  Ascent QN10 and the HP OmniBook 5 16-bf1xxx.
+
+IDs that several models share are left out, such as a manufacturer with an
+empty SKU, so an unknown machine boots as its firmware describes it instead
+of on another model's tree. A machine the database knows but the kernel has
+no tree for keeps its entry, for the same reason.
+
+`nix/aarch64-live-menu.nix` rewrites both copies of the GRUB menu
+(`nix/aarch64-grub.py`). Board kernel arguments go only to that board: GRUB
+reads SMBIOS (it loads `smbios.mod` from beside `grub.cfg`, since Nixpkgs'
+GRUB image lacks it) and appends, for example, the QN10's `efi=noruntime`.
+**Show boot messages** repeats the first entry without the splash and with
+`earlycon=efifb keep_bootcon`, so a machine that resets during boot shows
+its last kernel messages on screen. `checks.aarch64-linux.aarch64-dtbauto`
+boots an image from the same builder in QEMU twice: as the SMBIOS
+manufacturer a test tree is bound to, Linux must run on that tree and not
+ACPI; as any other, on ACPI with no tree.
+
+Genkan carries the choice into the installed system. The live system's
+`/etc/sekka/device-trees.json` maps each tree's first compatible to a board
+or a kernel tree path. Genkan writes `calamares.board` or
+`calamares.deviceTree` from the live device tree's first compatible
+(`modules/aarch64-boards.nix`), and nothing for a tree the firmware supplied
+or an ACPI boot. Such a system installs the tree with systemd-boot, the
+Snapdragon stage 1 modules, and the AA64 fallback loader without UEFI
+variable writes, which need the TrustZone's secure app on these machines.
+
+**The ARM kernel.** Media and installed ARM systems run one kernel
+(`nix/aarch64-kernel.nix`, `calamares.arm64.kernelPackages`): Linux
+7.4-rc5 with NixOS's generic aarch64 configuration. Linux 7.3, the stable
+release in the lock, has trees for only three X2 boards and no Mahua laptop.
+The source is pinned rather than following the lock's `linux_testing`; move
+the pin and the patch set together, and return to `linux_latest` once it is
+7.4 or newer. `nix/patches/aarch64-kernel/` adds `r8169` RTL8125BP Ethernet,
+Glymur PCIe/USB GDSCs, PCIe MPS/halting, Qualcomm SMMU-500, M.2 Key E power
+sequencing, QCC2072 Wi-Fi 7 (`ath12k`) and Bluetooth (`hci_qca`/`btqca`),
+v8 eDP/HDMI PHY (`phy-qcom-edp`), `drm/msm` DP/DPU/UBWC7 and EL2 Adreno
+handling, and QN10 QSEECOM/TZMem SCM. 27 of the 31 patches touch only
+Qualcomm drivers; 0001 (`r8169`), 0004 and 0005 (PCIe Maximum Payload Size)
+reach any machine with that hardware, and 0007 only Qualcomm SMMU-500
+domains. `checks.aarch64-linux.arm-boards` builds the kernel, the boards'
+trees and the media's tree set, so a patch that stops applying or a
+configuration an input update breaks fails the ARM PR check.
+
+**ASUS Ascent QN10** (Snapdragon X2 Elite, 18-core Glymur). Sekka compiles
+its tree (`nix/asus-ascent-qn10-dtb.nix`) from Qualcomm's board, carrier and
+SoC sources with a Type-C host-mode fallback and the ADSP heap `no-map` fix,
+and adds redistributable upstream `linux-firmware` updates
+(`nix/asus-ascent-qn10-firmware.nix`: QCC2072 `board-2.bin` for Foxconn
+NCM820A `17cb:1112` subsystem `105b:e14f`, WCN7850 board data, Glymur USB4)
+ahead of nixpkgs' locked 20261124 snapshot, on every Snapdragon tree.
+[QN10 sources](https://github.com/torvalds/linux/commit/dde0308a2f8867806a444df1fdd7e685b1c56d5b) ·
+[Upstream installer test](https://lore.kernel.org/lkml/20261115-qn10-v2-0-19b11603e776@oss.qualcomm.com/T/)
+
+**HP OmniBook 5 16-bf1xxx** (product `D3ZN3UA`, Snapdragon X2 Elite
+X2E-84-100, the 12-core Mahua die). Its only device tree is a community
+bring-up built from this model's ACPI tables and HP's driver pack and run on
+one laptop with BIOS F.06
+([theflyingrahul/linux-hp-omnibook-5-glymur](https://github.com/theflyingrahul/linux-hp-omnibook-5-glymur)).
+`nix/hp-omnibook-5-16-dtb.nix` compiles it against the kernel's own
+`mahua.dtsi` with three of that project's Glymur DT fixes, dropping only its
+overrides of trace and video nodes that qcom-next alone has. A Glymur tree
+(such as the QN10's) resets this laptop. The project reports audio, the NPU
+and suspend not working even on its own kernel, and its GPU support needs
+Mahua patches that 7.4-rc5 lacks. Sekka has not yet booted it on the
+hardware.
+
+The QN10 device tree requests model-specific audio and compute DSP firmware
+under `qcom/glymur/ASUSTeK/QN10/`. The locked linux-firmware package does
+not supply those files. Record the board's firmware revision, USB boot,
+internal storage, networking, graphics and disk-only reboot before adding a
+hardware support claim. [Qualcomm's X2 Linux preview](https://www.qualcomm.com/developer/blog/2026/09/announcing-linux-on-snapdragon-x2-series-early-developer-preview)
+
+**Release preparation.** The installer pins its build commit. Subsequent updates
+follow `nightly`, so a preview built from this PR needs a nightly containing
+the ARM changes before the installed update path can be qualified. On native
+ARM, `nix run .#push-cache` builds and signs the ARM package set. An x86 cache
+client with an ARM-capable Nix builder can plan both targets without credentials:
+
+```sh
+SEKKA_CACHE_AARCH64=true nix run .#push-cache -- --dry-run
+```
+
+For ongoing official ARM updates, configure that builder and set
+`SEKKA_CACHE_AARCH64=true` in the GitHub `nightly` environment. The main-cache
+and nightly jobs then cache both architectures. Before moving `nightly`, the
+workflow checks coverage of the ARM installed systems, Uta, its corresponding
+source and cargo-geiger. An unset switch keeps the existing PC schedule.
+The same read-only coverage check is available through
+`SEKKA_CACHE_AARCH64=true nix run .#push-cache -- --check-coverage`.
+Verify ARM Uta and its source before qualifying its installer choice.
+
+For a tagged preview, `scripts/prepare-release.py` reads the target from the
+image filename. It emits ARM-specific checksum and manifest filenames so the
+assets can accompany a PC release at the same revision. Both share `flake.lock`.
+
+The workstation publisher's `validate --system aarch64-linux ISO_DIRECTORY QUALIFICATION_DIRECTORY`
+binds evidence to the exact ARM image output from either build host. After review, the corresponding
+`publish --system aarch64-linux` command uses `nightly/aarch64/builds.json`,
+with its own immutable assets and seven-build retention. The download page and
+Kakehashi's **ARM64 UEFI** choice use that index and download prefix. For a
+local build, put the ISO and its `SHA256SUMS` together and use **Choose a
+file…**. The routine CI ISO build and release dispatch still target the PC.
+
 ### Aizome media defaults
 
 Aizome's audio/video MIME defaults come from Utsushi's desktop entry, so
@@ -4059,13 +4261,12 @@ in this repository before testing it here.
 
 The workflow and trust script come from immutable main workflow source,
 using `pull_request_target`. The GitHub-hosted permission gate never loads
-PR code. Both permission gates initially check out only
-`scripts/check-pr-trust.py`, from the immutable workflow SHA; the builder's
-checkout also takes `scripts/ci-retain.py` from there and keeps it outside the
-workspace. They verify the head and base parents of GitHub's merge commit.
+PR code. The hosted gate checks out `scripts/check-pr-trust.py` from the
+immutable workflow SHA. Each builder takes the same script and keeps
+that revision's `scripts/ci-retain.py` outside the checkout. All three
+verify the head and base parents of GitHub's merge commit.
 The x86_64 job selects one of wx-workstation's two `sekka-builder` slots.
-The aarch64 job selects the QN10's `sekka-builder-arm64` slot. While the
-ARM flake outputs are being introduced, PR #458 exercises both architectures.
+The aarch64 job selects the QN10's `sekka-builder-arm64` slot.
 After queueing, each isolated builder rechecks trust, then expands the full
 checkout at exactly that merge SHA with credentials persistence disabled. PR
 code then runs only in Nix's evaluator and the daemon's build sandbox: the
@@ -4075,15 +4276,18 @@ cache or ISO. Ordinary PR-owned workflows remain rejected by the runner's
 admission hook.
 
 Each job builds native Uta and every check under its `checks.<system>` with the
-existing lock, including package check phases and the component VM checks;
-each check starts building as soon as it is evaluated. One push reports every
-failing check, and the passing ones stay rooted for the next push. The
-separate `aizome-checks` (run on `main`, see
+existing lock, including package check phases and the component VM checks.
+Each check starts building as soon as it is evaluated. One push reports every
+failing check, and the passing ones stay rooted for the next push.
+Both sets come from `nix/checks.nix`. The x86_64 suite also covers the
+upstream Discord client and NVIDIA installation media. The ARM suite checks
+the QN10 kernel and board configuration on the live and installed systems.
+The separate `aizome-checks` (run on `main`, see
 [Aizome's VM checks on main](#aizomes-vm-checks-on-main)) and `iso-checks`
 legacy outputs, the evaluation of the
 flake's other outputs (the nightly's) and actual ISO installation/hardware
 qualification remain separate. Results
-from all selected architectures appear on the tested PR head as
+from both architectures appear on the tested PR head as
 `Trusted PR / build and tests`. A newer
 push cancels the previous run. To check an already open PR, dispatch from
 main: `gh workflow run pr.yml --ref main -f pr=233`. If the head or base
@@ -4348,6 +4552,44 @@ main after its fixes are merged; rerunning an old job uses its old workflow,
 which may still publish ISOs. The current nightly intentionally updates inputs,
 builds and checks, uploads the binary cache, then advances main/nightly; it does
 not publish an ISO or qualify the workstation's already frozen image.
+
+### Setting up the QN10 runner
+
+The QN10 uses the build operator's rootless Docker service. With user
+lingering enabled, Docker and its runner supervisor start at boot. Build
+the package on the QN10 from `main` and start one supervisor.
+
+```sh
+state="$HOME/sekka-build/runner"
+mkdir -p "$state"
+nix build --no-update-lock-file '.?shallow=1#packages.aarch64-linux.runner' --out-link "$state/candidate"
+scripts/setup-aarch64-runner.sh "$state/candidate" "$state"
+```
+
+Install the fine-grained repository administration token described in
+[Setting up the builder](#setting-up-the-builder) in `$state/secrets/token`,
+owned by the build operator with mode 0600. The supervisor waits for this
+file and rereads it for each registration. Docker restarts the supervisor
+after a reboot. Actions runner settings show `qn10-1-…` with the labels
+`ARM64` and `sekka-builder-arm64`. The immutable hook admits only the
+trusted PR workflow and manual ISO builds, both from `main`. A runner
+installed from an earlier package keeps that package's hook until it is
+upgraded as below.
+
+Each job runs as container UID 30500, mapped to a subordinate host UID
+that the Nix daemon treats as untrusted. Only the supervisor sees the
+registration token and the Docker socket. The job container has a 20 GiB
+memory limit and a 12-CPU quota. Nix uses two evaluation threads and asks
+the host daemon for two simultaneous derivations with four cores each.
+The job mount at `$state/roots` uses the same absolute path on the host,
+so the daemon can follow the indirect GC root created by each
+`nix build --out-link`. Each retained result keeps its runtime closure.
+
+To upgrade, keep the current package rooted, stop the supervisor, and
+let its active job finish. Remove the stopped supervisor and any idle
+registered job container, then run the setup command with the new
+candidate. The previous supervisor's deploy package can be supplied to
+the same command for rollback.
 
 ### Setting up the builder
 
@@ -4904,10 +5146,11 @@ is not included in the ISO or the normal component checks.
 
 `nix build .#yukimi-discover --out-link result-yukimi-discover` runs Yukimi's
 Discover the same way, on a Tatami VM with Genkan's application catalog and
-unfree software allowed. Yukimi makes its package list from the VM's Nixpkgs,
-searches for `steam`, opens the package's details and asks to install Steam
-for everyone. It cancels both the confirmation and the real Polkit prompt,
-checking that neither changes the configuration. The same check covers the
+unfree software allowed. Yukimi searches the VM's Nixpkgs for `steam` and
+opens Steam's details. On x86_64 it requests Steam for everyone. On aarch64
+it checks why Steam is unavailable, then requests the native `steam-acf`
+tool from the same search. Both tests cancel the confirmation and the real
+Polkit prompt and verify that the configuration stays intact. The same check covers the
 application launcher, single-instance page requests, clipboard commands,
 fractional scaling and a smaller display. Tesseract reads the full captures
 and locates clickable labels. Captures are component-test evidence; record

@@ -23,8 +23,8 @@ pub struct Build {
 }
 
 /// The page's place for the list, which holds its fallback until filled.
-const START: &str = "<!--builds-->";
-const END: &str = "<!--/builds-->";
+pub const PC: (&str, &str) = ("<!--builds-->", "<!--/builds-->");
+pub const ARM: (&str, &str) = ("<!--arm-builds-->", "<!--/arm-builds-->");
 
 pub const NONE_YET: &str = "<p>No qualified ISO is currently available for download.</p>";
 
@@ -43,9 +43,9 @@ pub fn response(status: u16, body: &str, base: &str, repo: &str, now: i64) -> Op
 
 /// The page with `list` in place of its fallback, or None if the page has
 /// no place for it.
-pub fn fill(page: &str, list: &str) -> Option<String> {
-    let start = page.find(START)?;
-    let end = start + page[start..].find(END)? + END.len();
+pub fn fill(page: &str, (open, close): (&str, &str), list: &str) -> Option<String> {
+    let start = page.find(open)?;
+    let end = start + page[start..].find(close)? + close.len();
     Some(format!("{}{list}{}", &page[..start], &page[end..]))
 }
 
@@ -253,8 +253,19 @@ mod tests {
     #[test]
     fn fills_only_the_place_for_builds() {
         let page = "<main>a<!--builds--><p>fallback</p><!--/builds-->b</main>";
-        assert_eq!(fill(page, "LIST").as_deref(), Some("<main>aLISTb</main>"));
-        assert_eq!(fill("<main>no place</main>", "LIST"), None);
+        assert_eq!(fill(page, PC, "LIST").as_deref(), Some("<main>aLISTb</main>"));
+        assert_eq!(fill("<main>no place</main>", PC, "LIST"), None);
+    }
+
+    #[test]
+    fn arm_index_fills_its_own_section() {
+        let page = "<!--builds-->PC<!--/builds--><!--arm-builds-->pending<!--/arm-builds-->";
+        let arm = build("20261129-1234567", "2026-11-29T12:00:00Z", &"1".repeat(40));
+        let base = format!("{BASE}/aarch64");
+        let list = render(&[arm], &base, REPO, 0);
+        let html = fill(page, ARM, &list).unwrap();
+        assert!(html.contains("<!--builds-->PC<!--/builds-->"));
+        assert!(html.contains(&format!("{base}/builds/20261129-1234567/SHA256SUMS")));
     }
 
     #[test]
@@ -263,7 +274,7 @@ mod tests {
         for (status, body) in [(200, r#"{"builds":[]}"#), (404, "not found")] {
             let list = response(status, body, BASE, REPO, 0).unwrap();
             assert_eq!(list, NONE_YET);
-            let html = fill(page, &list).unwrap();
+            let html = fill(page, PC, &list).unwrap();
             assert!(html.contains("No qualified ISO"));
             assert!(!html.contains("unavailable") && !html.contains(".iso"));
         }

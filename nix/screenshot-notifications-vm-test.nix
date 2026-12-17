@@ -16,6 +16,7 @@ let
 in
 pkgs.testers.runNixOSTest {
   name = "tatami-screenshot-notifications";
+  nodeDefaults = ./vm-explicit-display.nix;
   # About a minute alone; the waits below allow for a host busy with other
   # VM checks.
   globalTimeout = 900;

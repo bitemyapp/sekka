@@ -54,6 +54,7 @@ let
 in
 pkgs.testers.runNixOSTest {
   name = "sekka-hyprlauncher-software";
+  nodeDefaults = ./vm-explicit-display.nix;
   globalTimeout = 600;
   enableOCR = true;
   nodes.lts = node pkgs.linuxPackages pkgs.hyprlauncher;

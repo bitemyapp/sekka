@@ -7,6 +7,7 @@ python3 tests/check_installed_template.py
 """
 import json
 import os
+import platform
 from pathlib import Path
 import subprocess
 import tempfile
@@ -35,13 +36,22 @@ with tempfile.TemporaryDirectory(prefix='sekka-installed-template-') as director
     (target / 'flake.nix').write_text(template)
     # These devices are never opened: evaluation only, no builds or activation.
     (target / 'hardware-configuration.nix').write_text('{ ... }: {}\n')
-    for name in ['aizome', 'aizome-tatami', 'aizome-plasma-gnome-xfce-hyprland-tatami',
-                 'plasma', 'tatami', 'gnome-xfce', 'encrypted-uefi', 'encrypted-bios']:
+    system = f'{platform.machine()}-linux'
+    configurations = ['aizome', 'aizome-tatami', 'aizome-plasma-gnome-xfce-hyprland-tatami',
+                      'plasma', 'tatami', 'gnome-xfce', 'encrypted-uefi']
+    if system == 'x86_64-linux':
+        configurations.append('encrypted-bios')
+    for name in configurations:
         (target / 'configuration.nix').write_text(cases[name])
         # The desktops' cases put ❖ beside the space bar, as Genkan suggests.
         assert ('services.xserver.xkb.options = "altwin:swap_lalt_lwin";' in cases[name]) == (not name.startswith('encrypted-')), name
+        host = f'path:{target}#nixosConfigurations.sekka-test'
+        if name == configurations[0]:
+            evaluated_system = command('nix', 'eval', '--no-update-lock-file', '--raw',
+                                       f'{host}.pkgs.stdenv.hostPlatform.system')
+            assert evaluated_system == system, (evaluated_system, system)
         derivation = command('nix', 'eval', '--no-update-lock-file', '--raw',
-                             f'path:{target}#nixosConfigurations.sekka-test.config.system.build.toplevel.drvPath')
+                             f'{host}.config.system.build.toplevel.drvPath')
         assert derivation.endswith('.drv'), derivation
         assert (target / 'flake.lock').read_text() == lock
         print(f'PASS: installed template, backend validator, unchanged lock, {name}: {derivation}')

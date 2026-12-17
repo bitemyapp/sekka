@@ -61,6 +61,7 @@ let
 in
 pkgs.testers.runNixOSTest {
   name = "hyprland-capture-cursor";
+  nodeDefaults = ./vm-explicit-display.nix;
   globalTimeout = 600;
   extraPythonPackages = p: [ p.pillow ];
   nodes.fixed = node hyprland;

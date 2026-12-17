@@ -13,6 +13,7 @@
 }:
 pkgs.testers.runNixOSTest {
   name = "sekka-aizome-greeter-desktops";
+  nodeDefaults = ./vm-explicit-display.nix;
   globalTimeout = 2400;
   node.pkgsReadOnly = false;
   nodes.machine =

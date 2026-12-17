@@ -12,6 +12,7 @@ let
 in
 pkgs.testers.runNixOSTest {
   name = "sekka-signal-startup";
+  nodeDefaults = ./vm-explicit-display.nix;
   globalTimeout = 900;
   node.pkgsReadOnly = false;
   node.specialArgs = applicationCatalog.specialArgs;

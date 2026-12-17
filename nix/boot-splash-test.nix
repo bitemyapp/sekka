@@ -49,11 +49,14 @@ in
 pkgs.testers.runNixOSTest {
   name = "boot-splash";
   enableOCR = true;
+  extraPythonPackages = p: [ p.pillow ];
+  nodeDefaults = ./vm-explicit-display.nix;
   nodes.machine = machine 1920 1080;
   nodes.hidpi = machine 3840 2160;
   testScript = ''
     import shlex, time
     from datetime import timedelta
+    from PIL import Image
 
     WAIT = timedelta(minutes=2)
 
@@ -69,8 +72,13 @@ pkgs.testers.runNixOSTest {
         assert "sekka" in m.succeed("cat /etc/plymouth/plymouthd.conf")
 
     with subtest("Boot: the lockup and the rail"):
-        machine.screenshot("boot-1080p")
-        hidpi.screenshot("boot-4k")
+        for m, name, expected in (
+            (machine, "boot-1080p", (1920, 1080)),
+            (hidpi, "boot-4k", (3840, 2160)),
+        ):
+            m.screenshot(name)
+            with Image.open(m.out_dir / (name + ".png")) as image:
+                assert image.size == expected, (name, image.size, expected)
         machine.wait_for_text("sekka", timeout=WAIT)
 
     with subtest("Messages appear under the rail and go again"):
@@ -113,7 +121,20 @@ pkgs.testers.runNixOSTest {
         machine.wait_for_text("splash-hold", timeout=WAIT)
         machine.screenshot("details-1080p")
         machine.send_key("esc")
-        machine.wait_for_text("boot messages", timeout=WAIT)
+        # The hint screenshot contains the verified text. Compare its
+        # bottom strip while the screen changes back; OCR of an intermediate
+        # frame full of console messages can outlive the test's deadline.
+        def hint_strip(name):
+            with Image.open(machine.out_dir / name) as image:
+                return image.crop((0, 900, 1920, 1080)).convert("RGB").tobytes()
+
+        expected_hint = hint_strip("hint-1080p.png")
+
+        def hint_returned(_last):
+            machine.screenshot("hint-returned-1080p")
+            return hint_strip("hint-returned-1080p.png") == expected_hint
+
+        retry(hint_returned, timeout=WAIT)
 
     with subtest("The login prompt takes over when boot finishes"):
         for m in (machine, hidpi):
@@ -138,7 +159,9 @@ pkgs.testers.runNixOSTest {
 
     with subtest("Shutting down shows the splash"):
         hidpi.shutdown()
-        machine.execute("systemctl poweroff --no-block")
+        # Shutdown closes the test shell before it can report an exit code.
+        # Observe the guest's screen and power state below.
+        machine.execute("systemctl poweroff --no-block", check_output=False)
         machine.wait_for_text("Shutting down", timeout=WAIT)
         machine.screenshot("poweroff-1080p")
         machine.wait_for_shutdown()

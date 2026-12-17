@@ -4,6 +4,7 @@
 { pkgs, desktopsModule }:
 pkgs.testers.runNixOSTest {
   name = "tatami-window-pop";
+  nodeDefaults = ./vm-explicit-display.nix;
   globalTimeout = 300;
   node.pkgsReadOnly = false;
   nodes.machine = {

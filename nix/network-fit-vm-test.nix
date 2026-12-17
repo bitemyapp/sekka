@@ -3,6 +3,7 @@
 { pkgs, desktopsModule }:
 pkgs.testers.runNixOSTest {
   name = "tatami-network-fit";
+  nodeDefaults = ./vm-explicit-display.nix;
   enableOCR = true;
   globalTimeout = 600;
   node.pkgsReadOnly = false;

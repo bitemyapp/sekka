@@ -15,6 +15,7 @@ pkgs.testers.runNixOSTest {
     ];
     boot.kernelModules = [ "loop" ];
     virtualisation.memorySize = 2048;
+    virtualisation.useEFIBoot = pkgs.stdenv.hostPlatform.isAarch64;
     virtualisation.emptyDiskImages =
       map
         (logical: {
@@ -22,7 +23,7 @@ pkgs.testers.runNixOSTest {
           driveConfig.deviceExtraOpts = {
             logical_block_size = toString logical;
             physical_block_size = "4096";
-            serial = if logical == 4096 then "SEKKA_BIOS4KN_TEST" else "SEKKA_BIOS512E_TEST";
+            serial = if logical == 4096 then "SEKKA_4KN_TEST" else "SEKKA_512E_TEST";
           };
         })
         [
@@ -35,7 +36,7 @@ pkgs.testers.runNixOSTest {
     machine.start()
     machine.wait_for_unit("multi-user.target")
     print(machine.succeed("storage-tests disk::tests --nocapture"))
-    print(machine.succeed("storage-tests disk::tests::real_bios_sector_discovery_and_revalidation --ignored --nocapture"))
+    print(machine.succeed("storage-tests disk::tests::real_sector_discovery_and_revalidation --exact --ignored --nocapture"))
     print(machine.succeed("storage-tests filesystem::tests::real_reformat_mount_matrix --ignored --nocapture"))
   '';
 }

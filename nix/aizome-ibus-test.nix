@@ -23,6 +23,7 @@ let
 in
 pkgs.testers.runNixOSTest {
   name = "sekka-aizome-ibus";
+  nodeDefaults = ./vm-explicit-display.nix;
   globalTimeout = 900;
   node.pkgsReadOnly = false;
   nodes.machine = { lib, pkgs, ... }: {
