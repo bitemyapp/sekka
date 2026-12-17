@@ -60,8 +60,6 @@ pub enum Do {
     SetUp,
     /// Pulse a controller's vibration motors.
     TestRumble,
-    /// Swap this controller into Player 1.
-    MakePlayerOne,
     /// Restore a controller's default button mapping.
     ResetLayout,
     ChangePin,
@@ -82,7 +80,7 @@ impl Do {
             Do::Pair => Icon::Bluetooth,
             Do::Manage => Icon::Settings,
             Do::SetUp => Icon::SlidersHorizontal,
-            Do::TestRumble | Do::MakePlayerOne => Icon::Gamepad2,
+            Do::TestRumble => Icon::Gamepad2,
             Do::ResetLayout => Icon::RefreshCw,
             Do::ChangePin => Icon::KeyRound,
             Do::Lock => Icon::Lock,
@@ -103,7 +101,6 @@ impl Do {
             Do::Manage => "Options",
             Do::SetUp => "Remap",
             Do::TestRumble => "Test",
-            Do::MakePlayerOne => "Make Player 1",
             Do::ResetLayout => "Reset",
             Do::ChangePin => "Change",
             Do::Lock => "Lock",

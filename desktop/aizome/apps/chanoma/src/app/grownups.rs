@@ -94,8 +94,10 @@ pub enum Sub {
     Found,
     /// One of the folders: what it holds, looking again, removing it.
     Folder(usize),
-    /// One connected controller: status, button labels, vibration test, remapping.
+    /// One connected controller: status, player slot, button labels, vibration test, remapping.
     Controller(u32),
+    /// Reorder all connected controllers across player slots on one page.
+    PlayerOrder,
 }
 
 /// Looking for games on the drives.
@@ -176,8 +178,8 @@ enum Act {
     Pair,
     SetUp(u32),
     ControllerLabels(u32),
+    ControllerSlot(u32),
     TestRumble(u32),
-    MakePlayerOne(u32),
     ResetLayout(u32),
     Confirm,
     ChangePin,
@@ -220,6 +222,10 @@ fn limit_label(l: Option<u32>) -> String {
         Some(90) => "1½ hours".into(),
         Some(m) => format!("{m} minutes"),
     }
+}
+
+fn player_slot_label(slot: usize) -> String {
+    if slot < crate::pad::SLOTS { format!("Player {}", slot + 1) } else { "Not playing".into() }
 }
 
 /// `v` moved one along `options`, wrapping.
@@ -768,12 +774,7 @@ impl Chanoma {
                     rows.push((Row::new("No controllers are on", Value::None), Act::None));
                 }
                 for p in &self.controllers {
-                    let duplicate_name = self.controllers.iter().filter(|c| c.name == p.name).count() > 1;
-                    let short_id = if duplicate_name && p.bluetooth && p.uniq.len() >= 5 {
-                        format!(" ({})", p.uniq[p.uniq.len() - 5..].to_ascii_uppercase())
-                    } else {
-                        String::new()
-                    };
+                    let display_name = self.controller_display_name(p);
                     let battery = p
                         .battery
                         .map_or(String::new(), |(b, c)| format!(" · {b}%{}", if c { " charging" } else { "" }));
@@ -784,7 +785,7 @@ impl Chanoma {
                     };
                     let labels = ButtonLabels::family_name(self.controller_family(p));
                     let mut row =
-                        Row::new(format!("Player {}: {}{short_id}", p.slot + 1, p.name), Value::Open(String::new()))
+                        Row::new(format!("{}: {display_name}", player_slot_label(p.slot)), Value::Open(String::new()))
                             .detail(format!(
                                 "{}{battery} · {labels} · {how}",
                                 if p.bluetooth { "Bluetooth" } else { "USB" }
@@ -793,6 +794,13 @@ impl Chanoma {
                         row = row.badge("In hand");
                     }
                     rows.push((row, Act::Open(Sub::Controller(p.id))));
+                }
+                if self.controllers.len() > 1 {
+                    rows.push((
+                        Row::new("Player order", Value::Open(String::new()))
+                            .detail("Choose which controller is Player 1, Player 2, and so on"),
+                        Act::Open(Sub::PlayerOrder),
+                    ));
                 }
                 rows.push((Row::new("Pair a controller…", Value::Do(Do::Pair)).detail("Bluetooth"), Act::Pair));
                 let confirm = match s.confirm {
@@ -879,9 +887,48 @@ impl Chanoma {
         }
         let rows = self.list_rows();
         match rows.get(self.grownups.row).map(|(_, a)| a) {
-            Some(Act::Open(Sub::Controller(id))) => Some(*id),
+            Some(Act::Open(Sub::Controller(id)) | Act::ControllerSlot(id)) => Some(*id),
             _ => None,
         }
+    }
+
+    fn controller_display_name(&self, p: &crate::pad::PadInfo) -> String {
+        let duplicate_name = self.controllers.iter().filter(|c| c.name == p.name).count() > 1;
+        if duplicate_name && p.bluetooth && p.uniq.len() >= 5 {
+            format!("{} ({})", p.name, p.uniq[p.uniq.len() - 5..].to_ascii_uppercase())
+        } else {
+            p.name.clone()
+        }
+    }
+
+    fn set_controller_slot(&mut self, id: u32, target_slot: usize, cx: &mut Cx<Msg>) {
+        let max_slots = self.controllers.len().min(crate::pad::SLOTS);
+        if max_slots <= 1 {
+            return;
+        }
+        let target_slot = target_slot.min(max_slots - 1);
+        let Some(target_idx) = self.controllers.iter().position(|c| c.id == id) else { return };
+        if self.controllers[target_idx].slot == target_slot {
+            return;
+        }
+        let name = self.controllers[target_idx].name.clone();
+        if let Some(pads) = &self.pads {
+            pads.set_player_slot(id, target_slot);
+        }
+        let old_slot = self.controllers[target_idx].slot;
+        if let Some(j) = self.controllers.iter().position(|c| c.slot == target_slot) {
+            self.controllers[j].slot = old_slot;
+        }
+        self.controllers[target_idx].slot = target_slot;
+        self.controllers.sort_by_key(|c| (c.slot, c.id));
+        // On the Player order page, keep focus on the controller being moved so
+        // repeated Left/Right presses walk it cleanly across slots.
+        if self.grownups.sub == Some(Sub::PlayerOrder)
+            && let Some(row) = self.list_rows().iter().position(|(_, a)| *a == Act::ControllerSlot(id))
+        {
+            self.grownups.row = row;
+        }
+        self.toast_note(crate::ui::Note::Controller, format!("Player {} is now {name}", target_slot + 1), cx);
     }
 
     fn buzz_controller(&mut self, id: u32, cx: &mut Cx<Msg>) {
@@ -1033,18 +1080,18 @@ impl Chanoma {
                 } else {
                     String::new()
                 };
-                rows.push((Row::heading(format!("Player {}", p.slot + 1)), Act::None));
+                rows.push((Row::heading(player_slot_label(p.slot)), Act::None));
                 let mut status = Row::new(transport, Value::Note(how.into()))
                     .detail(format!("{}{battery}{addr}{hand_note}", p.name));
                 if in_hand {
                     status = status.badge("In hand");
                 }
                 rows.push((status, Act::None));
-                if p.slot > 0 {
+                if self.controllers.len() > 1 {
                     rows.push((
-                        Row::new("Make Player 1", Value::Do(Do::MakePlayerOne))
-                            .detail("Swap this controller into the Player 1 slot"),
-                        Act::MakePlayerOne(p.id),
+                        Row::new("Player slot", Value::Choice(player_slot_label(p.slot)))
+                            .detail("Swap this controller into another player slot"),
+                        Act::ControllerSlot(p.id),
                     ));
                 }
                 let override_choice = self.settings.controller_labels.get(&p.guid).copied().unwrap_or_default();
@@ -1075,6 +1122,23 @@ impl Chanoma {
                             .detail("Go back to the standard layout for this controller"),
                         Act::ResetLayout(p.id),
                     ));
+                }
+            }
+            Sub::PlayerOrder => {
+                rows.push((
+                    Row::heading("Left and right change player slots · press any button to see which is in hand"),
+                    Act::None,
+                ));
+                for p in &self.controllers {
+                    let battery = p
+                        .battery
+                        .map_or(String::new(), |(b, c)| format!(" · {b}%{}", if c { " charging" } else { "" }));
+                    let mut row = Row::new(self.controller_display_name(p), Value::Choice(player_slot_label(p.slot)))
+                        .detail(format!("{}{battery}", if p.bluetooth { "Bluetooth" } else { "USB" }));
+                    if self.in_hand == Some(p.id) && self.family != crate::pad::Family::Keyboard {
+                        row = row.badge("In hand");
+                    }
+                    rows.push((row, Act::ControllerSlot(p.id)));
                 }
             }
         }
@@ -1143,6 +1207,7 @@ impl Chanoma {
                     .unwrap_or_else(|| "Controller".into());
                 format!("Controllers › {name}")
             }
+            Some(Sub::PlayerOrder) => "Controllers › Player order".into(),
             None if self.settings.setup_done => "Settings".into(),
             None => "Set up Chanoma".into(),
         };
@@ -1304,6 +1369,22 @@ impl Chanoma {
                     }
                 }
             }
+            Act::ControllerSlot(id) => {
+                let max_slots = self.controllers.len().min(crate::pad::SLOTS);
+                if max_slots > 1
+                    && let Some(p) = self.controllers.iter().find(|c| c.id == id)
+                {
+                    let target = if p.slot < max_slots {
+                        if forward { (p.slot + 1) % max_slots } else { (p.slot + max_slots - 1) % max_slots }
+                    } else if forward {
+                        0
+                    } else {
+                        max_slots - 1
+                    };
+                    self.set_controller_slot(id, target, cx);
+                }
+                return;
+            }
             Act::Relock => self.settings.relock_minutes = cycle(&RELOCKS, self.settings.relock_minutes, forward),
             Act::Volume => {
                 self.step_volume(forward, cx);
@@ -1329,6 +1410,7 @@ impl Chanoma {
             | Act::NewFilms
             | Act::Confirm
             | Act::ControllerLabels(_)
+            | Act::ControllerSlot(_)
             | Act::Relock => {
                 self.change(act, true, cx);
             }
@@ -1480,21 +1562,6 @@ impl Chanoma {
             Act::Pair => self.start_pairing(cx),
             Act::SetUp(id) => self.start_setup(id, cx),
             Act::TestRumble(id) => self.buzz_controller(id, cx),
-            Act::MakePlayerOne(id) => {
-                if let Some(p) = self.controllers.iter().find(|c| c.id == id).cloned() {
-                    if let Some(pads) = &self.pads {
-                        pads.make_player_one(id);
-                    } else if let Some(target_idx) = self.controllers.iter().position(|c| c.id == id) {
-                        let old = self.controllers[target_idx].slot;
-                        if let Some(j) = self.controllers.iter().position(|c| c.slot == 0) {
-                            self.controllers[j].slot = old;
-                        }
-                        self.controllers[target_idx].slot = 0;
-                        self.controllers.sort_by_key(|c| c.slot);
-                    }
-                    self.toast_note(crate::ui::Note::Controller, format!("Player 1 is now {}", p.name), cx);
-                }
-            }
             Act::ResetLayout(id) => {
                 if let Some(p) = self.controllers.iter().find(|c| c.id == id).cloned() {
                     self.layouts.remove(&p.guid);

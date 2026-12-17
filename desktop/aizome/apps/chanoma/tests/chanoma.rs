@@ -2885,20 +2885,128 @@ fn multi_controller_in_hand_buzz_and_make_player_one() {
     input(&mut h, Input::Alt);
     assert_eq!(toast(&h), Some("Buzzed Player 2: 8Bitdo SN30 Pro"));
 
-    // Opening Player 2's sub-page offers "Make Player 1", swapping slot 1 -> slot 0.
+    // Opening Player 2's sub-page offers "Player slot", letting you swap it to Player 1.
     input(&mut h, Input::Ok);
     assert_eq!(h.program().grownups_page().title, "Controllers › 8Bitdo SN30 Pro");
-    to_row(&mut h, "Make Player 1");
-    input(&mut h, Input::Ok);
+    to_row(&mut h, "Player slot");
+    assert_eq!(row_on(&h).value, Value::Choice("Player 2".into()));
+    input(&mut h, Input::Dir(Dir::Left));
     assert_eq!(toast(&h), Some("Player 1 is now 8Bitdo SN30 Pro"));
     assert_eq!(h.program().controllers[0].id, 11);
     assert_eq!(h.program().controllers[0].slot, 0);
     assert_eq!(h.program().controllers[1].id, 10);
     assert_eq!(h.program().controllers[1].slot, 1);
+    assert_eq!(row_on(&h).value, Value::Choice("Player 1".into()));
+
+    // Add a third controller and test reordering all players on the Player order page.
+    let xbox = PadInfo {
+        id: 12,
+        slot: 2,
+        name: "Xbox Wireless Controller".into(),
+        family: Family::Xbox,
+        bluetooth: true,
+        guid: "050000005e040000130b000000050000".into(),
+        uniq: "ac:8e:bd:64:65:93".into(),
+        battery: Some((90, false)),
+        source: aizome_chanoma::pad::mapping::Source::Database,
+        rumble: true,
+        buttons: aizome_chanoma::pad::Button::all_bits(),
+    };
+    h.send(Msg::Pad(PadEvent::Connected(xbox)));
+    input(&mut h, Input::Back);
+    to_row(&mut h, "Player order");
+    input(&mut h, Input::Ok);
+    assert_eq!(h.program().grownups_page().title, "Controllers › Player order");
+
+    // Walk Player 3 (Xbox) left twice: Player 3 -> Player 2 -> Player 1, focus follows it.
+    to_row(&mut h, "Xbox Wireless Controller");
+    assert_eq!(row_on(&h).value, Value::Choice("Player 3".into()));
     assert!(
-        !h.program().grownups_page().rows.iter().any(|r| r.label == "Make Player 1"),
-        "Player 1 no longer shows Make Player 1"
+        h.program().grownups_hints().iter().any(|(b, w)| *b == Button::North && w == "Buzz"),
+        "Buzz hint shown on Player order page"
     );
+    input(&mut h, Input::Alt);
+    assert_eq!(toast(&h), Some("Buzzed Player 3: Xbox Wireless Controller"));
+    input(&mut h, Input::Dir(Dir::Left));
+    assert_eq!(toast(&h), Some("Player 2 is now Xbox Wireless Controller"));
+    assert_eq!(row_on(&h).label, "Xbox Wireless Controller");
+    assert_eq!(row_on(&h).value, Value::Choice("Player 2".into()));
+    assert_eq!(
+        h.program().controllers.iter().map(|c| (c.id, c.slot)).collect::<Vec<_>>(),
+        vec![(11, 0), (12, 1), (10, 2)]
+    );
+    input(&mut h, Input::Dir(Dir::Left));
+    assert_eq!(toast(&h), Some("Player 1 is now Xbox Wireless Controller"));
+    assert_eq!(row_on(&h).label, "Xbox Wireless Controller");
+    assert_eq!(row_on(&h).value, Value::Choice("Player 1".into()));
+    assert_eq!(
+        h.program().controllers.iter().map(|c| (c.id, c.slot)).collect::<Vec<_>>(),
+        vec![(12, 0), (11, 1), (10, 2)]
+    );
+
+    // Disconnecting the in-hand Player 1 clears in_hand; when only 1 controller
+    // remains, Player order closes back to Controllers and the promoted Player 1
+    // updates the active prompt family.
+    h.send(Msg::Pad(PadEvent::Nav { id: 12, slot: 0, dir: Dir::Down, repeat: false }));
+    assert_eq!(h.program().in_hand, Some(12));
+    assert_eq!(h.program().family, Family::Xbox);
+    h.send(Msg::Pad(PadEvent::Disconnected { id: 12, slot: 0 }));
+    assert_eq!(h.program().in_hand, None);
+    let mut promoted = sn30(11, 0, "e4:17:d8:b7:90:00");
+    promoted.battery = None;
+    h.send(Msg::Pad(PadEvent::Connected(promoted)));
+    assert_eq!(h.program().family, Family::Nintendo);
+    assert_eq!(h.program().grownups_page().title, "Controllers › Player order");
+    h.send(Msg::Pad(PadEvent::Disconnected { id: 10, slot: 1 }));
+    assert_eq!(h.program().grownups_page().title, "Settings");
+    assert!(
+        !h.program().grownups_page().rows.iter().any(|r| r.label == "Player order"),
+        "Player order row hides when only one controller is connected"
+    );
+}
+
+#[test]
+fn player_one_disconnect_keeps_playing_when_another_pad_promotes() {
+    let _core = core_lock();
+    let (dirs, cores) = household("pad-promote-play", |_| {});
+    let clock = ManualClock::at(2026, 10, 31, 17, 0);
+    let mut h = harness(config(dirs, cores, clock));
+    let mut second = PadInfo {
+        id: 2,
+        slot: 1,
+        name: "8Bitdo SN30 Pro".into(),
+        family: Family::Nintendo,
+        bluetooth: true,
+        guid: "050000005e040000e002000003090000".into(),
+        uniq: "e4:17:d8:b7:90:00".into(),
+        battery: Some((70, false)),
+        source: aizome_chanoma::pad::mapping::Source::Database,
+        rumble: true,
+        buttons: aizome_chanoma::pad::Button::all_bits(),
+    };
+    h.send(Msg::Pad(PadEvent::Connected(second.clone())));
+    // Start a game from the Games shelf.
+    input(&mut h, Input::Dir(Dir::Down));
+    input(&mut h, Input::Ok);
+    until(&mut h, |a| a.screen == Screen::Playing);
+
+    // Player 1 disconnects while Player 2 is still connected and promotes to slot 0:
+    // the game keeps playing without popping the "no controller" pause modal.
+    h.send(Msg::Pad(PadEvent::Disconnected { id: 1, slot: 0 }));
+    assert!(h.program().modal.is_none());
+    second.slot = 0;
+    h.send(Msg::Pad(PadEvent::Connected(second.clone())));
+    assert!(h.program().modal.is_none());
+    assert_eq!(h.program().controllers.len(), 1);
+    assert_eq!(h.program().controllers[0].id, 2);
+    assert_eq!(h.program().controllers[0].slot, 0);
+
+    // When the last remaining controller disconnects, NoController pauses the game
+    // and resumes automatically once a controller reconnects as Player 1.
+    h.send(Msg::Pad(PadEvent::Disconnected { id: 2, slot: 0 }));
+    assert!(matches!(h.program().modal, Some(Modal::Menu { kind: MenuKind::NoController, .. })));
+    h.send(Msg::Pad(PadEvent::Connected(second)));
+    assert!(h.program().modal.is_none());
 }
 
 /// Wait up to 20 seconds for `condition` (another process answers in real

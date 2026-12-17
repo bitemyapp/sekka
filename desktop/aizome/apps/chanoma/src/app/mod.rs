@@ -1103,11 +1103,13 @@ impl Chanoma {
                 if !was_known || (self.in_hand == Some(info.id) && self.family != Family::Keyboard) {
                     self.family = self.controller_family(&info);
                     self.in_hand = Some(info.id);
+                } else if self.in_hand.is_none() && player_one && self.family != Family::Keyboard {
+                    self.family = self.controller_family(&info);
                 }
                 self.controllers.retain(|p| p.id != info.id);
                 let ready = info.clone();
                 self.controllers.push(info);
-                self.controllers.sort_by_key(|p| p.slot);
+                self.controllers.sort_by_key(|p| (p.slot, p.id));
                 // Player 1 back: the game carries on by itself.
                 if player_one && self.modal_is(MenuKind::NoController) {
                     self.close_modal(cx);
@@ -1129,6 +1131,9 @@ impl Chanoma {
                 if self.home_down.is_some_and(|(pad, _)| pad == id) {
                     self.home_down = None;
                 }
+                if self.in_hand == Some(id) {
+                    self.in_hand = None;
+                }
                 if self.setup.as_ref().is_some_and(|s| s.pad == id) {
                     if self.modal_is(MenuKind::SetupPause) {
                         self.modal = None;
@@ -1136,15 +1141,31 @@ impl Chanoma {
                     self.cancel_setup(cx);
                     self.toast_note(ui::Note::Controller, "Controller disconnected. Its layout was kept.", cx);
                 }
-                if self.screen == Screen::GrownUps && self.grownups.sub == Some(grownups::Sub::Controller(id)) {
-                    self.grownups.sub = None;
-                    self.grownups.row = self.grownups_page().first_row();
-                    self.focus = self.grownups.focus();
-                    self.toast_note(ui::Note::Controller, "Controller disconnected", cx);
+                if self.screen == Screen::GrownUps {
+                    if self.grownups.sub == Some(grownups::Sub::Controller(id)) {
+                        self.grownups.sub = None;
+                        self.grownups.row = self.grownups_page().first_row();
+                        self.focus = self.grownups.focus();
+                        self.toast_note(ui::Note::Controller, "Controller disconnected", cx);
+                    } else if self.grownups.sub == Some(grownups::Sub::PlayerOrder) && self.controllers.len() <= 1 {
+                        self.grownups.sub = None;
+                        self.grownups.row = self.grownups_page().first_row();
+                        self.focus = self.grownups.focus();
+                    } else if self.grownups.in_list {
+                        let page = self.grownups_page();
+                        let row = self.grownups.row.min(page.rows.len().saturating_sub(1));
+                        self.grownups.row =
+                            if page.rows.get(row).is_some_and(|r| !r.heading) { row } else { page.first_row() };
+                        self.grownups.first = page.first;
+                        if self.modal.is_none() {
+                            self.focus = self.grownups.focus();
+                        }
+                    }
                 }
                 self.restore_home_marks(&marks);
-                // A game whose player 1 went: wait for them.
-                if self.screen == Screen::Playing && slot == 0 && self.modal.is_none() {
+                // A game whose player 1 went with no other controller left to
+                // take over: wait for a controller to come back.
+                if self.screen == Screen::Playing && slot == 0 && self.controllers.is_empty() && self.modal.is_none() {
                     self.open_menu(MenuKind::NoController, cx);
                 }
             }
