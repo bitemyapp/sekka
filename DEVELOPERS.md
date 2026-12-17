@@ -3065,6 +3065,35 @@ fails if they skip. It replaces the Linux and Wayland jobs of Sidestep's CI
 for this code. The frame and image budgets only measure, and run by hand
 under `desktop/aizome/sukumo/scripts/headless-wayland`.
 
+Sukumo carries fontique, which finds fonts through fontconfig, with one
+change in `desktop/aizome/sukumo/vendor/fontique`
+([its README](desktop/aizome/sukumo/vendor/README.md)): fontconfig's generic
+families (`sans-serif`, `monospace`, `emoji`...) and each script's fallback
+are found when text first needs them, not all as the collection opens. Each
+is a sort of every installed font, and opening them all took most of a kit
+app's start. Sukumo's, Aizome's, Genkan's window's, and the performance
+harnesses' kit workspaces patch it in, and the package sources include
+`vendor/fontique`. Uta builds the kit with crates.io's fontique, which gives
+the same faces and starts slower. The engine's `fallback_faces_are_pinned`
+test compares the face that draws fixture text in thirteen scripts and kinds
+with `desktop/aizome/sukumo/fixtures/fallback-pins.txt`, made on the check's
+fonts with no locale set; it skips on other fonts, and `nix/sukumo-test.nix`
+sets `SUKUMO_REQUIRE_FALLBACK_PINS=1` so a drift fails the check instead of
+skipping. To compare two builds on any
+fonts, run it in each with `SUKUMO_FALLBACK_PINS=FILE` (and
+`SUKUMO_FALLBACK_GLYPHS=1` for every glyph's id and position) and diff the
+files.
+
+`Font::install_file` (`sidestep-engine`'s `fonts::install_file`) maps font
+files read-only only when `fstatvfs` reports a read-only mount (`ST_RDONLY`,
+such as NixOS's `/nix/store` for `$AIZOME_FONT_DIR` and `$HOTARU_FONT_DIR`),
+so packaged apps share font pages across processes while writable working-tree
+dev fonts and temp files are read into memory and cannot raise `SIGBUS` if
+rewritten or truncated in place. **Decided on purpose (considered and
+dismissed):** a privileged `mount -o remount,rw` of a read-only store followed
+by in-place truncation of a live font file is a weird and rare enough edge case
+in practice not to forfeit shared font pages or mark `install_file` `unsafe`.
+
 Sidestep stays a separate product for objc2 programs. It is not kept in
 step with Sukumo. To bring a Sidestep change across, apply it with
 `git apply --directory=desktop/aizome/sukumo`; the crates' paths are the
