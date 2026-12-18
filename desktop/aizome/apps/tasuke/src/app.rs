@@ -460,6 +460,17 @@ pub enum Account {
         /// avoiding a second ACP subprocess launch on startup.
         models: Vec<CloudModelInfo>,
     },
+    /// Official Claude Code CLI (`claude auth login --claudeai`) owning its
+    /// own subscription login.
+    ClaudeCli {
+        label: String,
+        connected: bool,
+        binary_missing: bool,
+        error: Option<String>,
+        api_key_hint: Option<String>,
+        /// Live models reported by `claude_cli::probe`.
+        models: Vec<CloudModelInfo>,
+    },
 }
 
 impl Account {
@@ -469,11 +480,17 @@ impl Account {
             Account::Connected { .. }
                 | Account::Subscription { plan_usage: true, .. }
                 | Account::Acp { connected: true, .. }
+                | Account::ClaudeCli { connected: true, .. }
         )
     }
 
     pub fn has_api_key(&self) -> bool {
-        matches!(self, Account::Connected { .. } | Account::Subscription { api_key_hint: Some(_), .. })
+        matches!(
+            self,
+            Account::Connected { .. }
+                | Account::Subscription { api_key_hint: Some(_), .. }
+                | Account::ClaudeCli { api_key_hint: Some(_), .. }
+        )
     }
 }
 
@@ -547,6 +564,8 @@ pub struct Models {
     /// The cloud model in use, when it's one.
     pub cloud: Option<CloudModelRef>,
     pub accounts: Vec<(CloudProvider, Account)>,
+    /// Live Anthropic models exposed by the signed-in official Claude Code CLI.
+    pub anthropic_models: Vec<CloudModelInfo>,
     /// Live OpenAI models returned for the connected account (ChatGPT subscription or API key).
     pub openai_models: Vec<CloudModelInfo>,
     /// Live Google models exposed by the signed-in official Antigravity ACP binary.
@@ -614,6 +633,11 @@ impl Models {
     pub fn cloud_name(&self, r: &CloudModelRef) -> String {
         if let Some(c) = self.catalog.cloud.iter().find(|c| c.provider == r.provider && c.id == r.id) {
             return c.name.clone();
+        }
+        if r.provider == CloudProvider::Anthropic
+            && let Some(m) = self.anthropic_models.iter().find(|m| m.id == r.id)
+        {
+            return m.name.clone();
         }
         if r.provider == CloudProvider::OpenAi
             && let Some(m) = self.openai_models.iter().find(|m| m.id == r.id)
@@ -1253,6 +1277,10 @@ pub enum Msg {
     ConnectGoogleAcp,
     /// Result of official Google Antigravity ACP sign-in: agent name + models, or error.
     ConnectGoogleAcpDone(Result<(String, Vec<CloudModelInfo>), String>),
+    /// Start official Claude Code CLI sign-in (`claude auth login --claudeai`).
+    ConnectClaudeCli,
+    /// Result of official Claude Code CLI sign-in: account label + models, or error.
+    ConnectClaudeCliDone(Result<(String, Vec<CloudModelInfo>), String>),
     /// The provider's answer: the models the key can use, or why not.
     ConnectChecked(CloudProvider, Result<Vec<String>, String>),
     ConnectClose,
@@ -1588,6 +1616,7 @@ impl Tasuke {
                 in_use: None,
                 cloud: None,
                 accounts: Vec::new(),
+                anthropic_models: Vec::new(),
                 openai_models: Vec::new(),
                 google_models: Vec::new(),
                 speeds: Speeds::default(),
@@ -4400,6 +4429,110 @@ impl Tasuke {
                     Err(e) => c.step = ConnectStep::Editing { error: Some(e) },
                 }
             }
+            Msg::ConnectClaudeCli => {
+                if self.connect.is_none() {
+                    self.open_connect(CloudProvider::Anthropic, None, cx);
+                }
+                let Some(c) = self.connect.as_mut() else { return };
+                if matches!(c.step, ConnectStep::Checking | ConnectStep::WaitingBrowser) {
+                    return;
+                }
+                c.provider = CloudProvider::Anthropic;
+                c.step = ConnectStep::WaitingBrowser;
+                c.auth_url = None;
+                let cancel = Arc::new(AtomicBool::new(false));
+                c.oauth_cancel = Some(cancel.clone());
+                match &self.backend {
+                    Backend::Fixture => cx.spawn(move || {
+                        std::thread::sleep(Duration::from_millis(400));
+                        Msg::ConnectClaudeCliDone(Ok((
+                            "Claude Max · alice@example.com".into(),
+                            vec![
+                                CloudModelInfo {
+                                    id: "claude-opus-5-5".into(),
+                                    name: "Claude Opus 5.5".into(),
+                                    context: Some(1_000_000),
+                                },
+                                CloudModelInfo {
+                                    id: "claude-sonnet-5-5".into(),
+                                    name: "Claude Sonnet 5.5".into(),
+                                    context: Some(1_000_000),
+                                },
+                                CloudModelInfo {
+                                    id: "claude-haiku-5-5".into(),
+                                    name: "Claude Haiku 5.5".into(),
+                                    context: Some(1_000_000),
+                                },
+                            ],
+                        )))
+                    }),
+                    #[cfg(feature = "live")]
+                    Backend::Live(_) => {
+                        let stream = self.stream.clone();
+                        cx.spawn(move || {
+                            Msg::ConnectClaudeCliDone(crate::live::connect_claude_cli(cancel, stream))
+                        });
+                    }
+                }
+            }
+            Msg::ConnectClaudeCliDone(result) => {
+                if let Some(c) = self.connect.as_mut() {
+                    c.auth_url = None;
+                }
+                if let Ok((label, models)) = &result {
+                    let existing_key_hint = match self.models.account(CloudProvider::Anthropic) {
+                        Account::Connected { hint, .. } => Some(hint.clone()),
+                        Account::ClaudeCli { api_key_hint, .. } => api_key_hint.clone(),
+                        _ => None,
+                    };
+                    self.models.set_account(
+                        CloudProvider::Anthropic,
+                        Account::ClaudeCli {
+                            label: label.clone(),
+                            connected: true,
+                            binary_missing: false,
+                            error: None,
+                            api_key_hint: existing_key_hint,
+                            models: models.clone(),
+                        },
+                    );
+                    self.models.anthropic_models = models.clone();
+                    self.account_changed();
+                }
+                let Some(c) = self
+                    .connect
+                    .as_mut()
+                    .filter(|c| c.provider == CloudProvider::Anthropic && c.step == ConnectStep::WaitingBrowser)
+                else {
+                    return;
+                };
+                c.oauth_cancel = None;
+                match result {
+                    Ok((_, models)) => {
+                        let names: Vec<String> = models.iter().take(6).map(|m| m.name.clone()).collect();
+                        let first = models
+                            .first()
+                            .map(|m| CloudModelRef { provider: CloudProvider::Anthropic, id: m.id.clone() });
+                        if self.first_run.is_some()
+                            && let Some(r) = &c.then_use
+                            && !models.is_empty()
+                            && !models.iter().any(|m| m.id == r.id)
+                        {
+                            c.then_use = first.clone().or(c.then_use.take());
+                        }
+                        c.step = ConnectStep::Connected { models: names };
+                        if let Some(r) = c.then_use.clone() {
+                            self.use_cloud(r);
+                            if self.first_run.is_some() {
+                                self.first_run = None;
+                                let id = self.new_conversation_id();
+                                self.page = Page::Conversation(id);
+                            }
+                        }
+                    }
+                    Err(e) => c.step = ConnectStep::Editing { error: Some(e) },
+                }
+            }
             Msg::ConnectChecked(p, result) => {
                 let hint = self.connect.as_ref().filter(|c| c.provider == p).and_then(|c| ApiKey::new(&c.key));
                 if result.is_ok() {
@@ -4422,6 +4555,27 @@ impl Tasuke {
                         self.models.set_account(
                             p,
                             Account::Subscription { label, plan_usage, api_key_hint: Some(hint) },
+                        );
+                    } else if p == CloudProvider::Anthropic
+                        && let Account::ClaudeCli {
+                            label,
+                            connected,
+                            binary_missing,
+                            error,
+                            models,
+                            ..
+                        } = self.models.account(CloudProvider::Anthropic).clone()
+                    {
+                        self.models.set_account(
+                            p,
+                            Account::ClaudeCli {
+                                label,
+                                connected,
+                                binary_missing,
+                                error,
+                                api_key_hint: Some(hint),
+                                models,
+                            },
                         );
                     } else {
                         self.models.set_account(p, Account::Connected { hint, from_env: false });
@@ -4460,13 +4614,17 @@ impl Tasuke {
                 }
             }
             Msg::Disconnect(p) => {
-                // On a ChatGPT subscription with a separate Platform API key, signing
-                // out of ChatGPT keeps the Platform API key intact for OpenAI Speech.
+                // On a ChatGPT or Claude Code subscription with a separate API key, signing
+                // out of the subscription keeps the API key intact as a fallback.
                 let prev = self.models.account(p).clone();
                 match prev {
                     Account::Subscription { api_key_hint: Some(hint), .. } if p == CloudProvider::OpenAi => {
                         self.models.set_account(p, Account::Connected { hint, from_env: false });
                         self.models.openai_models.clear();
+                    }
+                    Account::ClaudeCli { api_key_hint: Some(hint), .. } if p == CloudProvider::Anthropic => {
+                        self.models.set_account(p, Account::Connected { hint, from_env: false });
+                        self.models.anthropic_models.clear();
                     }
                     _ => {
                         self.models.set_account(p, Account::Absent);
@@ -4475,6 +4633,8 @@ impl Tasuke {
                             self.voice.openai_api_key_ready = false;
                         } else if p == CloudProvider::Google {
                             self.models.google_models.clear();
+                        } else if p == CloudProvider::Anthropic {
+                            self.models.anthropic_models.clear();
                         }
                     }
                 }
@@ -4489,6 +4649,19 @@ impl Tasuke {
                 match prev {
                     Account::Subscription { label, plan_usage, .. } => {
                         self.models.set_account(p, Account::Subscription { label, plan_usage, api_key_hint: None });
+                    }
+                    Account::ClaudeCli { label, connected, binary_missing, error, models, .. } => {
+                        self.models.set_account(
+                            p,
+                            Account::ClaudeCli {
+                                label,
+                                connected,
+                                binary_missing,
+                                error,
+                                api_key_hint: None,
+                                models,
+                            },
+                        );
                     }
                     _ => {
                         self.models.set_account(p, Account::Absent);
@@ -4509,10 +4682,16 @@ impl Tasuke {
                 self.voice.openai_api_key_ready =
                     list.iter().any(|(p, a)| *p == CloudProvider::OpenAi && a.has_api_key());
                 let mut google_models_update: Option<Vec<CloudModelInfo>> = None;
+                let mut anthropic_models_update: Option<Vec<CloudModelInfo>> = None;
                 for (p, a) in list {
                     if p == CloudProvider::Google {
                         google_models_update = match &a {
                             Account::Acp { connected: true, models, .. } => Some(models.clone()),
+                            _ => Some(Vec::new()),
+                        };
+                    } else if p == CloudProvider::Anthropic {
+                        anthropic_models_update = match &a {
+                            Account::ClaudeCli { connected: true, models, .. } => Some(models.clone()),
                             _ => Some(Vec::new()),
                         };
                     }
@@ -4522,6 +4701,14 @@ impl Tasuke {
                     self.models.google_models = models;
                     if let Some(r) = self.models.cloud.clone()
                         && r.provider == CloudProvider::Google
+                    {
+                        self.chip.name = self.models.cloud_name(&r);
+                    }
+                }
+                if let Some(models) = anthropic_models_update {
+                    self.models.anthropic_models = models;
+                    if let Some(r) = self.models.cloud.clone()
+                        && r.provider == CloudProvider::Anthropic
                     {
                         self.chip.name = self.models.cloud_name(&r);
                     }

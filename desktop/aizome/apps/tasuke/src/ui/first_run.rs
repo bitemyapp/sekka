@@ -155,8 +155,8 @@ fn accounts(app: &Tasuke, narrow: bool) -> Vec<Element<Msg>> {
         ready(CloudProvider::Anthropic, "Claude").unwrap_or_else(|| {
             way_in(
                 "Claude",
-                "An Anthropic API key, billed by what you use",
-                vec![button("Use a key…").on_press(key(CloudProvider::Anthropic)).id("first-run-anthropic").into()],
+                "Your Claude subscription (via Claude Code CLI) or an Anthropic API key",
+                vec![button("Continue…").on_press(key(CloudProvider::Anthropic)).id("first-run-anthropic").into()],
                 narrow,
             )
         }),

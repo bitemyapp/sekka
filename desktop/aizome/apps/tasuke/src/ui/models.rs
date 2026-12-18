@@ -630,6 +630,27 @@ fn accounts(app: &Tasuke) -> Element<Msg> {
             }
             Account::Acp { error: Some(e), .. } => (format!("ACP error · {e}"), Role::Warning),
             Account::Acp { .. } => ("Not signed in (official ACP)".to_owned(), Role::Text3),
+            Account::ClaudeCli { label, connected: true, api_key_hint: Some(hint), .. } => {
+                let sub = if label.starts_with("Claude") {
+                    label.clone()
+                } else {
+                    format!("Claude subscription ({label})")
+                };
+                (format!("Connected · {sub} · API key {hint}"), Role::Text2)
+            }
+            Account::ClaudeCli { label, connected: true, api_key_hint: None, .. } => {
+                let sub = if label.starts_with("Claude") {
+                    label.clone()
+                } else {
+                    format!("Claude subscription ({label})")
+                };
+                (format!("Connected · {sub}"), Role::Text2)
+            }
+            Account::ClaudeCli { binary_missing: true, .. } => {
+                ("Claude Code CLI not installed".to_owned(), Role::Text3)
+            }
+            Account::ClaudeCli { error: Some(e), .. } => (format!("Claude CLI error · {e}"), Role::Warning),
+            Account::ClaudeCli { .. } => ("Not signed in (Claude Code CLI)".to_owned(), Role::Text3),
         };
         let control: Element<Msg> = match account {
             Account::Acp { connected: true, .. } => button("Sign out")
@@ -638,30 +659,31 @@ fn accounts(app: &Tasuke) -> Element<Msg> {
                 .into(),
             Account::Connected { from_env: false, .. } => button("Disconnect").on_press(Msg::Disconnect(p)).into(),
             Account::Connected { from_env: true, .. } => space(0.0),
-            Account::Subscription { plan_usage: true, api_key_hint, .. } => {
-                let mut btns: Vec<Element<Msg>> = Vec::new();
-                if api_key_hint.is_none() {
-                    btns.push(button("API key…").icon(Icon::KeyRound).compact().on_press(Msg::Connect(p, None)).into());
-                } else {
-                    btns.push(
-                        button("Remove API key")
-                            .compact()
-                            .on_press(Msg::RemoveApiKey(p))
-                            .tooltip("Remove only the stored Platform API key; keeps your ChatGPT sign-in")
-                            .into(),
-                    );
+            Account::Subscription { plan_usage: true, api_key_hint, .. } => subscription_controls(
+                p,
+                api_key_hint.as_deref(),
+                "Remove only the stored Platform API key; keeps your ChatGPT sign-in",
+                tasuke_models::chatgpt::CHATGPT_USAGE_SETTINGS_URL,
+                "Sign out of your ChatGPT subscription (keeps any stored API key)",
+            ),
+            Account::ClaudeCli { connected: true, api_key_hint, .. } => subscription_controls(
+                p,
+                api_key_hint.as_deref(),
+                "Remove only the stored Anthropic API key; keeps your Claude subscription linked",
+                tasuke_models::claude_cli::CLAUDE_USAGE_SETTINGS_URL,
+                "Unlink Claude Code CLI from Tasuke (keeps your terminal `claude` login and any stored API key)",
+            ),
+            Account::ClaudeCli { connected: false, api_key_hint, .. } => {
+                let mut btns: Vec<Element<Msg>> =
+                    vec![button("Connect…").icon(Icon::Cloud).compact().on_press(Msg::Connect(p, None)).into()];
+                if api_key_hint.is_some() {
+                    btns.push(button("Remove API key").compact().on_press(Msg::RemoveApiKey(p)).into());
                 }
                 btns.push(
-                    button("Usage & limits")
-                        .icon(Icon::ExternalLink)
+                    button("Unlink")
                         .compact()
-                        .on_press(Msg::OpenLink(tasuke_models::chatgpt::CHATGPT_USAGE_SETTINGS_URL.into()))
-                        .into(),
-                );
-                btns.push(
-                    button("Sign out")
                         .on_press(Msg::Disconnect(p))
-                        .tooltip("Sign out of your ChatGPT subscription (keeps any stored API key)")
+                        .tooltip("Stop using Claude Code CLI in Tasuke")
                         .into(),
                 );
                 row_of(btns).spacing(6.0).into()
@@ -677,19 +699,41 @@ fn accounts(app: &Tasuke) -> Element<Msg> {
             }
             _ => button("Connect…").icon(Icon::Cloud).on_press(Msg::Connect(p, None)).into(),
         };
-        blocks.push(
-            row![
-                icon(Icon::Cloud).size(16.0).role(Role::Text2),
-                text(format!("{} · {}", p.family(), p.company())).size(13.0).weight(600.0),
-                text(status).size(12.5).role(role),
-                spacer(),
-                control,
-            ]
-            .spacing(10.0)
-            .align(Align::Center)
-            .width(Fill)
-            .into(),
-        );
+        let subtitle_status =
+            matches!(account, Account::Subscription { .. } | Account::ClaudeCli { .. });
+        if subtitle_status {
+            blocks.push(
+                row![
+                    icon(Icon::Cloud).size(16.0).role(Role::Text2),
+                    text(format!("{} · {}", p.family(), p.company())).size(13.0).weight(600.0),
+                    spacer(),
+                    control,
+                ]
+                .spacing(10.0)
+                .align(Align::Center)
+                .width(Fill)
+                .into(),
+            );
+            blocks.push(
+                row![space(26.0), text(status).size(12.5).role(role).wrap().line_height(1.4)]
+                    .width(Fill)
+                    .into(),
+            );
+        } else {
+            blocks.push(
+                row![
+                    icon(Icon::Cloud).size(16.0).role(Role::Text2),
+                    text(format!("{} · {}", p.family(), p.company())).size(13.0).weight(600.0),
+                    text(status).size(12.5).role(role),
+                    spacer(),
+                    control,
+                ]
+                .spacing(10.0)
+                .align(Align::Center)
+                .width(Fill)
+                .into(),
+            );
+        }
         if !account.connected() {
             continue;
         }
@@ -718,6 +762,29 @@ fn accounts(app: &Tasuke) -> Element<Msg> {
             };
             row_items.push(use_it);
             blocks.push(row_of(row_items).spacing(10.0).align(Align::Center).width(Fill).into());
+        }
+        if p == CloudProvider::Anthropic {
+            for m in models.anthropic_models.iter().filter(|m| !measured.contains(&m.id.as_str())) {
+                let r = CloudModelRef { provider: p, id: m.id.clone() };
+                let use_it: Element<Msg> = if models.cloud.as_ref() == Some(&r) {
+                    button("In use").compact().selected(true).enabled(false).into()
+                } else {
+                    button("Use").compact().on_press(Msg::UseCloud(r.clone())).into()
+                };
+                blocks.push(
+                    row![
+                        space(26.0),
+                        text(m.name.clone()).size(12.5),
+                        text("Official Claude Code CLI").size(12.0).role(Role::Text3),
+                        spacer(),
+                        use_it,
+                    ]
+                    .spacing(10.0)
+                    .align(Align::Center)
+                    .width(Fill)
+                    .into(),
+                );
+            }
         }
         if p == CloudProvider::OpenAi {
             for m in models.openai_models.iter().filter(|m| !measured.contains(&m.id.as_str())) {
@@ -777,9 +844,9 @@ fn accounts(app: &Tasuke) -> Element<Msg> {
     }
     blocks.push(
         text(
-            "Optional. With your own account, Tasuke can use Claude (API key), GPT (ChatGPT or API key), or \
-             Google Gemini via the unmodified official Antigravity ACP CLI. While one is in use, what you ask \
-             and what Tasuke sees while it works is sent to that provider."
+            "Optional. With your own account, Tasuke can use Claude (Claude Code CLI or API key), GPT (ChatGPT \
+             or API key), or Google Gemini via the unmodified official Antigravity ACP CLI. While one is in use, \
+             what you ask and what Tasuke sees while it works is sent to that provider."
         )
         .size(12.0)
         .role(Role::Text3)
@@ -794,6 +861,36 @@ fn accounts(app: &Tasuke) -> Element<Msg> {
         .width(Fill)
         .key("accounts")
         .into()
+}
+
+fn subscription_controls(
+    p: CloudProvider,
+    api_key_hint: Option<&str>,
+    remove_tip: &'static str,
+    usage_url: &'static str,
+    sign_out_tip: &'static str,
+) -> Element<Msg> {
+    let mut btns: Vec<Element<Msg>> = Vec::new();
+    if api_key_hint.is_none() {
+        btns.push(button("API key…").icon(Icon::KeyRound).compact().on_press(Msg::Connect(p, None)).into());
+    } else {
+        btns.push(
+            button("Remove API key")
+                .compact()
+                .on_press(Msg::RemoveApiKey(p))
+                .tooltip(remove_tip)
+                .into(),
+        );
+    }
+    btns.push(
+        button("Usage & limits")
+            .icon(Icon::ExternalLink)
+            .compact()
+            .on_press(Msg::OpenLink(usage_url.into()))
+            .into(),
+    );
+    btns.push(button("Sign out").compact().on_press(Msg::Disconnect(p)).tooltip(sign_out_tip).into());
+    row_of(btns).spacing(6.0).into()
 }
 
 /// Hide models by where their makers are.

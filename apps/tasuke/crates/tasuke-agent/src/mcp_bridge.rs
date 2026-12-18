@@ -89,10 +89,7 @@ pub fn find_tasuke_binary() -> Option<PathBuf> {
     None
 }
 
-/// Build the ACP `session/new.mcpServers` entry for Tasuke's local stdio MCP
-/// bridge, returning `None` if no bridged tools are enabled or `tasuke` isn't
-/// installed.
-pub fn acp_mcp_server_entry(options: &Options) -> Option<Value> {
+fn mcp_serve_command_and_args(options: &Options) -> Option<(PathBuf, Vec<String>)> {
     if bridged_mcp_tools(options).is_empty() {
         return None;
     }
@@ -133,12 +130,43 @@ pub fn acp_mcp_server_entry(options: &Options) -> Option<Value> {
         args.push("--session".to_owned());
         args.push(sess.as_str().to_owned());
     }
+    Some((bin, args))
+}
+
+/// Build the ACP `session/new.mcpServers` entry for Tasuke's local stdio MCP
+/// bridge, returning `None` if no bridged tools are enabled or `tasuke` isn't
+/// installed.
+pub fn acp_mcp_server_entry(options: &Options) -> Option<Value> {
+    let (bin, args) = mcp_serve_command_and_args(options)?;
     Some(json!({
         "name": "tasuke",
         "command": bin.display().to_string(),
         "args": args,
         "env": [],
     }))
+}
+
+/// Build the `--mcp-config` JSON string for `claude -p --strict-mcp-config`.
+///
+/// Always returns a valid JSON object: includes `mcpServers.tasuke` when
+/// bridged tools are enabled and `tasuke` is installed, or an empty
+/// `{"mcpServers":{}}` so external `claude.ai` connectors are excluded.
+pub fn claude_mcp_config_json(options: &Options) -> (String, bool) {
+    match mcp_serve_command_and_args(options) {
+        Some((bin, args)) => (
+            json!({
+                "mcpServers": {
+                    "tasuke": {
+                        "command": bin.display().to_string(),
+                        "args": args,
+                    }
+                }
+            })
+            .to_string(),
+            true,
+        ),
+        None => (r#"{"mcpServers":{}}"#.to_owned(), false),
+    }
 }
 
 /// Convert Tasuke's enabled bridged tool schemas into MCP `tools/list` entries.
@@ -641,5 +669,45 @@ mod tests {
         );
         assert_eq!(auto_replies[0].pointer("/result/isError").and_then(Value::as_bool), Some(false));
         assert!(auto_replies[0].pointer("/result/content/0/text").and_then(Value::as_str).unwrap().contains("touched"));
+    }
+
+    #[test]
+    fn claude_mcp_config_json_exposes_tasuke_or_empty_strict_object() {
+        let root = std::env::temp_dir().join(format!("tasuke-claude-mcp-cfg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let fake_bin = root.join("tasuke");
+        std::fs::write(&fake_bin, "#!/bin/sh\nexit 0\n").unwrap();
+        // SAFETY: tests run under a single-process test binary; restore below.
+        let prev = std::env::var_os("TASUKE_MCP_BIN");
+        unsafe { std::env::set_var("TASUKE_MCP_BIN", &fake_bin) };
+
+        let mut opts = Options::new("", "claude-sonnet-5-5");
+        opts.data_dir = crate::options::DataDir::new(&root);
+        let (cfg_str, active) = claude_mcp_config_json(&opts);
+        assert!(active);
+        let v: Value = serde_json::from_str(&cfg_str).unwrap();
+        assert_eq!(v["mcpServers"]["tasuke"]["command"], fake_bin.display().to_string());
+        assert_eq!(v["mcpServers"]["tasuke"]["args"][0], "mcp-serve");
+
+        // Disable all bridged tools: returns strict empty mcpServers object.
+        opts.tools.generic.system_usage = false;
+        opts.tools.generic.load_skill = false;
+        opts.tools.generic.search_conversations = false;
+        opts.tools.generic.memory_notes = false;
+        opts.tools.generic.memory_sql = false;
+        opts.tools.generic.clipboard = false;
+        opts.tools.generic.screen_vision = false;
+        opts.tools.generic.machines = false;
+        let (empty_str, empty_active) = claude_mcp_config_json(&opts);
+        assert!(!empty_active);
+        let ev: Value = serde_json::from_str(&empty_str).unwrap();
+        assert_eq!(ev, json!({"mcpServers": {}}));
+
+        match prev {
+            Some(p) => unsafe { std::env::set_var("TASUKE_MCP_BIN", p) },
+            None => unsafe { std::env::remove_var("TASUKE_MCP_BIN") },
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -2508,6 +2508,114 @@ fn title_failed_clears_in_flight_so_turn_finish_can_retry() {
     assert_eq!(c2.title, "Session Autonaming Fix");
 }
 
+#[test]
+fn claude_cli_connect_populates_models_and_hides_server_tool_toggles() {
+    use tasuke_models::{CloudModelInfo, CloudModelRef, CloudProvider};
+    use tasuke_window::app::Account;
+
+    let mut h = harness("home");
+    h.send(Msg::Connect(CloudProvider::Anthropic, None));
+    let sheet = h.program().connect.as_ref().unwrap().sheet;
+    assert!(h.find_id(sheet, "connect-claude-cli").is_some());
+
+    h.send(Msg::ConnectClaudeCli);
+    h.send(Msg::ConnectAuthUrl("https://claude.ai/oauth/authorize?state=abc".into()));
+    assert!(h.find_id(sheet, "connect-claude-open").is_some());
+    assert!(h.find_id(sheet, "connect-claude-copy").is_some());
+
+    let discovered = vec![CloudModelInfo {
+        id: "claude-opus-4-6".into(),
+        name: "Claude Opus 4.6".into(),
+        context: Some(1_000_000),
+    }];
+    h.send(Msg::ConnectClaudeCliDone(Ok(("Claude Max · alice@example.com".into(), discovered.clone()))));
+    assert!(matches!(
+        h.program().models.account(CloudProvider::Anthropic),
+        Account::ClaudeCli { connected: true, .. }
+    ));
+    assert_eq!(h.program().models.anthropic_models, discovered);
+
+    h.send(Msg::ConnectClose);
+    h.send(Msg::UseCloud(CloudModelRef { provider: CloudProvider::Anthropic, id: "claude-opus-4-6".into() }));
+    assert_eq!(h.program().chip.name, "Claude Opus 4.6");
+
+    let w = h.window();
+    h.send(Msg::Show(Page::Tools));
+    assert!(
+        h.texts(w).iter().any(|t| t.contains("managed by the official Claude Code CLI")),
+        "{:?}",
+        h.texts(w)
+    );
+    h.send(Msg::Show(Page::Models));
+    h.send(Msg::BrowseModels(None));
+    assert!(h.find(w, "Claude Opus 4.6").is_some());
+    assert!(h.find(w, "Sign out").is_some());
+}
+
+#[test]
+fn claude_cli_disconnect_falls_back_to_api_key_and_remove_api_key_keeps_cli() {
+    use tasuke_models::{CloudModelInfo, CloudProvider};
+    use tasuke_window::app::Account;
+
+    let mut h = harness("home");
+    h.program_mut()
+        .models
+        .set_account(CloudProvider::Anthropic, Account::Connected { hint: "sk-ant-…7a3f".into(), from_env: false });
+
+    h.send(Msg::Connect(CloudProvider::Anthropic, None));
+    h.send(Msg::ConnectClaudeCli);
+    let models = vec![CloudModelInfo {
+        id: "claude-sonnet-4-6".into(),
+        name: "Claude Sonnet 4.6".into(),
+        context: Some(1_000_000),
+    }];
+    h.send(Msg::ConnectClaudeCliDone(Ok(("Claude Max".into(), models.clone()))));
+    assert_eq!(
+        h.program().models.account(CloudProvider::Anthropic),
+        &Account::ClaudeCli {
+            label: "Claude Max".into(),
+            connected: true,
+            binary_missing: false,
+            error: None,
+            api_key_hint: Some("sk-ant-…7a3f".into()),
+            models: models.clone(),
+        }
+    );
+
+    h.send(Msg::RemoveApiKey(CloudProvider::Anthropic));
+    assert_eq!(
+        h.program().models.account(CloudProvider::Anthropic),
+        &Account::ClaudeCli {
+            label: "Claude Max".into(),
+            connected: true,
+            binary_missing: false,
+            error: None,
+            api_key_hint: None,
+            models: models.clone(),
+        }
+    );
+
+    h.send(Msg::Accounts(vec![(
+        CloudProvider::Anthropic,
+        Account::ClaudeCli {
+            label: "Claude Max".into(),
+            connected: true,
+            binary_missing: false,
+            error: None,
+            api_key_hint: Some("sk-ant-…7a3f".into()),
+            models,
+        },
+    )]));
+    assert!(!h.program().models.anthropic_models.is_empty());
+
+    h.send(Msg::Disconnect(CloudProvider::Anthropic));
+    assert_eq!(
+        h.program().models.account(CloudProvider::Anthropic),
+        &Account::Connected { hint: "sk-ant-…7a3f".into(), from_env: false }
+    );
+    assert!(h.program().models.anthropic_models.is_empty());
+}
+
 fn harness_from(app: Tasuke) -> Harness<Tasuke> {
     Harness::with(app, Appearance::default(), false)
 }

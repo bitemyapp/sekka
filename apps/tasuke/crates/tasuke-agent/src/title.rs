@@ -95,7 +95,12 @@ pub fn generate_title(options: &Options, user_prompt: &str, assistant_reply: Opt
     match HarnessKind::for_options(options) {
         HarnessKind::Wrapper(spec) => {
             let prompt = format!("{SYSTEM_PROMPT}\n\n{excerpt}");
-            crate::acp::generate_title_acp(spec, options, &prompt)
+            match spec.transport {
+                crate::harness::WrapperTransport::AcpStdio => crate::acp::generate_title_acp(spec, options, &prompt),
+                crate::harness::WrapperTransport::ClaudeStreamJson => {
+                    crate::claude_cli::generate_title_claude(spec, options, &prompt)
+                }
+            }
         }
         HarnessKind::Native => {
             let mut opts = options.clone();

@@ -418,7 +418,7 @@ pub fn login_interactive(paths: &Paths) -> Result<AcpStatus, String> {
 /// Wait briefly for an ACP auth child to exit after its stdin is closed, then
 /// terminate only that process (never its process group, because `xdg-open` may
 /// have launched the user's web browser in the same group).
-fn stop_auth_child(child: &mut Child, grace: Duration) {
+pub(crate) fn stop_auth_child(child: &mut Child, grace: Duration) {
     let deadline = std::time::Instant::now() + grace;
     while std::time::Instant::now() < deadline {
         if matches!(child.try_wait(), Ok(Some(_))) {
@@ -732,7 +732,7 @@ pub fn logout(paths: &Paths) -> io::Result<()> {
     }
 }
 
-fn extract_https_url(line: &str) -> Option<String> {
+pub(crate) fn extract_https_url(line: &str) -> Option<String> {
     let idx = line.find("https://")?;
     let rest = &line[idx..];
     let url: String = rest

@@ -24,6 +24,7 @@ mod agent;
 mod anthropic;
 pub mod bench;
 pub mod chat;
+mod claude_cli;
 mod context;
 mod desktop;
 mod event;
@@ -54,6 +55,7 @@ mod usage;
 pub mod vision;
 
 pub use acp::shutdown_warm_acp;
+pub use claude_cli::shutdown_warm_claude;
 pub use agent::{Agent, TurnControl, TurnHandle};
 pub use chat::{Attachment, Part};
 pub use context::{PromptPart, added_to_prompt};

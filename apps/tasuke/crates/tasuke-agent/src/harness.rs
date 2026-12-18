@@ -31,16 +31,18 @@ use crate::session::Session;
 pub enum WrapperTransport {
     /// Agent Client Protocol JSON-RPC 2.0 over stdio (`acp --stdio`).
     AcpStdio,
+    /// Official Claude Code CLI bidirectional NDJSON over stdio (`claude -p --input-format stream-json --output-format stream-json`).
+    ClaudeStreamJson,
 }
 
 /// Capabilities supported by a specific wrapped agent CLI.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WrapperCapabilities {
-    /// Supports `_meta.antigravity.systemPrompt.append` on `session/new`.
+    /// Supports appending Tasuke context to the wrapped agent's system prompt.
     pub system_prompt_append: bool,
-    /// Supports attaching local stdio MCP servers via `session/new.mcpServers`.
+    /// Supports attaching local stdio MCP servers (`tasuke mcp-serve`).
     pub stdio_mcp_servers: bool,
-    /// Supports `session/set_mode` (`plan` / `default` / `auto`).
+    /// Supports session permission mode switching (`plan` / `default` / `auto` / ...).
     pub session_modes: bool,
     /// Supports a CLI bypass flag when Tasuke is in `PermissionMode::Bypass`.
     pub bypass_flag: bool,
@@ -48,9 +50,8 @@ pub struct WrapperCapabilities {
 
 /// Declarative descriptor for an external wrapper harness.
 ///
-/// Adding another ACP-speaking CLI later (e.g. a future vendor subscription
-/// harness) only requires adding a `WrapperSpec` constructor here without
-/// modifying `turn.rs` or the GUI.
+/// Adding another wrapped CLI later only requires adding a `WrapperSpec`
+/// constructor here without modifying `turn.rs` or the GUI.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WrapperSpec {
     pub id: &'static str,
@@ -77,6 +78,21 @@ impl WrapperSpec {
         install_hint: "Antigravity CLI (`antigravity` or `agy`) wasn't found on PATH. Install Antigravity from Sekka's catalog, then sign in with `tasuke account login google`.",
     };
 
+    /// Official unmodified Claude Code CLI (`claude`) over bidirectional NDJSON (`stream-json`).
+    pub const CLAUDE_CODE: WrapperSpec = WrapperSpec {
+        id: "claude-code",
+        display_name: "Claude Code",
+        transport: WrapperTransport::ClaudeStreamJson,
+        capabilities: WrapperCapabilities {
+            system_prompt_append: true,
+            stdio_mcp_servers: true,
+            session_modes: true,
+            bypass_flag: true,
+        },
+        default_model_slug: "default",
+        install_hint: "Claude Code CLI (`claude`) wasn't found on PATH. Install Claude Code, then sign in with `claude auth login` or `tasuke account login anthropic`.",
+    };
+
     /// Map Tasuke's `act` toggle and `PermissionMode` onto the wrapped agent's
     /// ACP mode identifier.
     pub fn acp_mode_id(&self, act: bool, perm: PermissionMode) -> &'static str {
@@ -86,6 +102,20 @@ impl WrapperSpec {
             match perm {
                 PermissionMode::Manual => "default",
                 PermissionMode::Auto | PermissionMode::Bypass => "auto",
+            }
+        }
+    }
+
+    /// Map Tasuke's `act` toggle and `PermissionMode` onto Claude Code's
+    /// `--permission-mode` / `set_permission_mode` mode identifier.
+    pub fn claude_permission_mode(&self, act: bool, perm: PermissionMode) -> &'static str {
+        if !act {
+            "plan"
+        } else {
+            match perm {
+                PermissionMode::Manual => "default",
+                PermissionMode::Auto => "auto",
+                PermissionMode::Bypass => "bypassPermissions",
             }
         }
     }
@@ -100,6 +130,7 @@ impl WrapperSpec {
     pub fn find_binary(&self) -> Option<PathBuf> {
         match self.id {
             "antigravity" => acp_model::find_binary(),
+            "claude-code" => tasuke_models::claude_cli::find_binary(),
             _ => None,
         }
     }
@@ -115,6 +146,7 @@ impl WrapperSpec {
                 cmd.args(acp_model::stdio_args_for_mode(&gemini_dir, bypass_permissions));
                 Ok(cmd)
             }
+            "claude-code" => Ok(tasuke_models::claude_cli::command(&binary)),
             other => Err(format!("unsupported wrapper harness: {other}")),
         }
     }
@@ -132,7 +164,30 @@ pub enum HarnessKind {
 impl HarnessKind {
     /// Resolve which harness owns a turn from its provider/wire configuration.
     pub fn for_options(options: &Options) -> HarnessKind {
-        Self::for_provider(options.provider, options.wire())
+        match options.provider {
+            Some(CloudProvider::Anthropic) => {
+                if options.claude_cli_override == Some(true) {
+                    return HarnessKind::Wrapper(WrapperSpec::CLAUDE_CODE);
+                }
+                if options.claude_cli_override == Some(false) {
+                    return HarnessKind::Native;
+                }
+                let default_base = options.base_url == CloudProvider::Anthropic.api_base();
+                let custom_env_base = std::env::var("TASUKE_ANTHROPIC_BASE_URL")
+                    .ok()
+                    .is_some_and(|v| !v.trim().is_empty());
+                if options.api_key.is_none()
+                    && default_base
+                    && !custom_env_base
+                    && tasuke_models::claude_cli::is_linked(&Paths::from_env())
+                {
+                    HarnessKind::Wrapper(WrapperSpec::CLAUDE_CODE)
+                } else {
+                    HarnessKind::Native
+                }
+            }
+            _ => Self::for_provider(options.provider, options.wire()),
+        }
     }
 
     pub fn for_provider(provider: Option<CloudProvider>, wire: Wire) -> HarnessKind {
@@ -166,11 +221,17 @@ pub(crate) fn dispatch_if_wrapper(
         HarnessKind::Wrapper(spec) => {
             match spec.transport {
                 WrapperTransport::AcpStdio => crate::acp::run(spec, session, text, options.clone(), ctl, lock.take()),
+                WrapperTransport::ClaudeStreamJson => {
+                    crate::claude_cli::run(spec, session, text, options.clone(), ctl, lock.take());
+                }
             }
             true
         }
     }
 }
+
+#[cfg(test)]
+pub(crate) static TEST_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[cfg(test)]
 mod tests {
@@ -188,6 +249,25 @@ mod tests {
     }
 
     #[test]
+    fn harness_kind_for_options_routes_claude_cli_override_and_respects_api_key_or_custom_base() {
+        let mut opts = Options::new("", "claude-sonnet-5-5");
+        opts.use_cloud(CloudProvider::Anthropic, "claude-sonnet-5-5");
+        opts.claude_cli_override = Some(true);
+        assert_eq!(HarnessKind::for_options(&opts), HarnessKind::Wrapper(WrapperSpec::CLAUDE_CODE));
+
+        opts.claude_cli_override = Some(false);
+        assert_eq!(HarnessKind::for_options(&opts), HarnessKind::Native);
+
+        opts.claude_cli_override = None;
+        opts.api_key = Some("sk-ant-api03-test".into());
+        assert_eq!(HarnessKind::for_options(&opts), HarnessKind::Native);
+
+        opts.api_key = None;
+        opts.base_url = "http://127.0.0.1:9999/v1".into();
+        assert_eq!(HarnessKind::for_options(&opts), HarnessKind::Native);
+    }
+
+    #[test]
     fn wrapper_spec_maps_permission_modes_and_guards_bypass_when_act_is_off() {
         let spec = WrapperSpec::ANTIGRAVITY;
         assert_eq!(spec.acp_mode_id(false, PermissionMode::Bypass), "plan");
@@ -199,5 +279,13 @@ mod tests {
         assert!(!spec.should_pass_bypass_flag(true, PermissionMode::Manual));
         assert!(!spec.should_pass_bypass_flag(true, PermissionMode::Auto));
         assert!(spec.should_pass_bypass_flag(true, PermissionMode::Bypass));
+
+        let cc = WrapperSpec::CLAUDE_CODE;
+        assert_eq!(cc.claude_permission_mode(false, PermissionMode::Bypass), "plan");
+        assert_eq!(cc.claude_permission_mode(true, PermissionMode::Manual), "default");
+        assert_eq!(cc.claude_permission_mode(true, PermissionMode::Auto), "auto");
+        assert_eq!(cc.claude_permission_mode(true, PermissionMode::Bypass), "bypassPermissions");
+        assert!(!cc.should_pass_bypass_flag(false, PermissionMode::Bypass));
+        assert!(cc.should_pass_bypass_flag(true, PermissionMode::Bypass));
     }
 }

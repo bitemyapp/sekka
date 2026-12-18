@@ -316,7 +316,7 @@ fn ensure_acp_reaper() {
     }
 }
 
-fn acp_idle_timeout() -> Duration {
+pub(crate) fn acp_idle_timeout() -> Duration {
     match std::env::var("TASUKE_ACP_IDLE_SECS") {
         Ok(raw) => match raw.trim().parse::<u64>() {
             Ok(0) => Duration::ZERO,
@@ -327,7 +327,7 @@ fn acp_idle_timeout() -> Duration {
     }
 }
 
-fn acp_pool_disabled() -> bool {
+pub(crate) fn acp_pool_disabled() -> bool {
     if let Ok(v) = std::env::var("TASUKE_ACP_DISABLE_POOL") {
         let v = v.trim();
         if v == "1" || v.eq_ignore_ascii_case("true") {
@@ -491,6 +491,7 @@ fn run_acp_reaper() {
 /// Shut down any idle warm ACP child processes retained for fast consecutive turns
 /// and title generation.
 pub fn shutdown_warm_acp() {
+    crate::claude_cli::shutdown_warm_claude();
     if let Some(pool) = WARM_POOL.get() {
         let drained = {
             let mut state = pool.lock().unwrap_or_else(|e| e.into_inner());
@@ -698,7 +699,9 @@ fn run_attempt(
     let mcp_key = serde_json::to_string(&mcp_servers).unwrap_or_default();
 
     let model = options.model.trim();
-    let existing_id = session.acp_session_id();
+    let existing_state = session.acp_session_state();
+    let existing_id = existing_state.as_ref().map(|(id, _)| id.clone());
+    let existing_synced = existing_state.as_ref().map(|(_, t)| *t).unwrap_or(TurnNumber(0));
     let cached = last_session.as_ref().filter(|ls| {
         Some(ls.session_id.as_str()) == existing_id.as_deref()
             && ls.cwd == cwd_str
@@ -709,10 +712,12 @@ fn run_attempt(
     });
 
     let mut acp_session_id = None;
+    let mut handoff_after = TurnNumber(0);
     let mut prev_mode_id: Option<&'static str> = None;
     let mut prev_model_id: Option<String> = None;
     if let Some(ls) = cached {
         acp_session_id = Some(ls.session_id.clone());
+        handoff_after = existing_synced;
         out.resolved_model = ls.resolved_model.clone();
         prev_mode_id = ls.mode_id;
         prev_model_id = Some(ls.model_id.clone());
@@ -726,6 +731,7 @@ fn run_attempt(
             Ok(res) => {
                 out.resolved_model = acp_model::parse_session_models(&res).1;
                 acp_session_id = Some(existing_id);
+                handoff_after = existing_synced;
             }
             Err(RpcError::Cancelled) => {
                 proc.shutdown();
@@ -771,9 +777,14 @@ fn run_attempt(
                     });
                     return AttemptOutcome::Finished { reason: FinishReason::Failed, assistant_text: String::new(), park: None };
                 };
-                out.record(&Record::AcpSession { session_id: sid.to_owned(), at: Timestamp::now() });
+                out.record(&Record::AcpSession {
+                    session_id: sid.to_owned(),
+                    synced_turn: None,
+                    at: Timestamp::now(),
+                });
                 out.resolved_model = acp_model::parse_session_models(&res).1;
                 acp_session_id = Some(sid.to_owned());
+                handoff_after = TurnNumber(0);
             }
             Err(RpcError::Cancelled) => {
                 proc.shutdown();
@@ -878,7 +889,15 @@ fn run_attempt(
     } else {
         text
     };
-    prompt_blocks.push(json!({"type": "text", "text": base_text}));
+    let prompt_text = match session.handoff_transcript_between(
+        handoff_after,
+        out.turn,
+        crate::session::HANDOFF_MAX_CHARS,
+    ) {
+        Some(handoff) => format!("{handoff}\n\n{base_text}"),
+        None => base_text.to_owned(),
+    };
+    prompt_blocks.push(json!({"type": "text", "text": prompt_text}));
     for att in &options.attachments {
         if att.is_image() {
             match std::fs::read(&att.path) {
@@ -1067,6 +1086,14 @@ fn run_attempt(
             }
         }
     };
+
+    if reason == FinishReason::Answered {
+        out.record(&Record::AcpSession {
+            session_id: acp_sid.clone(),
+            synced_turn: Some(out.turn),
+            at: Timestamp::now(),
+        });
+    }
 
     if reason == FinishReason::Answered && !acp_pool_disabled() && proc.is_alive() {
         let loaded = LoadedSession {
@@ -1359,15 +1386,11 @@ fn send_session_cancel(proc: &mut AcpProcess, session_id: &str) {
     }));
 }
 
-fn build_appended_context(options: &Options, mcp_attached: bool) -> String {
+pub(crate) fn build_appended_context(options: &Options, mcp_attached: bool) -> String {
     let mut sections = Vec::new();
     if let Some(custom) = options.prompt.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         sections.push(custom.to_owned());
     }
-    sections.push(
-        "Tasuke desktop context: lead with a brief, direct answer. Avoid exhaustive multi-step repo or memory searches when a short lookup or direct question clarifies what the person meant (especially when no project is selected)."
-            .to_owned(),
-    );
     if !options.act {
         sections.push(
             "Act is off (read-only mode): only inspect, explain, and answer questions. Do not modify files or run state-changing commands."
@@ -1612,7 +1635,7 @@ fn handle_permission_request(
     }
 }
 
-fn str_field<'a>(v: &'a Value, keys: &[&str]) -> Option<&'a str> {
+pub(crate) fn str_field<'a>(v: &'a Value, keys: &[&str]) -> Option<&'a str> {
     keys.iter().find_map(|k| v.get(*k).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()))
 }
 
@@ -1626,7 +1649,8 @@ fn is_readonly_mcp_tool(tool_name: &str, raw_input: Option<&Value>, home: &Path)
         | "read_clipboard"
         | "list_machines"
         | "machine_read_file"
-        | "machine_session" => true,
+        | "machine_session"
+        | "list_agents" => true,
         "machine_run" => raw_input
             .and_then(|v| str_field(v, &["command", "CommandLine", "cmd"]))
             .is_some_and(|cmd| crate::policy::classify_command(cmd, home) == Approval::None),
@@ -1660,6 +1684,11 @@ fn mcp_detail_summary(tool_name: &str, raw_input: Option<&Value>) -> String {
             let arg = str_field(v, &["command", "CommandLine", "path", "Path", "request", "session_id", "toolSummary"])
                 .unwrap_or("");
             if arg.is_empty() { format!("[{machine}]") } else { format!("[{machine}] {arg}") }
+        }
+        "delegate_task" => {
+            let target = str_field(v, &["target"]).unwrap_or("agent");
+            let task = str_field(v, &["task", "toolSummary"]).unwrap_or("");
+            if task.is_empty() { target.to_owned() } else { format!("{target}: {task}") }
         }
         _ => str_field(v, &["toolSummary", "description", "query", "path", "command"])
             .map(str::to_owned)
@@ -1740,7 +1769,7 @@ pub(crate) fn classify_acp_tool(
     (raw_title.to_owned(), detail, false)
 }
 
-fn extract_content_text(content: Option<&Value>) -> Option<String> {
+pub(crate) fn extract_content_text(content: Option<&Value>) -> Option<String> {
     let c = content?;
     if let Some(s) = c.as_str() {
         return Some(s.to_owned());
@@ -1788,7 +1817,7 @@ fn extract_tool_output(update: &Value) -> String {
     String::new()
 }
 
-fn summarize_raw_value(v: Option<&Value>) -> String {
+pub(crate) fn summarize_raw_value(v: Option<&Value>) -> String {
     let Some(v) = v else { return String::new() };
     if v.is_null() {
         return String::new();
@@ -1815,12 +1844,10 @@ mod tests {
     use super::*;
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
-    use std::sync::Mutex;
 
     use crate::Agent;
+    use crate::harness::TEST_ENV_LOCK as ENV_LOCK;
     use crate::options::DataDir;
-
-    static ENV_LOCK: Mutex<()> = Mutex::new(());
 
     fn make_mock_acp(dir: &std::path::Path) -> PathBuf {
         let bin = dir.join("mock-antigravity");

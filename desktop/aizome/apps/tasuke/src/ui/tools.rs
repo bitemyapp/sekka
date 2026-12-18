@@ -58,7 +58,21 @@ pub fn view(app: &Tasuke) -> Element<Msg> {
                     matches!(app.models.account(model.provider), Account::Subscription { plan_usage: true, .. });
                 sections.push(openai_section(p, &model.id, &name, subscription));
             }
-            CloudProvider::Anthropic => sections.push(anthropic_section(p, &model.id, &name)),
+            CloudProvider::Anthropic => {
+                if matches!(app.models.account(model.provider), Account::ClaudeCli { connected: true, .. }) {
+                    sections.push(
+                        text(format!(
+                            "{name} uses tools managed by the official Claude Code CLI (plus Tasuke's local MCP tools)."
+                        ))
+                        .size(13.0)
+                        .role(Role::Text2)
+                        .wrap()
+                        .into(),
+                    );
+                } else {
+                    sections.push(anthropic_section(p, &model.id, &name));
+                }
+            }
             CloudProvider::Google => sections.push(
                 text(format!("{name} uses tools managed by Google Antigravity."))
                     .size(13.0)

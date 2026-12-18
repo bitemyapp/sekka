@@ -105,36 +105,14 @@ pub fn view(app: &Tasuke, c: &Connect) -> Element<Msg> {
             .into(),
         );
         let acp_card = if c.step == ConnectStep::WaitingBrowser {
-            let mut waiting_rows: Vec<Element<Msg>> = vec![
-                text("Google Antigravity (ACP)").size(13.0).weight(600.0).into(),
-                row![
-                    progress_indeterminate().width(90.0),
-                    text("Finish signing in with Google in your browser…").size(12.5).role(Role::Text2),
-                ]
-                .spacing(8.0)
-                .align(Align::Center)
-                .into(),
-            ];
-            if let Some(url) = &c.auth_url {
-                waiting_rows.push(
-                    row![
-                        button("Open in browser")
-                            .icon(Icon::ExternalLink)
-                            .compact()
-                            .on_press(Msg::OpenLink(url.clone()))
-                            .id("connect-google-open"),
-                        button("Copy sign-in link")
-                            .icon(Icon::Copy)
-                            .compact()
-                            .on_press(Msg::Copy(url.clone()))
-                            .id("connect-google-copy"),
-                    ]
-                    .spacing(8.0)
-                    .align(Align::Center)
-                    .into(),
-                );
-            }
-            column_of(waiting_rows).spacing(8.0).width(Fill)
+            waiting_browser_card(
+                "Google Antigravity (ACP)",
+                "Finish signing in with Google in your browser…",
+                c.auth_url.as_deref(),
+                "connect-google-open",
+                "connect-google-copy",
+                false,
+            )
         } else {
             let mut rows: Vec<Element<Msg>> = vec![
                 text("Official Antigravity ACP sign-in").size(13.0).weight(600.0).into(),
@@ -166,7 +144,7 @@ pub fn view(app: &Tasuke, c: &Connect) -> Element<Msg> {
                 .width(Fill)
                 .into(),
             );
-            column_of(rows).spacing(8.0).width(Fill)
+            column_of(rows).spacing(8.0).width(Fill).into()
         };
         parts.push(
             container(acp_card).padding([12.0, 14.0]).fill(Tone::Chrome).border(Edge::Line).width(Fill).into(),
@@ -176,81 +154,115 @@ pub fn view(app: &Tasuke, c: &Connect) -> Element<Msg> {
         );
         return sheet(parts);
     }
-    if p == CloudProvider::OpenAi {
-        parts.push(
-            text(format!(
+    if p == CloudProvider::OpenAi || p == CloudProvider::Anthropic {
+        let is_anthropic = p == CloudProvider::Anthropic;
+        let intro = if is_anthropic {
+            format!(
+                "Use Claude models through your Claude subscription (via the unmodified official `claude` CLI), \
+                 or with an Anthropic API key. Tasuke never extracts OAuth tokens or spoofs Claude Code headers; \
+                 the official CLI runs directly with isolated MCP config. While a cloud model is in use, what \
+                 you ask and what Tasuke sees while it works, screenshots included, is sent to Anthropic. \
+                 {command_note}"
+            )
+        } else {
+            format!(
                 "Use GPT models through your ChatGPT Plus, Pro, or Workspace subscription, or with an OpenAI API key. \
                  While a cloud model is in use, what you ask and what Tasuke sees while it works, screenshots included, \
                  is sent to OpenAI. {command_note}"
-            ))
-            .size(12.5)
-            .role(Role::Text2)
-            .wrap()
-            .line_height(1.45)
-            .into(),
-        );
-        let sub_connected =
-            matches!(app.models.account(CloudProvider::OpenAi), Account::Subscription { plan_usage: true, .. });
+            )
+        };
+        parts.push(text(intro).size(12.5).role(Role::Text2).wrap().line_height(1.45).into());
+
+        let (card_title, waiting_prompt, open_id, copy_id) = if is_anthropic {
+            (
+                "Claude subscription (Claude Code CLI)",
+                "Finish signing in with Claude in your browser…",
+                "connect-claude-open",
+                "connect-claude-copy",
+            )
+        } else {
+            (
+                "ChatGPT subscription",
+                "Finish signing in with ChatGPT in your browser…",
+                "connect-chatgpt-open",
+                "connect-chatgpt-copy",
+            )
+        };
+        let sub_connected = if is_anthropic {
+            matches!(app.models.account(CloudProvider::Anthropic), Account::ClaudeCli { connected: true, .. })
+        } else {
+            matches!(app.models.account(CloudProvider::OpenAi), Account::Subscription { plan_usage: true, .. })
+        };
         let sub_card = if c.step == ConnectStep::WaitingBrowser {
-            let mut waiting_rows: Vec<Element<Msg>> = vec![
-                text("ChatGPT subscription").size(13.0).weight(600.0).into(),
-                row![
-                    progress_indeterminate().width(90.0),
-                    text("Finish signing in with ChatGPT in your browser…").size(12.5).role(Role::Text2),
-                ]
-                .spacing(8.0)
-                .align(Align::Center)
-                .into(),
-            ];
-            if let Some(url) = &c.auth_url {
-                waiting_rows.push(
-                    text("If your browser didn't open automatically, open or copy the sign-in link below.")
-                        .size(11.5)
-                        .role(Role::Text3)
-                        .wrap()
-                        .into(),
-                );
-                waiting_rows.push(
-                    row![
-                        button("Open in browser")
-                            .icon(Icon::ExternalLink)
-                            .compact()
-                            .on_press(Msg::OpenLink(url.clone()))
-                            .id("connect-chatgpt-open"),
-                        button("Copy sign-in link")
-                            .icon(Icon::Copy)
-                            .compact()
-                            .on_press(Msg::Copy(url.clone()))
-                            .id("connect-chatgpt-copy"),
-                    ]
-                    .spacing(8.0)
-                    .align(Align::Center)
-                    .into(),
-                );
-            }
-            column_of(waiting_rows).spacing(8.0).width(Fill)
+            waiting_browser_card(
+                card_title,
+                waiting_prompt,
+                c.auth_url.as_deref(),
+                open_id,
+                copy_id,
+                true,
+            )
         } else if sub_connected {
+            let (done_title, done_note) = if is_anthropic {
+                (
+                    "Claude subscription connected",
+                    "Adding an Anthropic API key below keeps your Claude subscription active while storing \
+                     an API key as a fallback if you sign out.",
+                )
+            } else {
+                (
+                    "ChatGPT subscription connected",
+                    "Adding an OpenAI Platform API key below keeps your ChatGPT subscription active for GPT \
+                     chat models while enabling OpenAI Speech (/v1/audio/speech).",
+                )
+            };
             column![
                 row![
                     icon(Icon::CircleCheck).size(15.0).role(Role::Success),
-                    text("ChatGPT subscription connected").size(13.0).weight(600.0),
+                    text(done_title).size(13.0).weight(600.0),
                 ]
                 .spacing(6.0)
                 .align(Align::Center),
+                text(done_note).size(12.0).role(Role::Text2).wrap().line_height(1.4),
+            ]
+            .spacing(8.0)
+            .width(Fill)
+            .into()
+        } else if is_anthropic {
+            let mut rows: Vec<Element<Msg>> = vec![
+                text(card_title).size(13.0).weight(600.0).into(),
                 text(
-                    "Adding an OpenAI Platform API key below keeps your ChatGPT subscription active for GPT chat \
-                     models while enabling OpenAI Speech (/v1/audio/speech)."
+                    "Sign in via the unmodified official `claude` CLI to use your Claude subscription without \
+                     creating an API key."
                 )
                 .size(12.0)
                 .role(Role::Text2)
                 .wrap()
-                .line_height(1.4),
-            ]
-            .spacing(8.0)
-            .width(Fill)
+                .line_height(1.4)
+                .into(),
+            ];
+            if let ConnectStep::Editing { error: Some(err) } = &c.step {
+                rows.push(
+                    text(err.clone()).size(12.0).role(Role::Danger).wrap().line_height(1.4).into(),
+                );
+            }
+            rows.push(
+                row![
+                    button("Sign in with Claude")
+                        .icon(Icon::ExternalLink)
+                        .primary()
+                        .enabled(!busy)
+                        .on_press(Msg::ConnectClaudeCli)
+                        .id("connect-claude-cli"),
+                    spacer(),
+                ]
+                .width(Fill)
+                .into(),
+            );
+            column_of(rows).spacing(8.0).width(Fill).into()
         } else {
             column![
-                text("ChatGPT subscription").size(13.0).weight(600.0),
+                text(card_title).size(13.0).weight(600.0),
                 text(
                     "Sign in in your browser to use your ChatGPT plan limits directly. Your ChatGPT conversations and \
                      memories stay private."
@@ -272,6 +284,7 @@ pub fn view(app: &Tasuke, c: &Connect) -> Element<Msg> {
             ]
             .spacing(8.0)
             .width(Fill)
+            .into()
         };
         parts.push(container(sub_card).padding([12.0, 14.0]).fill(Tone::Chrome).border(Edge::Line).width(Fill).into());
         // One thing at a time: a key is the other way, once this one is
@@ -283,26 +296,12 @@ pub fn view(app: &Tasuke, c: &Connect) -> Element<Msg> {
         parts.push(
             row![
                 divider().edge(Edge::Line),
-                text("Or use an OpenAI API key").size(11.5).role(Role::Text3),
+                text(format!("Or use an {company} API key")).size(11.5).role(Role::Text3),
                 divider().edge(Edge::Line),
             ]
             .spacing(10.0)
             .align(Align::Center)
             .width(Fill)
-            .into(),
-        );
-    } else {
-        parts.push(
-            text(format!(
-                "Tasuke can use {} models through your own {company} account, which {company} bills by use. While one \
-                 is in use, what you ask and what Tasuke sees while it works, screenshots included, is sent to \
-                 {company}. {command_note}",
-                p.family()
-            ))
-            .size(12.5)
-            .role(Role::Text2)
-            .wrap()
-            .line_height(1.45)
             .into(),
         );
     }
@@ -372,6 +371,53 @@ pub fn view(app: &Tasuke, c: &Connect) -> Element<Msg> {
         .into(),
     );
     sheet(parts)
+}
+
+fn waiting_browser_card(
+    title: &str,
+    prompt: &str,
+    auth_url: Option<&str>,
+    open_id: &'static str,
+    copy_id: &'static str,
+    show_url_hint: bool,
+) -> Element<Msg> {
+    let mut rows: Vec<Element<Msg>> = vec![
+        text(title.to_owned()).size(13.0).weight(600.0).into(),
+        row![progress_indeterminate().width(90.0), text(prompt.to_owned()).size(12.5).role(Role::Text2)]
+            .spacing(8.0)
+            .align(Align::Center)
+            .into(),
+    ];
+    if let Some(url) = auth_url {
+        if show_url_hint {
+            rows.push(
+                text("If your browser didn't open automatically, open or copy the sign-in link below.")
+                    .size(11.5)
+                    .role(Role::Text3)
+                    .wrap()
+                    .into(),
+            );
+        }
+        let u = url.to_owned();
+        rows.push(
+            row![
+                button("Open in browser")
+                    .icon(Icon::ExternalLink)
+                    .compact()
+                    .on_press(Msg::OpenLink(u.clone()))
+                    .id(open_id),
+                button("Copy sign-in link")
+                    .icon(Icon::Copy)
+                    .compact()
+                    .on_press(Msg::Copy(u))
+                    .id(copy_id),
+            ]
+            .spacing(8.0)
+            .align(Align::Center)
+            .into(),
+        );
+    }
+    column_of(rows).spacing(8.0).width(Fill).into()
 }
 
 fn sheet(parts: Vec<Element<Msg>>) -> Element<Msg> {

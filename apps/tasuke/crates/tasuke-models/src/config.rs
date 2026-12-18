@@ -59,6 +59,13 @@ impl Paths {
         self.config_dir.join("chatgpt-auth.lock")
     }
 
+    /// `~/.config/tasuke/claude-cli.json` (0600): explicit opt-in link
+    /// marker recording that the person chose to drive the unmodified local
+    /// `claude` CLI from Tasuke. Stores no tokens or secrets.
+    pub fn claude_cli_link_file(&self) -> PathBuf {
+        self.config_dir.join("claude-cli.json")
+    }
+
     /// `~/.local/share/tasuke/models`
     pub fn models_dir(&self) -> PathBuf {
         self.data_dir.join("models")

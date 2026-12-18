@@ -206,6 +206,9 @@ pub struct Options {
     /// subscription failed (e.g. expired refresh token), so the turn surfaces
     /// an actionable sign-in error.
     pub auth_error: Option<String>,
+    /// Test/explicit override for whether `CloudProvider::Anthropic` routes to
+    /// the local Claude Code CLI wrapper (`Some(true)`) or Console HTTP API (`Some(false)`).
+    pub claude_cli_override: Option<bool>,
     /// Whose cloud the model runs in; `None` for the local server.
     pub provider: Option<CloudProvider>,
     pub step_budget: StepBudget,
@@ -289,6 +292,7 @@ impl Options {
             api_key: None,
             subscription_auth: false,
             auth_error: None,
+            claude_cli_override: None,
             provider: None,
             step_budget: StepBudget::default(),
             time_limit: None,
@@ -486,6 +490,7 @@ impl Options {
         self.api_key = read_api_key();
         self.subscription_auth = false;
         self.auth_error = None;
+        self.claude_cli_override = None;
         self.vision = fresh.vision;
         self.set_of_marks = fresh.set_of_marks;
         self.coords = fresh.coords;

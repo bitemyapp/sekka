@@ -404,7 +404,16 @@ impl Models {
                             }
                         }
                     }
-                    CloudProvider::Anthropic => {}
+                    CloudProvider::Anthropic => {
+                        for m in &self.anthropic_models {
+                            push_choice(
+                                group,
+                                provider,
+                                ModelChoice::Cloud(CloudModelRef { provider: p, id: m.id.clone() }),
+                                None,
+                            );
+                        }
+                    }
                 }
             }
         }
@@ -450,11 +459,17 @@ impl Models {
         match provider {
             CloudProvider::Anthropic => {
                 let id = self
-                    .catalog
-                    .cloud
+                    .anthropic_models
                     .iter()
-                    .find(|c| c.provider == CloudProvider::Anthropic && id_has_token(&c.id, "haiku"))
-                    .map(|c| c.id.clone())
+                    .find(|m| id_has_token(&m.id, "haiku"))
+                    .map(|m| m.id.clone())
+                    .or_else(|| {
+                        self.catalog
+                            .cloud
+                            .iter()
+                            .find(|c| c.provider == CloudProvider::Anthropic && id_has_token(&c.id, "haiku"))
+                            .map(|c| c.id.clone())
+                    })
                     .unwrap_or_else(|| "claude-haiku-5-5".to_owned());
                 Some(CloudModelRef { provider, id })
             }
@@ -574,6 +589,9 @@ impl Models {
                 CloudProvider::Anthropic => {
                     for c in self.catalog.cloud.iter().filter(|c| c.provider == p) {
                         push_cloud(&c.id, &c.name, &mut items);
+                    }
+                    for m in &self.anthropic_models {
+                        push_cloud(&m.id, &m.name, &mut items);
                     }
                 }
             }

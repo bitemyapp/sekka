@@ -1412,6 +1412,42 @@ pub fn accounts() -> Vec<(CloudProvider, Account)> {
                         models: Vec::new(),
                     },
                 }
+            } else if p == CloudProvider::Anthropic && tasuke_models::claude_cli::is_linked(&paths) {
+                let api_key_hint = secrets::key_for(p).map(|k| k.hint());
+                match tasuke_models::claude_cli::probe(&paths) {
+                    tasuke_models::ClaudeCliStatus::Ready { label, models, .. } => Account::ClaudeCli {
+                        label,
+                        connected: true,
+                        binary_missing: false,
+                        error: None,
+                        api_key_hint,
+                        models,
+                    },
+                    tasuke_models::ClaudeCliStatus::NotSignedIn { .. } => Account::ClaudeCli {
+                        label: "Claude".into(),
+                        connected: false,
+                        binary_missing: false,
+                        error: None,
+                        api_key_hint,
+                        models: Vec::new(),
+                    },
+                    tasuke_models::ClaudeCliStatus::BinaryMissing => Account::ClaudeCli {
+                        label: "Claude".into(),
+                        connected: false,
+                        binary_missing: true,
+                        error: None,
+                        api_key_hint,
+                        models: Vec::new(),
+                    },
+                    tasuke_models::ClaudeCliStatus::Error(e) => Account::ClaudeCli {
+                        label: "Claude".into(),
+                        connected: false,
+                        binary_missing: false,
+                        error: Some(e),
+                        api_key_hint,
+                        models: Vec::new(),
+                    },
+                }
             } else if p == CloudProvider::OpenAi
                 && let tasuke_models::ChatGptStatus::SignedIn { label, plan_usage, .. } =
                     tasuke_models::chatgpt::status(&paths)
@@ -1452,6 +1488,29 @@ pub fn connect_google_acp(
             Err("Antigravity CLI (`antigravity` or `agy`) wasn't found on PATH. Install Antigravity from Sekka's catalog first.".into())
         }
         tasuke_models::AcpStatus::Error(e) => Err(e),
+    }
+}
+
+/// Complete official Claude Code CLI sign-in (`claude auth login --claudeai`)
+/// and return the account label plus available subscription models.
+pub fn connect_claude_cli(
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    stream: Option<MsgSender<Msg>>,
+) -> Result<(String, Vec<tasuke_models::CloudModelInfo>), String> {
+    let paths = Paths::from_env();
+    match tasuke_models::claude_cli::login_with_url_callback(&paths, &cancel, |url| {
+        if let Some(s) = &stream {
+            let _ = s.send(Msg::ConnectAuthUrl(url.to_owned()));
+        }
+    })? {
+        tasuke_models::ClaudeCliStatus::Ready { label, models, .. } => Ok((label, models)),
+        tasuke_models::ClaudeCliStatus::NotSignedIn { .. } => {
+            Err("Sign-in finished, but the Claude CLI still doesn't report an active login.".into())
+        }
+        tasuke_models::ClaudeCliStatus::BinaryMissing => {
+            Err("Claude Code CLI (`claude`) wasn't found on PATH. Install the official Claude CLI first.".into())
+        }
+        tasuke_models::ClaudeCliStatus::Error(e) => Err(e),
     }
 }
 
@@ -1501,6 +1560,13 @@ pub fn disconnect(p: CloudProvider) -> Vec<(CloudProvider, Account)> {
         if let Err(e) = tasuke_models::acp::logout(&paths) {
             log::warn!("signing out of Antigravity ACP: {e}");
         }
+        return accounts();
+    }
+    if p == CloudProvider::Anthropic && tasuke_models::claude_cli::is_linked(&paths) {
+        if let Err(e) = tasuke_models::claude_cli::unlink(&paths) {
+            log::warn!("unlinking Claude Code CLI: {e}");
+        }
+        tasuke_agent::shutdown_warm_claude();
         return accounts();
     }
     if p == CloudProvider::OpenAi

@@ -6,8 +6,8 @@ use std::sync::atomic::AtomicBool;
 
 use serde_json::json;
 use tasuke_models::{
-    AcpStatus, ApiKey, ChatGptStatus, CheckError, CloudProvider, Paths, SignInError, SignInOptions, acp, chatgpt,
-    secrets,
+    AcpStatus, ApiKey, ChatGptStatus, CheckError, ClaudeCliStatus, CloudProvider, Paths, SignInError, SignInOptions,
+    acp, chatgpt, claude_cli, secrets,
 };
 
 use crate::args::Args;
@@ -25,13 +25,15 @@ pub fn run(words: Vec<String>) -> Result {
         "login" => {
             let name = args.positional().unwrap_or_else(|| "openai".into());
             let provider = CloudProvider::parse(&name)
-                .ok_or_else(|| usage(format!("{name:?} isn't an account Tasuke knows (openai or google)")))?;
+                .ok_or_else(|| usage(format!("{name:?} isn't an account Tasuke knows (anthropic, openai or google)")))?;
+            if provider == CloudProvider::Anthropic {
+                let reauth = args.flag("--reauth");
+                args.finish().map_err(usage)?;
+                return login_anthropic_cli(reauth);
+            }
             if provider == CloudProvider::Google {
                 args.finish().map_err(usage)?;
                 return login_google_acp();
-            }
-            if provider != CloudProvider::OpenAi {
-                return Err(usage("browser sign-in is available for openai (ChatGPT) and google (Antigravity ACP); use `tasuke account add anthropic` for Claude Console API keys"));
             }
             let new_account = args.flag("--new");
             let force_consent = args.flag("--consent");
@@ -43,13 +45,14 @@ pub fn run(words: Vec<String>) -> Result {
             let name = args.positional().unwrap_or_else(|| "openai".into());
             let provider = CloudProvider::parse(&name)
                 .ok_or_else(|| usage(format!("{name:?} isn't an account Tasuke knows (anthropic, openai or google)")))?;
+            let cli_logout = provider == CloudProvider::Anthropic && args.flag("--cli-logout");
             args.finish().map_err(usage)?;
             if provider == CloudProvider::Google {
                 logout_google_acp()
-            } else if provider == CloudProvider::OpenAi {
-                remove(provider, true, false)
+            } else if provider == CloudProvider::Anthropic {
+                logout_anthropic_cli(cli_logout)
             } else {
-                remove(provider, false, true)
+                remove(provider, true, false)
             }
         }
         "add" | "remove" => {
@@ -73,8 +76,8 @@ pub fn run(words: Vec<String>) -> Result {
                 }
                 return login_chatgpt(false, false, true);
             }
-            if only_sub && provider != CloudProvider::OpenAi {
-                return Err(usage("--subscription only applies to openai"));
+            if only_sub && !matches!(provider, CloudProvider::OpenAi | CloudProvider::Anthropic) {
+                return Err(usage("--subscription only applies to openai or anthropic"));
             }
             if verb == "add" {
                 add(provider)
@@ -82,7 +85,7 @@ pub fn run(words: Vec<String>) -> Result {
                 let (rm_sub, rm_key) = match (only_sub, only_key) {
                     (true, false) => (true, false),
                     (false, true) => (false, true),
-                    _ => (provider == CloudProvider::OpenAi, true),
+                    _ => (matches!(provider, CloudProvider::OpenAi | CloudProvider::Anthropic), true),
                 };
                 remove(provider, rm_sub, rm_key)
             }
@@ -93,6 +96,7 @@ pub fn run(words: Vec<String>) -> Result {
 
 enum AccountSource {
     ChatGptSubscription { label: String, plan_usage: bool },
+    ClaudeCli { status: ClaudeCliStatus },
     GoogleAcp { status: AcpStatus },
     Key { key: ApiKey, from: &'static str },
 }
@@ -101,6 +105,9 @@ enum AccountSource {
 fn source(provider: CloudProvider, paths: &Paths) -> Option<AccountSource> {
     if provider == CloudProvider::Google {
         return Some(AccountSource::GoogleAcp { status: acp::probe(paths) });
+    }
+    if provider == CloudProvider::Anthropic && claude_cli::is_linked(paths) {
+        return Some(AccountSource::ClaudeCli { status: claude_cli::probe(paths) });
     }
     if provider == CloudProvider::OpenAi
         && let ChatGptStatus::SignedIn { label, plan_usage, .. } = chatgpt::status(paths)
@@ -160,6 +167,47 @@ fn list(json: bool) -> Result {
                         "from": serde_json::Value::Null,
                     }),
                 },
+                Some(AccountSource::ClaudeCli { status }) => match status {
+                    ClaudeCliStatus::Ready { label, email, subscription_type, models, current_model, .. } => json!({
+                        "provider": p.as_str(),
+                        "company": p.company(),
+                        "connected": true,
+                        "auth_mode": "claude_cli",
+                        "account": label,
+                        "email": email,
+                        "subscription_type": subscription_type,
+                        "current_model": current_model,
+                        "models": models.iter().map(|m| &m.id).collect::<Vec<_>>(),
+                        "key": serde_json::Value::Null,
+                        "from": "Claude Code CLI",
+                    }),
+                    ClaudeCliStatus::NotSignedIn { .. } => json!({
+                        "provider": p.as_str(),
+                        "company": p.company(),
+                        "connected": false,
+                        "auth_mode": "claude_cli",
+                        "key": serde_json::Value::Null,
+                        "from": serde_json::Value::Null,
+                    }),
+                    ClaudeCliStatus::BinaryMissing => json!({
+                        "provider": p.as_str(),
+                        "company": p.company(),
+                        "connected": false,
+                        "auth_mode": "claude_cli",
+                        "error": "claude CLI not installed",
+                        "key": serde_json::Value::Null,
+                        "from": serde_json::Value::Null,
+                    }),
+                    ClaudeCliStatus::Error(e) => json!({
+                        "provider": p.as_str(),
+                        "company": p.company(),
+                        "connected": false,
+                        "auth_mode": "claude_cli",
+                        "error": e,
+                        "key": serde_json::Value::Null,
+                        "from": serde_json::Value::Null,
+                    }),
+                },
                 Some(AccountSource::ChatGptSubscription { label, plan_usage }) => json!({
                     "provider": p.as_str(),
                     "company": p.company(),
@@ -209,6 +257,34 @@ fn list(json: bool) -> Result {
                     println!("{}: Antigravity ACP error ({e})", p.company());
                 }
             },
+            Some(AccountSource::ClaudeCli { status }) => match status {
+                ClaudeCliStatus::Ready { label, .. } => {
+                    if let Some(k) = secrets::key_for(p) {
+                        println!(
+                            "{}: connected via Claude Code CLI ({label}) + API key {} (for API)",
+                            p.company(),
+                            k.hint()
+                        );
+                    } else {
+                        println!("{}: connected via Claude Code CLI ({label})", p.company());
+                    }
+                }
+                ClaudeCliStatus::NotSignedIn { .. } => {
+                    println!(
+                        "{}: linked to Claude Code CLI, but not signed in (tasuke account login anthropic)",
+                        p.company()
+                    );
+                }
+                ClaudeCliStatus::BinaryMissing => {
+                    println!(
+                        "{}: Claude Code CLI (`claude`) not installed (install Claude Code, then run `tasuke account login anthropic`)",
+                        p.company()
+                    );
+                }
+                ClaudeCliStatus::Error(e) => {
+                    println!("{}: Claude Code CLI error ({e})", p.company());
+                }
+            },
             Some(AccountSource::ChatGptSubscription { label, plan_usage: true }) => {
                 if let Some(k) = secrets::key_for(p) {
                     println!(
@@ -231,6 +307,9 @@ fn list(json: bool) -> Result {
             }
             None if p == CloudProvider::OpenAi => {
                 println!("{}: not connected (tasuke account login openai, or tasuke account add openai)", p.company());
+            }
+            None if p == CloudProvider::Anthropic => {
+                println!("{}: not connected (tasuke account login anthropic, or tasuke account add anthropic)", p.company());
             }
             None => println!("{}: not connected (tasuke account add {})", p.company(), p.as_str()),
         }
@@ -278,6 +357,48 @@ fn login_chatgpt(new_account: bool, force_consent: bool, open_browser: bool) -> 
         }
     }
     eprintln!("Manage app plan limits at: {}", chatgpt::CHATGPT_USAGE_SETTINGS_URL);
+    Ok(())
+}
+
+fn login_anthropic_cli(force_reauth: bool) -> Result {
+    let paths = Paths::from_env();
+    eprintln!("Connecting Anthropic via unmodified official Claude Code CLI (`claude`)…");
+    eprintln!("Tasuke never reads Claude OAuth tokens; authentication stays inside the `claude` CLI.");
+    match claude_cli::login_interactive(&paths, force_reauth).map_err(failed)? {
+        ClaudeCliStatus::Ready { label, models, current_model, .. } => {
+            eprintln!("Connected Anthropic via Claude Code CLI ({label}).");
+            if !models.is_empty() {
+                let names: Vec<&str> = models.iter().take(5).map(|m| m.name.as_str()).collect();
+                let more = models.len().saturating_sub(names.len());
+                let more = if more > 0 { format!(" and {more} more") } else { String::new() };
+                eprintln!("Available models: {}{more}.", names.join(", "));
+            }
+            let pick = current_model
+                .or_else(|| models.first().map(|m| m.id.clone()))
+                .unwrap_or_else(|| claude_cli::DEFAULT_MODEL_ID.to_owned());
+            eprintln!("To use one: tasuke use anthropic/{pick}");
+            eprintln!("Manage plan limits at: {}", claude_cli::CLAUDE_USAGE_SETTINGS_URL);
+            Ok(())
+        }
+        ClaudeCliStatus::NotSignedIn { .. } => Err(failed(
+            "Claude Code login finished, but `claude auth status` still reports not signed in with Claude.ai.",
+        )),
+        ClaudeCliStatus::BinaryMissing => Err(failed(
+            "Claude Code CLI (`claude`) wasn't found on PATH. Install Claude Code first.",
+        )),
+        ClaudeCliStatus::Error(e) => Err(failed(e)),
+    }
+}
+
+fn logout_anthropic_cli(cli_logout: bool) -> Result {
+    let paths = Paths::from_env();
+    if cli_logout {
+        claude_cli::logout_cli(&paths).map_err(|e| failed(format!("signing out of Claude Code CLI: {e}")))?;
+        eprintln!("Signed out of Claude Code CLI and disconnected Tasuke.");
+    } else {
+        claude_cli::unlink(&paths).map_err(|e| failed(format!("unlinking Claude Code CLI: {e}")))?;
+        eprintln!("Disconnected Tasuke's Claude Code CLI link (your terminal `claude` login and any stored API key were kept).");
+    }
     Ok(())
 }
 
@@ -352,6 +473,15 @@ fn add(provider: CloudProvider) -> Result {
 fn remove(provider: CloudProvider, remove_subscription: bool, remove_key: bool) -> Result {
     let paths = Paths::from_env();
     let mut removed_sub = false;
+    if remove_subscription && provider == CloudProvider::Anthropic {
+        if claude_cli::is_linked(&paths) {
+            claude_cli::unlink(&paths).map_err(|e| failed(format!("unlinking Claude Code CLI: {e}")))?;
+            removed_sub = true;
+            eprintln!("Disconnected Tasuke's Claude Code CLI link (your terminal `claude` login stays intact).");
+        } else if !remove_key {
+            eprintln!("No linked Claude Code CLI account was found.");
+        }
+    }
     if remove_subscription && provider == CloudProvider::OpenAi {
         match chatgpt::sign_out(&paths) {
             Ok(out) if out.had_session => {

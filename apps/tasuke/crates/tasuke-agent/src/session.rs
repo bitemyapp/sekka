@@ -74,9 +74,23 @@ pub(crate) enum Record {
     /// Official ACP session ID (e.g. Google Antigravity) associated with this conversation.
     AcpSession {
         session_id: String,
+        /// Last canonical Tasuke turn number known to be synced into this ACP session.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        synced_turn: Option<TurnNumber>,
+        at: Timestamp,
+    },
+    /// Official Claude Code CLI session ID associated with this conversation.
+    ClaudeSession {
+        session_id: String,
+        /// Last canonical Tasuke turn number known to be synced into this Claude session.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        synced_turn: Option<TurnNumber>,
         at: Timestamp,
     },
 }
+
+/// Default character budget for cross-harness conversation handoff prompts.
+pub(crate) const HANDOFF_MAX_CHARS: usize = 24_000;
 
 /// A transcript entry, for showing a conversation again.
 #[derive(Clone, Debug, PartialEq)]
@@ -359,19 +373,156 @@ impl Session {
         &self.path
     }
 
+    /// Last official ACP session ID and last synced turn saved for this conversation.
+    pub(crate) fn acp_session_state(&self) -> Option<(String, TurnNumber)> {
+        self.wrapper_session_state(|r| match r {
+            Record::AcpSession { session_id, synced_turn, .. } => Some((session_id.as_str(), *synced_turn)),
+            _ => None,
+        })
+    }
+
     /// Last official ACP session ID saved for this conversation, if any.
+    #[cfg(test)]
     pub(crate) fn acp_session_id(&self) -> Option<String> {
-        let mut last = None;
+        self.acp_session_state().map(|(id, _)| id)
+    }
+
+    /// Last official Claude Code CLI session ID and last synced turn saved for this conversation.
+    pub(crate) fn claude_session_state(&self) -> Option<(String, TurnNumber)> {
+        self.wrapper_session_state(|r| match r {
+            Record::ClaudeSession { session_id, synced_turn, .. } => Some((session_id.as_str(), *synced_turn)),
+            _ => None,
+        })
+    }
+
+    /// Last official Claude Code CLI session ID saved for this conversation, if any.
+    #[cfg(test)]
+    pub(crate) fn claude_session_id(&self) -> Option<String> {
+        self.claude_session_state().map(|(id, _)| id)
+    }
+
+    fn wrapper_session_state(
+        &self,
+        extract: impl Fn(&Record) -> Option<(&str, Option<TurnNumber>)>,
+    ) -> Option<(String, TurnNumber)> {
+        let mut last: Option<(String, TurnNumber)> = None;
+        let mut current_turn = TurnNumber(0);
         if let Ok(records) = read_records(&self.path) {
-            for r in records {
-                if let Record::AcpSession { session_id, .. } = r
+            for r in &records {
+                if let Record::User { turn, .. } = r {
+                    current_turn = current_turn.max(*turn);
+                }
+                if let Some((session_id, synced_turn)) = extract(r)
                     && !session_id.is_empty()
                 {
-                    last = Some(session_id);
+                    let synced = synced_turn.unwrap_or(current_turn);
+                    last = Some((session_id.to_owned(), synced));
                 }
             }
         }
         last
+    }
+
+    /// Render unsynced prior conversation turns (`after_turn < turn < before_turn`)
+    /// into a compact text handoff block for a wrapper harness (Antigravity ACP
+    /// or Claude Code CLI) when switching models/providers mid-session or starting
+    /// a fresh CLI session on an existing conversation.
+    pub(crate) fn handoff_transcript_between(
+        &self,
+        after_turn: TurnNumber,
+        before_turn: TurnNumber,
+        max_chars: usize,
+    ) -> Option<String> {
+        let records = read_records(&self.path).ok()?;
+        let mut summary: Option<String> = None;
+        let mut turns: std::collections::BTreeMap<u32, HandoffTurn> = std::collections::BTreeMap::new();
+        let mut pending_calls: std::collections::HashMap<(u32, String), String> = std::collections::HashMap::new();
+
+        for r in records {
+            match r {
+                Record::Summary { text, .. } if after_turn == TurnNumber(0) => {
+                    let trimmed = text.trim();
+                    if !trimmed.is_empty() {
+                        summary = Some(trimmed.to_owned());
+                    }
+                }
+                Record::User { turn, text, attachments, .. } => {
+                    if turn > after_turn && turn < before_turn {
+                        let entry = turns.entry(turn.0).or_default();
+                        entry.user_text = text;
+                        entry.attachments = attachments.into_iter().map(|a| a.name).collect();
+                    }
+                }
+                Record::Event { turn, event } if turn > after_turn && turn < before_turn => {
+                    let entry = turns.entry(turn.0).or_default();
+                    match event {
+                        Event::TextDelta { text } => entry.assistant_text.push_str(&text),
+                        Event::ToolCall { id, call, .. } => {
+                            pending_calls.insert((turn.0, id.as_str().to_owned()), call.summary());
+                        }
+                        Event::ToolOutput { id, output }
+                            if output.status == crate::event::ToolStatus::Done =>
+                        {
+                            if let Some(what) = pending_calls.remove(&(turn.0, id.as_str().to_owned()))
+                                && !what.trim().is_empty()
+                                && entry.actions.len() < 8
+                                && !entry.actions.iter().any(|existing| existing == &what)
+                            {
+                                entry.actions.push(what);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let rendered_turns: Vec<String> = turns
+            .into_iter()
+            .filter_map(|(num, t)| t.render(num))
+            .collect();
+        if rendered_turns.is_empty() && summary.is_none() {
+            return None;
+        }
+
+        let header = "[Prior conversation context from earlier turns in this Tasuke session]\n\
+                      Continue naturally from these turns without repeating earlier answers.\n";
+        let footer = "\n[End of prior conversation context]";
+        let budget = max_chars.saturating_sub(header.len() + footer.len() + 64);
+
+        let mut kept_rev: Vec<String> = Vec::new();
+        let mut used = 0usize;
+        let mut omitted = 0usize;
+        for block in rendered_turns.into_iter().rev() {
+            let cost = block.len() + 2;
+            if used + cost <= budget || kept_rev.is_empty() {
+                let piece = if block.len() > budget && budget > 120 {
+                    let cut = block.floor_char_boundary(budget.saturating_sub(32));
+                    format!("{}… [truncated]", &block[..cut])
+                } else {
+                    block
+                };
+                used += piece.len() + 2;
+                kept_rev.push(piece);
+            } else {
+                omitted += 1;
+            }
+        }
+        kept_rev.reverse();
+
+        let mut body = Vec::new();
+        if let Some(s) = summary
+            && used + s.len() + 32 <= budget
+        {
+            body.push(format!("Earlier summary:\n{s}"));
+        }
+        if omitted > 0 {
+            body.push(format!("[… {omitted} earlier turn(s) omitted for length …]"));
+        }
+        body.extend(kept_rev);
+
+        Some(format!("{header}\n{}{footer}", body.join("\n\n")))
     }
 
     /// Where this conversation's screenshots go.
@@ -409,6 +560,46 @@ impl Session {
             }
         }
         Ok((messages, turn))
+    }
+}
+
+#[derive(Default)]
+struct HandoffTurn {
+    user_text: String,
+    attachments: Vec<String>,
+    actions: Vec<String>,
+    assistant_text: String,
+}
+
+impl HandoffTurn {
+    fn render(self, turn_num: u32) -> Option<String> {
+        let user = self.user_text.trim();
+        let assistant = self.assistant_text.trim();
+        if user.is_empty() && self.attachments.is_empty() && assistant.is_empty() && self.actions.is_empty() {
+            return None;
+        }
+        let mut parts = Vec::new();
+        let mut user_line = String::new();
+        if !user.is_empty() {
+            user_line.push_str(user);
+        }
+        if !self.attachments.is_empty() {
+            if !user_line.is_empty() {
+                user_line.push(' ');
+            }
+            user_line.push_str(&format!("[Attachments: {}]", self.attachments.join(", ")));
+        }
+        if !user_line.is_empty() {
+            parts.push(format!("Turn {turn_num} — User:\n{user_line}"));
+        }
+        if !self.actions.is_empty() {
+            let list = self.actions.iter().map(|a| format!("- {a}")).collect::<Vec<_>>().join("\n");
+            parts.push(format!("Turn {turn_num} — Completed actions:\n{list}"));
+        }
+        if !assistant.is_empty() {
+            parts.push(format!("Turn {turn_num} — Assistant:\n{assistant}"));
+        }
+        Some(parts.join("\n"))
     }
 }
 
@@ -992,6 +1183,49 @@ mod tests {
         let third = s.try_lock_turn().unwrap();
         assert!(third.is_some(), "lock should succeed after previous holder drops");
         drop(third);
+        std::fs::remove_dir_all(dir.path()).unwrap();
+    }
+
+    #[test]
+    fn handoff_transcript_tracks_synced_turns_and_bounces_cleanly() {
+        let dir = temp_dir();
+        let s = Session::create(&dir).unwrap();
+        let mut w = Writer::open(&s).unwrap();
+        // Turn 1: Claude CLI
+        w.append(&Record::User { turn: TurnNumber(1), text: "Check cargo.toml".into(), attachments: vec![], at: Timestamp::now() }).unwrap();
+        w.append(&Record::Event {
+            turn: TurnNumber(1),
+            event: Event::TextDelta { text: "Cargo.toml uses edition 2024.".into() },
+        })
+        .unwrap();
+        w.append(&Record::ClaudeSession {
+            session_id: "cc-1".into(),
+            synced_turn: Some(TurnNumber(1)),
+            at: Timestamp::now(),
+        })
+        .unwrap();
+        // Turn 2: Native GPT/Local (unsynced for Claude)
+        w.append(&Record::User { turn: TurnNumber(2), text: "Switch target to x86_64".into(), attachments: vec![], at: Timestamp::now() }).unwrap();
+        w.append(&Record::Event {
+            turn: TurnNumber(2),
+            event: Event::TextDelta { text: "Updated target triple to x86_64.".into() },
+        })
+        .unwrap();
+        // Turn 3: current turn being started
+        w.append(&Record::User { turn: TurnNumber(3), text: "Now run tests".into(), attachments: vec![], at: Timestamp::now() }).unwrap();
+        drop(w);
+
+        assert_eq!(s.claude_session_state(), Some(("cc-1".into(), TurnNumber(1))));
+        let delta = s.handoff_transcript_between(TurnNumber(1), TurnNumber(3), HANDOFF_MAX_CHARS).unwrap();
+        assert!(!delta.contains("Check cargo.toml"), "already synced turn 1 should not be re-injected: {delta}");
+        assert!(delta.contains("Switch target to x86_64"), "{delta}");
+        assert!(delta.contains("Updated target triple to x86_64."), "{delta}");
+        assert!(!delta.contains("Now run tests"), "current turn 3 must not be duplicated: {delta}");
+
+        // Full handoff for a fresh ACP session sees both turns 1 and 2.
+        let full = s.handoff_transcript_between(TurnNumber(0), TurnNumber(3), HANDOFF_MAX_CHARS).unwrap();
+        assert!(full.contains("Check cargo.toml") && full.contains("Switch target to x86_64"), "{full}");
+
         std::fs::remove_dir_all(dir.path()).unwrap();
     }
 }
