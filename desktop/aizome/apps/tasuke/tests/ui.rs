@@ -1255,9 +1255,7 @@ fn settings_are_tabs_in_one_place() {
     let w = h.window();
     for (label, expected) in [
         ("Models", Page::Models),
-        ("Usage", Page::Usage),
         ("Memory", Page::Memory),
-        ("Tools", Page::Tools),
         ("Prompt", Page::Prompt),
         ("Machines", Page::Machines),
         ("Voice & HUD", Page::Voice),
@@ -1266,6 +1264,11 @@ fn settings_are_tabs_in_one_place() {
     ] {
         assert!(h.click_text(w, label), "sidebar link {label}");
         assert_eq!(h.program().page, expected, "{label}");
+    }
+    for (id, expected) in [("sidebar-bar-tools", Page::Tools), ("sidebar-bar-usage", Page::Usage)] {
+        let btn = h.find_id(w, id).unwrap_or_else(|| panic!("sidebar bottom button {id}"));
+        h.click(w, btn.center());
+        assert_eq!(h.program().page, expected, "{id}");
     }
     h.send(Msg::Show(Page::Compare));
     let back = h.find_id(w, "compare-back").expect("a way back");
@@ -3636,11 +3639,14 @@ fn issues_pane_sidebar_bar_back_takeover_and_start_conversation() {
     use tasuke_window::app::{Msg, Page};
     use tasuke_window::issues::IssueFilter;
 
-    // Non-git fixtures omit the bottom 4-icon strip and Back button.
+    // Non-git fixtures still show the 4-icon bottom strip so Git & Issues are always one click away.
     let plain = Tasuke::fixture("home").expect("home fixture");
     let h_plain = harness_from(plain);
     let w_plain = h_plain.window();
-    assert!(h_plain.find_id(w_plain, "sidebar-bar-issues").is_none());
+    assert!(h_plain.find_id(w_plain, "sidebar-bar-tools").is_some());
+    assert!(h_plain.find_id(w_plain, "sidebar-bar-git").is_some());
+    assert!(h_plain.find_id(w_plain, "sidebar-bar-issues").is_some());
+    assert!(h_plain.find_id(w_plain, "sidebar-bar-usage").is_some());
     assert!(h_plain.find_id(w_plain, "issues-back").is_none());
 
     let mut app = common::issues_app();

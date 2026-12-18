@@ -947,12 +947,26 @@ fn branch_detail(
 
 fn all_projects_pane(app: &Tasuke, git_projects: &[&ProjectItem]) -> Element<Msg> {
     if git_projects.is_empty() {
-        return container(text("No Git projects yet.").size(11.5).role(Role::Text3))
-            .center()
-            .padding([24.0, 12.0])
-            .width(Fill)
-            .height(Fill)
-            .into();
+        return container(
+            column![
+                icon(Icon::GitBranch).size(20.0).role(Role::Text3),
+                text("No Git projects yet.").size(12.0).weight(600.0).role(Role::Text2),
+                text("Add a repository folder in Projects to browse branches and worktrees.")
+                    .size(11.0)
+                    .role(Role::Text3)
+                    .center()
+                    .wrap()
+                    .max_width(210.0),
+                button("Projects").compact().on_press(Msg::Show(Page::Projects)),
+            ]
+            .spacing(8.0)
+            .align(Align::Center),
+        )
+        .center()
+        .padding([24.0, 12.0])
+        .width(Fill)
+        .height(Fill)
+        .into();
     }
 
     let mut rows: Vec<Element<Msg>> = Vec::new();

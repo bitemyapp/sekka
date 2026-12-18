@@ -269,10 +269,6 @@ fn sidebar(app: &Tasuke) -> Element<Msg> {
     if !models_detail.is_empty() {
         models = models.detail(models_detail);
     }
-    let mut usage_nav = sidebar_item(Icon::Gauge, "Usage", app.page == Page::Usage).on_press(Msg::Show(Page::Usage));
-    if !usage_detail.is_empty() {
-        usage_nav = usage_nav.detail(usage_detail.clone());
-    }
     let mut memory = sidebar_item(
         Icon::NotebookPen,
         "Memory",
@@ -293,17 +289,6 @@ fn sidebar(app: &Tasuke) -> Element<Msg> {
             "on".to_owned()
         };
         voice = voice.detail(detail);
-    }
-    let mut tools_nav =
-        sidebar_item(Icon::SlidersHorizontal, "Tools", app.page == Page::Tools).on_press(Msg::Show(Page::Tools));
-    match app.tools_panel.permission_mode_default {
-        tasuke_models::PermissionMode::Manual => {}
-        tasuke_models::PermissionMode::Auto => {
-            tools_nav = tools_nav.detail("auto");
-        }
-        tasuke_models::PermissionMode::Bypass => {
-            tools_nav = tools_nav.detail("bypass");
-        }
     }
 
     let mut top: Vec<Element<Msg>> = vec![
@@ -344,39 +329,33 @@ fn sidebar(app: &Tasuke) -> Element<Msg> {
             .width(Fill),
         );
     }
-    let show_bottom_bar = app.git_rail.has_any_git_repo(&app.projects)
-        || app.page == Page::Issues
-        || !app.issues.repos.is_empty();
-    let nav_items: Vec<Element<Msg>> = if show_bottom_bar {
-        vec![projects_nav.into(), machines_nav.into(), models.into(), prompt_nav.into(), voice.into(), memory.into()]
-    } else {
-        vec![
-            projects_nav.into(),
-            machines_nav.into(),
-            models.into(),
-            usage_nav.into(),
-            tools_nav.into(),
-            prompt_nav.into(),
-            voice.into(),
-            memory.into(),
-        ]
-    };
+    let nav_items: Vec<Element<Msg>> =
+        vec![projects_nav.into(), machines_nav.into(), models.into(), prompt_nav.into(), voice.into(), memory.into()];
     top.push(
         container(column_of(nav_items).spacing(1.0).width(Fill))
             .padding([6.0, 6.0, 8.0, 6.0])
             .width(Fill)
             .into(),
     );
-    if show_bottom_bar {
-        top.push(divider().edge(Edge::Line).into());
-        top.push(bottom_strip(app, &usage_detail));
-    }
+    top.push(divider().edge(Edge::Line).into());
+    top.push(bottom_strip(app, &usage_detail));
     column_of(top).width(Fill).height(Fill).into()
 }
 
 /// Bottom 4-icon strip in the sidebar (Tools, Git rail, Issues, Usage).
-/// When `Page::Issues` is open, the entire strip turns into a full-width `‹ Back` button.
+/// Always shown so Git and Issues stay one click away; when `Page::Issues`
+/// is open, the entire strip turns into a full-width `‹ Back` button.
 fn bottom_strip(app: &Tasuke, usage_detail: &str) -> Element<Msg> {
+    let tools_tip = match app.tools_panel.permission_mode_default {
+        tasuke_models::PermissionMode::Manual => "Tools & Permissions".to_owned(),
+        tasuke_models::PermissionMode::Auto => "Tools & Permissions · auto".to_owned(),
+        tasuke_models::PermissionMode::Bypass => "Tools & Permissions · bypass".to_owned(),
+    };
+    let usage_label = if usage_detail.is_empty() {
+        "Usage & Limits".to_owned()
+    } else {
+        format!("Usage & Limits · {usage_detail}")
+    };
     let usage_tip = if usage_detail.is_empty() {
         "Usage & Limits (❖U)".to_owned()
     } else {
@@ -401,7 +380,7 @@ fn bottom_strip(app: &Tasuke, usage_detail: &str) -> Element<Msg> {
                     .on_press(Msg::Show(Page::Tools))
                     .id("sidebar-bar-tools")
                     .label("Tools & Permissions")
-                    .tooltip("Tools & Permissions"),
+                    .tooltip(tools_tip),
                 divider().vertical().edge(Edge::Line),
                 icon_button(Icon::GitPullRequest)
                     .compact()
@@ -424,7 +403,7 @@ fn bottom_strip(app: &Tasuke, usage_detail: &str) -> Element<Msg> {
                     .selected(app.page == Page::Usage)
                     .on_press(Msg::Show(Page::Usage))
                     .id("sidebar-bar-usage")
-                    .label("Usage & Limits")
+                    .label(usage_label)
                     .tooltip(usage_tip),
             ]
             .spacing(0.0)
