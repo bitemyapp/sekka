@@ -1913,7 +1913,10 @@ fix. `checks.x86_64-linux.overlay-contracts` checks that composing the public
 overlay with the installed-system module applies the patch once. Because
 `installed-systems` uses UEFI (`systemd-boot`), `grub2` is published as an
 explicit root in `nix/push-cache.nix` and checked by both cache workflows so
-legacy BIOS systems download prebuilt binaries during updates. NixOS's
+legacy BIOS systems download prebuilt binaries during updates. The coverage
+check wants, for each root, the outputs Nix builds for it. GRUB's `debug`
+output holds its debugging symbols and nothing installs it, so it is neither
+published nor required. NixOS's
 `install-grub.pl` automatically reinstalls GRUB when its store path changes.
 
 Genkan sets `calamares.grubOnBootDisk` on BIOS installations. The installed

@@ -154,7 +154,7 @@ class CacheCoverage(unittest.TestCase):
         drv = '/nix/store/' + '0' * 32 + '-fixture.drv'
         info = {'name': 'fixture', 'env': {}, 'outputs': {'out': {'path': self.root}},
                 'inputs': {'drvs': {}}}
-        with patch.object(coverage, 'nix', return_value=drv), \
+        with patch.object(coverage, 'roots', return_value={drv: None}), \
                 patch.object(coverage, 'show', return_value={drv: info}), \
                 redirect_stdout(io.StringIO()) as stdout:
             with self.assertRaisesRegex(ValueError, 'Incomplete runtime cache coverage'):
@@ -266,6 +266,43 @@ class CacheCoverage(unittest.TestCase):
         self.assertIn('compiles: 1', stdout.getvalue())
         self.assertIn('coverage-multiple', stdout.getvalue())
 
+    def test_root_wants_the_outputs_nix_builds_for_it(self):
+        # GRUB's shape: a second output that nothing installs, so a publish
+        # uploads `out` alone and an update downloads `out` alone.
+        system = self.command('nix', 'eval', '--impure', '--raw', '--expr', 'builtins.currentSystem')
+        flake = self.directory / 'flake'
+        flake.mkdir()
+        builder = '"/bin/sh"'
+        if os.environ.get('TEST_SHELL'):
+            # A directory, so the shell keeps its name: busybox picks the
+            # applet by it.
+            (flake / 'builder').mkdir()
+            shutil.copyfile(os.environ['TEST_SHELL'], flake / 'builder/sh')
+            (flake / 'builder/sh').chmod(0o755)
+            builder = '"${./builder}/sh"'
+        (flake / 'flake.nix').write_text("""{
+          outputs = _: {
+            package = builtins.derivation {
+              name = "coverage-debug";
+              system = "SYSTEM";
+              outputs = [ "out" "debug" ];
+              builder = BUILDER;
+              args = [ "-c" "echo out > $out; echo debug > $debug" ];
+            };
+          };
+        }""".replace('SYSTEM', system).replace('BUILDER', builder))
+        package = f'path:{flake}#package'
+        built, = json.loads(self.command('nix', 'build', '--no-link', '--json', f'{package}^*'))
+        self.assertEqual(set(built['outputs']), {'out', 'debug'})
+        self.copy(self.first, built['outputs']['out'])
+        with redirect_stdout(io.StringIO()) as stdout:
+            self.assertEqual(coverage.main(['--cache', self.first.as_uri(), package]), 0)
+        self.assertIn('compiles: 0', stdout.getvalue())
+        # Asked for by name, the output that is in no cache still counts.
+        with redirect_stdout(io.StringIO()) as stdout:
+            self.assertEqual(coverage.main(['--cache', self.first.as_uri(), f'{package}^*']), 1)
+        self.assertIn('coverage-debug', stdout.getvalue())
+
     def test_malformed_metadata_is_not_treated_as_a_cache_miss(self):
         self.narinfo(self.first, self.leaf).write_text('not narinfo\n')
         with self.assertRaises(subprocess.CalledProcessError):
@@ -287,7 +324,7 @@ class CacheCoverage(unittest.TestCase):
             with self.subTest(kind=kind, env=env):
                 info = {'name': 'fixture', 'env': env, 'outputs': {'out': {'path': output, **extra}},
                         'inputs': {'drvs': inputs}}
-                with patch.object(coverage, 'nix', return_value=drv), \
+                with patch.object(coverage, 'roots', return_value={drv: None}), \
                         patch.object(coverage, 'show', side_effect=lambda paths: {drv: info} if drv in paths else {}), \
                         redirect_stdout(io.StringIO()) as stdout:
                     status = coverage.main(['--cache', self.first.as_uri(), 'fixture'])
