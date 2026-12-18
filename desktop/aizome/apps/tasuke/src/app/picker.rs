@@ -14,19 +14,31 @@ use super::{Chip, CloudModelRef, CloudProvider, ConvId, Cx, Install, ModelId, Mo
 pub enum ModelChoice {
     Local(ModelId),
     Cloud(CloudModelRef),
+    Peer { host: String, id: ModelId },
 }
 
 impl ModelChoice {
     pub fn provider(&self) -> Option<CloudProvider> {
         match self {
-            Self::Local(_) => None,
+            Self::Local(_) | Self::Peer { .. } => None,
             Self::Cloud(r) => Some(r.provider),
         }
     }
 
+    pub fn host(&self) -> Option<&str> {
+        match self {
+            Self::Peer { host, .. } => Some(host.as_str()),
+            Self::Local(_) | Self::Cloud(_) => None,
+        }
+    }
+
+    pub fn is_peer(&self) -> bool {
+        matches!(self, Self::Peer { .. })
+    }
+
     fn id(&self) -> &str {
         match self {
-            Self::Local(id) => id.as_str(),
+            Self::Local(id) | Self::Peer { id, .. } => id.as_str(),
             Self::Cloud(r) => &r.id,
         }
     }
@@ -35,13 +47,14 @@ impl ModelChoice {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum PickerProvider {
     Local,
+    Fleet,
     OpenAi,
     Anthropic,
     Google,
 }
 
 impl PickerProvider {
-    pub const ALL: [PickerProvider; 4] = [Self::Local, Self::OpenAi, Self::Anthropic, Self::Google];
+    pub const ALL: [PickerProvider; 5] = [Self::Local, Self::Fleet, Self::OpenAi, Self::Anthropic, Self::Google];
 
     pub fn from_cloud(provider: Option<CloudProvider>) -> Self {
         match provider {
@@ -52,9 +65,17 @@ impl PickerProvider {
         }
     }
 
+    pub fn from_choice(choice: Option<&ModelChoice>) -> Self {
+        match choice {
+            Some(ModelChoice::Peer { .. }) => Self::Fleet,
+            Some(ModelChoice::Cloud(r)) => Self::from_cloud(Some(r.provider)),
+            Some(ModelChoice::Local(_)) | None => Self::Local,
+        }
+    }
+
     pub fn cloud(self) -> Option<CloudProvider> {
         match self {
-            Self::Local => None,
+            Self::Local | Self::Fleet => None,
             Self::OpenAi => Some(CloudProvider::OpenAi),
             Self::Anthropic => Some(CloudProvider::Anthropic),
             Self::Google => Some(CloudProvider::Google),
@@ -64,6 +85,7 @@ impl PickerProvider {
     pub fn id_slug(self) -> &'static str {
         match self {
             Self::Local => "local",
+            Self::Fleet => "fleet",
             Self::OpenAi => "openai",
             Self::Anthropic => "anthropic",
             Self::Google => "google",
@@ -73,6 +95,7 @@ impl PickerProvider {
     pub fn label(self) -> &'static str {
         match self {
             Self::Local => "On this computer",
+            Self::Fleet => "Fleet GPUs",
             Self::OpenAi => "OpenAI",
             Self::Anthropic => "Anthropic",
             Self::Google => "Google Antigravity",
@@ -119,6 +142,7 @@ pub enum PickerAction {
 pub struct PickerRow {
     pub provider: PickerProvider,
     pub name: String,
+    pub detail: Option<String>,
     pub action: PickerAction,
 }
 
@@ -144,7 +168,7 @@ impl Default for ModelPicker {
 
 impl ModelPicker {
     pub fn for_current(current: Option<&ModelChoice>) -> Self {
-        Self { provider: PickerProvider::from_cloud(current.and_then(ModelChoice::provider)), ..Self::default() }
+        Self { provider: PickerProvider::from_choice(current), ..Self::default() }
     }
 }
 
@@ -156,12 +180,42 @@ pub enum ComposerPanel {
 }
 
 impl Models {
+    pub fn visible_picker_providers(&self) -> Vec<PickerProvider> {
+        let show_fleet =
+            !self.peer_models.is_empty() || matches!(self.current_choice(), Some(ModelChoice::Peer { .. }));
+        if show_fleet {
+            vec![
+                PickerProvider::Local,
+                PickerProvider::Fleet,
+                PickerProvider::OpenAi,
+                PickerProvider::Anthropic,
+                PickerProvider::Google,
+            ]
+        } else {
+            vec![
+                PickerProvider::Local,
+                PickerProvider::OpenAi,
+                PickerProvider::Anthropic,
+                PickerProvider::Google,
+            ]
+        }
+    }
+
     pub fn current_choice(&self) -> Option<ModelChoice> {
-        self.cloud.clone().map(ModelChoice::Cloud).or_else(|| self.in_use.clone().map(ModelChoice::Local))
+        if let Some(r) = &self.cloud {
+            return Some(ModelChoice::Cloud(r.clone()));
+        }
+        if let (Some(host), Some(id)) = (&self.peer_host, &self.in_use) {
+            return Some(ModelChoice::Peer { host: host.clone(), id: id.clone() });
+        }
+        self.in_use.clone().map(ModelChoice::Local)
     }
 
     pub(crate) fn choice_label(&self, choice: &ModelChoice) -> String {
         let name = self.choice_name(choice);
+        if let ModelChoice::Peer { host, .. } = choice {
+            return format!("{host} · {name}");
+        }
         let provider = match choice.provider() {
             None => "Local",
             Some(CloudProvider::Google) => "Antigravity",
@@ -173,6 +227,13 @@ impl Models {
     pub(crate) fn choice_name(&self, choice: &ModelChoice) -> String {
         match choice {
             ModelChoice::Local(id) => self.catalog.get(id).map(|e| e.name.clone()).unwrap_or_else(|| id.0.clone()),
+            ModelChoice::Peer { host, id } => self
+                .peer_models
+                .iter()
+                .find(|(h, sm)| h.eq_ignore_ascii_case(host) && sm.id == id.0)
+                .map(|(_, sm)| sm.name.clone())
+                .or_else(|| self.catalog.get(id).map(|e| e.name.clone()))
+                .unwrap_or_else(|| id.0.clone()),
             ModelChoice::Cloud(r) => self.cloud_name(r),
         }
     }
@@ -190,6 +251,12 @@ impl Models {
                 }
                 Some(u64::from(entry.context.default.0))
             }
+            ModelChoice::Peer { host, id } => self
+                .peer_models
+                .iter()
+                .find(|(h, sm)| h.eq_ignore_ascii_case(host) && sm.id == id.0)
+                .and_then(|(_, sm)| sm.context)
+                .or_else(|| self.catalog.get(id).map(|e| u64::from(e.context.default.0))),
             ModelChoice::Cloud(r) => {
                 let list = match r.provider {
                     CloudProvider::Anthropic => &self.anthropic_models,
@@ -242,7 +309,9 @@ impl Models {
     /// Supported thinking / reasoning effort choices for `choice`, in display order.
     pub fn thinking_options(&self, choice: &ModelChoice) -> Vec<(ThinkingEffort, &'static str)> {
         match choice {
-            ModelChoice::Local(_) => vec![(ThinkingEffort::Off, "Off"), (ThinkingEffort::High, "On")],
+            ModelChoice::Local(_) | ModelChoice::Peer { .. } => {
+                vec![(ThinkingEffort::Off, "Off"), (ThinkingEffort::High, "On")]
+            }
             ModelChoice::Cloud(r) => match r.provider {
                 CloudProvider::OpenAi => vec![
                     (ThinkingEffort::Low, "Low"),
@@ -280,7 +349,7 @@ impl Models {
     /// Active thinking / reasoning level for `choice` (`None` when fixed by model).
     pub fn effective_effort(&self, choice: &ModelChoice) -> Option<ThinkingEffort> {
         match choice {
-            ModelChoice::Local(_) => Some(if self.effort == Some(ThinkingEffort::Off) {
+            ModelChoice::Local(_) | ModelChoice::Peer { .. } => Some(if self.effort == Some(ThinkingEffort::Off) {
                 ThinkingEffort::Off
             } else {
                 ThinkingEffort::High
@@ -335,13 +404,14 @@ impl Models {
             let name = display.unwrap_or_else(|| self.choice_name(&choice));
             let family = match pp {
                 PickerProvider::Local => "local",
+                PickerProvider::Fleet => "fleet peer gpu",
                 PickerProvider::OpenAi => "gpt openai",
                 PickerProvider::Anthropic => "claude anthropic",
                 PickerProvider::Google => "gemini antigravity google",
             };
             let search = format!("{group} {family} {name} {}", choice.id()).to_lowercase();
             if query.split_whitespace().all(|word| search.contains(word)) {
-                out.push(PickerRow { provider: pp, name, action: PickerAction::Choose(choice) });
+                out.push(PickerRow { provider: pp, name, detail: None, action: PickerAction::Choose(choice) });
             }
         };
 
@@ -355,12 +425,35 @@ impl Models {
                         out.push(PickerRow {
                             provider: PickerProvider::Local,
                             name: "Browse downloads…".into(),
+                            detail: None,
                             action: PickerAction::Downloads,
                         });
                     }
                 } else {
                     for id in local {
                         push_choice("On this computer", PickerProvider::Local, ModelChoice::Local(id.clone()), None);
+                    }
+                }
+            }
+            PickerProvider::Fleet => {
+                for (host, sm) in &self.peer_models {
+                    let choice = ModelChoice::Peer { host: host.clone(), id: ModelId::new(sm.id.clone()) };
+                    if !seen.insert(choice.clone()) {
+                        continue;
+                    }
+                    let search = format!("fleet peer gpu {host} {} {}", sm.name, sm.id).to_lowercase();
+                    if query.split_whitespace().all(|word| search.contains(word)) {
+                        let detail = if sm.loaded {
+                            format!("{host} · loaded")
+                        } else {
+                            host.clone()
+                        };
+                        out.push(PickerRow {
+                            provider: PickerProvider::Fleet,
+                            name: sm.name.clone(),
+                            detail: Some(detail),
+                            action: PickerAction::Choose(choice),
+                        });
                     }
                 }
             }
@@ -372,6 +465,7 @@ impl Models {
                         out.push(PickerRow {
                             provider,
                             name: format!("Connect {group}…"),
+                            detail: None,
                             action: PickerAction::Connect(p),
                         });
                     }
@@ -458,7 +552,13 @@ impl Models {
         }
         // Preserve canonical cross-provider search order so keyboard navigation matches expectations.
         let mut connections = Vec::new();
-        for p in [PickerProvider::Local, PickerProvider::Anthropic, PickerProvider::OpenAi, PickerProvider::Google] {
+        for p in [
+            PickerProvider::Local,
+            PickerProvider::Fleet,
+            PickerProvider::Anthropic,
+            PickerProvider::OpenAi,
+            PickerProvider::Google,
+        ] {
             let mut batch = Vec::new();
             self.append_provider_rows(p, &q, &mut batch);
             for row in batch {
@@ -476,6 +576,10 @@ impl Models {
     pub fn choice_available(&self, choice: &ModelChoice) -> bool {
         match choice {
             ModelChoice::Local(id) => self.install(id) == Install::Installed,
+            ModelChoice::Peer { host, id } => self
+                .peer_models
+                .iter()
+                .any(|(h, sm)| h.eq_ignore_ascii_case(host) && sm.id == id.0),
             ModelChoice::Cloud(r) => self.account(r.provider).connected(),
         }
     }
@@ -541,6 +645,7 @@ impl Models {
                 .map(ModelChoice::Cloud)
                 .or(Some(ModelChoice::Cloud(cur))),
             Some(ModelChoice::Local(id)) => Some(ModelChoice::Local(id)),
+            Some(ModelChoice::Peer { host, id }) => Some(ModelChoice::Peer { host, id }),
             None => {
                 for p in [CloudProvider::Google, CloudProvider::OpenAi, CloudProvider::Anthropic] {
                     if let Some(r) = self.fastest_cloud_for(p) {
@@ -576,10 +681,15 @@ impl Models {
     }
 
     /// Whether background title generation can run immediately on turn submission without
-    /// contending with `llama-server` (`parallel = 1`).
+    /// contending with `llama-server` (`parallel = 1`) on the same host.
     pub fn can_title_in_parallel(&self) -> bool {
-        !(matches!(self.current_choice(), Some(ModelChoice::Local(_)))
-            && matches!(self.resolved_title_model(), Some(ModelChoice::Local(_))))
+        match (self.current_choice(), self.resolved_title_model()) {
+            (Some(ModelChoice::Local(_)), Some(ModelChoice::Local(_))) => false,
+            (Some(ModelChoice::Peer { host: a, .. }), Some(ModelChoice::Peer { host: b, .. })) => {
+                !a.eq_ignore_ascii_case(&b)
+            }
+            _ => true,
+        }
     }
 
     /// Selectable models for the Fast model popover (connected cloud models and installed local models).
@@ -649,6 +759,12 @@ impl Models {
             if seen.insert(choice.clone()) {
                 let name = self.choice_name(&choice);
                 out.push((PickerProvider::Local, choice, name));
+            }
+        }
+        for (host, sm) in &self.peer_models {
+            let choice = ModelChoice::Peer { host: host.clone(), id: ModelId::new(sm.id.clone()) };
+            if seen.insert(choice.clone()) {
+                out.push((PickerProvider::Fleet, choice, format!("{} · {host}", sm.name)));
             }
         }
         out
@@ -775,12 +891,20 @@ impl Tasuke {
         let state = match choice {
             ModelChoice::Local(id) => {
                 self.models.in_use = Some(id);
+                self.models.peer_host = None;
                 self.models.cloud = None;
                 ModelState::Asleep
+            }
+            ModelChoice::Peer { host, id } => {
+                self.models.in_use = Some(id);
+                self.models.peer_host = Some(host);
+                self.models.cloud = None;
+                ModelState::Peer
             }
             ModelChoice::Cloud(r) => {
                 let p = r.provider;
                 self.models.in_use = None;
+                self.models.peer_host = None;
                 self.models.cloud = Some(r);
                 if self.models.account(p).connected() { ModelState::Cloud(p) } else { ModelState::NoAccount(p) }
             }
@@ -966,5 +1090,74 @@ mod tests {
                 id: "gpt-5.4-nano".into(),
             }))
         );
+    }
+
+    #[test]
+    fn fleet_provider_visibility_search_and_parallel_title_checks() {
+        let mut app = Tasuke::fixture("home").unwrap();
+        assert!(!app.models.visible_picker_providers().contains(&PickerProvider::Fleet));
+
+        app.models.peer_models = vec![
+            (
+                "sekka-5090".into(),
+                tasuke_models::SharedModelInfo {
+                    id: "gemma-4-31b".into(),
+                    name: "Gemma 4 31B".into(),
+                    context: Some(32768),
+                    vision: true,
+                    loaded: true,
+                },
+            ),
+            (
+                "sekka-other".into(),
+                tasuke_models::SharedModelInfo {
+                    id: "qwen3.8-27b".into(),
+                    name: "Qwen 3.8 27B".into(),
+                    context: Some(32768),
+                    vision: false,
+                    loaded: false,
+                },
+            ),
+        ];
+        assert!(app.models.visible_picker_providers().contains(&PickerProvider::Fleet));
+
+        let fleet_rows = app.models.picker_rows_for(PickerProvider::Fleet, "");
+        assert_eq!(fleet_rows.len(), 2);
+        assert_eq!(fleet_rows[0].detail.as_deref(), Some("sekka-5090 · loaded"));
+        assert_eq!(fleet_rows[1].detail.as_deref(), Some("sekka-other"));
+
+        let search_rows = app.models.picker_rows_for(PickerProvider::Local, "5090");
+        assert_eq!(search_rows.len(), 1);
+        assert_eq!(
+            search_rows[0].action,
+            PickerAction::Choose(ModelChoice::Peer {
+                host: "sekka-5090".into(),
+                id: ModelId::new("gemma-4-31b"),
+            })
+        );
+
+        let peer_5090 = ModelChoice::Peer { host: "sekka-5090".into(), id: ModelId::new("gemma-4-31b") };
+        let peer_other = ModelChoice::Peer { host: "sekka-other".into(), id: ModelId::new("qwen3.8-27b") };
+        assert!(app.models.title_model_choices().iter().any(|(pp, c, _)| *pp == PickerProvider::Fleet && c == &peer_5090));
+
+        app.select_model(peer_5090.clone());
+        assert_eq!(app.chip.state, ModelState::Peer);
+        // Same host -> serialized (cannot title in parallel).
+        app.models.title_model = Some(peer_5090);
+        assert!(!app.models.can_title_in_parallel());
+        // Different peer host -> parallel OK.
+        app.models.title_model = Some(peer_other);
+        assert!(app.models.can_title_in_parallel());
+        // Peer + cloud -> parallel OK.
+        app.models.set_account(CloudProvider::Anthropic, Account::Connected { hint: "sk-ant".into(), from_env: false });
+        app.models.title_model = Some(ModelChoice::Cloud(CloudModelRef {
+            provider: CloudProvider::Anthropic,
+            id: "claude-haiku-5-5".into(),
+        }));
+        assert!(app.models.can_title_in_parallel());
+
+        // Empty peer_models still shows Fleet tab while current choice is Peer.
+        app.models.peer_models.clear();
+        assert!(app.models.visible_picker_providers().contains(&PickerProvider::Fleet));
     }
 }

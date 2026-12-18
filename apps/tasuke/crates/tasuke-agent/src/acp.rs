@@ -549,6 +549,7 @@ pub(crate) fn run(
         turn,
         provider: options.provider,
         model: (!options.model.is_empty()).then(|| options.model.clone()),
+        host: None,
     });
 
     let (reason, assistant_text, usage) = run_inner(spec, session, text, &options, ctl, &mut out);

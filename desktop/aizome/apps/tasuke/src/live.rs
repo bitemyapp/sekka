@@ -133,11 +133,12 @@ impl Live {
 /// An agent event as the window has it.
 pub fn map(e: agent::Event) -> Event {
     match e {
-        agent::Event::TurnStarted { turn, provider, model } => Event::TurnStarted {
+        agent::Event::TurnStarted { turn, provider, model, host } => Event::TurnStarted {
             turn: turn.0,
-            model: model.map(|id| match provider {
-                Some(provider) => crate::app::ModelChoice::Cloud(tasuke_models::CloudModelRef { provider, id }),
-                None => crate::app::ModelChoice::Local(ModelId::new(id)),
+            model: model.map(|id| match (provider, host) {
+                (Some(provider), _) => crate::app::ModelChoice::Cloud(tasuke_models::CloudModelRef { provider, id }),
+                (None, Some(host)) => crate::app::ModelChoice::Peer { host, id: ModelId::new(id) },
+                (None, None) => crate::app::ModelChoice::Local(ModelId::new(id)),
             }),
         },
         agent::Event::ReasoningDelta { text } => Event::ReasoningDelta { text },
@@ -255,7 +256,15 @@ pub fn load(t: &mut Tasuke) {
         .get("window")
         .and_then(|w| w.get("title_model"))
         .and_then(|v| v.clone().try_into().ok());
+    let peer_host = config
+        .model
+        .host
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && config.model.provider.is_none())
+        .map(str::to_owned);
     t.models.in_use = config.model.id.clone().filter(|_| config.model.provider.is_none());
+    t.models.peer_host = peer_host.clone();
     t.models.idle_minutes = config.server.idle_minutes;
     t.models.speeds = tasuke_models::Speeds::load(&tasuke_models::Speeds::path(&env.paths));
     t.models.rate_limits = tasuke_models::RateLimitStore::load(&env.paths.limits_file());
@@ -268,9 +277,14 @@ pub fn load(t: &mut Tasuke) {
     let name = t.models.in_use.as_ref().and_then(|id| catalog.get(id)).map(|e| e.name.clone());
     let installed =
         t.models.in_use.as_ref().is_some_and(|id| matches!(t.models.installs.get(id), Some(Install::Installed)));
-    t.chip = Chip {
-        name: name.unwrap_or_default(),
-        state: if installed { ModelState::Asleep } else { ModelState::Missing },
+    t.chip = if peer_host.is_some() {
+        let fallback = t.models.in_use.as_ref().map(|id| id.0.clone()).unwrap_or_default();
+        Chip { name: name.unwrap_or(fallback), state: ModelState::Peer }
+    } else {
+        Chip {
+            name: name.unwrap_or_default(),
+            state: if installed { ModelState::Asleep } else { ModelState::Missing },
+        }
     };
     // A cloud model: its account is looked up once the window is open.
     t.models.effort = config.model.effort;
@@ -300,6 +314,8 @@ pub fn load(t: &mut Tasuke) {
     t.machines.local_name = local_hostname();
     t.machines.local_remote_enabled = remote.enabled;
     t.machines.local_port = remote.port();
+    t.machines.local_share_models = remote.share_models;
+    t.machines.local_models_port = remote.models_port();
     t.loading = true;
     let id = t.new_conversation_id();
     t.page = crate::app::Page::Conversation(id);
@@ -851,6 +867,8 @@ pub fn probe_machines(paths: &Paths) -> Result<MachinesSnapshot, String> {
     let remote = tasuke_daemon::remote::RemoteSettings::load(paths);
     let local_remote_enabled = remote.enabled;
     let local_port = remote.port();
+    let local_share_models = remote.share_models;
+    let local_models_port = remote.models_port();
     let discovered = tasuke_daemon::Fleet::from_paths(paths)
         .discover()
         .map_err(|e| e.to_string())?;
@@ -906,6 +924,8 @@ pub fn probe_machines(paths: &Paths) -> Result<MachinesSnapshot, String> {
             let remote_tools = caps.map(|c| c.remote_tools).unwrap_or(false);
             let hardware = caps.and_then(|c| c.hardware.clone());
             let projects = caps.map(|c| c.projects.clone()).unwrap_or_default();
+            let shared_models_port = caps.and_then(|c| c.shared_models_port);
+            let shared_models = caps.map(|c| c.shared_models.clone()).unwrap_or_default();
             let active_turns = status.as_ref().map_or(0, |s| s.active_turns);
             MachineEntry {
                 name: m.name,
@@ -925,11 +945,13 @@ pub fn probe_machines(paths: &Paths) -> Result<MachinesSnapshot, String> {
                 error: m.error,
                 sessions,
                 subscribed: false,
+                shared_models_port,
+                shared_models,
             }
         })
         .collect();
 
-    Ok(MachinesSnapshot { machines, local_remote_enabled, local_port })
+    Ok(MachinesSnapshot { machines, local_remote_enabled, local_port, local_share_models, local_models_port })
 }
 
 /// Reconcile background peer subscription threads against reachable nodes and
@@ -1766,13 +1788,19 @@ pub fn generate_title(t: &Tasuke, id: ConvId, force: bool, cx: &mut Cx<Msg>) -> 
         _ => None,
     });
     let data = env.data.clone();
+    let paths = env.paths.clone();
     let catalog = t.models.catalog.clone();
     let chosen = t.models.resolved_title_model();
     cx.spawn(move || {
         let mut opts = agent::Options::from_config();
         opts.data_dir = data;
+        opts.fleet = Some(std::sync::Arc::new(tasuke_daemon::DaemonFleetBridge::from_paths(&paths)));
         match chosen {
             Some(crate::app::ModelChoice::Cloud(r)) => opts.use_cloud(r.provider, &r.id),
+            Some(crate::app::ModelChoice::Peer { host, id }) => {
+                opts.use_peer_model(&host, id.as_str());
+                apply_catalog_options(&mut opts, &catalog);
+            }
             Some(crate::app::ModelChoice::Local(id)) => {
                 opts.use_local(id.as_str());
                 apply_catalog_options(&mut opts, &catalog);
@@ -2812,10 +2840,11 @@ pub fn save_model(
     use crate::app::ModelChoice;
     let mut c = env.load_config_checked()?;
     c.model.id = Some(match choice {
-        ModelChoice::Local(id) => id.clone(),
+        ModelChoice::Local(id) | ModelChoice::Peer { id, .. } => id.clone(),
         ModelChoice::Cloud(r) => ModelId::new(r.id.clone()),
     });
     c.model.provider = choice.provider();
+    c.model.host = choice.host().map(str::to_owned);
     c.model.effort = effort;
     let window = c
         .other
@@ -2825,6 +2854,28 @@ pub fn save_model(
         .ok_or("Cannot save model: invalid [window] configuration")?;
     window.insert("recent_models".into(), toml::Value::try_from(recent).map_err(|e| e.to_string())?);
     c.save(&env.paths).map_err(|e| format!("Could not save the model choice: {e}"))
+}
+
+/// Enable or disable sharing this machine's local models on the tailnet and
+/// reload `tasuke-daemon` if running.
+pub fn set_share_models(paths: &Paths, enabled: bool) -> Result<(bool, u16, String), String> {
+    let after = tasuke_daemon::remote::RemoteSettings::set_share_models(paths, enabled, false, None)?;
+    let reloaded = tasuke_daemon::DaemonClient::default_user().reload_config().is_ok();
+    let msg = if enabled {
+        if reloaded {
+            format!("Sharing local models on tailnet :{} (gated by tailscale whois).", after.models_port())
+        } else {
+            format!(
+                "Saved share_models = true (port {}). Restart tasuke-daemon to apply.",
+                after.models_port()
+            )
+        }
+    } else if reloaded {
+        "Stopped sharing local models with tailnet peers.".to_owned()
+    } else {
+        "Saved share_models = false. Restart tasuke-daemon if running to apply.".to_owned()
+    };
+    Ok((after.share_models, after.models_port(), msg))
 }
 
 pub fn save_title_model(env: &Env, model: Option<&crate::app::ModelChoice>) -> Result<(), String> {
@@ -3063,7 +3114,7 @@ mod tests {
                 at: agent::Timestamp::now(),
             });
             for event in [
-                agent::Event::TurnStarted { turn, provider, model: model.map(str::to_owned) },
+                agent::Event::TurnStarted { turn, provider, model: model.map(str::to_owned), host: None },
                 agent::Event::TextDelta { text: "Answer".into() },
                 agent::Event::TurnFinished {
                     reason: agent::FinishReason::Answered,
@@ -3097,7 +3148,7 @@ mod tests {
             agent::Entry::User { turn: agent::TurnNumber(1), text: "Restart pipewire".into(), attachments: vec![], at: now },
             agent::Entry::Event {
                 turn: agent::TurnNumber(1),
-                event: agent::Event::TurnStarted { turn: agent::TurnNumber(1), provider: None, model: None },
+                event: agent::Event::TurnStarted { turn: agent::TurnNumber(1), provider: None, model: None, host: None },
             },
             agent::Entry::Event {
                 turn: agent::TurnNumber(1),
@@ -3199,12 +3250,14 @@ mod tests {
         save_collapsed_projects(&env(), &groups).unwrap();
         save_completed_open(&env(), true).unwrap();
         let local = ModelChoice::Local(ModelId::new("gemma-4-31b"));
+        let peer = ModelChoice::Peer { host: "sekka-5090".into(), id: ModelId::new("gemma-4-31b") };
         let cloud = ModelChoice::Cloud(tasuke_models::CloudModelRef {
             provider: CloudProvider::Google,
             id: "acp/model-id".into(),
         });
         for (choices, effort) in [
             (vec![cloud.clone(), local.clone()], Some(tasuke_models::ThinkingEffort::XHigh)),
+            (vec![peer.clone(), cloud.clone()], Some(tasuke_models::ThinkingEffort::Off)),
             (vec![local, cloud], Some(tasuke_models::ThinkingEffort::Off)),
         ] {
             save_model(&env(), &choices[0], effort, &choices).unwrap();

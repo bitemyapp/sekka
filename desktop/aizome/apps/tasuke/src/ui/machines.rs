@@ -6,9 +6,11 @@ use aizome_kit::sidestep_ui::Cursor;
 use aizome_kit::widgets::layout::{column as column_of, row as row_of};
 use aizome_kit::{column, row};
 
+use tasuke_models::ModelId;
+
 use super::WIDE;
 use super::models::tag;
-use crate::app::{Conversation, MachineEntry, Msg, Page, RemoteSessionItem, Tasuke};
+use crate::app::{Conversation, MachineEntry, ModelChoice, Msg, Page, RemoteSessionItem, Tasuke};
 
 pub fn view(app: &Tasuke) -> Element<Msg> {
     let mp = &app.machines;
@@ -94,11 +96,25 @@ fn local_banner(app: &Tasuke) -> Element<Msg> {
         icon(Icon::Laptop).size(14.0).role(Role::Text2),
         text("This computer").size(12.5).weight(600.0),
         tag(&status, status_role),
-        spacer(),
     ]
     .spacing(8.0)
     .align(Align::Center)
     .width(Fill);
+    if mp.local_remote_enabled && mp.local_share_models {
+        bar = bar.push(tag(&format!("Sharing models :{}", mp.local_models_port), Role::Accent));
+    }
+    bar = bar.push(spacer());
+    if mp.local_remote_enabled {
+        let toggle_label = if mp.local_share_models { "Stop sharing" } else { "Share models" };
+        let toggle_icon = if mp.local_share_models { Icon::CircleMinus } else { Icon::Server };
+        bar = bar.push(
+            button(toggle_label)
+                .icon(toggle_icon)
+                .compact()
+                .on_press(Msg::MachinesSetShareModels(!mp.local_share_models))
+                .id("machines-share-models"),
+        );
+    }
     if !checked.is_empty() {
         bar = bar.push(text(checked).size(11.5).role(Role::Text3));
     }
@@ -270,6 +286,51 @@ fn machine_card(app: &Tasuke, m: &MachineEntry) -> Element<Msg> {
             ]
             .spacing(7.0)
             .align(Align::Start)
+            .width(Fill)
+            .into(),
+        );
+    }
+
+    if m.reachable && m.shared_models_port.is_some() && !m.shared_models.is_empty() {
+        let cur = app.models.current_choice();
+        let mut chips: Vec<Element<Msg>> = Vec::with_capacity(m.shared_models.len());
+        for sm in &m.shared_models {
+            let choice = ModelChoice::Peer { host: m.name.clone(), id: ModelId::new(sm.id.clone()) };
+            let active = cur.as_ref() == Some(&choice);
+            let label = if sm.loaded {
+                format!("{} · loaded", sm.name)
+            } else {
+                sm.name.clone()
+            };
+            let btn = button(label)
+                .compact()
+                .icon(if active { Icon::Check } else { Icon::Server })
+                .on_press(Msg::UsePeerModel(m.name.clone(), ModelId::new(sm.id.clone())))
+                .id(format!("machine-model-{}-{}", m.name, sm.id));
+            chips.push(if active { btn.primary().into() } else { btn.into() });
+        }
+        let mut chip_rows: Vec<Element<Msg>> = Vec::new();
+        let mut iter = chips.into_iter();
+        loop {
+            let mut row_items: Vec<Element<Msg>> = Vec::with_capacity(3);
+            for _ in 0..3 {
+                if let Some(item) = iter.next() {
+                    row_items.push(item);
+                } else {
+                    break;
+                }
+            }
+            if row_items.is_empty() {
+                break;
+            }
+            chip_rows.push(row_of(row_items).spacing(6.0).align(Align::Center).into());
+        }
+        body.push(
+            column![
+                text("Shared models (use GPU from this computer)").size(11.5).weight(600.0).role(Role::Text3),
+                column_of(chip_rows).spacing(6.0).width(Fill),
+            ]
+            .spacing(5.0)
             .width(Fill)
             .into(),
         );

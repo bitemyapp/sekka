@@ -319,8 +319,12 @@ fn parse_session_usage(path: &Path, fallback_at: u64) -> ParsedSession {
                 }
             }
             Record::Event { turn, event } => match event {
-                Event::TurnStarted { provider, model, .. } => {
-                    turn_route.insert(turn.0, (provider, model, None));
+                Event::TurnStarted { provider, model, host, .. } => {
+                    let clean_host = host.and_then(|h| {
+                        let t = h.trim();
+                        (!t.is_empty()).then(|| t.to_owned())
+                    });
+                    turn_route.insert(turn.0, (provider, model, clean_host));
                 }
                 Event::TurnFinished { reason, usage, decode_tps, resolved_model } => {
                     let has_tokens = usage.prompt_tokens.0 > 0
@@ -709,6 +713,7 @@ mod tests {
                     turn: TurnNumber(1),
                     provider: None,
                     model: Some("gemma-4-31b".into()),
+                    host: Some("sekka-5090".into()),
                 },
             })
             .unwrap();
@@ -746,6 +751,7 @@ mod tests {
                     turn: TurnNumber(2),
                     provider: Some(CloudProvider::Anthropic),
                     model: Some("claude-sonnet-5-5".into()),
+                    host: None,
                 },
             })
             .unwrap();
@@ -784,6 +790,7 @@ mod tests {
                     turn: TurnNumber(3),
                     provider: Some(CloudProvider::Google),
                     model: Some("gemini-4-neon-high".into()),
+                    host: None,
                 },
             })
             .unwrap();
@@ -816,6 +823,7 @@ mod tests {
                     turn: TurnNumber(1),
                     provider: Some(CloudProvider::OpenAi),
                     model: Some("gpt-5.4-mini".into()),
+                    host: None,
                 },
             })
             .unwrap();
@@ -878,7 +886,7 @@ mod tests {
         let gemma = r30.by_model.iter().find(|m| m.model == "gemma-4-31b").expect("gemma");
         assert!(gemma.is_local());
         assert_eq!(gemma.totals.estimated_cost_usd, 0.0);
-        assert!(gemma.hosts.is_empty());
+        assert_eq!(gemma.hosts, vec!["sekka-5090".to_owned()]);
         assert_eq!(gemma.avg_decode_tps, Some(68.0));
         assert_eq!(gemma.sessions, 1);
 

@@ -523,6 +523,8 @@ mod tests {
                 model: None,
                 hardware: Some("16 GB RAM".into()),
                 projects: Vec::new(),
+                shared_models_port: None,
+                shared_models: Vec::new(),
                 active_turns: 0,
                 error: None,
             }])

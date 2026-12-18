@@ -32,6 +32,10 @@ use crate::protocol::{Request, TurnOverrides, TurnSource};
 /// The port the daemon listens on across the tailnet (the model server is 8737).
 pub const DEFAULT_PORT: u16 = 8739;
 
+/// The port the daemon's Gate-protected model proxy listens on across the tailnet
+/// when `[remote] share_models = true`.
+pub const DEFAULT_MODELS_PORT: u16 = 8738;
+
 /// How long an address keeps the identity tailscaled gave it.
 const WHOIS_TTL: Duration = Duration::from_secs(60);
 
@@ -43,6 +47,11 @@ pub struct RemoteSettings {
     pub enabled: bool,
     /// The port; [`DEFAULT_PORT`] when unset.
     pub port: Option<u16>,
+    /// Share this machine's local `llama-server` models with admitted tailnet
+    /// peers through `tasuke-daemon`'s Gate-protected HTTP proxy. Opt-in.
+    pub share_models: bool,
+    /// The shared-model proxy port; [`DEFAULT_MODELS_PORT`] when unset.
+    pub models_port: Option<u16>,
     /// Tailnet logins allowed in. Empty means only this machine's owner.
     pub allow: Vec<String>,
     /// Optional explicit peer entries (`name = "host"` or `"host:port"`),
@@ -64,6 +73,38 @@ impl RemoteSettings {
 
     pub fn port(&self) -> u16 {
         self.port.unwrap_or(DEFAULT_PORT)
+    }
+
+    pub fn models_port(&self) -> u16 {
+        self.models_port.unwrap_or(DEFAULT_MODELS_PORT)
+    }
+
+    /// Update `[remote] share_models` (and optionally `enabled` / `models_port`)
+    /// in `config.toml`, preserving all existing keys and tables.
+    pub fn set_share_models(
+        paths: &Paths,
+        enabled: bool,
+        enable_remote: bool,
+        port: Option<u16>,
+    ) -> Result<RemoteSettings, String> {
+        let mut config = Config::load(paths)
+            .map_err(|e| format!("refusing to overwrite malformed {}: {e}", paths.config_file().display()))?;
+        let remote_val = config
+            .other
+            .entry("remote".to_owned())
+            .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+        let remote_tbl = remote_val
+            .as_table_mut()
+            .ok_or_else(|| "invalid [remote] section in config.toml (expected a table)".to_owned())?;
+        remote_tbl.insert("share_models".to_owned(), toml::Value::Boolean(enabled));
+        if enable_remote {
+            remote_tbl.insert("enabled".to_owned(), toml::Value::Boolean(true));
+        }
+        if let Some(p) = port {
+            remote_tbl.insert("models_port".to_owned(), toml::Value::Integer(i64::from(p)));
+        }
+        config.save(paths).map_err(|e| format!("saving {}: {e}", paths.config_file().display()))?;
+        Ok(RemoteSettings::load(paths))
     }
 }
 
@@ -366,6 +407,11 @@ pub struct RemoteListen {
     /// Exact addresses to bind (tests); otherwise each of this machine's
     /// tailnet addresses on [`RemoteSettings::port`].
     pub bind: Option<Vec<SocketAddr>>,
+    /// Exact addresses to bind for the shared-model proxy (tests); otherwise
+    /// each tailnet address on [`RemoteSettings::models_port`] when `share_models` is true.
+    pub bind_models: Option<Vec<SocketAddr>>,
+    /// Upstream `llama-server` socket address (tests); otherwise `127.0.0.1:<server.port>`.
+    pub models_upstream: Option<SocketAddr>,
 }
 
 impl RemoteListen {
@@ -378,7 +424,13 @@ impl RemoteListen {
             log::warn!("[remote] is enabled but the tailscale command wasn't found; not listening on the tailnet");
             return None;
         };
-        Some(RemoteListen { settings, tailnet: Arc::new(cli), bind: None })
+        Some(RemoteListen {
+            settings,
+            tailnet: Arc::new(cli),
+            bind: None,
+            bind_models: None,
+            models_upstream: None,
+        })
     }
 }
 
@@ -420,6 +472,7 @@ pub fn permitted(req: &Request) -> Result<(), String> {
 pub fn restrict_overrides(o: &mut TurnOverrides) {
     o.base_url = None;
     o.api_key = None;
+    o.model_host = None;
     o.desktop_control = Some(false);
     o.screen_vision = Some(false);
     o.clipboard = Some(false);
@@ -439,6 +492,7 @@ pub fn restrict_options(o: &mut Options) {
     o.vision_buffer = None;
     o.preflight_frame = None;
     o.fleet = None;
+    o.model_host = None;
     if o.effective_permission_mode() == PermissionMode::Bypass {
         o.set_permission_mode(PermissionMode::Auto);
     }

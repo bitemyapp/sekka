@@ -40,7 +40,7 @@ pub use catalog::{Architecture, Catalog, Coords, Entry, ExpertLayer, FileKind, M
 pub use chatgpt::{ChatGptAccount, ChatGptStatus, SignInError, SignInOptions, SignInResult, SignOutOutcome};
 pub use claude_cli::ClaudeCliStatus;
 pub use cloud::{ApiKey, CheckError, CloudAuth, CloudModelInfo, CloudModelRef, CloudProvider};
-pub use config::{Config, Paths, PermissionMode, ThinkingEffort};
+pub use config::{Config, Paths, PermissionMode, SharedModelInfo, ThinkingEffort};
 pub use download::{Download, DownloadError, DownloadEvent, DownloadHandle, DownloadOptions, Progress};
 pub use fit::{Fit, FitOptions, KvCacheType, MemoryBasis, ModelFit};
 pub use hardware::{Cpu, Gpu, GpuIndex, GpuMemory, GpuVendor, Hardware, Probe, Ram};

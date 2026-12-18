@@ -209,8 +209,12 @@ pub struct Options {
     /// Test/explicit override for whether `CloudProvider::Anthropic` routes to
     /// the local Claude Code CLI wrapper (`Some(true)`) or Console HTTP API (`Some(false)`).
     pub claude_cli_override: Option<bool>,
-    /// Whose cloud the model runs in; `None` for the local server.
+    /// Whose cloud the model runs in; `None` for the local server (or a peer GPU).
     pub provider: Option<CloudProvider>,
+    /// Peer machine hosting this local model across the tailnet (e.g. `"sekka-5090"`).
+    /// When set with `provider == None`, `resolve_model_host()` resolves `base_url`
+    /// through `fleet` to the peer's Gate-protected proxy and leaves `api_key = None`.
+    pub model_host: Option<String>,
     pub step_budget: StepBudget,
     /// A wall-clock limit for the turn (the eval's safety net); none by default.
     pub time_limit: Option<Duration>,
@@ -299,6 +303,7 @@ impl Options {
             auth_error: None,
             claude_cli_override: None,
             provider: None,
+            model_host: None,
             step_budget: StepBudget::default(),
             time_limit: None,
             no_new_privs: false,
@@ -341,6 +346,9 @@ impl Options {
         o.api_key = read_api_key();
         if let Some(p) = config.model.provider.as_deref().and_then(CloudProvider::parse) {
             o.use_cloud(p, &model);
+        } else if let Some(host) = config.model.host.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            o.model_host = Some(host.to_owned());
+            o.api_key = None;
         }
         o.apply_thinking_effort(config.model.effort);
         if let Some(c) = config.model.context {
@@ -401,6 +409,7 @@ impl Options {
     /// images, and numbered controls help them as they help local models.
     pub fn use_cloud(&mut self, provider: CloudProvider, model: &str) {
         self.provider = Some(provider);
+        self.model_host = None;
         self.base_url = provider.api_base();
         self.model = model.to_owned();
         // The key or OAuth token is looked up when needed ([`Options::resolve_key`]),
@@ -492,6 +501,7 @@ impl Options {
         let port = Config::load().server.port.unwrap_or(DEFAULT_PORT);
         let fresh = Options::new(format!("http://127.0.0.1:{port}/v1"), model);
         self.provider = None;
+        self.model_host = None;
         self.base_url = fresh.base_url;
         self.model = fresh.model;
         self.api_key = read_api_key();
@@ -502,6 +512,33 @@ impl Options {
         self.set_of_marks = fresh.set_of_marks;
         self.coords = fresh.coords;
         self.context_fallback = fresh.context_fallback;
+    }
+
+    /// Run `model` on a peer machine's Gate-protected shared model proxy over
+    /// the tailnet. The peer authenticates via `tailscale whois` and injects its
+    /// own local bearer key, so `api_key` stays `None` here.
+    pub fn use_peer_model(&mut self, host: &str, model: &str) {
+        self.use_local(model);
+        self.model_host = Some(host.trim().to_owned());
+        self.api_key = None;
+    }
+
+    /// Resolve `self.model_host` into `self.base_url` via `self.fleet`, clearing
+    /// `self.api_key` so local secrets are never transmitted across the tailnet.
+    pub fn resolve_model_host(&mut self) -> Result<(), String> {
+        if self.provider.is_some() {
+            return Ok(());
+        }
+        let Some(host) = self.model_host.clone() else {
+            return Ok(());
+        };
+        let fleet = self.fleet.as_ref().ok_or_else(|| {
+            format!("Cannot reach peer GPU {host:?}: fleet routing is disabled for this turn.")
+        })?;
+        let url = fleet.resolve_shared_model_base_url(&host)?;
+        self.base_url = url;
+        self.api_key = None;
+        Ok(())
     }
 
     /// The API this turn speaks.
@@ -542,6 +579,8 @@ pub struct ModelConfig {
     pub id: Option<String>,
     /// "anthropic" or "openai" when `id` is a cloud model.
     pub provider: Option<String>,
+    /// Peer machine hosting this local model across the tailnet.
+    pub host: Option<String>,
     pub context: Option<u64>,
     pub effort: Option<ThinkingEffort>,
 }
@@ -664,5 +703,24 @@ mod tests {
         o.use_cloud(CloudProvider::OpenAi, "gpt-6.1-terra");
         o.apply_thinking_effort(Some(ThinkingEffort::Medium));
         assert_eq!(o.request_params["effort"], serde_json::json!("medium"));
+    }
+
+    #[test]
+    fn peer_model_clears_api_key_and_local_or_cloud_clears_model_host() {
+        let mut o = Options::new("http://127.0.0.1:8737/v1", "gemma-4-12b");
+        o.api_key = Some("secret-local".into());
+        o.use_peer_model("sekka-5090", "gemma-4-31b");
+        assert_eq!(o.model_host.as_deref(), Some("sekka-5090"));
+        assert_eq!(o.model, "gemma-4-31b");
+        assert!(o.api_key.is_none());
+        assert!(o.provider.is_none());
+        assert!(o.resolve_model_host().is_err());
+
+        o.use_cloud(CloudProvider::OpenAi, "gpt-6.2-sol");
+        assert!(o.model_host.is_none());
+
+        o.use_peer_model("sekka-5090", "gemma-4-31b");
+        o.use_local("gemma-4-12b");
+        assert!(o.model_host.is_none());
     }
 }

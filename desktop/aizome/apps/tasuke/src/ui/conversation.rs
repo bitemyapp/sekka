@@ -313,6 +313,10 @@ fn model_line(app: &Tasuke) -> Element<Msg> {
         ModelState::NoAccount(p) => {
             format!("{name} needs your {} account, which isn't connected. Models connects it.", p.company())
         }
+        ModelState::Peer => match app.models.peer_host.as_deref() {
+            Some(host) => format!("{name} runs on {host}'s GPU over your tailnet. Files and tools stay on this computer."),
+            None => format!("{name} runs on a peer GPU over your tailnet. Files and tools stay on this computer."),
+        },
     };
     row![icon(glyph).size(13.0).role(role), text(words).size(12.0).role(Role::Text3)].spacing(6.0).into()
 }
@@ -438,6 +442,7 @@ pub(crate) fn state_glyph(s: ModelState) -> (Icon, Role) {
         ModelState::Failed => (Icon::CircleX, Role::Danger),
         ModelState::Cloud(_) => (Icon::Cloud, Role::Accent),
         ModelState::NoAccount(_) => (Icon::CircleAlert, Role::Warning),
+        ModelState::Peer => (Icon::Server, Role::Accent),
     }
 }
 
@@ -577,7 +582,7 @@ fn item_view(app: &Tasuke, c: &Conversation, index: usize, answer: &Look<'_, Msg
                 icon_button(Icon::Copy).on_press(Msg::Copy(a.text.clone())).tooltip("Copy the answer as Markdown");
             let footer = match &a.model {
                 Some(choice) => {
-                    let brand = super::brand_icons::Brand::from_provider(choice.provider());
+                    let brand = super::brand_icons::Brand::from_choice(Some(choice));
                     row![
                         row![
                             super::brand_icons::brand_icon_inline(brand, 12.0, false),

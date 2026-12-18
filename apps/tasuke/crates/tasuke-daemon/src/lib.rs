@@ -13,6 +13,7 @@ pub mod chime;
 pub mod client;
 pub mod fleet;
 pub mod kokoro;
+pub mod model_proxy;
 pub mod pocket;
 pub mod protocol;
 pub mod remote;

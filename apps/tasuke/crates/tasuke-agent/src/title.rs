@@ -105,6 +105,9 @@ pub fn generate_title(options: &Options, user_prompt: &str, assistant_reply: Opt
         HarnessKind::Native => {
             let mut opts = options.clone();
             opts.resolve_key();
+            if opts.resolve_model_host().is_err() {
+                return None;
+            }
             if opts.auth_error.is_some() {
                 return None;
             }

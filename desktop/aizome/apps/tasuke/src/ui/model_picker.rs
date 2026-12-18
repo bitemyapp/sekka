@@ -12,8 +12,7 @@ use tasuke_models::ThinkingEffort;
 
 pub(super) fn trigger(app: &Tasuke) -> Element<Msg> {
     let current = app.models.current_choice();
-    let provider = current.as_ref().and_then(ModelChoice::provider);
-    let brand = Brand::from_provider(provider);
+    let brand = Brand::from_choice(current.as_ref());
 
     let raw_name = if app.chip.name.is_empty() { "Choose model" } else { &app.chip.name };
     let effort = current.as_ref().and_then(|c| app.models.effective_effort(c));
@@ -23,15 +22,20 @@ pub(super) fn trigger(app: &Tasuke) -> Element<Msg> {
     let label = match (current.as_ref(), effort) {
         (Some(ModelChoice::Local(_)), Some(ThinkingEffort::Off)) => format!("{short} · Off ▾"),
         (Some(ModelChoice::Local(_)), _) => format!("{short} ▾"),
+        (Some(ModelChoice::Peer { host, .. }), Some(ThinkingEffort::Off)) => format!("{short} @ {host} · Off ▾"),
+        (Some(ModelChoice::Peer { host, .. }), _) => format!("{short} @ {host} ▾"),
         (Some(_), Some(e)) => format!("{short} · {} ▾", e.label()),
         _ => format!("{short} ▾"),
     };
 
-    let mut detail = format!("{clean_name} · {}", app.chip.state.words());
+    let mut detail = match current.as_ref() {
+        Some(ModelChoice::Peer { host, .. }) => format!("{clean_name} · on {host}'s GPU"),
+        _ => format!("{clean_name} · {}", app.chip.state.words()),
+    };
     if let Some(e) = effort {
         let words = match (current.as_ref(), e) {
-            (Some(ModelChoice::Local(_)), ThinkingEffort::Off) => "Thinking Off",
-            (Some(ModelChoice::Local(_)), _) => "Thinking On",
+            (Some(ModelChoice::Local(_) | ModelChoice::Peer { .. }), ThinkingEffort::Off) => "Thinking Off",
+            (Some(ModelChoice::Local(_) | ModelChoice::Peer { .. }), _) => "Thinking On",
             _ => e.label(),
         };
         detail.push_str(&format!(" · {words}"));
@@ -66,13 +70,20 @@ pub(super) fn panel(app: &Tasuke, picker: &ModelPicker) -> Element<Msg> {
     let choices = models.picker_rows_for(picker.provider, &picker.query);
     let height = if picker.error.is_some() { 224.0 } else { 268.0 };
 
-    // Left rail: company icons.
-    let mut rail_items: Vec<Element<Msg>> = Vec::with_capacity(PickerProvider::ALL.len());
-    for &pp in &PickerProvider::ALL {
+    // Left rail: company / fleet icons.
+    let visible = models.visible_picker_providers();
+    let mut rail_items: Vec<Element<Msg>> = Vec::with_capacity(visible.len());
+    for &pp in &visible {
         let active_tab = !searching && picker.provider == pp;
-        let connected = pp.cloud().is_none_or(|p| models.account(p).connected());
-        let brand = Brand::from_provider(pp.cloud());
-        let tip = if pp.cloud().is_some() && !connected {
+        let connected = match pp {
+            PickerProvider::Local => true,
+            PickerProvider::Fleet => !models.peer_models.is_empty(),
+            other => other.cloud().is_none_or(|p| models.account(p).connected()),
+        };
+        let brand = Brand::from_picker(pp);
+        let tip = if pp == PickerProvider::Fleet && !connected {
+            "Fleet GPUs · No peers sharing".to_owned()
+        } else if pp.cloud().is_some() && !connected {
             format!("{} · Not connected", pp.label())
         } else {
             pp.label().to_owned()
@@ -118,7 +129,9 @@ pub(super) fn panel(app: &Tasuke, picker: &ModelPicker) -> Element<Msg> {
         let (checked, detail) = match &item.action {
             PickerAction::Choose(choice) => {
                 let selected = models.is_row_selected(current.as_ref(), choice);
-                let detail = if choice.provider().is_none() && selected {
+                let detail = if let Some(d) = item.detail.as_deref() {
+                    d
+                } else if matches!(choice, ModelChoice::Local(_)) && selected {
                     app.chip.state.words()
                 } else {
                     ""
@@ -133,7 +146,7 @@ pub(super) fn panel(app: &Tasuke, picker: &ModelPicker) -> Element<Msg> {
 
         let mut line_items: Vec<Element<Msg>> = Vec::new();
         if searching {
-            line_items.push(brand_icon(Brand::from_provider(item.provider.cloud()), 14.0, false));
+            line_items.push(brand_icon(Brand::from_picker(item.provider), 14.0, false));
         } else if matches!(item.action, PickerAction::Downloads) {
             line_items.push(icon(Icon::Download).size(14.0).role(ink(Role::Text2)).into());
         } else if matches!(item.action, PickerAction::Connect(_)) {

@@ -32,7 +32,7 @@ usage: tasuke COMMAND [options]
   models [--json]                      the catalog, with fit and download state
   download ID                          download a model (progress on stderr)
   remove ID                            delete a downloaded model
-  use ID                               make it Tasuke's model
+  use ID | HOST/ID [--host HOST]       make it Tasuke's model (local or on a peer GPU)
   use anthropic/ID | openai/ID | google/ID
                                        use a cloud model through your own account
   account [list] [--json]              the Claude, OpenAI and Google accounts connected
@@ -51,7 +51,8 @@ usage: tasuke COMMAND [options]
   server exec                          become the model server (the unit runs this)
   daemon start|stop|restart|run|status|watch
                                        manage or inspect the background agent daemon
-  machines [list|status|run]           discover peer machines and run remote tools
+  machines [list|status|models|share-models|run]
+                                       discover peers, share local models, and run remote tools
   mcp-serve [options]                  serve Tasuke-unique tools over stdio MCP for wrapper harnesses
   sessions [list] [--json]             list saved conversations (with IDs and projects)
   hud [open|close|status]              open, close, or check the click-through Jarvis HUD

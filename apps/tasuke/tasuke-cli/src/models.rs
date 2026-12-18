@@ -54,13 +54,31 @@ pub fn run(command: &str, words: Vec<String>) -> Result {
             models(json)
         }
         "download" | "remove" | "use" => {
+            let host = if command == "use" { args.value("--host").map_err(usage)? } else { None };
             let id = args.positional().ok_or_else(|| usage("which model? (tasuke models lists them)"))?;
             args.finish().map_err(usage)?;
             let ctx = Context::load()?;
-            if command == "use"
-                && let Some(r) = tasuke_models::CloudModelRef::parse(&id)
-            {
-                return use_cloud(&ctx, &r);
+            if command == "use" {
+                if let Some(h) = host {
+                    return use_peer(&ctx, &h, &id);
+                }
+                if let Some(rest) = id.strip_prefix("peer/")
+                    && let Some((h, model_id)) = rest.split_once('/')
+                    && !h.trim().is_empty()
+                    && !model_id.trim().is_empty()
+                {
+                    return use_peer(&ctx, h.trim(), model_id.trim());
+                }
+                if let Some(r) = tasuke_models::CloudModelRef::parse(&id) {
+                    return use_cloud(&ctx, &r);
+                }
+                if let Some((prefix, model_id)) = id.split_once('/')
+                    && !prefix.trim().is_empty()
+                    && !model_id.trim().is_empty()
+                    && tasuke_models::CloudProvider::parse(prefix.trim()).is_none()
+                {
+                    return use_peer(&ctx, prefix.trim(), model_id.trim());
+                }
             }
             let entry = ctx.entry(&id)?;
             match command {
@@ -541,6 +559,7 @@ fn use_model(ctx: &Context, entry: &Entry) -> Result {
     let mut config = ctx.config.clone();
     config.model.id = Some(entry.id.clone());
     config.model.provider = None;
+    config.model.host = None;
     config.save(&ctx.paths).map_err(failed)?;
     eprintln!("Tasuke now uses {} ({}).", entry.name, entry.id);
     let hw = Hardware::detect();
@@ -572,6 +591,7 @@ fn use_cloud(ctx: &Context, r: &tasuke_models::CloudModelRef) -> Result {
     let mut config = ctx.config.clone();
     config.model.id = Some(ModelId::new(r.id.clone()));
     config.model.provider = Some(r.provider);
+    config.model.host = None;
     config.save(&ctx.paths).map_err(failed)?;
     eprintln!("Tasuke now uses {} ({}), in {company}'s cloud.", name.as_deref().unwrap_or(&r.id), r.key());
     eprintln!("What Tasuke sees in a conversation is sent to {company}; tasuke use ID goes back to a local model.");
@@ -594,6 +614,32 @@ fn use_cloud(ctx: &Context, r: &tasuke_models::CloudModelRef) -> Result {
         } else {
             eprintln!("No {company} account is connected yet: tasuke account add {}", r.provider.as_str());
         }
+    }
+    Ok(())
+}
+
+/// Make a peer-hosted local model Tasuke's model; inference runs on `host`'s
+/// GPU across the tailnet while files, tools, and memory stay local.
+fn use_peer(ctx: &Context, host: &str, id: &str) -> Result {
+    let mut config = ctx.config.clone();
+    config.model.id = Some(ModelId::new(id));
+    config.model.provider = None;
+    config.model.host = Some(host.to_owned());
+    config.save(&ctx.paths).map_err(failed)?;
+    let display = ctx.catalog.get(&ModelId::new(id)).map(|e| e.name.as_str()).unwrap_or(id);
+    eprintln!("Tasuke now uses {display} ({id}) on {host}'s GPU over the tailnet.");
+    eprintln!("Files, tools, and memory stay on this computer.");
+    let client = tasuke_daemon::Fleet::from_paths(&ctx.paths)
+        .resolve(host)
+        .with_timeout(Duration::from_secs(2));
+    match client.status() {
+        Ok(status) => match status.capabilities.as_ref().and_then(|c| c.shared_models_port) {
+            Some(_) => {}
+            None => eprintln!(
+                "Note: {host} isn't sharing local models yet. Run `tasuke machines share-models on` on {host}."
+            ),
+        },
+        Err(e) => eprintln!("Note: couldn't reach {host} right now ({e})."),
     }
     Ok(())
 }

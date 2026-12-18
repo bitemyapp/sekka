@@ -32,6 +32,7 @@ fn antigravity_path() -> &'static BezPath {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Brand {
     Local,
+    Fleet,
     OpenAi,
     Anthropic,
     Google,
@@ -47,15 +48,34 @@ impl Brand {
             Some(CloudProvider::Google) => Self::Google,
         }
     }
+
+    pub fn from_choice(choice: Option<&crate::app::ModelChoice>) -> Self {
+        match choice {
+            Some(crate::app::ModelChoice::Peer { .. }) => Self::Fleet,
+            Some(crate::app::ModelChoice::Cloud(r)) => Self::from_provider(Some(r.provider)),
+            Some(crate::app::ModelChoice::Local(_)) | None => Self::Local,
+        }
+    }
+
+    pub fn from_picker(pp: crate::app::PickerProvider) -> Self {
+        match pp {
+            crate::app::PickerProvider::Local => Self::Local,
+            crate::app::PickerProvider::Fleet => Self::Fleet,
+            other => Self::from_provider(other.cloud()),
+        }
+    }
 }
 
 pub(crate) fn brand_icon(brand: Brand, size: f64, dimmed: bool) -> Element<Msg> {
     if brand == Brand::Local {
         return icon(Icon::Cpu).size(size).role(if dimmed { Role::Text3 } else { Role::Text2 }).into();
     }
+    if brand == Brand::Fleet {
+        return icon(Icon::Server).size(size).role(if dimmed { Role::Text3 } else { Role::Accent }).into();
+    }
     let alpha = if dimmed { 0.78 } else { 1.0 };
     canvas((brand, dimmed), move |canvas, rect, &(brand, _dimmed), theme| match brand {
-        Brand::Local => {}
+        Brand::Local | Brand::Fleet => {}
         Brand::OpenAi => draw_openai(canvas, rect, theme.text().with_alpha(alpha)),
         Brand::Anthropic => draw_anthropic(canvas, rect, alpha),
         Brand::Google => draw_antigravity(canvas, rect, alpha),
@@ -72,11 +92,14 @@ pub(crate) fn brand_icon_inline(brand: Brand, size: f64, on_selection: bool) -> 
     if brand == Brand::Local {
         return icon(Icon::Cpu).size(size).role(if on_selection { Role::OnSelection } else { Role::Text3 }).into();
     }
+    if brand == Brand::Fleet {
+        return icon(Icon::Server).size(size).role(if on_selection { Role::OnSelection } else { Role::Accent }).into();
+    }
     canvas((brand, on_selection), move |canvas, rect, &(brand, on_selection), theme| {
         if on_selection {
             let fg = theme.role(Role::OnSelection);
             match brand {
-                Brand::Local => {}
+                Brand::Local | Brand::Fleet => {}
                 Brand::OpenAi => draw_openai(canvas, rect, fg),
                 Brand::Anthropic => {
                     let fitted = fit_path(claude_path(), rect, 0.08);
@@ -90,7 +113,7 @@ pub(crate) fn brand_icon_inline(brand: Brand, size: f64, on_selection: bool) -> 
             }
         } else {
             match brand {
-                Brand::Local => {}
+                Brand::Local | Brand::Fleet => {}
                 Brand::OpenAi => draw_openai(canvas, rect, theme.role(Role::Text2)),
                 Brand::Anthropic => draw_anthropic(canvas, rect, 0.92),
                 Brand::Google => draw_antigravity(canvas, rect, 0.95),

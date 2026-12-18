@@ -56,6 +56,8 @@ pub struct TurnOverrides {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub provider: Option<CloudProvider>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub model_host: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub base_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub api_key: Option<String>,
@@ -279,6 +281,10 @@ pub struct NodeCapabilities {
     pub hardware: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub projects: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared_models_port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shared_models: Vec<tasuke_models::SharedModelInfo>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -498,6 +504,8 @@ mod tests {
                 remote_tools: true,
                 hardware: Some("RTX 5090 32 GB · 64 GB RAM".into()),
                 projects: vec!["sekka".into()],
+                shared_models_port: None,
+                shared_models: Vec::new(),
             }),
         };
         let raw_st = serde_json::to_string(&status).unwrap();

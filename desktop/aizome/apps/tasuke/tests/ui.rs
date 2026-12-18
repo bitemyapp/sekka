@@ -3092,6 +3092,8 @@ fn usage_page_renders_probed_cli_details_and_switches_fleet_machines() {
         error: None,
         sessions: vec![],
         subscribed: false,
+        shared_models_port: None,
+        shared_models: vec![],
     });
 
     h.program_mut().models.rate_limits.upsert(RateLimitSnapshot {
@@ -3187,6 +3189,68 @@ fn usage_page_renders_probed_cli_details_and_switches_fleet_machines() {
     // Local rate_limits store must remain untouched by the remote machine's snapshot.
     assert_eq!(h.program().models.rate_limits.snapshots.len(), 1);
     assert_eq!(h.program().models.rate_limits.snapshots[0].provider, CloudProvider::Google);
+}
+
+#[test]
+fn fleet_shared_models_appear_in_picker_and_machines_page_and_survive_local_poll() {
+    use tasuke_models::{Health, ModelId, SharedModelInfo};
+    use tasuke_window::app::{MachinesSnapshot, ModelChoice, ModelState, Msg, Page};
+    use tasuke_window::server::Polled;
+
+    let app = Tasuke::fixture("machines").expect("machines fixture");
+    let mut h = harness_from(app);
+    let w = h.window();
+
+    let mut machines = h.program().machines.machines.clone();
+    let gpu = machines.iter_mut().find(|m| m.name == "sekka-5090").expect("sekka-5090");
+    gpu.shared_models_port = Some(8738);
+    gpu.shared_models = vec![SharedModelInfo {
+        id: "gemma-4-31b".into(),
+        name: "Gemma 4 31B".into(),
+        context: Some(32768),
+        vision: true,
+        loaded: true,
+    }];
+    h.send(Msg::MachinesLoaded(Ok(MachinesSnapshot {
+        machines,
+        local_remote_enabled: true,
+        local_port: 8739,
+        local_share_models: false,
+        local_models_port: 8738,
+    })));
+
+    // Machines page shows the share-models toggle and the peer's shared model chip.
+    let share_btn = h.find_id(w, "machines-share-models").expect("expected local share-models toggle");
+    h.click(w, share_btn.center());
+    assert!(h.program().machines.local_share_models);
+
+    let chip_id = "machine-model-sekka-5090-gemma-4-31b";
+    let chip_rect = h.find_id(w, chip_id).expect("expected shared model chip on sekka-5090");
+    h.click(w, chip_rect.center());
+    assert_eq!(
+        h.program().models.current_choice(),
+        Some(ModelChoice::Peer { host: "sekka-5090".into(), id: ModelId::new("gemma-4-31b") })
+    );
+    assert_eq!(h.program().chip.state, ModelState::Peer);
+
+    // Local llama-server polling must never clobber ModelState::Peer.
+    h.send(Msg::Polled(Box::new(Polled {
+        health: Health::Down { reason: "stopped".into() },
+        models: Vec::new(),
+        unit: None,
+    })));
+    assert_eq!(h.program().chip.state, ModelState::Peer);
+
+    // Model picker shows Fleet rail icon and searches by peer host name.
+    h.send(Msg::NewConversation);
+    let Page::Conversation(id) = h.program().page else { panic!("expected conversation") };
+    let _ = id;
+    h.send(Msg::ModelPickerOpen);
+    assert!(h.find_id(w, "model-provider-fleet").is_some(), "expected Fleet tab in model picker rail");
+    h.send(Msg::ModelPickerQuery("5090".into()));
+    let texts = h.texts(w);
+    assert!(texts.iter().any(|t| t == "Gemma 4 31B"), "{texts:?}");
+    assert!(texts.iter().any(|t| t.contains("sekka-5090")), "{texts:?}");
 }
 
 fn harness_from(app: Tasuke) -> Harness<Tasuke> {

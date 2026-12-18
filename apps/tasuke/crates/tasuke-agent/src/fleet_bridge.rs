@@ -31,6 +31,10 @@ pub struct FleetMachineSummary {
     pub hardware: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub projects: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared_models_port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shared_models: Vec<tasuke_models::SharedModelInfo>,
     pub active_turns: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
@@ -93,6 +97,10 @@ pub struct FleetSessionDetail {
 /// and dispatch autonomous turns onto peer daemons.
 pub trait FleetBridge: Send + Sync + std::fmt::Debug {
     fn list_machines(&self) -> Result<Vec<FleetMachineSummary>, String>;
+
+    fn resolve_shared_model_base_url(&self, machine: &str) -> Result<String, String> {
+        Err(format!("Peer model routing is not available for {machine:?}."))
+    }
 
     fn run_tool(
         &self,

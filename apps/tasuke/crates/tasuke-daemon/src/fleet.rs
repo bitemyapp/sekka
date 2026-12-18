@@ -235,6 +235,26 @@ impl Fleet {
         DaemonClient::machine(&format_machine_addr(trimmed, port))
     }
 
+    /// Resolve a peer machine's Gate-protected shared-model HTTP proxy URL
+    /// (`http://<addr>:<shared_models_port>/v1`) via its daemon `Status`.
+    pub fn resolve_shared_model_base_url(&self, target: &str) -> Result<String, String> {
+        let client = self.resolve(target).with_timeout(Duration::from_secs(3));
+        let addr = client
+            .machine_addr()
+            .ok_or_else(|| format!("could not resolve tailnet address for {target:?}"))?;
+        let status = client.status().map_err(|e| format!("connecting to {target}: {e}"))?;
+        let port = status
+            .capabilities
+            .as_ref()
+            .and_then(|c| c.shared_models_port)
+            .ok_or_else(|| {
+                format!(
+                    "{target} isn't sharing local models yet. Run `tasuke machines share-models on` on {target} and try again."
+                )
+            })?;
+        Ok(format!("http://{}/v1", replace_addr_port(addr, port)))
+    }
+
     fn discover_tailnet_peers(&self) -> io::Result<Vec<PeerNode>> {
         let Some(tailnet) = &self.tailnet else {
             return Err(io::Error::new(io::ErrorKind::NotFound, "tailscale command not found"));
@@ -266,6 +286,21 @@ fn format_ip_addr(ip: IpAddr, port: u16) -> String {
     match ip {
         IpAddr::V4(v4) => format!("{v4}:{port}"),
         IpAddr::V6(v6) => format!("[{v6}]:{port}"),
+    }
+}
+
+fn replace_addr_port(addr: &str, new_port: u16) -> String {
+    let trimmed = addr.trim();
+    if let Some((host, port)) = trimmed.rsplit_once(':')
+        && port.parse::<u16>().is_ok()
+        && (!host.contains(':') || (host.starts_with('[') && host.ends_with(']')))
+    {
+        return format!("{host}:{new_port}");
+    }
+    if trimmed.contains(':') && !trimmed.starts_with('[') {
+        format!("[{trimmed}]:{new_port}")
+    } else {
+        format!("{trimmed}:{new_port}")
     }
 }
 
@@ -325,11 +360,17 @@ impl FleetBridge for DaemonFleetBridge {
                     model,
                     hardware: caps.and_then(|c| c.hardware.clone()),
                     projects: caps.map(|c| c.projects.clone()).unwrap_or_default(),
+                    shared_models_port: caps.and_then(|c| c.shared_models_port),
+                    shared_models: caps.map(|c| c.shared_models.clone()).unwrap_or_default(),
                     active_turns: m.status.as_ref().map_or(0, |s| s.active_turns),
                     error: m.error,
                 }
             })
             .collect())
+    }
+
+    fn resolve_shared_model_base_url(&self, machine: &str) -> Result<String, String> {
+        self.fleet.resolve_shared_model_base_url(machine)
     }
 
     fn run_tool(
@@ -693,6 +734,8 @@ mod tests {
                 settings: RemoteSettings { enabled: true, ..RemoteSettings::default() },
                 tailnet: Arc::new(fake_remote_tailnet),
                 bind: Some(vec!["127.0.0.1:0".parse().unwrap()]),
+                bind_models: None,
+                models_upstream: None,
             }),
         };
         let daemon = DaemonHandle::start(cfg).unwrap();
@@ -754,7 +797,7 @@ mod tests {
             ],
         };
 
-        let settings = RemoteSettings { enabled: false, port: None, allow: Vec::new(), machines, tailscale: None };
+        let settings = RemoteSettings { enabled: false, port: None, share_models: false, models_port: None, allow: Vec::new(), machines, tailscale: None };
         let fleet = Fleet::with_tailnet(settings, Some(Arc::new(mock_tailnet)))
             .with_probe_timeout(Duration::from_millis(500));
 
@@ -906,6 +949,8 @@ mod tests {
                 settings: RemoteSettings { enabled: true, ..RemoteSettings::default() },
                 tailnet: Arc::new(make_tailnet()),
                 bind: Some(vec!["127.0.0.1:0".parse().unwrap()]),
+                bind_models: None,
+                models_upstream: None,
             }),
         };
         let daemon_b = DaemonHandle::start(cfg_b).unwrap();
@@ -937,6 +982,8 @@ mod tests {
                 settings: RemoteSettings { enabled: true, ..RemoteSettings::default() },
                 tailnet: Arc::new(make_tailnet()),
                 bind: Some(vec!["127.0.0.1:0".parse().unwrap()]),
+                bind_models: None,
+                models_upstream: None,
             }),
         };
         let daemon_c = DaemonHandle::start(cfg_c).unwrap();
@@ -985,7 +1032,7 @@ mod tests {
         machines.insert("mini8600".into(), addr_b.to_string());
         machines.insert("sekka-5090".into(), addr_c.to_string());
         let fleet_a = Fleet::with_tailnet(
-            RemoteSettings { enabled: false, port: None, allow: Vec::new(), machines, tailscale: None },
+            RemoteSettings { enabled: false, port: None, share_models: false, models_port: None, allow: Vec::new(), machines, tailscale: None },
             None,
         )
         .with_probe_timeout(Duration::from_secs(2));

@@ -1637,6 +1637,20 @@ fn execute_list_machines(o: &Options) -> Outcome {
                 if !m.projects.is_empty() {
                     parts.push(format!("projects={}", m.projects.join(",")));
                 }
+                if !m.shared_models.is_empty() {
+                    let shared: Vec<String> = m
+                        .shared_models
+                        .iter()
+                        .map(|sm| {
+                            if sm.loaded {
+                                format!("{}(loaded)", sm.id)
+                            } else {
+                                sm.id.clone()
+                            }
+                        })
+                        .collect();
+                    parts.push(format!("shared_models={}", shared.join(",")));
+                }
                 if m.reachable {
                     parts.push(format!("active_turns={}", m.active_turns));
                 }

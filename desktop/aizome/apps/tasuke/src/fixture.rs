@@ -687,6 +687,8 @@ pub fn remote_machines() -> Vec<crate::app::MachineEntry> {
                 },
             ],
             subscribed: true,
+            shared_models_port: None,
+            shared_models: Vec::new(),
         },
         MachineEntry {
             name: "sekka-mini8600".into(),
@@ -706,6 +708,8 @@ pub fn remote_machines() -> Vec<crate::app::MachineEntry> {
             error: None,
             sessions: Vec::new(),
             subscribed: true,
+            shared_models_port: None,
+            shared_models: Vec::new(),
         },
         MachineEntry {
             name: "work-laptop".into(),
@@ -725,6 +729,8 @@ pub fn remote_machines() -> Vec<crate::app::MachineEntry> {
             error: None,
             sessions: Vec::new(),
             subscribed: false,
+            shared_models_port: None,
+            shared_models: Vec::new(),
         },
     ]
 }

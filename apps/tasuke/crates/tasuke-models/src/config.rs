@@ -165,15 +165,31 @@ impl ThinkingEffort {
     }
 }
 
+/// A local model served by a peer machine across the tailnet.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct SharedModelInfo {
+    pub id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<u64>,
+    #[serde(default)]
+    pub vision: bool,
+    #[serde(default)]
+    pub loaded: bool,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ModelConfig {
     /// The model the assistant uses (`tasuke use ID`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<ModelId>,
     /// Set when `id` is a cloud model: whose. Absent, it's a catalog model
-    /// run here.
+    /// run here (or on `host` across the tailnet).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider: Option<crate::cloud::CloudProvider>,
+    /// Peer machine hosting this local model across the tailnet (e.g. "sekka-5090").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
     /// Override the catalog's default context.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context: Option<ContextTokens>,

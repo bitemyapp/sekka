@@ -12,11 +12,14 @@ use crate::ids::{CallId, MarkId, NoteId, Tokens, TurnNumber};
 pub enum Event {
     TurnStarted {
         turn: TurnNumber,
-        /// The route requested for this turn. Older session logs lack both fields.
+        /// The route requested for this turn. Older session logs lack these fields.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         provider: Option<tasuke_models::CloudProvider>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         model: Option<String>,
+        /// Peer machine hosting a local model across the tailnet, if any.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host: Option<String>,
     },
     /// The model's thinking, as it streams (not every model has any).
     ReasoningDelta {
@@ -736,6 +739,7 @@ mod tests {
                 turn: TurnNumber(1),
                 provider: Some(tasuke_models::CloudProvider::Google),
                 model: Some("gemini".into()),
+                host: None,
             },
             Event::ToolCall {
                 id: CallId::new("c1"),

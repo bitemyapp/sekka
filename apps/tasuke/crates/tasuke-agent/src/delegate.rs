@@ -30,13 +30,24 @@ use crate::tools::Outcome;
 
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
 
+/// Parsed delegation target (`local/<id>`, `<cloud>/<id>`, or `peer/<host>/<id>`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum DelegationTarget {
+    Local(String),
+    Cloud(CloudProvider, String),
+    Peer { host: String, model: String },
+}
+
 /// Parse a delegation target like `"anthropic/claude-opus-5-5"`,
 /// `"google/gemini-4-neon-high"`, `"openai/gpt-6.2-sol"`, `"local/gemma-4-26b"`,
-/// or a bare local model id `"gemma-4-26b"`.
-pub(crate) fn parse_target(raw: &str) -> Result<(Option<CloudProvider>, String), String> {
+/// `"peer/sekka-5090/gemma-4-31b"`, or a bare local model id `"gemma-4-26b"`.
+pub(crate) fn parse_target(raw: &str) -> Result<DelegationTarget, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return Err("target must not be empty (expected e.g. `anthropic/<id>`, `google/<id>`, `openai/<id>`, or `local/<id>`)".into());
+        return Err(
+            "target must not be empty (expected e.g. `anthropic/<id>`, `google/<id>`, `openai/<id>`, `local/<id>`, or `peer/<host>/<id>`)"
+                .into(),
+        );
     }
     if let Some((prefix, rest)) = trimmed.split_once('/') {
         let model = rest.trim();
@@ -45,23 +56,34 @@ pub(crate) fn parse_target(raw: &str) -> Result<(Option<CloudProvider>, String),
         }
         let lower = prefix.trim().to_ascii_lowercase();
         if lower == "local" {
-            return Ok((None, model.to_owned()));
+            return Ok(DelegationTarget::Local(model.to_owned()));
+        }
+        if lower == "peer" {
+            let Some((host, peer_model)) = model.split_once('/') else {
+                return Err("peer target must use `peer/<host>/<model_id>`".into());
+            };
+            let host = host.trim();
+            let peer_model = peer_model.trim();
+            if host.is_empty() || peer_model.is_empty() {
+                return Err("peer target must use `peer/<host>/<model_id>`".into());
+            }
+            return Ok(DelegationTarget::Peer { host: host.to_owned(), model: peer_model.to_owned() });
         }
         if let Some(p) = CloudProvider::parse(&lower) {
-            return Ok((Some(p), model.to_owned()));
+            return Ok(DelegationTarget::Cloud(p, model.to_owned()));
         }
         return Err(format!(
-            "unknown provider prefix {prefix:?}; use `anthropic/`, `openai/`, `google/`, or `local/`"
+            "unknown provider prefix {prefix:?}; use `anthropic/`, `openai/`, `google/`, `local/`, or `peer/<host>/`"
         ));
     }
-    Ok((None, trimmed.to_owned()))
+    Ok(DelegationTarget::Local(trimmed.to_owned()))
 }
 
 /// True when `target` explicitly targets a different cloud provider than the
 /// current turn (used to gate unasked cross-provider jumps in Manual mode).
 pub(crate) fn is_cross_provider(parent: &Options, target: &str) -> bool {
     match parse_target(target) {
-        Ok((Some(p), _)) => parent.provider != Some(p),
+        Ok(DelegationTarget::Cloud(p, _)) => parent.provider != Some(p),
         _ => false,
     }
 }
@@ -112,6 +134,26 @@ pub(crate) fn execute_list_agents(o: &Options) -> Outcome {
         lines.push("Local models: none downloaded".into());
     } else {
         lines.push(format!("Local models: {}", local_ids.join(", ")));
+    }
+
+    // Fleet-shared peer GPU models
+    if let Some(fleet) = &o.fleet
+        && let Ok(machines) = fleet.list_machines()
+    {
+        for m in machines {
+            if !m.reachable || m.shared_models_port.is_none() || m.shared_models.is_empty() {
+                continue;
+            }
+            let items: Vec<String> = m
+                .shared_models
+                .iter()
+                .map(|sm| {
+                    let state = if sm.loaded { ", loaded" } else { "" };
+                    format!("peer/{}/{} ({}{state})", m.name, sm.id, sm.name)
+                })
+                .collect();
+            lines.push(format!("Fleet GPUs ({}): {}", m.name, items.join(", ")));
+        }
     }
 
     // Anthropic
@@ -362,7 +404,7 @@ pub(crate) fn execute_delegate_task(
         ));
     }
 
-    let (provider, model_id) = match parse_target(target) {
+    let target_kind = match parse_target(target) {
         Ok(v) => v,
         Err(e) => return Outcome::text(ToolOutput::failed(e)),
     };
@@ -372,19 +414,21 @@ pub(crate) fn execute_delegate_task(
 
     // Verify target availability before spawning — never silently switch providers.
     let mut child_opts = Options::from_config();
-    match provider {
-        None => {
+    match &target_kind {
+        DelegationTarget::Local(model_id) => {
             let store = Store::from_paths(&paths);
             let port_str = Config::load(&paths)
                 .ok()
                 .map(|c| c.server.port.to_string())
                 .unwrap_or_else(|| DEFAULT_PORT.to_string());
             let default_local_url = format!("http://127.0.0.1:{port_str}/v1");
-            let using_custom_local_server = o.provider.is_none() && !o.base_url.is_empty() && o.base_url != default_local_url;
+            let using_custom_local_server =
+                o.provider.is_none() && o.model_host.is_none() && !o.base_url.is_empty() && o.base_url != default_local_url;
             if using_custom_local_server {
                 child_opts.base_url = o.base_url.clone();
                 child_opts.api_key = o.api_key.clone();
                 child_opts.provider = None;
+                child_opts.model_host = None;
                 child_opts.model = model_id.clone();
             } else {
                 let model_key = tasuke_models::ModelId::new(model_id.clone());
@@ -395,11 +439,26 @@ pub(crate) fn execute_delegate_task(
                         "Local model `local/{model_id}` is not downloaded. Call `list_agents` to see available targets."
                     )));
                 }
-                child_opts.use_local(&model_id);
+                child_opts.use_local(model_id);
                 apply_catalog_local_options(&mut child_opts, &catalog);
             }
         }
-        Some(CloudProvider::Anthropic) => {
+        DelegationTarget::Peer { host, model } => {
+            let Some(fleet) = &o.fleet else {
+                return Outcome::text(ToolOutput::failed(format!(
+                    "Cannot delegate to `peer/{host}/{model}`: fleet routing is disabled in this turn."
+                )));
+            };
+            let base_url = match fleet.resolve_shared_model_base_url(host) {
+                Ok(u) => u,
+                Err(e) => return Outcome::text(ToolOutput::failed(e)),
+            };
+            child_opts.use_peer_model(host, model);
+            child_opts.base_url = base_url;
+            child_opts.api_key = None;
+            apply_catalog_local_options(&mut child_opts, &catalog);
+        }
+        DelegationTarget::Cloud(CloudProvider::Anthropic, model_id) => {
             let linked = cc_model::is_linked(&paths);
             let keyed = has_api_key(CloudProvider::Anthropic);
             let same_turn_override = o.provider == Some(CloudProvider::Anthropic)
@@ -422,7 +481,7 @@ pub(crate) fn execute_delegate_task(
                 }
             }
         }
-        Some(CloudProvider::OpenAi) => {
+        DelegationTarget::Cloud(CloudProvider::OpenAi, model_id) => {
             let sub = matches!(
                 chatgpt_model::status(&paths),
                 tasuke_models::ChatGptStatus::SignedIn { plan_usage: true, .. }
@@ -444,7 +503,7 @@ pub(crate) fn execute_delegate_task(
                 }
             }
         }
-        Some(CloudProvider::Google) => {
+        DelegationTarget::Cloud(CloudProvider::Google, model_id) => {
             if acp_model::find_binary().is_none() {
                 return Outcome::text(ToolOutput::failed(
                     "Google Antigravity CLI (`antigravity` or `agy`) is not installed. Call `list_agents` to see available targets.",
@@ -595,10 +654,11 @@ pub(crate) fn execute_delegate_task(
     handle.join();
 
     let worktree_note = worktree.map(WorktreeGuard::finish);
-    let display_target = match (provider, resolved_model.as_deref()) {
-        (Some(p), Some(rm)) => format!("{}/{}", p.as_str(), rm),
-        (Some(p), None) => format!("{}/{}", p.as_str(), model_id),
-        (None, _) => format!("local/{model_id}"),
+    let display_target = match (&target_kind, resolved_model.as_deref()) {
+        (DelegationTarget::Cloud(p, _), Some(rm)) => format!("{}/{}", p.as_str(), rm),
+        (DelegationTarget::Cloud(p, id), None) => format!("{}/{}", p.as_str(), id),
+        (DelegationTarget::Local(id), _) => format!("local/{id}"),
+        (DelegationTarget::Peer { host, model }, _) => format!("peer/{host}/{model}"),
     };
 
     let mut report = Vec::new();
@@ -631,12 +691,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parse_target_recognizes_cloud_local_and_rejects_invalid_prefixes() {
-        assert_eq!(parse_target("anthropic/claude-opus-5-5").unwrap(), (Some(CloudProvider::Anthropic), "claude-opus-5-5".into()));
-        assert_eq!(parse_target("google/gemini-4-neon-high").unwrap(), (Some(CloudProvider::Google), "gemini-4-neon-high".into()));
-        assert_eq!(parse_target("openai/gpt-6.2-sol").unwrap(), (Some(CloudProvider::OpenAi), "gpt-6.2-sol".into()));
-        assert_eq!(parse_target("local/gemma-4-26b").unwrap(), (None, "gemma-4-26b".into()));
-        assert_eq!(parse_target("gemma-4-26b").unwrap(), (None, "gemma-4-26b".into()));
+    fn parse_target_recognizes_cloud_local_peer_and_rejects_invalid_prefixes() {
+        assert_eq!(
+            parse_target("anthropic/claude-opus-5-5").unwrap(),
+            DelegationTarget::Cloud(CloudProvider::Anthropic, "claude-opus-5-5".into())
+        );
+        assert_eq!(
+            parse_target("google/gemini-4-neon-high").unwrap(),
+            DelegationTarget::Cloud(CloudProvider::Google, "gemini-4-neon-high".into())
+        );
+        assert_eq!(
+            parse_target("openai/gpt-6.2-sol").unwrap(),
+            DelegationTarget::Cloud(CloudProvider::OpenAi, "gpt-6.2-sol".into())
+        );
+        assert_eq!(parse_target("local/gemma-4-26b").unwrap(), DelegationTarget::Local("gemma-4-26b".into()));
+        assert_eq!(parse_target("gemma-4-26b").unwrap(), DelegationTarget::Local("gemma-4-26b".into()));
+        assert_eq!(
+            parse_target("peer/sekka-5090/gemma-4-31b").unwrap(),
+            DelegationTarget::Peer { host: "sekka-5090".into(), model: "gemma-4-31b".into() }
+        );
+        assert!(parse_target("peer/sekka-5090").is_err());
+        assert!(parse_target("peer//gemma-4-31b").is_err());
         assert!(parse_target("bogus/model").is_err());
         assert!(parse_target("anthropic/").is_err());
         assert!(parse_target("   ").is_err());

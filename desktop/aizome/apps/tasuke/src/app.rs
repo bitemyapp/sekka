@@ -166,6 +166,8 @@ pub struct MachineEntry {
     pub error: Option<String>,
     pub sessions: Vec<RemoteSessionItem>,
     pub subscribed: bool,
+    pub shared_models_port: Option<u16>,
+    pub shared_models: Vec<tasuke_models::SharedModelInfo>,
 }
 
 impl MachineEntry {
@@ -188,6 +190,8 @@ pub struct MachinesSnapshot {
     pub machines: Vec<MachineEntry>,
     pub local_remote_enabled: bool,
     pub local_port: u16,
+    pub local_share_models: bool,
+    pub local_models_port: u16,
 }
 
 /// Live fleet panel state rendered on [`Page::Machines`].
@@ -201,6 +205,8 @@ pub struct MachinesPanel {
     pub local_name: Option<String>,
     pub local_remote_enabled: bool,
     pub local_port: u16,
+    pub local_share_models: bool,
+    pub local_models_port: u16,
 }
 
 impl MachinesPanel {
@@ -411,6 +417,8 @@ pub enum ModelState {
     Cloud(CloudProvider),
     /// A cloud model whose account isn't connected (or was disconnected).
     NoAccount(CloudProvider),
+    /// A local model served by a peer GPU across the tailnet.
+    Peer,
 }
 
 impl ModelState {
@@ -426,6 +434,7 @@ impl ModelState {
             ModelState::Cloud(CloudProvider::OpenAi) => "in OpenAI's cloud",
             ModelState::Cloud(CloudProvider::Google) => "via Google Antigravity (ACP)",
             ModelState::NoAccount(_) => "account not connected",
+            ModelState::Peer => "on peer GPU",
         }
     }
 
@@ -573,8 +582,12 @@ pub struct Models {
     pub title_model: Option<ModelChoice>,
     /// Whether the Fast model popover on `Page::Models` is open.
     pub show_title_model_picker: bool,
-    /// The local model in use (none while a cloud model is).
+    /// The local model in use (or peer model id when `peer_host` is `Some`).
     pub in_use: Option<ModelId>,
+    /// Peer machine hosting `in_use` across the tailnet, if any.
+    pub peer_host: Option<String>,
+    /// Local models shared by reachable fleet peers `(host, model)`.
+    pub peer_models: Vec<(String, tasuke_models::SharedModelInfo)>,
     /// The cloud model in use, when it's one.
     pub cloud: Option<CloudModelRef>,
     pub accounts: Vec<(CloudProvider, Account)>,
@@ -1528,6 +1541,9 @@ pub enum Msg {
     // Machines / multi-machine fleet.
     MachinesRefresh,
     MachinesLoaded(Result<MachinesSnapshot, String>),
+    MachinesSetShareModels(bool),
+    MachinesShareModelsUpdated(Result<(bool, u16, String), String>),
+    UsePeerModel(String, ModelId),
     UsageTab(UsageTab),
     UsageRange(tasuke_models::UsageRange),
     UsageMachine(Option<String>),
@@ -1740,6 +1756,8 @@ impl Tasuke {
                 title_model: None,
                 show_title_model_picker: false,
                 in_use: None,
+                peer_host: None,
+                peer_models: Vec::new(),
                 cloud: None,
                 accounts: Vec::new(),
                 anthropic_models: Vec::new(),
@@ -3353,6 +3371,19 @@ impl Tasuke {
         self.select_model(ModelChoice::Cloud(r));
     }
 
+    pub(crate) fn sync_peer_models(&mut self) {
+        let mut next: Vec<(String, tasuke_models::SharedModelInfo)> = Vec::new();
+        for m in &self.machines.machines {
+            if !m.reachable || m.shared_models_port.is_none() {
+                continue;
+            }
+            for sm in &m.shared_models {
+                next.push((m.name.clone(), sm.clone()));
+            }
+        }
+        self.models.peer_models = next;
+    }
+
     /// The chip, after an account came or went.
     fn account_changed(&mut self) {
         if let Some(r) = &self.models.cloud {
@@ -4230,13 +4261,14 @@ impl Tasuke {
                     .conversations
                     .iter()
                     .any(|c| c.remote.is_none() && ((c.turn.is_some() && c.turn_model == current) || c.daemon_running));
-                // A cloud model's state is its account's, not the server's.
-                if self.models.cloud.is_none() {
+                // A cloud or peer-hosted model's state isn't the local llama-server's.
+                if self.models.cloud.is_none() && self.models.peer_host.is_none() {
                     self.chip.state = crate::server::chip_state(&p, in_use.as_ref(), installed, busy, self.chip.state);
                 }
                 let name = self.chip.name.clone();
+                let local_in_use = in_use.as_ref().filter(|_| self.models.peer_host.is_none());
                 self.models.server =
-                    crate::server::line(&p, in_use.as_ref().map(|id| (id, name.as_str())), self.models.idle_minutes);
+                    crate::server::line(&p, local_in_use.map(|id| (id, name.as_str())), self.models.idle_minutes);
             }
             #[cfg(feature = "live")]
             Msg::Loaded(l) => {
@@ -4981,7 +5013,7 @@ impl Tasuke {
             Msg::Remove(id) => match &self.backend {
                 Backend::Fixture => {
                     self.models.installs.insert(id.clone(), Install::Absent);
-                    if self.models.in_use.as_ref() == Some(&id) {
+                    if self.models.peer_host.is_none() && self.models.in_use.as_ref() == Some(&id) {
                         self.models.in_use = None;
                         self.chip.state = ModelState::Missing;
                     }
@@ -4996,7 +5028,7 @@ impl Tasuke {
             Msg::Removed(id, result) => match result {
                 Ok(()) => {
                     self.models.installs.insert(id.clone(), Install::Absent);
-                    if self.models.in_use.as_ref() == Some(&id) {
+                    if self.models.peer_host.is_none() && self.models.in_use.as_ref() == Some(&id) {
                         self.models.in_use = None;
                         self.chip.state = ModelState::Missing;
                     }
@@ -6320,7 +6352,10 @@ impl Tasuke {
                         self.machines.machines = snap.machines;
                         self.machines.local_remote_enabled = snap.local_remote_enabled;
                         self.machines.local_port = snap.local_port;
+                        self.machines.local_share_models = snap.local_share_models;
+                        self.machines.local_models_port = snap.local_models_port;
                         self.machines.error = None;
+                        self.sync_peer_models();
                         #[cfg(feature = "live")]
                         if matches!(self.backend, Backend::Live(_)) {
                             crate::live::sync_peer_subscriptions(self);
@@ -6330,6 +6365,39 @@ impl Tasuke {
                         self.machines.error = Some(e);
                     }
                 }
+            }
+            Msg::MachinesSetShareModels(enabled) => match &self.backend {
+                Backend::Fixture => {
+                    self.machines.local_share_models = enabled;
+                    if self.machines.local_models_port == 0 {
+                        self.machines.local_models_port = 8738;
+                    }
+                    self.machines.notice = Some(if enabled {
+                        format!("Sharing local models on tailnet :{}.", self.machines.local_models_port)
+                    } else {
+                        "Stopped sharing local models with tailnet peers.".to_owned()
+                    });
+                    self.machines.error = None;
+                }
+                #[cfg(feature = "live")]
+                Backend::Live(env) => {
+                    let paths = env.paths.clone();
+                    cx.spawn(move || Msg::MachinesShareModelsUpdated(crate::live::set_share_models(&paths, enabled)));
+                }
+            },
+            Msg::MachinesShareModelsUpdated(res) => match res {
+                Ok((enabled, port, msg)) => {
+                    self.machines.local_share_models = enabled;
+                    self.machines.local_models_port = port;
+                    self.machines.notice = Some(msg);
+                    self.machines.error = None;
+                }
+                Err(e) => {
+                    self.machines.error = Some(e);
+                }
+            },
+            Msg::UsePeerModel(host, id) => {
+                self.select_model(ModelChoice::Peer { host, id });
             }
             Msg::NewRemoteConversation(machine) => {
                 self.composer_panel = None;

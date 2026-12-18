@@ -143,6 +143,14 @@ struct Inner {
     state: Mutex<DaemonState>,
     /// Where the daemon listens across the tailnet, once it does.
     remote_addrs: Mutex<Vec<SocketAddr>>,
+    /// Where the Gate-protected shared-model HTTP proxy listens across the tailnet.
+    model_proxy_addrs: Mutex<Vec<SocketAddr>>,
+    /// Cached remote Gate once `remote_loop` binds, for dynamic `share_models` reloads.
+    remote_gate: Mutex<Option<Arc<Gate>>>,
+    /// Stop flag for the currently running model proxy accept loop, if any.
+    model_proxy_stop: Mutex<Option<Arc<AtomicBool>>>,
+    /// Upstream `llama-server` address override (tests); `None` uses `127.0.0.1:<server.port>`.
+    models_upstream: Mutex<Option<SocketAddr>>,
     /// Cached concise hardware summary for `DaemonStatus.capabilities`.
     hardware_summary: OnceLock<Option<String>>,
 }
@@ -178,6 +186,98 @@ impl Inner {
             p.reconfigure(next.tts);
         }
         sync_wake_monitor(self);
+        self.reload_model_proxy();
+    }
+
+    fn reload_model_proxy(self: &Arc<Self>) {
+        let gate = self.remote_gate.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let Some(gate) = gate else {
+            return;
+        };
+        let settings = RemoteSettings::load(&self.config.paths);
+        let running = self.model_proxy_stop.lock().unwrap_or_else(|e| e.into_inner()).is_some();
+        if settings.share_models && !running {
+            let upstream = *self.models_upstream.lock().unwrap_or_else(|e| e.into_inner());
+            if let Err(e) = start_model_proxy(self, &gate, &settings, None, upstream) {
+                log::warn!("tasuke-daemon: failed to start shared model proxy on reload: {e}");
+            }
+        } else if !settings.share_models && running {
+            stop_model_proxy(self);
+        }
+    }
+
+    fn shared_models_snapshot(&self, cfg: &ModelsConfig) -> (Option<u16>, Vec<tasuke_models::SharedModelInfo>) {
+        let addrs = self.model_proxy_addrs.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let Some(first) = addrs.first() else {
+            return (None, Vec::new());
+        };
+        let port = first.port();
+        let upstream = self
+            .models_upstream
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], cfg.server.port.0)));
+        let api_key = fs::read_to_string(self.config.paths.api_key_file()).ok();
+        let served = crate::model_proxy::probe_upstream_models(upstream, api_key.as_deref());
+        let loaded_ids: std::collections::HashSet<&str> = served
+            .iter()
+            .filter(|m| m.status == tasuke_models::ModelStatus::Loaded)
+            .map(|m| m.id.as_str())
+            .collect();
+
+        let catalog = Catalog::load_default();
+        let store = tasuke_models::Store::from_paths(&self.config.paths);
+        let mut out: Vec<tasuke_models::SharedModelInfo> = Vec::new();
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+        for entry in &catalog.models {
+            if store.complete(entry) {
+                let id = entry.id.0.clone();
+                let loaded = loaded_ids.contains(id.as_str());
+                seen.insert(id.clone());
+                out.push(tasuke_models::SharedModelInfo {
+                    id,
+                    name: entry.name.clone(),
+                    context: Some(u64::from(entry.context.default.0)),
+                    vision: entry.vision.is_some(),
+                    loaded,
+                });
+            }
+        }
+        if let Ok(entries) = fs::read_dir(store.root()) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.extension().and_then(|e| e.to_str()) == Some("gguf")
+                    && let Some(stem) = p.file_stem().and_then(|s| s.to_str())
+                    && seen.insert(stem.to_owned())
+                {
+                    let loaded = loaded_ids.contains(stem);
+                    out.push(tasuke_models::SharedModelInfo {
+                        id: stem.to_owned(),
+                        name: stem.to_owned(),
+                        context: None,
+                        vision: false,
+                        loaded,
+                    });
+                }
+            }
+        }
+        // Include models reported live by the upstream router even if they aren't
+        // stored in the default catalog/models directory (e.g. custom presets or tests).
+        for m in served {
+            if seen.insert(m.id.clone()) {
+                let entry = catalog.get(&ModelId::new(&m.id));
+                out.push(tasuke_models::SharedModelInfo {
+                    id: m.id.clone(),
+                    name: entry.map(|e| e.name.clone()).unwrap_or_else(|| m.id.clone()),
+                    context: entry.map(|e| u64::from(e.context.default.0)),
+                    vision: entry.is_some_and(|e| e.vision.is_some()),
+                    loaded: m.status == tasuke_models::ModelStatus::Loaded,
+                });
+            }
+        }
+        out.sort_by(|a, b| b.loaded.cmp(&a.loaded).then_with(|| a.id.cmp(&b.id)));
+        (Some(port), out)
     }
 
     fn play_chime(&self, kind: ChimeKind) {
@@ -339,6 +439,15 @@ impl Inner {
         }
         if let Some(url) = &overrides.base_url {
             o.base_url = url.clone();
+            o.model_host = None;
+        }
+        if overrides.provider.is_none()
+            && overrides.base_url.is_none()
+            && let Some(host) = overrides.model_host.as_deref().map(str::trim).filter(|s| !s.is_empty())
+        {
+            o.model_host = Some(host.to_owned());
+            o.provider = None;
+            o.api_key = None;
         }
         if let Some(key) = &overrides.api_key {
             o.api_key = Some(key.clone());
@@ -467,6 +576,10 @@ impl DaemonHandle {
             voice_turn_seq: AtomicU64::new(0),
             state: Mutex::new(DaemonState::default()),
             remote_addrs: Mutex::new(Vec::new()),
+            model_proxy_addrs: Mutex::new(Vec::new()),
+            remote_gate: Mutex::new(None),
+            model_proxy_stop: Mutex::new(None),
+            models_upstream: Mutex::new(None),
             hardware_summary: OnceLock::new(),
         });
 
@@ -538,6 +651,11 @@ impl DaemonHandle {
     /// The tailnet addresses the daemon listens on; empty until it does (or with `[remote]` off).
     pub fn remote_addrs(&self) -> Vec<SocketAddr> {
         self.inner.remote_addrs.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// The tailnet addresses the Gate-protected shared-model HTTP proxy listens on.
+    pub fn model_proxy_addrs(&self) -> Vec<SocketAddr> {
+        self.inner.model_proxy_addrs.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     pub fn vision_buffer(&self) -> Arc<VisionBuffer> {
@@ -656,6 +774,19 @@ fn remote_loop(remote: RemoteListen, inner: Arc<Inner>) {
         log::info!("tasuke-daemon listening on the tailnet at {a}");
     }
     *inner.remote_addrs.lock().unwrap_or_else(|e| e.into_inner()) = addrs;
+    *inner.remote_gate.lock().unwrap_or_else(|e| e.into_inner()) = Some(gate.clone());
+    *inner.models_upstream.lock().unwrap_or_else(|e| e.into_inner()) = remote.models_upstream;
+    if remote.settings.share_models || remote.bind_models.is_some() {
+        if let Err(e) = start_model_proxy(
+            &inner,
+            &gate,
+            &remote.settings,
+            remote.bind_models.as_deref(),
+            remote.models_upstream,
+        ) {
+            log::warn!("tasuke-daemon: failed to bind shared model proxy: {e}");
+        }
+    }
     while !inner.shutdown.load(Ordering::SeqCst) {
         let mut accepted = false;
         for listener in &listeners {
@@ -684,7 +815,61 @@ fn remote_loop(remote: RemoteListen, inner: Arc<Inner>) {
             thread::sleep(Duration::from_millis(25));
         }
     }
+    stop_model_proxy(&inner);
+    *inner.remote_gate.lock().unwrap_or_else(|e| e.into_inner()) = None;
     inner.remote_addrs.lock().unwrap_or_else(|e| e.into_inner()).clear();
+}
+
+fn start_model_proxy(
+    inner: &Arc<Inner>,
+    gate: &Arc<Gate>,
+    settings: &RemoteSettings,
+    bind_override: Option<&[SocketAddr]>,
+    upstream_override: Option<SocketAddr>,
+) -> io::Result<()> {
+    let addrs = match bind_override {
+        Some(list) => list.to_vec(),
+        None => gate.own_addresses().iter().map(|ip| SocketAddr::new(*ip, settings.models_port())).collect(),
+    };
+    let mut listeners = Vec::new();
+    for addr in addrs {
+        let l = TcpListener::bind(addr)
+            .map_err(|e| io::Error::new(e.kind(), format!("binding shared model proxy {addr}: {e}")))?;
+        l.set_nonblocking(true)?;
+        listeners.push(l);
+    }
+    if listeners.is_empty() {
+        return Err(io::Error::other("no tailnet address to bind shared model proxy"));
+    }
+    let bound_addrs: Vec<SocketAddr> = listeners.iter().filter_map(|l| l.local_addr().ok()).collect();
+    let cfg = ModelsConfig::load(&inner.config.paths).unwrap_or_default();
+    let upstream = upstream_override.unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], cfg.server.port.0)));
+    let auto_wake = upstream_override.is_none();
+    let stop = Arc::new(AtomicBool::new(false));
+    {
+        let mut slot = inner.model_proxy_stop.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(prev) = slot.replace(stop.clone()) {
+            prev.store(true, Ordering::SeqCst);
+        }
+    }
+    for a in &bound_addrs {
+        log::info!("tasuke-daemon sharing local models on the tailnet at {a} (upstream {upstream})");
+    }
+    *inner.model_proxy_addrs.lock().unwrap_or_else(|e| e.into_inner()) = bound_addrs;
+    let proxy_cfg = crate::model_proxy::ProxyConfig::new(inner.config.paths.clone(), upstream, auto_wake);
+    let gate = gate.clone();
+    let shutdown = inner.shutdown.clone();
+    thread::Builder::new()
+        .name("tasuke-model-proxy".into())
+        .spawn(move || crate::model_proxy::accept_loop(listeners, gate, proxy_cfg, shutdown, stop))?;
+    Ok(())
+}
+
+fn stop_model_proxy(inner: &Inner) {
+    if let Some(stop) = inner.model_proxy_stop.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        stop.store(true, Ordering::SeqCst);
+    }
+    inner.model_proxy_addrs.lock().unwrap_or_else(|e| e.into_inner()).clear();
 }
 
 fn bind_remote(remote: &RemoteListen) -> io::Result<(Gate, Vec<TcpListener>)> {
@@ -819,7 +1004,7 @@ fn dispatch(req: Request, inner: &Arc<Inner>, origin: &Origin) -> Response {
             let cfg = ModelsConfig::load(&inner.config.paths).unwrap_or_default();
             let (model, provider) = match &inner.config.default_options {
                 Some(o) => (Some(o.model.clone()), o.provider),
-                None => (cfg.model.id.map(|id| id.0), cfg.model.provider),
+                None => (cfg.model.id.as_ref().map(|id| id.0.clone()), cfg.model.provider),
             };
             let vcfg = inner.voice_cfg();
             // Probe PATH/model directories outside `inner.state` mutex so 5 s status
@@ -846,6 +1031,7 @@ fn dispatch(req: Request, inner: &Arc<Inner>, origin: &Origin) -> Response {
                 .map(|m| m.projects().iter().map(|p| p.id.clone()).collect())
                 .unwrap_or_default();
             let has_model = model.as_deref().is_some_and(|m| !m.is_empty());
+            let (shared_models_port, shared_models) = inner.shared_models_snapshot(&cfg);
             Response::ok(ResponseData::Status(DaemonStatus {
                 pid: std::process::id(),
                 version: PROTOCOL_VERSION,
@@ -870,6 +1056,8 @@ fn dispatch(req: Request, inner: &Arc<Inner>, origin: &Origin) -> Response {
                     remote_tools: true,
                     hardware: inner.hardware_summary(),
                     projects,
+                    shared_models_port,
+                    shared_models,
                 }),
             }))
         }
@@ -2206,6 +2394,8 @@ mod tests {
                 settings: RemoteSettings { enabled: true, ..RemoteSettings::default() },
                 tailnet: Arc::new(tailnet),
                 bind: Some(vec!["127.0.0.1:0".parse().unwrap()]),
+                bind_models: None,
+                models_upstream: None,
             }),
         };
         let daemon = DaemonHandle::start(cfg).unwrap();
@@ -2289,6 +2479,8 @@ mod tests {
                 settings: RemoteSettings { enabled: true, ..RemoteSettings::default() },
                 tailnet: Arc::new(tailnet),
                 bind: Some(vec!["127.0.0.1:0".parse().unwrap()]),
+                bind_models: None,
+                models_upstream: None,
             }),
         };
         let daemon = DaemonHandle::start(cfg).unwrap();
@@ -3337,6 +3529,182 @@ mod tests {
         let (store, outcomes) = client.get_limits(false).unwrap();
         assert!(outcomes.is_empty());
         assert_eq!(store.snapshots, vec![snap]);
+
+        daemon.stop();
+        daemon.join();
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn shared_models_proxy_routes_agent_turn_across_fleet_bridge_and_blocks_transitive_hop() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let root = temp_root("shared-models");
+        let paths = Paths::under(&root);
+        fs::create_dir_all(paths.api_key_file().parent().unwrap()).unwrap();
+        fs::write(paths.api_key_file(), "peer-local-secret-99\n").unwrap();
+
+        // Mock loopback llama-server router verifying bearer token injection.
+        let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
+        let upstream_addr = upstream.local_addr().unwrap();
+        let seen_auth = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
+        let seen_auth_bg = seen_auth.clone();
+        thread::spawn(move || {
+            for mut sock in upstream.incoming().flatten() {
+                let mut reader = BufReader::new(sock.try_clone().unwrap());
+                let mut req_line = String::new();
+                if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+                    continue;
+                }
+                let mut auth = None;
+                let mut len = 0usize;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                    if let Some((k, v)) = line.split_once(':') {
+                        match k.trim().to_ascii_lowercase().as_str() {
+                            "authorization" => auth = Some(v.trim().to_owned()),
+                            "content-length" => len = v.trim().parse().unwrap_or(0),
+                            _ => {}
+                        }
+                    }
+                }
+                let mut body = vec![0u8; len];
+                if len > 0 {
+                    let _ = reader.read_exact(&mut body);
+                }
+                seen_auth_bg.lock().unwrap().push(auth);
+                let target = req_line.split_whitespace().take(2).collect::<Vec<_>>().join(" ");
+                let resp = if target == "GET /models" {
+                    let json = r#"{"data":[{"id":"gemma-4-31b","status":{"value":"loaded","failed":false}}]}"#;
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json}",
+                        json.len()
+                    )
+                } else if target.starts_with("GET /props") {
+                    let json = r#"{"default_generation_settings":{"n_ctx":32768}}"#;
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json}",
+                        json.len()
+                    )
+                } else {
+                    let sse = concat!(
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"Hello from 5090!\"},\"finish_reason\":null}]}\n\n",
+                        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                        "data: [DONE]\n\n",
+                    );
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
+                        sse.len()
+                    )
+                };
+                let _ = sock.write_all(resp.as_bytes());
+                let _ = sock.flush();
+            }
+        });
+
+        let tailnet = remote::tests::FakeTailnet {
+            own: vec!["100.64.0.1".parse().unwrap()],
+            owner: "me@example.com".into(),
+            peers: vec![(
+                "127.0.0.1".parse().unwrap(),
+                remote::Identity { login: "me@example.com".into(), machine: "laptop".into(), tagged: false },
+            )],
+        };
+        let mut voice = VoiceConfig::default();
+        voice.tts.backend = crate::tts::TtsBackend::Disabled;
+        let cfg = DaemonConfig {
+            socket: root.join("agent.sock"),
+            paths: paths.clone(),
+            data_dir: DataDir::new(root.join("data")),
+            default_options: None,
+            voice: Some(voice),
+            enable_voice_monitor: false,
+            remote: Some(RemoteListen {
+                settings: RemoteSettings { enabled: true, share_models: true, ..RemoteSettings::default() },
+                tailnet: Arc::new(tailnet),
+                bind: Some(vec!["127.0.0.1:0".parse().unwrap()]),
+                bind_models: Some(vec!["127.0.0.1:0".parse().unwrap()]),
+                models_upstream: Some(upstream_addr),
+            }),
+        };
+        let daemon = DaemonHandle::start(cfg).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while (daemon.remote_addrs().is_empty() || daemon.model_proxy_addrs().is_empty()) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let remote_addr = daemon.remote_addrs()[0];
+        let proxy_port = daemon.model_proxy_addrs()[0].port();
+
+        let status = DaemonClient::machine(&remote_addr.to_string()).status().unwrap();
+        let caps = status.capabilities.unwrap();
+        assert_eq!(caps.shared_models_port, Some(proxy_port));
+        assert_eq!(caps.shared_models.len(), 1);
+        assert_eq!(caps.shared_models[0].id, "gemma-4-31b");
+        assert!(caps.shared_models[0].loaded);
+
+        let mut client_cfg = ModelsConfig::default();
+        client_cfg.other.insert(
+            "remote".into(),
+            toml::Value::Table(
+                [(
+                    "machines".into(),
+                    toml::Value::Table(
+                        [("sekka-5090".into(), toml::Value::String(remote_addr.to_string()))].into_iter().collect(),
+                    ),
+                )]
+                .into_iter()
+                .collect(),
+            ),
+        );
+        let client_paths = Paths::under(&root.join("client"));
+        fs::create_dir_all(&client_paths.config_dir).unwrap();
+        client_cfg.save(&client_paths).unwrap();
+
+        let fleet = Arc::new(crate::fleet::DaemonFleetBridge::from_paths(&client_paths));
+        let mut opts = Options::new("http://127.0.0.1:1/v1", "gemma-4-31b");
+        opts.data_dir = DataDir::new(root.join("client-data"));
+        opts.use_peer_model("sekka-5090", "gemma-4-31b");
+        opts.fleet = Some(fleet);
+        opts.act = false;
+
+        let session = Session::create(&opts.data_dir).unwrap();
+        let handle = Agent::start(&session, "say hi", opts);
+        let mut text = String::new();
+        let mut finished = false;
+        let mut started_host = None;
+        for ev in handle.events() {
+            match ev {
+                Event::TurnStarted { host, .. } => started_host = host,
+                Event::TextDelta { text: d } => text.push_str(&d),
+                Event::TurnFinished { .. } => {
+                    finished = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert!(finished);
+        assert_eq!(started_host.as_deref(), Some("sekka-5090"));
+        assert!(text.contains("Hello from 5090!"), "{text}");
+
+        // Every upstream request received the host's injected local token.
+        let auths = seen_auth.lock().unwrap();
+        assert!(!auths.is_empty());
+        assert!(auths.iter().all(|a| a.as_deref() == Some("Bearer peer-local-secret-99")), "{auths:?}");
+
+        // Non-transitivity guard clears model_host and fleet on remote turns.
+        let mut ov = TurnOverrides { model_host: Some("peer-c".into()), ..TurnOverrides::default() };
+        remote::restrict_overrides(&mut ov);
+        assert!(ov.model_host.is_none());
+        let mut ro = Options::new("http://127.0.0.1:8737/v1", "gemma-4-31b");
+        ro.model_host = Some("peer-c".into());
+        remote::restrict_options(&mut ro);
+        assert!(ro.model_host.is_none());
+        assert!(ro.fleet.is_none());
 
         daemon.stop();
         daemon.join();

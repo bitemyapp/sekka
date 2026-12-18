@@ -157,6 +157,9 @@ pub(crate) fn run(session: &Session, text: &str, mut options: Options, ctl: &Con
     // A cloud key is looked up here, on the turn's thread: a locked keyring may
     // ask to be unlocked, and the window mustn't wait for that.
     options.resolve_key();
+    if let Err(e) = options.resolve_model_host() {
+        options.auth_error = Some(e);
+    }
     // Native call validation and execution must see the same tools as the request.
     if options.provider == Some(tasuke_models::CloudProvider::OpenAi)
         && let std::borrow::Cow::Owned(effective) =
@@ -181,6 +184,7 @@ pub(crate) fn run(session: &Session, text: &str, mut options: Options, ctl: &Con
         turn,
         provider: options.provider,
         model: (!options.model.is_empty()).then(|| options.model.clone()),
+        host: if options.provider.is_none() { options.model_host.clone() } else { None },
     });
 
     let first = history.is_empty();
@@ -226,6 +230,7 @@ impl<'a> Loop<'a> {
     fn ensure_server(&self, out: &mut Out<'_>) {
         let own = format!("http://127.0.0.1:{}/v1", crate::options::DEFAULT_PORT);
         if self.options.provider.is_some()
+            || self.options.model_host.is_some()
             || self.options.base_url.trim_end_matches('/') != own
             || self.client.reachable()
         {
@@ -261,6 +266,13 @@ impl<'a> Loop<'a> {
                 )
             });
             out.send(Event::Error { text, retryable: false });
+            return (FinishReason::Failed, None);
+        }
+        if o.provider.is_none()
+            && o.model_host.is_some()
+            && let Some(err) = &o.auth_error
+        {
+            out.send(Event::Error { text: err.clone(), retryable: true });
             return (FinishReason::Failed, None);
         }
         self.ensure_server(out);

@@ -41,8 +41,9 @@ usage: tasuke ask [options] REQUEST…   (REQUEST - reads it from stdin)
   --attach PATH            attach a photo or file to the request (repeatable)
   --json                   print every event as a JSON line
   --answer-file PATH       also write the final answer there
-  --model ID               a downloaded model, or anthropic/ID or openai/ID for
-                           a cloud model through a connected account
+  --model ID               a downloaded model, anthropic/ID, openai/ID,
+                           google/ID, or peer/HOST/ID for a peer GPU model
+  --model-host HOST        route local model inference through HOST's shared proxy
   --base-url URL --model NAME --api-key KEY
                            a server other than Tasuke's own
   --vision --coords pixel|norm1000|norm1|affine:XS,XO,YS,YO --marks --desktop-only
@@ -94,7 +95,7 @@ fn ask(args: &[String]) -> Result<i32, String> {
     let mut machine: Option<String> = None;
     let mut voice_mode = false;
     let mut daemon_overrides = TurnOverrides::default();
-    let (mut base_url, mut model, mut api_key) = (None, None, None);
+    let (mut base_url, mut model, mut api_key, mut model_host) = (None, None, None, None);
     let mut local_only_flags: Vec<&'static str> = Vec::new();
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -194,6 +195,11 @@ fn ask(args: &[String]) -> Result<i32, String> {
                 base_url = Some(u);
             }
             "--model" => model = Some(val(a)?),
+            "--model-host" => {
+                let h = val(a)?;
+                daemon_overrides.model_host = Some(h.clone());
+                model_host = Some(h);
+            }
             "--api-key" => {
                 let k = val(a)?;
                 daemon_overrides.api_key = Some(k.clone());
@@ -277,25 +283,38 @@ fn ask(args: &[String]) -> Result<i32, String> {
             _ => text.push(a.clone()),
         }
     }
-    // "anthropic/claude-haiku-5-5" is a cloud model; a bare id is a local one.
-    match model.as_deref().map(|m| (m, tasuke_models::CloudModelRef::parse(m))) {
-        Some((_, Some(r))) => {
+    // "anthropic/claude-haiku-5-5" is a cloud model; "peer/HOST/ID" is a peer GPU model.
+    if let Some(m) = model.as_deref() {
+        if let Some(rest) = m.strip_prefix("peer/")
+            && let Some((host, peer_id)) = rest.split_once('/')
+            && !host.trim().is_empty()
+            && !peer_id.trim().is_empty()
+        {
+            o.use_peer_model(host.trim(), peer_id.trim());
+            daemon_overrides.provider = None;
+            daemon_overrides.model = Some(peer_id.trim().to_owned());
+            daemon_overrides.model_host = Some(host.trim().to_owned());
+        } else if let Some(r) = tasuke_models::CloudModelRef::parse(m) {
             o.use_cloud(r.provider, &r.id);
             daemon_overrides.provider = Some(r.provider);
             daemon_overrides.model = Some(r.id);
-        }
-        Some((m, None)) if o.provider.is_some() => {
+            daemon_overrides.model_host = None;
+        } else if o.provider.is_some() {
             o.use_local(m);
             daemon_overrides.model = Some(m.to_owned());
-        }
-        Some((m, None)) => {
+        } else {
             o.model = m.to_owned();
             daemon_overrides.model = Some(m.to_owned());
         }
-        None => {}
+    }
+    if let Some(h) = model_host {
+        o.provider = None;
+        o.model_host = Some(h);
+        o.api_key = None;
     }
     if let Some(u) = base_url {
         o.base_url = u;
+        o.model_host = None;
     }
     if let Some(k) = api_key {
         o.api_key = Some(k);

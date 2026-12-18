@@ -556,7 +556,7 @@ fn fast_model_popover(app: &Tasuke) -> Element<Msg> {
     let mut rows: Vec<Element<Msg>> = Vec::with_capacity(choices.len());
     for (idx, (pp, choice, name)) in choices.into_iter().enumerate() {
         let selected = m.title_model.as_ref() == Some(&choice);
-        let brand = Brand::from_provider(pp.cloud());
+        let brand = Brand::from_picker(pp);
         let line = container(
             row![
                 brand_icon_inline(brand, 13.0, false),
