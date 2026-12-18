@@ -11,6 +11,7 @@ mod connect;
 mod context;
 mod conversation;
 mod first_run;
+mod git_rail;
 mod machines;
 mod memory;
 mod model_picker;
@@ -79,7 +80,16 @@ pub fn view(app: &Tasuke) -> Element<Msg> {
             layers.push(composer_overlay(body, align_end, max_w, fixed_w));
         }
     }
-    sidebar_layout(sidebar(app), stack_of(layers).width(Fill).height(Fill))
+    let center = stack_of(layers).width(Fill).height(Fill);
+    let rail = app.git_rail.open.then(|| git_rail::view(app));
+    let main = crate::widgets::right_rail::right_rail(
+        center.into(),
+        rail,
+        app.git_rail.width,
+        Msg::GitRailWidth,
+        Msg::GitRailClose,
+    );
+    sidebar_layout(sidebar(app), main)
         .first_size(284.0)
         .min_sizes(200.0, 460.0)
         .into()

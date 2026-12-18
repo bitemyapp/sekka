@@ -2444,16 +2444,141 @@ pub fn inspect_folder_item(path: &std::path::Path) -> crate::app::ProjectPathIte
     }
 }
 
-/// Non-blocking background PR status refresh via `gh` CLI (best-effort; silently
-/// returns empty when `gh` is unavailable, offline, or unauthenticated).
-pub fn refresh_git_prs(
+/// Inspect local git repositories, using Tier 0 mtime fingerprints to skip
+/// unchanged repos unless `force` is set.
+pub fn inspect_git_repos(
+    targets: &[(String, std::collections::HashMap<String, String>)],
+    prev_fps: &std::collections::HashMap<String, u64>,
+    force: bool,
+) -> (Vec<(String, crate::git::GitRepoSnapshot)>, std::collections::HashMap<String, u64>) {
+    use std::collections::HashMap;
+
+    use agent::git_state::{DirtyKind, RepoOperation};
+    use crate::git::{
+        GitBranch, GitCommitSummary, GitDirtyFile, GitDirtyKind, GitDirtySummary, GitRepoOperation, GitRepoSnapshot,
+        GitWorktree,
+    };
+
+    let mut updated = Vec::new();
+    let mut fps = prev_fps.clone();
+    for (root_str, pr_bases) in targets {
+        let root = std::path::Path::new(root_str);
+        let Some(fp) = agent::git_state::git_fingerprint(root) else {
+            fps.remove(root_str);
+            continue;
+        };
+        if !force && prev_fps.get(root_str).copied() == Some(fp) {
+            continue;
+        }
+        fps.insert(root_str.clone(), fp);
+        let Some(snap) = agent::git_state::inspect_repo(root, pr_bases) else {
+            continue;
+        };
+        let worktrees = snap
+            .worktrees
+            .into_iter()
+            .map(|w| GitWorktree {
+                path: w.path,
+                label: w.label,
+                is_primary: w.is_primary,
+                branch: w.branch,
+                head_oid: w.head_oid,
+                locked: w.locked,
+                prunable: w.prunable,
+                operation: w.operation.map(|op| match op {
+                    RepoOperation::Merge => GitRepoOperation::Merge,
+                    RepoOperation::Rebase => GitRepoOperation::Rebase,
+                    RepoOperation::CherryPick => GitRepoOperation::CherryPick,
+                    RepoOperation::Revert => GitRepoOperation::Revert,
+                    RepoOperation::Bisect => GitRepoOperation::Bisect,
+                }),
+                dirty: GitDirtySummary {
+                    staged: w.dirty.staged,
+                    modified: w.dirty.modified,
+                    untracked: w.dirty.untracked,
+                    conflicted: w.dirty.conflicted,
+                    added_lines: w.dirty.added_lines,
+                    removed_lines: w.dirty.removed_lines,
+                    files: w
+                        .dirty
+                        .files
+                        .into_iter()
+                        .map(|f| GitDirtyFile {
+                            path: f.path,
+                            status: match f.status {
+                                DirtyKind::Modified => GitDirtyKind::Modified,
+                                DirtyKind::Added => GitDirtyKind::Added,
+                                DirtyKind::Deleted => GitDirtyKind::Deleted,
+                                DirtyKind::Renamed => GitDirtyKind::Renamed,
+                                DirtyKind::Untracked => GitDirtyKind::Untracked,
+                                DirtyKind::Conflicted => GitDirtyKind::Conflicted,
+                            },
+                            staged: f.staged,
+                            added: f.added,
+                            removed: f.removed,
+                        })
+                        .collect(),
+                },
+            })
+            .collect();
+        let branches = snap
+            .branches
+            .into_iter()
+            .map(|b| GitBranch {
+                name: b.name,
+                oid: b.oid,
+                parent_branch: b.parent_branch,
+                depth: b.depth,
+                ahead: b.ahead,
+                behind: b.behind,
+                upstream: b.upstream,
+                upstream_ahead: b.upstream_ahead,
+                upstream_behind: b.upstream_behind,
+                committer_unix: b.committer_unix,
+                subject: b.subject,
+                worktree_path: b.worktree_path,
+                recent_commits: b
+                    .recent_commits
+                    .into_iter()
+                    .map(|c| GitCommitSummary { sha: c.sha, subject: c.subject, committer_unix: c.committer_unix })
+                    .collect(),
+                is_trunk: b.is_trunk,
+            })
+            .collect();
+        updated.push((
+            root_str.clone(),
+            GitRepoSnapshot {
+                root: snap.root,
+                common_dir: snap.common_dir,
+                repo_slug: snap.repo_slug,
+                default_branch: snap.default_branch,
+                fingerprint: snap.fingerprint,
+                worktrees,
+                branches,
+                fetched_at_secs: snap.fetched_at_secs,
+                prs: HashMap::new(),
+            },
+        ));
+    }
+    (updated, fps)
+}
+
+/// Non-blocking batched PR/CI/mergeability refresh via `gh` CLI (one call per
+/// repo; degrades silently when `gh` is unavailable, offline, or logged out).
+pub fn refresh_git_prs_batched(
+    repo_queries: &[(String, String)],
     branch_queries: &[(String, String, String)],
     conv_queries: &[(ConvId, String, u64)],
-) -> (Vec<(String, crate::app::PrInfo)>, Vec<(ConvId, crate::app::PrInfo)>) {
+) -> (
+    Vec<(String, Vec<crate::git::GitPrDetail>)>,
+    Vec<(String, crate::app::PrInfo)>,
+    Vec<(ConvId, crate::app::PrInfo)>,
+) {
     use std::collections::HashMap;
     use std::process::{Command, Stdio};
 
     use crate::app::{PrInfo, PrState};
+    use crate::git::{GitCiState, GitMergeability, GitPrDetail, GitReviewState};
 
     fn parse_state(state: Option<&str>, draft: bool) -> PrState {
         match state.unwrap_or("").to_ascii_uppercase().as_str() {
@@ -2462,6 +2587,83 @@ pub fn refresh_git_prs(
             _ if draft => PrState::Draft,
             _ => PrState::Open,
         }
+    }
+
+    fn parse_mergeable(raw: Option<&str>, status: Option<&str>) -> GitMergeability {
+        match raw.unwrap_or("").to_ascii_uppercase().as_str() {
+            "MERGEABLE" => GitMergeability::Mergeable,
+            "CONFLICTING" => GitMergeability::Conflicting,
+            _ => match status.unwrap_or("").to_ascii_uppercase().as_str() {
+                "DIRTY" => GitMergeability::Conflicting,
+                "CLEAN" | "HAS_HOOKS" | "UNSTABLE" => GitMergeability::Mergeable,
+                _ => GitMergeability::Unknown,
+            },
+        }
+    }
+
+    fn parse_review(raw: Option<&str>) -> GitReviewState {
+        match raw.unwrap_or("").to_ascii_uppercase().as_str() {
+            "APPROVED" => GitReviewState::Approved,
+            "CHANGES_REQUESTED" => GitReviewState::ChangesRequested,
+            "REVIEW_REQUIRED" => GitReviewState::ReviewRequired,
+            _ => GitReviewState::None,
+        }
+    }
+
+    fn parse_checks(val: &serde_json::Value) -> (GitCiState, u16, u16, Vec<String>) {
+        let Some(items) = val.get("statusCheckRollup").and_then(serde_json::Value::as_array) else {
+            return (GitCiState::None, 0, 0, Vec::new());
+        };
+        if items.is_empty() {
+            return (GitCiState::None, 0, 0, Vec::new());
+        }
+        let mut total = 0u16;
+        let mut passed = 0u16;
+        let mut pending = false;
+        let mut failed = Vec::new();
+        for item in items {
+            total = total.saturating_add(1);
+            let name = item
+                .get("name")
+                .or_else(|| item.get("context"))
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("check");
+            let status = item.get("status").and_then(serde_json::Value::as_str).unwrap_or("").to_ascii_uppercase();
+            let conclusion = item
+                .get("conclusion")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+                .to_ascii_uppercase();
+            let ctx_state = item.get("state").and_then(serde_json::Value::as_str).unwrap_or("").to_ascii_uppercase();
+
+            if !ctx_state.is_empty() {
+                match ctx_state.as_str() {
+                    "SUCCESS" => passed = passed.saturating_add(1),
+                    "FAILURE" | "ERROR" => failed.push(name.to_owned()),
+                    _ => pending = true,
+                }
+            } else if status == "COMPLETED" || !conclusion.is_empty() {
+                match conclusion.as_str() {
+                    "SUCCESS" | "SKIPPED" | "NEUTRAL" => passed = passed.saturating_add(1),
+                    "FAILURE" | "CANCELLED" | "TIMED_OUT" | "ACTION_REQUIRED" | "STARTUP_FAILURE" => {
+                        failed.push(name.to_owned());
+                    }
+                    _ => pending = true,
+                }
+            } else {
+                pending = true;
+            }
+        }
+        let state = if !failed.is_empty() {
+            GitCiState::Failure
+        } else if pending {
+            GitCiState::Pending
+        } else if total > 0 {
+            GitCiState::Success
+        } else {
+            GitCiState::None
+        };
+        (state, passed, total, failed)
     }
 
     // Quick presence check so offline/no-gh systems never spawn per-project processes.
@@ -2473,11 +2675,86 @@ pub fn refresh_git_prs(
         .status()
         .is_ok_and(|s| s.success());
     if !gh_ok {
-        return (Vec::new(), Vec::new());
+        return (Vec::new(), Vec::new(), Vec::new());
+    }
+
+    let mut repo_prs = Vec::new();
+    let mut by_repo_num: HashMap<(String, u64), PrInfo> = HashMap::new();
+    let mut by_root_branch: HashMap<(String, String), PrInfo> = HashMap::new();
+
+    for (root, slug) in repo_queries {
+        let Ok(out) = Command::new("gh")
+            .current_dir(root)
+            .args([
+                "pr",
+                "list",
+                "--state",
+                "all",
+                "--limit",
+                "30",
+                "--json",
+                "number,headRefName,baseRefName,state,isDraft,mergeable,mergeStateStatus,reviewDecision,statusCheckRollup,url",
+            ])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+        else {
+            continue;
+        };
+        if !out.status.success() {
+            continue;
+        }
+        let Ok(serde_json::Value::Array(items)) = serde_json::from_slice(&out.stdout) else {
+            continue;
+        };
+        let mut details = Vec::new();
+        for item in items {
+            let Some(number) = item.get("number").and_then(serde_json::Value::as_u64) else {
+                continue;
+            };
+            let Some(head_branch) = item.get("headRefName").and_then(serde_json::Value::as_str) else {
+                continue;
+            };
+            let state = parse_state(
+                item.get("state").and_then(serde_json::Value::as_str),
+                item.get("isDraft").and_then(serde_json::Value::as_bool).unwrap_or(false),
+            );
+            let base_branch = item.get("baseRefName").and_then(serde_json::Value::as_str).map(str::to_owned);
+            let url = item.get("url").and_then(serde_json::Value::as_str).map(str::to_owned);
+            let mergeable = parse_mergeable(
+                item.get("mergeable").and_then(serde_json::Value::as_str),
+                item.get("mergeStateStatus").and_then(serde_json::Value::as_str),
+            );
+            let review = parse_review(item.get("reviewDecision").and_then(serde_json::Value::as_str));
+            let (ci, ci_passed, ci_total, failed_checks) = parse_checks(&item);
+            let info = PrInfo { number, state };
+            by_root_branch.entry((root.clone(), head_branch.to_owned())).or_insert_with(|| info.clone());
+            if !slug.is_empty() {
+                by_repo_num.entry((slug.clone(), number)).or_insert(info);
+            }
+            details.push(GitPrDetail {
+                number,
+                state,
+                head_branch: head_branch.to_owned(),
+                base_branch,
+                url,
+                mergeable,
+                review,
+                ci,
+                ci_passed,
+                ci_total,
+                failed_checks,
+            });
+        }
+        repo_prs.push((root.clone(), details));
     }
 
     let mut project_prs = Vec::new();
     for (pid, path, branch) in branch_queries {
+        if let Some(info) = by_root_branch.get(&(path.clone(), branch.clone())) {
+            project_prs.push((pid.clone(), info.clone()));
+            continue;
+        }
         let Ok(out) = Command::new("gh")
             .current_dir(path)
             .args(["pr", "list", "--head", branch, "--state", "all", "--limit", "1", "--json", "number,state,isDraft"])
@@ -2502,11 +2779,15 @@ pub fn refresh_git_prs(
         }
     }
 
-    let mut cache: HashMap<(String, u64), Option<PrInfo>> = HashMap::new();
+    let mut view_cache: HashMap<(String, u64), Option<PrInfo>> = HashMap::new();
     let mut conv_prs = Vec::new();
     for (cid, repo, num) in conv_queries {
         let key = (repo.clone(), *num);
-        let info = cache
+        if let Some(info) = by_repo_num.get(&key) {
+            conv_prs.push((*cid, info.clone()));
+            continue;
+        }
+        let info = view_cache
             .entry(key)
             .or_insert_with(|| {
                 let out = Command::new("gh")
@@ -2540,7 +2821,7 @@ pub fn refresh_git_prs(
         }
     }
 
-    (project_prs, conv_prs)
+    (repo_prs, project_prs, conv_prs)
 }
 
 /// Open a folder in Hako (Aizome's file manager).

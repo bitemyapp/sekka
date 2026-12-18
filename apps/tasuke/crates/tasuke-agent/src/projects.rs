@@ -71,7 +71,7 @@ pub fn expand_project_path(raw: &str) -> PathBuf {
 
 /// Resolve the git directory for `root`, handling both standard `.git/`
 /// directories and worktree `.git` pointer files (`gitdir: ...`).
-fn resolve_git_dir(root: &Path) -> Option<PathBuf> {
+pub(crate) fn resolve_git_dir(root: &Path) -> Option<PathBuf> {
     let dot_git = root.join(".git");
     if dot_git.is_dir() {
         Some(dot_git)
@@ -86,6 +86,22 @@ fn resolve_git_dir(root: &Path) -> Option<PathBuf> {
     } else {
         None
     }
+}
+
+/// Resolve the shared common git directory for `gitdir`, following a worktree
+/// `commondir` pointer file when present.
+pub(crate) fn resolve_git_common_dir(gitdir: &Path) -> PathBuf {
+    let commondir = gitdir.join("commondir");
+    if let Ok(raw) = std::fs::read_to_string(&commondir)
+        && let Some(target) = raw.lines().next().map(str::trim).filter(|s| !s.is_empty())
+    {
+        return if Path::new(target).is_absolute() {
+            PathBuf::from(target)
+        } else {
+            gitdir.join(target)
+        };
+    }
+    gitdir.to_path_buf()
 }
 
 /// Read the active git branch or short commit hash from `.git/HEAD` (supports

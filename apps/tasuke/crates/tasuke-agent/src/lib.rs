@@ -31,6 +31,7 @@ mod desktop;
 mod event;
 mod exec;
 pub mod fleet_bridge;
+pub mod git_state;
 pub mod harness;
 mod ids;
 mod llm;

@@ -193,10 +193,11 @@ fn header(app: &Tasuke, c: &Conversation) -> Element<Msg> {
         details.push(text(path).size(11.5).role(Role::Text3).width(Fill).into());
     }
     items.push(tooltip(column_of(details).width(Fill).spacing(1.0), tip).width(Fill));
+    let mut actions: Vec<Element<Msg>> = Vec::new();
     if !c.is_empty() {
         if !c.completed {
             let pin_label = if c.pinned { "Unpin conversation" } else { "Pin conversation to top" };
-            items.push(
+            actions.push(
                 icon_button(Icon::Pin)
                     .compact()
                     .selected(c.pinned)
@@ -208,7 +209,7 @@ fn header(app: &Tasuke, c: &Conversation) -> Element<Msg> {
             );
         }
         if c.completed {
-            items.push(
+            actions.push(
                 button("Completed")
                     .icon(Icon::CircleCheck)
                     .compact()
@@ -218,7 +219,7 @@ fn header(app: &Tasuke, c: &Conversation) -> Element<Msg> {
                     .into(),
             );
         } else if !c.is_busy() && !c.needs_you() {
-            items.push(
+            actions.push(
                 icon_button(Icon::CircleCheck)
                     .compact()
                     .on_press(Msg::SetCompleted(id, true))
@@ -228,7 +229,7 @@ fn header(app: &Tasuke, c: &Conversation) -> Element<Msg> {
                     .into(),
             );
         }
-        items.push(
+        actions.push(
             icon_button(Icon::Pencil)
                 .compact()
                 .on_press(Msg::Rename(id))
@@ -237,6 +238,17 @@ fn header(app: &Tasuke, c: &Conversation) -> Element<Msg> {
                 .tooltip("Rename conversation")
                 .into(),
         );
+    }
+    let voice_shown = app.voice.daemon_running || app.voice.voice_session.is_some();
+    if let Some(git_btn) = super::git_rail::header_toggle(app, c, active_proj, voice_shown) {
+        if !voice_shown && active_proj.is_some_and(|p| app.git_rail.repo_for_project(p).is_some()) {
+            actions.push(container(git_btn).padding([0.0, 0.0, 0.0, 4.0]).into());
+        } else {
+            actions.push(git_btn);
+        }
+        items.push(row_of(actions).spacing(2.0).align(Align::Center).into());
+    } else {
+        items.extend(actions);
     }
     items.extend(voice);
     column![

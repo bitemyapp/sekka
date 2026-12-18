@@ -13,6 +13,7 @@ pub mod compare;
 pub mod diff;
 pub mod fixture;
 pub mod fold;
+pub mod git;
 #[cfg(feature = "live")]
 pub mod hud;
 #[cfg(feature = "live")]

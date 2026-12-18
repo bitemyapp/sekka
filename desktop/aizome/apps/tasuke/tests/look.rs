@@ -1077,3 +1077,28 @@ fn usage_dashboard_in_night_and_day() {
         assert_golden(&mut h, w, format!("tests/snapshots/usage-cost-{name}.png"), 1.0);
     }
 }
+
+#[test]
+fn git_rail_in_night_and_day() {
+    use tasuke_window::app::Msg;
+    use tasuke_window::git::GitRailScope;
+    for (theme, name) in THEMES {
+        let mut app = common::git_rail_app();
+        app.git_rail.open = true;
+        let mut h = Harness::with(app, Appearance { theme, ..Appearance::default() }, false);
+        let w = h.window();
+        h.resize(w, aizome_kit::Size::new(1360.0, 780.0));
+        h.settle(Duration::from_secs(10), |t| t.thumbs.values().all(|t| !matches!(t, Thumb::Loading)));
+        assert_golden(&mut h, w, format!("tests/snapshots/git-rail-docked-{name}.png"), 1.0);
+
+        h.send(Msg::GitRailToggleBranch("/home/sam/work/sekka".into(), "feat/git-rail".into()));
+        assert_golden(&mut h, w, format!("tests/snapshots/git-rail-expanded-{name}.png"), 1.0);
+
+        h.send(Msg::GitRailScope(GitRailScope::AllProjects));
+        assert_golden(&mut h, w, format!("tests/snapshots/git-rail-all-{name}.png"), 1.0);
+
+        h.send(Msg::GitRailScope(GitRailScope::Project));
+        h.resize(w, aizome_kit::Size::new(760.0, 520.0));
+        assert_golden(&mut h, w, format!("tests/snapshots/git-rail-drawer-{name}.png"), 1.0);
+    }
+}

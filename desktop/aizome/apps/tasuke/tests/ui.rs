@@ -3560,6 +3560,77 @@ fn sidebar_thread_cards_show_their_project_name() {
     );
 }
 
+#[test]
+fn git_rail_toggle_preserves_composer_and_handles_modes_and_expansion() {
+    use aizome_kit::EditorAction;
+    use tasuke_window::app::{Msg, Page};
+    use tasuke_window::git::GitRailScope;
+
+    // Non-git fixtures keep the header toggle hidden when closed.
+    let plain = Tasuke::fixture("home").expect("home fixture");
+    let h_plain = harness_from(plain);
+    let w_plain = h_plain.window();
+    assert!(h_plain.find_id(w_plain, "git-rail-toggle").is_none());
+
+    let app = common::git_rail_app();
+    let mut h = harness_from(app);
+    let w = h.window();
+    let Page::Conversation(cid) = h.program().page else { panic!("expected conversation") };
+
+    // Quiet status chip appears in header when repo snapshot is present.
+    assert!(h.find_id(w, "git-rail-toggle").is_some());
+    assert!(h.texts(w).iter().any(|t| t == "feat/git-rail · 3M"), "{:?}", h.texts(w));
+
+    // Draft text must survive toggling the rail open, resizing narrow, and closing.
+    h.send(Msg::Edit(cid, EditorAction::Insert("Keep my draft safe".into())));
+    assert_eq!(h.program().conversation(cid).unwrap().draft.text(), "Keep my draft safe");
+
+    h.resize(w, aizome_kit::Size::new(1360.0, 780.0));
+    h.send(Msg::GitRailToggle);
+    assert!(h.program().git_rail.open);
+    assert_eq!(h.program().conversation(cid).unwrap().draft.text(), "Keep my draft safe");
+
+    let proj_tab = h.find_id(w, "git-rail-tab-project").expect("project tab visible");
+    let all_tab = h.find_id(w, "git-rail-tab-all").expect("all-projects tab visible");
+    assert!(
+        all_tab.x0 > proj_tab.x1,
+        "All tab should sit strictly right of project tab: proj={proj_tab:?} all={all_tab:?}"
+    );
+
+    let texts = h.texts(w);
+    assert!(texts.iter().any(|t| t == "2 active on main checkout"), "collision strip missing: {texts:?}");
+    assert!(texts.iter().any(|t| t == "feat/git-rail"), "{texts:?}");
+    assert!(texts.iter().any(|t| t == "feat/tasuke-qol"), "{texts:?}");
+    assert!(texts.iter().any(|t| t == "fix/iso-boot-grub"), "{texts:?}");
+    assert!(texts.iter().any(|t| t == "Show 1 stale"), "stale branch should start folded: {texts:?}");
+    assert!(!texts.iter().any(|t| t == "old/legacy-theme"), "stale branch should be hidden: {texts:?}");
+
+    // Expanding a branch reveals dirty files, failed checks, and recent commits.
+    h.send(Msg::GitRailToggleBranch("/home/sam/work/sekka".into(), "feat/git-rail".into()));
+    let exp = h.texts(w);
+    assert!(exp.iter().any(|t| t == "git_rail.rs"), "{exp:?}");
+    assert!(exp.iter().any(|t| t == "Open PR #528"), "{exp:?}");
+
+    // Expanding stale fold reveals old branches.
+    h.send(Msg::GitRailToggleStale("/home/sam/work/sekka".into()));
+    assert!(h.texts(w).iter().any(|t| t == "old/legacy-theme"));
+
+    // All-projects scope lists both git projects and selects into one.
+    h.send(Msg::GitRailScope(GitRailScope::AllProjects));
+    let all = h.texts(w);
+    assert!(all.iter().any(|t| t == "Sekka"), "{all:?}");
+    assert!(all.iter().any(|t| t == "Desktop guides"), "{all:?}");
+    h.send(Msg::GitRailSelectProject("docs".into()));
+    assert_eq!(h.program().git_rail.scope, GitRailScope::Project);
+    assert_eq!(h.program().git_rail.selected_project.as_deref(), Some("docs"));
+
+    // Narrow drawer resize & close keep composer draft untouched.
+    h.resize(w, aizome_kit::Size::new(760.0, 520.0));
+    h.send(Msg::GitRailClose);
+    assert!(!h.program().git_rail.open);
+    assert_eq!(h.program().conversation(cid).unwrap().draft.text(), "Keep my draft safe");
+}
+
 fn harness_from(app: Tasuke) -> Harness<Tasuke> {
     Harness::with(app, Appearance::default(), false)
 }

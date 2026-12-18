@@ -1657,6 +1657,23 @@ pub enum Msg {
         project_prs: Vec<(String, PrInfo)>,
         conv_prs: Vec<(ConvId, PrInfo)>,
     },
+    GitRailToggle,
+    GitRailClose,
+    GitRailWidth(f64),
+    GitRailScope(crate::git::GitRailScope),
+    GitRailSelectProject(String),
+    GitRailToggleBranch(String, String),
+    GitRailToggleStale(String),
+    GitRailRefresh,
+    GitReposUpdated {
+        repos: Vec<(String, crate::git::GitRepoSnapshot)>,
+        fingerprints: HashMap<String, u64>,
+    },
+    GitRepoPrsUpdated {
+        repo_prs: Vec<(String, Vec<crate::git::GitPrDetail>)>,
+        project_prs: Vec<(String, PrInfo)>,
+        conv_prs: Vec<(ConvId, PrInfo)>,
+    },
     // Voice.
     VoiceTrigger(u8),
     VoiceWakePhrases(String),
@@ -1865,6 +1882,7 @@ pub struct Tasuke {
     pub project_picking: bool,
     pub project_pending_delete: Option<String>,
     pub project_notice: Option<String>,
+    pub git_rail: crate::git::GitRailState,
     /// What was just done to the memory, or what went wrong.
     pub memory_notice: Option<Result<String, String>>,
     pub memory_undo: Option<MemoryUndo>,
@@ -2014,6 +2032,7 @@ impl Tasuke {
             project_picking: false,
             project_pending_delete: None,
             project_notice: None,
+            git_rail: crate::git::GitRailState::default(),
             memory_notice: None,
             memory_undo: None,
             looking: crate::memory::Looking::default(),
@@ -2933,10 +2952,62 @@ impl Tasuke {
     }
 
     #[cfg(feature = "live")]
-    fn spawn_git_pr_refresh(&self, cx: &mut Cx<Msg>) {
-        if !matches!(self.backend, Backend::Live(_)) {
+    fn spawn_git_repo_refresh(&mut self, force: bool, cx: &mut Cx<Msg>) {
+        if !matches!(self.backend, Backend::Live(_)) || self.git_rail.refreshing {
             return;
         }
+        let mut seen = HashSet::new();
+        let mut targets: Vec<(String, HashMap<String, String>)> = Vec::new();
+        for p in &self.projects {
+            for root in &p.paths {
+                if !root.exists || !seen.insert(root.path.clone()) {
+                    continue;
+                }
+                let pr_bases = self
+                    .git_rail
+                    .repos
+                    .get(&root.path)
+                    .map(|snap| {
+                        snap.prs
+                            .iter()
+                            .filter_map(|(head, pr)| pr.base_branch.as_ref().map(|b| (head.clone(), b.clone())))
+                            .collect::<HashMap<_, _>>()
+                    })
+                    .unwrap_or_default();
+                targets.push((root.path.clone(), pr_bases));
+            }
+        }
+        if targets.is_empty() {
+            return;
+        }
+        self.git_rail.refreshing = true;
+        if force {
+            self.git_rail.last_forced_refresh = Some(Instant::now());
+        }
+        let prev_fps = self.git_rail.fingerprints.clone();
+        cx.spawn(move || {
+            let (repos, fingerprints) = crate::live::inspect_git_repos(&targets, &prev_fps, force);
+            Msg::GitReposUpdated { repos, fingerprints }
+        });
+    }
+
+    #[cfg(feature = "live")]
+    fn spawn_git_pr_refresh(&mut self, force: bool, cx: &mut Cx<Msg>) {
+        if !matches!(self.backend, Backend::Live(_)) || self.git_rail.pr_refreshing {
+            return;
+        }
+        if !force && self.git_rail.last_pr_refresh.is_some_and(|t| t.elapsed() < Duration::from_secs(90)) {
+            return;
+        }
+        let mut seen_roots = HashSet::new();
+        let repo_queries: Vec<(String, String)> = self
+            .projects
+            .iter()
+            .flat_map(|p| p.paths.iter())
+            .filter(|root| root.exists && root.git_repo.is_some() && seen_roots.insert(root.path.clone()))
+            .take(12)
+            .map(|root| (root.path.clone(), root.git_repo.clone().unwrap_or_default()))
+            .collect();
         let branch_queries: Vec<(String, String, String)> = self
             .projects
             .iter()
@@ -2969,12 +3040,14 @@ impl Tasuke {
             })
             .take(16)
             .collect();
-        if branch_queries.is_empty() && conv_queries.is_empty() {
+        if repo_queries.is_empty() && branch_queries.is_empty() && conv_queries.is_empty() {
             return;
         }
+        self.git_rail.pr_refreshing = true;
         cx.spawn(move || {
-            let (project_prs, conv_prs) = crate::live::refresh_git_prs(&branch_queries, &conv_queries);
-            Msg::GitPrsUpdated { project_prs, conv_prs }
+            let (repo_prs, project_prs, conv_prs) =
+                crate::live::refresh_git_prs_batched(&repo_queries, &branch_queries, &conv_queries);
+            Msg::GitRepoPrsUpdated { repo_prs, project_prs, conv_prs }
         });
     }
 
@@ -3081,6 +3154,7 @@ impl Tasuke {
             && !c.title_manual
             && !c.title_generated
             && !c.title_in_flight;
+        let finish_git_refresh = finished && c.remote.is_none() && c.project.is_some();
         if finished {
             c.turn = None;
             c.local_daemon_turn = false;
@@ -3110,6 +3184,10 @@ impl Tasuke {
         }
         if memory_changed {
             self.reload_notes(cx);
+        }
+        if finish_git_refresh {
+            #[cfg(feature = "live")]
+            self.spawn_git_repo_refresh(true, cx);
         }
         self.want_thumbs(cx);
     }
@@ -3574,8 +3652,24 @@ impl Tasuke {
             let server = env.server();
             cx.spawn(move || Msg::Polled(Box::new(crate::server::poll(&server))));
             cx.spawn(|| Msg::VoiceStatusPolled(Box::new(crate::live::poll_voice())));
-            if !self.suspended && self.page == Page::Machines {
-                self.refresh_machines_telemetry_if_live(false, cx);
+            if !self.suspended {
+                if self.git_rail.open {
+                    let force = self
+                        .git_rail
+                        .last_forced_refresh
+                        .is_none_or(|t| t.elapsed() >= Duration::from_secs(30));
+                    self.spawn_git_repo_refresh(force, cx);
+                    self.spawn_git_pr_refresh(false, cx);
+                } else if self
+                    .git_rail
+                    .last_local_refresh
+                    .is_none_or(|t| t.elapsed() >= Duration::from_secs(20))
+                {
+                    self.spawn_git_repo_refresh(false, cx);
+                }
+                if self.page == Page::Machines {
+                    self.refresh_machines_telemetry_if_live(false, cx);
+                }
             }
         }
         let _ = cx;
@@ -3822,7 +3916,13 @@ impl Program for Tasuke {
             .item(MenuItem::new("Compare Models", Msg::Show(Page::Compare)).shortcut(Shortcut::cmd('4').shift()))
             .item(MenuItem::new("Tools", Msg::Show(Page::Tools)).shortcut(Shortcut::cmd('5').shift()))
             .item(MenuItem::new("Prompt", Msg::Show(Page::Prompt)).shortcut(Shortcut::cmd('7').shift()));
-        MenuBar::standard(&self.info()).with_file_menu(file).with_menu(go)
+        let rail_label = if self.git_rail.open { "Hide Git Rail" } else { "Show Git Rail" };
+        let mut view_menu = Menu::new("View")
+            .item(MenuItem::new(rail_label, Msg::GitRailToggle).shortcut(Shortcut::cmd(']')));
+        if !self.projects.is_empty() {
+            view_menu = view_menu.item(MenuItem::new("Refresh Git Status", Msg::GitRailRefresh));
+        }
+        MenuBar::standard(&self.info()).with_file_menu(file).with_menu(view_menu).with_menu(go)
     }
 
     fn update(&mut self, msg: Msg, cx: &mut Cx<Msg>) {
@@ -4544,9 +4644,150 @@ impl Tasuke {
             Msg::Loaded(l) => {
                 crate::live::loaded(self, *l, cx);
                 self.want_thumbs(cx);
-                self.spawn_git_pr_refresh(cx);
+                self.spawn_git_repo_refresh(true, cx);
+                self.spawn_git_pr_refresh(true, cx);
             }
             Msg::GitPrsUpdated { project_prs, conv_prs } => {
+                for (pid, pr) in project_prs {
+                    if let Some(p) = self.projects.iter_mut().find(|p| p.id == pid)
+                        && let Some(first) = p.paths.first_mut()
+                    {
+                        first.git_pr = Some(pr);
+                    }
+                }
+                for (cid, pr) in conv_prs {
+                    if let Some(c) = self.conversation_mut(cid) {
+                        c.pr = Some(pr);
+                    }
+                }
+            }
+            Msg::GitRailToggle => {
+                let opening = !self.git_rail.open;
+                self.git_rail.open = opening;
+                if opening {
+                    let active_git_pid = match self.page {
+                        Page::Conversation(id) => self
+                            .conversation(id)
+                            .and_then(|c| c.project.as_deref())
+                            .and_then(|pid| self.projects.iter().find(|p| p.id == pid))
+                            .filter(|p| {
+                                self.git_rail.repo_for_project(p).is_some()
+                                    || p.paths.iter().any(|r| r.git_branch.is_some() || r.git_repo.is_some())
+                            })
+                            .map(|p| p.id.clone()),
+                        _ => None,
+                    };
+                    if let Some(pid) = active_git_pid {
+                        self.git_rail.scope = crate::git::GitRailScope::Project;
+                        self.git_rail.selected_project = Some(pid);
+                    } else if self.git_rail.selected_project.is_none() {
+                        self.git_rail.scope = crate::git::GitRailScope::AllProjects;
+                    }
+                    #[cfg(feature = "live")]
+                    {
+                        let force = self.git_rail.repos.is_empty()
+                            || self.git_rail.last_local_refresh.is_none_or(|t| t.elapsed() >= Duration::from_secs(5));
+                        self.spawn_git_repo_refresh(force, cx);
+                        self.spawn_git_pr_refresh(false, cx);
+                    }
+                }
+            }
+            Msg::GitRailClose => {
+                self.git_rail.open = false;
+            }
+            Msg::GitRailWidth(w) => {
+                self.git_rail.width = w.clamp(crate::git::MIN_RAIL_WIDTH, crate::git::MAX_RAIL_WIDTH);
+            }
+            Msg::GitRailScope(scope) => {
+                self.git_rail.scope = scope;
+                if scope == crate::git::GitRailScope::Project && self.git_rail.selected_project.is_none() {
+                    let active_git_pid = match self.page {
+                        Page::Conversation(id) => self
+                            .conversation(id)
+                            .and_then(|c| c.project.as_deref())
+                            .and_then(|pid| self.projects.iter().find(|p| p.id == pid))
+                            .filter(|p| {
+                                self.git_rail.repo_for_project(p).is_some()
+                                    || p.paths.iter().any(|r| r.git_branch.is_some() || r.git_repo.is_some())
+                            })
+                            .map(|p| p.id.clone()),
+                        _ => None,
+                    };
+                    self.git_rail.selected_project = active_git_pid.or_else(|| {
+                        self.projects
+                            .iter()
+                            .find(|p| {
+                                self.git_rail.repo_for_project(p).is_some()
+                                    || p.paths.iter().any(|r| r.git_branch.is_some() || r.git_repo.is_some())
+                            })
+                            .map(|p| p.id.clone())
+                    });
+                }
+            }
+            Msg::GitRailSelectProject(pid) => {
+                self.git_rail.selected_project = Some(pid);
+                self.git_rail.scope = crate::git::GitRailScope::Project;
+                self.git_rail.expanded_branch = None;
+            }
+            Msg::GitRailToggleBranch(root, branch) => {
+                let key = (root, branch);
+                if self.git_rail.expanded_branch.as_ref() == Some(&key) {
+                    self.git_rail.expanded_branch = None;
+                } else {
+                    self.git_rail.expanded_branch = Some(key);
+                }
+            }
+            Msg::GitRailToggleStale(root) => {
+                if !self.git_rail.show_stale.remove(&root) {
+                    self.git_rail.show_stale.insert(root);
+                }
+            }
+            Msg::GitRailRefresh => {
+                #[cfg(feature = "live")]
+                {
+                    self.spawn_git_repo_refresh(true, cx);
+                    self.spawn_git_pr_refresh(true, cx);
+                }
+            }
+            Msg::GitReposUpdated { repos, fingerprints } => {
+                self.git_rail.refreshing = false;
+                self.git_rail.last_local_refresh = Some(Instant::now());
+                self.git_rail.fingerprints = fingerprints;
+                for (root, mut snap) in repos {
+                    if let Some(prev) = self.git_rail.repos.get(&root) {
+                        snap.prs = prev.prs.clone();
+                    }
+                    snap.apply_pr_parents();
+                    // Sync project path badges directly from fresh snapshot.
+                    let primary_branch = snap.primary_worktree().and_then(|w| w.branch.clone());
+                    let slug = snap.repo_slug.clone();
+                    for p in &mut self.projects {
+                        for path_item in &mut p.paths {
+                            if path_item.path == root {
+                                if let Some(br) = &primary_branch {
+                                    path_item.git_branch = Some(br.clone());
+                                }
+                                if slug.is_some() {
+                                    path_item.git_repo.clone_from(&slug);
+                                }
+                            }
+                        }
+                    }
+                    self.git_rail.repos.insert(root, snap);
+                }
+            }
+            Msg::GitRepoPrsUpdated { repo_prs, project_prs, conv_prs } => {
+                self.git_rail.pr_refreshing = false;
+                self.git_rail.last_pr_refresh = Some(Instant::now());
+                for (root, details) in repo_prs {
+                    if let Some(snap) = self.git_rail.repos.get_mut(&root) {
+                        snap.prs.clear();
+                        for pr in details {
+                            snap.prs.entry(pr.head_branch.clone()).or_insert(pr);
+                        }
+                        snap.apply_pr_parents();
+                    }
+                }
                 for (pid, pr) in project_prs {
                     if let Some(p) = self.projects.iter_mut().find(|p| p.id == pid)
                         && let Some(first) = p.paths.first_mut()

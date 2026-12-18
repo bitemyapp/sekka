@@ -262,7 +262,7 @@ fn completed_header(open: bool, threads: &[&Conversation]) -> Element<Msg> {
     row_of(vec![toggle]).align(Align::Center).padding([5.0, 0.0, 0.0, 0.0]).width(Fill).into()
 }
 
-fn project_monogram(raw: &str) -> String {
+pub(super) fn project_monogram(raw: &str) -> String {
     let trimmed = raw.trim().trim_start_matches('@');
     let words: Vec<&str> = trimmed.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
     if words.len() >= 2 {
@@ -277,7 +277,7 @@ fn project_monogram(raw: &str) -> String {
     }
 }
 
-fn project_dye(seed: &str) -> Role {
+pub(super) fn project_dye(seed: &str) -> Role {
     const DYES: [Role; 5] = [Role::Danger, Role::Accent, Role::Success, Role::Violet, Role::Warning];
     let mut hash: u64 = 0xcbf29ce484222325;
     for b in seed.as_bytes() {
@@ -288,7 +288,7 @@ fn project_dye(seed: &str) -> Role {
 }
 
 /// 16×16 Aizome dye-tinted monogram stamp ("hanko") for a project.
-fn hanko_badge(monogram: String, dye: Option<Role>, selected: bool) -> Element<Msg> {
+pub(super) fn hanko_badge(monogram: String, dye: Option<Role>, selected: bool) -> Element<Msg> {
     let fg_role = if selected { Role::OnSelection } else { dye.unwrap_or(Role::Text3) };
     let bg = canvas((dye, selected), |canvas, rect, &(dye, selected), theme| {
         let fill = if selected {
