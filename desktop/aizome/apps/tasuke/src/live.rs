@@ -2105,6 +2105,8 @@ fn project(p: &agent::Project, look: bool) -> ProjectItem {
                 path: path.display().to_string(),
                 exists: !look || path.is_dir(),
                 git_branch: look.then(|| agent::projects::inspect_git_branch(path)).flatten(),
+                git_repo: look.then(|| agent::projects::inspect_git_repo_slug(path)).flatten(),
+                git_pr: None,
             })
             .collect(),
         description: p.description.clone(),
@@ -2431,13 +2433,114 @@ pub fn save_last_project(env: &Env, project: Option<&str>) {
     }
 }
 
-/// Inspect a local folder for existence and current git branch (fast, pure Rust).
+/// Inspect a local folder for existence and current git branch/repo (fast, pure Rust).
 pub fn inspect_folder_item(path: &std::path::Path) -> crate::app::ProjectPathItem {
     crate::app::ProjectPathItem {
         path: path.display().to_string(),
         exists: path.is_dir(),
         git_branch: agent::projects::inspect_git_branch(path),
+        git_repo: agent::projects::inspect_git_repo_slug(path),
+        git_pr: None,
     }
+}
+
+/// Non-blocking background PR status refresh via `gh` CLI (best-effort; silently
+/// returns empty when `gh` is unavailable, offline, or unauthenticated).
+pub fn refresh_git_prs(
+    branch_queries: &[(String, String, String)],
+    conv_queries: &[(ConvId, String, u64)],
+) -> (Vec<(String, crate::app::PrInfo)>, Vec<(ConvId, crate::app::PrInfo)>) {
+    use std::collections::HashMap;
+    use std::process::{Command, Stdio};
+
+    use crate::app::{PrInfo, PrState};
+
+    fn parse_state(state: Option<&str>, draft: bool) -> PrState {
+        match state.unwrap_or("").to_ascii_uppercase().as_str() {
+            "MERGED" => PrState::Merged,
+            "CLOSED" => PrState::Closed,
+            _ if draft => PrState::Draft,
+            _ => PrState::Open,
+        }
+    }
+
+    // Quick presence check so offline/no-gh systems never spawn per-project processes.
+    let gh_ok = Command::new("gh")
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    if !gh_ok {
+        return (Vec::new(), Vec::new());
+    }
+
+    let mut project_prs = Vec::new();
+    for (pid, path, branch) in branch_queries {
+        let Ok(out) = Command::new("gh")
+            .current_dir(path)
+            .args(["pr", "list", "--head", branch, "--state", "all", "--limit", "1", "--json", "number,state,isDraft"])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+        else {
+            continue;
+        };
+        if !out.status.success() {
+            continue;
+        }
+        if let Ok(serde_json::Value::Array(items)) = serde_json::from_slice(&out.stdout)
+            && let Some(first) = items.first()
+            && let Some(number) = first.get("number").and_then(serde_json::Value::as_u64)
+        {
+            let state = parse_state(
+                first.get("state").and_then(serde_json::Value::as_str),
+                first.get("isDraft").and_then(serde_json::Value::as_bool).unwrap_or(false),
+            );
+            project_prs.push((pid.clone(), PrInfo { number, state }));
+        }
+    }
+
+    let mut cache: HashMap<(String, u64), Option<PrInfo>> = HashMap::new();
+    let mut conv_prs = Vec::new();
+    for (cid, repo, num) in conv_queries {
+        let key = (repo.clone(), *num);
+        let info = cache
+            .entry(key)
+            .or_insert_with(|| {
+                let out = Command::new("gh")
+                    .args([
+                        "pr",
+                        "view",
+                        &num.to_string(),
+                        "--repo",
+                        repo,
+                        "--json",
+                        "number,state,isDraft",
+                    ])
+                    .stdin(Stdio::null())
+                    .stderr(Stdio::null())
+                    .output()
+                    .ok()?;
+                if !out.status.success() {
+                    return None;
+                }
+                let val: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
+                let number = val.get("number").and_then(serde_json::Value::as_u64).unwrap_or(*num);
+                let state = parse_state(
+                    val.get("state").and_then(serde_json::Value::as_str),
+                    val.get("isDraft").and_then(serde_json::Value::as_bool).unwrap_or(false),
+                );
+                Some(PrInfo { number, state })
+            })
+            .clone();
+        if let Some(pr) = info {
+            conv_prs.push((*cid, pr));
+        }
+    }
+
+    (project_prs, conv_prs)
 }
 
 /// Open a folder in Hako (Aizome's file manager).

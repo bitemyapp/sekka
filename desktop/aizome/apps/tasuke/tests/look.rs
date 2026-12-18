@@ -317,7 +317,13 @@ fn project_picker_in_night_and_day() {
             app.projects.push(ProjectItem {
                 id: id.into(),
                 name: name.into(),
-                paths: vec![ProjectPathItem { path: path.into(), exists: true, git_branch: branch.map(str::to_owned) }],
+                paths: vec![ProjectPathItem {
+                    path: path.into(),
+                    exists: true,
+                    git_branch: branch.map(str::to_owned),
+                    git_repo: None,
+                    git_pr: None,
+                }],
                 description: format!("{name} workspace"),
                 last_used: now - age_ms,
             });

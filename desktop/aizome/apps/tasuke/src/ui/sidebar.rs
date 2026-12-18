@@ -6,20 +6,31 @@ use std::path::Path;
 use aizome_kit::element::MsgFn;
 use aizome_kit::hash::PaintHasher;
 use aizome_kit::prelude::*;
+use aizome_kit::sidestep_ui::kurbo::RoundedRect;
 use aizome_kit::sidestep_ui::PointerButton;
 use aizome_kit::widget::{Event, EventCx, Focusable, PaintCx, SemanticAction, SemanticRole, Semantics, Status, Widget};
-use aizome_kit::widgets::layout::{column as column_of, row as row_of};
+use aizome_kit::widgets::layout::{column as column_of, row as row_of, stack as stack_of};
 use aizome_kit::{column, row};
 
-use crate::app::{ConvId, Conversation, MachineEntry, Msg, Page, ProjectItem, Tasuke};
+use crate::app::{ConvId, Conversation, MachineEntry, Msg, Page, PrState, ProjectItem, Tasuke};
 
-/// Whether a conversation matches every search word (title, project, or user turns).
+/// Whether a conversation matches every search word (title, project, repo, or user turns).
 fn matches(app: &Tasuke, c: &Conversation, words: &str) -> bool {
     use crate::transcript::Body;
     let has = |text: &str, word: &str| text.to_lowercase().contains(word);
     words.to_lowercase().split_whitespace().all(|word| {
         has(&c.title, word)
-            || c.project.as_deref().is_some_and(|p| has(&format!("@{p}"), word) || has(app.project_name(p), word))
+            || c.project.as_deref().is_some_and(|p| {
+                has(&format!("@{p}"), word)
+                    || has(app.project_name(p), word)
+                    || app
+                        .projects
+                        .iter()
+                        .find(|proj| proj.id == p)
+                        .and_then(|proj| proj.paths.first())
+                        .and_then(|root| root.git_repo.as_deref())
+                        .is_some_and(|repo| has(repo, word))
+            })
             || c.transcript.items.iter().any(|i| matches!(&i.body, Body::User { text, .. } if has(text, word)))
     })
 }
@@ -251,6 +262,53 @@ fn completed_header(open: bool, threads: &[&Conversation]) -> Element<Msg> {
     row_of(vec![toggle]).align(Align::Center).padding([5.0, 0.0, 0.0, 0.0]).width(Fill).into()
 }
 
+fn project_monogram(raw: &str) -> String {
+    let trimmed = raw.trim().trim_start_matches('@');
+    let words: Vec<&str> = trimmed.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    if words.len() >= 2 {
+        let a = words[0].chars().next().unwrap_or(' ');
+        let b = words[1].chars().next().unwrap_or(' ');
+        format!("{a}{b}").to_uppercase()
+    } else if let Some(first) = words.first() {
+        let chars: String = first.chars().take(2).collect();
+        chars.to_uppercase()
+    } else {
+        "—".to_owned()
+    }
+}
+
+fn project_dye(seed: &str) -> Role {
+    const DYES: [Role; 5] = [Role::Danger, Role::Accent, Role::Success, Role::Violet, Role::Warning];
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for b in seed.as_bytes() {
+        hash ^= u64::from(*b);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    DYES[(hash as usize) % DYES.len()]
+}
+
+/// 16×16 Aizome dye-tinted monogram stamp ("hanko") for a project.
+fn hanko_badge(monogram: String, dye: Option<Role>, selected: bool) -> Element<Msg> {
+    let fg_role = if selected { Role::OnSelection } else { dye.unwrap_or(Role::Text3) };
+    let bg = canvas((dye, selected), |canvas, rect, &(dye, selected), theme| {
+        let fill = if selected {
+            theme.role(Role::OnSelection).with_alpha(0.18)
+        } else if let Some(role) = dye {
+            theme.role(role).with_alpha(0.16)
+        } else {
+            theme.role(Role::Text3).with_alpha(0.12)
+        };
+        canvas.fill(&RoundedRect::from_rect(rect, 2.0), fill);
+    })
+    .width(16.0)
+    .height(16.0);
+    let label = container(text(monogram).mono().size(8.5).weight(700.0).role(fg_role))
+        .center()
+        .width(16.0)
+        .height(16.0);
+    stack_of(vec![bg.into(), label.into()]).width(16.0).height(16.0).into()
+}
+
 fn thread(app: &Tasuke, c: &Conversation, project: Option<&ProjectItem>, selected: bool) -> Element<Msg> {
     if app.renaming == Some(c.id) {
         let mut editor = column![
@@ -284,7 +342,6 @@ fn thread(app: &Tasuke, c: &Conversation, project: Option<&ProjectItem>, selecte
     if c.completed {
         tip.push_str(" · Completed");
     }
-    let mut title = vec![];
     if c.unseen_reply {
         tip.push_str(" · New reply");
     }
@@ -294,15 +351,38 @@ fn thread(app: &Tasuke, c: &Conversation, project: Option<&ProjectItem>, selecte
         (app.machines.local_label(), Icon::Laptop, quiet)
     };
     tip.push_str(&format!(" · On {machine_full}"));
-    if !c.is_remote() && app.is_voice_target(c) {
-        title.push(icon(Icon::Mic).size(12.0).role(accent).into());
+    let voice_target = !c.is_remote() && app.is_voice_target(c);
+    if voice_target {
         tip.push_str(" · Pinned for voice");
-    }
-    if c.pinned {
-        title.push(icon(Icon::Pin).size(11.5).role(accent).into());
     }
     let waits = c.needs_you();
     let working = c.is_busy() && !waits;
+    if waits {
+        tip.push_str(" · Waiting for your approval");
+    }
+
+    // Row 1: Hanko dye monogram + optional pin/voice + repo/project label + right-aligned time.
+    let (monogram, dye, repo_label) = if let Some(p) = project {
+        let repo = p.paths.first().and_then(|r| r.git_repo.clone()).unwrap_or_else(|| p.name.clone());
+        (project_monogram(&p.name), Some(project_dye(&p.id)), repo)
+    } else if let Some(key) = &c.project {
+        (project_monogram(key), Some(project_dye(key)), format!("@{key}"))
+    } else {
+        ("—".to_owned(), None, "No project".to_owned())
+    };
+    let time = app.clock().brief(c.updated);
+    let mut row1: Vec<Element<Msg>> = vec![hanko_badge(monogram, dye, selected)];
+    if c.pinned {
+        row1.push(icon(Icon::Pin).size(11.0).role(quiet).into());
+    }
+    if voice_target {
+        row1.push(icon(Icon::Mic).size(11.0).role(accent).into());
+    }
+    row1.push(text(repo_label.clone()).size(11.0).weight(500.0).role(quiet).width(Fill).into());
+    row1.push(text(time).mono().size(10.5).role(quiet).into());
+
+    // Row 2: Waiting/Working square mark + uncluttered session title + unread dot.
+    let mut row2: Vec<Element<Msg>> = Vec::new();
     if waits || working {
         let mark_role = if selected {
             Role::OnSelection
@@ -311,23 +391,16 @@ fn thread(app: &Tasuke, c: &Conversation, project: Option<&ProjectItem>, selecte
         } else {
             Role::Accent
         };
-        title.insert(
-            0,
-            container(
-                canvas(mark_role, |canvas, rect, &role, theme| {
-                    canvas.fill_rect(rect, theme.role(role));
-                })
-                .width(6.0)
-                .height(6.0),
-            )
-            .padding([0.0, 4.0, 0.0, 0.0])
+        row2.push(
+            canvas(mark_role, |canvas, rect, &role, theme| {
+                canvas.fill_rect(rect, theme.role(role));
+            })
+            .width(6.0)
+            .height(6.0)
             .into(),
         );
     }
-    if waits {
-        tip.push_str(" · Waiting for your approval");
-    }
-    title.push(
+    row2.push(
         text(c.title.clone())
             .size(13.0)
             .weight(if selected || c.unseen_reply { 600.0 } else { 450.0 })
@@ -336,23 +409,35 @@ fn thread(app: &Tasuke, c: &Conversation, project: Option<&ProjectItem>, selecte
             .into(),
     );
     if c.unseen_reply {
-        title.push(icon(Icon::Dot).size(14.0).role(accent).into());
+        row2.push(icon(Icon::Dot).size(14.0).role(accent).into());
     }
-    let mut prefixes = Vec::new();
-    if c.is_busy() || c.needs_you() || c.pinned || c.completed {
-        if let Some(p) = project {
-            prefixes.push(p.name.clone());
-        } else if let Some(key) = &c.project {
-            prefixes.push(format!("@{key}"));
-        }
-    }
+
+    // Row 3: Machine badge on left + Git PR/branch + provider brand mark on right.
+    let pr = c.effective_pr(project);
+    let branch = (!c.is_remote())
+        .then(|| project.and_then(|p| p.paths.first()).and_then(|r| r.git_branch.as_deref()))
+        .flatten();
     let model_choice = c.latest_model();
     let model_text = if let Some(choice) = model_choice {
         Some(app.models.choice_name(choice))
     } else {
         c.remote.as_ref().and_then(|r| r.model_label.clone())
     };
-    let mut tip_parts = prefixes.clone();
+    let mut tip_parts = Vec::new();
+    if project.is_some() || c.project.is_some() {
+        tip_parts.push(repo_label);
+    }
+    if let Some(pr) = &pr {
+        let state = match pr.state {
+            PrState::Open => "open",
+            PrState::Merged => "merged",
+            PrState::Draft => "draft",
+            PrState::Closed => "closed",
+        };
+        tip_parts.push(format!("PR #{} ({state})", pr.number));
+    } else if let Some(br) = branch {
+        tip_parts.push(br.to_owned());
+    }
     if let Some(choice) = model_choice {
         tip_parts.push(app.models.choice_label(choice));
     } else if let Some(model) = &model_text {
@@ -361,48 +446,65 @@ fn thread(app: &Tasuke, c: &Conversation, project: Option<&ProjectItem>, selecte
     if !tip_parts.is_empty() {
         tip.push_str(&format!("\n{}", tip_parts.join(" · ")));
     }
-    let prefix = prefixes.join("  ");
-    let mut sub_left: Vec<Element<Msg>> = Vec::new();
-    if !prefix.is_empty() {
-        if model_text.is_some() {
-            sub_left.push(text(prefix).size(11.0).role(quiet).into());
-        } else {
-            sub_left.push(text(prefix).size(11.0).role(quiet).width(Fill).into());
-        }
-    }
-    if let Some(choice) = model_choice {
-        let brand = super::brand_icons::Brand::from_choice(Some(choice));
-        sub_left.push(super::brand_icons::brand_icon_inline(brand, 11.5, selected));
-    }
-    if let Some(model) = model_text {
-        sub_left.push(text(model).size(11.0).role(quiet).width(Fill).into());
-    } else if sub_left.is_empty() {
-        sub_left.push(text("").size(11.0).role(quiet).width(Fill).into());
-    }
+
     let machine_short = super::conversation::compact_name(machine_full, 16);
-    let machine_badge: Element<Msg> = row![
+    let row3_left: Element<Msg> = row![
         icon(machine_icon).size(11.0).role(machine_role),
         text(machine_short)
             .size(11.0)
             .weight(if c.is_remote() { 550.0 } else { 450.0 })
-            .role(machine_role),
+            .role(machine_role)
+            .width(Fill),
     ]
     .align(Align::Center)
-    .spacing(3.0)
+    .spacing(4.0)
+    .width(Fill)
     .into();
-    let time = app.clock().brief(c.updated);
-    let sub_right = row![machine_badge, text("·").size(11.0).role(quiet), text(time).size(11.0).role(quiet)]
-        .align(Align::Center)
-        .spacing(4.0);
-    let body = column![
-        row_of(title).align(Align::Center).spacing(3.0).width(Fill),
-        row![row_of(sub_left).align(Align::Center).spacing(4.0).width(Fill), sub_right]
+
+    let mut row3_right: Vec<Element<Msg>> = Vec::new();
+    if let Some(pr) = pr {
+        let (glyph, pr_role) = match pr.state {
+            PrState::Open => (Icon::GitPullRequest, if selected { Role::OnSelection } else { Role::Success }),
+            PrState::Merged => (Icon::GitMerge, if selected { Role::OnSelection } else { Role::Violet }),
+            PrState::Draft | PrState::Closed => (Icon::GitPullRequest, quiet),
+        };
+        row3_right.push(
+            row![
+                icon(glyph).size(11.0).role(pr_role),
+                text(pr.number.to_string()).mono().size(10.5).weight(550.0).role(pr_role),
+            ]
             .align(Align::Center)
-            .spacing(6.0)
-            .width(Fill)
+            .spacing(3.0)
+            .into(),
+        );
+    } else if let Some(br) = branch {
+        let short_br = super::conversation::compact_name(br, 14);
+        row3_right.push(
+            row![icon(Icon::GitBranch).size(11.0).role(quiet), text(short_br).mono().size(10.5).role(quiet)]
+                .align(Align::Center)
+                .spacing(3.0)
+                .into(),
+        );
+    }
+    if let Some(choice) = model_choice {
+        let brand = super::brand_icons::Brand::from_choice(Some(choice));
+        row3_right.push(super::brand_icons::brand_icon_inline(brand, 13.0, selected));
+    } else if model_text.is_some() {
+        row3_right.push(super::brand_icons::brand_icon_inline(super::brand_icons::Brand::Local, 13.0, selected));
+    }
+
+    let mut row3: Vec<Element<Msg>> = vec![row3_left];
+    if !row3_right.is_empty() {
+        row3.push(row_of(row3_right).align(Align::Center).spacing(7.0).into());
+    }
+
+    let body = column![
+        row_of(row1).align(Align::Center).spacing(5.0).width(Fill),
+        row_of(row2).align(Align::Center).spacing(5.0).width(Fill),
+        row_of(row3).align(Align::Center).spacing(6.0).width(Fill),
     ]
-    .padding([5.0, 10.0, 5.0, if c.is_busy() || c.needs_you() || c.pinned { 10.0 } else { 24.0 }])
-    .spacing(2.0)
+    .padding([6.0, 9.0, 6.0, 9.0])
+    .spacing(2.5)
     .width(Fill);
     let item =
         action(body.into(), Msg::Show(Page::Conversation(c.id)), tip, selected, None).id(format!("thread-{}", c.id.0));

@@ -375,6 +375,8 @@ pub struct Conversation {
     pub local_daemon_turn: bool,
     /// Peer daemon binding when this conversation runs on another machine.
     pub remote: Option<RemoteConv>,
+    /// Pull / merge request linked to or detected for this conversation.
+    pub pr: Option<PrInfo>,
     #[cfg(feature = "live")]
     pub session: Option<tasuke_agent::Session>,
 }
@@ -452,6 +454,7 @@ impl Conversation {
             daemon_running: false,
             local_daemon_turn: false,
             remote: None,
+            pr: None,
             #[cfg(feature = "live")]
             session: None,
         }
@@ -482,6 +485,74 @@ impl Conversation {
     pub fn needs_you(&self) -> bool {
         self.transcript.pending_approval().is_some()
     }
+
+    /// Scan this conversation's transcript (newest first) for a forge PR URL
+    /// (`.../pull/<n>`, `.../pulls/<n>`, or `.../-/merge_requests/<n>`).
+    pub fn detected_pr_ref(&self) -> Option<(Option<String>, u64)> {
+        use crate::transcript::Body;
+        for item in self.transcript.items.iter().rev() {
+            let candidate = match &item.body {
+                Body::Answer(a) => find_pr_url(&a.text),
+                Body::User { text, .. } => find_pr_url(text),
+                Body::Tool(t) => t.output.as_ref().and_then(|o| find_pr_url(&o.text)),
+                _ => None,
+            };
+            if candidate.is_some() {
+                return candidate;
+            }
+        }
+        None
+    }
+
+    /// Effective pull request badge for this conversation: explicit/live `pr`,
+    /// else a PR URL referenced in its transcript, else the project's branch PR.
+    pub fn effective_pr<'a>(&'a self, project: Option<&'a ProjectItem>) -> Option<PrInfo> {
+        if let Some(pr) = &self.pr {
+            return Some(pr.clone());
+        }
+        if let Some((_, number)) = self.detected_pr_ref() {
+            return Some(PrInfo { number, state: PrState::Open });
+        }
+        project.and_then(|p| p.paths.first()).and_then(|root| root.git_pr.clone())
+    }
+}
+
+/// Extract `(Some("owner/repo"), number)` from a GitHub / Codeberg / GitLab PR URL in `text`.
+pub(crate) fn find_pr_url(text: &str) -> Option<(Option<String>, u64)> {
+    let mut best = None;
+    let mut rest = text;
+    while let Some(idx) = rest.find("https://") {
+        let after_scheme = &rest[idx + "https://".len()..];
+        let end = after_scheme
+            .find(|c: char| c.is_whitespace() || matches!(c, ')' | ']' | '>' | '"' | '\'' | '`'))
+            .unwrap_or(after_scheme.len());
+        let url = &after_scheme[..end];
+        if let Some(parsed) = parse_pr_url_path(url) {
+            best = Some(parsed);
+        }
+        rest = &after_scheme[end..];
+    }
+    best
+}
+
+fn parse_pr_url_path(host_and_path: &str) -> Option<(Option<String>, u64)> {
+    let (_, path) = host_and_path.split_once('/')?;
+    let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    // GitHub / Forgejo / Codeberg: owner/repo/pull(s)/<num>
+    if segs.len() >= 4 && matches!(segs[2], "pull" | "pulls") {
+        let num_str = segs[3].split(['#', '?', '/']).next()?;
+        if let Ok(num) = num_str.parse::<u64>() {
+            return Some((Some(format!("{}/{}", segs[0], segs[1])), num));
+        }
+    }
+    // GitLab: owner/repo/-/merge_requests/<num>
+    if segs.len() >= 5 && segs[2] == "-" && segs[3] == "merge_requests" {
+        let num_str = segs[4].split(['#', '?', '/']).next()?;
+        if let Ok(num) = num_str.parse::<u64>() {
+            return Some((Some(format!("{}/{}", segs[0], segs[1])), num));
+        }
+    }
+    None
 }
 
 /// The model the assistant uses, as the composer's chip shows it.
@@ -832,12 +903,30 @@ pub struct Note {
     pub sessions: Vec<String>,
 }
 
+/// State of a pull / merge request shown on a sidebar session card.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PrState {
+    Open,
+    Merged,
+    Draft,
+    Closed,
+}
+
+/// Compact pull / merge request badge metadata.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PrInfo {
+    pub number: u64,
+    pub state: PrState,
+}
+
 /// One workspace/repository path belonging to a Project.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProjectPathItem {
     pub path: String,
     pub exists: bool,
     pub git_branch: Option<String>,
+    pub git_repo: Option<String>,
+    pub git_pr: Option<PrInfo>,
 }
 
 /// A named project grouping code/repository roots and project-scoped memories.
@@ -1564,6 +1653,10 @@ pub enum Msg {
     ProjectPickerSubmit,
     ProjectPickerClose,
     ProjectListFilter(String),
+    GitPrsUpdated {
+        project_prs: Vec<(String, PrInfo)>,
+        conv_prs: Vec<(ConvId, PrInfo)>,
+    },
     // Voice.
     VoiceTrigger(u8),
     VoiceWakePhrases(String),
@@ -2837,6 +2930,52 @@ impl Tasuke {
     /// The picture at `path`, shrunk: asked for once, then kept.
     pub fn thumb(&self, path: &std::path::Path) -> Option<&Thumb> {
         self.thumbs.get(path)
+    }
+
+    #[cfg(feature = "live")]
+    fn spawn_git_pr_refresh(&self, cx: &mut Cx<Msg>) {
+        if !matches!(self.backend, Backend::Live(_)) {
+            return;
+        }
+        let branch_queries: Vec<(String, String, String)> = self
+            .projects
+            .iter()
+            .filter_map(|p| {
+                let first = p.paths.first()?;
+                if !first.exists {
+                    return None;
+                }
+                let branch = first.git_branch.as_deref()?;
+                if matches!(branch, "main" | "master" | "HEAD") || branch.starts_with("detached@") {
+                    return None;
+                }
+                Some((p.id.clone(), first.path.clone(), branch.to_owned()))
+            })
+            .take(12)
+            .collect();
+        let conv_queries: Vec<(ConvId, String, u64)> = self
+            .conversations
+            .iter()
+            .filter_map(|c| {
+                let (repo, num) = c.detected_pr_ref()?;
+                let repo = repo.or_else(|| {
+                    c.project
+                        .as_deref()
+                        .and_then(|pid| self.projects.iter().find(|p| p.id == pid))
+                        .and_then(|p| p.paths.first())
+                        .and_then(|root| root.git_repo.clone())
+                })?;
+                Some((c.id, repo, num))
+            })
+            .take(16)
+            .collect();
+        if branch_queries.is_empty() && conv_queries.is_empty() {
+            return;
+        }
+        cx.spawn(move || {
+            let (project_prs, conv_prs) = crate::live::refresh_git_prs(&branch_queries, &conv_queries);
+            Msg::GitPrsUpdated { project_prs, conv_prs }
+        });
     }
 
     fn want_thumbs(&mut self, cx: &mut Cx<Msg>) {
@@ -4405,6 +4544,21 @@ impl Tasuke {
             Msg::Loaded(l) => {
                 crate::live::loaded(self, *l, cx);
                 self.want_thumbs(cx);
+                self.spawn_git_pr_refresh(cx);
+            }
+            Msg::GitPrsUpdated { project_prs, conv_prs } => {
+                for (pid, pr) in project_prs {
+                    if let Some(p) = self.projects.iter_mut().find(|p| p.id == pid)
+                        && let Some(first) = p.paths.first_mut()
+                    {
+                        first.git_pr = Some(pr);
+                    }
+                }
+                for (cid, pr) in conv_prs {
+                    if let Some(c) = self.conversation_mut(cid) {
+                        c.pr = Some(pr);
+                    }
+                }
             }
             #[cfg(feature = "live")]
             Msg::DaemonEvent(ev) => crate::live::on_daemon_event(self, *ev, cx),
@@ -5334,6 +5488,8 @@ impl Tasuke {
                             path: "/home/alice/work/wow-quest-pilot".into(),
                             exists: true,
                             git_branch: Some("main".into()),
+                            git_repo: None,
+                            git_pr: None,
                         };
                         self.handle(Msg::ProjectFoldersPicked(target, Ok(vec![sample])), cx);
                     }

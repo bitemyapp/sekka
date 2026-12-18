@@ -531,7 +531,13 @@ fn project_selector_scales_with_mru_order_and_live_filtering() {
         app.projects.push(ProjectItem {
             id: id.into(),
             name: name.into(),
-            paths: vec![ProjectPathItem { path: path.into(), exists: true, git_branch: branch.map(str::to_owned) }],
+            paths: vec![ProjectPathItem {
+                path: path.into(),
+                exists: true,
+                git_branch: branch.map(str::to_owned),
+                git_repo: None,
+                git_pr: None,
+            }],
             description: format!("{name} workspace"),
             last_used: now - hours_ago * 3_600_000,
         });
@@ -1107,6 +1113,8 @@ fn new_conversation_defaults_to_last_used_or_interacted_project() {
             path: "/home/alice/work/alpha-api".into(),
             exists: true,
             git_branch: Some("main".into()),
+            git_repo: None,
+            git_pr: None,
         }],
         description: "Alpha service".into(),
         last_used: now - 7_200_000,
@@ -1118,6 +1126,8 @@ fn new_conversation_defaults_to_last_used_or_interacted_project() {
             path: "/home/alice/work/beta-svc".into(),
             exists: true,
             git_branch: Some("main".into()),
+            git_repo: None,
+            git_pr: None,
         }],
         description: "Beta service".into(),
         last_used: now - 3_600_000,
@@ -1804,6 +1814,8 @@ fn project_groups_keep_active_threads_visible_and_ignore_picker_recency() {
     let pending = app.recent().into_iter().find(|c| c.needs_you() && c.project.is_some()).unwrap().id;
     let mut h = Harness::with(app, Appearance::default(), false);
     let w = h.window();
+    // Give the 3-row sidebar cards enough vertical room so every group header and row is clickable without scrolling.
+    h.resize(w, aizome_kit::Size::new(1160.0, 960.0));
     let row = |h: &Harness<Tasuke>, id: tasuke_window::app::ConvId| h.find_id(w, &format!("thread-{}", id.0));
     let pos = |h: &Harness<Tasuke>, id| h.find_id(w, id).unwrap().y0;
     assert!(row(&h, pending).unwrap().y0 < row(&h, active).unwrap().y0);
@@ -1811,7 +1823,13 @@ fn project_groups_keep_active_threads_visible_and_ignore_picker_recency() {
     assert!(pos(&h, "group-os") < pos(&h, "group-docs"));
     assert!(pos(&h, "group-docs") < pos(&h, "group-"));
     assert!(h.texts(w).iter().any(|t| t == "sekka · feat/desktop +1"));
-    assert!(h.texts(w).iter().any(|t| t == "Gemini Pro"));
+    assert!(
+        h.semantics(w)
+            .into_iter()
+            .filter_map(|(s, _)| s.label)
+            .any(|l| l.contains("Gemini Pro")),
+        "working row tooltip should carry model name"
+    );
     assert!(!h.texts(w).iter().any(|t| t.contains("Antigravity ·")));
     let before = row(&h, unread).unwrap();
     h.click(w, before.center());
@@ -2201,6 +2219,8 @@ fn pinning_a_session_keeps_it_at_the_top_across_project_groups() {
 
     let mut h = Harness::with(app, Appearance::default(), false);
     let w = h.window();
+    // Give the 3-row sidebar cards enough vertical room so every group header and row is clickable without scrolling.
+    h.resize(w, aizome_kit::Size::new(1160.0, 960.0));
     let row = |h: &Harness<Tasuke>, id: tasuke_window::app::ConvId| h.find_id(w, &format!("thread-{}", id.0));
     let pos = |h: &Harness<Tasuke>, id: &str| h.find_id(w, id).unwrap().y0;
 
@@ -3408,6 +3428,136 @@ fn machines_page_adds_edits_removes_peers_and_toggles_incoming() {
     h.click(w, rm_btn.center());
     assert!(h.program().machines.by_name("gpu-box").is_none());
     assert!(h.program().machines.machines.is_empty());
+}
+
+#[test]
+fn sidebar_thread_cards_show_their_project_name() {
+    use tasuke_window::app::{PrInfo, PrState, ProjectItem, ProjectPathItem};
+
+    let mut app = common::project_threads();
+    let now = app.now();
+    // Add a project without a git remote so both repo-slug and project-name Row 1 labels are covered.
+    app.projects.push(ProjectItem {
+        id: "long-proj".into(),
+        name: "Very Long Workspace Name".into(),
+        paths: vec![ProjectPathItem {
+            path: "/home/sam/work/long-proj".into(),
+            exists: true,
+            git_branch: Some("feat/sidebar-cards".into()),
+            git_repo: None,
+            git_pr: None,
+        }],
+        description: String::new(),
+        last_used: now - 120_000,
+    });
+    let idle_os = app
+        .recent()
+        .into_iter()
+        .find(|c| c.project.as_deref() == Some("os") && !c.is_busy() && !c.needs_you())
+        .expect("idle os thread")
+        .id;
+    let idle_docs = app
+        .recent()
+        .into_iter()
+        .find(|c| c.project.as_deref() == Some("docs") && !c.is_busy() && !c.needs_you())
+        .expect("idle docs thread")
+        .id;
+    let unassigned = app
+        .recent()
+        .into_iter()
+        .find(|c| c.project.is_none() && !c.is_busy() && !c.needs_you())
+        .expect("idle unassigned thread")
+        .id;
+    // Assign `idle_docs` to `long-proj` (shows branch fallback), and give `unassigned` a PR URL in transcript.
+    app.conversation_mut(idle_docs).unwrap().project = Some("long-proj".into());
+    // Also verify a merged PR badge renders cleanly.
+    let working = app.recent().into_iter().find(|c| c.daemon_running).unwrap().id;
+    app.conversation_mut(working).unwrap().pr = Some(PrInfo { number: 498, state: PrState::Merged });
+
+    let h = harness_from(app);
+    let w = h.window();
+    let texts = h.texts(w);
+    // Collapsible project groups remain present alongside 3-row cards.
+    assert!(h.find_id(w, "group-os").is_some());
+    assert!(h.find_id(w, "group-long-proj").is_some());
+    assert!(h.find_id(w, "group-").is_some());
+
+    // Hanko monogram stamps, repo slug, PR numbers, compacted branch, and No project label render.
+    assert!(texts.iter().any(|t| t == "SE"), "Sekka hanko monogram: {texts:?}");
+    assert!(texts.iter().any(|t| t == "VL"), "Very Long Workspace Name hanko monogram: {texts:?}");
+    assert!(texts.iter().any(|t| t == "—"), "unassigned hanko dash: {texts:?}");
+    assert!(texts.iter().any(|t| t == "bitemyapp/sekka"), "git repo slug in Row 1: {texts:?}");
+    assert!(texts.iter().any(|t| t == "525"), "open PR badge on Row 3: {texts:?}");
+    assert!(texts.iter().any(|t| t == "498"), "merged PR badge on Row 3: {texts:?}");
+    assert!(texts.iter().any(|t| t == "feat/sidebar-…"), "compacted branch fallback on Row 3: {texts:?}");
+
+    let os_rect = h.find_id(w, &format!("thread-{}", idle_os.0)).expect("os row");
+    let long_rect = h.find_id(w, &format!("thread-{}", idle_docs.0)).expect("long-proj row");
+    let unassigned_rect = h.find_id(w, &format!("thread-{}", unassigned.0)).expect("unassigned row");
+
+    let label_for = |target: aizome_kit::layout::Rect| {
+        h.semantics(w)
+            .into_iter()
+            .find(|(_, r)| *r == target)
+            .and_then(|(s, _)| s.label)
+            .expect("row semantics label")
+    };
+    let os_label = label_for(os_rect);
+    assert!(
+        os_label.contains("\nbitemyapp/sekka · PR #525 (open) · "),
+        "idle project row tooltip should include repo, PR, and model: {os_label:?}"
+    );
+    let long_label = label_for(long_rect);
+    assert!(
+        long_label.contains("\nVery Long Workspace Name · feat/sidebar-cards · "),
+        "project row tooltip should include full name and branch: {long_label:?}"
+    );
+    let unassigned_label = label_for(unassigned_rect);
+    assert!(
+        !unassigned_label.contains("No project"),
+        "unassigned row tooltip stays concise without repeating No project: {unassigned_label:?}"
+    );
+
+    // Unavailable/deleted projects render their `@slug` fallback and monogram on idle rows too.
+    let mut missing_app = common::project_threads();
+    missing_app.projects.retain(|p| p.id != "os");
+    let missing_idle = missing_app
+        .recent()
+        .into_iter()
+        .find(|c| c.project.as_deref() == Some("os") && !c.is_busy() && !c.needs_you())
+        .expect("idle missing-project thread")
+        .id;
+    let h_missing = harness_from(missing_app);
+    let w_missing = h_missing.window();
+    assert!(
+        h_missing.texts(w_missing).iter().any(|t| t == "@os"),
+        "unavailable project row should show @slug: {:?}",
+        h_missing.texts(w_missing)
+    );
+    let missing_rect = h_missing.find_id(w_missing, &format!("thread-{}", missing_idle.0)).expect("missing row");
+    let missing_label = h_missing
+        .semantics(w_missing)
+        .into_iter()
+        .find(|(_, r)| *r == missing_rect)
+        .and_then(|(s, _)| s.label)
+        .expect("missing row semantics");
+    assert!(missing_label.contains("\n@os · PR #525 (open) · "), "{missing_label:?}");
+
+    // Transcript PR URL detection works offline without `gh`.
+    let mut pr_app = Tasuke::fixture("home").unwrap();
+    let cid = pr_app.recent()[0].id;
+    pr_app.conversation_mut(cid).unwrap().transcript.user(
+        "Please check https://github.com/theoogabear/sekka/pull/536 before merging",
+        1000,
+    );
+    assert_eq!(
+        pr_app.conversation(cid).unwrap().detected_pr_ref(),
+        Some((Some("theoogabear/sekka".into()), 536))
+    );
+    assert_eq!(
+        pr_app.conversation(cid).unwrap().effective_pr(None),
+        Some(PrInfo { number: 536, state: PrState::Open })
+    );
 }
 
 fn harness_from(app: Tasuke) -> Harness<Tasuke> {
