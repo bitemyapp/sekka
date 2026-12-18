@@ -235,6 +235,8 @@ pub struct Conversation {
     pub title_manual: bool,
     /// True once an LLM title has been persisted or requested for this conversation.
     pub title_generated: bool,
+    /// True while a background title-generation request is currently running.
+    pub title_in_flight: bool,
     /// When it last changed: the sidebar's order.
     pub updated: Millis,
     pub transcript: Transcript,
@@ -325,6 +327,7 @@ impl Conversation {
             title: String::new(),
             title_manual: false,
             title_generated: false,
+            title_in_flight: false,
             updated: at,
             transcript: Transcript::new(),
             draft: EditorContent::new(""),
@@ -535,6 +538,10 @@ pub struct Models {
     pub recent_models: Vec<ModelChoice>,
     /// Preferred thinking / reasoning effort (`None` uses model/provider default).
     pub effort: Option<tasuke_models::ThinkingEffort>,
+    /// Optional explicit fast/title model (`None` = Auto fastest available).
+    pub title_model: Option<ModelChoice>,
+    /// Whether the Fast model popover on `Page::Models` is open.
+    pub show_title_model_picker: bool,
     /// The local model in use (none while a cloud model is).
     pub in_use: Option<ModelId>,
     /// The cloud model in use, when it's one.
@@ -1106,6 +1113,7 @@ pub enum Msg {
     RenameCancel,
     RegenerateTitle(ConvId),
     TitleGenerated(ConvId, String, bool),
+    TitleFailed(ConvId),
     /// Mark a conversation completed (moves it to the Completed sidebar section) or reopen it.
     SetCompleted(ConvId, bool),
     /// Pin a conversation to the top of the sidebar, or unpin it back into its group.
@@ -1196,6 +1204,8 @@ pub enum Msg {
     BrowseModels(Option<tasuke_models::Role>),
     ShowHardware(bool),
     ShowOrigins(bool),
+    ShowTitleModelPicker(bool),
+    SetTitleModel(Option<ModelChoice>),
     ToggleModel(ModelId),
     HideOrigin(String, bool),
     Download(ModelId),
@@ -1573,6 +1583,8 @@ impl Tasuke {
                 installs: Installs::new(),
                 recent_models: Vec::new(),
                 effort: None,
+                title_model: None,
+                show_title_model_picker: false,
                 in_use: None,
                 cloud: None,
                 accounts: Vec::new(),
@@ -2615,14 +2627,15 @@ impl Tasuke {
         let memory_changed = std::mem::take(&mut c.transcript.memory_changed);
         let turn_model = c.turn_model.clone();
         let gui_turn = c.turn.is_some();
-        let want_auto_title =
-            finished_done && gui_turn && c.remote.is_none() && !c.title_manual && !c.title_generated;
+        let want_auto_title = finished_done
+            && gui_turn
+            && c.remote.is_none()
+            && !c.title_manual
+            && !c.title_generated
+            && !c.title_in_flight;
         if finished {
             c.turn = None;
             c.turn_started = None;
-        }
-        if want_auto_title {
-            c.title_generated = true;
         }
         if gui_turn && turn_model == self.models.current_choice() {
             if let Some(tps) = tps {
@@ -2636,7 +2649,12 @@ impl Tasuke {
         }
         if want_auto_title {
             #[cfg(feature = "live")]
-            crate::live::generate_title(self, id, false, cx);
+            if crate::live::generate_title(self, id, false, cx)
+                && let Some(c) = self.conversation_mut(id)
+            {
+                c.title_in_flight = true;
+            }
+            let _ = cx;
         }
         if memory_changed {
             self.reload_notes(cx);
@@ -3068,7 +3086,24 @@ impl Tasuke {
                 self.schedule(id, cx);
             }
             #[cfg(feature = "live")]
-            Backend::Live(_) => crate::live::start(self, id, &text, &attachments, cx),
+            Backend::Live(_) => {
+                crate::live::start(self, id, &text, &attachments, cx);
+                let want_early_title = !text.trim().is_empty()
+                    && self.models.can_title_in_parallel()
+                    && self.conversation(id).is_some_and(|c| {
+                        !c.is_remote()
+                            && c.session.is_some()
+                            && !c.title_manual
+                            && !c.title_generated
+                            && !c.title_in_flight
+                    });
+                if want_early_title
+                    && crate::live::generate_title(self, id, false, cx)
+                    && let Some(c) = self.conversation_mut(id)
+                {
+                    c.title_in_flight = true;
+                }
+            }
         }
     }
 
@@ -3482,29 +3517,36 @@ impl Tasuke {
                     return;
                 }
                 #[cfg(feature = "live")]
-                if matches!(self.backend, Backend::Live(_)) {
-                    crate::live::generate_title(self, id, true, cx);
+                if matches!(self.backend, Backend::Live(_))
+                    && crate::live::generate_title(self, id, true, cx)
+                    && let Some(c) = self.conversation_mut(id)
+                {
+                    c.title_in_flight = true;
                 }
                 let _ = cx;
             }
             Msg::TitleGenerated(id, title, force) => {
-                if self.renaming == Some(id) {
-                    return;
+                let renaming = self.renaming == Some(id);
+                if let Some(c) = self.conversation_mut(id) {
+                    c.title_in_flight = false;
+                    if !renaming && (force || !c.title_manual) {
+                        #[cfg(feature = "live")]
+                        if let Some(session) = c.session.as_mut()
+                            && let Ok(false) = session.set_auto_title(&title, force)
+                        {
+                            return;
+                        }
+                        c.title = title;
+                        c.title_generated = true;
+                        if force {
+                            c.title_manual = false;
+                        }
+                    }
                 }
-                if let Some(c) = self.conversation_mut(id)
-                    && (force || !c.title_manual)
-                {
-                    #[cfg(feature = "live")]
-                    if let Some(session) = c.session.as_mut()
-                        && let Ok(false) = session.set_auto_title(&title, force)
-                    {
-                        return;
-                    }
-                    c.title = title;
-                    c.title_generated = true;
-                    if force {
-                        c.title_manual = false;
-                    }
+            }
+            Msg::TitleFailed(id) => {
+                if let Some(c) = self.conversation_mut(id) {
+                    c.title_in_flight = false;
                 }
             }
             Msg::SetCompleted(id, completed) => {
@@ -4062,10 +4104,25 @@ impl Tasuke {
             Msg::BrowseModels(role) => {
                 self.models.browse_role = role;
                 self.models.show_origins = false;
+                self.models.show_title_model_picker = false;
                 self.models.expanded_model = None;
             }
             Msg::ShowHardware(show) => self.models.show_hardware = show,
             Msg::ShowOrigins(show) => self.models.show_origins = show,
+            Msg::ShowTitleModelPicker(show) => self.models.show_title_model_picker = show,
+            Msg::SetTitleModel(choice) => {
+                #[cfg(feature = "live")]
+                if let Backend::Live(env) = &self.backend
+                    && let Err(e) = crate::live::save_title_model(env, choice.as_ref())
+                {
+                    self.models.problem = Some(e);
+                    self.models.show_title_model_picker = false;
+                    return;
+                }
+                self.models.title_model = choice;
+                self.models.show_title_model_picker = false;
+                self.models.problem = None;
+            }
             Msg::ToggleModel(id) => {
                 self.models.expanded_model = (self.models.expanded_model.as_ref() != Some(&id)).then_some(id);
             }

@@ -435,6 +435,207 @@ impl Models {
         rows.extend(connections);
         rows
     }
+
+    pub fn choice_available(&self, choice: &ModelChoice) -> bool {
+        match choice {
+            ModelChoice::Local(id) => self.install(id) == Install::Installed,
+            ModelChoice::Cloud(r) => self.account(r.provider).connected(),
+        }
+    }
+
+    fn fastest_cloud_for(&self, provider: CloudProvider) -> Option<CloudModelRef> {
+        if !self.account(provider).connected() {
+            return None;
+        }
+        match provider {
+            CloudProvider::Anthropic => {
+                let id = self
+                    .catalog
+                    .cloud
+                    .iter()
+                    .find(|c| c.provider == CloudProvider::Anthropic && id_has_token(&c.id, "haiku"))
+                    .map(|c| c.id.clone())
+                    .unwrap_or_else(|| "claude-haiku-5-5".to_owned());
+                Some(CloudModelRef { provider, id })
+            }
+            CloudProvider::OpenAi => {
+                let mut candidates: Vec<&str> = self.openai_models.iter().map(|m| m.id.as_str()).collect();
+                for c in self.catalog.cloud.iter().filter(|c| c.provider == CloudProvider::OpenAi) {
+                    if !candidates.contains(&c.id.as_str()) {
+                        candidates.push(c.id.as_str());
+                    }
+                }
+                let pick = candidates
+                    .iter()
+                    .filter_map(|&id| fast_model_rank(id).map(|rank| (rank, id)))
+                    .min_by_key(|(rank, _)| *rank)
+                    .map(|(_, id)| id);
+                pick.map(|id| CloudModelRef { provider, id: id.to_owned() })
+            }
+            CloudProvider::Google => {
+                let pick = self
+                    .google_models
+                    .iter()
+                    .filter_map(|m| fast_model_rank(&m.id).map(|rank| (rank, m.id.as_str())))
+                    .min_by_key(|(rank, _)| *rank)
+                    .map(|(_, id)| id);
+                if let Some(id) = pick {
+                    Some(CloudModelRef { provider, id: id.to_owned() })
+                } else if self.google_models.is_empty() {
+                    Some(CloudModelRef { provider, id: tasuke_models::acp::DEFAULT_MODEL_ID.to_owned() })
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    /// Best automatic model for instant conversation titles given the active model and connected providers.
+    pub fn auto_title_model(&self) -> Option<ModelChoice> {
+        match self.current_choice() {
+            Some(ModelChoice::Cloud(cur)) => self
+                .fastest_cloud_for(cur.provider)
+                .map(ModelChoice::Cloud)
+                .or(Some(ModelChoice::Cloud(cur))),
+            Some(ModelChoice::Local(id)) => Some(ModelChoice::Local(id)),
+            None => {
+                for p in [CloudProvider::Google, CloudProvider::OpenAi, CloudProvider::Anthropic] {
+                    if let Some(r) = self.fastest_cloud_for(p) {
+                        return Some(ModelChoice::Cloud(r));
+                    }
+                }
+                let mut local: Vec<_> = self
+                    .installs
+                    .keys()
+                    .filter(|id| self.install(id) == Install::Installed)
+                    .collect();
+                local.sort_by_key(|id| {
+                    let is_fast = self
+                        .catalog
+                        .get(id)
+                        .is_some_and(|e| e.roles.contains(&tasuke_models::Role::Fast));
+                    (!is_fast, id.as_str())
+                });
+                local.first().map(|id| ModelChoice::Local((*id).clone()))
+            }
+        }
+    }
+
+    /// Effective model used for background text generation (titles), honoring the user's
+    /// explicit `title_model` when available and falling back to [`Self::auto_title_model`].
+    pub fn resolved_title_model(&self) -> Option<ModelChoice> {
+        if let Some(explicit) = &self.title_model
+            && self.choice_available(explicit)
+        {
+            return Some(explicit.clone());
+        }
+        self.auto_title_model()
+    }
+
+    /// Whether background title generation can run immediately on turn submission without
+    /// contending with `llama-server` (`parallel = 1`).
+    pub fn can_title_in_parallel(&self) -> bool {
+        !(matches!(self.current_choice(), Some(ModelChoice::Local(_)))
+            && matches!(self.resolved_title_model(), Some(ModelChoice::Local(_))))
+    }
+
+    /// Selectable models for the Fast model popover (connected cloud models and installed local models).
+    pub(crate) fn title_model_choices(&self) -> Vec<(PickerProvider, ModelChoice, String)> {
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+
+        for p in [CloudProvider::Google, CloudProvider::OpenAi, CloudProvider::Anthropic] {
+            if !self.account(p).connected() {
+                continue;
+            }
+            let pp = PickerProvider::from_cloud(Some(p));
+            let mut items: Vec<(u8, String, String)> = Vec::new();
+            let push_cloud = |id: &str, name: &str, list: &mut Vec<(u8, String, String)>| {
+                let rank = fast_model_rank(id).unwrap_or(10);
+                list.push((rank, id.to_owned(), name.to_owned()));
+            };
+            match p {
+                CloudProvider::Google => {
+                    for m in &self.google_models {
+                        push_cloud(&m.id, &m.name, &mut items);
+                    }
+                    for c in self.catalog.cloud.iter().filter(|c| c.provider == p) {
+                        push_cloud(&c.id, &c.name, &mut items);
+                    }
+                }
+                CloudProvider::OpenAi => {
+                    for c in self.catalog.cloud.iter().filter(|c| c.provider == p) {
+                        push_cloud(&c.id, &c.name, &mut items);
+                    }
+                    for m in &self.openai_models {
+                        push_cloud(&m.id, &m.name, &mut items);
+                    }
+                }
+                CloudProvider::Anthropic => {
+                    for c in self.catalog.cloud.iter().filter(|c| c.provider == p) {
+                        push_cloud(&c.id, &c.name, &mut items);
+                    }
+                }
+            }
+            items.sort_by(|a, b| a.0.cmp(&b.0).then(a.2.cmp(&b.2)));
+            for (_, id, name) in items {
+                let choice = ModelChoice::Cloud(CloudModelRef { provider: p, id });
+                if seen.insert(choice.clone()) {
+                    out.push((pp, choice, name));
+                }
+            }
+        }
+
+        let mut local: Vec<_> = self
+            .installs
+            .keys()
+            .filter(|id| self.install(id) == Install::Installed)
+            .collect();
+        local.sort_by_key(|id| {
+            let is_fast = self
+                .catalog
+                .get(id)
+                .is_some_and(|e| e.roles.contains(&tasuke_models::Role::Fast));
+            (!is_fast, id.as_str())
+        });
+        for id in local {
+            let choice = ModelChoice::Local(id.clone());
+            if seen.insert(choice.clone()) {
+                let name = self.choice_name(&choice);
+                out.push((PickerProvider::Local, choice, name));
+            }
+        }
+        out
+    }
+}
+
+fn id_has_token(id: &str, tok: &str) -> bool {
+    id.to_ascii_lowercase().split(|c: char| !c.is_ascii_alphanumeric()).any(|part| part == tok)
+}
+
+fn fast_model_rank(id: &str) -> Option<u8> {
+    let low = id.trim().to_ascii_lowercase();
+    if low.is_empty() || low == tasuke_models::acp::DEFAULT_MODEL_ID {
+        return None;
+    }
+    let heavy_effort = low.ends_with("-high") || low.ends_with("-xhigh");
+    let is_flash = id_has_token(&low, "flash");
+    let is_flash_lite = low.contains("flash-lite") || (is_flash && id_has_token(&low, "lite"));
+    if is_flash_lite && !heavy_effort {
+        Some(0)
+    } else if is_flash_lite {
+        Some(1)
+    } else if is_flash && !heavy_effort {
+        Some(2)
+    } else if is_flash {
+        Some(3)
+    } else if id_has_token(&low, "nano") {
+        Some(4)
+    } else if id_has_token(&low, "mini") || id_has_token(&low, "haiku") {
+        Some(5)
+    } else {
+        None
+    }
 }
 
 impl Tasuke {
@@ -636,5 +837,88 @@ mod tests {
         });
         assert!(app.models.thinking_options(&orch).is_empty());
         assert_eq!(app.models.effective_effort(&orch), None);
+    }
+
+    #[test]
+    fn fast_title_model_auto_resolution_and_parallel_guard() {
+        let mut app = Tasuke::fixture("home").unwrap();
+        let local_id = app.models.in_use.clone().expect("home fixture local model");
+        assert_eq!(app.models.auto_title_model(), Some(ModelChoice::Local(local_id.clone())));
+        assert!(!app.models.can_title_in_parallel(), "local+local must defer until turn finish");
+
+        // Connect Google with a Flash model alongside Neon High.
+        app.models.set_account(
+            CloudProvider::Google,
+            Account::Acp {
+                agent_name: "Antigravity".into(),
+                connected: true,
+                binary_missing: false,
+                error: None,
+                models: Vec::new(),
+            },
+        );
+        app.models.google_models = vec![
+            CloudModelInfo { id: "gemini-4-neon-high".into(), name: "Gemini 4 Neon (High)".into(), context: None },
+            CloudModelInfo { id: "gemini-4-flash".into(), name: "Gemini 4 Flash".into(), context: None },
+            CloudModelInfo { id: "gemini-4-flash-lite".into(), name: "Gemini 4 Flash Lite".into(), context: None },
+        ];
+        let google_neon = ModelChoice::Cloud(CloudModelRef {
+            provider: CloudProvider::Google,
+            id: "gemini-4-neon-high".into(),
+        });
+        let google_flash_lite = ModelChoice::Cloud(CloudModelRef {
+            provider: CloudProvider::Google,
+            id: "gemini-4-flash-lite".into(),
+        });
+
+        // Explicit cloud title model allows parallel titling even during a local chat turn.
+        app.models.title_model = Some(google_flash_lite.clone());
+        assert_eq!(app.models.resolved_title_model(), Some(google_flash_lite.clone()));
+        assert!(app.models.can_title_in_parallel());
+
+        // Switching main chat to Google Neon + Auto title model selects Flash Lite and runs in parallel.
+        app.models.title_model = None;
+        app.use_cloud(CloudModelRef { provider: CloudProvider::Google, id: "gemini-4-neon-high".into() });
+        assert_eq!(app.models.auto_title_model(), Some(google_flash_lite));
+        assert!(app.models.can_title_in_parallel());
+
+        // Anthropic selects Haiku automatically.
+        app.models.set_account(CloudProvider::Anthropic, Account::Connected { hint: "sk-ant".into(), from_env: false });
+        app.use_cloud(CloudModelRef { provider: CloudProvider::Anthropic, id: "claude-sonnet-5-5".into() });
+        assert_eq!(
+            app.models.auto_title_model(),
+            Some(ModelChoice::Cloud(CloudModelRef {
+                provider: CloudProvider::Anthropic,
+                id: "claude-haiku-5-5".into(),
+            }))
+        );
+
+        // OpenAI selects mini/nano without matching "gemini".
+        app.models.set_account(CloudProvider::OpenAi, Account::Connected { hint: "sk-oa".into(), from_env: false });
+        app.models.openai_models = vec![
+            CloudModelInfo { id: "gpt-6.3-astra".into(), name: "GPT-6.3 Astra".into(), context: None },
+            CloudModelInfo { id: "gpt-5.4-mini".into(), name: "GPT-5.4 Mini".into(), context: None },
+            CloudModelInfo { id: "gpt-5.4-nano".into(), name: "GPT-5.4 Nano".into(), context: None },
+        ];
+        app.use_cloud(CloudModelRef { provider: CloudProvider::OpenAi, id: "gpt-6.3-astra".into() });
+        assert_eq!(
+            app.models.auto_title_model(),
+            Some(ModelChoice::Cloud(CloudModelRef {
+                provider: CloudProvider::OpenAi,
+                id: "gpt-5.4-nano".into(),
+            }))
+        );
+
+        // Explicit title_model falls back to auto when its provider disconnects.
+        app.models.title_model = Some(google_neon.clone());
+        assert_eq!(app.models.resolved_title_model(), Some(google_neon));
+        app.models.set_account(CloudProvider::Google, Account::Absent);
+        assert_eq!(
+            app.models.resolved_title_model(),
+            Some(ModelChoice::Cloud(CloudModelRef {
+                provider: CloudProvider::OpenAi,
+                id: "gpt-5.4-nano".into(),
+            }))
+        );
     }
 }

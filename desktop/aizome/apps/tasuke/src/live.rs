@@ -234,6 +234,11 @@ pub fn load(t: &mut Tasuke) {
         .and_then(|v| v.clone().try_into().ok())
         .unwrap_or_default();
     t.models.recent_models.truncate(4);
+    t.models.title_model = config
+        .other
+        .get("window")
+        .and_then(|w| w.get("title_model"))
+        .and_then(|v| v.clone().try_into().ok());
     t.models.in_use = config.model.id.clone().filter(|_| config.model.provider.is_none());
     t.models.idle_minutes = config.server.idle_minutes;
     t.models.speeds = tasuke_models::Speeds::load(&tasuke_models::Speeds::path(&env.paths));
@@ -1657,12 +1662,12 @@ pub fn start(
 }
 
 /// Generate a clean short conversation title off the UI thread and persist it
-/// to `session` as an automatic `Record::Title`.
-pub fn generate_title(t: &Tasuke, id: ConvId, force: bool, cx: &mut Cx<Msg>) {
-    let Backend::Live(env) = &t.backend else { return };
-    let Some(c) = t.conversation(id).filter(|c| !c.is_remote() && c.session.is_some()) else { return };
+/// to `session` as an automatic `Record::Title`. Returns `true` when work was spawned.
+pub fn generate_title(t: &Tasuke, id: ConvId, force: bool, cx: &mut Cx<Msg>) -> bool {
+    let Backend::Live(env) = &t.backend else { return false };
+    let Some(c) = t.conversation(id).filter(|c| !c.is_remote() && c.session.is_some()) else { return false };
     if !force && c.title_manual {
-        return;
+        return false;
     }
     let user_prompt = c
         .transcript
@@ -1672,22 +1677,31 @@ pub fn generate_title(t: &Tasuke, id: ConvId, force: bool, cx: &mut Cx<Msg>) {
             crate::transcript::Body::User { text, .. } if !text.trim().is_empty() => Some(text.clone()),
             _ => None,
         });
-    let Some(user_prompt) = user_prompt else { return };
+    let Some(user_prompt) = user_prompt else { return false };
     let assistant_reply = c.transcript.items.iter().find_map(|item| match &item.body {
         crate::transcript::Body::Answer(a) if !a.text.trim().is_empty() => Some(a.text.clone()),
         _ => None,
     });
     let data = env.data.clone();
     let catalog = t.models.catalog.clone();
+    let chosen = t.models.resolved_title_model();
     cx.spawn(move || {
         let mut opts = agent::Options::from_config();
         opts.data_dir = data;
-        apply_catalog_options(&mut opts, &catalog);
+        match chosen {
+            Some(crate::app::ModelChoice::Cloud(r)) => opts.use_cloud(r.provider, &r.id),
+            Some(crate::app::ModelChoice::Local(id)) => {
+                opts.use_local(id.as_str());
+                apply_catalog_options(&mut opts, &catalog);
+            }
+            None => apply_catalog_options(&mut opts, &catalog),
+        }
         match agent::generate_title(&opts, &user_prompt, assistant_reply.as_deref()) {
             Some(title) => Msg::TitleGenerated(id, title, force),
-            None => Msg::Tick,
+            None => Msg::TitleFailed(id),
         }
     });
+    true
 }
 
 /// The system prompt as it's kept, and what's added to it in a new
@@ -2730,6 +2744,25 @@ pub fn save_model(
     c.save(&env.paths).map_err(|e| format!("Could not save the model choice: {e}"))
 }
 
+pub fn save_title_model(env: &Env, model: Option<&crate::app::ModelChoice>) -> Result<(), String> {
+    let mut c = env.load_config_checked()?;
+    let window = c
+        .other
+        .entry("window".to_owned())
+        .or_insert_with(|| toml::Value::Table(toml::Table::new()))
+        .as_table_mut()
+        .ok_or("Cannot save fast model: invalid [window] configuration")?;
+    match model {
+        Some(choice) => {
+            window.insert("title_model".into(), toml::Value::try_from(choice).map_err(|e| e.to_string())?);
+        }
+        None => {
+            window.remove("title_model");
+        }
+    }
+    c.save(&env.paths).map_err(|e| format!("Could not save the fast model choice: {e}"))
+}
+
 pub fn save_prefs(env: &Env, prefs: &Preferences) {
     let mut c = match env.load_config_checked() {
         Ok(c) => c,
@@ -3044,15 +3077,21 @@ mod tests {
             (vec![local, cloud], Some(tasuke_models::ThinkingEffort::Off)),
         ] {
             save_model(&env(), &choices[0], effort, &choices).unwrap();
+            save_title_model(&env(), choices.get(1)).unwrap();
             let mut app = Tasuke::empty(Backend::Live(env()), Clock::system(), false);
             load(&mut app);
             assert_eq!(app.models.current_choice().as_ref(), choices.first());
             assert_eq!(app.models.effort, effort);
             assert_eq!(app.models.recent_models, choices);
+            assert_eq!(app.models.title_model.as_ref(), choices.get(1));
             assert_eq!(app.collapsed_projects, groups);
             assert!(app.completed_open);
             assert_eq!(app.last_project.as_deref(), Some("example"));
         }
+        save_title_model(&env(), None).unwrap();
+        let mut cleared = Tasuke::empty(Backend::Live(env()), Clock::system(), false);
+        load(&mut cleared);
+        assert_eq!(cleared.models.title_model, None);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

@@ -2,11 +2,14 @@
 //! model in use and navigation above the scrolling results.
 
 use aizome_kit::prelude::*;
+use aizome_kit::sidestep_ui::Cursor;
 use aizome_kit::widgets::layout::{column as column_of, row as row_of};
 use aizome_kit::{column, row};
 
 use tasuke_models::{CloudModelRef, CloudProvider, ModelId, Role as ModelRole};
 
+use super::brand_icons::{Brand, brand_icon_inline};
+use super::conversation::compact_name;
 use super::{WIDE, bar};
 use crate::app::{Account, Msg, Page, Tasuke};
 use crate::models::{self, Card, Device, DeviceKind, Install, Section, Verdict, size};
@@ -87,6 +90,7 @@ pub fn view(app: &Tasuke) -> Element<Msg> {
             .into(),
         );
     }
+    parts.push(fast_model_bar(app));
     match (m.browse_role, &m.hardware, &section) {
         (None, _, _) => parts.push(accounts(app)),
         (_, Some(hw), Some(s)) => {
@@ -479,6 +483,118 @@ fn details(app: &Tasuke, c: &Card) -> Element<Msg> {
         parts.push(text(format!("Measured at {m}.")).size(11.0).role(Role::Text3).wrap().into());
     }
     column_of(parts).spacing(8.0).width(Fill).into()
+}
+
+/// Compact row for configuring the Fast / title-generation model (T3 Code TextGeneration pattern).
+fn fast_model_bar(app: &Tasuke) -> Element<Msg> {
+    let m = &app.models;
+    let trigger_label = match &m.title_model {
+        Some(choice) => format!("{} ▾", compact_name(&m.choice_name(choice), 26)),
+        None => match m.auto_title_model() {
+            Some(auto) => format!("Auto · {} ▾", compact_name(&m.choice_name(&auto), 22)),
+            None => "Auto ▾".to_owned(),
+        },
+    };
+    let trigger = button(trigger_label)
+        .compact()
+        .selected(m.show_title_model_picker)
+        .on_press(Msg::ShowTitleModelPicker(!m.show_title_model_picker))
+        .tooltip("Choose the fast model used for instant conversation titles")
+        .id("fast-model-picker");
+    let picker = popover(trigger, fast_model_popover(app), m.show_title_model_picker)
+        .on_dismiss(Msg::ShowTitleModelPicker(false));
+    container(
+        row![
+            icon(Icon::Zap).size(14.0).role(Role::Text2),
+            text("Fast model").size(12.5).weight(600.0),
+            text("Used for instant conversation titles").size(12.0).role(Role::Text3).wrap().width(Fill),
+            picker,
+        ]
+        .spacing(8.0)
+        .align(Align::Center)
+        .width(Fill),
+    )
+    .padding([6.0, 10.0])
+    .fill(Tone::Chrome)
+    .border(Edge::Line)
+    .width(Fill)
+    .into()
+}
+
+fn fast_model_popover(app: &Tasuke) -> Element<Msg> {
+    let m = &app.models;
+    let auto_selected = m.title_model.is_none();
+    let auto_sub = match m.auto_title_model() {
+        Some(auto) => format!("Now using {}", compact_name(&m.choice_name(&auto), 28)),
+        None => "Uses the fastest connected or active model".to_owned(),
+    };
+    let auto_row = mouse_area(
+        container(
+            row![
+                icon(Icon::Zap).size(13.0).role(Role::Accent),
+                column![
+                    text("Auto (fastest available)").size(12.5).weight(600.0),
+                    text(auto_sub).size(11.0).role(Role::Text3),
+                ]
+                .spacing(1.0)
+                .width(Fill),
+                if auto_selected { icon(Icon::Check).size(13.0).role(Role::Accent).into() } else { space(13.0) },
+            ]
+            .spacing(8.0)
+            .align(Align::Center)
+            .width(Fill),
+        )
+        .padding([6.0, 8.0])
+        .fill(if auto_selected { Tone::Sunk } else { Tone::Surface })
+        .width(Fill),
+    )
+    .on_press(Msg::SetTitleModel(None))
+    .cursor(Cursor::Pointer)
+    .id("fast-model-auto");
+
+    let choices = m.title_model_choices();
+    let mut rows: Vec<Element<Msg>> = Vec::with_capacity(choices.len());
+    for (idx, (pp, choice, name)) in choices.into_iter().enumerate() {
+        let selected = m.title_model.as_ref() == Some(&choice);
+        let brand = Brand::from_provider(pp.cloud());
+        let line = container(
+            row![
+                brand_icon_inline(brand, 13.0, false),
+                text(compact_name(&name, 30)).size(12.5).width(Fill),
+                if selected { icon(Icon::Check).size(13.0).role(Role::Accent).into() } else { space(13.0) },
+            ]
+            .spacing(8.0)
+            .align(Align::Center)
+            .width(Fill),
+        )
+        .padding([5.0, 8.0])
+        .fill(if selected { Tone::Sunk } else { Tone::Surface })
+        .width(Fill);
+        rows.push(
+            mouse_area(line)
+                .on_press(Msg::SetTitleModel(Some(choice)))
+                .cursor(Cursor::Pointer)
+                .id(format!("fast-model-option-{idx}"))
+                .into(),
+        );
+    }
+
+    let list_body: Element<Msg> = if rows.is_empty() {
+        container(text("Connect a cloud account or download a model first.").size(12.0).role(Role::Text3).wrap())
+            .padding([6.0, 8.0])
+            .width(Fill)
+            .into()
+    } else if rows.len() > 7 {
+        scroll(column_of(rows).spacing(2.0).width(Fill)).height(230.0).width(Fill).into()
+    } else {
+        column_of(rows).spacing(2.0).width(Fill).into()
+    };
+
+    column![auto_row, divider().edge(Edge::Line), list_body]
+        .spacing(4.0)
+        .padding(6.0)
+        .width(320.0)
+        .into()
 }
 
 /// Accounts for cloud models (OpenAI, Anthropic, and Google Antigravity ACP).

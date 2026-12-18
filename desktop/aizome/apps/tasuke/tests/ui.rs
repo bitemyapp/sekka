@@ -2432,6 +2432,82 @@ fn work_bundle_filters_steps_by_category_and_edit_strip_opens_edits_filter() {
     assert!(all_texts.iter().any(|t| t == "Read") && all_texts.iter().any(|t| t == "Ran") && all_texts.iter().any(|t| t == "Changed"), "{all_texts:?}");
 }
 
+#[test]
+fn fast_model_setting_switches_between_auto_and_explicit_choice() {
+    use tasuke_models::{CloudModelInfo, CloudModelRef, CloudProvider};
+    use tasuke_window::app::{Account, ModelChoice};
+
+    let mut app = Tasuke::fixture("home").unwrap();
+    app.models.set_account(
+        CloudProvider::Google,
+        Account::Acp {
+            agent_name: "Antigravity".into(),
+            connected: true,
+            binary_missing: false,
+            error: None,
+            models: Vec::new(),
+        },
+    );
+    app.models.google_models = vec![
+        CloudModelInfo { id: "gemini-4-neon-high".into(), name: "Gemini 4 Neon (High)".into(), context: None },
+        CloudModelInfo { id: "gemini-4-flash".into(), name: "Gemini 4 Flash".into(), context: None },
+    ];
+
+    let mut h = harness_from(app);
+    let w = h.window();
+    h.send(Msg::Show(Page::Models));
+
+    assert_eq!(h.program().models.title_model, None);
+    let picker = h.find_id(w, "fast-model-picker").expect("fast model trigger");
+    h.click(w, picker.center());
+    assert!(h.program().models.show_title_model_picker);
+    let (popup, _) = h.popups(w)[0];
+    let pop_texts = h.texts_in(popup);
+    assert!(pop_texts.iter().any(|t| t == "Auto (fastest available)"), "{pop_texts:?}");
+    assert!(pop_texts.iter().any(|t| t == "Gemini 4 Flash"), "{pop_texts:?}");
+
+    // Choose Gemini 4 Flash explicitly from the popover (below Auto row + divider).
+    h.click_popup(popup, aizome_kit::layout::Point::new(100.0, 70.0));
+    assert!(!h.program().models.show_title_model_picker);
+    assert_eq!(
+        h.program().models.title_model,
+        Some(ModelChoice::Cloud(CloudModelRef {
+            provider: CloudProvider::Google,
+            id: "gemini-4-flash".into(),
+        }))
+    );
+    assert!(h.texts(w).iter().any(|t| t == "Gemini 4 Flash ▾"), "{:?}", h.texts(w));
+
+    // Reopen and switch back to Auto.
+    let picker2 = h.find_id(w, "fast-model-picker").expect("fast model trigger");
+    h.click(w, picker2.center());
+    let (popup2, _) = h.popups(w)[0];
+    h.click_popup(popup2, aizome_kit::layout::Point::new(100.0, 26.0));
+    assert_eq!(h.program().models.title_model, None);
+    assert!(!h.program().models.show_title_model_picker);
+    assert!(h.texts(w).iter().any(|t| t.starts_with("Auto · ")), "{:?}", h.texts(w));
+}
+
+#[test]
+fn title_failed_clears_in_flight_so_turn_finish_can_retry() {
+    let mut h = harness("home");
+    let id = current(&h);
+    h.send(Msg::Suggest(id, "is the naming convention fixed?".into()));
+
+    h.program_mut().conversation_mut(id).unwrap().title_in_flight = true;
+    h.send(Msg::TitleFailed(id));
+    let c = h.program().conversation(id).unwrap();
+    assert!(!c.title_in_flight);
+    assert!(!c.title_generated, "failed title generation must leave title_generated false for retry");
+
+    h.program_mut().conversation_mut(id).unwrap().title_in_flight = true;
+    h.send(Msg::TitleGenerated(id, "Session Autonaming Fix".into(), false));
+    let c2 = h.program().conversation(id).unwrap();
+    assert!(!c2.title_in_flight);
+    assert!(c2.title_generated);
+    assert_eq!(c2.title, "Session Autonaming Fix");
+}
+
 fn harness_from(app: Tasuke) -> Harness<Tasuke> {
     Harness::with(app, Appearance::default(), false)
 }
