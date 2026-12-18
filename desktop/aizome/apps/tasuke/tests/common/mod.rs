@@ -80,6 +80,7 @@ pub fn git_rail_app() -> Tasuke {
             ci_passed: 4,
             ci_total: 4,
             failed_checks: Vec::new(),
+            linked_issues: Vec::new(),
         },
     );
     sekka_prs.insert(
@@ -96,6 +97,7 @@ pub fn git_rail_app() -> Tasuke {
             ci_passed: 4,
             ci_total: 4,
             failed_checks: Vec::new(),
+            linked_issues: Vec::new(),
         },
     );
     sekka_prs.insert(
@@ -112,6 +114,7 @@ pub fn git_rail_app() -> Tasuke {
             ci_passed: 3,
             ci_total: 4,
             failed_checks: vec!["iso-vm-smoke".into()],
+            linked_issues: Vec::new(),
         },
     );
 
@@ -331,5 +334,137 @@ pub fn git_rail_app() -> Tasuke {
         c.daemon_running = true;
         c.updated = now_ms;
     }
+    app
+}
+
+pub fn issues_app() -> Tasuke {
+    use tasuke_window::issues::{IssueComment, IssueItem, IssueState, RepoIssues};
+
+    let mut app = git_rail_app();
+    let now_secs = (app.now() / 1000).max(0) as u64;
+    let sekka_root = "/home/sam/work/sekka";
+
+    if let Some(snap) = app.git_rail.repos.get_mut(sekka_root) {
+        if let Some(pr) = snap.prs.get_mut("feat/git-rail") {
+            pr.linked_issues = vec![412];
+        }
+        if let Some(pr) = snap.prs.get_mut("fix/iso-boot-grub") {
+            pr.linked_issues = vec![408];
+        }
+    }
+
+    let items = vec![
+        IssueItem {
+            number: 412,
+            title: "Git rail: surface open issues & PR links".into(),
+            state: IssueState::Open,
+            author: "scott".into(),
+            assignees: vec!["scott".into()],
+            labels: vec!["tasuke".into(), "ui".into()],
+            body: "Keep `git_rail.rs` slim for local Git state, and open a full center `Page::Issues` pane when inspecting or triaging issues.\n\n- [x] Batch `gh issue list` off the UI thread\n- [x] Link matching branch & PR rows via `#N`\n- [ ] Add `Page::Issues` with `Back` takeover in the bottom bar".into(),
+            url: Some("https://github.com/bitemyapp/sekka/issues/412".into()),
+            created_at_secs: now_secs - 7_200,
+            updated_at_secs: now_secs - 1_800,
+            comments: vec![
+                IssueComment {
+                    author: "scott".into(),
+                    body: "Full pane beats cramming descriptions into a 240pt rail — clicking Back right back to the thread feels effortless.".into(),
+                    created_at_secs: now_secs - 3_600,
+                },
+                IssueComment {
+                    author: "mika".into(),
+                    body: "Reuse `return_page` so `Esc` and the bottom Back button restore both page and right-rail state.".into(),
+                    created_at_secs: now_secs - 1_900,
+                },
+            ],
+            comment_count: 2,
+        },
+        IssueItem {
+            number: 408,
+            title: "BIOS boot hangs on 4Kn NVMe in QEMU".into(),
+            state: IssueState::Open,
+            author: "dev".into(),
+            assignees: Vec::new(),
+            labels: vec!["installer".into(), "bug".into()],
+            body: "Genkan refuses BIOS installation to native 4K sector disks, but `iso-vm-smoke` fails when checking sector boundaries.".into(),
+            url: Some("https://github.com/bitemyapp/sekka/issues/408".into()),
+            created_at_secs: now_secs - 18_000,
+            updated_at_secs: now_secs - 10_800,
+            comments: vec![IssueComment {
+                author: "dev".into(),
+                body: "CI check failed on PR #531 — log attached on GitHub.".into(),
+                created_at_secs: now_secs - 7_200,
+            }],
+            comment_count: 1,
+        },
+        IssueItem {
+            number: 419,
+            title: "Show gh auth hint when unauthenticated".into(),
+            state: IssueState::Open,
+            author: "mika".into(),
+            assignees: Vec::new(),
+            labels: vec!["tasuke".into(), "dx".into()],
+            body: "When `gh` is missing or logged out, surface a quiet one-line hint instead of an empty list inside `Page::Issues`.".into(),
+            url: Some("https://github.com/bitemyapp/sekka/issues/419".into()),
+            created_at_secs: now_secs - 86_400,
+            updated_at_secs: now_secs - 43_200,
+            comments: Vec::new(),
+            comment_count: 0,
+        },
+        IssueItem {
+            number: 403,
+            title: "Keyboard Alt/Super swap lost after sleep".into(),
+            state: IssueState::Open,
+            author: "scott".into(),
+            assignees: vec!["scott".into()],
+            labels: vec!["aizome".into(), "bug".into()],
+            body: "Per-keyboard modifier profiles configured in Settei reset after suspend/resume on Wayland.".into(),
+            url: Some("https://github.com/bitemyapp/sekka/issues/403".into()),
+            created_at_secs: now_secs - 3 * 86_400,
+            updated_at_secs: now_secs - 2 * 86_400,
+            comments: Vec::new(),
+            comment_count: 0,
+        },
+        IssueItem {
+            number: 395,
+            title: "Add tasuke bench JSON summary table".into(),
+            state: IssueState::Open,
+            author: "mika".into(),
+            assignees: Vec::new(),
+            labels: vec!["cli".into()],
+            body: "Include prompt-eval tok/s alongside decode tok/s in `tasuke bench --json`.".into(),
+            url: Some("https://github.com/bitemyapp/sekka/issues/395".into()),
+            created_at_secs: now_secs - 6 * 86_400,
+            updated_at_secs: now_secs - 5 * 86_400,
+            comments: Vec::new(),
+            comment_count: 0,
+        },
+        IssueItem {
+            number: 401,
+            title: "Fold stale branches after 14 days".into(),
+            state: IssueState::Closed,
+            author: "scott".into(),
+            assignees: vec!["scott".into()],
+            labels: vec!["tasuke".into()],
+            body: "Hide inactive branches behind `Show N stale`.".into(),
+            url: Some("https://github.com/bitemyapp/sekka/issues/401".into()),
+            created_at_secs: now_secs - 9 * 86_400,
+            updated_at_secs: now_secs - 4 * 86_400,
+            comments: Vec::new(),
+            comment_count: 0,
+        },
+    ];
+
+    app.issues.repos.insert(
+        sekka_root.into(),
+        RepoIssues {
+            root: sekka_root.into(),
+            repo_slug: Some("bitemyapp/sekka".into()),
+            items,
+            viewer_login: Some("scott".into()),
+            fetched_at_secs: now_secs,
+            error: None,
+        },
+    );
     app
 }

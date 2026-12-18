@@ -117,6 +117,8 @@ pub enum Page {
     Voice,
     /// Generic & cloud provider-specific tool exposure + command auto-approval defaults.
     Tools,
+    /// GitHub issues pane with master-detail reader and Back return to conversation.
+    Issues,
 }
 
 /// Metadata binding a window conversation to a peer `tasuke-daemon` across the
@@ -1674,6 +1676,21 @@ pub enum Msg {
         project_prs: Vec<(String, PrInfo)>,
         conv_prs: Vec<(ConvId, PrInfo)>,
     },
+    IssuesOpen {
+        project: Option<String>,
+        number: Option<u64>,
+    },
+    IssuesBack,
+    IssuesSelectProject(String),
+    IssuesFilter(crate::issues::IssueFilter),
+    IssuesQuery(String),
+    IssuesSelect(u64),
+    IssuesRefresh,
+    IssuesStartConversation(u64),
+    GitIssuesUpdated {
+        repos: Vec<crate::issues::RepoIssues>,
+        notice: Option<String>,
+    },
     // Voice.
     VoiceTrigger(u8),
     VoiceWakePhrases(String),
@@ -1883,6 +1900,9 @@ pub struct Tasuke {
     pub project_pending_delete: Option<String>,
     pub project_notice: Option<String>,
     pub git_rail: crate::git::GitRailState,
+    pub issues: crate::issues::IssuesState,
+    pub return_page: Option<Page>,
+    issues_prev_rail_open: bool,
     /// What was just done to the memory, or what went wrong.
     pub memory_notice: Option<Result<String, String>>,
     pub memory_undo: Option<MemoryUndo>,
@@ -2033,6 +2053,9 @@ impl Tasuke {
             project_pending_delete: None,
             project_notice: None,
             git_rail: crate::git::GitRailState::default(),
+            issues: crate::issues::IssuesState::default(),
+            return_page: None,
+            issues_prev_rail_open: false,
             memory_notice: None,
             memory_undo: None,
             looking: crate::memory::Looking::default(),
@@ -3051,6 +3074,96 @@ impl Tasuke {
         });
     }
 
+    #[cfg(feature = "live")]
+    fn spawn_git_issues_refresh(&mut self, force: bool, cx: &mut Cx<Msg>) {
+        if !matches!(self.backend, Backend::Live(_)) || self.issues.loading {
+            return;
+        }
+        if !force && self.issues.last_refresh.is_some_and(|t| t.elapsed() < Duration::from_secs(90)) {
+            return;
+        }
+        let mut seen_roots = HashSet::new();
+        let repo_queries: Vec<(String, String)> = self
+            .projects
+            .iter()
+            .flat_map(|p| p.paths.iter())
+            .filter(|root| root.exists && root.git_repo.is_some() && seen_roots.insert(root.path.clone()))
+            .take(12)
+            .map(|root| (root.path.clone(), root.git_repo.clone().unwrap_or_default()))
+            .collect();
+        if repo_queries.is_empty() {
+            return;
+        }
+        self.issues.loading = true;
+        cx.spawn(move || {
+            let (repos, notice) = crate::live::refresh_git_issues(&repo_queries);
+            Msg::GitIssuesUpdated { repos, notice }
+        });
+    }
+
+    fn resolve_issues_project(&self, explicit: Option<String>) -> Option<String> {
+        let is_git_proj = |p: &ProjectItem| {
+            self.issues.repo_for_project(p).is_some()
+                || self.git_rail.repo_for_project(p).is_some()
+                || p.paths.iter().any(|r| r.git_repo.is_some() || r.git_branch.is_some())
+        };
+        if let Some(pid) = explicit
+            && self.projects.iter().any(|p| p.id == pid)
+        {
+            return Some(pid);
+        }
+        if let Some(pid) = self.issues.project.as_deref()
+            && self.projects.iter().any(|p| p.id == pid && is_git_proj(p))
+        {
+            return Some(pid.to_owned());
+        }
+        if let Page::Conversation(id) = self.page
+            && let Some(pid) = self.conversation(id).and_then(|c| c.project.as_deref())
+            && self.projects.iter().any(|p| p.id == pid && is_git_proj(p))
+        {
+            return Some(pid.to_owned());
+        }
+        if let Some(pid) = self.git_rail.selected_project.as_deref()
+            && self.projects.iter().any(|p| p.id == pid && is_git_proj(p))
+        {
+            return Some(pid.to_owned());
+        }
+        self.projects.iter().find(|p| is_git_proj(p)).map(|p| p.id.clone())
+    }
+
+    fn enter_issues(&mut self, project: Option<String>, number: Option<u64>, cx: &mut Cx<Msg>) {
+        self.composer_panel = None;
+        self.models.show_origins = false;
+        self.project_picker = None;
+        self.composer_menu = None;
+        if self.page != Page::Issues {
+            self.return_page = Some(self.page);
+            self.issues_prev_rail_open = self.git_rail.open;
+            self.git_rail.open = false;
+        }
+        self.issues.project = self.resolve_issues_project(project);
+        if let Some(num) = number {
+            self.issues.selected = Some(num);
+            self.issues.query.clear();
+            let is_closed = self
+                .issues
+                .project
+                .as_deref()
+                .and_then(|pid| self.projects.iter().find(|p| p.id == pid))
+                .and_then(|p| self.issues.repo_for_project(p))
+                .and_then(|r| r.items.iter().find(|i| i.number == num))
+                .is_some_and(|i| i.state == crate::issues::IssueState::Closed);
+            self.issues.filter = if is_closed {
+                crate::issues::IssueFilter::Closed
+            } else {
+                crate::issues::IssueFilter::Open
+            };
+        }
+        self.page = Page::Issues;
+        #[cfg(feature = "live")]
+        self.spawn_git_issues_refresh(false, cx);
+    }
+
     fn want_thumbs(&mut self, cx: &mut Cx<Msg>) {
         let mut paths: Vec<PathBuf> = std::mem::take(&mut self.wanted);
         let mut push_path = |p: PathBuf| {
@@ -3915,7 +4028,8 @@ impl Program for Tasuke {
             .item(MenuItem::new("Memory", Msg::Show(Page::Memory)).shortcut(Shortcut::cmd('3').shift()))
             .item(MenuItem::new("Compare Models", Msg::Show(Page::Compare)).shortcut(Shortcut::cmd('4').shift()))
             .item(MenuItem::new("Tools", Msg::Show(Page::Tools)).shortcut(Shortcut::cmd('5').shift()))
-            .item(MenuItem::new("Prompt", Msg::Show(Page::Prompt)).shortcut(Shortcut::cmd('7').shift()));
+            .item(MenuItem::new("Prompt", Msg::Show(Page::Prompt)).shortcut(Shortcut::cmd('7').shift()))
+            .item(MenuItem::new("Issues", Msg::IssuesOpen { project: None, number: None }).shortcut(Shortcut::cmd('I').shift()));
         let rail_label = if self.git_rail.open { "Hide Git Rail" } else { "Show Git Rail" };
         let mut view_menu = Menu::new("View")
             .item(MenuItem::new(rail_label, Msg::GitRailToggle).shortcut(Shortcut::cmd(']')));
@@ -3976,6 +4090,7 @@ impl Tasuke {
             (_, Page::Backup) => Some("A Backup of the Memory".to_owned()),
             (_, Page::Table) => self.looking.table.as_ref().map(|t| t.name.clone()),
             (_, Page::Tools) => Some("Permissions".to_owned()),
+            (_, Page::Issues) => Some("Issues".to_owned()),
             (_, Page::Compare) => Some("Compare Models".to_owned()),
             (_, Page::Conversation(id)) => self.conversation(id).and_then(|c| {
                 if !c.title.is_empty() {
@@ -3995,6 +4110,10 @@ impl Tasuke {
     fn handle(&mut self, msg: Msg, cx: &mut Cx<Msg>) {
         match msg {
             Msg::Show(page) => {
+                if page == Page::Issues {
+                    self.enter_issues(None, None, cx);
+                    return;
+                }
                 self.composer_panel = None;
                 self.models.show_origins = false;
                 self.project_picker = None;
@@ -4646,6 +4765,7 @@ impl Tasuke {
                 self.want_thumbs(cx);
                 self.spawn_git_repo_refresh(true, cx);
                 self.spawn_git_pr_refresh(true, cx);
+                self.spawn_git_issues_refresh(false, cx);
             }
             Msg::GitPrsUpdated { project_prs, conv_prs } => {
                 for (pid, pr) in project_prs {
@@ -4747,6 +4867,71 @@ impl Tasuke {
                 {
                     self.spawn_git_repo_refresh(true, cx);
                     self.spawn_git_pr_refresh(true, cx);
+                    self.spawn_git_issues_refresh(true, cx);
+                }
+            }
+            Msg::IssuesOpen { project, number } => {
+                self.enter_issues(project, number, cx);
+            }
+            Msg::IssuesBack => {
+                let target = self
+                    .return_page
+                    .take()
+                    .filter(|p| *p != Page::Issues)
+                    .or_else(|| self.recent().first().map(|c| Page::Conversation(c.id)))
+                    .unwrap_or_else(|| Page::Conversation(self.new_conversation_id()));
+                self.git_rail.open = self.issues_prev_rail_open;
+                self.issues_prev_rail_open = false;
+                self.page = target;
+                if matches!(target, Page::Conversation(_)) {
+                    cx.focus("composer");
+                }
+            }
+            Msg::IssuesSelectProject(pid) => {
+                self.issues.project = Some(pid);
+                self.issues.selected = None;
+            }
+            Msg::IssuesFilter(filter) => {
+                self.issues.filter = filter;
+            }
+            Msg::IssuesQuery(query) => {
+                self.issues.query = query;
+            }
+            Msg::IssuesSelect(number) => {
+                self.issues.selected = Some(number);
+            }
+            Msg::IssuesRefresh => {
+                #[cfg(feature = "live")]
+                self.spawn_git_issues_refresh(true, cx);
+            }
+            Msg::IssuesStartConversation(number) => {
+                let proj = self
+                    .issues
+                    .project
+                    .as_deref()
+                    .and_then(|pid| self.projects.iter().find(|p| p.id == pid))
+                    .cloned();
+                let Some(proj) = proj else { return };
+                let Some(repo_issues) = self.issues.repo_for_project(&proj) else { return };
+                let Some(issue) = repo_issues.items.iter().find(|i| i.number == number).cloned() else { return };
+                let slug = repo_issues.repo_slug.clone().or_else(|| proj.paths.first().and_then(|p| p.git_repo.clone()));
+                let draft = crate::issues::format_issue_draft(&issue, slug.as_deref());
+                self.git_rail.open = self.issues_prev_rail_open;
+                self.issues_prev_rail_open = false;
+                self.return_page = None;
+                self.start_group_chat(Some(proj.id), cx);
+                if let Page::Conversation(cid) = self.page
+                    && let Some(c) = self.conversation_mut(cid)
+                {
+                    c.draft.perform(EditorAction::Insert(draft));
+                }
+            }
+            Msg::GitIssuesUpdated { repos, notice } => {
+                self.issues.loading = false;
+                self.issues.last_refresh = Some(Instant::now());
+                self.issues.gh_notice = notice;
+                for repo in repos {
+                    self.issues.repos.insert(repo.root.clone(), repo);
                 }
             }
             Msg::GitReposUpdated { repos, fingerprints } => {

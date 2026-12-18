@@ -68,6 +68,7 @@ pub struct GitPrDetail {
     pub ci_passed: u16,
     pub ci_total: u16,
     pub failed_checks: Vec<String>,
+    pub linked_issues: Vec<u64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -589,6 +590,7 @@ mod tests {
             ci_passed: 2,
             ci_total: 2,
             failed_checks: Vec::new(),
+            linked_issues: Vec::new(),
         };
         assert!(!is_branch_stale(&repo.branches[1], Some(&open_pr), false, now_secs));
 

@@ -16,6 +16,7 @@ use crate::git::{
     GitBranch, GitCiState, GitDirtyKind, GitMergeability, GitPrDetail, GitRailScope, GitRepoSnapshot,
     GitReviewState, GitWorktree, collisions_for_repo, is_branch_stale, sessions_for_branch,
 };
+use crate::issues::linked_issue_for_branch;
 
 const TRACK_W: f64 = 24.0;
 const LANE_X: [f64; 3] = [6.0, 12.0, 18.0];
@@ -398,6 +399,7 @@ fn project_pane(app: &Tasuke, proj: &ProjectItem) -> Element<Msg> {
 
     let now_secs = (app.now() / 1000).max(0);
     let collisions = collisions_for_repo(app, proj, repo);
+    let repo_issues = app.issues.repo_for_project(proj);
     let primary_path = proj.paths.first().map(|r| r.path.as_str());
 
     let mut top_items: Vec<Element<Msg>> = Vec::new();
@@ -505,7 +507,8 @@ fn project_pane(app: &Tasuke, proj: &ProjectItem) -> Element<Msg> {
             curve_to_parent,
         };
 
-        rows.push(branch_row(repo, b, wt, pr, &sessions, primary_path, spec, expanded));
+        let linked_issue = linked_issue_for_branch(b, pr, repo_issues);
+        rows.push(branch_row(repo, b, wt, pr, &sessions, primary_path, spec, expanded, &proj.id, linked_issue));
 
         // Update active lanes below this row (for expanded detail continuation and next rows).
         if let Some((parent_lane, role)) = curve_to_parent {
@@ -575,6 +578,8 @@ fn branch_row(
     primary_path: Option<&str>,
     track: TrackSpec,
     expanded: bool,
+    project_id: &str,
+    linked_issue: Option<u64>,
 ) -> Element<Msg> {
     let mut line1: Vec<Element<Msg>> = vec![
         text(compact_name(&branch.name, 20))
@@ -638,6 +643,32 @@ fn branch_row(
         }
     }
 
+    if let Some(num) = linked_issue {
+        push_sep(&mut meta);
+        let pr_failing =
+            pr.is_some_and(|p| p.ci == GitCiState::Failure || p.mergeable == GitMergeability::Conflicting);
+        let role = if pr_failing { Role::Danger } else { Role::Text3 };
+        let chip = row![
+            icon(Icon::CircleDot).size(9.0).role(role),
+            text(num.to_string()).mono().tabular().size(9.5).role(role),
+        ]
+        .spacing(2.0)
+        .align(Align::Center);
+        meta.push(
+            tooltip(
+                Element::from(
+                    crate::widgets::tap::tap(
+                        chip,
+                        Msg::IssuesOpen { project: Some(project_id.to_owned()), number: Some(num) },
+                    )
+                    .named(format!("Issue #{num}")),
+                ),
+                format!("Open issue #{num}"),
+            )
+            .into(),
+        );
+    }
+
     if !sessions.is_empty() {
         push_sep(&mut meta);
         for c in sessions.iter().take(3) {
@@ -695,6 +726,12 @@ fn branch_row(
     }
     if let Some(url) = pr.and_then(|p| p.url.clone()) {
         menu = menu.item(MenuItem::new("Open PR", Msg::OpenLink(url)));
+    }
+    if let Some(num) = linked_issue {
+        menu = menu.item(MenuItem::new(
+            format!("Open issue #{num}"),
+            Msg::IssuesOpen { project: Some(project_id.to_owned()), number: Some(num) },
+        ));
     }
     menu = menu.separator().item(MenuItem::new("Refresh", Msg::GitRailRefresh));
 

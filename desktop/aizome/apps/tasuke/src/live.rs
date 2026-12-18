@@ -2693,7 +2693,7 @@ pub fn refresh_git_prs_batched(
                 "--limit",
                 "30",
                 "--json",
-                "number,headRefName,baseRefName,state,isDraft,mergeable,mergeStateStatus,reviewDecision,statusCheckRollup,url",
+                "number,headRefName,baseRefName,state,isDraft,mergeable,mergeStateStatus,reviewDecision,statusCheckRollup,closingIssuesReferences,url",
             ])
             .stdin(Stdio::null())
             .stderr(Stdio::null())
@@ -2727,6 +2727,21 @@ pub fn refresh_git_prs_batched(
             );
             let review = parse_review(item.get("reviewDecision").and_then(serde_json::Value::as_str));
             let (ci, ci_passed, ci_total, failed_checks) = parse_checks(&item);
+            let mut linked_issues = Vec::new();
+            if let Some(refs) = item.get("closingIssuesReferences").and_then(serde_json::Value::as_array) {
+                for r in refs {
+                    if let Some(n) = r.get("number").and_then(serde_json::Value::as_u64)
+                        && !linked_issues.contains(&n)
+                    {
+                        linked_issues.push(n);
+                    }
+                }
+            }
+            for n in crate::issues::extract_issue_numbers(head_branch) {
+                if !linked_issues.contains(&n) {
+                    linked_issues.push(n);
+                }
+            }
             let info = PrInfo { number, state };
             by_root_branch.entry((root.clone(), head_branch.to_owned())).or_insert_with(|| info.clone());
             if !slug.is_empty() {
@@ -2744,6 +2759,7 @@ pub fn refresh_git_prs_batched(
                 ci_passed,
                 ci_total,
                 failed_checks,
+                linked_issues,
             });
         }
         repo_prs.push((root.clone(), details));
@@ -2822,6 +2838,233 @@ pub fn refresh_git_prs_batched(
     }
 
     (repo_prs, project_prs, conv_prs)
+}
+
+/// Non-blocking batched GitHub issues refresh via `gh` CLI (one call per repo).
+/// Degrades gracefully with a quiet notice when `gh` is missing or unauthenticated.
+pub fn refresh_git_issues(repo_queries: &[(String, String)]) -> (Vec<crate::issues::RepoIssues>, Option<String>) {
+    use std::process::{Command, Stdio};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use crate::issues::{IssueComment, IssueItem, IssueState, RepoIssues, parse_rfc3339_unix};
+
+    const MAX_BODY_BYTES: usize = 16 * 1024;
+    const MAX_COMMENTS: usize = 20;
+
+    fn cap_utf8(s: &str, max_bytes: usize) -> String {
+        if s.len() <= max_bytes {
+            return s.to_owned();
+        }
+        let mut end = max_bytes;
+        while end > 0 && !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        format!("{}\n\n…", &s[..end])
+    }
+
+    let gh_ok = Command::new("gh")
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    if !gh_ok {
+        return (
+            Vec::new(),
+            Some("Install GitHub CLI (`gh`) and run `gh auth login` to view issues.".into()),
+        );
+    }
+
+    let viewer_login = Command::new("gh")
+        .args(["api", "user", "--jq", ".login"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+        .filter(|s| !s.is_empty());
+
+    let fetched_at_secs = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let mut results = Vec::new();
+    let mut global_notice: Option<String> = None;
+
+    for (root, slug) in repo_queries {
+        let Ok(out) = Command::new("gh")
+            .current_dir(root)
+            .args([
+                "issue",
+                "list",
+                "--state",
+                "all",
+                "--limit",
+                "50",
+                "--json",
+                "number,title,state,author,assignees,labels,body,url,createdAt,updatedAt,comments",
+            ])
+            .stdin(Stdio::null())
+            .stderr(Stdio::piped())
+            .output()
+        else {
+            results.push(RepoIssues {
+                root: root.clone(),
+                repo_slug: (!slug.is_empty()).then(|| slug.clone()),
+                items: Vec::new(),
+                viewer_login: viewer_login.clone(),
+                fetched_at_secs,
+                error: Some("Couldn't run `gh issue list`.".into()),
+            });
+            continue;
+        };
+
+        if !out.status.success() {
+            let err_text = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+            let err_lower = err_text.to_ascii_lowercase();
+            let is_auth = err_lower.contains("auth login")
+                || err_lower.contains("not logged into")
+                || err_lower.contains("bad credentials")
+                || err_lower.contains("token")
+                || err_lower.contains("http 401");
+            if is_auth {
+                global_notice = Some("Sign in with `gh auth login` to load GitHub issues.".into());
+            }
+            let repo_err = if is_auth {
+                Some("Sign in with `gh auth login` to load issues.".into())
+            } else if err_text.is_empty() {
+                Some("Couldn't load issues from GitHub.".into())
+            } else {
+                Some(cap_utf8(&err_text, 240))
+            };
+            results.push(RepoIssues {
+                root: root.clone(),
+                repo_slug: (!slug.is_empty()).then(|| slug.clone()),
+                items: Vec::new(),
+                viewer_login: viewer_login.clone(),
+                fetched_at_secs,
+                error: repo_err,
+            });
+            continue;
+        }
+
+        let Ok(serde_json::Value::Array(raw_items)) = serde_json::from_slice(&out.stdout) else {
+            results.push(RepoIssues {
+                root: root.clone(),
+                repo_slug: (!slug.is_empty()).then(|| slug.clone()),
+                items: Vec::new(),
+                viewer_login: viewer_login.clone(),
+                fetched_at_secs,
+                error: Some("Unexpected response from `gh issue list`.".into()),
+            });
+            continue;
+        };
+
+        let mut items = Vec::with_capacity(raw_items.len());
+        for val in raw_items {
+            let Some(number) = val.get("number").and_then(serde_json::Value::as_u64) else {
+                continue;
+            };
+            let title = val.get("title").and_then(serde_json::Value::as_str).unwrap_or("").trim().to_owned();
+            let state = match val.get("state").and_then(serde_json::Value::as_str).unwrap_or("").to_ascii_uppercase().as_str() {
+                "CLOSED" => IssueState::Closed,
+                _ => IssueState::Open,
+            };
+            let author = val
+                .get("author")
+                .and_then(|a| a.get("login"))
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("unknown")
+                .to_owned();
+            let assignees = val
+                .get("assignees")
+                .and_then(serde_json::Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|a| a.get("login").and_then(serde_json::Value::as_str).map(str::to_owned))
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            let labels = val
+                .get("labels")
+                .and_then(serde_json::Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|l| l.get("name").and_then(serde_json::Value::as_str).map(str::to_owned))
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            let body = val
+                .get("body")
+                .and_then(serde_json::Value::as_str)
+                .map(|b| cap_utf8(b, MAX_BODY_BYTES))
+                .unwrap_or_default();
+            let url = val.get("url").and_then(serde_json::Value::as_str).map(str::to_owned);
+            let created_at_secs = val
+                .get("createdAt")
+                .and_then(serde_json::Value::as_str)
+                .and_then(parse_rfc3339_unix)
+                .unwrap_or(0);
+            let updated_at_secs = val
+                .get("updatedAt")
+                .and_then(serde_json::Value::as_str)
+                .and_then(parse_rfc3339_unix)
+                .unwrap_or(created_at_secs);
+            let (comments, comment_count) = match val.get("comments").and_then(serde_json::Value::as_array) {
+                Some(arr) => {
+                    let count = arr.len();
+                    let start = count.saturating_sub(MAX_COMMENTS);
+                    let parsed = arr[start..]
+                        .iter()
+                        .map(|c| IssueComment {
+                            author: c
+                                .get("author")
+                                .and_then(|a| a.get("login"))
+                                .and_then(serde_json::Value::as_str)
+                                .unwrap_or("unknown")
+                                .to_owned(),
+                            body: c
+                                .get("body")
+                                .and_then(serde_json::Value::as_str)
+                                .map(|b| cap_utf8(b, 4096))
+                                .unwrap_or_default(),
+                            created_at_secs: c
+                                .get("createdAt")
+                                .and_then(serde_json::Value::as_str)
+                                .and_then(parse_rfc3339_unix)
+                                .unwrap_or(0),
+                        })
+                        .collect::<Vec<_>>();
+                    (parsed, count)
+                }
+                None => (Vec::new(), 0),
+            };
+            items.push(IssueItem {
+                number,
+                title,
+                state,
+                author,
+                assignees,
+                labels,
+                body,
+                url,
+                created_at_secs,
+                updated_at_secs,
+                comments,
+                comment_count,
+            });
+        }
+        items.sort_by(|a, b| b.updated_at_secs.cmp(&a.updated_at_secs).then_with(|| b.number.cmp(&a.number)));
+        results.push(RepoIssues {
+            root: root.clone(),
+            repo_slug: (!slug.is_empty()).then(|| slug.clone()),
+            items,
+            viewer_login: viewer_login.clone(),
+            fetched_at_secs,
+            error: None,
+        });
+    }
+
+    (results, global_notice)
 }
 
 /// Open a folder in Hako (Aizome's file manager).

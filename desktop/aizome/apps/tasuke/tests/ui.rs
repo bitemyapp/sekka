@@ -3631,6 +3631,88 @@ fn git_rail_toggle_preserves_composer_and_handles_modes_and_expansion() {
     assert_eq!(h.program().conversation(cid).unwrap().draft.text(), "Keep my draft safe");
 }
 
+#[test]
+fn issues_pane_sidebar_bar_back_takeover_and_start_conversation() {
+    use tasuke_window::app::{Msg, Page};
+    use tasuke_window::issues::IssueFilter;
+
+    // Non-git fixtures omit the bottom 4-icon strip and Back button.
+    let plain = Tasuke::fixture("home").expect("home fixture");
+    let h_plain = harness_from(plain);
+    let w_plain = h_plain.window();
+    assert!(h_plain.find_id(w_plain, "sidebar-bar-issues").is_none());
+    assert!(h_plain.find_id(w_plain, "issues-back").is_none());
+
+    let mut app = common::issues_app();
+    app.git_rail.open = true;
+    let mut h = harness_from(app);
+    let w = h.window();
+    let Page::Conversation(prev_conv) = h.program().page else { panic!("expected conversation") };
+    h.resize(w, aizome_kit::Size::new(1360.0, 780.0));
+
+    // All 4 bottom icons render alongside open count; Back is absent until Page::Issues opens.
+    assert!(h.find_id(w, "sidebar-bar-tools").is_some());
+    assert!(h.find_id(w, "sidebar-bar-git").is_some());
+    assert!(h.find_id(w, "sidebar-bar-issues").is_some());
+    assert!(h.find_id(w, "sidebar-bar-usage").is_some());
+    assert!(h.find_id(w, "issues-back").is_none());
+    assert!(h.texts(w).iter().any(|t| t == "5 iss"), "{:?}", h.texts(w));
+    // Linked branch ref shows in the Git rail.
+    assert!(h.texts(w).iter().any(|t| t == "412"), "{:?}", h.texts(w));
+
+    // Opening Page::Issues replaces the 4 icons with full-width Back and hides the right rail.
+    h.send(Msg::IssuesOpen { project: None, number: None });
+    assert_eq!(h.program().page, Page::Issues);
+    assert!(!h.program().git_rail.open);
+    assert!(h.find_id(w, "issues-back").is_some());
+    assert!(h.find_id(w, "sidebar-bar-tools").is_none());
+    assert!(h.find_id(w, "sidebar-bar-git").is_none());
+    assert!(h.find_id(w, "sidebar-bar-issues").is_none());
+    assert!(h.find_id(w, "sidebar-bar-usage").is_none());
+
+    let texts = h.texts(w);
+    assert!(texts.iter().any(|t| t == "LINKED HERE"), "{texts:?}");
+    assert!(texts.iter().any(|t| t == "BACKLOG"), "{texts:?}");
+    assert!(texts.iter().any(|t| t == "Git rail: surface open issues & PR links"), "{texts:?}");
+
+    // Filter switching and search query narrow the visible list cleanly.
+    h.send(Msg::IssuesFilter(IssueFilter::Mine));
+    let mine = h.texts(w);
+    assert!(mine.iter().any(|t| t == "Keyboard Alt/Super swap lost after sleep"), "{mine:?}");
+    assert!(!mine.iter().any(|t| t == "Show gh auth hint when unauthenticated"), "{mine:?}");
+
+    h.send(Msg::IssuesFilter(IssueFilter::Closed));
+    assert!(h.texts(w).iter().any(|t| t == "Fold stale branches after 14 days"));
+
+    h.send(Msg::IssuesFilter(IssueFilter::Open));
+    h.send(Msg::IssuesQuery("419".into()));
+    let q = h.texts(w);
+    assert!(q.iter().any(|t| t == "Show gh auth hint when unauthenticated"), "{q:?}");
+    assert!(!q.iter().any(|t| t == "Add tasuke bench JSON summary table"), "{q:?}");
+
+    // Back restores the previous conversation, open Git rail, and the 4 bottom icons.
+    h.send(Msg::IssuesBack);
+    assert_eq!(h.program().page, Page::Conversation(prev_conv));
+    assert!(h.program().git_rail.open);
+    assert!(h.find_id(w, "sidebar-bar-issues").is_some());
+    assert!(h.find_id(w, "issues-back").is_none());
+
+    // Jumping directly to #412 clears any stale filter/query and selects it.
+    h.send(Msg::IssuesOpen { project: Some("os".into()), number: Some(412) });
+    assert_eq!(h.program().issues.selected, Some(412));
+    assert!(h.program().issues.query.is_empty());
+    assert_eq!(h.program().issues.filter, IssueFilter::Open);
+
+    // Starting a conversation from unstarted #419 opens a fresh thread pre-filled with #419.
+    h.send(Msg::IssuesStartConversation(419));
+    let Page::Conversation(new_cid) = h.program().page else { panic!("expected new conversation") };
+    assert_ne!(new_cid, prev_conv);
+    let new_conv = h.program().conversation(new_cid).unwrap();
+    assert_eq!(new_conv.project.as_deref(), Some("os"));
+    assert!(new_conv.draft.text().contains("bitemyapp/sekka issue #419"), "{}", new_conv.draft.text());
+    assert!(h.program().git_rail.open);
+}
+
 fn harness_from(app: Tasuke) -> Harness<Tasuke> {
     Harness::with(app, Appearance::default(), false)
 }

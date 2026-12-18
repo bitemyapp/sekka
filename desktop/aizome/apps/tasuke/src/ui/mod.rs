@@ -12,6 +12,7 @@ mod context;
 mod conversation;
 mod first_run;
 mod git_rail;
+mod issues;
 mod machines;
 mod memory;
 mod model_picker;
@@ -26,7 +27,7 @@ mod usage;
 pub(crate) mod voice;
 
 use aizome_kit::prelude::*;
-use aizome_kit::widgets::layout::{column as column_of, stack as stack_of};
+use aizome_kit::widgets::layout::{column as column_of, row as row_of, stack as stack_of};
 use aizome_kit::{column, row};
 
 use crate::app::{ComposerPanel, Connect, Msg, Page, Tasuke};
@@ -62,6 +63,7 @@ pub fn view(app: &Tasuke) -> Element<Msg> {
         Page::Table => rows::view(app),
         Page::Voice => voice::view(app),
         Page::Tools => tools::view(app),
+        Page::Issues => issues::view(app),
     };
     let content: Element<Msg> = container(page).fill(Tone::Surface).width(Fill).height(Fill).into();
     // Keep the conversation at the same tree position while a panel is open.
@@ -269,7 +271,7 @@ fn sidebar(app: &Tasuke) -> Element<Msg> {
     }
     let mut usage_nav = sidebar_item(Icon::Gauge, "Usage", app.page == Page::Usage).on_press(Msg::Show(Page::Usage));
     if !usage_detail.is_empty() {
-        usage_nav = usage_nav.detail(usage_detail);
+        usage_nav = usage_nav.detail(usage_detail.clone());
     }
     let mut memory = sidebar_item(
         Icon::NotebookPen,
@@ -342,15 +344,107 @@ fn sidebar(app: &Tasuke) -> Element<Msg> {
             .width(Fill),
         );
     }
+    let show_bottom_bar = app.git_rail.has_any_git_repo(&app.projects)
+        || app.page == Page::Issues
+        || !app.issues.repos.is_empty();
+    let nav_items: Vec<Element<Msg>> = if show_bottom_bar {
+        vec![projects_nav.into(), machines_nav.into(), models.into(), prompt_nav.into(), voice.into(), memory.into()]
+    } else {
+        vec![
+            projects_nav.into(),
+            machines_nav.into(),
+            models.into(),
+            usage_nav.into(),
+            tools_nav.into(),
+            prompt_nav.into(),
+            voice.into(),
+            memory.into(),
+        ]
+    };
     top.push(
-        container(
-            column![projects_nav, machines_nav, models, usage_nav, tools_nav, prompt_nav, voice, memory]
-                .spacing(1.0)
-                .width(Fill),
-        )
-        .padding([6.0, 6.0, 8.0, 6.0])
-        .width(Fill)
-        .into(),
+        container(column_of(nav_items).spacing(1.0).width(Fill))
+            .padding([6.0, 6.0, 8.0, 6.0])
+            .width(Fill)
+            .into(),
     );
+    if show_bottom_bar {
+        top.push(divider().edge(Edge::Line).into());
+        top.push(bottom_strip(app, &usage_detail));
+    }
     column_of(top).width(Fill).height(Fill).into()
+}
+
+/// Bottom 4-icon strip in the sidebar (Tools, Git rail, Issues, Usage).
+/// When `Page::Issues` is open, the entire strip turns into a full-width `‹ Back` button.
+fn bottom_strip(app: &Tasuke, usage_detail: &str) -> Element<Msg> {
+    let usage_tip = if usage_detail.is_empty() {
+        "Usage & Limits (❖U)".to_owned()
+    } else {
+        format!("Usage & Limits (❖U) · {usage_detail}")
+    };
+    let inner: Element<Msg> = if app.page == Page::Issues {
+        button("Back")
+            .icon(Icon::ChevronLeft)
+            .compact()
+            .cancel()
+            .width(Fill)
+            .on_press(Msg::IssuesBack)
+            .id("issues-back")
+            .tooltip("Return to previous view (Esc)")
+            .into()
+    } else {
+        let icons = container(
+            row![
+                icon_button(Icon::Settings)
+                    .compact()
+                    .selected(app.page == Page::Tools)
+                    .on_press(Msg::Show(Page::Tools))
+                    .id("sidebar-bar-tools")
+                    .label("Tools & Permissions")
+                    .tooltip("Tools & Permissions"),
+                divider().vertical().edge(Edge::Line),
+                icon_button(Icon::GitPullRequest)
+                    .compact()
+                    .selected(app.git_rail.open)
+                    .on_press(Msg::GitRailToggle)
+                    .id("sidebar-bar-git")
+                    .label("Git branches & worktrees")
+                    .tooltip("Git branches & worktrees (❖])"),
+                divider().vertical().edge(Edge::Line),
+                icon_button(Icon::CircleDot)
+                    .compact()
+                    .selected(app.page == Page::Issues)
+                    .on_press(Msg::IssuesOpen { project: None, number: None })
+                    .id("sidebar-bar-issues")
+                    .label("Issues")
+                    .tooltip("Issues (❖⇧I)"),
+                divider().vertical().edge(Edge::Line),
+                icon_button(Icon::ChartBar)
+                    .compact()
+                    .selected(app.page == Page::Usage)
+                    .on_press(Msg::Show(Page::Usage))
+                    .id("sidebar-bar-usage")
+                    .label("Usage & Limits")
+                    .tooltip(usage_tip),
+            ]
+            .spacing(0.0)
+            .align(Align::Center),
+        )
+        .fill(Tone::Sunk)
+        .border(Edge::Line);
+
+        let open = app.issues.total_open_count();
+        let mut bar_items: Vec<Element<Msg>> = vec![icons.into(), spacer().into()];
+        if open > 0 {
+            bar_items.push(text(format!("{open} iss")).mono().tabular().size(9.5).role(Role::Text3).into());
+        }
+        row_of(bar_items).spacing(6.0).align(Align::Center).width(Fill).into()
+    };
+
+    container(inner)
+        .fill(Tone::Chrome)
+        .padding([4.0, 8.0])
+        .height(34.0)
+        .width(Fill)
+        .into()
 }
