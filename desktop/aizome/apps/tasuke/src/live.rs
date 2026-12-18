@@ -2840,6 +2840,38 @@ pub fn refresh_git_prs_batched(
     (repo_prs, project_prs, conv_prs)
 }
 
+/// Fetch failing GitHub Actions check logs for a PR using `tasuke_agent::pr_ci`.
+pub fn fetch_pr_failed_logs(req: &crate::git::GitFixCiRequest) -> Result<String, String> {
+    let cwd = req
+        .worktree_path
+        .as_deref()
+        .map(std::path::Path::new)
+        .filter(|p| p.is_dir())
+        .unwrap_or_else(|| std::path::Path::new(&req.repo_root));
+    let pr_ref = req.pr_url.as_deref().map(str::to_owned).unwrap_or_else(|| req.pr_number.to_string());
+    let report = agent::pr_ci::fetch_failed_logs(cwd, Some(&pr_ref), agent::pr_ci::DEFAULT_UI_LOG_CHARS)?;
+    Ok(report.format_for_prompt())
+}
+
+/// Send desktop notifications (`notify-send`) for PR/CI state transitions on a background thread.
+pub fn notify_pr_transitions(transitions: Vec<crate::git::PrTransition>) {
+    if transitions.is_empty() {
+        return;
+    }
+    std::thread::spawn(move || {
+        for t in transitions {
+            let urgency = if t.is_urgent() { "critical" } else { "normal" };
+            let title = t.notification_title();
+            let _ = std::process::Command::new("notify-send")
+                .args(["-a", "Tasuke", "-u", urgency, &title, &t.detail])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        }
+    });
+}
+
 /// Non-blocking batched GitHub issues refresh via `gh` CLI (one call per repo).
 /// Degrades gracefully with a quiet notice when `gh` is missing or unauthenticated.
 pub fn refresh_git_issues(repo_queries: &[(String, String)]) -> (Vec<crate::issues::RepoIssues>, Option<String>) {

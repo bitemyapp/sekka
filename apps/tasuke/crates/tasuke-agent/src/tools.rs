@@ -429,6 +429,16 @@ pub(crate) fn schemas(o: &Options, screen: (u32, u32)) -> Vec<Value> {
             &["target", "task"],
         ));
     }
+    if g.run_command && o.working_dir.is_some() {
+        t.push(function(
+            "pr_failed_logs",
+            "Fetch failing GitHub PR check names and truncated `--log-failed` excerpts from GitHub Actions using the local `gh` CLI (read-only).",
+            json!({
+                "pr": {"type": "string", "description": "Optional PR number or GitHub PR URL; omit to inspect the current branch's PR."},
+            }),
+            &[],
+        ));
+    }
     t
 }
 
@@ -927,6 +937,10 @@ pub(crate) fn parse(name: &str, arguments: &str, offered: &[String], desktop: &D
                 ToolCall::MachineSession { machine, session_id }
             }
             "list_agents" => ToolCall::ListAgents,
+            "pr_failed_logs" => {
+                let pr = text_arg(&args, "pr").map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+                ToolCall::PrFailedLogs { pr }
+            }
             "delegate_task" => {
                 let target = need_non_empty("target")?.trim().to_owned();
                 let task = need_non_empty("task")?;
@@ -1569,6 +1583,18 @@ pub(crate) fn execute(
             execute_machine_session(o, machine, session_id.as_deref())
         }
         ToolCall::ListAgents => crate::delegate::execute_list_agents(o),
+        ToolCall::PrFailedLogs { pr } => {
+            let cwd = o
+                .working_dir
+                .clone()
+                .filter(|d| d.is_dir())
+                .or_else(|| std::env::current_dir().ok())
+                .unwrap_or_else(crate::options::home_dir);
+            match crate::pr_ci::fetch_failed_logs(&cwd, pr.as_deref(), crate::pr_ci::DEFAULT_TOOL_LOG_CHARS) {
+                Ok(report) => Outcome::text(ToolOutput::done(report.format_for_prompt())),
+                Err(e) => Outcome::text(ToolOutput::failed(e)),
+            }
+        }
         ToolCall::DelegateTask { target, task, role, act, effort, isolation, timeout_seconds } => {
             crate::delegate::execute_delegate_task(
                 o,

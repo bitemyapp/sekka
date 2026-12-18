@@ -3713,6 +3713,40 @@ fn issues_pane_sidebar_bar_back_takeover_and_start_conversation() {
     assert!(h.program().git_rail.open);
 }
 
+#[test]
+fn git_rail_fix_failing_ci_opens_prefilled_conversation() {
+    let mut app = common::git_rail_app();
+    app.git_rail.open = true;
+    let mut h = harness_from(app);
+    let w = h.window();
+    h.resize(w, aizome_kit::Size::new(1360.0, 780.0));
+
+    // Expand the branch with the failing `iso-vm-smoke` PR check.
+    let (root, failing_branch, pr_number) = h
+        .program()
+        .git_rail
+        .repos
+        .iter()
+        .find_map(|(root, r)| {
+            r.prs
+                .values()
+                .find(|p| p.ci == tasuke_window::git::GitCiState::Failure)
+                .map(|p| (root.clone(), p.head_branch.clone(), p.number))
+        })
+        .expect("fixture should include a failing CI PR");
+    h.send(Msg::GitRailToggleBranch(root, failing_branch));
+    let fix_id = format!("git-fix-ci-{pr_number}");
+    assert!(h.find_id(w, &fix_id).is_some(), "expected {fix_id} in expanded failing branch");
+
+    let node = h.find_id(w, &fix_id).unwrap();
+    h.click(w, node.center());
+    let Page::Conversation(cid) = h.program().page else { panic!("expected conversation") };
+    let conv = h.program().conversation(cid).unwrap();
+    assert_eq!(conv.pr.as_ref().map(|p| p.number), Some(pr_number));
+    assert!(conv.draft.text().contains(&format!("PR #{pr_number}")), "{}", conv.draft.text());
+    assert!(conv.draft.text().contains("iso-vm-smoke"), "{}", conv.draft.text());
+}
+
 fn harness_from(app: Tasuke) -> Harness<Tasuke> {
     Harness::with(app, Appearance::default(), false)
 }

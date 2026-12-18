@@ -417,6 +417,11 @@ pub enum ToolCall {
         #[serde(default = "default_delegate_timeout")]
         timeout_seconds: u32,
     },
+    /// Fetch failing GitHub Actions CI check logs for a PR (via read-only `gh`).
+    PrFailedLogs {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pr: Option<String>,
+    },
     /// A call that can't run as written: an unknown tool, or arguments that
     /// don't fit its schema. The model is told why.
     Invalid {
@@ -477,6 +482,7 @@ impl ToolCall {
             ToolCall::MachineSession { .. } => "machine_session",
             ToolCall::ListAgents => "list_agents",
             ToolCall::DelegateTask { .. } => "delegate_task",
+            ToolCall::PrFailedLogs { .. } => "pr_failed_logs",
             ToolCall::Invalid { name, .. } => name,
         }
     }
@@ -571,6 +577,8 @@ impl ToolCall {
             ToolCall::DelegateTask { target, task, .. } => {
                 format!("Delegate to {target}: {}", first_line(task))
             }
+            ToolCall::PrFailedLogs { pr: Some(p) } => format!("Fetch failing CI logs for PR {}", first_line(p)),
+            ToolCall::PrFailedLogs { pr: None } => "Fetch failing CI logs for current branch PR".into(),
             ToolCall::Invalid { name, .. } => format!("{name} (not understood)"),
         }
     }

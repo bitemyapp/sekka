@@ -60,6 +60,7 @@ fn tool_category(t: &Tool) -> WorkCategory {
             | "machine_telemetry"
             | "machine_session"
             | "list_agents"
+            | "pr_failed_logs"
             | "system_usage"
     ) || (t.call.name == "acp_tool"
         && (matches!(acp_kind, "read" | "search" | "fetch") || (t.looks && acp_kind != "execute")))

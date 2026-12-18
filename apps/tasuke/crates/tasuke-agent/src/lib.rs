@@ -41,6 +41,7 @@ mod memory_look;
 mod memory_sql;
 mod options;
 pub mod policy;
+pub mod pr_ci;
 pub mod projects;
 mod provider;
 mod provider_tools;

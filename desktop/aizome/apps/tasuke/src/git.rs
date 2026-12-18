@@ -71,6 +71,197 @@ pub struct GitPrDetail {
     pub linked_issues: Vec<u64>,
 }
 
+/// Request payload for the Git rail's "Fix failing CI" action.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GitFixCiRequest {
+    pub project_id: String,
+    pub repo_root: String,
+    pub worktree_path: Option<String>,
+    pub branch: String,
+    pub pr_number: u64,
+    pub pr_state: PrState,
+    pub pr_url: Option<String>,
+    pub failed_checks: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PrTransitionKind {
+    CiFailed,
+    CiPassed,
+    Approved,
+    ChangesRequested,
+    Merged,
+}
+
+/// A notable PR/CI state transition detected between consecutive polls.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PrTransition {
+    pub repo_slug: String,
+    pub pr_number: u64,
+    pub branch: String,
+    pub url: Option<String>,
+    pub kind: PrTransitionKind,
+    pub detail: String,
+}
+
+impl PrTransition {
+    pub fn notification_title(&self) -> String {
+        let repo = if self.repo_slug.is_empty() {
+            String::new()
+        } else {
+            format!("{} ", self.repo_slug)
+        };
+        match self.kind {
+            PrTransitionKind::CiFailed => format!("{repo}PR #{} CI failed", self.pr_number),
+            PrTransitionKind::CiPassed => format!("{repo}PR #{} checks passed", self.pr_number),
+            PrTransitionKind::Approved => format!("{repo}PR #{} approved", self.pr_number),
+            PrTransitionKind::ChangesRequested => format!("{repo}PR #{} changes requested", self.pr_number),
+            PrTransitionKind::Merged => format!("{repo}PR #{} merged", self.pr_number),
+        }
+    }
+
+    pub fn is_urgent(&self) -> bool {
+        matches!(self.kind, PrTransitionKind::CiFailed | PrTransitionKind::ChangesRequested)
+    }
+}
+
+/// Detect notable PR/CI transitions between two poll snapshots for the same repo.
+/// Returns empty when `prev` is empty so initial startup polls never spam alerts.
+pub fn diff_pr_transitions(
+    repo_slug: &str,
+    prev: &HashMap<String, GitPrDetail>,
+    next: &HashMap<String, GitPrDetail>,
+) -> Vec<PrTransition> {
+    if prev.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for (branch, cur) in next {
+        let Some(old) = prev.get(branch) else {
+            continue;
+        };
+        if old.number != cur.number {
+            continue;
+        }
+        let open_now = matches!(cur.state, PrState::Open | PrState::Draft);
+        let was_open = matches!(old.state, PrState::Open | PrState::Draft);
+
+        if was_open && cur.state == PrState::Merged {
+            out.push(PrTransition {
+                repo_slug: repo_slug.to_owned(),
+                pr_number: cur.number,
+                branch: branch.clone(),
+                url: cur.url.clone(),
+                kind: PrTransitionKind::Merged,
+                detail: format!("Branch {branch} was merged."),
+            });
+            continue;
+        }
+        if !open_now {
+            continue;
+        }
+
+        let new_failures: Vec<&str> = cur
+            .failed_checks
+            .iter()
+            .filter(|c| !old.failed_checks.iter().any(|oc| oc == *c))
+            .map(String::as_str)
+            .collect();
+        if cur.ci == GitCiState::Failure && (old.ci != GitCiState::Failure || !new_failures.is_empty()) {
+            let names: Vec<&str> = if !new_failures.is_empty() {
+                new_failures
+            } else {
+                cur.failed_checks.iter().map(String::as_str).collect()
+            };
+            let detail = if names.is_empty() {
+                format!("CI failed on {branch} ({}/{} checks passed).", cur.ci_passed, cur.ci_total)
+            } else {
+                format!("Failed on {branch}: {}", names.join(", "))
+            };
+            out.push(PrTransition {
+                repo_slug: repo_slug.to_owned(),
+                pr_number: cur.number,
+                branch: branch.clone(),
+                url: cur.url.clone(),
+                kind: PrTransitionKind::CiFailed,
+                detail,
+            });
+        } else if cur.ci == GitCiState::Success
+            && matches!(old.ci, GitCiState::Pending | GitCiState::Failure)
+        {
+            out.push(PrTransition {
+                repo_slug: repo_slug.to_owned(),
+                pr_number: cur.number,
+                branch: branch.clone(),
+                url: cur.url.clone(),
+                kind: PrTransitionKind::CiPassed,
+                detail: format!("All {}/{} checks passed on {branch}.", cur.ci_passed, cur.ci_total),
+            });
+        }
+
+        if cur.review != old.review {
+            match cur.review {
+                GitReviewState::Approved => out.push(PrTransition {
+                    repo_slug: repo_slug.to_owned(),
+                    pr_number: cur.number,
+                    branch: branch.clone(),
+                    url: cur.url.clone(),
+                    kind: PrTransitionKind::Approved,
+                    detail: format!("Review approved on {branch}."),
+                }),
+                GitReviewState::ChangesRequested => out.push(PrTransition {
+                    repo_slug: repo_slug.to_owned(),
+                    pr_number: cur.number,
+                    branch: branch.clone(),
+                    url: cur.url.clone(),
+                    kind: PrTransitionKind::ChangesRequested,
+                    detail: format!("Changes requested on {branch}."),
+                }),
+                _ => {}
+            }
+        }
+    }
+    out.sort_by_key(|t| t.pr_number);
+    out
+}
+
+/// Format a structured composer prompt for diagnosing and fixing failing PR CI.
+pub fn format_fix_ci_draft(req: &GitFixCiRequest, fetched_logs: Result<&str, &str>) -> String {
+    let mut out = format!("Fix the failing CI checks on PR #{}", req.pr_number);
+    if let Some(url) = &req.pr_url {
+        out.push_str(&format!(" ({url})"));
+    }
+    out.push_str(&format!(" on branch `{}`.", req.branch));
+    if let Some(wt) = &req.worktree_path {
+        out.push_str(&format!("\nWorktree: `{wt}`"));
+    }
+    match fetched_logs {
+        Ok(logs) if !logs.trim().is_empty() => {
+            out.push_str("\n\n");
+            out.push_str(logs.trim());
+        }
+        Ok(_) => {
+            if !req.failed_checks.is_empty() {
+                out.push_str("\n\nFailing checks:\n");
+                for c in &req.failed_checks {
+                    out.push_str(&format!("- {c}\n"));
+                }
+            }
+        }
+        Err(err) => {
+            if !req.failed_checks.is_empty() {
+                out.push_str("\n\nFailing checks:\n");
+                for c in &req.failed_checks {
+                    out.push_str(&format!("- {c}\n"));
+                }
+            }
+            out.push_str(&format!("\n(Could not pre-fetch CI logs automatically: {err})"));
+        }
+    }
+    out.push_str("\n\nDiagnose the root cause, make the minimal fix, and verify locally before reporting back.");
+    out
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GitRepoOperation {
     Merge,
@@ -330,6 +521,10 @@ pub struct GitRailState {
     pub fingerprints: HashMap<String, u64>,
     pub refreshing: bool,
     pub pr_refreshing: bool,
+    /// True once at least one PR refresh has seeded the baseline for transition alerts.
+    pub pr_baseline_ready: bool,
+    /// Currently fetching failing CI logs for `(repo_root, pr_number)`.
+    pub fixing_ci: Option<(String, u64)>,
     pub last_local_refresh: Option<Instant>,
     pub last_forced_refresh: Option<Instant>,
     pub last_pr_refresh: Option<Instant>,
@@ -348,6 +543,8 @@ impl Default for GitRailState {
             fingerprints: HashMap::new(),
             refreshing: false,
             pr_refreshing: false,
+            pr_baseline_ready: false,
+            fixing_ci: None,
             last_local_refresh: None,
             last_forced_refresh: None,
             last_pr_refresh: None,
@@ -619,5 +816,83 @@ mod tests {
         // Clean checkout suppresses soft collision.
         let clean_repo = sample_repo(root, false);
         assert!(collisions_for_repo(&app, &proj, &clean_repo).is_empty());
+    }
+
+    #[test]
+    fn pr_transitions_detect_ci_failure_recovery_review_and_merge() {
+        let base = GitPrDetail {
+            number: 536,
+            state: PrState::Open,
+            head_branch: "feat/tasuke-machines".into(),
+            base_branch: Some("main".into()),
+            url: Some("https://github.com/bitemyapp/sekka/pull/536".into()),
+            mergeable: GitMergeability::Mergeable,
+            review: GitReviewState::ReviewRequired,
+            ci: GitCiState::Pending,
+            ci_passed: 2,
+            ci_total: 4,
+            failed_checks: Vec::new(),
+            linked_issues: Vec::new(),
+        };
+        let mut prev = HashMap::new();
+        // Empty baseline produces no startup spam.
+        let mut next = HashMap::new();
+        next.insert(base.head_branch.clone(), base.clone());
+        assert!(diff_pr_transitions("bitemyapp/sekka", &prev, &next).is_empty());
+
+        // Pending -> Failure fires CiFailed.
+        prev.insert(base.head_branch.clone(), base.clone());
+        let mut failed = base.clone();
+        failed.ci = GitCiState::Failure;
+        failed.failed_checks = vec!["cargo-test".into()];
+        next.insert(base.head_branch.clone(), failed.clone());
+        let t1 = diff_pr_transitions("bitemyapp/sekka", &prev, &next);
+        assert_eq!(t1.len(), 1);
+        assert_eq!(t1[0].kind, PrTransitionKind::CiFailed);
+        assert!(t1[0].detail.contains("cargo-test"), "{}", t1[0].detail);
+        assert!(t1[0].is_urgent());
+
+        // Same failure again fires nothing (deduped).
+        assert!(diff_pr_transitions("bitemyapp/sekka", &next, &next).is_empty());
+
+        // Failure -> Success + Approved fires both.
+        let mut green = failed.clone();
+        green.ci = GitCiState::Success;
+        green.ci_passed = 4;
+        green.failed_checks.clear();
+        green.review = GitReviewState::Approved;
+        let mut next2 = HashMap::new();
+        next2.insert(base.head_branch.clone(), green.clone());
+        let t2 = diff_pr_transitions("bitemyapp/sekka", &next, &next2);
+        assert_eq!(t2.len(), 2);
+        assert!(t2.iter().any(|t| t.kind == PrTransitionKind::CiPassed));
+        assert!(t2.iter().any(|t| t.kind == PrTransitionKind::Approved));
+
+        // Open -> Merged fires Merged only.
+        let mut merged = green;
+        merged.state = PrState::Merged;
+        let mut next3 = HashMap::new();
+        next3.insert(base.head_branch.clone(), merged);
+        let t3 = diff_pr_transitions("bitemyapp/sekka", &next2, &next3);
+        assert_eq!(t3.len(), 1);
+        assert_eq!(t3[0].kind, PrTransitionKind::Merged);
+    }
+
+    #[test]
+    fn format_fix_ci_draft_includes_pr_branch_and_logs() {
+        let req = GitFixCiRequest {
+            project_id: "sekka".into(),
+            repo_root: "/home/alice/sekka".into(),
+            worktree_path: Some("/home/alice/.t3/worktrees/sekka/feat".into()),
+            branch: "feat/ci".into(),
+            pr_number: 536,
+            pr_state: PrState::Open,
+            pr_url: Some("https://github.com/bitemyapp/sekka/pull/536".into()),
+            failed_checks: vec!["iso-vm-smoke".into()],
+        };
+        let draft = format_fix_ci_draft(&req, Ok("Failing checks:\n- iso-vm-smoke (FAILURE)"));
+        assert!(draft.contains("PR #536"), "{draft}");
+        assert!(draft.contains("`feat/ci`"), "{draft}");
+        assert!(draft.contains("iso-vm-smoke"), "{draft}");
     }
 }

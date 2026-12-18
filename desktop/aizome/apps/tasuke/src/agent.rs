@@ -700,6 +700,14 @@ fn describe_acp(raw_title: &str, kind: &str, raw_detail: &str) -> Described {
                 make(Icon::Cloud, "Listing available models", "Listed available models", String::new(), false, Kind::Other)
             }
             "delegate_task" => make(Icon::Cloud, "Delegating to", "Delegated to", clean, false, Kind::Command),
+            "pr_failed_logs" => make(
+                Icon::FileText,
+                "Reading failing CI logs",
+                "Read failing CI logs",
+                clean,
+                false,
+                Kind::Other,
+            ),
             other => make(
                 Icon::Wrench,
                 "Using",
@@ -767,6 +775,7 @@ fn acp_is_looks_only(args: &Value) -> bool {
                 | "machine_read_file"
                 | "machine_session"
                 | "list_agents"
+                | "pr_failed_logs"
         ) {
             return true;
         }

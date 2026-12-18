@@ -13,7 +13,7 @@ use super::conversation::compact_name;
 use super::sidebar::{hanko_badge, project_dye, project_monogram};
 use crate::app::{Conversation, Msg, Page, PrState, ProjectItem, Tasuke};
 use crate::git::{
-    GitBranch, GitCiState, GitDirtyKind, GitMergeability, GitPrDetail, GitRailScope, GitRepoSnapshot,
+    GitBranch, GitCiState, GitDirtyKind, GitFixCiRequest, GitMergeability, GitPrDetail, GitRailScope, GitRepoSnapshot,
     GitReviewState, GitWorktree, collisions_for_repo, is_branch_stale, sessions_for_branch,
 };
 use crate::issues::linked_issue_for_branch;
@@ -527,7 +527,8 @@ fn project_pane(app: &Tasuke, proj: &ProjectItem) -> Element<Msg> {
                     cont_lanes[lane] = open_lanes[lane];
                 }
             }
-            rows.push(branch_detail(b, wt, pr, &sessions, cont_lanes));
+            let fixing = pr.is_some_and(|p| app.git_rail.fixing_ci == Some((repo.root.clone(), p.number)));
+            rows.push(branch_detail(&proj.id, &repo.root, b, wt, pr, &sessions, cont_lanes, fixing));
         }
     }
 
@@ -727,6 +728,23 @@ fn branch_row(
     if let Some(url) = pr.and_then(|p| p.url.clone()) {
         menu = menu.item(MenuItem::new("Open PR", Msg::OpenLink(url)));
     }
+    if let Some(pr) = pr
+        && pr.ci == GitCiState::Failure
+    {
+        menu = menu.item(MenuItem::new(
+            format!("Fix failing CI on PR #{}", pr.number),
+            Msg::GitRailFixCi(GitFixCiRequest {
+                project_id: project_id.to_owned(),
+                repo_root: repo.root.clone(),
+                worktree_path: wt.map(|w| w.path.clone()),
+                branch: branch.name.clone(),
+                pr_number: pr.number,
+                pr_state: pr.state,
+                pr_url: pr.url.clone(),
+                failed_checks: pr.failed_checks.clone(),
+            }),
+        ));
+    }
     if let Some(num) = linked_issue {
         menu = menu.item(MenuItem::new(
             format!("Open issue #{num}"),
@@ -739,11 +757,14 @@ fn branch_row(
 }
 
 fn branch_detail(
+    project_id: &str,
+    repo_root: &str,
     branch: &GitBranch,
     wt: Option<&GitWorktree>,
     pr: Option<&GitPrDetail>,
     sessions: &[&Conversation],
     cont_lanes: [Option<Role>; 3],
+    fixing_ci: bool,
 ) -> Element<Msg> {
     let mut lines: Vec<Element<Msg>> = Vec::new();
 
@@ -806,6 +827,36 @@ fn branch_detail(
                 .align(Align::Center)
                 .width(Fill)
                 .into(),
+            );
+        }
+        if pr.ci == GitCiState::Failure {
+            let fix_label = if fixing_ci { "Fetching CI logs…" } else { "Fix failing CI" };
+            let fix_req = GitFixCiRequest {
+                project_id: project_id.to_owned(),
+                repo_root: repo_root.to_owned(),
+                worktree_path: wt.map(|w| w.path.clone()),
+                branch: branch.name.clone(),
+                pr_number: pr.number,
+                pr_state: pr.state,
+                pr_url: pr.url.clone(),
+                failed_checks: pr.failed_checks.clone(),
+            };
+            lines.push(
+                Element::from(
+                    crate::widgets::tap::tap(
+                        row![
+                            icon(Icon::Wrench).size(10.0).role(Role::Danger),
+                            text(fix_label).mono().size(9.5).role(Role::Danger),
+                        ]
+                        .spacing(4.0)
+                        .align(Align::Center)
+                        .padding([2.0, 2.0]),
+                        Msg::GitRailFixCi(fix_req),
+                    )
+                    .named(format!("Fix failing CI #{}", pr.number)),
+                )
+                .id(format!("git-fix-ci-{}", pr.number))
+                .width(Fill),
             );
         }
     }

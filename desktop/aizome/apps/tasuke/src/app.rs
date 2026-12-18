@@ -1667,6 +1667,11 @@ pub enum Msg {
     GitRailToggleBranch(String, String),
     GitRailToggleStale(String),
     GitRailRefresh,
+    GitRailFixCi(crate::git::GitFixCiRequest),
+    GitRailFixCiReady {
+        req: crate::git::GitFixCiRequest,
+        logs: Result<String, String>,
+    },
     GitReposUpdated {
         repos: Vec<(String, crate::git::GitRepoSnapshot)>,
         fingerprints: HashMap<String, u64>,
@@ -4870,6 +4875,62 @@ impl Tasuke {
                     self.spawn_git_issues_refresh(true, cx);
                 }
             }
+            Msg::GitRailFixCi(req) => {
+                if self.git_rail.fixing_ci == Some((req.repo_root.clone(), req.pr_number)) {
+                    return;
+                }
+                self.git_rail.fixing_ci = Some((req.repo_root.clone(), req.pr_number));
+                match &self.backend {
+                    Backend::Fixture => {
+                        let summary = if req.failed_checks.is_empty() {
+                            "Failing checks:\n- check (FAILURE)".to_owned()
+                        } else {
+                            format!(
+                                "Failing checks:\n{}\n\nFailed log excerpt (run 12345, {}):\n```text\nerror[E0425]: sample CI failure\n```",
+                                req.failed_checks
+                                    .iter()
+                                    .map(|c| format!("- {c} (FAILURE)"))
+                                    .collect::<Vec<_>>()
+                                    .join("\n"),
+                                req.failed_checks.join(", "),
+                            )
+                        };
+                        self.handle(Msg::GitRailFixCiReady { req, logs: Ok(summary) }, cx);
+                    }
+                    #[cfg(feature = "live")]
+                    Backend::Live(_) => {
+                        let req_bg = req.clone();
+                        cx.spawn(move || {
+                            let logs = crate::live::fetch_pr_failed_logs(&req_bg);
+                            Msg::GitRailFixCiReady { req: req_bg, logs }
+                        });
+                    }
+                }
+            }
+            Msg::GitRailFixCiReady { req, logs } => {
+                if self.git_rail.fixing_ci == Some((req.repo_root.clone(), req.pr_number)) {
+                    self.git_rail.fixing_ci = None;
+                }
+                let draft = crate::git::format_fix_ci_draft(
+                    &req,
+                    match &logs {
+                        Ok(s) => Ok(s.as_str()),
+                        Err(e) => Err(e.as_str()),
+                    },
+                );
+                let target_project = self
+                    .projects
+                    .iter()
+                    .find(|p| p.id == req.project_id)
+                    .map(|p| p.id.clone());
+                self.start_group_chat(target_project, cx);
+                if let Page::Conversation(cid) = self.page
+                    && let Some(c) = self.conversation_mut(cid)
+                {
+                    c.pr = Some(PrInfo { number: req.pr_number, state: req.pr_state });
+                    c.draft.perform(EditorAction::Insert(draft));
+                }
+            }
             Msg::IssuesOpen { project, number } => {
                 self.enter_issues(project, number, cx);
             }
@@ -4964,14 +5025,26 @@ impl Tasuke {
             Msg::GitRepoPrsUpdated { repo_prs, project_prs, conv_prs } => {
                 self.git_rail.pr_refreshing = false;
                 self.git_rail.last_pr_refresh = Some(Instant::now());
+                let notify_enabled = self.git_rail.pr_baseline_ready;
+                let mut transitions = Vec::new();
                 for (root, details) in repo_prs {
                     if let Some(snap) = self.git_rail.repos.get_mut(&root) {
-                        snap.prs.clear();
+                        let mut next_prs = HashMap::new();
                         for pr in details {
-                            snap.prs.entry(pr.head_branch.clone()).or_insert(pr);
+                            next_prs.entry(pr.head_branch.clone()).or_insert(pr);
                         }
+                        if notify_enabled {
+                            let slug = snap.repo_slug.as_deref().unwrap_or("");
+                            transitions.extend(crate::git::diff_pr_transitions(slug, &snap.prs, &next_prs));
+                        }
+                        snap.prs = next_prs;
                         snap.apply_pr_parents();
                     }
+                }
+                self.git_rail.pr_baseline_ready = true;
+                #[cfg(feature = "live")]
+                if !transitions.is_empty() && matches!(self.backend, Backend::Live(_)) {
+                    crate::live::notify_pr_transitions(transitions);
                 }
                 for (pid, pr) in project_prs {
                     if let Some(p) = self.projects.iter_mut().find(|p| p.id == pid)
