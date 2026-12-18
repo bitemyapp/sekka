@@ -2687,6 +2687,7 @@ fn claude_cli_disconnect_falls_back_to_api_key_and_remove_api_key_keeps_cli() {
 }
 
 #[test]
+
 fn composer_context_meter_tracks_live_tokens_and_opens_breakdown_popover() {
     use tasuke_window::agent::{Event, FinishReason, Usage};
     use tasuke_window::app::{ComposerPanel, Msg, Page};
@@ -4038,6 +4039,44 @@ fn sidebar_issue_inference_external_url_and_git_rail_pr_click() {
         h.platform.opened_urls.last().map(String::as_str),
         Some("https://github.com/bitemyapp/sekka/pull/528")
     );
+}
+
+#[test]
+fn t3code_import_panel_filters_projects_and_thread_scope() {
+    use tasuke_window::app::T3ImportThreads;
+
+    let mut h = harness("home");
+    let w = h.window();
+    h.send(Msg::Show(Page::Projects));
+    // Hidden by default when no T3 Code database is detected.
+    assert!(h.find_id(w, "projects-import-t3code").is_none());
+
+    h.program_mut().t3code_available = true;
+    h.send(Msg::Show(Page::Projects));
+    assert!(h.find_id(w, "projects-import-t3code").is_some());
+
+    // Open import panel: loads preview projects with ActiveOnly selected by default.
+    h.send(Msg::T3ImportOpen);
+    assert!(h.program().t3_import.open);
+    assert_eq!(h.program().t3_import.threads, T3ImportThreads::ActiveOnly);
+    assert!(h.find_id(w, "t3-import-threads").is_some());
+    assert!(h.find_id(w, "t3-import-proj-sekka").is_some());
+    assert!(h.find_id(w, "t3-import-proj-tasuke").is_some());
+
+    // Deselect `tasuke` and switch to `All` threads for `sekka` only.
+    let before_convs = h.program().conversations.len();
+    h.send(Msg::T3ImportToggleProject("proj-tasuke".into()));
+    h.send(Msg::T3ImportSetThreads(T3ImportThreads::All));
+    h.send(Msg::T3ImportRun);
+
+    assert!(!h.program().t3_import.open);
+    assert!(h.program().projects.iter().any(|p| p.id == "sekka"));
+    assert!(!h.program().projects.iter().any(|p| p.id == "tasuke"));
+    let added: Vec<_> = h.program().conversations[before_convs..].iter().collect();
+    assert_eq!(added.len(), 13, "4 active + 9 settled for sekka");
+    assert_eq!(added.iter().filter(|c| !c.completed).count(), 4);
+    assert_eq!(added.iter().filter(|c| c.completed).count(), 9);
+    assert!(h.program().project_notice.as_deref().is_some_and(|n| n.contains("Imported from T3 Code")));
 }
 
 fn harness_from(app: Tasuke) -> Harness<Tasuke> {

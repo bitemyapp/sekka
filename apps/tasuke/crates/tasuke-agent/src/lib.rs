@@ -50,6 +50,7 @@ mod responses;
 pub mod root;
 pub mod session;
 pub mod skills;
+pub mod t3code_import;
 mod textcalls;
 pub mod title;
 mod tools;

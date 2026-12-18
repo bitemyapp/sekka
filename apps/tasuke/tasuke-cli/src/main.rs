@@ -14,6 +14,7 @@ mod ask;
 mod bench;
 mod checkup;
 mod daemon;
+mod import_cmd;
 mod machines;
 mod mcp_serve;
 mod memory;
@@ -62,6 +63,7 @@ usage: tasuke COMMAND [options]
                                        inspect, query, snapshot, or tag memory
   project [list|add|set|add-path|remove-path|remove|attach|detach]
                                        manage workspace projects and session repo context
+  import t3code [options]              import projects and conversations from T3 Code (read-only)
   tools [list|auto-approve|enable|disable|openai|anthropic|mcp|reset]
                                        configure automatic command approval and generic/cloud tools
   usage [--range 24h|7d|30d|90d|all] [--machine HOST] [--json]
@@ -96,6 +98,7 @@ fn main() -> ExitCode {
         "voice" => daemon::run_voice(rest),
         "memory" => memory::run(rest),
         "project" | "projects" => projects::run(rest),
+        "import" => import_cmd::run(rest),
         "tools" | "tool" => tools_cmd::run(rest),
         "usage" => usage_cmd::run_usage(rest),
         "limits" | "limit" => usage_cmd::run_limits(rest),

@@ -1045,6 +1045,73 @@ pub struct ProjectItem {
     pub last_used: Millis,
 }
 
+/// Which T3 Code conversations to import alongside selected projects.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum T3ImportThreads {
+    None,
+    #[default]
+    ActiveOnly,
+    All,
+}
+
+impl T3ImportThreads {
+    pub fn index(self) -> usize {
+        match self {
+            T3ImportThreads::None => 0,
+            T3ImportThreads::ActiveOnly => 1,
+            T3ImportThreads::All => 2,
+        }
+    }
+
+    pub fn from_index(idx: usize) -> Self {
+        match idx {
+            0 => T3ImportThreads::None,
+            2 => T3ImportThreads::All,
+            _ => T3ImportThreads::ActiveOnly,
+        }
+    }
+}
+
+/// One T3 Code project shown inside the Projects page import panel.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct T3ImportProject {
+    pub external_id: String,
+    pub slug: String,
+    pub name: String,
+    pub primary_path: String,
+    pub active_threads: usize,
+    pub settled_threads: usize,
+    pub already_imported_threads: usize,
+    pub already_in_tasuke: bool,
+    pub selected: bool,
+}
+
+/// Preview payload loaded from T3 Code's read-only SQLite database.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct T3ImportPreview {
+    pub db_path: String,
+    pub projects: Vec<T3ImportProject>,
+    pub scratch_active_threads: usize,
+    pub scratch_settled_threads: usize,
+    pub scratch_already_imported: usize,
+}
+
+/// Inline import panel state on Settings -> Projects.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct T3ImportState {
+    pub open: bool,
+    pub loading: bool,
+    pub running: bool,
+    pub error: Option<String>,
+    pub db_path: String,
+    pub projects: Vec<T3ImportProject>,
+    pub scratch_active_threads: usize,
+    pub scratch_settled_threads: usize,
+    pub scratch_already_imported: usize,
+    pub include_scratch: bool,
+    pub threads: T3ImportThreads,
+}
+
 /// What's open over the composer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ComposerMenu {
@@ -1813,6 +1880,15 @@ pub enum Msg {
         repos: Vec<crate::issues::RepoIssues>,
         notice: Option<String>,
     },
+    T3ImportOpen,
+    T3ImportLoaded(Result<T3ImportPreview, String>),
+    T3ImportToggleProject(String),
+    T3ImportSelectAll(bool),
+    T3ImportSetThreads(T3ImportThreads),
+    T3ImportToggleScratch(bool),
+    T3ImportRun,
+    T3ImportDone(Result<String, String>),
+    T3ImportCancel,
     // Voice.
     VoiceTrigger(u8),
     VoiceWakePhrases(String),
@@ -2027,6 +2103,10 @@ pub struct Tasuke {
     pub settings_menu_open: bool,
     pub return_page: Option<Page>,
     prev_rail_open: bool,
+    /// True when T3 Code's local SQLite database is detected on this machine.
+    pub t3code_available: bool,
+    /// Inline T3 Code import panel state on the Projects page.
+    pub t3_import: T3ImportState,
     /// What was just done to the memory, or what went wrong.
     pub memory_notice: Option<Result<String, String>>,
     pub memory_undo: Option<MemoryUndo>,
@@ -2183,6 +2263,8 @@ impl Tasuke {
             settings_menu_open: false,
             return_page: None,
             prev_rail_open: false,
+            t3code_available: false,
+            t3_import: T3ImportState::default(),
             memory_notice: None,
             memory_undo: None,
             looking: crate::memory::Looking::default(),
@@ -6863,6 +6945,227 @@ impl Tasuke {
             }
             Msg::ProjectListFilter(q) => {
                 self.project_filter = q;
+            }
+            Msg::T3ImportOpen => {
+                self.project_editor_open = false;
+                self.project_notice = None;
+                self.t3_import = T3ImportState {
+                    open: true,
+                    loading: true,
+                    running: false,
+                    error: None,
+                    threads: T3ImportThreads::ActiveOnly,
+                    ..T3ImportState::default()
+                };
+                match &self.backend {
+                    Backend::Fixture => {
+                        let preview = T3ImportPreview {
+                            db_path: "/home/alice/.t3/userdata/statev2.sqlite".into(),
+                            projects: vec![
+                                T3ImportProject {
+                                    external_id: "proj-sekka".into(),
+                                    slug: "sekka".into(),
+                                    name: "sekka".into(),
+                                    primary_path: "/home/alice/sekka".into(),
+                                    active_threads: 4,
+                                    settled_threads: 9,
+                                    already_imported_threads: 0,
+                                    already_in_tasuke: self.projects.iter().any(|p| p.id == "sekka"),
+                                    selected: true,
+                                },
+                                T3ImportProject {
+                                    external_id: "proj-tasuke".into(),
+                                    slug: "tasuke".into(),
+                                    name: "tasuke".into(),
+                                    primary_path: "/home/alice/workspace/tasuke".into(),
+                                    active_threads: 2,
+                                    settled_threads: 3,
+                                    already_imported_threads: 0,
+                                    already_in_tasuke: self.projects.iter().any(|p| p.id == "tasuke"),
+                                    selected: true,
+                                },
+                            ],
+                            scratch_active_threads: 0,
+                            scratch_settled_threads: 2,
+                            scratch_already_imported: 0,
+                        };
+                        self.handle(Msg::T3ImportLoaded(Ok(preview)), cx);
+                    }
+                    #[cfg(feature = "live")]
+                    Backend::Live(env) => {
+                        let data = env.data.clone();
+                        cx.spawn(move || Msg::T3ImportLoaded(crate::live::inspect_t3code(&data)));
+                    }
+                }
+            }
+            Msg::T3ImportLoaded(res) => {
+                self.t3_import.loading = false;
+                match res {
+                    Ok(preview) => {
+                        self.t3_import.error = None;
+                        self.t3_import.db_path = preview.db_path;
+                        self.t3_import.projects = preview.projects;
+                        self.t3_import.scratch_active_threads = preview.scratch_active_threads;
+                        self.t3_import.scratch_settled_threads = preview.scratch_settled_threads;
+                        self.t3_import.scratch_already_imported = preview.scratch_already_imported;
+                    }
+                    Err(e) => {
+                        self.t3_import.error = Some(e);
+                    }
+                }
+            }
+            Msg::T3ImportToggleProject(ext_id) => {
+                if let Some(p) = self.t3_import.projects.iter_mut().find(|p| p.external_id == ext_id) {
+                    p.selected = !p.selected;
+                }
+            }
+            Msg::T3ImportSelectAll(on) => {
+                for p in &mut self.t3_import.projects {
+                    p.selected = on;
+                }
+            }
+            Msg::T3ImportSetThreads(scope) => {
+                self.t3_import.threads = scope;
+            }
+            Msg::T3ImportToggleScratch(on) => {
+                self.t3_import.include_scratch = on;
+            }
+            Msg::T3ImportCancel => {
+                if !self.t3_import.running {
+                    self.t3_import.open = false;
+                    self.t3_import.error = None;
+                }
+            }
+            Msg::T3ImportRun => {
+                if self.t3_import.running || self.t3_import.loading {
+                    return;
+                }
+                let selected_ids: Vec<String> = self
+                    .t3_import
+                    .projects
+                    .iter()
+                    .filter(|p| p.selected)
+                    .map(|p| p.external_id.clone())
+                    .collect();
+                let include_scratch =
+                    self.t3_import.include_scratch && self.t3_import.threads != T3ImportThreads::None;
+                if selected_ids.is_empty() && !include_scratch {
+                    self.t3_import.error = Some("Select at least one project or scratch threads to import.".into());
+                    return;
+                }
+                self.t3_import.running = true;
+                self.t3_import.error = None;
+                let threads = self.t3_import.threads;
+                match &self.backend {
+                    Backend::Fixture => {
+                        let mut added_projects = 0usize;
+                        let mut added_convs = 0usize;
+                        let selected_projects: Vec<T3ImportProject> = self
+                            .t3_import
+                            .projects
+                            .iter()
+                            .filter(|p| p.selected)
+                            .cloned()
+                            .collect();
+                        for p in &selected_projects {
+                            if !self.projects.iter().any(|existing| existing.id == p.slug) {
+                                let bumped = self.now().max(self.max_project_recency() + 1);
+                                self.projects.push(ProjectItem {
+                                    id: p.slug.clone(),
+                                    name: p.name.clone(),
+                                    paths: vec![ProjectPathItem {
+                                        path: p.primary_path.clone(),
+                                        exists: true,
+                                        git_branch: Some("main".into()),
+                                    }],
+                                    description: String::new(),
+                                    last_used: bumped,
+                                });
+                                added_projects += 1;
+                            }
+                            let count = match threads {
+                                T3ImportThreads::None => 0,
+                                T3ImportThreads::ActiveOnly => p.active_threads,
+                                T3ImportThreads::All => p.active_threads + p.settled_threads,
+                            };
+                            for i in 0..count {
+                                let cid = self.add_conversation(
+                                    self.now(),
+                                    true,
+                                    PermissionMode::Manual,
+                                    false,
+                                    false,
+                                    false,
+                                );
+                                if let Some(c) = self.conversation_mut(cid) {
+                                    c.title = format!("{} thread {}", p.name, i + 1);
+                                    c.title_manual = true;
+                                    c.project = Some(p.slug.clone());
+                                    c.completed = i >= p.active_threads;
+                                }
+                                added_convs += 1;
+                            }
+                        }
+                        if include_scratch {
+                            let scratch_active = self.t3_import.scratch_active_threads;
+                            let count = match threads {
+                                T3ImportThreads::None => 0,
+                                T3ImportThreads::ActiveOnly => scratch_active,
+                                T3ImportThreads::All => scratch_active + self.t3_import.scratch_settled_threads,
+                            };
+                            for i in 0..count {
+                                let cid = self.add_conversation(
+                                    self.now(),
+                                    true,
+                                    PermissionMode::Manual,
+                                    false,
+                                    false,
+                                    false,
+                                );
+                                if let Some(c) = self.conversation_mut(cid) {
+                                    c.title = format!("Scratch thread {}", i + 1);
+                                    c.title_manual = true;
+                                    c.completed = i >= scratch_active;
+                                }
+                                added_convs += 1;
+                            }
+                        }
+                        let msg = format!(
+                            "Imported from T3 Code: {added_projects} new project(s), {added_convs} conversation(s)."
+                        );
+                        self.handle(Msg::T3ImportDone(Ok(msg)), cx);
+                    }
+                    #[cfg(feature = "live")]
+                    Backend::Live(env) => {
+                        let data = env.data.clone();
+                        cx.spawn(move || {
+                            Msg::T3ImportDone(crate::live::run_t3code_import(
+                                &data,
+                                selected_ids,
+                                include_scratch,
+                                threads,
+                            ))
+                        });
+                    }
+                }
+            }
+            Msg::T3ImportDone(res) => {
+                self.t3_import.running = false;
+                match res {
+                    Ok(summary) => {
+                        self.t3_import.open = false;
+                        self.t3_import.error = None;
+                        self.project_notice = Some(summary);
+                        #[cfg(feature = "live")]
+                        if let Backend::Live(env) = &self.backend {
+                            let data = env.data.clone();
+                            cx.spawn(move || Msg::Loaded(Box::new(crate::live::reload_data(&data))));
+                        }
+                    }
+                    Err(e) => {
+                        self.t3_import.error = Some(e);
+                    }
+                }
             }
             Msg::MemoryDropTable(name) => {
                 let Some(at) = self.tables.iter().position(|t| t.name == name) else { return };

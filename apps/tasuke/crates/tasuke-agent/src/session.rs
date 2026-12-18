@@ -97,6 +97,13 @@ pub(crate) enum Record {
         issue: Option<LinkedIssue>,
         at: Timestamp,
     },
+    /// Provenance marker for a conversation imported from an external app
+    /// (e.g. T3 Code) so repeated imports never create duplicate sessions.
+    ImportedFrom {
+        source: String,
+        external_id: String,
+        at: Timestamp,
+    },
 }
 
 /// Pull / merge request metadata persisted on a session.
@@ -164,6 +171,63 @@ impl Session {
     /// `sessions/delegated/` so it never clutters [`Session::list`].
     pub(crate) fn create_delegated(dir: &DataDir, project: Option<&str>) -> io::Result<Session> {
         Self::create_in_dir(&dir.sessions().join("delegated"), project)
+    }
+
+    /// Create and populate a conversation imported from an external app,
+    /// preserving its creation time, mtime (`updated`), metadata, and turns.
+    pub(crate) fn create_imported(
+        dir: &DataDir,
+        created: Timestamp,
+        updated: Timestamp,
+        records: &[Record],
+    ) -> io::Result<Session> {
+        let sessions = dir.sessions();
+        std::fs::create_dir_all(&sessions)?;
+        let id = SessionId::generate(created);
+        let path = sessions.join(format!("{id}.jsonl"));
+        let mut f = OpenOptions::new().create_new(true).write(true).open(&path)?;
+        let meta = serde_json::to_string(&Record::Meta { format: FORMAT, id: id.clone(), created })?;
+        f.write_all(format!("{meta}\n").as_bytes())?;
+        for rec in records {
+            let line = serde_json::to_string(rec)?;
+            f.write_all(format!("{line}\n").as_bytes())?;
+        }
+        f.sync_all()?;
+        let effective_updated = updated.max(created);
+        if effective_updated.0 > 0 {
+            let mtime = std::time::UNIX_EPOCH + std::time::Duration::from_secs(effective_updated.0);
+            let _ = f.set_modified(mtime);
+        }
+        drop(f);
+        Session::open(path)
+    }
+
+    /// Collect external IDs already imported from `source` across `dir/sessions/*.jsonl`.
+    pub(crate) fn imported_external_ids(dir: &DataDir, source: &str) -> std::collections::HashSet<String> {
+        let mut out = std::collections::HashSet::new();
+        let Ok(entries) = std::fs::read_dir(dir.sessions()) else {
+            return out;
+        };
+        for e in entries.filter_map(Result::ok) {
+            let p = e.path();
+            if p.extension().and_then(|x| x.to_str()) != Some("jsonl") {
+                continue;
+            }
+            let Ok(file) = File::open(&p) else { continue };
+            for line in BufReader::new(file).lines().take(12).flatten() {
+                let trimmed = line.trim();
+                if !trimmed.contains("\"kind\":\"imported_from\"") {
+                    continue;
+                }
+                if let Ok(Record::ImportedFrom { source: s, external_id, .. }) = serde_json::from_str::<Record>(trimmed)
+                    && s == source
+                {
+                    out.insert(external_id);
+                    break;
+                }
+            }
+        }
+        out
     }
 
     fn create_in_dir(sessions: &Path, project: Option<&str>) -> io::Result<Session> {
