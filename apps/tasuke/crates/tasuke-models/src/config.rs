@@ -66,6 +66,12 @@ impl Paths {
         self.config_dir.join("claude-cli.json")
     }
 
+    /// `~/.local/share/tasuke/limits.json` (0600): passively observed provider
+    /// rate-limit and subscription quota windows, keyed per account.
+    pub fn limits_file(&self) -> PathBuf {
+        self.data_dir.join("limits.json")
+    }
+
     /// `~/.local/share/tasuke/models`
     pub fn models_dir(&self) -> PathBuf {
         self.data_dir.join("models")

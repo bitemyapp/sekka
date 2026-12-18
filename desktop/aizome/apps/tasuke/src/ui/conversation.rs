@@ -952,7 +952,12 @@ fn composer_bar(app: &Tasuke, c: &Conversation) -> Element<Msg> {
             ))
             .id("composer-machine")
             .into();
-        vec![attach_btn, container(remote_machine_btn).width(Fill).into(), super::permissions::trigger(c)]
+        let mut items = vec![attach_btn, container(remote_machine_btn).width(Fill).into()];
+        if let Some(ctx) = super::context::trigger(app, c) {
+            items.push(ctx);
+        }
+        items.push(super::permissions::trigger(c));
+        items
     } else {
         let machine_btn: Element<Msg> = if !app.machines.machines.is_empty() {
             button("Local ▾")
@@ -972,13 +977,17 @@ fn composer_bar(app: &Tasuke, c: &Conversation) -> Element<Msg> {
                 .id("composer-machine")
                 .into()
         };
-        vec![
+        let mut items = vec![
             attach_btn,
             machine_btn,
             container(super::model_picker::trigger(app)).width(Fill).into(),
             reach_control(app, c),
-            super::permissions::trigger(c),
-        ]
+        ];
+        if let Some(ctx) = super::context::trigger(app, c) {
+            items.push(ctx);
+        }
+        items.push(super::permissions::trigger(c));
+        items
     };
     if !c.is_remote() && app.voice.daemon_running {
         let listening = app.voice.voice_state == "Listening";

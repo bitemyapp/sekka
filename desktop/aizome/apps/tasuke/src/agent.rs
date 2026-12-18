@@ -44,6 +44,14 @@ pub enum Event {
         level: Level,
         text: String,
     },
+    /// Live token / context-window progress emitted mid-turn.
+    UsageUpdate {
+        usage: Usage,
+    },
+    /// Passively observed provider rate-limit / quota snapshot.
+    RateLimitUpdated {
+        snapshot: tasuke_models::RateLimitSnapshot,
+    },
     TurnFinished {
         reason: FinishReason,
         usage: Usage,
@@ -109,10 +117,31 @@ pub enum FinishReason {
     Failed,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Usage {
     pub prompt_tokens: u64,
+    pub cached_tokens: u64,
+    pub cache_write_tokens: u64,
     pub completion_tokens: u64,
+    pub max_prompt_tokens: u64,
+    pub context_window: Option<u64>,
+    pub requests: u32,
+    pub tool_calls: u32,
+    pub llm_seconds: f32,
+}
+
+impl Usage {
+    /// Prompt size representing the current context fill for this turn.
+    pub fn context_tokens(&self) -> u64 {
+        if self.max_prompt_tokens > 0 { self.max_prompt_tokens } else { self.prompt_tokens }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.prompt_tokens == 0
+            && self.completion_tokens == 0
+            && self.max_prompt_tokens == 0
+            && self.cached_tokens == 0
+    }
 }
 
 /// How a call ended.

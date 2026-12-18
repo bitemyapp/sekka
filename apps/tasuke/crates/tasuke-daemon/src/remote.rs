@@ -396,6 +396,8 @@ pub fn permitted(req: &Request) -> Result<(), String> {
         | Request::SetSessionProject { .. }
         | Request::RunTool { .. }
         | Request::ApproveTool { .. }
+        | Request::GetUsage { .. }
+        | Request::GetLimits { .. }
         | Request::Subscribe { .. } => Ok(()),
         Request::StartTurn { source: TurnSource::Chat, preflight_frame_id: None, .. } => Ok(()),
         Request::StartTurn { .. } => refuse("Voice, routine and screen-capture turns"),

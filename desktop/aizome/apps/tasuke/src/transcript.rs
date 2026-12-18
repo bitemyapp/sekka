@@ -10,7 +10,7 @@
 
 use std::sync::Arc;
 
-use crate::agent::{Approval, Described, Event, FinishReason, Level, Outcome, ToolCall, ToolOutput};
+use crate::agent::{Approval, Described, Event, FinishReason, Level, Outcome, ToolCall, ToolOutput, Usage};
 use crate::approval::Gate;
 use crate::attachments::Attachment;
 use crate::markdown::{self, Doc};
@@ -137,6 +137,133 @@ impl ToolState {
     }
 }
 
+/// Cumulative and in-flight token/context usage for one conversation.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ConversationUsage {
+    /// Sums across all completed turns.
+    pub prompt_tokens: u64,
+    pub cached_tokens: u64,
+    pub cache_write_tokens: u64,
+    pub completion_tokens: u64,
+    pub requests: u32,
+    pub tool_calls: u32,
+    pub turns: u32,
+    /// The most recently completed turn's usage (when non-empty).
+    pub last_turn: Option<Usage>,
+    /// Live usage for the currently running turn, updated mid-turn.
+    pub live_turn: Option<Usage>,
+    /// Latest known context fill in tokens.
+    pub context_tokens: u64,
+    /// Latest known context window size in tokens, as reported by the backend.
+    pub context_window: Option<u64>,
+}
+
+impl ConversationUsage {
+    pub fn has_data(&self) -> bool {
+        self.turns > 0
+            || self.context_tokens > 0
+            || self.live_turn.as_ref().is_some_and(|u| !u.is_empty())
+            || self.last_turn.as_ref().is_some_and(|u| !u.is_empty())
+    }
+
+    /// The live turn's usage while streaming, else the last completed turn.
+    pub fn active_turn(&self) -> Option<&Usage> {
+        self.live_turn.as_ref().or(self.last_turn.as_ref())
+    }
+
+    pub fn is_live(&self) -> bool {
+        self.live_turn.is_some()
+    }
+
+    pub fn current_context_tokens(&self) -> u64 {
+        if let Some(live) = &self.live_turn {
+            let live_ctx = live.context_tokens();
+            if live_ctx > 0 {
+                return live_ctx;
+            }
+        }
+        self.context_tokens
+    }
+
+    pub fn total_prompt_tokens(&self) -> u64 {
+        self.prompt_tokens.saturating_add(self.live_turn.map_or(0, |u| u.prompt_tokens))
+    }
+
+    pub fn total_cached_tokens(&self) -> u64 {
+        self.cached_tokens.saturating_add(self.live_turn.map_or(0, |u| u.cached_tokens))
+    }
+
+    pub fn total_cache_write_tokens(&self) -> u64 {
+        self.cache_write_tokens.saturating_add(self.live_turn.map_or(0, |u| u.cache_write_tokens))
+    }
+
+    pub fn total_completion_tokens(&self) -> u64 {
+        self.completion_tokens.saturating_add(self.live_turn.map_or(0, |u| u.completion_tokens))
+    }
+
+    pub fn total_tokens(&self) -> u64 {
+        self.total_prompt_tokens().saturating_add(self.total_completion_tokens())
+    }
+
+    pub fn total_turns(&self) -> u32 {
+        self.turns + u32::from(self.live_turn.as_ref().is_some_and(|u| !u.is_empty()))
+    }
+
+    fn on_turn_started(&mut self) {
+        self.live_turn = None;
+    }
+
+    fn on_usage_update(&mut self, usage: Usage) {
+        if let Some(w) = usage.context_window.filter(|&w| w > 0) {
+            self.context_window = Some(w);
+        }
+        let ctx = usage.context_tokens();
+        if ctx > 0 {
+            self.context_tokens = ctx;
+        }
+        if !usage.is_empty() || usage.context_window.is_some() {
+            self.live_turn = Some(usage);
+        }
+    }
+
+    fn on_turn_finished(&mut self, usage: Usage) {
+        let fallback_live = self.live_turn.take();
+        let effective = if !usage.is_empty() {
+            usage
+        } else if let Some(live) = fallback_live {
+            live
+        } else {
+            if let Some(w) = usage.context_window.filter(|&w| w > 0) {
+                self.context_window = Some(w);
+            }
+            return;
+        };
+        if let Some(w) = effective.context_window.filter(|&w| w > 0) {
+            self.context_window = Some(w);
+        }
+        let ctx = effective.context_tokens();
+        if ctx > 0 {
+            self.context_tokens = ctx;
+        }
+        self.prompt_tokens = self.prompt_tokens.saturating_add(effective.prompt_tokens);
+        self.cached_tokens = self.cached_tokens.saturating_add(effective.cached_tokens);
+        self.cache_write_tokens = self.cache_write_tokens.saturating_add(effective.cache_write_tokens);
+        self.completion_tokens = self.completion_tokens.saturating_add(effective.completion_tokens);
+        self.requests = self.requests.saturating_add(effective.requests);
+        self.tool_calls = self.tool_calls.saturating_add(effective.tool_calls);
+        self.turns = self.turns.saturating_add(1);
+        self.last_turn = Some(effective);
+    }
+
+    fn on_error(&mut self) {
+        if let Some(live) = self.live_turn.take()
+            && !live.is_empty()
+        {
+            self.on_turn_finished(live);
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Transcript {
     pub items: Vec<Item>,
@@ -147,6 +274,8 @@ pub struct Transcript {
     pub busy: bool,
     /// The last finished turn's decode speed, in tokens a second.
     pub decode_tps: Option<f32>,
+    /// Cumulative and live token / context usage for this conversation.
+    pub usage: ConversationUsage,
     /// The notes changed during the last events applied.
     pub memory_changed: bool,
     /// Bumped with every change, for views that cache by it.
@@ -273,6 +402,7 @@ impl Transcript {
                 self.busy = true;
                 self.turn_start = self.items.len();
                 self.model = model;
+                self.usage.on_turn_started();
             }
             Event::ReasoningDelta { text } => {
                 self.close_answer();
@@ -379,7 +509,11 @@ impl Transcript {
                 self.end_reasoning(at);
                 self.push(Body::Notice { level, text });
             }
-            Event::TurnFinished { reason, decode_tps, resolved_model, .. } => {
+            Event::UsageUpdate { usage } => {
+                self.usage.on_usage_update(usage);
+            }
+            Event::RateLimitUpdated { .. } => {}
+            Event::TurnFinished { reason, usage, decode_tps, resolved_model } => {
                 // ACP can retain a different model than the one requested.
                 if let (Some(id), Some(crate::app::ModelChoice::Cloud(r))) = (resolved_model, &mut self.model) {
                     r.id = id;
@@ -389,6 +523,7 @@ impl Transcript {
                         }
                     }
                 }
+                self.usage.on_turn_finished(usage);
                 self.finish(at);
                 if decode_tps.is_some() {
                     self.decode_tps = decode_tps;
@@ -398,6 +533,7 @@ impl Transcript {
                 }
             }
             Event::Error { text, retryable } => {
+                self.usage.on_error();
                 self.finish(at);
                 self.push(Body::Error { text, retryable });
             }
@@ -648,5 +784,81 @@ mod tests {
         assert!(!tool.looks);
         assert!(tool.gate.is_some());
         assert_eq!(tool.described.target, "rm -rf /tmp/x");
+    }
+
+    #[test]
+    fn transcript_tracks_live_usage_and_cumulative_totals() {
+        let mut t = Transcript::new();
+        assert!(!t.usage.has_data());
+
+        t.user("First question", 0);
+        t.apply(Event::TurnStarted { turn: 1, model: None }, 1);
+        t.apply(
+            Event::UsageUpdate {
+                usage: Usage {
+                    prompt_tokens: 4_000,
+                    cached_tokens: 3_000,
+                    completion_tokens: 150,
+                    max_prompt_tokens: 4_000,
+                    context_window: Some(200_000),
+                    requests: 1,
+                    tool_calls: 0,
+                    ..Usage::default()
+                },
+            },
+            2,
+        );
+        assert!(t.usage.has_data());
+        assert!(t.usage.is_live());
+        assert_eq!(t.usage.current_context_tokens(), 4_000);
+        assert_eq!(t.usage.context_window, Some(200_000));
+        assert_eq!(t.usage.total_tokens(), 4_150);
+
+        t.apply(
+            Event::TurnFinished {
+                reason: FinishReason::Done,
+                usage: Usage {
+                    prompt_tokens: 9_000,
+                    cached_tokens: 7_200,
+                    completion_tokens: 420,
+                    max_prompt_tokens: 5_000,
+                    context_window: Some(200_000),
+                    requests: 2,
+                    tool_calls: 1,
+                    ..Usage::default()
+                },
+                decode_tps: Some(64.0),
+                resolved_model: None,
+            },
+            3,
+        );
+        assert!(!t.usage.is_live());
+        assert_eq!(t.usage.turns, 1);
+        assert_eq!(t.usage.current_context_tokens(), 5_000);
+        assert_eq!(t.usage.total_prompt_tokens(), 9_000);
+        assert_eq!(t.usage.total_completion_tokens(), 420);
+
+        // Second turn streams live on top of turn 1 totals.
+        t.user("Follow up", 4);
+        t.apply(Event::TurnStarted { turn: 2, model: None }, 5);
+        t.apply(
+            Event::UsageUpdate {
+                usage: Usage {
+                    prompt_tokens: 6_200,
+                    cached_tokens: 5_100,
+                    completion_tokens: 80,
+                    max_prompt_tokens: 6_200,
+                    context_window: Some(200_000),
+                    requests: 1,
+                    tool_calls: 0,
+                    ..Usage::default()
+                },
+            },
+            6,
+        );
+        assert_eq!(t.usage.current_context_tokens(), 6_200);
+        assert_eq!(t.usage.total_turns(), 2);
+        assert_eq!(t.usage.total_prompt_tokens(), 15_200);
+        assert_eq!(t.usage.total_completion_tokens(), 500);
     }
 }

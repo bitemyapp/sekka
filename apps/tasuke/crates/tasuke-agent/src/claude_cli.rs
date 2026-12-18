@@ -73,6 +73,10 @@ impl ClaudeOut<'_> {
         }
     }
 
+    fn send_live(&self, event: Event) {
+        self.ctl.send(event);
+    }
+
     fn flush(&mut self) {
         if let Some(e) = self.pending.take() {
             self.record(&Record::Event { turn: self.turn, event: e });
@@ -844,6 +848,7 @@ fn run_attempt(
 
     let mut assistant_text = String::new();
     let mut usage = Usage::default();
+    let mut live_usage = LiveClaudeUsage::default();
     let mut announced_tools: HashSet<String> = HashSet::new();
     let mut handled_output_tools: HashSet<String> = HashSet::new();
     let mut streamed_text_ids: HashSet<String> = HashSet::new();
@@ -936,17 +941,34 @@ fn run_attempt(
                 }
             }
             "rate_limit_event" => {
-                if !warned_overage
-                    && msg.pointer("/rate_limit_info/isUsingOverage").and_then(Value::as_bool) == Some(true)
-                {
-                    warned_overage = true;
-                    out.send(Event::Notice {
-                        level: Level::Warning,
-                        text: format!(
-                            "Claude Code reported Extra Usage (usage credits) on this request. Check plan limits at {}.",
-                            cc_model::CLAUDE_USAGE_SETTINGS_URL
-                        ),
-                    });
+                if let Some(info) = msg.get("rate_limit_info") {
+                    let windows = tasuke_models::limits::parse_claude_rate_limit_info(info);
+                    if !windows.is_empty() {
+                        let snap = tasuke_models::RateLimitSnapshot {
+                            provider: tasuke_models::CloudProvider::Anthropic,
+                            auth_kind: tasuke_models::LimitAuthKind::ClaudeCli,
+                            account_key: "claude-cli".to_owned(),
+                            account_label: Some("Claude subscription".to_owned()),
+                            source: Some("Claude Code".into()),
+                            plan: None,
+                            note: None,
+                            windows,
+                            observed_at: tasuke_models::limits::now_unix(),
+                        };
+                        let path = options.data_dir.path().join("limits.json");
+                        let merged = tasuke_models::RateLimitStore::record(&path, snap.clone()).unwrap_or(snap);
+                        out.send_live(Event::RateLimitUpdated { snapshot: merged });
+                    }
+                    if !warned_overage && info.get("isUsingOverage").and_then(Value::as_bool) == Some(true) {
+                        warned_overage = true;
+                        out.send(Event::Notice {
+                            level: Level::Warning,
+                            text: format!(
+                                "Claude Code reported Extra Usage (usage credits) on this request. Check plan limits at {}.",
+                                cc_model::CLAUDE_USAGE_SETTINGS_URL
+                            ),
+                        });
+                    }
                 }
             }
             "stream_event" => {
@@ -964,6 +986,20 @@ fn run_attempt(
                             }
                             if let Some(m) = ev.pointer("/message/model").and_then(Value::as_str).filter(|s| !s.is_empty()) {
                                 out.resolved_model = Some(m.to_owned());
+                            }
+                            if let Some(u) = ev.pointer("/message/usage") {
+                                live_usage.on_message_start(current_msg_id.as_deref(), u);
+                                out.send_live(Event::UsageUpdate {
+                                    usage: live_usage.snapshot(announced_tools.len() as u32),
+                                });
+                            }
+                        }
+                        "message_delta" => {
+                            if let Some(u) = ev.get("usage") {
+                                live_usage.on_message_delta(u);
+                                out.send_live(Event::UsageUpdate {
+                                    usage: live_usage.snapshot(announced_tools.len() as u32),
+                                });
                             }
                         }
                         "content_block_delta" => {
@@ -1011,6 +1047,13 @@ fn run_attempt(
                     .and_then(Value::as_str)
                     .filter(|s| !s.is_empty())
                     .map(str::to_owned);
+                if let Some(u) = msg.pointer("/message/usage")
+                    && live_usage.on_assistant_message(msg_id.as_deref(), u)
+                {
+                    out.send_live(Event::UsageUpdate {
+                        usage: live_usage.snapshot(announced_tools.len() as u32),
+                    });
+                }
                 if let Some(blocks) = msg.pointer("/message/content").and_then(Value::as_array) {
                     for b in blocks {
                         match b.get("type").and_then(Value::as_str).unwrap_or("") {
@@ -1139,7 +1182,9 @@ fn run_attempt(
                     });
                 }
                 if let Some(u) = msg.get("usage") {
-                    usage = parse_claude_usage(u, &msg, announced_tools.len() as u32);
+                    usage = parse_claude_usage(u, &msg, announced_tools.len() as u32, live_usage.max_prompt_tokens());
+                } else {
+                    usage = live_usage.snapshot(announced_tools.len() as u32);
                 }
                 if let Some(mu) = msg.get("modelUsage").and_then(Value::as_object)
                     && let Some((canonical, _)) = mu.iter().next()
@@ -1594,7 +1639,104 @@ pub(crate) fn classify_claude_tool(tool_name: &str, input: &Value, home: &Path) 
     }
 }
 
-fn parse_claude_usage(u: &Value, result_msg: &Value, tool_calls: u32) -> Usage {
+#[derive(Default)]
+struct LiveClaudeUsage {
+    completed: Usage,
+    current_id: Option<String>,
+    current_prompt: u64,
+    current_cached: u64,
+    current_cache_write: u64,
+    current_output: u64,
+    has_current: bool,
+    seen_ids: HashSet<String>,
+}
+
+impl LiveClaudeUsage {
+    fn flush_current(&mut self) {
+        if !self.has_current {
+            return;
+        }
+        self.completed.requests += 1;
+        self.completed.prompt_tokens += Tokens(self.current_prompt);
+        self.completed.cached_tokens += Tokens(self.current_cached);
+        self.completed.cache_write_tokens += Tokens(self.current_cache_write);
+        self.completed.completion_tokens += Tokens(self.current_output);
+        self.completed.max_prompt_tokens = self.completed.max_prompt_tokens.max(Tokens(self.current_prompt));
+        self.current_prompt = 0;
+        self.current_cached = 0;
+        self.current_cache_write = 0;
+        self.current_output = 0;
+        self.has_current = false;
+        self.current_id = None;
+    }
+
+    fn on_message_start(&mut self, msg_id: Option<&str>, u: &Value) {
+        self.flush_current();
+        if let Some(id) = msg_id {
+            self.seen_ids.insert(id.to_owned());
+            self.current_id = Some(id.to_owned());
+        }
+        let n = |k: &str| u.get(k).and_then(Value::as_u64).unwrap_or(0);
+        let input = n("input_tokens");
+        let read = n("cache_read_input_tokens");
+        let created = n("cache_creation_input_tokens");
+        self.current_prompt = input + read + created;
+        self.current_cached = read;
+        self.current_cache_write = created;
+        self.current_output = n("output_tokens");
+        self.has_current = true;
+    }
+
+    fn on_message_delta(&mut self, u: &Value) {
+        let n = |k: &str| u.get(k).and_then(Value::as_u64);
+        if let Some(o) = n("output_tokens") {
+            self.current_output = self.current_output.max(o);
+            self.has_current = true;
+        }
+        if let Some(input) = n("input_tokens") {
+            let read = n("cache_read_input_tokens").unwrap_or(self.current_cached);
+            let created = n("cache_creation_input_tokens").unwrap_or(self.current_cache_write);
+            self.current_prompt = self.current_prompt.max(input + read + created);
+            self.current_cached = read;
+            self.current_cache_write = created;
+            self.has_current = true;
+        }
+    }
+
+    fn on_assistant_message(&mut self, msg_id: Option<&str>, u: &Value) -> bool {
+        if let Some(id) = msg_id
+            && self.seen_ids.contains(id)
+        {
+            if self.current_id.as_deref() == Some(id) {
+                self.on_message_delta(u);
+                return true;
+            }
+            return false;
+        }
+        self.on_message_start(msg_id, u);
+        true
+    }
+
+    fn max_prompt_tokens(&self) -> Tokens {
+        self.completed.max_prompt_tokens.max(Tokens(self.current_prompt))
+    }
+
+    fn snapshot(&self, tool_calls: u32) -> Usage {
+        let mut u = self.completed;
+        if self.has_current {
+            u.requests += 1;
+            u.prompt_tokens += Tokens(self.current_prompt);
+            u.cached_tokens += Tokens(self.current_cached);
+            u.cache_write_tokens += Tokens(self.current_cache_write);
+            u.completion_tokens += Tokens(self.current_output);
+            u.max_prompt_tokens = u.max_prompt_tokens.max(Tokens(self.current_prompt));
+        }
+        u.tool_calls = tool_calls;
+        u
+    }
+}
+
+fn parse_claude_usage(u: &Value, result_msg: &Value, tool_calls: u32, observed_max_prompt: Tokens) -> Usage {
     let n = |k: &str| u.get(k).and_then(Value::as_u64).unwrap_or(0);
     let input = n("input_tokens");
     let read = n("cache_read_input_tokens");
@@ -1608,11 +1750,27 @@ fn parse_claude_usage(u: &Value, result_msg: &Value, tool_calls: u32) -> Usage {
         .and_then(Value::as_f64)
         .map(|ms| (ms / 1000.0) as f32)
         .unwrap_or(0.0);
+    let context_window = result_msg
+        .get("modelUsage")
+        .and_then(Value::as_object)
+        .and_then(|mu| {
+            mu.values().find_map(|entry| {
+                entry
+                    .get("contextWindow")
+                    .or_else(|| entry.get("context_window"))
+                    .and_then(Value::as_u64)
+                    .filter(|&w| w > 0)
+                    .map(Tokens)
+            })
+        });
+    let max_prompt = if observed_max_prompt.0 > 0 { observed_max_prompt } else { Tokens(prompt) };
     Usage {
         prompt_tokens: Tokens(prompt),
         cached_tokens: Tokens(read),
+        cache_write_tokens: Tokens(created),
         completion_tokens: Tokens(output),
-        max_prompt_tokens: Tokens(prompt),
+        max_prompt_tokens: max_prompt,
+        context_window,
         requests,
         tool_calls,
         llm_seconds,
@@ -2045,6 +2203,130 @@ done
         match prev_bin {
             Some(v) => unsafe { std::env::set_var("TASUKE_CLAUDE_BIN", v) },
             None => unsafe { std::env::remove_var("TASUKE_CLAUDE_BIN") },
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn live_claude_usage_tracks_per_step_peak_and_context_window() {
+        let mut live = LiveClaudeUsage::default();
+        live.on_message_start(
+            Some("msg_1"),
+            &json!({"input_tokens": 500, "cache_read_input_tokens": 4_000, "cache_creation_input_tokens": 300, "output_tokens": 2}),
+        );
+        live.on_message_delta(&json!({"output_tokens": 120}));
+        let snap1 = live.snapshot(1);
+        assert_eq!(snap1.prompt_tokens, Tokens(4_800));
+        assert_eq!(snap1.cached_tokens, Tokens(4_000));
+        assert_eq!(snap1.cache_write_tokens, Tokens(300));
+        assert_eq!(snap1.completion_tokens, Tokens(120));
+        assert_eq!(snap1.max_prompt_tokens, Tokens(4_800));
+
+        // Second step in same turn grows context to 5_500.
+        live.on_message_start(
+            Some("msg_2"),
+            &json!({"input_tokens": 700, "cache_read_input_tokens": 4_800, "cache_creation_input_tokens": 0, "output_tokens": 1}),
+        );
+        live.on_message_delta(&json!({"output_tokens": 90}));
+        let snap2 = live.snapshot(1);
+        assert_eq!(snap2.prompt_tokens, Tokens(10_300));
+        assert_eq!(snap2.max_prompt_tokens, Tokens(5_500));
+        assert_eq!(snap2.completion_tokens, Tokens(210));
+        assert_eq!(snap2.requests, 2);
+
+        // Final `result` keeps peak single-request prompt (`5_500`), not the sum (`10_300`), and captures contextWindow.
+        let result_msg = json!({
+            "num_turns": 2,
+            "duration_api_ms": 2500,
+            "modelUsage": {
+                "claude-sonnet-5-5": {
+                    "contextWindow": 1_000_000
+                }
+            }
+        });
+        let final_u = parse_claude_usage(
+            &json!({"input_tokens": 1_200, "cache_read_input_tokens": 8_800, "cache_creation_input_tokens": 300, "output_tokens": 210}),
+            &result_msg,
+            1,
+            live.max_prompt_tokens(),
+        );
+        assert_eq!(final_u.prompt_tokens, Tokens(10_300));
+        assert_eq!(final_u.cached_tokens, Tokens(8_800));
+        assert_eq!(final_u.cache_write_tokens, Tokens(300));
+        assert_eq!(final_u.max_prompt_tokens, Tokens(5_500));
+        assert_eq!(final_u.context_window, Some(Tokens(1_000_000)));
+    }
+
+    #[test]
+    fn claude_cli_rate_limit_events_emit_live_snapshot_and_persist_merged_windows() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        shutdown_warm_claude();
+        let root = std::env::temp_dir().join(format!("tasuke-claude-rl-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let bin = root.join("mock-claude-rl");
+        let script = r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"subtype":"initialize"'*)
+      req_id=$(printf '%s' "$line" | sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p')
+      printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":{"models":[{"value":"claude-sonnet-5-5","displayName":"Claude Sonnet 5.5"}]}}}\n' "$req_id"
+      ;;
+    *'"type":"user"'*)
+      printf '{"type":"system","subtype":"init","session_id":"cc-rl-1","model":"claude-sonnet-5-5"}\n'
+      printf '{"type":"rate_limit_event","rate_limit_info":{"rateLimitType":"five_hour","status":"allowed_warning","utilization":0.84,"resetsAt":2000000000,"isUsingOverage":false}}\n'
+      printf '{"type":"rate_limit_event","rate_limit_info":{"rateLimitType":"seven_day","status":"allowed","utilization":0.32,"resetsAt":2000500000,"isUsingOverage":false}}\n'
+      printf '{"type":"assistant","message":{"id":"msg_rl","model":"claude-sonnet-5-5","content":[{"type":"text","text":"Done."}]}}\n'
+      printf '{"type":"result","subtype":"success","session_id":"cc-rl-1","is_error":false,"num_turns":1,"duration_api_ms":900,"usage":{"input_tokens":400,"cache_read_input_tokens":1200,"cache_creation_input_tokens":0,"output_tokens":20},"modelUsage":{"claude-sonnet-5-5":{"contextWindow":1000000}}}\n'
+      ;;
+  esac
+done
+"#;
+        fs::write(&bin, script).unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+        let prev_bin = std::env::var_os("TASUKE_CLAUDE_BIN");
+        // SAFETY: guarded by ENV_LOCK.
+        unsafe { std::env::set_var("TASUKE_CLAUDE_BIN", &bin) };
+
+        let data_dir = DataDir::new(root.join("data"));
+        let session = Session::create(&data_dir).unwrap();
+        let mut opts = Options::new("", "claude-sonnet-5-5");
+        opts.data_dir = data_dir.clone();
+        opts.provider = Some(tasuke_models::CloudProvider::Anthropic);
+        opts.claude_cli_override = Some(true);
+
+        let handle = Agent::start(&session, "check limits", opts);
+        let events: Vec<Event> = handle.events().into_iter().collect();
+        handle.join();
+
+        let rl_events: Vec<_> = events
+            .iter()
+            .filter_map(|e| match e {
+                Event::RateLimitUpdated { snapshot } => Some(snapshot.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(rl_events.len(), 2, "{events:?}");
+        let last = rl_events.last().unwrap();
+        assert_eq!(last.provider, tasuke_models::CloudProvider::Anthropic);
+        assert_eq!(last.auth_kind, tasuke_models::LimitAuthKind::ClaudeCli);
+        assert_eq!(last.windows.len(), 2);
+        assert_eq!(last.windows[0].id, "five_hour");
+        assert_eq!(last.windows[1].id, "seven_day");
+
+        let loaded = tasuke_models::RateLimitStore::load(&data_dir.path().join("limits.json"));
+        assert_eq!(loaded.snapshots.len(), 1);
+        assert_eq!(loaded.snapshots[0].windows.len(), 2);
+        let raw_session = fs::read_to_string(session.path()).unwrap();
+        assert!(!raw_session.contains("rate_limit_updated"), "{raw_session}");
+
+        shutdown_warm_claude();
+        // SAFETY: guarded by ENV_LOCK.
+        unsafe {
+            match prev_bin {
+                Some(v) => std::env::set_var("TASUKE_CLAUDE_BIN", v),
+                None => std::env::remove_var("TASUKE_CLAUDE_BIN"),
+            }
         }
         let _ = fs::remove_dir_all(&root);
     }

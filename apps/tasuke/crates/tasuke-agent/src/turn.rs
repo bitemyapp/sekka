@@ -59,6 +59,10 @@ impl Out<'_> {
         }
     }
 
+    fn send_live(&self, event: Event) {
+        self.ctl.send(event);
+    }
+
     fn flush(&mut self) {
         if let Some(e) = self.pending.take() {
             self.record(&Record::Event { turn: self.turn, event: e });
@@ -261,6 +265,7 @@ impl<'a> Loop<'a> {
         }
         self.ensure_server(out);
         let n_ctx = self.client.context_size().unwrap_or(o.context_fallback);
+        usage.context_window = Some(n_ctx);
         let (project_block, memory) = context::remembered(o);
         // Fixed for the whole turn, so llama.cpp's prompt cache keeps hitting: a
         // note remembered now reaches the prompt from the next turn (the tool's
@@ -395,6 +400,7 @@ impl<'a> Loop<'a> {
                 .body(&messages, &offered, o.max_output_tokens, &o.request_params, o.keep_reasoning);
             let reply = {
                 let ctl = self.ctl;
+                let base_usage = *usage;
                 let mut deltas = Vec::new();
                 let mut notices = Vec::new();
                 let mut on_delta = |d: Delta| match d {
@@ -412,6 +418,50 @@ impl<'a> Loop<'a> {
                         let e = Event::Notice { level: Level::Info, text: t };
                         ctl.send(e.clone());
                         deltas.push(e);
+                    }
+                    Delta::Usage { prompt_tokens, cached_tokens, cache_write_tokens, completion_tokens } => {
+                        let mut live_usage = base_usage;
+                        live_usage.requests += 1;
+                        live_usage.prompt_tokens += prompt_tokens;
+                        live_usage.cached_tokens += cached_tokens;
+                        live_usage.cache_write_tokens += cache_write_tokens;
+                        live_usage.completion_tokens += completion_tokens;
+                        live_usage.max_prompt_tokens = live_usage.max_prompt_tokens.max(prompt_tokens);
+                        live_usage.context_window = Some(n_ctx);
+                        ctl.send(Event::UsageUpdate { usage: live_usage });
+                    }
+                    Delta::RateLimit(windows) => {
+                        if let Some(provider) = o.provider {
+                            let (auth_kind, account_key, account_label) = if o.subscription_auth {
+                                (
+                                    tasuke_models::LimitAuthKind::Subscription,
+                                    "chatgpt".to_owned(),
+                                    Some("ChatGPT subscription".to_owned()),
+                                )
+                            } else {
+                                let hint = o
+                                    .api_key
+                                    .as_deref()
+                                    .and_then(tasuke_models::ApiKey::new)
+                                    .map(|k| k.hint())
+                                    .unwrap_or_else(|| "api-key".to_owned());
+                                (tasuke_models::LimitAuthKind::ApiKey, hint.clone(), Some(hint))
+                            };
+                            let snap = tasuke_models::RateLimitSnapshot {
+                                provider,
+                                auth_kind,
+                                account_key,
+                                account_label,
+                                source: Some("API headers".into()),
+                                plan: None,
+                                note: None,
+                                windows,
+                                observed_at: tasuke_models::limits::now_unix(),
+                            };
+                            let path = o.data_dir.path().join("limits.json");
+                            let merged = tasuke_models::RateLimitStore::record(&path, snap.clone()).unwrap_or(snap);
+                            ctl.send(Event::RateLimitUpdated { snapshot: merged });
+                        }
                     }
                 };
                 let mut on_notice = |t: String| {
@@ -483,10 +533,15 @@ impl<'a> Loop<'a> {
             usage.requests += 1;
             usage.prompt_tokens += reply.prompt_tokens;
             usage.cached_tokens += reply.cached_tokens;
+            usage.cache_write_tokens += reply.cache_write_tokens;
             usage.completion_tokens += reply.completion_tokens;
             usage.max_prompt_tokens = usage.max_prompt_tokens.max(reply.prompt_tokens);
+            usage.context_window = Some(n_ctx);
             usage.llm_seconds += reply.elapsed.as_secs_f32();
             tps = reply.decode_tps.or(tps);
+            if usage.prompt_tokens.0 > 0 || usage.completion_tokens.0 > 0 || usage.max_prompt_tokens.0 > 0 {
+                out.send_live(Event::UsageUpdate { usage: *usage });
+            }
 
             // Calls: the API's, else ones written in the text (a local model's
             // habit; a cloud model's reply goes back as it came).
@@ -1519,11 +1574,12 @@ mod tests {
                 Event::ToolStarted { .. } => "run",
                 Event::ToolOutput { .. } => "out",
                 Event::TextDelta { .. } => "text",
+                Event::UsageUpdate { .. } => "usage",
                 Event::TurnFinished { reason: FinishReason::Answered, .. } => "end",
                 _ => "other",
             })
             .collect();
-        assert_eq!(kinds, ["start", "call", "run", "out", "ask", "out", "text", "end"], "{events:?}");
+        assert_eq!(kinds, ["start", "call", "run", "out", "ask", "out", "text", "usage", "end"], "{events:?}");
         let Event::ToolOutput { output, .. } = &events[3] else { panic!() };
         assert!(output.text.contains("looked"));
         let Event::ToolOutput { output, .. } = &events[5] else { panic!() };
@@ -1634,7 +1690,11 @@ mod tests {
                     _ => None,
                 })
                 .collect();
-            assert_eq!(saved, events, "{reason:?}");
+            let persisted_live: Vec<Event> = events
+                .into_iter()
+                .filter(|e| !matches!(e, Event::UsageUpdate { .. } | Event::RateLimitUpdated { .. }))
+                .collect();
+            assert_eq!(saved, persisted_live, "{reason:?}");
         }
 
         // A conversation that can't be saved still ends, and lets go.
@@ -1861,5 +1921,91 @@ mod tests {
         );
         let _ = server.join();
         std::fs::remove_dir_all(dir.path()).ok();
+    }
+
+    #[test]
+    fn cloud_http_rate_limit_headers_emit_live_event_and_persist_redacted_account() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/v1", l.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            let mut r = BufReader::new(s.try_clone().unwrap());
+            let mut line = String::new();
+            let mut len = 0usize;
+            loop {
+                line.clear();
+                r.read_line(&mut line).unwrap();
+                if let Some((k, v)) = line.split_once(':')
+                    && k.eq_ignore_ascii_case("content-length")
+                {
+                    len = v.trim().parse().unwrap_or(0);
+                }
+                if line.trim().is_empty() {
+                    break;
+                }
+            }
+            let mut body = vec![0u8; len];
+            r.read_exact(&mut body).unwrap();
+            let sse = concat!(
+                "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Hi there.\"}\n\n",
+                "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":320,\"input_tokens_details\":{\"cached_tokens\":200},\"output_tokens\":14}}}\n\n",
+                "data: [DONE]\n\n"
+            );
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\n\
+                 Content-Type: text/event-stream\r\n\
+                 x-ratelimit-limit-requests: 500\r\n\
+                 x-ratelimit-remaining-requests: 120\r\n\
+                 x-ratelimit-reset-requests: 30s\r\n\
+                 x-ratelimit-limit-tokens: 200000\r\n\
+                 x-ratelimit-remaining-tokens: 180000\r\n\
+                 x-ratelimit-reset-tokens: 12s\r\n\
+                 Content-Length: {}\r\n\
+                 Connection: close\r\n\r\n{}",
+                sse.len(),
+                sse
+            );
+            s.write_all(resp.as_bytes()).unwrap();
+        });
+
+        let root = std::env::temp_dir().join(format!("tasuke-rl-http-{}", random_hex(4)));
+        let dir = DataDir::new(root.clone());
+        let session = Session::create(&dir).unwrap();
+        let mut o = Options::new(&url, "gpt-5.4-mini");
+        o.data_dir = dir.clone();
+        o.provider = Some(tasuke_models::CloudProvider::OpenAi);
+        o.api_key = Some("sk-proj-supersecretkeyvalue9876".into());
+        o.base_url = url;
+        o.context_fallback = Tokens(272_000);
+
+        let handle = crate::Agent::start(&session, "hello", o);
+        let events: Vec<Event> = handle.events().into_iter().collect();
+        handle.join();
+        server.join().unwrap();
+
+        let rl = events
+            .iter()
+            .find_map(|e| match e {
+                Event::RateLimitUpdated { snapshot } => Some(snapshot.clone()),
+                _ => None,
+            })
+            .expect("expected live RateLimitUpdated event");
+        assert_eq!(rl.provider, tasuke_models::CloudProvider::OpenAi);
+        assert_eq!(rl.auth_kind, tasuke_models::LimitAuthKind::ApiKey);
+        assert!(!rl.account_key.contains("supersecret"), "raw API key must never leak: {}", rl.account_key);
+        assert_eq!(rl.windows.len(), 2);
+        assert_eq!(rl.windows[0].id, "requests");
+        assert_eq!(rl.windows[0].remaining, Some(120));
+        assert_eq!(rl.windows[0].limit, Some(500));
+
+        // Persisted to limits.json without raw key, and excluded from session JSONL.
+        let limits_raw = std::fs::read_to_string(root.join("limits.json")).unwrap();
+        assert!(!limits_raw.contains("supersecret"), "{limits_raw}");
+        let loaded = tasuke_models::RateLimitStore::load(&root.join("limits.json"));
+        assert_eq!(loaded.snapshots.len(), 1);
+        let session_raw = std::fs::read_to_string(session.path()).unwrap();
+        assert!(!session_raw.contains("rate_limit_updated"), "{session_raw}");
+
+        std::fs::remove_dir_all(root).ok();
     }
 }

@@ -792,6 +792,9 @@ fn handle_connection(mut stream: Stream, inner: Arc<Inner>, origin: Origin) {
     } else if matches!(wire.request, Request::RunTool { .. } | Request::ApproveTool { .. }) {
         // Remote commands can run up to 300 s.
         let _ = stream.set_write_timeout(Some(Duration::from_secs(310)));
+    } else if matches!(wire.request, Request::GetLimits { refresh: true }) {
+        // On-demand official CLI quota probes can take up to 10–15 s.
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(25)));
     }
     let response = dispatch(wire.request, &inner, &origin);
     let _ = write_json_line(&mut stream, &response);
@@ -1171,6 +1174,31 @@ fn dispatch(req: Request, inner: &Arc<Inner>, origin: &Origin) -> Response {
                         output,
                     }))
                 }
+            }
+        }
+        Request::GetUsage { range } => {
+            let now = tasuke_models::limits::now_unix();
+            match tasuke_agent::UsageIndex::query(&inner.config.data_dir, range, now) {
+                Ok(report) => Response::ok(ResponseData::Usage(report)),
+                Err(e) => Response::err(format!("reading usage history: {e}")),
+            }
+        }
+        Request::GetLimits { refresh } => {
+            let limits_path = inner.config.data_dir.path().join("limits.json");
+            if refresh {
+                let res = tasuke_models::refresh_limits(
+                    &limits_path,
+                    tasuke_models::ProbeOptions {
+                        // Local callers bypass the 60 s cache on explicit refresh;
+                        // remote tailnet callers always respect the cache TTL.
+                        force: !origin.is_remote(),
+                        ..tasuke_models::ProbeOptions::default()
+                    },
+                );
+                Response::ok(ResponseData::Limits { store: res.store, outcomes: res.outcomes })
+            } else {
+                let store = tasuke_models::RateLimitStore::load(&limits_path);
+                Response::ok(ResponseData::Limits { store, outcomes: Vec::new() })
             }
         }
         Request::Shutdown => {
@@ -3255,6 +3283,61 @@ mod tests {
 
         koe_done.store(true, Ordering::SeqCst);
         let _ = koe_thread.join();
+        daemon.stop();
+        daemon.join();
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn get_usage_and_get_limits_round_trip_over_socket() {
+        let root = std::env::temp_dir().join(format!("tasuke-daemon-usage-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let socket = root.join("agent.sock");
+        let data_dir = DataDir::new(root.join("data"));
+        fs::create_dir_all(data_dir.path()).unwrap();
+
+        let snap = tasuke_models::RateLimitSnapshot {
+            provider: tasuke_models::CloudProvider::Google,
+            auth_kind: tasuke_models::LimitAuthKind::Acp,
+            account_key: "antigravity".into(),
+            account_label: Some("Antigravity".into()),
+            source: Some("Antigravity CLI".into()),
+            plan: None,
+            note: None,
+            windows: vec![tasuke_models::RateLimitWindow {
+                id: "gemini-5h".into(),
+                label: "Gemini · 5-hour".into(),
+                utilization: 0.25,
+                remaining: None,
+                limit: None,
+                resets_at: Some(tasuke_models::limits::now_unix() + 3600),
+                status: tasuke_models::LimitStatus::Allowed,
+                is_using_overage: false,
+                detail: None,
+            }],
+            observed_at: tasuke_models::limits::now_unix(),
+        };
+        tasuke_models::RateLimitStore::record(&data_dir.path().join("limits.json"), snap.clone()).unwrap();
+
+        let mut cfg = DaemonConfig::user();
+        cfg.socket = socket.clone();
+        cfg.data_dir = data_dir;
+        cfg.voice = None;
+        cfg.enable_voice_monitor = false;
+        cfg.remote = None;
+
+        let daemon = DaemonHandle::start(cfg).unwrap();
+        let client = daemon.client();
+
+        let report = client.get_usage(tasuke_models::UsageRange::Days7).unwrap();
+        assert_eq!(report.range, tasuke_models::UsageRange::Days7);
+        assert_eq!(report.totals.turns, 0);
+
+        let (store, outcomes) = client.get_limits(false).unwrap();
+        assert!(outcomes.is_empty());
+        assert_eq!(store.snapshots, vec![snap]);
+
         daemon.stop();
         daemon.join();
         let _ = fs::remove_dir_all(root);

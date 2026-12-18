@@ -187,6 +187,8 @@ pub fn map(e: agent::Event) -> Event {
             },
             text,
         },
+        agent::Event::UsageUpdate { usage } => Event::UsageUpdate { usage: map_usage(usage) },
+        agent::Event::RateLimitUpdated { snapshot } => Event::RateLimitUpdated { snapshot },
         agent::Event::TurnFinished { reason, usage, decode_tps, resolved_model } => Event::TurnFinished {
             resolved_model,
             reason: match reason {
@@ -197,10 +199,24 @@ pub fn map(e: agent::Event) -> Event {
                 agent::FinishReason::Cancelled => FinishReason::Cancelled,
                 agent::FinishReason::Failed => FinishReason::Failed,
             },
-            usage: Usage { prompt_tokens: usage.prompt_tokens.0, completion_tokens: usage.completion_tokens.0 },
+            usage: map_usage(usage),
             decode_tps,
         },
         agent::Event::Error { text, retryable } => Event::Error { text, retryable },
+    }
+}
+
+fn map_usage(usage: agent::Usage) -> Usage {
+    Usage {
+        prompt_tokens: usage.prompt_tokens.0,
+        cached_tokens: usage.cached_tokens.0,
+        cache_write_tokens: usage.cache_write_tokens.0,
+        completion_tokens: usage.completion_tokens.0,
+        max_prompt_tokens: usage.max_prompt_tokens.0,
+        context_window: usage.context_window.map(|t| t.0),
+        requests: usage.requests,
+        tool_calls: usage.tool_calls,
+        llm_seconds: usage.llm_seconds,
     }
 }
 
@@ -242,6 +258,7 @@ pub fn load(t: &mut Tasuke) {
     t.models.in_use = config.model.id.clone().filter(|_| config.model.provider.is_none());
     t.models.idle_minutes = config.server.idle_minutes;
     t.models.speeds = tasuke_models::Speeds::load(&tasuke_models::Speeds::path(&env.paths));
+    t.models.rate_limits = tasuke_models::RateLimitStore::load(&env.paths.limits_file());
     t.models.server = "Looking…".to_owned();
     let catalog: &Catalog = &t.models.catalog;
     let store = env.store();
@@ -2878,6 +2895,54 @@ fn handle_forward(handle: &mut tasuke_models::DownloadHandle, stream: Option<Msg
             }
         }
     });
+}
+
+/// Load historical usage rollups and provider rate limits on a worker thread,
+/// locally or across the tailnet via `tasuke-daemon`.
+///
+/// - `probe = None`: fast local read of `limits.json` without running CLI probes.
+/// - `probe = Some(false)`: run cached (60 s TTL) official CLI probes (`agy usage --json`, `codex app-server`).
+/// - `probe = Some(true)`: force fresh official CLI probes immediately.
+pub fn load_usage(
+    paths: &Paths,
+    range: tasuke_models::UsageRange,
+    probe: Option<bool>,
+    machine: Option<String>,
+) -> Result<crate::app::UsageLoadResult, String> {
+    if let Some(host) = machine {
+        let client = tasuke_daemon::Fleet::from_paths(paths).resolve(&host);
+        let report = client.get_usage(range).map_err(|e| format!("Loading usage from {host}: {e}"))?;
+        let (limits, outcomes) = client
+            .get_limits(probe.is_some())
+            .map_err(|e| format!("Loading limits from {host}: {e}"))?;
+        return Ok(crate::app::UsageLoadResult {
+            machine: Some(host),
+            report,
+            limits,
+            outcomes,
+            explicit_refresh: probe == Some(true),
+        });
+    }
+
+    let data_dir = agent::DataDir::new(paths.data_dir.clone());
+    let now = tasuke_models::limits::now_unix();
+    let report = agent::UsageIndex::query(&data_dir, range, now)?;
+    let (limits, outcomes) = if let Some(force) = probe {
+        let res = tasuke_models::refresh_limits(
+            &paths.limits_file(),
+            tasuke_models::ProbeOptions { force, ..tasuke_models::ProbeOptions::default() },
+        );
+        (res.store, res.outcomes)
+    } else {
+        (tasuke_models::RateLimitStore::load(&paths.limits_file()), Vec::new())
+    };
+    Ok(crate::app::UsageLoadResult {
+        machine: None,
+        report,
+        limits,
+        outcomes,
+        explicit_refresh: probe == Some(true),
+    })
 }
 
 #[cfg(test)]

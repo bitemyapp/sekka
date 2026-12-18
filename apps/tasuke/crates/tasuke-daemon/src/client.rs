@@ -264,6 +264,31 @@ impl DaemonClient {
         }
     }
 
+    /// Query historical token usage and API-equivalent cost rollups from this daemon.
+    pub fn get_usage(&self, range: tasuke_models::UsageRange) -> io::Result<tasuke_models::UsageReport> {
+        match self.exchange(Request::GetUsage { range })? {
+            ResponseData::Usage(report) => Ok(report),
+            other => Err(unexpected("usage", other)),
+        }
+    }
+
+    /// Fetch stored provider rate limits from this daemon, optionally triggering
+    /// official on-demand CLI quota probes (`agy usage --json`, `codex app-server`).
+    pub fn get_limits(
+        &self,
+        refresh: bool,
+    ) -> io::Result<(tasuke_models::RateLimitStore, Vec<tasuke_models::ProviderProbeOutcome>)> {
+        let client = if refresh {
+            self.clone().with_timeout(self.timeout.max(Duration::from_secs(25)))
+        } else {
+            self.clone()
+        };
+        match client.exchange(Request::GetLimits { refresh })? {
+            ResponseData::Limits { store, outcomes } => Ok((store, outcomes)),
+            other => Err(unexpected("limits", other)),
+        }
+    }
+
     /// Execute one sandboxed remote tool call on this daemon without starting a turn.
     pub fn run_tool(
         &self,

@@ -8,6 +8,7 @@ mod cards;
 mod cloth;
 mod compare;
 mod connect;
+mod context;
 mod conversation;
 mod first_run;
 mod machines;
@@ -20,6 +21,7 @@ mod prompt;
 mod rows;
 mod sidebar;
 mod tools;
+mod usage;
 pub(crate) mod voice;
 
 use aizome_kit::prelude::*;
@@ -51,6 +53,7 @@ pub fn view(app: &Tasuke) -> Element<Msg> {
         Page::Projects => projects::view(app),
         Page::Machines => machines::view(app),
         Page::Models => models::view(app),
+        Page::Usage => usage::view(app),
         Page::Compare => compare::view(app),
         Page::Memory => memory::view(app),
         Page::Prompt => prompt::view(app),
@@ -70,6 +73,7 @@ pub fn view(app: &Tasuke) -> Element<Msg> {
             ComposerPanel::Models(picker) => (Some(model_picker::panel(app, picker)), false, Some(540.0), None),
             ComposerPanel::Machines(id) => (app.conversation(*id).map(|c| machines::picker_panel(app, c)), false, None, Some(360.0)),
             ComposerPanel::Permissions(id) => (app.conversation(*id).map(|c| permissions::panel(app, c)), true, None, Some(350.0)),
+            ComposerPanel::Context(id) => (app.conversation(*id).map(|c| context::panel(app, c)), true, None, Some(350.0)),
         };
         if let Some(body) = body {
             layers.push(composer_overlay(body, align_end, max_w, fixed_w));
@@ -217,10 +221,24 @@ fn sidebar(app: &Tasuke) -> Element<Msg> {
     let on_new = current.and_then(|id| app.conversation(id)).is_some_and(|c| c.is_empty() && !c.is_remote());
     let new = sidebar_item(Icon::SquarePen, "New conversation", on_new).on_press(Msg::NewConversation);
     let list = sidebar::conversations(app, current);
+    let now_secs = (app.now() / 1000).max(0) as u64;
     let models_detail = if app.models.download.is_some() {
         "downloading".to_owned()
     } else if app.chip.name.is_empty() {
         "choose one".to_owned()
+    } else {
+        String::new()
+    };
+    let usage_detail = if let Some((_, w)) = app.models.rate_limits.worst_active(now_secs)
+        && w.is_tight(now_secs)
+    {
+        if w.effective_status(now_secs) == tasuke_models::LimitStatus::Rejected {
+            "limit hit".to_owned()
+        } else if w.is_using_overage {
+            "overage".to_owned()
+        } else {
+            format!("{}% limit", (w.effective_utilization(now_secs) * 100.0).round() as u64)
+        }
     } else {
         String::new()
     };
@@ -238,6 +256,10 @@ fn sidebar(app: &Tasuke) -> Element<Msg> {
     let mut models = sidebar_item(Icon::Cpu, "Models", app.page == Page::Models).on_press(Msg::Show(Page::Models));
     if !models_detail.is_empty() {
         models = models.detail(models_detail);
+    }
+    let mut usage_nav = sidebar_item(Icon::Gauge, "Usage", app.page == Page::Usage).on_press(Msg::Show(Page::Usage));
+    if !usage_detail.is_empty() {
+        usage_nav = usage_nav.detail(usage_detail);
     }
     let mut memory = sidebar_item(
         Icon::NotebookPen,
@@ -312,7 +334,7 @@ fn sidebar(app: &Tasuke) -> Element<Msg> {
     }
     top.push(
         container(
-            column![projects_nav, machines_nav, models, tools_nav, prompt_nav, voice, memory]
+            column![projects_nav, machines_nav, models, usage_nav, tools_nav, prompt_nav, voice, memory]
                 .spacing(1.0)
                 .width(Fill),
         )

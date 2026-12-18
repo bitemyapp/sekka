@@ -146,7 +146,15 @@ impl Builder {
     }
 
     pub fn finish(self, decode_tps: f32) -> Builder {
-        let usage = Usage { prompt_tokens: 9_412, completion_tokens: 611 };
+        let usage = Usage {
+            prompt_tokens: 9_412,
+            cached_tokens: 7_200,
+            completion_tokens: 611,
+            max_prompt_tokens: 4_820,
+            requests: 2,
+            tool_calls: 1,
+            ..Usage::default()
+        };
         self.event(
             80,
             Event::TurnFinished {

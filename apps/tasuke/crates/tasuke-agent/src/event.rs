@@ -48,6 +48,17 @@ pub enum Event {
         level: Level,
         text: String,
     },
+    /// Live token / context-window progress emitted mid-turn as requests
+    /// complete or wrapper harnesses stream usage frames. Not written to the
+    /// session file (only `TurnFinished` is persisted).
+    UsageUpdate {
+        usage: Usage,
+    },
+    /// Passively observed provider rate-limit / quota update (from HTTP headers
+    /// or Claude Code `rate_limit_event`). Live-only, not written to the session file.
+    RateLimitUpdated {
+        snapshot: tasuke_models::RateLimitSnapshot,
+    },
     /// The turn is over: it is saved, and its session is free for the next one
     /// (unless this turn was refused because another was running there).
     TurnFinished {
@@ -693,9 +704,15 @@ pub struct Usage {
     pub prompt_tokens: Tokens,
     /// Of those, how many came from the server's prompt cache.
     pub cached_tokens: Tokens,
+    /// Of those, how many were written to the server's prompt cache (e.g. Anthropic cache creation).
+    #[serde(default)]
+    pub cache_write_tokens: Tokens,
     pub completion_tokens: Tokens,
     /// The largest prompt: how full the context got.
     pub max_prompt_tokens: Tokens,
+    /// Active model/session context window in tokens, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<Tokens>,
     pub requests: u32,
     pub tool_calls: u32,
     /// Wall time in the model's requests.

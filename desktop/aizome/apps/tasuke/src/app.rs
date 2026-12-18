@@ -102,6 +102,8 @@ pub enum Page {
     Projects,
     Machines,
     Models,
+    /// Token usage history, API-equivalent cost estimates, and provider rate limits.
+    Usage,
     /// Every measured model side by side, with the cloud ones for reference.
     Compare,
     Memory,
@@ -492,6 +494,18 @@ impl Account {
                 | Account::ClaudeCli { api_key_hint: Some(_), .. }
         )
     }
+
+    pub fn limit_auth_kind(&self) -> Option<tasuke_models::LimitAuthKind> {
+        match self {
+            Account::Connected { .. } => Some(tasuke_models::LimitAuthKind::ApiKey),
+            Account::Subscription { plan_usage: true, .. } => Some(tasuke_models::LimitAuthKind::Subscription),
+            Account::Subscription { api_key_hint: Some(_), .. } => Some(tasuke_models::LimitAuthKind::ApiKey),
+            Account::ClaudeCli { connected: true, .. } => Some(tasuke_models::LimitAuthKind::ClaudeCli),
+            Account::ClaudeCli { api_key_hint: Some(_), .. } => Some(tasuke_models::LimitAuthKind::ApiKey),
+            Account::Acp { connected: true, .. } => Some(tasuke_models::LimitAuthKind::Acp),
+            _ => None,
+        }
+    }
 }
 
 /// Connecting an account, on its sheet.
@@ -572,6 +586,8 @@ pub struct Models {
     pub google_models: Vec<CloudModelInfo>,
     /// Speeds timed on this computer (`speeds.toml`).
     pub speeds: Speeds,
+    /// Passively observed provider rate-limit and quota windows (`limits.json`).
+    pub rate_limits: tasuke_models::RateLimitStore,
     pub timing: Option<Timing>,
     /// The last timing that failed: its key and why.
     pub timing_failed: Option<(String, String)>,
@@ -627,6 +643,12 @@ impl Models {
             connected: self.accounts.iter().filter(|(_, a)| a.connected()).map(|(p, _)| *p).collect(),
             speeds: self.speeds.clone(),
         }
+    }
+
+    /// Latest passively observed rate-limit snapshot for `provider`'s active auth channel.
+    pub fn rate_limit_for(&self, provider: CloudProvider) -> Option<&tasuke_models::RateLimitSnapshot> {
+        let auth = self.account(provider).limit_auth_kind();
+        self.rate_limits.for_provider(provider, auth)
     }
 
     /// A cloud model's name, as the catalog (or live OpenAI account list) has it.
@@ -1074,6 +1096,64 @@ enum PermissionChange {
     Desktop(bool),
 }
 
+/// Active tab on [`Page::Usage`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum UsageTab {
+    #[default]
+    Limits,
+    Tokens,
+    Cost,
+}
+
+impl UsageTab {
+    pub const ALL: [UsageTab; 3] = [UsageTab::Limits, UsageTab::Tokens, UsageTab::Cost];
+
+    pub fn index(self) -> usize {
+        match self {
+            UsageTab::Limits => 0,
+            UsageTab::Tokens => 1,
+            UsageTab::Cost => 2,
+        }
+    }
+
+    pub fn from_index(i: usize) -> UsageTab {
+        match i {
+            1 => UsageTab::Tokens,
+            2 => UsageTab::Cost,
+            _ => UsageTab::Limits,
+        }
+    }
+}
+
+/// Background load result delivered by [`Msg::UsageLoaded`].
+#[derive(Clone, Debug)]
+pub struct UsageLoadResult {
+    /// `None` = this machine; `Some(name)` = queried peer machine over `tasuke-daemon`.
+    pub machine: Option<String>,
+    pub report: tasuke_models::UsageReport,
+    pub limits: tasuke_models::RateLimitStore,
+    pub outcomes: Vec<tasuke_models::ProviderProbeOutcome>,
+    /// True when the user explicitly clicked Refresh (controls inline probe status summary).
+    pub explicit_refresh: bool,
+}
+
+/// State rendered on [`Page::Usage`].
+#[derive(Clone, Debug, Default)]
+pub struct UsagePanel {
+    pub tab: UsageTab,
+    pub range: tasuke_models::UsageRange,
+    /// `None` = this machine; `Some(name)` = selected peer machine from `app.machines`.
+    pub machine: Option<String>,
+    pub report: Option<tasuke_models::UsageReport>,
+    /// Stored limits for the selected remote machine (kept separate from local `models.rate_limits`).
+    pub remote_limits: Option<tasuke_models::RateLimitStore>,
+    pub probe_outcomes: Vec<tasuke_models::ProviderProbeOutcome>,
+    pub probe_notice: Option<String>,
+    pub loading: bool,
+    pub error: Option<String>,
+    pub last_refreshed: Option<Millis>,
+}
+
 /// Editable generic & cloud-provider tool configuration shown on `Page::Tools`.
 #[derive(Clone, Debug, Default)]
 pub struct ToolsPanel {
@@ -1186,6 +1266,7 @@ pub enum Msg {
     ModelPickerSelect(PickerAction),
     SetThinkingEffort(tasuke_models::ThinkingEffort),
     PermissionsOpen(ConvId),
+    ContextOpen(ConvId),
     ComposerPanelClose,
     ScreenVision(ConvId, bool),
     Clipboard(ConvId, bool),
@@ -1413,6 +1494,11 @@ pub enum Msg {
     // Machines / multi-machine fleet.
     MachinesRefresh,
     MachinesLoaded(Result<MachinesSnapshot, String>),
+    UsageTab(UsageTab),
+    UsageRange(tasuke_models::UsageRange),
+    UsageMachine(Option<String>),
+    UsageRefresh,
+    UsageLoaded(Result<UsageLoadResult, String>),
     NewRemoteConversation(String),
     OpenRemoteSession {
         machine: String,
@@ -1530,6 +1616,7 @@ pub struct Tasuke {
     pub voice: VoicePanel,
     pub tools_panel: ToolsPanel,
     pub machines: MachinesPanel,
+    pub usage_panel: UsagePanel,
     #[cfg(feature = "live")]
     pub(crate) peer_subs: HashMap<String, crate::live::PeerSub>,
     pub chip: Chip,
@@ -1620,6 +1707,7 @@ impl Tasuke {
                 openai_models: Vec::new(),
                 google_models: Vec::new(),
                 speeds: Speeds::default(),
+                rate_limits: tasuke_models::RateLimitStore::default(),
                 timing: None,
                 timing_failed: None,
                 download: None,
@@ -1670,6 +1758,7 @@ impl Tasuke {
             voice: VoicePanel::default(),
             tools_panel: ToolsPanel::from_config(PermissionMode::Manual, false, ToolsConfig::default()),
             machines: MachinesPanel { local_port: 8739, ..MachinesPanel::default() },
+            usage_panel: UsagePanel::default(),
             #[cfg(feature = "live")]
             peer_subs: HashMap::new(),
             chip: Chip { name: String::new(), state: ModelState::Missing },
@@ -2631,7 +2720,11 @@ impl Tasuke {
         let mut answering = false;
         let mut starting = false;
         let mut tps = None;
+        let mut rate_limit_updates = Vec::new();
         for e in events {
+            if let Event::RateLimitUpdated { snapshot } = &e {
+                rate_limit_updates.push(snapshot.clone());
+            }
             if let Event::TurnFinished { decode_tps, reason, .. } = &e {
                 tps = *decode_tps;
                 if *reason == crate::agent::FinishReason::Done {
@@ -2647,7 +2740,13 @@ impl Tasuke {
                 finished = true;
                 c.unseen_reply = matches!(e, Event::TurnFinished { reason: crate::agent::FinishReason::Done, .. });
             }
-            if matches!(e, Event::ReasoningDelta { .. } | Event::TextDelta { .. } | Event::ToolCall { .. }) {
+            if matches!(
+                e,
+                Event::ReasoningDelta { .. }
+                    | Event::TextDelta { .. }
+                    | Event::ToolCall { .. }
+                    | Event::UsageUpdate { .. }
+            ) {
                 answering = true;
             }
             c.apply_event(e, now);
@@ -2665,6 +2764,9 @@ impl Tasuke {
         if finished {
             c.turn = None;
             c.turn_started = None;
+        }
+        for snap in rate_limit_updates {
+            self.models.rate_limits.upsert(snap);
         }
         if gui_turn && turn_model == self.models.current_choice() {
             if let Some(tps) = tps {
@@ -3376,6 +3478,7 @@ impl Program for Tasuke {
             .item(MenuItem::new("Projects", Msg::Show(Page::Projects)).shortcut(Shortcut::cmd('0').shift()))
             .item(MenuItem::new("Machines", Msg::Show(Page::Machines)).shortcut(Shortcut::cmd('6').shift()))
             .item(MenuItem::new("Models", Msg::Show(Page::Models)).shortcut(Shortcut::cmd('1').shift()))
+            .item(MenuItem::new("Usage & Limits", Msg::Show(Page::Usage)).shortcut(Shortcut::cmd('U')))
             .item(MenuItem::new("Voice & HUD", Msg::Show(Page::Voice)).shortcut(Shortcut::cmd('2').shift()))
             .item(MenuItem::new("Memory", Msg::Show(Page::Memory)).shortcut(Shortcut::cmd('3').shift()))
             .item(MenuItem::new("Compare Models", Msg::Show(Page::Compare)).shortcut(Shortcut::cmd('4').shift()))
@@ -3428,6 +3531,7 @@ impl Tasuke {
             (_, Page::Projects) => Some("Projects".to_owned()),
             (_, Page::Machines) => Some("Machines".to_owned()),
             (_, Page::Models) => Some("Models".to_owned()),
+            (_, Page::Usage) => Some("Usage & Limits".to_owned()),
             (_, Page::Voice) => Some("Voice & HUD".to_owned()),
             (_, Page::Memory) => Some("Memory".to_owned()),
             (_, Page::Prompt) => Some("System Prompt".to_owned()),
@@ -3488,6 +3592,8 @@ impl Tasuke {
                 if let Backend::Live(env) = &self.backend {
                     if page == Page::Voice {
                         cx.spawn(|| Msg::VoiceStatusPolled(Box::new(crate::live::poll_voice())));
+                    } else if page == Page::Usage {
+                        self.refresh_usage_if_live(cx, Some(false));
                     } else if page == Page::Machines && !self.machines.loading {
                         let stale = self
                             .machines
@@ -3986,6 +4092,18 @@ impl Tasuke {
                 self.composer_menu = None;
                 self.composer_panel = Some(ComposerPanel::Permissions(id));
                 cx.focus("composer-mode");
+            }
+            Msg::ContextOpen(id) => {
+                if self.page != Page::Conversation(id) {
+                    return;
+                }
+                if matches!(self.composer_panel, Some(ComposerPanel::Context(cur)) if cur == id) {
+                    self.composer_panel = None;
+                    return;
+                }
+                self.project_picker = None;
+                self.composer_menu = None;
+                self.composer_panel = Some(ComposerPanel::Context(id));
             }
             Msg::ComposerPanelClose => self.close_composer_panel(cx),
             Msg::ModelPickerQuery(query) => {
@@ -6029,6 +6147,66 @@ impl Tasuke {
                     Backend::Live(_) => self.refresh_machines_if_live(cx),
                 }
             }
+            Msg::UsageTab(tab) => {
+                self.usage_panel.tab = tab;
+            }
+            Msg::UsageRange(range) => {
+                if self.usage_panel.range != range {
+                    self.usage_panel.range = range;
+                    self.refresh_usage_if_live(cx, None);
+                }
+            }
+            Msg::UsageMachine(machine) => {
+                if self.usage_panel.machine != machine {
+                    self.usage_panel.machine = machine;
+                    self.usage_panel.report = None;
+                    self.usage_panel.remote_limits = None;
+                    self.usage_panel.probe_outcomes.clear();
+                    self.usage_panel.probe_notice = None;
+                    self.usage_panel.error = None;
+                    self.refresh_usage_if_live(cx, Some(false));
+                }
+            }
+            Msg::UsageRefresh => {
+                self.usage_panel.error = None;
+                self.usage_panel.probe_notice = None;
+                match &self.backend {
+                    Backend::Fixture => {
+                        self.usage_panel.last_refreshed = Some(self.now());
+                    }
+                    #[cfg(feature = "live")]
+                    Backend::Live(_) => self.refresh_usage_if_live(cx, Some(true)),
+                }
+            }
+            Msg::UsageLoaded(res) => {
+                self.usage_panel.loading = false;
+                self.usage_panel.last_refreshed = Some(self.now());
+                match res {
+                    Ok(loaded) => {
+                        if loaded.machine != self.usage_panel.machine {
+                            return;
+                        }
+                        if loaded.report.range == self.usage_panel.range {
+                            self.usage_panel.report = Some(loaded.report);
+                            self.usage_panel.error = None;
+                        }
+                        if loaded.machine.is_none() {
+                            for snap in loaded.limits.snapshots {
+                                self.models.rate_limits.upsert(snap);
+                            }
+                        } else {
+                            self.usage_panel.remote_limits = Some(loaded.limits);
+                        }
+                        if !loaded.outcomes.is_empty() {
+                            self.usage_panel.probe_notice = summarize_probe_outcomes(&loaded.outcomes, loaded.explicit_refresh);
+                            self.usage_panel.probe_outcomes = loaded.outcomes;
+                        }
+                    }
+                    Err(e) => {
+                        self.usage_panel.error = Some(e);
+                    }
+                }
+            }
             Msg::MachinesLoaded(res) => {
                 self.machines.loading = false;
                 self.machines.last_checked = Some(self.now());
@@ -6473,6 +6651,49 @@ impl Tasuke {
         #[cfg(not(feature = "live"))]
         let _ = cx;
     }
+
+    /// Load usage rollups and provider rate limits on a worker thread.
+    /// `probe = None` skips CLI probes (fast range switch); `Some(false)` respects
+    /// the 60 s cache TTL; `Some(true)` forces fresh Antigravity & Codex CLI probes.
+    fn refresh_usage_if_live(&mut self, cx: &mut Cx<Msg>, probe: Option<bool>) {
+        #[cfg(feature = "live")]
+        if let Backend::Live(env) = &self.backend {
+            self.usage_panel.loading = true;
+            self.usage_panel.error = None;
+            let paths = env.paths.clone();
+            let range = self.usage_panel.range;
+            let machine = self.usage_panel.machine.clone();
+            cx.spawn(move || Msg::UsageLoaded(crate::live::load_usage(&paths, range, probe, machine)));
+        }
+        #[cfg(not(feature = "live"))]
+        let _ = (cx, probe);
+    }
+}
+
+fn summarize_probe_outcomes(
+    outcomes: &[tasuke_models::ProviderProbeOutcome],
+    explicit_refresh: bool,
+) -> Option<String> {
+    use tasuke_models::ProbeState;
+    let mut updated: Vec<&str> = Vec::new();
+    let mut unavailable: Vec<String> = Vec::new();
+    for o in outcomes {
+        match &o.state {
+            ProbeState::Updated => updated.push(o.source.as_str()),
+            ProbeState::Unavailable { reason } => unavailable.push(format!("{}: {reason}", o.source)),
+            ProbeState::Cached | ProbeState::Skipped => {}
+        }
+    }
+    if !updated.is_empty() && unavailable.is_empty() {
+        return explicit_refresh.then(|| format!("Probed {}.", updated.join(" & ")));
+    }
+    if !updated.is_empty() && !unavailable.is_empty() {
+        return Some(format!("Probed {} · {}", updated.join(" & "), unavailable.join(" · ")));
+    }
+    if explicit_refresh && !unavailable.is_empty() {
+        return Some(unavailable.join(" · "));
+    }
+    None
 }
 
 #[cfg(test)]

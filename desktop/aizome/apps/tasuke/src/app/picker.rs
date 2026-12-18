@@ -152,6 +152,7 @@ pub enum ComposerPanel {
     Models(ModelPicker),
     Machines(ConvId),
     Permissions(ConvId),
+    Context(ConvId),
 }
 
 impl Models {
@@ -173,6 +174,33 @@ impl Models {
         match choice {
             ModelChoice::Local(id) => self.catalog.get(id).map(|e| e.name.clone()).unwrap_or_else(|| id.0.clone()),
             ModelChoice::Cloud(r) => self.cloud_name(r),
+        }
+    }
+
+    /// Context window in tokens for `choice`, when known from the catalog or cloud list.
+    pub(crate) fn context_window_for(&self, choice: Option<&ModelChoice>) -> Option<u64> {
+        match choice? {
+            ModelChoice::Local(id) => {
+                let entry = self.catalog.get(id)?;
+                if let Some(hw) = &self.hardware {
+                    let f = tasuke_models::fit::fit(entry, hw, tasuke_models::fit::FitOptions::default());
+                    if let Some(ctx) = crate::models::FitBar::of(entry, &f, hw).context {
+                        return Some(u64::from(ctx.0));
+                    }
+                }
+                Some(u64::from(entry.context.default.0))
+            }
+            ModelChoice::Cloud(r) => {
+                let list = match r.provider {
+                    CloudProvider::Anthropic => &self.anthropic_models,
+                    CloudProvider::OpenAi => &self.openai_models,
+                    CloudProvider::Google => &self.google_models,
+                };
+                list.iter()
+                    .find(|m| m.id == r.id)
+                    .and_then(|m| m.context)
+                    .or_else(|| Some(r.provider.default_context()))
+            }
         }
     }
 

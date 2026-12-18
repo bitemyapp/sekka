@@ -278,6 +278,12 @@ pub(crate) fn feed(acc: &mut Accumulator, v: &Value) -> Result<Vec<Delta>, Strea
         "message_start" => {
             if let Some(u) = v.pointer("/message/usage") {
                 usage(acc, u);
+                out.push(Delta::Usage {
+                    prompt_tokens: acc.reply.prompt_tokens,
+                    cached_tokens: acc.reply.cached_tokens,
+                    cache_write_tokens: acc.reply.cache_write_tokens,
+                    completion_tokens: acc.reply.completion_tokens,
+                });
             }
         }
         "content_block_start" => {
@@ -414,6 +420,12 @@ pub(crate) fn feed(acc: &mut Accumulator, v: &Value) -> Result<Vec<Delta>, Strea
             }
             if let Some(u) = v.get("usage") {
                 usage(acc, u);
+                out.push(Delta::Usage {
+                    prompt_tokens: acc.reply.prompt_tokens,
+                    cached_tokens: acc.reply.cached_tokens,
+                    cache_write_tokens: acc.reply.cache_write_tokens,
+                    completion_tokens: acc.reply.completion_tokens,
+                });
             }
         }
         "error" => {
@@ -444,6 +456,7 @@ fn usage(acc: &mut Accumulator, u: &Value) {
         let written = n("cache_creation_input_tokens").unwrap_or(0);
         acc.reply.prompt_tokens = Tokens(input + read + written);
         acc.reply.cached_tokens = Tokens(read);
+        acc.reply.cache_write_tokens = Tokens(written);
     }
     if let Some(o) = n("output_tokens") {
         acc.reply.completion_tokens = Tokens(o);
@@ -569,7 +582,25 @@ mod tests {
             deltas.extend(acc.feed(e).ok().expect("no failure"));
         }
         let r = acc.finish();
-        assert_eq!(deltas, vec![Delta::Reasoning("Disk first.".into()), Delta::Text("Looking.".into())]);
+        assert_eq!(
+            deltas,
+            vec![
+                Delta::Usage {
+                    prompt_tokens: Tokens(912),
+                    cached_tokens: Tokens(900),
+                    cache_write_tokens: Tokens(0),
+                    completion_tokens: Tokens(1),
+                },
+                Delta::Reasoning("Disk first.".into()),
+                Delta::Text("Looking.".into()),
+                Delta::Usage {
+                    prompt_tokens: Tokens(912),
+                    cached_tokens: Tokens(900),
+                    cache_write_tokens: Tokens(0),
+                    completion_tokens: Tokens(40),
+                },
+            ]
+        );
         assert_eq!(r.content, "Looking.");
         assert_eq!(r.reasoning, "Disk first.");
         assert_eq!(r.calls.len(), 1);

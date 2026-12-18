@@ -24,7 +24,7 @@ use crate::agent::Control;
 use crate::chat::Message;
 use crate::event::{Approval, Decision, Event, FinishReason, Level, ToolCall, ToolOutput, ToolStatus, Usage};
 use crate::harness::WrapperSpec;
-use crate::ids::{CallId, Timestamp, TurnNumber};
+use crate::ids::{CallId, Timestamp, Tokens, TurnNumber};
 use crate::memory::Memory;
 use crate::options::{Options, home_dir};
 use crate::session::{Record, Session, SessionTurnLock, Writer};
@@ -63,6 +63,10 @@ impl AcpOut<'_> {
                 }
             }
         }
+    }
+
+    fn send_live(&self, event: Event) {
+        self.ctl.send(event);
     }
 
     fn flush(&mut self) {
@@ -547,7 +551,7 @@ pub(crate) fn run(
         model: (!options.model.is_empty()).then(|| options.model.clone()),
     });
 
-    let (reason, assistant_text) = run_inner(spec, session, text, &options, ctl, &mut out);
+    let (reason, assistant_text, usage) = run_inner(spec, session, text, &options, ctl, &mut out);
     if !assistant_text.trim().is_empty() {
         let user_msg = if attachments.is_empty() {
             Message::user(text.to_owned())
@@ -572,16 +576,23 @@ pub(crate) fn run(
         out.record(&Record::Message { message: user_msg });
         out.record(&Record::Message { message: Message::assistant(assistant_text) });
     }
-    out.finish(reason, Usage::default());
+    out.finish(reason, usage);
 }
 
 enum AttemptOutcome {
     Finished {
         reason: FinishReason,
         assistant_text: String,
+        usage: Usage,
         park: Option<(AcpProcess, LoadedSession)>,
     },
     RetryCold,
+}
+
+impl AttemptOutcome {
+    fn aborted(reason: FinishReason) -> Self {
+        Self::Finished { reason, assistant_text: String::new(), usage: Usage::default(), park: None }
+    }
 }
 
 fn run_inner(
@@ -591,13 +602,13 @@ fn run_inner(
     options: &Options,
     ctl: &Control,
     out: &mut AcpOut<'_>,
-) -> (FinishReason, String) {
+) -> (FinishReason, String, Usage) {
     let Some(binary_path) = spec.find_binary() else {
         out.send(Event::Error {
             text: spec.install_hint.into(),
             retryable: false,
         });
-        return (FinishReason::Failed, String::new());
+        return (FinishReason::Failed, String::new(), Usage::default());
     };
 
     let paths = Paths {
@@ -621,16 +632,16 @@ fn run_inner(
         let allow_warm = attempt == 0;
         match run_attempt(spec, &paths, &warm_key, perm_mode, bypass_permissions, session, text, options, ctl, out, allow_warm) {
             AttemptOutcome::RetryCold => continue,
-            AttemptOutcome::Finished { reason, assistant_text, park } => {
+            AttemptOutcome::Finished { reason, assistant_text, usage, park } => {
                 if let Some((proc, loaded)) = park {
                     park_warm(warm_key, proc, loaded);
                 }
-                return (reason, assistant_text);
+                return (reason, assistant_text, usage);
             }
         }
     }
 
-    (FinishReason::Failed, String::new())
+    (FinishReason::Failed, String::new(), Usage::default())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -656,7 +667,7 @@ fn run_attempt(
                 Ok(p) => p,
                 Err(e) => {
                     out.send(Event::Error { text: e, retryable: true });
-                    return AttemptOutcome::Finished { reason: FinishReason::Failed, assistant_text: String::new(), park: None };
+                    return AttemptOutcome::aborted(FinishReason::Failed);
                 }
             };
             // 1. Honest ACP initialize handshake (`clientInfo.name = "tasuke"`).
@@ -664,7 +675,7 @@ fn run_attempt(
                 Ok(()) => {}
                 Err(RpcError::Cancelled) => {
                     p.shutdown();
-                    return AttemptOutcome::Finished { reason: FinishReason::Cancelled, assistant_text: String::new(), park: None };
+                    return AttemptOutcome::aborted(FinishReason::Cancelled);
                 }
                 Err(RpcError::Server { message, .. }) => {
                     p.shutdown();
@@ -672,12 +683,12 @@ fn run_attempt(
                         text: format!("Antigravity ACP initialize failed: {message}"),
                         retryable: false,
                     });
-                    return AttemptOutcome::Finished { reason: FinishReason::Failed, assistant_text: String::new(), park: None };
+                    return AttemptOutcome::aborted(FinishReason::Failed);
                 }
                 Err(RpcError::Transport(e)) => {
                     p.shutdown();
                     out.send(Event::Error { text: e, retryable: true });
-                    return AttemptOutcome::Finished { reason: FinishReason::Failed, assistant_text: String::new(), park: None };
+                    return AttemptOutcome::aborted(FinishReason::Failed);
                 }
             }
             (p, None)
@@ -735,7 +746,7 @@ fn run_attempt(
             }
             Err(RpcError::Cancelled) => {
                 proc.shutdown();
-                return AttemptOutcome::Finished { reason: FinishReason::Cancelled, assistant_text: String::new(), park: None };
+                return AttemptOutcome::aborted(FinishReason::Cancelled);
             }
             Err(RpcError::Transport(_)) if allow_warm && used_warm && !proc.is_alive() => {
                 proc.shutdown();
@@ -775,7 +786,7 @@ fn run_attempt(
                         text: "Antigravity ACP returned no sessionId".into(),
                         retryable: false,
                     });
-                    return AttemptOutcome::Finished { reason: FinishReason::Failed, assistant_text: String::new(), park: None };
+                    return AttemptOutcome::aborted(FinishReason::Failed);
                 };
                 out.record(&Record::AcpSession {
                     session_id: sid.to_owned(),
@@ -788,7 +799,7 @@ fn run_attempt(
             }
             Err(RpcError::Cancelled) => {
                 proc.shutdown();
-                return AttemptOutcome::Finished { reason: FinishReason::Cancelled, assistant_text: String::new(), park: None };
+                return AttemptOutcome::aborted(FinishReason::Cancelled);
             }
             Err(RpcError::Server { code, message }) => {
                 proc.shutdown();
@@ -798,7 +809,7 @@ fn run_attempt(
                     format!("Antigravity ACP session/new failed: {message}")
                 };
                 out.send(Event::Error { text: friendly, retryable: false });
-                return AttemptOutcome::Finished { reason: FinishReason::Failed, assistant_text: String::new(), park: None };
+                return AttemptOutcome::aborted(FinishReason::Failed);
             }
             Err(RpcError::Transport(e)) => {
                 proc.shutdown();
@@ -806,7 +817,7 @@ fn run_attempt(
                     return AttemptOutcome::RetryCold;
                 }
                 out.send(Event::Error { text: e, retryable: true });
-                return AttemptOutcome::Finished { reason: FinishReason::Failed, assistant_text: String::new(), park: None };
+                return AttemptOutcome::aborted(FinishReason::Failed);
             }
         }
     }
@@ -825,7 +836,7 @@ fn run_attempt(
                 Ok(_) => {}
                 Err(RpcError::Cancelled) => {
                     proc.shutdown();
-                    return AttemptOutcome::Finished { reason: FinishReason::Cancelled, assistant_text: String::new(), park: None };
+                    return AttemptOutcome::aborted(FinishReason::Cancelled);
                 }
                 Err(RpcError::Transport(e)) => {
                     proc.shutdown();
@@ -833,7 +844,7 @@ fn run_attempt(
                         return AttemptOutcome::RetryCold;
                     }
                     out.send(Event::Error { text: e, retryable: true });
-                    return AttemptOutcome::Finished { reason: FinishReason::Failed, assistant_text: String::new(), park: None };
+                    return AttemptOutcome::aborted(FinishReason::Failed);
                 }
                 Err(_) => {}
             }
@@ -860,7 +871,7 @@ fn run_attempt(
                 }
                 Err(RpcError::Cancelled) => {
                     proc.shutdown();
-                    return AttemptOutcome::Finished { reason: FinishReason::Cancelled, assistant_text: String::new(), park: None };
+                    return AttemptOutcome::aborted(FinishReason::Cancelled);
                 }
                 Err(RpcError::Transport(e)) => {
                     proc.shutdown();
@@ -868,7 +879,7 @@ fn run_attempt(
                         return AttemptOutcome::RetryCold;
                     }
                     out.send(Event::Error { text: e, retryable: true });
-                    return AttemptOutcome::Finished { reason: FinishReason::Failed, assistant_text: String::new(), park: None };
+                    return AttemptOutcome::aborted(FinishReason::Failed);
                 }
                 Err(RpcError::Server { message, .. }) => {
                     // Never credit a rejected selection with the answer.
@@ -962,13 +973,16 @@ fn run_attempt(
             return AttemptOutcome::RetryCold;
         }
         out.send(Event::Error { text: e, retryable: true });
-        return AttemptOutcome::Finished { reason: FinishReason::Failed, assistant_text: String::new(), park: None };
+        return AttemptOutcome::aborted(FinishReason::Failed);
     }
 
     // 5. Stream notifications, handle permission requests, and wait for prompt completion.
     let mut assistant_text = String::new();
+    let mut usage = Usage::default();
+    let mut has_authoritative_prompt_tokens = false;
     let mut announced_tools: HashSet<String> = HashSet::new();
     let mut emitted_any = false;
+    let prompt_started = Instant::now();
     let mut cancel_deadline: Option<Instant> = None;
     let mut idle_deadline = Instant::now().checked_add(options.request_timeout);
     let wall_deadline = options.time_limit.and_then(|limit| Instant::now().checked_add(limit));
@@ -1032,6 +1046,9 @@ fn run_attempt(
                 out.send(Event::Error { text: format!("Antigravity ACP error: {m}"), retryable: false });
                 break FinishReason::Failed;
             }
+            if let Some(u) = msg.pointer("/result/usage") {
+                apply_acp_prompt_usage(&mut usage, u, &mut has_authoritative_prompt_tokens);
+            }
             let stop = msg
                 .pointer("/result/stopReason")
                 .or_else(|| msg.pointer("/result/stop_reason"))
@@ -1051,7 +1068,14 @@ fn run_attempt(
         match method {
             "session/update" => {
                 emitted_any = true;
-                handle_session_update(&msg, &mut assistant_text, &mut announced_tools, out);
+                handle_session_update(
+                    &msg,
+                    &mut assistant_text,
+                    &mut announced_tools,
+                    &mut usage,
+                    &mut has_authoritative_prompt_tokens,
+                    out,
+                );
             }
             "session/request_permission" => {
                 emitted_any = true;
@@ -1087,6 +1111,12 @@ fn run_attempt(
         }
     };
 
+    usage.tool_calls = announced_tools.len() as u32;
+    if usage.prompt_tokens.0 > 0 || usage.completion_tokens.0 > 0 || usage.max_prompt_tokens.0 > 0 {
+        usage.requests = usage.requests.max(1);
+    }
+    usage.llm_seconds = prompt_started.elapsed().as_secs_f32();
+
     if reason == FinishReason::Answered {
         out.record(&Record::AcpSession {
             session_id: acp_sid.clone(),
@@ -1104,11 +1134,11 @@ fn run_attempt(
             mode_id: active_mode_id,
             model_id: cached_model_id,
         };
-        return AttemptOutcome::Finished { reason, assistant_text, park: Some((proc, loaded)) };
+        return AttemptOutcome::Finished { reason, assistant_text, usage, park: Some((proc, loaded)) };
     }
 
     proc.shutdown();
-    AttemptOutcome::Finished { reason, assistant_text, park: None }
+    AttemptOutcome::Finished { reason, assistant_text, usage, park: None }
 }
 
 /// Pick the fastest low-latency model available from an ACP session's model list.
@@ -1432,6 +1462,8 @@ fn handle_session_update(
     msg: &Value,
     assistant_text: &mut String,
     announced_tools: &mut HashSet<String>,
+    usage: &mut Usage,
+    has_authoritative_prompt_tokens: &mut bool,
     out: &mut AcpOut<'_>,
 ) {
     let update = msg
@@ -1503,8 +1535,87 @@ fn handle_session_update(
                 });
             }
         }
+        "usage_update" | "session_usage_update" => {
+            if apply_acp_usage_update(usage, update, has_authoritative_prompt_tokens) {
+                let mut live = *usage;
+                live.tool_calls = announced_tools.len() as u32;
+                out.send_live(Event::UsageUpdate { usage: live });
+            }
+        }
         _ => {}
     }
+}
+
+fn acp_u64(v: &Value, keys: &[&str]) -> Option<u64> {
+    keys.iter().find_map(|k| v.get(*k).and_then(Value::as_u64))
+}
+
+fn apply_acp_usage_update(usage: &mut Usage, update: &Value, has_authoritative_prompt_tokens: &mut bool) -> bool {
+    let mut changed = false;
+    if let Some(size) = acp_u64(update, &["size", "contextWindow", "context_window"])
+        && size > 0
+    {
+        usage.context_window = Some(Tokens(size));
+        changed = true;
+    }
+    if let Some(used) = acp_u64(update, &["used", "usedTokens", "used_tokens"]) {
+        usage.max_prompt_tokens = usage.max_prompt_tokens.max(Tokens(used));
+        if !*has_authoritative_prompt_tokens {
+            usage.prompt_tokens = usage.prompt_tokens.max(Tokens(used));
+        }
+        changed = true;
+    }
+    if let Some(nested) = update.get("usage")
+        && apply_acp_prompt_usage(usage, nested, has_authoritative_prompt_tokens)
+    {
+        changed = true;
+    }
+    changed
+}
+
+fn apply_acp_prompt_usage(usage: &mut Usage, u: &Value, has_authoritative_prompt_tokens: &mut bool) -> bool {
+    let mut changed = false;
+    if let Some(size) = acp_u64(u, &["size", "contextWindow", "context_window"])
+        && size > 0
+    {
+        usage.context_window = Some(Tokens(size));
+        changed = true;
+    }
+    let input = acp_u64(u, &["inputTokens", "input_tokens", "promptTokens", "prompt_tokens"]);
+    let cached_read = acp_u64(u, &["cachedReadTokens", "cached_read_tokens", "cachedTokens", "cached_tokens"]);
+    let cached_write = acp_u64(u, &["cachedWriteTokens", "cached_write_tokens"]);
+    let output = acp_u64(u, &["outputTokens", "output_tokens", "completionTokens", "completion_tokens"]);
+    let thought = acp_u64(u, &["thoughtTokens", "thought_tokens", "reasoningTokens", "reasoning_tokens"]);
+    let total = acp_u64(u, &["totalTokens", "total_tokens"]);
+
+    if let Some(inp) = input {
+        usage.prompt_tokens = Tokens(inp);
+        usage.max_prompt_tokens = usage.max_prompt_tokens.max(Tokens(inp));
+        *has_authoritative_prompt_tokens = true;
+        changed = true;
+    }
+    if let Some(read) = cached_read {
+        usage.cached_tokens = Tokens(read);
+        changed = true;
+    }
+    if let Some(write) = cached_write {
+        usage.cache_write_tokens = Tokens(write);
+        changed = true;
+    }
+    if output.is_some() || thought.is_some() {
+        let out_n = output.unwrap_or(0);
+        let th_n = thought.unwrap_or(0);
+        let completion = match (input, total) {
+            (Some(inp), Some(tot)) if th_n > 0 && tot == inp.saturating_add(out_n).saturating_add(th_n) => {
+                out_n.saturating_add(th_n)
+            }
+            _ if out_n == 0 => th_n,
+            _ => out_n,
+        };
+        usage.completion_tokens = Tokens(completion);
+        changed = true;
+    }
+    changed
 }
 
 fn handle_permission_request(
@@ -2632,6 +2743,132 @@ done
 
         // SAFETY: guarded by ENV_LOCK.
         unsafe { std::env::remove_var("TASUKE_ANTIGRAVITY_BIN") };
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn acp_usage_update_and_prompt_result_populate_live_and_final_usage() {
+        let mut u = Usage::default();
+        let mut auth = false;
+
+        assert!(apply_acp_usage_update(&mut u, &json!({"used": 14_200, "size": 1_000_000}), &mut auth));
+        assert_eq!(u.max_prompt_tokens, Tokens(14_200));
+        assert_eq!(u.prompt_tokens, Tokens(14_200));
+        assert_eq!(u.context_window, Some(Tokens(1_000_000)));
+        assert!(!auth);
+
+        // PromptResponse.usage supplies authoritative prompt/cache/output counts.
+        assert!(apply_acp_prompt_usage(
+            &mut u,
+            &json!({
+                "inputTokens": 15_000,
+                "cachedReadTokens": 11_000,
+                "cachedWriteTokens": 500,
+                "outputTokens": 420,
+                "thoughtTokens": 180,
+                "totalTokens": 15_600
+            }),
+            &mut auth,
+        ));
+        assert!(auth);
+        assert_eq!(u.prompt_tokens, Tokens(15_000));
+        assert_eq!(u.max_prompt_tokens, Tokens(15_000));
+        assert_eq!(u.cached_tokens, Tokens(11_000));
+        assert_eq!(u.cache_write_tokens, Tokens(500));
+        assert_eq!(u.completion_tokens, Tokens(600));
+        assert_eq!(u.context_window, Some(Tokens(1_000_000)));
+    }
+
+    #[test]
+    fn acp_turn_streams_usage_update_without_persisting_it_and_saves_final_usage() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        shutdown_warm_acp();
+        let root = std::env::temp_dir().join(format!("tasuke-agent-acp-usage-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let bin = root.join("mock-acp-usage");
+        let script = r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentInfo":{"name":"Antigravity"}}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"acp-u-1","models":{"currentModelId":"gemini-4-neon-high","availableModels":[]}}}\n' "$id"
+      ;;
+    *'"method":"session/set_mode"'*|*'"method":"session/set_model"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
+      ;;
+    *'"method":"session/prompt"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-u-1","update":{"sessionUpdate":"usage_update","used":22400,"size":1000000}}}'
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp-u-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"All set."}}}}'
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn","usage":{"inputTokens":24000,"cachedReadTokens":18000,"outputTokens":350,"totalTokens":24350}}}\n' "$id"
+      ;;
+  esac
+done
+"#;
+        fs::write(&bin, script).unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+        let prev_bin = std::env::var_os("TASUKE_ANTIGRAVITY_BIN");
+        let prev_disable = std::env::var_os("TASUKE_ACP_DISABLE_POOL");
+        // SAFETY: guarded by ENV_LOCK.
+        unsafe {
+            std::env::set_var("TASUKE_ANTIGRAVITY_BIN", &bin);
+            std::env::set_var("TASUKE_ACP_DISABLE_POOL", "1");
+        }
+
+        let data_dir = DataDir::new(root.join("data"));
+        let session = Session::create(&data_dir).unwrap();
+        let mut opts = Options::new("", "default");
+        opts.data_dir = data_dir.clone();
+        opts.use_cloud(tasuke_models::CloudProvider::Google, "default");
+
+        let handle = Agent::start(&session, "check usage", opts);
+        let events: Vec<Event> = handle.events().into_iter().collect();
+        handle.join();
+
+        let live_updates: Vec<Usage> = events
+            .iter()
+            .filter_map(|e| match e {
+                Event::UsageUpdate { usage } => Some(*usage),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(live_updates.len(), 1, "expected 1 live UsageUpdate: {events:?}");
+        assert_eq!(live_updates[0].max_prompt_tokens, Tokens(22_400));
+        assert_eq!(live_updates[0].context_window, Some(Tokens(1_000_000)));
+
+        let final_usage = events
+            .iter()
+            .find_map(|e| match e {
+                Event::TurnFinished { usage, .. } => Some(*usage),
+                _ => None,
+            })
+            .expect("TurnFinished");
+        assert_eq!(final_usage.prompt_tokens, Tokens(24_000));
+        assert_eq!(final_usage.cached_tokens, Tokens(18_000));
+        assert_eq!(final_usage.completion_tokens, Tokens(350));
+        assert_eq!(final_usage.max_prompt_tokens, Tokens(24_000));
+        assert_eq!(final_usage.context_window, Some(Tokens(1_000_000)));
+
+        // Live UsageUpdate events are not written to the JSONL session file.
+        let raw_session = fs::read_to_string(session.path()).unwrap();
+        assert!(!raw_session.contains("usage_update"), "UsageUpdate must not bloat session log: {raw_session}");
+        assert!(raw_session.contains("\"context_window\":1000000"), "{raw_session}");
+
+        shutdown_warm_acp();
+        // SAFETY: guarded by ENV_LOCK.
+        unsafe {
+            match prev_bin {
+                Some(v) => std::env::set_var("TASUKE_ANTIGRAVITY_BIN", v),
+                None => std::env::remove_var("TASUKE_ANTIGRAVITY_BIN"),
+            }
+            match prev_disable {
+                Some(v) => std::env::set_var("TASUKE_ACP_DISABLE_POOL", v),
+                None => std::env::remove_var("TASUKE_ACP_DISABLE_POOL"),
+            }
+        }
         let _ = fs::remove_dir_all(&root);
     }
 }

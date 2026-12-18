@@ -5,7 +5,9 @@ use tasuke_agent::{
     CallId, CaptureTarget, Decision, Entry, Event, Level, PreflightInfo, SessionId, Timestamp, ToolCall, ToolOutput,
     TurnNumber, VisionPolicy,
 };
-use tasuke_models::{CloudProvider, ToolsConfig};
+use tasuke_models::{
+    CloudProvider, ProviderProbeOutcome, RateLimitStore, ToolsConfig, UsageRange, UsageReport,
+};
 
 use crate::chime::ChimeKind;
 use crate::voice::{VoiceState, VoiceTrigger};
@@ -183,6 +185,16 @@ pub enum Request {
         approval_id: String,
         decision: Decision,
     },
+    /// Query historical token usage and API-equivalent cost rollups on this machine.
+    GetUsage {
+        #[serde(default)]
+        range: UsageRange,
+    },
+    /// Return stored cloud provider rate limits, optionally refreshing via cached official CLI probes.
+    GetLimits {
+        #[serde(default)]
+        refresh: bool,
+    },
     /// Upgrade this socket connection into a live push stream of [`DaemonEvent`]s.
     Subscribe {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -235,6 +247,12 @@ pub enum ResponseData {
         turn_id: u64,
     },
     ToolResult(RemoteToolResult),
+    Usage(UsageReport),
+    Limits {
+        store: RateLimitStore,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        outcomes: Vec<ProviderProbeOutcome>,
+    },
     Accepted,
     Subscribed,
 }
@@ -484,5 +502,21 @@ mod tests {
         };
         let raw_st = serde_json::to_string(&status).unwrap();
         assert_eq!(serde_json::from_str::<DaemonStatus>(&raw_st).unwrap(), status);
+
+        let usage_req = WireRequest::new(Request::GetUsage { range: UsageRange::Days30 });
+        assert_eq!(serde_json::from_str::<WireRequest>(&serde_json::to_string(&usage_req).unwrap()).unwrap(), usage_req);
+
+        let limits_req = WireRequest::new(Request::GetLimits { refresh: true });
+        assert_eq!(serde_json::from_str::<WireRequest>(&serde_json::to_string(&limits_req).unwrap()).unwrap(), limits_req);
+
+        let limits_res = Response::ok(ResponseData::Limits {
+            store: RateLimitStore::default(),
+            outcomes: vec![ProviderProbeOutcome {
+                provider: CloudProvider::Google,
+                source: "Antigravity CLI".into(),
+                state: tasuke_models::ProbeState::Cached,
+            }],
+        });
+        assert_eq!(serde_json::from_str::<Response>(&serde_json::to_string(&limits_res).unwrap()).unwrap(), limits_res);
     }
 }

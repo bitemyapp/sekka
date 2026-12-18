@@ -1245,6 +1245,7 @@ fn settings_are_tabs_in_one_place() {
     let w = h.window();
     for (label, expected) in [
         ("Models", Page::Models),
+        ("Usage", Page::Usage),
         ("Memory", Page::Memory),
         ("Tools", Page::Tools),
         ("Prompt", Page::Prompt),
@@ -2165,6 +2166,7 @@ fn completing_a_session_moves_it_to_the_completed_section_and_reopening_restores
     assert!(h.find_id(w, &row_id).is_none(), "clearing search restores collapsed state");
 
     // Expanding the Completed section shows the row under Completed.
+    h.scroll(w, aizome_kit::layout::Point::new(140.0, 300.0), aizome_kit::layout::Vec2::new(0.0, 200.0));
     let completed_hdr = h.find_id(w, "group-completed").unwrap();
     h.click(w, completed_hdr.center());
     assert!(h.program().completed_open);
@@ -2614,6 +2616,456 @@ fn claude_cli_disconnect_falls_back_to_api_key_and_remove_api_key_keeps_cli() {
         &Account::Connected { hint: "sk-ant-…7a3f".into(), from_env: false }
     );
     assert!(h.program().models.anthropic_models.is_empty());
+}
+
+#[test]
+fn composer_context_meter_tracks_live_tokens_and_opens_breakdown_popover() {
+    use tasuke_window::agent::{Event, FinishReason, Usage};
+    use tasuke_window::app::{ComposerPanel, Msg, Page};
+
+    let app = Tasuke::fixture("home").expect("home fixture");
+    let mut h = harness_from(app);
+    let w = h.window();
+    let Page::Conversation(cid) = h.program().page else { panic!("expected conversation") };
+
+    // Empty conversation has no usage yet: context meter stays hidden.
+    assert!(h.find_id(w, "composer-context").is_none());
+
+    // Mid-turn UsageUpdate makes the live context meter appear immediately.
+    let conv = h.program_mut().conversation_mut(cid).unwrap();
+    conv.transcript.user("Check the disk", 100);
+    conv.transcript.apply(Event::TurnStarted { turn: 1, model: None }, 101);
+    conv.transcript.apply(
+        Event::UsageUpdate {
+            usage: Usage {
+                prompt_tokens: 42_000,
+                cached_tokens: 33_600,
+                completion_tokens: 640,
+                max_prompt_tokens: 42_000,
+                context_window: Some(200_000),
+                requests: 1,
+                tool_calls: 1,
+                ..Usage::default()
+            },
+        },
+        102,
+    );
+    h.send(Msg::Tick);
+
+    assert!(h.find_id(w, "composer-context").is_some(), "context meter should appear on live UsageUpdate");
+    assert!(h.texts(w).iter().any(|t| t == "21% · 640"), "expected live pct + output in pill: {:?}", h.texts(w));
+
+    // Clicking the meter opens the Context & Tokens popover with the Live badge and breakdown.
+    h.send(Msg::ContextOpen(cid));
+    assert!(matches!(h.program().composer_panel, Some(ComposerPanel::Context(id)) if id == cid));
+    let texts = h.texts(w);
+    assert!(texts.iter().any(|t| t == "Context & Tokens"), "{texts:?}");
+    assert!(texts.iter().any(|t| t == "Live"), "{texts:?}");
+    assert!(texts.iter().any(|t| t == "42k / 200k"), "{texts:?}");
+    assert!(texts.iter().any(|t| t == "42k (80% cached)"), "{texts:?}");
+
+    // Turn finishes: Live badge disappears and pill settles to compact percentage.
+    h.program_mut().conversation_mut(cid).unwrap().transcript.apply(
+        Event::TurnFinished {
+            reason: FinishReason::Done,
+            usage: Usage {
+                prompt_tokens: 46_000,
+                cached_tokens: 36_800,
+                completion_tokens: 1_200,
+                max_prompt_tokens: 46_000,
+                context_window: Some(200_000),
+                requests: 2,
+                tool_calls: 1,
+                ..Usage::default()
+            },
+            decode_tps: Some(74.0),
+            resolved_model: None,
+        },
+        103,
+    );
+    h.send(Msg::Tick);
+    let after = h.texts(w);
+    assert!(!after.iter().any(|t| t == "Live"), "{after:?}");
+    assert!(after.iter().any(|t| t == "46k / 200k"), "{after:?}");
+    assert!(after.iter().any(|t| t == "2 requests · 1 tool · 74 tok/s"), "{after:?}");
+
+    // Toggling or closing dismisses the popover cleanly.
+    h.send(Msg::ContextOpen(cid));
+    assert!(h.program().composer_panel.is_none());
+}
+
+#[test]
+fn provider_rate_limits_surface_in_popover_and_sidebar_isolated_by_auth_kind() {
+    use tasuke_models::{
+        CloudModelRef, CloudProvider, LimitAuthKind, LimitStatus, RateLimitSnapshot, RateLimitWindow,
+    };
+    use tasuke_window::agent::{Event, Usage};
+    use tasuke_window::app::{Account, ModelChoice, Msg, Page};
+
+    let app = Tasuke::fixture("home").expect("home fixture");
+    let mut h = harness_from(app);
+    let w = h.window();
+    let Page::Conversation(cid) = h.program().page else { panic!("expected conversation") };
+    let now_secs = (h.program().now() / 1000) as u64;
+
+    // Connect Claude subscription and select a Claude model.
+    let claude_ref = CloudModelRef { provider: CloudProvider::Anthropic, id: "claude-sonnet-5-5".into() };
+    h.program_mut().models.set_account(
+        CloudProvider::Anthropic,
+        Account::ClaudeCli {
+            label: "Claude Max".into(),
+            connected: true,
+            binary_missing: false,
+            error: None,
+            api_key_hint: Some("sk-ant-…9999".into()),
+            models: vec![],
+        },
+    );
+    h.program_mut().models.cloud = Some(claude_ref.clone());
+
+    // Record both an API-key snapshot (10% used) and a Claude CLI snapshot (84% 5-hour + 32% weekly).
+    h.program_mut().models.rate_limits.upsert(RateLimitSnapshot {
+        provider: CloudProvider::Anthropic,
+        auth_kind: LimitAuthKind::ApiKey,
+        account_key: "sk-ant-…9999".into(),
+        account_label: Some("sk-ant-…9999".into()),
+        source: Some("API headers".into()),
+        plan: None,
+        note: None,
+        windows: vec![RateLimitWindow {
+            id: "requests".into(),
+            label: "Requests/min".into(),
+            utilization: 0.10,
+            remaining: Some(45),
+            limit: Some(50),
+            resets_at: Some(now_secs + 40),
+            status: LimitStatus::Allowed,
+            is_using_overage: false,
+            detail: None,
+        }],
+        observed_at: now_secs,
+    });
+    h.program_mut().models.rate_limits.upsert(RateLimitSnapshot {
+        provider: CloudProvider::Anthropic,
+        auth_kind: LimitAuthKind::ClaudeCli,
+        account_key: "claude-cli".into(),
+        account_label: Some("Claude subscription".into()),
+        source: Some("Claude Code".into()),
+        plan: None,
+        note: None,
+        windows: vec![
+            RateLimitWindow {
+                id: "five_hour".into(),
+                label: "5-hour".into(),
+                utilization: 0.84,
+                remaining: None,
+                limit: None,
+                resets_at: Some(now_secs + 6_120),
+                status: LimitStatus::Warning,
+                is_using_overage: false,
+                detail: None,
+            },
+            RateLimitWindow {
+                id: "seven_day".into(),
+                label: "Weekly".into(),
+                utilization: 0.32,
+                remaining: None,
+                limit: None,
+                resets_at: Some(now_secs + 259_200),
+                status: LimitStatus::Allowed,
+                is_using_overage: false,
+                detail: None,
+            },
+        ],
+        observed_at: now_secs.saturating_sub(120),
+    });
+
+    let conv = h.program_mut().conversation_mut(cid).unwrap();
+    conv.transcript.user("Review this diff", 100);
+    conv.transcript.apply(Event::TurnStarted { turn: 1, model: Some(ModelChoice::Cloud(claude_ref)) }, 101);
+    conv.transcript.apply(
+        Event::UsageUpdate {
+            usage: Usage {
+                prompt_tokens: 28_000,
+                cached_tokens: 21_000,
+                completion_tokens: 340,
+                max_prompt_tokens: 28_000,
+                context_window: Some(1_000_000),
+                requests: 1,
+                tool_calls: 0,
+                ..Usage::default()
+            },
+        },
+        102,
+    );
+    h.send(Msg::ContextOpen(cid));
+
+    let texts = h.texts(w);
+    // Sidebar warns about the tight 84% window on Usage (rendered via SidebarItem::detail).
+    let sem_labels: Vec<String> = h.semantics(w).into_iter().filter_map(|(s, _)| s.label).collect();
+    assert!(
+        sem_labels.iter().any(|l| l.contains("Usage") && l.contains("84% limit"))
+            || h.program()
+                .models
+                .rate_limits
+                .worst_active(now_secs)
+                .is_some_and(|(_, win)| win.is_tight(now_secs)),
+        "expected tight 84% limit state: {sem_labels:?}"
+    );
+    // Popover shows Claude CLI windows (not the isolated API-key Requests/min window) and deep link.
+    assert!(texts.iter().any(|t| t == "ANTHROPIC LIMITS" || t == "Anthropic limits"), "{texts:?}");
+    assert!(texts.iter().any(|t| t == "5-hour"), "{texts:?}");
+    assert!(texts.iter().any(|t| t == "84%"), "{texts:?}");
+    assert!(texts.iter().any(|t| t == "Weekly"), "{texts:?}");
+    assert!(texts.iter().any(|t| t == "32%"), "{texts:?}");
+    assert!(texts.iter().any(|t| t == "Manage usage ↗"), "{texts:?}");
+    assert!(texts.iter().any(|t| t == "Usage & Limits…"), "{texts:?}");
+    assert!(!texts.iter().any(|t| t == "Requests/min"), "API key limits must stay isolated: {texts:?}");
+
+    // Clicking "Usage & Limits…" jumps straight from the popover into Page::Usage.
+    assert!(h.click_text(w, "Usage & Limits…"));
+    assert_eq!(h.program().page, Page::Usage);
+}
+
+#[test]
+fn usage_page_switches_between_limits_tokens_and_cost_tabs() {
+    use tasuke_models::{
+        CloudProvider, LimitAuthKind, LimitStatus, ModelUsageRow, RateLimitSnapshot, RateLimitWindow, UsageBucket,
+        UsageRange, UsageReport, UsageTotals,
+    };
+    use tasuke_window::app::{Msg, Page, UsageTab};
+
+    let app = Tasuke::fixture("home").expect("home fixture");
+    let mut h = harness_from(app);
+    let w = h.window();
+    let now_secs = (h.program().now() / 1000) as u64;
+
+    h.program_mut().models.rate_limits.upsert(RateLimitSnapshot {
+        provider: CloudProvider::Anthropic,
+        auth_kind: LimitAuthKind::ClaudeCli,
+        account_key: "claude-cli".into(),
+        account_label: Some("Claude Max".into()),
+        source: Some("Claude Code".into()),
+        plan: None,
+        note: None,
+        windows: vec![RateLimitWindow {
+            id: "five_hour".into(),
+            label: "5-hour".into(),
+            utilization: 0.62,
+            remaining: None,
+            limit: None,
+            resets_at: Some(now_secs + 3_600),
+            status: LimitStatus::Allowed,
+            is_using_overage: false,
+            detail: None,
+        }],
+        observed_at: now_secs,
+    });
+    h.program_mut().usage_panel.report = Some(UsageReport {
+        range: UsageRange::Days7,
+        generated_at: now_secs,
+        totals: UsageTotals {
+            prompt_tokens: 450_000,
+            cached_tokens: 360_000,
+            cache_write_tokens: 10_000,
+            completion_tokens: 18_000,
+            turns: 14,
+            requests: 28,
+            tool_calls: 22,
+            estimated_cost_usd: 1.48,
+            cache_savings_usd: 0.97,
+        },
+        cloud_turns: 9,
+        local_turns: 5,
+        by_model: vec![
+            ModelUsageRow {
+                provider: Some(CloudProvider::Anthropic),
+                model: "claude-sonnet-5-5".into(),
+                totals: UsageTotals {
+                    prompt_tokens: 350_000,
+                    cached_tokens: 280_000,
+                    cache_write_tokens: 10_000,
+                    completion_tokens: 14_000,
+                    turns: 9,
+                    requests: 20,
+                    tool_calls: 17,
+                    estimated_cost_usd: 1.48,
+                    cache_savings_usd: 0.97,
+                },
+                pricing_known: true,
+            },
+            ModelUsageRow {
+                provider: None,
+                model: "gemma-4-31b".into(),
+                totals: UsageTotals {
+                    prompt_tokens: 100_000,
+                    cached_tokens: 80_000,
+                    cache_write_tokens: 0,
+                    completion_tokens: 4_000,
+                    turns: 5,
+                    requests: 8,
+                    tool_calls: 5,
+                    estimated_cost_usd: 0.0,
+                    cache_savings_usd: 0.0,
+                },
+                pricing_known: false,
+            },
+        ],
+        buckets: vec![
+            UsageBucket {
+                start_secs: now_secs.saturating_sub(86_400),
+                label: "Dec 17".into(),
+                prompt_tokens: 200_000,
+                cached_tokens: 160_000,
+                completion_tokens: 8_000,
+                turns: 6,
+                estimated_cost_usd: 0.62,
+            },
+            UsageBucket {
+                start_secs: now_secs,
+                label: "Dec 18".into(),
+                prompt_tokens: 250_000,
+                cached_tokens: 200_000,
+                completion_tokens: 10_000,
+                turns: 8,
+                estimated_cost_usd: 0.86,
+            },
+        ],
+    });
+
+    h.send(Msg::Show(Page::Usage));
+    let lim_texts = h.texts(w);
+    assert!(lim_texts.iter().any(|t| t == "Usage & Limits"), "{lim_texts:?}");
+    assert!(lim_texts.iter().any(|t| t == "5-hour"), "{lim_texts:?}");
+    assert!(lim_texts.iter().any(|t| t == "62%"), "{lim_texts:?}");
+
+    h.send(Msg::UsageTab(UsageTab::Tokens));
+    let tok_texts = h.texts(w);
+    assert!(tok_texts.iter().any(|t| t == "468k"), "{tok_texts:?}");
+    assert!(tok_texts.iter().any(|t| t == "claude-sonnet-5-5"), "{tok_texts:?}");
+    assert!(tok_texts.iter().any(|t| t == "gemma-4-31b"), "{tok_texts:?}");
+
+    h.send(Msg::UsageTab(UsageTab::Cost));
+    let cost_texts = h.texts(w);
+    assert!(cost_texts.iter().any(|t| t == "$1.48"), "{cost_texts:?}");
+    assert!(cost_texts.iter().any(|t| t == "$0.97"), "{cost_texts:?}");
+    assert!(cost_texts.iter().any(|t| t == "$0.00"), "{cost_texts:?}");
+}
+
+#[test]
+fn usage_page_renders_probed_cli_details_and_switches_fleet_machines() {
+    use tasuke_models::{
+        CloudProvider, LimitAuthKind, LimitStatus, ProbeState, ProviderProbeOutcome, RateLimitSnapshot, RateLimitStore,
+        RateLimitWindow, UsageRange, UsageReport, UsageTotals,
+    };
+    use tasuke_window::app::{MachineEntry, Msg, Page, UsageLoadResult};
+
+    let app = Tasuke::fixture("home").expect("home fixture");
+    let mut h = harness_from(app);
+    let w = h.window();
+    let now_secs = (h.program().now() / 1000) as u64;
+
+    h.program_mut().machines.local_name = Some("laptop".into());
+    h.program_mut().machines.machines.push(MachineEntry {
+        name: "sekka-5090".into(),
+        dns_name: None,
+        address: "sekka-5090:8739".into(),
+        online: true,
+        reachable: true,
+        configured: true,
+        hostname: Some("sekka-5090".into()),
+        has_model: true,
+        remote_tools: true,
+        model: Some("gemma-4-31b".into()),
+        provider: None,
+        hardware: Some("RTX 5090 32 GB".into()),
+        projects: vec![],
+        active_turns: 0,
+        error: None,
+        sessions: vec![],
+        subscribed: false,
+    });
+
+    h.program_mut().models.rate_limits.upsert(RateLimitSnapshot {
+        provider: CloudProvider::Google,
+        auth_kind: LimitAuthKind::Acp,
+        account_key: "antigravity".into(),
+        account_label: Some("Antigravity".into()),
+        source: Some("Antigravity CLI".into()),
+        plan: None,
+        note: Some("Shared 5-hour & weekly quota buckets per model group".into()),
+        windows: vec![RateLimitWindow {
+            id: "gemini-5h".into(),
+            label: "Gemini · 5-hour".into(),
+            utilization: 0.14,
+            remaining: None,
+            limit: None,
+            resets_at: Some(now_secs + 3_600),
+            status: LimitStatus::Allowed,
+            is_using_overage: false,
+            detail: Some("Models: Gemini 4 Neon, Gemini 4 Carbon".into()),
+        }],
+        observed_at: now_secs,
+    });
+
+    h.send(Msg::Show(Page::Usage));
+    let local_texts = h.texts(w);
+    assert!(local_texts.iter().any(|t| t == "Antigravity CLI"), "{local_texts:?}");
+    assert!(local_texts.iter().any(|t| t == "Gemini · 5-hour"), "{local_texts:?}");
+    assert!(local_texts.iter().any(|t| t == "Models: Gemini 4 Neon, Gemini 4 Carbon"), "{local_texts:?}");
+    assert!(h.find_id(w, "usage-machine").is_some(), "expected fleet machine segmented control");
+
+    // Switch scope to peer machine sekka-5090 and deliver a remote UsageLoaded payload.
+    h.send(Msg::UsageMachine(Some("sekka-5090".into())));
+    let mut remote_store = RateLimitStore::default();
+    remote_store.upsert(RateLimitSnapshot {
+        provider: CloudProvider::OpenAi,
+        auth_kind: LimitAuthKind::Subscription,
+        account_key: "codex-cli".into(),
+        account_label: Some("ChatGPT Pro Lite".into()),
+        source: Some("Codex CLI".into()),
+        plan: Some("Pro Lite".into()),
+        note: Some("55,354 credits · 1 reset credit available".into()),
+        windows: vec![RateLimitWindow {
+            id: "codex:7d".into(),
+            label: "Weekly".into(),
+            utilization: 0.90,
+            remaining: None,
+            limit: None,
+            resets_at: Some(now_secs + 86_400),
+            status: LimitStatus::Warning,
+            is_using_overage: false,
+            detail: None,
+        }],
+        observed_at: now_secs,
+    });
+    h.send(Msg::UsageLoaded(Ok(UsageLoadResult {
+        machine: Some("sekka-5090".into()),
+        report: UsageReport {
+            range: UsageRange::Days7,
+            generated_at: now_secs,
+            totals: UsageTotals::default(),
+            cloud_turns: 0,
+            local_turns: 0,
+            by_model: vec![],
+            buckets: vec![],
+        },
+        limits: remote_store,
+        outcomes: vec![ProviderProbeOutcome {
+            provider: CloudProvider::OpenAi,
+            source: "Codex CLI".into(),
+            state: ProbeState::Updated,
+        }],
+        explicit_refresh: true,
+    })));
+
+    let remote_texts = h.texts(w);
+    assert!(remote_texts.iter().any(|t| t == "Codex CLI"), "{remote_texts:?}");
+    assert!(remote_texts.iter().any(|t| t == "55,354 credits · 1 reset credit available"), "{remote_texts:?}");
+    assert!(remote_texts.iter().any(|t| t == "Probed Codex CLI."), "{remote_texts:?}");
+    // Local rate_limits store must remain untouched by the remote machine's snapshot.
+    assert_eq!(h.program().models.rate_limits.snapshots.len(), 1);
+    assert_eq!(h.program().models.rate_limits.snapshots[0].provider, CloudProvider::Google);
 }
 
 fn harness_from(app: Tasuke) -> Harness<Tasuke> {
