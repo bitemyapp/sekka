@@ -204,6 +204,12 @@ pub(crate) fn environment_block(options: &Options) -> String {
                 .into(),
         );
     }
+    if options.tools.generic.subagents && options.delegation_depth < options.max_delegation_depth {
+        lines.push(
+            "Local agent delegation: enabled (`list_agents`, `delegate_task` to invoke another connected local or cloud model on an isolated subtask; only delegate to another provider when the user asks or a separate specialist review genuinely helps)."
+                .into(),
+        );
+    }
     if let Some(proj) = &options.project {
         lines.push(format!("Project: {proj}"));
     }

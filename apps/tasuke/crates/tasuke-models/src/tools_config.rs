@@ -89,6 +89,9 @@ pub struct GenericToolsConfig {
     /// `machine_write_file`, `machine_edit_file`, `machine_dispatch`, `machine_session`).
     #[serde(default = "yes")]
     pub machines: bool,
+    /// Local cross-model delegation tools (`list_agents`, `delegate_task`).
+    #[serde(default = "yes")]
+    pub subagents: bool,
 }
 
 impl Default for GenericToolsConfig {
@@ -108,6 +111,7 @@ impl Default for GenericToolsConfig {
             screen_vision: true,
             desktop_control: true,
             machines: true,
+            subagents: true,
         }
     }
 }
@@ -197,6 +201,12 @@ pub const GENERIC_TOOL_SPECS: &[ToolSpec] = &[
         description: "Discover your other Sekka machines, run sandboxed commands or file edits there, and dispatch turns.",
         badge: "Fleet",
     },
+    ToolSpec {
+        id: "subagents",
+        label: "Delegate to other models",
+        description: "Discover connected models and delegate isolated subtasks to another local or cloud model (capped at this chat's permissions).",
+        badge: "Multi-agent",
+    },
 ];
 
 impl GenericToolsConfig {
@@ -216,6 +226,7 @@ impl GenericToolsConfig {
             "screen_vision" => self.screen_vision,
             "desktop_control" => self.desktop_control,
             "machines" => self.machines,
+            "subagents" => self.subagents,
             _ => return None,
         })
     }
@@ -236,6 +247,7 @@ impl GenericToolsConfig {
             "screen_vision" => self.screen_vision = on,
             "desktop_control" => self.desktop_control = on,
             "machines" => self.machines = on,
+            "subagents" => self.subagents = on,
             _ => return false,
         }
         true

@@ -668,6 +668,14 @@ fn ask_tty(call: &ToolCall, needs: &Approval) -> Decision {
                 eprintln!("    {line}");
             }
         }
+        ToolCall::DelegateTask { target, role, task, act, isolation, .. } => {
+            let mode = if *act { "act" } else { "read-only" };
+            let role_str = role.as_deref().unwrap_or("general");
+            eprintln!("  Target: {target} ({role_str}, {mode}, isolation={isolation})");
+            for line in task.lines().take(20) {
+                eprintln!("    {line}");
+            }
+        }
         other => eprintln!("    {}", other.summary()),
     }
     eprintln!("  {reason}");

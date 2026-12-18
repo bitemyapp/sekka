@@ -58,6 +58,7 @@ fn tool_category(t: &Tool) -> WorkCategory {
             | "ui_elements"
             | "list_machines"
             | "machine_session"
+            | "list_agents"
             | "system_usage"
     ) || (t.call.name == "acp_tool"
         && (matches!(acp_kind, "read" | "search" | "fetch") || (t.looks && acp_kind != "execute")))
@@ -65,7 +66,10 @@ fn tool_category(t: &Tool) -> WorkCategory {
         return WorkCategory::Read;
     }
     if matches!(t.described.kind, Kind::Command | Kind::RootCommand)
-        || matches!(t.call.name.as_str(), "run_command" | "run_as_root" | "machine_run" | "machine_dispatch")
+        || matches!(
+            t.call.name.as_str(),
+            "run_command" | "run_as_root" | "machine_run" | "machine_dispatch" | "delegate_task"
+        )
         || (t.call.name == "acp_tool" && acp_kind == "execute")
     {
         return WorkCategory::Command;

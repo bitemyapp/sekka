@@ -121,8 +121,17 @@ impl Session {
 
     /// A new, empty conversation optionally attached to a project slug.
     pub fn create_in_project(dir: &DataDir, project: Option<&str>) -> io::Result<Session> {
-        let sessions = dir.sessions();
-        std::fs::create_dir_all(&sessions)?;
+        Self::create_in_dir(&dir.sessions(), project)
+    }
+
+    /// A persisted child session for local `delegate_task` runs, kept under
+    /// `sessions/delegated/` so it never clutters [`Session::list`].
+    pub(crate) fn create_delegated(dir: &DataDir, project: Option<&str>) -> io::Result<Session> {
+        Self::create_in_dir(&dir.sessions().join("delegated"), project)
+    }
+
+    fn create_in_dir(sessions: &Path, project: Option<&str>) -> io::Result<Session> {
+        std::fs::create_dir_all(sessions)?;
         let created = Timestamp::now();
         let id = SessionId::generate(created);
         let path = sessions.join(format!("{id}.jsonl"));
@@ -1225,6 +1234,13 @@ mod tests {
         // Full handoff for a fresh ACP session sees both turns 1 and 2.
         let full = s.handoff_transcript_between(TurnNumber(0), TurnNumber(3), HANDOFF_MAX_CHARS).unwrap();
         assert!(full.contains("Check cargo.toml") && full.contains("Switch target to x86_64"), "{full}");
+
+        // Delegated child session stays out of Session::list.
+        let child = Session::create_delegated(&dir, None).unwrap();
+        let listed = Session::list(&dir).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id(), s.id());
+        assert!(child.path().exists());
 
         std::fs::remove_dir_all(dir.path()).unwrap();
     }

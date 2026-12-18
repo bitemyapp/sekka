@@ -496,6 +496,15 @@ impl ToolCall {
                 };
                 d(Icon::LayoutList, "Inspecting", "Inspected", target, false)
             }
+            "list_agents" => {
+                d(Icon::Cloud, "Listing available models", "Listed available models", String::new(), false)
+            }
+            "delegate_task" => {
+                let target = self.arg("target").unwrap_or("model");
+                let task = self.arg("task").unwrap_or("");
+                let label = if task.is_empty() { target.to_owned() } else { format!("{target}: {task}") };
+                Described { kind: Kind::Command, ..d(Icon::Cloud, "Delegating to", "Delegated to", label, false) }
+            }
             // A call the agent couldn't read: the tool it named.
             "invalid" => {
                 d(Icon::CircleAlert, "Trying", "Couldn’t use", self.arg("name").unwrap_or("a tool").to_owned(), true)
@@ -530,6 +539,7 @@ impl ToolCall {
                 | "machine_run"
                 | "machine_read_file"
                 | "machine_session"
+                | "list_agents"
         )
     }
 }
@@ -559,6 +569,11 @@ fn clean_acp_detail(tool_name: Option<&str>, raw_detail: &str) -> String {
             let machine = pick(&["machine"]).unwrap_or("peer");
             let arg = pick(&["command", "path", "request", "session_id", "toolSummary"]).unwrap_or("");
             return if arg.is_empty() { format!("[{machine}]") } else { format!("[{machine}] {arg}") };
+        }
+        if tool_name == Some("delegate_task") {
+            let target = pick(&["target"]).unwrap_or("model");
+            let task = pick(&["task", "toolSummary"]).unwrap_or("");
+            return if task.is_empty() { target.to_owned() } else { format!("{target}: {task}") };
         }
         if tool_name == Some("update_state")
             && let (Some(s), Some(k)) = (pick(&["scope"]), pick(&["key"]))
@@ -634,6 +649,10 @@ fn describe_acp(raw_title: &str, kind: &str, raw_detail: &str) -> Described {
             "machine_edit_file" => make(Icon::Pencil, "Changing", "Changed", clean, true, Kind::Other),
             "machine_dispatch" => make(Icon::Cloud, "Dispatching to", "Dispatched to", clean, false, Kind::Command),
             "machine_session" => make(Icon::LayoutList, "Inspecting", "Inspected", clean, false, Kind::Other),
+            "list_agents" => {
+                make(Icon::Cloud, "Listing available models", "Listed available models", String::new(), false, Kind::Other)
+            }
+            "delegate_task" => make(Icon::Cloud, "Delegating to", "Delegated to", clean, false, Kind::Command),
             other => make(
                 Icon::Wrench,
                 "Using",
@@ -699,6 +718,7 @@ fn acp_is_looks_only(args: &Value) -> bool {
                 | "list_machines"
                 | "machine_read_file"
                 | "machine_session"
+                | "list_agents"
         ) {
             return true;
         }

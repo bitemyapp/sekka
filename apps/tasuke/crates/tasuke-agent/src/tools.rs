@@ -398,6 +398,28 @@ pub(crate) fn schemas(o: &Options, screen: (u32, u32)) -> Vec<Value> {
             &["machine"],
         ));
     }
+    if g.subagents && o.delegation_depth < o.max_delegation_depth {
+        t.push(function(
+            "list_agents",
+            "List connected local and cloud models available for `delegate_task`, along with this turn's permission ceiling.",
+            json!({}),
+            &[],
+        ));
+        t.push(function(
+            "delegate_task",
+            "Delegate a self-contained subtask to another connected local or cloud model (`anthropic/<id>`, `openai/<id>`, `google/<id>`, or `local/<id>`). The child receives only `task` (no parent history) and is capped at this chat's permissions. Only call another provider/model when the user asks or a distinct specialist review genuinely helps.",
+            json!({
+                "target": {"type": "string", "description": "Model target such as `anthropic/claude-opus-5-5`, `google/gemini-4-neon-high`, `openai/gpt-6.2-sol`, or `local/<id>`. Call `list_agents` first if unsure."},
+                "task": {"type": "string", "description": "Self-contained instructions and any necessary context for the child agent."},
+                "role": {"type": "string", "enum": ["implementation", "research", "review", "test", "general"], "description": "Optional role hint."},
+                "act": {"type": "boolean", "description": "Allow non-destructive file edits/commands in the child (default false; never allowed when this chat's Act is off)."},
+                "effort": {"type": "string", "enum": ["low", "medium", "high", "max"], "description": "Optional thinking/reasoning effort override."},
+                "isolation": {"type": "string", "enum": ["shared", "worktree"], "description": "`shared` (default): parent directory. `worktree`: detached temporary git worktree off HEAD."},
+                "timeout_seconds": {"type": "integer", "description": "Wall-clock timeout in seconds (default 180, range 10..600)."},
+            }),
+            &["target", "task"],
+        ));
+    }
     t
 }
 
@@ -890,6 +912,21 @@ pub(crate) fn parse(name: &str, arguments: &str, offered: &[String], desktop: &D
                 let session_id = text_arg(&args, "session_id").map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
                 ToolCall::MachineSession { machine, session_id }
             }
+            "list_agents" => ToolCall::ListAgents,
+            "delegate_task" => {
+                let target = need_non_empty("target")?.trim().to_owned();
+                let task = need_non_empty("task")?;
+                let role = text_arg(&args, "role").map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+                let act = args.get("act").and_then(Value::as_bool).unwrap_or(false);
+                let effort = text_arg(&args, "effort").map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+                let isolation = text_arg(&args, "isolation")
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "shared".to_owned());
+                let timeout_seconds =
+                    number_arg(&args, "timeout_seconds").map_or(180, |t| (t.round() as u32).clamp(10, 600));
+                ToolCall::DelegateTask { target, task, role, act, effort, isolation, timeout_seconds }
+            }
             other => return Err(format!("{other} isn't a tool Tasuke knows")),
         })
     })();
@@ -1130,6 +1167,29 @@ pub(crate) fn approval(call: &ToolCall, o: &Options, desktop_asked: bool) -> App
                 Approval::None
             }
         }
+        ToolCall::ListAgents => {
+            if !g.subagents {
+                tool_off("Delegate to other models")
+            } else if o.delegation_depth >= o.max_delegation_depth {
+                Approval::Refused { reason: "Delegated child agents cannot spawn further subagents.".into() }
+            } else {
+                Approval::None
+            }
+        }
+        ToolCall::DelegateTask { target, act, .. } => {
+            if !g.subagents {
+                tool_off("Delegate to other models")
+            } else if o.delegation_depth >= o.max_delegation_depth {
+                Approval::Refused { reason: "Delegated child agents cannot spawn further subagents.".into() }
+            } else if *act && !o.act {
+                act_off()
+            } else if (*act || crate::delegate::is_cross_provider(o, target)) && !auto_edits {
+                let mode_desc = if *act { "with Act on" } else { "(read-only)" };
+                Approval::Ask { reason: format!("Delegate subtask to {target} {mode_desc}.") }
+            } else {
+                Approval::None
+            }
+        }
         _ => Approval::None,
     }
 }
@@ -1228,7 +1288,7 @@ pub(crate) struct Outcome {
 }
 
 impl Outcome {
-    fn text(output: ToolOutput) -> Outcome {
+    pub(crate) fn text(output: ToolOutput) -> Outcome {
         let for_model = match output.status {
             ToolStatus::Failed => format!("Error: {}", output.text),
             // Said outright, or a model may report a fix that never ran.
@@ -1488,6 +1548,20 @@ pub(crate) fn execute(
         }
         ToolCall::MachineSession { machine, session_id } => {
             execute_machine_session(o, machine, session_id.as_deref())
+        }
+        ToolCall::ListAgents => crate::delegate::execute_list_agents(o),
+        ToolCall::DelegateTask { target, task, role, act, effort, isolation, timeout_seconds } => {
+            crate::delegate::execute_delegate_task(
+                o,
+                target,
+                task,
+                role.as_deref(),
+                *act,
+                effort.as_deref(),
+                isolation,
+                *timeout_seconds,
+                cancel,
+            )
         }
         call if remote_tool_spec(call).is_some() => execute_remote_tool_direct(o, call),
         ToolCall::Invalid { error, .. } => Outcome::text(ToolOutput::failed(error.clone())),

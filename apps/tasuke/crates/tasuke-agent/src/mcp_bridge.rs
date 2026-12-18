@@ -58,6 +58,8 @@ pub const BRIDGED_TOOL_NAMES: &[&str] = &[
     "machine_edit_file",
     "machine_dispatch",
     "machine_session",
+    "list_agents",
+    "delegate_task",
 ];
 
 /// Locate the `tasuke` CLI executable used to run `tasuke mcp-serve`.
@@ -129,6 +131,14 @@ fn mcp_serve_command_and_args(options: &Options) -> Option<(PathBuf, Vec<String>
     if let Some(sess) = options.session.as_ref() {
         args.push("--session".to_owned());
         args.push(sess.as_str().to_owned());
+    }
+    if let Some(cwd) = options.working_dir.as_ref() {
+        args.push("--working-dir".to_owned());
+        args.push(cwd.display().to_string());
+    }
+    if options.delegation_depth > 0 {
+        args.push("--delegation-depth".to_owned());
+        args.push(options.delegation_depth.to_string());
     }
     Some((bin, args))
 }
@@ -327,6 +337,10 @@ fn execute_mcp_tool_call(params: &Value, options: &Options, desktop: &mut Deskto
     match tools::approval(&call, options, false) {
         Approval::None => {}
         Approval::Refused { reason } => return mcp_error(reason),
+        // Wrapped CLIs (Claude Code / Antigravity ACP) already gate non-read-only MCP calls
+        // like `delegate_task` through their host permission prompts (`can_use_tool` /
+        // `session/request_permission` -> Tasuke approval cards) before calling mcp-serve.
+        Approval::Ask { .. } if matches!(call, crate::event::ToolCall::DelegateTask { .. }) => {}
         Approval::Ask { reason } | Approval::AskRoot { reason } => {
             return mcp_error(format!("Blocked by Tasuke policy over MCP (requires interactive approval): {reason}"));
         }
@@ -699,10 +713,17 @@ mod tests {
         opts.tools.generic.clipboard = false;
         opts.tools.generic.screen_vision = false;
         opts.tools.generic.machines = false;
+        opts.tools.generic.subagents = false;
         let (empty_str, empty_active) = claude_mcp_config_json(&opts);
         assert!(!empty_active);
         let ev: Value = serde_json::from_str(&empty_str).unwrap();
         assert_eq!(ev, json!({"mcpServers": {}}));
+
+        // Re-enable subagents alone, then verify delegation_depth >= max_delegation_depth hides them.
+        opts.tools.generic.subagents = true;
+        assert!(!bridged_mcp_tools(&opts).is_empty());
+        opts.delegation_depth = 1;
+        assert!(bridged_mcp_tools(&opts).is_empty());
 
         match prev {
             Some(p) => unsafe { std::env::set_var("TASUKE_MCP_BIN", p) },

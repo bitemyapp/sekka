@@ -377,6 +377,23 @@ pub enum ToolCall {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         session_id: Option<String>,
     },
+    /// Discover connected local and cloud models available for local delegation.
+    ListAgents,
+    /// Delegate an isolated subtask to another connected local or cloud model.
+    DelegateTask {
+        target: String,
+        task: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        role: Option<String>,
+        #[serde(default)]
+        act: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        effort: Option<String>,
+        #[serde(default = "default_delegate_isolation")]
+        isolation: String,
+        #[serde(default = "default_delegate_timeout")]
+        timeout_seconds: u32,
+    },
     /// A call that can't run as written: an unknown tool, or arguments that
     /// don't fit its schema. The model is told why.
     Invalid {
@@ -434,6 +451,8 @@ impl ToolCall {
             ToolCall::MachineEditFile { .. } => "machine_edit_file",
             ToolCall::MachineDispatch { .. } => "machine_dispatch",
             ToolCall::MachineSession { .. } => "machine_session",
+            ToolCall::ListAgents => "list_agents",
+            ToolCall::DelegateTask { .. } => "delegate_task",
             ToolCall::Invalid { name, .. } => name,
         }
     }
@@ -522,6 +541,10 @@ impl ToolCall {
             ToolCall::MachineSession { machine, session_id: Some(sid) } => {
                 format!("[{machine}] Read session {}", first_line(sid))
             }
+            ToolCall::ListAgents => "List available models for delegation".into(),
+            ToolCall::DelegateTask { target, task, .. } => {
+                format!("Delegate to {target}: {}", first_line(task))
+            }
             ToolCall::Invalid { name, .. } => format!("{name} (not understood)"),
         }
     }
@@ -550,6 +573,14 @@ fn default_recall_limit() -> u32 {
 
 fn default_dispatch_wait() -> u32 {
     120
+}
+
+fn default_delegate_isolation() -> String {
+    "shared".to_owned()
+}
+
+fn default_delegate_timeout() -> u32 {
+    180
 }
 
 fn first_line(s: &str) -> String {

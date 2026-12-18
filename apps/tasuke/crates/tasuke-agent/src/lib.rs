@@ -26,6 +26,7 @@ pub mod bench;
 pub mod chat;
 mod claude_cli;
 mod context;
+mod delegate;
 mod desktop;
 mod event;
 mod exec;

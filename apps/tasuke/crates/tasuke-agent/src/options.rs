@@ -269,6 +269,11 @@ pub struct Options {
     /// Optional fleet bridge for discovering peer Sekka machines, running
     /// sandboxed remote tools, and dispatching autonomous turns.
     pub fleet: Option<Arc<dyn crate::fleet_bridge::FleetBridge>>,
+    /// Nesting depth of local cross-model delegation (`0` = top-level turn).
+    pub delegation_depth: u8,
+    /// Maximum allowed delegation depth (`1` allows top-level turns to delegate
+    /// to child agents without allowing recursive grandchildren).
+    pub max_delegation_depth: u8,
 }
 
 impl Options {
@@ -320,6 +325,8 @@ impl Options {
             environment_note: None,
             request_timeout: Duration::from_secs(900),
             fleet: None,
+            delegation_depth: 0,
+            max_delegation_depth: 1,
         }
     }
 

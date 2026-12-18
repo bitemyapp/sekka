@@ -19,7 +19,9 @@ usage: tasuke mcp-serve [options]
   --permission-mode MODE    manual|auto|bypass (for bridged fleet tools)
   --fleet                   Enable multi-machine fleet tools over MCP
   --clipboard               Enable read-only clipboard tool
-  --screen-vision           Enable read-only screen sight tools";
+  --screen-vision           Enable read-only screen sight tools
+  --working-dir PATH        Working directory inherited by delegated subtasks
+  --delegation-depth N      Current delegation depth (blocks recursive subagents when >= 1)";
 
 pub fn run(args: &[String]) -> i32 {
     let mut opts = Options::from_config();
@@ -100,6 +102,26 @@ pub fn run(args: &[String]) -> i32 {
                 opts.screen_vision = true;
                 opts.vision = true;
                 i += 1;
+            }
+            "--working-dir" => {
+                let Some(p) = args.get(i + 1) else {
+                    eprintln!("tasuke mcp-serve: --working-dir needs a path");
+                    return 2;
+                };
+                opts.working_dir = Some(PathBuf::from(p));
+                i += 2;
+            }
+            "--delegation-depth" => {
+                let Some(raw) = args.get(i + 1) else {
+                    eprintln!("tasuke mcp-serve: --delegation-depth needs an integer");
+                    return 2;
+                };
+                let Ok(depth) = raw.parse::<u8>() else {
+                    eprintln!("tasuke mcp-serve: invalid delegation depth {raw:?}");
+                    return 2;
+                };
+                opts.delegation_depth = depth;
+                i += 2;
             }
             other => {
                 eprintln!("tasuke mcp-serve: unknown option {other:?}");

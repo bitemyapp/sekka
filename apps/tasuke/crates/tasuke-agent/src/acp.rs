@@ -1404,6 +1404,11 @@ pub(crate) fn build_appended_context(options: &Options, mcp_attached: bool) -> S
                 " Fleet tools (`list_machines`, `machine_run`, `machine_read_file`, `machine_write_file`, `machine_edit_file`, `machine_dispatch`, `machine_session`) are also attached to inspect and act on the person's other Sekka machines.",
             );
         }
+        if options.tools.generic.subagents && options.delegation_depth < options.max_delegation_depth {
+            note.push_str(
+                " Local cross-model delegation tools (`list_agents`, `delegate_task`) are also attached to invoke another connected local or cloud model on an isolated subtask; only delegate across providers when the person asks or a distinct specialist review genuinely helps.",
+            );
+        }
         sections.push(note);
     }
     if let Ok(mem) = Memory::load(&options.data_dir) {
