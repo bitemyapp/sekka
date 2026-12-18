@@ -4,14 +4,14 @@
 
 use aizome_kit::prelude::*;
 use aizome_kit::sidestep_ui::Cursor;
-use aizome_kit::widgets::layout::column as column_of;
+use aizome_kit::widgets::layout::{column as column_of, row as row_of};
 use aizome_kit::{column, row};
 
 use crate::agent::{Decision, Kind, Level};
 use crate::app::{ConvId, Conversation, Msg, Tasuke};
 use crate::approval::Gate;
 use crate::diff;
-use crate::fold::Run;
+use crate::fold::{Run, WorkCategory, WorkFilter, shorten_display};
 use crate::thumb::{self, Thumb};
 use crate::transcript::{Body, Reasoning, Tool, ToolState};
 use crate::widgets::prose::prose;
@@ -150,6 +150,11 @@ fn details(t: &Tool) -> Element<Msg> {
     if t.described.code && t.described.target.contains('\n') {
         parts.push(code_box(&t.described.target));
     }
+    if let Kind::FileChange { diff, .. } = &t.described.kind
+        && !diff.is_empty()
+    {
+        parts.push(diff_box(diff));
+    }
     if let ToolState::Refused { reason } = &t.state {
         parts.push(
             text(format!("Tasuke never runs this: {reason}."))
@@ -179,13 +184,14 @@ fn code_box(s: &str) -> Element<Msg> {
 }
 
 /// One call as one line: its state, what it did, to what.
-fn line(t: &Tool) -> Element<Msg> {
+fn line_with(t: &Tool, roots: &[String]) -> Element<Msg> {
     // A look that exited non-zero still answered: quietly, not in red.
     let answered = t.looks && matches!(t.state, ToolState::Failed { exit: Some(_) });
     let (glyph, role) = if answered { (Icon::Circle, Role::Text3) } else { state_glyph(&t.state) };
     let d = &t.described;
     let verb = verb(&t.state, d.doing, d.done);
-    let target_line = d.target.lines().next().unwrap_or("").to_owned();
+    let raw_line = d.target.lines().next().unwrap_or("");
+    let target_line = shorten_display(raw_line, roots);
     let target: Element<Msg> = if d.code {
         text(target_line).mono().size(12.0).role(Role::Text2).width(Fill).into()
     } else {
@@ -211,20 +217,26 @@ pub fn tool(app: &Tasuke, c: &Conversation, key: u64, t: &Tool) -> Element<Msg> 
     if t.call.name == "screenshot" {
         return screenshot(app, c, key, t);
     }
-    step(c, key, t)
+    let roots = app.project_roots(c.project.as_deref());
+    step_shortened(c, key, t, &roots)
 }
 
 /// A line that opens to its details.
 fn step(c: &Conversation, key: u64, t: &Tool) -> Element<Msg> {
+    step_shortened(c, key, t, &[])
+}
+
+fn step_shortened(c: &Conversation, key: u64, t: &Tool, roots: &[String]) -> Element<Msg> {
     let open = c.open.contains(&key);
-    let head = opener(row![line(t), chevron(open)].spacing(6.0).width(Fill), c.id, key);
+    let head = opener(row![line_with(t, roots), chevron(open)].spacing(6.0).width(Fill), c.id, key);
     if open { column![head, details(t)].width(Fill).into() } else { head }
 }
 
-/// A run of looking: "Looked at 6 things", opening to each.
-pub fn looked(c: &Conversation, run: &Run) -> Element<Msg> {
+/// A collapsible work-log bundle ("Worked · 16 steps") rendered in Minimal Rail style.
+pub fn looked(app: &Tasuke, c: &Conversation, run: &Run) -> Element<Msg> {
     let items = &c.transcript.items;
-    let h = run.headline(items);
+    let roots = app.project_roots(c.project.as_deref());
+    let h = run.headline(items, &roots);
     // Its own key: its first item has one too, and opens by itself.
     let key = run.key | 1 << 63;
     let open = c.open.contains(&key);
@@ -235,44 +247,140 @@ pub fn looked(c: &Conversation, run: &Run) -> Element<Msg> {
     } else {
         (Icon::CircleCheck, Role::Success)
     };
-    let mut words = h.words();
-    if h.failed > 0 && !h.open {
-        words.push_str(&format!(" · {} didn't finish", h.failed));
+    let mut summary = if h.open {
+        h.live_step.clone().unwrap_or_default()
+    } else if !open {
+        h.breakdown()
+    } else {
+        String::new()
+    };
+    if !h.open && h.failed > 0 {
+        let note = if h.failed == 1 { "1 failed".to_owned() } else { format!("{} failed", h.failed) };
+        summary = if summary.is_empty() { note } else { format!("{summary} · {note}") };
     }
-    let line = row![
-        icon(glyph).size(14.0).role(role),
-        text(words).size(12.5).weight(600.0).role(Role::Text2),
-        text(h.summary()).mono().size(11.5).role(Role::Text3).width(Fill),
-        chevron(open),
-    ]
-    .spacing(8.0)
-    .padding([3.0, 0.0])
-    .width(Fill);
-    let head = opener(line, c.id, key);
+    let primary_role = if h.open { Role::Accent } else { Role::Text };
+    let mut head_items: Vec<Element<Msg>> = vec![
+        icon(glyph).size(14.0).role(role).into(),
+        text(h.words()).size(12.5).weight(600.0).role(primary_role).into(),
+    ];
+    if summary.is_empty() {
+        head_items.push(spacer().into());
+    } else {
+        head_items.push(text(summary).mono().size(11.5).role(Role::Text3).width(Fill).into());
+    }
+    if let Some(dur) = h.duration_label() {
+        head_items.push(text(dur).mono().size(11.5).role(Role::Text3).into());
+    }
+    head_items.push(chevron(open));
+
+    let line = row_of(head_items)
+        .align(Align::Center)
+        .spacing(8.0)
+        .padding([3.0, 0.0])
+        .width(Fill);
+    let head: Element<Msg> = if open {
+        container(tap(line, Msg::Toggle(c.id, key)).bleed(4.0))
+            .fill(Tone::Sunk)
+            .padding([2.0, 8.0])
+            .width(Fill)
+            .into()
+    } else {
+        opener(line, c.id, key)
+    };
+
     if !open {
+        if let Some(ed) = &h.edit_summary {
+            let mut strip_items: Vec<Element<Msg>> = vec![
+                icon(Icon::Pencil).size(13.0).role(Role::Accent).into(),
+                text(ed.count_label()).size(12.5).weight(600.0).role(Role::Text).into(),
+                text(ed.files_label()).mono().size(11.5).role(Role::Text3).width(Fill).into(),
+            ];
+            if ed.added > 0 || ed.removed > 0 {
+                strip_items.push(
+                    text(format!("+{}", ed.added)).mono().size(11.5).weight(600.0).role(Role::Success).into(),
+                );
+                strip_items.push(
+                    text(format!("-{}", ed.removed)).mono().size(11.5).weight(600.0).role(Role::Danger).into(),
+                );
+            }
+            strip_items.push(chevron(false));
+            let strip_inner = container(
+                row_of(strip_items).spacing(8.0).align(Align::Center).padding([5.0, 10.0]).width(Fill),
+            )
+            .edges(Edge::Focus, Sides::LEFT)
+            .width(Fill);
+            let strip_box = container(strip_inner).fill(Tone::Chrome).border(Edge::Line).width(Fill);
+            let strip_btn = mouse_area(strip_box)
+                .on_press(Msg::OpenRunFiltered(c.id, key, WorkFilter::Edits))
+                .cursor(Cursor::Pointer)
+                .id(format!("run-edits-{key}"))
+                .width(Fill);
+            return column![head, strip_btn].spacing(6.0).width(Fill).into();
+        }
         return head;
     }
-    let inner: Vec<Element<Msg>> = run
-        .items
-        .iter()
-        .map(|&i| {
-            let item = &items[i];
-            let el = match &item.body {
-                Body::Tool(t) => step(c, item.id, t),
-                Body::Reasoning(r) => reasoning(c, item.id, r),
-                _ => space(0.0),
-            };
-            el.key(item.id)
-        })
-        .collect();
+
+    let cats = h.categories();
+    let active_filter = c.run_filters.get(&key).copied().unwrap_or(WorkFilter::All);
+    let has_matches = |f: WorkFilter| {
+        run.items
+            .iter()
+            .any(|&i| items.get(i).and_then(WorkCategory::of).is_some_and(|cat| f.matches(cat)))
+    };
+    let effective_filter =
+        if active_filter == WorkFilter::All || has_matches(active_filter) { active_filter } else { WorkFilter::All };
+
+    let mut rail_items: Vec<Element<Msg>> = Vec::new();
+    if cats.len() > 2 {
+        let chips: Vec<Element<Msg>> = cats
+            .into_iter()
+            .map(|(filter, count)| {
+                let selected = effective_filter == filter;
+                let (label_role, count_role) =
+                    if selected { (Role::OnSelection, Role::OnSelection) } else { (Role::Text2, Role::Text3) };
+                let chip_row = row![
+                    text(filter.label()).size(11.5).weight(if selected { 600.0 } else { 500.0 }).role(label_role),
+                    text(count.to_string()).mono().size(11.0).role(count_role),
+                ]
+                .spacing(5.0)
+                .align(Align::Center);
+                let pill = if selected {
+                    container(chip_row).padding([3.0, 8.0]).fill(Tone::Selection)
+                } else {
+                    container(chip_row).padding([3.0, 8.0]).fill(Tone::Surface).border(Edge::Line)
+                };
+                mouse_area(pill)
+                    .on_press(Msg::SetRunFilter(c.id, key, filter))
+                    .cursor(Cursor::Pointer)
+                    .id(format!("run-filter-{key}-{}", filter.slug()))
+                    .into()
+            })
+            .collect();
+        rail_items.push(container(row_of(chips).spacing(6.0)).padding([2.0, 0.0, 4.0, 0.0]).into());
+    }
+
+    for &i in &run.items {
+        let Some(item) = items.get(i) else { continue };
+        let Some(cat) = WorkCategory::of(item) else { continue };
+        if !effective_filter.matches(cat) {
+            continue;
+        }
+        let el = match &item.body {
+            Body::Tool(t) => step_shortened(c, item.id, t, &roots),
+            Body::Reasoning(r) => reasoning(c, item.id, r),
+            _ => space(0.0),
+        };
+        rail_items.push(el.key(item.id));
+    }
+
     column![
         head,
-        container(column_of(inner).spacing(2.0).width(Fill))
+        container(column_of(rail_items).spacing(2.0).width(Fill))
             .edges(Edge::Line2, Sides::LEFT)
-            .padding([2.0, 0.0, 4.0, 14.0])
+            .padding([4.0, 0.0, 4.0, 14.0])
             .width(Fill),
     ]
-    .spacing(2.0)
+    .spacing(4.0)
     .width(Fill)
     .into()
 }

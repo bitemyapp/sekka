@@ -1929,6 +1929,7 @@ struct Opt {
 struct Parsed {
     opts: Vec<Opt>,
     pos: Vec<Arg>,
+    sep: Option<usize>,
 }
 
 impl Parsed {
@@ -1973,6 +1974,7 @@ fn getopt(args: &[Arg], spec: &Spec) -> Result<Parsed, String> {
         }
         if t == "--" {
             done = true;
+            out.sep = Some(out.pos.len());
             continue;
         }
         if let Some(long) = t.strip_prefix("--") {
@@ -4138,14 +4140,18 @@ fn git(args: &[Arg]) -> Result<Vec<Use>, String> {
     }
     let Some(sub) = args.get(i) else { return Err("It has no git command.".into()) };
     let rest = &args[i + 1..];
-    if rest
-        .iter()
-        .any(|a| a.text.starts_with("--output") || a.text.starts_with("--ext-diff") || a.text.starts_with("--exec"))
-    {
+    if rest.iter().any(|a| {
+        a.text.starts_with("--output")
+            || a.text.starts_with("--ext-diff")
+            || a.text.starts_with("--exec")
+            || a.text.starts_with("--textconv")
+    }) {
         return Err("It writes to a file or runs another program.".into());
     }
     match sub.text.as_str() {
-        "status" | "log" | "diff" | "show" | "rev-parse" | "ls-files" | "describe" | "blame" | "shortlog" => {
+        "status" | "log" | "diff" | "show" | "rev-parse" | "ls-files" | "describe" | "blame" | "shortlog"
+        | "ls-tree" | "cat-file" | "merge-base" | "rev-list" | "name-rev" | "diff-tree" | "diff-files"
+        | "diff-index" | "for-each-ref" | "show-ref" | "check-ignore" => {
             let mut paths: Vec<Arg> = Vec::new();
             for a in rest {
                 // A file can hide in an option's value (blame --contents=FILE)
@@ -4161,6 +4167,70 @@ fn git(args: &[Arg]) -> Result<Vec<Use>, String> {
             // git diff compares folders file by file, outside a repository or with --no-index.
             let access = if sub.text == "diff" { Access::Recursive } else { Access::Content };
             out.extend(uses(&paths, access));
+            Ok(out)
+        }
+        "grep" => {
+            let p = getopt(
+                rest,
+                &Spec {
+                    sv: "efmABC",
+                    so: "O",
+                    lv: &[
+                        "regexp",
+                        "file",
+                        "max-count",
+                        "after-context",
+                        "before-context",
+                        "context",
+                        "max-depth",
+                        "threads",
+                        "parent-basename",
+                    ],
+                    lo: &["color", "open-files-in-pager"],
+                    numeric: true,
+                    any: true,
+                    ..NO
+                },
+            )?;
+            if p.has(&["-O", "--open-files-in-pager"]) {
+                return Err("It opens matched files in a pager or editor.".into());
+            }
+            let explicit = p.has(&["-e", "-f", "--regexp", "--file"]);
+            // With `--`, anything before `--` was options/pattern; after `--` is paths
+            // (unless no pattern came before `--` and `-e`/`-f` wasn't given).
+            let raw_paths: Vec<Arg> = if let Some(sep) = p.sep {
+                let after = &p.pos[sep..];
+                if explicit || sep > 0 {
+                    after.to_vec()
+                } else {
+                    after.iter().skip(1).cloned().collect()
+                }
+            } else {
+                p.pos.iter().skip(usize::from(!explicit)).cloned().collect()
+            };
+            let mut paths: Vec<Arg> = Vec::new();
+            for a in raw_paths {
+                if let Some((_, v)) = a.text.split_once(':')
+                    && !v.is_empty()
+                {
+                    paths.push(Arg::literal(v));
+                }
+                paths.push(a);
+            }
+            if paths.is_empty() {
+                for u in &mut out {
+                    u.access = Access::Recursive;
+                }
+            } else {
+                out.extend(uses(&paths, Access::Recursive));
+            }
+            for o in &p.opts {
+                if matches!(o.name.as_str(), "-f" | "--file")
+                    && let Some(v) = &o.value
+                {
+                    out.push(Use { arg: Arg::literal(v), access: Access::Content });
+                }
+            }
             Ok(out)
         }
         "remote" => {
@@ -5661,6 +5731,11 @@ mod tests {
             ("jq '.important' /tmp/x.json", "run"),
             ("git log --format=%H -1", "run"),
             ("git show HEAD:README.md", "run"),
+            ("git -C /home/u/repo grep -nE \"provider_icon|model_label\" -- apps/tasuke/", "run"),
+            ("git ls-tree HEAD", "run"),
+            ("git cat-file -t HEAD", "run"),
+            ("git merge-base main HEAD", "run"),
+            ("git show-ref", "run"),
             ("dmesg -F /var/log/dmesg.txt", "run"),
             ("file -m /etc/magic /etc/hostname", "run"),
         ]);
@@ -5784,6 +5859,9 @@ mod tests {
             ("git -c core.pager=sh log", "ask"),
             ("git diff --output=/tmp/x", "ask"),
             ("git pull", "ask"),
+            ("git grep -O vim foo", "ask"),
+            ("git grep --open-files-in-pager=vim foo", "ask"),
+            ("git grep --textconv foo", "ask"),
             ("journalctl -f", "ask"),
             ("journalctl -fu sshd", "ask"),
             ("journalctl -u sshd --follow", "ask"),
@@ -6392,6 +6470,9 @@ mod tests {
             ("git blame --contents=/home/alice/.config/gh/hosts.yml README.md", "ask"),
             ("git --git-dir=/home/alice/.password-store/.git log -p", "ask"),
             ("git show HEAD:.config/gh/hosts.yml", "ask"),
+            ("git grep -f ~/.ssh/id_ed25519 foo", "ask"),
+            ("git grep --no-index secret ~/.ssh", "ask"),
+            ("git -C ~ grep secret", "ask"),
             ("strings @.config/gh/hosts.yml", "ask"),
             ("file -m .config/gh/hosts.yml /dev/null", "ask"),
             ("file --magic-file=.ssh/id_rsa /dev/null", "ask"),

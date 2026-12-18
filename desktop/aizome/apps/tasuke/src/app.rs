@@ -249,6 +249,8 @@ pub struct Conversation {
     pub sent: u64,
     /// The items and runs opened (by key).
     pub open: HashSet<u64>,
+    /// Active category filter per expanded work-log bundle key.
+    pub run_filters: HashMap<u64, crate::fold::WorkFilter>,
     pub act: bool,
     /// Legacy flag kept in sync with `permission_mode != PermissionMode::Manual` (requires `act`).
     pub auto_approve: bool,
@@ -331,6 +333,7 @@ impl Conversation {
             reading: Reading::default(),
             sent: 0,
             open: HashSet::new(),
+            run_filters: HashMap::new(),
             act,
             auto_approve: effective_mode != PermissionMode::Manual,
             permission_mode: effective_mode,
@@ -1132,6 +1135,10 @@ pub enum Msg {
     Decide(ConvId, String, Decision),
     /// Open or close an item or run of the transcript.
     Toggle(ConvId, u64),
+    /// Filter steps inside an expanded work-log bundle.
+    SetRunFilter(ConvId, u64, crate::fold::WorkFilter),
+    /// Expand a work-log bundle directly to a specific category filter.
+    OpenRunFiltered(ConvId, u64, crate::fold::WorkFilter),
     Read(ConvId, Reading),
     Act(ConvId, bool),
     AutoApprove(ConvId, bool),
@@ -2307,6 +2314,16 @@ impl Tasuke {
             .max()
             .unwrap_or(0);
         p.last_used.max(conv_recent)
+    }
+
+    /// Folder roots configured on `project_id`, used for shortening tool log paths.
+    pub fn project_roots(&self, project_id: Option<&str>) -> Vec<String> {
+        let Some(pid) = project_id else { return Vec::new() };
+        self.projects
+            .iter()
+            .find(|p| p.id == pid)
+            .map(|p| p.paths.iter().map(|pp| pp.path.clone()).collect())
+            .unwrap_or_default()
     }
 
     fn max_project_recency(&self) -> Millis {
@@ -3829,6 +3846,25 @@ impl Tasuke {
                     && !c.open.remove(&key)
                 {
                     c.open.insert(key);
+                }
+            }
+            Msg::SetRunFilter(id, key, filter) => {
+                if let Some(c) = self.conversation_mut(id) {
+                    if filter == crate::fold::WorkFilter::All {
+                        c.run_filters.remove(&key);
+                    } else {
+                        c.run_filters.insert(key, filter);
+                    }
+                }
+            }
+            Msg::OpenRunFiltered(id, key, filter) => {
+                if let Some(c) = self.conversation_mut(id) {
+                    c.open.insert(key);
+                    if filter == crate::fold::WorkFilter::All {
+                        c.run_filters.remove(&key);
+                    } else {
+                        c.run_filters.insert(key, filter);
+                    }
                 }
             }
             Msg::Read(id, r) => {

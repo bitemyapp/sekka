@@ -83,6 +83,8 @@ pub struct Tool {
     pub looks: bool,
     pub state: ToolState,
     pub output: Option<ToolOutput>,
+    pub started: Millis,
+    pub ended: Option<Millis>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -309,13 +311,17 @@ impl Transcript {
                     Approval::Refused { reason } => (None, ToolState::Refused { reason: reason.clone() }),
                 };
                 let described = call.describe();
+                let refused = matches!(state, ToolState::Refused { .. });
                 if let Some(existing) = self.tool_mut(&id) {
                     existing.call = call;
                     existing.described = described;
                     existing.looks = looks;
-                    if gate.is_some() || matches!(state, ToolState::Refused { .. }) {
+                    if gate.is_some() || refused {
                         existing.gate = gate;
                         existing.state = state;
+                    }
+                    if refused && existing.ended.is_none() {
+                        existing.ended = Some(at);
                     }
                     return;
                 }
@@ -327,6 +333,8 @@ impl Transcript {
                     looks,
                     state,
                     output: None,
+                    started: at,
+                    ended: refused.then_some(at),
                 })));
             }
             Event::ToolStarted { id } => {
@@ -361,6 +369,9 @@ impl Transcript {
                         };
                     }
                     t.output = Some(output);
+                    if t.ended.is_none() {
+                        t.ended = Some(at);
+                    }
                 }
             }
             Event::MemoryChanged => self.memory_changed = true,
@@ -406,6 +417,9 @@ impl Transcript {
                 }
                 if matches!(t.state, ToolState::Waiting | ToolState::Running) {
                     t.state = ToolState::Stopped;
+                    if t.ended.is_none() {
+                        t.ended = Some(at);
+                    }
                 }
             }
         }

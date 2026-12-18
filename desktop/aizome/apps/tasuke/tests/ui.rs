@@ -279,7 +279,7 @@ fn a_check_up_looks_at_a_dozen_things_and_reports_problems_first() {
     assert!(c.turn.is_none());
     assert!(c.transcript.pending_approval().is_none(), "a check-up only looks");
     let texts = h.texts(w);
-    assert!(texts.iter().any(|t| t.starts_with("Looked at 11 things")), "{texts:?}");
+    assert!(texts.iter().any(|t| t.starts_with("Worked · 12 steps")), "{texts:?}");
     let Some(Body::Answer(a)) = c.transcript.items.last().map(|i| &i.body) else { panic!() };
     let lines: Vec<&str> = a.text.lines().filter(|l| !l.is_empty()).collect();
     assert_eq!(lines[0], "Two things need attention.");
@@ -1440,7 +1440,7 @@ fn opening_a_run_of_looks_leaves_each_look_shut() {
     let w = h.window();
     let id = current(&h);
     let texts = h.texts(w);
-    let line = texts.iter().find(|t| t.starts_with("Looked at 11 things")).expect("a run of looks");
+    let line = texts.iter().find(|t| t.starts_with("Worked · 12 steps")).expect("a work-log bundle");
     assert!(h.click_text(w, line));
     assert!(h.texts(w).len() > texts.len());
     let c = h.program().conversation(id).unwrap();
@@ -2322,6 +2322,114 @@ fn working_section_stays_ordered_newest_to_oldest_while_streaming() {
     assert_eq!(h3.program().conversation(id).unwrap().turn_started, started);
     h3.advance(Duration::from_secs(20));
     assert_eq!(h3.program().conversation(id).unwrap().turn_started, None);
+}
+
+#[test]
+fn work_bundle_filters_steps_by_category_and_edit_strip_opens_edits_filter() {
+    use serde_json::json;
+    use tasuke_window::agent::{Approval, Event, FinishReason, ToolCall, ToolOutput, Usage};
+    use tasuke_window::fold::{Row, WorkFilter, rows};
+
+    let mut app = Tasuke::fixture("home").unwrap();
+    let id = match app.page {
+        Page::Conversation(id) => id,
+        _ => panic!("expected conversation page"),
+    };
+    {
+        let c = app.conversation_mut(id).unwrap();
+        c.transcript.user("Check and fix sidebar.rs", 1000);
+        c.transcript.apply(Event::TurnStarted { turn: 99, model: None }, 1010);
+        c.transcript.apply(
+            Event::ToolCall {
+                id: "t1".into(),
+                call: ToolCall::new("read_file", json!({ "path": "/home/u/repo/src/ui/sidebar.rs" })),
+                needs: Approval::None,
+            },
+            1020,
+        );
+        c.transcript.apply(Event::ToolOutput { id: "t1".into(), output: ToolOutput { text: "fn sidebar() {}".into(), exit: Some(0), ..Default::default() } }, 1500);
+        c.transcript.apply(Event::ReasoningDelta { text: "Checking symbol usage".into() }, 1600);
+        c.transcript.apply(
+            Event::ToolCall {
+                id: "t2".into(),
+                call: ToolCall::new("run_command", json!({ "command": "git -C /home/u/repo grep -n sidebar" })),
+                needs: Approval::None,
+            },
+            2000,
+        );
+        c.transcript.apply(Event::ToolOutput { id: "t2".into(), output: ToolOutput { text: "src/ui/sidebar.rs:1".into(), exit: Some(0), ..Default::default() } }, 2500);
+        c.transcript.apply(
+            Event::ToolCall {
+                id: "t3".into(),
+                call: ToolCall::new(
+                    "edit_file",
+                    json!({
+                        "path": "/home/u/repo/src/ui/sidebar.rs",
+                        "old": "let old_dot = true;\n",
+                        "new": "let new_dot = true;\n",
+                    }),
+                ),
+                needs: Approval::None,
+            },
+            3000,
+        );
+        c.transcript.apply(Event::ToolOutput { id: "t3".into(), output: ToolOutput { text: "Updated".into(), exit: Some(0), ..Default::default() } }, 4000);
+        c.transcript.apply(
+            Event::TextDelta { text: "Updated `sidebar.rs`.".into() },
+            4200,
+        );
+        c.transcript.apply(
+            Event::TurnFinished {
+                reason: FinishReason::Done,
+                usage: Usage::default(),
+                decode_tps: None,
+                resolved_model: None,
+            },
+            4300,
+        );
+    }
+
+    let bundle_key = rows(&app.conversation(id).unwrap().transcript.items)
+        .into_iter()
+        .find_map(|r| match r {
+            Row::Looked(run) if run.items.len() == 4 => Some(run.key | (1 << 63)),
+            _ => None,
+        })
+        .expect("4-step work bundle");
+
+    let mut h = harness_from(app);
+    let w = h.window();
+    let texts = h.texts(w);
+    assert!(texts.iter().any(|t| t == "Worked · 4 steps"), "{texts:?}");
+    assert!(texts.iter().any(|t| t == "Edited 1 file"), "{texts:?}");
+
+    // Clicking the compact edit strip opens the bundle pre-filtered to Edits.
+    let strip = h.find_id(w, &format!("run-edits-{bundle_key}")).expect("edit strip");
+    h.click(w, strip.center());
+    let c = h.program().conversation(id).unwrap();
+    assert!(c.open.contains(&bundle_key));
+    assert_eq!(c.run_filters.get(&bundle_key), Some(&WorkFilter::Edits));
+    let edits_texts = h.texts(w);
+    assert!(edits_texts.iter().any(|t| t == "Changed"), "{edits_texts:?}");
+    assert!(!edits_texts.iter().any(|t| t == "Read"), "{edits_texts:?}");
+    assert!(!edits_texts.iter().any(|t| t == "Ran"), "{edits_texts:?}");
+
+    // Clicking the expanded edit step opens its colored diff.
+    assert!(h.click_text(w, "Changed"));
+    let diff_texts = h.texts(w);
+    assert!(diff_texts.iter().any(|t| t.contains("+let new_dot = true;")), "{diff_texts:?}");
+
+    // Clicking the Reads chip filters to read steps; clicking All shows everything.
+    let reads_chip = h.find_id(w, &format!("run-filter-{bundle_key}-reads")).expect("Reads chip");
+    h.click(w, reads_chip.center());
+    let reads_texts = h.texts(w);
+    assert!(reads_texts.iter().any(|t| t == "Read"), "{reads_texts:?}");
+    assert!(!reads_texts.iter().any(|t| t == "Changed"), "{reads_texts:?}");
+
+    let all_chip = h.find_id(w, &format!("run-filter-{bundle_key}-all")).expect("All chip");
+    h.click(w, all_chip.center());
+    let all_texts = h.texts(w);
+    assert!(all_texts.iter().any(|t| t == "Read") && all_texts.iter().any(|t| t == "Ran") && all_texts.iter().any(|t| t == "Changed"), "{all_texts:?}");
 }
 
 fn harness_from(app: Tasuke) -> Harness<Tasuke> {

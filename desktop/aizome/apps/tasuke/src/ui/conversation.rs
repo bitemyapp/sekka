@@ -474,7 +474,7 @@ fn transcript(app: &Tasuke, c: &Conversation) -> Element<Msg> {
             }
             Row::Looked(run) => {
                 let first = &items[run.items[0]].body;
-                (first, cards::looked(c, run), run.key)
+                (first, cards::looked(app, c, run), run.key)
             }
         };
         let g = gap(prev, first);
