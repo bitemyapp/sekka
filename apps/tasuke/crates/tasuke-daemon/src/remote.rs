@@ -444,6 +444,7 @@ pub fn permitted(req: &Request) -> Result<(), String> {
         | Request::CreateSession
         | Request::GetTranscript { .. }
         | Request::Decide { .. }
+        | Request::SetTurnMode { .. }
         | Request::Cancel { .. }
         | Request::SetSessionProject { .. }
         | Request::RunTool { .. }
@@ -473,6 +474,7 @@ pub fn restrict_overrides(o: &mut TurnOverrides) {
     o.base_url = None;
     o.api_key = None;
     o.model_host = None;
+    o.attachments.clear();
     o.desktop_control = Some(false);
     o.screen_vision = Some(false);
     o.clipboard = Some(false);

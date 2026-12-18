@@ -58,6 +58,10 @@ pub struct TurnOverrides {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model_host: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub thinking_effort: Option<tasuke_models::ThinkingEffort>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<tasuke_agent::Attachment>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub base_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub api_key: Option<String>,
@@ -126,6 +130,12 @@ pub enum Request {
         session_id: SessionId,
         call_id: CallId,
         decision: Decision,
+    },
+    /// Update Act / permission mode for subsequent tool calls on an active turn.
+    SetTurnMode {
+        session_id: SessionId,
+        act: bool,
+        permission_mode: tasuke_models::PermissionMode,
     },
     /// Cancel a running turn (including voice barge-in).
     Cancel {
@@ -332,6 +342,10 @@ pub struct DaemonStatus {
     pub latest_vision: Option<PreflightInfo>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capabilities: Option<NodeCapabilities>,
+    /// True when this daemon supports thin-client window turns (`model_host`,
+    /// `thinking_effort`, `attachments`, and `SetTurnMode`).
+    #[serde(default)]
+    pub thin_client_turns: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -378,6 +392,8 @@ pub enum DaemonEvent {
         session_id: SessionId,
         turn_id: u64,
         text: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        attachments: Vec<tasuke_agent::Attachment>,
         at: Timestamp,
         #[serde(default)]
         source: TurnSource,
@@ -434,6 +450,13 @@ mod tests {
                 tts_output: Some(true),
                 screen_vision: Some(true),
                 vision_policy: Some(VisionPolicy::Auto),
+                thinking_effort: Some(tasuke_models::ThinkingEffort::High),
+                attachments: vec![tasuke_agent::Attachment {
+                    path: std::path::PathBuf::from("/tmp/note.txt"),
+                    name: "note.txt".into(),
+                    mime: "text/plain".into(),
+                    bytes: 4,
+                }],
                 ..TurnOverrides::default()
             },
             preflight_frame_id: Some(7),
@@ -441,6 +464,30 @@ mod tests {
         let raw = serde_json::to_string(&req).unwrap();
         let parsed: WireRequest = serde_json::from_str(&raw).unwrap();
         assert_eq!(parsed, req);
+
+        let set_mode = WireRequest::new(Request::SetTurnMode {
+            session_id: SessionId::parse("s-1").unwrap(),
+            act: true,
+            permission_mode: tasuke_models::PermissionMode::Auto,
+        });
+        let raw_sm = serde_json::to_string(&set_mode).unwrap();
+        assert_eq!(serde_json::from_str::<WireRequest>(&raw_sm).unwrap(), set_mode);
+
+        let prompt_ev = DaemonEvent::TurnPrompt {
+            session_id: SessionId::parse("s-1").unwrap(),
+            turn_id: 2,
+            text: String::new(),
+            attachments: vec![tasuke_agent::Attachment {
+                path: std::path::PathBuf::from("/tmp/pic.png"),
+                name: "pic.png".into(),
+                mime: "image/png".into(),
+                bytes: 12,
+            }],
+            at: Timestamp::now(),
+            source: TurnSource::Chat,
+        };
+        let raw_pe = serde_json::to_string(&prompt_ev).unwrap();
+        assert_eq!(serde_json::from_str::<DaemonEvent>(&raw_pe).unwrap(), prompt_ev);
 
         let ev = DaemonEvent::WatcherAlert {
             source: "checkup".into(),
@@ -507,6 +554,7 @@ mod tests {
                 shared_models_port: None,
                 shared_models: Vec::new(),
             }),
+            thin_client_turns: true,
         };
         let raw_st = serde_json::to_string(&status).unwrap();
         assert_eq!(serde_json::from_str::<DaemonStatus>(&raw_st).unwrap(), status);

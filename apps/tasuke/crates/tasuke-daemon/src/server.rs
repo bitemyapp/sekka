@@ -427,7 +427,22 @@ impl Inner {
         if let Some(p) = overrides.provider {
             let model = overrides.model.as_deref().unwrap_or(&o.model).to_owned();
             o.use_cloud(p, &model);
-            o.apply_thinking_effort(o.thinking_effort);
+            o.model_host = None;
+        } else if overrides.base_url.is_none()
+            && let Some(host) = overrides.model_host.as_deref().map(str::trim).filter(|s| !s.is_empty())
+        {
+            o.model_host = Some(host.to_owned());
+            o.provider = None;
+            o.api_key = None;
+            if let Some(m) = &overrides.model {
+                o.model = m.clone();
+            }
+            if !o.model.is_empty() {
+                let catalog = Catalog::load_default();
+                if let Some(entry) = catalog.get(&ModelId::new(&o.model)) {
+                    apply_catalog_entry(&mut o, entry);
+                }
+            }
         } else if let Some(m) = &overrides.model {
             o.model = m.clone();
             if o.provider.is_none() {
@@ -441,19 +456,18 @@ impl Inner {
             o.base_url = url.clone();
             o.model_host = None;
         }
-        if overrides.provider.is_none()
-            && overrides.base_url.is_none()
-            && let Some(host) = overrides.model_host.as_deref().map(str::trim).filter(|s| !s.is_empty())
-        {
-            o.model_host = Some(host.to_owned());
-            o.provider = None;
-            o.api_key = None;
-        }
         if let Some(key) = &overrides.api_key {
             o.api_key = Some(key.clone());
         }
         if let Some(v) = overrides.vision {
             o.vision = v;
+        }
+        if let Some(effort) = overrides.thinking_effort {
+            o.thinking_effort = Some(effort);
+        }
+        o.apply_thinking_effort(o.thinking_effort);
+        if !overrides.attachments.is_empty() {
+            o.attachments = overrides.attachments.clone();
         }
         if let Some(a) = overrides.act {
             o.act = a;
@@ -1059,6 +1073,7 @@ fn dispatch(req: Request, inner: &Arc<Inner>, origin: &Origin) -> Response {
                     shared_models_port,
                     shared_models,
                 }),
+                thin_client_turns: true,
             }))
         }
         Request::ListSessions => match Session::list(&inner.config.data_dir) {
@@ -1141,6 +1156,24 @@ fn dispatch(req: Request, inner: &Arc<Inner>, origin: &Origin) -> Response {
             match ctl {
                 Some(c) => {
                     c.decide(&call_id, decision);
+                    Response::ok(ResponseData::Accepted)
+                }
+                None => Response::err(format!("no active turn on session {session_id}")),
+            }
+        }
+        Request::SetTurnMode { session_id, act, permission_mode } => {
+            let ctl = {
+                let st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                st.active_turns.get(&session_id).map(|t| t.control.clone())
+            };
+            let mode = if origin.is_remote() && permission_mode == tasuke_models::PermissionMode::Bypass {
+                tasuke_models::PermissionMode::Auto
+            } else {
+                permission_mode
+            };
+            match ctl {
+                Some(c) => {
+                    c.set_command_mode(act, mode);
                     Response::ok(ResponseData::Accepted)
                 }
                 None => Response::err(format!("no active turn on session {session_id}")),
@@ -1493,7 +1526,7 @@ fn start_turn_inner(
     if remote {
         remote::restrict_overrides(&mut overrides);
     }
-    if text.trim().is_empty() {
+    if text.trim().is_empty() && overrides.attachments.is_empty() {
         return Err("empty turn text".into());
     }
     if source == TurnSource::Voice && inner.has_active_voice_turn() {
@@ -1547,6 +1580,7 @@ fn start_turn_inner(
         } else {
             0
         };
+        let prompt_attachments = options.attachments.clone();
         let handle = Agent::start(&session, &text, options);
         let (control, events, join) = handle.split();
         let approval_ctl = control.clone();
@@ -1568,6 +1602,7 @@ fn start_turn_inner(
             session_id: sid.clone(),
             turn_id,
             text: text.clone(),
+            attachments: prompt_attachments,
             at: tasuke_agent::Timestamp::now(),
             source,
         });
@@ -3705,6 +3740,79 @@ mod tests {
         remote::restrict_options(&mut ro);
         assert!(ro.model_host.is_none());
         assert!(ro.fleet.is_none());
+
+        daemon.stop();
+        daemon.join();
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn thin_client_overrides_and_status_flag_work_over_cloud_config() {
+        let root = std::env::temp_dir().join(format!("tasuke-daemon-thin-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let paths = Paths::under(&root);
+        fs::create_dir_all(&paths.config_dir).unwrap();
+        let data_dir = DataDir::new(root.join("data"));
+        let socket = root.join("d.sock");
+
+        let mut base = Options::new("http://127.0.0.1:8737/v1", "gemini-4-neon-high");
+        base.use_cloud(tasuke_models::CloudProvider::Google, "gemini-4-neon-high");
+        let daemon = DaemonHandle::start(DaemonConfig {
+            socket: socket.clone(),
+            paths: paths.clone(),
+            data_dir: data_dir.clone(),
+            default_options: Some(base),
+            voice: Some(VoiceConfig::default()),
+            enable_voice_monitor: false,
+            remote: None,
+        })
+        .unwrap();
+
+        let status = DaemonClient::new(&socket).status().unwrap();
+        assert!(status.thin_client_turns);
+
+        let att = tasuke_agent::Attachment {
+            path: root.join("pic.png"),
+            name: "pic.png".into(),
+            mime: "image/png".into(),
+            bytes: 10,
+        };
+        let ov = TurnOverrides {
+            model: Some("gemma-4-12b".into()),
+            model_host: Some("sekka-5090".into()),
+            thinking_effort: Some(tasuke_models::ThinkingEffort::Low),
+            attachments: vec![att.clone()],
+            ..TurnOverrides::default()
+        };
+        let resolved = daemon.inner.resolve_options(TurnSource::Chat, &ov);
+        assert_eq!(resolved.model, "gemma-4-12b");
+        assert_eq!(resolved.model_host.as_deref(), Some("sekka-5090"));
+        assert!(resolved.provider.is_none());
+        assert_eq!(resolved.thinking_effort, Some(tasuke_models::ThinkingEffort::Low));
+        assert_eq!(resolved.attachments, vec![att]);
+
+        let mut remote_ov = ov.clone();
+        remote::restrict_overrides(&mut remote_ov);
+        assert!(remote_ov.model_host.is_none());
+        assert!(remote_ov.attachments.is_empty());
+
+        let cloud_ov = TurnOverrides {
+            provider: Some(tasuke_models::CloudProvider::Anthropic),
+            model: Some("claude-sonnet-5".into()),
+            model_host: Some("sekka-5090".into()),
+            ..TurnOverrides::default()
+        };
+        let resolved_cloud = daemon.inner.resolve_options(TurnSource::Chat, &cloud_ov);
+        assert_eq!(resolved_cloud.provider, Some(tasuke_models::CloudProvider::Anthropic));
+        assert_eq!(resolved_cloud.model, "claude-sonnet-5");
+        assert!(resolved_cloud.model_host.is_none());
+
+        assert!(remote::permitted(&Request::SetTurnMode {
+            session_id: SessionId::parse("s1").unwrap(),
+            act: true,
+            permission_mode: tasuke_models::PermissionMode::Auto,
+        })
+        .is_ok());
 
         daemon.stop();
         daemon.join();

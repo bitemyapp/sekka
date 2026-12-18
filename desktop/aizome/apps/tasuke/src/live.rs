@@ -615,6 +615,14 @@ fn subscribe_daemon(stream: MsgSender<Msg>) {
         let client = tasuke_daemon::DaemonClient::default_user();
         loop {
             if let Ok(sub) = client.subscribe(None) {
+                let thin_client = tasuke_daemon::DaemonClient::default_user()
+                    .with_timeout(std::time::Duration::from_secs(2))
+                    .status()
+                    .ok()
+                    .is_some_and(|s| s.thin_client_turns);
+                if !stream.send(Msg::DaemonConnected { thin_client }) {
+                    return;
+                }
                 for ev in sub {
                     match ev {
                         Ok(event) => {
@@ -687,7 +695,7 @@ fn focus_if_blank(t: &mut Tasuke, id: ConvId) {
 pub fn on_daemon_event(t: &mut Tasuke, ev: tasuke_daemon::DaemonEvent, cx: &mut Cx<Msg>) {
     use tasuke_daemon::{DaemonEvent, TurnSource};
     match ev {
-        DaemonEvent::TurnPrompt { session_id, text, at, source, .. } => {
+        DaemonEvent::TurnPrompt { session_id, text, attachments, at, source, .. } => {
             let Some(id) = ensure_session_conv(t, &session_id, true) else { return };
             let now = t.now();
             let active_project = if let Some(c) = t.conversation_mut(id) {
@@ -703,17 +711,25 @@ pub fn on_daemon_event(t: &mut Tasuke, ev: tasuke_daemon::DaemonEvent, cx: &mut 
                     }
                     c.completed = false;
                 }
-                if c.title.is_empty() {
+                if c.title.is_empty() && !text.is_empty() {
                     c.title = agent::session::suggested_title(&text);
                 }
                 let already_last = matches!(
                     c.transcript.items.last().map(|i| &i.body),
-                    Some(crate::transcript::Body::User { text: prev, .. }) if prev == &text
+                    Some(crate::transcript::Body::User { text: prev, attachments: prev_atts, .. })
+                        if prev == &text
+                            && prev_atts.len() == attachments.len()
+                            && prev_atts.iter().zip(attachments.iter()).all(|(a, b)| a.path == b.path)
                 );
                 if !already_last {
-                    c.transcript.user(&text, millis(at));
+                    if attachments.is_empty() {
+                        c.transcript.user(&text, millis(at));
+                    } else {
+                        let mapped = attachments.into_iter().map(crate::attachments::Attachment::from_agent).collect();
+                        c.transcript.user_with_attachments(&text, mapped, millis(at));
+                    }
+                    c.sent += 1;
                 }
-                c.sent += 1;
                 c.updated = now;
                 c.turn_started = Some(now);
                 c.project.clone()
@@ -766,6 +782,7 @@ pub fn on_daemon_event(t: &mut Tasuke, ev: tasuke_daemon::DaemonEvent, cx: &mut 
             t.apply(id, vec![map(event)], cx);
             if finished && let Some(c) = t.conversation_mut(id) {
                 c.daemon_running = false;
+                c.local_daemon_turn = false;
                 c.turn_started = None;
             } else if asks_approval {
                 focus_if_blank(t, id);
@@ -856,6 +873,18 @@ pub fn daemon_decide(session_id: agent::SessionId, call_id: String, decision: De
         let _ = tasuke_daemon::DaemonClient::default_user()
             .with_timeout(std::time::Duration::from_secs(2))
             .decide(session_id, agent::CallId::new(call_id), d);
+    });
+}
+
+pub fn daemon_set_turn_mode(
+    session_id: agent::SessionId,
+    act: bool,
+    permission_mode: tasuke_models::PermissionMode,
+) {
+    let _ = std::thread::Builder::new().name("tasuke-gui-turn-mode".into()).spawn(move || {
+        let _ = tasuke_daemon::DaemonClient::default_user()
+            .with_timeout(std::time::Duration::from_secs(2))
+            .set_turn_mode(session_id, act, permission_mode);
     });
 }
 
@@ -1413,6 +1442,20 @@ pub fn remote_cancel(
     });
 }
 
+pub fn remote_set_turn_mode(
+    address: String,
+    session_id: String,
+    act: bool,
+    permission_mode: tasuke_models::PermissionMode,
+) {
+    let _ = std::thread::Builder::new().name("tasuke-gui-remote-turn-mode".into()).spawn(move || {
+        let Some(sid) = agent::SessionId::parse(&session_id) else { return };
+        let _ = tasuke_daemon::DaemonClient::machine(&address)
+            .with_timeout(std::time::Duration::from_secs(5))
+            .set_turn_mode(sid, act, permission_mode);
+    });
+}
+
 /// Each provider's account: ChatGPT subscription OAuth (for OpenAI),
 /// a key in the keyring, or the provider's environment variable.
 pub fn accounts() -> Vec<(CloudProvider, Account)> {
@@ -1710,8 +1753,104 @@ fn apply_catalog_options(options: &mut agent::Options, catalog: &tasuke_models::
     options.apply_thinking_effort(options.thinking_effort);
 }
 
-/// Start a turn of `id` with `text` and optional `attachments`.
+/// Error from dispatching a local GUI turn to `tasuke-daemon`.
+#[derive(Clone, Debug)]
+pub enum LocalDaemonStartErr {
+    /// Socket vanished, daemon restarted, or I/O timed out — safe to fall back in-process.
+    Transport(String),
+    /// Daemon explicitly rejected the turn request (e.g. empty prompt, busy session).
+    Rejected(String),
+}
+
+/// Start a turn of `id` with `text` and optional `attachments`, routing through
+/// the local `tasuke-daemon` when connected with thin-client override parity so
+/// other windows and tailnet peers can watch and interact live mid-stream.
 pub fn start(
+    t: &mut Tasuke,
+    id: ConvId,
+    text: &str,
+    attachments: &[crate::attachments::Attachment],
+    cx: &mut Cx<Msg>,
+) {
+    let Backend::Live(env) = &t.backend else { return };
+    let data = env.data.clone();
+    let paths = env.paths.clone();
+    let socket = paths.daemon_socket();
+    let use_daemon = t.daemon_connected && t.daemon_thin_client && socket.exists();
+    if !use_daemon {
+        start_in_process(t, id, text, attachments, cx);
+        return;
+    }
+    let tools_cfg = t.tools_panel.config.clone();
+    let effort = t.models.effort;
+    let choice = t.models.current_choice();
+    let Some(c) = t.conversation_mut(id) else { return };
+    if c.session.is_none() {
+        match agent::Session::create_in_project(&data, c.project.as_deref()) {
+            Ok(s) => c.session = Some(s),
+            Err(e) => {
+                c.transcript.apply(
+                    Event::Error { text: format!("The conversation couldn't be saved: {e}"), retryable: true },
+                    0,
+                );
+                return;
+            }
+        }
+    }
+    let Some(sid) = c.session.as_ref().map(|s| s.id().clone()) else { return };
+    let mut overrides = tasuke_daemon::TurnOverrides {
+        act: Some(c.act),
+        permission_mode: Some(c.permission_mode),
+        tools: Some(tools_cfg),
+        desktop_control: Some(c.desktop),
+        screen_vision: Some(c.screen_vision),
+        clipboard: Some(c.clipboard),
+        vision_policy: Some(if c.screen_vision { agent::VisionPolicy::Auto } else { agent::VisionPolicy::Off }),
+        project: c.project.clone(),
+        thinking_effort: effort,
+        attachments: attachments.iter().map(crate::attachments::Attachment::to_agent).collect(),
+        ..tasuke_daemon::TurnOverrides::default()
+    };
+    match choice {
+        Some(crate::app::ModelChoice::Cloud(r)) => {
+            overrides.provider = Some(r.provider);
+            overrides.model = Some(r.id);
+        }
+        Some(crate::app::ModelChoice::Peer { host, id }) => {
+            overrides.model_host = Some(host);
+            overrides.model = Some(id.0);
+        }
+        Some(crate::app::ModelChoice::Local(id)) => {
+            overrides.model = Some(id.0);
+        }
+        None => {}
+    }
+    c.daemon_running = true;
+    c.local_daemon_turn = true;
+    if t.chip.state == ModelState::Asleep {
+        t.chip.state = ModelState::Loading;
+    }
+    let prompt = text.to_owned();
+    let fallback_atts = attachments.to_vec();
+    cx.spawn(move || {
+        let res = tasuke_daemon::DaemonClient::new(&socket)
+            .with_timeout(std::time::Duration::from_secs(5))
+            .start_turn(Some(sid), prompt.clone(), tasuke_daemon::TurnSource::Chat, overrides, None)
+            .map(|_| ())
+            .map_err(|e| {
+                if e.kind() == std::io::ErrorKind::Other {
+                    LocalDaemonStartErr::Rejected(e.to_string())
+                } else {
+                    LocalDaemonStartErr::Transport(e.to_string())
+                }
+            });
+        Msg::LocalDaemonTurnStarted { conv_id: id, text: prompt, attachments: fallback_atts, result: res }
+    });
+}
+
+/// Run a turn of `id` directly inside the window process (used when no local
+/// thin-client-capable `tasuke-daemon` is reachable).
+pub fn start_in_process(
     t: &mut Tasuke,
     id: ConvId,
     text: &str,

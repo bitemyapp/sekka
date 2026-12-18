@@ -169,6 +169,18 @@ impl DaemonClient {
         }
     }
 
+    pub fn set_turn_mode(
+        &self,
+        session_id: SessionId,
+        act: bool,
+        permission_mode: tasuke_models::PermissionMode,
+    ) -> io::Result<()> {
+        match self.exchange(Request::SetTurnMode { session_id, act, permission_mode })? {
+            ResponseData::Accepted => Ok(()),
+            other => Err(unexpected("accepted", other)),
+        }
+    }
+
     pub fn cancel(&self, session_id: SessionId) -> io::Result<()> {
         match self.exchange(Request::Cancel { session_id })? {
             ResponseData::Accepted => Ok(()),

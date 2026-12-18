@@ -291,6 +291,9 @@ pub struct Conversation {
     /// True while `tasuke-daemon` (voice / CLI / remote peer) is actively running
     /// a turn on this conversation's session.
     pub daemon_running: bool,
+    /// True when this window dispatched the active local `tasuke-daemon` turn
+    /// (so chip speed/state, fallback, and auto-title treat it like a GUI turn).
+    pub local_daemon_turn: bool,
     /// Peer daemon binding when this conversation runs on another machine.
     pub remote: Option<RemoteConv>,
     #[cfg(feature = "live")]
@@ -305,7 +308,7 @@ impl Conversation {
     fn apply_event(&mut self, mut event: Event, at: Millis) {
         // Only a window-dispatched turn can inherit its selection. An older
         // daemon may send a new turn on the same session without metadata.
-        if !self.daemon_running
+        if (!self.daemon_running || self.local_daemon_turn)
             && let Event::TurnStarted { model: slot @ None, .. } = &mut event
         {
             slot.clone_from(&self.turn_model);
@@ -317,6 +320,14 @@ impl Conversation {
         #[cfg(feature = "live")]
         if let Some(Turn::Live(live)) = &self.turn {
             live.set_command_mode(self.act, self.permission_mode);
+        } else if self.daemon_running {
+            if let Some(r) = &self.remote {
+                if let Some(sid) = r.session_id.clone() {
+                    crate::live::remote_set_turn_mode(r.address.clone(), sid, self.act, self.permission_mode);
+                }
+            } else if let Some(sid) = self.session.as_ref().map(|s| s.id().clone()) {
+                crate::live::daemon_set_turn_mode(sid, self.act, self.permission_mode);
+            }
         }
     }
 
@@ -360,6 +371,7 @@ impl Conversation {
             turn_model: None,
             turn_started: None,
             daemon_running: false,
+            local_daemon_turn: false,
             remote: None,
             #[cfg(feature = "live")]
             session: None,
@@ -1347,8 +1359,20 @@ pub enum Msg {
     /// Live push event from `tasuke-daemon` (voice turns, errors, streaming output).
     #[cfg(feature = "live")]
     DaemonEvent(Box<tasuke_daemon::DaemonEvent>),
+    /// Local `tasuke-daemon` subscription established.
+    DaemonConnected {
+        thin_client: bool,
+    },
     /// Subscription to `tasuke-daemon` closed (stopped, restarted, or crashed).
     DaemonDisconnected,
+    /// Result of dispatching a window-initiated turn to the local `tasuke-daemon`.
+    #[cfg(feature = "live")]
+    LocalDaemonTurnStarted {
+        conv_id: ConvId,
+        text: String,
+        attachments: Vec<crate::attachments::Attachment>,
+        result: Result<(), crate::live::LocalDaemonStartErr>,
+    },
     /// The clock moved on: relative times say so.
     Tick,
     // Models.
@@ -1702,6 +1726,10 @@ pub struct Tasuke {
     title: String,
     /// Conversations still being read from disk.
     pub loading: bool,
+    /// Whether the local `tasuke-daemon` subscription is connected, and whether
+    /// it advertises full thin-client turn override parity (`thin_client_turns`).
+    pub daemon_connected: bool,
+    pub daemon_thin_client: bool,
     /// The account being connected, on its sheet.
     pub connect: Option<Connect>,
 }
@@ -1835,6 +1863,8 @@ impl Tasuke {
             build: None,
             title: String::new(),
             loading: false,
+            daemon_connected: false,
+            daemon_thin_client: false,
             connect: None,
         }
     }
@@ -2811,7 +2841,7 @@ impl Tasuke {
         c.updated = now;
         let memory_changed = std::mem::take(&mut c.transcript.memory_changed);
         let turn_model = c.turn_model.clone();
-        let gui_turn = c.turn.is_some();
+        let gui_turn = c.turn.is_some() || c.local_daemon_turn;
         let want_auto_title = finished_done
             && gui_turn
             && c.remote.is_none()
@@ -2820,6 +2850,7 @@ impl Tasuke {
             && !c.title_in_flight;
         if finished {
             c.turn = None;
+            c.local_daemon_turn = false;
             c.turn_started = None;
         }
         for snap in rate_limit_updates {
@@ -2905,6 +2936,7 @@ impl Tasuke {
         for (id, was_busy) in stuck {
             if let Some(c) = self.conversation_mut(id) {
                 c.daemon_running = false;
+                c.local_daemon_turn = false;
                 if c.turn.is_none() {
                     c.turn_started = None;
                 }
@@ -4277,7 +4309,14 @@ impl Tasuke {
             }
             #[cfg(feature = "live")]
             Msg::DaemonEvent(ev) => crate::live::on_daemon_event(self, *ev, cx),
+            Msg::DaemonConnected { thin_client } => {
+                self.daemon_connected = true;
+                self.daemon_thin_client = thin_client;
+                self.voice.daemon_running = true;
+            }
             Msg::DaemonDisconnected => {
+                self.daemon_connected = false;
+                self.daemon_thin_client = false;
                 self.voice.daemon_running = false;
                 self.voice.daemon_pid = None;
                 self.voice.voice_state = "Idle".into();
@@ -4286,6 +4325,35 @@ impl Tasuke {
                 self.voice.tts_testing = false;
                 self.clear_daemon_turns(cx);
             }
+            #[cfg(feature = "live")]
+            Msg::LocalDaemonTurnStarted { conv_id, text, attachments, result } => match result {
+                Ok(()) => {}
+                Err(crate::live::LocalDaemonStartErr::Transport(_)) => {
+                    self.daemon_connected = false;
+                    self.daemon_thin_client = false;
+                    let should_fallback = if let Some(c) = self.conversation_mut(conv_id) {
+                        let was_waiting = c.local_daemon_turn;
+                        if was_waiting {
+                            c.daemon_running = false;
+                            c.local_daemon_turn = false;
+                        }
+                        was_waiting
+                    } else {
+                        false
+                    };
+                    if should_fallback {
+                        crate::live::start_in_process(self, conv_id, &text, &attachments, cx);
+                    }
+                }
+                Err(crate::live::LocalDaemonStartErr::Rejected(msg)) => {
+                    if let Some(c) = self.conversation_mut(conv_id) {
+                        c.daemon_running = false;
+                        c.local_daemon_turn = false;
+                        c.turn_started = None;
+                    }
+                    self.apply(conv_id, vec![Event::Error { text: msg, retryable: true }], cx);
+                }
+            },
             Msg::Copy(text) => cx.set_clipboard_text(&text),
             Msg::CopyFile(path) => {
                 cx.spawn(move || Msg::ClipboardPrepared(attachments::prepare_file_clipboard(&path).map(PreparedClip)));

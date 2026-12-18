@@ -943,6 +943,7 @@ pub(crate) fn approval(call: &ToolCall, o: &Options, desktop_asked: bool) -> App
     let mode = o.effective_permission_mode();
     let auto_edits = o.act && mode != tasuke_models::PermissionMode::Manual;
     let bypass = o.act && mode == tasuke_models::PermissionMode::Bypass;
+    let protect_local_llm = o.provider.is_none() && o.model_host.is_none();
     match call {
         ToolCall::RunCommand { command, .. } => {
             let allow_native = match o.provider {
@@ -953,7 +954,7 @@ pub(crate) fn approval(call: &ToolCall, o: &Options, desktop_asked: bool) -> App
             if !g.run_command && !allow_native {
                 return tool_off("Run commands");
             }
-            match policy::classify_command(command, &home) {
+            match policy::classify_command_with_local_llm(command, &home, protect_local_llm) {
                 Approval::Ask { .. } if !o.act => act_off(),
                 Approval::Ask { .. } if auto_edits => Approval::None,
                 a => a,
@@ -966,7 +967,7 @@ pub(crate) fn approval(call: &ToolCall, o: &Options, desktop_asked: bool) -> App
             if !o.act {
                 return act_off();
             }
-            match policy::refused(command, &home) {
+            match policy::refused_with_local_llm(command, &home, protect_local_llm) {
                 Some(reason) => Approval::Refused { reason },
                 None => {
                     Approval::AskRoot { reason: "It runs as administrator, with full control of the system.".into() }
@@ -2637,6 +2638,31 @@ mod tests {
         // Look-only (act=false) still refuses edits even if permission_mode is Bypass.
         o.act = false;
         assert!(matches!(approval(&write, &o, false), Approval::Refused { .. }));
+    }
+
+    #[test]
+    fn stop_local_llm_allowed_with_approval_on_cloud_or_peer_model() {
+        use tasuke_models::PermissionMode;
+        let stop_llm = ToolCall::RunCommand {
+            command: "systemctl --user stop tasuke-llm.service".into(),
+            purpose: "Free GPU VRAM".into(),
+            timeout_seconds: 30,
+        };
+        let mut o = opts();
+        o.act = true;
+        o.set_permission_mode(PermissionMode::Manual);
+        assert!(matches!(approval(&stop_llm, &o, false), Approval::Refused { .. }));
+
+        o.provider = Some(tasuke_models::CloudProvider::Google);
+        assert!(matches!(approval(&stop_llm, &o, false), Approval::Ask { .. }));
+
+        o.act = false;
+        assert!(matches!(approval(&stop_llm, &o, false), Approval::Refused { .. }));
+
+        o.provider = None;
+        o.model_host = Some("sekka-5090".into());
+        o.act = true;
+        assert!(matches!(approval(&stop_llm, &o, false), Approval::Ask { .. }));
     }
 
     #[test]

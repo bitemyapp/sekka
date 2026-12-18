@@ -731,6 +731,7 @@ mod tests {
                         loaded: true,
                     }],
                 }),
+                thin_client_turns: true,
             }),
             error: None,
         };
