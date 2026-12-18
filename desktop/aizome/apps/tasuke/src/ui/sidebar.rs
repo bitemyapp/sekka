@@ -27,15 +27,21 @@ fn matches(app: &Tasuke, c: &Conversation, words: &str) -> bool {
 pub(super) fn conversations(app: &Tasuke, current: Option<ConvId>) -> Element<Msg> {
     let mut waiting = Vec::new();
     let mut working = Vec::new();
+    let mut pinned = Vec::new();
     let mut groups: Vec<(String, Vec<&Conversation>)> = Vec::new();
     let mut indices: HashMap<String, usize> = HashMap::new();
     let mut unassigned = Vec::new();
+    let mut completed = Vec::new();
     let searching = !app.conversation_search.trim().is_empty();
     for c in app.recent().into_iter().filter(|c| !searching || matches(app, c, &app.conversation_search)) {
         if c.needs_you() {
             waiting.push(c);
         } else if c.is_busy() {
             working.push(c);
+        } else if c.pinned {
+            pinned.push(c);
+        } else if c.completed {
+            completed.push(c);
         } else if let Some(r) = &c.remote {
             let key = format!("machine:{}", r.machine);
             let i = *indices.entry(key.clone()).or_insert_with(|| {
@@ -53,6 +59,7 @@ pub(super) fn conversations(app: &Tasuke, current: Option<ConvId>) -> Element<Ms
             unassigned.push(c);
         }
     }
+    working.sort_by(|a, b| b.working_since().cmp(&a.working_since()).then(b.id.cmp(&a.id)));
     if !unassigned.is_empty() {
         groups.push((String::new(), unassigned));
     }
@@ -67,7 +74,7 @@ pub(super) fn conversations(app: &Tasuke, current: Option<ConvId>) -> Element<Ms
             list.push(thread(app, c, project, current == Some(c.id)).key(c.id.0));
         }
     };
-    for (label, threads) in [("Waiting for you", waiting), ("Working", working)] {
+    for (label, threads) in [("Waiting for you", waiting), ("Working", working), ("Pinned", pinned)] {
         if !threads.is_empty() {
             list.push(aizome_kit::caption(label).key(label));
             add_rows(&mut list, threads);
@@ -82,6 +89,16 @@ pub(super) fn conversations(app: &Tasuke, current: Option<ConvId>) -> Element<Ms
         list.push(group_header(app, &key, project, open, &threads).key(("group", key.clone())));
         if open {
             add_rows(&mut list, threads);
+        }
+    }
+    if !completed.is_empty() {
+        if !list.is_empty() {
+            list.push(container(divider().edge(Edge::Line)).padding([6.0, 4.0]).width(Fill).into());
+        }
+        let open = searching || app.completed_open;
+        list.push(completed_header(open, &completed).key("group-completed"));
+        if open {
+            add_rows(&mut list, completed);
         }
     }
     if list.is_empty() {
@@ -209,6 +226,31 @@ fn group_header(
     row_of(header).align(Align::Center).padding([5.0, 0.0, 0.0, 0.0]).width(Fill).into()
 }
 
+fn completed_header(open: bool, threads: &[&Conversation]) -> Element<Msg> {
+    let count = threads.len();
+    let tip = if count == 1 {
+        "Completed · 1 conversation".to_owned()
+    } else {
+        format!("Completed · {count} conversations")
+    };
+    let content = vec![
+        icon(if open { Icon::ChevronDown } else { Icon::ChevronRight }).size(13.0).role(Role::Text3).into(),
+        icon(Icon::CircleCheck).size(12.5).role(Role::Text3).into(),
+        text("Completed").size(12.5).weight(650.0).role(Role::Text2).width(Fill).into(),
+        text(count.to_string()).size(11.0).role(Role::Text3).into(),
+    ];
+    let toggle = action(
+        row_of(content).align(Align::Center).padding([5.0, 6.0]).spacing(5.0).width(Fill).into(),
+        Msg::ToggleCompletedSection,
+        tip,
+        false,
+        Some(open),
+    )
+    .id("group-completed")
+    .width(Fill);
+    row_of(vec![toggle]).align(Align::Center).padding([5.0, 0.0, 0.0, 0.0]).width(Fill).into()
+}
+
 fn thread(app: &Tasuke, c: &Conversation, project: Option<&ProjectItem>, selected: bool) -> Element<Msg> {
     if app.renaming == Some(c.id) {
         let mut editor = column![
@@ -226,20 +268,38 @@ fn thread(app: &Tasuke, c: &Conversation, project: Option<&ProjectItem>, selecte
         }
         return editor.into();
     }
-    let normal = if selected { Role::OnSelection } else { Role::Text };
+    let normal = if selected {
+        Role::OnSelection
+    } else if c.completed {
+        Role::Text2
+    } else {
+        Role::Text
+    };
     let quiet = if selected { Role::OnSelection } else { Role::Text3 };
     let accent = if selected { Role::OnSelection } else { Role::Accent };
     let mut tip = c.title.clone();
+    if c.pinned {
+        tip.push_str(" · Pinned");
+    }
+    if c.completed {
+        tip.push_str(" · Completed");
+    }
     let mut title = vec![];
     if c.unseen_reply {
         tip.push_str(" · New reply");
     }
-    if let Some(r) = &c.remote {
-        title.push(icon(Icon::Server).size(12.0).role(accent).into());
-        tip.push_str(&format!(" · On {}", r.machine));
-    } else if app.is_voice_target(c) {
+    let (machine_full, machine_icon, machine_role) = if let Some(r) = &c.remote {
+        (r.machine.as_str(), Icon::Server, accent)
+    } else {
+        (app.machines.local_label(), Icon::Laptop, quiet)
+    };
+    tip.push_str(&format!(" · On {machine_full}"));
+    if !c.is_remote() && app.is_voice_target(c) {
         title.push(icon(Icon::Mic).size(12.0).role(accent).into());
         tip.push_str(" · Pinned for voice");
+    }
+    if c.pinned {
+        title.push(icon(Icon::Pin).size(11.5).role(accent).into());
     }
     let waits = c.needs_you();
     let working = c.is_busy() && !waits;
@@ -278,34 +338,70 @@ fn thread(app: &Tasuke, c: &Conversation, project: Option<&ProjectItem>, selecte
     if c.unseen_reply {
         title.push(icon(Icon::Dot).size(14.0).role(accent).into());
     }
-    let mut details = Vec::new();
-    if let Some(r) = &c.remote {
-        details.push(r.machine.clone());
-    }
-    if c.is_busy() || c.needs_you() {
+    let mut prefixes = Vec::new();
+    if c.is_busy() || c.needs_you() || c.pinned || c.completed {
         if let Some(p) = project {
-            details.push(p.name.clone());
+            prefixes.push(p.name.clone());
         } else if let Some(key) = &c.project {
-            details.push(format!("@{key}"));
+            prefixes.push(format!("@{key}"));
         }
     }
-    if let Some(choice) = c.latest_model() {
-        details.push(app.models.choice_label(choice));
-    } else if let Some(model) = c.remote.as_ref().and_then(|r| r.model_label.as_ref()) {
-        details.push(model.clone());
+    let model_choice = c.latest_model();
+    let model_text = if let Some(choice) = model_choice {
+        Some(app.models.choice_name(choice))
+    } else {
+        c.remote.as_ref().and_then(|r| r.model_label.clone())
+    };
+    let mut tip_parts = prefixes.clone();
+    if let Some(choice) = model_choice {
+        tip_parts.push(app.models.choice_label(choice));
+    } else if let Some(model) = &model_text {
+        tip_parts.push(model.clone());
     }
-    let detail = details.join(" · ");
+    if !tip_parts.is_empty() {
+        tip.push_str(&format!("\n{}", tip_parts.join(" · ")));
+    }
+    let prefix = prefixes.join("  ");
+    let mut sub_left: Vec<Element<Msg>> = Vec::new();
+    if !prefix.is_empty() {
+        if model_text.is_some() {
+            sub_left.push(text(prefix).size(11.0).role(quiet).into());
+        } else {
+            sub_left.push(text(prefix).size(11.0).role(quiet).width(Fill).into());
+        }
+    }
+    if let Some(choice) = model_choice {
+        let brand = super::brand_icons::Brand::from_provider(choice.provider());
+        sub_left.push(super::brand_icons::brand_icon_inline(brand, 11.5, selected));
+    }
+    if let Some(model) = model_text {
+        sub_left.push(text(model).size(11.0).role(quiet).width(Fill).into());
+    } else if sub_left.is_empty() {
+        sub_left.push(text("").size(11.0).role(quiet).width(Fill).into());
+    }
+    let machine_short = super::conversation::compact_name(machine_full, 16);
+    let machine_badge: Element<Msg> = row![
+        icon(machine_icon).size(11.0).role(machine_role),
+        text(machine_short)
+            .size(11.0)
+            .weight(if c.is_remote() { 550.0 } else { 450.0 })
+            .role(machine_role),
+    ]
+    .align(Align::Center)
+    .spacing(3.0)
+    .into();
     let time = app.clock().brief(c.updated);
-    if !detail.is_empty() {
-        tip.push_str(&format!("\n{detail}"));
-    }
+    let sub_right = row![machine_badge, text("·").size(11.0).role(quiet), text(time).size(11.0).role(quiet)]
+        .align(Align::Center)
+        .spacing(4.0);
     let body = column![
         row_of(title).align(Align::Center).spacing(3.0).width(Fill),
-        row![text(detail).size(11.0).role(quiet).width(Fill), text(time).size(11.0).role(quiet)]
+        row![row_of(sub_left).align(Align::Center).spacing(4.0).width(Fill), sub_right]
+            .align(Align::Center)
             .spacing(6.0)
             .width(Fill)
     ]
-    .padding([5.0, 10.0, 5.0, if c.is_busy() || c.needs_you() { 10.0 } else { 24.0 }])
+    .padding([5.0, 10.0, 5.0, if c.is_busy() || c.needs_you() || c.pinned { 10.0 } else { 24.0 }])
     .spacing(2.0)
     .width(Fill);
     let item =
@@ -313,7 +409,19 @@ fn thread(app: &Tasuke, c: &Conversation, project: Option<&ProjectItem>, selecte
     if c.is_remote() {
         item.into()
     } else {
-        let menu = Menu::new("Conversation")
+        let mut menu = Menu::new("Conversation");
+        if c.pinned {
+            menu = menu.item(MenuItem::new("Unpin", Msg::SetPinned(c.id, false)));
+        } else if !c.completed {
+            menu = menu.item(MenuItem::new("Pin to top", Msg::SetPinned(c.id, true)));
+        }
+        if c.completed {
+            menu = menu.item(MenuItem::new("Reopen", Msg::SetCompleted(c.id, false)));
+        } else if !c.is_busy() && !c.needs_you() {
+            menu = menu.item(MenuItem::new("Mark completed", Msg::SetCompleted(c.id, true)));
+        }
+        menu = menu
+            .separator()
             .item(MenuItem::new("Rename…", Msg::Rename(c.id)))
             .item(MenuItem::new("Regenerate title", Msg::RegenerateTitle(c.id)));
         context_menu(item, menu).width(Fill).into()

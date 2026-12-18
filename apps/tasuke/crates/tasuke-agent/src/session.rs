@@ -61,6 +61,16 @@ pub(crate) enum Record {
         project: Option<String>,
         at: Timestamp,
     },
+    /// Whether the user marked this session completed (moved out of active groups).
+    Completed {
+        completed: bool,
+        at: Timestamp,
+    },
+    /// Whether the user pinned this session to the top of the conversation list.
+    Pinned {
+        pinned: bool,
+        at: Timestamp,
+    },
     /// Official ACP session ID (e.g. Google Antigravity) associated with this conversation.
     AcpSession {
         session_id: String,
@@ -83,6 +93,8 @@ pub struct Session {
     title_explicit: bool,
     title_manual: bool,
     project: Option<String>,
+    completed: bool,
+    pinned: bool,
     created: Timestamp,
     updated: Timestamp,
 }
@@ -118,6 +130,8 @@ impl Session {
             title_explicit: false,
             title_manual: false,
             project: clean_project,
+            completed: false,
+            pinned: false,
             created,
             updated: created,
         })
@@ -142,6 +156,8 @@ impl Session {
         let mut title_explicit = false;
         let mut title_manual = false;
         let mut project = None;
+        let mut completed = false;
+        let mut pinned = false;
         let file = File::open(&path)?;
         for (idx, line) in BufReader::new(file).lines().enumerate() {
             let Ok(line) = line else { break };
@@ -151,7 +167,9 @@ impl Session {
             }
             let need_head = title.is_empty() && idx < 64;
             let is_project = trimmed.contains("\"kind\":\"project\"");
-            if !need_head && !is_project && !trimmed.contains("\"kind\":\"title\"") {
+            let is_completed = trimmed.contains("\"kind\":\"completed\"");
+            let is_pinned = trimmed.contains("\"kind\":\"pinned\"");
+            if !need_head && !is_project && !is_completed && !is_pinned && !trimmed.contains("\"kind\":\"title\"") {
                 continue;
             }
             if let Ok(record) = serde_json::from_str::<Record>(trimmed) {
@@ -166,6 +184,8 @@ impl Session {
                         title_manual = !auto;
                     }
                     Record::Project { project: p, .. } => project = p,
+                    Record::Completed { completed: done, .. } => completed = done,
+                    Record::Pinned { pinned: pin, .. } => pinned = pin,
                     _ => {}
                 }
             }
@@ -177,6 +197,8 @@ impl Session {
             title_explicit,
             title_manual,
             project,
+            completed,
+            pinned,
             created: created.unwrap_or(updated),
             updated,
         })
@@ -282,6 +304,46 @@ impl Session {
         w.append(&Record::Project { project: clean.clone(), at: Timestamp::now() })?;
         w.sync()?;
         self.project = clean;
+        Ok(())
+    }
+
+    /// Whether this session has been marked completed.
+    pub fn is_completed(&self) -> bool {
+        self.completed
+    }
+
+    /// Mark this session completed (or reopen it), persisted to the session's
+    /// append-only `.jsonl`.
+    pub fn set_completed(&mut self, completed: bool) -> io::Result<()> {
+        if self.completed == completed {
+            return Ok(());
+        }
+        let mut w = Writer::open(self)?;
+        w.append(&Record::Completed { completed, at: Timestamp::now() })?;
+        w.sync()?;
+        self.completed = completed;
+        Ok(())
+    }
+
+    /// Whether this session is pinned to the top of the conversation list.
+    pub fn is_pinned(&self) -> bool {
+        self.pinned
+    }
+
+    /// Pin or unpin this session without altering its last-updated timestamp,
+    /// persisted to the session's append-only `.jsonl`.
+    pub fn set_pinned(&mut self, pinned: bool) -> io::Result<()> {
+        if self.pinned == pinned {
+            return Ok(());
+        }
+        let prev_mtime = std::fs::metadata(&self.path).and_then(|m| m.modified()).ok();
+        let mut w = Writer::open(self)?;
+        w.append(&Record::Pinned { pinned, at: Timestamp::now() })?;
+        w.sync()?;
+        if let Some(mtime) = prev_mtime {
+            let _ = w.file.set_modified(mtime);
+        }
+        self.pinned = pinned;
         Ok(())
     }
 
@@ -873,6 +935,48 @@ mod tests {
 
         s.set_project(None).unwrap();
         assert_eq!(Session::load(&dir, s.id()).unwrap().project(), None);
+        std::fs::remove_dir_all(dir.path()).unwrap();
+    }
+
+    #[test]
+    fn completed_state_persists_across_reloads_and_reopen() {
+        let dir = temp_dir();
+        let mut s = Session::create(&dir).unwrap();
+        assert!(!s.is_completed());
+        assert!(!Session::load(&dir, s.id()).unwrap().is_completed());
+
+        s.set_completed(true).unwrap();
+        assert!(s.is_completed());
+        assert!(Session::load(&dir, s.id()).unwrap().is_completed());
+
+        s.set_completed(false).unwrap();
+        assert!(!s.is_completed());
+        assert!(!Session::load(&dir, s.id()).unwrap().is_completed());
+        std::fs::remove_dir_all(dir.path()).unwrap();
+    }
+
+    #[test]
+    fn pinned_state_persists_across_reloads_and_preserves_updated_time() {
+        let dir = temp_dir();
+        let mut s = Session::create(&dir).unwrap();
+        assert!(!s.is_pinned());
+        assert!(!Session::load(&dir, s.id()).unwrap().is_pinned());
+
+        let old_mtime = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        OpenOptions::new().write(true).open(s.path()).unwrap().set_modified(old_mtime).unwrap();
+        let before = Session::load(&dir, s.id()).unwrap().updated();
+
+        s.set_pinned(true).unwrap();
+        assert!(s.is_pinned());
+        let reloaded = Session::load(&dir, s.id()).unwrap();
+        assert!(reloaded.is_pinned());
+        assert_eq!(reloaded.updated(), before);
+
+        s.set_pinned(false).unwrap();
+        assert!(!s.is_pinned());
+        let unpinned = Session::load(&dir, s.id()).unwrap();
+        assert!(!unpinned.is_pinned());
+        assert_eq!(unpinned.updated(), before);
         std::fs::remove_dir_all(dir.path()).unwrap();
     }
 

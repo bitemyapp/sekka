@@ -1810,7 +1810,8 @@ fn project_groups_keep_active_threads_visible_and_ignore_picker_recency() {
     assert!(pos(&h, "group-os") < pos(&h, "group-docs"));
     assert!(pos(&h, "group-docs") < pos(&h, "group-"));
     assert!(h.texts(w).iter().any(|t| t == "sekka · feat/desktop +1"));
-    assert!(h.texts(w).iter().any(|t| t.contains("Antigravity · Gemini Pro")));
+    assert!(h.texts(w).iter().any(|t| t == "Gemini Pro"));
+    assert!(!h.texts(w).iter().any(|t| t.contains("Antigravity ·")));
     let before = row(&h, unread).unwrap();
     h.click(w, before.center());
     assert_eq!(current(&h), unread);
@@ -2095,6 +2096,232 @@ fn title_generated_updates_window_title_and_respects_manual_rename() {
     h.send(Msg::TitleGenerated(id, "Regenerated Thread Title".into(), true));
     assert_eq!(h.program().window_title(), "Regenerated Thread Title — Tasuke");
     assert!(!h.program().conversation(id).unwrap().title_manual);
+}
+
+#[test]
+fn markdown_inline_local_images_load_and_render() {
+    use tasuke_window::agent::{Event, FinishReason, Usage};
+    use tasuke_window::thumb::Thumb;
+
+    let sample = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/snapshots/project-threads-day.png");
+    assert!(sample.is_file(), "fixture png should exist: {}", sample.display());
+
+    let mut app = Tasuke::fixture("home").unwrap();
+    let id = match app.page {
+        Page::Conversation(id) => id,
+        _ => panic!("expected conversation page"),
+    };
+    let md = format!("Here is the preview:\n\n![Day preview](file://{})\n", sample.display());
+    {
+        let c = app.conversation_mut(id).unwrap();
+        c.transcript.apply(Event::TurnStarted { turn: 99, model: None }, 10);
+        c.transcript.apply(Event::TextDelta { text: md }, 11);
+        c.transcript.apply(
+            Event::TurnFinished {
+                reason: FinishReason::Done,
+                usage: Usage::default(),
+                decode_tps: None,
+                resolved_model: None,
+            },
+            12,
+        );
+    }
+
+    let mut h = harness_from(app);
+    h.settle(Duration::from_secs(5), |t| matches!(t.thumb(&sample), Some(Thumb::Ready(_))));
+    assert!(matches!(h.program().thumb(&sample), Some(Thumb::Ready(_))));
+    let w = h.window();
+    // Renders the inline image without falling back to the loading or missing label.
+    assert!(h.texts(w).iter().any(|t| t.contains("Here is the preview:")));
+    assert!(!h.texts(w).iter().any(|t| t.contains("Loading Day preview")));
+}
+
+#[test]
+fn completing_a_session_moves_it_to_the_completed_section_and_reopening_restores_it() {
+    let mut app = Tasuke::fixture("home").unwrap();
+    let target = app.recent().into_iter().find(|c| !c.is_busy() && !c.needs_you()).expect("idle thread").id;
+    let title = app.conversation(target).unwrap().title.clone();
+    app.page = Page::Conversation(target);
+
+    let mut h = harness_from(app);
+    let w = h.window();
+    let row_id = format!("thread-{}", target.0);
+    assert!(h.find_id(w, &row_id).is_some(), "thread starts visible in active section");
+    assert!(h.find_id(w, "group-completed").is_none(), "no Completed section until a session is completed");
+
+    // Mark completed via the header control.
+    let btn = h.find_id(w, "complete-thread").expect("complete button in header");
+    h.click(w, btn.center());
+    assert!(h.program().conversation(target).unwrap().completed);
+    assert!(h.find_id(w, "group-completed").is_some(), "Completed section appears");
+    assert!(h.find_id(w, &row_id).is_none(), "Completed section is collapsed by default");
+    assert!(h.find_id(w, "reopen-thread").is_some(), "header shows Completed/reopen control");
+
+    // Searching still surfaces completed conversations.
+    h.send(Msg::ConversationSearch(title.clone()));
+    assert!(h.find_id(w, &row_id).is_some(), "search auto-expands Completed section");
+    h.send(Msg::ConversationSearch(String::new()));
+    assert!(h.find_id(w, &row_id).is_none(), "clearing search restores collapsed state");
+
+    // Expanding the Completed section shows the row under Completed.
+    let completed_hdr = h.find_id(w, "group-completed").unwrap();
+    h.click(w, completed_hdr.center());
+    assert!(h.program().completed_open);
+    let completed_row = h.find_id(w, &row_id).expect("row visible once Completed is expanded");
+    assert!(completed_row.y0 > h.find_id(w, "group-completed").unwrap().y0);
+
+    // Reopening via the header control moves it back out of Completed.
+    let reopen = h.find_id(w, "reopen-thread").expect("reopen button");
+    h.click(w, reopen.center());
+    assert!(!h.program().conversation(target).unwrap().completed);
+    assert!(h.find_id(w, "group-completed").is_none(), "empty Completed section hides again");
+    assert!(h.find_id(w, &row_id).is_some(), "reopened thread returns to active section");
+
+    // Completing again and sending a follow-up message automatically reopens it.
+    h.send(Msg::SetCompleted(target, true));
+    assert!(h.program().conversation(target).unwrap().completed);
+    h.send(Msg::Suggest(target, "Follow up on this".into()));
+    assert!(!h.program().conversation(target).unwrap().completed, "sending a message reopens a completed session");
+}
+
+#[test]
+fn pinning_a_session_keeps_it_at_the_top_across_project_groups() {
+    let mut app = common::project_threads();
+    let target = app
+        .recent()
+        .into_iter()
+        .find(|c| c.project.as_deref() == Some("docs") && !c.is_busy() && !c.needs_you())
+        .expect("idle docs thread")
+        .id;
+    let active = app.recent().into_iter().find(|c| c.daemon_running).expect("working thread").id;
+    app.page = Page::Conversation(target);
+
+    let mut h = Harness::with(app, Appearance::default(), false);
+    let w = h.window();
+    let row = |h: &Harness<Tasuke>, id: tasuke_window::app::ConvId| h.find_id(w, &format!("thread-{}", id.0));
+    let pos = |h: &Harness<Tasuke>, id: &str| h.find_id(w, id).unwrap().y0;
+
+    // Initially sits below the more recent "os" group.
+    assert!(row(&h, target).unwrap().y0 > pos(&h, "group-os"));
+    assert!(!h.texts(w).iter().any(|t| t.eq_ignore_ascii_case("Pinned")));
+
+    // Pin via the header button: moves to the Pinned section above all project groups.
+    let pin_btn = h.find_id(w, "pin-thread").expect("pin button in header");
+    h.click(w, pin_btn.center());
+    assert!(h.program().conversation(target).unwrap().pinned);
+    assert!(h.texts(w).iter().any(|t| t == "PINNED"));
+    assert!(row(&h, target).unwrap().y0 < pos(&h, "group-os"));
+    assert!(row(&h, active).unwrap().y0 < row(&h, target).unwrap().y0);
+
+    // Collapsing its project group keeps the pinned thread visible at the top.
+    h.send(Msg::ToggleProjectGroup("docs".into()));
+    assert!(h.program().collapsed_projects.contains("docs"));
+    assert!(row(&h, target).is_some());
+
+    // Unpinning via the header button returns it to its project group and reveals it.
+    let unpin_btn = h.find_id(w, "pin-thread").expect("pin toggle in header");
+    h.click(w, unpin_btn.center());
+    assert!(!h.program().conversation(target).unwrap().pinned);
+    assert!(!h.texts(w).iter().any(|t| t.eq_ignore_ascii_case("Pinned")));
+    assert!(!h.program().collapsed_projects.contains("docs"));
+    assert!(row(&h, target).unwrap().y0 > pos(&h, "group-docs"));
+
+    // Marking a pinned thread completed clears its pin; pinning a completed thread reopens it.
+    h.send(Msg::SetPinned(target, true));
+    assert!(h.program().conversation(target).unwrap().pinned);
+    h.send(Msg::SetCompleted(target, true));
+    assert!(!h.program().conversation(target).unwrap().pinned);
+    assert!(h.program().conversation(target).unwrap().completed);
+    h.send(Msg::SetPinned(target, true));
+    assert!(h.program().conversation(target).unwrap().pinned);
+    assert!(!h.program().conversation(target).unwrap().completed);
+}
+
+#[test]
+fn sidebar_thread_cards_show_their_current_machine() {
+    // With a named local machine and remote peers, every sidebar thread card shows which machine it runs on.
+    let app = Tasuke::fixture("machines").expect("machines fixture");
+    let local_id = app.conversations.iter().find(|c| !c.is_remote()).expect("local thread").id;
+    let remote_id = app.conversations.iter().find(|c| c.remote_machine() == Some("sekka-5090")).expect("remote thread").id;
+    let h = harness_from(app);
+    let w = h.window();
+    let texts = h.texts(w);
+    assert!(texts.iter().any(|t| t == "sekka-laptop"), "local thread cards should show local hostname: {texts:?}");
+    assert!(texts.iter().any(|t| t == "sekka-5090"), "remote thread cards should show peer hostname: {texts:?}");
+    assert!(h.find_id(w, &format!("thread-{}", local_id.0)).is_some());
+    assert!(h.find_id(w, &format!("thread-{}", remote_id.0)).is_some());
+
+    // When no local hostname is set, local thread cards fall back to "Local".
+    let mut fallback_app = common::project_threads();
+    fallback_app.machines.local_name = None;
+    let h_fallback = harness_from(fallback_app);
+    let w_fallback = h_fallback.window();
+    let fallback_texts = h_fallback.texts(w_fallback);
+    assert!(
+        fallback_texts.iter().any(|t| t == "Local"),
+        "local thread cards without hostname should show Local: {fallback_texts:?}"
+    );
+}
+
+#[test]
+fn working_section_stays_ordered_newest_to_oldest_while_streaming() {
+    let mut app = common::project_threads();
+    let now = app.now();
+    let idle: Vec<_> = app.recent().into_iter().filter(|c| !c.is_busy() && !c.needs_you()).map(|c| c.id).collect();
+    let older = idle[0];
+    let newer = idle[1];
+    {
+        let c = app.conversation_mut(older).unwrap();
+        c.daemon_running = true;
+        c.turn_started = Some(now - 60_000);
+        // Simulate a streaming event arriving on the older session after the newer one started.
+        c.updated = now;
+    }
+    {
+        let c = app.conversation_mut(newer).unwrap();
+        c.daemon_running = true;
+        c.turn_started = Some(now - 10_000);
+        c.updated = now - 5_000;
+    }
+    let h = harness_from(app);
+    let w = h.window();
+    let y = |id: tasuke_window::app::ConvId| h.find_id(w, &format!("thread-{}", id.0)).unwrap().y0;
+    assert!(y(newer) < y(older), "newer working session should stay above older one even when older receives newer events");
+
+    // Replayed daemon sessions without an explicit turn_started fall back to their last user message timestamp.
+    let mut replayed = common::project_threads();
+    let r_older = idle[0];
+    let r_newer = idle[1];
+    {
+        let c = replayed.conversation_mut(r_older).unwrap();
+        c.daemon_running = true;
+        c.turn_started = None;
+        c.transcript.user("Started earlier", now - 60_000);
+        c.updated = now;
+    }
+    {
+        let c = replayed.conversation_mut(r_newer).unwrap();
+        c.daemon_running = true;
+        c.turn_started = None;
+        c.transcript.user("Started later", now - 10_000);
+        c.updated = now - 5_000;
+    }
+    let h2 = harness_from(replayed);
+    let w2 = h2.window();
+    let y2 = |id: tasuke_window::app::ConvId| h2.find_id(w2, &format!("thread-{}", id.0)).unwrap().y0;
+    assert!(y2(r_newer) < y2(r_older), "replayed working sessions should order newest to oldest by last user turn");
+
+    // Starting a live/scripted turn sets turn_started and clears it once finished.
+    let mut h3 = harness("home");
+    let id = current(&h3);
+    h3.send(Msg::Suggest(id, "Background reply".into()));
+    let started = h3.program().conversation(id).unwrap().turn_started;
+    assert!(started.is_some());
+    h3.advance(Duration::from_millis(50));
+    assert_eq!(h3.program().conversation(id).unwrap().turn_started, started);
+    h3.advance(Duration::from_secs(20));
+    assert_eq!(h3.program().conversation(id).unwrap().turn_started, None);
 }
 
 fn harness_from(app: Tasuke) -> Harness<Tasuke> {

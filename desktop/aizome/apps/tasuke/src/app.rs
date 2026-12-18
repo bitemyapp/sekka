@@ -196,11 +196,17 @@ pub struct MachinesPanel {
     pub error: Option<String>,
     pub notice: Option<String>,
     pub last_checked: Option<Millis>,
+    pub local_name: Option<String>,
     pub local_remote_enabled: bool,
     pub local_port: u16,
 }
 
 impl MachinesPanel {
+    /// Short display label for this computer (its hostname when known, else `"Local"`).
+    pub fn local_label(&self) -> &str {
+        self.local_name.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or("Local")
+    }
+
     pub fn reachable_count(&self) -> usize {
         self.machines.iter().filter(|m| m.reachable).count()
     }
@@ -253,6 +259,10 @@ pub struct Conversation {
     pub desktop: bool,
     /// Project slug attached to this conversation, if any.
     pub project: Option<String>,
+    /// True when the user marked this conversation completed (grouped under Completed).
+    pub completed: bool,
+    /// True when the user pinned this conversation to the top of the sidebar.
+    pub pinned: bool,
     /// Revision of `Tasuke::last_project_rev` when the user explicitly set or
     /// detached this conversation's project (keeps an explicit "No project"
     /// choice on an empty conversation from snapping back until another
@@ -263,6 +273,9 @@ pub struct Conversation {
     pub unseen_reply: bool,
     /// Identity captured before dispatch, for filtering late status updates.
     turn_model: Option<ModelChoice>,
+    /// When the active turn began: keeps "Working" ordered newest-to-oldest
+    /// instead of jumping on every streamed event.
+    pub turn_started: Option<Millis>,
     /// True while `tasuke-daemon` (voice / CLI / remote peer) is actively running
     /// a turn on this conversation's session.
     pub daemon_running: bool,
@@ -325,10 +338,13 @@ impl Conversation {
             clipboard,
             desktop,
             project: None,
+            completed: false,
+            pinned: false,
             project_set_rev: None,
             turn: None,
             unseen_reply: false,
             turn_model: None,
+            turn_started: None,
             daemon_running: false,
             remote: None,
             #[cfg(feature = "live")]
@@ -350,6 +366,11 @@ impl Conversation {
 
     pub fn is_busy(&self) -> bool {
         self.turn.is_some() || self.daemon_running
+    }
+
+    /// Stable timestamp for ordering active threads under "Working" (newest first).
+    pub fn working_since(&self) -> Millis {
+        self.turn_started.or_else(|| self.transcript.last_user_at()).unwrap_or(self.updated)
     }
 
     /// A call is waiting for the person.
@@ -1082,6 +1103,12 @@ pub enum Msg {
     RenameCancel,
     RegenerateTitle(ConvId),
     TitleGenerated(ConvId, String, bool),
+    /// Mark a conversation completed (moves it to the Completed sidebar section) or reopen it.
+    SetCompleted(ConvId, bool),
+    /// Pin a conversation to the top of the sidebar, or unpin it back into its group.
+    SetPinned(ConvId, bool),
+    /// Expand or collapse the sidebar's Completed section.
+    ToggleCompletedSection,
     Edit(ConvId, EditorAction),
     /// Paste from the system clipboard into `ConvId` (plain_text_only when true).
     Paste(ConvId, bool),
@@ -1424,6 +1451,8 @@ pub struct Tasuke {
     pub projects: Vec<ProjectItem>,
     /// Project slugs, with the empty string reserved for unassigned threads.
     pub collapsed_projects: BTreeSet<String>,
+    /// Whether the sidebar's Completed section is expanded (collapsed by default).
+    pub completed_open: bool,
     pub sidebar_error: Option<String>,
     /// Slug of the last project started or interacted with, used as the
     /// default when starting a new conversation and persisted in `config.toml`.
@@ -1564,6 +1593,7 @@ impl Tasuke {
             snapshots: Vec::new(),
             projects: Vec::new(),
             collapsed_projects: BTreeSet::new(),
+            completed_open: false,
             sidebar_error: None,
             last_project: None,
             last_project_rev: 0,
@@ -1829,6 +1859,7 @@ impl Tasuke {
                 t.machines = MachinesPanel {
                     machines: fixture::remote_machines(),
                     last_checked: Some(n),
+                    local_name: Some("sekka-laptop".into()),
                     local_remote_enabled: false,
                     local_port: 8739,
                     ..MachinesPanel::default()
@@ -2167,10 +2198,89 @@ impl Tasuke {
         }
     }
 
+    fn set_completed_open(&mut self, open: bool) {
+        if self.completed_open == open {
+            return;
+        }
+        self.completed_open = open;
+        #[cfg(feature = "live")]
+        if let Backend::Live(env) = &self.backend {
+            self.sidebar_error = crate::live::save_completed_open(env, self.completed_open).err();
+        }
+    }
+
+    fn set_conversation_completed(&mut self, id: ConvId, completed: bool) {
+        let Some(c) = self.conversation_mut(id) else { return };
+        if c.is_remote() || c.is_empty() {
+            return;
+        }
+        if completed && (c.is_busy() || c.needs_you()) {
+            return;
+        }
+        if c.completed == completed {
+            return;
+        }
+        #[cfg(feature = "live")]
+        if let Some(session) = c.session.as_mut() {
+            if completed && c.pinned && let Err(e) = session.set_pinned(false) {
+                self.sidebar_error = Some(format!("Couldn't save: {e}"));
+                return;
+            }
+            if let Err(e) = session.set_completed(completed) {
+                self.sidebar_error = Some(format!("Couldn't save: {e}"));
+                return;
+            }
+        }
+        c.completed = completed;
+        if completed {
+            c.pinned = false;
+            c.unseen_reply = false;
+        }
+        self.sidebar_error = None;
+        if !completed {
+            self.reveal_group(id);
+        }
+    }
+
+    fn set_conversation_pinned(&mut self, id: ConvId, pinned: bool) {
+        let Some(c) = self.conversation_mut(id) else { return };
+        if c.is_remote() || c.is_empty() {
+            return;
+        }
+        if c.pinned == pinned && !(pinned && c.completed) {
+            return;
+        }
+        #[cfg(feature = "live")]
+        if let Some(session) = c.session.as_mut() {
+            if pinned && c.completed && let Err(e) = session.set_completed(false) {
+                self.sidebar_error = Some(format!("Couldn't save: {e}"));
+                return;
+            }
+            if let Err(e) = session.set_pinned(pinned) {
+                self.sidebar_error = Some(format!("Couldn't save: {e}"));
+                return;
+            }
+        }
+        c.pinned = pinned;
+        if pinned {
+            c.completed = false;
+        }
+        self.sidebar_error = None;
+        if !pinned {
+            self.reveal_group(id);
+        }
+    }
+
     fn reveal_group(&mut self, id: ConvId) {
-        if !self.collapsed_projects.is_empty()
-            && let Some(c) = self.conversation(id)
-        {
+        let Some(c) = self.conversation(id) else { return };
+        if c.pinned {
+            return;
+        }
+        if c.completed {
+            self.set_completed_open(true);
+            return;
+        }
+        if !self.collapsed_projects.is_empty() {
             let key = match &c.remote {
                 Some(r) => format!("machine:{}", r.machine),
                 None => c.project.clone().unwrap_or_default(),
@@ -2397,7 +2507,7 @@ impl Tasuke {
     }
 
     /// The picture at `path`, shrunk: asked for once, then kept.
-    pub fn thumb(&self, path: &PathBuf) -> Option<&Thumb> {
+    pub fn thumb(&self, path: &std::path::Path) -> Option<&Thumb> {
         self.thumbs.get(path)
     }
 
@@ -2426,6 +2536,11 @@ impl Tasuke {
                             if att.is_image() {
                                 push_path(att.path.clone());
                             }
+                        }
+                    }
+                    crate::transcript::Body::Answer(a) => {
+                        for p in a.doc.image_paths() {
+                            push_path(p);
                         }
                     }
                     _ => {}
@@ -2487,6 +2602,7 @@ impl Tasuke {
             finished_done && gui_turn && c.remote.is_none() && !c.title_manual && !c.title_generated;
         if finished {
             c.turn = None;
+            c.turn_started = None;
         }
         if want_auto_title {
             c.title_generated = true;
@@ -2566,6 +2682,9 @@ impl Tasuke {
         for (id, was_busy) in stuck {
             if let Some(c) = self.conversation_mut(id) {
                 c.daemon_running = false;
+                if c.turn.is_none() {
+                    c.turn_started = None;
+                }
             }
             if was_busy {
                 self.apply(
@@ -2815,6 +2934,9 @@ impl Tasuke {
                 }
                 return;
             }
+            if let Some(c) = self.conversation_mut(id) {
+                c.turn_started = Some(now);
+            }
             match &self.backend {
                 Backend::Fixture => {
                     let p = Player::new(fixture::script_for(&text));
@@ -2835,12 +2957,24 @@ impl Tasuke {
             ModelState::NoAccount(p) => Some(p.company()),
             _ => None,
         };
-        let active_project = {
+        let (active_project, reopened) = {
             let choice = self.models.current_choice();
             let Some(c) = self.conversation_mut(id) else { return };
             if c.turn.is_some() || c.daemon_running || c.transcript.busy {
                 return;
             }
+            let reopened = if c.completed {
+                #[cfg(feature = "live")]
+                if let Some(session) = c.session.as_mut()
+                    && let Err(e) = session.set_completed(false)
+                {
+                    log::warn!("reopening completed session on send: {e}");
+                }
+                c.completed = false;
+                true
+            } else {
+                false
+            };
             if c.title.is_empty() {
                 c.title = if !text.is_empty() {
                     suggested_title_or_short(&text)
@@ -2867,8 +3001,11 @@ impl Tasuke {
             c.draft_notice = None;
             c.sent += 1;
             c.updated = now;
-            c.project.clone()
+            (c.project.clone(), reopened)
         };
+        if reopened {
+            self.reveal_group(id);
+        }
         self.want_thumbs(cx);
         if let Some(pid) = active_project {
             self.record_last_project(&pid);
@@ -2898,6 +3035,9 @@ impl Tasuke {
                 );
             }
             return;
+        }
+        if let Some(c) = self.conversation_mut(id) {
+            c.turn_started = Some(now);
         }
         match &self.backend {
             Backend::Fixture => {
@@ -3350,6 +3490,15 @@ impl Tasuke {
                     }
                 }
             }
+            Msg::SetCompleted(id, completed) => {
+                self.set_conversation_completed(id, completed);
+            }
+            Msg::SetPinned(id, pinned) => {
+                self.set_conversation_pinned(id, pinned);
+            }
+            Msg::ToggleCompletedSection => {
+                self.set_completed_open(!self.completed_open);
+            }
             Msg::NewConversation => {
                 self.composer_panel = None;
                 self.project_picker = None;
@@ -3535,6 +3684,7 @@ impl Tasuke {
                             c.transcript.apply(e, now);
                         }
                         c.turn = None;
+                        c.turn_started = None;
                     }
                     #[cfg(feature = "live")]
                     Some(Turn::Live(l)) => l.cancel(),
@@ -3547,6 +3697,7 @@ impl Tasuke {
                                 } else {
                                     r.starting = false;
                                     c.daemon_running = false;
+                                    c.turn_started = None;
                                 }
                                 #[cfg(not(feature = "live"))]
                                 {
@@ -3595,8 +3746,10 @@ impl Tasuke {
                         }
                         return;
                     }
+                    let now = self.now();
                     if let Some(c) = self.conversation_mut(id) {
                         c.turn_model = None;
+                        c.turn_started = Some(now);
                     }
                     match &self.backend {
                         Backend::Fixture => {
@@ -3613,8 +3766,10 @@ impl Tasuke {
                 if let Some(pid) = self.conversation(id).and_then(|c| c.project.clone()) {
                     self.record_last_project(&pid);
                 }
+                let now = self.now();
                 if let Some(c) = self.conversation_mut(id) {
                     c.turn_model = choice;
+                    c.turn_started = Some(now);
                 }
                 if self.chip.state == ModelState::Asleep || self.chip.state == ModelState::Off {
                     self.chip.state = ModelState::Loading;
@@ -3820,7 +3975,10 @@ impl Tasuke {
                     crate::server::line(&p, in_use.as_ref().map(|id| (id, name.as_str())), self.models.idle_minutes);
             }
             #[cfg(feature = "live")]
-            Msg::Loaded(l) => crate::live::loaded(self, *l, cx),
+            Msg::Loaded(l) => {
+                crate::live::loaded(self, *l, cx);
+                self.want_thumbs(cx);
+            }
             #[cfg(feature = "live")]
             Msg::DaemonEvent(ev) => crate::live::on_daemon_event(self, *ev, cx),
             Msg::DaemonDisconnected => {
@@ -5716,6 +5874,9 @@ impl Tasuke {
                         .unwrap_or_else(|| "Remote conversation".to_owned());
                     c.project = summary.and_then(|s| s.project);
                     c.daemon_running = running;
+                    if running {
+                        c.turn_started = Some(updated);
+                    }
                     c.remote = Some(RemoteConv {
                         machine: machine_name,
                         address: address.clone(),
@@ -5839,6 +6000,7 @@ impl Tasuke {
                     }
                     Err(err) => {
                         c.daemon_running = false;
+                        c.turn_started = None;
                         if let Some(r) = &mut c.remote {
                             r.starting = false;
                         }
@@ -5894,10 +6056,16 @@ impl Tasuke {
                                 c.transcript = loaded;
                             }
                             c.daemon_running = running || c.transcript.busy;
+                            if c.daemon_running {
+                                c.turn_started = c.turn_started.or_else(|| c.transcript.last_user_at()).or(Some(updated));
+                            } else {
+                                c.turn_started = None;
+                            }
                             need_thumbs = true;
                         }
                         Err(e) => {
                             c.daemon_running = false;
+                            c.turn_started = None;
                             c.transcript.apply(
                                 Event::Notice {
                                     level: Level::Warning,
@@ -5952,6 +6120,9 @@ impl Tasuke {
                         r.starting = false;
                         let was_running = c.daemon_running;
                         c.daemon_running = false;
+                        if c.turn.is_none() {
+                            c.turn_started = None;
+                        }
                         Some((c.id, was_running && c.turn.is_none() && c.transcript.busy))
                     })
                     .collect();

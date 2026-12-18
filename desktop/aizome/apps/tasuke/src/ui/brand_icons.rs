@@ -64,6 +64,41 @@ pub(crate) fn brand_icon(brand: Brand, size: f64, dimmed: bool) -> Element<Msg> 
     .into()
 }
 
+/// Compact brand mark for list rows and footers; uses monochrome `OnSelection`
+/// when `on_selection` is set so colored logos stay legible on selection fills.
+pub(crate) fn brand_icon_inline(brand: Brand, size: f64, on_selection: bool) -> Element<Msg> {
+    if brand == Brand::Local {
+        return icon(Icon::Cpu).size(size).role(if on_selection { Role::OnSelection } else { Role::Text3 }).into();
+    }
+    canvas((brand, on_selection), move |canvas, rect, &(brand, on_selection), theme| {
+        if on_selection {
+            let fg = theme.role(Role::OnSelection);
+            match brand {
+                Brand::Local => {}
+                Brand::OpenAi => draw_openai(canvas, rect, fg),
+                Brand::Anthropic => {
+                    let fitted = fit_path(claude_path(), rect, 0.08);
+                    canvas.fill(&fitted, fg);
+                }
+                Brand::Google => {
+                    let fitted = fit_path(antigravity_path(), rect, 0.08);
+                    canvas.fill(&fitted, fg);
+                }
+            }
+        } else {
+            match brand {
+                Brand::Local => {}
+                Brand::OpenAi => draw_openai(canvas, rect, theme.role(Role::Text2)),
+                Brand::Anthropic => draw_anthropic(canvas, rect, 0.92),
+                Brand::Google => draw_antigravity(canvas, rect, 0.95),
+            }
+        }
+    })
+    .width(size)
+    .height(size)
+    .into()
+}
+
 fn fit_path(src: &BezPath, rect: Rect, pad_frac: f64) -> BezPath {
     let bb = src.bounding_box();
     let bw = bb.width().max(1e-6);

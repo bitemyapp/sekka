@@ -221,6 +221,12 @@ pub fn load(t: &mut Tasuke) {
         .and_then(|w| w.get("collapsed_projects"))
         .and_then(|v| v.clone().try_into().ok())
         .unwrap_or_default();
+    t.completed_open = config
+        .other
+        .get("window")
+        .and_then(|w| w.get("completed_open"))
+        .and_then(toml::Value::as_bool)
+        .unwrap_or(false);
     t.models.recent_models = config
         .other
         .get("window")
@@ -269,11 +275,20 @@ pub fn load(t: &mut Tasuke) {
         .and_then(|v| v.clone().try_into().ok());
     t.last_project = read_last_project(&config);
     let remote = tasuke_daemon::remote::RemoteSettings::load(&env.paths);
+    t.machines.local_name = local_hostname();
     t.machines.local_remote_enabled = remote.enabled;
     t.machines.local_port = remote.port();
     t.loading = true;
     let id = t.new_conversation_id();
     t.page = crate::app::Page::Conversation(id);
+}
+
+fn local_hostname() -> Option<String> {
+    std::fs::read_to_string("/proc/sys/kernel/hostname")
+        .ok()
+        .or_else(|| std::env::var("HOSTNAME").ok())
+        .map(|h| h.trim().to_owned())
+        .filter(|h| !h.is_empty())
 }
 
 fn format_vision_info(v: &agent::PreflightInfo) -> String {
@@ -489,6 +504,8 @@ pub fn loaded(t: &mut Tasuke, l: Loaded, cx: &mut Cx<Msg>) {
             c.title_manual = s.has_manual_title();
             c.title_generated = s.has_explicit_title();
             c.project = s.project().map(str::to_owned);
+            c.completed = s.is_completed();
+            c.pinned = s.is_pinned();
             c.transcript = transcript;
             c.daemon_running = running;
             c.session = Some(s);
@@ -612,6 +629,8 @@ fn ensure_session_conv(t: &mut Tasuke, session_id: &agent::SessionId, running: b
         conv.title_manual = session.has_manual_title();
         conv.title_generated = session.has_explicit_title();
         conv.project = session.project().map(str::to_owned);
+        conv.completed = session.is_completed();
+        conv.pinned = session.is_pinned();
         conv.transcript = transcript;
         conv.daemon_running = running;
         conv.session = Some(session);
@@ -638,6 +657,14 @@ pub fn on_daemon_event(t: &mut Tasuke, ev: tasuke_daemon::DaemonEvent, cx: &mut 
                     return;
                 }
                 c.daemon_running = true;
+                if c.completed {
+                    if let Some(session) = c.session.as_mut()
+                        && let Err(e) = session.set_completed(false)
+                    {
+                        log::warn!("reopening completed session on daemon prompt: {e}");
+                    }
+                    c.completed = false;
+                }
                 if c.title.is_empty() {
                     c.title = agent::session::suggested_title(&text);
                 }
@@ -650,6 +677,7 @@ pub fn on_daemon_event(t: &mut Tasuke, ev: tasuke_daemon::DaemonEvent, cx: &mut 
                 }
                 c.sent += 1;
                 c.updated = now;
+                c.turn_started = Some(now);
                 c.project.clone()
             } else {
                 None
@@ -672,10 +700,20 @@ pub fn on_daemon_event(t: &mut Tasuke, ev: tasuke_daemon::DaemonEvent, cx: &mut 
             if t.conversation(id).is_some_and(|c| c.turn.is_some()) {
                 return;
             }
+            let now = t.now();
             if !finished
                 && let Some(c) = t.conversation_mut(id)
             {
                 c.daemon_running = true;
+                c.turn_started.get_or_insert_with(|| c.transcript.last_user_at().unwrap_or(now));
+                if c.completed {
+                    if let Some(session) = c.session.as_mut()
+                        && let Err(e) = session.set_completed(false)
+                    {
+                        log::warn!("reopening completed session on daemon prompt: {e}");
+                    }
+                    c.completed = false;
+                }
             }
             // Deduplicate pending approval ToolCall replays from subscribe snapshots
             // when the same call was already loaded from the session file on disk.
@@ -690,6 +728,7 @@ pub fn on_daemon_event(t: &mut Tasuke, ev: tasuke_daemon::DaemonEvent, cx: &mut 
             t.apply(id, vec![map(event)], cx);
             if finished && let Some(c) = t.conversation_mut(id) {
                 c.daemon_running = false;
+                c.turn_started = None;
             } else if asks_approval {
                 focus_if_blank(t, id);
             }
@@ -706,8 +745,14 @@ pub fn on_daemon_event(t: &mut Tasuke, ev: tasuke_daemon::DaemonEvent, cx: &mut 
             }
             let need_reload = (running && existed_idle)
                 || t.conversation(id).is_some_and(|c| !running && c.transcript.busy);
+            let now = t.now();
             if let Some(c) = t.conversation_mut(id) {
                 c.daemon_running = running;
+                if running {
+                    c.turn_started.get_or_insert_with(|| c.transcript.last_user_at().unwrap_or(now));
+                } else {
+                    c.turn_started = None;
+                }
             }
             if need_reload
                 && let Backend::Live(env) = &t.backend
@@ -722,6 +767,8 @@ pub fn on_daemon_event(t: &mut Tasuke, ev: tasuke_daemon::DaemonEvent, cx: &mut 
                     }
                     c.title_manual = session.has_manual_title();
                     c.title_generated = session.has_explicit_title();
+                    c.completed = session.is_completed();
+                    c.pinned = session.is_pinned();
                     c.transcript = transcript;
                     c.updated = updated;
                     c.session = Some(session);
@@ -994,6 +1041,9 @@ fn ensure_remote_conv(
             .unwrap_or_else(|| format!("Session on {machine}"));
         c.project = summary.and_then(|s| s.project);
         c.daemon_running = running;
+        if running {
+            c.turn_started = Some(updated);
+        }
         c.remote = Some(RemoteConv {
             machine: entry.map(|m| m.name).unwrap_or_else(|| machine.to_owned()),
             address: address.to_owned(),
@@ -1104,6 +1154,9 @@ pub fn on_remote_daemon_event(
                 );
                 if !already_last {
                     c.transcript.user(&text, when);
+                    c.turn_started = Some(now);
+                } else {
+                    c.turn_started.get_or_insert(now);
                 }
                 c.sent += 1;
                 c.updated = now;
@@ -1113,8 +1166,10 @@ pub fn on_remote_daemon_event(
         DaemonEvent::TurnEvent { session_id, event, .. } => {
             let finished = matches!(event, agent::Event::TurnFinished { .. } | agent::Event::Error { .. });
             let id = ensure_remote_conv(t, &machine, &address, &session_id, !finished, cx);
+            let now = t.now();
             if !finished && let Some(c) = t.conversation_mut(id) {
                 c.daemon_running = true;
+                c.turn_started.get_or_insert_with(|| c.transcript.last_user_at().unwrap_or(now));
             }
             // Deduplicate pending approval ToolCall replays from subscribe snapshots
             // when the call is already present from GetTranscript.
@@ -1127,6 +1182,7 @@ pub fn on_remote_daemon_event(
             if finished {
                 if let Some(c) = t.conversation_mut(id) {
                     c.daemon_running = false;
+                    c.turn_started = None;
                     if let Some(r) = &mut c.remote {
                         r.starting = false;
                     }
@@ -1141,8 +1197,14 @@ pub fn on_remote_daemon_event(
                     let not_loading = c.remote.as_ref().is_none_or(|r| !r.loading);
                     not_loading && ((running && c.is_empty()) || (!running && c.transcript.busy))
                 });
+                let now = t.now();
                 if let Some(c) = t.conversation_mut(id) {
                     c.daemon_running = running;
+                    if running {
+                        c.turn_started.get_or_insert_with(|| c.transcript.last_user_at().unwrap_or(now));
+                    } else {
+                        c.turn_started = None;
+                    }
                     if need_reload && let Some(r) = &mut c.remote {
                         r.loading = true;
                     }
@@ -1946,6 +2008,18 @@ pub fn save_collapsed_projects(env: &Env, groups: &std::collections::BTreeSet<St
         .as_table_mut()
         .ok_or("Cannot save sidebar: invalid [window] configuration")?;
     window.insert("collapsed_projects".into(), toml::Value::try_from(groups).map_err(|e| e.to_string())?);
+    cfg.save(&env.paths).map_err(|e| format!("Could not save sidebar: {e}"))
+}
+
+pub fn save_completed_open(env: &Env, open: bool) -> Result<(), String> {
+    let mut cfg = env.load_config_checked()?;
+    let window = cfg
+        .other
+        .entry("window".to_owned())
+        .or_insert_with(|| toml::Value::Table(toml::Table::new()))
+        .as_table_mut()
+        .ok_or("Cannot save sidebar: invalid [window] configuration")?;
+    window.insert("completed_open".into(), toml::Value::Boolean(open));
     cfg.save(&env.paths).map_err(|e| format!("Could not save sidebar: {e}"))
 }
 
@@ -2959,6 +3033,7 @@ mod tests {
         save_last_project(&env(), Some("example"));
         let groups = ["".to_owned(), "example".to_owned()].into_iter().collect();
         save_collapsed_projects(&env(), &groups).unwrap();
+        save_completed_open(&env(), true).unwrap();
         let local = ModelChoice::Local(ModelId::new("gemma-4-31b"));
         let cloud = ModelChoice::Cloud(tasuke_models::CloudModelRef {
             provider: CloudProvider::Google,
@@ -2975,6 +3050,7 @@ mod tests {
             assert_eq!(app.models.effort, effort);
             assert_eq!(app.models.recent_models, choices);
             assert_eq!(app.collapsed_projects, groups);
+            assert!(app.completed_open);
             assert_eq!(app.last_project.as_deref(), Some("example"));
         }
         std::fs::remove_dir_all(dir).unwrap();

@@ -877,6 +877,7 @@ fn dispatch(req: Request, inner: &Arc<Inner>, origin: &Origin) -> Response {
                     .into_iter()
                     .map(|s| SessionSummary {
                         running: st.active_turns.contains_key(s.id()),
+                        pinned: s.is_pinned(),
                         id: s.id().clone(),
                         title: s.title().to_owned(),
                         project: s.project().map(str::to_owned),

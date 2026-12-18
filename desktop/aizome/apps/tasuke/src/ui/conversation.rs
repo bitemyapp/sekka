@@ -2,6 +2,7 @@
 //! composer, things to ask) until something is sent, then its transcript
 //! with the composer under it.
 
+use std::path::Path;
 use std::rc::Rc;
 
 use aizome_kit::prelude::*;
@@ -25,8 +26,77 @@ use crate::widgets::prose::prose;
 /// Answers' text size.
 pub(crate) const ANSWER: f64 = 14.0;
 
-pub(crate) fn look(role: Role, size: f64) -> Look<Msg> {
-    Look { size, open: Rc::new(Msg::OpenLink), copy: Rc::new(Msg::Copy), role }
+pub(crate) fn look<'a>(app: &'a Tasuke, role: Role, size: f64) -> Look<'a, Msg> {
+    Look {
+        size,
+        open: Rc::new(Msg::OpenLink),
+        copy: Rc::new(Msg::Copy),
+        image: Rc::new(move |path, alt, url| markdown_image(app, path, alt, url)),
+        role,
+    }
+}
+
+/// An inline local photo inside an assistant's Markdown answer.
+fn markdown_image(app: &Tasuke, path: &Path, alt: &str, url: &str) -> Element<Msg> {
+    let open_url = if url.starts_with("file://") { url.to_owned() } else { format!("file://{}", path.display()) };
+    let path_str = path.display().to_string();
+    let label = if !alt.trim().is_empty() {
+        alt.trim().to_owned()
+    } else {
+        path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| url.to_owned())
+    };
+    let preview: Element<Msg> = match app.thumb(path) {
+        Some(Thumb::Ready(img)) => {
+            let s = img.size();
+            let scale = (360.0 / s.height.max(1.0)).min(1.0);
+            let w = (s.width * scale).max(24.0).round();
+            let h = (s.height * scale).max(24.0).round();
+            let framed = container(image(img.clone()).width(w).height(h)).border(Edge::Line).padding(1.0);
+            let menu = Menu::new("Image")
+                .item(MenuItem::new("Copy Image", Msg::CopyImage(path.to_path_buf())))
+                .item(MenuItem::new("Copy File", Msg::CopyFile(path.to_path_buf())))
+                .item(MenuItem::new("Copy Path", Msg::Copy(path_str)))
+                .separator()
+                .item(MenuItem::new("Open", Msg::OpenLink(open_url.clone())));
+            let clickable = mouse_area(framed)
+                .on_press(Msg::OpenLink(open_url))
+                .cursor(aizome_kit::sidestep_ui::Cursor::Pointer)
+                .tooltip(format!("{label} (click to open · right-click to copy)"));
+            return context_menu(clickable, menu).into();
+        }
+        Some(Thumb::Missing(_)) => container(
+            row![
+                icon(Icon::FileImage).size(14.0).role(Role::Accent),
+                text(compact_name(&label, 48)).size(12.5).role(Role::Accent),
+            ]
+            .spacing(6.0)
+            .align(Align::Center),
+        )
+        .padding([5.0, 10.0])
+        .fill(Tone::Sunk)
+        .border(Edge::Line)
+        .into(),
+        _ => container(
+            row![
+                icon(Icon::FileImage).size(14.0).role(Role::Text3),
+                text(format!("Loading {}…", compact_name(&label, 40))).size(12.0).role(Role::Text3),
+            ]
+            .spacing(6.0)
+            .align(Align::Center),
+        )
+        .padding([5.0, 10.0])
+        .fill(Tone::Sunk)
+        .border(Edge::Line)
+        .into(),
+    };
+    let menu = Menu::new("Image")
+        .item(MenuItem::new("Copy Path", Msg::Copy(path_str)))
+        .item(MenuItem::new("Open", Msg::OpenLink(open_url.clone())));
+    let clickable = mouse_area(preview)
+        .on_press(Msg::OpenLink(open_url))
+        .cursor(aizome_kit::sidestep_ui::Cursor::Pointer)
+        .tooltip(path.display().to_string());
+    context_menu(clickable, menu).into()
 }
 
 pub fn view(app: &Tasuke, c: &Conversation) -> Element<Msg> {
@@ -124,6 +194,40 @@ fn header(app: &Tasuke, c: &Conversation) -> Element<Msg> {
     }
     items.push(tooltip(column_of(details).width(Fill).spacing(1.0), tip).width(Fill));
     if !c.is_empty() {
+        if !c.completed {
+            let pin_label = if c.pinned { "Unpin conversation" } else { "Pin conversation to top" };
+            items.push(
+                icon_button(Icon::Pin)
+                    .compact()
+                    .selected(c.pinned)
+                    .on_press(Msg::SetPinned(id, !c.pinned))
+                    .id("pin-thread")
+                    .label(pin_label)
+                    .tooltip(pin_label)
+                    .into(),
+            );
+        }
+        if c.completed {
+            items.push(
+                button("Completed")
+                    .icon(Icon::CircleCheck)
+                    .compact()
+                    .on_press(Msg::SetCompleted(id, false))
+                    .id("reopen-thread")
+                    .tooltip("Completed · click to move back to active")
+                    .into(),
+            );
+        } else if !c.is_busy() && !c.needs_you() {
+            items.push(
+                icon_button(Icon::CircleCheck)
+                    .compact()
+                    .on_press(Msg::SetCompleted(id, true))
+                    .id("complete-thread")
+                    .label("Mark completed")
+                    .tooltip("Mark completed")
+                    .into(),
+            );
+        }
         items.push(
             icon_button(Icon::Pencil)
                 .compact()
@@ -359,7 +463,7 @@ fn gap(prev: Option<&Body>, this: &Body) -> f64 {
 fn transcript(app: &Tasuke, c: &Conversation) -> Element<Msg> {
     let items = &c.transcript.items;
     let rows = fold::rows(items);
-    let answer = look(Role::Text, ANSWER);
+    let answer = look(app, Role::Text, ANSWER);
     let mut children: Vec<Element<Msg>> = Vec::with_capacity(rows.len() + 1);
     let mut prev: Option<&Body> = None;
     for r in &rows {
@@ -436,7 +540,7 @@ fn working(app: &Tasuke, c: &Conversation) -> Option<Element<Msg>> {
     )
 }
 
-fn item_view(app: &Tasuke, c: &Conversation, index: usize, answer: &Look<Msg>) -> Element<Msg> {
+fn item_view(app: &Tasuke, c: &Conversation, index: usize, answer: &Look<'_, Msg>) -> Element<Msg> {
     let items = &c.transcript.items;
     let item = &items[index];
     match &item.body {
@@ -473,7 +577,18 @@ fn item_view(app: &Tasuke, c: &Conversation, index: usize, answer: &Look<Msg>) -
                 icon_button(Icon::Copy).on_press(Msg::Copy(a.text.clone())).tooltip("Copy the answer as Markdown");
             let footer = match &a.model {
                 Some(choice) => {
-                    row![text(app.models.choice_label(choice)).size(11.5).role(Role::Text3).width(Fill), copy]
+                    let brand = super::brand_icons::Brand::from_provider(choice.provider());
+                    row![
+                        row![
+                            super::brand_icons::brand_icon_inline(brand, 12.0, false),
+                            text(app.models.choice_name(choice)).size(11.5).role(Role::Text3).width(Fill),
+                        ]
+                        .align(Align::Center)
+                        .spacing(5.0)
+                        .width(Fill),
+                        copy,
+                    ]
+                    .align(Align::Center)
                 }
                 None => row![spacer(), copy],
             };

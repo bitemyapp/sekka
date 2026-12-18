@@ -319,6 +319,8 @@ pub struct SessionSummary {
     pub created: Timestamp,
     pub updated: Timestamp,
     pub running: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pinned: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

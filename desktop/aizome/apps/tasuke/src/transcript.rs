@@ -201,6 +201,14 @@ impl Transcript {
         })
     }
 
+    /// Timestamp of the person's most recent message, if any.
+    pub fn last_user_at(&self) -> Option<Millis> {
+        self.items.iter().rev().find_map(|i| match &i.body {
+            Body::User { at, .. } => Some(*at),
+            _ => None,
+        })
+    }
+
     pub fn tool_mut(&mut self, call_id: &str) -> Option<&mut Tool> {
         self.items.iter_mut().rev().find_map(|i| match &mut i.body {
             Body::Tool(t) if t.call_id == call_id => Some(&mut **t),

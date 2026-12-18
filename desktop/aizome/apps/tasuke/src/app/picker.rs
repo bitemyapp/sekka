@@ -169,7 +169,7 @@ impl Models {
         if name.starts_with(provider) { name } else { format!("{provider} · {name}") }
     }
 
-    fn choice_name(&self, choice: &ModelChoice) -> String {
+    pub(crate) fn choice_name(&self, choice: &ModelChoice) -> String {
         match choice {
             ModelChoice::Local(id) => self.catalog.get(id).map(|e| e.name.clone()).unwrap_or_else(|| id.0.clone()),
             ModelChoice::Cloud(r) => self.cloud_name(r),
