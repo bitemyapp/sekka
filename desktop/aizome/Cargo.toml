@@ -22,6 +22,9 @@ aizome-face = { path = "crates/aizome-face" }
 aizome-kit = { path = "crates/aizome-kit" }
 aizome-apps = { path = "crates/aizome-apps" }
 aizome-sys = { path = "crates/aizome-sys" }
+# Typestate support: one type per state, and proofs for the checks a
+# transition must not skip.
+aizome-typestate = { path = "crates/aizome-typestate" }
 aizome-search = { path = "crates/aizome-search" }
 aizome-gamepad = { path = "crates/aizome-gamepad" }
 aizome-sofa = { path = "crates/aizome-sofa" }
