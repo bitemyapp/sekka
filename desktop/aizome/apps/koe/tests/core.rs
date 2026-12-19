@@ -185,6 +185,57 @@ async fn local_whisper_recognizes_jfk() {
     );
 }
 
+/// Word errors in `heard` against `said`, for each word said, whatever the
+/// case and punctuation.
+#[cfg(feature = "local")]
+fn word_error_rate(said: &str, heard: &str) -> f64 {
+    let words = |text: &str| -> Vec<String> {
+        text.to_lowercase()
+            .split(|c: char| !c.is_alphanumeric() && c != '\'')
+            .filter(|w| !w.is_empty())
+            .map(str::to_owned)
+            .collect()
+    };
+    let (said, heard) = (words(said), words(heard));
+    let mut row: Vec<usize> = (0..=heard.len()).collect();
+    for (i, word) in said.iter().enumerate() {
+        let mut diagonal = std::mem::replace(&mut row[0], i + 1);
+        for (j, other) in heard.iter().enumerate() {
+            let substituted = diagonal + usize::from(word != other);
+            diagonal = row[j + 1];
+            row[j + 1] = substituted.min(diagonal + 1).min(row[j] + 1);
+        }
+    }
+    row[heard.len()] as f64 / said.len() as f64
+}
+/// Two minutes of prose that doesn't repeat, with the Sekka pack's hints:
+/// whole 30-second windows of it used to come back as a word or two.
+#[cfg(feature = "local")]
+#[tokio::test]
+#[ignore = "requires KOE_TEST_MODEL and flite; runs actual offline recognition"]
+async fn local_whisper_keeps_all_of_a_long_dictation() {
+    let said = include_str!("long-dictation.txt").replace('\n', " ");
+    let mut config = Config::default();
+    config.engine.model = std::env::var("KOE_TEST_MODEL").unwrap().into();
+    config.engine.prompt = "Aizome, Sekka, Koe".into();
+    let recognizer = koe::engine::Recognizer::new(config.engine);
+    let dir = tempfile::tempdir().unwrap();
+    let mut lost = vec![];
+    for voice in ["slt", "rms", "awb"] {
+        let wav = dir.path().join(voice).with_extension("wav");
+        let flite = std::process::Command::new("flite").args(["-voice", voice, "-t", &said, "-o"]).arg(&wav).status();
+        assert!(flite.unwrap().success());
+        let samples = audio::read_wav(&wav, 300).unwrap();
+        let heard = recognizer.transcribe(samples, Default::default()).await.unwrap();
+        let errors = word_error_rate(&said, &heard);
+        println!("{voice}: {:.1}% word errors", errors * 100.0);
+        if errors > 0.2 {
+            lost.push(format!("{voice}: {:.1}% word errors: {heard}", errors * 100.0));
+        }
+    }
+    assert!(lost.is_empty(), "{lost:#?}");
+}
+
 #[test]
 fn the_annotated_example_is_a_valid_configuration() {
     let config: koe::config::Config = toml::from_str(include_str!("../data/koe.example.toml")).unwrap();
