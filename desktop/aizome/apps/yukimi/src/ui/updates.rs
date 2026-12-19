@@ -315,6 +315,11 @@ pub fn page(app: &Yukimi) -> Element<Msg> {
         if app.sekka() && model.setup.kind == Kind::Flake {
             c = c.push(early(app));
         }
+        if let Some(warning) =
+            super::shadow_banner(app, super::link("Manage in Installed", Msg::Show(crate::app::Page::Installed)))
+        {
+            c = c.push(warning);
+        }
     }
     if let Some(moves) = &moves {
         let older = checks::older(moves);

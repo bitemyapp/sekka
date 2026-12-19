@@ -158,7 +158,12 @@ fn freshness(app: &Yukimi) -> (String, String) {
 fn tiles(app: &Yukimi) -> Element<Msg> {
     let model = &app.model;
     let (chosen, mine) = package_counts(app);
-    let mut line = format!("{chosen} chosen for everyone and {mine} just for you");
+    let shadowing = model.shadowing_user_packages().len();
+    let mut line = if shadowing > 0 {
+        format!("{chosen} chosen for everyone and {mine} just for you ({shadowing} overriding the system)")
+    } else {
+        format!("{chosen} chosen for everyone and {mine} just for you")
+    };
     match &model.store {
         Some(store) => line.push_str(&format!(
             ", with {} more that your desktops and settings bring.",
@@ -433,6 +438,9 @@ pub fn page(app: &Yukimi) -> Element<Msg> {
     let mut c = column![hero(app)].spacing(18.0).width(Fill);
     for problem in &app.model.problems {
         c = c.push(banner(Icon::TriangleAlert, Role::Warning, problem.clone()));
+    }
+    if let Some(warning) = super::shadow_banner(app, link("Manage in Installed", Msg::Show(Page::Installed))) {
+        c = c.push(warning);
     }
     c = c.push(tiles(app));
     c = c.push(

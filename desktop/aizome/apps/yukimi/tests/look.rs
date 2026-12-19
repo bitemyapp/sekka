@@ -227,3 +227,150 @@ fn cancel(h: &mut Harness<Yukimi>, w: aizome_kit::WindowKey) {
         h.click(w, r.center());
     }
 }
+
+/// User Nix profile overrides, inspector sheet, and history sheet.
+#[test]
+fn user_profile_pictures() {
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    use aizome_yukimi::app::{Clock, Runner, Source};
+    use yukimi_store::StorePath;
+    use yukimi_system::generations::Generation;
+    use yukimi_system::profile::{Element, Shadow, ShadowKind};
+
+    let Some(dir) = std::env::var_os("YUKIMI_PICTURES") else { return };
+    let dir = PathBuf::from(dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    const H1: &str = "0123456789abcdfghijklmnpqrsvwxyz";
+    const H2: &str = "zyxwvsrqpnmlkjihgfdcba9876543210";
+    const H3: &str = "11111111111111111111111111111111";
+
+    let mut model = aizome_yukimi::fixture::model();
+    model.user_profile_path = Some(PathBuf::from("/home/callen/.local/state/nix/profiles/profile"));
+    model.user_profile_generations = vec![
+        Generation {
+            number: 82,
+            link: PathBuf::from("/home/callen/.local/state/nix/profiles/profile-82-link"),
+            target: StorePath::parse(&format!("/nix/store/{H3}-profile")).unwrap(),
+            created: aizome_yukimi::fixture::NOW - 86_400,
+            nixos_version: None,
+            kernel_version: None,
+            current: false,
+            active: false,
+            booted: false,
+        },
+        Generation {
+            number: 83,
+            link: PathBuf::from("/home/callen/.local/state/nix/profiles/profile-83-link"),
+            target: StorePath::parse(&format!("/nix/store/{H1}-profile")).unwrap(),
+            created: aizome_yukimi::fixture::NOW - 7200,
+            nixos_version: None,
+            kernel_version: None,
+            current: false,
+            active: false,
+            booted: false,
+        },
+        Generation {
+            number: 84,
+            link: PathBuf::from("/home/callen/.local/state/nix/profiles/profile-84-link"),
+            target: StorePath::parse(&format!("/nix/store/{H2}-profile")).unwrap(),
+            created: aizome_yukimi::fixture::NOW - 60,
+            nixos_version: None,
+            kernel_version: None,
+            current: true,
+            active: true,
+            booted: false,
+        },
+    ];
+    model.user_packages = vec![
+        Element {
+            name: "aizome-koe".into(),
+            attr_path: None,
+            original_url: None,
+            url: None,
+            priority: Some(5),
+            store_paths: vec![StorePath::parse(&format!("/nix/store/{H1}-aizome-koe-0.1.0")).unwrap()],
+            active: true,
+            commands: vec!["aizome-koe".into()],
+            applications: Vec::new(),
+            shadows: vec![Shadow {
+                kind: ShadowKind::Command,
+                name: "aizome-koe".into(),
+                user_target: PathBuf::from(format!("/nix/store/{H1}-aizome-koe-0.1.0/bin/aizome-koe")),
+                system_target: PathBuf::from(format!("/nix/store/{H2}-aizome-0.1.0/bin/aizome-koe")),
+            }],
+        },
+        Element {
+            name: "discord-startup-fix".into(),
+            attr_path: None,
+            original_url: None,
+            url: None,
+            priority: Some(5),
+            store_paths: vec![StorePath::parse(&format!("/nix/store/{H1}-discord-startup-fix")).unwrap()],
+            active: true,
+            commands: vec!["Discord".into(), "discord".into()],
+            applications: Vec::new(),
+            shadows: vec![
+                Shadow {
+                    kind: ShadowKind::Command,
+                    name: "Discord".into(),
+                    user_target: PathBuf::from(format!("/nix/store/{H1}-discord-startup-fix/bin/Discord")),
+                    system_target: PathBuf::from(format!("/nix/store/{H2}-discord-1.0.171/bin/Discord")),
+                },
+                Shadow {
+                    kind: ShadowKind::Command,
+                    name: "discord".into(),
+                    user_target: PathBuf::from(format!("/nix/store/{H1}-discord-startup-fix/bin/discord")),
+                    system_target: PathBuf::from(format!("/nix/store/{H2}-discord-1.0.171/bin/discord")),
+                },
+            ],
+        },
+        Element {
+            name: "just".into(),
+            attr_path: Some("legacyPackages.x86_64-linux.just".into()),
+            original_url: Some("flake:nixpkgs".into()),
+            url: Some("github:NixOS/nixpkgs/abc".into()),
+            priority: Some(5),
+            store_paths: vec![StorePath::parse(&format!("/nix/store/{H1}-just-1.58.0")).unwrap()],
+            active: true,
+            commands: vec!["just".into()],
+            applications: Vec::new(),
+            shadows: Vec::new(),
+        },
+        Element {
+            name: "btop".into(),
+            attr_path: Some("legacyPackages.x86_64-linux.btop".into()),
+            original_url: Some(format!("path:/nix/store/{H3}-source")),
+            url: Some(format!("path:/nix/store/{H3}-source")),
+            priority: Some(5),
+            store_paths: vec![StorePath::parse(&format!("/nix/store/{H1}-btop-1.4.5")).unwrap()],
+            active: true,
+            commands: vec!["btop".into()],
+            applications: Vec::new(),
+            shadows: Vec::new(),
+        },
+    ];
+    let model = Arc::new(model);
+    let mut app = Yukimi::with(
+        Source::Sample(model.clone()),
+        Runner::Mock(Arc::new(|_| Vec::new())),
+        Clock::Fixed(aizome_yukimi::fixture::NOW, aizome_yukimi::fixture::HOUR),
+    );
+    app.check = Some(Arc::new(aizome_yukimi::fixture::check(&model)));
+    app.index = Some(Arc::new(aizome_yukimi::fixture::index()));
+    let appearance = Appearance { theme: ThemeChoice::Night, reduced_motion: true, ..Appearance::default() };
+    let mut h = Harness::with(app, appearance, false);
+    let w = h.window();
+    h.save_png(w, dir.join("profile-overview-night.png"), 1.0);
+    h.send(Msg::Show(Page::Installed));
+    h.save_png(w, dir.join("profile-installed-night.png"), 1.0);
+    h.send(Msg::InspectUserPackage("aizome-koe".into()));
+    let sheet = h.program().user_package.as_ref().unwrap().0;
+    h.save_png(sheet, dir.join("profile-inspect-night.png"), 1.0);
+    h.send(Msg::CloseSheet(sheet));
+    h.send(Msg::OpenUserProfileHistory);
+    let history = h.program().user_profile_history.unwrap();
+    h.save_png(history, dir.join("profile-history-night.png"), 1.0);
+}

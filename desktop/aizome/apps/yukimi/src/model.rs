@@ -7,7 +7,7 @@
 //! model.rs`), read through [`Paths`] so another system's `/etc` can be
 //! looked at, and with each generation's size for the Overview.
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use yukimi_config::edit::{self, ListedPackage};
@@ -236,8 +236,12 @@ pub struct Model {
     pub info: SystemInfo,
     pub completion: yukimi_system::completion::Completion,
     pub generations: Vec<Generation>,
-    /// Packages the current user installed for themselves.
+    /// Packages the current user installed for themselves (`nix profile`).
     pub user_packages: Vec<Element>,
+    /// Where the current user's Nix profile link lives, if found.
+    pub user_profile_path: Option<PathBuf>,
+    /// Kept generations of the current user's Nix profile, oldest first.
+    pub user_profile_generations: Vec<Generation>,
     pub configured: Configured,
     /// Sekka's evaluated application ids, including desktop defaults.
     /// Kept apart from the editable lists so adding or removing an app
@@ -275,6 +279,8 @@ impl Default for Model {
             completion: Default::default(),
             generations: Vec::new(),
             user_packages: Vec::new(),
+            user_profile_path: None,
+            user_profile_generations: Vec::new(),
             configured: Configured::default(),
             installer_applications: BTreeSet::new(),
             user: String::new(),
@@ -301,11 +307,14 @@ impl Model {
         let mut setup = Setup::detect_in(&paths.etc_nixos(), paths.facts(), &yukimi_system::info::hostname());
         // Who logs in by themselves may be anyone with an account now.
         setup.facts.offer_people(&paths.people());
+        let user_profile = profile::inspect();
         let mut model = Model {
             info: SystemInfo::read(),
             completion: yukimi_system::completion::read(),
             generations: generations::system(),
-            user_packages: profile::user_elements(),
+            user_packages: user_profile.elements,
+            user_profile_path: user_profile.path,
+            user_profile_generations: user_profile.generations,
             user: std::env::var("USER").unwrap_or_default(),
             catalog: catalog::for_system(&setup.facts),
             nixpkgs: setup.facts.nixpkgs.clone(),
@@ -460,6 +469,54 @@ impl Model {
     /// Attributes the current user installed for themselves.
     pub fn user_attrs(&self) -> BTreeSet<&str> {
         self.user_packages.iter().filter_map(|e| e.package_attr()).collect()
+    }
+
+    /// Active user-profile elements that currently override a different build
+    /// in `/run/current-system/sw`.
+    pub fn shadowing_user_packages(&self) -> Vec<&Element> {
+        self.user_packages.iter().filter(|e| e.shadows_system()).collect()
+    }
+
+    /// Unique command, desktop entry, or service names shadowed by the user's
+    /// Nix profile.
+    pub fn shadowed_names(&self) -> Vec<String> {
+        let mut seen = BTreeSet::new();
+        let mut out = Vec::new();
+        for element in self.shadowing_user_packages() {
+            for shadow in &element.shadows {
+                if seen.insert(shadow.name.clone()) {
+                    out.push(shadow.name.clone());
+                }
+            }
+        }
+        out
+    }
+
+    /// Active user-profile elements installed from an unlocked flake reference
+    /// that `nix profile upgrade` can update.
+    pub fn upgradeable_user_packages(&self) -> Vec<&Element> {
+        self.user_packages.iter().filter(|e| e.can_upgrade()).collect()
+    }
+
+    /// The current generation of the user's Nix profile, if known.
+    pub fn user_profile_current_generation(&self) -> Option<&Generation> {
+        self.user_profile_generations.iter().find(|g| g.current).or_else(|| self.user_profile_generations.last())
+    }
+
+    /// The generation `nix profile rollback` switches to.
+    pub fn user_profile_previous_generation(&self) -> Option<&Generation> {
+        let current = self.user_profile_current_generation()?.number;
+        self.user_profile_generations.iter().rev().find(|g| g.number < current)
+    }
+
+    /// Whether the user's Nix profile has an earlier generation to roll back to.
+    pub fn user_profile_can_rollback(&self) -> bool {
+        self.user_profile_previous_generation().is_some()
+    }
+
+    /// How many non-current generations are kept in the user's Nix profile.
+    pub fn user_profile_old_generations(&self) -> usize {
+        self.user_profile_generations.iter().filter(|g| !g.current).count()
     }
 
     /// Why Yukimi can't change what the system installs, when it can't: it
