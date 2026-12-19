@@ -98,8 +98,16 @@ pub fn configuration(request: &InstallPlan, ids: &Identities) -> Result<String> 
     let settings = request.settings();
     let q = nix_string;
     let boot = match request.firmware() {
-        Firmware::Uefi => "boot.loader.systemd-boot.enable = true;\n  boot.loader.efi.canTouchEfiVariables = true;".into(),
-        Firmware::Bios => format!("boot.loader.grub.enable = true;\n  boot.loader.grub.device = {};\n  boot.loader.grub.useOSProber = false;", q(&request.disk().path)),
+        Firmware::Uefi => concat!(
+            "boot.loader.systemd-boot.enable = true;\n",
+            "  boot.loader.efi.canTouchEfiVariables = true;",
+        ),
+        // Resolve the disk at bootloader installation time, including on upgrades.
+        Firmware::Bios => concat!(
+            "boot.loader.grub.enable = true;\n",
+            "  calamares.grubOnBootDisk = true;\n",
+            "  boot.loader.grub.useOSProber = false;",
+        ),
     };
     let kernel = match settings.kernel {
         Kernel::Latest => "  boot.kernelPackages = pkgs.linuxPackages_latest;\n",
