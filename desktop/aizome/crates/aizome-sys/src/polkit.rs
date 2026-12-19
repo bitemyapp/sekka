@@ -41,6 +41,13 @@
 //! can serve a session. The handle follows polkit's bus owner, registers
 //! again after a restart, and retries while another shell still owns the
 //! session. Losing the owner cancels its pending conversations.
+//!
+//! The session is polkit's choice: it finds a process of the user's service
+//! manager in their display session, and takes an agent only for that one.
+//! logind chooses the display session again whenever a login of the user's
+//! starts or ends. When that moves this process to another session, the
+//! agent starts over on a fresh connection and registers there, which also
+//! cancels its pending conversations.
 
 use crate::bus::{Bus, Opts, value_u64, with_timeout};
 use crate::error::{Error, Result};
@@ -655,6 +662,39 @@ impl std::fmt::Debug for PolkitAgent {
 
 const REGISTER_RETRY: Duration = Duration::from_secs(2);
 
+/// What a worker serves the agent with: its connection, the login session
+/// to register for, and the helper that asks.
+struct Setup {
+    bus: Bus,
+    session_id: String,
+    helper: Helper,
+    /// Set when the session is polkit's choice and not the caller's.
+    follow: Option<Follow>,
+}
+
+/// polkit finds a process of the user's service manager in their display
+/// session, which logind chooses again whenever one of their logins starts
+/// or ends.
+struct Follow {
+    /// logind's word that it chose.
+    chosen: zbus::MessageStream,
+    /// The session polkit finds this process in now.
+    session: fn(&Bus) -> Option<String>,
+}
+
+/// Why a worker stopped serving on its connection.
+enum Ended {
+    /// Its handle was dropped.
+    Stopped,
+    /// Its bus went away. Another is tried after a wait.
+    Disconnected,
+    /// polkit finds this process in another session than the one registered
+    /// for. It takes a registration, and the removal of one, only for the
+    /// session the caller is in: the old one goes with this connection, and
+    /// a fresh connection registers for the new session.
+    Moved,
+}
+
 impl PolkitAgent {
     /// Serve the agent for this login session and keep it registered.
     /// Registration is asynchronous: an absent or restarting polkit, or
@@ -669,26 +709,32 @@ impl PolkitAgent {
                 .ok_or(Error::Timeout)??;
             let bus = Bus::from_connection(conn);
             let helper = Helper::find().ok_or_else(|| Error::Unavailable("polkit's agent helper".into()))?;
+            // Listen before asking, so that no choice between the two is missed.
+            let chosen = crate::power::display_session_chosen(&bus)?;
             let session_id =
-                crate::power::session_id(&bus).ok_or_else(|| Error::NotFound("no login session".into()))?;
-            Ok((bus, session_id, helper))
+                crate::power::polkit_session_id(&bus).ok_or_else(|| Error::NotFound("no login session".into()))?;
+            let follow = Follow { chosen, session: crate::power::polkit_session_id };
+            Ok(Setup { bus, session_id, helper, follow: Some(follow) })
         })
     }
 
     fn reconnecting(
         ui: impl Fn(AuthEvent) + Send + Sync + 'static,
-        mut connect: impl FnMut() -> Result<(Bus, String, Helper)> + Send + 'static,
+        mut connect: impl FnMut() -> Result<Setup> + Send + 'static,
     ) -> Result<PolkitAgent> {
         let ui: Ui = Arc::new(ui);
         Self::spawn(move |mut stopped| {
             loop {
-                let setup = connect().and_then(|(bus, session_id, helper)| {
-                    serve(&bus, helper, ui.clone()).map(|(state, changes)| (bus, session_id, state, changes))
+                let setup = connect().and_then(|Setup { bus, session_id, helper, follow }| {
+                    serve(&bus, helper, ui.clone()).map(|(state, changes)| (bus, session_id, follow, state, changes))
                 });
                 match setup {
-                    Ok((bus, session_id, state, changes)) => {
-                        if maintain(bus, session_id, state, changes, &mut stopped) {
-                            break;
+                    Ok((bus, session_id, follow, state, changes)) => {
+                        match maintain(bus, session_id, state, changes, follow, &mut stopped) {
+                            Ended::Stopped => break,
+                            // The session to register for is there already.
+                            Ended::Moved => continue,
+                            Ended::Disconnected => {}
                         }
                     }
                     Err(error) => log::warn!("aizome-sys: polkit agent setup deferred: {error}"),
@@ -714,7 +760,8 @@ impl PolkitAgent {
         let (state, changes) = serve(&bus, helper, Arc::new(ui))?;
         let worker_bus = bus.clone();
         match Self::spawn(move |mut stopped| {
-            maintain(worker_bus, session_id, state, changes, &mut stopped);
+            // The caller named the session: nothing to follow.
+            maintain(worker_bus, session_id, state, changes, None, &mut stopped);
         }) {
             Ok(agent) => Ok(agent),
             Err(error) => {
@@ -766,14 +813,17 @@ fn serve(bus: &Bus, helper: Helper, ui: Ui) -> Result<(Arc<Mutex<AgentState>>, z
     Ok((state, changes))
 }
 
-/// True when the handle was dropped; false when its bus disconnected.
+/// Keeps the agent registered for `session_id` with whichever daemon owns
+/// polkit's name, until the handle is dropped, the bus goes away, or
+/// `follow` says polkit finds this process in another session.
 fn maintain(
     bus: Bus,
     session_id: String,
     state: Arc<Mutex<AgentState>>,
     mut changes: zbus::MessageStream,
+    mut follow: Option<Follow>,
     stopped: &mut oneshot::Receiver<()>,
-) -> bool {
+) -> Ended {
     let locale = std::env::var("LC_ALL")
         .or_else(|_| std::env::var("LC_MESSAGES"))
         .or_else(|_| std::env::var("LANG"))
@@ -826,6 +876,7 @@ fn maintain(
             Stop,
             Disconnected,
             Changed,
+            Chosen,
             Retry,
         }
         let next = zbus::block_on(futures_lite::future::or(
@@ -834,18 +885,37 @@ fn maintain(
                 Next::Stop
             },
             async {
-                let next = async {
-                    match changes.next().await {
-                        Some(Ok(_)) => Next::Changed,
-                        _ => Next::Disconnected,
-                    }
-                };
+                let next = futures_lite::future::or(
+                    async {
+                        match changes.next().await {
+                            Some(Ok(_)) => Next::Changed,
+                            _ => Next::Disconnected,
+                        }
+                    },
+                    async {
+                        match follow.as_mut() {
+                            Some(follow) => match follow.chosen.next().await {
+                                Some(Ok(_)) => Next::Chosen,
+                                _ => Next::Disconnected,
+                            },
+                            None => std::future::pending().await,
+                        }
+                    },
+                );
                 if !registered { with_timeout(REGISTER_RETRY, next).await.unwrap_or(Next::Retry) } else { next.await }
             },
         ));
         match next {
-            Next::Stop => break true,
-            Next::Disconnected => break false,
+            Next::Stop => break Ended::Stopped,
+            Next::Disconnected => break Ended::Disconnected,
+            Next::Chosen => {
+                if let Some(follow) = follow.as_ref()
+                    && (follow.session)(&bus).is_some_and(|now| now != session_id)
+                {
+                    log::info!("aizome-sys: polkit agent follows the display session");
+                    break Ended::Moved;
+                }
+            }
             Next::Retry | Next::Changed => {
                 // Reconcile queued signals with the current owner. An
                 // initial snapshot can already include a queued change.
@@ -900,33 +970,92 @@ impl Drop for PolkitAgent {
 mod tests {
     use super::*;
 
+    /// A bus of the test's own, and its address.
+    struct Daemon(Child, String);
+    impl Daemon {
+        fn start() -> Option<Self> {
+            let mut child = Command::new("dbus-daemon")
+                .args(["--session", "--nofork", "--print-address"])
+                .stdout(Stdio::piped())
+                .spawn()
+                .ok()?;
+            let mut address = String::new();
+            BufReader::new(child.stdout.take().unwrap()).read_line(&mut address).unwrap();
+            // A build sandbox has the program but no /etc/dbus-1 for
+            // --session to read: the daemon exits without an address.
+            if address.trim().is_empty() {
+                let _ = child.wait();
+                return None;
+            }
+            Some(Self(child, address.trim().into()))
+        }
+    }
+    impl Drop for Daemon {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    fn wait_serving(bus: &Bus) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while zbus::block_on(bus.connection().object_server().interface::<_, Agent>(AGENT_PATH)).is_err() {
+            assert!(std::time::Instant::now() < deadline, "agent never served");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn unused(bus: Bus, follow: Option<Follow>) -> Setup {
+        Setup { bus, session_id: "7".into(), helper: Helper::Program("/unused".into()), follow }
+    }
+
+    #[test]
+    fn a_session_polkit_moves_the_agent_to_is_registered_for_at_once() {
+        let Some(daemon) = Daemon::start() else {
+            eprintln!("skipping: no dbus-daemon");
+            return;
+        };
+        let address = daemon.1.clone();
+        let (tx, rx) = mpsc::channel();
+        let agent = PolkitAgent::reconnecting(
+            |_| {},
+            move || {
+                let bus = Bus::at(&address)?;
+                // Stands in for logind's word that it chose again.
+                let rule = zbus::MatchRule::builder()
+                    .msg_type(zbus::message::Type::Signal)
+                    .interface("org.example.Logins")?
+                    .member("Chosen")?
+                    .build();
+                let chosen = zbus::block_on(zbus::MessageStream::for_match_rule(rule, bus.connection(), Some(8)))?;
+                tx.send(bus.clone()).unwrap();
+                // polkit finds the process in session 8, not the 7 registered for.
+                Ok(unused(bus, Some(Follow { chosen, session: |_| Some("8".into()) })))
+            },
+        )
+        .unwrap();
+        let first_bus = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        wait_serving(&first_bus);
+        // Nothing moves the agent until logind says it chose.
+        assert!(rx.recv_timeout(Duration::from_millis(300)).is_err());
+        let logind = Bus::at(&daemon.1).unwrap();
+        zbus::block_on(logind.connection().emit_signal(
+            None::<()>,
+            "/org/example",
+            "org.example.Logins",
+            "Chosen",
+            &(),
+        ))
+        .unwrap();
+        // A fresh connection, and without the wait a lost bus has.
+        let second_bus = rx.recv_timeout(REGISTER_RETRY / 2).unwrap();
+        wait_serving(&second_bus);
+        assert!(zbus::block_on(first_bus.connection().object_server().interface::<_, Agent>(AGENT_PATH)).is_err());
+        assert!(agent.is_running());
+    }
+
     #[test]
     fn setup_failure_and_bus_loss_reconnect_until_the_handle_is_dropped() {
-        struct Daemon(Child, String);
-        impl Daemon {
-            fn start() -> Option<Self> {
-                let mut child = Command::new("dbus-daemon")
-                    .args(["--session", "--nofork", "--print-address"])
-                    .stdout(Stdio::piped())
-                    .spawn()
-                    .ok()?;
-                let mut address = String::new();
-                BufReader::new(child.stdout.take().unwrap()).read_line(&mut address).unwrap();
-                // A build sandbox has the program but no /etc/dbus-1 for
-                // --session to read: the daemon exits without an address.
-                if address.trim().is_empty() {
-                    let _ = child.wait();
-                    return None;
-                }
-                Some(Self(child, address.trim().into()))
-            }
-        }
-        impl Drop for Daemon {
-            fn drop(&mut self) {
-                let _ = self.0.kill();
-                let _ = self.0.wait();
-            }
-        }
         let Some(first) = Daemon::start() else {
             eprintln!("skipping: no dbus-daemon");
             return;
@@ -944,17 +1073,10 @@ mod tests {
                 }
                 let bus = Bus::at(if attempt == 2 { &first_address } else { &second_address })?;
                 tx.send(bus.clone()).unwrap();
-                Ok((bus, "7".into(), Helper::Program("/unused".into())))
+                Ok(unused(bus, None))
             },
         )
         .unwrap();
-        let wait_serving = |bus: &Bus| {
-            let deadline = std::time::Instant::now() + Duration::from_secs(5);
-            while zbus::block_on(bus.connection().object_server().interface::<_, Agent>(AGENT_PATH)).is_err() {
-                assert!(std::time::Instant::now() < deadline, "agent never served");
-                std::thread::sleep(Duration::from_millis(20));
-            }
-        };
         let first_bus = rx.recv_timeout(Duration::from_secs(5)).unwrap();
         wait_serving(&first_bus);
         drop(first);

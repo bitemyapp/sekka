@@ -2391,7 +2391,10 @@ waiting on that lock in the user manager, then ends the session in its place
 (`aizome-session --end-session`). The launcher removes the variables it
 imported, and `aizome.service` removes the compositor's in `ExecStopPost=`,
 however the compositor stops; a unit test in `aizome-comp-core` keeps that list
-equal to what the compositor exports. Before a session, the launcher resets
+equal to what the compositor exports. Among its variables the launcher names
+the login it runs in (`XDG_SESSION_ID`), which the compositor takes its seat
+from: left to look, the seat library takes the user's display session, another
+login when a text one was open first. Before a session, the launcher resets
 only the failed units bound to the session targets. See the
 [orphaned-session incident](docs/incidents/2026-10-28-aizome-orphaned-session.md).
 The [session lifecycle review](docs/aizome-session-lifecycle.md) records the
@@ -2418,7 +2421,11 @@ environment must equal its environment before the first one, and a login must
 reset a failed unit bound to the session but not an unrelated one.
 The greeter VM keeps the user manager alive, checks that the old desktop
 ends and that the user manager's environment is back to its state before the
-first login, and logs the same user back in. These are component checks; they
+first login, and logs the same user back in. `aizome-checks.prior-login` starts
+the desktop after a login over SSH, three ways: logged in by greetd itself, at
+the login screen, and from a text console. Each must put the desktop on the
+screen and answer an administrator's task with the password dialog, and Sign
+Out must end that login and no other. These are component checks; they
 do not qualify an ISO or physical suspend/resume. A user manager that dies
 takes the session, and the watch, with it.
 

@@ -78,8 +78,9 @@ runs on a worker, never the interface thread.
 
 Renderer advice compares the current setting with the setting at compositor
 startup. A GPU fallback or explicit startup renderer override alone does not
-request another login. Sign Out uses logind's display-session lookup when
-systemd-launched applications have no `XDG_SESSION_ID`.
+request another login. Sign Out ends the login the session's launcher named
+(`XDG_SESSION_ID`), and uses logind's display-session lookup when a
+systemd-launched application has none.
 
 Startup environment values are compared with the active system's
 `etc/xdg/aizome/environment` and the user's environment file. Variables
