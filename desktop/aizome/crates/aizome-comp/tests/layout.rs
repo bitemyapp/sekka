@@ -466,3 +466,225 @@ fn stale_resize_anchor_does_not_reposition_window_after_move() {
         c.wait_windows("client committed distinct size at moved origin", |ws| ws[0].geometry.w == 520)[0].geometry;
     assert_eq!(after, Rect::new(100, 120, 520, 340));
 }
+
+#[test]
+fn mixed_ssd_and_csd_tab_group_stays_flush_with_menu_bar_across_switches_deskbar_height_and_dissolve() {
+    const BEVEL_LO: u32 = 0x0b0c12;
+    const FOCUS: u32 = 0xe0af68;
+    const CSD_COLOR: u32 = 0x336699;
+    const SSD_COLOR: u32 = 0x996633;
+
+    let c = start(Options::default());
+    let shell = shell(&c);
+    let ssd_app = c.client(Spec::new("hotaru", SSD_COLOR).title("Hotaru").size(600, 400));
+    let hotaru = c.wait_window("hotaru");
+    let csd_app = c.client(Spec::new("claude", CSD_COLOR).title("Claude").csd().size(600, 400));
+    let claude = c.wait_window("claude");
+    assert!(!hotaru.client_side_decorations);
+    assert!(claude.client_side_decorations);
+
+    let area_w = 1280 - DESKBAR;
+    let want_ssd = Rect::new(1, BAR + 25, area_w - 2, 800 - BAR - 26);
+    let want_csd = Rect::new(0, BAR + 22, area_w, 800 - BAR - 22);
+
+    // Maximize SSD, then stack CSD onto it (the exact path that previously
+    // copied SSD insets onto the CSD tab and opened a 3pt top / 1pt left gap).
+    c.ok(Request::Fill { id: Some(hotaru.id), state: Some(true) });
+    c.wait_windows("SSD filled", |ws| ws.iter().any(|w| w.id == hotaru.id && w.geometry == want_ssd));
+    c.ok(Request::Stack { a: hotaru.id, b: claude.id });
+    c.wait_windows("CSD stacked onto filled SSD", |ws| {
+        ws.iter().any(|w| w.id == claude.id && w.group_active && w.geometry == want_csd)
+            && ws.iter().any(|w| w.id == hotaru.id && w.geometry == want_ssd)
+    });
+    csd_app.wait_seen("CSD configured to full CSD fill size", |s| s.maximized && s.size == (want_csd.w, want_csd.h));
+    ssd_app.wait_seen("SSD configured to SSD fill size", |s| s.maximized && s.size == (want_ssd.w, want_ssd.h));
+    c.settle();
+
+    // Pixel check with CSD active: tab top border sits directly at y = BAR (no 3pt gap),
+    // tab left border and CSD content sit directly at x = 0 (no 1pt left gap).
+    let img = c.screenshot();
+    assert_px(&img, 10, BAR, rgb(BEVEL_LO), "CSD tab top border flush with menu bar");
+    assert_px(&img, 0, BAR + 10, rgb(BEVEL_LO), "CSD tab left border flush with left edge");
+    assert_px(&img, 0, BAR + 22 + 10, rgb(CSD_COLOR), "CSD content flush with left edge");
+    assert_px(&img, 20, BAR + 22, rgb(CSD_COLOR), "CSD content starts directly beneath tab");
+
+    // Switch to SSD tab: tab top border stays at y = BAR (not clipped under the
+    // menu bar), and SSD draws its frame edge + 2pt focus rail below the tab.
+    c.ok(Request::Focus { id: hotaru.id });
+    c.wait_windows("SSD active", |ws| ws.iter().any(|w| w.id == hotaru.id && w.group_active && w.focused));
+    c.settle();
+    let img = c.screenshot();
+    assert_px(&img, 10, BAR, rgb(BEVEL_LO), "SSD tab top border flush with menu bar");
+    assert_px(&img, 0, BAR + 10, rgb(BEVEL_LO), "SSD tab left border flush with left edge");
+    assert_px(&img, area_w - 20, BAR + 22, rgb(BEVEL_LO), "SSD frame top edge");
+    assert_px(&img, area_w - 20, BAR + 23, rgb(FOCUS), "SSD focus rail");
+    assert_px(&img, 1, BAR + 25 + 10, rgb(SSD_COLOR), "SSD content inside 1pt left border");
+
+    // Deskbar height-only resizes (app folding/unfolding) while SSD is active
+    // must not shift the group's CSD tab out of alignment.
+    shell.send(ShellCmd::Resize { name: "aizome-deskbar", size: (DESKBAR as u32, 520) });
+    c.settle();
+    c.ok(Request::Focus { id: claude.id });
+    c.wait_windows("CSD active after Deskbar height change", |ws| {
+        ws.iter().any(|w| w.id == claude.id && w.group_active && w.focused)
+    });
+    c.settle();
+    assert_eq!(c.window("claude").unwrap().geometry, want_csd);
+    assert_eq!(c.window("hotaru").unwrap().geometry, want_ssd);
+    let img = c.screenshot();
+    assert_px(&img, 10, BAR, rgb(BEVEL_LO), "CSD tab still flush after Deskbar height change");
+    assert_px(&img, 0, BAR + 10, rgb(BEVEL_LO), "CSD tab left border still flush");
+
+    // Also verify toggling Fill off/on from CSD preserves the shared outer free box.
+    c.ok(Request::Fill { id: Some(claude.id), state: Some(false) });
+    c.wait_windows("unfilled", |ws| ws.iter().all(|w| !w.fill));
+    let hg = c.window("hotaru").unwrap().geometry;
+    let cg = c.window("claude").unwrap().geometry;
+    assert_eq!((cg.x, cg.y, cg.w, cg.h), (hg.x - 1, hg.y - 3, hg.w + 2, hg.h + 4), "shared free outer box");
+    c.ok(Request::Fill { id: Some(claude.id), state: Some(true) });
+    c.wait_windows("refilled from CSD", |ws| {
+        ws.iter().any(|w| w.id == claude.id && w.geometry == want_csd)
+            && ws.iter().any(|w| w.id == hotaru.id && w.geometry == want_ssd)
+    });
+
+    // Closing the SSD tab dissolves the group; the standalone maximized CSD
+    // window keeps exact CSD geometry with zero top or side gap.
+    drop(ssd_app);
+    c.wait_windows("SSD closed", |ws| ws.len() == 1 && ws[0].id == claude.id && ws[0].group.is_none());
+    c.settle();
+    assert_eq!(c.window("claude").unwrap().geometry, want_csd);
+    let img = c.screenshot();
+    assert_px(&img, 10, BAR, rgb(BEVEL_LO), "standalone CSD tab flush after dissolve");
+    assert_px(&img, 0, BAR + 22 + 10, rgb(CSD_COLOR), "standalone CSD content flush after dissolve");
+}
+
+#[test]
+fn deskbar_height_only_resize_does_not_refit_windows_while_width_resize_does() {
+    let c = start(Options::default());
+    let shell = shell(&c);
+    let app = c.client(Spec::new("filled", 0x6688aa).size(600, 400));
+    let w = c.wait_window("filled");
+    c.ok(Request::Fill { id: Some(w.id), state: Some(true) });
+    let initial = Rect::new(1, BAR + 25, 1280 - DESKBAR - 2, 800 - BAR - 26);
+    c.wait_windows("filled beside Deskbar", |ws| ws[0].geometry == initial);
+    app.wait_seen("initial fill configured", |s| s.maximized && s.size == (initial.w, initial.h));
+    c.settle();
+    let configures_before = app.seen().configures;
+
+    // Height-only Deskbar resizes (same x and width, different height) must not
+    // send spurious configures or disturb the window.
+    shell.send(ShellCmd::Resize { name: "aizome-deskbar", size: (DESKBAR as u32, 520) });
+    c.settle();
+    shell.send(ShellCmd::Resize { name: "aizome-deskbar", size: (DESKBAR as u32, 240) });
+    c.settle();
+    assert_eq!(
+        app.seen().configures,
+        configures_before,
+        "height-only Deskbar resize must not trigger usable_area_changed / configure"
+    );
+    assert_eq!(c.window("filled").unwrap().geometry, initial);
+
+    // A Deskbar width change must still refit immediately.
+    shell.send(ShellCmd::Resize { name: "aizome-deskbar", size: (300, 240) });
+    c.wait_windows("widened Deskbar refits window", |ws| ws[0].geometry.w == 1280 - 300 - 2);
+}
+
+#[test]
+fn post_map_decoration_mode_change_keeps_maximized_window_flush_with_menu_bar() {
+    const BEVEL_LO: u32 = 0x0b0c12;
+    const WIN_COLOR: u32 = 0x448855;
+
+    let c = start(Options::default());
+    let _shell = shell(&c);
+    let app = c.client(Spec::new("morph", WIN_COLOR).size(600, 400));
+    let w = c.wait_window("morph");
+    let _other = c.client(Spec::new("other", 0x555555).size(300, 200));
+    let other = c.wait_window("other");
+
+    let area_w = 1280 - DESKBAR;
+    let want_ssd = Rect::new(1, BAR + 25, area_w - 2, 800 - BAR - 26);
+    let want_csd = Rect::new(0, BAR + 22, area_w, 800 - BAR - 22);
+
+    c.ok(Request::Focus { id: w.id });
+    c.ok(Request::Fill { id: Some(w.id), state: Some(true) });
+    c.wait_windows("maximized SSD", |ws| ws.iter().any(|x| x.id == w.id && x.geometry == want_ssd));
+    app.wait_seen("SSD maximized", |s| s.maximized && s.size == (want_ssd.w, want_ssd.h));
+
+    // Hold configures while switching to CSD and changing focus in flight,
+    // verifying `configure_serial` does not clobber the pending ClientSide mode.
+    app.send(Cmd::HoldConfigures(true));
+    app.wait_seen("holding configures", |s| s.holding_configures);
+    app.send(Cmd::DecorationMode(false));
+    app.wait_seen("decoration configure queued", |s| s.held_configures >= 1);
+    c.ok(Request::Focus { id: other.id });
+    c.ok(Request::Focus { id: w.id });
+    app.send(Cmd::HoldConfigures(false));
+
+    c.wait_windows("refitted after switching to CSD", |ws| {
+        ws.iter().any(|x| x.id == w.id && x.client_side_decorations && x.geometry == want_csd)
+    });
+    app.wait_seen("CSD fill size committed", |s| {
+        s.decoration_server_side == Some(false) && s.size == (want_csd.w, want_csd.h)
+    });
+    c.settle();
+    let img = c.screenshot();
+    assert_px(&img, 10, BAR, rgb(BEVEL_LO), "tab top flush after SSD->CSD switch");
+    assert_px(&img, 0, BAR + 22 + 10, rgb(WIN_COLOR), "content left flush after SSD->CSD switch");
+
+    // Switching back to SSD refits cleanly to SSD insets with tab still at y = BAR.
+    app.send(Cmd::DecorationMode(true));
+    c.wait_windows("refitted after switching back to SSD", |ws| {
+        ws.iter().any(|x| x.id == w.id && !x.client_side_decorations && x.geometry == want_ssd)
+    });
+    app.wait_seen("SSD fill size committed", |s| {
+        s.decoration_server_side == Some(true) && s.size == (want_ssd.w, want_ssd.h)
+    });
+    c.settle();
+    let img = c.screenshot();
+    assert_px(&img, 10, BAR, rgb(BEVEL_LO), "tab top flush after CSD->SSD switch");
+}
+
+#[test]
+fn interactive_resize_of_mixed_ssd_csd_tab_group_keeps_outer_frame_aligned() {
+    const BEVEL_LO: u32 = 0x0b0c12;
+
+    let c = start(Options::default());
+    let _shell = shell(&c);
+    let ssd_app = c.client(Spec::new("resize-ssd", 0xaa6633).size(500, 400));
+    let ssd = c.wait_window("resize-ssd");
+    let csd_app = c.client(Spec::new("resize-csd", 0x3366aa).csd().size(500, 400));
+    let csd = c.wait_window("resize-csd");
+
+    c.ok(Request::Stack { a: ssd.id, b: csd.id });
+    c.ok(Request::Focus { id: ssd.id });
+    c.ok(Request::Split { id: Some(ssd.id), side: Side::Right });
+    c.settle();
+    let g = c.window("resize-ssd").unwrap().geometry;
+    let left_edge = ((g.x - 2) as f64, (g.y + g.h / 2) as f64);
+
+    // Drag the SSD left frame edge 100pt left.
+    c.ok(Request::Synthesize {
+        events: vec![
+            Synthetic::PointerMotion { x: left_edge.0, y: left_edge.1 },
+            Synthetic::PointerButton { button: "left".into(), pressed: true },
+            Synthetic::PointerMotion { x: left_edge.0 - 100.0, y: left_edge.1 },
+            Synthetic::PointerButton { button: "left".into(), pressed: false },
+        ],
+    });
+    c.wait_windows("mixed group resized", |ws| {
+        ws.iter().any(|w| w.id == ssd.id && w.geometry.w == g.w + 100)
+            && ws.iter().any(|w| w.id == csd.id && w.geometry.w == g.w + 102)
+    });
+    let sg = c.window("resize-ssd").unwrap().geometry;
+    let cg = c.window("resize-csd").unwrap().geometry;
+    assert_eq!((cg.x, cg.y, cg.w, cg.h), (sg.x - 1, sg.y - 3, sg.w + 2, sg.h + 4));
+    ssd_app.wait_seen("SSD resized", |s| s.size == (sg.w, sg.h));
+    csd_app.wait_seen("CSD peer resized to matching outer frame", |s| s.size == (cg.w, cg.h));
+
+    // Switching to CSD keeps the tab top flush at y = BAR with zero gap.
+    c.ok(Request::Focus { id: csd.id });
+    c.wait_windows("CSD focused after resize", |ws| ws.iter().any(|w| w.id == csd.id && w.group_active && w.focused));
+    c.settle();
+    let img = c.screenshot();
+    assert_px(&img, cg.x + 10, BAR, rgb(BEVEL_LO), "CSD tab top still flush after mixed-group resize");
+}

@@ -227,19 +227,19 @@ impl Actions for State {
 
     /// Fill (the zoom box) on, off or toggled.
     fn set_fill(&mut self, id: WinId, on: Option<bool>) {
-        let (usable, insets) = self.usable_for(id);
+        let (usable, _) = self.usable_for(id);
         let l = self.lg.m();
         let old = l.wm.get(id).map(|w| w.rect);
-        if let Some(rect) = l.wm.set_fill(id, on, usable, insets) {
+        if let Some(rect) = l.wm.set_fill(id, on, usable) {
             after_placement(self, id, old, rect);
         }
     }
 
     fn set_split(&mut self, id: WinId, side: Side) {
-        let (usable, insets) = self.usable_for(id);
+        let (usable, _) = self.usable_for(id);
         let l = self.lg.m();
         let old = l.wm.get(id).map(|w| w.rect);
-        if let Some(rect) = l.wm.set_split(id, side, usable, insets) {
+        if let Some(rect) = l.wm.set_split(id, side, usable) {
             after_placement(self, id, old, rect);
         }
     }
@@ -291,8 +291,9 @@ impl Actions for State {
                 w.placement = Placement::Free;
                 w.restore = None;
             }
+            let m_rect = self.lg.r().wm.get(m).map(|w| w.rect).unwrap_or(rect);
             self.lg.m().invalidate_resize(m);
-            self.request_size(m, rect.w, rect.h);
+            self.request_size(m, m_rect.w, m_rect.h);
             self.configure(m);
             self.lg.m().window_changed(m);
         }
@@ -427,10 +428,20 @@ impl Actions for State {
                 .collect();
         let old_b = l.wm.get(b).map(|w| w.rect);
         let Some(changed) = l.wm.stack_at(a, b, at) else { return false };
+        let is_placed = l.wm.get(a).is_some_and(|w| !matches!(w.placement, Placement::Free | Placement::Fullscreen));
+        let placed_outer = is_placed
+            .then(|| {
+                let a_insets = l.insets_for(a);
+                l.wins.get(&a).and_then(|d| d.placed_target).map(|t| t.outset(a_insets))
+            })
+            .flatten();
         let rect = l.wm.get(a).map(|w| w.rect).unwrap_or_default();
         for m in &changed {
+            let m_rect = self.lg.r().wm.get(*m).map(|w| w.rect).unwrap_or(rect);
+            let m_target = placed_outer.map(|o| o.inset(self.lg.r().insets_for(*m))).unwrap_or(m_rect);
             self.lg.m().invalidate_resize(*m);
-            self.request_size(*m, rect.w, rect.h);
+            self.lg.m().data(*m).placed_target = is_placed.then_some(m_target);
+            self.request_size(*m, m_target.w, m_target.h);
             self.configure(*m);
         }
         let l = self.lg.m();
@@ -633,7 +644,6 @@ pub(crate) fn configure_serial(st: &mut State, id: WinId) -> Option<Serial> {
     let focused = l.wm.focused() == Some(id);
     let parked = l.wm.is_parked_window(id);
     let placement = w.placement;
-    let ssd = w.ssd;
     let rect = w.rect;
     let requested = l.wins.get(&id).and_then(|d| d.requested_size);
     let size = requested.or_else(|| (placement != Placement::Free).then_some((rect.w, rect.h)));
@@ -668,7 +678,6 @@ pub(crate) fn configure_serial(st: &mut State, id: WinId) -> Option<Serial> {
             let b = b.inset(insets);
             s.bounds = Some((b.w, b.h).into());
         }
-        s.decoration_mode = Some(if ssd { DecorationMode::ServerSide } else { DecorationMode::ClientSide });
     });
     if toplevel.is_initial_configure_sent() { toplevel.send_pending_configure() } else { None }
 }
@@ -733,11 +742,13 @@ fn after_placement(st: &mut State, id: WinId, old: Option<Rect>, mut rect: Rect)
     }
     let is_placed =
         st.lg.r().wm.get(id).is_some_and(|w| !matches!(w.placement, Placement::Free | Placement::Fullscreen));
+    let target_outer = rect.outset(st.lg.r().insets_for(id));
     let members = st.lg.r().wm.group_members(id);
     for m in &members {
+        let m_target = if *m == id { rect } else { target_outer.inset(st.lg.r().insets_for(*m)) };
         st.lg.m().invalidate_resize(*m);
-        st.lg.m().data(*m).placed_target = is_placed.then_some(rect);
-        st.request_size(*m, rect.w, rect.h);
+        st.lg.m().data(*m).placed_target = is_placed.then_some(m_target);
+        st.request_size(*m, m_target.w, m_target.h);
         st.configure(*m);
         st.lg.m().window_changed(*m);
     }
@@ -1093,7 +1104,7 @@ pub fn first_configure(st: &mut State, toplevel: &ToplevelSurface) {
         .then(|| st.lg.r().remembered.get(&app_id))
         .flatten();
     toplevel.with_pending_state(|s| {
-        let i = crate::decor::insets(s.decoration_mode != Some(DecorationMode::ClientSide));
+        let i = crate::decor::insets(s.decoration_mode == Some(DecorationMode::ServerSide));
         if let Some(u) = usable {
             let bounds = u.inset(i);
             s.bounds = Some((bounds.w, bounds.h).into());
@@ -1169,17 +1180,40 @@ pub fn window_committed(st: &mut State, id: WinId, is_root: bool) {
     let Some(m) = st.az.windows.get(&id) else { return };
     let window = m.window.clone();
     let toplevel = m.toplevel().clone();
-    // Decoration mode changes.
+    // Decoration mode changes: keep the window's outer frame stationary and
+    // ask the client for the adjusted content size so switching SSD/CSD never
+    // shifts the tab strip or opens a gap beneath the menu bar.
     let committed = toplevel.current_state();
     let ssd = committed.decoration_mode == Some(DecorationMode::ServerSide);
-    let l = st.lg.m();
-    if l.wm.get(id).is_some_and(|w| w.ssd != ssd) {
-        let old = l.wm.get(id).map(|w| w.rect).unwrap();
-        if let Some(w) = l.wm.get_mut(id) {
-            w.ssd = ssd;
+    if let Some((old_rect, new_rect)) = st.lg.m().wm.set_ssd(id, ssd) {
+        let placement = st.lg.r().wm.get(id).map(|w| w.placement).unwrap_or(Placement::Free);
+        let is_placed = !matches!(placement, Placement::Free | Placement::Fullscreen);
+        let target = if is_placed {
+            let old_insets = crate::decor::insets(!ssd);
+            let new_insets = crate::decor::insets(ssd);
+            st.lg
+                .r()
+                .wins
+                .get(&id)
+                .and_then(|d| d.placed_target)
+                .map(|t| t.outset(old_insets).inset(new_insets))
+                .unwrap_or(new_rect)
+        } else {
+            new_rect
+        };
+        st.lg.m().invalidate_resize(id);
+        st.lg.m().data(id).placed_target = is_placed.then_some(target);
+        st.lg.m().window_changed(id);
+        st.az.queue_redraw_rect(old_rect);
+        st.az.queue_redraw_rect(new_rect);
+        st.az.window_outputs_dirty = true;
+        let drawn = window.geometry().size;
+        if drawn.w != target.w || drawn.h != target.h {
+            st.request_size(id, target.w, target.h);
         }
-        l.window_changed(id);
-        st.az.queue_redraw_rect(old);
+        st.configure(id);
+        st.redraw_window(id);
+        return;
     }
     // Size changes: keep the anchored edges put while resizing from the
     // left or top; only the group's showing member sets its size.
@@ -1224,8 +1258,10 @@ pub fn window_committed(st: &mut State, id: WinId, is_root: bool) {
             if settled {
                 st.lg.m().data(id).group_sync_pending = false;
                 for other in members.into_iter().filter(|o| *o != id) {
-                    st.request_size(other, size.0, size.1);
-                    st.configure(other);
+                    if let Some(pr) = st.lg.r().wm.get(other).map(|w| w.rect) {
+                        st.request_size(other, pr.w, pr.h);
+                        st.configure(other);
+                    }
                 }
             } else if members.len() > 1 {
                 st.lg.m().data(id).group_sync_pending = true;
@@ -1240,8 +1276,10 @@ pub fn window_committed(st: &mut State, id: WinId, is_root: bool) {
             st.lg.m().data(id).group_sync_pending = false;
             let members = st.lg.r().wm.group_members(id);
             for other in members.into_iter().filter(|o| *o != id) {
-                st.request_size(other, size.0, size.1);
-                st.configure(other);
+                if let Some(pr) = st.lg.r().wm.get(other).map(|w| w.rect) {
+                    st.request_size(other, pr.w, pr.h);
+                    st.configure(other);
+                }
             }
         }
     }
@@ -1438,8 +1476,9 @@ pub fn refit_placed_windows(st: &mut State, output: &Output) {
         } else {
             // Bounds may change even when the window itself still fits: keep
             // any pending bounded resize anchors in sync with the updated work area.
-            let updated_bounds = usable.inset(insets);
-            for m in l.wm.group_members(id) {
+            let members = l.wm.group_members(id);
+            for m in members {
+                let updated_bounds = usable.inset(st.lg.r().insets_for(m));
                 if let Some(d) = st.lg.m().wins.get_mut(&m) {
                     for entry in &mut d.resize_anchors {
                         if entry.anchor.bounds.is_some() {
@@ -1492,7 +1531,15 @@ pub fn adopt_windows(st: &mut State) {
             // means nothing until the window opens again.
             w.title = title;
             w.app_id = app_id;
-            w.ssd = ssd;
+            if let Some((old_rect, new_rect)) = l.wm.set_ssd(id, ssd)
+                && new_rect != old_rect
+            {
+                let is_placed =
+                    l.wm.get(id).is_some_and(|w| !matches!(w.placement, Placement::Free | Placement::Fullscreen));
+                l.data(id).placed_target = is_placed.then_some(new_rect);
+                st.request_size(id, new_rect.w, new_rect.h);
+                st.configure(id);
+            }
             continue;
         }
         // New to the model (it opened while there was no logic): its tag
@@ -1512,6 +1559,7 @@ pub fn adopt_windows(st: &mut State) {
             st.lg.m().wm.focus(Some(id));
         }
     }
+    st.lg.m().wm.normalize_groups();
     st.az.window_outputs_dirty = true;
     st.az.queue_redraw_all();
 }

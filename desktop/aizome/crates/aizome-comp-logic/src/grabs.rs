@@ -21,7 +21,7 @@ use crate::ResizeAnchor;
 use crate::decor::{Edges, Hit};
 use crate::input::{InputExt, TabDrag};
 use crate::prelude::*;
-use crate::wm::{Rect, WinId};
+use crate::wm::{Insets, Rect, WinId};
 use aizome_comp_core::focus::Focus;
 
 /// How far a background tab moves before it tears out of its group.
@@ -334,13 +334,24 @@ pub struct ResizeGrab {
 }
 
 impl ResizeGrab {
-    fn anchor(&self, active: bool) -> ResizeAnchor {
+    fn anchor_for(&self, active: bool, src_insets: Insets, dst_insets: Insets) -> ResizeAnchor {
+        let convert = |r: Rect| if src_insets == dst_insets { r } else { r.outset(src_insets).inset(dst_insets) };
         ResizeAnchor {
             left: self.edges.contains(Edges::LEFT),
             top: self.edges.contains(Edges::TOP),
-            start: self.start_rect,
-            bounds: self.bounds,
+            start: convert(self.start_rect),
+            bounds: self.bounds.map(convert),
             active,
+        }
+    }
+
+    fn size_for(size: (i32, i32), src_insets: Insets, dst_insets: Insets) -> (i32, i32) {
+        if src_insets == dst_insets {
+            size
+        } else {
+            let ow = size.0 + src_insets.left + src_insets.right;
+            let oh = size.1 + src_insets.top + src_insets.bottom;
+            ((ow - dst_insets.left - dst_insets.right).max(1), (oh - dst_insets.top - dst_insets.bottom).max(1))
         }
     }
 }
@@ -472,16 +483,20 @@ impl PointerGrab<State> for ResizeGrab {
         } else if self.edges.contains(Edges::BOTTOM) {
             h += dy;
         }
+        let src_insets = data.lg.r().insets_for(self.win);
         if self.bounds.is_some() {
             let current_bounds = crate::actions::window_output(data, self.win)
-                .map(|o| crate::actions::window_area(&data.az, &o).inset(data.lg.r().insets_for(self.win)));
+                .map(|o| crate::actions::window_area(&data.az, &o).inset(src_insets));
             if current_bounds != self.bounds {
                 self.bounds = current_bounds;
                 for &(m, _) in &self.participants {
+                    let m_insets = data.lg.r().insets_for(m);
+                    let m_bounds = current_bounds
+                        .map(|b| if src_insets == m_insets { b } else { b.outset(src_insets).inset(m_insets) });
                     if let Some(d) = data.lg.m().wins.get_mut(&m) {
                         for entry in &mut d.resize_anchors {
                             if entry.anchor.active {
-                                entry.anchor.bounds = current_bounds;
+                                entry.anchor.bounds = m_bounds;
                             }
                         }
                     }
@@ -490,7 +505,6 @@ impl PointerGrab<State> for ResizeGrab {
         }
         let limits = size_limits(data, self.win);
         let (w, h) = clamp_resize_size(r, self.edges, w, h, limits, self.bounds);
-        let anchor = self.anchor(true);
         for m in data.lg.m().wm.group_members(self.win) {
             let current_rev = data.lg.m().data(m).geom_rev;
             match self.participants.iter_mut().find(|(p, _)| *p == m) {
@@ -515,7 +529,10 @@ impl PointerGrab<State> for ResizeGrab {
                     }
                 }
             }
-            data.request_size(m, w, h);
+            let m_insets = data.lg.r().insets_for(m);
+            let (mw, mh) = Self::size_for((w, h), src_insets, m_insets);
+            let anchor = self.anchor_for(true, src_insets, m_insets);
+            data.request_size(m, mw, mh);
             if let Some(serial) = crate::actions::configure_serial(data, m) {
                 data.lg.m().push_resize_anchor(m, u32::from(serial), anchor);
             }
@@ -531,22 +548,24 @@ impl PointerGrab<State> for ResizeGrab {
     }
 
     fn unset(&mut self, data: &mut State) {
+        let src_insets = data.lg.r().insets_for(self.win);
         let mut bounds_changed = false;
         if self.bounds.is_some() {
             let current_bounds = crate::actions::window_output(data, self.win)
-                .map(|o| crate::actions::window_area(&data.az, &o).inset(data.lg.r().insets_for(self.win)));
+                .map(|o| crate::actions::window_area(&data.az, &o).inset(src_insets));
             if current_bounds != self.bounds {
                 self.bounds = current_bounds;
                 bounds_changed = true;
             }
         }
-        let active_anchor = self.anchor(true);
-        let release_anchor = self.anchor(false);
         let limits = bounds_changed.then(|| size_limits(data, self.win));
         for &(m, start_rev) in &self.participants {
             if let Some(mm) = data.az.windows.get(&m) {
                 mm.toplevel().with_pending_state(|s| s.states.unset(xdg_toplevel::State::Resizing));
             }
+            let m_insets = data.lg.r().insets_for(m);
+            let active_anchor = self.anchor_for(true, src_insets, m_insets);
+            let release_anchor = self.anchor_for(false, src_insets, m_insets);
             let same_rev = data.lg.r().wins.get(&m).map_or(0, |d| d.geom_rev) == start_rev;
             if same_rev
                 && bounds_changed
@@ -554,13 +573,15 @@ impl PointerGrab<State> for ResizeGrab {
             {
                 for entry in &mut d.resize_anchors {
                     if entry.anchor.active {
-                        entry.anchor.bounds = self.bounds;
+                        entry.anchor.bounds = active_anchor.bounds;
                     }
                 }
                 if let (Some((rw, rh)), Some(limits)) = (d.requested_size, limits) {
-                    let (cw, ch) = clamp_resize_size(self.start_rect, self.edges, rw, rh, limits, self.bounds);
-                    if (cw, ch) != (rw, rh) {
-                        data.request_size(m, cw, ch);
+                    let (sw, sh) = Self::size_for((rw, rh), m_insets, src_insets);
+                    let (cw, ch) = clamp_resize_size(self.start_rect, self.edges, sw, sh, limits, self.bounds);
+                    let (mw, mh) = Self::size_for((cw, ch), src_insets, m_insets);
+                    if (mw, mh) != (rw, rh) {
+                        data.request_size(m, mw, mh);
                     }
                 }
             }

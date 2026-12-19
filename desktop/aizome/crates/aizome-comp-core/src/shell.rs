@@ -389,6 +389,7 @@ impl State {
         {
             self.shell_handover_layer(&output, surface);
         }
+        let geo = self.az.output_geometry(&output);
         let deskbar_before = self.az.out.get(&output).and_then(|o| o.deskbar_geometry);
         let mut map = layer_map_for_output(&output);
         let existing_geo =
@@ -422,9 +423,11 @@ impl State {
         if let Some(o) = self.az.out.get_mut(&output) {
             o.deskbar_geometry = deskbar_after;
         }
-        if before != after || deskbar_before != deskbar_after {
-            // The Deskbar reserves no exclusive zone, but its arrival or
-            // size change also changes where windows can fit.
+        if work_area_changed(geo.loc, before, after, deskbar_before, deskbar_after) {
+            // The Deskbar reserves no exclusive zone, but its arrival, side or
+            // width change changes the horizontal column where windows fit. A
+            // height-only resize (folding/unfolding apps on focus switches)
+            // does not change the work area.
             self.az.window_outputs_dirty = true;
             crate::outputs::outputs_changed(&mut self.az);
             if !self.shell_restart_holds_layout() {
@@ -503,6 +506,24 @@ impl State {
             crate::fallback::toplevel_request(self, id, req);
         }
     }
+}
+
+/// Whether a layer commit or unmap changed the output's exclusive zone or the
+/// horizontal work area left beside the Deskbar. Height-only Deskbar resizes
+/// (e.g. auto-folding apps when focus changes) leave `beside()` unchanged.
+fn work_area_changed(
+    output_loc: Point<i32, Logical>,
+    before: Rectangle<i32, Logical>,
+    after: Rectangle<i32, Logical>,
+    deskbar_before: Option<crate::Rect>,
+    deskbar_after: Option<crate::Rect>,
+) -> bool {
+    if before != after {
+        return true;
+    }
+    let usable_before = crate::state::to_rect(Rectangle::new(before.loc + output_loc, before.size));
+    let usable_after = crate::state::to_rect(Rectangle::new(after.loc + output_loc, after.size));
+    crate::geom::beside(usable_before, deskbar_before) != crate::geom::beside(usable_after, deskbar_after)
 }
 
 pub fn toplevel_ids(t: &ToplevelSurface) -> (String, String) {
@@ -837,6 +858,7 @@ impl WlrLayerShellHandler for State {
             if !self.shell_restart_holds_layout() {
                 self.keep_ghost(&output, &layer);
             }
+            let geo = self.az.output_geometry(&output);
             let deskbar_before = self.az.out.get(&output).and_then(|o| o.deskbar_geometry);
             let mut map = layer_map_for_output(&output);
             let before = map.non_exclusive_zone();
@@ -850,7 +872,8 @@ impl WlrLayerShellHandler for State {
             if let Some(o) = self.az.out.get_mut(&output) {
                 o.deskbar_geometry = deskbar_after;
             }
-            if before != after || deskbar_before != deskbar_after {
+            if work_area_changed(geo.loc, before, after, deskbar_before, deskbar_after) {
+                self.az.window_outputs_dirty = true;
                 crate::outputs::outputs_changed(&mut self.az);
                 if !self.shell_restart_holds_layout() {
                     self.lg_call((), |vt, st| (vt.usable_area_changed)(st, &output));
@@ -921,3 +944,28 @@ delegate_xdg_shell!(State);
 delegate_xdg_decoration!(State);
 delegate_layer_shell!(State);
 delegate_session_lock!(State);
+
+#[cfg(test)]
+mod tests {
+    use super::work_area_changed;
+    use crate::Rect;
+    use smithay::utils::{Logical, Point, Rectangle};
+
+    #[test]
+    fn deskbar_height_only_resize_does_not_change_work_area() {
+        let loc = Point::<i32, Logical>::from((0, 0));
+        let zone = Rectangle::<i32, Logical>::new((0, 24).into(), (1280, 776).into());
+        let short = Some(Rect::new(1048, 24, 232, 360));
+        let tall = Some(Rect::new(1048, 24, 232, 520));
+        let wider = Some(Rect::new(980, 24, 300, 520));
+        let left = Some(Rect::new(0, 24, 232, 360));
+
+        assert!(!work_area_changed(loc, zone, zone, short, tall), "height-only resize keeps work area identical");
+        assert!(work_area_changed(loc, zone, zone, None, short), "Deskbar arrival reserves column");
+        assert!(work_area_changed(loc, zone, zone, short, None), "Deskbar removal releases column");
+        assert!(work_area_changed(loc, zone, zone, tall, wider), "Deskbar width change alters column");
+        assert!(work_area_changed(loc, zone, zone, short, left), "Deskbar side change alters column");
+        let no_bar = Rectangle::<i32, Logical>::new((0, 0).into(), (1280, 800).into());
+        assert!(work_area_changed(loc, no_bar, zone, None, None), "exclusive zone change alters work area");
+    }
+}
