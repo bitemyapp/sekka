@@ -879,8 +879,8 @@ fn hide_deskbar() -> Element<BarMsg> {
     .into()
 }
 
-/// The Deskbar's own controls: `N apps ⌄` while it's folded or hides
-/// itself, Hide Deskbar while it shows.
+/// The Deskbar's own controls: `N apps ⌄` (flipping up while revealed)
+/// when it's folded or hides itself, or Hide Deskbar while it stays shown.
 fn deskbar_controls(model: &BarModel) -> Vec<Element<BarMsg>> {
     let mut items = Vec::new();
     if let Some(n) = model.folded_apps {
@@ -891,8 +891,7 @@ fn deskbar_controls(model: &BarModel) -> Vec<Element<BarMsg>> {
             model.deskbar_visible,
             model.deskbar_auto_hide,
         ));
-    }
-    if model.primary && model.deskbar_visible {
+    } else if model.primary && model.deskbar_visible {
         items.push(hide_deskbar());
     }
     items
@@ -908,8 +907,7 @@ fn deskbar_control_widths(t: &aizome_kit::Theme, m: &mut Measure, model: &BarMod
             w += 6.0 + 8.0 * model.unread.to_string().len() as f64;
         }
         items.push(w.ceil());
-    }
-    if model.primary && model.deskbar_visible {
+    } else if model.primary && model.deskbar_visible {
         items.push(16.0);
     }
     items
@@ -1229,5 +1227,46 @@ mod tests {
         assert_eq!(battery_text(&tray, 84.0).as_deref(), Some("84%"));
         tray.battery_glyph_only = true;
         assert_eq!(battery_text(&tray, 84.0), None);
+    }
+
+    #[test]
+    fn auto_hide_reveal_keeps_one_deskbar_control() {
+        let t = aizome_kit::Theme::night();
+        let mut measure = |s: &str, _: &aizome_kit::text::TextSpec| s.len() as f64 * 7.0;
+        let mut model = BarModel {
+            app_name: "Soroban".into(),
+            menus: vec!["Soroban".into(), "File".into()],
+            open: None,
+            desks: Vec::new(),
+            renaming: None,
+            tray: Tray::default(),
+            meters: Reading::default(),
+            clock: "12:59".into(),
+            folded_apps: Some(3),
+            deskbar_visible: false,
+            deskbar_auto_hide: true,
+            unread: 0,
+            banner: None,
+            primary: true,
+            output: "HEADLESS-1".into(),
+            sharing: None,
+            recording: None,
+            header: HEADER,
+            deskbar_left: false,
+        };
+
+        let hidden_widths = deskbar_control_widths(&t, &mut measure, &model);
+        assert_eq!(hidden_widths.len(), 1);
+        assert_eq!(deskbar_controls(&model).len(), 1);
+
+        model.deskbar_visible = true;
+        assert_eq!(deskbar_controls(&model).len(), 1, "revealed auto-hide must not add Hide Deskbar");
+        assert_eq!(deskbar_control_widths(&t, &mut measure, &model), hidden_widths);
+
+        // Normal (non-auto-hide, unfolded) Deskbar keeps Hide Deskbar alone.
+        model.folded_apps = None;
+        model.deskbar_auto_hide = false;
+        assert_eq!(deskbar_controls(&model).len(), 1);
+        assert_eq!(deskbar_control_widths(&t, &mut measure, &model), vec![16.0]);
     }
 }
