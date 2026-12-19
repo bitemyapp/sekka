@@ -171,6 +171,40 @@ Where things are:
 `aizome-koe` with no command opens the window (`--page vocabulary` for its
 other page); a second launch hands its page to the window that's open.
 
+## Memory on NVIDIA cards
+
+With the Base model on an RTX PRO 6000, Koe holds about 360 MiB of the card
+when it's ready. Over a hundred or so dictations that becomes 500 to 760 MiB,
+then stays: once a shader has been busy, NVIDIA's Vulkan driver compiles it
+again, and the new one may want scratch memory, which the driver reserves
+for every lane of the card and keeps until the service stops. `aizome-koe
+model unload` frees the model, not the scratch, and nothing Koe can ask
+Vulkan counts it: `nvidia-smi` does.
+
+whisper.cpp as published grows to between 1,860 and 5,330 MiB that way (Base
+and Small). The package builds it with
+`nix/whisper-rs-sys-nvidia-scratch.patch`, whose header says why; a Koe
+built in the dev shell doesn't have the patch. The `koe-shaders` check (`nix
+build .#aizome-checks.koe-shaders`) reads the shaders out of the packaged
+binary and fails without the patch, but it can't see which tile size the
+program picks. `--test memory` below measures both halves on a real card.
+Run it after updating `whisper-rs`, without the patch too, to learn whether
+it's still needed.
+
+### Decided on purpose
+
+This reads as a defect in a review and isn't: the project's owner chose it
+knowing what it costs. Reversing it isn't a fix; raise it with the owner. It's
+marked "decided on purpose" in the patch; `koe-shaders` fails when the patch
+is taken out, and `--test memory`, by hand, when either half is.
+
+- **NVIDIA cards multiply with the small tile and without the unrolled fast
+  path.** What it costs: 7 to 11 ms a dictation of a few seconds, 13 to 17%
+  (Base and Small on an RTX PRO 6000), and 3 to 7% of a long one. Why it
+  stays: without the patch, Koe holds 1,860 to 5,330 MiB of the card after a
+  hundred dictations, where a game or another model would want it; with it,
+  under 1,100 MiB.
+
 ## The command line
 
 Everything the window does is also a command, for scripts and agents:
@@ -321,6 +355,11 @@ clipboard, keyboard or compositor. Ignored, by hand:
 - `--test core local_whisper_recognizes_jfk -- --ignored`: real
   recognition of whisper.cpp's JFK sample (`KOE_TEST_MODEL`,
   `KOE_TEST_WAV`; `aizome-koe model download tiny.en --directory DIR`).
+- `--test memory -- --ignored --nocapture`: 200 dictations on an NVIDIA card,
+  at most 600 MiB more than at the start (`KOE_TEST_KOE`, the package's
+  `bin/aizome-koe`; `KOE_TEST_MODEL`, `KOE_TEST_WAV`). Run it on an idle
+  computer: under load the driver compiles again later, and the growth may
+  not come within 200 dictations.
 - `--test aizome -- --ignored`: a headless Aizome and foot, two real ❖⌥D
   presses, held keys and bracketed paste (`KOE_TEST_KOE` for another
   binary, `KOE_TEST_GPU=1`).
