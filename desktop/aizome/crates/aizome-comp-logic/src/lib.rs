@@ -64,6 +64,16 @@ pub mod prelude {
     pub use aizome_comp_core::{Aizome, Rect, State, WinId};
 }
 
+/// The action a key decided on, run once the key is through.
+pub enum PendingKeyAction {
+    Binding(bindings::Action),
+    /// Deferred switcher close triggered by releasing ❖, run once the release
+    /// has updated smithay's keyboard state while focus is still unset.
+    CloseSwitcher {
+        activate: bool,
+    },
+}
+
 /// The logic's state.
 pub struct Logic {
     /// The window-management model: windows, tab groups, Desks, stacking,
@@ -84,7 +94,7 @@ pub struct Logic {
     /// Slow keys and sticky keys.
     pub access: input::Access,
     /// The action a key decided on, run once the key is through.
-    pub pending_action: Option<bindings::Action>,
+    pub pending_action: Option<PendingKeyAction>,
     /// What was last published to the core ([`hooks::publish`]).
     published: Option<(u64, bool, bool, bool)>,
     /// The surfaces' scales as last told ([`scales::refresh`]).

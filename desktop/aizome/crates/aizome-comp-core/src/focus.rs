@@ -65,6 +65,16 @@ impl WaylandFocus for Focus {
 
 impl KeyboardTarget<State> for Focus {
     fn enter(&self, seat: &Seat<State>, data: &mut State, keys: Vec<KeysymHandle<'_>>, serial: Serial) {
+        // Smithay passes `forwarded_pressed_keys`, which can lag behind keys
+        // released while an overlay or binding swallowed them. Filter to keys
+        // that are genuinely held and not suppressed.
+        let keys = keys
+            .into_iter()
+            .filter(|k| {
+                let code = k.raw_code();
+                data.az.pressed_keys.contains(&code) && !data.az.suppressed_keys.contains(&code)
+            })
+            .collect();
         KeyboardTarget::enter(&self.0, seat, data, keys, serial)
     }
     fn leave(&self, seat: &Seat<State>, data: &mut State, serial: Serial) {
@@ -411,10 +421,11 @@ impl Aizome {
         if let Some(t) = self.exclusive_keyboard_target() {
             return t;
         }
-        let overlay_keys = self.view.grabs_keyboard;
+        if self.view.grabs_keyboard {
+            return None;
+        }
         if let Some(g) = &self.popup_grab
             && g.live()
-            && !overlay_keys
         {
             return Some(g.root.clone());
         }
@@ -427,9 +438,6 @@ impl Aizome {
             if still {
                 return Some(l.clone());
             }
-        }
-        if overlay_keys {
-            return None;
         }
         let id = self.view.focused?;
         let m = self.windows.get(&id)?;

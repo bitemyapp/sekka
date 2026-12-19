@@ -485,6 +485,8 @@ pub struct Seen {
     pub decoration_server_side: Option<bool>,
     /// Keys pressed (evdev codes) with the modifiers held then.
     pub keys: Vec<(u32, u32)>,
+    /// Keys released (evdev codes).
+    pub released_keys: Vec<u32>,
     pub mods: u32,
     /// Locked modifiers (Caps Lock is 2) and the layout in use (its
     /// index), now and as each of `keys` came, and keymaps received.
@@ -494,6 +496,10 @@ pub struct Seen {
     pub group_at_keys: Vec<u32>,
     pub keymaps: u32,
     pub keyboard_focus: bool,
+    /// Evdev keycodes received in the latest `wl_keyboard.enter`.
+    pub enter_keys: Vec<u32>,
+    /// Number of `wl_keyboard.enter` events received.
+    pub enters: u32,
     /// Vertical scrolling received, summed.
     pub scrolled: f64,
     /// Buttons: (code, pressed).
@@ -547,12 +553,19 @@ pub enum Cmd {
     /// Maps an unmapped window's toplevel again: the tag if any, the
     /// commit that asks for a configure, and a frame once that comes, of
     /// this size unless the compositor names one.
-    Remap { tag: Option<String>, size: (i32, i32) },
+    Remap {
+        tag: Option<String>,
+        size: (i32, i32),
+    },
     /// Gives the window's surface a new toplevel (and `xdg_surface`) in
     /// place of the one it has, which is destroyed: this title, the tag if
     /// any, and the commit that asks for a configure. A surface that has
     /// drawn must be unmapped first.
-    Renew { title: String, tag: Option<String>, size: (i32, i32) },
+    Renew {
+        title: String,
+        tag: Option<String>,
+        size: (i32, i32),
+    },
     Quit,
 }
 
@@ -1056,7 +1069,11 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for App {
     ) {
         let mut seen = app.seen.lock().unwrap();
         match event {
-            wl_keyboard::Event::Enter { .. } => seen.keyboard_focus = true,
+            wl_keyboard::Event::Enter { keys, .. } => {
+                seen.keyboard_focus = true;
+                seen.enters += 1;
+                seen.enter_keys = keys.as_chunks::<4>().0.iter().copied().map(u32::from_ne_bytes).collect();
+            }
             wl_keyboard::Event::Leave { .. } => seen.keyboard_focus = false,
             wl_keyboard::Event::Modifiers { mods_depressed, mods_locked, group, .. } => {
                 seen.mods = mods_depressed;
@@ -1071,6 +1088,9 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for App {
                 seen.locked_at_keys.push(l);
                 let g = seen.group;
                 seen.group_at_keys.push(g);
+            }
+            wl_keyboard::Event::Key { key, state: WEnum::Value(wl_keyboard::KeyState::Released), .. } => {
+                seen.released_keys.push(key);
             }
             _ => {}
         }

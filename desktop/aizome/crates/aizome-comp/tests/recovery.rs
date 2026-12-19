@@ -143,7 +143,36 @@ fn ctrl_alt_del_toggles_and_a_held_key_is_let_go() {
     chord(&c, "ctrl+alt+delete");
     assert!(!recovery(&c).open);
     app.wait("the keys back", |s| s.keyboard_focus);
+    assert!(!app.seen().enter_keys.contains(&36), "released J leaked into enter: {:?}", app.seen().enter_keys);
+    app.wait("Ctrl+Alt modifiers cleared after closing recovery", |s| s.mods == 0);
     assert!(input(&c).pressed_keys.is_empty(), "{:?}", input(&c));
+}
+
+#[test]
+fn recovery_shift_pressed_while_open_and_released_after_escape_does_not_stick() {
+    let c = Compositor::start(Options::default());
+    let app = Probe::spawn(&c, ProbeSpec::new("org.example.Editor", 0x2266aa));
+    c.wait_window("org.example.Editor");
+    app.wait("keyboard focus", |s| s.keyboard_focus);
+
+    chord(&c, "ctrl+alt+delete");
+    app.wait("leave for recovery", |s| !s.keyboard_focus);
+    // Step backwards with Shift+Tab in the recovery overlay, close with Esc
+    // while still holding Shift, then release Shift.
+    synth(
+        &c,
+        vec![
+            Synthetic::Key { key: "shift".into(), pressed: true },
+            Synthetic::Key { key: "tab".into(), pressed: true },
+            Synthetic::Key { key: "tab".into(), pressed: false },
+            Synthetic::Key { key: "escape".into(), pressed: true },
+            Synthetic::Key { key: "escape".into(), pressed: false },
+        ],
+    );
+    let s = app.wait("focus back with Shift held", |s| s.keyboard_focus && s.mods == 1);
+    assert_eq!(s.enter_keys, [42], "only Shift should be reported on enter");
+    synth(&c, vec![Synthetic::Key { key: "shift".into(), pressed: false }]);
+    app.wait("Shift cleared after recovery", |s| s.mods == 0);
 }
 
 #[test]
@@ -498,6 +527,8 @@ struct PSeen {
     keyboard_focus: bool,
     /// Keys pressed (evdev).
     keys: Vec<u32>,
+    enter_keys: Vec<u32>,
+    mods: u32,
     /// Buttons: (code, pressed).
     buttons: Vec<(u32, bool)>,
     locked: bool,
@@ -810,8 +841,12 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for PApp {
     ) {
         let mut seen = app.seen.lock().unwrap();
         match e {
-            wl_keyboard::Event::Enter { .. } => seen.keyboard_focus = true,
+            wl_keyboard::Event::Enter { keys, .. } => {
+                seen.keyboard_focus = true;
+                seen.enter_keys = keys.as_chunks::<4>().0.iter().copied().map(u32::from_ne_bytes).collect();
+            }
             wl_keyboard::Event::Leave { .. } => seen.keyboard_focus = false,
+            wl_keyboard::Event::Modifiers { mods_depressed, .. } => seen.mods = mods_depressed,
             wl_keyboard::Event::Key { key, state: WEnum::Value(wl_keyboard::KeyState::Pressed), .. } => {
                 seen.keys.push(key)
             }

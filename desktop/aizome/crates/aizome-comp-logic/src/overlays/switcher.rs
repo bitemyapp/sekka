@@ -151,7 +151,8 @@ pub fn key(state: &mut State, syms: &[Keysym], mods: Mods, pressed: bool) -> Opt
     let is = |k: u32| syms.iter().any(|s| s.raw() == k);
     if !pressed {
         if sw.held && (is(keysyms::KEY_Super_L) || is(keysyms::KEY_Super_R)) {
-            close(state, true);
+            state.lg.m().pending_action = Some(crate::PendingKeyAction::CloseSwitcher { activate: true });
+            return Some(KeyDecision::Act);
         }
         return Some(KeyDecision::Swallow);
     }

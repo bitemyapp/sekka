@@ -141,6 +141,7 @@ pub fn reset_input(state: &mut State) -> Released {
             });
         }
     }
+    state.az.pressed_keys.clear();
     state.az.suppressed_keys.clear();
     state.az.translated_keys.clear();
     // Slow and sticky keys let go too (the logic's quiesce, above).
