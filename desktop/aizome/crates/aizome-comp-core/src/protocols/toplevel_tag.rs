@@ -62,5 +62,3 @@ impl XdgToplevelTagHandler for State {
         });
     }
 }
-
-smithay::delegate_xdg_toplevel_tag!(State);

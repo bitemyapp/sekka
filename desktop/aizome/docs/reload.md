@@ -232,11 +232,11 @@ The compositor is two Rust dylibs and a small binary:
 
 - **`aizome-comp-core`** owns everything a client's connection depends
   on: the Wayland display and clients, smithay's protocol states, the
-  seat, outputs, backends and renderer, the event loop, IPC, the session's
-  helpers (the shell, xwayland-satellite), screencopy and the other
-  protocols, the recovery overlay and the watchdog, and the drawing pieces
-  they share (text labels, icons, the painter). It re-exports smithay and
-  the rest, so there's one copy of each and of their statics.
+  seat, outputs, backends and renderer, the event loop, IPC, native
+  XWayland (`X11Wm` / `XWaylandShellState`), the shell helper, screencopy
+  and the other protocols, the recovery overlay and the watchdog, and the
+  drawing pieces they share (text labels, icons, the painter). It re-exports
+  smithay and the rest, so there's one copy of each and of their statics.
 - **`aizome-comp-logic`** is what people hack on: the window-management
   model, placement, tab groups and Desks, bindings and the command key,
   focus policy, grabs, decorations, the overlays (switcher, overview,

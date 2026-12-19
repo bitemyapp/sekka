@@ -83,14 +83,28 @@ pub fn detach(az: &mut Aizome, output: &Output) {
     use smithay::utils::IsAlive;
     use smithay::wayland::seat::WaylandFocus;
     az.outputs.retain(|o| o != output);
-    for m in az.windows.values() {
-        if let Some(wl) = m.window.wl_surface() {
-            smithay::desktop::utils::output_update(output, None, &wl);
-            for (popup, _) in smithay::desktop::PopupManager::popups_for_surface(&wl) {
-                smithay::desktop::utils::output_update(output, None, popup.wl_surface());
+    az.visit_surfaces(crate::state::SurfaceScope::ForOutput(output), |entry| match entry {
+        crate::state::SurfaceEntry::Window(m) => {
+            if let Some(wl) = m.window.wl_surface() {
+                smithay::desktop::utils::output_update(output, None, &wl);
+                for (popup, _) in smithay::desktop::PopupManager::popups_for_surface(&wl) {
+                    smithay::desktop::utils::output_update(output, None, popup.wl_surface());
+                }
             }
         }
-    }
+        crate::state::SurfaceEntry::X11OverrideRedirect(x11) => {
+            if let Some(wl) = x11.wl_surface() {
+                smithay::desktop::utils::output_update(output, None, &wl);
+            }
+        }
+        crate::state::SurfaceEntry::Lock(_, lock) => {
+            smithay::desktop::utils::output_update(output, None, lock.wl_surface());
+        }
+        crate::state::SurfaceEntry::Layer(_)
+        | crate::state::SurfaceEntry::Cursor(_)
+        | crate::state::SurfaceEntry::DndIcon(_)
+        | crate::state::SurfaceEntry::Unmapped(_) => {}
+    });
     for popup in &az.popup_order {
         if popup.alive() {
             smithay::desktop::utils::output_update(output, None, popup.wl_surface());

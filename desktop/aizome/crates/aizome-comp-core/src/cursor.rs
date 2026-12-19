@@ -82,6 +82,32 @@ impl CursorTheme {
         let images = xcursor::parser::parse_xcursor(&bytes)?;
         fit(&images, self.size, scale)
     }
+
+    /// Raw premultiplied ARGB32 (BGRA bytes on little-endian) cursor pixels
+    /// for X11's root cursor (`X11Wm::set_cursor`), returning
+    /// `(pixels, width, height, xhot, yhot)`.
+    pub fn raw_argb(&self, name: &str, scale: u32) -> Option<(Vec<u8>, u16, u16, u16, u16)> {
+        let names: Vec<&str> = std::iter::once(name).chain(alternatives(name).iter().copied()).collect();
+        let path = names.iter().find_map(|n| self.theme.load_icon(n))?;
+        let bytes = std::fs::read(path).ok()?;
+        let images = xcursor::parser::parse_xcursor(&bytes)?;
+        let want = self.size * scale;
+        let best = images.iter().min_by_key(|i| (i.size as i64 - want as i64).abs())?.size;
+        let img = images.iter().find(|i| i.size == best && i.width > 0 && i.height > 0)?;
+        let k = self.size as f64 / best as f64;
+        let pt: Size<i32, Logical> = Size::from((
+            ((img.width as f64 * k).round() as i32).max(1),
+            ((img.height as f64 * k).round() as i32).max(1),
+        ));
+        let px = pt.to_buffer(scale as i32, Transform::Normal);
+        let mut pixels = img.pixels_argb_le();
+        if (px.w as u32, px.h as u32) != (img.width, img.height) {
+            pixels = resample(&pixels, (img.width as usize, img.height as usize), (px.w as usize, px.h as usize));
+        }
+        let xhot = ((img.xhot as f64 * px.w as f64 / img.width as f64).round() as u16).min(px.w.saturating_sub(1) as u16);
+        let yhot = ((img.yhot as f64 * px.h as f64 / img.height as f64).round() as u16).min(px.h.saturating_sub(1) as u16);
+        Some((pixels, px.w as u16, px.h as u16, xhot, yhot))
+    }
 }
 
 /// The theme's image nearest `size` points at `scale` (the first frame of

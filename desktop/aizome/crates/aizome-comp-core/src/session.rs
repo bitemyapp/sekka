@@ -5,8 +5,8 @@
 //! starts `aizome-session.target`; `aizome.service` takes those variables
 //! out of the manager again when the compositor stops (`SessionEnv`).
 //! Service readiness is independent of login-session ownership. It runs
-//! `aizome-shell` and `xwayland-satellite` (when installed) and restarts
-//! them, backing off, if they die.
+//! `aizome-shell` (when installed) and restarts it with backoff if it dies,
+//! and prepares native XWayland (`xwayland.rs`) before exporting `DISPLAY`.
 
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -45,7 +45,7 @@ impl Supervised {
 #[derive(Default)]
 pub struct Children {
     pub supervised: Vec<Supervised>,
-    /// xwayland-satellite's display (`:N`), when the session has one.
+    /// XWayland's display (`:N`), when the session has one.
     pub x_display: Option<String>,
     /// A shell restart in progress.
     pub handover: Option<Handover>,
@@ -203,13 +203,6 @@ pub fn is_executable(p: &Path) -> bool {
     std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
 }
 
-/// A free X display number.
-fn free_x_display() -> Option<u32> {
-    (1..64).find(|n| {
-        !Path::new(&format!("/tmp/.X11-unix/X{n}")).exists() && !Path::new(&format!("/tmp/.X{n}-lock")).exists()
-    })
-}
-
 /// Whether this compositor owns the login session: only then may it
 /// publish the shared activation environment, start desktop services and
 /// send notifications, and its shell serve polkit, hold logind's sleep,
@@ -231,21 +224,7 @@ pub fn start(state: &mut State) {
         crate::terminal::move_to_hotaru_once(state.az.settings.keys.legacy_terminal.clone());
     }
 
-    if !opts.no_xwayland {
-        if let Some(bin) = which("xwayland-satellite") {
-            if let Some(n) = free_x_display() {
-                let display = format!(":{n}");
-                state.az.children.x_display = Some(display.clone());
-                state
-                    .az
-                    .children
-                    .supervised
-                    .push(Supervised::new("xwayland-satellite", vec![bin.to_string_lossy().into_owned(), display]));
-            }
-        } else {
-            info!("xwayland-satellite isn't installed; X11 apps won't run");
-        }
-    }
+    crate::xwayland::start(state);
     if !opts.no_shell {
         if let Some(bin) = shell_binary() {
             state

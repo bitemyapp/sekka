@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use aizome_config::Settings;
 use aizome_theme::Palette;
 use smithay::desktop::utils::output_update;
-use smithay::desktop::{PopupManager, Window, layer_map_for_output};
+use smithay::desktop::{LayerSurface, PopupManager, Window, layer_map_for_output};
 use smithay::input::keyboard::{Keycode, XkbConfig};
 use smithay::input::pointer::CursorImageStatus;
 use smithay::input::{Seat, SeatState};
@@ -25,7 +25,7 @@ use smithay::reexports::calloop::{Interest, LoopHandle, LoopSignal, Mode, PostAc
 use smithay::reexports::wayland_server::backend::{ClientData, ClientId, DisconnectReason, ObjectId};
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::reexports::wayland_server::{Display, DisplayHandle, Resource};
-use smithay::utils::{Clock, IsAlive, Logical, Monotonic, Physical, Point, Rectangle, Size};
+use smithay::utils::{Clock, IsAlive, Logical, Monotonic, Physical, Point, Rectangle, Serial, Size};
 use smithay::wayland::alpha_modifier::AlphaModifierState;
 use smithay::wayland::commit_timing::CommitTimingManagerState;
 use smithay::wayland::compositor::{
@@ -44,6 +44,7 @@ use smithay::wayland::keyboard_shortcuts_inhibit::KeyboardShortcutsInhibitState;
 use smithay::wayland::output::OutputManagerState;
 use smithay::wayland::pointer_constraints::PointerConstraintsState;
 use smithay::wayland::pointer_gestures::PointerGesturesState;
+use smithay::wayland::pointer_warp::PointerWarpManager;
 use smithay::wayland::presentation::PresentationState;
 use smithay::wayland::relative_pointer::RelativePointerManagerState;
 use smithay::wayland::seat::WaylandFocus;
@@ -66,6 +67,9 @@ use smithay::wayland::viewporter::ViewporterState;
 use smithay::wayland::virtual_keyboard::VirtualKeyboardManagerState;
 use smithay::wayland::xdg_activation::XdgActivationState;
 use smithay::wayland::xdg_foreign::XdgForeignState;
+use smithay::wayland::xwayland_keyboard_grab::XWaylandKeyboardGrabState;
+use smithay::wayland::xwayland_shell::XWaylandShellState;
+use smithay::xwayland::X11Surface;
 use tracing::{info, warn};
 
 use crate::backend::Backend;
@@ -170,11 +174,224 @@ pub struct Mapped {
 }
 
 impl Mapped {
-    pub fn toplevel(&self) -> &ToplevelSurface {
-        self.window.toplevel().expect("wayland toplevel")
+    pub fn toplevel(&self) -> Option<&ToplevelSurface> {
+        self.window.toplevel()
     }
-    pub fn surface(&self) -> &WlSurface {
-        self.toplevel().wl_surface()
+
+    pub fn x11(&self) -> Option<&X11Surface> {
+        self.window.x11_surface()
+    }
+
+    pub fn surface(&self) -> Option<WlSurface> {
+        if let Some(t) = self.window.toplevel() {
+            Some(t.wl_surface().clone())
+        } else {
+            self.window.x11_surface().and_then(|x| x.wl_surface())
+        }
+    }
+
+    pub fn focus(&self) -> Option<crate::focus::Focus> {
+        if let Some(t) = self.window.toplevel() {
+            Some(crate::focus::Focus::Wayland(t.wl_surface().clone()))
+        } else {
+            self.window.x11_surface().map(|x| crate::focus::Focus::X11(x.clone()))
+        }
+    }
+
+    pub fn alive(&self) -> bool {
+        if let Some(t) = self.window.toplevel() {
+            t.alive()
+        } else if let Some(x) = self.window.x11_surface() {
+            x.alive()
+        } else {
+            false
+        }
+    }
+
+    pub fn app_id_and_title(&self) -> (String, String) {
+        if let Some(t) = self.window.toplevel() {
+            crate::shell::toplevel_ids(t)
+        } else if let Some(x) = self.window.x11_surface() {
+            (crate::xwayland::x11_app_id(x), x.title())
+        } else {
+            (String::new(), String::new())
+        }
+    }
+
+    pub fn is_ssd(&self) -> bool {
+        use smithay::reexports::wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode as DecorationMode;
+        if let Some(t) = self.window.toplevel() {
+            t.with_committed_state(|s| s.and_then(|s| s.decoration_mode) == Some(DecorationMode::ServerSide))
+        } else if let Some(x) = self.window.x11_surface() {
+            crate::xwayland::x11_is_ssd(x)
+        } else {
+            true
+        }
+    }
+
+    pub fn send_close(&self) {
+        if let Some(t) = self.window.toplevel() {
+            t.send_close();
+        } else if let Some(x) = self.window.x11_surface() {
+            let _ = x.close();
+        }
+    }
+
+    pub fn size_limits(&self) -> ((i32, i32), (i32, i32)) {
+        if let Some(t) = self.window.toplevel() {
+            let (min, max) = smithay::wayland::compositor::with_states(t.wl_surface(), |s| {
+                let c = *s.cached_state.get::<smithay::wayland::shell::xdg::SurfaceCachedState>().current();
+                (c.min_size, c.max_size)
+            });
+            let max = (if max.w > 0 { max.w } else { i32::MAX }, if max.h > 0 { max.h } else { i32::MAX });
+            // Keep a client's legal max_size below the compositor's 64×32 floor intact.
+            let min = (min.w.max(64).min(max.0).max(1), min.h.max(32).min(max.1).max(1));
+            (min, max)
+        } else if let Some(x) = self.window.x11_surface() {
+            let max = x
+                .max_size()
+                .map(|s| (if s.w > 0 { s.w } else { i32::MAX }, if s.h > 0 { s.h } else { i32::MAX }))
+                .unwrap_or((i32::MAX, i32::MAX));
+            let raw_min = x.min_size().map(|s| (s.w, s.h)).unwrap_or((0, 0));
+            let min = (raw_min.0.max(64).min(max.0).max(1), raw_min.1.max(32).min(max.1).max(1));
+            (min, max)
+        } else {
+            ((64, 32), (i32::MAX, i32::MAX))
+        }
+    }
+
+    pub fn set_resizing(&self, resizing: bool) {
+        use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel;
+        if let Some(t) = self.window.toplevel() {
+            t.with_pending_state(|s| {
+                if resizing {
+                    s.states.set(xdg_toplevel::State::Resizing);
+                } else {
+                    s.states.unset(xdg_toplevel::State::Resizing);
+                }
+            });
+        }
+    }
+
+    /// Whether this window accepts keyboard focus (`false` for X11 ICCCM
+    /// `WmInputModel::None` windows such as `xeyes`, `xclock`, or non-focusable
+    /// toolbars).
+    pub fn accepts_focus(&self) -> bool {
+        self.window
+            .x11_surface()
+            .is_none_or(|x| x.input_model() != smithay::xwayland::xwm::WmInputModel::None)
+    }
+
+    /// Whether this window is currently marked modal (X11 `_NET_WM_STATE_MODAL`).
+    pub fn is_modal(&self) -> bool {
+        self.window.x11_surface().is_some_and(|x| x.is_modal())
+    }
+
+    /// The window's transient parent in Aizome, if any.
+    pub fn parent(&self, az: &Aizome) -> Option<WinId> {
+        if let Some(t) = self.window.toplevel() {
+            t.parent().and_then(|p| az.window_for_surface(&p))
+        } else if let Some(x) = self.window.x11_surface() {
+            x.is_transient_for().and_then(|pw| az.xwayland.win_id_for_x11(pw))
+        } else {
+            None
+        }
+    }
+
+    /// The window's role tag (`xdg-toplevel-tag` on Wayland, EWMH window type
+    /// mapping on X11).
+    pub fn tag(&self) -> Option<String> {
+        if let Some(t) = self.window.toplevel() {
+            crate::protocols::toplevel_tag::tag(t)
+        } else if let Some(x) = self.window.x11_surface() {
+            crate::xwayland::x11_tag(x)
+        } else {
+            None
+        }
+    }
+
+    /// Whether per-output Wayland fractional/buffer scales should be pushed to
+    /// this window's surface (`false` for X11 windows, which are scaled globally
+    /// via XWayland's `client_scale` + `XSETTINGS`).
+    pub fn wants_wayland_scale(&self) -> bool {
+        self.window.x11_surface().is_none()
+    }
+
+    /// Wraps a hit-tested `wl_surface` belonging to this window into the right
+    /// `Focus` variant (`Focus::X11` for X11 windows, `Focus::Wayland` for Wayland).
+    pub fn focus_for_surface(&self, surface: WlSurface) -> crate::focus::Focus {
+        if let Some(x) = self.window.x11_surface() {
+            crate::focus::Focus::X11(x.clone())
+        } else {
+            crate::focus::Focus::Wayland(surface)
+        }
+    }
+
+    /// Whether interactive resize anchors use synthetic serial `0` instead of
+    /// an xdg_surface configure serial (true for X11 windows).
+    pub fn uses_synthetic_resize_serial(&self) -> bool {
+        self.window.x11_surface().is_some()
+    }
+
+    /// Whether this window is ready to be adopted during a logic reload
+    /// (Wayland toplevels require a committed buffer; mapped X11 windows may
+    /// have no fresh buffer while minimized or on another Desk).
+    pub fn ready_to_adopt(&self) -> bool {
+        let Some(surface) = self.surface() else { return false };
+        if self.window.x11_surface().is_some() {
+            return true;
+        }
+        smithay::backend::renderer::utils::with_renderer_surface_state(&surface, |s| s.buffer().is_some())
+            .unwrap_or(false)
+    }
+
+    /// Snaps a requested content `(w, h)` to an X11 window's `WM_NORMAL_HINTS`
+    /// `size_inc` / `base_size` grid (clamped to `size_limits()`). No-op for
+    /// Wayland toplevels or X11 windows without `size_inc`.
+    pub fn snap_size(&self, w: i32, h: i32) -> (i32, i32) {
+        let Some(x) = self.window.x11_surface() else { return (w, h) };
+        let Some(inc) = x.size_inc() else { return (w, h) };
+        let base = x.base_size().map(|s| (s.w.max(0), s.h.max(0))).unwrap_or((0, 0));
+        let ((min_w, min_h), (max_w, max_h)) = self.size_limits();
+        let snap_dim = |val: i32, b: i32, step: i32, lo: i32, hi: i32| -> i32 {
+            let clamped = val.clamp(lo, hi.max(lo));
+            if step <= 1 {
+                return clamped;
+            }
+            let b = i64::from(b);
+            let step = i64::from(step);
+            let lo = i64::from(lo);
+            let hi = i64::from(hi).max(lo);
+            let delta = (i64::from(clamped) - b).max(0);
+            let snapped = b + (delta / step) * step;
+            let res = if snapped < lo {
+                let steps_up = (lo - b + step - 1).max(0) / step;
+                (b + steps_up * step).min(hi)
+            } else {
+                snapped.clamp(lo, hi)
+            };
+            res.clamp(1, i64::from(i32::MAX)) as i32
+        };
+        (snap_dim(w, base.0, inc.w, min_w, max_w), snap_dim(h, base.1, inc.h, min_h, max_h))
+    }
+
+    /// Whether a committed X11 content size `committed` satisfies a requested
+    /// size `wanted` (accounting for exact `WM_NORMAL_HINTS` `size_inc` grid
+    /// snapping and `min_size`/`max_size` clamping so placed/split `xterm`/Emacs
+    /// windows settle cleanly without settling on a stale non-grid-aligned buffer).
+    pub fn x11_size_matches_request(&self, committed: (i32, i32), wanted: (i32, i32)) -> bool {
+        if committed == wanted {
+            return true;
+        }
+        if self.window.x11_surface().is_none() {
+            return false;
+        }
+        if committed == self.snap_size(wanted.0, wanted.1) {
+            return true;
+        }
+        let ((min_w, min_h), (max_w, max_h)) = self.size_limits();
+        let clamped = (wanted.0.clamp(min_w, max_w.max(min_w)), wanted.1.clamp(min_h, max_h.max(min_h)));
+        committed == clamped
     }
 }
 
@@ -251,6 +468,26 @@ pub struct State {
     pub lg: LogicHost,
 }
 
+/// Scope for [`Aizome::visit_surfaces`].
+#[derive(Clone, Copy)]
+pub enum SurfaceScope<'a> {
+    AllOutputs,
+    ForOutput(&'a Output),
+}
+
+/// Every client surface category tracked by the compositor. Match exhaustively
+/// (no wildcards) so adding a new surface kind triggers a compile error at
+/// every post-frame, pacing, and output teardown consumer.
+pub enum SurfaceEntry<'a> {
+    Window(&'a Mapped),
+    Layer(&'a LayerSurface),
+    X11OverrideRedirect(&'a X11Surface),
+    Lock(&'a Output, &'a LockSurface),
+    Cursor(&'a WlSurface),
+    DndIcon(&'a WlSurface),
+    Unmapped(&'a Unmapped),
+}
+
 // Protocol states live here to keep their globals alive; not all are read.
 #[allow(dead_code)]
 pub struct Aizome {
@@ -288,6 +525,12 @@ pub struct Aizome {
     pub pointer_constraints: PointerConstraintsState,
     pub relative_pointer: RelativePointerManagerState,
     pub pointer_gestures: PointerGesturesState,
+    pub pointer_warp: PointerWarpManager,
+    pub xwayland_shell: XWaylandShellState,
+    pub xwayland_keyboard_grab: XWaylandKeyboardGrabState,
+    pub xwayland: crate::xwayland::XWaylandManager,
+    /// Override-redirect X11 windows (menus, tooltips, popups), bottom-to-top.
+    pub x11_override_redirect: Vec<crate::xwayland::OverrideRedirect>,
     pub cursor_shape: CursorShapeManagerState,
     pub single_pixel: SinglePixelBufferState,
     pub text_input: TextInputManagerState,
@@ -369,6 +612,9 @@ pub struct Aizome {
     /// The pointer hasn't moved since the compositor started: what's drawn
     /// under it hears it as it appears (`point_at_new_surface`).
     pub pointer_resting: bool,
+    /// The surface the pointer last told about and where on it, so a
+    /// motion that changes neither stays unsent (see `Focus::motion`).
+    pub pointer_sent: Option<(crate::focus::Focus, Point<f64, Logical>)>,
     /// Shown in the stack-drop feedback and the grab cursors.
     pub dnd_icon: Option<WlSurface>,
     /// Where the drag icon is, relative to the pointer.
@@ -413,6 +659,8 @@ pub struct Aizome {
     backed_up_next: HashSet<ClientId>,
     /// Scratch buffer of connected client ids reused by `flush_clients`.
     flush_clients_buf: Vec<ClientId>,
+    /// Serial of the latest pointer button press (used by X11 `_NET_WM_MOVERESIZE`).
+    pub last_button_serial: Option<Serial>,
 }
 
 impl State {
@@ -486,6 +734,9 @@ impl State {
         let pointer_constraints = PointerConstraintsState::new::<State>(&dh);
         let relative_pointer = RelativePointerManagerState::new::<State>(&dh);
         let pointer_gestures = PointerGesturesState::new::<State>(&dh);
+        let pointer_warp = PointerWarpManager::new::<State>(&dh);
+        let xwayland_shell = XWaylandShellState::new::<State>(&dh);
+        let xwayland_keyboard_grab = XWaylandKeyboardGrabState::new::<State>(&dh);
         let cursor_shape = CursorShapeManagerState::new::<State>(&dh);
         let single_pixel = SinglePixelBufferState::new::<State>(&dh);
         let text_input = TextInputManagerState::new::<State>(&dh);
@@ -570,6 +821,11 @@ impl State {
             pointer_constraints,
             relative_pointer,
             pointer_gestures,
+            pointer_warp,
+            xwayland_shell,
+            xwayland_keyboard_grab,
+            xwayland: Default::default(),
+            x11_override_redirect: Vec::new(),
             cursor_shape,
             single_pixel,
             text_input,
@@ -621,6 +877,7 @@ impl State {
             cursor_override: None,
             pointer_pos: Point::from((0.0, 0.0)),
             pointer_resting: true,
+            pointer_sent: None,
             cursor_theme,
             dnd_icon: None,
             dnd_offset: (0, 0).into(),
@@ -642,6 +899,7 @@ impl State {
             backed_up_clients: HashSet::new(),
             backed_up_next: HashSet::new(),
             flush_clients_buf: Vec::new(),
+            last_button_serial: None,
         };
         State { backend, az, lg: LogicHost::default() }
     }
@@ -659,6 +917,11 @@ impl State {
             // An output that came while the displays are off, or a panel
             // behind the closed lid, goes dark before its first frame.
             self.apply_power();
+            // Flush Wayland output/xdg-output changes to Xwayland BEFORE
+            // syncing RandR primary output so Xwayland sees the updated
+            // wl_output list first.
+            self.flush_clients();
+            crate::xwayland::sync_outputs(self);
             self.lg_call((), |vt, st| (vt.outputs_changed)(st));
             if self.az.lock.is_locked() {
                 // The keyboard may still point at a lock surface on the
@@ -791,22 +1054,37 @@ impl State {
 
     /// Drops windows whose clients went away without saying so.
     fn refresh_windows(&mut self) {
-        let dead: Vec<WinId> = self.az.windows.values().filter(|m| !m.toplevel().alive()).map(|m| m.id).collect();
+        let dead: Vec<WinId> = self.az.windows.values().filter(|m| !m.alive()).map(|m| m.id).collect();
         for id in dead {
             self.unmap_window(id);
         }
         self.az.unmapped.retain(|u| u.window.toplevel().is_some_and(|t| t.alive()));
+        crate::xwayland::reap_dead_override_redirects(self);
     }
 
     /// Takes in what the logic says about the windows: each one's place
     /// and state, and the desktop's. Surfaces' outputs follow changes.
     pub fn publish_view(&mut self, view: View, windows: impl IntoIterator<Item = (WinId, WinView)>) {
-        let mut moved = view.stacking != self.az.view.stacking;
+        let stacking_changed = view.stacking != self.az.view.stacking;
+        let mut moved = stacking_changed;
+        let mut x11_moved: Vec<(X11Surface, Rect, bool)> = Vec::new();
+        let mut x11_hidden_changed: Vec<(X11Surface, bool)> = Vec::new();
         for (id, w) in windows {
             if let Some(m) = self.az.windows.get_mut(&id)
                 && m.view != w
             {
-                moved |= m.view.rect != w.rect || m.view.shown != w.shown;
+                let rect_changed = m.view.rect != w.rect;
+                let size_changed = m.view.rect.w != w.rect.w || m.view.rect.h != w.rect.h;
+                let shown_changed = m.view.shown != w.shown;
+                moved |= rect_changed || shown_changed;
+                if let Some(x11) = m.x11() {
+                    if rect_changed {
+                        x11_moved.push((x11.clone(), w.rect, size_changed));
+                    }
+                    if shown_changed {
+                        x11_hidden_changed.push((x11.clone(), !w.shown));
+                    }
+                }
                 m.view = w;
             }
         }
@@ -814,6 +1092,19 @@ impl State {
             self.az.window_outputs_dirty = true;
         }
         self.az.view = view;
+        for (x11, hidden) in x11_hidden_changed {
+            let _ = x11.set_hidden(hidden);
+        }
+        for (x11, rect, size_changed) in x11_moved {
+            if size_changed {
+                crate::xwayland::sync_x11_geometry(&x11, rect);
+            } else {
+                crate::xwayland::sync_x11_position(&x11, rect.x, rect.y);
+            }
+        }
+        if stacking_changed {
+            crate::xwayland::sync_stacking(self);
+        }
     }
 }
 
@@ -936,14 +1227,19 @@ impl Aizome {
 
     /// A window's app id (what its client says).
     pub fn window_app(&self, id: WinId) -> Option<String> {
-        self.windows.get(&id).map(|m| crate::shell::toplevel_ids(m.toplevel()).0)
+        self.windows.get(&id).map(|m| m.app_id_and_title().0)
     }
 
-    /// The process behind a window (its client's credentials).
+    /// The process behind a window (its client's credentials, or the cached
+    /// authoritative X11 client PID for XWayland windows).
     pub fn window_pid(&self, id: WinId) -> Option<i32> {
         let m = self.windows.get(&id)?;
+        if let Some(x11) = m.x11() {
+            return self.xwayland.cached_pid(x11.window_id());
+        }
         use smithay::reexports::wayland_server::Resource;
-        let client = self.dh.get_client(m.surface().id()).ok()?;
+        let surface = m.surface()?;
+        let client = self.dh.get_client(surface.id()).ok()?;
         client.get_credentials(&self.dh).ok().map(|c| c.pid)
     }
 
@@ -1077,9 +1373,66 @@ impl Aizome {
         }
     }
 
+    /// Updates `wl_surface.enter` / `leave` for all mapped X11 override-redirect
+    /// windows from their exact global render origins.
+    pub fn refresh_override_redirect_outputs(&self) {
+        for or in &self.x11_override_redirect {
+            if let Some(wl) = or.wl_surface() {
+                self.update_surface_tree_outputs(&wl, or.surface.last_configure().loc, true);
+            }
+        }
+    }
+
+    /// Visits every client surface category tracked by the compositor so
+    /// post-frame, pacing, and output teardown loops share one canonical
+    /// enumeration (exhaustive `match` on [`SurfaceEntry`] makes forgetting a
+    /// surface kind a compile-time error).
+    pub fn visit_surfaces(&self, scope: SurfaceScope<'_>, mut f: impl FnMut(SurfaceEntry<'_>)) {
+        for m in self.windows.values() {
+            f(SurfaceEntry::Window(m));
+        }
+        for or in &self.x11_override_redirect {
+            f(SurfaceEntry::X11OverrideRedirect(&or.surface));
+        }
+        match scope {
+            SurfaceScope::ForOutput(output) => {
+                let map = layer_map_for_output(output);
+                for layer in map.layers() {
+                    f(SurfaceEntry::Layer(layer));
+                }
+                drop(map);
+                if let Some(lock) = self.out.get(output).and_then(|o| o.lock_surface.as_ref()) {
+                    f(SurfaceEntry::Lock(output, lock));
+                }
+            }
+            SurfaceScope::AllOutputs => {
+                for output in &self.outputs {
+                    let map = layer_map_for_output(output);
+                    for layer in map.layers() {
+                        f(SurfaceEntry::Layer(layer));
+                    }
+                    drop(map);
+                    if let Some(lock) = self.out.get(output).and_then(|o| o.lock_surface.as_ref()) {
+                        f(SurfaceEntry::Lock(output, lock));
+                    }
+                }
+            }
+        }
+        if let CursorImageStatus::Surface(s) = &self.cursor_status {
+            f(SurfaceEntry::Cursor(s));
+        }
+        if let Some(icon) = &self.dnd_icon {
+            f(SurfaceEntry::DndIcon(icon));
+        }
+        for u in &self.unmapped {
+            f(SurfaceEntry::Unmapped(u));
+        }
+    }
+
     /// Updates which outputs each dirty window's surfaces (and popups) are on.
     pub fn refresh_window_outputs(&mut self) {
-        let ids: Vec<WinId> = if self.window_outputs_dirty {
+        let all_dirty = self.window_outputs_dirty;
+        let ids: Vec<WinId> = if all_dirty {
             self.window_outputs_dirty = false;
             self.dirty_output_windows.clear();
             self.windows.keys().copied().collect()
@@ -1090,6 +1443,9 @@ impl Aizome {
         };
         for id in ids {
             self.refresh_mapped_window_outputs(id);
+        }
+        if all_dirty {
+            self.refresh_override_redirect_outputs();
         }
     }
 

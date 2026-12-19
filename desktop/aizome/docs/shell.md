@@ -587,7 +587,7 @@ has Nixpkgs' wrappers ask for it besides.
 
 Other apps ask the session bus instead, with `Inhibit` and `UnInhibit` of
 `org.freedesktop.ScreenSaver`. VLC does (it's an X11 client here, through
-xwayland-satellite). Firefox asks it before anything else. The GTK portal
+native XWayland). Firefox asks it before anything else. The GTK portal
 that answers `org.freedesktop.portal.Inhibit` in Aizome sessions asks it
 in turn, and Firefox ends at that portal when nobody serves the screen
 saver, so a video in Firefox depends on it either way. Chromium and
@@ -689,9 +689,10 @@ never a path.
 Two holds with the same desktop entry are one row, so an app that asks
 both ways (Chrome, with the keys) is listed once, with the reason it gave
 the bus; a Wayland inhibitor gives no reason, and its row says which
-window holds. A row's window is the holder's own, or for an X11 app,
-whose windows are xwayland-satellite's on the Wayland side, the one a
-switch to the app would show.
+window holds. A row's window is the holder's own (including local X11 apps,
+whose real client PID is resolved via XRes), or for a helper/sandboxed
+caller whose bus PID differs from its window, the one a switch to the app
+would show.
 
 The cup shows for apps only while Keep Awake is off (on, it's Keep
 Awake's amber cup, and the panel lists the apps under its switch), and

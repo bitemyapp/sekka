@@ -10,7 +10,7 @@
 //! damage tracker redraws only what changed: moving a window composites
 //! and asks nothing of its client.
 
-use aizome_comp_core::render::{layer_items, popup_items, window_item};
+use aizome_comp_core::render::{layer_items, popup_items, window_item, x11_override_redirect_items};
 use aizome_comp_core::scene::{Purpose, Scene, SceneItem};
 use aizome_theme::typeface;
 use smithay::backend::renderer::element::Kind;
@@ -40,6 +40,9 @@ pub fn scene(st: &mut State, output: &Output, _purpose: Purpose) -> Scene {
     let sliding = st.lg.r().anims.desk_on(&name).is_some();
     popup_items(&st.az, output, scale, sliding, &mut out);
     layer_items(output, Layer::Overlay, scale, &mut out);
+    if !sliding {
+        x11_override_redirect_items(&st.az, output, scale, &mut out);
+    }
 
     let l = st.lg.r();
     let shown = l.wm.shown_stacking();

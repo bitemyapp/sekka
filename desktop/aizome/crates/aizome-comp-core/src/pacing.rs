@@ -18,9 +18,7 @@
 
 use std::time::Duration;
 
-use smithay::desktop::layer_map_for_output;
 use smithay::desktop::utils::{surface_primary_scanout_output, with_surfaces_surface_tree};
-use smithay::input::pointer::CursorImageStatus;
 use smithay::output::Output;
 use smithay::reexports::calloop::RegistrationToken;
 use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
@@ -31,7 +29,7 @@ use smithay::wayland::commit_timing::{CommitTimerBarrierStateUserData, CommitTim
 use smithay::wayland::compositor::{Barrier, CompositorHandler, SurfaceData, is_sync_subsurface, with_states};
 use smithay::wayland::fifo::{FifoBarrierCachedState, FifoCachedState};
 
-use crate::state::{Aizome, State};
+use crate::state::{Aizome, State, SurfaceEntry, SurfaceScope};
 
 /// The longest a barrier waits where no frame clears it, and how long an
 /// output that drew counts as drawing.
@@ -233,31 +231,26 @@ fn each_surface(az: &Aizome, f: &mut dyn FnMut(&WlSurface, &SurfaceData, Shown))
     let primary = |surface: &WlSurface, states: &SurfaceData| {
         surface_primary_scanout_output(surface, states).map_or(Shown::Nowhere, Shown::On)
     };
-    for m in az.windows.values() {
-        m.window.with_surfaces(|s, d| f(s, d, primary(s, d)));
-    }
-    for output in &az.outputs {
-        let map = layer_map_for_output(output);
-        for layer in map.layers() {
-            layer.with_surfaces(|s, d| f(s, d, primary(s, d)));
+    az.visit_surfaces(SurfaceScope::AllOutputs, |entry| match entry {
+        SurfaceEntry::Window(m) => m.window.with_surfaces(|s, d| f(s, d, primary(s, d))),
+        SurfaceEntry::Layer(layer) => layer.with_surfaces(|s, d| f(s, d, primary(s, d))),
+        SurfaceEntry::X11OverrideRedirect(x11) => {
+            if let Some(surface) = x11.wl_surface() {
+                with_surfaces_surface_tree(&surface, |s, d| f(s, d, primary(s, d)));
+            }
         }
-        drop(map);
-        if let Some(lock) = az.out.get(output).and_then(|o| o.lock_surface.as_ref()) {
+        SurfaceEntry::Lock(output, lock) => {
             with_surfaces_surface_tree(lock.wl_surface(), |s, d| f(s, d, Shown::On(output.clone())));
         }
-    }
-    let mut anywhere = |surface: &WlSurface| with_surfaces_surface_tree(surface, |s, d| f(s, d, Shown::Anywhere));
-    if let CursorImageStatus::Surface(s) = &az.cursor_status {
-        anywhere(s);
-    }
-    if let Some(icon) = &az.dnd_icon {
-        anywhere(icon);
-    }
-    for u in &az.unmapped {
-        if let Some(t) = u.window.toplevel() {
-            anywhere(t.wl_surface());
+        SurfaceEntry::Cursor(s) | SurfaceEntry::DndIcon(s) => {
+            with_surfaces_surface_tree(s, |s, d| f(s, d, Shown::Anywhere));
         }
-    }
+        SurfaceEntry::Unmapped(u) => {
+            if let Some(t) = u.window.toplevel() {
+                with_surfaces_surface_tree(t.wl_surface(), |s, d| f(s, d, Shown::Anywhere));
+            }
+        }
+    });
 }
 
 /// Clears a surface's barrier if one is set; whether one was.
