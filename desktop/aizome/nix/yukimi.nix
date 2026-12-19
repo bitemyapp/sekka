@@ -59,6 +59,8 @@ let
     sourceRoot = "aizome-source/desktop/aizome";
     cargoDeps = workspace.vendor;
     preBuild = workspace.sameEnvironment;
+    # Where the kit finds dead keys' and the Compose key's sequences.
+    SIDESTEP_XLOCALEDIR = workspace.composeTables;
     nativeBuildInputs = [
       pkg-config
       makeWrapper

@@ -86,6 +86,9 @@ let
   '';
 in
 package.overrideAttrs (old: {
+  # Where the kit finds dead keys' and the Compose key's sequences
+  # (desktop/aizome/nix/workspace.nix, composeTables).
+  SIDESTEP_XLOCALEDIR = "${pkgs.libx11}/share/X11/locale";
   # Wait for the asynchronous bus registration before the test's caching proxy
   # can permanently cache an initial ServiceUnknown from GetAll.
   patches = (old.patches or [ ]) ++ [ ./patches/uta-mpris-readiness.patch ];

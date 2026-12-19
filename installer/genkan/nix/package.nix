@@ -111,6 +111,9 @@ pkgs.rustPlatform.buildRustPackage (
     src = source;
     sourceRoot = "genkan-source/installer/genkan/ui";
     cargoLock.lockFile = ../ui/Cargo.lock;
+    # Where the kit finds dead keys' and the Compose key's sequences
+    # (desktop/aizome/nix/workspace.nix, composeTables).
+    SIDESTEP_XLOCALEDIR = "${pkgs.libx11}/share/X11/locale";
     nativeBuildInputs = [ pkgs.pkg-config ];
     buildInputs = [
       pkgs.glib

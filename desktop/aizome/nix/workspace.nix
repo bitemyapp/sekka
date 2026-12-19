@@ -14,6 +14,7 @@
   lib,
   runCommand,
   rustPlatform,
+  libx11,
 }:
 let
   sekka = ../../..;
@@ -191,6 +192,13 @@ let
 in
 {
   inherit stubs;
+
+  # X11's compose tables (dead keys and Compose sequences), for a package's
+  # SIDESTEP_XLOCALEDIR: the kit reads it where it is compiled
+  # (sukumo/crates/sidestep-engine/src/system.rs). NixOS has the tables in
+  # none of the places the kit looks by itself, so a package that leaves it
+  # out types a Compose sequence's keys one by one.
+  composeTables = "${libx11}/share/X11/locale";
 
   # The lockfile's crates, vendored once for every package that builds from
   # this workspace. The lockfile alone, not the source around it, keys them.

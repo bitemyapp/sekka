@@ -186,6 +186,9 @@
             calamares
             inputs.yukimi.packages.${system}.yukimi.helper
           ];
+          # Dead keys and the Compose key in a Genkan built here
+          # (desktop/aizome/nix/workspace.nix, composeTables).
+          SIDESTEP_XLOCALEDIR = "${pkgs.libx11}/share/X11/locale";
           packages = [
             pkgs.cargo
             pkgs.rustc
@@ -486,6 +489,16 @@
         hyprlauncher-software = import ./nix/hyprlauncher-software-test.nix { pkgs = hyprlandPkgs; };
         aizome-ibus = import ./nix/aizome-ibus-test.nix { inherit pkgs inputs; };
         aizome-memory-policy = import ./nix/aizome-memory-policy-test.nix { inherit pkgs inputs; };
+        # Each packaged program on Aizome's kit names X11's compose tables, for
+        # dead keys and the Compose key (nix/kit-compose-tables-test.nix).
+        kit-compose-tables = import ./nix/kit-compose-tables-test.nix {
+          inherit pkgs;
+          packages = {
+            inherit (inputs.aizome.packages.${system}) aizome aizome-yukimi hotaru;
+            genkan = calamares;
+            inherit (self.packages.${system}) uta;
+          };
+        };
         # Aizome's toolkit's own tests, under a headless sway
         # (desktop/aizome/sukumo).
         sukumo = import ./nix/sukumo-test.nix {
