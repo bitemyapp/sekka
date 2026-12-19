@@ -1075,7 +1075,8 @@ fn first_run_still_uses_a_model_after_a_look_at_google() {
     }
 }
 
-/// Connected from Models, Google's models are listed and the model in use stays.
+/// Connected from Models, Google starts collapsed with a concise ACP status,
+/// expands on toggle to list its models, and keeps the model in use.
 #[test]
 fn google_connected_from_models_keeps_the_model_in_use() {
     use tasuke_models::{CloudModelInfo, CloudProvider};
@@ -1094,8 +1095,14 @@ fn google_connected_from_models_keeps_the_model_in_use() {
     assert!(h.program().models.account(CloudProvider::Google).connected());
     h.send(Msg::ConnectClose);
     let w = h.window();
-    assert!(h.find(w, "Gemini 4 Neon (High)").is_some());
+    // Duplicate "ACP" wording is avoided and model rows stay collapsed until toggled.
+    assert!(h.texts(w).iter().any(|t| t == "Connected · official Antigravity ACP"), "{:?}", h.texts(w));
+    assert!(!h.texts(w).iter().any(|t| t.contains("ACP Server ACP")), "{:?}", h.texts(w));
+    assert!(h.find(w, "Gemini 4 Neon (High)").is_none());
     assert!(h.find(w, "Sign out").is_some());
+    let toggle = h.find_id(w, "cloud-models-toggle-google").expect("google model toggle");
+    h.click(w, toggle.center());
+    assert!(h.find(w, "Gemini 4 Neon (High)").is_some());
     assert_eq!(h.program().models.in_use, before);
     assert_eq!(h.program().models.cloud, None);
 }
@@ -3766,6 +3773,103 @@ fn git_rail_fix_failing_ci_opens_prefilled_conversation() {
     assert_eq!(conv.pr.as_ref().map(|p| p.number), Some(pr_number));
     assert!(conv.draft.text().contains(&format!("PR #{pr_number}")), "{}", conv.draft.text());
     assert!(conv.draft.text().contains("iso-vm-smoke"), "{}", conv.draft.text());
+}
+
+#[test]
+fn cloud_providers_collapse_by_default_and_group_google_variants() {
+    use tasuke_models::{CloudModelInfo, CloudModelRef, CloudProvider};
+    use tasuke_window::app::Account;
+
+    let mut app = Tasuke::fixture("cloud-home").expect("cloud-home fixture");
+    app.models.set_account(
+        CloudProvider::OpenAi,
+        Account::Connected { hint: "sk-proj-…9f12".into(), from_env: false },
+    );
+    app.models.openai_models = vec![
+        CloudModelInfo { id: "gpt-5.4".into(), name: "GPT-5.4".into(), context: None },
+        CloudModelInfo { id: "gpt-5.4-mini".into(), name: "GPT-5.4 Mini".into(), context: None },
+    ];
+    app.models.set_account(
+        CloudProvider::Google,
+        Account::Acp {
+            agent_name: "Antigravity ACP Server".into(),
+            connected: true,
+            binary_missing: false,
+            error: None,
+            models: Vec::new(),
+        },
+    );
+    app.models.google_models = vec![
+        CloudModelInfo { id: "gemini-neon-low".into(), name: "Gemini Neon (Low)".into(), context: None },
+        CloudModelInfo { id: "gemini-neon-medium".into(), name: "Gemini Neon (Medium)".into(), context: None },
+        CloudModelInfo { id: "gemini-neon-high".into(), name: "Gemini Neon (High)".into(), context: None },
+        CloudModelInfo { id: "gemini-neon-xhigh".into(), name: "Gemini Neon (XHigh)".into(), context: None },
+        CloudModelInfo { id: "gemini-flash-low".into(), name: "Gemini Flash (Low)".into(), context: None },
+        CloudModelInfo { id: "gemini-flash-medium".into(), name: "Gemini Flash (Medium)".into(), context: None },
+        CloudModelInfo { id: "orchestrator-neon".into(), name: "Orchestrator (Neon)".into(), context: None },
+    ];
+
+    let mut h = harness_from(app);
+    let w = h.window();
+    let orig_conv = current(&h);
+    h.send(Msg::Show(Page::Models));
+    h.send(Msg::BrowseModels(None));
+
+    // Header clarifies Default model and offers Back to chat.
+    assert!(h.texts(w).iter().any(|t| t.starts_with("Default · Claude Sonnet 5.5")), "{:?}", h.texts(w));
+    assert!(h.find(w, "Back to chat").is_some());
+
+    // All providers start collapsed: active Anthropic model pill is shown, other models are hidden.
+    assert!(h.program().models.expanded_cloud_providers.is_empty());
+    assert!(h.find(w, "Claude Sonnet 5.5").is_some());
+    assert!(h.find(w, "Claude Haiku 5.5").is_none());
+    assert!(h.find(w, "GPT-5.4").is_none());
+    assert!(h.find(w, "Gemini Neon").is_none());
+    assert!(h.find(w, "3 models ▸").is_some(), "7 Google variants collapse to 3 families: {:?}", h.texts(w));
+
+    // Expanding Anthropic shows its measured models and hides again on second click.
+    let anthropic_toggle = h.find_id(w, "cloud-models-toggle-anthropic").expect("anthropic toggle");
+    h.click(w, anthropic_toggle.center());
+    assert!(h.find(w, "Hide models ▾").is_some());
+    assert!(h.find(w, "Claude Haiku 5.5").is_some());
+    let anthropic_toggle2 = h.find_id(w, "cloud-models-toggle-anthropic").expect("anthropic toggle");
+    h.click(w, anthropic_toggle2.center());
+    assert!(h.find(w, "Claude Haiku 5.5").is_none());
+
+    // Expanding OpenAI shows models without boilerplate "Available via OpenAI".
+    let openai_toggle = h.find_id(w, "cloud-models-toggle-openai").expect("openai toggle");
+    h.click(w, openai_toggle.center());
+    assert!(h.find(w, "GPT-5.4").is_some());
+    assert!(!h.texts(w).iter().any(|t| t == "Available via OpenAI"), "{:?}", h.texts(w));
+    let openai_toggle2 = h.find_id(w, "cloud-models-toggle-openai").expect("openai toggle");
+    h.click(w, openai_toggle2.center());
+
+    // Expanding Google groups effort variants into one row per model family with inline effort buttons.
+    let google_toggle = h.find_id(w, "cloud-models-toggle-google").expect("google toggle");
+    h.click(w, google_toggle.center());
+    let texts = h.texts(w);
+    assert_eq!(texts.iter().filter(|t| *t == "Gemini Neon").count(), 1, "{texts:?}");
+    assert_eq!(texts.iter().filter(|t| *t == "Gemini Flash").count(), 1, "{texts:?}");
+    assert!(texts.iter().any(|t| t == "Orchestrator (Neon)"), "{texts:?}");
+    assert!(!texts.iter().any(|t| t == "Official Antigravity ACP"), "{texts:?}");
+    assert!(h.find_id(w, "cloud-variant-gemini-neon-low").is_some());
+    assert!(h.find_id(w, "cloud-variant-gemini-neon-medium").is_some());
+    assert!(h.find_id(w, "cloud-variant-gemini-neon-high").is_some());
+    assert!(h.find_id(w, "cloud-variant-gemini-neon-xhigh").is_some());
+
+    // Selecting an effort pill switches the default model while staying on Models.
+    let xhigh = h.find_id(w, "cloud-variant-gemini-neon-xhigh").expect("xhigh button");
+    h.click(w, xhigh.center());
+    assert_eq!(
+        h.program().models.cloud,
+        Some(CloudModelRef { provider: CloudProvider::Google, id: "gemini-neon-xhigh".into() })
+    );
+    assert_eq!(h.program().page, Page::Models);
+    assert!(h.texts(w).iter().any(|t| t.starts_with("Default · Gemini Neon (XHigh)")), "{:?}", h.texts(w));
+
+    // Clicking Back to chat returns to the conversation.
+    assert!(h.click_text(w, "Back to chat"));
+    assert_eq!(h.program().page, Page::Conversation(orig_conv));
 }
 
 fn harness_from(app: Tasuke) -> Harness<Tasuke> {

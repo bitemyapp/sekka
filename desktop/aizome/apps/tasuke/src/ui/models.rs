@@ -1,32 +1,39 @@
 //! Browse one local role at a time or manage cloud accounts. Keep the
 //! model in use and navigation above the scrolling results.
 
+use std::collections::HashSet;
+
 use aizome_kit::prelude::*;
 use aizome_kit::sidestep_ui::Cursor;
 use aizome_kit::widgets::layout::{column as column_of, row as row_of};
 use aizome_kit::{column, row};
 
-use tasuke_models::{CloudModelRef, CloudProvider, ModelId, Role as ModelRole};
+use tasuke_models::{CloudModelRef, CloudProvider, ModelId, Role as ModelRole, ThinkingEffort};
 
-use super::brand_icons::{Brand, brand_icon_inline};
+use super::brand_icons::{Brand, brand_icon, brand_icon_inline};
 use super::conversation::compact_name;
 use super::{WIDE, bar};
-use crate::app::{Account, Msg, Page, Tasuke};
+use crate::app::{Account, Msg, Page, Tasuke, split_effort_suffix, strip_effort_label};
 use crate::models::{self, Card, Device, DeviceKind, Install, Section, Verdict, size};
 
 fn header(app: &Tasuke) -> Element<Msg> {
     let m = &app.models;
     let current = if m.in_use.is_some() || m.cloud.is_some() {
-        format!("In use · {} · {}", app.chip.name, app.chip.state.words())
+        format!("Default · {} · {}", app.chip.name, app.chip.state.words())
     } else {
-        "Choose a model to use".to_owned()
+        "Choose a default model for conversations".to_owned()
     };
     let title = row![
         text("Models").size(22.0).weight(700.0),
         text(current).size(12.5).role(Role::Text2).wrap().width(Fill),
-        button("Compare all").icon(Icon::ChartBar).on_press(Msg::Show(Page::Compare)),
+        button("Compare all").icon(Icon::ChartBar).compact().on_press(Msg::Show(Page::Compare)),
+        button("Back to chat")
+            .icon(Icon::MessageSquare)
+            .compact()
+            .on_press(Msg::PageBack)
+            .tooltip("Return to your conversation"),
     ]
-    .spacing(16.0)
+    .spacing(10.0)
     .align(Align::Center);
 
     let tabs = ModelRole::ALL.map(Some).into_iter().chain([None]);
@@ -302,7 +309,11 @@ pub(crate) fn install_actions(id: &ModelId, install: &Install, in_use: bool) -> 
         .align(Align::Center)
         .into(),
         Install::Installed => row![
-            button("Use").primary().compact().on_press(Msg::Use(id.clone())),
+            button("Use")
+                .primary()
+                .compact()
+                .on_press(Msg::Use(id.clone()))
+                .tooltip("Set as default model for conversations"),
             button("Remove").compact().on_press(Msg::Remove(id)),
         ]
         .spacing(6.0)
@@ -597,6 +608,145 @@ fn fast_model_popover(app: &Tasuke) -> Element<Msg> {
         .into()
 }
 
+/// Format a concise connected ACP status without repeating "ACP" when the
+/// agent name already includes it (e.g. "Antigravity ACP Server" -> "Connected · official Antigravity ACP").
+fn acp_connected_status(agent_name: &str) -> String {
+    let trimmed = agent_name.trim();
+    let base = trimmed
+        .strip_suffix(" Server")
+        .or_else(|| trimmed.strip_suffix(" server"))
+        .unwrap_or(trimmed)
+        .trim();
+    if base.is_empty() {
+        "Connected · official Antigravity ACP".to_owned()
+    } else if base.to_ascii_lowercase().contains("acp") {
+        format!("Connected · official {base}")
+    } else {
+        format!("Connected · official {base} ACP")
+    }
+}
+
+fn short_effort_label(effort: ThinkingEffort) -> &'static str {
+    match effort {
+        ThinkingEffort::Off => "Off",
+        ThinkingEffort::Low => "Low",
+        ThinkingEffort::Medium => "Med",
+        ThinkingEffort::High => "High",
+        ThinkingEffort::XHigh => "XHigh",
+    }
+}
+
+fn active_model_pill(name: &str) -> Element<Msg> {
+    container(
+        row![
+            text("In use").size(10.5).weight(600.0).role(Role::Accent),
+            text("·").size(10.5).role(Role::Text3),
+            text(name.to_owned()).size(11.0).weight(600.0).role(Role::Text),
+        ]
+        .spacing(4.0)
+        .align(Align::Center),
+    )
+    .padding([1.0, 7.0])
+    .fill(Tone::Sunk)
+    .border(Edge::Line)
+    .into()
+}
+
+fn cloud_model_facts(
+    models: &crate::app::Models,
+    r: &CloudModelRef,
+    faults: Option<(u32, u32)>,
+) -> Option<String> {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some((passed, total)) = faults {
+        parts.push(format!("Fixed {passed} of {total} faults"));
+    }
+    if let Some(m) = models.speeds.get(&r.key()) {
+        parts.push(format!("{:.0} tok/s", m.decode));
+    }
+    (!parts.is_empty()).then(|| parts.join(" · "))
+}
+
+enum CloudRow {
+    Single {
+        model: CloudModelRef,
+        name: String,
+        facts: Option<String>,
+    },
+    Variants {
+        base_name: String,
+        facts: Option<String>,
+        variants: Vec<(ThinkingEffort, CloudModelRef)>,
+    },
+}
+
+fn cloud_rows(models: &crate::app::Models, p: CloudProvider) -> Vec<CloudRow> {
+    let mut rows: Vec<CloudRow> = Vec::new();
+    let mut measured_ids: Vec<&str> = Vec::new();
+    for c in models.catalog.cloud.iter().filter(|c| c.provider == p) {
+        measured_ids.push(c.id.as_str());
+        let r = CloudModelRef { provider: p, id: c.id.clone() };
+        let facts = cloud_model_facts(models, &r, Some((c.faults.passed, c.faults.total)));
+        rows.push(CloudRow::Single { model: r, name: c.name.clone(), facts });
+    }
+    match p {
+        CloudProvider::Anthropic => {
+            for m in models.anthropic_models.iter().filter(|m| !measured_ids.contains(&m.id.as_str())) {
+                let r = CloudModelRef { provider: p, id: m.id.clone() };
+                let facts = cloud_model_facts(models, &r, None);
+                rows.push(CloudRow::Single { model: r, name: m.name.clone(), facts });
+            }
+        }
+        CloudProvider::OpenAi => {
+            for m in models.openai_models.iter().filter(|m| !measured_ids.contains(&m.id.as_str())) {
+                let r = CloudModelRef { provider: p, id: m.id.clone() };
+                let facts = cloud_model_facts(models, &r, None);
+                rows.push(CloudRow::Single { model: r, name: m.name.clone(), facts });
+            }
+        }
+        CloudProvider::Google => {
+            if models.google_models.is_empty() && rows.is_empty() {
+                let r = CloudModelRef { provider: p, id: tasuke_models::acp::DEFAULT_MODEL_ID.into() };
+                let facts = cloud_model_facts(models, &r, None);
+                rows.push(CloudRow::Single { model: r, name: "Antigravity Default".into(), facts });
+            } else {
+                let mut seen_bases: HashSet<String> = HashSet::new();
+                for m in models.google_models.iter().filter(|m| !measured_ids.contains(&m.id.as_str())) {
+                    let (base, eff) = split_effort_suffix(&m.id);
+                    let variants = models.google_variants_for(base);
+                    if eff.is_some() && variants.len() >= 2 {
+                        if !seen_bases.insert(base.to_owned()) {
+                            continue;
+                        }
+                        let base_name = strip_effort_label(&m.name).to_owned();
+                        let variant_refs: Vec<(ThinkingEffort, CloudModelRef)> = variants
+                            .into_iter()
+                            .map(|(e, id)| (e, CloudModelRef { provider: p, id }))
+                            .collect();
+                        let speed_ref = models
+                            .cloud
+                            .as_ref()
+                            .filter(|active| variant_refs.iter().any(|(_, vr)| vr == *active))
+                            .or_else(|| {
+                                variant_refs
+                                    .iter()
+                                    .find(|(_, vr)| models.speeds.get(&vr.key()).is_some())
+                                    .map(|(_, vr)| vr)
+                            });
+                        let facts = speed_ref.and_then(|r| cloud_model_facts(models, r, None));
+                        rows.push(CloudRow::Variants { base_name, facts, variants: variant_refs });
+                    } else {
+                        let r = CloudModelRef { provider: p, id: m.id.clone() };
+                        let facts = cloud_model_facts(models, &r, None);
+                        rows.push(CloudRow::Single { model: r, name: m.name.clone(), facts });
+                    }
+                }
+            }
+        }
+    }
+    rows
+}
+
 /// Accounts for cloud models (OpenAI, Anthropic, and Google Antigravity ACP).
 fn accounts(app: &Tasuke) -> Element<Msg> {
     let models = &app.models;
@@ -622,9 +772,7 @@ fn accounts(app: &Tasuke) -> Element<Msg> {
             Account::Subscription { label, plan_usage: false, .. } => {
                 (format!("Signed in ({label}) · ChatGPT plan usage not enabled"), Role::Warning)
             }
-            Account::Acp { agent_name, connected: true, .. } => {
-                (format!("Connected · official {agent_name} ACP"), Role::Text2)
-            }
+            Account::Acp { agent_name, connected: true, .. } => (acp_connected_status(agent_name), Role::Text2),
             Account::Acp { binary_missing: true, .. } => {
                 ("Antigravity CLI not installed".to_owned(), Role::Text3)
             }
@@ -652,27 +800,32 @@ fn accounts(app: &Tasuke) -> Element<Msg> {
             Account::ClaudeCli { error: Some(e), .. } => (format!("Claude CLI error · {e}"), Role::Warning),
             Account::ClaudeCli { .. } => ("Not signed in (Claude Code CLI)".to_owned(), Role::Text3),
         };
-        let control: Element<Msg> = match account {
-            Account::Acp { connected: true, .. } => button("Sign out")
-                .on_press(Msg::Disconnect(p))
-                .tooltip("Sign out of Antigravity ACP (also signs out Antigravity's shared desktop keyring login)")
-                .into(),
-            Account::Connected { from_env: false, .. } => button("Disconnect").on_press(Msg::Disconnect(p)).into(),
-            Account::Connected { from_env: true, .. } => space(0.0),
-            Account::Subscription { plan_usage: true, api_key_hint, .. } => subscription_controls(
+        let control: Option<Element<Msg>> = match account {
+            Account::Acp { connected: true, .. } => Some(
+                button("Sign out")
+                    .compact()
+                    .on_press(Msg::Disconnect(p))
+                    .tooltip("Sign out of Antigravity ACP (also signs out Antigravity's shared desktop keyring login)")
+                    .into(),
+            ),
+            Account::Connected { from_env: false, .. } => {
+                Some(button("Disconnect").compact().on_press(Msg::Disconnect(p)).into())
+            }
+            Account::Connected { from_env: true, .. } => None,
+            Account::Subscription { plan_usage: true, api_key_hint, .. } => Some(subscription_controls(
                 p,
                 api_key_hint.as_deref(),
                 "Remove only the stored Platform API key; keeps your ChatGPT sign-in",
                 tasuke_models::chatgpt::CHATGPT_USAGE_SETTINGS_URL,
                 "Sign out of your ChatGPT subscription (keeps any stored API key)",
-            ),
-            Account::ClaudeCli { connected: true, api_key_hint, .. } => subscription_controls(
+            )),
+            Account::ClaudeCli { connected: true, api_key_hint, .. } => Some(subscription_controls(
                 p,
                 api_key_hint.as_deref(),
                 "Remove only the stored Anthropic API key; keeps your Claude subscription linked",
                 tasuke_models::claude_cli::CLAUDE_USAGE_SETTINGS_URL,
                 "Unlink Claude Code CLI from Tasuke (keeps your terminal `claude` login and any stored API key)",
-            ),
+            )),
             Account::ClaudeCli { connected: false, api_key_hint, .. } => {
                 let mut btns: Vec<Element<Msg>> =
                     vec![button("Connect…").icon(Icon::Cloud).compact().on_press(Msg::Connect(p, None)).into()];
@@ -686,7 +839,7 @@ fn accounts(app: &Tasuke) -> Element<Msg> {
                         .tooltip("Stop using Claude Code CLI in Tasuke")
                         .into(),
                 );
-                row_of(btns).spacing(6.0).into()
+                Some(row_of(btns).spacing(6.0).into())
             }
             Account::Subscription { plan_usage: false, api_key_hint, .. } => {
                 let mut btns: Vec<Element<Msg>> =
@@ -694,153 +847,165 @@ fn accounts(app: &Tasuke) -> Element<Msg> {
                 if api_key_hint.is_some() {
                     btns.push(button("Remove API key").compact().on_press(Msg::RemoveApiKey(p)).into());
                 }
-                btns.push(button("Sign out").on_press(Msg::Disconnect(p)).into());
-                row_of(btns).spacing(6.0).into()
+                btns.push(button("Sign out").compact().on_press(Msg::Disconnect(p)).into());
+                Some(row_of(btns).spacing(6.0).into())
             }
-            _ => button("Connect…").icon(Icon::Cloud).on_press(Msg::Connect(p, None)).into(),
+            _ => Some(button("Connect…").icon(Icon::Cloud).compact().on_press(Msg::Connect(p, None)).into()),
         };
-        let subtitle_status =
-            matches!(account, Account::Subscription { .. } | Account::ClaudeCli { .. });
-        if subtitle_status {
-            blocks.push(
-                row![
-                    icon(Icon::Cloud).size(16.0).role(Role::Text2),
-                    text(format!("{} · {}", p.family(), p.company())).size(13.0).weight(600.0),
-                    spacer(),
-                    control,
-                ]
-                .spacing(10.0)
-                .align(Align::Center)
-                .width(Fill)
-                .into(),
-            );
-            blocks.push(
-                row![space(26.0), text(status).size(12.5).role(role).wrap().line_height(1.4)]
-                    .width(Fill)
-                    .into(),
-            );
-        } else {
-            blocks.push(
-                row![
-                    icon(Icon::Cloud).size(16.0).role(Role::Text2),
-                    text(format!("{} · {}", p.family(), p.company())).size(13.0).weight(600.0),
-                    text(status).size(12.5).role(role),
-                    spacer(),
-                    control,
-                ]
-                .spacing(10.0)
-                .align(Align::Center)
-                .width(Fill)
-                .into(),
-            );
-        }
-        if !account.connected() {
-            continue;
-        }
-        let measured: Vec<&str> =
-            models.catalog.cloud.iter().filter(|c| c.provider == p).map(|c| c.id.as_str()).collect();
-        for c in models.catalog.cloud.iter().filter(|c| c.provider == p) {
-            let r = CloudModelRef { provider: p, id: c.id.clone() };
-            let mut row_items: Vec<Element<Msg>> = vec![
-                space(26.0),
-                text(c.name.clone()).size(12.5).into(),
-                text(format!("Fixed {} of {} faults", c.faults.passed, c.faults.total))
-                    .size(12.0)
-                    .role(Role::Text3)
-                    .into(),
+
+        let connected = account.connected();
+        let rows = if connected { cloud_rows(models, p) } else { Vec::new() };
+        let expanded = connected && models.expanded_cloud_providers.contains(&p);
+        let active_name = models.cloud.as_ref().filter(|r| r.provider == p).map(|r| models.cloud_name(r));
+        let subtitle_layout =
+            connected || matches!(account, Account::Subscription { .. } | Account::ClaudeCli { .. });
+
+        let mut provider_parts: Vec<Element<Msg>> = Vec::new();
+        if subtitle_layout {
+            let mut right_controls: Vec<Element<Msg>> = Vec::new();
+            if connected && !rows.is_empty() {
+                let count = rows.len();
+                let label = if expanded {
+                    "Hide models ▾".to_owned()
+                } else if count == 1 {
+                    "1 model ▸".to_owned()
+                } else {
+                    format!("{count} models ▸")
+                };
+                right_controls.push(
+                    button(label)
+                        .compact()
+                        .selected(expanded)
+                        .on_press(Msg::ToggleCloudProvider(p))
+                        .tooltip(if expanded { "Hide models for this provider" } else { "Show models for this provider" })
+                        .id(format!("cloud-models-toggle-{}", p.as_str()))
+                        .into(),
+                );
+            }
+            if let Some(ctrl) = control {
+                right_controls.push(ctrl);
+            }
+            let mut head_items: Vec<Element<Msg>> = vec![
+                brand_icon(Brand::from_provider(Some(p)), 16.0, false),
+                text(format!("{} · {}", p.family(), p.company())).size(13.0).weight(600.0).into(),
+                spacer().into(),
             ];
-            if let Some(m) = models.speeds.get(&r.key()) {
-                row_items.push(
-                    text(format!("· {:.0} tokens/s here", m.decode)).size(12.0).role(Role::Text3).into(),
-                );
+            if !right_controls.is_empty() {
+                head_items.push(row_of(right_controls).spacing(6.0).align(Align::Center).into());
             }
-            row_items.push(spacer().into());
-            let use_it: Element<Msg> = if models.cloud.as_ref() == Some(&r) {
-                button("In use").compact().selected(true).enabled(false).into()
-            } else {
-                button("Use").compact().on_press(Msg::UseCloud(r.clone())).into()
-            };
-            row_items.push(use_it);
-            blocks.push(row_of(row_items).spacing(10.0).align(Align::Center).width(Fill).into());
+            provider_parts.push(row_of(head_items).spacing(10.0).align(Align::Center).width(Fill).into());
+
+            let mut sub_items: Vec<Element<Msg>> = vec![
+                // Align under provider title (16pt brand icon + 10pt gap = 26pt; minus this row's 8pt spacing = 18pt).
+                space(18.0),
+                text(status).size(12.0).role(role).wrap().line_height(1.35).width(Fill).into(),
+            ];
+            if let Some(active) = active_name {
+                sub_items.push(active_model_pill(&active));
+            }
+            provider_parts.push(row_of(sub_items).spacing(8.0).align(Align::Center).width(Fill).into());
+        } else {
+            let mut line: Vec<Element<Msg>> = vec![
+                brand_icon(Brand::from_provider(Some(p)), 16.0, false),
+                text(format!("{} · {}", p.family(), p.company())).size(13.0).weight(600.0).into(),
+                text(status).size(12.0).role(role).wrap().width(Fill).into(),
+            ];
+            if let Some(ctrl) = control {
+                line.push(ctrl);
+            }
+            provider_parts.push(row_of(line).spacing(10.0).align(Align::Center).width(Fill).into());
         }
-        if p == CloudProvider::Anthropic {
-            for m in models.anthropic_models.iter().filter(|m| !measured.contains(&m.id.as_str())) {
-                let r = CloudModelRef { provider: p, id: m.id.clone() };
-                let use_it: Element<Msg> = if models.cloud.as_ref() == Some(&r) {
-                    button("In use").compact().selected(true).enabled(false).into()
-                } else {
-                    button("Use").compact().on_press(Msg::UseCloud(r.clone())).into()
-                };
-                blocks.push(
-                    row![
-                        space(26.0),
-                        text(m.name.clone()).size(12.5),
-                        text("Official Claude Code CLI").size(12.0).role(Role::Text3),
-                        spacer(),
-                        use_it,
-                    ]
-                    .spacing(10.0)
-                    .align(Align::Center)
+
+        if expanded && !rows.is_empty() {
+            let mut model_rows: Vec<Element<Msg>> = Vec::with_capacity(rows.len());
+            for row_item in rows {
+                match row_item {
+                    CloudRow::Single { model, name, facts } => {
+                        let active = models.cloud.as_ref() == Some(&model);
+                        let mut items: Vec<Element<Msg>> = vec![
+                            text(name).size(12.5).weight(if active { 600.0 } else { 450.0 }).into(),
+                        ];
+                        if let Some(f) = facts {
+                            items.push(text(f).size(11.5).role(Role::Text3).into());
+                        }
+                        items.push(spacer().into());
+                        let use_it: Element<Msg> = if active {
+                            button("In use").compact().selected(true).enabled(false).into()
+                        } else {
+                            button("Use")
+                                .compact()
+                                .on_press(Msg::UseCloud(model))
+                                .tooltip("Set as default model for conversations")
+                                .into()
+                        };
+                        items.push(use_it);
+                        model_rows.push(
+                            container(row_of(items).spacing(8.0).align(Align::Center).width(Fill))
+                                .padding([2.0, 6.0])
+                                .fill(if active { Tone::Sunk } else { Tone::Chrome })
+                                .width(Fill)
+                                .into(),
+                        );
+                    }
+                    CloudRow::Variants { base_name, facts, variants } => {
+                        let family_active = variants.iter().any(|(_, r)| models.cloud.as_ref() == Some(r));
+                        let mut items: Vec<Element<Msg>> = vec![
+                            text(base_name.clone())
+                                .size(12.5)
+                                .weight(if family_active { 600.0 } else { 450.0 })
+                                .into(),
+                        ];
+                        if let Some(f) = facts {
+                            items.push(text(f).size(11.5).role(Role::Text3).into());
+                        }
+                        items.push(spacer().into());
+                        let pills: Vec<Element<Msg>> = variants
+                            .into_iter()
+                            .map(|(effort, r)| {
+                                let selected = models.cloud.as_ref() == Some(&r);
+                                let label = short_effort_label(effort);
+                                if selected {
+                                    button(label)
+                                        .compact()
+                                        .selected(true)
+                                        .enabled(false)
+                                        .tooltip("Currently default model for conversations")
+                                        .id(format!("cloud-variant-{}", r.id))
+                                        .into()
+                                } else {
+                                    button(label)
+                                        .compact()
+                                        .on_press(Msg::UseCloud(r.clone()))
+                                        .tooltip(format!(
+                                            "Use {} ({}) as default model for conversations",
+                                            base_name,
+                                            effort.label()
+                                        ))
+                                        .id(format!("cloud-variant-{}", r.id))
+                                        .into()
+                                }
+                            })
+                            .collect();
+                        items.push(row_of(pills).spacing(4.0).align(Align::Center).into());
+                        model_rows.push(
+                            container(row_of(items).spacing(8.0).align(Align::Center).width(Fill))
+                                .padding([2.0, 6.0])
+                                .fill(if family_active { Tone::Sunk } else { Tone::Chrome })
+                                .width(Fill)
+                                .into(),
+                        );
+                    }
+                }
+            }
+            provider_parts.push(
+                container(column_of(model_rows).spacing(2.0).width(Fill))
+                    .padding([4.0, 0.0, 2.0, 20.0])
                     .width(Fill)
                     .into(),
-                );
-            }
+            );
         }
-        if p == CloudProvider::OpenAi {
-            for m in models.openai_models.iter().filter(|m| !measured.contains(&m.id.as_str())) {
-                let r = CloudModelRef { provider: p, id: m.id.clone() };
-                let use_it: Element<Msg> = if models.cloud.as_ref() == Some(&r) {
-                    button("In use").compact().selected(true).enabled(false).into()
-                } else {
-                    button("Use").compact().on_press(Msg::UseCloud(r.clone())).into()
-                };
-                blocks.push(
-                    row![
-                        space(26.0),
-                        text(m.name.clone()).size(12.5),
-                        text("Available via OpenAI").size(12.0).role(Role::Text3),
-                        spacer(),
-                        use_it,
-                    ]
-                    .spacing(10.0)
-                    .align(Align::Center)
-                    .width(Fill)
-                    .into(),
-                );
-            }
-        }
-        if p == CloudProvider::Google {
-            let list: Vec<tasuke_models::CloudModelInfo> = if models.google_models.is_empty() {
-                vec![tasuke_models::CloudModelInfo {
-                    id: tasuke_models::acp::DEFAULT_MODEL_ID.into(),
-                    name: "Antigravity Default".into(),
-                    context: None,
-                }]
-            } else {
-                models.google_models.clone()
-            };
-            for m in list {
-                let r = CloudModelRef { provider: p, id: m.id.clone() };
-                let use_it: Element<Msg> = if models.cloud.as_ref() == Some(&r) {
-                    button("In use").compact().selected(true).enabled(false).into()
-                } else {
-                    button("Use").compact().on_press(Msg::UseCloud(r.clone())).into()
-                };
-                blocks.push(
-                    row![
-                        space(26.0),
-                        text(m.name).size(12.5),
-                        text("Official Antigravity ACP").size(12.0).role(Role::Text3),
-                        spacer(),
-                        use_it,
-                    ]
-                    .spacing(10.0)
-                    .align(Align::Center)
-                    .width(Fill)
-                    .into(),
-                );
-            }
-        }
+
+        blocks.push(column_of(provider_parts).spacing(4.0).width(Fill).into());
     }
     blocks.push(
         text(
@@ -854,7 +1019,7 @@ fn accounts(app: &Tasuke) -> Element<Msg> {
         .line_height(1.4)
         .into(),
     );
-    container(column_of(blocks).spacing(10.0).width(Fill))
+    container(column_of(blocks).spacing(9.0).width(Fill))
         .padding([12.0, 14.0])
         .fill(Tone::Chrome)
         .border(Edge::Line)

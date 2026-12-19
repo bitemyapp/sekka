@@ -103,18 +103,28 @@ impl PickerProvider {
     }
 }
 
-/// Split an Antigravity ACP effort suffix (`-low`, `-medium`, `-high`, `-xhigh`).
+/// Split an Antigravity ACP effort suffix (`-low`, `-medium`, `-high`, `-xhigh`,
+/// or parenthesized ` (Low)` / ` (Medium)` / ` (High)` / ` (XHigh)`).
 pub fn split_effort_suffix(id: &str) -> (&str, Option<ThinkingEffort>) {
+    let trimmed = id.trim_end();
     for (suffix, effort) in [
         ("-xhigh", ThinkingEffort::XHigh),
         ("-high", ThinkingEffort::High),
         ("-medium", ThinkingEffort::Medium),
         ("-low", ThinkingEffort::Low),
+        (" (xhigh)", ThinkingEffort::XHigh),
+        (" (high)", ThinkingEffort::High),
+        (" (medium)", ThinkingEffort::Medium),
+        (" (low)", ThinkingEffort::Low),
     ] {
-        if let Some(base) = id.strip_suffix(suffix)
-            && !base.is_empty()
-        {
-            return (base, Some(effort));
+        if trimmed.len() > suffix.len() {
+            let split = trimmed.len() - suffix.len();
+            if trimmed.is_char_boundary(split) && trimmed[split..].eq_ignore_ascii_case(suffix) {
+                let base = trimmed[..split].trim_end();
+                if !base.is_empty() {
+                    return (base, Some(effort));
+                }
+            }
         }
     }
     (id, None)

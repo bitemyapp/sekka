@@ -33,7 +33,9 @@ use crate::transcript::{Millis, Transcript};
 use crate::widgets::follow::Reading;
 
 mod picker;
-pub use picker::{ComposerPanel, ModelChoice, ModelPicker, PickerAction, PickerProvider, strip_effort_label};
+pub use picker::{
+    ComposerPanel, ModelChoice, ModelPicker, PickerAction, PickerProvider, split_effort_suffix, strip_effort_label,
+};
 
 pub const APP_ID: &str = "org.aizome.Tasuke";
 
@@ -782,6 +784,8 @@ pub struct Models {
     pub show_hardware: bool,
     pub show_origins: bool,
     pub expanded_model: Option<ModelId>,
+    /// Cloud providers whose model list is currently expanded on `Page::Models`.
+    pub expanded_cloud_providers: HashSet<CloudProvider>,
     /// How the Compare page is sorted and filtered, and its selection.
     pub compare: crate::compare::View,
 }
@@ -1555,6 +1559,7 @@ pub enum Msg {
     ShowTitleModelPicker(bool),
     SetTitleModel(Option<ModelChoice>),
     ToggleModel(ModelId),
+    ToggleCloudProvider(CloudProvider),
     HideOrigin(String, bool),
     Download(ModelId),
     Pause,
@@ -2048,6 +2053,7 @@ impl Tasuke {
                 show_hardware: false,
                 show_origins: false,
                 expanded_model: None,
+                expanded_cloud_providers: HashSet::new(),
                 compare: crate::compare::View::default(),
             },
             expanded_model_notes: HashSet::new(),
@@ -3962,6 +3968,10 @@ impl Tasuke {
 
     /// The chip, after an account came or went.
     fn account_changed(&mut self) {
+        let accounts = &self.models.accounts;
+        self.models
+            .expanded_cloud_providers
+            .retain(|p| accounts.iter().any(|(q, a)| q == p && a.connected()));
         if let Some(r) = &self.models.cloud {
             let p = r.provider;
             self.chip.state =
@@ -5311,6 +5321,11 @@ impl Tasuke {
             }
             Msg::ToggleModel(id) => {
                 self.models.expanded_model = (self.models.expanded_model.as_ref() != Some(&id)).then_some(id);
+            }
+            Msg::ToggleCloudProvider(p) => {
+                if !self.models.expanded_cloud_providers.remove(&p) {
+                    self.models.expanded_cloud_providers.insert(p);
+                }
             }
             Msg::HideOrigin(origin, hide) => {
                 self.models.expanded_model = None;

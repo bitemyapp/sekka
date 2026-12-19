@@ -63,16 +63,43 @@ fn compare_details_in_night_and_day() {
     }
 }
 
-/// The Cloud tab with a Claude account connected and its model in use.
+/// The Cloud tab collapsed by default, then expanded with grouped Google Antigravity variants.
 #[test]
 fn cloud_accounts_in_night_and_day() {
+    use tasuke_models::{CloudModelInfo, CloudProvider};
+    use tasuke_window::app::{Account, Msg, Page};
+
     for (theme, theme_name) in THEMES {
         let app = Tasuke::fixture("cloud-home").expect("a fixture");
         let mut h = Harness::with(app, Appearance { theme, ..Appearance::default() }, false);
         let w = h.window();
-        h.send(tasuke_window::app::Msg::Show(tasuke_window::app::Page::Models));
-        h.send(tasuke_window::app::Msg::BrowseModels(None));
+        h.send(Msg::Show(Page::Models));
+        h.send(Msg::BrowseModels(None));
         assert_golden(&mut h, w, format!("tests/snapshots/models-accounts-{theme_name}.png"), 1.0);
+
+        // Expand Anthropic and connect + expand Google Antigravity with effort variants.
+        h.program_mut().models.set_account(
+            CloudProvider::Google,
+            Account::Acp {
+                agent_name: "Antigravity ACP Server".into(),
+                connected: true,
+                binary_missing: false,
+                error: None,
+                models: Vec::new(),
+            },
+        );
+        h.program_mut().models.google_models = vec![
+            CloudModelInfo { id: "gemini-neon-low".into(), name: "Gemini Neon (Low)".into(), context: None },
+            CloudModelInfo { id: "gemini-neon-medium".into(), name: "Gemini Neon (Medium)".into(), context: None },
+            CloudModelInfo { id: "gemini-neon-high".into(), name: "Gemini Neon (High)".into(), context: None },
+            CloudModelInfo { id: "gemini-neon-xhigh".into(), name: "Gemini Neon (XHigh)".into(), context: None },
+            CloudModelInfo { id: "gemini-flash-low".into(), name: "Gemini Flash (Low)".into(), context: None },
+            CloudModelInfo { id: "gemini-flash-medium".into(), name: "Gemini Flash (Medium)".into(), context: None },
+            CloudModelInfo { id: "orchestrator-neon".into(), name: "Orchestrator (Neon)".into(), context: None },
+        ];
+        h.send(Msg::ToggleCloudProvider(CloudProvider::Anthropic));
+        h.send(Msg::ToggleCloudProvider(CloudProvider::Google));
+        assert_golden(&mut h, w, format!("tests/snapshots/models-accounts-expanded-{theme_name}.png"), 1.0);
     }
 }
 
