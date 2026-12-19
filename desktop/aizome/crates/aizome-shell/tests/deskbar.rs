@@ -317,6 +317,31 @@ fn auto_hide_reveals_from_the_bar_and_waits_for_pointer_exit() {
 }
 
 #[test]
+fn auto_hide_reveal_does_not_add_a_second_hide_control() {
+    use aizome_config::DeskbarSide;
+    for side in [DeskbarSide::Right, DeskbarSide::Left] {
+        let mut h = scene(false);
+        let mut config = h.program().settings.deskbar_settings();
+        config.side = side;
+        config.auto_hide = true;
+        h.program_mut().settings.set_shell_section("deskbar", &config);
+        h.send(Msg::SettingsChanged);
+        let bar = window_titled(&h, "Menu bar");
+        assert!(h.find(bar, "Hide Deskbar").is_none(), "{side:?}: hidden");
+        let apps_before = h.find(bar, "5 apps").expect("reveal control");
+        let format_before = h.find(bar, "Format").expect("menu title");
+
+        h.move_to(bar, apps_before.center());
+        assert!(h.program().deskbar_visible(), "{side:?}: revealed");
+        assert!(h.windows().iter().any(|k| h.title(*k) == "Deskbar"), "{side:?}: Deskbar open");
+        assert!(h.find(bar, "5 apps").is_some(), "{side:?}: apps control remains");
+        assert!(h.find(bar, "Hide Deskbar").is_none(), "{side:?}: no second arrow beside apps control");
+        assert_eq!(h.find(bar, "5 apps"), Some(apps_before), "{side:?}: apps control keeps its place");
+        assert_eq!(h.find(bar, "Format"), Some(format_before), "{side:?}: menus do not shift on reveal");
+    }
+}
+
+#[test]
 fn auto_hide_keeps_context_menus_usable() {
     use std::time::Duration;
     let mut h = scene(false);
