@@ -174,6 +174,7 @@ let
       # system took it (vm-settings-test.nix).
       settings = import ./vm-settings-test.nix { inherit pkgs self; };
       timezone-policy = import ./timezone-policy-test.nix { inherit pkgs self; };
+      askpass-policy = import ./askpass-policy-test.nix { inherit pkgs self; };
       # The login screen: people, sessions (another Wayland one, an X11
       # one), a wrong password, logging out and back (vm-greeter-test.nix).
       greeter = import ./vm-greeter-test.nix {

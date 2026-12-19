@@ -51,6 +51,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "aizome-askpass"
+version = "0.1.0"
+dependencies = [
+ "aizome-kit",
+ "aizome-theme",
+ "libc",
+ "zeroize",
+]
+
+[[package]]
 name = "aizome-awake"
 version = "0.1.0"
 dependencies = [

@@ -1065,6 +1065,11 @@ in
       enablePkexecWrapper = true;
     };
 
+    # Native Wayland askpass dialog (SSH_ASKPASS, GIT_ASKPASS, sudo -A),
+    # replacing NixOS's default x11-ssh-askpass so clipboard paste works
+    # and prompts match Aizome's theme.
+    programs.ssh.askPassword = lib.mkDefault "${cfg.package}/libexec/aizome-askpass";
+
     # What Settings, the Deskbar's widgets and the apps talk to.
     networking.networkmanager.enable = lib.mkDefault true;
     hardware.bluetooth.enable = lib.mkDefault true;

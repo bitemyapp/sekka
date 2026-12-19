@@ -46,6 +46,7 @@ pub struct TextField<Msg> {
     on_submit: Option<MsgFn>,
     on_blur: Option<MsgFn>,
     password: bool,
+    reveal: bool,
     search: bool,
     error: Option<Arc<str>>,
     enabled: bool,
@@ -65,6 +66,7 @@ pub fn text_field<Msg>(value: &str) -> TextField<Msg> {
         on_submit: None,
         on_blur: None,
         password: false,
+        reveal: false,
         search: false,
         error: None,
         enabled: true,
@@ -111,6 +113,13 @@ impl<Msg> TextField<Msg> {
         self
     }
 
+    /// Show the characters of a password field while keeping its secret
+    /// protections (no copying, cutting, dragging, or inspection exposure).
+    pub fn reveal(mut self, show: bool) -> Self {
+        self.reveal = show;
+        self
+    }
+
     pub fn search(mut self) -> Self {
         self.search = true;
         self
@@ -152,6 +161,7 @@ impl<Msg> From<TextField<Msg>> for Element<Msg> {
             on_submit: f.on_submit,
             on_blur: f.on_blur,
             password: f.password,
+            reveal: f.reveal,
             search: f.search,
             error: f.error,
             enabled: f.enabled,
@@ -178,6 +188,20 @@ enum EditKind {
 /// How far a press on the selection moves before it drags the text out.
 const DRAG_SLOP: f64 = 4.0;
 
+/// Volatile-clear a string buffer before dropping so secrets do not linger
+/// in freed widget state.
+fn wipe_string(mut s: String) {
+    // Safety: writing NUL bytes over the initialized UTF-8 byte buffer yields
+    // valid UTF-8 and cannot be elided before deallocation.
+    unsafe {
+        for b in s.as_bytes_mut() {
+            std::ptr::write_volatile(b, 0);
+        }
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    }
+    s.clear();
+}
+
 /// What a field remembers between views.
 #[derive(Default)]
 pub(crate) struct FieldState {
@@ -200,6 +224,18 @@ pub(crate) struct FieldState {
     primed: bool,
 }
 
+impl Drop for FieldState {
+    fn drop(&mut self) {
+        for (s, _, _) in self.history.drain(..) {
+            wipe_string(s);
+        }
+        for (s, _, _) in self.future.drain(..) {
+            wipe_string(s);
+        }
+        wipe_string(std::mem::take(&mut self.preedit));
+    }
+}
+
 struct FieldWidget {
     value: Arc<str>,
     placeholder: Option<Arc<str>>,
@@ -207,6 +243,7 @@ struct FieldWidget {
     on_submit: Option<MsgFn>,
     on_blur: Option<MsgFn>,
     password: bool,
+    reveal: bool,
     search: bool,
     error: Option<Arc<str>>,
     enabled: bool,
@@ -220,6 +257,14 @@ struct FieldWidget {
     sel: Range<usize>,
     preedit: Range<usize>,
     scroll: f64,
+}
+
+impl Drop for FieldWidget {
+    fn drop(&mut self) {
+        if self.password {
+            wipe_string(std::mem::take(&mut self.shown));
+        }
+    }
 }
 
 impl FieldWidget {
@@ -249,9 +294,13 @@ impl FieldWidget {
         Rect::new(size.width - 22.0, (h - 16.0) / 2.0, size.width - 6.0, (h + 16.0) / 2.0)
     }
 
+    fn masked(&self) -> bool {
+        self.password && !self.reveal
+    }
+
     /// A value offset as an offset in the text shown.
     fn shown_offset(&self, value_offset: usize, preedit: &str, caret: usize) -> usize {
-        let base = if self.password {
+        let base = if self.masked() {
             self.value[..value_offset.min(self.value.len())].chars().count() * BULLET.len_utf8()
         } else {
             value_offset
@@ -261,7 +310,7 @@ impl FieldWidget {
 
     /// An offset in the text shown as a value offset.
     fn value_offset(&self, shown: usize) -> usize {
-        if self.password {
+        if self.masked() {
             let n = shown / BULLET.len_utf8();
             self.value.char_indices().nth(n).map_or(self.value.len(), |(i, _)| i)
         } else {
@@ -303,15 +352,24 @@ impl FieldWidget {
         let st = cx.state::<FieldState>();
         let (caret, anchor) = (st.caret.min(value.len()), st.anchor.min(value.len()));
         let range = caret.min(anchor)..caret.max(anchor);
-        let group =
-            st.last_edit.is_some_and(|(t, k)| k == kind && kind != EditKind::Other && now.duration_since(t) < GROUP);
-        if !group {
-            st.history.push((value.clone(), caret, anchor));
-            if st.history.len() > 200 {
-                st.history.remove(0);
+        if self.password {
+            for (old, _, _) in st.history.drain(..) {
+                wipe_string(old);
             }
+            for (old, _, _) in st.future.drain(..) {
+                wipe_string(old);
+            }
+        } else {
+            let group =
+                st.last_edit.is_some_and(|(t, k)| k == kind && kind != EditKind::Other && now.duration_since(t) < GROUP);
+            if !group {
+                st.history.push((value.clone(), caret, anchor));
+                if st.history.len() > 200 {
+                    st.history.remove(0);
+                }
+            }
+            st.future.clear();
         }
-        st.future.clear();
         st.last_edit = Some((now, kind));
         let mut new = value;
         new.replace_range(range.clone(), with);
@@ -451,7 +509,7 @@ impl FieldWidget {
                 cx.state::<FieldState>().caret = value.len();
                 self.replace(cx, "", EditKind::Other);
             }
-            Key::Character(c) if m.super_key() && !m.control() => {
+            Key::Character(c) if m.super_key() && !m.control() && !m.alt() => {
                 let done = match c.to_lowercase().as_str() {
                     "a" => self.command(cx, EditCommand::SelectAll),
                     "c" => self.command(cx, EditCommand::Copy),
@@ -462,6 +520,17 @@ impl FieldWidget {
                     _ => false,
                 };
                 return if done { Status::Handled } else { Status::Ignored };
+            }
+            Key::Character(c) if m.control() && !m.super_key() && !m.alt() => {
+                let done = match c.to_lowercase().as_str() {
+                    "v" => self.command(cx, EditCommand::Paste),
+                    "a" if !shift => self.command(cx, EditCommand::SelectAll),
+                    _ => false,
+                };
+                return if done { Status::Handled } else { Status::Ignored };
+            }
+            Key::Named(NamedKey::Insert) if shift && !m.control() && !m.super_key() && !m.alt() => {
+                return if self.command(cx, EditCommand::Paste) { Status::Handled } else { Status::Ignored };
             }
             _ => match &k.text {
                 Some(t) if !t.is_empty() && !t.contains(['\n', '\r', '\t']) => {
@@ -490,10 +559,10 @@ impl Widget for FieldWidget {
         let preedit_caret = st.preedit_caret;
         let mut scroll = st.scroll;
         let focused = st.focused;
-        // What shows: the text (as dots for a password) with what an input
-        // method is composing at the caret.
+        // What shows: the text (as dots for a masked password) with what an
+        // input method is composing at the caret.
         let mut shown: String =
-            if self.password { BULLET.to_string().repeat(self.value.chars().count()) } else { self.value.to_string() };
+            if self.masked() { BULLET.to_string().repeat(self.value.chars().count()) } else { self.value.to_string() };
         let at = self.shown_offset(caret, "", caret);
         if !preedit.is_empty() {
             shown.insert_str(at, &preedit);
@@ -601,6 +670,7 @@ impl Widget for FieldWidget {
             self.enabled,
             self.search,
             self.password,
+            self.reveal,
         ));
         h.f64(self.scroll).add(&self.error.as_deref()).add(&self.placeholder.as_deref());
     }
@@ -786,16 +856,23 @@ impl Widget for FieldWidget {
                     return false;
                 }
                 let Some(text) = cx.clipboard_text() else { return false };
-                let one_line: String = text.split(['\n', '\r']).collect::<Vec<_>>().join(" ");
-                self.replace(cx, &one_line, EditKind::Other);
+                if self.password {
+                    let single: String = text.chars().filter(|&c| c != '\n' && c != '\r').collect();
+                    self.replace(cx, &single, EditKind::Other);
+                    wipe_string(single);
+                    wipe_string(text);
+                } else {
+                    let one_line: String = text.split(['\n', '\r']).collect::<Vec<_>>().join(" ");
+                    self.replace(cx, &one_line, EditKind::Other);
+                }
                 true
             }
             EditCommand::Delete => {
                 self.replace(cx, "", EditKind::Other);
                 true
             }
-            EditCommand::Undo => self.editable() && self.undo(cx, false),
-            EditCommand::Redo => self.editable() && self.undo(cx, true),
+            EditCommand::Undo => !self.password && self.editable() && self.undo(cx, false),
+            EditCommand::Redo => !self.password && self.editable() && self.undo(cx, true),
             _ => false,
         }
     }
@@ -809,8 +886,8 @@ impl Widget for FieldWidget {
             EditCommand::Delete => sel && self.editable(),
             EditCommand::Paste | EditCommand::PasteAsPlainText => self.editable(),
             EditCommand::SelectAll => !self.value.is_empty(),
-            EditCommand::Undo => self.editable() && st.is_some_and(|s| !s.history.is_empty()),
-            EditCommand::Redo => self.editable() && st.is_some_and(|s| !s.future.is_empty()),
+            EditCommand::Undo => !self.password && self.editable() && st.is_some_and(|s| !s.history.is_empty()),
+            EditCommand::Redo => !self.password && self.editable() && st.is_some_and(|s| !s.future.is_empty()),
             _ => false,
         }
     }

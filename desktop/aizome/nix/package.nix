@@ -255,7 +255,7 @@ let
         ${test} --no-run -p aizome-kit --lib
         ${test} --no-run -p aizome-sys -p aizome-shell -p aizome-hako --lib
         ${test} --no-run -p aizome-chanoma --lib
-        ${test} --no-run -p aizome-gamepad -p aizome-sofa -p aizome-greeter --lib
+        ${test} --no-run -p aizome-gamepad -p aizome-sofa -p aizome-greeter -p aizome-askpass --lib
         ${cargo}/bin/cargo test --offline --target ${target} --release --no-run -p aizome-comp-process-tests --lib
         runHook postCheck
       '';
@@ -308,6 +308,7 @@ rustPlatform.buildRustPackage (
       # greeter's screens.
       AIZOME_GAMECONTROLLERDB=${sdl_gamecontrollerdb}/share/gamecontrollerdb.txt \
         ${test} -p aizome-gamepad -p aizome-sofa -p aizome-greeter --lib --test real_pads --test screens
+      ${test} -p aizome-askpass
       runHook postCheck
     '';
 
@@ -367,6 +368,8 @@ rustPlatform.buildRustPackage (
       mv $out/bin/aizome-tv-account $out/libexec/
       substitute apps/settei/data/org.aizome.TvAccount.policy.in $out/share/polkit-1/actions/org.aizome.TvAccount.policy \
         --subst-var-by helper $out/libexec/aizome-tv-account
+      # Native Wayland askpass helper (SSH_ASKPASS, GIT_ASKPASS, sudo -A).
+      mv $out/bin/aizome-askpass $out/libexec/
       install -Dm644 apps/hotaru/data/org.aizome.Hotaru.svg $out/share/icons/hicolor/scalable/apps/org.aizome.Hotaru.svg
       install -Dm644 ${ghosttyLicense} $out/share/licenses/hotaru/Ghostty-MIT.txt
       install -m644 crates/hotaru-link-regex/vendor/oniguruma/LICENSE $out/share/licenses/hotaru/Oniguruma-BSD-2-Clause.txt
@@ -407,6 +410,9 @@ rustPlatform.buildRustPackage (
           patchelf --add-rpath ${lib.makeLibraryPath runtimeLibs} "$bin"
         fi
       done
+      patchelf --add-rpath ${lib.makeLibraryPath runtimeLibs} $out/libexec/aizome-askpass
+      wrapProgram $out/libexec/aizome-askpass \
+        --set-default AIZOME_FONT_DIR ${fonts}
       # SDL's controller database, for the buttons of controllers whose
       # drivers name them their own way (crates/aizome-gamepad/src/mapping.rs).
       wrapProgram $chanoma/bin/aizome-chanoma \
