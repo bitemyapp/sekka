@@ -793,6 +793,43 @@ mod placement_regressions {
     }
 
     #[test]
+    fn reload_preserves_an_accepted_group_size_when_returning_to_the_same_desk() {
+        let c = start(Options::default());
+        let _shell = shell(&c);
+        let peer = c.client(Spec::new("peer", 0xaa8866));
+        let tab = c.wait_window("peer");
+        let host = c.client(Spec::new("host", 0x6688aa));
+        let w = c.wait_window("host");
+        c.settle();
+        // A client can commit a larger size without advertising a minimum.
+        // The group's accepted size cannot be reconstructed from hints.
+        host.send(Cmd::HoldConfigures(true));
+        host.wait_seen("holding", |s| s.holding_configures);
+        c.ok(Request::Fill { id: Some(w.id), state: Some(true) });
+        host.wait_seen("fill requested", |s| s.held_configures == 1);
+        host.send(Cmd::AckOneWithSize(1100, 750));
+        c.wait_windows("accepted size", |ws| ws.iter().any(|v| v.id == w.id && v.geometry.w == 1100));
+        host.send(Cmd::HoldConfigures(false));
+        c.ok(Request::Stack { a: w.id, b: tab.id });
+        peer.wait_seen("peer filled", |s| s.activated && s.size == (1100, 750));
+        c.settle();
+        let before = c.window("peer").unwrap().geometry;
+        match c.request(Request::Reload { logic: true, shell: false, from: None, shell_from: None, check: false }) {
+            Response::Reload { report } => assert_eq!(report.logic.action, "reloaded", "{report:?}"),
+            r => panic!("{r:?}"),
+        }
+        for index in [2, 1] {
+            c.ok(Request::SetDesk { desk: aizome_ipc::DeskSel::Index(index), output: None });
+            peer.wait_seen("Desk focus changed", |s| s.activated == (index == 1));
+        }
+        c.settle();
+        for (name, client) in [("host", &host), ("peer", &peer)] {
+            assert_eq!(c.window(name).unwrap().geometry, before);
+            assert_eq!(client.seen().size, (1100, 750));
+        }
+    }
+
+    #[test]
     fn delayed_decoration_commit_keeps_a_later_left_edge_drag() {
         let c = start(Options::default());
         let _shell = shell(&c);
@@ -934,6 +971,136 @@ mod placement_regressions {
         c.settle();
         let after = c.window("survivor").unwrap().geometry;
         assert_eq!(after.x + after.w, g.x + g.w);
+    }
+
+    fn check_constrained_group_refit(right_split: bool) {
+        // Both placements start narrower than the host's minimum but have
+        // room to grow beyond it when the Deskbar narrows to 100pt.
+        let (display, min_width) = if right_split { (1680, 760) } else { (1280, 1100) };
+        let output = format!("{display}x800@1");
+        let c = start(Options { outputs: &[&output], ..Default::default() });
+        let shell = shell(&c);
+        let peer = c.client(Spec::new("flexible", 0xaa8866).csd());
+        let tab = c.wait_window("flexible");
+        let app = c.client(Spec::new("wide", 0x6688aa).size(min_width, 400).min_size(min_width, 300));
+        let host = c.wait_window("wide");
+        if right_split {
+            c.ok(Request::Split { id: Some(host.id), side: Side::Right });
+        } else {
+            c.ok(Request::Fill { id: Some(host.id), state: Some(true) });
+        }
+        c.wait_windows("host accepted minimum", |ws| {
+            ws.iter().any(|w| w.id == host.id && w.geometry.w == min_width && w.geometry.h == 750)
+        });
+        c.ok(Request::Stack { a: host.id, b: tab.id });
+        peer.wait_seen("peer joined host", |s| s.size == (min_width + 2, 754));
+
+        let check = |deskbar_width: i32, active| {
+            let area = display - deskbar_width;
+            let width = (if right_split { area / 2 } else { area }).max(min_width + 2);
+            let x = if right_split { area - width } else { 0 };
+            app.wait_seen("SSD work area", |s| s.bounds == Some((area - 2, 750)));
+            peer.wait_seen("CSD work area", |s| s.bounds == Some((area, 754)));
+            c.wait_windows("active tab", |ws| ws.iter().any(|w| w.id == active && w.group_active && w.focused));
+            c.settle();
+            // Check both clients before switching. Activating a background
+            // tab can otherwise mask a wrong configure by resizing it again.
+            assert_eq!(app.seen().size, (width - 2, 750));
+            assert_eq!(peer.seen().size, (width, 754));
+            assert_eq!(c.window("wide").unwrap().geometry, Rect::new(x + 1, BAR + 25, width - 2, 750));
+            assert_eq!(c.window("flexible").unwrap().geometry, Rect::new(x, BAR + 22, width, 754));
+        };
+        for (active, other) in [(tab.id, host.id), (host.id, tab.id)] {
+            c.ok(Request::Focus { id: active });
+            shell.send(ShellCmd::Resize { name: "aizome-deskbar", size: (DESKBAR as u32, 360) });
+            check(DESKBAR, active);
+            let before = (app.seen().configures, peer.seen().configures);
+            let shown = shell.seen().shown.len();
+            shell.send(ShellCmd::Resize { name: "aizome-deskbar", size: (DESKBAR as u32, 520) });
+            shell.wait("Deskbar grew taller", |s| s.shown.len() > shown);
+            check(DESKBAR, active);
+            assert_eq!((app.seen().configures, peer.seen().configures), before);
+
+            shell.send(ShellCmd::Resize { name: "aizome-deskbar", size: (300, 520) });
+            check(300, active);
+            c.ok(Request::Focus { id: other });
+            check(300, other);
+            shell.send(ShellCmd::Resize { name: "aizome-deskbar", size: (100, 520) });
+            check(100, other);
+        }
+    }
+
+    #[test]
+    fn filled_group_respects_both_tabs_minimums_across_deskbar_changes() {
+        check_constrained_group_refit(false);
+    }
+
+    #[test]
+    fn right_split_group_keeps_its_right_edge_and_minimum_across_deskbar_changes() {
+        check_constrained_group_refit(true);
+    }
+
+    #[test]
+    fn merging_tabs_into_a_split_respects_the_incoming_background_minimum() {
+        let c = start(Options::default());
+        let _shell = shell(&c);
+        let host = c.client(Spec::new("host", 0x6688aa));
+        let a = c.wait_window("host");
+        c.ok(Request::Split { id: Some(a.id), side: Side::Right });
+        host.wait_seen("split host", |s| s.size == (522, 750));
+        let wide = c.client(Spec::new("wide", 0xaa8866).size(760, 400).min_size(760, 300));
+        let b = c.wait_window("wide");
+        let peer = c.client(Spec::new("peer", 0x8866aa).csd());
+        let d = c.wait_window("peer");
+        c.ok(Request::Stack { a: b.id, b: d.id });
+        peer.wait_seen("joined wide tab", |s| s.size == (762, 404));
+        c.ok(Request::Stack { a: a.id, b: d.id });
+        peer.wait_seen("joined split", |s| s.size.1 == 754);
+        c.settle();
+        assert_eq!(host.seen().size, (760, 750));
+        assert_eq!(wide.seen().size, (760, 750));
+        assert_eq!(peer.seen().size, (762, 754));
+        assert_eq!(c.window("host").unwrap().geometry, Rect::new(287, BAR + 25, 760, 750));
+        assert_eq!(c.window("peer").unwrap().geometry, Rect::new(286, BAR + 22, 762, 754));
+    }
+
+    #[test]
+    fn placing_an_existing_group_respects_the_background_csd_tabs_minimum() {
+        let c = start(Options::default());
+        let _shell = shell(&c);
+        let host = c.client(Spec::new("host", 0x6688aa).size(500, 400));
+        let a = c.wait_window("host");
+        let guest = c.client(Spec::new("guest", 0xaa8866).csd().size(760, 400).min_size(760, 300));
+        let b = c.wait_window("guest");
+        c.ok(Request::Stack { a: a.id, b: b.id });
+        host.wait_seen("host grew to fit guest", |s| s.size == (758, 400));
+        c.ok(Request::Focus { id: a.id });
+        c.ok(Request::Split { id: Some(a.id), side: Side::Left });
+        host.wait_seen("host split", |s| s.size.1 == 750);
+        guest.wait_seen("guest split", |s| s.size.1 == 754);
+        c.settle();
+        assert_eq!(host.seen().size, (758, 750));
+        assert_eq!(guest.seen().size, (760, 754));
+        assert_eq!(c.window("host").unwrap().geometry, Rect::new(1, BAR + 25, 758, 750));
+        assert_eq!(c.window("guest").unwrap().geometry, Rect::new(0, BAR + 22, 760, 754));
+
+        // A display relayout also sends sizes, before the normal work-area
+        // refit. Keep the width constraint while fitting the new height.
+        c.ok(Request::OutputConfig {
+            name: "HEADLESS-1".into(),
+            mode: None,
+            scale: Some(1.25),
+            position: None,
+            transform: None,
+            enabled: None,
+        });
+        host.wait_seen("host on scaled display", |s| s.size.1 == 590);
+        guest.wait_seen("guest on scaled display", |s| s.size.1 == 594);
+        c.settle();
+        assert_eq!(host.seen().size, (758, 590));
+        assert_eq!(guest.seen().size, (760, 594));
+        assert_eq!(c.window("host").unwrap().geometry, Rect::new(1, BAR + 25, 758, 590));
+        assert_eq!(c.window("guest").unwrap().geometry, Rect::new(0, BAR + 22, 760, 594));
     }
 
     #[test]

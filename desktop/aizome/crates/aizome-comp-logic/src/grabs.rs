@@ -427,18 +427,24 @@ pub fn start_resize(
     state.set_logic_pointer_grab(grab, serial, PointerFocusMode::Clear);
 }
 
-/// The size limits a client set.
-pub fn size_limits(state: &State, win: WinId) -> ResizeLimits {
+/// The client's size hints, before applying the interactive resize floor.
+pub(crate) fn client_limits(state: &State, win: WinId) -> ResizeLimits {
     let Some(m) = state.az.windows.get(&win) else {
-        return ResizeLimits { min: (64, 32), max: (i32::MAX, i32::MAX) };
+        return ResizeLimits { min: (1, 1), max: (i32::MAX, i32::MAX) };
     };
     let (min, max) = smithay::wayland::compositor::with_states(m.surface(), |s| {
         let c = *s.cached_state.get::<smithay::wayland::shell::xdg::SurfaceCachedState>().current();
         (c.min_size, c.max_size)
     });
     let max = (if max.w > 0 { max.w } else { i32::MAX }, if max.h > 0 { max.h } else { i32::MAX });
+    let min = (min.w.clamp(1, max.0), min.h.clamp(1, max.1));
+    ResizeLimits { min, max }
+}
+
+pub fn size_limits(state: &State, win: WinId) -> ResizeLimits {
+    let ResizeLimits { min, max } = client_limits(state, win);
     // Keep a client's legal max_size below the compositor's 64×32 floor intact.
-    let min = (min.w.max(64).min(max.0).max(1), min.h.max(32).min(max.1).max(1));
+    let min = (min.0.max(64).min(max.0), min.1.max(32).min(max.1));
     ResizeLimits { min, max }
 }
 

@@ -31,6 +31,18 @@ pub enum Placement {
     Fullscreen,
 }
 
+impl Placement {
+    /// A split uses its half of the work area, the right taking any odd point.
+    pub(crate) fn area(self, usable: Rect) -> Rect {
+        let half = usable.w / 2;
+        match self {
+            Self::SplitLeft => Rect::new(usable.x, usable.y, half, usable.h),
+            Self::SplitRight => Rect::new(usable.x + half, usable.y, usable.w - half, usable.h),
+            _ => usable,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Side {
     Left,
@@ -882,31 +894,72 @@ impl Model {
         Some((old_rect, w.rect))
     }
 
-    /// Ensures every member of every tab group matches its group's outer frame
-    /// rectangle with its own decoration insets (healing models saved before
-    /// per-member group insets). Changed windows are queued for `take_relaid`.
-    pub fn normalize_groups(&mut self) {
-        let gids: Vec<GroupId> = self.groups.keys().copied().collect();
-        for gid in gids {
-            let Some((active, members)) = self.groups.get(&gid).map(|g| (g.active, g.members.clone())) else {
-                continue;
+    /// Older groups copied one tab's content to every tab. The tab showing
+    /// at reload might be the one with the wrong insets. Find the tab whose
+    /// frame fits the placement and use its saved free and home geometry too.
+    fn reload_frame(&self, group: &Group, has_target: bool) -> Option<(&Win, Rect)> {
+        let active = self.get(group.active)?;
+        let outer = |w: &Win| w.rect.outset(win_insets(w));
+        let current = outer(active);
+        let tabs = group.members.iter().filter_map(|&id| self.get(id));
+        let placement = active.placement;
+        // Even with a common frame (in particular in fullscreen), the
+        // saved free and home rectangles may still need translation.
+        if matches!(placement, Placement::Free | Placement::Fullscreen) {
+            return Some((active, current));
+        }
+        let Some(screen) = self.screen_of(active.id) else { return Some((active, current)) };
+        let target = placement.area(screen.area);
+        if tabs.clone().all(|w| outer(w) == current) {
+            // New snapshots distinguish an accepted size from the nominal
+            // target. Do not reinterpret such a size as a legacy mismatch.
+            if has_target {
+                return Some((active, current));
+            }
+            // An older reload may already have propagated the wrong frame
+            // to all tabs. Recognize a tab sized for the other decoration.
+            if tabs.clone().any(|w| w.ssd != active.ssd)
+                && tabs.clone().any(|w| {
+                    let other = target.inset(crate::decor::insets(!w.ssd));
+                    (w.rect.w, w.rect.h) == (other.w, other.h)
+                })
+            {
+                return Some((active, target));
+            }
+        }
+        let mut reference = (active, target);
+        for tab in tabs {
+            let r = outer(tab);
+            // A legacy commit could move every tab to the active tab's
+            // clamped origin while keeping the host's content size.
+            if (r.w, r.h) == (target.w, target.h) {
+                return Some((tab, target));
+            }
+            // A client's size limits can change the dimensions, but its top
+            // and the edge against which it was placed still identify it.
+            let x = match placement {
+                Placement::SplitRight => (target.right() - r.w).max(screen.area.x),
+                _ => target.x,
             };
-            let Some((placement, ssd_a, rect_a, restore_a, home_a)) =
-                self.wins.get(&active).map(|w| (w.placement, w.ssd, w.rect, w.restore, w.home))
-            else {
-                continue;
-            };
-            let ai = crate::decor::insets(ssd_a);
-            let outer = if placement == Placement::Fullscreen { rect_a } else { rect_a.outset(ai) };
-            let restore_outer = restore_a.map(|r| r.outset(ai));
-            let home_outer = home_a.map(|h| (h.frame, h.rect.outset(ai), h.restore.map(|r| r.outset(ai))));
-            for m in members {
-                if m == active {
-                    continue;
-                }
+            if r.x == x && r.y == target.y {
+                reference = (tab, r);
+            }
+        }
+        Some(reference)
+    }
+
+    /// Repair inconsistent saved groups and queue every changed tab,
+    /// including the showing one, for `take_relaid`.
+    pub fn normalize_groups(&mut self, has_target: impl Fn(WinId) -> bool) {
+        for group in self.groups.values() {
+            let Some((source, outer)) = self.reload_frame(group, has_target(group.active)) else { continue };
+            let i = crate::decor::insets(source.ssd);
+            let restore_outer = source.restore.map(|r| r.outset(i));
+            let home_outer = source.home.map(|h| (h.frame, h.rect.outset(i), h.restore.map(|r| r.outset(i))));
+            for &m in &group.members {
                 let Some(w) = self.wins.get_mut(&m) else { continue };
                 let mi = crate::decor::insets(w.ssd);
-                let want_rect = if placement == Placement::Fullscreen { rect_a } else { outer.inset(mi) };
+                let want_rect = outer.inset(win_insets(w));
                 let want_restore = restore_outer.map(|r| r.inset(mi));
                 let want_home = home_outer.map(|(f, r, res)| Home {
                     frame: f,
@@ -953,15 +1006,10 @@ impl Model {
             Side::Left => Placement::SplitLeft,
             Side::Right => Placement::SplitRight,
         };
-        let half = usable.w / 2;
-        let area = match side {
-            Side::Left => Rect::new(usable.x, usable.y, half, usable.h),
-            Side::Right => Rect::new(usable.x + half, usable.y, usable.w - half, usable.h),
-        };
         if w.placement == want {
             return self.set_placement_area(id, Placement::Free, Rect::default());
         }
-        self.set_placement_area(id, want, area)
+        self.set_placement_area(id, want, want.area(usable))
     }
 
     /// Full screen on or off (`None` toggles), covering `output`.
@@ -1518,14 +1566,11 @@ impl Model {
                 let place_outer = |outer: Rect| {
                     fit_into(scale_frame(outer, home.frame, s.usable, Insets::default()), s.area, Insets::default())
                 };
-                let a = s.area;
                 let new_restore_outer = home_restore_outer.map(place_outer);
                 let new_outer = match placement {
                     Placement::Free => place_outer(home_rect_outer),
-                    Placement::Fill => a,
-                    Placement::SplitLeft => Rect::new(a.x, a.y, a.w / 2, a.h),
-                    Placement::SplitRight => Rect::new(a.x + a.w / 2, a.y, a.w - a.w / 2, a.h),
                     Placement::Fullscreen => s.rect,
+                    _ => placement.area(s.area),
                 };
                 let keep_home = home.frame != s.usable;
                 for id in members {

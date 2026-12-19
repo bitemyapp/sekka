@@ -432,24 +432,22 @@ impl Actions for State {
                 .collect();
         let old_b = l.wm.get(b).map(|w| w.rect);
         let Some(changed) = l.wm.stack_at(a, b, at) else { return false };
-        let is_placed = l.wm.get(a).is_some_and(|w| !matches!(w.placement, Placement::Free | Placement::Fullscreen));
-        let host_insets = l.insets_for(a);
         let host = l.wins.get(&a);
         let placed_target = host.and_then(|d| d.placed_target);
         let requested = host.and_then(|d| d.requested_size);
         let rect = l.wm.get(a).map(|w| w.rect).unwrap_or_default();
-        for m in &changed {
-            let m_rect = self.lg.r().wm.get(*m).map(|w| w.rect).unwrap_or(rect);
-            let insets = self.lg.r().insets_for(*m);
-            // The nominal area is for future refits. Match the actual host
-            // frame unless a new size is still on its way to the client.
-            let m_target = placed_target.map(|r| rect_for(r, host_insets, insets)).unwrap_or(m_rect);
-            let (w, h) = requested.map(|s| size_for(s, host_insets, insets)).unwrap_or((m_rect.w, m_rect.h));
-            self.lg.m().invalidate_resize(*m);
-            self.lg.m().data(*m).placed_target = is_placed.then_some(m_target);
-            self.request_size(*m, w, h);
-            self.configure(*m);
-        }
+        // Match the accepted host frame (or its outstanding request). If
+        // an incoming tab needs more room, resize the existing tabs too.
+        let (w, h) = requested.unwrap_or((rect.w, rect.h));
+        let host_request = Rect::new(rect.x, rect.y, w, h);
+        let request = group_placement(self, a, host_request);
+        let members = if request != host_request {
+            self.az.queue_redraw_rect(request);
+            self.lg.m().wm.fit_rect(a, request)
+        } else {
+            changed
+        };
+        configure_placement(self, a, members, placed_target.unwrap_or(rect), request);
         let l = self.lg.m();
         for m in l.wm.group_members(a) {
             l.window_changed(m);
@@ -744,6 +742,30 @@ pub(crate) fn committed_rect(
     r
 }
 
+/// Size a filled or split group before configuring any tab. A hidden tab
+/// still needs its minimum content size inside the common outer frame.
+/// Keep the nominal placement separately so a later refit can grow or
+/// shrink the group when the work area changes.
+fn group_placement(st: &State, id: WinId, target: Rect) -> Rect {
+    let l = st.lg.r();
+    let Some(group) = l.wm.group_of(id) else { return target };
+    let Some(w) = l.wm.get(id) else { return target };
+    if matches!(w.placement, Placement::Free | Placement::Fullscreen) {
+        return target;
+    }
+    let insets = l.insets_for(id);
+    let mut size = (target.w, target.h);
+    for &m in &group.members {
+        let min = size_for(crate::grabs::client_limits(st, m).min, l.insets_for(m), insets);
+        size = (size.0.max(min.0), size.1.max(min.1));
+    }
+    if size == (target.w, target.h) {
+        return target;
+    }
+    let (usable, _) = st.usable_for(id);
+    committed_rect(target, size, None, w.placement, usable, insets)
+}
+
 fn after_placement(st: &mut State, id: WinId, old: Option<Rect>, mut rect: Rect) {
     if st.lg.r().wm.get(id).is_some_and(|w| w.placement == Placement::Free) {
         // A saved free rectangle can outlive an output or Deskbar change.
@@ -754,23 +776,32 @@ fn after_placement(st: &mut State, id: WinId, old: Option<Rect>, mut rect: Rect)
             rect = fitted;
         }
     }
-    let is_placed =
-        st.lg.r().wm.get(id).is_some_and(|w| !matches!(w.placement, Placement::Free | Placement::Fullscreen));
-    let target_outer = rect.outset(st.lg.r().insets_for(id));
-    let members = st.lg.r().wm.group_members(id);
-    for m in &members {
-        let m_target = if *m == id { rect } else { target_outer.inset(st.lg.r().insets_for(*m)) };
-        st.lg.m().invalidate_resize(*m);
-        st.lg.m().data(*m).placed_target = is_placed.then_some(m_target);
-        st.request_size(*m, m_target.w, m_target.h);
-        st.configure(*m);
-        st.lg.m().window_changed(*m);
+    let request = group_placement(st, id, rect);
+    if request != rect {
+        st.lg.m().wm.fit_rect(id, request);
     }
+    configure_placement(st, id, st.lg.r().wm.group_members(id), rect, request);
     if let Some(o) = old {
         st.az.queue_redraw_rect(o);
     }
-    st.az.queue_redraw_rect(rect);
+    st.az.queue_redraw_rect(request);
     st.az.window_outputs_dirty = true;
+}
+
+/// Translate the placement and its negotiated size into each tab's coordinates.
+fn configure_placement(st: &mut State, id: WinId, members: Vec<WinId>, nominal: Rect, request: Rect) {
+    let is_placed =
+        st.lg.r().wm.get(id).is_some_and(|w| !matches!(w.placement, Placement::Free | Placement::Fullscreen));
+    let insets = st.lg.r().insets_for(id);
+    for m in members {
+        let dst = st.lg.r().insets_for(m);
+        let size = rect_for(request, insets, dst);
+        st.lg.m().invalidate_resize(m);
+        st.lg.m().data(m).placed_target = is_placed.then(|| rect_for(nominal, insets, dst));
+        st.request_size(m, size.w, size.h);
+        st.configure(m);
+        st.lg.m().window_changed(m);
+    }
 }
 
 /// Displays changed Desks, or the focus went to another display: the
@@ -887,20 +918,36 @@ pub fn sync_screens(st: &mut State) {
 /// Windows the model moved or resized to fit a display (a Desk came from
 /// another one, a parked Desk woke) hear their new state.
 pub fn apply_relaid(st: &mut State) {
-    let targets: Vec<(WinId, Rect, Placement)> = {
-        let l = st.lg.m();
-        let ids = l.wm.take_relaid();
-        ids.into_iter().filter_map(|id| l.wm.get(id).map(|w| (id, w.rect, w.placement))).collect()
-    };
-    for (id, rect, placement) in targets {
-        let had_request = st.lg.r().wins.get(&id).and_then(|d| d.requested_size).is_some();
-        let active_in_group = st.lg.r().wm.is_group_active(id);
-        st.lg.m().invalidate_resize(id);
+    let mut groups = std::collections::HashSet::new();
+    for id in st.lg.m().wm.take_relaid() {
+        let l = st.lg.r();
+        let Some(w) = l.wm.get(id) else { continue };
+        let (rect, placement) = (w.rect, w.placement);
         let is_placed = !matches!(placement, Placement::Free | Placement::Fullscreen);
+        if is_placed && let Some(group) = l.wm.group_of(id) {
+            // Output changes and recovery can queue several tabs in any
+            // order. Resolve the group's size once, before sending any of them.
+            if !groups.insert(group.id) {
+                continue;
+            }
+            let active = group.active;
+            let Some(w) = l.wm.get(active) else { continue };
+            let current = w.rect;
+            let (area, insets) = st.usable_for(active);
+            let nominal = placement.area(area).inset(insets);
+            let request = group_placement(st, active, current);
+            if request != current {
+                st.lg.m().wm.fit_rect(active, request);
+            }
+            configure_placement(st, active, st.lg.r().wm.group_members(active), nominal, request);
+            st.az.window_outputs_dirty = true;
+            continue;
+        }
+        let had_request = st.lg.r().wins.get(&id).and_then(|d| d.requested_size).is_some();
+        st.lg.m().invalidate_resize(id);
         st.lg.m().data(id).placed_target = is_placed.then_some(rect);
         let drawn = st.az.windows.get(&id).map(|m| m.window.geometry().size);
         if is_placed
-            && active_in_group
             && let Some(s) = drawn
             && (s.w > rect.w || s.h > rect.h)
         {
@@ -1465,11 +1512,7 @@ pub fn refit_placed_windows(st: &mut State, output: &Output) {
         let Some(w) = l.wm.get(id) else { continue };
         let insets = l.insets_for(id);
         let placement = w.placement;
-        let area = match placement {
-            Placement::SplitLeft => Rect::new(usable.x, usable.y, usable.w / 2, usable.h),
-            Placement::SplitRight => Rect::new(usable.x + usable.w / 2, usable.y, usable.w - usable.w / 2, usable.h),
-            _ => usable,
-        };
+        let area = placement.area(usable);
         let old = w.rect;
         let r = match placement {
             Placement::Free => crate::wm::fit_into(old, usable, insets),
@@ -1574,7 +1617,8 @@ pub fn adopt_windows(st: &mut State) {
             st.lg.m().wm.focus(Some(id));
         }
     }
-    st.lg.m().wm.normalize_groups();
+    let l = st.lg.m();
+    l.wm.normalize_groups(|id| l.wins.get(&id).is_some_and(|d| d.placed_target.is_some()));
     st.az.window_outputs_dirty = true;
     st.az.queue_redraw_all();
 }

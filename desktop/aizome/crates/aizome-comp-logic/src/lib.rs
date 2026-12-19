@@ -161,6 +161,8 @@ pub struct PendingAnchor {
 pub struct Saved {
     pub model: Option<wm::Model>,
     pub requested_sizes: HashMap<WinId, (i32, i32)>,
+    /// Keep the intended placement separate from the size the client accepted.
+    pub placed_targets: HashMap<WinId, Rect>,
     pub resize_anchors: HashMap<WinId, Vec<PendingAnchor>>,
     pub group_sync_pending: Vec<WinId>,
     /// Notification cards in motion.
