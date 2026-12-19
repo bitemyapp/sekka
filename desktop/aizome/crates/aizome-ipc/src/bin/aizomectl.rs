@@ -100,7 +100,7 @@ recovery (what Ctrl+Alt+Del opens)
                                 60 s) to try the watchdog
 
 input (through the compositor's own paths, for tests and scripts)
-  input motion X Y | click [BUTTON] | button BUTTON [down|up]
+  input motion X Y | motion-relative DX DY | click [BUTTON] | button BUTTON [down|up]
   input scroll DX DY | key NAME [down|up] | chord super+shift+3 | type TEXT
   input lid closed|open | idle SECONDS
                                 a key or button without down or up is pressed
@@ -501,6 +501,15 @@ fn parse(command: &str, mut args: Vec<String>) -> Result<Request, String> {
                 "motion" | "move" => {
                     need(&args, 3, "X Y")?;
                     vec![Synthetic::PointerMotion { x: f(&args[1])?, y: f(&args[2])? }]
+                }
+                "motion-relative" | "move-relative" => {
+                    need(&args, 3, "DX DY")?;
+                    vec![Synthetic::PointerMotionRelative {
+                        dx: f(&args[1])?,
+                        dy: f(&args[2])?,
+                        dx_unaccel: None,
+                        dy_unaccel: None,
+                    }]
                 }
                 "click" => vec![Synthetic::Click { button: args.get(1).cloned().unwrap_or_else(|| "left".into()) }],
                 "button" => {
@@ -1165,6 +1174,17 @@ mod tests {
         assert_eq!(
             p("input", &["idle", "900"]),
             Request::Synthesize { events: vec![Synthetic::Idle { seconds: 900 }] }
+        );
+        assert_eq!(
+            p("input", &["motion-relative", "15", "-3.5"]),
+            Request::Synthesize {
+                events: vec![Synthetic::PointerMotionRelative {
+                    dx: 15.0,
+                    dy: -3.5,
+                    dx_unaccel: None,
+                    dy_unaccel: None,
+                }]
+            }
         );
         assert!(parse("input", vec!["idle".into(), "soon".into()]).is_err());
         let player = IdleInhibitorInfo {

@@ -558,6 +558,15 @@ pub struct ShareInfo {
 pub enum Synthetic {
     /// Moves the pointer to a point in the global layout (points).
     PointerMotion { x: f64, y: f64 },
+    /// Moves the pointer by a relative delta (points), as a mouse does.
+    PointerMotionRelative {
+        dx: f64,
+        dy: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dx_unaccel: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dy_unaccel: Option<f64>,
+    },
     /// Presses or releases `"left"`, `"right"`, `"middle"` or an evdev
     /// button code.
     PointerButton { button: String, pressed: bool },
@@ -1382,6 +1391,9 @@ mod tests {
         assert_eq!(bare, IdleInhibitorInfo { pid: Some(9), ..Default::default() });
         let s: Synthetic = serde_json::from_str(r#"{"type":"idle","seconds":900}"#).unwrap();
         assert_eq!(s, Synthetic::Idle { seconds: 900 });
+        let rel: Synthetic = serde_json::from_str(r#"{"type":"pointer-motion-relative","dx":12.5,"dy":-4.0}"#).unwrap();
+        assert_eq!(rel, Synthetic::PointerMotionRelative { dx: 12.5, dy: -4.0, dx_unaccel: None, dy_unaccel: None });
+        assert_eq!(serde_json::to_string(&rel).unwrap(), r#"{"type":"pointer-motion-relative","dx":12.5,"dy":-4.0}"#);
     }
 
     fn e_tag(tag: &str) -> Event {

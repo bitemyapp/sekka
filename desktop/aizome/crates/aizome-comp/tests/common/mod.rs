@@ -547,12 +547,19 @@ pub enum Cmd {
     /// Maps an unmapped window's toplevel again: the tag if any, the
     /// commit that asks for a configure, and a frame once that comes, of
     /// this size unless the compositor names one.
-    Remap { tag: Option<String>, size: (i32, i32) },
+    Remap {
+        tag: Option<String>,
+        size: (i32, i32),
+    },
     /// Gives the window's surface a new toplevel (and `xdg_surface`) in
     /// place of the one it has, which is destroyed: this title, the tag if
     /// any, and the commit that asks for a configure. A surface that has
     /// drawn must be unmapped first.
-    Renew { title: String, tag: Option<String>, size: (i32, i32) },
+    Renew {
+        title: String,
+        tag: Option<String>,
+        size: (i32, i32),
+    },
     Quit,
 }
 

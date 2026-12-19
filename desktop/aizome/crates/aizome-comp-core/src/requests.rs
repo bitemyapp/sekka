@@ -220,6 +220,15 @@ impl State {
         let time = self.az.start.elapsed().as_millis() as u32;
         match e {
             Synthetic::PointerMotion { x, y } => self.pointer_motion_absolute(Point::from((x, y)), time),
+            Synthetic::PointerMotionRelative { dx, dy, dx_unaccel, dy_unaccel } => {
+                let utime = self.az.start.elapsed().as_micros() as u64;
+                self.pointer_motion_relative(
+                    Point::from((dx, dy)),
+                    Point::from((dx_unaccel.unwrap_or(dx), dy_unaccel.unwrap_or(dy))),
+                    utime,
+                    time,
+                );
+            }
             Synthetic::PointerButton { button, pressed } => self.pointer_button(button_code(&button)?, pressed, time),
             Synthetic::Click { button } => {
                 let b = button_code(&button)?;
