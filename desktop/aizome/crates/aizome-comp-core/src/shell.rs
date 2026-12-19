@@ -646,8 +646,13 @@ impl XdgShellHandler for State {
     }
 
     fn unmaximize_request(&mut self, surface: ToplevelSurface) {
-        if let Some(id) = self.az.window_for_surface(surface.wl_surface()) {
-            self.toplevel_request(id, ToplevelRequest::Maximize(false));
+        match self.az.window_for_surface(surface.wl_surface()) {
+            Some(id) => self.toplevel_request(id, ToplevelRequest::Maximize(false)),
+            None => {
+                if surface.is_initial_configure_sent() {
+                    surface.send_configure();
+                }
+            }
         }
     }
 

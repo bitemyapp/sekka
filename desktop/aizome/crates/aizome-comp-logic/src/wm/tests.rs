@@ -202,9 +202,119 @@ fn fullscreen_covers_the_output_and_restores() {
     let a = add(&mut m, "a");
     let before = m.get(a).unwrap().rect;
     let out = Rect::new(0, 0, 1440, 900);
-    assert_eq!(m.set_fullscreen(a, None, out), Some(out));
+    assert_eq!(m.set_fullscreen(a, None, out, USABLE, INSETS), Some(out));
     assert!(m.get(a).unwrap().fullscreen());
-    assert_eq!(m.set_fullscreen(a, None, out), Some(before));
+    assert_eq!(m.set_fullscreen(a, None, out, USABLE, INSETS), Some(before));
+}
+
+#[test]
+fn fullscreen_from_fill_restores_fill_and_preserves_free_rect() {
+    let mut m = model();
+    let a = add(&mut m, "a");
+    let free = m.get(a).unwrap().rect;
+    let out = Rect::new(0, 0, 1440, 900);
+    assert_eq!(m.set_fill(a, Some(true), USABLE, INSETS), Some(USABLE.inset(INSETS)));
+    assert_eq!(m.set_fullscreen(a, Some(true), out, USABLE, INSETS), Some(out));
+    assert!(m.get(a).unwrap().fullscreen());
+    assert_eq!(m.get(a).unwrap().pre_fullscreen, Some(Placement::Fill));
+
+    // Moving fullscreen to another output keeps the pre-fullscreen placement.
+    let out2 = Rect::new(1440, 0, 2560, 1440);
+    assert_eq!(m.set_fullscreen(a, Some(true), out2, USABLE, INSETS), Some(out2));
+    assert_eq!(m.get(a).unwrap().pre_fullscreen, Some(Placement::Fill));
+
+    // Exiting fullscreen recomputes Fill against the current usable area.
+    let beside_deskbar = beside(USABLE, Some(Rect::new(1440 - 232, 24, 232, 600)));
+    assert_eq!(m.set_fullscreen(a, Some(false), out, beside_deskbar, INSETS), Some(beside_deskbar.inset(INSETS)));
+    assert_eq!(m.get(a).unwrap().placement, Placement::Fill);
+    assert_eq!(m.get(a).unwrap().pre_fullscreen, None);
+    assert_eq!(m.get(a).unwrap().restore, Some(free));
+
+    // A redundant unset_fullscreen while filled is a no-op.
+    assert_eq!(m.set_fullscreen(a, Some(false), out, beside_deskbar, INSETS), None);
+    assert_eq!(m.get(a).unwrap().placement, Placement::Fill);
+
+    // Un-filling afterward still returns to the original pre-expanded rect.
+    assert_eq!(m.set_fill(a, Some(false), beside_deskbar, INSETS), Some(free));
+    assert_eq!(m.get(a).unwrap().placement, Placement::Free);
+    assert_eq!(m.get(a).unwrap().restore, None);
+}
+
+#[test]
+fn fullscreen_from_split_restores_split_for_group_and_preserves_free_rect() {
+    let mut m = model();
+    let a = add(&mut m, "a");
+    let b = add(&mut m, "b");
+    m.stack(a, b);
+    let free = m.get(a).unwrap().rect;
+    let out = Rect::new(0, 0, 1440, 900);
+    for (side, expected_placement) in [(Side::Left, Placement::SplitLeft), (Side::Right, Placement::SplitRight)] {
+        let split = m.set_split(a, side, USABLE, INSETS).unwrap();
+        assert_eq!(m.set_fullscreen(a, Some(true), out, USABLE, INSETS), Some(out));
+        assert_eq!(m.get(b).unwrap().pre_fullscreen, Some(expected_placement));
+        assert_eq!(m.set_fullscreen(a, Some(false), out, USABLE, INSETS), Some(split));
+        assert_eq!(m.get(a).unwrap().placement, expected_placement);
+        assert_eq!(m.get(b).unwrap().placement, expected_placement);
+        assert_eq!(m.get(b).unwrap().rect, split);
+        assert_eq!(m.set_split(a, side, USABLE, INSETS), Some(free));
+        assert_eq!(m.get(a).unwrap().placement, Placement::Free);
+        assert_eq!(m.get(b).unwrap().placement, Placement::Free);
+    }
+}
+
+#[test]
+fn saved_fullscreen_without_pre_fullscreen_field_deserializes_to_free_restore() {
+    let mut m = model();
+    let a = add(&mut m, "a");
+    let free = m.get(a).unwrap().rect;
+    let out = Rect::new(0, 0, 1440, 900);
+    m.set_fullscreen(a, Some(true), out, USABLE, INSETS);
+    let mut json: serde_json::Value = serde_json::to_value(&m).unwrap();
+    json["wins"][a.to_string()].as_object_mut().unwrap().remove("pre_fullscreen");
+    let mut reloaded: Model = serde_json::from_value(json).unwrap();
+    assert_eq!(reloaded.get(a).unwrap().pre_fullscreen, None);
+    assert_eq!(reloaded.set_fullscreen(a, Some(false), out, USABLE, INSETS), Some(free));
+    assert_eq!(reloaded.get(a).unwrap().placement, Placement::Free);
+}
+
+#[test]
+fn redundant_fullscreen_on_same_output_is_a_noop() {
+    let mut m = model();
+    let a = add(&mut m, "a");
+    let out = Rect::new(0, 0, 1440, 900);
+    assert_eq!(m.set_fullscreen(a, Some(true), out, USABLE, INSETS), Some(out));
+    let gen_before = m.generation();
+    assert_eq!(m.set_fullscreen(a, Some(true), out, USABLE, INSETS), None);
+    assert_eq!(m.generation(), gen_before);
+}
+
+#[test]
+fn unset_fill_while_fullscreen_or_split_and_redundant_fill_are_noops() {
+    let mut m = model();
+    let a = add(&mut m, "a");
+    let out = Rect::new(0, 0, 1440, 900);
+    assert_eq!(m.set_fill(a, Some(true), USABLE, INSETS), Some(USABLE.inset(INSETS)));
+
+    // Redundant set_fill(true) while already Fill is a no-op.
+    let gen_before = m.generation();
+    assert_eq!(m.set_fill(a, Some(true), USABLE, INSETS), None);
+    assert_eq!(m.generation(), gen_before);
+
+    // unset_fill while Fullscreen must leave Fullscreen and pre_fullscreen untouched.
+    assert_eq!(m.set_fullscreen(a, Some(true), out, USABLE, INSETS), Some(out));
+    let gen_before = m.generation();
+    assert_eq!(m.set_fill(a, Some(false), USABLE, INSETS), None);
+    assert_eq!(m.generation(), gen_before);
+    assert!(m.get(a).unwrap().fullscreen());
+    assert_eq!(m.get(a).unwrap().pre_fullscreen, Some(Placement::Fill));
+
+    // unset_fill while SplitLeft must leave SplitLeft untouched.
+    let split = m.set_split(a, Side::Left, USABLE, INSETS).unwrap();
+    let gen_before = m.generation();
+    assert_eq!(m.set_fill(a, Some(false), USABLE, INSETS), None);
+    assert_eq!(m.generation(), gen_before);
+    assert_eq!(m.get(a).unwrap().placement, Placement::SplitLeft);
+    assert_eq!(m.get(a).unwrap().rect, split);
 }
 
 #[test]
@@ -530,7 +640,7 @@ fn floating_and_fullscreen_windows_stay_on_top() {
     let b = add(&mut m, "b");
     m.get_mut(a).unwrap().float = true;
     assert_eq!(m.shown_stacking(), vec![b, a]);
-    m.set_fullscreen(b, Some(true), Rect::new(0, 0, 100, 100));
+    m.set_fullscreen(b, Some(true), Rect::new(0, 0, 100, 100), USABLE, INSETS);
     m.focus(Some(b));
     assert_eq!(m.shown_stacking(), vec![a, b]);
 }
@@ -891,7 +1001,7 @@ fn a_full_screen_window_on_another_display_stays_in_front_there() {
     let mut m = model();
     both(&mut m, "DP-1");
     let v = put(&mut m, "video", Rect::new(1600, 100, 400, 300));
-    m.set_fullscreen(v, Some(true), MONITOR);
+    m.set_fullscreen(v, Some(true), MONITOR, usable(MONITOR), ssd());
     let o = put(&mut m, "other", Rect::new(1700, 200, 400, 300));
     m.focus_screen("eDP-1");
     put(&mut m, "laptop", Rect::new(100, 100, 400, 300));
@@ -1005,7 +1115,7 @@ fn a_fullscreen_window_opens_by_itself_and_takes_no_auto_tabs() {
     let viewer = open(&mut m, "chat", Role::Ordinary, None);
     assert_eq!(m.tab_host(viewer), Some(chat));
     let out = Rect::new(0, 0, 1920, 1080);
-    m.set_fullscreen(viewer, Some(true), out);
+    m.set_fullscreen(viewer, Some(true), out, USABLE, INSETS);
     assert_eq!(m.tab_host(viewer), None);
 
     // Nothing auto-stacks onto a focused full-screen window either.
@@ -1014,7 +1124,7 @@ fn a_fullscreen_window_opens_by_itself_and_takes_no_auto_tabs() {
     assert_eq!(m.tab_host(next), None);
 
     // Out of full screen, it hosts tabs again.
-    m.set_fullscreen(viewer, Some(false), out);
+    m.set_fullscreen(viewer, Some(false), out, USABLE, INSETS);
     assert_eq!(m.tab_host(next), Some(viewer));
 }
 
@@ -1156,12 +1266,14 @@ fn external_auth_prompts_float_and_keep_focus_against_startup_windows() {
     m.move_to_desk(on_b, d2);
     m.focus(Some(on_b));
     m.focus(Some(prompt));
+    let out_b = Rect::new(1280, 0, 1280, 800);
+    let out_a = Rect::new(0, 0, 1280, 800);
     // Fullscreen on B stays front on B.
-    m.set_fullscreen(on_b, Some(true), Rect::new(1280, 0, 1280, 800));
+    m.set_fullscreen(on_b, Some(true), out_b, out_b, INSETS);
     assert!(m.fullscreen_front(on_b));
     // Fullscreen targeting A while prompt is focused on A must NOT outrank prompt.
-    m.set_fullscreen(on_b, Some(false), Rect::new(1280, 0, 1280, 800));
-    m.set_fullscreen(on_b, Some(true), Rect::new(0, 0, 1280, 800));
+    m.set_fullscreen(on_b, Some(false), out_b, out_b, INSETS);
+    m.set_fullscreen(on_b, Some(true), out_a, out_b, INSETS);
     assert!(!m.fullscreen_front(on_b));
     let stacking = m.shown_stacking();
     let pos_prompt = stacking.iter().position(|w| *w == prompt).unwrap();
