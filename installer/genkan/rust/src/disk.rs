@@ -227,9 +227,10 @@ const MIB: u64 = 1024 * 1024;
 /// The installed root filesystem must keep at least this much space.
 pub const MIN_ROOT_BYTES: u64 = 20 * 1024 * MIB;
 
-/// Exact GPT geometry in MiB: boot (ESP or BIOS boot), root, optional swap at
-/// the end. Explicit aligned boundaries let the kernel's view be checked
-/// exactly instead of trusting that partition names exist.
+/// Exact GPT geometry in MiB: boot (ESP or BIOS boot), separate 1 GiB ext4
+/// `/boot` on BIOS, root, and optional swap at the end. Explicit aligned
+/// boundaries let the kernel's view be checked exactly instead of trusting
+/// that partition names exist.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Layout {
     pub boot: (u64, u64),
@@ -262,7 +263,9 @@ impl Layout {
         let end = (disk_bytes / MIB)
             .checked_sub(1)
             .context("Disk is too small")?;
-        let bios_boot = (encrypted && firmware == crate::Firmware::Bios).then_some((3, 1027));
+        // Always separate ext4 /boot on legacy BIOS so GRUB reads kernels and
+        // initrds from ext4 rather than XFS, Btrfs, or LUKS2 root layouts.
+        let bios_boot = (firmware == crate::Firmware::Bios).then_some((3, 1027));
         let root_start = bios_boot.map_or(boot.1, |(_, end)| end);
         let overhead = if encrypted {
             crate::encryption::HEADER_BYTES
@@ -475,7 +478,7 @@ mod tests {
         assert_eq!(layout.root.1, layout.swap.unwrap().0);
         let bios = Layout::new(40 * gib, Firmware::Bios, None).unwrap();
         assert_eq!(bios.boot, (1, 3));
-        assert_eq!(bios.root, (3, 40 * 1024 - 1));
+        assert_eq!(bios.root, (1027, 40 * 1024 - 1));
         assert!(bios.swap.is_none());
         // Swap may not squeeze root below its minimum.
         assert!(Layout::new(40 * gib, Firmware::Uefi, Some(32 * gib)).is_err());
@@ -489,13 +492,23 @@ mod tests {
                 layout.swap.unwrap().1
             )
         );
+        assert_eq!(bios.bios_boot, Some((3, 1027)));
+        assert_eq!(bios.bios_boot_partition(), Some(3));
         assert_eq!(
             bios.parted_script(Firmware::Bios, "xfs").join(" "),
             format!(
-                "mklabel gpt mkpart BIOS 1MiB 3MiB mkpart root xfs 3MiB {}MiB set 1 bios_grub on",
+                "mklabel gpt mkpart BIOS 1MiB 3MiB mkpart root xfs 1027MiB {}MiB mkpart boot ext4 3MiB 1027MiB set 1 bios_grub on",
                 bios.root.1
             )
         );
+        let bios_swap = Layout::new(40 * gib, Firmware::Bios, Some(4 * gib)).unwrap();
+        assert_eq!(bios_swap.bios_boot, Some((3, 1027)));
+        assert_eq!(bios_swap.bios_boot_partition(), Some(4));
+        let mut spans = bios_swap.partitions();
+        spans.sort_by_key(|(_, (start, _))| *start);
+        for pair in spans.windows(2) {
+            assert_eq!(pair[0].1.1, pair[1].1.0);
+        }
     }
     #[test]
     fn live_zram_is_not_listed() {

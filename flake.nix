@@ -520,6 +520,7 @@
         };
         native-installer = calamares;
         storage = calamares.storageTest;
+        bios-boot-policy = import ./nix/bios-boot-policy-test.nix { inherit pkgs inputs; };
         encrypted-storage = import ./installer/genkan/nix/encryption-test.nix { inherit pkgs; };
         encrypted-boot-splash = import ./installer/genkan/nix/encrypted-splash-test.nix { inherit pkgs; };
         applications = applicationCatalog.check;

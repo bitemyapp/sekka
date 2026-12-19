@@ -4,11 +4,12 @@ use desktop::DesktopSelection;
 use filesystem::Identities;
 const ROOT: &str = "11111111-2222-4333-8444-555555555555";
 const SWAP: &str = "66666666-7777-4888-9999-aaaaaaaaaaaa";
+const BIOS_BOOT: &str = "12345678-1234-4567-8901-123456789012";
 /// Fixed identities matching a plan's firmware and swap choice.
 fn ids(plan: &InstallPlan) -> Identities {
     Identities {
         encryption: None,
-        bios_boot: None,
+        bios_boot: (plan.firmware() == Firmware::Bios).then(|| BIOS_BOOT.into()),
         root: ROOT.into(),
         efi: (plan.firmware() == Firmware::Uefi).then(|| "A1B2-C3D4".into()),
         swap: plan.swap().then(|| SWAP.into()),
@@ -422,10 +423,19 @@ fn configuration_requires_identities_for_the_reviewed_firmware_and_swap() {
                 assert!(text.contains("\"noatime\""));
                 // Only an encrypted root waits without limit.
                 assert!(!text.contains("device-timeout"));
+                assert!(text.contains("fileSystems.\"/boot\""));
                 assert_eq!(
                     text.contains("/dev/disk/by-uuid/A1B2-C3D4"),
                     firmware == Firmware::Uefi
                 );
+                assert_eq!(
+                    text.contains(&format!(
+                        "fileSystems.\"/boot\" = {{ device = lib.mkForce \"/dev/disk/by-uuid/{BIOS_BOOT}\"; fsType = \"ext4\"; options = [ \"nosuid\" \"nodev\" ]; }};"
+                    )),
+                    firmware == Firmware::Bios
+                );
+                // Only encrypted BIOS keeps GRUB's framebuffer for the initrd unlock prompt.
+                assert!(!text.contains("gfxpayloadBios"));
                 assert_eq!(
                     text.contains(&format!(
                         "boot.resumeDevice = \"/dev/disk/by-uuid/{SWAP}\";"
@@ -441,6 +451,14 @@ fn configuration_requires_identities_for_the_reviewed_firmware_and_swap() {
                     },
                     Identities {
                         efi: good.efi.is_none().then(|| "A1B2-C3D4".into()),
+                        ..good.clone()
+                    },
+                    Identities {
+                        bios_boot: good.bios_boot.is_none().then(|| BIOS_BOOT.into()),
+                        ..good.clone()
+                    },
+                    Identities {
+                        bios_boot: good.bios_boot.as_ref().map(|_| "A1B2-C3D4".into()),
                         ..good.clone()
                     },
                     Identities {
@@ -603,6 +621,10 @@ fn encryption_is_opt_in_and_secrets_survive_only_the_private_request() {
                 // Root waits however long the passphrase takes, not 90 s.
                 assert_eq!(config.matches("\"x-systemd.device-timeout=0\"").count(), 1);
                 assert!(config.contains("fileSystems.\"/boot\""));
+                assert_eq!(
+                    config.contains("boot.loader.grub.gfxpayloadBios = \"keep\";"),
+                    firmware == Firmware::Bios
+                );
                 assert!(!config.contains("separate-disk-passphrase"));
                 assert!(!config.contains("keyFile"));
                 let mut bad = identities.clone();

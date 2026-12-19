@@ -76,7 +76,7 @@ pub struct Identities {
     pub efi: Option<String>,
     pub swap: Option<String>,
     pub encryption: Option<crate::encryption::Identities>,
-    /// Separate ext4 /boot on encrypted BIOS installations.
+    /// Separate ext4 /boot on BIOS installations.
     pub bios_boot: Option<String>,
 }
 impl Identities {
@@ -93,7 +93,7 @@ impl Identities {
             } else {
                 None
             },
-            bios_boot: if encrypt && firmware == Firmware::Bios {
+            bios_boot: if firmware == Firmware::Bios {
                 Some(uuid_v4(random()?))
             } else {
                 None
@@ -555,8 +555,10 @@ mod tests {
         check_uuid(a.efi.as_deref().unwrap(), "vfat").unwrap();
         assert_eq!(&a.root[14..15], "4");
         assert!(matches!(&a.root[19..20], "8" | "9" | "a" | "b"));
+        assert!(a.bios_boot.is_none());
         let bios = Identities::generate(Firmware::Bios, false).unwrap();
         assert!(bios.efi.is_none() && bios.swap.is_none());
+        check_uuid(bios.bios_boot.as_deref().unwrap(), "ext4").unwrap();
         assert_eq!(uuid_v4([0; 16]), "00000000-0000-4000-8000-000000000000");
         assert_eq!(vfat_serial([0x1a, 0x2b, 0x3c, 0x4d]), "1A2B-3C4D");
     }

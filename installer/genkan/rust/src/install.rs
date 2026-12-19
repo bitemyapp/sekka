@@ -348,11 +348,11 @@ pub fn prepare(plan: &InstallPlan) -> Result<Prepared> {
     }
     let ram = memory::read()?;
     let swap_bytes = plan.swap().then(|| memory::swap_bytes(ram.total));
+    if plan.firmware() == Firmware::Bios {
+        crate::Filesystem::Ext4.preflight(Firmware::Bios)?;
+    }
     if plan.encrypt() {
         crate::encryption::preflight()?;
-        if plan.firmware() == Firmware::Bios {
-            crate::Filesystem::Ext4.preflight(Firmware::Bios)?;
-        }
     }
     let layout = Layout::for_install(
         plan.disk().bytes,
@@ -1286,6 +1286,94 @@ mod encryption_tests {
                 );
                 println!(
                     "PASS {firmware:?} {} swap={swap}: LUKS2, reopen, wrong key, cleanup, trim",
+                    filesystem.name()
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "destructive: marked disposable NixOS VM only"]
+    fn real_unencrypted_bios_separate_boot_matrix() -> Result<()> {
+        ensure!(
+            fs::read_to_string("/etc/genkan-storage-test")? == "disposable VM\n",
+            "Not a test VM"
+        );
+        let identity = disk::discover()?
+            .into_iter()
+            .find(|disk| disk.identity.serial == "SEKKA_BIOS512E_TEST" && disk.blocked.is_none())
+            .context("Missing disposable 512e BIOS storage test disk")?
+            .identity;
+        for filesystem in [Filesystem::Xfs, Filesystem::Btrfs, Filesystem::Ext4] {
+            for swap in [false, true] {
+                let (_dir, settings, mut raw) = crate::plan_tests::fixture();
+                raw.disk = identity.clone();
+                raw.firmware = Firmware::Bios;
+                raw.filesystem = filesystem;
+                raw.swap = swap;
+                raw.encrypt = false;
+                let plan = raw.parse(&settings)?;
+                let ids = Identities::generate_for(Firmware::Bios, swap, false)?;
+                let layout = Layout::for_install(
+                    identity.bytes,
+                    Firmware::Bios,
+                    swap.then_some(memory::GIB),
+                    false,
+                )?;
+                let mut mappings = encryption::Mappings::default();
+                let target = Target::new()?;
+                prepare_storage(&plan, &ids, &layout, "", &target, &mut mappings)?;
+                assert!(mappings.paths().is_empty());
+                let mount = target.0.to_str().unwrap();
+                let boot_mount = target.0.join("boot");
+                let boot_mount = boot_mount.to_str().unwrap();
+                assert_eq!(
+                    output(
+                        "findmnt",
+                        &["-n", "-o", "FSTYPE", "--mountpoint", mount],
+                        15
+                    )?
+                    .trim(),
+                    filesystem.name()
+                );
+                assert_eq!(
+                    output("findmnt", &["-n", "-o", "UUID", "--mountpoint", mount], 15)?.trim(),
+                    ids.root
+                );
+                assert_eq!(
+                    output(
+                        "findmnt",
+                        &["-n", "-o", "FSTYPE", "--mountpoint", boot_mount],
+                        15
+                    )?
+                    .trim(),
+                    "ext4"
+                );
+                assert_eq!(
+                    output(
+                        "findmnt",
+                        &["-n", "-o", "UUID", "--mountpoint", boot_mount],
+                        15
+                    )?
+                    .trim(),
+                    ids.bios_boot.as_deref().unwrap()
+                );
+                let boot_part =
+                    disk::partition(&identity.path, layout.bios_boot_partition().unwrap());
+                assert_eq!(
+                    output(
+                        "findmnt",
+                        &["-n", "-o", "SOURCE", "--mountpoint", boot_mount],
+                        15
+                    )?
+                    .trim(),
+                    boot_part
+                );
+                target.unmount()?;
+                disk::revalidate(&identity)?;
+                println!(
+                    "PASS unencrypted BIOS {} swap={swap}: separate ext4 /boot at {boot_part}",
                     filesystem.name()
                 );
             }

@@ -25,7 +25,14 @@ fn partitions(app: &Genkan, review: &Review) -> String {
                 format!("NixOS {}", size(layout.root_bytes())),
             ];
             if layout.bios_boot.is_some() {
-                parts.push("Unencrypted /boot 1.0 GiB".into());
+                parts.push(
+                    if layout.encrypted {
+                        "Unencrypted /boot 1.0 GiB"
+                    } else {
+                        "/boot 1.0 GiB"
+                    }
+                    .into(),
+                );
             }
             if let Some(bytes) = layout.swap_bytes() {
                 parts.push(format!("swap {} with zswap", size(bytes)));

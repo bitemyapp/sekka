@@ -29,6 +29,7 @@ pkgs.testers.runNixOSTest {
           4096
           512
         ];
+    environment.etc."genkan-storage-test".text = "disposable VM\n";
     environment.systemPackages = [ tests ];
   };
   testScript = ''
@@ -36,6 +37,7 @@ pkgs.testers.runNixOSTest {
     machine.wait_for_unit("multi-user.target")
     print(machine.succeed("storage-tests disk::tests --nocapture"))
     print(machine.succeed("storage-tests disk::tests::real_bios_sector_discovery_and_revalidation --ignored --nocapture"))
+    print(machine.succeed("storage-tests install::encryption_tests::real_unencrypted_bios_separate_boot_matrix --ignored --nocapture"))
     print(machine.succeed("storage-tests filesystem::tests::real_reformat_mount_matrix --ignored --nocapture"))
   '';
 }
