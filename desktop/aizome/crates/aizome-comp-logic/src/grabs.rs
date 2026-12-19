@@ -21,7 +21,7 @@ use crate::ResizeAnchor;
 use crate::decor::{Edges, Hit};
 use crate::input::{InputExt, TabDrag};
 use crate::prelude::*;
-use crate::wm::{Rect, WinId};
+use crate::wm::{Insets, Rect, WinId};
 use aizome_comp_core::focus::Focus;
 
 /// How far a background tab moves before it tears out of its group.
@@ -324,6 +324,9 @@ pub struct ResizeGrab {
     win: WinId,
     edges: Edges,
     start_rect: Rect,
+    /// Both `start_rect` and `bounds` use the initiating tab's original
+    /// insets, even if it changes decoration mode or closes before release.
+    start_insets: Insets,
     start_geom_rev: u64,
     /// Display content bounds when the resize began from a tiled placement
     /// (split/fill); `None` for ordinary free-window resizes.
@@ -333,15 +336,35 @@ pub struct ResizeGrab {
     participants: Vec<(WinId, u64)>,
 }
 
+/// Translate content geometry between decoration modes, keeping the outer frame fixed.
+pub(crate) fn rect_for(rect: Rect, src_insets: Insets, dst_insets: Insets) -> Rect {
+    if src_insets == dst_insets { rect } else { rect.outset(src_insets).inset(dst_insets) }
+}
+
+pub(crate) fn size_for(size: (i32, i32), src_insets: Insets, dst_insets: Insets) -> (i32, i32) {
+    let rect = rect_for(Rect::new(0, 0, size.0, size.1), src_insets, dst_insets);
+    (rect.w, rect.h)
+}
+
 impl ResizeGrab {
-    fn anchor(&self, active: bool) -> ResizeAnchor {
+    fn anchor_for(&self, active: bool, dst_insets: Insets) -> ResizeAnchor {
+        let convert = |r: Rect| rect_for(r, self.start_insets, dst_insets);
         ResizeAnchor {
             left: self.edges.contains(Edges::LEFT),
             top: self.edges.contains(Edges::TOP),
-            start: self.start_rect,
-            bounds: self.bounds,
+            start: convert(self.start_rect),
+            bounds: self.bounds.map(convert),
             active,
         }
+    }
+
+    fn update_bounds(&mut self, data: &State) -> bool {
+        let Some(previous) = self.bounds else { return false };
+        // If the initiating tab closed, keep the last known bounds for its peers.
+        let Some(output) = crate::actions::window_output(data, self.win) else { return false };
+        let bounds = crate::actions::window_area(&data.az, &output).inset(self.start_insets);
+        self.bounds = Some(bounds);
+        bounds != previous
     }
 }
 
@@ -367,10 +390,11 @@ pub fn start_resize(
     }
     let start_rect = w.rect;
     let was_placed = w.placement != crate::wm::Placement::Free;
+    let start_insets = state.lg.r().insets_for(win);
     let bounds = was_placed
         .then(|| {
             crate::actions::window_output(state, win)
-                .map(|o| crate::actions::window_area(&state.az, &o).inset(state.lg.r().insets_for(win)))
+                .map(|o| crate::actions::window_area(&state.az, &o).inset(start_insets))
         })
         .flatten();
     let start_geom_rev = state.lg.m().data(win).geom_rev;
@@ -389,8 +413,16 @@ pub fn start_resize(
             }
         }
     }
-    let grab =
-        ResizeGrab { start: start_data(pos, button), win, edges, start_rect, start_geom_rev, bounds, participants };
+    let grab = ResizeGrab {
+        start: start_data(pos, button),
+        win,
+        edges,
+        start_rect,
+        start_insets,
+        start_geom_rev,
+        bounds,
+        participants,
+    };
     state.az.cursor_override = Some(edges.cursor());
     state.set_logic_pointer_grab(grab, serial, PointerFocusMode::Clear);
 }
@@ -460,7 +492,23 @@ impl PointerGrab<State> for ResizeGrab {
         }
         let d = event.location - self.start.location;
         let (dx, dy) = (d.x.round() as i32, d.y.round() as i32);
-        let r = self.start_rect;
+        if self.update_bounds(data) {
+            for &(m, _) in &self.participants {
+                let m_bounds = self.anchor_for(true, data.lg.r().insets_for(m)).bounds;
+                if let Some(d) = data.lg.m().wins.get_mut(&m) {
+                    for entry in &mut d.resize_anchors {
+                        if entry.anchor.active {
+                            entry.anchor.bounds = m_bounds;
+                        }
+                    }
+                }
+            }
+        }
+        // A decoration change can alter the content size during a drag.
+        // Apply the client's limits in its current content coordinates.
+        let src_insets = data.lg.r().insets_for(self.win);
+        let source = self.anchor_for(true, src_insets);
+        let r = source.start;
         let (mut w, mut h) = (r.w, r.h);
         if self.edges.contains(Edges::LEFT) {
             w -= dx;
@@ -472,25 +520,8 @@ impl PointerGrab<State> for ResizeGrab {
         } else if self.edges.contains(Edges::BOTTOM) {
             h += dy;
         }
-        if self.bounds.is_some() {
-            let current_bounds = crate::actions::window_output(data, self.win)
-                .map(|o| crate::actions::window_area(&data.az, &o).inset(data.lg.r().insets_for(self.win)));
-            if current_bounds != self.bounds {
-                self.bounds = current_bounds;
-                for &(m, _) in &self.participants {
-                    if let Some(d) = data.lg.m().wins.get_mut(&m) {
-                        for entry in &mut d.resize_anchors {
-                            if entry.anchor.active {
-                                entry.anchor.bounds = current_bounds;
-                            }
-                        }
-                    }
-                }
-            }
-        }
         let limits = size_limits(data, self.win);
-        let (w, h) = clamp_resize_size(r, self.edges, w, h, limits, self.bounds);
-        let anchor = self.anchor(true);
+        let (w, h) = clamp_resize_size(r, self.edges, w, h, limits, source.bounds);
         for m in data.lg.m().wm.group_members(self.win) {
             let current_rev = data.lg.m().data(m).geom_rev;
             match self.participants.iter_mut().find(|(p, _)| *p == m) {
@@ -515,7 +546,10 @@ impl PointerGrab<State> for ResizeGrab {
                     }
                 }
             }
-            data.request_size(m, w, h);
+            let m_insets = data.lg.r().insets_for(m);
+            let (mw, mh) = size_for((w, h), src_insets, m_insets);
+            let anchor = self.anchor_for(true, m_insets);
+            data.request_size(m, mw, mh);
             if let Some(serial) = crate::actions::configure_serial(data, m) {
                 data.lg.m().push_resize_anchor(m, u32::from(serial), anchor);
             }
@@ -531,36 +565,32 @@ impl PointerGrab<State> for ResizeGrab {
     }
 
     fn unset(&mut self, data: &mut State) {
-        let mut bounds_changed = false;
-        if self.bounds.is_some() {
-            let current_bounds = crate::actions::window_output(data, self.win)
-                .map(|o| crate::actions::window_area(&data.az, &o).inset(data.lg.r().insets_for(self.win)));
-            if current_bounds != self.bounds {
-                self.bounds = current_bounds;
-                bounds_changed = true;
-            }
-        }
-        let active_anchor = self.anchor(true);
-        let release_anchor = self.anchor(false);
-        let limits = bounds_changed.then(|| size_limits(data, self.win));
+        let changed = self.update_bounds(data).then(|| {
+            let insets = data.lg.r().insets_for(self.win);
+            (self.anchor_for(false, insets), insets, size_limits(data, self.win))
+        });
         for &(m, start_rev) in &self.participants {
-            if let Some(mm) = data.az.windows.get(&m) {
-                mm.toplevel().with_pending_state(|s| s.states.unset(xdg_toplevel::State::Resizing));
-            }
+            let Some(mm) = data.az.windows.get(&m) else { continue };
+            mm.toplevel().with_pending_state(|s| s.states.unset(xdg_toplevel::State::Resizing));
+            let m_insets = data.lg.r().insets_for(m);
+            let active_anchor = self.anchor_for(true, m_insets);
+            let release_anchor = ResizeAnchor { active: false, ..active_anchor };
             let same_rev = data.lg.r().wins.get(&m).map_or(0, |d| d.geom_rev) == start_rev;
             if same_rev
-                && bounds_changed
+                && let Some((source, src_insets, limits)) = changed
                 && let Some(d) = data.lg.m().wins.get_mut(&m)
             {
                 for entry in &mut d.resize_anchors {
                     if entry.anchor.active {
-                        entry.anchor.bounds = self.bounds;
+                        entry.anchor.bounds = active_anchor.bounds;
                     }
                 }
-                if let (Some((rw, rh)), Some(limits)) = (d.requested_size, limits) {
-                    let (cw, ch) = clamp_resize_size(self.start_rect, self.edges, rw, rh, limits, self.bounds);
-                    if (cw, ch) != (rw, rh) {
-                        data.request_size(m, cw, ch);
+                if let Some((rw, rh)) = d.requested_size {
+                    let (sw, sh) = size_for((rw, rh), m_insets, src_insets);
+                    let (cw, ch) = clamp_resize_size(source.start, self.edges, sw, sh, limits, source.bounds);
+                    let (mw, mh) = size_for((cw, ch), src_insets, m_insets);
+                    if (mw, mh) != (rw, rh) {
+                        data.request_size(m, mw, mh);
                     }
                 }
             }

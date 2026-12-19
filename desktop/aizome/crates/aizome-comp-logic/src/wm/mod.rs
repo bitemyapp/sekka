@@ -15,7 +15,7 @@ use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 
 pub use aizome_comp_core::WinId;
-pub use aizome_comp_core::geom::{Insets, Rect};
+pub use aizome_comp_core::geom::{Insets, Rect, beside};
 pub type DeskId = u64;
 pub type GroupId = u64;
 
@@ -816,6 +816,16 @@ impl Model {
 
     // ---- geometry -----------------------------------------------------
 
+    /// An explicit move or resize gives the group a new free rectangle.
+    /// Leave full screen before deriving each tab's content from the frame,
+    /// so its decorations count again.
+    pub fn set_free_rect(&mut self, id: WinId, rect: Rect) -> Vec<WinId> {
+        if self.get(id).is_some_and(|w| w.placement != Placement::Free) {
+            self.set_placement(id, Placement::Free, rect);
+        }
+        self.set_rect(id, rect)
+    }
+
     /// Sets a window's content rectangle, and its group's: a new place
     /// of its own, so where it was on another display is forgotten.
     pub fn set_rect(&mut self, id: WinId, rect: Rect) -> Vec<WinId> {
@@ -828,18 +838,92 @@ impl Model {
         members
     }
 
-    /// Sets a window's content rectangle, and its group's, as the
+    /// Sets a window's content rectangle, and its group's (matching each
+    /// member's own decoration insets around the same outer frame), as the
     /// compositor fits it or the client sizes itself, remembering where
     /// it was on another display.
     pub fn fit_rect(&mut self, id: WinId, rect: Rect) -> Vec<WinId> {
         self.generation += 1;
+        let Some(src_insets) = self.wins.get(&id).map(win_insets) else { return Vec::new() };
+        let outer = rect.outset(src_insets);
         let members = self.group_members(id);
-        for m in &members {
-            if let Some(w) = self.wins.get_mut(m) {
-                w.rect = rect;
+        for &m in &members {
+            if let Some(w) = self.wins.get_mut(&m) {
+                w.rect = if m == id { rect } else { outer.inset(win_insets(w)) };
             }
         }
         members
+    }
+
+    /// Updates a window's decoration mode (`ssd`), keeping its outer frame
+    /// rectangle (and saved `restore`/`home` outer rectangles) stationary so
+    /// switching between server-side and client-side decorations never shifts
+    /// the tab strip or opens a gap beneath the menu bar. Returns the window's
+    /// `(old_rect, new_rect)` when `ssd` changed.
+    pub fn set_ssd(&mut self, id: WinId, ssd: bool) -> Option<(Rect, Rect)> {
+        let w = self.wins.get_mut(&id)?;
+        if w.ssd == ssd {
+            return None;
+        }
+        self.generation += 1;
+        let old_insets = crate::decor::insets(w.ssd);
+        let new_insets = crate::decor::insets(ssd);
+        let old_rect = w.rect;
+        w.ssd = ssd;
+        if w.placement != Placement::Fullscreen {
+            w.rect = old_rect.outset(old_insets).inset(new_insets);
+        }
+        w.restore = w.restore.map(|r| r.outset(old_insets).inset(new_insets));
+        w.home = w.home.map(|h| Home {
+            frame: h.frame,
+            rect: h.rect.outset(old_insets).inset(new_insets),
+            restore: h.restore.map(|r| r.outset(old_insets).inset(new_insets)),
+        });
+        Some((old_rect, w.rect))
+    }
+
+    /// Ensures every member of every tab group matches its group's outer frame
+    /// rectangle with its own decoration insets (healing models saved before
+    /// per-member group insets). Changed windows are queued for `take_relaid`.
+    pub fn normalize_groups(&mut self) {
+        let gids: Vec<GroupId> = self.groups.keys().copied().collect();
+        for gid in gids {
+            let Some((active, members)) = self.groups.get(&gid).map(|g| (g.active, g.members.clone())) else {
+                continue;
+            };
+            let Some((placement, ssd_a, rect_a, restore_a, home_a)) =
+                self.wins.get(&active).map(|w| (w.placement, w.ssd, w.rect, w.restore, w.home))
+            else {
+                continue;
+            };
+            let ai = crate::decor::insets(ssd_a);
+            let outer = if placement == Placement::Fullscreen { rect_a } else { rect_a.outset(ai) };
+            let restore_outer = restore_a.map(|r| r.outset(ai));
+            let home_outer = home_a.map(|h| (h.frame, h.rect.outset(ai), h.restore.map(|r| r.outset(ai))));
+            for m in members {
+                if m == active {
+                    continue;
+                }
+                let Some(w) = self.wins.get_mut(&m) else { continue };
+                let mi = crate::decor::insets(w.ssd);
+                let want_rect = if placement == Placement::Fullscreen { rect_a } else { outer.inset(mi) };
+                let want_restore = restore_outer.map(|r| r.inset(mi));
+                let want_home = home_outer.map(|(f, r, res)| Home {
+                    frame: f,
+                    rect: r.inset(mi),
+                    restore: res.map(|r| r.inset(mi)),
+                });
+                if w.rect != want_rect || w.restore != want_restore || w.home != want_home {
+                    self.generation += 1;
+                    w.rect = want_rect;
+                    w.restore = want_restore;
+                    w.home = want_home;
+                    if !self.relaid.contains(&m) {
+                        self.relaid.push(m);
+                    }
+                }
+            }
+        }
     }
 
     /// Notes the usable area a window was placed in.
@@ -853,16 +937,16 @@ impl Model {
         }
     }
 
-    /// Fill on or off (`None` toggles). Returns the window's new rect.
-    pub fn set_fill(&mut self, id: WinId, on: Option<bool>, usable: Rect, insets: Insets) -> Option<Rect> {
+    /// Fill on or off (`None` toggles). Returns `id`'s new content rect.
+    pub fn set_fill(&mut self, id: WinId, on: Option<bool>, usable: Rect) -> Option<Rect> {
         self.generation += 1;
         let w = self.wins.get(&id)?;
         let on = on.unwrap_or(w.placement != Placement::Fill);
-        self.set_placement(id, if on { Placement::Fill } else { Placement::Free }, usable.inset(insets))
+        self.set_placement_area(id, if on { Placement::Fill } else { Placement::Free }, usable)
     }
 
     /// Split to one side (again on the same side goes back).
-    pub fn set_split(&mut self, id: WinId, side: Side, usable: Rect, insets: Insets) -> Option<Rect> {
+    pub fn set_split(&mut self, id: WinId, side: Side, usable: Rect) -> Option<Rect> {
         self.generation += 1;
         let w = self.wins.get(&id)?;
         let want = match side {
@@ -875,9 +959,9 @@ impl Model {
             Side::Right => Rect::new(usable.x + half, usable.y, usable.w - half, usable.h),
         };
         if w.placement == want {
-            return self.set_placement(id, Placement::Free, Rect::default());
+            return self.set_placement_area(id, Placement::Free, Rect::default());
         }
-        self.set_placement(id, want, area.inset(insets))
+        self.set_placement_area(id, want, area)
     }
 
     /// Full screen on or off (`None` toggles), covering `output`.
@@ -885,32 +969,52 @@ impl Model {
         self.generation += 1;
         let w = self.wins.get(&id)?;
         let on = on.unwrap_or(!w.fullscreen());
-        self.set_placement(id, if on { Placement::Fullscreen } else { Placement::Free }, output)
+        self.set_placement_area(id, if on { Placement::Fullscreen } else { Placement::Free }, output)
     }
 
-    /// Moves a window (with its group) into a placement, remembering the
-    /// free rect; `Free` goes back to it.
+    /// Moves a window (with its group) into a placement, remembering each
+    /// member's free rect; `Free` goes back to it. `rect` is `id`'s content
+    /// rectangle; peer tabs derive theirs from the same outer frame using
+    /// their own decoration insets.
     pub fn set_placement(&mut self, id: WinId, placement: Placement, rect: Rect) -> Option<Rect> {
+        let area = match placement {
+            Placement::Free | Placement::Fullscreen => rect,
+            Placement::Fill | Placement::SplitLeft | Placement::SplitRight => {
+                let w = self.wins.get(&id)?;
+                rect.outset(crate::decor::insets(w.ssd))
+            }
+        };
+        self.set_placement_area(id, placement, area)
+    }
+
+    /// Moves a window (with its group) into a placement filling outer `area`,
+    /// giving each member its own decoration insets.
+    fn set_placement_area(&mut self, id: WinId, placement: Placement, area: Rect) -> Option<Rect> {
         self.generation += 1;
         let members = self.group_members(id);
         let w = self.wins.get(&id)?;
+        let target_for = |w: &Win| match placement {
+            Placement::Free => w.restore.unwrap_or(w.rect),
+            Placement::Fullscreen => area,
+            Placement::Fill | Placement::SplitLeft | Placement::SplitRight => area.inset(crate::decor::insets(w.ssd)),
+        };
         if w.placement == placement
             && placement != Placement::Free
-            && !(placement == Placement::Fullscreen && w.rect != rect)
+            && members.iter().all(|m| self.wins.get(m).is_some_and(|mw| mw.rect == target_for(mw)))
         {
             return Some(w.rect);
         }
-        let new_rect = if placement == Placement::Free { w.restore.unwrap_or(w.rect) } else { rect };
-        let restore = if w.placement == Placement::Free { Some(w.rect) } else { w.restore };
-        for m in members {
+        for &m in &members {
             if let Some(w) = self.wins.get_mut(&m) {
+                let new_rect = target_for(w);
+                let restore = if w.placement == Placement::Free { Some(w.rect) } else { w.restore };
                 w.restore = if placement == Placement::Free { None } else { restore };
                 w.placement = placement;
                 w.rect = new_rect;
                 w.home = None;
             }
         }
-        Some(new_rect)
+        self.wins.get(&id).map(|w| w.rect)
     }
 
     /// Where a new window of `size` (content) goes: centred on the usable
@@ -999,22 +1103,28 @@ impl Model {
                 g
             }
         };
-        let (rect, desk, sticky, placement, restore, offset, frame, home) = {
+        let (rect, ssd_a, desk, sticky, placement, restore, offset, frame, home) = {
             let w = &self.wins[&a];
-            (w.rect, w.desk, w.sticky, w.placement, w.restore, w.tab_offset, w.frame, w.home)
+            (w.rect, w.ssd, w.desk, w.sticky, w.placement, w.restore, w.tab_offset, w.frame, w.home)
         };
+        let ai = crate::decor::insets(ssd_a);
+        let outer = if placement == Placement::Fullscreen { rect } else { rect.outset(ai) };
+        let restore_outer = restore.map(|r| r.outset(ai));
+        let home_outer = home.map(|h| (h.frame, h.rect.outset(ai), h.restore.map(|r| r.outset(ai))));
         for m in &incoming {
             let w = self.wins.get_mut(m).unwrap();
+            let mi = crate::decor::insets(w.ssd);
             w.group = Some(gid);
-            w.rect = rect;
+            w.rect = if placement == Placement::Fullscreen { rect } else { outer.inset(mi) };
             w.desk = desk;
             w.sticky = sticky;
             w.placement = placement;
-            w.restore = restore;
+            w.restore = restore_outer.map(|r| r.inset(mi));
             w.tab_offset = offset;
             w.minimised = false;
             w.frame = frame;
-            w.home = home;
+            w.home =
+                home_outer.map(|(f, r, res)| Home { frame: f, rect: r.inset(mi), restore: res.map(|r| r.inset(mi)) });
         }
         let g = self.groups.get_mut(&gid).unwrap();
         let at = at.unwrap_or(g.members.len()).min(g.members.len());
@@ -1373,38 +1483,66 @@ impl Model {
     fn relayout(&mut self) {
         let screens = self.screens.clone();
         for s in &screens {
-            let ids: Vec<WinId> = self.wins.values().filter(|w| !w.sticky && w.desk == s.desk).map(|w| w.id).collect();
-            for id in ids {
+            let roots: Vec<WinId> = self
+                .wins
+                .values()
+                .filter(|w| !w.sticky && w.desk == s.desk && self.is_group_active(w.id))
+                .map(|w| w.id)
+                .collect();
+            for root in roots {
+                let members = self.group_members(root);
                 let inferred = self
                     .wins
-                    .get(&id)
+                    .get(&root)
                     .and_then(|w| w.frame.is_none().then(|| self.screen_at(w.rect)))
                     .flatten()
                     .map(|t| t.usable);
-                let Some(w) = self.wins.get_mut(&id) else { continue };
-                let insets = if w.fullscreen() { Insets::default() } else { crate::decor::insets(w.ssd) };
-                let frame = w.frame.or(inferred).unwrap_or(s.usable);
-                let old = w.rect;
+                let Some((placement, root_ssd, root_rect, root_restore, root_frame, root_home)) =
+                    self.wins.get(&root).map(|w| (w.placement, w.ssd, w.rect, w.restore, w.frame, w.home))
+                else {
+                    continue;
+                };
+                let frame = root_frame.or(inferred).unwrap_or(s.usable);
                 if frame == s.usable {
-                    w.frame = Some(frame);
-                } else {
-                    let home = w.home.unwrap_or(Home { frame, rect: w.rect, restore: w.restore });
-                    let place = |r: Rect| fit_into(scale_frame(r, home.frame, s.usable, insets), s.area, insets);
-                    let a = s.area;
-                    w.restore = home.restore.map(place);
-                    w.rect = match w.placement {
-                        Placement::Free => place(home.rect),
-                        Placement::Fill => a.inset(insets),
-                        Placement::SplitLeft => Rect::new(a.x, a.y, a.w / 2, a.h).inset(insets),
-                        Placement::SplitRight => Rect::new(a.x + a.w / 2, a.y, a.w - a.w / 2, a.h).inset(insets),
-                        Placement::Fullscreen => s.rect,
-                    };
-                    // Back where it was laid out: nothing more to keep.
-                    w.home = (home.frame != s.usable).then_some(home);
-                    w.frame = Some(s.usable);
+                    for id in members {
+                        if let Some(w) = self.wins.get_mut(&id) {
+                            w.frame = Some(frame);
+                        }
+                    }
+                    continue;
                 }
-                if w.rect != old && !self.relaid.contains(&id) {
-                    self.relaid.push(id);
+                let root_di = crate::decor::insets(root_ssd);
+                let home = root_home.unwrap_or(Home { frame, rect: root_rect, restore: root_restore });
+                let home_rect_outer = home.rect.outset(root_di);
+                let home_restore_outer = home.restore.map(|r| r.outset(root_di));
+                let place_outer = |outer: Rect| {
+                    fit_into(scale_frame(outer, home.frame, s.usable, Insets::default()), s.area, Insets::default())
+                };
+                let a = s.area;
+                let new_restore_outer = home_restore_outer.map(place_outer);
+                let new_outer = match placement {
+                    Placement::Free => place_outer(home_rect_outer),
+                    Placement::Fill => a,
+                    Placement::SplitLeft => Rect::new(a.x, a.y, a.w / 2, a.h),
+                    Placement::SplitRight => Rect::new(a.x + a.w / 2, a.y, a.w - a.w / 2, a.h),
+                    Placement::Fullscreen => s.rect,
+                };
+                let keep_home = home.frame != s.usable;
+                for id in members {
+                    let Some(w) = self.wins.get_mut(&id) else { continue };
+                    let di = crate::decor::insets(w.ssd);
+                    let old = w.rect;
+                    w.restore = new_restore_outer.map(|r| r.inset(di));
+                    w.rect = if placement == Placement::Fullscreen { s.rect } else { new_outer.inset(di) };
+                    w.home = keep_home.then(|| Home {
+                        frame: home.frame,
+                        rect: home_rect_outer.inset(di),
+                        restore: home_restore_outer.map(|r| r.inset(di)),
+                    });
+                    w.frame = Some(s.usable);
+                    if w.rect != old && !self.relaid.contains(&id) {
+                        self.relaid.push(id);
+                    }
                 }
             }
         }
@@ -1645,20 +1783,9 @@ impl Model {
     }
 }
 
-/// The part of a usable area beside the Deskbar, for filling and splitting
-/// (as Haiku's zoom leaves its Deskbar clear): the Deskbar stands against
-/// one side, so the area stops at its edge. A Deskbar that stands against
-/// neither side, or isn't there (collapsed), leaves the area whole.
-pub fn beside(usable: Rect, deskbar: Option<Rect>) -> Rect {
-    let Some(d) = deskbar.filter(|d| d.intersects(usable)) else { return usable };
-    let mut r = usable;
-    if d.right() >= usable.right() && d.x > usable.x + usable.w / 2 {
-        r.w = d.x - usable.x;
-    } else if d.x <= usable.x && d.right() < usable.x + usable.w / 2 {
-        r.w = usable.right() - d.right();
-        r.x = d.right();
-    }
-    r
+/// The decoration insets around a window's content (none while full screen).
+fn win_insets(w: &Win) -> Insets {
+    if w.fullscreen() { Insets::default() } else { crate::decor::insets(w.ssd) }
 }
 
 /// Moves a content rect so its frame and tab lie inside `area`, as far as
