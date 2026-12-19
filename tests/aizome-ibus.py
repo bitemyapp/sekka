@@ -225,6 +225,19 @@ def login(desktop, kind):
     machine.succeed("systemctl start display-manager.service")
 
 
+def selected_engine():
+    # `ibus engine` exits 1 while no engine is selected.
+    code, output = machine.execute(
+        "su alice -c "
+        + shlex.quote(
+            "export XDG_RUNTIME_DIR=/run/user/1000 "
+            "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus; "
+            "systemd-run --user --quiet --wait --pipe --collect ibus engine"
+        )
+    )
+    return output.strip() if code == 0 else None
+
+
 def gtk_composition(desktop):
     target = "/tmp/gtk-" + desktop
     machine.succeed("rm -f /tmp/gtk-preedit /tmp/gtk-activated")
@@ -248,7 +261,20 @@ def gtk_composition(desktop):
         key("esc")
         time.sleep(1)
     machine.screenshot("composition-ready-" + desktop)
-    session("ibus engine hangul")
+    if desktop == "xfce":
+        session("ibus engine hangul")
+    else:
+        # GNOME selects the engine itself when its input sources change, and
+        # runs xkb:us::eng until then. `ibus engine hangul` would also run
+        # setxkbmap, and Xwayland 26.1 refuses a keymap from an X client: the
+        # command fails after setting the engine. The source changes only now
+        # because Escape, pressed above, turns the engine's Korean mode off.
+        before = selected_engine()
+        assert before == "xkb:us::eng", before
+        session(
+            "gsettings set org.gnome.desktop.input-sources sources \"[('ibus', 'hangul')]\""
+        )
+        until(lambda: selected_engine() == "hangul")
     type_keys("gksrmf")
     key("spc")
     key("1")
@@ -325,9 +351,6 @@ with subtest("GNOME keeps its own IBus service and composition"):
     assert (
         session("dconf read /desktop/ibus/general/use-system-keyboard-layout").strip()
         != "true"
-    )
-    session(
-        "gsettings set org.gnome.desktop.input-sources sources \"[('ibus', 'hangul')]\""
     )
     time.sleep(3)
     # Close the first-login welcome dialog, then the initial overview.
