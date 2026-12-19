@@ -816,6 +816,16 @@ impl Model {
 
     // ---- geometry -----------------------------------------------------
 
+    /// An explicit move or resize gives the group a new free rectangle.
+    /// Leave full screen before deriving each tab's content from the frame,
+    /// so its decorations count again.
+    pub fn set_free_rect(&mut self, id: WinId, rect: Rect) -> Vec<WinId> {
+        if self.get(id).is_some_and(|w| w.placement != Placement::Free) {
+            self.set_placement(id, Placement::Free, rect);
+        }
+        self.set_rect(id, rect)
+    }
+
     /// Sets a window's content rectangle, and its group's: a new place
     /// of its own, so where it was on another display is forgotten.
     pub fn set_rect(&mut self, id: WinId, rect: Rect) -> Vec<WinId> {

@@ -778,28 +778,33 @@ impl XdgShellHandler for State {
 impl XdgDecorationHandler for State {
     fn new_decoration(&mut self, toplevel: ToplevelSurface) {
         // Aizome prefers to draw the frame.
-        toplevel.with_pending_state(|s| s.decoration_mode = Some(DecorationMode::ServerSide));
         if let Some(u) = self.az.unmapped.iter_mut().find(|u| u.window.toplevel() == Some(&toplevel)) {
             u.wants_csd = false;
         }
-        if toplevel.is_initial_configure_sent() {
-            toplevel.send_pending_configure();
-        }
+        self.request_mode(toplevel, DecorationMode::ServerSide);
     }
 
     fn request_mode(&mut self, toplevel: ToplevelSurface, mode: DecorationMode) {
         // Clients that insist draw their own; they get the tab only.
-        toplevel.with_pending_state(|s| s.decoration_mode = Some(mode));
+        let changed = toplevel.with_pending_state(|s| s.decoration_mode.replace(mode) != Some(mode));
         if toplevel.is_initial_configure_sent() {
+            // Let the logic supply the matching content size and bounds in
+            // this very configure. Before map or in recovery, send it here.
+            if changed {
+                if let Some(id) = self.az.window_for_surface(toplevel.wl_surface()) {
+                    self.toplevel_request(id, ToplevelRequest::Decorations);
+                } else {
+                    // The client can change mode after its initial configure
+                    // but before attaching a buffer. Recompute initial bounds.
+                    self.lg_call((), |vt, st| (vt.first_configure)(st, &toplevel));
+                }
+            }
             toplevel.send_pending_configure();
         }
     }
 
     fn unset_mode(&mut self, toplevel: ToplevelSurface) {
-        toplevel.with_pending_state(|s| s.decoration_mode = Some(DecorationMode::ServerSide));
-        if toplevel.is_initial_configure_sent() {
-            toplevel.send_pending_configure();
-        }
+        self.request_mode(toplevel, DecorationMode::ServerSide);
     }
 }
 

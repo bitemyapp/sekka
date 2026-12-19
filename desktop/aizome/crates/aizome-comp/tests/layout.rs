@@ -688,3 +688,268 @@ fn interactive_resize_of_mixed_ssd_csd_tab_group_keeps_outer_frame_aligned() {
     let img = c.screenshot();
     assert_px(&img, cg.x + 10, BAR, rgb(BEVEL_LO), "CSD tab top still flush after mixed-group resize");
 }
+
+mod placement_regressions {
+    use super::*;
+
+    #[test]
+    fn changing_decoration_before_the_first_buffer_updates_bounds() {
+        let c = start(Options::default());
+        let _shell = shell(&c);
+        let app = c.client(Spec::new("deferred", 0x6688aa).defer_mapping());
+        let first = app.wait_seen("initial SSD configure", |s| s.configures > 0);
+        assert_eq!(first.bounds, Some((1046, 750)));
+        app.send(Cmd::DecorationMode(false));
+        let second = app.wait_seen("CSD configure", |s| s.configures > first.configures);
+        assert_eq!(second.bounds, Some((1048, 754)));
+        app.send(Cmd::Map);
+        assert!(c.wait_window("deferred").client_side_decorations);
+    }
+
+    #[test]
+    fn moving_a_fullscreen_group_restores_each_tabs_decorations() {
+        let c = start(Options::default());
+        let _shell = shell(&c);
+        let ssd = c.client(Spec::new("ssd", 0x6688aa));
+        let a = c.wait_window("ssd");
+        let csd = c.client(Spec::new("csd", 0xaa8866).csd());
+        let b = c.wait_window("csd");
+        c.ok(Request::Stack { a: a.id, b: b.id });
+        c.ok(Request::Fullscreen { id: Some(b.id), state: Some(true) });
+        for client in [&ssd, &csd] {
+            client.wait_seen("entered fullscreen", |s| s.fullscreen && s.size == (1280, 800));
+        }
+        // A move preserves the initiating tab's content size.
+        c.ok(Request::Move { id: Some(b.id), x: 0, y: BAR + 22 });
+        csd.wait_seen("CSD left fullscreen", |s| !s.fullscreen && s.size == (1280, 800));
+        ssd.wait_seen("SSD left fullscreen", |s| !s.fullscreen && s.size == (1278, 796));
+        c.settle();
+        assert_eq!(c.window("csd").unwrap().geometry, Rect::new(0, BAR + 22, 1280, 800));
+        assert_eq!(c.window("ssd").unwrap().geometry, Rect::new(1, BAR + 25, 1278, 796));
+    }
+
+    #[test]
+    fn resizing_out_of_fullscreen_uses_each_tabs_free_insets() {
+        let c = start(Options::default());
+        let _shell = shell(&c);
+        let ssd = c.client(Spec::new("ssd", 0x6688aa));
+        let a = c.wait_window("ssd");
+        let csd = c.client(Spec::new("csd", 0xaa8866).csd());
+        let b = c.wait_window("csd");
+        c.ok(Request::Stack { a: a.id, b: b.id });
+        c.ok(Request::Fullscreen { id: Some(a.id), state: Some(true) });
+        for client in [&ssd, &csd] {
+            client.wait_seen("entered fullscreen", |s| s.fullscreen);
+        }
+        c.settle();
+        c.ok(Request::Resize { id: Some(a.id), rect: Rect::new(1, BAR + 25, 798, 574) });
+        ssd.wait_seen("resized SSD", |s| !s.fullscreen && s.size == (798, 574));
+        csd.wait_seen("CSD left fullscreen", |s| !s.fullscreen);
+        c.ok(Request::Focus { id: b.id });
+        c.settle();
+        assert_eq!(c.window("csd").unwrap().geometry, Rect::new(0, BAR + 22, 800, 578));
+        assert_eq!(csd.seen().size, (800, 578));
+    }
+
+    fn fill_wide(c: &Compositor) -> (TestClient, aizome_ipc::WindowInfo) {
+        let app = c.client(Spec::new("wide", 0x6688aa).size(1120, 400).min_size(1100, 300));
+        let w = c.wait_window("wide");
+        c.settle();
+        c.ok(Request::Fill { id: Some(w.id), state: Some(true) });
+        app.wait_seen("accepted minimum width", |s| s.maximized && s.size == (1100, 750));
+        c.wait_windows("compositor accepted client size", |ws| {
+            ws.iter().any(|win| win.id == w.id && win.geometry.w == 1100 && win.geometry.h == 750)
+        });
+        c.settle();
+        (app, c.window("wide").unwrap())
+    }
+
+    #[test]
+    fn requesting_fill_twice_keeps_the_committed_minimum_width() {
+        let c = start(Options::default());
+        let _shell = shell(&c);
+        let (app, w) = fill_wide(&c);
+        c.ok(Request::Fill { id: Some(w.id), state: Some(true) });
+        c.settle();
+        assert_eq!(app.seen().size, (1100, 750));
+        assert_eq!(c.window("wide").unwrap().geometry, w.geometry);
+    }
+
+    #[test]
+    fn stacking_on_a_constrained_host_keeps_its_committed_frame() {
+        let c = start(Options::default());
+        let _shell = shell(&c);
+        let peer = c.client(Spec::new("small", 0xaa8866));
+        let tab = c.wait_window("small");
+        let (_app, host) = fill_wide(&c);
+        c.ok(Request::Stack { a: host.id, b: tab.id });
+        peer.wait_seen("tab joined filled window", |s| s.maximized);
+        c.settle();
+        let stacked = c.window("small").unwrap().geometry;
+        c.ok(Request::Focus { id: host.id });
+        c.settle();
+        assert_eq!(stacked, host.geometry);
+        assert_eq!(c.window("wide").unwrap().geometry, stacked);
+    }
+
+    #[test]
+    fn delayed_decoration_commit_keeps_a_later_left_edge_drag() {
+        let c = start(Options::default());
+        let _shell = shell(&c);
+        let a = c.client(Spec::new("drag", 0x6688aa).size(500, 400));
+        c.wait_window("drag");
+        c.settle();
+        let before = c.window("drag").unwrap().geometry;
+        a.send(Cmd::HoldConfigures(true));
+        a.wait_seen("hold", |x| x.holding_configures);
+        a.send(Cmd::DecorationMode(false));
+        a.wait_seen("mode pending", |x| x.held_configures >= 1);
+        let x = (before.x - 2) as f64;
+        let y = (before.y + 200) as f64;
+        c.ok(Request::Synthesize {
+            events: vec![
+                Synthetic::PointerMotion { x, y },
+                Synthetic::PointerButton { button: "left".into(), pressed: true },
+                Synthetic::PointerMotion { x: x - 100.0, y },
+                Synthetic::PointerButton { button: "left".into(), pressed: false },
+            ],
+        });
+        a.wait_seen("mode and drag pending", |x| x.held_configures >= 3);
+        // The first response must already describe the original outer
+        // frame in CSD coordinates, without superseding the later drag.
+        a.send(Cmd::AckOne);
+        a.wait_seen("first CSD size", |s| s.size == (502, 404));
+        a.send(Cmd::HoldConfigures(false));
+        a.wait_seen("settle mode", |x| !x.holding_configures && x.held_configures == 0);
+        c.settle();
+        let after = c.window("drag").unwrap();
+        assert!(after.client_side_decorations);
+        assert_eq!(after.geometry, Rect::new(before.x - 101, before.y - 3, 602, 404));
+    }
+
+    #[test]
+    fn changing_decoration_during_a_live_drag_preserves_the_grab_origin() {
+        let c = start(Options::default());
+        let _shell = shell(&c);
+        let app = c.client(Spec::new("live-drag", 0x6688aa).size(500, 400));
+        let before = c.wait_window("live-drag").geometry;
+        let x = (before.x - 2) as f64;
+        let y = (before.y + 200) as f64;
+        c.ok(Request::Synthesize {
+            events: vec![
+                Synthetic::PointerMotion { x, y },
+                Synthetic::PointerButton { button: "left".into(), pressed: true },
+                Synthetic::PointerMotion { x: x - 40.0, y },
+            ],
+        });
+        c.wait_windows("first drag committed", |ws| ws[0].geometry.w == 540);
+        app.send(Cmd::DecorationMode(false));
+        c.wait_windows("mode committed during drag", |ws| {
+            ws[0].client_side_decorations && ws[0].geometry == Rect::new(before.x - 41, before.y - 3, 542, 404)
+        });
+        c.ok(Request::Synthesize {
+            events: vec![
+                Synthetic::PointerMotion { x: x - 100.0, y },
+                Synthetic::PointerButton { button: "left".into(), pressed: false },
+            ],
+        });
+        app.wait_seen("drag released in CSD", |s| s.size == (602, 404));
+        c.settle();
+        assert_eq!(c.window("live-drag").unwrap().geometry, Rect::new(before.x - 101, before.y - 3, 602, 404));
+    }
+
+    #[test]
+    fn consecutive_decoration_requests_restore_the_maximized_size() {
+        let c = start(Options::default());
+        let _shell = shell(&c);
+        let app = c.client(Spec::new("change", 0x6688aa).size(500, 400));
+        let w = c.wait_window("change");
+        c.ok(Request::Fill { id: Some(w.id), state: Some(true) });
+        app.wait_seen("fill", |s| s.maximized && s.size == (1046, 750));
+        c.settle();
+        let initial = c.window("change").unwrap().geometry;
+        app.send(Cmd::HoldConfigures(true));
+        app.wait_seen("hold", |s| s.holding_configures);
+        app.send(Cmd::DecorationMode(false));
+        app.wait_seen("first mode pending", |s| s.held_configures >= 1);
+        app.send(Cmd::DecorationMode(true));
+        app.wait_seen("second mode pending", |s| s.held_configures >= 2);
+        app.send(Cmd::HoldConfigures(false));
+        app.wait_seen("released", |s| !s.holding_configures && s.held_configures == 0);
+        c.settle();
+        let out = c.window("change").unwrap();
+        assert!(!out.client_side_decorations);
+        assert_eq!(out.geometry, initial);
+        assert_eq!(app.seen().size, (1046, 750));
+    }
+
+    #[test]
+    fn closing_the_grabbed_csd_tab_keeps_the_survivors_right_edge_fixed() {
+        let c = start(Options::default());
+        let _shell = shell(&c);
+        let survivor = c.client(Spec::new("survivor", 0x6688aa).csd());
+        let first = c.wait_window("survivor");
+        let active = c.client(Spec::new("active", 0xaa8866).csd());
+        let second = c.wait_window("active");
+        c.ok(Request::Stack { a: first.id, b: second.id });
+        c.ok(Request::Split { id: Some(second.id), side: Side::Right });
+        c.settle();
+        let g = c.window("active").unwrap().geometry;
+        for client in [&survivor, &active] {
+            client.send(Cmd::HoldConfigures(true));
+            client.wait_seen("hold", |s| s.holding_configures);
+        }
+        let key = |key: &str, pressed| Synthetic::Key { key: key.into(), pressed };
+        let x = (g.x + 35) as f64;
+        let y = (g.y + 60) as f64;
+        c.ok(Request::Synthesize {
+            events: vec![
+                key("ctrl", true),
+                key("super", true),
+                Synthetic::PointerMotion { x, y },
+                Synthetic::PointerButton { button: "right".into(), pressed: true },
+                Synthetic::PointerMotion { x: x - 100.0, y },
+            ],
+        });
+        survivor.wait_seen("resizing", |s| s.held_configures >= 1);
+        active.wait_seen("resizing", |s| s.held_configures >= 1);
+        drop(active);
+        c.wait_windows("closed", |ws| ws.len() == 1 && ws[0].id == first.id);
+        c.ok(Request::Synthesize {
+            events: vec![
+                Synthetic::PointerButton { button: "right".into(), pressed: false },
+                key("super", false),
+                key("ctrl", false),
+            ],
+        });
+        c.settle();
+        // Keep the old buffer until the final configure, then apply the new size.
+        while survivor.seen().held_configures > 1 {
+            let n = survivor.seen().held_configures;
+            survivor.send(Cmd::AckOneWithSize(g.w, g.h));
+            survivor.wait_seen("intermediate configure committed", |s| s.held_configures < n);
+        }
+        survivor.send(Cmd::HoldConfigures(false));
+        survivor.wait_seen("release", |s| s.size.0 == g.w + 100);
+        c.settle();
+        let after = c.window("survivor").unwrap().geometry;
+        assert_eq!(after.x + after.w, g.x + g.w);
+    }
+
+    #[test]
+    fn folding_the_deskbar_preserves_a_deliberately_moved_free_window() {
+        let c = start(Options::default());
+        let shell = shell(&c);
+        let _a = c.client(Spec::new("overlap", 0x6688aa).size(500, 400));
+        let w = c.wait_window("overlap");
+        c.ok(Request::Move { id: Some(w.id), x: 700, y: 300 });
+        c.settle();
+        let before = c.window("overlap").unwrap().geometry;
+        shell.send(ShellCmd::Resize { name: "aizome-deskbar", size: (DESKBAR as u32, 520) });
+        c.settle();
+        let after = c.window("overlap").unwrap().geometry;
+        assert_eq!(after, before);
+        shell.send(ShellCmd::Resize { name: "aizome-deskbar", size: (300, 520) });
+        c.wait_windows("wider Deskbar refits", |ws| ws[0].geometry.x == 1280 - 300 - before.w - 1);
+    }
+}
