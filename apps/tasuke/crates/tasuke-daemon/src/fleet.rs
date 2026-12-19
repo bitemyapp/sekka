@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use tasuke_agent::{
     Decision, Event, FinishReason, FleetBridge, FleetDispatchOptions, FleetDispatchResult, FleetMachineSummary,
-    FleetSessionDetail, FleetSessionSummary, FleetToolOutcome, SessionId, ToolOutput,
+    FleetSessionDetail, FleetSessionSummary, FleetTelemetryEntry, FleetToolOutcome, SessionId, ToolOutput,
 };
 use tasuke_models::Paths;
 
@@ -335,6 +335,58 @@ impl DaemonFleetBridge {
     }
 }
 
+fn local_hostname() -> Option<String> {
+    std::fs::read_to_string("/proc/sys/kernel/hostname")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+}
+
+fn is_local_target(target: &str, local_name: &str) -> bool {
+    target.eq_ignore_ascii_case("local")
+        || target.eq_ignore_ascii_case("this")
+        || target.eq_ignore_ascii_case("this computer")
+        || target.eq_ignore_ascii_case("localhost")
+        || target.eq_ignore_ascii_case(local_name)
+}
+
+fn collect_local_telemetry(refresh: bool) -> tasuke_models::MachineTelemetry {
+    match DaemonClient::default_user()
+        .with_timeout(Duration::from_secs(4))
+        .get_telemetry(refresh)
+    {
+        Ok(t) => t,
+        Err(_) => {
+            static FALLBACK: std::sync::OnceLock<crate::telemetry::TelemetryCollector> = std::sync::OnceLock::new();
+            FALLBACK
+                .get_or_init(crate::telemetry::TelemetryCollector::new)
+                .collect(refresh)
+        }
+    }
+}
+
+fn is_connect_error(err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        io::ErrorKind::ConnectionRefused
+            | io::ErrorKind::TimedOut
+            | io::ErrorKind::WouldBlock
+            | io::ErrorKind::NotFound
+            | io::ErrorKind::HostUnreachable
+            | io::ErrorKind::NetworkUnreachable
+    )
+}
+
+fn format_telemetry_peer_error(err: &io::Error) -> String {
+    let msg = err.to_string();
+    let lower = msg.to_ascii_lowercase();
+    if lower.contains("unknown variant") || lower.contains("get_telemetry") || lower.contains("invalid request") {
+        "peer daemon does not support GetTelemetry yet (update tasuke-daemon)".into()
+    } else {
+        msg
+    }
+}
+
 impl FleetBridge for DaemonFleetBridge {
     fn list_machines(&self) -> Result<Vec<FleetMachineSummary>, String> {
         let found = self.fleet.discover().map_err(|e| e.to_string())?;
@@ -371,6 +423,106 @@ impl FleetBridge for DaemonFleetBridge {
 
     fn resolve_shared_model_base_url(&self, machine: &str) -> Result<String, String> {
         self.fleet.resolve_shared_model_base_url(machine)
+    }
+
+    fn machine_telemetry(
+        &self,
+        machine: Option<&str>,
+        refresh: bool,
+    ) -> Result<Vec<FleetTelemetryEntry>, String> {
+        let local_name = local_hostname().unwrap_or_else(|| "this-computer".to_owned());
+        if let Some(target) = machine.map(str::trim).filter(|s| !s.is_empty()) {
+            if is_local_target(target, &local_name) {
+                let tel = collect_local_telemetry(refresh);
+                return Ok(vec![FleetTelemetryEntry {
+                    name: local_name,
+                    is_local: true,
+                    reachable: true,
+                    telemetry: Some(tel),
+                    error: None,
+                }]);
+            }
+            let client = self.fleet.resolve(target).with_timeout(Duration::from_secs(5));
+            return match client.get_telemetry(refresh) {
+                Ok(tel) => Ok(vec![FleetTelemetryEntry {
+                    name: target.to_owned(),
+                    is_local: false,
+                    reachable: true,
+                    telemetry: Some(tel),
+                    error: None,
+                }]),
+                Err(e) => Ok(vec![FleetTelemetryEntry {
+                    name: target.to_owned(),
+                    is_local: false,
+                    reachable: !is_connect_error(&e),
+                    telemetry: None,
+                    error: Some(format_telemetry_peer_error(&e)),
+                }]),
+            };
+        }
+
+        let discovered = self.fleet.discover().unwrap_or_default();
+        let mut entries: Vec<FleetTelemetryEntry> = Vec::with_capacity(1 + discovered.len());
+
+        std::thread::scope(|scope| {
+            let local_handle = scope.spawn(move || collect_local_telemetry(refresh));
+            let peer_handles: Vec<_> = discovered
+                .into_iter()
+                .map(|m| {
+                    scope.spawn(move || {
+                        if !m.reachable {
+                            return FleetTelemetryEntry {
+                                name: m.name,
+                                is_local: false,
+                                reachable: false,
+                                telemetry: None,
+                                error: m.error.or_else(|| {
+                                    Some(if m.online {
+                                        "tasuke-daemon unreachable".into()
+                                    } else {
+                                        "offline on tailnet".into()
+                                    })
+                                }),
+                            };
+                        }
+                        let client = DaemonClient::machine(&m.address).with_timeout(Duration::from_secs(5));
+                        match client.get_telemetry(refresh) {
+                            Ok(tel) => FleetTelemetryEntry {
+                                name: m.name,
+                                is_local: false,
+                                reachable: true,
+                                telemetry: Some(tel),
+                                error: None,
+                            },
+                            Err(e) => FleetTelemetryEntry {
+                                name: m.name,
+                                is_local: false,
+                                reachable: true,
+                                telemetry: None,
+                                error: Some(format_telemetry_peer_error(&e)),
+                            },
+                        }
+                    })
+                })
+                .collect();
+
+            if let Ok(tel) = local_handle.join() {
+                entries.push(FleetTelemetryEntry {
+                    name: local_name,
+                    is_local: true,
+                    reachable: true,
+                    telemetry: Some(tel),
+                    error: None,
+                });
+            }
+            for h in peer_handles {
+                if let Ok(entry) = h.join() {
+                    entries.push(entry);
+                }
+            }
+        });
+
+        Ok(entries)
     }
 
     fn run_tool(
@@ -1097,6 +1249,7 @@ mod tests {
             .collect();
         for forbidden in [
             "list_machines",
+            "machine_telemetry",
             "machine_run",
             "machine_read_file",
             "machine_write_file",
@@ -1111,6 +1264,67 @@ mod tests {
         daemon_b.join();
         daemon_c.client().shutdown().unwrap();
         daemon_c.join();
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn daemon_fleet_bridge_fetches_local_and_peer_telemetry() {
+        let root = temp_root("fleet-telemetry");
+        let paths = Paths::under(&root);
+        fs::create_dir_all(&paths.config_dir).unwrap();
+        let data_dir = DataDir::new(root.join("data"));
+        let socket = root.join("peer.sock");
+
+        let mut voice = VoiceConfig::default();
+        voice.tts.backend = TtsBackend::Disabled;
+        let fake_tailnet = crate::remote::tests::FakeTailnet {
+            own: vec!["100.64.0.1".parse().unwrap()],
+            owner: "me@example.com".into(),
+            peers: vec![(
+                "127.0.0.1".parse().unwrap(),
+                Identity { login: "me@example.com".into(), machine: "peer-1".into(), tagged: false },
+            )],
+        };
+        let daemon = DaemonHandle::start(DaemonConfig {
+            socket,
+            paths,
+            data_dir,
+            default_options: None,
+            voice: Some(voice),
+            enable_voice_monitor: false,
+            remote: Some(RemoteListen {
+                settings: RemoteSettings { enabled: true, ..RemoteSettings::default() },
+                tailnet: Arc::new(fake_tailnet),
+                bind: Some(vec!["127.0.0.1:0".parse().unwrap()]),
+                bind_models: None,
+                models_upstream: None,
+            }),
+        })
+        .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while daemon.remote_addrs().is_empty() && std::time::Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let addr = daemon.remote_addrs()[0];
+
+        let mut settings = RemoteSettings::default();
+        settings.machines.insert("peer-box".into(), addr.to_string());
+        let bridge = DaemonFleetBridge::new(Fleet::with_tailnet(settings, None));
+
+        // Local-only query returns this computer.
+        let local = bridge.machine_telemetry(Some("local"), false).unwrap();
+        assert_eq!(local.len(), 1);
+        assert!(local[0].is_local);
+        assert!(local[0].telemetry.as_ref().is_some_and(|t| t.cpu.threads > 0));
+
+        // All-machines query returns both this computer and the live peer daemon in parallel.
+        let all = bridge.machine_telemetry(None, false).unwrap();
+        assert_eq!(all.len(), 2, "{all:?}");
+        assert!(all.iter().any(|e| e.is_local && e.telemetry.is_some()));
+        assert!(all.iter().any(|e| !e.is_local && e.name == "peer-box" && e.reachable && e.telemetry.is_some()));
+
+        daemon.stop();
+        daemon.join();
         let _ = fs::remove_dir_all(root);
     }
 }

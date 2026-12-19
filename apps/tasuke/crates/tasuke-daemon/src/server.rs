@@ -153,6 +153,8 @@ struct Inner {
     models_upstream: Mutex<Option<SocketAddr>>,
     /// Cached concise hardware summary for `DaemonStatus.capabilities`.
     hardware_summary: OnceLock<Option<String>>,
+    /// Cached live performance and hardware-life telemetry collector.
+    telemetry: crate::telemetry::TelemetryCollector,
 }
 
 #[derive(Default)]
@@ -595,6 +597,7 @@ impl DaemonHandle {
             model_proxy_stop: Mutex::new(None),
             models_upstream: Mutex::new(None),
             hardware_summary: OnceLock::new(),
+            telemetry: crate::telemetry::TelemetryCollector::new(),
         });
 
         let weak = Arc::downgrade(&inner);
@@ -994,6 +997,9 @@ fn handle_connection(mut stream: Stream, inner: Arc<Inner>, origin: Origin) {
     } else if matches!(wire.request, Request::GetLimits { refresh: true }) {
         // On-demand official CLI quota probes can take up to 10–15 s.
         let _ = stream.set_write_timeout(Some(Duration::from_secs(25)));
+    } else if matches!(wire.request, Request::GetTelemetry { .. }) {
+        // Subprocess probes (`nvidia-smi`, UDisks2 `busctl`) are bounded to 3 s each.
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
     }
     let response = dispatch(wire.request, &inner, &origin);
     let _ = write_json_line(&mut stream, &response);
@@ -1421,6 +1427,9 @@ fn dispatch(req: Request, inner: &Arc<Inner>, origin: &Origin) -> Response {
                 let store = tasuke_models::RateLimitStore::load(&limits_path);
                 Response::ok(ResponseData::Limits { store, outcomes: Vec::new() })
             }
+        }
+        Request::GetTelemetry { refresh } => {
+            Response::ok(ResponseData::Telemetry(inner.telemetry.collect(refresh)))
         }
         Request::Shutdown => {
             inner.shutdown.store(true, Ordering::SeqCst);
@@ -3813,6 +3822,37 @@ mod tests {
             permission_mode: tasuke_models::PermissionMode::Auto,
         })
         .is_ok());
+
+        daemon.stop();
+        daemon.join();
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn daemon_serves_get_telemetry_over_socket() {
+        let root = std::env::temp_dir().join(format!("tasuke-daemon-telemetry-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let paths = Paths::under(&root);
+        fs::create_dir_all(&paths.config_dir).unwrap();
+        let data_dir = DataDir::new(root.join("data"));
+        let socket = root.join("d.sock");
+
+        let daemon = DaemonHandle::start(DaemonConfig {
+            socket: socket.clone(),
+            paths: paths.clone(),
+            data_dir: data_dir.clone(),
+            default_options: None,
+            voice: Some(VoiceConfig::default()),
+            enable_voice_monitor: false,
+            remote: None,
+        })
+        .unwrap();
+
+        let snap = DaemonClient::new(&socket).get_telemetry(false).unwrap();
+        assert!(snap.collected_at_ms > 0);
+        assert!(snap.cpu.threads > 0);
+        assert!(snap.memory.is_some());
+        assert!(snap.uptime_secs.is_some());
 
         daemon.stop();
         daemon.join();

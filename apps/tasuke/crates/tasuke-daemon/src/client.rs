@@ -301,6 +301,15 @@ impl DaemonClient {
         }
     }
 
+    /// Fetch live performance and hardware-life telemetry from this daemon.
+    pub fn get_telemetry(&self, refresh: bool) -> io::Result<tasuke_models::MachineTelemetry> {
+        let client = self.clone().with_timeout(self.timeout.max(Duration::from_secs(6)));
+        match client.exchange(Request::GetTelemetry { refresh })? {
+            ResponseData::Telemetry(telemetry) => Ok(telemetry),
+            other => Err(unexpected("telemetry", other)),
+        }
+    }
+
     /// Execute one sandboxed remote tool call on this daemon without starting a turn.
     pub fn run_tool(
         &self,

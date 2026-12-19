@@ -147,7 +147,7 @@ pub struct RemoteSessionItem {
 }
 
 /// UI-facing discovery and capability view for one peer machine.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct MachineEntry {
     pub name: String,
     pub dns_name: Option<String>,
@@ -168,6 +168,9 @@ pub struct MachineEntry {
     pub subscribed: bool,
     pub shared_models_port: Option<u16>,
     pub shared_models: Vec<tasuke_models::SharedModelInfo>,
+    pub telemetry: Option<tasuke_models::MachineTelemetry>,
+    /// True when the peer daemon rejected `GetTelemetry` as an unknown op (older build).
+    pub telemetry_unsupported: bool,
 }
 
 impl MachineEntry {
@@ -185,20 +188,76 @@ impl MachineEntry {
 }
 
 /// Full fleet probe snapshot returned from a background thread.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct MachinesSnapshot {
     pub machines: Vec<MachineEntry>,
     pub local_remote_enabled: bool,
     pub local_port: u16,
     pub local_share_models: bool,
     pub local_models_port: u16,
+    pub local_telemetry: Option<tasuke_models::MachineTelemetry>,
+}
+
+/// Incremental live telemetry poll for local + reachable peer machines.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MachinesTelemetryUpdate {
+    pub local: Option<tasuke_models::MachineTelemetry>,
+    /// `(machine_name, telemetry, unsupported_by_peer_daemon)`
+    pub peers: Vec<(String, Option<tasuke_models::MachineTelemetry>, bool)>,
+}
+
+/// Maximum rolling samples kept per machine while viewing `Page::Machines`
+/// (~3 minutes at the 5 s poll interval).
+pub const TELEMETRY_HISTORY_CAP: usize = 36;
+
+/// Rolling percentage history (`0..=100`) drawn as inline sparklines on `Page::Machines`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MachineHistory {
+    pub cpu: std::collections::VecDeque<u8>,
+    pub ram: std::collections::VecDeque<u8>,
+    /// Primary GPU utilization (VRAM % when reported, else busy %).
+    pub gpu: std::collections::VecDeque<u8>,
+}
+
+impl MachineHistory {
+    pub fn push_cpu(&mut self, pct: u8) {
+        push_capped(&mut self.cpu, pct.min(100));
+    }
+
+    pub fn push_ram(&mut self, pct: u8) {
+        push_capped(&mut self.ram, pct.min(100));
+    }
+
+    pub fn push_gpu(&mut self, pct: u8) {
+        push_capped(&mut self.gpu, pct.min(100));
+    }
+
+    pub fn record(&mut self, tel: &tasuke_models::MachineTelemetry) {
+        if let Some(p) = tel.cpu.usage_percent {
+            self.push_cpu(p.clamp(0.0, 100.0).round() as u8);
+        }
+        if let Some(m) = &tel.memory {
+            self.push_ram(m.used_percent().clamp(0.0, 100.0).round() as u8);
+        }
+        if let Some(p) = tel.gpus.first().and_then(|g| g.vram_used_percent().or(g.busy_percent)) {
+            self.push_gpu(p.clamp(0.0, 100.0).round() as u8);
+        }
+    }
+}
+
+fn push_capped(buf: &mut std::collections::VecDeque<u8>, val: u8) {
+    if buf.len() >= TELEMETRY_HISTORY_CAP {
+        buf.pop_front();
+    }
+    buf.push_back(val);
 }
 
 /// Live fleet panel state rendered on [`Page::Machines`].
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct MachinesPanel {
     pub machines: Vec<MachineEntry>,
     pub loading: bool,
+    pub telemetry_loading: bool,
     pub error: Option<String>,
     pub notice: Option<String>,
     pub last_checked: Option<Millis>,
@@ -207,6 +266,11 @@ pub struct MachinesPanel {
     pub local_port: u16,
     pub local_share_models: bool,
     pub local_models_port: u16,
+    pub local_telemetry: Option<tasuke_models::MachineTelemetry>,
+    /// Keys (`"__local__"` or lowercased peer name) whose PC-life details are expanded.
+    pub expanded_health: std::collections::HashSet<String>,
+    /// Rolling sparkline history per machine key (`"__local__"` or lowercased peer name).
+    pub history: HashMap<String, MachineHistory>,
 }
 
 impl MachinesPanel {
@@ -225,6 +289,14 @@ impl MachinesPanel {
 
     pub fn by_name_mut(&mut self, name: &str) -> Option<&mut MachineEntry> {
         self.machines.iter_mut().find(|m| m.name.eq_ignore_ascii_case(name))
+    }
+
+    pub fn history_for(&self, key: &str) -> Option<&MachineHistory> {
+        self.history.get(&key.to_ascii_lowercase())
+    }
+
+    pub fn record_history(&mut self, key: &str, tel: &tasuke_models::MachineTelemetry) {
+        self.history.entry(key.to_ascii_lowercase()).or_default().record(tel);
     }
 }
 
@@ -1565,6 +1637,8 @@ pub enum Msg {
     // Machines / multi-machine fleet.
     MachinesRefresh,
     MachinesLoaded(Result<MachinesSnapshot, String>),
+    MachinesTelemetryLoaded(MachinesTelemetryUpdate),
+    MachinesToggleHealth(String),
     MachinesSetShareModels(bool),
     MachinesShareModelsUpdated(Result<(bool, u16, String), String>),
     UsePeerModel(String, ModelId),
@@ -2086,6 +2160,8 @@ impl Tasuke {
                     local_name: Some("sekka-laptop".into()),
                     local_remote_enabled: false,
                     local_port: 8739,
+                    local_telemetry: Some(fixture::local_telemetry()),
+                    history: fixture::machines_history(),
                     ..MachinesPanel::default()
                 };
                 // Settled remote conversation on `sekka-5090`.
@@ -3341,6 +3417,9 @@ impl Tasuke {
             let server = env.server();
             cx.spawn(move || Msg::Polled(Box::new(crate::server::poll(&server))));
             cx.spawn(|| Msg::VoiceStatusPolled(Box::new(crate::live::poll_voice())));
+            if !self.suspended && self.page == Page::Machines {
+                self.refresh_machines_telemetry_if_live(false, cx);
+            }
         }
         let _ = cx;
     }
@@ -3696,16 +3775,18 @@ impl Tasuke {
                         cx.spawn(|| Msg::VoiceStatusPolled(Box::new(crate::live::poll_voice())));
                     } else if page == Page::Usage {
                         self.refresh_usage_if_live(cx, Some(false));
-                    } else if page == Page::Machines && !self.machines.loading {
+                    } else if page == Page::Machines {
                         let stale = self
                             .machines
                             .last_checked
                             .is_none_or(|t| self.now().saturating_sub(t) >= 15_000);
-                        if stale {
+                        if stale && !self.machines.loading {
                             self.machines.loading = true;
                             self.machines.error = None;
                             let paths = env.paths.clone();
-                            cx.spawn(move || Msg::MachinesLoaded(crate::live::probe_machines(&paths)));
+                            cx.spawn(move || Msg::MachinesLoaded(crate::live::probe_machines(&paths, false)));
+                        } else {
+                            self.refresh_machines_telemetry_if_live(false, cx);
                         }
                     }
                 }
@@ -6402,6 +6483,9 @@ impl Tasuke {
                                 && prev.address == m.address
                             {
                                 m.subscribed = prev.subscribed;
+                                if m.telemetry.is_none() && !m.telemetry_unsupported {
+                                    m.telemetry = prev.telemetry.clone();
+                                }
                             }
                             for c in &mut self.conversations {
                                 if let Some(r) = &mut c.remote
@@ -6417,11 +6501,23 @@ impl Tasuke {
                                 }
                             }
                         }
+                        let peer_tels: Vec<(String, tasuke_models::MachineTelemetry)> = snap
+                            .machines
+                            .iter()
+                            .filter_map(|m| m.telemetry.as_ref().map(|t| (m.name.clone(), t.clone())))
+                            .collect();
                         self.machines.machines = snap.machines;
                         self.machines.local_remote_enabled = snap.local_remote_enabled;
                         self.machines.local_port = snap.local_port;
                         self.machines.local_share_models = snap.local_share_models;
                         self.machines.local_models_port = snap.local_models_port;
+                        if let Some(tel) = snap.local_telemetry {
+                            self.machines.record_history("__local__", &tel);
+                            self.machines.local_telemetry = Some(tel);
+                        }
+                        for (name, tel) in peer_tels {
+                            self.machines.record_history(&name, &tel);
+                        }
                         self.machines.error = None;
                         self.sync_peer_models();
                         #[cfg(feature = "live")]
@@ -6432,6 +6528,28 @@ impl Tasuke {
                     Err(e) => {
                         self.machines.error = Some(e);
                     }
+                }
+            }
+            Msg::MachinesTelemetryLoaded(update) => {
+                self.machines.telemetry_loading = false;
+                if let Some(tel) = update.local {
+                    self.machines.record_history("__local__", &tel);
+                    self.machines.local_telemetry = Some(tel);
+                }
+                for (name, tel, unsupported) in update.peers {
+                    if let Some(m) = self.machines.by_name_mut(&name) {
+                        m.telemetry_unsupported = unsupported;
+                        if let Some(t) = tel {
+                            m.telemetry = Some(t.clone());
+                            self.machines.record_history(&name, &t);
+                        }
+                    }
+                }
+            }
+            Msg::MachinesToggleHealth(key) => {
+                let k = key.to_ascii_lowercase();
+                if !self.machines.expanded_health.remove(&k) {
+                    self.machines.expanded_health.insert(k);
                 }
             }
             Msg::MachinesSetShareModels(enabled) => match &self.backend {
@@ -6886,10 +7004,25 @@ impl Tasuke {
             self.machines.loading = true;
             self.machines.error = None;
             let paths = env.paths.clone();
-            cx.spawn(move || Msg::MachinesLoaded(crate::live::probe_machines(&paths)));
+            cx.spawn(move || Msg::MachinesLoaded(crate::live::probe_machines(&paths, true)));
         }
         #[cfg(not(feature = "live"))]
         let _ = cx;
+    }
+
+    #[cfg(feature = "live")]
+    fn refresh_machines_telemetry_if_live(&mut self, refresh: bool, cx: &mut Cx<Msg>) {
+        if matches!(self.backend, Backend::Live(_)) && !self.machines.telemetry_loading {
+            self.machines.telemetry_loading = true;
+            let peers: Vec<(String, String)> = self
+                .machines
+                .machines
+                .iter()
+                .filter(|m| m.reachable)
+                .map(|m| (m.name.clone(), m.address.clone()))
+                .collect();
+            cx.spawn(move || Msg::MachinesTelemetryLoaded(crate::live::poll_machines_telemetry(peers, refresh)));
+        }
     }
 
     /// Load usage rollups and provider rate limits on a worker thread.

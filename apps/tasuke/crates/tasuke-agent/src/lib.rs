@@ -66,7 +66,7 @@ pub use event::{
 };
 pub use fleet_bridge::{
     FleetBridge, FleetDispatchOptions, FleetDispatchResult, FleetMachineSummary, FleetSessionDetail, FleetSessionSummary,
-    FleetToolOutcome,
+    FleetTelemetryEntry, FleetToolOutcome,
 };
 pub use ids::{CallId, NoteId, SessionId, StepBudget, Timestamp, Tokens, TurnNumber};
 pub use memory::{

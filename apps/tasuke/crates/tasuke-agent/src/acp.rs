@@ -1432,7 +1432,7 @@ pub(crate) fn build_appended_context(options: &Options, mcp_attached: bool) -> S
         let mut note = "Tasuke's local MCP server (`tasuke`) is attached for Tasuke memory, Sekka skills, conversation search, and system usage.".to_owned();
         if options.fleet.is_some() && options.tools.generic.machines {
             note.push_str(
-                " Fleet tools (`list_machines`, `machine_run`, `machine_read_file`, `machine_write_file`, `machine_edit_file`, `machine_dispatch`, `machine_session`) are also attached to inspect and act on the person's other Sekka machines.",
+                " Fleet tools (`list_machines`, `machine_telemetry`, `machine_run`, `machine_read_file`, `machine_write_file`, `machine_edit_file`, `machine_dispatch`, `machine_session`) are also attached to inspect and act on the person's other Sekka machines.",
             );
         }
         if options.tools.generic.subagents && options.delegation_depth < options.max_delegation_depth {
@@ -1765,6 +1765,7 @@ fn is_readonly_mcp_tool(tool_name: &str, raw_input: Option<&Value>, home: &Path)
         | "load_skill"
         | "read_clipboard"
         | "list_machines"
+        | "machine_telemetry"
         | "machine_read_file"
         | "machine_session"
         | "list_agents" => true,
@@ -1795,6 +1796,9 @@ fn mcp_detail_summary(tool_name: &str, raw_input: Option<&Value>) -> String {
             (Some(s), Some(k)) => format!("{s}:{k}"),
             _ => String::new(),
         },
+        "machine_telemetry" => str_field(v, &["machine", "toolSummary"])
+            .map(|m| format!("[{m}]"))
+            .unwrap_or_else(|| "all machines".into()),
         "machine_run" | "machine_read_file" | "machine_write_file" | "machine_edit_file" | "machine_dispatch"
         | "machine_session" => {
             let machine = str_field(v, &["machine"]).unwrap_or("peer");

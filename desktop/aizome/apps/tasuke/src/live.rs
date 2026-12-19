@@ -21,9 +21,9 @@ use tasuke_models::{
 
 use crate::agent::{Approval, Decision, Event, FinishReason, Level, Outcome, ToolCall, ToolOutput, Usage};
 use crate::app::{
-    Account, Backend, Chip, ConvId, DownloadNews, MachineEntry, MachinesSnapshot, ModelState, Msg, Note, ProjectItem,
-    ProjectPathItem, RemoteConv, RemoteSessionItem, SnapshotItem, StateItem, TableItem, Tasuke, Turn, VoicePanel,
-    VoiceStatus,
+    Account, Backend, Chip, ConvId, DownloadNews, MachineEntry, MachinesSnapshot, MachinesTelemetryUpdate, ModelState,
+    Msg, Note, ProjectItem, ProjectPathItem, RemoteConv, RemoteSessionItem, SnapshotItem, StateItem, TableItem, Tasuke,
+    Turn, VoicePanel, VoiceStatus,
 };
 use crate::memory::{BackupsRead, Cell, Contents, Row, Rows};
 use crate::models::{Install, install_of};
@@ -590,7 +590,7 @@ pub fn launched(t: &mut Tasuke, cx: &mut Cx<Msg>) {
         if std::env::var_os("TASUKE_DISABLE_FLEET").is_none() {
             t.machines.loading = true;
             let paths = env.paths.clone();
-            cx.spawn(move || Msg::MachinesLoaded(probe_machines(&paths)));
+            cx.spawn(move || Msg::MachinesLoaded(probe_machines(&paths, false)));
         }
     }
     t.models.battery = has_battery(std::path::Path::new("/sys/class/power_supply"));
@@ -888,8 +888,68 @@ pub fn daemon_set_turn_mode(
     });
 }
 
-/// Discover tailnet and configured peers and fetch recent sessions for reachable nodes.
-pub fn probe_machines(paths: &Paths) -> Result<MachinesSnapshot, String> {
+fn local_telemetry_fallback(refresh: bool) -> tasuke_models::MachineTelemetry {
+    static FALLBACK: std::sync::OnceLock<tasuke_daemon::telemetry::TelemetryCollector> = std::sync::OnceLock::new();
+    FALLBACK.get_or_init(tasuke_daemon::telemetry::TelemetryCollector::new).collect(refresh)
+}
+
+fn fetch_local_telemetry(refresh: bool) -> Option<tasuke_models::MachineTelemetry> {
+    match tasuke_daemon::DaemonClient::default_user()
+        .with_timeout(std::time::Duration::from_secs(4))
+        .get_telemetry(refresh)
+    {
+        Ok(t) => Some(t),
+        Err(_) => Some(local_telemetry_fallback(refresh)),
+    }
+}
+
+fn is_telemetry_unsupported_error(err: &std::io::Error) -> bool {
+    let msg = err.to_string().to_ascii_lowercase();
+    msg.contains("unknown variant") || msg.contains("get_telemetry") || msg.contains("invalid request")
+}
+
+fn fetch_peer_telemetry(addr: &str, refresh: bool) -> (Option<tasuke_models::MachineTelemetry>, bool) {
+    match tasuke_daemon::DaemonClient::machine(addr)
+        .with_timeout(std::time::Duration::from_secs(4))
+        .get_telemetry(refresh)
+    {
+        Ok(t) => (Some(t), false),
+        Err(e) => (None, is_telemetry_unsupported_error(&e)),
+    }
+}
+
+/// Lightweight live telemetry poll for this computer and all reachable peers.
+pub fn poll_machines_telemetry(peers: Vec<(String, String)>, refresh: bool) -> MachinesTelemetryUpdate {
+    let mut local = None;
+    let mut peer_results = Vec::with_capacity(peers.len());
+
+    std::thread::scope(|scope| {
+        let local_handle = scope.spawn(move || fetch_local_telemetry(refresh));
+        let peer_handles: Vec<_> = peers
+            .into_iter()
+            .map(|(name, addr)| {
+                scope.spawn(move || {
+                    let (tel, unsupported) = fetch_peer_telemetry(&addr, refresh);
+                    (name, tel, unsupported)
+                })
+            })
+            .collect();
+
+        if let Ok(t) = local_handle.join() {
+            local = t;
+        }
+        for h in peer_handles {
+            if let Ok(item) = h.join() {
+                peer_results.push(item);
+            }
+        }
+    });
+
+    MachinesTelemetryUpdate { local, peers: peer_results }
+}
+
+/// Discover tailnet and configured peers and fetch recent sessions and telemetry for reachable nodes.
+pub fn probe_machines(paths: &Paths, refresh_telemetry: bool) -> Result<MachinesSnapshot, String> {
     use std::cmp::Reverse;
     use std::time::Duration;
 
@@ -903,7 +963,12 @@ pub fn probe_machines(paths: &Paths) -> Result<MachinesSnapshot, String> {
         .map_err(|e| e.to_string())?;
 
     let mut sessions_by_idx: Vec<Vec<RemoteSessionItem>> = vec![Vec::new(); discovered.len()];
+    let mut telemetry_by_idx: Vec<(Option<tasuke_models::MachineTelemetry>, bool)> =
+        vec![(None, false); discovered.len()];
+    let mut local_telemetry = None;
+
     std::thread::scope(|scope| {
+        let local_handle = scope.spawn(move || fetch_local_telemetry(refresh_telemetry));
         let handles: Vec<_> = discovered
             .iter()
             .enumerate()
@@ -928,14 +993,19 @@ pub fn probe_machines(paths: &Paths) -> Result<MachinesSnapshot, String> {
                         .collect();
                     items.sort_by_key(|s| (!s.running, Reverse(s.updated)));
                     items.truncate(8);
-                    (idx, items)
+                    let tel = fetch_peer_telemetry(&addr, refresh_telemetry);
+                    (idx, items, tel)
                 })
             })
             .collect();
 
+        if let Ok(t) = local_handle.join() {
+            local_telemetry = t;
+        }
         for h in handles {
-            if let Ok((idx, items)) = h.join() {
+            if let Ok((idx, items, tel)) = h.join() {
                 sessions_by_idx[idx] = items;
+                telemetry_by_idx[idx] = tel;
             }
         }
     });
@@ -943,7 +1013,8 @@ pub fn probe_machines(paths: &Paths) -> Result<MachinesSnapshot, String> {
     let machines = discovered
         .into_iter()
         .zip(sessions_by_idx)
-        .map(|(m, sessions)| {
+        .zip(telemetry_by_idx)
+        .map(|((m, sessions), (telemetry, telemetry_unsupported))| {
             let status = m.status;
             let hostname = status.as_ref().and_then(|s| s.hostname.clone());
             let model = status.as_ref().and_then(|s| s.model.clone());
@@ -976,11 +1047,20 @@ pub fn probe_machines(paths: &Paths) -> Result<MachinesSnapshot, String> {
                 subscribed: false,
                 shared_models_port,
                 shared_models,
+                telemetry,
+                telemetry_unsupported,
             }
         })
         .collect();
 
-    Ok(MachinesSnapshot { machines, local_remote_enabled, local_port, local_share_models, local_models_port })
+    Ok(MachinesSnapshot {
+        machines,
+        local_remote_enabled,
+        local_port,
+        local_share_models,
+        local_models_port,
+        local_telemetry,
+    })
 }
 
 /// Reconcile background peer subscription threads against reachable nodes and

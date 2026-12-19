@@ -6,7 +6,7 @@ use tasuke_agent::{
     TurnNumber, VisionPolicy,
 };
 use tasuke_models::{
-    CloudProvider, ProviderProbeOutcome, RateLimitStore, ToolsConfig, UsageRange, UsageReport,
+    CloudProvider, MachineTelemetry, ProviderProbeOutcome, RateLimitStore, ToolsConfig, UsageRange, UsageReport,
 };
 
 use crate::chime::ChimeKind;
@@ -207,6 +207,11 @@ pub enum Request {
         #[serde(default)]
         refresh: bool,
     },
+    /// Return live performance and hardware-life telemetry for this machine.
+    GetTelemetry {
+        #[serde(default)]
+        refresh: bool,
+    },
     /// Upgrade this socket connection into a live push stream of [`DaemonEvent`]s.
     Subscribe {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -265,6 +270,7 @@ pub enum ResponseData {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         outcomes: Vec<ProviderProbeOutcome>,
     },
+    Telemetry(MachineTelemetry),
     Accepted,
     Subscribed,
 }

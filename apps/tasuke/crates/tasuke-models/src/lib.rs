@@ -31,6 +31,7 @@ pub mod secrets;
 pub mod server;
 pub mod speeds;
 pub mod store;
+pub mod telemetry;
 pub mod tools_config;
 pub mod units;
 pub mod usage_report;
@@ -57,6 +58,10 @@ pub use recommend::{Preferences, Recommendation, comfortable, recommend};
 pub use server::{Client, Health, ModelStatus, Presets, ServedModel, Server, ServerError, ServerStatus, UnitState};
 pub use speeds::{Measured, Speeds};
 pub use store::{InstallState, Installed, Store};
+pub use telemetry::{
+    BatteryHealth, CpuTelemetry, DiskSpace, DriveHealth, DriveKind, GpuTelemetry, HealthStatus, MachineTelemetry,
+    MemoryTelemetry, format_power_on_hours, format_ram_bytes, format_storage_bytes, format_uptime,
+};
 pub use tools_config::{
     ANTHROPIC_TOOL_SPECS, AnthropicToolsConfig, GENERIC_TOOL_SPECS, GenericToolsConfig, McpServerConfig,
     OPENAI_TOOL_SPECS, OpenAiToolsConfig, ToolSpec, ToolsConfig, parse_csv_list,

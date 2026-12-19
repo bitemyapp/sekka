@@ -3094,6 +3094,8 @@ fn usage_page_renders_probed_cli_details_and_switches_fleet_machines() {
         subscribed: false,
         shared_models_port: None,
         shared_models: vec![],
+        telemetry: None,
+        telemetry_unsupported: false,
     });
 
     h.program_mut().models.rate_limits.upsert(RateLimitSnapshot {
@@ -3217,6 +3219,7 @@ fn fleet_shared_models_appear_in_picker_and_machines_page_and_survive_local_poll
         local_port: 8739,
         local_share_models: false,
         local_models_port: 8738,
+        local_telemetry: None,
     })));
 
     // Machines page shows the share-models toggle and the peer's shared model chip.
@@ -3251,6 +3254,90 @@ fn fleet_shared_models_appear_in_picker_and_machines_page_and_survive_local_poll
     let texts = h.texts(w);
     assert!(texts.iter().any(|t| t == "Gemma 4 31B"), "{texts:?}");
     assert!(texts.iter().any(|t| t.contains("sekka-5090")), "{texts:?}");
+}
+
+#[test]
+fn machines_page_renders_live_telemetry_and_expandable_pc_life() {
+    use tasuke_models::{CpuTelemetry, MachineTelemetry};
+    use tasuke_window::app::{MachinesTelemetryUpdate, Msg};
+
+    let app = Tasuke::fixture("machines").expect("machines fixture");
+    let mut h = harness_from(app);
+    let w = h.window();
+
+    let texts = h.texts(w);
+    // Local computer card shows CPU, RAM, disk, NVMe life, battery health, and uptime.
+    assert!(texts.iter().any(|t| t.contains("This computer · sekka-laptop")), "{texts:?}");
+    assert!(texts.iter().any(|t| t.contains("18% · 46 °C")), "{texts:?}");
+    assert!(texts.iter().any(|t| t.contains("12 GB / 32 GB")), "{texts:?}");
+    assert!(texts.iter().any(|t| t.contains("99% life") && t.contains("4.49 TB TBW")), "{texts:?}");
+    assert!(texts.iter().any(|t| t.contains("Battery 98% health") && t.contains("24 cycles")), "{texts:?}");
+    assert!(texts.iter().any(|t| t == "up 3d 8h"), "{texts:?}");
+
+    // Remote GPU workstation shows GPU VRAM/power/temp + NVMe life.
+    assert!(texts.iter().any(|t| t.contains("GeForce RTX 5090") && t.contains("24 GB / 32 GB")), "{texts:?}");
+    assert!(texts.iter().any(|t| t.contains("96% life") && t.contains("48.2 TB TBW")), "{texts:?}");
+
+    // Older peer daemon degrades gracefully with a clear hint.
+    assert!(
+        texts.iter().any(|t| t.contains("Live performance & PC life require a newer tasuke-daemon")),
+        "{texts:?}"
+    );
+
+    // Expanding PC life on the local card reveals detailed SMART & battery attributes.
+    let local_toggle = h.find_id(w, "machine-health-toggle-local").expect("local PC life toggle");
+    h.click(w, local_toggle.center());
+    let expanded_texts = h.texts(w);
+    assert!(expanded_texts.iter().any(|t| t.contains("SLEG 900 1TB")), "{expanded_texts:?}");
+    assert!(expanded_texts.iter().any(|t| t.contains("1871 power cycles")), "{expanded_texts:?}");
+    assert!(expanded_texts.iter().any(|t| t.contains("max capacity 98%")), "{expanded_texts:?}");
+
+    // Collapsing hides the detail panel again.
+    let local_toggle2 = h.find_id(w, "machine-health-toggle-local").expect("local PC life toggle");
+    h.click(w, local_toggle2.center());
+    assert!(!h.texts(w).iter().any(|t| t.contains("1871 power cycles")));
+
+    // Incremental telemetry poll updates metrics without losing peer sessions or subscriptions.
+    let mut updated_local = h.program().machines.local_telemetry.clone().unwrap();
+    updated_local.cpu = CpuTelemetry {
+        usage_percent: Some(73.0),
+        threads: 16,
+        temp_celsius: Some(67.0),
+        model: updated_local.cpu.model.clone(),
+    };
+    let mut updated_peer = h.program().machines.by_name("sekka-5090").unwrap().telemetry.clone().unwrap();
+    updated_peer.cpu.usage_percent = Some(88.0);
+    h.send(Msg::MachinesTelemetryLoaded(MachinesTelemetryUpdate {
+        local: Some(updated_local),
+        peers: vec![("sekka-5090".into(), Some(updated_peer), false)],
+    }));
+
+    let polled_texts = h.texts(w);
+    assert!(polled_texts.iter().any(|t| t.contains("73% · 67 °C")), "{polled_texts:?}");
+    assert!(polled_texts.iter().any(|t| t.contains("88% · 58 °C")), "{polled_texts:?}");
+    let peer = h.program().machines.by_name("sekka-5090").unwrap();
+    assert!(peer.subscribed, "telemetry poll preserves peer subscription state");
+    assert!(!peer.sessions.is_empty(), "telemetry poll preserves peer sessions");
+
+    // Rolling sparkline history appended the polled sample and respects TELEMETRY_HISTORY_CAP.
+    let local_hist = h.program().machines.history_for("__local__").expect("local history");
+    assert_eq!(local_hist.cpu.back().copied(), Some(73));
+    let peer_hist = h.program().machines.history_for("sekka-5090").expect("peer history");
+    assert_eq!(peer_hist.cpu.back().copied(), Some(88));
+    for i in 0..50u8 {
+        h.program_mut().machines.history.entry("__local__".into()).or_default().push_cpu(i % 100);
+    }
+    assert_eq!(
+        h.program().machines.history_for("__local__").unwrap().cpu.len(),
+        tasuke_window::app::TELEMETRY_HISTORY_CAP
+    );
+
+    // Empty fallback telemetry still renders cleanly without panicking.
+    h.send(Msg::MachinesTelemetryLoaded(MachinesTelemetryUpdate {
+        local: Some(MachineTelemetry::default()),
+        peers: Vec::new(),
+    }));
+    let _ = h.texts(w);
 }
 
 fn harness_from(app: Tasuke) -> Harness<Tasuke> {

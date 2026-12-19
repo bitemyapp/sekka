@@ -466,6 +466,15 @@ impl ToolCall {
                 String::new(),
                 false,
             ),
+            "machine_telemetry" => {
+                let target = self
+                    .arg("machine")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|m| format!("[{m}] performance & PC life"))
+                    .unwrap_or_else(|| "performance & PC life across machines".into());
+                d(Icon::Activity, "Checking", "Checked", target, false)
+            }
             "machine_run" => {
                 let machine = self.arg("machine").unwrap_or("machine");
                 let command = self.arg("command").unwrap_or("");
@@ -565,6 +574,7 @@ impl ToolCall {
                 | "list_windows"
                 | "ui_elements"
                 | "list_machines"
+                | "machine_telemetry"
                 | "machine_run"
                 | "machine_read_file"
                 | "machine_session"
@@ -672,6 +682,14 @@ fn describe_acp(raw_title: &str, kind: &str, raw_detail: &str) -> Described {
             "list_machines" => {
                 make(Icon::HardDrive, "Listing fleet machines", "Listed fleet machines", String::new(), false, Kind::Other)
             }
+            "machine_telemetry" => make(
+                Icon::Activity,
+                "Checking",
+                "Checked",
+                if clean.is_empty() { "performance & PC life across machines".into() } else { format!("{clean} performance & PC life") },
+                false,
+                Kind::Other,
+            ),
             "machine_run" => make(Icon::SquareTerminal, "Running", "Ran", clean, true, Kind::Command),
             "machine_read_file" => make(Icon::FileText, "Reading", "Read", clean, true, Kind::Other),
             "machine_write_file" => make(Icon::Pencil, "Writing", "Wrote", clean, true, Kind::Other),
@@ -745,6 +763,7 @@ fn acp_is_looks_only(args: &Value) -> bool {
                 | "load_skill"
                 | "read_clipboard"
                 | "list_machines"
+                | "machine_telemetry"
                 | "machine_read_file"
                 | "machine_session"
                 | "list_agents"

@@ -52,6 +52,7 @@ pub const BRIDGED_TOOL_NAMES: &[&str] = &[
     "look_at_screen",
     "zoom_screen",
     "list_machines",
+    "machine_telemetry",
     "machine_run",
     "machine_read_file",
     "machine_write_file",

@@ -326,6 +326,15 @@ pub(crate) fn schemas(o: &Options, screen: (u32, u32)) -> Vec<Value> {
             &[],
         ));
         t.push(function(
+            "machine_telemetry",
+            "Compare live performance (CPU usage/temp/load, RAM/swap, GPU utilization/VRAM/temp/power, mounted disk space) and hardware life (NVMe/SATA SMART wear %, TBW, power-on hours, cycles, errors, laptop battery health/cycles, uptime) across this computer and your reachable Sekka machines in one call.",
+            json!({
+                "machine": {"type": "string", "description": "Optional machine name from list_machines (or \"local\" for this computer). Omit to compare this computer and all reachable machines at once."},
+                "refresh": {"type": "boolean", "description": "Bypass cached SMART/battery readings for a fresh probe (default false)."},
+            }),
+            &[],
+        ));
+        t.push(function(
             "machine_run",
             "Run a sandboxed bash command on another Sekka machine (works even if that machine has no model configured; never runs as root). Read-only commands run under that machine's policy; changes ask the person first.",
             json!({
@@ -854,6 +863,11 @@ pub(crate) fn parse(name: &str, arguments: &str, offered: &[String], desktop: &D
                 arguments: text_arg(&args, "arguments").unwrap_or_default(),
             },
             "list_machines" => ToolCall::ListMachines,
+            "machine_telemetry" => {
+                let machine = text_arg(&args, "machine").map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+                let refresh = args.get("refresh").and_then(Value::as_bool).unwrap_or(false);
+                ToolCall::MachineTelemetry { machine, refresh }
+            }
             "machine_run" => {
                 let machine = need_non_empty("machine")?.trim().to_owned();
                 let command = need_non_empty("command")?;
@@ -1133,6 +1147,7 @@ pub(crate) fn approval(call: &ToolCall, o: &Options, desktop_asked: bool) -> App
             }
         }
         ToolCall::ListMachines
+        | ToolCall::MachineTelemetry { .. }
         | ToolCall::MachineSession { .. }
         | ToolCall::MachineRun { .. }
         | ToolCall::MachineReadFile { .. } => {
@@ -1544,6 +1559,9 @@ pub(crate) fn execute(
         }
         ToolCall::AcpTool { title, .. } => Outcome::text(ToolOutput::done(format!("Approved ACP action {title}."))),
         ToolCall::ListMachines => execute_list_machines(o),
+        ToolCall::MachineTelemetry { machine, refresh } => {
+            execute_machine_telemetry(o, machine.as_deref(), *refresh)
+        }
         ToolCall::MachineDispatch { machine, request, session_id, project, act, wait, wait_timeout_seconds } => {
             execute_machine_dispatch(o, machine, request, session_id.as_deref(), project.as_deref(), *act, *wait, *wait_timeout_seconds, cancel)
         }
@@ -1664,6 +1682,204 @@ fn execute_list_machines(o: &Options) -> Outcome {
         }
         Err(e) => Outcome::text(ToolOutput::failed(e)),
     }
+}
+
+fn execute_machine_telemetry(o: &Options, machine: Option<&str>, refresh: bool) -> Outcome {
+    let Some(fleet) = &o.fleet else {
+        return Outcome::text(ToolOutput::with_status(
+            ToolStatus::Refused,
+            "Multi-machine tools aren't available in this turn.",
+        ));
+    };
+    match fleet.machine_telemetry(machine, refresh) {
+        Ok(entries) if entries.is_empty() => {
+            Outcome::text(ToolOutput::done("No machines returned telemetry."))
+        }
+        Ok(entries) => Outcome::text(ToolOutput::done(format_telemetry_report(&entries))),
+        Err(e) => Outcome::text(ToolOutput::failed(e)),
+    }
+}
+
+pub(crate) fn format_telemetry_report(entries: &[crate::fleet_bridge::FleetTelemetryEntry]) -> String {
+    use tasuke_models::{
+        format_power_on_hours, format_ram_bytes, format_storage_bytes, format_uptime,
+    };
+
+    let mut sections: Vec<String> = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let role_tag = if entry.is_local { "this computer" } else { "peer" };
+        let mut lines: Vec<String> = Vec::new();
+        match &entry.telemetry {
+            Some(tel) => {
+                let up = tel
+                    .uptime_secs
+                    .map(|s| format!(" — up {}", format_uptime(s)))
+                    .unwrap_or_default();
+                lines.push(format!("### {} ({role_tag}){up}", entry.name));
+
+                let mut cpu_bits: Vec<String> = Vec::new();
+                if let Some(pct) = tel.cpu.usage_percent {
+                    cpu_bits.push(format!("{pct:.0}% busy"));
+                }
+                if tel.cpu.threads > 0 {
+                    cpu_bits.push(format!("{} threads", tel.cpu.threads));
+                }
+                if let Some(c) = tel.cpu.temp_celsius {
+                    cpu_bits.push(format!("{c:.0} °C"));
+                }
+                if let Some([l1, l5, l15]) = tel.load_avg {
+                    cpu_bits.push(format!("load {l1:.2} / {l5:.2} / {l15:.2}"));
+                }
+                if let Some(m) = &tel.cpu.model {
+                    cpu_bits.push(m.clone());
+                }
+                if !cpu_bits.is_empty() {
+                    lines.push(format!("- CPU: {}", cpu_bits.join(", ")));
+                }
+
+                if let Some(mem) = &tel.memory {
+                    let mut line = format!(
+                        "- RAM: {} / {} used ({:.0}%, {} available)",
+                        format_ram_bytes(mem.used_bytes),
+                        format_ram_bytes(mem.total_bytes),
+                        mem.used_percent(),
+                        format_ram_bytes(mem.available_bytes),
+                    );
+                    if mem.swap_total_bytes > 0 {
+                        line.push_str(&format!(
+                            "; swap {} / {}",
+                            format_ram_bytes(mem.swap_used_bytes),
+                            format_ram_bytes(mem.swap_total_bytes),
+                        ));
+                    }
+                    lines.push(line);
+                }
+
+                for gpu in &tel.gpus {
+                    let mut gbits: Vec<String> = Vec::new();
+                    if let Some(busy) = gpu.busy_percent {
+                        gbits.push(format!("{busy:.0}% busy"));
+                    }
+                    if let (Some(used), Some(total)) = (gpu.vram_used_bytes, gpu.vram_total_bytes) {
+                        let pct = gpu.vram_used_percent().unwrap_or(0.0);
+                        gbits.push(format!(
+                            "VRAM {} / {} ({pct:.0}%)",
+                            format_ram_bytes(used),
+                            format_ram_bytes(total),
+                        ));
+                    }
+                    if let Some(c) = gpu.temp_celsius {
+                        gbits.push(format!("{c:.0} °C"));
+                    }
+                    if let Some(w) = gpu.power_watts {
+                        gbits.push(format!("{w:.0} W"));
+                    }
+                    let summary = if gbits.is_empty() { "present".into() } else { gbits.join(", ") };
+                    lines.push(format!("- GPU ({}): {summary}", gpu.name));
+                }
+
+                if !tel.disks.is_empty() {
+                    let disks: Vec<String> = tel
+                        .disks
+                        .iter()
+                        .map(|d| {
+                            format!(
+                                "{} {} / {} used ({:.0}%, {} free)",
+                                d.mount,
+                                format_storage_bytes(d.used_bytes),
+                                format_storage_bytes(d.total_bytes),
+                                d.used_percent(),
+                                format_storage_bytes(d.available_bytes),
+                            )
+                        })
+                        .collect();
+                    lines.push(format!("- Storage: {}", disks.join("; ")));
+                }
+
+                for drv in &tel.drives {
+                    let dev = drv.device.as_deref().map(|d| format!("/dev/{d}, ")).unwrap_or_default();
+                    let mut dbits: Vec<String> = Vec::new();
+                    if let (Some(used), Some(left)) = (drv.life_used_percent, drv.life_remaining_percent()) {
+                        dbits.push(format!("{left}% life remaining ({used}% used)"));
+                    }
+                    if let Some(spare) = drv.available_spare_percent {
+                        dbits.push(format!("{spare}% spare"));
+                    }
+                    if let Some(w) = drv.data_written_bytes {
+                        dbits.push(format!("{} written", format_storage_bytes(w)));
+                    }
+                    if let Some(r) = drv.data_read_bytes {
+                        dbits.push(format!("{} read", format_storage_bytes(r)));
+                    }
+                    if let Some(h) = drv.power_on_hours {
+                        dbits.push(format!("{h} h ({})", format_power_on_hours(h)));
+                    }
+                    if let Some(c) = drv.power_cycles {
+                        dbits.push(format!("{c} power cycles"));
+                    }
+                    if let Some(u) = drv.unsafe_shutdowns {
+                        dbits.push(format!("{u} unsafe shutdowns"));
+                    }
+                    if let Some(m) = drv.media_errors {
+                        dbits.push(format!("{m} media errors"));
+                    }
+                    if let Some(b) = drv.bad_sectors {
+                        dbits.push(format!("{b} bad sectors"));
+                    }
+                    if let Some(c) = drv.temp_celsius {
+                        dbits.push(format!("{c:.0} °C"));
+                    }
+                    if !drv.warnings.is_empty() {
+                        dbits.push(format!("WARNINGS: {}", drv.warnings.join("; ")));
+                    }
+                    let summary = if dbits.is_empty() {
+                        "no detailed attributes".into()
+                    } else {
+                        dbits.join(", ")
+                    };
+                    lines.push(format!(
+                        "- Drive SMART ({} [{}{}, {}]): {summary}",
+                        drv.model,
+                        dev,
+                        drv.kind.label(),
+                        drv.status.label(),
+                    ));
+                }
+
+                if let Some(bat) = &tel.battery {
+                    let mut bbits: Vec<String> = Vec::new();
+                    if let Some(h) = bat.health_percent {
+                        let note = if bat.degraded() { " — worth replacing (<80%)" } else { "" };
+                        bbits.push(format!("{h:.0}% max capacity{note}"));
+                    }
+                    if let Some(c) = bat.cycle_count {
+                        bbits.push(format!("{c} cycles"));
+                    }
+                    if let Some(chg) = bat.charge_percent {
+                        bbits.push(format!("{chg}% {}", bat.status));
+                    } else if !bat.status.is_empty() {
+                        bbits.push(bat.status.clone());
+                    }
+                    if let Some(w) = bat.power_watts {
+                        bbits.push(format!("{w:.1} W"));
+                    }
+                    let label = match &bat.model {
+                        Some(m) => format!("{} ({m})", bat.name),
+                        None => bat.name.clone(),
+                    };
+                    lines.push(format!("- Battery ({label}): {}", bbits.join(", ")));
+                }
+            }
+            None => {
+                let state = if entry.reachable { "reachable, no telemetry" } else { "unreachable" };
+                let reason = entry.error.as_deref().unwrap_or("unavailable");
+                lines.push(format!("### {} ({role_tag}) [{state}]", entry.name));
+                lines.push(format!("- {reason}"));
+            }
+        }
+        sections.push(lines.join("\n"));
+    }
+    sections.join("\n\n")
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2687,5 +2903,173 @@ mod tests {
         let p2 = paginate_clipboard_text(&export, Some(1000), Some(1000), false);
         assert!(!p2.truncated);
         assert!(p2.text.starts_with(&("A".repeat(200) + &"B".repeat(800))));
+    }
+
+    #[test]
+    fn machine_telemetry_tool_parses_approves_and_formats_comparison_report() {
+        use crate::fleet_bridge::FleetTelemetryEntry;
+        use tasuke_models::{
+            BatteryHealth, CpuTelemetry, DiskSpace, DriveHealth, DriveKind, GpuTelemetry, HealthStatus,
+            MachineTelemetry, MemoryTelemetry,
+        };
+
+        let mut o = opts();
+        let entries = vec![
+            FleetTelemetryEntry {
+                name: "sekka-laptop".into(),
+                is_local: true,
+                reachable: true,
+                telemetry: Some(MachineTelemetry {
+                    collected_at_ms: 1000,
+                    uptime_secs: Some(3 * 86_400 + 8 * 3_600),
+                    load_avg: Some([1.15, 0.92, 0.84]),
+                    cpu: CpuTelemetry {
+                        usage_percent: Some(18.0),
+                        threads: 16,
+                        temp_celsius: Some(46.0),
+                        model: Some("Core Ultra 7".into()),
+                    },
+                    memory: Some(MemoryTelemetry {
+                        total_bytes: 32 * (1 << 30),
+                        used_bytes: 12 * (1 << 30),
+                        available_bytes: 20 * (1 << 30),
+                        swap_total_bytes: 16 * (1 << 30),
+                        swap_used_bytes: 0,
+                    }),
+                    gpus: Vec::new(),
+                    disks: vec![DiskSpace {
+                        mount: "/".into(),
+                        device: "/dev/nvme0n1p2".into(),
+                        fstype: "ext4".into(),
+                        total_bytes: 1_000_000_000_000,
+                        used_bytes: 412_000_000_000,
+                        available_bytes: 541_000_000_000,
+                    }],
+                    drives: vec![DriveHealth {
+                        model: "SLEG 900 1TB".into(),
+                        device: Some("nvme0n1".into()),
+                        kind: DriveKind::Nvme,
+                        size_bytes: 1_000_000_000_000,
+                        status: HealthStatus::Healthy,
+                        life_used_percent: Some(1),
+                        available_spare_percent: Some(100),
+                        data_written_bytes: Some(4_487_165_440_000),
+                        data_read_bytes: Some(3_196_819_968_000),
+                        power_on_hours: Some(265),
+                        power_cycles: Some(1871),
+                        unsafe_shutdowns: Some(10),
+                        bad_sectors: None,
+                        media_errors: Some(0),
+                        temp_celsius: Some(45.0),
+                        selftest_status: Some("success".into()),
+                        warnings: Vec::new(),
+                    }],
+                    battery: Some(BatteryHealth {
+                        name: "BAT1".into(),
+                        model: Some("ATC FRANEDA".into()),
+                        charge_percent: Some(92),
+                        status: "Discharging".into(),
+                        health_percent: Some(74.0),
+                        cycle_count: Some(540),
+                        power_watts: Some(8.4),
+                    }),
+                }),
+                error: None,
+            },
+            FleetTelemetryEntry {
+                name: "sekka-5090".into(),
+                is_local: false,
+                reachable: true,
+                telemetry: Some(MachineTelemetry {
+                    collected_at_ms: 1000,
+                    uptime_secs: Some(14 * 86_400),
+                    load_avg: None,
+                    cpu: CpuTelemetry { usage_percent: Some(34.0), threads: 32, temp_celsius: Some(58.0), model: None },
+                    memory: None,
+                    gpus: vec![GpuTelemetry {
+                        name: "GeForce RTX 5090".into(),
+                        integrated: false,
+                        busy_percent: Some(62.0),
+                        vram_used_bytes: Some(24 * (1 << 30)),
+                        vram_total_bytes: Some(32 * (1 << 30)),
+                        temp_celsius: Some(61.0),
+                        power_watts: Some(285.0),
+                    }],
+                    disks: Vec::new(),
+                    drives: Vec::new(),
+                    battery: None,
+                }),
+                error: None,
+            },
+            FleetTelemetryEntry {
+                name: "old-peer".into(),
+                is_local: false,
+                reachable: true,
+                telemetry: None,
+                error: Some("peer daemon does not support GetTelemetry yet".into()),
+            },
+        ];
+
+        let report = format_telemetry_report(&entries);
+        assert!(report.contains("### sekka-laptop (this computer) — up 3d 8h"), "{report}");
+        assert!(report.contains("99% life remaining (1% used)"), "{report}");
+        assert!(report.contains("4.49 TB written"), "{report}");
+        assert!(report.contains("worth replacing (<80%)"), "{report}");
+        assert!(report.contains("### sekka-5090 (peer) — up 14d 0h"), "{report}");
+        assert!(report.contains("GPU (GeForce RTX 5090): 62% busy, VRAM 24 GB / 32 GB (75%), 61 °C, 285 W"), "{report}");
+        assert!(report.contains("### old-peer (peer) [reachable, no telemetry]"), "{report}");
+
+        // Parsing without fleet fails approval; with fleet it is read-only (Approval::None).
+        let call = ToolCall::MachineTelemetry { machine: Some("sekka-5090".into()), refresh: true };
+        assert_eq!(call.tool_name(), "machine_telemetry");
+        assert!(matches!(approval(&call, &o, false), Approval::Refused { .. }));
+
+        #[derive(Debug)]
+        struct StubFleet;
+        impl crate::fleet_bridge::FleetBridge for StubFleet {
+            fn list_machines(&self) -> Result<Vec<crate::fleet_bridge::FleetMachineSummary>, String> {
+                Ok(Vec::new())
+            }
+            fn run_tool(
+                &self,
+                _: &str,
+                _: &str,
+                _: Value,
+                _: bool,
+                _: tasuke_models::PermissionMode,
+                _: Option<&str>,
+            ) -> Result<crate::fleet_bridge::FleetToolOutcome, String> {
+                Err("unused".into())
+            }
+            fn approve_tool(&self, _: &str, _: &str, _: crate::event::Decision) -> Result<ToolOutput, String> {
+                Err("unused".into())
+            }
+            fn dispatch_turn(
+                &self,
+                _: &str,
+                _: &str,
+                _: &crate::fleet_bridge::FleetDispatchOptions,
+                _: &AtomicBool,
+            ) -> Result<crate::fleet_bridge::FleetDispatchResult, String> {
+                Err("unused".into())
+            }
+            fn list_sessions(&self, _: &str) -> Result<Vec<crate::fleet_bridge::FleetSessionSummary>, String> {
+                Ok(Vec::new())
+            }
+            fn read_session(
+                &self,
+                _: &str,
+                _: &crate::ids::SessionId,
+            ) -> Result<crate::fleet_bridge::FleetSessionDetail, String> {
+                Err("unused".into())
+            }
+        }
+        o.fleet = Some(std::sync::Arc::new(StubFleet));
+        assert_eq!(approval(&call, &o, false), Approval::None);
+        let offered: Vec<String> = schemas(&o, (1920, 1080))
+            .iter()
+            .filter_map(|v| v.pointer("/function/name").and_then(Value::as_str).map(str::to_owned))
+            .collect();
+        assert!(offered.contains(&"machine_telemetry".to_owned()), "{offered:?}");
     }
 }

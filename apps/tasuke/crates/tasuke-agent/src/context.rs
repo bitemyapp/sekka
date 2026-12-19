@@ -200,7 +200,7 @@ pub(crate) fn environment_block(options: &Options) -> String {
     ));
     if options.fleet.is_some() && options.tools.generic.machines {
         lines.push(
-            "Fleet tools: enabled (list_machines; machine_run, machine_read_file, machine_write_file, machine_edit_file work even on machines with no model; machine_dispatch and machine_session delegate turns to peers with a model)."
+            "Fleet tools: enabled (list_machines, machine_telemetry for live CPU/RAM/GPU/disk and SMART/battery health across this computer and peers; machine_run, machine_read_file, machine_write_file, machine_edit_file work even on machines with no model; machine_dispatch and machine_session delegate turns to peers with a model)."
                 .into(),
         );
     }

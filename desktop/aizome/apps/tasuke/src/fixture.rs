@@ -647,9 +647,97 @@ pub fn remote_cleanup() -> Script {
         .build()
 }
 
+/// Pre-seeded rolling telemetry history curves for the `machines` fixture.
+pub fn machines_history() -> std::collections::HashMap<String, crate::app::MachineHistory> {
+    use std::collections::{HashMap, VecDeque};
+    let mut map = HashMap::new();
+    map.insert(
+        "__local__".into(),
+        crate::app::MachineHistory {
+            cpu: VecDeque::from([12, 15, 22, 19, 28, 35, 31, 24, 17, 14, 19, 23, 21, 16, 15, 19, 20, 18]),
+            ram: VecDeque::from([34, 34, 35, 35, 36, 36, 37, 37, 37, 38, 38, 37, 37, 38, 38, 38, 38, 38]),
+            gpu: VecDeque::new(),
+        },
+    );
+    map.insert(
+        "sekka-5090".into(),
+        crate::app::MachineHistory {
+            cpu: VecDeque::from([18, 22, 26, 41, 52, 48, 39, 44, 58, 63, 55, 47, 38, 32, 36, 40, 37, 34]),
+            ram: VecDeque::from([38, 39, 40, 41, 42, 42, 43, 43, 44, 44, 44, 43, 43, 44, 44, 44, 44, 44]),
+            gpu: VecDeque::from([12, 18, 24, 52, 68, 72, 74, 75, 75, 75, 74, 75, 75, 75, 75, 75, 75, 75]),
+        },
+    );
+    map
+}
+
+/// Sample live telemetry and hardware life for the local laptop in the `machines` fixture.
+pub fn local_telemetry() -> tasuke_models::MachineTelemetry {
+    use tasuke_models::{
+        BatteryHealth, CpuTelemetry, DiskSpace, DriveHealth, DriveKind, HealthStatus, MachineTelemetry, MemoryTelemetry,
+    };
+    MachineTelemetry {
+        collected_at_ms: CLOCK.now as u64,
+        uptime_secs: Some(3 * 86_400 + 8 * 3_600),
+        load_avg: Some([1.15, 0.92, 0.84]),
+        cpu: CpuTelemetry {
+            usage_percent: Some(18.0),
+            threads: 16,
+            temp_celsius: Some(46.0),
+            model: Some("Intel Core Ultra 7 268V".into()),
+        },
+        memory: Some(MemoryTelemetry {
+            total_bytes: 32 * (1 << 30),
+            used_bytes: 12 * (1 << 30),
+            available_bytes: 20 * (1 << 30),
+            swap_total_bytes: 16 * (1 << 30),
+            swap_used_bytes: 0,
+        }),
+        gpus: Vec::new(),
+        disks: vec![DiskSpace {
+            mount: "/".into(),
+            device: "/dev/nvme0n1p2".into(),
+            fstype: "ext4".into(),
+            total_bytes: 1_000_000_000_000,
+            used_bytes: 412_000_000_000,
+            available_bytes: 541_000_000_000,
+        }],
+        drives: vec![DriveHealth {
+            model: "SLEG 900 1TB".into(),
+            device: Some("nvme0n1".into()),
+            kind: DriveKind::Nvme,
+            size_bytes: 1_024_209_543_168,
+            status: HealthStatus::Healthy,
+            life_used_percent: Some(1),
+            available_spare_percent: Some(100),
+            data_written_bytes: Some(4_487_165_440_000),
+            data_read_bytes: Some(3_196_819_968_000),
+            power_on_hours: Some(265),
+            power_cycles: Some(1871),
+            unsafe_shutdowns: Some(10),
+            bad_sectors: None,
+            media_errors: Some(0),
+            temp_celsius: Some(45.0),
+            selftest_status: Some("success".into()),
+            warnings: Vec::new(),
+        }],
+        battery: Some(BatteryHealth {
+            name: "BAT1".into(),
+            model: Some("ATC FRANEDA".into()),
+            charge_percent: Some(92),
+            status: "Discharging".into(),
+            health_percent: Some(98.0),
+            cycle_count: Some(24),
+            power_watts: Some(8.4),
+        }),
+    }
+}
+
 /// Sample peer machines shown in the `machines` fixture.
 pub fn remote_machines() -> Vec<crate::app::MachineEntry> {
     use crate::app::{MachineEntry, RemoteSessionItem};
+    use tasuke_models::{
+        CpuTelemetry, DiskSpace, DriveHealth, DriveKind, GpuTelemetry, HealthStatus, MachineTelemetry, MemoryTelemetry,
+    };
     let n = CLOCK.now;
     vec![
         MachineEntry {
@@ -689,6 +777,62 @@ pub fn remote_machines() -> Vec<crate::app::MachineEntry> {
             subscribed: true,
             shared_models_port: None,
             shared_models: Vec::new(),
+            telemetry: Some(MachineTelemetry {
+                collected_at_ms: n as u64,
+                uptime_secs: Some(14 * 86_400 + 5 * 3_600),
+                load_avg: Some([2.35, 1.98, 1.60]),
+                cpu: CpuTelemetry {
+                    usage_percent: Some(34.0),
+                    threads: 32,
+                    temp_celsius: Some(58.0),
+                    model: Some("AMD Ryzen 9 9950X".into()),
+                },
+                memory: Some(MemoryTelemetry {
+                    total_bytes: 64 * (1 << 30),
+                    used_bytes: 28 * (1 << 30),
+                    available_bytes: 36 * (1 << 30),
+                    swap_total_bytes: 32 * (1 << 30),
+                    swap_used_bytes: 0,
+                }),
+                gpus: vec![GpuTelemetry {
+                    name: "GeForce RTX 5090".into(),
+                    integrated: false,
+                    busy_percent: Some(62.0),
+                    vram_used_bytes: Some(24 * (1 << 30)),
+                    vram_total_bytes: Some(32 * (1 << 30)),
+                    temp_celsius: Some(61.0),
+                    power_watts: Some(285.0),
+                }],
+                disks: vec![DiskSpace {
+                    mount: "/".into(),
+                    device: "/dev/nvme0n1p2".into(),
+                    fstype: "ext4".into(),
+                    total_bytes: 2_000_000_000_000,
+                    used_bytes: 1_760_000_000_000,
+                    available_bytes: 200_000_000_000,
+                }],
+                drives: vec![DriveHealth {
+                    model: "Samsung SSD 990 PRO 2TB".into(),
+                    device: Some("nvme0n1".into()),
+                    kind: DriveKind::Nvme,
+                    size_bytes: 2_000_398_934_016,
+                    status: HealthStatus::Healthy,
+                    life_used_percent: Some(4),
+                    available_spare_percent: Some(100),
+                    data_written_bytes: Some(48_200_000_000_000),
+                    data_read_bytes: Some(31_500_000_000_000),
+                    power_on_hours: Some(2_840),
+                    power_cycles: Some(92),
+                    unsafe_shutdowns: Some(3),
+                    bad_sectors: None,
+                    media_errors: Some(0),
+                    temp_celsius: Some(44.0),
+                    selftest_status: Some("success".into()),
+                    warnings: Vec::new(),
+                }],
+                battery: None,
+            }),
+            telemetry_unsupported: false,
         },
         MachineEntry {
             name: "sekka-mini8600".into(),
@@ -710,6 +854,8 @@ pub fn remote_machines() -> Vec<crate::app::MachineEntry> {
             subscribed: true,
             shared_models_port: None,
             shared_models: Vec::new(),
+            telemetry: None,
+            telemetry_unsupported: true,
         },
         MachineEntry {
             name: "work-laptop".into(),
@@ -731,6 +877,8 @@ pub fn remote_machines() -> Vec<crate::app::MachineEntry> {
             subscribed: false,
             shared_models_port: None,
             shared_models: Vec::new(),
+            telemetry: None,
+            telemetry_unsupported: false,
         },
     ]
 }

@@ -2,15 +2,21 @@
 //! tailnet and `[remote.machines]` entries.
 
 use aizome_kit::prelude::*;
-use aizome_kit::sidestep_ui::Cursor;
+use aizome_kit::sidestep_ui::kurbo::{BezPath, Rect};
+use aizome_kit::sidestep_ui::{Cursor, StrokeStyle};
 use aizome_kit::widgets::layout::{column as column_of, row as row_of};
 use aizome_kit::{column, row};
 
-use tasuke_models::ModelId;
+use tasuke_models::{
+    BatteryHealth, DiskSpace, DriveHealth, GpuTelemetry, HealthStatus, MachineTelemetry, ModelId,
+    format_power_on_hours, format_ram_bytes, format_storage_bytes, format_uptime,
+};
 
 use super::WIDE;
 use super::models::tag;
 use crate::app::{Conversation, MachineEntry, ModelChoice, Msg, Page, RemoteSessionItem, Tasuke};
+
+const LOCAL_HEALTH_KEY: &str = "__local__";
 
 pub fn view(app: &Tasuke) -> Element<Msg> {
     let mp = &app.machines;
@@ -92,9 +98,14 @@ fn local_banner(app: &Tasuke) -> Element<Msg> {
         .map(|ts| format!("Checked {}", app.clock().brief(ts)))
         .unwrap_or_default();
 
+    let title = match mp.local_name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(name) => format!("This computer · {name}"),
+        None => "This computer".to_owned(),
+    };
+
     let mut bar = row![
-        icon(Icon::Laptop).size(14.0).role(Role::Text2),
-        text("This computer").size(12.5).weight(600.0),
+        icon(Icon::Laptop).size(15.0).role(Role::Accent),
+        text(title).size(14.0).weight(650.0),
         tag(&status, status_role),
     ]
     .spacing(8.0)
@@ -119,11 +130,17 @@ fn local_banner(app: &Tasuke) -> Element<Msg> {
         bar = bar.push(text(checked).size(11.5).role(Role::Text3));
     }
 
-    container(bar)
-        .padding([8.0, 12.0])
+    let mut body: Vec<Element<Msg>> = vec![bar.into()];
+    if let Some(tel) = &mp.local_telemetry {
+        body.push(telemetry_section(app, LOCAL_HEALTH_KEY, "local", tel));
+    }
+
+    container(column_of(body).spacing(10.0).width(Fill))
+        .padding([12.0, 14.0])
         .fill(Tone::Chrome)
         .border(Edge::Line)
         .width(Fill)
+        .id("machine-card-local")
         .into()
 }
 
@@ -255,6 +272,25 @@ fn machine_card(app: &Tasuke, m: &MachineEntry) -> Element<Msg> {
                 .spacing(7.0)
                 .align(Align::Center)
                 .into(),
+        );
+    }
+
+    if let Some(tel) = &m.telemetry {
+        body.push(telemetry_section(app, &m.name, &m.name, tel));
+    } else if m.reachable && m.telemetry_unsupported {
+        body.push(
+            row![
+                icon(Icon::Activity).size(12.5).role(Role::Text3),
+                text("Live performance & PC life require a newer tasuke-daemon on this peer.")
+                    .size(11.5)
+                    .role(Role::Text3)
+                    .wrap()
+                    .width(Fill),
+            ]
+            .spacing(7.0)
+            .align(Align::Center)
+            .width(Fill)
+            .into(),
         );
     }
 
@@ -619,4 +655,500 @@ fn picker_row(spec: PickerRowSpec<'_>) -> Element<Msg> {
         Some(msg) => mouse_area(card).on_press(msg).cursor(Cursor::Pointer).id(spec.id).width(Fill).into(),
         None => card.id(spec.id).into(),
     }
+}
+
+// ---------------------------------------------------------------------------
+// Live performance & hardware-life telemetry section
+// ---------------------------------------------------------------------------
+
+#[derive(Hash)]
+struct MeterBarShape {
+    /// Fill fraction in permille (0..=1000).
+    permille: u16,
+    role_code: u8,
+}
+
+fn role_to_code(role: Role) -> u8 {
+    match role {
+        Role::Danger => 3,
+        Role::Warning => 2,
+        Role::Success => 1,
+        _ => 0,
+    }
+}
+
+fn code_to_role(code: u8) -> Role {
+    match code {
+        3 => Role::Danger,
+        2 => Role::Warning,
+        1 => Role::Success,
+        _ => Role::Accent,
+    }
+}
+
+fn meter_role(pct: f32, warn_at: f32, danger_at: f32) -> Role {
+    if pct >= danger_at {
+        Role::Danger
+    } else if pct >= warn_at {
+        Role::Warning
+    } else {
+        Role::Accent
+    }
+}
+
+fn meter_bar(pct: f32, role: Role) -> Element<Msg> {
+    let pm = (pct.clamp(0.0, 100.0) * 10.0).round() as u16;
+    canvas(MeterBarShape { permille: pm, role_code: role_to_code(role) }, |c, r, s, theme| {
+        c.fill_rect(r, theme.chrome());
+        let inner_w = (r.width() - 2.0).max(0.0);
+        if s.permille > 0 && inner_w > 0.0 {
+            let fill_w = (inner_w * f64::from(s.permille) / 1000.0).max(2.0).min(inner_w);
+            c.fill_rect(
+                Rect::new(r.x0 + 1.0, r.y0 + 1.0, r.x0 + 1.0 + fill_w, r.y1 - 1.0),
+                theme.role(code_to_role(s.role_code)),
+            );
+        }
+        let line = theme.line2();
+        c.fill_rect(Rect::new(r.x0, r.y0, r.x1, r.y0 + 1.0), line);
+        c.fill_rect(Rect::new(r.x0, r.y1 - 1.0, r.x1, r.y1), line);
+        c.fill_rect(Rect::new(r.x0, r.y0, r.x0 + 1.0, r.y1), line);
+        c.fill_rect(Rect::new(r.x1 - 1.0, r.y0, r.x1, r.y1), line);
+    })
+    .height(8.0)
+    .width(Fill)
+    .into()
+}
+
+#[derive(Hash)]
+struct SparklineShape {
+    samples: Vec<u8>,
+    role_code: u8,
+}
+
+fn sparkline(samples: Vec<u8>, role: Role) -> Element<Msg> {
+    canvas(SparklineShape { samples, role_code: role_to_code(role) }, |c, r, s, theme| {
+        c.fill_rect(r, theme.chrome());
+        let mid_y = ((r.y0 + r.y1) * 0.5).floor();
+        c.fill_rect(Rect::new(r.x0 + 1.0, mid_y, r.x1 - 1.0, mid_y + 1.0), theme.line().with_alpha(0.45));
+
+        let stroke_color = theme.role(code_to_role(s.role_code));
+        let x0 = r.x0 + 2.0;
+        let x1 = r.x1 - 2.0;
+        let y0 = r.y0 + 2.0;
+        let y1 = r.y1 - 2.0;
+        let plot_w = (x1 - x0).max(1.0);
+        let plot_h = (y1 - y0).max(1.0);
+
+        if s.samples.len() >= 2 {
+            // Right-align early samples in a 12-slot window so the curve scrolls smoothly
+            // in from the right edge as 5 s polls accumulate, filling the box once >= 12.
+            let slots = s.samples.len().max(12);
+            let offset = slots - s.samples.len();
+            let denom = (slots - 1) as f64;
+            let pt = |idx: usize, val: u8| {
+                let x = x0 + ((offset + idx) as f64 / denom) * plot_w;
+                let y = y1 - (f64::from(val.min(100)) / 100.0) * plot_h;
+                (x, y)
+            };
+
+            let mut line = BezPath::new();
+            let mut area = BezPath::new();
+            let (fx, fy) = pt(0, s.samples[0]);
+            line.move_to((fx, fy));
+            area.move_to((fx, y1));
+            area.line_to((fx, fy));
+            let mut last = (fx, fy);
+            for (i, &val) in s.samples.iter().enumerate().skip(1) {
+                let p = pt(i, val);
+                line.line_to(p);
+                area.line_to(p);
+                last = p;
+            }
+            area.line_to((last.0, y1));
+            area.close_path();
+
+            c.fill(&area, stroke_color.with_alpha(0.18));
+            c.stroke(&line, &StrokeStyle::new(1.5), stroke_color);
+            c.fill_rect(Rect::new(last.0 - 1.25, last.1 - 1.25, last.0 + 1.25, last.1 + 1.25), stroke_color);
+        } else if let Some(&val) = s.samples.last() {
+            let y = y1 - (f64::from(val.min(100)) / 100.0) * plot_h;
+            c.fill_rect(Rect::new(x1 - 2.0, y - 1.5, x1 + 0.5, y + 1.5), stroke_color);
+        }
+
+        let border = theme.line2();
+        c.fill_rect(Rect::new(r.x0, r.y0, r.x1, r.y0 + 1.0), border);
+        c.fill_rect(Rect::new(r.x0, r.y1 - 1.0, r.x1, r.y1), border);
+        c.fill_rect(Rect::new(r.x0, r.y0, r.x0 + 1.0, r.y1), border);
+        c.fill_rect(Rect::new(r.x1 - 1.0, r.y0, r.x1, r.y1), border);
+    })
+    .height(16.0)
+    .width(64.0)
+    .into()
+}
+
+fn meter_row(
+    glyph: Icon,
+    label: String,
+    pct: Option<f32>,
+    role: Role,
+    spark: Option<Vec<u8>>,
+    detail: String,
+) -> Element<Msg> {
+    let bar: Element<Msg> = match pct {
+        Some(p) => meter_bar(p, role),
+        None => meter_bar(0.0, Role::Text3),
+    };
+    let spark_slot: Element<Msg> = match spark {
+        Some(samples) if !samples.is_empty() => sparkline(samples, role),
+        _ => container(space(0.0)).width(64.0).height(16.0).into(),
+    };
+    row![
+        icon(glyph).size(12.5).role(Role::Text3),
+        text(label).size(11.5).weight(600.0).role(Role::Text2).width(52.0),
+        container(bar).width(144.0),
+        spark_slot,
+        text(detail)
+            .mono()
+            .tabular()
+            .size(11.5)
+            .role(if matches!(role, Role::Danger | Role::Warning) { role } else { Role::Text2 })
+            .width(Fill),
+    ]
+    .spacing(8.0)
+    .align(Align::Center)
+    .width(Fill)
+    .into()
+}
+
+fn health_role(status: HealthStatus) -> Role {
+    match status {
+        HealthStatus::Healthy => Role::Success,
+        HealthStatus::Warning => Role::Warning,
+        HealthStatus::Failing => Role::Danger,
+        HealthStatus::Unknown => Role::Text3,
+    }
+}
+
+fn cpu_detail(tel: &MachineTelemetry) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(pct) = tel.cpu.usage_percent {
+        parts.push(format!("{pct:.0}%"));
+    } else if tel.cpu.threads > 0 {
+        parts.push(format!("{}T", tel.cpu.threads));
+    }
+    if let Some(c) = tel.cpu.temp_celsius {
+        parts.push(format!("{c:.0} °C"));
+    }
+    if let Some(load) = tel.load_avg {
+        parts.push(format!("load {:.2}", load[0]));
+    }
+    if parts.is_empty() { "—".into() } else { parts.join(" · ") }
+}
+
+fn ram_detail(tel: &MachineTelemetry) -> Option<(f32, String)> {
+    let m = tel.memory.as_ref()?;
+    let pct = m.used_percent();
+    let mut s = format!("{} / {}", format_ram_bytes(m.used_bytes), format_ram_bytes(m.total_bytes));
+    if m.swap_used_bytes > 0 {
+        s.push_str(&format!(" · swap {}", format_ram_bytes(m.swap_used_bytes)));
+    }
+    Some((pct, s))
+}
+
+fn gpu_row(g: &GpuTelemetry, spark: Option<Vec<u8>>) -> Element<Msg> {
+    let pct = g.vram_used_percent().or(g.busy_percent);
+    let role = pct.map_or(Role::Accent, |p| meter_role(p, 85.0, 95.0));
+    let mut parts: Vec<String> = vec![g.name.clone()];
+    if let Some(busy) = g.busy_percent {
+        parts.push(format!("{busy:.0}%"));
+    }
+    if let (Some(used), Some(total)) = (g.vram_used_bytes, g.vram_total_bytes) {
+        parts.push(format!("{} / {}", format_ram_bytes(used), format_ram_bytes(total)));
+    }
+    if let Some(c) = g.temp_celsius {
+        parts.push(format!("{c:.0} °C"));
+    }
+    if let Some(w) = g.power_watts {
+        parts.push(format!("{w:.0} W"));
+    }
+    meter_row(Icon::Gauge, "GPU".into(), pct, role, spark, parts.join(" · "))
+}
+
+fn disk_row(d: &DiskSpace) -> Element<Msg> {
+    let pct = d.used_percent();
+    let role = meter_role(pct, 85.0, 95.0);
+    let label = if d.mount.len() <= 10 {
+        d.mount.clone()
+    } else {
+        d.mount.rsplit('/').next().filter(|s| !s.is_empty()).unwrap_or(&d.mount).to_owned()
+    };
+    let detail = format!(
+        "{} / {} · {} free",
+        format_storage_bytes(d.used_bytes),
+        format_storage_bytes(d.total_bytes),
+        format_storage_bytes(d.available_bytes),
+    );
+    meter_row(Icon::HardDrive, label, Some(pct), role, None, detail)
+}
+
+fn drive_summary_pill(d: &DriveHealth) -> Element<Msg> {
+    let mut bits: Vec<String> = vec![d.kind.label().to_owned()];
+    if let Some(left) = d.life_remaining_percent() {
+        bits.push(format!("{left}% life"));
+    } else {
+        bits.push(d.status.label().to_owned());
+    }
+    if let Some(tbw) = d.data_written_bytes.filter(|&b| b > 0) {
+        bits.push(format!("{} TBW", format_storage_bytes(tbw)));
+    }
+    if let Some(h) = d.power_on_hours {
+        bits.push(format_power_on_hours(h));
+    }
+    if let Some(c) = d.temp_celsius {
+        bits.push(format!("{c:.0} °C"));
+    }
+    if let Some(bad) = d.bad_sectors.filter(|&b| b > 0) {
+        bits.push(format!("{bad} bad sectors"));
+    }
+    tag(&bits.join(" · "), health_role(d.status))
+}
+
+fn battery_summary_pill(b: &BatteryHealth) -> Element<Msg> {
+    let mut bits: Vec<String> = Vec::new();
+    if let Some(h) = b.health_percent {
+        bits.push(format!("Battery {h:.0}% health"));
+    } else {
+        bits.push("Battery".into());
+    }
+    if let Some(cycles) = b.cycle_count {
+        bits.push(format!("{cycles} cycles"));
+    }
+    if let Some(chg) = b.charge_percent {
+        bits.push(format!("{chg}%"));
+    }
+    let role = if b.degraded() { Role::Warning } else { Role::Success };
+    tag(&bits.join(" · "), role)
+}
+
+fn drive_detail_row(d: &DriveHealth) -> Element<Msg> {
+    let mut head_bits = vec![d.model.clone()];
+    if let Some(dev) = &d.device {
+        head_bits.push(format!("/dev/{dev}"));
+    }
+    if d.size_bytes > 0 {
+        head_bits.push(format_storage_bytes(d.size_bytes));
+    }
+    let head = row![
+        icon(Icon::HardDrive).size(12.5).role(health_role(d.status)),
+        text(head_bits.join(" · ")).size(11.5).weight(600.0).width(Fill),
+        tag(d.status.label(), health_role(d.status)),
+    ]
+    .spacing(6.0)
+    .align(Align::Center)
+    .width(Fill);
+
+    let mut facts: Vec<String> = Vec::new();
+    if let (Some(used), Some(left)) = (d.life_used_percent, d.life_remaining_percent()) {
+        facts.push(format!("{left}% life remaining ({used}% used)"));
+    }
+    if let Some(spare) = d.available_spare_percent {
+        facts.push(format!("{spare}% spare blocks"));
+    }
+    if let Some(w) = d.data_written_bytes {
+        facts.push(format!("{} written", format_storage_bytes(w)));
+    }
+    if let Some(r) = d.data_read_bytes {
+        facts.push(format!("{} read", format_storage_bytes(r)));
+    }
+    if let Some(h) = d.power_on_hours {
+        facts.push(format!("{h} h ({})", format_power_on_hours(h)));
+    }
+    if let Some(cycles) = d.power_cycles {
+        facts.push(format!("{cycles} power cycles"));
+    }
+    if let Some(unsafe_off) = d.unsafe_shutdowns {
+        facts.push(format!("{unsafe_off} unsafe shutdowns"));
+    }
+    if let Some(errs) = d.media_errors {
+        facts.push(format!("{errs} media errors"));
+    }
+    if let Some(bad) = d.bad_sectors {
+        facts.push(format!("{bad} bad sectors"));
+    }
+    if let Some(c) = d.temp_celsius {
+        facts.push(format!("{c:.0} °C"));
+    }
+    if let Some(st) = &d.selftest_status {
+        facts.push(format!("self-test: {st}"));
+    }
+
+    let mut lines: Vec<Element<Msg>> = vec![head.into()];
+    if !facts.is_empty() {
+        lines.push(text(facts.join(" · ")).mono().size(11.0).role(Role::Text2).wrap().line_height(1.4).into());
+    }
+    for w in &d.warnings {
+        lines.push(
+            row![
+                icon(Icon::TriangleAlert).size(12.0).role(Role::Danger),
+                text(format!("SMART warning: {w}")).size(11.0).role(Role::Danger).wrap().width(Fill),
+            ]
+            .spacing(5.0)
+            .align(Align::Center)
+            .width(Fill)
+            .into(),
+        );
+    }
+
+    container(column_of(lines).spacing(4.0).width(Fill))
+        .padding([7.0, 9.0])
+        .fill(Tone::Chrome)
+        .border(Edge::Line)
+        .width(Fill)
+        .into()
+}
+
+fn battery_detail_row(b: &BatteryHealth) -> Element<Msg> {
+    let title = match &b.model {
+        Some(m) => format!("Battery ({}) · {m}", b.name),
+        None => format!("Battery ({})", b.name),
+    };
+    let mut facts: Vec<String> = Vec::new();
+    if let Some(h) = b.health_percent {
+        facts.push(format!("max capacity {h:.0}%"));
+    }
+    if let Some(c) = b.cycle_count {
+        facts.push(format!("{c} charge cycles"));
+    }
+    if let Some(chg) = b.charge_percent {
+        facts.push(format!("{chg}% ({})", b.status));
+    } else if !b.status.is_empty() {
+        facts.push(b.status.clone());
+    }
+    if let Some(w) = b.power_watts {
+        facts.push(format!("{w:.1} W"));
+    }
+    let role = if b.degraded() { Role::Warning } else { Role::Success };
+    let badge = if b.degraded() { "Worth replacing (<80%)" } else { "Healthy" };
+
+    let head = row![
+        icon(Icon::Zap).size(12.5).role(role),
+        text(title).size(11.5).weight(600.0).width(Fill),
+        tag(badge, role),
+    ]
+    .spacing(6.0)
+    .align(Align::Center)
+    .width(Fill);
+
+    container(
+        column![
+            head,
+            text(facts.join(" · ")).mono().size(11.0).role(Role::Text2).wrap().line_height(1.4),
+        ]
+        .spacing(4.0)
+        .width(Fill),
+    )
+    .padding([7.0, 9.0])
+    .fill(Tone::Chrome)
+    .border(Edge::Line)
+    .width(Fill)
+    .into()
+}
+
+fn telemetry_section(app: &Tasuke, key: &str, slug: &str, tel: &MachineTelemetry) -> Element<Msg> {
+    let hist = app.machines.history_for(key);
+    let cpu_spark = hist
+        .map(|h| h.cpu.iter().copied().collect::<Vec<_>>())
+        .filter(|v| !v.is_empty())
+        .or_else(|| tel.cpu.usage_percent.map(|p| vec![p.clamp(0.0, 100.0).round() as u8]));
+    let ram_spark = hist
+        .map(|h| h.ram.iter().copied().collect::<Vec<_>>())
+        .filter(|v| !v.is_empty())
+        .or_else(|| tel.memory.as_ref().map(|m| vec![m.used_percent().clamp(0.0, 100.0).round() as u8]));
+    let gpu_spark = hist
+        .map(|h| h.gpu.iter().copied().collect::<Vec<_>>())
+        .filter(|v| !v.is_empty());
+
+    let mut rows: Vec<Element<Msg>> = Vec::new();
+
+    let cpu_role = tel.cpu.usage_percent.map_or(Role::Accent, |p| meter_role(p, 80.0, 95.0));
+    rows.push(meter_row(Icon::Cpu, "CPU".into(), tel.cpu.usage_percent, cpu_role, cpu_spark, cpu_detail(tel)));
+
+    if let Some((pct, detail)) = ram_detail(tel) {
+        rows.push(meter_row(
+            Icon::MemoryStick,
+            "RAM".into(),
+            Some(pct),
+            meter_role(pct, 85.0, 95.0),
+            ram_spark,
+            detail,
+        ));
+    }
+
+    for (idx, g) in tel.gpus.iter().take(2).enumerate() {
+        let spark = if idx == 0 {
+            gpu_spark
+                .clone()
+                .or_else(|| g.vram_used_percent().or(g.busy_percent).map(|p| vec![p.clamp(0.0, 100.0).round() as u8]))
+        } else {
+            None
+        };
+        rows.push(gpu_row(g, spark));
+    }
+
+    for d in tel.disks.iter().take(3) {
+        rows.push(disk_row(d));
+    }
+
+    let has_health_details = !tel.drives.is_empty() || tel.battery.is_some();
+    if has_health_details || tel.uptime_secs.is_some() {
+        rows.push(divider().edge(Edge::Line).into());
+        let mut pills: Vec<Element<Msg>> = Vec::new();
+        for d in &tel.drives {
+            pills.push(drive_summary_pill(d));
+        }
+        if let Some(b) = &tel.battery {
+            pills.push(battery_summary_pill(b));
+        }
+        pills.push(spacer().into());
+        if let Some(up) = tel.uptime_secs {
+            pills.push(
+                row![
+                    icon(Icon::Clock).size(11.5).role(Role::Text3),
+                    text(format!("up {}", format_uptime(up))).mono().size(11.0).role(Role::Text3),
+                ]
+                .spacing(4.0)
+                .align(Align::Center)
+                .into(),
+            );
+        }
+        let expanded = app.machines.expanded_health.contains(&key.to_ascii_lowercase());
+        if has_health_details {
+            let toggle_btn = button(if expanded { "Hide life" } else { "PC life" })
+                .icon(if expanded { Icon::ChevronDown } else { Icon::ChevronRight })
+                .plain()
+                .compact()
+                .on_press(Msg::MachinesToggleHealth(key.to_owned()))
+                .id(format!("machine-health-toggle-{slug}"));
+            pills.push(toggle_btn.into());
+        }
+        rows.push(row_of(pills).spacing(6.0).align(Align::Center).width(Fill).into());
+
+        if expanded {
+            let mut details: Vec<Element<Msg>> = Vec::new();
+            for d in &tel.drives {
+                details.push(drive_detail_row(d));
+            }
+            if let Some(b) = &tel.battery {
+                details.push(battery_detail_row(b));
+            }
+            rows.push(column_of(details).spacing(6.0).width(Fill).into());
+        }
+    }
+
+    container(column_of(rows).spacing(7.0).width(Fill))
+        .padding([10.0, 12.0])
+        .fill(Tone::Sunk)
+        .border(Edge::Line)
+        .width(Fill)
+        .into()
 }

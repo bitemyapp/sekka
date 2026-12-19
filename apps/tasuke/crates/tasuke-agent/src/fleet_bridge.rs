@@ -93,10 +93,31 @@ pub struct FleetSessionDetail {
     pub transcript_summary: String,
 }
 
+/// Live performance and hardware-life telemetry reading for one machine (local or peer).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct FleetTelemetryEntry {
+    pub name: String,
+    pub is_local: bool,
+    pub reachable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub telemetry: Option<tasuke_models::MachineTelemetry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
 /// Bridge allowing a local turn to discover peers, run sandboxed single tools,
 /// and dispatch autonomous turns onto peer daemons.
 pub trait FleetBridge: Send + Sync + std::fmt::Debug {
     fn list_machines(&self) -> Result<Vec<FleetMachineSummary>, String>;
+
+    fn machine_telemetry(
+        &self,
+        machine: Option<&str>,
+        refresh: bool,
+    ) -> Result<Vec<FleetTelemetryEntry>, String> {
+        let _ = (machine, refresh);
+        Err("Machine telemetry is not available in this bridge.".into())
+    }
 
     fn resolve_shared_model_base_url(&self, machine: &str) -> Result<String, String> {
         Err(format!("Peer model routing is not available for {machine:?}."))

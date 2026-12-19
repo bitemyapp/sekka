@@ -19,6 +19,7 @@ pub mod protocol;
 pub mod remote;
 pub mod server;
 mod stream;
+pub mod telemetry;
 pub mod tts;
 pub mod voice;
 

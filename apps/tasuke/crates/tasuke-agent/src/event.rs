@@ -329,6 +329,15 @@ pub enum ToolCall {
     },
     /// Discover peer Sekka machines and their capabilities.
     ListMachines,
+    /// Inspect live performance (CPU, RAM, GPU, disk space) and hardware life
+    /// (NVMe/SATA SMART wear, TBW, power-on hours, battery health) across this
+    /// computer and peer machines.
+    MachineTelemetry {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        machine: Option<String>,
+        #[serde(default)]
+        refresh: bool,
+    },
     /// Execute a sandboxed shell command on another machine's daemon.
     MachineRun {
         machine: String,
@@ -459,6 +468,7 @@ impl ToolCall {
             ToolCall::McpApproval { .. } => "mcp_approval",
             ToolCall::AcpTool { .. } => "acp_tool",
             ToolCall::ListMachines => "list_machines",
+            ToolCall::MachineTelemetry { .. } => "machine_telemetry",
             ToolCall::MachineRun { .. } => "machine_run",
             ToolCall::MachineReadFile { .. } => "machine_read_file",
             ToolCall::MachineWriteFile { .. } => "machine_write_file",
@@ -544,6 +554,8 @@ impl ToolCall {
                 }
             }
             ToolCall::ListMachines => "List fleet machines".into(),
+            ToolCall::MachineTelemetry { machine: None, .. } => "Check performance and PC life across all machines".into(),
+            ToolCall::MachineTelemetry { machine: Some(m), .. } => format!("[{m}] Check performance and PC life"),
             ToolCall::MachineRun { machine, command, .. } => format!("[{machine}] Run {}", first_line(command)),
             ToolCall::MachineReadFile { machine, path, .. } => format!("[{machine}] Read {}", first_line(path)),
             ToolCall::MachineWriteFile { machine, path, .. } => format!("[{machine}] Write {}", first_line(path)),

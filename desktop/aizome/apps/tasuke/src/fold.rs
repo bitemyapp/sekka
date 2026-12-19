@@ -57,6 +57,7 @@ fn tool_category(t: &Tool) -> WorkCategory {
             | "list_windows"
             | "ui_elements"
             | "list_machines"
+            | "machine_telemetry"
             | "machine_session"
             | "list_agents"
             | "system_usage"
