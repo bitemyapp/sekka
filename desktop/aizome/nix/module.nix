@@ -195,7 +195,12 @@ let
     NIXOS_OZONE_WL = "1";
     MOZ_ENABLE_WAYLAND = "1";
     QT_QPA_PLATFORM = "wayland;xcb";
-    QT_QPA_PLATFORMTHEME = "gtk3";
+    # Qt 5 and Qt 6 apps open and save files and folders through the
+    # FileChooser portal (aizome-portal, Hako's chooser) without loading
+    # GTK 3's platform theme or its direct GtkFileChooserDialog. Qt 6 apps
+    # also follow Aizome's Night/Day color scheme through the Settings
+    # portal (Qt 5's xdgdesktopportal plugin does not read Settings).
+    QT_QPA_PLATFORMTHEME = "xdgdesktopportal";
     # GTK 3 apps and Firefox open and save through the portal, so in
     # Aizome's own chooser (Chromium, Electron apps and sandboxed apps
     # always ask the portal).
@@ -1015,6 +1020,16 @@ in
       ];
       configPackages = [ cfg.package ];
     };
+    # Expose GTK 3 and desktop GSettings schemas in XDG_DATA_DIRS so any
+    # program that opens a direct GTK 3 file chooser or reads GSettings
+    # without wrapGAppsHook (for example under an explicit
+    # QT_QPA_PLATFORMTHEME=gtk3 override or third-party GTK 3 binaries)
+    # finds org.gtk.Settings.FileChooser instead of aborting in GIO.
+    # Both packages are already in xdg-desktop-portal-gtk's closure.
+    environment.sessionVariables.XDG_DATA_DIRS = lib.mkAfter [
+      "${pkgs.gtk3}/share/gsettings-schemas/${pkgs.gtk3.name}"
+      "${pkgs.gsettings-desktop-schemas}/share/gsettings-schemas/${pkgs.gsettings-desktop-schemas.name}"
+    ];
     # Terminal applications open in Hotaru, Aizome's terminal, in Aizome
     # sessions. foot stays installed, as a choice in Settei's Default Apps
     # and the fallback; a person's own xdg-terminals.list comes first.
@@ -1132,7 +1147,7 @@ in
     };
     security.rtkit.enable = lib.mkDefault true;
 
-    # GTK and Qt applications follow Aizome's Night in its sessions: the
+    # GTK and Qt 6 applications follow Aizome's Night in its sessions: the
     # `aizome` dconf profile (selected by DCONF_PROFILE above) holds the
     # defaults; the user's own settings still win.
     programs.dconf.enable = true;

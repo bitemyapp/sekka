@@ -191,6 +191,10 @@ let
       # worker, the worker killed and replaced (vm-shiori-test.nix).
       shiori = import ./vm-shiori-test.nix { inherit pkgs self; };
       file-panel-multiple = import ./vm-file-panel-multiple-test.nix { inherit pkgs self; };
+      # Qt 6 file and folder dialogs open Hako's portal chooser, and an
+      # explicit QT_QPA_PLATFORMTHEME=gtk3 override keeps GSettings schemas
+      # instead of aborting in GIO (vm-qt-file-chooser-test.nix).
+      qt-file-chooser = import ./vm-qt-file-chooser-test.nix { inherit pkgs self; };
       terminal-shortcuts = import ./vm-terminal-shortcuts-test.nix { inherit pkgs self; };
       shashin-wallpaper = import ./vm-shashin-wallpaper-test.nix { inherit pkgs self; };
       # Utsushi playing a video opened as the desktop opens one, and a song
