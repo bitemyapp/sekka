@@ -844,6 +844,32 @@ root and NixOS checks still apply. `nix build .#checks.x86_64-linux.genkan-live-
 exercises this guard against real ISO, tmpfs and squashfs mounts in disposable
 VMs, including unrelated media and installed-root refusals.
 
+The boot menus are the ones Nixpkgs generates for an installation image (GRUB
+under UEFI, isolinux under BIOS), which has no options for their text.
+`nix/iso-boot-menu.nix` rewrites them as the image is made, in the ISO's tree
+and in the EFI partition image inside it (GRUB reads the first from optical
+media and the second from a USB drive):
+
+- **Memtest86+** under UEFI is chain-loaded as the EFI program it is. Nixpkgs
+  writes the entry with GRUB's `linux` command, and GRUB 2.14 hands an x86
+  image whose PE header says image version 0 (Memtest86+ 9.00's does) to its
+  older loader, which enters it without its EFI stub. Under OVMF that ended
+  in a page fault. The BIOS entry was not affected.
+- **Rotate framebuffer** is removed. Its entries pass `fbcon=rotate:`, which
+  turns the kernel's text console and nothing in the Aizome session.
+- **Disable display-manager** masks `display-manager.service`.
+  `modules/live-text-console.nix` makes that name the one `graphical.target`
+  asks for on the live media, where greetd otherwise answers to it only as an
+  alias, and starts a text login on the first console when the parameter is
+  there. `nix build .#checks.x86_64-linux.live-text-console` boots a system
+  both ways.
+
+Each rewrite fails the image's build when the text it replaces is gone, so a
+Nixpkgs that words its menu differently is noticed then.
+`nix build .#iso-checks.boot-menu` reads both menus back out of the built
+image. Neither check boots the image: the entries themselves are tried in a
+VM during qualification.
+
 Tatami supplies mpv with system defaults that decode on the GPU where mpv's
 whitelist finds a decoder (`hwdec=auto-safe`: NVDEC, then VA-API) and in
 software elsewhere, prefer OpenGL and permit its software renderer, so recorded
@@ -3773,8 +3799,8 @@ GitHub limits individual release assets to 2 GiB. `scripts/prepare-release.py` k
 `.github/workflows/iso.yml` builds `.#iso` on the builder, from `main`, and
 runs the ISO's own checks, `legacyPackages.x86_64-linux.iso-checks`: every
 prebuilt desktop system and path list on the media against Genkan's desktop
-inventory, store integrity, copy-to-RAM and its initrd, and the offline
-application cache. Only its **Run workflow** button (Actions, "Build and check
+inventory, store integrity, copy-to-RAM and its initrd, the offline
+application cache, and the boot menus. Only its **Run workflow** button (Actions, "Build and check
 Sekka's ISO") starts it:
 
 ```sh
