@@ -512,7 +512,7 @@ mod tests {
         let limits_res = Response::ok(ResponseData::Limits {
             store: RateLimitStore::default(),
             outcomes: vec![ProviderProbeOutcome {
-                provider: CloudProvider::Google,
+                provider: Some(CloudProvider::Google),
                 source: "Antigravity CLI".into(),
                 state: tasuke_models::ProbeState::Cached,
             }],

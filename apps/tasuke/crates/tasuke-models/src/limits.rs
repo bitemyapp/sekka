@@ -6,8 +6,10 @@
 //!   - OpenAI Responses API HTTP response headers (`x-ratelimit-*`, `retry-after`)
 //!   - Unmodified Claude Code CLI `rate_limit_event` stdout frames
 //! - Cached on-demand official CLI probes (see [`crate::limits_probe`]):
+//!   - Official Claude Code CLI `claude -p ...` `get_usage` control request
 //!   - Official Antigravity CLI `agy usage --json`
 //!   - Official Codex CLI `codex app-server` JSON-RPC `account/rateLimits/read`
+//!   - Official OpenCode CLI `opencode api` + `opencode stats` for OpenCode Go
 //!
 //! Never reads vendor credential files or calls private undocumented endpoints.
 //! Snapshots are keyed by `(provider, auth_kind, account_key)` so API keys and
@@ -200,11 +202,86 @@ fn window_sort_rank(id: &str) -> u8 {
     }
 }
 
-/// On-disk store of passively observed rate-limit snapshots (`limits.json`).
+/// Rate-limit / quota status for an external CLI subscription that is not one of
+/// Tasuke's built-in [`CloudProvider`] backends (for example **OpenCode Go**).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ExternalLimitSnapshot {
+    /// Stable provider slug (`"opencode-go"`).
+    pub id: String,
+    /// Display name (`"OpenCode Go"`).
+    pub name: String,
+    /// Short telemetry origin label (`"OpenCode CLI"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    /// Account / connection label (e.g. `"OAuth · Default"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_label: Option<String>,
+    /// Plan / activation badge (e.g. `"Enabled"`, `"Go"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<String>,
+    /// Chat models available under this subscription.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub models: Vec<String>,
+    /// Rolling quota windows when reported by the CLI.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub windows: Vec<RateLimitWindow>,
+    /// Optional local CLI usage summary (e.g. `"Last 7d: 14 prompts · 420k tokens"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_summary: Option<String>,
+    /// Honest account-level footnote (e.g. rolling quota rules / console note).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    /// Official web console URL for live quota bars and plan management.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manage_url: Option<String>,
+    /// Unix epoch seconds when last updated.
+    pub observed_at: u64,
+}
+
+impl ExternalLimitSnapshot {
+    pub fn merge_from(&mut self, incoming: ExternalLimitSnapshot) {
+        self.name = incoming.name;
+        if incoming.source.is_some() {
+            self.source = incoming.source;
+        }
+        if incoming.account_label.is_some() {
+            self.account_label = incoming.account_label;
+        }
+        if incoming.plan.is_some() {
+            self.plan = incoming.plan;
+        }
+        if !incoming.models.is_empty() {
+            self.models = incoming.models;
+        }
+        if incoming.local_summary.is_some() {
+            self.local_summary = incoming.local_summary;
+        }
+        if incoming.note.is_some() {
+            self.note = incoming.note;
+        }
+        if incoming.manage_url.is_some() {
+            self.manage_url = incoming.manage_url;
+        }
+        self.observed_at = self.observed_at.max(incoming.observed_at);
+        for w in incoming.windows {
+            if let Some(existing) = self.windows.iter_mut().find(|e| e.id == w.id) {
+                *existing = w;
+            } else {
+                self.windows.push(w);
+            }
+        }
+        self.windows.sort_by_key(|w| (window_sort_rank(&w.id), w.id.clone()));
+    }
+}
+
+/// On-disk store of passively observed and probed rate-limit snapshots (`limits.json`).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct RateLimitStore {
     #[serde(default)]
     pub snapshots: Vec<RateLimitSnapshot>,
+    /// External CLI subscriptions / harnesses (e.g. OpenCode Go).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub external: Vec<ExternalLimitSnapshot>,
 }
 
 impl RateLimitStore {
@@ -225,6 +302,18 @@ impl RateLimitStore {
         let mut snap = incoming;
         snap.windows.sort_by_key(|w| (window_sort_rank(&w.id), w.id.clone()));
         self.snapshots.push(snap.clone());
+        snap
+    }
+
+    /// Merge an external CLI subscription snapshot into this in-memory store.
+    pub fn upsert_external(&mut self, incoming: ExternalLimitSnapshot) -> ExternalLimitSnapshot {
+        if let Some(existing) = self.external.iter_mut().find(|e| e.id == incoming.id) {
+            existing.merge_from(incoming);
+            return existing.clone();
+        }
+        let mut snap = incoming;
+        snap.windows.sort_by_key(|w| (window_sort_rank(&w.id), w.id.clone()));
+        self.external.push(snap.clone());
         snap
     }
 
@@ -839,6 +928,446 @@ fn format_credit_balance(raw: &str) -> Option<String> {
     Some(out.chars().rev().collect())
 }
 
+/// Parse the official Claude Code CLI `get_usage` control response (plus optional
+/// `initialize` control response for account/model context) into a [`RateLimitSnapshot`].
+///
+/// Percentage fields in Claude Code's `get_usage` payload are reported on a `0..=100`
+/// scale (`percent`, `percent_precise`, `utilization`, `utilization_precise`).
+pub fn parse_claude_usage_json(resp: &Value, init: Option<&Value>, now_secs: u64) -> Option<RateLimitSnapshot> {
+    let root = resp.pointer("/response/response").unwrap_or(resp);
+    let rl = root.get("rate_limits")?;
+    if root.get("rate_limits_available").and_then(Value::as_bool) == Some(false) {
+        return None;
+    }
+
+    // Account metadata & primary model list from optional `initialize` payload.
+    let init_root = init.map(|v| v.pointer("/response/response").unwrap_or(v));
+    let sub_raw = root
+        .get("subscription_type")
+        .and_then(Value::as_str)
+        .or_else(|| init_root.and_then(|r| r.pointer("/account/subscriptionType").and_then(Value::as_str)))
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let email = init_root
+        .and_then(|r| r.pointer("/account/email").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let plan = sub_raw.map(|s| {
+        let low = s.to_ascii_lowercase();
+        if let Some(rest) = low.strip_prefix("claude ") {
+            capitalize_first(rest)
+        } else {
+            capitalize_first(&low)
+        }
+    });
+    let account_label = match (plan.as_deref(), email) {
+        (Some(p), Some(e)) => Some(format!("Claude {p} · {e}")),
+        (Some(p), None) => Some(format!("Claude {p}")),
+        (None, Some(e)) => Some(e.to_owned()),
+        (None, None) => Some("Claude subscription".into()),
+    };
+
+    let init_models: Vec<String> = init_root
+        .and_then(|r| r.get("models").and_then(Value::as_array))
+        .map(|arr| {
+            let mut names = Vec::new();
+            for m in arr {
+                if m.get("value").and_then(Value::as_str) == Some("default")
+                    || m.get("overflow").and_then(Value::as_bool) == Some(true)
+                {
+                    continue;
+                }
+                if let Some(dn) = m.get("displayName").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+                    let clean = dn.strip_suffix(" (recommended)").unwrap_or(dn).trim();
+                    let label = if clean.to_ascii_lowercase().starts_with("claude") {
+                        clean.to_owned()
+                    } else {
+                        format!("Claude {clean}")
+                    };
+                    if !names.contains(&label) {
+                        names.push(label);
+                    }
+                }
+            }
+            names
+        })
+        .unwrap_or_default();
+    let models_detail = (!init_models.is_empty()).then(|| format!("Models: {}", init_models.join(", ")));
+
+    // 7-day surface breakdown (e.g. "Share: Claude Code 99% · Chats 1%").
+    let weekly_breakdown = rl
+        .pointer("/seven_day_breakdown/rows")
+        .and_then(Value::as_array)
+        .and_then(|rows| {
+            let parts: Vec<String> = rows
+                .iter()
+                .filter_map(|r| {
+                    let pct = r.get("percent").and_then(Value::as_u64)?;
+                    if pct == 0 {
+                        return None;
+                    }
+                    let name = r.get("display_name").and_then(Value::as_str)?.trim();
+                    (!name.is_empty()).then(|| format!("{name} {pct}%"))
+                })
+                .collect();
+            (!parts.is_empty()).then(|| format!("Usage share: {}", parts.join(" · ")))
+        });
+
+    let scoped_shares: Vec<(usize, u64, u64)> = rl
+        .get("weekly_scoped_shares")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|s| {
+                    Some((
+                        s.get("limit_index").and_then(Value::as_u64)? as usize,
+                        s.get("used_percent_of_weekly").and_then(Value::as_u64)?,
+                        s.get("allowance_percent_of_weekly").and_then(Value::as_u64)?,
+                    ))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mut windows: Vec<RateLimitWindow> = Vec::new();
+
+    if let Some(limits_arr) = rl.get("limits").and_then(Value::as_array) {
+        for (idx, item) in limits_arr.iter().enumerate() {
+            let kind = item.get("kind").and_then(Value::as_str).unwrap_or("");
+            let pct_raw = item
+                .get("percent_precise")
+                .or_else(|| item.get("percent"))
+                .and_then(Value::as_f64);
+            let Some(pct_raw) = pct_raw else { continue };
+            let utilization = ((pct_raw / 100.0) as f32).clamp(0.0, 1.0);
+            let resets_at = item.get("resets_at").and_then(parse_json_epoch_secs);
+            let status = parse_claude_severity(item.get("severity").and_then(Value::as_str), utilization);
+
+            let (id, label, detail) = match kind {
+                "session" => ("five_hour".to_owned(), "5-hour".to_owned(), models_detail.clone()),
+                "weekly_all" => ("seven_day".to_owned(), "Weekly".to_owned(), weekly_breakdown.clone()),
+                "weekly_scoped" => {
+                    let scope_name = item
+                        .pointer("/scope/model/display_name")
+                        .or_else(|| item.pointer("/scope/surface/display_name"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("Scoped");
+                    let scope_key = item
+                        .get("scope_key")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|s| s.to_ascii_lowercase())
+                        .unwrap_or_else(|| scope_name.to_ascii_lowercase());
+                    let detail = scoped_shares
+                        .iter()
+                        .find(|(li, _, _)| *li == idx)
+                        .map(|(_, used_w, allow_w)| format!("Model pool · {used_w}% of {allow_w}% weekly allowance"));
+                    (format!("seven_day_{scope_key}"), format!("{scope_name} · Weekly"), detail)
+                }
+                _ => continue,
+            };
+
+            if let Some(existing) = windows.iter_mut().find(|w| w.id == id) {
+                *existing = RateLimitWindow {
+                    id,
+                    label,
+                    utilization,
+                    remaining: None,
+                    limit: None,
+                    resets_at,
+                    status,
+                    is_using_overage: false,
+                    detail,
+                };
+            } else {
+                windows.push(RateLimitWindow {
+                    id,
+                    label,
+                    utilization,
+                    remaining: None,
+                    limit: None,
+                    resets_at,
+                    status,
+                    is_using_overage: false,
+                    detail,
+                });
+            }
+        }
+    }
+
+    // Fallback when `limits` array is absent: read legacy `five_hour`, `seven_day`, and `model_scoped`.
+    if windows.is_empty() {
+        for (field, id, label, detail) in [
+            ("five_hour", "five_hour", "5-hour", models_detail.clone()),
+            ("seven_day", "seven_day", "Weekly", weekly_breakdown.clone()),
+            ("seven_day_opus", "seven_day_opus", "Opus · Weekly", None),
+            ("seven_day_sonnet", "seven_day_sonnet", "Sonnet · Weekly", None),
+        ] {
+            if let Some(obj) = rl.get(field).and_then(Value::as_object)
+                && let Some(pct_raw) = obj
+                    .get("utilization_precise")
+                    .or_else(|| obj.get("utilization"))
+                    .and_then(Value::as_f64)
+            {
+                let utilization = ((pct_raw / 100.0) as f32).clamp(0.0, 1.0);
+                let resets_at = obj.get("resets_at").and_then(parse_json_epoch_secs);
+                let status = parse_claude_severity(None, utilization);
+                windows.push(RateLimitWindow {
+                    id: id.to_owned(),
+                    label: label.to_owned(),
+                    utilization,
+                    remaining: None,
+                    limit: None,
+                    resets_at,
+                    status,
+                    is_using_overage: false,
+                    detail,
+                });
+            }
+        }
+        if let Some(ms) = rl.get("model_scoped").and_then(Value::as_array) {
+            for item in ms {
+                let Some(name) = item.get("display_name").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
+                    continue;
+                };
+                let Some(pct_raw) = item
+                    .get("utilization_precise")
+                    .or_else(|| item.get("utilization"))
+                    .and_then(Value::as_f64)
+                else {
+                    continue;
+                };
+                let utilization = ((pct_raw / 100.0) as f32).clamp(0.0, 1.0);
+                let resets_at = item.get("resets_at").and_then(parse_json_epoch_secs);
+                let id = format!("seven_day_{}", name.to_ascii_lowercase());
+                if !windows.iter().any(|w| w.id == id) {
+                    windows.push(RateLimitWindow {
+                        id,
+                        label: format!("{name} · Weekly"),
+                        utilization,
+                        remaining: None,
+                        limit: None,
+                        resets_at,
+                        status: parse_claude_severity(None, utilization),
+                        is_using_overage: false,
+                        detail: None,
+                    });
+                }
+            }
+        }
+    }
+
+    if windows.is_empty() {
+        return None;
+    }
+
+    let mut note_parts: Vec<String> = Vec::new();
+    if let Some(extra) = rl.get("extra_usage").and_then(Value::as_object) {
+        let enabled = extra.get("is_enabled").and_then(Value::as_bool).unwrap_or(false);
+        if enabled {
+            if let Some(pct) = extra.get("utilization").and_then(Value::as_f64) {
+                let util = ((pct / 100.0) as f32).clamp(0.0, 1.0);
+                windows.push(RateLimitWindow {
+                    id: "overage".into(),
+                    label: "Extra Usage".into(),
+                    utilization: util,
+                    remaining: None,
+                    limit: None,
+                    resets_at: None,
+                    status: parse_claude_severity(None, util),
+                    is_using_overage: util > 0.0,
+                    detail: None,
+                });
+            } else {
+                note_parts.push("Extra Usage enabled".into());
+            }
+        } else {
+            note_parts.push("Extra Usage off".into());
+        }
+    }
+
+    windows.sort_by_key(|w| (window_sort_rank(&w.id), w.id.clone()));
+    Some(RateLimitSnapshot {
+        provider: CloudProvider::Anthropic,
+        auth_kind: LimitAuthKind::ClaudeCli,
+        account_key: "claude-cli".into(),
+        account_label,
+        source: Some("Claude Code".into()),
+        plan,
+        note: (!note_parts.is_empty()).then(|| note_parts.join(" · ")),
+        windows,
+        observed_at: now_secs,
+    })
+}
+
+fn parse_claude_severity(severity: Option<&str>, utilization: f32) -> LimitStatus {
+    match severity.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("critical" | "rejected" | "blocked") => LimitStatus::Rejected,
+        Some("warning" | "allowed_warning") => LimitStatus::Warning,
+        _ if utilization >= 1.0 => LimitStatus::Rejected,
+        _ if utilization >= 0.75 => LimitStatus::Warning,
+        _ => LimitStatus::Allowed,
+    }
+}
+
+fn capitalize_first(s: &str) -> String {
+    let mut chars = s.trim().chars();
+    match chars.next() {
+        Some(first) => format!("{}{}", first.to_ascii_uppercase(), chars.as_str()),
+        None => String::new(),
+    }
+}
+
+/// Official OpenCode Console URL for viewing live OpenCode Go rolling usage meters.
+pub const OPENCODE_CONSOLE_URL: &str = "https://opencode.ai/console";
+
+/// Parse official `opencode api` (`GET /api/provider/opencode-go`,
+/// `GET /api/integration/opencode`, `GET /api/model`) and optional
+/// `opencode stats --days 7 --models --json` payloads into an [`ExternalLimitSnapshot`].
+pub fn parse_opencode_go_probe(
+    provider_json: &Value,
+    integration_json: Option<&Value>,
+    models_json: Option<&Value>,
+    stats_json: Option<&Value>,
+    now_secs: u64,
+) -> Option<ExternalLimitSnapshot> {
+    let pdata = provider_json.get("data").unwrap_or(provider_json);
+    let pid = pdata.get("id").and_then(Value::as_str).unwrap_or("");
+    let activation = pdata.get("activation").and_then(Value::as_str).unwrap_or("");
+    if pid != "opencode-go" || activation.eq_ignore_ascii_case("disabled") {
+        return None;
+    }
+
+    let name = pdata
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("OpenCode Go")
+        .to_owned();
+
+    let idata = integration_json.map(|v| v.get("data").unwrap_or(v));
+    let conn = idata.and_then(|d| d.get("connections").and_then(Value::as_array)).and_then(|arr| arr.first());
+    let conn_label = conn
+        .and_then(|c| c.get("label").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let conn_method = conn
+        .and_then(|c| c.get("method").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let account_label = match (conn_method, conn_label) {
+        (Some(m), Some(l)) => Some(format!("{} · {l}", if m.eq_ignore_ascii_case("oauth") { "OAuth" } else { m })),
+        (None, Some(l)) => Some(l.to_owned()),
+        (Some(m), None) => Some(m.to_owned()),
+        (None, None) => None,
+    };
+
+    let manage_url = idata
+        .and_then(|d| d.get("methods").and_then(Value::as_array))
+        .and_then(|methods| {
+            methods.iter().find_map(|m| {
+                m.get("form").and_then(Value::as_array)?.iter().find_map(|f| {
+                    (f.get("key").and_then(Value::as_str) == Some("server"))
+                        .then(|| f.get("default").and_then(Value::as_str))
+                        .flatten()
+                })
+            })
+        })
+        .map(str::trim)
+        .filter(|s| s.starts_with("https://"))
+        .unwrap_or(OPENCODE_CONSOLE_URL)
+        .to_owned();
+
+    let mut models: Vec<String> = models_json
+        .and_then(|v| v.get("data").and_then(Value::as_array))
+        .map(|arr| {
+            let mut out = Vec::new();
+            for m in arr {
+                if m.get("providerID").and_then(Value::as_str) != Some("opencode-go") {
+                    continue;
+                }
+                if m.get("type").and_then(Value::as_str).is_some_and(|t| t != "chat") {
+                    continue;
+                }
+                let display = m
+                    .get("name")
+                    .or_else(|| m.get("modelID"))
+                    .or_else(|| m.get("id"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if let Some(d) = display
+                    && !out.iter().any(|e| e == d)
+                {
+                    out.push(d.to_owned());
+                }
+            }
+            out
+        })
+        .unwrap_or_default();
+    models.sort();
+
+    let local_summary = stats_json.and_then(|st| {
+        let prompts = st.get("prompts").and_then(Value::as_u64).unwrap_or(0);
+        let sessions = st.get("sessions").and_then(Value::as_u64).unwrap_or(0);
+        let tok_in = st.pointer("/tokens/input").and_then(Value::as_u64).unwrap_or(0);
+        let tok_out = st.pointer("/tokens/output").and_then(Value::as_u64).unwrap_or(0);
+        let total_tok = tok_in.saturating_add(tok_out);
+        if prompts == 0 && sessions == 0 && total_tok == 0 {
+            return None;
+        }
+        let mut parts = Vec::new();
+        if sessions > 0 {
+            parts.push(if sessions == 1 { "1 session".into() } else { format!("{sessions} sessions") });
+        }
+        if prompts > 0 {
+            parts.push(if prompts == 1 { "1 prompt".into() } else { format!("{prompts} prompts") });
+        }
+        if total_tok > 0 {
+            parts.push(format!("{} tokens", format_compact_count(total_tok)));
+        }
+        Some(format!("Local OpenCode (7d): {}", parts.join(" · ")))
+    });
+
+    let plan = if activation.eq_ignore_ascii_case("enabled") {
+        Some("Go".into())
+    } else {
+        None
+    };
+
+    Some(ExternalLimitSnapshot {
+        id: "opencode-go".into(),
+        name,
+        source: Some("OpenCode CLI".into()),
+        account_label,
+        plan,
+        models,
+        windows: Vec::new(),
+        local_summary,
+        note: Some(
+            "OpenCode CLI does not yet expose live rolling 5-hour / weekly Go quota meters; check the OpenCode Console for live bars."
+                .into(),
+        ),
+        manage_url: Some(manage_url),
+        observed_at: now_secs,
+    })
+}
+
+fn format_compact_count(n: u64) -> String {
+    if n < 1_000 {
+        n.to_string()
+    } else if n < 1_000_000 {
+        format!("{:.1}k", n as f64 / 1_000.0)
+    } else {
+        format!("{:.1}M", n as f64 / 1_000_000.0)
+    }
+}
+
 fn normalize_utilization(raw: f32) -> f32 {
     if !raw.is_finite() || raw <= 0.0 {
         0.0
@@ -1200,5 +1729,131 @@ mod tests {
         let loaded = RateLimitStore::load(&path);
         assert_eq!(loaded.snapshots, vec![snap]);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parses_claude_get_usage_with_model_scoped_limits_and_breakdown() {
+        let init = json!({
+            "type": "control_response",
+            "response": {
+                "subtype": "success",
+                "request_id": "init-1",
+                "response": {
+                    "models": [
+                        {"value": "default", "displayName": "Default (recommended)"},
+                        {"value": "opus", "displayName": "Opus 5.5"},
+                        {"value": "fable", "displayName": "Fable 5.2"},
+                        {"value": "sonnet", "displayName": "Sonnet 5.5"},
+                        {"value": "haiku", "displayName": "Haiku 5.5"},
+                        {"value": "claude-opus-4-6", "displayName": "Opus 4.6", "overflow": true}
+                    ],
+                    "account": {
+                        "email": "scott@example.com",
+                        "subscriptionType": "Claude Max"
+                    }
+                }
+            }
+        });
+        let usage = json!({
+            "type": "control_response",
+            "response": {
+                "subtype": "success",
+                "request_id": "usage-1",
+                "response": {
+                    "subscription_type": "max",
+                    "rate_limits_available": true,
+                    "rate_limits": {
+                        "limits": [
+                            {"kind": "session", "group": "session", "percent": 0, "percent_precise": 0.5, "severity": "normal", "resets_at": null},
+                            {"kind": "weekly_all", "group": "weekly", "percent": 75, "percent_precise": 74.3, "severity": "warning", "resets_at": "2026-12-20T05:00:00+00:00"},
+                            {"kind": "weekly_scoped", "group": "weekly", "percent": 100, "percent_precise": 100, "severity": "critical", "resets_at": "2026-12-20T05:00:00+00:00", "scope": {"model": {"display_name": "Fable"}}, "scope_key": "fable"}
+                        ],
+                        "weekly_scoped_shares": [
+                            {"limit_index": 2, "used_percent_of_weekly": 50, "allowance_percent_of_weekly": 50}
+                        ],
+                        "seven_day_breakdown": {
+                            "rows": [
+                                {"key": "claude_code", "display_name": "Claude Code", "percent": 99},
+                                {"key": "chat", "display_name": "Chats", "percent": 1},
+                                {"key": "other", "display_name": "Other", "percent": 0}
+                            ]
+                        },
+                        "extra_usage": {"is_enabled": false}
+                    }
+                }
+            }
+        });
+
+        let snap = parse_claude_usage_json(&usage, Some(&init), 1_797_643_800).expect("parsed");
+        assert_eq!(snap.provider, CloudProvider::Anthropic);
+        assert_eq!(snap.auth_kind, LimitAuthKind::ClaudeCli);
+        assert_eq!(snap.account_label.as_deref(), Some("Claude Max · scott@example.com"));
+        assert_eq!(snap.source.as_deref(), Some("Claude Code"));
+        assert_eq!(snap.note.as_deref(), Some("Extra Usage off"));
+        assert_eq!(snap.windows.len(), 3);
+
+        // 0.5% stays 0.005 (not mistakenly treated as 50%) and lists primary Claude models.
+        assert_eq!(snap.windows[0].id, "five_hour");
+        assert!((snap.windows[0].utilization - 0.005).abs() < 1e-4);
+        assert_eq!(
+            snap.windows[0].detail.as_deref(),
+            Some("Models: Claude Opus 5.5, Claude Fable 5.2, Claude Sonnet 5.5, Claude Haiku 5.5")
+        );
+
+        assert_eq!(snap.windows[1].id, "seven_day");
+        assert!((snap.windows[1].utilization - 0.743).abs() < 1e-3);
+        assert_eq!(snap.windows[1].status, LimitStatus::Warning);
+        assert_eq!(snap.windows[1].detail.as_deref(), Some("Usage share: Claude Code 99% · Chats 1%"));
+
+        assert_eq!(snap.windows[2].id, "seven_day_fable");
+        assert_eq!(snap.windows[2].label, "Fable · Weekly");
+        assert_eq!(snap.windows[2].status, LimitStatus::Rejected);
+        assert_eq!(snap.windows[2].detail.as_deref(), Some("Model pool · 50% of 50% weekly allowance"));
+    }
+
+    #[test]
+    fn parses_opencode_go_probe_payload() {
+        let provider = json!({
+            "data": {
+                "id": "opencode-go",
+                "name": "OpenCode Go",
+                "activation": "enabled"
+            }
+        });
+        let integration = json!({
+            "data": {
+                "id": "opencode",
+                "methods": [
+                    {"id": "device", "type": "oauth", "form": [{"key": "server", "default": "https://opencode.ai/console"}]}
+                ],
+                "connections": [
+                    {"type": "credential", "label": "Default", "method": "oauth"}
+                ]
+            }
+        });
+        let models = json!({
+            "data": [
+                {"id": "qwen4-max", "providerID": "opencode-go", "type": "chat", "name": "Qwen4 Max"},
+                {"id": "claude-haiku-5-5", "providerID": "opencode-go", "type": "chat", "name": "Claude Haiku 5.5"},
+                {"id": "qwen3-embedding-8b", "providerID": "opencode-go", "type": "embedding", "name": "Qwen3 Embedding 8B"},
+                {"id": "big-pickle", "providerID": "opencode", "type": "chat", "name": "Big Pickle"}
+            ]
+        });
+        let stats = json!({
+            "sessions": 3,
+            "prompts": 14,
+            "tokens": {"input": 120_000, "output": 5_000}
+        });
+
+        let ext = parse_opencode_go_probe(&provider, Some(&integration), Some(&models), Some(&stats), 1_797_643_800)
+            .expect("parsed");
+        assert_eq!(ext.id, "opencode-go");
+        assert_eq!(ext.name, "OpenCode Go");
+        assert_eq!(ext.source.as_deref(), Some("OpenCode CLI"));
+        assert_eq!(ext.account_label.as_deref(), Some("OAuth · Default"));
+        assert_eq!(ext.plan.as_deref(), Some("Go"));
+        assert_eq!(ext.models, vec!["Claude Haiku 5.5", "Qwen4 Max"]);
+        assert_eq!(ext.local_summary.as_deref(), Some("Local OpenCode (7d): 3 sessions · 14 prompts · 125.0k tokens"));
+        assert_eq!(ext.manage_url.as_deref(), Some("https://opencode.ai/console"));
     }
 }

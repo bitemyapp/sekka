@@ -44,10 +44,14 @@ pub use config::{Config, Paths, PermissionMode, ThinkingEffort};
 pub use download::{Download, DownloadError, DownloadEvent, DownloadHandle, DownloadOptions, Progress};
 pub use fit::{Fit, FitOptions, KvCacheType, MemoryBasis, ModelFit};
 pub use hardware::{Cpu, Gpu, GpuIndex, GpuMemory, GpuVendor, Hardware, Probe, Ram};
-pub use limits::{LimitAuthKind, LimitStatus, RateLimitSnapshot, RateLimitStore, RateLimitWindow};
+pub use limits::{
+    ExternalLimitSnapshot, LimitAuthKind, LimitStatus, OPENCODE_CONSOLE_URL, RateLimitSnapshot, RateLimitStore,
+    RateLimitWindow,
+};
 pub use limits_probe::{
     DEFAULT_PROBE_TIMEOUT, PROBE_CACHE_TTL_SECS, ProbeOptions, ProbeResult, ProbeState, ProviderProbeOutcome,
-    find_codex_binary, probe_antigravity_usage, probe_codex_rate_limits, refresh_limits,
+    find_codex_binary, find_opencode_binary, probe_antigravity_usage, probe_claude_usage, probe_codex_rate_limits,
+    probe_opencode_go, refresh_limits,
 };
 pub use recommend::{Preferences, Recommendation, comfortable, recommend};
 pub use server::{Client, Health, ModelStatus, Presets, ServedModel, Server, ServerError, ServerStatus, UnitState};

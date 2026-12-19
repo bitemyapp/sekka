@@ -614,8 +614,9 @@ fn context_meter_with_provider_limits_in_night_and_day() {
 #[test]
 fn usage_dashboard_in_night_and_day() {
     use tasuke_models::{
-        BucketModelSlice, CloudProvider, LimitAuthKind, LimitStatus, ModelUsageRow, RateLimitSnapshot, RateLimitWindow,
-        SessionUsageRow, UsageBucket, UsageRange, UsageReport, UsageTotals, estimate_cost_usd,
+        BucketModelSlice, CloudProvider, ExternalLimitSnapshot, LimitAuthKind, LimitStatus, ModelUsageRow,
+        RateLimitSnapshot, RateLimitWindow, SessionUsageRow, UsageBucket, UsageRange, UsageReport, UsageTotals,
+        estimate_cost_usd,
     };
     use tasuke_window::app::{Account, Msg, Page, UsageTab};
 
@@ -654,32 +655,68 @@ fn usage_dashboard_in_night_and_day() {
             account_label: Some("Claude Max · scott@example.com".into()),
             source: Some("Claude Code".into()),
             plan: None,
-            note: None,
+            note: Some("Extra Usage off".into()),
             windows: vec![
                 RateLimitWindow {
                     id: "five_hour".into(),
                     label: "5-hour".into(),
-                    utilization: 0.84,
+                    utilization: 0.14,
                     remaining: None,
                     limit: None,
                     resets_at: Some(now_secs + 6_120),
-                    status: LimitStatus::Warning,
+                    status: LimitStatus::Allowed,
                     is_using_overage: false,
-                    detail: None,
+                    detail: Some("Models: Claude Opus 5.5, Claude Fable 5.2, Claude Sonnet 5.5, Claude Haiku 5.5".into()),
                 },
                 RateLimitWindow {
                     id: "seven_day".into(),
                     label: "Weekly".into(),
-                    utilization: 0.36,
+                    utilization: 0.74,
                     remaining: None,
                     limit: None,
-                    resets_at: Some(now_secs + 259_200),
-                    status: LimitStatus::Allowed,
+                    resets_at: Some(now_secs + 122_400),
+                    status: LimitStatus::Warning,
                     is_using_overage: false,
-                    detail: None,
+                    detail: Some("Usage share: Claude Code 99% · Chats 1%".into()),
+                },
+                RateLimitWindow {
+                    id: "seven_day_fable".into(),
+                    label: "Fable · Weekly".into(),
+                    utilization: 1.0,
+                    remaining: None,
+                    limit: None,
+                    resets_at: Some(now_secs + 122_400),
+                    status: LimitStatus::Rejected,
+                    is_using_overage: false,
+                    detail: Some("Model pool · 50% of 50% weekly allowance".into()),
                 },
             ],
             observed_at: now_secs.saturating_sub(120),
+        });
+        app.models.rate_limits.upsert_external(ExternalLimitSnapshot {
+            id: "opencode-go".into(),
+            name: "OpenCode Go".into(),
+            source: Some("OpenCode CLI".into()),
+            account_label: Some("OAuth · Default".into()),
+            plan: Some("Go".into()),
+            models: vec![
+                "Claude Haiku 5.5".into(),
+                "DeepSeek V4 Pro".into(),
+                "DeepSeek V4.1 Flash".into(),
+                "Gemini 4 Argon".into(),
+                "GLM-5.4".into(),
+                "GPT-6 Luna".into(),
+                "Grok 4.7".into(),
+                "Kimi K3.1 Pro".into(),
+                "MiniMax M4".into(),
+                "Muse Ember 1.1".into(),
+                "Qwen4 Max".into(),
+            ],
+            windows: vec![],
+            local_summary: Some("Local OpenCode (7d): 3 sessions · 14 prompts · 125.0k tokens".into()),
+            note: Some("OpenCode CLI does not yet expose live rolling 5-hour / weekly Go quota meters; check the OpenCode Console for live bars.".into()),
+            manage_url: Some("https://opencode.ai/console".into()),
+            observed_at: now_secs.saturating_sub(15),
         });
         app.models.rate_limits.upsert(RateLimitSnapshot {
             provider: CloudProvider::OpenAi,

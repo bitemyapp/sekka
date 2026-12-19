@@ -6276,6 +6276,9 @@ impl Tasuke {
                             for snap in loaded.limits.snapshots {
                                 self.models.rate_limits.upsert(snap);
                             }
+                            for ext in loaded.limits.external {
+                                self.models.rate_limits.upsert_external(ext);
+                            }
                         } else {
                             self.usage_panel.remote_limits = Some(loaded.limits);
                         }

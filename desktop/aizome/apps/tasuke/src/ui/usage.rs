@@ -12,8 +12,9 @@ use aizome_kit::sidestep_ui::kurbo::Rect;
 use aizome_kit::widgets::layout::{column as column_of, row as row_of, stack as stack_of};
 use aizome_kit::{column, row};
 use tasuke_models::{
-    BucketModelSlice, CloudProvider, LimitAuthKind, LimitStatus, ModelRates, ModelUsageRow, RateLimitSnapshot,
-    SessionUsageRow, UsageBucket, UsageRange, UsageReport, UsageTotals, estimate_cost_breakdown_usd, reference_rates,
+    BucketModelSlice, CloudProvider, ExternalLimitSnapshot, LimitAuthKind, LimitStatus, ModelRates, ModelUsageRow,
+    RateLimitSnapshot, RateLimitWindow, SessionUsageRow, UsageBucket, UsageRange, UsageReport, UsageTotals,
+    estimate_cost_breakdown_usd, reference_rates,
 };
 
 use super::brand_icons::{Brand, brand_icon};
@@ -148,6 +149,14 @@ fn limits_view(app: &Tasuke) -> Vec<Element<Msg>> {
         cards.push(limit_snapshot_card(snap, now_secs));
     }
 
+    // 2. External CLI subscriptions (e.g. OpenCode Go).
+    let mut externals = store.external.clone();
+    externals.sort_by(|a, b| a.name.cmp(&b.name));
+    for ext in &externals {
+        cards.push(external_limit_card(ext, now_secs));
+    }
+
+    // 3. Connected local cloud accounts that have not yet reported a snapshot.
     if !is_remote {
         for provider in CloudProvider::ALL {
             let acct = app.models.account(provider);
@@ -168,8 +177,8 @@ fn limits_view(app: &Tasuke) -> Vec<Element<Msg>> {
             None => "Local models have no rate limits".to_owned(),
         };
         let sub = match &app.usage_panel.machine {
-            Some(_) => "Cloud rate limits appear here once turns run on this machine or after clicking Refresh to probe installed Antigravity / Codex CLIs.",
-            None => "Connect Anthropic, OpenAI, or Google in Models — or click Refresh to probe installed Antigravity / Codex CLIs.",
+            Some(_) => "Cloud rate limits appear here once turns run on this machine or after clicking Refresh to probe installed Claude Code, Antigravity, Codex, and OpenCode CLIs.",
+            None => "Connect Anthropic, OpenAI, or Google in Models — or click Refresh to probe installed Claude Code, Antigravity, Codex, and OpenCode CLIs.",
         };
         let mut head = row![
             icon(Icon::Laptop).size(15.0).role(Role::Accent),
@@ -248,43 +257,7 @@ fn limit_snapshot_card(snap: &RateLimitSnapshot, now_secs: u64) -> Element<Msg> 
         .width(Fill);
 
     for w in &snap.windows {
-        let util = w.effective_utilization(now_secs);
-        let role = limit_role(w, now_secs);
-        let pct = (util * 100.0).round() as u64;
-        let mut left: Vec<Element<Msg>> = vec![text(w.label.clone()).size(12.5).weight(550.0).into()];
-        if w.effective_status(now_secs) == LimitStatus::Rejected {
-            left.push(tag("Limit hit", Role::Danger));
-        } else if w.is_using_overage && !w.is_expired(now_secs) {
-            left.push(tag("Extra Usage", Role::Warning));
-        } else if w.is_expired(now_secs) {
-            left.push(tag("Reset", Role::Success));
-        }
-        let right_val = match (w.remaining, w.limit) {
-            (Some(rem), Some(lim)) if !w.is_expired(now_secs) => {
-                format!("{pct}% ({} / {} left)", format_tokens(rem), format_tokens(lim))
-            }
-            _ => format!("{pct}%"),
-        };
-        let mut right: Vec<Element<Msg>> = vec![text(right_val).mono().size(12.0).weight(600.0).role(role).into()];
-        if let Some(resets_at) = w.resets_at {
-            right.push(text(format!("· {}", format_countdown(resets_at, now_secs))).size(11.5).role(Role::Text3).into());
-        }
-        let mut win_col = column![
-            row![
-                row_of(left).spacing(7.0).align(Align::Center),
-                spacer(),
-                row_of(right).spacing(6.0).align(Align::Center),
-            ]
-            .align(Align::Center)
-            .width(Fill),
-            limit_bar(util, role),
-        ]
-        .spacing(5.0)
-        .width(Fill);
-        if let Some(detail) = w.detail.as_deref().filter(|d| !d.is_empty()) {
-            win_col = win_col.push(text(detail.to_owned()).size(11.0).role(Role::Text3).wrap().line_height(1.35));
-        }
-        body = body.push(win_col);
+        body = body.push(limit_window_row(w, now_secs));
     }
 
     let url = usage_settings_url(snap);
@@ -306,13 +279,130 @@ fn limit_snapshot_card(snap: &RateLimitSnapshot, now_secs: u64) -> Element<Msg> 
     panel(body)
 }
 
+fn limit_window_row(w: &RateLimitWindow, now_secs: u64) -> Element<Msg> {
+    let util = w.effective_utilization(now_secs);
+    let role = limit_role(w, now_secs);
+    let pct = (util * 100.0).round() as u64;
+    let mut left: Vec<Element<Msg>> = vec![text(w.label.clone()).size(12.5).weight(550.0).into()];
+    if w.effective_status(now_secs) == LimitStatus::Rejected {
+        left.push(tag("Limit hit", Role::Danger));
+    } else if w.is_using_overage && !w.is_expired(now_secs) {
+        left.push(tag("Extra Usage", Role::Warning));
+    } else if w.is_expired(now_secs) {
+        left.push(tag("Reset", Role::Success));
+    }
+    let right_val = match (w.remaining, w.limit) {
+        (Some(rem), Some(lim)) if !w.is_expired(now_secs) => {
+            format!("{pct}% ({} / {} left)", format_tokens(rem), format_tokens(lim))
+        }
+        _ => format!("{pct}%"),
+    };
+    let mut right: Vec<Element<Msg>> = vec![text(right_val).mono().size(12.0).weight(600.0).role(role).into()];
+    if let Some(resets_at) = w.resets_at {
+        right.push(text(format!("· {}", format_countdown(resets_at, now_secs))).size(11.5).role(Role::Text3).into());
+    }
+    let mut win_col = column![
+        row![
+            row_of(left).spacing(7.0).align(Align::Center),
+            spacer(),
+            row_of(right).spacing(6.0).align(Align::Center),
+        ]
+        .align(Align::Center)
+        .width(Fill),
+        limit_bar(util, role),
+    ]
+    .spacing(5.0)
+    .width(Fill);
+    if let Some(detail) = w.detail.as_deref().filter(|d| !d.is_empty()) {
+        win_col = win_col.push(text(detail.to_owned()).size(11.0).role(Role::Text3).wrap().line_height(1.35));
+    }
+    win_col.into()
+}
+
+fn external_limit_card(ext: &ExternalLimitSnapshot, now_secs: u64) -> Element<Msg> {
+    let mut header_row: Vec<Element<Msg>> = vec![
+        if ext.id.starts_with("opencode") {
+            brand_icon(Brand::OpenCode, 16.0, false)
+        } else {
+            icon(Icon::Laptop).size(16.0).role(Role::Text2).into()
+        },
+        text(ext.name.clone()).size(14.0).weight(600.0).into(),
+    ];
+    if let Some(src) = ext.source.as_deref().filter(|s| !s.is_empty()) {
+        header_row.push(tag(src, Role::Accent));
+    }
+    if let Some(plan) = ext.plan.as_deref().filter(|p| !p.is_empty() && !ext.name.contains(*p)) {
+        header_row.push(tag(plan, Role::Success));
+    }
+    if let Some(acct) = ext.account_label.as_deref().filter(|a| !a.is_empty()) {
+        header_row.push(text(acct.to_owned()).size(12.0).role(Role::Text3).into());
+    }
+    header_row.push(spacer().into());
+    header_row.push(
+        text(format!("Updated {}", format_age(ext.observed_at, now_secs)))
+            .size(11.5)
+            .role(Role::Text3)
+            .into(),
+    );
+
+    let mut body = column![row_of(header_row).spacing(8.0).align(Align::Center).width(Fill)]
+        .spacing(10.0)
+        .width(Fill);
+
+    for w in &ext.windows {
+        body = body.push(limit_window_row(w, now_secs));
+    }
+
+    if !ext.models.is_empty() {
+        const MAX_SHOWN: usize = 12;
+        let shown: Vec<&str> = ext.models.iter().take(MAX_SHOWN).map(String::as_str).collect();
+        let extra = ext.models.len().saturating_sub(shown.len());
+        let line = if extra > 0 {
+            format!("Models ({}): {}  +{extra} more", ext.models.len(), shown.join(", "))
+        } else {
+            format!("Models ({}): {}", ext.models.len(), shown.join(", "))
+        };
+        let full_tip = ext.models.join(", ");
+        body = body.push(
+            text(line)
+                .size(11.5)
+                .role(Role::Text2)
+                .wrap()
+                .line_height(1.4)
+                .tooltip(full_tip),
+        );
+    }
+
+    if let Some(local) = ext.local_summary.as_deref().filter(|s| !s.is_empty()) {
+        body = body.push(text(local.to_owned()).mono().size(11.0).role(Role::Text2));
+    }
+
+    let note_text = ext.note.as_deref().filter(|n| !n.is_empty());
+    let url = ext.manage_url.as_deref().filter(|u| !u.is_empty());
+    if note_text.is_some() || url.is_some() {
+        let mut footer = row![].spacing(10.0).align(Align::Center).width(Fill);
+        if let Some(n) = note_text {
+            footer = footer.push(text(n.to_owned()).size(11.5).role(Role::Text3).wrap());
+        }
+        footer = footer.push(spacer());
+        if let Some(u) = url {
+            footer = footer.push(
+                button("Manage usage ↗").toolbar().on_press(Msg::OpenLink(u.to_owned())).tooltip(u),
+            );
+        }
+        body = body.push(footer);
+    }
+
+    panel(body)
+}
+
 fn connected_placeholder_card(provider: CloudProvider, acct: &Account, loading: bool) -> Element<Msg> {
     let (auth_label, detail, url, can_probe) = match (provider, acct) {
         (CloudProvider::Anthropic, Account::ClaudeCli { label, .. }) => (
             label.as_str(),
-            "Claude subscription limits populate automatically on your next Claude turn from Claude Code's rate_limit_event stream.",
+            "Click Probe limits to fetch 5-hour, weekly, and model-scoped quota bars from the official Claude Code CLI, or run a Claude turn.",
             Some(tasuke_models::claude_cli::CLAUDE_USAGE_SETTINGS_URL),
-            false,
+            true,
         ),
         (CloudProvider::OpenAi, Account::Subscription { label, .. }) => (
             label.as_str(),

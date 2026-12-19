@@ -24,7 +24,7 @@ usage: tasuke usage [--range 24h|7d|30d|90d|all] [--machine HOST] [--json] [--da
 const LIMITS_HELP: &str = "\
 usage: tasuke limits [--refresh] [--machine HOST] [--json] [--data-dir DIR]
 
-  --refresh        probe official installed CLIs (agy usage --json, codex app-server)
+  --refresh        probe official installed CLIs (Claude Code, Antigravity, Codex, OpenCode)
   --machine HOST   query a peer machine's daemon instead of this machine
   --json           output machine-readable JSON
   --data-dir DIR   override Tasuke's data directory
@@ -328,6 +328,7 @@ pub fn run_limits(args: &[String]) -> i32 {
         } else {
             serde_json::to_string_pretty(&serde_json::json!({
                 "snapshots": store.snapshots,
+                "external": store.external,
                 "outcomes": outcomes,
             }))
         };
@@ -341,11 +342,11 @@ pub fn run_limits(args: &[String]) -> i32 {
         return 0;
     }
 
-    if store.snapshots.is_empty() {
+    if store.snapshots.is_empty() && store.external.is_empty() {
         let host_suffix = machine.as_deref().map(|h| format!(" on {h}")).unwrap_or_default();
         println!("No provider rate limits recorded yet{host_suffix}.");
         println!(
-            "Limits populate passively during cloud turns, or on demand with `tasuke limits --refresh` (Antigravity & Codex CLIs)."
+            "Limits populate passively during cloud turns, or on demand with `tasuke limits --refresh` (Claude Code, Antigravity, Codex & OpenCode CLIs)."
         );
         print_probe_notes(&outcomes);
         return 0;
@@ -400,6 +401,61 @@ pub fn run_limits(args: &[String]) -> i32 {
                 && let Some(note) = &snap.note
             {
                 tbl.detail(note.clone());
+            }
+        }
+    }
+    for ext in &store.external {
+        let acct = ext.account_label.as_deref().or(ext.plan.as_deref()).unwrap_or("Connected");
+        let src = ext.source.as_deref().unwrap_or("External CLI");
+        let updated = format_age(ext.observed_at, now);
+        if ext.windows.is_empty() {
+            let status = ext.plan.as_deref().unwrap_or("connected");
+            tbl.row([
+                ext.name.clone(),
+                acct.to_owned(),
+                src.to_owned(),
+                "—".to_owned(),
+                "—".to_owned(),
+                status.to_owned(),
+                "—".to_owned(),
+                updated,
+            ]);
+            if !ext.models.is_empty() {
+                let preview: Vec<&str> = ext.models.iter().take(8).map(String::as_str).collect();
+                let extra = ext.models.len().saturating_sub(preview.len());
+                let suffix = if extra > 0 { format!(" (+{extra} more)") } else { String::new() };
+                tbl.detail(format!("Models ({}): {}{suffix}", ext.models.len(), preview.join(", ")));
+            }
+            if let Some(local) = &ext.local_summary {
+                tbl.detail(local.clone());
+            }
+            if let Some(note) = &ext.note {
+                tbl.detail(note.clone());
+            }
+        } else {
+            for (idx, w) in ext.windows.iter().enumerate() {
+                let pct = (w.effective_utilization(now) * 100.0).round() as u64;
+                let resets = w.resets_at.map(|r| format_countdown(r, now)).unwrap_or_else(|| "—".to_owned());
+                tbl.row([
+                    ext.name.clone(),
+                    acct.to_owned(),
+                    src.to_owned(),
+                    w.label.clone(),
+                    format!("{pct}%"),
+                    match w.effective_status(now) {
+                        LimitStatus::Allowed => "ok",
+                        LimitStatus::Warning => "warning",
+                        LimitStatus::Rejected => "limit hit",
+                    }
+                    .to_owned(),
+                    resets,
+                    updated.clone(),
+                ]);
+                if idx + 1 == ext.windows.len()
+                    && let Some(note) = &ext.note
+                {
+                    tbl.detail(note.clone());
+                }
             }
         }
     }

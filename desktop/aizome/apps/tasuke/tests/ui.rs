@@ -3063,8 +3063,8 @@ fn usage_page_switches_between_limits_tokens_and_cost_tabs() {
 #[test]
 fn usage_page_renders_probed_cli_details_and_switches_fleet_machines() {
     use tasuke_models::{
-        CloudProvider, LimitAuthKind, LimitStatus, ProbeState, ProviderProbeOutcome, RateLimitSnapshot, RateLimitStore,
-        RateLimitWindow, UsageRange, UsageReport,
+        CloudProvider, ExternalLimitSnapshot, LimitAuthKind, LimitStatus, ProbeState, ProviderProbeOutcome,
+        RateLimitSnapshot, RateLimitStore, RateLimitWindow, UsageRange, UsageReport,
     };
     use tasuke_window::app::{MachineEntry, Msg, Page, UsageLoadResult};
 
@@ -3116,11 +3116,28 @@ fn usage_page_renders_probed_cli_details_and_switches_fleet_machines() {
         observed_at: now_secs,
     });
 
+    h.program_mut().models.rate_limits.upsert_external(ExternalLimitSnapshot {
+        id: "opencode-go".into(),
+        name: "OpenCode Go".into(),
+        source: Some("OpenCode CLI".into()),
+        account_label: Some("OAuth · Default".into()),
+        plan: Some("Go".into()),
+        models: vec!["Claude Haiku 5.5".into(), "DeepSeek V4 Pro".into(), "Qwen4 Max".into()],
+        windows: vec![],
+        local_summary: Some("Local OpenCode (7d): 2 sessions · 9 prompts · 45.0k tokens".into()),
+        note: Some("OpenCode CLI does not yet expose live rolling 5-hour / weekly Go quota meters; check the OpenCode Console for live bars.".into()),
+        manage_url: Some("https://opencode.ai/console".into()),
+        observed_at: now_secs,
+    });
+
     h.send(Msg::Show(Page::Usage));
     let local_texts = h.texts(w);
     assert!(local_texts.iter().any(|t| t == "Antigravity CLI"), "{local_texts:?}");
     assert!(local_texts.iter().any(|t| t == "Gemini · 5-hour"), "{local_texts:?}");
     assert!(local_texts.iter().any(|t| t == "Models: Gemini 4 Neon, Gemini 4 Carbon"), "{local_texts:?}");
+    assert!(local_texts.iter().any(|t| t == "OpenCode Go"), "{local_texts:?}");
+    assert!(local_texts.iter().any(|t| t == "OpenCode CLI"), "{local_texts:?}");
+    assert!(local_texts.iter().any(|t| t.contains("Claude Haiku 5.5")), "{local_texts:?}");
     assert!(h.find_id(w, "usage-machine").is_some(), "expected fleet machine segmented control");
 
     // Switch scope to peer machine sekka-5090 and deliver a remote UsageLoaded payload.
@@ -3156,7 +3173,7 @@ fn usage_page_renders_probed_cli_details_and_switches_fleet_machines() {
         },
         limits: remote_store,
         outcomes: vec![ProviderProbeOutcome {
-            provider: CloudProvider::OpenAi,
+            provider: Some(CloudProvider::OpenAi),
             source: "Codex CLI".into(),
             state: ProbeState::Updated,
         }],

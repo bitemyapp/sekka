@@ -35,6 +35,7 @@ pub enum Brand {
     OpenAi,
     Anthropic,
     Google,
+    OpenCode,
 }
 
 impl Brand {
@@ -58,6 +59,7 @@ pub(crate) fn brand_icon(brand: Brand, size: f64, dimmed: bool) -> Element<Msg> 
         Brand::OpenAi => draw_openai(canvas, rect, theme.text().with_alpha(alpha)),
         Brand::Anthropic => draw_anthropic(canvas, rect, alpha),
         Brand::Google => draw_antigravity(canvas, rect, alpha),
+        Brand::OpenCode => draw_opencode(canvas, rect, theme.text().with_alpha(alpha)),
     })
     .width(size)
     .height(size)
@@ -84,6 +86,7 @@ pub(crate) fn brand_icon_inline(brand: Brand, size: f64, on_selection: bool) -> 
                     let fitted = fit_path(antigravity_path(), rect, 0.08);
                     canvas.fill(&fitted, fg);
                 }
+                Brand::OpenCode => draw_opencode(canvas, rect, fg),
             }
         } else {
             match brand {
@@ -91,6 +94,7 @@ pub(crate) fn brand_icon_inline(brand: Brand, size: f64, on_selection: bool) -> 
                 Brand::OpenAi => draw_openai(canvas, rect, theme.role(Role::Text2)),
                 Brand::Anthropic => draw_anthropic(canvas, rect, 0.92),
                 Brand::Google => draw_antigravity(canvas, rect, 0.95),
+                Brand::OpenCode => draw_opencode(canvas, rect, theme.role(Role::Text2)),
             }
         }
     })
@@ -163,6 +167,27 @@ fn draw_antigravity(canvas: &mut aizome_kit::sidestep_ui::Canvas, rect: Rect, al
             glow(Point::new(bx0 + bw * 0.68, by0 + bh * 0.25), s * 0.40, (0xEA, 0x43, 0x35), 0.38, 0.92),
         );
     });
+}
+
+fn draw_opencode(canvas: &mut aizome_kit::sidestep_ui::Canvas, rect: Rect, color: Color) {
+    // Minimal nested-square OpenCode glyph: crisp outer frame + inner lower-center block.
+    let s = rect.width().min(rect.height());
+    let x0 = rect.x0 + (rect.width() - s) * 0.5;
+    let y0 = rect.y0 + (rect.height() - s) * 0.5;
+    let pad = (s * 0.12).max(1.0);
+    let t = (s * 0.15).max(1.5);
+    let ox0 = x0 + pad;
+    let oy0 = y0 + pad;
+    let ox1 = x0 + s - pad;
+    let oy1 = y0 + s - pad;
+    canvas.fill_rect(Rect::new(ox0, oy0, ox1, oy0 + t), color);
+    canvas.fill_rect(Rect::new(ox0, oy1 - t, ox1, oy1), color);
+    canvas.fill_rect(Rect::new(ox0, oy0, ox0 + t, oy1), color);
+    canvas.fill_rect(Rect::new(ox1 - t, oy0, ox1, oy1), color);
+    let inner = (s * 0.24).max(2.0);
+    let ix0 = x0 + (s - inner) * 0.5;
+    let iy0 = oy1 - t - inner - (s * 0.08).max(1.0);
+    canvas.fill_rect(Rect::new(ix0, iy0, ix0 + inner, iy0 + inner), color.with_alpha(0.65));
 }
 
 #[cfg(test)]
