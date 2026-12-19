@@ -367,7 +367,10 @@ Settings → Desktop & Deskbar can enable automatic hiding
 it; leaving the control and Deskbar hides it after 350 ms. Open menus and
 active drags keep it visible. A temporary reveal overlays applications
 without changing their layout. Manual collapse remains a separate saved
-preference; click the app control to restore it.
+preference. While the Deskbar is revealed the app control reads
+`N apps ⌃` (Hide Deskbar): click it to fold the Deskbar, after which
+pointing at the control no longer reveals it, and click it again to
+restore it.
 
 - Each running app (by app ID, in launch order, pinned apps first): its
   icon (Lucide glyph for Aizome's apps by kind, the app's own icon at 16pt
