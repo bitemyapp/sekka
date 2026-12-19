@@ -27,6 +27,7 @@
   {"id":"bitwarden","name":"Bitwarden","description":"Password manager with synchronization across devices. Sign in after installation.","category":"Productivity","packages":["bitwarden-desktop"]},
   {"id":"signal","name":"Signal","description":"Private messaging linked to your phone.","category":"Communication","packages":["signal-desktop"]},
   {"id":"discord","name":"Discord","description":"Community chat, voice, and video calls. Sign in after installation.","category":"Communication","packages":["discord"],"unfree":true},
+  {"id":"discord-phoenix","name":"Discord Phoenix","description":"Discord's native Rust desktop client (Nitro Early Access). Downloads when selected. Sign in after installation.","category":"Communication","source":"sekka","packages":["discord-phoenix"],"unfree":true,"preload":false,"platforms":["x86_64-linux"]},
   {"id":"telegram","name":"Telegram","description":"Messaging, groups, and calls. Sign in after installation.","category":"Communication","packages":["telegram-desktop"]},
   {"id":"slack","name":"Slack","description":"Team messaging and collaboration. Sign in to your workspace after installation.","category":"Communication","packages":["slack"],"unfree":true},
   {"id":"vlc","name":"VLC","description":"Play video and audio in most common formats.","category":"Media & creativity","packages":["vlc"]},

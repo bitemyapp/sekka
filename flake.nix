@@ -263,7 +263,7 @@
         genkan = calamares;
         vm-fixture = fixture;
         # The catalog installs these same packages (nix/components.nix).
-        inherit (inputs.catalog.packages.${system}) kakehashi uta;
+        inherit (inputs.catalog.packages.${system}) discord-phoenix kakehashi uta;
         # The release workflow's sandboxed runner (nix/runner.nix).
         runner = import ./nix/runner.nix {
           inherit pkgs;
@@ -534,6 +534,15 @@
             applicationCatalog
             installedUnfreePkgs
             ;
+        };
+        discord-phoenix-installation = import ./nix/discord-phoenix-installation-test.nix {
+          inherit
+            pkgs
+            inputs
+            applicationCatalog
+            installer
+            ;
+          discordPhoenix = self.packages.${system}.discord-phoenix;
         };
         uta-installation = import ./nix/uta-installation-test.nix {
           inherit pkgs applicationCatalog installer;
