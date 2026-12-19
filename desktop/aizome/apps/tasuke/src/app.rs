@@ -1045,7 +1045,36 @@ pub struct ProjectItem {
     pub last_used: Millis,
 }
 
-/// Which T3 Code conversations to import alongside selected projects.
+/// External coding-agent app or CLI supported by the unified Projects importer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ImportSourceChoice {
+    #[default]
+    T3Code,
+    ClaudeCode,
+    Codex,
+    Antigravity,
+}
+
+impl ImportSourceChoice {
+    pub fn label(self) -> &'static str {
+        match self {
+            ImportSourceChoice::T3Code => "T3 Code",
+            ImportSourceChoice::ClaudeCode => "Claude Code",
+            ImportSourceChoice::Codex => "Codex",
+            ImportSourceChoice::Antigravity => "Antigravity",
+        }
+    }
+
+    /// True for sources whose sessions can overlap with T3 Code's own database.
+    pub fn may_overlap_t3code(self) -> bool {
+        matches!(
+            self,
+            ImportSourceChoice::ClaudeCode | ImportSourceChoice::Codex | ImportSourceChoice::Antigravity
+        )
+    }
+}
+
+/// Which conversations to import alongside selected projects.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum T3ImportThreads {
     None,
@@ -1072,7 +1101,7 @@ impl T3ImportThreads {
     }
 }
 
-/// One T3 Code project shown inside the Projects page import panel.
+/// One discovered or matched project shown inside the Projects page import panel.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct T3ImportProject {
     pub external_id: String,
@@ -1086,14 +1115,17 @@ pub struct T3ImportProject {
     pub selected: bool,
 }
 
-/// Preview payload loaded from T3 Code's read-only SQLite database.
+/// Preview payload loaded read-only from the selected external source.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct T3ImportPreview {
+    pub source: ImportSourceChoice,
     pub db_path: String,
     pub projects: Vec<T3ImportProject>,
     pub scratch_active_threads: usize,
     pub scratch_settled_threads: usize,
     pub scratch_already_imported: usize,
+    pub skipped_t3code_overlap: usize,
+    pub skipped_native_tasuke: usize,
 }
 
 /// Inline import panel state on Settings -> Projects.
@@ -1102,13 +1134,17 @@ pub struct T3ImportState {
     pub open: bool,
     pub loading: bool,
     pub running: bool,
+    pub source: ImportSourceChoice,
     pub error: Option<String>,
     pub db_path: String,
     pub projects: Vec<T3ImportProject>,
     pub scratch_active_threads: usize,
     pub scratch_settled_threads: usize,
     pub scratch_already_imported: usize,
+    pub skipped_t3code_overlap: usize,
+    pub skipped_native_tasuke: usize,
     pub include_scratch: bool,
+    pub include_t3code_sessions: bool,
     pub threads: T3ImportThreads,
 }
 
@@ -1881,11 +1917,13 @@ pub enum Msg {
         notice: Option<String>,
     },
     T3ImportOpen,
+    T3ImportSetSource(ImportSourceChoice),
     T3ImportLoaded(Result<T3ImportPreview, String>),
     T3ImportToggleProject(String),
     T3ImportSelectAll(bool),
     T3ImportSetThreads(T3ImportThreads),
     T3ImportToggleScratch(bool),
+    T3ImportToggleIncludeT3Code(bool),
     T3ImportRun,
     T3ImportDone(Result<String, String>),
     T3ImportCancel,
@@ -2105,7 +2143,9 @@ pub struct Tasuke {
     prev_rail_open: bool,
     /// True when T3 Code's local SQLite database is detected on this machine.
     pub t3code_available: bool,
-    /// Inline T3 Code import panel state on the Projects page.
+    /// Detected external session sources (T3 Code, Claude Code, Codex, Antigravity).
+    pub available_import_sources: Vec<ImportSourceChoice>,
+    /// Inline unified import panel state on the Projects page.
     pub t3_import: T3ImportState,
     /// What was just done to the memory, or what went wrong.
     pub memory_notice: Option<Result<String, String>>,
@@ -2264,6 +2304,7 @@ impl Tasuke {
             return_page: None,
             prev_rail_open: false,
             t3code_available: false,
+            available_import_sources: Vec::new(),
             t3_import: T3ImportState::default(),
             memory_notice: None,
             memory_undo: None,
@@ -2985,6 +3026,125 @@ impl Tasuke {
         self.projects.iter().map(|p| self.project_recency(p)).max().unwrap_or(0)
     }
 
+    /// Detected external session sources available on this machine.
+    pub fn import_sources(&self) -> Vec<ImportSourceChoice> {
+        if !self.available_import_sources.is_empty() {
+            return self.available_import_sources.clone();
+        }
+        if self.t3code_available {
+            return vec![ImportSourceChoice::T3Code];
+        }
+        Vec::new()
+    }
+
+    fn load_import_preview(&mut self, source: ImportSourceChoice, include_t3code: bool, cx: &mut Cx<Msg>) {
+        match &self.backend {
+            Backend::Fixture => {
+                let preview = match source {
+                    ImportSourceChoice::T3Code => T3ImportPreview {
+                        source,
+                        db_path: "/home/alice/.t3/userdata/statev2.sqlite".into(),
+                        projects: vec![
+                            T3ImportProject {
+                                external_id: "proj-sekka".into(),
+                                slug: "sekka".into(),
+                                name: "sekka".into(),
+                                primary_path: "/home/alice/sekka".into(),
+                                active_threads: 4,
+                                settled_threads: 9,
+                                already_imported_threads: 0,
+                                already_in_tasuke: self.projects.iter().any(|p| p.id == "sekka"),
+                                selected: true,
+                            },
+                            T3ImportProject {
+                                external_id: "proj-tasuke".into(),
+                                slug: "tasuke".into(),
+                                name: "tasuke".into(),
+                                primary_path: "/home/alice/workspace/tasuke".into(),
+                                active_threads: 2,
+                                settled_threads: 3,
+                                already_imported_threads: 0,
+                                already_in_tasuke: self.projects.iter().any(|p| p.id == "tasuke"),
+                                selected: true,
+                            },
+                        ],
+                        scratch_active_threads: 0,
+                        scratch_settled_threads: 2,
+                        scratch_already_imported: 0,
+                        skipped_t3code_overlap: 0,
+                        skipped_native_tasuke: 0,
+                    },
+                    ImportSourceChoice::ClaudeCode => T3ImportPreview {
+                        source,
+                        db_path: "/home/alice/.claude/projects".into(),
+                        projects: vec![T3ImportProject {
+                            external_id: "/home/alice/sekka".into(),
+                            slug: "sekka".into(),
+                            name: "sekka".into(),
+                            primary_path: "/home/alice/sekka".into(),
+                            active_threads: 3,
+                            settled_threads: 0,
+                            already_imported_threads: 0,
+                            already_in_tasuke: self.projects.iter().any(|p| p.id == "sekka"),
+                            selected: true,
+                        }],
+                        scratch_active_threads: 1,
+                        scratch_settled_threads: 0,
+                        scratch_already_imported: 0,
+                        skipped_t3code_overlap: 0,
+                        skipped_native_tasuke: 2,
+                    },
+                    ImportSourceChoice::Codex => T3ImportPreview {
+                        source,
+                        db_path: "/home/alice/.codex".into(),
+                        projects: vec![T3ImportProject {
+                            external_id: "/home/alice/space_game".into(),
+                            slug: "space_game".into(),
+                            name: "space_game".into(),
+                            primary_path: "/home/alice/space_game".into(),
+                            active_threads: if include_t3code { 5 } else { 2 },
+                            settled_threads: 1,
+                            already_imported_threads: 0,
+                            already_in_tasuke: self.projects.iter().any(|p| p.id == "space_game"),
+                            selected: true,
+                        }],
+                        scratch_active_threads: 0,
+                        scratch_settled_threads: 0,
+                        scratch_already_imported: 0,
+                        skipped_t3code_overlap: if include_t3code { 0 } else { 3 },
+                        skipped_native_tasuke: 0,
+                    },
+                    ImportSourceChoice::Antigravity => T3ImportPreview {
+                        source,
+                        db_path: "/home/alice/.gemini/antigravity".into(),
+                        projects: vec![T3ImportProject {
+                            external_id: "/home/alice/docs-site".into(),
+                            slug: "docs-site".into(),
+                            name: "docs-site".into(),
+                            primary_path: "/home/alice/docs-site".into(),
+                            active_threads: 2,
+                            settled_threads: 1,
+                            already_imported_threads: 0,
+                            already_in_tasuke: self.projects.iter().any(|p| p.id == "docs-site"),
+                            selected: true,
+                        }],
+                        scratch_active_threads: 0,
+                        scratch_settled_threads: 0,
+                        scratch_already_imported: 0,
+                        skipped_t3code_overlap: 0,
+                        skipped_native_tasuke: 1,
+                    },
+                };
+                self.handle(Msg::T3ImportLoaded(Ok(preview)), cx);
+            }
+            #[cfg(feature = "live")]
+            Backend::Live(env) => {
+                let data = env.data.clone();
+                cx.spawn(move || Msg::T3ImportLoaded(crate::live::inspect_import(source, &data, include_t3code)));
+            }
+        }
+    }
+
     /// Projects filtered by `query` (matching name, `@slug`, description,
     /// folder paths, or git branch), ordered by match quality then most
     /// recently used first. With an empty query, returns strict MRU order.
@@ -3625,7 +3785,7 @@ impl Tasuke {
             return false;
         }
         if self.page == Page::Projects
-            && (self.project_editor_open || self.project_editing_id.is_some())
+            && (self.project_editor_open || self.project_editing_id.is_some() || self.t3_import.open)
         {
             return false;
         }
@@ -6949,65 +7109,58 @@ impl Tasuke {
             Msg::T3ImportOpen => {
                 self.project_editor_open = false;
                 self.project_notice = None;
+                let source = self
+                    .import_sources()
+                    .into_iter()
+                    .next()
+                    .unwrap_or(ImportSourceChoice::T3Code);
                 self.t3_import = T3ImportState {
                     open: true,
                     loading: true,
                     running: false,
+                    source,
                     error: None,
                     threads: T3ImportThreads::ActiveOnly,
                     ..T3ImportState::default()
                 };
-                match &self.backend {
-                    Backend::Fixture => {
-                        let preview = T3ImportPreview {
-                            db_path: "/home/alice/.t3/userdata/statev2.sqlite".into(),
-                            projects: vec![
-                                T3ImportProject {
-                                    external_id: "proj-sekka".into(),
-                                    slug: "sekka".into(),
-                                    name: "sekka".into(),
-                                    primary_path: "/home/alice/sekka".into(),
-                                    active_threads: 4,
-                                    settled_threads: 9,
-                                    already_imported_threads: 0,
-                                    already_in_tasuke: self.projects.iter().any(|p| p.id == "sekka"),
-                                    selected: true,
-                                },
-                                T3ImportProject {
-                                    external_id: "proj-tasuke".into(),
-                                    slug: "tasuke".into(),
-                                    name: "tasuke".into(),
-                                    primary_path: "/home/alice/workspace/tasuke".into(),
-                                    active_threads: 2,
-                                    settled_threads: 3,
-                                    already_imported_threads: 0,
-                                    already_in_tasuke: self.projects.iter().any(|p| p.id == "tasuke"),
-                                    selected: true,
-                                },
-                            ],
-                            scratch_active_threads: 0,
-                            scratch_settled_threads: 2,
-                            scratch_already_imported: 0,
-                        };
-                        self.handle(Msg::T3ImportLoaded(Ok(preview)), cx);
-                    }
-                    #[cfg(feature = "live")]
-                    Backend::Live(env) => {
-                        let data = env.data.clone();
-                        cx.spawn(move || Msg::T3ImportLoaded(crate::live::inspect_t3code(&data)));
-                    }
+                self.load_import_preview(source, false, cx);
+            }
+            Msg::T3ImportSetSource(source) => {
+                if self.t3_import.running || self.t3_import.source == source {
+                    return;
                 }
+                self.t3_import.source = source;
+                self.t3_import.loading = true;
+                self.t3_import.error = None;
+                self.t3_import.include_scratch = false;
+                self.t3_import.include_t3code_sessions = false;
+                self.load_import_preview(source, false, cx);
+            }
+            Msg::T3ImportToggleIncludeT3Code(on) => {
+                if self.t3_import.running || self.t3_import.include_t3code_sessions == on {
+                    return;
+                }
+                self.t3_import.include_t3code_sessions = on;
+                self.t3_import.loading = true;
+                self.t3_import.error = None;
+                let source = self.t3_import.source;
+                self.load_import_preview(source, on, cx);
             }
             Msg::T3ImportLoaded(res) => {
                 self.t3_import.loading = false;
                 match res {
                     Ok(preview) => {
+                        if preview.source != self.t3_import.source {
+                            return;
+                        }
                         self.t3_import.error = None;
                         self.t3_import.db_path = preview.db_path;
                         self.t3_import.projects = preview.projects;
                         self.t3_import.scratch_active_threads = preview.scratch_active_threads;
                         self.t3_import.scratch_settled_threads = preview.scratch_settled_threads;
                         self.t3_import.scratch_already_imported = preview.scratch_already_imported;
+                        self.t3_import.skipped_t3code_overlap = preview.skipped_t3code_overlap;
+                        self.t3_import.skipped_native_tasuke = preview.skipped_native_tasuke;
                     }
                     Err(e) => {
                         self.t3_import.error = Some(e);
@@ -7055,6 +7208,8 @@ impl Tasuke {
                 }
                 self.t3_import.running = true;
                 self.t3_import.error = None;
+                let source = self.t3_import.source;
+                let include_t3code = self.t3_import.include_t3code_sessions;
                 let threads = self.t3_import.threads;
                 match &self.backend {
                     Backend::Fixture => {
@@ -7077,6 +7232,8 @@ impl Tasuke {
                                         path: p.primary_path.clone(),
                                         exists: true,
                                         git_branch: Some("main".into()),
+                                        git_repo: None,
+                                        git_pr: None,
                                     }],
                                     description: String::new(),
                                     last_used: bumped,
@@ -7131,7 +7288,8 @@ impl Tasuke {
                             }
                         }
                         let msg = format!(
-                            "Imported from T3 Code: {added_projects} new project(s), {added_convs} conversation(s)."
+                            "Imported from {}: {added_projects} new project(s), {added_convs} conversation(s).",
+                            source.label()
                         );
                         self.handle(Msg::T3ImportDone(Ok(msg)), cx);
                     }
@@ -7139,10 +7297,12 @@ impl Tasuke {
                     Backend::Live(env) => {
                         let data = env.data.clone();
                         cx.spawn(move || {
-                            Msg::T3ImportDone(crate::live::run_t3code_import(
+                            Msg::T3ImportDone(crate::live::run_import(
+                                source,
                                 &data,
                                 selected_ids,
                                 include_scratch,
+                                include_t3code,
                                 threads,
                             ))
                         });

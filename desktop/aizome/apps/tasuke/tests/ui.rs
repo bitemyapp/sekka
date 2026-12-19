@@ -2687,7 +2687,6 @@ fn claude_cli_disconnect_falls_back_to_api_key_and_remove_api_key_keeps_cli() {
 }
 
 #[test]
-
 fn composer_context_meter_tracks_live_tokens_and_opens_breakdown_popover() {
     use tasuke_window::agent::{Event, FinishReason, Usage};
     use tasuke_window::app::{ComposerPanel, Msg, Page};
@@ -4077,6 +4076,46 @@ fn t3code_import_panel_filters_projects_and_thread_scope() {
     assert_eq!(added.iter().filter(|c| !c.completed).count(), 4);
     assert_eq!(added.iter().filter(|c| c.completed).count(), 9);
     assert!(h.program().project_notice.as_deref().is_some_and(|n| n.contains("Imported from T3 Code")));
+}
+
+#[test]
+fn unified_import_panel_switches_sources_and_toggles_t3code_overlap() {
+    use tasuke_window::app::ImportSourceChoice;
+
+    let mut h = harness("home");
+    let w = h.window();
+    h.program_mut().available_import_sources = vec![
+        ImportSourceChoice::T3Code,
+        ImportSourceChoice::ClaudeCode,
+        ImportSourceChoice::Codex,
+        ImportSourceChoice::Antigravity,
+    ];
+    h.send(Msg::Show(Page::Projects));
+    assert!(h.find_id(w, "projects-import-t3code").is_some());
+
+    h.send(Msg::T3ImportOpen);
+    assert!(h.find_id(w, "t3-import-source").is_some());
+    assert_eq!(h.program().t3_import.source, ImportSourceChoice::T3Code);
+
+    // Switch to Codex: shows T3 Code overlap checkbox and discovered repo `space_game`.
+    h.send(Msg::T3ImportSetSource(ImportSourceChoice::Codex));
+    assert_eq!(h.program().t3_import.source, ImportSourceChoice::Codex);
+    assert!(h.find_id(w, "t3-import-include-t3code").is_some());
+    assert!(h.find_id(w, "t3-import-proj-space_game").is_some());
+    assert_eq!(h.program().t3_import.projects[0].active_threads, 2);
+    assert_eq!(h.program().t3_import.skipped_t3code_overlap, 3);
+
+    // Include T3 Code sessions: active threads rise from 2 to 5.
+    h.send(Msg::T3ImportToggleIncludeT3Code(true));
+    assert_eq!(h.program().t3_import.projects[0].active_threads, 5);
+    assert_eq!(h.program().t3_import.skipped_t3code_overlap, 0);
+
+    let before = h.program().conversations.len();
+    h.send(Msg::T3ImportRun);
+    assert!(!h.program().t3_import.open);
+    assert!(h.program().projects.iter().any(|p| p.id == "space_game"));
+    assert_eq!(h.program().conversations.len() - before, 5);
+    assert!(h.program().project_notice.as_deref().is_some_and(|n| n.contains("Imported from Codex")));
 }
 
 fn harness_from(app: Tasuke) -> Harness<Tasuke> {

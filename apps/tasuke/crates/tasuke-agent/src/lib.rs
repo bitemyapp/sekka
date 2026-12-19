@@ -34,6 +34,7 @@ pub mod fleet_bridge;
 pub mod git_state;
 pub mod harness;
 mod ids;
+pub mod import;
 mod llm;
 pub mod mcp_bridge;
 pub mod memory;

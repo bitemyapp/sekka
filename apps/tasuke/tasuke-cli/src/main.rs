@@ -63,7 +63,8 @@ usage: tasuke COMMAND [options]
                                        inspect, query, snapshot, or tag memory
   project [list|add|set|add-path|remove-path|remove|attach|detach]
                                        manage workspace projects and session repo context
-  import t3code [options]              import projects and conversations from T3 Code (read-only)
+  import <t3code|claude|codex|antigravity> [options]
+                                       import projects and conversations read-only (or `import sources`)
   tools [list|auto-approve|enable|disable|openai|anthropic|mcp|reset]
                                        configure automatic command approval and generic/cloud tools
   usage [--range 24h|7d|30d|90d|all] [--machine HOST] [--json]

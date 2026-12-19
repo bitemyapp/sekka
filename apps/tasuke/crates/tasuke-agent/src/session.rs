@@ -230,6 +230,42 @@ impl Session {
         out
     }
 
+    /// Collect native provider session IDs already owned by Tasuke conversations
+    /// (`(claude_session_ids, acp_session_ids)`) so external importers never
+    /// duplicate sessions that originated inside Tasuke itself.
+    pub(crate) fn native_provider_session_ids(
+        dir: &DataDir,
+    ) -> (std::collections::HashSet<String>, std::collections::HashSet<String>) {
+        let mut claude = std::collections::HashSet::new();
+        let mut acp = std::collections::HashSet::new();
+        let Ok(entries) = std::fs::read_dir(dir.sessions()) else {
+            return (claude, acp);
+        };
+        for e in entries.filter_map(Result::ok) {
+            let p = e.path();
+            if p.extension().and_then(|x| x.to_str()) != Some("jsonl") {
+                continue;
+            }
+            let Ok(file) = File::open(&p) else { continue };
+            for line in BufReader::new(file).lines().flatten() {
+                let trimmed = line.trim();
+                if trimmed.contains("\"kind\":\"claude_session\"") {
+                    if let Ok(Record::ClaudeSession { session_id, .. }) = serde_json::from_str::<Record>(trimmed)
+                        && !session_id.is_empty()
+                    {
+                        claude.insert(session_id);
+                    }
+                } else if trimmed.contains("\"kind\":\"acp_session\"")
+                    && let Ok(Record::AcpSession { session_id, .. }) = serde_json::from_str::<Record>(trimmed)
+                    && !session_id.is_empty()
+                {
+                    acp.insert(session_id);
+                }
+            }
+        }
+        (claude, acp)
+    }
+
     fn create_in_dir(sessions: &Path, project: Option<&str>) -> io::Result<Session> {
         std::fs::create_dir_all(sessions)?;
         let created = Timestamp::now();

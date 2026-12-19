@@ -588,7 +588,11 @@ pub fn reload_data(data: &agent::DataDir) -> Loaded {
 /// After the window opens: read the conversations and notes, probe the
 /// hardware, discover peer machines, and subscribe to live events from `tasuke-daemon`.
 pub fn launched(t: &mut Tasuke, cx: &mut Cx<Msg>) {
-    t.t3code_available = agent::t3code_import::is_available();
+    t.available_import_sources = agent::import::available_sources()
+        .into_iter()
+        .map(import_source_to_ui)
+        .collect();
+    t.t3code_available = t.available_import_sources.contains(&crate::app::ImportSourceChoice::T3Code);
     if let Backend::Live(env) = &t.backend {
         let data = env.data.clone();
         cx.spawn(move || Msg::Loaded(Box::new(read(&data))));
@@ -2402,9 +2406,30 @@ pub fn touch_project(env: &Env, id: &str) {
     }
 }
 
-pub fn inspect_t3code(data: &agent::DataDir) -> Result<crate::app::T3ImportPreview, String> {
-    let db = agent::t3code_import::default_db_path();
-    let preview = agent::t3code_import::inspect(&db, data)?;
+fn import_source_to_ui(s: agent::import::ImportSource) -> crate::app::ImportSourceChoice {
+    match s {
+        agent::import::ImportSource::T3Code => crate::app::ImportSourceChoice::T3Code,
+        agent::import::ImportSource::ClaudeCode => crate::app::ImportSourceChoice::ClaudeCode,
+        agent::import::ImportSource::Codex => crate::app::ImportSourceChoice::Codex,
+        agent::import::ImportSource::Antigravity => crate::app::ImportSourceChoice::Antigravity,
+    }
+}
+
+fn import_source_from_ui(s: crate::app::ImportSourceChoice) -> agent::import::ImportSource {
+    match s {
+        crate::app::ImportSourceChoice::T3Code => agent::import::ImportSource::T3Code,
+        crate::app::ImportSourceChoice::ClaudeCode => agent::import::ImportSource::ClaudeCode,
+        crate::app::ImportSourceChoice::Codex => agent::import::ImportSource::Codex,
+        crate::app::ImportSourceChoice::Antigravity => agent::import::ImportSource::Antigravity,
+    }
+}
+
+pub fn inspect_import(
+    source: crate::app::ImportSourceChoice,
+    data: &agent::DataDir,
+    include_t3code_sessions: bool,
+) -> Result<crate::app::T3ImportPreview, String> {
+    let preview = agent::import::inspect_source(import_source_from_ui(source), None, data, include_t3code_sessions)?;
     let projects = preview
         .projects
         .into_iter()
@@ -2421,33 +2446,39 @@ pub fn inspect_t3code(data: &agent::DataDir) -> Result<crate::app::T3ImportPrevi
         })
         .collect();
     Ok(crate::app::T3ImportPreview {
-        db_path: preview.db_path.display().to_string(),
+        source,
+        db_path: preview.source_path.display().to_string(),
         projects,
         scratch_active_threads: preview.scratch_active_threads,
         scratch_settled_threads: preview.scratch_settled_threads,
         scratch_already_imported: preview.scratch_already_imported,
+        skipped_t3code_overlap: preview.skipped_t3code_overlap,
+        skipped_native_tasuke: preview.skipped_native_tasuke,
     })
 }
 
-pub fn run_t3code_import(
+pub fn run_import(
+    source: crate::app::ImportSourceChoice,
     data: &agent::DataDir,
     project_ids: Vec<String>,
     include_scratch: bool,
+    include_t3code_sessions: bool,
     threads: crate::app::T3ImportThreads,
 ) -> Result<String, String> {
-    let db = agent::t3code_import::default_db_path();
+    let agent_source = import_source_from_ui(source);
     let scope = match threads {
-        crate::app::T3ImportThreads::None => agent::t3code_import::ThreadScope::None,
-        crate::app::T3ImportThreads::ActiveOnly => agent::t3code_import::ThreadScope::ActiveOnly,
-        crate::app::T3ImportThreads::All => agent::t3code_import::ThreadScope::All,
+        crate::app::T3ImportThreads::None => agent::import::ThreadScope::None,
+        crate::app::T3ImportThreads::ActiveOnly => agent::import::ThreadScope::ActiveOnly,
+        crate::app::T3ImportThreads::All => agent::import::ThreadScope::All,
     };
-    let opts = agent::t3code_import::ImportOptions {
+    let opts = agent::import::ImportOptions {
         project_ids,
         include_scratch_threads: include_scratch,
         threads: scope,
+        include_t3code_sessions,
         dry_run: false,
     };
-    let report = agent::t3code_import::import(&db, data, &opts)?;
+    let report = agent::import::import_source(agent_source, None, data, &opts)?;
     let mut parts = Vec::new();
     if report.projects_created > 0 {
         parts.push(format!("{} new project(s)", report.projects_created));
@@ -2458,16 +2489,16 @@ pub fn run_t3code_import(
     if report.projects_existing > 0 {
         parts.push(format!("{} already in Tasuke", report.projects_existing));
     }
-    if scope != agent::t3code_import::ThreadScope::None {
+    if scope != agent::import::ThreadScope::None {
         parts.push(format!("{} conversation(s) imported", report.sessions_imported));
         if report.sessions_skipped_existing > 0 {
             parts.push(format!("{} already imported", report.sessions_skipped_existing));
         }
     }
     if parts.is_empty() {
-        Ok("Nothing new to import from T3 Code.".into())
+        Ok(format!("Nothing new to import from {}.", source.label()))
     } else {
-        Ok(format!("Imported from T3 Code: {}.", parts.join(", ")))
+        Ok(format!("Imported from {}: {}.", source.label(), parts.join(", ")))
     }
 }
 

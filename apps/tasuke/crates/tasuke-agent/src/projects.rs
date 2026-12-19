@@ -123,7 +123,7 @@ pub fn inspect_git_branch(root: &Path) -> Option<String> {
 }
 
 /// Parse an `owner/repo` slug from a git remote URL (SSH, HTTPS, or `ssh://`).
-fn parse_git_remote_slug(url: &str) -> Option<String> {
+pub(crate) fn parse_git_remote_slug(url: &str) -> Option<String> {
     let trimmed = url.trim().trim_end_matches('/');
     let trimmed = trimmed.strip_suffix(".git").unwrap_or(trimmed).trim_end_matches('/');
     let path = if let Some(rest) = trimmed.strip_prefix("https://").or_else(|| trimmed.strip_prefix("http://")) {

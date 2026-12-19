@@ -1,22 +1,31 @@
-//! `tasuke import`: bring projects and conversations in from external apps
-//! (currently T3 Code's `~/.t3/userdata/statev2.sqlite`, read-only).
+//! `tasuke import`: bring projects and conversations in from external apps and
+//! CLIs (T3 Code, Claude Code, Codex, Antigravity), strictly read-only.
 
 use std::path::PathBuf;
 
 use tasuke_agent::DataDir;
-use tasuke_agent::t3code_import::{self, ImportOptions, ThreadScope};
+use tasuke_agent::import::{self, ImportOptions, ImportSource, ThreadScope};
 
 const USAGE: &str = "\
-usage: tasuke import t3code [options]
+usage: tasuke import <source> [options]
+       tasuke import sources [--json]
 
-  --list                      inspect T3 Code projects and thread counts without importing
+sources:
+  t3code                      T3 Code (~/.t3/userdata/statev2.sqlite)
+  claude                      Claude Code (~/.claude/projects)
+  codex                       Codex (~/.codex)
+  antigravity | agy           Antigravity / AGY (~/.gemini/antigravity*)
+
+options:
+  --list                      inspect projects and thread counts without importing
   --project SLUG|NAME|ID      import only the named project (repeatable; default: all)
   --projects-only             import projects only (skip conversation threads)
   --threads none|active|all   which conversations to import (default: active)
   --include-archived          alias for --threads all (settled/archived become Completed)
-  --include-scratch           also import T3 Code's 'No project' scratch threads
+  --include-scratch           also import unassigned / 'No project' scratch threads
+  --include-t3code            include Claude/Codex/AGY sessions launched by T3 Code
   --dry-run                   preview what would be imported without writing anything
-  --db PATH                   override T3 Code database path (default: ~/.t3/userdata/statev2.sqlite)
+  --path PATH                 override source file or directory path (alias: --db)
   --data-dir PATH             override Tasuke data directory
   --json                      machine-readable JSON output";
 
@@ -30,16 +39,52 @@ pub fn run(args: &[String]) -> i32 {
             println!("{USAGE}");
             0
         }
-        "t3code" | "t3-code" | "t3" => run_t3code(rest),
+        "sources" | "list" | "--list" => run_list_sources(rest),
         other => {
-            eprintln!("tasuke import: unknown source {other:?} (supported: t3code)\n{USAGE}");
-            2
+            let Some(source) = ImportSource::parse(other) else {
+                eprintln!(
+                    "tasuke import: unknown source {other:?} (supported: t3code, claude, codex, antigravity)\n{USAGE}"
+                );
+                return 2;
+            };
+            run_source(source, rest)
         }
     }
 }
 
-fn run_t3code(args: &[String]) -> i32 {
-    let mut db_path = t3code_import::default_db_path();
+fn run_list_sources(args: &[String]) -> i32 {
+    let json = args.iter().any(|a| a == "--json");
+    let rows: Vec<_> = ImportSource::ALL
+        .into_iter()
+        .map(|s| {
+            serde_json::json!({
+                "source": s.cli_name(),
+                "name": s.display_name(),
+                "available": import::is_source_available(s),
+                "path": import::default_source_path(s),
+            })
+        })
+        .collect();
+    if json {
+        println!("{}", serde_json::to_string_pretty(&rows).unwrap_or_default());
+    } else {
+        println!("Import sources:");
+        for s in ImportSource::ALL {
+            let avail = if import::is_source_available(s) { "available" } else { "not found" };
+            println!(
+                "  {:12} {:12} [{}]  {}",
+                s.cli_name(),
+                s.display_name(),
+                avail,
+                import::default_source_path(s).display()
+            );
+        }
+    }
+    0
+}
+
+fn run_source(source: ImportSource, args: &[String]) -> i32 {
+    let mut source_path: Option<PathBuf> = None;
     let mut data_dir = DataDir::user();
     let mut list_only = false;
     let mut json = false;
@@ -76,13 +121,20 @@ fn run_t3code(args: &[String]) -> i32 {
                 opts.include_scratch_threads = true;
                 i += 1;
             }
+            "--include-t3code" => {
+                opts.include_t3code_sessions = true;
+                i += 1;
+            }
             "--threads" => {
                 let Some(raw) = args.get(i + 1) else {
-                    eprintln!("tasuke import t3code: --threads needs none, active, or all");
+                    eprintln!("tasuke import {}: --threads needs none, active, or all", source.cli_name());
                     return 2;
                 };
                 let Some(scope) = ThreadScope::parse(raw) else {
-                    eprintln!("tasuke import t3code: unknown --threads value {raw:?} (expected none, active, or all)");
+                    eprintln!(
+                        "tasuke import {}: unknown --threads value {raw:?} (expected none, active, or all)",
+                        source.cli_name()
+                    );
                     return 2;
                 };
                 opts.threads = scope;
@@ -90,42 +142,42 @@ fn run_t3code(args: &[String]) -> i32 {
             }
             "--project" => {
                 let Some(p) = args.get(i + 1) else {
-                    eprintln!("tasuke import t3code: --project needs a slug, name, or id");
+                    eprintln!("tasuke import {}: --project needs a slug, name, or id", source.cli_name());
                     return 2;
                 };
                 opts.project_ids.push(p.clone());
                 i += 2;
             }
-            "--db" => {
+            "--path" | "--db" => {
                 let Some(p) = args.get(i + 1) else {
-                    eprintln!("tasuke import t3code: --db needs a path");
+                    eprintln!("tasuke import {}: {} needs a path", source.cli_name(), args[i]);
                     return 2;
                 };
-                db_path = PathBuf::from(p);
+                source_path = Some(PathBuf::from(p));
                 i += 2;
             }
             "--data-dir" => {
                 let Some(p) = args.get(i + 1) else {
-                    eprintln!("tasuke import t3code: --data-dir needs a path");
+                    eprintln!("tasuke import {}: --data-dir needs a path", source.cli_name());
                     return 2;
                 };
                 data_dir = DataDir::new(PathBuf::from(p));
                 i += 2;
             }
             other => {
-                eprintln!("tasuke import t3code: unknown option {other:?}\n{USAGE}");
+                eprintln!("tasuke import {}: unknown option {other:?}\n{USAGE}", source.cli_name());
                 return 2;
             }
         }
     }
 
     if list_only {
-        match t3code_import::inspect(&db_path, &data_dir) {
+        match import::inspect_source(source, source_path.as_deref(), &data_dir, opts.include_t3code_sessions) {
             Ok(preview) => {
                 if json {
                     println!("{}", serde_json::to_string_pretty(&preview).unwrap_or_default());
                 } else {
-                    println!("T3 Code database: {}", preview.db_path.display());
+                    println!("{} source: {}", source.display_name(), preview.source_path.display());
                     if preview.projects.is_empty() {
                         println!("No projects found.");
                     } else {
@@ -145,29 +197,42 @@ fn run_t3code(args: &[String]) -> i32 {
                     }
                     if preview.scratch_active_threads > 0 || preview.scratch_settled_threads > 0 {
                         println!(
-                            "Scratch ('No project'): {} active, {} settled, {} already imported",
+                            "Unassigned / scratch: {} active, {} settled, {} already imported",
                             preview.scratch_active_threads,
                             preview.scratch_settled_threads,
                             preview.scratch_already_imported
+                        );
+                    }
+                    if preview.skipped_t3code_overlap > 0 {
+                        println!(
+                            "Skipped {} session(s) launched by T3 Code (pass --include-t3code to include).",
+                            preview.skipped_t3code_overlap
+                        );
+                    }
+                    if preview.skipped_native_tasuke > 0 {
+                        println!(
+                            "Skipped {} session(s) already owned natively by Tasuke.",
+                            preview.skipped_native_tasuke
                         );
                     }
                 }
                 0
             }
             Err(e) => {
-                eprintln!("tasuke import t3code: {e}");
+                eprintln!("tasuke import {}: {e}", source.cli_name());
                 1
             }
         }
     } else {
-        match t3code_import::import(&db_path, &data_dir, &opts) {
+        match import::import_source(source, source_path.as_deref(), &data_dir, &opts) {
             Ok(report) => {
                 if json {
                     println!("{}", serde_json::to_string_pretty(&report).unwrap_or_default());
                 } else {
                     let prefix = if report.dry_run { "Dry run: would import" } else { "Imported" };
                     println!(
-                        "{prefix} from T3 Code ({}): {} projects created, {} updated, {} already present; {} conversations imported ({} already present, {} empty skipped).",
+                        "{prefix} from {} ({}): {} projects created, {} updated, {} already present; {} conversations imported ({} already present, {} empty skipped).",
+                        source.display_name(),
                         opts.threads.label(),
                         report.projects_created,
                         report.projects_updated,
@@ -180,7 +245,7 @@ fn run_t3code(args: &[String]) -> i32 {
                 0
             }
             Err(e) => {
-                eprintln!("tasuke import t3code: {e}");
+                eprintln!("tasuke import {}: {e}", source.cli_name());
                 1
             }
         }

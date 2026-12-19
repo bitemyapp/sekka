@@ -10,8 +10,8 @@ use aizome_kit::{column, row};
 use super::models::tag;
 use super::{note, page, panel, para};
 use crate::app::{
-    Msg, Page, PickFolderTarget, ProjectItem, ProjectPathItem, ProjectPickerState, ProjectPickerTarget,
-    T3ImportProject, T3ImportThreads, Tasuke,
+    ImportSourceChoice, Msg, Page, PickFolderTarget, ProjectItem, ProjectPathItem, ProjectPickerState,
+    ProjectPickerTarget, T3ImportProject, T3ImportThreads, Tasuke,
 };
 
 /// The button that asks for a folder, and what it says meanwhile.
@@ -43,9 +43,11 @@ pub fn view(app: &Tasuke) -> Element<Msg> {
         let mut actions: Vec<Element<Msg>> = vec![
             para("A conversation in a project runs its commands there, and keeps its notes to it.").width(Fill).into(),
         ];
-        if app.t3code_available {
+        let sources = app.import_sources();
+        if !sources.is_empty() {
+            let label = import_button_label(&sources);
             actions.push(
-                button("Import from T3 Code…")
+                button(label)
                     .icon(Icon::Download)
                     .on_press(Msg::T3ImportOpen)
                     .id("projects-import-t3code")
@@ -114,9 +116,10 @@ fn none_yet(app: &Tasuke) -> Element<Msg> {
                     pick(app, "Choose folder…", PickFolderTarget::Draft).primary().id("project-empty-pick").into(),
                     button("Without a folder").on_press(Msg::ProjectOpenNew).id("project-empty-manual").into(),
                 ];
-                if app.t3code_available {
+                let sources = app.import_sources();
+                if !sources.is_empty() {
                     btns.push(
-                        button("Import from T3 Code…")
+                        button(import_button_label(&sources))
                             .icon(Icon::Download)
                             .on_press(Msg::T3ImportOpen)
                             .id("projects-import-t3code")
@@ -179,32 +182,72 @@ fn t3_thread_summary(p: &T3ImportProject, scope: T3ImportThreads) -> String {
     }
 }
 
+fn import_button_label(sources: &[ImportSourceChoice]) -> String {
+    match sources {
+        [only] => format!("Import from {}…", only.label()),
+        _ => "Import sessions…".into(),
+    }
+}
+
 fn t3_import_panel(app: &Tasuke) -> Element<Msg> {
     let st = &app.t3_import;
-    if st.loading {
-        return form_section(
-            "Import from T3 Code",
-            vec![
-                container(
-                    row![
-                        text("Reading T3 Code projects and conversations (read-only)…")
-                            .size(13.0)
-                            .role(Role::Text2)
-                            .width(Fill),
-                        button("Cancel").cancel().on_press(Msg::T3ImportCancel).id("t3-import-cancel"),
-                    ]
-                    .spacing(8.0)
-                    .align(Align::Center)
-                    .width(Fill),
-                )
-                .padding([12.0, 12.0])
-                .width(Fill)
-                .into(),
-            ],
-        );
-    }
+    let sources = app.import_sources();
+    let heading: &'static str = if sources.len() > 1 {
+        "Import sessions"
+    } else {
+        match st.source {
+            ImportSourceChoice::T3Code => "Import from T3 Code",
+            ImportSourceChoice::ClaudeCode => "Import from Claude Code",
+            ImportSourceChoice::Codex => "Import from Codex",
+            ImportSourceChoice::Antigravity => "Import from Antigravity",
+        }
+    };
 
     let mut rows: Vec<Element<Msg>> = Vec::new();
+    if sources.len() > 1 {
+        let labels: Vec<&'static str> = sources.iter().map(|s| s.label()).collect();
+        let active_idx = sources.iter().position(|&s| s == st.source).unwrap_or(0);
+        let sources_for_cb = sources.clone();
+        rows.push(field(
+            "Source",
+            column![
+                segmented(labels, Some(active_idx))
+                    .on_select(move |i| {
+                        let chosen = sources_for_cb.get(i).copied().unwrap_or(ImportSourceChoice::T3Code);
+                        Msg::T3ImportSetSource(chosen)
+                    })
+                    .id("t3-import-source"),
+                text("Sessions are sorted automatically into matching Tasuke projects by folder, worktree, or repo.")
+                    .size(11.5)
+                    .role(Role::Text3)
+                    .wrap(),
+            ]
+            .spacing(6.0)
+            .width(Fill),
+        ));
+    }
+
+    if st.loading {
+        rows.push(
+            container(
+                row![
+                    text(format!("Reading {} projects and conversations (read-only)…", st.source.label()))
+                        .size(13.0)
+                        .role(Role::Text2)
+                        .width(Fill),
+                    button("Cancel").cancel().on_press(Msg::T3ImportCancel).id("t3-import-cancel"),
+                ]
+                .spacing(8.0)
+                .align(Align::Center)
+                .width(Fill),
+            )
+            .padding([12.0, 12.0])
+            .width(Fill)
+            .into(),
+        );
+        return form_section(heading, rows);
+    }
+
     if let Some(err) = &st.error {
         rows.push(
             container(note(Icon::TriangleAlert, Role::Warning, err.clone()))
@@ -238,10 +281,46 @@ fn t3_import_panel(app: &Tasuke) -> Element<Msg> {
         .width(Fill),
     ));
 
+    if st.source.may_overlap_t3code() && (st.skipped_t3code_overlap > 0 || st.include_t3code_sessions) {
+        let overlap_label = if st.include_t3code_sessions {
+            "Include sessions launched by T3 Code".to_owned()
+        } else {
+            format!(
+                "Include sessions launched by T3 Code ({} skipped to avoid duplicates)",
+                st.skipped_t3code_overlap
+            )
+        };
+        rows.push(
+            container(
+                checkbox(overlap_label, st.include_t3code_sessions)
+                    .on_toggle(Msg::T3ImportToggleIncludeT3Code)
+                    .id("t3-import-include-t3code"),
+            )
+            .padding([4.0, 12.0])
+            .width(Fill)
+            .into(),
+        );
+    }
+    if st.skipped_native_tasuke > 0 {
+        rows.push(
+            container(
+                text(format!(
+                    "{} already owned natively by Tasuke skipped automatically.",
+                    counted(st.skipped_native_tasuke, "session", "sessions")
+                ))
+                .size(11.5)
+                .role(Role::Text3),
+            )
+            .padding([2.0, 12.0])
+            .width(Fill)
+            .into(),
+        );
+    }
+
     let mut proj_rows: Vec<Element<Msg>> = Vec::new();
     if st.projects.is_empty() {
         proj_rows.push(
-            text("No projects were found in T3 Code's database.")
+            text(format!("No projects were found in {}.", st.source.label()))
                 .size(12.5)
                 .role(Role::Text3)
                 .into(),
@@ -294,10 +373,10 @@ fn t3_import_panel(app: &Tasuke) -> Element<Msg> {
     if scratch_total > 0 && st.threads != T3ImportThreads::None {
         let scratch_label = match st.threads {
             T3ImportThreads::ActiveOnly => {
-                format!("Include 'No project' scratch threads ({} active)", st.scratch_active_threads)
+                format!("Include unassigned / scratch threads ({} active)", st.scratch_active_threads)
             }
             _ => format!(
-                "Include 'No project' scratch threads ({} active · {} settled)",
+                "Include unassigned / scratch threads ({} active · {} settled)",
                 st.scratch_active_threads, st.scratch_settled_threads
             ),
         };
@@ -368,7 +447,7 @@ fn t3_import_panel(app: &Tasuke) -> Element<Msg> {
         .into(),
     );
 
-    form_section("Import from T3 Code", rows)
+    form_section(heading, rows)
 }
 
 fn editor(app: &Tasuke) -> Element<Msg> {
