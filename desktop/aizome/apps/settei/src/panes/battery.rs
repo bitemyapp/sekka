@@ -3,6 +3,7 @@
 //! what the power key and the lid do, which logind decides (NixOS pins
 //! logind.conf, so they show as the system configuration's).
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -13,6 +14,9 @@ use aizome_kit::sidestep_ui::kurbo::BezPath;
 use aizome_kit::text::TextSpec;
 use aizome_kit::widget::{LayoutCx, PaintCx, SemanticRole, Semantics, Widget};
 use aizome_kit::{FontSpec, column, draw, row};
+use aizome_sys::power::charge_limit::{
+    self, ChargeLimit, ChargeLimitSession, DEFAULT_END_THRESHOLD, MIN_END_THRESHOLD, default_start_for,
+};
 use aizome_sys::power::{
     BatteryState, HistoryPoint, PowerDevice, PowerKind, PowerProfiles, Profile, ProfilesState, Upower, UpowerState,
 };
@@ -52,6 +56,15 @@ pub struct Battery {
     logind: Option<Logind>,
     /// Keep Awake is on (`None` until read).
     awake: Option<bool>,
+    /// Batteries exposing `/sys/class/power_supply/*/charge_control_end_threshold`.
+    limits: Vec<ChargeLimit>,
+    /// In-progress slider values per battery, committed on release or Apply.
+    limit_drafts: HashMap<String, u8>,
+    /// Keeps one authorized `aizome-charge-limit session` open so subsequent
+    /// slider/stepper changes don't re-prompt for a password.
+    limit_session: Arc<ChargeLimitSession>,
+    /// A `aizome-charge-limit` call is in flight.
+    limit_busy: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -67,6 +80,18 @@ pub enum Msg {
     KeepAwake(bool),
     /// Keep Awake as it is now (read, or after `aizome-awake on`/`off`).
     Awake(bool),
+    /// Charge-limit state read from sysfs.
+    Limits(Vec<ChargeLimit>),
+    /// Turn a battery's charge limit on or off.
+    LimitToggle(String, bool),
+    /// Slider dragged to a new percentage (not yet written to sysfs).
+    LimitDraft(String, f64),
+    /// Slider released or Apply clicked: write the drafted percentage.
+    LimitCommit(String),
+    /// Stepper nudged to an exact percentage: apply at once.
+    LimitStep(String, f64),
+    /// Result of applying a charge limit.
+    LimitDone(Result<(), String>),
     Done(&'static str, Result<(), String>),
 }
 
@@ -255,6 +280,24 @@ impl Battery {
         let task = u.history(&b.path, "charge", 86_400, 200);
         cx.wait(task, |r| Msg::History(Arc::new(r.unwrap_or_default())));
     }
+
+    fn apply_limit(&mut self, cx: &mut PaneCx<Msg>, battery: String, end: u8) {
+        let Some(pos) = self.limits.iter().position(|l| l.battery == battery) else { return };
+        let supports_start = self.limits[pos].supports_start();
+        let start = supports_start.then(|| default_start_for(end));
+        if end < 100 {
+            cx.change(|s| extra::set(&mut s.power, "charge_limit_end", i64::from(end)));
+        }
+        if cx.sample() {
+            self.limits[pos].end = end;
+            self.limits[pos].start = start;
+            self.limit_drafts.remove(&battery);
+            return;
+        }
+        self.limit_busy = true;
+        let task = self.limit_session.set_limit(&cx.wake(), &battery, start, end);
+        cx.wait(task, |r| Msg::LimitDone(r.map_err(|e| e.to_string())));
+    }
 }
 
 impl Pane for Battery {
@@ -289,6 +332,13 @@ impl Pane for Battery {
             SettingEntry::new("charge", "Battery charge").keywords(&["level", "time left", "percentage"]),
             SettingEntry::new("history", "Charge over the last day").keywords(&["usage", "graph"]),
             SettingEntry::new("health", "Battery health").keywords(&["capacity", "cycles", "condition", "wear"]),
+            SettingEntry::new("charge-limit", "Charge limit").keywords(&[
+                "battery limit",
+                "threshold",
+                "maximum charge",
+                "80%",
+                "charge control",
+            ]),
             SettingEntry::new("mode", "Power mode").keywords(&[
                 "power saver",
                 "balanced",
@@ -328,9 +378,17 @@ impl Pane for Battery {
                 lid_docked: "ignore".into(),
                 managed: true,
             });
+            if self.limits.is_empty() {
+                self.limits = vec![ChargeLimit {
+                    battery: "BAT0".into(),
+                    end: DEFAULT_END_THRESHOLD,
+                    start: Some(default_start_for(DEFAULT_END_THRESHOLD)),
+                }];
+            }
         } else {
             self.fetch_history(cx);
             cx.spawn(|| Msg::Logind(read_logind()));
+            cx.spawn(|| Msg::Limits(charge_limit::read_all()));
         }
         // The setting, not whether logind holds the locks: the menu bar's
         // cup says that (docs/keep-awake.md).
@@ -392,6 +450,59 @@ impl Pane for Battery {
                 });
             }
             Msg::Awake(on) => self.awake = Some(on),
+            Msg::Limits(limits) => {
+                self.limits = limits;
+                self.limit_drafts.clear();
+            }
+            Msg::LimitToggle(battery, on) => {
+                if self.limit_busy {
+                    return;
+                }
+                if on {
+                    let saved =
+                        extra::get_int(&cx.settings().power, "charge_limit_end", i64::from(DEFAULT_END_THRESHOLD))
+                            .clamp(i64::from(MIN_END_THRESHOLD), 99) as u8;
+                    self.apply_limit(cx, battery, saved);
+                } else {
+                    if let Some(cur) = self.limits.iter().find(|l| l.battery == battery && l.is_limited()) {
+                        let prev = cur.end;
+                        cx.change(|s| extra::set(&mut s.power, "charge_limit_end", i64::from(prev)));
+                    }
+                    self.apply_limit(cx, battery, 100);
+                }
+            }
+            Msg::LimitDraft(battery, v) => {
+                let end = (v.round() as i64).clamp(i64::from(MIN_END_THRESHOLD), 99) as u8;
+                self.limit_drafts.insert(battery, end);
+            }
+            Msg::LimitCommit(battery) => {
+                if self.limit_busy {
+                    return;
+                }
+                if let Some(end) = self.limit_drafts.get(&battery).copied()
+                    && self.limits.iter().any(|l| l.battery == battery && l.end != end)
+                {
+                    self.apply_limit(cx, battery, end);
+                }
+            }
+            Msg::LimitStep(battery, v) => {
+                if self.limit_busy {
+                    return;
+                }
+                let end = (v.round() as i64).clamp(i64::from(MIN_END_THRESHOLD), 99) as u8;
+                self.limit_drafts.insert(battery.clone(), end);
+                if self.limits.iter().any(|l| l.battery == battery && l.end != end) {
+                    self.apply_limit(cx, battery, end);
+                }
+            }
+            Msg::LimitDone(res) => {
+                self.limit_busy = false;
+                self.limit_drafts.clear();
+                match res {
+                    Ok(()) => cx.spawn(|| Msg::Limits(charge_limit::read_all())),
+                    Err(e) => cx.failed("Charge limit", e),
+                }
+            }
             Msg::Done(_, Ok(())) => {}
             Msg::Done(what, Err(e)) => {
                 if what == "Keep Awake" {
@@ -474,6 +585,69 @@ impl Pane for Battery {
                 health.push(form::value_mono("Battery", format!("{} {}", b.vendor, b.model).trim().to_owned()));
             }
             sections.push(vcx.section("Health", health));
+        }
+
+        if !self.limits.is_empty() {
+            let multi = self.limits.len() > 1;
+            let range = ValueRange::new(f64::from(MIN_END_THRESHOLD), 99.0).expect("valid threshold range");
+            let mut rows = Vec::new();
+            for (i, l) in self.limits.iter().enumerate() {
+                let bat = l.battery.clone();
+                let label = if multi {
+                    format!("Limit maximum charge ({})", l.battery)
+                } else {
+                    "Limit maximum charge".to_owned()
+                };
+                let mut toggle_row = form::row(
+                    label,
+                    toggle(l.is_limited())
+                        .enabled(!self.limit_busy)
+                        .on_toggle(move |on| Msg::LimitToggle(bat.clone(), on)),
+                )
+                .help("Stops charging below 100% to slow battery wear while plugged in.");
+                if i == 0 {
+                    toggle_row = toggle_row.entry("charge-limit");
+                }
+                rows.push(toggle_row);
+
+                if l.is_limited() {
+                    let current =
+                        self.limit_drafts.get(&l.battery).copied().unwrap_or(l.end).clamp(MIN_END_THRESHOLD, 99);
+                    let stop_label =
+                        if multi { format!("Stop charging {} at", l.battery) } else { "Stop charging at".to_owned() };
+                    let b_draft = l.battery.clone();
+                    let b_release = l.battery.clone();
+                    let b_step = l.battery.clone();
+                    let mut ctrl = row![
+                        slider(f64::from(current), range)
+                            .step(PositiveStep::ONE)
+                            .enabled(!self.limit_busy)
+                            .width(150.0)
+                            .on_change(move |v| Msg::LimitDraft(b_draft.clone(), v))
+                            .on_release(Msg::LimitCommit(b_release)),
+                        stepper(f64::from(current))
+                            .range(range)
+                            .step(PositiveStep::ONE)
+                            .suffix("%")
+                            .enabled(!self.limit_busy)
+                            .on_change(move |v| Msg::LimitStep(b_step.clone(), v)),
+                    ]
+                    .spacing(10.0)
+                    .align(Align::Center);
+                    if current != l.end {
+                        let b_apply = l.battery.clone();
+                        ctrl = ctrl.push(
+                            button("Apply").compact().enabled(!self.limit_busy).on_press(Msg::LimitCommit(b_apply)),
+                        );
+                    }
+                    let mut stop_row = form::row(stop_label, ctrl);
+                    if l.supports_start() {
+                        stop_row = stop_row.help(format!("Charging resumes below {}%.", default_start_for(current)));
+                    }
+                    rows.push(stop_row);
+                }
+            }
+            sections.push(vcx.section("Charge Limit", rows));
         }
 
         let p = self.profiles();
