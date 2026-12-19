@@ -1137,6 +1137,32 @@ pub struct UsageLoadResult {
     pub explicit_refresh: bool,
 }
 
+/// How stacked bars in the `Usage & Limits` activity/spend charts are grouped.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum UsageChartMode {
+    /// Stack each bar by model so you immediately see which model drove each spike.
+    #[default]
+    ByModel,
+    /// Stack each bar by token composition (Cached / Fresh / Output) or total spend.
+    ByType,
+}
+
+impl UsageChartMode {
+    pub fn index(self) -> usize {
+        match self {
+            UsageChartMode::ByModel => 0,
+            UsageChartMode::ByType => 1,
+        }
+    }
+
+    pub fn from_index(i: usize) -> UsageChartMode {
+        match i {
+            1 => UsageChartMode::ByType,
+            _ => UsageChartMode::ByModel,
+        }
+    }
+}
+
 /// State rendered on [`Page::Usage`].
 #[derive(Clone, Debug, Default)]
 pub struct UsagePanel {
@@ -1152,6 +1178,14 @@ pub struct UsagePanel {
     pub loading: bool,
     pub error: Option<String>,
     pub last_refreshed: Option<Millis>,
+    /// Whether the activity/spend chart stacks by model (default) or by token type / total.
+    pub chart_mode: UsageChartMode,
+    /// Active `(provider, model)` filter when the user clicks a model row to focus it.
+    pub selected_model: Option<(Option<CloudProvider>, String)>,
+    /// Pinned bucket index in `report.buckets` when the user clicks a chart bar to inspect it.
+    pub selected_bucket: Option<usize>,
+    /// Whether the Top conversations table is expanded beyond the initial preview count.
+    pub show_all_sessions: bool,
 }
 
 /// Editable generic & cloud-provider tool configuration shown on `Page::Tools`.
@@ -1497,6 +1531,11 @@ pub enum Msg {
     UsageTab(UsageTab),
     UsageRange(tasuke_models::UsageRange),
     UsageMachine(Option<String>),
+    UsageChartMode(UsageChartMode),
+    UsageSelectModel(Option<(Option<CloudProvider>, String)>),
+    UsageSelectBucket(Option<usize>),
+    UsageToggleSessions,
+    UsageOpenSession(String),
     UsageRefresh,
     UsageLoaded(Result<UsageLoadResult, String>),
     NewRemoteConversation(String),
@@ -6153,6 +6192,8 @@ impl Tasuke {
             Msg::UsageRange(range) => {
                 if self.usage_panel.range != range {
                     self.usage_panel.range = range;
+                    self.usage_panel.selected_bucket = None;
+                    self.usage_panel.show_all_sessions = false;
                     self.refresh_usage_if_live(cx, None);
                 }
             }
@@ -6164,7 +6205,38 @@ impl Tasuke {
                     self.usage_panel.probe_outcomes.clear();
                     self.usage_panel.probe_notice = None;
                     self.usage_panel.error = None;
+                    self.usage_panel.selected_model = None;
+                    self.usage_panel.selected_bucket = None;
+                    self.usage_panel.show_all_sessions = false;
                     self.refresh_usage_if_live(cx, Some(false));
+                }
+            }
+            Msg::UsageChartMode(mode) => {
+                self.usage_panel.chart_mode = mode;
+            }
+            Msg::UsageSelectModel(model) => {
+                if self.usage_panel.selected_model == model {
+                    self.usage_panel.selected_model = None;
+                } else {
+                    self.usage_panel.selected_model = model;
+                }
+                self.usage_panel.show_all_sessions = false;
+            }
+            Msg::UsageSelectBucket(idx) => {
+                if self.usage_panel.selected_bucket == idx {
+                    self.usage_panel.selected_bucket = None;
+                } else {
+                    self.usage_panel.selected_bucket = idx;
+                }
+            }
+            Msg::UsageToggleSessions => {
+                self.usage_panel.show_all_sessions = !self.usage_panel.show_all_sessions;
+            }
+            Msg::UsageOpenSession(session_id) => {
+                if let Some(machine) = self.usage_panel.machine.clone() {
+                    self.handle(Msg::OpenRemoteSession { machine, session_id }, cx);
+                } else if let Some(conv_id) = self.local_conv_for_session(&session_id) {
+                    self.handle(Msg::Show(Page::Conversation(conv_id)), cx);
                 }
             }
             Msg::UsageRefresh => {
@@ -6187,6 +6259,16 @@ impl Tasuke {
                             return;
                         }
                         if loaded.report.range == self.usage_panel.range {
+                            if let Some(idx) = self.usage_panel.selected_bucket
+                                && idx >= loaded.report.buckets.len()
+                            {
+                                self.usage_panel.selected_bucket = None;
+                            }
+                            if let Some((p, ref m)) = self.usage_panel.selected_model
+                                && !loaded.report.by_model.iter().any(|r| r.provider == p && r.model == *m)
+                            {
+                                self.usage_panel.selected_model = None;
+                            }
                             self.usage_panel.report = Some(loaded.report);
                             self.usage_panel.error = None;
                         }
@@ -6636,6 +6718,25 @@ impl Tasuke {
             }
             Msg::Hover(which) => self.hovered = which,
         }
+    }
+
+    /// Look up an already-loaded local conversation matching a saved session ID.
+    pub fn local_conv_for_session(&self, session_id: &str) -> Option<ConvId> {
+        #[cfg(feature = "live")]
+        if let Some(c) = self
+            .conversations
+            .iter()
+            .find(|c| c.remote.is_none() && c.session.as_ref().is_some_and(|s| s.id().as_str() == session_id))
+        {
+            return Some(c.id);
+        }
+        if let Some(raw) = session_id.strip_prefix("conv-")
+            && let Ok(num) = raw.parse::<u64>()
+            && let Some(c) = self.conversations.iter().find(|c| c.remote.is_none() && c.id.0 == num)
+        {
+            return Some(c.id);
+        }
+        None
     }
 
     fn refresh_machines_if_live(&mut self, cx: &mut Cx<Msg>) {

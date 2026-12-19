@@ -124,7 +124,7 @@ pub fn run_usage(args: &[String]) -> i32 {
 
     let host_suffix = machine.as_deref().map(|h| format!(" on {h}")).unwrap_or_default();
     let t = &report.totals;
-    if t.turns == 0 {
+    if t.turns == 0 && report.unmetered_turns == 0 {
         println!("No recorded token usage in the last {}{host_suffix}.", range.label());
         return 0;
     }
@@ -143,8 +143,13 @@ pub fn run_usage(args: &[String]) -> i32 {
     } else {
         " · $0 (local)".to_owned()
     };
+    let peak_part = if t.max_prompt_tokens > 0 {
+        format!(" · peak {} ctx", format_tokens(t.max_prompt_tokens))
+    } else {
+        String::new()
+    };
     println!(
-        "Usage ({}{host_suffix}) · {} turns · {} input ({hit}% cached) · {} output{cost_part}",
+        "Usage ({}{host_suffix}) · {} turns · {} input ({hit}% cached) · {} output{peak_part}{cost_part}",
         range.label(),
         t.turns,
         format_tokens(t.prompt_tokens),
@@ -152,12 +157,48 @@ pub fn run_usage(args: &[String]) -> i32 {
     );
     println!();
 
+    let total_all = t.total_tokens().max(1);
     let mut tbl = Table::default();
-    tbl.row(["PROVIDER", "MODEL", "TURNS", "INPUT", "CACHED", "OUTPUT", "EST. COST"]);
+    tbl.row(["PROVIDER", "MODEL", "SHARE", "TURNS", "INPUT", "CACHED", "OUTPUT", "PEAK CTX", "EST. COST"]);
     for row in &report.by_model {
-        let provider = row.provider.map_or("Local", |p| p.company());
+        let provider = if row.is_local() {
+            if row.hosts.is_empty() {
+                "Local".to_owned()
+            } else {
+                format!("Local ({})", row.hosts.join(","))
+            }
+        } else {
+            row.provider.map_or("Local", |p| p.company()).to_owned()
+        };
+        if row.totals.turns == 0 && row.unmetered_turns > 0 {
+            tbl.row([
+                provider,
+                row.display_name().to_owned(),
+                "—".to_owned(),
+                format!("{}*", row.unmetered_turns),
+                "—".to_owned(),
+                "—".to_owned(),
+                "—".to_owned(),
+                "—".to_owned(),
+                "—".to_owned(),
+            ]);
+            continue;
+        }
+        let share = {
+            let pct = (row.totals.total_tokens() as f64 / total_all as f64) * 100.0;
+            if pct > 0.0 && pct < 1.0 {
+                "<1%".to_owned()
+            } else {
+                format!("{}%", pct.round() as u64)
+            }
+        };
         let cached = if row.totals.prompt_tokens > 0 {
             format!("{} ({}%)", format_tokens(row.totals.cached_tokens), (row.totals.cache_hit_ratio() * 100.0).round() as u64)
+        } else {
+            "—".to_owned()
+        };
+        let peak = if row.totals.max_prompt_tokens > 0 {
+            format_tokens(row.totals.max_prompt_tokens)
         } else {
             "—".to_owned()
         };
@@ -169,16 +210,53 @@ pub fn run_usage(args: &[String]) -> i32 {
             "—".to_owned()
         };
         tbl.row([
-            provider.to_owned(),
-            row.model.clone(),
+            provider,
+            row.display_name().to_owned(),
+            share,
             row.totals.turns.to_string(),
             format_tokens(row.totals.prompt_tokens),
             cached,
             format_tokens(row.totals.completion_tokens),
+            peak,
             cost,
         ]);
     }
     print!("{}", tbl.render(0));
+    if report.unmetered_turns > 0 {
+        println!("\n* {} completed turn(s) without reported token counts.", report.unmetered_turns);
+    }
+
+    if !report.top_sessions.is_empty() {
+        println!("\nTop conversations:");
+        let mut stbl = Table::default();
+        stbl.row(["CONVERSATION", "MODEL", "TURNS", "TOKENS", "PEAK CTX", "EST. COST"]);
+        for s in report.top_sessions.iter().take(8) {
+            let model = if s.models.len() > 1 {
+                format!("{} +{}", s.primary_display_model(), s.models.len() - 1)
+            } else {
+                s.primary_display_model().to_owned()
+            };
+            let peak = if s.totals.max_prompt_tokens > 0 {
+                format_tokens(s.totals.max_prompt_tokens)
+            } else {
+                "—".to_owned()
+            };
+            let cost = if s.totals.estimated_cost_usd > 0.0 {
+                format!("~{}", format_usd(s.totals.estimated_cost_usd))
+            } else {
+                "$0".to_owned()
+            };
+            stbl.row([
+                s.title.clone(),
+                model,
+                s.totals.turns.to_string(),
+                format_tokens(s.totals.total_tokens()),
+                peak,
+                cost,
+            ]);
+        }
+        print!("{}", stbl.render(0));
+    }
     0
 }
 

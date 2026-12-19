@@ -89,9 +89,18 @@ pub struct UsageTotals {
     pub cached_tokens: u64,
     pub cache_write_tokens: u64,
     pub completion_tokens: u64,
+    /// Peak single-request prompt / context size observed across turns.
+    #[serde(default)]
+    pub max_prompt_tokens: u64,
     pub turns: u64,
     pub requests: u64,
     pub tool_calls: u64,
+    /// Total wall-clock seconds spent waiting on model inference.
+    #[serde(default)]
+    pub llm_seconds: f64,
+    /// Turns originating from delegated subagents (`sessions/delegated/`).
+    #[serde(default)]
+    pub delegated_turns: u64,
     /// Estimated API-equivalent cost in USD (cloud models only; local models are 0.0).
     pub estimated_cost_usd: f64,
     /// Estimated USD saved from prompt-cache hits compared to uncached input pricing.
@@ -116,31 +125,103 @@ impl UsageTotals {
         }
     }
 
+    /// Average total tokens per metered turn.
+    pub fn avg_tokens_per_turn(&self) -> u64 {
+        if self.turns == 0 { 0 } else { self.total_tokens() / self.turns }
+    }
+
+    /// Average output tokens per metered turn.
+    pub fn avg_output_per_turn(&self) -> u64 {
+        if self.turns == 0 { 0 } else { self.completion_tokens / self.turns }
+    }
+
     pub fn add_assign(&mut self, other: &UsageTotals) {
         self.prompt_tokens = self.prompt_tokens.saturating_add(other.prompt_tokens);
         self.cached_tokens = self.cached_tokens.saturating_add(other.cached_tokens);
         self.cache_write_tokens = self.cache_write_tokens.saturating_add(other.cache_write_tokens);
         self.completion_tokens = self.completion_tokens.saturating_add(other.completion_tokens);
+        self.max_prompt_tokens = self.max_prompt_tokens.max(other.max_prompt_tokens);
         self.turns = self.turns.saturating_add(other.turns);
         self.requests = self.requests.saturating_add(other.requests);
         self.tool_calls = self.tool_calls.saturating_add(other.tool_calls);
+        self.llm_seconds += other.llm_seconds;
+        self.delegated_turns = self.delegated_turns.saturating_add(other.delegated_turns);
         self.estimated_cost_usd += other.estimated_cost_usd;
         self.cache_savings_usd += other.cache_savings_usd;
     }
 }
 
 /// Aggregated usage for one `(provider, model)` pair.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ModelUsageRow {
     pub provider: Option<CloudProvider>,
     pub model: String,
     pub totals: UsageTotals,
     pub pricing_known: bool,
+    /// Peer machine hostnames that served this local model over the tailnet.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hosts: Vec<String>,
+    /// Number of distinct conversations that used this model in the timeframe.
+    #[serde(default)]
+    pub sessions: u64,
+    /// Mean server-reported decode speed (tokens/sec), when reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avg_decode_tps: Option<f32>,
+    /// Unix timestamp of the most recent turn with this model in the timeframe.
+    #[serde(default)]
+    pub last_used_at: u64,
+    /// Completed turns recorded for this model whose harness reported zero tokens.
+    #[serde(default)]
+    pub unmetered_turns: u64,
 }
 
 impl ModelUsageRow {
     pub fn is_local(&self) -> bool {
         self.provider.is_none()
+    }
+
+    /// True when turns came from legacy local logs recorded before per-turn model IDs were persisted.
+    pub fn is_legacy_unnamed_local(&self) -> bool {
+        self.provider.is_none() && self.model == "local"
+    }
+
+    /// Human-readable model label for tables and charts.
+    pub fn display_name(&self) -> &str {
+        if self.is_legacy_unnamed_local() {
+            "Local model (unrecorded)"
+        } else {
+            &self.model
+        }
+    }
+}
+
+/// Per-model token and cost slice inside a single [`UsageBucket`].
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct BucketModelSlice {
+    pub provider: Option<CloudProvider>,
+    pub model: String,
+    pub prompt_tokens: u64,
+    pub cached_tokens: u64,
+    pub completion_tokens: u64,
+    pub turns: u64,
+    pub estimated_cost_usd: f64,
+}
+
+impl BucketModelSlice {
+    pub fn total_tokens(&self) -> u64 {
+        self.prompt_tokens.saturating_add(self.completion_tokens)
+    }
+
+    pub fn fresh_prompt_tokens(&self) -> u64 {
+        self.prompt_tokens.saturating_sub(self.cached_tokens)
+    }
+
+    pub fn display_name(&self) -> &str {
+        if self.provider.is_none() && self.model == "local" {
+            "Local model (unrecorded)"
+        } else {
+            &self.model
+        }
     }
 }
 
@@ -154,11 +235,47 @@ pub struct UsageBucket {
     pub completion_tokens: u64,
     pub turns: u64,
     pub estimated_cost_usd: f64,
+    /// Per-model breakdown inside this bucket, sorted descending by total tokens.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub by_model: Vec<BucketModelSlice>,
 }
 
 impl UsageBucket {
     pub fn total_tokens(&self) -> u64 {
         self.prompt_tokens.saturating_add(self.completion_tokens)
+    }
+
+    pub fn fresh_prompt_tokens(&self) -> u64 {
+        self.prompt_tokens.saturating_sub(self.cached_tokens)
+    }
+}
+
+/// Aggregated token and cost usage for one conversation in the timeframe.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct SessionUsageRow {
+    pub session_id: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    #[serde(default)]
+    pub delegated: bool,
+    #[serde(default)]
+    pub last_at_secs: u64,
+    pub primary_provider: Option<CloudProvider>,
+    pub primary_model: String,
+    /// Distinct model IDs used in this conversation during the timeframe (primary first).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub models: Vec<String>,
+    pub totals: UsageTotals,
+}
+
+impl SessionUsageRow {
+    pub fn primary_display_model(&self) -> &str {
+        if self.primary_provider.is_none() && self.primary_model == "local" {
+            "Local model (unrecorded)"
+        } else {
+            &self.primary_model
+        }
     }
 }
 
@@ -170,8 +287,28 @@ pub struct UsageReport {
     pub totals: UsageTotals,
     pub cloud_turns: u64,
     pub local_turns: u64,
+    /// Total distinct conversations with metered usage in the timeframe.
+    #[serde(default)]
+    pub total_sessions: u64,
+    /// Completed turns in the timeframe whose harness did not report token counts.
+    #[serde(default)]
+    pub unmetered_turns: u64,
     pub by_model: Vec<ModelUsageRow>,
     pub buckets: Vec<UsageBucket>,
+    /// Top conversations in the timeframe ordered by total tokens.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub top_sessions: Vec<SessionUsageRow>,
+}
+
+/// Componentized API-equivalent cost breakdown in USD.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct CostBreakdown {
+    pub fresh_input_usd: f64,
+    pub cached_input_usd: f64,
+    pub cache_write_usd: f64,
+    pub output_usd: f64,
+    pub total_usd: f64,
+    pub cache_savings_usd: f64,
 }
 
 /// Public API-equivalent list rates in USD per 1,000,000 tokens.
@@ -223,6 +360,38 @@ pub fn reference_rates(provider: Option<CloudProvider>, model: &str) -> Option<M
     }
 }
 
+/// Estimate a componentized API-equivalent cost breakdown in USD (`None` for local / unknown models).
+///
+/// `prompt_tokens` is total input (fresh + cached read + cache write), matching `tasuke_agent::Usage`.
+pub fn estimate_cost_breakdown_usd(
+    provider: Option<CloudProvider>,
+    model: &str,
+    prompt_tokens: u64,
+    cached_tokens: u64,
+    cache_write_tokens: u64,
+    completion_tokens: u64,
+) -> Option<CostBreakdown> {
+    let rates = reference_rates(provider, model)?;
+    let cached = cached_tokens.min(prompt_tokens);
+    let write = cache_write_tokens.min(prompt_tokens.saturating_sub(cached));
+    let fresh = prompt_tokens.saturating_sub(cached).saturating_sub(write);
+    let per_m = 1_000_000.0;
+    let fresh_input_usd = (fresh as f64 * rates.input_per_m) / per_m;
+    let cached_input_usd = (cached as f64 * rates.cache_read_per_m) / per_m;
+    let cache_write_usd = (write as f64 * rates.cache_write_per_m) / per_m;
+    let output_usd = (completion_tokens as f64 * rates.output_per_m) / per_m;
+    let total_usd = fresh_input_usd + cached_input_usd + cache_write_usd + output_usd;
+    let cache_savings_usd = (cached as f64 * (rates.input_per_m - rates.cache_read_per_m).max(0.0)) / per_m;
+    Some(CostBreakdown {
+        fresh_input_usd,
+        cached_input_usd,
+        cache_write_usd,
+        output_usd,
+        total_usd,
+        cache_savings_usd,
+    })
+}
+
 /// Estimate `(cost_usd, cache_savings_usd)` for one turn or aggregate.
 ///
 /// `prompt_tokens` is total input (fresh + cached read + cache write), matching `tasuke_agent::Usage`.
@@ -234,18 +403,15 @@ pub fn estimate_cost_usd(
     cache_write_tokens: u64,
     completion_tokens: u64,
 ) -> Option<(f64, f64)> {
-    let rates = reference_rates(provider, model)?;
-    let cached = cached_tokens.min(prompt_tokens);
-    let write = cache_write_tokens.min(prompt_tokens.saturating_sub(cached));
-    let fresh = prompt_tokens.saturating_sub(cached).saturating_sub(write);
-    let per_m = 1_000_000.0;
-    let cost = (fresh as f64 * rates.input_per_m
-        + cached as f64 * rates.cache_read_per_m
-        + write as f64 * rates.cache_write_per_m
-        + completion_tokens as f64 * rates.output_per_m)
-        / per_m;
-    let savings = (cached as f64 * (rates.input_per_m - rates.cache_read_per_m).max(0.0)) / per_m;
-    Some((cost, savings))
+    let b = estimate_cost_breakdown_usd(
+        provider,
+        model,
+        prompt_tokens,
+        cached_tokens,
+        cache_write_tokens,
+        completion_tokens,
+    )?;
+    Some((b.total_usd, b.cache_savings_usd))
 }
 
 /// Format a UTC Unix timestamp as a short bucket label (`"14:00"` for hourly, `"Dec 18"` for daily).

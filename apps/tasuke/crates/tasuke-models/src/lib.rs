@@ -59,6 +59,6 @@ pub use tools_config::{
 };
 pub use units::{Bytes, BytesPerSecond, BytesPerToken, ContextTokens, ModelId, Port, TokensPerSecond};
 pub use usage_report::{
-    ModelRates, ModelUsageRow, UsageBucket, UsageRange, UsageReport, UsageTotals, estimate_cost_usd,
-    format_bucket_label, reference_rates,
+    BucketModelSlice, CostBreakdown, ModelRates, ModelUsageRow, SessionUsageRow, UsageBucket, UsageRange, UsageReport,
+    UsageTotals, estimate_cost_breakdown_usd, estimate_cost_usd, format_bucket_label, reference_rates,
 };

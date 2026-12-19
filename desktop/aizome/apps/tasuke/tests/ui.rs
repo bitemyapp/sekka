@@ -2830,10 +2830,10 @@ fn provider_rate_limits_surface_in_popover_and_sidebar_isolated_by_auth_kind() {
 #[test]
 fn usage_page_switches_between_limits_tokens_and_cost_tabs() {
     use tasuke_models::{
-        CloudProvider, LimitAuthKind, LimitStatus, ModelUsageRow, RateLimitSnapshot, RateLimitWindow, UsageBucket,
-        UsageRange, UsageReport, UsageTotals,
+        BucketModelSlice, CloudProvider, LimitAuthKind, LimitStatus, ModelUsageRow, RateLimitSnapshot, RateLimitWindow,
+        SessionUsageRow, UsageBucket, UsageRange, UsageReport, UsageTotals,
     };
-    use tasuke_window::app::{Msg, Page, UsageTab};
+    use tasuke_window::app::{Msg, Page, UsageChartMode, UsageTab};
 
     let app = Tasuke::fixture("home").expect("home fixture");
     let mut h = harness_from(app);
@@ -2861,6 +2861,8 @@ fn usage_page_switches_between_limits_tokens_and_cost_tabs() {
         }],
         observed_at: now_secs,
     });
+    let first_conv_id = h.program().conversations[0].id;
+    let first_conv_sid = format!("conv-{}", first_conv_id.0);
     h.program_mut().usage_panel.report = Some(UsageReport {
         range: UsageRange::Days7,
         generated_at: now_secs,
@@ -2869,14 +2871,19 @@ fn usage_page_switches_between_limits_tokens_and_cost_tabs() {
             cached_tokens: 360_000,
             cache_write_tokens: 10_000,
             completion_tokens: 18_000,
+            max_prompt_tokens: 64_000,
             turns: 14,
             requests: 28,
             tool_calls: 22,
+            llm_seconds: 184.0,
+            delegated_turns: 1,
             estimated_cost_usd: 1.48,
             cache_savings_usd: 0.97,
         },
         cloud_turns: 9,
         local_turns: 5,
+        total_sessions: 2,
+        unmetered_turns: 0,
         by_model: vec![
             ModelUsageRow {
                 provider: Some(CloudProvider::Anthropic),
@@ -2886,13 +2893,21 @@ fn usage_page_switches_between_limits_tokens_and_cost_tabs() {
                     cached_tokens: 280_000,
                     cache_write_tokens: 10_000,
                     completion_tokens: 14_000,
+                    max_prompt_tokens: 64_000,
                     turns: 9,
                     requests: 20,
                     tool_calls: 17,
+                    llm_seconds: 120.0,
+                    delegated_turns: 0,
                     estimated_cost_usd: 1.48,
                     cache_savings_usd: 0.97,
                 },
                 pricing_known: true,
+                hosts: vec![],
+                sessions: 1,
+                avg_decode_tps: None,
+                last_used_at: now_secs.saturating_sub(600),
+                unmetered_turns: 0,
             },
             ModelUsageRow {
                 provider: None,
@@ -2902,13 +2917,21 @@ fn usage_page_switches_between_limits_tokens_and_cost_tabs() {
                     cached_tokens: 80_000,
                     cache_write_tokens: 0,
                     completion_tokens: 4_000,
+                    max_prompt_tokens: 28_000,
                     turns: 5,
                     requests: 8,
                     tool_calls: 5,
+                    llm_seconds: 64.0,
+                    delegated_turns: 1,
                     estimated_cost_usd: 0.0,
                     cache_savings_usd: 0.0,
                 },
                 pricing_known: false,
+                hosts: vec!["sekka-5090".into()],
+                sessions: 1,
+                avg_decode_tps: Some(72.0),
+                last_used_at: now_secs.saturating_sub(300),
+                unmetered_turns: 0,
             },
         ],
         buckets: vec![
@@ -2920,6 +2943,26 @@ fn usage_page_switches_between_limits_tokens_and_cost_tabs() {
                 completion_tokens: 8_000,
                 turns: 6,
                 estimated_cost_usd: 0.62,
+                by_model: vec![
+                    BucketModelSlice {
+                        provider: Some(CloudProvider::Anthropic),
+                        model: "claude-sonnet-5-5".into(),
+                        prompt_tokens: 150_000,
+                        cached_tokens: 120_000,
+                        completion_tokens: 6_000,
+                        turns: 4,
+                        estimated_cost_usd: 0.62,
+                    },
+                    BucketModelSlice {
+                        provider: None,
+                        model: "gemma-4-31b".into(),
+                        prompt_tokens: 50_000,
+                        cached_tokens: 40_000,
+                        completion_tokens: 2_000,
+                        turns: 2,
+                        estimated_cost_usd: 0.0,
+                    },
+                ],
             },
             UsageBucket {
                 start_secs: now_secs,
@@ -2929,8 +2972,52 @@ fn usage_page_switches_between_limits_tokens_and_cost_tabs() {
                 completion_tokens: 10_000,
                 turns: 8,
                 estimated_cost_usd: 0.86,
+                by_model: vec![
+                    BucketModelSlice {
+                        provider: Some(CloudProvider::Anthropic),
+                        model: "claude-sonnet-5-5".into(),
+                        prompt_tokens: 200_000,
+                        cached_tokens: 160_000,
+                        completion_tokens: 8_000,
+                        turns: 5,
+                        estimated_cost_usd: 0.86,
+                    },
+                    BucketModelSlice {
+                        provider: None,
+                        model: "gemma-4-31b".into(),
+                        prompt_tokens: 50_000,
+                        cached_tokens: 40_000,
+                        completion_tokens: 2_000,
+                        turns: 3,
+                        estimated_cost_usd: 0.0,
+                    },
+                ],
             },
         ],
+        top_sessions: vec![SessionUsageRow {
+            session_id: first_conv_sid.clone(),
+            title: "Audit token usage".into(),
+            project: Some("sekka".into()),
+            delegated: false,
+            last_at_secs: now_secs.saturating_sub(300),
+            primary_provider: Some(CloudProvider::Anthropic),
+            primary_model: "claude-sonnet-5-5".into(),
+            models: vec!["claude-sonnet-5-5".into(), "gemma-4-31b".into()],
+            totals: UsageTotals {
+                prompt_tokens: 350_000,
+                cached_tokens: 280_000,
+                cache_write_tokens: 10_000,
+                completion_tokens: 14_000,
+                max_prompt_tokens: 64_000,
+                turns: 9,
+                requests: 20,
+                tool_calls: 17,
+                llm_seconds: 120.0,
+                delegated_turns: 0,
+                estimated_cost_usd: 1.48,
+                cache_savings_usd: 0.97,
+            },
+        }],
     });
 
     h.send(Msg::Show(Page::Usage));
@@ -2944,19 +3031,40 @@ fn usage_page_switches_between_limits_tokens_and_cost_tabs() {
     assert!(tok_texts.iter().any(|t| t == "468k"), "{tok_texts:?}");
     assert!(tok_texts.iter().any(|t| t == "claude-sonnet-5-5"), "{tok_texts:?}");
     assert!(tok_texts.iter().any(|t| t == "gemma-4-31b"), "{tok_texts:?}");
+    assert!(tok_texts.iter().any(|t| t == "via sekka-5090"), "{tok_texts:?}");
+    assert!(tok_texts.iter().any(|t| t == "Audit token usage"), "{tok_texts:?}");
+
+    // Clicking a model filters KPIs & shows the filter banner; clicking again clears it.
+    h.send(Msg::UsageSelectModel(Some((None, "gemma-4-31b".into()))));
+    let filtered_texts = h.texts(w);
+    assert!(filtered_texts.iter().any(|t| t == "Filtered to gemma-4-31b"), "{filtered_texts:?}");
+    assert!(filtered_texts.iter().any(|t| t == "104k"), "{filtered_texts:?}");
+    h.send(Msg::UsageSelectModel(None));
+
+    // Chart mode toggle & clicking a bucket pins its detail inspector.
+    h.send(Msg::UsageChartMode(UsageChartMode::ByType));
+    assert_eq!(h.program().usage_panel.chart_mode, UsageChartMode::ByType);
+    h.send(Msg::UsageSelectBucket(Some(1)));
+    let pinned_texts = h.texts(w);
+    assert!(pinned_texts.iter().any(|t| t.starts_with("Dec 18 · 260k tokens")), "{pinned_texts:?}");
+    h.send(Msg::UsageSelectBucket(None));
 
     h.send(Msg::UsageTab(UsageTab::Cost));
     let cost_texts = h.texts(w);
     assert!(cost_texts.iter().any(|t| t == "$1.48"), "{cost_texts:?}");
     assert!(cost_texts.iter().any(|t| t == "$0.97"), "{cost_texts:?}");
     assert!(cost_texts.iter().any(|t| t == "$0.00"), "{cost_texts:?}");
+
+    // Clicking an openable top conversation jumps straight to that conversation.
+    h.send(Msg::UsageOpenSession(first_conv_sid));
+    assert_eq!(h.program().page, Page::Conversation(first_conv_id));
 }
 
 #[test]
 fn usage_page_renders_probed_cli_details_and_switches_fleet_machines() {
     use tasuke_models::{
         CloudProvider, LimitAuthKind, LimitStatus, ProbeState, ProviderProbeOutcome, RateLimitSnapshot, RateLimitStore,
-        RateLimitWindow, UsageRange, UsageReport, UsageTotals,
+        RateLimitWindow, UsageRange, UsageReport,
     };
     use tasuke_window::app::{MachineEntry, Msg, Page, UsageLoadResult};
 
@@ -3044,11 +3152,7 @@ fn usage_page_renders_probed_cli_details_and_switches_fleet_machines() {
         report: UsageReport {
             range: UsageRange::Days7,
             generated_at: now_secs,
-            totals: UsageTotals::default(),
-            cloud_turns: 0,
-            local_turns: 0,
-            by_model: vec![],
-            buckets: vec![],
+            ..UsageReport::default()
         },
         limits: remote_store,
         outcomes: vec![ProviderProbeOutcome {
