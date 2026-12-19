@@ -1117,3 +1117,26 @@ fn issues_pane_in_night_and_day() {
         assert_golden(&mut h, w, format!("tests/snapshots/issues-pane-{name}.png"), 1.0);
     }
 }
+
+#[test]
+fn gear_menu_and_git_activity_in_night_and_day() {
+    use tasuke_window::app::Msg;
+    for (theme, name) in THEMES {
+        let mut app = common::issues_app();
+        app.settings_menu_open = true;
+        let mut h = Harness::with(app, Appearance { theme, ..Appearance::default() }, false);
+        let w = h.window();
+        h.resize(w, aizome_kit::Size::new(1200.0, 760.0));
+        h.settle(Duration::from_secs(10), |t| t.thumbs.values().all(|t| !matches!(t, Thumb::Loading)));
+        assert_golden(&mut h, w, format!("tests/snapshots/gear-menu-{name}.png"), 1.0);
+
+        let mut app = common::git_rail_app();
+        app.git_rail.open = false;
+        let mut h = Harness::with(app, Appearance { theme, ..Appearance::default() }, false);
+        let w = h.window();
+        h.resize(w, aizome_kit::Size::new(1280.0, 820.0));
+        h.send(Msg::GitActivityOpen { project: None });
+        h.settle(Duration::from_secs(10), |t| t.thumbs.values().all(|t| !matches!(t, Thumb::Loading)));
+        assert_golden(&mut h, w, format!("tests/snapshots/git-activity-{name}.png"), 1.0);
+    }
+}

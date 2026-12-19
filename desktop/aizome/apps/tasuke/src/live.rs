@@ -2693,7 +2693,7 @@ pub fn refresh_git_prs_batched(
                 "--limit",
                 "30",
                 "--json",
-                "number,headRefName,baseRefName,state,isDraft,mergeable,mergeStateStatus,reviewDecision,statusCheckRollup,closingIssuesReferences,url",
+                "number,title,headRefName,baseRefName,state,isDraft,mergeable,mergeStateStatus,reviewDecision,statusCheckRollup,closingIssuesReferences,url",
             ])
             .stdin(Stdio::null())
             .stderr(Stdio::null())
@@ -2719,6 +2719,12 @@ pub fn refresh_git_prs_batched(
                 item.get("state").and_then(serde_json::Value::as_str),
                 item.get("isDraft").and_then(serde_json::Value::as_bool).unwrap_or(false),
             );
+            let title = item
+                .get("title")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
             let base_branch = item.get("baseRefName").and_then(serde_json::Value::as_str).map(str::to_owned);
             let url = item.get("url").and_then(serde_json::Value::as_str).map(str::to_owned);
             let mergeable = parse_mergeable(
@@ -2749,6 +2755,7 @@ pub fn refresh_git_prs_batched(
             }
             details.push(GitPrDetail {
                 number,
+                title,
                 state,
                 head_branch: head_branch.to_owned(),
                 base_branch,

@@ -20,6 +20,7 @@ const MAX_COMMIT_LOG_BRANCHES: usize = 12;
 const MAX_WORKTREES: usize = 12;
 const MAX_DIRTY_FILES: usize = 40;
 const MAX_RECENT_COMMITS: usize = 5;
+const MAX_TRUNK_COMMITS: usize = 10;
 const MAX_STACK_DEPTH: u8 = 3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -750,8 +751,23 @@ pub fn inspect_repo(root: &Path, pr_bases: &HashMap<String, String>) -> Option<R
         };
 
         let mut recent_commits = Vec::new();
-        if !is_trunk
-            && commit_logs_fetched < MAX_COMMIT_LOG_BRANCHES
+        if is_trunk {
+            if let Some(log_out) = git_cmd(
+                root,
+                &["log", &format!("-n{MAX_TRUNK_COMMITS}"), "--format=%h%x1f%ct%x1f%s", &b.name],
+            ) {
+                for line in log_out.lines() {
+                    let cols: Vec<&str> = line.split('\x1f').collect();
+                    if cols.len() >= 3 {
+                        recent_commits.push(CommitSummary {
+                            sha: cols[0].trim().to_owned(),
+                            committer_unix: cols[1].trim().parse().unwrap_or(0),
+                            subject: cols[2..].join(" ").trim().to_owned(),
+                        });
+                    }
+                }
+            }
+        } else if commit_logs_fetched < MAX_COMMIT_LOG_BRANCHES
             && (worktree_path.is_some() || ahead > 0)
             && let Some(parent) = parent_branch.as_deref()
             && local_names.contains(parent)

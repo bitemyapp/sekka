@@ -1247,8 +1247,9 @@ fn the_sidebar_finds_conversations() {
     assert!(h.texts(w).iter().any(|t| t == "Clean up old system versions"), "{:?}", h.texts(w));
 }
 
-/// Sidebar navigation switches directly between sections, and the model
-/// comparison is a page under Models with a way back.
+/// Sidebar gear menu opens every settings/navigation section, bottom strip
+/// buttons open Usage/Git Activity/Issues, and every page turns the bottom
+/// strip into a Back button.
 #[test]
 fn settings_are_tabs_in_one_place() {
     let mut h = harness("home");
@@ -1260,15 +1261,26 @@ fn settings_are_tabs_in_one_place() {
         ("Machines", Page::Machines),
         ("Voice & HUD", Page::Voice),
         ("Projects", Page::Projects),
+        ("Tools", Page::Tools),
         ("Models", Page::Models),
     ] {
-        assert!(h.click_text(w, label), "sidebar link {label}");
+        let gear = h.find_id(w, "sidebar-bar-settings").expect("gear button");
+        h.click(w, gear.center());
+        assert!(h.click_text(w, label), "sidebar gear link {label}");
         assert_eq!(h.program().page, expected, "{label}");
+        let back = h.find_id(w, "sidebar-back").unwrap_or_else(|| panic!("sidebar back on {label}"));
+        h.click(w, back.center());
     }
-    for (id, expected) in [("sidebar-bar-tools", Page::Tools), ("sidebar-bar-usage", Page::Usage)] {
+    for (id, expected) in [
+        ("sidebar-bar-git-activity", Page::GitActivity),
+        ("sidebar-bar-issues", Page::Issues),
+        ("sidebar-bar-usage", Page::Usage),
+    ] {
         let btn = h.find_id(w, id).unwrap_or_else(|| panic!("sidebar bottom button {id}"));
         h.click(w, btn.center());
         assert_eq!(h.program().page, expected, "{id}");
+        let back = h.find_id(w, "sidebar-back").unwrap_or_else(|| panic!("sidebar back on {id}"));
+        h.click(w, back.center());
     }
     h.send(Msg::Show(Page::Compare));
     let back = h.find_id(w, "compare-back").expect("a way back");
@@ -3639,15 +3651,16 @@ fn issues_pane_sidebar_bar_back_takeover_and_start_conversation() {
     use tasuke_window::app::{Msg, Page};
     use tasuke_window::issues::IssueFilter;
 
-    // Non-git fixtures still show the 4-icon bottom strip so Git & Issues are always one click away.
+    // Non-git fixtures still show the 5-icon bottom strip so Git & Issues are always one click away.
     let plain = Tasuke::fixture("home").expect("home fixture");
     let h_plain = harness_from(plain);
     let w_plain = h_plain.window();
-    assert!(h_plain.find_id(w_plain, "sidebar-bar-tools").is_some());
-    assert!(h_plain.find_id(w_plain, "sidebar-bar-git").is_some());
+    assert!(h_plain.find_id(w_plain, "sidebar-bar-settings").is_some());
+    assert!(h_plain.find_id(w_plain, "sidebar-bar-git-activity").is_some());
     assert!(h_plain.find_id(w_plain, "sidebar-bar-issues").is_some());
     assert!(h_plain.find_id(w_plain, "sidebar-bar-usage").is_some());
-    assert!(h_plain.find_id(w_plain, "issues-back").is_none());
+    assert!(h_plain.find_id(w_plain, "sidebar-bar-git-rail").is_some());
+    assert!(h_plain.find_id(w_plain, "sidebar-back").is_none());
 
     let mut app = common::issues_app();
     app.git_rail.open = true;
@@ -3656,25 +3669,27 @@ fn issues_pane_sidebar_bar_back_takeover_and_start_conversation() {
     let Page::Conversation(prev_conv) = h.program().page else { panic!("expected conversation") };
     h.resize(w, aizome_kit::Size::new(1360.0, 780.0));
 
-    // All 4 bottom icons render alongside open count; Back is absent until Page::Issues opens.
-    assert!(h.find_id(w, "sidebar-bar-tools").is_some());
-    assert!(h.find_id(w, "sidebar-bar-git").is_some());
+    // All 5 bottom icons render alongside open count; Back is absent until a page opens.
+    assert!(h.find_id(w, "sidebar-bar-settings").is_some());
+    assert!(h.find_id(w, "sidebar-bar-git-activity").is_some());
     assert!(h.find_id(w, "sidebar-bar-issues").is_some());
     assert!(h.find_id(w, "sidebar-bar-usage").is_some());
-    assert!(h.find_id(w, "issues-back").is_none());
+    assert!(h.find_id(w, "sidebar-bar-git-rail").is_some());
+    assert!(h.find_id(w, "sidebar-back").is_none());
     assert!(h.texts(w).iter().any(|t| t == "5 iss"), "{:?}", h.texts(w));
     // Linked branch ref shows in the Git rail.
     assert!(h.texts(w).iter().any(|t| t == "412"), "{:?}", h.texts(w));
 
-    // Opening Page::Issues replaces the 4 icons with full-width Back and hides the right rail.
+    // Opening Page::Issues replaces the 5 icons with full-width Back and hides the right rail.
     h.send(Msg::IssuesOpen { project: None, number: None });
     assert_eq!(h.program().page, Page::Issues);
     assert!(!h.program().git_rail.open);
-    assert!(h.find_id(w, "issues-back").is_some());
-    assert!(h.find_id(w, "sidebar-bar-tools").is_none());
-    assert!(h.find_id(w, "sidebar-bar-git").is_none());
+    assert!(h.find_id(w, "sidebar-back").is_some());
+    assert!(h.find_id(w, "sidebar-bar-settings").is_none());
+    assert!(h.find_id(w, "sidebar-bar-git-activity").is_none());
     assert!(h.find_id(w, "sidebar-bar-issues").is_none());
     assert!(h.find_id(w, "sidebar-bar-usage").is_none());
+    assert!(h.find_id(w, "sidebar-bar-git-rail").is_none());
 
     let texts = h.texts(w);
     assert!(texts.iter().any(|t| t == "LINKED HERE"), "{texts:?}");
@@ -3696,12 +3711,12 @@ fn issues_pane_sidebar_bar_back_takeover_and_start_conversation() {
     assert!(q.iter().any(|t| t == "Show gh auth hint when unauthenticated"), "{q:?}");
     assert!(!q.iter().any(|t| t == "Add tasuke bench JSON summary table"), "{q:?}");
 
-    // Back restores the previous conversation, open Git rail, and the 4 bottom icons.
+    // Back restores the previous conversation, open Git rail, and the 5 bottom icons.
     h.send(Msg::IssuesBack);
     assert_eq!(h.program().page, Page::Conversation(prev_conv));
     assert!(h.program().git_rail.open);
     assert!(h.find_id(w, "sidebar-bar-issues").is_some());
-    assert!(h.find_id(w, "issues-back").is_none());
+    assert!(h.find_id(w, "sidebar-back").is_none());
 
     // Jumping directly to #412 clears any stale filter/query and selects it.
     h.send(Msg::IssuesOpen { project: Some("os".into()), number: Some(412) });

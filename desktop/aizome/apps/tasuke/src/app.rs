@@ -119,6 +119,8 @@ pub enum Page {
     Tools,
     /// GitHub issues pane with master-detail reader and Back return to conversation.
     Issues,
+    /// Full-pane Git Activity overview across projects (PRs, commits, changes, branches).
+    GitActivity,
 }
 
 /// Metadata binding a window conversation to a peer `tasuke-daemon` across the
@@ -1686,6 +1688,19 @@ pub enum Msg {
         number: Option<u64>,
     },
     IssuesBack,
+    PageBack,
+    SettingsMenuToggle,
+    SettingsMenuClose,
+    GitActivityOpen {
+        project: Option<String>,
+    },
+    GitActivitySelectProject(Option<String>),
+    GitActivityFilter(crate::git::GitActivityFilter),
+    GitActivityQuery(String),
+    GitActivityStartConversation {
+        project_id: String,
+        draft: Option<String>,
+    },
     IssuesSelectProject(String),
     IssuesFilter(crate::issues::IssueFilter),
     IssuesQuery(String),
@@ -1905,9 +1920,11 @@ pub struct Tasuke {
     pub project_pending_delete: Option<String>,
     pub project_notice: Option<String>,
     pub git_rail: crate::git::GitRailState,
+    pub git_activity: crate::git::GitActivityState,
     pub issues: crate::issues::IssuesState,
+    pub settings_menu_open: bool,
     pub return_page: Option<Page>,
-    issues_prev_rail_open: bool,
+    prev_rail_open: bool,
     /// What was just done to the memory, or what went wrong.
     pub memory_notice: Option<Result<String, String>>,
     pub memory_undo: Option<MemoryUndo>,
@@ -2058,9 +2075,11 @@ impl Tasuke {
             project_pending_delete: None,
             project_notice: None,
             git_rail: crate::git::GitRailState::default(),
+            git_activity: crate::git::GitActivityState::default(),
             issues: crate::issues::IssuesState::default(),
+            settings_menu_open: false,
             return_page: None,
-            issues_prev_rail_open: false,
+            prev_rail_open: false,
             memory_notice: None,
             memory_undo: None,
             looking: crate::memory::Looking::default(),
@@ -3141,9 +3160,13 @@ impl Tasuke {
         self.models.show_origins = false;
         self.project_picker = None;
         self.composer_menu = None;
-        if self.page != Page::Issues {
+        self.settings_menu_open = false;
+        if matches!(self.page, Page::Conversation(_)) {
             self.return_page = Some(self.page);
-            self.issues_prev_rail_open = self.git_rail.open;
+            self.prev_rail_open = self.git_rail.open;
+            self.git_rail.open = false;
+        } else if self.page != Page::Issues && self.git_rail.open {
+            self.prev_rail_open = true;
             self.git_rail.open = false;
         }
         self.issues.project = self.resolve_issues_project(project);
@@ -3167,6 +3190,79 @@ impl Tasuke {
         self.page = Page::Issues;
         #[cfg(feature = "live")]
         self.spawn_git_issues_refresh(false, cx);
+    }
+
+    fn enter_git_activity(&mut self, project: Option<String>, cx: &mut Cx<Msg>) {
+        self.composer_panel = None;
+        self.models.show_origins = false;
+        self.project_picker = None;
+        self.composer_menu = None;
+        self.settings_menu_open = false;
+        if matches!(self.page, Page::Conversation(_)) {
+            self.return_page = Some(self.page);
+            self.prev_rail_open = self.git_rail.open;
+            self.git_rail.open = false;
+        } else if self.page != Page::GitActivity && self.git_rail.open {
+            self.prev_rail_open = true;
+            self.git_rail.open = false;
+        }
+        if let Some(pid) = project {
+            self.git_activity.project = Some(pid);
+        }
+        self.page = Page::GitActivity;
+        #[cfg(feature = "live")]
+        {
+            let force = self.git_rail.repos.is_empty()
+                || self.git_rail.last_local_refresh.is_none_or(|t| t.elapsed() >= Duration::from_secs(5));
+            self.spawn_git_repo_refresh(force, cx);
+            self.spawn_git_pr_refresh(false, cx);
+        }
+        let _ = cx;
+    }
+
+    fn leave_page(&mut self, cx: &mut Cx<Msg>) {
+        self.settings_menu_open = false;
+        self.composer_panel = None;
+        self.project_picker = None;
+        self.composer_menu = None;
+        self.voice.recording_shortcut = None;
+        self.voice.shortcut_conflict = None;
+        let target = self
+            .return_page
+            .take()
+            .filter(|p| matches!(p, Page::Conversation(_)))
+            .or_else(|| self.recent().first().map(|c| Page::Conversation(c.id)))
+            .unwrap_or_else(|| Page::Conversation(self.new_conversation_id()));
+        if self.prev_rail_open {
+            self.git_rail.open = true;
+            self.prev_rail_open = false;
+        }
+        self.page = target;
+        if matches!(target, Page::Conversation(_)) {
+            cx.focus("composer");
+        }
+    }
+
+    /// True when the sidebar `‹ Back` button should answer Escape without
+    /// shadowing a higher-priority inline modal/editor Cancel button.
+    pub fn sidebar_back_answers_escape(&self) -> bool {
+        if matches!(self.page, Page::Conversation(_))
+            || self.project_picker.is_some()
+            || self.composer_panel.is_some()
+            || self.connect.is_some()
+            || self.voice.recording_shortcut.is_some()
+        {
+            return false;
+        }
+        if self.page == Page::Projects
+            && (self.project_editor_open || self.project_editing_id.is_some() || self.t3_import.open)
+        {
+            return false;
+        }
+        if self.page == Page::Memory && self.looking.edit.is_some() {
+            return false;
+        }
+        true
     }
 
     fn want_thumbs(&mut self, cx: &mut Cx<Msg>) {
@@ -4034,6 +4130,7 @@ impl Program for Tasuke {
             .item(MenuItem::new("Compare Models", Msg::Show(Page::Compare)).shortcut(Shortcut::cmd('4').shift()))
             .item(MenuItem::new("Tools", Msg::Show(Page::Tools)).shortcut(Shortcut::cmd('5').shift()))
             .item(MenuItem::new("Prompt", Msg::Show(Page::Prompt)).shortcut(Shortcut::cmd('7').shift()))
+            .item(MenuItem::new("Git Activity", Msg::GitActivityOpen { project: None }).shortcut(Shortcut::cmd('G').shift()))
             .item(MenuItem::new("Issues", Msg::IssuesOpen { project: None, number: None }).shortcut(Shortcut::cmd('I').shift()));
         let rail_label = if self.git_rail.open { "Hide Git Rail" } else { "Show Git Rail" };
         let mut view_menu = Menu::new("View")
@@ -4049,6 +4146,10 @@ impl Program for Tasuke {
         self.handle(msg, cx);
         if page != self.page || self.project_picker.is_some() || self.connect.is_some() {
             self.composer_panel = None;
+            self.settings_menu_open = false;
+        }
+        if self.composer_panel.is_some() {
+            self.settings_menu_open = false;
         }
         if let Page::Conversation(id) = self.page
             && let Some(c) = self.conversation_mut(id)
@@ -4096,6 +4197,7 @@ impl Tasuke {
             (_, Page::Table) => self.looking.table.as_ref().map(|t| t.name.clone()),
             (_, Page::Tools) => Some("Permissions".to_owned()),
             (_, Page::Issues) => Some("Issues".to_owned()),
+            (_, Page::GitActivity) => Some("Git Activity".to_owned()),
             (_, Page::Compare) => Some("Compare Models".to_owned()),
             (_, Page::Conversation(id)) => self.conversation(id).and_then(|c| {
                 if !c.title.is_empty() {
@@ -4119,10 +4221,24 @@ impl Tasuke {
                     self.enter_issues(None, None, cx);
                     return;
                 }
+                if page == Page::GitActivity {
+                    self.enter_git_activity(None, cx);
+                    return;
+                }
                 self.composer_panel = None;
                 self.models.show_origins = false;
                 self.project_picker = None;
                 self.composer_menu = None;
+                self.settings_menu_open = false;
+                if matches!(self.page, Page::Conversation(_)) && !matches!(page, Page::Conversation(_)) {
+                    self.return_page = Some(self.page);
+                } else if matches!(page, Page::Conversation(_)) {
+                    self.return_page = None;
+                    if self.prev_rail_open {
+                        self.git_rail.open = true;
+                        self.prev_rail_open = false;
+                    }
+                }
                 if page != Page::Voice {
                     self.voice.recording_shortcut = None;
                     self.voice.shortcut_conflict = None;
@@ -4261,6 +4377,12 @@ impl Tasuke {
                 self.composer_panel = None;
                 self.project_picker = None;
                 self.composer_menu = None;
+                self.settings_menu_open = false;
+                self.return_page = None;
+                if self.prev_rail_open {
+                    self.git_rail.open = true;
+                    self.prev_rail_open = false;
+                }
                 let id = self.new_conversation_id();
                 self.page = Page::Conversation(id);
                 cx.focus("composer");
@@ -4787,6 +4909,7 @@ impl Tasuke {
                 }
             }
             Msg::GitRailToggle => {
+                self.settings_menu_open = false;
                 let opening = !self.git_rail.open;
                 self.git_rail.open = opening;
                 if opening {
@@ -4934,18 +5057,41 @@ impl Tasuke {
             Msg::IssuesOpen { project, number } => {
                 self.enter_issues(project, number, cx);
             }
-            Msg::IssuesBack => {
-                let target = self
-                    .return_page
-                    .take()
-                    .filter(|p| *p != Page::Issues)
-                    .or_else(|| self.recent().first().map(|c| Page::Conversation(c.id)))
-                    .unwrap_or_else(|| Page::Conversation(self.new_conversation_id()));
-                self.git_rail.open = self.issues_prev_rail_open;
-                self.issues_prev_rail_open = false;
-                self.page = target;
-                if matches!(target, Page::Conversation(_)) {
-                    cx.focus("composer");
+            Msg::IssuesBack | Msg::PageBack => {
+                self.leave_page(cx);
+            }
+            Msg::SettingsMenuToggle => {
+                self.composer_panel = None;
+                self.project_picker = None;
+                self.settings_menu_open = !self.settings_menu_open;
+            }
+            Msg::SettingsMenuClose => {
+                self.settings_menu_open = false;
+            }
+            Msg::GitActivityOpen { project } => {
+                self.enter_git_activity(project, cx);
+            }
+            Msg::GitActivitySelectProject(pid) => {
+                self.git_activity.project = pid;
+            }
+            Msg::GitActivityFilter(filter) => {
+                self.git_activity.filter = filter;
+            }
+            Msg::GitActivityQuery(query) => {
+                self.git_activity.query = query;
+            }
+            Msg::GitActivityStartConversation { project_id, draft } => {
+                if self.prev_rail_open {
+                    self.git_rail.open = true;
+                    self.prev_rail_open = false;
+                }
+                self.return_page = None;
+                self.start_group_chat(Some(project_id), cx);
+                if let Some(text) = draft
+                    && let Page::Conversation(cid) = self.page
+                    && let Some(c) = self.conversation_mut(cid)
+                {
+                    c.draft.perform(EditorAction::Insert(text));
                 }
             }
             Msg::IssuesSelectProject(pid) => {
@@ -4977,8 +5123,10 @@ impl Tasuke {
                 let Some(issue) = repo_issues.items.iter().find(|i| i.number == number).cloned() else { return };
                 let slug = repo_issues.repo_slug.clone().or_else(|| proj.paths.first().and_then(|p| p.git_repo.clone()));
                 let draft = crate::issues::format_issue_draft(&issue, slug.as_deref());
-                self.git_rail.open = self.issues_prev_rail_open;
-                self.issues_prev_rail_open = false;
+                if self.prev_rail_open {
+                    self.git_rail.open = true;
+                    self.prev_rail_open = false;
+                }
                 self.return_page = None;
                 self.start_group_chat(Some(proj.id), cx);
                 if let Page::Conversation(cid) = self.page

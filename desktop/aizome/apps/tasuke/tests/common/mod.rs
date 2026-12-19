@@ -70,6 +70,7 @@ pub fn git_rail_app() -> Tasuke {
         "feat/git-rail".into(),
         GitPrDetail {
             number: 528,
+            title: Some("Add slim right Git visualizer rail".into()),
             state: PrState::Open,
             head_branch: "feat/git-rail".into(),
             base_branch: Some("feat/tasuke-qol".into()),
@@ -87,6 +88,7 @@ pub fn git_rail_app() -> Tasuke {
         "feat/tasuke-qol".into(),
         GitPrDetail {
             number: 525,
+            title: Some("Sidebar hanko badges and PR pills".into()),
             state: PrState::Open,
             head_branch: "feat/tasuke-qol".into(),
             base_branch: Some("main".into()),
@@ -104,6 +106,7 @@ pub fn git_rail_app() -> Tasuke {
         "fix/iso-boot-grub".into(),
         GitPrDetail {
             number: 531,
+            title: Some("Fix GRUB EFI fallback loader on ISO boot".into()),
             state: PrState::Open,
             head_branch: "fix/iso-boot-grub".into(),
             base_branch: Some("main".into()),

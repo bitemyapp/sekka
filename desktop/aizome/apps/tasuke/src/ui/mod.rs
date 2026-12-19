@@ -11,6 +11,7 @@ mod connect;
 mod context;
 mod conversation;
 mod first_run;
+mod git_activity;
 mod git_rail;
 mod issues;
 mod machines;
@@ -64,6 +65,7 @@ pub fn view(app: &Tasuke) -> Element<Msg> {
         Page::Voice => voice::view(app),
         Page::Tools => tools::view(app),
         Page::Issues => issues::view(app),
+        Page::GitActivity => git_activity::view(app),
     };
     let content: Element<Msg> = container(page).fill(Tone::Surface).width(Fill).height(Fill).into();
     // Keep the conversation at the same tree position while a panel is open.
@@ -81,6 +83,15 @@ pub fn view(app: &Tasuke) -> Element<Msg> {
         if let Some(body) = body {
             layers.push(composer_overlay(body, align_end, max_w, fixed_w));
         }
+    } else if app.settings_menu_open && matches!(app.page, Page::Conversation(_)) {
+        // Clicking anywhere in the main pane dismisses the sidebar gear menu.
+        layers.push(
+            mouse_area(container(space(0.0)).width(Fill).height(Fill))
+                .on_press(Msg::SettingsMenuClose)
+                .width(Fill)
+                .height(Fill)
+                .into(),
+        );
     }
     let center = stack_of(layers).width(Fill).height(Fill);
     let rail = app.git_rail.open.then(|| git_rail::view(app));
@@ -234,13 +245,6 @@ fn sidebar(app: &Tasuke) -> Element<Msg> {
     let new = sidebar_item(Icon::SquarePen, "New conversation", on_new).on_press(Msg::NewConversation);
     let list = sidebar::conversations(app, current);
     let now_secs = (app.now() / 1000).max(0) as u64;
-    let models_detail = if app.models.download.is_some() {
-        "downloading".to_owned()
-    } else if app.chip.name.is_empty() {
-        "choose one".to_owned()
-    } else {
-        String::new()
-    };
     let usage_detail = if let Some((_, w)) = app.models.rate_limits.worst_active(now_secs)
         && w.is_tight(now_secs)
     {
@@ -251,6 +255,77 @@ fn sidebar(app: &Tasuke) -> Element<Msg> {
         } else {
             format!("{}% limit", (w.effective_utilization(now_secs) * 100.0).round() as u64)
         }
+    } else {
+        String::new()
+    };
+
+    let mut upper: Vec<Element<Msg>> = vec![
+        brand(app),
+        divider().edge(Edge::Line).into(),
+        container(new).padding([8.0, 6.0, 4.0, 6.0]).width(Fill).into(),
+    ];
+    if !app.recent().is_empty() {
+        upper.push(
+            container(
+                search_field(&app.conversation_search)
+                    .placeholder("Search")
+                    .on_change(Msg::ConversationSearch)
+                    .width(Fill)
+                    .id("conversation-search"),
+            )
+            .padding([0.0, 10.0, 6.0, 10.0])
+            .width(Fill)
+            .into(),
+        );
+    }
+    upper.push(list);
+    if let Some(d) = &app.models.download {
+        let name = app.models.catalog.get(&d.id).map_or_else(|| d.id.0.clone(), |e| e.name.clone());
+        let words = if d.progress.paused { "Paused" } else { "Downloading" };
+        upper.push(divider().edge(Edge::Line).into());
+        upper.push(
+            Element::from(crate::widgets::tap::tap(
+                column![
+                    text(format!("{words} {name}")).size(12.0).role(Role::Text2),
+                    progress(d.progress.fraction()).width(Fill)
+                ]
+                .spacing(6.0)
+                .padding([8.0, 12.0])
+                .width(Fill),
+                Msg::Show(Page::Models),
+            ))
+            .width(Fill),
+        );
+    }
+
+    let upper_base: Element<Msg> = column_of(upper).width(Fill).height(Fill).into();
+    let upper_area: Element<Msg> = if app.settings_menu_open && matches!(app.page, Page::Conversation(_)) {
+        let backdrop = mouse_area(container(space(0.0)).width(Fill).height(Fill))
+            .on_press(Msg::SettingsMenuClose)
+            .width(Fill)
+            .height(Fill);
+        let popup = container(settings_menu_popup(app))
+            .padding([8.0, 6.0, 6.0, 6.0])
+            .align_y(Align::End)
+            .width(Fill)
+            .height(Fill);
+        stack_of(vec![upper_base, backdrop.into(), popup.into()]).width(Fill).height(Fill).into()
+    } else {
+        upper_base
+    };
+
+    column![upper_area, divider().edge(Edge::Line), bottom_strip(app, &usage_detail)]
+        .width(Fill)
+        .height(Fill)
+        .into()
+}
+
+/// Floating popup menu raised above the bottom strip when the Gear button is clicked.
+fn settings_menu_popup(app: &Tasuke) -> Element<Msg> {
+    let models_detail = if app.models.download.is_some() {
+        "downloading".to_owned()
+    } else if app.chip.name.is_empty() {
+        "choose one".to_owned()
     } else {
         String::new()
     };
@@ -269,13 +344,17 @@ fn sidebar(app: &Tasuke) -> Element<Msg> {
     if !models_detail.is_empty() {
         models = models.detail(models_detail);
     }
-    let mut memory = sidebar_item(
-        Icon::NotebookPen,
-        "Memory",
-        matches!(app.page, Page::Memory | Page::Backup | Page::Table),
-    )
-    .on_press(Msg::Show(Page::Memory));
-    memory = memory.detail(app.notes.len().to_string());
+    let mut tools_nav =
+        sidebar_item(Icon::SlidersHorizontal, "Tools", app.page == Page::Tools).on_press(Msg::Show(Page::Tools));
+    match app.tools_panel.permission_mode_default {
+        tasuke_models::PermissionMode::Manual => {}
+        tasuke_models::PermissionMode::Auto => {
+            tools_nav = tools_nav.detail("auto");
+        }
+        tasuke_models::PermissionMode::Bypass => {
+            tools_nav = tools_nav.detail("bypass");
+        }
+    }
     let mut prompt_nav =
         sidebar_item(Icon::FileText, "Prompt", app.page == Page::Prompt).on_press(Msg::Show(Page::Prompt));
     if app.prompt.own.is_some() {
@@ -290,67 +369,35 @@ fn sidebar(app: &Tasuke) -> Element<Msg> {
         };
         voice = voice.detail(detail);
     }
+    let mut memory = sidebar_item(
+        Icon::NotebookPen,
+        "Memory",
+        matches!(app.page, Page::Memory | Page::Backup | Page::Table),
+    )
+    .on_press(Msg::Show(Page::Memory));
+    memory = memory.detail(app.notes.len().to_string());
 
-    let mut top: Vec<Element<Msg>> = vec![
-        brand(app),
-        divider().edge(Edge::Line).into(),
-        container(new).padding([8.0, 6.0, 4.0, 6.0]).width(Fill).into(),
+    let nav_items: Vec<Element<Msg>> = vec![
+        projects_nav.into(),
+        machines_nav.into(),
+        models.into(),
+        tools_nav.into(),
+        prompt_nav.into(),
+        voice.into(),
+        memory.into(),
     ];
-    if !app.recent().is_empty() {
-        top.push(
-            container(
-                search_field(&app.conversation_search)
-                    .placeholder("Search")
-                    .on_change(Msg::ConversationSearch)
-                    .width(Fill)
-                    .id("conversation-search"),
-            )
-            .padding([0.0, 10.0, 6.0, 10.0])
-            .width(Fill)
-            .into(),
-        );
-    }
-    top.push(list);
-    top.push(divider().edge(Edge::Line).into());
-    if let Some(d) = &app.models.download {
-        let name = app.models.catalog.get(&d.id).map_or_else(|| d.id.0.clone(), |e| e.name.clone());
-        let words = if d.progress.paused { "Paused" } else { "Downloading" };
-        top.push(
-            Element::from(crate::widgets::tap::tap(
-                column![
-                    text(format!("{words} {name}")).size(12.0).role(Role::Text2),
-                    progress(d.progress.fraction()).width(Fill)
-                ]
-                .spacing(6.0)
-                .padding([8.0, 12.0])
-                .width(Fill),
-                Msg::Show(Page::Models),
-            ))
-            .width(Fill),
-        );
-    }
-    let nav_items: Vec<Element<Msg>> =
-        vec![projects_nav.into(), machines_nav.into(), models.into(), prompt_nav.into(), voice.into(), memory.into()];
-    top.push(
-        container(column_of(nav_items).spacing(1.0).width(Fill))
-            .padding([6.0, 6.0, 8.0, 6.0])
-            .width(Fill)
-            .into(),
-    );
-    top.push(divider().edge(Edge::Line).into());
-    top.push(bottom_strip(app, &usage_detail));
-    column_of(top).width(Fill).height(Fill).into()
+    container(column_of(nav_items).spacing(1.0).width(Fill))
+        .padding([6.0, 6.0])
+        .floating()
+        .width(Fill)
+        .id("sidebar-settings-menu")
+        .into()
 }
 
-/// Bottom 4-icon strip in the sidebar (Tools, Git rail, Issues, Usage).
-/// Always shown so Git and Issues stay one click away; when `Page::Issues`
+/// Bottom 5-icon strip in the sidebar (Settings menu, Git Activity, Issues,
+/// Usage & Limits, and Git Visualizer rail). Whenever any non-conversation page
 /// is open, the entire strip turns into a full-width `‹ Back` button.
 fn bottom_strip(app: &Tasuke, usage_detail: &str) -> Element<Msg> {
-    let tools_tip = match app.tools_panel.permission_mode_default {
-        tasuke_models::PermissionMode::Manual => "Tools & Permissions".to_owned(),
-        tasuke_models::PermissionMode::Auto => "Tools & Permissions · auto".to_owned(),
-        tasuke_models::PermissionMode::Bypass => "Tools & Permissions · bypass".to_owned(),
-    };
     let usage_label = if usage_detail.is_empty() {
         "Usage & Limits".to_owned()
     } else {
@@ -361,34 +408,40 @@ fn bottom_strip(app: &Tasuke, usage_detail: &str) -> Element<Msg> {
     } else {
         format!("Usage & Limits (❖U) · {usage_detail}")
     };
-    let inner: Element<Msg> = if app.page == Page::Issues {
-        button("Back")
+    let inner: Element<Msg> = if !matches!(app.page, Page::Conversation(_)) {
+        let mut back = button("Back")
             .icon(Icon::ChevronLeft)
             .compact()
-            .cancel()
             .width(Fill)
-            .on_press(Msg::IssuesBack)
-            .id("issues-back")
-            .tooltip("Return to previous view (Esc)")
-            .into()
+            .on_press(Msg::PageBack)
+            .id("sidebar-back")
+            .tooltip("Return to conversation (Esc)");
+        if app.sidebar_back_answers_escape() {
+            back = back.cancel();
+        }
+        back.into()
     } else {
+        let mut gear = icon_button(Icon::Settings)
+            .compact()
+            .selected(app.settings_menu_open)
+            .on_press(Msg::SettingsMenuToggle)
+            .id("sidebar-bar-settings")
+            .label("Settings & Navigation")
+            .tooltip("Settings & Navigation");
+        if app.settings_menu_open && app.composer_panel.is_none() && app.project_picker.is_none() {
+            gear = gear.cancel();
+        }
         let icons = container(
             row![
-                icon_button(Icon::Settings)
-                    .compact()
-                    .selected(app.page == Page::Tools)
-                    .on_press(Msg::Show(Page::Tools))
-                    .id("sidebar-bar-tools")
-                    .label("Tools & Permissions")
-                    .tooltip(tools_tip),
+                gear,
                 divider().vertical().edge(Edge::Line),
                 icon_button(Icon::GitPullRequest)
                     .compact()
-                    .selected(app.git_rail.open)
-                    .on_press(Msg::GitRailToggle)
-                    .id("sidebar-bar-git")
-                    .label("Git branches & worktrees")
-                    .tooltip("Git branches & worktrees (❖])"),
+                    .selected(app.page == Page::GitActivity)
+                    .on_press(Msg::GitActivityOpen { project: None })
+                    .id("sidebar-bar-git-activity")
+                    .label("Git Activity")
+                    .tooltip("Git Activity (❖⇧G)"),
                 divider().vertical().edge(Edge::Line),
                 icon_button(Icon::CircleDot)
                     .compact()
@@ -405,6 +458,14 @@ fn bottom_strip(app: &Tasuke, usage_detail: &str) -> Element<Msg> {
                     .id("sidebar-bar-usage")
                     .label(usage_label)
                     .tooltip(usage_tip),
+                divider().vertical().edge(Edge::Line),
+                icon_button(Icon::GitBranch)
+                    .compact()
+                    .selected(app.git_rail.open)
+                    .on_press(Msg::GitRailToggle)
+                    .id("sidebar-bar-git-rail")
+                    .label("Git visualizer")
+                    .tooltip("Git visualizer · branches & worktrees (❖])"),
             ]
             .spacing(0.0)
             .align(Align::Center),

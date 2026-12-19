@@ -406,6 +406,7 @@ mod tests {
             "feat/git-rail".into(),
             GitPrDetail {
                 number: 528,
+                title: Some("Add slim right Git rail".into()),
                 state: PrState::Open,
                 head_branch: "feat/git-rail".into(),
                 base_branch: Some("main".into()),

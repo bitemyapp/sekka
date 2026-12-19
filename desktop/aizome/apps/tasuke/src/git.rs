@@ -58,6 +58,7 @@ pub enum GitReviewState {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GitPrDetail {
     pub number: u64,
+    pub title: Option<String>,
     pub state: PrState,
     pub head_branch: String,
     pub base_branch: Option<String>,
@@ -69,6 +70,116 @@ pub struct GitPrDetail {
     pub ci_total: u16,
     pub failed_checks: Vec<String>,
     pub linked_issues: Vec<u64>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum GitActivityFilter {
+    #[default]
+    All,
+    PullRequests,
+    Commits,
+    Changes,
+    Branches,
+}
+
+impl GitActivityFilter {
+    pub fn index(self) -> usize {
+        match self {
+            Self::All => 0,
+            Self::PullRequests => 1,
+            Self::Commits => 2,
+            Self::Changes => 3,
+            Self::Branches => 4,
+        }
+    }
+
+    pub fn from_index(idx: usize) -> Self {
+        match idx {
+            1 => Self::PullRequests,
+            2 => Self::Commits,
+            3 => Self::Changes,
+            4 => Self::Branches,
+            _ => Self::All,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct GitActivityState {
+    /// `None` shows all Git projects together; `Some(pid)` filters to one project.
+    pub project: Option<String>,
+    pub filter: GitActivityFilter,
+    pub query: String,
+}
+
+/// One deduplicated commit entry for the chronological Git Activity feed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ActivityCommit<'a> {
+    pub project: &'a ProjectItem,
+    pub repo: &'a GitRepoSnapshot,
+    pub branch: &'a str,
+    pub sha: &'a str,
+    pub subject: &'a str,
+    pub committer_unix: i64,
+}
+
+/// Collect deduplicated commits across `projects`, sorted newest-first and
+/// filtered by `query` (case-insensitive substring over sha, subject, branch,
+/// project name, or repo slug).
+pub fn activity_commits<'a>(
+    projects: &[&'a ProjectItem],
+    rail: &'a GitRailState,
+    query: &str,
+) -> Vec<ActivityCommit<'a>> {
+    let q = query.trim().to_ascii_lowercase();
+    let mut seen: HashSet<(&str, &str)> = HashSet::new();
+    let mut out = Vec::new();
+    for &project in projects {
+        let Some(repo) = rail.repo_for_project(project) else {
+            continue;
+        };
+        for branch in &repo.branches {
+            let commits: Vec<(&str, &str, i64)> = if branch.recent_commits.is_empty() {
+                if branch.subject.is_empty() && branch.oid.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![(branch.oid.as_str(), branch.subject.as_str(), branch.committer_unix)]
+                }
+            } else {
+                branch
+                    .recent_commits
+                    .iter()
+                    .map(|c| (c.sha.as_str(), c.subject.as_str(), c.committer_unix))
+                    .collect()
+            };
+            for (sha, subject, ts) in commits {
+                if !seen.insert((repo.root.as_str(), sha)) {
+                    continue;
+                }
+                if !q.is_empty() {
+                    let slug = repo.repo_slug.as_deref().unwrap_or("");
+                    let matches = sha.to_ascii_lowercase().contains(&q)
+                        || subject.to_ascii_lowercase().contains(&q)
+                        || branch.name.to_ascii_lowercase().contains(&q)
+                        || project.name.to_ascii_lowercase().contains(&q)
+                        || slug.to_ascii_lowercase().contains(&q);
+                    if !matches {
+                        continue;
+                    }
+                }
+                out.push(ActivityCommit {
+                    project,
+                    repo,
+                    branch: branch.name.as_str(),
+                    sha,
+                    subject,
+                    committer_unix: ts,
+                });
+            }
+        }
+    }
+    out.sort_by(|a, b| b.committer_unix.cmp(&a.committer_unix).then_with(|| a.sha.cmp(b.sha)));
+    out
 }
 
 /// Request payload for the Git rail's "Fix failing CI" action.
@@ -777,6 +888,7 @@ mod tests {
         // Open PR rescues an otherwise stale branch.
         let open_pr = GitPrDetail {
             number: 42,
+            title: Some("Old merged branch PR".into()),
             state: PrState::Open,
             head_branch: "old/merged".into(),
             base_branch: Some("main".into()),
@@ -822,6 +934,7 @@ mod tests {
     fn pr_transitions_detect_ci_failure_recovery_review_and_merge() {
         let base = GitPrDetail {
             number: 536,
+            title: Some("Add Tasuke machines panel".into()),
             state: PrState::Open,
             head_branch: "feat/tasuke-machines".into(),
             base_branch: Some("main".into()),
@@ -894,5 +1007,45 @@ mod tests {
         assert!(draft.contains("PR #536"), "{draft}");
         assert!(draft.contains("`feat/ci`"), "{draft}");
         assert!(draft.contains("iso-vm-smoke"), "{draft}");
+    }
+
+    #[test]
+    fn activity_commits_dedupes_sorts_newest_first_and_filters() {
+        let root = "/home/sam/work/sekka";
+        let proj = ProjectItem {
+            id: "sekka".into(),
+            name: "Sekka".into(),
+            paths: vec![ProjectPathItem {
+                path: root.into(),
+                exists: true,
+                git_branch: Some("feat/rail".into()),
+                git_repo: Some("bitemyapp/sekka".into()),
+                git_pr: None,
+            }],
+            description: String::new(),
+            last_used: 0,
+        };
+        let mut snap = sample_repo(root, false);
+        snap.branches[0].recent_commits = vec![
+            GitCommitSummary { sha: "aaa1111".into(), subject: "newest feature commit".into(), committer_unix: 2000 },
+            GitCommitSummary { sha: "shared0".into(), subject: "shared base commit".into(), committer_unix: 1000 },
+        ];
+        snap.branches[2].recent_commits = vec![
+            GitCommitSummary { sha: "shared0".into(), subject: "shared base commit".into(), committer_unix: 1000 },
+            GitCommitSummary { sha: "bbb2222".into(), subject: "older trunk commit".into(), committer_unix: 500 },
+        ];
+        let mut rail = GitRailState::default();
+        rail.repos.insert(root.into(), snap);
+
+        let all = activity_commits(&[&proj], &rail, "");
+        assert_eq!(all.len(), 4);
+        assert_eq!(all[0].sha, "def5678"); // committer_unix = 1_690_000_000
+        assert_eq!(all[1].sha, "aaa1111");
+        assert_eq!(all[2].sha, "shared0");
+        assert_eq!(all[3].sha, "bbb2222");
+
+        let filtered = activity_commits(&[&proj], &rail, "trunk");
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].sha, "bbb2222");
     }
 }
