@@ -4764,6 +4764,10 @@ impl Tasuke {
                 {
                     return;
                 }
+                if matches!(self.composer_panel, Some(ComposerPanel::Models(_))) {
+                    self.close_composer_panel(cx);
+                    return;
+                }
                 self.project_picker = None;
                 self.composer_menu = None;
                 let current = self.models.current_choice();

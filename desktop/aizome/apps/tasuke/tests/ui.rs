@@ -1678,14 +1678,21 @@ fn inline_picker_preserves_the_draft_selection_attachments_and_focus() {
     h.type_text(w, "hello");
     h.named(w, NamedKey::ArrowLeft, Modifiers::SHIFT);
     let before = h.program().conversation(id).unwrap().draft.selection();
+    assert!(h.texts(w).iter().any(|t| t == "Claude Sonnet 5.5 · High ▾"));
     h.click(w, h.find_id(w, "composer-model").unwrap().center());
     assert!(h.find_id(w, "model-picker-search").is_some());
+    assert!(h.texts(w).iter().any(|t| t == "Claude Sonnet 5.5 · High ▴"));
     h.type_text(w, "local");
     assert!(!h.texts(w).iter().any(|t| t == "Claude Haiku 5.5"));
     h.named(w, NamedKey::Enter, Modifiers::NONE);
     assert_eq!(current(&h), id);
-    assert!(h.program().composer_panel.is_none());
+    assert!(matches!(h.program().composer_panel, Some(tasuke_window::app::ComposerPanel::Models(_))));
     assert_eq!(h.program().models.in_use.as_ref().unwrap().as_str(), "gemma-4-12b");
+    assert!(h.texts(w).iter().any(|t| t == "Gemma 4 12B ▴"));
+    // Clicking the model selector again collapses the picker and restores composer focus & draft selection.
+    h.click(w, h.find_id(w, "composer-model").unwrap().center());
+    assert!(h.program().composer_panel.is_none());
+    assert!(h.texts(w).iter().any(|t| t == "Gemma 4 12B ▾"));
     let c = h.program().conversation(id).unwrap();
     assert_eq!(c.draft.text(), "hello");
     assert_eq!(c.draft.selection(), before);
@@ -1696,9 +1703,14 @@ fn inline_picker_preserves_the_draft_selection_attachments_and_focus() {
     let anthropic_tab = h.find_id(w, "model-provider-anthropic").expect("anthropic provider tab");
     h.click(w, anthropic_tab.center());
     assert!(h.click_text(w, "Claude Haiku 5.5"));
+    assert!(matches!(h.program().composer_panel, Some(tasuke_window::app::ComposerPanel::Models(_))));
     assert_eq!(h.program().models.cloud.as_ref().unwrap().provider, tasuke_models::CloudProvider::Anthropic);
     assert_eq!(h.program().models.recent_models.len(), 3);
     assert_eq!(current(&h), id);
+    // Calling Msg::ModelPickerOpen while already open toggles the picker closed.
+    h.send(Msg::ModelPickerOpen);
+    assert!(h.program().composer_panel.is_none());
+    assert!(h.texts(w).iter().any(|t| t == "Claude Haiku 5.5 · High ▾"));
 }
 
 #[test]
@@ -1780,6 +1792,7 @@ fn inline_picker_uses_cached_cloud_models_and_handles_connection_cancel() {
         assert_eq!(r.provider, p);
         assert_eq!(r.id, "same-id");
         assert_eq!(current(&h), id);
+        h.send(Msg::ComposerPanelClose);
     }
     assert_eq!(h.program().models.recent_models.len(), 2);
 }
@@ -1821,7 +1834,7 @@ fn picker_reveals_keyboard_selection_and_keeps_search_still() {
     assert!(row.y0 >= search.y1 && row.y1 < h.find(w, "Manage models…").unwrap().y0);
     h.named(w, NamedKey::Enter, Modifiers::NONE);
     assert_eq!(h.program().models.cloud.as_ref().unwrap().id, "special-32");
-    h.send(Msg::ModelPickerOpen);
+    assert!(matches!(h.program().composer_panel, Some(tasuke_window::app::ComposerPanel::Models(_))));
     h.send(Msg::Show(Page::Compare));
     assert!(h.program().composer_panel.is_none());
 }
@@ -2074,8 +2087,10 @@ fn layered_model_picker_company_tabs_google_variants_and_thinking() {
     }
 
     // Open picker from local model -> defaults to Local tab and hides other companies' rows.
+    assert!(h.texts(w).iter().any(|t| t == "Gemma 4 31B ▾"));
     h.click(w, h.find_id(w, "composer-model").expect("composer-model").center());
     assert!(matches!(h.program().composer_panel, Some(ComposerPanel::Models(ref p)) if p.provider == PickerProvider::Local));
+    assert!(h.texts(w).iter().any(|t| t == "Gemma 4 31B ▴"));
     assert!(h.texts(w).iter().any(|t| t == "Gemma 4 31B"));
     assert!(h.texts(w).iter().any(|t| t == "gpt-oss 20B"));
     assert!(!h.texts(w).iter().any(|t| t == "Gemini 4 Neon" || t == "Claude Sonnet 5.5"));
@@ -2084,9 +2099,11 @@ fn layered_model_picker_company_tabs_google_variants_and_thinking() {
     let off_btn = h.find_id(w, "thinking-off").expect("thinking-off");
     h.click(w, off_btn.center());
     assert_eq!(h.program().models.effort, Some(ThinkingEffort::Off));
+    assert!(matches!(h.program().composer_panel, Some(ComposerPanel::Models(_))));
     let on_btn = h.find_id(w, "thinking-high").expect("thinking-high");
     h.click(w, on_btn.center());
     assert_eq!(h.program().models.effort, Some(ThinkingEffort::High));
+    assert!(matches!(h.program().composer_panel, Some(ComposerPanel::Models(_))));
 
     // Switch to Anthropic tab -> only Anthropic models show.
     h.click(w, h.find_id(w, "model-provider-anthropic").expect("anthropic tab").center());
@@ -2094,25 +2111,34 @@ fn layered_model_picker_company_tabs_google_variants_and_thinking() {
     assert!(!h.texts(w).iter().any(|t| t == "gpt-oss 20B" || t == "Gemini 4 Neon"));
 
     // Switch to Google tab -> collapsed Gemini 4 Neon appears once; pick it.
+    // Picking a model updates the active model and Thinking column while keeping the picker open.
     h.click(w, h.find_id(w, "model-provider-google").expect("google tab").center());
     let texts = h.texts(w);
     assert_eq!(texts.iter().filter(|t| t.as_str() == "Gemini 4 Neon").count(), 1, "{texts:?}");
     assert!(h.click_text(w, "Gemini 4 Neon"));
-    assert!(h.program().composer_panel.is_none());
+    assert!(matches!(h.program().composer_panel, Some(ComposerPanel::Models(ref p)) if p.provider == PickerProvider::Google));
     let chosen = h.program().models.cloud.as_ref().expect("google chosen");
     assert_eq!(chosen.provider, CloudProvider::Google);
     assert_eq!(chosen.id, "gemini-4-neon-high");
     assert_eq!(current(&h), id);
+    assert!(h.texts(w).iter().any(|t| t == "Gemini 4 Neon · High ▴"));
 
-    // Reopen picker -> opens on Google tab, static right Thinking panel switches variants live.
-    h.send(Msg::ModelPickerOpen);
-    assert!(matches!(h.program().composer_panel, Some(ComposerPanel::Models(ref p)) if p.provider == PickerProvider::Google));
+    // Immediately switch Thinking variants in the still-open picker without reopening.
     let xhigh_btn = h.find_id(w, "thinking-xhigh").expect("thinking-xhigh");
     h.click(w, xhigh_btn.center());
     assert_eq!(h.program().models.cloud.as_ref().unwrap().id, "gemini-4-neon-xhigh");
+    assert!(matches!(h.program().composer_panel, Some(ComposerPanel::Models(_))));
+    assert!(h.texts(w).iter().any(|t| t == "Gemini 4 Neon · XHigh ▴"));
     let low_btn = h.find_id(w, "thinking-low").expect("thinking-low");
     h.click(w, low_btn.center());
     assert_eq!(h.program().models.cloud.as_ref().unwrap().id, "gemini-4-neon-low");
+    assert!(matches!(h.program().composer_panel, Some(ComposerPanel::Models(_))));
+    assert!(h.texts(w).iter().any(|t| t == "Gemini 4 Neon · Low ▴"));
+
+    // Toggling via Msg::ModelPickerOpen closes the picker and flips the caret back down.
+    h.send(Msg::ModelPickerOpen);
+    assert!(h.program().composer_panel.is_none());
+    assert!(h.texts(w).iter().any(|t| t == "Gemini 4 Neon · Low ▾"));
 }
 
 #[test]

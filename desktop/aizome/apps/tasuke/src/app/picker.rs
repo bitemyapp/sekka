@@ -819,9 +819,10 @@ impl Tasuke {
 
     pub(super) fn pick_model(&mut self, action: PickerAction, cx: &mut Cx<Msg>) {
         let Some(ComposerPanel::Models(picker)) = &self.composer_panel else { return };
-        if !self.models.picker_rows_for(picker.provider, &picker.query).iter().any(|r| r.action == action) {
+        let rows = self.models.picker_rows_for(picker.provider, &picker.query);
+        let Some(row_idx) = rows.iter().position(|r| r.action == action) else {
             return;
-        }
+        };
         match action {
             PickerAction::Connect(provider) => {
                 self.composer_panel = None;
@@ -841,7 +842,10 @@ impl Tasuke {
                         return;
                     }
                 }
-                self.close_composer_panel(cx);
+                if let Some(ComposerPanel::Models(panel)) = &mut self.composer_panel {
+                    panel.highlighted = row_idx;
+                    panel.error = None;
+                }
             }
         }
     }
@@ -856,10 +860,8 @@ impl Tasuke {
                 self.models.effort = Some(effort);
                 let next = ModelChoice::Cloud(CloudModelRef { provider: CloudProvider::Google, id: target_id });
                 self.select_model(next);
-                if let Some(error) = &self.models.problem
-                    && let Some(ComposerPanel::Models(panel)) = &mut self.composer_panel
-                {
-                    panel.error = Some(error.clone());
+                if let Some(ComposerPanel::Models(panel)) = &mut self.composer_panel {
+                    panel.error = self.models.problem.clone();
                 }
                 return;
             }

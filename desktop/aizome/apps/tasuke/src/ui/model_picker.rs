@@ -7,12 +7,16 @@ use aizome_kit::{column, row};
 
 use super::brand_icons::{Brand, brand_icon};
 use super::conversation::compact_name;
-use crate::app::{ModelChoice, ModelPicker, Msg, Page, PickerAction, PickerProvider, Tasuke, strip_effort_label};
+use crate::app::{
+    ComposerPanel, ModelChoice, ModelPicker, Msg, Page, PickerAction, PickerProvider, Tasuke, strip_effort_label,
+};
 use tasuke_models::ThinkingEffort;
 
 pub(super) fn trigger(app: &Tasuke) -> Element<Msg> {
     let current = app.models.current_choice();
     let brand = Brand::from_choice(current.as_ref());
+    let open = matches!(app.composer_panel, Some(ComposerPanel::Models(_)));
+    let caret = if open { "▴" } else { "▾" };
 
     let raw_name = if app.chip.name.is_empty() { "Choose model" } else { &app.chip.name };
     let effort = current.as_ref().and_then(|c| app.models.effective_effort(c));
@@ -20,12 +24,12 @@ pub(super) fn trigger(app: &Tasuke) -> Element<Msg> {
     let short = compact_name(clean_name, 26);
 
     let label = match (current.as_ref(), effort) {
-        (Some(ModelChoice::Local(_)), Some(ThinkingEffort::Off)) => format!("{short} · Off ▾"),
-        (Some(ModelChoice::Local(_)), _) => format!("{short} ▾"),
-        (Some(ModelChoice::Peer { host, .. }), Some(ThinkingEffort::Off)) => format!("{short} @ {host} · Off ▾"),
-        (Some(ModelChoice::Peer { host, .. }), _) => format!("{short} @ {host} ▾"),
-        (Some(_), Some(e)) => format!("{short} · {} ▾", e.label()),
-        _ => format!("{short} ▾"),
+        (Some(ModelChoice::Local(_)), Some(ThinkingEffort::Off)) => format!("{short} · Off {caret}"),
+        (Some(ModelChoice::Local(_)), _) => format!("{short} {caret}"),
+        (Some(ModelChoice::Peer { host, .. }), Some(ThinkingEffort::Off)) => format!("{short} @ {host} · Off {caret}"),
+        (Some(ModelChoice::Peer { host, .. }), _) => format!("{short} @ {host} {caret}"),
+        (Some(_), Some(e)) => format!("{short} · {} {caret}", e.label()),
+        _ => format!("{short} {caret}"),
     };
 
     let mut detail = match current.as_ref() {
@@ -44,15 +48,17 @@ pub(super) fn trigger(app: &Tasuke) -> Element<Msg> {
         detail.push_str(&format!(" · {speed:.0} tokens/s"));
     }
 
-    let chip = container(
-        row![
-            brand_icon(brand, 15.0, false),
-            text(label).size(13.0).weight(600.0).role(Role::Text2),
-        ]
-        .spacing(6.0)
-        .align(Align::Center),
-    )
-    .padding([3.0, 6.0]);
+    let inner = row![
+        brand_icon(brand, 15.0, false),
+        text(label).size(13.0).weight(600.0).role(if open { Role::Text } else { Role::Text2 }),
+    ]
+    .spacing(6.0)
+    .align(Align::Center);
+    let chip = if open {
+        container(inner).padding([3.0, 6.0]).fill(Tone::Bar).border(Edge::Line2).bevel()
+    } else {
+        container(inner).padding([3.0, 6.0])
+    };
 
     mouse_area(chip)
         .on_press(Msg::ModelPickerOpen)

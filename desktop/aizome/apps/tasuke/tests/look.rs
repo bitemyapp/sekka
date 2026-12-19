@@ -493,7 +493,6 @@ fn model_picker_google_in_night_and_day() {
         h.send(Msg::ModelPickerOpen);
         h.send(Msg::ModelPickerProvider(PickerProvider::Google));
         assert!(h.click_text(w, "Gemini 4 Neon"));
-        h.send(Msg::ModelPickerOpen);
         assert_golden(&mut h, w, format!("tests/snapshots/model-picker-google-{name}.png"), 1.0);
     }
 }
