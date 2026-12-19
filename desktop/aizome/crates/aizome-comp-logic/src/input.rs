@@ -286,6 +286,8 @@ impl InputExt for State {
         if let Some(d) = crate::overlays::key(self, syms, m, pressed, ev.utf8) {
             if pressed && let KeyDecision::Swallow | KeyDecision::Act = d {
                 self.az.suppressed_keys.insert(keycode);
+            } else if !pressed {
+                self.az.translated_keys.remove(&keycode);
             }
             return d;
         }
@@ -327,7 +329,7 @@ impl InputExt for State {
             // core's keys.
             if !inhibited && !keep_for_app {
                 self.az.suppressed_keys.insert(keycode);
-                self.lg.m().pending_action = Some(action);
+                self.lg.m().pending_action = Some(crate::PendingKeyAction::Binding(action));
                 return KeyDecision::Act;
             }
         }

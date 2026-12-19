@@ -151,9 +151,17 @@ pub fn key(state: &mut State, syms: &[Keysym], mods: Mods, pressed: bool) -> Opt
     let is = |k: u32| syms.iter().any(|s| s.raw() == k);
     if !pressed {
         if sw.held && (is(keysyms::KEY_Super_L) || is(keysyms::KEY_Super_R)) {
-            close(state, true);
+            // Forward the release while keyboard focus is still None so
+            // smithay drops Super from `forwarded_pressed_keys` before
+            // `close` restores focus and sends `wl_keyboard.enter`.
+            state.lg.m().pending_action = Some(crate::PendingKeyAction::CloseSwitcher { activate: true });
+            return Some(KeyDecision::ForwardAndAct);
         }
-        return Some(KeyDecision::Swallow);
+        // Releases of keys pressed while the switcher was up were already
+        // swallowed via `suppressed_keys`; anything reaching here was pressed
+        // before it opened and must reach `input_forward` so smithay drops it
+        // from `forwarded_pressed_keys`.
+        return None;
     }
     if is(keysyms::KEY_Tab) || is(keysyms::KEY_ISO_Left_Tab) {
         step_app(sw, if mods.shift || is(keysyms::KEY_ISO_Left_Tab) { -1 } else { 1 });

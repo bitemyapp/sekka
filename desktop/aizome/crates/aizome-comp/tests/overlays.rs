@@ -752,3 +752,62 @@ fn a_window_pick_keeps_its_release_from_the_window() {
     let s = a.wait_seen("the click", |s| s.buttons.len() >= 2);
     assert_eq!(s.buttons, [(0x110, true), (0x110, false)]);
 }
+
+/// Closing an overlay (switcher, Desks overview, area picker, or the recovery
+/// overlay) must not leave modifiers released while it was up stuck in
+/// smithay's `forwarded_pressed_keys`, or the next `wl_keyboard.enter` tells
+/// the newly focused client (and Xwayland/SDL2) that Super/Ctrl/Alt/Shift is
+/// still held.
+#[test]
+fn overlays_do_not_leave_released_modifiers_in_keyboard_enter() {
+    let c = Compositor::start(Options::default());
+    let a = c.client(Spec::new("org.example.alpha", 0x2222cc).title("Alpha"));
+    let wa = c.wait_window("org.example.alpha");
+    let b = c.client(Spec::new("org.example.beta", 0x22cc22).title("Beta"));
+    c.wait_windows("beta focused", |ws| ws.iter().any(|w| w.app_id == "org.example.beta" && w.focused));
+    b.wait_seen("beta keyboard focus", |s| s.keyboard_focus);
+
+    // 1. Switcher (Super+Tab, release Super to pick Alpha): Alpha's
+    // wl_keyboard.enter must have no held Super, and no stray Super release.
+    c.ok(Request::Synthesize { events: vec![key("super", true), key("tab", true), key("tab", false)] });
+    b.wait_seen("switcher took focus from beta", |s| !s.keyboard_focus);
+    c.ok(Request::Synthesize { events: vec![key("super", false)] });
+    c.wait_windows("alpha focused", |ws| ws.iter().any(|w| w.id == wa.id && w.focused));
+    let s = a.wait_seen("alpha keyboard focus after switcher", |s| s.keyboard_focus);
+    assert!(s.enter_keys.is_empty(), "switcher left released keys in wl_keyboard.enter: {:?}", s.enter_keys);
+    assert!(s.released_keys.is_empty(), "switcher leaked stray key releases to alpha: {:?}", s.released_keys);
+
+    // 2. Reverse switcher (Shift+Super+Tab, release Shift then Super to pick
+    // Beta): neither Shift nor Super may linger in Beta's wl_keyboard.enter.
+    c.ok(Request::Synthesize {
+        events: vec![key("shift", true), key("super", true), key("tab", true), key("tab", false), key("shift", false)],
+    });
+    a.wait_seen("reverse switcher took focus from alpha", |s| !s.keyboard_focus);
+    c.ok(Request::Synthesize { events: vec![key("super", false)] });
+    let s = b.wait_seen("beta keyboard focus after reverse switcher", |s| s.keyboard_focus);
+    assert!(s.enter_keys.is_empty(), "reverse switcher left released keys in wl_keyboard.enter: {:?}", s.enter_keys);
+
+    // 3. Desks overview (Ctrl+Super+Up, release chord, Esc to close): neither
+    // Ctrl nor Super may linger in Beta's wl_keyboard.enter.
+    c.ok(Request::Synthesize { events: vec![Synthetic::Chord { keys: "ctrl+super+up".into() }] });
+    b.wait_seen("overview took focus", |s| !s.keyboard_focus);
+    c.ok(Request::Synthesize { events: vec![key("escape", true), key("escape", false)] });
+    let s = b.wait_seen("beta keyboard focus after overview", |s| s.keyboard_focus);
+    assert!(s.enter_keys.is_empty(), "overview left released keys in wl_keyboard.enter: {:?}", s.enter_keys);
+
+    // 4. Area picker (Super+Shift+4, release chord, Esc to cancel): neither
+    // Super nor Shift may linger in Beta's wl_keyboard.enter.
+    c.ok(Request::Synthesize { events: vec![Synthetic::Chord { keys: "super+shift+4".into() }] });
+    b.wait_seen("area picker took focus", |s| !s.keyboard_focus);
+    c.ok(Request::Synthesize { events: vec![key("escape", true), key("escape", false)] });
+    let s = b.wait_seen("beta keyboard focus after area picker", |s| s.keyboard_focus);
+    assert!(s.enter_keys.is_empty(), "area picker left released keys in wl_keyboard.enter: {:?}", s.enter_keys);
+
+    // 5. Recovery overlay (Ctrl+Alt+Delete, release chord, Esc to close):
+    // neither Ctrl nor Alt may linger in Beta's wl_keyboard.enter.
+    c.ok(Request::Synthesize { events: vec![Synthetic::Chord { keys: "ctrl+alt+delete".into() }] });
+    b.wait_seen("recovery overlay took focus", |s| !s.keyboard_focus);
+    c.ok(Request::Synthesize { events: vec![key("escape", true), key("escape", false)] });
+    let s = b.wait_seen("beta keyboard focus after recovery overlay", |s| s.keyboard_focus);
+    assert!(s.enter_keys.is_empty(), "recovery overlay left released keys in wl_keyboard.enter: {:?}", s.enter_keys);
+}

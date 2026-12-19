@@ -60,6 +60,7 @@ pub(crate) enum Decision {
     Translate(ModifiersState),
     Swallow,
     Logic,
+    ForwardAndLogic,
     Core(CoreAction),
 }
 
@@ -447,6 +448,10 @@ impl State {
             }
             Decision::Swallow => {}
             Decision::Logic => self.lg_call((), |vt, st| (vt.key_action)(st)),
+            Decision::ForwardAndLogic => {
+                keyboard.input_forward(self, keycode, state, serial, time, mods_changed);
+                self.lg_call((), |vt, st| (vt.key_action)(st));
+            }
             Decision::Core(a) => self.run_core_action(a),
         }
     }
@@ -524,6 +529,7 @@ impl State {
             KeyDecision::Translate(m) => Decision::Translate(m),
             KeyDecision::Swallow => Decision::Swallow,
             KeyDecision::Act => Decision::Logic,
+            KeyDecision::ForwardAndAct => Decision::ForwardAndLogic,
         }
     }
 

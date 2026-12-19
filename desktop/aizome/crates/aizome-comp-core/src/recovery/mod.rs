@@ -617,9 +617,15 @@ pub(crate) fn key(
         }
         if r.open {
             // A key pressed before it opened: its client has had leave.
-            state.az.suppressed_keys.remove(&keycode);
+            // Swallow if its press was suppressed; otherwise forward the
+            // release while focus is None so smithay drops it from
+            // `forwarded_pressed_keys` instead of reporting it held on
+            // the next `wl_keyboard.enter`.
             state.az.translated_keys.remove(&keycode);
-            return Some(Decision::Swallow);
+            if state.az.suppressed_keys.remove(&keycode) {
+                return Some(Decision::Swallow);
+            }
+            return Some(Decision::Forward);
         }
         return None;
     }

@@ -206,18 +206,24 @@ pub fn pointer_moved(state: &mut State, x: f64, y: f64) {
 
 pub fn key(state: &mut State, syms: &[Keysym], pressed: bool) -> Option<KeyDecision> {
     let a = state.lg.m().overlays.area.as_mut()?;
-    if pressed {
-        if syms.iter().any(|s| s.raw() == keysyms::KEY_Escape) {
-            cancel(state);
-        } else if syms.iter().any(|s| s.raw() == keysyms::KEY_space) {
-            // Between windows and the rest, where both may be picked.
-            let toggles = a.report.as_ref().is_none_or(|r| r.window && (r.area || r.display));
-            if toggles {
-                a.window_mode = !a.window_mode;
-                a.start = None;
-                state.az.cursor_override = Some(a.cursor());
-                state.az.queue_redraw_all();
-            }
+    if !pressed {
+        // Releases of keys pressed while the picker was up were already
+        // swallowed via `suppressed_keys`; anything reaching here was pressed
+        // before it opened (such as Super and Shift from Super+Shift+4) and
+        // must reach `input_forward` while focus is None so smithay drops it
+        // from `forwarded_pressed_keys`.
+        return None;
+    }
+    if syms.iter().any(|s| s.raw() == keysyms::KEY_Escape) {
+        cancel(state);
+    } else if syms.iter().any(|s| s.raw() == keysyms::KEY_space) {
+        // Between windows and the rest, where both may be picked.
+        let toggles = a.report.as_ref().is_none_or(|r| r.window && (r.area || r.display));
+        if toggles {
+            a.window_mode = !a.window_mode;
+            a.start = None;
+            state.az.cursor_override = Some(a.cursor());
+            state.az.queue_redraw_all();
         }
     }
     Some(KeyDecision::Swallow)
