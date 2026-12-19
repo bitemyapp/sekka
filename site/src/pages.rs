@@ -1139,13 +1139,13 @@ pub fn status(site: &Site) -> Result<Page> {
 pub fn download(_site: &Site) -> Result<Page> {
     Ok(Page {
         path: "/download/".into(),
-        title: "Download Sekka's nightly ISO".into(),
-        description: "Sekka's nightly ISOs for x86_64 PCs, each published once that exact image has been installed, booted, logged into and used.".into(),
+        title: "Download Sekka's latest ISO".into(),
+        description: "Sekka's latest ISOs for x86_64 PCs, each published once that exact image has been installed, booted, logged into and used.".into(),
         body: format!(
             r#"<section class="win focus page-head">
   <div>
     <p class="eyebrow">Download</p>
-    <h1>Sekka's nightly ISO.</h1>
+    <h1>Sekka's latest ISO.</h1>
     <p class="lead">Sekka is built and its binary cache filled each night. An ISO joins the downloads once those exact bytes have passed installation, installed-disk boot, login and desktop testing, and a review of the evidence. The last seven are kept. Each starts a live session with Genkan, the installer, open: Aizome's, or Plasma's in builds from before 27 October.</p>
   </div>
 </section>
