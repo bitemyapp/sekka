@@ -100,6 +100,46 @@ fn osc8_super_click_uses_displayed_cell_and_recorded_desktop_opener() {
 }
 
 #[test]
+fn losing_pointer_capture_stops_selection_and_discards_link_presses() {
+    use aizome_kit::Vec2;
+    use aizome_kit::sidestep_ui::{Key, Modifiers, PointerButton};
+
+    let mut h = Harness::new(Hotaru::preview());
+    let win = h.window();
+    h.advance(Duration::ZERO);
+    let id = h.program().active_pane().unwrap().id;
+    let mut term = Terminal::new(GridSize::default(), 0);
+    term.feed(b"\x1b]8;;https://example.test\x1b\\link\x1b]8;;\x1b\\ plain text");
+    h.send(Msg::Frame(id, Arc::new(term.snapshot())));
+    settle_frame(&mut h);
+    let pane = h.program().active_pane().unwrap();
+    let metrics = pane.font_metrics().unwrap();
+    let origin = pane.rect.origin() + Vec2::new(10., 10.);
+    let at = |col: f64| origin + Vec2::new(col * metrics.cell_width(), metrics.cell_height() * 0.4);
+
+    h.press(win, at(5.), PointerButton::Left, 1);
+    h.move_to(win, at(10.));
+    let selected = h.program().active_pane().unwrap().selection.unwrap();
+    // The compositor takes the grab. The window never sees the release.
+    h.leave(win);
+    h.enter(win, at(12.));
+    h.move_to(win, at(14.));
+    assert_eq!(h.program().active_pane().unwrap().selection, Some(selected));
+
+    // A lost link press must not swallow the next ordinary drag.
+    h.key(win, Key::Unidentified, Modifiers::SUPER);
+    h.press(win, at(1.), PointerButton::Left, 1);
+    h.leave(win);
+    h.key(win, Key::Unidentified, Modifiers::NONE);
+    h.enter(win, at(5.));
+    h.press(win, at(5.), PointerButton::Left, 1);
+    h.move_to(win, at(10.));
+    h.release(win, at(10.), PointerButton::Left);
+    assert_eq!(h.program().active_pane().unwrap().selection, Some(selected));
+    assert!(h.platform.opened_urls.is_empty());
+}
+
+#[test]
 fn osc8_gesture_consumes_both_mouse_edges_and_preserves_other_clicks() {
     use aizome_kit::sidestep_ui::{Key, Modifiers, PointerButton};
     let mut command = PtyCommand::new(std::env::current_exe().unwrap());

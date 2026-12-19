@@ -380,6 +380,27 @@ fn hovering_and_collecting() {
 }
 
 #[test]
+fn losing_capture_over_the_collector_cancels_row_and_segment_drags() {
+    let mut h = kura(&scratch("cancel-drag"), night());
+    with_results(&mut h);
+    let w = h.window();
+    let _ = h.render(w, 1.0);
+    let to = h.find_id(w, "collector").unwrap().center();
+    for from in [h.find(w, "Music").unwrap().center(), point_on(&h, "Videos")] {
+        h.press(w, from, PointerButton::Left, 1);
+        h.move_to(w, Point::new(from.x, from.y + 12.0));
+        h.move_to(w, to);
+        assert!(h.program().drag_over);
+        h.leave(w);
+        assert!(!h.program().drag_over && h.program().dragging.is_none());
+        h.enter(w, from);
+        h.move_to(w, Point::new(from.x, from.y + 12.0));
+        assert!(h.program().dragging.is_none());
+        assert!(h.program().collector.is_empty());
+    }
+}
+
+#[test]
 fn dragging_a_segment_into_the_collector() {
     let out = scratch("drag");
     let mut h = kura(&out, night());

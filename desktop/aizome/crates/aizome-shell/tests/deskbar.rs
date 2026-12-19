@@ -414,6 +414,29 @@ fn auto_hide_waits_for_a_window_drag_to_end() {
 }
 
 #[test]
+fn losing_capture_releases_the_deskbar_after_a_row_drag() {
+    use aizome_kit::sidestep_ui::PointerButton;
+    use aizome_shell::actions::Action;
+    use std::time::Duration;
+    for row in ["architecture.md", "Editor"] {
+        let mut h = scene(false);
+        h.program_mut().deskbar_cfg.auto_hide = true;
+        h.send(Msg::Run(Action::SetDeskbarCollapsed(false)));
+        let db = window_titled(&h, "Deskbar");
+        h.resize(db, aizome_shell::deskbar::size(&h.program().deskbar_model()));
+        let from = h.find(db, row).expect("drag source").center();
+        let order = h.program().deskbar_cfg.order.clone();
+        h.enter(db, from);
+        h.press(db, from, PointerButton::Left, 1);
+        h.move_to(db, from + Vec2::new(0.0, 100.0));
+        h.leave(db);
+        h.advance(Duration::from_secs(1));
+        assert!(h.program().deskbar.is_none(), "{row} still holds the Deskbar open");
+        assert_eq!(h.program().deskbar_cfg.order, order);
+    }
+}
+
+#[test]
 fn auto_hide_resumes_when_a_dragged_app_or_window_disappears() {
     use aizome_kit::sidestep_ui::PointerButton;
     use aizome_shell::actions::Action;

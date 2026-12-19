@@ -178,6 +178,13 @@ impl Widget for Timeline {
                 // while the pointer is over them, the timeline included.
                 Status::Ignored
             }
+            Event::PointerCancel => {
+                // Playback already followed the scrub. Finish at the last
+                // displayed time and restore the previous playback state.
+                Self::send(cx, Scrub::End(self.position));
+                cx.invalidate();
+                Status::Handled
+            }
             Event::PointerUp { pos, button: PointerButton::Left, .. } => {
                 Self::send(cx, Scrub::End(self.time_at(pos.x)));
                 cx.invalidate();

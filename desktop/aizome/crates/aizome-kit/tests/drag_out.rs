@@ -99,6 +99,21 @@ fn press_and_move(h: &mut Harness<Files>, w: WindowKey, from: Point, by: Vec2) {
 }
 
 #[test]
+fn losing_capture_disarms_pending_drags() {
+    for target in ["chip", "list", "table"] {
+        let mut h = Harness::new(Files { table: target == "table", ..Files::default() });
+        let w = h.window();
+        let id = if target == "chip" { "chip" } else { "rows" };
+        let at = h.find_id(w, id).unwrap().center();
+        h.press(w, at, PointerButton::Left, 1);
+        h.leave(w);
+        h.enter(w, at);
+        h.move_to(w, at + Vec2::new(15.0, 0.0));
+        assert!(h.drags().is_empty(), "re-entering {target} started an unpressed drag");
+    }
+}
+
+#[test]
 fn a_mouse_area_drags_out_past_a_few_points() {
     let mut h = Harness::new(Files::default());
     let w = h.window();

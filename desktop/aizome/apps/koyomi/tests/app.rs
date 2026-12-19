@@ -249,6 +249,17 @@ fn the_month_moves_events_between_days_and_deletes_with_undo() {
     h.click(w, review);
     assert_eq!(h.program().selected.as_ref().map(|s| s.uid.as_str()), Some("review@test"));
     let fri = cell(&h, "Friday 16 October 2026");
+    // A lost grab cancels the move, even if a release arrives on return.
+    h.press(w, review, PointerButton::Left, 1);
+    h.move_to(w, fri.center());
+    // Tapping a second button must not commit the move either.
+    h.press(w, fri.center(), PointerButton::Middle, 1);
+    h.release(w, fri.center(), PointerButton::Middle);
+    assert_eq!(starts(&h, "Design review: Koyomi"), ["2026-10-14T14:00"]);
+    h.leave(w);
+    h.enter(w, fri.center());
+    h.release(w, fri.center(), PointerButton::Left);
+    assert_eq!(starts(&h, "Design review: Koyomi"), ["2026-10-14T14:00"]);
     h.drag(w, review, fri.center(), 8);
     assert_eq!(starts(&h, "Design review: Koyomi"), ["2026-10-16T14:00"]);
     // Delete it; undo brings it back.
@@ -462,4 +473,139 @@ fn the_sheets_look_finished() {
         h.save_png(w, PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("editor-{t}@2x.png")), 2.0);
         assert!(h.program().editor.is_some());
     }
+}
+
+#[test]
+fn returning_to_the_grid_before_release_rechecks_the_resize_grip() {
+    use aizome_kit::sidestep_ui::Cursor;
+
+    let mut h = harness("resize-return", ThemeChoice::Night);
+    let w = h.window();
+    h.send(Msg::SetView(View::Day));
+    let grid = h.find_id(w, "time-grid").unwrap();
+    let market = h.find(w, "Farmers' market").unwrap();
+    let grip = Point::new(market.center().x, market.y1 - 2.0);
+    // Return to the same grip, then try a release away from the grip.
+    h.press(w, grip, PointerButton::Left, 1);
+    h.move_to(w, Point::new(grid.x0 - 10.0, grip.y));
+    h.move_to(w, grip);
+    h.release(w, grip, PointerButton::Left);
+    assert_eq!(h.platform.cursors.values().next(), Some(&Cursor::RowResize));
+    h.press(w, grip, PointerButton::Left, 1);
+    h.move_to(w, Point::new(grid.x0 - 10.0, grip.y));
+    let above = Point::new(grip.x, market.y0 - 12.0);
+    h.move_to(w, above);
+    assert_eq!(h.platform.cursors.values().next(), Some(&Cursor::RowResize));
+    h.release(w, above, PointerButton::Left);
+    assert_eq!(h.platform.cursors.values().next(), Some(&Cursor::Default));
+}
+
+#[test]
+fn event_resize_cursor_in_the_scrollbar_hover_strip() {
+    use aizome_kit::sidestep_ui::Cursor;
+
+    let mut h = harness("grid-bar-cursor", ThemeChoice::Night);
+    let w = h.window();
+    h.send(Msg::SetView(View::Day));
+    let grid = h.find_id(w, "time-grid").unwrap();
+    let market = h.find(w, "Farmers' market").unwrap();
+    let edge = |inset| Point::new(grid.x1 - inset, market.y1 - 2.0);
+    // At 13pt the bar widens but the event still takes the press.
+    h.move_to(w, edge(16.0));
+    assert_eq!(h.platform.cursors.values().next(), Some(&Cursor::RowResize), "{grid:?} {market:?}");
+    h.move_to(w, edge(11.0));
+    assert_eq!(h.platform.cursors.values().next(), Some(&Cursor::Default));
+    h.move_to(w, edge(13.0));
+    assert_eq!(h.platform.cursors.values().next(), Some(&Cursor::RowResize));
+    let to = Point::new(grid.x0 - 10.0, edge(13.0).y + 24.0);
+    h.drag(w, edge(13.0), to, 4);
+    assert_eq!(ends(&h, "Farmers' market"), ["12:00"]);
+
+    // Releasing over the sidebar should leave the bar as thin as when
+    // moving there normally, with the same resized event underneath.
+    let lane = Rect::new(grid.x1 - 10.0, grid.y0, grid.x1, grid.y1);
+    let released = h.render_rect(w, lane, 1.0).to_rgba8().unwrap();
+    h.move_to(w, grid.center());
+    h.move_to(w, to);
+    let resting = h.render_rect(w, lane, 1.0).to_rgba8().unwrap();
+    assert!(released == resting, "the bar stayed wide after resizing an event");
+}
+
+#[test]
+fn time_grid_scrollbar_scrolls_without_creating_events() {
+    let mut h = harness("grid-scrollbar", ThemeChoice::Night);
+    let w = h.window();
+    h.send(Msg::SetView(View::Week));
+    let grid = h.find_id(w, "time-grid").expect("the time grid");
+    let review_before = h.find(w, "Design review: Koyomi").expect("review block");
+    let events_before: usize = h.program().store.calendars.iter().map(|c| c.events.len()).sum();
+
+    // Drag along the right edge of the time grid to scroll down.
+    h.drag(w, Point::new(grid.x1 - 4.0, grid.y0 + 16.0), Point::new(grid.x1 - 4.0, grid.y1 - 24.0), 8);
+    let events_after: usize = h.program().store.calendars.iter().map(|c| c.events.len()).sum();
+    assert_eq!(events_after, events_before, "scrollbar drag created an event");
+    assert!(h.program().editor.is_none(), "scrollbar drag opened event editor");
+    let review_after = h.find(w, "Design review: Koyomi").expect("review block after scroll");
+    assert!(
+        review_after.y0 < review_before.y0 - 100.0,
+        "time grid did not scroll: {:?} -> {:?}",
+        review_before,
+        review_after
+    );
+}
+
+#[test]
+fn time_grid_bar_keeps_showing_where_in_the_day_it_is() {
+    let mut h = harness("grid-bar-rests", ThemeChoice::Night);
+    let w = h.window();
+    h.send(Msg::SetView(View::Week));
+    let grid = h.find_id(w, "time-grid").expect("the time grid");
+    // The bar's lane along the grid's right edge.
+    let lane = Rect::new(grid.x1 - 8.0, grid.y0, grid.x1, grid.y1);
+    h.scroll(w, grid.center(), Vec2::new(0.0, 96.0));
+    let scrolling = h.render_rect(w, lane, 1.0).to_rgba8().expect("rgba");
+    h.advance(Duration::from_secs(3));
+    let resting = h.render_rect(w, lane, 1.0).to_rgba8().expect("rgba");
+    assert!(scrolling == resting, "the grid's bar went once scrolling stopped");
+}
+
+#[test]
+fn losing_capture_in_the_all_day_strip_cancels_the_move() {
+    let mut h = harness("strip-cancel", ThemeChoice::Night);
+    let w = h.window();
+    h.send(Msg::GoTo(date(2026, 10, 21)));
+    h.send(Msg::SetView(View::Week));
+    let strip = h.find_id(w, "all-day").unwrap();
+    let col = (strip.width() - 56.0) / 7.0;
+    let wed = Point::new(strip.x0 + 56.0 + col * 2.5, strip.y0 + 12.0);
+    let mon = wed - Vec2::new(2.0 * col, 0.0);
+    // The offsite spans Wednesday to Friday. If the compositor takes
+    // the release, a fresh click on empty Monday must only select the day.
+    h.press(w, wed, PointerButton::Left, 1);
+    h.move_to(w, mon);
+    h.press(w, mon, PointerButton::Right, 1);
+    h.release(w, mon, PointerButton::Right);
+    h.leave(w);
+    h.enter(w, mon);
+    h.click(w, mon);
+    assert_eq!(starts(&h, "Team offsite, Lisbon"), ["2026-10-21T00:00"]);
+    assert_eq!(h.program().cursor, date(2026, 10, 19));
+}
+
+#[test]
+fn losing_capture_in_the_time_grid_allows_a_fresh_scrollbar_drag() {
+    let mut h = harness("time-grid-cancel", ThemeChoice::Night);
+    let w = h.window();
+    h.send(Msg::SetView(View::Week));
+    let grid = h.find_id(w, "time-grid").unwrap();
+    let review = h.find(w, "Design review: Koyomi").unwrap();
+    h.press(w, review.center(), PointerButton::Left, 1);
+    h.move_to(w, review.center() + Vec2::new(0.0, 48.0));
+    h.leave(w);
+    let bar = Point::new(grid.x1 - 4.0, grid.y0 + 16.0);
+    h.enter(w, bar);
+    h.drag(w, bar, Point::new(bar.x, grid.y1 - 24.0), 8);
+    assert_eq!(starts(&h, "Design review: Koyomi"), ["2026-10-14T14:00"]);
+    assert!(h.program().editor.is_none());
+    assert!(h.find(w, "Design review: Koyomi").unwrap().y0 < review.y0 - 100.0);
 }

@@ -14,23 +14,29 @@ use aizome_kit::theme::FontSpec;
 use aizome_kit::widget::{
     Event, EventCx, FocusRing, Focusable, LayoutCx, PaintCx, SemanticRole, Semantics, Status, Widget,
 };
-use aizome_kit::{Align, Element, Layoutable, Length};
+use aizome_kit::{Align, Element, Layoutable, Length, Point, ScrollBarEvent, ScrollBars, ScrollMetrics, ScrollRange};
 
 use crate::grouped;
 
 /// One entry's height.
 pub const ROW: f64 = 42.0;
 const PAD: f64 = 10.0;
+/// The tape's bar, which always shows where the view is when there's more
+/// than fits (not only while scrolling).
+const BARS: ScrollBars = ScrollBars::new().always_visible(true);
 
 pub fn tape<Msg: Clone + Send + 'static>(
     entries: Vec<(String, String)>,
     on_recall: impl Fn(usize) -> Msg + 'static,
 ) -> Element<Msg> {
-    Element::new(TapeWidget { entries, on_recall: Rc::new(on_recall), view: 0.0 }, Vec::new())
-        .key("tape-list")
-        .id("tape-list")
-        .width(Length::Fill)
-        .height(Length::Fill)
+    Element::new(
+        TapeWidget { entries, on_recall: Rc::new(on_recall), view: 0.0, width: 0.0, bars: ScrollMetrics::default() },
+        Vec::new(),
+    )
+    .key("tape-list")
+    .id("tape-list")
+    .width(Length::Fill)
+    .height(Length::Fill)
 }
 
 struct TapeWidget<Msg> {
@@ -38,6 +44,8 @@ struct TapeWidget<Msg> {
     on_recall: Rc<dyn Fn(usize) -> Msg>,
     /// The height laid out at.
     view: f64,
+    width: f64,
+    bars: ScrollMetrics,
 }
 
 /// What the tape remembers between views.
@@ -84,6 +92,10 @@ impl<Msg> TapeWidget<Msg> {
         };
         s.from_end = (self.max_scroll() - new_top).clamp(0.0, self.max_scroll());
     }
+    fn bar_metrics(&self, top: f64) -> ScrollMetrics {
+        let vp = Rect::from_origin_size(Point::ZERO, Size::new(self.width, self.view)).inset(-1.0);
+        ScrollMetrics::vertical(vp, ScrollRange::new(top, self.view, self.content()))
+    }
 }
 
 impl<Msg: Clone + Send + 'static> Widget for TapeWidget<Msg> {
@@ -94,6 +106,7 @@ impl<Msg: Clone + Send + 'static> Widget for TapeWidget<Msg> {
     fn layout(&mut self, cx: &mut LayoutCx, bc: Constraints) -> Size {
         let size = bc.constrain(Size::new(bc.max.width, bc.max.height));
         self.view = size.height;
+        self.width = size.width;
         let n = self.entries.len();
         let s = cx.state::<TapeState>();
         if n != s.seen {
@@ -105,6 +118,10 @@ impl<Msg: Clone + Send + 'static> Widget for TapeWidget<Msg> {
             s.cursor = s.cursor.filter(|c| *c < n);
             s.hover = None;
         }
+        let max = self.max_scroll();
+        s.from_end = s.from_end.clamp(0.0, max);
+        let top = self.top(s);
+        self.bars = BARS.sync(cx, self.bar_metrics(top));
         size
     }
 
@@ -154,15 +171,11 @@ impl<Msg: Clone + Send + 'static> Widget for TapeWidget<Msg> {
                 cx.canvas.fill_rect(Rect::new(row.x0 + PAD, y + ROW - 1.0, row.x1 - PAD, y + ROW), t.line());
             }
         }
-        // Where the view is, when there's more than shows.
-        let max = self.max_scroll();
-        if max > 0.0 {
-            let track = r.inset(-3.0);
-            let h = (track.height() * r.height() / self.content()).max(16.0);
-            let y = track.y0 + (track.height() - h) * (top / max);
-            cx.canvas.fill_rect(Rect::new(track.x1 - 2.0, y, track.x1, y + h), t.faint());
-        }
         cx.canvas.restore();
+    }
+
+    fn paint_over(&self, cx: &mut PaintCx) {
+        BARS.paint(cx);
     }
 
     fn hash(&self, h: &mut PaintHasher) {
@@ -186,10 +199,25 @@ impl<Msg: Clone + Send + 'static> Widget for TapeWidget<Msg> {
     }
 
     fn event(&mut self, cx: &mut EventCx, event: &Event) -> Status {
+        match BARS.event(cx, event) {
+            ScrollBarEvent::ScrollTo { offset, .. } => {
+                let max = self.max_scroll();
+                let s = cx.state::<TapeState>();
+                let next = (max - offset).clamp(0.0, max).round();
+                if s.from_end != next {
+                    s.from_end = next;
+                    s.hover = None;
+                    cx.invalidate();
+                }
+                return Status::Handled;
+            }
+            ScrollBarEvent::Handled => return Status::Handled,
+            ScrollBarEvent::Ignored => {}
+        }
         match event {
             Event::PointerMove { pos, .. } => {
                 let s = cx.state::<TapeState>();
-                let at = if pos.x >= 0.0 { self.index_at(s, pos.y) } else { None };
+                let at = if pos.x >= 0.0 && !self.bars.hits_bar(*pos) { self.index_at(s, pos.y) } else { None };
                 let s = cx.state::<TapeState>();
                 if s.hover != at {
                     s.hover = at;
@@ -216,6 +244,8 @@ impl<Msg: Clone + Send + 'static> Widget for TapeWidget<Msg> {
                 let before = s.from_end;
                 s.from_end = (s.from_end - delta.y).clamp(0.0, max);
                 if s.from_end != before {
+                    let top = self.top(s);
+                    BARS.notify_scrolled(cx, self.bar_metrics(top));
                     cx.invalidate();
                 }
                 Status::Handled
@@ -244,9 +274,15 @@ impl<Msg: Clone + Send + 'static> Widget for TapeWidget<Msg> {
                 match next {
                     Some(i) => {
                         let mut st = std::mem::take(cx.state::<TapeState>());
+                        let before = st.from_end;
                         st.cursor = Some(i);
                         self.scroll_to(&mut st, i);
+                        let moved = st.from_end != before;
+                        let top = self.top(&st);
                         *cx.state::<TapeState>() = st;
+                        if moved {
+                            BARS.notify_scrolled(cx, self.bar_metrics(top));
+                        }
                         cx.invalidate();
                         Status::Handled
                     }

@@ -20,7 +20,9 @@ use crate::stats::Stats;
 use crate::text::TextCache;
 use crate::theme::{Appearance, Theme};
 use crate::tree::{NodeId, PaintEnv, Snapshot, Tree};
-use crate::widget::{EditCommand, Env, Event, EventCx, FocusRequest, Focusable, Out, StateMap, Status, Vacant};
+use crate::widget::{
+    CursorRequest, EditCommand, Env, Event, EventCx, FocusRequest, Focusable, Out, StateMap, Status, Vacant,
+};
 use crate::widgets::chrome::{FloatingPanel, Root, SheetLayer};
 use crate::widgets::menus::{MenuBarStrip, MenuLook, MenuView, TooltipView};
 
@@ -124,6 +126,12 @@ pub(crate) enum PopupKind {
     Tooltip,
 }
 
+struct CapturedDrag {
+    button: PointerButton,
+    /// Hover changed during capture, possibly back to the same widget.
+    reset_cursor: bool,
+}
+
 pub(crate) struct Win {
     pub id: WinId,
     pub kind: WinKind,
@@ -138,6 +146,11 @@ pub(crate) struct Win {
     /// is over beneath it: it shows its hover too.
     pub hot_under: Option<NodeId>,
     pub active: Option<NodeId>,
+    /// A single-button drag ignores other buttons until its release.
+    captured_drag: Option<CapturedDrag>,
+    /// A compositor grab may return the pointer before every button is up.
+    held_buttons: crate::hash::FxHashSet<PointerButton>,
+    cancelled_buttons: crate::hash::FxHashSet<PointerButton>,
     /// A left press taken by what takes only drags
     /// ([`drags_only`](crate::widget::Widget::drags_only)):
     /// it, where, and how many clicks. What's under it gets the press if no
@@ -204,6 +217,9 @@ impl Win {
             hot: None,
             hot_under: None,
             active: None,
+            captured_drag: None,
+            held_buttons: Default::default(),
+            cancelled_buttons: Default::default(),
             press_under: None,
             focused: None,
             modal_focus: HashMap::new(),
@@ -234,6 +250,47 @@ impl Win {
             refresh: false,
             videos: Vec::new(),
             opaque: None,
+        }
+    }
+
+    fn set_cursor(&mut self, cursor: Cursor, platform: &mut dyn Platform) {
+        if cursor != self.cursor {
+            self.cursor = cursor;
+            platform.set_cursor(self.id, cursor);
+        }
+    }
+
+    fn reset_cursor(&mut self, platform: &mut dyn Platform) {
+        // Keep tracking hover during a drag, but let its owner choose the
+        // cursor until the button comes up. Relayout can change hot too.
+        if let Some(drag) = &mut self.captured_drag {
+            drag.reset_cursor = true;
+        } else {
+            self.set_cursor(self.tree.cursor_of(self.hot), platform);
+        }
+    }
+
+    fn take_capture(&mut self, platform: &mut dyn Platform) -> Option<NodeId> {
+        let active = self.active.take();
+        // Restore the destination before dispatching the release. The
+        // handler can still refine the cursor, e.g. over an editor's bar.
+        if let Some(drag) = self.captured_drag.take()
+            && (drag.reset_cursor || self.hot != active)
+            && self.pointer.is_some()
+        {
+            self.reset_cursor(platform);
+        }
+        active
+    }
+
+    /// End a press whose widget the new layout left out (its document
+    /// closed, its row scrolled away). Nothing is left to finish it, and
+    /// its release must not click what's under the pointer by then.
+    fn drop_lost_capture(&mut self, platform: &mut dyn Platform) {
+        if self.active.is_some_and(|id| self.tree.get(id).is_none()) {
+            self.take_capture(platform);
+            self.cancelled_buttons.extend(self.held_buttons.drain());
+            self.press_under = None;
         }
     }
 
@@ -798,6 +855,7 @@ impl Core {
         self.restore_modal_focus(win, platform);
         let Some(w) = self.wins.get_mut(&win) else { return };
         let ahead = w.hidden && w.ahead.is_some();
+        w.drop_lost_capture(platform);
         if let Some(p) = w.pointer {
             self.update_hot(win, p, platform);
         }
@@ -942,7 +1000,9 @@ impl Core {
         for (node, key, after) in widget_timers {
             self.widget_timer(win, node, key, after, platform);
         }
-        if let Some(p) = self.wins.get(&win).and_then(|w| w.pointer) {
+        let Some(w) = self.wins.get_mut(&win) else { return };
+        w.drop_lost_capture(platform);
+        if let Some(p) = w.pointer {
             self.update_hot(win, p, platform);
         }
         self.follow_anchors(win, platform);
@@ -985,6 +1045,7 @@ impl Core {
         w.dirty = false;
         let live = &w.tree.by_id;
         w.states.retain(|(id, _), _| live.contains_key(id));
+        w.drop_lost_capture(platform);
         let timers = std::mem::take(&mut w.tree.widget_timers);
         self.prune_widget_timers(win, platform);
         for (node, key, after) in timers {
@@ -1721,6 +1782,7 @@ impl Core {
             relayout,
             focus,
             capture,
+            drag_button,
             cursor,
             ime,
             ticks,
@@ -1735,7 +1797,7 @@ impl Core {
         if let Some(source) = drag {
             // The pointer is the compositor's now: nothing here is pressed.
             if let Some(w) = self.wins.get_mut(&win) {
-                w.active = None;
+                w.take_capture(platform);
             }
             self.start_drag(win, source, platform);
         }
@@ -1774,15 +1836,20 @@ impl Core {
                 w.dirty = true;
             }
             match capture {
-                Some(true) => w.active = w.tree.nodes.get(idx).map(|n| n.id),
-                Some(false) => w.active = None,
+                Some(true) => {
+                    w.active = w.tree.nodes.get(idx).map(|n| n.id);
+                    w.captured_drag =
+                        w.active.and(drag_button).map(|button| CapturedDrag { button, reset_cursor: false });
+                }
+                Some(false) => {
+                    w.take_capture(platform);
+                }
                 None => {}
             }
-            if let Some(c) = cursor
-                && c != w.cursor
-            {
-                w.cursor = c;
-                platform.set_cursor(win, c);
+            match cursor {
+                Some(CursorRequest::Set(c)) => w.set_cursor(c, platform),
+                Some(CursorRequest::Hot) => w.reset_cursor(platform),
+                None => {}
             }
             if let Some(i) = ime
                 && i != w.ime
@@ -1997,7 +2064,9 @@ impl Core {
         w.focus_modal = modal;
         let (focus, visible) = w.modal_focus.remove(&modal).unwrap_or((None, false));
         w.modal_focus.retain(|id, _| id.is_none_or(|id| w.tree.get(id).is_some()));
-        w.active = w.active.filter(|id| w.input_node(*id).is_some());
+        if w.active.is_some_and(|id| w.input_node(id).is_none()) {
+            w.take_capture(platform);
+        }
         self.set_focus(win, focus, visible, platform);
         // A menu from the covered layer must not retain an armed action.
         self.close_menus(win, platform);
@@ -2084,11 +2153,7 @@ impl Core {
                     platform.invalidate(win, w.tree.nodes[i].own_rect());
                 }
             }
-            let cursor = hot_idx.and_then(|i| w.tree.nodes[i].widget.cursor()).unwrap_or(Cursor::Default);
-            if cursor != w.cursor {
-                w.cursor = cursor;
-                platform.set_cursor(win, cursor);
-            }
+            w.reset_cursor(platform);
         }
         // A rebuild can change a tooltip without changing the hot widget.
         // A pending tooltip reads its text when shown, so a text-only change
@@ -2121,7 +2186,23 @@ impl Core {
         if let Some(old) = old
             && let Some(i) = self.wins.get(&win).and_then(|w| w.tree.get(old))
         {
+            self.leave_hot(win, i, platform);
+        }
+    }
+
+    /// Moves bubble, so a parent may be tracking hover while its child is
+    /// hot. Tell the old hot widget and the ancestors the pointer has left.
+    fn leave_hot(&mut self, win: WinId, mut i: usize, platform: &mut dyn Platform) {
+        loop {
             self.send(win, i, &Event::PointerLeave, platform);
+            let Some(w) = self.wins.get(&win) else { return };
+            let Some(parent) = w.tree.nodes.get(i).and_then(|n| n.parent) else { return };
+            if let Some(hot) = w.hot.and_then(|id| w.tree.get(id))
+                && (parent == hot || w.tree.is_ancestor(parent, hot))
+            {
+                return;
+            }
+            i = parent;
         }
     }
 
@@ -2164,14 +2245,17 @@ impl Core {
         {
             platform.invalidate(win, w.tree.nodes[i].own_rect());
         }
-        // A press held by what takes only drags can't end here now: while a
-        // button is down the pointer stays the window's, so leaving it means
-        // the compositor took the pointer (a grab of its own), and the
-        // release goes elsewhere. The next press starts afresh.
-        if w.active.and_then(|a| w.tree.get(a)).is_some_and(|i| w.tree.nodes[i].widget.drags_only()) {
-            w.active = None;
-            w.press_under = None;
+        // While a button is down the pointer stays the window's, so leaving it
+        // means the compositor took the pointer (a grab of its own), and the
+        // matching release usually goes elsewhere. If it arrives here after
+        // re-entry it must not activate the control now under the pointer.
+        let lost_capture = w.take_capture(platform);
+        if lost_capture.is_some() {
+            w.cancelled_buttons.extend(w.held_buttons.drain());
+        } else {
+            w.held_buttons.clear();
         }
+        w.press_under = None;
         if let Some((_, token)) = w.tooltip.take() {
             platform.cancel_timer(token);
         }
@@ -2183,7 +2267,19 @@ impl Core {
             if w.tree.nodes[i].widget.hover_paints() {
                 platform.invalidate(win, w.tree.nodes[i].own_rect());
             }
-            self.send(win, i, &Event::PointerLeave, platform);
+            self.leave_hot(win, i, platform);
+        }
+        if let Some(id) = lost_capture
+            && let Some(i) = self.wins.get(&win).and_then(|w| w.tree.get(id))
+        {
+            if self.wins[&win].tree.nodes[i].widget.hover_paints() {
+                platform.invalidate(win, self.wins[&win].tree.nodes[i].own_rect());
+            }
+            self.send(win, i, &Event::PointerCancel, platform);
+        }
+        // Re-entering over empty space won't change the hot widget.
+        if let Some(w) = self.wins.get_mut(&win) {
+            w.reset_cursor(platform);
         }
     }
 
@@ -2199,6 +2295,25 @@ impl Core {
         let started = Instant::now();
         let Some(w) = self.wins.get_mut(&win) else { return };
         w.pointer = Some(p);
+        if w.cancelled_buttons.remove(&button) && !pressed {
+            return;
+        }
+        // Don't let a middle press start a pan during a scrollbar drag, or
+        // its release end the drag. The second button may come up last.
+        if w.captured_drag.as_ref().is_some_and(|drag| drag.button != button) {
+            if pressed {
+                w.cancelled_buttons.insert(button);
+            } else {
+                w.held_buttons.remove(&button);
+            }
+            return;
+        }
+        if pressed {
+            w.held_buttons.insert(button);
+            w.captured_drag = None;
+        } else {
+            w.held_buttons.remove(&button);
+        }
         if w.tree.root.is_none() {
             return;
         }
@@ -2238,7 +2353,7 @@ impl Core {
             }
         } else {
             let Some(w) = self.wins.get_mut(&win) else { return };
-            let active = w.active.take().and_then(|a| w.tree.get(a));
+            let active = w.take_capture(platform).and_then(|a| w.tree.get(a));
             let under = w.press_under.take();
             let ev = Event::PointerUp { pos: p, button, mods };
             match active {
@@ -2281,7 +2396,7 @@ impl Core {
         let path = w.tree.path_under(at, w.modal());
         self.press(win, &path, at, PointerButton::Left, clicks, platform);
         let Some(w) = self.wins.get_mut(&win) else { return };
-        let active = w.active.take().and_then(|a| w.tree.get(a));
+        let active = w.take_capture(platform).and_then(|a| w.tree.get(a));
         let ev = Event::PointerUp { pos: p, button: PointerButton::Left, mods };
         let target = active.or_else(|| w.tree.path_under(p, w.modal()).last().copied());
         if let Some(i) = target {

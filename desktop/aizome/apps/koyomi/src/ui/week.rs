@@ -21,7 +21,7 @@ use aizome_kit::sidestep_ui::{Color, Cursor, PointerButton};
 use aizome_kit::text::TextSpec;
 use aizome_kit::theme::FontSpec;
 use aizome_kit::widget::{Event, EventCx, Focusable, LayoutCx, PaintCx, SemanticRole, Semantics, Status, Widget};
-use aizome_kit::{Align, Layoutable};
+use aizome_kit::{Align, Layoutable, ScrollBarEvent, ScrollBars, ScrollMetrics, ScrollRange};
 use jiff::civil::{Date, DateTime, Time};
 
 use crate::model::Dye;
@@ -37,6 +37,9 @@ pub const SNAP: f64 = 15.0;
 const MIN_BLOCK: f64 = 18.0;
 /// How near a block's bottom edge the pointer resizes it.
 const EDGE: f64 = 6.0;
+/// The grid's bar, which always shows where in the day it is (not only
+/// while scrolling).
+const BARS: ScrollBars = ScrollBars::new().always_visible(true);
 /// How far the pointer moves before a press becomes a drag.
 const SLOP: f64 = 3.0;
 /// An all-day lane.
@@ -139,13 +142,17 @@ impl Geo {
     }
 
     fn block_rect(&self, b: &Block) -> Rect {
+        self.block_rect_until(b, b.end as f64)
+    }
+
+    fn block_rect_until(&self, b: &Block, end: f64) -> Rect {
         let (x0, x1) = self.col_x(b.day);
         let inner = (x1 - x0 - 4.0).max(4.0);
         let w = inner / b.cols.max(1) as f64;
         let bx0 = (x0 + 2.0 + w * b.col as f64).round();
         let bx1 = (x0 + 2.0 + w * (b.col + 1) as f64).round() - if b.col + 1 < b.cols { 1.0 } else { 0.0 };
         let y0 = self.y(b.start as f64) + 1.0;
-        let y1 = (self.y(b.end as f64)).max(y0 + MIN_BLOCK);
+        let y1 = self.y(end).max(y0 + MIN_BLOCK);
         Rect::new(bx0, y0, bx1, y1)
     }
 
@@ -191,6 +198,7 @@ struct Grid<Msg> {
     data: Rc<GridData>,
     on: MsgMap<GridAction>,
     geo: Geo,
+    bars: ScrollMetrics,
     _m: std::marker::PhantomData<fn() -> Msg>,
 }
 
@@ -209,6 +217,7 @@ pub fn grid<Msg: Send + 'static>(data: Rc<GridData>, on: impl Fn(GridAction) -> 
             data,
             on: MsgMap::new(on),
             geo: Geo { width: 0.0, height: 0.0, n: 1, scroll: 0.0 },
+            bars: ScrollMetrics::default(),
             _m: std::marker::PhantomData,
         },
         children,
@@ -271,6 +280,13 @@ impl<Msg: Send + 'static> Grid<Msg> {
         }
     }
 
+    fn bar_metrics(&self, scroll: f64) -> ScrollMetrics {
+        ScrollMetrics::vertical(
+            Rect::from_origin_size(Point::ZERO, Size::new(self.geo.width, self.geo.height)),
+            ScrollRange::new(scroll, self.geo.height, 24.0 * HOUR + 1.0),
+        )
+    }
+
     fn scroll_by(&self, cx: &mut EventCx, dy: f64) -> bool {
         let max = self.geo.max_scroll();
         let st = cx.state::<GridState>();
@@ -279,6 +295,7 @@ impl<Msg: Send + 'static> Grid<Msg> {
             return false;
         }
         st.scroll = s;
+        BARS.notify_scrolled(cx, self.bar_metrics(s));
         cx.relayout();
         cx.invalidate();
         true
@@ -309,6 +326,7 @@ impl<Msg: Send + 'static> Widget for Grid<Msg> {
         st.scroll = st.scroll.clamp(0.0, geo.max_scroll());
         geo.scroll = st.scroll;
         self.geo = geo;
+        self.bars = BARS.sync(cx, self.bar_metrics(geo.scroll));
         for (i, b) in self.data.blocks.iter().enumerate() {
             let r = geo.block_rect(b);
             cx.layout_child(i, Constraints::tight(r.size()));
@@ -377,19 +395,9 @@ impl<Msg: Send + 'static> Widget for Grid<Msg> {
     }
 
     fn paint_over(&self, cx: &mut PaintCx) {
+        BARS.paint(cx);
         let t = cx.theme();
         let geo = self.geo;
-        // A thin bar showing where in the day the grid is.
-        let total = 24.0 * HOUR;
-        let b = cx.bounds();
-        if total > b.height() {
-            let h = (b.height() / total * b.height()).max(24.0);
-            let y = geo.scroll / (total - b.height()).max(1.0) * (b.height() - h);
-            let r = Rect::new(b.x1 - 4.0, y.round(), b.x1 - 1.0, (y + h).round());
-            if cx.canvas.needs(r) {
-                cx.canvas.fill_rect(r, t.line2().with_alpha(0.7));
-            }
-        }
         let Some(st) = cx.state::<GridState>() else { return };
         let Some(d) = &st.drag else { return };
         let Some((day, s, e)) = d.ghost else { return };
@@ -445,6 +453,10 @@ impl<Msg: Send + 'static> Widget for Grid<Msg> {
         true
     }
 
+    fn hit_children(&self, pos: Point) -> bool {
+        !self.bars.hits_bar(pos)
+    }
+
     fn hover_paints(&self) -> bool {
         false
     }
@@ -462,6 +474,21 @@ impl<Msg: Send + 'static> Widget for Grid<Msg> {
     }
 
     fn event(&mut self, cx: &mut EventCx, event: &Event) -> Status {
+        let dragging = cx.state::<GridState>().drag.is_some();
+        match BARS.event_with_content_drag(cx, event, dragging) {
+            ScrollBarEvent::ScrollTo { offset, .. } => {
+                let s = offset.clamp(0.0, self.geo.max_scroll()).round();
+                let st = cx.state::<GridState>();
+                if s != st.scroll {
+                    st.scroll = s;
+                    cx.relayout();
+                    cx.invalidate();
+                }
+                return Status::Handled;
+            }
+            ScrollBarEvent::Handled => return Status::Handled,
+            ScrollBarEvent::Ignored => {}
+        }
         match event {
             Event::Scroll { delta, .. } => {
                 self.scroll_by(cx, delta.y);
@@ -487,7 +514,7 @@ impl<Msg: Send + 'static> Widget for Grid<Msg> {
                             active: false,
                             ghost: None,
                         });
-                        cx.capture_pointer();
+                        cx.capture_drag(PointerButton::Left);
                         if !b.selected {
                             self.emit(cx, GridAction::Select(Some(b.key)));
                         }
@@ -512,7 +539,7 @@ impl<Msg: Send + 'static> Widget for Grid<Msg> {
                             active: false,
                             ghost: None,
                         });
-                        cx.capture_pointer();
+                        cx.capture_drag(PointerButton::Left);
                         self.emit(cx, GridAction::Day(day));
                     }
                 }
@@ -521,7 +548,7 @@ impl<Msg: Send + 'static> Widget for Grid<Msg> {
             Event::PointerMove { pos, .. } => {
                 let p = *pos;
                 let Some(d) = cx.state::<GridState>().drag.clone() else {
-                    let edge = matches!(self.hit_block(p), Some((_, true)));
+                    let edge = !self.bars.hits_bar(p) && matches!(self.hit_block(p), Some((_, true)));
                     if edge != cx.state::<GridState>().edge {
                         cx.state::<GridState>().edge = edge;
                         cx.set_cursor(if edge { Cursor::RowResize } else { Cursor::Default });
@@ -573,7 +600,7 @@ impl<Msg: Send + 'static> Widget for Grid<Msg> {
                 self.set_ghost(cx, ghost);
                 Status::Handled
             }
-            Event::PointerUp { button: PointerButton::Left, .. } => {
+            Event::PointerUp { pos, button: PointerButton::Left, .. } => {
                 let Some(d) = cx.state::<GridState>().drag.clone() else { return Status::Ignored };
                 self.set_ghost(cx, None);
                 if let (Some(bl), DragKind::Move) = (d.block.and_then(|i| self.data.blocks.get(i)), d.kind) {
@@ -596,6 +623,17 @@ impl<Msg: Send + 'static> Widget for Grid<Msg> {
                         }
                     }
                     (DragKind::Resize, Some(b)) => {
+                        // The view still contains the old end time. Test the
+                        // grip against the snapped time we're committing.
+                        let r = self.geo.block_rect_until(b, e);
+                        let edge =
+                            cx.is_hovered() && !self.bars.hits_bar(*pos) && r.contains(*pos) && pos.y >= r.y1 - EDGE;
+                        cx.state::<GridState>().edge = edge;
+                        if edge {
+                            cx.set_cursor(Cursor::RowResize);
+                        } else {
+                            cx.reset_cursor();
+                        }
                         let end = at(self.data.days[b.day], e);
                         if end != b.real_end {
                             self.emit(cx, GridAction::Resize { key: b.key, end });
@@ -610,9 +648,18 @@ impl<Msg: Send + 'static> Widget for Grid<Msg> {
             }
             Event::PointerLeave => {
                 if std::mem::take(&mut cx.state::<GridState>().edge) {
-                    cx.set_cursor(Cursor::Default);
+                    cx.reset_cursor();
                 }
                 Status::Ignored
+            }
+            Event::PointerCancel => {
+                let st = cx.state::<GridState>();
+                let had = st.drag.take().is_some();
+                if std::mem::take(&mut st.edge) || had {
+                    cx.set_cursor(Cursor::Default);
+                    cx.invalidate();
+                }
+                if had { Status::Handled } else { Status::Ignored }
             }
             _ => Status::Ignored,
         }
@@ -1080,7 +1127,7 @@ impl<Msg: Send + 'static> Widget for Strip<Msg> {
                     (Some(i), true) => self.emit(cx, GridAction::Open(self.data.bars[i].key)),
                     (Some(i), false) => {
                         cx.state::<StripState>().press = Some((*pos, Some(i)));
-                        cx.capture_pointer();
+                        cx.capture_drag(PointerButton::Left);
                         if !self.data.bars[i].selected {
                             self.emit(cx, GridAction::Select(Some(self.data.bars[i].key)));
                         }
@@ -1126,13 +1173,15 @@ impl<Msg: Send + 'static> Widget for Strip<Msg> {
                 }
                 Status::Handled
             }
-            Event::PointerUp { pos, .. } => {
+            Event::PointerUp { button: PointerButton::Left, .. } | Event::PointerCancel => {
                 let st = std::mem::take(cx.state::<StripState>());
                 cx.release_pointer();
                 if let Some(o) = st.ghost {
                     cx.invalidate_rect(self.ghost_rect(size, o).inflate(2.0, 2.0));
                 }
-                if let (Some((origin, Some(i))), Some(_)) = (st.press, st.ghost) {
+                if let Event::PointerUp { pos, .. } = event
+                    && let (Some((origin, Some(i))), Some(_)) = (st.press, st.ghost)
+                {
                     let bar = &self.data.bars[i];
                     if let (Some(c0), Some(c1)) = (geo.col_at(origin.x.max(GUTTER)), geo.col_at(pos.x.max(GUTTER))) {
                         let shift = c1 as i64 - c0 as i64;

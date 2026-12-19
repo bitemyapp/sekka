@@ -213,6 +213,7 @@ impl Shell {
                         self.desktop.dragging = Some((key, origin));
                     }
                     DragPhase::Move(p) => self.desktop.dragging = Some((key, p - self.drag_grab)),
+                    DragPhase::Cancel => self.desktop.dragging = None,
                     DragPhase::End(p) => {
                         self.desktop.dragging = None;
                         let target =
@@ -246,7 +247,7 @@ impl Shell {
                         self.desktop.selected = desktop::in_band(&icons, &self.desktop.positions, height, left, a, p);
                     }
                 }
-                DragPhase::End(_) => self.desktop.band = None,
+                DragPhase::End(_) | DragPhase::Cancel => self.desktop.band = None,
             },
             DesktopMsg::Menu(at) => {
                 let origin = self

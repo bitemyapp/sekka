@@ -260,7 +260,7 @@ fn stage_event(ev: &Event, size: Size, st: &Stage) -> Option<Msg> {
             Msg::PanStart { at: *pos, view: size }
         }),
         Event::PointerMove { pos, .. } if st.panning => Some(Msg::PanTo(*pos)),
-        Event::PointerUp { button: PointerButton::Left, .. } if st.panning => Some(Msg::PanEnd),
+        Event::PointerUp { button: PointerButton::Left, .. } | Event::PointerCancel if st.panning => Some(Msg::PanEnd),
         Event::Scroll { pos, delta, mods, .. } => {
             if mods.super_key() || mods.control() {
                 // A wheel's notch (40pt) zooms by a quarter.

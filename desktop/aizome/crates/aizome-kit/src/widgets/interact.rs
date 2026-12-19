@@ -361,6 +361,12 @@ impl Widget for MouseWidget {
                     Status::Ignored
                 }
             }
+            Event::PointerCancel => {
+                let st = cx.state::<MouseState>();
+                st.start = None;
+                st.last = None;
+                Status::Ignored
+            }
             Event::PointerLeave => {
                 let st = cx.state::<MouseState>();
                 if std::mem::replace(&mut st.inside, false)

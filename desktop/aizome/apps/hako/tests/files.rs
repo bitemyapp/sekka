@@ -659,6 +659,32 @@ fn refreshing_an_ancestor_preserves_or_closes_the_path_and_keyboard_focus() {
 }
 
 #[test]
+fn losing_capture_stops_the_rubber_band_and_file_drag() {
+    let s = Sandbox::new("cancel-files");
+    populate(&s);
+    let (mut h, w) = open(&s, "Documents", Layout::List);
+    h.render(w, 1.0);
+    let first = row_at(&h, w, 0, 0);
+    let last = row_at(&h, w, 0, 2);
+
+    // Start in empty space and draw a band over just the last row.
+    h.press(w, last + Vec2::new(80.0, 48.0), PointerButton::Left, 1);
+    h.move_to(w, last);
+    assert_eq!(selected(&h, w), ["roadmap.md"]);
+    h.leave(w);
+    h.enter(w, first);
+    assert_eq!(selected(&h, w), ["roadmap.md"], "the band kept growing without a button down");
+
+    h.press(w, last, PointerButton::Left, 1);
+    h.move_to(w, first);
+    assert!(h.program().browser(w).unwrap().drag.is_some());
+    h.leave(w);
+    h.enter(w, last);
+    assert!(h.program().browser(w).unwrap().drag.is_none());
+    assert!(h.drags().is_empty(), "capture loss handed the drag to the desktop");
+}
+
+#[test]
 fn drags_move_within_a_disk_and_drops_copy_in() {
     let s = Sandbox::new("drag");
     populate(&s);
@@ -804,7 +830,8 @@ fn hidden_files_show_on_asking() {
         repeat: false,
         code: hako::ui::keys::KEY_DOT,
         modifiers: Modifiers::SUPER | Modifiers::SHIFT,
-        composing: None, native: Default::default(),
+        composing: None,
+        native: Default::default(),
     };
     assert!(matches!(hako::ui::view::window_key(&k), Some(Msg::ToggleHidden)));
 }
@@ -1240,4 +1267,145 @@ fn a_question_outlives_its_window() {
     assert!(h.click_text(other, "Skip"));
     settle(&mut h);
     assert!(h.program().jobs.is_empty());
+}
+
+#[test]
+fn fileview_and_column_strip_scrollbars_click_and_drag() {
+    let s = Sandbox::new("scrollbars");
+    populate(&s);
+    for i in 0..80 {
+        s.file(&format!("home/Documents/item-{i:03}.txt"), "x");
+    }
+    let (mut h, w) = open(&s, "Documents", Layout::List);
+    let list = h.find_id(w, "col-0").expect("list view");
+
+    // Clicking the fileview's vertical scrollbar below the header scrolls without selecting rows.
+    h.click(w, Point::new(list.x1 - 4.0, list.y1 - 20.0));
+    assert!(selected(&h, w).is_empty(), "fileview scrollbar click selected an entry: {:?}", selected(&h, w));
+    // Clicking the bottom visible row now selects a late item, not item-000.
+    h.click(w, Point::new(list.x0 + 60.0, list.y1 - 12.0));
+    let picked = selected(&h, w);
+    assert_eq!(picked.len(), 1);
+    assert!(picked[0].as_str() > "item-040.txt", "expected list scrolled near bottom, selected {picked:?}");
+
+    // Deep nested path in Column view overflows horizontally -> strip scrollbar clicks & scrolls.
+    s.dir("home/d1/d2/d3/d4/d5/d6");
+    s.file("home/d1/d2/d3/d4/d5/d6/leaf.txt", "deep");
+    h.send(Msg::SetLayout(w, Layout::Column));
+    h.send(Msg::GoPath(w, s.home().join("d1/d2/d3/d4/d5/d6/leaf.txt")));
+    settle(&mut h);
+    let col0_before = h.find_id(w, "col-0").expect("col-0");
+    let col5_before = h.find_id(w, "col-5").expect("col-5");
+    // Click near the left end of the horizontal strip scrollbar along the bottom of the column strip.
+    h.click(w, Point::new(col5_before.x0 + 24.0, col5_before.y1 - 4.0));
+    let col0_after = h.find_id(w, "col-0").expect("col-0 after scroll");
+    assert!(
+        col0_after.x0 > col0_before.x0 + 50.0,
+        "column strip scrollbar did not scroll left: {col0_before:?} -> {col0_after:?}"
+    );
+}
+
+#[test]
+fn dragging_a_file_away_from_the_scrollbar_clears_its_hover() {
+    use std::time::Duration;
+
+    let s = Sandbox::new("file-drag-bar");
+    populate(&s);
+    for i in 0..80 {
+        s.file(&format!("home/Documents/item-{i:03}.txt"), "x");
+    }
+    let (mut h, w) = open(&s, "Documents", Layout::List);
+    let list = h.find_id(w, "col-0").unwrap();
+    // Sample above the row that becomes selected during the drag.
+    let lane = Rect::new(list.x1 - 10.0, list.y0, list.x1, list.y0 + list.height() / 3.0);
+    let bar = |h: &mut Harness<Hako>| h.render_rect(w, lane, 1.0).to_rgba8().unwrap();
+    h.advance(Duration::from_secs(3));
+    let resting = bar(&mut h);
+    let from = Point::new(list.x1 - 13.0, list.center().y);
+    h.move_to(w, from);
+    assert!(bar(&mut h) != resting, "the bar did not widen over the file");
+    // Both ends of the drag are in the list. There is no pointer leave.
+    h.drag(w, from, list.center(), 1);
+    h.advance(Duration::from_secs(3));
+    assert!(bar(&mut h) == resting, "the bar stayed wide after the file drag");
+}
+
+#[test]
+fn column_dividers_keep_their_cursor_over_the_strip_scrollbar() {
+    use aizome_kit::sidestep_ui::Cursor;
+    let s = Sandbox::new("grip-cursor");
+    populate(&s);
+    let (mut h, w) = open(&s, "Documents", Layout::List);
+    s.dir("home/d1/d2/d3/d4/d5/d6");
+    s.file("home/d1/d2/d3/d4/d5/d6/leaf.txt", "deep");
+    h.send(Msg::SetLayout(w, Layout::Column));
+    h.send(Msg::GoPath(w, s.home().join("d1/d2/d3/d4/d5/d6/leaf.txt")));
+    settle(&mut h);
+    // The last divider: the last column's left edge, inside the strip (the
+    // strip scrolls sideways to show that column, so its bar runs along the
+    // foot, under the dividers' grips; the first edges in sight can be the
+    // sidebar's split instead).
+    let col = (1..12).filter_map(|k| h.find_id(w, &format!("col-{k}"))).last().expect("the last column");
+    let first = h.find_id(w, "col-0").expect("the first column");
+    assert!(first.x0 < 0.0, "the strip should be scrolled sideways: {first:?}");
+    let x = col.x0;
+    let cursor = |h: &Harness<Hako>| h.platform.cursors.values().copied().last();
+
+    // On a grip, above the strip's bar...
+    h.move_to(w, Point::new(x, col.y1 - 16.0));
+    assert_eq!(cursor(&h), Some(Cursor::ColResize));
+    // ...and further down it, over the bar's strip.
+    h.move_to(w, Point::new(x, col.y1 - 8.0));
+    assert_eq!(cursor(&h), Some(Cursor::ColResize), "the strip's bar took the grip's cursor");
+    // Back up the grip.
+    h.move_to(w, Point::new(x, col.y1 - 16.0));
+    assert_eq!(cursor(&h), Some(Cursor::ColResize));
+    // Off the grip along the bar: the bar's cursor.
+    h.move_to(w, Point::new(x + 40.0, col.y1 - 4.0));
+    assert_eq!(cursor(&h), Some(Cursor::Default));
+
+    let grip = Point::new(x, col.y1 - 8.0);
+    h.press(w, grip, PointerButton::Left, 1);
+    h.move_to(w, Point::new(x, col.y1 + 4.0));
+    h.move_to(w, grip);
+    h.release(w, grip, PointerButton::Left);
+    assert_eq!(cursor(&h), Some(Cursor::ColResize));
+
+    // A compositor grab ends a resize without a matching button release.
+    let before = h.program().settings.column_width;
+    h.press(w, grip, PointerButton::Left, 1);
+    h.move_to(w, grip + Vec2::new(36.0, 0.0));
+    let resized = h.program().settings.column_width;
+    assert!(resized > before);
+    h.leave(w);
+    // Empty space on re-entry has no widget to replace a stale resize cursor.
+    h.enter(w, Point::new(1.0, 1.0));
+    assert_eq!(cursor(&h), Some(Cursor::Default));
+    h.move_to(w, grip - Vec2::new(36.0, 0.0));
+    assert_eq!(h.program().settings.column_width, resized);
+}
+
+#[test]
+fn the_column_strip_bar_hides_when_the_pointer_leaves_from_a_column() {
+    use std::time::Duration;
+
+    let s = Sandbox::new("strip-leave");
+    populate(&s);
+    s.dir("home/d1/d2/d3/d4/d5/d6");
+    s.file("home/d1/d2/d3/d4/d5/d6/leaf.txt", "deep");
+    let (mut h, w) = open(&s, "d1/d2/d3/d4/d5/d6/leaf.txt", Layout::Column);
+    let col = h.find_id(w, "col-5").unwrap();
+    let lane = Rect::new(col.x0 + 15.0, col.y1 - 14.0, col.x1 - 15.0, col.y1);
+    h.move_to(w, col.center());
+    h.advance(Duration::from_secs(3));
+    let resting = h.render_rect(w, lane, 1.0).to_rgba8().unwrap();
+
+    // At 13pt the column still takes the press, but the strip's bar widens.
+    h.move_to(w, Point::new(col.center().x, col.y1 - 13.0));
+    let hovered = h.render_rect(w, lane, 1.0).to_rgba8().unwrap();
+    assert!(hovered != resting, "the horizontal bar did not appear");
+    h.move_to(w, Point::new(col.center().x, col.y1 + 6.0));
+    h.advance(Duration::from_secs(3));
+    let after = h.render_rect(w, lane, 1.0).to_rgba8().unwrap();
+    assert!(after == resting, "the horizontal bar stayed wide over the status bar");
 }

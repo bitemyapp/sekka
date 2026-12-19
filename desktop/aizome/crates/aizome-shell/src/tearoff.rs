@@ -303,6 +303,13 @@ impl Shell {
                 let Some(shown) = self.tear_shown.get_mut(&i) else { return };
                 match phase {
                     DragPhase::Start(p) => shown.grab = Some((p, at)),
+                    DragPhase::Cancel => {
+                        if let Some((_, from)) = shown.grab.take() {
+                            let t = &mut self.tearoffs[i];
+                            (t.x, t.y) = (from.x, from.y);
+                            cx.set_layer_margins(shown.window, Margins::new(t.y as i32, 0, 0, t.x as i32));
+                        }
+                    }
                     DragPhase::Move(p) | DragPhase::End(p) => {
                         let Some((g, from)) = shown.grab else { return };
                         let (w, size) = (shown.window, shown.size);

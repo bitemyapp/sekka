@@ -21,6 +21,8 @@ pub enum DragPhase {
     Move(Point),
     /// Released, at.
     End(Point),
+    /// The pointer was taken before release. Discard the drag without a drop.
+    Cancel,
 }
 
 /// A pointer press, in the window's coordinates.
@@ -272,6 +274,23 @@ struct PressState {
     over: bool,
 }
 
+impl DrawnWidget {
+    fn cancel_press(&self, cx: &mut EventCx) {
+        let s = cx.state::<PressState>();
+        if s.from.take().is_none() {
+            return;
+        }
+        // Native drags belong to the compositor until it reports their end.
+        if std::mem::take(&mut s.dragging)
+            && self.drag_out.is_none()
+            && let Some(drag) = &self.drag
+        {
+            cx.emit_map(drag, DragPhase::Cancel);
+        }
+        cx.invalidate();
+    }
+}
+
 impl Widget for DrawnWidget {
     fn name(&self) -> &'static str {
         "drawn"
@@ -363,7 +382,7 @@ impl Widget for DrawnWidget {
                 s.from = Some(*pos);
                 s.dragging = false;
                 if self.drag.is_some() {
-                    cx.capture_pointer();
+                    cx.capture_drag(PointerButton::Left);
                 }
                 cx.invalidate();
                 Status::Handled
@@ -371,9 +390,8 @@ impl Widget for DrawnWidget {
             Event::PointerMove { pos, .. } => {
                 // A press the kit has let go of (the compositor took the
                 // pointer before the release): it's over, and so is its drag.
-                if !cx.is_pressed() && cx.state::<PressState>().from.is_some() {
-                    let s = cx.state::<PressState>();
-                    (s.from, s.dragging) = (None, false);
+                if !cx.is_pressed() {
+                    self.cancel_press(cx);
                 }
                 if !cx.state::<PressState>().over {
                     cx.state::<PressState>().over = true;
@@ -404,6 +422,10 @@ impl Widget for DrawnWidget {
                 if cx.state::<PressState>().dragging {
                     cx.emit_map(drag, DragPhase::Move(*pos + drag_origin));
                 }
+                Status::Handled
+            }
+            Event::PointerCancel => {
+                self.cancel_press(cx);
                 Status::Handled
             }
             Event::PointerUp { pos, button: PointerButton::Left, .. } => {
@@ -624,12 +646,13 @@ mod tests {
         // The pointer leaves with the button down: the compositor took it,
         // and the release goes elsewhere.
         h.leave(w);
+        assert_eq!(h.program().phases[2..], [DragPhase::Cancel]);
         h.enter(w, at);
         h.move_to(w, at + Vec2::new(3.0, 0.0));
-        assert_eq!(h.program().phases.len(), 2, "moving over it drags nothing: {:?}", h.program().phases);
+        assert_eq!(h.program().phases.len(), 3, "moving over it drags nothing: {:?}", h.program().phases);
         // A click there is the row's, as before the drag.
         h.click(w, at);
         assert_eq!(h.program().clicks, 1);
-        assert_eq!(h.program().phases.len(), 2);
+        assert_eq!(h.program().phases.len(), 3);
     }
 }

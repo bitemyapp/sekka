@@ -104,6 +104,42 @@ fn icons_move_where_theyre_dropped() {
 }
 
 #[test]
+fn losing_capture_cancels_an_icon_drag_without_a_drop() {
+    use aizome_kit::sidestep_ui::PointerButton;
+    let mut h = board_desktop(false);
+    let d = window_titled(&h, "Desktop");
+    let from = h.find(d, "callen").unwrap().center();
+    let positions = h.program().desktop.positions.clone();
+    h.enter(d, from);
+    h.press(d, from, PointerButton::Left, 1);
+    let at = Point::new(400.0, 300.0);
+    h.move_to(d, at);
+    assert!(h.program().desktop.dragging.is_some());
+    // A second button must not detach the drag from its source. The
+    // compositor can still take the pointer before the left release.
+    h.press(d, at, PointerButton::Middle, 1);
+    h.release(d, at, PointerButton::Middle);
+    assert!(h.program().desktop.dragging.is_some());
+    h.leave(d);
+    assert!(h.program().desktop.dragging.is_none());
+    assert_eq!(h.program().desktop.positions, positions);
+}
+
+#[test]
+fn losing_capture_ends_the_rubber_band() {
+    use aizome_kit::sidestep_ui::PointerButton;
+    let mut h = board_desktop(false);
+    let d = window_titled(&h, "Desktop");
+    let from = Point::new(400.0, 300.0);
+    h.enter(d, from);
+    h.press(d, from, PointerButton::Left, 1);
+    h.move_to(d, Point::new(100.0, 100.0));
+    assert!(h.program().desktop.band.is_some());
+    h.leave(d);
+    assert!(h.program().desktop.band.is_none());
+}
+
+#[test]
 fn the_whole_screen() {
     for day in [false, true] {
         let mut h = board_desktop(day);

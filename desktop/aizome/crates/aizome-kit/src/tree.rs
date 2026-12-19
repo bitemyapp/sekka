@@ -6,7 +6,7 @@
 use std::hash::Hasher;
 use std::sync::Arc;
 
-use sidestep_ui::Canvas;
+use sidestep_ui::{Canvas, Cursor};
 
 use crate::element::{Common, RawElement};
 use crate::hash::{Fx, FxHashMap, PaintHasher, hash_of};
@@ -520,8 +520,9 @@ impl Tree {
     }
 
     /// [`path_at`](Self::path_at) past what takes only drags
-    /// ([`Widget::drags_only`]): the nodes under it, which clicks, other
-    /// buttons, the wheel and drops reach.
+    /// ([`Widget::drags_only`]) and past the strips parents keep from their
+    /// children ([`Widget::hit_children`]): the nodes under them, which
+    /// clicks, other buttons, the wheel and drops reach.
     pub fn path_under(&self, p: Point, within: Option<usize>) -> Vec<usize> {
         self.path_through(p, within, true)
     }
@@ -539,7 +540,9 @@ impl Tree {
     fn hit(&self, idx: usize, p: Point, path: &mut Vec<usize>, under: bool) -> bool {
         path.push(idx);
         let n = &self.nodes[idx];
-        if !n.widget.hit_children(p - n.rect.origin().to_vec2()) {
+        // A parent's strip (a scroll bar, a split's grab) is kept from its
+        // children for hover and the left button only.
+        if !under && !n.widget.hit_children(p - n.rect.origin().to_vec2()) {
             return n.widget.solid();
         }
         for &k in n.children.iter().rev() {
@@ -589,6 +592,11 @@ impl Tree {
 
     pub fn get(&self, id: NodeId) -> Option<usize> {
         self.by_id.get(&id).copied().filter(|&i| !self.nodes[i].dead)
+    }
+
+    /// The cursor `node` shows (the default without one).
+    pub fn cursor_of(&self, node: Option<NodeId>) -> Cursor {
+        node.and_then(|id| self.get(id)).and_then(|i| self.nodes[i].widget.cursor()).unwrap_or(Cursor::Default)
     }
 
     /// Draw what the canvas's damage needs.

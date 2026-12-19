@@ -176,7 +176,7 @@ fn sidebar(app: &Fusen) -> Element<Msg> {
             );
         }
     }
-    aizome_kit::column(items).padding([4.0, 0.0]).width(Length::Fill).into()
+    scroll(aizome_kit::column(items).padding([4.0, 0.0]).width(Length::Fill)).into()
 }
 
 fn note_list(app: &Fusen, shown: &[&Note]) -> Element<Msg> {

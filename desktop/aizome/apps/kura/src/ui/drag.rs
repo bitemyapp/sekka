@@ -191,6 +191,12 @@ impl Widget for DragHandle {
                 }
                 if g.start.is_some() { Status::Handled } else { Status::Ignored }
             }
+            Event::PointerCancel => {
+                if std::mem::take(cx.state::<Gesture>()).dragging {
+                    emit(cx, &self.on_drag, DragEvent::Cancel);
+                }
+                Status::Handled
+            }
             Event::PointerUp { button: PointerButton::Left, .. } => {
                 let mut g = *cx.state::<Gesture>();
                 let ev = g.released(cx);
