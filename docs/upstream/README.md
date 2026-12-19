@@ -21,6 +21,8 @@ Smithay it works around each bug in its own code instead;
 | Smithay | [cursor-copy-bounds](smithay/README.md#hardware-cursor-copy) | A compositor panic when a cursor buffer is larger than the cursor plane | Open since 2026-11-06, not reviewed (2026-11-10): [Smithay#2265](https://github.com/Smithay/smithay/pull/2265). A maintainer cited Smithay's AI policy on its description |
 | Smithay | [set-modifier-state-layout](smithay/README.md#set_modifier_state-resets-the-layout) | The keyboard layout going back to the first whenever the modifiers are set | Open since 2026-11-06, not reviewed (2026-11-10): [Smithay#2266](https://github.com/Smithay/smithay/pull/2266). A maintainer cited Smithay's AI policy on its description and the unticked DCO box |
 | Smithay | [data-source-target](smithay/README.md#drag-sources-never-hear-target) | Drag sources never hearing which type the target accepted | Open since 2026-11-06, not reviewed (2026-11-10): [Smithay#2267](https://github.com/Smithay/smithay/pull/2267). A maintainer cited Smithay's AI policy on its description and the unticked DCO box |
+| xdg-desktop-portal-wlr | [y-invert-use-after-free](xdg-desktop-portal-wlr/README.md#the-y-invert-fix) | The portal using a screen share it freed, after a y-inverted wlr-screencopy frame | Not sent (2026-11-30): prepared for `master`, and needs its sender's own message and sign-off |
+| xdg-desktop-portal-wlr | [pause fixes](xdg-desktop-portal-wlr/README.md#the-pause-fixes) | A share pausing as a reader links: a still window left blank, and the next frame held back | Not sent (2026-11-30): they build on [#407](https://github.com/emersion/xdg-desktop-portal-wlr/pull/407), open since 2026-10-13 |
 
 [plymouth/README.md](plymouth/README.md) explains where the three Plymouth bugs
 come from, how the fixes were tested, and how they are being submitted.
@@ -28,3 +30,7 @@ come from, how the fixes were tested, and how they are being submitted.
 works around and where each stands, and says
 [what the maintainer wrote](smithay/README.md#sent-from-sekka) on the three
 pull requests.
+[xdg-desktop-portal-wlr/README.md](xdg-desktop-portal-wlr/README.md) lists
+the six commits Aizome's portal carries, where each stands upstream, and why
+none has been sent: the portal's guidelines take no LLM-written text and no
+patches from autonomously acting tools.
