@@ -2175,6 +2175,22 @@ the menu bar, then checks an ordinary client using the same ID still gets Ctrl.
 nix develop .#aizome -c cargo test --locked --manifest-path desktop/aizome/Cargo.toml -p aizome-comp --test keys
 ```
 
+### Aizome on the Radeon RX 9070 XT
+
+To work around intermittent flashes in windowed applications, Aizome skips
+client overlay planes on outputs driven by an RX 9070 XT (PCI `1002:7550`,
+revision `0xc0` in libdrm's `amdgpu.ids`). Compositing those windows can cost
+more GPU time. Fullscreen primary-plane scanout and hardware cursors remain
+available. The choice follows the display controller even when a different
+GPU renders the desktop.
+
+Test after a fresh login because the change is in the compositor core.
+`journalctl --user -b -u aizome.service -g 'RX 9070 XT'` shows when the
+workaround applies. Compare the same windowed workload at 2560×1440, 144 Hz
+before and after the change, long enough for flicker to recur after switching
+windows. The core tests check plane selection policy. Only a hardware test
+can confirm the effect on flicker.
+
 ### Tansu and removable Btrfs compression
 
 Aizome sets UDisks's `btrfs_defaults` to `compress=zstd:1`, matching Genkan's
