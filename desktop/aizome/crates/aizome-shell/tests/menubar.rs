@@ -308,6 +308,147 @@ fn a_rename_holding_the_keyboard_gives_way_to_a_window_focused_since_and_to_the_
     assert_eq!(h.program().rename_keys, None);
 }
 
+/// Hovers `at` in `bar` until a tooltip would show, and gives it.
+fn tooltip_at(h: &mut Harness<Shell>, bar: WindowKey, at: Point) -> Option<(u32, String)> {
+    h.move_to(bar, at);
+    h.advance(std::time::Duration::from_millis(650));
+    tooltip(h)
+}
+
+/// The tooltip showing: its window and its text.
+fn tooltip(h: &Harness<Shell>) -> Option<(u32, String)> {
+    let tips: Vec<u32> = h
+        .platform
+        .windows
+        .iter()
+        .filter(|(_, w)| matches!(w.spec.kind, OpenKind::Popup { grab: false, .. }))
+        .map(|(id, _)| *id)
+        .collect();
+    assert!(tips.len() <= 1, "one tooltip at a time");
+    tips.first().map(|id| (*id, h.texts_in(*id).concat()))
+}
+
+fn detailed(total: f32) -> aizome_shell::systray::meters::Reading {
+    use aizome_shell::systray::meters::Detail;
+    use aizome_sys::sysinfo::{CpuInfo, LoadAverage, Memory};
+    const GIB: u64 = 1 << 30;
+    aizome_shell::systray::meters::Reading {
+        total,
+        detail: Detail {
+            cpu: CpuInfo { model: Some("AMD Ryzen 7 7840U".into()), cores: Some(8), threads: 16, ..CpuInfo::default() },
+            busiest: Some(71.0),
+            mhz: Some(4630),
+            load: Some(LoadAverage { one: 1.19, five: 3.15, fifteen: 2.25, ..LoadAverage::default() }),
+            memory: Some(Memory {
+                total: 32 * GIB,
+                used: 12 * GIB,
+                swap_total: 8 * GIB,
+                swap_used: GIB / 2,
+                ..Memory::default()
+            }),
+        },
+        ..meters()
+    }
+}
+
+#[test]
+fn the_meters_tell_their_numbers_in_a_tooltip_that_follows_them() {
+    let mut h = scene(false);
+    let bar = window_titled(&h, "Menu bar");
+    h.send(Msg::Meters(detailed(22.0)));
+    assert!(tooltip(&h).is_none());
+    assert!(!h.program().meter_watch.wanted());
+    let at = h.find(bar, "CPU 22%, Memory 38%").expect("the meters");
+    // Anywhere on them: a bar, and the gap between the two.
+    let (id, text) = tooltip_at(&mut h, bar, at.center()).expect("a tooltip");
+    for line in ["CPU 22% of 8 cores, 16 threads", "Busiest thread 71%", "Memory 38%, 12.0 GiB of 32.0 GiB"] {
+        assert!(text.lines().any(|l| l == line), "{line} in {text}");
+    }
+    assert!(h.program().meter_watch.wanted(), "its numbers are asked for");
+    h.move_to(bar, Point::new(at.x1 - 1.0, at.center().y));
+    assert_eq!(tooltip(&h).map(|t| t.0), Some(id), "the memory's bar is part of it");
+
+    // The numbers move with the pointer still: in the window it has.
+    h.take_damage(bar);
+    h.send(Msg::Meters(detailed(23.0)));
+    let (again, text) = tooltip(&h).expect("still there");
+    assert_eq!(again, id, "not closed for another, which would blink");
+    assert!(text.contains("CPU 23% of"), "{text}");
+    assert!(h.take_damage(bar).is_empty(), "no bar moved");
+
+    h.move_to(bar, Point::new(600.0, 12.0));
+    assert!(tooltip(&h).is_none());
+    assert!(!h.program().meter_watch.wanted(), "and no more once the pointer left");
+}
+
+#[test]
+fn meters_hidden_under_the_pointer_stop_asking_for_readings() {
+    let mut h = scene(false);
+    let bar = window_titled(&h, "Menu bar");
+    let at = h.find(bar, "CPU 22%, Memory 38%").expect("the meters").center();
+    assert!(tooltip_at(&mut h, bar, at).is_some());
+    assert!(h.program().meter_watch.wanted());
+    (h.program_mut().tray.cpu, h.program_mut().tray.memory) = (false, false);
+    h.send(Msg::Meters(detailed(40.0)));
+    assert!(!h.program().meter_watch.wanted());
+    assert!(tooltip(&h).is_none());
+}
+
+#[test]
+fn one_meter_alone_tells_only_of_itself() {
+    let mut h = scene(false);
+    let bar = window_titled(&h, "Menu bar");
+    h.program_mut().tray.cpu = false;
+    h.send(Msg::Meters(detailed(22.0)));
+    let at = h.find(bar, "Memory 38%").expect("the memory meter").center();
+    let (_, text) = tooltip_at(&mut h, bar, at).expect("a tooltip");
+    assert_eq!(text, "Memory 38%, 12.0 GiB of 32.0 GiB\nSwap 0.5 GiB of 8.0 GiB");
+}
+
+#[test]
+fn the_systrays_widgets_have_tooltips_unless_a_panel_is_open() {
+    let mut h = scene(false);
+    let bar = window_titled(&h, "Menu bar");
+    h.program_mut().tray.tips.network = "Wi-Fi: Home\nSignal 82%".into();
+    h.program_mut().tray.tips.output = "Speakers".into();
+    h.send(Msg::Nothing);
+    for (label, want) in [
+        ("Network", "Wi-Fi: Home\nSignal 82%"),
+        ("Volume 60%", "Volume 60%\nSpeakers"),
+        // Nothing from its service yet: what it's called.
+        ("Battery 84%", "Battery 84%"),
+        ("21:42", "Saturday 17 October 2026"),
+    ] {
+        let at = h.find(bar, label).unwrap_or_else(|| panic!("{label}")).center();
+        assert_eq!(tooltip_at(&mut h, bar, at).map(|t| t.1).as_deref(), Some(want));
+    }
+
+    let at = h.find(bar, "Network").expect("the widget").center();
+    assert!(tooltip_at(&mut h, bar, at).is_some());
+    h.click(bar, at);
+    assert!(h.program().panel.is_some());
+    h.advance(std::time::Duration::from_secs(2));
+    assert!(tooltip(&h).is_none(), "the panel's there");
+    let sound = h.find(bar, "Volume 60%").expect("the widget").center();
+    assert!(tooltip_at(&mut h, bar, sound).is_none(), "nor over it from its neighbours");
+}
+
+#[test]
+fn pictures_of_the_meters_tooltip() {
+    for day in [false, true] {
+        let mut h = scene(day);
+        let bar = window_titled(&h, "Menu bar");
+        h.send(Msg::Meters(detailed(22.0)));
+        let at = h.find(bar, "CPU 22%, Memory 38%").expect("the meters").center();
+        let (id, _) = tooltip_at(&mut h, bar, at).expect("a tooltip");
+        let image = h.render_popup(id, 2.0);
+        let (w, hh) = image.pixel_size();
+        assert!(hh > 7 * 2 * 12, "every line has its room: {hh}");
+        let name = if day { "meters-tooltip-day.png" } else { "meters-tooltip-night.png" };
+        aizome_kit::testing::write_png(&shots().join(name), w, hh, &image.to_rgba8().unwrap()).unwrap();
+    }
+}
+
 #[test]
 fn pictures_of_the_bar() {
     for day in [false, true] {

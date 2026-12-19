@@ -79,6 +79,15 @@ Aizome's look.
   sound, Bluetooth, display and battery widgets, each an icon (Lucide, 16pt,
   `text2`) and, for battery, the percentage in IBM Plex Mono. Hidden when
   their hardware is absent (no battery on a desktop, no Bluetooth adapter).
+  Each has a tooltip, as status items and the clock (the day, in full) have,
+  but not while the bar has a menu or panel open. The two meters share one,
+  over both and the gap between them: the processor and its cores, how busy
+  it and its busiest one are, the fastest clock, the load averages, and the
+  memory and swap in use. The widgets tell what their glyphs only hint at:
+  the network's name and signal, the output and its volume, the Bluetooth
+  devices connected, the brightness, the battery's time left. While the
+  pointer's over the meters every reading that changes their tooltip reaches
+  the shell (each two seconds); otherwise only those that move a bar do.
 - **Apps' status items**, between the meters and the network widget: the
   icons apps put in a tray (Steam, Discord, Dropbox, Telegram), in the order
   they came. The shell serves `org.kde.StatusNotifierWatcher`, the
