@@ -596,10 +596,25 @@ impl Bluetooth {
         let stop = self.stop.clone();
         let device = device.to_owned();
         self.task(move |bus| {
+            struct PairableGuard<'a> {
+                bus: &'a Bus,
+                adapter: Option<&'a str>,
+            }
+            impl Drop for PairableGuard<'_> {
+                fn drop(&mut self) {
+                    if let Some(adapter) = self.adapter {
+                        let _ = self.bus.set(BLUEZ, adapter, IFACE_ADAPTER, "Pairable", false);
+                    }
+                }
+            }
+            let mut pairable_guard = PairableGuard { bus, adapter: None };
             if let Some(adapter) = &adapter {
                 if need_pairable {
                     check_active(&stop)?;
-                    let _ = bus.set(BLUEZ, adapter, IFACE_ADAPTER, "Pairable", true);
+                    let _ = bus.set(BLUEZ, adapter, IFACE_ADAPTER, "PairableTimeout", 180u32);
+                    if bus.set(BLUEZ, adapter, IFACE_ADAPTER, "Pairable", true).is_ok() {
+                        pairable_guard.adapter = Some(adapter.as_str());
+                    }
                 }
                 // StartDiscovery may have succeeded before the Discovering
                 // signal arrives. Stop this client's scan either way.

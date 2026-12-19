@@ -67,6 +67,7 @@ let
   bluetoothLe = config: config.hardware.bluetooth.settings.LE or { };
   bluetoothPolicy = config: config.hardware.bluetooth.settings.Policy or { };
   bluetoothInput = config: config.hardware.bluetooth.input.General or { };
+  bondedOnly = config: (bluetoothInput config).ClassicBondedOnly or true;
   # NixOS merges powerOnBoot into the rendered BlueZ configuration.
   autoEnable =
     config: expected:
@@ -105,6 +106,15 @@ assert browsers on == [ "google-chrome" ];
 # decided on purpose (desktop/aizome/docs/chanoma.md, "Decided on
 # purpose"): a change that takes it out is not a fix, and fails here.
 assert (bluetooth on).JustWorksRepairing == "always" && (bluetooth on).FastConnectable;
+# So does a controller that pairs without bonding (8BitDo's Switch-only
+# pads): decided on purpose too, and fails here if taken out.
+assert !(bondedOnly on);
+# And it reconnects once switched off: its key kept by Linux's bluetooth
+# module, rebuilt alone with chanoma-bluetooth-keys.patch.
+assert lib.any (
+  p: lib.hasPrefix "linux-bluetooth-controller-keys" p.name
+) on.boot.extraModulePackages;
+assert off.boot.extraModulePackages == [ ];
 assert (bluetooth on).Experimental;
 assert (bluetoothBr on).PageScanType == 1;
 assert
@@ -119,7 +129,9 @@ assert lib.hasInfix "options btusb enable_autosuspend=0" on.boot.extraModprobeCo
 assert lib.hasInfix "KERNEL==\"*player*\"" on.services.udev.extraRules;
 assert xpadneo on true;
 # With Chanoma still installed, keep each Bluetooth and driver opt-out.
-assert !noBluetooth.hardware.bluetooth.enable && xpadneo noBluetooth false;
+assert
+  !noBluetooth.hardware.bluetooth.enable && xpadneo noBluetooth false && bondedOnly noBluetooth;
+assert noBluetooth.boot.extraModulePackages == [ ];
 assert !(noBluetooth.environment.etc ? "bluetooth/main.conf");
 assert !(builtins.elem "uhid" noBluetooth.boot.kernelModules);
 assert !(lib.hasInfix "options btusb enable_autosuspend=0" noBluetooth.boot.extraModprobeConfig);
@@ -164,6 +176,7 @@ assert
   && (bluetoothLe off) == { }
   && (bluetoothPolicy off) == { }
   && (bluetoothInput off) == { };
+assert bondedOnly off;
 assert !(builtins.elem "uhid" off.boot.kernelModules);
 assert !(lib.hasInfix "options btusb enable_autosuspend=0" off.boot.extraModprobeConfig);
 assert !(lib.hasInfix "KERNEL==\"*player*\"" off.services.udev.extraRules);
@@ -177,6 +190,7 @@ assert hasChanoma installer.config && browsers installer.config == [ "google-chr
 assert hasChanoma media && browsers media == [ "google-chrome" ];
 assert (bluetooth media).JustWorksRepairing == "always" && (bluetooth media).FastConnectable;
 assert xpadneo media true;
+assert !(bondedOnly media);
 # The published system allows only redistributable unfree packages:
 # Chanoma with both cores, which no other cache has, and no Chrome.
 assert !published.nixpkgs.config.allowUnfree;

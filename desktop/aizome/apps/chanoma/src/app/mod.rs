@@ -13,12 +13,14 @@
 //! counts, and the settings open. It locks again by itself after a while
 //! untouched (not in the middle of a film), or when asked.
 
+pub mod display;
 pub mod drives;
 pub mod grownups;
 pub mod picker;
 pub mod play;
 pub mod reset;
 pub mod rows;
+pub mod saver;
 pub mod search;
 pub mod splash;
 pub mod state;
@@ -79,6 +81,9 @@ const HUD: &str = "hud";
 const BAR_SHOWS: Duration = Duration::from_secs(3);
 /// And over a page, with the pointer resting in it.
 const BAR_SHOWS_OVER_PAGE: Duration = Duration::from_secs(8);
+/// Home held this long is a controller being switched off (an Xbox, an
+/// 8BitDo or a PlayStation controller switches off so), not Home.
+const HOME_HELD: Duration = Duration::from_secs(1);
 /// How long what a look through the folders found stays in the header:
 /// longer than a toast, which may cover it.
 pub const LOOK_SAID: Duration = Duration::from_secs(8);
@@ -150,6 +155,14 @@ pub enum Msg {
     CueTick,
     /// The desktop's media controls (a media key) ask something of the film.
     Mpris(aizome_mpris::Action),
+    /// The sound server changed (the grown-ups' Sound section).
+    Sound,
+    /// What the sound server said to a change asked of it.
+    SoundDone(&'static str, Result<(), String>),
+    /// The compositor's displays (Settings › Display).
+    Displays(Result<Vec<aizome_ipc::OutputInfo>, String>),
+    /// Its answer to a display change, and its displays after.
+    DisplayChanged(display::Change, String, Result<Vec<aizome_ipc::OutputInfo>, String>),
     Bluetooth(u64),
     /// Which pairing list was on screen when the pointer went down.
     PairingClick {
@@ -273,9 +286,14 @@ impl Modal {
     fn grown_ups(&self) -> bool {
         match self {
             Modal::Pin { pin, after } => pin.new || *after == AfterPin::NewPin,
-            Modal::Menu { kind, .. } => {
-                matches!(kind, MenuKind::Time | MenuKind::Remove(_) | MenuKind::BluetoothDevice | MenuKind::SetupPause)
-            }
+            Modal::Menu { kind, .. } => matches!(
+                kind,
+                MenuKind::Time
+                    | MenuKind::Remove(_)
+                    | MenuKind::BluetoothDevice
+                    | MenuKind::SetupPause
+                    | MenuKind::KeepDisplay
+            ),
         }
     }
 }
@@ -303,6 +321,9 @@ pub enum MenuKind {
     SetupPause,
     /// A game is taking a long time to start: stop it, or keep waiting.
     Slow,
+    /// A display's new resolution or refresh rate: keep it, or go back
+    /// (by itself, unanswered).
+    KeepDisplay,
 }
 
 /// What a grown-up may remove from the settings.
@@ -371,6 +392,15 @@ pub struct Config {
     pub tv: bool,
     /// Started again after a crash (`watch`): what happened, shown first.
     pub after_crash: Option<String>,
+    /// Talk to the compositor about idleness: tell it of controller
+    /// presses, which it can't see, and on the TV account hold the
+    /// display awake for the screensaver ([`saver`]).
+    pub compositor: bool,
+    /// Untouched this long, the screensaver comes.
+    pub saver_after: Duration,
+    /// Aizome's settings, where the displays chosen in Settings › Display
+    /// are kept.
+    pub display_settings: PathBuf,
 }
 
 impl Config {
@@ -413,6 +443,9 @@ impl Config {
             drives: true,
             tv: false,
             after_crash: None,
+            compositor: true,
+            saver_after: saver::AFTER,
+            display_settings: aizome_config::Settings::path(),
         }
     }
 }
@@ -439,6 +472,15 @@ pub struct Chanoma {
     pub scan_generation: u64,
     /// Starting, Chanoma's name up until Home has its games.
     pub splash: Option<splash::Splash>,
+    /// The screensaver: since when it shows, if it does.
+    pub saver: Option<Instant>,
+    /// D-pad direction already consumed when a button press woke the
+    /// screensaver, so the paired `PadEvent::Nav` does not also move focus.
+    pub(super) saver_swallow_nav: Option<(u32, Dir)>,
+    /// The last press, click or move of anyone's.
+    pub last_input: Instant,
+    /// When the compositor was last told of a controller's presses.
+    pub activity_told: Option<Instant>,
     pub pads: Option<Pads>,
     pub shared: Arc<Shared>,
     pub controllers: Vec<PadInfo>,
@@ -450,6 +492,9 @@ pub struct Chanoma {
     pub family: Family,
     /// And which one it was, for the buttons it has.
     pub in_hand: Option<u32>,
+    /// The controller whose Home is down, and since when: Home acts as
+    /// it's let go.
+    pub home_down: Option<(u32, Instant)>,
     /// Each controller's shift on the PIN pad, for the digits a pad
     /// short of buttons presses as chords.
     pub chords: ui::pinpad::Chords,
@@ -516,6 +561,11 @@ pub struct Chanoma {
     pub art_agent: Option<ureq::Agent>,
     pub sender: Option<MsgSender<Msg>>,
     pub pairing: Option<grownups::Pairing>,
+    /// The sound server, for the grown-ups' Sound section: connected while
+    /// the settings show.
+    pub audio: Option<aizome_sys::audio::Audio>,
+    /// Settings › Display: the compositor's displays, and a change to keep.
+    pub displays: display::Displays,
     pairing_session: u64,
     /// Passive couch-TV Bluetooth watcher (keeps adapter on, kicks stuck ACL).
     pub bt_watch: Option<grownups::CouchBt>,
@@ -595,12 +645,17 @@ impl Chanoma {
             scanned: false,
             scan_generation: 0,
             splash: None,
+            saver: None,
+            saver_swallow_nav: None,
+            last_input: Instant::now(),
+            activity_told: None,
             pads: None,
             shared: Arc::new(Shared::default()),
             controllers: Vec::new(),
             sysfs_battery: HashMap::new(),
             family: Family::Generic,
             in_hand: None,
+            home_down: None,
             chords: ui::pinpad::Chords::default(),
             window: WindowKey::default(),
             hud: None,
@@ -646,6 +701,8 @@ impl Chanoma {
             art_agent: None,
             sender: None,
             pairing: None,
+            audio: None,
+            displays: display::Displays::default(),
             pairing_session: 0,
             bt_watch: None,
             picker: None,
@@ -1068,6 +1125,10 @@ impl Chanoma {
                 self.controllers.retain(|p| p.id != id);
                 self.sysfs_battery.remove(&id);
                 self.chords.forget(id);
+                // Held as it switched off: never let go.
+                if self.home_down.is_some_and(|(pad, _)| pad == id) {
+                    self.home_down = None;
+                }
                 if self.setup.as_ref().is_some_and(|s| s.pad == id) {
                     if self.modal_is(MenuKind::SetupPause) {
                         self.modal = None;
@@ -1147,7 +1208,17 @@ impl Chanoma {
                         ui::pinpad::Chorded::Nothing => {}
                     };
                 }
-                if !pressed {
+                // Home acts as it's let go, after a press: held, it's the
+                // controller being switched off, which takes no one home.
+                if button == Button::Guide {
+                    if pressed {
+                        self.home_down = Some((id, Instant::now()));
+                        return;
+                    }
+                    if !self.home_down.take().is_some_and(|(pad, at)| pad == id && at.elapsed() < HOME_HELD) {
+                        return;
+                    }
+                } else if !pressed {
                     return;
                 }
                 match (self.screen.clone(), self.button_input(button, family)) {
@@ -1345,6 +1416,10 @@ impl Chanoma {
                     if self.starts.behind() { "The game before is stuck" } else { "Taking a long time to start" };
                 Menu::new(title, &["Stop it now", "Keep waiting"]).with_subtitle(name)
             }
+            // Going back comes first: presses on a television gone dark
+            // go back.
+            MenuKind::KeepDisplay => Menu::new("Keep this display setting?", &["Go back", "Keep it"])
+                .with_subtitle(display::back_in(display::KEEP_FOR)),
         };
         log::info!("chanoma: the {kind:?} menu");
         self.modal = Some(Modal::Menu { menu, kind });
@@ -1390,6 +1465,8 @@ impl Chanoma {
                         self.cancel_setup(cx);
                         self.toast_note(ui::Note::Controller, "Button remapping cancelled", cx);
                     }
+                    // Not keeping a display setting is going back.
+                    Input::Back | Input::Home if kind == MenuKind::KeepDisplay => self.display_back(cx),
                     Input::Back | Input::Home => self.close_modal(cx),
                     Input::Ok => {
                         let choice = self.modal_focus;
@@ -1405,8 +1482,14 @@ impl Chanoma {
     fn menu_chosen(&mut self, kind: MenuKind, choice: usize, cx: &mut Cx<Msg>) {
         // A grown-up's menu answers to a grown-up only, however it came to
         // be showing.
-        if matches!(kind, MenuKind::Time | MenuKind::Remove(_) | MenuKind::BluetoothDevice | MenuKind::SetupPause)
-            && !self.is_grownup()
+        if matches!(
+            kind,
+            MenuKind::Time
+                | MenuKind::Remove(_)
+                | MenuKind::BluetoothDevice
+                | MenuKind::SetupPause
+                | MenuKind::KeepDisplay
+        ) && !self.is_grownup()
         {
             return self.close_modal(cx);
         }
@@ -1445,6 +1528,15 @@ impl Chanoma {
                 self.stop_starting(cx);
             }
             (MenuKind::Slow, _) => self.close_modal(cx),
+            (MenuKind::KeepDisplay, 1) => {
+                self.close_modal(cx);
+                self.keep_display();
+                self.focus = self.grownups.focus();
+            }
+            (MenuKind::KeepDisplay, _) => {
+                self.display_back(cx);
+                self.focus = self.grownups.focus();
+            }
             (MenuKind::Film, c) => self.film_menu_chosen(c, cx),
             (MenuKind::Subtitles, c) => self.track_chosen(true, c, cx),
             (MenuKind::Audio, c) => self.track_chosen(false, c, cx),
@@ -2039,7 +2131,7 @@ impl Chanoma {
                     None => Msg::Click(target),
                 }),
                 // Over a game or a film: the bar comes down.
-                WEvent::PointerMove { pos, .. } if s.view == View::Clear => {
+                WEvent::PointerMove { pos, .. } if matches!(s.view, View::Clear | View::Saver(_)) => {
                     Some(Msg::Moved { in_bar: ui::in_top_bar(size, *pos) })
                 }
                 _ => None,
@@ -2051,6 +2143,10 @@ impl Chanoma {
     }
 
     fn main_view(&self) -> Element<Msg> {
+        if let Some(s) = self.saver_view() {
+            let scene = Scene::new(View::Saver(s), None, None, Focus::default(), 0, self.art.clone(), self.art_rev);
+            return self.stage(scene);
+        }
         let none = self.hints("Choose", Some("Back"));
         match &self.screen {
             Screen::Playing => {
@@ -2353,6 +2449,7 @@ impl Program for Chanoma {
         if self.config.drives {
             self.drives.watch(tx.clone());
         }
+        self.keep_awake();
         self.outputs_changed(cx);
         self.start_splash(cx);
         if self.config.scan {
@@ -2415,6 +2512,9 @@ impl Chanoma {
     /// Handle a message. [`Program::update`] does, and then says what
     /// couldn't be saved while it did.
     fn handle(&mut self, msg: Msg, cx: &mut Cx<Msg>) {
+        if self.input_seen(&msg, cx) {
+            return;
+        }
         match msg {
             Msg::Pad(e) => {
                 let changed =
@@ -2515,6 +2615,10 @@ impl Chanoma {
             Msg::Film(e) => self.film_event(e, cx),
             Msg::CueTick => self.schedule_cues(cx),
             Msg::Mpris(a) => self.on_mpris(a, cx),
+            Msg::Sound => {}
+            Msg::SoundDone(what, result) => self.sound_done(what, result, cx),
+            Msg::Displays(result) => self.displays_listed(result),
+            Msg::DisplayChanged(change, name, result) => self.display_changed(change, name, result, cx),
             Msg::Bluetooth(session) => self.bluetooth_changed(session),
             Msg::BluetoothDone { session, device, name, op, result } => {
                 self.bluetooth_done(session, device, name, op, result, cx);
