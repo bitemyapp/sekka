@@ -342,6 +342,42 @@ fn auto_hide_reveal_does_not_add_a_second_hide_control() {
 }
 
 #[test]
+fn a_click_on_the_revealed_apps_control_folds_an_auto_hidden_deskbar() {
+    use std::time::Duration;
+    let mut h = scene(false);
+    let mut config = h.program().settings.deskbar_settings();
+    config.auto_hide = true;
+    h.program_mut().settings.set_shell_section("deskbar", &config);
+    h.send(Msg::SettingsChanged);
+    let bar = window_titled(&h, "Menu bar");
+    let apps = h.find(bar, "5 apps").expect("reveal control");
+    h.move_to(bar, apps.center());
+    assert!(h.program().deskbar.is_some(), "the pointer reveals it");
+
+    // Revealed, the control is Hide Deskbar: a click folds it for good.
+    h.click(bar, apps.center());
+    assert!(h.program().deskbar.is_none(), "the click folds it");
+    let saved = h.program().settings.deskbar_settings();
+    assert!(saved.collapsed, "the fold is saved");
+    assert!(saved.auto_hide, "and hiding itself stays on");
+    assert_eq!(h.find(bar, "5 apps"), Some(apps), "the control keeps its place");
+    h.leave(bar);
+    h.move_to(bar, apps.center());
+    h.advance(Duration::from_secs(1));
+    assert!(h.program().deskbar.is_none(), "folded, the pointer doesn't reveal it");
+
+    // Folded, a click brings it back, hiding itself as before.
+    h.click(bar, apps.center());
+    assert!(h.program().deskbar.is_some(), "the click unfolds it");
+    assert!(!h.program().settings.deskbar_settings().collapsed, "the unfold is saved");
+    h.leave(bar);
+    h.advance(Duration::from_millis(400));
+    assert!(h.program().deskbar.is_none(), "it hides once the pointer's gone");
+    h.move_to(bar, apps.center());
+    assert!(h.program().deskbar.is_some(), "and the pointer reveals it again");
+}
+
+#[test]
 fn auto_hide_keeps_context_menus_usable() {
     use std::time::Duration;
     let mut h = scene(false);

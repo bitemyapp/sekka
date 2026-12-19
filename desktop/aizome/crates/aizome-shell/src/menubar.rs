@@ -827,7 +827,8 @@ fn clock(label: &str, open: bool) -> Element<BarMsg> {
     .into()
 }
 
-/// `N apps â`: the folded Deskbar.
+/// `N apps ⌄`: the folded Deskbar, which a click brings back. Over one that
+/// hides itself it's `N apps ⌃` while that's revealed, and a click folds it.
 fn apps_control(n: usize, unread: usize, open: bool, visible: bool, auto_hide: bool) -> Element<BarMsg> {
     let label = if n == 1 { "1 app".to_owned() } else { format!("{n} apps") };
     let m = label.clone();
@@ -853,12 +854,14 @@ fn apps_control(n: usize, unread: usize, open: bool, visible: bool, auto_hide: b
         let w = cx.measure(&m, &ui_spec(t, 12.0, typeface::WEIGHT_SEMIBOLD, t.text2())).width + 9.0 + 12.0;
         if unread > 0 { w + 6.0 + 8.0 * unread.to_string().len() as f64 } else { w }
     })
-    .on_click(BarMsg::Run(Action::SetDeskbarCollapsed(false)))
+    // Revealed, it's the one control the Deskbar has: Hide Deskbar's job is
+    // its own.
+    .on_click(BarMsg::Run(Action::SetDeskbarCollapsed(visible)))
     .on_hover_if(auto_hide, BarMsg::DeskbarHover(true))
     .on_leave(BarMsg::DeskbarHover(false))
     .overflow(4.0)
     .text(format!("{n} apps"), SemanticRole::Button)
-    .tooltip("Show Deskbar")
+    .tooltip(if visible { "Hide Deskbar" } else { "Show Deskbar" })
     .key("apps")
     .into()
 }
