@@ -7,7 +7,7 @@
 //! a thread of its own that answers only the newest query; an operation's
 //! steps run in a thread that sends its progress now and then. Answers
 //! from an older reading (its `epoch`) are dropped.
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc;
@@ -24,6 +24,7 @@ use yukimi_system::index::{Package, PackageIndex};
 use yukimi_system::setup::{Choice, Kind};
 
 use crate::checks::{self, UpdateCheck};
+use crate::draft::{Draft, FileDiff, UndoItem};
 use crate::job::{Job, JobEvent, Outcome};
 use crate::model::{Freeable, Model, Store};
 use crate::ops::{self, Operation, Step, SystemChange};
@@ -232,6 +233,15 @@ pub struct ComparisonSheet {
     pub query: String,
 }
 
+/// Reviewing all staged system changes (summary + lossless Nix diff) before
+/// applying them in a single rebuild.
+pub struct ReviewSheet {
+    pub sheet: WindowKey,
+    pub diff_tab: bool,
+    pub revision: u64,
+    pub diff: Option<Result<Vec<FileDiff>, String>>,
+}
+
 impl ComparisonSheet {
     pub fn node(&self) -> Option<&crate::comparison::Delta> {
         let mut node = &self.details.as_ref()?.root;
@@ -323,6 +333,26 @@ pub enum Msg {
     UndoChoice(String),
     /// Build the system with the choices made.
     ApplyChoices,
+
+    // Draft & Batch Review.
+    /// Open the Review & Apply sheet for all staged system changes.
+    OpenReview,
+    /// Switch between the Summary (`false`) and Configuration diff (`true`) tabs.
+    ReviewTab(bool),
+    /// Lossless Nix configuration diff finished computing off the UI thread.
+    ReviewDiffLoaded(WindowKey, u64, Result<Vec<FileDiff>, String>),
+    /// Copy the unified Nix diff to the clipboard.
+    CopyDiff,
+    /// Discard every staged change across Yukimi.
+    DiscardDraft,
+    /// Undo one staged item from the draft.
+    UndoDraft(UndoItem),
+    /// Undo a pending add or remove for a catalog application by id.
+    UnstageApp(String),
+    /// Undo a pending add or remove for a Nixpkgs attribute.
+    UnstagePackage(String),
+    /// Apply the reviewed draft in one `yukimi-helper change` transaction.
+    ApplyDraft,
 
     // Discover.
     Search(String),
@@ -475,12 +505,12 @@ pub struct Yukimi {
     pub branch: Option<BranchChooser>,
     pub comparison: Option<ComparisonSheet>,
 
-    /// Choices made on the Desktops page and not applied yet: each
-    /// setting's values in full.
-    pub draft: BTreeMap<String, Vec<String>>,
-    /// Choices Yukimi moved by itself (a default desktop whose desktop was
-    /// taken out), to put back if what they were comes back.
-    moved: BTreeSet<String>,
+    /// All staged declarative system changes across Discover, Installed, and
+    /// Desktops, not applied yet.
+    pub draft: Draft,
+    /// The Review & Apply sheet, when open.
+    pub review: Option<ReviewSheet>,
+    draft_revision: u64,
     /// What the command line asked for, once the system is read.
     pub launch: Option<Launch>,
 
@@ -553,8 +583,9 @@ impl Yukimi {
             by_app: false,
             branch: None,
             comparison: None,
-            draft: BTreeMap::new(),
-            moved: BTreeSet::new(),
+            draft: Draft::default(),
+            review: None,
+            draft_revision: 0,
             launch: None,
             job: None,
             job_sheet: None,
@@ -639,16 +670,14 @@ impl Yukimi {
         let store = model.store.clone();
         self.model = Arc::new(model);
         self.loading = false;
-        // What has been applied is no longer a change.
-        let configured = self.model.configured.choices.clone();
-        self.draft.retain(|setting, values| configured.get(setting) != Some(values));
+        // What has been applied is no longer a pending change.
+        self.draft.reconcile(&self.model);
         // Deleted, or now in use, they are no longer ticked.
         let deletable: BTreeSet<u32> = self.deletable().collect();
         self.ticked.numbers.retain(|n| deletable.contains(n));
         self.ticked.anchor = self.ticked.anchor.filter(|n| deletable.contains(n));
         self.price_ticked(cx);
-        let draft = &self.draft;
-        self.moved.retain(|setting| draft.contains_key(setting));
+        self.refresh_review_diff(cx);
         if let Some(launch) = self.launch.take() {
             self.propose(launch, cx);
         }
@@ -800,7 +829,11 @@ impl Yukimi {
             Source::System(paths) if paths.elsewhere => {
                 Some(format!("Yukimi is only looking at {}, so it changes nothing", paths.etc.display()))
             }
-            _ if matches!(operation, Operation::ChangeSystem { .. } | Operation::Choose { .. }) => {
+            _ if matches!(
+                operation,
+                Operation::ChangeSystem { .. } | Operation::Choose { .. } | Operation::ApplyChanges { .. }
+            ) =>
+            {
                 self.model.cannot_change_system()
             }
             _ => None,
@@ -877,6 +910,10 @@ impl Yukimi {
             cx.cancel(t);
         }
         let update = job.operation.is_update();
+        let applied_draft = matches!(
+            job.operation,
+            Operation::ChangeSystem { .. } | Operation::Choose { .. } | Operation::ApplyChanges { .. }
+        );
         if let Some(operation) = checked {
             let warning = match &operation {
                 Operation::CheckedUpdate { report, .. } => report.warning(),
@@ -898,6 +935,10 @@ impl Yukimi {
         }
         match outcome {
             Outcome::Done(text) => {
+                if applied_draft {
+                    self.draft.clear();
+                    self.close_review(cx);
+                }
                 if update {
                     self.show(Page::Updates, cx);
                 } else {
@@ -1046,6 +1087,77 @@ impl Yukimi {
         }
     }
 
+    fn close_review(&mut self, cx: &mut Cx<Msg>) {
+        if let Some(review) = self.review.take() {
+            cx.close_window(review.sheet);
+        }
+    }
+
+    /// Whether there is at least one staged declarative system change.
+    pub fn has_draft(&self) -> bool {
+        !self.draft.is_empty(&self.model)
+    }
+
+    /// Open the Review & Apply sheet (or refresh it if already open).
+    fn open_review(&mut self, cx: &mut Cx<Msg>) {
+        if !self.has_draft() {
+            return;
+        }
+        if self.review.is_some() {
+            self.refresh_review_diff(cx);
+            return;
+        }
+        self.close_details(cx);
+        let sheet = cx.show_sheet(self.window);
+        self.draft_revision += 1;
+        self.review = Some(ReviewSheet { sheet, diff_tab: false, revision: self.draft_revision, diff: None });
+        self.refresh_review_diff(cx);
+    }
+
+    /// Recompute the lossless Nix diff preview off the UI thread whenever the
+    /// draft changes while the Review sheet is open. Closes the sheet if the
+    /// draft became empty.
+    fn refresh_review_diff(&mut self, cx: &mut Cx<Msg>) {
+        if !self.has_draft() {
+            self.close_review(cx);
+            return;
+        }
+        self.draft_revision += 1;
+        let rev = self.draft_revision;
+        let Some(review) = &mut self.review else { return };
+        let sheet = review.sheet;
+        review.revision = rev;
+        review.diff = None;
+
+        let setup = self.model.setup.clone();
+        let catalog = self.model.catalog.clone();
+        let change = self.draft.to_system_change(&self.model);
+        let sample_files =
+            matches!(self.source, Source::Sample(_)).then(|| crate::fixture::sample_files_for(&self.model));
+        cx.spawn(move || {
+            let result = crate::draft::preview_diff(&setup, &catalog, &change, sample_files);
+            Msg::ReviewDiffLoaded(sheet, rev, result)
+        });
+    }
+
+    /// Apply every staged change in the draft as one `yukimi-helper` rebuild.
+    fn apply_draft(&mut self, cx: &mut Cx<Msg>) {
+        if let Some(why) = self.model.cannot_change_system() {
+            self.note(why, cx);
+            return;
+        }
+        if let Some(problem) = self.choice_problems().into_iter().next() {
+            self.note(problem, cx);
+            return;
+        }
+        if self.review.as_ref().is_some_and(|r| matches!(&r.diff, Some(Err(_)))) {
+            return;
+        }
+        let Some(operation) = self.draft.to_operation(&self.model) else { return };
+        self.close_review(cx);
+        self.run(operation, cx);
+    }
+
     fn show(&mut self, page: Page, cx: &mut Cx<Msg>) {
         self.page = page;
         self.ensure_index(false, cx);
@@ -1056,86 +1168,44 @@ impl Yukimi {
         }
     }
 
-    // What installing and removing change.
+    // What installing and removing stage into the draft.
 
     fn install_for_everyone(&mut self, attr: String, cx: &mut Cx<Msg>) {
-        let mut packages = self.model.configured.yukimi.packages.clone();
-        if !packages.contains(&attr) {
-            packages.push(attr.clone());
+        let unfree = self.index.as_ref().and_then(|i| i.get(&attr)).is_some_and(|p| p.unfree);
+        if let Some(why) = blocked(&self.model, unfree) {
+            self.note(why, cx);
+            return;
         }
-        self.confirm(
-            format!("Install {attr} for everyone?"),
-            "Yukimi adds it to the system configuration and builds the new system, which asks for an administrator \
-             password and can take a few minutes. The current version stays in History."
-                .to_owned(),
-            "Install".to_owned(),
-            Operation::ChangeSystem {
-                change: SystemChange { packages: Some(packages), ..SystemChange::default() },
-                what: attr,
-                adding: true,
-            },
-            cx,
-        );
+        if self.draft.stage_package(&self.model, &attr) {
+            self.refresh_review_diff(cx);
+        }
     }
 
     fn install_app(&mut self, app: &Application, cx: &mut Cx<Msg>) {
         if app.unavailable.is_some() {
             return;
         }
-        let change = app_change(&self.model, app);
-        self.confirm(
-            format!("Install {}?", app.name),
-            "It is installed for everyone on this computer. Yukimi changes the system configuration and builds the \
-             new system, which asks for an administrator password. The current version stays in History."
-                .to_owned(),
-            "Install".to_owned(),
-            Operation::ChangeSystem { change, what: app.name.clone(), adding: true },
-            cx,
-        );
+        if let Some(why) = blocked(&self.model, app.unfree) {
+            self.note(why, cx);
+            return;
+        }
+        if self.draft.stage_app(&self.model, app) {
+            self.refresh_review_diff(cx);
+        }
     }
 
     fn remove(&mut self, removal: Removal, cx: &mut Cx<Msg>) {
-        let model = self.model.clone();
-        let mine = &model.configured.yukimi;
-        let (what, change) = match removal {
-            Removal::ForMe(name) => {
-                cx.send(Msg::Run(Operation::RemoveForMe { name }));
-                return;
-            }
-            Removal::Program(program) => {
-                let name = model
-                    .catalog
-                    .iter()
-                    .find(|a| a.program.as_ref() == Some(&program))
-                    .map_or_else(|| program.clone(), |a| a.name.clone());
-                let programs = mine.programs.iter().filter(|p| **p != program).cloned().collect();
-                (name, SystemChange { programs: Some(programs), ..SystemChange::default() })
-            }
-            Removal::Package(attr) => {
-                let packages = mine.packages.iter().filter(|p| **p != attr).cloned().collect();
-                (attr, SystemChange { packages: Some(packages), ..SystemChange::default() })
-            }
-            Removal::Listed { attr, user: None } => {
-                (attr.clone(), SystemChange { unlist_system: vec![attr], ..SystemChange::default() })
-            }
-            Removal::Listed { attr, user: Some(user) } => {
-                (attr.clone(), SystemChange { unlist_user: Some((user, vec![attr])), ..SystemChange::default() })
-            }
-            Removal::App { setting, id, name } => {
-                let ids = model.configured.settings.get(&setting).cloned().unwrap_or_default();
-                let ids = ids.into_iter().filter(|i| *i != id).collect();
-                (name, SystemChange { applications: Some((setting, ids)), ..SystemChange::default() })
-            }
-        };
-        self.confirm(
-            format!("Remove {what}?"),
-            "It is removed for everyone on this computer. Yukimi changes the system configuration and builds the \
-             new system, which asks for an administrator password. The current version stays in History."
-                .to_owned(),
-            "Remove".to_owned(),
-            Operation::ChangeSystem { change, what, adding: false },
-            cx,
-        );
+        if let Removal::ForMe(name) = removal {
+            cx.send(Msg::Run(Operation::RemoveForMe { name }));
+            return;
+        }
+        if let Some(why) = self.model.cannot_change_system() {
+            self.note(why, cx);
+            return;
+        }
+        if self.draft.stage_removal(&self.model, &removal) {
+            self.refresh_review_diff(cx);
+        }
     }
 
     /// Open a generation's row, working out what changed in it.
@@ -1271,179 +1341,29 @@ impl Yukimi {
     /// What `setting` is to be: the choice made here, else what the
     /// configuration says.
     pub fn chosen(&self, setting: &str) -> Vec<String> {
-        self.draft.get(setting).or_else(|| self.model.configured.choices.get(setting)).cloned().unwrap_or_default()
+        self.draft.chosen(&self.model, setting)
     }
 
     /// The choices made here that differ from the configuration, in the
     /// order the system declares them.
     pub fn choice_changes(&self) -> Vec<(String, Vec<String>)> {
-        self.choices()
-            .iter()
-            .filter_map(|c| {
-                let values = self.draft.get(&c.setting)?;
-                (self.model.configured.choices.get(&c.setting) != Some(values))
-                    .then(|| (c.setting.clone(), values.clone()))
-            })
-            .collect()
+        self.draft.choice_changes(&self.model)
     }
 
     /// Why the choices as made can't be applied: one outside the choice it
     /// must be within, or an option without what it needs.
     pub fn choice_problems(&self) -> Vec<String> {
-        let title = |setting: &str| {
-            self.choices().iter().find(|c| c.setting == setting).map_or(setting.to_owned(), |c| c.title.clone())
-        };
-        let mut problems = Vec::new();
-        for choice in self.choices() {
-            let values = self.chosen(&choice.setting);
-            if let Err(e) = choice.allows(&values) {
-                problems.push(match (choice.many, values.is_empty()) {
-                    (true, true) => format!("Choose at least one of the {}", choice.title.to_lowercase()),
-                    _ => e,
-                });
-                continue;
-            }
-            if let Some(within) = &choice.within {
-                let among = self.chosen(within);
-                // With nothing to be among, that is the problem to say.
-                if !among.is_empty() && values.iter().any(|v| !among.contains(v)) {
-                    problems.push(format!(
-                        "The {} has to be one of the {}",
-                        choice.title.to_lowercase(),
-                        title(within).to_lowercase()
-                    ));
-                }
-            }
-            for option in choice.options.iter().filter(|o| values.contains(&o.id)) {
-                if let Some((setting, value)) = option.needs()
-                    && !self.chosen(setting).iter().any(|v| v == value)
-                {
-                    problems.push(format!(
-                        "{} as the {} needs {} among the {}",
-                        option.title,
-                        choice.title.to_lowercase(),
-                        option_title(self.choices(), setting, value),
-                        title(setting).to_lowercase()
-                    ));
-                }
-            }
-        }
-        problems
+        self.draft.choice_problems(&self.model)
     }
 
     /// Choose `values` for `setting`, as a change unless that is what the
-    /// configuration says. A choice that must be within this one and no
-    /// longer is moves to its first value, and back when what it was
-    /// returns.
+    /// configuration says.
     fn set_choice(&mut self, setting: &str, values: Vec<String>) {
-        if self.model.configured.choices.get(setting) == Some(&values) {
-            self.draft.remove(setting);
-        } else {
-            self.draft.insert(setting.to_owned(), values.clone());
-        }
-        let inside: Vec<(String, bool)> = self
-            .choices()
-            .iter()
-            .filter(|c| c.within.as_deref() == Some(setting))
-            .map(|c| (c.setting.clone(), c.many))
-            .collect();
-        for (dependent, many) in inside {
-            let configured = self.model.configured.choices.get(&dependent).cloned().unwrap_or_default();
-            if self.moved.contains(&dependent) && configured.iter().all(|v| values.contains(v)) {
-                self.moved.remove(&dependent);
-                self.draft.remove(&dependent);
-                continue;
-            }
-            let now = self.chosen(&dependent);
-            if now.iter().all(|v| values.contains(v)) {
-                continue;
-            }
-            let kept: Vec<String> = if many {
-                now.into_iter().filter(|v| values.contains(v)).collect()
-            } else {
-                values.first().cloned().into_iter().collect()
-            };
-            if !kept.is_empty() {
-                self.moved.insert(dependent.clone());
-                self.set_choice(&dependent, kept);
-            }
-        }
+        self.draft.set_choice(&self.model, setting, values);
     }
 
     fn pick(&mut self, setting: String, id: String, on: bool) {
-        let Some(choice) = self.choices().iter().find(|c| c.setting == setting).cloned() else { return };
-        if !choice.options.iter().any(|o| o.id == id) {
-            return;
-        }
-        let values = if choice.many {
-            let mut values = self.chosen(&setting);
-            values.retain(|v| *v != id);
-            if on {
-                values.push(id);
-            }
-            // In the order the system offers them.
-            let order = |v: &String| choice.options.iter().position(|o| o.id == *v).unwrap_or(usize::MAX);
-            values.sort_by_key(order);
-            values
-        } else if on {
-            vec![id]
-        } else {
-            return;
-        };
-        // Chosen now, not moved.
-        self.moved.remove(&setting);
-        self.set_choice(&setting, values);
-    }
-
-    /// Ask before building the system with the choices made.
-    fn apply_choices(&mut self, cx: &mut Cx<Msg>) {
-        let changes = self.choice_changes();
-        if changes.is_empty() {
-            return;
-        }
-        if let Some(problem) = self.choice_problems().into_iter().next() {
-            self.note(problem, cx);
-            return;
-        }
-        let mut lines = Vec::new();
-        let mut names = Vec::new();
-        for (setting, values) in &changes {
-            let Some(choice) = self.choices().iter().find(|c| &c.setting == setting) else { continue };
-            names.push(format!("the {}", choice.title.to_lowercase()));
-            let was = self.model.configured.choices.get(setting).cloned().unwrap_or_default();
-            let name = |v: &String| option_title(self.choices(), setting, v);
-            if choice.many {
-                let added: Vec<String> = values.iter().filter(|v| !was.contains(v)).map(name).collect();
-                let removed: Vec<String> = was.iter().filter(|v| !values.contains(v)).map(name).collect();
-                let mut parts = Vec::new();
-                if !added.is_empty() {
-                    parts.push(format!("adding {}", words(&added)));
-                }
-                if !removed.is_empty() {
-                    parts.push(format!("removing {}", words(&removed)));
-                }
-                lines.push(format!("{}: {}.", choice.title, parts.join("; ")));
-            } else {
-                let to = values.first().map(name).unwrap_or_default();
-                let from = was.first().map(name).unwrap_or_default();
-                lines.push(format!("{}: {to}, instead of {from}.", choice.title));
-            }
-        }
-        let what = words(&names);
-        let main = self.model.setup.main.as_ref().map_or("the configuration".to_owned(), |m| m.display().to_string());
-        let body = format!(
-            "{}\n\nYukimi writes this into {main} and builds your system, which asks for an administrator password. \
-             A change the running system can't take now, such as another login screen, waits for a restart, and \
-             Yukimi offers one. The version you have now stays in History.",
-            lines.join("\n")
-        );
-        self.confirm(
-            "Apply these changes?".to_owned(),
-            body,
-            "Apply".to_owned(),
-            Operation::Choose { choices: changes, what },
-            cx,
-        );
+        self.draft.pick(&self.model, setting, id, on);
     }
 
     /// Do what the command line asked: propose choices on the Desktops
@@ -1467,6 +1387,7 @@ impl Yukimi {
         }
         if proposed {
             self.show(Page::Desktops, cx);
+            self.refresh_review_diff(cx);
         }
         if let Some(on) = launch.early {
             if launch.page.is_none() && !proposed {
@@ -1522,7 +1443,7 @@ pub fn app_change(model: &Model, app: &Application) -> SystemChange {
                 ids.push(id.clone());
             }
         }
-        return SystemChange { applications: Some((setting.clone(), ids)), ..SystemChange::default() };
+        return SystemChange { applications: vec![(setting.clone(), ids)], ..SystemChange::default() };
     }
     let mine = &model.configured.yukimi;
     let mut change = SystemChange::default();
@@ -1701,16 +1622,62 @@ impl Program for Yukimi {
             Msg::Follow(branch) => self.follow(branch, cx),
             Msg::Early(on) => self.ask_early(on, cx),
 
-            Msg::Pick { setting, id, on } => self.pick(setting, id, on),
+            Msg::Pick { setting, id, on } => {
+                self.pick(setting, id, on);
+                self.refresh_review_diff(cx);
+            }
             Msg::RevertChoices => {
-                self.draft.clear();
-                self.moved.clear();
+                self.draft.revert_choices();
+                self.refresh_review_diff(cx);
             }
             Msg::UndoChoice(setting) => {
-                self.draft.remove(&setting);
-                self.moved.remove(&setting);
+                self.draft.undo_choice(&self.model, &setting);
+                self.refresh_review_diff(cx);
             }
-            Msg::ApplyChoices => self.apply_choices(cx),
+            Msg::ApplyChoices | Msg::OpenReview => self.open_review(cx),
+            Msg::ReviewTab(diff_tab) => {
+                if let Some(review) = &mut self.review {
+                    review.diff_tab = diff_tab;
+                }
+            }
+            Msg::ReviewDiffLoaded(sheet, revision, result) => {
+                if let Some(review) = &mut self.review
+                    && review.sheet == sheet
+                    && review.revision == revision
+                {
+                    review.diff = Some(result);
+                }
+            }
+            Msg::CopyDiff => {
+                if let Some(review) = &self.review
+                    && let Some(Ok(files)) = &review.diff
+                {
+                    cx.set_clipboard_text(&crate::draft::unified_text(files));
+                    self.note("Configuration diff is on the clipboard", cx);
+                }
+            }
+            Msg::DiscardDraft => {
+                self.draft.clear();
+                self.close_review(cx);
+            }
+            Msg::UndoDraft(item) => {
+                if self.draft.undo(&self.model, &item) {
+                    self.refresh_review_diff(cx);
+                }
+            }
+            Msg::UnstageApp(id) => {
+                if let Some(app) = self.model.catalog.iter().find(|a| a.id == id).cloned()
+                    && self.draft.unstage_app(&self.model, &app)
+                {
+                    self.refresh_review_diff(cx);
+                }
+            }
+            Msg::UnstagePackage(attr) => {
+                if self.draft.unstage_package(&self.model, &attr) {
+                    self.refresh_review_diff(cx);
+                }
+            }
+            Msg::ApplyDraft => self.apply_draft(cx),
 
             Msg::Search(text) => {
                 self.query = text;
@@ -1891,6 +1858,9 @@ impl Program for Yukimi {
                 if self.comparison.as_ref().is_some_and(|c| c.sheet == sheet) {
                     self.comparison = None;
                 }
+                if self.review.as_ref().is_some_and(|r| r.sheet == sheet) {
+                    self.review = None;
+                }
                 if self.details.as_ref().is_some_and(|(s, _)| *s == sheet) {
                     self.details = None;
                 }
@@ -1957,6 +1927,9 @@ impl Program for Yukimi {
         }
         if self.comparison.as_ref().is_some_and(|c| c.sheet == window) {
             self.comparison = None;
+        }
+        if self.review.as_ref().is_some_and(|r| r.sheet == window) {
+            self.review = None;
         }
         if self.branch.as_ref().is_some_and(|b| b.sheet == window) {
             self.branch = None;

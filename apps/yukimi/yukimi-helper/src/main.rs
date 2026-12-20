@@ -710,8 +710,9 @@ fn activation_mode(requested: &str, reasons: &[String]) -> Result<&'static str> 
 struct Change {
     packages: Option<Vec<String>>,
     programs: Option<Vec<String>>,
-    setting: Option<String>,
-    applications: Option<Vec<String>>,
+    /// Each system catalog setting and its application ids, paired from
+    /// `--setting <setting> --applications <ids>`.
+    applications: Vec<(String, Vec<String>)>,
     unlist_system: Vec<String>,
     unlist_user: Vec<(String, Vec<String>)>,
     update: Vec<String>,
@@ -731,6 +732,8 @@ struct Change {
 impl Change {
     fn parse(args: &[String]) -> Result<Change> {
         let mut change = Change { mode: "auto".into(), ..Change::default() };
+        let mut pending_setting: Option<String> = None;
+        let mut pending_applications: Option<Vec<String>> = None;
         let mut it = args.iter();
         while let Some(flag) = it.next() {
             if flag == "--sekka" {
@@ -745,8 +748,30 @@ impl Change {
             match flag.as_str() {
                 "--packages" => change.packages = Some(split_list(value)),
                 "--programs" => change.programs = Some(split_list(value)),
-                "--setting" => change.setting = Some(value.clone()),
-                "--applications" => change.applications = Some(split_list(value)),
+                "--setting" => {
+                    if pending_setting.is_some() {
+                        return Err(Failure("--applications goes with --setting".into()));
+                    }
+                    if !valid_setting(value) || change.applications.iter().any(|(s, _)| s == value) {
+                        return Err(Failure(format!("Not a catalog setting: {value:?}")));
+                    }
+                    if let Some(ids) = pending_applications.take() {
+                        change.applications.push((value.clone(), ids));
+                    } else {
+                        pending_setting = Some(value.clone());
+                    }
+                }
+                "--applications" => {
+                    if pending_applications.is_some() {
+                        return Err(Failure("--applications goes with --setting".into()));
+                    }
+                    let ids = split_list(value);
+                    if let Some(setting) = pending_setting.take() {
+                        change.applications.push((setting, ids));
+                    } else {
+                        pending_applications = Some(ids);
+                    }
+                }
                 "--unlist-system" => change.unlist_system = split_list(value),
                 "--unlist-user" => {
                     let (user, attrs) =
@@ -781,6 +806,9 @@ impl Change {
                 other => return Err(Failure(format!("Unknown option {other}"))),
             }
         }
+        if pending_setting.is_some() || pending_applications.is_some() {
+            return Err(Failure("--applications goes with --setting".into()));
+        }
         if !matches!(change.mode.as_str(), "auto" | "switch" | "boot") {
             return Err(Failure(format!("Unknown mode {}", change.mode)));
         }
@@ -791,18 +819,15 @@ impl Change {
         if let Some((bad, _)) = change.unlist_user.iter().find(|(user, _)| !valid_user(user)) {
             return Err(Failure(format!("Not a user name: {bad:?}")));
         }
-        if let Some(bad) = change.applications.iter().flatten().find(|a| !catalog::valid_id(a)) {
+        if let Some(bad) = change.applications.iter().flat_map(|(_, ids)| ids).find(|a| !catalog::valid_id(a)) {
             return Err(Failure(format!("Not an application id: {bad:?}")));
-        }
-        if change.applications.is_some() != change.setting.is_some() {
-            return Err(Failure("--applications goes with --setting".into()));
         }
         if change.sekka {
             // The system's choices and Sekka's own branch may change with it.
             let other_follow = change.follow.as_ref().is_some_and(|(input, _)| input != "sekka");
             let other_edits = change.packages.is_some()
                 || change.programs.is_some()
-                || change.applications.is_some()
+                || !change.applications.is_empty()
                 || !change.unlist_system.is_empty()
                 || !change.unlist_user.is_empty();
             if change.channels
@@ -839,7 +864,7 @@ impl Change {
     fn edits_main(&self) -> bool {
         self.packages.is_some()
             || self.programs.is_some()
-            || self.applications.is_some()
+            || !self.applications.is_empty()
             || !self.unlist_system.is_empty()
             || !self.unlist_user.is_empty()
             || !self.choices.is_empty()
@@ -859,16 +884,7 @@ fn valid_setting(name: &str) -> bool {
 /// it is declared: a list of strings, a boolean, or a string (for a person,
 /// the empty string when no one is chosen).
 fn write_choice(text: &str, choice: &Choice, values: &[String]) -> Result<String> {
-    let path: Vec<&str> = choice.setting.split('.').collect();
-    Ok(if choice.people {
-        edit::set_string(text, &path, values.first().map_or("", String::as_str))?
-    } else if choice.many {
-        edit::set_string_list(text, &path, values)?
-    } else if choice.boolean {
-        edit::set_bool(text, &path, values[0] == "true")?
-    } else {
-        edit::set_string(text, &path, &values[0])?
-    })
+    Ok(choice.write_into(text, values)?)
 }
 
 /// The main configuration file with an entry taken out of a package list.
@@ -900,10 +916,10 @@ fn change(args: &[String]) -> Result<String> {
     if setup.kind == Kind::Channels && !change.update.is_empty() {
         return Err(Failure("This system isn't a flake; it has no inputs to update".into()));
     }
-    if let Some(setting) = &change.setting
-        && !setup.facts.catalogs.iter().any(|c| c.setting.as_ref() == Some(setting))
-    {
-        return Err(Failure(format!("{setting} isn't a setting a catalog of this system installs through")));
+    for (setting, _) in &change.applications {
+        if !setup.facts.catalogs.iter().any(|c| c.setting.as_ref() == Some(setting)) {
+            return Err(Failure(format!("{setting} isn't a setting a catalog of this system installs through")));
+        }
     }
     // Only settings the distribution declares, to values it declares.
     for (setting, values) in &change.choices {
@@ -923,12 +939,16 @@ fn change(args: &[String]) -> Result<String> {
             setup.dir.display()
         )));
     }
-    if let (Some(setting), Some(requested), Some(main)) = (&change.setting, &change.applications, &main) {
+    if !change.applications.is_empty()
+        && let Some(main) = &main
+    {
         let configuration = std::fs::read_to_string(main)?;
-        let path: Vec<&str> = setting.split('.').collect();
-        let previous = edit::string_list(&configuration, &path)?.unwrap_or_default();
-        catalog::validate_selection(&catalog::for_system(&setup.facts), setting, &previous, requested)
-            .map_err(Failure)?;
+        let apps = catalog::for_system(&setup.facts);
+        for (setting, requested) in &change.applications {
+            let path: Vec<&str> = setting.split('.').collect();
+            let previous = edit::string_list(&configuration, &path)?.unwrap_or_default();
+            catalog::validate_selection(&apps, setting, &previous, requested).map_err(Failure)?;
+        }
     }
     if change.packages.is_some() || change.programs.is_some() {
         let previous = packages_file
@@ -985,7 +1005,7 @@ fn change(args: &[String]) -> Result<String> {
                 write_file(&setup, &file, &packages::render(&choices)?)?;
                 configuration = packages::import_into(&configuration)?;
             }
-            if let (Some(setting), Some(list)) = (&change.setting, &change.applications) {
+            for (setting, list) in &change.applications {
                 let path: Vec<&str> = setting.split('.').collect();
                 configuration = edit::set_string_list(&configuration, &path, list)?;
             }
@@ -1662,11 +1682,40 @@ mod tests {
         let follow = Change::parse(&args("--follow tatami=main")).unwrap();
         assert_eq!(follow.follow, Some(("tatami".to_owned(), "main".to_owned())));
         assert_eq!(follow.update, vec!["tatami".to_owned()]);
+        let batch = Change::parse(&args(
+            "--packages htop,git --programs steam \
+             --setting calamares.applications --applications firefox,kitty \
+             --setting extra.applications --applications vim \
+             --unlist-system wget --unlist-user alice:thunderbird \
+             --choose calamares.loginScreen=aizome --mode auto",
+        ))
+        .unwrap();
+        assert_eq!(
+            batch.applications,
+            vec![
+                ("calamares.applications".to_owned(), vec!["firefox".into(), "kitty".into()]),
+                ("extra.applications".to_owned(), vec!["vim".into()]),
+            ]
+        );
+        assert_eq!(batch.choices, vec![("calamares.loginScreen".to_owned(), vec!["aizome".into()])]);
+        assert!(batch.edits_main());
+        // Clearing a catalog list passes an empty value.
+        let cleared = Change::parse(&[
+            "--setting".into(),
+            "calamares.applications".into(),
+            "--applications".into(),
+            String::new(),
+        ])
+        .unwrap();
+        assert_eq!(cleared.applications, vec![("calamares.applications".to_owned(), Vec::<String>::new())]);
         for bad in [
             "--mode reboot",
             "--unlist-system a;b",
             "--unlist-user root;x:a",
             "--applications firefox",
+            "--setting calamares.applications",
+            "--setting calamares.applications --applications firefox --setting calamares.applications --applications zed",
+            "--setting 1bad.apps --applications firefox",
             "--setting calamares.applications --applications Bad",
             "--lock /tmp/x.lock",
             "--follow tatami",

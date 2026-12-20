@@ -242,15 +242,20 @@ fn implicit_catalog_apps_are_installed_but_are_not_written_when_adding_another_a
     // Only Kitty can be installed; fish already has a disabled Installed button.
     assert_eq!(h.semantics(w).iter().filter(|(s, _)| s.label.as_deref() == Some("Install")).count(), 1);
     assert!(h.click_text(w, "Install"));
-    assert!(has(&h, w, "Install Kitty?"));
+    assert!(has(&h, w, "1 pending change"), "{:?}", h.texts(w));
     assert!(ran.lock().unwrap().is_empty());
-    assert!(click_last(&mut h, w, "Install"));
+    assert!(h.click_text(w, "Review & Apply…"));
+    settle(&mut h, |a| a.review.as_ref().is_some_and(|r| r.diff.is_some()));
+    let review = h.program().review.as_ref().unwrap().sheet;
+    assert!(has(&h, review, "Review changes"));
+    assert!(has(&h, review, "Kitty"));
+    assert!(h.click_text(review, "Apply"));
     settle(&mut h, |a| a.job.as_ref().is_some_and(|j| j.outcome.is_some()));
     assert_eq!(
         ran.lock().unwrap().as_slice(),
         &[Operation::ChangeSystem {
             change: SystemChange {
-                applications: Some(("calamares.applications".into(), vec!["firefox".into(), "kitty".into()])),
+                applications: vec![("calamares.applications".into(), vec!["firefox".into(), "kitty".into()])],
                 ..SystemChange::default()
             },
             what: "Kitty".into(),
@@ -276,7 +281,8 @@ fn unavailable_catalog_apps_cannot_start_an_install() {
     assert!(has(&h, w, "Not available for aarch64-linux."));
     assert!(h.semantics(w).iter().any(|(s, _)| s.label.as_deref() == Some("Unavailable") && s.disabled));
     h.send(Msg::InstallApp("discord".into()));
-    assert!(!has(&h, w, "Install Discord?"));
+    assert!(!h.program().has_draft());
+    assert!(!has(&h, w, "Review & Apply…"));
     assert!(h.program().job.is_none());
 }
 
@@ -306,10 +312,22 @@ fn install_for_everyone_asks_first_then_runs_the_helper() {
     h.send(Msg::Open(gimp2));
     let details = h.program().details.as_ref().map(|(k, _)| *k).unwrap();
     assert!(h.click_text(details, "Install for Everyone"));
-    // Nothing runs before the question is answered.
+    // Nothing runs before Review & Apply is confirmed.
     assert!(ran.lock().unwrap().is_empty());
-    assert!(has(&h, w, "Install gimp2 for everyone?"), "{:?}", h.texts(w));
-    assert!(click_last(&mut h, w, "Install"));
+    assert!(h.program().has_draft());
+    assert!(has(&h, w, "1 pending change"), "{:?}", h.texts(w));
+    assert!(h.click_text(w, "Review & Apply…"));
+    settle(&mut h, |a| a.review.as_ref().is_some_and(|r| r.diff.is_some()));
+    let review = h.program().review.as_ref().unwrap().sheet;
+    assert!(has(&h, review, "Review changes"));
+    assert!(has(&h, review, "gimp2"));
+    assert!(h.click_text(review, "Configuration diff"));
+    assert!(
+        h.texts(review).iter().any(|t| t.contains("+\"gimp2\"") || t.contains("+    \"gimp2\"")),
+        "{:?}",
+        h.texts(review)
+    );
+    assert!(h.click_text(review, "Apply"));
     let expected = Operation::ChangeSystem {
         change: SystemChange {
             packages: Some(vec!["gimp".into(), "inkscape".into(), "ripgrep".into(), "gimp2".into()]),
@@ -322,6 +340,7 @@ fn install_for_everyone_asks_first_then_runs_the_helper() {
     // What the helper is asked, as the GTK Yukimi asks it.
     assert_eq!(expected.helper_args(None), ["change", "--packages", "gimp,inkscape,ripgrep,gimp2", "--mode", "auto"]);
     settle(&mut h, |a| a.job.as_ref().is_some_and(|j| j.outcome.is_some()));
+    assert!(!h.program().has_draft());
     let job = h.program().job.as_ref().unwrap();
     assert_eq!(job.outcome, Some(Outcome::Done("gimp2 is installed for everyone".into())));
     assert!(job.log.iter().any(|l| l.contains("gimp2-2.10.38.drv")));
@@ -387,8 +406,11 @@ fn removing_takes_just_that_entry_out() {
     h.send(Msg::Show(Page::Installed));
     assert!(has(&h, w, "ADDED WITH YUKIMI"));
     h.send(Msg::Remove(aizome_yukimi::app::Removal::Package("ripgrep".into())));
-    assert!(has(&h, w, "Remove ripgrep?"));
-    assert!(click_last(&mut h, w, "Remove"));
+    assert!(has(&h, w, "removing"));
+    assert!(h.click_text(w, "Review & Apply…"));
+    settle(&mut h, |a| a.review.as_ref().is_some_and(|r| r.diff.is_some()));
+    let review = h.program().review.as_ref().unwrap().sheet;
+    assert!(h.click_text(review, "Apply"));
     assert_eq!(
         ran.lock().unwrap().as_slice(),
         [Operation::ChangeSystem {
@@ -401,7 +423,10 @@ fn removing_takes_just_that_entry_out() {
     h.advance(Duration::from_secs(1));
     // An entry written in configuration.nix comes out of its list.
     h.send(Msg::Remove(aizome_yukimi::app::Removal::Listed { attr: "wget".into(), user: None }));
-    assert!(click_last(&mut h, w, "Remove"));
+    assert!(h.click_text(w, "Review & Apply…"));
+    settle(&mut h, |a| a.review.as_ref().is_some_and(|r| r.diff.is_some()));
+    let review = h.program().review.as_ref().unwrap().sheet;
+    assert!(h.click_text(review, "Apply"));
     let last = ran.lock().unwrap().last().cloned().unwrap();
     assert_eq!(last.helper_args(None), ["change", "--unlist-system", "wget", "--mode", "auto"]);
 }
@@ -724,6 +749,7 @@ fn nothing_is_changed_when_looking_at_another_system() {
     assert_eq!(h.program().model.configured.system.len(), 1);
     h.send(Msg::Run(Operation::InstallForMe { attr: "htop".into(), unfree: false }));
     h.send(Msg::InstallForEveryone("htop".into()));
+    assert!(!h.program().has_draft());
     assert!(ran.lock().unwrap().is_empty());
     assert!(h.program().job.is_none());
     assert!(h.program().notes.iter().any(|(_, n)| n.contains("changes nothing")));
@@ -777,19 +803,22 @@ fn the_desktops_and_login_screen_are_chosen_then_applied_once() {
     for text in ["Desktops and login", "Default desktop", "Login screen", "Automatic", "Plasma Login"] {
         assert!(h.texts(w).iter().any(|t| t.eq_ignore_ascii_case(text)), "{text}: {:?}", h.texts(w));
     }
-    // Picking changes nothing yet.
+    // Picking changes nothing yet; the shared bottom draft bar shows them.
     h.send(pick("calamares.desktops", "gnome", false));
     h.send(pick("calamares.loginScreen", "aizome", true));
     assert!(ran.lock().unwrap().is_empty());
     assert!(has(&h, w, "not applied yet"));
     assert!(has(&h, w, "removing"));
-    // Apply asks first, saying what changes.
-    h.send(Msg::ApplyChoices);
+    assert!(has(&h, w, "2 pending changes"));
+    // Review & Apply opens the review sheet, saying what changes.
+    assert!(h.click_text(w, "Review & Apply…"));
+    settle(&mut h, |a| a.review.as_ref().is_some_and(|r| r.diff.is_some()));
     assert!(ran.lock().unwrap().is_empty());
-    assert!(has(&h, w, "Apply these changes?"), "{:?}", h.texts(w));
-    let body = h.texts(w).into_iter().find(|t| t.starts_with("Desktops: removing GNOME.")).expect("what changes");
-    assert!(body.contains("Login screen: Aizome, instead of Automatic."), "{body}");
-    assert!(click_last(&mut h, w, "Apply"));
+    let review = h.program().review.as_ref().unwrap().sheet;
+    assert!(has(&h, review, "Review changes"), "{:?}", h.texts(review));
+    assert!(h.texts(review).iter().any(|t| t.contains("removing GNOME")), "{:?}", h.texts(review));
+    assert!(h.texts(review).iter().any(|t| t.contains("Aizome, instead of Automatic")), "{:?}", h.texts(review));
+    assert!(h.click_text(review, "Apply"));
     let expected = Operation::Choose {
         choices: vec![
             ("calamares.desktops".into(), vec!["aizome".into(), "tatami".into()]),
@@ -850,9 +879,13 @@ fn what_an_option_needs_must_be_chosen_before_applying() {
     let problems = h.program().choice_problems();
     assert_eq!(problems, ["Aizome as the login screen needs Aizome among the desktops"], "{problems:?}");
     assert!(has(&h, w, "Aizome as the login screen needs Aizome among the desktops."));
-    h.send(Msg::ApplyChoices);
-    assert!(!has(&h, w, "Apply these changes?"));
+    h.send(Msg::OpenReview);
+    settle(&mut h, |a| a.review.as_ref().is_some_and(|r| r.diff.is_some()));
+    let review = h.program().review.as_ref().unwrap().sheet;
+    assert!(h.semantics(review).iter().any(|(s, _)| s.label.as_deref() == Some("Apply") && s.disabled));
+    h.send(Msg::ApplyDraft);
     assert!(ran.lock().unwrap().is_empty());
+    h.send(Msg::CloseSheet(review));
     // Every desktop out is a problem too.
     h.send(Msg::RevertChoices);
     for id in ["aizome", "tatami", "gnome"] {
@@ -1030,9 +1063,10 @@ fn settei_proposes_the_boot_splash_and_apply_writes_it() {
     }
     assert!(ran.lock().unwrap().is_empty(), "proposing changes nothing");
     h.send(Msg::ApplyChoices);
-    let body = h.texts(w).into_iter().find(|t| t.starts_with("Boot splash:")).expect("what changes");
-    assert!(body.contains("Boot splash: On, instead of Off."), "{body}");
-    assert!(click_last(&mut h, w, "Apply"));
+    settle(&mut h, |a| a.review.as_ref().is_some_and(|r| r.diff.is_some()));
+    let review = h.program().review.as_ref().unwrap().sheet;
+    assert!(h.texts(review).iter().any(|t| t.contains("On, instead of Off")), "{:?}", h.texts(review));
+    assert!(h.click_text(review, "Apply"));
     let expected = Operation::Choose {
         choices: vec![("calamares.bootSplash.enable".into(), vec!["true".into()])],
         what: "the boot splash".into(),
@@ -1090,8 +1124,10 @@ fn an_automatic_login_the_configuration_already_has_does_not_hold_back_other_cho
     // Another choice is applied alone: what isn't changed isn't written.
     h.send(pick("calamares.bootSplash.enable", "true", true));
     h.send(Msg::ApplyChoices);
-    assert!(has(&h, w, "Apply these changes?"), "{:?}", h.texts(w));
-    assert!(click_last(&mut h, w, "Apply"));
+    settle(&mut h, |a| a.review.as_ref().is_some_and(|r| r.diff.is_some()));
+    let review = h.program().review.as_ref().unwrap().sheet;
+    assert!(has(&h, review, "Review changes"), "{:?}", h.texts(review));
+    assert!(h.click_text(review, "Apply"));
     let expected = Operation::Choose {
         choices: vec![("calamares.bootSplash.enable".into(), vec!["true".into()])],
         what: "the boot splash".into(),
@@ -1175,4 +1211,142 @@ fn authentication_failure_offers_an_explicit_retry_and_runs_it_once() {
     assert!(h.click_text(sheet, "Try Again"));
     settle(&mut h, |a| a.job.as_ref().is_some_and(|j| j.outcome.is_some()));
     assert_eq!(ran.lock().unwrap().as_slice(), [operation.clone(), operation]);
+}
+
+#[test]
+fn batch_review_combines_discover_installed_and_desktops_into_one_helper_change() {
+    let (mut h, w, ran) = sample(WORKS);
+    // Stage edits across three different pages.
+    h.send(Msg::Show(Page::Discover));
+    h.send(Msg::InstallForEveryone("gimp2".into()));
+    h.send(Msg::Show(Page::Installed));
+    h.send(Msg::Remove(aizome_yukimi::app::Removal::Package("ripgrep".into())));
+    h.send(Msg::Remove(aizome_yukimi::app::Removal::Listed { attr: "wget".into(), user: None }));
+    h.send(Msg::Show(Page::Desktops));
+    h.send(pick("calamares.loginScreen", "aizome", true));
+
+    // The persistent draft bar follows the user across pages.
+    h.send(Msg::Show(Page::Overview));
+    assert!(has(&h, w, "4 pending changes"), "{:?}", h.texts(w));
+    assert!(has(&h, w, "Install gimp2 · Remove ripgrep, wget · Login screen"), "{:?}", h.texts(w));
+    assert_eq!(h.program().draft.pending_adds_count(), 1);
+    assert_eq!(h.program().draft.pending_removes_count(), 2);
+    assert_eq!(h.program().choice_changes().len(), 1);
+    assert!(ran.lock().unwrap().is_empty());
+
+    // Open Review & Apply… and inspect both Summary and Configuration diff.
+    assert!(h.click_text(w, "Review & Apply…"));
+    settle(&mut h, |a| a.review.as_ref().is_some_and(|r| r.diff.is_some()));
+    let review = h.program().review.as_ref().unwrap().sheet;
+    for expected in ["INSTALLING", "REMOVING", "DESKTOPS AND LOGIN", "gimp2", "ripgrep", "wget", "Login screen"] {
+        assert!(has(&h, review, expected), "{expected}: {:?}", h.texts(review));
+    }
+
+    // Undo one item right inside the Review sheet; count drops to 3 and diff refreshes.
+    h.send(Msg::UndoDraft(aizome_yukimi::draft::UndoItem::UnlistSystem("wget".into())));
+    settle(&mut h, |a| a.review.as_ref().is_some_and(|r| r.diff.is_some()));
+    assert!(!has(&h, review, "wget"), "{:?}", h.texts(review));
+    assert!(h.click_text(review, "Configuration diff"));
+    let diff_texts = h.texts(review);
+    assert!(diff_texts.iter().any(|t| t.contains("configuration.nix")), "{diff_texts:?}");
+    assert!(diff_texts.iter().any(|t| t.contains("yukimi.nix")), "{diff_texts:?}");
+    assert!(diff_texts.iter().any(|t| t.contains("+  calamares.loginScreen = \"aizome\";")), "{diff_texts:?}");
+    assert!(diff_texts.iter().any(|t| t.contains("+    \"gimp2\"")), "{diff_texts:?}");
+    assert!(diff_texts.iter().any(|t| t.contains("-    \"ripgrep\"")), "{diff_texts:?}");
+    assert!(!diff_texts.iter().any(|t| t.contains("-    wget")), "{diff_texts:?}");
+
+    // Apply sends ONE combined helper transaction.
+    assert!(h.click_text(review, "Apply"));
+    let ops = ran.lock().unwrap().clone();
+    assert_eq!(ops.len(), 1, "{ops:?}");
+    assert!(matches!(ops[0], Operation::ApplyChanges { count: 3, .. }), "{ops:?}");
+    assert_eq!(
+        ops[0].helper_args(None),
+        ["change", "--packages", "gimp,inkscape,gimp2", "--choose", "calamares.loginScreen=aizome", "--mode", "auto"]
+    );
+    settle(&mut h, |a| a.job.as_ref().is_some_and(|j| j.outcome.is_some()));
+    assert!(!h.program().has_draft());
+    assert!(!has(&h, w, "Review & Apply…"));
+}
+
+#[test]
+fn failed_apply_preserves_draft_and_discard_clears_it() {
+    let (mut h, w, _) = sample(FAILS);
+    h.send(Msg::InstallForEveryone("gimp2".into()));
+    h.send(Msg::Remove(aizome_yukimi::app::Removal::Package("ripgrep".into())));
+    assert!(h.click_text(w, "Review & Apply…"));
+    settle(&mut h, |a| a.review.as_ref().is_some_and(|r| r.diff.is_some()));
+    let review = h.program().review.as_ref().unwrap().sheet;
+    assert!(h.click_text(review, "Apply"));
+    settle(&mut h, |a| a.job.as_ref().is_some_and(|j| j.outcome.is_some()));
+    // Failed rebuild must keep staged work so nothing is lost.
+    assert!(h.program().has_draft());
+    assert_eq!(h.program().draft.count(&h.program().model), 2);
+    h.send(Msg::CloseJob);
+    assert!(has(&h, w, "2 pending changes"));
+    assert!(h.click_text(w, "Discard"));
+    assert!(!h.program().has_draft());
+    assert!(!has(&h, w, "Review & Apply…"));
+}
+
+#[test]
+fn discover_details_supports_undo_and_keep_installed() {
+    let (mut h, w, _) = sample(WORKS);
+    let gimp2 = aizome_yukimi::fixture::index().get("gimp2").cloned().unwrap();
+    h.send(Msg::Open(gimp2.clone()));
+    let details = h.program().details.as_ref().unwrap().0;
+    assert!(h.click_text(details, "Install for Everyone"));
+    assert!(h.program().has_draft());
+    h.send(Msg::Open(gimp2));
+    let details = h.program().details.as_ref().unwrap().0;
+    assert!(has(&h, details, "adding"));
+    assert!(h.click_text(details, "Undo Install"));
+    assert!(!h.program().has_draft());
+    assert!(has(&h, details, "Install for Everyone"));
+    h.send(Msg::CloseSheet(details));
+
+    let ripgrep = aizome_yukimi::fixture::index().get("ripgrep").cloned().unwrap();
+    h.send(Msg::Remove(aizome_yukimi::app::Removal::Package("ripgrep".into())));
+    assert!(has(&h, w, "1 pending change"));
+    h.send(Msg::Open(ripgrep));
+    let details = h.program().details.as_ref().unwrap().0;
+    assert!(has(&h, details, "removing"));
+    assert!(h.click_text(details, "Keep Installed"));
+    assert!(!h.program().has_draft());
+}
+
+#[test]
+fn uneditable_configuration_blocks_apply_in_review_before_authentication() {
+    let ran = Arc::new(Mutex::new(Vec::new()));
+    let seen = ran.clone();
+    let dir = std::env::temp_dir().join(format!("aizome-yukimi-uneditable-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("nixos")).unwrap();
+    std::fs::create_dir_all(dir.join("yukimi")).unwrap();
+    std::fs::write(
+        dir.join("nixos/configuration.nix"),
+        "{ ... }: {\n  calamares.loginScreen = if true then \"auto\" else \"gdm\";\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("yukimi/system.json"),
+        r#"{"choices":[{"setting":"calamares.loginScreen","title":"Login screen","many":false,"value":"auto","options":[{"id":"auto","title":"Automatic"},{"id":"aizome","title":"Aizome"}]}]}"#,
+    )
+    .unwrap();
+    let paths = aizome_yukimi::paths::Paths { etc: dir.clone(), elsewhere: false };
+    let runner = Runner::Mock(Arc::new(move |op: &Operation| {
+        seen.lock().unwrap().push(op.clone());
+        vec![script(WORKS)]
+    }));
+    let mut h = Harness::new(Yukimi::with(Source::System(paths), runner, Clock::System));
+    settle(&mut h, |a| !a.loading);
+    h.send(pick("calamares.loginScreen", "aizome", true));
+    h.send(Msg::OpenReview);
+    settle(&mut h, |a| a.review.as_ref().is_some_and(|r| r.diff.is_some()));
+    let review = h.program().review.as_ref().unwrap().sheet;
+    assert!(matches!(h.program().review.as_ref().unwrap().diff, Some(Err(_))));
+    assert!(h.texts(review).iter().any(|t| t.contains("cannot edit this configuration automatically")));
+    assert!(h.semantics(review).iter().any(|(s, _)| s.label.as_deref() == Some("Apply") && s.disabled));
+    h.send(Msg::ApplyDraft);
+    assert!(ran.lock().unwrap().is_empty());
+    let _ = std::fs::remove_dir_all(dir);
 }

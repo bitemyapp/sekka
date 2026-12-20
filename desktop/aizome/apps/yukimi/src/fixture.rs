@@ -598,6 +598,75 @@ pub fn comparison() -> crate::comparison::Details {
     }
 }
 
+/// Synthetic Nix configuration files matching `model.configured`, so
+/// `--sample`, headless tests, and golden images can compute real lossless
+/// `yukimi-config` diffs without touching the host's `/etc/nixos`.
+pub fn sample_files_for(model: &Model) -> (String, Option<String>) {
+    let mut main = String::from("{ pkgs, ... }:\n{\n  imports = [\n    ./hardware-configuration.nix\n");
+    if !model.configured.yukimi.is_empty() {
+        main.push_str("    ./yukimi.nix\n");
+    }
+    main.push_str("  ];\n");
+    if !model.info.hostname.is_empty() {
+        main.push_str(&format!(
+            "\n  networking.hostName = {};\n",
+            yukimi_config::edit::nix_string(&model.info.hostname)
+        ));
+    }
+    if !model.configured.settings.is_empty() {
+        main.push('\n');
+        for (setting, ids) in &model.configured.settings {
+            let list = if ids.is_empty() {
+                "[ ]".to_owned()
+            } else {
+                let items: Vec<String> = ids.iter().map(|id| yukimi_config::edit::nix_string(id)).collect();
+                format!("[ {} ]", items.join(" "))
+            };
+            main.push_str(&format!("  {setting} = {list};\n"));
+        }
+    }
+    if !model.setup.facts.choices.is_empty() {
+        main.push('\n');
+        for choice in &model.setup.facts.choices {
+            let values =
+                model.configured.choices.get(&choice.setting).cloned().unwrap_or_else(|| choice.value.values());
+            if choice.many {
+                let list = if values.is_empty() {
+                    "[ ]".to_owned()
+                } else {
+                    let items: Vec<String> = values.iter().map(|v| yukimi_config::edit::nix_string(v)).collect();
+                    format!("[ {} ]", items.join(" "))
+                };
+                main.push_str(&format!("  {} = {list};\n", choice.setting));
+            } else if choice.boolean {
+                let b = values.first().is_some_and(|v| v == "true");
+                main.push_str(&format!("  {} = {b};\n", choice.setting));
+            } else {
+                let v = values.first().map_or("", String::as_str);
+                main.push_str(&format!("  {} = {};\n", choice.setting, yukimi_config::edit::nix_string(v)));
+            }
+        }
+    }
+    if !model.configured.system.is_empty() {
+        main.push_str("\n  environment.systemPackages = with pkgs; [\n");
+        for entry in &model.configured.system {
+            main.push_str(&format!("    {}\n", entry.text));
+        }
+        main.push_str("  ];\n");
+    }
+    if !model.user.is_empty() && !model.configured.user.is_empty() {
+        main.push_str(&format!("\n  users.users.{}.packages = with pkgs; [\n", model.user));
+        for entry in &model.configured.user {
+            main.push_str(&format!("    {}\n", entry.text));
+        }
+        main.push_str("  ];\n");
+    }
+    main.push_str("}\n");
+    let yukimi = (!model.configured.yukimi.is_empty())
+        .then(|| yukimi_config::packages::render(&model.configured.yukimi).expect("sample yukimi.nix"));
+    (main, yukimi)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

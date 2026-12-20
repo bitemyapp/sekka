@@ -18,11 +18,13 @@ use yukimi_system::index::{Package, PackageIndex};
 use super::widgets::{grid, monogram, tap};
 use super::{caption, heading, mono, panel, tag};
 use crate::app::{Msg, Yukimi, blocked, index_id};
+use crate::draft::{Draft, PendingState};
 use crate::model::Model;
 
 /// What is installed, worked out once for all the badges on a page.
 pub struct Installed<'a> {
     model: &'a Model,
+    draft: &'a Draft,
     index: Option<Arc<PackageIndex>>,
     user: BTreeSet<&'a str>,
     /// The running system's package names.
@@ -38,7 +40,14 @@ impl<'a> Installed<'a> {
             .as_ref()
             .map(|s| s.system_packages.iter().map(|p| (p.name.as_str(), p.version.as_str())).collect())
             .unwrap_or_default();
-        Installed { model, index: app.index.clone(), user: model.user_attrs(), system: model.system_names(), versions }
+        Installed {
+            model,
+            draft: &app.draft,
+            index: app.index.clone(),
+            user: model.user_attrs(),
+            system: model.system_names(),
+            versions,
+        }
     }
 
     /// Whether the running system has this package. The index knows names,
@@ -53,29 +62,24 @@ impl<'a> Installed<'a> {
         matches && canonical
     }
 
-    pub fn for_everyone(&self, attr: &str) -> bool {
-        let model = self.model;
-        let configured = &model.configured;
-        configured.yukimi.packages.iter().any(|p| p == attr)
-            || configured.system.iter().any(|p| p.attr.as_deref() == Some(attr))
-            || catalog::needing_system(&model.catalog, attr).is_some_and(|app| model.app_installed(app, &self.system))
-    }
-
     pub fn for_you(&self, attr: &str) -> bool {
         self.user.contains(attr) || self.model.configured.user.iter().any(|p| p.attr.as_deref() == Some(attr))
     }
 
-    /// Chips for what a package is and whether it is installed.
+    /// Chips for what a package is and whether it is installed or staged.
     pub fn badges(&self, package: &Package) -> Vec<Element<Msg>> {
         let mut out = Vec::new();
-        let everyone = self.for_everyone(&package.attr);
-        if everyone {
-            out.push(tag("for everyone", Role::Success));
+        let state = self.draft.package_state(self.model, &package.attr, &self.system);
+        match state {
+            PendingState::Adding => out.push(tag("adding", Role::Accent)),
+            PendingState::Removing => out.push(tag("removing", Role::Warning)),
+            PendingState::Installed => out.push(tag("for everyone", Role::Success)),
+            PendingState::Available => {}
         }
         if self.for_you(&package.attr) {
             out.push(tag("for you", Role::Success));
         }
-        if !everyone && self.on_system(package) {
+        if state == PendingState::Available && self.on_system(package) {
             out.push(tag("on your system", Role::Accent));
         }
         if package.unfree {
@@ -94,20 +98,44 @@ impl<'a> Installed<'a> {
     }
 }
 
-fn app_card(model: &Model, system: &BTreeSet<&str>, app: &Application) -> Element<Msg> {
-    let installed = model.app_installed(app, system);
+fn app_card(yukimi: &Yukimi, system: &BTreeSet<&str>, app: &Application) -> Element<Msg> {
+    let model = &yukimi.model;
+    let state = yukimi.draft.app_state(model, app, system);
     let why_not = app.unavailable.clone().or_else(|| blocked(model, app.unfree));
-    let mut install = if installed {
-        button("Installed").icon(Icon::Check).enabled(false)
-    } else {
-        button(if app.unavailable.is_some() { "Unavailable" } else { "Install" })
-            .primary()
-            .on_press_maybe(why_not.is_none().then(|| Msg::InstallApp(app.id.clone())))
+    let mut foot = match state {
+        PendingState::Installed => row![button("Installed").icon(Icon::Check).enabled(false)].spacing(8.0).width(Fill),
+        PendingState::Adding => row![
+            tag("adding", Role::Accent),
+            button("Undo")
+                .plain()
+                .compact()
+                .icon(Icon::Undo2)
+                .on_press(Msg::UnstageApp(app.id.clone()))
+                .tooltip(format!("Undo installing {}", app.name)),
+        ]
+        .spacing(8.0)
+        .width(Fill),
+        PendingState::Removing => row![
+            tag("removing", Role::Warning),
+            button("Undo")
+                .plain()
+                .compact()
+                .icon(Icon::Undo2)
+                .on_press(Msg::UnstageApp(app.id.clone()))
+                .tooltip(format!("Keep {} installed", app.name)),
+        ]
+        .spacing(8.0)
+        .width(Fill),
+        PendingState::Available => {
+            let mut install = button(if app.unavailable.is_some() { "Unavailable" } else { "Install" })
+                .primary()
+                .on_press_maybe(why_not.is_none().then(|| Msg::InstallApp(app.id.clone())));
+            if let Some(why) = &why_not {
+                install = install.tooltip(why.clone());
+            }
+            row![install].spacing(8.0).width(Fill)
+        }
     };
-    if let (Some(why), false) = (&why_not, installed) {
-        install = install.tooltip(why.clone());
-    }
-    let mut foot = row![install].spacing(8.0).width(Fill);
     if app.unfree {
         foot = foot.push(spacer()).push(tag("unfree", Role::Warning));
     } else if app.program.is_some() {
@@ -131,12 +159,13 @@ fn app_card(model: &Model, system: &BTreeSet<&str>, app: &Application) -> Elemen
 }
 
 /// Cards for some of the catalog's applications.
-fn cards(model: &Model, system: &BTreeSet<&str>, apps: &[&Application]) -> Element<Msg> {
-    grid(apps.iter().map(|a| app_card(model, system, a)).collect(), 200.0, 12.0)
+fn cards(yukimi: &Yukimi, system: &BTreeSet<&str>, apps: &[&Application]) -> Element<Msg> {
+    grid(apps.iter().map(|a| app_card(yukimi, system, a)).collect(), 200.0, 12.0)
 }
 
 /// The catalog, by category, what isn't installed first in each.
-fn catalog_view(model: &Model) -> Vec<Element<Msg>> {
+fn catalog_view(yukimi: &Yukimi) -> Vec<Element<Msg>> {
+    let model = &yukimi.model;
     let system = model.system_names();
     let mut categories: Vec<&str> = Vec::new();
     for app in &model.catalog {
@@ -148,7 +177,7 @@ fn catalog_view(model: &Model) -> Vec<Element<Msg>> {
     for category in categories {
         let mut apps: Vec<&Application> = model.catalog.iter().filter(|a| a.category == category).collect();
         apps.sort_by_key(|a| model.app_installed(a, &system));
-        out.push(column![caption(category), cards(model, &system, &apps)].spacing(8.0).width(Fill).into());
+        out.push(column![caption(category), cards(yukimi, &system, &apps)].spacing(8.0).width(Fill).into());
     }
     out
 }
@@ -210,7 +239,7 @@ pub fn page(app: &Yukimi) -> Element<Msg> {
                 .width(Fill),
             );
         }
-        for section in catalog_view(model) {
+        for section in catalog_view(app) {
             c = c.push(section);
         }
         return c.into();
@@ -220,7 +249,7 @@ pub fn page(app: &Yukimi) -> Element<Msg> {
     let apps: Vec<&Application> = model.catalog.iter().filter(|a| a.matches(query)).collect();
     if !apps.is_empty() {
         let system = model.system_names();
-        c = c.push(column![caption("Applications"), cards(model, &system, &apps)].spacing(8.0).width(Fill));
+        c = c.push(column![caption("Applications"), cards(app, &system, &apps)].spacing(8.0).width(Fill));
     }
     let Some(index) = &app.index else {
         let waiting =
@@ -347,10 +376,7 @@ pub fn details(app: &Yukimi, package: &Package, sheet: WindowKey) -> Element<Msg
     let why_not = needing
         .and_then(|a| a.unavailable.clone())
         .or_else(|| blocked(model, package.unfree || needing.is_some_and(|a| a.unfree)));
-    let done = match needing {
-        Some(a) => model.app_installed(a, &installed.system),
-        None => installed.for_everyone(&package.attr),
-    };
+    let state = app.draft.package_state(model, &package.attr, &installed.system);
     let mut try_it = button("Try It")
         .icon(Icon::Play)
         .on_press_maybe((installable && needing.is_none()).then(|| Msg::TryIt(package.clone())));
@@ -372,12 +398,26 @@ pub fn details(app: &Yukimi, package: &Package, sheet: WindowKey) -> Element<Msg
     } else {
         for_me = for_me.tooltip("Into your own profile: no password, and nobody else sees it.");
     }
-    let mut for_all = button("Install for Everyone").primary().icon(Icon::Users).on_press_maybe(
-        (installable && why_not.is_none() && !done).then(|| Msg::InstallForEveryone(package.attr.clone())),
-    );
-    if let Some(why) = &why_not {
-        for_all = for_all.tooltip(why.clone());
-    }
+    let for_all = match state {
+        PendingState::Adding => button("Undo Install")
+            .icon(Icon::Undo2)
+            .on_press(Msg::UnstagePackage(package.attr.clone()))
+            .tooltip("Take this out of your pending changes"),
+        PendingState::Removing => button("Keep Installed")
+            .icon(Icon::Undo2)
+            .on_press(Msg::UnstagePackage(package.attr.clone()))
+            .tooltip("Cancel the pending removal of this package"),
+        PendingState::Installed => button("Install for Everyone").primary().icon(Icon::Users).enabled(false),
+        PendingState::Available => {
+            let mut b = button("Install for Everyone").primary().icon(Icon::Users).on_press_maybe(
+                (installable && why_not.is_none()).then(|| Msg::InstallForEveryone(package.attr.clone())),
+            );
+            if let Some(why) = &why_not {
+                b = b.tooltip(why.clone());
+            }
+            b
+        }
+    };
     c = c.push(divider().edge(Edge::Line));
     c = c.push(
         row![button("Close").cancel().on_press(Msg::CloseSheet(sheet)), spacer(), try_it, for_me, for_all]
