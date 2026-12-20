@@ -602,3 +602,31 @@ fn a_window_under_a_resting_pointer_has_it_at_once() {
     let focus = input().pointer_focus;
     assert!(focus.as_deref().is_some_and(|f| f.contains("test.resting")), "{focus:?}");
 }
+
+/// Chanoma's controller moves the pointer over a browser page. Once the
+/// page closes the game must be able to hide it without a mouse move.
+#[test]
+fn closing_a_page_returns_the_stationary_pointer_to_the_game() {
+    let c = Compositor::start(Options::default());
+    let _game = c.client(Spec::new("test.game", 0x112233).fullscreen(None));
+    c.wait_window("test.game");
+    let page = c.client(Spec::new("test.page", 0x445566).fullscreen(None));
+    let (x, y) = centre(&c.wait_window("test.page"));
+    motion(&c, x, y);
+    assert_eq!(input_state(&c).pointer_focus.as_deref(), Some("test.page"));
+
+    drop(page);
+    c.wait_windows("the page closed", |ws| ws.len() == 1);
+    assert_eq!(input_state(&c).pointer_focus.as_deref(), Some("test.game"));
+
+    // The last thing under the pointer can also be the page's menu.
+    let shell = ShellClient::spawn(&c);
+    shell.layer(LayerSpec::new("menu", Layer::Overlay, KeyboardInteractivity::Exclusive));
+    shell.wait("menu has the keyboard", |s| s.focus.as_deref() == Some("menu"));
+    motion(&c, x, 50.0);
+    shell.wait("pointer over the menu", |s| s.pointer.as_deref() == Some("menu"));
+    shell.send(ShellCmd::Destroy("menu"));
+    common::desktop::wait("pointer back over the game", || {
+        input_state(&c).pointer_focus.as_deref() == Some("test.game")
+    });
+}
