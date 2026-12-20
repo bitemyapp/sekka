@@ -369,6 +369,9 @@ pub struct Aizome {
     /// The pointer hasn't moved since the compositor started: what's drawn
     /// under it hears it as it appears (`point_at_new_surface`).
     pub pointer_resting: bool,
+    /// The surface the pointer last told about and where on it, so a
+    /// motion that changes neither stays unsent (see `Focus::motion`).
+    pub pointer_sent: Option<(crate::focus::Focus, Point<f64, Logical>)>,
     /// Shown in the stack-drop feedback and the grab cursors.
     pub dnd_icon: Option<WlSurface>,
     /// Where the drag icon is, relative to the pointer.
@@ -621,6 +624,7 @@ impl State {
             cursor_override: None,
             pointer_pos: Point::from((0.0, 0.0)),
             pointer_resting: true,
+            pointer_sent: None,
             cursor_theme,
             dnd_icon: None,
             dnd_offset: (0, 0).into(),
