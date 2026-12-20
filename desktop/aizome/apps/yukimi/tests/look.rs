@@ -65,11 +65,13 @@ fn pictures() {
                 h.send(pick("calamares.loginScreen", "aizome", true));
                 h.save_png(w, dir.join(format!("desktops-changed-{name}.png")), 1.0);
                 h.send(Msg::ApplyChoices);
+                settle(&mut h, |a| a.review.as_ref().is_some_and(|r| r.diff.is_some()));
                 h.save_png(w, dir.join(format!("desktops-apply-{name}.png")), 1.0);
-                for key in h.windows() {
-                    if key != w {
-                        h.save_png(key, dir.join(format!("desktops-apply-alert-{name}.png")), 1.0);
-                    }
+                if let Some(sheet) = h.program().review.as_ref().map(|r| r.sheet) {
+                    h.save_png(sheet, dir.join(format!("desktops-review-summary-{name}.png")), 1.0);
+                    h.send(Msg::ReviewTab(true));
+                    h.save_png(sheet, dir.join(format!("desktops-review-diff-{name}.png")), 1.0);
+                    h.send(Msg::DiscardDraft);
                 }
             }
             if page == Page::Installed {
@@ -134,8 +136,14 @@ sleep 30"#,
         h.send(Msg::Open(aizome_yukimi::fixture::index().get("gimp").cloned().unwrap()));
         h.save_png(w, dir.join(format!("details-{name}.png")), 1.0);
         h.send(Msg::InstallForEveryone("gimp2".into()));
-        h.save_png(w, dir.join(format!("confirm-{name}.png")), 1.0);
-        h.named(w, aizome_kit::sidestep_ui::NamedKey::Escape, aizome_kit::sidestep_ui::Modifiers::default());
+        h.send(Msg::OpenReview);
+        settle(&mut h, |a| a.review.as_ref().is_some_and(|r| r.diff.is_some()));
+        if let Some(sheet) = h.program().review.as_ref().map(|r| r.sheet) {
+            h.save_png(sheet, dir.join(format!("review-summary-{name}.png")), 1.0);
+            h.send(Msg::ReviewTab(true));
+            h.save_png(sheet, dir.join(format!("review-diff-{name}.png")), 1.0);
+        }
+        h.send(Msg::DiscardDraft);
         h.send(Msg::Run(Operation::InstallForMe { attr: "gimp2".into(), unfree: false }));
         settle(&mut h, |a| a.job.as_ref().is_some_and(|j| !j.summary.is_empty()));
         h.send(Msg::JobDetails(true));

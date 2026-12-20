@@ -12,28 +12,12 @@ use yukimi_system::completion::Action;
 use yukimi_system::setup::Choice;
 
 use super::{banner, group, heading, item_row, tag};
-use crate::app::{Msg, Yukimi, option_title, words};
+use crate::app::{Msg, Yukimi, option_title};
 
-/// The toolbar's buttons: put the choices back, and apply them.
-pub fn tools(app: &Yukimi) -> Vec<Element<Msg>> {
-    if app.choice_changes().is_empty() {
-        return Vec::new();
-    }
-    let ready = app.choice_problems().is_empty() && app.model.cannot_change_system().is_none();
-    vec![
-        button("Revert")
-            .toolbar()
-            .icon(Icon::Undo2)
-            .on_press(Msg::RevertChoices)
-            .tooltip("Put the choices back as the configuration has them")
-            .into(),
-        button("Apply…")
-            .primary()
-            .icon(Icon::Check)
-            .on_press_maybe(ready.then_some(Msg::ApplyChoices))
-            .tooltip("Build the system with these choices; this asks for an administrator password")
-            .into(),
-    ]
+/// The toolbar's controls: pending choices are now reviewed and applied from
+/// the shared bottom draft bar.
+pub fn tools(_app: &Yukimi) -> Vec<Element<Msg>> {
+    Vec::new()
 }
 
 pub fn page(app: &Yukimi) -> Element<Msg> {
@@ -60,21 +44,8 @@ pub fn page(app: &Yukimi) -> Element<Msg> {
     if let Some(why) = app.model.cannot_change_system() {
         c = c.push(banner(Icon::TriangleAlert, Role::Warning, why));
     }
-    let changes = app.choice_changes();
     for problem in app.choice_problems() {
         c = c.push(banner(Icon::TriangleAlert, Role::Warning, format!("{problem}.")));
-    }
-    if !changes.is_empty() && app.choice_problems().is_empty() {
-        let names: Vec<String> = changes
-            .iter()
-            .filter_map(|(s, _)| app.choices().iter().find(|c| &c.setting == s))
-            .map(|c| c.title.to_lowercase())
-            .collect();
-        c = c.push(banner(
-            Icon::Info,
-            Role::Accent,
-            format!("You changed the {}. Apply builds the system with them; Revert puts them back.", words(&names)),
-        ));
     }
     for choice in app.choices() {
         c = c.push(choice_group(app, choice));

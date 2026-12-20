@@ -189,6 +189,23 @@ impl Choice {
         }
         Choice { options, ..self.clone() }
     }
+
+    /// Write `values` for this choice into a NixOS module file, as declared:
+    /// a list of strings, a boolean, or a string (for a person, the empty
+    /// string when no one is chosen). Shared by the helper and the GUI's
+    /// pre-apply diff preview so both produce identical Nix edits.
+    pub fn write_into(&self, text: &str, values: &[String]) -> yukimi_config::Result<String> {
+        let path: Vec<&str> = self.setting.split('.').collect();
+        if self.people {
+            yukimi_config::edit::set_string(text, &path, values.first().map_or("", String::as_str))
+        } else if self.many {
+            yukimi_config::edit::set_string_list(text, &path, values)
+        } else if self.boolean {
+            yukimi_config::edit::set_bool(text, &path, values.first().is_some_and(|v| v == "true"))
+        } else {
+            yukimi_config::edit::set_string(text, &path, values.first().map_or("", String::as_str))
+        }
+    }
 }
 
 fn not_a_person(name: &str) -> Result<(), String> {

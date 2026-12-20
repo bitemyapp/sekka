@@ -21,6 +21,7 @@ mod history;
 mod installed;
 mod job;
 mod overview;
+mod review;
 mod storage;
 mod updates;
 pub mod widgets;
@@ -37,6 +38,11 @@ pub fn view(app: &Yukimi, window: WindowKey) -> Element<Msg> {
         && comparison.sheet == window
     {
         return comparison::sheet(comparison);
+    }
+    if let Some(review) = &app.review
+        && review.sheet == window
+    {
+        return review::sheet(app, review);
     }
     if app.job_sheet == Some(window) {
         return job::sheet(app);
@@ -64,9 +70,12 @@ pub fn view(app: &Yukimi, window: WindowKey) -> Element<Msg> {
         .align_x(Align::Center)
         .width(Fill)
         .padding([20.0, 24.0, 28.0, 24.0]);
-    let main = column![tool_bar(app), scroll(content).key(app.page).width(Fill).height(Fill), status_line(app)]
-        .width(Fill)
-        .height(Fill);
+    let mut main =
+        column![tool_bar(app), scroll(content).key(app.page).width(Fill).height(Fill)].width(Fill).height(Fill);
+    if let Some(bar) = review::draft_bar(app) {
+        main = main.push(bar);
+    }
+    let main = main.push(status_line(app));
     sidebar_layout(sidebar(app), main).first_size(SIDEBAR).min_sizes(180.0, 520.0).into()
 }
 
@@ -82,6 +91,7 @@ pub fn menus(app: &Yukimi) -> MenuBar<Msg> {
     let system = Menu::new("System")
         .item(MenuItem::new("Read Everything Again", Msg::Reload).shortcut(Shortcut::cmd('R')))
         .item(MenuItem::new("Check for Updates", Msg::CheckUpdates).shortcut(Shortcut::cmd('U')).enabled(!app.checking))
+        .item(MenuItem::new("Review Pending Changes…", Msg::OpenReview).enabled(app.has_draft()))
         .separator()
         .item(MenuItem::new("Search Packages", Msg::Show(Page::Discover)).shortcut(Shortcut::cmd('F').shift()))
         .item(MenuItem::new("Clean Up the Store…", Msg::CleanUp).enabled(app.model.store.is_some()));
@@ -139,9 +149,18 @@ pub fn package_counts(app: &Yukimi) -> (usize, usize) {
 fn place(app: &Yukimi, page: Page) -> Element<Msg> {
     let detail: Option<String> = match page {
         Page::Installed => {
-            let (chosen, mine) = package_counts(app);
-            let rest = app.model.store.as_ref().map_or(0, |s| s.system_packages.len().saturating_sub(chosen));
-            (!app.loading).then(|| (chosen + mine + rest).to_string())
+            let removes = app.draft.pending_removes_count();
+            if removes > 0 {
+                Some(format!("−{removes}"))
+            } else {
+                let (chosen, mine) = package_counts(app);
+                let rest = app.model.store.as_ref().map_or(0, |s| s.system_packages.len().saturating_sub(chosen));
+                (!app.loading).then(|| (chosen + mine + rest).to_string())
+            }
+        }
+        Page::Discover => {
+            let adds = app.draft.pending_adds_count();
+            (adds > 0).then(|| format!("+{adds}"))
         }
         Page::Updates => {
             let newer = app.movements().map_or(0, |m| crate::checks::newer_count(&m));
