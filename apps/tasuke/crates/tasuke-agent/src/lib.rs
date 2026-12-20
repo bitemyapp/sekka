@@ -77,7 +77,7 @@ pub use memory::{
     SqlQueryResult, StateEntry, StateHistoryEntry, TableContents, TableLook, TableRow, TableRows,
 };
 pub use options::{Axis, Config, Coords, DEFAULT_PORT, DataDir, Options, read_api_key};
-pub use session::{Entry, Session};
+pub use session::{Entry, LinkedIssue, LinkedPr, Session};
 pub use skills::{Skill, Skills};
 pub use title::{generate_title, sanitize_title};
 pub use usage_history::UsageIndex;

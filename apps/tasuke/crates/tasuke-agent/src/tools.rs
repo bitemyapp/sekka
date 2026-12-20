@@ -439,6 +439,30 @@ pub(crate) fn schemas(o: &Options, screen: (u32, u32)) -> Vec<Value> {
             &[],
         ));
     }
+    if o.session.is_some() {
+        t.push(function(
+            "link_pull_request",
+            "Link a pull / merge request to this conversation so Tasuke shows it as a clickable badge on the sidebar card. Pass `url` or `number`.",
+            json!({
+                "url": {"type": "string", "description": "Full PR/MR URL (e.g. https://github.com/owner/repo/pull/570)."},
+                "number": {"type": "integer", "minimum": 1, "description": "PR number when no full URL is passed."},
+                "repo": {"type": "string", "description": "Optional owner/repo slug (e.g. bitemyapp/sekka)."},
+                "state": {"type": "string", "enum": ["open", "draft", "merged", "closed"], "description": "Optional PR state (defaults to open)."},
+            }),
+            &[],
+        ));
+        t.push(function(
+            "link_issue",
+            "Link a tracker issue to this conversation so Tasuke shows it as a clickable badge on the sidebar card. Pass `url` or `number`.",
+            json!({
+                "url": {"type": "string", "description": "Full issue URL (e.g. https://github.com/owner/repo/issues/569)."},
+                "number": {"type": "integer", "minimum": 1, "description": "Issue number when no full URL is passed."},
+                "repo": {"type": "string", "description": "Optional owner/repo slug (e.g. bitemyapp/sekka)."},
+                "state": {"type": "string", "enum": ["open", "closed"], "description": "Optional issue state (defaults to open)."},
+            }),
+            &[],
+        ));
+    }
     t
 }
 
@@ -940,6 +964,30 @@ pub(crate) fn parse(name: &str, arguments: &str, offered: &[String], desktop: &D
             "pr_failed_logs" => {
                 let pr = text_arg(&args, "pr").map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
                 ToolCall::PrFailedLogs { pr }
+            }
+            "link_pull_request" => {
+                let url = text_arg(&args, "url").map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+                let number = args.get("number").and_then(Value::as_u64).filter(|&n| n > 0);
+                let repo = text_arg(&args, "repo").map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+                let state = text_arg(&args, "state")
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| matches!(s.as_str(), "open" | "draft" | "merged" | "closed"));
+                if url.is_none() && number.is_none() {
+                    return Err("link_pull_request requires `url` or `number`".into());
+                }
+                ToolCall::LinkPullRequest { url, number, repo, state }
+            }
+            "link_issue" => {
+                let url = text_arg(&args, "url").map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+                let number = args.get("number").and_then(Value::as_u64).filter(|&n| n > 0);
+                let repo = text_arg(&args, "repo").map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+                let state = text_arg(&args, "state")
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| matches!(s.as_str(), "open" | "closed"));
+                if url.is_none() && number.is_none() {
+                    return Err("link_issue requires `url` or `number`".into());
+                }
+                ToolCall::LinkIssue { url, number, repo, state }
             }
             "delegate_task" => {
                 let target = need_non_empty("target")?.trim().to_owned();
@@ -1594,6 +1642,12 @@ pub(crate) fn execute(
                 Ok(report) => Outcome::text(ToolOutput::done(report.format_for_prompt())),
                 Err(e) => Outcome::text(ToolOutput::failed(e)),
             }
+        }
+        ToolCall::LinkPullRequest { url, number, repo, state } => {
+            execute_link_pull_request(o, url.as_deref(), *number, repo.as_deref(), state.as_deref())
+        }
+        ToolCall::LinkIssue { url, number, repo, state } => {
+            execute_link_issue(o, url.as_deref(), *number, repo.as_deref(), state.as_deref())
         }
         ToolCall::DelegateTask { target, task, role, act, effort, isolation, timeout_seconds } => {
             crate::delegate::execute_delegate_task(
@@ -2458,6 +2512,124 @@ fn unified_diff(old: &str, new: &str, path: &Path) -> String {
     similar::TextDiff::from_lines(old, new).unified_diff().context_radius(3).header(&name, &name).to_string()
 }
 
+fn parse_forge_pr_url(raw: &str) -> Option<(Option<String>, u64)> {
+    let rest = raw.strip_prefix("https://").or_else(|| raw.strip_prefix("http://"))?;
+    let (_, path) = rest.split_once('/')?;
+    let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    if segs.len() >= 4 && matches!(segs[2], "pull" | "pulls") {
+        let num = segs[3].split(['#', '?', '/']).next()?.parse::<u64>().ok()?;
+        if num > 0 {
+            return Some((Some(format!("{}/{}", segs[0], segs[1])), num));
+        }
+    }
+    if segs.len() >= 5 && segs[2] == "-" && segs[3] == "merge_requests" {
+        let num = segs[4].split(['#', '?', '/']).next()?.parse::<u64>().ok()?;
+        if num > 0 {
+            return Some((Some(format!("{}/{}", segs[0], segs[1])), num));
+        }
+    }
+    None
+}
+
+fn parse_forge_issue_url(raw: &str) -> Option<(Option<String>, u64)> {
+    let rest = raw.strip_prefix("https://").or_else(|| raw.strip_prefix("http://"))?;
+    let (_, path) = rest.split_once('/')?;
+    let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    if segs.len() >= 4 && segs[2] == "issues" {
+        let num = segs[3].split(['#', '?', '/']).next()?.parse::<u64>().ok()?;
+        if num > 0 {
+            return Some((Some(format!("{}/{}", segs[0], segs[1])), num));
+        }
+    }
+    if segs.len() >= 5 && segs[2] == "-" && segs[3] == "issues" {
+        let num = segs[4].split(['#', '?', '/']).next()?.parse::<u64>().ok()?;
+        if num > 0 {
+            return Some((Some(format!("{}/{}", segs[0], segs[1])), num));
+        }
+    }
+    None
+}
+
+fn execute_link_pull_request(
+    o: &Options,
+    url: Option<&str>,
+    number: Option<u64>,
+    repo: Option<&str>,
+    state: Option<&str>,
+) -> Outcome {
+    let Some(sid) = o.session.as_ref() else {
+        return Outcome::text(ToolOutput::failed("No active session to link a PR to."));
+    };
+    let parsed = url.and_then(parse_forge_pr_url);
+    if url.is_some() && parsed.is_none() && number.is_none() {
+        return Outcome::text(ToolOutput::failed(
+            "Could not parse a pull/merge request number from that URL. Pass a valid PR URL or `number`.",
+        ));
+    }
+    let Some(num) = number.or_else(|| parsed.as_ref().map(|(_, n)| *n)).filter(|&n| n > 0) else {
+        return Outcome::text(ToolOutput::failed("Pass a valid PR `url` or positive `number`."));
+    };
+    let clean_url = url.filter(|u| u.starts_with("https://") || u.starts_with("http://")).map(str::to_owned);
+    let clean_repo = repo
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| parsed.and_then(|(r, _)| r));
+    let linked = crate::session::LinkedPr {
+        number: num,
+        url: clean_url.clone(),
+        repo: clean_repo,
+        state: state.map(str::to_owned),
+    };
+    match crate::session::Session::load(&o.data_dir, sid).and_then(|mut s| s.set_linked_pr(Some(linked))) {
+        Ok(()) => Outcome::text(ToolOutput::done(match clean_url {
+            Some(u) => format!("Linked PR #{num} ({u}) to this conversation."),
+            None => format!("Linked PR #{num} to this conversation."),
+        })),
+        Err(e) => Outcome::text(ToolOutput::failed(format!("Could not persist linked PR: {e}"))),
+    }
+}
+
+fn execute_link_issue(
+    o: &Options,
+    url: Option<&str>,
+    number: Option<u64>,
+    repo: Option<&str>,
+    state: Option<&str>,
+) -> Outcome {
+    let Some(sid) = o.session.as_ref() else {
+        return Outcome::text(ToolOutput::failed("No active session to link an issue to."));
+    };
+    let parsed = url.and_then(parse_forge_issue_url);
+    if url.is_some() && parsed.is_none() && number.is_none() {
+        return Outcome::text(ToolOutput::failed(
+            "Could not parse an issue number from that URL. Pass a valid issue URL or `number`.",
+        ));
+    }
+    let Some(num) = number.or_else(|| parsed.as_ref().map(|(_, n)| *n)).filter(|&n| n > 0) else {
+        return Outcome::text(ToolOutput::failed("Pass a valid issue `url` or positive `number`."));
+    };
+    let clean_url = url.filter(|u| u.starts_with("https://") || u.starts_with("http://")).map(str::to_owned);
+    let clean_repo = repo
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| parsed.and_then(|(r, _)| r));
+    let linked = crate::session::LinkedIssue {
+        number: num,
+        url: clean_url.clone(),
+        repo: clean_repo,
+        state: state.map(str::to_owned),
+    };
+    match crate::session::Session::load(&o.data_dir, sid).and_then(|mut s| s.set_linked_issue(Some(linked))) {
+        Ok(()) => Outcome::text(ToolOutput::done(match clean_url {
+            Some(u) => format!("Linked issue #{num} ({u}) to this conversation."),
+            None => format!("Linked issue #{num} to this conversation."),
+        })),
+        Err(e) => Outcome::text(ToolOutput::failed(format!("Could not persist linked issue: {e}"))),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3097,5 +3269,68 @@ mod tests {
             .filter_map(|v| v.pointer("/function/name").and_then(Value::as_str).map(str::to_owned))
             .collect();
         assert!(offered.contains(&"machine_telemetry".to_owned()), "{offered:?}");
+    }
+    #[test]
+    #[test]
+    fn link_pull_request_and_link_issue_tools_parse_approve_and_persist() {
+        let dir = crate::options::DataDir::new(std::env::temp_dir().join(format!(
+            "tasuke-tools-links-{}",
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        )));
+        let session = crate::session::Session::create(&dir).unwrap();
+        let mut o = opts();
+        o.data_dir = dir.clone();
+        o.session = Some(session.id().clone());
+
+        let offered: Vec<String> = schemas(&o, (1920, 1080))
+            .iter()
+            .filter_map(|v| v.pointer("/function/name").and_then(Value::as_str).map(str::to_owned))
+            .collect();
+        assert!(offered.contains(&"link_pull_request".to_owned()), "{offered:?}");
+        assert!(offered.contains(&"link_issue".to_owned()), "{offered:?}");
+        assert!(crate::mcp_bridge::BRIDGED_TOOL_NAMES.contains(&"link_pull_request"));
+        assert!(crate::mcp_bridge::BRIDGED_TOOL_NAMES.contains(&"link_issue"));
+
+        let cancel = AtomicBool::new(false);
+        let mut desktop = crate::desktop::Desktop::new(&o, &cancel, dir.path().join("shots"));
+
+        let pr_call = parse(
+            "link_pull_request",
+            r#"{"url":"https://github.com/bitemyapp/sekka/pull/570"}"#,
+            &offered,
+            &desktop,
+        );
+        assert_eq!(approval(&pr_call, &o, false), Approval::None);
+        let pr_out = execute(&pr_call, &o, &mut desktop, &cancel, false);
+        assert_eq!(pr_out.output.status, crate::event::ToolStatus::Done, "{:?}", pr_out.output);
+
+        let issue_call = parse(
+            "link_issue",
+            r#"{"url":"https://github.com/bitemyapp/sekka/issues/569","state":"open"}"#,
+            &offered,
+            &desktop,
+        );
+        assert_eq!(approval(&issue_call, &o, false), Approval::None);
+        let issue_out = execute(&issue_call, &o, &mut desktop, &cancel, false);
+        assert_eq!(issue_out.output.status, crate::event::ToolStatus::Done, "{:?}", issue_out.output);
+
+        let reloaded = crate::session::Session::load(&dir, session.id()).unwrap();
+        let linked_pr = reloaded.linked_pr().expect("persisted PR");
+        assert_eq!(linked_pr.number, 570);
+        assert_eq!(linked_pr.repo.as_deref(), Some("bitemyapp/sekka"));
+        assert_eq!(linked_pr.url.as_deref(), Some("https://github.com/bitemyapp/sekka/pull/570"));
+
+        let linked_issue = reloaded.linked_issue().expect("persisted issue");
+        assert_eq!(linked_issue.number, 569);
+        assert_eq!(linked_issue.repo.as_deref(), Some("bitemyapp/sekka"));
+        assert_eq!(linked_issue.url.as_deref(), Some("https://github.com/bitemyapp/sekka/issues/569"));
+        assert_eq!(linked_issue.state.as_deref(), Some("open"));
+
+        // Invalid PR URL without number fails cleanly.
+        let bad = parse("link_pull_request", r#"{"url":"https://example.com/not-a-pr"}"#, &offered, &desktop);
+        let bad_out = execute(&bad, &o, &mut desktop, &cancel, false);
+        assert_eq!(bad_out.output.status, crate::event::ToolStatus::Failed);
+
+        std::fs::remove_dir_all(dir.path()).unwrap();
     }
 }

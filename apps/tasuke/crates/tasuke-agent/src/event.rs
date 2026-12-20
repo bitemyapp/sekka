@@ -422,6 +422,28 @@ pub enum ToolCall {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pr: Option<String>,
     },
+    /// Link a pull / merge request to the current session so Tasuke shows it as a clickable badge.
+    LinkPullRequest {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        url: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        number: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        repo: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        state: Option<String>,
+    },
+    /// Link a tracker issue to the current session so Tasuke shows it as a clickable badge.
+    LinkIssue {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        url: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        number: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        repo: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        state: Option<String>,
+    },
     /// A call that can't run as written: an unknown tool, or arguments that
     /// don't fit its schema. The model is told why.
     Invalid {
@@ -483,6 +505,8 @@ impl ToolCall {
             ToolCall::ListAgents => "list_agents",
             ToolCall::DelegateTask { .. } => "delegate_task",
             ToolCall::PrFailedLogs { .. } => "pr_failed_logs",
+            ToolCall::LinkPullRequest { .. } => "link_pull_request",
+            ToolCall::LinkIssue { .. } => "link_issue",
             ToolCall::Invalid { name, .. } => name,
         }
     }
@@ -579,6 +603,16 @@ impl ToolCall {
             }
             ToolCall::PrFailedLogs { pr: Some(p) } => format!("Fetch failing CI logs for PR {}", first_line(p)),
             ToolCall::PrFailedLogs { pr: None } => "Fetch failing CI logs for current branch PR".into(),
+            ToolCall::LinkPullRequest { url, number, .. } => match (number, url.as_deref()) {
+                (Some(n), _) => format!("Link PR #{n}"),
+                (None, Some(u)) => format!("Link PR {}", first_line(u)),
+                (None, None) => "Link PR".into(),
+            },
+            ToolCall::LinkIssue { url, number, .. } => match (number, url.as_deref()) {
+                (Some(n), _) => format!("Link issue #{n}"),
+                (None, Some(u)) => format!("Link issue {}", first_line(u)),
+                (None, None) => "Link issue".into(),
+            },
             ToolCall::Invalid { name, .. } => format!("{name} (not understood)"),
         }
     }

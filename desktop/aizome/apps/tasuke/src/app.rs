@@ -383,6 +383,8 @@ pub struct Conversation {
     pub remote: Option<RemoteConv>,
     /// Pull / merge request linked to or detected for this conversation.
     pub pr: Option<PrInfo>,
+    /// Tracker issue linked to this conversation (e.g. from Issues pane or `link_issue`).
+    pub issue: Option<IssueInfo>,
     #[cfg(feature = "live")]
     pub session: Option<tasuke_agent::Session>,
 }
@@ -461,6 +463,7 @@ impl Conversation {
             local_daemon_turn: false,
             remote: None,
             pr: None,
+            issue: None,
             #[cfg(feature = "live")]
             session: None,
         }
@@ -494,13 +497,36 @@ impl Conversation {
 
     /// Scan this conversation's transcript (newest first) for a forge PR URL
     /// (`.../pull/<n>`, `.../pulls/<n>`, or `.../-/merge_requests/<n>`).
-    pub fn detected_pr_ref(&self) -> Option<(Option<String>, u64)> {
+    pub fn detected_pr_link(&self) -> Option<DetectedForgeRef> {
         use crate::transcript::Body;
         for item in self.transcript.items.iter().rev() {
             let candidate = match &item.body {
-                Body::Answer(a) => find_pr_url(&a.text),
-                Body::User { text, .. } => find_pr_url(text),
-                Body::Tool(t) => t.output.as_ref().and_then(|o| find_pr_url(&o.text)),
+                Body::Answer(a) => find_pr_link(&a.text),
+                Body::User { text, .. } => find_pr_link(text),
+                Body::Tool(t) => t.output.as_ref().and_then(|o| find_pr_link(&o.text)),
+                _ => None,
+            };
+            if candidate.is_some() {
+                return candidate;
+            }
+        }
+        None
+    }
+
+    /// Scan this conversation's transcript (newest first) for a forge PR `(repo, number)`.
+    pub fn detected_pr_ref(&self) -> Option<(Option<String>, u64)> {
+        self.detected_pr_link().map(|r| (r.repo, r.number))
+    }
+
+    /// Scan this conversation's transcript (newest first) for a forge issue URL
+    /// (`.../issues/<n>` or `.../-/issues/<n>`).
+    pub fn detected_issue_link(&self) -> Option<DetectedForgeRef> {
+        use crate::transcript::Body;
+        for item in self.transcript.items.iter().rev() {
+            let candidate = match &item.body {
+                Body::Answer(a) => find_issue_link(&a.text),
+                Body::User { text, .. } => find_issue_link(text),
+                Body::Tool(t) => t.output.as_ref().and_then(|o| find_issue_link(&o.text)),
                 _ => None,
             };
             if candidate.is_some() {
@@ -514,29 +540,62 @@ impl Conversation {
     /// else a PR URL referenced in its transcript, else the project's branch PR.
     pub fn effective_pr<'a>(&'a self, project: Option<&'a ProjectItem>) -> Option<PrInfo> {
         if let Some(pr) = &self.pr {
-            return Some(pr.clone());
+            let mut out = pr.clone();
+            if out.url.is_none()
+                && let Some(link) = self.detected_pr_link()
+                && link.number == out.number
+            {
+                out.url = Some(link.url);
+            }
+            return Some(out);
         }
-        if let Some((_, number)) = self.detected_pr_ref() {
-            return Some(PrInfo { number, state: PrState::Open });
+        if let Some(link) = self.detected_pr_link() {
+            return Some(PrInfo { number: link.number, state: PrState::Open, url: Some(link.url) });
         }
         project.and_then(|p| p.paths.first()).and_then(|root| root.git_pr.clone())
     }
 }
 
-/// Extract `(Some("owner/repo"), number)` from a GitHub / Codeberg / GitLab PR URL in `text`.
-pub(crate) fn find_pr_url(text: &str) -> Option<(Option<String>, u64)> {
-    let mut best = None;
+/// A forge PR or issue URL extracted from transcript text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DetectedForgeRef {
+    pub repo: Option<String>,
+    pub number: u64,
+    pub url: String,
+}
+
+fn scan_https_urls<'a>(text: &'a str) -> impl Iterator<Item = &'a str> {
     let mut rest = text;
-    while let Some(idx) = rest.find("https://") {
-        let after_scheme = &rest[idx + "https://".len()..];
-        let end = after_scheme
+    std::iter::from_fn(move || {
+        let idx = rest.find("https://")?;
+        let candidate = &rest[idx..];
+        let end = candidate
             .find(|c: char| c.is_whitespace() || matches!(c, ')' | ']' | '>' | '"' | '\'' | '`'))
-            .unwrap_or(after_scheme.len());
-        let url = &after_scheme[..end];
-        if let Some(parsed) = parse_pr_url_path(url) {
-            best = Some(parsed);
+            .unwrap_or(candidate.len());
+        let raw = &candidate[..end];
+        rest = &candidate[end..];
+        Some(raw.trim_end_matches(|c: char| matches!(c, '.' | ',' | ';' | ':' | '!' | '?')))
+    })
+}
+
+/// Extract a GitHub / Codeberg / GitLab PR URL from `text` (last match wins).
+pub(crate) fn find_pr_link(text: &str) -> Option<DetectedForgeRef> {
+    let mut best = None;
+    for url in scan_https_urls(text) {
+        if let Some((repo, number)) = parse_pr_url_path(&url["https://".len()..]) {
+            best = Some(DetectedForgeRef { repo, number, url: url.to_owned() });
         }
-        rest = &after_scheme[end..];
+    }
+    best
+}
+
+/// Extract a GitHub / Codeberg / GitLab issue URL from `text` (last match wins).
+pub(crate) fn find_issue_link(text: &str) -> Option<DetectedForgeRef> {
+    let mut best = None;
+    for url in scan_https_urls(text) {
+        if let Some((repo, number)) = parse_issue_url_path(&url["https://".len()..]) {
+            best = Some(DetectedForgeRef { repo, number, url: url.to_owned() });
+        }
     }
     best
 }
@@ -547,18 +606,56 @@ fn parse_pr_url_path(host_and_path: &str) -> Option<(Option<String>, u64)> {
     // GitHub / Forgejo / Codeberg: owner/repo/pull(s)/<num>
     if segs.len() >= 4 && matches!(segs[2], "pull" | "pulls") {
         let num_str = segs[3].split(['#', '?', '/']).next()?;
-        if let Ok(num) = num_str.parse::<u64>() {
+        if let Ok(num) = num_str.parse::<u64>()
+            && num > 0
+        {
             return Some((Some(format!("{}/{}", segs[0], segs[1])), num));
         }
     }
     // GitLab: owner/repo/-/merge_requests/<num>
     if segs.len() >= 5 && segs[2] == "-" && segs[3] == "merge_requests" {
         let num_str = segs[4].split(['#', '?', '/']).next()?;
-        if let Ok(num) = num_str.parse::<u64>() {
+        if let Ok(num) = num_str.parse::<u64>()
+            && num > 0
+        {
             return Some((Some(format!("{}/{}", segs[0], segs[1])), num));
         }
     }
     None
+}
+
+fn parse_issue_url_path(host_and_path: &str) -> Option<(Option<String>, u64)> {
+    let (_, path) = host_and_path.split_once('/')?;
+    let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    // GitHub / Forgejo / Codeberg: owner/repo/issues/<num>
+    if segs.len() >= 4 && segs[2] == "issues" {
+        let num_str = segs[3].split(['#', '?', '/']).next()?;
+        if let Ok(num) = num_str.parse::<u64>()
+            && num > 0
+        {
+            return Some((Some(format!("{}/{}", segs[0], segs[1])), num));
+        }
+    }
+    // GitLab: owner/repo/-/issues/<num>
+    if segs.len() >= 5 && segs[2] == "-" && segs[3] == "issues" {
+        let num_str = segs[4].split(['#', '?', '/']).next()?;
+        if let Ok(num) = num_str.parse::<u64>()
+            && num > 0
+        {
+            return Some((Some(format!("{}/{}", segs[0], segs[1])), num));
+        }
+    }
+    None
+}
+
+fn is_owner_repo_slug(slug: &str) -> bool {
+    let trimmed = slug.trim();
+    let Some((owner, repo)) = trimmed.split_once('/') else { return false };
+    !owner.is_empty()
+        && !repo.is_empty()
+        && !repo.contains('/')
+        && !trimmed.contains("://")
+        && !trimmed.chars().any(char::is_whitespace)
 }
 
 /// The model the assistant uses, as the composer's chip shows it.
@@ -925,6 +1022,22 @@ pub enum PrState {
 pub struct PrInfo {
     pub number: u64,
     pub state: PrState,
+    pub url: Option<String>,
+}
+
+impl PrInfo {
+    pub fn new(number: u64, state: PrState) -> Self {
+        Self { number, state, url: None }
+    }
+}
+
+/// Compact issue badge metadata shown on a sidebar session card.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IssueInfo {
+    pub number: u64,
+    pub state: crate::issues::IssueState,
+    pub url: Option<String>,
+    pub repo: Option<String>,
 }
 
 /// One workspace/repository path belonging to a Project.
@@ -2887,6 +3000,191 @@ impl Tasuke {
         self.projects.iter().find(|p| p.id == id).map(|p| p.name.as_str()).unwrap_or(id)
     }
 
+    /// Resolve a browser URL for a conversation's pull request badge: explicit
+    /// `pr.url`, else matching `GitPrDetail.url` from the project's Git rail
+    /// snapshot, else `https://github.com/{slug}/pull/{number}` when the project
+    /// has an `owner/repo` slug.
+    pub fn resolve_pr_url(&self, pr: &PrInfo, project: Option<&ProjectItem>) -> Option<String> {
+        if let Some(url) = pr.url.as_deref().map(str::trim).filter(|u| !u.is_empty()) {
+            return Some(url.to_owned());
+        }
+        if let Some(p) = project {
+            if let Some(url) = self
+                .git_rail
+                .repo_for_project(p)
+                .and_then(|snap| snap.prs.values().find(|d| d.number == pr.number))
+                .and_then(|d| d.url.as_deref())
+                .map(str::trim)
+                .filter(|u| !u.is_empty())
+            {
+                return Some(url.to_owned());
+            }
+            if let Some(slug) = p
+                .paths
+                .iter()
+                .find_map(|r| r.git_repo.as_deref())
+                .filter(|s| is_owner_repo_slug(s))
+            {
+                return Some(format!("https://github.com/{slug}/pull/{}", pr.number));
+            }
+        }
+        None
+    }
+
+    /// Action triggered when clicking a sidebar PR badge: open the PR URL in
+    /// the browser, or fall back to Git Activity for the thread's project.
+    pub fn pr_click_action(&self, c: &Conversation, project: Option<&ProjectItem>, pr: &PrInfo) -> Option<Msg> {
+        if let Some(url) = self.resolve_pr_url(pr, project) {
+            return Some(Msg::OpenLink(url));
+        }
+        project.map(|p| Msg::GitActivityOpen { project: Some(p.id.clone()) }).or_else(|| {
+            c.project
+                .as_deref()
+                .filter(|pid| self.has_project(pid))
+                .map(|pid| Msg::GitActivityOpen { project: Some(pid.to_owned()) })
+        })
+    }
+
+    /// Effective issue badge for a sidebar conversation:
+    /// 1. Explicit `c.issue` (started from Issues pane or linked via `link_issue`),
+    /// 2. An issue URL referenced in its transcript,
+    /// 3. An issue linked to the conversation's PR (`closingIssuesReferences` / head branch),
+    /// 4. An explicit `#N` / `issue-N` / `gh-N` marker in the conversation title.
+    pub fn effective_issue(
+        &self,
+        c: &Conversation,
+        project: Option<&ProjectItem>,
+        pr: Option<&PrInfo>,
+    ) -> Option<IssueInfo> {
+        use crate::issues::{IssueState, extract_issue_numbers};
+
+        let repo_issues = project.and_then(|p| self.issues.repo_for_project(p));
+        let repo_snap = project.and_then(|p| self.git_rail.repo_for_project(p));
+        let project_slug = repo_issues
+            .and_then(|r| r.repo_slug.as_deref())
+            .or_else(|| repo_snap.and_then(|s| s.repo_slug.as_deref()))
+            .or_else(|| project.and_then(|p| p.paths.first()).and_then(|r| r.git_repo.as_deref()));
+        let pr_num = pr.map(|p| p.number);
+
+        let mut candidate = if let Some(issue) = &c.issue {
+            Some(issue.clone())
+        } else if let Some(link) = c.detected_issue_link() {
+            Some(IssueInfo {
+                number: link.number,
+                state: IssueState::Open,
+                url: Some(link.url),
+                repo: link.repo,
+            })
+        } else if let (Some(pr_info), Some(snap)) = (pr, repo_snap) {
+            snap.prs
+                .values()
+                .find(|d| d.number == pr_info.number)
+                .and_then(|d| d.linked_issues.iter().copied().find(|&n| n != pr_info.number))
+                .map(|number| IssueInfo {
+                    number,
+                    state: IssueState::Open,
+                    url: None,
+                    repo: snap.repo_slug.clone().or_else(|| project_slug.map(str::to_owned)),
+                })
+        } else {
+            None
+        };
+
+        if candidate.is_none() {
+            let from_title = extract_issue_numbers(&c.title);
+            if !from_title.is_empty() {
+                let chosen = if let Some(ri) = repo_issues
+                    && !ri.items.is_empty()
+                {
+                    from_title
+                        .into_iter()
+                        .find(|&n| Some(n) != pr_num && ri.items.iter().any(|item| item.number == n))
+                } else if project.is_some() {
+                    from_title.into_iter().find(|&n| Some(n) != pr_num)
+                } else {
+                    None
+                };
+                if let Some(number) = chosen {
+                    candidate = Some(IssueInfo {
+                        number,
+                        state: IssueState::Open,
+                        url: None,
+                        repo: project_slug.map(str::to_owned),
+                    });
+                }
+            }
+        }
+
+        let mut info = candidate?;
+        let same_repo = match (info.repo.as_deref(), project_slug) {
+            (None, _) | (_, None) => true,
+            (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+        };
+        if same_repo
+            && let Some(ri) = repo_issues
+            && let Some(item) = ri.items.iter().find(|i| i.number == info.number)
+        {
+            info.state = item.state;
+            if info.url.is_none() {
+                info.url = item.url.clone();
+            }
+            if info.repo.is_none() {
+                info.repo = ri.repo_slug.clone().or_else(|| project_slug.map(str::to_owned));
+            }
+        }
+        if info.url.is_none()
+            && let Some(slug) = info.repo.as_deref().filter(|s| is_owner_repo_slug(s))
+        {
+            info.url = Some(format!("https://github.com/{slug}/issues/{}", info.number));
+        }
+        Some(info)
+    }
+
+    /// Action triggered when clicking a sidebar issue badge: open Tasuke's
+    /// Issues pane on that project & issue when it matches a registered project,
+    /// otherwise open the issue URL in the browser.
+    pub fn issue_click_action(
+        &self,
+        _c: &Conversation,
+        project: Option<&ProjectItem>,
+        issue: &IssueInfo,
+    ) -> Option<Msg> {
+        let project_matches = |p: &ProjectItem, repo: &str| {
+            p.paths.iter().any(|r| r.git_repo.as_deref().is_some_and(|s| s.eq_ignore_ascii_case(repo)))
+                || self
+                    .issues
+                    .repo_for_project(p)
+                    .and_then(|ri| ri.repo_slug.as_deref())
+                    .is_some_and(|s| s.eq_ignore_ascii_case(repo))
+                || self
+                    .git_rail
+                    .repo_for_project(p)
+                    .and_then(|snap| snap.repo_slug.as_deref())
+                    .is_some_and(|s| s.eq_ignore_ascii_case(repo))
+        };
+
+        if let Some(p) = project {
+            let repo_ok = match issue.repo.as_deref() {
+                None => true,
+                Some(repo) => {
+                    let has_any_slug = p.paths.iter().any(|r| r.git_repo.is_some())
+                        || self.issues.repo_for_project(p).and_then(|ri| ri.repo_slug.as_ref()).is_some()
+                        || self.git_rail.repo_for_project(p).and_then(|s| s.repo_slug.as_ref()).is_some();
+                    !has_any_slug || project_matches(p, repo)
+                }
+            };
+            if repo_ok {
+                return Some(Msg::IssuesOpen { project: Some(p.id.clone()), number: Some(issue.number) });
+            }
+        }
+        if let Some(repo) = issue.repo.as_deref()
+            && let Some(matched) = self.projects.iter().find(|p| project_matches(p, repo))
+        {
+            return Some(Msg::IssuesOpen { project: Some(matched.id.clone()), number: Some(issue.number) });
+        }
+        issue.url.clone().map(Msg::OpenLink)
+    }
+
     pub fn has_project(&self, id: &str) -> bool {
         self.projects.iter().any(|p| p.id == id)
     }
@@ -3408,6 +3706,10 @@ impl Tasuke {
         if finish_git_refresh {
             #[cfg(feature = "live")]
             self.spawn_git_repo_refresh(true, cx);
+        }
+        if finished {
+            #[cfg(feature = "live")]
+            crate::live::sync_session_links(self, id);
         }
         self.want_thumbs(cx);
     }
@@ -4913,12 +5215,26 @@ impl Tasuke {
                     if let Some(p) = self.projects.iter_mut().find(|p| p.id == pid)
                         && let Some(first) = p.paths.first_mut()
                     {
-                        first.git_pr = Some(pr);
+                        let mut next = pr;
+                        if next.url.is_none()
+                            && let Some(prev) = &first.git_pr
+                            && prev.number == next.number
+                        {
+                            next.url = prev.url.clone();
+                        }
+                        first.git_pr = Some(next);
                     }
                 }
                 for (cid, pr) in conv_prs {
                     if let Some(c) = self.conversation_mut(cid) {
-                        c.pr = Some(pr);
+                        let mut next = pr;
+                        if next.url.is_none()
+                            && let Some(prev) = &c.pr
+                            && prev.number == next.number
+                        {
+                            next.url = prev.url.clone();
+                        }
+                        c.pr = Some(next);
                     }
                 }
             }
@@ -5064,7 +5380,21 @@ impl Tasuke {
                 if let Page::Conversation(cid) = self.page
                     && let Some(c) = self.conversation_mut(cid)
                 {
-                    c.pr = Some(PrInfo { number: req.pr_number, state: req.pr_state });
+                    c.pr = Some(PrInfo { number: req.pr_number, state: req.pr_state, url: req.pr_url.clone() });
+                    #[cfg(feature = "live")]
+                    if let Some(session) = c.session.as_mut() {
+                        let _ = session.set_linked_pr(Some(tasuke_agent::LinkedPr {
+                            number: req.pr_number,
+                            url: req.pr_url.clone(),
+                            repo: None,
+                            state: Some(match req.pr_state {
+                                PrState::Open => "open",
+                                PrState::Merged => "merged",
+                                PrState::Draft => "draft",
+                                PrState::Closed => "closed",
+                            }.to_owned()),
+                        }));
+                    }
                     c.draft.perform(EditorAction::Insert(draft));
                 }
             }
@@ -5146,6 +5476,24 @@ impl Tasuke {
                 if let Page::Conversation(cid) = self.page
                     && let Some(c) = self.conversation_mut(cid)
                 {
+                    c.issue = Some(IssueInfo {
+                        number: issue.number,
+                        state: issue.state,
+                        url: issue.url.clone(),
+                        repo: slug.clone(),
+                    });
+                    #[cfg(feature = "live")]
+                    if let Some(session) = c.session.as_mut() {
+                        let _ = session.set_linked_issue(Some(tasuke_agent::LinkedIssue {
+                            number: issue.number,
+                            url: issue.url.clone(),
+                            repo: slug.clone(),
+                            state: Some(match issue.state {
+                                crate::issues::IssueState::Open => "open",
+                                crate::issues::IssueState::Closed => "closed",
+                            }.to_owned()),
+                        }));
+                    }
                     c.draft.perform(EditorAction::Insert(draft));
                 }
             }
@@ -5212,12 +5560,26 @@ impl Tasuke {
                     if let Some(p) = self.projects.iter_mut().find(|p| p.id == pid)
                         && let Some(first) = p.paths.first_mut()
                     {
-                        first.git_pr = Some(pr);
+                        let mut next = pr;
+                        if next.url.is_none()
+                            && let Some(prev) = &first.git_pr
+                            && prev.number == next.number
+                        {
+                            next.url = prev.url.clone();
+                        }
+                        first.git_pr = Some(next);
                     }
                 }
                 for (cid, pr) in conv_prs {
                     if let Some(c) = self.conversation_mut(cid) {
-                        c.pr = Some(pr);
+                        let mut next = pr;
+                        if next.url.is_none()
+                            && let Some(prev) = &c.pr
+                            && prev.number == next.number
+                        {
+                            next.url = prev.url.clone();
+                        }
+                        c.pr = Some(next);
                     }
                 }
             }

@@ -5,6 +5,7 @@ use std::path::Path;
 
 use aizome_kit::element::MsgFn;
 use aizome_kit::hash::PaintHasher;
+use aizome_kit::layout::{Constraints, Point, Rect, Size};
 use aizome_kit::prelude::*;
 use aizome_kit::sidestep_ui::kurbo::RoundedRect;
 use aizome_kit::sidestep_ui::PointerButton;
@@ -13,6 +14,7 @@ use aizome_kit::widgets::layout::{column as column_of, row as row_of, stack as s
 use aizome_kit::{column, row};
 
 use crate::app::{ConvId, Conversation, MachineEntry, Msg, Page, PrState, ProjectItem, Tasuke};
+use crate::issues::IssueState;
 
 /// Whether a conversation matches every search word (title, project, repo, or user turns).
 fn matches(app: &Tasuke, c: &Conversation, words: &str) -> bool {
@@ -412,8 +414,11 @@ fn thread(app: &Tasuke, c: &Conversation, project: Option<&ProjectItem>, selecte
         row2.push(icon(Icon::Dot).size(14.0).role(accent).into());
     }
 
-    // Row 3: Machine badge on left + Git PR/branch + provider brand mark on right.
+    // Row 3: Machine badge on left + clickable Git PR/issue (or branch) + provider brand mark on right.
     let pr = c.effective_pr(project);
+    let issue = app.effective_issue(c, project, pr.as_ref());
+    let pr_action = pr.as_ref().and_then(|p| app.pr_click_action(c, project, p));
+    let issue_action = issue.as_ref().and_then(|i| app.issue_click_action(c, project, i));
     let branch = (!c.is_remote())
         .then(|| project.and_then(|p| p.paths.first()).and_then(|r| r.git_branch.as_deref()))
         .flatten();
@@ -435,7 +440,17 @@ fn thread(app: &Tasuke, c: &Conversation, project: Option<&ProjectItem>, selecte
             PrState::Closed => "closed",
         };
         tip_parts.push(format!("PR #{} ({state})", pr.number));
-    } else if let Some(br) = branch {
+    }
+    if let Some(issue) = &issue {
+        let state = match issue.state {
+            IssueState::Open => "open",
+            IssueState::Closed => "closed",
+        };
+        tip_parts.push(format!("Issue #{} ({state})", issue.number));
+    }
+    if pr.is_none() && issue.is_none()
+        && let Some(br) = branch
+    {
         tip_parts.push(br.to_owned());
     }
     if let Some(choice) = model_choice {
@@ -462,22 +477,49 @@ fn thread(app: &Tasuke, c: &Conversation, project: Option<&ProjectItem>, selecte
     .into();
 
     let mut row3_right: Vec<Element<Msg>> = Vec::new();
-    if let Some(pr) = pr {
-        let (glyph, pr_role) = match pr.state {
-            PrState::Open => (Icon::GitPullRequest, if selected { Role::OnSelection } else { Role::Success }),
-            PrState::Merged => (Icon::GitMerge, if selected { Role::OnSelection } else { Role::Violet }),
-            PrState::Draft | PrState::Closed => (Icon::GitPullRequest, quiet),
+    if let Some(pr) = &pr {
+        let (glyph, pr_role, state_label) = match pr.state {
+            PrState::Open => (Icon::GitPullRequest, if selected { Role::OnSelection } else { Role::Success }, "open"),
+            PrState::Merged => (Icon::GitMerge, if selected { Role::OnSelection } else { Role::Violet }, "merged"),
+            PrState::Draft => (Icon::GitPullRequest, quiet, "draft"),
+            PrState::Closed => (Icon::GitPullRequest, quiet, "closed"),
         };
-        row3_right.push(
-            row![
-                icon(glyph).size(11.0).role(pr_role),
-                text(pr.number.to_string()).mono().size(10.5).weight(550.0).role(pr_role),
-            ]
-            .align(Align::Center)
-            .spacing(3.0)
-            .into(),
-        );
-    } else if let Some(br) = branch {
+        let badge_row: Element<Msg> = row![
+            icon(glyph).size(11.0).role(pr_role),
+            text(pr.number.to_string()).mono().size(10.5).weight(550.0).role(pr_role),
+        ]
+        .align(Align::Center)
+        .spacing(3.0)
+        .into();
+        if let Some(msg) = pr_action.clone() {
+            let label = format!("Open PR #{} ({state_label})", pr.number);
+            row3_right.push(link_badge(badge_row, msg, label, selected, format!("thread-pr-{}", c.id.0)));
+        } else {
+            row3_right.push(badge_row);
+        }
+    }
+    if let Some(issue) = &issue {
+        let (glyph, issue_role, state_label) = match issue.state {
+            IssueState::Open => (Icon::CircleDot, if selected { Role::OnSelection } else { Role::Success }, "open"),
+            IssueState::Closed => (Icon::CircleCheck, if selected { Role::OnSelection } else { Role::Violet }, "closed"),
+        };
+        let badge_row: Element<Msg> = row![
+            icon(glyph).size(11.0).role(issue_role),
+            text(issue.number.to_string()).mono().size(10.5).weight(550.0).role(issue_role),
+        ]
+        .align(Align::Center)
+        .spacing(3.0)
+        .into();
+        if let Some(msg) = issue_action.clone() {
+            let label = format!("Open issue #{} ({state_label})", issue.number);
+            row3_right.push(link_badge(badge_row, msg, label, selected, format!("thread-issue-{}", c.id.0)));
+        } else {
+            row3_right.push(badge_row);
+        }
+    }
+    if pr.is_none() && issue.is_none()
+        && let Some(br) = branch
+    {
         let short_br = super::conversation::compact_name(br, 14);
         row3_right.push(
             row![icon(Icon::GitBranch).size(11.0).role(quiet), text(short_br).mono().size(10.5).role(quiet)]
@@ -512,6 +554,16 @@ fn thread(app: &Tasuke, c: &Conversation, project: Option<&ProjectItem>, selecte
         item.into()
     } else {
         let mut menu = Menu::new("Conversation");
+        let has_link_menu = (pr.is_some() && pr_action.is_some()) || (issue.is_some() && issue_action.is_some());
+        if let (Some(pr), Some(msg)) = (&pr, pr_action) {
+            menu = menu.item(MenuItem::new(format!("Open PR #{}", pr.number), msg));
+        }
+        if let (Some(issue), Some(msg)) = (&issue, issue_action) {
+            menu = menu.item(MenuItem::new(format!("Open issue #{}", issue.number), msg));
+        }
+        if has_link_menu {
+            menu = menu.separator();
+        }
         if c.pinned {
             menu = menu.item(MenuItem::new("Unpin", Msg::SetPinned(c.id, false)));
         } else if !c.completed {
@@ -527,6 +579,117 @@ fn thread(app: &Tasuke, c: &Conversation, project: Option<&ProjectItem>, selecte
             .item(MenuItem::new("Rename…", Msg::Rename(c.id)))
             .item(MenuItem::new("Regenerate title", Msg::RegenerateTitle(c.id)));
         context_menu(item, menu).width(Fill).into()
+    }
+}
+
+struct LinkBadge {
+    message: MsgFn,
+    label: String,
+    selected: bool,
+}
+
+fn link_badge(body: Element<Msg>, msg: Msg, label: String, selected: bool, id: String) -> Element<Msg> {
+    let widget = LinkBadge { message: MsgFn::new(msg), label: label.clone(), selected };
+    tooltip(Element::new(widget, vec![body]).id(id), label)
+}
+
+impl LinkBadge {
+    fn face(&self, size: Size) -> Rect {
+        Rect::new(-3.5, -1.5, size.width + 3.5, size.height + 1.5)
+    }
+}
+
+impl Widget for LinkBadge {
+    fn name(&self) -> &'static str {
+        "sidebar-link-badge"
+    }
+
+    fn layout(&mut self, cx: &mut LayoutCx, bc: Constraints) -> Size {
+        let s = cx.layout_child(0, bc);
+        cx.place_child(0, Point::ZERO);
+        bc.constrain(s)
+    }
+
+    fn overflow(&self) -> f64 {
+        4.0
+    }
+
+    fn hit(&self) -> bool {
+        true
+    }
+
+    fn cursor(&self) -> Option<Cursor> {
+        Some(Cursor::Pointer)
+    }
+
+    fn focusable(&self) -> Focusable {
+        Focusable::Tab
+    }
+
+    fn focus_ring(&self) -> FocusRing {
+        FocusRing::Never
+    }
+
+    fn paint(&self, cx: &mut PaintCx) {
+        let t = cx.theme();
+        let pill = RoundedRect::from_rect(self.face(cx.size()), 3.0);
+        if cx.is_pressed() {
+            let fill = if self.selected {
+                t.role(Role::OnSelection).with_alpha(0.28)
+            } else {
+                t.selection().with_alpha(0.24)
+            };
+            cx.canvas.fill(&pill, fill);
+        } else if cx.is_hovered() {
+            let fill = if self.selected {
+                t.role(Role::OnSelection).with_alpha(0.18)
+            } else {
+                t.selection().with_alpha(0.14)
+            };
+            cx.canvas.fill(&pill, fill);
+        }
+    }
+
+    fn paint_over(&self, cx: &mut PaintCx) {
+        if cx.focus_visible() {
+            let ring = if self.selected { cx.theme().role(Role::OnSelection) } else { cx.theme().focus() };
+            draw::border(cx.canvas, self.face(cx.size()), ring, 1.5);
+        }
+    }
+
+    fn hash(&self, h: &mut PaintHasher) {
+        h.add(&self.selected);
+    }
+
+    fn event(&mut self, cx: &mut EventCx, event: &Event) -> Status {
+        match event {
+            Event::PointerDown { button: PointerButton::Left, .. } => {
+                cx.invalidate();
+                Status::Handled
+            }
+            Event::PointerUp { pos, button: PointerButton::Left, .. } => {
+                cx.invalidate();
+                if self.face(cx.size()).contains(*pos) {
+                    cx.emit(&self.message);
+                }
+                Status::Handled
+            }
+            _ => Status::Ignored,
+        }
+    }
+
+    fn activate(&mut self, cx: &mut EventCx) -> bool {
+        cx.emit(&self.message);
+        true
+    }
+
+    fn semantics(&self) -> Option<Semantics> {
+        Some(Semantics {
+            role: SemanticRole::Button,
+            label: Some(self.label.clone()),
+            actions: vec![SemanticAction::Click, SemanticAction::Focus],
+            ..Default::default()
+        })
     }
 }
 

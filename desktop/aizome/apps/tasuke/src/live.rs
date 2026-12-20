@@ -544,6 +544,7 @@ pub fn loaded(t: &mut Tasuke, l: Loaded, cx: &mut Cx<Msg>) {
             c.project = s.project().map(str::to_owned);
             c.completed = s.is_completed();
             c.pinned = s.is_pinned();
+            apply_session_links(c, &s);
             c.transcript = transcript;
             c.daemon_running = running;
             c.session = Some(s);
@@ -683,6 +684,7 @@ fn ensure_session_conv(t: &mut Tasuke, session_id: &agent::SessionId, running: b
         conv.project = session.project().map(str::to_owned);
         conv.completed = session.is_completed();
         conv.pinned = session.is_pinned();
+        apply_session_links(conv, &session);
         conv.sent = sent;
         if running {
             conv.turn_started = Some(transcript.last_user_at().unwrap_or(now));
@@ -692,6 +694,55 @@ fn ensure_session_conv(t: &mut Tasuke, session_id: &agent::SessionId, running: b
         conv.session = Some(session);
     }
     Some(id)
+}
+
+fn parse_linked_pr_state(state: Option<&str>) -> crate::app::PrState {
+    match state.map(|s| s.to_ascii_lowercase()).as_deref() {
+        Some("merged") => crate::app::PrState::Merged,
+        Some("draft") => crate::app::PrState::Draft,
+        Some("closed") => crate::app::PrState::Closed,
+        _ => crate::app::PrState::Open,
+    }
+}
+
+fn parse_linked_issue_state(state: Option<&str>) -> crate::issues::IssueState {
+    match state.map(|s| s.to_ascii_lowercase()).as_deref() {
+        Some("closed") => crate::issues::IssueState::Closed,
+        _ => crate::issues::IssueState::Open,
+    }
+}
+
+fn apply_session_links(c: &mut crate::app::Conversation, session: &agent::Session) {
+    if let Some(pr) = session.linked_pr() {
+        c.pr = Some(crate::app::PrInfo {
+            number: pr.number,
+            state: parse_linked_pr_state(pr.state.as_deref()),
+            url: pr.url.clone(),
+        });
+    }
+    if let Some(issue) = session.linked_issue() {
+        c.issue = Some(crate::app::IssueInfo {
+            number: issue.number,
+            state: parse_linked_issue_state(issue.state.as_deref()),
+            url: issue.url.clone(),
+            repo: issue.repo.clone(),
+        });
+    }
+}
+
+/// Reload persisted PR/issue link records from disk after a turn completes
+/// (covers `link_pull_request` / `link_issue` calls executed locally or via MCP).
+pub fn sync_session_links(t: &mut Tasuke, id: ConvId) {
+    let Backend::Live(env) = &t.backend else { return };
+    let data = env.data.clone();
+    let Some(sid) = t.conversation(id).and_then(|c| c.session.as_ref()).map(|s| s.id().clone()) else {
+        return;
+    };
+    let Ok(session) = agent::Session::load(&data, &sid) else { return };
+    if let Some(c) = t.conversation_mut(id) {
+        apply_session_links(c, &session);
+        c.session = Some(session);
+    }
 }
 
 fn focus_if_blank(t: &mut Tasuke, id: ConvId) {
@@ -837,6 +888,7 @@ pub fn on_daemon_event(t: &mut Tasuke, ev: tasuke_daemon::DaemonEvent, cx: &mut 
                     c.completed = session.is_completed();
                     c.pinned = session.is_pinned();
                     c.sent = c.sent.max(sent);
+                    apply_session_links(c, &session);
                     c.transcript = transcript;
                     c.updated = updated;
                     c.session = Some(session);
@@ -2748,7 +2800,7 @@ pub fn refresh_git_prs_batched(
                     linked_issues.push(n);
                 }
             }
-            let info = PrInfo { number, state };
+            let info = PrInfo { number, state, url: url.clone() };
             by_root_branch.entry((root.clone(), head_branch.to_owned())).or_insert_with(|| info.clone());
             if !slug.is_empty() {
                 by_repo_num.entry((slug.clone(), number)).or_insert(info);
@@ -2780,7 +2832,18 @@ pub fn refresh_git_prs_batched(
         }
         let Ok(out) = Command::new("gh")
             .current_dir(path)
-            .args(["pr", "list", "--head", branch, "--state", "all", "--limit", "1", "--json", "number,state,isDraft"])
+            .args([
+                "pr",
+                "list",
+                "--head",
+                branch,
+                "--state",
+                "all",
+                "--limit",
+                "1",
+                "--json",
+                "number,state,isDraft,url",
+            ])
             .stdin(Stdio::null())
             .stderr(Stdio::null())
             .output()
@@ -2798,7 +2861,8 @@ pub fn refresh_git_prs_batched(
                 first.get("state").and_then(serde_json::Value::as_str),
                 first.get("isDraft").and_then(serde_json::Value::as_bool).unwrap_or(false),
             );
-            project_prs.push((pid.clone(), PrInfo { number, state }));
+            let url = first.get("url").and_then(serde_json::Value::as_str).map(str::to_owned);
+            project_prs.push((pid.clone(), PrInfo { number, state, url }));
         }
     }
 
@@ -2821,7 +2885,7 @@ pub fn refresh_git_prs_batched(
                         "--repo",
                         repo,
                         "--json",
-                        "number,state,isDraft",
+                        "number,state,isDraft,url",
                     ])
                     .stdin(Stdio::null())
                     .stderr(Stdio::null())
@@ -2836,7 +2900,8 @@ pub fn refresh_git_prs_batched(
                     val.get("state").and_then(serde_json::Value::as_str),
                     val.get("isDraft").and_then(serde_json::Value::as_bool).unwrap_or(false),
                 );
-                Some(PrInfo { number, state })
+                let url = val.get("url").and_then(serde_json::Value::as_str).map(str::to_owned);
+                Some(PrInfo { number, state, url })
             })
             .clone();
         if let Some(pr) = info {

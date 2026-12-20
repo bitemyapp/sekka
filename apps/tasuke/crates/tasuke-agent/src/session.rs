@@ -87,6 +87,40 @@ pub(crate) enum Record {
         synced_turn: Option<TurnNumber>,
         at: Timestamp,
     },
+    /// Pull / merge request explicitly linked to this session (e.g. via tool or UI).
+    LinkedPr {
+        pr: Option<LinkedPr>,
+        at: Timestamp,
+    },
+    /// Tracker issue explicitly linked to this session (e.g. via tool or Issues pane).
+    LinkedIssue {
+        issue: Option<LinkedIssue>,
+        at: Timestamp,
+    },
+}
+
+/// Pull / merge request metadata persisted on a session.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinkedPr {
+    pub number: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
+}
+
+/// Issue metadata persisted on a session.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinkedIssue {
+    pub number: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
 }
 
 /// Default character budget for cross-harness conversation handoff prompts.
@@ -109,6 +143,8 @@ pub struct Session {
     project: Option<String>,
     completed: bool,
     pinned: bool,
+    linked_pr: Option<LinkedPr>,
+    linked_issue: Option<LinkedIssue>,
     created: Timestamp,
     updated: Timestamp,
 }
@@ -155,6 +191,8 @@ impl Session {
             project: clean_project,
             completed: false,
             pinned: false,
+            linked_pr: None,
+            linked_issue: None,
             created,
             updated: created,
         })
@@ -181,6 +219,8 @@ impl Session {
         let mut project = None;
         let mut completed = false;
         let mut pinned = false;
+        let mut linked_pr = None;
+        let mut linked_issue = None;
         let file = File::open(&path)?;
         for (idx, line) in BufReader::new(file).lines().enumerate() {
             let Ok(line) = line else { break };
@@ -192,7 +232,16 @@ impl Session {
             let is_project = trimmed.contains("\"kind\":\"project\"");
             let is_completed = trimmed.contains("\"kind\":\"completed\"");
             let is_pinned = trimmed.contains("\"kind\":\"pinned\"");
-            if !need_head && !is_project && !is_completed && !is_pinned && !trimmed.contains("\"kind\":\"title\"") {
+            let is_linked_pr = trimmed.contains("\"kind\":\"linked_pr\"");
+            let is_linked_issue = trimmed.contains("\"kind\":\"linked_issue\"");
+            if !need_head
+                && !is_project
+                && !is_completed
+                && !is_pinned
+                && !is_linked_pr
+                && !is_linked_issue
+                && !trimmed.contains("\"kind\":\"title\"")
+            {
                 continue;
             }
             if let Ok(record) = serde_json::from_str::<Record>(trimmed) {
@@ -209,6 +258,8 @@ impl Session {
                     Record::Project { project: p, .. } => project = p,
                     Record::Completed { completed: done, .. } => completed = done,
                     Record::Pinned { pinned: pin, .. } => pinned = pin,
+                    Record::LinkedPr { pr, .. } => linked_pr = pr,
+                    Record::LinkedIssue { issue, .. } => linked_issue = issue,
                     _ => {}
                 }
             }
@@ -222,6 +273,8 @@ impl Session {
             project,
             completed,
             pinned,
+            linked_pr,
+            linked_issue,
             created: created.unwrap_or(updated),
             updated,
         })
@@ -367,6 +420,50 @@ impl Session {
             let _ = w.file.set_modified(mtime);
         }
         self.pinned = pinned;
+        Ok(())
+    }
+
+    /// Pull / merge request explicitly linked to this session, if any.
+    pub fn linked_pr(&self) -> Option<&LinkedPr> {
+        self.linked_pr.as_ref()
+    }
+
+    /// Persist or clear the pull / merge request linked to this session without
+    /// altering its last-updated timestamp.
+    pub fn set_linked_pr(&mut self, pr: Option<LinkedPr>) -> io::Result<()> {
+        if self.linked_pr == pr {
+            return Ok(());
+        }
+        let prev_mtime = std::fs::metadata(&self.path).and_then(|m| m.modified()).ok();
+        let mut w = Writer::open(self)?;
+        w.append(&Record::LinkedPr { pr: pr.clone(), at: Timestamp::now() })?;
+        w.sync()?;
+        if let Some(mtime) = prev_mtime {
+            let _ = w.file.set_modified(mtime);
+        }
+        self.linked_pr = pr;
+        Ok(())
+    }
+
+    /// Tracker issue explicitly linked to this session, if any.
+    pub fn linked_issue(&self) -> Option<&LinkedIssue> {
+        self.linked_issue.as_ref()
+    }
+
+    /// Persist or clear the tracker issue linked to this session without
+    /// altering its last-updated timestamp.
+    pub fn set_linked_issue(&mut self, issue: Option<LinkedIssue>) -> io::Result<()> {
+        if self.linked_issue == issue {
+            return Ok(());
+        }
+        let prev_mtime = std::fs::metadata(&self.path).and_then(|m| m.modified()).ok();
+        let mut w = Writer::open(self)?;
+        w.append(&Record::LinkedIssue { issue: issue.clone(), at: Timestamp::now() })?;
+        w.sync()?;
+        if let Some(mtime) = prev_mtime {
+            let _ = w.file.set_modified(mtime);
+        }
+        self.linked_issue = issue;
         Ok(())
     }
 
@@ -1241,6 +1338,48 @@ mod tests {
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].id(), s.id());
         assert!(child.path().exists());
+
+        std::fs::remove_dir_all(dir.path()).unwrap();
+    }
+
+    #[test]
+    fn linked_pr_and_issue_persist_without_changing_mtime() {
+        let dir = DataDir::new(std::env::temp_dir().join(format!(
+            "tasuke-session-links-{}",
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        )));
+        let mut s = Session::create(&dir).unwrap();
+        let before_updated = s.updated();
+
+        let pr = LinkedPr {
+            number: 570,
+            url: Some("https://github.com/bitemyapp/sekka/pull/570".into()),
+            repo: Some("bitemyapp/sekka".into()),
+            state: Some("open".into()),
+        };
+        let issue = LinkedIssue {
+            number: 569,
+            url: Some("https://github.com/bitemyapp/sekka/issues/569".into()),
+            repo: Some("bitemyapp/sekka".into()),
+            state: Some("open".into()),
+        };
+
+        s.set_linked_pr(Some(pr.clone())).unwrap();
+        s.set_linked_issue(Some(issue.clone())).unwrap();
+        assert_eq!(s.linked_pr(), Some(&pr));
+        assert_eq!(s.linked_issue(), Some(&issue));
+
+        let reloaded = Session::load(&dir, s.id()).unwrap();
+        assert_eq!(reloaded.linked_pr(), Some(&pr));
+        assert_eq!(reloaded.linked_issue(), Some(&issue));
+        assert_eq!(reloaded.updated(), before_updated);
+
+        let mut cleared = reloaded;
+        cleared.set_linked_pr(None).unwrap();
+        cleared.set_linked_issue(None).unwrap();
+        let reloaded2 = Session::load(&dir, s.id()).unwrap();
+        assert_eq!(reloaded2.linked_pr(), None);
+        assert_eq!(reloaded2.linked_issue(), None);
 
         std::fs::remove_dir_all(dir.path()).unwrap();
     }

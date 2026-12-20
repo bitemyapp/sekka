@@ -62,6 +62,8 @@ pub const BRIDGED_TOOL_NAMES: &[&str] = &[
     "list_agents",
     "delegate_task",
     "pr_failed_logs",
+    "link_pull_request",
+    "link_issue",
 ];
 
 /// Locate the `tasuke` CLI executable used to run `tasuke mcp-serve`.

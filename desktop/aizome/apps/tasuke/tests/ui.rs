@@ -3898,6 +3898,148 @@ fn cloud_providers_collapse_by_default_and_group_google_variants() {
     assert_eq!(h.program().page, Page::Conversation(orig_conv));
 }
 
+#[test]
+fn sidebar_pr_and_issue_badges_are_clickable_without_switching_thread() {
+    use tasuke_window::app::{IssueInfo, Page, PrInfo, PrState};
+    use tasuke_window::issues::IssueState;
+
+    let mut app = common::issues_app();
+    // Pick a different selected thread vs an unselected Sekka thread with both PR + issue badges.
+    let threads: Vec<_> = app.recent().into_iter().map(|c| c.id).collect();
+    let other_id = threads
+        .iter()
+        .copied()
+        .find(|&id| app.conversation(id).is_some_and(|c| c.project.as_deref() != Some("os") && !c.is_busy()))
+        .expect("non-os thread");
+    let target_id = threads
+        .iter()
+        .copied()
+        .find(|&id| app.conversation(id).is_some_and(|c| c.project.as_deref() == Some("os")))
+        .expect("os thread");
+    {
+        let c = app.conversation_mut(target_id).unwrap();
+        c.pr = Some(PrInfo {
+            number: 570,
+            state: PrState::Open,
+            url: Some("https://github.com/bitemyapp/sekka/pull/570".into()),
+        });
+        c.issue = Some(IssueInfo {
+            number: 412,
+            state: IssueState::Open,
+            url: Some("https://github.com/bitemyapp/sekka/issues/412".into()),
+            repo: Some("bitemyapp/sekka".into()),
+        });
+    }
+    app.page = Page::Conversation(other_id);
+
+    let mut h = harness_from(app);
+    let w = h.window();
+
+    let pr_id = format!("thread-pr-{}", target_id.0);
+    let issue_id = format!("thread-issue-{}", target_id.0);
+    let pr_rect = h.find_id(w, &pr_id).expect("clickable PR badge on sidebar card");
+    let issue_rect = h.find_id(w, &issue_id).expect("clickable issue badge on sidebar card");
+
+    // Clicking the PR badge opens the PR URL without switching away from `other_id`.
+    h.click(w, pr_rect.center());
+    assert_eq!(h.program().page, Page::Conversation(other_id));
+    assert_eq!(h.platform.opened_urls, vec!["https://github.com/bitemyapp/sekka/pull/570".to_owned()]);
+
+    // Clicking the issue badge opens Tasuke's Issues pane directly on project `os` issue #412.
+    h.click(w, issue_rect.center());
+    assert_eq!(h.program().page, Page::Issues);
+    assert_eq!(h.program().issues.project.as_deref(), Some("os"));
+    assert_eq!(h.program().issues.selected, Some(412));
+
+    // Back returns cleanly to `other_id`.
+    let back = h.find_id(w, "sidebar-back").expect("Back button on Issues");
+    h.click(w, back.center());
+    assert_eq!(h.program().page, Page::Conversation(other_id));
+
+    // Clicking the body of the target card (away from the badges) still selects `target_id`.
+    let row_rect = h.find_id(w, &format!("thread-{}", target_id.0)).expect("target thread row");
+    h.click(w, aizome_kit::layout::Point::new(row_rect.x0 + 16.0, row_rect.y0 + 12.0));
+    assert_eq!(h.program().page, Page::Conversation(target_id));
+}
+
+#[test]
+fn sidebar_issue_inference_external_url_and_git_rail_pr_click() {
+    use tasuke_window::app::{Msg, Page, PrInfo, PrState};
+
+    let mut app = common::issues_app();
+    // Add an external issue URL on an unassigned thread: clicking opens in browser instead of Issues pane.
+    let unassigned_id = app
+        .recent()
+        .into_iter()
+        .find(|c| c.project.is_none() && !c.is_busy() && !c.needs_you())
+        .expect("unassigned thread")
+        .id;
+    app.conversation_mut(unassigned_id)
+        .unwrap()
+        .transcript
+        .user("Check https://github.com/external/repo/issues/88 please.", 1000);
+
+    // Ensure a title mentioning the PR number (#525) does not duplicate #525 as an issue badge,
+    // while a thread on PR #528 (which links issue #412 via closingIssuesReferences) infers #412.
+    let os_ids: Vec<_> = app
+        .recent()
+        .into_iter()
+        .filter(|c| c.project.as_deref() == Some("os"))
+        .map(|c| c.id)
+        .collect();
+    let os_id = os_ids[0];
+    let os_linked_id = os_ids[1];
+    {
+        let c = app.conversation_mut(os_id).unwrap();
+        c.title = "Review #525 sidebar badges".into();
+        c.pr = Some(PrInfo::new(525, PrState::Open));
+        c.issue = None;
+    }
+    {
+        let c = app.conversation_mut(os_linked_id).unwrap();
+        c.pr = Some(PrInfo::new(528, PrState::Open));
+        c.issue = None;
+    }
+
+    let mut h = harness_from(app);
+    let w = h.window();
+    h.resize(w, aizome_kit::Size::new(1360.0, 820.0));
+
+    // PR #525 is not duplicated as an issue badge; PR #528 infers linked issue #412.
+    assert!(h.find_id(w, &format!("thread-pr-{}", os_id.0)).is_some());
+    assert!(h.find_id(w, &format!("thread-issue-{}", os_id.0)).is_none());
+    assert!(h.find_id(w, &format!("thread-issue-{}", os_linked_id.0)).is_some());
+
+    // External issue badge on unassigned thread opens its GitHub URL in the browser.
+    let ext_rect = h.find_id(w, &format!("thread-issue-{}", unassigned_id.0)).expect("external issue badge");
+    let before_page = h.program().page;
+    h.click(w, ext_rect.center());
+    assert_eq!(h.program().page, before_page);
+    assert_eq!(h.platform.opened_urls.last().map(String::as_str), Some("https://github.com/external/repo/issues/88"));
+
+    // Starting a conversation from the Issues pane immediately attaches that issue,
+    // and once the thread has content it renders a clickable sidebar issue badge.
+    h.send(Msg::IssuesOpen { project: Some("os".into()), number: Some(412) });
+    h.send(Msg::IssuesStartConversation(412));
+    let Page::Conversation(new_cid) = h.program().page else {
+        panic!("expected new conversation from issue");
+    };
+    assert_eq!(h.program().conversation(new_cid).and_then(|c| c.issue.as_ref()).map(|i| i.number), Some(412));
+    h.program_mut().conversation_mut(new_cid).unwrap().transcript.user("Start working on #412", 2000);
+    h.send(Msg::Tick);
+    assert!(h.find_id(w, &format!("thread-issue-{}", new_cid.0)).is_some());
+
+    // Clicking the PR pill inside the right-side Git rail opens the PR URL directly.
+    h.program_mut().git_rail.open = true;
+    h.send(Msg::Tick);
+    let rail_pr = h.find_id(w, "git-rail-pr-528").expect("clickable PR badge in git rail");
+    h.click(w, rail_pr.center());
+    assert_eq!(
+        h.platform.opened_urls.last().map(String::as_str),
+        Some("https://github.com/bitemyapp/sekka/pull/528")
+    );
+}
+
 fn harness_from(app: Tasuke) -> Harness<Tasuke> {
     Harness::with(app, Appearance::default(), false)
 }

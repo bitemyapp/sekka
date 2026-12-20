@@ -34,7 +34,7 @@ pub fn project_threads() -> Tasuke {
     {
         let c = app.conversation_mut(settled[0]).unwrap();
         c.project = Some("os".into());
-        c.pr = Some(PrInfo { number: 525, state: PrState::Open });
+        c.pr = Some(PrInfo::new(525, PrState::Open));
     }
     let reply = app.conversation_mut(settled[1]).unwrap();
     reply.project = Some("docs".into());

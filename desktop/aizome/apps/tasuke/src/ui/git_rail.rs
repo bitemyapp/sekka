@@ -594,7 +594,23 @@ fn branch_row(
 
     if let Some(pr) = pr {
         let (pr_text, pr_role) = pr_compact(pr);
-        line1.push(text(pr_text).mono().size(9.5).role(pr_role).into());
+        let pr_el: Element<Msg> = text(pr_text).mono().size(9.5).role(pr_role).into();
+        if let Some(url) = pr.url.clone() {
+            line1.push(
+                tooltip(
+                    Element::from(
+                        crate::widgets::tap::tap(pr_el, Msg::OpenLink(url))
+                            .bleed(2.0)
+                            .named(format!("PR #{}", pr.number)),
+                    )
+                    .id(format!("git-rail-pr-{}", pr.number)),
+                    format!("Open PR #{}", pr.number),
+                )
+                .into(),
+            );
+        } else {
+            line1.push(pr_el);
+        }
     } else if branch.is_trunk && branch.upstream_ahead == 0 && branch.upstream_behind == 0 {
         line1.push(text("synced").mono().size(9.5).role(Role::Text3).into());
     }
