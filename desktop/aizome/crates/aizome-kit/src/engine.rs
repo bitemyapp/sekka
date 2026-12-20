@@ -2164,6 +2164,10 @@ impl Core {
         let Some(w) = self.wins.get_mut(&win) else { return };
         w.pointer = None;
         w.tooltip_target = None;
+        if w.cursor != Cursor::Default {
+            w.cursor = Cursor::Default;
+            platform.set_cursor(win, Cursor::Default);
+        }
         let old = w.hot.take();
         if let Some(i) = w.hot_under.take().and_then(|u| w.tree.get(u))
             && w.tree.nodes[i].widget.hover_paints()

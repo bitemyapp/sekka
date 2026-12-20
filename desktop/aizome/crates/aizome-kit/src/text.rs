@@ -907,10 +907,12 @@ impl<Msg> From<RichText<Msg>> for Element<Msg> {
     }
 }
 
-/// A link in rich text: the bytes of the text it takes up, and its target.
+/// A link in rich text: the bytes of the text it takes up, its target, and its visual role/colour.
 struct Link {
     range: Range<usize>,
     target: Arc<str>,
+    color: Option<Color>,
+    role: Option<Role>,
 }
 
 /// The links of `spans`, in order: neighbours with one target are one link.
@@ -923,16 +925,17 @@ fn links_of(spans: &[Span]) -> Vec<Link> {
         let Some(target) = s.link.as_ref().filter(|_| !range.is_empty()) else { continue };
         match links.last_mut() {
             Some(l) if l.range.end == range.start && l.target == *target => l.range.end = range.end,
-            _ => links.push(Link { range, target: target.clone() }),
+            _ => links.push(Link { range, target: target.clone(), color: s.color, role: s.role }),
         }
     }
     links
 }
 
-/// The target of the link the pointer went down on, until it comes up.
+/// Which link index in `RichWidget::links` is currently hovered or pressed.
 #[derive(Default)]
 struct LinkState {
-    pressed: Option<Arc<str>>,
+    hovered: Option<usize>,
+    pressed: Option<usize>,
 }
 
 struct RichWidget {
@@ -950,16 +953,37 @@ struct RichWidget {
 }
 
 impl RichWidget {
-    /// The link under `pos`, if it's on the link's own characters: not in
+    /// The index in `self.links` under `pos`, if it's on the link's own characters: not in
     /// the room a wrapped line leaves beside them.
-    fn link_at(&self, pos: Point) -> Option<&Link> {
+    fn link_at(&self, pos: Point) -> Option<usize> {
         use unicode_segmentation::UnicodeSegmentation;
         let laid = self.laid.as_ref()?;
         let at = Point::new(pos.x, pos.y - self.top);
         let on = laid.hit_test(at).character;
-        let link = self.links.iter().find(|l| l.range.contains(&on))?;
+        let idx = self.links.iter().position(|l| l.range.contains(&on))?;
         let end = on + laid.text().get(on..)?.graphemes(true).next()?.len();
-        laid.selection_rects(on..end).iter().any(|r| r.contains(at)).then_some(link)
+        laid.selection_rects(on..end).iter().any(|r| r.contains(at)).then_some(idx)
+    }
+
+    fn link_rects(&self, link: &Link) -> Vec<Rect> {
+        let Some(laid) = self.laid.as_ref() else { return Vec::new() };
+        let bytes = laid.text().as_bytes();
+        let mut rects = Vec::new();
+        for line in laid.lines() {
+            let start = link.range.start.max(line.range.start);
+            let mut end = link.range.end.min(line.range.end);
+            while end > start && matches!(bytes.get(end - 1), Some(b'\n' | b'\r')) {
+                end -= 1;
+            }
+            if start < end {
+                for r in laid.selection_rects(start..end) {
+                    if r.width() > 0.0 && r.height() > 0.0 {
+                        rects.push(r + Vec2::new(0.0, self.top));
+                    }
+                }
+            }
+        }
+        rects
     }
 }
 
@@ -985,6 +1009,28 @@ impl Widget for RichWidget {
 
     fn paint(&self, cx: &mut PaintCx) {
         if let Some(l) = &self.laid {
+            if self.hit()
+                && let Some(st) = cx.state::<LinkState>()
+                && (cx.is_hovered() || st.pressed.is_some())
+            {
+                let active = st
+                    .pressed
+                    .filter(|&p| st.hovered == Some(p))
+                    .or_else(|| cx.is_hovered().then_some(st.hovered).flatten());
+                if let Some(idx) = active
+                    && let Some(link) = self.links.get(idx)
+                {
+                    let base = link
+                        .color
+                        .or_else(|| link.role.map(|r| cx.theme().role(r)))
+                        .unwrap_or_else(|| cx.theme().role(Role::Accent));
+                    let alpha = if st.pressed == Some(idx) { 0.22 } else { 0.14 };
+                    let fill = base.with_alpha(base.a * alpha);
+                    for r in self.link_rects(link) {
+                        cx.canvas.fill_rect(r, fill);
+                    }
+                }
+            }
             cx.canvas.draw_text(l, Point::new(0.0, self.top));
         }
     }
@@ -1001,34 +1047,66 @@ impl Widget for RichWidget {
     }
 
     fn hover_paints(&self) -> bool {
-        false
+        self.hit()
     }
 
     fn event(&mut self, cx: &mut EventCx, event: &Event) -> Status {
         let Some(f) = self.on_link.as_ref().filter(|_| !self.links.is_empty()) else { return Status::Ignored };
         match event {
-            // A press held here hears moves from anywhere: the cursor is
-            // then for what the pointer is over.
-            Event::PointerMove { pos, .. } if cx.is_hovered() => {
-                let over = self.link_at(*pos).is_some();
-                cx.set_cursor(if over { Cursor::Pointer } else { Cursor::Default });
+            // A press held here hears moves from anywhere: update hover/press visuals and cursor.
+            Event::PointerMove { pos, .. } if cx.is_hovered() || cx.is_pressed() => {
+                let over = self.link_at(*pos);
+                let changed = {
+                    let st = cx.state::<LinkState>();
+                    let changed = st.hovered != over;
+                    st.hovered = over;
+                    changed
+                };
+                if cx.is_hovered() {
+                    cx.set_cursor(if over.is_some() { Cursor::Pointer } else { Cursor::Default });
+                }
+                if changed {
+                    cx.invalidate();
+                }
                 Status::Ignored
             }
             // ⌃-click asks for the context menu of what's around it.
             Event::PointerDown { pos, button: PointerButton::Left, mods, .. }
                 if !mods.control() || mods.super_key() =>
             {
-                let pressed = self.link_at(*pos).map(|l| l.target.clone());
+                let pressed = self.link_at(*pos);
                 let on_link = pressed.is_some();
-                cx.state::<LinkState>().pressed = pressed;
-                if on_link { Status::Handled } else { Status::Ignored }
+                let st = cx.state::<LinkState>();
+                st.pressed = pressed;
+                st.hovered = pressed;
+                if on_link {
+                    cx.capture_pointer();
+                    cx.set_cursor(Cursor::Pointer);
+                    cx.invalidate();
+                    Status::Handled
+                } else {
+                    Status::Ignored
+                }
             }
             Event::PointerUp { pos, button: PointerButton::Left, .. } => {
                 let Some(pressed) = cx.state::<LinkState>().pressed.take() else { return Status::Ignored };
-                if self.link_at(*pos).is_some_and(|l| l.target == pressed) {
-                    cx.emit_any(f.make(pressed.to_string()));
+                let over = self.link_at(*pos);
+                cx.state::<LinkState>().hovered = over;
+                cx.release_pointer();
+                cx.set_cursor(if over.is_some() { Cursor::Pointer } else { Cursor::Default });
+                cx.invalidate();
+                if over == Some(pressed)
+                    && let Some(link) = self.links.get(pressed)
+                {
+                    cx.emit_any(f.make(link.target.to_string()));
                 }
                 Status::Handled
+            }
+            Event::PointerLeave => {
+                if cx.state::<LinkState>().hovered.take().is_some() {
+                    cx.invalidate();
+                }
+                Status::Ignored
             }
             _ => Status::Ignored,
         }
@@ -1036,16 +1114,13 @@ impl Widget for RichWidget {
 
     /// Its links, line by line, each by its target.
     fn parts(&self) -> Vec<(String, Rect)> {
-        let Some(laid) = self.laid.as_ref().filter(|_| !self.links.is_empty()) else { return Vec::new() };
-        let lines = laid.lines();
+        if self.laid.is_none() || self.links.is_empty() {
+            return Vec::new();
+        }
         let mut parts = Vec::new();
         for link in &self.links {
-            for line in &lines {
-                let shown = link.range.start.max(line.range.start)..link.range.end.min(line.range.end);
-                if !shown.is_empty() {
-                    let rects = laid.selection_rects(shown).into_iter();
-                    parts.extend(rects.map(|r| (link.target.to_string(), r + Vec2::new(0.0, self.top))));
-                }
+            for r in self.link_rects(link) {
+                parts.push((link.target.to_string(), r));
             }
         }
         parts

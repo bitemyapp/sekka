@@ -137,3 +137,34 @@ fn spans_with_one_target_are_one_link() {
     h.release(w, Point::new(last.x1 - 2.0, last.center().y), PointerButton::Left);
     assert_eq!(h.program().heard, [Msg::Open("https://example.com".into())]);
 }
+
+#[test]
+fn duplicate_target_occurrences_are_distinct_and_hover_damage_is_exact() {
+    let url = "https://sekka.computer/";
+    let (mut h, w) = page(vec![Span::new("first").link(url), Span::new(" and "), Span::new("second").link(url)]);
+    assert_eq!(h.check_frame_exact(w, 1.0).differing_pixels, 0);
+
+    let rects: Vec<Rect> = links(&h, w).into_iter().map(|(_, r)| r).collect();
+    assert_eq!(rects.len(), 2);
+
+    // Hovering first link paints highlight with exact damage and sets Pointer cursor.
+    h.move_to(w, rects[0].center());
+    assert_eq!(cursor(&h), Cursor::Pointer);
+    assert_eq!(h.check_frame_exact(w, 1.0).differing_pixels, 0);
+
+    // Pressing first occurrence and releasing on second occurrence with the same URL must cancel.
+    h.press(w, rects[0].center(), PointerButton::Left, 1);
+    assert_eq!(h.check_frame_exact(w, 1.0).differing_pixels, 0);
+    h.move_to(w, rects[1].center());
+    assert_eq!(h.check_frame_exact(w, 1.0).differing_pixels, 0);
+    h.release(w, rects[1].center(), PointerButton::Left);
+    assert_eq!(h.program().heard, []);
+    assert_eq!(h.check_frame_exact(w, 1.0).differing_pixels, 0);
+
+    // Leaving the window resets the pointer cursor to Default and clears hover highlight cleanly.
+    h.move_to(w, rects[1].center());
+    assert_eq!(cursor(&h), Cursor::Pointer);
+    h.leave(w);
+    assert_eq!(cursor(&h), Cursor::Default);
+    assert_eq!(h.check_frame_exact(w, 1.0).differing_pixels, 0);
+}
