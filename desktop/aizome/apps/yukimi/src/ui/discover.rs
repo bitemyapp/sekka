@@ -127,13 +127,16 @@ fn app_card(yukimi: &Yukimi, system: &BTreeSet<&str>, app: &Application) -> Elem
         .spacing(8.0)
         .width(Fill),
         PendingState::Available => {
-            let mut install = button(if app.unavailable.is_some() { "Unavailable" } else { "Install" })
-                .primary()
+            let mut add = button(if app.unavailable.is_some() { "Unavailable" } else { "Add" })
                 .on_press_maybe(why_not.is_none().then(|| Msg::InstallApp(app.id.clone())));
-            if let Some(why) = &why_not {
-                install = install.tooltip(why.clone());
+            if app.unavailable.is_none() {
+                add = add.icon(Icon::Plus);
             }
-            row![install].spacing(8.0).width(Fill)
+            add = match &why_not {
+                Some(why) => add.tooltip(why.clone()),
+                None => add.tooltip("Stage to install for everyone — review and apply together below"),
+            };
+            row![add].spacing(8.0).width(Fill)
         }
     };
     if app.unfree {
@@ -217,8 +220,9 @@ pub fn page(app: &Yukimi) -> Element<Msg> {
     if query.is_empty() {
         c = c.push(heading(
             "Find software",
-            "Well-known applications to start from. Search to look through every package in Nixpkgs: try one \
-             without installing it, install it just for you, or for everyone on this computer.",
+            "Well-known applications to start from. Search to look through every package in Nixpkgs: try one or \
+             install it just for you right away, or add software for everyone and review all pending changes together \
+             before applying.",
         ));
         if app.index.is_none() && !app.indexing && model.nixpkgs.is_some() {
             c = c.push(
@@ -399,7 +403,7 @@ pub fn details(app: &Yukimi, package: &Package, sheet: WindowKey) -> Element<Msg
         for_me = for_me.tooltip("Into your own profile: no password, and nobody else sees it.");
     }
     let for_all = match state {
-        PendingState::Adding => button("Undo Install")
+        PendingState::Adding => button("Undo Add")
             .icon(Icon::Undo2)
             .on_press(Msg::UnstagePackage(package.attr.clone()))
             .tooltip("Take this out of your pending changes"),
@@ -407,14 +411,15 @@ pub fn details(app: &Yukimi, package: &Package, sheet: WindowKey) -> Element<Msg
             .icon(Icon::Undo2)
             .on_press(Msg::UnstagePackage(package.attr.clone()))
             .tooltip("Cancel the pending removal of this package"),
-        PendingState::Installed => button("Install for Everyone").primary().icon(Icon::Users).enabled(false),
+        PendingState::Installed => button("Installed for Everyone").icon(Icon::Check).enabled(false),
         PendingState::Available => {
-            let mut b = button("Install for Everyone").primary().icon(Icon::Users).on_press_maybe(
+            let mut b = button("Add for Everyone").primary().icon(Icon::Users).on_press_maybe(
                 (installable && why_not.is_none()).then(|| Msg::InstallForEveryone(package.attr.clone())),
             );
-            if let Some(why) = &why_not {
-                b = b.tooltip(why.clone());
-            }
+            b = match &why_not {
+                Some(why) => b.tooltip(why.clone()),
+                None => b.tooltip("Stage to install for everyone — nothing changes until you Review & Apply"),
+            };
             b
         }
     };

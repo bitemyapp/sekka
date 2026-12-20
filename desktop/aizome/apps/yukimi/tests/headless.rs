@@ -208,7 +208,7 @@ fn searching_finds_packages_and_opens_one() {
     assert!(h.click_text(w, "gimp2"));
     let details = h.program().details.as_ref().map(|(k, _)| *k).expect("the details sheet");
     assert!(has(&h, details, "GNU Image Manipulation Program, the 2.10 series"));
-    assert!(has(&h, details, "Install for Everyone"));
+    assert!(has(&h, details, "Add for Everyone"));
 }
 
 #[test]
@@ -239,9 +239,9 @@ fn implicit_catalog_apps_are_installed_but_are_not_written_when_adding_another_a
     h.send(Msg::Show(Page::Discover));
     assert!(has(&h, w, "fish"));
     assert!(h.semantics(w).iter().any(|(s, _)| s.label.as_deref() == Some("Installed") && s.disabled));
-    // Only Kitty can be installed; fish already has a disabled Installed button.
-    assert_eq!(h.semantics(w).iter().filter(|(s, _)| s.label.as_deref() == Some("Install")).count(), 1);
-    assert!(h.click_text(w, "Install"));
+    // Only Kitty can be added; fish already has a disabled Installed button.
+    assert_eq!(h.semantics(w).iter().filter(|(s, _)| s.label.as_deref() == Some("Add")).count(), 1);
+    assert!(h.click_text(w, "Add"));
     assert!(has(&h, w, "1 pending change"), "{:?}", h.texts(w));
     assert!(ran.lock().unwrap().is_empty());
     assert!(h.click_text(w, "Review & Apply…"));
@@ -301,7 +301,7 @@ fn package_details_respect_an_unavailable_catalog_program() {
     let mut h = Harness::new(app);
     h.send(Msg::Open(aizome_yukimi::fixture::index().get("steam").unwrap().clone()));
     let sheet = h.program().details.as_ref().unwrap().0;
-    assert!(h.semantics(sheet).iter().any(|(s, _)| s.label.as_deref() == Some("Install for Everyone") && s.disabled));
+    assert!(h.semantics(sheet).iter().any(|(s, _)| s.label.as_deref() == Some("Add for Everyone") && s.disabled));
 }
 
 #[test]
@@ -311,7 +311,7 @@ fn install_for_everyone_asks_first_then_runs_the_helper() {
     let gimp2 = aizome_yukimi::fixture::index().get("gimp2").cloned().unwrap();
     h.send(Msg::Open(gimp2));
     let details = h.program().details.as_ref().map(|(k, _)| *k).unwrap();
-    assert!(h.click_text(details, "Install for Everyone"));
+    assert!(h.click_text(details, "Add for Everyone"));
     // Nothing runs before Review & Apply is confirmed.
     assert!(ran.lock().unwrap().is_empty());
     assert!(h.program().has_draft());
@@ -1295,14 +1295,14 @@ fn discover_details_supports_undo_and_keep_installed() {
     let gimp2 = aizome_yukimi::fixture::index().get("gimp2").cloned().unwrap();
     h.send(Msg::Open(gimp2.clone()));
     let details = h.program().details.as_ref().unwrap().0;
-    assert!(h.click_text(details, "Install for Everyone"));
+    assert!(h.click_text(details, "Add for Everyone"));
     assert!(h.program().has_draft());
     h.send(Msg::Open(gimp2));
     let details = h.program().details.as_ref().unwrap().0;
     assert!(has(&h, details, "adding"));
-    assert!(h.click_text(details, "Undo Install"));
+    assert!(h.click_text(details, "Undo Add"));
     assert!(!h.program().has_draft());
-    assert!(has(&h, details, "Install for Everyone"));
+    assert!(has(&h, details, "Add for Everyone"));
     h.send(Msg::CloseSheet(details));
 
     let ripgrep = aizome_yukimi::fixture::index().get("ripgrep").cloned().unwrap();

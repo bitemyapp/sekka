@@ -79,7 +79,10 @@ fn added(app: &Yukimi) -> Element<Msg> {
         } else {
             vec![
                 tag("program", Role::Violet),
-                remove_button("Remove for everyone", Msg::Remove(Removal::Program(program.clone()))),
+                remove_button(
+                    "Stage removal for everyone — review and apply below",
+                    Msg::Remove(Removal::Program(program.clone())),
+                ),
             ]
         };
         rows.push(item_row(
@@ -108,7 +111,10 @@ fn added(app: &Yukimi) -> Element<Msg> {
         let trailing = if app.draft.remove_packages.contains(attr) {
             vec![tag("removing", Role::Warning), undo_button("Keep installed", UndoItem::RemovePackage(attr.clone()))]
         } else {
-            vec![remove_button("Remove for everyone", Msg::Remove(Removal::Package(attr.clone())))]
+            vec![remove_button(
+                "Stage removal for everyone — review and apply below",
+                Msg::Remove(Removal::Package(attr.clone())),
+            )]
         };
         rows.push(package_row(app, attr, None, trailing));
     }
@@ -145,7 +151,10 @@ fn just_for_you(app: &Yukimi) -> Element<Msg> {
             app,
             &title,
             Some(fallback),
-            vec![remove_button("Remove from your profile", Msg::Remove(Removal::ForMe(element.name.clone())))],
+            vec![remove_button(
+                "Remove from your profile now (no password)",
+                Msg::Remove(Removal::ForMe(element.name.clone())),
+            )],
         ));
     }
     group(
@@ -195,7 +204,7 @@ fn listed(app: &Yukimi, entries: &[ListedPackage], user: Option<&str>) -> Option
                     vec![tag("removing", Role::Warning), undo_button("Keep in configuration", undo)]
                 } else {
                     vec![remove_button(
-                        &format!("Take it out of {file}"),
+                        &format!("Stage removing from {file} — review and apply below"),
                         Msg::Remove(Removal::Listed { attr: attr.clone(), user: user.map(str::to_owned) }),
                     )]
                 };
@@ -234,7 +243,7 @@ fn chosen(app: &Yukimi) -> Vec<Element<Msg>> {
                     ));
                 } else {
                     right.push(remove_button(
-                        "Remove for everyone",
+                        "Stage removal for everyone — review and apply below",
                         Msg::Remove(Removal::App { setting: setting.clone(), id: id.clone(), name: name.clone() }),
                     ));
                 }
