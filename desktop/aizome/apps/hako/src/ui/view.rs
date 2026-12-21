@@ -4,6 +4,7 @@
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
+use aizome_kit::Point;
 use aizome_kit::prelude::*;
 use aizome_kit::sidestep_ui::Cursor;
 use aizome_kit::{column, row};
@@ -16,7 +17,7 @@ use super::dragout::handle;
 use super::fileview::{Detail, Handlers, Layout, file_view};
 use super::keys::{self, KEY_DOT};
 use super::look;
-use super::menus::crumb_menu;
+use super::menus::{SideRow, crumb_menu};
 use super::sidebar::{Crumb, PlaceRow, caption, crumb_room};
 use super::strip::strip;
 use crate::model::entry::Entry;
@@ -27,7 +28,7 @@ use crate::model::places::PlaceKind;
 pub fn window(h: &Hako, w: WindowKey, b: &Browser) -> Element<Msg> {
     let n = b.columns.len() as u64;
     b.spots.retain(|id| {
-        id < n || (dnd::SIDEBAR..dnd::SIDEBAR + 64).contains(&id) || (dnd::PATHBAR..dnd::PATHBAR + 64).contains(&id)
+        id < n || (dnd::SIDEBAR..dnd::PATHBAR).contains(&id) || (dnd::PATHBAR..dnd::PATHBAR + 64).contains(&id)
     });
     let side = click_away(sidebar(h, w, b), b.path_edit.is_some().then_some(Msg::PathDismiss(w)), None)
         .width(Length::Fill)
@@ -338,6 +339,10 @@ fn drop_fn(w: WindowKey) -> Rc<dyn Fn(Dest, Vec<String>) -> Msg> {
     Rc::new(move |d, urls| Msg::DropUrls(w, d, urls))
 }
 
+fn menu_fn(w: WindowKey, row: SideRow) -> Rc<dyn Fn(Point) -> Msg> {
+    Rc::new(move |at| Msg::PlaceMenu(w, row.clone(), at))
+}
+
 /// The sidebar: places, the Desk's folder, disks, Recent and the Trash.
 fn sidebar(h: &Hako, w: WindowKey, b: &Browser) -> Element<Msg> {
     let here = b.columns.first().map(|c| c.loc.clone());
@@ -350,12 +355,17 @@ fn sidebar(h: &Hako, w: WindowKey, b: &Browser) -> Element<Msg> {
                  detail: Option<String>,
                  loc: Loc,
                  eject: Option<String>,
-                 busy: bool| {
+                 busy: bool,
+                 own: bool| {
         let (icon, role) = look::place_icon(kind);
         let dest = match &loc {
             Loc::Folder(p) => Some(Dest::Folder(p.clone())),
             Loc::Trash => Some(Dest::Trash),
             Loc::Recent => None,
+        };
+        let menu = match &loc {
+            Loc::Folder(p) if own => SideRow::Own(p.clone()),
+            _ => SideRow::Place(loc.clone()),
         };
         let row = PlaceRow {
             icon,
@@ -367,7 +377,7 @@ fn sidebar(h: &Hako, w: WindowKey, b: &Browser) -> Element<Msg> {
             busy,
             on_press: Msg::Go(w, loc.clone()),
             on_eject: eject.map(Msg::Eject),
-            on_menu: None,
+            on_menu: Some(menu_fn(w, menu)),
             drop: dest.map(|d| (d, next_id.get(), b.spots.clone(), drop_fn(w))),
         };
         items.push(row.into());
@@ -375,7 +385,10 @@ fn sidebar(h: &Hako, w: WindowKey, b: &Browser) -> Element<Msg> {
     };
     items.push(caption("Places"));
     for p in &h.places {
-        place(&mut items, p.kind, p.name.clone(), None, Loc::Folder(p.path.clone()), None, false);
+        place(&mut items, p.kind, p.name.clone(), None, Loc::Folder(p.path.clone()), None, false, false);
+    }
+    for p in &h.own_places {
+        place(&mut items, p.kind, p.name.clone(), None, Loc::Folder(p.path.clone()), None, false, true);
     }
     if let Some(d) = &h.desk
         && let Some(f) = &d.folder
@@ -385,14 +398,23 @@ fn sidebar(h: &Hako, w: WindowKey, b: &Browser) -> Element<Msg> {
         let named = !d.name.trim().is_empty() && d.name.trim() != d.index.to_string();
         items.push(caption(&if named { format!("Desk: {}", d.name.trim()) } else { format!("Desk {}", d.index) }));
         let label = PathBuf::from(f).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| f.clone());
-        place(&mut items, PlaceKind::Desk, label, None, Loc::Folder(PathBuf::from(f)), None, false);
+        place(&mut items, PlaceKind::Desk, label, None, Loc::Folder(PathBuf::from(f)), None, false, false);
     }
     items.push(caption("Disks"));
     if let Some(d) = &h.system_disk {
         let free = h.free_space(&d.path).map(|f| format!("{} free", format::size(f)));
-        place(&mut items, PlaceKind::Disk, d.name.clone(), free, Loc::Folder(d.path.clone()), None, false);
+        place(&mut items, PlaceKind::Disk, d.name.clone(), free, Loc::Folder(d.path.clone()), None, false, false);
     } else {
-        place(&mut items, PlaceKind::Disk, "Computer".into(), None, Loc::Folder(PathBuf::from("/")), None, false);
+        place(
+            &mut items,
+            PlaceKind::Disk,
+            "Computer".into(),
+            None,
+            Loc::Folder(PathBuf::from("/")),
+            None,
+            false,
+            false,
+        );
     }
     for v in &h.volumes {
         let kind = volume_kind(v);
@@ -407,6 +429,7 @@ fn sidebar(h: &Hako, w: WindowKey, b: &Browser) -> Element<Msg> {
                 Loc::Folder(PathBuf::from(m)),
                 can_eject.then(|| v.block.clone()),
                 busy,
+                false,
             ),
             None => {
                 // Not mounted: a press mounts it (and goes there).
@@ -422,7 +445,7 @@ fn sidebar(h: &Hako, w: WindowKey, b: &Browser) -> Element<Msg> {
                         busy,
                         on_press: Msg::Mount(v.block.clone()),
                         on_eject: v.ejectable.then(|| Msg::Eject(v.block.clone())),
-                        on_menu: None,
+                        on_menu: Some(menu_fn(w, SideRow::Volume(v.block.clone()))),
                         drop: None,
                     }
                     .into(),
@@ -433,9 +456,12 @@ fn sidebar(h: &Hako, w: WindowKey, b: &Browser) -> Element<Msg> {
     }
     items.push(space(8.0));
     if h.opts.services {
-        place(&mut items, PlaceKind::Recent, "Recent".into(), None, Loc::Recent, None, false);
+        place(&mut items, PlaceKind::Recent, "Recent".into(), None, Loc::Recent, None, false, false);
     }
-    place(&mut items, PlaceKind::Trash, "Trash".into(), None, Loc::Trash, None, false);
+    place(&mut items, PlaceKind::Trash, "Trash".into(), None, Loc::Trash, None, false, false);
+    // Rows gone since (a folder removed) take no more drops.
+    let end = next_id.get();
+    b.spots.retain(|id| !(end..dnd::PATHBAR).contains(&id));
     scroll(aizome_kit::column(items).spacing(0.0).padding([0.0, 0.0, 8.0, 0.0]).width(Length::Fill)).into()
 }
 

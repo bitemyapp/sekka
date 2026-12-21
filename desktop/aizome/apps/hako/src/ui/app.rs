@@ -16,6 +16,7 @@ use super::browser::{Browser, Load, Loc, Rename};
 use super::dnd::{Dest, DragEvent, Target};
 use super::fileview::{Layout, Thumbs, ViewKey};
 use super::jobs::{self, Answer, Done, Job, JobEvent, Work};
+use super::menus::SideRow;
 use super::settings::Settings;
 use crate::fsops::archive::{self, Format};
 use crate::fsops::names;
@@ -23,6 +24,7 @@ use crate::fsops::sys;
 use crate::fsops::transfer::Mode;
 use crate::fsops::trash::{self, Trash};
 use crate::fsops::undo::{History, Record, Step};
+use crate::model::bookmarks;
 use crate::model::entry::{self, Entry, Sort, SortKey};
 use crate::model::mime::MimeDb;
 use crate::model::places::{self, Place};
@@ -43,6 +45,9 @@ pub struct Options {
     pub watch: bool,
     /// Where settings are kept (none: not kept).
     pub settings: Option<PathBuf>,
+    /// GTK's bookmarks, the folders the person added to the sidebar (none:
+    /// no such folders, and no adding them).
+    pub bookmarks: Option<PathBuf>,
     /// The present, for pictures that mustn't change with the day (none:
     /// the clock's).
     pub now: Option<i64>,
@@ -57,6 +62,7 @@ impl Options {
             services: true,
             watch: true,
             settings: Some(crate::xdg_dir("XDG_CONFIG_HOME", ".config").join("aizome/hako.toml")),
+            bookmarks: Some(crate::xdg_dir("XDG_CONFIG_HOME", ".config").join("gtk-3.0/bookmarks")),
             now: None,
         }
     }
@@ -75,6 +81,7 @@ impl Options {
             services: false,
             watch: false,
             settings: None,
+            bookmarks: None,
             now: None,
         }
     }
@@ -259,6 +266,17 @@ pub enum Msg {
     OpenTerminal(WindowKey, PathBuf),
     /// A window of its own, showing this.
     OpenInNewWindow(Loc),
+    /// The menu of a sidebar row.
+    PlaceMenu(WindowKey, SideRow, Point),
+    /// Mount a volume and show it in a window of its own.
+    MountInNewWindow(String),
+    /// Add a folder to the sidebar's places.
+    AddPlace(WindowKey, PathBuf),
+    RemovePlace(WindowKey, PathBuf),
+    /// The bookmarks as just read.
+    Bookmarks(Arc<bookmarks::Listed>),
+    /// They couldn't be changed, and why.
+    BookmarksNotSaved(WindowKey, String),
     GetInfo(WindowKey),
     QuickLook(WindowKey),
     CloseSheet(WindowKey),
@@ -301,6 +319,12 @@ pub struct Hako {
     pub history: History,
     pub clip: Option<FileClip>,
     pub places: Vec<Place>,
+    /// The folders the person added, listed under `places`.
+    pub own_places: Vec<Place>,
+    /// Which read of the bookmarks `own_places` is from, and the folder
+    /// watched for the next.
+    pub(crate) bookmarks_order: u64,
+    pub(crate) bookmarks_watch: Option<PathBuf>,
     pub system_disk: Option<Place>,
     pub desk: Option<aizome_ipc::DeskInfo>,
     pub disks: Option<aizome_sys::disks::Disks>,
@@ -358,6 +382,9 @@ impl Hako {
             history: History::default(),
             clip: None,
             places,
+            own_places: Vec::new(),
+            bookmarks_order: 0,
+            bookmarks_watch: None,
             system_disk: None,
             desk: None,
             disks: None,
@@ -499,7 +526,7 @@ impl Hako {
     /// home folder and the volumes that holds it, else `/`.
     pub(crate) fn root_for(&self, loc: &Loc) -> Loc {
         let Loc::Folder(p) = loc else { return loc.clone() };
-        let mut roots: Vec<PathBuf> = self.places.iter().map(|pl| pl.path.clone()).collect();
+        let mut roots: Vec<PathBuf> = self.places.iter().chain(&self.own_places).map(|pl| pl.path.clone()).collect();
         roots.extend(self.volumes.iter().filter_map(|v| v.mount_point.as_ref().map(PathBuf::from)));
         if let Some(d) = self.desk.as_ref().and_then(|d| d.folder.as_ref()) {
             roots.push(PathBuf::from(d));
@@ -593,6 +620,7 @@ impl Hako {
                 dirs.extend(self.opts.trash.cans().iter().map(|c| c.files()));
             }
         }
+        dirs.extend(self.bookmarks_watch.clone());
         dirs.sort();
         dirs.dedup();
         watcher.set(&dirs);

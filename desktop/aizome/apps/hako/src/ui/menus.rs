@@ -12,6 +12,7 @@ use super::settings::IconSizes;
 use super::view::CrumbKind;
 use crate::fsops::archive::{self, Format};
 use crate::model::entry::SortKey;
+use crate::model::places;
 
 /// The window the menus act on: the last one the person used.
 fn current(h: &Hako) -> WindowKey {
@@ -314,6 +315,49 @@ pub(super) fn crumb_menu(h: &Hako, w: WindowKey, kind: &CrumbKind) -> Option<Men
     })
 }
 
+/// A row of the sidebar, as its menu needs to know it.
+#[derive(Clone, Debug)]
+pub enum SideRow {
+    /// A place, a mounted disk, Recent or the Trash.
+    Place(Loc),
+    /// A folder the person added.
+    Own(PathBuf),
+    /// A volume that isn't mounted, by its block device.
+    Volume(String),
+}
+
+/// The menu of a row of window `w`'s sidebar.
+pub(super) fn place_menu(h: &Hako, w: WindowKey, row: &SideRow) -> Menu<Msg> {
+    let m = Menu::new("");
+    let loc = match row {
+        SideRow::Place(loc) => loc.clone(),
+        SideRow::Own(p) => Loc::Folder(p.clone()),
+        SideRow::Volume(block) => {
+            let idle = !h.mounting.contains(block);
+            return m
+                .item(MenuItem::new("Open", Msg::Mount(block.clone())).enabled(idle))
+                .item(MenuItem::new("Open in New Window", Msg::MountInNewWindow(block.clone())).enabled(idle));
+        }
+    };
+    let mut m = m.item(MenuItem::new("Open", Msg::Go(w, loc.clone()))).item(open_in_new_window(loc.clone()));
+    if let Loc::Folder(p) = loc {
+        m = m.item(open_in_terminal(w, p.clone())).item(MenuItem::new("Copy Path", Msg::CopyPathOf(p)));
+    }
+    if let SideRow::Own(p) = row {
+        m = m.separator().item(MenuItem::new("Remove from Places", Msg::RemovePlace(w, p.clone())));
+    }
+    m
+}
+
+/// Whether `folder` can be added to the sidebar: not there already, and not
+/// in the Trash.
+fn can_add_place(h: &Hako, folder: &Path) -> bool {
+    h.opts.bookmarks.is_some()
+        && !h.opts.trash.names_a_can(folder)
+        && places::kind_of(folder, &h.places).is_none()
+        && places::kind_of(folder, &h.own_places).is_none()
+}
+
 /// The menu of what's selected in window `w` (or of where it is, if
 /// nothing is).
 pub fn item_menu(h: &Hako, w: WindowKey) -> Menu<Msg> {
@@ -352,6 +396,9 @@ pub fn item_menu(h: &Hako, w: WindowKey) -> Menu<Msg> {
         }
         if !in_trash {
             m = m.item(open_in_new_window(Loc::Folder(one.path.clone())));
+            if can_add_place(h, &one.path) {
+                m = m.item(MenuItem::new("Add to Places", Msg::AddPlace(w, one.path.clone())));
+            }
         }
     }
     if elsewhere && let [one] = sel.as_slice() {

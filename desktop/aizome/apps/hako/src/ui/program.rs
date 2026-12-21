@@ -11,8 +11,10 @@ use super::app::{Confirm, Hako, Msg, Sheet};
 use super::browser::Loc;
 use super::fileview::Layout;
 use super::jobs::{Answer, Work};
+use super::menus::place_menu;
 use super::settings::IconSizes;
 use crate::fsops::ErrorChoice;
+use crate::model::bookmarks;
 use crate::model::entry::{Entry, SortKey};
 use crate::model::uri;
 
@@ -36,6 +38,7 @@ impl Program for Hako {
             self.start_services(cx);
         }
         self.trash_changed();
+        self.read_bookmarks(cx);
         if let Some(listener) = self.instance.take() {
             super::instance::serve(listener, cx.stream(), Msg::Requests);
         }
@@ -155,6 +158,9 @@ impl Program for Hako {
                 if self.reloads.get(&p) == Some(&g) {
                     self.reloads.remove(&p);
                     self.reload_dir(cx, &p);
+                    if self.bookmarks_watch.as_ref() == Some(&p) {
+                        self.read_bookmarks(cx);
+                    }
                 }
             }
             Msg::Select(w, col, rows) => self.on_select(cx, w, col, rows),
@@ -514,6 +520,26 @@ impl Program for Hako {
             Msg::OpenInNewWindow(loc) => {
                 let w = self.open_window(cx, loc, None);
                 cx.activate(w);
+            }
+            Msg::PlaceMenu(w, row, at) => {
+                // A right click goes through what closes the location field.
+                self.dismiss_path(w);
+                let menu = place_menu(self, w, &row);
+                cx.show_context_menu(w, at, menu);
+            }
+            Msg::MountInNewWindow(block) => {
+                let w = self.open_window(cx, Loc::Folder(self.opts.home.clone()), None);
+                cx.activate(w);
+                self.mount(cx, block, w);
+            }
+            Msg::AddPlace(w, folder) => self.change_bookmarks(cx, w, folder, bookmarks::add),
+            Msg::RemovePlace(w, folder) => self.change_bookmarks(cx, w, folder, bookmarks::remove),
+            Msg::Bookmarks(listed) => self.show_bookmarks(cx, &listed),
+            Msg::BookmarksNotSaved(w, why) => {
+                if self.windows.contains_key(&w) {
+                    let title = "Places couldn't be changed.".into();
+                    self.open_sheet(cx, w, Sheet::Message { title, body: why });
+                }
             }
             Msg::GetInfo(w) => {
                 let w = self.owner(w);

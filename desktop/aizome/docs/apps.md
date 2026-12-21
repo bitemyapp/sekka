@@ -365,6 +365,15 @@ own; a middle click on a folder's row does the same and leaves the window
 clicked as it was. The Trash's listing has neither. In the list's header only
 a left click sorts.
 
+A sidebar row's menu has Open, Open in New Window, Open in Terminal and Copy
+Path; Recent, the Trash and a disk that isn't mounted have only the first two.
+Add to Places, on a folder's menu, lists it under the standard places, and
+Remove from Places, on that row's menu, takes it off again. These places are
+kept in GTK's bookmarks (`~/.config/gtk-3.0/bookmarks`), shared with other
+programs: a change made there shows here, and every line Hako isn't changing
+stays as it was. Remote addresses and folders that are gone stay in the file
+but aren't listed. If the file can't be written, a sheet says why.
+
 In the path bar, a folder above the one shown opens on a click. A double
 click on the folder shown, on the selected file's name or on the empty space
 opens the location field with that path selected, ready to copy or replace

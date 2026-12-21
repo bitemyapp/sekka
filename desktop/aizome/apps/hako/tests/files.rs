@@ -1357,3 +1357,55 @@ fn double_click_on_the_current_crumb_edits_the_folders_path() {
     h.named(w, NamedKey::Escape, Modifiers::NONE);
     assert_eq!(field(&h), None);
 }
+
+#[test]
+fn places_are_added_and_removed_leaving_the_other_bookmarks_alone() {
+    let s = Sandbox::new("places");
+    populate(&s);
+    // A remote address, a missing folder, a line that's no address, a label
+    // that isn't UTF-8, and no newline at the end.
+    let mut before = b"sftp://host/srv Server\nfile:///nowhere/gone Gone\nnot an address\n".to_vec();
+    before.extend_from_slice(hako::model::uri::file_uri(&s.home().join("work")).as_bytes());
+    before.extend_from_slice(b" W\xffrk");
+    let file = s.file("config/gtk-3.0/bookmarks", "");
+    std::fs::write(&file, &before).unwrap();
+    let mut opts = hako::ui::Options::sandbox(s.path());
+    opts.home = s.home();
+    opts.bookmarks = Some(file.clone());
+    let mut h = Harness::with(Hako::new(opts), appearance(ThemeChoice::Night), false);
+    let w = h.window();
+    h.focus_window(w, true);
+    h.send(Msg::SetLayout(w, Layout::List));
+    h.send(Msg::GoPath(w, s.home().join("work")));
+    settle(&mut h);
+    assert!(wait_for(&mut h, |p| !p.own_places.is_empty()), "the bookmarks are read");
+    // Right click at `at` and take the menu's item `n` (from 1).
+    let choose = |h: &mut Harness<Hako>, at: Point, n: usize| {
+        h.press(w, at, PointerButton::Right, 1);
+        h.release(w, at, PointerButton::Right);
+        for _ in 0..n {
+            h.key(w, Key::Named(NamedKey::ArrowDown), Modifiers::default());
+        }
+        h.key(w, Key::Named(NamedKey::Enter), Modifiers::default());
+    };
+    h.render(w, 1.0);
+    let col = h.program().browser(w).unwrap().focus;
+    let row = names(&h, w, col).iter().position(|n| n == "sidestep").expect("the folder is listed");
+    let at = row_at(&h, w, col, row);
+    // Open, Open in Terminal, Open in New Window, Add to Places.
+    choose(&mut h, at, 4);
+    assert!(wait_for(&mut h, |p| p.own_places.len() == 2), "the folder is added");
+    let mut added = before.clone();
+    added.push(b'\n');
+    added.extend_from_slice(hako::model::uri::file_uri(&s.home().join("work/sidestep")).as_bytes());
+    assert_eq!(std::fs::read(&file).unwrap(), added);
+    h.render(w, 1.0);
+    // The sidebar's row: Open, Open in New Window, Open in Terminal, Copy
+    // Path, Remove from Places.
+    let at = h.find(w, "sidestep").expect("its row in the sidebar").center();
+    choose(&mut h, at, 5);
+    assert!(wait_for(&mut h, |p| p.own_places.len() == 1), "the folder is removed");
+    assert_eq!(std::fs::read(&file).unwrap(), before);
+    h.render(w, 1.0);
+    assert!(h.find(w, "sidestep").is_none());
+}

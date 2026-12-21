@@ -17,7 +17,9 @@ use super::fileview::{Layout, ViewKey};
 use super::jobs::{Answer, Work, drop_mode};
 use crate::fsops::is_within;
 use crate::fsops::transfer::Mode;
+use crate::model::bookmarks;
 use crate::model::entry::{self, Entry};
+use crate::model::places;
 use crate::model::uri;
 
 impl Hako {
@@ -475,6 +477,47 @@ impl Hako {
                     self.mounting.remove(&block);
                     self.message(cx, "The disk couldn't be ejected.", &e.to_string());
                 }
+            }
+        }
+    }
+
+    // The folders the person added.
+
+    pub(crate) fn read_bookmarks(&self, cx: &mut Cx<Msg>) {
+        let Some(file) = self.opts.bookmarks.clone() else { return };
+        cx.spawn(move || Msg::Bookmarks(Arc::new(bookmarks::read(&file))));
+    }
+
+    /// Make `change` to the bookmarks for `folder`, then list what they
+    /// hold.
+    pub(crate) fn change_bookmarks(
+        &self,
+        cx: &mut Cx<Msg>,
+        w: WindowKey,
+        folder: PathBuf,
+        change: fn(&Path, &Path) -> std::io::Result<()>,
+    ) {
+        let Some(file) = self.opts.bookmarks.clone() else { return };
+        cx.spawn(move || match change(&file, &folder) {
+            Ok(()) => Msg::Bookmarks(Arc::new(bookmarks::read(&file))),
+            Err(e) => Msg::BookmarksNotSaved(w, crate::fsops::describe(&e)),
+        });
+    }
+
+    pub(crate) fn show_bookmarks(&mut self, cx: &mut Cx<Msg>, listed: &bookmarks::Listed) {
+        if listed.order < self.bookmarks_order {
+            return;
+        }
+        self.bookmarks_order = listed.order;
+        // A standard place is listed already.
+        self.own_places =
+            listed.places.iter().filter(|p| places::kind_of(&p.path, &self.places).is_none()).cloned().collect();
+        if self.bookmarks_watch != listed.watch {
+            self.bookmarks_watch = listed.watch.clone();
+            self.update_watch();
+            // Whatever was written before the watch began.
+            if self.watcher.is_some() {
+                self.read_bookmarks(cx);
             }
         }
     }
