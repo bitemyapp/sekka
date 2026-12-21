@@ -14,6 +14,18 @@ fn cstr(p: &Path) -> io::Result<CString> {
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "a path with a NUL byte"))
 }
 
+/// Whether entries may be added to or removed from `dir` as things stand,
+/// changing no permissions to find out.
+pub fn may_change(dir: &Path) -> io::Result<()> {
+    let c = cstr(dir)?;
+    // SAFETY: `c` is a NUL-terminated string that outlives the call.
+    if unsafe { libc::access(c.as_ptr(), libc::W_OK | libc::X_OK) } == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
 /// Rename `from` to `to`, failing with `AlreadyExists` if `to` is there
 /// (`renameat2(RENAME_NOREPLACE)`). Filesystems without it (some network
 /// ones) get a check and a plain rename, which a race could still

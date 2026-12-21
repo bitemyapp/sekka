@@ -389,6 +389,14 @@ one shown. A folder can't be pasted or dropped into itself or below, even by
 way of a link; a paste that can't go where it was aimed is refused before
 anything is written, and what was cut stays cut.
 
+Delete Immediately…, beside Move to Trash in File and on an item's menu
+(❖⌥⌫), deletes for good after asking, with no undo. A link goes, not what it
+points to. The root folder, the home folder, the Trash, folders that hold any
+of these, and a place where a disk is mounted are refused before the question,
+and checked again before each item goes. A folder with another disk mounted
+further down can be deleted, but that disk is left as it was; one with a folder
+of its own disk mounted inside is refused.
+
 Refreshing a listing keeps a still-selected folder's deeper columns
 open. If that folder leaves the listing (including Put Back from Trash),
 its obsolete columns close and keyboard focus returns to the surviving

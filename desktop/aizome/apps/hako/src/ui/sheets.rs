@@ -7,7 +7,7 @@ use aizome_kit::{column, row};
 use super::app::{Confirm, Hako, Msg, Sheet};
 use super::jobs::{Answer, Question};
 use super::look;
-use crate::fsops::{Conflict, ErrorChoice, Resolution};
+use crate::fsops::{Conflict, ErrorChoice, Resolution, names};
 use crate::model::entry::{Entry, Kind};
 use crate::model::format;
 
@@ -290,6 +290,7 @@ fn action_words(action: &str) -> String {
         "put in place" => "be put in place".into(),
         "copy the link" => "be copied".into(),
         "move to the Trash" => "go to the Trash".into(),
+        "delete" => "be deleted".into(),
         other => format!("be done ({other})"),
     }
 }
@@ -349,16 +350,22 @@ fn conflict(job: u64, c: &Conflict, all: bool, name: &str, doing: &str, now: i64
     .into()
 }
 
+/// The heading, text and button that ask before the items called `names`
+/// are deleted.
+fn delete_for_good_question(names: Vec<String>) -> (String, String, &'static str) {
+    let head = match names.as_slice() {
+        [one] => format!("Delete “{one}” for good?"),
+        _ => format!("Delete these {} items for good?", names.len()),
+    };
+    (head, "They'll be gone at once. This can't be undone.".to_owned(), "Delete")
+}
+
 fn confirm(h: &Hako, key: WindowKey, what: &Confirm) -> Element<Msg> {
     let (head, body, action) = match what {
-        Confirm::Erase(es) => (
-            match es.as_slice() {
-                [one] => format!("Delete “{}” for good?", one.display_name()),
-                _ => format!("Delete these {} items for good?", es.len()),
-            },
-            "They'll be gone at once. This can't be undone.".to_owned(),
-            "Delete",
-        ),
+        Confirm::Erase(es) => delete_for_good_question(es.iter().map(|e| e.display_name()).collect()),
+        Confirm::Delete(paths) => {
+            delete_for_good_question(paths.0.iter().filter_map(|p| p.file_name()).map(names::display).collect())
+        }
         Confirm::EmptyTrash => (
             "Empty the Trash?".to_owned(),
             format!("Its {} will be deleted for good. This can't be undone.", format::items(h.trash_count)),

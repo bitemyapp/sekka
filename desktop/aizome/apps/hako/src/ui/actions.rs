@@ -10,13 +10,14 @@ use std::time::{Duration, Instant};
 use aizome_kit::prelude::*;
 use aizome_kit::sidestep_ui::KeyEvent;
 
-use super::app::{Hako, Msg, Sheet};
+use super::app::{Confirm, Hako, Msg, Sheet};
 use super::browser::{Drag, Load, Loc, Search};
 use super::dnd::{Dest, DragEvent, Target};
 use super::fileview::{Layout, ViewKey};
 use super::jobs::{Answer, Work, drop_mode};
-use crate::fsops::is_within;
-use crate::fsops::transfer::Mode;
+use crate::fsops::transfer::{Mode, OrdinaryPaths};
+use crate::fsops::trash::Trash;
+use crate::fsops::{is_within, names};
 use crate::model::bookmarks;
 use crate::model::entry::{self, Entry};
 use crate::model::places;
@@ -145,6 +146,19 @@ impl Hako {
 
     pub(crate) fn any_window(&self) -> WindowKey {
         self.windows.keys().next().copied().unwrap_or(WindowKey::NONE)
+    }
+
+    // Deleting for good.
+
+    /// Look at the selection (off the interface thread: it reads the disk),
+    /// then ask about deleting it, or say why it can't be.
+    pub(crate) fn ask_delete(&mut self, cx: &mut Cx<Msg>, w: WindowKey) {
+        let paths = self.selection_of(w);
+        if paths.is_empty() || self.in_trash(w) {
+            return;
+        }
+        let trash = self.opts.trash.clone();
+        cx.spawn(move || Msg::DeleteChecked(w, Box::new(delete_question(&trash, w, paths))));
     }
 
     // Drags and drops.
@@ -820,6 +834,38 @@ impl Hako {
             }
         }
     }
+}
+
+/// The sheet "Delete Immediately…" opens for `paths`. Items in a trash can
+/// are the Trash's to erase, their records with them. Otherwise, if any of
+/// them can't be deleted, none is asked about.
+fn delete_question(trash: &Trash, window: WindowKey, paths: Vec<PathBuf>) -> Sheet {
+    if paths.iter().all(|p| trash.names_a_can(p)) {
+        let list = trash.list();
+        let entries: Vec<_> = paths.iter().filter_map(|p| list.iter().find(|e| &e.file == p).cloned()).collect();
+        if entries.len() == paths.len() {
+            return Sheet::Confirm { window, what: Confirm::Erase(entries) };
+        }
+    }
+    let refused: Vec<(String, String)> = paths
+        .iter()
+        .filter_map(|p| {
+            let name = p.file_name().map(names::display).unwrap_or_else(|| p.display().to_string());
+            trash.delete_refusal(p).map(|why| (name, why))
+        })
+        .collect();
+    let (title, mut body) = match refused.as_slice() {
+        [] => return Sheet::Confirm { window, what: Confirm::Delete(OrdinaryPaths(paths)) },
+        [(name, why)] => (format!("“{name}” couldn't be deleted."), format!("{why}.")),
+        many => {
+            let lines: Vec<String> = many.iter().take(6).map(|(name, why)| format!("“{name}”: {why}")).collect();
+            (format!("{} items couldn't be deleted.", many.len()), lines.join("\n"))
+        }
+    };
+    if paths.len() > refused.len() {
+        body.push_str("\nNothing was deleted.");
+    }
+    Sheet::Message { title, body }
 }
 
 #[cfg(test)]

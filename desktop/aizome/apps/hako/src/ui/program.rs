@@ -416,6 +416,15 @@ impl Program for Hako {
                     self.open_sheet(cx, w, Sheet::Confirm { window: w, what: Confirm::Erase(entries) });
                 }
             }
+            Msg::AskDelete(w) => {
+                let w = self.owner(w);
+                self.ask_delete(cx, w);
+            }
+            Msg::DeleteChecked(w, sheet) => {
+                if self.windows.contains_key(&w) {
+                    self.open_sheet(cx, w, *sheet);
+                }
+            }
             Msg::AskEmptyTrash(w) => {
                 let w = self.owner(w);
                 if !self.trash_is_empty() {
@@ -427,6 +436,7 @@ impl Program for Hako {
                     cx.close_window(sheet);
                     let work = match what {
                         Confirm::Erase(entries) => Work::Erase { entries },
+                        Confirm::Delete(paths) => Work::Delete { paths },
                         Confirm::EmptyTrash => Work::EmptyTrash,
                     };
                     self.start_job(cx, window, work);

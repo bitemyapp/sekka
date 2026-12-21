@@ -76,12 +76,19 @@ pub fn menu_bar(h: &Hako) -> MenuBar<Msg> {
                     .enabled(has_sel),
             );
     } else {
-        file = file.item(
-            item("Move to Trash", Msg::Trash(w))
-                .shortcut(Shortcut::cmd_key(ShortcutKey::Backspace))
-                .yields_to_text()
-                .enabled(has_sel),
-        );
+        file = file
+            .item(
+                item("Move to Trash", Msg::Trash(w))
+                    .shortcut(Shortcut::cmd_key(ShortcutKey::Backspace))
+                    .yields_to_text()
+                    .enabled(has_sel),
+            )
+            .item(
+                item("Delete Immediately…", Msg::AskDelete(w))
+                    .shortcut(Shortcut::cmd_key(ShortcutKey::Backspace).alt())
+                    .yields_to_text()
+                    .enabled(has_sel),
+            );
     }
     file = file
         .item(
@@ -431,7 +438,10 @@ pub fn item_menu(h: &Hako, w: WindowKey) -> Menu<Msg> {
         let into = Msg::PasteInto(w, one.path.clone());
         m = m.item(MenuItem::new("Paste Into Folder", into).enabled(h.focused_folder(w).is_some()));
     }
-    m.item(MenuItem::new("Copy Path", Msg::CopyPath(w))).separator().item(MenuItem::new("Move to Trash", Msg::Trash(w)))
+    m.item(MenuItem::new("Copy Path", Msg::CopyPath(w)))
+        .separator()
+        .item(MenuItem::new("Move to Trash", Msg::Trash(w)))
+        .item(MenuItem::new("Delete Immediately…", Msg::AskDelete(w)))
 }
 
 impl Hako {

@@ -18,8 +18,9 @@
 //!   the [`Asker`] answers (replace, skip, keep both, merge folders). A
 //!   replaced item is set aside and removed only after its replacement
 //!   is in place, and put back if that fails.
-//! - **Deleting is for the Trash.** [`delete`] removes items only as
-//!   [`trash`] lets it: what's in a trash, emptied or deleted from it.
+//! - **Deleting is asked for.** [`delete`] removes what a person chose
+//!   only as [`trash`] lets it: what's in a trash, emptied or deleted from
+//!   it, and, deleted for good where it is, what could have gone there.
 //!
 //! Work runs on a thread of the caller's: it checks a [`Control`]
 //! between chunks (to pause and cancel), reports [`Progress`], and asks

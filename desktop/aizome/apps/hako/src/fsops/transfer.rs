@@ -243,6 +243,78 @@ pub fn erase(entries: &[trash::Entry], trash: &Trash, env: &mut Env) -> Report {
     report
 }
 
+/// Items outside the Trash, to be deleted for good. A type of its own, so
+/// that neither this nor [`erase`] can be handed the other's items.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OrdinaryPaths(pub Vec<PathBuf>);
+
+/// Delete items where they are, for good. Each is checked again just before
+/// it goes ([`Trash::delete_refusal`]), as it may have changed since the
+/// person was asked. A link is removed, not what it points to.
+pub fn delete_for_good(paths: &OrdinaryPaths, trash: &Trash, env: &mut Env) -> Report {
+    let mut report = Report::default();
+    env.progress.preparing = true;
+    env.report();
+    // What would be refused isn't counted: that might be the whole disk.
+    for p in paths.0.iter().filter(|p| trash.delete_refusal(p).is_none()) {
+        if let Some((n, b)) = delete::measure(p, env.control, u64::MAX) {
+            env.progress.items_total += n;
+            env.progress.bytes_total += b;
+        } else {
+            report.cancelled = true;
+            return report;
+        }
+    }
+    env.progress.preparing = false;
+    'items: for p in &paths.0 {
+        loop {
+            if env.control.checkpoint().is_err() {
+                report.cancelled = true;
+                break 'items;
+            }
+            env.progress.current = Some(p.clone());
+            env.report();
+            let failure = if let Some(why) = trash.delete_refusal(p) {
+                Failure::because(p, "delete", why)
+            } else if let Some(Err(e)) = p.parent().map(sys::may_change) {
+                // Asked first: the removal would give a read-only folder of
+                // ours write permission, and empty a folder it then can't
+                // remove.
+                Failure::new(p, "delete", &e)
+            } else {
+                break;
+            };
+            match env.ask_error(failure.clone()) {
+                ErrorChoice::Retry => continue,
+                ErrorChoice::Skip => report.failed.push((p.clone(), failure.message)),
+                ErrorChoice::Cancel => {
+                    report.cancelled = true;
+                    break 'items;
+                }
+            }
+            continue 'items;
+        }
+        let Env { control, reporter, progress, .. } = &mut *env;
+        let r = delete::remove_tree(p, control, &mut |bytes| {
+            progress.items_done += 1;
+            progress.bytes_done += bytes;
+            reporter.report(progress);
+        });
+        match r {
+            Ok(r) if r.failed.is_empty() => report.done.push((p.clone(), p.clone())),
+            Ok(r) => {
+                let (inner, why) = r.failed[0].clone();
+                report.failed.push((p.clone(), format!("{}: {why}", inner.display())));
+            }
+            Err(Cancelled) => {
+                report.cancelled = true;
+                break;
+            }
+        }
+    }
+    report
+}
+
 /// Empty every trash can, infos without items included.
 pub fn empty_trash(trash: &Trash, env: &mut Env) -> Report {
     let entries = trash.list();

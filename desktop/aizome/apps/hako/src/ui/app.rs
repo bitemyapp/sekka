@@ -22,6 +22,7 @@ use crate::fsops::archive::{self, Format};
 use crate::fsops::names;
 use crate::fsops::sys;
 use crate::fsops::transfer::Mode;
+use crate::fsops::transfer::OrdinaryPaths;
 use crate::fsops::trash::{self, Trash};
 use crate::fsops::undo::{History, Record, Step};
 use crate::model::bookmarks;
@@ -136,6 +137,7 @@ pub enum Sheet {
 #[derive(Clone, Debug)]
 pub enum Confirm {
     Erase(Vec<trash::Entry>),
+    Delete(OrdinaryPaths),
     EmptyTrash,
 }
 
@@ -247,6 +249,10 @@ pub enum Msg {
     Trash(WindowKey),
     PutBack(WindowKey),
     AskErase(WindowKey),
+    /// Delete the selection for good, where it isn't the Trash's listing.
+    AskDelete(WindowKey),
+    /// What to ask, or why not, now the selection has been looked at.
+    DeleteChecked(WindowKey, Box<Sheet>),
     AskEmptyTrash(WindowKey),
     Confirmed(WindowKey),
     Compress(WindowKey, Format),

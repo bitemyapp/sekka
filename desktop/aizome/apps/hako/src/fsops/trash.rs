@@ -150,6 +150,49 @@ impl Trash {
         None
     }
 
+    /// Why `path` can't be deleted for good from where it is, if it can't:
+    /// what keeps it from the Trash, and more, as nothing brings back what
+    /// this takes. `path` must be written out plainly: a slash at the end or
+    /// a `..` would have the system follow a link these checks didn't.
+    pub fn delete_refusal(&self, path: &Path) -> Option<String> {
+        if path.is_absolute() && names::normalize(path).as_os_str() != path.as_os_str() {
+            return Some("its path isn't written out plainly".into());
+        }
+        if let Some(why) = self.refusal(path) {
+            return Some(why);
+        }
+        let real = real_path(path);
+        // The home folder as it's named, where that is a link itself.
+        if let Some(home) = &self.home_dir
+            && (home.starts_with(&real) || real_path(home).starts_with(&real))
+        {
+            return Some("it's the home folder, or holds it".into());
+        }
+        // Every disk's can, not only the home one.
+        if self.home.starts_with(&real) || self.cans().iter().any(|c| c.root.starts_with(&real)) {
+            return Some("it holds the Trash".into());
+        }
+        let meta = match fs::symlink_metadata(path) {
+            Ok(m) => m,
+            Err(e) => return Some(super::describe(&e)),
+        };
+        let mounts = self.topdirs.clone().unwrap_or_else(all_mount_points);
+        if mounts.contains(&real) {
+            return Some("it's where a disk is mounted".into());
+        }
+        // Another disk mounted further down is left alone by the removal,
+        // which sees it's another filesystem. A folder of the same disk
+        // mounted there looks like any other, and would be emptied.
+        if meta.is_dir()
+            && mounts
+                .iter()
+                .any(|m| m.starts_with(&real) && fs::symlink_metadata(m).is_ok_and(|m| m.dev() == meta.dev()))
+        {
+            return Some("a folder inside it is mounted from the same disk".into());
+        }
+        None
+    }
+
     /// Whether `real` (a real path) is a can or inside one.
     pub fn in_a_can(&self, real: &Path) -> bool {
         let home_trash = fs::canonicalize(&self.home).unwrap_or_else(|_| self.home.clone());
@@ -607,6 +650,15 @@ impl PrivateMode for OpenOptions {
 pub fn mount_points() -> Vec<PathBuf> {
     let text = fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
     parse_mountinfo(&text).into_iter().map(|m| m.mount_point).collect()
+}
+
+/// Where anything at all is mounted, the system's own filesystems too.
+fn all_mount_points() -> Vec<PathBuf> {
+    let text = fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
+    text.lines()
+        .filter_map(|l| l.split(' ').nth(4))
+        .map(|p| PathBuf::from(OsString::from_vec(unescape_octal(p))))
+        .collect()
 }
 
 /// A mounted filesystem.

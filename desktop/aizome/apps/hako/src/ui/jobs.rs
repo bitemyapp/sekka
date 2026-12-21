@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use aizome_kit::{MsgSender, WindowKey};
 
 use crate::fsops::archive::{self, Format};
-use crate::fsops::transfer::{self, Mode};
+use crate::fsops::transfer::{self, Mode, OrdinaryPaths};
 use crate::fsops::trash::{self, Trash};
 use crate::fsops::undo::{self, Record, Step, items_label};
 use crate::fsops::{Asker, Conflict, Control, Env, ErrorChoice, Failure, Progress, Report, Reporter, Resolution};
@@ -43,6 +43,10 @@ pub enum Work {
         entries: Vec<trash::Entry>,
     },
     EmptyTrash,
+    /// Deleting for good what isn't in the Trash.
+    Delete {
+        paths: OrdinaryPaths,
+    },
     Compress {
         items: Vec<PathBuf>,
         archive: PathBuf,
@@ -82,6 +86,7 @@ impl Work {
                 if entries.len() == 1 { "1 item".to_owned() } else { format!("{} items", entries.len()) }
             ),
             Work::EmptyTrash => "Emptying the Trash".into(),
+            Work::Delete { paths } => format!("Deleting {} for good", what(&paths.0)),
             Work::Compress { archive, .. } => format!("Compressing into “{}”", dest_name(archive)),
             Work::Extract { archive, .. } => format!("Extracting “{}”", dest_name(archive)),
             Work::Invert { step, redo } => format!("{} {}", if *redo { "Redoing" } else { "Undoing" }, step.label),
@@ -286,6 +291,10 @@ pub fn run(work: Work, trash: &Trash, env: &mut Env) -> Done {
             let changed = trash.cans().iter().map(|c| c.files()).collect();
             let report = transfer::empty_trash(trash, env);
             Done { report, step: None, inverted: None, changed }
+        }
+        Work::Delete { paths } => {
+            let report = transfer::delete_for_good(&paths, trash, env);
+            Done { report, step: None, inverted: None, changed: parents(&paths.0) }
         }
         Work::Compress { items, archive: to, format } => {
             let report = archive::compress(&items, &to, format, env);

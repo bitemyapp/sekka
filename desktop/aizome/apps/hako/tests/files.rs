@@ -11,7 +11,7 @@ use aizome_kit::testing::Harness;
 use aizome_kit::theme::ThemeChoice;
 use aizome_kit::{DragSource, Point, Rect, Vec2, WindowKey};
 use common::*;
-use hako::ui::app::{Request, Sheet};
+use hako::ui::app::{Options, Request, Sheet};
 use hako::ui::browser::Loc;
 use hako::ui::fileview::Layout;
 use hako::ui::{Hako, Msg};
@@ -1427,10 +1427,46 @@ fn a_folder_isnt_pasted_into_itself_by_way_of_a_link() {
     let at = row_at(&h, w, col, row);
     h.press(w, at, PointerButton::Right, 1);
     h.release(w, at, PointerButton::Right);
-    // From the foot of the menu: Move to Trash, Copy Path, Paste Into Folder.
-    for k in [NamedKey::ArrowUp, NamedKey::ArrowUp, NamedKey::ArrowUp, NamedKey::Enter] {
+    // From the foot of the menu: Delete Immediately…, Move to Trash, Copy Path,
+    // Paste Into Folder.
+    for k in [NamedKey::ArrowUp, NamedKey::ArrowUp, NamedKey::ArrowUp, NamedKey::ArrowUp, NamedKey::Enter] {
         h.key(w, Key::Named(k), Modifiers::default());
     }
     assert!(wait_for(&mut h, |p| p.sheets.values().any(|s| matches!(s, Sheet::Message { .. }))), "it's refused");
     assert_eq!(std::fs::read_dir(folder).unwrap().count(), 0);
+}
+
+#[test]
+fn deleting_for_good_refuses_what_it_must_and_takes_a_link_not_its_target() {
+    let s = Sandbox::new("files-delete-for-good");
+    s.file("home/disk/kept.txt", "kept");
+    std::os::unix::fs::symlink(s.home().join("disk"), s.home().join("way-to-disk")).unwrap();
+    let mut opts = Options::sandbox(s.path());
+    // Browsing starts above the home folder, so that it can be selected.
+    opts.home = s.path().to_path_buf();
+    // Stands in for a disk's mount point.
+    opts.trash.topdirs = Some(vec![s.home().join("disk")]);
+    let mut h = Harness::with(Hako::new(opts), appearance(ThemeChoice::Night), false);
+    settle(&mut h);
+    let w = h.window();
+    h.focus_window(w, true);
+    h.send(Msg::SetLayout(w, Layout::List));
+    let ask = |h: &mut Harness<Hako>, dir: PathBuf, col: usize, name: &str| {
+        h.send(Msg::GoPath(w, dir));
+        settle(h);
+        click_name(h, w, col, name);
+        h.key(w, Key::Named(NamedKey::Backspace), Modifiers::SUPER | Modifiers::ALT);
+        settle(h);
+    };
+    let refused = [(s.path().to_path_buf(), 0, "home", "home folder"), (s.home(), 1, "disk", "disk is mounted")];
+    for (dir, col, name, why) in refused {
+        ask(&mut h, dir, col, name);
+        assert!(h.texts(w).iter().any(|t| t.contains(why)), "refused: {:?}", h.texts(w));
+        assert!(h.click_text(w, "OK"));
+    }
+    ask(&mut h, s.home(), 1, "way-to-disk");
+    assert!(h.click_text(w, "Delete"));
+    settle(&mut h);
+    assert!(s.home().join("way-to-disk").symlink_metadata().is_err());
+    assert!(s.home().join("disk/kept.txt").exists());
 }
