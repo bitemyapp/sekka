@@ -5,16 +5,19 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use aizome_kit::prelude::*;
+use aizome_kit::sidestep_ui::Cursor;
 use aizome_kit::{column, row};
 
 use super::app::{Hako, Msg};
 use super::browser::{Browser, Column, Load, Loc};
+use super::click_away::click_away;
 use super::dnd::{self, Dest};
 use super::dragout::handle;
 use super::fileview::{Detail, Handlers, Layout, file_view};
 use super::keys::{self, KEY_DOT};
 use super::look;
-use super::sidebar::{Crumb, PlaceRow, caption};
+use super::menus::crumb_menu;
+use super::sidebar::{Crumb, PlaceRow, caption, crumb_room};
 use super::strip::strip;
 use crate::model::entry::Entry;
 use crate::model::format;
@@ -26,8 +29,17 @@ pub fn window(h: &Hako, w: WindowKey, b: &Browser) -> Element<Msg> {
     b.spots.retain(|id| {
         id < n || (dnd::SIDEBAR..dnd::SIDEBAR + 64).contains(&id) || (dnd::PATHBAR..dnd::PATHBAR + 64).contains(&id)
     });
-    let main =
-        sidebar_layout(sidebar(h, w, b), content(h, w, b)).first_size(h.settings.sidebar).on_resize(Msg::SidebarWidth);
+    let side = click_away(sidebar(h, w, b), b.path_edit.is_some().then_some(Msg::PathDismiss(w)), None)
+        .width(Length::Fill)
+        .height(Length::Fill);
+    // What no file view covers (the preview, the strip's empty end) closes
+    // the location field too. The area stays when there's no field, so that
+    // what's in it keeps its state.
+    let mut rest = mouse_area(content(h, w, b)).width(Length::Fill).height(Length::Fill);
+    if b.path_edit.is_some() {
+        rest = rest.on_press(Msg::PathDismiss(w));
+    }
+    let main = sidebar_layout(side, Element::from(rest)).first_size(h.settings.sidebar).on_resize(Msg::SidebarWidth);
     let body =
         column![toolbar(h, w, b), pathbar(h, w, b), main, status(h, w, b)].width(Length::Fill).height(Length::Fill);
     let body = dnd::window_bounds(body.into(), b.spots.clone());
@@ -61,7 +73,7 @@ pub fn window_key(k: &aizome_kit::sidestep_ui::KeyEvent) -> Option<Msg> {
     {
         return Some(Msg::IconStep(WindowKey::NONE, 1));
     }
-    Shortcut::cmd('G').shift().matches(k).then_some(Msg::EditPath(WindowKey::NONE))
+    Shortcut::cmd('G').shift().matches(k).then_some(Msg::EditPath(WindowKey::NONE, None))
 }
 
 fn toolbar(h: &Hako, w: WindowKey, b: &Browser) -> Element<Msg> {
@@ -127,14 +139,13 @@ fn toolbar(h: &Hako, w: WindowKey, b: &Browser) -> Element<Msg> {
     }
     items.push(spacer().into());
     let query = b.search.as_ref().map(|s| s.query.clone()).unwrap_or_default();
-    items.push(
-        search_field(&query)
-            .id("search")
-            .width(220.0)
-            .placeholder("Search")
-            .on_change(move |s| Msg::Search(w, s))
-            .into(),
-    );
+    let search = search_field(&query)
+        .id("search")
+        .width(220.0)
+        .placeholder("Search")
+        .on_change(move |s| Msg::Search(w, s))
+        .into();
+    items.push(click_away(search, b.path_edit.is_some().then_some(Msg::PathDismiss(w)), Some(Cursor::Text)));
     aizome_kit::toolbar(items)
 }
 
@@ -142,13 +153,15 @@ fn toolbar(h: &Hako, w: WindowKey, b: &Browser) -> Element<Msg> {
 /// place to go and to drop into; or, while editing (❖L), the location.
 fn pathbar(h: &Hako, w: WindowKey, b: &Browser) -> Element<Msg> {
     let inner: Element<Msg> = if let Some(text) = &b.path_edit {
+        // All of it, or the caret after it.
+        let selected = if b.path_select_all { 0..text.len() } else { text.len()..text.len() };
         row![
             // The field is new each time the bar is edited (the folders
-            // show in between), so each time it starts with the caret
-            // after the folder's path.
+            // show in between), so each time it starts this way, and only
+            // then: typing doesn't select it again.
             text_field(text)
                 .id("location")
-                .select_on_focus(text.len()..text.len())
+                .select_on_focus(selected)
                 .mono()
                 .placeholder("A folder or file: ~/Documents, /etc")
                 .error(b.path_error.clone())
@@ -184,36 +197,54 @@ fn pathbar(h: &Hako, w: WindowKey, b: &Browser) -> Element<Msg> {
         let mut items: Vec<Element<Msg>> = Vec::new();
         let crumbs = crumbs(h, b);
         let n = crumbs.len();
+        // The folder shown: the last crumb, or the one before a selected
+        // file's.
+        let shown = crumbs.iter().rposition(|c| !matches!(c.kind, CrumbKind::File(_)));
         let lit = b.drag.as_ref().and_then(|d| d.target.as_ref()).map(|t| t.spot);
-        for (i, (label, icon, path)) in crumbs.into_iter().enumerate() {
+        for (i, PathCrumb { label, icon, kind }) in crumbs.into_iter().enumerate() {
             if i > 0 {
                 items.push(super::view::chevron());
             }
             let id = dnd::PATHBAR + i as u64;
-            let dest =
-                path.as_ref().map(|p| if p == Path::new("\u{0}trash") { Dest::Trash } else { Dest::Folder(p.clone()) });
-            let on_press = path
-                .as_ref()
-                .filter(|_| i + 1 < n)
-                .map(|p| if p == Path::new("\u{0}trash") { Msg::Go(w, Loc::Trash) } else { Msg::GoPath(w, p.clone()) });
-            items.push(
-                Crumb {
-                    icon,
-                    label: label.into(),
-                    current: i + 1 == n,
-                    lit: lit == Some(id),
-                    on_press,
-                    drop: dest.map(|d| (d, id, b.spots.clone(), drop_fn(w))),
-                }
-                .into(),
-            );
+            let dest = match &kind {
+                CrumbKind::Folder(p) => Some(Dest::Folder(p.clone())),
+                CrumbKind::Trash => Some(Dest::Trash),
+                CrumbKind::Recent | CrumbKind::File(_) => None,
+            };
+            let on_press = match &kind {
+                CrumbKind::Folder(p) if shown != Some(i) => Some(Msg::GoPath(w, p.clone())),
+                _ => None,
+            };
+            let mut crumb: Element<Msg> = Crumb {
+                icon,
+                label: label.into(),
+                current: i + 1 == n,
+                lit: lit == Some(id),
+                on_press,
+                drop: dest.map(|d| (d, id, b.spots.clone(), drop_fn(w))),
+            }
+            .into();
+            // A crumb that goes nowhere on a press takes a double click to
+            // type from.
+            if shown == Some(i) || matches!(kind, CrumbKind::File(_)) {
+                let path = match &kind {
+                    CrumbKind::Folder(p) | CrumbKind::File(p) => Some(p.clone()),
+                    CrumbKind::Trash | CrumbKind::Recent => None,
+                };
+                crumb = mouse_area(crumb).on_double_click(Msg::EditPath(w, path)).into();
+            }
+            if let Some(menu) = crumb_menu(h, w, &kind) {
+                crumb = context_menu(crumb, menu).into();
+            }
+            items.push(crumb);
         }
-        items.push(spacer().into());
+        let folder = b.target_folder().map(Path::to_path_buf);
+        items.push(mouse_area(crumb_room()).on_double_click(Msg::EditPath(w, folder)).width(Length::Fill).into());
         items.push(
             icon_button(Icon::Pencil)
                 .compact()
                 .plain()
-                .on_press(Msg::EditPath(w))
+                .on_press(Msg::EditPath(w, None))
                 .tooltip("Go to a folder (❖L)")
                 .label("Go to a folder")
                 .into(),
@@ -227,8 +258,25 @@ pub(crate) fn chevron<Msg: 'static>() -> Element<Msg> {
     icon(Icon::ChevronRight).size(10.0).role(Role::Faint).into()
 }
 
-/// The path bar's folders: label, icon, path (`\0trash` for the Trash).
-fn crumbs(h: &Hako, b: &Browser) -> Vec<(String, Option<Icon>, Option<PathBuf>)> {
+/// One entry of the path bar.
+struct PathCrumb {
+    label: String,
+    icon: Option<Icon>,
+    kind: CrumbKind,
+}
+
+/// What a crumb stands for.
+pub(super) enum CrumbKind {
+    Folder(PathBuf),
+    Trash,
+    Recent,
+    /// The file selected in the last folder.
+    File(PathBuf),
+}
+
+/// The path bar's crumbs, from the top down.
+fn crumbs(h: &Hako, b: &Browser) -> Vec<PathCrumb> {
+    let crumb = |label: String, icon, kind| PathCrumb { label, icon, kind };
     let mut out = Vec::new();
     match b.location() {
         Some(Loc::Folder(p)) => {
@@ -242,10 +290,10 @@ fn crumbs(h: &Hako, b: &Browser) -> Vec<(String, Option<Icon>, Option<PathBuf>)>
                 .max_by_key(|(m, _)| m.as_os_str().len());
             let (start, rest) = if let Some((m, v)) = volume.filter(|(m, _)| !home.starts_with(m)) {
                 let icon = look::place_icon(volume_kind(v)).0;
-                out.push((v.name.clone(), Some(icon), Some(m.clone())));
+                out.push(crumb(v.name.clone(), Some(icon), CrumbKind::Folder(m.clone())));
                 (m.clone(), p.strip_prefix(&m).unwrap_or(Path::new("")).to_path_buf())
             } else if p.starts_with(home) {
-                out.push(("Home".to_owned(), Some(Icon::House), Some(home.clone())));
+                out.push(crumb("Home".to_owned(), Some(Icon::House), CrumbKind::Folder(home.clone())));
                 (home.clone(), p.strip_prefix(home).unwrap_or(Path::new("")).to_path_buf())
             } else {
                 let name = h
@@ -254,22 +302,22 @@ fn crumbs(h: &Hako, b: &Browser) -> Vec<(String, Option<Icon>, Option<PathBuf>)>
                     .filter(|d| d.path == Path::new("/"))
                     .map(|d| d.name.clone())
                     .unwrap_or_else(|| "Computer".into());
-                out.push((name, Some(Icon::HardDrive), Some(PathBuf::from("/"))));
+                out.push(crumb(name, Some(Icon::HardDrive), CrumbKind::Folder(PathBuf::from("/"))));
                 (PathBuf::from("/"), p.strip_prefix("/").unwrap_or(p).to_path_buf())
             };
             let mut at = start;
             for c in rest.components() {
                 at.push(c);
-                out.push((c.as_os_str().to_string_lossy().into_owned(), None, Some(at.clone())));
+                out.push(crumb(c.as_os_str().to_string_lossy().into_owned(), None, CrumbKind::Folder(at.clone())));
             }
         }
-        Some(Loc::Trash) => out.push(("Trash".into(), Some(Icon::Trash), Some(PathBuf::from("\u{0}trash")))),
-        Some(Loc::Recent) => out.push(("Recent".into(), Some(Icon::Clock), None)),
+        Some(Loc::Trash) => out.push(crumb("Trash".into(), Some(Icon::Trash), CrumbKind::Trash)),
+        Some(Loc::Recent) => out.push(crumb("Recent".into(), Some(Icon::Clock), CrumbKind::Recent)),
         None => {}
     }
     // A file selected in the last folder.
     if let Some(e) = b.columns.last().and_then(Column::single).filter(|e| !e.is_folder()) {
-        out.push((e.display.clone(), None, None));
+        out.push(crumb(e.display.clone(), None, CrumbKind::File(e.path.clone())));
     }
     out
 }
@@ -400,6 +448,7 @@ fn content(h: &Hako, w: WindowKey, b: &Browser) -> Element<Msg> {
             key: Box::new(move |k| match k {
                 super::fileview::ViewKey::QuickLook => Msg::QuickLook(w),
                 super::fileview::ViewKey::Escape => Msg::EndSearch(w),
+                super::fileview::ViewKey::ClickAway => Msg::PathDismiss(w),
                 _ => Msg::Nop,
             }),
             menu: Box::new(move |row, at| Msg::SearchMenu(w, row, at)),
@@ -419,6 +468,7 @@ fn content(h: &Hako, w: WindowKey, b: &Browser) -> Element<Msg> {
             .now(h.now())
             .icon_size(h.settings.icon_size.of(Layout::List))
             .selected(Rc::new((*s.selected).clone()))
+            .click_away(b.path_edit.is_some())
             .details(vec![Detail::Name, Detail::Where, Detail::Modified, Detail::Size])
             .thumbs(h.thumbs.clone())
             .message(Some(message))
@@ -492,6 +542,7 @@ fn column_view(h: &Hako, w: WindowKey, b: &Browser, i: usize, c: &Column, layout
         .thumbs(h.thumbs.clone())
         .message(message)
         .dest(dest)
+        .click_away(b.path_edit.is_some())
         .details(details)
         .sort(h.settings.sort.key, h.settings.sort.ascending);
     if let Some((row, g)) = c.scroll {

@@ -1,7 +1,7 @@
 //! Hako's menus: the menu bar (published to the shell, or drawn in the
 //! window) and the context menus of items and places.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use aizome_kit::prelude::*;
 
@@ -9,6 +9,7 @@ use super::app::{Hako, Msg};
 use super::browser::{Browser, Loc};
 use super::fileview::Layout;
 use super::settings::IconSizes;
+use super::view::CrumbKind;
 use crate::fsops::archive::{self, Format};
 use crate::model::entry::SortKey;
 
@@ -220,7 +221,7 @@ pub fn menu_bar(h: &Hako) -> MenuBar<Msg> {
         .item(item("Trash", Msg::Go(w, Loc::Trash)))
         .separator()
         // Listed once; ⇧❖G does it too (`view::window_key`).
-        .item(item("Go to Folder…", Msg::EditPath(w)).shortcut(Shortcut::cmd('L')));
+        .item(item("Go to Folder…", Msg::EditPath(w, None)).shortcut(Shortcut::cmd('L')));
 
     MenuBar::standard(&aizome_kit::AppInfo::new(crate::APP_ID, "Hako", "Files"))
         .with_file_menu(file)
@@ -289,6 +290,30 @@ fn open_in_terminal(w: WindowKey, dir: PathBuf) -> MenuItem<Msg> {
     MenuItem::new("Open in Terminal", Msg::OpenTerminal(w, dir))
 }
 
+fn open_in_new_window(loc: Loc) -> MenuItem<Msg> {
+    MenuItem::new("Open in New Window", Msg::OpenInNewWindow(loc))
+}
+
+/// The menu of a crumb in window `w`'s path bar, if it has one: it acts on
+/// the crumb's own path, not on the selection.
+pub(super) fn crumb_menu(h: &Hako, w: WindowKey, kind: &CrumbKind) -> Option<Menu<Msg>> {
+    let copy = |p: &Path| MenuItem::new("Copy Path", Msg::CopyPathOf(p.to_path_buf()));
+    let edit = |p: &Path| MenuItem::new("Edit Path", Msg::EditPath(w, Some(p.to_path_buf())));
+    let m = Menu::new("");
+    Some(match kind {
+        CrumbKind::Folder(p) => {
+            let mut m = m.item(copy(p));
+            if !h.opts.trash.names_a_can(p) {
+                m = m.item(open_in_terminal(w, p.clone()));
+            }
+            m.item(open_in_new_window(Loc::Folder(p.clone()))).item(edit(p))
+        }
+        CrumbKind::File(p) => m.item(copy(p)).item(edit(p)),
+        CrumbKind::Trash => m.item(open_in_new_window(Loc::Trash)),
+        CrumbKind::Recent => return None,
+    })
+}
+
 /// The menu of what's selected in window `w` (or of where it is, if
 /// nothing is).
 pub fn item_menu(h: &Hako, w: WindowKey) -> Menu<Msg> {
@@ -326,7 +351,7 @@ pub fn item_menu(h: &Hako, w: WindowKey) -> Menu<Msg> {
             m = m.item(open_in_terminal(w, dir));
         }
         if !in_trash {
-            m = m.item(MenuItem::new("Open in New Window", Msg::OpenInNewWindow(Loc::Folder(one.path.clone()))));
+            m = m.item(open_in_new_window(Loc::Folder(one.path.clone())));
         }
     }
     if elsewhere && let [one] = sel.as_slice() {

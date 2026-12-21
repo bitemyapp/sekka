@@ -59,6 +59,15 @@ impl Hako {
         }
     }
 
+    /// Close window `w`'s location field, if it is open, leaving the
+    /// keyboard where it is.
+    pub(crate) fn dismiss_path(&mut self, w: WindowKey) {
+        if let Some(b) = self.windows.get_mut(&w) {
+            b.path_edit = None;
+            b.path_error = None;
+        }
+    }
+
     pub(crate) fn on_select(&mut self, cx: &mut Cx<Msg>, w: WindowKey, col: usize, rows: Vec<usize>) {
         let g = self.next_gen();
         let Some(b) = self.windows.get_mut(&w) else { return };
@@ -96,8 +105,10 @@ impl Hako {
             ViewKey::QuickLook => cx.send(Msg::QuickLook(w)),
             ViewKey::Rename => self.start_rename(cx, w),
             ViewKey::ClickAway => {
-                // A click away from a name being edited keeps it.
+                // A click away from a name being edited keeps it; one away
+                // from the location field drops what was typed.
                 self.commit_rename(cx, w);
+                self.dismiss_path(w);
             }
             ViewKey::Escape => {
                 let renaming = self.windows.get(&w).is_some_and(|b| b.rename.is_some());

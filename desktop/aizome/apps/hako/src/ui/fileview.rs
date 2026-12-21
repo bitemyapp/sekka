@@ -101,7 +101,7 @@ pub enum ViewKey {
     Rename,
     /// Escape.
     Escape,
-    /// A click on the view away from the name being edited.
+    /// A press on the view away from the name or the location being edited.
     ClickAway,
 }
 
@@ -152,6 +152,7 @@ pub struct FileView<Msg> {
     sort: (SortKey, bool),
     scroll_to: Option<(usize, u64)>,
     rename: Option<(usize, Element<Msg>)>,
+    click_away: bool,
     spots: Spots,
     handlers: Rc<Handlers<Msg>>,
     now: i64,
@@ -191,6 +192,7 @@ pub fn file_view<Msg>(
         sort: (SortKey::Name, true),
         scroll_to: None,
         rename: None,
+        click_away: false,
         spots,
         handlers,
         now: format::now(),
@@ -269,6 +271,13 @@ impl<Msg> FileView<Msg> {
     /// A field over `row`'s name, renaming it.
     pub fn rename(mut self, row: usize, field: Element<Msg>) -> Self {
         self.rename = Some((row, field));
+        self
+    }
+
+    /// A field outside the view is being edited, so a press on the view
+    /// is a click away from it.
+    pub fn click_away(mut self, on: bool) -> Self {
+        self.click_away = on;
         self
     }
 }
@@ -897,14 +906,6 @@ impl<Msg: Clone + Send + 'static> Widget for ViewWidget<Msg> {
                     self.drag_thumb(cx, *pos, &t);
                     return Status::Handled;
                 }
-                if self.v.layout == Layout::List && pos.y < self.header(&t) {
-                    if *button == PointerButton::Left
-                        && let Some(key) = self.detail_at(pos.x).and_then(Detail::sort_key)
-                    {
-                        self.emit(cx, (self.v.handlers.sort)(key));
-                    }
-                    return Status::Handled;
-                }
                 let row = self.hit(*pos, off, &t);
                 // Before anything a click does here: this window stays as
                 // it is.
@@ -916,9 +917,17 @@ impl<Msg: Clone + Send + 'static> Widget for ViewWidget<Msg> {
                     self.emit(cx, (self.v.handlers.open_window)(e.path.clone()));
                     return Status::Handled;
                 }
-                if self.rename_row.is_some() {
-                    // A click away from the field ends the renaming.
+                if self.rename_row.is_some() || self.v.click_away {
+                    // A click away from the field ends the editing.
                     self.emit(cx, (self.v.handlers.key)(ViewKey::ClickAway));
+                }
+                if self.v.layout == Layout::List && pos.y < self.header(&t) {
+                    if *button == PointerButton::Left
+                        && let Some(key) = self.detail_at(pos.x).and_then(Detail::sort_key)
+                    {
+                        self.emit(cx, (self.v.handlers.sort)(key));
+                    }
+                    return Status::Handled;
                 }
                 cx.request_focus();
                 match button {

@@ -211,11 +211,16 @@ pub enum Msg {
     DefaultIconSize(WindowKey),
     SidebarWidth(f64),
     // The location bar.
-    EditPath(WindowKey),
+    /// Type a location: starting from the folder shown, with the caret at
+    /// its end, or from this path, selected whole.
+    EditPath(WindowKey, Option<PathBuf>),
     FocusSearch(WindowKey),
     PathText(WindowKey, String),
     PathSubmit(WindowKey),
     PathCancel(WindowKey),
+    /// A press elsewhere closed the field: the keyboard stays where the
+    /// press put it.
+    PathDismiss(WindowKey),
     // Renaming.
     StartRename(WindowKey),
     RenameText(WindowKey, String),
@@ -243,6 +248,8 @@ pub enum Msg {
     Cut(WindowKey),
     Paste(WindowKey, bool),
     CopyPath(WindowKey),
+    /// This path's text, whatever is selected.
+    CopyPathOf(PathBuf),
     SelectAll(WindowKey),
     Undo,
     Redo,

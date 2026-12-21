@@ -365,6 +365,16 @@ own; a middle click on a folder's row does the same and leaves the window
 clicked as it was. The Trash's listing has neither. In the list's header only
 a left click sorts.
 
+In the path bar, a folder above the one shown opens on a click. A double
+click on the folder shown, on the selected file's name or on the empty space
+opens the location field with that path selected, ready to copy or replace
+(Trash and Recent have no path, so it opens empty); the pencil and ❖L open it
+with the caret at the end instead. A right click on a folder's name offers
+Copy Path, Open in Terminal (not inside the Trash), Open in New Window and
+Edit Path for that folder; the selected file's has Copy Path and Edit Path, the
+Trash's Open in New Window. A click in the files, the sidebar or the search
+field closes the location field and does what it would have done.
+
 Refreshing a listing keeps a still-selected folder's deeper columns
 open. If that folder leaves the listing (including Put Back from Trash),
 its obsolete columns close and keyboard focus returns to the surviving

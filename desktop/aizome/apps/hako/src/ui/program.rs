@@ -251,12 +251,16 @@ impl Program for Hako {
             Msg::SidebarWidth(wd) => {
                 self.settings.sidebar = wd;
             }
-            Msg::EditPath(w) => {
+            Msg::EditPath(w, path) => {
                 let w = self.owner(w);
                 if let Some(b) = self.windows.get_mut(&w) {
-                    // The folder shown and a slash, the caret after them
-                    // (the field's doing): what's typed goes on below it.
-                    let text = match b.location() {
+                    b.path_select_all = path.is_some();
+                    // A path asked for is there to be copied or replaced, so
+                    // it comes as it is. Otherwise the folder shown and a
+                    // slash, the caret after them (the field's doing): what's
+                    // typed goes on below it.
+                    let text = match path.map(Loc::Folder).as_ref().or(b.location()) {
+                        Some(Loc::Folder(p)) if b.path_select_all => p.display().to_string(),
                         Some(Loc::Folder(p)) => {
                             let mut text = p.display().to_string();
                             if !text.ends_with('/') {
@@ -447,6 +451,7 @@ impl Program for Hako {
                 let w = self.owner(w);
                 self.copy(cx, w, false);
             }
+            Msg::PathDismiss(w) => self.dismiss_path(w),
             Msg::Cut(w) => {
                 let w = self.owner(w);
                 self.copy(cx, w, true);
@@ -463,6 +468,7 @@ impl Program for Hako {
                     cx.set_clipboard_text(&uri::plain_paths(&ps));
                 }
             }
+            Msg::CopyPathOf(p) => cx.set_clipboard_text(&uri::plain_paths(&[p])),
             Msg::SelectAll(w) => {
                 let w = self.owner(w);
                 let g = self.next_gen();

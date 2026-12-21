@@ -370,9 +370,9 @@ fn super_backspace_in_the_location_field_edits_its_text() {
     h.type_text(w, "~/Documents\n");
     settle(&mut h);
     assert_eq!(h.program().browser(w).unwrap().location(), Some(&Loc::Folder(s.home().join("Documents"))));
-    // It's the field's only while the field has the keyboard: with the
-    // field still open and the keyboard back in a column, it's Move to
-    // Trash's again.
+    // It's the field's only while the field has the keyboard: a press in a
+    // column closes the field and takes the keyboard there, and it's Move
+    // to Trash's again.
     h.send(Msg::GoPath(w, notes.clone()));
     settle(&mut h);
     h.command(w, 'l');
@@ -382,7 +382,7 @@ fn super_backspace_in_the_location_field_edits_its_text() {
     h.click_with(w, at, Modifiers::NONE);
     assert_eq!(h.focused_name(w).as_deref(), Some("col-1"));
     assert_eq!(selected(&h, w), ["notes.txt"]);
-    assert!(field(&h).is_some());
+    assert!(field(&h).is_none());
     h.named(w, NamedKey::Backspace, Modifiers::SUPER);
     settle(&mut h);
     assert!(!notes.exists());
@@ -1332,4 +1332,28 @@ fn middle_click_opens_a_folder_in_a_new_window() {
     assert_eq!(at_folder(second), Some(Loc::Folder(s.home().join("work/sidestep"))));
     assert_eq!(at_folder(first), Some(Loc::Folder(s.home().join("work"))));
     assert_eq!(selected(&h, first), ["notes.txt"]);
+}
+
+/// With a file selected, a double click on the folder's own crumb (not the
+/// last one then) types from that folder's path, selected whole.
+#[test]
+fn double_click_on_the_current_crumb_edits_the_folders_path() {
+    let s = Sandbox::new("crumb-double-click");
+    populate(&s);
+    let (mut h, w) = open(&s, "work/notes.txt", Layout::Column);
+    let field = |h: &Harness<Hako>| h.program().browser(w).unwrap().path_edit.clone();
+    let work = s.home().join("work").display().to_string();
+    // The path bar comes before the columns, so this is the crumb.
+    let at = h.find(w, "work").unwrap().center();
+    for clicks in [1, 2] {
+        h.press(w, at, PointerButton::Left, clicks);
+        h.release(w, at, PointerButton::Left);
+    }
+    assert_eq!(field(&h).as_deref(), Some(work.as_str()));
+    assert_eq!(h.focused_name(w).as_deref(), Some("location"));
+    // All of it is selected: typing replaces it.
+    h.type_text(w, "~");
+    assert_eq!(field(&h).as_deref(), Some("~"));
+    h.named(w, NamedKey::Escape, Modifiers::NONE);
+    assert_eq!(field(&h), None);
 }

@@ -165,6 +165,8 @@ pub struct Browser {
     pub rename: Option<Rename>,
     pub path_edit: Option<String>,
     pub path_error: Option<String>,
+    /// The location field opens with its text selected.
+    pub path_select_all: bool,
     pub search: Option<Search>,
     pub drag: Option<Drag>,
     /// Which column the strip keeps in sight, and when it was asked.
@@ -186,6 +188,7 @@ impl Browser {
             rename: None,
             path_edit: None,
             path_error: None,
+            path_select_all: false,
             search: None,
             drag: None,
             reveal: (0, 0),
