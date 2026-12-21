@@ -11,6 +11,7 @@ use super::app::{Confirm, Hako, Msg, Sheet};
 use super::browser::Loc;
 use super::fileview::Layout;
 use super::jobs::{Answer, Work};
+use super::settings::IconSizes;
 use crate::fsops::ErrorChoice;
 use crate::model::entry::{Entry, SortKey};
 use crate::model::uri;
@@ -233,6 +234,19 @@ impl Program for Hako {
             }
             Msg::ColumnWidth(wd) => {
                 self.settings.column_width = wd;
+            }
+            // Kept as the column width is: saved with the next save.
+            Msg::IconStep(w, by) => {
+                if let Some(layout) = self.shown_layout(self.owner(w)) {
+                    let size = self.settings.icon_size.stepped(layout, by);
+                    self.settings.icon_size.set(layout, size);
+                }
+            }
+            Msg::DefaultIconSize(w) => {
+                if let Some(layout) = self.shown_layout(self.owner(w)) {
+                    let size = IconSizes::default().of(layout);
+                    self.settings.icon_size.set(layout, size);
+                }
             }
             Msg::SidebarWidth(wd) => {
                 self.settings.sidebar = wd;

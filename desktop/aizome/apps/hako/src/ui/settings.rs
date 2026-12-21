@@ -17,6 +17,7 @@ pub struct Settings {
     pub sort: Sort,
     /// Each column's width in the column view.
     pub column_width: f64,
+    pub icon_size: IconSizes,
     pub sidebar: f64,
     /// A new window's size.
     pub window: (f64, f64),
@@ -29,8 +30,71 @@ impl Default for Settings {
             hidden: false,
             sort: Sort::default(),
             column_width: 220.0,
+            icon_size: IconSizes::default(),
             sidebar: 196.0,
             window: (980.0, 600.0),
+        }
+    }
+}
+
+/// Each view's icon size, in points.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct IconSizes {
+    pub column: f64,
+    pub list: f64,
+    pub icons: f64,
+}
+
+impl Default for IconSizes {
+    fn default() -> IconSizes {
+        IconSizes { column: 16.0, list: 16.0, icons: 60.0 }
+    }
+}
+
+impl IconSizes {
+    /// The sizes `layout` steps through, smallest first.
+    fn steps(layout: Layout) -> &'static [f64] {
+        match layout {
+            Layout::Icons => &[48.0, 60.0, 72.0, 96.0, 128.0],
+            Layout::Column | Layout::List => &[16.0, 20.0, 24.0, 32.0, 48.0, 64.0],
+        }
+    }
+
+    /// `layout`'s size. The file may say anything, so it is held to the
+    /// ends of the steps.
+    pub fn of(&self, layout: Layout) -> f64 {
+        let size = match layout {
+            Layout::Column => self.column,
+            Layout::List => self.list,
+            Layout::Icons => self.icons,
+        };
+        if size.is_nan() {
+            return IconSizes::default().of(layout);
+        }
+        let steps = IconSizes::steps(layout);
+        size.clamp(steps[0], steps[steps.len() - 1])
+    }
+
+    /// The size `by` steps from `layout`'s (negative: smaller), stopping at
+    /// the ends.
+    pub fn stepped(&self, layout: Layout, by: i32) -> f64 {
+        let size = self.of(layout);
+        let steps = IconSizes::steps(layout).iter().copied();
+        let n = by.unsigned_abs() as usize;
+        let reached = if by > 0 {
+            steps.filter(|s| *s > size).take(n).last()
+        } else {
+            steps.rev().filter(|s| *s < size).take(n).last()
+        };
+        reached.unwrap_or(size)
+    }
+
+    pub fn set(&mut self, layout: Layout, size: f64) {
+        match layout {
+            Layout::Column => self.column = size,
+            Layout::List => self.list = size,
+            Layout::Icons => self.icons = size,
         }
     }
 }

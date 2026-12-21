@@ -1241,3 +1241,35 @@ fn a_question_outlives_its_window() {
     settle(&mut h);
     assert!(h.program().jobs.is_empty());
 }
+
+#[test]
+fn command_scroll_sizes_the_icons() {
+    let s = Sandbox::new("icon-size");
+    for i in 0..60 {
+        s.file(&format!("home/many/file-{i:02}"), "x");
+    }
+    let (mut h, w) = open(&s, "many", Layout::Icons);
+    let col = h.program().browser(w).unwrap().focus;
+    let view = h.find_id(w, &format!("col-{col}")).expect("the icons show");
+    // The second item of the second line, with icons at 72 points (cells of
+    // 124).
+    let per_line = (view.width() / 124.0).floor() as usize;
+    let cell_w = (view.width() / per_line as f64).floor();
+    let at = Point::new(view.x0 + cell_w * 1.5, view.y0 + 124.0 * 1.5);
+
+    // A key let go says what is held, and does nothing else: ❖ stays down
+    // for the wheel.
+    let held = Key::Named(NamedKey::ModeSwitch);
+    h.key_up(w, held.clone(), Modifiers::SUPER);
+    h.scroll(w, at, Vec2::new(0.0, -40.0));
+    h.key_up(w, held, Modifiers::NONE);
+    assert_eq!(h.program().settings.icon_size.icons, 72.0);
+    h.click(w, at);
+    assert_eq!(selected(&h, w), [names(&h, w, col)[per_line + 1].clone()]);
+
+    // Without a modifier the wheel scrolls, here by a line.
+    h.scroll(w, at, Vec2::new(0.0, 124.0));
+    h.click(w, at);
+    assert_eq!(selected(&h, w), [names(&h, w, col)[per_line * 2 + 1].clone()]);
+    assert_eq!(h.program().settings.icon_size.icons, 72.0);
+}

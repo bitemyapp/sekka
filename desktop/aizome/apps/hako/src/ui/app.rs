@@ -205,6 +205,10 @@ pub enum Msg {
     FoldersFirst(bool),
     ToggleHidden,
     ColumnWidth(f64),
+    /// The icons of the view shown, this many steps bigger (negative:
+    /// smaller).
+    IconStep(WindowKey, i32),
+    DefaultIconSize(WindowKey),
     SidebarWidth(f64),
     // The location bar.
     EditPath(WindowKey),
@@ -461,6 +465,11 @@ impl Hako {
                 _ => cx.activate(w),
             }
         }
+    }
+
+    /// How window `w` shows its items now: search results are a list.
+    pub(crate) fn shown_layout(&self, w: WindowKey) -> Option<Layout> {
+        self.windows.get(&w).map(|b| if b.search.is_some() { Layout::List } else { b.layout })
     }
 
     /// A folder as a place: the Trash's files folder is the Trash.

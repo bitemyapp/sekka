@@ -8,6 +8,7 @@ use aizome_kit::prelude::*;
 use super::app::{Hako, Msg};
 use super::browser::Loc;
 use super::fileview::Layout;
+use super::settings::IconSizes;
 use crate::fsops::archive::{self, Format};
 use crate::model::entry::SortKey;
 
@@ -126,6 +127,11 @@ pub fn menu_bar(h: &Hako) -> MenuBar<Msg> {
         .separator()
         .item(item("Find…", Msg::FocusSearch(w)).shortcut(Shortcut::cmd('F')));
 
+    let shown = h.shown_layout(current(h)).unwrap_or(layout);
+    let size = h.settings.icon_size.of(shown);
+    let bigger = h.settings.icon_size.stepped(shown, 1) != size;
+    let smaller = h.settings.icon_size.stepped(shown, -1) != size;
+
     let sort = h.settings.sort;
     let mut sort_menu = Menu::new("Sort By");
     for (label, key) in [
@@ -157,6 +163,14 @@ pub fn menu_bar(h: &Hako) -> MenuBar<Msg> {
             item("as Icons", Msg::SetLayout(w, Layout::Icons))
                 .shortcut(Shortcut::cmd('3'))
                 .checked(layout == Layout::Icons),
+        )
+        .separator()
+        .item(item("Bigger", Msg::IconStep(w, 1)).shortcut(Shortcut::cmd('+')).enabled(bigger))
+        .item(item("Smaller", Msg::IconStep(w, -1)).shortcut(Shortcut::cmd('-')).enabled(smaller))
+        .item(
+            item("Default Size", Msg::DefaultIconSize(w))
+                .shortcut(Shortcut::cmd('0'))
+                .enabled(size != IconSizes::default().of(shown)),
         )
         .separator()
         .submenu(sort_menu)

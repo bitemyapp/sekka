@@ -46,12 +46,20 @@ pub(crate) fn quick_look_key(w: WindowKey, k: &aizome_kit::sidestep_ui::KeyEvent
 }
 
 /// What a key no control took means to the window: ⇧❖. (by the key's
-/// place) shows hidden files, and ⇧❖G is Go to Folder as ❖L is (the
-/// file chooser's key for it; the menu lists the command once).
+/// place) shows hidden files, ⇧❖G is Go to Folder as ❖L is (the file
+/// chooser's key for it), and ❖= is Bigger as ❖+ is, for keyboards where
+/// + takes Shift (the menu lists each command once).
 pub fn window_key(k: &aizome_kit::sidestep_ui::KeyEvent) -> Option<Msg> {
     let m = k.modifiers;
     if m.super_key() && m.shift() && k.code == KEY_DOT {
         return Some(Msg::ToggleHidden);
+    }
+    if m.super_key()
+        && !m.control()
+        && !m.alt()
+        && matches!(&k.key, aizome_kit::sidestep_ui::Key::Character(s) if s == "=")
+    {
+        return Some(Msg::IconStep(WindowKey::NONE, 1));
     }
     Shortcut::cmd('G').shift().matches(k).then_some(Msg::EditPath(WindowKey::NONE))
 }
@@ -398,6 +406,7 @@ fn content(h: &Hako, w: WindowKey, b: &Browser) -> Element<Msg> {
             drag: Box::new(move |e| Msg::Drag(w, 0, e)),
             drop: Box::new(move |d, u| Msg::DropUrls(w, d, u)),
             sort: Box::new(|_| Msg::Nop),
+            icon_step: Box::new(move |by| Msg::IconStep(w, by)),
         });
         let message = if s.running && s.results.is_empty() {
             "Searching…".to_owned()
@@ -407,6 +416,7 @@ fn content(h: &Hako, w: WindowKey, b: &Browser) -> Element<Msg> {
         return file_view(Layout::List, s.results.clone(), handlers, b.spots.clone(), 0)
             .home(Rc::new(h.opts.home.clone()))
             .now(h.now())
+            .icon_size(h.settings.icon_size.of(Layout::List))
             .selected(Rc::new((*s.selected).clone()))
             .details(vec![Detail::Name, Detail::Where, Detail::Modified, Detail::Size])
             .thumbs(h.thumbs.clone())
@@ -442,6 +452,7 @@ fn column_view(h: &Hako, w: WindowKey, b: &Browser, i: usize, c: &Column, layout
         drag: Box::new(move |e| Msg::Drag(w, i, e)),
         drop: Box::new(move |d, u| Msg::DropUrls(w, d, u)),
         sort: Box::new(Msg::SortBy),
+        icon_step: Box::new(move |by| Msg::IconStep(w, by)),
     });
     let message = match &c.load {
         Load::Failed(e) => Some(format!("This folder can't be read: {e}.")),
@@ -472,6 +483,7 @@ fn column_view(h: &Hako, w: WindowKey, b: &Browser, i: usize, c: &Column, layout
     let mut v = file_view(layout, c.rows.clone(), handlers, b.spots.clone(), i as u64)
         .home(Rc::new(h.opts.home.clone()))
         .now(h.now())
+        .icon_size(h.settings.icon_size.of(layout))
         .selected(c.selected.clone())
         .lit(lit)
         .faded(Rc::new(faded))

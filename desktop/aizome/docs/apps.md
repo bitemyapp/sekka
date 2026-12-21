@@ -349,6 +349,12 @@ the file by: it goes out of the window as a drag of the file's row does
 once it leaves, under the same chip, as a copy for whatever takes it. A
 click there is the click it was.
 
+❖ or ⌃ with the wheel, a pinch, and View ▸ Bigger, Smaller and Default Size
+(❖+ or ❖=, ❖−, ❖0) size the icons in every view; rows and grid cells grow
+with them, text does not. Columns, list and icons each keep a size of their
+own (search results are a list), from 16 to 64 points in rows and 48 to 128
+in the grid, and the items in view stay in view as it changes.
+
 Refreshing a listing keeps a still-selected folder's deeper columns
 open. If that folder leaves the listing (including Put Back from Trash),
 its obsolete columns close and keyboard focus returns to the surviving
