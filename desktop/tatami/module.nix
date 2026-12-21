@@ -198,13 +198,13 @@ let
     lib.nameValuePair "xdg/tatami/walker/themes/tatami-default/item_menus-${name}.xml" {
       source = ./config/walker/themes/tatami-default/menu-item.xml;
     };
-  # makoctl for the key bindings, without Mako's D-Bus activation file and
-  # stock unit. The system profile's serve every session: a notification sent
-  # before the session's own server has the bus name would start a Mako with
-  # no configuration, which never lets the name go. tatami-mako runs the
-  # configured one.
-  makoctl = pkgs.buildEnv {
-    name = "makoctl-${pkgs.mako.version}";
+  # Mako's commands (makoctl for the key bindings), manuals and completions,
+  # without its D-Bus activation file and stock unit. The system profile's
+  # serve every session: a notification sent before the session's own server
+  # has the bus name would start a Mako with no configuration, which never
+  # lets the name go. tatami-mako runs the configured one.
+  makoCommands = pkgs.buildEnv {
+    name = "mako-commands-${pkgs.mako.version}";
     paths = [ pkgs.mako ];
     pathsToLink = [
       "/bin"
@@ -528,7 +528,7 @@ in
       pkgs.walker
       # walker finds its backend through PATH.
       elephant
-      makoctl
+      makoCommands
       pkgs.swayosd
       pkgs.hyprlock
       pkgs.hyprpicker

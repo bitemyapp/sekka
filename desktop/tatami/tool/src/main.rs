@@ -204,7 +204,7 @@ fn reload_parts(hypr_changed: bool) -> Result<bool, String> {
         }
     }
     // Mako is among the restarted units: a notification sent before it is
-    // back on the bus is lost.
+    // back on the bus is lost, or starts another installed desktop's daemon.
     for _ in 0..40 {
         if notifications_ready() {
             break;

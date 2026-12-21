@@ -804,8 +804,12 @@
                   "aizome"
                   "tatami"
                 ];
+                applications = [ ];
+                redistributable = true;
               }).together.config;
+            profile = installed.system.path;
           in
+          assert builtins.elem profile installed.services.dbus.packages;
           pkgs.runCommand "aizome-notifications-name" { } ''
             services=
             for package in ${toString installed.services.dbus.packages}; do
@@ -813,8 +817,8 @@
                 services="$services $package/share/dbus-1/services"
               fi
             done
-            # Aizome's own services are there, so the profile was looked at.
-            grep -RqFx Name=org.freedesktop.impl.portal.desktop.aizome $services
+            # The profile's services are there to look at: Aizome's own is one.
+            grep -RqFx Name=org.freedesktop.impl.portal.desktop.aizome ${profile}/share/dbus-1/services
             if grep -RFx Name=org.freedesktop.Notifications $services; then
               echo "D-Bus would start this instead of waiting for Aizome's shell" >&2
               exit 1
