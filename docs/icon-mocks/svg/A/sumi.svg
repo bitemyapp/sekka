@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><defs><radialGradient id="sumiA-0" cx="0.5" cy="0.5" r="0.5"><stop offset="0" stop-color="#000" stop-opacity="0.36"/><stop offset="0.55" stop-color="#000" stop-opacity="0.162"/><stop offset="1" stop-color="#000" stop-opacity="0"/></radialGradient><linearGradient id="sumiA-1" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#ffffff"/><stop offset="1" stop-color="#efeee9"/></linearGradient><linearGradient id="sumiA-2" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#efeee9"/><stop offset="1" stop-color="#c9c7c0"/></linearGradient><linearGradient id="sumiA-3" x1="0" y1="1" x2="0" y2="0"><stop offset="0" stop-color="#f4d6a2"/><stop offset="1" stop-color="#a5743a"/></linearGradient><linearGradient id="sumiA-4" x1="0" y1="1" x2="0" y2="0"><stop offset="0" stop-color="#e2392b"/><stop offset="1" stop-color="#981b13"/></linearGradient><linearGradient id="sumiA-5" x1="0" y1="1" x2="0" y2="0"><stop offset="0" stop-color="#5d5e68"/><stop offset="1" stop-color="#202026"/></linearGradient></defs><ellipse cx="31" cy="57" rx="22" ry="3.8" fill="url(#sumiA-0)"/><polygon points="12,56 40.5,47.6 40.5,13.6 33.85,8.56 33.08,8.03 11.23,14.47 11.23,55.47" fill="#1b1b1f" stroke="#1b1b1f" stroke-width="1.7" stroke-linejoin="round"/><polygon points="12,56 12,15 11.23,14.47 11.23,55.47" fill="#c9c7c0"/><polygon points="12,15 33.85,8.56 33.08,8.03 11.23,14.47" fill="#efeee9"/><g transform="matrix(0.95 -0.28 0 1 12 15)">
+    <path d="M0 0H23L30 7V41H0Z" fill="url(#sumiA-1)"/>
+    <path d="M23 0V7H30Z" fill="url(#sumiA-2)" stroke="#1b1b1f" stroke-width=".55" stroke-linejoin="round"/>
+    <path d="M4 7.5H17" stroke="#202026" stroke-width="2.3" stroke-linecap="round"/>
+    <path d="M4 13.5H24M4 17.5H20M4 21.5H25" stroke="#202026" stroke-width="1.1" stroke-linecap="round" stroke-opacity=".8"/>
+    <path d="M7.5 27H19M7.5 30.5H15.5" stroke="#3b84e6" stroke-width="1.1" stroke-linecap="round"/>
+    <path d="M4 25v7.5" stroke="#a3ccff" stroke-width="1.1"/></g><g transform="translate(57.5 6.5) rotate(126)">
+    <path d="M0 -1.9H31V1.9H0Z" fill="#1b1b1f" stroke="#1b1b1f" stroke-width="1.6" stroke-linejoin="round"/>
+    <path d="M31 -2.1H34.5V2.1H31Z" fill="#1b1b1f" stroke="#1b1b1f" stroke-width="1.6"/>
+    <path d="M34 -2C38.5 -2.9 42 -1.2 46 0C42 1.2 38.5 2.9 34 2Z" fill="#1b1b1f" stroke="#1b1b1f" stroke-width="1.6" stroke-linejoin="round"/>
+    <rect x="0" y="-1.9" width="31" height="3.8" fill="url(#sumiA-3)"/>
+    <path d="M10.5 -1.9v3.8M21 -1.9v3.8" stroke="#a5743a" stroke-width=".9"/>
+    <path d="M1 -.9H30" stroke="#fff" stroke-opacity=".55" stroke-width=".5"/>
+    <rect x="31" y="-2.1" width="3.5" height="4.2" fill="url(#sumiA-4)"/>
+    <path d="M34 -2C38.5 -2.9 42 -1.2 46 0C42 1.2 38.5 2.9 34 2Z" fill="url(#sumiA-5)"/>
+    <path d="M35 -1.2C38 -1.6 40.5 -.9 43 -.2" fill="none" stroke="#fff" stroke-opacity=".35" stroke-width=".45"/>
+    <circle cx="-1.6" cy="0" r="1.3" fill="none" stroke="#e2392b" stroke-width=".7"/></g></svg>
