@@ -9,15 +9,15 @@
 //!   again;
 //! - written beside and renamed into place, readable only by the person
 //!   (the folders `0700`, the files `0600`);
-//! - a file that can't be read gets a mark in `fail/aizome-hako`, so it
-//!   isn't tried again until it changes.
+//! - a file that can't be made into a picture gets a mark in
+//!   `fail/aizome-hako`, so it isn't tried again until it changes.
 //!
-//! Thumbnails aren't made of files in the thumbnail folders themselves,
-//! nor of very large images.
+//! Thumbnails are made only of regular files with something in them, not
+//! of files in the thumbnail folders themselves, nor of very large images.
 
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
-use std::io::{self, BufReader, Write};
+use std::io::{self, BufReader, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
@@ -83,18 +83,18 @@ impl Thumbnails {
         file.starts_with(&self.root)
     }
 
-    /// A thumbnail of `file` (modified at `mtime`) that's up to date, if
-    /// there is one.
-    pub fn lookup(&self, file: &Path, mtime: i64, size: ThumbSize) -> Option<PathBuf> {
+    /// A thumbnail of `file` (modified at `mtime`, `file_size` bytes long)
+    /// that's up to date, if there is one.
+    pub fn lookup(&self, file: &Path, mtime: i64, file_size: u64, size: ThumbSize) -> Option<PathBuf> {
         let uri = file_uri(file);
         let p = self.path(&uri, size);
-        is_valid(&p, &uri, mtime).then_some(p)
+        is_valid(&p, &uri, mtime, file_size).then_some(p)
     }
 
     /// Whether making `file`'s thumbnail failed since it last changed.
-    pub fn failed(&self, file: &Path, mtime: i64) -> bool {
+    pub fn failed(&self, file: &Path, mtime: i64, file_size: u64) -> bool {
         let uri = file_uri(file);
-        is_valid(&self.fail_path(&uri), &uri, mtime)
+        is_valid(&self.fail_path(&uri), &uri, mtime, file_size)
     }
 
     /// Keep a thumbnail made from straight RGBA pixels (scaled down to
@@ -130,23 +130,51 @@ impl Thumbnails {
     }
 
     /// Mark `file` as failing (until it changes).
-    pub fn save_failure(&self, file: &Path, mtime: i64) -> io::Result<()> {
+    pub fn save_failure(&self, file: &Path, mtime: i64, file_size: u64) -> io::Result<()> {
         let uri = file_uri(file);
         write_png(
             &self.fail_path(&uri),
             &[0, 0, 0, 0],
             1,
             1,
-            &[("Thumb::URI", uri.clone()), ("Thumb::MTime", mtime.to_string()), ("Software", "Aizome Hako".into())],
+            &[
+                ("Thumb::URI", uri.clone()),
+                ("Thumb::MTime", mtime.to_string()),
+                ("Thumb::Size", file_size.to_string()),
+                ("Software", "Aizome Hako".into()),
+            ],
         )
     }
 }
 
-/// Whether the PNG at `p` is `uri`'s at `mtime`.
-fn is_valid(p: &Path, uri: &str, mtime: i64) -> bool {
+/// Whether the PNG at `p` is `uri`'s at `mtime` and `file_size`. The size
+/// tells apart two writes within one second; a thumbnail that doesn't say
+/// it (another program's needn't) goes by the time alone.
+fn is_valid(p: &Path, uri: &str, mtime: i64, file_size: u64) -> bool {
     let text = read_text(p);
     text.get("Thumb::URI").is_some_and(|u| u == uri)
         && text.get("Thumb::MTime").and_then(|m| m.parse::<i64>().ok()) == Some(mtime)
+        && text.get("Thumb::Size").is_none_or(|s| s.parse() == Ok(file_size))
+}
+
+/// Open `file` to read it, only if it's a regular file (or a link to one):
+/// a pipe would hang its reader, and a device may never end. What's asked
+/// is the file opened, which can't be swapped for another afterwards.
+pub fn open_regular(file: &Path) -> io::Result<(fs::File, fs::Metadata)> {
+    // Non-blocking, so that opening a pipe doesn't wait for its writer.
+    let f = OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(file)?;
+    let meta = f.metadata()?;
+    if !meta.is_file() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a regular file"));
+    }
+    Ok((f, meta))
+}
+
+/// The bytes of a file opened by [`open_regular`], at most `limit`.
+pub fn read_at_most(f: fs::File, limit: u64) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    f.take(limit).read_to_end(&mut bytes)?;
+    Ok(bytes)
 }
 
 /// A PNG's text chunks (those before its pixels).
@@ -255,33 +283,74 @@ pub fn can_thumbnail(mime: &str) -> bool {
     )
 }
 
+/// Why there is no thumbnail.
+#[derive(Debug)]
+pub enum NoThumbnail {
+    /// Nothing went wrong: none is made of such a file (not a regular one,
+    /// empty, too large, one of the cache's own), or it's marked as failing.
+    NotMade,
+    /// The file couldn't be made into a picture: it's marked, unless it
+    /// changed while that was tried.
+    Failed(&'static str),
+    /// Not the file's fault (it couldn't be opened or read, or the cache
+    /// couldn't be written): nothing is marked.
+    Io(io::Error),
+}
+
+impl From<io::Error> for NoThumbnail {
+    fn from(e: io::Error) -> NoThumbnail {
+        NoThumbnail::Io(e)
+    }
+}
+
 /// Make (or find) `file`'s thumbnails, decoding it with Sidestep's
-/// codecs: the large one's path, or `None` if it can't be made.
+/// codecs: the large one's path. Failures are logged.
 #[cfg(feature = "gui")]
-pub fn make(cache: &Thumbnails, file: &Path, mime: &str) -> Option<PathBuf> {
+pub fn make(cache: &Thumbnails, file: &Path, mime: &str) -> Result<PathBuf, NoThumbnail> {
+    let made = make_quietly(cache, file, mime);
+    match &made {
+        Ok(_) | Err(NoThumbnail::NotMade) => {}
+        Err(NoThumbnail::Failed(why)) => log::warn!("thumbnail of {}: {why}", file.display()),
+        Err(NoThumbnail::Io(e)) => log::warn!("thumbnail of {}: {e}", file.display()),
+    }
+    made
+}
+
+#[cfg(feature = "gui")]
+fn make_quietly(cache: &Thumbnails, file: &Path, mime: &str) -> Result<PathBuf, NoThumbnail> {
     use std::os::unix::fs::MetadataExt;
-    let meta = fs::metadata(file).ok()?;
-    let mtime = meta.mtime();
-    if let Some(p) = cache.lookup(file, mtime, ThumbSize::Large) {
-        return Some(p);
+    let (opened, meta) = match open_regular(file) {
+        Err(e) if e.kind() == io::ErrorKind::InvalidInput => return Err(NoThumbnail::NotMade),
+        opened => opened?,
+    };
+    let (mtime, len) = (meta.mtime(), meta.len());
+    if let Some(p) = cache.lookup(file, mtime, len, ThumbSize::Large) {
+        return Ok(p);
     }
-    if cache.is_cached_file(file) || meta.len() > MAX_FILE || cache.failed(file, mtime) {
-        return None;
+    if cache.is_cached_file(file) || len == 0 || len > MAX_FILE || cache.failed(file, mtime, len) {
+        return Err(NoThumbnail::NotMade);
     }
-    let decoded = aizome_kit::Image::open(file).ok().and_then(|img| {
+    let decoded = aizome_kit::Image::decode(read_at_most(opened, MAX_FILE)?).ok_or("not an image").and_then(|img| {
         let (w, h) = img.pixel_size();
         if u64::from(w) * u64::from(h) > MAX_PIXELS {
-            return None;
+            return Err("too many pixels");
         }
-        img.to_rgba8().map(|px| (px, w, h))
+        img.to_rgba8().map(|px| (px, w, h)).ok_or("the picture can't be decoded")
     });
-    let Some((px, w, h)) = decoded else {
-        let _ = cache.save_failure(file, mtime);
-        return None;
+    let (px, w, h) = match decoded {
+        Ok(picture) => picture,
+        Err(why) => {
+            // A file that changed meanwhile (a download still arriving)
+            // isn't the one that failed: no mark, so it's tried again.
+            if fs::metadata(file).is_ok_and(|m| m.mtime() == mtime && m.len() == len) {
+                cache.save_failure(file, mtime, len)?;
+            }
+            return Err(NoThumbnail::Failed(why));
+        }
     };
-    let large = cache.save(file, mtime, meta.len(), mime, &px, w, h, ThumbSize::Large).ok();
-    let _ = cache.save(file, mtime, meta.len(), mime, &px, w, h, ThumbSize::Normal);
-    large
+    let large = cache.save(file, mtime, len, mime, &px, w, h, ThumbSize::Large)?;
+    let _ = cache.save(file, mtime, len, mime, &px, w, h, ThumbSize::Normal);
+    Ok(large)
 }
 
 #[cfg(test)]
@@ -308,19 +377,19 @@ mod tests {
         let (w, h) = (300u32, 150u32);
         let px: Vec<u8> = (0..w * h).flat_map(|i| [(i % w) as u8, (i / w) as u8, 128, 255]).collect();
         let saved = c.save(&file, mtime, 16, "image/png", &px, w, h, ThumbSize::Large).unwrap();
-        assert_eq!(c.lookup(&file, mtime, ThumbSize::Large), Some(saved.clone()));
-        assert_eq!(c.lookup(&file, mtime + 1, ThumbSize::Large), None, "a changed file's thumbnail is stale");
-        assert_eq!(c.lookup(&file, mtime, ThumbSize::Normal), None);
+        assert_eq!(c.lookup(&file, mtime, 16, ThumbSize::Large), Some(saved.clone()));
+        assert_eq!(c.lookup(&file, mtime + 1, 16, ThumbSize::Large), None, "a changed file's thumbnail is stale");
+        assert_eq!(c.lookup(&file, mtime, 16, ThumbSize::Normal), None);
         let text = read_text(&saved);
         assert_eq!(text.get("Thumb::Size").map(String::as_str), Some("16"));
         assert_eq!(fs::metadata(&saved).unwrap().permissions().mode() & 0o777, 0o600);
         assert_eq!(fs::metadata(saved.parent().unwrap()).unwrap().permissions().mode() & 0o777, 0o700);
         let img = png::Decoder::new(BufReader::new(fs::File::open(&saved).unwrap())).read_info().unwrap();
         assert_eq!((img.info().width, img.info().height), (256, 128));
-        assert!(!c.failed(&file, mtime));
-        c.save_failure(&file, mtime).unwrap();
-        assert!(c.failed(&file, mtime));
-        assert!(!c.failed(&file, mtime + 5));
+        assert!(!c.failed(&file, mtime, 16));
+        c.save_failure(&file, mtime, 16).unwrap();
+        assert!(c.failed(&file, mtime, 16));
+        assert!(!c.failed(&file, mtime + 5, 16));
     }
 
     #[test]

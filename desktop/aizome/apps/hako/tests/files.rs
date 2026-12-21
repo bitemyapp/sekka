@@ -1507,3 +1507,37 @@ fn a_read_only_template_gives_a_writable_copy_and_the_next_a_name_of_its_own() {
     held.sort();
     assert_eq!(held, ["letter 2.txt", "letter.txt", "tiles.mkv"], "no part file is left");
 }
+
+/// Wait for every thumbnail asked for.
+fn thumbnails_made(h: &mut Harness<Hako>) {
+    settle(h);
+    assert!(wait_for(h, |p| !p.thumbs_pending()), "the thumbnails are done");
+}
+
+#[test]
+fn a_file_that_failed_and_then_changed_gets_a_thumbnail() {
+    let s = Sandbox::new("thumb-changed");
+    let pic = s.file("home/shots/arriving.png", "half a download");
+    let (mut h, _) = open(&s, "shots", Layout::Icons);
+    thumbnails_made(&mut h);
+    assert!(!h.program().thumbs.images.contains_key(&pic));
+    write_png(&pic, 64, 40);
+    h.send(Msg::DirChanged(s.home().join("shots")));
+    assert!(wait_for(&mut h, |p| p.thumbs.images.contains_key(&pic)), "tried again");
+}
+
+#[test]
+fn thumbnails_dropped_by_leaving_a_folder_are_made_on_return() {
+    let s = Sandbox::new("thumb-return");
+    for i in 0..40 {
+        write_png(&s.home().join(format!("shots/{i:02}.png")), 64, 40);
+    }
+    s.dir("home/elsewhere");
+    let (mut h, w) = open(&s, "shots", Layout::Icons);
+    h.send(Msg::GoPath(w, s.home().join("elsewhere")));
+    thumbnails_made(&mut h);
+    assert!(h.program().thumbs.images.len() < 40, "left before they were all made");
+    h.send(Msg::GoPath(w, s.home().join("shots")));
+    thumbnails_made(&mut h);
+    assert_eq!(h.program().thumbs.images.len(), 40);
+}

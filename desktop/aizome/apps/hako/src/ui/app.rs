@@ -17,6 +17,7 @@ use super::dnd::{Dest, DragEvent, Target};
 use super::fileview::{Layout, Thumbs, ViewKey};
 use super::jobs::{self, Answer, Done, Job, JobEvent, Work};
 use super::menus::SideRow;
+use super::program::thumbs_mut;
 use super::settings::Settings;
 use crate::fsops::archive::{self, Format};
 use crate::fsops::create;
@@ -27,7 +28,7 @@ use crate::fsops::transfer::OrdinaryPaths;
 use crate::fsops::trash::{self, Trash};
 use crate::fsops::undo::{History, Record, Step};
 use crate::model::bookmarks;
-use crate::model::entry::{self, Entry, Sort, SortKey};
+use crate::model::entry::{self, Entry, Sort, SortKey, Version};
 use crate::model::mime::MimeDb;
 use crate::model::places::{self, Place};
 use crate::model::templates;
@@ -161,6 +162,8 @@ pub struct Preview {
     /// Made for Quick Look (the picture itself, more of the text), not
     /// just the preview column.
     pub full: bool,
+    /// The version of the file it was read for.
+    pub version: Version,
 }
 
 /// Something big that messages share, which says nothing of itself in
@@ -297,7 +300,7 @@ pub enum Msg {
     QuickLook(WindowKey),
     CloseSheet(WindowKey),
     // Background results.
-    Thumb(PathBuf, Option<Image>),
+    Thumb(PathBuf, Version, Option<Image>),
     Preview(PathBuf, Arc<Preview>),
     FolderSize(PathBuf, u64, u64),
     Apps(Arc<aizome_sys::apps::AppIndex>),
@@ -358,9 +361,15 @@ pub struct Hako {
     pub apps: Option<Arc<aizome_sys::apps::AppIndex>>,
     pub thumbs: Rc<Thumbs>,
     pub(crate) thumb_wanted: VecDeque<(PathBuf, String)>,
-    pub(crate) thumb_asked: HashSet<PathBuf>,
-    pub(crate) thumb_running: usize,
+    /// The version of each file whose thumbnail was asked for, and the
+    /// files whose thumbnails are being made now.
+    pub(crate) thumb_asked: HashMap<PathBuf, Version>,
+    pub(crate) thumb_running: HashSet<PathBuf>,
     pub previews: HashMap<PathBuf, Arc<Preview>>,
+    /// The version of each file a preview was last asked of, and those
+    /// being read now (the path, and whether for Quick Look).
+    pub(crate) preview_asked: HashMap<PathBuf, Version>,
+    pub(crate) preview_loading: HashSet<(PathBuf, bool)>,
     pub sizes: HashMap<PathBuf, (u64, u64)>,
     pub(crate) watcher: Option<crate::model::watch::Watcher>,
     pub(crate) reloads: HashMap<PathBuf, u64>,
@@ -420,9 +429,11 @@ impl Hako {
             apps: None,
             thumbs: Rc::new(Thumbs::default()),
             thumb_wanted: VecDeque::new(),
-            thumb_asked: HashSet::new(),
-            thumb_running: 0,
+            thumb_asked: HashMap::new(),
+            thumb_running: HashSet::new(),
             previews: HashMap::new(),
+            preview_asked: HashMap::new(),
+            preview_loading: HashSet::new(),
             sizes: HashMap::new(),
             watcher: None,
             reloads: HashMap::new(),
@@ -681,18 +692,13 @@ impl Hako {
             self.start_loads(cx, w);
         }
         // A rename asked for (a new folder) starts once it's there.
-        let entries: Vec<(PathBuf, String)> = self
-            .windows
-            .get(&w)
-            .and_then(|b| b.columns.get(i))
-            .map(|c| {
-                c.rows
-                    .iter()
-                    .filter(|e| thumbs::can_thumbnail(&e.mime))
-                    .map(|e| (e.path.clone(), e.mime.to_string()))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let rows = self.windows.get(&w).and_then(|b| b.columns.get(i)).map(|c| c.rows.clone()).unwrap_or_default();
+        self.drop_changed(cx, &rows);
+        let entries: Vec<(PathBuf, String, Version)> = rows
+            .iter()
+            .filter(|e| thumbs::can_thumbnail(&e.mime))
+            .map(|e| (e.path.clone(), e.mime.to_string(), e.version()))
+            .collect();
         self.want_thumbs(cx, entries);
         // After going somewhere, the column with the selection takes the
         // keyboard once it's read.
@@ -748,28 +754,69 @@ impl Hako {
 
     // Thumbnails and previews.
 
-    pub(crate) fn want_thumbs(&mut self, cx: &mut Cx<Msg>, entries: Vec<(PathBuf, String)>) {
+    pub(crate) fn want_thumbs(&mut self, cx: &mut Cx<Msg>, entries: Vec<(PathBuf, String, Version)>) {
         if self.opts.thumbnails.is_none() {
             return;
         }
-        for (p, m) in entries.into_iter().take(2000) {
-            if self.thumb_asked.insert(p.clone()) {
-                self.thumb_wanted.push_back((p, m));
+        for (p, m, version) in entries.into_iter().take(2000) {
+            match self.thumb_asked.insert(p.clone(), version) {
+                Some(old) if old == version => continue,
+                // Changed: the picture of what it was goes.
+                Some(_) => {
+                    if self.thumbs.images.contains_key(&p) {
+                        let t = thumbs_mut(&mut self.thumbs);
+                        t.images.remove(&p);
+                        t.generation += 1;
+                    }
+                    if self.thumb_wanted.iter().any(|(queued, _)| *queued == p) {
+                        continue;
+                    }
+                }
+                None => {}
             }
+            self.thumb_wanted.push_back((p, m));
         }
         self.run_thumbs(cx);
     }
 
     pub(crate) fn run_thumbs(&mut self, cx: &mut Cx<Msg>) {
         let Some(cache) = self.opts.thumbnails.clone() else { return };
-        while self.thumb_running < 2 {
-            let Some((p, m)) = self.thumb_wanted.pop_front() else { break };
-            self.thumb_running += 1;
+        while self.thumb_running.len() < 2 {
+            // One run a file at a time: one that changed while its picture
+            // was being made waits for that to end.
+            let Some(next) = self.thumb_wanted.iter().position(|(p, _)| !self.thumb_running.contains(p)) else { break };
+            let Some((p, m)) = self.thumb_wanted.remove(next) else { break };
+            let Some(&version) = self.thumb_asked.get(&p) else { continue };
+            self.thumb_running.insert(p.clone());
             let cache = cache.clone();
             cx.spawn(move || {
-                let img = thumbs::make(&cache, &p, &m).and_then(|t| Image::open(t).ok()).map(|i| i.with_scale(0.5));
-                Msg::Thumb(p, img)
+                let made = thumbs::make(&cache, &p, &m).ok();
+                let img = made.and_then(|t| Image::open(t).ok()).map(|i| i.with_scale(0.5));
+                Msg::Thumb(p, version, img)
             });
+        }
+    }
+
+    /// What a listing just read shows changed since it was previewed: the
+    /// old preview goes, and Quick Look reads the file again.
+    fn drop_changed(&mut self, cx: &mut Cx<Msg>, rows: &[Entry]) {
+        let mut reread = Vec::new();
+        for e in rows.iter().filter(|e| !e.is_folder()) {
+            if self.previews.get(&e.path).is_some_and(|p| p.version != e.version()) {
+                self.previews.remove(&e.path);
+            }
+            for sheet in self.sheets.values_mut() {
+                if let Sheet::QuickLook { entry, .. } = sheet
+                    && entry.path == e.path
+                    && entry.version() != e.version()
+                {
+                    **entry = e.clone();
+                    reread.push(e.clone());
+                }
+            }
+        }
+        for e in reread {
+            self.load_full_preview(cx, &e);
         }
     }
 
@@ -790,25 +837,40 @@ impl Hako {
     }
 
     pub(crate) fn load_preview(&mut self, cx: &mut Cx<Msg>, e: &Entry, full: bool) {
-        if self.previews.contains_key(&e.path) && !full {
-            return;
+        let version = e.version();
+        self.preview_asked.insert(e.path.clone(), version);
+        match self.previews.get(&e.path) {
+            Some(p) if p.version != version => {
+                self.previews.remove(&e.path);
+            }
+            Some(_) if !full => return,
+            _ => {}
         }
         if self.previews.len() > 32 {
             self.previews.clear();
+            self.preview_asked.retain(|p, _| *p == e.path);
+        }
+        // One read of a file at a time: what it brings back is checked
+        // against what was asked for since.
+        if !self.preview_loading.insert((e.path.clone(), full)) {
+            return;
         }
         let (path, size, cache) = (e.path.clone(), e.size, self.opts.thumbnails.clone());
         let mime = e.mime.to_string();
         cx.spawn(move || {
             let db = MimeDb::get();
             let mime = if mime == crate::model::mime::UNKNOWN { db.for_file(&path, true).to_string() } else { mime };
-            let mut p = Preview { mime: Some(mime.clone()), full, ..Default::default() };
+            let mut p = Preview { mime: Some(mime.clone()), full, version, ..Default::default() };
             if thumbs::can_thumbnail(&mime) {
                 p.image = if full && size < 12 << 20 {
-                    Image::open(&path).ok()
+                    thumbs::open_regular(&path)
+                        .and_then(|(f, _)| thumbs::read_at_most(f, 12 << 20))
+                        .ok()
+                        .and_then(Image::decode)
                 } else {
                     cache
                         .as_ref()
-                        .and_then(|c| thumbs::make(c, &path, &mime))
+                        .and_then(|c| thumbs::make(c, &path, &mime).ok())
                         .and_then(|t| Image::open(t).ok())
                         .map(|i| i.with_scale(0.5))
                 };
@@ -817,6 +879,31 @@ impl Hako {
             }
             Msg::Preview(path, Arc::new(p))
         });
+    }
+
+    /// A preview has been read. One of a version of the file since
+    /// replaced is dropped, and the file read again where it still shows.
+    pub(crate) fn preview_read(&mut self, cx: &mut Cx<Msg>, path: PathBuf, preview: Arc<Preview>) {
+        let full = preview.full;
+        self.preview_loading.remove(&(path.clone(), full));
+        if self.preview_asked.get(&path).is_some_and(|v| *v != preview.version) {
+            let shown = if full {
+                self.sheets.values().find_map(|s| match s {
+                    Sheet::QuickLook { entry, .. } if entry.path == path => Some((**entry).clone()),
+                    _ => None,
+                })
+            } else {
+                self.windows.keys().find_map(|&w| self.preview_entry(w).filter(|e| e.path == path))
+            };
+            if let Some(e) = shown {
+                self.load_preview(cx, &e, full);
+            }
+            return;
+        }
+        // A preview for the column doesn't replace one for Quick Look.
+        if !self.previews.get(&path).is_some_and(|old| old.full && !full) {
+            self.previews.insert(path, preview);
+        }
     }
 
     // Jobs.
@@ -953,7 +1040,7 @@ impl Hako {
 
     /// Whether thumbnails are still being made or waited for.
     pub fn thumbs_pending(&self) -> bool {
-        self.thumb_running > 0 || !self.thumb_wanted.is_empty()
+        !self.thumb_running.is_empty() || !self.thumb_wanted.is_empty()
     }
 
     pub fn trash_is_empty(&self) -> bool {

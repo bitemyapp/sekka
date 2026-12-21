@@ -619,21 +619,19 @@ impl Program for Hako {
                 self.sheets.remove(&s);
                 cx.close_window(s);
             }
-            Msg::Thumb(p, img) => {
-                self.thumb_done();
-                if let Some(img) = img {
+            Msg::Thumb(p, version, img) => {
+                self.thumb_running.remove(&p);
+                // A picture of the file as it was doesn't stand for it now.
+                if let Some(img) = img
+                    && self.thumb_asked.get(&p) == Some(&version)
+                {
                     let t = thumbs_mut(&mut self.thumbs);
                     t.images.insert(p, img);
                     t.generation += 1;
                 }
                 self.run_thumbs_again(cx);
             }
-            Msg::Preview(p, pv) => {
-                // A preview for the column doesn't replace one for Quick Look.
-                if !self.previews.get(&p).is_some_and(|old| old.full && !pv.full) {
-                    self.previews.insert(p, pv);
-                }
-            }
+            Msg::Preview(p, pv) => self.preview_read(cx, p, pv),
             Msg::FolderSize(p, n, b) => {
                 self.sizes.insert(p, (n, b));
             }
@@ -731,7 +729,7 @@ impl Program for Hako {
 
 /// The thumbnails to change: taken out if no view holds them, else
 /// copied.
-fn thumbs_mut(this: &mut Rc<super::fileview::Thumbs>) -> &mut super::fileview::Thumbs {
+pub(super) fn thumbs_mut(this: &mut Rc<super::fileview::Thumbs>) -> &mut super::fileview::Thumbs {
     if Rc::get_mut(this).is_none() {
         let copy = super::fileview::Thumbs { images: this.images.clone(), generation: this.generation };
         *this = Rc::new(copy);

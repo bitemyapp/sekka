@@ -393,10 +393,6 @@ impl Hako {
         self.load_preview(cx, e, true);
     }
 
-    pub(crate) fn thumb_done(&mut self) {
-        self.thumb_running = self.thumb_running.saturating_sub(1);
-    }
-
     pub(crate) fn run_thumbs_again(&mut self, cx: &mut Cx<Msg>) {
         // Only what's still on screen is worth making.
         let shown: std::collections::HashSet<PathBuf> = self
@@ -404,7 +400,14 @@ impl Hako {
             .values()
             .flat_map(|b| b.columns.iter().flat_map(|c| c.rows.iter().map(|e| e.path.clone())))
             .collect();
-        self.thumb_wanted.retain(|(p, _)| shown.contains(p));
+        // What's dropped is forgotten, to be asked for again on return.
+        self.thumb_wanted.retain(|(p, _)| {
+            let keep = shown.contains(p);
+            if !keep {
+                self.thumb_asked.remove(p);
+            }
+            keep
+        });
         self.run_thumbs(cx);
     }
 

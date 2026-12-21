@@ -403,6 +403,12 @@ and checked again before each item goes. A folder with another disk mounted
 further down can be deleted, but that disk is left as it was; one with a folder
 of its own disk mounted inside is refused.
 
+Thumbnails are made only of regular files with something in them. One that
+can't be made is logged, and the file keeps its normal icon; it's tried again
+once the file changes, so a download gets its picture when it has arrived. A
+file that changed loses its old picture and preview, in the preview column
+and in Quick Look.
+
 Refreshing a listing keeps a still-selected folder's deeper columns
 open. If that folder leaves the listing (including Put Back from Trash),
 its obsolete columns close and keyboard focus returns to the surviving
