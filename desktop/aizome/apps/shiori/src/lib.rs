@@ -20,6 +20,7 @@ pub mod places;
 pub mod protocol;
 pub mod standin;
 pub mod text;
+pub mod thumbnail;
 pub mod ui;
 pub mod worker;
 

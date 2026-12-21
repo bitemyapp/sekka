@@ -1009,6 +1009,11 @@ is put together, is in `docs/shiori.md`.
   zoom's drawings scaled to it, and sharpens as the new ones come.
 - One instance: a second launch hands its files over
   (`aizome-app.shiori.sock`); each document has its window.
+- **Thumbnails**: `aizome-shiori --thumbnail SIZE INPUT OUTPUT` writes a
+  PNG of the first page on white, its longer side SIZE pixels (up to
+  2048), and opens no window. It has 1 GiB of memory, and its exit status
+  tells a document that needs a password (3) from one that can't be read
+  (4).
 - Not yet: printing, filling in forms (they're drawn), making
   annotations, two pages side by side, and turning pages.
 
