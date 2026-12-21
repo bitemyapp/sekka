@@ -117,6 +117,8 @@ pub struct Handlers<Msg> {
     /// Files dropped from another program: where they go, their URIs.
     pub drop: Box<dyn Fn(Dest, Vec<String>) -> Msg>,
     pub sort: Box<dyn Fn(SortKey) -> Msg>,
+    /// A middle click on a folder's row: the folder.
+    pub open_window: Box<dyn Fn(PathBuf) -> Msg>,
     /// A wheel or pinch over the view asking for icons this many steps
     /// bigger (negative: smaller).
     pub icon_step: Box<dyn Fn(i32) -> Msg>,
@@ -896,9 +898,22 @@ impl<Msg: Clone + Send + 'static> Widget for ViewWidget<Msg> {
                     return Status::Handled;
                 }
                 if self.v.layout == Layout::List && pos.y < self.header(&t) {
-                    if let Some(key) = self.detail_at(pos.x).and_then(Detail::sort_key) {
+                    if *button == PointerButton::Left
+                        && let Some(key) = self.detail_at(pos.x).and_then(Detail::sort_key)
+                    {
                         self.emit(cx, (self.v.handlers.sort)(key));
                     }
+                    return Status::Handled;
+                }
+                let row = self.hit(*pos, off, &t);
+                // Before anything a click does here: this window stays as
+                // it is.
+                if *button == PointerButton::Middle
+                    && let Some(e) = row.and_then(|i| self.v.rows.get(i))
+                    && e.is_folder()
+                    && e.trashed.is_none()
+                {
+                    self.emit(cx, (self.v.handlers.open_window)(e.path.clone()));
                     return Status::Handled;
                 }
                 if self.rename_row.is_some() {
@@ -906,7 +921,6 @@ impl<Msg: Clone + Send + 'static> Widget for ViewWidget<Msg> {
                     self.emit(cx, (self.v.handlers.key)(ViewKey::ClickAway));
                 }
                 cx.request_focus();
-                let row = self.hit(*pos, off, &t);
                 match button {
                     PointerButton::Left => {
                         let Some(i) = row else {

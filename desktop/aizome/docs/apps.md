@@ -360,6 +360,11 @@ default terminal (Settings' choice) in that folder, as a process of its own.
 In File it means the one folder selected, else the folder shown. Files, Recent
 and the Trash don't offer it; if no terminal can be started, a sheet says why.
 
+Open in New Window, on a folder's menu, shows that folder in a window of its
+own; a middle click on a folder's row does the same and leaves the window
+clicked as it was. The Trash's listing has neither. In the list's header only
+a left click sorts.
+
 Refreshing a listing keeps a still-selected folder's deeper columns
 open. If that folder leaves the listing (including Put Back from Trash),
 its obsolete columns close and keyboard focus returns to the surviving

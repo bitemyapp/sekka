@@ -505,6 +505,10 @@ impl Program for Hako {
                 let w = self.owner(w);
                 self.open_terminal(cx, w, dir);
             }
+            Msg::OpenInNewWindow(loc) => {
+                let w = self.open_window(cx, loc, None);
+                cx.activate(w);
+            }
             Msg::GetInfo(w) => {
                 let w = self.owner(w);
                 let entries = self.windows.get(&w).map(|b| b.selected_entries()).unwrap_or_default();

@@ -406,6 +406,7 @@ fn content(h: &Hako, w: WindowKey, b: &Browser) -> Element<Msg> {
             drag: Box::new(move |e| Msg::Drag(w, 0, e)),
             drop: Box::new(move |d, u| Msg::DropUrls(w, d, u)),
             sort: Box::new(|_| Msg::Nop),
+            open_window: Box::new(|p| Msg::OpenInNewWindow(Loc::Folder(p))),
             icon_step: Box::new(move |by| Msg::IconStep(w, by)),
         });
         let message = if s.running && s.results.is_empty() {
@@ -452,6 +453,7 @@ fn column_view(h: &Hako, w: WindowKey, b: &Browser, i: usize, c: &Column, layout
         drag: Box::new(move |e| Msg::Drag(w, i, e)),
         drop: Box::new(move |d, u| Msg::DropUrls(w, d, u)),
         sort: Box::new(Msg::SortBy),
+        open_window: Box::new(|p| Msg::OpenInNewWindow(Loc::Folder(p))),
         icon_step: Box::new(move |by| Msg::IconStep(w, by)),
     });
     let message = match &c.load {

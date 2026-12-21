@@ -321,9 +321,13 @@ pub fn item_menu(h: &Hako, w: WindowKey) -> Menu<Msg> {
     }
     if let [one] = entries.as_slice()
         && one.is_folder()
-        && let Some(dir) = terminal_folder(h, b)
     {
-        m = m.item(open_in_terminal(w, dir));
+        if let Some(dir) = terminal_folder(h, b) {
+            m = m.item(open_in_terminal(w, dir));
+        }
+        if !in_trash {
+            m = m.item(MenuItem::new("Open in New Window", Msg::OpenInNewWindow(Loc::Folder(one.path.clone()))));
+        }
     }
     if elsewhere && let [one] = sel.as_slice() {
         m = m.item(MenuItem::new("Show in Enclosing Folder", Msg::ShowInFolder(w, one.clone())));

@@ -250,6 +250,8 @@ pub enum Msg {
     ShowInFolder(WindowKey, PathBuf),
     /// The default terminal, started in this folder.
     OpenTerminal(WindowKey, PathBuf),
+    /// A window of its own, showing this.
+    OpenInNewWindow(Loc),
     GetInfo(WindowKey),
     QuickLook(WindowKey),
     CloseSheet(WindowKey),

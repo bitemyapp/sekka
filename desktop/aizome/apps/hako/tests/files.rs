@@ -1313,3 +1313,23 @@ fn open_in_terminal_starts_the_default_terminal_in_the_folder() {
     let got = std::fs::read(&started).unwrap();
     assert_eq!(got, format!("{}\0--own\0", folder.display()).into_bytes());
 }
+
+#[test]
+fn middle_click_opens_a_folder_in_a_new_window() {
+    let s = Sandbox::new("new-window");
+    populate(&s);
+    let (mut h, w) = open(&s, "work", Layout::List);
+    let col = h.program().browser(w).unwrap().focus;
+    click_name(&mut h, w, col, "notes.txt");
+    let folder = names(&h, w, col).iter().position(|n| n == "sidestep").expect("the folder is listed");
+    let at = row_at(&h, w, col, folder);
+    h.press(w, at, PointerButton::Middle, 1);
+    h.release(w, at, PointerButton::Middle);
+    settle(&mut h);
+    let [first, second] = h.windows()[..] else { panic!("a second window: {:?}", h.windows()) };
+    assert_eq!(first, w);
+    let at_folder = |w| h.program().browser(w).unwrap().location().cloned();
+    assert_eq!(at_folder(second), Some(Loc::Folder(s.home().join("work/sidestep"))));
+    assert_eq!(at_folder(first), Some(Loc::Folder(s.home().join("work"))));
+    assert_eq!(selected(&h, first), ["notes.txt"]);
+}
