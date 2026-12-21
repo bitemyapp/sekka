@@ -1273,3 +1273,43 @@ fn command_scroll_sizes_the_icons() {
     assert_eq!(selected(&h, w), [names(&h, w, col)[per_line * 2 + 1].clone()]);
     assert_eq!(h.program().settings.icon_size.icons, 72.0);
 }
+
+#[test]
+fn open_in_terminal_starts_the_default_terminal_in_the_folder() {
+    use aizome_sys::apps::{AppIndex, XdgDirs};
+    use std::os::unix::fs::PermissionsExt;
+    let s = Sandbox::new("terminal");
+    populate(&s);
+    let folder = s.dir("home/work/Ann's \"$HOME\"\nnotes");
+    // A stand-in terminal, chosen as Settings would choose it, that writes
+    // down the folder and arguments it got.
+    let program = s.file(
+        "term",
+        "#!/bin/sh\nout=\"$(dirname \"$0\")/started\"\nprintf '%s\\0' \"$PWD\" \"$@\" > \"$out.part\"\nmv \"$out.part\" \"$out\"\n",
+    );
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    s.file(
+        "usr/share/applications/term.desktop",
+        &format!(
+            "[Desktop Entry]\nType=Application\nName=Term\nCategories=TerminalEmulator;\nExec=\"{}\" --own\nX-TerminalArgExec=--\n",
+            program.display()
+        ),
+    );
+    s.file("home/.config/xdg-terminals.list", "term.desktop\n");
+    let (mut h, w) = open(&s, "work", Layout::List);
+    h.send(Msg::Apps(std::sync::Arc::new(AppIndex::load_with(XdgDirs::rooted(s.path()), Default::default()))));
+    h.render(w, 1.0);
+    let row = h.program().browser(w).unwrap().columns.last().unwrap().rows.iter().position(|e| e.path == folder);
+    let col = h.program().browser(w).unwrap().columns.len() - 1;
+    let at = row_at(&h, w, col, row.expect("the folder is listed"));
+    h.press(w, at, PointerButton::Right, 1);
+    h.release(w, at, PointerButton::Right);
+    // The menu: Open, then Open in Terminal.
+    for k in [NamedKey::ArrowDown, NamedKey::ArrowDown, NamedKey::Enter] {
+        h.key(w, Key::Named(k), Modifiers::default());
+    }
+    let started = s.path().join("started");
+    assert!(wait_for(&mut h, |_| started.exists()), "the terminal started");
+    let got = std::fs::read(&started).unwrap();
+    assert_eq!(got, format!("{}\0--own\0", folder.display()).into_bytes());
+}

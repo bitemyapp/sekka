@@ -501,6 +501,10 @@ impl Program for Hako {
                     self.go(cx, w, loc, Some(name.to_os_string()), true);
                 }
             }
+            Msg::OpenTerminal(w, dir) => {
+                let w = self.owner(w);
+                self.open_terminal(cx, w, dir);
+            }
             Msg::GetInfo(w) => {
                 let w = self.owner(w);
                 let entries = self.windows.get(&w).map(|b| b.selected_entries()).unwrap_or_default();
@@ -565,6 +569,16 @@ impl Program for Hako {
                 self.sizes.insert(p, (n, b));
             }
             Msg::Apps(index) => self.apps = Some(index),
+            Msg::TerminalStarted(w, index, started) => {
+                self.apps = index.or(self.apps.take());
+                if let Err(e) = started {
+                    log::warn!("terminal: {e}");
+                    if self.windows.contains_key(&w) {
+                        let title = "The terminal couldn't be opened.".into();
+                        self.open_sheet(cx, w, Sheet::Message { title, body: e });
+                    }
+                }
+            }
             Msg::Desks(desks) => {
                 self.desk = desks.into_iter().find(|d| d.current);
             }

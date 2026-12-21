@@ -248,6 +248,8 @@ pub enum Msg {
     Redo,
     OpenWith(WindowKey, PathBuf, String),
     ShowInFolder(WindowKey, PathBuf),
+    /// The default terminal, started in this folder.
+    OpenTerminal(WindowKey, PathBuf),
     GetInfo(WindowKey),
     QuickLook(WindowKey),
     CloseSheet(WindowKey),
@@ -256,6 +258,9 @@ pub enum Msg {
     Preview(PathBuf, Arc<Preview>),
     FolderSize(PathBuf, u64, u64),
     Apps(Arc<aizome_sys::apps::AppIndex>),
+    /// The terminal was started, or why not, with the applications as
+    /// read for it.
+    TerminalStarted(WindowKey, Option<Arc<aizome_sys::apps::AppIndex>>, Result<(), String>),
     Desks(Vec<aizome_ipc::DeskInfo>),
     DisksChanged,
     Mount(String),
@@ -1175,4 +1180,18 @@ pub(crate) fn launch_app(app: aizome_sys::apps::App, path: &Path) {
             log::warn!("{}: {e}", app.id);
         }
     });
+}
+
+/// Start the default terminal in `dir`, as a process of its own.
+pub(crate) fn start_terminal(apps: &aizome_sys::apps::AppIndex, dir: PathBuf, systemd: bool) -> Result<(), String> {
+    // Not `terminal_command`: that ends ready for a program to run, and
+    // Hotaru refuses it with none.
+    let argv = apps.terminal_exec().ok_or("No terminal is installed.")?;
+    let id = apps.role_default(aizome_sys::apps::DefaultRole::Terminal);
+    let id = id.as_deref().map(|id| id.strip_suffix(".desktop").unwrap_or(id));
+    let options =
+        aizome_sys::apps::LaunchOptions { working_dir: Some(dir), use_systemd: systemd, ..Default::default() };
+    let observer = aizome_sys::apps::LaunchObserver::new(|_| {});
+    aizome_sys::apps::launch_command_observed(&argv, id, &options, &observer).map_err(|e| e.to_string())?;
+    Ok(())
 }

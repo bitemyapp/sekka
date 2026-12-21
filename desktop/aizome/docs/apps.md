@@ -355,6 +355,11 @@ with them, text does not. Columns, list and icons each keep a size of their
 own (search results are a list), from 16 to 64 points in rows and 48 to 128
 in the grid, and the items in view stay in view as it changes.
 
+Open in Terminal, on a folder's menu, on empty space and in File, starts the
+default terminal (Settings' choice) in that folder, as a process of its own.
+In File it means the one folder selected, else the folder shown. Files, Recent
+and the Trash don't offer it; if no terminal can be started, a sheet says why.
+
 Refreshing a listing keeps a still-selected folder's deeper columns
 open. If that folder leaves the listing (including Put Back from Trash),
 its obsolete columns close and keyboard focus returns to the surviving

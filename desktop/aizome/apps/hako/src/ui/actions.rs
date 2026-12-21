@@ -568,6 +568,23 @@ impl Hako {
         std::thread::Builder::new().name("hako-desks".into()).spawn(move || follow_desks(tx)).ok();
     }
 
+    /// Open the default terminal in `dir`, for window `w`.
+    pub(crate) fn open_terminal(&mut self, cx: &mut Cx<Msg>, w: WindowKey, dir: PathBuf) {
+        let services = self.opts.services;
+        // A sandbox (tests) reads nothing of the system's: it has only
+        // the applications it was given.
+        let held = if services { None } else { self.apps.clone() };
+        cx.spawn(move || {
+            // Read afresh: the choice of terminal may have changed since.
+            let apps = if services { Some(Arc::new(aizome_sys::apps::AppIndex::load())) } else { held };
+            let started = match &apps {
+                Some(apps) => super::app::start_terminal(apps, dir, services),
+                None => Err("No terminal is installed.".into()),
+            };
+            Msg::TerminalStarted(w, apps, started)
+        });
+    }
+
     // Jobs' questions and the operations window.
 
     /// Answer job `id`'s question (none: cancel it).

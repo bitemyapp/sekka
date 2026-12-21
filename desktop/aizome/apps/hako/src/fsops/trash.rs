@@ -153,12 +153,18 @@ impl Trash {
     /// Whether `real` (a real path) is a can or inside one.
     pub fn in_a_can(&self, real: &Path) -> bool {
         let home_trash = fs::canonicalize(&self.home).unwrap_or_else(|_| self.home.clone());
-        if real.starts_with(&home_trash) {
+        real.starts_with(&home_trash) || self.names_a_can(real)
+    }
+
+    /// Whether `path`, as written, lies in a can. Reads nothing from the
+    /// disk (menus ask this), so a link into a can isn't seen.
+    pub fn names_a_can(&self, path: &Path) -> bool {
+        if path.starts_with(&self.home) {
             return true;
         }
         let uid_name = format!(".Trash-{}", self.uid);
         let mut seen_trash = false;
-        for c in real.components() {
+        for c in path.components() {
             let n = c.as_os_str();
             if n == OsStr::new(&uid_name) {
                 return true;

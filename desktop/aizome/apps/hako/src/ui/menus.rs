@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use aizome_kit::prelude::*;
 
 use super::app::{Hako, Msg};
-use super::browser::Loc;
+use super::browser::{Browser, Loc};
 use super::fileview::Layout;
 use super::settings::IconSizes;
 use crate::fsops::archive::{self, Format};
@@ -39,7 +39,10 @@ pub fn menu_bar(h: &Hako) -> MenuBar<Msg> {
     if let Some(open_with) = open_with_menu(h, w, &sel) {
         file = file.submenu(open_with);
     }
+    let terminal = b.and_then(|b| terminal_folder(h, b));
+    let can_open_terminal = terminal.is_some();
     file = file
+        .item(open_in_terminal(w, terminal.unwrap_or_default()).enabled(can_open_terminal))
         .item(item("Quick Look", Msg::QuickLook(w)).enabled(has_sel))
         .item(item("Get Info", Msg::GetInfo(w)).shortcut(Shortcut::cmd('I')))
         .separator()
@@ -267,6 +270,25 @@ fn open_with_menu(h: &Hako, w: WindowKey, sel: &[PathBuf]) -> Option<Menu<Msg>> 
     Some(m)
 }
 
+/// The folder "Open in Terminal" means in `b`: the one folder selected,
+/// else the folder shown. None for Recent, the Trash and what's in it.
+fn terminal_folder(h: &Hako, b: &Browser) -> Option<PathBuf> {
+    let searching = b.search.is_some();
+    if !searching && b.focused().is_some_and(|c| matches!(c.loc, Loc::Recent | Loc::Trash)) {
+        return None;
+    }
+    let dir = match b.selected_entries().as_slice() {
+        [one] if one.is_folder() => one.path.clone(),
+        _ if searching => return None,
+        _ => b.target_folder()?.to_path_buf(),
+    };
+    Some(dir).filter(|d| !h.opts.trash.names_a_can(d))
+}
+
+fn open_in_terminal(w: WindowKey, dir: PathBuf) -> MenuItem<Msg> {
+    MenuItem::new("Open in Terminal", Msg::OpenTerminal(w, dir))
+}
+
 /// The menu of what's selected in window `w` (or of where it is, if
 /// nothing is).
 pub fn item_menu(h: &Hako, w: WindowKey) -> Menu<Msg> {
@@ -281,7 +303,11 @@ pub fn item_menu(h: &Hako, w: WindowKey) -> Menu<Msg> {
         m = m
             .item(MenuItem::new("New Folder", Msg::NewFolder(w)).enabled(folder))
             .item(MenuItem::new("Paste", Msg::Paste(w, false)).enabled(folder))
-            .separator()
+            .separator();
+        if let Some(dir) = terminal_folder(h, b) {
+            m = m.item(open_in_terminal(w, dir)).separator();
+        }
+        m = m
             .item(MenuItem::new("Get Info", Msg::GetInfo(w)))
             .item(MenuItem::new("Show Hidden Files", Msg::ToggleHidden).checked(h.settings.hidden));
         if in_trash {
@@ -292,6 +318,12 @@ pub fn item_menu(h: &Hako, w: WindowKey) -> Menu<Msg> {
     m = m.item(MenuItem::new("Open", Msg::OpenSelection(w)));
     if let Some(ow) = open_with_menu(h, w, &sel) {
         m = m.submenu(ow);
+    }
+    if let [one] = entries.as_slice()
+        && one.is_folder()
+        && let Some(dir) = terminal_folder(h, b)
+    {
+        m = m.item(open_in_terminal(w, dir));
     }
     if elsewhere && let [one] = sel.as_slice() {
         m = m.item(MenuItem::new("Show in Enclosing Folder", Msg::ShowInFolder(w, one.clone())));
