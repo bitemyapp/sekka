@@ -21,6 +21,7 @@ use crate::fsops::{is_within, names};
 use crate::model::bookmarks;
 use crate::model::entry::{self, Entry};
 use crate::model::places;
+use crate::model::templates;
 use crate::model::uri;
 
 impl Hako {
@@ -48,7 +49,7 @@ impl Hako {
         self.go(cx, w, loc, sel, false);
     }
 
-    /// A folder just made shows: rename it.
+    /// A folder or file just made shows: rename it.
     pub(crate) fn maybe_rename_new(&mut self, cx: &mut Cx<Msg>, w: WindowKey) {
         let Some((rw, path)) = self.rename_when_loaded.clone() else { return };
         if rw != w {
@@ -535,6 +536,29 @@ impl Hako {
             // Whatever was written before the watch began.
             if self.watcher.is_some() {
                 self.read_bookmarks(cx);
+            }
+        }
+    }
+
+    // The templates.
+
+    pub(crate) fn read_templates(&self, cx: &mut Cx<Msg>) {
+        let home = self.opts.home.clone();
+        cx.spawn(move || Msg::Templates(Arc::new(templates::read(&home))));
+    }
+
+    pub(crate) fn show_templates(&mut self, cx: &mut Cx<Msg>, listed: &templates::Listed) {
+        if listed.order < self.templates_order {
+            return;
+        }
+        self.templates_order = listed.order;
+        self.templates = listed.files.clone();
+        if self.templates_watch != listed.watch {
+            self.templates_watch = listed.watch.clone();
+            self.update_watch();
+            // Whatever was put there before the watch began.
+            if self.watcher.is_some() {
+                self.read_templates(cx);
             }
         }
     }

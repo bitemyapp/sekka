@@ -384,6 +384,12 @@ Edit Path for that folder; the selected file's has Copy Path and Edit Path, the
 Trash's Open in New Window. A click in the files, the sidebar or the search
 field closes the location field and does what it would have done.
 
+New Document, beside New Folder in File and on empty space, makes an empty
+file called Untitled or a copy of one of the files in the Templates folder
+(XDG's, `~/Templates` unless set otherwise), then starts a rename. Nothing is
+overwritten, the owner can always write the copy, and undo moves it to the
+Trash. Hidden files and folders in Templates aren't listed.
+
 Paste Into Folder, on a folder's menu, pastes into that folder instead of the
 one shown. A folder can't be pasted or dropped into itself or below, even by
 way of a link; a paste that can't go where it was aimed is refused before

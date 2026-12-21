@@ -1470,3 +1470,40 @@ fn deleting_for_good_refuses_what_it_must_and_takes_a_link_not_its_target() {
     assert!(s.home().join("way-to-disk").symlink_metadata().is_err());
     assert!(s.home().join("disk/kept.txt").exists());
 }
+
+#[test]
+fn a_read_only_template_gives_a_writable_copy_and_the_next_a_name_of_its_own() {
+    use std::os::unix::fs::PermissionsExt;
+    let s = Sandbox::new("new-document");
+    populate(&s);
+    let template = s.file("home/Templates/letter.txt", "Dear you,\n");
+    std::fs::set_permissions(&template, std::fs::Permissions::from_mode(0o444)).unwrap();
+    let (mut h, w) = open(&s, "Videos", Layout::List);
+    assert!(wait_for(&mut h, |p| !p.templates.is_empty()), "the templates are listed");
+    for name in ["letter.txt", "letter 2.txt"] {
+        h.render(w, 1.0);
+        let col = h.program().browser(w).unwrap().focus;
+        let r = h.find_id(w, &format!("col-{col}")).unwrap();
+        // Empty space: New Folder, then New Document, whose foot is the template.
+        let at = Point::new(r.center().x, r.y1 - 20.0);
+        h.press(w, at, PointerButton::Right, 1);
+        h.release(w, at, PointerButton::Right);
+        for k in [NamedKey::ArrowDown, NamedKey::ArrowDown, NamedKey::ArrowRight, NamedKey::End, NamedKey::Enter] {
+            h.key(w, Key::Named(k), Modifiers::default());
+        }
+        let made = s.home().join("Videos").join(name);
+        assert!(wait_for(&mut h, |p| p.browser(w).unwrap().rename.is_some()), "{name} is named at once");
+        assert_eq!(selected(&h, w), [name]);
+        assert_eq!(std::fs::read_to_string(&made).unwrap(), "Dear you,\n");
+        assert_eq!(std::fs::metadata(&made).unwrap().permissions().mode() & 0o777, 0o644);
+        h.named(w, NamedKey::Escape, Modifiers::NONE);
+        // Nothing selected, for the next menu to be the empty space's.
+        h.send(Msg::GoPath(w, s.home().join("Videos")));
+        h.send(Msg::Select(w, col, Vec::new()));
+        settle(&mut h);
+    }
+    let folder = std::fs::read_dir(s.home().join("Videos")).unwrap();
+    let mut held: Vec<_> = folder.map(|e| e.unwrap().file_name()).collect();
+    held.sort();
+    assert_eq!(held, ["letter 2.txt", "letter.txt", "tiles.mkv"], "no part file is left");
+}

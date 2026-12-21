@@ -39,6 +39,7 @@ impl Program for Hako {
         }
         self.trash_changed();
         self.read_bookmarks(cx);
+        self.read_templates(cx);
         if let Some(listener) = self.instance.take() {
             super::instance::serve(listener, cx.stream(), Msg::Requests);
         }
@@ -160,6 +161,9 @@ impl Program for Hako {
                     self.reload_dir(cx, &p);
                     if self.bookmarks_watch.as_ref() == Some(&p) {
                         self.read_bookmarks(cx);
+                    }
+                    if self.templates_watch.as_ref() == Some(&p) {
+                        self.read_templates(cx);
                     }
                 }
             }
@@ -385,6 +389,19 @@ impl Program for Hako {
                 let w = self.owner(w);
                 self.new_folder(cx, w);
             }
+            Msg::NewDocument(w, template) => {
+                let w = self.owner(w);
+                self.new_document(cx, w, template);
+            }
+            Msg::DocumentMade(w, dir, Ok(path)) => self.made(cx, w, &dir, path, "New Document"),
+            Msg::DocumentMade(w, _, Err(why)) => {
+                // The window may have closed while the template was copied.
+                if self.windows.contains_key(&w) {
+                    let title = "The document couldn't be made.".into();
+                    self.open_sheet(cx, w, Sheet::Message { title, body: why });
+                }
+            }
+            Msg::Templates(listed) => self.show_templates(cx, &listed),
             Msg::Duplicate(w) => {
                 let w = self.owner(w);
                 let sources = self.selection_of(w);

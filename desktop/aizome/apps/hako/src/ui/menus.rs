@@ -11,6 +11,7 @@ use super::fileview::Layout;
 use super::settings::IconSizes;
 use super::view::CrumbKind;
 use crate::fsops::archive::{self, Format};
+use crate::fsops::names;
 use crate::model::entry::SortKey;
 use crate::model::places;
 
@@ -36,6 +37,7 @@ pub fn menu_bar(h: &Hako) -> MenuBar<Msg> {
     let mut file = Menu::new("File")
         .item(item("New Window", Msg::NewWindow).shortcut(Shortcut::cmd('N')))
         .item(item("New Folder", Msg::NewFolder(w)).shortcut(Shortcut::cmd('N').shift()).enabled(folder && !in_trash))
+        .submenu(new_document_menu(h, w, folder && !in_trash))
         .separator()
         .item(item("Open", Msg::OpenSelection(w)).shortcut(Shortcut::cmd('O')).enabled(has_sel));
     if let Some(open_with) = open_with_menu(h, w, &sel) {
@@ -256,6 +258,21 @@ fn compress_as(w: WindowKey, enabled: bool) -> Menu<Msg> {
     m
 }
 
+/// "New Document ▸": an empty file, then a copy of each template.
+fn new_document_menu(h: &Hako, w: WindowKey, enabled: bool) -> Menu<Msg> {
+    let mut m = Menu::new("New Document").item(MenuItem::new("Empty File", Msg::NewDocument(w, None)).enabled(enabled));
+    if !h.templates.is_empty() {
+        m = m.separator();
+    }
+    for t in &h.templates {
+        let label = names::display(t.file_name().unwrap_or_default());
+        let item = MenuItem::new(label, Msg::NewDocument(w, Some(t.clone())));
+        // By path: a template can be called what another item is.
+        m = m.item(item.key(t.to_string_lossy()).enabled(enabled));
+    }
+    m
+}
+
 /// "Open With ▸": the apps that open the selection's type, its default
 /// first.
 fn open_with_menu(h: &Hako, w: WindowKey, sel: &[PathBuf]) -> Option<Menu<Msg>> {
@@ -378,6 +395,7 @@ pub fn item_menu(h: &Hako, w: WindowKey) -> Menu<Msg> {
         let folder = b.target_folder().is_some() && !in_trash;
         m = m
             .item(MenuItem::new("New Folder", Msg::NewFolder(w)).enabled(folder))
+            .submenu(new_document_menu(h, w, folder))
             .item(MenuItem::new("Paste", Msg::Paste(w, false)).enabled(folder))
             .separator();
         if let Some(dir) = terminal_folder(h, b) {

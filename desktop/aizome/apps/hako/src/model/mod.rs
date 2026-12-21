@@ -8,6 +8,7 @@ pub mod entry;
 pub mod format;
 pub mod mime;
 pub mod places;
+pub mod templates;
 pub mod thumbs;
 pub mod uri;
 pub mod watch;

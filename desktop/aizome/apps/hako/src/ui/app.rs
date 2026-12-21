@@ -19,6 +19,7 @@ use super::jobs::{self, Answer, Done, Job, JobEvent, Work};
 use super::menus::SideRow;
 use super::settings::Settings;
 use crate::fsops::archive::{self, Format};
+use crate::fsops::create;
 use crate::fsops::names;
 use crate::fsops::sys;
 use crate::fsops::transfer::Mode;
@@ -29,6 +30,7 @@ use crate::model::bookmarks;
 use crate::model::entry::{self, Entry, Sort, SortKey};
 use crate::model::mime::MimeDb;
 use crate::model::places::{self, Place};
+use crate::model::templates;
 use crate::model::thumbs::{self, Thumbnails};
 use crate::model::uri;
 
@@ -245,6 +247,12 @@ pub enum Msg {
     EndSearch(WindowKey),
     // Files.
     NewFolder(WindowKey),
+    /// A new file in the folder shown: empty, or a copy of this template.
+    NewDocument(WindowKey, Option<PathBuf>),
+    /// The file made for it in this folder, or why there is none.
+    DocumentMade(WindowKey, PathBuf, Result<PathBuf, String>),
+    /// The templates as just read.
+    Templates(Arc<templates::Listed>),
     Duplicate(WindowKey),
     Trash(WindowKey),
     PutBack(WindowKey),
@@ -333,6 +341,11 @@ pub struct Hako {
     /// watched for the next.
     pub(crate) bookmarks_order: u64,
     pub(crate) bookmarks_watch: Option<PathBuf>,
+    /// The files "New Document" offers to copy, which read of their folder
+    /// they're from, and the folder watched for the next.
+    pub templates: Vec<PathBuf>,
+    pub(crate) templates_order: u64,
+    pub(crate) templates_watch: Option<PathBuf>,
     pub system_disk: Option<Place>,
     pub desk: Option<aizome_ipc::DeskInfo>,
     pub disks: Option<aizome_sys::disks::Disks>,
@@ -358,7 +371,7 @@ pub struct Hako {
     pub(crate) search_index: HashMap<PathBuf, (Instant, Arc<aizome_search::files::FileIndex>)>,
     /// Faded rows' paths (cut), shared with the views.
     pub(crate) cut_paths: HashSet<PathBuf>,
-    /// A folder just made, to rename once its listing shows it.
+    /// A folder or file just made, to rename once its listing shows it.
     pub(crate) rename_when_loaded: Option<(WindowKey, PathBuf)>,
     /// How many items the Trash holds, as last counted.
     pub trash_count: usize,
@@ -393,6 +406,9 @@ impl Hako {
             own_places: Vec::new(),
             bookmarks_order: 0,
             bookmarks_watch: None,
+            templates: Vec::new(),
+            templates_order: 0,
+            templates_watch: None,
             system_disk: None,
             desk: None,
             disks: None,
@@ -629,6 +645,7 @@ impl Hako {
             }
         }
         dirs.extend(self.bookmarks_watch.clone());
+        dirs.extend(self.templates_watch.clone());
         dirs.sort();
         dirs.dedup();
         watcher.set(&dirs);
@@ -1143,19 +1160,7 @@ impl Hako {
         let name = names::free_name(&dir, std::ffi::OsStr::new("untitled folder"), true);
         let path = dir.join(&name);
         match std::fs::create_dir(&path) {
-            Ok(()) => {
-                self.history
-                    .push(Step { record: Record::Made { paths: vec![path.clone()] }, label: "New Folder".into() });
-                if let Some(b) = self.windows.get_mut(&w) {
-                    let focus = b.focus;
-                    b.columns.truncate(focus + 1);
-                    if let Some(c) = b.columns.get_mut(focus) {
-                        c.pending = Some(vec![name.clone()]);
-                    }
-                }
-                self.rename_when_loaded = Some((w, path));
-                self.reload_dir(cx, &dir);
-            }
+            Ok(()) => self.made(cx, w, &dir, path, "New Folder"),
             Err(e) => {
                 self.open_sheet(
                     cx,
@@ -1164,6 +1169,34 @@ impl Hako {
                 );
             }
         }
+    }
+
+    /// Off the interface thread: a template can be large.
+    pub(crate) fn new_document(&mut self, cx: &mut Cx<Msg>, w: WindowKey, template: Option<PathBuf>) {
+        let Some(dir) = self.focused_folder(w) else { return };
+        cx.spawn(move || {
+            let name = template.as_deref().and_then(Path::file_name).unwrap_or(OsStr::new("Untitled"));
+            let made = create::new_file(&dir, name, template.as_deref()).map_err(|e| crate::fsops::describe(&e));
+            Msg::DocumentMade(w, dir, made)
+        });
+    }
+
+    /// `path` was just made in `dir` for window `w`: it can be undone, and,
+    /// if the window still shows the folder, it's selected to be named.
+    pub(crate) fn made(&mut self, cx: &mut Cx<Msg>, w: WindowKey, dir: &Path, path: PathBuf, label: &str) {
+        self.history.push(Step { record: Record::Made { paths: vec![path.clone()] }, label: label.into() });
+        if self.focused_folder(w).as_deref() == Some(dir)
+            && let Some(b) = self.windows.get_mut(&w)
+            && let Some(name) = path.file_name()
+        {
+            let focus = b.focus;
+            b.columns.truncate(focus + 1);
+            if let Some(c) = b.columns.get_mut(focus) {
+                c.pending = Some(vec![name.to_os_string()]);
+            }
+            self.rename_when_loaded = Some((w, path));
+        }
+        self.reload_dir(cx, dir);
     }
 }
 
