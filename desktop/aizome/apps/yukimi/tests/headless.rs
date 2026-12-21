@@ -1255,8 +1255,14 @@ fn batch_review_combines_discover_installed_and_desktops_into_one_helper_change(
     assert!(diff_texts.iter().any(|t| t.contains("-    \"ripgrep\"")), "{diff_texts:?}");
     assert!(!diff_texts.iter().any(|t| t.contains("-    wget")), "{diff_texts:?}");
 
-    // Apply sends ONE combined helper transaction.
-    assert!(h.click_text(review, "Apply"));
+    // Apply sends ONE combined helper transaction (also test Escape/Enter keys on the Review sheet).
+    h.named(review, NamedKey::Escape, Modifiers::NONE);
+    assert!(h.program().review.is_none());
+    assert!(ran.lock().unwrap().is_empty());
+    assert!(h.click_text(w, "Review & Apply…"));
+    settle(&mut h, |a| a.review.as_ref().is_some_and(|r| r.diff.is_some()));
+    let review = h.program().review.as_ref().unwrap().sheet;
+    h.named(review, NamedKey::Enter, Modifiers::NONE);
     let ops = ran.lock().unwrap().clone();
     assert_eq!(ops.len(), 1, "{ops:?}");
     assert!(matches!(ops[0], Operation::ApplyChanges { count: 3, .. }), "{ops:?}");

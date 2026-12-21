@@ -202,9 +202,14 @@ click_word("before-disabled-personal", "Me")
 assert len(clients()) == before
 assert not tatami.succeed("pgrep -f '[n]ix (shell|profile)' || true").strip()
 configuration = tatami.succeed("sha256sum /etc/nixos/configuration.nix")
-click_word("before-install-everyone", "Everyone")
+# Move pointer off the disabled "Install for Me" button so its hover tooltip
+# cannot cover the neighboring "Add for Everyone" button during OCR.
+hypr("hyprctl dispatch " + shlex.quote("hl.dsp.cursor.move({x=10, y=10})"))
+tatami.succeed("YDOTOOL_SOCKET=/run/ydotoold/socket ydotool mousemove -x 1 -y 0")
+time.sleep(0.3)
+click_word("before-install-everyone", "Everyone", exact_case=True)
 capture_until("draft-steam", lambda text: "pending change" in text.casefold() and "review" in text.casefold())
-click_word("before-review-steam", "Review")
+click_word("before-review-steam", "Review", exact_case=True)
 capture_until("review-steam", lambda text: "review changes" in text.casefold() and "steam" in text.casefold())
 tatami.send_key("esc")
 time.sleep(1)
@@ -213,7 +218,7 @@ tatami.fail("test -e /etc/nixos/yukimi.nix")
 tatami.fail("pgrep -f '[y]ukimi-helper|[p]kexec'")
 # Reach Tatami's real authentication agent, then dismiss its password dialog.
 # This checks the installed policy/helper path without authorizing a change.
-click_word("before-reopen-review", "Review")
+click_word("before-reopen-review", "Review", exact_case=True)
 capture_until("confirm-authentication", lambda text: "review changes" in text.casefold() and "steam" in text.casefold())
 tatami.send_key("ret")
 tatami.wait_until_succeeds("pgrep -f '[p]kexec'", timeout=WAIT)
