@@ -254,6 +254,8 @@ pub enum Msg {
     Copy(WindowKey),
     Cut(WindowKey),
     Paste(WindowKey, bool),
+    /// Paste into this folder, not the one shown.
+    PasteInto(WindowKey, PathBuf),
     CopyPath(WindowKey),
     /// This path's text, whatever is selected.
     CopyPathOf(PathBuf),
@@ -812,12 +814,21 @@ impl Hako {
             sheet: None,
             answers,
             started: Instant::now(),
+            cut: None,
         });
         cx.after(Duration::from_millis(600), Msg::JobSlow(id));
     }
 
     pub(crate) fn on_job(&mut self, cx: &mut Cx<Msg>, id: u64, ev: JobEvent) {
         match ev {
+            JobEvent::Accepted => {
+                let cut = self.jobs.iter_mut().find(|j| j.id == id).and_then(|j| j.cut.take());
+                // Something cut or copied since stays.
+                if cut.is_some_and(|text| cx.clipboard_text().unwrap_or_default() == text) {
+                    self.clip = None;
+                    self.cut_paths.clear();
+                }
+            }
             JobEvent::Progress(p) => {
                 if let Some(j) = self.jobs.iter_mut().find(|j| j.id == id) {
                     j.progress = p;
@@ -1039,8 +1050,7 @@ impl Hako {
         self.clip = Some(FileClip { paths, cut, text });
     }
 
-    pub(crate) fn paste(&mut self, cx: &mut Cx<Msg>, w: WindowKey, force_move: bool) {
-        let Some(dest) = self.focused_folder(w) else { return };
+    pub(crate) fn paste(&mut self, cx: &mut Cx<Msg>, w: WindowKey, dest: PathBuf, force_move: bool) {
         let text = cx.clipboard_text().unwrap_or_default();
         let (paths, cut) = match &self.clip {
             Some(c) if c.text == text => (c.paths.clone(), c.cut),
@@ -1057,11 +1067,15 @@ impl Hako {
             }
         };
         let mode = if cut || force_move { Mode::Move } else { Mode::Copy };
-        if cut {
-            self.clip = None;
-            self.cut_paths.clear();
+        // The cut is kept until the job accepts the folder; meanwhile it
+        // isn't pasted a second time.
+        if cut && self.jobs.iter().any(|j| j.cut.as_ref() == Some(&text)) {
+            return;
         }
-        self.start_job(cx, w, Work::Transfer { sources: paths, dest, mode });
+        self.start_job(cx, w, Work::Paste { sources: paths, dest, mode });
+        if cut && let Some(j) = self.jobs.last_mut() {
+            j.cut = Some(text);
+        }
     }
 
     // Renaming.

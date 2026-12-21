@@ -1409,3 +1409,28 @@ fn places_are_added_and_removed_leaving_the_other_bookmarks_alone() {
     h.render(w, 1.0);
     assert!(h.find(w, "sidestep").is_none());
 }
+
+#[test]
+fn a_folder_isnt_pasted_into_itself_by_way_of_a_link() {
+    let s = Sandbox::new("paste-into-link");
+    populate(&s);
+    // Empty, so that copying it into itself could only go as deep as a path
+    // can, taking no room.
+    let folder = s.dir("home/work/b");
+    std::os::unix::fs::symlink("b", s.home().join("work/link")).unwrap();
+    let (mut h, w) = open(&s, "work", Layout::List);
+    let col = h.program().browser(w).unwrap().focus;
+    click_name(&mut h, w, col, "b");
+    h.command(w, 'c');
+    h.render(w, 1.0);
+    let row = names(&h, w, col).iter().position(|n| n == "link").expect("the link is listed");
+    let at = row_at(&h, w, col, row);
+    h.press(w, at, PointerButton::Right, 1);
+    h.release(w, at, PointerButton::Right);
+    // From the foot of the menu: Move to Trash, Copy Path, Paste Into Folder.
+    for k in [NamedKey::ArrowUp, NamedKey::ArrowUp, NamedKey::ArrowUp, NamedKey::Enter] {
+        h.key(w, Key::Named(k), Modifiers::default());
+    }
+    assert!(wait_for(&mut h, |p| p.sheets.values().any(|s| matches!(s, Sheet::Message { .. }))), "it's refused");
+    assert_eq!(std::fs::read_dir(folder).unwrap().count(), 0);
+}

@@ -149,7 +149,10 @@ impl Hako {
 
     // Drags and drops.
 
-    /// Whether dropping `sources` at `dest` would do anything.
+    /// Whether dropping `sources` at `dest` would do anything. By their
+    /// paths alone, as this is asked while the pointer moves, when a slow
+    /// disk mustn't be read: a folder dropped into itself by way of a link
+    /// is refused by the job.
     pub(crate) fn drop_allowed(&self, sources: &[PathBuf], dest: &Dest) -> bool {
         match dest {
             Dest::Trash => !sources.iter().any(|s| self.opts.trash.in_a_can(s)),

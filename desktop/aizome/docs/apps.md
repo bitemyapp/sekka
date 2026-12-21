@@ -384,6 +384,11 @@ Edit Path for that folder; the selected file's has Copy Path and Edit Path, the
 Trash's Open in New Window. A click in the files, the sidebar or the search
 field closes the location field and does what it would have done.
 
+Paste Into Folder, on a folder's menu, pastes into that folder instead of the
+one shown. A folder can't be pasted or dropped into itself or below, even by
+way of a link; a paste that can't go where it was aimed is refused before
+anything is written, and what was cut stays cut.
+
 Refreshing a listing keeps a still-selected folder's deeper columns
 open. If that folder leaves the listing (including Put Back from Trash),
 its obsolete columns close and keyboard focus returns to the surviving

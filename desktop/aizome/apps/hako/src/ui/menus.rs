@@ -424,12 +424,14 @@ pub fn item_menu(h: &Hako, w: WindowKey) -> Menu<Msg> {
     if entries.iter().any(|e| archive::is_archive(&e.display)) {
         m = m.item(MenuItem::new("Extract Here", Msg::Extract(w)));
     }
-    m.separator()
-        .item(MenuItem::new("Cut", Msg::Cut(w)))
-        .item(MenuItem::new("Copy", Msg::Copy(w)))
-        .item(MenuItem::new("Copy Path", Msg::CopyPath(w)))
-        .separator()
-        .item(MenuItem::new("Move to Trash", Msg::Trash(w)))
+    m = m.separator().item(MenuItem::new("Cut", Msg::Cut(w))).item(MenuItem::new("Copy", Msg::Copy(w)));
+    if let [one] = entries.as_slice()
+        && one.is_folder()
+    {
+        let into = Msg::PasteInto(w, one.path.clone());
+        m = m.item(MenuItem::new("Paste Into Folder", into).enabled(h.focused_folder(w).is_some()));
+    }
+    m.item(MenuItem::new("Copy Path", Msg::CopyPath(w))).separator().item(MenuItem::new("Move to Trash", Msg::Trash(w)))
 }
 
 impl Hako {

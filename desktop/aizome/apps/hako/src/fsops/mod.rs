@@ -246,8 +246,21 @@ impl<'a> Env<'a> {
     }
 }
 
+/// Where `path` is once the links on the way are followed. A link that
+/// `path` itself names is kept: it's the link that gets copied or moved,
+/// not what it points to.
+pub fn real_path(path: &Path) -> PathBuf {
+    let link = std::fs::symlink_metadata(path).is_ok_and(|m| m.is_symlink());
+    match (path.parent(), path.file_name()) {
+        (Some(dir), Some(name)) if link => std::fs::canonicalize(dir).map(|d| d.join(name)),
+        _ => std::fs::canonicalize(path),
+    }
+    .unwrap_or_else(|_| names::normalize(path))
+}
+
 /// Whether `inner` is `outer` or inside it (by their paths, made
-/// absolute and without `.` and `..`, not following links).
+/// absolute and without `.` and `..`, not following links: give it real
+/// paths where a link could lead back).
 pub fn is_within(inner: &Path, outer: &Path) -> bool {
     let (i, o) = (names::normalize(inner), names::normalize(outer));
     i.starts_with(&o)

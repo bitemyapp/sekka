@@ -464,7 +464,13 @@ impl Program for Hako {
             }
             Msg::Paste(w, force_move) => {
                 let w = self.owner(w);
-                self.paste(cx, w, force_move);
+                if let Some(dest) = self.focused_folder(w) {
+                    self.paste(cx, w, dest, force_move);
+                }
+            }
+            Msg::PasteInto(w, dest) => {
+                let w = self.owner(w);
+                self.paste(cx, w, dest, false);
             }
             Msg::CopyPath(w) => {
                 let w = self.owner(w);
