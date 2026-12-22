@@ -64,6 +64,77 @@ fn new_windows_of_the_focused_app_stack_unless_the_settings_say_not() {
 }
 
 #[test]
+fn auto_stacked_window_joins_beside_focused_tab_and_returns_focus_on_close() {
+    use aizome_ipc::Event;
+
+    let c = Compositor::start(Options::default());
+    let _chrome = c.client(Spec::new("org.example.chrome", 0x2244cc).title("Chrome"));
+    let chrome = c.wait_window("org.example.chrome");
+    let telegram = c.client(Spec::new("org.example.telegram", 0x2288cc).title("Telegram"));
+    let tg = c.wait_window("org.example.telegram");
+    let _discord = c.client(Spec::new("org.example.discord", 0x6644cc).title("Discord"));
+    let discord = c.wait_window("org.example.discord");
+    let aizu = c.client(Spec::new("org.example.aizu", 0xcc8822).title("Aizu"));
+    let az = c.wait_window("org.example.aizu");
+
+    c.ok(Request::Stack { a: chrome.id, b: tg.id });
+    c.ok(Request::Stack { a: chrome.id, b: discord.id });
+    c.ok(Request::Stack { a: chrome.id, b: az.id });
+    c.ok(Request::Focus { id: tg.id });
+    c.wait_windows("4-app stack focused on telegram", |ws| {
+        ws.len() == 4
+            && ws.iter().any(|w| {
+                w.id == tg.id
+                    && w.focused
+                    && w.group_active
+                    && w.group_members == vec![chrome.id, tg.id, discord.id, az.id]
+            })
+    });
+    telegram.wait_seen("telegram starts active and focused", |s| s.keyboard_focus && s.activated);
+
+    let mut events = aizome_ipc::Client::connect_to(&c.ipc).unwrap().events().unwrap();
+    events.stream().set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+
+    // Opening a second Telegram window (e.g. Media viewer) must insert right
+    // after Telegram (index 2), deactivate Telegram, and announce focus.
+    let viewer = c.client(Spec::new("org.example.telegram", 0x111111).title("Media viewer"));
+    let ws = c.wait_windows("media viewer auto-stacked beside telegram", |ws| {
+        ws.len() == 5 && ws.iter().any(|w| w.title == "Media viewer" && w.focused && w.group_active)
+    });
+    let viewer_win = ws.iter().find(|w| w.title == "Media viewer").unwrap();
+    assert_eq!(
+        viewer_win.group_members,
+        vec![chrome.id, tg.id, viewer_win.id, discord.id, az.id],
+        "new same-app tab must open immediately beside its host tab"
+    );
+    viewer.wait_seen("media viewer takes keyboard focus and activation", |s| s.keyboard_focus && s.activated);
+    telegram.wait_seen("host tab loses activation when auto-stacked newcomer takes focus", |s| {
+        !s.activated && !s.keyboard_focus
+    });
+    assert!(
+        events
+            .by_ref()
+            .map_while(Result::ok)
+            .any(|e| matches!(e, Event::WindowFocused { id } if id == Some(viewer_win.id))),
+        "auto-stacking onto a focused host must emit WindowFocused for the newcomer"
+    );
+
+    // Closing Media viewer must return focus to Telegram — not jump to Aizu.
+    viewer.send(Cmd::Quit);
+    let ws = c.wait_windows("media viewer closed", |ws| ws.len() == 4);
+    let tg_after = ws.iter().find(|w| w.id == tg.id).unwrap();
+    let az_after = ws.iter().find(|w| w.id == az.id).unwrap();
+    assert!(
+        tg_after.focused && tg_after.group_active,
+        "closing auto-stacked window must return focus to host tab, not another app: {ws:?}"
+    );
+    assert!(!az_after.focused && !az_after.group_active, "unrelated rightmost tab must not steal focus: {az_after:?}");
+    assert_eq!(tg_after.group_members, vec![chrome.id, tg.id, discord.id, az.id]);
+    telegram.wait_seen("telegram regains keyboard focus and activation", |s| s.keyboard_focus && s.activated);
+    assert!(!aizu.seen().activated && !aizu.seen().keyboard_focus);
+}
+
+#[test]
 fn fullscreen_windows_neither_auto_stack_nor_take_auto_tabs() {
     let c = Compositor::start(Options::default());
     // Build a mixed-app tab group so any unintended group fullscreen is visible
