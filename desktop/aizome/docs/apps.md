@@ -409,6 +409,15 @@ once the file changes, so a download gets its picture when it has arrived. A
 file that changed loses its old picture and preview, in the preview column
 and in Quick Look.
 
+Videos, music and PDFs get thumbnails too: `ffmpegthumbnailer` draws a
+video, or a music file's cover, and Shiori a PDF's first page
+(`HAKO_FFMPEGTHUMBNAILER` and `HAKO_SHIORI` name other programs). Each run is
+held to ten seconds and 1 GiB of memory. Videos carry a play badge from 48
+points up, and Quick Look asks for a larger picture. A file still being
+written waits until it has been left alone for a few seconds. PDFs over
+256 MiB and files on network filesystems get none. Music without a cover and
+locked PDFs keep their icons without a warning.
+
 Refreshing a listing keeps a still-selected folder's deeper columns
 open. If that folder leaves the listing (including Put Back from Trash),
 its obsolete columns close and keyboard focus returns to the surviving

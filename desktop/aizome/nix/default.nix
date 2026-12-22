@@ -255,6 +255,8 @@ let
           cmake
           # Bindings generated from C headers: FFmpeg's and PipeWire's.
           rustPlatform.bindgenHook
+          # Hako's video thumbnails, and their test.
+          ffmpegthumbnailer
         ];
         buildInputs = buildInputs pkgs;
         # dlopen'd at run time: EGL/GL drivers, fontconfig, xkbcommon.

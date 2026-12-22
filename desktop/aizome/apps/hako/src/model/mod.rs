@@ -9,6 +9,7 @@ pub mod format;
 pub mod mime;
 pub mod places;
 pub mod templates;
+pub mod thumbnailer;
 pub mod thumbs;
 pub mod uri;
 pub mod watch;

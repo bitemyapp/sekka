@@ -4,6 +4,7 @@
 
 mod common;
 
+use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
 
 use aizome_kit::sidestep_ui::{DropAction, Key, Modifiers, NamedKey, PointerButton};
@@ -11,6 +12,7 @@ use aizome_kit::testing::Harness;
 use aizome_kit::theme::ThemeChoice;
 use aizome_kit::{DragSource, Point, Rect, Vec2, WindowKey};
 use common::*;
+use hako::model::thumbnailer::Programs;
 use hako::ui::app::{Options, Request, Sheet};
 use hako::ui::browser::Loc;
 use hako::ui::fileview::Layout;
@@ -1540,4 +1542,81 @@ fn thumbnails_dropped_by_leaving_a_folder_are_made_on_return() {
     h.send(Msg::GoPath(w, s.home().join("shots")));
     thumbnails_made(&mut h);
     assert_eq!(h.program().thumbs.images.len(), 40);
+}
+
+/// A window at `rel` of a Hako that draws thumbnails with `programs`.
+fn open_with(s: &Sandbox, rel: &str, programs: Programs) -> Harness<Hako> {
+    let mut opts = Options::sandbox(s.path());
+    opts.home = s.home();
+    opts.programs = programs;
+    let mut h = Harness::with(Hako::new(opts), appearance(ThemeChoice::Night), false);
+    settle(&mut h);
+    let w = h.window();
+    h.send(Msg::SetLayout(w, Layout::Icons));
+    h.send(Msg::GoPath(w, s.home().join(rel)));
+    h
+}
+
+/// Date a file a minute back: one just written is left alone a moment.
+fn made_earlier(file: &std::path::Path) {
+    let then = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+    std::fs::File::options().write(true).open(file).unwrap().set_modified(then).unwrap();
+}
+
+#[test]
+fn a_thumbnail_program_that_hangs_is_stopped() {
+    use std::os::unix::fs::PermissionsExt;
+    let s = Sandbox::new("thumb-hang");
+    let video = s.file("home/clips/stuck.mp4", "not really");
+    made_earlier(&video);
+    // Starts another process, writes some of its output (its fourth
+    // argument) and never ends.
+    let pids = s.path().join("pids");
+    let script =
+        format!("#!/bin/sh\n[ \"$1\" = probe ] && exit\nsleep 60 &\necho $$ $! > {pids:?}\necho part > \"$4\"\nwait\n");
+    let program = s.file("stand-in", &script);
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // Another test's fork may still hold the script open for writing.
+    while std::process::Command::new(&program).arg("probe").status().is_err() {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let limit = std::time::Duration::from_millis(500);
+    let programs = Programs { ffmpegthumbnailer: Some(program), time_limit: limit, ..Programs::none() };
+
+    let mut h = open_with(&s, "clips", programs);
+    thumbnails_made(&mut h);
+
+    assert!(!h.program().thumbs.images.contains_key(&video));
+    let cache = h.program().opts.thumbnails.clone().unwrap();
+    let meta = std::fs::metadata(&video).unwrap();
+    assert!(!cache.failed(&video, meta.mtime(), meta.len()), "no mark, so it's tried again");
+    assert_eq!(std::fs::read_dir(&cache.root).unwrap().count(), 0, "nothing is left in the cache");
+    let pids = std::fs::read_to_string(pids).expect("the program ran");
+    let running =
+        |pid: &str| std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| !stat.contains(") Z "));
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while pids.split_whitespace().any(running) {
+        assert!(std::time::Instant::now() < until, "a process is left");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn a_video_gets_a_thumbnail() {
+    let programs = Programs::from_env();
+    if programs.ffmpegthumbnailer.is_none() {
+        eprintln!("no ffmpegthumbnailer here: skipped");
+        return;
+    }
+    let s = Sandbox::new("thumb-video");
+    let video = s.home().join("clips/clip.mp4");
+    s.dir("home/clips");
+    let fixture = concat!(env!("CARGO_MANIFEST_DIR"), "/../../crates/aizome-media/tests/fixtures/clip.mp4");
+    std::fs::copy(fixture, &video).unwrap();
+    made_earlier(&video);
+
+    let mut h = open_with(&s, "clips", programs);
+    thumbnails_made(&mut h);
+
+    assert!(h.program().thumbs.images.contains_key(&video));
 }

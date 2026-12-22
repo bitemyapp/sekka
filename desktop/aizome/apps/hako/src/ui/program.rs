@@ -631,6 +631,12 @@ impl Program for Hako {
                 }
                 self.run_thumbs_again(cx);
             }
+            Msg::ThumbSettled(p, mime, version) => self.thumb_settled(cx, p, mime, version),
+            Msg::QuickLookSettled(p, version) => {
+                self.quick_look_settling.remove(&(p, version));
+                self.draw_quick_looks(cx);
+            }
+            Msg::QuickLookDrawn(p, version, img) => self.quick_look_drawn(cx, p, version, img),
             Msg::Preview(p, pv) => self.preview_read(cx, p, pv),
             Msg::FolderSize(p, n, b) => {
                 self.sizes.insert(p, (n, b));

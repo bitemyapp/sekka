@@ -6,7 +6,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use aizome_kit::prelude::*;
 use aizome_kit::sidestep_ui::KeyEvent;
@@ -32,7 +32,8 @@ use crate::model::entry::{self, Entry, Sort, SortKey, Version};
 use crate::model::mime::MimeDb;
 use crate::model::places::{self, Place};
 use crate::model::templates;
-use crate::model::thumbs::{self, Thumbnails};
+use crate::model::thumbnailer::Programs;
+use crate::model::thumbs::{self, Maker, ThumbSize, Thumbnails};
 use crate::model::uri;
 
 /// What Hako is started with: where things are, and which of the
@@ -42,6 +43,8 @@ pub struct Options {
     pub home: PathBuf,
     pub trash: Trash,
     pub thumbnails: Option<Thumbnails>,
+    /// What draws the thumbnails Hako can't.
+    pub programs: Programs,
     /// The compositor (Desks), UDisks (volumes), the app index (Open
     /// With), recent files.
     pub services: bool,
@@ -63,6 +66,7 @@ impl Options {
             home: crate::home_dir(),
             trash: Trash::from_env(),
             thumbnails: Some(Thumbnails::from_env()),
+            programs: Programs::from_env(),
             services: true,
             watch: true,
             settings: Some(crate::xdg_dir("XDG_CONFIG_HOME", ".config").join("aizome/hako.toml")),
@@ -82,6 +86,7 @@ impl Options {
                 topdirs: Some(Vec::new()),
             },
             thumbnails: Some(Thumbnails { root: root.join("cache/thumbnails") }),
+            programs: Programs::none(),
             services: false,
             watch: false,
             settings: None,
@@ -162,6 +167,9 @@ pub struct Preview {
     /// Made for Quick Look (the picture itself, more of the text), not
     /// just the preview column.
     pub full: bool,
+    /// Quick Look's larger picture of a video, music file or PDF has been
+    /// tried.
+    pub drawn: bool,
     /// The version of the file it was read for.
     pub version: Version,
 }
@@ -301,6 +309,11 @@ pub enum Msg {
     CloseSheet(WindowKey),
     // Background results.
     Thumb(PathBuf, Version, Option<Image>),
+    /// A file has been left alone long enough for its thumbnail.
+    ThumbSettled(PathBuf, String, Version),
+    /// And for Quick Look's picture of it.
+    QuickLookSettled(PathBuf, Version),
+    QuickLookDrawn(PathBuf, Version, Option<Image>),
     Preview(PathBuf, Arc<Preview>),
     FolderSize(PathBuf, u64, u64),
     Apps(Arc<aizome_sys::apps::AppIndex>),
@@ -365,6 +378,10 @@ pub struct Hako {
     /// files whose thumbnails are being made now.
     pub(crate) thumb_asked: HashMap<PathBuf, Version>,
     pub(crate) thumb_running: HashSet<PathBuf>,
+    /// Files changed too lately for a program to be run on them.
+    pub(crate) thumb_settling: HashMap<PathBuf, Version>,
+    pub(crate) quick_look_settling: HashSet<(PathBuf, Version)>,
+    pub(crate) quick_look_drawing: HashSet<PathBuf>,
     pub previews: HashMap<PathBuf, Arc<Preview>>,
     /// The version of each file a preview was last asked of, and those
     /// being read now (the path, and whether for Quick Look).
@@ -431,6 +448,9 @@ impl Hako {
             thumb_wanted: VecDeque::new(),
             thumb_asked: HashMap::new(),
             thumb_running: HashSet::new(),
+            thumb_settling: HashMap::new(),
+            quick_look_settling: HashSet::new(),
+            quick_look_drawing: HashSet::new(),
             previews: HashMap::new(),
             preview_asked: HashMap::new(),
             preview_loading: HashSet::new(),
@@ -787,14 +807,86 @@ impl Hako {
             let Some(next) = self.thumb_wanted.iter().position(|(p, _)| !self.thumb_running.contains(p)) else { break };
             let Some((p, m)) = self.thumb_wanted.remove(next) else { break };
             let Some(&version) = self.thumb_asked.get(&p) else { continue };
+            // A program reading a file still being written would fail, or
+            // show only part of it.
+            if thumbs::maker(&m).is_some_and(|maker| maker != Maker::Image)
+                && let Some(wait) = settle_wait(version.0)
+            {
+                self.thumb_settling.insert(p.clone(), version);
+                cx.after(wait, Msg::ThumbSettled(p, m, version));
+                continue;
+            }
             self.thumb_running.insert(p.clone());
-            let cache = cache.clone();
+            let (cache, programs) = (cache.clone(), self.opts.programs.clone());
             cx.spawn(move || {
-                let made = thumbs::make(&cache, &p, &m).ok();
+                let made = thumbs::make(&cache, &programs, &p, &m).ok();
                 let img = made.and_then(|t| Image::open(t).ok()).map(|i| i.with_scale(0.5));
                 Msg::Thumb(p, version, img)
             });
         }
+    }
+
+    /// A file waited for is queued, unless it changed meanwhile: then it's
+    /// waiting again, under the version it has now.
+    pub(crate) fn thumb_settled(&mut self, cx: &mut Cx<Msg>, path: PathBuf, mime: String, version: Version) {
+        if self.thumb_settling.get(&path) != Some(&version) {
+            return;
+        }
+        self.thumb_settling.remove(&path);
+        if self.thumb_asked.get(&path) == Some(&version) && !self.thumb_wanted.iter().any(|(p, _)| *p == path) {
+            self.thumb_wanted.push_back((path, mime));
+        }
+        self.run_thumbs_again(cx);
+    }
+
+    /// Draw the larger picture for each Quick Look showing a video, music
+    /// file or PDF that lacks one. Only what's shown is started, and two at
+    /// most, so going quickly through many files doesn't pile up programs.
+    pub(crate) fn draw_quick_looks(&mut self, cx: &mut Cx<Msg>) {
+        let Some(cache) = self.opts.thumbnails.clone() else { return };
+        for sheet in self.sheets.values() {
+            let Sheet::QuickLook { entry, .. } = sheet else { continue };
+            if self.quick_look_drawing.len() >= 2 {
+                return;
+            }
+            let version = entry.version();
+            let Some(mime) = self
+                .previews
+                .get(&entry.path)
+                .filter(|p| p.full && !p.drawn && p.version == version)
+                .and_then(|p| p.mime.clone())
+                .filter(|m| thumbs::maker(m).is_some_and(|maker| maker != Maker::Image))
+            else {
+                continue;
+            };
+            let path = entry.path.clone();
+            if self.quick_look_drawing.contains(&path) {
+                continue;
+            }
+            if let Some(wait) = settle_wait(version.0) {
+                if self.quick_look_settling.insert((path.clone(), version)) {
+                    cx.after(wait, Msg::QuickLookSettled(path, version));
+                }
+                continue;
+            }
+            self.quick_look_drawing.insert(path.clone());
+            let (cache, programs) = (cache.clone(), self.opts.programs.clone());
+            cx.spawn(move || {
+                let img = thumbs::draw_uncached(&cache, &programs, &path, &mime, 1024).ok();
+                Msg::QuickLookDrawn(path, version, img)
+            });
+        }
+    }
+
+    pub(crate) fn quick_look_drawn(&mut self, cx: &mut Cx<Msg>, path: PathBuf, version: Version, img: Option<Image>) {
+        self.quick_look_drawing.remove(&path);
+        if let Some(old) = self.previews.get(&path).filter(|p| p.full && p.version == version) {
+            let mut new = Preview::clone(old);
+            new.drawn = true;
+            new.image = img.or(new.image);
+            self.previews.insert(path, Arc::new(new));
+        }
+        self.draw_quick_looks(cx);
     }
 
     /// What a listing just read shows changed since it was previewed: the
@@ -843,7 +935,15 @@ impl Hako {
             Some(p) if p.version != version => {
                 self.previews.remove(&e.path);
             }
-            Some(_) if !full => return,
+            Some(p) if !full => {
+                // Its thumbnail may have been dropped unmade since.
+                if let Some(mime) = p.mime.clone() {
+                    self.want_preview_thumb(cx, e.path.clone(), mime, version);
+                }
+                return;
+            }
+            // What was drawn for Quick Look is kept.
+            Some(p) if p.full && p.drawn => return,
             _ => {}
         }
         if self.previews.len() > 32 {
@@ -856,12 +956,24 @@ impl Hako {
             return;
         }
         let (path, size, cache) = (e.path.clone(), e.size, self.opts.thumbnails.clone());
+        let programs = self.opts.programs.clone();
         let mime = e.mime.to_string();
         cx.spawn(move || {
             let db = MimeDb::get();
             let mime = if mime == crate::model::mime::UNKNOWN { db.for_file(&path, true).to_string() } else { mime };
             let mut p = Preview { mime: Some(mime.clone()), full, version, ..Default::default() };
-            if thumbs::can_thumbnail(&mime) {
+            if let Some(maker) = thumbs::maker(&mime)
+                && maker != Maker::Image
+            {
+                // Drawn by a program, from the queue or for Quick Look; here
+                // only what's already kept.
+                p.image = cache.filter(|_| full).and_then(|c| {
+                    use std::os::unix::fs::MetadataExt;
+                    let (_, meta) = thumbs::open_regular(&path).ok()?;
+                    let kept = c.lookup(&path, meta.mtime(), meta.len(), ThumbSize::Large)?;
+                    Image::open(kept).ok().map(|i| i.with_scale(0.5))
+                });
+            } else if thumbs::can_thumbnail(&mime) {
                 p.image = if full && size < 12 << 20 {
                     thumbs::open_regular(&path)
                         .and_then(|(f, _)| thumbs::read_at_most(f, 12 << 20))
@@ -870,7 +982,7 @@ impl Hako {
                 } else {
                     cache
                         .as_ref()
-                        .and_then(|c| thumbs::make(c, &path, &mime).ok())
+                        .and_then(|c| thumbs::make(c, &programs, &path, &mime).ok())
                         .and_then(|t| Image::open(t).ok())
                         .map(|i| i.with_scale(0.5))
                 };
@@ -900,9 +1012,21 @@ impl Hako {
             }
             return;
         }
+        if !full && let Some(mime) = preview.mime.clone() {
+            self.want_preview_thumb(cx, path.clone(), mime, preview.version);
+        }
         // A preview for the column doesn't replace one for Quick Look.
         if !self.previews.get(&path).is_some_and(|old| old.full && !full) {
             self.previews.insert(path, preview);
+        }
+        self.draw_quick_looks(cx);
+    }
+
+    /// The preview column shows the queue's thumbnail of what a program
+    /// draws, rather than running it a second time.
+    fn want_preview_thumb(&mut self, cx: &mut Cx<Msg>, path: PathBuf, mime: String, version: Version) {
+        if thumbs::maker(&mime).is_some_and(|maker| maker != Maker::Image) {
+            self.want_thumbs(cx, vec![(path, mime, version)]);
         }
     }
 
@@ -1040,7 +1164,7 @@ impl Hako {
 
     /// Whether thumbnails are still being made or waited for.
     pub fn thumbs_pending(&self) -> bool {
-        !self.thumb_running.is_empty() || !self.thumb_wanted.is_empty()
+        !self.thumb_running.is_empty() || !self.thumb_wanted.is_empty() || !self.thumb_settling.is_empty()
     }
 
     pub fn trash_is_empty(&self) -> bool {
@@ -1285,6 +1409,16 @@ impl Hako {
         }
         self.reload_dir(cx, dir);
     }
+}
+
+/// How long until a file modified at `modified` has been left alone for
+/// long enough to run a program on it. A time ahead of the clock counts as
+/// old.
+fn settle_wait(modified: Option<i64>) -> Option<Duration> {
+    const STILL: i64 = 3;
+    let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).ok()?.as_secs() as i64;
+    let age = now.checked_sub(modified?)?;
+    (0..STILL).contains(&age).then(|| Duration::from_secs((STILL - age) as u64))
 }
 
 /// The first `limit` bytes of a file as text (up to a whole character).

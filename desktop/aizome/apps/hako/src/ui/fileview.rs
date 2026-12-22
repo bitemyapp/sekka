@@ -28,6 +28,7 @@ use super::look;
 use super::settings::IconSizes;
 use crate::model::entry::{Entry, SortKey};
 use crate::model::format;
+use crate::model::thumbs::{self, Maker};
 
 /// How a view lays its items out.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
@@ -1259,7 +1260,7 @@ impl<Msg: Clone + Send + 'static> ViewWidget<Msg> {
                     cx.canvas.fill_rect(icon_rect.inflate(4.0, 4.0), fill.with_alpha(if active { 0.35 } else { 0.6 }));
                 }
                 match thumb {
-                    Some(img) => draw_fit(cx, img, icon_rect, faded),
+                    Some(img) => draw_picture(cx, e, img, icon_rect, faded),
                     None => icon.draw(cx.canvas, icon_rect.origin(), size, icon_color),
                 }
                 if e.is_link() {
@@ -1296,7 +1297,7 @@ impl<Msg: Clone + Send + 'static> ViewWidget<Msg> {
                 let ir = Rect::new(r.x0 + PAD, r.y0 + ((r.height() - size) / 2.0).round(), r.x0 + PAD + size, 0.0);
                 let ir = Rect::new(ir.x0, ir.y0, ir.x1, ir.y0 + size);
                 match thumb {
-                    Some(img) => draw_fit(cx, img, ir, faded),
+                    Some(img) => draw_picture(cx, e, img, ir, faded),
                     None => icon.draw(cx.canvas, ir.origin(), size, icon_color),
                 }
                 if e.is_link() {
@@ -1396,6 +1397,18 @@ fn local_offset(secs: i64) -> i64 {
     }
 }
 
+/// A file's picture in its icon's square `r`, with a play badge on a video.
+fn draw_picture(cx: &mut PaintCx, e: &Entry, img: &Image, r: Rect, faded: bool) {
+    draw_fit(cx, img, r, faded);
+    // Smaller than this, the badge would hide the picture. In the middle,
+    // it's clear of the link badge at every size.
+    if r.width() >= 48.0 && thumbs::maker(&e.mime) == Some(Maker::Video) {
+        let size = (r.width() / 4.0).clamp(16.0, 32.0).round();
+        let c = r.center();
+        play_badge(cx, Point::new((c.x - size / 2.0).round(), (c.y - size / 2.0).round()), size);
+    }
+}
+
 /// An image fitted into `r`, centred, keeping its shape.
 fn draw_fit(cx: &mut PaintCx, img: &Image, r: Rect, faded: bool) {
     let s = img.size();
@@ -1409,6 +1422,16 @@ fn draw_fit(cx: &mut PaintCx, img: &Image, r: Rect, faded: bool) {
     let opts = aizome_kit::sidestep_ui::ImageOptions { alpha: if faded { 0.5 } else { 1.0 }, ..Default::default() };
     cx.canvas.draw_image_with(img, None, dst, opts);
     aizome_kit::draw::border(cx.canvas, dst.inflate(1.0, 1.0), cx.theme().line(), 1.0);
+}
+
+/// The little triangle on a video's picture.
+fn play_badge(cx: &mut PaintCx, at: Point, size: f64) {
+    let t = cx.theme();
+    let r = Rect::new(at.x, at.y, at.x + size, at.y + size);
+    cx.canvas.fill_rect(r, t.surface());
+    aizome_kit::draw::border(cx.canvas, r, t.line2(), 1.0);
+    let inset = (size / 8.0).round();
+    Icon::Play.draw(cx.canvas, Point::new(at.x + inset, at.y + inset), size - 2.0 * inset, t.text2());
 }
 
 /// The little arrow on a link's icon.
