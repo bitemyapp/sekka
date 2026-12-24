@@ -2098,6 +2098,19 @@ impl Core {
         let keep_pending = !moved && same_source && w.tooltip.is_some();
         let refresh_shown = !moved && w.tooltip_shown.is_some();
         w.tooltip_target = tip.clone();
+        // Only its words changed: they change where they are, as closing it
+        // for another would blink (numbers that move every few seconds).
+        if refresh_shown
+            && same_source
+            && let (Some((_, text)), Some(shown)) = (&tip, w.tooltip_shown)
+        {
+            let before = self.wins.get(&shown).map(|w| w.size);
+            let size = self.build_popup(shown, TooltipView::element(text), platform);
+            if before != Some(size) {
+                platform.request_size(shown, size);
+            }
+            return;
+        }
         let shown = w.tooltip_shown.take();
         let pending = if keep_pending { None } else { w.tooltip.take() };
         if let Some((_, token)) = pending {
