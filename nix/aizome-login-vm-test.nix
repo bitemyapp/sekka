@@ -55,10 +55,11 @@ pkgs.testers.runNixOSTest {
       environment.systemPackages = [
         (import ./libsecret-dh-padding.nix { inherit (pkgs) lib libsecret; })
       ];
-      # Each service's budget in MiB, for the test to compare with
-      # systemd's and the kernel's.
-      environment.etc."aizome-memory-reserve.json".text =
-        builtins.toJSON config.programs.aizome.memoryReserve;
+      # Each service's budget and the compositor's floor in MiB, for the
+      # test to compare with systemd's and the kernel's.
+      environment.etc."aizome-memory-reserve.json".text = builtins.toJSON (
+        config.programs.aizome.memoryReserve // { floor = config.programs.aizome.memoryFloor; }
+      );
     };
   testScript = ''
     import json
@@ -140,6 +141,15 @@ pkgs.testers.runNixOSTest {
         assert low(manager + "/app.slice") == 0
         assert low(manager + "/session.slice/aizome.service") == session["aizome.service"] * mib
         assert low("system.slice/systemd-logind.service") == system["systemd-logind.service"] * mib
+        # The compositor's floor is a hard one (memory.min): under the
+        # multi-gen LRU, memory.low only puts a cgroup last in line.
+        def floor(path):
+            return int(machine.succeed(f"cat /sys/fs/cgroup/{path}/memory.min"))
+        for path in ("user.slice", "user.slice/user-1000.slice", manager, manager + "/session.slice",
+                     manager + "/session.slice/aizome.service"):
+            assert floor(path) == reserve["floor"] * mib, (path, floor(path))
+        assert floor(manager + "/app.slice") == 0
+        assert floor("system.slice") == 0
         for unit, size in session.items():
             assert user(f"systemctl --user show -P LoadState {unit}").strip() == "loaded", unit
             assert int(user(f"systemctl --user show -P MemoryLow {unit}")) == size * mib, unit

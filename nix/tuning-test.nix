@@ -168,6 +168,13 @@ pkgs.testers.runNixOSTest {
         return "runuser -u demo -- env XDG_RUNTIME_DIR=/run/user/1000 " + \
             "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus sh -c " + shlex.quote(command)
 
+    # systemd turns a percentage of the RAM it sees into whole pages.
+    def half_of_ram(command):
+        pages, page = map(int, machine.succeed(
+            "python3 -c 'import os; print(os.sysconf(\"SC_PHYS_PAGES\"), os.sysconf(\"SC_PAGE_SIZE\"))'").split())
+        value = int(machine.succeed(command))
+        assert abs(value - pages * page // 2) <= 2 * page, (command, value, pages * page)
+
     def all_threads(pid, policy=None, nice=None, io=None):
         code = f"""
     import os, pathlib, subprocess
@@ -252,6 +259,9 @@ pkgs.testers.runNixOSTest {
         machine.succeed(f"kill -USR1 {agent_pid}")
         child = started(".", agent_pid)
         machine.wait_until_succeeds(f"grep -q '/app.slice/app-background.slice/app-sekka-work-' /proc/{child}/cgroup")
+        # The jobs share a memory ceiling of half the RAM, in the kernel too.
+        half_of_ram(user("systemctl --user show -P MemoryHigh app-background.slice"))
+        half_of_ram("cat /sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/app.slice/app-background.slice/memory.high")
         assert machine.succeed(f"cat /proc/{agent_pid}/cgroup").strip() == group
         wait_nice(agent_pid, -4)
         # Even a shell reset to nice 0 cannot escape its ancestor's CPU weight.
@@ -278,6 +288,9 @@ pkgs.testers.runNixOSTest {
     with subtest("Nix daemon policy is established before workers start"):
         assert machine.succeed("systemctl show -P CPUSchedulingPolicy nix-daemon").strip() == "5"
         assert machine.succeed("systemctl show -P CPUWeight nix-daemon").strip() == "20"
+        machine.succeed("systemctl start nix-daemon")
+        half_of_ram("systemctl show -P MemoryHigh nix-daemon")
+        half_of_ram("cat /sys/fs/cgroup/system.slice/nix-daemon.service/memory.high")
 
     with subtest("Aizome keybinding and IPC launches leave the compositor service"):
         machine.succeed(user("systemd-run --user --unit=compositor-probe --slice=session.slice " +

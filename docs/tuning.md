@@ -59,7 +59,7 @@ their flake's Sekka input, so updates bring changes to it.
 | I/O | mq-deadline for NVMe and SATA SSDs, BFQ for rotating disks (below) |
 | Network | `net.core.netdev_max_backlog=4096` |
 | Scheduling | ananicy-cpp with the CachyOS rule set (`ananicy-rules-cachyos`), adjusting process priorities, with Sekka's rules for shells, compilers and interactive AI harnesses (below). Its cgroup features are off: moving processes out of their systemd units broke VT switching and session cleanup at logout |
-| Memory pressure | systemd-oomd enabled for system and user slices |
+| Memory pressure | systemd-oomd enabled for system and user slices; Nix builds and agent jobs each capped at half of RAM (`MemoryHigh=50%`, below) |
 | systemd | `DefaultTimeoutStopSec=10s` for system and user managers; `DefaultLimitNOFILE` 2048:2097152 (system) and 1024:1048576 (user); `Delegate=cpu cpuset io memory pids` for user managers; journal capped at 50 MiB; coredumps cleaned after 3 days; rtkit logging at info |
 | Services already default in NixOS | weekly fstrim, dbus-broker, systemd initrd |
 
@@ -120,8 +120,12 @@ manager to create scopes for their child jobs. All work scopes share
 `app-background.slice`, whose CPU
 and I/O weights are 20; an ordinary application has CPU weight 100. These are
 relative weights under contention, not quotas: jobs can use otherwise idle
-CPUs. Shells, arbitrary test binaries and their descendants stay in the work
-scope even when they change their own nice values. The harness remains in its
+CPUs. Weights don't keep a job from filling memory, so the slice also has
+`MemoryHigh=50%`: past half of RAM the kernel reclaims (swaps) the jobs' own
+pages and slows their allocations, instead of taking pages from the compositor
+and the apps in use. Shells, arbitrary test binaries and their descendants
+stay in the work scope even when they change their own nice values. The
+harness remains in its
 launcher's unit. A nested harness that execs inside a work scope is moved to
 an interactive app scope, and its own jobs are separated again.
 
@@ -154,6 +158,13 @@ Nix builders belong to the daemon rather than the calling agent. Sekka sets
 `nix.daemonCPUSchedPolicy = "idle"`, `nix.daemonIOSchedClass = "idle"` and the
 daemon's CPU/IO weights to 20 as overridable defaults. This also covers
 Determinate Nix. Nix evaluations within agent jobs stay in their work scopes.
+The daemon has the same memory ceiling as the jobs, `MemoryHigh=50%`, so an
+agent's job and the Nix build it asks for can't each take most of the machine.
+Neither ceiling kills anything: a build that needs more than half of RAM runs
+more slowly, swapping its own pages, and oomd steps in only after sustained
+pressure (below). On a dedicated builder, set
+`systemd.services.nix-daemon.serviceConfig.MemoryHigh = "infinity"`; the jobs'
+ceiling is `systemd.user.slices.app-background.sliceConfig.MemoryHigh`.
 
 ### Keeping the desktop resident
 
@@ -194,13 +205,35 @@ at the same time share `user.slice`'s reserve by usage; a machine where
 another account runs heavy jobs beside the desktop can raise
 `systemd.slices.user.sliceConfig.MemoryLow`.
 
-This is best-effort reclaim protection, not preallocation, `mlock`, a hard
-minimum or a limit on applications. Unused protection remains available to
-other programs. A service using more than its budget still loses pages, but
-reclaim scans it in proportion to the unprotected part, and the kernel
-reclaims protected memory rather than run out. The budgets are NixOS defaults
-in Aizome's module (the IBus one in Sekka's input-method module), independent
-of `calamares.tuning.enable`. Change them through
+This is best-effort reclaim protection, not preallocation, `mlock` or a limit
+on applications. Unused protection remains available to other programs. A
+service using more than its budget still loses pages, but reclaim scans it in
+proportion to the unprotected part. With the multi-gen LRU, which NixOS
+kernels enable, `MemoryLow` mostly orders reclaim: a cgroup under it moves to
+the back of the queue and is reclaimed when reclaim reaches it again, each
+time counted as `low` in its `memory.events`. On 20 December 2026 an agent's
+local Rust and Nix builds filled a 30 GiB laptop: `aizome.service`, under its
+1 GiB `MemoryLow` throughout, counted 226,182 `low` events. 212 MiB of its
+memory went to swap and 100 MiB came back from the swap partition (17,926
+major faults in all), and the compositor's main loop stalled for up to 9 s at
+a time over four minutes.
+
+So the compositor also has a hard floor, `programs.aizome.memoryFloor` (512 MiB
+by default): `MemoryMin` on `aizome.service` and, so that it holds, the same on
+`session.slice`, each user manager and `user-UID.slice`, and `user.slice`.
+Below the floor the kernel skips the compositor; above it, reclaim scans it in
+proportion to the excess. 512 MiB covers the compositor's, shell's and
+Xwayland's heap, mapped code and shared buffers on a laptop (about 200 MiB at
+2880 × 1800, beside 360 MiB of reclaimable dentry and inode caches); a 4K
+workstation may want the 1 GiB of its budget. What the compositor doesn't use
+passes to its siblings, as with the reserve. Memory the kernel may not reclaim
+brings oomd or the OOM killer sooner when memory truly runs out, so the floor
+stays well below RAM (some of Aizome's VM checks run in 1 GiB). 0 turns it
+off; the drop-in is `40-aizome-memory-floor.conf`.
+
+The budgets and the floor are NixOS defaults in Aizome's module (the IBus
+budget in Sekka's input-method module), independent of
+`calamares.tuning.enable`. Change the budgets through
 `programs.aizome.memoryReserve.session` and `.system`, in MiB, so the slices
 follow. 0 turns a service's protection off with a `MemoryLow=0` drop-in, which
 also overrides what the unit asks for itself (systemd-oomd's 64 MiB). The
@@ -209,19 +242,20 @@ an administrator's (`50-…`, `override.conf`). An explicit
 `serviceConfig.MemoryLow` on one of these units keeps that setting, but the
 slices still count the budget, so the module warns.
 
-The reserve changes where reclaim happens: unprotected workloads can lose
-pages and run more slowly before the desktop does. It introduces no new OOM
-threshold, hard workload cap or proactive job termination. Sekka's existing
-oomd fallback remains unchanged (80% sustained pressure for 30 seconds with
-the pinned defaults), and genuine exhaustion can still trigger oomd or the
-kernel OOM killer. The budgets are an overridable starting policy measured on
-one machine, not a demonstrated latency bound; applications outside
-`session.slice` receive none.
+The reserve and the floor change where reclaim happens: unprotected workloads
+can lose pages and run more slowly before the desktop does. They introduce no
+new OOM threshold or proactive job termination; the workload caps are the
+build ceilings above. Sekka's existing oomd fallback remains unchanged (80%
+sustained pressure for 30 seconds with the pinned defaults), and genuine
+exhaustion can still trigger oomd or the kernel OOM killer. The budgets are an
+overridable starting policy measured on one machine, not a demonstrated
+latency bound; applications outside `session.slice` receive none.
 
 When diagnosing a freeze, inspect `oomctl`, `/proc/pressure/{memory,io,cpu}`
-and the desktop's `memory.low`, `memory.swap.current` and `memory.pressure`
-cgroup files. Large swap use alone does not prove current thrashing; combine
-pressure samples, swap traffic and compositor stall logs.
+and the desktop's `memory.low`, `memory.min`, `memory.events`,
+`memory.swap.current` and `memory.pressure` cgroup files. Large swap use alone
+does not prove current thrashing; combine pressure samples, swap traffic and
+compositor stall logs.
 
 ### Launcher and ananicy repairs
 
@@ -262,12 +296,13 @@ should be restarted after installing the change.
 ### Checks
 
 `nix build .#checks.x86_64-linux.tuning-policy` checks disabling the policy,
-explicit overrides and process-tree classification.
+explicit overrides, the build ceilings and process-tree classification.
 `nix build .#checks.x86_64-linux.tuning` boots a disposable VM and checks the
 preemption and disk-scheduler settings, terminal/shell/compiler nice values,
 all-thread Nix scheduling and I/O, late threads, Chrome retitling and fork-only
 children, wrapper execs, interactive harnesses and isolated jobs, nested
-harnesses, scope stop propagation, and Aizome's launch function with a real
+harnesses, scope stop propagation, the memory ceilings systemd and the kernel
+set on the daemon and the job slice, and Aizome's launch function with a real
 user manager. The unpatched ananicy binary is the failing control for
 pre-existing Nix worker threads. The VM also checks every thread of a
 WoW stand-in with a Wine-style executable path, both when ananicy starts
@@ -278,8 +313,12 @@ tree classification and the boundaries on which units the service may manage.
 Aizome desktop, opens actual Foot through its IPC launcher, starts a raw-mode
 TUI stand-in named `codex` with eight CPU-bound child jobs, and sends keyboard
 input through QEMU's emulated keyboard. It checks every received byte and the
-harness/job group separation. This checks the compositor/terminal input path;
-it does not run an authenticated Codex session or validate physical hardware.
+harness/job group separation, and reads the reserve and the compositor's floor
+back from the kernel (`memory.low`, `memory.min`) for every ancestor. This
+checks the compositor/terminal input path; it does not run an authenticated
+Codex session or validate physical hardware.
+`nix build .#checks.x86_64-linux.aizome-memory-policy` evaluates the budgets,
+sums, floor and drop-ins without building a system.
 
 ### Not ported
 

@@ -189,9 +189,14 @@ in
       };
       # One shared budget for all job scopes, compared with each ordinary
       # app's weight 100. A shell/compiler rule cannot undo this group weight.
+      # Weights cannot keep a build from filling memory, so the jobs also
+      # share a memory ceiling: above half of RAM the kernel reclaims (swaps)
+      # the jobs' own pages and slows their allocations, instead of taking
+      # pages from the compositor and the apps in front of the person.
       systemd.user.slices.app-background.sliceConfig = {
         CPUWeight = lib.mkDefault 20;
         IOWeight = lib.mkDefault 20;
+        MemoryHigh = lib.mkDefault "50%";
       };
       environment.etc."sekka/background-scheduling".text = "enabled\n";
       environment.systemPackages = [
@@ -210,9 +215,14 @@ in
       };
       # Builders are children of the daemon, not of the agent's CLI scope.
       # Set policy before any worker threads are created, for both Nix daemons.
+      # The memory ceiling is the background jobs' (above), so that neither a
+      # build nor the job that asked for it takes more than half of RAM. It
+      # throttles rather than kills: a build that needs more runs slowly,
+      # swapping its own pages, and only sustained pressure brings in oomd.
       systemd.services.nix-daemon.serviceConfig = {
         CPUWeight = lib.mkDefault 20;
         IOWeight = lib.mkDefault 20;
+        MemoryHigh = lib.mkDefault "50%";
       };
       nix.daemonCPUSchedPolicy = lib.mkDefault "idle";
       nix.daemonIOSchedClass = lib.mkDefault "idle";
