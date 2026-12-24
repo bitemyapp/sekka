@@ -195,6 +195,9 @@ pub enum KeyDecision {
     Swallow,
     /// The logic runs an action ([`LogicVTable::key_action`]).
     Act,
+    /// Forward the key first (so smithay updates `forwarded_pressed_keys`
+    /// while focus is still unchanged), then run [`LogicVTable::key_action`].
+    ForwardAndAct,
 }
 
 /// A scroll from a device or IPC.

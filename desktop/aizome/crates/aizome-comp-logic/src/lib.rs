@@ -84,7 +84,7 @@ pub struct Logic {
     /// Slow keys and sticky keys.
     pub access: input::Access,
     /// The action a key decided on, run once the key is through.
-    pub pending_action: Option<bindings::Action>,
+    pub pending_action: Option<PendingKeyAction>,
     /// What was last published to the core ([`hooks::publish`]).
     published: Option<(u64, bool, bool, bool)>,
     /// The surfaces' scales as last told ([`scales::refresh`]).
@@ -96,6 +96,14 @@ pub struct Logic {
     /// is executing, so `focus_window` can distinguish explicit user focus
     /// choices from startup auto-focus.
     pub auto_focusing: bool,
+}
+
+/// What [`hooks::key_action`](crate::hooks) runs once `input_intercept`
+/// (and, for [`KeyDecision::ForwardAndAct`](aizome_comp_core::logic::KeyDecision::ForwardAndAct),
+/// `input_forward`) has finished.
+pub enum PendingKeyAction {
+    Binding(bindings::Action),
+    CloseSwitcher { activate: bool },
 }
 
 /// Per window, beside the model.

@@ -485,6 +485,10 @@ pub struct Seen {
     pub decoration_server_side: Option<bool>,
     /// Keys pressed (evdev codes) with the modifiers held then.
     pub keys: Vec<(u32, u32)>,
+    /// Keys released (evdev codes) while focused.
+    pub released_keys: Vec<u32>,
+    /// Keys reported held (evdev codes) in the last `wl_keyboard.enter`.
+    pub enter_keys: Vec<u32>,
     pub mods: u32,
     /// Locked modifiers (Caps Lock is 2) and the layout in use (its
     /// index), now and as each of `keys` came, and keymaps received.
@@ -1056,7 +1060,10 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for App {
     ) {
         let mut seen = app.seen.lock().unwrap();
         match event {
-            wl_keyboard::Event::Enter { .. } => seen.keyboard_focus = true,
+            wl_keyboard::Event::Enter { keys, .. } => {
+                seen.keyboard_focus = true;
+                seen.enter_keys = keys.as_chunks::<4>().0.iter().map(|b| u32::from_ne_bytes(*b)).collect();
+            }
             wl_keyboard::Event::Leave { .. } => seen.keyboard_focus = false,
             wl_keyboard::Event::Modifiers { mods_depressed, mods_locked, group, .. } => {
                 seen.mods = mods_depressed;
@@ -1071,6 +1078,9 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for App {
                 seen.locked_at_keys.push(l);
                 let g = seen.group;
                 seen.group_at_keys.push(g);
+            }
+            wl_keyboard::Event::Key { key, state: WEnum::Value(wl_keyboard::KeyState::Released), .. } => {
+                seen.released_keys.push(key);
             }
             _ => {}
         }

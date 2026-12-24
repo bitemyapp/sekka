@@ -118,7 +118,12 @@ fn matches(l: &Logic, id: WinId, filter: &str) -> bool {
 pub fn key(state: &mut State, syms: &[Keysym], mods: Mods, pressed: bool, utf8: Option<char>) -> Option<KeyDecision> {
     state.lg.m().overlays.overview.as_ref()?;
     if !pressed {
-        return Some(KeyDecision::Swallow);
+        // Releases of keys pressed while the overview was up were already
+        // swallowed via `suppressed_keys`; anything reaching here was pressed
+        // before it opened (such as Ctrl and Super from Ctrl+Super+Up) and
+        // must reach `input_forward` while focus is None so smithay drops it
+        // from `forwarded_pressed_keys`.
+        return None;
     }
     let is = |k: u32| syms.iter().any(|s| s.raw() == k);
     let filtering = state.lg.m().overlays.overview.as_ref().is_some_and(|o| !o.filter.is_empty());
