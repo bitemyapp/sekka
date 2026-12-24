@@ -18,8 +18,9 @@
 //!   the [`Asker`] answers (replace, skip, keep both, merge folders). A
 //!   replaced item is set aside and removed only after its replacement
 //!   is in place, and put back if that fails.
-//! - **Deleting is for the Trash.** [`delete`] removes items only as
-//!   [`trash`] lets it: what's in a trash, emptied or deleted from it.
+//! - **Deleting is asked for.** [`delete`] removes what a person chose
+//!   only as [`trash`] lets it: what's in a trash, emptied or deleted from
+//!   it, and, deleted for good where it is, what could have gone there.
 //!
 //! Work runs on a thread of the caller's: it checks a [`Control`]
 //! between chunks (to pause and cancel), reports [`Progress`], and asks
@@ -28,6 +29,7 @@
 
 pub mod archive;
 pub mod control;
+pub mod create;
 pub mod delete;
 pub mod names;
 pub mod sys;
@@ -246,8 +248,21 @@ impl<'a> Env<'a> {
     }
 }
 
+/// Where `path` is once the links on the way are followed. A link that
+/// `path` itself names is kept: it's the link that gets copied or moved,
+/// not what it points to.
+pub fn real_path(path: &Path) -> PathBuf {
+    let link = std::fs::symlink_metadata(path).is_ok_and(|m| m.is_symlink());
+    match (path.parent(), path.file_name()) {
+        (Some(dir), Some(name)) if link => std::fs::canonicalize(dir).map(|d| d.join(name)),
+        _ => std::fs::canonicalize(path),
+    }
+    .unwrap_or_else(|_| names::normalize(path))
+}
+
 /// Whether `inner` is `outer` or inside it (by their paths, made
-/// absolute and without `.` and `..`, not following links).
+/// absolute and without `.` and `..`, not following links: give it real
+/// paths where a link could lead back).
 pub fn is_within(inner: &Path, outer: &Path) -> bool {
     let (i, o) = (names::normalize(inner), names::normalize(outer));
     i.starts_with(&o)

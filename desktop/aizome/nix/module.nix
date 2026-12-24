@@ -576,6 +576,8 @@ in
       pkgs.xkeyboard_config
       # Hako compresses and extracts archives with bsdtar.
       pkgs.libarchive
+      # And draws video and music thumbnails with this.
+      pkgs.ffmpegthumbnailer
       # Tokei rings with pw-play and the freedesktop sound theme.
       config.services.pipewire.package
       pkgs.sound-theme-freedesktop

@@ -33,6 +33,10 @@ pub struct Trashed {
     pub deleted: Option<String>,
 }
 
+/// Which version of a file a listing showed: when it was modified, and
+/// how long it was. What was made from one version isn't shown for another.
+pub type Version = (Option<i64>, u64);
+
 /// An item in a folder.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Entry {
@@ -140,6 +144,11 @@ impl Entry {
             ino: meta.ino(),
             trashed: None,
         }
+    }
+
+    /// The file as it was listed, to tell a later state of it from this one.
+    pub fn version(&self) -> Version {
+        (self.modified, self.size)
     }
 
     /// A folder, or a link to one: something to browse into.

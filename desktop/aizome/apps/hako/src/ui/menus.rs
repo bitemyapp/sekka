@@ -1,15 +1,19 @@
 //! Hako's menus: the menu bar (published to the shell, or drawn in the
 //! window) and the context menus of items and places.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use aizome_kit::prelude::*;
 
 use super::app::{Hako, Msg};
-use super::browser::Loc;
+use super::browser::{Browser, Loc};
 use super::fileview::Layout;
+use super::settings::IconSizes;
+use super::view::CrumbKind;
 use crate::fsops::archive::{self, Format};
+use crate::fsops::names;
 use crate::model::entry::SortKey;
+use crate::model::places;
 
 /// The window the menus act on: the last one the person used.
 fn current(h: &Hako) -> WindowKey {
@@ -33,12 +37,16 @@ pub fn menu_bar(h: &Hako) -> MenuBar<Msg> {
     let mut file = Menu::new("File")
         .item(item("New Window", Msg::NewWindow).shortcut(Shortcut::cmd('N')))
         .item(item("New Folder", Msg::NewFolder(w)).shortcut(Shortcut::cmd('N').shift()).enabled(folder && !in_trash))
+        .submenu(new_document_menu(h, w, folder && !in_trash))
         .separator()
         .item(item("Open", Msg::OpenSelection(w)).shortcut(Shortcut::cmd('O')).enabled(has_sel));
     if let Some(open_with) = open_with_menu(h, w, &sel) {
         file = file.submenu(open_with);
     }
+    let terminal = b.and_then(|b| terminal_folder(h, b));
+    let can_open_terminal = terminal.is_some();
     file = file
+        .item(open_in_terminal(w, terminal.unwrap_or_default()).enabled(can_open_terminal))
         .item(item("Quick Look", Msg::QuickLook(w)).enabled(has_sel))
         .item(item("Get Info", Msg::GetInfo(w)).shortcut(Shortcut::cmd('I')))
         .separator()
@@ -70,12 +78,19 @@ pub fn menu_bar(h: &Hako) -> MenuBar<Msg> {
                     .enabled(has_sel),
             );
     } else {
-        file = file.item(
-            item("Move to Trash", Msg::Trash(w))
-                .shortcut(Shortcut::cmd_key(ShortcutKey::Backspace))
-                .yields_to_text()
-                .enabled(has_sel),
-        );
+        file = file
+            .item(
+                item("Move to Trash", Msg::Trash(w))
+                    .shortcut(Shortcut::cmd_key(ShortcutKey::Backspace))
+                    .yields_to_text()
+                    .enabled(has_sel),
+            )
+            .item(
+                item("Delete Immediately…", Msg::AskDelete(w))
+                    .shortcut(Shortcut::cmd_key(ShortcutKey::Backspace).alt())
+                    .yields_to_text()
+                    .enabled(has_sel),
+            );
     }
     file = file
         .item(
@@ -126,6 +141,11 @@ pub fn menu_bar(h: &Hako) -> MenuBar<Msg> {
         .separator()
         .item(item("Find…", Msg::FocusSearch(w)).shortcut(Shortcut::cmd('F')));
 
+    let shown = h.shown_layout(current(h)).unwrap_or(layout);
+    let size = h.settings.icon_size.of(shown);
+    let bigger = h.settings.icon_size.stepped(shown, 1) != size;
+    let smaller = h.settings.icon_size.stepped(shown, -1) != size;
+
     let sort = h.settings.sort;
     let mut sort_menu = Menu::new("Sort By");
     for (label, key) in [
@@ -157,6 +177,14 @@ pub fn menu_bar(h: &Hako) -> MenuBar<Msg> {
             item("as Icons", Msg::SetLayout(w, Layout::Icons))
                 .shortcut(Shortcut::cmd('3'))
                 .checked(layout == Layout::Icons),
+        )
+        .separator()
+        .item(item("Bigger", Msg::IconStep(w, 1)).shortcut(Shortcut::cmd('+')).enabled(bigger))
+        .item(item("Smaller", Msg::IconStep(w, -1)).shortcut(Shortcut::cmd('-')).enabled(smaller))
+        .item(
+            item("Default Size", Msg::DefaultIconSize(w))
+                .shortcut(Shortcut::cmd('0'))
+                .enabled(size != IconSizes::default().of(shown)),
         )
         .separator()
         .submenu(sort_menu)
@@ -203,7 +231,7 @@ pub fn menu_bar(h: &Hako) -> MenuBar<Msg> {
         .item(item("Trash", Msg::Go(w, Loc::Trash)))
         .separator()
         // Listed once; ⇧❖G does it too (`view::window_key`).
-        .item(item("Go to Folder…", Msg::EditPath(w)).shortcut(Shortcut::cmd('L')));
+        .item(item("Go to Folder…", Msg::EditPath(w, None)).shortcut(Shortcut::cmd('L')));
 
     MenuBar::standard(&aizome_kit::AppInfo::new(crate::APP_ID, "Hako", "Files"))
         .with_file_menu(file)
@@ -226,6 +254,21 @@ fn compress_as(w: WindowKey, enabled: bool) -> Menu<Msg> {
     let mut m = Menu::new("Compress As");
     for f in Format::ALL {
         m = m.item(MenuItem::new(f.label(), Msg::Compress(w, f)).enabled(enabled));
+    }
+    m
+}
+
+/// "New Document ▸": an empty file, then a copy of each template.
+fn new_document_menu(h: &Hako, w: WindowKey, enabled: bool) -> Menu<Msg> {
+    let mut m = Menu::new("New Document").item(MenuItem::new("Empty File", Msg::NewDocument(w, None)).enabled(enabled));
+    if !h.templates.is_empty() {
+        m = m.separator();
+    }
+    for t in &h.templates {
+        let label = names::display(t.file_name().unwrap_or_default());
+        let item = MenuItem::new(label, Msg::NewDocument(w, Some(t.clone())));
+        // By path: a template can be called what another item is.
+        m = m.item(item.key(t.to_string_lossy()).enabled(enabled));
     }
     m
 }
@@ -253,6 +296,92 @@ fn open_with_menu(h: &Hako, w: WindowKey, sel: &[PathBuf]) -> Option<Menu<Msg>> 
     Some(m)
 }
 
+/// The folder "Open in Terminal" means in `b`: the one folder selected,
+/// else the folder shown. None for Recent, the Trash and what's in it.
+fn terminal_folder(h: &Hako, b: &Browser) -> Option<PathBuf> {
+    let searching = b.search.is_some();
+    if !searching && b.focused().is_some_and(|c| matches!(c.loc, Loc::Recent | Loc::Trash)) {
+        return None;
+    }
+    let dir = match b.selected_entries().as_slice() {
+        [one] if one.is_folder() => one.path.clone(),
+        _ if searching => return None,
+        _ => b.target_folder()?.to_path_buf(),
+    };
+    Some(dir).filter(|d| !h.opts.trash.names_a_can(d))
+}
+
+fn open_in_terminal(w: WindowKey, dir: PathBuf) -> MenuItem<Msg> {
+    MenuItem::new("Open in Terminal", Msg::OpenTerminal(w, dir))
+}
+
+fn open_in_new_window(loc: Loc) -> MenuItem<Msg> {
+    MenuItem::new("Open in New Window", Msg::OpenInNewWindow(loc))
+}
+
+/// The menu of a crumb in window `w`'s path bar, if it has one: it acts on
+/// the crumb's own path, not on the selection.
+pub(super) fn crumb_menu(h: &Hako, w: WindowKey, kind: &CrumbKind) -> Option<Menu<Msg>> {
+    let copy = |p: &Path| MenuItem::new("Copy Path", Msg::CopyPathOf(p.to_path_buf()));
+    let edit = |p: &Path| MenuItem::new("Edit Path", Msg::EditPath(w, Some(p.to_path_buf())));
+    let m = Menu::new("");
+    Some(match kind {
+        CrumbKind::Folder(p) => {
+            let mut m = m.item(copy(p));
+            if !h.opts.trash.names_a_can(p) {
+                m = m.item(open_in_terminal(w, p.clone()));
+            }
+            m.item(open_in_new_window(Loc::Folder(p.clone()))).item(edit(p))
+        }
+        CrumbKind::File(p) => m.item(copy(p)).item(edit(p)),
+        CrumbKind::Trash => m.item(open_in_new_window(Loc::Trash)),
+        CrumbKind::Recent => return None,
+    })
+}
+
+/// A row of the sidebar, as its menu needs to know it.
+#[derive(Clone, Debug)]
+pub enum SideRow {
+    /// A place, a mounted disk, Recent or the Trash.
+    Place(Loc),
+    /// A folder the person added.
+    Own(PathBuf),
+    /// A volume that isn't mounted, by its block device.
+    Volume(String),
+}
+
+/// The menu of a row of window `w`'s sidebar.
+pub(super) fn place_menu(h: &Hako, w: WindowKey, row: &SideRow) -> Menu<Msg> {
+    let m = Menu::new("");
+    let loc = match row {
+        SideRow::Place(loc) => loc.clone(),
+        SideRow::Own(p) => Loc::Folder(p.clone()),
+        SideRow::Volume(block) => {
+            let idle = !h.mounting.contains(block);
+            return m
+                .item(MenuItem::new("Open", Msg::Mount(block.clone())).enabled(idle))
+                .item(MenuItem::new("Open in New Window", Msg::MountInNewWindow(block.clone())).enabled(idle));
+        }
+    };
+    let mut m = m.item(MenuItem::new("Open", Msg::Go(w, loc.clone()))).item(open_in_new_window(loc.clone()));
+    if let Loc::Folder(p) = loc {
+        m = m.item(open_in_terminal(w, p.clone())).item(MenuItem::new("Copy Path", Msg::CopyPathOf(p)));
+    }
+    if let SideRow::Own(p) = row {
+        m = m.separator().item(MenuItem::new("Remove from Places", Msg::RemovePlace(w, p.clone())));
+    }
+    m
+}
+
+/// Whether `folder` can be added to the sidebar: not there already, and not
+/// in the Trash.
+fn can_add_place(h: &Hako, folder: &Path) -> bool {
+    h.opts.bookmarks.is_some()
+        && !h.opts.trash.names_a_can(folder)
+        && places::kind_of(folder, &h.places).is_none()
+        && places::kind_of(folder, &h.own_places).is_none()
+}
+
 /// The menu of what's selected in window `w` (or of where it is, if
 /// nothing is).
 pub fn item_menu(h: &Hako, w: WindowKey) -> Menu<Msg> {
@@ -266,8 +395,13 @@ pub fn item_menu(h: &Hako, w: WindowKey) -> Menu<Msg> {
         let folder = b.target_folder().is_some() && !in_trash;
         m = m
             .item(MenuItem::new("New Folder", Msg::NewFolder(w)).enabled(folder))
+            .submenu(new_document_menu(h, w, folder))
             .item(MenuItem::new("Paste", Msg::Paste(w, false)).enabled(folder))
-            .separator()
+            .separator();
+        if let Some(dir) = terminal_folder(h, b) {
+            m = m.item(open_in_terminal(w, dir)).separator();
+        }
+        m = m
             .item(MenuItem::new("Get Info", Msg::GetInfo(w)))
             .item(MenuItem::new("Show Hidden Files", Msg::ToggleHidden).checked(h.settings.hidden));
         if in_trash {
@@ -278,6 +412,19 @@ pub fn item_menu(h: &Hako, w: WindowKey) -> Menu<Msg> {
     m = m.item(MenuItem::new("Open", Msg::OpenSelection(w)));
     if let Some(ow) = open_with_menu(h, w, &sel) {
         m = m.submenu(ow);
+    }
+    if let [one] = entries.as_slice()
+        && one.is_folder()
+    {
+        if let Some(dir) = terminal_folder(h, b) {
+            m = m.item(open_in_terminal(w, dir));
+        }
+        if !in_trash {
+            m = m.item(open_in_new_window(Loc::Folder(one.path.clone())));
+            if can_add_place(h, &one.path) {
+                m = m.item(MenuItem::new("Add to Places", Msg::AddPlace(w, one.path.clone())));
+            }
+        }
     }
     if elsewhere && let [one] = sel.as_slice() {
         m = m.item(MenuItem::new("Show in Enclosing Folder", Msg::ShowInFolder(w, one.clone())));
@@ -302,12 +449,17 @@ pub fn item_menu(h: &Hako, w: WindowKey) -> Menu<Msg> {
     if entries.iter().any(|e| archive::is_archive(&e.display)) {
         m = m.item(MenuItem::new("Extract Here", Msg::Extract(w)));
     }
-    m.separator()
-        .item(MenuItem::new("Cut", Msg::Cut(w)))
-        .item(MenuItem::new("Copy", Msg::Copy(w)))
-        .item(MenuItem::new("Copy Path", Msg::CopyPath(w)))
+    m = m.separator().item(MenuItem::new("Cut", Msg::Cut(w))).item(MenuItem::new("Copy", Msg::Copy(w)));
+    if let [one] = entries.as_slice()
+        && one.is_folder()
+    {
+        let into = Msg::PasteInto(w, one.path.clone());
+        m = m.item(MenuItem::new("Paste Into Folder", into).enabled(h.focused_folder(w).is_some()));
+    }
+    m.item(MenuItem::new("Copy Path", Msg::CopyPath(w)))
         .separator()
         .item(MenuItem::new("Move to Trash", Msg::Trash(w)))
+        .item(MenuItem::new("Delete Immediately…", Msg::AskDelete(w)))
 }
 
 impl Hako {

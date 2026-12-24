@@ -195,6 +195,26 @@ pub fn caption<Msg: 'static>(title: &str) -> Element<Msg> {
     aizome_kit::caption(title.to_owned())
 }
 
+/// The path bar's empty space: as tall as a crumb, so that the whole strip
+/// beside them takes the pointer. (A spacer is flat unless it fills the
+/// height, and filling it stretches the bar down the window.)
+pub fn crumb_room<Msg: 'static>() -> Element<Msg> {
+    Element::new(CrumbRoom, Vec::new())
+}
+
+struct CrumbRoom;
+
+impl Widget for CrumbRoom {
+    fn name(&self) -> &'static str {
+        "hako-crumb-room"
+    }
+
+    fn layout(&mut self, cx: &mut LayoutCx, bc: Constraints) -> Size {
+        let height = cx.theme().metrics.control;
+        bc.constrain(Size::new(bc.min.width, height))
+    }
+}
+
 /// A folder of the path bar: its name (and an icon for the first), a
 /// press to go there, and drops into it.
 pub struct Crumb<Msg> {

@@ -12,7 +12,7 @@ use super::delete;
 use super::names;
 use super::sys;
 use super::trash::{self, Trash};
-use super::{Cancelled, Conflict, Env, ErrorChoice, Failure, Report, Resolution, is_within};
+use super::{Cancelled, Conflict, Env, ErrorChoice, Failure, Report, Resolution, is_within, real_path};
 
 /// Copy, or move.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -37,6 +37,25 @@ pub fn transfer(sources: &[PathBuf], dest: &Path, mode: Mode, env: &mut Env, tra
         .map(|s| Item { source: s.clone(), target: dest.join(s.file_name().unwrap_or(OsStr::new("item"))) })
         .collect();
     transfer_items(&items, mode, env, trash)
+}
+
+const INSIDE_ITSELF: &str = "a folder can't go inside itself";
+
+/// What keeps `sources` from going into the folder `dest`, if anything
+/// does: found before anything is touched.
+pub fn refusals(sources: &[PathBuf], dest: &Path) -> Vec<(PathBuf, String)> {
+    let not_there = |why: String| vec![(dest.to_path_buf(), why)];
+    let real_dest = match fs::metadata(dest) {
+        Ok(m) if m.is_dir() => fs::canonicalize(dest).unwrap_or_else(|_| names::normalize(dest)),
+        Ok(_) => return not_there("it isn't a folder".into()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return not_there("it isn't there any more".into()),
+        Err(e) => return not_there(super::describe(&e)),
+    };
+    sources
+        .iter()
+        .filter(|s| fs::symlink_metadata(s).is_ok_and(|m| m.is_dir()) && is_within(&real_dest, &real_path(s)))
+        .map(|s| (s.clone(), INSIDE_ITSELF.into()))
+        .collect()
 }
 
 /// Copy each of `sources` beside itself, as "name copy".
@@ -224,6 +243,78 @@ pub fn erase(entries: &[trash::Entry], trash: &Trash, env: &mut Env) -> Report {
     report
 }
 
+/// Items outside the Trash, to be deleted for good. A type of its own, so
+/// that neither this nor [`erase`] can be handed the other's items.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OrdinaryPaths(pub Vec<PathBuf>);
+
+/// Delete items where they are, for good. Each is checked again just before
+/// it goes ([`Trash::delete_refusal`]), as it may have changed since the
+/// person was asked. A link is removed, not what it points to.
+pub fn delete_for_good(paths: &OrdinaryPaths, trash: &Trash, env: &mut Env) -> Report {
+    let mut report = Report::default();
+    env.progress.preparing = true;
+    env.report();
+    // What would be refused isn't counted: that might be the whole disk.
+    for p in paths.0.iter().filter(|p| trash.delete_refusal(p).is_none()) {
+        if let Some((n, b)) = delete::measure(p, env.control, u64::MAX) {
+            env.progress.items_total += n;
+            env.progress.bytes_total += b;
+        } else {
+            report.cancelled = true;
+            return report;
+        }
+    }
+    env.progress.preparing = false;
+    'items: for p in &paths.0 {
+        loop {
+            if env.control.checkpoint().is_err() {
+                report.cancelled = true;
+                break 'items;
+            }
+            env.progress.current = Some(p.clone());
+            env.report();
+            let failure = if let Some(why) = trash.delete_refusal(p) {
+                Failure::because(p, "delete", why)
+            } else if let Some(Err(e)) = p.parent().map(sys::may_change) {
+                // Asked first: the removal would give a read-only folder of
+                // ours write permission, and empty a folder it then can't
+                // remove.
+                Failure::new(p, "delete", &e)
+            } else {
+                break;
+            };
+            match env.ask_error(failure.clone()) {
+                ErrorChoice::Retry => continue,
+                ErrorChoice::Skip => report.failed.push((p.clone(), failure.message)),
+                ErrorChoice::Cancel => {
+                    report.cancelled = true;
+                    break 'items;
+                }
+            }
+            continue 'items;
+        }
+        let Env { control, reporter, progress, .. } = &mut *env;
+        let r = delete::remove_tree(p, control, &mut |bytes| {
+            progress.items_done += 1;
+            progress.bytes_done += bytes;
+            reporter.report(progress);
+        });
+        match r {
+            Ok(r) if r.failed.is_empty() => report.done.push((p.clone(), p.clone())),
+            Ok(r) => {
+                let (inner, why) = r.failed[0].clone();
+                report.failed.push((p.clone(), format!("{}: {why}", inner.display())));
+            }
+            Err(Cancelled) => {
+                report.cancelled = true;
+                break;
+            }
+        }
+    }
+    report
+}
+
 /// Empty every trash can, infos without items included.
 pub fn empty_trash(trash: &Trash, env: &mut Env) -> Report {
     let entries = trash.list();
@@ -354,21 +445,28 @@ impl Worker<'_, '_> {
     /// Bring `source` to `target`, asking about whatever has the name.
     fn place_top(&mut self, source: &Path, target: &Path) -> Step<Placed> {
         let smeta = self.source_meta(source)?;
-        let (src_n, mut target) = (names::normalize(source), names::normalize(target));
+        let mut target = names::normalize(target);
         let Some(dest) = target.parent().map(Path::to_path_buf) else {
             return Err(Stop::Skip("it can't go there".into()));
         };
-        if src_n == target {
+        // Compared as they are on the disk: by name alone, a link to a
+        // folder hides that the folder would be copied into itself.
+        // The folder is followed in full, even if it's a link; the name in
+        // it isn't, as a link with that name is what would be replaced.
+        let real_source = real_path(source);
+        let real_dest = fs::canonicalize(&dest).unwrap_or_else(|_| dest.clone());
+        let real_target = |t: &Path| real_dest.join(t.file_name().unwrap_or_default());
+        if real_source == real_target(&target) {
             match self.mode {
-                Mode::Move => return Ok(Placed::Done(target)),
+                Mode::Move => return Ok(Placed::Done(source.to_path_buf())),
                 Mode::Copy => {
                     target =
                         dest.join(names::duplicate_name(&dest, source.file_name().unwrap_or_default(), smeta.is_dir()))
                 }
             }
         }
-        if smeta.is_dir() && is_within(&target, &src_n) {
-            return Err(Stop::Skip("a folder can't go inside itself".into()));
+        if smeta.is_dir() && is_within(&real_target(&target), &real_source) {
+            return Err(Stop::Skip(INSIDE_ITSELF.into()));
         }
         if self.mode == Mode::Move && smeta.is_dir() && is_mount_point(source, &smeta) {
             // Its files live on another disk: moving them would empty it.
@@ -410,7 +508,7 @@ impl Worker<'_, '_> {
                         return Ok(Placed::Done(target));
                     }
                     Resolution::Replace | Resolution::Merge => {
-                        if is_within(&src_n, &target) {
+                        if is_within(&real_source, &real_target(&target)) {
                             return Err(Stop::Skip("it can't replace a folder it's inside".into()));
                         }
                         replace = true;

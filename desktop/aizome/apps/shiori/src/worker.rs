@@ -108,12 +108,12 @@ enum Next {
 /// Limit what the worker can do to the rest of the computer: it goes when
 /// the app does, can't gain privileges, and can't take all the memory.
 /// And widen the pipe its drawings go back through.
-fn confine() {
+pub(crate) fn confine(address_space: u64) {
     // SAFETY: plain system calls with constant arguments.
     unsafe {
         libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL as libc::c_ulong, 0, 0, 0);
         libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1 as libc::c_ulong, 0, 0, 0);
-        let limit = libc::rlimit { rlim_cur: ADDRESS_SPACE, rlim_max: ADDRESS_SPACE };
+        let limit = libc::rlimit { rlim_cur: address_space, rlim_max: address_space };
         libc::setrlimit(libc::RLIMIT_AS, &limit);
         // A tile is megabytes: a larger pipe takes it in fewer turns (and the
         // default stays if the system won't).
@@ -127,7 +127,7 @@ fn confine() {
 
 /// The worker's whole life; its exit status.
 pub fn run() -> i32 {
-    confine();
+    confine(ADDRESS_SPACE);
     let state = Arc::new((Mutex::new(Queue::default()), Condvar::new()));
     {
         let state = state.clone();
@@ -219,17 +219,20 @@ fn send(out: &mut impl Write, reply: Reply, pixels: Option<&[u8]>) -> io::Result
 /// An open document. The worker reads one document for its whole life, so
 /// the document is kept for good (`'static`), and what hayro keeps of it
 /// (parsed fonts, decoded images, glyphs drawn) borrows it.
-struct Doc {
-    pdf: &'static Pdf,
+pub(crate) struct Doc {
+    pub(crate) pdf: &'static Pdf,
     cache: RenderCache<'static>,
     settings: InterpreterSettings,
-    structure: Structure,
+    /// For the outline and links; a document loaded only to be drawn has
+    /// none.
+    structure: Option<Structure>,
     /// The text of the pages asked about lately, newest last.
     texts: VecDeque<(u32, PageText)>,
 }
 
 impl Doc {
-    fn open(path: &Path, password: Option<&str>) -> Result<(Doc, DocInfo), OpenError> {
+    /// The document read and ready to draw, and no more.
+    pub(crate) fn load(path: &Path, password: Option<&str>) -> Result<Doc, OpenError> {
         let data = std::fs::read(path).map_err(|e| OpenError::Io(e.to_string()))?;
         let pdf = Pdf::new_with_password(data, password.unwrap_or("")).map_err(|e| match e {
             LoadPdfError::Decryption(DecryptionError::PasswordProtected) => {
@@ -242,6 +245,13 @@ impl Doc {
             LoadPdfError::Invalid => OpenError::Format("it's damaged, or not a PDF".into()),
         })?;
         let pdf: &'static Pdf = Box::leak(Box::new(pdf));
+        let settings = InterpreterSettings { font_resolver: crate::fonts::resolver(), ..Default::default() };
+        Ok(Doc { pdf, cache: RenderCache::new(), settings, structure: None, texts: VecDeque::new() })
+    }
+
+    fn open(path: &Path, password: Option<&str>) -> Result<(Doc, DocInfo), OpenError> {
+        let mut doc = Doc::load(path, password)?;
+        let pdf = doc.pdf;
         let mut structure = Structure::new(pdf);
         let pages = pdf.pages().iter().map(|p| p.render_dimensions()).collect();
         let permissions = pdf.permissions();
@@ -259,8 +269,7 @@ impl Doc {
             forms,
             can_copy: permissions.is_none_or(|p| p.can_copy()),
         };
-        let settings = InterpreterSettings { font_resolver: crate::fonts::resolver(), ..Default::default() };
-        let doc = Doc { pdf, cache: RenderCache::new(), settings, structure, texts: VecDeque::new() };
+        doc.structure = Some(structure);
         Ok((doc, info))
     }
 
@@ -277,7 +286,7 @@ impl Doc {
         }
     }
 
-    fn draw(&mut self, key: &TileKey) -> Option<Pixmap> {
+    pub(crate) fn draw(&mut self, key: &TileKey) -> Option<Pixmap> {
         let page = self.pdf.pages().get(key.page as usize)?;
         let (w, h) = page.render_dimensions();
         let (tw, th) = (u16::try_from(key.w).ok()?, u16::try_from(key.h).ok()?);
@@ -316,9 +325,9 @@ impl Doc {
     }
 
     fn links(&mut self, n: u32) -> Vec<Link> {
-        match self.pdf.pages().get(n as usize) {
-            Some(page) => self.structure.links(page, n),
-            None => Vec::new(),
+        match (self.pdf.pages().get(n as usize), &mut self.structure) {
+            (Some(page), Some(structure)) => structure.links(page, n),
+            _ => Vec::new(),
         }
     }
 

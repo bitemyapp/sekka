@@ -6,7 +6,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use aizome_kit::prelude::*;
 use aizome_kit::sidestep_ui::KeyEvent;
@@ -16,17 +16,24 @@ use super::browser::{Browser, Load, Loc, Rename};
 use super::dnd::{Dest, DragEvent, Target};
 use super::fileview::{Layout, Thumbs, ViewKey};
 use super::jobs::{self, Answer, Done, Job, JobEvent, Work};
+use super::menus::SideRow;
+use super::program::thumbs_mut;
 use super::settings::Settings;
 use crate::fsops::archive::{self, Format};
+use crate::fsops::create;
 use crate::fsops::names;
 use crate::fsops::sys;
 use crate::fsops::transfer::Mode;
+use crate::fsops::transfer::OrdinaryPaths;
 use crate::fsops::trash::{self, Trash};
 use crate::fsops::undo::{History, Record, Step};
-use crate::model::entry::{self, Entry, Sort, SortKey};
+use crate::model::bookmarks;
+use crate::model::entry::{self, Entry, Sort, SortKey, Version};
 use crate::model::mime::MimeDb;
 use crate::model::places::{self, Place};
-use crate::model::thumbs::{self, Thumbnails};
+use crate::model::templates;
+use crate::model::thumbnailer::Programs;
+use crate::model::thumbs::{self, Maker, ThumbSize, Thumbnails};
 use crate::model::uri;
 
 /// What Hako is started with: where things are, and which of the
@@ -36,6 +43,8 @@ pub struct Options {
     pub home: PathBuf,
     pub trash: Trash,
     pub thumbnails: Option<Thumbnails>,
+    /// What draws the thumbnails Hako can't.
+    pub programs: Programs,
     /// The compositor (Desks), UDisks (volumes), the app index (Open
     /// With), recent files.
     pub services: bool,
@@ -43,6 +52,9 @@ pub struct Options {
     pub watch: bool,
     /// Where settings are kept (none: not kept).
     pub settings: Option<PathBuf>,
+    /// GTK's bookmarks, the folders the person added to the sidebar (none:
+    /// no such folders, and no adding them).
+    pub bookmarks: Option<PathBuf>,
     /// The present, for pictures that mustn't change with the day (none:
     /// the clock's).
     pub now: Option<i64>,
@@ -54,9 +66,11 @@ impl Options {
             home: crate::home_dir(),
             trash: Trash::from_env(),
             thumbnails: Some(Thumbnails::from_env()),
+            programs: Programs::from_env(),
             services: true,
             watch: true,
             settings: Some(crate::xdg_dir("XDG_CONFIG_HOME", ".config").join("aizome/hako.toml")),
+            bookmarks: Some(crate::xdg_dir("XDG_CONFIG_HOME", ".config").join("gtk-3.0/bookmarks")),
             now: None,
         }
     }
@@ -72,9 +86,11 @@ impl Options {
                 topdirs: Some(Vec::new()),
             },
             thumbnails: Some(Thumbnails { root: root.join("cache/thumbnails") }),
+            programs: Programs::none(),
             services: false,
             watch: false,
             settings: None,
+            bookmarks: None,
             now: None,
         }
     }
@@ -129,6 +145,7 @@ pub enum Sheet {
 #[derive(Clone, Debug)]
 pub enum Confirm {
     Erase(Vec<trash::Entry>),
+    Delete(OrdinaryPaths),
     EmptyTrash,
 }
 
@@ -150,6 +167,11 @@ pub struct Preview {
     /// Made for Quick Look (the picture itself, more of the text), not
     /// just the preview column.
     pub full: bool,
+    /// Quick Look's larger picture of a video, music file or PDF has been
+    /// tried.
+    pub drawn: bool,
+    /// The version of the file it was read for.
+    pub version: Version,
 }
 
 /// Something big that messages share, which says nothing of itself in
@@ -205,13 +227,22 @@ pub enum Msg {
     FoldersFirst(bool),
     ToggleHidden,
     ColumnWidth(f64),
+    /// The icons of the view shown, this many steps bigger (negative:
+    /// smaller).
+    IconStep(WindowKey, i32),
+    DefaultIconSize(WindowKey),
     SidebarWidth(f64),
     // The location bar.
-    EditPath(WindowKey),
+    /// Type a location: starting from the folder shown, with the caret at
+    /// its end, or from this path, selected whole.
+    EditPath(WindowKey, Option<PathBuf>),
     FocusSearch(WindowKey),
     PathText(WindowKey, String),
     PathSubmit(WindowKey),
     PathCancel(WindowKey),
+    /// A press elsewhere closed the field: the keyboard stays where the
+    /// press put it.
+    PathDismiss(WindowKey),
     // Renaming.
     StartRename(WindowKey),
     RenameText(WindowKey, String),
@@ -227,10 +258,20 @@ pub enum Msg {
     EndSearch(WindowKey),
     // Files.
     NewFolder(WindowKey),
+    /// A new file in the folder shown: empty, or a copy of this template.
+    NewDocument(WindowKey, Option<PathBuf>),
+    /// The file made for it in this folder, or why there is none.
+    DocumentMade(WindowKey, PathBuf, Result<PathBuf, String>),
+    /// The templates as just read.
+    Templates(Arc<templates::Listed>),
     Duplicate(WindowKey),
     Trash(WindowKey),
     PutBack(WindowKey),
     AskErase(WindowKey),
+    /// Delete the selection for good, where it isn't the Trash's listing.
+    AskDelete(WindowKey),
+    /// What to ask, or why not, now the selection has been looked at.
+    DeleteChecked(WindowKey, Box<Sheet>),
     AskEmptyTrash(WindowKey),
     Confirmed(WindowKey),
     Compress(WindowKey, Format),
@@ -238,20 +279,47 @@ pub enum Msg {
     Copy(WindowKey),
     Cut(WindowKey),
     Paste(WindowKey, bool),
+    /// Paste into this folder, not the one shown.
+    PasteInto(WindowKey, PathBuf),
     CopyPath(WindowKey),
+    /// This path's text, whatever is selected.
+    CopyPathOf(PathBuf),
     SelectAll(WindowKey),
     Undo,
     Redo,
     OpenWith(WindowKey, PathBuf, String),
     ShowInFolder(WindowKey, PathBuf),
+    /// The default terminal, started in this folder.
+    OpenTerminal(WindowKey, PathBuf),
+    /// A window of its own, showing this.
+    OpenInNewWindow(Loc),
+    /// The menu of a sidebar row.
+    PlaceMenu(WindowKey, SideRow, Point),
+    /// Mount a volume and show it in a window of its own.
+    MountInNewWindow(String),
+    /// Add a folder to the sidebar's places.
+    AddPlace(WindowKey, PathBuf),
+    RemovePlace(WindowKey, PathBuf),
+    /// The bookmarks as just read.
+    Bookmarks(Arc<bookmarks::Listed>),
+    /// They couldn't be changed, and why.
+    BookmarksNotSaved(WindowKey, String),
     GetInfo(WindowKey),
     QuickLook(WindowKey),
     CloseSheet(WindowKey),
     // Background results.
-    Thumb(PathBuf, Option<Image>),
+    Thumb(PathBuf, Version, Option<Image>),
+    /// A file has been left alone long enough for its thumbnail.
+    ThumbSettled(PathBuf, String, Version),
+    /// And for Quick Look's picture of it.
+    QuickLookSettled(PathBuf, Version),
+    QuickLookDrawn(PathBuf, Version, Option<Image>),
     Preview(PathBuf, Arc<Preview>),
     FolderSize(PathBuf, u64, u64),
     Apps(Arc<aizome_sys::apps::AppIndex>),
+    /// The terminal was started, or why not, with the applications as
+    /// read for it.
+    TerminalStarted(WindowKey, Option<Arc<aizome_sys::apps::AppIndex>>, Result<(), String>),
     Desks(Vec<aizome_ipc::DeskInfo>),
     DisksChanged,
     Mount(String),
@@ -283,6 +351,17 @@ pub struct Hako {
     pub history: History,
     pub clip: Option<FileClip>,
     pub places: Vec<Place>,
+    /// The folders the person added, listed under `places`.
+    pub own_places: Vec<Place>,
+    /// Which read of the bookmarks `own_places` is from, and the folder
+    /// watched for the next.
+    pub(crate) bookmarks_order: u64,
+    pub(crate) bookmarks_watch: Option<PathBuf>,
+    /// The files "New Document" offers to copy, which read of their folder
+    /// they're from, and the folder watched for the next.
+    pub templates: Vec<PathBuf>,
+    pub(crate) templates_order: u64,
+    pub(crate) templates_watch: Option<PathBuf>,
     pub system_disk: Option<Place>,
     pub desk: Option<aizome_ipc::DeskInfo>,
     pub disks: Option<aizome_sys::disks::Disks>,
@@ -295,9 +374,19 @@ pub struct Hako {
     pub apps: Option<Arc<aizome_sys::apps::AppIndex>>,
     pub thumbs: Rc<Thumbs>,
     pub(crate) thumb_wanted: VecDeque<(PathBuf, String)>,
-    pub(crate) thumb_asked: HashSet<PathBuf>,
-    pub(crate) thumb_running: usize,
+    /// The version of each file whose thumbnail was asked for, and the
+    /// files whose thumbnails are being made now.
+    pub(crate) thumb_asked: HashMap<PathBuf, Version>,
+    pub(crate) thumb_running: HashSet<PathBuf>,
+    /// Files changed too lately for a program to be run on them.
+    pub(crate) thumb_settling: HashMap<PathBuf, Version>,
+    pub(crate) quick_look_settling: HashSet<(PathBuf, Version)>,
+    pub(crate) quick_look_drawing: HashSet<PathBuf>,
     pub previews: HashMap<PathBuf, Arc<Preview>>,
+    /// The version of each file a preview was last asked of, and those
+    /// being read now (the path, and whether for Quick Look).
+    pub(crate) preview_asked: HashMap<PathBuf, Version>,
+    pub(crate) preview_loading: HashSet<(PathBuf, bool)>,
     pub sizes: HashMap<PathBuf, (u64, u64)>,
     pub(crate) watcher: Option<crate::model::watch::Watcher>,
     pub(crate) reloads: HashMap<PathBuf, u64>,
@@ -308,7 +397,7 @@ pub struct Hako {
     pub(crate) search_index: HashMap<PathBuf, (Instant, Arc<aizome_search::files::FileIndex>)>,
     /// Faded rows' paths (cut), shared with the views.
     pub(crate) cut_paths: HashSet<PathBuf>,
-    /// A folder just made, to rename once its listing shows it.
+    /// A folder or file just made, to rename once its listing shows it.
     pub(crate) rename_when_loaded: Option<(WindowKey, PathBuf)>,
     /// How many items the Trash holds, as last counted.
     pub trash_count: usize,
@@ -340,6 +429,12 @@ impl Hako {
             history: History::default(),
             clip: None,
             places,
+            own_places: Vec::new(),
+            bookmarks_order: 0,
+            bookmarks_watch: None,
+            templates: Vec::new(),
+            templates_order: 0,
+            templates_watch: None,
             system_disk: None,
             desk: None,
             disks: None,
@@ -351,9 +446,14 @@ impl Hako {
             apps: None,
             thumbs: Rc::new(Thumbs::default()),
             thumb_wanted: VecDeque::new(),
-            thumb_asked: HashSet::new(),
-            thumb_running: 0,
+            thumb_asked: HashMap::new(),
+            thumb_running: HashSet::new(),
+            thumb_settling: HashMap::new(),
+            quick_look_settling: HashSet::new(),
+            quick_look_drawing: HashSet::new(),
             previews: HashMap::new(),
+            preview_asked: HashMap::new(),
+            preview_loading: HashSet::new(),
             sizes: HashMap::new(),
             watcher: None,
             reloads: HashMap::new(),
@@ -463,6 +563,11 @@ impl Hako {
         }
     }
 
+    /// How window `w` shows its items now: search results are a list.
+    pub(crate) fn shown_layout(&self, w: WindowKey) -> Option<Layout> {
+        self.windows.get(&w).map(|b| if b.search.is_some() { Layout::List } else { b.layout })
+    }
+
     /// A folder as a place: the Trash's files folder is the Trash.
     pub(crate) fn loc_for(&self, dir: &Path) -> Loc {
         if self.opts.trash.cans().iter().any(|c| c.files() == dir) {
@@ -476,7 +581,7 @@ impl Hako {
     /// home folder and the volumes that holds it, else `/`.
     pub(crate) fn root_for(&self, loc: &Loc) -> Loc {
         let Loc::Folder(p) = loc else { return loc.clone() };
-        let mut roots: Vec<PathBuf> = self.places.iter().map(|pl| pl.path.clone()).collect();
+        let mut roots: Vec<PathBuf> = self.places.iter().chain(&self.own_places).map(|pl| pl.path.clone()).collect();
         roots.extend(self.volumes.iter().filter_map(|v| v.mount_point.as_ref().map(PathBuf::from)));
         if let Some(d) = self.desk.as_ref().and_then(|d| d.folder.as_ref()) {
             roots.push(PathBuf::from(d));
@@ -570,6 +675,8 @@ impl Hako {
                 dirs.extend(self.opts.trash.cans().iter().map(|c| c.files()));
             }
         }
+        dirs.extend(self.bookmarks_watch.clone());
+        dirs.extend(self.templates_watch.clone());
         dirs.sort();
         dirs.dedup();
         watcher.set(&dirs);
@@ -605,18 +712,13 @@ impl Hako {
             self.start_loads(cx, w);
         }
         // A rename asked for (a new folder) starts once it's there.
-        let entries: Vec<(PathBuf, String)> = self
-            .windows
-            .get(&w)
-            .and_then(|b| b.columns.get(i))
-            .map(|c| {
-                c.rows
-                    .iter()
-                    .filter(|e| thumbs::can_thumbnail(&e.mime))
-                    .map(|e| (e.path.clone(), e.mime.to_string()))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let rows = self.windows.get(&w).and_then(|b| b.columns.get(i)).map(|c| c.rows.clone()).unwrap_or_default();
+        self.drop_changed(cx, &rows);
+        let entries: Vec<(PathBuf, String, Version)> = rows
+            .iter()
+            .filter(|e| thumbs::can_thumbnail(&e.mime))
+            .map(|e| (e.path.clone(), e.mime.to_string(), e.version()))
+            .collect();
         self.want_thumbs(cx, entries);
         // After going somewhere, the column with the selection takes the
         // keyboard once it's read.
@@ -672,28 +774,141 @@ impl Hako {
 
     // Thumbnails and previews.
 
-    pub(crate) fn want_thumbs(&mut self, cx: &mut Cx<Msg>, entries: Vec<(PathBuf, String)>) {
+    pub(crate) fn want_thumbs(&mut self, cx: &mut Cx<Msg>, entries: Vec<(PathBuf, String, Version)>) {
         if self.opts.thumbnails.is_none() {
             return;
         }
-        for (p, m) in entries.into_iter().take(2000) {
-            if self.thumb_asked.insert(p.clone()) {
-                self.thumb_wanted.push_back((p, m));
+        for (p, m, version) in entries.into_iter().take(2000) {
+            match self.thumb_asked.insert(p.clone(), version) {
+                Some(old) if old == version => continue,
+                // Changed: the picture of what it was goes.
+                Some(_) => {
+                    if self.thumbs.images.contains_key(&p) {
+                        let t = thumbs_mut(&mut self.thumbs);
+                        t.images.remove(&p);
+                        t.generation += 1;
+                    }
+                    if self.thumb_wanted.iter().any(|(queued, _)| *queued == p) {
+                        continue;
+                    }
+                }
+                None => {}
             }
+            self.thumb_wanted.push_back((p, m));
         }
         self.run_thumbs(cx);
     }
 
     pub(crate) fn run_thumbs(&mut self, cx: &mut Cx<Msg>) {
         let Some(cache) = self.opts.thumbnails.clone() else { return };
-        while self.thumb_running < 2 {
-            let Some((p, m)) = self.thumb_wanted.pop_front() else { break };
-            self.thumb_running += 1;
-            let cache = cache.clone();
+        while self.thumb_running.len() < 2 {
+            // One run a file at a time: one that changed while its picture
+            // was being made waits for that to end.
+            let Some(next) = self.thumb_wanted.iter().position(|(p, _)| !self.thumb_running.contains(p)) else { break };
+            let Some((p, m)) = self.thumb_wanted.remove(next) else { break };
+            let Some(&version) = self.thumb_asked.get(&p) else { continue };
+            // A program reading a file still being written would fail, or
+            // show only part of it.
+            if thumbs::maker(&m).is_some_and(|maker| maker != Maker::Image)
+                && let Some(wait) = settle_wait(version.0)
+            {
+                self.thumb_settling.insert(p.clone(), version);
+                cx.after(wait, Msg::ThumbSettled(p, m, version));
+                continue;
+            }
+            self.thumb_running.insert(p.clone());
+            let (cache, programs) = (cache.clone(), self.opts.programs.clone());
             cx.spawn(move || {
-                let img = thumbs::make(&cache, &p, &m).and_then(|t| Image::open(t).ok()).map(|i| i.with_scale(0.5));
-                Msg::Thumb(p, img)
+                let made = thumbs::make(&cache, &programs, &p, &m).ok();
+                let img = made.and_then(|t| Image::open(t).ok()).map(|i| i.with_scale(0.5));
+                Msg::Thumb(p, version, img)
             });
+        }
+    }
+
+    /// A file waited for is queued, unless it changed meanwhile: then it's
+    /// waiting again, under the version it has now.
+    pub(crate) fn thumb_settled(&mut self, cx: &mut Cx<Msg>, path: PathBuf, mime: String, version: Version) {
+        if self.thumb_settling.get(&path) != Some(&version) {
+            return;
+        }
+        self.thumb_settling.remove(&path);
+        if self.thumb_asked.get(&path) == Some(&version) && !self.thumb_wanted.iter().any(|(p, _)| *p == path) {
+            self.thumb_wanted.push_back((path, mime));
+        }
+        self.run_thumbs_again(cx);
+    }
+
+    /// Draw the larger picture for each Quick Look showing a video, music
+    /// file or PDF that lacks one. Only what's shown is started, and two at
+    /// most, so going quickly through many files doesn't pile up programs.
+    pub(crate) fn draw_quick_looks(&mut self, cx: &mut Cx<Msg>) {
+        let Some(cache) = self.opts.thumbnails.clone() else { return };
+        for sheet in self.sheets.values() {
+            let Sheet::QuickLook { entry, .. } = sheet else { continue };
+            if self.quick_look_drawing.len() >= 2 {
+                return;
+            }
+            let version = entry.version();
+            let Some(mime) = self
+                .previews
+                .get(&entry.path)
+                .filter(|p| p.full && !p.drawn && p.version == version)
+                .and_then(|p| p.mime.clone())
+                .filter(|m| thumbs::maker(m).is_some_and(|maker| maker != Maker::Image))
+            else {
+                continue;
+            };
+            let path = entry.path.clone();
+            if self.quick_look_drawing.contains(&path) {
+                continue;
+            }
+            if let Some(wait) = settle_wait(version.0) {
+                if self.quick_look_settling.insert((path.clone(), version)) {
+                    cx.after(wait, Msg::QuickLookSettled(path, version));
+                }
+                continue;
+            }
+            self.quick_look_drawing.insert(path.clone());
+            let (cache, programs) = (cache.clone(), self.opts.programs.clone());
+            cx.spawn(move || {
+                let img = thumbs::draw_uncached(&cache, &programs, &path, &mime, 1024).ok();
+                Msg::QuickLookDrawn(path, version, img)
+            });
+        }
+    }
+
+    pub(crate) fn quick_look_drawn(&mut self, cx: &mut Cx<Msg>, path: PathBuf, version: Version, img: Option<Image>) {
+        self.quick_look_drawing.remove(&path);
+        if let Some(old) = self.previews.get(&path).filter(|p| p.full && p.version == version) {
+            let mut new = Preview::clone(old);
+            new.drawn = true;
+            new.image = img.or(new.image);
+            self.previews.insert(path, Arc::new(new));
+        }
+        self.draw_quick_looks(cx);
+    }
+
+    /// What a listing just read shows changed since it was previewed: the
+    /// old preview goes, and Quick Look reads the file again.
+    fn drop_changed(&mut self, cx: &mut Cx<Msg>, rows: &[Entry]) {
+        let mut reread = Vec::new();
+        for e in rows.iter().filter(|e| !e.is_folder()) {
+            if self.previews.get(&e.path).is_some_and(|p| p.version != e.version()) {
+                self.previews.remove(&e.path);
+            }
+            for sheet in self.sheets.values_mut() {
+                if let Sheet::QuickLook { entry, .. } = sheet
+                    && entry.path == e.path
+                    && entry.version() != e.version()
+                {
+                    **entry = e.clone();
+                    reread.push(e.clone());
+                }
+            }
+        }
+        for e in reread {
+            self.load_full_preview(cx, &e);
         }
     }
 
@@ -714,25 +929,60 @@ impl Hako {
     }
 
     pub(crate) fn load_preview(&mut self, cx: &mut Cx<Msg>, e: &Entry, full: bool) {
-        if self.previews.contains_key(&e.path) && !full {
-            return;
+        let version = e.version();
+        self.preview_asked.insert(e.path.clone(), version);
+        match self.previews.get(&e.path) {
+            Some(p) if p.version != version => {
+                self.previews.remove(&e.path);
+            }
+            Some(p) if !full => {
+                // Its thumbnail may have been dropped unmade since.
+                if let Some(mime) = p.mime.clone() {
+                    self.want_preview_thumb(cx, e.path.clone(), mime, version);
+                }
+                return;
+            }
+            // What was drawn for Quick Look is kept.
+            Some(p) if p.full && p.drawn => return,
+            _ => {}
         }
         if self.previews.len() > 32 {
             self.previews.clear();
+            self.preview_asked.retain(|p, _| *p == e.path);
+        }
+        // One read of a file at a time: what it brings back is checked
+        // against what was asked for since.
+        if !self.preview_loading.insert((e.path.clone(), full)) {
+            return;
         }
         let (path, size, cache) = (e.path.clone(), e.size, self.opts.thumbnails.clone());
+        let programs = self.opts.programs.clone();
         let mime = e.mime.to_string();
         cx.spawn(move || {
             let db = MimeDb::get();
             let mime = if mime == crate::model::mime::UNKNOWN { db.for_file(&path, true).to_string() } else { mime };
-            let mut p = Preview { mime: Some(mime.clone()), full, ..Default::default() };
-            if thumbs::can_thumbnail(&mime) {
+            let mut p = Preview { mime: Some(mime.clone()), full, version, ..Default::default() };
+            if let Some(maker) = thumbs::maker(&mime)
+                && maker != Maker::Image
+            {
+                // Drawn by a program, from the queue or for Quick Look; here
+                // only what's already kept.
+                p.image = cache.filter(|_| full).and_then(|c| {
+                    use std::os::unix::fs::MetadataExt;
+                    let (_, meta) = thumbs::open_regular(&path).ok()?;
+                    let kept = c.lookup(&path, meta.mtime(), meta.len(), ThumbSize::Large)?;
+                    Image::open(kept).ok().map(|i| i.with_scale(0.5))
+                });
+            } else if thumbs::can_thumbnail(&mime) {
                 p.image = if full && size < 12 << 20 {
-                    Image::open(&path).ok()
+                    thumbs::open_regular(&path)
+                        .and_then(|(f, _)| thumbs::read_at_most(f, 12 << 20))
+                        .ok()
+                        .and_then(Image::decode)
                 } else {
                     cache
                         .as_ref()
-                        .and_then(|c| thumbs::make(c, &path, &mime))
+                        .and_then(|c| thumbs::make(c, &programs, &path, &mime).ok())
                         .and_then(|t| Image::open(t).ok())
                         .map(|i| i.with_scale(0.5))
                 };
@@ -741,6 +991,43 @@ impl Hako {
             }
             Msg::Preview(path, Arc::new(p))
         });
+    }
+
+    /// A preview has been read. One of a version of the file since
+    /// replaced is dropped, and the file read again where it still shows.
+    pub(crate) fn preview_read(&mut self, cx: &mut Cx<Msg>, path: PathBuf, preview: Arc<Preview>) {
+        let full = preview.full;
+        self.preview_loading.remove(&(path.clone(), full));
+        if self.preview_asked.get(&path).is_some_and(|v| *v != preview.version) {
+            let shown = if full {
+                self.sheets.values().find_map(|s| match s {
+                    Sheet::QuickLook { entry, .. } if entry.path == path => Some((**entry).clone()),
+                    _ => None,
+                })
+            } else {
+                self.windows.keys().find_map(|&w| self.preview_entry(w).filter(|e| e.path == path))
+            };
+            if let Some(e) = shown {
+                self.load_preview(cx, &e, full);
+            }
+            return;
+        }
+        if !full && let Some(mime) = preview.mime.clone() {
+            self.want_preview_thumb(cx, path.clone(), mime, preview.version);
+        }
+        // A preview for the column doesn't replace one for Quick Look.
+        if !self.previews.get(&path).is_some_and(|old| old.full && !full) {
+            self.previews.insert(path, preview);
+        }
+        self.draw_quick_looks(cx);
+    }
+
+    /// The preview column shows the queue's thumbnail of what a program
+    /// draws, rather than running it a second time.
+    fn want_preview_thumb(&mut self, cx: &mut Cx<Msg>, path: PathBuf, mime: String, version: Version) {
+        if thumbs::maker(&mime).is_some_and(|maker| maker != Maker::Image) {
+            self.want_thumbs(cx, vec![(path, mime, version)]);
+        }
     }
 
     // Jobs.
@@ -761,12 +1048,21 @@ impl Hako {
             sheet: None,
             answers,
             started: Instant::now(),
+            cut: None,
         });
         cx.after(Duration::from_millis(600), Msg::JobSlow(id));
     }
 
     pub(crate) fn on_job(&mut self, cx: &mut Cx<Msg>, id: u64, ev: JobEvent) {
         match ev {
+            JobEvent::Accepted => {
+                let cut = self.jobs.iter_mut().find(|j| j.id == id).and_then(|j| j.cut.take());
+                // Something cut or copied since stays.
+                if cut.is_some_and(|text| cx.clipboard_text().unwrap_or_default() == text) {
+                    self.clip = None;
+                    self.cut_paths.clear();
+                }
+            }
             JobEvent::Progress(p) => {
                 if let Some(j) = self.jobs.iter_mut().find(|j| j.id == id) {
                     j.progress = p;
@@ -868,7 +1164,7 @@ impl Hako {
 
     /// Whether thumbnails are still being made or waited for.
     pub fn thumbs_pending(&self) -> bool {
-        self.thumb_running > 0 || !self.thumb_wanted.is_empty()
+        !self.thumb_running.is_empty() || !self.thumb_wanted.is_empty() || !self.thumb_settling.is_empty()
     }
 
     pub fn trash_is_empty(&self) -> bool {
@@ -988,8 +1284,7 @@ impl Hako {
         self.clip = Some(FileClip { paths, cut, text });
     }
 
-    pub(crate) fn paste(&mut self, cx: &mut Cx<Msg>, w: WindowKey, force_move: bool) {
-        let Some(dest) = self.focused_folder(w) else { return };
+    pub(crate) fn paste(&mut self, cx: &mut Cx<Msg>, w: WindowKey, dest: PathBuf, force_move: bool) {
         let text = cx.clipboard_text().unwrap_or_default();
         let (paths, cut) = match &self.clip {
             Some(c) if c.text == text => (c.paths.clone(), c.cut),
@@ -1006,11 +1301,15 @@ impl Hako {
             }
         };
         let mode = if cut || force_move { Mode::Move } else { Mode::Copy };
-        if cut {
-            self.clip = None;
-            self.cut_paths.clear();
+        // The cut is kept until the job accepts the folder; meanwhile it
+        // isn't pasted a second time.
+        if cut && self.jobs.iter().any(|j| j.cut.as_ref() == Some(&text)) {
+            return;
         }
-        self.start_job(cx, w, Work::Transfer { sources: paths, dest, mode });
+        self.start_job(cx, w, Work::Paste { sources: paths, dest, mode });
+        if cut && let Some(j) = self.jobs.last_mut() {
+            j.cut = Some(text);
+        }
     }
 
     // Renaming.
@@ -1072,19 +1371,7 @@ impl Hako {
         let name = names::free_name(&dir, std::ffi::OsStr::new("untitled folder"), true);
         let path = dir.join(&name);
         match std::fs::create_dir(&path) {
-            Ok(()) => {
-                self.history
-                    .push(Step { record: Record::Made { paths: vec![path.clone()] }, label: "New Folder".into() });
-                if let Some(b) = self.windows.get_mut(&w) {
-                    let focus = b.focus;
-                    b.columns.truncate(focus + 1);
-                    if let Some(c) = b.columns.get_mut(focus) {
-                        c.pending = Some(vec![name.clone()]);
-                    }
-                }
-                self.rename_when_loaded = Some((w, path));
-                self.reload_dir(cx, &dir);
-            }
+            Ok(()) => self.made(cx, w, &dir, path, "New Folder"),
             Err(e) => {
                 self.open_sheet(
                     cx,
@@ -1094,6 +1381,44 @@ impl Hako {
             }
         }
     }
+
+    /// Off the interface thread: a template can be large.
+    pub(crate) fn new_document(&mut self, cx: &mut Cx<Msg>, w: WindowKey, template: Option<PathBuf>) {
+        let Some(dir) = self.focused_folder(w) else { return };
+        cx.spawn(move || {
+            let name = template.as_deref().and_then(Path::file_name).unwrap_or(OsStr::new("Untitled"));
+            let made = create::new_file(&dir, name, template.as_deref()).map_err(|e| crate::fsops::describe(&e));
+            Msg::DocumentMade(w, dir, made)
+        });
+    }
+
+    /// `path` was just made in `dir` for window `w`: it can be undone, and,
+    /// if the window still shows the folder, it's selected to be named.
+    pub(crate) fn made(&mut self, cx: &mut Cx<Msg>, w: WindowKey, dir: &Path, path: PathBuf, label: &str) {
+        self.history.push(Step { record: Record::Made { paths: vec![path.clone()] }, label: label.into() });
+        if self.focused_folder(w).as_deref() == Some(dir)
+            && let Some(b) = self.windows.get_mut(&w)
+            && let Some(name) = path.file_name()
+        {
+            let focus = b.focus;
+            b.columns.truncate(focus + 1);
+            if let Some(c) = b.columns.get_mut(focus) {
+                c.pending = Some(vec![name.to_os_string()]);
+            }
+            self.rename_when_loaded = Some((w, path));
+        }
+        self.reload_dir(cx, dir);
+    }
+}
+
+/// How long until a file modified at `modified` has been left alone for
+/// long enough to run a program on it. A time ahead of the clock counts as
+/// old.
+fn settle_wait(modified: Option<i64>) -> Option<Duration> {
+    const STILL: i64 = 3;
+    let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).ok()?.as_secs() as i64;
+    let age = now.checked_sub(modified?)?;
+    (0..STILL).contains(&age).then(|| Duration::from_secs((STILL - age) as u64))
 }
 
 /// The first `limit` bytes of a file as text (up to a whole character).
@@ -1166,4 +1491,18 @@ pub(crate) fn launch_app(app: aizome_sys::apps::App, path: &Path) {
             log::warn!("{}: {e}", app.id);
         }
     });
+}
+
+/// Start the default terminal in `dir`, as a process of its own.
+pub(crate) fn start_terminal(apps: &aizome_sys::apps::AppIndex, dir: PathBuf, systemd: bool) -> Result<(), String> {
+    // Not `terminal_command`: that ends ready for a program to run, and
+    // Hotaru refuses it with none.
+    let argv = apps.terminal_exec().ok_or("No terminal is installed.")?;
+    let id = apps.role_default(aizome_sys::apps::DefaultRole::Terminal);
+    let id = id.as_deref().map(|id| id.strip_suffix(".desktop").unwrap_or(id));
+    let options =
+        aizome_sys::apps::LaunchOptions { working_dir: Some(dir), use_systemd: systemd, ..Default::default() };
+    let observer = aizome_sys::apps::LaunchObserver::new(|_| {});
+    aizome_sys::apps::launch_command_observed(&argv, id, &options, &observer).map_err(|e| e.to_string())?;
+    Ok(())
 }

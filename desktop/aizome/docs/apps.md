@@ -349,6 +349,75 @@ the file by: it goes out of the window as a drag of the file's row does
 once it leaves, under the same chip, as a copy for whatever takes it. A
 click there is the click it was.
 
+❖ or ⌃ with the wheel, a pinch, and View ▸ Bigger, Smaller and Default Size
+(❖+ or ❖=, ❖−, ❖0) size the icons in every view; rows and grid cells grow
+with them, text does not. Columns, list and icons each keep a size of their
+own (search results are a list), from 16 to 64 points in rows and 48 to 128
+in the grid, and the items in view stay in view as it changes.
+
+Open in Terminal, on a folder's menu, on empty space and in File, starts the
+default terminal (Settings' choice) in that folder, as a process of its own.
+In File it means the one folder selected, else the folder shown. Files, Recent
+and the Trash don't offer it; if no terminal can be started, a sheet says why.
+
+Open in New Window, on a folder's menu, shows that folder in a window of its
+own; a middle click on a folder's row does the same and leaves the window
+clicked as it was. The Trash's listing has neither. In the list's header only
+a left click sorts.
+
+A sidebar row's menu has Open, Open in New Window, Open in Terminal and Copy
+Path; Recent, the Trash and a disk that isn't mounted have only the first two.
+Add to Places, on a folder's menu, lists it under the standard places, and
+Remove from Places, on that row's menu, takes it off again. These places are
+kept in GTK's bookmarks (`~/.config/gtk-3.0/bookmarks`), shared with other
+programs: a change made there shows here, and every line Hako isn't changing
+stays as it was. Remote addresses and folders that are gone stay in the file
+but aren't listed. If the file can't be written, a sheet says why.
+
+In the path bar, a folder above the one shown opens on a click. A double
+click on the folder shown, on the selected file's name or on the empty space
+opens the location field with that path selected, ready to copy or replace
+(Trash and Recent have no path, so it opens empty); the pencil and ❖L open it
+with the caret at the end instead. A right click on a folder's name offers
+Copy Path, Open in Terminal (not inside the Trash), Open in New Window and
+Edit Path for that folder; the selected file's has Copy Path and Edit Path, the
+Trash's Open in New Window. A click in the files, the sidebar or the search
+field closes the location field and does what it would have done.
+
+New Document, beside New Folder in File and on empty space, makes an empty
+file called Untitled or a copy of one of the files in the Templates folder
+(XDG's, `~/Templates` unless set otherwise), then starts a rename. Nothing is
+overwritten, the owner can always write the copy, and undo moves it to the
+Trash. Hidden files and folders in Templates aren't listed.
+
+Paste Into Folder, on a folder's menu, pastes into that folder instead of the
+one shown. A folder can't be pasted or dropped into itself or below, even by
+way of a link; a paste that can't go where it was aimed is refused before
+anything is written, and what was cut stays cut.
+
+Delete Immediately…, beside Move to Trash in File and on an item's menu
+(❖⌥⌫), deletes for good after asking, with no undo. A link goes, not what it
+points to. The root folder, the home folder, the Trash, folders that hold any
+of these, and a place where a disk is mounted are refused before the question,
+and checked again before each item goes. A folder with another disk mounted
+further down can be deleted, but that disk is left as it was; one with a folder
+of its own disk mounted inside is refused.
+
+Thumbnails are made only of regular files with something in them. One that
+can't be made is logged, and the file keeps its normal icon; it's tried again
+once the file changes, so a download gets its picture when it has arrived. A
+file that changed loses its old picture and preview, in the preview column
+and in Quick Look.
+
+Videos, music and PDFs get thumbnails too: `ffmpegthumbnailer` draws a
+video, or a music file's cover, and Shiori a PDF's first page
+(`HAKO_FFMPEGTHUMBNAILER` and `HAKO_SHIORI` name other programs). Each run is
+held to ten seconds and 1 GiB of memory. Videos carry a play badge from 48
+points up, and Quick Look asks for a larger picture. A file still being
+written waits until it has been left alone for a few seconds. PDFs over
+256 MiB and files on network filesystems get none. Music without a cover and
+locked PDFs keep their icons without a warning.
+
 Refreshing a listing keeps a still-selected folder's deeper columns
 open. If that folder leaves the listing (including Put Back from Trash),
 its obsolete columns close and keyboard focus returns to the surviving
@@ -949,6 +1018,11 @@ is put together, is in `docs/shiori.md`.
   zoom's drawings scaled to it, and sharpens as the new ones come.
 - One instance: a second launch hands its files over
   (`aizome-app.shiori.sock`); each document has its window.
+- **Thumbnails**: `aizome-shiori --thumbnail SIZE INPUT OUTPUT` writes a
+  PNG of the first page on white, its longer side SIZE pixels (up to
+  2048), and opens no window. It has 1 GiB of memory, and its exit status
+  tells a document that needs a password (3) from one that can't be read
+  (4).
 - Not yet: printing, filling in forms (they're drawn), making
   annotations, two pages side by side, and turning pages.
 

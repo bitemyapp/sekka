@@ -10,14 +10,18 @@ use std::time::{Duration, Instant};
 use aizome_kit::prelude::*;
 use aizome_kit::sidestep_ui::KeyEvent;
 
-use super::app::{Hako, Msg, Sheet};
+use super::app::{Confirm, Hako, Msg, Sheet};
 use super::browser::{Drag, Load, Loc, Search};
 use super::dnd::{Dest, DragEvent, Target};
 use super::fileview::{Layout, ViewKey};
 use super::jobs::{Answer, Work, drop_mode};
-use crate::fsops::is_within;
-use crate::fsops::transfer::Mode;
+use crate::fsops::transfer::{Mode, OrdinaryPaths};
+use crate::fsops::trash::Trash;
+use crate::fsops::{is_within, names};
+use crate::model::bookmarks;
 use crate::model::entry::{self, Entry};
+use crate::model::places;
+use crate::model::templates;
 use crate::model::uri;
 
 impl Hako {
@@ -45,7 +49,7 @@ impl Hako {
         self.go(cx, w, loc, sel, false);
     }
 
-    /// A folder just made shows: rename it.
+    /// A folder or file just made shows: rename it.
     pub(crate) fn maybe_rename_new(&mut self, cx: &mut Cx<Msg>, w: WindowKey) {
         let Some((rw, path)) = self.rename_when_loaded.clone() else { return };
         if rw != w {
@@ -56,6 +60,15 @@ impl Hako {
         if ready {
             self.rename_when_loaded = None;
             self.start_rename(cx, w);
+        }
+    }
+
+    /// Close window `w`'s location field, if it is open, leaving the
+    /// keyboard where it is.
+    pub(crate) fn dismiss_path(&mut self, w: WindowKey) {
+        if let Some(b) = self.windows.get_mut(&w) {
+            b.path_edit = None;
+            b.path_error = None;
         }
     }
 
@@ -96,8 +109,10 @@ impl Hako {
             ViewKey::QuickLook => cx.send(Msg::QuickLook(w)),
             ViewKey::Rename => self.start_rename(cx, w),
             ViewKey::ClickAway => {
-                // A click away from a name being edited keeps it.
+                // A click away from a name being edited keeps it; one away
+                // from the location field drops what was typed.
                 self.commit_rename(cx, w);
+                self.dismiss_path(w);
             }
             ViewKey::Escape => {
                 let renaming = self.windows.get(&w).is_some_and(|b| b.rename.is_some());
@@ -134,9 +149,25 @@ impl Hako {
         self.windows.keys().next().copied().unwrap_or(WindowKey::NONE)
     }
 
+    // Deleting for good.
+
+    /// Look at the selection (off the interface thread: it reads the disk),
+    /// then ask about deleting it, or say why it can't be.
+    pub(crate) fn ask_delete(&mut self, cx: &mut Cx<Msg>, w: WindowKey) {
+        let paths = self.selection_of(w);
+        if paths.is_empty() || self.in_trash(w) {
+            return;
+        }
+        let trash = self.opts.trash.clone();
+        cx.spawn(move || Msg::DeleteChecked(w, Box::new(delete_question(&trash, w, paths))));
+    }
+
     // Drags and drops.
 
-    /// Whether dropping `sources` at `dest` would do anything.
+    /// Whether dropping `sources` at `dest` would do anything. By their
+    /// paths alone, as this is asked while the pointer moves, when a slow
+    /// disk mustn't be read: a folder dropped into itself by way of a link
+    /// is refused by the job.
     pub(crate) fn drop_allowed(&self, sources: &[PathBuf], dest: &Dest) -> bool {
         match dest {
             Dest::Trash => !sources.iter().any(|s| self.opts.trash.in_a_can(s)),
@@ -362,10 +393,6 @@ impl Hako {
         self.load_preview(cx, e, true);
     }
 
-    pub(crate) fn thumb_done(&mut self) {
-        self.thumb_running = self.thumb_running.saturating_sub(1);
-    }
-
     pub(crate) fn run_thumbs_again(&mut self, cx: &mut Cx<Msg>) {
         // Only what's still on screen is worth making.
         let shown: std::collections::HashSet<PathBuf> = self
@@ -373,7 +400,14 @@ impl Hako {
             .values()
             .flat_map(|b| b.columns.iter().flat_map(|c| c.rows.iter().map(|e| e.path.clone())))
             .collect();
-        self.thumb_wanted.retain(|(p, _)| shown.contains(p));
+        // What's dropped is forgotten, to be asked for again on return.
+        self.thumb_wanted.retain(|(p, _)| {
+            let keep = shown.contains(p);
+            if !keep {
+                self.thumb_asked.remove(p);
+            }
+            keep
+        });
         self.run_thumbs(cx);
     }
 
@@ -464,6 +498,70 @@ impl Hako {
                     self.mounting.remove(&block);
                     self.message(cx, "The disk couldn't be ejected.", &e.to_string());
                 }
+            }
+        }
+    }
+
+    // The folders the person added.
+
+    pub(crate) fn read_bookmarks(&self, cx: &mut Cx<Msg>) {
+        let Some(file) = self.opts.bookmarks.clone() else { return };
+        cx.spawn(move || Msg::Bookmarks(Arc::new(bookmarks::read(&file))));
+    }
+
+    /// Make `change` to the bookmarks for `folder`, then list what they
+    /// hold.
+    pub(crate) fn change_bookmarks(
+        &self,
+        cx: &mut Cx<Msg>,
+        w: WindowKey,
+        folder: PathBuf,
+        change: fn(&Path, &Path) -> std::io::Result<()>,
+    ) {
+        let Some(file) = self.opts.bookmarks.clone() else { return };
+        cx.spawn(move || match change(&file, &folder) {
+            Ok(()) => Msg::Bookmarks(Arc::new(bookmarks::read(&file))),
+            Err(e) => Msg::BookmarksNotSaved(w, crate::fsops::describe(&e)),
+        });
+    }
+
+    pub(crate) fn show_bookmarks(&mut self, cx: &mut Cx<Msg>, listed: &bookmarks::Listed) {
+        if listed.order < self.bookmarks_order {
+            return;
+        }
+        self.bookmarks_order = listed.order;
+        // A standard place is listed already.
+        self.own_places =
+            listed.places.iter().filter(|p| places::kind_of(&p.path, &self.places).is_none()).cloned().collect();
+        if self.bookmarks_watch != listed.watch {
+            self.bookmarks_watch = listed.watch.clone();
+            self.update_watch();
+            // Whatever was written before the watch began.
+            if self.watcher.is_some() {
+                self.read_bookmarks(cx);
+            }
+        }
+    }
+
+    // The templates.
+
+    pub(crate) fn read_templates(&self, cx: &mut Cx<Msg>) {
+        let home = self.opts.home.clone();
+        cx.spawn(move || Msg::Templates(Arc::new(templates::read(&home))));
+    }
+
+    pub(crate) fn show_templates(&mut self, cx: &mut Cx<Msg>, listed: &templates::Listed) {
+        if listed.order < self.templates_order {
+            return;
+        }
+        self.templates_order = listed.order;
+        self.templates = listed.files.clone();
+        if self.templates_watch != listed.watch {
+            self.templates_watch = listed.watch.clone();
+            self.update_watch();
+            // Whatever was put there before the watch began.
+            if self.watcher.is_some() {
+                self.read_templates(cx);
             }
         }
     }
@@ -566,6 +664,23 @@ impl Hako {
         // The Desks, from the compositor.
         let tx = cx.stream();
         std::thread::Builder::new().name("hako-desks".into()).spawn(move || follow_desks(tx)).ok();
+    }
+
+    /// Open the default terminal in `dir`, for window `w`.
+    pub(crate) fn open_terminal(&mut self, cx: &mut Cx<Msg>, w: WindowKey, dir: PathBuf) {
+        let services = self.opts.services;
+        // A sandbox (tests) reads nothing of the system's: it has only
+        // the applications it was given.
+        let held = if services { None } else { self.apps.clone() };
+        cx.spawn(move || {
+            // Read afresh: the choice of terminal may have changed since.
+            let apps = if services { Some(Arc::new(aizome_sys::apps::AppIndex::load())) } else { held };
+            let started = match &apps {
+                Some(apps) => super::app::start_terminal(apps, dir, services),
+                None => Err("No terminal is installed.".into()),
+            };
+            Msg::TerminalStarted(w, apps, started)
+        });
     }
 
     // Jobs' questions and the operations window.
@@ -746,6 +861,38 @@ impl Hako {
             }
         }
     }
+}
+
+/// The sheet "Delete Immediately…" opens for `paths`. Items in a trash can
+/// are the Trash's to erase, their records with them. Otherwise, if any of
+/// them can't be deleted, none is asked about.
+fn delete_question(trash: &Trash, window: WindowKey, paths: Vec<PathBuf>) -> Sheet {
+    if paths.iter().all(|p| trash.names_a_can(p)) {
+        let list = trash.list();
+        let entries: Vec<_> = paths.iter().filter_map(|p| list.iter().find(|e| &e.file == p).cloned()).collect();
+        if entries.len() == paths.len() {
+            return Sheet::Confirm { window, what: Confirm::Erase(entries) };
+        }
+    }
+    let refused: Vec<(String, String)> = paths
+        .iter()
+        .filter_map(|p| {
+            let name = p.file_name().map(names::display).unwrap_or_else(|| p.display().to_string());
+            trash.delete_refusal(p).map(|why| (name, why))
+        })
+        .collect();
+    let (title, mut body) = match refused.as_slice() {
+        [] => return Sheet::Confirm { window, what: Confirm::Delete(OrdinaryPaths(paths)) },
+        [(name, why)] => (format!("“{name}” couldn't be deleted."), format!("{why}.")),
+        many => {
+            let lines: Vec<String> = many.iter().take(6).map(|(name, why)| format!("“{name}”: {why}")).collect();
+            (format!("{} items couldn't be deleted.", many.len()), lines.join("\n"))
+        }
+    };
+    if paths.len() > refused.len() {
+        body.push_str("\nNothing was deleted.");
+    }
+    Sheet::Message { title, body }
 }
 
 #[cfg(test)]

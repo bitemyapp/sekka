@@ -3,11 +3,13 @@
 
 mod common;
 
+use std::os::unix::ffi::OsStrExt;
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
 use aizome_shiori::engine::{Engine, Event, Failure};
 use aizome_shiori::protocol::{DocInfo, Job, OpenError, Reply, Request, Target, TileKey};
+use aizome_shiori::thumbnail::NEEDS_PASSWORD;
 use common::{LinkTo, Page};
 
 fn start(path: std::path::PathBuf, password: Option<&str>) -> (Engine, Receiver<Event>) {
@@ -264,4 +266,33 @@ fn what_isnt_a_number_is_left_out_not_taken_for_a_crash() {
         Event::Failed { job, .. } => panic!("the worker was taken for broken on {job:?}"),
         _ => None,
     });
+}
+
+#[test]
+fn draws_the_first_page_as_a_thumbnail() {
+    let dir = common::scratch("worker-thumbnail");
+    let mut page = Page::letter().text(72.0, 720.0, 48.0, "Turned");
+    page.rotate = 90;
+    // A file name needn't be UTF-8.
+    let input = dir.join(std::ffi::OsStr::from_bytes(b"turned-\xff.pdf"));
+    std::fs::write(&input, common::pdf(&[page], &[])).unwrap();
+    let thumbnail = |input: &std::path::Path, output: &std::path::Path| {
+        let mut run = std::process::Command::new(common::worker());
+        run.args(["--thumbnail", "256"]).arg(input).arg(output).status().unwrap().code()
+    };
+
+    let output = dir.join("turned.png");
+    assert_eq!(thumbnail(&input, &output), Some(0));
+    let file = std::io::BufReader::new(std::fs::File::open(&output).unwrap());
+    let mut png = png::Decoder::new(file).read_info().unwrap();
+    let mut pixels = vec![0; png.output_buffer_size().unwrap()];
+    png.next_frame(&mut pixels).unwrap();
+    // A letter page turned a quarter shows landscape, dark text on white.
+    assert_eq!((png.info().width, png.info().height), (256, 198));
+    assert_eq!(pixels[..4], [255; 4]);
+    assert!(pixels.chunks(4).any(|p| p[0] < 128));
+
+    let output = dir.join("locked.png");
+    assert_eq!(thumbnail(&locked(), &output), Some(NEEDS_PASSWORD));
+    assert!(!output.exists());
 }

@@ -4,6 +4,7 @@
 pub mod actions;
 pub mod app;
 pub mod browser;
+pub mod click_away;
 pub mod clipboard;
 pub mod dnd;
 pub mod dragout;

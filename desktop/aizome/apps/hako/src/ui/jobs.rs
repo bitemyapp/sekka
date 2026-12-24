@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use aizome_kit::{MsgSender, WindowKey};
 
 use crate::fsops::archive::{self, Format};
-use crate::fsops::transfer::{self, Mode};
+use crate::fsops::transfer::{self, Mode, OrdinaryPaths};
 use crate::fsops::trash::{self, Trash};
 use crate::fsops::undo::{self, Record, Step, items_label};
 use crate::fsops::{Asker, Conflict, Control, Env, ErrorChoice, Failure, Progress, Report, Reporter, Resolution};
@@ -19,6 +19,13 @@ use crate::fsops::{Asker, Conflict, Control, Env, ErrorChoice, Failure, Progress
 #[derive(Clone, Debug)]
 pub enum Work {
     Transfer {
+        sources: Vec<PathBuf>,
+        dest: PathBuf,
+        mode: Mode,
+    },
+    /// A transfer from the clipboard: refused whole, before anything is
+    /// touched, if the folder can't take it.
+    Paste {
         sources: Vec<PathBuf>,
         dest: PathBuf,
         mode: Mode,
@@ -36,6 +43,10 @@ pub enum Work {
         entries: Vec<trash::Entry>,
     },
     EmptyTrash,
+    /// Deleting for good what isn't in the Trash.
+    Delete {
+        paths: OrdinaryPaths,
+    },
     Compress {
         items: Vec<PathBuf>,
         archive: PathBuf,
@@ -60,7 +71,7 @@ impl Work {
     /// What it's called while it runs: "Copying 3 items to “Downloads”".
     pub fn title(&self) -> String {
         match self {
-            Work::Transfer { sources, dest, mode } => {
+            Work::Transfer { sources, dest, mode } | Work::Paste { sources, dest, mode } => {
                 let verb = if *mode == Mode::Copy { "Copying" } else { "Moving" };
                 format!("{verb} {} to “{}”", what(sources), dest_name(dest))
             }
@@ -75,6 +86,7 @@ impl Work {
                 if entries.len() == 1 { "1 item".to_owned() } else { format!("{} items", entries.len()) }
             ),
             Work::EmptyTrash => "Emptying the Trash".into(),
+            Work::Delete { paths } => format!("Deleting {} for good", what(&paths.0)),
             Work::Compress { archive, .. } => format!("Compressing into “{}”", dest_name(archive)),
             Work::Extract { archive, .. } => format!("Extracting “{}”", dest_name(archive)),
             Work::Invert { step, redo } => format!("{} {}", if *redo { "Redoing" } else { "Undoing" }, step.label),
@@ -119,6 +131,8 @@ pub struct Done {
 /// Messages from jobs to the program.
 #[derive(Clone, Debug)]
 pub enum JobEvent {
+    /// A paste's folder can take it: a cut is used up from here on.
+    Accepted,
     Progress(Progress),
     Ask(Question),
     Done(Arc<Done>),
@@ -135,6 +149,8 @@ pub struct Job {
     pub sheet: Option<WindowKey>,
     pub answers: mpsc::Sender<Answer>,
     pub started: Instant,
+    /// The clipboard's text, for a paste of a cut not yet accepted.
+    pub cut: Option<String>,
 }
 
 impl Job {
@@ -202,6 +218,15 @@ pub fn start<Msg: Send + 'static>(
             let (tx, wrap) = (tx.clone(), wrap.clone());
             move |e: JobEvent| tx.send(wrap(id, e))
         };
+        if let Work::Paste { sources, dest, .. } = &work {
+            let failed = transfer::refusals(sources, dest);
+            if !failed.is_empty() {
+                let report = Report { failed, ..Report::default() };
+                send(JobEvent::Done(Arc::new(Done { report, step: None, inverted: None, changed: Vec::new() })));
+                return;
+            }
+            send(JobEvent::Accepted);
+        }
         let mut asker = UiAsker { send: &send, answers: arx, conflicts: None, errors: None };
         let mut reporter = Throttle { send: &send, last: None };
         let mut env = Env::new(&c, &mut asker, &mut reporter);
@@ -220,7 +245,7 @@ pub fn run(work: Work, trash: &Trash, env: &mut Env) -> Done {
         v
     };
     match work {
-        Work::Transfer { sources, dest, mode } => {
+        Work::Transfer { sources, dest, mode } | Work::Paste { sources, dest, mode } => {
             let report = transfer::transfer(&sources, &dest, mode, env, Some(trash));
             let mut changed = parents(&sources);
             changed.push(dest.clone());
@@ -266,6 +291,10 @@ pub fn run(work: Work, trash: &Trash, env: &mut Env) -> Done {
             let changed = trash.cans().iter().map(|c| c.files()).collect();
             let report = transfer::empty_trash(trash, env);
             Done { report, step: None, inverted: None, changed }
+        }
+        Work::Delete { paths } => {
+            let report = transfer::delete_for_good(&paths, trash, env);
+            Done { report, step: None, inverted: None, changed: parents(&paths.0) }
         }
         Work::Compress { items, archive: to, format } => {
             let report = archive::compress(&items, &to, format, env);

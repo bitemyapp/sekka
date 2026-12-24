@@ -126,7 +126,9 @@ fn listing_and_thumbnails_take_what_they_take() {
         std::fs::copy(board, &pic).unwrap();
         let cache = hako::model::thumbs::Thumbnails { root: s.0.join("thumbs") };
         let start = Instant::now();
-        assert!(hako::model::thumbs::make(&cache, &pic, "image/png").is_some());
+        assert!(
+            hako::model::thumbs::make(&cache, &hako::model::thumbnailer::Programs::none(), &pic, "image/png").is_ok()
+        );
         eprintln!("hako: thumbnails of a 2880 × 1800 PNG took {:?}", start.elapsed());
     }
 }

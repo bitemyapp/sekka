@@ -25,8 +25,10 @@ use aizome_kit::{Align, Constraints, Icon, Image, Layoutable, Point, Rect, Size,
 
 use super::dnd::{self, Dest, DragEvent, Spot, Spots, Target};
 use super::look;
+use super::settings::IconSizes;
 use crate::model::entry::{Entry, SortKey};
 use crate::model::format;
+use crate::model::thumbs::{self, Maker};
 
 /// How a view lays its items out.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
@@ -100,7 +102,7 @@ pub enum ViewKey {
     Rename,
     /// Escape.
     Escape,
-    /// A click on the view away from the name being edited.
+    /// A press on the view away from the name or the location being edited.
     ClickAway,
 }
 
@@ -116,6 +118,11 @@ pub struct Handlers<Msg> {
     /// Files dropped from another program: where they go, their URIs.
     pub drop: Box<dyn Fn(Dest, Vec<String>) -> Msg>,
     pub sort: Box<dyn Fn(SortKey) -> Msg>,
+    /// A middle click on a folder's row: the folder.
+    pub open_window: Box<dyn Fn(PathBuf) -> Msg>,
+    /// A wheel or pinch over the view asking for icons this many steps
+    /// bigger (negative: smaller).
+    pub icon_step: Box<dyn Fn(i32) -> Msg>,
 }
 
 /// Thumbnails by path, and a count of changes to them.
@@ -129,6 +136,7 @@ pub struct Thumbs {
 pub struct FileView<Msg> {
     common: Common,
     layout: Layout,
+    icon_size: f64,
     spot: u64,
     rows: Rc<Vec<Entry>>,
     selected: Rc<Vec<usize>>,
@@ -145,6 +153,7 @@ pub struct FileView<Msg> {
     sort: (SortKey, bool),
     scroll_to: Option<(usize, u64)>,
     rename: Option<(usize, Element<Msg>)>,
+    click_away: bool,
     spots: Spots,
     handlers: Rc<Handlers<Msg>>,
     now: i64,
@@ -171,6 +180,7 @@ pub fn file_view<Msg>(
     FileView {
         common: Common::default(),
         layout,
+        icon_size: IconSizes::default().of(layout),
         spot,
         rows,
         selected: Rc::new(Vec::new()),
@@ -183,6 +193,7 @@ pub fn file_view<Msg>(
         sort: (SortKey::Name, true),
         scroll_to: None,
         rename: None,
+        click_away: false,
         spots,
         handlers,
         now: format::now(),
@@ -196,6 +207,12 @@ pub fn file_view<Msg>(
 impl<Msg> FileView<Msg> {
     pub fn selected(mut self, rows: Rc<Vec<usize>>) -> Self {
         self.selected = rows;
+        self
+    }
+
+    /// How big the icons are, in points; rows and cells grow with them.
+    pub fn icon_size(mut self, size: f64) -> Self {
+        self.icon_size = size;
         self
     }
 
@@ -257,6 +274,13 @@ impl<Msg> FileView<Msg> {
         self.rename = Some((row, field));
         self
     }
+
+    /// A field outside the view is being edited, so a press on the view
+    /// is a click away from it.
+    pub fn click_away(mut self, on: bool) -> Self {
+        self.click_away = on;
+        self
+    }
 }
 
 impl<Msg: Clone + Send + 'static> From<FileView<Msg>> for Element<Msg> {
@@ -278,10 +302,34 @@ struct ViewWidget<Msg> {
     rename_row: Option<usize>,
 }
 
-const ICON: f64 = 16.0;
-const CELL_W: f64 = 112.0;
-const CELL_H: f64 = 112.0;
-const BIG_ICON: f64 = 60.0;
+/// What a view draws at, all following from its icon size.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Sizes {
+    icon: f64,
+    /// A grid cell's height, and its least width.
+    cell: f64,
+    /// A row's height.
+    row: f64,
+}
+
+impl Sizes {
+    fn new(icon: f64, t: &aizome_kit::Theme) -> Sizes {
+        Sizes { icon, cell: icon + 52.0, row: t.metrics.row.max(icon + 8.0) }
+    }
+
+    /// From one line of items to the next.
+    fn pitch(self, layout: Layout) -> f64 {
+        if layout == Layout::Icons { self.cell } else { self.row }
+    }
+
+    /// How many items a line holds in a view `width` wide.
+    fn per_line(self, layout: Layout, width: f64) -> usize {
+        if layout == Layout::Icons { ((width / self.cell).floor() as usize).max(1) } else { 1 }
+    }
+}
+
+/// How much a pinch scales by for one step of icon size.
+const PINCH_STEP: f64 = 1.25;
 const PAD: f64 = 8.0;
 const LINGER: Duration = Duration::from_millis(900);
 
@@ -304,6 +352,12 @@ struct ViewState {
     bar_until: Option<Instant>,
     /// The scroll bar's thumb being dragged, and where it was taken.
     thumb: Option<f64>,
+    /// The layout, sizes and items per line last laid out, to keep the
+    /// same items in view when the icon size changes.
+    shape: Option<(Layout, Sizes, usize)>,
+    /// Wheel and pinch movement toward the next step of icon size, in
+    /// steps.
+    resizing: f64,
 }
 
 #[derive(Clone, Debug)]
@@ -320,8 +374,8 @@ impl<Msg: Clone + Send + 'static> ViewWidget<Msg> {
         cx.emit(&MsgFn::new(msg));
     }
 
-    fn row_h(&self, t: &aizome_kit::Theme) -> f64 {
-        t.metrics.row
+    fn sizes(&self, t: &aizome_kit::Theme) -> Sizes {
+        Sizes::new(self.v.icon_size, t)
     }
 
     fn header(&self, t: &aizome_kit::Theme) -> f64 {
@@ -332,27 +386,24 @@ impl<Msg: Clone + Send + 'static> ViewWidget<Msg> {
         self.v.rows.len()
     }
 
-    fn grid_cols(&self) -> usize {
-        ((self.v.size.width / CELL_W).floor() as usize).max(1)
-    }
-
-    fn cell_w(&self) -> f64 {
-        (self.v.size.width / self.grid_cols() as f64).floor()
+    fn per_line(&self, t: &aizome_kit::Theme) -> usize {
+        self.sizes(t).per_line(self.v.layout, self.v.size.width)
     }
 
     /// Row `i`'s rectangle, in the view's coordinates, scrolled by `off`.
     fn row_rect(&self, i: usize, off: f64, t: &aizome_kit::Theme) -> Rect {
         match self.v.layout {
             Layout::Icons => {
-                let cols = self.grid_cols();
-                let cw = self.cell_w();
+                let cell = self.sizes(t).cell;
+                let cols = self.per_line(t);
+                let cw = (self.v.size.width / cols as f64).floor();
                 let (r, c) = (i / cols, i % cols);
                 let x = c as f64 * cw;
-                let y = r as f64 * CELL_H - off;
-                Rect::new(x, y, x + cw, y + CELL_H)
+                let y = r as f64 * cell - off;
+                Rect::new(x, y, x + cw, y + cell)
             }
             _ => {
-                let rh = self.row_h(t);
+                let rh = self.sizes(t).row;
                 let y = self.header(t) + i as f64 * rh - off;
                 Rect::new(0.0, y, self.v.size.width, y + rh)
             }
@@ -361,8 +412,8 @@ impl<Msg: Clone + Send + 'static> ViewWidget<Msg> {
 
     fn content_height(&self, t: &aizome_kit::Theme) -> f64 {
         match self.v.layout {
-            Layout::Icons => (self.n().div_ceil(self.grid_cols())) as f64 * CELL_H + 8.0,
-            _ => self.n() as f64 * self.row_h(t),
+            Layout::Icons => (self.n().div_ceil(self.per_line(t))) as f64 * self.sizes(t).cell + 8.0,
+            _ => self.n() as f64 * self.sizes(t).row,
         }
     }
 
@@ -374,18 +425,19 @@ impl<Msg: Clone + Send + 'static> ViewWidget<Msg> {
         if p.y < self.header(t) || p.x < 0.0 || p.x >= self.v.size.width {
             return None;
         }
+        let sizes = self.sizes(t);
         let i = match self.v.layout {
             Layout::Icons => {
-                let cols = self.grid_cols();
-                let c = (p.x / self.cell_w()).floor() as usize;
-                let r = ((p.y + off) / CELL_H).floor();
+                let cols = self.per_line(t);
+                let c = (p.x / (self.v.size.width / cols as f64).floor()).floor() as usize;
+                let r = ((p.y + off) / sizes.cell).floor();
                 if r < 0.0 || c >= cols {
                     return None;
                 }
                 r as usize * cols + c
             }
             _ => {
-                let r = ((p.y - self.header(t) + off) / self.row_h(t)).floor();
+                let r = ((p.y - self.header(t) + off) / sizes.row).floor();
                 if r < 0.0 {
                     return None;
                 }
@@ -408,6 +460,24 @@ impl<Msg: Clone + Send + 'static> ViewWidget<Msg> {
     fn clamp(&self, st: &mut ViewState, t: &aizome_kit::Theme) {
         let max = (self.content_height(t) - self.viewport_h(t)).max(0.0);
         st.offset = st.offset.clamp(0.0, max).round();
+    }
+
+    /// Gather a wheel's or a pinch's movement, and ask for each whole step
+    /// of icon size it comes to.
+    fn resize_icons(&self, cx: &mut EventCx, steps: f64) {
+        if steps == 0.0 || !steps.is_finite() {
+            return;
+        }
+        let st = cx.state::<ViewState>();
+        if st.resizing * steps < 0.0 {
+            st.resizing = 0.0;
+        }
+        st.resizing += steps;
+        let whole = st.resizing.trunc();
+        if whole != 0.0 {
+            st.resizing -= whole;
+            self.emit(cx, (self.v.handlers.icon_step)(whole as i32));
+        }
     }
 
     /// Scroll so row `i` shows.
@@ -496,10 +566,8 @@ impl<Msg: Clone + Send + 'static> ViewWidget<Msg> {
         let n = self.n();
         let cur = cx.state::<ViewState>().cursor.filter(|c| *c < n).or(self.v.selected.last().copied());
         let shift = m.shift();
-        let cols = if self.v.layout == Layout::Icons { self.grid_cols() } else { 1 };
-        let page = ((self.viewport_h(&t) / if self.v.layout == Layout::Icons { CELL_H } else { self.row_h(&t) }).floor()
-            as usize)
-            .max(1) * cols;
+        let cols = self.per_line(&t);
+        let page = ((self.viewport_h(&t) / self.sizes(&t).pitch(self.v.layout)).floor() as usize).max(1) * cols;
         let named = |key: NamedKey| k.key == Key::Named(key);
         if named(NamedKey::ArrowDown) {
             self.move_to(cx, cur.map_or(0, |c| (c + cols).min(n.saturating_sub(1))), shift);
@@ -600,7 +668,18 @@ impl<Msg: Clone + Send + 'static> Widget for ViewWidget<Msg> {
         let content = self.content_height(&t);
         let viewport = Size::new(size.width, self.viewport_h(&t));
         let scroll_to = self.v.scroll_to;
+        let (layout, sizes, per_line) = (self.v.layout, self.sizes(&t), self.per_line(&t));
         let st = cx.state::<ViewState>();
+        // A new icon size: the first item in view stays there, as far
+        // scrolled past as it was.
+        if let Some((was_layout, was, was_per_line)) = st.shape.replace((layout, sizes, per_line))
+            && was_layout == layout
+            && was != sizes
+        {
+            let lines = st.offset / was.pitch(layout);
+            let first = lines.floor() as usize * was_per_line;
+            st.offset = ((first / per_line) as f64 + lines.fract()) * sizes.pitch(layout);
+        }
         st.content = content;
         st.viewport = viewport;
         if let Some((row, generation)) = scroll_to
@@ -625,18 +704,22 @@ impl<Msg: Clone + Send + 'static> Widget for ViewWidget<Msg> {
             && cx.child_count() > 0
         {
             let r = self.row_rect(row, off, &t);
+            // Past the icon; in a row taller than usual, the field keeps its
+            // height and sits in the middle.
+            let x = PAD + sizes.icon + PAD - 4.0;
+            let y = r.y0 + ((r.height() - t.metrics.row) / 2.0).round();
             let field = match self.v.layout {
                 Layout::Icons => Rect::new(
                     r.x0 + 4.0,
-                    r.y0 + 8.0 + BIG_ICON + 4.0,
+                    r.y0 + 8.0 + sizes.icon + 4.0,
                     r.x1 - 4.0,
-                    r.y0 + 8.0 + BIG_ICON + 4.0 + t.metrics.control,
+                    r.y0 + 8.0 + sizes.icon + 4.0 + t.metrics.control,
                 ),
                 Layout::List => {
                     let w = self.name_width();
-                    Rect::new(PAD + ICON + PAD - 4.0, r.y0, PAD + w, r.y1)
+                    Rect::new(x, y, PAD + w, y + t.metrics.row)
                 }
-                Layout::Column => Rect::new(PAD + ICON + PAD - 4.0, r.y0, size.width - PAD, r.y1),
+                Layout::Column => Rect::new(x, y, size.width - PAD, y + t.metrics.row),
             };
             cx.layout_child(0, Constraints::tight(field.size()));
             cx.place_child(0, field.origin());
@@ -660,7 +743,7 @@ impl<Msg: Clone + Send + 'static> Widget for ViewWidget<Msg> {
                 layout: self.v.layout,
                 size: self.v.size,
                 header: self.header(t),
-                row_h: self.row_h(t),
+                sizes: self.sizes(t),
                 n: rows.len(),
             };
             let resolve_fn: dnd::Resolve = Rc::new(move |p: Point| {
@@ -692,22 +775,9 @@ impl<Msg: Clone + Send + 'static> Widget for ViewWidget<Msg> {
         cx.canvas.save();
         cx.canvas.clip_rect(body);
 
-        let (first, last) = match self.v.layout {
-            Layout::Icons => {
-                let cols = self.grid_cols();
-                (
-                    ((off / CELL_H).floor().max(0.0) as usize) * cols,
-                    ((((off + body.height()) / CELL_H).ceil().max(0.0) as usize) * cols).min(self.n()),
-                )
-            }
-            _ => {
-                let rh = self.row_h(t);
-                (
-                    (off / rh).floor().max(0.0) as usize,
-                    (((off + body.height()) / rh).ceil().max(0.0) as usize).min(self.n()),
-                )
-            }
-        };
+        let (pitch, per_line) = (self.sizes(t).pitch(self.v.layout), self.per_line(t));
+        let first = ((off / pitch).floor().max(0.0) as usize) * per_line;
+        let last = ((((off + body.height()) / pitch).ceil().max(0.0) as usize) * per_line).min(self.n());
         for i in first.min(last)..last {
             let r = self.row_rect(i, off, t);
             if !cx.canvas.needs(r) {
@@ -756,7 +826,7 @@ impl<Msg: Clone + Send + 'static> Widget for ViewWidget<Msg> {
         h.add(&(Rc::as_ptr(&self.v.rows) as usize, self.v.rows.len(), self.v.layout, self.v.spot));
         h.add(&*self.v.selected).add(&self.v.lit).add(&*self.v.faded).add(&self.v.thumbs.generation);
         h.add(&self.v.message).add(&self.v.sort).add(&self.v.details).add(&self.rename_row).add(&self.v.dest);
-        h.add(&(self.v.now / 60));
+        h.add(&(self.v.now / 60)).add(&self.v.icon_size.to_bits());
     }
 
     fn clips(&self) -> bool {
@@ -791,6 +861,13 @@ impl<Msg: Clone + Send + 'static> Widget for ViewWidget<Msg> {
                 Status::Ignored
             }
             Event::Scroll { delta, mods, .. } => {
+                // With ❖ or ⌃ the wheel sizes the icons (up: bigger). It is
+                // taken whole, so that sideways jitter and the ends of the
+                // range don't move the columns.
+                if mods.super_key() || mods.control() {
+                    self.resize_icons(cx, -delta.y / aizome_kit::LINE);
+                    return Status::Handled;
+                }
                 if mods.shift() || delta.y == 0.0 {
                     return Status::Ignored;
                 }
@@ -802,6 +879,10 @@ impl<Msg: Clone + Send + 'static> Widget for ViewWidget<Msg> {
                     return Status::Ignored;
                 }
                 self.scrolled(cx);
+                Status::Handled
+            }
+            Event::Pinch { scale, .. } => {
+                self.resize_icons(cx, scale.ln() / PINCH_STEP.ln());
                 Status::Handled
             }
             Event::Key(k) if k.pressed => self.key(cx, k),
@@ -826,18 +907,30 @@ impl<Msg: Clone + Send + 'static> Widget for ViewWidget<Msg> {
                     self.drag_thumb(cx, *pos, &t);
                     return Status::Handled;
                 }
+                let row = self.hit(*pos, off, &t);
+                // Before anything a click does here: this window stays as
+                // it is.
+                if *button == PointerButton::Middle
+                    && let Some(e) = row.and_then(|i| self.v.rows.get(i))
+                    && e.is_folder()
+                    && e.trashed.is_none()
+                {
+                    self.emit(cx, (self.v.handlers.open_window)(e.path.clone()));
+                    return Status::Handled;
+                }
+                if self.rename_row.is_some() || self.v.click_away {
+                    // A click away from the field ends the editing.
+                    self.emit(cx, (self.v.handlers.key)(ViewKey::ClickAway));
+                }
                 if self.v.layout == Layout::List && pos.y < self.header(&t) {
-                    if let Some(key) = self.detail_at(pos.x).and_then(Detail::sort_key) {
+                    if *button == PointerButton::Left
+                        && let Some(key) = self.detail_at(pos.x).and_then(Detail::sort_key)
+                    {
                         self.emit(cx, (self.v.handlers.sort)(key));
                     }
                     return Status::Handled;
                 }
-                if self.rename_row.is_some() {
-                    // A click away from the field ends the renaming.
-                    self.emit(cx, (self.v.handlers.key)(ViewKey::ClickAway));
-                }
                 cx.request_focus();
-                let row = self.hit(*pos, off, &t);
                 match button {
                     PointerButton::Left => {
                         let Some(i) = row else {
@@ -1029,7 +1122,7 @@ struct Geometry {
     layout: Layout,
     size: Size,
     header: f64,
-    row_h: f64,
+    sizes: Sizes,
     n: usize,
 }
 
@@ -1040,17 +1133,17 @@ impl Geometry {
         }
         let i = match self.layout {
             Layout::Icons => {
-                let cols = ((self.size.width / CELL_W).floor() as usize).max(1);
+                let cols = self.sizes.per_line(self.layout, self.size.width);
                 let cw = (self.size.width / cols as f64).floor();
                 let c = (p.x / cw).floor() as usize;
-                let r = ((p.y + off) / CELL_H).floor();
+                let r = ((p.y + off) / self.sizes.cell).floor();
                 if c >= cols || r < 0.0 {
                     return None;
                 }
                 r as usize * cols + c
             }
             _ => {
-                let r = ((p.y - self.header + off) / self.row_h).floor();
+                let r = ((p.y - self.header + off) / self.sizes.row).floor();
                 if r < 0.0 {
                     return None;
                 }
@@ -1122,7 +1215,7 @@ impl<Msg: Clone + Send + 'static> ViewWidget<Msg> {
                     right -= 14.0;
                 }
             }
-            let left = if *d == Detail::Name { left + ICON + PAD } else { left };
+            let left = if *d == Detail::Name { left + self.sizes(t).icon + PAD } else { left };
             cx.draw_text_in(
                 d.title(),
                 &TextSpec { color: fg, ..base.clone() },
@@ -1155,23 +1248,20 @@ impl<Msg: Clone + Send + 'static> ViewWidget<Msg> {
         };
         let thumb = self.v.thumbs.images.get(&e.path);
         let body = TextSpec::new(FontSpec::ui(t.metrics.body), text_color);
+        let size = self.sizes(t).icon;
         match self.v.layout {
             Layout::Icons => {
                 let cell = r.inset(-4.0);
-                let icon_rect = Rect::new(cell.x0 + (cell.width() - BIG_ICON) / 2.0, cell.y0 + 4.0, 0.0, 0.0);
-                let icon_rect = Rect::new(
-                    icon_rect.x0.round(),
-                    icon_rect.y0,
-                    icon_rect.x0.round() + BIG_ICON,
-                    icon_rect.y0 + BIG_ICON,
-                );
+                let icon_rect = Rect::new(cell.x0 + (cell.width() - size) / 2.0, cell.y0 + 4.0, 0.0, 0.0);
+                let icon_rect =
+                    Rect::new(icon_rect.x0.round(), icon_rect.y0, icon_rect.x0.round() + size, icon_rect.y0 + size);
                 if selected {
                     let fill = if active { t.selection() } else { t.line2() };
                     cx.canvas.fill_rect(icon_rect.inflate(4.0, 4.0), fill.with_alpha(if active { 0.35 } else { 0.6 }));
                 }
                 match thumb {
-                    Some(img) => draw_fit(cx, img, icon_rect, faded),
-                    None => icon.draw(cx.canvas, icon_rect.origin(), BIG_ICON, icon_color),
+                    Some(img) => draw_picture(cx, e, img, icon_rect, faded),
+                    None => icon.draw(cx.canvas, icon_rect.origin(), size, icon_color),
                 }
                 if e.is_link() {
                     link_badge(cx, Point::new(icon_rect.x0, icon_rect.y1 - 14.0), 14.0);
@@ -1204,11 +1294,11 @@ impl<Msg: Clone + Send + 'static> ViewWidget<Msg> {
                 if selected {
                     cx.canvas.fill_rect(r, if active { t.selection() } else { t.line2() });
                 }
-                let ir = Rect::new(r.x0 + PAD, r.y0 + ((r.height() - ICON) / 2.0).round(), r.x0 + PAD + ICON, 0.0);
-                let ir = Rect::new(ir.x0, ir.y0, ir.x1, ir.y0 + ICON);
+                let ir = Rect::new(r.x0 + PAD, r.y0 + ((r.height() - size) / 2.0).round(), r.x0 + PAD + size, 0.0);
+                let ir = Rect::new(ir.x0, ir.y0, ir.x1, ir.y0 + size);
                 match thumb {
-                    Some(img) => draw_fit(cx, img, ir, faded),
-                    None => icon.draw(cx.canvas, ir.origin(), ICON, icon_color),
+                    Some(img) => draw_picture(cx, e, img, ir, faded),
+                    None => icon.draw(cx.canvas, ir.origin(), size, icon_color),
                 }
                 if e.is_link() {
                     link_badge(cx, Point::new(ir.x0 - 2.0, ir.y1 - 7.0), 9.0);
@@ -1307,6 +1397,18 @@ fn local_offset(secs: i64) -> i64 {
     }
 }
 
+/// A file's picture in its icon's square `r`, with a play badge on a video.
+fn draw_picture(cx: &mut PaintCx, e: &Entry, img: &Image, r: Rect, faded: bool) {
+    draw_fit(cx, img, r, faded);
+    // Smaller than this, the badge would hide the picture. In the middle,
+    // it's clear of the link badge at every size.
+    if r.width() >= 48.0 && thumbs::maker(&e.mime) == Some(Maker::Video) {
+        let size = (r.width() / 4.0).clamp(16.0, 32.0).round();
+        let c = r.center();
+        play_badge(cx, Point::new((c.x - size / 2.0).round(), (c.y - size / 2.0).round()), size);
+    }
+}
+
 /// An image fitted into `r`, centred, keeping its shape.
 fn draw_fit(cx: &mut PaintCx, img: &Image, r: Rect, faded: bool) {
     let s = img.size();
@@ -1320,6 +1422,16 @@ fn draw_fit(cx: &mut PaintCx, img: &Image, r: Rect, faded: bool) {
     let opts = aizome_kit::sidestep_ui::ImageOptions { alpha: if faded { 0.5 } else { 1.0 }, ..Default::default() };
     cx.canvas.draw_image_with(img, None, dst, opts);
     aizome_kit::draw::border(cx.canvas, dst.inflate(1.0, 1.0), cx.theme().line(), 1.0);
+}
+
+/// The little triangle on a video's picture.
+fn play_badge(cx: &mut PaintCx, at: Point, size: f64) {
+    let t = cx.theme();
+    let r = Rect::new(at.x, at.y, at.x + size, at.y + size);
+    cx.canvas.fill_rect(r, t.surface());
+    aizome_kit::draw::border(cx.canvas, r, t.line2(), 1.0);
+    let inset = (size / 8.0).round();
+    Icon::Play.draw(cx.canvas, Point::new(at.x + inset, at.y + inset), size - 2.0 * inset, t.text2());
 }
 
 /// The little arrow on a link's icon.

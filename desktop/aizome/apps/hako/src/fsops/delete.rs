@@ -1,5 +1,6 @@
-//! Removing trees: what emptying the Trash, deleting from it, a move's
-//! sources once they've arrived, and abandoned partial copies come to.
+//! Removing trees: what emptying the Trash, deleting from it or for good,
+//! a move's sources once they've arrived, and abandoned partial copies
+//! come to.
 //!
 //! The walk never follows links (a link is removed, not what it points
 //! to), stays on the filesystem it starts on, and makes folders of its

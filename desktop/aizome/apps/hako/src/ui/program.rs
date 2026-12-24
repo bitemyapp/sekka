@@ -11,7 +11,10 @@ use super::app::{Confirm, Hako, Msg, Sheet};
 use super::browser::Loc;
 use super::fileview::Layout;
 use super::jobs::{Answer, Work};
+use super::menus::place_menu;
+use super::settings::IconSizes;
 use crate::fsops::ErrorChoice;
+use crate::model::bookmarks;
 use crate::model::entry::{Entry, SortKey};
 use crate::model::uri;
 
@@ -35,6 +38,8 @@ impl Program for Hako {
             self.start_services(cx);
         }
         self.trash_changed();
+        self.read_bookmarks(cx);
+        self.read_templates(cx);
         if let Some(listener) = self.instance.take() {
             super::instance::serve(listener, cx.stream(), Msg::Requests);
         }
@@ -154,6 +159,12 @@ impl Program for Hako {
                 if self.reloads.get(&p) == Some(&g) {
                     self.reloads.remove(&p);
                     self.reload_dir(cx, &p);
+                    if self.bookmarks_watch.as_ref() == Some(&p) {
+                        self.read_bookmarks(cx);
+                    }
+                    if self.templates_watch.as_ref() == Some(&p) {
+                        self.read_templates(cx);
+                    }
                 }
             }
             Msg::Select(w, col, rows) => self.on_select(cx, w, col, rows),
@@ -234,15 +245,32 @@ impl Program for Hako {
             Msg::ColumnWidth(wd) => {
                 self.settings.column_width = wd;
             }
+            // Kept as the column width is: saved with the next save.
+            Msg::IconStep(w, by) => {
+                if let Some(layout) = self.shown_layout(self.owner(w)) {
+                    let size = self.settings.icon_size.stepped(layout, by);
+                    self.settings.icon_size.set(layout, size);
+                }
+            }
+            Msg::DefaultIconSize(w) => {
+                if let Some(layout) = self.shown_layout(self.owner(w)) {
+                    let size = IconSizes::default().of(layout);
+                    self.settings.icon_size.set(layout, size);
+                }
+            }
             Msg::SidebarWidth(wd) => {
                 self.settings.sidebar = wd;
             }
-            Msg::EditPath(w) => {
+            Msg::EditPath(w, path) => {
                 let w = self.owner(w);
                 if let Some(b) = self.windows.get_mut(&w) {
-                    // The folder shown and a slash, the caret after them
-                    // (the field's doing): what's typed goes on below it.
-                    let text = match b.location() {
+                    b.path_select_all = path.is_some();
+                    // A path asked for is there to be copied or replaced, so
+                    // it comes as it is. Otherwise the folder shown and a
+                    // slash, the caret after them (the field's doing): what's
+                    // typed goes on below it.
+                    let text = match path.map(Loc::Folder).as_ref().or(b.location()) {
+                        Some(Loc::Folder(p)) if b.path_select_all => p.display().to_string(),
                         Some(Loc::Folder(p)) => {
                             let mut text = p.display().to_string();
                             if !text.ends_with('/') {
@@ -361,6 +389,19 @@ impl Program for Hako {
                 let w = self.owner(w);
                 self.new_folder(cx, w);
             }
+            Msg::NewDocument(w, template) => {
+                let w = self.owner(w);
+                self.new_document(cx, w, template);
+            }
+            Msg::DocumentMade(w, dir, Ok(path)) => self.made(cx, w, &dir, path, "New Document"),
+            Msg::DocumentMade(w, _, Err(why)) => {
+                // The window may have closed while the template was copied.
+                if self.windows.contains_key(&w) {
+                    let title = "The document couldn't be made.".into();
+                    self.open_sheet(cx, w, Sheet::Message { title, body: why });
+                }
+            }
+            Msg::Templates(listed) => self.show_templates(cx, &listed),
             Msg::Duplicate(w) => {
                 let w = self.owner(w);
                 let sources = self.selection_of(w);
@@ -392,6 +433,15 @@ impl Program for Hako {
                     self.open_sheet(cx, w, Sheet::Confirm { window: w, what: Confirm::Erase(entries) });
                 }
             }
+            Msg::AskDelete(w) => {
+                let w = self.owner(w);
+                self.ask_delete(cx, w);
+            }
+            Msg::DeleteChecked(w, sheet) => {
+                if self.windows.contains_key(&w) {
+                    self.open_sheet(cx, w, *sheet);
+                }
+            }
             Msg::AskEmptyTrash(w) => {
                 let w = self.owner(w);
                 if !self.trash_is_empty() {
@@ -403,6 +453,7 @@ impl Program for Hako {
                     cx.close_window(sheet);
                     let work = match what {
                         Confirm::Erase(entries) => Work::Erase { entries },
+                        Confirm::Delete(paths) => Work::Delete { paths },
                         Confirm::EmptyTrash => Work::EmptyTrash,
                     };
                     self.start_job(cx, window, work);
@@ -433,13 +484,20 @@ impl Program for Hako {
                 let w = self.owner(w);
                 self.copy(cx, w, false);
             }
+            Msg::PathDismiss(w) => self.dismiss_path(w),
             Msg::Cut(w) => {
                 let w = self.owner(w);
                 self.copy(cx, w, true);
             }
             Msg::Paste(w, force_move) => {
                 let w = self.owner(w);
-                self.paste(cx, w, force_move);
+                if let Some(dest) = self.focused_folder(w) {
+                    self.paste(cx, w, dest, force_move);
+                }
+            }
+            Msg::PasteInto(w, dest) => {
+                let w = self.owner(w);
+                self.paste(cx, w, dest, false);
             }
             Msg::CopyPath(w) => {
                 let w = self.owner(w);
@@ -449,6 +507,7 @@ impl Program for Hako {
                     cx.set_clipboard_text(&uri::plain_paths(&ps));
                 }
             }
+            Msg::CopyPathOf(p) => cx.set_clipboard_text(&uri::plain_paths(&[p])),
             Msg::SelectAll(w) => {
                 let w = self.owner(w);
                 let g = self.next_gen();
@@ -485,6 +544,34 @@ impl Program for Hako {
                 if let (Some(dir), Some(name)) = (p.parent(), p.file_name()) {
                     let loc = Loc::Folder(dir.to_path_buf());
                     self.go(cx, w, loc, Some(name.to_os_string()), true);
+                }
+            }
+            Msg::OpenTerminal(w, dir) => {
+                let w = self.owner(w);
+                self.open_terminal(cx, w, dir);
+            }
+            Msg::OpenInNewWindow(loc) => {
+                let w = self.open_window(cx, loc, None);
+                cx.activate(w);
+            }
+            Msg::PlaceMenu(w, row, at) => {
+                // A right click goes through what closes the location field.
+                self.dismiss_path(w);
+                let menu = place_menu(self, w, &row);
+                cx.show_context_menu(w, at, menu);
+            }
+            Msg::MountInNewWindow(block) => {
+                let w = self.open_window(cx, Loc::Folder(self.opts.home.clone()), None);
+                cx.activate(w);
+                self.mount(cx, block, w);
+            }
+            Msg::AddPlace(w, folder) => self.change_bookmarks(cx, w, folder, bookmarks::add),
+            Msg::RemovePlace(w, folder) => self.change_bookmarks(cx, w, folder, bookmarks::remove),
+            Msg::Bookmarks(listed) => self.show_bookmarks(cx, &listed),
+            Msg::BookmarksNotSaved(w, why) => {
+                if self.windows.contains_key(&w) {
+                    let title = "Places couldn't be changed.".into();
+                    self.open_sheet(cx, w, Sheet::Message { title, body: why });
                 }
             }
             Msg::GetInfo(w) => {
@@ -532,25 +619,39 @@ impl Program for Hako {
                 self.sheets.remove(&s);
                 cx.close_window(s);
             }
-            Msg::Thumb(p, img) => {
-                self.thumb_done();
-                if let Some(img) = img {
+            Msg::Thumb(p, version, img) => {
+                self.thumb_running.remove(&p);
+                // A picture of the file as it was doesn't stand for it now.
+                if let Some(img) = img
+                    && self.thumb_asked.get(&p) == Some(&version)
+                {
                     let t = thumbs_mut(&mut self.thumbs);
                     t.images.insert(p, img);
                     t.generation += 1;
                 }
                 self.run_thumbs_again(cx);
             }
-            Msg::Preview(p, pv) => {
-                // A preview for the column doesn't replace one for Quick Look.
-                if !self.previews.get(&p).is_some_and(|old| old.full && !pv.full) {
-                    self.previews.insert(p, pv);
-                }
+            Msg::ThumbSettled(p, mime, version) => self.thumb_settled(cx, p, mime, version),
+            Msg::QuickLookSettled(p, version) => {
+                self.quick_look_settling.remove(&(p, version));
+                self.draw_quick_looks(cx);
             }
+            Msg::QuickLookDrawn(p, version, img) => self.quick_look_drawn(cx, p, version, img),
+            Msg::Preview(p, pv) => self.preview_read(cx, p, pv),
             Msg::FolderSize(p, n, b) => {
                 self.sizes.insert(p, (n, b));
             }
             Msg::Apps(index) => self.apps = Some(index),
+            Msg::TerminalStarted(w, index, started) => {
+                self.apps = index.or(self.apps.take());
+                if let Err(e) = started {
+                    log::warn!("terminal: {e}");
+                    if self.windows.contains_key(&w) {
+                        let title = "The terminal couldn't be opened.".into();
+                        self.open_sheet(cx, w, Sheet::Message { title, body: e });
+                    }
+                }
+            }
             Msg::Desks(desks) => {
                 self.desk = desks.into_iter().find(|d| d.current);
             }
@@ -634,7 +735,7 @@ impl Program for Hako {
 
 /// The thumbnails to change: taken out if no view holds them, else
 /// copied.
-fn thumbs_mut(this: &mut Rc<super::fileview::Thumbs>) -> &mut super::fileview::Thumbs {
+pub(super) fn thumbs_mut(this: &mut Rc<super::fileview::Thumbs>) -> &mut super::fileview::Thumbs {
     if Rc::get_mut(this).is_none() {
         let copy = super::fileview::Thumbs { images: this.images.clone(), generation: this.generation };
         *this = Rc::new(copy);

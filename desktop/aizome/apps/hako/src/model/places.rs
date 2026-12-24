@@ -52,9 +52,7 @@ pub fn user_dirs(home: &Path) -> HashMap<&'static str, PathBuf> {
         ("TEMPLATES", "Templates"),
         ("PUBLICSHARE", "Public"),
     ];
-    let file = crate::xdg_dir("XDG_CONFIG_HOME", ".config").join("user-dirs.dirs");
-    let text = std::fs::read_to_string(file).unwrap_or_default();
-    let parsed = parse_user_dirs(&text, home);
+    let parsed = parse_user_dirs(&user_dirs_text(), home);
     for (key, name) in defaults {
         let p = parsed.get(key).cloned().unwrap_or_else(|| home.join(name));
         out.insert(key, p);
@@ -62,30 +60,45 @@ pub fn user_dirs(home: &Path) -> HashMap<&'static str, PathBuf> {
     out
 }
 
+fn user_dirs_text() -> String {
+    let file = crate::xdg_dir("XDG_CONFIG_HOME", ".config").join("user-dirs.dirs");
+    std::fs::read_to_string(file).unwrap_or_default()
+}
+
+/// The folder of files that new documents are copied from. None if the
+/// person has turned it off by naming the home folder: [`user_dirs`] would
+/// answer with the usual name.
+pub fn templates_dir(home: &Path) -> Option<PathBuf> {
+    let text = user_dirs_text();
+    let set = user_dir_lines(&text, home).filter(|(key, _)| *key == "TEMPLATES").last();
+    let dir = set.map_or_else(|| home.join("Templates"), |(_, dir)| dir);
+    Some(dir).filter(|d| d != home)
+}
+
 /// `XDG_<KEY>_DIR="…"` lines, with `$HOME` expanded. A folder set to the
 /// home folder itself means "none" and is left out.
 pub fn parse_user_dirs(text: &str, home: &Path) -> HashMap<String, PathBuf> {
-    let mut out = HashMap::new();
-    for line in text.lines() {
+    user_dir_lines(text, home).filter(|(_, p)| p != home).map(|(key, p)| (key.to_owned(), p)).collect()
+}
+
+fn user_dir_lines<'a>(text: &'a str, home: &'a Path) -> impl Iterator<Item = (&'a str, PathBuf)> {
+    text.lines().filter_map(move |line| {
         let line = line.trim();
         if line.starts_with('#') {
-            continue;
+            return None;
         }
-        let Some((k, v)) = line.split_once('=') else { continue };
-        let Some(key) = k.trim().strip_prefix("XDG_").and_then(|k| k.strip_suffix("_DIR")) else { continue };
+        let (k, v) = line.split_once('=')?;
+        let key = k.trim().strip_prefix("XDG_")?.strip_suffix("_DIR")?;
         let v = v.trim().trim_matches('"');
         let p = if let Some(rest) = v.strip_prefix("$HOME") {
             home.join(rest.trim_start_matches('/'))
         } else if v.starts_with('/') {
             PathBuf::from(v)
         } else {
-            continue;
+            return None;
         };
-        if p != home {
-            out.insert(key.to_owned(), p);
-        }
-    }
-    out
+        Some((key, p))
+    })
 }
 
 /// The person's places that are there: Home, then Desktop, Documents,

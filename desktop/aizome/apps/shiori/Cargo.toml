@@ -23,6 +23,8 @@ serde_json.workspace = true
 log.workspace = true
 env_logger.workspace = true
 libc = "0.2"
+# The first page as a picture (thumbnail.rs).
+png = "0.18"
 # fontconfig, asked for fonts documents name but don't carry (fonts.rs).
 libloading.workspace = true
 # hayro (Apache-2.0 OR MIT), a PDF renderer in Rust, from bitemyapp's fork

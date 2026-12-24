@@ -4,6 +4,7 @@
 
 mod common;
 
+use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
 
 use aizome_kit::sidestep_ui::{DropAction, Key, Modifiers, NamedKey, PointerButton};
@@ -11,7 +12,8 @@ use aizome_kit::testing::Harness;
 use aizome_kit::theme::ThemeChoice;
 use aizome_kit::{DragSource, Point, Rect, Vec2, WindowKey};
 use common::*;
-use hako::ui::app::{Request, Sheet};
+use hako::model::thumbnailer::Programs;
+use hako::ui::app::{Options, Request, Sheet};
 use hako::ui::browser::Loc;
 use hako::ui::fileview::Layout;
 use hako::ui::{Hako, Msg};
@@ -370,9 +372,9 @@ fn super_backspace_in_the_location_field_edits_its_text() {
     h.type_text(w, "~/Documents\n");
     settle(&mut h);
     assert_eq!(h.program().browser(w).unwrap().location(), Some(&Loc::Folder(s.home().join("Documents"))));
-    // It's the field's only while the field has the keyboard: with the
-    // field still open and the keyboard back in a column, it's Move to
-    // Trash's again.
+    // It's the field's only while the field has the keyboard: a press in a
+    // column closes the field and takes the keyboard there, and it's Move
+    // to Trash's again.
     h.send(Msg::GoPath(w, notes.clone()));
     settle(&mut h);
     h.command(w, 'l');
@@ -382,7 +384,7 @@ fn super_backspace_in_the_location_field_edits_its_text() {
     h.click_with(w, at, Modifiers::NONE);
     assert_eq!(h.focused_name(w).as_deref(), Some("col-1"));
     assert_eq!(selected(&h, w), ["notes.txt"]);
-    assert!(field(&h).is_some());
+    assert!(field(&h).is_none());
     h.named(w, NamedKey::Backspace, Modifiers::SUPER);
     settle(&mut h);
     assert!(!notes.exists());
@@ -1240,4 +1242,381 @@ fn a_question_outlives_its_window() {
     assert!(h.click_text(other, "Skip"));
     settle(&mut h);
     assert!(h.program().jobs.is_empty());
+}
+
+#[test]
+fn command_scroll_sizes_the_icons() {
+    let s = Sandbox::new("icon-size");
+    for i in 0..60 {
+        s.file(&format!("home/many/file-{i:02}"), "x");
+    }
+    let (mut h, w) = open(&s, "many", Layout::Icons);
+    let col = h.program().browser(w).unwrap().focus;
+    let view = h.find_id(w, &format!("col-{col}")).expect("the icons show");
+    // The second item of the second line, with icons at 72 points (cells of
+    // 124).
+    let per_line = (view.width() / 124.0).floor() as usize;
+    let cell_w = (view.width() / per_line as f64).floor();
+    let at = Point::new(view.x0 + cell_w * 1.5, view.y0 + 124.0 * 1.5);
+
+    // A key let go says what is held, and does nothing else: ❖ stays down
+    // for the wheel.
+    let held = Key::Named(NamedKey::ModeSwitch);
+    h.key_up(w, held.clone(), Modifiers::SUPER);
+    h.scroll(w, at, Vec2::new(0.0, -40.0));
+    h.key_up(w, held, Modifiers::NONE);
+    assert_eq!(h.program().settings.icon_size.icons, 72.0);
+    h.click(w, at);
+    assert_eq!(selected(&h, w), [names(&h, w, col)[per_line + 1].clone()]);
+
+    // Without a modifier the wheel scrolls, here by a line.
+    h.scroll(w, at, Vec2::new(0.0, 124.0));
+    h.click(w, at);
+    assert_eq!(selected(&h, w), [names(&h, w, col)[per_line * 2 + 1].clone()]);
+    assert_eq!(h.program().settings.icon_size.icons, 72.0);
+}
+
+#[test]
+fn open_in_terminal_starts_the_default_terminal_in_the_folder() {
+    use aizome_sys::apps::{AppIndex, XdgDirs};
+    use std::os::unix::fs::PermissionsExt;
+    let s = Sandbox::new("terminal");
+    populate(&s);
+    let folder = s.dir("home/work/Ann's \"$HOME\"\nnotes");
+    // A stand-in terminal, chosen as Settings would choose it, that writes
+    // down the folder and arguments it got.
+    let program = s.file(
+        "term",
+        "#!/bin/sh\nout=\"$(dirname \"$0\")/started\"\nprintf '%s\\0' \"$PWD\" \"$@\" > \"$out.part\"\nmv \"$out.part\" \"$out\"\n",
+    );
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    s.file(
+        "usr/share/applications/term.desktop",
+        &format!(
+            "[Desktop Entry]\nType=Application\nName=Term\nCategories=TerminalEmulator;\nExec=\"{}\" --own\nX-TerminalArgExec=--\n",
+            program.display()
+        ),
+    );
+    s.file("home/.config/xdg-terminals.list", "term.desktop\n");
+    let (mut h, w) = open(&s, "work", Layout::List);
+    h.send(Msg::Apps(std::sync::Arc::new(AppIndex::load_with(XdgDirs::rooted(s.path()), Default::default()))));
+    h.render(w, 1.0);
+    let row = h.program().browser(w).unwrap().columns.last().unwrap().rows.iter().position(|e| e.path == folder);
+    let col = h.program().browser(w).unwrap().columns.len() - 1;
+    let at = row_at(&h, w, col, row.expect("the folder is listed"));
+    h.press(w, at, PointerButton::Right, 1);
+    h.release(w, at, PointerButton::Right);
+    // The menu: Open, then Open in Terminal.
+    for k in [NamedKey::ArrowDown, NamedKey::ArrowDown, NamedKey::Enter] {
+        h.key(w, Key::Named(k), Modifiers::default());
+    }
+    let started = s.path().join("started");
+    assert!(wait_for(&mut h, |_| started.exists()), "the terminal started");
+    let got = std::fs::read(&started).unwrap();
+    assert_eq!(got, format!("{}\0--own\0", folder.display()).into_bytes());
+}
+
+#[test]
+fn middle_click_opens_a_folder_in_a_new_window() {
+    let s = Sandbox::new("new-window");
+    populate(&s);
+    let (mut h, w) = open(&s, "work", Layout::List);
+    let col = h.program().browser(w).unwrap().focus;
+    click_name(&mut h, w, col, "notes.txt");
+    let folder = names(&h, w, col).iter().position(|n| n == "sidestep").expect("the folder is listed");
+    let at = row_at(&h, w, col, folder);
+    h.press(w, at, PointerButton::Middle, 1);
+    h.release(w, at, PointerButton::Middle);
+    settle(&mut h);
+    let [first, second] = h.windows()[..] else { panic!("a second window: {:?}", h.windows()) };
+    assert_eq!(first, w);
+    let at_folder = |w| h.program().browser(w).unwrap().location().cloned();
+    assert_eq!(at_folder(second), Some(Loc::Folder(s.home().join("work/sidestep"))));
+    assert_eq!(at_folder(first), Some(Loc::Folder(s.home().join("work"))));
+    assert_eq!(selected(&h, first), ["notes.txt"]);
+}
+
+/// With a file selected, a double click on the folder's own crumb (not the
+/// last one then) types from that folder's path, selected whole.
+#[test]
+fn double_click_on_the_current_crumb_edits_the_folders_path() {
+    let s = Sandbox::new("crumb-double-click");
+    populate(&s);
+    let (mut h, w) = open(&s, "work/notes.txt", Layout::Column);
+    let field = |h: &Harness<Hako>| h.program().browser(w).unwrap().path_edit.clone();
+    let work = s.home().join("work").display().to_string();
+    // The path bar comes before the columns, so this is the crumb.
+    let at = h.find(w, "work").unwrap().center();
+    for clicks in [1, 2] {
+        h.press(w, at, PointerButton::Left, clicks);
+        h.release(w, at, PointerButton::Left);
+    }
+    assert_eq!(field(&h).as_deref(), Some(work.as_str()));
+    assert_eq!(h.focused_name(w).as_deref(), Some("location"));
+    // All of it is selected: typing replaces it.
+    h.type_text(w, "~");
+    assert_eq!(field(&h).as_deref(), Some("~"));
+    h.named(w, NamedKey::Escape, Modifiers::NONE);
+    assert_eq!(field(&h), None);
+}
+
+#[test]
+fn places_are_added_and_removed_leaving_the_other_bookmarks_alone() {
+    let s = Sandbox::new("places");
+    populate(&s);
+    // A remote address, a missing folder, a line that's no address, a label
+    // that isn't UTF-8, and no newline at the end.
+    let mut before = b"sftp://host/srv Server\nfile:///nowhere/gone Gone\nnot an address\n".to_vec();
+    before.extend_from_slice(hako::model::uri::file_uri(&s.home().join("work")).as_bytes());
+    before.extend_from_slice(b" W\xffrk");
+    let file = s.file("config/gtk-3.0/bookmarks", "");
+    std::fs::write(&file, &before).unwrap();
+    let mut opts = hako::ui::Options::sandbox(s.path());
+    opts.home = s.home();
+    opts.bookmarks = Some(file.clone());
+    let mut h = Harness::with(Hako::new(opts), appearance(ThemeChoice::Night), false);
+    let w = h.window();
+    h.focus_window(w, true);
+    h.send(Msg::SetLayout(w, Layout::List));
+    h.send(Msg::GoPath(w, s.home().join("work")));
+    settle(&mut h);
+    assert!(wait_for(&mut h, |p| !p.own_places.is_empty()), "the bookmarks are read");
+    // Right click at `at` and take the menu's item `n` (from 1).
+    let choose = |h: &mut Harness<Hako>, at: Point, n: usize| {
+        h.press(w, at, PointerButton::Right, 1);
+        h.release(w, at, PointerButton::Right);
+        for _ in 0..n {
+            h.key(w, Key::Named(NamedKey::ArrowDown), Modifiers::default());
+        }
+        h.key(w, Key::Named(NamedKey::Enter), Modifiers::default());
+    };
+    h.render(w, 1.0);
+    let col = h.program().browser(w).unwrap().focus;
+    let row = names(&h, w, col).iter().position(|n| n == "sidestep").expect("the folder is listed");
+    let at = row_at(&h, w, col, row);
+    // Open, Open in Terminal, Open in New Window, Add to Places.
+    choose(&mut h, at, 4);
+    assert!(wait_for(&mut h, |p| p.own_places.len() == 2), "the folder is added");
+    let mut added = before.clone();
+    added.push(b'\n');
+    added.extend_from_slice(hako::model::uri::file_uri(&s.home().join("work/sidestep")).as_bytes());
+    assert_eq!(std::fs::read(&file).unwrap(), added);
+    h.render(w, 1.0);
+    // The sidebar's row: Open, Open in New Window, Open in Terminal, Copy
+    // Path, Remove from Places.
+    let at = h.find(w, "sidestep").expect("its row in the sidebar").center();
+    choose(&mut h, at, 5);
+    assert!(wait_for(&mut h, |p| p.own_places.len() == 1), "the folder is removed");
+    assert_eq!(std::fs::read(&file).unwrap(), before);
+    h.render(w, 1.0);
+    assert!(h.find(w, "sidestep").is_none());
+}
+
+#[test]
+fn a_folder_isnt_pasted_into_itself_by_way_of_a_link() {
+    let s = Sandbox::new("paste-into-link");
+    populate(&s);
+    // Empty, so that copying it into itself could only go as deep as a path
+    // can, taking no room.
+    let folder = s.dir("home/work/b");
+    std::os::unix::fs::symlink("b", s.home().join("work/link")).unwrap();
+    let (mut h, w) = open(&s, "work", Layout::List);
+    let col = h.program().browser(w).unwrap().focus;
+    click_name(&mut h, w, col, "b");
+    h.command(w, 'c');
+    h.render(w, 1.0);
+    let row = names(&h, w, col).iter().position(|n| n == "link").expect("the link is listed");
+    let at = row_at(&h, w, col, row);
+    h.press(w, at, PointerButton::Right, 1);
+    h.release(w, at, PointerButton::Right);
+    // From the foot of the menu: Delete Immediately…, Move to Trash, Copy Path,
+    // Paste Into Folder.
+    for k in [NamedKey::ArrowUp, NamedKey::ArrowUp, NamedKey::ArrowUp, NamedKey::ArrowUp, NamedKey::Enter] {
+        h.key(w, Key::Named(k), Modifiers::default());
+    }
+    assert!(wait_for(&mut h, |p| p.sheets.values().any(|s| matches!(s, Sheet::Message { .. }))), "it's refused");
+    assert_eq!(std::fs::read_dir(folder).unwrap().count(), 0);
+}
+
+#[test]
+fn deleting_for_good_refuses_what_it_must_and_takes_a_link_not_its_target() {
+    let s = Sandbox::new("files-delete-for-good");
+    s.file("home/disk/kept.txt", "kept");
+    std::os::unix::fs::symlink(s.home().join("disk"), s.home().join("way-to-disk")).unwrap();
+    let mut opts = Options::sandbox(s.path());
+    // Browsing starts above the home folder, so that it can be selected.
+    opts.home = s.path().to_path_buf();
+    // Stands in for a disk's mount point.
+    opts.trash.topdirs = Some(vec![s.home().join("disk")]);
+    let mut h = Harness::with(Hako::new(opts), appearance(ThemeChoice::Night), false);
+    settle(&mut h);
+    let w = h.window();
+    h.focus_window(w, true);
+    h.send(Msg::SetLayout(w, Layout::List));
+    let ask = |h: &mut Harness<Hako>, dir: PathBuf, col: usize, name: &str| {
+        h.send(Msg::GoPath(w, dir));
+        settle(h);
+        click_name(h, w, col, name);
+        h.key(w, Key::Named(NamedKey::Backspace), Modifiers::SUPER | Modifiers::ALT);
+        settle(h);
+    };
+    let refused = [(s.path().to_path_buf(), 0, "home", "home folder"), (s.home(), 1, "disk", "disk is mounted")];
+    for (dir, col, name, why) in refused {
+        ask(&mut h, dir, col, name);
+        assert!(h.texts(w).iter().any(|t| t.contains(why)), "refused: {:?}", h.texts(w));
+        assert!(h.click_text(w, "OK"));
+    }
+    ask(&mut h, s.home(), 1, "way-to-disk");
+    assert!(h.click_text(w, "Delete"));
+    settle(&mut h);
+    assert!(s.home().join("way-to-disk").symlink_metadata().is_err());
+    assert!(s.home().join("disk/kept.txt").exists());
+}
+
+#[test]
+fn a_read_only_template_gives_a_writable_copy_and_the_next_a_name_of_its_own() {
+    use std::os::unix::fs::PermissionsExt;
+    let s = Sandbox::new("new-document");
+    populate(&s);
+    let template = s.file("home/Templates/letter.txt", "Dear you,\n");
+    std::fs::set_permissions(&template, std::fs::Permissions::from_mode(0o444)).unwrap();
+    let (mut h, w) = open(&s, "Videos", Layout::List);
+    assert!(wait_for(&mut h, |p| !p.templates.is_empty()), "the templates are listed");
+    for name in ["letter.txt", "letter 2.txt"] {
+        h.render(w, 1.0);
+        let col = h.program().browser(w).unwrap().focus;
+        let r = h.find_id(w, &format!("col-{col}")).unwrap();
+        // Empty space: New Folder, then New Document, whose foot is the template.
+        let at = Point::new(r.center().x, r.y1 - 20.0);
+        h.press(w, at, PointerButton::Right, 1);
+        h.release(w, at, PointerButton::Right);
+        for k in [NamedKey::ArrowDown, NamedKey::ArrowDown, NamedKey::ArrowRight, NamedKey::End, NamedKey::Enter] {
+            h.key(w, Key::Named(k), Modifiers::default());
+        }
+        let made = s.home().join("Videos").join(name);
+        assert!(wait_for(&mut h, |p| p.browser(w).unwrap().rename.is_some()), "{name} is named at once");
+        assert_eq!(selected(&h, w), [name]);
+        assert_eq!(std::fs::read_to_string(&made).unwrap(), "Dear you,\n");
+        assert_eq!(std::fs::metadata(&made).unwrap().permissions().mode() & 0o777, 0o644);
+        h.named(w, NamedKey::Escape, Modifiers::NONE);
+        // Nothing selected, for the next menu to be the empty space's.
+        h.send(Msg::GoPath(w, s.home().join("Videos")));
+        h.send(Msg::Select(w, col, Vec::new()));
+        settle(&mut h);
+    }
+    let folder = std::fs::read_dir(s.home().join("Videos")).unwrap();
+    let mut held: Vec<_> = folder.map(|e| e.unwrap().file_name()).collect();
+    held.sort();
+    assert_eq!(held, ["letter 2.txt", "letter.txt", "tiles.mkv"], "no part file is left");
+}
+
+/// Wait for every thumbnail asked for.
+fn thumbnails_made(h: &mut Harness<Hako>) {
+    settle(h);
+    assert!(wait_for(h, |p| !p.thumbs_pending()), "the thumbnails are done");
+}
+
+#[test]
+fn a_file_that_failed_and_then_changed_gets_a_thumbnail() {
+    let s = Sandbox::new("thumb-changed");
+    let pic = s.file("home/shots/arriving.png", "half a download");
+    let (mut h, _) = open(&s, "shots", Layout::Icons);
+    thumbnails_made(&mut h);
+    assert!(!h.program().thumbs.images.contains_key(&pic));
+    write_png(&pic, 64, 40);
+    h.send(Msg::DirChanged(s.home().join("shots")));
+    assert!(wait_for(&mut h, |p| p.thumbs.images.contains_key(&pic)), "tried again");
+}
+
+#[test]
+fn thumbnails_dropped_by_leaving_a_folder_are_made_on_return() {
+    let s = Sandbox::new("thumb-return");
+    for i in 0..40 {
+        write_png(&s.home().join(format!("shots/{i:02}.png")), 64, 40);
+    }
+    s.dir("home/elsewhere");
+    let (mut h, w) = open(&s, "shots", Layout::Icons);
+    h.send(Msg::GoPath(w, s.home().join("elsewhere")));
+    thumbnails_made(&mut h);
+    assert!(h.program().thumbs.images.len() < 40, "left before they were all made");
+    h.send(Msg::GoPath(w, s.home().join("shots")));
+    thumbnails_made(&mut h);
+    assert_eq!(h.program().thumbs.images.len(), 40);
+}
+
+/// A window at `rel` of a Hako that draws thumbnails with `programs`.
+fn open_with(s: &Sandbox, rel: &str, programs: Programs) -> Harness<Hako> {
+    let mut opts = Options::sandbox(s.path());
+    opts.home = s.home();
+    opts.programs = programs;
+    let mut h = Harness::with(Hako::new(opts), appearance(ThemeChoice::Night), false);
+    settle(&mut h);
+    let w = h.window();
+    h.send(Msg::SetLayout(w, Layout::Icons));
+    h.send(Msg::GoPath(w, s.home().join(rel)));
+    h
+}
+
+/// Date a file a minute back: one just written is left alone a moment.
+fn made_earlier(file: &std::path::Path) {
+    let then = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+    std::fs::File::options().write(true).open(file).unwrap().set_modified(then).unwrap();
+}
+
+#[test]
+fn a_thumbnail_program_that_hangs_is_stopped() {
+    use std::os::unix::fs::PermissionsExt;
+    let s = Sandbox::new("thumb-hang");
+    let video = s.file("home/clips/stuck.mp4", "not really");
+    made_earlier(&video);
+    // Starts another process, writes some of its output (its fourth
+    // argument) and never ends.
+    let pids = s.path().join("pids");
+    let script =
+        format!("#!/bin/sh\n[ \"$1\" = probe ] && exit\nsleep 60 &\necho $$ $! > {pids:?}\necho part > \"$4\"\nwait\n");
+    let program = s.file("stand-in", &script);
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // Another test's fork may still hold the script open for writing.
+    while std::process::Command::new(&program).arg("probe").status().is_err() {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let limit = std::time::Duration::from_millis(500);
+    let programs = Programs { ffmpegthumbnailer: Some(program), time_limit: limit, ..Programs::none() };
+
+    let mut h = open_with(&s, "clips", programs);
+    thumbnails_made(&mut h);
+
+    assert!(!h.program().thumbs.images.contains_key(&video));
+    let cache = h.program().opts.thumbnails.clone().unwrap();
+    let meta = std::fs::metadata(&video).unwrap();
+    assert!(!cache.failed(&video, meta.mtime(), meta.len()), "no mark, so it's tried again");
+    assert_eq!(std::fs::read_dir(&cache.root).unwrap().count(), 0, "nothing is left in the cache");
+    let pids = std::fs::read_to_string(pids).expect("the program ran");
+    let running =
+        |pid: &str| std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| !stat.contains(") Z "));
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while pids.split_whitespace().any(running) {
+        assert!(std::time::Instant::now() < until, "a process is left");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn a_video_gets_a_thumbnail() {
+    let programs = Programs::from_env();
+    if programs.ffmpegthumbnailer.is_none() {
+        eprintln!("no ffmpegthumbnailer here: skipped");
+        return;
+    }
+    let s = Sandbox::new("thumb-video");
+    let video = s.home().join("clips/clip.mp4");
+    s.dir("home/clips");
+    let fixture = concat!(env!("CARGO_MANIFEST_DIR"), "/../../crates/aizome-media/tests/fixtures/clip.mp4");
+    std::fs::copy(fixture, &video).unwrap();
+    made_earlier(&video);
+
+    let mut h = open_with(&s, "clips", programs);
+    thumbnails_made(&mut h);
+
+    assert!(h.program().thumbs.images.contains_key(&video));
 }
