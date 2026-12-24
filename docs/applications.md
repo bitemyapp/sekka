@@ -1,6 +1,6 @@
 # Optional applications
 
-The installer presents 38 choices with checkboxes, categories, search and short
+The installer presents 39 choices with checkboxes, categories, search and short
 descriptions. fish is no longer one of them: it comes with Aizome
 (`calamares.fish`; see DEVELOPERS.md), and systems that chose it keep it.
 Firefox starts selected. Empty selection is supported. The review screen lists
@@ -24,6 +24,7 @@ pins were selected on 2026-10-04:
 | [NixOS/nixpkgs](https://github.com/NixOS/nixpkgs) | `a7868a727837f3c09cee2ce0ca671c76b1589fed` | Browsers, editors, terminals, developer tools, productivity, communication and media |
 | [Numtide llm-agents.nix](https://github.com/numtide/llm-agents.nix) | `372f0337e8170e55ff0c017cd43ab73b02a062ad` | Codex, ChatGPT, Claude Code, Claude Desktop, OpenCode, T3 Code and Antigravity |
 | [oh-my-pi upstream](https://github.com/can1357/oh-my-pi) | Tracks `main`; exact revision in `flake.lock` | oh-my-pi |
+| [GloriousEggroll/openbnet](https://github.com/GloriousEggroll/openbnet) | Tracks the default branch, pinned in `flake.lock` | OpenBattlenet |
 | [bitemyapp/superluminal-nix-linux](https://github.com/bitemyapp/superluminal-nix-linux) | `eacbc06314c5c590e2cc74d95d082911759b59f0` (1.0.7705.679-alpha), added 2026-10-16 | Superluminal |
 | [bitemyapp/tracy-flake](https://github.com/bitemyapp/tracy-flake), forked from [Quince-Pie/tracy-flake](https://github.com/Quince-Pie/tracy-flake) | `1f0bf6eaee8e965848274caa7f4ab6d2ff877f97` (0.14.1), added 2026-10-16 | Tracy Profiler |
 | [bitemyapp/uta](https://github.com/bitemyapp/uta) | `6281c579fa213294327afc8be5fdb6711b528925`, updated 2026-11-05 | Uta for YouTube Music, with RustyPipe |
@@ -51,6 +52,17 @@ desktop app opens natively on Wayland.
 
 OrbStack is macOS-only. At the user's request its Linux replacement is Docker
 Engine + Compose. Thunderbird, KeePassXC and Gemini CLI are absent.
+
+## OpenBattlenet
+
+Choose **OpenBattlenet (openbnet)** under Gaming in Genkan or search for
+`openbnet` in Yukimi. This unofficial Battle.net launcher can install and
+update games or use an existing game folder. It runs games through umu and
+Proton without requiring Steam. The shop opens in your browser.
+
+The launcher is available on x86_64 Linux and downloads when selected.
+Games are separate. The developers report
+[limited testing of sign-in and installation](https://github.com/GloriousEggroll/openbnet#status).
 
 ## Development tools
 

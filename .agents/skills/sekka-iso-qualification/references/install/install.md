@@ -33,10 +33,11 @@ cover the remaining storage combinations, recording the distinction.
   review summary. Back navigation preserves selection. Applications: none,
   representative categories, all supported catalog apps; search and selection
   remain responsive and no hidden selection is installed.
-  Uta and every case that selects all applications need the guest's network
-  and the Q0 cache check: record them as network cases. Their install log must
-  show Uta downloaded, not compiled. The same selection offline must stop
-  before erasure with a clear error.
+  Record any case that selects a download-only application, including every
+  all-applications case, as a network case. Check the Q0 cache results and
+  confirm in the install log that Genkan downloaded Uta and OpenBattlenet
+  when selected, without compiling either one. The same selection offline
+  must stop before erasure with a clear error.
 - Keyboard: the layout, and the key just left of the space bar pressed on
   QEMU's keyboard: the space bar asks again, Alt recommends swapping left Alt and
   Super, ❖ needs nothing, any other key (Control) stays as it is, Esc stops

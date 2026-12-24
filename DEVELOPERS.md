@@ -1060,6 +1060,14 @@ a release-tag URL would remain on that release. To update only this input, run
 `nix flake update omp`. The nightly publishes the resulting lock only after its
 checks and cache gates pass; installed systems continue to follow `sekka/omp`.
 
+The nightly also updates `openbnet` from [OpenBattlenet's own flake](https://github.com/GloriousEggroll/openbnet).
+It follows `applications` for Nixpkgs. Run `nix flake update openbnet` to move
+just that pin. On x86_64 Linux, `nix run .#openbnet` starts the same
+`openbattlenet` executable that Genkan and Yukimi install. The default package
+includes umu and the game sign-in helper. It opens the shop in a browser,
+so the build skips the extra WPE WebKit used by `openbnet-full`.
+Selecting the launcher enables 32-bit graphics for Proton even without Steam.
+
 Plasma Login Manager's generic X11 startup script bypasses NixOS's session
 wrapper. Xfce can then run while `graphical-session.target` remains inactive,
 preventing portal activation. Sekka's default package sets the upstream CMake
@@ -1533,7 +1541,7 @@ real PipeWire and wf-recorder, single-source/no-audio recording, cancellation,
 startup failure, interrupted processes and recovery. The component fixture
 supplies the capture rectangle; it does not qualify the exact ISO's GUI journey.
 
-`nix/installed-lock.nix` extends that external lock with Sekka itself. A clean Git build pins its commit and source hash; a dirty development build pins the exact source copied into the Nix store. The source is included on the ISO. The installed flake follows `git+https://github.com/bitemyapp/sekka?ref=nightly&shallow=1` for subsequent updates: Nix keeps that one-commit clone (`~/.cache/nix/gitv3` of each account that fetches; which do is described below), so each update downloads only the objects that changed, where a `github:` address downloaded a tarball of the whole tree every time (GitHub generated the 344 MB tarball at about 450 KB/s when measured on 2026-11-07). The content hash is the same either way, so the ISO's source still serves the first build. Nix runs Git for that fetch and passes Git's progress on to Yukimi; only installations with a developer application have Git, so the helper's PATH ends with a `gitMinimal` of its own (`YUKIMI_HELPER_PATH`, set by `apps/yukimi/nix/helper.nix`). Without Git, Nix falls back to libgit2, which reports no progress and logs `executing "git"` errors. Every other input follows Sekka's own (`inputs.nixpkgs.follows = "sekka/nixpkgs"`, and likewise `determinate`, `fh`, `applications`, `ai-apps` and `omp`). Sekka's `superluminal`, `tracy` and `uta` inputs are the exception: only Sekka's own outputs use them, as catalog packages (`nix/components.nix`), so the installed flake doesn't name them and they stay locked beneath Sekka, where updating it moves them just the same. Updating Sekka therefore moves them together, and only to revisions the nightly workflow has checked and confirmed a fresh system downloads entirely: it moves `nightly` only then, so nothing upstream publishes reaches an installed system untested, and no update compiles. The exception is an unfree application whose licence forbids redistributing it, such as Superluminal: Sekka's binary cache carries only applications anyone may redistribute, so updates download it from its maker and build its small wrapper on the machine. The `tracy` input is bitemyapp's fork of Quince-Pie's flake, which nothing updates on its own: the nightly signs and publishes Tracy's build, so only upstream changes reviewed and pushed to the fork reach it. The `uta` input names its revision, so the nightly's input update never moves it: Sekka builds Uta against its own Aizome (`nix/uta.nix`), so a new Uta is a change to `flake.nix`, built with the Aizome it will run with.
+`nix/installed-lock.nix` extends that external lock with Sekka itself. A clean Git build pins its commit and source hash; a dirty development build pins the exact source copied into the Nix store. The source is included on the ISO. The installed flake follows `git+https://github.com/bitemyapp/sekka?ref=nightly&shallow=1` for subsequent updates: Nix keeps that one-commit clone (`~/.cache/nix/gitv3` of each account that fetches; which do is described below), so each update downloads only the objects that changed, where a `github:` address downloaded a tarball of the whole tree every time (GitHub generated the 344 MB tarball at about 450 KB/s when measured on 2026-11-07). The content hash is the same either way, so the ISO's source still serves the first build. Nix runs Git for that fetch and passes Git's progress on to Yukimi; only installations with a developer application have Git, so the helper's PATH ends with a `gitMinimal` of its own (`YUKIMI_HELPER_PATH`, set by `apps/yukimi/nix/helper.nix`). Without Git, Nix falls back to libgit2, which reports no progress and logs `executing "git"` errors. Every other input follows Sekka's own (`inputs.nixpkgs.follows = "sekka/nixpkgs"`, and likewise `determinate`, `fh`, `applications`, `ai-apps` and `omp`). Sekka's `openbnet`, `superluminal`, `tracy` and `uta` inputs are the exception: only Sekka's own outputs use them, as catalog packages (`nix/components.nix`), so the installed flake doesn't name them and they stay locked beneath Sekka, where updating it moves them just the same. Updating Sekka therefore moves them together, and only to revisions the nightly workflow has checked and confirmed a fresh system downloads entirely: it moves `nightly` only then, so nothing upstream publishes reaches an installed system untested, and no update compiles. The exception is an unfree application whose licence forbids redistributing it, such as Superluminal: Sekka's binary cache carries only applications anyone may redistribute, so updates download it from its maker and build its small wrapper on the machine. The `tracy` input is bitemyapp's fork of Quince-Pie's flake, which nothing updates on its own: the nightly signs and publishes Tracy's build, so only upstream changes reviewed and pushed to the fork reach it. The `uta` input names its revision, so the nightly's input update never moves it: Sekka builds Uta against its own Aizome (`nix/uta.nix`), so a new Uta is a change to `flake.nix`, built with the Aizome it will run with.
 
 Update the distro through **Yukimi → Updates → Update** or `sekka-update`.
 The GUI checks flake updates before requesting administrator access. It copies
@@ -2597,8 +2605,8 @@ cache has the published system's (Plasma, without NVIDIA's driver) and a
 system that differs assembles its own: it links files and compiles nothing,
 in 4 s on the builder.
 
-Genkan's entries with a `source` (the AI assistants, oh-my-pi, Superluminal,
-Tracy, Uta and Kakehashi) are decided by their `platforms` lists alone, which
+Genkan's entries with a `source` (the AI assistants, oh-my-pi, OpenBattlenet,
+Superluminal, Tracy, Uta and Kakehashi) use their `platforms` lists alone, which
 Genkan's tests require. All but Kakehashi, Sekka's own, come from other
 repositories, and reading their packages would fetch and evaluate those
 sources and two more Nixpkgs revisions on every system, whatever was picked. From a fresh
@@ -2606,8 +2614,9 @@ store, a reference installation's evaluation (Aizome and Firefox) then
 downloaded ten more flake sources, 0.8 GB that the live session keeps in
 memory, and took 7 s longer. Without reading them it fetches exactly the
 sources it does without resolving the catalogs, and its peak memory (2.4 GB)
-and allocations stay within 1% of that. Uta remains available when selected,
-with `preload: false` keeping it off the ISO's offline application cache.
+and allocations stay within 1% of that. Uta, Antigravity and OpenBattlenet
+remain available on demand. Their `preload: false` keeps them out of the
+ISO's offline application cache.
 
 `checks.x86_64-linux.application-platforms` keeps the lists and flags honest.
 It resolves both catalogs for x86 and ARM Linux as systems do, with the

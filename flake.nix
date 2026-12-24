@@ -10,11 +10,13 @@
   inputs.ai-apps.url = "github:numtide/llm-agents.nix";
   # Track upstream development so the nightly's flake update advances omp.
   inputs.omp.url = "github:can1357/oh-my-pi/main";
-  # Catalog applications packaged by other flakes, from forks under bitemyapp:
-  # only commits there reach the nightly. Sekka builds them with the
-  # applications' Nixpkgs and gives them to the catalog as its own packages
-  # (nix/components.nix), so installed systems keep them beneath Sekka
-  # (nix/installed-lock.nix) rather than as inputs of their own.
+  # Build catalog flakes with the applications' Nixpkgs. Installed systems
+  # keep these inputs beneath Sekka (nix/components.nix, nix/installed-lock.nix).
+  # OpenBattlenet maintains its own flake. Track it with the nightly update.
+  inputs.openbnet.url = "github:GloriousEggroll/openbnet";
+  inputs.openbnet.inputs.nixpkgs.follows = "applications";
+  # Both profilers come from forks under bitemyapp. Only commits there
+  # reach the nightly.
   inputs.superluminal.url = "github:bitemyapp/superluminal-nix-linux";
   inputs.superluminal.inputs.nixpkgs.follows = "applications";
   inputs.tracy.url = "github:bitemyapp/tracy-flake";
@@ -57,6 +59,7 @@
         inherit nixpkgs;
         inherit (externalInputs)
           applications
+          openbnet
           superluminal
           tracy
           uta
@@ -263,7 +266,7 @@
         genkan = calamares;
         vm-fixture = fixture;
         # The catalog installs these same packages (nix/components.nix).
-        inherit (inputs.catalog.packages.${system}) kakehashi uta;
+        inherit (inputs.catalog.packages.${system}) kakehashi openbnet uta;
         # The release workflow's sandboxed runner (nix/runner.nix).
         runner = import ./nix/runner.nix {
           inherit pkgs;
