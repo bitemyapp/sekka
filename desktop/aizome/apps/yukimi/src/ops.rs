@@ -34,19 +34,54 @@ fn sign_out_selects_the_display_session_when_no_session_id_is_exported() {
     }
 }
 
-/// A change to what the system installs: each part is left as it is when
-/// `None` (or empty).
+/// A change to what the system installs and configures: each part is left as
+/// it is when `None` (or empty).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SystemChange {
     /// What `yukimi.nix` installs, in full.
     pub packages: Option<Vec<String>>,
     pub programs: Option<Vec<String>>,
-    /// A system catalog's setting, and the application ids it lists, in full.
-    pub applications: Option<(String, Vec<String>)>,
+    /// System catalog settings, and the application ids each lists, in full.
+    pub applications: Vec<(String, Vec<String>)>,
     /// Entries to take out of `environment.systemPackages`.
     pub unlist_system: Vec<String>,
-    /// Entries to take out of a user's `packages`.
-    pub unlist_user: Option<(String, Vec<String>)>,
+    /// Entries to take out of users' `packages`.
+    pub unlist_user: Vec<(String, Vec<String>)>,
+    /// System choices (`programs.yukimi.choices`), each in full.
+    pub choices: Vec<(String, Vec<String>)>,
+}
+
+impl SystemChange {
+    pub fn is_empty(&self) -> bool {
+        self.packages.is_none()
+            && self.programs.is_none()
+            && self.applications.is_empty()
+            && self.unlist_system.is_empty()
+            && self.unlist_user.is_empty()
+            && self.choices.is_empty()
+    }
+
+    pub(crate) fn push_helper_args(&self, args: &mut Vec<String>) {
+        let mut push = |items: &[&str]| args.extend(items.iter().map(|s| (*s).to_owned()));
+        if let Some(packages) = &self.packages {
+            push(&["--packages", &packages.join(",")]);
+        }
+        if let Some(programs) = &self.programs {
+            push(&["--programs", &programs.join(",")]);
+        }
+        for (setting, ids) in &self.applications {
+            push(&["--setting", setting, "--applications", &ids.join(",")]);
+        }
+        if !self.unlist_system.is_empty() {
+            push(&["--unlist-system", &self.unlist_system.join(",")]);
+        }
+        for (user, attrs) in &self.unlist_user {
+            push(&["--unlist-user", &format!("{user}:{}", attrs.join(","))]);
+        }
+        for (setting, values) in &self.choices {
+            push(&["--choose", &format!("{setting}={}", values.join(","))]);
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -61,6 +96,8 @@ pub enum Operation {
     RemoveForMe { name: String },
     /// Install or remove for everyone; `what` names it for the dialog.
     ChangeSystem { change: SystemChange, what: String, adding: bool },
+    /// Apply a reviewed batch of declarative system changes in one rebuild.
+    ApplyChanges { change: SystemChange, count: usize, what: String },
     /// Update some of a flake's inputs.
     UpdateFlake { inputs: Vec<String> },
     /// Update the distro, including migration from its predecessor repositories.
@@ -109,6 +146,8 @@ impl Operation {
             Operation::RemoveForMe { name } => format!("Removing {name}"),
             Operation::ChangeSystem { what, adding: true, .. } => format!("Installing {what} for everyone"),
             Operation::ChangeSystem { what, adding: false, .. } => format!("Removing {what}"),
+            Operation::ApplyChanges { count: 1, what, .. } => format!("Applying {what}"),
+            Operation::ApplyChanges { count, .. } => format!("Applying {count} changes"),
             Operation::UpdateFlake { .. } | Operation::UpdateChannels => "Updating your system".to_owned(),
             Operation::UpdateSekka { .. } => "Updating Sekka".to_owned(),
             Operation::FollowBranch { input, branch } => format!("Following {branch} for {input}"),
@@ -132,6 +171,8 @@ impl Operation {
             Operation::RemoveForMe { name } => format!("{name} is removed"),
             Operation::ChangeSystem { what, adding: true, .. } => format!("{what} is installed for everyone"),
             Operation::ChangeSystem { what, adding: false, .. } => format!("{what} is removed"),
+            Operation::ApplyChanges { count: 1, what, .. } => format!("{} applied", capitalized(what)),
+            Operation::ApplyChanges { count, .. } => format!("{count} changes applied"),
             Operation::UpdateSekka { .. } => "Update prepared; checking completion".to_owned(),
             Operation::UpdateFlake { .. } | Operation::UpdateChannels => {
                 "Update prepared; checking completion".to_owned()
@@ -246,24 +287,11 @@ impl Operation {
         match self {
             Operation::CheckUpdate { .. } | Operation::CheckedUpdate { .. } => unreachable!(),
             Operation::InstallForMe { .. } | Operation::RemoveForMe { .. } => {}
-            Operation::ChangeSystem { change, .. } => {
-                push(&["change"]);
-                if let Some(packages) = &change.packages {
-                    push(&["--packages", &packages.join(",")]);
-                }
-                if let Some(programs) = &change.programs {
-                    push(&["--programs", &programs.join(",")]);
-                }
-                if let Some((setting, ids)) = &change.applications {
-                    push(&["--setting", setting, "--applications", &ids.join(",")]);
-                }
-                if !change.unlist_system.is_empty() {
-                    push(&["--unlist-system", &change.unlist_system.join(",")]);
-                }
-                if let Some((user, attrs)) = &change.unlist_user {
-                    push(&["--unlist-user", &format!("{user}:{}", attrs.join(","))]);
-                }
-                push(&["--mode", "auto"]);
+            Operation::ChangeSystem { change, .. } | Operation::ApplyChanges { change, .. } => {
+                a.push("change".to_owned());
+                change.push_helper_args(&mut a);
+                a.push("--mode".to_owned());
+                a.push("auto".to_owned());
             }
             Operation::UpdateFlake { inputs } => {
                 push(&["change", "--update", &inputs.join(","), "--mode", "auto"]);
@@ -541,7 +569,7 @@ mod tests {
         let change = Operation::ChangeSystem {
             change: SystemChange {
                 packages: Some(vec!["htop".into(), "ripgrep".into()]),
-                unlist_user: Some(("alice".into(), vec!["thunderbird".into()])),
+                unlist_user: vec![("alice".into(), vec!["thunderbird".into()])],
                 ..SystemChange::default()
             },
             what: "htop".into(),
@@ -551,6 +579,50 @@ mod tests {
             change.helper_args(None),
             ["change", "--packages", "htop,ripgrep", "--unlist-user", "alice:thunderbird", "--mode", "auto"]
         );
+        let batch = Operation::ApplyChanges {
+            change: SystemChange {
+                packages: Some(vec!["gimp".into(), "htop".into()]),
+                programs: Some(vec!["steam".into()]),
+                applications: vec![
+                    ("calamares.applications".into(), vec!["firefox".into(), "kitty".into()]),
+                    ("extra.applications".into(), vec!["obs".into()]),
+                ],
+                unlist_system: vec!["wget".into()],
+                unlist_user: vec![("alice".into(), vec!["thunderbird".into()])],
+                choices: vec![("calamares.loginScreen".into(), vec!["aizome".into()])],
+            },
+            count: 5,
+            what: "Install htop, Kitty".into(),
+        };
+        assert_eq!(
+            batch.helper_args(None),
+            [
+                "change",
+                "--packages",
+                "gimp,htop",
+                "--programs",
+                "steam",
+                "--setting",
+                "calamares.applications",
+                "--applications",
+                "firefox,kitty",
+                "--setting",
+                "extra.applications",
+                "--applications",
+                "obs",
+                "--unlist-system",
+                "wget",
+                "--unlist-user",
+                "alice:thunderbird",
+                "--choose",
+                "calamares.loginScreen=aizome",
+                "--mode",
+                "auto"
+            ]
+        );
+        assert!(batch.is_system() && !batch.is_update());
+        assert_eq!(batch.title(), "Applying 5 changes");
+        assert_eq!(batch.done(), "5 changes applied");
         assert_eq!(change.steps(&model).len(), 1);
         assert_eq!(change.title(), "Installing htop for everyone");
         assert!(Operation::Rollback { generation: 3 }.is_system());

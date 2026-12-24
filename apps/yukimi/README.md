@@ -39,13 +39,20 @@ something you edit and hope.
 - **Discover.** A catalog of well-known applications to start from, and a
   search of every top-level package in Nixpkgs, ranked by name first, then
   by description. You can try a package without installing it, install it
-  just for you (no password), or install it for everyone. Packages that are
+  just for you (no password), or stage it for everyone. Packages that are
   broken or unfree are labelled before you pick them. A search shows the
   catalog's applications by that name above the packages. Applications that
   need a NixOS program as well as their package, such as Steam, can only be
   installed for everyone: without the 32-bit graphics drivers its program
   switches on, Steam's package quits before its window opens, so its search
   result installs the catalog's Steam too.
+- **Pending changes and review.** System-wide installs from Discover, removals
+  from Installed, and choices on Desktops gather in a pending-changes bar at
+  the bottom of the window rather than rebuilding after each click. Open
+  **Review & Apply…** to check a plain-language summary (with per-item undo)
+  and the exact Nix configuration diff before applying the whole batch in one
+  system rebuild. Personal `nix profile` changes and *Try It* still run
+  immediately without a password.
 - **Updates.** Where the system comes from: each input of its flake, or each
   of its channels, the exact revision it is at, how old that is, and a link
   to see it. *Check for updates* asks every source for its newest version

@@ -84,7 +84,7 @@ def authenticate():
 def propose(target):
     until("previous job sheet closes", lambda: not find("Stop") and not find("Close"))
     user(f"aizomectl spawn aizome-yukimi --choose qa.install={target}")
-    click("Apply…")
+    click("Review & Apply…")
     click("Apply")
 
 
