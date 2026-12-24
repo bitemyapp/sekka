@@ -3520,7 +3520,7 @@ fn sidebar_thread_cards_show_their_project_name() {
     app.conversation_mut(idle_docs).unwrap().project = Some("long-proj".into());
     // Also verify a merged PR badge renders cleanly.
     let working = app.recent().into_iter().find(|c| c.daemon_running).unwrap().id;
-    app.conversation_mut(working).unwrap().pr = Some(PrInfo { number: 498, state: PrState::Merged });
+    app.conversation_mut(working).unwrap().pr = Some(PrInfo { number: 498, state: PrState::Merged, url: None });
 
     let h = harness_from(app);
     let w = h.window();
@@ -3604,7 +3604,7 @@ fn sidebar_thread_cards_show_their_project_name() {
     );
     assert_eq!(
         pr_app.conversation(cid).unwrap().effective_pr(None),
-        Some(PrInfo { number: 536, state: PrState::Open })
+        Some(PrInfo { number: 536, state: PrState::Open, url: Some("https://github.com/theoogabear/sekka/pull/536".into()) })
     );
 }
 

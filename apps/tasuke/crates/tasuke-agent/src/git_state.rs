@@ -7,6 +7,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Mutex;
 use std::time::UNIX_EPOCH;
 
 use serde::{Deserialize, Serialize};
@@ -216,7 +217,15 @@ pub fn git_fingerprint(root: &Path) -> Option<u64> {
     Some(hash)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The git commands this thread has run, for tests of what a look costs.
+    static GIT_RUNS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 fn git_cmd(dir: &Path, args: &[&str]) -> Option<String> {
+    #[cfg(test)]
+    GIT_RUNS.with_borrow_mut(|r| r.push(args.join(" ")));
     let out = Command::new("git")
         .env("GIT_OPTIONAL_LOCKS", "0")
         .arg("-C")
@@ -230,6 +239,35 @@ fn git_cmd(dir: &Path, args: &[&str]) -> Option<String> {
         return None;
     }
     Some(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// Answers of [`git_fixed`] kept before starting over.
+const MAX_FIXED_ANSWERS: usize = 1024;
+
+/// Run a git command whose answer can't change, and remember it: one about
+/// commits named by their full hashes. The rail looks every few seconds, and
+/// most branches haven't moved since the last look.
+fn git_fixed(dir: &Path, args: &[&str]) -> Option<String> {
+    static ANSWERS: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
+    let key = args.join("\0");
+    let known = |m: &Option<HashMap<String, String>>| m.as_ref().and_then(|m| m.get(&key).cloned());
+    if let Some(out) = known(&ANSWERS.lock().unwrap_or_else(|e| e.into_inner())) {
+        return Some(out);
+    }
+    let out = git_cmd(dir, args)?;
+    let mut answers = ANSWERS.lock().unwrap_or_else(|e| e.into_inner());
+    let answers = answers.get_or_insert_default();
+    if answers.len() >= MAX_FIXED_ANSWERS {
+        answers.clear();
+    }
+    answers.insert(key, out.clone());
+    Some(out)
+}
+
+/// The Git directory `root` shares with its repository's other worktrees.
+pub fn common_dir(root: &Path) -> Option<PathBuf> {
+    let dir = resolve_git_common_dir(&resolve_git_dir(root)?);
+    Some(dir.canonicalize().unwrap_or(dir))
 }
 
 #[derive(Default)]
@@ -307,10 +345,26 @@ fn inspect_dirty(wt_path: &Path) -> DirtySummary {
     };
 
     let mut numstat: HashMap<String, (usize, usize)> = HashMap::new();
-    if let Some(unstaged) = git_cmd(wt_path, &["diff", "--numstat"]) {
+    // Lines are counted only where the status has some: most worktrees are clean.
+    let (mut in_index, mut in_worktree) = (false, false);
+    for line in status_out.lines() {
+        match line.as_bytes() {
+            [b'1' | b'2', b' ', x, y, ..] => {
+                in_index |= *x != b'.';
+                in_worktree |= *y != b'.';
+            }
+            [b'u', b' ', ..] => (in_index, in_worktree) = (true, true),
+            _ => {}
+        }
+    }
+    if in_worktree
+        && let Some(unstaged) = git_cmd(wt_path, &["diff", "--numstat"])
+    {
         parse_numstat(&unstaged, &mut numstat);
     }
-    if let Some(staged) = git_cmd(wt_path, &["diff", "--cached", "--numstat"]) {
+    if in_index
+        && let Some(staged) = git_cmd(wt_path, &["diff", "--cached", "--numstat"])
+    {
         parse_numstat(&staged, &mut numstat);
     }
 
@@ -654,6 +708,7 @@ pub fn inspect_repo(root: &Path, pr_bases: &HashMap<String, String>) -> Option<R
     .unwrap_or_default();
     let raw_branches = parse_branches(&ref_out);
     let local_names: HashSet<String> = raw_branches.iter().map(|b| b.name.clone()).collect();
+    let oids: HashMap<String, String> = raw_branches.iter().map(|b| (b.name.clone(), b.full_oid.clone())).collect();
 
     let default_branch = git_cmd(root, &["symbolic-ref", "--short", "refs/remotes/origin/HEAD"])
         .map(|s| s.trim().strip_prefix("origin/").unwrap_or(s.trim()).to_owned())
@@ -705,7 +760,7 @@ pub fn inspect_repo(root: &Path, pr_bases: &HashMap<String, String>) -> Option<R
             continue;
         }
         let mut inferred: Option<String> = None;
-        if let Some(rev_out) = git_cmd(root, &["rev-list", "--first-parent", "--max-count=60", &b.name]) {
+        if let Some(rev_out) = git_fixed(root, &["rev-list", "--first-parent", "--max-count=60", &b.full_oid]) {
             let oids: Vec<&str> = rev_out.lines().map(str::trim).filter(|s| !s.is_empty()).collect();
             // Prefer exact-same-commit trunk or checked-out parent at index 0 only if trunk matches; otherwise walk ancestors.
             if let Some(first) = oids.first()
@@ -740,10 +795,10 @@ pub fn inspect_repo(root: &Path, pr_bases: &HashMap<String, String>) -> Option<R
         let (ahead, behind) = if is_trunk {
             (b.upstream_ahead, b.upstream_behind)
         } else if let Some(parent) = parent_branch.as_deref()
-            && local_names.contains(parent)
+            && let Some(parent) = oids.get(parent)
         {
-            let range = format!("{parent}...{}", b.name);
-            git_cmd(root, &["rev-list", "--left-right", "--count", &range])
+            let range = format!("{parent}...{}", b.full_oid);
+            git_fixed(root, &["rev-list", "--left-right", "--count", &range])
                 .map(|o| parse_ahead_behind(&o))
                 .unwrap_or((0, 0))
         } else {
@@ -752,9 +807,9 @@ pub fn inspect_repo(root: &Path, pr_bases: &HashMap<String, String>) -> Option<R
 
         let mut recent_commits = Vec::new();
         if is_trunk {
-            if let Some(log_out) = git_cmd(
+            if let Some(log_out) = git_fixed(
                 root,
-                &["log", &format!("-n{MAX_TRUNK_COMMITS}"), "--format=%h%x1f%ct%x1f%s", &b.name],
+                &["log", &format!("-n{MAX_TRUNK_COMMITS}"), "--format=%h%x1f%ct%x1f%s", &b.full_oid],
             ) {
                 for line in log_out.lines() {
                     let cols: Vec<&str> = line.split('\x1f').collect();
@@ -770,10 +825,10 @@ pub fn inspect_repo(root: &Path, pr_bases: &HashMap<String, String>) -> Option<R
         } else if commit_logs_fetched < MAX_COMMIT_LOG_BRANCHES
             && (worktree_path.is_some() || ahead > 0)
             && let Some(parent) = parent_branch.as_deref()
-            && local_names.contains(parent)
+            && let Some(parent) = oids.get(parent)
         {
-            let range = format!("{parent}..{}", b.name);
-            if let Some(log_out) = git_cmd(
+            let range = format!("{parent}..{}", b.full_oid);
+            if let Some(log_out) = git_fixed(
                 root,
                 &["log", &format!("-n{MAX_RECENT_COMMITS}"), "--format=%h%x1f%ct%x1f%s", &range],
             ) {
@@ -937,6 +992,59 @@ mod tests {
         assert_ne!(fp_clean, fp_staged);
         let _ = fp_dirty;
 
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// The rail looks again every few seconds: what can't have changed isn't
+    /// asked of git again, and a clean worktree is one command.
+    #[test]
+    fn looking_again_asks_git_only_what_can_have_changed() {
+        let base = std::env::temp_dir().join(format!("tasuke-git-again-{}", crate::ids::random_hex(4)));
+        let repo = base.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        run_git(&repo, &["init", "-b", "main"]);
+        run_git(&repo, &["config", "user.email", "test@example.com"]);
+        run_git(&repo, &["config", "user.name", "Test"]);
+        std::fs::write(repo.join("a.txt"), "one\n").unwrap();
+        run_git(&repo, &["add", "."]);
+        run_git(&repo, &["commit", "-m", "first"]);
+        for i in 0..4 {
+            let (wt, branch) = (base.join(format!("wt{i}")), format!("feat/{i}"));
+            run_git(&repo, &["worktree", "add", "-b", &branch, wt.to_str().unwrap(), "main"]);
+            std::fs::write(wt.join("b.txt"), format!("{i}\n")).unwrap();
+            run_git(&wt, &["add", "."]);
+            run_git(&wt, &["commit", "-m", &format!("work {i}")]);
+        }
+        let look = || {
+            GIT_RUNS.with_borrow_mut(Vec::clear);
+            let snap = inspect_repo(&repo, &HashMap::new()).expect("a snapshot");
+            (snap, GIT_RUNS.with_borrow(Vec::clone))
+        };
+        let (first, _) = look();
+        let (again, runs) = look();
+        assert_eq!(first.branches, again.branches);
+        assert_eq!(first.worktrees, again.worktrees);
+        let count = |cmd: &str| runs.iter().filter(|r| r.starts_with(cmd)).count();
+        assert_eq!(count("status"), 5, "each worktree is looked at: {runs:?}");
+        assert_eq!(count("diff"), 0, "clean worktrees have no lines to count: {runs:?}");
+        assert_eq!(count("rev-list") + count("log"), 0, "no branch moved: {runs:?}");
+
+        // An edit that isn't staged and a new commit are both still seen.
+        std::fs::write(repo.join("a.txt"), "one\ntwo\n").unwrap();
+        let wt = base.join("wt0");
+        std::fs::write(wt.join("c.txt"), "c\n").unwrap();
+        run_git(&wt, &["add", "."]);
+        run_git(&wt, &["commit", "-m", "more work"]);
+        let (moved, runs) = look();
+        assert_eq!((moved.worktrees[0].dirty.modified, moved.worktrees[0].dirty.added_lines), (1, 1));
+        let b = moved.branches.iter().find(|b| b.name == "feat/0").unwrap();
+        assert_eq!((b.ahead, b.behind, b.recent_commits[0].subject.as_str()), (2, 0, "more work"));
+        assert_eq!(runs.iter().filter(|r| r.starts_with("diff")).count(), 1, "{runs:?}");
+
+        // Staged lines are counted too.
+        run_git(&repo, &["add", "a.txt"]);
+        let (staged, _) = look();
+        assert_eq!((staged.worktrees[0].dirty.staged, staged.worktrees[0].dirty.added_lines), (1, 1));
         let _ = std::fs::remove_dir_all(&base);
     }
 

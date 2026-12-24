@@ -3271,7 +3271,6 @@ mod tests {
         assert!(offered.contains(&"machine_telemetry".to_owned()), "{offered:?}");
     }
     #[test]
-    #[test]
     fn link_pull_request_and_link_issue_tools_parse_approve_and_persist() {
         let dir = crate::options::DataDir::new(std::env::temp_dir().join(format!(
             "tasuke-tools-links-{}",

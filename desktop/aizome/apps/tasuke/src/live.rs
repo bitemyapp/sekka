@@ -2513,6 +2513,8 @@ pub fn inspect_git_repos(
 
     let mut updated = Vec::new();
     let mut fps = prev_fps.clone();
+    // Folders of one repository (two projects on two of its worktrees) share a look.
+    let mut looks: HashMap<std::path::PathBuf, (&HashMap<String, String>, agent::git_state::RepoSnapshot)> = HashMap::new();
     for (root_str, pr_bases) in targets {
         let root = std::path::Path::new(root_str);
         let Some(fp) = agent::git_state::git_fingerprint(root) else {
@@ -2523,8 +2525,20 @@ pub fn inspect_git_repos(
             continue;
         }
         fps.insert(root_str.clone(), fp);
-        let Some(snap) = agent::git_state::inspect_repo(root, pr_bases) else {
-            continue;
+        let common = agent::git_state::common_dir(root);
+        let shared = common.as_ref().and_then(|c| looks.get(c)).filter(|(bases, _)| *bases == pr_bases);
+        let snap = if let Some((_, look)) = shared {
+            let mut snap = look.clone();
+            (snap.root, snap.fingerprint) = (root.display().to_string(), fp);
+            snap
+        } else {
+            let Some(snap) = agent::git_state::inspect_repo(root, pr_bases) else {
+                continue;
+            };
+            if let Some(common) = common {
+                looks.insert(common, (pr_bases, snap.clone()));
+            }
+            snap
         };
         let worktrees = snap
             .worktrees
@@ -4006,6 +4020,33 @@ pub fn load_usage(
 mod tests {
     use super::*;
     use crate::agent::Kind;
+
+    /// Two projects on two worktrees of one repository: each gets the whole of it, under its own folder.
+    #[test]
+    fn folders_of_one_repository_share_a_look() {
+        let base = std::env::temp_dir().join(format!("tasuke-shared-look-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (repo, wt) = (base.join("repo"), base.join("wt"));
+        std::fs::create_dir_all(&repo).unwrap();
+        let git = |args: &[&str]| {
+            let ok = std::process::Command::new("git").arg("-C").arg(&repo).args(args).output().unwrap().status.success();
+            assert!(ok, "git {args:?}");
+        };
+        git(&["init", "-b", "main"]);
+        git(&["-c", "user.name=T", "-c", "user.email=t@example.com", "commit", "--allow-empty", "-m", "first"]);
+        git(&["worktree", "add", "-b", "feat/a", wt.to_str().unwrap()]);
+        let roots = [&repo, &wt].map(|p| p.display().to_string());
+        let targets = roots.clone().map(|r| (r, std::collections::HashMap::new()));
+        let (looks, fps) = inspect_git_repos(&targets, &std::collections::HashMap::new(), true);
+        assert_eq!(looks.iter().map(|(r, _)| r.clone()).collect::<Vec<_>>(), roots);
+        for (root, snap) in &looks {
+            assert_eq!((&snap.root, snap.worktrees.len(), snap.branches.len()), (root, 2, 2));
+            assert_eq!(Some(&snap.fingerprint), fps.get(root));
+        }
+        // Nothing changed, so nothing is looked at again.
+        assert!(inspect_git_repos(&targets, &fps, false).0.is_empty());
+        let _ = std::fs::remove_dir_all(&base);
+    }
 
     #[test]
     fn agent_calls_are_put_in_the_window_s_words() {

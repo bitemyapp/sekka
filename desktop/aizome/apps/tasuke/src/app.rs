@@ -3543,7 +3543,7 @@ impl Tasuke {
             return false;
         }
         if self.page == Page::Projects
-            && (self.project_editor_open || self.project_editing_id.is_some() || self.t3_import.open)
+            && (self.project_editor_open || self.project_editing_id.is_some())
         {
             return false;
         }
