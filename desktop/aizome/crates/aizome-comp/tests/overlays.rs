@@ -62,6 +62,85 @@ fn the_switcher_goes_down_to_windows_and_escape_cancels() {
 }
 
 #[test]
+fn the_switcher_stays_open_when_closing_windows() {
+    let c = Compositor::start(Options::default());
+    let _a1 = c.client(Spec::new("org.example.alpha", 0x2222cc).title("Alpha one"));
+    let a1 = c.wait_window("org.example.alpha");
+    let _a2 = c.client(Spec::new("org.example.alpha", 0x3333dd).title("Alpha two"));
+    c.wait_windows("two alphas", |ws| ws.len() == 2);
+    let a2 = c.windows().into_iter().find(|w| w.app_id == "org.example.alpha" && w.id != a1.id).unwrap();
+    let _b = c.client(Spec::new("org.example.beta", 0x22cc22).title("Beta one"));
+    c.wait_windows("beta focused", |ws| ws.iter().any(|w| w.app_id == "org.example.beta" && w.focused));
+    let _g = c.client(Spec::new("org.example.gamma", 0xcc2222).title("Gamma one"));
+    c.wait_windows("gamma focused", |ws| ws.iter().any(|w| w.app_id == "org.example.gamma" && w.focused));
+
+    // MRU apps: [Gamma, Beta, Alpha]. ❖Tab selects Beta (index 1).
+    c.ok(Request::Synthesize { events: vec![key("super", true), key("tab", true), key("tab", false)] });
+    c.settle();
+    // W closes Beta's window and keeps the switcher open, now on Alpha.
+    c.ok(Request::Synthesize { events: vec![key("w", true), key("w", false)] });
+    c.wait_windows("beta closed", |ws| ws.iter().all(|w| w.app_id != "org.example.beta"));
+    c.settle();
+    assert!(!near(c.screenshot().px(640, 400), rgb(0xcc2222)), "switcher stays open over Gamma after W");
+
+    // Step into Alpha's windows row (selects A1, its second MRU window) and close A1.
+    c.ok(Request::Synthesize { events: vec![key("down", true), key("down", false), key("w", true), key("w", false)] });
+    c.wait_windows("alpha one closed", |ws| ws.iter().all(|w| w.id != a1.id));
+    c.settle();
+    assert!(
+        !near(c.screenshot().px(640, 400), rgb(0xcc2222)),
+        "switcher stays open over Gamma after closing a window in the windows row"
+    );
+
+    // Releasing ❖ activates Alpha's remaining window (A2).
+    c.ok(Request::Synthesize { events: vec![key("super", false)] });
+    c.wait_windows("alpha two focused", |ws| ws.iter().any(|w| w.id == a2.id && w.focused));
+
+    // Open again (MRU: [Alpha, Gamma]; ❖Tab selects Gamma), Q quits Gamma,
+    // leaving only Alpha; then W closes Alpha and the empty switcher closes itself.
+    c.ok(Request::Synthesize { events: vec![key("super", true), key("tab", true), key("tab", false)] });
+    c.settle();
+    c.ok(Request::Synthesize { events: vec![key("q", true), key("q", false)] });
+    c.wait_windows("gamma quit", |ws| ws.iter().all(|w| w.app_id != "org.example.gamma"));
+    c.settle();
+    assert!(
+        !near(c.screenshot().px(640, 400), rgb(0x3333dd)),
+        "switcher stays open over Alpha after Q while windows remain"
+    );
+
+    c.ok(Request::Synthesize { events: vec![key("w", true), key("w", false)] });
+    c.wait_windows("all windows closed", |ws| ws.is_empty());
+    c.settle();
+    assert!(near(c.screenshot().px(640, 400), rgb(0x16161e)), "switcher closes once the last window is gone");
+    c.ok(Request::Synthesize { events: vec![key("super", false)] });
+}
+
+#[test]
+fn the_switcher_stays_open_when_hiding_an_app() {
+    let c = Compositor::start(Options::default());
+    let _a = c.client(Spec::new("org.example.alpha", 0x2222cc).title("Alpha one"));
+    let wa = c.wait_window("org.example.alpha");
+    let _b = c.client(Spec::new("org.example.beta", 0x22cc22).title("Beta one"));
+    let wb = c.wait_window("org.example.beta");
+    c.wait_windows("beta focused", |ws| ws.iter().any(|w| w.id == wb.id && w.focused));
+
+    // ❖Tab selects Alpha; H hides Alpha without dismissing the switcher.
+    c.ok(Request::Synthesize { events: vec![key("super", true), key("tab", true), key("tab", false)] });
+    c.settle();
+    c.ok(Request::Synthesize { events: vec![key("h", true), key("h", false)] });
+    c.wait_windows("alpha hidden", |ws| ws.iter().any(|w| w.id == wa.id && w.hidden));
+    c.settle();
+    assert!(!near(c.screenshot().px(640, 400), rgb(0x22cc22)), "switcher stays open over Beta after H");
+
+    // Tab moves to Beta; releasing ❖ keeps Alpha hidden and focuses Beta.
+    c.ok(Request::Synthesize { events: vec![key("tab", true), key("tab", false), key("super", false)] });
+    c.settle();
+    let ws = c.windows();
+    assert!(ws.iter().any(|w| w.id == wa.id && w.hidden), "alpha remains hidden");
+    assert!(ws.iter().any(|w| w.id == wb.id && w.focused), "beta stays focused");
+}
+
+#[test]
 fn the_overview_shows_desks_and_moves_windows() {
     let c = Compositor::start(Options::default());
     let _a = c.client(Spec::new("test.a", 0xcc2222).title("Red"));

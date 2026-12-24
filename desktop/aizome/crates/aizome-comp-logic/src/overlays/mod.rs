@@ -193,26 +193,50 @@ pub fn start_area_pick(state: &mut State, report: Option<area::Report>) {
 }
 
 /// A window closed: overlays forget it.
-pub fn window_gone(l: &mut Logic, id: WinId) {
-    if let Some(sw) = &mut l.overlays.switcher {
-        for app in &mut sw.apps {
-            app.windows.retain(|w| *w != id);
+pub fn window_gone(st: &mut State, id: WinId) {
+    let redraw = {
+        let l = st.lg.m();
+        let mut redraw = None;
+        if let Some(sw) = &mut l.overlays.switcher {
+            let prev_app = sw.app;
+            let prev_app_id = sw.apps.get(prev_app).map(|a| a.app_id.clone());
+            let mut touched = false;
+            for app in &mut sw.apps {
+                let before = app.windows.len();
+                app.windows.retain(|w| *w != id);
+                if app.windows.len() != before {
+                    touched = true;
+                }
+            }
+            if touched {
+                redraw = Some(sw.output.clone());
+                sw.apps.retain(|a| !a.windows.is_empty());
+                if sw.apps.is_empty() {
+                    l.overlays.switcher = None;
+                } else if let Some(idx) =
+                    prev_app_id.as_deref().and_then(|aid| sw.apps.iter().position(|a| a.app_id == aid))
+                {
+                    sw.app = idx;
+                    sw.win = sw.win.min(sw.apps[sw.app].windows.len() - 1);
+                } else {
+                    sw.app = prev_app.min(sw.apps.len() - 1);
+                    sw.windows_tier = false;
+                    sw.win = 0;
+                }
+            }
         }
-        sw.apps.retain(|a| !a.windows.is_empty());
-        if sw.apps.is_empty() {
-            l.overlays.switcher = None;
-        } else {
-            sw.app = sw.app.min(sw.apps.len() - 1);
-            sw.win = sw.win.min(sw.apps[sw.app].windows.len().saturating_sub(1));
+        if l.overlays.marking.as_ref().is_some_and(|m| m.win == id) {
+            l.overlays.marking = None;
         }
-    }
-    if l.overlays.marking.as_ref().is_some_and(|m| m.win == id) {
-        l.overlays.marking = None;
-    }
-    if let Some(ov) = &mut l.overlays.overview
-        && ov.drag.is_some_and(|d| d.0 == id)
-    {
-        ov.drag = None;
+        if let Some(ov) = &mut l.overlays.overview
+            && ov.drag.is_some_and(|d| d.0 == id)
+        {
+            ov.drag = None;
+        }
+        redraw
+    };
+    if let Some(out) = redraw {
+        st.az.queue_redraw(&out);
     }
 }
 

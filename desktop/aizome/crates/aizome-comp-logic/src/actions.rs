@@ -1268,7 +1268,7 @@ pub fn window_unmapped(st: &mut State, id: WinId) {
     st.az.ipc.emit(&Event::WindowClosed { id });
     st.emit_desks();
     crate::input::window_gone(st, id);
-    crate::overlays::window_gone(st.lg.m(), id);
+    crate::overlays::window_gone(st, id);
     st.apply_refocus(r);
     st.az.window_outputs_dirty = true;
 }

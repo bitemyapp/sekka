@@ -172,26 +172,20 @@ pub fn key(state: &mut State, syms: &[Keysym], mods: Mods, pressed: bool) -> Opt
         close(state, false);
         return Some(KeyDecision::Swallow);
     } else if is(keysyms::KEY_q) {
-        // Quit the app: ask every window of it to close.
+        // Quit the app: ask every window of it to close, keeping the switcher open.
         let ws = sw.apps[sw.app].windows.clone();
         for w in ws {
             state.close_window(w);
         }
-        close(state, false);
-        return Some(KeyDecision::Swallow);
     } else if is(keysyms::KEY_w) {
         let app = &sw.apps[sw.app];
         let w = if sw.windows_tier { app.windows.get(sw.win).copied() } else { app.windows.first().copied() };
         if let Some(w) = w {
             state.close_window(w);
         }
-        close(state, false);
-        return Some(KeyDecision::Swallow);
     } else if is(keysyms::KEY_h) {
         let a = sw.apps[sw.app].app_id.clone();
-        close(state, false);
         state.hide_app(&a);
-        return Some(KeyDecision::Swallow);
     } else if is(keysyms::KEY_Super_L)
         || is(keysyms::KEY_Super_R)
         || is(keysyms::KEY_Shift_L)
