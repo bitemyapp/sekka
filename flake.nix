@@ -792,6 +792,39 @@
             ];
           assert lib.all installs programs;
           pkgs.writeText "tatami.desktop" entry.text;
+        # Aizome's shell takes org.freedesktop.Notifications a moment after its
+        # session starts. With Tatami beside it, D-Bus must have nothing of
+        # its own to start for a program that asks for the name sooner.
+        aizome-notifications-name =
+          let
+            installed =
+              (import ./nix/reference-systems.nix {
+                inherit inputs applicationCatalog;
+                desktops = [
+                  "aizome"
+                  "tatami"
+                ];
+                applications = [ ];
+                redistributable = true;
+              }).together.config;
+            profile = installed.system.path;
+          in
+          assert builtins.elem profile installed.services.dbus.packages;
+          pkgs.runCommand "aizome-notifications-name" { } ''
+            services=
+            for package in ${toString installed.services.dbus.packages}; do
+              if [ -d "$package/share/dbus-1/services" ]; then
+                services="$services $package/share/dbus-1/services"
+              fi
+            done
+            # The profile's services are there to look at: Aizome's own is one.
+            grep -RqFx Name=org.freedesktop.impl.portal.desktop.aizome ${profile}/share/dbus-1/services
+            if grep -RFx Name=org.freedesktop.Notifications $services; then
+              echo "D-Bus would start this instead of waiting for Aizome's shell" >&2
+              exit 1
+            fi
+            touch $out
+          '';
         tatami = self.packages.${system}.tatami;
         tatami-recording = import ./nix/tatami-recording-test.nix {
           inherit pkgs;
