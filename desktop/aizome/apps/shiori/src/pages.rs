@@ -22,8 +22,7 @@ use aizome_kit::theme::FontSpec;
 use aizome_kit::widget::{
     Event, EventCx, FocusRing, Focusable, LayoutCx, PaintCx, SemanticRole, Semantics, Status, Widget,
 };
-use aizome_kit::widgets::layout::Axis;
-use aizome_kit::{MsgSender, column};
+use aizome_kit::{MsgSender, ScrollAxis, ScrollBarEvent, ScrollBars, ScrollMetrics, ScrollRange, column};
 
 use crate::app::{Doc, Drag, Hover, Load, Msg, Nav, Seen, Shiori};
 use crate::layout::Layout;
@@ -72,7 +71,6 @@ pub struct Pages {
     pub lines: Rc<Vec<Rect>>,
     pub hover: Hover,
     pub dragging: bool,
-    pub bar: bool,
     pub report: Option<Reporter>,
 }
 
@@ -144,33 +142,6 @@ impl Pages {
             ));
         }
         out
-    }
-
-    /// The scroll bars' thumbs (view points), when they show: the vertical
-    /// one, and the horizontal one when the pages are wider than the view.
-    fn bar_rects(&self, size: Size) -> [Option<Rect>; 2] {
-        if !self.bar {
-            return [None, None];
-        }
-        let (content, view) = (self.layout.size, size);
-        let tall = content.height > view.height + 0.5;
-        let wide = content.width > view.width + 0.5;
-        let vertical = tall.then(|| {
-            let track = Rect::new(size.width - 6.0, 2.0, size.width - 2.0, size.height - 2.0);
-            let len = (track.height() * view.height / content.height).clamp(24.0, track.height());
-            let t = (self.scroll.1 / (content.height - view.height)).clamp(0.0, 1.0);
-            let y = track.y0 + (track.height() - len) * t;
-            Rect::new(track.x0, y.round(), track.x1, (y + len).round())
-        });
-        let horizontal = wide.then(|| {
-            let end = size.width - if tall { 8.0 } else { 2.0 };
-            let track = Rect::new(2.0, size.height - 6.0, end, size.height - 2.0);
-            let len = (track.width() * view.width / content.width).clamp(24.0, track.width());
-            let t = (self.scroll.0 / (content.width - view.width)).clamp(0.0, 1.0);
-            let x = track.x0 + (track.width() - len) * t;
-            Rect::new(x.round(), track.y0, (x + len).round(), track.y1)
-        });
-        [vertical, horizontal]
     }
 }
 
@@ -247,7 +218,6 @@ pub fn pages_of(app: &Shiori, d: &Doc) -> Pages {
         lines: Rc::new(lines),
         hover: d.hover,
         dragging: d.drag.is_some(),
-        bar: d.bar_until > app.ticks || matches!(d.drag, Some(Drag::Bar(_))),
         report: app.stream.clone().map(|tx| Reporter { tx, last: d.reported.clone() }),
     }
 }
@@ -256,14 +226,20 @@ fn middle(content: Element<Msg>) -> Element<Msg> {
     container(content).center().width(Fill).height(Fill).into()
 }
 
+fn hover_cursor(hover: Hover) -> Cursor {
+    match hover {
+        Hover::Link { .. } => Cursor::Pointer,
+        Hover::Text => Cursor::Text,
+        Hover::None => Cursor::Default,
+    }
+}
+
 /// The pages, and over them what's wrong if something is.
 pub fn pages_area(app: &Shiori, d: &Doc) -> Element<Msg> {
     let st = pages_of(app, d);
-    let cursor = match (d.drag, d.hover) {
-        (Some(Drag::Pan { .. }), _) => Cursor::Grabbing,
-        (_, Hover::Link { .. }) => Cursor::Pointer,
-        (_, Hover::Text) => Cursor::Text,
-        (_, Hover::None) => Cursor::Default,
+    let cursor = match d.drag {
+        Some(Drag::Pan { .. }) => Cursor::Grabbing,
+        _ => hover_cursor(d.hover),
     };
     let whole = st.whole_hash();
     let pages = Element::new(PagesWidget { st, whole }, Vec::new()).width(Fill).height(Fill).id("pages").label("Pages");
@@ -306,12 +282,21 @@ struct Laid {
     whole: u64,
     scroll: (f64, f64),
     parts: Vec<(Rect, u64)>,
-    bar: [Option<Rect>; 2],
 }
 
 struct PagesWidget {
     st: Pages,
     whole: u64,
+}
+
+impl PagesWidget {
+    fn bar_metrics(&self, size: Size) -> ScrollMetrics {
+        ScrollMetrics::both(
+            Rect::from_origin_size(Point::ZERO, size),
+            ScrollRange::new(self.st.scroll.1, size.height, self.st.layout.size.height),
+            ScrollRange::new(self.st.scroll.0, size.width, self.st.layout.size.width),
+        )
+    }
 }
 
 impl Widget for PagesWidget {
@@ -324,45 +309,26 @@ impl Widget for PagesWidget {
             if bc.max.width.is_finite() { bc.max.width } else { 400.0 },
             if bc.max.height.is_finite() { bc.max.height } else { 300.0 },
         ));
+        let metrics = self.bar_metrics(size);
         let parts = self.st.parts();
-        let bar = self.st.bar_rects(size);
         let scroll = self.st.scroll;
         let laid = cx.state::<Laid>();
         let same = laid.size == Some(size) && laid.whole == self.whole;
         let before = std::mem::replace(&mut laid.parts, parts.clone());
         let old_scroll = std::mem::replace(&mut laid.scroll, scroll);
-        let old_bar = std::mem::replace(&mut laid.bar, bar);
         laid.size = Some(size);
         laid.whole = self.whole;
+        ScrollBars::new().sync(cx, metrics);
         if !same {
             // The hash differs: it's all drawn again.
             return size;
         }
         let view = |r: &Rect| Rect::new(r.x0 - scroll.0, r.y0 - scroll.1, r.x1 - scroll.0, r.y1 - scroll.1);
-        // The bars' tracks, where they can show, are drawn again rather
-        // than moved.
-        let content = self.st.layout.size;
-        let tracks = [
-            (content.height > size.height + 0.5).then(|| Rect::new(size.width - 10.0, 0.0, size.width, size.height)),
-            (content.width > size.width + 0.5).then(|| Rect::new(0.0, size.height - 10.0, size.width, size.height)),
-        ];
         if old_scroll != scroll {
             let delta = Vec2::new(old_scroll.0 - scroll.0, old_scroll.1 - scroll.1);
-            let fixed: Vec<Rect> = tracks.iter().flatten().copied().collect();
             let viewport = Rect::from_origin_size(Point::ZERO, size);
-            cx.scrolled(viewport, delta, &fixed);
-            // The copy can carry a visible thumb off its fixed track.
-            for thumb in old_bar.into_iter().flatten() {
-                cx.invalidate_rect((thumb + delta).intersect(viewport));
-            }
-        } else {
-            for (i, track) in tracks.iter().enumerate() {
-                if let Some(t) = track
-                    && old_bar[i] != bar[i]
-                {
-                    cx.invalidate_rect(*t);
-                }
-            }
+            ScrollBars::new().notify_scrolled_in_layout(cx, metrics);
+            cx.scrolled(viewport, delta, &metrics.tracks());
         }
         let gone = before.iter().filter(|p| !parts.contains(p));
         let came = parts.iter().filter(|p| !before.contains(p));
@@ -382,6 +348,10 @@ impl Widget for PagesWidget {
         cx.canvas.clip_rect(b);
         paint_pages(cx.canvas, b, &self.st, theme);
         cx.canvas.restore();
+    }
+
+    fn paint_over(&self, cx: &mut PaintCx) {
+        ScrollBars::new().paint(cx);
     }
 
     fn hash(&self, h: &mut PaintHasher) {
@@ -405,7 +375,20 @@ impl Widget for PagesWidget {
     }
 
     fn event(&mut self, cx: &mut EventCx, event: &Event) -> Status {
-        match pages_event(event, cx.size(), &self.st) {
+        let size = cx.size();
+        match ScrollBars::new().event_with_content_drag(cx, event, self.st.dragging) {
+            ScrollBarEvent::ScrollTo { axis, offset } => {
+                let next = match axis {
+                    ScrollAxis::Vertical => (self.st.scroll.0, offset),
+                    ScrollAxis::Horizontal => (offset, self.st.scroll.1),
+                };
+                cx.emit(&MsgFn::new(Msg::ScrollTo(self.st.window, next)));
+                return Status::Handled;
+            }
+            ScrollBarEvent::Handled => return Status::Handled,
+            ScrollBarEvent::Ignored => {}
+        }
+        match pages_event(cx, event, &self.st, self.bar_metrics(size)) {
             Some(m) => {
                 cx.emit(&MsgFn::new(m));
                 Status::Handled
@@ -462,18 +445,6 @@ impl Widget for Escapes {
     }
 }
 
-/// Which scroll bar's track `pos` (view points) is on: the vertical one
-/// along the right, the horizontal one along the bottom.
-fn on_bar(st: &Pages, size: Size, pos: Point) -> Option<Axis> {
-    if st.layout.size.height > size.height + 0.5 && pos.x >= size.width - 12.0 {
-        Some(Axis::Vertical)
-    } else if st.layout.size.width > size.width + 0.5 && pos.y >= size.height - 12.0 {
-        Some(Axis::Horizontal)
-    } else {
-        None
-    }
-}
-
 fn hover_at(st: &Pages, pos: Point) -> Hover {
     let p = Point::new(st.scroll.0 + pos.x, st.scroll.1 + pos.y);
     if let Some((_, page, index)) = st.links.iter().find(|(r, _, _)| r.contains(p)) {
@@ -485,26 +456,28 @@ fn hover_at(st: &Pages, pos: Point) -> Hover {
     }
 }
 
-fn pages_event(ev: &Event, size: Size, st: &Pages) -> Option<Msg> {
+fn pages_event(cx: &mut EventCx, ev: &Event, st: &Pages, bars: ScrollMetrics) -> Option<Msg> {
     let w = st.window;
     match ev {
-        Event::PointerDown { pos, button: PointerButton::Left, clicks, mods } => match on_bar(st, size, *pos) {
-            Some(Axis::Vertical) => Some(Msg::BarPress(w, *pos)),
-            Some(Axis::Horizontal) => Some(Msg::HBarPress(w, *pos)),
-            None => Some(Msg::Press { window: w, at: *pos, clicks: *clicks, shift: mods.shift() }),
-        },
+        Event::PointerDown { pos, button: PointerButton::Left, clicks, mods } => {
+            Some(Msg::Press { window: w, at: *pos, clicks: *clicks, shift: mods.shift() })
+        }
         // The middle button takes hold of the pages, for moving about
         // them zoomed in without a sideways wheel.
         Event::PointerDown { pos, button: PointerButton::Middle, .. } if !st.dragging => Some(Msg::PanStart(w, *pos)),
         Event::PointerMove { pos, .. } if st.dragging => Some(Msg::DragTo(w, *pos)),
         Event::PointerMove { pos, .. } => {
-            let h = if on_bar(st, size, *pos).is_some() { Hover::None } else { hover_at(st, *pos) };
+            // The pages take the pointer, so their enclosing drop area's
+            // cursor doesn't apply. Only a bar that takes the press wins.
+            let h = if bars.hits_bar(*pos) { Hover::None } else { hover_at(st, *pos) };
+            cx.set_cursor(hover_cursor(h));
             (h != st.hover).then_some(Msg::Hover(w, h))
         }
         Event::PointerLeave if st.hover != Hover::None && !st.dragging => Some(Msg::Hover(w, Hover::None)),
         Event::PointerUp { button: PointerButton::Left | PointerButton::Middle, .. } if st.dragging => {
             Some(Msg::Release(w))
         }
+        Event::PointerCancel if st.dragging => Some(Msg::CancelDrag(w)),
         Event::Scroll { pos, delta, mods, .. } => {
             if mods.super_key() || mods.control() {
                 // A wheel's notch zooms by a tenth.
@@ -653,11 +626,6 @@ pub fn paint_pages(c: &mut Canvas, bounds: Rect, st: &Pages, theme: &Theme) {
         if c.needs(v.inflate(1.0, 1.0)) {
             c.stroke(&v, &edge, CURRENT_EDGE);
         }
-    }
-    // The scroll bars, while scrolling.
-    for thumb in st.bar_rects(bounds.size()).into_iter().flatten() {
-        let t = Rect::new(bounds.x0 + thumb.x0, bounds.y0 + thumb.y0, bounds.x0 + thumb.x1, bounds.y0 + thumb.y1);
-        fill(c, t, theme.line2().mix(theme.text3(), 0.35));
     }
     if let Some(r) = &st.report {
         let seen = Seen { view: bounds.size(), scale: s };

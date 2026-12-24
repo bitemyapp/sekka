@@ -707,6 +707,8 @@ impl Program for Kura {
                     self.collect(n);
                 }
                 DragEvent::Cancel => {
+                    self.press = None;
+                    self.hover = None;
                     self.dragging = None;
                     self.drag_over = false;
                 }

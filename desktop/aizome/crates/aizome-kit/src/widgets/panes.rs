@@ -145,6 +145,11 @@ struct SplitWidget {
     at: f64,
 }
 
+/// How far either side of the rule's middle the divider takes the pointer.
+/// It reaches 3.5pt into the first pane, over the inner end of that pane's
+/// overlay scroll bar (whose track ends 2pt before the rule): the divider
+/// wins there, so a press beside it resizes rather than selecting a
+/// terminal's text (Hotaru's split tests), and the bar keeps the rest.
 const GRAB: f64 = 4.0;
 
 impl SplitWidget {
@@ -264,12 +269,22 @@ impl Widget for SplitWidget {
             Event::PointerDown { pos, button: PointerButton::Left, .. } if self.near(*pos) => {
                 let grab = self.along(*pos) - self.at;
                 cx.state::<SplitState>().dragging = Some(grab);
-                cx.capture_pointer();
+                cx.capture_drag(PointerButton::Left);
                 Status::Handled
             }
-            Event::PointerUp { .. } if cx.state::<SplitState>().dragging.is_some() => {
-                cx.state::<SplitState>().dragging = None;
+            Event::PointerUp { .. } | Event::PointerCancel if cx.state::<SplitState>().dragging.is_some() => {
+                // The divider can move under the pointer during layout,
+                // after the last hit test against its previous position.
+                let near = matches!(event, Event::PointerUp { pos, .. } if cx.is_hovered() && self.near(*pos));
+                let st = cx.state::<SplitState>();
+                st.dragging = None;
+                st.near = near;
                 cx.release_pointer();
+                if near {
+                    cx.set_cursor(self.cursor_for());
+                } else {
+                    cx.reset_cursor();
+                }
                 cx.invalidate();
                 Status::Handled
             }
@@ -277,7 +292,7 @@ impl Widget for SplitWidget {
                 if std::mem::take(&mut cx.state::<SplitState>().near) {
                     let d = self.divider(cx.size());
                     cx.invalidate_rect(d);
-                    cx.set_cursor(Cursor::Default);
+                    cx.reset_cursor();
                 }
                 Status::Ignored
             }

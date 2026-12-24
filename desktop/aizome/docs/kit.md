@@ -138,7 +138,8 @@ when the weight is written in the code, so that zero fails to build), and points
 | `column![a, b, c]`, `row![…]` | `.spacing(p)`, `.padding(p)` (a number, `[v, h]` or `[t, r, b, l]`), `.align(Align::Center)` across. Rows centre across by default. `aizome_kit::widgets::layout::column(vec)` for a built `Vec`. |
 | `stack![base, over]` | Over one another, the last on top; `.align_x/.align_y`. |
 | `container(el)` | `.padding`, `.fill(Tone::Chrome)`, `.border(Edge::Line)`, `.edges(Edge::BevelLo, Sides::BOTTOM)`, `.bevel()` (the top highlight), `.floating()` (raised, `bevel_lo` edge and the hard shadow), `.center()`, `.align_x/.align_y`, `.clip()`. |
-| `scroll(el)` | `.horizontal()`, `.both()`. Momentum from touchpads, thin overlay bars that show while it moves and drag, Page Up/Down, Home/End, the arrows (when it has the focus, or nothing does). A control focused out of sight is scrolled into view. |
+| `scroll(el)` | `.horizontal()`, `.both()`. Momentum from touchpads, thin overlay bars that show while it moves, widen on hover and drag (their strip takes left presses over children; right clicks, drops and the wheel still reach them), Page Up/Down, Home/End, the arrows (when it has the focus, or nothing does). A control focused out of sight is scrolled into view. |
+| `scrollbar(axis, range)` | A standalone scroll bar (`ScrollAxis::Vertical` / `Horizontal`, `ScrollRange::new(offset, visible, content)`) with `.on_scroll(f)` and `.always_visible(b)`, for views that keep their scroll offset in program state. |
 | `split(a, b)` | A divider to drag; `.vertical()`, `.ratio(r)`, `.first_size(p)`, `.min_sizes(a, b)`, `.on_resize(f)`. |
 | `sidebar_layout(sidebar, content)` | Settings' and Files' layout: a 200pt `sunk` sidebar (draggable) beside the content. Fill it with `caption("System")` and `sidebar_item(Icon::Wifi, "Network", selected).on_press(msg).detail("3")`. |
 | `spacer()`, `space(p)`, `divider()` | A stretch along a row or column; a fixed gap; a 1pt rule (`.vertical()`, `.engraved()`). |
@@ -212,7 +213,8 @@ line gone to) is scrolled into view, a third of the way down if it was far
 out of sight. `.on_click(|char, mods| Option<Msg>)` takes the clicks the program
 cares about (a task's `[ ]`, a link with ❖) instead of placing the caret;
 `.text_color(c)` and `.caret_color(c)` are for an editor on a ground of
-its own colour (a sticky note).
+its own colour (a sticky note). Its overlay scroll bars (vertical, plus
+horizontal when `.wrap(false)`) click and drag without moving the caret.
 
 ### Collections
 
@@ -417,6 +419,34 @@ to move the pixels and redraws the exposed strips, changed content and
 `fixed` rectangles. The kit's scroll views, lists, tables, outlines and
 editor use this path.
 
+Use `ScrollBars` (`ScrollMetrics`, `ScrollRange`, `ScrollBarEvent`) for
+overlay scroll bars in a custom scrollable widget instead of drawing or
+dragging a thumb by hand: call `sync` in `layout`, return
+`!self.bars.hits_bar(pos)` from `hit_children`, draw with `paint` in
+`paint_over`, call `notify_scrolled` (or `notify_scrolled_in_layout`) on
+wheel/key scrolls, route pointer and timer events through `event` before
+content handling, and pass `metrics.tracks()` as `fixed` to `cx.scrolled`.
+
+The hover strip extends two points beyond the press target. If the content
+also supports selection, panning or resizing, use
+`bars.event_with_content_drag(cx, event, dragging)`. A click in that strip
+keeps the bar wide. Dragging away clears the hover even when the pointer
+stays inside the widget.
+
+Use `cx.capture_drag(PointerButton::Left)` for a drag that belongs to one
+button. Pressing another button during the drag cannot start a second
+gesture or finish the first. The drag keeps its cursor as the pointer
+crosses other widgets. On release, `cx.reset_cursor()` restores the cursor
+of the widget under the pointer. Widgets that handle several buttons at
+once can use `cx.capture_pointer()`.
+
+When the window loses pointer capture, `Event::PointerCancel` ends the
+press. Clear pending drags and resizes without committing a click. The kit
+discards a late release from a cancelled press. It does the same when the
+pressed widget leaves the window, with no event: its state goes with it.
+`Event::PointerLeave` clears hover on the previous hot widget and any
+ancestors the pointer left. A drag can continue outside the widget.
+
 Use `fixed` for drawing that stays over the content, such as a scrollbar
 track. The kit redraws each rectangle at the position supplied. If an
 event invalidates the old thumb before the copy, Sidestep also carries
@@ -435,6 +465,8 @@ rectangle, the kit redraws the region in full.
 For a parent that paints over its children, `Widget::fixed_over_children`
 gives the kit the parent's local rectangles to repair when a child scrolls
 beneath them. Form boxes use it for the separator rules between rows.
+Tables include both scroll tracks and the sticky header here, even though
+the header moves sideways when the table itself scrolls.
 
 A widget that lies over others and takes only drags says so with
 `drags_only` (the shell's `drawn(..).drags_only()`, such as the Deskbar's

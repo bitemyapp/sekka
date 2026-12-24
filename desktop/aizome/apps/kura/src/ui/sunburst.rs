@@ -308,6 +308,7 @@ impl Burst {
                 (t != self.hover).then_some(Msg::Hover(t))
             }
             Event::PointerLeave => (self.hover.is_some() && self.press.is_none()).then_some(Msg::Hover(None)),
+            Event::PointerCancel if self.press.is_some() => Some(Msg::Drag(DragEvent::Cancel)),
             Event::PointerDown { pos, button: PointerButton::Left, .. } => {
                 self.target(&geo, *pos).map(|t| Msg::Press(Some((t, *pos))))
             }

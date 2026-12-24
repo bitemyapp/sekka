@@ -220,6 +220,19 @@ fn full_screen_controls_go_after_the_pointer_leaves_the_window_from_a_control() 
 }
 
 #[test]
+fn losing_capture_ends_a_scrub_and_resumes_playback() {
+    let mut h = harness();
+    let w = window(&h);
+    play_without_subtitles(&mut h, "chaptered.mkv");
+    let at = h.find_id(w, "timeline").unwrap().center();
+    h.press(w, at, aizome_kit::sidestep_ui::PointerButton::Left, 1);
+    let position = h.program().scrub.unwrap();
+    h.leave(w);
+    assert!(h.program().scrub.is_none());
+    until(&mut h, 2.0, |a| a.playing() && a.player.as_ref().is_some_and(|p| p.position() > position + 0.1));
+}
+
+#[test]
 fn timeline_is_aligned_and_seeks_at_the_bar_centre() {
     let mut h = harness();
     let w = window(&h);

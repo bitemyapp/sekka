@@ -55,6 +55,7 @@ pub enum Brush {
     Down(f64),
     Move(f64),
     Up(f64),
+    Cancel,
 }
 
 #[derive(Clone, Debug)]
@@ -1148,6 +1149,7 @@ impl Program for Nisshi {
                 let h = self.view.histogram.clone();
                 match b {
                     Brush::Down(f) => self.brush = Some((f, f)),
+                    Brush::Cancel => self.brush = None,
                     Brush::Move(f) => {
                         if let Some((a, _)) = self.brush {
                             self.brush = Some((a, f));

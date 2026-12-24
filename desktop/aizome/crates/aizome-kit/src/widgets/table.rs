@@ -24,6 +24,7 @@ use crate::widget::{
     Event, EventCx, FocusRing, Focusable, LayoutCx, PaintCx, SemanticRole, Semantics, StateView, Status, Widget,
 };
 use crate::widgets::scroll::{Direction, DragOutFn, ScrollState, Scroller, drag_moved, drag_pressed, drag_released};
+use crate::widgets::scrollbar::ScrollMetrics;
 
 /// Which rows are selected, and how the keyboard and pointer change it:
 /// shared by tables and outlines. Rows are numbered as they show.
@@ -324,6 +325,8 @@ impl<Msg> From<Table<Msg>> for Element<Msg> {
             widths: Vec::new(),
             shown: 0..0,
             size: Size::ZERO,
+            bars: ScrollMetrics::default(),
+            fixed: Vec::new(),
         };
         Element::from_raw(RawElement::new(w, t.common, Vec::new()))
     }
@@ -356,6 +359,8 @@ struct TableWidget {
     shown: std::ops::Range<usize>,
     size: Size,
     reveal: Option<usize>,
+    bars: ScrollMetrics,
+    fixed: Vec<Rect>,
 }
 
 const CELL_PAD: f64 = 8.0;
@@ -363,6 +368,10 @@ const CELL_PAD: f64 = 8.0;
 impl TableWidget {
     fn header(&self) -> f64 {
         self.row_height
+    }
+
+    fn header_rect(&self) -> Rect {
+        Rect::new(0.0, 0.0, self.size.width, self.header())
     }
 
     fn picker(&self) -> Picker<'_> {
@@ -374,8 +383,11 @@ impl TableWidget {
         self.widths[..c].iter().sum::<f64>() - scroll_x
     }
 
-    fn edge_at(&self, x: f64, scroll_x: f64) -> Option<usize> {
-        (0..self.widths.len()).find(|&c| (self.col_x(c + 1, scroll_x) - x).abs() <= 3.0)
+    fn edge_at(&self, pos: Point, scroll_x: f64) -> Option<usize> {
+        if !self.header_rect().contains(pos) {
+            return None;
+        }
+        (0..self.widths.len().saturating_sub(1)).find(|&c| (self.col_x(c + 1, scroll_x) - pos.x).abs() <= 3.0)
     }
 
     fn column_at(&self, x: f64, scroll_x: f64) -> Option<usize> {
@@ -425,8 +437,10 @@ impl Widget for TableWidget {
             *last += size.width - total;
         }
         let content_w: f64 = self.widths.iter().sum();
-        let body_h = size.height - self.header();
+        let header = self.header();
+        let body_h = (size.height - header).max(0.0);
         let st = cx.state::<ScrollState>();
+        st.viewport_origin = Point::new(0.0, header);
         st.viewport = Size::new(size.width, body_h);
         st.content = Size::new(content_w, self.count as f64 * rh);
         st.clamp();
@@ -434,15 +448,18 @@ impl Widget for TableWidget {
             st.reveal_once(r as u64, r as f64 * rh, (r + 1) as f64 * rh);
         }
         let (offx, offy) = (st.offset.x, st.offset.y);
-        let (moved, bars) = (st.moved_since_laid(), st.bar_tracks());
+        let moved = st.moved_since_laid();
+        self.bars = Scroller { dir: Direction::Both }.sync(cx);
+        self.fixed = self.bars.tracks();
         if let Some(d) = moved {
             // The header goes sideways with the rows; the rows under it.
-            let header = self.header();
             if d.x != 0.0 {
-                cx.scrolled(Rect::new(0.0, 0.0, size.width, header), Vec2::new(d.x, 0.0), &bars);
+                cx.scrolled(self.header_rect(), Vec2::new(d.x, 0.0), &self.fixed);
             }
-            cx.scrolled(Rect::new(0.0, header, size.width, size.height), d, &bars);
+            cx.scrolled(Rect::new(0.0, header, size.width, size.height), d, &self.fixed);
         }
+        // When a cell scrolls independently, the header stays put too.
+        self.fixed.push(self.header_rect());
         let first = ((offy / rh).floor().max(0.0) as usize).min(self.count);
         let last = (((offy + body_h) / rh).ceil().max(0.0) as usize).min(self.count);
         self.shown = first..last;
@@ -473,6 +490,10 @@ impl Widget for TableWidget {
         size
     }
 
+    fn fixed_over_children(&self) -> &[Rect] {
+        &self.fixed
+    }
+
     fn paint(&self, cx: &mut PaintCx) {
         let w = self.size.width;
         paint_selection(cx, &self.selected, &self.shown, self.row_height, self.header(), w);
@@ -483,7 +504,7 @@ impl Widget for TableWidget {
         let scroll_x = cx.state::<ScrollState>().map_or(0.0, |s| s.offset.x);
         let near = cx.state::<TableState>().and_then(|s| s.near_edge.or(s.resizing.map(|r| r.0)));
         // The header over the rows.
-        let h = Rect::new(0.0, 0.0, self.size.width, self.header());
+        let h = self.header_rect();
         cx.canvas.fill_rect(h, t.chrome());
         draw::bottom(cx.canvas, h, t.line(), 1.0);
         let spec = TextSpec::new(FontSpec { weight: 600.0, ..FontSpec::ui(t.metrics.small + 1.0) }, t.text3());
@@ -528,6 +549,12 @@ impl Widget for TableWidget {
         true
     }
 
+    fn hit_children(&self, pos: Point) -> bool {
+        // Rows scroll under the header: a control in one is out of sight
+        // there, and the header's clicks are the header's.
+        pos.y >= self.header() && !self.bars.hits_bar(pos)
+    }
+
     fn hover_paints(&self) -> bool {
         false
     }
@@ -541,11 +568,24 @@ impl Widget for TableWidget {
     }
 
     fn event(&mut self, cx: &mut EventCx, event: &Event) -> Status {
-        if !matches!(event, Event::Key(_)) && (Scroller { dir: Direction::Both }).event(cx, event) == Status::Handled {
+        let resizing = cx.state::<TableState>().resizing.is_some();
+        if (!resizing || matches!(event, Event::Timer(_) | Event::PointerCancel))
+            && !matches!(event, Event::Key(_))
+            && (Scroller { dir: Direction::Both }).event(cx, event) == Status::Handled
+        {
             return Status::Handled;
         }
         let scroll_x = cx.state::<ScrollState>().offset.x;
         match event {
+            Event::PointerCancel => {
+                if self.drag_out.is_some() {
+                    let _ = drag_released(cx);
+                }
+                if cx.state::<TableState>().resizing.take().is_some() {
+                    cx.invalidate();
+                }
+                Status::Ignored
+            }
             Event::Focus(_) | Event::WindowFocus(_) => {
                 cx.invalidate();
                 Status::Ignored
@@ -575,27 +615,25 @@ impl Widget for TableWidget {
                     cx.invalidate();
                     return Status::Handled;
                 }
-                let near = (pos.y < self.header())
-                    .then(|| self.edge_at(pos.x, scroll_x))
-                    .flatten()
-                    .filter(|c| c + 1 < self.columns.len());
+                let near = self.edge_at(*pos, scroll_x);
                 if near != cx.state::<TableState>().near_edge {
                     cx.state::<TableState>().near_edge = near;
                     cx.set_cursor(if near.is_some() { Cursor::ColResize } else { Cursor::Default });
-                    cx.invalidate_rect(Rect::new(0.0, 0.0, self.size.width, self.header()));
+                    cx.invalidate_rect(self.header_rect());
                 }
                 Status::Ignored
             }
             Event::PointerLeave => {
                 if cx.state::<TableState>().near_edge.take().is_some() {
-                    cx.set_cursor(Cursor::Default);
-                    cx.invalidate_rect(Rect::new(0.0, 0.0, self.size.width, self.header()));
+                    cx.reset_cursor();
+                    cx.invalidate_rect(self.header_rect());
                 }
                 Status::Ignored
             }
             Event::PointerDown { pos, button: PointerButton::Left, .. } if pos.y < self.header() => {
-                if let Some(c) = self.edge_at(pos.x, scroll_x).filter(|c| c + 1 < self.columns.len()) {
+                if let Some(c) = self.edge_at(*pos, scroll_x) {
                     cx.state::<TableState>().resizing = Some((c, pos.x, self.widths[c]));
+                    cx.capture_drag(PointerButton::Left);
                     return Status::Handled;
                 }
                 if let Some(c) = self.column_at(pos.x, scroll_x)
@@ -610,8 +648,18 @@ impl Widget for TableWidget {
                 }
                 Status::Handled
             }
-            Event::PointerUp { .. } if cx.state::<TableState>().resizing.is_some() => {
-                cx.state::<TableState>().resizing = None;
+            Event::PointerUp { pos, .. } if cx.state::<TableState>().resizing.is_some() => {
+                // Something over the table may have the pointer by now (a
+                // divider's band beside it).
+                let near = if cx.is_hovered() { self.edge_at(*pos, scroll_x) } else { None };
+                let st = cx.state::<TableState>();
+                st.resizing = None;
+                st.near_edge = near;
+                if near.is_some() {
+                    cx.set_cursor(Cursor::ColResize);
+                } else {
+                    cx.reset_cursor();
+                }
                 cx.invalidate();
                 Status::Handled
             }
@@ -837,6 +885,7 @@ impl<Msg> From<TreeView<Msg>> for Element<Msg> {
             selected_rows: Vec::new(),
             shown: 0..0,
             width: 0.0,
+            bars: ScrollMetrics::default(),
         };
         Element::from_raw(RawElement::new(w, t.common, Vec::new()))
     }
@@ -875,6 +924,7 @@ struct TreeWidget {
     selected_rows: Vec<usize>,
     shown: std::ops::Range<usize>,
     width: f64,
+    bars: ScrollMetrics,
 }
 
 const INDENT: f64 = 16.0;
@@ -998,6 +1048,7 @@ impl Widget for TreeWidget {
         ));
         self.width = size.width;
         let st = cx.state::<ScrollState>();
+        st.viewport_origin = Point::ZERO;
         st.viewport = size;
         st.content = Size::new(size.width, self.rows.len() as f64 * rh);
         st.clamp();
@@ -1007,7 +1058,9 @@ impl Widget for TreeWidget {
             st.reveal_once(id, r as f64 * rh, (r + 1) as f64 * rh);
         }
         let off = st.offset.y;
-        let (moved, bars) = (st.moved_since_laid(), st.bar_tracks());
+        let moved = st.moved_since_laid();
+        self.bars = Scroller { dir: Direction::Vertical }.sync(cx);
+        let bars = self.bars.tracks();
         if let Some(d) = moved {
             cx.scrolled(Rect::from_origin_size(Point::ZERO, size), d, &bars);
         }
@@ -1066,6 +1119,10 @@ impl Widget for TreeWidget {
 
     fn hit(&self) -> bool {
         true
+    }
+
+    fn hit_children(&self, pos: Point) -> bool {
+        !self.bars.hits_bar(pos)
     }
 
     fn hover_paints(&self) -> bool {

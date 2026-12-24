@@ -266,6 +266,19 @@ fn a_program_nisshi_doesnt_know_by_its_words() {
 }
 
 #[test]
+fn losing_capture_drops_the_timeline_brush_without_filtering() {
+    let mut h = start();
+    let w = h.window();
+    let at = h.find_id(w, "timeline").unwrap().center();
+    h.press(w, at, aizome_kit::sidestep_ui::PointerButton::Left, 1);
+    assert!(h.program().brush.is_some());
+    h.leave(w);
+    h.enter(w, at);
+    assert!(h.program().brush.is_none());
+    assert!(h.program().filter.range().is_none());
+}
+
+#[test]
 fn the_timeline() {
     let mut h = start();
     h.send(Msg::Brush(Brush::Down(0.70)));

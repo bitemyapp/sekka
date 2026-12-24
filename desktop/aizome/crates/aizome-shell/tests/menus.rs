@@ -101,6 +101,14 @@ fn a_palette_follows_its_strip_and_stays_on_screen() {
     assert_eq!(at(&h), (104.0, 502.0));
     h.send(Msg::Tear(TearMsg::Drag(0, DragPhase::End(Point::new(30.0, 100.0)))));
     assert_eq!(at(&h), (74.0, 502.0));
+    let w = window_titled(&h, "Palette (torn off)");
+    let strip = Point::new(60.0, 10.0);
+    h.enter(w, strip);
+    h.press(w, strip, aizome_kit::sidestep_ui::PointerButton::Left, 1);
+    h.move_to(w, Point::new(80.0, 30.0));
+    assert_eq!(at(&h), (94.0, 522.0));
+    h.leave(w);
+    assert_eq!(at(&h), (74.0, 502.0), "losing capture restores the palette's position");
     // Far past the screen's edges, it stops at them, whole.
     h.send(Msg::Tear(TearMsg::Drag(0, DragPhase::Start(Point::new(60.0, 10.0)))));
     h.send(Msg::Tear(TearMsg::Drag(0, DragPhase::End(Point::new(5000.0, 5000.0)))));
