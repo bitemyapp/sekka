@@ -1,0 +1,190 @@
+From: Chris Allen <cma@bitemyapp.com>
+Subject: [PATCH] fs/xfs: Bound BMAP records by their data fork or B-tree block
+
+Commit 6ccc77b59 ("fs/xfs: Fix out-of-bounds read") checked BMAP keys
+against the end of the allocation containing the mounted filesystem.
+That allocation holds the root directory inode and later a copy of the
+opened file inode. Other inodes used during directory traversal and
+external B-tree blocks have their own allocations. Comparing their keys
+with the end of the mount allocation can reject valid files.
+
+Validate the block and inode size geometry before reading inodes or BMAP
+headers. Compute the data fork length from the inode core and attribute
+fork offset. Bound inline extents and the B-tree root by that length,
+and bound external nodes and leaves by the filesystem block size.
+The pointer array starts after a full key array, so its offset is also
+the maximum number of key/pointer pairs that fit in an internal node.
+Check counts against capacities before indexing or following any records.
+
+Fixes: 6ccc77b59 (fs/xfs: Fix out-of-bounds read)
+---
+--- a/grub-core/fs/xfs.c
++++ b/grub-core/fs/xfs.c
+@@ -28,4 +28,5 @@
+ #include <grub/fshelp.h>
+ #include <grub/safemath.h>
++#include <grub/xfs_geometry.h>
+ 
+ GRUB_MOD_LICENSE ("GPLv3+");
+@@ -203,5 +204,5 @@
+   grub_uint16_t level;
+   grub_uint16_t numrecs;
+-  grub_uint64_t keys[1];
++  grub_uint64_t keys[];
+ } GRUB_PACKED;
+ 
+@@ -303,7 +304,8 @@
+   grub_dprintf("xfs", "Validating superblock\n");
+   if (grub_strncmp ((char *) (data->sblock.magic), "XFSB", 4)
+-      || data->sblock.log2_bsize < GRUB_DISK_SECTOR_BITS
+-      || ((int) data->sblock.log2_bsize
+-	  + (int) data->sblock.log2_dirblk) >= 27)
++      || !grub_xfs_valid_geometry (grub_be_to_cpu32 (data->sblock.bsize),
++                                   data->sblock.log2_bsize, data->sblock.log2_inode,
++                                   data->sblock.log2_inop)
++      || data->sblock.log2_bsize + data->sblock.log2_dirblk >= 27)
+     {
+       grub_error (GRUB_ERR_BAD_FS, "not a XFS filesystem");
+@@ -590,4 +592,14 @@
+   struct grub_xfs_extent *exts;
+   grub_uint64_t ret = 0;
++  char *fork = grub_xfs_inode_data (&node->inode);
++  unsigned int fork_size;
++
++  if (!grub_xfs_data_fork_size (grub_xfs_inode_size (node->data),
++                                fork - (char *) &node->inode,
++                                node->inode.fork_offset, &fork_size))
++    {
++      grub_error (GRUB_ERR_BAD_FS, "invalid XFS data fork");
++      return 0;
++    }
+ 
+   if (node->inode.format == XFS_INODE_FORMAT_BTREE)
+@@ -595,33 +607,30 @@
+       struct grub_xfs_btree_root *root;
+       const char *keys;
+-      int recoffset;
++      unsigned int recoffset;
+ 
++      if (fork_size < sizeof (*root))
++        {
++          grub_error (GRUB_ERR_BAD_FS, "invalid number of XFS root keys");
++          return 0;
++        }
+       leaf = grub_malloc (node->data->bsize);
+       if (leaf == 0)
+         return 0;
+ 
+-      root = (struct grub_xfs_btree_root *) grub_xfs_inode_data(&node->inode);
++      root = (struct grub_xfs_btree_root *) fork;
++      keys = (const char *) root->keys;
+       nrec = grub_be_to_cpu16 (root->numrecs);
+-      keys = (char *) &root->keys[0];
+-      if (node->inode.fork_offset)
+-	recoffset = (node->inode.fork_offset - 1) / 2;
+-      else
+-	recoffset = (grub_xfs_inode_size(node->data)
+-		     - ((char *) keys - (char *) &node->inode))
+-				/ (2 * sizeof (grub_uint64_t));
++      recoffset = (fork_size - sizeof (*root)) / (2 * sizeof (grub_uint64_t));
+       do
+         {
+           grub_uint64_t i;
+-	  grub_addr_t keys_end, data_end;
+ 
+-	  if (grub_mul (sizeof (grub_uint64_t), nrec, &keys_end) ||
+-	      grub_add ((grub_addr_t) keys, keys_end, &keys_end) ||
+-	      grub_add ((grub_addr_t) node->data, node->data->data_size, &data_end) ||
+-	      keys_end > data_end)
+-	    {
+-	      grub_error (GRUB_ERR_BAD_FS, "invalid number of XFS root keys");
+-	      grub_free (leaf);
+-	      return 0;
+-	    }
++          /* A child pointer follows the full key array at recoffset.  */
++          if (nrec > recoffset)
++            {
++              grub_error (GRUB_ERR_BAD_FS, "invalid number of XFS root keys");
++              grub_free (leaf);
++              return 0;
++            }
+ 
+           for (i = 0; i < nrec; i++)
+@@ -658,23 +667,22 @@
+           nrec = grub_be_to_cpu16 (leaf->numrecs);
+           keys = grub_xfs_btree_keys(node->data, leaf);
+-	  recoffset = ((node->data->bsize - ((char *) keys
+-					     - (char *) leaf))
+-		       / (2 * sizeof (grub_uint64_t)));
++          recoffset = (node->data->bsize - (keys - (char *) leaf))
++                      / (2 * sizeof (grub_uint64_t));
+ 	}
+       while (leaf->level);
+       exts = (struct grub_xfs_extent *) keys;
++      if (nrec > (node->data->bsize - (keys - (char *) leaf)) / sizeof (*exts))
++	{
++	  grub_error (GRUB_ERR_BAD_FS, "invalid number of XFS extents");
++	  grub_free (leaf);
++	  return 0;
++	}
+     }
+   else if (node->inode.format == XFS_INODE_FORMAT_EXT)
+     {
+-      grub_addr_t exts_end = 0;
+-      grub_addr_t data_end = 0;
+-
+       nrec = grub_xfs_get_inode_nextents (&node->inode);
+-      exts = (struct grub_xfs_extent *) grub_xfs_inode_data(&node->inode);
++      exts = (struct grub_xfs_extent *) fork;
+ 
+-      if (grub_mul (sizeof (struct grub_xfs_extent), nrec, &exts_end) ||
+-	  grub_add ((grub_addr_t) node->data, exts_end, &exts_end) ||
+-	  grub_add ((grub_addr_t) node->data, node->data->data_size, &data_end) ||
+-	  exts_end > data_end)
++      if (nrec > fork_size / sizeof (*exts))
+ 	{
+ 	  grub_error (GRUB_ERR_BAD_FS, "invalid number of XFS extents");
+--- /dev/null
++++ b/include/grub/xfs_geometry.h
+@@ -0,0 +1,41 @@
++/* XFS geometry shared by the reader and its bounds tests.  */
++/* SPDX-License-Identifier: GPL-3.0-or-later */
++#ifndef GRUB_XFS_GEOMETRY_H
++#define GRUB_XFS_GEOMETRY_H 1
++
++#include <stdbool.h>
++
++/* XFS blocks span 512 bytes to 64 KiB. Inodes span 256 bytes to 2 KiB
++   and must fit a whole number of times in a block.  */
++static inline bool
++grub_xfs_valid_geometry (unsigned int block_size, unsigned char block_log,
++                         unsigned char inode_log, unsigned char inop_log)
++{
++  return (block_log >= 9 && block_log <= 16 &&
++          block_size == (1U << block_log) &&
++          inode_log >= 8 && inode_log <= 11 && inode_log + inop_log == block_log);
++}
++
++/* fork_offset is in eight-byte units from the end of the inode core.  */
++static inline bool
++grub_xfs_data_fork_size (unsigned int inode_size, unsigned int core_size,
++                         unsigned char fork_offset, unsigned int *fork_size)
++{
++  unsigned int literal_size;
++
++  if (inode_size < core_size)
++    return false;
++  literal_size = inode_size - core_size;
++  if (fork_offset == 0)
++    *fork_size = literal_size;
++  else
++    {
++      /* Leave room for the attribute fork beyond the split.  */
++      if (fork_offset >= (literal_size >> 3))
++        return false;
++      *fork_size = (unsigned int) fork_offset << 3;
++    }
++  return true;
++}
++
++#endif

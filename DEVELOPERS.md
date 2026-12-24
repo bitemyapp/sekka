@@ -1898,6 +1898,58 @@ both pinned Nixpkgs inputs carry `NixOS/nixpkgs#596428`, while keeping
 `checks.x86_64-linux.discord-startup` so a future Discord or Nixpkgs update
 cannot break startup again.
 
+Sekka also patches GRUB 2.14. `nix/overlays/grub.nix` carries
+`nix/patches/grub-xfs-btree-bounds.patch`, and `modules/grub-fixes.nix`
+applies it to installed systems and live media.
+Upstream commit `6ccc77b59d16` checked XFS B-tree keys and inline extents in
+`grub_xfs_read_block()` against the allocation for the mounted filesystem.
+During path lookup, the inode for a directory such as `/nix/store` and the
+external B-tree blocks live in separate buffers. GRUB could therefore reject a
+valid initrd path with `invalid number of XFS root keys` on a legacy BIOS
+system (#520). The patch bounds inline records by the inode's data fork and
+external records by the filesystem block.
+Using `overrideAttrs` preserves `grub2.override` so `grub2_efi` inherits the
+fix. `checks.x86_64-linux.overlay-contracts` checks that composing the public
+overlay with the installed-system module applies the patch once. Because
+`installed-systems` uses UEFI (`systemd-boot`), `grub2` is published as an
+explicit root in `nix/push-cache.nix` and checked by both cache workflows so
+legacy BIOS systems download prebuilt binaries during updates. The coverage
+check wants, for each root, the outputs Nix builds for it. GRUB's `debug`
+output holds its debugging symbols and nothing installs it, so it is neither
+published nor required. NixOS's
+`install-grub.pl` automatically reinstalls GRUB when its store path changes.
+
+Genkan sets `calamares.grubOnBootDisk` on BIOS installations. The installed
+module `installer/genkan/rust/system/bios-grub.nix` also handles earlier
+Genkan configurations that saved a single kernel disk name such as
+`boot.loader.grub.device = "/dev/sdb"`. Removing the installer or adding
+another disk can change that name. Before calling NixOS's bootloader
+installer, the module checks the filesystem mounted under `/boot` against
+the configured UUID. That is the root filesystem or, with encryption, the
+separate ext4 boot partition. It checks for the BIOS boot partition and
+the root partition or LUKS container on the same disk, then passes an open
+descriptor for that disk to NixOS. This is why `/boot/grub/state` records
+`/proc/self/fd/9`. An identity mismatch stops activation before GRUB writes.
+Explicit persistent device paths, `nodev`, mirrored boots and EFI retain
+NixOS's target selection. Set `calamares.grubOnBootDisk = false;` and
+specify a persistent device path for a custom layout. Reactivating a
+generation built before this change still uses that generation's installer.
+
+`checks.x86_64-linux.grub-xfs-btree` verifies `grub-fstest` on default, compat,
+height-2, and corrupted XFS B-tree images, and
+`checks.x86_64-linux.grub-xfs-btree-vm` exercises the transition from stock
+GRUB to the patched package through NixOS bootloader activation. It moves
+another disk into the old device name, verifies that mounting the wrong
+filesystem at `/boot` stops activation, and checks that only the intended
+disk changes. Each SeaBIOS boot compares a marker written by the running
+initrd with the expected generation in userspace.
+`checks.x86_64-linux.grub-xfs-btree-heap-vm` exercises the
+original fragmented GRUB heap on a separate disk.
+Once Nixpkgs ships a GRUB release with the upstream fix, remove the patch,
+overlay, fix module, and explicit `grub2` cache root, and keep the filesystem
+and boot tests. Keep the Genkan boot disk check independently of the XFS
+patch. [GRUB patch notes](docs/upstream/grub/xfs-btree-bounds.md)
+
 `https://cache.sekka.computer` serves Sekka's own packages and its patched
 Hyprland stack, so installations and updates download them instead of
 compiling them. It is the Cloudflare R2 bucket `sekka-cache` behind a custom
@@ -1964,7 +2016,7 @@ nix run .#push-cache
 
 It builds `genkan`, `tatami`, `displays`, `wallpapers`, `yukimi`, `kakehashi`, `uta`,
 `uta.source` (Uta's GPL-3.0-only build's sources, published beside it),
-`aquamarine`, `hyprland`, `cargo-geiger`, `tools` and `installed-systems`, then
+`aquamarine`, `hyprland`, `cargo-geiger`, `grub2`, `tools` and `installed-systems`, then
 checks their runtime closures against the upstream caches and Sekka's cache
 before creating any archives. `installed-systems` is an
 installed system for each desktop the media offers (`respin.referenceDesktops`),
