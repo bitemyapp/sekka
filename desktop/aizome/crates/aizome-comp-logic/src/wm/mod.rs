@@ -179,6 +179,7 @@ impl Win {
 
 /// External authentication prompts that map as ordinary `xdg_toplevel`s
 /// without an always-on-top protocol:
+/// - Aizome (`org.aizome.Askpass`, `aizome-askpass`)
 /// - GNOME Keyring (`gcr-prompter`, `org.gnome.gcr.Prompter`)
 /// - GnuPG (`pinentry`, `pinentry-*`, `org.gnupg.pinentry-qt`)
 /// - OpenSSH / X11 askpass (`ssh-askpass`, `*-ssh-askpass`, `SshAskpass` as
@@ -197,7 +198,9 @@ pub fn is_auth_prompt_app_id(app_id: &str) -> bool {
     }
     matches!(
         id,
-        "gcr-prompter"
+        "org.aizome.askpass"
+            | "aizome-askpass"
+            | "gcr-prompter"
             | "org.gnome.gcr.prompter"
             | "pinentry"
             | "org.gnupg.pinentry-qt"

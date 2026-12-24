@@ -1037,6 +1037,8 @@ fn only_an_apps_ordinary_windows_share_its_place() {
 #[test]
 fn external_auth_prompts_float_and_keep_focus_against_startup_windows() {
     for prompt in [
+        "org.aizome.Askpass",
+        "aizome-askpass",
         "gcr-prompter",
         "org.gnome.gcr.Prompter",
         "gcr-prompter.desktop",

@@ -1,0 +1,14 @@
+[package]
+name = "aizome-askpass"
+description = "Native Wayland askpass dialog for SSH_ASKPASS, GIT_ASKPASS, and sudo -A"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+aizome-kit.workspace = true
+aizome-theme.workspace = true
+libc = "0.2"
+zeroize = "1"

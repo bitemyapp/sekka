@@ -10,6 +10,7 @@ use aizome_kit::testing::Harness;
 struct Form {
     name: String,
     secret: String,
+    reveal_secret: bool,
     query: String,
     submitted: u32,
 }
@@ -18,6 +19,7 @@ struct Form {
 enum Msg {
     Name(String),
     Secret(String),
+    Reveal(bool),
     Query(String),
     Submit,
 }
@@ -34,6 +36,7 @@ impl Program for Form {
         match msg {
             Msg::Name(s) => self.name = s,
             Msg::Secret(s) => self.secret = s,
+            Msg::Reveal(on) => self.reveal_secret = on,
             Msg::Query(s) => self.query = s,
             Msg::Submit => self.submitted += 1,
         }
@@ -41,7 +44,7 @@ impl Program for Form {
     fn view(&self, _w: WindowKey) -> Element<Msg> {
         column![
             text_field(&self.name).placeholder("Name").on_change(Msg::Name).on_submit(Msg::Submit).id("name"),
-            text_field(&self.secret).password().on_change(Msg::Secret).id("secret"),
+            text_field(&self.secret).password().reveal(self.reveal_secret).on_change(Msg::Secret).id("secret"),
             search_field(&self.query).on_change(Msg::Query).id("search"),
         ]
         .spacing(8.0)
@@ -139,6 +142,41 @@ fn passwords_show_dots_and_dont_copy() {
     h.command(w, 'c');
     assert_eq!(h.platform.clipboard, None);
     assert_eq!(h.selection(w), None);
+    let inspected = h.inspected(w);
+    let field = inspected.iter().find(|e| e["name"] == "secret").unwrap();
+    assert_eq!(field["role"], "passwordinput");
+    assert!(field.get("text").is_none() && field.get("value").is_none());
+}
+
+#[test]
+fn password_accepts_ctrl_v_paste_strips_newlines_and_stays_protected_when_revealed() {
+    let (mut h, w) = setup();
+    let secret = h.find_id(w, "secret").unwrap();
+    h.click(w, secret.center());
+    h.platform.clipboard = Some("tok-123\r\n".into());
+    h.key(w, Key::Character("v".into()), Modifiers::CONTROL);
+    assert_eq!(h.program().secret, "tok-123", "Ctrl+V pastes without turning trailing CRLF into a space");
+
+    h.key(w, Key::Character("a".into()), Modifiers::CONTROL);
+    h.platform.clipboard = Some("next\nline".into());
+    h.key(w, Key::Character("V".into()), Modifiers::CONTROL | Modifiers::SHIFT);
+    assert_eq!(h.program().secret, "nextline", "Ctrl+A + Ctrl+Shift+V replaces selection cleanly");
+
+    h.platform.clipboard = Some("!".into());
+    h.named(w, NamedKey::Insert, Modifiers::SHIFT);
+    assert_eq!(h.program().secret, "nextline!");
+
+    // Revealing the password must still block copy, cut, selection export and inspection.
+    h.send(Msg::Reveal(true));
+    h.platform.clipboard = None;
+    h.platform.primary = None;
+    h.key(w, Key::Character("a".into()), Modifiers::CONTROL);
+    h.command(w, 'c');
+    h.command(w, 'x');
+    assert_eq!(h.platform.clipboard, None);
+    assert_eq!(h.platform.primary, None);
+    assert_eq!(h.selection(w), None);
+    assert_eq!(h.program().secret, "nextline!");
     let inspected = h.inspected(w);
     let field = inspected.iter().find(|e| e["name"] == "secret").unwrap();
     assert_eq!(field["role"], "passwordinput");
