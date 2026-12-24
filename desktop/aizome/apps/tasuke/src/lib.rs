@@ -15,6 +15,7 @@ pub mod fixture;
 pub mod fold;
 pub mod git;
 pub mod issues;
+mod links;
 #[cfg(feature = "live")]
 pub mod hud;
 #[cfg(feature = "live")]

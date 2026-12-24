@@ -281,6 +281,8 @@ pub struct Transcript {
     /// Bumped with every change, for views that cache by it.
     pub revision: u64,
     next_id: u64,
+    /// The pull requests and issues linked to, as far as they were looked for.
+    pub(crate) links: crate::links::Links,
 }
 
 impl Transcript {

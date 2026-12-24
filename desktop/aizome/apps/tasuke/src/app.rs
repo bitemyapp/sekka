@@ -498,19 +498,7 @@ impl Conversation {
     /// Scan this conversation's transcript (newest first) for a forge PR URL
     /// (`.../pull/<n>`, `.../pulls/<n>`, or `.../-/merge_requests/<n>`).
     pub fn detected_pr_link(&self) -> Option<DetectedForgeRef> {
-        use crate::transcript::Body;
-        for item in self.transcript.items.iter().rev() {
-            let candidate = match &item.body {
-                Body::Answer(a) => find_pr_link(&a.text),
-                Body::User { text, .. } => find_pr_link(text),
-                Body::Tool(t) => t.output.as_ref().and_then(|o| find_pr_link(&o.text)),
-                _ => None,
-            };
-            if candidate.is_some() {
-                return candidate;
-            }
-        }
-        None
+        self.transcript.links.pr(&self.transcript.items)
     }
 
     /// Scan this conversation's transcript (newest first) for a forge PR `(repo, number)`.
@@ -521,19 +509,7 @@ impl Conversation {
     /// Scan this conversation's transcript (newest first) for a forge issue URL
     /// (`.../issues/<n>` or `.../-/issues/<n>`).
     pub fn detected_issue_link(&self) -> Option<DetectedForgeRef> {
-        use crate::transcript::Body;
-        for item in self.transcript.items.iter().rev() {
-            let candidate = match &item.body {
-                Body::Answer(a) => find_issue_link(&a.text),
-                Body::User { text, .. } => find_issue_link(text),
-                Body::Tool(t) => t.output.as_ref().and_then(|o| find_issue_link(&o.text)),
-                _ => None,
-            };
-            if candidate.is_some() {
-                return candidate;
-            }
-        }
-        None
+        self.transcript.links.issue(&self.transcript.items)
     }
 
     /// Effective pull request badge for this conversation: explicit/live `pr`,
@@ -564,7 +540,15 @@ pub struct DetectedForgeRef {
     pub url: String,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Bytes looked through for links on this thread, for tests of what a redraw costs.
+    static LINK_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn scan_https_urls<'a>(text: &'a str) -> impl Iterator<Item = &'a str> {
+    #[cfg(test)]
+    LINK_BYTES.set(LINK_BYTES.get() + text.len());
     let mut rest = text;
     std::iter::from_fn(move || {
         let idx = rest.find("https://")?;
@@ -8561,6 +8545,50 @@ fn format_machine_addr_for_display(raw: &str, default_port: u16) -> String {
 mod tests {
     use super::*;
     use crate::transcript::Body;
+
+    /// The sidebar asks for every conversation's links at each redraw: only
+    /// text that is new since the last one is looked through.
+    #[test]
+    fn a_redraw_looks_for_links_only_in_new_text() {
+        let mut t = Tasuke::fixture("home").unwrap();
+        let Page::Conversation(id) = t.page else { panic!() };
+        let c = t.conversation_mut(id).unwrap();
+        for i in 0..50 {
+            c.transcript.user(&format!("{i} {}", "words ".repeat(200)), 10);
+        }
+        let links = |t: &Tasuke| {
+            LINK_BYTES.set(0);
+            let c = t.conversation(id).unwrap();
+            let pr = c.effective_pr(None);
+            let issue = t.effective_issue(c, None, pr.as_ref());
+            (pr.map(|p| p.number), issue.map(|i| i.number), LINK_BYTES.get())
+        };
+        let (pr, issue, read) = links(&t);
+        assert_eq!((pr, issue), (None, None));
+        assert!(read > 50_000, "all of it is looked through once: {read}");
+        assert_eq!(links(&t), (None, None, 0), "nothing is new");
+
+        // A streamed answer: a link can arrive in pieces.
+        let c = t.conversation_mut(id).unwrap();
+        c.transcript.apply(Event::TextDelta { text: "See https://github.com/o/r/pull/1".into() }, 11);
+        let (pr, _, read) = links(&t);
+        assert_eq!(pr, Some(1));
+        assert!(read < 200, "{read}");
+        let c = t.conversation_mut(id).unwrap();
+        c.transcript.apply(Event::TextDelta { text: "2 and https://github.com/o/r/issues/7".into() }, 12);
+        let (pr, issue, read) = links(&t);
+        assert_eq!((pr, issue), (Some(12), Some(7)));
+        assert!(read < 300, "{read}");
+
+        // Another transcript in its place, the same length, is read afresh.
+        let c = t.conversation_mut(id).unwrap();
+        let n = c.transcript.items.len();
+        c.transcript = crate::transcript::Transcript::new();
+        for _ in 0..n {
+            c.transcript.user("https://github.com/o/r/pull/99", 13);
+        }
+        assert_eq!(links(&t).0, Some(99));
+    }
 
     #[test]
     fn a_legacy_daemon_turn_does_not_inherit_the_windows_previous_model() {
