@@ -115,7 +115,7 @@ fn filling_leaves_the_deskbar_clear() {
     assert_eq!(beside(USABLE, Some(Rect::new(600, 300, 232, 200))), USABLE);
     let mut m = model();
     let a = add(&mut m, "a");
-    let filled = m.set_fill(a, None, beside(USABLE, Some(deskbar)), INSETS).unwrap();
+    let filled = m.set_fill(a, None, beside(USABLE, Some(deskbar))).unwrap();
     assert!(filled.right() + INSETS.right <= deskbar.x, "{filled:?} runs under the Deskbar");
 }
 
@@ -172,10 +172,10 @@ fn fill_toggles_and_restores() {
     let mut m = model();
     let a = add(&mut m, "a");
     let before = m.get(a).unwrap().rect;
-    let filled = m.set_fill(a, None, USABLE, INSETS).unwrap();
+    let filled = m.set_fill(a, None, USABLE).unwrap();
     assert_eq!(filled, USABLE.inset(INSETS));
     assert!(m.get(a).unwrap().fill());
-    let back = m.set_fill(a, None, USABLE, INSETS).unwrap();
+    let back = m.set_fill(a, None, USABLE).unwrap();
     assert_eq!(back, before);
     assert_eq!(m.get(a).unwrap().placement, Placement::Free);
 }
@@ -185,15 +185,15 @@ fn split_takes_half_and_again_restores() {
     let mut m = model();
     let a = add(&mut m, "a");
     let before = m.get(a).unwrap().rect;
-    let left = m.set_split(a, Side::Left, USABLE, INSETS).unwrap();
+    let left = m.set_split(a, Side::Left, USABLE).unwrap();
     assert_eq!(left, Rect::new(0, 24, 720, 876).inset(INSETS));
-    let right = m.set_split(a, Side::Right, USABLE, INSETS).unwrap();
+    let right = m.set_split(a, Side::Right, USABLE).unwrap();
     assert_eq!(right, Rect::new(720, 24, 720, 876).inset(INSETS));
     // From split to fill and back to free restores the original free rect.
-    m.set_fill(a, Some(true), USABLE, INSETS);
-    assert_eq!(m.set_fill(a, Some(false), USABLE, INSETS).unwrap(), before);
-    m.set_split(a, Side::Left, USABLE, INSETS);
-    assert_eq!(m.set_split(a, Side::Left, USABLE, INSETS).unwrap(), before);
+    m.set_fill(a, Some(true), USABLE);
+    assert_eq!(m.set_fill(a, Some(false), USABLE).unwrap(), before);
+    m.set_split(a, Side::Left, USABLE);
+    assert_eq!(m.set_split(a, Side::Left, USABLE).unwrap(), before);
 }
 
 #[test]
@@ -668,7 +668,7 @@ fn a_desk_another_display_shows_swaps_and_scales_there_and_back_exactly() {
     both(&mut m, "DP-1");
     m.focus_screen("eDP-1");
     let l = put(&mut m, "laptop", Rect::new(100, 100, 400, 300));
-    m.set_fill(l, Some(true), usable(LAPTOP), ssd());
+    m.set_fill(l, Some(true), usable(LAPTOP));
     m.focus_screen("DP-1");
     let r0 = Rect::new(1440 + 1, 24 + 25, 1280, 700);
     let a = put(&mut m, "monitor", r0);
@@ -702,7 +702,7 @@ fn a_desk_another_display_shows_swaps_and_scales_there_and_back_exactly() {
     assert_eq!(m.get(l).unwrap().rect, usable(LAPTOP).inset(i));
     assert!(m.get(a).unwrap().home.is_none());
     // Unfilled on the laptop it goes back to its own place.
-    m.set_fill(l, Some(false), usable(LAPTOP), i);
+    m.set_fill(l, Some(false), usable(LAPTOP));
     assert_eq!(m.get(l).unwrap().rect, Rect::new(100, 100, 400, 300));
 }
 
@@ -925,7 +925,7 @@ fn a_bar_coming_to_a_display_fits_windows_rather_than_scaling_them() {
     m.sync_screens(&[bare("eDP-1", LAPTOP)], Some("eDP-1"));
     let r = Rect::new(440, 262, 400, 300);
     let a = put(&mut m, "a", r);
-    m.set_fill(a, Some(true), LAPTOP, ssd());
+    m.set_fill(a, Some(true), LAPTOP);
     m.take_relaid();
     // The shell's bar takes 24pt: the same display, its windows unscaled
     // (the logic fits them to it), the free place to go back to as it was.
@@ -1172,4 +1172,268 @@ fn external_auth_prompts_float_and_keep_focus_against_startup_windows() {
     // keeping prompts floating on top.
     m.focus(Some(browser));
     assert!(m.should_auto_focus(later));
+}
+
+#[test]
+fn mixed_ssd_csd_group_shares_outer_frame_across_stack_fill_split_restore_and_move() {
+    let ssd_i = crate::decor::insets(true);
+    let csd_i = crate::decor::insets(false);
+    let outer_of = |m: &Model, id: WinId| {
+        let w = m.get(id).unwrap();
+        w.rect.outset(crate::decor::insets(w.ssd))
+    };
+
+    let mut m = model();
+    let hotaru = add(&mut m, "org.aizome.Hotaru");
+    let claude = add(&mut m, "claude");
+    m.get_mut(claude).unwrap().ssd = false;
+
+    // Maximize SSD, then stack CSD onto it: both keep USABLE as their outer
+    // frame, with SSD inset by (25, 1, 1, 1) and CSD by (22, 0, 0, 0).
+    let hotaru_free = m.get(hotaru).unwrap().rect;
+    let free_outer = hotaru_free.outset(ssd_i);
+    m.set_fill(hotaru, Some(true), USABLE);
+    m.stack(hotaru, claude).unwrap();
+    assert_eq!(m.get(hotaru).unwrap().rect, USABLE.inset(ssd_i));
+    assert_eq!(m.get(claude).unwrap().rect, USABLE.inset(csd_i));
+    assert_eq!(outer_of(&m, hotaru), USABLE);
+    assert_eq!(outer_of(&m, claude), USABLE);
+    // Decor layouts for both members place tabs at the exact same (x, y) and width.
+    let lh = crate::decor::layout(
+        m.get(hotaru).unwrap().rect,
+        true,
+        true,
+        &[(hotaru, 60.0), (claude, 60.0)],
+        hotaru,
+        0,
+        None,
+    );
+    let lc = crate::decor::layout(
+        m.get(claude).unwrap().rect,
+        false,
+        true,
+        &[(hotaru, 60.0), (claude, 60.0)],
+        claude,
+        0,
+        None,
+    );
+    assert_eq!(lh.tabs[0].rect, lc.tabs[0].rect);
+    assert_eq!(lh.tabs[1].rect, lc.tabs[1].rect);
+    assert_eq!(lh.tabs[0].rect.y, USABLE.y);
+
+    // Split Left / Right and Fullscreen -> Fill directly keep exact per-member insets.
+    let left_half = Rect::new(USABLE.x, USABLE.y, USABLE.w / 2, USABLE.h);
+    let right_half = Rect::new(USABLE.x + USABLE.w / 2, USABLE.y, USABLE.w - USABLE.w / 2, USABLE.h);
+    m.set_split(claude, Side::Left, USABLE);
+    assert_eq!(m.get(hotaru).unwrap().rect, left_half.inset(ssd_i));
+    assert_eq!(m.get(claude).unwrap().rect, left_half.inset(csd_i));
+    m.set_split(hotaru, Side::Right, USABLE);
+    assert_eq!(m.get(hotaru).unwrap().rect, right_half.inset(ssd_i));
+    assert_eq!(m.get(claude).unwrap().rect, right_half.inset(csd_i));
+    let out = Rect::new(0, 0, 1440, 900);
+    m.set_fullscreen(claude, Some(true), out);
+    assert_eq!(m.get(hotaru).unwrap().rect, out);
+    assert_eq!(m.get(claude).unwrap().rect, out);
+    m.set_fill(claude, Some(true), USABLE);
+    assert_eq!(m.get(hotaru).unwrap().rect, USABLE.inset(ssd_i));
+    assert_eq!(m.get(claude).unwrap().rect, USABLE.inset(csd_i));
+
+    // Unmaximizing restores both members to the same free outer frame.
+    m.set_fill(claude, Some(false), USABLE);
+    assert_eq!(m.get(hotaru).unwrap().rect, hotaru_free);
+    assert_eq!(m.get(claude).unwrap().rect, free_outer.inset(csd_i));
+    assert_eq!(outer_of(&m, hotaru), outer_of(&m, claude));
+
+    // Moving/resizing either member moves/resizes the other preserving the outer frame.
+    let moved_outer = Rect::new(40, 60, 700, 500);
+    m.set_rect(claude, moved_outer.inset(csd_i));
+    assert_eq!(m.get(hotaru).unwrap().rect, moved_outer.inset(ssd_i));
+
+    // Re-maximize and close SSD tab: standalone CSD survivor keeps exact CSD insets.
+    m.set_fill(hotaru, Some(true), USABLE);
+    m.remove(hotaru);
+    assert!(m.get(claude).unwrap().group.is_none());
+    assert_eq!(m.get(claude).unwrap().placement, Placement::Fill);
+    assert_eq!(m.get(claude).unwrap().rect, USABLE.inset(csd_i));
+}
+
+#[test]
+fn mixed_ssd_csd_group_stays_aligned_across_relayout_set_ssd_and_reload_normalization() {
+    let ssd_i = crate::decor::insets(true);
+    let csd_i = crate::decor::insets(false);
+
+    let mut m = model();
+    let (d1, d2) = (m.desks()[0].id, m.desks()[1].id);
+    both(&mut m, "DP-1");
+    m.focus_screen("eDP-1");
+    let a = put(&mut m, "ssd-app", Rect::new(100, 100, 400, 300));
+    let b = put(&mut m, "csd-app", Rect::new(200, 140, 400, 300));
+    m.get_mut(b).unwrap().ssd = false;
+    m.stack(a, b).unwrap();
+    let free_outer = m.get(a).unwrap().rect.outset(ssd_i);
+    assert_eq!(m.get(b).unwrap().rect, free_outer.inset(csd_i));
+    m.set_fill(a, Some(true), usable(LAPTOP));
+    m.take_relaid();
+
+    // Move Desk 2 from LAPTOP to MONITOR and back: both tabs stay aligned to the
+    // exact same outer box on each display and keep matching restore rects.
+    m.focus_screen("DP-1");
+    m.switch_desk(d2).unwrap();
+    assert_eq!(m.get(a).unwrap().rect, usable(MONITOR).inset(ssd_i));
+    assert_eq!(m.get(b).unwrap().rect, usable(MONITOR).inset(csd_i));
+    let a_res = m.get(a).unwrap().restore.unwrap().outset(ssd_i);
+    let b_res = m.get(b).unwrap().restore.unwrap().outset(csd_i);
+    assert_eq!(a_res, b_res);
+    m.switch_desk(d1).unwrap();
+    assert_eq!(m.get(a).unwrap().rect, usable(LAPTOP).inset(ssd_i));
+    assert_eq!(m.get(b).unwrap().rect, usable(LAPTOP).inset(csd_i));
+    m.set_fill(b, Some(false), usable(LAPTOP));
+    assert_eq!(m.get(a).unwrap().rect, free_outer.inset(ssd_i));
+    assert_eq!(m.get(b).unwrap().rect, free_outer.inset(csd_i));
+
+    // set_ssd preserves outer rect, restore rect, and home rect.
+    m.set_fill(a, Some(true), usable(LAPTOP));
+    let (old_r, new_r) = m.set_ssd(a, false).unwrap();
+    assert_eq!(old_r, usable(LAPTOP).inset(ssd_i));
+    assert_eq!(new_r, usable(LAPTOP).inset(csd_i));
+    assert_eq!(m.get(a).unwrap().restore, Some(free_outer.inset(csd_i)));
+    assert_eq!(m.set_ssd(a, true), Some((usable(LAPTOP).inset(csd_i), usable(LAPTOP).inset(ssd_i))));
+
+    // Simulate a pre-fix saved model where inactive CSD peer had SSD's content rect:
+    // normalize_groups heals it and queues it in relaid.
+    m.take_relaid();
+    m.focus(Some(a));
+    m.get_mut(b).unwrap().rect = usable(LAPTOP).inset(ssd_i);
+    m.get_mut(b).unwrap().restore = Some(free_outer.inset(ssd_i));
+    m.normalize_groups(|_| false);
+    assert_eq!(m.get(b).unwrap().rect, usable(LAPTOP).inset(csd_i));
+    assert_eq!(m.get(b).unwrap().restore, Some(free_outer.inset(csd_i)));
+    assert_eq!(m.take_relaid(), vec![b]);
+}
+
+#[test]
+fn reload_repairs_the_active_tab_when_legacy_groups_copied_the_hosts_content() {
+    // An odd width beside a left Deskbar gives the right split the extra point.
+    let area = Rect::new(231, 24, 1209, 876);
+    let free = Rect::new(300, 100, 500, 350);
+    let home_free = Rect::new(1600, 120, 800, 480);
+    for (placement, outer) in [
+        (Placement::Fill, area),
+        (Placement::SplitLeft, Rect::new(231, 24, 604, 876)),
+        (Placement::SplitRight, Rect::new(835, 24, 605, 876)),
+        // A client wider than its nominal half is still pinned to the right.
+        (Placement::SplitRight, Rect::new(680, 24, 760, 876)),
+    ] {
+        for host_ssd in [true, false] {
+            let mut m = model();
+            m.sync_screens(&[ScreenGeom { area, ..geom("eDP-1", LAPTOP) }], Some("eDP-1"));
+            let i = crate::decor::insets(host_ssd);
+            let host = put(&mut m, "host", free.inset(i));
+            let active = add(&mut m, "active");
+            m.get_mut(host).unwrap().ssd = host_ssd;
+            m.get_mut(active).unwrap().ssd = !host_ssd;
+            m.set_placement(host, placement, outer.inset(i));
+            m.get_mut(host).unwrap().home = Some(Home {
+                frame: usable(MONITOR),
+                rect: usable(MONITOR).inset(i),
+                restore: Some(home_free.inset(i)),
+            });
+            m.stack(host, active).unwrap();
+            // The old stack operation copied the host's content into the new,
+            // active tab, including the saved free and other-display rectangles.
+            let home = m.get(host).unwrap().home;
+            let w = m.get_mut(active).unwrap();
+            w.rect = outer.inset(i);
+            w.restore = Some(free.inset(i));
+            w.home = home;
+            let mut m: Model = serde_json::from_slice(&serde_json::to_vec(&m).unwrap()).unwrap();
+            m.normalize_groups(|_| false);
+            assert!(m.is_group_active(active));
+            assert_eq!(m.take_relaid(), vec![active]);
+            for id in [host, active] {
+                let w = m.get(id).unwrap();
+                let di = crate::decor::insets(w.ssd);
+                assert_eq!(w.rect, outer.inset(di));
+                assert_eq!(w.restore, Some(free.inset(di)));
+                let h = w.home.unwrap();
+                assert_eq!(h.frame, usable(MONITOR));
+                assert_eq!(h.rect, h.frame.inset(di));
+                assert_eq!(h.restore, Some(home_free.inset(di)));
+            }
+            let generation = m.generation();
+            m.normalize_groups(|_| false);
+            assert_eq!(m.generation(), generation);
+            assert!(m.take_relaid().is_empty());
+            m.set_fill(active, Some(false), area);
+            assert_eq!(m.get(host).unwrap().rect, free.inset(i));
+            assert_eq!(m.get(active).unwrap().rect, free.inset(crate::decor::insets(!host_ssd)));
+        }
+    }
+}
+
+#[test]
+fn reload_repairs_both_misaligned_tabs_but_preserves_an_aligned_constrained_group() {
+    let mut m = model();
+    m.sync_screens(&[geom("eDP-1", LAPTOP)], Some("eDP-1"));
+    let a = add(&mut m, "ssd");
+    let b = add(&mut m, "csd");
+    m.get_mut(b).unwrap().ssd = false;
+    m.stack(a, b).unwrap();
+    m.set_fill(b, Some(true), USABLE);
+    let csd = crate::decor::insets(false);
+    // Neither tab was saved at the top of its placement.
+    m.get_mut(a).unwrap().rect = USABLE.inset(ssd()).translate(0, 4);
+    m.get_mut(b).unwrap().rect = USABLE.inset(csd).translate(0, 7);
+    m.normalize_groups(|_| false);
+    let mut changed = m.take_relaid();
+    changed.sort();
+    assert_eq!(changed, vec![a, b]);
+    assert_eq!(m.get(a).unwrap().rect, USABLE.inset(ssd()));
+    assert_eq!(m.get(b).unwrap().rect, USABLE.inset(csd));
+
+    // A previous reload could have aligned both tabs to the same wrong
+    // frame, leaving the gap in place even after a tab switch.
+    m.fit_rect(b, USABLE.inset(ssd()));
+    m.normalize_groups(|_| false);
+    assert_eq!(m.get(a).unwrap().rect, USABLE.inset(ssd()));
+    assert_eq!(m.get(b).unwrap().rect, USABLE.inset(csd));
+    m.take_relaid();
+
+    let wider = Rect::new(0, 24, 1600, 876);
+    m.fit_rect(a, wider.inset(ssd()));
+    m.normalize_groups(|_| false);
+    assert!(m.take_relaid().is_empty());
+    assert_eq!(m.get(a).unwrap().rect, wider.inset(ssd()));
+    assert_eq!(m.get(b).unwrap().rect, wider.inset(csd));
+}
+
+#[test]
+fn reload_recognizes_a_csd_hosts_size_after_the_ssd_tab_moved_both_contents() {
+    let mut m = model();
+    m.sync_screens(&[geom("eDP-1", LAPTOP)], Some("eDP-1"));
+    let a = add(&mut m, "csd");
+    let b = add(&mut m, "ssd");
+    m.get_mut(a).unwrap().ssd = false;
+    m.set_fill(a, Some(true), USABLE);
+    m.stack(a, b).unwrap();
+    // The legacy client commit clamped the copied content to the SSD
+    // origin, leaving both tabs with the CSD size at the SSD position.
+    let csd = USABLE.inset(crate::decor::insets(false));
+    let ssd = USABLE.inset(ssd());
+    for id in [a, b] {
+        m.get_mut(id).unwrap().rect = Rect::new(ssd.x, ssd.y, csd.w, csd.h);
+    }
+    m.normalize_groups(|_| false);
+    assert_eq!(m.get(a).unwrap().rect, csd);
+    assert_eq!(m.get(b).unwrap().rect, ssd);
+
+    // An intermediate version could already have aligned the other tab
+    // around the SSD tab's frame, which still has the CSD content size.
+    m.fit_rect(b, Rect::new(ssd.x, ssd.y, csd.w, csd.h));
+    // That size is also a valid negotiated result in a current snapshot.
+    m.normalize_groups(|_| true);
+    assert_eq!(m.get(b).unwrap().rect.w, csd.w);
+    m.normalize_groups(|_| false);
+    assert_eq!(m.get(a).unwrap().rect, csd);
+    assert_eq!(m.get(b).unwrap().rect, ssd);
 }

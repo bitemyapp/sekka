@@ -553,6 +553,9 @@ pub enum Cmd {
     /// any, and the commit that asks for a configure. A surface that has
     /// drawn must be unmapped first.
     Renew { title: String, tag: Option<String>, size: (i32, i32) },
+    /// Requests server-side (`true`) or client-side (`false`) decorations on an
+    /// existing `zxdg_toplevel_decoration_v1`.
+    DecorationMode(bool),
     Quit,
 }
 
@@ -834,6 +837,15 @@ fn run_client(stream: UnixStream, spec: Spec, rx: Receiver<Cmd>, seen: Arc<Mutex
                     s.commit();
                     app.xdg_surface = Some(xs);
                     app.toplevel = Some(tl);
+                }
+                Cmd::DecorationMode(ssd) => {
+                    if let Some(td) = &app.decoration {
+                        td.set_mode(if ssd {
+                            zxdg_toplevel_decoration_v1::Mode::ServerSide
+                        } else {
+                            zxdg_toplevel_decoration_v1::Mode::ClientSide
+                        });
+                    }
                 }
                 Cmd::Quit => app.quit = true,
             }

@@ -66,6 +66,9 @@ fn init(st: &mut State, saved: Option<&[u8]>) -> Result<(), String> {
         for (id, size) in saved.requested_sizes {
             logic.data(id).requested_size = Some(size);
         }
+        for (id, rect) in saved.placed_targets {
+            logic.data(id).placed_target = Some(rect);
+        }
         for (id, mut anchors) in saved.resize_anchors {
             for entry in &mut anchors {
                 entry.anchor.active = false;
@@ -91,6 +94,7 @@ fn save(st: &mut State) -> Result<Vec<u8>, String> {
     let saved = Saved {
         model: Some(l.wm.clone()),
         requested_sizes: l.wins.iter().filter_map(|(id, d)| d.requested_size.map(|s| (*id, s))).collect(),
+        placed_targets: l.wins.iter().filter_map(|(id, d)| d.placed_target.map(|r| (*id, r))).collect(),
         resize_anchors: l
             .wins
             .iter()
