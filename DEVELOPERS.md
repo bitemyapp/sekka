@@ -3065,6 +3065,17 @@ fails if they skip. It replaces the Linux and Wayland jobs of Sidestep's CI
 for this code. The frame and image budgets only measure, and run by hand
 under `desktop/aizome/sukumo/scripts/headless-wayland`.
 
+Dead keys and the Compose key need X11's compose tables, which NixOS keeps
+in libX11's store path, nowhere the kit looks by itself. Each package that
+compiles the kit names them in `SIDESTEP_XLOCALEDIR`, which the engine reads
+as it is compiled (`crates/sidestep-engine/src/system.rs`): Aizome's three
+(`composeTables` in `desktop/aizome/nix/workspace.nix`), Genkan, Uta, the
+development shells and the `sukumo` check, where the engine's compose test
+then fails instead of skipping. A new package on the kit sets it too, and
+goes in the list `.#checks.x86_64-linux.kit-compose-tables` reads, which
+fails for a package that names no tables. The Compose key itself is typed
+in Settei's VM check (`.#aizome-checks.settings`).
+
 Sidestep stays a separate product for objc2 programs. It is not kept in
 step with Sukumo. To bring a Sidestep change across, apply it with
 `git apply --directory=desktop/aizome/sukumo`; the crates' paths are the

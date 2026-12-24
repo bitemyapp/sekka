@@ -77,7 +77,10 @@ SIZE=2880x1800 SCALE=2 scripts/headless-wayland cargo test --release -p sidestep
 ```
 
 Run them with `WAYLAND_DISPLAY` and `DISPLAY` unset, so nothing reaches
-the desktop you're using. Keyboard tests read `XKB_CONFIG_ROOT`.
+the desktop you're using. Keyboard tests read `XKB_CONFIG_ROOT`. The
+compose test skips where it finds no compose tables, unless the build named
+them in `SIDESTEP_XLOCALEDIR`, as Sekka's packages and shell do: then it
+fails.
 
 ## License
 

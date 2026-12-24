@@ -1108,7 +1108,7 @@ def users():
     machine.succeed("userdel -r bob")
 
 
-@part("Keyboard: quick repeat and a German layout reach the compositor; Caps Lock as Escape is kept")
+@part("Keyboard: quick repeat, a Compose key and a German layout with its dead keys reach the compositor; Caps Lock as Escape is kept")
 def keyboard():
     S.open("keyboard")
 
@@ -1130,6 +1130,16 @@ def keyboard():
     print(f"a held key typed {slow} times, then {fast}")
     assert fast > max(2 * slow, 30), (slow, fast)
 
+    # A Compose key: Right Alt, then o and ", types ö.
+    S.choose(S.control("keyboard", "compose", role="combobox"), "Right Alt")
+    until("compose:ralt", lambda: "compose:ralt" in str(setting("input.keyboard.options")))
+    S.click(S.beside("Try it", "textinput"))
+    chord("super+a")
+    key("backspace")
+    key("100")  # Right Alt, by its evdev code
+    type_text('o"')
+    until("a composed ö", lambda: S.beside("Try it", "textinput").get("value") == "ö")
+
     S.choose(S.control("keyboard", "caps-lock", role="combobox"), "Escape")
     until("caps:escape", lambda: "caps:escape" in str(setting("input.keyboard.options")))
 
@@ -1148,16 +1158,25 @@ def keyboard():
     key("y")
     key("z")
     until("German keys", lambda: S.beside("Try it", "textinput").get("value") == "zy")
+    # And its dead keys: ^ (left of 1) then e types ê.
+    chord("super+a")
+    key("backspace")
+    key("grave")
+    key("e")
+    until("a dead circumflex", lambda: S.beside("Try it", "textinput").get("value") == "ê")
 
     reopen("keyboard")
     first = " ".join(S.texts(S.row("keyboard", "layouts")))
     assert "German" in first, first
     assert S.control("keyboard", "caps-lock", role="combobox").get("value") == "Escape"
+    assert S.control("keyboard", "compose", role="combobox").get("value") == "Right Alt"
     assert "150 ms" in " ".join(S.texts(S.row("keyboard", "repeat-delay")))
     # Back to the US layout alone, before anything else is typed.
     S.click(S.beside("German", "button", label="Remove"))
     until("US alone", lambda: setting("input.keyboard.layouts") == ["us"])
     S.choose(S.control("keyboard", "caps-lock", role="combobox"), "Caps Lock")
+    S.choose(S.control("keyboard", "compose", role="combobox"), "None")
+    until("no Compose key", lambda: "compose:" not in str(setting("input.keyboard.options")))
     S.quit()
 
 
