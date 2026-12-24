@@ -326,6 +326,21 @@ It also changes what used to take typing `sudo` commands:
     another choice (Aizome's login screen needs Aizome) is offered only
     with it.
   - The helper refuses any setting or value the system doesn't declare.
+- **User Nix profile inspection and overrides** (Installed, Overview, Updates):
+  `yukimi_system::profile::inspect` reads the current user's `nix profile`
+  (`~/.local/state/nix/profiles/profile` or `~/.nix-profile`), its kept
+  generations, each entry's origin (unlocked flake, pinned Nixpkgs snapshot,
+  or raw store path), exposed commands and desktop entries, and any active
+  commands, `.desktop` launchers, or systemd user units that shadow a
+  different build in `/run/current-system/sw`. Active overrides surface a
+  warning banner on Overview, Updates and Installed (with a confirmed
+  bulk-removal action), each entry opens an inspector sheet showing both the
+  user-profile and system targets, and users can upgrade unlocked flake
+  entries (`nix profile upgrade`), rebuild stale Nixpkgs-snapshot entries
+  against the current system's Nixpkgs, roll back to any kept profile
+  generation (`nix profile rollback`), or clear old generations
+  (`nix profile wipe-history`) — all directly as the current user without
+  polkit escalation.
 - **Proposing from the command line**: `aizome-yukimi --choose
   calamares.loginScreen=aizome --early` opens Yukimi with that change
   proposed. A running Yukimi takes it over. Nothing changes until it's
