@@ -384,6 +384,48 @@ fn fill_takes_the_usable_area() {
 }
 
 #[test]
+fn exiting_fullscreen_restores_fill_and_split() {
+    let c = Compositor::start(opts(Some("pixman")));
+    let a = c.client(Spec::new("test.video", 0x2222cc));
+    let wa = c.wait_window("test.video");
+    let free = wa.geometry;
+    let filled = aizome_ipc::Rect::new(1, 25, 1278, 774);
+
+    // Fill -> client fullscreen (e.g. fullscreen video) -> exit fullscreen -> back to Fill.
+    c.ok(Request::Fill { id: Some(wa.id), state: Some(true) });
+    a.wait_seen("filled", |s| s.maximized && s.size == (filled.w, filled.h));
+    a.send(Cmd::Fullscreen(true, None));
+    a.wait_seen("fullscreen", |s| s.fullscreen && !s.maximized && s.size == (1280, 800));
+    a.send(Cmd::Fullscreen(false, None));
+    a.wait_seen("restored to fill", |s| s.maximized && !s.fullscreen && s.size == (filled.w, filled.h));
+    let w = c.wait_windows("ipc filled after fullscreen", |ws| ws[0].fill && !ws[0].fullscreen);
+    assert_eq!(w[0].geometry, filled);
+
+    // A redundant unset_fullscreen while filled must leave Fill alone.
+    a.send(Cmd::Fullscreen(false, None));
+    c.settle();
+    let w = c.window("test.video").unwrap();
+    assert!(w.fill && !w.fullscreen && w.geometry == filled);
+
+    // Un-filling afterward still returns to the original pre-expanded rect.
+    c.ok(Request::Fill { id: Some(wa.id), state: Some(false) });
+    a.wait_seen("restored to free", |s| !s.maximized && s.size == (free.w, free.h));
+    let w = c.wait_windows("ipc free", |ws| !ws[0].fill && ws[0].geometry == free);
+    assert_eq!(w[0].geometry, free);
+
+    // SplitLeft -> client fullscreen -> exit fullscreen -> back to SplitLeft.
+    c.ok(Request::Split { id: Some(wa.id), side: aizome_ipc::Side::Left });
+    let split = aizome_ipc::Rect::new(1, 25, 638, 774);
+    a.wait_seen("split left", |s| !s.maximized && s.size == (split.w, split.h));
+    a.send(Cmd::Fullscreen(true, None));
+    a.wait_seen("fullscreen from split", |s| s.fullscreen && s.size == (1280, 800));
+    a.send(Cmd::Fullscreen(false, None));
+    a.wait_seen("restored to split", |s| !s.fullscreen && s.size == (split.w, split.h));
+    let w = c.wait_windows("ipc split after fullscreen", |ws| !ws[0].fullscreen && ws[0].geometry == split);
+    assert_eq!(w[0].geometry, split);
+}
+
+#[test]
 fn idle_means_no_frames() {
     let c = Compositor::start(opts(None));
     let _a = c.client(Spec::new("test.a", 0x2222cc));

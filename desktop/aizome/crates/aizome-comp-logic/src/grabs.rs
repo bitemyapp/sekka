@@ -384,8 +384,7 @@ pub fn start_resize(
             // A size of its own now: where it was on another display goes.
             w.home = None;
             if w.placement != crate::wm::Placement::Free {
-                w.placement = crate::wm::Placement::Free;
-                w.restore = None;
+                w.clear_placement();
             }
         }
     }
@@ -509,8 +508,7 @@ impl PointerGrab<State> for ResizeGrab {
                     if let Some(w) = data.lg.m().wm.get_mut(m) {
                         w.home = None;
                         if w.placement != crate::wm::Placement::Free {
-                            w.placement = crate::wm::Placement::Free;
-                            w.restore = None;
+                            w.clear_placement();
                         }
                     }
                 }
