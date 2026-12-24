@@ -535,7 +535,8 @@ Notes for client authors:
   on a tab, or ⌃❖Space for the focused window: arrows, letters and digits
   pick, and the pointer only what it's over), **area screenshots** (❖⇧4; the shell borrows the picker with
   IPC `pick-area` to choose what to record, and `aizome-share-picker` to
-  choose what to share, a display or a window, under a banner saying so):
+  choose what to share, a display or a window, under a banner saying so;
+  an open menu stays open under it, and can be in the picture):
   see `docs/ipc.md` for their
   keys.
 
@@ -670,8 +671,12 @@ nix develop .#aizome --command cargo test -p aizome-comp
   once the input method lets go, and a field in the menu typing through
   it; an input method that keeps its grab having the keys again after
   the menu; another client's menu refused over the grab and the shell's
-  (serial 0, as for F10) opening; and a menu refused for a pointer grab
-  leaving the field and the input method be.
+  (serial 0, as for F10) opening; a menu refused for a pointer grab
+  leaving the field and the input method be; and the area picker over an
+  open menu: ❖⇧4 and a drag take a picture with the menu in it, Escape
+  and a window pick leave it open, its keys and presses never reach the
+  app, which hears the modifiers let go, and the menu closes for a press
+  elsewhere after.
 - `tests/sidestep.rs`: a sidestep-ui client (`examples/sidestep_client`):
   server-side decorations, frame callbacks on the content subsurface, a
   layer-shell panel's exclusive zone, the session lock, a see-through

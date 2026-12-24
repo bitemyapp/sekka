@@ -75,7 +75,6 @@ pub fn start(state: &mut State, report: Option<Report>) {
     state.lg.m().overlays.area =
         Some(AreaPick { start: None, pos: (pos.x, pos.y), window_mode, report, cache: DecorCache::default() });
     state.az.cursor_override = Some(if window_mode { CursorIcon::Pointer } else { CursorIcon::Crosshair });
-    state.update_keyboard_focus();
     state.az.queue_redraw_all();
 }
 
@@ -84,7 +83,6 @@ pub fn start(state: &mut State, report: Option<Report>) {
 fn finish(state: &mut State) -> Option<Report> {
     let report = state.lg.m().overlays.area.take().and_then(|a| a.report);
     state.az.cursor_override = None;
-    state.update_keyboard_focus();
     state.az.queue_redraw_all();
     report
 }
@@ -206,18 +204,25 @@ pub fn pointer_moved(state: &mut State, x: f64, y: f64) {
 
 pub fn key(state: &mut State, syms: &[Keysym], pressed: bool) -> Option<KeyDecision> {
     let a = state.lg.m().overlays.area.as_mut()?;
-    if pressed {
-        if syms.iter().any(|s| s.raw() == keysyms::KEY_Escape) {
-            cancel(state);
-        } else if syms.iter().any(|s| s.raw() == keysyms::KEY_space) {
-            // Between windows and the rest, where both may be picked.
-            let toggles = a.report.as_ref().is_none_or(|r| r.window && (r.area || r.display));
-            if toggles {
-                a.window_mode = !a.window_mode;
-                a.start = None;
-                state.az.cursor_override = Some(a.cursor());
-                state.az.queue_redraw_all();
-            }
+    // The client keeps the keyboard, so it hears which modifiers are held, and
+    // of every key it saw pressed being let go (❖⇧, from ❖⇧4): or it would
+    // go on as if they were down.
+    if !pressed {
+        return None;
+    }
+    if syms.iter().any(|s| s.is_modifier_key()) {
+        return Some(KeyDecision::Forward);
+    }
+    if syms.iter().any(|s| s.raw() == keysyms::KEY_Escape) {
+        cancel(state);
+    } else if syms.iter().any(|s| s.raw() == keysyms::KEY_space) {
+        // Between windows and the rest, where both may be picked.
+        let toggles = a.report.as_ref().is_none_or(|r| r.window && (r.area || r.display));
+        if toggles {
+            a.window_mode = !a.window_mode;
+            a.start = None;
+            state.az.cursor_override = Some(a.cursor());
+            state.az.queue_redraw_all();
         }
     }
     Some(KeyDecision::Swallow)
