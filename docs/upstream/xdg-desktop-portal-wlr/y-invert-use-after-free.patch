@@ -1,0 +1,129 @@
+From 49d9a6ec2788e60be4274084c19abf51744ddc99 Mon Sep 17 00:00:00 2001
+From: Chris Allen <cma@bitemyapp.com>
+Date: Mon, 30 Nov 2026 17:15:56 -0600
+Subject: [PATCH] screencast: PLACEHOLDER, write this commit message yourself
+
+Not for sending as it is. emersion's contribution guidelines need the
+title and body in the author's own words, a Signed-off-by from the
+author (git commit --amend -s) and an Assisted-by trailer. Sekka's
+docs/upstream/xdg-desktop-portal-wlr/README.md describes the change.
+---
+ include/pipewire_screencast.h        |  2 +-
+ src/screencast/ext_image_copy.c      |  4 +++-
+ src/screencast/pipewire_screencast.c | 10 +++++++---
+ src/screencast/wlr_screencopy.c      | 10 +++++++++-
+ 4 files changed, 20 insertions(+), 6 deletions(-)
+
+diff --git a/include/pipewire_screencast.h b/include/pipewire_screencast.h
+index f8cd88e..1bfb4dc 100644
+--- a/include/pipewire_screencast.h
++++ b/include/pipewire_screencast.h
+@@ -7,7 +7,7 @@
+ #define XDPW_PWR_BUFFERS_MIN 2
+ #define XDPW_PWR_ALIGN 16
+ 
+-void xdpw_pwr_enqueue_buffer(struct xdpw_screencast_instance *cast);
++bool xdpw_pwr_enqueue_buffer(struct xdpw_screencast_instance *cast);
+ void pwr_update_stream_param(struct xdpw_screencast_instance *cast);
+ void xdpw_pwr_stream_create(struct xdpw_screencast_instance *cast);
+ void xdpw_pwr_stream_destroy(struct xdpw_screencast_instance *cast);
+diff --git a/src/screencast/ext_image_copy.c b/src/screencast/ext_image_copy.c
+index 8b2c256..0a87567 100644
+--- a/src/screencast/ext_image_copy.c
++++ b/src/screencast/ext_image_copy.c
+@@ -209,7 +209,9 @@ static void ext_frame_ready(void *data,
+ 
+ 	struct xdpw_buffer *buffer = cast->current_frame.xdpw_buffer;
+ 	cast->current_frame.completed = true;
+-	xdpw_pwr_enqueue_buffer(cast);
++	if (!xdpw_pwr_enqueue_buffer(cast)) {
++		return;
++	}
+ 	if (buffer) {
+ 		// Clear damage for the buffer that was just submitted
+ 		buffer->damage.size = 0;
+diff --git a/src/screencast/pipewire_screencast.c b/src/screencast/pipewire_screencast.c
+index 253473f..7f29c6f 100644
+--- a/src/screencast/pipewire_screencast.c
++++ b/src/screencast/pipewire_screencast.c
+@@ -219,10 +219,11 @@ static bool xdpw_pwr_dequeue_buffer(struct xdpw_screencast_instance *cast) {
+ 
+ 	cast->current_frame.xdpw_buffer = cast->current_frame.pw_buffer->user_data;
+ 	cast->current_frame.completed = false;
++	cast->current_frame.y_invert = false;
+ 	return true;
+ }
+ 
+-void xdpw_pwr_enqueue_buffer(struct xdpw_screencast_instance *cast) {
++bool xdpw_pwr_enqueue_buffer(struct xdpw_screencast_instance *cast) {
+ 	logprint(TRACE, "pipewire: enqueueing buffer");
+ 
+ 	if (!cast->current_frame.pw_buffer) {
+@@ -239,7 +240,7 @@ void xdpw_pwr_enqueue_buffer(struct xdpw_screencast_instance *cast) {
+ 		//TODO: Flip buffer or set stride negative
+ 		logprint(ERROR, "pipewire: Y-invert flag is not supported");
+ 		xdpw_screencast_instance_destroy(cast);
+-		return;
++		return false;
+ 	}
+ 
+ 	logprint(TRACE, "********************");
+@@ -332,6 +333,7 @@ done:
+ 	cast->current_frame.xdpw_buffer = NULL;
+ 	cast->current_frame.pw_buffer = NULL;
+ 	xdpw_wlr_frame_cancel(cast);
++	return true;
+ }
+ 
+ void pwr_update_stream_param(struct xdpw_screencast_instance *cast) {
+@@ -394,7 +396,9 @@ static void pwr_handle_stream_state_changed(void *data,
+ 		break;
+ 	case PW_STREAM_STATE_PAUSED:
+ 		if (old == PW_STREAM_STATE_STREAMING && cast->current_frame.pw_buffer) {
+-			xdpw_pwr_enqueue_buffer(cast);
++			if (!xdpw_pwr_enqueue_buffer(cast)) {
++				return;
++			}
+ 		}
+ 		// fall through
+ 	default:
+diff --git a/src/screencast/wlr_screencopy.c b/src/screencast/wlr_screencopy.c
+index d109f8c..18ebeeb 100644
+--- a/src/screencast/wlr_screencopy.c
++++ b/src/screencast/wlr_screencopy.c
+@@ -35,7 +35,9 @@ static void wlr_frame_finish(struct xdpw_screencast_instance *cast) {
+ // Ends the current capture cycle: hand the buffer back to PipeWire and drop
+ // the wlr frame. We drive the graph, so ask for the next cycle ourselves.
+ static void wlr_frame_done(struct xdpw_screencast_instance *cast) {
+-	xdpw_pwr_enqueue_buffer(cast);
++	if (!xdpw_pwr_enqueue_buffer(cast)) {
++		return;
++	}
+ 	wlr_frame_finish(cast);
+ 	pw_stream_trigger_process(cast->stream);
+ }
+@@ -174,6 +176,10 @@ static void wlr_frame_flags(void *data, struct zwlr_screencopy_frame_v1 *frame,
+ 
+ 	logprint(TRACE, "wlroots: flags event handler");
+ 	cast->current_frame.y_invert = flags & ZWLR_SCREENCOPY_FRAME_V1_FLAGS_Y_INVERT;
++	if (cast->current_frame.y_invert) {
++		logprint(ERROR, "pipewire: Y-invert flag is not supported");
++		xdpw_screencast_instance_destroy(cast);
++	}
+ }
+ 
+ static void wlr_frame_damage(void *data, struct zwlr_screencopy_frame_v1 *frame,
+@@ -233,8 +239,10 @@ static const struct zwlr_screencopy_frame_v1_listener wlr_frame_listener = {
+ static void wlr_register_cb(struct xdpw_screencast_instance *cast) {
+ 	assert(cast->target->type == MONITOR);
+ 
++	wlr_frame_finish(cast);
+ 	struct zwlr_screencopy_frame_v1 *frame = zwlr_screencopy_manager_v1_capture_output(
+ 		cast->ctx->screencopy_manager, cast->target->with_cursor, cast->target->output->output);
++	cast->wlr_session.wlr_frame = frame;
+ 	zwlr_screencopy_frame_v1_add_listener(frame, &wlr_frame_listener, cast);
+ 	logprint(TRACE, "wlroots: callbacks registered");
+ }
+-- 
+2.56.1
+
