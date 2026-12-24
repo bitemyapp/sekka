@@ -328,10 +328,7 @@ nix eval --impure --json --no-write-lock-file --expr '
 let
   root = builtins.getFlake (toString ./.);
   external = root.inputs;
-  components = import ./nix/components.nix {
-    inherit (external) nixpkgs applications superluminal tracy uta;
-  };
-  inputs = external // components;
+  inputs = external // root.lib.components;
   applicationCatalog = import ./nix/applications.nix { inherit inputs; };
   reference = applications: (import ./nix/reference-systems.nix {
     inherit inputs applicationCatalog applications;

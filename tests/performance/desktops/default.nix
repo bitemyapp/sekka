@@ -13,16 +13,7 @@
 let
   flake = builtins.getFlake repo;
   system = "x86_64-linux";
-  components = import (flake.outPath + "/nix/components.nix") {
-    inherit (flake.inputs)
-      nixpkgs
-      applications
-      superluminal
-      tracy
-      uta
-      ;
-  };
-  inputs = flake.inputs // components;
+  inputs = flake.inputs // flake.lib.components;
   inherit (inputs) nixpkgs;
   inherit (nixpkgs) lib;
   pkgs = nixpkgs.legacyPackages.${system};
