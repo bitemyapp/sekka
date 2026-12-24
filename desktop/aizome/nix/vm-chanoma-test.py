@@ -74,6 +74,11 @@ def window(app=APP):
     )
 
 
+def game_cursor(hidden):
+    state = json.loads(user("aizomectl --json input-state"))["state"]
+    return state["pointer_focus"] == APP and state["cursor_hidden"] == hidden
+
+
 def pad(command):
     machine.succeed(f"echo {shlex.quote(command)} > /run/chanoma-pad")
     # The pad answers once it has done it (taps take a third of a second).
@@ -398,6 +403,12 @@ with subtest("leaving with the session keeps a game too"):
     pad("tap right")
     pad("tap south")
     until("the game plays again", lambda: logged("chanoma: Playing", 2))
+    # The pointer last moved over Chromium's search box. The game must
+    # be able to hide it without waiting for a mouse move.
+    until("the game hides the page's pointer", lambda: game_cursor(hidden=True))
+    user("aizomectl input move 640 300")
+    until("moving the mouse shows the pointer", lambda: game_cursor(hidden=False))
+    until("the pointer hides with the game's bar", lambda: game_cursor(hidden=True))
     before = machine.succeed(
         f"stat -c %Y '/home/alice/.local/share/aizome/chanoma/states/{SAVE_KEY}.state'"
     ).strip()
