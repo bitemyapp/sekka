@@ -125,6 +125,14 @@ scope even when they change their own nice values. The harness remains in its
 launcher's unit. A nested harness that execs inside a work scope is moved to
 an interactive app scope, and its own jobs are separated again.
 
+The service also recognizes the agent in Google's Antigravity app. The agent
+is a process with a generic name, `language_server`, that starts every
+terminal command itself, so the service matches it by its
+`--override_ide_name antigravity` argument. Its commands enter the background
+slice; the agent, the server it runs for the app's side panels, and the app's
+windows stay in the app's scope. Ananicy matches names only, so the agent
+keeps its ordinary nice value.
+
 The service handles both packaged harnesses and recognized executables started
 by other launchers. It only manages the current user's processes already
 inside their user manager, leaves delegated subgroups alone, and uses
@@ -271,7 +279,8 @@ harnesses, scope stop propagation, and Aizome's launch function with a real
 user manager. The unpatched ananicy binary is the failing control for
 pre-existing Nix worker threads. The VM also checks every thread of a
 WoW stand-in with a Wine-style executable path, both when ananicy starts
-and when a game launches afterwards. `tests/test_agent_workloads.py` checks process
+and when a game launches afterwards, and runs a stand-in for Antigravity's
+process tree. `tests/test_agent_workloads.py` checks process
 tree classification and the boundaries on which units the service may manage.
 
 `nix build .#checks.x86_64-linux.aizome-login` additionally logs into the full

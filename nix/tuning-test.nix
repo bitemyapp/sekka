@@ -46,7 +46,7 @@ let
   probe = pkgs.runCommand "scheduling-probe" { nativeBuildInputs = [ pkgs.stdenv.cc ]; } ''
     mkdir -p $out/bin
     cc -Wall -Wextra -Werror -pthread ${../tests/scheduling-probe.c} -o $out/bin/probe
-    for name in chrome nix codex node; do cp $out/bin/probe $out/bin/$name; done
+    for name in chrome nix codex node antigravity-app language_server; do cp $out/bin/probe $out/bin/$name; done
   '';
   background = import ./scheduling/background.nix { inherit pkgs; };
   launch = import ./scheduling/aizome-launch-probe.nix {
@@ -70,6 +70,10 @@ let
   nestedJob = pkgs.writeShellScript "nested-harness" ''
     ${sleep} 3
     exec ${probe}/bin/codex jobs ${probe}/bin/probe
+  '';
+  # Antigravity's app starts its agent under a generic name.
+  antigravityAgent = pkgs.writeShellScript "antigravity-agent" ''
+    exec ${probe}/bin/language_server jobs ${probe}/bin/probe --override_ide_name antigravity
   '';
 in
 pkgs.testers.runNixOSTest {
@@ -274,6 +278,19 @@ pkgs.testers.runNixOSTest {
         machine.succeed(f"kill -USR1 {nested}")
         child = started(".", nested)
         machine.wait_until_succeeds(f"grep -q '/app-background.slice/' /proc/{child}/cgroup")
+
+    with subtest("Antigravity's agent has its commands moved, not its app"):
+        machine.succeed(user("systemd-run --user --unit=antigravity --slice=app.slice ${probe}/bin/antigravity-app jobs ${antigravityAgent}"))
+        app = machine.succeed(user("systemctl --user show -P MainPID antigravity")).strip()
+        group = machine.succeed(f"cat /proc/{app}/cgroup").strip()
+        assert "/app.slice/antigravity.service" in group, group
+        machine.succeed(f"kill -USR1 {app}")
+        agent = started("bin/language_server", app)
+        machine.succeed(f"kill -USR1 {agent}")
+        command = started(".", agent)
+        machine.wait_until_succeeds(f"grep -q '/app.slice/app-background.slice/app-sekka-work-' /proc/{command}/cgroup", timeout=WAIT)
+        for pid in (app, agent):
+            assert machine.succeed(f"cat /proc/{pid}/cgroup").strip() == group
 
     with subtest("Nix daemon policy is established before workers start"):
         assert machine.succeed("systemctl show -P CPUSchedulingPolicy nix-daemon").strip() == "5"
