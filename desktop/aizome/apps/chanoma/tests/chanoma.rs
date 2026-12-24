@@ -310,6 +310,10 @@ fn config(dirs: Dirs, cores: PathBuf, clock: ManualClock) -> Config {
         drives: false,
         tv: false,
         after_crash: None,
+        compositor: false,
+        // Never in these flows but the screensaver's own.
+        saver_after: Duration::from_secs(24 * 3600),
+        display_settings: root.join("home/.config/aizome/settings.toml"),
     }
 }
 
@@ -1413,6 +1417,290 @@ fn incomplete_controller_setup_keeps_the_previous_layout() {
     assert_eq!(h.program().screen, Screen::GrownUps);
     assert!(h.program().setup.is_none());
     assert_eq!(load_layouts(&dirs), layouts);
+}
+
+/// Settings › Display: the size of things applies at once and is kept in
+/// Aizome's settings. A new resolution asks to be kept, and unanswered (a
+/// television gone dark), or answered with Back, goes back by itself.
+#[test]
+fn display_settings_go_back_unless_a_new_resolution_is_kept() {
+    use aizome_chanoma::app::grownups::DISPLAY;
+    use aizome_chanoma::app::{MenuKind, Modal};
+    use aizome_ipc::{Mode, OutputInfo, Request};
+    let mode = |width, height, hz: i32, preferred| Mode { width, height, refresh: hz * 1000, preferred };
+    let tv = OutputInfo {
+        name: "HDMI-A-1".into(),
+        make: "GSM".into(),
+        model: "LG TV SSCR2".into(),
+        enabled: true,
+        current_mode: Some(mode(3840, 2160, 60, true)),
+        modes: vec![mode(3840, 2160, 60, true), mode(3840, 2160, 120, false), mode(1920, 1080, 60, false)],
+        scale: 2.0,
+        ..OutputInfo::default()
+    };
+    let (dirs, cores) = household("display", |_| {});
+    let cfg = config(dirs, cores, ManualClock::at(2026, 10, 31, 17, 0));
+    let file = cfg.display_settings.clone();
+    let mut h = harness(cfg);
+    h.send(Msg::Displays(Ok(vec![tv])));
+    into_settings(&mut h);
+    to_section(&mut h, DISPLAY);
+    let value = |h: &Harness<Chanoma>, label: &str| {
+        let page = h.program().grownups_page();
+        let row = page.rows.iter().find(|r| r.label == label).unwrap_or_else(|| panic!("no row {label}"));
+        format!("{:?}", row.value)
+    };
+    let asked = |h: &Harness<Chanoma>| h.program().displays.asked.last().cloned();
+    let saved = |file: &std::path::Path| {
+        aizome_config::Settings::load_from(file).unwrap().outputs.first().map(|e| (e.mode.clone(), e.scale))
+    };
+    let keeping =
+        |h: &Harness<Chanoma>| matches!(h.program().modal, Some(Modal::Menu { kind: MenuKind::KeepDisplay, .. }));
+    assert!(h.program().grownups_page().rows.iter().any(|r| r.heading && r.label == "LG TV SSCR2"));
+    assert!(value(&h, "Size of things").contains("2× · as 1920 × 1080"));
+    assert!(value(&h, "Resolution").contains("3840 × 2160 · its own"));
+    assert!(value(&h, "Refresh rate").contains("60 Hz"));
+
+    // Things larger: at once, and kept.
+    to_row(&mut h, "Size of things");
+    input(&mut h, Input::Dir(Dir::Right));
+    assert!(matches!(asked(&h), Some(Request::OutputConfig { scale: Some(2.5), mode: None, .. })), "{:?}", asked(&h));
+    assert!(!keeping(&h));
+    assert_eq!(saved(&file), Some((Some("3840x2160@60".into()), Some(2.5))));
+    input(&mut h, Input::Dir(Dir::Left));
+    assert_eq!(saved(&file), Some((Some("3840x2160@60".into()), Some(2.0))));
+
+    // A smaller resolution, things as big: asked to be kept, and unanswered, back.
+    to_row(&mut h, "Resolution");
+    input(&mut h, Input::Dir(Dir::Left));
+    assert!(
+        matches!(asked(&h), Some(Request::OutputConfig { mode: Some(m), scale: Some(1.0), .. }) if m == "1920x1080@60"),
+        "{:?}",
+        asked(&h)
+    );
+    assert!(keeping(&h));
+    assert!(value(&h, "Resolution").contains("1920 × 1080"));
+    input(&mut h, Input::Dir(Dir::Right));
+    assert!(keeping(&h), "the question stays");
+    h.program_mut().displays.keep.as_mut().unwrap().since -= Duration::from_secs(16);
+    h.send(Msg::Tick);
+    assert!(!keeping(&h));
+    assert!(
+        matches!(asked(&h), Some(Request::OutputConfig { mode: Some(m), scale: Some(2.0), .. }) if m == "3840x2160@60")
+    );
+    assert!(value(&h, "Resolution").contains("3840 × 2160"));
+    assert_eq!(saved(&file), Some((Some("3840x2160@60".into()), Some(2.0))), "never kept: the settings say as before");
+
+    // Back is going back too.
+    input(&mut h, Input::Dir(Dir::Left));
+    assert!(keeping(&h));
+    input(&mut h, Input::Back);
+    assert!(!keeping(&h));
+    assert!(value(&h, "Resolution").contains("3840 × 2160"));
+
+    // Kept: in the settings.
+    to_row(&mut h, "Refresh rate");
+    input(&mut h, Input::Dir(Dir::Right));
+    assert!(keeping(&h));
+    assert_eq!(h.program().modal_focus, 0, "going back comes first");
+    input(&mut h, Input::Dir(Dir::Down));
+    input(&mut h, Input::Ok);
+    assert!(!keeping(&h));
+    assert!(h.program().displays.keep.is_none());
+    assert!(value(&h, "Refresh rate").contains("120 Hz"));
+    assert_eq!(saved(&file), Some((Some("3840x2160@120".into()), Some(2.0))));
+}
+
+/// If rolling back a display change fails because the previous mode is
+/// transiently missing, Chanoma keeps the recovery record and restores it
+/// once the mode returns.
+#[test]
+fn a_failed_display_restore_keeps_trying_until_the_previous_mode_returns() {
+    use aizome_chanoma::app::grownups::DISPLAY;
+    use aizome_ipc::{Mode, OutputInfo};
+    let mode = |width, height, hz: i32, preferred| Mode { width, height, refresh: hz * 1000, preferred };
+    let full_modes = vec![mode(3840, 2160, 60, true), mode(1920, 1080, 60, false)];
+    let tv = OutputInfo {
+        name: "HDMI-A-1".into(),
+        make: "GSM".into(),
+        model: "LG TV SSCR2".into(),
+        enabled: true,
+        current_mode: Some(mode(3840, 2160, 60, true)),
+        modes: full_modes.clone(),
+        scale: 2.0,
+        ..OutputInfo::default()
+    };
+    let (dirs, cores) = household("display-restore-retry", |_| {});
+    let mut h = harness(config(dirs, cores, ManualClock::at(2026, 10, 31, 17, 0)));
+    h.send(Msg::Displays(Ok(vec![tv])));
+    into_settings(&mut h);
+    to_section(&mut h, DISPLAY);
+    to_row(&mut h, "Resolution");
+    // Switch from 2160p to 1080p.
+    input(&mut h, Input::Dir(Dir::Left));
+    assert!(h.program().displays.keep.is_some());
+    // Temporarily remove 2160p from advertised modes and press Back.
+    if let Some(Ok(list)) = &mut h.program_mut().displays.listed {
+        list[0].modes.retain(|m| m.height != 2160);
+    }
+    let asks_before = h.program().displays.asked.len();
+    input(&mut h, Input::Back);
+    assert_eq!(h.program().displays.asked.len(), asks_before + 1);
+    assert!(
+        h.program().displays.keep.as_ref().is_some_and(|k| k.restoring),
+        "failed restore must keep its recovery record"
+    );
+    // Restore 2160p to the advertised modes and advance ticks: rollback succeeds.
+    if let Some(Ok(list)) = &mut h.program_mut().displays.listed {
+        list[0].modes = full_modes;
+    }
+    h.send(Msg::Tick);
+    assert!(h.program().displays.keep.is_none(), "recovery record clears once restored");
+    let current = h.program().display("HDMI-A-1").and_then(|o| o.current_mode.as_ref()).unwrap();
+    assert_eq!((current.width, current.height), (3840, 2160));
+    assert!((h.program().display("HDMI-A-1").unwrap().scale - 2.0).abs() < 1e-3);
+}
+
+/// A new resolution the compositor made, its list of displays lost after:
+/// the display still goes back as it was.
+#[test]
+fn a_display_change_whose_answer_is_lost_still_goes_back() {
+    use aizome_chanoma::app::grownups::DISPLAY;
+    use aizome_ipc::{Mode, OutputInfo, Request, Response};
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixListener;
+    // A compositor of the test's own, at a socket of the test's own.
+    let ours = |p: &std::ffi::OsStr| p.to_string_lossy().contains("chanoma-ipc-");
+    if !std::env::var_os("AIZOME_SOCKET").is_some_and(|p| ours(&p)) {
+        let socket = std::env::temp_dir().join(format!("chanoma-ipc-{}.sock", std::process::id()));
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "a_display_change_whose_answer_is_lost_still_goes_back"])
+            .env("AIZOME_SOCKET", &socket)
+            .status()
+            .unwrap();
+        let _ = std::fs::remove_file(&socket);
+        assert!(status.success());
+        return;
+    }
+    let socket = PathBuf::from(std::env::var_os("AIZOME_SOCKET").unwrap());
+    let _ = std::fs::remove_file(&socket);
+    let listener = UnixListener::bind(&socket).unwrap();
+    let mode = |width, height, hz: i32, preferred| Mode { width, height, refresh: hz * 1000, preferred };
+    let tv = OutputInfo {
+        name: "HDMI-A-1".into(),
+        make: "GSM".into(),
+        model: "LG TV SSCR2".into(),
+        enabled: true,
+        current_mode: Some(mode(3840, 2160, 60, true)),
+        modes: vec![mode(3840, 2160, 60, true), mode(3840, 2160, 120, false), mode(1920, 1080, 60, false)],
+        scale: 2.0,
+        ..OutputInfo::default()
+    };
+    // The display as the compositor has it, the changes it was asked for
+    // (a mode and a scale each), and whether it has lost a list yet (the
+    // first after a change).
+    type Asked = (Option<String>, Option<f64>);
+    let shown = Arc::new(Mutex::new(tv));
+    let changes: Arc<Mutex<Vec<Asked>>> = Arc::default();
+    let lost = Arc::new(AtomicBool::new(false));
+    {
+        let (shown, changes, lost) = (shown.clone(), changes.clone(), lost.clone());
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(stream) = stream else { return };
+                let (shown, changes, lost) = (shown.clone(), changes.clone(), lost.clone());
+                std::thread::spawn(move || {
+                    let mut out = stream.try_clone().unwrap();
+                    let mut changed = false;
+                    for line in BufReader::new(stream).lines() {
+                        let Ok(line) = line else { return };
+                        let answer = match serde_json::from_str::<Request>(&line) {
+                            Ok(Request::Outputs) if changed && !lost.swap(true, Ordering::SeqCst) => return,
+                            Ok(Request::Outputs) => Response::Outputs { outputs: vec![shown.lock().unwrap().clone()] },
+                            Ok(Request::OutputConfig { mode: m, scale, .. }) => {
+                                let mut o = shown.lock().unwrap();
+                                if let Some(m) = &m {
+                                    let (w, h, r) = aizome_config::parse_mode(m).unwrap();
+                                    let found = o.modes.iter().find(|x| {
+                                        (x.width, x.height) == (w, h) && r.is_none_or(|r| (x.refresh - r).abs() < 10)
+                                    });
+                                    o.current_mode = found.cloned();
+                                }
+                                if let Some(s) = scale {
+                                    o.scale = s;
+                                }
+                                changes.lock().unwrap().push((m, scale));
+                                changed = true;
+                                Response::Ok
+                            }
+                            _ => Response::Ok,
+                        };
+                        let text = serde_json::to_string(&answer).unwrap() + "\n";
+                        if out.write_all(text.as_bytes()).is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+    }
+    let (dirs, cores) = household("display-lost", |_| {});
+    let mut cfg = config(dirs, cores, ManualClock::at(2026, 10, 31, 17, 0));
+    cfg.compositor = true;
+    let mut h = harness(cfg);
+    into_settings(&mut h);
+    until(&mut h, |a| a.display("HDMI-A-1").is_some());
+    to_section(&mut h, DISPLAY);
+    to_row(&mut h, "Resolution");
+    input(&mut h, Input::Dir(Dir::Left));
+    until(&mut h, |a| !a.displays.busy);
+    assert_eq!(changes.lock().unwrap().first(), Some(&(Some("1920x1080@60".into()), Some(1.0))));
+    assert!(lost.load(Ordering::SeqCst), "the list after the change was lost");
+    // Unanswered as long as a change is kept for, if it hasn't gone back already.
+    if let Some(k) = h.program_mut().displays.keep.as_mut() {
+        k.since -= Duration::from_secs(16);
+    }
+    h.send(Msg::Tick);
+    let back = |c: &[Asked]| c.last() == Some(&(Some("3840x2160@60".into()), Some(2.0)));
+    let end = Instant::now() + Duration::from_secs(10);
+    while !back(&changes.lock().unwrap()) && Instant::now() < end {
+        h.settle(Duration::from_millis(20), |_| false);
+    }
+    let changes = changes.lock().unwrap().clone();
+    eprintln!("asked of the compositor: {changes:?}; keep {:?}", h.program().displays.keep);
+    assert!(back(&changes), "gone back to 3840 × 2160 at 2×: {changes:?}");
+    until(&mut h, |a| !a.displays.busy);
+    assert_eq!(h.program().display("HDMI-A-1").and_then(|o| o.current_mode.clone()), Some(mode(3840, 2160, 60, true)));
+    assert!(h.program().displays.keep.is_none());
+}
+
+/// Holding Home is how a controller switches off: Chanoma stays where it
+/// was. Home pressed and let go goes home.
+#[test]
+fn home_held_to_switch_a_controller_off_leaves_chanoma_where_it_was() {
+    let (dirs, cores) = household("home-held", |_| {});
+    let mut h = harness(config(dirs, cores, ManualClock::at(2026, 10, 31, 17, 0)));
+    into_settings(&mut h);
+    let home = |h: &mut Harness<Chanoma>, pressed| {
+        h.send(Msg::Pad(PadEvent::Button { id: 1, slot: 0, button: Button::Guide, pressed }));
+    };
+    // Held, and it switches off: never let go.
+    home(&mut h, true);
+    assert_eq!(h.program().screen, Screen::GrownUps, "Home acts as it's let go");
+    h.send(Msg::Pad(PadEvent::Disconnected { id: 1, slot: 0 }));
+    assert_eq!(h.program().screen, Screen::GrownUps);
+    assert!(h.program().home_down.is_none());
+    // Held as long as switching off takes, and let go.
+    home(&mut h, true);
+    h.program_mut().home_down.as_mut().unwrap().1 -= Duration::from_secs(3);
+    home(&mut h, false);
+    assert_eq!(h.program().screen, Screen::GrownUps, "a long hold isn't Home");
+    // Let go without a press seen (pressed to wake the screen, say).
+    home(&mut h, false);
+    assert_eq!(h.program().screen, Screen::GrownUps);
+    // Pressed and let go: home.
+    press(&mut h, Button::Guide);
+    assert_eq!(h.program().screen, Screen::Home);
 }
 
 #[test]
@@ -4199,4 +4487,63 @@ fn a_lock_kept_from_a_clock_that_ran_ahead_lasts_no_longer_than_the_longest() {
     assert_eq!(h.program().lockout.wait(now), Some(MAX_LOCK_SECS));
     let saved: Lockout = aizome_chanoma::store::read(&dirs.state.join("lockout.json"));
     assert_eq!((saved.failures, saved.until), (3, now + MAX_LOCK_SECS));
+}
+
+#[test]
+fn left_alone_chanoma_shows_its_screensaver_and_the_press_that_ends_it_does_nothing_else() {
+    let (dirs, cores) = household("saver", |_| {});
+    let mut c = config(dirs, cores, ManualClock::at(2026, 10, 31, 17, 0));
+    c.saver_after = Duration::ZERO;
+    let mut h = harness(c);
+    h.send(Msg::Tick);
+    let saver = h.program().saver_view().expect("the screensaver, left alone");
+    assert_eq!(saver.clock, "17:00");
+    shot(&mut h, "60-screensaver");
+    // Each minute somewhere else on the screen.
+    let moved = aizome_chanoma::ui::Saver { place: saver.place + 1, ..saver.clone() };
+    assert_ne!(saver.at(), moved.at());
+
+    let (screen, focus) = (h.program().screen.clone(), h.program().focus);
+    press(&mut h, Button::South);
+    assert!(h.program().saver.is_none(), "a press ends it");
+    assert_eq!((h.program().screen.clone(), h.program().focus), (screen.clone(), focus), "and does nothing else");
+    // A key, a click and a controller switched on end it too; the
+    // controller is still counted.
+    h.send(Msg::Tick);
+    assert!(h.program().saver.is_some());
+    input(&mut h, Input::Ok);
+    assert!(h.program().saver.is_none());
+    assert_eq!(h.program().screen, screen, "the key did nothing else");
+    h.send(Msg::Tick);
+    let pad = PadInfo {
+        id: 2,
+        slot: 1,
+        name: "Xbox Wireless Controller".into(),
+        family: Family::Xbox,
+        bluetooth: true,
+        guid: String::new(),
+        uniq: String::new(),
+        battery: Some((80, false)),
+        source: aizome_chanoma::pad::mapping::Source::Database,
+        rumble: true,
+        buttons: aizome_chanoma::pad::Button::all_bits(),
+    };
+    h.send(Msg::Pad(PadEvent::Connected(pad)));
+    assert!(h.program().saver.is_none(), "a controller switched on ends it");
+    assert!(h.program().controllers.iter().any(|p| p.id == 2), "and is counted");
+
+    // In Settings, a D-pad press produces both Button(Down, pressed) and Nav(Down):
+    // waking the screensaver must consume both so focus stays on section 0.
+    into_settings(&mut h);
+    assert_eq!(h.program().grownups.section, 0);
+    h.send(Msg::Tick);
+    assert!(h.program().saver.is_some());
+    h.send(Msg::Pad(PadEvent::Button { id: 1, slot: 0, button: Button::Down, pressed: true }));
+    h.send(Msg::Pad(PadEvent::Nav { id: 1, slot: 0, dir: Dir::Down, repeat: false }));
+    assert!(h.program().saver.is_none());
+    assert_eq!(h.program().grownups.section, 0, "wake D-pad press must not also move Settings focus");
+    // The next D-pad press moves normally.
+    h.send(Msg::Pad(PadEvent::Button { id: 1, slot: 0, button: Button::Down, pressed: true }));
+    h.send(Msg::Pad(PadEvent::Nav { id: 1, slot: 0, dir: Dir::Down, repeat: false }));
+    assert_eq!(h.program().grownups.section, 1);
 }

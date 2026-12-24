@@ -23,6 +23,12 @@ struct Shared {
     slow: std::time::Duration,
     /// Whether `Trusted` was already true when `Pair` was invoked.
     trusted_before_pair: bool,
+    /// Whether the adapter was `Pairable` when `Pair` was invoked.
+    pairable_during_pair: bool,
+    /// Current `Pairable` state on the fake adapter.
+    pairable: bool,
+    /// Last `PairableTimeout` written to the fake adapter.
+    pairable_timeout: u32,
     /// If true, `Pair` leaves `Connected = true` transiently (as Classic ACL does).
     acl_connected_after_pair: bool,
     /// Number of times `Connect` was invoked on the device.
@@ -64,6 +70,7 @@ struct Adapter {
     powered: bool,
     alias: String,
     discovering: bool,
+    shared: Arc<Mutex<Shared>>,
 }
 
 #[zbus::interface(name = "org.bluez.Adapter1")]
@@ -101,6 +108,22 @@ impl Adapter {
     #[zbus(property)]
     fn discovering(&self) -> bool {
         self.discovering
+    }
+    #[zbus(property)]
+    fn pairable(&self) -> bool {
+        self.shared.lock().unwrap().pairable
+    }
+    #[zbus(property)]
+    fn set_pairable(&mut self, on: bool) {
+        self.shared.lock().unwrap().pairable = on;
+    }
+    #[zbus(property)]
+    fn pairable_timeout(&self) -> u32 {
+        self.shared.lock().unwrap().pairable_timeout
+    }
+    #[zbus(property)]
+    fn set_pairable_timeout(&mut self, secs: u32) {
+        self.shared.lock().unwrap().pairable_timeout = secs;
     }
 
     async fn start_discovery(
@@ -212,6 +235,7 @@ impl Device {
         let acl_connected = if let Some(shared) = &self.shared {
             let mut s = shared.lock().unwrap();
             s.trusted_before_pair = self.trusted;
+            s.pairable_during_pair = s.pairable;
             s.acl_connected_after_pair
         } else {
             false
@@ -294,7 +318,10 @@ fn serve(bus: &common::TestBus) -> (zbus::blocking::Connection, Arc<Mutex<Shared
         .unwrap()
         .serve_at("/org/bluez", AgentManager { shared: shared.clone() })
         .unwrap()
-        .serve_at(ADAPTER, Adapter { powered: true, alias: "ganymede".into(), discovering: false })
+        .serve_at(
+            ADAPTER,
+            Adapter { powered: true, alias: "ganymede".into(), discovering: false, shared: shared.clone() },
+        )
         .unwrap()
         .serve_at(SPEAKER, speaker)
         .unwrap()
@@ -436,9 +463,9 @@ fn a_blocked_adapter_is_unblocked_before_powering_on() {
         .unwrap()
         .serve_at("/", zbus::fdo::ObjectManager)
         .unwrap()
-        .serve_at("/org/bluez", AgentManager { shared })
+        .serve_at("/org/bluez", AgentManager { shared: shared.clone() })
         .unwrap()
-        .serve_at(ADAPTER, Adapter { powered: false, alias: "blocked".into(), discovering: false })
+        .serve_at(ADAPTER, Adapter { powered: false, alias: "blocked".into(), discovering: false, shared })
         .unwrap()
         .build()
         .unwrap();
@@ -495,7 +522,12 @@ fn pair_controller_registers_no_input_agent_pauses_discovery_and_trusts_first() 
     assert!(eventually(|| bt.snapshot().default_adapter().is_some_and(|a| a.discovering)));
 
     bt.pair_controller(SPEAKER).wait().unwrap();
-    assert!(shared.lock().unwrap().trusted_before_pair, "controller trusted before pairing");
+    let s = shared.lock().unwrap();
+    assert!(s.trusted_before_pair, "controller trusted before pairing");
+    assert!(s.pairable_during_pair, "adapter is bondable while pairing");
+    assert_eq!(s.pairable_timeout, 180, "bounded PairableTimeout set before enabling");
+    assert!(!s.pairable, "adapter Pairable restored to false after pairing finishes");
+    drop(s);
     assert!(eventually(|| bt.snapshot().default_adapter().is_some_and(|a| !a.discovering)));
     assert!(eventually(|| bt.snapshot().device(SPEAKER).is_some_and(|d| d.paired && d.trusted && d.connected)));
 }
@@ -503,12 +535,13 @@ fn pair_controller_registers_no_input_agent_pauses_discovery_and_trusts_first() 
 #[test]
 fn pair_controller_rolls_back_trust_when_pairing_fails() {
     let bus = test_bus!();
-    let (_fake, _shared) = serve(&bus);
+    let (_fake, shared) = serve(&bus);
     let bt = Bluetooth::with_bus(bus.bus(), Wake::none());
     assert!(eventually(|| bt.available()));
     bt.register_agent_with(AgentCapability::NoInputNoOutput, drop).wait().unwrap();
 
     assert!(bt.pair_controller(SPEAKER).wait().is_err());
+    assert!(!shared.lock().unwrap().pairable, "adapter Pairable restored to false on failure");
     assert!(eventually(|| bt.snapshot().device(SPEAKER).is_some_and(|d| !d.paired && !d.trusted)));
 }
 
