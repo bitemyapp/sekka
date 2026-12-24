@@ -22,14 +22,34 @@ end_session() {
   systemctl --user unset-environment $vars
 }
 
+# Adds the login this launcher runs in to $vars, by logind's name for it
+# (pam_systemd set XDG_SESSION_ID). The compositor starts in the user
+# manager, outside every login, and takes its seat from the session named
+# here. Left to look, it finds the user's "display" session: the first of
+# their logins of the best kind, so another one whenever a text login (over
+# SSH, on a serial line) was open before this one. That one has no seat to
+# give, and the screen stays black. The rest of the desktop asks logind
+# about the same session (the shell's lock, Yukimi's Sign Out).
+#
+# It is the login's, not a setting: no environment file's to apply, and not
+# in the record of those. Each name once, as for them.
+login_session() {
+  [ -n "$XDG_SESSION_ID" ] || return 0
+  case " $vars " in
+    *" XDG_SESSION_ID "*) ;;
+    *) vars="$vars XDG_SESSION_ID" ;;
+  esac
+}
+
 # Run by aizome-session-watch.service when the launcher that started it
 # died without ending the session. The watch holds the session lock, as
 # that launcher did, and inherited the launcher's record of its variables
-# (AIZOME_ENVIRONMENT_KEYS, below) from the manager. The names are split
-# into words, never expanded as patterns.
+# (AIZOME_ENVIRONMENT_KEYS, below) from the manager, and its login with
+# them. The names are split into words, never expanded as patterns.
 if [ "$1" = --end-session ]; then
   set -f
   vars="${AIZOME_ENVIRONMENT_KEYS#1 } AIZOME_ENVIRONMENT_KEYS AIZOME_ENVIRONMENT_FILE"
+  login_session
   end_session
   exit
 fi
@@ -96,6 +116,7 @@ export XDG_SESSION_TYPE=wayland
 export AIZOME_ENVIRONMENT_KEYS="1 $vars"
 export AIZOME_ENVIRONMENT_FILE="$user_environment"
 vars="$vars AIZOME_ENVIRONMENT_KEYS AIZOME_ENVIRONMENT_FILE"
+login_session
 
 state=$(systemctl --user is-system-running 2>/dev/null)
 case "$state" in

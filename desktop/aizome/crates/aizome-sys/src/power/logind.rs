@@ -34,6 +34,7 @@ pub(crate) const LOGIN1: &str = "org.freedesktop.login1";
 pub(crate) const MANAGER_PATH: &str = "/org/freedesktop/login1";
 pub(crate) const IFACE_MANAGER: &str = "org.freedesktop.login1.Manager";
 pub(crate) const IFACE_SESSION: &str = "org.freedesktop.login1.Session";
+const IFACE_USER: &str = "org.freedesktop.login1.User";
 
 /// Whether an action is allowed (logind's `Can…` answers).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -456,21 +457,30 @@ fn take_delay(bus: &Bus) -> Result<OwnedFd> {
     )
 }
 
-/// The session to follow: its id and object path.
+/// The session to follow: its id and object path. The desktop's is the
+/// login its launcher named (`$XDG_SESSION_ID`, which aizome-session hands
+/// the user manager), else the one logind finds this process in.
 fn find_session(bus: &Bus, explicit: Option<&str>) -> Option<(String, String)> {
-    let by_id = |id: &str| -> Option<(String, String)> {
-        let path: OwnedObjectPath = bus.call(LOGIN1, MANAGER_PATH, IFACE_MANAGER, "GetSession", &(id,)).ok()?;
-        Some((id.to_owned(), path.to_string()))
-    };
     if let Some(id) = explicit {
-        return by_id(id);
+        return session_by_id(bus, id);
     }
     if let Ok(id) = std::env::var("XDG_SESSION_ID")
         && !id.is_empty()
-        && let Some(found) = by_id(&id)
+        && let Some(found) = session_by_id(bus, &id)
     {
         return Some(found);
     }
+    process_session(bus)
+}
+
+fn session_by_id(bus: &Bus, id: &str) -> Option<(String, String)> {
+    let path: OwnedObjectPath = bus.call(LOGIN1, MANAGER_PATH, IFACE_MANAGER, "GetSession", &(id,)).ok()?;
+    Some((id.to_owned(), path.to_string()))
+}
+
+/// The session logind finds this process in, whatever its environment
+/// names: the one it runs in, else the user's "display" session.
+fn process_session(bus: &Bus) -> Option<(String, String)> {
     if let Ok(path) =
         bus.call::<_, OwnedObjectPath>(LOGIN1, MANAGER_PATH, IFACE_MANAGER, "GetSessionByPID", &(std::process::id(),))
     {
@@ -478,9 +488,10 @@ fn find_session(bus: &Bus, explicit: Option<&str>) -> Option<(String, String)> {
         return Some((id, path.to_string()));
     }
     // Not in a session (started by the user's service manager): logind's
-    // "auto" is then the user's graphical session.
+    // "auto" is then the user's display session, the first of their logins
+    // of the best kind (a graphical one before a text one).
     let id: String = bus.get(LOGIN1, "/org/freedesktop/login1/session/auto", IFACE_SESSION, "Id").ok()?;
-    by_id(&id)
+    session_by_id(bus, &id)
 }
 
 fn since_epoch(micros: u64) -> Option<SystemTime> {
@@ -512,9 +523,40 @@ pub(crate) fn session_path(bus: &Bus) -> Option<String> {
     find_session(bus, None).map(|(_, path)| path).filter(|p| !p.is_empty())
 }
 
-/// This process's login session id, for registering per-session agents.
-pub(crate) fn session_id(bus: &Bus) -> Option<String> {
-    find_session(bus, None).map(|(id, _)| id).filter(|id| !id.is_empty())
+/// The login session polkit finds this process in, for registering the
+/// session's agent. polkit takes an agent only for that session (the one
+/// the process runs in, else the user's display session) and asks it about
+/// every process it places there, the desktop's among them. That is not
+/// always the session the launcher named: started from a text login while
+/// another was open, the desktop is in the later one and logind keeps the
+/// earlier as the display session.
+pub(crate) fn polkit_session_id(bus: &Bus) -> Option<String> {
+    process_session(bus).map(|(id, _)| id).filter(|id| !id.is_empty())
+}
+
+/// logind's word that it chose this user's display session again, which it
+/// does whenever one of their logins starts or ends: a change of the user's
+/// properties. The session [`polkit_session_id`] names may be another one
+/// afterwards. The desktop's login becomes a Wayland session once the
+/// compositor holds it, and wins the next choice over an earlier text login.
+pub(crate) fn display_session_chosen(bus: &Bus) -> Result<zbus::MessageStream> {
+    // SAFETY: getuid has no failure mode.
+    let uid = unsafe { libc::getuid() };
+    let user: OwnedObjectPath = bus.call(LOGIN1, MANAGER_PATH, IFACE_MANAGER, "GetUser", &(uid,))?;
+    let rule = zbus::MatchRule::builder()
+        .msg_type(zbus::message::Type::Signal)
+        .sender(LOGIN1)?
+        .interface("org.freedesktop.DBus.Properties")?
+        .member("PropertiesChanged")?
+        .path(user.as_str())?
+        .add_arg(IFACE_USER)?
+        .build();
+    let chosen = zbus::block_on(bus::with_timeout(
+        bus::TIMEOUT,
+        zbus::MessageStream::for_match_rule(rule, bus.connection(), Some(64)),
+    ))
+    .ok_or(Error::Timeout)??;
+    Ok(chosen)
 }
 
 #[cfg(test)]

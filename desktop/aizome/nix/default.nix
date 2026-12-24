@@ -184,6 +184,10 @@ let
         pkgs = keyringPkgs.${pkgs.stdenv.hostPlatform.system};
         inherit self;
       };
+      # The desktop started by someone who has another login open already:
+      # over SSH, then logged in by greetd itself, at the login screen and
+      # from a text console (vm-prior-login-test.nix).
+      prior-login = import ./vm-prior-login-test.nix { inherit pkgs self; };
       koyomi-session = import ./vm-koyomi-session-test.nix { inherit pkgs self; };
       koyomi-modal = import ./vm-koyomi-modal-test.nix { inherit pkgs self; };
       shashin-modal = import ./vm-shashin-modal-test.nix { inherit pkgs self; };
