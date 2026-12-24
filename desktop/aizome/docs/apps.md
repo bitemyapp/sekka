@@ -1311,7 +1311,8 @@ Not an app of its own: the window other apps open and save with. Apps
 ask `xdg-desktop-portal` for a file chooser (Chromium, Chrome and
 Electron apps such as VS Code, Obsidian, Slack and Signal; Zed; Flatpaks;
 Firefox and GTK 3 apps, which the session's `GTK_USE_PORTAL=1` sends
-there), and in Aizome sessions `aizome-portals.conf` routes
+there; and Qt 5 and Qt 6 apps, which `QT_QPA_PLATFORMTHEME=xdgdesktopportal`
+sends there), and in Aizome sessions `aizome-portals.conf` routes
 `org.freedesktop.impl.portal.FileChooser` to `aizome-portal`, which D-Bus
 starts as `aizome-portal.service` when it's first asked.
 
@@ -1360,10 +1361,10 @@ what it started. The chooser imports the window the app exported
 window as its dialog; X11 parents and unknown handles leave it on its
 own. At most 16 choosers are open at once.
 
-Qt apps keep Qt's dialogs (the session's `QT_QPA_PLATFORMTHEME=gtk3`
-draws GTK's), and GTK 4 apps outside a sandbox keep GTK's unless they ask
-the portal. Aizome's own apps keep the kit's file panel (`cx.open_panel`,
-`cx.save_panel`), a sheet in their window.
+GTK 4 apps outside a sandbox keep GTK's dialogs unless they ask the
+portal, and Qt apps that override `QT_QPA_PLATFORMTHEME` keep their
+chosen theme's dialogs. Aizome's own apps keep the kit's file panel
+(`cx.open_panel`, `cx.save_panel`), a sheet in their window.
 
 `cargo test -p aizome-portal` covers the request and answer on the bus
 (`tests/service.rs`, a private D-Bus with a stand-in chooser: the
