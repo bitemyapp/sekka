@@ -141,6 +141,9 @@ pub struct MapInfo {
     /// Fullscreen state last granted before the first buffer was mapped, acked or not.
     pub fullscreen: bool,
     pub fullscreen_output: Option<Output>,
+    /// Pre-map EWMH states (X11 `_NET_WM_STATE_*`; always `false` for Wayland).
+    pub maximized: bool,
+    pub sticky: bool,
 }
 
 /// What a client asked of its toplevel.
@@ -156,11 +159,20 @@ pub enum ToplevelRequest {
         edges: xdg_toplevel::ResizeEdge,
     },
     Maximize(bool),
+    Sticky(bool),
     Fullscreen {
         on: bool,
         output: Option<Output>,
     },
     Minimize,
+    /// Client asked to restore from minimized (`WM_CHANGE_STATE` `NormalState`).
+    Unminimize,
+    /// Client set or cleared `_NET_WM_STATE_DEMANDS_ATTENTION`.
+    DemandsAttention(bool),
+    /// X11 `_NET_WM_STATE_MODAL` toggled at runtime.
+    ModalChanged,
+    /// Client cancelled an in-progress `_NET_WM_MOVERESIZE` operation.
+    CancelMoveResize,
     /// The window menu, at a point relative to the window's geometry.
     WindowMenu(Point<i32, Logical>),
     AppIdChanged(String),
@@ -169,6 +181,14 @@ pub enum ToplevelRequest {
     /// xdg-activation: `valid` when the token came from recent input.
     Activate {
         valid: bool,
+    },
+    /// A mapped client asked to resize itself (e.g. X11 `ConfigureRequest`
+    /// width/height from `xterm`, VST3 editors, or expanding dialogs). Honored
+    /// only for free (non-Fill/Fullscreen/Split) active windows, clamped to
+    /// the usable area; position (`x`/`y`) is never honored.
+    ClientResize {
+        w: i32,
+        h: i32,
     },
     /// The client set or changed its decoration mode.
     Decorations,
@@ -461,7 +481,7 @@ impl State {
         if let Some(pointer) = self.az.seat.get_pointer()
             && pointer.has_grab(serial)
         {
-            let time = self.az.start.elapsed().as_millis() as u32;
+            let time = smithay::backend::input::InputTime::from_millis(self.az.start.elapsed().as_millis() as u32);
             pointer.unset_grab(self, SERIAL_COUNTER.next_serial(), time);
         }
         self.az.cursor_override = None;

@@ -105,7 +105,8 @@ impl InputExt for State {
         if self.az.settings.windows.focus_follows == aizome_comp_core::aizome_config::FocusFollows::Mouse
             && !pointer.is_grabbed()
             && let Some((f, _)) = &focus
-            && let Some(id) = self.az.window_for_root(&f.0)
+            && let Some(surface) = f.wl_surface_owned()
+            && let Some(id) = self.az.window_for_root(&surface)
             && self.lg.r().wm.focused() != Some(id)
         {
             let r = self.lg.r().wm.get(id).map(|w| w.rect);
@@ -114,7 +115,15 @@ impl InputExt for State {
                 self.az.queue_redraw_rect(r);
             }
         }
-        pointer.motion(self, focus, &MotionEvent { location: pos, serial: SERIAL_COUNTER.next_serial(), time });
+        pointer.motion(
+            self,
+            focus,
+            &MotionEvent {
+                location: pos,
+                serial: SERIAL_COUNTER.next_serial(),
+                time: smithay::backend::input::InputTime::from_millis(time),
+            },
+        );
         pointer.frame(self);
     }
 
@@ -124,7 +133,7 @@ impl InputExt for State {
         if pressed {
             let pos = pointer.current_location();
             let under = match self.under(pos) {
-                Under::Surface(f, _, _) => Some(f.0),
+                Under::Surface(f, _, _) => f.wl_surface_owned(),
                 _ => None,
             };
             self.press_outside_menus(under.as_ref(), serial, time);
@@ -147,8 +156,9 @@ impl InputExt for State {
                     return;
                 }
                 Under::Surface(_, _, Owner::Window(id)) => {
+                    let accepts_focus = self.az.windows.get(&id).is_none_or(|m| m.accepts_focus());
                     let l = self.lg.r();
-                    if l.wm.focused() != Some(id) || !l.wm.is_shown(id) {
+                    if accepts_focus && (l.wm.focused() != Some(id) || !l.wm.is_shown(id)) {
                         self.focus_window(Some(id));
                     } else {
                         let l = self.lg.m();
@@ -158,14 +168,14 @@ impl InputExt for State {
                         l.wm.raise(id);
                         self.redraw_window(id);
                     }
-                    if self.az.layer_focus.take().is_some() {
+                    if accepts_focus && self.az.layer_focus.take().is_some() {
                         self.update_keyboard_focus();
                     }
                 }
-                Under::Surface(f, _, Owner::Layer) => {
+                Under::Surface(Focus::Wayland(s), _, Owner::Layer) => {
                     let layer = self.az.outputs.iter().find_map(|o| {
                         layer_map_for_output(o)
-                            .layer_for_surface(&f.0, WindowSurfaceType::ALL)
+                            .layer_for_surface(&s, WindowSurfaceType::ALL)
                             .map(|l| (l.cached_state().keyboard_interactivity, l.layer()))
                     });
                     // A click on another display's desktop gives it the
@@ -175,7 +185,7 @@ impl InputExt for State {
                         focus_screen_at(self, pos);
                     }
                     if layer.is_some_and(|(k, _)| k == KeyboardInteractivity::OnDemand) {
-                        self.az.layer_focus = Some(f.0.clone());
+                        self.az.layer_focus = Some(s);
                         self.update_keyboard_focus();
                     }
                 }
@@ -206,7 +216,7 @@ impl InputExt for State {
             _ => self.az.settings.input.pointer.scroll_factor(),
         };
         let sign = if natural { -factor } else { factor };
-        let mut frame = AxisFrame::new(a.time).source(a.source);
+        let mut frame = AxisFrame::new(smithay::backend::input::InputTime::from_millis(a.time)).source(a.source);
         if a.h != 0.0 {
             frame = frame.value(Axis::Horizontal, a.h * sign);
             if let Some(d) = a.h120 {
@@ -235,6 +245,7 @@ impl InputExt for State {
 
     fn logic_touch_down(&mut self, pos: Point<f64, Logical>) {
         if let Under::Surface(_, _, Owner::Window(id)) = self.under(pos)
+            && self.az.windows.get(&id).is_none_or(|m| m.accepts_focus())
             && self.lg.r().wm.focused() != Some(id)
         {
             self.focus_window(Some(id));
@@ -305,7 +316,8 @@ impl InputExt for State {
             .seat
             .get_keyboard()
             .and_then(|k| k.current_focus())
-            .and_then(|f| self.az.seat.keyboard_shortcuts_inhibitor_for_surface(&f.0))
+            .and_then(|f| f.wl_surface_owned())
+            .and_then(|s| self.az.seat.keyboard_shortcuts_inhibitor_for_surface(&s))
             .is_some_and(|i| i.is_active());
         // A kiosk's program has every key: there's no desktop to reach
         // (the core's VT keys still work).
@@ -520,6 +532,15 @@ impl InputExt for State {
         if let Some((f, o, w)) = layer_under(&output, &[Layer::Overlay], pos, out_loc) {
             return Under::Surface(f, o, w);
         }
+        // X11 override-redirect windows (menus, tooltips, popups) sit below
+        // shell overlays, Wayland popups, and Overlay-layer surfaces, above windows.
+        let sliding = self.lg.r().anims.desk_on(&output.name()).is_some();
+        if !sliding
+            && !self.lg.r().overlays.covers_desktop(&output)
+            && let Some((f, o)) = aizome_comp_core::xwayland::override_redirect_under(self, pos)
+        {
+            return Under::Surface(f, o, Owner::OverrideRedirect);
+        }
         let l = self.lg.r();
         let shown = l.wm.shown_stacking();
         let top_fullscreen = shown
@@ -563,7 +584,8 @@ fn window_under(st: &mut State, id: WinId, pos: Point<f64, Logical>) -> Option<U
     if let Some((s, loc)) =
         m.window.surface_under(pos - origin, WindowSurfaceType::TOPLEVEL | WindowSurfaceType::SUBSURFACE)
     {
-        return Some(Under::Surface(Focus(s), loc.to_f64() + origin, Owner::Window(id)));
+        let focus = m.focus_for_surface(s);
+        return Some(Under::Surface(focus, loc.to_f64() + origin, Owner::Window(id)));
     }
     None
 }
@@ -716,7 +738,8 @@ fn terminal_commands(st: &State) -> bool {
         .seat
         .get_keyboard()
         .and_then(|k| k.current_focus())
-        .is_some_and(|f| st.az.window_for_root(&f.0) == Some(id));
+        .and_then(|f| f.wl_surface_owned())
+        .is_some_and(|s| st.az.window_for_root(&s) == Some(id));
     crate::cmdkey::terminal_commands(
         &w.app_id,
         &st.az.settings.keys.terminals,
@@ -735,8 +758,13 @@ fn translation(st: &State, mods: &ModifiersState) -> Option<ModifiersState> {
     let l = st.lg.r();
     let id = l.wm.focused()?;
     let w = l.wm.get(id)?;
-    let focused_is_window =
-        st.az.seat.get_keyboard()?.current_focus().is_some_and(|f| st.az.window_for_root(&f.0) == Some(id));
+    let focused_is_window = st
+        .az
+        .seat
+        .get_keyboard()?
+        .current_focus()
+        .and_then(|f| f.wl_surface_owned())
+        .is_some_and(|s| st.az.window_for_root(&s) == Some(id));
     if !focused_is_window || crate::cmdkey::is_kit_app(&w.app_id, w.pid, &st.az.ipc) {
         return None;
     }

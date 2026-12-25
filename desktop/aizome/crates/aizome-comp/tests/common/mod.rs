@@ -93,11 +93,14 @@ impl Compositor {
         let socket = format!("aztest-{}-{n}", std::process::id());
         let log = dir.join("aizome.log");
         let mut cmd = Command::new(opts.exe.unwrap_or(Path::new(env!("CARGO_BIN_EXE_aizome"))));
-        cmd.args(["--backend", "headless", "--socket", &socket, "--no-session", "--no-xwayland"]);
+        cmd.args(["--backend", "headless", "--socket", &socket, "--no-session"]);
+        if !opts.args.contains(&"--with-xwayland") {
+            cmd.arg("--no-xwayland");
+        }
         if !opts.args.contains(&"--shell") {
             cmd.arg("--no-shell");
         }
-        cmd.args(opts.args.iter().filter(|a| **a != "--shell"));
+        cmd.args(opts.args.iter().filter(|a| **a != "--shell" && **a != "--with-xwayland"));
         if let Some(l) = opts.logic {
             cmd.arg("--logic").arg(l);
         }
@@ -112,7 +115,6 @@ impl Compositor {
             paths.extend(std::env::split_paths(&std::env::var_os("LD_LIBRARY_PATH").unwrap_or_default()));
             cmd.env("LD_LIBRARY_PATH", std::env::join_paths(paths).unwrap());
         }
-        cmd.envs(opts.env.iter().copied());
         for o in opts.outputs {
             cmd.args(["--headless-output", o]);
         }
@@ -135,6 +137,7 @@ impl Compositor {
         if opts.persons_settings {
             cmd.env_remove("XDG_CONFIG_HOME");
         }
+        cmd.envs(opts.env.iter().copied());
         let child = cmd.spawn().expect("start aizome");
         let ipc = dir.join(format!("aizome.{socket}.sock"));
         let c = Compositor { child, dir, socket, ipc, log };
@@ -148,6 +151,10 @@ impl Compositor {
             std::thread::sleep(Duration::from_millis(50));
         }
         panic!("the compositor didn't come up:\n{}", c.log_text());
+    }
+
+    pub fn pid(&self) -> u32 {
+        self.child.id()
     }
 
     pub fn log_text(&self) -> String {
@@ -498,6 +505,12 @@ pub struct Seen {
     pub scrolled: f64,
     /// Buttons: (code, pressed).
     pub buttons: Vec<(u32, bool)>,
+    /// Pointer enter events on this surface: (surface_x, surface_y).
+    pub enters: Vec<(f64, f64)>,
+    /// Pointer motions on this surface: (surface_x, surface_y).
+    pub motions: Vec<(f64, f64)>,
+    /// Pointer leave events on this surface.
+    pub leaves: u32,
     /// Text input: enabled (its `enter` came), the text input methods
     /// committed and it applied, and how many `done`s it dropped for a
     /// serial not its own.
@@ -798,8 +811,13 @@ fn run_client(stream: UnixStream, spec: Spec, rx: Receiver<Cmd>, seen: Arc<Mutex
                     app.needs_draw = false;
                 }
                 Cmd::Remap { tag, size } => {
+                    let tl = app.toplevel.as_ref().unwrap();
+                    // Per xdg-shell spec, unmapping discards toplevel attributes
+                    // (title, app_id, tag), so a client remapping must re-send them.
+                    tl.set_app_id(app.spec.app_id.clone());
+                    tl.set_title(app.spec.title.clone());
                     if let Some(tag) = tag {
-                        set_tag(app.toplevel.as_ref().unwrap(), tag);
+                        set_tag(tl, tag);
                     }
                     app.size = size;
                     app.pending_size = None;
@@ -1088,6 +1106,15 @@ impl Dispatch<wayland_client::protocol::wl_pointer::WlPointer, ()> for App {
     ) {
         use wayland_client::protocol::wl_pointer;
         match event {
+            wl_pointer::Event::Enter { surface_x, surface_y, .. } => {
+                app.seen.lock().unwrap().enters.push((surface_x, surface_y));
+            }
+            wl_pointer::Event::Leave { .. } => {
+                app.seen.lock().unwrap().leaves += 1;
+            }
+            wl_pointer::Event::Motion { surface_x, surface_y, .. } => {
+                app.seen.lock().unwrap().motions.push((surface_x, surface_y));
+            }
             wl_pointer::Event::Axis { axis: WEnum::Value(wl_pointer::Axis::VerticalScroll), value, .. } => {
                 app.seen.lock().unwrap().scrolled += value;
             }
@@ -1256,6 +1283,12 @@ pub struct Heard {
     pub keys: Vec<u32>,
     /// Buttons: (code, pressed).
     pub buttons: Vec<(u32, bool)>,
+    /// Pointer enter events on this surface: (surface_x, surface_y).
+    pub enters: Vec<(f64, f64)>,
+    /// Pointer motions on this surface: (surface_x, surface_y).
+    pub motions: Vec<(f64, f64)>,
+    /// Pointer leave events on this surface.
+    pub leaves: u32,
     /// Vertical scrolling, summed.
     pub scrolled: f64,
 }

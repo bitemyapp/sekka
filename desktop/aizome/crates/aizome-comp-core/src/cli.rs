@@ -38,8 +38,12 @@ pub struct Options {
     pub socket: Option<String>,
     /// Start no shell (aizome-shell).
     pub no_shell: bool,
-    /// Start no X11 bridge (xwayland-satellite).
+    /// Start no X11 bridge (Xwayland).
     pub no_xwayland: bool,
+    /// Start Xwayland eagerly at compositor startup instead of lazily on
+    /// first X11 client connection (for latency/RAM benchmarking and
+    /// environments that expect an X11 server already up).
+    pub eager_xwayland: bool,
     /// Opt out of login-session ownership (the environment export,
     /// `aizome-session.target` and notifications) and service readiness.
     /// Headless and nested backends never own the login session;
@@ -73,7 +77,9 @@ usage: aizome [options] [-- command args...]
   --config PATH                   settings file (default
                                   ~/.config/aizome/settings.toml)
   --no-shell                      don't start aizome-shell
-  --no-xwayland                   don't start xwayland-satellite
+  --no-xwayland                   don't start Xwayland
+  --eager-xwayland                start Xwayland immediately at startup instead
+                                  of lazily on first X11 client connection
   --no-session                    disable login-session integration (udev:
                                   environment export, session target and
                                   notifications) and service readiness (all
@@ -95,6 +101,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> 
         socket: None,
         no_shell: false,
         no_xwayland: false,
+        eager_xwayland: false,
         no_session: false,
         kiosk: false,
         config: None,
@@ -120,6 +127,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> 
             "--logic" => o.logic = Some(PathBuf::from(value("--logic")?)),
             "--no-shell" => o.no_shell = true,
             "--no-xwayland" => o.no_xwayland = true,
+            "--eager-xwayland" => o.eager_xwayland = true,
             "--no-session" => o.no_session = true,
             "--kiosk" => {
                 o.kiosk = true;

@@ -75,14 +75,12 @@ terminal's scope, so only its process is killed; programs the compositor
 started itself (❖Return's terminal, `aizomectl spawn`) live in
 `aizome.service`, so only their process is.
 
-**X11 apps** come through xwayland-satellite, whose one Wayland connection
-carries every X window. The process thread asks the X server which
-clients own the top-level windows whose `WM_CLASS` is the app's ID
-(X-Resource client IDs, else `_NET_WM_PID`) and measures and kills those.
-Only if the X server can't say (in 0.5 s) is satellite's own process the
-fallback, which stops every X11 app (and satellite restarts). Satellite's
-connection is never cut for an app's lingering windows. Satellite answers
-pings itself, so a hung X11 app isn't marked Not responding.
+**X11 apps** run directly through the compositor's in-process `X11Wm` and
+`Xwayland`. Each window's authoritative owning-client PID is resolved once at
+map time (X-Resource local client PID, else `_NET_WM_PID`) and cached in core
+so Force Quit measures and kills that client directly without ever blocking the
+main loop on X11 or cutting `Xwayland`'s shared Wayland connection. Hung X11
+windows are detected directly via `_NET_WM_PING`.
 
 ### Over the lock screen
 
@@ -155,7 +153,7 @@ overlay. So, from outside it (`watchdog.rs`):
   stopped by systemd with SIGABRT (`TimeoutAbortSec=5s`), so
   a core dump shows where it was (`coredumpctl info aizome`); with
   `KillMode=mixed` only the compositor gets it, and the rest of the
-  service (the shell, xwayland-satellite, programs the compositor
+  service (the shell, Xwayland, programs the compositor
   started) is killed after it.
   `aizome-session` sees the service's result is `watchdog`, re-imports
   the launcher's startup environment, and starts the compositor again,

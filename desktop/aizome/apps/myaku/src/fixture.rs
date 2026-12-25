@@ -43,7 +43,7 @@ const SERVICES: [&str; 12] = [
     "mako",
     "at-spi-bus-launcher",
     "gnome-keyring-daemon",
-    "xwayland-satellite",
+    "Xwayland",
 ];
 
 const SYSTEM: [&str; 10] = [

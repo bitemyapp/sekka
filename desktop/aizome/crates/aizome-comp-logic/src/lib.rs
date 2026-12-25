@@ -121,9 +121,8 @@ pub struct WinData {
     /// settlement even if the final size equals the intermediate size.
     pub group_sync_pending: bool,
     /// Short post-map grace window during which an initially-unidentified
-    /// toplevel (e.g. an X11 askpass before `WM_CLASS` arrives via
-    /// xwayland-satellite) may promote to a floating auth prompt on
-    /// `AppIdChanged`.
+    /// window (e.g. an X11 askpass whose `WM_CLASS` arrives after map) may
+    /// promote to a floating auth prompt on `AppIdChanged`.
     pub late_prompt_until: Option<std::time::Instant>,
     /// Whether late auth-prompt promotion may also restore focus (cleared if
     /// the user explicitly focused another window after this window mapped).

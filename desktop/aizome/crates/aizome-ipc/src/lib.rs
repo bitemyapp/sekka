@@ -558,6 +558,9 @@ pub struct ShareInfo {
 pub enum Synthetic {
     /// Moves the pointer to a point in the global layout (points).
     PointerMotion { x: f64, y: f64 },
+    /// Moves the pointer by a relative delta (points), exercising
+    /// `zwp_relative_pointer_v1` and pointer constraints.
+    PointerMotionRelative { dx: f64, dy: f64 },
     /// Presses or releases `"left"`, `"right"`, `"middle"` or an evdev
     /// button code.
     PointerButton { button: String, pressed: bool },

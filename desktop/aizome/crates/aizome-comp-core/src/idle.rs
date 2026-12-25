@@ -172,15 +172,16 @@ impl State {
                 root = parent;
             }
             let window = self.az.window_for_surface(&root);
-            let ids = window.and_then(|id| self.az.windows.get(&id)).map(|m| crate::shell::toplevel_ids(m.toplevel()));
+            let ids = window.and_then(|id| self.az.windows.get(&id)).map(|m| m.app_id_and_title());
             let (app_id, title) = ids.unzip();
-            let pid = self
-                .az
-                .dh
-                .get_client(surface.id())
-                .ok()
-                .and_then(|client| client.get_credentials(&self.az.dh).ok())
-                .map(|credentials| credentials.pid);
+            let pid = window.and_then(|id| self.az.window_pid(id)).or_else(|| {
+                self.az
+                    .dh
+                    .get_client(surface.id())
+                    .ok()
+                    .and_then(|client| client.get_credentials(&self.az.dh).ok())
+                    .map(|credentials| credentials.pid)
+            });
             let said = |text: Option<String>| text.filter(|t| !t.is_empty());
             IdleInhibitorInfo { kind: IdleHolder::App, window, app_id: said(app_id), title: said(title), pid }
         });
