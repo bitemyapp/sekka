@@ -20,7 +20,7 @@ pub fn draft_bar(app: &Yukimi) -> Option<Element<Msg>> {
         return None;
     }
     let count = app.draft.count(&app.model);
-    let problems = app.choice_problems();
+    let problems = app.blocking_choice_problems();
     let cannot = app.model.cannot_change_system();
     let blocking = cannot.or_else(|| problems.into_iter().next().map(|p| format!("{p}.")));
 
@@ -160,7 +160,8 @@ fn diff_view(review: &ReviewSheet) -> Element<Msg> {
 pub fn sheet(app: &Yukimi, review: &ReviewSheet) -> Element<Msg> {
     let entries = app.draft.entries(&app.model);
     let count = entries.len();
-    let problems = app.choice_problems();
+    let problems = app.blocking_choice_problems();
+    let already: Vec<String> = app.choice_problems().into_iter().filter(|p| !problems.contains(p)).collect();
     let cannot = app.model.cannot_change_system();
     let diff_error = review.diff.as_ref().and_then(|r| r.as_ref().err()).cloned();
     let has_diff_files = matches!(&review.diff, Some(Ok(files)) if !files.is_empty());
@@ -195,7 +196,15 @@ pub fn sheet(app: &Yukimi, review: &ReviewSheet) -> Element<Msg> {
     for problem in &problems {
         content = content.push(banner(Icon::TriangleAlert, Role::Warning, format!("{problem}.")));
     }
-    if let Some(why) = &diff_error {
+    for problem in &already {
+        content = content.push(banner(
+            Icon::TriangleAlert,
+            Role::Warning,
+            format!("{problem}, in the configuration already. If that stops the build, every file is put back."),
+        ));
+    }
+    // What can't be changed says why first; a diff of it would only fail.
+    if let Some(why) = diff_error.as_ref().filter(|_| cannot.is_none()) {
         content = content.push(banner(
             Icon::TriangleAlert,
             Role::Danger,

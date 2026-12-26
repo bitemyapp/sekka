@@ -14,7 +14,7 @@ use yukimi_system::catalog::{self, Application};
 use yukimi_system::setup::Setup;
 
 use crate::app::{Removal, option_title, words};
-use crate::model::Model;
+use crate::model::{Model, unreadable};
 use crate::ops::{Operation, SystemChange};
 
 /// How a catalog application or Nixpkgs package stands relative to the
@@ -85,6 +85,11 @@ pub struct Draft {
     /// Choices Yukimi moved by itself (a default desktop whose desktop was
     /// unchecked), to restore if what they were returns.
     moved_choices: BTreeSet<String>,
+    /// The requirements each staged catalog application, by setting and
+    /// id, put in the draft (Rustup's Build tools): what undoing it takes
+    /// back, unless another staged application put them there too. Never
+    /// what was staged on its own.
+    brought: BTreeMap<(String, String), BTreeSet<String>>,
 }
 
 impl Draft {
@@ -146,6 +151,12 @@ impl Draft {
         });
         self.choices.retain(|setting, values| configured.choices.get(setting) != Some(values));
         self.moved_choices.retain(|setting| self.choices.contains_key(setting));
+        let add_apps = &self.add_apps;
+        let staged = |setting: &str, id: &str| add_apps.get(setting).is_some_and(|ids| ids.contains(id));
+        self.brought.retain(|(setting, id), requirements| {
+            requirements.retain(|r| staged(setting, r));
+            staged(setting, id) && !requirements.is_empty()
+        });
     }
 
     // Staging and unstaging packages, applications, and removals.
@@ -197,7 +208,11 @@ impl Draft {
                 } else if id == &app.id && implicitly_installed {
                     continue;
                 } else if !configured.is_some_and(|ids| ids.contains(id)) {
-                    changed |= self.add_apps.entry(setting.clone()).or_default().insert(id.clone());
+                    let added = self.add_apps.entry(setting.clone()).or_default().insert(id.clone());
+                    changed |= added;
+                    if id != &app.id && (added || self.brought_by_any(setting, id)) {
+                        self.brought.entry((setting.clone(), app.id.clone())).or_default().insert(id.clone());
+                    }
                 }
             }
             return changed;
@@ -229,24 +244,7 @@ impl Draft {
             if remove_from_map_set(&mut self.remove_apps, setting, &app.id) {
                 return true;
             }
-            if remove_from_map_set(&mut self.add_apps, setting, &app.id) {
-                for req in &app.requires {
-                    let still_needed = self.add_apps.get(setting).is_some_and(|ids| {
-                        ids.iter().any(|other_id| {
-                            model
-                                .catalog
-                                .iter()
-                                .find(|a| a.setting.as_deref() == Some(setting) && a.id == *other_id)
-                                .is_some_and(|other| other.requires.contains(req))
-                        })
-                    });
-                    if !still_needed {
-                        remove_from_map_set(&mut self.add_apps, setting, req);
-                    }
-                }
-                return true;
-            }
-            return false;
+            return self.unstage_catalog_id(model, setting, &app.id);
         }
         let mut changed = false;
         if let Some(program) = &app.program {
@@ -259,6 +257,59 @@ impl Draft {
             changed |= self.unlist_system.remove(pkg);
         }
         changed
+    }
+
+    /// Take `id` out of what is to be added to `setting`, with the
+    /// requirements only it brought, and every staged application that
+    /// needs it: one installed without what it requires doesn't work.
+    fn unstage_catalog_id(&mut self, model: &Model, setting: &str, id: &str) -> bool {
+        if !remove_from_map_set(&mut self.add_apps, setting, id) {
+            return false;
+        }
+        for requirement in self.brought.remove(&(setting.to_owned(), id.to_owned())).unwrap_or_default() {
+            if !self.brought_by_any(setting, &requirement) {
+                self.unstage_catalog_id(model, setting, &requirement);
+            }
+        }
+        self.unstage_dependents(model, setting, id);
+        true
+    }
+
+    /// Unstage every application staged for `setting` that requires `id`,
+    /// which is no longer to be there.
+    fn unstage_dependents(&mut self, model: &Model, setting: &str, id: &str) {
+        let dependents: Vec<String> = self
+            .add_apps
+            .get(setting)
+            .into_iter()
+            .flatten()
+            .filter(|other| {
+                model
+                    .catalog
+                    .iter()
+                    .find(|a| a.setting.as_deref() == Some(setting) && a.id == **other)
+                    .is_some_and(|a| a.requires.iter().any(|r| r == id))
+            })
+            .cloned()
+            .collect();
+        for other in dependents {
+            self.unstage_catalog_id(model, setting, &other);
+        }
+    }
+
+    /// Whether a staged application put `id` in the draft as one of its
+    /// requirements.
+    fn brought_by_any(&self, setting: &str, id: &str) -> bool {
+        self.brought.iter().any(|((s, _), requirements)| s == setting && requirements.contains(id))
+    }
+
+    /// The staged applications that brought `id` in, by name.
+    fn needed_by(&self, model: &Model, setting: &str, id: &str) -> Vec<String> {
+        self.brought
+            .iter()
+            .filter(|((s, _), requirements)| s == setting && requirements.contains(id))
+            .map(|((s, app), _)| catalog_app_name(model, Some(s), app))
+            .collect()
     }
 
     /// Stage a system removal (or cancel a pending addition of the same item).
@@ -288,11 +339,15 @@ impl Draft {
                     && self.unlist_user.insert((user.clone(), attr.clone()))
             }
             Removal::App { setting, id, .. } => {
-                if remove_from_map_set(&mut self.add_apps, setting, id) {
+                if self.unstage_catalog_id(model, setting, id) {
                     return true;
                 }
-                model.configured.settings.get(setting).is_some_and(|ids| ids.contains(id))
-                    && self.remove_apps.entry(setting.clone()).or_default().insert(id.clone())
+                let staged = model.configured.settings.get(setting).is_some_and(|ids| ids.contains(id))
+                    && self.remove_apps.entry(setting.clone()).or_default().insert(id.clone());
+                if staged {
+                    self.unstage_dependents(model, setting, id);
+                }
+                staged
             }
         }
     }
@@ -304,15 +359,7 @@ impl Draft {
             UndoItem::RemovePackage(attr) => self.remove_packages.remove(attr),
             UndoItem::AddProgram(program) => self.add_programs.remove(program),
             UndoItem::RemoveProgram(program) => self.remove_programs.remove(program),
-            UndoItem::AddApp { setting, id } => {
-                if let Some(app) =
-                    model.catalog.iter().find(|a| a.setting.as_deref() == Some(setting.as_str()) && a.id == *id)
-                {
-                    self.unstage_app(model, app)
-                } else {
-                    remove_from_map_set(&mut self.add_apps, setting, id)
-                }
-            }
+            UndoItem::AddApp { setting, id } => self.unstage_catalog_id(model, setting, id),
             UndoItem::RemoveApp { setting, id } => remove_from_map_set(&mut self.remove_apps, setting, id),
             UndoItem::UnlistSystem(attr) => self.unlist_system.remove(attr),
             UndoItem::UnlistUser { user, attr } => self.unlist_user.remove(&(user.clone(), attr.clone())),
@@ -404,6 +451,25 @@ impl Draft {
     /// Why the choices as made can't be applied: one outside the choice it
     /// must be within, or an option without what it needs.
     pub fn choice_problems(&self, model: &Model) -> Vec<String> {
+        self.problems_with_settings(model).into_iter().map(|(problem, _)| problem).collect()
+    }
+
+    /// The [`choice_problems`](Self::choice_problems) that a choice staged
+    /// here is part of: these hold the draft back. The others were in the
+    /// configuration before Yukimi changed anything, and need not stop an
+    /// unrelated change: the build says whether they matter, where Yukimi
+    /// may be stricter than the system (a desktop's old name it accepts).
+    pub fn blocking_choice_problems(&self, model: &Model) -> Vec<String> {
+        let changed: BTreeSet<String> = self.choice_changes(model).into_iter().map(|(setting, _)| setting).collect();
+        self.problems_with_settings(model)
+            .into_iter()
+            .filter(|(_, settings)| settings.iter().any(|s| changed.contains(s)))
+            .map(|(problem, _)| problem)
+            .collect()
+    }
+
+    /// Each choice problem, with the settings it is about.
+    fn problems_with_settings(&self, model: &Model) -> Vec<(String, Vec<String>)> {
         let choices = &model.setup.facts.choices;
         let title = |setting: &str| {
             choices.iter().find(|c| c.setting == setting).map_or(setting.to_owned(), |c| c.title.clone())
@@ -412,33 +478,36 @@ impl Draft {
         for choice in choices {
             let values = self.chosen(model, &choice.setting);
             if let Err(e) = choice.allows(&values) {
-                problems.push(match (choice.many, values.is_empty()) {
+                let problem = match (choice.many, values.is_empty()) {
                     (true, true) => format!("Choose at least one of the {}", choice.title.to_lowercase()),
                     _ => e,
-                });
+                };
+                problems.push((problem, vec![choice.setting.clone()]));
                 continue;
             }
             if let Some(within) = &choice.within {
                 let among = self.chosen(model, within);
                 if !among.is_empty() && values.iter().any(|v| !among.contains(v)) {
-                    problems.push(format!(
+                    let problem = format!(
                         "The {} has to be one of the {}",
                         choice.title.to_lowercase(),
                         title(within).to_lowercase()
-                    ));
+                    );
+                    problems.push((problem, vec![choice.setting.clone(), within.clone()]));
                 }
             }
             for option in choice.options.iter().filter(|o| values.contains(&o.id)) {
                 if let Some((setting, value)) = option.needs()
                     && !self.chosen(model, setting).iter().any(|v| v == value)
                 {
-                    problems.push(format!(
+                    let problem = format!(
                         "{} as the {} needs {} among the {}",
                         option.title,
                         choice.title.to_lowercase(),
                         option_title(choices, setting, value),
                         title(setting).to_lowercase()
-                    ));
+                    );
+                    problems.push((problem, vec![choice.setting.clone(), setting.to_owned()]));
                 }
             }
         }
@@ -535,10 +604,16 @@ impl Draft {
         for (setting, ids) in &self.add_apps {
             for id in ids {
                 let name = catalog_app_name(model, Some(setting), id);
+                let needed_by = self.needed_by(model, setting, id);
+                let detail = if needed_by.is_empty() {
+                    format!("Added to {setting}")
+                } else {
+                    format!("Needed by {}", words(&needed_by))
+                };
                 out.push(ReviewEntry {
                     group: ReviewGroup::Installing,
                     title: name,
-                    detail: format!("Added to {setting}"),
+                    detail,
                     tag_label: "adding",
                     tag_role: Role::Accent,
                     undo: UndoItem::AddApp { setting: setting.clone(), id: id.clone() },
@@ -876,12 +951,9 @@ pub fn preview_diff(
     let (main_before, yukimi_before) = match sample_files {
         Some(files) => files,
         None => {
-            let main_before =
-                std::fs::read_to_string(main_path).map_err(|e| format!("{}: {e}", main_path.display()))?;
+            let main_before = std::fs::read_to_string(main_path).map_err(|e| unreadable(main_path, &e))?;
             let yukimi_before = match &packages_path {
-                Some(path) if path.exists() => {
-                    Some(std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?)
-                }
+                Some(path) if path.exists() => Some(std::fs::read_to_string(path).map_err(|e| unreadable(path, &e))?),
                 _ => None,
             };
             (main_before, yukimi_before)
@@ -1243,5 +1315,106 @@ mod tests {
         )
         .unwrap_err();
         assert!(!err.is_empty());
+    }
+
+    const APPS: &str = "calamares.applications";
+
+    /// The fixture with a system catalog where Rustup and Zig bring Build
+    /// tools in, as Sekka's Rustup does.
+    fn with_requirements() -> Model {
+        let mut model = crate::fixture::model();
+        let app = |id: &str, requires: &[&str]| Application {
+            id: id.into(),
+            name: id.into(),
+            description: String::new(),
+            category: "Development".into(),
+            packages: Vec::new(),
+            program: None,
+            needs: None,
+            unfree: false,
+            requires: requires.iter().map(|r| (*r).to_owned()).collect(),
+            unavailable: None,
+            setting: Some(APPS.into()),
+        };
+        model.catalog.extend([app("build-tools", &[]), app("rustup", &["build-tools"]), app("zig", &["build-tools"])]);
+        model
+    }
+
+    fn catalog_app(model: &Model, id: &str) -> Application {
+        model.catalog.iter().find(|a| a.setting.as_deref() == Some(APPS) && a.id == id).cloned().unwrap()
+    }
+
+    fn adding(draft: &Draft) -> Vec<&str> {
+        draft.add_apps.get(APPS).into_iter().flatten().map(String::as_str).collect()
+    }
+
+    #[test]
+    fn undoing_an_app_takes_back_only_the_requirements_it_brought() {
+        let model = with_requirements();
+        let (rustup, zig) = (catalog_app(&model, "rustup"), catalog_app(&model, "zig"));
+        let mut draft = Draft::default();
+        // Brought in, said so, and taken back with it.
+        assert!(draft.stage_app(&model, &rustup));
+        assert_eq!(adding(&draft), ["build-tools", "rustup"]);
+        let entries = draft.entries(&model);
+        assert!(entries.iter().any(|e| e.title == "build-tools" && e.detail == "Needed by rustup"), "{entries:?}");
+        assert!(draft.unstage_app(&model, &rustup));
+        assert!(draft.is_empty(&model), "{draft:?}");
+        // Staged on its own first, it stays.
+        assert!(draft.stage_app(&model, &catalog_app(&model, "build-tools")));
+        assert!(draft.stage_app(&model, &rustup));
+        assert!(draft.unstage_app(&model, &rustup));
+        assert_eq!(adding(&draft), ["build-tools"]);
+        draft.clear();
+        // Brought in by two, it stays until neither is staged.
+        assert!(draft.stage_app(&model, &rustup));
+        assert!(draft.stage_app(&model, &zig));
+        assert!(draft.unstage_app(&model, &rustup));
+        assert_eq!(adding(&draft), ["build-tools", "zig"]);
+        assert!(draft.undo(&model, &UndoItem::AddApp { setting: APPS.into(), id: "zig".into() }));
+        assert!(draft.is_empty(&model), "{draft:?}");
+    }
+
+    #[test]
+    fn undoing_a_requirement_undoes_what_needs_it() {
+        let mut model = with_requirements();
+        let rustup = catalog_app(&model, "rustup");
+        let mut draft = Draft::default();
+        // From its row in Review.
+        assert!(draft.stage_app(&model, &rustup));
+        assert!(draft.undo(&model, &UndoItem::AddApp { setting: APPS.into(), id: "build-tools".into() }));
+        assert!(draft.is_empty(&model), "{draft:?}");
+        // From its card.
+        assert!(draft.stage_app(&model, &rustup));
+        assert!(draft.unstage_app(&model, &catalog_app(&model, "build-tools")));
+        assert!(draft.is_empty(&model), "{draft:?}");
+        // Removing it once installed takes back what was to need it.
+        model.configured.settings.insert(APPS.into(), vec!["build-tools".into()]);
+        assert!(draft.stage_app(&model, &rustup));
+        assert_eq!(adding(&draft), ["rustup"]);
+        let removal = Removal::App { setting: APPS.into(), id: "build-tools".into(), name: "Build tools".into() };
+        assert!(draft.stage_removal(&model, &removal));
+        assert!(adding(&draft).is_empty(), "{draft:?}");
+        assert_eq!(draft.count(&model), 1);
+    }
+
+    #[test]
+    fn choice_problems_already_in_the_configuration_hold_back_only_changes_to_those_choices() {
+        let mut model = crate::fixture::model();
+        // An older install names Tatami by the name the system still takes.
+        for setting in ["calamares.desktops", "calamares.defaultDesktop"] {
+            model.configured.choices.insert(setting.into(), vec!["omarchy".into()]);
+        }
+        let mut draft = Draft::default();
+        assert_eq!(draft.choice_problems(&model).len(), 2, "{:?}", draft.choice_problems(&model));
+        assert!(draft.stage_package(&model, "htop"));
+        assert_eq!(draft.blocking_choice_problems(&model), Vec::<String>::new());
+        // Nor another choice.
+        draft.pick(&model, "calamares.loginScreen".into(), "gdm".into(), true);
+        assert_eq!(draft.blocking_choice_problems(&model), Vec::<String>::new());
+        // Changing one of those choices has to leave it right.
+        draft.pick(&model, "calamares.defaultDesktop".into(), "aizome".into(), true);
+        let problems = draft.blocking_choice_problems(&model);
+        assert_eq!(problems, ["The default desktop has to be one of the desktops"], "{problems:?}");
     }
 }

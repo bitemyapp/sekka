@@ -345,6 +345,8 @@ pub enum Msg {
     CopyDiff,
     /// Discard every staged change across Yukimi.
     DiscardDraft,
+    /// Discard every staged change and close Yukimi, asked when closing.
+    DiscardDraftAndQuit,
     /// Undo one staged item from the draft.
     UndoDraft(UndoItem),
     /// Undo a pending add or remove for a catalog application by id.
@@ -1146,7 +1148,7 @@ impl Yukimi {
             self.note(why, cx);
             return;
         }
-        if let Some(problem) = self.choice_problems().into_iter().next() {
+        if let Some(problem) = self.blocking_choice_problems().into_iter().next() {
             self.note(problem, cx);
             return;
         }
@@ -1354,6 +1356,12 @@ impl Yukimi {
     /// must be within, or an option without what it needs.
     pub fn choice_problems(&self) -> Vec<String> {
         self.draft.choice_problems(&self.model)
+    }
+
+    /// The choice problems that hold the draft back: those a staged choice
+    /// is part of ([`Draft::blocking_choice_problems`](crate::draft::Draft::blocking_choice_problems)).
+    pub fn blocking_choice_problems(&self) -> Vec<String> {
+        self.draft.blocking_choice_problems(&self.model)
     }
 
     /// Choose `values` for `setting`, as a change unless that is what the
@@ -1660,6 +1668,10 @@ impl Program for Yukimi {
                 self.draft.clear();
                 self.close_review(cx);
             }
+            Msg::DiscardDraftAndQuit => {
+                self.draft.clear();
+                cx.quit();
+            }
             Msg::UndoDraft(item) => {
                 if self.draft.undo(&self.model, &item) {
                     self.refresh_review_diff(cx);
@@ -1919,6 +1931,23 @@ impl Program for Yukimi {
                 )
                 .cancel_button("Keep Going")
                 .destructive_button("Stop", Msg::StopJob),
+            );
+            return false;
+        }
+        // Staged changes live only here until applied.
+        if window == self.window && self.has_draft() {
+            let count = self.draft.count(&self.model);
+            let what = if count == 1 { "the pending change".to_owned() } else { format!("{count} pending changes") };
+            cx.alert(
+                self.window,
+                Alert::new(
+                    format!("Apply {what}?"),
+                    "Nothing is installed or removed until you apply it. Changes you haven't applied are lost when \
+                     Yukimi closes.",
+                )
+                .default_button("Review & Apply…", Msg::OpenReview)
+                .button("Discard and Close", Msg::DiscardDraftAndQuit)
+                .cancel_button("Cancel"),
             );
             return false;
         }

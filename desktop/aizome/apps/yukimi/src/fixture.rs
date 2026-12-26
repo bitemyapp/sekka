@@ -547,6 +547,7 @@ pub fn model() -> Model {
         store: Some(Arc::new(store)),
         freeable: Some(Arc::new(freed)),
         problems: Vec::new(),
+        unreadable: None,
         paths: crate::paths::Paths::default(),
     }
 }

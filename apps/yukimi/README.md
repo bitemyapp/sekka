@@ -52,7 +52,11 @@ something you edit and hope.
   **Review & Apply…** to check a plain-language summary (with per-item undo)
   and the exact Nix configuration diff before applying the whole batch in one
   system rebuild. Personal `nix profile` changes and *Try It* still run
-  immediately without a password.
+  immediately without a password. Undoing an application takes back what it
+  brought in with it, such as Rustup's build tools, and undoing one of those
+  takes back what needs it. Closing Yukimi with changes not yet applied asks
+  first. While Yukimi can't read the configuration, it changes nothing for
+  everyone: it writes whole lists from what it read.
 - **Updates.** Where the system comes from: each input of its flake, or each
   of its channels, the exact revision it is at, how old that is, and a link
   to see it. *Check for updates* asks every source for its newest version

@@ -1296,6 +1296,42 @@ fn failed_apply_preserves_draft_and_discard_clears_it() {
 }
 
 #[test]
+fn closing_with_pending_changes_asks_first() {
+    let (mut h, w, ran) = sample(WORKS);
+    h.send(Msg::InstallForEveryone("gimp2".into()));
+    h.request_close(w);
+    assert!(has(&h, w, "Apply the pending change?"), "{:?}", h.texts(w));
+    assert!(!h.platform.quit);
+    assert!(h.click_text(w, "Cancel"));
+    assert!(!has(&h, w, "Apply the pending change?"));
+    assert!(h.program().has_draft());
+    h.request_close(w);
+    assert!(h.click_text(w, "Discard and Close"));
+    assert!(h.platform.quit);
+    assert!(!h.program().has_draft());
+    assert!(ran.lock().unwrap().is_empty());
+}
+
+#[test]
+fn a_choice_problem_already_in_the_configuration_does_not_hold_back_a_package() {
+    let mut model = aizome_yukimi::fixture::model();
+    // An older install names Tatami by the name the system still takes.
+    for setting in ["calamares.desktops", "calamares.defaultDesktop"] {
+        model.configured.choices.insert(setting.into(), vec!["omarchy".into()]);
+    }
+    let (mut h, w, ran) = sample_of(model, WORKS, CHECKED);
+    assert!(!h.program().choice_problems().is_empty());
+    h.send(Msg::InstallForEveryone("gimp2".into()));
+    assert!(has(&h, w, "Install gimp2 for everyone"), "{:?}", h.texts(w));
+    assert!(h.click_text(w, "Review & Apply…"));
+    settle(&mut h, |a| a.review.as_ref().is_some_and(|r| r.diff.is_some()));
+    let review = h.program().review.as_ref().unwrap().sheet;
+    assert!(h.texts(review).iter().any(|t| t.contains("in the configuration already")), "{:?}", h.texts(review));
+    assert!(h.click_text(review, "Apply"));
+    assert!(matches!(ran.lock().unwrap().as_slice(), [Operation::ChangeSystem { .. }]), "{:?}", ran.lock().unwrap());
+}
+
+#[test]
 fn discover_details_supports_undo_and_keep_installed() {
     let (mut h, w, _) = sample(WORKS);
     let gimp2 = aizome_yukimi::fixture::index().get("gimp2").cloned().unwrap();
