@@ -11,6 +11,7 @@
   imports = [
     ../../../../modules/cargo-geiger-fix.nix
     ../../../../modules/discord-fix.nix
+    ../../../../modules/python-docs-fix.nix
     ./binary-cache.nix
     ./boot-splash
     ./desktops.nix

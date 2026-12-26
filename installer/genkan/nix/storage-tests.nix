@@ -1,4 +1,7 @@
 { pkgs }:
+let
+  testBinary = pkgs.callPackage ../../../nix/cargo-test-binary.nix { };
+in
 pkgs.rustPlatform.buildRustPackage {
   pname = "calamares-storage-tests";
   version = "0.1.0";
@@ -26,17 +29,9 @@ pkgs.rustPlatform.buildRustPackage {
   ];
   buildPhase = ''
     runHook preBuild
-    cargo test --release --offline --locked --no-default-features --lib --no-run --target ${pkgs.stdenv.hostPlatform.rust.rustcTarget}
+    ${testBinary.build "--release --offline --locked --no-default-features --lib --target ${pkgs.stdenv.hostPlatform.rust.rustcTarget}"}
     runHook postBuild
   '';
   doCheck = false;
-  installPhase = ''
-    mkdir -p $out/bin
-    for test in target/${pkgs.stdenv.hostPlatform.rust.rustcTarget}/release/deps/calamares_nixos-*; do
-      if [ -x "$test" ] && [ -f "$test" ]; then
-        cp "$test" $out/bin/storage-tests
-      fi
-    done
-    test -x $out/bin/storage-tests
-  '';
+  installPhase = testBinary.install "$out/bin/storage-tests";
 }

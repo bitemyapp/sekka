@@ -19,15 +19,19 @@ let
   # The network agent's libsecret, with the Secret Service key fix that
   # Nixpkgs' lacks until 0.21.8 (nix/libsecret-dh-padding.nix).
   libsecretFor = pkgs: import ../../../nix/libsecret-dh-padding.nix { inherit (pkgs) lib libsecret; };
-  # Nixpkgs with the gnome-keyring Sekka's systems run
-  # (nix/overlays/gnome-keyring.nix), for the checks that log in with a
-  # password or read the keyring: Nixpkgs' daemon aborts when a client's
-  # first call comes before it has recorded the client, and the login
-  # keyring is locked from then on. A check's VM is built from the packages
-  # the check is given and takes no overlay from a module
-  # (pkgs.testers.runNixOSTest makes nixpkgs.overlays read-only), so the fix
-  # comes as the check's packages, and Aizome's module sets no overlay.
-  keyringPkgs = forAll (pkgs: pkgs.extend (import ../../../nix/overlays/gnome-keyring.nix));
+  # A check's VM is built from the packages the check is given and takes no
+  # overlay from a module (pkgs.testers.runNixOSTest makes nixpkgs.overlays
+  # read-only), so the fixes the checks need come as their packages, and
+  # Aizome's module sets no overlay. Every check's: the Python documentation
+  # fix Sekka's systems run (nix/overlays/python-docs.nix), without which a
+  # VM that installs Python fails to build.
+  checkPkgs = forAll (pkgs: pkgs.extend (import ../../../nix/overlays/python-docs.nix));
+  forAllChecks = f: lib.mapAttrs (_: f) checkPkgs;
+  # The checks that log in with a password or read the keyring also get the
+  # gnome-keyring Sekka's systems run (nix/overlays/gnome-keyring.nix):
+  # Nixpkgs' daemon aborts when a client's first call comes before it has
+  # recorded the client, and the login keyring is locked from then on.
+  keyringPkgs = forAllChecks (pkgs: pkgs.extend (import ../../../nix/overlays/gnome-keyring.nix));
   # Libraries the compositor (smithay), the toolkit (Sukumo) and the
   # apps link against or load at run time.
   buildInputs =
@@ -166,7 +170,7 @@ let
 
     # Boots a VM, logs into the Aizome session and checks the desktop is
     # up (vm-test.nix).
-    checks = forAll (pkgs: {
+    checks = forAllChecks (pkgs: {
       session-launcher = import ./session-launcher-test.nix { inherit pkgs; };
       session-launcher-systemd = import ./session-launcher-systemd-test.nix { inherit pkgs; };
       session = import ./vm-test.nix { inherit pkgs self; };

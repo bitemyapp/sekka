@@ -7,7 +7,7 @@ license = "MIT AND BSD-2-Clause"
 description = "Bounded native Hotaru URL matching over immutable mapped logical lines"
 
 [build-dependencies]
-cc = "=1.8.0"
+cc = "1"
 
 [dev-dependencies]
 serde_json = "1"

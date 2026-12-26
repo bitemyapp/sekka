@@ -1898,6 +1898,44 @@ both pinned Nixpkgs inputs carry `NixOS/nixpkgs#596428`, while keeping
 `checks.x86_64-linux.discord-startup` so a future Discord or Nixpkgs update
 cannot break startup again.
 
+Sekka fixes the documentation of CPython 3.14.11 and 3.15.3
+(`nix/overlays/python-docs.nix`, wired by `modules/python-docs-fix.nix` for
+installed systems, live media and the VM checks that make their own Nixpkgs
+(through `nix/vm-keyring.nix`), and by `overlays.default`, the flake's own
+package set and the package set of Aizome's checks for the VM checks whose
+`nixpkgs.overlays` are read-only). Their `Doc/conf.py` names the search
+scorer relative to `Doc/`, Sphinx opens it relative to the directory it runs
+in, and Nixpkgs' `passthru.doc` runs Sphinx from the source root, so the
+documentation fails to build. NixOS installs every system package's `doc`, and
+an interpreter's `withPackages` environments inherit it, so any system or VM
+check with Python in its packages failed with it (the nightlies of 2026-12-25
+and 12-26). The overlay names the scorer from `conf.py`'s own directory, which
+holds wherever Sphinx runs, and steps aside for an interpreter whose `doc`
+already patches the scorer. It replaces only the interpreter's passthru `doc`:
+the interpreter is Nixpkgs' own derivation and downloads from cache.nixos.org.
+`checks.x86_64-linux.python-docs` builds the fixed documentation and fails if
+the interpreter's derivation changes or an environment misses the fix;
+`checks.x86_64-linux.overlay-contracts` covers the interpreters too. Remove
+the overlay, the module and their imports once both pinned Nixpkgs inputs'
+`python314.doc` builds without them.
+
+The VM checks that build a disk image (each one with
+`virtualisation.useBootLoader`, such as `encrypted-storage`,
+`encrypted-boot-splash`, `update-completion` and `yukimi-generations`) need
+`nix/overlays/vm-tools.nix`, which only the flake's own package set applies.
+kmod 34.2 links zlib, but the initrd of the VM that Nixpkgs' `vmTools` boots
+for `make-disk-image` copies only libzstd and liblzma beside it, so every
+`insmod` there fails on `libz.so.1`, the store never mounts, and the image
+fails with "Virtual machine didn't produce an exit code". The overlay gives
+`vmTools` alone a kmod without gzip support (the kernels it boots compress
+their modules with xz or zstd); the kmod systems install stays Nixpkgs' own.
+It steps aside once `vmTools` has no `initrdUtils` or kmod no longer links
+zlib. `checks.x86_64-linux.vm-tools` boots that VM and runs a command in it,
+and fails if the fix reaches the kmod systems install. Nixpkgs master fixed it
+on 2026-12-25 (NixOS/nixpkgs#607347, which builds that initrd with
+`makeInitrdNG`); remove the overlay and its use in `flake.nix` once the pinned
+Nixpkgs has that change.
+
 `https://cache.sekka.computer` serves Sekka's own packages and its patched
 Hyprland stack, so installations and updates download them instead of
 compiling them. It is the Cloudflare R2 bucket `sekka-cache` behind a custom
@@ -2223,6 +2261,16 @@ crates were restored (`workspace.onlyFirstParty`): a third-party library or
 build script newer than that fails the build and names the crates. After
 changing a package's build, that failure says the two derivations differ in
 something Cargo fingerprints; even it out in both, as `sameEnvironment` does.
+
+Cargo keeps what it compiled for a package, its fingerprints and build script
+runs in `<profile>/build/<package>/<hash>/` (since Cargo 1.100; `deps/` and
+`.fingerprint/` before), and both steps read that layout. A stub left in the
+saved directory would be restored as its crate, compiled and up to date, since
+the real source is dated 1970: the package would build the empty stub and
+fail only in its tests, which then find none of the crate's modules. So a
+dependency build that finds no first-party stub to leave out fails, saying
+Cargo's layout changed. Read the new layout from a small workspace built with
+the pinned Cargo, then change `saveTarget` and `onlyFirstParty` together.
 
 A derivation that overrides the package to run a Cargo command of its own
 shares nothing with the dependency build. The VM checks' test binaries

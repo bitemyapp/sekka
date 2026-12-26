@@ -65,7 +65,16 @@
       inputs = externalInputs // components;
       installedLock = import ./nix/installed-lock.nix { inherit self; };
       system = "x86_64-linux";
-      pkgs = nixpkgs.legacyPackages.${system};
+      # Nixpkgs with the fix every system and VM check needs to build Python's
+      # documentation (nix/overlays/python-docs.nix), and the one the VM checks
+      # that build a disk image need (nix/overlays/vm-tools.nix, DEVELOPERS.md).
+      pythonDocsOverlay = import ./nix/overlays/python-docs.nix;
+      pkgs = nixpkgs.legacyPackages.${system}.extend (
+        nixpkgs.lib.composeManyExtensions [
+          pythonDocsOverlay
+          (import ./nix/overlays/vm-tools.nix)
+        ]
+      );
       runnerNix = inputs.determinate.inputs.nix.packages.${system}.default;
       hyprlandOverlay = nixpkgs.lib.composeManyExtensions (import ./nix/overlays);
       hyprlandPkgs = pkgs.extend hyprlandOverlay;
@@ -162,6 +171,7 @@
         pipewireOverlay
         cargoGeigerOverlay
         discordOverlay
+        pythonDocsOverlay
       ];
       nixosModules = {
         default = inputs.calamares.nixosModules.default;
@@ -455,6 +465,8 @@
             "discord-development"
           ];
         };
+        python-docs = import ./nix/python-docs-test.nix { inherit pkgs nixpkgs; };
+        vm-tools = import ./nix/vm-tools-test.nix { inherit pkgs nixpkgs; };
         ci-cache = import ./nix/ci-cache-test.nix {
           inherit pkgs;
           nixPackage = runnerNix;

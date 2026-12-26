@@ -10,6 +10,10 @@ Catches recurring review defects mechanically before a human or agent review:
    `nixpkgs.config` (e.g. `allowUnfree`), which pays a full extra NixOS eval.
 4. VM checks and test scripts must not silence `gnome-keyring-daemon` with
    `|| true`, which hides Secret Service startup/unlock failures.
+5. Nix files must not name Cargo's `deps/` or `.fingerprint/` target
+   directories, which Cargo 1.100 replaced with
+   `<profile>/build/<package>/<hash>/`: take a test binary's path from
+   Cargo's messages (`nix/cargo-test-binary.nix`).
 """
 from __future__ import annotations
 
@@ -26,6 +30,9 @@ EXTEND_MODULES_CONFIG_ONLY_RE = re.compile(
     re.DOTALL,
 )
 KEYRING_SILENCED_RE = re.compile(r"gnome-keyring-daemon[^\n]*\|\|\s*true")
+CARGO_OLD_TARGET_LAYOUT_RE = re.compile(r"\btarget/[^\s'\"]*?/(?:deps|\.fingerprint)(?=[/\s'\";]|$)")
+# Directories of a checkout that hold no Sekka source.
+SKIPPED_PARTS = {".git", ".work", "node_modules", "result", "target"}
 
 
 def check_carried_override_docs(root: Path) -> list[str]:
@@ -103,9 +110,30 @@ def check_silenced_keyring(path: Path, rel: str, text: str) -> list[str]:
     return errors
 
 
+def check_cargo_target_layout(path: Path, rel: str, text: str) -> list[str]:
+    errors: list[str] = []
+    for lineno, line in enumerate(text.splitlines(), 1):
+        if line.lstrip().startswith("#"):
+            continue
+        if CARGO_OLD_TARGET_LAYOUT_RE.search(line):
+            errors.append(
+                f"{rel}:{lineno}: names Cargo's `deps/` or `.fingerprint/` target directory, "
+                f"which Cargo 1.100 replaced with `<profile>/build/<package>/<hash>/`; take a "
+                f"test binary's path from Cargo's messages (`nix/cargo-test-binary.nix`)"
+            )
+    return errors
+
+
 def check_repo(root: Path) -> list[str]:
     errors: list[str] = []
     errors.extend(check_carried_override_docs(root))
+
+    for path in sorted(root.rglob("*.nix")):
+        rel_path = path.relative_to(root)
+        if SKIPPED_PARTS.intersection(rel_path.parts) or not path.is_file():
+            continue
+        text = path.read_text(encoding="utf-8")
+        errors.extend(check_cargo_target_layout(path, rel_path.as_posix(), text))
 
     nix_dir = root / "nix"
     if nix_dir.is_dir():

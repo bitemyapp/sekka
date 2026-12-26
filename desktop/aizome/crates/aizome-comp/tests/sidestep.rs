@@ -28,9 +28,12 @@ impl Drop for Program {
 }
 
 fn client_binary() -> PathBuf {
-    // target/<profile>/deps/sidestep-… → target/<profile>/examples/
+    // The example is in target/<profile>/examples/, some levels above this
+    // test: target/<profile>/build/aizome-comp/<hash>/out/ (Cargo 1.100 on),
+    // target/<profile>/deps/ before.
     let exe = std::env::current_exe().unwrap();
-    exe.parent().unwrap().parent().unwrap().join("examples").join("sidestep_client")
+    let examples = |dir: &std::path::Path| dir.join("examples").join("sidestep_client");
+    exe.ancestors().map(examples).find(|bin| bin.exists()).unwrap_or_else(|| examples(exe.parent().unwrap()))
 }
 
 fn run(c: &Compositor, mode: &str) -> Program {

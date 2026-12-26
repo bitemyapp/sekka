@@ -79,6 +79,36 @@ class RepoGuardsTests(unittest.TestCase):
             errors = guards.check_repo(root)
             self.assertTrue(any("gnome-keyring-daemon" in e for e in errors), errors)
 
+    def test_cargo_deps_directory_fails(self) -> None:
+        for line in [
+            "find target/release/deps -maxdepth 1 -type f -name 'disks_real-*'",
+            "for test in target/${target}/release/deps/calamares_nixos-*; do",
+            'rm -rf "target/x86_64-unknown-linux-gnu/release-lto/.fingerprint"',
+        ]:
+            with self.subTest(line=line), tempfile.TemporaryDirectory() as tmp:
+                root = self._make_repo(tmp)
+                (root / "installer" / "nix").mkdir(parents=True)
+                (root / "installer" / "nix" / "tests.nix").write_text(
+                    f"''\n  {line}\n''\n", encoding="utf-8"
+                )
+                errors = guards.check_repo(root)
+                self.assertTrue(
+                    any("installer/nix/tests.nix:2" in e and "cargo-test-binary" in e for e in errors),
+                    errors,
+                )
+
+    def test_cargo_build_directory_and_comments_pass(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._make_repo(tmp)
+            (root / "nix" / "tests.nix").write_text(
+                "# Cargo 1.100 moved test binaries out of target/<profile>/deps/.\n"
+                "''\n  ls target/release/build/calamares-nixos/*/out\n  cargoDeps = deps;\n''\n",
+                encoding="utf-8",
+            )
+            (root / "target" / "release" / "deps").mkdir(parents=True)
+            (root / "target" / "stale.nix").write_text("target/release/deps\n", encoding="utf-8")
+            self.assertEqual(guards.check_repo(root), [])
+
 
 if __name__ == "__main__":
     unittest.main()
