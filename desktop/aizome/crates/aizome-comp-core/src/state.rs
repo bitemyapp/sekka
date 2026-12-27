@@ -380,6 +380,9 @@ pub struct Aizome {
     /// Open popups in the order they opened (the popup layer's stacking).
     pub popup_order: Vec<smithay::desktop::PopupKind>,
     pub lock: LockState,
+    /// Keys currently held down (kept beside smithay's, which sits behind
+    /// the keyboard's lock held during `KeyboardTarget::enter`).
+    pub pressed_keys: HashSet<Keycode>,
     /// Keys whose presses a binding swallowed, so their releases are
     /// swallowed too.
     pub suppressed_keys: HashSet<Keycode>,
@@ -628,6 +631,7 @@ impl State {
             popup_grab: None,
             popup_order: Vec::new(),
             lock: LockState::Unlocked,
+            pressed_keys: HashSet::new(),
             suppressed_keys: HashSet::new(),
             translated_keys: HashSet::new(),
             keyboards,

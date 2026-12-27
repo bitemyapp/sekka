@@ -752,3 +752,310 @@ fn a_window_pick_keeps_its_release_from_the_window() {
     let s = a.wait_seen("the click", |s| s.buttons.len() >= 2);
     assert_eq!(s.buttons, [(0x110, true), (0x110, false)]);
 }
+
+const SHIFT_MOD: u32 = 1;
+const KEY_LEFTSHIFT: u32 = 42;
+
+/// Pressing Shift inside the switcher (e.g. Super+Tab, then Shift+Tab to step
+/// back) and releasing Super before Shift must not suppress Shift's release
+/// once the destination app gains focus.
+#[test]
+fn switcher_shift_pressed_during_switch_and_released_after_super_does_not_stick() {
+    let c = Compositor::start(Options::default());
+    let browser = c.client(Spec::new("org.example.browser", 0x2222cc));
+    c.wait_window("org.example.browser");
+    let chat = c.client(Spec::new("org.example.chat", 0x22cc22));
+    c.wait_window("org.example.chat");
+    let wow = c.client(Spec::new("org.example.wow", 0xcc2222));
+    c.wait_window("org.example.wow");
+    wow.wait_seen("wow focused", |s| s.keyboard_focus);
+
+    // Open switcher (selects chat), step forward to browser, then hold Shift
+    // and step back to chat; release Super slightly before Shift.
+    let chat_enters = chat.seen().enters;
+    c.ok(Request::Synthesize {
+        events: vec![
+            key("super", true),
+            key("tab", true),
+            key("tab", false),
+            key("tab", true),
+            key("tab", false),
+            key("shift", true),
+            key("tab", true),
+            key("tab", false),
+            key("super", false),
+        ],
+    });
+    let s = chat.wait_seen("chat focused with Shift still held", |s| {
+        s.enters > chat_enters && s.keyboard_focus && s.mods == SHIFT_MOD
+    });
+    assert_eq!(s.enter_keys, [KEY_LEFTSHIFT], "only Shift is held on enter (no leaked Super or Tab)");
+
+    c.ok(Request::Synthesize { events: vec![key("shift", false)] });
+    chat.wait_seen("Shift cleared in chat", |s| s.mods == 0);
+    assert_eq!(type_x(&c, &chat), 0, "x after releasing Shift must arrive unmodified");
+
+    // A follow-up switch must enter with no stale keys either.
+    let browser_enters = browser.seen().enters;
+    c.ok(Request::Synthesize {
+        events: vec![
+            key("super", true),
+            key("tab", true),
+            key("tab", false),
+            key("tab", true),
+            key("tab", false),
+            key("super", false),
+        ],
+    });
+    let s = browser.wait_seen("browser focused", |s| s.enters > browser_enters && s.keyboard_focus);
+    assert!(s.enter_keys.is_empty(), "stale keys leaked into enter: {:?}", s.enter_keys);
+    assert_eq!(type_x(&c, &browser), 0, "x in browser must arrive unmodified");
+}
+
+/// Holding Shift (and movement keys such as W) in an app, opening the switcher
+/// with Super+Tab, releasing them while the switcher is open, and releasing
+/// Super must clear smithay's forwarded-pressed-keys set so no stale keys leak
+/// into `wl_keyboard.enter` on this or any subsequent focus change.
+#[test]
+fn switcher_held_shift_and_keys_released_during_switch_do_not_leak_into_enter() {
+    let c = Compositor::start(Options::default());
+    let chat = c.client(Spec::new("org.example.chat", 0x22cc22));
+    c.wait_window("org.example.chat");
+    let _browser = c.client(Spec::new("org.example.browser", 0x2222cc));
+    c.wait_window("org.example.browser");
+    let wow = c.client(Spec::new("org.example.wow", 0xcc2222));
+    c.wait_window("org.example.wow");
+    wow.wait_seen("wow focused", |s| s.keyboard_focus);
+
+    // Hold W and Shift in WoW before pressing Super+Tab.
+    c.ok(Request::Synthesize { events: vec![key("w", true), key("shift", true)] });
+    wow.wait_seen("W and Shift held in WoW", |s| s.keys.iter().any(|(k, _)| *k == 17) && s.mods == SHIFT_MOD);
+
+    // Open switcher (Super+Shift+Tab selects chat in reverse), release W and
+    // Shift while the switcher has the keyboard, then release Super.
+    let chat_enters = chat.seen().enters;
+    c.ok(Request::Synthesize { events: vec![key("super", true), key("tab", true), key("tab", false)] });
+    wow.wait_seen("switcher took keyboard from WoW", |s| !s.keyboard_focus);
+    c.ok(Request::Synthesize { events: vec![key("w", false), key("shift", false), key("super", false)] });
+
+    let s = chat.wait_seen("chat focused", |s| s.enters > chat_enters && s.keyboard_focus);
+    assert!(s.enter_keys.is_empty(), "released keys leaked into chat's enter: {:?}", s.enter_keys);
+    assert_eq!(type_x(&c, &chat), 0, "x in chat must arrive unmodified");
+
+    // Switching back to WoW must also deliver an empty `enter.keys` array.
+    let wow_enters = wow.seen().enters;
+    c.ok(Request::Synthesize {
+        events: vec![key("super", true), key("tab", true), key("tab", false), key("super", false)],
+    });
+    let s = wow.wait_seen("wow focused again", |s| s.enters > wow_enters && s.keyboard_focus);
+    assert!(s.enter_keys.is_empty(), "released keys leaked into WoW's enter: {:?}", s.enter_keys);
+    assert_eq!(type_x(&c, &wow), 0, "x back in WoW must arrive unmodified");
+}
+
+/// Holding Shift from the previous app through Super+Tab, releasing Super
+/// first, and releasing Shift in the newly focused app must deliver only Shift
+/// on enter and clear it cleanly on release.
+#[test]
+fn switcher_shift_held_from_previous_app_and_released_after_switch_clears_cleanly() {
+    let c = Compositor::start(Options::default());
+    let browser = c.client(Spec::new("org.example.browser", 0x2222cc));
+    c.wait_window("org.example.browser");
+    let wow = c.client(Spec::new("org.example.wow", 0xcc2222));
+    c.wait_window("org.example.wow");
+    wow.wait_seen("wow focused", |s| s.keyboard_focus);
+
+    let browser_enters = browser.seen().enters;
+    c.ok(Request::Synthesize {
+        events: vec![key("shift", true), key("super", true), key("tab", true), key("tab", false)],
+    });
+    wow.wait_seen("switcher took keyboard", |s| !s.keyboard_focus);
+    c.ok(Request::Synthesize { events: vec![key("super", false)] });
+
+    let s = browser.wait_seen("browser focused with Shift held", |s| {
+        s.enters > browser_enters && s.keyboard_focus && s.mods == SHIFT_MOD
+    });
+    assert_eq!(s.enter_keys, [KEY_LEFTSHIFT], "only Shift should be present on enter");
+
+    c.ok(Request::Synthesize { events: vec![key("shift", false)] });
+    browser.wait_seen("Shift cleared in browser", |s| s.mods == 0);
+    assert_eq!(type_x(&c, &browser), 0, "x in browser must arrive unmodified");
+
+    let wow_enters = wow.seen().enters;
+    c.ok(Request::Synthesize {
+        events: vec![key("super", true), key("tab", true), key("tab", false), key("super", false)],
+    });
+    let s = wow.wait_seen("wow focused again", |s| s.enters > wow_enters && s.keyboard_focus);
+    assert!(s.enter_keys.is_empty(), "no keys should leak back into WoW: {:?}", s.enter_keys);
+    assert_eq!(type_x(&c, &wow), 0);
+}
+
+/// Modifiers held across closing the overview or screenshot area picker must
+/// not stick on release or leak earlier overlay keys into `wl_keyboard.enter`.
+#[test]
+fn overview_and_area_picker_modifier_releases_do_not_stick_or_leak_enter_keys() {
+    let c = Compositor::start(Options::default());
+    let a = c.client(Spec::new("org.example.alpha", 0x2222cc));
+    c.wait_window("org.example.alpha");
+    a.wait_seen("alpha focused", |s| s.keyboard_focus);
+
+    // Overview: open with Ctrl+Super+Up, release Ctrl/Super while open, hold
+    // Shift, close with Esc, then release Shift.
+    let enters = a.seen().enters;
+    c.ok(Request::Synthesize {
+        events: vec![key("ctrl", true), key("super", true), key("up", true), key("up", false)],
+    });
+    a.wait_seen("overview took keyboard", |s| !s.keyboard_focus);
+    c.ok(Request::Synthesize {
+        events: vec![
+            key("ctrl", false),
+            key("super", false),
+            key("shift", true),
+            key("escape", true),
+            key("escape", false),
+        ],
+    });
+    let s = a.wait_seen("alpha regained focus with Shift held", |s| {
+        s.enters > enters && s.keyboard_focus && s.mods == SHIFT_MOD
+    });
+    assert_eq!(s.enter_keys, [KEY_LEFTSHIFT], "overview leaked stale keys: {:?}", s.enter_keys);
+    c.ok(Request::Synthesize { events: vec![key("shift", false)] });
+    a.wait_seen("Shift cleared after overview", |s| s.mods == 0);
+    assert_eq!(type_x(&c, &a), 0, "x after overview must arrive unmodified");
+
+    // Area picker: open with Super+Shift+4, release Super while open, cancel
+    // with Esc while Shift is still held, then release Shift.
+    let enters = a.seen().enters;
+    c.ok(Request::Synthesize { events: vec![key("super", true), key("shift", true), key("4", true), key("4", false)] });
+    a.wait_seen("area picker took keyboard", |s| !s.keyboard_focus);
+    c.ok(Request::Synthesize { events: vec![key("super", false), key("escape", true), key("escape", false)] });
+    let s = a.wait_seen("alpha regained focus after area picker", |s| {
+        s.enters > enters && s.keyboard_focus && s.mods == SHIFT_MOD
+    });
+    assert_eq!(s.enter_keys, [KEY_LEFTSHIFT], "area picker leaked stale keys: {:?}", s.enter_keys);
+    c.ok(Request::Synthesize { events: vec![key("shift", false)] });
+    a.wait_seen("Shift cleared after area picker", |s| s.mods == 0);
+    assert_eq!(type_x(&c, &a), 0, "x after area picker must arrive unmodified");
+}
+
+/// Super-Tabbing out of a terminal (where Super triggers command-key
+/// translation to Ctrl+Shift) into another app and back must never leave
+/// translated Shift/Ctrl or leaked enter keys behind.
+#[test]
+fn switcher_from_terminal_with_command_key_translation_clears_shift_and_enter_keys() {
+    let c = Compositor::start(Options::default());
+    let browser = c.client(Spec::new("org.example.browser", 0x2222cc));
+    c.wait_window("org.example.browser");
+    let term = c.client(Spec::new("foot", 0x22cc22));
+    c.wait_window("foot");
+    term.wait_seen("foot focused", |s| s.keyboard_focus);
+
+    let browser_enters = browser.seen().enters;
+    let browser_releases = browser.seen().released_keys.len();
+    c.ok(Request::Synthesize {
+        events: vec![key("super", true), key("tab", true), key("tab", false), key("super", false)],
+    });
+    let s = browser.wait_seen("browser focused from foot", |s| s.enters > browser_enters && s.keyboard_focus);
+    assert!(s.enter_keys.is_empty(), "Super from foot leaked into browser enter: {:?}", s.enter_keys);
+    assert_eq!(
+        s.released_keys.len(),
+        browser_releases,
+        "stray key release leaked to browser on switcher close: {:?}",
+        &s.released_keys[browser_releases..]
+    );
+    assert_eq!(type_x(&c, &browser), 0, "x in browser after switching from foot must be unmodified");
+
+    // Switch back to foot, then hold Shift while switching back out to browser.
+    let term_enters = term.seen().enters;
+    c.ok(Request::Synthesize {
+        events: vec![key("super", true), key("tab", true), key("tab", false), key("super", false)],
+    });
+    let s = term.wait_seen("foot focused again", |s| s.enters > term_enters && s.keyboard_focus);
+    assert!(s.enter_keys.is_empty(), "stale keys leaked back into foot: {:?}", s.enter_keys);
+    assert_eq!(type_x(&c, &term), 0, "x back in foot must be unmodified");
+
+    let browser_enters = browser.seen().enters;
+    c.ok(Request::Synthesize {
+        events: vec![key("super", true), key("shift", true), key("tab", true), key("tab", false)],
+    });
+    term.wait_seen("switcher took keyboard from foot", |s| !s.keyboard_focus);
+    c.ok(Request::Synthesize { events: vec![key("super", false)] });
+    let s = browser.wait_seen("browser focused with Shift held", |s| {
+        s.enters > browser_enters && s.keyboard_focus && s.mods == SHIFT_MOD
+    });
+    assert_eq!(s.enter_keys, [KEY_LEFTSHIFT], "only Shift should be on enter");
+    c.ok(Request::Synthesize { events: vec![key("shift", false)] });
+    browser.wait_seen("Shift cleared in browser", |s| s.mods == 0);
+    assert_eq!(type_x(&c, &browser), 0);
+}
+
+/// An input method that keeps its keyboard grab while deactivated (or has not
+/// yet processed `deactivate` during a fast Super+Tab) must receive pre-overlay
+/// modifier releases so its modifier mask clears instead of staying stuck on
+/// Super.
+#[test]
+fn holding_input_method_clears_super_after_switcher() {
+    use common::text::*;
+
+    let c = Compositor::start(Options::default());
+    let ime = InputMethod::spawn_holding(&c);
+    let _other = TextApp::spawn_as(&c, "org.example.other", false);
+    c.wait_window("org.example.other");
+    let app = TextApp::spawn(&c, false);
+    c.wait_window(APP_ID);
+    app.wait("chat focused", |s| s.focus == Some("window"));
+    ime.wait("holding IME grabbed keyboard", |s| s.active && s.grabbed);
+
+    // Super goes down while IME holds the grab (for a non-kit app, Super is
+    // translated to Ctrl = 4 on the wire), Tab opens the switcher (focus ->
+    // None while the holding IME keeps its grab), Tab comes up (suppressed,
+    // must not leak to IME), then Super comes up (closes switcher and focuses
+    // the other text app).
+    c.ok(Request::Synthesize { events: vec![key("super", true)] });
+    ime.wait("IME received Super/Ctrl modifier", |s| s.mods != 0);
+    c.ok(Request::Synthesize { events: vec![key("tab", true), key("tab", false), key("super", false)] });
+    ime.wait("IME re-activated on destination field", |s| s.active && s.activations >= 2);
+    ime.wait("IME modifiers cleared after Super release", |s| s.mods == 0);
+
+    // Typing 'f' through the holding IME must arrive with zero modifiers (not Ctrl+f / Super+f).
+    tap(&c, "f");
+    let s = ime.wait("f reached IME", |s| s.key_mods.iter().any(|(k, _)| *k == 33));
+    assert!(
+        s.key_mods.iter().any(|(k, m)| *k == 33 && *m == 0),
+        "holding IME saw 'f' with stuck modifiers: {:?}",
+        s.key_mods
+    );
+    assert!(!s.keys.contains(&15), "suppressed Tab press leaked to IME: {:?}", s.keys);
+}
+
+/// An OnDemand layer surface that was clicked must yield keyboard focus while
+/// an overlay such as the switcher is open (regression for `layer_focus` vs
+/// `view.grabs_keyboard` ordering).
+#[test]
+fn on_demand_layer_surface_loses_focus_while_switcher_is_open() {
+    use common::layer::*;
+
+    let c = Compositor::start(Options::default());
+    let a = c.client(Spec::new("org.example.alpha", 0x2222cc));
+    c.wait_window("org.example.alpha");
+    let _b = c.client(Spec::new("org.example.beta", 0x22cc22));
+    c.wait_window("org.example.beta");
+    let shell = ShellClient::spawn(&c);
+    shell.layer(
+        LayerSpec::new("panel", Layer::Top, KeyboardInteractivity::OnDemand)
+            .anchor(Anchor::Top | Anchor::Left, (200, 40)),
+    );
+    c.settle();
+
+    // Click the OnDemand layer surface so `layer_focus` points at it.
+    c.ok(Request::Synthesize {
+        events: vec![Synthetic::PointerMotion { x: 40.0, y: 20.0 }, Synthetic::Click { button: "left".into() }],
+    });
+    shell.wait("OnDemand layer focused", |s| s.focus.as_deref() == Some("panel"));
+
+    // Open switcher: layer surface must lose keyboard focus immediately.
+    c.ok(Request::Synthesize { events: vec![key("super", true), key("tab", true), key("tab", false)] });
+    shell.wait("switcher took keyboard from OnDemand layer", |s| s.focus.is_none());
+    c.ok(Request::Synthesize { events: vec![key("super", false)] });
+    a.wait_seen("alpha focused after switcher", |s| s.keyboard_focus);
+    assert!(a.seen().enter_keys.is_empty(), "stale keys leaked into enter: {:?}", a.seen().enter_keys);
+}

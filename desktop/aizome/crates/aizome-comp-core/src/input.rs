@@ -17,7 +17,7 @@ use smithay::backend::input::{
     SwitchToggleEvent as _, TouchEvent,
 };
 use smithay::desktop::{WindowSurfaceType, layer_map_for_output};
-use smithay::input::keyboard::{Keycode, Keysym, KeysymHandle, ModifiersState, keysyms};
+use smithay::input::keyboard::{KeyboardTarget, Keycode, Keysym, KeysymHandle, ModifiersState, keysyms};
 use smithay::input::pointer::RelativeMotionEvent;
 use smithay::input::touch::{DownEvent, UpEvent};
 use smithay::output::Output;
@@ -432,11 +432,30 @@ impl State {
         let keycode = Keycode::new(code + 8);
         let state = if pressed { KeyState::Pressed } else { KeyState::Released };
         let serial = SERIAL_COUNTER.next_serial();
+        if pressed {
+            self.az.pressed_keys.insert(keycode);
+        } else {
+            self.az.pressed_keys.remove(&keycode);
+        }
         // The window with the keys, for keys an app catches over it.
-        let over = keyboard.current_focus().and_then(|f| self.az.window_for_surface(&f.0));
-        let (decision, mods_changed) = keyboard.input_intercept(self, keycode, state, |state, mods, handle| {
-            state.decide_key(keycode, pressed, mods, &handle, over)
-        });
+        let focus_before = keyboard.current_focus();
+        let over = focus_before.as_ref().and_then(|f| self.az.window_for_surface(&f.0));
+        // Remember whether this release belongs to a key pressed into an
+        // overlay/binding/recovery before `input_intercept` removes it from
+        // `suppressed_keys` / `recovery.swallow_keys`.
+        let was_suppressed =
+            !pressed && (self.az.suppressed_keys.contains(&keycode) || self.az.recovery.is_swallowed(keycode));
+        let ((decision, is_modifier), mods_changed) =
+            keyboard.input_intercept(self, keycode, state, |state, mods, handle| {
+                let mut syms: Vec<Keysym> = Vec::new();
+                if let Some(s) = handle.raw_latin_sym_or_raw_current_sym() {
+                    syms.push(s);
+                }
+                syms.push(handle.modified_sym());
+                syms.extend(handle.raw_syms());
+                let is_modifier = syms.iter().any(|s| s.is_modifier_key());
+                (state.decide_key(keycode, pressed, mods, &handle, &syms, over), is_modifier)
+            });
         match decision {
             Decision::Forward => keyboard.input_forward(self, keycode, state, serial, time, mods_changed),
             Decision::Translate(fake) => {
@@ -445,9 +464,48 @@ impl State {
                 keyboard.input_forward(self, keycode, state, serial, time, true);
                 keyboard.set_modifier_state(real);
             }
-            Decision::Swallow => {}
-            Decision::Logic => self.lg_call((), |vt, st| (vt.key_action)(st)),
-            Decision::Core(a) => self.run_core_action(a),
+            Decision::Swallow | Decision::Logic | Decision::Core(_) => {
+                // Keep smithay's `forwarded_pressed_keys` (and any holding
+                // `InputMethodKeyboardGrab`) in sync while no client surface
+                // has focus:
+                // - A pre-overlay release (`!pressed && !was_suppressed`, such
+                //   as Super, Shift, or movement keys held before opening an
+                //   overlay) runs `input_forward` with `mods_changed` even when
+                //   an IME grab is still attached, clearing both smithay's
+                //   `forwarded_pressed_keys` and the IME's modifier mask.
+                //   Under DefaultGrab with focus `None`, smithay sends no
+                //   Wayland events.
+                // - Suppressed releases and modifiers pressed while an overlay
+                //   is open only sync `forwarded_pressed_keys` when ungrabbed
+                //   so suppressed overlay keys never leak to a deactivated IME.
+                if keyboard.current_focus().is_none() {
+                    if !pressed && !was_suppressed {
+                        keyboard.input_forward(self, keycode, state, serial, time, mods_changed);
+                    } else if !keyboard.is_grabbed()
+                        && (!pressed || (is_modifier && !self.az.suppressed_keys.contains(&keycode)))
+                    {
+                        keyboard.input_forward(self, keycode, state, serial, time, false);
+                    }
+                }
+                match decision {
+                    Decision::Swallow => {}
+                    Decision::Logic => self.lg_call((), |vt, st| (vt.key_action)(st)),
+                    Decision::Core(a) => self.run_core_action(a),
+                    Decision::Forward | Decision::Translate(_) => unreachable!(),
+                }
+                // If a swallowed release changed modifier state while the same
+                // client kept focus (so `set_focus` did not already send fresh
+                // modifiers), push the updated modifier mask so the client
+                // never stays stuck on stale modifiers.
+                if !pressed
+                    && mods_changed
+                    && let Some(focus) = keyboard.current_focus()
+                    && focus_before.as_ref() == Some(&focus)
+                {
+                    let seat = self.az.seat.clone();
+                    focus.modifiers(&seat, self, keyboard.modifier_state(), serial);
+                }
+            }
         }
     }
 
@@ -457,21 +515,17 @@ impl State {
         pressed: bool,
         mods: &ModifiersState,
         handle: &KeysymHandle<'_>,
+        syms: &[Keysym],
         over: Option<WinId>,
     ) -> Decision {
-        let mut syms: Vec<Keysym> = Vec::new();
-        if let Some(s) = handle.raw_latin_sym_or_raw_current_sym() {
-            syms.push(s);
-        }
-        syms.push(handle.modified_sym());
-        syms.extend(handle.raw_syms());
         // Ctrl+Alt+Del, before anything else: bindings, inhibitors, the
         // lock, overlays and grabs.
-        if let Some(d) = crate::recovery::key(self, keycode, pressed, mods, &syms) {
+        if let Some(d) = crate::recovery::key(self, keycode, pressed, mods, syms) {
             return d;
         }
         // A swallowed press swallows its release.
         if !pressed && self.az.suppressed_keys.remove(&keycode) {
+            self.az.translated_keys.remove(&keycode);
             return Decision::Swallow;
         }
         // A key someone asked for (Settei's keyboard setup): which it was,
@@ -501,7 +555,7 @@ impl State {
             self.az.ipc.emit_to(conn, &aizome_ipc::Event::KeyCaught { tag, code: keycode.raw() - 8, keyboard });
             return Decision::Swallow;
         }
-        if pressed && let Some(a) = core_binding(mods, &syms, self.az.lock.is_locked()) {
+        if pressed && let Some(a) = core_binding(mods, syms, self.az.lock.is_locked()) {
             self.az.suppressed_keys.insert(keycode);
             return Decision::Core(a);
         }
@@ -515,7 +569,7 @@ impl State {
             keycode,
             pressed,
             mods: *mods,
-            syms: &syms,
+            syms,
             modified: handle.modified_sym(),
             utf8: handle.modified_sym().key_char(),
         };

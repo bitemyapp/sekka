@@ -461,6 +461,10 @@ pub struct ImeSeen {
     pub grabbed: bool,
     /// Keys pressed (evdev codes) that came through its grab.
     pub keys: Vec<u32>,
+    /// Keys pressed (evdev code, mods_depressed at press) through its grab.
+    pub key_mods: Vec<(u32, u32)>,
+    /// Depressed modifier mask last sent to the grab.
+    pub mods: u32,
 }
 
 pub struct InputMethod {
@@ -628,13 +632,21 @@ impl Dispatch<zwp_input_method_keyboard_grab_v2::ZwpInputMethodKeyboardGrabV2, (
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        if let zwp_input_method_keyboard_grab_v2::Event::Key {
-            key,
-            state: WEnum::Value(wl_keyboard::KeyState::Pressed),
-            ..
-        } = event
-        {
-            ime.seen.lock().unwrap().keys.push(key);
+        match event {
+            zwp_input_method_keyboard_grab_v2::Event::Modifiers { mods_depressed, .. } => {
+                ime.seen.lock().unwrap().mods = mods_depressed;
+            }
+            zwp_input_method_keyboard_grab_v2::Event::Key {
+                key,
+                state: WEnum::Value(wl_keyboard::KeyState::Pressed),
+                ..
+            } => {
+                let mut seen = ime.seen.lock().unwrap();
+                let mods = seen.mods;
+                seen.keys.push(key);
+                seen.key_mods.push((key, mods));
+            }
+            _ => {}
         }
     }
 }

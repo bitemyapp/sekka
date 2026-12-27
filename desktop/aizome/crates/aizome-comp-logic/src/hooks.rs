@@ -238,8 +238,11 @@ fn decide_key(st: &mut State, ev: &KeyEvent<'_>) -> KeyDecision {
 }
 
 fn key_action(st: &mut State) {
-    if let Some(a) = st.lg.m().pending_action.take() {
-        st.run_action(a);
+    if let Some(pending) = st.lg.m().pending_action.take() {
+        match pending {
+            crate::PendingKeyAction::Binding(a) => st.run_action(a),
+            crate::PendingKeyAction::CloseSwitcher { activate } => crate::overlays::close_switcher(st, activate),
+        }
     }
     publish(st);
 }
