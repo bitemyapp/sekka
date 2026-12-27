@@ -3326,9 +3326,13 @@ The helper chooses outer LUKS UUIDs and inner filesystem UUIDs before erasure.
 It uses LUKS2 with Argon2id and a 16 MiB payload offset, reserves that overhead
 in the layout, verifies container and filesystem identities, and closes its
 own mappings after unmounting (including failure cleanup). UEFI keeps the
-unencrypted ESP; encrypted BIOS adds a 1 GiB ext4 `/boot` after the 2 MiB BIOS
-boot area. Root remains partition 2, swap partition 3 when selected; BIOS
-`/boot` is numbered 4 with swap or 3 without it. GRUB reads plain boot files,
+unencrypted ESP; all legacy BIOS installations (encrypted and unencrypted) add
+a 1 GiB ext4 `/boot` after the 2 MiB BIOS boot area so GRUB always reads
+kernels and initrds from ext4 rather than XFS, Btrfs, or LUKS2. Root remains
+partition 2, swap partition 3 when selected; BIOS `/boot` is numbered 4 with
+swap or 3 without it. On separate-`/boot` GRUB systems, `store-space.nix`
+caps `boot.loader.grub.configurationLimit` at `lib.mkDefault 10` so copied
+kernels do not fill the 1 GiB boot partition. GRUB reads plain boot files,
 so it does not need to unlock LUKS2. Encrypted BIOS installations retain GRUB's
 framebuffer (`gfxpayloadBios = "keep"`): returning to VGA text hid the initrd
 unlock prompt when the VM's DRM driver took over. Swap stays RAM-sized after header overhead,

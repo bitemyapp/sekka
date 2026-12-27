@@ -48,7 +48,12 @@ pub fn segments(layout: &Layout, firmware: Firmware, filesystem: Filesystem) -> 
         segments.insert(
             1,
             Segment {
-                name: "Unencrypted /boot (ext4)".into(),
+                name: if layout.encrypted {
+                    "Unencrypted /boot (ext4)"
+                } else {
+                    "/boot (ext4)"
+                }
+                .into(),
                 bytes: (end - start) * mib,
                 role: Role::Warning,
             },
@@ -162,5 +167,33 @@ mod tests {
         assert!(widths[0] >= 21.0 - 1e-9);
         assert!((widths.iter().sum::<f64>() + 6.0 - 600.0).abs() < 1e-6);
         assert!(widths[1] > widths[2]);
+    }
+
+    #[test]
+    fn bios_segments_show_separate_boot_for_plain_and_encrypted_installs() {
+        let gib = 1024u64.pow(3);
+        let plain = Layout::for_install(40 * gib, Firmware::Bios, None, false).unwrap();
+        let plain_names: Vec<_> = segments(&plain, Firmware::Bios, Filesystem::Xfs)
+            .into_iter()
+            .map(|s| s.name)
+            .collect();
+        assert_eq!(
+            plain_names,
+            vec!["BIOS boot", "/boot (ext4)", "NixOS (xfs)"]
+        );
+
+        let encrypted = Layout::for_install(40 * gib, Firmware::Bios, None, true).unwrap();
+        let enc_names: Vec<_> = segments(&encrypted, Firmware::Bios, Filesystem::Xfs)
+            .into_iter()
+            .map(|s| s.name)
+            .collect();
+        assert_eq!(
+            enc_names,
+            vec![
+                "BIOS boot",
+                "Unencrypted /boot (ext4)",
+                "NixOS (xfs) · LUKS2"
+            ]
+        );
     }
 }
