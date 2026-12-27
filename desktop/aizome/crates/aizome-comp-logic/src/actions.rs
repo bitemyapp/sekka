@@ -62,6 +62,8 @@ pub trait Actions {
     fn remove_desk(&mut self, desk: DeskId) -> bool;
     fn emit_desks(&mut self);
     fn stack(&mut self, a: WinId, b: WinId) -> bool;
+    /// Stacks `b` immediately after `a`'s tab in `a`'s group.
+    fn stack_after(&mut self, a: WinId, b: WinId) -> bool;
     /// Stacks `b` before the `at`th of `a`'s tabs (`None`: after them).
     fn stack_at(&mut self, a: WinId, b: WinId, at: Option<usize>) -> bool;
     fn unstack(&mut self, id: WinId, to: Option<(i32, i32)>) -> bool;
@@ -88,72 +90,16 @@ impl Actions for State {
     /// Focuses a window (or nothing): the model, keyboard focus, activated
     /// states, decorations and IPC.
     fn focus_window(&mut self, id: Option<WinId>) {
-        let l = self.lg.m();
-        let prev = l.wm.focused();
-        let desk = l.wm.current_desk();
-        l.wm.focus(id);
-        let now = l.wm.focused();
-        // A window on another display takes the focus there.
-        if l.wm.current_desk() != desk {
-            current_desk_changed(self);
-        }
-        let l = self.lg.m();
-        if !l.auto_focusing && now.is_some() {
-            // An explicit user focus choice (including reselecting the
-            // already-focused window via click or IPC) must not be overridden
-            // later by an initially-unidentified window promoting on `AppIdChanged`.
-            for d in l.wins.values_mut() {
-                d.late_prompt_may_focus = false;
-            }
-        }
-        // Selecting a tab also changes the previous active member's IPC
-        // state, even when the previously focused window was outside it.
-        if let Some(id) = now {
-            for member in l.wm.group_members(id) {
-                l.window_changed(member);
-            }
-        }
-        if prev != now {
-            for (w, on) in [(prev, false), (now, true)] {
-                if let Some(w) = w {
-                    if let Some(m) = self.az.windows.get(&w) {
-                        m.window.set_activated(on);
-                    }
-                    self.configure(w);
-                    self.lg.m().window_changed(w);
-                    self.redraw_window(w);
-                }
-            }
-            self.az.ipc.emit(&Event::WindowFocused { id: now });
-            // Focus moving to another window closes the open menus.
-            let surface = now.and_then(|w| self.az.windows.get(&w)).map(|m| m.surface().clone());
-            if self.az.popup_grab.as_ref().is_some_and(|g| g.live() && surface.as_ref() != Some(&g.root)) {
-                self.dismiss_popup_grab();
-            }
-            // And takes the keys from a layer surface clicked earlier (the
-            // bar, the Deskbar): a window that opens or is switched to gets
-            // what's typed next.
-            if now.is_some() {
-                self.az.layer_focus = None;
-            }
-        }
-        if let Some(w) = now {
-            // Raising changes what overlaps what.
-            self.redraw_window(w);
-            self.az.window_outputs_dirty = true;
-        }
-        self.update_keyboard_focus();
+        let (prev, prev_desk) = {
+            let l = self.lg.r();
+            (l.wm.focused(), l.wm.current_desk())
+        };
+        focus_window_from(self, prev, prev_desk, id);
     }
 
     fn apply_refocus(&mut self, r: Refocus) {
-        if let Refocus::To(id) = r {
-            let prev = self.lg.r().auto_focusing;
-            self.lg.m().auto_focusing = true;
-            self.focus_window(id);
-            self.lg.m().auto_focusing = prev;
-        } else {
-            self.update_keyboard_focus();
-        }
+        let prev = self.lg.r().wm.focused();
+        apply_refocus_from(self, prev, r);
     }
 
     /// Shows a window wherever it is (its Desk, unminimised, its app
@@ -183,9 +129,10 @@ impl Actions for State {
     }
 
     fn minimise(&mut self, id: WinId) {
+        let prev = self.lg.r().wm.focused();
         let r = self.lg.m().wm.minimise(id);
         after_visibility_change(self, id);
-        self.apply_refocus(r);
+        apply_refocus_from(self, prev, r);
     }
 
     fn unminimise(&mut self, id: WinId) {
@@ -195,13 +142,15 @@ impl Actions for State {
     }
 
     fn hide_app(&mut self, app_id: &str) {
+        let prev = self.lg.r().wm.focused();
         let r = self.lg.m().wm.hide_app(app_id);
         after_app_change(self, app_id);
-        self.apply_refocus(r);
+        apply_refocus_from(self, prev, r);
     }
 
     fn hide_others(&mut self, app_id: &str) {
         let l = self.lg.m();
+        let prev = l.wm.focused();
         let r = l.wm.hide_others(app_id);
         let ids: Vec<WinId> = l.wm.windows().map(|w| w.id).collect();
         for id in ids {
@@ -209,17 +158,21 @@ impl Actions for State {
         }
         self.az.window_outputs_dirty = true;
         self.az.queue_redraw_all();
-        self.apply_refocus(r);
+        apply_refocus_from(self, prev, r);
     }
 
     fn show_app(&mut self, app_id: &str) {
         let l = self.lg.m();
         l.wm.show_app(app_id);
         after_app_change(self, app_id);
-        // Focus the app's most recent window.
+        // Focus the app's most recent visible-Desk, non-minimised window
+        // (including an inactive tab in a mixed-app group).
         let l = self.lg.r();
-        let next =
-            l.wm.mru().iter().copied().find(|w| l.wm.get(*w).is_some_and(|w| w.app_id == app_id) && l.wm.is_shown(*w));
+        let next = l.wm.mru().iter().copied().find(|w| {
+            l.wm.get(*w).is_some_and(|w| {
+                w.app_id == app_id && !w.minimised && !w.hidden && (w.sticky || l.wm.is_visible(w.desk))
+            })
+        });
         if let Some(w) = next {
             self.focus_window(Some(w));
         }
@@ -330,26 +283,34 @@ impl Actions for State {
     /// goes along.
     fn move_to_desk(&mut self, id: WinId, desk: DeskId, follow: bool) {
         let l = self.lg.m();
+        let prev = l.wm.focused();
         let r = l.wm.move_to_desk(id, desk);
         let members = l.wm.group_members(id);
         for m in &members {
             l.window_changed(*m);
         }
-        // Onto a parked Desk, or off one: suspended or not.
-        for m in members {
-            self.configure(m);
-        }
-        self.az.window_outputs_dirty = true;
-        self.az.queue_redraw_all();
         if follow {
             // Along to its display, if one shows it.
             let before = self.lg.r().wm.current_desk();
             if let Some((_, moves)) = self.lg.m().wm.visit_desk(desk) {
                 desks_moved(self, before, &moves, true);
             }
-            self.focus_window(Some(id));
+            let prev_desk = self.lg.r().wm.current_desk();
+            focus_window_from(self, prev, prev_desk, Some(id));
+            // Onto a parked Desk, or off one: suspended or not.
+            for m in members {
+                self.configure(m);
+            }
+            self.az.window_outputs_dirty = true;
+            self.az.queue_redraw_all();
         } else {
-            self.apply_refocus(r);
+            // Onto a parked Desk, or off one: suspended or not.
+            for m in members {
+                self.configure(m);
+            }
+            self.az.window_outputs_dirty = true;
+            self.az.queue_redraw_all();
+            apply_refocus_from(self, prev, r);
         }
         self.emit_desks();
     }
@@ -418,8 +379,15 @@ impl Actions for State {
         self.stack_at(a, b, None)
     }
 
+    fn stack_after(&mut self, a: WinId, b: WinId) -> bool {
+        let at = self.lg.r().wm.group_of(a).and_then(|g| g.members.iter().position(|m| *m == a)).map(|i| i + 1);
+        self.stack_at(a, b, at)
+    }
+
     fn stack_at(&mut self, a: WinId, b: WinId, at: Option<usize>) -> bool {
         let l = self.lg.m();
+        let prev_focus = l.wm.focused();
+        let prev_desk = l.wm.current_desk();
         let before: Vec<(WinId, Rect)> =
             l.wm.group_members(b)
                 .iter()
@@ -450,7 +418,7 @@ impl Actions for State {
         }
         self.az.queue_redraw_rect(rect);
         self.az.window_outputs_dirty = true;
-        self.focus_window(Some(b));
+        focus_window_from(self, prev_focus, prev_desk, Some(b));
         true
     }
 
@@ -510,6 +478,10 @@ impl Actions for State {
 
     /// Shows one member of a group (clicking its tab).
     fn show_group_member(&mut self, id: WinId) {
+        if self.lg.r().wm.get(id).is_some_and(|w| w.hidden || w.minimised) {
+            self.activate_window(id);
+            return;
+        }
         let l = self.lg.m();
         l.wm.set_group_active(id);
         for m in l.wm.group_members(id) {
@@ -531,7 +503,7 @@ impl Actions for State {
     /// Stacks the focused window with the one behind it (⌃❖S).
     fn stack_with_behind(&mut self, id: WinId) {
         if let Some(behind) = self.lg.r().wm.window_behind(id) {
-            self.stack(behind, id);
+            self.stack_after(behind, id);
         }
     }
 
@@ -607,11 +579,83 @@ impl Actions for State {
     }
 }
 
+fn focus_window_from(st: &mut State, prev: Option<WinId>, prev_desk: DeskId, id: Option<WinId>) {
+    let l = st.lg.m();
+    l.wm.focus(id);
+    let now = l.wm.focused();
+    // A window on another display takes the focus there.
+    if l.wm.current_desk() != prev_desk {
+        current_desk_changed(st);
+    }
+    let l = st.lg.m();
+    if !l.auto_focusing && now.is_some() {
+        // An explicit user focus choice (including reselecting the
+        // already-focused window via click or IPC) must not be overridden
+        // later by an initially-unidentified window promoting on `AppIdChanged`.
+        for d in l.wins.values_mut() {
+            d.late_prompt_may_focus = false;
+        }
+    }
+    // Selecting a tab also changes the previous active member's IPC
+    // state, even when the previously focused window was outside it.
+    if let Some(id) = now {
+        for member in l.wm.group_members(id) {
+            l.window_changed(member);
+        }
+    }
+    if prev != now {
+        for (w, on) in [(prev, false), (now, true)] {
+            if let Some(w) = w {
+                if let Some(m) = st.az.windows.get(&w) {
+                    m.window.set_activated(on);
+                }
+                st.configure(w);
+                if st.lg.r().wm.contains(w) {
+                    st.lg.m().window_changed(w);
+                }
+                st.redraw_window(w);
+            }
+        }
+        st.az.ipc.emit(&Event::WindowFocused { id: now });
+        // Focus moving to another window closes the open menus.
+        let surface = now.and_then(|w| st.az.windows.get(&w)).map(|m| m.surface().clone());
+        if st.az.popup_grab.as_ref().is_some_and(|g| g.live() && surface.as_ref() != Some(&g.root)) {
+            st.dismiss_popup_grab();
+        }
+        // And takes the keys from a layer surface clicked earlier (the
+        // bar, the Deskbar): a window that opens or is switched to gets
+        // what's typed next.
+        if now.is_some() {
+            st.az.layer_focus = None;
+        }
+    }
+    if let Some(w) = now {
+        // Raising changes what overlaps what.
+        st.redraw_window(w);
+        st.az.window_outputs_dirty = true;
+    }
+    st.update_keyboard_focus();
+}
+
+fn apply_refocus_from(st: &mut State, prev: Option<WinId>, r: Refocus) {
+    if let Refocus::To(id) = r {
+        let prev_auto = st.lg.r().auto_focusing;
+        let prev_desk = st.lg.r().wm.current_desk();
+        st.lg.m().auto_focusing = true;
+        focus_window_from(st, prev, prev_desk, id);
+        st.lg.m().auto_focusing = prev_auto;
+    } else {
+        st.update_keyboard_focus();
+    }
+}
+
 fn after_app_change(st: &mut State, app_id: &str) {
     let l = st.lg.m();
     let ids: Vec<WinId> = l.wm.windows().filter(|w| w.app_id == app_id).map(|w| w.id).collect();
     for id in ids {
-        l.window_changed(id);
+        for m in l.wm.group_members(id) {
+            l.window_changed(m);
+        }
     }
     st.az.window_outputs_dirty = true;
     st.az.queue_redraw_all();
@@ -1135,18 +1179,22 @@ pub fn window_mapped(st: &mut State, id: WinId, info: &MapInfo) {
     if info.fullscreen {
         set_fullscreen_on(st, id, Some(true), info.fullscreen_output.clone(), true);
     }
-    // A new window of the focused app joins its group, when asked for: an
-    // ordinary, non-full-screen window on an ordinary, non-full-screen one
-    // (see `Model::tab_host`). Never auto-tab when focus protection refuses
-    // automatic focus transfer (e.g. while an auth-prompt family has focus).
+    // A new window of the focused app joins its group right beside the
+    // focused window, when asked for: an ordinary, non-full-screen window on
+    // an ordinary, non-full-screen one (see `Model::tab_host`). Never auto-tab
+    // when focus protection refuses automatic focus transfer (e.g. while an
+    // auth-prompt family has focus).
     if st.az.settings.windows.stack_new_windows_of_same_app
         && st.lg.r().wm.should_auto_focus(id)
         && let Some(host) = st.lg.r().wm.tab_host(id)
     {
         let prev = st.lg.r().auto_focusing;
         st.lg.m().auto_focusing = true;
-        st.stack(host, id);
+        st.stack_after(host, id);
         st.lg.m().auto_focusing = prev;
+        // `id` has never been drawn at its standalone `place_new_window` rect;
+        // suppress the tab slide so it doesn't fly across sibling tabs.
+        st.lg.m().anims.tabs.remove(&id);
     }
     st.az.window_outputs_dirty = true;
     if st.lg.r().wm.should_auto_focus(id) {
@@ -1261,7 +1309,12 @@ pub fn window_unmapped(st: &mut State, id: WinId) {
         st.az.queue_redraw_rect(r);
     }
     let l = st.lg.m();
+    let prev = l.wm.focused();
+    let siblings: Vec<WinId> = l.wm.group_members(id).into_iter().filter(|m| *m != id).collect();
     let r = l.wm.remove(id);
+    for m in siblings {
+        l.window_changed(m);
+    }
     l.dirty_windows.remove(&id);
     l.anims.tabs.remove(&id);
     l.wins.remove(&id);
@@ -1269,7 +1322,7 @@ pub fn window_unmapped(st: &mut State, id: WinId) {
     st.emit_desks();
     crate::input::window_gone(st, id);
     crate::overlays::window_gone(st.lg.m(), id);
-    st.apply_refocus(r);
+    apply_refocus_from(st, prev, r);
     st.az.window_outputs_dirty = true;
 }
 

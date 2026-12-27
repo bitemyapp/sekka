@@ -183,6 +183,96 @@ fn unstacking_one_of_two_tabs_announces_the_window_left_alone() {
 }
 
 #[test]
+fn stacking_onto_focused_window_deactivates_host_and_announces_focus() {
+    use aizome_ipc::Event;
+    let c = Compositor::start(opts(None));
+    let a = c.client(Spec::new("test.a", 0x2222cc));
+    let wa = c.wait_window("test.a");
+    let b = c.client(Spec::new("test.b", 0x22cc22));
+    let wb = c.wait_window("test.b");
+    c.ok(Request::Focus { id: wa.id });
+    a.wait_seen("a focused before stack", |s| s.keyboard_focus && s.activated);
+    let events = aizome_ipc::Client::connect_to(&c.ipc).unwrap().events().unwrap();
+    events.stream().set_read_timeout(Some(std::time::Duration::from_secs(2))).unwrap();
+    c.ok(Request::Stack { a: wa.id, b: wb.id });
+    c.wait_windows("b stacked and focused", |ws| {
+        ws.iter().any(|w| w.id == wb.id && w.group.is_some() && w.group_active && w.focused)
+    });
+    b.wait_seen("stacked window activated", |s| s.keyboard_focus && s.activated);
+    a.wait_seen("host window deactivated", |s| !s.activated && !s.keyboard_focus);
+    assert!(
+        events.map_while(Result::ok).any(|event| matches!(event, Event::WindowFocused { id } if id == Some(wb.id))),
+        "stacking onto a focused window must emit WindowFocused for the new active tab"
+    );
+}
+
+#[test]
+fn closing_background_tab_announces_group_dissolution() {
+    use aizome_ipc::Event;
+    let c = Compositor::start(opts(None));
+    let a = c.client(Spec::new("test.a", 0x2222cc));
+    let wa = c.wait_window("test.a");
+    let _b = c.client(Spec::new("test.b", 0x22cc22));
+    let wb = c.wait_window("test.b");
+    c.ok(Request::Stack { a: wa.id, b: wb.id });
+    let _cover = c.client(Spec::new("test.cover", 0xcc2222));
+    c.wait_window("test.cover");
+    let events = aizome_ipc::Client::connect_to(&c.ipc).unwrap().events().unwrap();
+    events.stream().set_read_timeout(Some(std::time::Duration::from_secs(2))).unwrap();
+    a.send(Cmd::Quit);
+    c.wait_windows("a closed", |ws| ws.iter().all(|w| w.id != wa.id));
+    assert!(
+        events.map_while(Result::ok).any(|event| {
+            matches!(event, Event::WindowChanged { window } if window.id == wb.id && window.group.is_none())
+        }),
+        "closing one of two tabs must announce that the survivor is no longer grouped"
+    );
+}
+
+#[test]
+fn hiding_and_minimising_update_activation_focus_events_and_mixed_groups() {
+    use aizome_ipc::{AppSel, Event};
+    let c = Compositor::start(opts(None));
+    let a = c.client(Spec::new("test.a", 0x2222cc));
+    let wa = c.wait_window("test.a");
+    let b = c.client(Spec::new("test.b", 0x22cc22));
+    let wb = c.wait_window("test.b");
+    c.ok(Request::Stack { a: wa.id, b: wb.id });
+    c.wait_windows("stacked on b", |ws| ws.iter().any(|w| w.id == wb.id && w.group_active && w.focused));
+    b.wait_seen("b active before hide", |s| s.keyboard_focus && s.activated);
+
+    // Hiding `test.b` in mixed-app group `[a, b]` must switch the group to `a`
+    // and deactivate `b` rather than vanishing `a`.
+    c.ok(Request::HideApp { app: AppSel { app_id: Some("test.b".into()), pid: None } });
+    c.wait_windows("a takes over active tab", |ws| {
+        ws.iter().any(|w| w.id == wa.id && w.group_active && w.focused && !w.hidden)
+            && ws.iter().any(|w| w.id == wb.id && w.hidden && !w.focused && !w.group_active)
+    });
+    a.wait_seen("a activated when sibling app hidden", |s| s.keyboard_focus && s.activated);
+    b.wait_seen("b deactivated when hidden", |s| !s.activated && !s.keyboard_focus);
+
+    // Unhiding `test.b` brings its tab back to the front and focuses it.
+    c.ok(Request::ShowApp { app: AppSel { app_id: Some("test.b".into()), pid: None } });
+    c.wait_windows("b shown again", |ws| ws.iter().any(|w| w.id == wb.id && !w.hidden && w.group_active && w.focused));
+    b.wait_seen("b reactivated on ShowApp", |s| s.keyboard_focus && s.activated);
+
+    // Minimising the last visible window must deactivate it and emit
+    // `WindowFocused { id: None }`.
+    b.send(Cmd::Quit);
+    c.wait_windows("only a remains", |ws| ws.len() == 1 && ws[0].id == wa.id && ws[0].focused);
+    a.wait_seen("a active before minimise", |s| s.keyboard_focus && s.activated);
+    let events = aizome_ipc::Client::connect_to(&c.ipc).unwrap().events().unwrap();
+    events.stream().set_read_timeout(Some(std::time::Duration::from_secs(2))).unwrap();
+    c.ok(Request::Minimise { id: Some(wa.id) });
+    c.wait_windows("a minimised", |ws| ws.len() == 1 && ws[0].minimised && !ws[0].focused);
+    a.wait_seen("a deactivated on minimise", |s| !s.activated && !s.keyboard_focus);
+    assert!(
+        events.map_while(Result::ok).any(|event| matches!(event, Event::WindowFocused { id: None })),
+        "minimising the last visible window must emit WindowFocused {{ id: None }}"
+    );
+}
+
+#[test]
 fn stacks_share_a_frame_and_switch() {
     let c = Compositor::start(opts(None));
     let _a = c.client(Spec::new("test.a", 0x2222cc).title("Alpha"));

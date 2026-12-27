@@ -504,7 +504,7 @@ impl Model {
             return None;
         }
         let focused = self.wins.get(&self.focused?)?;
-        if self.auth_prompt_root(focused.id).is_some() {
+        if !self.is_shown(focused.id) || self.auth_prompt_root(focused.id).is_some() {
             return None;
         }
         (focused.id != new.id && focused.app_id == new.app_id && focused.takes_auto_tabs()).then_some(focused.id)
@@ -764,6 +764,7 @@ impl Model {
                 w.hidden = true;
             }
         }
+        self.repair_hidden_groups();
         if self.focused.is_some_and(|f| !self.is_shown(f)) {
             self.focused = None;
             return Refocus::To(self.next_focus(None));
@@ -788,11 +789,39 @@ impl Model {
                 w.hidden = true;
             }
         }
+        self.repair_hidden_groups();
         if self.focused.is_some_and(|f| !self.is_shown(f)) {
             self.focused = None;
             return Refocus::To(self.next_focus(None));
         }
         Refocus::Same
+    }
+
+    /// If hiding windows left a group's active tab hidden while other members
+    /// are still visible, activate the nearest visible neighbour (left first,
+    /// then right) so hiding one app does not vanish other apps in its group.
+    fn repair_hidden_groups(&mut self) {
+        let gids: Vec<GroupId> = self.groups.keys().copied().collect();
+        for gid in gids {
+            let (active_hidden, members, pos) = {
+                let g = &self.groups[&gid];
+                let hidden = self.wins.get(&g.active).is_some_and(|w| w.hidden);
+                let pos = g.members.iter().position(|m| *m == g.active).unwrap_or(0);
+                (hidden, g.members.clone(), pos)
+            };
+            if !active_hidden {
+                continue;
+            }
+            let next = members[..pos]
+                .iter()
+                .rev()
+                .chain(members[pos + 1..].iter())
+                .copied()
+                .find(|w| self.wins.get(w).is_some_and(|w| !w.minimised && !w.hidden));
+            if let Some(next) = next {
+                self.groups.get_mut(&gid).unwrap().active = next;
+            }
+        }
     }
 
     /// Apps with windows, most recently used first, each with its windows
@@ -974,6 +1003,13 @@ impl Model {
         self.stack_at(a, b, None)
     }
 
+    /// Stacks `b` (and its group, if any) into `a`'s group immediately after
+    /// `a`'s tab, and shows `b`. Returns the members whose rect changed.
+    pub fn stack_after(&mut self, a: WinId, b: WinId) -> Option<Vec<WinId>> {
+        let at = self.group_of(a).and_then(|g| g.members.iter().position(|m| *m == a)).map(|i| i + 1);
+        self.stack_at(a, b, at)
+    }
+
     /// Stacks `b` (and its group) into `a`'s group before the `at`th of
     /// `a`'s tabs (after them all when `None` or past the end), and shows
     /// `b`. Returns the members whose rect changed.
@@ -999,9 +1035,9 @@ impl Model {
                 g
             }
         };
-        let (rect, desk, sticky, placement, restore, offset, frame, home) = {
+        let (rect, desk, sticky, placement, restore, offset, frame, home, float) = {
             let w = &self.wins[&a];
-            (w.rect, w.desk, w.sticky, w.placement, w.restore, w.tab_offset, w.frame, w.home)
+            (w.rect, w.desk, w.sticky, w.placement, w.restore, w.tab_offset, w.frame, w.home, w.float)
         };
         for m in &incoming {
             let w = self.wins.get_mut(m).unwrap();
@@ -1015,6 +1051,7 @@ impl Model {
             w.minimised = false;
             w.frame = frame;
             w.home = home;
+            w.float = float;
         }
         let g = self.groups.get_mut(&gid).unwrap();
         let at = at.unwrap_or(g.members.len()).min(g.members.len());
@@ -1050,18 +1087,29 @@ impl Model {
         self.generation += 1;
         let Some(gid) = self.wins.get(&id).and_then(|w| w.group) else { return };
         self.wins.get_mut(&id).unwrap().group = None;
-        let Some(g) = self.groups.get_mut(&gid) else { return };
-        let pos = g.members.iter().position(|m| *m == id);
-        g.members.retain(|m| *m != id);
-        if g.active == id && !g.members.is_empty() {
-            // The neighbour tab shows: the one to the left, or the first.
-            let i = pos.unwrap_or(0).saturating_sub(1).min(g.members.len() - 1);
-            g.active = g.members[i];
+        let (pos, members, was_active) = {
+            let Some(g) = self.groups.get_mut(&gid) else { return };
+            let pos = g.members.iter().position(|m| *m == id).unwrap_or(0);
+            g.members.retain(|m| *m != id);
+            (pos, g.members.clone(), g.active == id)
+        };
+        if was_active && !members.is_empty() {
+            // The nearest visible neighbour shows: left first, then right,
+            // falling back to the left neighbour (or first) if every survivor
+            // is hidden or minimised.
+            let split = pos.min(members.len());
+            let pick = members[..split]
+                .iter()
+                .rev()
+                .chain(members[split..].iter())
+                .copied()
+                .find(|w| self.wins.get(w).is_some_and(|w| !w.minimised && !w.hidden))
+                .unwrap_or(members[pos.saturating_sub(1).min(members.len() - 1)]);
+            self.groups.get_mut(&gid).unwrap().active = pick;
         }
-        if g.members.len() <= 1 {
-            let rest = g.members.clone();
+        if members.len() <= 1 {
             self.groups.remove(&gid);
-            for m in rest {
+            for m in members {
                 if let Some(w) = self.wins.get_mut(&m) {
                     w.group = None;
                 }
