@@ -358,9 +358,13 @@ impl LoginSession {
     fn set_idle_hint(&self, idle: bool) {
         self.log.lock().unwrap().calls.push(format!("SetIdleHint({idle})"));
     }
-    /// As the kernel would: the new level shows in sysfs.
+    /// As the kernel would: the level set shows in `brightness`. What the
+    /// hardware reports needn't match it: here a third, as under a
+    /// firmware brightness curve.
     fn set_brightness(&self, subsystem: String, name: String, level: u32) {
-        let _ = std::fs::write(self.sysfs.join(&name).join("actual_brightness"), format!("{level}\n"));
+        let dir = self.sysfs.join(&name);
+        let _ = std::fs::write(dir.join("brightness"), format!("{level}\n"));
+        let _ = std::fs::write(dir.join("actual_brightness"), format!("{}\n", level / 3));
         self.log.lock().unwrap().brightness.push((subsystem, name, level));
     }
 }
@@ -454,7 +458,8 @@ fn backlight_steps_through_logind() {
     let dir = root.join("intel_backlight");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("max_brightness"), "496\n").unwrap();
-    std::fs::write(dir.join("actual_brightness"), "248\n").unwrap();
+    std::fs::write(dir.join("brightness"), "248\n").unwrap();
+    std::fs::write(dir.join("actual_brightness"), "82\n").unwrap();
     std::fs::write(dir.join("type"), "raw\n").unwrap();
     let (_fake, log) = serve_logind(&bus, root.clone());
     let backlight = Backlight::with(
@@ -464,11 +469,11 @@ fn backlight_steps_through_logind() {
         Wake::none(),
     );
     assert!(backlight.available());
-    let level = backlight.step(0.05).wait().unwrap();
-    assert!((level - 0.55).abs() < 0.005, "{level}");
-    assert_eq!(log.lock().unwrap().brightness, [("backlight".to_owned(), "intel_backlight".to_owned(), 273)]);
+    let level = backlight.step(16, true).wait().unwrap();
+    assert!((level - 0.5625).abs() < 0.0005, "{level}");
+    assert_eq!(log.lock().unwrap().brightness, [("backlight".to_owned(), "intel_backlight".to_owned(), 279)]);
     // The watcher sees the level the kernel now reports.
-    assert!(eventually(|| backlight.snapshot().devices[0].brightness == 273));
+    assert!(eventually(|| backlight.snapshot().devices[0].brightness == 279));
     backlight.set_fraction("intel_backlight", 0.0).wait().unwrap();
     assert_eq!(log.lock().unwrap().brightness.last().unwrap().2, 0);
     assert!(backlight.set_brightness("nonexistent", 3).wait().is_err());
@@ -483,7 +488,8 @@ fn failed_backlight_apply_reconciles_model_from_sysfs() {
     let dir = root.join("intel_backlight");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("max_brightness"), "496\n").unwrap();
-    std::fs::write(dir.join("actual_brightness"), "248\n").unwrap();
+    std::fs::write(dir.join("brightness"), "248\n").unwrap();
+    std::fs::write(dir.join("actual_brightness"), "82\n").unwrap();
     std::fs::write(dir.join("type"), "raw\n").unwrap();
     // No logind service on `bus`, so `SetBrightness` fails after the optimistic update.
     let backlight = Backlight::with(
@@ -492,7 +498,7 @@ fn failed_backlight_apply_reconciles_model_from_sysfs() {
         Some("/org/freedesktop/login1/session/_37".into()),
         Wake::none(),
     );
-    assert!(backlight.step(0.05).wait().is_err());
+    assert!(backlight.step(16, true).wait().is_err());
     assert_eq!(backlight.snapshot().devices[0].brightness, 248);
     drop(backlight);
     std::fs::remove_dir_all(&root).unwrap();
