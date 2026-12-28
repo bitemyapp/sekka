@@ -1,6 +1,7 @@
 //! Where frames go: offscreen (headless), a window in another session
 //! (winit), or the displays themselves (udev: DRM/KMS with libseat).
 
+mod gles;
 pub mod headless;
 pub mod udev;
 pub mod winit;

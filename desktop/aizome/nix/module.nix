@@ -16,6 +16,15 @@
 }:
 let
   cfg = config.programs.aizome;
+  # This private driver setting is only known on these releases. Leave
+  # other versions alone even when the option stays on across upgrades.
+  nvidiaMemoryWorkaround =
+    cfg.nvidiaMemoryWorkaround
+    && config.hardware.nvidia.enabled
+    && builtins.elem config.hardware.nvidia.package.version [
+      "615.78.08"
+      "620.85.02"
+    ];
   system = pkgs.stdenv.hostPlatform.system;
   archivo = pkgs.callPackage ./fonts.nix { };
   # The login entry runs the session from the system profile rather than a
@@ -302,6 +311,18 @@ in
 
   options.programs.aizome = {
     enable = lib.mkEnableOption "the Aizome desktop session";
+    nvidiaMemoryWorkaround = lib.mkOption {
+      type = lib.types.bool;
+      default = false;
+      description = ''
+        Disable NVIDIA's GPU timing history for Aizome's compositor and its
+        Xwayland server on drivers 615.78.08 and 620.85.02. On these drivers
+        memory grows with each frame. The driver setting is undocumented
+        and its effect on power management is unknown. Black frames have
+        been reported in a shared-context workload with thread teardown.
+        See Aizome's performance notes before enabling it.
+      '';
+    };
     package = lib.mkOption {
       type = lib.types.package;
       default = self.packages.${system}.aizome;
@@ -943,6 +964,24 @@ in
     };
 
     environment.etc = {
+      # Match the compositor executable only. Never export the driver key
+      # to the session. The compositor handles its own Xwayland separately
+      # so other desktops' X servers are unaffected (session.rs).
+      "nvidia/nvidia-application-profiles-rc.d/90-aizome-nvidia-memory" =
+        lib.mkIf nvidiaMemoryWorkaround
+          {
+            text = builtins.toJSON {
+              rules = [
+                {
+                  pattern = "aizome";
+                  profile = [
+                    "GL4718a5"
+                    0
+                  ];
+                }
+              ];
+            };
+          };
       "xdg/aizome/environment".text = lib.concatStrings (
         lib.mapAttrsToList (name: value: "${name}=${value}\n") (
           # An empty variant/options value must clear inherited XKB values.

@@ -458,6 +458,82 @@ previous one's scan-out rather than being dropped, and the CPU cost per
 frame is the same as above (DrmCompositor also puts suitable buffers on
 planes for direct scan-out, which only lowers it).
 
+### NVIDIA memory growth
+
+On 27 December 2026, after 8½ days on an RTX 5090 (620.85.02), a single
+anonymous mapping held 2.40 GiB of the compositor's 2.47 GiB of resident
+anonymous memory. Xwayland had another 1.52 GiB in a similar mapping.
+Count the two processes separately when looking at `aizome.service`.
+
+At 240 Hz, 10,795 rendered frames in 45 seconds added 464 KiB to the
+compositor mapping (44 bytes/frame). All 116 faults in its newly resident
+pages were at `libnvidia-eglcore.so.620.85.02+0xa03be3`. The stacks led
+through Smithay's `TextureSync::update_read` (99) or `EGLFence::create`
+(17). A separate 20-second Xwayland sample added 160 KiB at the same
+instruction. To repeat, compare `aizomectl stats` and per-mapping RSS in
+`/proc/PID/smaps` at both ends of a sample. Record user page faults with
+`perf record -e page-faults:u -d --call-graph dwarf,8192 -p PID -- sleep 45`
+and filter `perf script` by the fault address in the growing mapping.
+
+That pattern fits [NVIDIA's retained GPU timing intervals](https://forums.developer.nvidia.com/t/nvidia-615-78-08-growing-autofl-interval-accumulator-in-long-lived-egl-state/387504).
+Deleting a sync object or waiting for the work to complete can still leave
+a timing record behind. More texture reads mean more fences and more records.
+The [udev and headless renderer](../crates/aizome-comp-core/src/backend/gles.rs)
+now omits Smithay's optional texture fences on private NVIDIA contexts.
+GL orders uploads and reads in one context. Never share these contexts.
+Native frame completion, capture and cross-GPU synchronization stay in
+place. Frame submissions still grow the history. Releasing and rebinding
+EGL thread state took 36–43 ms per reset in a separate probe, far over budget.
+
+#### Isolated measurements
+
+Release builds from `41745146` and this change, RTX PRO 6000 Blackwell
+Max-Q, 615.78.08. The [GPU test](../crates/aizome-comp-core/src/backend/gles_memory.rs)
+draws eight persistent textures to a 64 × 64 renderbuffer, waits for each
+frame, samples pixels and exports native fences. It reads anonymous memory
+from `smaps_rollup` every 32,768 frames after a 65,536-frame warm-up.
+
+| Renderer | Measured frames | Growth | Bytes/frame |
+|---|---:|---:|---:|
+| Unchanged, first failing batch | 32,768 | 4,196 KiB | 131.1 |
+| Private context without texture fences | 262,144 | 4,092 KiB | 16.0 |
+| Same, with the opt-in profile | 262,144 | 0 KiB | 0.0 |
+
+The profile run used the test binary named `aizome` and the generated
+rule under a private `/etc`. A separate X11 client repeatedly filled a
+128 × 128 pixmap and checked a pixel with `XGetImage`. Over the last
+98,304 iterations Xwayland grew 1,536 KiB by default and 0 KiB with
+the option. All pixels matched. In three interleaved headless runs per
+configuration (`frame_bench`, 3840 × 2160 at 2×, ten windows, one moving)
+the median of CPU p50s was 0.705, 0.611 and 0.598 ms respectively.
+These runs don't measure input latency, physical scan-out or long-term
+power and pacing effects on the live system.
+
+From the repository root, use an NVIDIA render node on a test machine.
+Run the test alone. For the stricter diagnostic (1 MiB instead of 6 MiB
+growth allowed), prefix only the test command with `__GL_4718a5=0`.
+
+```sh
+nix develop .#aizome
+cd desktop/aizome
+AIZOME_RENDER_NODE=/dev/dri/renderD128 cargo test --locked --release \
+  -p aizome-comp-core --lib nvidia_frame_memory -- --ignored --nocapture --test-threads=1
+```
+
+#### Experimental driver option
+
+`programs.aizome.nvidiaMemoryWorkaround = true;` opts in on 615.78.08
+and 620.85.02 only. It installs an [application profile](https://download.nvidia.com/XFree86/Linux-x86_64/580.95.05/README/profiles.html)
+for the `aizome` executable. Aizome also sets the equivalent environment
+variable on its own Xwayland supervisor and server. Keep the key out of
+the desktop environment and games. The setting is **undocumented and off
+by default**. The linked driver investigation reports black frames in a
+shared-context test that released EGL thread state with work in flight.
+Only 615.78.08 was exercised with the workaround here. To revert, remove
+the option. Both the core change and profile changes take effect in a
+new session after deploying the configuration. A logic reload leaves the
+existing driver state intact.
+
 ## Tokei (Clock)
 
 A clock's tick is the typical interaction: once a second the program

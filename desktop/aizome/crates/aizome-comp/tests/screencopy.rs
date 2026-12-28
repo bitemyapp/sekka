@@ -5,6 +5,8 @@
 //! GLES on a render node, the linux-dmabuf buffers that keep a screencast
 //! on the GPU.
 
+#[path = "common/capture.rs"]
+mod capture;
 mod common;
 
 use std::io::Write;
@@ -12,6 +14,7 @@ use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::time::{Duration, Instant};
 
+use capture::{GpuCapture, render_node};
 use common::*;
 use wayland_client::globals::{GlobalListContents, registry_queue_init};
 use wayland_client::protocol::{wl_buffer, wl_output, wl_registry, wl_shm, wl_shm_pool};
@@ -238,11 +241,7 @@ fn copies_with_damage_wait_for_a_change() {
 /// offered, rendered into on the GPU, and upright.
 #[test]
 fn dmabuf_copies_under_gles() {
-    use aizome_comp_core::smithay::reexports::gbm;
-    let Some(node) = std::fs::read_dir("/dev/dri")
-        .ok()
-        .and_then(|d| d.flatten().map(|e| e.path()).filter(|p| p.to_string_lossy().contains("renderD")).min())
-    else {
+    let Some(node) = render_node() else {
         eprintln!("no render node: skipping");
         return;
     };
@@ -256,39 +255,16 @@ fn dmabuf_copies_under_gles() {
     let frame = copier.frame(None);
     let (fourcc, w, h) = copier.heard.dmabuf.expect("a dmabuf offer under GLES");
     assert_eq!((w, h), (1280, 800));
-    let file = std::fs::OpenOptions::new().read(true).write(true).open(&node).unwrap();
-    let device = gbm::Device::new(file).unwrap();
-    let format = gbm::Format::try_from(fourcc).unwrap();
-    let bo = device
-        .create_buffer_object::<()>(w, h, format, gbm::BufferObjectFlags::RENDERING | gbm::BufferObjectFlags::LINEAR)
-        .unwrap();
+    let mut capture = GpuCapture::new(&node, fourcc, (w, h), None);
     let params = copier.dmabuf.as_ref().expect("linux-dmabuf").create_params(&copier.qh, ());
-    let modifier: u64 = bo.modifier().into();
-    params.add(
-        bo.fd_for_plane(0).unwrap().as_fd(),
-        0,
-        bo.offset(0),
-        bo.stride_for_plane(0),
-        (modifier >> 32) as u32,
-        modifier as u32,
-    );
+    capture.add_planes(&params);
     let buffer =
         params.create_immed(w as i32, h as i32, fourcc, zwp_linux_buffer_params_v1::Flags::empty(), &copier.qh, ());
     frame.copy(&buffer);
     assert!(copier.wait(Duration::from_secs(5), |h| h.ready || h.failed));
     assert!(!copier.heard.failed, "the dmabuf copy failed:\n{}", c.log_text());
-    let (at, below) = bo
-        .map(0, 0, w, h, |m| {
-            let s = m.stride();
-            let px = |x: i32, y: i32| {
-                let i = (y as u32 * s + x as u32 * 4) as usize;
-                let b = m.buffer();
-                [b[i + 2], b[i + 1], b[i]]
-            };
-            // Inside the window, and below it (upright: not mirrored).
-            (px(x, y), px(x, y + 150))
-        })
-        .unwrap();
+    // Inside the window, and below it (upright: not mirrored).
+    let (at, below) = (capture.pixel(x, y), capture.pixel(x, y + 150));
     assert!(near(at, rgb(BLUE)), "the window in the dmabuf: {at:?}");
     assert!(!near(below, rgb(BLUE)), "below the window: {below:?}");
 }

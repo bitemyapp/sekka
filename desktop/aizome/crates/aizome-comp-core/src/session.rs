@@ -572,9 +572,29 @@ impl State {
     }
 }
 
+// The module installs this profile only for an explicit opt-in on the
+// affected drivers. Its rule matches just 'aizome'. Matching 'Xwayland'
+// there would also change servers belonging to other desktops.
+const NVIDIA_PROFILE: &str = "/etc/nvidia/nvidia-application-profiles-rc.d/90-aizome-nvidia-memory";
+const NVIDIA_HISTORY: &str = "__GL_4718a5";
+
+fn configure_xwayland(cmd: &mut Command, name: &str, opted_in: bool, override_set: bool) {
+    if name == "xwayland-satellite" && opted_in && !override_set {
+        // Only the satellite and its X server. The shell, X11 clients and
+        // the user manager get the ordinary session environment.
+        cmd.env(NVIDIA_HISTORY, "0");
+    }
+}
+
 fn start_child(s: &mut Supervised, env: &[(String, String)]) {
     let mut cmd = Command::new(&s.argv[0]);
     cmd.args(&s.argv[1..]).stdin(Stdio::null()).envs(env.iter().cloned()).current_dir(aizome_config::home_dir());
+    configure_xwayland(
+        &mut cmd,
+        &s.name,
+        Path::new(NVIDIA_PROFILE).is_file(),
+        std::env::var_os(NVIDIA_HISTORY).is_some(),
+    );
     match cmd.spawn() {
         Ok(child) => {
             info!(pid = child.id(), "started {}", s.name);
@@ -673,6 +693,19 @@ mod tests {
     use std::collections::BTreeSet;
 
     use super::*;
+
+    #[test]
+    fn only_the_opted_in_x_server_gets_the_driver_override() {
+        let sets_key = |name, opted_in, override_set| {
+            let mut cmd = Command::new(name);
+            configure_xwayland(&mut cmd, name, opted_in, override_set);
+            cmd.get_envs().any(|(k, v)| k == NVIDIA_HISTORY && v == Some("0".as_ref()))
+        };
+        assert!(sets_key("xwayland-satellite", true, false));
+        assert!(!sets_key("xwayland-satellite", false, false));
+        assert!(!sets_key("xwayland-satellite", true, true));
+        assert!(!sets_key("aizome-shell", true, false));
+    }
 
     #[test]
     fn only_udev_without_no_session_owns_the_login_session() {
