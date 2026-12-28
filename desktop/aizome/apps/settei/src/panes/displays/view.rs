@@ -154,6 +154,9 @@ fn describe(d: &Display) -> String {
             model::size_label(s.mode.width, s.mode.height),
             model::refresh_label(s.mode.refresh)
         ));
+        if s.hdr {
+            parts.push("HDR".into());
+        }
     } else {
         parts.push("off".into());
     }
@@ -314,6 +317,39 @@ fn display_sections(p: &Displays, vcx: &ViewCx, d: &Display) -> Vec<Element<Msg>
         )
         .entry("rotation"),
     );
+    if d.hdr_supported {
+        let n = name.clone();
+        let help = match d.max_luminance {
+            Some(peak) => format!("Wider colours and brighter highlights (up to {peak} cd/m²)."),
+            None => "Wider colours and brighter highlights.".to_owned(),
+        };
+        picture.push(
+            form::row("High Dynamic Range", toggle(s.hdr).on_toggle(move |on| Msg::Hdr(n.clone(), on)))
+                .help(help)
+                .entry("hdr"),
+        );
+        if s.hdr {
+            let n = name.clone();
+            let min = aizome_config::compositor::MIN_SDR_BRIGHTNESS;
+            let max = model::sdr_brightness_max(d);
+            let cur = s.sdr_brightness.clamp(min, max);
+            picture.push(
+                form::row(
+                    "SDR content brightness",
+                    row![
+                        slider(cur as f64, ValueRange::new(min as f64, max as f64).unwrap())
+                            .step(PositiveStep::new(5.0).unwrap())
+                            .on_change(move |v| Msg::SdrBrightness(n.clone(), v.round() as u32))
+                            .width(180.0),
+                        text(format!("{cur} cd/m²")).mono().size(11.0).role(Role::Text2)
+                    ]
+                    .spacing(8.0),
+                )
+                .help("Brightness of ordinary desktop windows while HDR is on.")
+                .entry("sdr-brightness"),
+            );
+        }
+    }
     out.push(vcx.section("", picture));
     out
 }

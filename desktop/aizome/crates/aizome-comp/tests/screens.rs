@@ -46,6 +46,8 @@ fn config(name: &str, enabled: bool) -> Request {
         position: None,
         transform: None,
         enabled: Some(enabled),
+        hdr: None,
+        sdr_brightness: None,
     }
 }
 

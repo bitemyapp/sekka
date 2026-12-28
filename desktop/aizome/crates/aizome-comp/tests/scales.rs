@@ -78,6 +78,8 @@ fn set_scale(c: &Compositor, scale: f64) {
         position: None,
         transform: None,
         enabled: None,
+        hdr: None,
+        sdr_brightness: None,
     });
     assert!(!matches!(r, Response::Error { .. }), "{r:?}");
 }

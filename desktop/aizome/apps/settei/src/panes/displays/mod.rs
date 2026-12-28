@@ -79,6 +79,8 @@ pub enum Msg {
     Refresh(String, i32),
     Scale(String, f64),
     Rotation(String, usize),
+    Hdr(String, bool),
+    SdrBrightness(String, u32),
     ShowAll(bool),
     Fractional(bool),
     Brightness(f32),
@@ -313,6 +315,9 @@ impl Displays {
                 if s.transform != now.transform {
                     out.push(format!("{}'s rotation", d.title()));
                 }
+                if s.hdr != now.hdr {
+                    out.push(format!("{}'s HDR", d.title()));
+                }
             }
         }
         out
@@ -400,7 +405,20 @@ impl Pane for Displays {
     }
 
     fn keywords(&self) -> &'static [&'static str] {
-        &["monitor", "screen", "resolution", "scale", "hidpi", "arrangement", "rotate", "mirror", "refresh rate", "hz"]
+        &[
+            "monitor",
+            "screen",
+            "resolution",
+            "scale",
+            "hidpi",
+            "arrangement",
+            "rotate",
+            "mirror",
+            "refresh rate",
+            "hz",
+            "hdr",
+            "high dynamic range",
+        ]
     }
 
     fn entries(&self) -> Vec<SettingEntry> {
@@ -431,6 +449,20 @@ impl Pane for Displays {
                 "landscape",
                 "flip",
                 "orientation",
+            ]),
+            SettingEntry::new("hdr", "High Dynamic Range").keywords(&[
+                "hdr",
+                "dynamic range",
+                "wide colour",
+                "wide color",
+                "10-bit",
+                "pq",
+            ]),
+            SettingEntry::new("sdr-brightness", "SDR content brightness").keywords(&[
+                "sdr",
+                "white level",
+                "nits",
+                "hdr brightness",
             ]),
             SettingEntry::new("brightness", "Brightness").keywords(&["backlight", "dim"]),
             SettingEntry::new("night-light", "Night Light").keywords(&[
@@ -537,6 +569,8 @@ impl Pane for Displays {
                 let t = model::ROTATIONS.get(i).map(|r| r.0).unwrap_or_default();
                 self.edit(cx, &name, true, move |s| s.transform = t);
             }
+            Msg::Hdr(name, on) => self.edit(cx, &name, true, move |s| s.hdr = on),
+            Msg::SdrBrightness(name, nits) => self.edit(cx, &name, false, move |s| s.sdr_brightness = nits),
             Msg::ShowAll(on) => self.show_all = on,
             Msg::Fractional(on) => self.fractional = on,
             Msg::Brightness(level) => self.set_brightness(level, cx),
@@ -745,6 +779,31 @@ mod tests {
         h.program().shared.flush();
         let saved = std::fs::read_to_string(&path).unwrap();
         assert!(saved.contains("[night_light]") && saved.contains("enabled = true"), "{saved}");
+    }
+
+    #[test]
+    fn hdr_toggle_shows_only_on_capable_display_and_asks_to_keep() {
+        let (mut h, path) = open("hdr");
+        let w = h.window();
+        // Built-in sample panel (eDP-1) is selected first and is SDR-only.
+        assert!(h.find_id(w, "entry:displays.hdr").is_none());
+        // Selecting the HDR-capable external display (DP-2) reveals the HDR switch.
+        h.send(AppMsg::Pane("displays", Arc::new(Msg::Select("DP-2".into()))));
+        assert!(h.find_id(w, "entry:displays.hdr").is_some());
+        assert!(h.find_id(w, "entry:displays.sdr-brightness").is_none());
+        // Enabling HDR opens the keep-or-revert confirmation sheet.
+        h.send(AppMsg::Pane("displays", Arc::new(Msg::Hdr("DP-2".into(), true))));
+        for _ in 0..100 {
+            if h.texts(w).iter().any(|t| t == "Keep these display settings?") {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            h.advance(std::time::Duration::from_millis(10));
+        }
+        assert!(h.texts(w).iter().any(|t| t == "Keep these display settings?"));
+        h.send(AppMsg::Pane("displays", Arc::new(Msg::Keep)));
+        assert!(h.find_id(w, "entry:displays.sdr-brightness").is_some());
+        let _ = path;
     }
 }
 
