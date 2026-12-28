@@ -73,6 +73,10 @@ pub struct BlurElement {
     pub recompute: bool,
     /// The GPU that draws, with several (its texture of the surface).
     pub render_node: Option<DrmNode>,
+    /// True when compositing inside an HDR `GL_RGBA16F` linear framebuffer,
+    /// so the Kawase blur chain allocates `GL_RGBA16F` textures instead of
+    /// clamping highlights to `[0, 1]`.
+    pub hdr: bool,
 }
 
 impl BlurElement {
@@ -127,6 +131,7 @@ impl BlurElement {
             mask_offset,
             recompute,
             render_node: None,
+            hdr: false,
         })
     }
 
@@ -296,7 +301,11 @@ struct Seen {
 /// ten windows up. This looks only at what's under the blur.)
 pub fn prepare<R>(probe: &mut Probe, output: &Output, elements: &mut [OutputElement<R>], render_node: Option<DrmNode>)
 where
-    R: Renderer + smithay::backend::renderer::ImportAll + smithay::backend::renderer::ImportMem + BlurRenderer,
+    R: Renderer
+        + smithay::backend::renderer::ImportAll
+        + smithay::backend::renderer::ImportMem
+        + BlurRenderer
+        + crate::color::pipeline::ColorRenderer,
     R::TextureId: Clone + Send + 'static,
 {
     if !elements.iter().any(|e| matches!(e, OutputElement::Blur(_))) {
@@ -390,6 +399,7 @@ struct Program {
 /// framebuffer; the blur ends up in the first.
 struct Chain {
     size: Size<i32, Physical>,
+    hdr: bool,
     levels: Vec<(ffi::types::GLuint, ffi::types::GLuint, i32, i32)>,
     /// The region the blur in it was taken from (none until it has one).
     region: Option<Rectangle<i32, Physical>>,
@@ -408,7 +418,11 @@ void main() {
 "#;
 
 const DOWN: &str = r#"#version 100
+#ifdef GL_FRAGMENT_PRECISION_HIGH
+precision highp float;
+#else
 precision mediump float;
+#endif
 uniform sampler2D tex;
 uniform vec2 halfpixel;
 varying vec2 uv;
@@ -423,7 +437,11 @@ void main() {
 "#;
 
 const UP: &str = r#"#version 100
+#ifdef GL_FRAGMENT_PRECISION_HIGH
+precision highp float;
+#else
 precision mediump float;
+#endif
 uniform sampler2D tex;
 uniform vec2 halfpixel;
 varying vec2 uv;
@@ -457,7 +475,11 @@ void main() {
 "#;
 
 const SHOW: &str = r#"#version 100
+#ifdef GL_FRAGMENT_PRECISION_HIGH
+precision highp float;
+#else
 precision mediump float;
+#endif
 uniform sampler2D tex;
 uniform sampler2D mask;
 varying vec2 uv;
@@ -527,9 +549,11 @@ unsafe fn compile(gl: &ffi::Gles2, vertex: &str, fragment: &str) -> Option<Progr
 }
 
 impl Chain {
-    unsafe fn new(gl: &ffi::Gles2, size: Size<i32, Physical>, surface: &WlSurface) -> Chain {
+    unsafe fn new(gl: &ffi::Gles2, size: Size<i32, Physical>, hdr: bool, surface: &WlSurface) -> Option<Chain> {
         let mut levels = Vec::new();
         let (mut w, mut h) = (size.w, size.h);
+        let (internal, ty) =
+            if hdr { (ffi::RGBA16F as i32, ffi::HALF_FLOAT) } else { (ffi::RGBA as i32, ffi::UNSIGNED_BYTE) };
         for _ in 0..3 {
             w = (w / 2).max(1);
             h = (h / 2).max(1);
@@ -537,17 +561,7 @@ impl Chain {
                 let mut tex = 0;
                 gl.GenTextures(1, &mut tex);
                 gl.BindTexture(ffi::TEXTURE_2D, tex);
-                gl.TexImage2D(
-                    ffi::TEXTURE_2D,
-                    0,
-                    ffi::RGBA as i32,
-                    w,
-                    h,
-                    0,
-                    ffi::RGBA,
-                    ffi::UNSIGNED_BYTE,
-                    std::ptr::null(),
-                );
+                gl.TexImage2D(ffi::TEXTURE_2D, 0, internal, w, h, 0, ffi::RGBA, ty, std::ptr::null());
                 gl.TexParameteri(ffi::TEXTURE_2D, ffi::TEXTURE_MIN_FILTER, ffi::LINEAR as i32);
                 gl.TexParameteri(ffi::TEXTURE_2D, ffi::TEXTURE_MAG_FILTER, ffi::LINEAR as i32);
                 gl.TexParameteri(ffi::TEXTURE_2D, ffi::TEXTURE_WRAP_S, ffi::CLAMP_TO_EDGE as i32);
@@ -556,10 +570,16 @@ impl Chain {
                 gl.GenFramebuffers(1, &mut fbo);
                 gl.BindFramebuffer(ffi::FRAMEBUFFER, fbo);
                 gl.FramebufferTexture2D(ffi::FRAMEBUFFER, ffi::COLOR_ATTACHMENT0, ffi::TEXTURE_2D, tex, 0);
+                let complete = gl.CheckFramebufferStatus(ffi::FRAMEBUFFER) == ffi::FRAMEBUFFER_COMPLETE;
                 levels.push((tex, fbo, w, h));
+                if !complete {
+                    let c = Chain { size, hdr, levels, region: None, used: 0, surface: surface.downgrade() };
+                    c.delete(gl);
+                    return None;
+                }
             }
         }
-        Chain { size, levels, region: None, used: 0, surface: surface.downgrade() }
+        Some(Chain { size, hdr, levels, region: None, used: 0, surface: surface.downgrade() })
     }
 
     unsafe fn delete(&self, gl: &ffi::Gles2) {
@@ -697,12 +717,15 @@ fn draw_gles(
                 c.delete(gl);
             }
         }
-        if st.blurs.get(&key).is_some_and(|c| c.size != region.size) {
+        if st.blurs.get(&key).is_some_and(|c| c.size != region.size || c.hdr != blur.hdr) {
             let c = st.blurs.remove(&key).unwrap();
             c.delete(gl);
         }
         if !st.blurs.contains_key(&key) {
-            let c = Chain::new(gl, region.size, &blur.surface);
+            let Some(c) = Chain::new(gl, region.size, blur.hdr, &blur.surface) else {
+                restore(gl, &saved);
+                return;
+            };
             st.blurs.insert(key.clone(), c);
         }
         let Gl { programs, blurs, .. } = &mut *st;
