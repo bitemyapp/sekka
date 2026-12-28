@@ -72,6 +72,7 @@ use crate::backend::Backend;
 use crate::cursor::CursorTheme;
 use crate::ipc::IpcServer;
 use crate::logic::LogicHost;
+use crate::protocols::color_management::ColorManagementState;
 use crate::protocols::foreign_toplevel::ForeignToplevelManagerState;
 use crate::protocols::output_management::OutputManagementState;
 use crate::protocols::screencopy::ScreencopyManagerState;
@@ -197,6 +198,8 @@ pub struct OutputState {
     pub gamma: bool,
     /// A wlr-gamma-control client holds its ramps.
     pub gamma_client: bool,
+    /// Colour capabilities and live HDR state.
+    pub color: crate::color::OutputColorState,
     /// Last Deskbar geometry reported to the layout policy. Surface buffers
     /// have already changed by the time commit_layer runs, so reading the
     /// layer map there cannot recover the previous bounding box.
@@ -222,6 +225,7 @@ impl OutputState {
             refresh,
             gamma: false,
             gamma_client: false,
+            color: crate::color::OutputColorState::default(),
             deskbar_geometry: None,
         }
     }
@@ -306,6 +310,7 @@ pub struct Aizome {
     pub foreign_toplevel_mgmt: ForeignToplevelManagerState,
     pub screencopy: ScreencopyManagerState,
     pub output_management: OutputManagementState,
+    pub color_management: ColorManagementState,
 
     pub seat: Seat<State>,
     pub popups: PopupManager,
@@ -505,6 +510,8 @@ impl State {
         let screencopy = ScreencopyManagerState::new(&dh, client_is_privileged);
         crate::protocols::gamma_control::create_global(&dh, client_is_privileged);
         let output_management = OutputManagementState::new(&dh, client_is_privileged);
+        let color_management = ColorManagementState::new(&dh);
+        crate::protocols::color_representation::create_global(&dh);
 
         let mut seat = seat_state.new_wl_seat(&dh, backend.seat_name());
         seat.add_pointer();
@@ -587,6 +594,7 @@ impl State {
             foreign_toplevel_mgmt,
             screencopy,
             output_management,
+            color_management,
             seat,
             popups: PopupManager::default(),
             outputs: Vec::new(),
@@ -1091,6 +1099,7 @@ impl Aizome {
         for id in ids {
             self.refresh_mapped_window_outputs(id);
         }
+        crate::protocols::color_management::refresh_surface_feedbacks(self);
     }
 
     /// The palette follows the theme and focus colour; everything

@@ -87,6 +87,7 @@ impl State {
             if self.az.mirrors.iter().any(|(_, source)| source == &panel) {
                 continue;
             }
+            let color = self.az.out.get(&panel).map(|o| o.color.clone());
             let saved = OutputChange {
                 name: panel.name(),
                 mode: panel.current_mode().map(|m| (m.size.w, m.size.h, Some(m.refresh))),
@@ -94,6 +95,8 @@ impl State {
                 position: Some(panel.current_location().into()),
                 transform: Some(panel.current_transform()),
                 enabled: Some(true),
+                hdr: color.as_ref().map(|c| c.hdr),
+                sdr_brightness: color.as_ref().map(|c| c.sdr_brightness),
             };
             let off = OutputChange { name: saved.name.clone(), enabled: Some(false), ..Default::default() };
             match self.configure_output(&off) {

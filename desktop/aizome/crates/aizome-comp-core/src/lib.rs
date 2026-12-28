@@ -18,6 +18,7 @@
 pub mod backend;
 pub mod blur;
 pub mod cli;
+pub mod color;
 pub mod config;
 pub mod cursor;
 pub mod fallback;
@@ -168,7 +169,7 @@ pub fn run() -> ExitCode {
     }
     let backend = match opts.backend {
         BackendKind::Headless => {
-            Backend::Headless(backend::headless::Headless::new(opts.renderer, opts.headless_outputs.clone()))
+            Backend::Headless(Box::new(backend::headless::Headless::new(opts.renderer, opts.headless_outputs.clone())))
         }
         BackendKind::Winit => match backend::winit::WinitBackend::new(&event_loop) {
             Ok(w) => Backend::Winit(Box::new(w)),

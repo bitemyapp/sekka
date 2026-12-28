@@ -86,7 +86,7 @@ impl State {
                 .az
                 .outputs
                 .iter()
-                .filter(|o| self.az.out.get(*o).is_some_and(|s| s.gamma))
+                .filter(|o| self.az.out.get(*o).is_some_and(|s| s.gamma || s.color.hdr))
                 .map(|o| o.name())
                 .collect(),
         }

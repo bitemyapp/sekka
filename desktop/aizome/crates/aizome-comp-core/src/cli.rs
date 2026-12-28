@@ -26,6 +26,8 @@ pub struct HeadlessOutput {
     /// Its connector name (`eDP-1` stands for a laptop's panel); else
     /// `HEADLESS-N`.
     pub name: Option<String>,
+    /// Start with High Dynamic Range enabled (GLES only).
+    pub hdr: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -65,10 +67,11 @@ usage: aizome [options] [-- command args...]
                                   winit inside another Wayland or X session)
   --renderer gles|pixman          how to draw (default: gles, falling back to
                                   pixman); also AIZOME_RENDERER
-  --headless-output [NAME=]WxH[@S]
+  --headless-output [NAME=]WxH[@S][+hdr]
                                   a headless output (repeatable; default
                                   2880x1800@2), named HEADLESS-N or NAME
-                                  (eDP-1 acts as a laptop's panel)
+                                  (eDP-1 acts as a laptop's panel; +hdr
+                                  enables HDR on GLES)
   --socket NAME                   Wayland socket name (default: wayland-N)
   --config PATH                   settings file (default
                                   ~/.config/aizome/settings.toml)
@@ -141,7 +144,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> 
         o.renderer = Some(parse_renderer(&r)?);
     }
     if o.headless_outputs.is_empty() {
-        o.headless_outputs.push(HeadlessOutput { width: 2880, height: 1800, scale: 2.0, name: None });
+        o.headless_outputs.push(HeadlessOutput { width: 2880, height: 1800, scale: 2.0, name: None, hdr: false });
     }
     Ok(o)
 }
@@ -154,12 +157,16 @@ fn parse_renderer(s: &str) -> Result<RendererKind, String> {
     }
 }
 
-/// `WxH` or `WxH@S`, named with `NAME=` before.
+/// `WxH`, `WxH@S`, or `WxH@S+hdr`, named with `NAME=` before.
 pub fn parse_output(s: &str) -> Result<HeadlessOutput, String> {
     let (name, spec) = match s.split_once('=') {
         Some(("", _)) => return Err(format!("no name in {s}")),
         Some((n, rest)) => (Some(n.to_string()), rest),
         None => (None, s),
+    };
+    let (spec, hdr) = match spec.strip_suffix("+hdr") {
+        Some(rest) => (rest, true),
+        None => (spec, false),
     };
     let (size, scale) = match spec.split_once('@') {
         Some((a, b)) => (a, b.parse::<f64>().map_err(|_| format!("bad scale in {s}"))?),
@@ -171,7 +178,7 @@ pub fn parse_output(s: &str) -> Result<HeadlessOutput, String> {
     if width < 64 || height < 64 || !(0.5..=4.0).contains(&scale) {
         return Err(format!("{s} is out of range"));
     }
-    Ok(HeadlessOutput { width, height, scale, name })
+    Ok(HeadlessOutput { width, height, scale, name, hdr })
 }
 
 fn default_backend() -> BackendKind {
@@ -209,7 +216,10 @@ mod tests {
         assert_eq!(o.backend, BackendKind::Headless);
         assert_eq!(o.renderer, Some(RendererKind::Pixman));
         assert_eq!(o.headless_outputs.len(), 2);
-        assert_eq!(o.headless_outputs[1], HeadlessOutput { width: 2880, height: 1800, scale: 2.0, name: None });
+        assert_eq!(
+            o.headless_outputs[1],
+            HeadlessOutput { width: 2880, height: 1800, scale: 2.0, name: None, hdr: false }
+        );
         assert!(o.no_shell);
         assert_eq!(o.command, ["foot"]);
         assert!(!o.kiosk);
@@ -219,7 +229,11 @@ mod tests {
         assert!(parse_output("10x10").is_err());
         assert_eq!(
             parse_output("eDP-1=1280x800@1"),
-            Ok(HeadlessOutput { width: 1280, height: 800, scale: 1.0, name: Some("eDP-1".into()) })
+            Ok(HeadlessOutput { width: 1280, height: 800, scale: 1.0, name: Some("eDP-1".into()), hdr: false })
+        );
+        assert_eq!(
+            parse_output("DP-4=3840x2160@2+hdr"),
+            Ok(HeadlessOutput { width: 3840, height: 2160, scale: 2.0, name: Some("DP-4".into()), hdr: true })
         );
         assert!(parse_output("=1280x800").is_err());
     }

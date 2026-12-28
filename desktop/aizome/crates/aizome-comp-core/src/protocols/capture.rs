@@ -25,7 +25,6 @@ use smithay::backend::allocator::dmabuf::Dmabuf;
 use smithay::backend::allocator::{Buffer as _, Fourcc};
 use smithay::backend::renderer::damage::OutputDamageTracker;
 use smithay::backend::renderer::element::Kind;
-use smithay::backend::renderer::element::surface::render_elements_from_surface_tree;
 use smithay::backend::renderer::element::utils::{Relocate, RelocateRenderElement};
 use smithay::backend::renderer::pixman::PixmanRenderer;
 use smithay::backend::renderer::utils::RendererSurfaceStateUserData;
@@ -43,8 +42,10 @@ use smithay::wayland::shm::with_buffer_contents_mut;
 use tracing::{debug, warn};
 
 use crate::WinId;
+use crate::color::math::TargetSpace;
+use crate::color::pipeline::ColorRenderer;
 use crate::input::Owner;
-use crate::render::{OutputElement, clear_color, scene_elements};
+use crate::render::{OutputElement, clear_color, scene_elements, surface_tree_elements};
 use crate::scene::{Purpose, Scene};
 use crate::state::{Aizome, State};
 
@@ -245,7 +246,7 @@ pub fn after_fence(state: &mut State, fence: Option<OwnedFd>, done: impl FnOnce(
 /// origin, or a window's surfaces at the origin.
 fn stream_elements<R>(renderer: &mut R, az: &mut Aizome, job: &Job) -> Vec<RelocateRenderElement<OutputElement<R>>>
 where
-    R: Renderer + ImportAll + ImportMem + crate::blur::BlurRenderer,
+    R: Renderer + ImportAll + ImportMem + crate::blur::BlurRenderer + ColorRenderer,
     R::TextureId: Clone + Send + 'static,
 {
     let stream = &job.stream;
@@ -264,24 +265,27 @@ where
             // Its popups in front, newest first, clipped to the window.
             for p in az.placed_popups().into_iter().rev().filter(|p| p.owner == Owner::Window(*id)) {
                 let loc = (p.loc - origin).to_f64().to_physical_precise_round(scale);
-                out.extend(
-                    render_elements_from_surface_tree(
-                        renderer,
-                        p.popup.wl_surface(),
-                        loc,
-                        scale,
-                        1.0,
-                        Kind::Unspecified,
-                    )
-                    .into_iter()
-                    .map(OutputElement::Surface),
+                surface_tree_elements(
+                    renderer,
+                    p.popup.wl_surface(),
+                    loc,
+                    scale,
+                    1.0,
+                    Kind::Unspecified,
+                    TargetSpace::SdrSrgb,
+                    &mut out,
                 );
             }
             let loc = Point::<i32, Logical>::from((-geo.loc.x, -geo.loc.y)).to_f64().to_physical_precise_round(scale);
-            out.extend(
-                render_elements_from_surface_tree(renderer, m.surface(), loc, scale, 1.0, Kind::Unspecified)
-                    .into_iter()
-                    .map(OutputElement::Surface),
+            surface_tree_elements(
+                renderer,
+                m.surface(),
+                loc,
+                scale,
+                1.0,
+                Kind::Unspecified,
+                TargetSpace::SdrSrgb,
+                &mut out,
             );
             out
         }
@@ -320,7 +324,14 @@ fn clear_for(az: &Aizome, stream: &Stream) -> [f32; 4] {
 /// read back as BGRA.
 pub fn copy_gpu<R, T>(renderer: &mut R, az: &mut Aizome, job: &mut Job) -> Result<Outcome, String>
 where
-    R: Renderer + ImportAll + ImportMem + Offscreen<T> + Bind<Dmabuf> + ExportMem + crate::blur::BlurRenderer,
+    R: Renderer
+        + ImportAll
+        + ImportMem
+        + Offscreen<T>
+        + Bind<Dmabuf>
+        + ExportMem
+        + crate::blur::BlurRenderer
+        + ColorRenderer,
     R::TextureId: Clone + Send + 'static,
     T: 'static,
 {
