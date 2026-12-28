@@ -308,6 +308,12 @@ pub enum Request {
         transform: Option<Transform>,
         #[serde(default)]
         enabled: Option<bool>,
+        /// High Dynamic Range on or off.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hdr: Option<bool>,
+        /// SDR content reference white luminance while HDR is on, in cd/m².
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sdr_brightness: Option<u32>,
     },
     /// → [`Response::Stats`].
     Stats {
@@ -910,6 +916,21 @@ pub struct OutputInfo {
     /// Night Light (and gamma ramps) reach this display.
     #[serde(default)]
     pub gamma: bool,
+    /// The display and driver support High Dynamic Range (PQ / BT.2020).
+    #[serde(default)]
+    pub hdr_supported: bool,
+    /// High Dynamic Range is active on this display.
+    #[serde(default)]
+    pub hdr: bool,
+    /// SDR reference white level while HDR is on, in cd/m² (nits).
+    #[serde(default)]
+    pub sdr_brightness: u32,
+    /// Peak luminance reported by the display's EDID, in cd/m² (nits).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_luminance: Option<u32>,
+    /// Minimum luminance reported by the display's EDID, in cd/m² (nits).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_luminance: Option<f32>,
 }
 
 /// Night Light, as `night-light` reports it.
@@ -1316,6 +1337,48 @@ mod tests {
             serde_json::to_value(&Request::PrepareForSleep { sleeping: false }).unwrap(),
             serde_json::json!({"request": "prepare-for-sleep", "sleeping": false})
         );
+        // OutputConfig with and without HDR fields (backwards compatible).
+        let legacy: Request = serde_json::from_str(r#"{"request":"output-config","name":"DP-1","scale":2.0}"#).unwrap();
+        assert_eq!(
+            legacy,
+            Request::OutputConfig {
+                name: "DP-1".into(),
+                mode: None,
+                scale: Some(2.0),
+                position: None,
+                transform: None,
+                enabled: None,
+                hdr: None,
+                sdr_brightness: None,
+            }
+        );
+        let hdr_req: Request =
+            serde_json::from_str(r#"{"request":"output-config","name":"DP-4","hdr":true,"sdr_brightness":250}"#)
+                .unwrap();
+        assert_eq!(
+            hdr_req,
+            Request::OutputConfig {
+                name: "DP-4".into(),
+                mode: None,
+                scale: None,
+                position: None,
+                transform: None,
+                enabled: None,
+                hdr: Some(true),
+                sdr_brightness: Some(250),
+            }
+        );
+        let out = OutputInfo {
+            name: "DP-4".into(),
+            hdr_supported: true,
+            hdr: true,
+            sdr_brightness: 203,
+            max_luminance: Some(1015),
+            min_luminance: Some(0.0002),
+            ..Default::default()
+        };
+        let s = serde_json::to_string(&out).unwrap();
+        assert_eq!(serde_json::from_str::<OutputInfo>(&s).unwrap(), out);
     }
 
     #[test]

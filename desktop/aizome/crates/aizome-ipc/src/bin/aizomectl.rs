@@ -57,7 +57,8 @@ session
   screenshot [PATH] [--output NAME] [--window ID] [--area X,Y,W,H] [--clipboard]
   reload-config
   output NAME [--mode WxH[@Hz]] [--scale S] [--position X,Y]
-              [--transform normal|90|180|270|flipped|flipped-90|...] [--on|--off]
+              [--transform normal|90|180|270|flipped|flipped-90|...]
+              [--hdr on|off] [--sdr-brightness NITS] [--on|--off]
   mirror NAME SOURCE|--off      show SOURCE's picture on NAME, scaled to fit
   primary NAME                  the main display, for this session
   night-light [on|off] [--temperature K]
@@ -408,6 +409,16 @@ fn parse(command: &str, mut args: Vec<String>) -> Result<Request, String> {
                         .map_err(|_| format!("bad transform {t}"))
                 })
                 .transpose()?;
+            let hdr = opt(&mut args, "--hdr")?
+                .map(|v| match v.as_str() {
+                    "on" | "true" => Ok(true),
+                    "off" | "false" => Ok(false),
+                    other => Err(format!("bad --hdr {other}: say on or off")),
+                })
+                .transpose()?;
+            let sdr_brightness = opt(&mut args, "--sdr-brightness")?
+                .map(|v| v.parse::<u32>().map_err(|_| format!("bad --sdr-brightness {v}")))
+                .transpose()?;
             let enabled = if flag(&mut args, "--on") {
                 Some(true)
             } else if flag(&mut args, "--off") {
@@ -416,7 +427,16 @@ fn parse(command: &str, mut args: Vec<String>) -> Result<Request, String> {
                 None
             };
             need(&args, 1, "an output name")?;
-            Request::OutputConfig { name: args[0].clone(), mode, scale, position, transform, enabled }
+            Request::OutputConfig {
+                name: args[0].clone(),
+                mode,
+                scale,
+                position,
+                transform,
+                enabled,
+                hdr,
+                sdr_brightness,
+            }
         }
         "mirror" => {
             let off = flag(&mut args, "--off");
@@ -934,6 +954,9 @@ fn print_output(o: &OutputInfo) {
     if o.primary {
         tags.push("(primary)".to_string());
     }
+    if o.hdr {
+        tags.push("(HDR)".to_string());
+    }
     if let Some(m) = &o.mirror {
         tags.push(format!("(mirrors {m})"));
     }
@@ -943,6 +966,13 @@ fn print_output(o: &OutputInfo) {
     println!("  transform {:?}", o.transform);
     println!("  layout    {},{} {}x{} pt", o.logical.x, o.logical.y, o.logical.w, o.logical.h);
     println!("  usable    {},{} {}x{} pt", o.usable.x, o.usable.y, o.usable.w, o.usable.h);
+    if o.hdr {
+        let peak = o.max_luminance.map(|l| format!(", peak {l} cd/m²")).unwrap_or_default();
+        println!("  hdr       on (SDR white {} cd/m²{peak})", o.sdr_brightness);
+    } else if o.hdr_supported {
+        let peak = o.max_luminance.map(|l| format!(", peak {l} cd/m²")).unwrap_or_default();
+        println!("  hdr       off (supported{peak})");
+    }
     if !o.powered {
         println!("  powered off");
     }
@@ -1134,9 +1164,25 @@ mod tests {
                 scale: Some(2.0),
                 position: None,
                 transform: Some(Transform::_90),
-                enabled: Some(false)
+                enabled: Some(false),
+                hdr: None,
+                sdr_brightness: None,
             }
         );
+        assert_eq!(
+            p("output", &["DP-4", "--hdr", "on", "--sdr-brightness", "250"]),
+            Request::OutputConfig {
+                name: "DP-4".into(),
+                mode: None,
+                scale: None,
+                position: None,
+                transform: None,
+                enabled: None,
+                hdr: Some(true),
+                sdr_brightness: Some(250),
+            }
+        );
+        assert!(parse("output", vec!["DP-4".into(), "--hdr".into(), "maybe".into()]).is_err());
     }
 
     #[test]
