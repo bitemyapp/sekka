@@ -113,7 +113,7 @@ fn weekday(day: i64) -> usize {
 
 /// The proleptic Gregorian date of a day counted from 1970-01-01
 /// (Howard Hinnant's `civil_from_days`).
-fn civil(day: i64) -> (i64, usize, u32) {
+pub(crate) fn civil(day: i64) -> (i64, usize, u32) {
     let z = day + 719_468;
     let era = z.div_euclid(146_097);
     let doe = z.rem_euclid(146_097);

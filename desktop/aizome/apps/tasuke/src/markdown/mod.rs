@@ -13,6 +13,7 @@
 pub mod highlight;
 pub mod view;
 
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use aizome_kit::Role;
@@ -22,6 +23,59 @@ use pulldown_cmark::{Alignment, BlockQuoteKind, CodeBlockKind, Event, HeadingLev
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Doc {
     pub blocks: Vec<Block>,
+}
+
+impl Doc {
+    /// Local image paths referenced by inline image blocks in this document.
+    pub fn image_paths(&self) -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        collect_image_paths(&self.blocks, &mut out);
+        out
+    }
+}
+
+fn collect_image_paths(blocks: &[Block], out: &mut Vec<PathBuf>) {
+    for b in blocks {
+        match b {
+            Block::Image { path, .. } => {
+                if !out.contains(path) {
+                    out.push(path.clone());
+                }
+            }
+            Block::Quote(inner) | Block::Callout { blocks: inner, .. } => collect_image_paths(inner, out),
+            Block::List { items, .. } => {
+                for item in items {
+                    collect_image_paths(&item.blocks, out);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn is_image_ext(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| {
+            matches!(
+                e.to_ascii_lowercase().as_str(),
+                "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "tif" | "tiff" | "ico" | "avif"
+            )
+        })
+}
+
+/// Resolve a Markdown image destination to a local raster image path.
+/// Remote URLs and non-image paths return `None` so they stay plain links.
+pub fn local_image_path(url: &str) -> Option<PathBuf> {
+    let trimmed = url.trim();
+    let path = if trimmed.starts_with("file://") {
+        crate::attachments::decode_file_uri(trimmed)?
+    } else if trimmed.starts_with('/') && !trimmed.starts_with("//") {
+        PathBuf::from(trimmed)
+    } else {
+        return None;
+    };
+    is_image_ext(&path).then_some(path)
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -51,6 +105,11 @@ pub enum Block {
         aligns: Vec<Align>,
         head: Vec<Vec<Run>>,
         rows: Vec<Vec<Vec<Run>>>,
+    },
+    Image {
+        path: PathBuf,
+        alt: String,
+        url: String,
     },
     Rule,
 }
@@ -449,10 +508,17 @@ pub fn parse(text: &str) -> Doc {
                     b.style.link.pop();
                 }
                 TagEnd::Image => {
-                    // Pictures aren't shown in answers: a link to it.
                     if let Some((url, alt)) = b.image.take() {
-                        let label = if alt.is_empty() { url.clone() } else { alt };
-                        b.push_run(Run { text: label, link: Some(Arc::from(url.as_str())), ..Run::default() });
+                        if b.table.is_none()
+                            && b.heading.is_none()
+                            && let Some(path) = local_image_path(&url)
+                        {
+                            b.flush_runs();
+                            b.push_block(Block::Image { path, alt, url });
+                        } else {
+                            let label = if alt.is_empty() { url.clone() } else { alt };
+                            b.push_run(Run { text: label, link: Some(Arc::from(url.as_str())), ..Run::default() });
+                        }
                     }
                 }
                 TagEnd::FootnoteDefinition => b.flush_runs(),
@@ -672,5 +738,22 @@ mod tests {
         let Block::Paragraph(runs) = &doc.blocks[0] else { panic!() };
         assert!(runs.iter().any(|r| r.code && r.text == "❖"));
         assert!(runs_text(runs).contains("<custom>"));
+    }
+
+    #[test]
+    fn local_markdown_images_become_blocks_while_remote_stay_links() {
+        let doc = parse(
+            "Look:\n\n![Day preview](file:///tmp/my%20shot.png)\n\n- ![Bare](/tmp/bar.webp)\n\n![Web](https://example.com/pic.png)\n\n| Col |\n|---|\n| ![In table](/tmp/table.png) |",
+        );
+        assert_eq!(doc.image_paths(), vec![PathBuf::from("/tmp/my shot.png"), PathBuf::from("/tmp/bar.webp")]);
+        assert!(matches!(
+            &doc.blocks[1],
+            Block::Image { path, alt, .. } if path == Path::new("/tmp/my shot.png") && alt == "Day preview"
+        ));
+        let Block::Paragraph(web_runs) = &doc.blocks[3] else { panic!("{:?}", doc.blocks) };
+        assert_eq!(web_runs[0].text, "Web");
+        assert_eq!(web_runs[0].link.as_deref(), Some("https://example.com/pic.png"));
+        let Block::Table { rows, .. } = &doc.blocks[4] else { panic!("{:?}", doc.blocks) };
+        assert_eq!(rows[0][0][0].link.as_deref(), Some("/tmp/table.png"));
     }
 }
