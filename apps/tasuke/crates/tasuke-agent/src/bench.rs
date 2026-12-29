@@ -49,6 +49,9 @@ impl Speed {
 /// Measure the model `options` names. `step` hears what's happening. A cloud
 /// model needs its key resolved first ([`Options::resolve_key`]).
 pub fn measure(options: &Options, cancel: &AtomicBool, step: &mut dyn FnMut(&str)) -> Result<Speed, String> {
+    if options.provider.is_some_and(|p| p.uses_acp()) {
+        return Err("Speed measurement isn't available for ACP agents (Google Antigravity manages its own streaming session).".into());
+    }
     if let Some(p) = options.provider
         && options.api_key.is_none()
     {

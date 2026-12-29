@@ -1,6 +1,6 @@
 //! Conversations: `sessions/<id>.jsonl` under the data directory, append
 //! only, one record per line. The first line says when it was created, the
-//! first user line gives the title. Screenshots go beside it in `<id>.files/`.
+//! first user message suggests a title unless renamed. Screenshots go beside it in `<id>.files/`.
 //!
 //! A crash can leave the last line cut off; reading skips it, and the next
 //! append starts a fresh line.
@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::chat::Message;
+use crate::chat::{Attachment, Message};
 use crate::event::Event;
 use crate::ids::{SessionId, Timestamp, TurnNumber};
 use crate::options::DataDir;
@@ -32,6 +32,8 @@ pub(crate) enum Record {
     User {
         turn: TurnNumber,
         text: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        attachments: Vec<Attachment>,
         at: Timestamp,
     },
     Event {
@@ -48,9 +50,30 @@ pub(crate) enum Record {
         text: String,
         keep: usize,
     },
+    /// A user-supplied (or background LLM-generated) name taking precedence over the placeholder.
+    Title {
+        title: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        auto: bool,
+    },
     /// Project attached to (or detached from) this session.
     Project {
         project: Option<String>,
+        at: Timestamp,
+    },
+    /// Whether the user marked this session completed (moved out of active groups).
+    Completed {
+        completed: bool,
+        at: Timestamp,
+    },
+    /// Whether the user pinned this session to the top of the conversation list.
+    Pinned {
+        pinned: bool,
+        at: Timestamp,
+    },
+    /// Official ACP session ID (e.g. Google Antigravity) associated with this conversation.
+    AcpSession {
+        session_id: String,
         at: Timestamp,
     },
 }
@@ -58,7 +81,7 @@ pub(crate) enum Record {
 /// A transcript entry, for showing a conversation again.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Entry {
-    User { turn: TurnNumber, text: String, at: Timestamp },
+    User { turn: TurnNumber, text: String, attachments: Vec<Attachment>, at: Timestamp },
     Event { turn: TurnNumber, event: Event },
 }
 
@@ -67,7 +90,11 @@ pub struct Session {
     id: SessionId,
     path: PathBuf,
     title: String,
+    title_explicit: bool,
+    title_manual: bool,
     project: Option<String>,
+    completed: bool,
+    pinned: bool,
     created: Timestamp,
     updated: Timestamp,
 }
@@ -96,7 +123,18 @@ impl Session {
             f.write_all(format!("{pline}\n").as_bytes())?;
         }
         f.sync_all()?;
-        Ok(Session { id, path, title: String::new(), project: clean_project, created, updated: created })
+        Ok(Session {
+            id,
+            path,
+            title: String::new(),
+            title_explicit: false,
+            title_manual: false,
+            project: clean_project,
+            completed: false,
+            pinned: false,
+            created,
+            updated: created,
+        })
     }
 
     pub fn load(dir: &DataDir, id: &SessionId) -> io::Result<Session> {
@@ -115,7 +153,11 @@ impl Session {
             .unwrap_or_default();
         let mut created = None;
         let mut title = String::new();
+        let mut title_explicit = false;
+        let mut title_manual = false;
         let mut project = None;
+        let mut completed = false;
+        let mut pinned = false;
         let file = File::open(&path)?;
         for (idx, line) in BufReader::new(file).lines().enumerate() {
             let Ok(line) = line else { break };
@@ -125,19 +167,41 @@ impl Session {
             }
             let need_head = title.is_empty() && idx < 64;
             let is_project = trimmed.contains("\"kind\":\"project\"");
-            if !need_head && !is_project {
+            let is_completed = trimmed.contains("\"kind\":\"completed\"");
+            let is_pinned = trimmed.contains("\"kind\":\"pinned\"");
+            if !need_head && !is_project && !is_completed && !is_pinned && !trimmed.contains("\"kind\":\"title\"") {
                 continue;
             }
             if let Ok(record) = serde_json::from_str::<Record>(trimmed) {
                 match record {
                     Record::Meta { created: c, .. } if created.is_none() => created = Some(c),
-                    Record::User { text, .. } if title.is_empty() => title = make_title(&text),
+                    Record::User { text, attachments, .. } if title.is_empty() => {
+                        title = make_title_with_attachments(&text, &attachments);
+                    }
+                    Record::Title { title: name, auto } => {
+                        title = name;
+                        title_explicit = true;
+                        title_manual = !auto;
+                    }
                     Record::Project { project: p, .. } => project = p,
+                    Record::Completed { completed: done, .. } => completed = done,
+                    Record::Pinned { pinned: pin, .. } => pinned = pin,
                     _ => {}
                 }
             }
         }
-        Ok(Session { id, path, title, project, created: created.unwrap_or(updated), updated })
+        Ok(Session {
+            id,
+            path,
+            title,
+            title_explicit,
+            title_manual,
+            project,
+            completed,
+            pinned,
+            created: created.unwrap_or(updated),
+            updated,
+        })
     }
 
     /// Every conversation, the most recently changed first.
@@ -173,9 +237,56 @@ impl Session {
         &self.id
     }
 
-    /// The first request's first line, shortened; empty until there is one.
+    /// The first request's first line, shortened, or its saved title; empty until there is one.
     pub fn title(&self) -> &str {
         &self.title
+    }
+
+    pub fn has_explicit_title(&self) -> bool {
+        self.title_explicit
+    }
+
+    pub fn has_manual_title(&self) -> bool {
+        self.title_manual
+    }
+
+    /// Persist a manual rename without adding anything to the chat history.
+    pub fn rename(&mut self, title: &str) -> io::Result<()> {
+        let title = title.trim();
+        if title.is_empty() || title.contains(char::is_control) || title.chars().count() > 100 {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "Use a single line of 1–100 characters."));
+        }
+        let mut writer = Writer::open(self)?;
+        writer.append(&Record::Title { title: title.to_owned(), auto: false })?;
+        writer.sync()?;
+        self.title = title.to_owned();
+        self.title_explicit = true;
+        self.title_manual = true;
+        Ok(())
+    }
+
+    /// Persist a background-generated conversation title unless a manual rename already exists
+    /// (or always overwrite when `force` is true).
+    pub fn set_auto_title(&mut self, title: &str, force: bool) -> io::Result<bool> {
+        let title = title.trim();
+        if title.is_empty() || title.contains(char::is_control) || title.chars().count() > 100 {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "Invalid generated title."));
+        }
+        if !force
+            && let Ok(records) = read_records(&self.path)
+            && records.iter().any(|r| matches!(r, Record::Title { auto: false, .. }))
+        {
+            self.title_explicit = true;
+            self.title_manual = true;
+            return Ok(false);
+        }
+        let mut writer = Writer::open(self)?;
+        writer.append(&Record::Title { title: title.to_owned(), auto: true })?;
+        writer.sync()?;
+        self.title = title.to_owned();
+        self.title_explicit = true;
+        self.title_manual = false;
+        Ok(true)
     }
 
     /// Project slug attached to this session, if any.
@@ -196,6 +307,46 @@ impl Session {
         Ok(())
     }
 
+    /// Whether this session has been marked completed.
+    pub fn is_completed(&self) -> bool {
+        self.completed
+    }
+
+    /// Mark this session completed (or reopen it), persisted to the session's
+    /// append-only `.jsonl`.
+    pub fn set_completed(&mut self, completed: bool) -> io::Result<()> {
+        if self.completed == completed {
+            return Ok(());
+        }
+        let mut w = Writer::open(self)?;
+        w.append(&Record::Completed { completed, at: Timestamp::now() })?;
+        w.sync()?;
+        self.completed = completed;
+        Ok(())
+    }
+
+    /// Whether this session is pinned to the top of the conversation list.
+    pub fn is_pinned(&self) -> bool {
+        self.pinned
+    }
+
+    /// Pin or unpin this session without altering its last-updated timestamp,
+    /// persisted to the session's append-only `.jsonl`.
+    pub fn set_pinned(&mut self, pinned: bool) -> io::Result<()> {
+        if self.pinned == pinned {
+            return Ok(());
+        }
+        let prev_mtime = std::fs::metadata(&self.path).and_then(|m| m.modified()).ok();
+        let mut w = Writer::open(self)?;
+        w.append(&Record::Pinned { pinned, at: Timestamp::now() })?;
+        w.sync()?;
+        if let Some(mtime) = prev_mtime {
+            let _ = w.file.set_modified(mtime);
+        }
+        self.pinned = pinned;
+        Ok(())
+    }
+
     pub fn created(&self) -> Timestamp {
         self.created
     }
@@ -208,6 +359,21 @@ impl Session {
         &self.path
     }
 
+    /// Last official ACP session ID saved for this conversation, if any.
+    pub(crate) fn acp_session_id(&self) -> Option<String> {
+        let mut last = None;
+        if let Ok(records) = read_records(&self.path) {
+            for r in records {
+                if let Record::AcpSession { session_id, .. } = r
+                    && !session_id.is_empty()
+                {
+                    last = Some(session_id);
+                }
+            }
+        }
+        last
+    }
+
     /// Where this conversation's screenshots go.
     pub fn files_dir(&self) -> PathBuf {
         self.path.with_extension("files")
@@ -218,7 +384,7 @@ impl Session {
         Ok(read_records(&self.path)?
             .into_iter()
             .filter_map(|r| match r {
-                Record::User { turn, text, at } => Some(Entry::User { turn, text, at }),
+                Record::User { turn, text, attachments, at } => Some(Entry::User { turn, text, attachments, at }),
                 Record::Event { turn, event } => Some(Entry::Event { turn, event }),
                 _ => None,
             })
@@ -251,17 +417,35 @@ impl Session {
 /// what the person asked, where the words matched, and the changes that
 /// ran with their approval. At most `limit` characters, for the model.
 pub fn search(dir: &DataDir, query: &str, exclude: Option<&SessionId>, limit: usize) -> String {
+    let trimmed_query = query.trim();
+    let recent_mode = matches!(trimmed_query.to_ascii_lowercase().as_str(), "*" | "recent" | "latest");
     let words: Vec<String> = query
         .to_lowercase()
         .split(|c: char| !c.is_alphanumeric() && c != '-' && c != '.')
         .filter(|w| w.len() > 2)
         .map(str::to_owned)
         .collect();
-    if words.is_empty() {
+    if words.is_empty() && !recent_mode {
         return "Give a few words to search for.".into();
     }
+    let sessions = Session::list(dir).unwrap_or_default();
+    let format_recent = |limit_left: usize| -> String {
+        let mut out = String::new();
+        for s in sessions.iter().filter(|s| exclude != Some(&s.id)).take(5) {
+            let line = format!("{} — {}\n", day(s.updated), s.title);
+            if out.len() + line.len() > limit_left {
+                break;
+            }
+            out.push_str(&line);
+        }
+        out
+    };
+    if recent_mode {
+        let list = format_recent(limit);
+        return if list.is_empty() { "No earlier conversations found.".into() } else { list };
+    }
     let mut hits = Vec::new();
-    for s in Session::list(dir).unwrap_or_default() {
+    for s in &sessions {
         if exclude == Some(&s.id) {
             continue;
         }
@@ -287,7 +471,7 @@ pub fn search(dir: &DataDir, query: &str, exclude: Option<&SessionId>, limit: us
                 _ => {}
             }
         }
-        let text = format!("{}\n{}\n{}", asked.join("\n"), said, changed.join("\n"));
+        let text = format!("{}\n{}\n{}\n{}", s.title, asked.join("\n"), said, changed.join("\n"));
         let lower = text.to_lowercase();
         let score = words.iter().filter(|w| lower.contains(w.as_str())).count();
         if score == 0 {
@@ -304,7 +488,12 @@ pub fn search(dir: &DataDir, query: &str, exclude: Option<&SessionId>, limit: us
         ));
     }
     if hits.is_empty() {
-        return format!("No earlier conversation mentions {query:?}.");
+        let recent = format_recent(limit.saturating_sub(120));
+        return if recent.is_empty() {
+            format!("No earlier conversation mentions {query:?}.")
+        } else {
+            format!("No earlier conversation mentions {query:?}.\n\nRecent conversations:\n{recent}")
+        };
     }
     hits.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
     let mut out = String::new();
@@ -351,6 +540,63 @@ fn day(t: Timestamp) -> String {
     }
 }
 
+/// Keep short prompts and clean first clauses intact rather than stripping stop words.
+pub fn suggested_title(text: &str) -> String {
+    let line = text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
+    if line.is_empty() {
+        return String::new();
+    }
+    // Prefer an explicitly suggested name over general heuristics.
+    if let Some((before, rest)) = line.split_once(['"', '“'])
+        && let Some((name, _)) = rest.split_once(['"', '”'])
+        && matches!(
+            before.split_whitespace().next_back().map(str::to_ascii_lowercase).as_deref(),
+            Some("name" | "title" | "session" | "conversation" | "called" | "named" | "titled")
+        )
+        && !name.trim().is_empty()
+        && name.chars().count() <= TITLE_CHARS
+    {
+        return name.trim().to_owned();
+    }
+    let collapsed = line.split_whitespace().collect::<Vec<_>>().join(" ");
+    let first_clause = split_first_sentence(&collapsed).unwrap_or(&collapsed);
+    let candidate = if first_clause.chars().count() >= 12 && first_clause.chars().count() <= TITLE_CHARS {
+        first_clause
+    } else {
+        &collapsed
+    };
+    let cased = sentence_case_first_word(candidate);
+    make_title(&cased)
+}
+
+fn split_first_sentence(s: &str) -> Option<&str> {
+    let mut iter = s.char_indices().peekable();
+    while let Some((idx, ch)) = iter.next() {
+        if matches!(ch, '?' | '!') {
+            return Some(s[..=idx].trim());
+        }
+        if ch == '.' && iter.peek().is_none_or(|(_, next)| next.is_whitespace()) {
+            return Some(s[..idx].trim());
+        }
+    }
+    None
+}
+
+fn sentence_case_first_word(s: &str) -> String {
+    let first = s.split_whitespace().next().unwrap_or("");
+    let looks_literal = first.starts_with(['/', '~', '-', '.'])
+        || first.contains("://")
+        || first.chars().skip(1).any(char::is_uppercase);
+    if looks_literal {
+        return s.to_owned();
+    }
+    let mut chars = s.chars();
+    match chars.next() {
+        Some(ch) if ch.is_lowercase() => format!("{}{}", ch.to_uppercase(), chars.as_str()),
+        _ => s.to_owned(),
+    }
+}
+
 pub(crate) fn make_title(text: &str) -> String {
     let line = text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
     if line.chars().count() <= TITLE_CHARS {
@@ -360,6 +606,61 @@ pub(crate) fn make_title(text: &str) -> String {
     // At a word boundary when there is one in the second half.
     let at = cut.rfind(' ').filter(|&i| i > TITLE_CHARS / 2).unwrap_or(cut.len());
     format!("{}…", cut[..at].trim_end())
+}
+
+pub(crate) fn make_title_with_attachments(text: &str, attachments: &[Attachment]) -> String {
+    let t = suggested_title(text);
+    if !t.is_empty() {
+        return t;
+    }
+    let Some(first) = attachments.first() else {
+        return String::new();
+    };
+    let prefix = if first.is_image() { "Photo" } else { "Attached" };
+    if attachments.len() == 1 {
+        make_title(&format!("{prefix}: {}", first.name))
+    } else {
+        make_title(&format!("{prefix}: {} (+{} more)", first.name, attachments.len() - 1))
+    }
+}
+
+/// Persist transient draft/clipboard attachments into the session's `.files/` directory
+/// so they remain readable across restarts and are cleaned up when the session is deleted.
+/// Regular user files on disk keep their original path so tools know where they live.
+pub(crate) fn stage_attachments(files_dir: &Path, turn: TurnNumber, attachments: &[Attachment]) -> Vec<Attachment> {
+    let runtime_drafts = std::env::var_os("XDG_RUNTIME_DIR")
+        .filter(|v| !v.is_empty())
+        .map(|d| PathBuf::from(d).join("tasuke").join("drafts"));
+    let temp_drafts = std::env::temp_dir().join("tasuke-drafts");
+
+    attachments
+        .iter()
+        .enumerate()
+        .map(|(idx, att)| {
+            let is_transient = runtime_drafts.as_ref().is_some_and(|d| att.path.starts_with(d))
+                || att.path.starts_with(&temp_drafts);
+            if !is_transient {
+                return att.clone();
+            }
+            if std::fs::create_dir_all(files_dir).is_err() {
+                return att.clone();
+            }
+            let clean: String = att
+                .name
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_' { c } else { '_' })
+                .collect();
+            let clean = clean.trim_matches('.');
+            let clean = if clean.is_empty() { "attachment" } else { clean };
+            let dest = files_dir.join(format!("attach-t{}-{}-{clean}", turn.0, idx + 1));
+            if std::fs::copy(&att.path, &dest).is_ok() {
+                let bytes = std::fs::metadata(&dest).map(|m| m.len()).unwrap_or(att.bytes);
+                Attachment { path: dest, name: att.name.clone(), mime: att.mime.clone(), bytes }
+            } else {
+                att.clone()
+            }
+        })
+        .collect()
 }
 
 /// Every record that parses; a line cut off by a crash is skipped.
@@ -466,7 +767,7 @@ mod tests {
         let a = Session::create(&dir).unwrap();
         let mut w = Writer::open(&a).unwrap();
         let t = TurnNumber(1);
-        w.append(&Record::User { turn: t, text: "My sound stopped working".into(), at: Timestamp(5) }).unwrap();
+        w.append(&Record::User { turn: t, text: "My sound stopped working".into(), attachments: vec![], at: Timestamp(5) }).unwrap();
         let call = ToolCall::RunAsRoot {
             command: "systemctl unmask pipewire.socket".into(),
             purpose: String::new(),
@@ -486,7 +787,7 @@ mod tests {
         .unwrap();
         let b = Session::create(&dir).unwrap();
         let mut w = Writer::open(&b).unwrap();
-        w.append(&Record::User { turn: t, text: "Set my time zone to Tokyo".into(), at: Timestamp(6) }).unwrap();
+        w.append(&Record::User { turn: t, text: "Set my time zone to Tokyo".into(), attachments: vec![], at: Timestamp(6) }).unwrap();
         let found = search(&dir, "sound pipewire", None, 1500);
         assert!(found.contains("asked: My sound stopped working"), "{found}");
         assert!(found.contains("changes made: Run as administrator systemctl unmask pipewire.socket"), "{found}");
@@ -504,13 +805,22 @@ mod tests {
         assert_eq!(s.title(), "");
         let mut w = Writer::open(&s).unwrap();
         let t = TurnNumber(1);
-        w.append(&Record::User { turn: t, text: "My sound stopped working after the update".into(), at: Timestamp(5) })
-            .unwrap();
+        w.append(&Record::User {
+            turn: t,
+            text: "My sound stopped working after the update".into(),
+            attachments: vec![],
+            at: Timestamp(5),
+        })
+        .unwrap();
         w.append(&Record::Message { message: Message::user("env\n\nMy sound stopped working") }).unwrap();
         w.append(&Record::Event { turn: t, event: Event::TextDelta { text: "Let me look.".into() } }).unwrap();
         w.append(&Record::Message { message: Message::assistant("Let me look.") }).unwrap();
-        let finished =
-            Event::TurnFinished { reason: FinishReason::Answered, usage: Usage::default(), decode_tps: None };
+        let finished = Event::TurnFinished {
+            resolved_model: None,
+            reason: FinishReason::Answered,
+            usage: Usage::default(),
+            decode_tps: None,
+        };
         w.append(&Record::Event { turn: t, event: finished.clone() }).unwrap();
         w.sync().unwrap();
 
@@ -572,6 +882,38 @@ mod tests {
     }
 
     #[test]
+    fn automatic_and_manual_titles() {
+        assert_eq!(
+            suggested_title(r#"For Tasuke, can we have it name the session "Tasuke Session Autonaming"?"#),
+            "Tasuke Session Autonaming"
+        );
+        let prompt = "could you please help me fix the Bluetooth audio on my laptop?";
+        assert_eq!(suggested_title(prompt), "Could you please help me fix the Bluetooth audio on my…");
+        assert_eq!(suggested_title("is the naming convention fixed?"), "Is the naming convention fixed?");
+        let dir = temp_dir();
+        let mut s = Session::create(&dir).unwrap();
+        assert!(!s.has_explicit_title());
+        assert!(!s.has_manual_title());
+        assert!(s.set_auto_title("Auto Title", false).unwrap());
+        let loaded = Session::load(&dir, s.id()).unwrap();
+        assert_eq!(loaded.title(), "Auto Title");
+        assert!(loaded.has_explicit_title());
+        assert!(!loaded.has_manual_title());
+
+        s.rename("First name").unwrap();
+        s.rename("  My headphones  ").unwrap();
+        assert!(s.rename(" ").is_err());
+        assert!(!s.set_auto_title("Should Not Clobber", false).unwrap());
+        assert_eq!(Session::load(&dir, s.id()).unwrap().title(), "My headphones");
+        assert!(Session::load(&dir, s.id()).unwrap().has_manual_title());
+
+        assert!(s.set_auto_title("Regenerated Title", true).unwrap());
+        let reloaded = Session::load(&dir, s.id()).unwrap();
+        assert_eq!(reloaded.title(), "Regenerated Title");
+        assert!(!reloaded.has_manual_title());
+    }
+
+    #[test]
     fn titles() {
         assert_eq!(make_title("\n  hello there  \nsecond"), "hello there");
         let long = "How do I switch the keyboard layout to Dvorak and keep my shortcuts the same as before";
@@ -593,6 +935,48 @@ mod tests {
 
         s.set_project(None).unwrap();
         assert_eq!(Session::load(&dir, s.id()).unwrap().project(), None);
+        std::fs::remove_dir_all(dir.path()).unwrap();
+    }
+
+    #[test]
+    fn completed_state_persists_across_reloads_and_reopen() {
+        let dir = temp_dir();
+        let mut s = Session::create(&dir).unwrap();
+        assert!(!s.is_completed());
+        assert!(!Session::load(&dir, s.id()).unwrap().is_completed());
+
+        s.set_completed(true).unwrap();
+        assert!(s.is_completed());
+        assert!(Session::load(&dir, s.id()).unwrap().is_completed());
+
+        s.set_completed(false).unwrap();
+        assert!(!s.is_completed());
+        assert!(!Session::load(&dir, s.id()).unwrap().is_completed());
+        std::fs::remove_dir_all(dir.path()).unwrap();
+    }
+
+    #[test]
+    fn pinned_state_persists_across_reloads_and_preserves_updated_time() {
+        let dir = temp_dir();
+        let mut s = Session::create(&dir).unwrap();
+        assert!(!s.is_pinned());
+        assert!(!Session::load(&dir, s.id()).unwrap().is_pinned());
+
+        let old_mtime = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        OpenOptions::new().write(true).open(s.path()).unwrap().set_modified(old_mtime).unwrap();
+        let before = Session::load(&dir, s.id()).unwrap().updated();
+
+        s.set_pinned(true).unwrap();
+        assert!(s.is_pinned());
+        let reloaded = Session::load(&dir, s.id()).unwrap();
+        assert!(reloaded.is_pinned());
+        assert_eq!(reloaded.updated(), before);
+
+        s.set_pinned(false).unwrap();
+        assert!(!s.is_pinned());
+        let unpinned = Session::load(&dir, s.id()).unwrap();
+        assert!(!unpinned.is_pinned());
+        assert_eq!(unpinned.updated(), before);
         std::fs::remove_dir_all(dir.path()).unwrap();
     }
 

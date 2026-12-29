@@ -1,6 +1,8 @@
-//! Synchronous Unix-socket client for `tasuke-daemon`.
+//! Synchronous client for `tasuke-daemon`: this machine's over its Unix
+//! socket, or another machine's across the tailnet ([`DaemonClient::machine`]).
 
 use std::io::{self, BufRead, BufReader, Write};
+use std::net::{TcpStream, ToSocketAddrs};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -8,25 +10,45 @@ use std::time::Duration;
 use tasuke_agent::{CallId, CaptureTarget, Decision, PreflightInfo, SessionId};
 
 use crate::protocol::{
-    DaemonEvent, DaemonStatus, MAX_LINE_BYTES, Request, Response, ResponseData, SessionSummary, TranscriptEntry,
-    TurnOverrides, TurnSource, WireRequest,
+    DaemonEvent, DaemonStatus, MAX_LINE_BYTES, RemoteToolResult, Request, Response, ResponseData, SessionSummary,
+    TranscriptEntry, TurnOverrides, TurnSource, WireRequest,
 };
 use crate::server::default_socket_path;
+use crate::stream::Stream;
 
 /// Typed client for talking to a running `tasuke-daemon`.
 #[derive(Clone, Debug)]
 pub struct DaemonClient {
     socket: PathBuf,
+    /// Another machine's daemon (`host:port`) instead of this one's socket.
+    machine: Option<String>,
     timeout: Duration,
 }
 
 impl DaemonClient {
     pub fn new(socket: impl Into<PathBuf>) -> DaemonClient {
-        DaemonClient { socket: socket.into(), timeout: Duration::from_secs(30) }
+        DaemonClient { socket: socket.into(), machine: None, timeout: Duration::from_secs(30) }
     }
 
     pub fn default_user() -> DaemonClient {
         DaemonClient::new(default_socket_path())
+    }
+
+    /// The daemon on another machine across the tailnet: a MagicDNS name or
+    /// address, with `:port` when it isn't [`crate::remote::DEFAULT_PORT`].
+    pub fn machine(host: &str) -> DaemonClient {
+        let host = host.trim();
+        let has_port = host.rsplit_once(':').is_some_and(|(h, p)| {
+            p.parse::<u16>().is_ok() && (!h.contains(':') || (h.starts_with('[') && h.ends_with(']')))
+        });
+        let addr = if has_port {
+            host.to_owned()
+        } else if host.contains(':') {
+            format!("[{host}]:{}", crate::remote::DEFAULT_PORT)
+        } else {
+            format!("{host}:{}", crate::remote::DEFAULT_PORT)
+        };
+        DaemonClient { socket: PathBuf::new(), machine: Some(addr), timeout: Duration::from_secs(30) }
     }
 
     pub fn with_timeout(mut self, timeout: Duration) -> DaemonClient {
@@ -38,8 +60,31 @@ impl DaemonClient {
         &self.socket
     }
 
+    /// The other machine this client talks to (`host:port`), if it isn't this one.
+    pub fn machine_addr(&self) -> Option<&str> {
+        self.machine.as_deref()
+    }
+
+    fn connect(&self) -> io::Result<Stream> {
+        let Some(addr) = &self.machine else { return Ok(Stream::Unix(UnixStream::connect(&self.socket)?)) };
+        let mut last = io::Error::new(io::ErrorKind::NotFound, format!("{addr} has no address"));
+        for a in addr.to_socket_addrs()? {
+            match TcpStream::connect_timeout(&a, self.timeout.min(Duration::from_secs(10))) {
+                Ok(s) => {
+                    let _ = s.set_nodelay(true);
+                    return Ok(Stream::Tcp(s));
+                }
+                Err(e) => {
+                    let via = if *addr == a.to_string() { String::new() } else { format!(" ({a})") };
+                    last = io::Error::new(e.kind(), format!("connecting to {addr}{via}: {e}"));
+                }
+            }
+        }
+        Err(last)
+    }
+
     pub fn exchange(&self, req: Request) -> io::Result<ResponseData> {
-        let mut stream = UnixStream::connect(&self.socket)?;
+        let mut stream = self.connect()?;
         let _ = stream.set_read_timeout(Some(self.timeout));
         let _ = stream.set_write_timeout(Some(self.timeout));
         write_json_line(&mut stream, &WireRequest::new(req))?;
@@ -219,9 +264,51 @@ impl DaemonClient {
         }
     }
 
+    /// Execute one sandboxed remote tool call on this daemon without starting a turn.
+    pub fn run_tool(
+        &self,
+        name: impl Into<String>,
+        arguments: serde_json::Value,
+        act: Option<bool>,
+        permission_mode: Option<tasuke_models::PermissionMode>,
+        project: Option<String>,
+    ) -> io::Result<RemoteToolResult> {
+        let timeout_secs = arguments
+            .get("timeout")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(60)
+            .min(300)
+            + 15;
+        let client = self
+            .clone()
+            .with_timeout(self.timeout.max(Duration::from_secs(timeout_secs)));
+        match client.exchange(Request::RunTool {
+            name: name.into(),
+            arguments,
+            act,
+            permission_mode,
+            project,
+        })? {
+            ResponseData::ToolResult(result) => Ok(result),
+            other => Err(unexpected("tool_result", other)),
+        }
+    }
+
+    /// Answer a pending remote tool approval card on this daemon.
+    pub fn approve_tool(&self, approval_id: impl Into<String>, decision: Decision) -> io::Result<RemoteToolResult> {
+        let client = self.clone().with_timeout(self.timeout.max(Duration::from_secs(315)));
+        match client.exchange(Request::ApproveTool {
+            approval_id: approval_id.into(),
+            decision,
+        })? {
+            ResponseData::ToolResult(result) => Ok(result),
+            other => Err(unexpected("tool_result", other)),
+        }
+    }
+
     /// Open a persistent event stream from the daemon (optionally filtered to one session).
     pub fn subscribe(&self, session_id: Option<SessionId>) -> io::Result<EventSubscription> {
-        let mut stream = UnixStream::connect(&self.socket)?;
+        let mut stream = self.connect()?;
         let _ = stream.set_write_timeout(Some(self.timeout));
         let _ = stream.set_read_timeout(Some(self.timeout));
         write_json_line(&mut stream, &WireRequest::new(Request::Subscribe { session_id }))?;
@@ -238,7 +325,7 @@ impl DaemonClient {
 
 /// Live push stream of [`DaemonEvent`]s from `tasuke-daemon`.
 pub struct EventSubscription {
-    reader: BufReader<UnixStream>,
+    reader: BufReader<Stream>,
     pending: String,
 }
 

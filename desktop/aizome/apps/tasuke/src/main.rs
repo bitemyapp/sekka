@@ -41,6 +41,8 @@ fn main() {
         None => live(),
     };
     aizome_kit::run(app);
+    #[cfg(feature = "live")]
+    tasuke_agent::shutdown_warm_acp();
 }
 
 #[cfg(feature = "live")]

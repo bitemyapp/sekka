@@ -737,6 +737,7 @@ fn cmd_sessions_list(data_dir: &DataDir, json: bool) -> Result<(), CliErr> {
                     "created": s.created(),
                     "updated": s.updated(),
                     "running": live_running.contains(s.id()),
+                    "pinned": s.is_pinned(),
                 })
             })
             .collect();
@@ -751,8 +752,9 @@ fn cmd_sessions_list(data_dir: &DataDir, json: bool) -> Result<(), CliErr> {
     for s in sessions {
         let title = if s.title().is_empty() { "(untitled)" } else { s.title() };
         let proj = s.project().map(|p| format!(" [@{p}]")).unwrap_or_default();
+        let pin = if s.is_pinned() { " [pinned]" } else { "" };
         let run = if live_running.contains(s.id()) { " [running]" } else { "" };
-        println!("  {}  {title}{proj}{run}", s.id());
+        println!("  {}  {title}{proj}{pin}{run}", s.id());
     }
     Ok(())
 }

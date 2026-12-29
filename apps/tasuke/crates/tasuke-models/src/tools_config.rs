@@ -85,6 +85,10 @@ pub struct GenericToolsConfig {
     /// `screenshot`, `ui_elements`, mouse/keyboard actions (gated by Desktop).
     #[serde(default = "yes")]
     pub desktop_control: bool,
+    /// Fleet tools (`list_machines`, `machine_run`, `machine_read_file`,
+    /// `machine_write_file`, `machine_edit_file`, `machine_dispatch`, `machine_session`).
+    #[serde(default = "yes")]
+    pub machines: bool,
 }
 
 impl Default for GenericToolsConfig {
@@ -103,6 +107,7 @@ impl Default for GenericToolsConfig {
             clipboard: true,
             screen_vision: true,
             desktop_control: true,
+            machines: true,
         }
     }
 }
@@ -186,6 +191,12 @@ pub const GENERIC_TOOL_SPECS: &[ToolSpec] = &[
         description: "Click, type, and manage windows when a conversation's Desktop toggle is on.",
         badge: "Per-chat toggle",
     },
+    ToolSpec {
+        id: "machines",
+        label: "Other machines",
+        description: "Discover your other Sekka machines, run sandboxed commands or file edits there, and dispatch turns.",
+        badge: "Fleet",
+    },
 ];
 
 impl GenericToolsConfig {
@@ -204,6 +215,7 @@ impl GenericToolsConfig {
             "clipboard" => self.clipboard,
             "screen_vision" => self.screen_vision,
             "desktop_control" => self.desktop_control,
+            "machines" => self.machines,
             _ => return None,
         })
     }
@@ -223,6 +235,7 @@ impl GenericToolsConfig {
             "clipboard" => self.clipboard = on,
             "screen_vision" => self.screen_vision = on,
             "desktop_control" => self.desktop_control = on,
+            "machines" => self.machines = on,
             _ => return false,
         }
         true
@@ -414,7 +427,36 @@ pub const OPENAI_TOOL_SPECS: &[ToolSpec] = &[
     },
 ];
 
+/// Whether `model` supports Claude 4.6+ / 5+ server tool versions (`20260120` / `20260209`).
+pub fn anthropic_supports_2026_tools(model: &str) -> bool {
+    let tail = model.trim_start_matches("claude-");
+    ["opus-4-6", "opus-4-7", "opus-4-8", "sonnet-4-6"].iter().any(|m| tail.starts_with(m))
+        || tail.split('-').nth(1).and_then(|v| v.parse::<u32>().ok()).is_some_and(|major| major >= 5)
+}
+
+/// Among provider built-ins, ChatGPT plan usage accepts only web search.
+/// Tasuke's own function tools travel separately. Restrict API models only
+/// for known exceptions, including dated snapshots.
+pub fn openai_tool_supported(model: &str, subscription: bool, id: &str) -> bool {
+    if subscription && id != "web_search" {
+        return false;
+    }
+    // https://developers.openai.com/api/docs/models/gpt-5.4-nano
+    !(id == "computer_use" && (model == "gpt-5.4-nano" || model.starts_with("gpt-5.4-nano-")))
+}
+
 impl OpenAiToolsConfig {
+    /// Leave persisted preferences intact so switching back restores them.
+    pub fn for_model(&self, model: &str, subscription: bool) -> std::borrow::Cow<'_, Self> {
+        let mut effective = std::borrow::Cow::Borrowed(self);
+        for spec in OPENAI_TOOL_SPECS {
+            if self.get(spec.id) == Some(true) && !openai_tool_supported(model, subscription, spec.id) {
+                effective.to_mut().set(spec.id, false);
+            }
+        }
+        effective
+    }
+
     pub fn get(&self, id: &str) -> Option<bool> {
         Some(match id {
             "web_search" => self.web_search,
@@ -658,6 +700,20 @@ pub fn parse_csv_list(raw: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn model_changes_preserve_choices_and_never_enable_disabled_tools() {
+        let saved =
+            OpenAiToolsConfig { image_generation: true, computer_use: true, web_search: false, ..Default::default() };
+        assert_eq!(saved.for_model("gpt-6.3-astra", true).enabled_count(), 0);
+        for model in ["gpt-5.4-nano", "gpt-5.4-nano-2026-03-17"] {
+            let nano = saved.for_model(model, false);
+            assert!(!nano.computer_use);
+            assert!(nano.image_generation);
+        }
+        let restored = saved.for_model("gpt-6.3-astra", false);
+        assert!(restored.computer_use && restored.image_generation && !restored.web_search);
+    }
 
     #[test]
     fn defaults_enable_generic_tools_and_cloud_web_search() {

@@ -31,7 +31,7 @@ fn frame(app: &Tasuke, wide: f64, title: &str, words: &str, parts: Vec<Element<M
         container(container(body).max_width(wide)).align_x(Align::Center).padding([0.0, 32.0]).width(Fill)
     };
     let said = column![
-        row![cloth::mark(), text("Tasuke").size(15.0).weight(700.0).color(Color::hex(cloth::SNOW))]
+        row![cloth::mark(), super::brand_name_with_color(app, Some(Color::hex(cloth::SNOW)))]
             .spacing(10.0)
             .align(Align::Center),
         space(6.0),
@@ -160,6 +160,15 @@ fn accounts(app: &Tasuke, narrow: bool) -> Vec<Element<Msg>> {
                 narrow,
             )
         }),
+        divider().edge(Edge::Line).into(),
+        ready(CloudProvider::Google, "Google").unwrap_or_else(|| {
+            way_in(
+                "Google",
+                "Gemini & Claude models via official Antigravity ACP",
+                vec![button("Continue…").on_press(key(CloudProvider::Google)).id("first-run-google").into()],
+                narrow,
+            )
+        }),
     ]
 }
 
@@ -272,9 +281,9 @@ pub fn view(app: &Tasuke, step: &FirstRun) -> Element<Msg> {
                 Some((e, rec)) => frame(app, BOTH, "Hello", words, vec![both(app, e, rec)]),
                 None => {
                     let why = models::why_not_here(hw, app.models.battery, catalog, prefs).unwrap_or_default();
-                    let any = !models::sections(hw, catalog, prefs, &Default::default(), None)
-                        .iter()
-                        .all(|s| s.cards.is_empty());
+                    let any = tasuke_models::Role::ALL.iter().any(|&role| {
+                        !models::section(role, hw, catalog, prefs, &Default::default(), None).cards.is_empty()
+                    });
                     frame(app, WIDE, "Hello", words, mostly_account(app, why, any))
                 }
             }
