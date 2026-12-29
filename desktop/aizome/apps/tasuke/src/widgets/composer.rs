@@ -17,6 +17,7 @@ use aizome_kit::editor::{EditorSnapshot, Granularity, Selection};
 use aizome_kit::element::MsgFn;
 use aizome_kit::hash::PaintHasher;
 use aizome_kit::layout::{Constraints, Length, Point, Rect, Size};
+use aizome_kit::menu::{ActionSpec, ItemSpec, MenuRole, MenuSpec};
 use aizome_kit::sidestep_ui::{Cursor, Ime, Key, KeyEvent, NamedKey, PointerButton, TextLayout, Wrap};
 use aizome_kit::text::TextSpec;
 use aizome_kit::widget::{
@@ -33,6 +34,8 @@ pub struct Composer<Msg> {
     lines: (usize, usize),
     padding: (f64, f64),
     on_action: Option<Rc<dyn Fn(EditorAction) -> Msg>>,
+    on_paste: Option<Rc<dyn Fn(bool) -> Msg>>,
+    on_attach: Option<Msg>,
     on_send: Option<Msg>,
     label: Option<Arc<str>>,
 }
@@ -47,6 +50,8 @@ pub fn composer<Msg>(content: &EditorContent) -> Composer<Msg> {
         lines: (2, 10),
         padding: (12.0, 10.0),
         on_action: None,
+        on_paste: None,
+        on_attach: None,
         on_send: None,
         label: None,
     }
@@ -80,6 +85,19 @@ impl<Msg> Composer<Msg> {
         self
     }
 
+    /// Handle Paste (`plain_text_only = false`) and Paste as Plain Text (`true`)
+    /// through the program so photos and copied files can be attached off the UI thread.
+    pub fn on_paste(mut self, f: impl Fn(bool) -> Msg + 'static) -> Self {
+        self.on_paste = Some(Rc::new(f));
+        self
+    }
+
+    /// Optional "Attach Photos or Files…" action shown in the composer's context menu.
+    pub fn on_attach(mut self, msg: Option<Msg>) -> Self {
+        self.on_attach = msg;
+        self
+    }
+
     /// What Return sends (none: Return does nothing, ⇧Return a new line).
     pub fn on_send(mut self, msg: Option<Msg>) -> Self {
         self.on_send = msg;
@@ -99,6 +117,10 @@ impl<Msg: Clone + Send + 'static> From<Composer<Msg>> for Element<Msg> {
             let f: Rc<dyn Fn(EditorAction) -> MsgFn> = Rc::new(move |a| MsgFn::new(f(a)));
             f
         });
+        let on_paste = c.on_paste.map(|f| {
+            let f: Rc<dyn Fn(bool) -> MsgFn> = Rc::new(move |plain| MsgFn::new(f(plain)));
+            f
+        });
         let w = ComposerWidget {
             text,
             selection: c.snap.selection,
@@ -111,6 +133,8 @@ impl<Msg: Clone + Send + 'static> From<Composer<Msg>> for Element<Msg> {
             lines: c.lines,
             padding: c.padding,
             on_action,
+            on_paste,
+            on_attach: c.on_attach.map(MsgFn::new),
             on_send: c.on_send.map(MsgFn::new),
             label: c.label,
             laid: None,
@@ -136,6 +160,8 @@ struct ComposerWidget {
     lines: (usize, usize),
     padding: (f64, f64),
     on_action: Option<Rc<dyn Fn(EditorAction) -> MsgFn>>,
+    on_paste: Option<Rc<dyn Fn(bool) -> MsgFn>>,
+    on_attach: Option<MsgFn>,
     on_send: Option<MsgFn>,
     label: Option<Arc<str>>,
     laid: Option<TextLayout>,
@@ -226,6 +252,15 @@ impl ComposerWidget {
         if let Some(f) = &self.on_action {
             let m = f(a);
             cx.emit(&m);
+        }
+    }
+
+    fn emit_edit(&self, cx: &mut EventCx, edit: super::lists::Edit) {
+        cx.state::<ComposerState>().goal_x = None;
+        let end = edit.range.start + edit.text.chars().count();
+        self.emit(cx, EditorAction::Replace { range: edit.range, text: edit.text });
+        if edit.selection != Selection::caret(end) {
+            self.emit(cx, EditorAction::Select(edit.selection));
         }
     }
 
@@ -347,13 +382,27 @@ impl ComposerWidget {
         };
         match &k.key {
             Key::Named(NamedKey::Enter) => {
-                if shift || m.alt() || m.control() {
+                if shift && !m.alt() && !m.control() {
+                    if let Some(edit) = super::lists::continue_line(&self.text, sel) {
+                        self.emit_edit(cx, edit);
+                    } else {
+                        self.emit(cx, EditorAction::Newline);
+                    }
+                } else if shift || m.alt() || m.control() {
                     self.emit(cx, EditorAction::Newline);
                 } else if let Some(s) = &self.on_send {
                     cx.emit(s);
                 }
             }
-            Key::Named(NamedKey::Tab) => return Status::Ignored,
+            Key::Named(NamedKey::Tab) => {
+                if !m.alt() && !m.control() && !m.super_key()
+                    && let Some(edit) = super::lists::indent(&self.text, sel, shift)
+                {
+                    self.emit_edit(cx, edit);
+                } else {
+                    return Status::Ignored;
+                }
+            }
             Key::Named(NamedKey::Escape) => return Status::Ignored,
             Key::Named(NamedKey::ArrowLeft) => {
                 let at = if m.super_key() {
@@ -392,24 +441,31 @@ impl ComposerWidget {
             Key::Named(NamedKey::Home) => to(cx, self.visual_line(head).start, false),
             Key::Named(NamedKey::End) => to(cx, self.visual_line(head).end, false),
             Key::Named(NamedKey::Backspace) => {
-                let g = if m.super_key() {
-                    Granularity::Line
-                } else if m.alt() {
-                    Granularity::Word
+                if !m.super_key() && !m.alt() && !m.control()
+                    && let Some(edit) = super::lists::backspace(&self.text, sel)
+                {
+                    self.emit_edit(cx, edit);
                 } else {
-                    Granularity::Char
-                };
-                self.emit(cx, EditorAction::Backspace(g));
+                    let g = if m.super_key() {
+                        Granularity::Line
+                    } else if m.alt() {
+                        Granularity::Word
+                    } else {
+                        Granularity::Char
+                    };
+                    self.emit(cx, EditorAction::Backspace(g));
+                }
             }
             Key::Named(NamedKey::Delete) => {
                 let g = if m.alt() { Granularity::Word } else { Granularity::Char };
                 self.emit(cx, EditorAction::Delete(g));
             }
-            Key::Character(c) if m.super_key() && !m.control() => {
+            Key::Character(c) if (m.super_key() ^ m.control()) && !m.alt() => {
                 let done = match c.to_lowercase().as_str() {
                     "a" => self.command(cx, EditCommand::SelectAll),
                     "c" => self.command(cx, EditCommand::Copy),
                     "x" => self.command(cx, EditCommand::Cut),
+                    "v" if shift => self.command(cx, EditCommand::PasteAsPlainText),
                     "v" => self.command(cx, EditCommand::Paste),
                     "z" if shift => self.command(cx, EditCommand::Redo),
                     "z" => self.command(cx, EditCommand::Undo),
@@ -417,6 +473,11 @@ impl ComposerWidget {
                 };
                 return if done { Status::Handled } else { Status::Ignored };
             }
+            Key::Character(c) if m.super_key() && m.alt() && shift && !m.control() && c.eq_ignore_ascii_case("v") => {
+                let done = self.command(cx, EditCommand::PasteAsPlainText);
+                return if done { Status::Handled } else { Status::Ignored };
+            }
+            _ if m.control() || m.super_key() => return Status::Ignored,
             _ => match &k.text {
                 Some(t) if !t.is_empty() => self.emit(cx, EditorAction::Insert(t.clone())),
                 _ => return Status::Ignored,
@@ -435,6 +496,48 @@ impl ComposerWidget {
         true
     }
 
+    fn context_menu_spec(&self) -> MenuSpec {
+        let has_sel = !self.selection.is_empty();
+        let role = |label: &str, role: MenuRole, enabled: bool| {
+            ItemSpec::Action(ActionSpec {
+                label: label.to_owned(),
+                msg: None,
+                shortcut: None,
+                enabled,
+                checked: false,
+                role: Some(role),
+                key: None,
+                id: None,
+                icon: None,
+                swatch: None,
+            })
+        };
+        let mut items = vec![
+            role("Cut", MenuRole::Cut, has_sel),
+            role("Copy", MenuRole::Copy, has_sel),
+            role("Paste", MenuRole::Paste, true),
+            role("Paste as Plain Text", MenuRole::PasteAsPlainText, true),
+            ItemSpec::Separator,
+            role("Select All", MenuRole::SelectAll, !self.text.is_empty()),
+        ];
+        if let Some(attach) = &self.on_attach {
+            items.push(ItemSpec::Separator);
+            items.push(ItemSpec::Action(ActionSpec {
+                label: "Attach Photos or Files…".to_owned(),
+                msg: Some(attach.clone()),
+                shortcut: None,
+                enabled: true,
+                checked: false,
+                role: None,
+                key: None,
+                id: None,
+                icon: None,
+                swatch: None,
+            }));
+        }
+        MenuSpec { title: String::new(), items, icon: None }
+    }
+
     fn command(&self, cx: &mut EventCx, command: EditCommand) -> bool {
         match command {
             EditCommand::SelectAll => {
@@ -450,13 +553,22 @@ impl ComposerWidget {
                     false
                 }
             }
-            EditCommand::Paste | EditCommand::PasteAsPlainText => match cx.clipboard_text() {
-                Some(t) => {
-                    self.emit(cx, EditorAction::Paste(t));
+            EditCommand::Paste | EditCommand::PasteAsPlainText => {
+                let plain_only = matches!(command, EditCommand::PasteAsPlainText);
+                if let Some(f) = &self.on_paste {
+                    let m = f(plain_only);
+                    cx.emit(&m);
                     true
+                } else {
+                    match cx.clipboard_text() {
+                        Some(t) => {
+                            self.emit(cx, EditorAction::Paste(t));
+                            true
+                        }
+                        None => false,
+                    }
                 }
-                None => false,
-            },
+            }
             EditCommand::Delete => {
                 self.emit(cx, EditorAction::Delete(Granularity::Char));
                 true
@@ -586,6 +698,11 @@ impl Widget for ComposerWidget {
 
     fn event(&mut self, cx: &mut EventCx, event: &Event) -> Status {
         match event {
+            Event::PointerDown { pos, button: PointerButton::Right, .. } => {
+                cx.request_focus();
+                cx.open_context_menu(self.context_menu_spec(), *pos);
+                Status::Handled
+            }
             Event::PointerDown { pos, button: PointerButton::Left, clicks, mods } => {
                 cx.request_focus();
                 cx.capture_pointer();
@@ -707,5 +824,57 @@ impl Widget for ComposerWidget {
 
     fn text(&self) -> Option<&str> {
         Some(&self.text)
+    }
+}
+
+/// Wraps a conversation subtree so `❖V` / `Ctrl+V` (and `⌥⇧❖V` / `Ctrl+Shift+V`)
+/// bubbling up from non-editable widgets (such as transcript prose) still pastes
+/// text, photos, or files into the conversation's composer.
+pub fn paste_catch<Msg: Clone + Send + 'static>(
+    child: impl Into<Element<Msg>>,
+    on_paste: impl Fn(bool) -> Msg + 'static,
+) -> Element<Msg> {
+    let on_paste: Rc<dyn Fn(bool) -> MsgFn> = Rc::new(move |plain| MsgFn::new(on_paste(plain)));
+    Element::new(PasteCatch { on_paste }, vec![child.into()]).width(Length::Fill).height(Length::Fill)
+}
+
+struct PasteCatch {
+    on_paste: Rc<dyn Fn(bool) -> MsgFn>,
+}
+
+impl Widget for PasteCatch {
+    fn name(&self) -> &'static str {
+        "paste-catch"
+    }
+
+    fn layout(&mut self, cx: &mut LayoutCx, bc: Constraints) -> Size {
+        if cx.child_count() == 0 {
+            return bc.constrain(Size::ZERO);
+        }
+        let s = cx.layout_child(0, bc);
+        cx.place_child(0, Point::ZERO);
+        bc.constrain(s)
+    }
+
+    fn event(&mut self, cx: &mut EventCx, event: &Event) -> Status {
+        let Event::Key(k) = event else { return Status::Ignored };
+        if !k.pressed {
+            return Status::Ignored;
+        }
+        let m = k.modifiers;
+        let Key::Character(c) = &k.key else { return Status::Ignored };
+        if !c.eq_ignore_ascii_case("v") {
+            return Status::Ignored;
+        }
+        let plain_only = if (m.super_key() ^ m.control()) && !m.alt() {
+            m.shift()
+        } else if m.super_key() && m.alt() && m.shift() && !m.control() {
+            true
+        } else {
+            return Status::Ignored;
+        };
+        let msg = (self.on_paste)(plain_only);
+        cx.emit(&msg);
+        Status::Handled
     }
 }

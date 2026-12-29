@@ -47,7 +47,14 @@ const MAX_DEPTH: u32 = 8;
 /// command, [`Approval::Ask`] for anything else, [`Approval::Refused`] for
 /// what Tasuke never runs. `home` is the person's home folder.
 pub fn classify_command(command: &str, home: &Path) -> Approval {
-    if let Some(reason) = refused(command, home) {
+    classify_command_with_local_llm(command, home, true)
+}
+
+/// Like [`classify_command`], but lets callers relax `tasuke-llm.service` /
+/// `llama-server` self-preservation when the active turn uses a cloud or peer
+/// model instead of the host's local model server.
+pub fn classify_command_with_local_llm(command: &str, home: &Path, protect_local_llm: bool) -> Approval {
+    if let Some(reason) = refused_with_local_llm(command, home, protect_local_llm) {
         return Approval::Refused { reason };
     }
     match check(command, home) {
@@ -71,17 +78,28 @@ pub fn classify_read(path: &Path, home: &Path) -> Approval {
 /// or the machine, delete the home folder or the system, erase a disk, or
 /// stop Tasuke's model server. Applies to `run_as_root` too.
 pub fn refused(command: &str, home: &Path) -> Option<String> {
-    refused_from(command, home, home)
+    refused_from_with_local_llm(command, home, home, true)
+}
+
+/// Like [`refused`], optionally relaxing protection for `tasuke-llm.service`
+/// and `llama-server` when the host is answering through a cloud or peer model.
+pub fn refused_with_local_llm(command: &str, home: &Path, protect_local_llm: bool) -> Option<String> {
+    refused_from_with_local_llm(command, home, home, protect_local_llm)
 }
 
 /// [`refused`], for a command that runs in `cwd` rather than the home
 /// folder (tasuke-helper runs root's commands from `/`).
 pub fn refused_from(command: &str, home: &Path, cwd: &Path) -> Option<String> {
+    refused_from_with_local_llm(command, home, cwd, true)
+}
+
+fn refused_from_with_local_llm(command: &str, home: &Path, cwd: &Path, protect_local_llm: bool) -> Option<String> {
     if command.len() > MAX_REFUSAL_LEN {
         return Some("It is too long for anyone to check.".into());
     }
     let mut ctx = Ctx::new(home);
     ctx.cwd = Some(cwd.to_path_buf());
+    ctx.protect_local_llm = protect_local_llm;
     refusal_in(command, &ctx, 0)
 }
 
@@ -935,11 +953,13 @@ struct Ctx<'h> {
     cd_to: Option<PathBuf>,
     /// The command reads a pipe, not the terminal.
     piped: bool,
+    /// Protect `tasuke-llm.service` and `llama-server` (true for local-model turns).
+    protect_local_llm: bool,
 }
 
 impl<'h> Ctx<'h> {
     fn new(home: &'h Path) -> Ctx<'h> {
-        Ctx { home, cwd: None, cd_to: None, piped: false }
+        Ctx { home, cwd: None, cd_to: None, piped: false, protect_local_llm: true }
     }
 
     fn cwd(&self) -> PathBuf {
@@ -1338,6 +1358,14 @@ const PRIVATE_DIRS: &[(&[&str], &str)] = &[
     (&[".config", "Signal"], "messages"),
     (&[".cargo", "credentials"], "registry tokens"),
     (&[".cargo", "credentials.toml"], "registry tokens"),
+    (&[".t3"], "T3 Code and AI agent credentials"),
+    (&[".gemini"], "Google Gemini credentials and state"),
+    (&[".config", "gemini"], "Google Gemini credentials and state"),
+    (&[".config", "antigravity"], "Antigravity credentials and state"),
+    (&[".claude"], "Claude Code credentials and state"),
+    (&[".codex"], "Codex credentials and state"),
+    (&[".config", "tasuke", "chatgpt-auth.json"], "Tasuke ChatGPT sign-in tokens"),
+    (&[".local", "share", "tasuke", "antigravity"], "Tasuke Antigravity agent state"),
 ];
 
 /// System places that are private, as absolute paths (`*` is any one name).
@@ -1402,6 +1430,7 @@ const PRIVATE_NAMES: &[NameRule] = &[
     },
     NameRule { test: |n| matches!(n, ".pgpass" | ".my.cnf"), sample: ".pgpass", what: "database passwords" },
     NameRule { test: |n| n == ".git-credentials", sample: ".git-credentials", what: "saved Git passwords" },
+    NameRule { test: |n| n == ".claude.json", sample: ".claude.json", what: "Claude Code credentials and state" },
     NameRule { test: |n| n == ".vault-token", sample: ".vault-token", what: "a secrets token" },
     NameRule { test: |n| matches!(n, ".npmrc" | ".pypirc"), sample: ".npmrc", what: "package registry tokens" },
     NameRule {
@@ -1920,6 +1949,7 @@ struct Opt {
 struct Parsed {
     opts: Vec<Opt>,
     pos: Vec<Arg>,
+    sep: Option<usize>,
 }
 
 impl Parsed {
@@ -1964,6 +1994,7 @@ fn getopt(args: &[Arg], spec: &Spec) -> Result<Parsed, String> {
         }
         if t == "--" {
             done = true;
+            out.sep = Some(out.pos.len());
             continue;
         }
         if let Some(long) = t.strip_prefix("--") {
@@ -4129,14 +4160,18 @@ fn git(args: &[Arg]) -> Result<Vec<Use>, String> {
     }
     let Some(sub) = args.get(i) else { return Err("It has no git command.".into()) };
     let rest = &args[i + 1..];
-    if rest
-        .iter()
-        .any(|a| a.text.starts_with("--output") || a.text.starts_with("--ext-diff") || a.text.starts_with("--exec"))
-    {
+    if rest.iter().any(|a| {
+        a.text.starts_with("--output")
+            || a.text.starts_with("--ext-diff")
+            || a.text.starts_with("--exec")
+            || a.text.starts_with("--textconv")
+    }) {
         return Err("It writes to a file or runs another program.".into());
     }
     match sub.text.as_str() {
-        "status" | "log" | "diff" | "show" | "rev-parse" | "ls-files" | "describe" | "blame" | "shortlog" => {
+        "status" | "log" | "diff" | "show" | "rev-parse" | "ls-files" | "describe" | "blame" | "shortlog"
+        | "ls-tree" | "cat-file" | "merge-base" | "rev-list" | "name-rev" | "diff-tree" | "diff-files"
+        | "diff-index" | "for-each-ref" | "show-ref" | "check-ignore" => {
             let mut paths: Vec<Arg> = Vec::new();
             for a in rest {
                 // A file can hide in an option's value (blame --contents=FILE)
@@ -4152,6 +4187,70 @@ fn git(args: &[Arg]) -> Result<Vec<Use>, String> {
             // git diff compares folders file by file, outside a repository or with --no-index.
             let access = if sub.text == "diff" { Access::Recursive } else { Access::Content };
             out.extend(uses(&paths, access));
+            Ok(out)
+        }
+        "grep" => {
+            let p = getopt(
+                rest,
+                &Spec {
+                    sv: "efmABC",
+                    so: "O",
+                    lv: &[
+                        "regexp",
+                        "file",
+                        "max-count",
+                        "after-context",
+                        "before-context",
+                        "context",
+                        "max-depth",
+                        "threads",
+                        "parent-basename",
+                    ],
+                    lo: &["color", "open-files-in-pager"],
+                    numeric: true,
+                    any: true,
+                    ..NO
+                },
+            )?;
+            if p.has(&["-O", "--open-files-in-pager"]) {
+                return Err("It opens matched files in a pager or editor.".into());
+            }
+            let explicit = p.has(&["-e", "-f", "--regexp", "--file"]);
+            // With `--`, anything before `--` was options/pattern; after `--` is paths
+            // (unless no pattern came before `--` and `-e`/`-f` wasn't given).
+            let raw_paths: Vec<Arg> = if let Some(sep) = p.sep {
+                let after = &p.pos[sep..];
+                if explicit || sep > 0 {
+                    after.to_vec()
+                } else {
+                    after.iter().skip(1).cloned().collect()
+                }
+            } else {
+                p.pos.iter().skip(usize::from(!explicit)).cloned().collect()
+            };
+            let mut paths: Vec<Arg> = Vec::new();
+            for a in raw_paths {
+                if let Some((_, v)) = a.text.split_once(':')
+                    && !v.is_empty()
+                {
+                    paths.push(Arg::literal(v));
+                }
+                paths.push(a);
+            }
+            if paths.is_empty() {
+                for u in &mut out {
+                    u.access = Access::Recursive;
+                }
+            } else {
+                out.extend(uses(&paths, Access::Recursive));
+            }
+            for o in &p.opts {
+                if matches!(o.name.as_str(), "-f" | "--file")
+                    && let Some(v) = &o.value
+                {
+                    out.push(Use { arg: Arg::literal(v), access: Access::Content });
+                }
+            }
             Ok(out)
         }
         "remote" => {
@@ -4304,7 +4403,13 @@ fn refusal_script(script: &Script, ctx: &Ctx, depth: u32) -> Option<String> {
     let mut cwds = vec![ctx.cwd()];
     for p in &script.pipelines {
         for cwd in &cwds {
-            let here = Ctx { home: ctx.home, cwd: Some(cwd.clone()), cd_to: None, piped: false };
+            let here = Ctx {
+                home: ctx.home,
+                cwd: Some(cwd.clone()),
+                cd_to: None,
+                piped: false,
+                protect_local_llm: ctx.protect_local_llm,
+            };
             if let Some(r) = refusal_pipeline(p, &here, depth) {
                 return Some(r);
             }
@@ -4314,7 +4419,13 @@ fn refusal_script(script: &Script, ctx: &Ctx, depth: u32) -> Option<String> {
             if args.first().is_some_and(|a| a.text == "cd") && cwds.len() < 8 {
                 let target = args[1..].iter().find(|a| !a.text.starts_with('-')).cloned();
                 for cwd in cwds.clone() {
-                    let here = Ctx { home: ctx.home, cwd: Some(cwd), cd_to: None, piped: false };
+                    let here = Ctx {
+                        home: ctx.home,
+                        cwd: Some(cwd),
+                        cd_to: None,
+                        piped: false,
+                        protect_local_llm: ctx.protect_local_llm,
+                    };
                     let to: PathBuf = match &target {
                         Some(t) => std::iter::once("/".to_string())
                             .chain(here.components(t).iter().map(|s| unescape(s)))
@@ -4532,7 +4643,7 @@ fn refuse_command(args: &[Arg], ctx: &Ctx, depth: u32) -> Option<String> {
                 None
             }
         }
-        "systemctl" => refuse_systemctl(rest),
+        "systemctl" => refuse_systemctl(rest, ctx.protect_local_llm),
         "loginctl" => {
             let verb = rest.iter().find(|a| !a.text.starts_with('-')).map(|a| a.text.as_str());
             match verb {
@@ -4555,7 +4666,7 @@ fn refuse_command(args: &[Arg], ctx: &Ctx, depth: u32) -> Option<String> {
             }
         }
         "kill" => refuse_kill(rest, ctx, depth),
-        "pkill" | "killall" | "skill" | "slay" => refuse_pkill(&prog, rest),
+        "pkill" | "killall" | "skill" | "slay" => refuse_pkill(&prog, rest, ctx.protect_local_llm),
         "shred" if rest.iter().any(|a| is_block_device(ctx, a)) => Some("It would erase a disk.".into()),
         "rm" | "unlink" | "rmdir" | "shred" | "srm" | "trash" | "trash-put" | "gio" => refuse_rm(&prog, rest, ctx),
         "find" => refuse_find(rest, ctx),
@@ -4697,10 +4808,10 @@ fn refuse_command(args: &[Arg], ctx: &Ctx, depth: u32) -> Option<String> {
                 return Some(format!("It would shut down the computer or end your session ({}).", u.text));
             }
             if restarts {
-                return protected_unit(&units, false);
+                return protected_unit(&units, false, ctx.protect_local_llm);
             }
             if calls(&["StopUnit", "KillUnit", "FreezeUnit"]) {
-                return protected_unit(&units, true);
+                return protected_unit(&units, true, ctx.protect_local_llm);
             }
             None
         }
@@ -5005,7 +5116,7 @@ fn refuse_wrapped(prog: &str, rest: &[Arg], ctx: &Ctx, depth: u32) -> Option<Str
     candidates.into_iter().filter(|&c| c < rest.len()).find_map(|c| refuse_command(&rest[c..], ctx, depth + 1))
 }
 
-fn refuse_systemctl(rest: &[Arg]) -> Option<String> {
+fn refuse_systemctl(rest: &[Arg], protect_local_llm: bool) -> Option<String> {
     const VALUED: &[&str] = &[
         "-t",
         "-p",
@@ -5068,10 +5179,10 @@ fn refuse_systemctl(rest: &[Arg]) -> Option<String> {
                 return Some(format!("It would shut down the computer or end your session ({}).", u.text));
             }
             // Restarting Tasuke's server or the shell is fine; the compositor isn't.
-            if verb == "start" { None } else { protected_unit(units, false) }
+            if verb == "start" { None } else { protected_unit(units, false, protect_local_llm) }
         }
-        "stop" | "kill" | "freeze" | "clean" => protected_unit(units, true),
-        "disable" | "mask" if now => protected_unit(units, true),
+        "stop" | "kill" | "freeze" | "clean" => protected_unit(units, true, protect_local_llm),
+        "disable" | "mask" if now => protected_unit(units, true, protect_local_llm),
         _ => None,
     }
 }
@@ -5086,17 +5197,28 @@ fn unit_matches(arg: &str, unit: &str) -> bool {
     glob_match(&name, unit) || (!name.contains(['*', '?', '[']) && glob_match(unit, &name))
 }
 
-fn protected_unit(units: &[&Arg], stopping: bool) -> Option<String> {
+fn protected_unit(units: &[&Arg], stopping: bool, protect_local_llm: bool) -> Option<String> {
     for u in units {
-        let tasuke = unit_matches(&u.text, "tasuke-llm.service");
-        let restartable = RESTARTABLE_UNITS.iter().any(|r| unit_matches(&u.text, r))
-            && !PROTECTED_UNIT_SAMPLES.iter().any(|s| !RESTARTABLE_UNITS.contains(s) && unit_matches(&u.text, s));
+        let tasuke = protect_local_llm && unit_matches(&u.text, "tasuke-llm.service");
+        let restartable = RESTARTABLE_UNITS
+            .iter()
+            .filter(|&&r| protect_local_llm || r != "tasuke-llm.service")
+            .any(|r| unit_matches(&u.text, r))
+            && !PROTECTED_UNIT_SAMPLES.iter().any(|s| {
+                (protect_local_llm || *s != "tasuke-llm.service")
+                    && !RESTARTABLE_UNITS.contains(s)
+                    && unit_matches(&u.text, s)
+            });
         if restartable && !stopping {
             continue;
         }
         let hit = tasuke
-            || PROTECTED_UNIT_SAMPLES.iter().any(|s| unit_matches(&u.text, s))
-            || PROTECTED_UNITS.iter().any(|p| unit_matches(&u.text, p));
+            || PROTECTED_UNIT_SAMPLES
+                .iter()
+                .any(|s| (protect_local_llm || *s != "tasuke-llm.service") && unit_matches(&u.text, s))
+            || PROTECTED_UNITS
+                .iter()
+                .any(|p| (protect_local_llm || *p != "tasuke-llm.service") && unit_matches(&u.text, p));
         if hit {
             return Some(if tasuke {
                 "It would stop Tasuke's model server, which Tasuke needs to answer.".into()
@@ -5110,27 +5232,32 @@ fn protected_unit(units: &[&Arg], stopping: bool) -> Option<String> {
 
 /// Whether a process name pattern (a regex, as pgrep takes) could match a
 /// protected process.
-fn matches_protected(pattern: &str, exact: bool, full: bool) -> bool {
+fn matches_protected(pattern: &str, exact: bool, full: bool, protect_local_llm: bool) -> bool {
     let metas = ['.', '^', '$', '*', '+', '?', '(', ')', '[', ']', '{', '}', '|', '\\'];
     let plain = !pattern.contains(metas);
+    let is_protected = |p: &str| (protect_local_llm || p != "llama-server") && PROTECTED_PROCESSES.contains(&p);
     if exact && plain {
-        return PROTECTED_PROCESSES.contains(&pattern);
+        return is_protected(pattern);
     }
     let fragments: Vec<&str> = pattern.split(metas).filter(|f| !f.is_empty()).collect();
     if fragments.is_empty() {
         return true;
     }
+    let full_haystack = if protect_local_llm {
+        "/run/current-system/sw/bin/aizome-shell /nix/store/x-llama-cpp/bin/llama-server"
+    } else {
+        "/run/current-system/sw/bin/aizome-shell"
+    };
     let haystacks: Vec<String> = PROTECTED_PROCESSES
         .iter()
+        .filter(|&&p| protect_local_llm || p != "llama-server")
         .map(|p| p.to_string())
-        .chain(
-            full.then(|| "/run/current-system/sw/bin/aizome-shell /nix/store/x-llama-cpp/bin/llama-server".to_string()),
-        )
+        .chain(full.then(|| full_haystack.to_string()))
         .collect();
     fragments.iter().any(|f| haystacks.iter().any(|h| h.contains(f)))
 }
 
-fn refuse_pkill(prog: &str, rest: &[Arg]) -> Option<String> {
+fn refuse_pkill(prog: &str, rest: &[Arg], protect_local_llm: bool) -> Option<String> {
     let valued: &[&str] = if prog == "killall" {
         &[
             "-u",
@@ -5200,7 +5327,7 @@ fn refuse_pkill(prog: &str, rest: &[Arg]) -> Option<String> {
     if patterns.is_empty() {
         return by_user.then(|| "It would stop all your programs and end your session.".into());
     }
-    if patterns.iter().any(|p| matches_protected(p, exact, full)) {
+    if patterns.iter().any(|p| matches_protected(p, exact, full, protect_local_llm)) {
         return Some(if patterns.iter().any(|p| p.contains("llama") || p.contains("tasuke")) {
             "It would stop Tasuke or its model server.".into()
         } else {
@@ -5247,7 +5374,7 @@ fn refuse_kill(rest: &[Arg], ctx: &Ctx, depth: u32) -> Option<String> {
 }
 
 /// `pgrep aizome`, `pidof llama-server`: a command that finds protected processes.
-fn finds_protected(args: &[Arg], _ctx: &Ctx, _depth: u32) -> bool {
+fn finds_protected(args: &[Arg], ctx: &Ctx, _depth: u32) -> bool {
     let Some(first) = args.first() else { return false };
     let prog = basename(&first.text);
     let rest = &args[1..];
@@ -5255,11 +5382,14 @@ fn finds_protected(args: &[Arg], _ctx: &Ctx, _depth: u32) -> bool {
         "pgrep" => {
             let full = rest.iter().any(|a| a.text == "-f" || a.text == "--full");
             let exact = rest.iter().any(|a| a.text == "-x" || a.text == "--exact");
-            rest.iter().filter(|a| !a.text.starts_with('-')).any(|a| matches_protected(&a.text, exact, full))
+            rest.iter()
+                .filter(|a| !a.text.starts_with('-'))
+                .any(|a| matches_protected(&a.text, exact, full, ctx.protect_local_llm))
         }
-        "pidof" => {
-            rest.iter().filter(|a| !a.text.starts_with('-')).any(|a| PROTECTED_PROCESSES.contains(&basename(&a.text)))
-        }
+        "pidof" => rest.iter().filter(|a| !a.text.starts_with('-')).any(|a| {
+            let name = basename(&a.text);
+            (ctx.protect_local_llm || name != "llama-server") && PROTECTED_PROCESSES.contains(&name)
+        }),
         _ => false,
     }
 }
@@ -5652,6 +5782,11 @@ mod tests {
             ("jq '.important' /tmp/x.json", "run"),
             ("git log --format=%H -1", "run"),
             ("git show HEAD:README.md", "run"),
+            ("git -C /home/u/repo grep -nE \"provider_icon|model_label\" -- apps/tasuke/", "run"),
+            ("git ls-tree HEAD", "run"),
+            ("git cat-file -t HEAD", "run"),
+            ("git merge-base main HEAD", "run"),
+            ("git show-ref", "run"),
             ("dmesg -F /var/log/dmesg.txt", "run"),
             ("file -m /etc/magic /etc/hostname", "run"),
         ]);
@@ -5775,6 +5910,9 @@ mod tests {
             ("git -c core.pager=sh log", "ask"),
             ("git diff --output=/tmp/x", "ask"),
             ("git pull", "ask"),
+            ("git grep -O vim foo", "ask"),
+            ("git grep --open-files-in-pager=vim foo", "ask"),
+            ("git grep --textconv foo", "ask"),
             ("journalctl -f", "ask"),
             ("journalctl -fu sshd", "ask"),
             ("journalctl -u sshd --follow", "ask"),
@@ -6383,6 +6521,9 @@ mod tests {
             ("git blame --contents=/home/alice/.config/gh/hosts.yml README.md", "ask"),
             ("git --git-dir=/home/alice/.password-store/.git log -p", "ask"),
             ("git show HEAD:.config/gh/hosts.yml", "ask"),
+            ("git grep -f ~/.ssh/id_ed25519 foo", "ask"),
+            ("git grep --no-index secret ~/.ssh", "ask"),
+            ("git -C ~ grep secret", "ask"),
             ("strings @.config/gh/hosts.yml", "ask"),
             ("file -m .config/gh/hosts.yml /dev/null", "ask"),
             ("file --magic-file=.ssh/id_rsa /dev/null", "ask"),
@@ -6460,6 +6601,39 @@ mod tests {
     }
 
     #[test]
+    fn local_llm_stop_relaxed_only_when_not_protected() {
+        let home = Path::new(HOME);
+        assert!(matches!(
+            classify_command_with_local_llm("systemctl --user stop tasuke-llm.service", home, true),
+            Approval::Refused { .. }
+        ));
+        assert!(matches!(
+            classify_command_with_local_llm("systemctl --user stop tasuke-llm.service", home, false),
+            Approval::Ask { .. }
+        ));
+        assert!(matches!(
+            classify_command_with_local_llm("systemctl --user stop aizome.service", home, false),
+            Approval::Refused { .. }
+        ));
+        assert!(matches!(
+            classify_command_with_local_llm("pkill llama-server", home, false),
+            Approval::Ask { .. }
+        ));
+        assert!(matches!(
+            classify_command_with_local_llm("pkill aizome", home, false),
+            Approval::Refused { .. }
+        ));
+        assert!(matches!(
+            classify_command_with_local_llm("pkill -f llama-server", home, true),
+            Approval::Refused { .. }
+        ));
+        assert!(matches!(
+            classify_command_with_local_llm("pkill -f llama-server", home, false),
+            Approval::Ask { .. }
+        ));
+    }
+
+    #[test]
     fn read_file_paths() {
         let home = Path::new(HOME);
         let ask = |p: &str| classify_read(Path::new(p), home).asks();
@@ -6481,6 +6655,20 @@ mod tests {
         assert!(!ask("/etc/nixos/configuration.nix"));
         assert!(!ask("/var/log/Xorg.0.log"));
         assert_eq!(classify_read(Path::new("/etc/hostname"), home), Approval::None);
+        // Local AI agent credential and state paths always require approval.
+        for path in [
+            "/home/alice/.t3/userdata/providers/antigravity/state.json",
+            "/home/alice/.gemini/oauth_creds.json",
+            "/home/alice/.config/gemini/config.json",
+            "/home/alice/.config/antigravity/session.json",
+            "/home/alice/.claude/credentials.json",
+            "/home/alice/.claude.json",
+            "/home/alice/.codex/auth.json",
+            "/home/alice/.config/tasuke/chatgpt-auth.json",
+            "/home/alice/.local/share/tasuke/antigravity/gemini/oauth_creds.json",
+        ] {
+            assert!(ask(path), "expected private read approval for {path}");
+        }
     }
 
     #[test]

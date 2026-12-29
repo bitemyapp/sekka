@@ -5,6 +5,7 @@
 //!
 //! [`prose`]: crate::widgets::prose
 
+use std::path::Path;
 use std::rc::Rc;
 
 use aizome_kit::prelude::*;
@@ -15,18 +16,26 @@ use super::{Align as CellAlign, Block, Callout, Doc, Item, Run};
 use crate::widgets::prose::prose;
 
 /// How a document is drawn, and what its links and buttons send.
-pub struct Look<Msg> {
+pub struct Look<'a, Msg> {
     /// Body text's size, in points.
     pub size: f64,
     pub open: Rc<dyn Fn(String) -> Msg>,
     pub copy: Rc<dyn Fn(String) -> Msg>,
+    /// Renders an inline local image block `(path, alt, url)`.
+    pub image: Rc<dyn Fn(&Path, &str, &str) -> Element<Msg> + 'a>,
     /// `Text` for an answer, quieter for thinking.
     pub role: Role,
 }
 
-impl<Msg> Clone for Look<Msg> {
+impl<Msg> Clone for Look<'_, Msg> {
     fn clone(&self) -> Self {
-        Look { size: self.size, open: self.open.clone(), copy: self.copy.clone(), role: self.role }
+        Look {
+            size: self.size,
+            open: self.open.clone(),
+            copy: self.copy.clone(),
+            image: self.image.clone(),
+            role: self.role,
+        }
     }
 }
 
@@ -60,7 +69,7 @@ fn span(run: &Run, size: f64) -> (Span, Option<String>) {
 
 fn paragraph<Msg: Clone + Send + 'static>(
     runs: &[Run],
-    look: &Look<Msg>,
+    look: &Look<'_, Msg>,
     size: f64,
     weight: Option<f32>,
 ) -> Element<Msg> {
@@ -86,15 +95,15 @@ fn paragraph<Msg: Clone + Send + 'static>(
 }
 
 /// The document.
-pub fn doc<Msg: Clone + Send + 'static>(doc: &Doc, look: &Look<Msg>) -> Element<Msg> {
+pub fn doc<Msg: Clone + Send + 'static>(doc: &Doc, look: &Look<'_, Msg>) -> Element<Msg> {
     blocks(&doc.blocks, look)
 }
 
-fn blocks<Msg: Clone + Send + 'static>(blocks: &[Block], look: &Look<Msg>) -> Element<Msg> {
+fn blocks<Msg: Clone + Send + 'static>(blocks: &[Block], look: &Look<'_, Msg>) -> Element<Msg> {
     column_of(blocks.iter().map(|b| block(b, look)).collect()).spacing(10.0).width(Fill).into()
 }
 
-fn block<Msg: Clone + Send + 'static>(block: &Block, look: &Look<Msg>) -> Element<Msg> {
+fn block<Msg: Clone + Send + 'static>(block: &Block, look: &Look<'_, Msg>) -> Element<Msg> {
     match block {
         Block::Paragraph(runs) => paragraph(runs, look, look.size, None),
         Block::Heading { level, runs } => {
@@ -118,6 +127,7 @@ fn block<Msg: Clone + Send + 'static>(block: &Block, look: &Look<Msg>) -> Elemen
         Block::Callout { kind, blocks: inner } => callout(*kind, inner, look),
         Block::List { start, items } => list(*start, items, look),
         Block::Table { aligns, head, rows } => table_block(aligns, head, rows, look),
+        Block::Image { path, alt, url } => (look.image)(path, alt, url),
         Block::Rule => container(divider()).padding([4.0, 0.0]).width(Fill).into(),
     }
 }
@@ -126,7 +136,7 @@ fn code_block<Msg: Clone + Send + 'static>(
     lang: &str,
     source: &std::sync::Arc<str>,
     lines: &std::sync::Arc<Vec<Vec<Run>>>,
-    look: &Look<Msg>,
+    look: &Look<'_, Msg>,
 ) -> Element<Msg> {
     let size = look.size * 0.9;
     let mut spans = Vec::with_capacity(lines.iter().map(Vec::len).sum::<usize>() + lines.len());
@@ -158,7 +168,7 @@ fn code_block<Msg: Clone + Send + 'static>(
     container(column![header, divider(), body].width(Fill)).fill(Tone::Sunk).border(Edge::Line).width(Fill).into()
 }
 
-fn callout<Msg: Clone + Send + 'static>(kind: Callout, inner: &[Block], look: &Look<Msg>) -> Element<Msg> {
+fn callout<Msg: Clone + Send + 'static>(kind: Callout, inner: &[Block], look: &Look<'_, Msg>) -> Element<Msg> {
     let glyph = match kind {
         Callout::Note => Icon::Info,
         Callout::Tip => Icon::Star,
@@ -176,7 +186,7 @@ fn callout<Msg: Clone + Send + 'static>(kind: Callout, inner: &[Block], look: &L
         .into()
 }
 
-fn list<Msg: Clone + Send + 'static>(start: Option<u64>, items: &[Item], look: &Look<Msg>) -> Element<Msg> {
+fn list<Msg: Clone + Send + 'static>(start: Option<u64>, items: &[Item], look: &Look<'_, Msg>) -> Element<Msg> {
     let rows = items
         .iter()
         .enumerate()
@@ -208,7 +218,7 @@ fn table_block<Msg: Clone + Send + 'static>(
     aligns: &[CellAlign],
     head: &[Vec<Run>],
     rows: &[Vec<Vec<Run>>],
-    look: &Look<Msg>,
+    look: &Look<'_, Msg>,
 ) -> Element<Msg> {
     let columns = head.len().max(rows.iter().map(Vec::len).max().unwrap_or(0));
     if columns == 0 {

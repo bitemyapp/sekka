@@ -2,9 +2,12 @@
 
 use serde::{Deserialize, Serialize};
 use tasuke_agent::{
-    CallId, CaptureTarget, Decision, Entry, Event, Level, PreflightInfo, SessionId, Timestamp, TurnNumber, VisionPolicy,
+    CallId, CaptureTarget, Decision, Entry, Event, Level, PreflightInfo, SessionId, Timestamp, ToolCall, ToolOutput,
+    TurnNumber, VisionPolicy,
 };
-use tasuke_models::{CloudProvider, ToolsConfig};
+use tasuke_models::{
+    CloudProvider, MachineTelemetry, ProviderProbeOutcome, RateLimitStore, ToolsConfig, UsageRange, UsageReport,
+};
 
 use crate::chime::ChimeKind;
 use crate::voice::{VoiceState, VoiceTrigger};
@@ -33,6 +36,8 @@ pub struct TurnOverrides {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub auto_approve_commands: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub permission_mode: Option<tasuke_models::PermissionMode>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub tools: Option<ToolsConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub desktop_control: Option<bool>,
@@ -50,6 +55,12 @@ pub struct TurnOverrides {
     pub model: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub provider: Option<CloudProvider>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model_host: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thinking_effort: Option<tasuke_models::ThinkingEffort>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<tasuke_agent::Attachment>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub base_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -120,6 +131,12 @@ pub enum Request {
         call_id: CallId,
         decision: Decision,
     },
+    /// Update Act / permission mode for subsequent tool calls on an active turn.
+    SetTurnMode {
+        session_id: SessionId,
+        act: bool,
+        permission_mode: tasuke_models::PermissionMode,
+    },
     /// Cancel a running turn (including voice barge-in).
     Cancel {
         session_id: SessionId,
@@ -162,6 +179,38 @@ pub enum Request {
         level: Level,
         title: String,
         body: String,
+    },
+    /// Execute one sandboxed tool call on this daemon without starting a turn.
+    RunTool {
+        name: String,
+        #[serde(default)]
+        arguments: serde_json::Value,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        act: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        permission_mode: Option<tasuke_models::PermissionMode>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project: Option<String>,
+    },
+    /// Answer a pending remote tool approval card from the same caller.
+    ApproveTool {
+        approval_id: String,
+        decision: Decision,
+    },
+    /// Query historical token usage and API-equivalent cost rollups on this machine.
+    GetUsage {
+        #[serde(default)]
+        range: UsageRange,
+    },
+    /// Return stored cloud provider rate limits, optionally refreshing via cached official CLI probes.
+    GetLimits {
+        #[serde(default)]
+        refresh: bool,
+    },
+    /// Return live performance and hardware-life telemetry for this machine.
+    GetTelemetry {
+        #[serde(default)]
+        refresh: bool,
     },
     /// Upgrade this socket connection into a live push stream of [`DaemonEvent`]s.
     Subscribe {
@@ -214,8 +263,44 @@ pub enum ResponseData {
         session_id: SessionId,
         turn_id: u64,
     },
+    ToolResult(RemoteToolResult),
+    Usage(UsageReport),
+    Limits {
+        store: RateLimitStore,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        outcomes: Vec<ProviderProbeOutcome>,
+    },
+    Telemetry(MachineTelemetry),
     Accepted,
     Subscribed,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum RemoteToolResult {
+    Completed {
+        call: ToolCall,
+        output: ToolOutput,
+    },
+    NeedsApproval {
+        approval_id: String,
+        call: ToolCall,
+        reason: String,
+    },
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeCapabilities {
+    pub has_model: bool,
+    pub remote_tools: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hardware: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub projects: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared_models_port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shared_models: Vec<tasuke_models::SharedModelInfo>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -232,6 +317,9 @@ pub struct DaemonStatus {
     pub pid: u32,
     pub version: u32,
     pub socket: String,
+    /// This machine's hostname, so a client across the tailnet can name it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hostname: Option<String>,
     pub active_turns: usize,
     pub subscribers: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -258,6 +346,12 @@ pub struct DaemonStatus {
     pub provider: Option<CloudProvider>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub latest_vision: Option<PreflightInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<NodeCapabilities>,
+    /// True when this daemon supports thin-client window turns (`model_host`,
+    /// `thinking_effort`, `attachments`, and `SetTurnMode`).
+    #[serde(default)]
+    pub thin_client_turns: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -269,19 +363,27 @@ pub struct SessionSummary {
     pub created: Timestamp,
     pub updated: Timestamp,
     pub running: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pinned: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "entry", rename_all = "snake_case")]
 pub enum TranscriptEntry {
-    User { turn: TurnNumber, text: String, at: Timestamp },
+    User {
+        turn: TurnNumber,
+        text: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        attachments: Vec<tasuke_agent::Attachment>,
+        at: Timestamp,
+    },
     Event { turn: TurnNumber, event: Event },
 }
 
 impl From<Entry> for TranscriptEntry {
     fn from(value: Entry) -> TranscriptEntry {
         match value {
-            Entry::User { turn, text, at } => TranscriptEntry::User { turn, text, at },
+            Entry::User { turn, text, attachments, at } => TranscriptEntry::User { turn, text, attachments, at },
             Entry::Event { turn, event } => TranscriptEntry::Event { turn, event },
         }
     }
@@ -296,6 +398,8 @@ pub enum DaemonEvent {
         session_id: SessionId,
         turn_id: u64,
         text: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        attachments: Vec<tasuke_agent::Attachment>,
         at: Timestamp,
         #[serde(default)]
         source: TurnSource,
@@ -352,6 +456,13 @@ mod tests {
                 tts_output: Some(true),
                 screen_vision: Some(true),
                 vision_policy: Some(VisionPolicy::Auto),
+                thinking_effort: Some(tasuke_models::ThinkingEffort::High),
+                attachments: vec![tasuke_agent::Attachment {
+                    path: std::path::PathBuf::from("/tmp/note.txt"),
+                    name: "note.txt".into(),
+                    mime: "text/plain".into(),
+                    bytes: 4,
+                }],
                 ..TurnOverrides::default()
             },
             preflight_frame_id: Some(7),
@@ -359,6 +470,30 @@ mod tests {
         let raw = serde_json::to_string(&req).unwrap();
         let parsed: WireRequest = serde_json::from_str(&raw).unwrap();
         assert_eq!(parsed, req);
+
+        let set_mode = WireRequest::new(Request::SetTurnMode {
+            session_id: SessionId::parse("s-1").unwrap(),
+            act: true,
+            permission_mode: tasuke_models::PermissionMode::Auto,
+        });
+        let raw_sm = serde_json::to_string(&set_mode).unwrap();
+        assert_eq!(serde_json::from_str::<WireRequest>(&raw_sm).unwrap(), set_mode);
+
+        let prompt_ev = DaemonEvent::TurnPrompt {
+            session_id: SessionId::parse("s-1").unwrap(),
+            turn_id: 2,
+            text: String::new(),
+            attachments: vec![tasuke_agent::Attachment {
+                path: std::path::PathBuf::from("/tmp/pic.png"),
+                name: "pic.png".into(),
+                mime: "image/png".into(),
+                bytes: 12,
+            }],
+            at: Timestamp::now(),
+            source: TurnSource::Chat,
+        };
+        let raw_pe = serde_json::to_string(&prompt_ev).unwrap();
+        assert_eq!(serde_json::from_str::<DaemonEvent>(&raw_pe).unwrap(), prompt_ev);
 
         let ev = DaemonEvent::WatcherAlert {
             source: "checkup".into(),
@@ -368,5 +503,82 @@ mod tests {
         };
         let raw_ev = serde_json::to_string(&ev).unwrap();
         assert_eq!(serde_json::from_str::<DaemonEvent>(&raw_ev).unwrap(), ev);
+
+        let run_tool = WireRequest::new(Request::RunTool {
+            name: "run_command".into(),
+            arguments: serde_json::json!({"command": "uptime", "purpose": "check load"}),
+            act: Some(false),
+            permission_mode: Some(tasuke_models::PermissionMode::Manual),
+            project: Some("sekka".into()),
+        });
+        let raw_rt = serde_json::to_string(&run_tool).unwrap();
+        assert_eq!(serde_json::from_str::<WireRequest>(&raw_rt).unwrap(), run_tool);
+
+        let approve_tool = WireRequest::new(Request::ApproveTool {
+            approval_id: "rt_abcd".into(),
+            decision: Decision::Allow,
+        });
+        let raw_at = serde_json::to_string(&approve_tool).unwrap();
+        assert_eq!(serde_json::from_str::<WireRequest>(&raw_at).unwrap(), approve_tool);
+
+        let result = Response::ok(ResponseData::ToolResult(RemoteToolResult::NeedsApproval {
+            approval_id: "rt_abcd".into(),
+            call: ToolCall::RunCommand {
+                command: "touch /tmp/x".into(),
+                purpose: "test".into(),
+                timeout_seconds: 60,
+            },
+            reason: "It may change something.".into(),
+        }));
+        let raw_res = serde_json::to_string(&result).unwrap();
+        assert_eq!(serde_json::from_str::<Response>(&raw_res).unwrap(), result);
+
+        let status = DaemonStatus {
+            pid: 1,
+            version: PROTOCOL_VERSION,
+            socket: "/tmp/agent.sock".into(),
+            hostname: Some("sekka-5090".into()),
+            active_turns: 0,
+            subscribers: 0,
+            voice_session: None,
+            voice_state: VoiceState::Idle,
+            voice_trigger: VoiceTrigger::default(),
+            wake_active: false,
+            tts_backend: None,
+            tts_configured: None,
+            tts_engines: Vec::new(),
+            tts_error: None,
+            last_tts_latency_ms: None,
+            model: None,
+            provider: None,
+            latest_vision: None,
+            capabilities: Some(NodeCapabilities {
+                has_model: false,
+                remote_tools: true,
+                hardware: Some("RTX 5090 32 GB · 64 GB RAM".into()),
+                projects: vec!["sekka".into()],
+                shared_models_port: None,
+                shared_models: Vec::new(),
+            }),
+            thin_client_turns: true,
+        };
+        let raw_st = serde_json::to_string(&status).unwrap();
+        assert_eq!(serde_json::from_str::<DaemonStatus>(&raw_st).unwrap(), status);
+
+        let usage_req = WireRequest::new(Request::GetUsage { range: UsageRange::Days30 });
+        assert_eq!(serde_json::from_str::<WireRequest>(&serde_json::to_string(&usage_req).unwrap()).unwrap(), usage_req);
+
+        let limits_req = WireRequest::new(Request::GetLimits { refresh: true });
+        assert_eq!(serde_json::from_str::<WireRequest>(&serde_json::to_string(&limits_req).unwrap()).unwrap(), limits_req);
+
+        let limits_res = Response::ok(ResponseData::Limits {
+            store: RateLimitStore::default(),
+            outcomes: vec![ProviderProbeOutcome {
+                provider: Some(CloudProvider::Google),
+                source: "Antigravity CLI".into(),
+                state: tasuke_models::ProbeState::Cached,
+            }],
+        });
+        assert_eq!(serde_json::from_str::<Response>(&serde_json::to_string(&limits_res).unwrap()).unwrap(), limits_res);
     }
 }
