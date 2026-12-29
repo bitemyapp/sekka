@@ -1,0 +1,24 @@
+--- a/apps/kids/src/app.rs
++++ b/apps/kids/src/app.rs
+@@ -288,8 +288,8 @@
+                     form_row(
+                         "Minutes a day",
+                         stepper(f64::from(f.minutes))
+-                            .range(5.0..=240.0)
+-                            .step(5.0)
++                            .range(ValueRange::new(5.0, 240.0).unwrap())
++                            .step(PositiveStep::new(5.0).unwrap())
+                             .suffix(" min")
+                             .on_change(move |v| m(FormMsg::Minutes(v)))
+                     )
+--- a/crates/sekka-kid-kit/src/report_view.rs
++++ b/crates/sekka-kid-kit/src/report_view.rs
+@@ -94,7 +94,7 @@
+     .padding([10.0, 14.0])
+     .fill(Tone::Raised)
+     .border(Edge::Line)
+-    .width(Length::FillPortion(1))
++    .width(Length::fill_portion::<1>())
+     .into()
+ }
+ 

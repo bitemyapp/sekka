@@ -144,8 +144,47 @@ fn merge(own: Vec<Application>, sources: &[CatalogSource]) -> Vec<Application> {
     theirs
 }
 
-/// Refuse new unavailable selections before the helper writes configuration.
-/// Existing selections may be removed, including after their source disappears.
+/// Existing ids plus `add_id` and every application it transitively requires
+/// in the same setting, without duplicates.
+pub fn with_requires(apps: &[Application], setting: &str, existing: &[String], add_id: &str) -> Vec<String> {
+    let mut ids = existing.to_vec();
+    if !ids.iter().any(|id| id == add_id) {
+        ids.push(add_id.to_owned());
+    }
+    loop {
+        let before = ids.len();
+        let current = ids.clone();
+        for id in &current {
+            if let Some(app) = apps.iter().find(|a| a.id == *id && a.setting.as_deref() == Some(setting)) {
+                for req in &app.requires {
+                    if !ids.contains(req) {
+                        ids.push(req.clone());
+                    }
+                }
+            }
+        }
+        if ids.len() == before {
+            break;
+        }
+    }
+    ids
+}
+
+/// Selected applications in `setting` that require `id`.
+pub fn dependents<'a>(apps: &'a [Application], setting: &str, selected: &[String], id: &str) -> Vec<&'a Application> {
+    apps.iter()
+        .filter(|a| {
+            a.setting.as_deref() == Some(setting)
+                && selected.iter().any(|s| s == &a.id)
+                && a.requires.iter().any(|req| req == id)
+        })
+        .collect()
+}
+
+/// Refuse new unavailable selections or broken `requires` dependencies before
+/// the helper writes configuration. Existing selections may be removed,
+/// including after their source disappears, unless another kept application
+/// requires them.
 pub fn validate_selection(
     apps: &[Application],
     setting: &str,
@@ -159,6 +198,23 @@ pub fn validate_selection(
             .ok_or_else(|| format!("{id} isn't an application offered through {setting}"))?;
         if let Some(reason) = &app.unavailable {
             return Err(format!("{}: {reason}", app.name));
+        }
+    }
+    for id in requested {
+        let Some(app) = apps.iter().find(|a| a.id == *id && a.setting.as_deref() == Some(setting)) else {
+            continue;
+        };
+        for req in &app.requires {
+            if !requested.contains(req) && (!previous.contains(id) || previous.contains(req)) {
+                let req_name = apps
+                    .iter()
+                    .find(|a| a.id == *req && a.setting.as_deref() == Some(setting))
+                    .map_or(req.as_str(), |a| a.name.as_str());
+                if previous.contains(req) {
+                    return Err(format!("{} requires {req_name}. Remove {} first.", app.name, app.name));
+                }
+                return Err(format!("{} requires {req_name}.", app.name));
+            }
         }
     }
     Ok(())
@@ -331,6 +387,34 @@ mod tests {
         assert!(validate_selection(&apps, "calamares.applications", &requested, &[]).is_ok());
         assert!(validate_selection(&apps, "another.setting", &[], &requested).is_err());
         assert!(validate_selection(&apps, "calamares.applications", &[], &["unknown".into()]).is_err());
+    }
+
+    #[test]
+    fn required_companions_must_be_installed_and_cannot_be_removed_while_needed() {
+        let apps = with_system_catalog(
+            "edutainment",
+            r#"[{"id":"sekka-kids","name":"Sekka Kids","description":"Profiles.","category":"Edutainment","packages":["sekka-kids"]},
+                {"id":"anzan","name":"Anzan","description":"Abacus.","category":"Edutainment","packages":["sekka-anzan"],"requires":["sekka-kids"]},
+                {"id":"ondoku","name":"Ondoku","description":"Reading.","category":"Edutainment","packages":["sekka-ondoku"],"requires":["sekka-kids"]}]"#,
+        );
+        let setting = "calamares.applications";
+        let added = with_requires(&apps, setting, &[], "anzan");
+        assert_eq!(added, ["anzan", "sekka-kids"]);
+        assert!(validate_selection(&apps, setting, &[], &added).is_ok());
+        // Adding Anzan without Sekka Kids is rejected.
+        let err = validate_selection(&apps, setting, &[], &["anzan".into()]).unwrap_err();
+        assert!(err.contains("Anzan") && err.contains("Sekka Kids"), "{err}");
+        // Removing Sekka Kids while Anzan remains is rejected.
+        let err = validate_selection(&apps, setting, &added, &["anzan".into()]).unwrap_err();
+        assert!(err.contains("Anzan") && err.contains("Sekka Kids") && err.contains("Remove Anzan first"), "{err}");
+        // Dependents lists every kept app that requires Sekka Kids.
+        let both = vec!["sekka-kids".into(), "anzan".into(), "ondoku".into()];
+        let deps: Vec<&str> =
+            dependents(&apps, setting, &both, "sekka-kids").into_iter().map(|a| a.id.as_str()).collect();
+        assert_eq!(deps, ["anzan", "ondoku"]);
+        // Removing Anzan while keeping Sekka Kids, or removing both, is allowed.
+        assert!(validate_selection(&apps, setting, &added, &["sekka-kids".into()]).is_ok());
+        assert!(validate_selection(&apps, setting, &added, &[]).is_ok());
     }
 
     #[test]

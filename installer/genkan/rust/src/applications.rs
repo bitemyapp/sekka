@@ -159,6 +159,52 @@ mod tests {
         );
     }
     #[test]
+    fn edutainment_apps_imply_sekka_kids_and_are_download_only_and_free() {
+        let edutainment: Vec<_> = catalog()
+            .iter()
+            .filter(|app| app.category == "Edutainment")
+            .collect();
+        assert!(edutainment.iter().any(|app| app.id == "sekka-kids"));
+        assert!(edutainment.iter().any(|app| app.id == "anzan"));
+        assert!(edutainment.iter().any(|app| app.id == "ondoku"));
+        for app in &edutainment {
+            assert!(
+                !app.preload,
+                "{} should not be preloaded on the ISO",
+                app.id
+            );
+            assert!(!app.unfree, "{} should be free software", app.id);
+            assert!(!default_selection().contains(&app.id));
+            if app.id != "sekka-kids" {
+                assert!(
+                    app.requires.iter().any(|id| id == "sekka-kids"),
+                    "{} must require sekka-kids",
+                    app.id
+                );
+            }
+        }
+        for (input, expected) in [
+            (vec!["sekka-kids"], vec!["sekka-kids"]),
+            (vec!["anzan"], vec!["sekka-kids", "anzan"]),
+            (vec!["ondoku"], vec!["sekka-kids", "ondoku"]),
+            (
+                vec!["anzan", "ondoku"],
+                vec!["sekka-kids", "anzan", "ondoku"],
+            ),
+        ] {
+            let selection =
+                ApplicationSelection::parse(input.into_iter().map(String::from).collect(), false)
+                    .unwrap();
+            assert_eq!(selection.ids(), expected);
+            assert_eq!(
+                ApplicationSelection::parse(selection.ids(), false)
+                    .unwrap()
+                    .ids(),
+                expected
+            );
+        }
+    }
+    #[test]
     fn rejects_unknown_duplicate_and_disallowed_unfree_selections() {
         for ids in [
             vec!["unknown".into()],

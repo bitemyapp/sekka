@@ -19,7 +19,19 @@ let
   # in calamares.applications: fish comes with Aizome now, and turns on
   # calamares.fish elsewhere (../system/fish).
   retired = [ "fish" ];
-  ids = lib.subtractLists retired config.calamares.applications;
+  explicitIds = lib.subtractLists retired config.calamares.applications;
+  # Installing any Edutainment app always installs Sekka Kids regardless of
+  # whether sekka-kids was listed explicitly in calamares.applications.
+  needsSekkaKids = builtins.any (
+    app:
+    builtins.elem app.id explicitIds
+    && ((app.category or null) == "Edutainment" || builtins.elem "sekka-kids" (app.requires or [ ]))
+  ) catalog;
+  ids =
+    if needsSekkaKids && !(builtins.elem "sekka-kids" explicitIds) then
+      explicitIds ++ [ "sekka-kids" ]
+    else
+      explicitIds;
   has = id: builtins.elem id ids;
   selected = builtins.filter (app: has app.id) catalog;
   # Where each source's packages come from; Nixpkgs' otherwise.
@@ -159,7 +171,7 @@ in
   config = {
     assertions = [
       {
-        assertion = lib.length ids == lib.length (lib.unique ids);
+        assertion = lib.length explicitIds == lib.length (lib.unique explicitIds);
         message = "Duplicate installer applications.";
       }
       {

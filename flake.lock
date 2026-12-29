@@ -593,6 +593,7 @@
         "fh": "fh",
         "nixpkgs": "nixpkgs_5",
         "omp": "omp",
+        "sekka-edu": "sekka-edu",
         "superluminal": "superluminal",
         "tracy": "tracy",
         "uta": "uta"
@@ -633,6 +634,23 @@
       "original": {
         "owner": "oxalica",
         "repo": "rust-overlay",
+        "type": "github"
+      }
+    },
+    "sekka-edu": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1793488275,
+        "narHash": "sha256-fys3ZRv3ecC1PtLEA5DrHB1yBZg9qupKUJ+YW1r4Wnc=",
+        "owner": "bitemyapp",
+        "repo": "sekka-edu",
+        "rev": "be963436ad9a640678d4e8e5b5daff7c3fe0d005",
+        "type": "github"
+      },
+      "original": {
+        "owner": "bitemyapp",
+        "repo": "sekka-edu",
+        "rev": "be963436ad9a640678d4e8e5b5daff7c3fe0d005",
         "type": "github"
       }
     },

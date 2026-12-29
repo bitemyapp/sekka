@@ -1176,3 +1176,88 @@ fn authentication_failure_offers_an_explicit_retry_and_runs_it_once() {
     settle(&mut h, |a| a.job.as_ref().is_some_and(|j| j.outcome.is_some()));
     assert_eq!(ran.lock().unwrap().as_slice(), [operation.clone(), operation]);
 }
+
+#[test]
+fn edutainment_apps_install_and_lock_sekka_kids() {
+    let setting = "calamares.applications";
+    let mut catalog = yukimi_system::catalog::parse(
+        r#"[{"id":"sekka-kids","name":"Sekka Kids","description":"Profiles and reports.","category":"Edutainment","packages":["sekka-kids"]},
+            {"id":"anzan","name":"Anzan","description":"Mental abacus.","category":"Edutainment","packages":["sekka-anzan"],"requires":["sekka-kids"]},
+            {"id":"ondoku","name":"Ondoku","description":"Reading buddy.","category":"Edutainment","packages":["sekka-ondoku"],"requires":["sekka-kids"]}]"#,
+    )
+    .unwrap();
+    for app in &mut catalog {
+        app.setting = Some(setting.into());
+    }
+
+    // Discover: Edutainment section appears, installing Anzan also installs Sekka Kids.
+    let mut model = aizome_yukimi::fixture::model();
+    model.store = None;
+    model.catalog = catalog.clone();
+    model.configured.settings.insert(setting.into(), vec!["firefox".into()]);
+    let (mut h, w, ran) = sample_of(model, WORKS, CHECKED);
+    h.send(Msg::Show(Page::Discover));
+    assert!(has(&h, w, "EDUTAINMENT"));
+    assert!(has(&h, w, "Sekka Kids"));
+    assert!(has(&h, w, "Anzan"));
+    assert!(has(&h, w, "Ondoku"));
+    assert!(has(&h, w, "adds Sekka Kids"));
+    h.send(Msg::InstallApp("anzan".into()));
+    assert!(has(&h, w, "Install Anzan?"));
+    assert!(h.texts(w).iter().any(|t| t.contains("Also installs Sekka Kids.")));
+    assert!(click_last(&mut h, w, "Install"));
+    settle(&mut h, |a| a.job.as_ref().is_some_and(|j| j.outcome.is_some()));
+    assert_eq!(
+        ran.lock().unwrap().as_slice(),
+        &[Operation::ChangeSystem {
+            change: SystemChange {
+                applications: Some((setting.into(), vec!["firefox".into(), "anzan".into(), "sekka-kids".into()])),
+                ..SystemChange::default()
+            },
+            what: "Anzan".into(),
+            adding: true,
+        }]
+    );
+
+    // Installed: Sekka Kids cannot be removed while Anzan is still installed,
+    // and removing Anzan leaves Sekka Kids intact.
+    let mut installed_model = aizome_yukimi::fixture::model();
+    installed_model.store = None;
+    installed_model.catalog = catalog;
+    installed_model.setup.facts.catalogs.push(yukimi_system::setup::CatalogSource {
+        file: "/etc/nixos/applications.json".into(),
+        setting: Some(setting.into()),
+        title: Some("Apps chosen when installing".into()),
+    });
+    installed_model.configured.settings.insert(setting.into(), vec!["sekka-kids".into(), "anzan".into()]);
+    let (mut h, w, ran) = sample_of(installed_model, WORKS, CHECKED);
+    h.send(Msg::Show(Page::Installed));
+    h.send(Msg::Remove(aizome_yukimi::app::Removal::App {
+        setting: setting.into(),
+        id: "sekka-kids".into(),
+        name: "Sekka Kids".into(),
+    }));
+    assert!(!has(&h, w, "Remove Sekka Kids?"));
+    assert!(ran.lock().unwrap().is_empty());
+    assert!(h.program().notes.iter().any(|(_, n)| n.contains("required by Anzan")));
+
+    h.send(Msg::Remove(aizome_yukimi::app::Removal::App {
+        setting: setting.into(),
+        id: "anzan".into(),
+        name: "Anzan".into(),
+    }));
+    assert!(has(&h, w, "Remove Anzan?"));
+    assert!(click_last(&mut h, w, "Remove"));
+    settle(&mut h, |a| a.job.as_ref().is_some_and(|j| j.outcome.is_some()));
+    assert_eq!(
+        ran.lock().unwrap().as_slice(),
+        &[Operation::ChangeSystem {
+            change: SystemChange {
+                applications: Some((setting.into(), vec!["sekka-kids".into()])),
+                ..SystemChange::default()
+            },
+            what: "Anzan".into(),
+            adding: false,
+        }]
+    );
+}

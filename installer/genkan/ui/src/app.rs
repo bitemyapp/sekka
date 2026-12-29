@@ -1304,7 +1304,7 @@ impl Genkan {
     }
 
     /// Selection rules the helper's parser enforces: proprietary choices need
-    /// the unfree-software permission, and Rustup brings the build tools.
+    /// the unfree-software permission, and required companion apps stay chosen.
     fn normalize_apps(&mut self) {
         let catalog = applications::catalog();
         for (app, on) in catalog.iter().zip(self.apps.iter_mut()) {
@@ -1319,13 +1319,36 @@ impl Genkan {
         }
     }
 
-    /// Applications another chosen application needs.
+    /// Applications another chosen application needs (transitively).
     pub fn required_apps(&self) -> BTreeSet<String> {
-        applications::catalog()
+        let catalog = applications::catalog();
+        let mut required: BTreeSet<String> = catalog
             .iter()
             .zip(&self.apps)
             .filter(|(_, on)| **on)
             .flat_map(|(app, _)| app.requires.iter().cloned())
+            .collect();
+        loop {
+            let before = required.len();
+            for app in catalog {
+                if required.contains(&app.id) {
+                    required.extend(app.requires.iter().cloned());
+                }
+            }
+            if required.len() == before {
+                break;
+            }
+        }
+        required
+    }
+
+    /// Display names of currently selected applications that require `id`.
+    pub fn requiring_apps(&self, id: &str) -> Vec<&'static str> {
+        applications::catalog()
+            .iter()
+            .zip(&self.apps)
+            .filter(|(app, on)| **on && app.requires.iter().any(|req| req == id))
+            .map(|(app, _)| app.name.as_str())
             .collect()
     }
 

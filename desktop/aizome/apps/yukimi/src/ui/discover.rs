@@ -112,6 +112,22 @@ fn app_card(model: &Model, system: &BTreeSet<&str>, app: &Application) -> Elemen
         foot = foot.push(spacer()).push(tag("unfree", Role::Warning));
     } else if app.program.is_some() {
         foot = foot.push(spacer()).push(tag("program", Role::Violet));
+    } else if !installed && !app.requires.is_empty() {
+        let needed: Vec<String> = app
+            .requires
+            .iter()
+            .filter_map(|req| {
+                model
+                    .catalog
+                    .iter()
+                    .find(|other| other.id == *req && other.setting == app.setting)
+                    .filter(|other| !model.app_installed(other, system))
+                    .map(|other| other.name.clone())
+            })
+            .collect();
+        if !needed.is_empty() {
+            foot = foot.push(spacer()).push(tag(&format!("adds {}", crate::app::words(&needed)), Role::Violet));
+        }
     }
     let mut body = column![
         row![

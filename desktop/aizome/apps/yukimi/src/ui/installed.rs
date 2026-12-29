@@ -175,10 +175,23 @@ fn chosen(app: &Yukimi) -> Vec<Element<Msg>> {
                 if let Some(a) = entry {
                     right.push(tag(&a.category, Role::Text3));
                 }
-                right.push(remove_button(
-                    "Remove for everyone",
-                    Msg::Remove(Removal::App { setting: setting.clone(), id: id.clone(), name: name.clone() }),
-                ));
+                let needed_by = yukimi_system::catalog::dependents(&model.catalog, setting, ids, id);
+                if needed_by.is_empty() {
+                    right.push(remove_button(
+                        "Remove for everyone",
+                        Msg::Remove(Removal::App { setting: setting.clone(), id: id.clone(), name: name.clone() }),
+                    ));
+                } else {
+                    let names: Vec<String> = needed_by.into_iter().map(|a| a.name.clone()).collect();
+                    let by = crate::app::words(&names);
+                    right.push(
+                        icon_button(Icon::Trash)
+                            .plain()
+                            .enabled(false)
+                            .tooltip(format!("Required by {by}. Remove {by} first."))
+                            .into(),
+                    );
+                }
                 item_row(
                     Some(monogram(&name, 28.0)),
                     text(name).weight(600.0).into(),
