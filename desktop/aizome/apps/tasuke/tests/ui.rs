@@ -3340,6 +3340,76 @@ fn machines_page_renders_live_telemetry_and_expandable_pc_life() {
     let _ = h.texts(w);
 }
 
+#[test]
+fn machines_page_adds_edits_removes_peers_and_toggles_incoming() {
+    use tasuke_window::app::{MachinesSnapshot, Msg, Page};
+
+    let mut h = harness("home");
+    let w = h.window();
+
+    h.send(Msg::Show(Page::Machines));
+    h.send(Msg::MachinesLoaded(Ok(MachinesSnapshot {
+        machines: Vec::new(),
+        local_remote_enabled: false,
+        local_port: 8739,
+        local_share_models: false,
+        local_models_port: 8738,
+        local_telemetry: None,
+    })));
+
+    // Local banner offers an Allow incoming toggle; turning it on unlocks Share models.
+    assert!(h.find_id(w, "machines-share-models").is_none());
+    let remote_btn = h.find_id(w, "machines-toggle-remote").expect("expected local incoming toggle");
+    h.click(w, remote_btn.center());
+    assert!(h.program().machines.local_remote_enabled);
+    assert!(h.find_id(w, "machines-share-models").is_some());
+
+    // Empty state and header both provide an Add machine button.
+    let add_btn = h.find_id(w, "machines-empty-add").expect("expected empty-state Add machine button");
+    h.click(w, add_btn.center());
+    assert!(h.program().machines.editor_open);
+    assert!(h.find_id(w, "machines-editor").is_some());
+
+    // Validation keeps the editor open on malformed input.
+    h.send(Msg::MachinesEditorName("bad name".into()));
+    h.send(Msg::MachinesEditorAddress("100.64.0.9".into()));
+    h.send(Msg::MachinesEditorSave);
+    assert!(h.program().machines.editor_open);
+    assert!(h.program().machines.editor_error.is_some());
+
+    h.send(Msg::MachinesEditorName("workstation".into()));
+    h.send(Msg::MachinesEditorAddress("http://100.64.0.9".into()));
+    h.send(Msg::MachinesEditorSave);
+    assert!(h.program().machines.editor_open);
+    assert!(h.program().machines.editor_error.is_some());
+
+    // Saving a valid machine closes the editor and renders its card with Edit & Remove controls.
+    h.send(Msg::MachinesEditorAddress("100.64.0.9".into()));
+    let save_btn = h.find_id(w, "machines-form-save").expect("expected Save button");
+    h.click(w, save_btn.center());
+    assert!(!h.program().machines.editor_open);
+    let saved = h.program().machines.by_name("workstation").expect("workstation added");
+    assert!(saved.configured);
+    assert_eq!(saved.address, "100.64.0.9:8739");
+
+    // Editing renames and updates the address in place.
+    let edit_btn = h.find_id(w, "machine-edit-workstation").expect("expected Edit button on configured peer");
+    h.click(w, edit_btn.center());
+    assert_eq!(h.program().machines.editor_editing.as_deref(), Some("workstation"));
+    h.send(Msg::MachinesEditorName("gpu-box".into()));
+    h.send(Msg::MachinesEditorAddress("100.64.0.9:8745".into()));
+    h.send(Msg::MachinesEditorSave);
+    assert!(h.program().machines.by_name("workstation").is_none());
+    let edited = h.program().machines.by_name("gpu-box").expect("gpu-box renamed");
+    assert_eq!(edited.address, "100.64.0.9:8745");
+
+    // Removing deletes the configured machine card.
+    let rm_btn = h.find_id(w, "machine-remove-gpu-box").expect("expected Remove button on configured peer");
+    h.click(w, rm_btn.center());
+    assert!(h.program().machines.by_name("gpu-box").is_none());
+    assert!(h.program().machines.machines.is_empty());
+}
+
 fn harness_from(app: Tasuke) -> Harness<Tasuke> {
     Harness::with(app, Appearance::default(), false)
 }

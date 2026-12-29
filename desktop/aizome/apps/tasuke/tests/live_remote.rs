@@ -261,6 +261,27 @@ fn window_discovers_peer_daemon_runs_remote_turn_and_approves_tool_card() {
         conv.transcript.items
     );
 
+    // End-to-end GUI add & remove of a peer machine in `[remote.machines]`,
+    // verifying it persists to config.toml and probes the live peer daemon.
+    h.send(Msg::Show(Page::Machines));
+    h.send(Msg::MachinesOpenAdd);
+    h.send(Msg::MachinesEditorName("peer-alias".into()));
+    h.send(Msg::MachinesEditorAddress(peer_addr.to_string()));
+    h.send(Msg::MachinesEditorSave);
+    let alias_ready = h.settle(Duration::from_secs(10), |t| {
+        !t.machines.editor_saving
+            && !t.machines.editor_open
+            && t.machines.by_name("peer-alias").is_some_and(|m| m.configured && m.can_host_chat())
+    });
+    assert!(alias_ready, "expected GUI-added peer-alias to probe ready: {:?}", h.program().machines);
+    let cfg_after_add = std::fs::read_to_string(win_config.join("tasuke/config.toml")).unwrap();
+    assert!(cfg_after_add.contains("peer-alias"), "config should contain peer-alias: {cfg_after_add}");
+
+    h.send(Msg::MachinesRemove("peer-alias".into()));
+    let alias_removed = h.settle(Duration::from_secs(10), |t| t.machines.by_name("peer-alias").is_none());
+    assert!(alias_removed, "expected peer-alias to be removed: {:?}", h.program().machines);
+    let cfg_after_rm = std::fs::read_to_string(win_config.join("tasuke/config.toml")).unwrap();
+    assert!(!cfg_after_rm.contains("peer-alias"), "config should no longer contain peer-alias: {cfg_after_rm}");
     drop(peer);
     let _ = std::fs::remove_dir_all(&root);
 }

@@ -271,6 +271,13 @@ pub struct MachinesPanel {
     pub expanded_health: std::collections::HashSet<String>,
     /// Rolling sparkline history per machine key (`"__local__"` or lowercased peer name).
     pub history: HashMap<String, MachineHistory>,
+    /// Inline add/edit form for `[remote.machines]` entries on [`Page::Machines`].
+    pub editor_open: bool,
+    pub editor_editing: Option<String>,
+    pub editor_name: String,
+    pub editor_address: String,
+    pub editor_error: Option<String>,
+    pub editor_saving: bool,
 }
 
 impl MachinesPanel {
@@ -1639,6 +1646,17 @@ pub enum Msg {
     MachinesLoaded(Result<MachinesSnapshot, String>),
     MachinesTelemetryLoaded(MachinesTelemetryUpdate),
     MachinesToggleHealth(String),
+    MachinesOpenAdd,
+    MachinesOpenEdit(String),
+    MachinesEditorCancel,
+    MachinesEditorName(String),
+    MachinesEditorAddress(String),
+    MachinesEditorSave,
+    MachinesSaved(Result<(String, MachinesSnapshot), String>),
+    MachinesRemove(String),
+    MachinesRemoved(Result<(String, MachinesSnapshot), String>),
+    MachinesSetRemoteEnabled(bool),
+    MachinesRemoteEnabledUpdated(Result<(bool, u16, String), String>),
     MachinesSetShareModels(bool),
     MachinesShareModelsUpdated(Result<(bool, u16, String), String>),
     UsePeerModel(String, ModelId),
@@ -6477,59 +6495,216 @@ impl Tasuke {
                 self.machines.loading = false;
                 self.machines.last_checked = Some(self.now());
                 match res {
-                    Ok(mut snap) => {
-                        for m in &mut snap.machines {
-                            if let Some(prev) = self.machines.by_name(&m.name)
-                                && prev.address == m.address
-                            {
-                                m.subscribed = prev.subscribed;
-                                if m.telemetry.is_none() && !m.telemetry_unsupported {
-                                    m.telemetry = prev.telemetry.clone();
-                                }
-                            }
-                            for c in &mut self.conversations {
-                                if let Some(r) = &mut c.remote
-                                    && r.machine.eq_ignore_ascii_case(&m.name)
-                                {
-                                    r.address = m.address.clone();
-                                    if m.reachable {
-                                        r.disconnected = false;
-                                        if let Some(label) = m.model_display() {
-                                            r.model_label = Some(label);
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        let peer_tels: Vec<(String, tasuke_models::MachineTelemetry)> = snap
-                            .machines
-                            .iter()
-                            .filter_map(|m| m.telemetry.as_ref().map(|t| (m.name.clone(), t.clone())))
-                            .collect();
-                        self.machines.machines = snap.machines;
-                        self.machines.local_remote_enabled = snap.local_remote_enabled;
-                        self.machines.local_port = snap.local_port;
-                        self.machines.local_share_models = snap.local_share_models;
-                        self.machines.local_models_port = snap.local_models_port;
-                        if let Some(tel) = snap.local_telemetry {
-                            self.machines.record_history("__local__", &tel);
-                            self.machines.local_telemetry = Some(tel);
-                        }
-                        for (name, tel) in peer_tels {
-                            self.machines.record_history(&name, &tel);
-                        }
-                        self.machines.error = None;
-                        self.sync_peer_models();
-                        #[cfg(feature = "live")]
-                        if matches!(self.backend, Backend::Live(_)) {
-                            crate::live::sync_peer_subscriptions(self);
-                        }
+                    Ok(snap) => {
+                        self.apply_machines_snapshot(snap);
                     }
                     Err(e) => {
                         self.machines.error = Some(e);
                     }
                 }
             }
+            Msg::MachinesOpenAdd => {
+                self.machines.editor_open = true;
+                self.machines.editor_editing = None;
+                self.machines.editor_name.clear();
+                self.machines.editor_address.clear();
+                self.machines.editor_error = None;
+                self.machines.editor_saving = false;
+                cx.focus("machines-form-name");
+            }
+            Msg::MachinesOpenEdit(name) => {
+                if let Some(m) = self.machines.by_name(&name).cloned() {
+                    self.machines.editor_open = true;
+                    self.machines.editor_editing = Some(m.name.clone());
+                    self.machines.editor_name = m.name;
+                    self.machines.editor_address = m.address;
+                    self.machines.editor_error = None;
+                    self.machines.editor_saving = false;
+                    cx.focus("machines-form-name");
+                }
+            }
+            Msg::MachinesEditorCancel => {
+                self.machines.editor_open = false;
+                self.machines.editor_editing = None;
+                self.machines.editor_name.clear();
+                self.machines.editor_address.clear();
+                self.machines.editor_error = None;
+                self.machines.editor_saving = false;
+            }
+            Msg::MachinesEditorName(s) => {
+                self.machines.editor_name = s;
+                self.machines.editor_error = None;
+            }
+            Msg::MachinesEditorAddress(s) => {
+                self.machines.editor_address = s;
+                self.machines.editor_error = None;
+            }
+            Msg::MachinesEditorSave => {
+                let name = match validate_machine_name(&self.machines.editor_name) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        self.machines.editor_error = Some(e);
+                        return;
+                    }
+                };
+                let addr = match validate_machine_address(&self.machines.editor_address) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        self.machines.editor_error = Some(e);
+                        return;
+                    }
+                };
+                let prev = self.machines.editor_editing.clone();
+                match &self.backend {
+                    Backend::Fixture => {
+                        let port = if self.machines.local_port == 0 { 8739 } else { self.machines.local_port };
+                        let formatted = format_machine_addr_for_display(&addr, port);
+                        let existing = prev
+                            .as_deref()
+                            .and_then(|p| self.machines.by_name(p).cloned())
+                            .or_else(|| self.machines.by_name(&name).cloned());
+                        if let Some(p) = prev.as_deref() {
+                            self.machines.machines.retain(|m| !m.name.eq_ignore_ascii_case(p));
+                        }
+                        self.machines.machines.retain(|m| !m.name.eq_ignore_ascii_case(&name));
+                        let entry = match existing {
+                            Some(mut m) => {
+                                m.name = name.clone();
+                                m.address = formatted;
+                                m.configured = true;
+                                m
+                            }
+                            None => MachineEntry {
+                                name: name.clone(),
+                                dns_name: None,
+                                address: formatted,
+                                online: true,
+                                reachable: false,
+                                configured: true,
+                                hostname: None,
+                                model: None,
+                                provider: None,
+                                has_model: false,
+                                remote_tools: false,
+                                hardware: None,
+                                projects: Vec::new(),
+                                active_turns: 0,
+                                error: Some("Not probed yet in preview.".into()),
+                                sessions: Vec::new(),
+                                subscribed: false,
+                                shared_models_port: None,
+                                shared_models: Vec::new(),
+                                telemetry: None,
+                                telemetry_unsupported: false,
+                            },
+                        };
+                        self.machines.machines.push(entry);
+                        self.machines.editor_open = false;
+                        self.machines.editor_editing = None;
+                        self.machines.editor_name.clear();
+                        self.machines.editor_address.clear();
+                        self.machines.editor_error = None;
+                        self.machines.editor_saving = false;
+                        self.machines.notice = Some(format!("Saved machine {name}."));
+                        self.machines.error = None;
+                    }
+                    #[cfg(feature = "live")]
+                    Backend::Live(env) => {
+                        self.machines.editor_saving = true;
+                        self.machines.editor_error = None;
+                        let paths = env.paths.clone();
+                        cx.spawn(move || Msg::MachinesSaved(crate::live::save_machine(&paths, name, addr, prev)));
+                    }
+                }
+            }
+            Msg::MachinesSaved(res) => {
+                self.machines.editor_saving = false;
+                self.machines.last_checked = Some(self.now());
+                match res {
+                    Ok((name, snap)) => {
+                        self.machines.editor_open = false;
+                        self.machines.editor_editing = None;
+                        self.machines.editor_name.clear();
+                        self.machines.editor_address.clear();
+                        self.machines.editor_error = None;
+                        self.apply_machines_snapshot(snap);
+                        self.machines.notice = Some(format!("Saved machine {name}."));
+                    }
+                    Err(e) => {
+                        self.machines.editor_error = Some(e);
+                    }
+                }
+            }
+            Msg::MachinesRemove(name) => match &self.backend {
+                Backend::Fixture => {
+                    self.machines.machines.retain(|m| !m.name.eq_ignore_ascii_case(&name));
+                    if self.machines.editor_editing.as_deref().is_some_and(|e| e.eq_ignore_ascii_case(&name)) {
+                        self.machines.editor_open = false;
+                        self.machines.editor_editing = None;
+                        self.machines.editor_name.clear();
+                        self.machines.editor_address.clear();
+                        self.machines.editor_error = None;
+                    }
+                    self.machines.notice = Some(format!("Removed machine {name}."));
+                    self.machines.error = None;
+                }
+                #[cfg(feature = "live")]
+                Backend::Live(env) => {
+                    let paths = env.paths.clone();
+                    cx.spawn(move || Msg::MachinesRemoved(crate::live::remove_machine(&paths, name)));
+                }
+            },
+            Msg::MachinesRemoved(res) => {
+                self.machines.last_checked = Some(self.now());
+                match res {
+                    Ok((name, snap)) => {
+                        if self.machines.editor_editing.as_deref().is_some_and(|e| e.eq_ignore_ascii_case(&name)) {
+                            self.machines.editor_open = false;
+                            self.machines.editor_editing = None;
+                            self.machines.editor_name.clear();
+                            self.machines.editor_address.clear();
+                            self.machines.editor_error = None;
+                        }
+                        self.apply_machines_snapshot(snap);
+                        self.machines.notice = Some(format!("Removed machine {name}."));
+                    }
+                    Err(e) => {
+                        self.machines.error = Some(e);
+                    }
+                }
+            }
+            Msg::MachinesSetRemoteEnabled(enabled) => match &self.backend {
+                Backend::Fixture => {
+                    self.machines.local_remote_enabled = enabled;
+                    if self.machines.local_port == 0 {
+                        self.machines.local_port = 8739;
+                    }
+                    self.machines.notice = Some(if enabled {
+                        format!("Listening on tailnet :{} (gated by tailscale whois).", self.machines.local_port)
+                    } else {
+                        "Stopped listening for incoming tailnet connections.".to_owned()
+                    });
+                    self.machines.error = None;
+                }
+                #[cfg(feature = "live")]
+                Backend::Live(env) => {
+                    let paths = env.paths.clone();
+                    cx.spawn(move || {
+                        Msg::MachinesRemoteEnabledUpdated(crate::live::set_remote_enabled(&paths, enabled))
+                    });
+                }
+            },
+            Msg::MachinesRemoteEnabledUpdated(res) => match res {
+                Ok((enabled, port, msg)) => {
+                    self.machines.local_remote_enabled = enabled;
+                    self.machines.local_port = port;
+                    self.machines.notice = Some(msg);
+                    self.machines.error = None;
+                }
+                Err(e) => {
+                    self.machines.error = Some(e);
+                }
+            },
             Msg::MachinesTelemetryLoaded(update) => {
                 self.machines.telemetry_loading = false;
                 if let Some(tel) = update.local {
@@ -7067,6 +7242,135 @@ fn summarize_probe_outcomes(
         return Some(unavailable.join(" · "));
     }
     None
+}
+
+impl Tasuke {
+    fn apply_machines_snapshot(&mut self, mut snap: MachinesSnapshot) {
+        for m in &mut snap.machines {
+            if let Some(prev) = self.machines.by_name(&m.name)
+                && prev.address == m.address
+            {
+                m.subscribed = prev.subscribed;
+                if m.telemetry.is_none() && !m.telemetry_unsupported {
+                    m.telemetry = prev.telemetry.clone();
+                }
+            }
+            for c in &mut self.conversations {
+                if let Some(r) = &mut c.remote
+                    && r.machine.eq_ignore_ascii_case(&m.name)
+                {
+                    r.address = m.address.clone();
+                    if m.reachable {
+                        r.disconnected = false;
+                        if let Some(label) = m.model_display() {
+                            r.model_label = Some(label);
+                        }
+                    }
+                }
+            }
+        }
+        let peer_tels: Vec<(String, tasuke_models::MachineTelemetry)> = snap
+            .machines
+            .iter()
+            .filter_map(|m| m.telemetry.as_ref().map(|t| (m.name.clone(), t.clone())))
+            .collect();
+        self.machines.machines = snap.machines;
+        self.machines.local_remote_enabled = snap.local_remote_enabled;
+        self.machines.local_port = snap.local_port;
+        self.machines.local_share_models = snap.local_share_models;
+        self.machines.local_models_port = snap.local_models_port;
+        if let Some(tel) = snap.local_telemetry {
+            self.machines.record_history("__local__", &tel);
+            self.machines.local_telemetry = Some(tel);
+        }
+        for (name, tel) in peer_tels {
+            self.machines.record_history(&name, &tel);
+        }
+        self.machines.error = None;
+        self.sync_peer_models();
+        #[cfg(feature = "live")]
+        if matches!(self.backend, Backend::Live(_)) {
+            crate::live::sync_peer_subscriptions(self);
+        }
+    }
+}
+
+fn validate_machine_name(name: &str) -> Result<String, String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err("Machine name can't be empty.".to_owned());
+    }
+    if trimmed.chars().any(char::is_whitespace) {
+        return Err("Machine name can't contain spaces.".to_owned());
+    }
+    if !trimmed.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')) {
+        return Err("Use letters, numbers, hyphens, underscores, or dots for the machine name.".to_owned());
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn validate_machine_address(address: &str) -> Result<String, String> {
+    let trimmed = address.trim();
+    if trimmed.is_empty() {
+        return Err("Host or IP address can't be empty.".to_owned());
+    }
+    if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("Address can't contain spaces.".to_owned());
+    }
+    if trimmed.contains("://") || trimmed.contains('/') {
+        return Err("Enter a hostname or IP (with optional :port), not a URL.".to_owned());
+    }
+    if trimmed.parse::<std::net::IpAddr>().is_ok() {
+        return Ok(trimmed.to_owned());
+    }
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        let Some((host, after)) = rest.split_once(']') else {
+            return Err("Unclosed '[' in IPv6 address.".to_owned());
+        };
+        if host.parse::<std::net::IpAddr>().is_err() {
+            return Err("Invalid IPv6 address inside brackets.".to_owned());
+        }
+        if after.is_empty() {
+            return Ok(trimmed.to_owned());
+        }
+        let Some(port_str) = after.strip_prefix(':') else {
+            return Err("Unexpected characters after ']' in IPv6 address.".to_owned());
+        };
+        port_str
+            .parse::<u16>()
+            .ok()
+            .filter(|&p| p > 0)
+            .ok_or_else(|| "Port must be a number between 1 and 65535.".to_owned())?;
+        return Ok(trimmed.to_owned());
+    }
+    if let Some((host, port_str)) = trimmed.rsplit_once(':') {
+        if host.is_empty() || host.contains(':') {
+            return Err("Enter a valid hostname, IPv4, or bracketed IPv6 address.".to_owned());
+        }
+        port_str
+            .parse::<u16>()
+            .ok()
+            .filter(|&p| p > 0)
+            .ok_or_else(|| "Port must be a number between 1 and 65535.".to_owned())?;
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn format_machine_addr_for_display(raw: &str, default_port: u16) -> String {
+    let trimmed = raw.trim();
+    if let Ok(ip) = trimmed.parse::<std::net::IpAddr>() {
+        return match ip {
+            std::net::IpAddr::V4(v4) => format!("{v4}:{default_port}"),
+            std::net::IpAddr::V6(v6) => format!("[{v6}]:{default_port}"),
+        };
+    }
+    if trimmed.starts_with('[') && trimmed.ends_with(']') {
+        return format!("{trimmed}:{default_port}");
+    }
+    if trimmed.rsplit_once(':').is_some_and(|(_, p)| p.parse::<u16>().is_ok()) {
+        return trimmed.to_owned();
+    }
+    format!("{trimmed}:{default_port}")
 }
 
 #[cfg(test)]

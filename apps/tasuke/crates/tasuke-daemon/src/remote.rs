@@ -79,6 +79,106 @@ impl RemoteSettings {
         self.models_port.unwrap_or(DEFAULT_MODELS_PORT)
     }
 
+    /// Update `[remote] enabled` in `config.toml`, preserving all existing keys and tables.
+    pub fn set_enabled(paths: &Paths, enabled: bool) -> Result<RemoteSettings, String> {
+        let mut config = Config::load(paths)
+            .map_err(|e| format!("refusing to overwrite malformed {}: {e}", paths.config_file().display()))?;
+        let remote_val = config
+            .other
+            .entry("remote".to_owned())
+            .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+        let remote_tbl = remote_val
+            .as_table_mut()
+            .ok_or_else(|| "invalid [remote] section in config.toml (expected a table)".to_owned())?;
+        remote_tbl.insert("enabled".to_owned(), toml::Value::Boolean(enabled));
+        config.save(paths).map_err(|e| format!("saving {}: {e}", paths.config_file().display()))?;
+        Ok(RemoteSettings::load(paths))
+    }
+
+    /// Add or update an explicit peer entry under `[remote.machines]` in `config.toml`.
+    /// When `previous_name` is set, any case-insensitive match for it is removed so renames
+    /// don't leave a stale duplicate behind.
+    pub fn upsert_machine(
+        paths: &Paths,
+        name: &str,
+        address: &str,
+        previous_name: Option<&str>,
+    ) -> Result<RemoteSettings, String> {
+        let clean_name = validate_machine_name(name)?;
+        let clean_addr = validate_machine_address(address)?;
+        let mut config = Config::load(paths)
+            .map_err(|e| format!("refusing to overwrite malformed {}: {e}", paths.config_file().display()))?;
+        let remote_val = config
+            .other
+            .entry("remote".to_owned())
+            .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+        let remote_tbl = remote_val
+            .as_table_mut()
+            .ok_or_else(|| "invalid [remote] section in config.toml (expected a table)".to_owned())?;
+        let machines_val = remote_tbl
+            .entry("machines".to_owned())
+            .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+        let machines_tbl = machines_val
+            .as_table_mut()
+            .ok_or_else(|| "invalid [remote.machines] section in config.toml (expected a table)".to_owned())?;
+
+        if let Some(prev) = previous_name.map(str::trim).filter(|s| !s.is_empty()) {
+            let stale: Vec<String> = machines_tbl
+                .keys()
+                .filter(|k| k.eq_ignore_ascii_case(prev))
+                .cloned()
+                .collect();
+            for k in stale {
+                machines_tbl.remove(&k);
+            }
+        }
+        let dupes: Vec<String> = machines_tbl
+            .keys()
+            .filter(|k| k.eq_ignore_ascii_case(&clean_name))
+            .cloned()
+            .collect();
+        for k in dupes {
+            machines_tbl.remove(&k);
+        }
+        machines_tbl.insert(clean_name, toml::Value::String(clean_addr));
+        config.save(paths).map_err(|e| format!("saving {}: {e}", paths.config_file().display()))?;
+        Ok(RemoteSettings::load(paths))
+    }
+
+    /// Remove an explicit peer entry from `[remote.machines]` in `config.toml`.
+    /// Returns `(updated_settings, removed)`.
+    pub fn remove_machine(paths: &Paths, name: &str) -> Result<(RemoteSettings, bool), String> {
+        let target = name.trim();
+        if target.is_empty() {
+            return Err("Machine name can't be empty.".to_owned());
+        }
+        let mut config = Config::load(paths)
+            .map_err(|e| format!("refusing to overwrite malformed {}: {e}", paths.config_file().display()))?;
+        let mut removed = false;
+        if let Some(remote_tbl) = config.other.get_mut("remote").and_then(toml::Value::as_table_mut) {
+            let mut drop_machines_tbl = false;
+            if let Some(machines_tbl) = remote_tbl.get_mut("machines").and_then(toml::Value::as_table_mut) {
+                let matching: Vec<String> = machines_tbl
+                    .keys()
+                    .filter(|k| k.eq_ignore_ascii_case(target))
+                    .cloned()
+                    .collect();
+                for k in matching {
+                    machines_tbl.remove(&k);
+                    removed = true;
+                }
+                drop_machines_tbl = machines_tbl.is_empty();
+            }
+            if removed && drop_machines_tbl {
+                remote_tbl.remove("machines");
+            }
+        }
+        if removed {
+            config.save(paths).map_err(|e| format!("saving {}: {e}", paths.config_file().display()))?;
+        }
+        Ok((RemoteSettings::load(paths), removed))
+    }
+
     /// Update `[remote] share_models` (and optionally `enabled` / `models_port`)
     /// in `config.toml`, preserving all existing keys and tables.
     pub fn set_share_models(
@@ -106,6 +206,73 @@ impl RemoteSettings {
         config.save(paths).map_err(|e| format!("saving {}: {e}", paths.config_file().display()))?;
         Ok(RemoteSettings::load(paths))
     }
+}
+
+/// Validate a `[remote.machines]` alias name.
+pub fn validate_machine_name(name: &str) -> Result<String, String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err("Machine name can't be empty.".to_owned());
+    }
+    if trimmed.chars().any(char::is_whitespace) {
+        return Err("Machine name can't contain spaces.".to_owned());
+    }
+    if !trimmed.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')) {
+        return Err("Use letters, numbers, hyphens, underscores, or dots for the machine name.".to_owned());
+    }
+    Ok(trimmed.to_owned())
+}
+
+/// Validate a `[remote.machines]` host or `host:port` address.
+pub fn validate_machine_address(address: &str) -> Result<String, String> {
+    let trimmed = address.trim();
+    if trimmed.is_empty() {
+        return Err("Host or IP address can't be empty.".to_owned());
+    }
+    if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("Address can't contain spaces.".to_owned());
+    }
+    if trimmed.contains("://") || trimmed.contains('/') {
+        return Err("Enter a hostname or IP (with optional :port), not a URL.".to_owned());
+    }
+    // Bare IPv6 address (e.g. `fd7a:115c:a1e0::1`) is valid as-is.
+    if trimmed.parse::<IpAddr>().is_ok() {
+        return Ok(trimmed.to_owned());
+    }
+    // Bracketed IPv6 (`[fd7a::1]` or `[fd7a::1]:8739`).
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        let Some((host, after)) = rest.split_once(']') else {
+            return Err("Unclosed '[' in IPv6 address.".to_owned());
+        };
+        if host.parse::<IpAddr>().is_err() {
+            return Err("Invalid IPv6 address inside brackets.".to_owned());
+        }
+        if after.is_empty() {
+            return Ok(trimmed.to_owned());
+        }
+        let Some(port_str) = after.strip_prefix(':') else {
+            return Err("Unexpected characters after ']' in IPv6 address.".to_owned());
+        };
+        let port = port_str
+            .parse::<u16>()
+            .ok()
+            .filter(|&p| p > 0)
+            .ok_or_else(|| "Port must be a number between 1 and 65535.".to_owned())?;
+        let _ = port;
+        return Ok(trimmed.to_owned());
+    }
+    // Hostname or IPv4 with optional `:port`.
+    if let Some((host, port_str)) = trimmed.rsplit_once(':') {
+        if host.is_empty() || host.contains(':') {
+            return Err("Enter a valid hostname, IPv4, or bracketed IPv6 address.".to_owned());
+        }
+        port_str
+            .parse::<u16>()
+            .ok()
+            .filter(|&p| p > 0)
+            .ok_or_else(|| "Port must be a number between 1 and 65535.".to_owned())?;
+    }
+    Ok(trimmed.to_owned())
 }
 
 /// Who a tailnet address belongs to.
@@ -755,5 +922,49 @@ pub(crate) mod tests {
 
         assert!(permitted(&Request::GetTelemetry { refresh: false }).is_ok());
         assert!(permitted(&Request::GetTelemetry { refresh: true }).is_ok());
+    }
+
+    #[test]
+    fn remote_settings_set_enabled_and_manage_machines() {
+        let dir = std::env::temp_dir().join(format!(
+            "tasuke-remote-cfg-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let paths = Paths::under(&dir);
+
+        assert!(!RemoteSettings::load(&paths).enabled);
+
+        let after_on = RemoteSettings::set_enabled(&paths, true).unwrap();
+        assert!(after_on.enabled);
+
+        let after_add = RemoteSettings::upsert_machine(&paths, "workstation", "100.64.0.10", None).unwrap();
+        assert!(after_add.enabled);
+        assert_eq!(after_add.machines.get("workstation").map(String::as_str), Some("100.64.0.10"));
+
+        // Case-insensitive rename replaces the old key without duplicates.
+        let after_edit =
+            RemoteSettings::upsert_machine(&paths, "gpu-box", "100.64.0.10:8741", Some("WORKSTATION")).unwrap();
+        assert_eq!(after_edit.machines.len(), 1);
+        assert_eq!(after_edit.machines.get("gpu-box").map(String::as_str), Some("100.64.0.10:8741"));
+
+        // Validation catches bad inputs.
+        assert!(RemoteSettings::upsert_machine(&paths, "bad name", "100.64.0.1", None).is_err());
+        assert!(RemoteSettings::upsert_machine(&paths, "box", "http://100.64.0.1:8739", None).is_err());
+        assert!(RemoteSettings::upsert_machine(&paths, "box", "100.64.0.1:0", None).is_err());
+        assert!(RemoteSettings::upsert_machine(&paths, "box", "100.64.0.1:notaport", None).is_err());
+        assert!(RemoteSettings::upsert_machine(&paths, "v6", "[fd7a:115c:a1e0::1]:8739", None).is_ok());
+
+        let (after_rm, removed) = RemoteSettings::remove_machine(&paths, "GPU-BOX").unwrap();
+        assert!(removed);
+        assert!(!after_rm.machines.contains_key("gpu-box"));
+        let (_, removed_again) = RemoteSettings::remove_machine(&paths, "gpu-box").unwrap();
+        assert!(!removed_again);
+
+        let after_off = RemoteSettings::set_enabled(&paths, false).unwrap();
+        assert!(!after_off.enabled);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

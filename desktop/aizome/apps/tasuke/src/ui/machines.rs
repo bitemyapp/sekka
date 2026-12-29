@@ -32,6 +32,13 @@ pub fn view(app: &Tasuke) -> Element<Msg> {
         ]
         .spacing(4.0)
         .width(Fill),
+        button("Add machine")
+            .icon(Icon::Plus)
+            .primary()
+            .compact()
+            .enabled(!mp.editor_saving)
+            .on_press(Msg::MachinesOpenAdd)
+            .id("machines-add"),
         button(refresh_label)
             .icon(Icon::RefreshCw)
             .compact()
@@ -39,7 +46,7 @@ pub fn view(app: &Tasuke) -> Element<Msg> {
             .on_press(Msg::MachinesRefresh)
             .id("machines-refresh"),
     ]
-    .spacing(12.0)
+    .spacing(8.0)
     .align(Align::Start)
     .width(Fill);
 
@@ -49,6 +56,10 @@ pub fn view(app: &Tasuke) -> Element<Msg> {
         sections.push(notice_banner(Icon::CircleAlert, Role::Warning, err));
     } else if let Some(msg) = &mp.notice {
         sections.push(notice_banner(Icon::Info, Role::Accent, msg));
+    }
+
+    if mp.editor_open {
+        sections.push(machine_editor(mp));
     }
 
     if mp.loading && mp.machines.is_empty() {
@@ -69,7 +80,9 @@ pub fn view(app: &Tasuke) -> Element<Msg> {
             .into(),
         );
     } else if mp.machines.is_empty() {
-        sections.push(empty_hero());
+        if !mp.editor_open {
+            sections.push(empty_hero());
+        }
     } else {
         let cards: Vec<Element<Msg>> = mp.machines.iter().map(|m| machine_card(app, m)).collect();
         sections.push(column_of(cards).spacing(14.0).width(Fill).into());
@@ -88,9 +101,9 @@ pub fn view(app: &Tasuke) -> Element<Msg> {
 fn local_banner(app: &Tasuke) -> Element<Msg> {
     let mp = &app.machines;
     let status = if mp.local_remote_enabled {
-        format!("Listening on tailnet :{}", mp.local_port)
+        format!("Listening :{}", mp.local_port)
     } else {
-        "Outbound only · peers cannot initiate turns here".to_owned()
+        "Outbound only".to_owned()
     };
     let status_role = if mp.local_remote_enabled { Role::Success } else { Role::Text3 };
     let checked = mp
@@ -103,7 +116,7 @@ fn local_banner(app: &Tasuke) -> Element<Msg> {
         None => "This computer".to_owned(),
     };
 
-    let mut bar = row![
+    let mut head = row![
         icon(Icon::Laptop).size(15.0).role(Role::Accent),
         text(title).size(14.0).weight(650.0),
         tag(&status, status_role),
@@ -112,13 +125,32 @@ fn local_banner(app: &Tasuke) -> Element<Msg> {
     .align(Align::Center)
     .width(Fill);
     if mp.local_remote_enabled && mp.local_share_models {
-        bar = bar.push(tag(&format!("Sharing models :{}", mp.local_models_port), Role::Accent));
+        head = head.push(tag(&format!("Sharing models :{}", mp.local_models_port), Role::Accent));
     }
-    bar = bar.push(spacer());
+    head = head.push(spacer());
+    if !checked.is_empty() {
+        head = head.push(text(checked).size(11.5).role(Role::Text3));
+    }
+
+    let mut actions = row![
+        button(if mp.local_remote_enabled { "Stop listening" } else { "Allow incoming" })
+            .icon(if mp.local_remote_enabled { Icon::CircleMinus } else { Icon::Server })
+            .compact()
+            .tooltip(if mp.local_remote_enabled {
+                format!("Stop listening for incoming tailnet connections on :{}", mp.local_port)
+            } else {
+                format!("Listen on tailnet :{} so your other Sekka machines can reach this one", mp.local_port)
+            })
+            .on_press(Msg::MachinesSetRemoteEnabled(!mp.local_remote_enabled))
+            .id("machines-toggle-remote"),
+    ]
+    .spacing(8.0)
+    .align(Align::Center)
+    .width(Fill);
     if mp.local_remote_enabled {
         let toggle_label = if mp.local_share_models { "Stop sharing" } else { "Share models" };
         let toggle_icon = if mp.local_share_models { Icon::CircleMinus } else { Icon::Server };
-        bar = bar.push(
+        actions = actions.push(
             button(toggle_label)
                 .icon(toggle_icon)
                 .compact()
@@ -126,11 +158,7 @@ fn local_banner(app: &Tasuke) -> Element<Msg> {
                 .id("machines-share-models"),
         );
     }
-    if !checked.is_empty() {
-        bar = bar.push(text(checked).size(11.5).role(Role::Text3));
-    }
-
-    let mut body: Vec<Element<Msg>> = vec![bar.into()];
+    let mut body: Vec<Element<Msg>> = vec![head.into(), actions.into()];
     if let Some(tel) = &mp.local_telemetry {
         body.push(telemetry_section(app, LOCAL_HEALTH_KEY, "local", tel));
     }
@@ -161,6 +189,118 @@ fn notice_banner(glyph: Icon, role: Role, words: &str) -> Element<Msg> {
     .into()
 }
 
+fn machine_editor(mp: &crate::app::MachinesPanel) -> Element<Msg> {
+    let editing = mp.editor_editing.is_some();
+    let title = if editing { "Edit machine" } else { "Add machine" };
+    let save_label = if mp.editor_saving {
+        "Saving…"
+    } else if editing {
+        "Save machine"
+    } else {
+        "Add machine"
+    };
+    let can_save = !mp.editor_saving && !mp.editor_name.trim().is_empty() && !mp.editor_address.trim().is_empty();
+
+    let mut rows: Vec<Element<Msg>> = vec![
+        row![
+            icon(Icon::Server).size(15.0).role(Role::Accent),
+            text(title).size(14.5).weight(650.0),
+            spacer(),
+            icon_button(Icon::X)
+                .compact()
+                .on_press(Msg::MachinesEditorCancel)
+                .label("Close")
+                .id("machines-form-close"),
+        ]
+        .spacing(8.0)
+        .align(Align::Center)
+        .width(Fill)
+        .into(),
+        row![
+            column![
+                text("Name").size(12.0).role(Role::Text2),
+                text_field(&mp.editor_name)
+                    .placeholder("e.g. workstation or mini")
+                    .on_change(Msg::MachinesEditorName)
+                    .on_submit(Msg::MachinesEditorSave)
+                    .enabled(!mp.editor_saving)
+                    .width(Fill)
+                    .id("machines-form-name"),
+            ]
+            .spacing(5.0)
+            .width(Fill),
+            column![
+                text("Host or Tailscale IP").size(12.0).role(Role::Text2),
+                text_field(&mp.editor_address)
+                    .placeholder("100.x.y.z or host.ts.net (optional :port)")
+                    .on_change(Msg::MachinesEditorAddress)
+                    .on_submit(Msg::MachinesEditorSave)
+                    .enabled(!mp.editor_saving)
+                    .width(Fill)
+                    .id("machines-form-addr"),
+            ]
+            .spacing(5.0)
+            .width(Fill),
+        ]
+        .spacing(12.0)
+        .width(Fill)
+        .into(),
+        text(
+            "Saved under [remote.machines] in ~/.config/tasuke/config.toml (defaults to port 8739). \
+             On the peer machine, sign into Tailscale and click Allow incoming."
+        )
+        .size(11.5)
+        .role(Role::Text3)
+        .wrap()
+        .line_height(1.4)
+        .into(),
+    ];
+
+    if let Some(err) = &mp.editor_error {
+        rows.push(
+            row![
+                super::lead(icon(Icon::CircleAlert).size(13.0).role(Role::Danger)),
+                text(err.clone()).size(12.0).role(Role::Danger).wrap().width(Fill),
+            ]
+            .spacing(6.0)
+            .align(Align::Start)
+            .width(Fill)
+            .into(),
+        );
+    }
+
+    rows.push(
+        row![
+            spacer(),
+            button("Cancel")
+                .cancel()
+                .compact()
+                .enabled(!mp.editor_saving)
+                .on_press(Msg::MachinesEditorCancel)
+                .id("machines-form-cancel"),
+            button(save_label)
+                .icon(if editing { Icon::Check } else { Icon::Plus })
+                .primary()
+                .compact()
+                .enabled(can_save)
+                .on_press(Msg::MachinesEditorSave)
+                .id("machines-form-save"),
+        ]
+        .spacing(8.0)
+        .align(Align::Center)
+        .width(Fill)
+        .into(),
+    );
+
+    container(column_of(rows).spacing(10.0).width(Fill))
+        .padding([14.0, 16.0])
+        .fill(Tone::Chrome)
+        .border(Edge::Line)
+        .width(Fill)
+        .id("machines-editor")
+        .into()
+}
+
 fn empty_hero() -> Element<Msg> {
     container(
         column![
@@ -170,19 +310,25 @@ fn empty_hero() -> Element<Msg> {
                 .border(Edge::Line),
             text("No peer machines found yet").size(16.0).weight(700.0),
             text(
-                "Sign in to Tailscale on your Sekka machines, or list peers under [remote.machines] in \
-                 ~/.config/tasuke/config.toml. On each peer you want to reach, set:"
+                "Sign in to Tailscale on your Sekka machines for automatic discovery, or add a peer manually below. \
+                 On each peer you want to reach, click Allow incoming (or set [remote] enabled = true in \
+                 ~/.config/tasuke/config.toml)."
             )
             .size(13.0)
             .role(Role::Text2)
             .wrap()
             .line_height(1.45)
             .center(),
-            container(text("[remote]\nenabled = true").mono().size(12.0).role(Role::Text2))
-                .padding([8.0, 14.0])
-                .fill(Tone::Sunk)
-                .border(Edge::Line),
-            button("Check again").icon(Icon::RefreshCw).on_press(Msg::MachinesRefresh),
+            row![
+                button("Add machine")
+                    .icon(Icon::Plus)
+                    .primary()
+                    .on_press(Msg::MachinesOpenAdd)
+                    .id("machines-empty-add"),
+                button("Check again").icon(Icon::RefreshCw).on_press(Msg::MachinesRefresh),
+            ]
+            .spacing(8.0)
+            .align(Align::Center),
         ]
         .spacing(10.0)
         .align(Align::Center)
@@ -259,7 +405,25 @@ fn machine_card(app: &Tasuke, m: &MachineEntry) -> Element<Msg> {
     .spacing(3.0)
     .width(Fill);
 
-    let mut head_row = row![left_head].spacing(12.0).align(Align::Center).width(Fill);
+    let mut head_row = row![left_head].spacing(8.0).align(Align::Center).width(Fill);
+    if m.configured {
+        head_row = head_row.push(
+            icon_button(Icon::Pencil)
+                .compact()
+                .on_press(Msg::MachinesOpenEdit(m.name.clone()))
+                .label(format!("Edit {}", m.name))
+                .tooltip(format!("Edit {}", m.name))
+                .id(format!("machine-edit-{}", m.name)),
+        );
+        head_row = head_row.push(
+            icon_button(Icon::Trash)
+                .compact()
+                .on_press(Msg::MachinesRemove(m.name.clone()))
+                .label(format!("Remove {}", m.name))
+                .tooltip(format!("Remove {} from config.toml", m.name))
+                .id(format!("machine-remove-{}", m.name)),
+        );
+    }
     if let Some(btn) = action {
         head_row = head_row.push(btn);
     }

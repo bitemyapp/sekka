@@ -3088,6 +3088,49 @@ pub fn save_model(
     c.save(&env.paths).map_err(|e| format!("Could not save the model choice: {e}"))
 }
 
+/// Enable or disable listening for incoming tailnet connections on this machine
+/// and reload `tasuke-daemon` if running.
+pub fn set_remote_enabled(paths: &Paths, enabled: bool) -> Result<(bool, u16, String), String> {
+    let after = tasuke_daemon::remote::RemoteSettings::set_enabled(paths, enabled)?;
+    let reloaded = tasuke_daemon::DaemonClient::default_user().reload_config().is_ok();
+    let msg = if enabled {
+        if reloaded {
+            format!("Listening on tailnet :{} (gated by tailscale whois).", after.port())
+        } else {
+            format!("Saved [remote] enabled = true (port {}). Start or restart tasuke-daemon to apply.", after.port())
+        }
+    } else if reloaded {
+        "Stopped listening for incoming tailnet connections.".to_owned()
+    } else {
+        "Saved [remote] enabled = false. Restart tasuke-daemon if running to apply.".to_owned()
+    };
+    Ok((after.enabled, after.port(), msg))
+}
+
+/// Add or update a peer entry in `[remote.machines]` and immediately probe the fleet.
+pub fn save_machine(
+    paths: &Paths,
+    name: String,
+    address: String,
+    previous_name: Option<String>,
+) -> Result<(String, crate::app::MachinesSnapshot), String> {
+    let clean_name = name.trim().to_owned();
+    tasuke_daemon::remote::RemoteSettings::upsert_machine(paths, &clean_name, &address, previous_name.as_deref())?;
+    let snap = probe_machines(paths, false)?;
+    Ok((clean_name, snap))
+}
+
+/// Remove a peer entry from `[remote.machines]` and refresh the fleet view.
+pub fn remove_machine(paths: &Paths, name: String) -> Result<(String, crate::app::MachinesSnapshot), String> {
+    let clean_name = name.trim().to_owned();
+    let (_, removed) = tasuke_daemon::remote::RemoteSettings::remove_machine(paths, &clean_name)?;
+    if !removed {
+        return Err(format!("No configured machine named \"{clean_name}\" was found in config.toml."));
+    }
+    let snap = probe_machines(paths, false)?;
+    Ok((clean_name, snap))
+}
+
 /// Enable or disable sharing this machine's local models on the tailnet and
 /// reload `tasuke-daemon` if running.
 pub fn set_share_models(paths: &Paths, enabled: bool) -> Result<(bool, u16, String), String> {

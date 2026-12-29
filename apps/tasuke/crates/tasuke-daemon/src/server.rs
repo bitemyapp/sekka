@@ -143,6 +143,8 @@ struct Inner {
     state: Mutex<DaemonState>,
     /// Where the daemon listens across the tailnet, once it does.
     remote_addrs: Mutex<Vec<SocketAddr>>,
+    /// Active remote listener thread + stop flag, for dynamic `[remote] enabled` reloads.
+    remote_task: Mutex<Option<RemoteTask>>,
     /// Where the Gate-protected shared-model HTTP proxy listens across the tailnet.
     model_proxy_addrs: Mutex<Vec<SocketAddr>>,
     /// Cached remote Gate once `remote_loop` binds, for dynamic `share_models` reloads.
@@ -155,6 +157,11 @@ struct Inner {
     hardware_summary: OnceLock<Option<String>>,
     /// Cached live performance and hardware-life telemetry collector.
     telemetry: crate::telemetry::TelemetryCollector,
+}
+
+struct RemoteTask {
+    stop: Arc<AtomicBool>,
+    thread: Option<thread::JoinHandle<()>>,
 }
 
 #[derive(Default)]
@@ -188,7 +195,42 @@ impl Inner {
             p.reconfigure(next.tts);
         }
         sync_wake_monitor(self);
+        self.reload_remote_listener();
         self.reload_model_proxy();
+    }
+
+    fn reload_remote_listener(self: &Arc<Self>) {
+        // Tests with synthetic bind addresses own their remote listener lifecycle.
+        if self.config.remote.as_ref().is_some_and(|r| r.bind.is_some()) {
+            return;
+        }
+        let settings = RemoteSettings::load(&self.config.paths);
+        let running = self.remote_task.lock().unwrap_or_else(|e| e.into_inner()).is_some();
+        if settings.enabled && !running {
+            if let Some(remote) = RemoteListen::from_settings(settings) {
+                let stop = Arc::new(AtomicBool::new(false));
+                let loop_inner = self.clone();
+                let loop_stop = stop.clone();
+                match thread::Builder::new()
+                    .name("tasuke-remote".into())
+                    .spawn(move || remote_loop(remote, loop_inner, loop_stop))
+                {
+                    Ok(handle) => {
+                        *self.remote_task.lock().unwrap_or_else(|e| e.into_inner()) =
+                            Some(RemoteTask { stop, thread: Some(handle) });
+                    }
+                    Err(e) => log::warn!("tasuke-daemon: failed to spawn remote listener on reload: {e}"),
+                }
+            }
+        } else if !settings.enabled && running {
+            let task = self.remote_task.lock().unwrap_or_else(|e| e.into_inner()).take();
+            if let Some(mut t) = task {
+                t.stop.store(true, Ordering::SeqCst);
+                if let Some(handle) = t.thread.take() {
+                    let _ = handle.join();
+                }
+            }
+        }
     }
 
     fn reload_model_proxy(self: &Arc<Self>) {
@@ -592,6 +634,7 @@ impl DaemonHandle {
             voice_turn_seq: AtomicU64::new(0),
             state: Mutex::new(DaemonState::default()),
             remote_addrs: Mutex::new(Vec::new()),
+            remote_task: Mutex::new(None),
             model_proxy_addrs: Mutex::new(Vec::new()),
             remote_gate: Mutex::new(None),
             model_proxy_stop: Mutex::new(None),
@@ -649,8 +692,14 @@ impl DaemonHandle {
         sync_wake_monitor(&inner);
 
         if let Some(remote) = inner.config.remote.clone() {
+            let stop = Arc::new(AtomicBool::new(false));
             let remote_inner = inner.clone();
-            thread::Builder::new().name("tasuke-remote".into()).spawn(move || remote_loop(remote, remote_inner))?;
+            let loop_stop = stop.clone();
+            let handle = thread::Builder::new()
+                .name("tasuke-remote".into())
+                .spawn(move || remote_loop(remote, remote_inner, loop_stop))?;
+            *inner.remote_task.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some(RemoteTask { stop, thread: Some(handle) });
         }
 
         let loop_inner = inner.clone();
@@ -705,6 +754,9 @@ impl DaemonHandle {
 
     pub fn stop(&self) {
         self.inner.shutdown.store(true, Ordering::SeqCst);
+        if let Some(t) = self.inner.remote_task.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            t.stop.store(true, Ordering::SeqCst);
+        }
         if let Some(m) = self.inner.state.lock().unwrap_or_else(|e| e.into_inner()).wake_monitor.take() {
             m.stop.store(true, Ordering::SeqCst);
         }
@@ -768,10 +820,11 @@ fn accept_loop(listener: UnixListener, inner: Arc<Inner>) {
 
 /// Listen across the tailnet until the daemon stops. tailscaled may come up
 /// after the daemon (or not be signed in yet), so binding is retried.
-fn remote_loop(remote: RemoteListen, inner: Arc<Inner>) {
+fn remote_loop(remote: RemoteListen, inner: Arc<Inner>, stop: Arc<AtomicBool>) {
     const RETRY: Duration = Duration::from_secs(30);
+    let stopped = || inner.shutdown.load(Ordering::SeqCst) || stop.load(Ordering::SeqCst);
     let (gate, listeners) = loop {
-        if inner.shutdown.load(Ordering::SeqCst) {
+        if stopped() {
             return;
         }
         match bind_remote(&remote) {
@@ -779,7 +832,7 @@ fn remote_loop(remote: RemoteListen, inner: Arc<Inner>) {
             Err(e) => {
                 log::warn!("tasuke-daemon: not listening on the tailnet yet: {e}");
                 let until = std::time::Instant::now() + RETRY;
-                while std::time::Instant::now() < until && !inner.shutdown.load(Ordering::SeqCst) {
+                while std::time::Instant::now() < until && !stopped() {
                     thread::sleep(Duration::from_millis(250));
                 }
             }
@@ -804,7 +857,7 @@ fn remote_loop(remote: RemoteListen, inner: Arc<Inner>) {
             log::warn!("tasuke-daemon: failed to bind shared model proxy: {e}");
         }
     }
-    while !inner.shutdown.load(Ordering::SeqCst) {
+    while !stopped() {
         let mut accepted = false;
         for listener in &listeners {
             match listener.accept() {

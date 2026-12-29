@@ -16,6 +16,8 @@ const USAGE: &str = "\
 usage: tasuke machines COMMAND [options]
 
   list [--json]                   discover peer machines and probe status
+  add NAME ADDRESS                add or update a peer in [remote.machines]
+  remove NAME                     remove a peer from [remote.machines]
   status HOST [--json]            show one machine's daemon status and capabilities
   models [HOST] [--json]          list local models shared across the fleet
   share-models [on|off|status] [--port PORT]
@@ -38,6 +40,8 @@ pub fn run(args: &[String]) -> i32 {
             0
         }
         "list" | "ls" => cmd_list(rest),
+        "add" => cmd_add(rest),
+        "remove" | "rm" => cmd_remove(rest),
         "status" => cmd_status(rest),
         "models" => cmd_models(rest),
         "share-models" => cmd_share_models(rest),
@@ -46,6 +50,56 @@ pub fn run(args: &[String]) -> i32 {
         other => {
             eprintln!("tasuke machines: unknown subcommand {other:?}\n{USAGE}");
             2
+        }
+    }
+}
+
+fn cmd_add(args: &[String]) -> i32 {
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        println!("{USAGE}");
+        return 0;
+    }
+    if args.len() != 2 {
+        eprintln!("usage: tasuke machines add NAME ADDRESS");
+        return 2;
+    }
+    let paths = Paths::from_env();
+    match RemoteSettings::upsert_machine(&paths, &args[0], &args[1], None) {
+        Ok(after) => {
+            let name = args[0].trim();
+            let addr = after.machines.get(name).map(String::as_str).unwrap_or(args[1].trim());
+            println!("Saved machine {name} ({addr}) in {}.", paths.config_file().display());
+            0
+        }
+        Err(e) => {
+            eprintln!("tasuke machines add: {e}");
+            1
+        }
+    }
+}
+
+fn cmd_remove(args: &[String]) -> i32 {
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        println!("{USAGE}");
+        return 0;
+    }
+    if args.len() != 1 {
+        eprintln!("usage: tasuke machines remove NAME");
+        return 2;
+    }
+    let paths = Paths::from_env();
+    match RemoteSettings::remove_machine(&paths, &args[0]) {
+        Ok((_, true)) => {
+            println!("Removed machine {} from {}.", args[0].trim(), paths.config_file().display());
+            0
+        }
+        Ok((_, false)) => {
+            eprintln!("tasuke machines remove: no configured machine named {:?}", args[0].trim());
+            1
+        }
+        Err(e) => {
+            eprintln!("tasuke machines remove: {e}");
+            1
         }
     }
 }
