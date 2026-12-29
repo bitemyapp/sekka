@@ -14,7 +14,7 @@ use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::time::{Duration, Instant};
 
-use capture::{GpuCapture, render_node};
+use capture::{GpuCapture, gpu_window, render_node};
 use common::*;
 use wayland_client::globals::{GlobalListContents, registry_queue_init};
 use wayland_client::protocol::{wl_buffer, wl_output, wl_registry, wl_shm, wl_shm_pool};
@@ -75,7 +75,7 @@ impl Copier {
         let shm = globals.bind(&qh, 1..=1, ()).unwrap();
         let output = globals.bind(&qh, 1..=4, ()).unwrap();
         let manager = globals.bind(&qh, 3..=3, ()).expect("wlr-screencopy 3");
-        let dmabuf = globals.bind(&qh, 3..=4, ()).ok();
+        let dmabuf = globals.bind(&qh, 4..=4, ()).ok();
         let mut heard = Heard::default();
         queue.roundtrip(&mut heard).unwrap();
         Copier { conn, queue, qh, heard, shm, output, manager, dmabuf, target: None }
@@ -241,32 +241,23 @@ fn copies_with_damage_wait_for_a_change() {
 /// offered, rendered into on the GPU, and upright.
 #[test]
 fn dmabuf_copies_under_gles() {
-    let Some(node) = render_node() else {
-        eprintln!("no render node: skipping");
-        return;
-    };
     let c = start("gles");
-    if !c.log_text().contains("rendering with GLES") {
-        eprintln!("GLES didn't start here: skipping");
-        return;
-    }
-    let (_client, (x, y)) = window(&c);
+    let Some(_client) = gpu_window(&c, BLUE) else { return };
     let mut copier = Copier::new(&c);
     let frame = copier.frame(None);
     let (fourcc, w, h) = copier.heard.dmabuf.expect("a dmabuf offer under GLES");
     assert_eq!((w, h), (1280, 800));
+    let dmabuf = copier.dmabuf.as_ref().expect("linux-dmabuf v4");
+    let node = render_node(&copier.conn, dmabuf);
     let mut capture = GpuCapture::new(&node, fourcc, (w, h), None);
-    let params = copier.dmabuf.as_ref().expect("linux-dmabuf").create_params(&copier.qh, ());
+    let params = dmabuf.create_params(&copier.qh, ());
     capture.add_planes(&params);
     let buffer =
         params.create_immed(w as i32, h as i32, fourcc, zwp_linux_buffer_params_v1::Flags::empty(), &copier.qh, ());
     frame.copy(&buffer);
     assert!(copier.wait(Duration::from_secs(5), |h| h.ready || h.failed));
     assert!(!copier.heard.failed, "the dmabuf copy failed:\n{}", c.log_text());
-    // Inside the window, and below it (upright: not mirrored).
-    let (at, below) = (capture.pixel(x, y), capture.pixel(x, y + 150));
-    assert!(near(at, rgb(BLUE)), "the window in the dmabuf: {at:?}");
-    assert!(!near(below, rgb(BLUE)), "below the window: {below:?}");
+    capture.assert_upright(BLUE);
 }
 
 impl Dispatch<zwlr_screencopy_frame_v1::ZwlrScreencopyFrameV1, ()> for Heard {
