@@ -53,7 +53,7 @@ their flake's Sekka input, so updates bring changes to it.
 
 | Area | Setting |
 |---|---|
-| Memory | Upstream reclaim and anti-fragmentation defaults (`vm.vfs_cache_pressure=100`, `vm.watermark_boost_factor=15000`, `vm.compaction_proactiveness=20`); `vm.dirty_bytes=256 MiB` and `vm.dirty_background_bytes=64 MiB`, absolute limits that avoid huge writeback stalls on large-RAM machines; `vm.dirty_writeback_centisecs=1500` |
+| Memory | Linux defaults for reclaim and compaction (`vm.vfs_cache_pressure=100`, `vm.watermark_boost_factor=15000`, `vm.compaction_proactiveness=20`). Absolute limits of `vm.dirty_bytes=256 MiB` and `vm.dirty_background_bytes=64 MiB` avoid huge writeback stalls on large-RAM machines. `vm.dirty_writeback_centisecs=1500`. |
 | Transparent huge pages | `defrag=defer+madvise`, `khugepaged/max_ptes_none=409` |
 | Kernel | `kernel.nmi_watchdog=0` plus the `nowatchdog` parameter; watchdog modules `iTCO_wdt`, `sp5100_tco` and `wdat_wdt` blacklisted; `kernel.kptr_restrict=2`; console log level 3; `ntsync` module loaded for Wine/Proton; `preempt=full rcu_nocbs=all` (below) |
 | I/O | mq-deadline for NVMe and SATA SSDs, BFQ for rotating disks (below) |
@@ -69,16 +69,18 @@ A report on a 16 GiB Btrfs/NVIDIA laptop ([#571](https://github.com/bitemyapp/se
 showed repeated order-3 (32 KiB) allocations failing in `nvidia_drm`,
 with free swap but no contiguous blocks of the requested size in the relevant
 zones. Retaining more inode and dentry cache while disabling watermark
-boosting and proactive compaction can exacerbate this. Sekka therefore uses
-upstream defaults for those three sysctls rather than the CachyOS values.
-They are overridable NixOS defaults; there is no unconditional increase to
-`vm.min_free_kbytes` or `vm.watermark_scale_factor`. This reduces the risk of
-fragmentation but does not guarantee that every high-order allocation succeeds.
+boosting and proactive compaction can make fragmentation worse.
 
-Aizome starts applications in scopes with `OOMPolicy=continue`, allowing a
-multiprocess app such as Chromium to recover when one renderer is OOM-killed
-rather than having systemd stop the entire scope. This does not disable the
-kernel OOM killer or systemd-oomd, or change explicit scope stops.
+Sekka uses the [Linux defaults](https://docs.kernel.org/admin-guide/sysctl/vm.html)
+for these three settings. Background compaction can add latency and cannot
+guarantee every large allocation will succeed. Administrators can override
+the settings through `boot.kernel.sysctl`. Sekka leaves `vm.min_free_kbytes`
+and `vm.watermark_scale_factor` unchanged.
+
+On systemd 253 and later, Aizome requests `OOMPolicy=continue` for application
+scopes. If the kernel kills one renderer, systemd leaves the other processes
+running so a browser such as Chromium can recover. The kernel OOM killer and
+systemd-oomd remain active, and explicit stops still apply to the whole scope.
 
 ### Preemption and RCU
 
