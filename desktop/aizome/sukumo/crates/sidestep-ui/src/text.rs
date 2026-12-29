@@ -97,9 +97,18 @@ impl Font {
         fonts::install(bytes.into()).iter().map(|f| f.to_string()).collect()
     }
 
-    /// Read a font file and [`install`](Font::install) it.
+    /// [`install`](Font::install) a font file. Files on a read-only mount
+    /// (`ST_RDONLY`, such as NixOS's `/nix/store`) are mapped read-only so
+    /// pages are shared across processes; files on writable mounts are read
+    /// into memory instead so an in-place rewrite or truncation cannot crash
+    /// the process with `SIGBUS`.
+    ///
+    /// **Decided on purpose (considered and dismissed):** a privileged
+    /// read-write remount of a read-only store followed by in-place truncation
+    /// of a live font file is too rare in practice to warrant forfeiting shared
+    /// pages or marking `install_file` `unsafe`.
     pub fn install_file(path: impl AsRef<std::path::Path>) -> std::io::Result<Vec<String>> {
-        Ok(Font::install(std::fs::read(path)?))
+        Ok(fonts::install_file(path.as_ref())?.iter().map(|f| f.to_string()).collect())
     }
 
     /// Face `index` of a font file (0 unless it's a collection: see
@@ -829,6 +838,36 @@ mod tests {
         assert_eq!(named.family_name(), "DejaVu Sans");
         // By its full name too, as names go.
         assert!(Font::named("DejaVu Sans Bold", 14.0).is_some());
+    }
+
+    #[test]
+    fn font_files_install_from_their_paths() {
+        struct TempFile(std::path::PathBuf);
+        impl Drop for TempFile {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+
+        let fixtures = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures");
+        // On a writable mount, the file is read into memory rather than mapped,
+        // so truncating it in place afterward does not SIGBUS or corrupt layout
+        // (isolated blob truncation safety independent of process-wide SHARED
+        // registrations is also verified in sidestep-engine::text::fonts).
+        let copy = TempFile(std::env::temp_dir().join(format!("sidestep-font-copy-{}.ttf", std::process::id())));
+        std::fs::copy(format!("{fixtures}/DejaVuSans.ttf"), &copy.0).unwrap();
+        assert_eq!(Font::install_file(&copy.0).unwrap(), ["DejaVu Sans"]);
+        std::fs::write(&copy.0, b"").unwrap();
+        let named = Font::named("DejaVu Sans", 20.0).expect("the installed family");
+        let w = measure("W", &TextStyle::new(named, Color::BLACK)).width;
+        assert!((18.0..21.0).contains(&w), "{w}");
+        // A file that isn't a font installs nothing, mapped or read; one that
+        // isn't there is an error.
+        assert!(Font::install_file(format!("{fixtures}/DejaVuSans-LICENSE.txt")).unwrap().is_empty());
+        let empty = TempFile(std::env::temp_dir().join(format!("sidestep-empty-font-{}", std::process::id())));
+        std::fs::write(&empty.0, b"").unwrap();
+        assert!(Font::install_file(&empty.0).unwrap().is_empty());
+        assert!(Font::install_file(format!("{fixtures}/no-such-font.ttf")).is_err());
     }
 
     /// Archivo's variable font (`Archivo[wdth,wght].ttf`, from Google

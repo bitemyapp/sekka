@@ -14,6 +14,7 @@ let
       (root + "/Cargo.toml")
       (root + "/Cargo.lock")
       (root + "/crates")
+      (root + "/vendor/fontique")
       (root + "/fixtures")
       (root + "/scripts")
     ];
@@ -67,6 +68,9 @@ pkgs.rustPlatform.buildRustPackage {
     # stdenv names binutils' `size` in $SIZE, which headless-wayland would
     # take for the output's size.
     unset WAYLAND_DISPLAY DISPLAY SIZE
+    # Require fallback_faces_are_pinned to compare against fixtures/fallback-pins.txt
+    # rather than silently skipping if the sandbox's fonts or locale drift.
+    export SUKUMO_REQUIRE_FALLBACK_PINS=1
     flags=(--offline --locked -j "$NIX_BUILD_CORES")
     cargo test "''${flags[@]}" -p sidestep-engine --lib
     cargo test "''${flags[@]}" -p sidestep-ui --lib \

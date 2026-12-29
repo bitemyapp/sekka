@@ -98,7 +98,7 @@ let
     }) (discovered ++ build);
 
   # Every first-party crate's manifest, the lockfile, the rustc wrapper
-  # and the vendored simdutf8 that [patch.crates-io] makes everyone's.
+  # and the vendored crates that [patch.crates-io] makes everyone's.
   manifests = lib.fileset.toSource {
     root = sekka;
     fileset = lib.fileset.unions (
@@ -106,6 +106,7 @@ let
         (sekka + "/desktop/aizome/Cargo.lock")
         (sekka + "/desktop/aizome/scripts/rustc-wrapper")
         (sekka + "/apps/hotaru/vendor/simdutf8")
+        (sekka + "/desktop/aizome/sukumo/vendor/fontique")
       ]
       ++ map (dir: sekka + "/${dir}/Cargo.toml") (roots ++ crates)
     );

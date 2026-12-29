@@ -106,3 +106,35 @@ pub fn font_dirs() -> Vec<PathBuf> {
     dirs.retain(|d: &PathBuf| Path::new(d).is_dir());
     dirs
 }
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    /// Aizome's lockfile must keep resolving `fontique` from Sukumo's vendored
+    /// copy (no remote `source =`), so a parley upgrade cannot silently drop
+    /// `[patch.crates-io]` and bring back eager fontconfig sorting.
+    #[test]
+    fn workspace_lockfile_uses_patched_fontique() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.lock");
+        let lock = format!(
+            "\n{}",
+            std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("reading {}: {e}", path.display()))
+        );
+        let fontique_blocks: Vec<&str> = lock
+            .split("\n[[")
+            .filter_map(|block| {
+                block.strip_prefix("package]]").filter(|r| r.starts_with('\n') || r.starts_with("\r\n"))
+            })
+            .filter(|block| block.lines().any(|line| line.trim() == r#"name = "fontique""#))
+            .collect();
+        assert!(!fontique_blocks.is_empty(), "{} has no fontique package entry", path.display());
+        for block in fontique_blocks {
+            assert!(
+                !block.lines().any(|line| line.trim_start().starts_with("source =")),
+                "{} resolves fontique from a remote source instead of sukumo/vendor/fontique:\n{block}",
+                path.display()
+            );
+        }
+    }
+}
