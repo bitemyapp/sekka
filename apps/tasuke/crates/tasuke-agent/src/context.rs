@@ -90,13 +90,23 @@ fn added(options: &Options, project_block: &str, memory_block: &str) -> Vec<Prom
     );
     if !options.act {
         add("Act is off", READ_ONLY.into());
-    } else if options.auto_approve_commands {
-        add(
-            "Commands without asking",
-            "Automatic command permission is on: non-refused commands run immediately without waiting for approval \
-             (hard safety refusals and root password checks still apply)."
-                .into(),
-        );
+    } else {
+        match options.effective_permission_mode() {
+            tasuke_models::PermissionMode::Manual => {}
+            tasuke_models::PermissionMode::Auto => add(
+                "Permissions: Auto",
+                "Auto permission mode is on: file edits and non-refused commands run automatically without \
+                 waiting for approval (private reads, remote MCP calls, hard safety refusals, and root password \
+                 checks still apply)."
+                    .into(),
+            ),
+            tasuke_models::PermissionMode::Bypass => add(
+                "Permissions: Bypass",
+                "Bypass permissions mode is on: user-level tool calls run immediately without approval \
+                 prompts (hard safety refusals and root password checks still apply)."
+                    .into(),
+            ),
+        }
     }
     match options.provider {
         Some(tasuke_models::CloudProvider::OpenAi) if options.tools.openai.web_search => add(
@@ -174,12 +184,26 @@ pub(crate) fn environment_block(options: &Options) -> String {
     lines.push(format!(
         "Act: {}.{} Desktop control: {}. Screen vision: {}. Clipboard: {}. Voice output: {}.",
         if options.act { "on" } else { "off" },
-        if options.act && options.auto_approve_commands { " Auto-approve commands: on." } else { "" },
+        if !options.act {
+            ""
+        } else {
+            match options.effective_permission_mode() {
+                tasuke_models::PermissionMode::Manual => "",
+                tasuke_models::PermissionMode::Auto => " Permissions: auto.",
+                tasuke_models::PermissionMode::Bypass => " Permissions: bypass.",
+            }
+        },
         if options.desktop_control { "on" } else { "off" },
         if options.screen_vision && options.vision { "on" } else { "off" },
         if options.clipboard { "on" } else { "off" },
         if options.tts_output { "on" } else { "off" }
     ));
+    if options.fleet.is_some() && options.tools.generic.machines {
+        lines.push(
+            "Fleet tools: enabled (list_machines; machine_run, machine_read_file, machine_write_file, machine_edit_file work even on machines with no model; machine_dispatch and machine_session delegate turns to peers with a model)."
+                .into(),
+        );
+    }
     if let Some(proj) = &options.project {
         lines.push(format!("Project: {proj}"));
     }
@@ -268,9 +292,23 @@ pub(crate) fn estimate(messages: &[Message]) -> Tokens {
         chars += m.tool_calls.iter().map(|c| c.name.len() + c.arguments.len() + 16).sum::<usize>();
         if let Content::Parts(parts) = &m.content {
             for p in parts {
-                if let Part::Image { path } = p {
-                    image_tokens += crate::vision::image_dimensions(path)
-                        .map_or(1100, |(w, h)| crate::vision::estimate_image_tokens(w, h));
+                match p {
+                    Part::Image { path } => {
+                        image_tokens += crate::vision::image_dimensions(path)
+                            .map_or(1100, |(w, h)| crate::vision::estimate_image_tokens(w, h));
+                    }
+                    Part::File { path, mime, .. } => {
+                        let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+                        if mime == "application/pdf" {
+                            // Rough PDF token estimate (capped to avoid over-triggering summary on metadata).
+                            image_tokens += (size / 256).clamp(400, 12_000);
+                        } else if crate::chat::is_text_mime(mime) {
+                            chars += (size as usize).min(crate::chat::INLINE_TEXT_LIMIT);
+                        } else {
+                            chars += 160;
+                        }
+                    }
+                    Part::Text { .. } => {}
                 }
             }
         }

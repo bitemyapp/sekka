@@ -12,6 +12,11 @@ use crate::ids::{CallId, MarkId, NoteId, Tokens, TurnNumber};
 pub enum Event {
     TurnStarted {
         turn: TurnNumber,
+        /// The route requested for this turn. Older session logs lack both fields.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        provider: Option<tasuke_models::CloudProvider>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
     },
     /// The model's thinking, as it streams (not every model has any).
     ReasoningDelta {
@@ -50,6 +55,9 @@ pub enum Event {
         usage: Usage,
         /// The last request's decode speed, as the server measured it.
         decode_tps: Option<f32>,
+        /// ACP can resume with a different model or decline a requested switch.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resolved_model: Option<String>,
     },
     Error {
         text: String,
@@ -295,6 +303,78 @@ pub enum ToolCall {
         #[serde(default, skip_serializing_if = "String::is_empty")]
         arguments: String,
     },
+    /// Tool call reported or permission-gated by an official ACP agent (e.g. Google Antigravity).
+    AcpTool {
+        title: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        kind: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        detail: String,
+    },
+    /// Discover peer Sekka machines and their capabilities.
+    ListMachines,
+    /// Execute a sandboxed shell command on another machine's daemon.
+    MachineRun {
+        machine: String,
+        command: String,
+        purpose: String,
+        timeout_seconds: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project: Option<String>,
+    },
+    /// Read a text file on another machine's daemon.
+    MachineReadFile {
+        machine: String,
+        path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        offset: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project: Option<String>,
+    },
+    /// Create or replace a file on another machine's daemon (diff hydrated by target).
+    MachineWriteFile {
+        machine: String,
+        path: String,
+        content: String,
+        #[serde(default)]
+        diff: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project: Option<String>,
+    },
+    /// Targeted search-and-replace edit on another machine's daemon (diff hydrated by target).
+    MachineEditFile {
+        machine: String,
+        path: String,
+        old: String,
+        new: String,
+        #[serde(default)]
+        diff: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project: Option<String>,
+    },
+    /// Dispatch an autonomous turn onto a peer machine that has a model configured.
+    MachineDispatch {
+        machine: String,
+        request: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project: Option<String>,
+        #[serde(default)]
+        act: bool,
+        #[serde(default)]
+        wait: bool,
+        #[serde(default = "default_dispatch_wait")]
+        wait_timeout_seconds: u32,
+    },
+    /// List sessions or read a session transcript on another machine's daemon.
+    MachineSession {
+        machine: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<String>,
+    },
     /// A call that can't run as written: an unknown tool, or arguments that
     /// don't fit its schema. The model is told why.
     Invalid {
@@ -344,6 +424,14 @@ impl ToolCall {
             ToolCall::AnthropicMemory { .. } => "memory",
             ToolCall::ComputerAction { .. } => "computer",
             ToolCall::McpApproval { .. } => "mcp_approval",
+            ToolCall::AcpTool { .. } => "acp_tool",
+            ToolCall::ListMachines => "list_machines",
+            ToolCall::MachineRun { .. } => "machine_run",
+            ToolCall::MachineReadFile { .. } => "machine_read_file",
+            ToolCall::MachineWriteFile { .. } => "machine_write_file",
+            ToolCall::MachineEditFile { .. } => "machine_edit_file",
+            ToolCall::MachineDispatch { .. } => "machine_dispatch",
+            ToolCall::MachineSession { .. } => "machine_session",
             ToolCall::Invalid { name, .. } => name,
         }
     }
@@ -412,6 +500,19 @@ impl ToolCall {
             ToolCall::McpApproval { server_label, tool_name, .. } => {
                 format!("Approve MCP tool {server_label}/{tool_name}")
             }
+            ToolCall::AcpTool { title, .. } => first_line(title),
+            ToolCall::ListMachines => "List fleet machines".into(),
+            ToolCall::MachineRun { machine, command, .. } => format!("[{machine}] Run {}", first_line(command)),
+            ToolCall::MachineReadFile { machine, path, .. } => format!("[{machine}] Read {}", first_line(path)),
+            ToolCall::MachineWriteFile { machine, path, .. } => format!("[{machine}] Write {}", first_line(path)),
+            ToolCall::MachineEditFile { machine, path, .. } => format!("[{machine}] Edit {}", first_line(path)),
+            ToolCall::MachineDispatch { machine, request, .. } => {
+                format!("[{machine}] Dispatch {}", first_line(request))
+            }
+            ToolCall::MachineSession { machine, session_id: None } => format!("[{machine}] List sessions"),
+            ToolCall::MachineSession { machine, session_id: Some(sid) } => {
+                format!("[{machine}] Read session {}", first_line(sid))
+            }
             ToolCall::Invalid { name, .. } => format!("{name} (not understood)"),
         }
     }
@@ -436,6 +537,10 @@ impl ToolCall {
 
 fn default_recall_limit() -> u32 {
     8
+}
+
+fn default_dispatch_wait() -> u32 {
+    120
 }
 
 fn first_line(s: &str) -> String {
@@ -562,9 +667,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn older_turns_do_not_invent_model_history() {
+        let event: Event = serde_json::from_str(r#"{"type":"turn_started","turn":1}"#).unwrap();
+        assert!(matches!(event, Event::TurnStarted { provider: None, model: None, .. }));
+    }
+
+    #[test]
     fn events_round_trip_through_json() {
         let events = vec![
-            Event::TurnStarted { turn: TurnNumber(1) },
+            Event::TurnStarted {
+                turn: TurnNumber(1),
+                provider: Some(tasuke_models::CloudProvider::Google),
+                model: Some("gemini".into()),
+            },
             Event::ToolCall {
                 id: CallId::new("c1"),
                 call: ToolCall::RunCommand { command: "ls".into(), purpose: "look".into(), timeout_seconds: 60 },
@@ -572,7 +687,12 @@ mod tests {
             },
             Event::ToolCall { id: CallId::new("c2"), call: ToolCall::Screenshot, needs: Approval::None },
             Event::ToolOutput { id: CallId::new("c1"), output: ToolOutput::done("x") },
-            Event::TurnFinished { reason: FinishReason::Answered, usage: Usage::default(), decode_tps: Some(42.0) },
+            Event::TurnFinished {
+                resolved_model: None,
+                reason: FinishReason::Answered,
+                usage: Usage::default(),
+                decode_tps: Some(42.0),
+            },
         ];
         for e in events {
             let s = serde_json::to_string(&e).unwrap();

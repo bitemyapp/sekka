@@ -1338,6 +1338,14 @@ const PRIVATE_DIRS: &[(&[&str], &str)] = &[
     (&[".config", "Signal"], "messages"),
     (&[".cargo", "credentials"], "registry tokens"),
     (&[".cargo", "credentials.toml"], "registry tokens"),
+    (&[".t3"], "T3 Code and AI agent credentials"),
+    (&[".gemini"], "Google Gemini credentials and state"),
+    (&[".config", "gemini"], "Google Gemini credentials and state"),
+    (&[".config", "antigravity"], "Antigravity credentials and state"),
+    (&[".claude"], "Claude Code credentials and state"),
+    (&[".codex"], "Codex credentials and state"),
+    (&[".config", "tasuke", "chatgpt-auth.json"], "Tasuke ChatGPT sign-in tokens"),
+    (&[".local", "share", "tasuke", "antigravity"], "Tasuke Antigravity agent state"),
 ];
 
 /// System places that are private, as absolute paths (`*` is any one name).
@@ -1402,6 +1410,7 @@ const PRIVATE_NAMES: &[NameRule] = &[
     },
     NameRule { test: |n| matches!(n, ".pgpass" | ".my.cnf"), sample: ".pgpass", what: "database passwords" },
     NameRule { test: |n| n == ".git-credentials", sample: ".git-credentials", what: "saved Git passwords" },
+    NameRule { test: |n| n == ".claude.json", sample: ".claude.json", what: "Claude Code credentials and state" },
     NameRule { test: |n| n == ".vault-token", sample: ".vault-token", what: "a secrets token" },
     NameRule { test: |n| matches!(n, ".npmrc" | ".pypirc"), sample: ".npmrc", what: "package registry tokens" },
     NameRule {
@@ -6481,6 +6490,20 @@ mod tests {
         assert!(!ask("/etc/nixos/configuration.nix"));
         assert!(!ask("/var/log/Xorg.0.log"));
         assert_eq!(classify_read(Path::new("/etc/hostname"), home), Approval::None);
+        // Local AI agent credential and state paths always require approval.
+        for path in [
+            "/home/alice/.t3/userdata/providers/antigravity/state.json",
+            "/home/alice/.gemini/oauth_creds.json",
+            "/home/alice/.config/gemini/config.json",
+            "/home/alice/.config/antigravity/session.json",
+            "/home/alice/.claude/credentials.json",
+            "/home/alice/.claude.json",
+            "/home/alice/.codex/auth.json",
+            "/home/alice/.config/tasuke/chatgpt-auth.json",
+            "/home/alice/.local/share/tasuke/antigravity/gemini/oauth_creds.json",
+        ] {
+            assert!(ask(path), "expected private read approval for {path}");
+        }
     }
 
     #[test]

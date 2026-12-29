@@ -168,22 +168,51 @@ fn image_block(path: &std::path::Path) -> Value {
             let mime = crate::vision::media_type_for(&bytes, path);
             json!({"type": "image", "source": {"type": "base64", "media_type": mime, "data": base64(&bytes)}})
         }
-        Err(_) => json!({"type": "text", "text": "[a screenshot that is no longer on disk]"}),
+        Err(_) => json!({"type": "text", "text": "[an attached image that is no longer on disk]"}),
     }
+}
+
+fn file_blocks(path: &std::path::Path, name: &str, mime: &str) -> Vec<Value> {
+    if mime == "application/pdf"
+        && let Ok(bytes) = std::fs::read(path)
+        && bytes.len() <= crate::chat::INLINE_PDF_LIMIT
+    {
+        return vec![
+            json!({
+                "type": "document",
+                "source": {
+                    "type": "base64",
+                    "media_type": "application/pdf",
+                    "data": base64(&bytes),
+                },
+                "title": name,
+            }),
+            json!({
+                "type": "text",
+                "text": format!("[Attached PDF: {name} ({} bytes) at {}]", bytes.len(), path.display()),
+            }),
+        ];
+    }
+    let text = crate::chat::format_file_part_text(path, name, mime, crate::chat::INLINE_TEXT_LIMIT * 2);
+    vec![json!({"type": "text", "text": text})]
 }
 
 fn user_blocks(content: &Content) -> Vec<Value> {
     match content {
         Content::Text(t) if t.is_empty() => Vec::new(),
         Content::Text(t) => vec![json!({"type": "text", "text": t})],
-        Content::Parts(parts) => parts
-            .iter()
-            .filter_map(|p| match p {
-                Part::Text { text } if text.is_empty() => None,
-                Part::Text { text } => Some(json!({"type": "text", "text": text})),
-                Part::Image { path } => Some(image_block(path)),
-            })
-            .collect(),
+        Content::Parts(parts) => {
+            let mut out = Vec::new();
+            for p in parts {
+                match p {
+                    Part::Text { text } if text.is_empty() => {}
+                    Part::Text { text } => out.push(json!({"type": "text", "text": text})),
+                    Part::Image { path } => out.push(image_block(path)),
+                    Part::File { path, name, mime } => out.extend(file_blocks(path, name, mime)),
+                }
+            }
+            out
+        }
     }
 }
 

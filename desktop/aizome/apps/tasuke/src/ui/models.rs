@@ -1,120 +1,136 @@
-//! The model's page of the settings: the model it thinks with, the others
-//! that run well here, cloud accounts, and this computer. A model is a
-//! line that opens to how it fits, how it did in Sekka's evaluations and
-//! what to know about it.
+//! Browse one local role at a time or manage cloud accounts. Keep the
+//! model in use and navigation above the scrolling results.
 
 use aizome_kit::prelude::*;
 use aizome_kit::widgets::layout::{column as column_of, row as row_of};
 use aizome_kit::{column, row};
 
-use tasuke_models::{CloudModelRef, CloudProvider, ModelId};
+use tasuke_models::{CloudModelRef, CloudProvider, ModelId, Role as ModelRole};
 
-use super::{bar, fold, heading, note, page, panel, para};
-use crate::app::{Account, ModelState, Msg, Page, Tasuke};
+use super::{WIDE, bar};
+use crate::app::{Account, Msg, Page, Tasuke};
 use crate::models::{self, Card, Device, DeviceKind, Install, Section, Verdict, size};
-use crate::widgets::tap::tap;
 
-/// How many of the others are listed before the rest are asked for.
-const SHOWN: usize = 6;
+fn header(app: &Tasuke) -> Element<Msg> {
+    let m = &app.models;
+    let current = if m.in_use.is_some() || m.cloud.is_some() {
+        format!("In use · {} · {}", app.chip.name, app.chip.state.words())
+    } else {
+        "Choose a model to use".to_owned()
+    };
+    let title = row![
+        text("Models").size(22.0).weight(700.0),
+        text(current).size(12.5).role(Role::Text2).wrap().width(Fill),
+        button("Compare all").icon(Icon::ChartBar).on_press(Msg::Show(Page::Compare)),
+    ]
+    .spacing(16.0)
+    .align(Align::Center);
+
+    let tabs = ModelRole::ALL.map(Some).into_iter().chain([None]);
+    let selected = tabs.clone().position(|r| r == m.browse_role);
+    let labels = tabs.map(|role| role.map_or("Cloud", |r| models::role_title(r).0));
+    let picker =
+        segmented(labels, selected).on_select(|i| Msg::BrowseModels(ModelRole::ALL.get(i).copied())).id("model-tabs");
+    let mut controls = row![picker].spacing(10.0).align(Align::Center).width(Fill);
+    if m.browse_role.is_some() {
+        let hidden = &m.prefs.exclude_lineage;
+        let label = match hidden.len() {
+            0 => "Origins".to_owned(),
+            n => format!("Origins · {n} hidden"),
+        };
+        let filter = button(label).compact().selected(!hidden.is_empty()).on_press(Msg::ShowOrigins(!m.show_origins));
+        controls = controls.push(popover(filter, origins(app), m.show_origins).on_dismiss(Msg::ShowOrigins(false)));
+    }
+    container(column![title, controls].spacing(12.0).max_width(WIDE))
+        .align_x(Align::Center)
+        .padding([18.0, 24.0, 12.0, 24.0])
+        .width(Fill)
+        .into()
+}
 
 pub fn view(app: &Tasuke) -> Element<Msg> {
+    let m = &app.models;
     let mut parts: Vec<Element<Msg>> = Vec::new();
-    if let Some(p) = &app.models.problem {
-        parts.push(panel(note(Icon::CircleAlert, Role::Danger, p.clone())));
-    }
-    let Some(hw) = &app.models.hardware else {
+    if let Some(p) = &m.problem {
         parts.push(
+            container(
+                row![icon(Icon::CircleAlert).size(15.0).role(Role::Danger), text(p.clone()).wrap().line_height(1.4)]
+                    .spacing(8.0),
+            )
+            .padding([8.0, 12.0])
+            .fill(Tone::Chrome)
+            .border(Edge::Line)
+            .width(Fill)
+            .into(),
+        );
+    }
+    let section = m
+        .browse_role
+        .zip(m.hardware.as_ref())
+        .map(|(role, hw)| models::section(role, hw, &m.catalog, &m.prefs, &m.installs_now(), m.in_use.as_ref()));
+    // Keep the controls reachable even when a filter or a tab hides the download's card.
+    if let Some(d) = &m.download
+        && !section.as_ref().is_some_and(|s| s.cards.iter().any(|c| c.id == d.id))
+    {
+        let name = m.catalog.get(&d.id).map_or(d.id.as_str(), |e| e.name.as_str());
+        parts.push(
+            column![
+                row![
+                    text(format!("Downloading {name}")).width(Fill).wrap(),
+                    install_actions(&d.id, &m.install(&d.id), false)
+                ]
+                .align(Align::Center),
+                download_progress(&d.progress),
+            ]
+            .spacing(6.0)
+            .width(Fill)
+            .into(),
+        );
+    }
+    match (m.browse_role, &m.hardware, &section) {
+        (None, _, _) => parts.push(accounts(app)),
+        (_, Some(hw), Some(s)) => {
+            let toggle = button("This computer")
+                .icon(if m.show_hardware { Icon::ChevronDown } else { Icon::ChevronRight })
+                .plain()
+                .compact()
+                .on_press(Msg::ShowHardware(!m.show_hardware));
+            let mut summary = models::machine_summary(hw);
+            if let Some(state) = m.server.split(" · ").next().filter(|s| !s.is_empty()) {
+                summary.push_str(&format!(" · Server {}", state.to_lowercase()));
+            }
+            parts.push(
+                container(
+                    row![toggle, text(summary).size(12.5).role(Role::Text2).wrap().width(Fill)]
+                        .spacing(8.0)
+                        .align(Align::Center),
+                )
+                .padding([5.0, 8.0])
+                .fill(Tone::Chrome)
+                .border(Edge::Line)
+                .width(Fill)
+                .into(),
+            );
+            if m.show_hardware {
+                parts.push(machine_details(app, hw));
+            }
+            parts.push(local_models(app, s));
+        }
+        _ => parts.push(
             column![text("Looking at this computer…").role(Role::Text2), progress_indeterminate().width(240.0)]
                 .spacing(8.0)
                 .into(),
-        );
-        return page("models", parts);
-    };
-    let sections = models::sections(
-        hw,
-        &app.models.catalog,
-        &app.models.prefs,
-        &app.models.installs_now(),
-        app.models.in_use.as_ref(),
-    );
-    let comfortable = models::first_choice(hw, &app.models.catalog, &app.models.prefs).is_some();
-    let cards = ranked(&sections, comfortable);
-    let local = cards.iter().position(|c| c.card.in_use);
-    let mut rest: Vec<&Ranked> = cards.iter().collect();
-    let (catalog, prefs) = (&app.models.catalog, &app.models.prefs);
-    let why_not = models::why_not_here(hw, app.models.battery, catalog, prefs);
-    // With a model here in use, accounts are the alternative, at the end;
-    // otherwise they come first.
-    let mut title = "On this computer";
-    if let Some(r) = &app.models.cloud {
-        parts.push(cloud_lead(app, r));
-        parts.push(accounts(app, "Your accounts"));
-    } else if let Some(i) = local {
-        rest.remove(i);
-        parts.push(lead(app, &cards[i], "In use"));
-        title = "Others that run here";
-    } else {
-        parts.push(accounts(app, "Your own account"));
-        // One worth putting beside an account is put first.
-        let best = models::first_choice(hw, catalog, prefs).map(|r| r.id);
-        if let Some(i) = rest.iter().position(|r| Some(&r.card.id) == best.as_ref()) {
-            parts.push(lead(app, rest.remove(i), "Or on this computer"));
-            title = "Others that run here";
-        } else {
-            title = "Or on this computer";
-        }
+        ),
     }
-    if rest.is_empty() && local.is_none() && cards.is_empty() {
-        parts.push(column![heading(title), panel(para(why_not.unwrap_or_default()))].width(Fill).into());
-    } else if !rest.is_empty() {
-        parts.push(others(app, title, &rest, why_not));
-    }
-    if app.models.cloud.is_none() && local.is_some() {
-        parts.push(accounts(app, "Or with your own account"));
-    }
-    parts.push(machine(app, hw));
-    parts.push(origins(app));
-    page("models", parts)
-}
-
-/// A model with what it's the best of here, if it's the best of anything.
-struct Ranked<'a> {
-    card: &'a Card,
-    best: Option<&'static str>,
-}
-
-/// Every model that fits, once: in the order Sekka recommends them for the
-/// assistant's work, each marked with what else it's the first choice for.
-/// The first is only recommended on a computer that runs it comfortably.
-fn ranked(sections: &[Section], comfortable: bool) -> Vec<Ranked<'_>> {
-    use tasuke_models::Role as For;
-    let mut out: Vec<Ranked<'_>> = Vec::new();
-    for s in sections {
-        for (i, card) in s.cards.iter().enumerate() {
-            let best = (i == 0).then_some(match s.role {
-                For::Assistant if comfortable => "Recommended",
-                For::Assistant => "Best of these",
-                For::Desktop => "Best with the mouse and keys",
-                For::Fast => "Quickest",
-            });
-            match out.iter_mut().find(|r| r.card.id == card.id) {
-                Some(r) => r.best = r.best.or(best),
-                None => out.push(Ranked { card, best }),
-            }
-        }
-    }
-    out
-}
-
-/// A small label in a box: "drives the display", "Recommended".
-pub(crate) fn tag(words: &str, role: Role) -> Element<Msg> {
-    container(text(words.to_owned()).size(10.5).role(role)).padding([1.0, 6.0]).border(Edge::Line).into()
-}
-
-/// A state's words, inside a sentence.
-fn lower(words: &str) -> String {
-    let mut c = words.chars();
-    c.next().map(|f| f.to_lowercase().collect::<String>() + c.as_str()).unwrap_or_default()
+    let results = scroll(
+        container(column_of(parts).spacing(10.0).max_width(WIDE))
+            .align_x(Align::Center)
+            .padding([0.0, 24.0, 24.0, 24.0])
+            .width(Fill),
+    )
+    .key(section.as_ref().map_or("cloud", |s| s.title))
+    .height(Fill);
+    column![header(app), results].width(Fill).height(Fill).into()
 }
 
 fn device_line(d: &Device) -> Element<Msg> {
@@ -141,26 +157,112 @@ fn device_line(d: &Device) -> Element<Msg> {
 }
 
 /// This computer: each GPU, memory, processor; what a model may use.
-pub(crate) fn machine(app: &Tasuke, hw: &tasuke_models::Hardware) -> Element<Msg> {
+/// A small label in a box: "drives the display", "Recommended".
+pub(crate) fn tag(words: &str, role: Role) -> Element<Msg> {
+    container(text(words.to_owned()).size(10.5).role(role)).padding([1.0, 6.0]).border(Edge::Line).into()
+}
+
+fn machine_details(app: &Tasuke, hw: &tasuke_models::Hardware) -> Element<Msg> {
     let lines: Vec<Element<Msg>> = models::devices(hw).iter().map(device_line).collect();
-    let mut under = vec![text(models::budget_words(hw)).size(12.0).role(Role::Text3).wrap().line_height(1.45).into()];
+    let mut body = column![
+        container(
+            column![
+                column_of(lines).spacing(8.0),
+                divider().edge(Edge::Line),
+                row![
+                    super::lead(icon(Icon::Info).size(13.0).role(Role::Text3)),
+                    text(models::budget_words(hw)).size(12.5).role(Role::Text2).wrap().line_height(1.4)
+                ]
+                .spacing(8.0)
+                .align(Align::Start),
+            ]
+            .spacing(10.0)
+            .width(Fill)
+        )
+        .padding([12.0, 14.0])
+        .fill(Tone::Chrome)
+        .border(Edge::Line)
+        .width(Fill),
+    ]
+    .spacing(0.0);
     if !app.models.server.is_empty() {
-        under.push(
-            text(format!("The model server: {}.", lower(&app.models.server)))
-                .size(12.0)
-                .role(Role::Text3)
-                .wrap()
-                .line_height(1.45)
-                .into(),
+        body = body.push(
+            container(
+                row![
+                    icon(Icon::Server).size(13.0).role(Role::Text3),
+                    text(app.models.server.clone()).size(12.0).role(Role::Text3).wrap()
+                ]
+                .spacing(8.0),
+            )
+            .padding([8.0, 2.0, 0.0, 2.0]),
         );
     }
-    column![
-        form_section("This computer", lines),
-        container(column_of(under).spacing(2.0).width(Fill)).padding([8.0, 2.0, 0.0, 2.0]).width(Fill)
-    ]
-    .width(Fill)
-    .key("machine")
-    .into()
+    body.width(Fill).into()
+}
+
+fn local_models(app: &Tasuke, s: &Section) -> Element<Msg> {
+    let comfortable = app
+        .models
+        .hardware
+        .as_ref()
+        .is_some_and(|hw| models::first_choice(hw, &app.models.catalog, &app.models.prefs).is_some());
+    let mut parts: Vec<Element<Msg>> = vec![text(s.about).size(12.5).role(Role::Text2).wrap().into()];
+    if !comfortable
+        && let Some(why) = app
+            .models
+            .hardware
+            .as_ref()
+            .and_then(|hw| models::why_not_here(hw, app.models.battery, &app.models.catalog, &app.models.prefs))
+    {
+        parts.push(super::note(Icon::Cpu, Role::Text3, why));
+    }
+    if s.cards.is_empty() {
+        let message = if app.models.prefs.exclude_lineage.is_empty() {
+            "No model fits this computer for this role."
+        } else {
+            "No models match. Try showing more origins."
+        };
+        parts.push(text(message).size(13.0).role(Role::Text2).into());
+    } else {
+        let lead = s.cards.iter().take_while(|c| c.curated).count().max(1);
+        let (recommended, rest) = s.cards.split_at(lead);
+        for c in recommended {
+            parts.push(card(app, c, true, comfortable));
+        }
+        let mut alternatives = Vec::new();
+        for c in rest {
+            if c.in_use || matches!(c.install, Install::Downloading(_)) {
+                parts.push(card(app, c, false, comfortable));
+            } else {
+                alternatives.push(alternative(app, c));
+            }
+        }
+        if !alternatives.is_empty() {
+            parts.push(
+                column![
+                    aizome_kit::caption(format!("Also fits · {}", alternatives.len())),
+                    column_of(alternatives).spacing(4.0).width(Fill),
+                ]
+                .width(Fill)
+                .into(),
+            );
+        }
+    }
+    column_of(parts).spacing(10.0).width(Fill).into()
+}
+
+fn download_progress(p: &models::Progress) -> Element<Msg> {
+    column![progress(p.fraction()).width(Fill), text(p.words()).size(12.0).role(Role::Text2)]
+        .spacing(5.0)
+        .width(Fill)
+        .into()
+}
+
+fn fact(glyph: Icon, words: String, width: Length) -> Element<Msg> {
+    row![icon(glyph).size(13.0).role(Role::Text3), text(words).size(12.0).role(Role::Text2).wrap().width(Fill)]
+        .spacing(6.0)
+        .width(width)
+        .into()
 }
 
 /// What can be done with it, by how its download stands.
@@ -205,415 +307,400 @@ pub(crate) fn install_actions(id: &ModelId, install: &Install, in_use: bool) -> 
     }
 }
 
-/// How it did, how quick it is and how large, in a line.
-fn facts(app: &Tasuke, c: &Card) -> String {
-    let mut out = vec![c.score_words.clone()];
-    match (app.models.speeds.get(c.id.as_str()), c.speed) {
-        (Some(m), _) => out.push(format!("{:.0} tokens/s, timed here", m.decode)),
-        (None, Some(s)) => out.push(format!("about {s:.0} tokens/s")),
-        (None, None) => {}
+fn speed(app: &Tasuke, c: &Card) -> Option<String> {
+    match app.models.speeds.get(c.id.as_str()) {
+        Some(m) => Some(format!("{:.0} tokens/s, timed here", m.decode)),
+        None => c.speed.map(|s| format!("about {s:.0} tokens/s here")),
     }
-    out.push(size(c.download));
-    out.join(" · ")
 }
 
-/// Who made it, where, and on what terms.
-fn who(c: &Card) -> Element<Msg> {
-    text(format!("By {} · {} · {} · {} licence", c.maker, c.lineage, c.origin, c.licence))
-        .size(12.0)
-        .role(Role::Text3)
-        .wrap()
-        .line_height(1.45)
+/// Keep the action separate from the disclosure so downloading never toggles the row.
+fn alternative(app: &Tasuke, c: &Card) -> Element<Msg> {
+    let open = app.models.expanded_model.as_ref() == Some(&c.id);
+    let toggle = Msg::ToggleModel(c.id.clone());
+    let mut line = row![text(c.name.clone()).size(13.0).weight(650.0).wrap()].spacing(8.0).align(Align::Center);
+    if c.vision {
+        line = line.push(tag("Sees images", Role::Text2));
+    }
+    if !c.incidents.is_empty() {
+        line = line.push(tooltip(icon(Icon::TriangleAlert).size(14.0).role(Role::Warning), c.incidents.join("\n")));
+    }
+    if let Some(note) = &c.licence_note {
+        line = line.push(tooltip(icon(Icon::Info).size(14.0).role(Role::Text2), note.clone()));
+    }
+    let subline = if open { provenance(c) } else { summary_facts(app, c) };
+    let summary = mouse_area(column![line, text(subline).size(12.0).role(Role::Text2).wrap()].spacing(2.0).width(Fill))
+        .width(Fill)
+        .on_press(toggle.clone())
+        .cursor(aizome_kit::sidestep_ui::Cursor::Pointer);
+    let arrow = icon_button(if open { Icon::ChevronDown } else { Icon::ChevronRight })
+        .compact()
+        .plain()
+        .on_press(toggle)
+        .tooltip(format!("Details for {}", c.name));
+    let mut body = column![row![arrow, summary, actions(c)].spacing(8.0).align(Align::Center).width(Fill)]
+        .spacing(10.0)
+        .width(Fill);
+    if open {
+        body = body.push(details(app, c));
+    }
+    container(body).padding([6.0, 12.0, 6.0, 6.0]).border(Edge::Line).width(Fill).key(c.id.0.clone()).into()
+}
+
+fn summary_facts(app: &Tasuke, c: &Card) -> String {
+    let fit = match c.bar.verdict {
+        Verdict::Fits => format!("Fits in {}", size(c.bar.used())),
+        Verdict::Tight => format!("Tight fit · {}", size(c.bar.used())),
+        Verdict::Split => format!("{} on GPU + {} RAM", size(c.bar.used()), size(c.bar.in_ram.unwrap_or_default())),
+        Verdict::Processor => format!("CPU · {}", size(c.bar.used())),
+        Verdict::TooLarge => "Too large".into(),
+    };
+    let mut facts = format!("{fit} · {}", c.score_words);
+    if let Some(rate) = speed(app, c) {
+        facts.push_str(&format!(" · {rate}"));
+    }
+    facts
+}
+
+fn provenance(c: &Card) -> String {
+    let licence = if c.licence_note.is_some() { "licence (see notes)" } else { "licence" };
+    format!("By {} · {} · {} · {} {licence}", c.maker, c.lineage, c.origin, c.licence)
+}
+
+/// A model: name and tags, maker, lineage and licence; the fit bar;
+/// score, speed and size; why it's recommended; what to know.
+fn card(app: &Tasuke, c: &Card, recommended: bool, comfortable: bool) -> Element<Msg> {
+    let mut tags = row![text(c.name.clone()).size(16.0).weight(700.0).wrap().width(Fill)].spacing(8.0);
+    if recommended {
+        tags = tags.push(tag(if comfortable { "Recommended" } else { "Best of these" }, Role::Accent));
+    }
+    if !c.evaluated {
+        tags = tags.push(tag("Not evaluated yet", Role::Warning));
+    }
+    if c.vision {
+        tags = tags.push(tag("Sees images", Role::Text2));
+    }
+    let head = row![
+        column![tags, text(provenance(c)).size(12.0).role(Role::Text3).wrap().line_height(1.4)]
+            .spacing(4.0)
+            .width(Fill),
+        actions(c),
+    ]
+    .spacing(12.0)
+    .align(Align::Start);
+    let mut parts: Vec<Element<Msg>> = vec![head.into()];
+    if let Install::Downloading(p) = &c.install {
+        parts.push(download_progress(p));
+    }
+    parts.push(details(app, c));
+    container(column_of(parts).spacing(10.0).width(Fill))
+        .padding([12.0, 16.0])
+        .fill(Tone::Chrome)
+        .border(if recommended { Edge::Line2 } else { Edge::Line })
+        .width(Fill)
+        .key(c.id.0.clone())
         .into()
 }
 
-/// How it fits in this computer's memory, drawn.
-fn fit(c: &Card) -> Element<Msg> {
-    let mut fit = column![bar::bar(&c.bar, 12.0), bar::legend(&c.bar)].spacing(7.0).width(Fill);
+fn details(app: &Tasuke, c: &Card) -> Element<Msg> {
+    let mut parts: Vec<Element<Msg>> = Vec::new();
+    let mut fit =
+        column![bar::verdict(&c.bar), bar::bar(&c.bar, 12.0), bar::legend(&c.bar, Fill)].spacing(7.0).width(Fill);
     if let Some(memory) = bar::in_memory(&c.bar) {
         fit = fit.push(container(memory).padding([4.0, 0.0, 0.0, 0.0]).width(Fill));
     }
-    fit.into()
-}
-
-/// What to know about it: what it did wrong in the evaluations first.
-fn notes(c: &Card, all: bool) -> Vec<Element<Msg>> {
-    let mut out: Vec<Element<Msg>> =
-        c.incidents.iter().map(|i| note(Icon::TriangleAlert, Role::Warning, i.clone())).collect();
-    out.extend(c.licence_note.iter().map(|n| note(Icon::Info, Role::Text3, n.clone())));
-    if all {
-        out.extend(c.notes.iter().map(|n| note(Icon::Dot, Role::Text3, n.clone())));
-        let mut measured = Vec::new();
-        if let Some((_, date)) = c.score.as_ref().filter(|(_, d)| !d.is_empty()) {
-            measured.push(format!("Evaluated {date}."));
-        }
-        if let Some(m) = &c.measured {
-            measured.push(format!("Speed measured at {m}."));
-        }
-        measured.push(format!("The file is {}.", c.quant));
-        out.push(note(Icon::Dot, Role::Text3, measured.join(" ")));
-    }
-    out
-}
-
-fn downloading(c: &Card) -> Option<Element<Msg>> {
-    let Install::Downloading(p) = &c.install else { return None };
-    Some(
-        column![progress(p.fraction()).width(Fill), text(p.words()).mono().size(11.5).role(Role::Text2)]
-            .spacing(6.0)
-            .width(Fill)
-            .into(),
-    )
-}
-
-/// The model in use (or the one to start with), at the head of the page.
-fn lead(app: &Tasuke, r: &Ranked, title: &str) -> Element<Msg> {
-    let c = r.card;
-    let all = app.expanded_model_notes.contains(&c.id.0);
-    let name = column![
-        text(c.name.clone()).size(22.0).weight(700.0),
-        text(facts(app, c)).size(12.5).role(Role::Text2).wrap().line_height(1.45),
-    ]
-    .spacing(3.0)
-    .width(Fill);
-    // The heading says it's in use.
-    let own = match c.install {
-        Install::Installed if c.in_use => button("Remove").on_press(Msg::Remove(c.id.clone())).into(),
-        // The one thing to do here when nothing's downloaded yet.
-        Install::Absent if !c.in_use => {
-            button("Download").icon(Icon::Download).primary().on_press(Msg::Download(c.id.clone())).into()
-        }
-        _ => actions(c),
+    parts.push(fit.into());
+    let score = match &c.score {
+        Some((_, date)) if !date.is_empty() => format!("{} · measured {date}", c.score_words),
+        _ => c.score_words.clone(),
     };
-    let mut parts: Vec<Element<Msg>> = vec![row![name, own].spacing(16.0).align(Align::Start).width(Fill).into()];
-    parts.extend(downloading(c));
-    parts.push(column![bar::verdict(&c.bar), fit(c)].spacing(8.0).width(Fill).into());
-    let about = notes(c, all);
-    if !about.is_empty() {
-        parts.push(column_of(about).spacing(6.0).width(Fill).into());
+    let mut facts = row![fact(Icon::ListChecks, score, Length::fill_portion::<4>())].spacing(18.0);
+    if let Some(rate) = speed(app, c) {
+        facts = facts.push(fact(Icon::Gauge, rate, Length::fill_portion::<3>()));
     }
-    if all {
-        if let Some(why) = c.why.as_ref().filter(|_| !c.in_use) {
-            parts.push(para(why.clone()));
-        }
-        parts.push(who(c));
+    facts = facts.push(fact(
+        Icon::HardDriveDownload,
+        format!("{} · {}", size(c.download), c.quant),
+        Length::fill_portion::<3>(),
+    ));
+    parts.push(facts.into());
+    if let Some(why) = &c.why {
+        parts.push(text(why.clone()).size(12.5).role(Role::Text2).wrap().line_height(1.4).into());
     }
-    let opens = if all { "Less about it" } else { "More about it" };
-    parts.push(
-        row![
-            fold(opens, all, Msg::ToggleModelNotes(c.id.0.clone())),
-            spacer(),
-            button("Compare models").icon(Icon::ChartBar).compact().on_press(Msg::Show(Page::Compare)),
-        ]
-        .align(Align::Center)
-        .width(Fill)
-        .into(),
-    );
-    column![heading(title.to_owned()), panel(column_of(parts).spacing(14.0).width(Fill))].width(Fill).key("lead").into()
-}
-
-/// A cloud model in use, at the head of the page.
-fn cloud_lead(app: &Tasuke, r: &CloudModelRef) -> Element<Msg> {
-    let company = r.provider.company();
-    let mut facts = Vec::new();
-    if let Some(c) = app.models.catalog.cloud.iter().find(|c| c.provider == r.provider && c.id == r.id) {
-        facts.push(format!("Fixed {} of {} faults", c.faults.passed, c.faults.total));
-    }
-    if let Some(m) = app.models.speeds.get(&r.key()) {
-        facts.push(format!("{:.0} tokens/s, timed here", m.decode));
-    }
-    facts.push(format!("from {company}"));
-    let mut body = column![
-        row![
-            column![
-                text(app.models.cloud_name(r)).size(22.0).weight(700.0),
-                text(facts.join(" · ")).size(12.5).role(Role::Text2).wrap(),
-            ]
-            .spacing(3.0)
-            .width(Fill),
-            button("Compare models").icon(Icon::ChartBar).on_press(Msg::Show(Page::Compare)),
-        ]
-        .spacing(16.0)
-        .align(Align::Start)
-        .width(Fill),
-        note(
-            Icon::Cloud,
-            Role::Accent,
-            match app.models.account(r.provider) {
-                Account::Subscription { plan_usage: true, .. } => format!(
-                    "What you ask, and what Tasuke sees while it works, goes to {company}, and counts towards your \
-                     ChatGPT plan's limits."
-                ),
-                _ => format!(
-                    "What you ask, and what Tasuke sees while it works, goes to {company}, which bills your account."
-                ),
-            },
-        ),
-    ]
-    .spacing(14.0)
-    .width(Fill);
-    if matches!(app.chip.state, ModelState::NoAccount(_)) {
-        body = body.push(
-            row![
-                note(Icon::CircleAlert, Role::Warning, format!("Your {company} account isn't connected.")),
-                button("Connect…").on_press(Msg::Connect(r.provider, Some(r.clone()))),
-            ]
-            .spacing(12.0)
-            .align(Align::Center)
-            .width(Fill),
-        );
-    }
-    column![heading("In use"), panel(body)].width(Fill).key("lead").into()
-}
-
-/// A model as a line: its name, how it fits and does here, what can be
-/// done with it; opened, the rest.
-fn line(app: &Tasuke, r: &Ranked) -> Element<Msg> {
-    let c = r.card;
-    let open = app.expanded_model_notes.contains(&c.id.0);
-    let mut name = row![text(c.name.clone()).size(14.0).weight(600.0)].spacing(8.0).align(Align::Center);
-    if let Some(best) = r.best {
-        name = name.push(tag(best, Role::Accent));
-    }
-    if !c.evaluated {
-        name = name.push(tag("Not evaluated yet", Role::Text2));
-    }
-    let (glyph, role) = match c.bar.verdict {
-        Verdict::Fits => (Icon::CircleCheck, Role::Success),
-        Verdict::Tight | Verdict::Split => (Icon::TriangleAlert, Role::Warning),
-        Verdict::Processor => (Icon::Cpu, Role::Warning),
-        Verdict::TooLarge => (Icon::CircleX, Role::Danger),
-    };
-    let mut about = row![
-        tooltip(icon(glyph).size(13.0).role(role), c.bar.words()),
-        text(facts(app, c)).size(12.0).role(Role::Text3),
-    ]
-    .spacing(6.0)
-    .align(Align::Center);
-    if !c.incidents.is_empty() && !open {
-        about = about.push(tooltip(tag("Did harm in tests", Role::Warning), c.incidents.join(" ")));
-    }
-    let opener = tap(
-        row![
-            column![name, about].spacing(3.0).width(Fill),
-            icon(if open { Icon::ChevronUp } else { Icon::ChevronDown }).size(13.0).role(Role::Text3),
-        ]
-        .spacing(10.0)
-        .align(Align::Center)
-        .padding([9.0, 12.0])
-        .width(Fill),
-        Msg::ToggleModelNotes(c.id.0.clone()),
-    )
-    .named(c.name.clone());
-    let head = row![
-        Element::from(opener).width(Fill),
-        // One width for every line's, so the chevrons stand in a column.
-        container(actions(c)).align_x(Align::End).padding([0.0, 12.0, 0.0, 0.0]).width(184.0),
-    ]
-    .align(Align::Center)
-    .width(Fill);
-    let mut parts: Vec<Element<Msg>> = vec![head.into()];
-    if let Some(d) = downloading(c) {
-        parts.push(container(d).padding([0.0, 12.0, 12.0, 12.0]).width(Fill).into());
-    }
-    if open {
-        let mut more: Vec<Element<Msg>> = Vec::new();
-        more.extend(c.why.clone().map(para));
-        more.push(column![bar::verdict(&c.bar), fit(c)].spacing(8.0).width(Fill).into());
-        more.push(column_of(notes(c, true)).spacing(6.0).width(Fill).into());
-        more.push(who(c));
-        parts.push(
-            container(column_of(more).spacing(12.0).width(Fill)).padding([4.0, 12.0, 14.0, 12.0]).width(Fill).into(),
-        );
-    }
-    column_of(parts).width(Fill).key(c.id.0.clone()).into()
-}
-
-/// The rest, a line each; `why_not` says why none of them is suggested.
-fn others(app: &Tasuke, title: &'static str, rest: &[&Ranked], why_not: Option<&'static str>) -> Element<Msg> {
-    let all = app.folds.contains("models");
-    // One that's here or on its way is always listed.
-    let here = |r: &Ranked| !matches!(r.card.install, Install::Absent);
-    let shown: Vec<Element<Msg>> = rest
+    let always_notes: Vec<Element<Msg>> = c
+        .incidents
         .iter()
-        .enumerate()
-        .filter(|(i, r)| all || *i < SHOWN || here(r) || r.best.is_some())
-        .map(|(_, r)| line(app, r))
+        .map(|i| (Icon::TriangleAlert, Role::Warning, i.clone()))
+        .chain(c.licence_note.iter().map(|n| (Icon::Info, Role::Text3, n.clone())))
+        .map(|(g, r, n)| {
+            row![super::lead(icon(g).size(13.0).role(r)), text(n).size(12.0).role(Role::Text2).wrap().line_height(1.4)]
+                .spacing(6.0)
+                .align(Align::Start)
+                .into()
+        })
         .collect();
-    let hidden = rest.len() - shown.len();
-    // Said before the buttons that would start one.
-    let mut body = match why_not {
-        Some(why) => column![
-            heading(title),
-            container(note(Icon::Cpu, Role::Text3, why)).padding([0.0, 2.0, 2.0, 2.0]).width(Fill),
-            form_section("", shown),
-        ],
-        None => column![form_section(title, shown)],
+    if !always_notes.is_empty() {
+        parts.push(column_of(always_notes).spacing(4.0).width(Fill).into());
     }
-    .spacing(8.0)
-    .width(Fill);
-    if hidden > 0 || all && rest.len() > SHOWN {
-        let words = if all { "Fewer".to_owned() } else { format!("{hidden} more that fit") };
-        body = body.push(container(fold(&words, all, Msg::Fold("models"))).padding([0.0, 8.0]));
+    if !c.notes.is_empty() {
+        let open = app.expanded_model_notes.contains(&c.id.0);
+        let toggle_id = c.id.0.clone();
+        let opener = mouse_area(
+            row![
+                icon(if open { Icon::ChevronDown } else { Icon::ChevronRight }).size(13.0).role(Role::Faint),
+                text("More about this model").size(12.0).role(Role::Text3),
+            ]
+            .spacing(5.0)
+            .align(Align::Center),
+        )
+        .on_press(Msg::ToggleModelNotes(toggle_id))
+        .cursor(aizome_kit::sidestep_ui::Cursor::Pointer);
+        parts.push(opener.into());
+        if open {
+            let extra: Vec<Element<Msg>> = c
+                .notes
+                .iter()
+                .map(|n| {
+                    row![
+                        super::lead(icon(Icon::Dot).size(13.0).role(Role::Text3)),
+                        text(n.clone()).size(12.0).role(Role::Text2).wrap().line_height(1.4),
+                    ]
+                    .spacing(6.0)
+                    .align(Align::Start)
+                    .into()
+                })
+                .collect();
+            parts.push(
+                container(column_of(extra).spacing(4.0).width(Fill)).padding([0.0, 0.0, 0.0, 12.0]).width(Fill).into(),
+            );
+        }
     }
-    body.key("others").into()
+    if let Some(m) = &c.measured {
+        parts.push(text(format!("Measured at {m}.")).size(11.0).role(Role::Text3).wrap().into());
+    }
+    column_of(parts).spacing(8.0).width(Fill).into()
 }
 
-/// An account: what it is, whether it's connected, and what to do about it.
-fn account_row(app: &Tasuke, p: CloudProvider) -> Element<Msg> {
-    let account = app.models.account(p);
-    let status = match account {
-        Account::Unknown => "Looking in the keyring…".to_owned(),
-        Account::Absent => "Not connected".to_owned(),
-        Account::Connected { hint, from_env: false } => format!("Connected with the key {hint}"),
-        Account::Connected { hint, from_env: true } => format!("Connected with the key {hint}, from {}", p.env_var()),
-        Account::Subscription { label, plan_usage: true, api_key_hint: Some(hint) } => {
-            format!("Connected with your ChatGPT subscription ({label}) and the key {hint}")
+/// Accounts for cloud models (OpenAI, Anthropic, and Google Antigravity ACP).
+fn accounts(app: &Tasuke) -> Element<Msg> {
+    let models = &app.models;
+    let mut blocks: Vec<Element<Msg>> = Vec::new();
+    for (i, &p) in CloudProvider::ALL.iter().enumerate() {
+        if i > 0 {
+            blocks.push(divider().edge(Edge::Line).into());
         }
-        Account::Subscription { label, plan_usage: true, api_key_hint: None } => {
-            format!("Connected with your ChatGPT subscription ({label})")
-        }
-        Account::Subscription { label, plan_usage: false, .. } => {
-            format!("Signed in ({label}), but it can't use your plan yet")
-        }
-    };
-    let connect = || button("Connect…").on_press(Msg::Connect(p, None)).into();
-    let control: Element<Msg> = match account {
-        Account::Connected { from_env: false, .. } => button("Disconnect").on_press(Msg::Disconnect(p)).into(),
-        Account::Connected { from_env: true, .. } => space(0.0),
-        Account::Subscription { plan_usage, api_key_hint, .. } => {
-            let mut row: Vec<Element<Msg>> = Vec::new();
-            if *plan_usage {
-                row.push(
-                    icon_button(Icon::Gauge)
+        let account = models.account(p);
+        let (status, role) = match account {
+            Account::Unknown => ("Looking in the keyring…".to_owned(), Role::Text3),
+            Account::Absent => ("Not connected".to_owned(), Role::Text3),
+            Account::Connected { hint, from_env: false } => (format!("Connected · key {hint}"), Role::Text2),
+            Account::Connected { hint, from_env: true } => {
+                (format!("Connected · key {hint}, from {}", p.env_var()), Role::Text2)
+            }
+            Account::Subscription { label, plan_usage: true, api_key_hint: Some(hint) } => {
+                (format!("Connected · ChatGPT subscription ({label}) · API key {hint}"), Role::Text2)
+            }
+            Account::Subscription { label, plan_usage: true, api_key_hint: None } => {
+                (format!("Connected · ChatGPT subscription ({label})"), Role::Text2)
+            }
+            Account::Subscription { label, plan_usage: false, .. } => {
+                (format!("Signed in ({label}) · ChatGPT plan usage not enabled"), Role::Warning)
+            }
+            Account::Acp { agent_name, connected: true, .. } => {
+                (format!("Connected · official {agent_name} ACP"), Role::Text2)
+            }
+            Account::Acp { binary_missing: true, .. } => {
+                ("Antigravity CLI not installed".to_owned(), Role::Text3)
+            }
+            Account::Acp { error: Some(e), .. } => (format!("ACP error · {e}"), Role::Warning),
+            Account::Acp { .. } => ("Not signed in (official ACP)".to_owned(), Role::Text3),
+        };
+        let control: Element<Msg> = match account {
+            Account::Acp { connected: true, .. } => button("Sign out")
+                .on_press(Msg::Disconnect(p))
+                .tooltip("Sign out of Antigravity ACP (also signs out Antigravity's shared desktop keyring login)")
+                .into(),
+            Account::Connected { from_env: false, .. } => button("Disconnect").on_press(Msg::Disconnect(p)).into(),
+            Account::Connected { from_env: true, .. } => space(0.0),
+            Account::Subscription { plan_usage: true, api_key_hint, .. } => {
+                let mut btns: Vec<Element<Msg>> = Vec::new();
+                if api_key_hint.is_none() {
+                    btns.push(button("API key…").icon(Icon::KeyRound).compact().on_press(Msg::Connect(p, None)).into());
+                } else {
+                    btns.push(
+                        button("Remove API key")
+                            .compact()
+                            .on_press(Msg::RemoveApiKey(p))
+                            .tooltip("Remove only the stored Platform API key; keeps your ChatGPT sign-in")
+                            .into(),
+                    );
+                }
+                btns.push(
+                    button("Usage & limits")
+                        .icon(Icon::ExternalLink)
+                        .compact()
                         .on_press(Msg::OpenLink(tasuke_models::chatgpt::CHATGPT_USAGE_SETTINGS_URL.into()))
-                        .tooltip("Usage and limits, in your browser")
                         .into(),
                 );
-            } else {
-                row.push(button("Use my plan").primary().on_press(Msg::ConnectChatGpt(true)).into());
+                btns.push(
+                    button("Sign out")
+                        .on_press(Msg::Disconnect(p))
+                        .tooltip("Sign out of your ChatGPT subscription (keeps any stored API key)")
+                        .into(),
+                );
+                row_of(btns).spacing(6.0).into()
             }
-            row.push(match api_key_hint {
-                Some(_) => button("Remove key")
-                    .on_press(Msg::RemoveApiKey(p))
-                    .tooltip("Removes only the API key. You stay signed in to ChatGPT.")
-                    .into(),
-                None => button("Add key…").on_press(Msg::Connect(p, None)).into(),
-            });
-            row.push(
-                button("Sign out")
-                    .on_press(Msg::Disconnect(p))
-                    .tooltip("Signs out of ChatGPT. An API key stays.")
-                    .into(),
-            );
-            row_of(row).spacing(6.0).align(Align::Center).into()
-        }
-        _ => connect(),
-    };
-    form_row(format!("{}, from {}", p.family(), p.company()), control).description(status).icon(Icon::Cloud).into()
-}
-
-fn cloud_row(app: &Tasuke, r: CloudModelRef, name: String, facts: String) -> Element<Msg> {
-    let in_use = app.models.cloud.as_ref() == Some(&r);
-    let mut facts = facts;
-    if let Some(m) = app.models.speeds.get(&r.key()) {
-        facts.push_str(&format!(" · {:.0} tokens/s, timed here", m.decode));
-    }
-    let use_it = if in_use {
-        button("In use").compact().selected(true).enabled(false)
-    } else {
-        button("Use").compact().on_press(Msg::UseCloud(r.clone()))
-    };
-    row![text(name).size(13.0).weight(550.0), text(facts).size(12.0).role(Role::Text3).width(Fill), use_it,]
-        .spacing(10.0)
-        .align(Align::Center)
-        .padding([0.0, 12.0, 0.0, 38.0])
-        .height(36.0)
-        .width(Fill)
-        .key(r.key())
-        .into()
-}
-
-/// Claude and OpenAI accounts: each connected or not, and its models to use.
-fn accounts(app: &Tasuke, title: &'static str) -> Element<Msg> {
-    let models = &app.models;
-    let mut rows: Vec<Element<Msg>> = Vec::new();
-    for &p in CloudProvider::ALL.iter() {
-        rows.push(account_row(app, p));
-        if !models.account(p).connected() {
+            Account::Subscription { plan_usage: false, api_key_hint, .. } => {
+                let mut btns: Vec<Element<Msg>> =
+                    vec![button("Enable plan usage").primary().compact().on_press(Msg::ConnectChatGpt(true)).into()];
+                if api_key_hint.is_some() {
+                    btns.push(button("Remove API key").compact().on_press(Msg::RemoveApiKey(p)).into());
+                }
+                btns.push(button("Sign out").on_press(Msg::Disconnect(p)).into());
+                row_of(btns).spacing(6.0).into()
+            }
+            _ => button("Connect…").icon(Icon::Cloud).on_press(Msg::Connect(p, None)).into(),
+        };
+        blocks.push(
+            row![
+                icon(Icon::Cloud).size(16.0).role(Role::Text2),
+                text(format!("{} · {}", p.family(), p.company())).size(13.0).weight(600.0),
+                text(status).size(12.5).role(role),
+                spacer(),
+                control,
+            ]
+            .spacing(10.0)
+            .align(Align::Center)
+            .width(Fill)
+            .into(),
+        );
+        if !account.connected() {
             continue;
         }
         let measured: Vec<&str> =
             models.catalog.cloud.iter().filter(|c| c.provider == p).map(|c| c.id.as_str()).collect();
         for c in models.catalog.cloud.iter().filter(|c| c.provider == p) {
             let r = CloudModelRef { provider: p, id: c.id.clone() };
-            rows.push(cloud_row(
-                app,
-                r,
-                c.name.clone(),
-                format!("Fixed {} of {} faults", c.faults.passed, c.faults.total),
-            ));
+            let mut row_items: Vec<Element<Msg>> = vec![
+                space(26.0),
+                text(c.name.clone()).size(12.5).into(),
+                text(format!("Fixed {} of {} faults", c.faults.passed, c.faults.total))
+                    .size(12.0)
+                    .role(Role::Text3)
+                    .into(),
+            ];
+            if let Some(m) = models.speeds.get(&r.key()) {
+                row_items.push(
+                    text(format!("· {:.0} tokens/s here", m.decode)).size(12.0).role(Role::Text3).into(),
+                );
+            }
+            row_items.push(spacer().into());
+            let use_it: Element<Msg> = if models.cloud.as_ref() == Some(&r) {
+                button("In use").compact().selected(true).enabled(false).into()
+            } else {
+                button("Use").compact().on_press(Msg::UseCloud(r.clone())).into()
+            };
+            row_items.push(use_it);
+            blocks.push(row_of(row_items).spacing(10.0).align(Align::Center).width(Fill).into());
         }
         if p == CloudProvider::OpenAi {
             for m in models.openai_models.iter().filter(|m| !measured.contains(&m.id.as_str())) {
                 let r = CloudModelRef { provider: p, id: m.id.clone() };
-                rows.push(cloud_row(app, r, m.name.clone(), "On your OpenAI plan".to_owned()));
+                let use_it: Element<Msg> = if models.cloud.as_ref() == Some(&r) {
+                    button("In use").compact().selected(true).enabled(false).into()
+                } else {
+                    button("Use").compact().on_press(Msg::UseCloud(r.clone())).into()
+                };
+                blocks.push(
+                    row![
+                        space(26.0),
+                        text(m.name.clone()).size(12.5),
+                        text("Available via OpenAI").size(12.0).role(Role::Text3),
+                        spacer(),
+                        use_it,
+                    ]
+                    .spacing(10.0)
+                    .align(Align::Center)
+                    .width(Fill)
+                    .into(),
+                );
+            }
+        }
+        if p == CloudProvider::Google {
+            let list: Vec<tasuke_models::CloudModelInfo> = if models.google_models.is_empty() {
+                vec![tasuke_models::CloudModelInfo {
+                    id: tasuke_models::acp::DEFAULT_MODEL_ID.into(),
+                    name: "Antigravity Default".into(),
+                    context: None,
+                }]
+            } else {
+                models.google_models.clone()
+            };
+            for m in list {
+                let r = CloudModelRef { provider: p, id: m.id.clone() };
+                let use_it: Element<Msg> = if models.cloud.as_ref() == Some(&r) {
+                    button("In use").compact().selected(true).enabled(false).into()
+                } else {
+                    button("Use").compact().on_press(Msg::UseCloud(r.clone())).into()
+                };
+                blocks.push(
+                    row![
+                        space(26.0),
+                        text(m.name).size(12.5),
+                        text("Official Antigravity ACP").size(12.0).role(Role::Text3),
+                        spacer(),
+                        use_it,
+                    ]
+                    .spacing(10.0)
+                    .align(Align::Center)
+                    .width(Fill)
+                    .into(),
+                );
             }
         }
     }
-    column![
-        form_section(title, rows),
-        container(
-            text(
-                "While one of these is in use, what you ask and what Tasuke sees while it works is sent to its company. \
-                 A ChatGPT plan covers what you use; an API key is billed by use."
-            )
-            .size(12.0)
-            .role(Role::Text3)
-            .wrap()
-            .line_height(1.45)
+    blocks.push(
+        text(
+            "Optional. With your own account, Tasuke can use Claude (API key), GPT (ChatGPT or API key), or \
+             Google Gemini via the unmodified official Antigravity ACP CLI. While one is in use, what you ask \
+             and what Tasuke sees while it works is sent to that provider."
         )
-        .padding([8.0, 2.0, 0.0, 2.0])
+        .size(12.0)
+        .role(Role::Text3)
+        .wrap()
+        .line_height(1.4)
+        .into(),
+    );
+    container(column_of(blocks).spacing(10.0).width(Fill))
+        .padding([12.0, 14.0])
+        .fill(Tone::Chrome)
+        .border(Edge::Line)
         .width(Fill)
-    ]
-    .width(Fill)
-    .key("accounts")
-    .into()
+        .key("accounts")
+        .into()
 }
 
 /// Hide models by where their makers are.
 fn origins(app: &Tasuke) -> Element<Msg> {
-    let open = app.folds.contains("origins");
-    let hidden = app.models.prefs.exclude_lineage.len();
-    let words = match hidden {
-        0 => "Hide models by where they're made".to_owned(),
-        1 => "Models from 1 place are hidden".to_owned(),
-        n => format!("Models from {n} places are hidden"),
-    };
-    let mut parts: Vec<Element<Msg>> =
-        vec![container(fold(&words, open, Msg::Fold("origins"))).padding([0.0, 8.0]).into()];
-    if open {
-        let boxes: Vec<Element<Msg>> = models::origins(&app.models.catalog)
-            .into_iter()
-            .map(|o| {
-                let hidden = app.models.prefs.exclude_lineage.iter().any(|x| x.eq_ignore_ascii_case(&o));
-                let origin = o.clone();
-                checkbox(o, hidden).on_toggle(move |on| Msg::HideOrigin(origin.clone(), on)).into()
-            })
-            .collect();
-        parts.push(panel(
-            column![
-                text("Hide models made in").size(13.0).role(Role::Text2),
-                row_of(boxes).spacing(18.0),
-                text("A model counts as made where its maker is, and where the models it was built from were made.")
-                    .size(12.0)
-                    .role(Role::Text3)
-                    .wrap()
-                    .line_height(1.4),
-            ]
-            .spacing(10.0)
-            .width(Fill),
-        ));
-    }
-    column_of(parts).spacing(8.0).width(Fill).key("origins").into()
+    let boxes: Vec<Element<Msg>> = models::origins(&app.models.catalog)
+        .into_iter()
+        .map(|o| {
+            let hidden = app.models.prefs.exclude_lineage.iter().any(|x| x.eq_ignore_ascii_case(&o));
+            let origin = o.clone();
+            checkbox(o, hidden).on_toggle(move |on| Msg::HideOrigin(origin.clone(), on)).into()
+        })
+        .collect();
+    column![
+        aizome_kit::caption("Hide models made in"),
+        column_of(boxes).spacing(8.0),
+        text("Includes the origins of any models they were built from.")
+            .size(12.0)
+            .role(Role::Text3)
+            .wrap()
+            .line_height(1.4)
+    ]
+    .spacing(8.0)
+    .width(192.0)
+    .padding([4.0, 12.0, 12.0, 12.0])
+    .into()
 }

@@ -68,7 +68,7 @@ impl Builder {
     }
 
     pub fn start(self) -> Builder {
-        self.event(120, Event::TurnStarted { turn: 1 })
+        self.event(120, Event::TurnStarted { turn: 1, model: None })
     }
 
     /// Text streamed a few characters at a time, as tokens come.
@@ -147,7 +147,15 @@ impl Builder {
 
     pub fn finish(self, decode_tps: f32) -> Builder {
         let usage = Usage { prompt_tokens: 9_412, completion_tokens: 611 };
-        self.event(80, Event::TurnFinished { reason: FinishReason::Done, usage, decode_tps: Some(decode_tps) })
+        self.event(
+            80,
+            Event::TurnFinished {
+                reason: FinishReason::Done,
+                usage,
+                decode_tps: Some(decode_tps),
+                resolved_model: None,
+            },
+        )
     }
 
     pub fn build(self) -> Script {
@@ -225,7 +233,12 @@ impl Player {
         self.generation += 1;
         self.script.steps.clear();
         self.waiting = None;
-        vec![Event::TurnFinished { reason: FinishReason::Cancelled, usage: Usage::default(), decode_tps: None }]
+        vec![Event::TurnFinished {
+            reason: FinishReason::Cancelled,
+            usage: Usage::default(),
+            decode_tps: None,
+            resolved_model: None,
+        }]
     }
 
     pub fn is_done(&self) -> bool {

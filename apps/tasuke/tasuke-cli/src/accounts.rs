@@ -6,7 +6,8 @@ use std::sync::atomic::AtomicBool;
 
 use serde_json::json;
 use tasuke_models::{
-    ApiKey, ChatGptStatus, CheckError, CloudProvider, Paths, SignInError, SignInOptions, chatgpt, secrets,
+    AcpStatus, ApiKey, ChatGptStatus, CheckError, CloudProvider, Paths, SignInError, SignInOptions, acp, chatgpt,
+    secrets,
 };
 
 use crate::args::Args;
@@ -24,9 +25,13 @@ pub fn run(words: Vec<String>) -> Result {
         "login" => {
             let name = args.positional().unwrap_or_else(|| "openai".into());
             let provider = CloudProvider::parse(&name)
-                .ok_or_else(|| usage(format!("{name:?} isn't an account Tasuke knows (openai)")))?;
+                .ok_or_else(|| usage(format!("{name:?} isn't an account Tasuke knows (openai or google)")))?;
+            if provider == CloudProvider::Google {
+                args.finish().map_err(usage)?;
+                return login_google_acp();
+            }
             if provider != CloudProvider::OpenAi {
-                return Err(usage("browser subscription sign-in is available for openai (ChatGPT); use `tasuke account add anthropic` for Claude API keys"));
+                return Err(usage("browser sign-in is available for openai (ChatGPT) and google (Antigravity ACP); use `tasuke account add anthropic` for Claude Console API keys"));
             }
             let new_account = args.flag("--new");
             let force_consent = args.flag("--consent");
@@ -37,22 +42,31 @@ pub fn run(words: Vec<String>) -> Result {
         "logout" => {
             let name = args.positional().unwrap_or_else(|| "openai".into());
             let provider = CloudProvider::parse(&name)
-                .ok_or_else(|| usage(format!("{name:?} isn't an account Tasuke knows (anthropic or openai)")))?;
+                .ok_or_else(|| usage(format!("{name:?} isn't an account Tasuke knows (anthropic, openai or google)")))?;
             args.finish().map_err(usage)?;
-            if provider == CloudProvider::OpenAi {
+            if provider == CloudProvider::Google {
+                logout_google_acp()
+            } else if provider == CloudProvider::OpenAi {
                 remove(provider, true, false)
             } else {
                 remove(provider, false, true)
             }
         }
         "add" | "remove" => {
-            let name = args.positional().ok_or_else(|| usage("which account? anthropic or openai"))?;
+            let name = args.positional().ok_or_else(|| usage("which account? anthropic, openai or google"))?;
             let provider = CloudProvider::parse(&name)
-                .ok_or_else(|| usage(format!("{name:?} isn't an account Tasuke knows (anthropic or openai)")))?;
+                .ok_or_else(|| usage(format!("{name:?} isn't an account Tasuke knows (anthropic, openai or google)")))?;
             let via_chatgpt = verb == "add" && args.flag("--chatgpt");
             let only_sub = verb == "remove" && args.flag("--subscription");
             let only_key = verb == "remove" && args.flag("--key");
             args.finish().map_err(usage)?;
+            if provider == CloudProvider::Google {
+                return if verb == "add" {
+                    login_google_acp()
+                } else {
+                    logout_google_acp()
+                };
+            }
             if via_chatgpt {
                 if provider != CloudProvider::OpenAi {
                     return Err(usage("--chatgpt only applies to openai"));
@@ -79,11 +93,15 @@ pub fn run(words: Vec<String>) -> Result {
 
 enum AccountSource {
     ChatGptSubscription { label: String, plan_usage: bool },
+    GoogleAcp { status: AcpStatus },
     Key { key: ApiKey, from: &'static str },
 }
 
 /// Where a provider's credentials come from, if anywhere.
 fn source(provider: CloudProvider, paths: &Paths) -> Option<AccountSource> {
+    if provider == CloudProvider::Google {
+        return Some(AccountSource::GoogleAcp { status: acp::probe(paths) });
+    }
     if provider == CloudProvider::OpenAi
         && let ChatGptStatus::SignedIn { label, plan_usage, .. } = chatgpt::status(paths)
     {
@@ -102,6 +120,46 @@ fn list(json: bool) -> Result {
         let all: Vec<_> = CloudProvider::ALL
             .iter()
             .map(|&p| match source(p, &paths) {
+                Some(AccountSource::GoogleAcp { status }) => match status {
+                    AcpStatus::Ready { agent_name, models, current_model, .. } => json!({
+                        "provider": p.as_str(),
+                        "company": p.company(),
+                        "connected": true,
+                        "auth_mode": "antigravity_acp",
+                        "agent": agent_name,
+                        "current_model": current_model,
+                        "models": models.iter().map(|m| &m.id).collect::<Vec<_>>(),
+                        "key": serde_json::Value::Null,
+                        "from": "Antigravity ACP",
+                    }),
+                    AcpStatus::NotSignedIn { agent_name, .. } => json!({
+                        "provider": p.as_str(),
+                        "company": p.company(),
+                        "connected": false,
+                        "auth_mode": "antigravity_acp",
+                        "agent": agent_name,
+                        "key": serde_json::Value::Null,
+                        "from": serde_json::Value::Null,
+                    }),
+                    AcpStatus::BinaryMissing => json!({
+                        "provider": p.as_str(),
+                        "company": p.company(),
+                        "connected": false,
+                        "auth_mode": "antigravity_acp",
+                        "error": "antigravity CLI not installed",
+                        "key": serde_json::Value::Null,
+                        "from": serde_json::Value::Null,
+                    }),
+                    AcpStatus::Error(e) => json!({
+                        "provider": p.as_str(),
+                        "company": p.company(),
+                        "connected": false,
+                        "auth_mode": "antigravity_acp",
+                        "error": e,
+                        "key": serde_json::Value::Null,
+                        "from": serde_json::Value::Null,
+                    }),
+                },
                 Some(AccountSource::ChatGptSubscription { label, plan_usage }) => json!({
                     "provider": p.as_str(),
                     "company": p.company(),
@@ -133,6 +191,24 @@ fn list(json: bool) -> Result {
     }
     for p in CloudProvider::ALL {
         match source(p, &paths) {
+            Some(AccountSource::GoogleAcp { status }) => match status {
+                AcpStatus::Ready { agent_name, models, .. } => {
+                    println!(
+                        "{}: connected via official {agent_name} ACP ({} models available)",
+                        p.company(),
+                        models.len()
+                    );
+                }
+                AcpStatus::NotSignedIn { .. } => {
+                    println!("{}: not signed in (tasuke account login google)", p.company());
+                }
+                AcpStatus::BinaryMissing => {
+                    println!("{}: Antigravity CLI not installed (install `antigravity` from Sekka's catalog, then run `tasuke account login google`)", p.company());
+                }
+                AcpStatus::Error(e) => {
+                    println!("{}: Antigravity ACP error ({e})", p.company());
+                }
+            },
             Some(AccountSource::ChatGptSubscription { label, plan_usage: true }) => {
                 if let Some(k) = secrets::key_for(p) {
                     println!(
@@ -202,6 +278,42 @@ fn login_chatgpt(new_account: bool, force_consent: bool, open_browser: bool) -> 
         }
     }
     eprintln!("Manage app plan limits at: {}", chatgpt::CHATGPT_USAGE_SETTINGS_URL);
+    Ok(())
+}
+
+fn login_google_acp() -> Result {
+    let paths = Paths::from_env();
+    eprintln!("Starting official Google Antigravity ACP sign-in (`clientInfo.name = \"tasuke\"`)…");
+    eprintln!("Tasuke never reads Google OAuth tokens; authentication is handled entirely by the unmodified Antigravity CLI.");
+    match acp::login_interactive(&paths).map_err(failed)? {
+        AcpStatus::Ready { agent_name, models, current_model, .. } => {
+            eprintln!("Connected Google via official {agent_name}.");
+            if !models.is_empty() {
+                let names: Vec<&str> = models.iter().take(5).map(|m| m.name.as_str()).collect();
+                let more = models.len().saturating_sub(names.len());
+                let more = if more > 0 { format!(" and {more} more") } else { String::new() };
+                eprintln!("Available models: {}{more}.", names.join(", "));
+            }
+            let pick = current_model
+                .or_else(|| models.first().map(|m| m.id.clone()))
+                .unwrap_or_else(|| acp::DEFAULT_MODEL_ID.to_owned());
+            eprintln!("To use it: tasuke use google/{pick}");
+            Ok(())
+        }
+        AcpStatus::NotSignedIn { .. } => {
+            Err(failed("Antigravity login finished, but the ACP server still reports Authentication required."))
+        }
+        AcpStatus::BinaryMissing => Err(failed(
+            "Antigravity CLI (`antigravity` or `agy`) wasn't found on PATH. Install Antigravity from Sekka's catalog first.",
+        )),
+        AcpStatus::Error(e) => Err(failed(e)),
+    }
+}
+
+fn logout_google_acp() -> Result {
+    let paths = Paths::from_env();
+    acp::logout(&paths).map_err(|e| failed(format!("signing out of Antigravity ACP: {e}")))?;
+    eprintln!("Signed out of Tasuke's isolated Antigravity ACP session.");
     Ok(())
 }
 

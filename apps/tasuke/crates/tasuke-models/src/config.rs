@@ -82,6 +82,13 @@ impl Paths {
     pub fn sessions_dir(&self) -> PathBuf {
         self.data_dir.join("sessions")
     }
+
+    /// `~/.local/share/tasuke/antigravity/gemini`: isolated `--gemini-dir` owned
+    /// solely by the unmodified `antigravity acp` binary. Tasuke never reads
+    /// credentials from this directory.
+    pub fn antigravity_gemini_dir(&self) -> PathBuf {
+        self.data_dir.join("antigravity").join("gemini")
+    }
 }
 
 /// `config.toml`. Unknown tables and keys are kept when it is saved again,
@@ -154,18 +161,102 @@ impl Default for ServerConfig {
     }
 }
 
+/// Default approval policy for agent tool calls.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PermissionMode {
+    /// Ask before commands (outside the read-only allowlist), file edits, and other actions.
+    #[default]
+    Manual,
+    /// Approve file edits and safe user commands automatically; ask before private reads,
+    /// remote MCP calls, desktop control, and irreversible actions.
+    Auto,
+    /// Skip all user-level approval prompts (hard safety refusals, administrator password
+    /// prompts, and passive wake-word safeguards still apply).
+    Bypass,
+}
+
+impl PermissionMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PermissionMode::Manual => "manual",
+            PermissionMode::Auto => "auto",
+            PermissionMode::Bypass => "bypass",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            PermissionMode::Manual => "Manual approve",
+            PermissionMode::Auto => "Auto",
+            PermissionMode::Bypass => "Bypass permissions",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<PermissionMode> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "manual" | "manual-approve" | "manual_approve" | "ask" | "default" | "off" => {
+                Some(PermissionMode::Manual)
+            }
+            "auto" | "auto-approve" | "auto_approve" | "auto-run" | "on" => Some(PermissionMode::Auto),
+            "bypass" | "bypass-permissions" | "bypass_permissions" | "by-pass" | "by-pass-permissions" | "full" => {
+                Some(PermissionMode::Bypass)
+            }
+            _ => None,
+        }
+    }
+
+    pub fn index(self) -> usize {
+        match self {
+            PermissionMode::Manual => 0,
+            PermissionMode::Auto => 1,
+            PermissionMode::Bypass => 2,
+        }
+    }
+
+    pub fn from_index(i: usize) -> PermissionMode {
+        match i {
+            1 => PermissionMode::Auto,
+            2 => PermissionMode::Bypass,
+            _ => PermissionMode::Manual,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AgentConfig {
     #[serde(default = "yes")]
     pub act: bool,
     #[serde(default)]
     pub auto_approve_commands: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_mode: Option<PermissionMode>,
     #[serde(default)]
     pub desktop_control: bool,
     #[serde(default)]
     pub clipboard: bool,
     #[serde(flatten)]
     pub other: toml::Table,
+}
+
+impl AgentConfig {
+    /// Effective permission mode, falling back to legacy `auto_approve_commands`
+    /// when `permission_mode` is omitted in older `config.toml` files.
+    pub fn effective_permission_mode(&self) -> PermissionMode {
+        if let Some(m) = self.permission_mode {
+            m
+        } else if self.auto_approve_commands {
+            PermissionMode::Auto
+        } else {
+            PermissionMode::Manual
+        }
+    }
+
+    /// Update `permission_mode` and keep legacy `auto_approve_commands` in sync.
+    pub fn set_permission_mode(&mut self, mode: PermissionMode) {
+        self.permission_mode = Some(mode);
+        self.auto_approve_commands = mode != PermissionMode::Manual;
+    }
 }
 
 fn yes() -> bool {
@@ -177,6 +268,7 @@ impl Default for AgentConfig {
         AgentConfig {
             act: true,
             auto_approve_commands: false,
+            permission_mode: None,
             desktop_control: false,
             clipboard: false,
             other: toml::Table::new(),

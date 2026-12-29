@@ -1,6 +1,5 @@
-//! The window: a sidebar of conversations beside the page it shows; the
-//! settings (the model, the voice, permissions, projects, memory) as one
-//! place with a tab each; first run on its own.
+//! Conversations grouped by activity, project, and remote peer beside the
+//! current page; first run has the whole window to itself.
 
 mod backup;
 mod bar;
@@ -10,11 +9,15 @@ mod compare;
 mod connect;
 mod conversation;
 mod first_run;
+mod machines;
 mod memory;
+mod model_picker;
 mod models;
+mod permissions;
 mod projects;
 mod prompt;
 mod rows;
+mod sidebar;
 mod tools;
 pub(crate) mod voice;
 
@@ -22,12 +25,12 @@ use aizome_kit::prelude::*;
 use aizome_kit::widgets::layout::{column as column_of, stack as stack_of};
 use aizome_kit::{column, row};
 
-use crate::app::{Connect, Conversation, Msg, Page, Tasuke};
+use crate::app::{ComposerPanel, Connect, Msg, Page, Tasuke};
 
 /// The widest a reading column gets.
 pub(crate) const READING: f64 = 720.0;
 
-/// The width of a page of settings.
+/// The width of a settings/tool page.
 pub(crate) const WIDE: f64 = 760.0;
 
 /// The sheet connecting a cloud account.
@@ -44,67 +47,89 @@ pub fn view(app: &Tasuke) -> Element<Msg> {
             Some(c) => conversation::view(app, c),
             None => space(0.0),
         },
-        Page::Projects => settings(app, projects::view(app)),
-        Page::Models => settings(app, models::view(app)),
-        Page::Compare => settings(app, compare::view(app)),
-        Page::Memory => settings(app, memory::view(app)),
-        Page::Prompt => settings(app, prompt::view(app)),
-        Page::Backup => settings(app, backup::view(app)),
-        Page::Table => settings(app, rows::view(app)),
-        Page::Voice => settings(app, voice::view(app)),
-        Page::Tools => settings(app, tools::view(app)),
+        Page::Projects => projects::view(app),
+        Page::Machines => machines::view(app),
+        Page::Models => models::view(app),
+        Page::Compare => compare::view(app),
+        Page::Memory => memory::view(app),
+        Page::Prompt => prompt::view(app),
+        Page::Backup => backup::view(app),
+        Page::Table => rows::view(app),
+        Page::Voice => voice::view(app),
+        Page::Tools => tools::view(app),
     };
     let content: Element<Msg> = container(page).fill(Tone::Surface).width(Fill).height(Fill).into();
-    let pane: Element<Msg> = if let Some(picker) = &app.project_picker {
-        stack_of(vec![content, projects::picker_overlay(app, picker)]).width(Fill).height(Fill).into()
+    // Keep the conversation at the same tree position while a panel is open.
+    // Its editor, transcript scroll and drag state must survive dismissal.
+    let mut layers = vec![content];
+    if let Some(picker) = &app.project_picker {
+        layers.push(projects::picker_overlay(app, picker));
+    } else if let Some(panel) = &app.composer_panel {
+        let (body, align_end, width) = match panel {
+            ComposerPanel::Models(picker) => (Some(model_picker::panel(app, picker)), false, 394.0),
+            ComposerPanel::Machines(id) => (app.conversation(*id).map(|c| machines::picker_panel(app, c)), false, 360.0),
+            ComposerPanel::Permissions(id) => (app.conversation(*id).map(|c| permissions::panel(app, c)), true, 350.0),
+        };
+        if let Some(body) = body {
+            layers.push(composer_overlay(body, align_end, width));
+        }
+    }
+    sidebar_layout(sidebar(app), stack_of(layers).width(Fill).height(Fill))
+        .first_size(284.0)
+        .min_sizes(200.0, 460.0)
+        .into()
+}
+
+fn close_panel() -> Element<Msg> {
+    icon_button(Icon::X).cancel().on_press(Msg::ComposerPanelClose).label("Close").tooltip("Close (Esc)").into()
+}
+
+fn composer_overlay(body: Element<Msg>, align_end: bool, width: f64) -> Element<Msg> {
+    let backdrop = mouse_area(container(space(0.0)).width(Fill).height(Fill))
+        .on_press(Msg::ComposerPanelClose)
+        .width(Fill)
+        .height(Fill);
+    // Anchor to the control strip, whose baseline stays fixed as the draft grows.
+    let panel = container(container(body).padding(12.0).width(Fill)).floating().width(width);
+    let anchor = container(panel).width(READING).align_x(if align_end { Align::End } else { Align::Start });
+    let positioned = container(anchor)
+        .padding([8.0, 32.0, 58.0, 32.0])
+        .align_x(Align::Center)
+        .align_y(Align::End)
+        .width(Fill)
+        .height(Fill);
+    stack_of(vec![backdrop.into(), positioned.into()]).width(Fill).height(Fill).into()
+}
+
+pub(crate) fn brand_name(app: &Tasuke) -> Element<Msg> {
+    brand_name_with_color(app, None)
+}
+
+pub(crate) fn brand_name_with_color(app: &Tasuke, ink: Option<Color>) -> Element<Msg> {
+    let mut name = text("Tasuke").size(15.0).weight(700.0);
+    if let Some(c) = ink {
+        name = name.color(c);
+    }
+    let Some(build) = app.build.as_ref().filter(|b| b.development()) else { return name.into() };
+    let badge = tooltip(models::tag("DEV", Role::Warning), build.version.clone());
+    let heading = row![name, badge].align(Align::Center).spacing(6.0);
+    if build.replaced {
+        column![heading, text("New build ready. Reopen Tasuke.").size(11.0).role(Role::Warning).wrap()]
+            .spacing(2.0)
+            .into()
     } else {
-        content
-    };
-    sidebar_layout(sidebar(app), pane).first_size(248.0).into()
+        heading.into()
+    }
 }
 
-// Settings.
+// Page helpers used across Memory, Prompt, Backup, Tables, Voice, Projects, Models, Tools.
 
-/// The settings' tabs, in their order.
-const TABS: [(Page, &str); 6] = [
-    (Page::Models, "Model"),
-    (Page::Prompt, "Prompt"),
-    (Page::Voice, "Voice"),
-    (Page::Tools, "Permissions"),
-    (Page::Projects, "Projects"),
-    (Page::Memory, "Memory"),
-];
-
-fn settings(app: &Tasuke, body: Element<Msg>) -> Element<Msg> {
-    // The pages that open from a tab's are under it.
-    let at = match app.page {
-        Page::Compare => Page::Models,
-        Page::Backup | Page::Table => Page::Memory,
-        p => p,
-    };
-    let tabs = segmented(TABS.map(|(_, name)| name), TABS.iter().position(|(p, _)| *p == at))
-        .on_select(|i| Msg::Show(TABS[i.min(TABS.len() - 1)].0))
-        .id("settings-tabs");
-    column![
-        container(container(tabs).max_width(WIDE))
-            .align_x(Align::Center)
-            .padding([12.0, 32.0])
-            .fill(Tone::Chrome)
-            .edges(Edge::Line, Sides::BOTTOM)
-            .width(Fill),
-        container(body).width(Fill).height(Fill),
-    ]
-    .width(Fill)
-    .height(Fill)
-    .into()
-}
-
-/// A page of settings: its parts down a column, scrolling under the tabs.
+/// A scrollable page of settings/sections centered at [`WIDE`].
 pub(crate) fn page(key: &'static str, parts: Vec<Element<Msg>>) -> Element<Msg> {
     scroll(
-        container(column_of(parts).spacing(26.0).max_width(WIDE))
+        container(column_of(parts).spacing(24.0).max_width(WIDE))
             .align_x(Align::Center)
-            .padding([26.0, 32.0, 36.0, 32.0])
+            .padding([24.0, 32.0, 36.0, 32.0])
             .width(Fill),
     )
     .key(key)
@@ -153,184 +178,6 @@ pub(crate) fn fold(words: &str, open: bool, msg: Msg) -> Element<Msg> {
     Element::from(crate::widgets::tap::tap(line, msg).bleed(6.0).named(words))
 }
 
-// The sidebar.
-
-fn brand(app: &Tasuke) -> Element<Msg> {
-    let place = match app.chip.state {
-        crate::app::ModelState::Cloud(p) | crate::app::ModelState::NoAccount(p) => format!("with {}", p.company()),
-        crate::app::ModelState::Missing => "no model yet".to_owned(),
-        _ => "on this computer".to_owned(),
-    };
-    row![
-        cloth::mark(),
-        column![text("Tasuke").size(15.0).weight(700.0), text(place).size(11.5).role(Role::Text3)]
-            .spacing(0.0)
-            .width(Fill),
-        button("New")
-            .icon(Icon::SquarePen)
-            .compact()
-            .on_press(Msg::NewConversation)
-            .tooltip("New conversation (❖N)")
-            .id("new-conversation"),
-    ]
-    .spacing(10.0)
-    .align(Align::Center)
-    .padding([12.0, 10.0, 10.0, 12.0])
-    .width(Fill)
-    .into()
-}
-
-/// Whether a conversation has every word searched for, in its title, its
-/// project or what was asked in it.
-fn matches(app: &Tasuke, c: &Conversation, words: &str) -> bool {
-    use crate::transcript::Body;
-    let has = |text: &str, word: &str| text.to_lowercase().contains(word);
-    words.to_lowercase().split_whitespace().all(|word| {
-        has(&c.title, word)
-            || c.project.as_deref().is_some_and(|p| has(&format!("@{p}"), word) || has(app.project_name(p), word))
-            || c.transcript.items.iter().any(|i| matches!(&i.body, Body::User { text, .. } if has(text, word)))
-    })
-}
-
-/// The group a conversation of `days` ago is listed in.
-fn era(days: i64) -> &'static str {
-    match days {
-        ..=0 => "Today",
-        1 => "Yesterday",
-        2..7 => "This week",
-        7..31 => "This month",
-        _ => "Earlier",
-    }
-}
-
-fn conversation_item(app: &Tasuke, c: &Conversation, dated: bool) -> Element<Msg> {
-    let clock = app.clock();
-    let (waits, voice) = (c.needs_you(), app.is_voice_target(c));
-    let selected = app.page == Page::Conversation(c.id);
-    let mut item = sidebar_item(None::<Icon>, c.title.clone(), selected).on_press(Msg::Show(Page::Conversation(c.id)));
-    let working = c.is_busy() && !waits;
-    if waits {
-        item = item.mark(Role::Focus);
-    } else if working {
-        item = item.mark(Role::Accent);
-    }
-    if working {
-        item = item.detail("working");
-    } else if voice {
-        item = item.detail("voice");
-    } else if dated {
-        item = item.detail(clock.brief(c.updated));
-    }
-    let mut about: Vec<String> = Vec::new();
-    if waits {
-        about.push("Waiting for your answer".to_owned());
-    } else if voice {
-        about.push("Continues when you speak".to_owned());
-    }
-    if let Some(p) = &c.project {
-        about.push(app.project_name(p).to_owned());
-    }
-    let el: Element<Msg> = if about.is_empty() { item.into() } else { tooltip(item, about.join(" · ")) };
-    el.key(c.id.0)
-}
-
-fn sidebar(app: &Tasuke) -> Element<Msg> {
-    let clock = app.clock();
-    let recent = app.recent();
-    let searching = !app.conversation_search.trim().is_empty();
-    let mut groups: Vec<(&str, Vec<Element<Msg>>)> = Vec::new();
-    let mut put = |name: &'static str, e: Element<Msg>| match groups.iter_mut().find(|(n, _)| *n == name) {
-        Some((_, g)) => g.push(e),
-        None => groups.push((name, vec![e])),
-    };
-    let found: Vec<&Conversation> =
-        recent.iter().copied().filter(|c| !searching || matches(app, c, &app.conversation_search)).collect();
-    for c in found.iter().filter(|c| c.needs_you()) {
-        put("Waiting for you", conversation_item(app, c, true));
-    }
-    for c in found.iter().filter(|c| !c.needs_you()) {
-        let days = clock.days_ago(c.updated);
-        put(era(days), conversation_item(app, c, days != 1));
-    }
-    let list: Element<Msg> = if groups.is_empty() {
-        let words = if app.loading {
-            "Reading your conversations…"
-        } else if searching {
-            "No conversation has those words."
-        } else {
-            "What you ask is kept here."
-        };
-        container(text(words).size(12.5).role(Role::Text3).wrap().line_height(1.4))
-            .padding([10.0, 12.0])
-            .width(Fill)
-            .height(Fill)
-            .into()
-    } else {
-        let sections = groups
-            .into_iter()
-            .map(|(name, items)| {
-                column![
-                    container(text(name).mono().size(10.5).letter_spacing(1.2).caps().role(Role::Text3))
-                        .padding([10.0, 10.0, 4.0, 10.0]),
-                    column_of(items).spacing(1.0).width(Fill)
-                ]
-                .width(Fill)
-                .key(name)
-                .into()
-            })
-            .collect();
-        scroll(column_of(sections).padding([0.0, 6.0, 10.0, 6.0]).width(Fill)).height(Fill).into()
-    };
-    let mut parts: Vec<Element<Msg>> = vec![brand(app)];
-    if !recent.is_empty() {
-        parts.push(
-            container(
-                search_field(&app.conversation_search)
-                    .placeholder("Search")
-                    .on_change(Msg::ConversationSearch)
-                    .width(Fill)
-                    .id("conversation-search"),
-            )
-            .padding([0.0, 10.0, 4.0, 10.0])
-            .width(Fill)
-            .into(),
-        );
-    }
-    parts.push(list);
-    parts.push(divider().edge(Edge::Line).into());
-    parts.push(foot(app));
-    column_of(parts).width(Fill).height(Fill).into()
-}
-
-/// The sidebar's foot: a download while there is one, and the settings.
-fn foot(app: &Tasuke) -> Element<Msg> {
-    let on = !matches!(app.page, Page::Conversation(_));
-    let mut settings = sidebar_item(Icon::SlidersHorizontal, "Settings", on).on_press(Msg::Show(Page::Models));
-    if app.voice.daemon_running && app.voice.voice_state != "Idle" {
-        settings = settings.detail(app.voice.voice_state.to_lowercase());
-    }
-    let mut parts: Vec<Element<Msg>> = Vec::new();
-    if let Some(d) = &app.models.download {
-        let name = app.models.catalog.get(&d.id).map_or_else(|| d.id.0.clone(), |e| e.name.clone());
-        let words = if d.progress.paused { "Paused" } else { "Downloading" };
-        parts.push(
-            Element::from(crate::widgets::tap::tap(
-                column![
-                    text(format!("{words} {name}")).size(12.0).role(Role::Text2),
-                    progress(d.progress.fraction()).width(Fill)
-                ]
-                .spacing(6.0)
-                .padding([8.0, 10.0])
-                .width(Fill),
-                Msg::Show(Page::Models),
-            ))
-            .width(Fill),
-        );
-    }
-    parts.push(settings.into());
-    container(column_of(parts).spacing(2.0).width(Fill)).padding(6.0).width(Fill).into()
-}
-
 /// How far an icon beside wrapped text comes down to sit on its first
 /// line (text set at a reading line height has room above it).
 const LEAD: f64 = 3.0;
@@ -339,4 +186,133 @@ const LEAD: f64 = 3.0;
 /// text beside it, in a row aligned to the top.
 pub(crate) fn lead(e: impl Into<Element<Msg>>) -> Element<Msg> {
     container(e).padding([LEAD, 0.0, 0.0, 0.0]).into()
+}
+
+// The sidebar.
+
+fn brand(app: &Tasuke) -> Element<Msg> {
+    row![
+        container(icon(Icon::MessageSquare).size(18.0).role(Role::Accent))
+            .padding(5.0)
+            .fill(Tone::Chrome)
+            .border(Edge::Line),
+        brand_name(app),
+    ]
+    .spacing(10.0)
+    .padding([14.0, 12.0, 12.0, 12.0])
+    .into()
+}
+
+fn sidebar(app: &Tasuke) -> Element<Msg> {
+    let current = match app.page {
+        Page::Conversation(id) => Some(id),
+        _ => None,
+    };
+    let on_new = current.and_then(|id| app.conversation(id)).is_some_and(|c| c.is_empty() && !c.is_remote());
+    let new = sidebar_item(Icon::SquarePen, "New conversation", on_new).on_press(Msg::NewConversation);
+    let list = sidebar::conversations(app, current);
+    let models_detail = if app.models.download.is_some() {
+        "downloading".to_owned()
+    } else if app.chip.name.is_empty() {
+        "choose one".to_owned()
+    } else {
+        String::new()
+    };
+    let mut projects_nav =
+        sidebar_item(Icon::FolderGit, "Projects", app.page == Page::Projects).on_press(Msg::Show(Page::Projects));
+    if !app.projects.is_empty() {
+        projects_nav = projects_nav.detail(app.projects.len().to_string());
+    }
+    let mut machines_nav =
+        sidebar_item(Icon::Server, "Machines", app.page == Page::Machines).on_press(Msg::Show(Page::Machines));
+    let reachable_machines = app.machines.reachable_count();
+    if reachable_machines > 0 {
+        machines_nav = machines_nav.detail(reachable_machines.to_string());
+    }
+    let mut models = sidebar_item(Icon::Cpu, "Models", app.page == Page::Models).on_press(Msg::Show(Page::Models));
+    if !models_detail.is_empty() {
+        models = models.detail(models_detail);
+    }
+    let mut memory = sidebar_item(
+        Icon::NotebookPen,
+        "Memory",
+        matches!(app.page, Page::Memory | Page::Backup | Page::Table),
+    )
+    .on_press(Msg::Show(Page::Memory));
+    memory = memory.detail(app.notes.len().to_string());
+    let mut prompt_nav =
+        sidebar_item(Icon::FileText, "Prompt", app.page == Page::Prompt).on_press(Msg::Show(Page::Prompt));
+    if app.prompt.own.is_some() {
+        prompt_nav = prompt_nav.detail("yours");
+    }
+    let mut voice = sidebar_item(Icon::Mic, "Voice & HUD", app.page == Page::Voice).on_press(Msg::Show(Page::Voice));
+    if app.voice.daemon_running {
+        let detail = if app.voice.voice_state != "Idle" {
+            app.voice.voice_state.to_ascii_lowercase()
+        } else {
+            "on".to_owned()
+        };
+        voice = voice.detail(detail);
+    }
+    let mut tools_nav =
+        sidebar_item(Icon::SlidersHorizontal, "Tools", app.page == Page::Tools).on_press(Msg::Show(Page::Tools));
+    match app.tools_panel.permission_mode_default {
+        tasuke_models::PermissionMode::Manual => {}
+        tasuke_models::PermissionMode::Auto => {
+            tools_nav = tools_nav.detail("auto");
+        }
+        tasuke_models::PermissionMode::Bypass => {
+            tools_nav = tools_nav.detail("bypass");
+        }
+    }
+
+    let mut top: Vec<Element<Msg>> = vec![
+        brand(app),
+        divider().edge(Edge::Line).into(),
+        container(new).padding([8.0, 6.0, 4.0, 6.0]).width(Fill).into(),
+    ];
+    if !app.recent().is_empty() {
+        top.push(
+            container(
+                search_field(&app.conversation_search)
+                    .placeholder("Search")
+                    .on_change(Msg::ConversationSearch)
+                    .width(Fill)
+                    .id("conversation-search"),
+            )
+            .padding([0.0, 10.0, 6.0, 10.0])
+            .width(Fill)
+            .into(),
+        );
+    }
+    top.push(list);
+    top.push(divider().edge(Edge::Line).into());
+    if let Some(d) = &app.models.download {
+        let name = app.models.catalog.get(&d.id).map_or_else(|| d.id.0.clone(), |e| e.name.clone());
+        let words = if d.progress.paused { "Paused" } else { "Downloading" };
+        top.push(
+            Element::from(crate::widgets::tap::tap(
+                column![
+                    text(format!("{words} {name}")).size(12.0).role(Role::Text2),
+                    progress(d.progress.fraction()).width(Fill)
+                ]
+                .spacing(6.0)
+                .padding([8.0, 12.0])
+                .width(Fill),
+                Msg::Show(Page::Models),
+            ))
+            .width(Fill),
+        );
+    }
+    top.push(
+        container(
+            column![projects_nav, machines_nav, models, tools_nav, prompt_nav, voice, memory]
+                .spacing(1.0)
+                .width(Fill),
+        )
+        .padding([6.0, 6.0, 8.0, 6.0])
+        .width(Fill)
+        .into(),
+    );
+    column_of(top).width(Fill).height(Fill).into()
 }

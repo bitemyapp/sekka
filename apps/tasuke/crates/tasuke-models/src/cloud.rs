@@ -16,16 +16,20 @@ pub enum CloudProvider {
     Anthropic,
     #[serde(rename = "openai")]
     OpenAi,
+    /// Google via unmodified official Antigravity ACP (`antigravity acp --stdio`).
+    #[serde(rename = "google")]
+    Google,
 }
 
 impl CloudProvider {
-    pub const ALL: [CloudProvider; 2] = [CloudProvider::Anthropic, CloudProvider::OpenAi];
+    pub const ALL: [CloudProvider; 3] = [CloudProvider::Anthropic, CloudProvider::OpenAi, CloudProvider::Google];
 
     /// As in config.toml and on the command line.
     pub fn as_str(self) -> &'static str {
         match self {
             CloudProvider::Anthropic => "anthropic",
             CloudProvider::OpenAi => "openai",
+            CloudProvider::Google => "google",
         }
     }
 
@@ -33,6 +37,7 @@ impl CloudProvider {
         match s.trim().to_ascii_lowercase().as_str() {
             "anthropic" | "claude" => Some(CloudProvider::Anthropic),
             "openai" | "gpt" | "chatgpt" => Some(CloudProvider::OpenAi),
+            "google" | "gemini" | "antigravity" | "agy" => Some(CloudProvider::Google),
             _ => None,
         }
     }
@@ -42,6 +47,7 @@ impl CloudProvider {
         match self {
             CloudProvider::Anthropic => "Anthropic",
             CloudProvider::OpenAi => "OpenAI",
+            CloudProvider::Google => "Google",
         }
     }
 
@@ -50,7 +56,14 @@ impl CloudProvider {
         match self {
             CloudProvider::Anthropic => "Claude",
             CloudProvider::OpenAi => "GPT",
+            CloudProvider::Google => "Gemini (ACP)",
         }
+    }
+
+    /// Whether this provider delegates turns to an unmodified official ACP
+    /// binary rather than calling an HTTP LLM API directly from Tasuke.
+    pub fn uses_acp(self) -> bool {
+        self == CloudProvider::Google
     }
 
     /// The API's root, `…/v1`. `TASUKE_ANTHROPIC_BASE_URL` and
@@ -59,23 +72,26 @@ impl CloudProvider {
         let (var, default) = match self {
             CloudProvider::Anthropic => ("TASUKE_ANTHROPIC_BASE_URL", "https://api.anthropic.com/v1"),
             CloudProvider::OpenAi => ("TASUKE_OPENAI_BASE_URL", "https://api.openai.com/v1"),
+            CloudProvider::Google => return String::new(),
         };
         std::env::var(var).ok().filter(|v| !v.is_empty()).unwrap_or_else(|| default.to_owned())
     }
 
-    /// Where a person makes a key.
+    /// Where a person makes a key (or installs the official ACP binary).
     pub fn keys_page(self) -> &'static str {
         match self {
             CloudProvider::Anthropic => "https://console.anthropic.com/settings/keys",
             CloudProvider::OpenAi => "https://platform.openai.com/api-keys",
+            CloudProvider::Google => "https://antigravity.google",
         }
     }
 
     /// How the provider's keys start, to catch a paste of the wrong thing.
     pub fn key_prefix(self) -> &'static str {
         match self {
-            CloudProvider::Anthropic => "sk-ant-",
+            CloudProvider::Anthropic => "sk-ant-api",
             CloudProvider::OpenAi => "sk-",
+            CloudProvider::Google => "",
         }
     }
 
@@ -85,6 +101,7 @@ impl CloudProvider {
         match self {
             CloudProvider::Anthropic => "ANTHROPIC_API_KEY",
             CloudProvider::OpenAi => "OPENAI_API_KEY",
+            CloudProvider::Google => "",
         }
     }
 
@@ -93,6 +110,7 @@ impl CloudProvider {
         match self {
             CloudProvider::Anthropic => 1_000_000,
             CloudProvider::OpenAi => 272_000,
+            CloudProvider::Google => 1_000_000,
         }
     }
 }
@@ -135,7 +153,7 @@ impl fmt::Debug for ApiKey {
 }
 
 /// A model the account can use, as the provider lists it.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CloudModelInfo {
     pub id: String,
     pub name: String,
@@ -170,13 +188,35 @@ impl fmt::Display for CheckError {
     }
 }
 
+/// Honest User-Agent header sent on direct cloud API requests.
+pub const USER_AGENT: &str = concat!("tasuke/", env!("CARGO_PKG_VERSION"));
+
+/// Reject consumer OAuth tokens for providers whose Terms of Service restrict
+/// third-party harnesses to standard Console API keys (e.g. Anthropic `sk-ant-oat…`).
+pub fn rejected_oauth_token_reason(provider: CloudProvider, key: &ApiKey) -> Option<&'static str> {
+    if provider == CloudProvider::Anthropic && key.expose().starts_with("sk-ant-oat") {
+        return Some(
+            "Anthropic consumer OAuth tokens (sk-ant-oat…) are not permitted in third-party apps; use an Anthropic Console API key (sk-ant-api…) instead.",
+        );
+    }
+    None
+}
+
 /// Request headers that carry the key.
 pub fn auth_headers(provider: CloudProvider, key: &ApiKey) -> Vec<(&'static str, String)> {
     match provider {
         CloudProvider::Anthropic => {
-            vec![("x-api-key", key.expose().to_owned()), ("anthropic-version", ANTHROPIC_VERSION.to_owned())]
+            vec![
+                ("x-api-key", key.expose().to_owned()),
+                ("anthropic-version", ANTHROPIC_VERSION.to_owned()),
+                ("User-Agent", USER_AGENT.to_owned()),
+            ]
         }
-        CloudProvider::OpenAi => vec![("Authorization", format!("Bearer {}", key.expose()))],
+        CloudProvider::OpenAi => vec![
+            ("Authorization", format!("Bearer {}", key.expose())),
+            ("User-Agent", USER_AGENT.to_owned()),
+        ],
+        CloudProvider::Google => Vec::new(),
     }
 }
 
@@ -217,6 +257,11 @@ impl CloudAuth {
 /// subscription session (refreshing automatically when near expiry) takes
 /// precedence over an API key in the keyring or `OPENAI_API_KEY`.
 pub fn auth_for(provider: CloudProvider, paths: &crate::config::Paths) -> Result<Option<CloudAuth>, crate::chatgpt::SignInError> {
+    if provider.uses_acp() {
+        // ACP providers own their own authentication inside the unmodified official CLI;
+        // Tasuke never reads or holds their OAuth tokens.
+        return Ok(None);
+    }
     if provider == CloudProvider::OpenAi
         && let Some((access_token, account)) = crate::chatgpt::active_access_token(paths)?
     {
@@ -228,9 +273,17 @@ pub fn auth_for(provider: CloudProvider, paths: &crate::config::Paths) -> Result
         }));
     }
     if let Some(key) = crate::secrets::lookup(provider) {
+        if let Some(reason) = rejected_oauth_token_reason(provider, &key) {
+            return Err(crate::chatgpt::SignInError::Declined(reason.to_owned()));
+        }
         return Ok(Some(CloudAuth::ApiKey { key, from_env: false }));
     }
-    if let Some(key) = std::env::var(provider.env_var()).ok().and_then(|k| ApiKey::new(&k)) {
+    if !provider.env_var().is_empty()
+        && let Some(key) = std::env::var(provider.env_var()).ok().and_then(|k| ApiKey::new(&k))
+    {
+        if let Some(reason) = rejected_oauth_token_reason(provider, &key) {
+            return Err(crate::chatgpt::SignInError::Declined(reason.to_owned()));
+        }
         return Ok(Some(CloudAuth::ApiKey { key, from_env: true }));
     }
     Ok(None)
@@ -239,6 +292,16 @@ pub fn auth_for(provider: CloudProvider, paths: &crate::config::Paths) -> Result
 /// Check a key or OAuth bearer token by listing the account's models: free,
 /// and proof that the credential works.
 pub fn check(provider: CloudProvider, key: &ApiKey) -> Result<Vec<CloudModelInfo>, CheckError> {
+    if provider.uses_acp() {
+        return Err(CheckError::Other {
+            status: 400,
+            message: "Google uses official Antigravity ACP sign-in (`tasuke account login google`), not an API key."
+                .into(),
+        });
+    }
+    if let Some(reason) = rejected_oauth_token_reason(provider, key) {
+        return Err(CheckError::Other { status: 400, message: reason.to_owned() });
+    }
     let config = ureq::Agent::config_builder()
         .http_status_as_error(false)
         .timeout_connect(Some(Duration::from_secs(10)))
@@ -248,6 +311,7 @@ pub fn check(provider: CloudProvider, key: &ApiKey) -> Result<Vec<CloudModelInfo
     let url = match provider {
         CloudProvider::Anthropic => format!("{}/models?limit=100", provider.api_base()),
         CloudProvider::OpenAi => format!("{}/models", provider.api_base()),
+        CloudProvider::Google => unreachable!("handled above"),
     };
     let mut req = agent.get(url);
     for (k, v) in auth_headers(provider, key) {
@@ -339,6 +403,7 @@ fn chat_model(provider: CloudProvider, id: &str) -> bool {
                 ["audio", "tts", "transcribe", "realtime", "embedding", "image", "search", "moderation", "instruct"];
             (id.starts_with("gpt-") || id.starts_with('o')) && !NOT.iter().any(|n| id.contains(n))
         }
+        CloudProvider::Google => !id.is_empty(),
     }
 }
 
@@ -421,6 +486,24 @@ mod tests {
         let r = CloudModelRef::parse("anthropic/claude-sonnet-5-5").expect("a ref");
         assert_eq!(r, CloudModelRef { provider: CloudProvider::Anthropic, id: "claude-sonnet-5-5".into() });
         assert_eq!(CloudModelRef::parse("openai:gpt-6-luna").map(|r| r.key()).as_deref(), Some("openai/gpt-6-luna"));
+        assert_eq!(CloudModelRef::parse("google/default").map(|r| r.key()).as_deref(), Some("google/default"));
+        assert_eq!(CloudModelRef::parse("antigravity:gemini-3-pro").map(|r| r.key()).as_deref(), Some("google/gemini-3-pro"));
         assert_eq!(CloudModelRef::parse("gemma-4-31b"), None);
+    }
+
+    #[test]
+    fn anthropic_oauth_tokens_are_rejected_and_google_uses_acp() {
+        let oat = ApiKey::new("sk-ant-oat01-consumer-token-should-never-be-used").unwrap();
+        assert!(rejected_oauth_token_reason(CloudProvider::Anthropic, &oat).is_some());
+        assert!(matches!(check(CloudProvider::Anthropic, &oat), Err(CheckError::Other { status: 400, .. })));
+
+        let api = ApiKey::new("sk-ant-api03-console-key-1234567890").unwrap();
+        assert!(rejected_oauth_token_reason(CloudProvider::Anthropic, &api).is_none());
+
+        assert!(CloudProvider::Google.uses_acp());
+        assert!(!CloudProvider::Anthropic.uses_acp());
+        assert!(!CloudProvider::OpenAi.uses_acp());
+        let dummy = ApiKey::new("AIzaSyFakeKey1234567890").unwrap();
+        assert!(matches!(check(CloudProvider::Google, &dummy), Err(CheckError::Other { status: 400, .. })));
     }
 }

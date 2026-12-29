@@ -36,9 +36,10 @@ pub(crate) fn schemas(o: &Options, screen: (u32, u32)) -> Vec<Value> {
     let timeout = json!({"type": "integer", "description": "Seconds before it is stopped (default 60, at most 300)."});
     if shell_tools {
         if g.run_command {
+            let mode = o.effective_permission_mode();
             t.push(function(
                 "run_command",
-                if o.act && o.auto_approve_commands {
+                if o.act && mode != tasuke_models::PermissionMode::Manual {
                     "Run a bash command as the user and get its exit status and output (stdout and stderr, cut when long). \
                      No terminal and no input: use non-interactive flags (--no-pager). Automatic command permission is on: \
                      non-refused commands run at once."
@@ -315,6 +316,88 @@ pub(crate) fn schemas(o: &Options, screen: (u32, u32)) -> Vec<Value> {
             &["seconds"],
         ));
     }
+    if o.fleet.is_some() && g.machines && !o.desktop_only {
+        let machine_arg = json!({"type": "string", "description": "Target machine name or host from list_machines."});
+        let project_arg = json!({"type": "string", "description": "Optional project id on the target machine."});
+        t.push(function(
+            "list_machines",
+            "Discover your other Sekka machines on the network: online/reachability status, whether a model is configured (or tools-only), GPU/RAM hardware, projects, and active turns.",
+            json!({}),
+            &[],
+        ));
+        t.push(function(
+            "machine_run",
+            "Run a sandboxed bash command on another Sekka machine (works even if that machine has no model configured; never runs as root). Read-only commands run under that machine's policy; changes ask the person first.",
+            json!({
+                "machine": machine_arg.clone(),
+                "command": {"type": "string", "description": "The bash command line to execute on that machine."},
+                "purpose": purpose,
+                "timeout": timeout,
+                "project": project_arg.clone(),
+            }),
+            &["machine", "command", "purpose"],
+        ));
+        t.push(function(
+            "machine_read_file",
+            "Read a text file on another Sekka machine, up to 400 lines at a time. Supports ~ expanded on that machine.",
+            json!({
+                "machine": machine_arg.clone(),
+                "path": {"type": "string", "description": "Path on the target machine (absolute, ~/, or relative to home)."},
+                "offset": {"type": "integer", "description": "The first line to read, from 1."},
+                "limit": {"type": "integer", "description": "How many lines (at most 400)."},
+                "project": project_arg.clone(),
+            }),
+            &["machine", "path"],
+        ));
+        if o.act {
+            t.push(function(
+                "machine_write_file",
+                "Create or replace a file on another Sekka machine. The target computes the diff and the person approves it.",
+                json!({
+                    "machine": machine_arg.clone(),
+                    "path": {"type": "string", "description": "Path on the target machine."},
+                    "content": {"type": "string"},
+                    "project": project_arg.clone(),
+                }),
+                &["machine", "path", "content"],
+            ));
+            t.push(function(
+                "machine_edit_file",
+                "Replace one exact piece of text in a file on another Sekka machine (it must occur once). The target computes the diff and the person approves it.",
+                json!({
+                    "machine": machine_arg.clone(),
+                    "path": {"type": "string", "description": "Path on the target machine."},
+                    "old": {"type": "string", "description": "The exact text to replace."},
+                    "new": {"type": "string", "description": "What replaces it."},
+                    "project": project_arg.clone(),
+                }),
+                &["machine", "path", "old", "new"],
+            ));
+        }
+        t.push(function(
+            "machine_dispatch",
+            "Start a full autonomous Tasuke turn on another Sekka machine that has a model configured (for long builds or unattended tasks). Use machine_run / machine_read_file / machine_write_file / machine_edit_file when the machine has no model.",
+            json!({
+                "machine": machine_arg.clone(),
+                "request": {"type": "string", "description": "The prompt or task to send to that machine's Tasuke daemon."},
+                "session_id": {"type": "string", "description": "Optional remote conversation id to continue."},
+                "project": project_arg,
+                "act": {"type": "boolean", "description": "Allow state-changing actions on the target (defaults to your current Act setting)."},
+                "wait": {"type": "boolean", "description": "Wait for the turn to settle or request approval (default true)."},
+                "timeout": {"type": "integer", "description": "Seconds to wait when wait=true (default 120, range 5..300)."},
+            }),
+            &["machine", "request"],
+        ));
+        t.push(function(
+            "machine_session",
+            "List saved conversations on another Sekka machine, or read the transcript summary of a specific session_id.",
+            json!({
+                "machine": machine_arg,
+                "session_id": {"type": "string", "description": "Optional session id to inspect; omit to list recent sessions."},
+            }),
+            &["machine"],
+        ));
+    }
     t
 }
 
@@ -357,7 +440,7 @@ pub(crate) fn accepted_names(o: &Options, schemas: &[Value]) -> Vec<String> {
                 out.push("computer".into());
             }
         }
-        None => {}
+        Some(tasuke_models::CloudProvider::Google) | None => {}
     }
     out
 }
@@ -478,6 +561,13 @@ pub(crate) fn parse(name: &str, arguments: &str, offered: &[String], desktop: &D
         }
     };
     let need = |key: &str| text_arg(&args, key).ok_or_else(|| format!("{name} needs a text argument {key:?}"));
+    let need_non_empty = |key: &str| -> Result<String, String> {
+        let v = need(key)?;
+        if v.trim().is_empty() {
+            return Err(format!("{name} needs a non-empty {key:?}"));
+        }
+        Ok(v)
+    };
     let home = home_dir();
     let timeout = number_arg(&args, "timeout").map_or(DEFAULT_TIMEOUT, |t| (t as u32).clamp(1, MAX_TIMEOUT));
     let point = |kx: &str, ky: &str| -> Result<ScreenPoint, String> {
@@ -741,6 +831,65 @@ pub(crate) fn parse(name: &str, arguments: &str, offered: &[String], desktop: &D
                 tool_name: text_arg(&args, "name").unwrap_or_else(|| "tool".into()),
                 arguments: text_arg(&args, "arguments").unwrap_or_default(),
             },
+            "list_machines" => ToolCall::ListMachines,
+            "machine_run" => {
+                let machine = need_non_empty("machine")?.trim().to_owned();
+                let command = need_non_empty("command")?;
+                let purpose = text_arg(&args, "purpose").unwrap_or_default();
+                let project = text_arg(&args, "project").map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+                ToolCall::MachineRun { machine, command, purpose, timeout_seconds: timeout, project }
+            }
+            "machine_read_file" => {
+                let machine = need_non_empty("machine")?.trim().to_owned();
+                let path = need_non_empty("path")?.trim().to_owned();
+                let project = text_arg(&args, "project").map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+                ToolCall::MachineReadFile {
+                    machine,
+                    path,
+                    offset: number_arg(&args, "offset").map(|v| v.max(1.0) as u64),
+                    limit: number_arg(&args, "limit").map(|v| (v.max(1.0) as u64).min(READ_LINES)),
+                    project,
+                }
+            }
+            "machine_write_file" => {
+                let machine = need_non_empty("machine")?.trim().to_owned();
+                let path = need_non_empty("path")?.trim().to_owned();
+                let content = need("content")?;
+                let project = text_arg(&args, "project").map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+                ToolCall::MachineWriteFile { machine, path, content, diff: String::new(), project }
+            }
+            "machine_edit_file" => {
+                let machine = need_non_empty("machine")?.trim().to_owned();
+                let path = need_non_empty("path")?.trim().to_owned();
+                let old = need_non_empty("old")?;
+                let new = need("new")?;
+                let project = text_arg(&args, "project").map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+                ToolCall::MachineEditFile { machine, path, old, new, diff: String::new(), project }
+            }
+            "machine_dispatch" => {
+                let machine = need_non_empty("machine")?.trim().to_owned();
+                let request = need_non_empty("request")?;
+                let session_id = text_arg(&args, "session_id").map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+                let project = text_arg(&args, "project").map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+                let act = args.get("act").and_then(Value::as_bool).unwrap_or(desktop.options().act);
+                let wait = args.get("wait").and_then(Value::as_bool).unwrap_or(true);
+                let wait_timeout_seconds =
+                    number_arg(&args, "timeout").map_or(120, |t| (t.round() as u32).clamp(5, 300));
+                ToolCall::MachineDispatch {
+                    machine,
+                    request,
+                    session_id,
+                    project,
+                    act,
+                    wait,
+                    wait_timeout_seconds,
+                }
+            }
+            "machine_session" => {
+                let machine = need_non_empty("machine")?.trim().to_owned();
+                let session_id = text_arg(&args, "session_id").map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+                ToolCall::MachineSession { machine, session_id }
+            }
             other => return Err(format!("{other} isn't a tool Tasuke knows")),
         })
     })();
@@ -754,19 +903,22 @@ pub(crate) fn approval(call: &ToolCall, o: &Options, desktop_asked: bool) -> App
     let g = &o.tools.generic;
     let act_off = || Approval::Refused { reason: "Act is off, so Tasuke only looks and explains.".into() };
     let tool_off = |label: &str| Approval::Refused { reason: format!("{label} is disabled in Tasuke Tools settings.") };
+    let mode = o.effective_permission_mode();
+    let auto_edits = o.act && mode != tasuke_models::PermissionMode::Manual;
+    let bypass = o.act && mode == tasuke_models::PermissionMode::Bypass;
     match call {
         ToolCall::RunCommand { command, .. } => {
             let allow_native = match o.provider {
                 Some(tasuke_models::CloudProvider::OpenAi) => o.tools.openai.local_shell,
                 Some(tasuke_models::CloudProvider::Anthropic) => o.tools.anthropic.bash,
-                None => false,
+                Some(tasuke_models::CloudProvider::Google) | None => false,
             };
             if !g.run_command && !allow_native {
                 return tool_off("Run commands");
             }
             match policy::classify_command(command, &home) {
                 Approval::Ask { .. } if !o.act => act_off(),
-                Approval::Ask { .. } if o.auto_approve_commands => Approval::None,
+                Approval::Ask { .. } if auto_edits => Approval::None,
                 a => a,
             }
         }
@@ -788,13 +940,18 @@ pub(crate) fn approval(call: &ToolCall, o: &Options, desktop_asked: bool) -> App
             if !g.read_file {
                 return tool_off("Read files");
             }
-            policy::classify_read(path, &home)
+            match policy::classify_read(path, &home) {
+                Approval::Ask { .. } if bypass => Approval::None,
+                a => a,
+            }
         }
         ToolCall::WriteFile { path, .. } => {
             if !g.write_file {
                 tool_off("Write files")
             } else if !o.act {
                 act_off()
+            } else if auto_edits {
+                Approval::None
             } else if path.exists() {
                 Approval::Ask { reason: "It changes a file.".into() }
             } else {
@@ -806,6 +963,8 @@ pub(crate) fn approval(call: &ToolCall, o: &Options, desktop_asked: bool) -> App
                 tool_off("Edit files")
             } else if !o.act {
                 act_off()
+            } else if auto_edits {
+                Approval::None
             } else if path.exists() {
                 Approval::Ask { reason: "It changes a file.".into() }
             } else {
@@ -815,6 +974,8 @@ pub(crate) fn approval(call: &ToolCall, o: &Options, desktop_asked: bool) -> App
         ToolCall::ApplyPatch { operation, path, .. } => {
             if !o.act {
                 act_off()
+            } else if auto_edits {
+                Approval::None
             } else if operation == "delete_file" {
                 Approval::Ask { reason: format!("It deletes {}.", path.display()) }
             } else if path.exists() {
@@ -825,9 +986,14 @@ pub(crate) fn approval(call: &ToolCall, o: &Options, desktop_asked: bool) -> App
         }
         ToolCall::TextEditor { command, path, .. } => {
             if command == "view" {
-                policy::classify_read(path, &home)
+                match policy::classify_read(path, &home) {
+                    Approval::Ask { .. } if bypass => Approval::None,
+                    a => a,
+                }
             } else if !o.act {
                 act_off()
+            } else if auto_edits {
+                Approval::None
             } else if path.exists() {
                 Approval::Ask { reason: format!("It edits {}.", path.display()) }
             } else {
@@ -835,9 +1001,24 @@ pub(crate) fn approval(call: &ToolCall, o: &Options, desktop_asked: bool) -> App
             }
         }
         ToolCall::AnthropicMemory { .. } => Approval::None,
-        ToolCall::McpApproval { server_label, tool_name, .. } => Approval::Ask {
-            reason: format!("Remote MCP server {server_label:?} wants to run {tool_name:?}."),
-        },
+        ToolCall::McpApproval { server_label, tool_name, .. } => {
+            if bypass {
+                Approval::None
+            } else {
+                Approval::Ask {
+                    reason: format!("Remote MCP server {server_label:?} wants to run {tool_name:?}."),
+                }
+            }
+        }
+        ToolCall::AcpTool { title, .. } => {
+            if bypass {
+                Approval::None
+            } else {
+                Approval::Ask {
+                    reason: format!("Antigravity requested permission for {title:?}."),
+                }
+            }
+        }
         ToolCall::SystemUsage => {
             if g.system_usage { Approval::None } else { tool_off("System usage") }
         }
@@ -867,7 +1048,7 @@ pub(crate) fn approval(call: &ToolCall, o: &Options, desktop_asked: bool) -> App
             let allow_native = match o.provider {
                 Some(tasuke_models::CloudProvider::OpenAi) => o.tools.openai.computer_use,
                 Some(tasuke_models::CloudProvider::Anthropic) => o.tools.anthropic.computer,
-                None => false,
+                Some(tasuke_models::CloudProvider::Google) | None => false,
             };
             if !g.desktop_control && !allow_native {
                 tool_off("Desktop control")
@@ -875,7 +1056,7 @@ pub(crate) fn approval(call: &ToolCall, o: &Options, desktop_asked: bool) -> App
                 Approval::Refused { reason: "Desktop control is off.".into() }
             } else if !o.act {
                 act_off()
-            } else if desktop_asked {
+            } else if desktop_asked || bypass {
                 Approval::None
             } else {
                 Approval::Ask { reason: "Tasuke will use your mouse and keyboard for this request.".into() }
@@ -913,8 +1094,128 @@ pub(crate) fn approval(call: &ToolCall, o: &Options, desktop_asked: bool) -> App
                 Err(e) => Approval::Refused { reason: format!("couldn't open memory database: {e}") },
             }
         }
+        ToolCall::ListMachines
+        | ToolCall::MachineSession { .. }
+        | ToolCall::MachineRun { .. }
+        | ToolCall::MachineReadFile { .. } => {
+            if !g.machines {
+                tool_off("Other machines")
+            } else if o.fleet.is_none() {
+                Approval::Refused { reason: "Multi-machine tools aren't available in this turn.".into() }
+            } else {
+                Approval::None
+            }
+        }
+        ToolCall::MachineWriteFile { .. } | ToolCall::MachineEditFile { .. } => {
+            if !g.machines {
+                tool_off("Other machines")
+            } else if o.fleet.is_none() {
+                Approval::Refused { reason: "Multi-machine tools aren't available in this turn.".into() }
+            } else if !o.act {
+                act_off()
+            } else {
+                Approval::None
+            }
+        }
+        ToolCall::MachineDispatch { machine, act, .. } => {
+            if !g.machines {
+                tool_off("Other machines")
+            } else if o.fleet.is_none() {
+                Approval::Refused { reason: "Multi-machine tools aren't available in this turn.".into() }
+            } else if *act && !o.act {
+                act_off()
+            } else if *act && !auto_edits {
+                Approval::Ask { reason: format!("Start an autonomous Tasuke turn on {machine} with Act on.") }
+            } else {
+                Approval::None
+            }
+        }
         _ => Approval::None,
     }
+}
+
+/// If `call` is a remote single-tool call executed via `FleetBridge::run_tool`,
+/// return `(machine, target_tool_name, arguments_json, optional_project)`.
+pub(crate) fn remote_tool_spec(call: &ToolCall) -> Option<(&str, &'static str, Value, Option<&str>)> {
+    match call {
+        ToolCall::MachineRun { machine, command, purpose, timeout_seconds, project } => Some((
+            machine,
+            "run_command",
+            json!({
+                "command": command,
+                "purpose": purpose,
+                "timeout": timeout_seconds,
+            }),
+            project.as_deref(),
+        )),
+        ToolCall::MachineReadFile { machine, path, offset, limit, project } => {
+            let mut args = serde_json::Map::new();
+            args.insert("path".into(), json!(path));
+            if let Some(o) = offset {
+                args.insert("offset".into(), json!(o));
+            }
+            if let Some(l) = limit {
+                args.insert("limit".into(), json!(l));
+            }
+            Some((machine, "read_file", Value::Object(args), project.as_deref()))
+        }
+        ToolCall::MachineWriteFile { machine, path, content, project, .. } => Some((
+            machine,
+            "write_file",
+            json!({"path": path, "content": content}),
+            project.as_deref(),
+        )),
+        ToolCall::MachineEditFile { machine, path, old, new, project, .. } => Some((
+            machine,
+            "edit_file",
+            json!({"path": path, "old": old, "new": new}),
+            project.as_deref(),
+        )),
+        _ => None,
+    }
+}
+
+/// Hydrate target-expanded paths and target-computed unified diffs from the
+/// target daemon's prepared `ToolCall` into the caller's `machine_*` `ToolCall`.
+pub(crate) fn hydrate_remote_call(original: &ToolCall, target_call: &ToolCall) -> ToolCall {
+    match (original, target_call) {
+        (
+            ToolCall::MachineReadFile { machine, offset, limit, project, .. },
+            ToolCall::ReadFile { path, .. },
+        ) => ToolCall::MachineReadFile {
+            machine: machine.clone(),
+            path: path.display().to_string(),
+            offset: *offset,
+            limit: *limit,
+            project: project.clone(),
+        },
+        (
+            ToolCall::MachineWriteFile { machine, content, project, .. },
+            ToolCall::WriteFile { path, diff, .. },
+        ) => ToolCall::MachineWriteFile {
+            machine: machine.clone(),
+            path: path.display().to_string(),
+            content: content.clone(),
+            diff: diff.clone(),
+            project: project.clone(),
+        },
+        (
+            ToolCall::MachineEditFile { machine, old, new, project, .. },
+            ToolCall::EditFile { path, diff, .. },
+        ) => ToolCall::MachineEditFile {
+            machine: machine.clone(),
+            path: path.display().to_string(),
+            old: old.clone(),
+            new: new.clone(),
+            diff: diff.clone(),
+            project: project.clone(),
+        },
+        _ => original.clone(),
+    }
+}
+
+pub(crate) fn outcome_for_model(output: &ToolOutput) -> String {
+    Outcome::text(output.clone()).for_model
 }
 
 /// A call's result: what the person sees, what the model is told, and a
@@ -1129,7 +1430,7 @@ pub(crate) fn execute(
             Err(e) => Outcome::text(ToolOutput::failed(e.to_string())),
         },
         ToolCall::ReadClipboard { offset, max_chars } => {
-            Outcome::text(read_clipboard(o, *offset, *max_chars, cancel))
+            read_clipboard(o, desktop.shots_dir(), *offset, *max_chars, cancel)
         }
         ToolCall::Screenshot | ToolCall::UiElements | ToolCall::ListWindows => {
             let obs = desktop.observe();
@@ -1180,6 +1481,15 @@ pub(crate) fn execute(
         ToolCall::McpApproval { server_label, tool_name, .. } => {
             Outcome::text(ToolOutput::done(format!("Approved MCP tool {server_label}/{tool_name}.")))
         }
+        ToolCall::AcpTool { title, .. } => Outcome::text(ToolOutput::done(format!("Approved ACP action {title}."))),
+        ToolCall::ListMachines => execute_list_machines(o),
+        ToolCall::MachineDispatch { machine, request, session_id, project, act, wait, wait_timeout_seconds } => {
+            execute_machine_dispatch(o, machine, request, session_id.as_deref(), project.as_deref(), *act, *wait, *wait_timeout_seconds, cancel)
+        }
+        ToolCall::MachineSession { machine, session_id } => {
+            execute_machine_session(o, machine, session_id.as_deref())
+        }
+        call if remote_tool_spec(call).is_some() => execute_remote_tool_direct(o, call),
         ToolCall::Invalid { error, .. } => Outcome::text(ToolOutput::failed(error.clone())),
         action => {
             let done = match action {
@@ -1216,6 +1526,179 @@ pub(crate) fn execute(
     }
 }
 
+fn execute_list_machines(o: &Options) -> Outcome {
+    let Some(fleet) = &o.fleet else {
+        return Outcome::text(ToolOutput::with_status(
+            ToolStatus::Refused,
+            "Multi-machine tools aren't available in this turn.",
+        ));
+    };
+    match fleet.list_machines() {
+        Ok(list) if list.is_empty() => Outcome::text(ToolOutput::done(
+            "No peer machines discovered. Enable [remote] on peers across your tailnet, or add [remote.machines] in ~/.config/tasuke/config.toml.",
+        )),
+        Ok(list) => {
+            let mut lines = Vec::with_capacity(list.len());
+            for m in list {
+                let state = if m.reachable {
+                    "ready"
+                } else if m.online {
+                    "unreachable"
+                } else {
+                    "offline"
+                };
+                let model = if !m.reachable {
+                    "unknown".to_owned()
+                } else if let Some(id) = m.model.as_deref().filter(|s| !s.is_empty()) {
+                    format!("model={id}")
+                } else if m.has_model {
+                    "model=configured".to_owned()
+                } else {
+                    "tools-only (no model)".to_owned()
+                };
+                let mut parts = vec![format!("{} ({}) [{}]", m.name, m.address, state), model];
+                if let Some(hw) = &m.hardware {
+                    parts.push(format!("hw={hw}"));
+                }
+                if !m.projects.is_empty() {
+                    parts.push(format!("projects={}", m.projects.join(",")));
+                }
+                if m.reachable {
+                    parts.push(format!("active_turns={}", m.active_turns));
+                }
+                if let Some(err) = &m.error {
+                    parts.push(format!("error={err}"));
+                }
+                lines.push(format!("- {}", parts.join(" · ")));
+            }
+            Outcome::text(ToolOutput::done(lines.join("\n")))
+        }
+        Err(e) => Outcome::text(ToolOutput::failed(e)),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_machine_dispatch(
+    o: &Options,
+    machine: &str,
+    request: &str,
+    session_id: Option<&str>,
+    project: Option<&str>,
+    act: bool,
+    wait: bool,
+    wait_timeout_seconds: u32,
+    cancel: &AtomicBool,
+) -> Outcome {
+    let Some(fleet) = &o.fleet else {
+        return Outcome::text(ToolOutput::with_status(
+            ToolStatus::Refused,
+            "Multi-machine tools aren't available in this turn.",
+        ));
+    };
+    let parsed_sid = match session_id {
+        Some(raw) => match crate::ids::SessionId::parse(raw) {
+            Some(sid) => Some(sid),
+            None => return Outcome::text(ToolOutput::failed(format!("invalid session_id {raw:?}"))),
+        },
+        None => None,
+    };
+    let opts = crate::fleet_bridge::FleetDispatchOptions {
+        session_id: parsed_sid,
+        project: project.map(str::to_owned),
+        act,
+        permission_mode: o.effective_permission_mode(),
+        wait,
+        wait_timeout_seconds,
+    };
+    match fleet.dispatch_turn(machine, request, &opts, cancel) {
+        Ok(res) => {
+            let text = if res.summary.trim().is_empty() {
+                format!("Machine: {}\nSession: {}\nTurn: {}\nStatus: {}", res.machine, res.session_id, res.turn_id, res.status)
+            } else {
+                format!(
+                    "Machine: {}\nSession: {}\nTurn: {}\nStatus: {}\n\n{}",
+                    res.machine, res.session_id, res.turn_id, res.status, res.summary
+                )
+            };
+            Outcome::text(ToolOutput::done(text))
+        }
+        Err(e) => Outcome::text(ToolOutput::failed(e)),
+    }
+}
+
+fn execute_machine_session(o: &Options, machine: &str, session_id: Option<&str>) -> Outcome {
+    let Some(fleet) = &o.fleet else {
+        return Outcome::text(ToolOutput::with_status(
+            ToolStatus::Refused,
+            "Multi-machine tools aren't available in this turn.",
+        ));
+    };
+    match session_id {
+        None => match fleet.list_sessions(machine) {
+            Ok(sessions) if sessions.is_empty() => {
+                Outcome::text(ToolOutput::done(format!("No saved sessions on {machine}.")))
+            }
+            Ok(sessions) => {
+                let lines: Vec<String> = sessions
+                    .into_iter()
+                    .take(30)
+                    .map(|s| {
+                        let proj = s.project.map(|p| format!(" @{p}")).unwrap_or_default();
+                        let state = if s.running { " [running]" } else { "" };
+                        format!("- {}{proj}{state}: {}", s.id, s.title)
+                    })
+                    .collect();
+                Outcome::text(ToolOutput::done(lines.join("\n")))
+            }
+            Err(e) => Outcome::text(ToolOutput::failed(e)),
+        },
+        Some(raw) => {
+            let Some(sid) = crate::ids::SessionId::parse(raw) else {
+                return Outcome::text(ToolOutput::failed(format!("invalid session_id {raw:?}")));
+            };
+            match fleet.read_session(machine, &sid) {
+                Ok(detail) => {
+                    let state = if detail.running { "running" } else { "idle" };
+                    Outcome::text(ToolOutput::done(format!(
+                        "Machine: {}\nSession: {} ({state})\n\n{}",
+                        detail.machine, detail.session_id, detail.transcript_summary
+                    )))
+                }
+                Err(e) => Outcome::text(ToolOutput::failed(e)),
+            }
+        }
+    }
+}
+
+fn execute_remote_tool_direct(o: &Options, call: &ToolCall) -> Outcome {
+    let Some(fleet) = &o.fleet else {
+        return Outcome::text(ToolOutput::with_status(
+            ToolStatus::Refused,
+            "Multi-machine tools aren't available in this turn.",
+        ));
+    };
+    let Some((machine, rname, rargs, rproj)) = remote_tool_spec(call) else {
+        return Outcome::text(ToolOutput::failed("not a remote tool"));
+    };
+    match fleet.run_tool(machine, rname, rargs, o.act, o.effective_permission_mode(), rproj) {
+        Ok(crate::fleet_bridge::FleetToolOutcome::Completed { output, .. }) => Outcome::text(output),
+        Ok(crate::fleet_bridge::FleetToolOutcome::NeedsApproval { approval_id, reason, .. }) => {
+            let _ = fleet.approve_tool(
+                machine,
+                &approval_id,
+                crate::event::Decision::Deny { note: Some("requires interactive approval".into()) },
+            );
+            Outcome::text(ToolOutput::with_status(
+                ToolStatus::Refused,
+                format!(
+                    "Blocked on {machine} (requires interactive approval; switch composer permissions to Auto or run in a native turn): {reason}"
+                ),
+            ))
+        }
+        Err(e) => Outcome::text(ToolOutput::failed(e)),
+    }
+}
+
 /// After an action: what it did, then a fresh look at the screen.
 fn after_action(desktop: &mut Desktop<'_>, done: Result<String, String>) -> Outcome {
     match done {
@@ -1234,6 +1717,7 @@ fn after_action(desktop: &mut Desktop<'_>, done: Result<String, String>) -> Outc
 const CLIPBOARD_DEFAULT_CHARS: usize = 32_000;
 const CLIPBOARD_MAX_CHARS: usize = 128_000;
 const CLIPBOARD_RAW_CAP_BYTES: usize = 2 * 1024 * 1024;
+const CLIPBOARD_IMAGE_CAP_BYTES: usize = 16 * 1024 * 1024;
 const CLIPBOARD_TIMEOUT: Duration = Duration::from_secs(3);
 
 struct CmdRaw {
@@ -1249,6 +1733,16 @@ fn run_clipboard_cmd(
     prefix: &[String],
     program: &str,
     args: &[&str],
+    cancel: &AtomicBool,
+) -> Result<CmdRaw, std::io::Error> {
+    run_clipboard_cmd_capped(prefix, program, args, CLIPBOARD_RAW_CAP_BYTES, cancel)
+}
+
+fn run_clipboard_cmd_capped(
+    prefix: &[String],
+    program: &str,
+    args: &[&str],
+    cap_bytes: usize,
     cancel: &AtomicBool,
 ) -> Result<CmdRaw, std::io::Error> {
     use std::io::Read;
@@ -1274,7 +1768,7 @@ fn run_clipboard_cmd(
                 if n == 0 {
                     break;
                 }
-                let room = CLIPBOARD_RAW_CAP_BYTES.saturating_sub(buf.len());
+                let room = cap_bytes.saturating_sub(buf.len());
                 if room > 0 {
                     buf.extend_from_slice(&chunk[..n.min(room)]);
                 }
@@ -1376,15 +1870,34 @@ fn paginate_clipboard_text(text: &str, offset: Option<usize>, max_chars: Option<
     }
 }
 
-fn read_clipboard(o: &Options, offset: Option<usize>, max_chars: Option<usize>, cancel: &AtomicBool) -> ToolOutput {
+/// Choose the best supported image MIME type from `wl-paste --list-types`.
+fn select_clipboard_image_mime(types: &[String]) -> Option<String> {
+    let preferred = ["image/png", "image/jpeg", "image/webp", "image/gif"];
+    for want in preferred {
+        if let Some(found) = types.iter().find(|t| t.trim().eq_ignore_ascii_case(want)) {
+            return Some(found.trim().to_owned());
+        }
+    }
+    None
+}
+
+fn read_clipboard(
+    o: &Options,
+    files_dir: &Path,
+    offset: Option<usize>,
+    max_chars: Option<usize>,
+    cancel: &AtomicBool,
+) -> Outcome {
     if !o.clipboard {
-        return ToolOutput::with_status(ToolStatus::Refused, "Clipboard access is off.");
+        return Outcome::text(ToolOutput::with_status(ToolStatus::Refused, "Clipboard access is off."));
     }
 
     // 1. Wayland (`wl-paste`), the native Sekka/Aizome path.
     match run_clipboard_cmd(&o.user_command_prefix, "wl-paste", &["--list-types"], cancel) {
-        Ok(list) if list.cancelled => return ToolOutput::with_status(ToolStatus::Cancelled, "cancelled"),
-        Ok(list) if list.timed_out => return ToolOutput::with_status(ToolStatus::TimedOut, "wl-paste timed out"),
+        Ok(list) if list.cancelled => return Outcome::text(ToolOutput::with_status(ToolStatus::Cancelled, "cancelled")),
+        Ok(list) if list.timed_out => {
+            return Outcome::text(ToolOutput::with_status(ToolStatus::TimedOut, "wl-paste timed out"));
+        }
         Ok(list) => {
             let stderr_low = list.stderr.to_ascii_lowercase();
             if list.exit_code == Some(0) {
@@ -1395,69 +1908,122 @@ fn read_clipboard(o: &Options, offset: Option<usize>, max_chars: Option<usize>, 
                     .map(str::to_owned)
                     .collect();
                 if types.is_empty() {
-                    return ToolOutput::done("The clipboard is empty.");
+                    return Outcome::text(ToolOutput::done("The clipboard is empty."));
                 }
-                let Some(mime) = select_clipboard_text_mime(&types) else {
-                    let preview: Vec<&str> = types.iter().take(6).map(String::as_str).collect();
-                    return ToolOutput::done(format!(
-                        "The clipboard currently holds non-text data ({}), not text.",
-                        preview.join(", ")
-                    ));
-                };
-                match run_clipboard_cmd(
-                    &o.user_command_prefix,
-                    "wl-paste",
-                    &["--no-newline", "--type", &mime],
-                    cancel,
-                ) {
-                    Ok(res) if res.cancelled => return ToolOutput::with_status(ToolStatus::Cancelled, "cancelled"),
-                    Ok(res) if res.timed_out => {
-                        return ToolOutput::with_status(ToolStatus::TimedOut, "wl-paste timed out");
-                    }
-                    Ok(res) if res.exit_code == Some(0) => {
-                        let text = String::from_utf8_lossy(&res.stdout);
-                        return paginate_clipboard_text(&text, offset, max_chars, res.truncated);
-                    }
-                    Ok(res) => {
-                        let msg = res.stderr.trim();
-                        if msg.to_ascii_lowercase().contains("nothing is copied")
-                            || msg.to_ascii_lowercase().contains("no selection")
-                        {
-                            return ToolOutput::done("The clipboard is empty.");
+                if let Some(mime) = select_clipboard_text_mime(&types) {
+                    match run_clipboard_cmd(
+                        &o.user_command_prefix,
+                        "wl-paste",
+                        &["--no-newline", "--type", &mime],
+                        cancel,
+                    ) {
+                        Ok(res) if res.cancelled => {
+                            return Outcome::text(ToolOutput::with_status(ToolStatus::Cancelled, "cancelled"));
                         }
-                        return ToolOutput::failed(if msg.is_empty() {
-                            "wl-paste failed to read clipboard".into()
-                        } else {
-                            format!("wl-paste failed: {msg}")
-                        });
+                        Ok(res) if res.timed_out => {
+                            return Outcome::text(ToolOutput::with_status(ToolStatus::TimedOut, "wl-paste timed out"));
+                        }
+                        Ok(res) if res.exit_code == Some(0) => {
+                            let text = String::from_utf8_lossy(&res.stdout);
+                            return Outcome::text(paginate_clipboard_text(&text, offset, max_chars, res.truncated));
+                        }
+                        Ok(res) => {
+                            let msg = res.stderr.trim();
+                            if msg.to_ascii_lowercase().contains("nothing is copied")
+                                || msg.to_ascii_lowercase().contains("no selection")
+                            {
+                                return Outcome::text(ToolOutput::done("The clipboard is empty."));
+                            }
+                            return Outcome::text(ToolOutput::failed(if msg.is_empty() {
+                                "wl-paste failed to read clipboard".into()
+                            } else {
+                                format!("wl-paste failed: {msg}")
+                            }));
+                        }
+                        Err(e) => return Outcome::text(ToolOutput::failed(format!("couldn't run wl-paste: {e}"))),
                     }
-                    Err(e) => return ToolOutput::failed(format!("couldn't run wl-paste: {e}")),
                 }
+                if let Some(img_mime) = select_clipboard_image_mime(&types) {
+                    match run_clipboard_cmd_capped(
+                        &o.user_command_prefix,
+                        "wl-paste",
+                        &["--type", &img_mime],
+                        CLIPBOARD_IMAGE_CAP_BYTES,
+                        cancel,
+                    ) {
+                        Ok(res) if res.cancelled => {
+                            return Outcome::text(ToolOutput::with_status(ToolStatus::Cancelled, "cancelled"));
+                        }
+                        Ok(res) if res.timed_out => {
+                            return Outcome::text(ToolOutput::with_status(ToolStatus::TimedOut, "wl-paste timed out"));
+                        }
+                        Ok(res) if res.exit_code == Some(0) && !res.stdout.is_empty() && !res.truncated => {
+                            let ext = match img_mime.to_ascii_lowercase().as_str() {
+                                "image/jpeg" => "jpg",
+                                "image/webp" => "webp",
+                                "image/gif" => "gif",
+                                _ => "png",
+                            };
+                            let _ = std::fs::create_dir_all(files_dir);
+                            let path = files_dir.join(format!("clipboard-{}.{ext}", crate::ids::random_hex(4)));
+                            if let Err(e) = std::fs::write(&path, &res.stdout) {
+                                return Outcome::text(ToolOutput::failed(format!(
+                                    "couldn't save clipboard image: {e}"
+                                )));
+                            }
+                            let msg = format!(
+                                "Clipboard image ({img_mime}, {} bytes) saved to {}.",
+                                res.stdout.len(),
+                                path.display()
+                            );
+                            let mut output = ToolOutput::done(msg.clone());
+                            output.image = Some(path.clone());
+                            return Outcome {
+                                output,
+                                for_model: msg,
+                                image: o.vision.then_some(path),
+                                memory_changed: false,
+                            };
+                        }
+                        _ => {}
+                    }
+                }
+                let preview: Vec<&str> = types.iter().take(6).map(String::as_str).collect();
+                return Outcome::text(ToolOutput::done(format!(
+                    "The clipboard currently holds non-text data ({}), not text.",
+                    preview.join(", ")
+                )));
             } else if stderr_low.contains("nothing is copied") || stderr_low.contains("no selection") {
-                return ToolOutput::done("The clipboard is empty.");
+                return Outcome::text(ToolOutput::done("The clipboard is empty."));
             } else if !stderr_low.contains("wayland") && !stderr_low.contains("display") {
-                return ToolOutput::failed(format!("wl-paste failed: {}", list.stderr.trim()));
+                return Outcome::text(ToolOutput::failed(format!("wl-paste failed: {}", list.stderr.trim())));
             }
             // Otherwise fall through to X11 fallback if Wayland display wasn't reachable.
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return ToolOutput::failed(format!("couldn't run wl-paste: {e}")),
+        Err(e) => return Outcome::text(ToolOutput::failed(format!("couldn't run wl-paste: {e}"))),
     }
 
     // 2. X11 fallback (`xclip` / `xsel`) for non-Wayland environments.
     for (prog, args) in [("xclip", &["-o", "-selection", "clipboard"][..]), ("xsel", &["-ob"][..])] {
         match run_clipboard_cmd(&o.user_command_prefix, prog, args, cancel) {
-            Ok(res) if res.cancelled => return ToolOutput::with_status(ToolStatus::Cancelled, "cancelled"),
-            Ok(res) if res.timed_out => return ToolOutput::with_status(ToolStatus::TimedOut, format!("{prog} timed out")),
+            Ok(res) if res.cancelled => {
+                return Outcome::text(ToolOutput::with_status(ToolStatus::Cancelled, "cancelled"));
+            }
+            Ok(res) if res.timed_out => {
+                return Outcome::text(ToolOutput::with_status(ToolStatus::TimedOut, format!("{prog} timed out")));
+            }
             Ok(res) if res.exit_code == Some(0) => {
                 let text = String::from_utf8_lossy(&res.stdout);
-                return paginate_clipboard_text(&text, offset, max_chars, res.truncated);
+                return Outcome::text(paginate_clipboard_text(&text, offset, max_chars, res.truncated));
             }
             Ok(_) | Err(_) => continue,
         }
     }
 
-    ToolOutput::failed("couldn't read the clipboard: wl-paste (Wayland) is unavailable or not connected to a display")
+    Outcome::text(ToolOutput::failed(
+        "couldn't read the clipboard: wl-paste (Wayland) is unavailable or not connected to a display",
+    ))
 }
 
 /// Through tasuke-helper: pkexec asks for the password, or directly when
@@ -1926,6 +2492,63 @@ mod tests {
             Approval::Refused { .. }
         ));
         assert!(matches!(approval(&var_cmd, &o, false), Approval::Refused { .. }));
+    }
+
+    #[test]
+    fn permission_modes_distinguish_manual_auto_and_bypass() {
+        use tasuke_models::PermissionMode;
+        let mut o = opts();
+        let write = ToolCall::WriteFile {
+            path: std::path::PathBuf::from("/tmp/tasuke-perm-test.txt"),
+            content: "hi".into(),
+            diff: String::new(),
+        };
+        let priv_read = ToolCall::ReadFile {
+            path: crate::options::home_dir().join(".ssh/id_ed25519"),
+            offset: None,
+            limit: None,
+        };
+        let mcp = ToolCall::McpApproval {
+            server_label: "docs".into(),
+            tool_name: "search".into(),
+            arguments: "{}".into(),
+        };
+        let root = ToolCall::RunAsRoot {
+            command: "systemctl restart foo".into(),
+            purpose: "Restart foo".into(),
+            timeout_seconds: 60,
+        };
+        let dangerous = ToolCall::RunCommand {
+            command: "rm -rf ~".into(),
+            purpose: "Wipe home".into(),
+            timeout_seconds: 60,
+        };
+
+        // Manual: asks for edits, private reads, MCP, and root.
+        o.set_permission_mode(PermissionMode::Manual);
+        assert!(matches!(approval(&write, &o, false), Approval::Ask { .. }));
+        assert!(matches!(approval(&priv_read, &o, false), Approval::Ask { .. }));
+        assert!(matches!(approval(&mcp, &o, false), Approval::Ask { .. }));
+
+        // Auto: approves edits, still asks for private reads, MCP, and root.
+        o.set_permission_mode(PermissionMode::Auto);
+        assert_eq!(approval(&write, &o, false), Approval::None);
+        assert!(matches!(approval(&priv_read, &o, false), Approval::Ask { .. }));
+        assert!(matches!(approval(&mcp, &o, false), Approval::Ask { .. }));
+        assert!(matches!(approval(&root, &o, false), Approval::AskRoot { .. }));
+        assert!(matches!(approval(&dangerous, &o, false), Approval::Refused { .. }));
+
+        // Bypass: skips user-level prompts, while root and hard refusals remain enforced.
+        o.set_permission_mode(PermissionMode::Bypass);
+        assert_eq!(approval(&write, &o, false), Approval::None);
+        assert_eq!(approval(&priv_read, &o, false), Approval::None);
+        assert_eq!(approval(&mcp, &o, false), Approval::None);
+        assert!(matches!(approval(&root, &o, false), Approval::AskRoot { .. }));
+        assert!(matches!(approval(&dangerous, &o, false), Approval::Refused { .. }));
+
+        // Look-only (act=false) still refuses edits even if permission_mode is Bypass.
+        o.act = false;
+        assert!(matches!(approval(&write, &o, false), Approval::Refused { .. }));
     }
 
     #[test]

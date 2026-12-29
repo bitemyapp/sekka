@@ -2,7 +2,8 @@
 
 use serde::{Deserialize, Serialize};
 use tasuke_agent::{
-    CallId, CaptureTarget, Decision, Entry, Event, Level, PreflightInfo, SessionId, Timestamp, TurnNumber, VisionPolicy,
+    CallId, CaptureTarget, Decision, Entry, Event, Level, PreflightInfo, SessionId, Timestamp, ToolCall, ToolOutput,
+    TurnNumber, VisionPolicy,
 };
 use tasuke_models::{CloudProvider, ToolsConfig};
 
@@ -32,6 +33,8 @@ pub struct TurnOverrides {
     pub act: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub auto_approve_commands: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub permission_mode: Option<tasuke_models::PermissionMode>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tools: Option<ToolsConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -163,6 +166,23 @@ pub enum Request {
         title: String,
         body: String,
     },
+    /// Execute one sandboxed tool call on this daemon without starting a turn.
+    RunTool {
+        name: String,
+        #[serde(default)]
+        arguments: serde_json::Value,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        act: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        permission_mode: Option<tasuke_models::PermissionMode>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project: Option<String>,
+    },
+    /// Answer a pending remote tool approval card from the same caller.
+    ApproveTool {
+        approval_id: String,
+        decision: Decision,
+    },
     /// Upgrade this socket connection into a live push stream of [`DaemonEvent`]s.
     Subscribe {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -214,8 +234,33 @@ pub enum ResponseData {
         session_id: SessionId,
         turn_id: u64,
     },
+    ToolResult(RemoteToolResult),
     Accepted,
     Subscribed,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum RemoteToolResult {
+    Completed {
+        call: ToolCall,
+        output: ToolOutput,
+    },
+    NeedsApproval {
+        approval_id: String,
+        call: ToolCall,
+        reason: String,
+    },
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeCapabilities {
+    pub has_model: bool,
+    pub remote_tools: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hardware: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub projects: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -232,6 +277,9 @@ pub struct DaemonStatus {
     pub pid: u32,
     pub version: u32,
     pub socket: String,
+    /// This machine's hostname, so a client across the tailnet can name it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hostname: Option<String>,
     pub active_turns: usize,
     pub subscribers: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -258,6 +306,8 @@ pub struct DaemonStatus {
     pub provider: Option<CloudProvider>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub latest_vision: Option<PreflightInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<NodeCapabilities>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -274,14 +324,20 @@ pub struct SessionSummary {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "entry", rename_all = "snake_case")]
 pub enum TranscriptEntry {
-    User { turn: TurnNumber, text: String, at: Timestamp },
+    User {
+        turn: TurnNumber,
+        text: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        attachments: Vec<tasuke_agent::Attachment>,
+        at: Timestamp,
+    },
     Event { turn: TurnNumber, event: Event },
 }
 
 impl From<Entry> for TranscriptEntry {
     fn from(value: Entry) -> TranscriptEntry {
         match value {
-            Entry::User { turn, text, at } => TranscriptEntry::User { turn, text, at },
+            Entry::User { turn, text, attachments, at } => TranscriptEntry::User { turn, text, attachments, at },
             Entry::Event { turn, event } => TranscriptEntry::Event { turn, event },
         }
     }
@@ -368,5 +424,63 @@ mod tests {
         };
         let raw_ev = serde_json::to_string(&ev).unwrap();
         assert_eq!(serde_json::from_str::<DaemonEvent>(&raw_ev).unwrap(), ev);
+
+        let run_tool = WireRequest::new(Request::RunTool {
+            name: "run_command".into(),
+            arguments: serde_json::json!({"command": "uptime", "purpose": "check load"}),
+            act: Some(false),
+            permission_mode: Some(tasuke_models::PermissionMode::Manual),
+            project: Some("sekka".into()),
+        });
+        let raw_rt = serde_json::to_string(&run_tool).unwrap();
+        assert_eq!(serde_json::from_str::<WireRequest>(&raw_rt).unwrap(), run_tool);
+
+        let approve_tool = WireRequest::new(Request::ApproveTool {
+            approval_id: "rt_abcd".into(),
+            decision: Decision::Allow,
+        });
+        let raw_at = serde_json::to_string(&approve_tool).unwrap();
+        assert_eq!(serde_json::from_str::<WireRequest>(&raw_at).unwrap(), approve_tool);
+
+        let result = Response::ok(ResponseData::ToolResult(RemoteToolResult::NeedsApproval {
+            approval_id: "rt_abcd".into(),
+            call: ToolCall::RunCommand {
+                command: "touch /tmp/x".into(),
+                purpose: "test".into(),
+                timeout_seconds: 60,
+            },
+            reason: "It may change something.".into(),
+        }));
+        let raw_res = serde_json::to_string(&result).unwrap();
+        assert_eq!(serde_json::from_str::<Response>(&raw_res).unwrap(), result);
+
+        let status = DaemonStatus {
+            pid: 1,
+            version: PROTOCOL_VERSION,
+            socket: "/tmp/agent.sock".into(),
+            hostname: Some("sekka-5090".into()),
+            active_turns: 0,
+            subscribers: 0,
+            voice_session: None,
+            voice_state: VoiceState::Idle,
+            voice_trigger: VoiceTrigger::default(),
+            wake_active: false,
+            tts_backend: None,
+            tts_configured: None,
+            tts_engines: Vec::new(),
+            tts_error: None,
+            last_tts_latency_ms: None,
+            model: None,
+            provider: None,
+            latest_vision: None,
+            capabilities: Some(NodeCapabilities {
+                has_model: false,
+                remote_tools: true,
+                hardware: Some("RTX 5090 32 GB · 64 GB RAM".into()),
+                projects: vec!["sekka".into()],
+            }),
+        };
+        let raw_st = serde_json::to_string(&status).unwrap();
+        assert_eq!(serde_json::from_str::<DaemonStatus>(&raw_st).unwrap(), status);
     }
 }

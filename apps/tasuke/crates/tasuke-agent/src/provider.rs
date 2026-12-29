@@ -15,6 +15,8 @@ pub enum Wire {
     Anthropic,
     /// OpenAI's `/responses`.
     Responses,
+    /// Google Antigravity via official Agent Client Protocol (`antigravity acp --stdio`).
+    Acp,
 }
 
 impl Wire {
@@ -23,6 +25,7 @@ impl Wire {
             None => Wire::Chat,
             Some(CloudProvider::Anthropic) => Wire::Anthropic,
             Some(CloudProvider::OpenAi) => Wire::Responses,
+            Some(CloudProvider::Google) => Wire::Acp,
         }
     }
 

@@ -1,31 +1,35 @@
 //! Unix-socket server for `tasuke-daemon`: manages sessions, concurrent turns,
 //! shared preflight vision capture, approvals, cancellations, and multi-client
-//! event streaming.
+//! event streaming. With `[remote]` on, the same protocol is also served to the
+//! person's other machines across the tailnet ([`crate::remote`]).
 
 use std::collections::HashMap;
 use std::fs;
 use std::io::{self, BufReader};
+use std::net::{SocketAddr, TcpListener};
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tasuke_agent::{
-    Agent, DataDir, Event, Level, Options, Session, SessionId, TurnControl, VisionBuffer, VisionPolicy,
-    vision::DEFAULT_PREFLIGHT_MAX_AGE,
+    Agent, Approval, DataDir, Decision, Event, Level, Options, Session, SessionId, ToolCall, ToolOutput, ToolStatus,
+    TurnControl, VisionBuffer, VisionPolicy, vision::DEFAULT_PREFLIGHT_MAX_AGE,
 };
-use tasuke_models::{Catalog, Config as ModelsConfig, ModelId, Paths};
+use tasuke_models::{Catalog, Config as ModelsConfig, Hardware, ModelId, Paths};
 
 use crate::chime::{self, ChimeKind};
 use crate::client::{DaemonClient, read_json_line, write_json_line};
 use crate::protocol::{
-    DaemonEvent, DaemonStatus, PROTOCOL_VERSION, Request, Response, ResponseData, SessionSummary, TranscriptEntry,
-    TurnOverrides, TurnSource, WireRequest,
+    DaemonEvent, DaemonStatus, NodeCapabilities, PROTOCOL_VERSION, RemoteToolResult, Request, Response, ResponseData,
+    SessionSummary, TranscriptEntry, TurnOverrides, TurnSource, WireRequest,
 };
+use crate::remote::{self, Gate, Origin, RemoteListen, RemoteSettings};
+use crate::stream::Stream;
 use crate::tts::{SentenceChunker, SpeechPlayer};
 use crate::voice::{KoeClient, VoiceConfig, VoiceState, spawn_wake_monitor};
 
@@ -46,12 +50,16 @@ pub struct DaemonConfig {
     pub voice: Option<VoiceConfig>,
     /// Whether to spawn the background PipeWire wake-word listener when configured.
     pub enable_voice_monitor: bool,
+    /// Also serve the person's other machines (`[remote]`); `None` keeps the
+    /// daemon on its local socket only.
+    pub remote: Option<RemoteListen>,
 }
 
 impl DaemonConfig {
     pub fn user() -> DaemonConfig {
         let paths = Paths::from_env();
         let voice = VoiceConfig::load(&paths);
+        let remote = RemoteListen::from_settings(RemoteSettings::load(&paths));
         DaemonConfig {
             socket: paths.daemon_socket(),
             paths,
@@ -59,6 +67,7 @@ impl DaemonConfig {
             default_options: None,
             voice: Some(voice),
             enable_voice_monitor: true,
+            remote,
         }
     }
 }
@@ -70,6 +79,16 @@ struct ActiveTurn {
     /// Pending approval `Event::ToolCall`, replayed to late-subscribing GUIs
     /// (e.g., when a user opens Tasuke after seeing "Needs approval" on the HUD).
     pending_approval: Option<Event>,
+}
+
+const PENDING_TOOL_TTL: Duration = Duration::from_secs(300);
+const MAX_PENDING_TOOLS: usize = 64;
+
+struct PendingRemoteTool {
+    call: ToolCall,
+    options: Options,
+    owner_key: Option<(String, String)>,
+    created_at: Instant,
 }
 
 struct ActiveVoiceCapture {
@@ -122,6 +141,10 @@ struct Inner {
     next_voice_token: AtomicU64,
     voice_turn_seq: AtomicU64,
     state: Mutex<DaemonState>,
+    /// Where the daemon listens across the tailnet, once it does.
+    remote_addrs: Mutex<Vec<SocketAddr>>,
+    /// Cached concise hardware summary for `DaemonStatus.capabilities`.
+    hardware_summary: OnceLock<Option<String>>,
 }
 
 #[derive(Default)]
@@ -139,6 +162,7 @@ struct DaemonState {
     last_tts_error: Option<String>,
     active_voice_capture: Option<ActiveVoiceCapture>,
     wake_monitor: Option<WakeMonitorHandle>,
+    pending_tools: HashMap<String, PendingRemoteTool>,
 }
 
 impl Inner {
@@ -163,6 +187,12 @@ impl Inner {
 
     fn speech(&self) -> Option<&Arc<SpeechPlayer>> {
         self.speech.get()
+    }
+
+    fn hardware_summary(&self) -> Option<String> {
+        self.hardware_summary
+            .get_or_init(|| format_hardware_summary(&Hardware::detect()))
+            .clone()
     }
 
     fn set_voice_state(&self, next: VoiceState, detail: Option<String>) {
@@ -272,6 +302,7 @@ impl Inner {
                         apply_catalog_entry(&mut o, entry);
                     }
                 }
+                o.fleet = Some(Arc::new(crate::fleet::DaemonFleetBridge::from_paths(&self.config.paths)));
                 o
             }
         };
@@ -317,8 +348,14 @@ impl Inner {
         if let Some(a) = overrides.act {
             o.act = a;
         }
-        if let Some(auto) = overrides.auto_approve_commands {
-            o.auto_approve_commands = auto;
+        if let Some(mode) = overrides.permission_mode {
+            o.set_permission_mode(mode);
+        } else if let Some(auto) = overrides.auto_approve_commands {
+            o.set_permission_mode(if auto {
+                tasuke_models::PermissionMode::Auto
+            } else {
+                tasuke_models::PermissionMode::Manual
+            });
         }
         if let Some(tools) = &overrides.tools {
             o.tools = tools.clone();
@@ -427,6 +464,8 @@ impl DaemonHandle {
             next_voice_token: AtomicU64::new(0),
             voice_turn_seq: AtomicU64::new(0),
             state: Mutex::new(DaemonState::default()),
+            remote_addrs: Mutex::new(Vec::new()),
+            hardware_summary: OnceLock::new(),
         });
 
         let weak = Arc::downgrade(&inner);
@@ -477,6 +516,11 @@ impl DaemonHandle {
 
         sync_wake_monitor(&inner);
 
+        if let Some(remote) = inner.config.remote.clone() {
+            let remote_inner = inner.clone();
+            thread::Builder::new().name("tasuke-remote".into()).spawn(move || remote_loop(remote, remote_inner))?;
+        }
+
         let loop_inner = inner.clone();
         let thread = thread::Builder::new().name("tasuke-daemon".into()).spawn(move || {
             let _guard = guard;
@@ -487,6 +531,11 @@ impl DaemonHandle {
 
     pub fn socket(&self) -> &Path {
         &self.inner.config.socket
+    }
+
+    /// The tailnet addresses the daemon listens on; empty until it does (or with `[remote]` off).
+    pub fn remote_addrs(&self) -> Vec<SocketAddr> {
+        self.inner.remote_addrs.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     pub fn vision_buffer(&self) -> Arc<VisionBuffer> {
@@ -553,7 +602,7 @@ fn accept_loop(listener: UnixListener, inner: Arc<Inner>) {
                 let _ = stream.set_nonblocking(false);
                 let conn_inner = inner.clone();
                 let _ = thread::Builder::new().name("tasuke-daemon-conn".into()).spawn(move || {
-                    handle_connection(stream, conn_inner);
+                    handle_connection(Stream::Unix(stream), conn_inner, Origin::Local);
                 });
             }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
@@ -580,7 +629,81 @@ fn accept_loop(listener: UnixListener, inner: Arc<Inner>) {
     log::info!("tasuke-daemon stopped");
 }
 
-fn handle_connection(mut stream: UnixStream, inner: Arc<Inner>) {
+/// Listen across the tailnet until the daemon stops. tailscaled may come up
+/// after the daemon (or not be signed in yet), so binding is retried.
+fn remote_loop(remote: RemoteListen, inner: Arc<Inner>) {
+    const RETRY: Duration = Duration::from_secs(30);
+    let (gate, listeners) = loop {
+        if inner.shutdown.load(Ordering::SeqCst) {
+            return;
+        }
+        match bind_remote(&remote) {
+            Ok(bound) => break bound,
+            Err(e) => {
+                log::warn!("tasuke-daemon: not listening on the tailnet yet: {e}");
+                let until = std::time::Instant::now() + RETRY;
+                while std::time::Instant::now() < until && !inner.shutdown.load(Ordering::SeqCst) {
+                    thread::sleep(Duration::from_millis(250));
+                }
+            }
+        }
+    };
+    let gate = Arc::new(gate);
+    let addrs: Vec<SocketAddr> = listeners.iter().filter_map(|l| l.local_addr().ok()).collect();
+    for a in &addrs {
+        log::info!("tasuke-daemon listening on the tailnet at {a}");
+    }
+    *inner.remote_addrs.lock().unwrap_or_else(|e| e.into_inner()) = addrs;
+    while !inner.shutdown.load(Ordering::SeqCst) {
+        let mut accepted = false;
+        for listener in &listeners {
+            match listener.accept() {
+                Ok((stream, addr)) => {
+                    accepted = true;
+                    let (gate, conn_inner) = (gate.clone(), inner.clone());
+                    let _ = thread::Builder::new().name("tasuke-remote-conn".into()).spawn(move || {
+                        let mut stream = Stream::Tcp(stream);
+                        let _ = stream.set_nonblocking(false);
+                        match gate.admit(addr) {
+                            Ok(peer) => handle_connection(stream, conn_inner, Origin::Remote(peer)),
+                            Err(why) => {
+                                log::warn!("tasuke-daemon: refused {addr}: {why}");
+                                let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+                                let _ = write_json_line(&mut stream, &Response::err(format!("not allowed: {why}")));
+                            }
+                        }
+                    });
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                Err(e) => log::warn!("tasuke-daemon remote accept error: {e}"),
+            }
+        }
+        if !accepted {
+            thread::sleep(Duration::from_millis(25));
+        }
+    }
+    inner.remote_addrs.lock().unwrap_or_else(|e| e.into_inner()).clear();
+}
+
+fn bind_remote(remote: &RemoteListen) -> io::Result<(Gate, Vec<TcpListener>)> {
+    let gate = Gate::new(remote.tailnet.clone(), &remote.settings.allow)?;
+    let addrs = match &remote.bind {
+        Some(addrs) => addrs.clone(),
+        None => gate.own_addresses().iter().map(|ip| SocketAddr::new(*ip, remote.settings.port())).collect(),
+    };
+    let mut listeners = Vec::new();
+    for addr in addrs {
+        let l = TcpListener::bind(addr).map_err(|e| io::Error::new(e.kind(), format!("binding {addr}: {e}")))?;
+        l.set_nonblocking(true)?;
+        listeners.push(l);
+    }
+    if listeners.is_empty() {
+        return Err(io::Error::other("no tailnet address to listen on"));
+    }
+    Ok((gate, listeners))
+}
+
+fn handle_connection(mut stream: Stream, inner: Arc<Inner>, origin: Origin) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
     let read_clone = match stream.try_clone() {
@@ -601,6 +724,19 @@ fn handle_connection(mut stream: UnixStream, inner: Arc<Inner>) {
             &Response::err(format!("unsupported protocol version {}; expected {PROTOCOL_VERSION}", wire.version)),
         );
         return;
+    }
+    if let Origin::Remote(peer) = &origin {
+        if let Err(why) = remote::permitted(&wire.request) {
+            log::warn!(
+                "tasuke-daemon: refused {} from {} on {}: {why}",
+                op_name(&wire.request),
+                peer.login,
+                peer.machine
+            );
+            let _ = write_json_line(&mut stream, &Response::err(why));
+            return;
+        }
+        log::info!("tasuke-daemon: {} from {} on {}", op_name(&wire.request), peer.login, peer.machine);
     }
 
     if let Request::Subscribe { session_id } = wire.request {
@@ -651,12 +787,27 @@ fn handle_connection(mut stream: UnixStream, inner: Arc<Inner>) {
     if matches!(wire.request, Request::VoiceSpeak { .. }) {
         // Cold GPU TTS model loads (Qwen3-TTS / Chatterbox) can take 10–30 s on first call.
         let _ = stream.set_write_timeout(Some(Duration::from_secs(70)));
+    } else if matches!(wire.request, Request::RunTool { .. } | Request::ApproveTool { .. }) {
+        // Remote commands can run up to 300 s.
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(310)));
     }
-    let response = dispatch(wire.request, &inner);
+    let response = dispatch(wire.request, &inner, &origin);
     let _ = write_json_line(&mut stream, &response);
 }
 
-fn dispatch(req: Request, inner: &Arc<Inner>) -> Response {
+/// The request's wire name, for the journal.
+fn op_name(req: &Request) -> String {
+    serde_json::to_value(req)
+        .ok()
+        .and_then(|v| v.get("op").and_then(|o| o.as_str()).map(str::to_owned))
+        .unwrap_or_else(|| "request".into())
+}
+
+fn hostname() -> Option<String> {
+    fs::read_to_string("/proc/sys/kernel/hostname").ok().map(|h| h.trim().to_owned()).filter(|h| !h.is_empty())
+}
+
+fn dispatch(req: Request, inner: &Arc<Inner>, origin: &Origin) -> Response {
     match req {
         Request::Ping => Response::ok(ResponseData::Pong { pid: std::process::id(), version: PROTOCOL_VERSION }),
         Request::Status => {
@@ -686,10 +837,15 @@ fn dispatch(req: Request, inner: &Arc<Inner>) -> Response {
                     st.last_tts_error.clone(),
                 )
             };
+            let projects = tasuke_agent::Memory::load(&inner.config.data_dir)
+                .map(|m| m.projects().iter().map(|p| p.id.clone()).collect())
+                .unwrap_or_default();
+            let has_model = model.as_deref().is_some_and(|m| !m.is_empty());
             Response::ok(ResponseData::Status(DaemonStatus {
                 pid: std::process::id(),
                 version: PROTOCOL_VERSION,
                 socket: inner.config.socket.display().to_string(),
+                hostname: hostname(),
                 active_turns,
                 subscribers,
                 voice_session,
@@ -704,6 +860,12 @@ fn dispatch(req: Request, inner: &Arc<Inner>) -> Response {
                 model,
                 provider,
                 latest_vision: inner.vision.latest_info(),
+                capabilities: Some(NodeCapabilities {
+                    has_model,
+                    remote_tools: true,
+                    hardware: inner.hardware_summary(),
+                    projects,
+                }),
             }))
         }
         Request::ListSessions => match Session::list(&inner.config.data_dir) {
@@ -757,16 +919,31 @@ fn dispatch(req: Request, inner: &Arc<Inner>) -> Response {
             }
         }
         Request::StartTurn { session_id, text, source, overrides, preflight_frame_id } => {
-            match start_turn_inner(inner, session_id, text, source, overrides, preflight_frame_id) {
+            match start_turn_inner(inner, session_id, text, source, overrides, preflight_frame_id, origin) {
                 Ok((sid, turn_id)) => Response::ok(ResponseData::TurnStarted { session_id: sid, turn_id }),
                 Err(e) => Response::err(e),
             }
         }
         Request::Decide { session_id, call_id, decision } => {
-            let ctl = {
+            let (ctl, pending) = {
                 let st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
-                st.active_turns.get(&session_id).map(|t| t.control.clone())
+                let turn = st.active_turns.get(&session_id);
+                (turn.map(|t| t.control.clone()), turn.and_then(|t| t.pending_approval.clone()))
             };
+            // From another machine, only a yes to the card that's showing, and
+            // never to running something as administrator (that stays on the
+            // machine itself, where polkit asks for the password).
+            if origin.is_remote() && decision == tasuke_agent::Decision::Allow {
+                match &pending {
+                    Some(Event::ToolCall { id, needs: tasuke_agent::Approval::AskRoot { .. }, .. })
+                        if *id == call_id =>
+                    {
+                        return Response::err("Running as administrator can only be approved on this machine");
+                    }
+                    Some(Event::ToolCall { id, .. }) if *id == call_id => {}
+                    _ => return Response::err(format!("no approval {call_id} is waiting on session {session_id}")),
+                }
+            }
             match ctl {
                 Some(c) => {
                     c.decide(&call_id, decision);
@@ -858,6 +1035,141 @@ fn dispatch(req: Request, inner: &Arc<Inner>) -> Response {
             inner.broadcast(DaemonEvent::WatcherAlert { source, level, title, body });
             Response::ok(ResponseData::Accepted)
         }
+        Request::RunTool { name, arguments, act, permission_mode, project } => {
+            let overrides = TurnOverrides {
+                act,
+                permission_mode,
+                project: project.clone(),
+                ..TurnOverrides::default()
+            };
+            let mut options = inner.resolve_options(TurnSource::Chat, &overrides);
+            if let Some(pid) = options.project.as_deref()
+                && options.working_dir.is_none()
+                && let Ok(mem) = tasuke_agent::Memory::load(&inner.config.data_dir)
+                && let Some(proj) = mem.project(pid)
+                && let Some(dir) = proj.primary_dir()
+            {
+                options.working_dir = Some(dir.to_path_buf());
+            }
+            remote::restrict_options(&mut options);
+
+            let prepared = match tasuke_agent::remote_tool::prepare(&name, &arguments, &options) {
+                Ok(p) => p,
+                Err(e) => return Response::err(e),
+            };
+            match prepared.approval {
+                Approval::Refused { reason } => {
+                    Response::ok(ResponseData::ToolResult(RemoteToolResult::Completed {
+                        call: prepared.call,
+                        output: ToolOutput {
+                            status: ToolStatus::Refused,
+                            text: reason,
+                            exit_code: None,
+                            image: None,
+                            truncated: false,
+                        },
+                    }))
+                }
+                Approval::AskRoot { .. } => {
+                    Response::ok(ResponseData::ToolResult(RemoteToolResult::Completed {
+                        call: prepared.call,
+                        output: ToolOutput {
+                            status: ToolStatus::Refused,
+                            text: "Running as administrator isn't allowed remotely.".into(),
+                            exit_code: None,
+                            image: None,
+                            truncated: false,
+                        },
+                    }))
+                }
+                Approval::Ask { reason } => {
+                    let now = Instant::now();
+                    let approval_id = generate_approval_id();
+                    let owner_key = origin_key(origin);
+                    let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                    prune_pending_tools(&mut st.pending_tools, now);
+                    while st.pending_tools.len() >= MAX_PENDING_TOOLS {
+                        let Some(oldest) = st
+                            .pending_tools
+                            .iter()
+                            .min_by_key(|(_, entry)| entry.created_at)
+                            .map(|(k, _)| k.clone())
+                        else {
+                            break;
+                        };
+                        st.pending_tools.remove(&oldest);
+                    }
+                    st.pending_tools.insert(
+                        approval_id.clone(),
+                        PendingRemoteTool {
+                            call: prepared.call.clone(),
+                            options: prepared.options,
+                            owner_key,
+                            created_at: now,
+                        },
+                    );
+                    drop(st);
+                    Response::ok(ResponseData::ToolResult(RemoteToolResult::NeedsApproval {
+                        approval_id,
+                        call: prepared.call,
+                        reason,
+                    }))
+                }
+                Approval::None => {
+                    let output = tasuke_agent::remote_tool::execute_no_new_privs(
+                        prepared.call.clone(),
+                        prepared.options,
+                        inner.shutdown.clone(),
+                    );
+                    Response::ok(ResponseData::ToolResult(RemoteToolResult::Completed {
+                        call: prepared.call,
+                        output,
+                    }))
+                }
+            }
+        }
+        Request::ApproveTool { approval_id, decision } => {
+            let entry = {
+                let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                prune_pending_tools(&mut st.pending_tools, Instant::now());
+                let Some(existing) = st.pending_tools.get(&approval_id) else {
+                    return Response::err(format!("no pending tool approval {approval_id:?}"));
+                };
+                if existing.owner_key != origin_key(origin) {
+                    return Response::err("this tool approval belongs to a different caller");
+                }
+                st.pending_tools.remove(&approval_id).expect("checked above")
+            };
+            match decision {
+                Decision::Deny { note } => {
+                    let mut text = "The person chose not to run this.".to_owned();
+                    if let Some(n) = note.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
+                        text.push_str(&format!(" They said: {n}"));
+                    }
+                    Response::ok(ResponseData::ToolResult(RemoteToolResult::Completed {
+                        call: entry.call,
+                        output: ToolOutput {
+                            status: ToolStatus::Denied,
+                            text,
+                            exit_code: None,
+                            image: None,
+                            truncated: false,
+                        },
+                    }))
+                }
+                Decision::Allow => {
+                    let output = tasuke_agent::remote_tool::execute_no_new_privs(
+                        entry.call.clone(),
+                        entry.options,
+                        inner.shutdown.clone(),
+                    );
+                    Response::ok(ResponseData::ToolResult(RemoteToolResult::Completed {
+                        call: entry.call,
+                        output,
+                    }))
+                }
+            }
+        }
         Request::Shutdown => {
             inner.shutdown.store(true, Ordering::SeqCst);
             if let Some(m) = inner.state.lock().unwrap_or_else(|e| e.into_inner()).wake_monitor.take() {
@@ -874,14 +1186,94 @@ fn dispatch(req: Request, inner: &Arc<Inner>) -> Response {
     }
 }
 
+fn origin_key(origin: &Origin) -> Option<(String, String)> {
+    match origin {
+        Origin::Local => None,
+        Origin::Remote(peer) => Some((peer.login.to_ascii_lowercase(), peer.machine.to_ascii_lowercase())),
+    }
+}
+
+fn prune_pending_tools(map: &mut HashMap<String, PendingRemoteTool>, now: Instant) {
+    map.retain(|_, v| now.saturating_duration_since(v.created_at) < PENDING_TOOL_TTL);
+}
+
+static FALLBACK_TOOL_ID: AtomicU64 = AtomicU64::new(1);
+
+fn generate_approval_id() -> String {
+    let mut bytes = [0_u8; 16];
+    if fs::File::open("/dev/urandom").and_then(|mut f| io::Read::read_exact(&mut f, &mut bytes)).is_ok() {
+        let mut out = String::with_capacity(35);
+        out.push_str("rt_");
+        for b in bytes {
+            use std::fmt::Write as _;
+            let _ = write!(&mut out, "{b:02x}");
+        }
+        out
+    } else {
+        let seq = FALLBACK_TOOL_ID.fetch_add(1, Ordering::Relaxed);
+        format!("rt_{}_{seq:016x}", std::process::id())
+    }
+}
+
+fn format_hardware_summary(hw: &Hardware) -> Option<String> {
+    if hw.ram.total.0 == 0 && hw.gpus.is_empty() {
+        return None;
+    }
+    let fmt_gib = |b: tasuke_models::Bytes| -> String {
+        let gib = b.as_gib();
+        if gib >= 1.0 {
+            format!("{:.0} GB", gib.round())
+        } else {
+            format!("{gib:.1} GB")
+        }
+    };
+    let ram = (hw.ram.total.0 > 0).then(|| format!("{} RAM", fmt_gib(hw.ram.total)));
+    let discrete: Vec<String> = hw
+        .gpus
+        .iter()
+        .filter(|g| !g.integrated)
+        .map(|g| match g.dedicated_total() {
+            Some(vram) if vram.0 > 0 => format!("{} {}", g.name, fmt_gib(vram)),
+            _ => g.name.clone(),
+        })
+        .collect();
+    if !discrete.is_empty() {
+        let mut parts = vec![discrete.join(", ")];
+        if let Some(r) = ram {
+            parts.push(r);
+        }
+        return Some(parts.join(" · "));
+    }
+    if let Some(unified) = hw.gpus.first() {
+        let mut parts = vec![unified.name.clone()];
+        if let Some(r) = ram {
+            parts.push(r);
+        }
+        return Some(parts.join(" · "));
+    }
+    let mut parts = Vec::new();
+    if let Some(r) = ram {
+        parts.push(r);
+    }
+    if hw.cpu.physical_cores > 0 {
+        parts.push(format!("{} cores", hw.cpu.physical_cores));
+    }
+    (!parts.is_empty()).then(|| parts.join(" · "))
+}
+
 fn start_turn_inner(
     inner: &Arc<Inner>,
     session_id: Option<SessionId>,
     text: String,
     source: TurnSource,
-    overrides: TurnOverrides,
+    mut overrides: TurnOverrides,
     preflight_frame_id: Option<u64>,
+    origin: &Origin,
 ) -> Result<(SessionId, u64), String> {
+    let remote = origin.is_remote();
+    if remote {
+        remote::restrict_overrides(&mut overrides);
+    }
     if text.trim().is_empty() {
         return Err("empty turn text".into());
     }
@@ -903,6 +1295,10 @@ fn start_turn_inner(
     options.preflight_frame = preflight_frame_id
         .and_then(|id| inner.vision.get(id))
         .or_else(|| inner.vision.latest_if_fresh(DEFAULT_PREFLIGHT_MAX_AGE));
+    if remote {
+        // Last, so nothing above (config, catalog, voice defaults) can undo it.
+        remote::restrict_options(&mut options);
+    }
 
     let turn_id = inner.next_turn_id.fetch_add(1, Ordering::SeqCst) + 1;
     {
@@ -1213,8 +1609,12 @@ fn dispatch_wake_utterance(s: &Arc<Inner>, text: String, frame_id: Option<u64>) 
     }
     // Passive wake-word triggers must NEVER auto-run commands without explicit
     // user approval, so ambient audio (games, videos, calls) cannot trigger mutations.
-    let wake_overrides = TurnOverrides { auto_approve_commands: Some(false), ..TurnOverrides::default() };
-    if let Err(e) = start_turn_inner(s, None, text, TurnSource::Voice, wake_overrides, frame_id) {
+    let wake_overrides = TurnOverrides {
+        auto_approve_commands: Some(false),
+        permission_mode: Some(tasuke_models::PermissionMode::Manual),
+        ..TurnOverrides::default()
+    };
+    if let Err(e) = start_turn_inner(s, None, text, TurnSource::Voice, wake_overrides, frame_id, &Origin::Local) {
         log::warn!("tasuke wake turn failed: {e}");
         s.set_voice_state(VoiceState::Idle, Some(e));
     }
@@ -1338,14 +1738,21 @@ fn voice_start_with_mode(inner: &Arc<Inner>, auto_stop_on_silence: bool) -> Resu
         match reply {
             Ok(cap) => {
                 if let Some(text) = cap.text.filter(|t| !t.trim().is_empty()) {
-                    // Always-listening wake-word turns never auto-approve commands.
+                    // Always-listening wake-word turns never auto-approve or bypass permissions.
                     let overrides = TurnOverrides {
                         auto_approve_commands: is_wake.then_some(false),
+                        permission_mode: is_wake.then_some(tasuke_models::PermissionMode::Manual),
                         ..TurnOverrides::default()
                     };
-                    if let Err(e) =
-                        start_turn_inner(&poll_inner, None, text, TurnSource::Voice, overrides, preflight_id)
-                    {
+                    if let Err(e) = start_turn_inner(
+                        &poll_inner,
+                        None,
+                        text,
+                        TurnSource::Voice,
+                        overrides,
+                        preflight_id,
+                        &Origin::Local,
+                    ) {
                         poll_inner.set_voice_state(VoiceState::Idle, Some(e));
                     }
                 } else {
@@ -1434,7 +1841,15 @@ mod tests {
     use tasuke_agent::{CaptureTarget, CapturedFrame, Event, FinishReason, WindowContext};
 
     fn temp_root(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("tasuke-daemon-{tag}-{}-{}", std::process::id(), rand_suffix()));
+        // Unix domain socket paths are capped at SUN_LEN (~108 bytes on Linux),
+        // so fall back to /tmp when TMPDIR is deeply nested.
+        let base = std::env::temp_dir();
+        let base = if base.as_os_str().len() > 40 && Path::new("/tmp").is_dir() {
+            PathBuf::from("/tmp")
+        } else {
+            base
+        };
+        let dir = base.join(format!("td-{tag}-{}-{}", std::process::id(), rand_suffix()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
@@ -1541,6 +1956,7 @@ mod tests {
             default_options: Some(opts),
             voice: Some(voice),
             enable_voice_monitor: false,
+            remote: None,
         };
         let daemon = DaemonHandle::start(cfg).unwrap();
         let client = daemon.client();
@@ -1695,6 +2111,7 @@ mod tests {
             default_options: None,
             voice: Some(voice),
             enable_voice_monitor: false,
+            remote: None,
         };
         let daemon = DaemonHandle::start(cfg.clone()).unwrap();
         // A second daemon on the same live socket must fail cleanly.
@@ -1724,6 +2141,237 @@ mod tests {
         client.shutdown().unwrap();
         daemon.join();
         assert!(!sock.exists(), "socket should be cleaned up on shutdown");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn remote_machines_run_turns_without_root_or_the_desktop() {
+        let root = temp_root("remote");
+        let (base_url, seen) = spawn_fake_llm(vec![
+            "<tool_call>{\"name\": \"run_command\", \"arguments\": {\"command\": \"grep NoNewPrivs /proc/self/status\", \"purpose\": \"check\"}}</tool_call>".into(),
+            "Checked.".into(),
+        ]);
+        let mut opts = Options::new(base_url, "test-model");
+        opts.data_dir = DataDir::new(root.join("data"));
+        opts.tools.generic.run_as_root = true;
+        let mut voice = VoiceConfig::default();
+        voice.tts.backend = crate::tts::TtsBackend::Disabled;
+        let tailnet = remote::tests::FakeTailnet {
+            own: vec!["100.64.0.1".parse().unwrap()],
+            owner: "me@example.com".into(),
+            peers: vec![(
+                "127.0.0.1".parse().unwrap(),
+                remote::Identity { login: "me@example.com".into(), machine: "tower".into(), tagged: false },
+            )],
+        };
+        let cfg = DaemonConfig {
+            socket: root.join("agent.sock"),
+            paths: Paths::under(&root),
+            data_dir: DataDir::new(root.join("data")),
+            default_options: Some(opts),
+            voice: Some(voice),
+            enable_voice_monitor: false,
+            remote: Some(RemoteListen {
+                settings: RemoteSettings { enabled: true, ..RemoteSettings::default() },
+                tailnet: Arc::new(tailnet),
+                bind: Some(vec!["127.0.0.1:0".parse().unwrap()]),
+            }),
+        };
+        let daemon = DaemonHandle::start(cfg).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while daemon.remote_addrs().is_empty() && std::time::Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let addr = daemon.remote_addrs()[0];
+        let machine = DaemonClient::machine(&addr.to_string()).with_timeout(Duration::from_secs(10));
+
+        assert!(machine.status().unwrap().hostname.is_some());
+        let refused = machine.shutdown().unwrap_err().to_string();
+        assert!(refused.contains("only be done on this machine"), "{refused}");
+        assert!(machine.voice_start().is_err());
+
+        let mut sub = machine.subscribe(None).unwrap();
+        sub.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        let overrides = TurnOverrides {
+            act: Some(true),
+            permission_mode: Some(tasuke_models::PermissionMode::Bypass),
+            desktop_control: Some(true),
+            screen_vision: Some(true),
+            ..TurnOverrides::default()
+        };
+        let (sid, _) = machine.start_turn(None, "check privileges", TurnSource::Chat, overrides, None).unwrap();
+        loop {
+            match sub.next_event().unwrap().expect("stream ended before the turn finished") {
+                DaemonEvent::TurnEvent { session_id, event: Event::TurnFinished { .. }, .. } if session_id == sid => {
+                    break;
+                }
+                _ => {}
+            }
+        }
+
+        let requests = seen.lock().unwrap().clone();
+        assert_eq!(requests.len(), 2, "one call to run the command, one to answer");
+        let offered: Vec<String> = requests[0]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t.pointer("/function/name").and_then(|n| n.as_str()).map(str::to_owned))
+            .collect();
+        assert!(offered.iter().any(|n| n == "run_command"), "{offered:?}");
+        for never in ["run_as_root", "screenshot", "click", "look_at_screen", "read_clipboard"] {
+            assert!(!offered.iter().any(|n| n == never), "{never} offered remotely: {offered:?}");
+        }
+        // Bypass became Auto, so the command ran without a card, and it ran
+        // unable to gain privileges.
+        let followup = requests[1].to_string();
+        assert!(followup.contains("NoNewPrivs:\\t1"), "{followup}");
+
+        drop(sub);
+        daemon.client().shutdown().unwrap();
+        daemon.join();
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn remote_tools_work_without_a_model_and_enforce_approvals_and_peer_isolation() {
+        let root = temp_root("remote-tools");
+        let data_dir = DataDir::new(root.join("data"));
+        let opts = Options::new("", "");
+        let mut voice = VoiceConfig::default();
+        voice.tts.backend = crate::tts::TtsBackend::Disabled;
+        let tailnet = remote::tests::FakeTailnet {
+            own: vec!["100.64.0.1".parse().unwrap()],
+            owner: "me@example.com".into(),
+            peers: vec![(
+                "127.0.0.1".parse().unwrap(),
+                remote::Identity { login: "me@example.com".into(), machine: "tower".into(), tagged: false },
+            )],
+        };
+        let cfg = DaemonConfig {
+            socket: root.join("agent.sock"),
+            paths: Paths::under(&root),
+            data_dir,
+            default_options: Some(opts),
+            voice: Some(voice),
+            enable_voice_monitor: false,
+            remote: Some(RemoteListen {
+                settings: RemoteSettings { enabled: true, ..RemoteSettings::default() },
+                tailnet: Arc::new(tailnet),
+                bind: Some(vec!["127.0.0.1:0".parse().unwrap()]),
+            }),
+        };
+        let daemon = DaemonHandle::start(cfg).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while daemon.remote_addrs().is_empty() && std::time::Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let addr = daemon.remote_addrs()[0];
+        let machine = DaemonClient::machine(&addr.to_string()).with_timeout(Duration::from_secs(10));
+
+        let status = machine.status().unwrap();
+        let caps = status.capabilities.expect("status includes capabilities");
+        assert!(!caps.has_model, "no model configured");
+        assert!(caps.remote_tools, "remote tools supported");
+
+        // 1. Read-only command succeeds in one round trip with PR_SET_NO_NEW_PRIVS.
+        let ro = machine
+            .run_tool(
+                "run_command",
+                serde_json::json!({"command": "grep NoNewPrivs /proc/self/status", "purpose": "check"}),
+                Some(true),
+                None,
+                None,
+            )
+            .unwrap();
+        match ro {
+            RemoteToolResult::Completed { output, .. } => {
+                assert_eq!(output.status, ToolStatus::Done, "{output:?}");
+                assert!(output.text.contains("NoNewPrivs:\t1"), "{}", output.text);
+            }
+            other => panic!("expected Completed, got {other:?}"),
+        }
+
+        // 2. Disallowed tools are rejected.
+        let err = machine
+            .run_tool(
+                "run_as_root",
+                serde_json::json!({"command": "id", "purpose": "escalate"}),
+                Some(true),
+                None,
+                None,
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("not permitted"), "{err}");
+
+        // 3. File write asks for approval with a diff, blocks different callers, and runs once on Allow.
+        let target = root.join("created.txt");
+        let pending = machine
+            .run_tool(
+                "write_file",
+                serde_json::json!({"path": target.to_string_lossy(), "content": "mesh ready\n"}),
+                Some(true),
+                Some(tasuke_models::PermissionMode::Manual),
+                None,
+            )
+            .unwrap();
+        let approval_id = match pending {
+            RemoteToolResult::NeedsApproval { approval_id, call, .. } => {
+                match call {
+                    ToolCall::WriteFile { diff, .. } => assert!(diff.contains("+mesh ready"), "{diff}"),
+                    other => panic!("expected WriteFile, got {other:?}"),
+                }
+                approval_id
+            }
+            other => panic!("expected NeedsApproval, got {other:?}"),
+        };
+        assert!(!target.exists(), "file must not exist before approval");
+
+        // A different origin (local socket vs remote peer) must not steal the pending token.
+        let wrong_caller = daemon.client().approve_tool(&approval_id, Decision::Allow).unwrap_err().to_string();
+        assert!(wrong_caller.contains("different caller"), "{wrong_caller}");
+        assert!(!target.exists(), "file must still not exist after rejected approval");
+
+        let done = machine.approve_tool(&approval_id, Decision::Allow).unwrap();
+        match done {
+            RemoteToolResult::Completed { output, .. } => assert_eq!(output.status, ToolStatus::Done, "{output:?}"),
+            other => panic!("expected Completed, got {other:?}"),
+        }
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "mesh ready\n");
+
+        // Single-use token cannot be replayed.
+        let replay = machine.approve_tool(&approval_id, Decision::Allow).unwrap_err().to_string();
+        assert!(replay.contains("no pending tool approval"), "{replay}");
+
+        // 4. Denying an approval returns Denied without touching disk.
+        let blocked = root.join("denied.txt");
+        let pending_deny = machine
+            .run_tool(
+                "write_file",
+                serde_json::json!({"path": blocked.to_string_lossy(), "content": "nope\n"}),
+                Some(true),
+                Some(tasuke_models::PermissionMode::Manual),
+                None,
+            )
+            .unwrap();
+        let deny_id = match pending_deny {
+            RemoteToolResult::NeedsApproval { approval_id, .. } => approval_id,
+            other => panic!("expected NeedsApproval, got {other:?}"),
+        };
+        let denied = machine
+            .approve_tool(&deny_id, Decision::Deny { note: Some("wrong path".into()) })
+            .unwrap();
+        match denied {
+            RemoteToolResult::Completed { output, .. } => {
+                assert_eq!(output.status, ToolStatus::Denied, "{output:?}");
+                assert!(output.text.contains("wrong path"), "{}", output.text);
+            }
+            other => panic!("expected Completed(Denied), got {other:?}"),
+        }
+        assert!(!blocked.exists());
+
+        daemon.client().shutdown().unwrap();
+        daemon.join();
         let _ = fs::remove_dir_all(root);
     }
 
@@ -1798,6 +2446,7 @@ mod tests {
             default_options: Some(opts),
             voice: Some(voice),
             enable_voice_monitor: false,
+            remote: None,
         };
         let daemon = DaemonHandle::start(cfg).unwrap();
         let client = daemon.client();
@@ -1852,6 +2501,7 @@ mod tests {
             default_options: None,
             voice: Some(initial.clone()),
             enable_voice_monitor: false,
+            remote: None,
         };
         let daemon = DaemonHandle::start(cfg).unwrap();
         let client = daemon.client();
@@ -1894,6 +2544,7 @@ mod tests {
             default_options: None,
             voice: Some(voice),
             enable_voice_monitor: false,
+            remote: None,
         };
         let daemon = DaemonHandle::start(cfg).unwrap();
         let client = daemon.client();
@@ -2002,6 +2653,7 @@ mod tests {
             default_options: None,
             voice: Some(voice),
             enable_voice_monitor: false,
+            remote: None,
         };
         let daemon = DaemonHandle::start(cfg).unwrap();
         let client = daemon.client();
@@ -2037,6 +2689,7 @@ mod tests {
             default_options: None,
             voice: Some(voice),
             enable_voice_monitor: false,
+            remote: None,
         };
         let daemon = DaemonHandle::start(cfg).unwrap();
         let client = daemon.client();
@@ -2184,6 +2837,7 @@ mod tests {
             default_options: Some(opts),
             voice: Some(voice),
             enable_voice_monitor: false,
+            remote: None,
         };
         let daemon = DaemonHandle::start(cfg).unwrap();
         let client = daemon.client();
@@ -2364,6 +3018,7 @@ mod tests {
             default_options: Some(opts),
             voice: Some(voice),
             enable_voice_monitor: false,
+            remote: None,
         };
         let daemon = DaemonHandle::start(cfg).unwrap();
         let client = daemon.client();
@@ -2513,6 +3168,7 @@ mod tests {
             default_options: Some(opts),
             voice: Some(voice.clone()),
             enable_voice_monitor: false,
+            remote: None,
         };
         let daemon = DaemonHandle::start(cfg).unwrap();
         let client = daemon.client();
