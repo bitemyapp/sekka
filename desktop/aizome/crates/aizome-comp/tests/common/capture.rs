@@ -1,12 +1,13 @@
 //! Test both capture protocols on GPUs that require tiled DMA-BUFs.
 //! The test client uses an independent context to check pixels after ready.
 
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use aizome_comp_core::smithay::backend::{
     allocator::{
-        Allocator, Buffer, Fourcc,
+        Allocator, Buffer, Format, Fourcc, Modifier,
         dmabuf::{AsDmabuf, Dmabuf},
         gbm::{GbmAllocator, GbmBufferFlags, GbmDevice},
     },
@@ -16,9 +17,13 @@ use aizome_comp_core::smithay::backend::{
 use aizome_comp_core::smithay::utils::Rectangle;
 use wayland_protocols::wp::linux_dmabuf::zv1::client::zwp_linux_buffer_params_v1::ZwpLinuxBufferParamsV1;
 
+fn env_render_node(value: Option<OsString>) -> Option<PathBuf> {
+    value.filter(|v| !v.is_empty()).map(PathBuf::from)
+}
+
 /// Allocate capture buffers on the GPU selected for the headless compositor.
 pub fn render_node() -> Option<PathBuf> {
-    std::env::var_os("AIZOME_RENDER_NODE").map(PathBuf::from).or_else(|| {
+    env_render_node(std::env::var_os("AIZOME_RENDER_NODE")).or_else(|| {
         std::fs::read_dir("/dev/dri")
             .ok()?
             .flatten()
@@ -28,6 +33,24 @@ pub fn render_node() -> Option<PathBuf> {
             })
             .min()
     })
+}
+
+fn select_modifiers(
+    supported: impl IntoIterator<Item = Format>,
+    format: Fourcc,
+    offered: Option<&[u64]>,
+) -> Vec<Modifier> {
+    let matching: Vec<_> = supported
+        .into_iter()
+        .filter(|candidate| {
+            candidate.code == format && offered.is_none_or(|modifiers| modifiers.contains(&candidate.modifier.into()))
+        })
+        .map(|candidate| candidate.modifier)
+        .collect();
+    // Prefer explicit modifiers so GBM does not reject DRM_FORMAT_MOD_INVALID
+    // in the list and silently fall back to implicit allocation.
+    let explicit: Vec<_> = matching.iter().copied().filter(|m| *m != Modifier::Invalid).collect();
+    if !explicit.is_empty() { explicit } else { matching }
 }
 
 pub struct GpuCapture {
@@ -44,15 +67,7 @@ impl GpuCapture {
         // Safety: only this test thread uses the new context.
         let renderer = unsafe { GlesRenderer::new(EGLContext::new(&display).unwrap()).unwrap() };
         let format = Fourcc::try_from(fourcc).unwrap();
-        let modifiers: Vec<_> = Bind::<Dmabuf>::supported_formats(&renderer)
-            .unwrap()
-            .into_iter()
-            .filter(|candidate| {
-                candidate.code == format
-                    && offered.is_none_or(|modifiers| modifiers.contains(&candidate.modifier.into()))
-            })
-            .map(|candidate| candidate.modifier)
-            .collect();
+        let modifiers = select_modifiers(Bind::<Dmabuf>::supported_formats(&renderer).unwrap(), format, offered);
         assert!(!modifiers.is_empty(), "no common renderable capture modifier");
         let mut allocator = GbmAllocator::new(gbm, GbmBufferFlags::RENDERING);
         let buffer = allocator.create_buffer(size.0, size.1, format, &modifiers).unwrap().export().unwrap();
@@ -76,5 +91,40 @@ impl GpuCapture {
             .unwrap();
         let pixel = self.renderer.map_texture(&mapping).unwrap();
         [pixel[0], pixel[1], pixel[2]]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prefers_explicit_modifiers_over_invalid() {
+        let tiled = Modifier::from(0x0300_0000_0060_6014);
+        let supported = [
+            Format { code: Fourcc::Xrgb8888, modifier: tiled },
+            Format { code: Fourcc::Xrgb8888, modifier: Modifier::Invalid },
+            Format { code: Fourcc::Argb8888, modifier: Modifier::Linear },
+        ];
+        assert_eq!(select_modifiers(supported, Fourcc::Xrgb8888, None), [tiled]);
+        assert_eq!(
+            select_modifiers(supported, Fourcc::Xrgb8888, Some(&[tiled.into(), Modifier::Invalid.into()])),
+            [tiled]
+        );
+        assert_eq!(
+            select_modifiers(supported, Fourcc::Xrgb8888, Some(&[Modifier::Invalid.into()])),
+            [Modifier::Invalid]
+        );
+        assert!(select_modifiers(supported, Fourcc::Xrgb8888, Some(&[Modifier::Linear.into()])).is_empty());
+    }
+
+    #[test]
+    fn empty_render_node_env_is_ignored() {
+        assert_eq!(env_render_node(None), None);
+        assert_eq!(env_render_node(Some(OsString::new())), None);
+        assert_eq!(
+            env_render_node(Some(OsString::from("/dev/dri/renderD129"))),
+            Some(PathBuf::from("/dev/dri/renderD129"))
+        );
     }
 }

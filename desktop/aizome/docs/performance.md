@@ -530,9 +530,12 @@ the desktop environment and games. The setting is **undocumented and off
 by default**. The linked driver investigation reports black frames in a
 shared-context test that released EGL thread state with work in flight.
 Only 615.78.08 was exercised with the workaround here. To revert, remove
-the option. Both the core change and profile changes take effect in a
-new session after deploying the configuration. A logic reload leaves the
-existing driver state intact.
+the option. To override it for a single user without changing the system
+option, set `__GL_4718a5=1` in `~/.config/aizome/environment` (which
+overrides both the profile and Aizome's Xwayland server while keeping the
+driver's default value). Both the core change and profile changes take
+effect in a new session after deploying the configuration. A logic reload
+leaves the existing driver state intact.
 
 ## Tokei (Clock)
 
