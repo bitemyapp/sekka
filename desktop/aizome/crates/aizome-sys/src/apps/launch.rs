@@ -17,7 +17,7 @@
 //!
 //! ```text
 //! systemd-run --user --scope --unit=… --description=<Name> --collect \
-//!     [--expand-environment=no] -- /bin/sh -c 'exec 2>&1; "$@" & wait "$!"' aizome-launch argv…
+//!     --property=OOMPolicy=continue [--expand-environment=no] -- /bin/sh -c 'exec 2>&1; "$@" & wait "$!"' aizome-launch argv…
 //! ```
 //!
 //! With `--scope`, systemd-run asks the manager for a scope holding its own
@@ -509,7 +509,9 @@ fn spawn_scope(
     };
     let unit = unit_name(entry.app_id(), &random_hex(8));
     let mut command = Command::new(program);
-    command.args(prefix).args(["--user", "--scope", "--collect"]);
+    // A renderer can be killed independently of its browser. Leave the
+    // other processes in its scope running so the browser can recover.
+    command.args(prefix).args(["--user", "--scope", "--collect", "--property=OOMPolicy=continue"]);
     command.arg(format!("--unit={unit}"));
     command.arg(format!("--description={}", entry.name));
     if systemd_version(systemd_run).is_some_and(|version| version >= 254) {
@@ -943,6 +945,36 @@ Exec=echo "\\$HOME" "a\\\\b" 100%% two\sspaces
         assert_eq!(session_of(field(&report, "stat")), pid);
         assert!(took < Duration::from_secs(2), "{took:?}");
         assert_reaped(pid);
+    }
+
+    #[test]
+    fn scope_requests_continue_oom_policy() {
+        let probe = Probe::new("launch-oom-policy");
+        let shim = probe.tmp.write(
+            "systemd-run",
+            r#"if [ "$1" = --version ]; then echo 'systemd 256'; exit 0; fi
+policy=
+while [ "$1" != -- ]; do
+    case "$1" in
+        --property=OOMPolicy=*) policy=${1#--property=OOMPolicy=} ;;
+        --unit=*) unit=${1#--unit=} ;;
+    esac
+    shift
+done
+[ "$policy" = continue ] || exit 1
+echo "Running as unit: $unit" >&2
+shift
+exec "$@"
+"#,
+        );
+        let backend = Backend::Systemd {
+            command: vec!["sh".into(), shim.to_string_lossy().into_owned()],
+            timeout: SYSTEMD_TIMEOUT,
+        };
+        let launched = launch_with(&probe.entry(""), &LaunchOptions::default(), &backend).unwrap();
+        assert!(launched[0].unit.is_some(), "scope must request OOMPolicy=continue");
+        probe.report(launched[0].pid);
+        assert_reaped(launched[0].pid);
     }
 
     #[test]
