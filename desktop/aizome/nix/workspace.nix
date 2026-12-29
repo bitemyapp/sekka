@@ -236,10 +236,10 @@ in
     runHook preInstall
     removed=0
     for profile in target/*/ target/*/*/; do
-      [ -d "$profile/build" ] || continue
+      [ -d "$profile"build ] || continue
       for name in ${lib.escapeShellArgs names}; do
-        if [ -d "$profile/build/$name" ]; then
-          rm -rf "$profile/build/$name"
+        if [ -d "$profile"build/"$name" ]; then
+          rm -rf "$profile"build/"$name"
           removed=$((removed + 1))
         fi
       done
