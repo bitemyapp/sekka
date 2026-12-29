@@ -1,31 +1,35 @@
 //! Unix-socket server for `tasuke-daemon`: manages sessions, concurrent turns,
 //! shared preflight vision capture, approvals, cancellations, and multi-client
-//! event streaming.
+//! event streaming. With `[remote]` on, the same protocol is also served to the
+//! person's other machines across the tailnet ([`crate::remote`]).
 
 use std::collections::HashMap;
 use std::fs;
 use std::io::{self, BufReader};
+use std::net::{SocketAddr, TcpListener};
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tasuke_agent::{
-    Agent, DataDir, Event, Level, Options, Session, SessionId, TurnControl, VisionBuffer, VisionPolicy,
-    vision::DEFAULT_PREFLIGHT_MAX_AGE,
+    Agent, Approval, DataDir, Decision, Event, Level, Options, Session, SessionId, ToolCall, ToolOutput, ToolStatus,
+    TurnControl, VisionBuffer, VisionPolicy, vision::DEFAULT_PREFLIGHT_MAX_AGE,
 };
-use tasuke_models::{Catalog, Config as ModelsConfig, ModelId, Paths};
+use tasuke_models::{Catalog, Config as ModelsConfig, Hardware, ModelId, Paths};
 
 use crate::chime::{self, ChimeKind};
 use crate::client::{DaemonClient, read_json_line, write_json_line};
 use crate::protocol::{
-    DaemonEvent, DaemonStatus, PROTOCOL_VERSION, Request, Response, ResponseData, SessionSummary, TranscriptEntry,
-    TurnOverrides, TurnSource, WireRequest,
+    DaemonEvent, DaemonStatus, NodeCapabilities, PROTOCOL_VERSION, RemoteToolResult, Request, Response, ResponseData,
+    SessionSummary, TranscriptEntry, TurnOverrides, TurnSource, WireRequest,
 };
+use crate::remote::{self, Gate, Origin, RemoteListen, RemoteSettings};
+use crate::stream::Stream;
 use crate::tts::{SentenceChunker, SpeechPlayer};
 use crate::voice::{KoeClient, VoiceConfig, VoiceState, spawn_wake_monitor};
 
@@ -46,12 +50,16 @@ pub struct DaemonConfig {
     pub voice: Option<VoiceConfig>,
     /// Whether to spawn the background PipeWire wake-word listener when configured.
     pub enable_voice_monitor: bool,
+    /// Also serve the person's other machines (`[remote]`); `None` keeps the
+    /// daemon on its local socket only.
+    pub remote: Option<RemoteListen>,
 }
 
 impl DaemonConfig {
     pub fn user() -> DaemonConfig {
         let paths = Paths::from_env();
         let voice = VoiceConfig::load(&paths);
+        let remote = RemoteListen::from_settings(RemoteSettings::load(&paths));
         DaemonConfig {
             socket: paths.daemon_socket(),
             paths,
@@ -59,6 +67,7 @@ impl DaemonConfig {
             default_options: None,
             voice: Some(voice),
             enable_voice_monitor: true,
+            remote,
         }
     }
 }
@@ -70,6 +79,16 @@ struct ActiveTurn {
     /// Pending approval `Event::ToolCall`, replayed to late-subscribing GUIs
     /// (e.g., when a user opens Tasuke after seeing "Needs approval" on the HUD).
     pending_approval: Option<Event>,
+}
+
+const PENDING_TOOL_TTL: Duration = Duration::from_secs(300);
+const MAX_PENDING_TOOLS: usize = 64;
+
+struct PendingRemoteTool {
+    call: ToolCall,
+    options: Options,
+    owner_key: Option<(String, String)>,
+    created_at: Instant,
 }
 
 struct ActiveVoiceCapture {
@@ -122,6 +141,27 @@ struct Inner {
     next_voice_token: AtomicU64,
     voice_turn_seq: AtomicU64,
     state: Mutex<DaemonState>,
+    /// Where the daemon listens across the tailnet, once it does.
+    remote_addrs: Mutex<Vec<SocketAddr>>,
+    /// Active remote listener thread + stop flag, for dynamic `[remote] enabled` reloads.
+    remote_task: Mutex<Option<RemoteTask>>,
+    /// Where the Gate-protected shared-model HTTP proxy listens across the tailnet.
+    model_proxy_addrs: Mutex<Vec<SocketAddr>>,
+    /// Cached remote Gate once `remote_loop` binds, for dynamic `share_models` reloads.
+    remote_gate: Mutex<Option<Arc<Gate>>>,
+    /// Stop flag for the currently running model proxy accept loop, if any.
+    model_proxy_stop: Mutex<Option<Arc<AtomicBool>>>,
+    /// Upstream `llama-server` address override (tests); `None` uses `127.0.0.1:<server.port>`.
+    models_upstream: Mutex<Option<SocketAddr>>,
+    /// Cached concise hardware summary for `DaemonStatus.capabilities`.
+    hardware_summary: OnceLock<Option<String>>,
+    /// Cached live performance and hardware-life telemetry collector.
+    telemetry: crate::telemetry::TelemetryCollector,
+}
+
+struct RemoteTask {
+    stop: Arc<AtomicBool>,
+    thread: Option<thread::JoinHandle<()>>,
 }
 
 #[derive(Default)]
@@ -139,6 +179,7 @@ struct DaemonState {
     last_tts_error: Option<String>,
     active_voice_capture: Option<ActiveVoiceCapture>,
     wake_monitor: Option<WakeMonitorHandle>,
+    pending_tools: HashMap<String, PendingRemoteTool>,
 }
 
 impl Inner {
@@ -154,6 +195,133 @@ impl Inner {
             p.reconfigure(next.tts);
         }
         sync_wake_monitor(self);
+        self.reload_remote_listener();
+        self.reload_model_proxy();
+    }
+
+    fn reload_remote_listener(self: &Arc<Self>) {
+        // Tests with synthetic bind addresses own their remote listener lifecycle.
+        if self.config.remote.as_ref().is_some_and(|r| r.bind.is_some()) {
+            return;
+        }
+        let settings = RemoteSettings::load(&self.config.paths);
+        let running = self.remote_task.lock().unwrap_or_else(|e| e.into_inner()).is_some();
+        if settings.enabled && !running {
+            if let Some(remote) = RemoteListen::from_settings(settings) {
+                let stop = Arc::new(AtomicBool::new(false));
+                let loop_inner = self.clone();
+                let loop_stop = stop.clone();
+                match thread::Builder::new()
+                    .name("tasuke-remote".into())
+                    .spawn(move || remote_loop(remote, loop_inner, loop_stop))
+                {
+                    Ok(handle) => {
+                        *self.remote_task.lock().unwrap_or_else(|e| e.into_inner()) =
+                            Some(RemoteTask { stop, thread: Some(handle) });
+                    }
+                    Err(e) => log::warn!("tasuke-daemon: failed to spawn remote listener on reload: {e}"),
+                }
+            }
+        } else if !settings.enabled && running {
+            let task = self.remote_task.lock().unwrap_or_else(|e| e.into_inner()).take();
+            if let Some(mut t) = task {
+                t.stop.store(true, Ordering::SeqCst);
+                if let Some(handle) = t.thread.take() {
+                    let _ = handle.join();
+                }
+            }
+        }
+    }
+
+    fn reload_model_proxy(self: &Arc<Self>) {
+        let gate = self.remote_gate.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let Some(gate) = gate else {
+            return;
+        };
+        let settings = RemoteSettings::load(&self.config.paths);
+        let running = self.model_proxy_stop.lock().unwrap_or_else(|e| e.into_inner()).is_some();
+        if settings.share_models && !running {
+            let upstream = *self.models_upstream.lock().unwrap_or_else(|e| e.into_inner());
+            if let Err(e) = start_model_proxy(self, &gate, &settings, None, upstream) {
+                log::warn!("tasuke-daemon: failed to start shared model proxy on reload: {e}");
+            }
+        } else if !settings.share_models && running {
+            stop_model_proxy(self);
+        }
+    }
+
+    fn shared_models_snapshot(&self, cfg: &ModelsConfig) -> (Option<u16>, Vec<tasuke_models::SharedModelInfo>) {
+        let addrs = self.model_proxy_addrs.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let Some(first) = addrs.first() else {
+            return (None, Vec::new());
+        };
+        let port = first.port();
+        let upstream = self
+            .models_upstream
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], cfg.server.port.0)));
+        let api_key = fs::read_to_string(self.config.paths.api_key_file()).ok();
+        let served = crate::model_proxy::probe_upstream_models(upstream, api_key.as_deref());
+        let loaded_ids: std::collections::HashSet<&str> = served
+            .iter()
+            .filter(|m| m.status == tasuke_models::ModelStatus::Loaded)
+            .map(|m| m.id.as_str())
+            .collect();
+
+        let catalog = Catalog::load_default();
+        let store = tasuke_models::Store::from_paths(&self.config.paths);
+        let mut out: Vec<tasuke_models::SharedModelInfo> = Vec::new();
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+        for entry in &catalog.models {
+            if store.complete(entry) {
+                let id = entry.id.0.clone();
+                let loaded = loaded_ids.contains(id.as_str());
+                seen.insert(id.clone());
+                out.push(tasuke_models::SharedModelInfo {
+                    id,
+                    name: entry.name.clone(),
+                    context: Some(u64::from(entry.context.default.0)),
+                    vision: entry.vision.is_some(),
+                    loaded,
+                });
+            }
+        }
+        if let Ok(entries) = fs::read_dir(store.root()) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.extension().and_then(|e| e.to_str()) == Some("gguf")
+                    && let Some(stem) = p.file_stem().and_then(|s| s.to_str())
+                    && seen.insert(stem.to_owned())
+                {
+                    let loaded = loaded_ids.contains(stem);
+                    out.push(tasuke_models::SharedModelInfo {
+                        id: stem.to_owned(),
+                        name: stem.to_owned(),
+                        context: None,
+                        vision: false,
+                        loaded,
+                    });
+                }
+            }
+        }
+        // Include models reported live by the upstream router even if they aren't
+        // stored in the default catalog/models directory (e.g. custom presets or tests).
+        for m in served {
+            if seen.insert(m.id.clone()) {
+                let entry = catalog.get(&ModelId::new(&m.id));
+                out.push(tasuke_models::SharedModelInfo {
+                    id: m.id.clone(),
+                    name: entry.map(|e| e.name.clone()).unwrap_or_else(|| m.id.clone()),
+                    context: entry.map(|e| u64::from(e.context.default.0)),
+                    vision: entry.is_some_and(|e| e.vision.is_some()),
+                    loaded: m.status == tasuke_models::ModelStatus::Loaded,
+                });
+            }
+        }
+        out.sort_by(|a, b| b.loaded.cmp(&a.loaded).then_with(|| a.id.cmp(&b.id)));
+        (Some(port), out)
     }
 
     fn play_chime(&self, kind: ChimeKind) {
@@ -163,6 +331,12 @@ impl Inner {
 
     fn speech(&self) -> Option<&Arc<SpeechPlayer>> {
         self.speech.get()
+    }
+
+    fn hardware_summary(&self) -> Option<String> {
+        self.hardware_summary
+            .get_or_init(|| format_hardware_summary(&Hardware::detect()))
+            .clone()
     }
 
     fn set_voice_state(&self, next: VoiceState, detail: Option<String>) {
@@ -272,6 +446,7 @@ impl Inner {
                         apply_catalog_entry(&mut o, entry);
                     }
                 }
+                o.fleet = Some(Arc::new(crate::fleet::DaemonFleetBridge::from_paths(&self.config.paths)));
                 o
             }
         };
@@ -296,6 +471,22 @@ impl Inner {
         if let Some(p) = overrides.provider {
             let model = overrides.model.as_deref().unwrap_or(&o.model).to_owned();
             o.use_cloud(p, &model);
+            o.model_host = None;
+        } else if overrides.base_url.is_none()
+            && let Some(host) = overrides.model_host.as_deref().map(str::trim).filter(|s| !s.is_empty())
+        {
+            o.model_host = Some(host.to_owned());
+            o.provider = None;
+            o.api_key = None;
+            if let Some(m) = &overrides.model {
+                o.model = m.clone();
+            }
+            if !o.model.is_empty() {
+                let catalog = Catalog::load_default();
+                if let Some(entry) = catalog.get(&ModelId::new(&o.model)) {
+                    apply_catalog_entry(&mut o, entry);
+                }
+            }
         } else if let Some(m) = &overrides.model {
             o.model = m.clone();
             if o.provider.is_none() {
@@ -307,6 +498,7 @@ impl Inner {
         }
         if let Some(url) = &overrides.base_url {
             o.base_url = url.clone();
+            o.model_host = None;
         }
         if let Some(key) = &overrides.api_key {
             o.api_key = Some(key.clone());
@@ -314,11 +506,24 @@ impl Inner {
         if let Some(v) = overrides.vision {
             o.vision = v;
         }
+        if let Some(effort) = overrides.thinking_effort {
+            o.thinking_effort = Some(effort);
+        }
+        o.apply_thinking_effort(o.thinking_effort);
+        if !overrides.attachments.is_empty() {
+            o.attachments = overrides.attachments.clone();
+        }
         if let Some(a) = overrides.act {
             o.act = a;
         }
-        if let Some(auto) = overrides.auto_approve_commands {
-            o.auto_approve_commands = auto;
+        if let Some(mode) = overrides.permission_mode {
+            o.set_permission_mode(mode);
+        } else if let Some(auto) = overrides.auto_approve_commands {
+            o.set_permission_mode(if auto {
+                tasuke_models::PermissionMode::Auto
+            } else {
+                tasuke_models::PermissionMode::Manual
+            });
         }
         if let Some(tools) = &overrides.tools {
             o.tools = tools.clone();
@@ -371,6 +576,7 @@ fn apply_catalog_entry(o: &mut Options, entry: &tasuke_models::Entry) {
     {
         o.request_params.insert("chat_template_kwargs".into(), v);
     }
+    o.apply_thinking_effort(o.thinking_effort);
 }
 
 struct SocketGuard {
@@ -427,6 +633,14 @@ impl DaemonHandle {
             next_voice_token: AtomicU64::new(0),
             voice_turn_seq: AtomicU64::new(0),
             state: Mutex::new(DaemonState::default()),
+            remote_addrs: Mutex::new(Vec::new()),
+            remote_task: Mutex::new(None),
+            model_proxy_addrs: Mutex::new(Vec::new()),
+            remote_gate: Mutex::new(None),
+            model_proxy_stop: Mutex::new(None),
+            models_upstream: Mutex::new(None),
+            hardware_summary: OnceLock::new(),
+            telemetry: crate::telemetry::TelemetryCollector::new(),
         });
 
         let weak = Arc::downgrade(&inner);
@@ -477,6 +691,17 @@ impl DaemonHandle {
 
         sync_wake_monitor(&inner);
 
+        if let Some(remote) = inner.config.remote.clone() {
+            let stop = Arc::new(AtomicBool::new(false));
+            let remote_inner = inner.clone();
+            let loop_stop = stop.clone();
+            let handle = thread::Builder::new()
+                .name("tasuke-remote".into())
+                .spawn(move || remote_loop(remote, remote_inner, loop_stop))?;
+            *inner.remote_task.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some(RemoteTask { stop, thread: Some(handle) });
+        }
+
         let loop_inner = inner.clone();
         let thread = thread::Builder::new().name("tasuke-daemon".into()).spawn(move || {
             let _guard = guard;
@@ -487,6 +712,16 @@ impl DaemonHandle {
 
     pub fn socket(&self) -> &Path {
         &self.inner.config.socket
+    }
+
+    /// The tailnet addresses the daemon listens on; empty until it does (or with `[remote]` off).
+    pub fn remote_addrs(&self) -> Vec<SocketAddr> {
+        self.inner.remote_addrs.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// The tailnet addresses the Gate-protected shared-model HTTP proxy listens on.
+    pub fn model_proxy_addrs(&self) -> Vec<SocketAddr> {
+        self.inner.model_proxy_addrs.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     pub fn vision_buffer(&self) -> Arc<VisionBuffer> {
@@ -519,6 +754,9 @@ impl DaemonHandle {
 
     pub fn stop(&self) {
         self.inner.shutdown.store(true, Ordering::SeqCst);
+        if let Some(t) = self.inner.remote_task.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            t.stop.store(true, Ordering::SeqCst);
+        }
         if let Some(m) = self.inner.state.lock().unwrap_or_else(|e| e.into_inner()).wake_monitor.take() {
             m.stop.store(true, Ordering::SeqCst);
         }
@@ -553,7 +791,7 @@ fn accept_loop(listener: UnixListener, inner: Arc<Inner>) {
                 let _ = stream.set_nonblocking(false);
                 let conn_inner = inner.clone();
                 let _ = thread::Builder::new().name("tasuke-daemon-conn".into()).spawn(move || {
-                    handle_connection(stream, conn_inner);
+                    handle_connection(Stream::Unix(stream), conn_inner, Origin::Local);
                 });
             }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
@@ -580,7 +818,149 @@ fn accept_loop(listener: UnixListener, inner: Arc<Inner>) {
     log::info!("tasuke-daemon stopped");
 }
 
-fn handle_connection(mut stream: UnixStream, inner: Arc<Inner>) {
+/// Listen across the tailnet until the daemon stops. tailscaled may come up
+/// after the daemon (or not be signed in yet), so binding is retried.
+fn remote_loop(remote: RemoteListen, inner: Arc<Inner>, stop: Arc<AtomicBool>) {
+    const RETRY: Duration = Duration::from_secs(30);
+    let stopped = || inner.shutdown.load(Ordering::SeqCst) || stop.load(Ordering::SeqCst);
+    let (gate, listeners) = loop {
+        if stopped() {
+            return;
+        }
+        match bind_remote(&remote) {
+            Ok(bound) => break bound,
+            Err(e) => {
+                log::warn!("tasuke-daemon: not listening on the tailnet yet: {e}");
+                let until = std::time::Instant::now() + RETRY;
+                while std::time::Instant::now() < until && !stopped() {
+                    thread::sleep(Duration::from_millis(250));
+                }
+            }
+        }
+    };
+    let gate = Arc::new(gate);
+    let addrs: Vec<SocketAddr> = listeners.iter().filter_map(|l| l.local_addr().ok()).collect();
+    for a in &addrs {
+        log::info!("tasuke-daemon listening on the tailnet at {a}");
+    }
+    *inner.remote_addrs.lock().unwrap_or_else(|e| e.into_inner()) = addrs;
+    *inner.remote_gate.lock().unwrap_or_else(|e| e.into_inner()) = Some(gate.clone());
+    *inner.models_upstream.lock().unwrap_or_else(|e| e.into_inner()) = remote.models_upstream;
+    if remote.settings.share_models || remote.bind_models.is_some() {
+        if let Err(e) = start_model_proxy(
+            &inner,
+            &gate,
+            &remote.settings,
+            remote.bind_models.as_deref(),
+            remote.models_upstream,
+        ) {
+            log::warn!("tasuke-daemon: failed to bind shared model proxy: {e}");
+        }
+    }
+    while !stopped() {
+        let mut accepted = false;
+        for listener in &listeners {
+            match listener.accept() {
+                Ok((stream, addr)) => {
+                    accepted = true;
+                    let (gate, conn_inner) = (gate.clone(), inner.clone());
+                    let _ = thread::Builder::new().name("tasuke-remote-conn".into()).spawn(move || {
+                        let mut stream = Stream::Tcp(stream);
+                        let _ = stream.set_nonblocking(false);
+                        match gate.admit(addr) {
+                            Ok(peer) => handle_connection(stream, conn_inner, Origin::Remote(peer)),
+                            Err(why) => {
+                                log::warn!("tasuke-daemon: refused {addr}: {why}");
+                                let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+                                let _ = write_json_line(&mut stream, &Response::err(format!("not allowed: {why}")));
+                            }
+                        }
+                    });
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                Err(e) => log::warn!("tasuke-daemon remote accept error: {e}"),
+            }
+        }
+        if !accepted {
+            thread::sleep(Duration::from_millis(25));
+        }
+    }
+    stop_model_proxy(&inner);
+    *inner.remote_gate.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    inner.remote_addrs.lock().unwrap_or_else(|e| e.into_inner()).clear();
+}
+
+fn start_model_proxy(
+    inner: &Arc<Inner>,
+    gate: &Arc<Gate>,
+    settings: &RemoteSettings,
+    bind_override: Option<&[SocketAddr]>,
+    upstream_override: Option<SocketAddr>,
+) -> io::Result<()> {
+    let addrs = match bind_override {
+        Some(list) => list.to_vec(),
+        None => gate.own_addresses().iter().map(|ip| SocketAddr::new(*ip, settings.models_port())).collect(),
+    };
+    let mut listeners = Vec::new();
+    for addr in addrs {
+        let l = TcpListener::bind(addr)
+            .map_err(|e| io::Error::new(e.kind(), format!("binding shared model proxy {addr}: {e}")))?;
+        l.set_nonblocking(true)?;
+        listeners.push(l);
+    }
+    if listeners.is_empty() {
+        return Err(io::Error::other("no tailnet address to bind shared model proxy"));
+    }
+    let bound_addrs: Vec<SocketAddr> = listeners.iter().filter_map(|l| l.local_addr().ok()).collect();
+    let cfg = ModelsConfig::load(&inner.config.paths).unwrap_or_default();
+    let upstream = upstream_override.unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], cfg.server.port.0)));
+    let auto_wake = upstream_override.is_none();
+    let stop = Arc::new(AtomicBool::new(false));
+    {
+        let mut slot = inner.model_proxy_stop.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(prev) = slot.replace(stop.clone()) {
+            prev.store(true, Ordering::SeqCst);
+        }
+    }
+    for a in &bound_addrs {
+        log::info!("tasuke-daemon sharing local models on the tailnet at {a} (upstream {upstream})");
+    }
+    *inner.model_proxy_addrs.lock().unwrap_or_else(|e| e.into_inner()) = bound_addrs;
+    let proxy_cfg = crate::model_proxy::ProxyConfig::new(inner.config.paths.clone(), upstream, auto_wake);
+    let gate = gate.clone();
+    let shutdown = inner.shutdown.clone();
+    thread::Builder::new()
+        .name("tasuke-model-proxy".into())
+        .spawn(move || crate::model_proxy::accept_loop(listeners, gate, proxy_cfg, shutdown, stop))?;
+    Ok(())
+}
+
+fn stop_model_proxy(inner: &Inner) {
+    if let Some(stop) = inner.model_proxy_stop.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        stop.store(true, Ordering::SeqCst);
+    }
+    inner.model_proxy_addrs.lock().unwrap_or_else(|e| e.into_inner()).clear();
+}
+
+fn bind_remote(remote: &RemoteListen) -> io::Result<(Gate, Vec<TcpListener>)> {
+    let gate = Gate::new(remote.tailnet.clone(), &remote.settings.allow)?;
+    let addrs = match &remote.bind {
+        Some(addrs) => addrs.clone(),
+        None => gate.own_addresses().iter().map(|ip| SocketAddr::new(*ip, remote.settings.port())).collect(),
+    };
+    let mut listeners = Vec::new();
+    for addr in addrs {
+        let l = TcpListener::bind(addr).map_err(|e| io::Error::new(e.kind(), format!("binding {addr}: {e}")))?;
+        l.set_nonblocking(true)?;
+        listeners.push(l);
+    }
+    if listeners.is_empty() {
+        return Err(io::Error::other("no tailnet address to listen on"));
+    }
+    Ok((gate, listeners))
+}
+
+fn handle_connection(mut stream: Stream, inner: Arc<Inner>, origin: Origin) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
     let read_clone = match stream.try_clone() {
@@ -601,6 +981,19 @@ fn handle_connection(mut stream: UnixStream, inner: Arc<Inner>) {
             &Response::err(format!("unsupported protocol version {}; expected {PROTOCOL_VERSION}", wire.version)),
         );
         return;
+    }
+    if let Origin::Remote(peer) = &origin {
+        if let Err(why) = remote::permitted(&wire.request) {
+            log::warn!(
+                "tasuke-daemon: refused {} from {} on {}: {why}",
+                op_name(&wire.request),
+                peer.login,
+                peer.machine
+            );
+            let _ = write_json_line(&mut stream, &Response::err(why));
+            return;
+        }
+        log::info!("tasuke-daemon: {} from {} on {}", op_name(&wire.request), peer.login, peer.machine);
     }
 
     if let Request::Subscribe { session_id } = wire.request {
@@ -651,19 +1044,40 @@ fn handle_connection(mut stream: UnixStream, inner: Arc<Inner>) {
     if matches!(wire.request, Request::VoiceSpeak { .. }) {
         // Cold GPU TTS model loads (Qwen3-TTS / Chatterbox) can take 10–30 s on first call.
         let _ = stream.set_write_timeout(Some(Duration::from_secs(70)));
+    } else if matches!(wire.request, Request::RunTool { .. } | Request::ApproveTool { .. }) {
+        // Remote commands can run up to 300 s.
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(310)));
+    } else if matches!(wire.request, Request::GetLimits { refresh: true }) {
+        // On-demand official CLI quota probes can take up to 10–15 s.
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(25)));
+    } else if matches!(wire.request, Request::GetTelemetry { .. }) {
+        // Subprocess probes (`nvidia-smi`, UDisks2 `busctl`) are bounded to 3 s each.
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
     }
-    let response = dispatch(wire.request, &inner);
+    let response = dispatch(wire.request, &inner, &origin);
     let _ = write_json_line(&mut stream, &response);
 }
 
-fn dispatch(req: Request, inner: &Arc<Inner>) -> Response {
+/// The request's wire name, for the journal.
+fn op_name(req: &Request) -> String {
+    serde_json::to_value(req)
+        .ok()
+        .and_then(|v| v.get("op").and_then(|o| o.as_str()).map(str::to_owned))
+        .unwrap_or_else(|| "request".into())
+}
+
+fn hostname() -> Option<String> {
+    fs::read_to_string("/proc/sys/kernel/hostname").ok().map(|h| h.trim().to_owned()).filter(|h| !h.is_empty())
+}
+
+fn dispatch(req: Request, inner: &Arc<Inner>, origin: &Origin) -> Response {
     match req {
         Request::Ping => Response::ok(ResponseData::Pong { pid: std::process::id(), version: PROTOCOL_VERSION }),
         Request::Status => {
             let cfg = ModelsConfig::load(&inner.config.paths).unwrap_or_default();
             let (model, provider) = match &inner.config.default_options {
                 Some(o) => (Some(o.model.clone()), o.provider),
-                None => (cfg.model.id.map(|id| id.0), cfg.model.provider),
+                None => (cfg.model.id.as_ref().map(|id| id.0.clone()), cfg.model.provider),
             };
             let vcfg = inner.voice_cfg();
             // Probe PATH/model directories outside `inner.state` mutex so 5 s status
@@ -686,10 +1100,16 @@ fn dispatch(req: Request, inner: &Arc<Inner>) -> Response {
                     st.last_tts_error.clone(),
                 )
             };
+            let projects = tasuke_agent::Memory::load(&inner.config.data_dir)
+                .map(|m| m.projects().iter().map(|p| p.id.clone()).collect())
+                .unwrap_or_default();
+            let has_model = model.as_deref().is_some_and(|m| !m.is_empty());
+            let (shared_models_port, shared_models) = inner.shared_models_snapshot(&cfg);
             Response::ok(ResponseData::Status(DaemonStatus {
                 pid: std::process::id(),
                 version: PROTOCOL_VERSION,
                 socket: inner.config.socket.display().to_string(),
+                hostname: hostname(),
                 active_turns,
                 subscribers,
                 voice_session,
@@ -704,6 +1124,15 @@ fn dispatch(req: Request, inner: &Arc<Inner>) -> Response {
                 model,
                 provider,
                 latest_vision: inner.vision.latest_info(),
+                capabilities: Some(NodeCapabilities {
+                    has_model,
+                    remote_tools: true,
+                    hardware: inner.hardware_summary(),
+                    projects,
+                    shared_models_port,
+                    shared_models,
+                }),
+                thin_client_turns: true,
             }))
         }
         Request::ListSessions => match Session::list(&inner.config.data_dir) {
@@ -713,6 +1142,7 @@ fn dispatch(req: Request, inner: &Arc<Inner>) -> Response {
                     .into_iter()
                     .map(|s| SessionSummary {
                         running: st.active_turns.contains_key(s.id()),
+                        pinned: s.is_pinned(),
                         id: s.id().clone(),
                         title: s.title().to_owned(),
                         project: s.project().map(str::to_owned),
@@ -757,19 +1187,52 @@ fn dispatch(req: Request, inner: &Arc<Inner>) -> Response {
             }
         }
         Request::StartTurn { session_id, text, source, overrides, preflight_frame_id } => {
-            match start_turn_inner(inner, session_id, text, source, overrides, preflight_frame_id) {
+            match start_turn_inner(inner, session_id, text, source, overrides, preflight_frame_id, origin) {
                 Ok((sid, turn_id)) => Response::ok(ResponseData::TurnStarted { session_id: sid, turn_id }),
                 Err(e) => Response::err(e),
             }
         }
         Request::Decide { session_id, call_id, decision } => {
+            let (ctl, pending) = {
+                let st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                let turn = st.active_turns.get(&session_id);
+                (turn.map(|t| t.control.clone()), turn.and_then(|t| t.pending_approval.clone()))
+            };
+            // From another machine, only a yes to the card that's showing, and
+            // never to running something as administrator (that stays on the
+            // machine itself, where polkit asks for the password).
+            if origin.is_remote() && decision == tasuke_agent::Decision::Allow {
+                match &pending {
+                    Some(Event::ToolCall { id, needs: tasuke_agent::Approval::AskRoot { .. }, .. })
+                        if *id == call_id =>
+                    {
+                        return Response::err("Running as administrator can only be approved on this machine");
+                    }
+                    Some(Event::ToolCall { id, .. }) if *id == call_id => {}
+                    _ => return Response::err(format!("no approval {call_id} is waiting on session {session_id}")),
+                }
+            }
+            match ctl {
+                Some(c) => {
+                    c.decide(&call_id, decision);
+                    Response::ok(ResponseData::Accepted)
+                }
+                None => Response::err(format!("no active turn on session {session_id}")),
+            }
+        }
+        Request::SetTurnMode { session_id, act, permission_mode } => {
             let ctl = {
                 let st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
                 st.active_turns.get(&session_id).map(|t| t.control.clone())
             };
+            let mode = if origin.is_remote() && permission_mode == tasuke_models::PermissionMode::Bypass {
+                tasuke_models::PermissionMode::Auto
+            } else {
+                permission_mode
+            };
             match ctl {
                 Some(c) => {
-                    c.decide(&call_id, decision);
+                    c.set_command_mode(act, mode);
                     Response::ok(ResponseData::Accepted)
                 }
                 None => Response::err(format!("no active turn on session {session_id}")),
@@ -858,6 +1321,169 @@ fn dispatch(req: Request, inner: &Arc<Inner>) -> Response {
             inner.broadcast(DaemonEvent::WatcherAlert { source, level, title, body });
             Response::ok(ResponseData::Accepted)
         }
+        Request::RunTool { name, arguments, act, permission_mode, project } => {
+            let overrides = TurnOverrides {
+                act,
+                permission_mode,
+                project: project.clone(),
+                ..TurnOverrides::default()
+            };
+            let mut options = inner.resolve_options(TurnSource::Chat, &overrides);
+            if let Some(pid) = options.project.as_deref()
+                && options.working_dir.is_none()
+                && let Ok(mem) = tasuke_agent::Memory::load(&inner.config.data_dir)
+                && let Some(proj) = mem.project(pid)
+                && let Some(dir) = proj.primary_dir()
+            {
+                options.working_dir = Some(dir.to_path_buf());
+            }
+            remote::restrict_options(&mut options);
+
+            let prepared = match tasuke_agent::remote_tool::prepare(&name, &arguments, &options) {
+                Ok(p) => p,
+                Err(e) => return Response::err(e),
+            };
+            match prepared.approval {
+                Approval::Refused { reason } => {
+                    Response::ok(ResponseData::ToolResult(RemoteToolResult::Completed {
+                        call: prepared.call,
+                        output: ToolOutput {
+                            status: ToolStatus::Refused,
+                            text: reason,
+                            exit_code: None,
+                            image: None,
+                            truncated: false,
+                        },
+                    }))
+                }
+                Approval::AskRoot { .. } => {
+                    Response::ok(ResponseData::ToolResult(RemoteToolResult::Completed {
+                        call: prepared.call,
+                        output: ToolOutput {
+                            status: ToolStatus::Refused,
+                            text: "Running as administrator isn't allowed remotely.".into(),
+                            exit_code: None,
+                            image: None,
+                            truncated: false,
+                        },
+                    }))
+                }
+                Approval::Ask { reason } => {
+                    let now = Instant::now();
+                    let approval_id = generate_approval_id();
+                    let owner_key = origin_key(origin);
+                    let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                    prune_pending_tools(&mut st.pending_tools, now);
+                    while st.pending_tools.len() >= MAX_PENDING_TOOLS {
+                        let Some(oldest) = st
+                            .pending_tools
+                            .iter()
+                            .min_by_key(|(_, entry)| entry.created_at)
+                            .map(|(k, _)| k.clone())
+                        else {
+                            break;
+                        };
+                        st.pending_tools.remove(&oldest);
+                    }
+                    st.pending_tools.insert(
+                        approval_id.clone(),
+                        PendingRemoteTool {
+                            call: prepared.call.clone(),
+                            options: prepared.options,
+                            owner_key,
+                            created_at: now,
+                        },
+                    );
+                    drop(st);
+                    Response::ok(ResponseData::ToolResult(RemoteToolResult::NeedsApproval {
+                        approval_id,
+                        call: prepared.call,
+                        reason,
+                    }))
+                }
+                Approval::None => {
+                    let output = tasuke_agent::remote_tool::execute_no_new_privs(
+                        prepared.call.clone(),
+                        prepared.options,
+                        inner.shutdown.clone(),
+                    );
+                    Response::ok(ResponseData::ToolResult(RemoteToolResult::Completed {
+                        call: prepared.call,
+                        output,
+                    }))
+                }
+            }
+        }
+        Request::ApproveTool { approval_id, decision } => {
+            let entry = {
+                let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                prune_pending_tools(&mut st.pending_tools, Instant::now());
+                let Some(existing) = st.pending_tools.get(&approval_id) else {
+                    return Response::err(format!("no pending tool approval {approval_id:?}"));
+                };
+                if existing.owner_key != origin_key(origin) {
+                    return Response::err("this tool approval belongs to a different caller");
+                }
+                st.pending_tools.remove(&approval_id).expect("checked above")
+            };
+            match decision {
+                Decision::Deny { note } => {
+                    let mut text = "The person chose not to run this.".to_owned();
+                    if let Some(n) = note.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
+                        text.push_str(&format!(" They said: {n}"));
+                    }
+                    Response::ok(ResponseData::ToolResult(RemoteToolResult::Completed {
+                        call: entry.call,
+                        output: ToolOutput {
+                            status: ToolStatus::Denied,
+                            text,
+                            exit_code: None,
+                            image: None,
+                            truncated: false,
+                        },
+                    }))
+                }
+                Decision::Allow => {
+                    let output = tasuke_agent::remote_tool::execute_no_new_privs(
+                        entry.call.clone(),
+                        entry.options,
+                        inner.shutdown.clone(),
+                    );
+                    Response::ok(ResponseData::ToolResult(RemoteToolResult::Completed {
+                        call: entry.call,
+                        output,
+                    }))
+                }
+            }
+        }
+        Request::GetUsage { range } => {
+            let now = tasuke_models::limits::now_unix();
+            match tasuke_agent::UsageIndex::query(&inner.config.data_dir, range, now) {
+                Ok(report) => Response::ok(ResponseData::Usage(report)),
+                Err(e) => Response::err(format!("reading usage history: {e}")),
+            }
+        }
+        Request::GetLimits { refresh } => {
+            let limits_path = inner.config.data_dir.path().join("limits.json");
+            if refresh {
+                let res = tasuke_models::refresh_limits(
+                    &limits_path,
+                    tasuke_models::ProbeOptions {
+                        // Local callers bypass the 60 s cache on explicit refresh;
+                        // remote tailnet callers always respect the cache TTL.
+                        force: !origin.is_remote(),
+                        ..tasuke_models::ProbeOptions::default()
+                    },
+                );
+                Response::ok(ResponseData::Limits { store: res.store, outcomes: res.outcomes })
+            } else {
+                let store = tasuke_models::RateLimitStore::load(&limits_path);
+                Response::ok(ResponseData::Limits { store, outcomes: Vec::new() })
+            }
+        }
+        Request::GetTelemetry { refresh } => {
+            Response::ok(ResponseData::Telemetry(inner.telemetry.collect(refresh)))
+        }
         Request::Shutdown => {
             inner.shutdown.store(true, Ordering::SeqCst);
             if let Some(m) = inner.state.lock().unwrap_or_else(|e| e.into_inner()).wake_monitor.take() {
@@ -874,21 +1500,101 @@ fn dispatch(req: Request, inner: &Arc<Inner>) -> Response {
     }
 }
 
+fn origin_key(origin: &Origin) -> Option<(String, String)> {
+    match origin {
+        Origin::Local => None,
+        Origin::Remote(peer) => Some((peer.login.to_ascii_lowercase(), peer.machine.to_ascii_lowercase())),
+    }
+}
+
+fn prune_pending_tools(map: &mut HashMap<String, PendingRemoteTool>, now: Instant) {
+    map.retain(|_, v| now.saturating_duration_since(v.created_at) < PENDING_TOOL_TTL);
+}
+
+static FALLBACK_TOOL_ID: AtomicU64 = AtomicU64::new(1);
+
+fn generate_approval_id() -> String {
+    let mut bytes = [0_u8; 16];
+    if fs::File::open("/dev/urandom").and_then(|mut f| io::Read::read_exact(&mut f, &mut bytes)).is_ok() {
+        let mut out = String::with_capacity(35);
+        out.push_str("rt_");
+        for b in bytes {
+            use std::fmt::Write as _;
+            let _ = write!(&mut out, "{b:02x}");
+        }
+        out
+    } else {
+        let seq = FALLBACK_TOOL_ID.fetch_add(1, Ordering::Relaxed);
+        format!("rt_{}_{seq:016x}", std::process::id())
+    }
+}
+
+fn format_hardware_summary(hw: &Hardware) -> Option<String> {
+    if hw.ram.total.0 == 0 && hw.gpus.is_empty() {
+        return None;
+    }
+    let fmt_gib = |b: tasuke_models::Bytes| -> String {
+        let gib = b.as_gib();
+        if gib >= 1.0 {
+            format!("{:.0} GB", gib.round())
+        } else {
+            format!("{gib:.1} GB")
+        }
+    };
+    let ram = (hw.ram.total.0 > 0).then(|| format!("{} RAM", fmt_gib(hw.ram.total)));
+    let discrete: Vec<String> = hw
+        .gpus
+        .iter()
+        .filter(|g| !g.integrated)
+        .map(|g| match g.dedicated_total() {
+            Some(vram) if vram.0 > 0 => format!("{} {}", g.name, fmt_gib(vram)),
+            _ => g.name.clone(),
+        })
+        .collect();
+    if !discrete.is_empty() {
+        let mut parts = vec![discrete.join(", ")];
+        if let Some(r) = ram {
+            parts.push(r);
+        }
+        return Some(parts.join(" · "));
+    }
+    if let Some(unified) = hw.gpus.first() {
+        let mut parts = vec![unified.name.clone()];
+        if let Some(r) = ram {
+            parts.push(r);
+        }
+        return Some(parts.join(" · "));
+    }
+    let mut parts = Vec::new();
+    if let Some(r) = ram {
+        parts.push(r);
+    }
+    if hw.cpu.physical_cores > 0 {
+        parts.push(format!("{} cores", hw.cpu.physical_cores));
+    }
+    (!parts.is_empty()).then(|| parts.join(" · "))
+}
+
 fn start_turn_inner(
     inner: &Arc<Inner>,
     session_id: Option<SessionId>,
     text: String,
     source: TurnSource,
-    overrides: TurnOverrides,
+    mut overrides: TurnOverrides,
     preflight_frame_id: Option<u64>,
+    origin: &Origin,
 ) -> Result<(SessionId, u64), String> {
-    if text.trim().is_empty() {
+    let remote = origin.is_remote();
+    if remote {
+        remote::restrict_overrides(&mut overrides);
+    }
+    if text.trim().is_empty() && overrides.attachments.is_empty() {
         return Err("empty turn text".into());
     }
     if source == TurnSource::Voice && inner.has_active_voice_turn() {
         return Err("Already answering a voice turn — press Silence to cancel first.".into());
     }
-    let session = resolve_session(inner, session_id.clone(), source)?;
+    let mut session = resolve_session(inner, session_id.clone(), source)?;
     let sid = session.id().clone();
     // Guard against concurrent turns from the GUI or another CLI process on the same session.
     match session.try_lock_turn() {
@@ -898,11 +1604,31 @@ fn start_turn_inner(
         }
         Err(_) => {}
     }
+    // When a new or unassigned session is started with an explicit `--project`
+    // override, persist that project onto the session before broadcasting so
+    // `tasuke sessions list` and open GUI windows place it under that project.
+    let assigned_project = if session.project().is_none()
+        && let Some(raw_proj) = overrides.project.as_deref().map(str::trim).filter(|s| !s.is_empty())
+    {
+        session
+            .set_project(Some(raw_proj))
+            .map_err(|e| format!("setting project {raw_proj} on session {sid}: {e}"))?;
+        session.project().map(str::to_owned)
+    } else {
+        None
+    };
     let mut options = inner.resolve_options(source, &overrides);
+    if let Some(pid) = assigned_project.as_deref() {
+        options.project = Some(pid.to_owned());
+    }
     let speak_reply = source == TurnSource::Voice && options.tts_output;
     options.preflight_frame = preflight_frame_id
         .and_then(|id| inner.vision.get(id))
         .or_else(|| inner.vision.latest_if_fresh(DEFAULT_PREFLIGHT_MAX_AGE));
+    if remote {
+        // Last, so nothing above (config, catalog, voice defaults) can undo it.
+        remote::restrict_options(&mut options);
+    }
 
     let turn_id = inner.next_turn_id.fetch_add(1, Ordering::SeqCst) + 1;
     {
@@ -932,6 +1658,7 @@ fn start_turn_inner(
         } else {
             0
         };
+        let prompt_attachments = options.attachments.clone();
         let handle = Agent::start(&session, &text, options);
         let (control, events, join) = handle.split();
         let approval_ctl = control.clone();
@@ -949,10 +1676,17 @@ fn start_turn_inner(
             inner.set_voice_state(VoiceState::Thinking, Some(text.clone()));
         }
         inner.broadcast(DaemonEvent::SessionUpdated { session_id: sid.clone(), running: true });
+        if let Some(pid) = assigned_project {
+            inner.broadcast(DaemonEvent::SessionProjectChanged {
+                session_id: sid.clone(),
+                project_id: Some(pid),
+            });
+        }
         inner.broadcast(DaemonEvent::TurnPrompt {
             session_id: sid.clone(),
             turn_id,
             text: text.clone(),
+            attachments: prompt_attachments,
             at: tasuke_agent::Timestamp::now(),
             source,
         });
@@ -1213,8 +1947,12 @@ fn dispatch_wake_utterance(s: &Arc<Inner>, text: String, frame_id: Option<u64>) 
     }
     // Passive wake-word triggers must NEVER auto-run commands without explicit
     // user approval, so ambient audio (games, videos, calls) cannot trigger mutations.
-    let wake_overrides = TurnOverrides { auto_approve_commands: Some(false), ..TurnOverrides::default() };
-    if let Err(e) = start_turn_inner(s, None, text, TurnSource::Voice, wake_overrides, frame_id) {
+    let wake_overrides = TurnOverrides {
+        auto_approve_commands: Some(false),
+        permission_mode: Some(tasuke_models::PermissionMode::Manual),
+        ..TurnOverrides::default()
+    };
+    if let Err(e) = start_turn_inner(s, None, text, TurnSource::Voice, wake_overrides, frame_id, &Origin::Local) {
         log::warn!("tasuke wake turn failed: {e}");
         s.set_voice_state(VoiceState::Idle, Some(e));
     }
@@ -1338,14 +2076,21 @@ fn voice_start_with_mode(inner: &Arc<Inner>, auto_stop_on_silence: bool) -> Resu
         match reply {
             Ok(cap) => {
                 if let Some(text) = cap.text.filter(|t| !t.trim().is_empty()) {
-                    // Always-listening wake-word turns never auto-approve commands.
+                    // Always-listening wake-word turns never auto-approve or bypass permissions.
                     let overrides = TurnOverrides {
                         auto_approve_commands: is_wake.then_some(false),
+                        permission_mode: is_wake.then_some(tasuke_models::PermissionMode::Manual),
                         ..TurnOverrides::default()
                     };
-                    if let Err(e) =
-                        start_turn_inner(&poll_inner, None, text, TurnSource::Voice, overrides, preflight_id)
-                    {
+                    if let Err(e) = start_turn_inner(
+                        &poll_inner,
+                        None,
+                        text,
+                        TurnSource::Voice,
+                        overrides,
+                        preflight_id,
+                        &Origin::Local,
+                    ) {
                         poll_inner.set_voice_state(VoiceState::Idle, Some(e));
                     }
                 } else {
@@ -1434,7 +2179,15 @@ mod tests {
     use tasuke_agent::{CaptureTarget, CapturedFrame, Event, FinishReason, WindowContext};
 
     fn temp_root(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("tasuke-daemon-{tag}-{}-{}", std::process::id(), rand_suffix()));
+        // Unix domain socket paths are capped at SUN_LEN (~108 bytes on Linux),
+        // so fall back to /tmp when TMPDIR is deeply nested.
+        let base = std::env::temp_dir();
+        let base = if base.as_os_str().len() > 40 && Path::new("/tmp").is_dir() {
+            PathBuf::from("/tmp")
+        } else {
+            base
+        };
+        let dir = base.join(format!("td-{tag}-{}-{}", std::process::id(), rand_suffix()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
@@ -1541,6 +2294,7 @@ mod tests {
             default_options: Some(opts),
             voice: Some(voice),
             enable_voice_monitor: false,
+            remote: None,
         };
         let daemon = DaemonHandle::start(cfg).unwrap();
         let client = daemon.client();
@@ -1695,6 +2449,7 @@ mod tests {
             default_options: None,
             voice: Some(voice),
             enable_voice_monitor: false,
+            remote: None,
         };
         let daemon = DaemonHandle::start(cfg.clone()).unwrap();
         // A second daemon on the same live socket must fail cleanly.
@@ -1724,6 +2479,241 @@ mod tests {
         client.shutdown().unwrap();
         daemon.join();
         assert!(!sock.exists(), "socket should be cleaned up on shutdown");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn remote_machines_run_turns_without_root_or_the_desktop() {
+        let root = temp_root("remote");
+        let (base_url, seen) = spawn_fake_llm(vec![
+            "<tool_call>{\"name\": \"run_command\", \"arguments\": {\"command\": \"grep NoNewPrivs /proc/self/status\", \"purpose\": \"check\"}}</tool_call>".into(),
+            "Checked.".into(),
+        ]);
+        let mut opts = Options::new(base_url, "test-model");
+        opts.data_dir = DataDir::new(root.join("data"));
+        opts.tools.generic.run_as_root = true;
+        let mut voice = VoiceConfig::default();
+        voice.tts.backend = crate::tts::TtsBackend::Disabled;
+        let tailnet = remote::tests::FakeTailnet {
+            own: vec!["100.64.0.1".parse().unwrap()],
+            owner: "me@example.com".into(),
+            peers: vec![(
+                "127.0.0.1".parse().unwrap(),
+                remote::Identity { login: "me@example.com".into(), machine: "tower".into(), tagged: false },
+            )],
+        };
+        let cfg = DaemonConfig {
+            socket: root.join("agent.sock"),
+            paths: Paths::under(&root),
+            data_dir: DataDir::new(root.join("data")),
+            default_options: Some(opts),
+            voice: Some(voice),
+            enable_voice_monitor: false,
+            remote: Some(RemoteListen {
+                settings: RemoteSettings { enabled: true, ..RemoteSettings::default() },
+                tailnet: Arc::new(tailnet),
+                bind: Some(vec!["127.0.0.1:0".parse().unwrap()]),
+                bind_models: None,
+                models_upstream: None,
+            }),
+        };
+        let daemon = DaemonHandle::start(cfg).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while daemon.remote_addrs().is_empty() && std::time::Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let addr = daemon.remote_addrs()[0];
+        let machine = DaemonClient::machine(&addr.to_string()).with_timeout(Duration::from_secs(10));
+
+        assert!(machine.status().unwrap().hostname.is_some());
+        let refused = machine.shutdown().unwrap_err().to_string();
+        assert!(refused.contains("only be done on this machine"), "{refused}");
+        assert!(machine.voice_start().is_err());
+
+        let mut sub = machine.subscribe(None).unwrap();
+        sub.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        let overrides = TurnOverrides {
+            act: Some(true),
+            permission_mode: Some(tasuke_models::PermissionMode::Bypass),
+            desktop_control: Some(true),
+            screen_vision: Some(true),
+            ..TurnOverrides::default()
+        };
+        let (sid, _) = machine.start_turn(None, "check privileges", TurnSource::Chat, overrides, None).unwrap();
+        loop {
+            match sub.next_event().unwrap().expect("stream ended before the turn finished") {
+                DaemonEvent::TurnEvent { session_id, event: Event::TurnFinished { .. }, .. } if session_id == sid => {
+                    break;
+                }
+                _ => {}
+            }
+        }
+
+        let requests = seen.lock().unwrap().clone();
+        assert_eq!(requests.len(), 2, "one call to run the command, one to answer");
+        let offered: Vec<String> = requests[0]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t.pointer("/function/name").and_then(|n| n.as_str()).map(str::to_owned))
+            .collect();
+        assert!(offered.iter().any(|n| n == "run_command"), "{offered:?}");
+        for never in ["run_as_root", "screenshot", "click", "look_at_screen", "read_clipboard"] {
+            assert!(!offered.iter().any(|n| n == never), "{never} offered remotely: {offered:?}");
+        }
+        // Bypass became Auto, so the command ran without a card, and it ran
+        // unable to gain privileges.
+        let followup = requests[1].to_string();
+        assert!(followup.contains("NoNewPrivs:\\t1"), "{followup}");
+
+        drop(sub);
+        daemon.client().shutdown().unwrap();
+        daemon.join();
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn remote_tools_work_without_a_model_and_enforce_approvals_and_peer_isolation() {
+        let root = temp_root("remote-tools");
+        let data_dir = DataDir::new(root.join("data"));
+        let opts = Options::new("", "");
+        let mut voice = VoiceConfig::default();
+        voice.tts.backend = crate::tts::TtsBackend::Disabled;
+        let tailnet = remote::tests::FakeTailnet {
+            own: vec!["100.64.0.1".parse().unwrap()],
+            owner: "me@example.com".into(),
+            peers: vec![(
+                "127.0.0.1".parse().unwrap(),
+                remote::Identity { login: "me@example.com".into(), machine: "tower".into(), tagged: false },
+            )],
+        };
+        let cfg = DaemonConfig {
+            socket: root.join("agent.sock"),
+            paths: Paths::under(&root),
+            data_dir,
+            default_options: Some(opts),
+            voice: Some(voice),
+            enable_voice_monitor: false,
+            remote: Some(RemoteListen {
+                settings: RemoteSettings { enabled: true, ..RemoteSettings::default() },
+                tailnet: Arc::new(tailnet),
+                bind: Some(vec!["127.0.0.1:0".parse().unwrap()]),
+                bind_models: None,
+                models_upstream: None,
+            }),
+        };
+        let daemon = DaemonHandle::start(cfg).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while daemon.remote_addrs().is_empty() && std::time::Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let addr = daemon.remote_addrs()[0];
+        let machine = DaemonClient::machine(&addr.to_string()).with_timeout(Duration::from_secs(10));
+
+        let status = machine.status().unwrap();
+        let caps = status.capabilities.expect("status includes capabilities");
+        assert!(!caps.has_model, "no model configured");
+        assert!(caps.remote_tools, "remote tools supported");
+
+        // 1. Read-only command succeeds in one round trip with PR_SET_NO_NEW_PRIVS.
+        let ro = machine
+            .run_tool(
+                "run_command",
+                serde_json::json!({"command": "grep NoNewPrivs /proc/self/status", "purpose": "check"}),
+                Some(true),
+                None,
+                None,
+            )
+            .unwrap();
+        match ro {
+            RemoteToolResult::Completed { output, .. } => {
+                assert_eq!(output.status, ToolStatus::Done, "{output:?}");
+                assert!(output.text.contains("NoNewPrivs:\t1"), "{}", output.text);
+            }
+            other => panic!("expected Completed, got {other:?}"),
+        }
+
+        // 2. Disallowed tools are rejected.
+        let err = machine
+            .run_tool(
+                "run_as_root",
+                serde_json::json!({"command": "id", "purpose": "escalate"}),
+                Some(true),
+                None,
+                None,
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("not permitted"), "{err}");
+
+        // 3. File write asks for approval with a diff, blocks different callers, and runs once on Allow.
+        let target = root.join("created.txt");
+        let pending = machine
+            .run_tool(
+                "write_file",
+                serde_json::json!({"path": target.to_string_lossy(), "content": "mesh ready\n"}),
+                Some(true),
+                Some(tasuke_models::PermissionMode::Manual),
+                None,
+            )
+            .unwrap();
+        let approval_id = match pending {
+            RemoteToolResult::NeedsApproval { approval_id, call, .. } => {
+                match call {
+                    ToolCall::WriteFile { diff, .. } => assert!(diff.contains("+mesh ready"), "{diff}"),
+                    other => panic!("expected WriteFile, got {other:?}"),
+                }
+                approval_id
+            }
+            other => panic!("expected NeedsApproval, got {other:?}"),
+        };
+        assert!(!target.exists(), "file must not exist before approval");
+
+        // A different origin (local socket vs remote peer) must not steal the pending token.
+        let wrong_caller = daemon.client().approve_tool(&approval_id, Decision::Allow).unwrap_err().to_string();
+        assert!(wrong_caller.contains("different caller"), "{wrong_caller}");
+        assert!(!target.exists(), "file must still not exist after rejected approval");
+
+        let done = machine.approve_tool(&approval_id, Decision::Allow).unwrap();
+        match done {
+            RemoteToolResult::Completed { output, .. } => assert_eq!(output.status, ToolStatus::Done, "{output:?}"),
+            other => panic!("expected Completed, got {other:?}"),
+        }
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "mesh ready\n");
+
+        // Single-use token cannot be replayed.
+        let replay = machine.approve_tool(&approval_id, Decision::Allow).unwrap_err().to_string();
+        assert!(replay.contains("no pending tool approval"), "{replay}");
+
+        // 4. Denying an approval returns Denied without touching disk.
+        let blocked = root.join("denied.txt");
+        let pending_deny = machine
+            .run_tool(
+                "write_file",
+                serde_json::json!({"path": blocked.to_string_lossy(), "content": "nope\n"}),
+                Some(true),
+                Some(tasuke_models::PermissionMode::Manual),
+                None,
+            )
+            .unwrap();
+        let deny_id = match pending_deny {
+            RemoteToolResult::NeedsApproval { approval_id, .. } => approval_id,
+            other => panic!("expected NeedsApproval, got {other:?}"),
+        };
+        let denied = machine
+            .approve_tool(&deny_id, Decision::Deny { note: Some("wrong path".into()) })
+            .unwrap();
+        match denied {
+            RemoteToolResult::Completed { output, .. } => {
+                assert_eq!(output.status, ToolStatus::Denied, "{output:?}");
+                assert!(output.text.contains("wrong path"), "{}", output.text);
+            }
+            other => panic!("expected Completed(Denied), got {other:?}"),
+        }
+        assert!(!blocked.exists());
+
+        daemon.client().shutdown().unwrap();
+        daemon.join();
         let _ = fs::remove_dir_all(root);
     }
 
@@ -1798,6 +2788,7 @@ mod tests {
             default_options: Some(opts),
             voice: Some(voice),
             enable_voice_monitor: false,
+            remote: None,
         };
         let daemon = DaemonHandle::start(cfg).unwrap();
         let client = daemon.client();
@@ -1852,6 +2843,7 @@ mod tests {
             default_options: None,
             voice: Some(initial.clone()),
             enable_voice_monitor: false,
+            remote: None,
         };
         let daemon = DaemonHandle::start(cfg).unwrap();
         let client = daemon.client();
@@ -1894,6 +2886,7 @@ mod tests {
             default_options: None,
             voice: Some(voice),
             enable_voice_monitor: false,
+            remote: None,
         };
         let daemon = DaemonHandle::start(cfg).unwrap();
         let client = daemon.client();
@@ -2002,6 +2995,7 @@ mod tests {
             default_options: None,
             voice: Some(voice),
             enable_voice_monitor: false,
+            remote: None,
         };
         let daemon = DaemonHandle::start(cfg).unwrap();
         let client = daemon.client();
@@ -2037,6 +3031,7 @@ mod tests {
             default_options: None,
             voice: Some(voice),
             enable_voice_monitor: false,
+            remote: None,
         };
         let daemon = DaemonHandle::start(cfg).unwrap();
         let client = daemon.client();
@@ -2184,6 +3179,7 @@ mod tests {
             default_options: Some(opts),
             voice: Some(voice),
             enable_voice_monitor: false,
+            remote: None,
         };
         let daemon = DaemonHandle::start(cfg).unwrap();
         let client = daemon.client();
@@ -2364,6 +3360,7 @@ mod tests {
             default_options: Some(opts),
             voice: Some(voice),
             enable_voice_monitor: false,
+            remote: None,
         };
         let daemon = DaemonHandle::start(cfg).unwrap();
         let client = daemon.client();
@@ -2513,6 +3510,7 @@ mod tests {
             default_options: Some(opts),
             voice: Some(voice.clone()),
             enable_voice_monitor: false,
+            remote: None,
         };
         let daemon = DaemonHandle::start(cfg).unwrap();
         let client = daemon.client();
@@ -2597,6 +3595,396 @@ mod tests {
         koe_done.store(true, Ordering::SeqCst);
         let _ = koe_thread.join();
         daemon.stop();
+        daemon.join();
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn get_usage_and_get_limits_round_trip_over_socket() {
+        let root = std::env::temp_dir().join(format!("tasuke-daemon-usage-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let socket = root.join("agent.sock");
+        let data_dir = DataDir::new(root.join("data"));
+        fs::create_dir_all(data_dir.path()).unwrap();
+
+        let snap = tasuke_models::RateLimitSnapshot {
+            provider: tasuke_models::CloudProvider::Google,
+            auth_kind: tasuke_models::LimitAuthKind::Acp,
+            account_key: "antigravity".into(),
+            account_label: Some("Antigravity".into()),
+            source: Some("Antigravity CLI".into()),
+            plan: None,
+            note: None,
+            windows: vec![tasuke_models::RateLimitWindow {
+                id: "gemini-5h".into(),
+                label: "Gemini · 5-hour".into(),
+                utilization: 0.25,
+                remaining: None,
+                limit: None,
+                resets_at: Some(tasuke_models::limits::now_unix() + 3600),
+                status: tasuke_models::LimitStatus::Allowed,
+                is_using_overage: false,
+                detail: None,
+            }],
+            observed_at: tasuke_models::limits::now_unix(),
+        };
+        tasuke_models::RateLimitStore::record(&data_dir.path().join("limits.json"), snap.clone()).unwrap();
+
+        let mut cfg = DaemonConfig::user();
+        cfg.socket = socket.clone();
+        cfg.data_dir = data_dir;
+        cfg.voice = None;
+        cfg.enable_voice_monitor = false;
+        cfg.remote = None;
+
+        let daemon = DaemonHandle::start(cfg).unwrap();
+        let client = daemon.client();
+
+        let report = client.get_usage(tasuke_models::UsageRange::Days7).unwrap();
+        assert_eq!(report.range, tasuke_models::UsageRange::Days7);
+        assert_eq!(report.totals.turns, 0);
+
+        let (store, outcomes) = client.get_limits(false).unwrap();
+        assert!(outcomes.is_empty());
+        assert_eq!(store.snapshots, vec![snap]);
+
+        daemon.stop();
+        daemon.join();
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn shared_models_proxy_routes_agent_turn_across_fleet_bridge_and_blocks_transitive_hop() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let root = temp_root("shared-models");
+        let paths = Paths::under(&root);
+        fs::create_dir_all(paths.api_key_file().parent().unwrap()).unwrap();
+        fs::write(paths.api_key_file(), "peer-local-secret-99\n").unwrap();
+
+        // Mock loopback llama-server router verifying bearer token injection.
+        let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
+        let upstream_addr = upstream.local_addr().unwrap();
+        let seen_auth = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
+        let seen_auth_bg = seen_auth.clone();
+        thread::spawn(move || {
+            for mut sock in upstream.incoming().flatten() {
+                let mut reader = BufReader::new(sock.try_clone().unwrap());
+                let mut req_line = String::new();
+                if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+                    continue;
+                }
+                let mut auth = None;
+                let mut len = 0usize;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                    if let Some((k, v)) = line.split_once(':') {
+                        match k.trim().to_ascii_lowercase().as_str() {
+                            "authorization" => auth = Some(v.trim().to_owned()),
+                            "content-length" => len = v.trim().parse().unwrap_or(0),
+                            _ => {}
+                        }
+                    }
+                }
+                let mut body = vec![0u8; len];
+                if len > 0 {
+                    let _ = reader.read_exact(&mut body);
+                }
+                seen_auth_bg.lock().unwrap().push(auth);
+                let target = req_line.split_whitespace().take(2).collect::<Vec<_>>().join(" ");
+                let resp = if target == "GET /models" {
+                    let json = r#"{"data":[{"id":"gemma-4-31b","status":{"value":"loaded","failed":false}}]}"#;
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json}",
+                        json.len()
+                    )
+                } else if target.starts_with("GET /props") {
+                    let json = r#"{"default_generation_settings":{"n_ctx":32768}}"#;
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json}",
+                        json.len()
+                    )
+                } else {
+                    let sse = concat!(
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"Hello from 5090!\"},\"finish_reason\":null}]}\n\n",
+                        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                        "data: [DONE]\n\n",
+                    );
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
+                        sse.len()
+                    )
+                };
+                let _ = sock.write_all(resp.as_bytes());
+                let _ = sock.flush();
+            }
+        });
+
+        let tailnet = remote::tests::FakeTailnet {
+            own: vec!["100.64.0.1".parse().unwrap()],
+            owner: "me@example.com".into(),
+            peers: vec![(
+                "127.0.0.1".parse().unwrap(),
+                remote::Identity { login: "me@example.com".into(), machine: "laptop".into(), tagged: false },
+            )],
+        };
+        let mut voice = VoiceConfig::default();
+        voice.tts.backend = crate::tts::TtsBackend::Disabled;
+        let cfg = DaemonConfig {
+            socket: root.join("agent.sock"),
+            paths: paths.clone(),
+            data_dir: DataDir::new(root.join("data")),
+            default_options: None,
+            voice: Some(voice),
+            enable_voice_monitor: false,
+            remote: Some(RemoteListen {
+                settings: RemoteSettings { enabled: true, share_models: true, ..RemoteSettings::default() },
+                tailnet: Arc::new(tailnet),
+                bind: Some(vec!["127.0.0.1:0".parse().unwrap()]),
+                bind_models: Some(vec!["127.0.0.1:0".parse().unwrap()]),
+                models_upstream: Some(upstream_addr),
+            }),
+        };
+        let daemon = DaemonHandle::start(cfg).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while (daemon.remote_addrs().is_empty() || daemon.model_proxy_addrs().is_empty()) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let remote_addr = daemon.remote_addrs()[0];
+        let proxy_port = daemon.model_proxy_addrs()[0].port();
+
+        let status = DaemonClient::machine(&remote_addr.to_string()).status().unwrap();
+        let caps = status.capabilities.unwrap();
+        assert_eq!(caps.shared_models_port, Some(proxy_port));
+        assert_eq!(caps.shared_models.len(), 1);
+        assert_eq!(caps.shared_models[0].id, "gemma-4-31b");
+        assert!(caps.shared_models[0].loaded);
+
+        let mut client_cfg = ModelsConfig::default();
+        client_cfg.other.insert(
+            "remote".into(),
+            toml::Value::Table(
+                [(
+                    "machines".into(),
+                    toml::Value::Table(
+                        [("sekka-5090".into(), toml::Value::String(remote_addr.to_string()))].into_iter().collect(),
+                    ),
+                )]
+                .into_iter()
+                .collect(),
+            ),
+        );
+        let client_paths = Paths::under(&root.join("client"));
+        fs::create_dir_all(&client_paths.config_dir).unwrap();
+        client_cfg.save(&client_paths).unwrap();
+
+        let fleet = Arc::new(crate::fleet::DaemonFleetBridge::from_paths(&client_paths));
+        let mut opts = Options::new("http://127.0.0.1:1/v1", "gemma-4-31b");
+        opts.data_dir = DataDir::new(root.join("client-data"));
+        opts.use_peer_model("sekka-5090", "gemma-4-31b");
+        opts.fleet = Some(fleet);
+        opts.act = false;
+
+        let session = Session::create(&opts.data_dir).unwrap();
+        let handle = Agent::start(&session, "say hi", opts);
+        let mut text = String::new();
+        let mut finished = false;
+        let mut started_host = None;
+        for ev in handle.events() {
+            match ev {
+                Event::TurnStarted { host, .. } => started_host = host,
+                Event::TextDelta { text: d } => text.push_str(&d),
+                Event::TurnFinished { .. } => {
+                    finished = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert!(finished);
+        assert_eq!(started_host.as_deref(), Some("sekka-5090"));
+        assert!(text.contains("Hello from 5090!"), "{text}");
+
+        // Every upstream request received the host's injected local token.
+        let auths = seen_auth.lock().unwrap();
+        assert!(!auths.is_empty());
+        assert!(auths.iter().all(|a| a.as_deref() == Some("Bearer peer-local-secret-99")), "{auths:?}");
+
+        // Non-transitivity guard clears model_host and fleet on remote turns.
+        let mut ov = TurnOverrides { model_host: Some("peer-c".into()), ..TurnOverrides::default() };
+        remote::restrict_overrides(&mut ov);
+        assert!(ov.model_host.is_none());
+        let mut ro = Options::new("http://127.0.0.1:8737/v1", "gemma-4-31b");
+        ro.model_host = Some("peer-c".into());
+        remote::restrict_options(&mut ro);
+        assert!(ro.model_host.is_none());
+        assert!(ro.fleet.is_none());
+
+        daemon.stop();
+        daemon.join();
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn thin_client_overrides_and_status_flag_work_over_cloud_config() {
+        let root = std::env::temp_dir().join(format!("tasuke-daemon-thin-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let paths = Paths::under(&root);
+        fs::create_dir_all(&paths.config_dir).unwrap();
+        let data_dir = DataDir::new(root.join("data"));
+        let socket = root.join("d.sock");
+
+        let mut base = Options::new("http://127.0.0.1:8737/v1", "gemini-4-neon-high");
+        base.use_cloud(tasuke_models::CloudProvider::Google, "gemini-4-neon-high");
+        let daemon = DaemonHandle::start(DaemonConfig {
+            socket: socket.clone(),
+            paths: paths.clone(),
+            data_dir: data_dir.clone(),
+            default_options: Some(base),
+            voice: Some(VoiceConfig::default()),
+            enable_voice_monitor: false,
+            remote: None,
+        })
+        .unwrap();
+
+        let status = DaemonClient::new(&socket).status().unwrap();
+        assert!(status.thin_client_turns);
+
+        let att = tasuke_agent::Attachment {
+            path: root.join("pic.png"),
+            name: "pic.png".into(),
+            mime: "image/png".into(),
+            bytes: 10,
+        };
+        let ov = TurnOverrides {
+            model: Some("gemma-4-12b".into()),
+            model_host: Some("sekka-5090".into()),
+            thinking_effort: Some(tasuke_models::ThinkingEffort::Low),
+            attachments: vec![att.clone()],
+            ..TurnOverrides::default()
+        };
+        let resolved = daemon.inner.resolve_options(TurnSource::Chat, &ov);
+        assert_eq!(resolved.model, "gemma-4-12b");
+        assert_eq!(resolved.model_host.as_deref(), Some("sekka-5090"));
+        assert!(resolved.provider.is_none());
+        assert_eq!(resolved.thinking_effort, Some(tasuke_models::ThinkingEffort::Low));
+        assert_eq!(resolved.attachments, vec![att]);
+
+        let mut remote_ov = ov.clone();
+        remote::restrict_overrides(&mut remote_ov);
+        assert!(remote_ov.model_host.is_none());
+        assert!(remote_ov.attachments.is_empty());
+
+        let cloud_ov = TurnOverrides {
+            provider: Some(tasuke_models::CloudProvider::Anthropic),
+            model: Some("claude-sonnet-5".into()),
+            model_host: Some("sekka-5090".into()),
+            ..TurnOverrides::default()
+        };
+        let resolved_cloud = daemon.inner.resolve_options(TurnSource::Chat, &cloud_ov);
+        assert_eq!(resolved_cloud.provider, Some(tasuke_models::CloudProvider::Anthropic));
+        assert_eq!(resolved_cloud.model, "claude-sonnet-5");
+        assert!(resolved_cloud.model_host.is_none());
+
+        assert!(remote::permitted(&Request::SetTurnMode {
+            session_id: SessionId::parse("s1").unwrap(),
+            act: true,
+            permission_mode: tasuke_models::PermissionMode::Auto,
+        })
+        .is_ok());
+
+        daemon.stop();
+        daemon.join();
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn daemon_serves_get_telemetry_over_socket() {
+        let root = std::env::temp_dir().join(format!("tasuke-daemon-telemetry-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let paths = Paths::under(&root);
+        fs::create_dir_all(&paths.config_dir).unwrap();
+        let data_dir = DataDir::new(root.join("data"));
+        let socket = root.join("d.sock");
+
+        let daemon = DaemonHandle::start(DaemonConfig {
+            socket: socket.clone(),
+            paths: paths.clone(),
+            data_dir: data_dir.clone(),
+            default_options: None,
+            voice: Some(VoiceConfig::default()),
+            enable_voice_monitor: false,
+            remote: None,
+        })
+        .unwrap();
+
+        let snap = DaemonClient::new(&socket).get_telemetry(false).unwrap();
+        assert!(snap.collected_at_ms > 0);
+        assert!(snap.cpu.threads > 0);
+        assert!(snap.memory.is_some());
+        assert!(snap.uptime_secs.is_some());
+
+        daemon.stop();
+        daemon.join();
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn starting_a_new_turn_with_project_override_persists_project_and_broadcasts_it() {
+        let root = temp_root("start-turn-project");
+        let (base_url, _seen) = spawn_fake_llm(vec!["Done.".into()]);
+        let data_dir = DataDir::new(root.join("data"));
+        let mut opts = Options::new(base_url, "test-model");
+        opts.data_dir = data_dir.clone();
+        let mut voice = VoiceConfig::default();
+        voice.tts.backend = crate::tts::TtsBackend::Disabled;
+        let daemon = DaemonHandle::start(DaemonConfig {
+            socket: root.join("agent.sock"),
+            paths: Paths::under(&root),
+            data_dir: data_dir.clone(),
+            default_options: Some(opts),
+            voice: Some(voice),
+            enable_voice_monitor: false,
+            remote: None,
+        })
+        .unwrap();
+
+        let client = daemon.client();
+        let mut sub = client.subscribe(None).unwrap();
+        sub.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+
+        let overrides = TurnOverrides { project: Some("Tasuke".into()), ..TurnOverrides::default() };
+        let (sid, _) = client.start_turn(None, "check project", TurnSource::Chat, overrides, None).unwrap();
+
+        let mut saw_project_event = false;
+        let mut loaded_project_at_update = None;
+        loop {
+            match sub.next_event().unwrap().unwrap() {
+                DaemonEvent::SessionUpdated { session_id, running: true } if session_id == sid => {
+                    loaded_project_at_update = Session::load(&data_dir, &sid).ok().and_then(|s| s.project().map(str::to_owned));
+                }
+                DaemonEvent::SessionProjectChanged { session_id, project_id } if session_id == sid => {
+                    assert_eq!(project_id.as_deref(), Some("tasuke"));
+                    saw_project_event = true;
+                }
+                DaemonEvent::TurnEvent { session_id, event: Event::TurnFinished { .. }, .. } if session_id == sid => {
+                    break;
+                }
+                _ => {}
+            }
+        }
+
+        let loaded = Session::load(&data_dir, &sid).unwrap();
+        assert_eq!(loaded.project(), Some("tasuke"), "session on disk must persist normalized project");
+        assert_eq!(loaded_project_at_update.as_deref(), Some("tasuke"), "project must be on disk before SessionUpdated");
+        assert!(saw_project_event, "daemon must broadcast SessionProjectChanged when assigning project");
+
+        client.shutdown().unwrap();
         daemon.join();
         let _ = fs::remove_dir_all(root);
     }

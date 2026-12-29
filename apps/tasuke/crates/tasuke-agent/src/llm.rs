@@ -23,6 +23,15 @@ pub(crate) enum Delta {
     Reasoning(String),
     Text(String),
     Notice(String),
+    /// Live usage snapshot for the in-flight request (e.g. Anthropic `message_start` / `message_delta`).
+    Usage {
+        prompt_tokens: Tokens,
+        cached_tokens: Tokens,
+        cache_write_tokens: Tokens,
+        completion_tokens: Tokens,
+    },
+    /// Passively observed rate-limit windows from HTTP response headers.
+    RateLimit(Vec<tasuke_models::RateLimitWindow>),
 }
 
 /// A whole reply.
@@ -35,6 +44,7 @@ pub(crate) struct Reply {
     pub prompt_tokens: Tokens,
     pub completion_tokens: Tokens,
     pub cached_tokens: Tokens,
+    pub cache_write_tokens: Tokens,
     pub decode_tps: Option<f32>,
     pub elapsed: Duration,
     /// Prompt tokens a second (llama.cpp reports it).
@@ -56,6 +66,8 @@ pub(crate) enum LlmError {
     ToolCallParse(String),
     /// The prompt is longer than the context.
     ContextFull(String),
+    /// A request rejected before streaming, naming one of its built-ins.
+    UnsupportedTool(&'static tasuke_models::ToolSpec),
     Http {
         status: u16,
         body: String,
@@ -78,6 +90,7 @@ impl LlmError {
 impl std::fmt::Display for LlmError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            LlmError::UnsupportedTool(tool) => write!(f, "{} is unavailable for this model", tool.label),
             LlmError::Cancelled => write!(f, "cancelled"),
             LlmError::Unreachable(e) => write!(f, "the model server can't be reached: {e}"),
             LlmError::ToolCallParse(e) => write!(f, "the server couldn't parse the model's tool call: {e}"),
@@ -189,6 +202,7 @@ impl Client {
                 self.desktop_active,
                 self.act,
             ),
+            Wire::Acp => unreachable!("ACP turns are handled by crate::acp, never the HTTP LLM client"),
         }
     }
 
@@ -197,6 +211,7 @@ impl Client {
             Wire::Chat => "chat/completions",
             Wire::Anthropic => "messages",
             Wire::Responses => "responses",
+            Wire::Acp => unreachable!("ACP turns do not use HTTP endpoints"),
         };
         format!("{}/{path}", self.base_url)
     }
@@ -205,11 +220,16 @@ impl Client {
     fn headers(&self) -> Vec<(String, String)> {
         let Some(k) = &self.api_key else { return Vec::new() };
         match self.wire {
-            Wire::Chat | Wire::Responses => vec![("Authorization".into(), format!("Bearer {k}"))],
+            Wire::Chat => vec![("Authorization".into(), format!("Bearer {k}"))],
+            Wire::Responses => vec![
+                ("Authorization".into(), format!("Bearer {k}")),
+                ("User-Agent".into(), tasuke_models::cloud::USER_AGENT.into()),
+            ],
             Wire::Anthropic => {
                 let mut h = vec![
                     ("x-api-key".into(), k.clone()),
                     ("anthropic-version".into(), tasuke_models::cloud::ANTHROPIC_VERSION.into()),
+                    ("User-Agent".into(), tasuke_models::cloud::USER_AGENT.into()),
                 ];
                 if let Some(beta) = crate::anthropic::betas_with_tools(
                     &self.model,
@@ -221,6 +241,7 @@ impl Client {
                 }
                 h
             }
+            Wire::Acp => Vec::new(),
         }
     }
 
@@ -362,6 +383,17 @@ impl Client {
                 return Err(Attempt::Fatal(LlmError::Cancelled));
             }
             match rx.recv_timeout(Duration::from_millis(100)) {
+                Ok(Chunk::Headers { status, headers }) => {
+                    let now = tasuke_models::limits::now_unix();
+                    let windows = match self.wire {
+                        Wire::Anthropic => tasuke_models::limits::parse_anthropic_headers(&headers, status, now),
+                        Wire::Responses => tasuke_models::limits::parse_openai_headers(&headers, status, now),
+                        Wire::Chat | Wire::Acp => Vec::new(),
+                    };
+                    if !windows.is_empty() {
+                        on_delta(Delta::RateLimit(windows));
+                    }
+                }
                 Ok(Chunk::Data(data)) => {
                     let v: Value = match serde_json::from_str(&data) {
                         Ok(v) => v,
@@ -379,7 +411,15 @@ impl Client {
                     }
                 }
                 Ok(Chunk::StreamError(text)) => return Err(classify_error(500, &text, self.wire.is_cloud())),
-                Ok(Chunk::Status(status, text)) => return Err(classify_error(status, &text, self.wire.is_cloud())),
+                Ok(Chunk::Status(status, text)) => {
+                    if status == 400
+                        && self.wire == Wire::Responses
+                        && let Some(tool) = crate::responses::unsupported_tool(body, &error_message(&text))
+                    {
+                        return Err(Attempt::Fatal(LlmError::UnsupportedTool(tool)));
+                    }
+                    return Err(classify_error(status, &text, self.wire.is_cloud()));
+                }
                 Ok(Chunk::Connect(e)) => return Err(Attempt::Connect(e)),
                 Ok(Chunk::Broken(e)) => {
                     return Err(Attempt::Fatal(LlmError::Stream(e)));
@@ -480,6 +520,7 @@ fn classify_error(status: u16, text: &str, cloud: bool) -> Attempt {
 }
 
 enum Chunk {
+    Headers { status: u16, headers: Vec<(String, String)> },
     Data(String),
     /// An `error:` line in the stream (llama-server's way of failing mid-stream).
     StreamError(String),
@@ -515,6 +556,21 @@ fn stream_request(
         }
     };
     let status = resp.status().as_u16();
+    let rl_headers: Vec<(String, String)> = resp
+        .headers()
+        .iter()
+        .filter_map(|(name, value)| {
+            let k = name.as_str();
+            if tasuke_models::limits::is_rate_limit_header(k) {
+                value.to_str().ok().map(|v| (k.to_owned(), v.to_owned()))
+            } else {
+                None
+            }
+        })
+        .collect();
+    if !rl_headers.is_empty() {
+        let _ = tx.send(Chunk::Headers { status, headers: rl_headers });
+    }
     if status != 200 {
         let mut text = String::new();
         let _ = resp.into_body().into_reader().take(64 * 1024).read_to_string(&mut text);
@@ -639,6 +695,7 @@ impl Accumulator {
             }
             Wire::Anthropic => crate::anthropic::feed(self, v)?,
             Wire::Responses => crate::responses::feed(self, v)?,
+            Wire::Acp => Vec::new(),
         };
         if !out.is_empty() {
             let now = Instant::now();
@@ -820,8 +877,12 @@ fn wire_message(m: &Message, keep_reasoning: bool) -> Value {
                             let mime = crate::vision::media_type_for(&bytes, path);
                             json!({"type": "image_url", "image_url": {"url": format!("data:{mime};base64,{}", base64(&bytes))}})
                         }
-                        Err(_) => json!({"type": "text", "text": "[a screenshot that is no longer on disk]"}),
+                        Err(_) => json!({"type": "text", "text": "[an attached image that is no longer on disk]"}),
                     },
+                    Part::File { path, name, mime } => {
+                        let text = crate::chat::format_file_part_text(path, name, mime, crate::chat::INLINE_TEXT_LIMIT);
+                        json!({"type": "text", "text": text})
+                    }
                 })
                 .collect(),
         ),

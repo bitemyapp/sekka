@@ -7,10 +7,15 @@
 pub mod agent;
 pub mod app;
 pub mod approval;
+pub mod attachments;
+mod build_info;
 pub mod compare;
 pub mod diff;
 pub mod fixture;
 pub mod fold;
+pub mod git;
+pub mod issues;
+mod links;
 #[cfg(feature = "live")]
 pub mod hud;
 #[cfg(feature = "live")]

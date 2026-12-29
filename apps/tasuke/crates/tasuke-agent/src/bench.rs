@@ -49,6 +49,12 @@ impl Speed {
 /// Measure the model `options` names. `step` hears what's happening. A cloud
 /// model needs its key resolved first ([`Options::resolve_key`]).
 pub fn measure(options: &Options, cancel: &AtomicBool, step: &mut dyn FnMut(&str)) -> Result<Speed, String> {
+    if let crate::harness::HarnessKind::Wrapper(spec) = crate::harness::HarnessKind::for_options(options) {
+        return Err(format!(
+            "Speed measurement isn't available for wrapped CLI agents ({} manages its own streaming session).",
+            spec.display_name
+        ));
+    }
     if let Some(p) = options.provider
         && options.api_key.is_none()
     {

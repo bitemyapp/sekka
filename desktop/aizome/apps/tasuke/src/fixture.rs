@@ -140,6 +140,7 @@ pub fn timing(key: &str, catalog: &Catalog, hw: &Hardware) -> Option<Measured> {
         return Some(match r.provider {
             CloudProvider::Anthropic => made(74.3, 1180, None, 331, "Anthropic".into()),
             CloudProvider::OpenAi => made(96.1, 2240, None, 402, "OpenAI".into()),
+            CloudProvider::Google => made(85.0, 950, None, 350, "Google".into()),
         });
     }
     let entry = catalog.get(&ModelId::new(key))?;
@@ -153,6 +154,7 @@ pub fn account_models(p: CloudProvider) -> Vec<String> {
     let names: &[&str] = match p {
         CloudProvider::Anthropic => &["Claude Fable 5.1", "Claude Opus 5.5", "Claude Sonnet 5.5", "Claude Haiku 5.5"],
         CloudProvider::OpenAi => &["GPT-6 Astra", "GPT-6.1 Terra", "GPT-6 Luna"],
+        CloudProvider::Google => &["Antigravity Default"],
     };
     names.iter().map(|n| (*n).to_owned()).collect()
 }
@@ -567,7 +569,15 @@ pub fn server_down() -> Script {
                 retryable: true,
             },
         )
-        .event(20, Event::TurnFinished { reason: FinishReason::Failed, usage: Usage::default(), decode_tps: None })
+        .event(
+            20,
+            Event::TurnFinished {
+                reason: FinishReason::Failed,
+                usage: Usage::default(),
+                decode_tps: None,
+                resolved_model: None,
+            },
+        )
         .build()
 }
 
@@ -603,11 +613,304 @@ pub fn unscripted() -> Script {
         .build()
 }
 
+/// Inspect systemd journal usage on `sekka-5090` and ask to vacuum old logs.
+pub fn remote_cleanup() -> Script {
+    Builder::new()
+        .start()
+        .think("Check disk space and journal size on sekka-5090 first, then ask before cleaning anything.")
+        .look("r1", "run_command", json!({"command": "df -h / /nix", "purpose": "Check disk usage on sekka-5090"}), DF, Some(0), 70)
+        .look(
+            "r2",
+            "run_command",
+            json!({"command": "journalctl --disk-usage", "purpose": "See how much space old journal logs use"}),
+            "Archived and active journals take up 4.6G in the file system.",
+            Some(0),
+            90,
+        )
+        .say("Journals on **sekka-5090** are using **4.6 GB**. Vacuuming logs older than 14 days keeps recent diagnostics while freeing about 4.1 GB.")
+        .ask(
+            "r3",
+            "run_command",
+            json!({
+                "command": "journalctl --vacuum-time=14d",
+                "purpose": "Remove systemd journal logs older than 14 days on sekka-5090"
+            }),
+            Approval::Ask { reason: "journalctl --vacuum-time deletes archived system logs".into() },
+        )
+        .runs("r3", "Vacuuming done, freed 4.1G of archived journals.", Some(0), 1200)
+        .say("Done on **sekka-5090**: **4.1 GB freed**.")
+        .finish(72.0)
+        .otherwise("r3")
+        .say("Left journal logs untouched on **sekka-5090**.")
+        .finish(72.0)
+        .then()
+        .build()
+}
+
+/// Pre-seeded rolling telemetry history curves for the `machines` fixture.
+pub fn machines_history() -> std::collections::HashMap<String, crate::app::MachineHistory> {
+    use std::collections::{HashMap, VecDeque};
+    let mut map = HashMap::new();
+    map.insert(
+        "__local__".into(),
+        crate::app::MachineHistory {
+            cpu: VecDeque::from([12, 15, 22, 19, 28, 35, 31, 24, 17, 14, 19, 23, 21, 16, 15, 19, 20, 18]),
+            ram: VecDeque::from([34, 34, 35, 35, 36, 36, 37, 37, 37, 38, 38, 37, 37, 38, 38, 38, 38, 38]),
+            gpu: VecDeque::new(),
+        },
+    );
+    map.insert(
+        "sekka-5090".into(),
+        crate::app::MachineHistory {
+            cpu: VecDeque::from([18, 22, 26, 41, 52, 48, 39, 44, 58, 63, 55, 47, 38, 32, 36, 40, 37, 34]),
+            ram: VecDeque::from([38, 39, 40, 41, 42, 42, 43, 43, 44, 44, 44, 43, 43, 44, 44, 44, 44, 44]),
+            gpu: VecDeque::from([12, 18, 24, 52, 68, 72, 74, 75, 75, 75, 74, 75, 75, 75, 75, 75, 75, 75]),
+        },
+    );
+    map
+}
+
+/// Sample live telemetry and hardware life for the local laptop in the `machines` fixture.
+pub fn local_telemetry() -> tasuke_models::MachineTelemetry {
+    use tasuke_models::{
+        BatteryHealth, CpuTelemetry, DiskSpace, DriveHealth, DriveKind, HealthStatus, MachineTelemetry, MemoryTelemetry,
+    };
+    MachineTelemetry {
+        collected_at_ms: CLOCK.now as u64,
+        uptime_secs: Some(3 * 86_400 + 8 * 3_600),
+        load_avg: Some([1.15, 0.92, 0.84]),
+        cpu: CpuTelemetry {
+            usage_percent: Some(18.0),
+            threads: 16,
+            temp_celsius: Some(46.0),
+            model: Some("Intel Core Ultra 7 268V".into()),
+        },
+        memory: Some(MemoryTelemetry {
+            total_bytes: 32 * (1 << 30),
+            used_bytes: 12 * (1 << 30),
+            available_bytes: 20 * (1 << 30),
+            swap_total_bytes: 16 * (1 << 30),
+            swap_used_bytes: 0,
+        }),
+        gpus: Vec::new(),
+        disks: vec![DiskSpace {
+            mount: "/".into(),
+            device: "/dev/nvme0n1p2".into(),
+            fstype: "ext4".into(),
+            total_bytes: 1_000_000_000_000,
+            used_bytes: 412_000_000_000,
+            available_bytes: 541_000_000_000,
+        }],
+        drives: vec![DriveHealth {
+            model: "SLEG 900 1TB".into(),
+            device: Some("nvme0n1".into()),
+            kind: DriveKind::Nvme,
+            size_bytes: 1_024_209_543_168,
+            status: HealthStatus::Healthy,
+            life_used_percent: Some(1),
+            available_spare_percent: Some(100),
+            data_written_bytes: Some(4_487_165_440_000),
+            data_read_bytes: Some(3_196_819_968_000),
+            power_on_hours: Some(265),
+            power_cycles: Some(1871),
+            unsafe_shutdowns: Some(10),
+            bad_sectors: None,
+            media_errors: Some(0),
+            temp_celsius: Some(45.0),
+            selftest_status: Some("success".into()),
+            warnings: Vec::new(),
+        }],
+        battery: Some(BatteryHealth {
+            name: "BAT1".into(),
+            model: Some("ATC FRANEDA".into()),
+            charge_percent: Some(92),
+            status: "Discharging".into(),
+            health_percent: Some(98.0),
+            cycle_count: Some(24),
+            power_watts: Some(8.4),
+        }),
+    }
+}
+
+/// Sample peer machines shown in the `machines` fixture.
+pub fn remote_machines() -> Vec<crate::app::MachineEntry> {
+    use crate::app::{MachineEntry, RemoteSessionItem};
+    use tasuke_models::{
+        CpuTelemetry, DiskSpace, DriveHealth, DriveKind, GpuTelemetry, HealthStatus, MachineTelemetry, MemoryTelemetry,
+    };
+    let n = CLOCK.now;
+    vec![
+        MachineEntry {
+            name: "sekka-5090".into(),
+            dns_name: Some("sekka-5090.tailnet.ts.net".into()),
+            address: "100.85.67.110:8739".into(),
+            online: true,
+            reachable: true,
+            configured: false,
+            hostname: Some("sekka-5090".into()),
+            model: Some("gemma-4-31b".into()),
+            provider: None,
+            has_model: true,
+            remote_tools: true,
+            hardware: Some("NVIDIA GeForce RTX 5090 32 GB · 64 GB RAM".into()),
+            projects: vec!["sekka".into(), "infra".into()],
+            active_turns: 1,
+            error: None,
+            sessions: vec![
+                RemoteSessionItem {
+                    id: "rem-s2".into(),
+                    title: "Clean up journal logs on 5090".into(),
+                    project: Some("infra".into()),
+                    created: n - 45_000,
+                    updated: n - 20_000,
+                    running: true,
+                },
+                RemoteSessionItem {
+                    id: "rem-s1".into(),
+                    title: "Is my graphics card running hot?".into(),
+                    project: Some("sekka".into()),
+                    created: n - 2 * HOUR,
+                    updated: n - 2 * HOUR + 12_000,
+                    running: false,
+                },
+            ],
+            subscribed: true,
+            shared_models_port: None,
+            shared_models: Vec::new(),
+            telemetry: Some(MachineTelemetry {
+                collected_at_ms: n as u64,
+                uptime_secs: Some(14 * 86_400 + 5 * 3_600),
+                load_avg: Some([2.35, 1.98, 1.60]),
+                cpu: CpuTelemetry {
+                    usage_percent: Some(34.0),
+                    threads: 32,
+                    temp_celsius: Some(58.0),
+                    model: Some("AMD Ryzen 9 9950X".into()),
+                },
+                memory: Some(MemoryTelemetry {
+                    total_bytes: 64 * (1 << 30),
+                    used_bytes: 28 * (1 << 30),
+                    available_bytes: 36 * (1 << 30),
+                    swap_total_bytes: 32 * (1 << 30),
+                    swap_used_bytes: 0,
+                }),
+                gpus: vec![GpuTelemetry {
+                    name: "GeForce RTX 5090".into(),
+                    integrated: false,
+                    busy_percent: Some(62.0),
+                    vram_used_bytes: Some(24 * (1 << 30)),
+                    vram_total_bytes: Some(32 * (1 << 30)),
+                    temp_celsius: Some(61.0),
+                    power_watts: Some(285.0),
+                }],
+                disks: vec![DiskSpace {
+                    mount: "/".into(),
+                    device: "/dev/nvme0n1p2".into(),
+                    fstype: "ext4".into(),
+                    total_bytes: 2_000_000_000_000,
+                    used_bytes: 1_760_000_000_000,
+                    available_bytes: 200_000_000_000,
+                }],
+                drives: vec![DriveHealth {
+                    model: "Samsung SSD 990 PRO 2TB".into(),
+                    device: Some("nvme0n1".into()),
+                    kind: DriveKind::Nvme,
+                    size_bytes: 2_000_398_934_016,
+                    status: HealthStatus::Healthy,
+                    life_used_percent: Some(4),
+                    available_spare_percent: Some(100),
+                    data_written_bytes: Some(48_200_000_000_000),
+                    data_read_bytes: Some(31_500_000_000_000),
+                    power_on_hours: Some(2_840),
+                    power_cycles: Some(92),
+                    unsafe_shutdowns: Some(3),
+                    bad_sectors: None,
+                    media_errors: Some(0),
+                    temp_celsius: Some(44.0),
+                    selftest_status: Some("success".into()),
+                    warnings: Vec::new(),
+                }],
+                battery: None,
+            }),
+            telemetry_unsupported: false,
+        },
+        MachineEntry {
+            name: "sekka-mini8600".into(),
+            dns_name: Some("sekka-mini8600.tailnet.ts.net".into()),
+            address: "100.98.212.70:8739".into(),
+            online: true,
+            reachable: true,
+            configured: false,
+            hostname: Some("sekka-mini8600".into()),
+            model: None,
+            provider: None,
+            has_model: false,
+            remote_tools: true,
+            hardware: Some("AMD Radeon 780M · 32 GB RAM".into()),
+            projects: Vec::new(),
+            active_turns: 0,
+            error: None,
+            sessions: Vec::new(),
+            subscribed: true,
+            shared_models_port: None,
+            shared_models: Vec::new(),
+            telemetry: None,
+            telemetry_unsupported: true,
+        },
+        MachineEntry {
+            name: "work-laptop".into(),
+            dns_name: None,
+            address: "100.77.12.9:8739".into(),
+            online: false,
+            reachable: false,
+            configured: false,
+            hostname: None,
+            model: None,
+            provider: None,
+            has_model: false,
+            remote_tools: false,
+            hardware: None,
+            projects: Vec::new(),
+            active_turns: 0,
+            error: None,
+            sessions: Vec::new(),
+            subscribed: false,
+            shared_models_port: None,
+            shared_models: Vec::new(),
+            telemetry: None,
+            telemetry_unsupported: false,
+        },
+    ]
+}
+
+/// Replay a scripted transcript for opening a fixture remote session.
+pub fn remote_session_replay(session_id: &str, now: Millis) -> (crate::transcript::Transcript, bool) {
+    let mut t = crate::transcript::Transcript::new();
+    let script = if session_id == "rem-s1" {
+        t.user("Is my graphics card running hot?", now - 2 * HOUR);
+        gpu_heat()
+    } else {
+        t.user("Clean up journal logs on 5090", now - 45_000);
+        remote_cleanup()
+    };
+    let mut player = crate::script::Player::new(script);
+    let mut at = now - 45_000;
+    while let Some(d) = player.next_in() {
+        at += d.as_millis() as Millis;
+        if let Some(e) = player.advance() {
+            t.apply(e, at);
+        }
+    }
+    (t, !player.is_done())
+}
+
 /// The script for a message, in a fixture: a suggestion's, or none.
 pub fn script_for(text: &str) -> Script {
     let t = text.to_lowercase();
     if t.contains("check-up") || t.contains("checkup") {
         checkup()
+    } else if t.contains("journal") {
+        remote_cleanup()
     } else if t.contains("disk") {
         disk()
     } else if t.contains("day theme") {

@@ -7,6 +7,7 @@
   callPackage,
   rustPlatform,
   makeWrapper,
+  gitMinimal,
   bash,
   libsecret,
   pipewire,
@@ -38,6 +39,18 @@ rustPlatform.buildRustPackage {
   src = source;
   cargoLock.lockFile = ../Cargo.lock;
   nativeBuildInputs = [ makeWrapper ];
+  # Tests of worktrees, changes and what a repository is at run git.
+  nativeCheckInputs = [ gitMinimal ];
+  # An agent's own CLI starts in the home folder, which must be there.
+  preCheck = ''
+    export HOME=$(mktemp -d)
+  '';
+  # Tasuke's SQLite index keeps SQLite built in (rusqlite's bundled feature),
+  # as the dev shell builds it. nixpkgs' cargoSetupHook would otherwise set
+  # LIBSQLITE3_SYS_USE_PKG_CONFIG=1 and fail to find -lsqlite3.
+  preBuild = ''
+    unset LIBSQLITE3_SYS_USE_PKG_CONFIG
+  '';
   # The agent finds its helper here, the path the polkit action names.
   env.TASUKE_HELPER_PATH = "${placeholder "out"}/libexec/tasuke-helper";
   # Root commands run in the system's shell, from this package.

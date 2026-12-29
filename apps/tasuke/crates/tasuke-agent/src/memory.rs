@@ -30,7 +30,10 @@ pub use crate::memory_sql::{
 };
 use crate::{memory_look, memory_sql};
 use crate::options::DataDir;
-pub use crate::projects::{Project, expand_project_path, inspect_git_branch, normalize_project_id, project_context_block};
+pub use crate::projects::{
+    Project, expand_project_path, inspect_git_branch, inspect_git_repo_slug, normalize_project_id,
+    project_context_block,
+};
 
 pub const MAX_NOTES: usize = 2000;
 /// The most characters of notes + working state the system prompt carries.

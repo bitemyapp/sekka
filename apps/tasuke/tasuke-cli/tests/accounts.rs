@@ -178,3 +178,68 @@ fn connect_choose_time_and_disconnect_a_claude_account() {
     assert!(text(&o).contains("no Anthropic account is connected"), "{}", text(&o));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn link_choose_ask_and_unlink_claude_code_cli_without_touching_keyring() {
+    let dir = std::env::temp_dir().join(format!("tasuke-accounts-claude-cli-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("run")).expect("dir");
+    let fake_claude = dir.join("claude");
+    let script = r#"#!/bin/sh
+if [ "$1" = "auth" ] && [ "$2" = "status" ]; then
+  printf '%s\n' '{"loggedIn":true,"authMethod":"claude.ai","email":"u@example.com","subscriptionType":"max","planTier":"max_5x"}'
+  exit 0
+fi
+while IFS= read -r line; do
+  req_id=$(printf '%s' "$line" | sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p')
+  case "$line" in
+    *'"subtype":"initialize"'*)
+      printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":{"claude_code_version":"2.1.346","models":[{"value":"sonnet","resolvedModel":"claude-sonnet-5-5","displayName":"Sonnet 5.5"},{"value":"haiku","resolvedModel":"claude-haiku-5-5","displayName":"Haiku 5.5"}]}}}\n' "$req_id"
+      ;;
+    *'"type":"user"'*)
+      printf '%s\n' '{"type":"stream_event","api_message_id":"msg_1","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"CLI_OK"}}}'
+      printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"stop_reason":"end_turn","session_id":"s-1","usage":{"input_tokens":1,"cache_read_input_tokens":10,"cache_creation_input_tokens":0,"output_tokens":2}}'
+      ;;
+  esac
+done
+"#;
+    std::fs::write(&fake_claude, script).unwrap();
+    std::fs::set_permissions(&fake_claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let run = |args: &[&str]| -> Output {
+        Command::new(env!("CARGO_BIN_EXE_tasuke"))
+            .args(args)
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("HOME", &dir)
+            .env("XDG_CONFIG_HOME", dir.join("config"))
+            .env("XDG_DATA_HOME", dir.join("data"))
+            .env("XDG_RUNTIME_DIR", dir.join("run"))
+            .env("TASUKE_CLAUDE_BIN", &fake_claude)
+            .output()
+            .expect("tasuke runs")
+    };
+
+    let o = run(&["account", "login", "anthropic"]);
+    assert!(o.status.success(), "{}", text(&o));
+    assert!(text(&o).contains("Claude Code CLI (Claude Max · u@example.com)"), "{}", text(&o));
+    assert!(dir.join("config/tasuke/claude-cli.json").is_file());
+
+    let o = run(&["account", "list", "--json"]);
+    assert!(o.status.success(), "{}", text(&o));
+    let list: serde_json::Value = serde_json::from_slice(&o.stdout).expect("json");
+    assert_eq!(list[0]["connected"], true);
+    assert_eq!(list[0]["auth_mode"], "claude_cli");
+
+    let o = run(&["use", "anthropic/claude-sonnet-5-5"]);
+    assert!(o.status.success(), "{}", text(&o));
+
+    let o = run(&["ask", "Say OK"]);
+    assert!(o.status.success(), "{}", text(&o));
+    assert!(String::from_utf8_lossy(&o.stdout).contains("CLI_OK"), "{}", text(&o));
+
+    let o = run(&["account", "logout", "anthropic"]);
+    assert!(o.status.success(), "{}", text(&o));
+    assert!(!dir.join("config/tasuke/claude-cli.json").exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}

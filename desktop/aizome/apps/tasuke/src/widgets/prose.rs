@@ -10,7 +10,8 @@ use std::rc::Rc;
 use aizome_kit::element::MsgFn;
 use aizome_kit::hash::PaintHasher;
 use aizome_kit::layout::{Constraints, Point, Rect, Size};
-use aizome_kit::sidestep_ui::{Cursor, PointerButton, TextLayout, Wrap};
+use aizome_kit::menu::{ActionSpec, ItemSpec, MenuRole, MenuSpec};
+use aizome_kit::sidestep_ui::{Cursor, Key, PointerButton, TextLayout, Wrap};
 use aizome_kit::text::TextSpec;
 use aizome_kit::widget::{
     EditCommand, Event, EventCx, FocusRing, Focusable, LayoutCx, PaintCx, SemanticRole, Semantics, StateView, Status,
@@ -231,6 +232,34 @@ impl Widget for ProseWidget {
 
     fn event(&mut self, cx: &mut EventCx, event: &Event) -> Status {
         match event {
+            Event::PointerDown { pos, button: PointerButton::Right, .. } => {
+                cx.request_focus();
+                let has_sel = !cx.state::<ProseState>().range().is_empty();
+                let role = |label: &str, role: MenuRole, enabled: bool| {
+                    ItemSpec::Action(ActionSpec {
+                        label: label.to_owned(),
+                        msg: None,
+                        shortcut: None,
+                        enabled,
+                        checked: false,
+                        role: Some(role),
+                        key: None,
+                        id: None,
+                        icon: None,
+                        swatch: None,
+                    })
+                };
+                let spec = MenuSpec {
+                    title: String::new(),
+                    items: vec![
+                        role("Copy", MenuRole::Copy, has_sel),
+                        role("Select All", MenuRole::SelectAll, !self.text.is_empty()),
+                    ],
+                    icon: None,
+                };
+                cx.open_context_menu(spec, *pos);
+                Status::Handled
+            }
             Event::PointerDown { pos, button: PointerButton::Left, clicks, mods } => {
                 cx.request_focus();
                 cx.capture_pointer();
@@ -285,6 +314,22 @@ impl Widget for ProseWidget {
                     }
                 }
                 Status::Handled
+            }
+            Event::Key(k) if k.pressed => {
+                let m = k.modifiers;
+                if (m.super_key() ^ m.control()) && !m.alt()
+                    && let Key::Character(c) = &k.key
+                {
+                    let done = match c.to_lowercase().as_str() {
+                        "c" => self.command(cx, EditCommand::Copy),
+                        "a" => self.command(cx, EditCommand::SelectAll),
+                        _ => false,
+                    };
+                    if done {
+                        return Status::Handled;
+                    }
+                }
+                Status::Ignored
             }
             Event::Focus(false) => {
                 let st = cx.state::<ProseState>();
