@@ -39,6 +39,17 @@ pub fn make(path: &Path) -> Thumb {
 
 /// The image's size and its pixels as straight RGBA (PNG or JPEG).
 fn read_image(path: &Path) -> Result<(u32, u32, Vec<u8>), String> {
+    const MAX_BYTES: u64 = 64 * 1024 * 1024;
+    let meta = std::fs::metadata(path).map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => "The screenshot is no longer there.".to_owned(),
+        _ => format!("The screenshot can't be read: {e}"),
+    })?;
+    if !meta.is_file() {
+        return Err("Not a regular image file.".to_owned());
+    }
+    if meta.len() > MAX_BYTES {
+        return Err("The picture is too large to preview.".to_owned());
+    }
     let bytes = std::fs::read(path).map_err(|e| match e.kind() {
         std::io::ErrorKind::NotFound => "The screenshot is no longer there.".to_owned(),
         _ => format!("The screenshot can't be read: {e}"),
