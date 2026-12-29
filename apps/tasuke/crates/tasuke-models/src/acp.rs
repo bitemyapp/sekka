@@ -839,6 +839,8 @@ done
         // Mimics real `agy acp --stdio`: if stdin closes while `session/new` is
         // in flight, context cancellation aborts silent auth and returns -32000.
         let script = r#"#!/bin/sh
+# Only bash can tell a read that timed out from one at the end.
+[ -n "$BASH_VERSION" ] || exec bash "$0" "$@"
 while IFS= read -r line; do
   case "$line" in
     *'"method":"initialize"'*)
