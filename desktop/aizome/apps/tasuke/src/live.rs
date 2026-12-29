@@ -642,6 +642,10 @@ fn subscribe_daemon(stream: MsgSender<Msg>) {
     });
 }
 
+fn count_sent_turns(transcript: &crate::transcript::Transcript) -> u64 {
+    transcript.items.iter().filter(|i| matches!(i.body, crate::transcript::Body::User { .. })).count() as u64
+}
+
 fn ensure_session_conv(t: &mut Tasuke, session_id: &agent::SessionId, running: bool) -> Option<ConvId> {
     if let Some(c) = t.conversations.iter().find(|c| c.session.as_ref().is_some_and(|s| s.id() == session_id)) {
         return Some(c.id);
@@ -649,6 +653,8 @@ fn ensure_session_conv(t: &mut Tasuke, session_id: &agent::SessionId, running: b
     let Backend::Live(env) = &t.backend else { return None };
     let session = agent::Session::load(&env.data, session_id).ok()?;
     let transcript = replay_inner(session.transcript().unwrap_or_default(), millis(session.created()), running);
+    let sent = count_sent_turns(&transcript);
+    let now = t.now();
     let c = env.config();
     let chat_defaults = t.chat_defaults();
     let id = if running {
@@ -677,6 +683,10 @@ fn ensure_session_conv(t: &mut Tasuke, session_id: &agent::SessionId, running: b
         conv.project = session.project().map(str::to_owned);
         conv.completed = session.is_completed();
         conv.pinned = session.is_pinned();
+        conv.sent = sent;
+        if running {
+            conv.turn_started = Some(transcript.last_user_at().unwrap_or(now));
+        }
         conv.transcript = transcript;
         conv.daemon_running = running;
         conv.session = Some(session);
@@ -814,6 +824,7 @@ pub fn on_daemon_event(t: &mut Tasuke, ev: tasuke_daemon::DaemonEvent, cx: &mut 
                 && let Ok(session) = agent::Session::load(&env.data, &session_id)
             {
                 let transcript = replay_inner(session.transcript().unwrap_or_default(), millis(session.created()), running);
+                let sent = count_sent_turns(&transcript);
                 let updated = millis(session.updated());
                 let title = session.title().to_owned();
                 if let Some(c) = t.conversation_mut(id) {
@@ -822,8 +833,10 @@ pub fn on_daemon_event(t: &mut Tasuke, ev: tasuke_daemon::DaemonEvent, cx: &mut 
                     }
                     c.title_manual = session.has_manual_title();
                     c.title_generated = session.has_explicit_title();
+                    c.project = session.project().map(str::to_owned);
                     c.completed = session.is_completed();
                     c.pinned = session.is_pinned();
+                    c.sent = c.sent.max(sent);
                     c.transcript = transcript;
                     c.updated = updated;
                     c.session = Some(session);
@@ -3599,6 +3612,41 @@ mod tests {
         assert_eq!(stale.last_project, None);
         assert_eq!(stale.conversation(stale_blank).unwrap().project, None);
         assert_eq!(read_last_project(&env.config()), None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ensure_session_conv_and_session_updated_preserve_project_and_sent_count() {
+        use crate::time::Clock;
+
+        let dir = std::env::temp_dir().join(format!("tasuke-live-daemon-conv-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let paths = Paths::under(&dir);
+        let data = agent::DataDir::new(dir.join("data"));
+        std::fs::create_dir_all(&paths.config_dir).unwrap();
+
+        let mut sess = agent::Session::create(&data).unwrap();
+        sess.set_project(Some("tasuke")).unwrap();
+        {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new().append(true).open(sess.path()).unwrap();
+            writeln!(f, r#"{{"kind":"user","turn":1,"text":"external daemon prompt","at":1700000000}}"#).unwrap();
+        }
+        let sid = sess.id().clone();
+
+        let env = Env {
+            data: data.clone(),
+            server: tasuke_models::Server::new(&paths, &Config::default()),
+            paths: paths.clone(),
+        };
+        let mut app = Tasuke::empty(Backend::Live(env), Clock::system(), false);
+
+        let cid = ensure_session_conv(&mut app, &sid, true).expect("daemon session loaded");
+        let conv = app.conversation(cid).unwrap();
+        assert_eq!(conv.project.as_deref(), Some("tasuke"));
+        assert_eq!(conv.sent, 1, "loaded user turn must count as sent");
+        assert!(conv.turn_started.is_some(), "running daemon conv needs turn_started for Working ordering");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

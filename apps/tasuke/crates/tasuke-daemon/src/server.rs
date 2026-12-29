@@ -1541,7 +1541,7 @@ fn start_turn_inner(
     if source == TurnSource::Voice && inner.has_active_voice_turn() {
         return Err("Already answering a voice turn — press Silence to cancel first.".into());
     }
-    let session = resolve_session(inner, session_id.clone(), source)?;
+    let mut session = resolve_session(inner, session_id.clone(), source)?;
     let sid = session.id().clone();
     // Guard against concurrent turns from the GUI or another CLI process on the same session.
     match session.try_lock_turn() {
@@ -1551,7 +1551,23 @@ fn start_turn_inner(
         }
         Err(_) => {}
     }
+    // When a new or unassigned session is started with an explicit `--project`
+    // override, persist that project onto the session before broadcasting so
+    // `tasuke sessions list` and open GUI windows place it under that project.
+    let assigned_project = if session.project().is_none()
+        && let Some(raw_proj) = overrides.project.as_deref().map(str::trim).filter(|s| !s.is_empty())
+    {
+        session
+            .set_project(Some(raw_proj))
+            .map_err(|e| format!("setting project {raw_proj} on session {sid}: {e}"))?;
+        session.project().map(str::to_owned)
+    } else {
+        None
+    };
     let mut options = inner.resolve_options(source, &overrides);
+    if let Some(pid) = assigned_project.as_deref() {
+        options.project = Some(pid.to_owned());
+    }
     let speak_reply = source == TurnSource::Voice && options.tts_output;
     options.preflight_frame = preflight_frame_id
         .and_then(|id| inner.vision.get(id))
@@ -1607,6 +1623,12 @@ fn start_turn_inner(
             inner.set_voice_state(VoiceState::Thinking, Some(text.clone()));
         }
         inner.broadcast(DaemonEvent::SessionUpdated { session_id: sid.clone(), running: true });
+        if let Some(pid) = assigned_project {
+            inner.broadcast(DaemonEvent::SessionProjectChanged {
+                session_id: sid.clone(),
+                project_id: Some(pid),
+            });
+        }
         inner.broadcast(DaemonEvent::TurnPrompt {
             session_id: sid.clone(),
             turn_id,
@@ -3855,6 +3877,61 @@ mod tests {
         assert!(snap.uptime_secs.is_some());
 
         daemon.stop();
+        daemon.join();
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn starting_a_new_turn_with_project_override_persists_project_and_broadcasts_it() {
+        let root = temp_root("start-turn-project");
+        let (base_url, _seen) = spawn_fake_llm(vec!["Done.".into()]);
+        let data_dir = DataDir::new(root.join("data"));
+        let mut opts = Options::new(base_url, "test-model");
+        opts.data_dir = data_dir.clone();
+        let mut voice = VoiceConfig::default();
+        voice.tts.backend = crate::tts::TtsBackend::Disabled;
+        let daemon = DaemonHandle::start(DaemonConfig {
+            socket: root.join("agent.sock"),
+            paths: Paths::under(&root),
+            data_dir: data_dir.clone(),
+            default_options: Some(opts),
+            voice: Some(voice),
+            enable_voice_monitor: false,
+            remote: None,
+        })
+        .unwrap();
+
+        let client = daemon.client();
+        let mut sub = client.subscribe(None).unwrap();
+        sub.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+
+        let overrides = TurnOverrides { project: Some("Tasuke".into()), ..TurnOverrides::default() };
+        let (sid, _) = client.start_turn(None, "check project", TurnSource::Chat, overrides, None).unwrap();
+
+        let mut saw_project_event = false;
+        let mut loaded_project_at_update = None;
+        loop {
+            match sub.next_event().unwrap().unwrap() {
+                DaemonEvent::SessionUpdated { session_id, running: true } if session_id == sid => {
+                    loaded_project_at_update = Session::load(&data_dir, &sid).ok().and_then(|s| s.project().map(str::to_owned));
+                }
+                DaemonEvent::SessionProjectChanged { session_id, project_id } if session_id == sid => {
+                    assert_eq!(project_id.as_deref(), Some("tasuke"));
+                    saw_project_event = true;
+                }
+                DaemonEvent::TurnEvent { session_id, event: Event::TurnFinished { .. }, .. } if session_id == sid => {
+                    break;
+                }
+                _ => {}
+            }
+        }
+
+        let loaded = Session::load(&data_dir, &sid).unwrap();
+        assert_eq!(loaded.project(), Some("tasuke"), "session on disk must persist normalized project");
+        assert_eq!(loaded_project_at_update.as_deref(), Some("tasuke"), "project must be on disk before SessionUpdated");
+        assert!(saw_project_event, "daemon must broadcast SessionProjectChanged when assigning project");
+
+        client.shutdown().unwrap();
         daemon.join();
         let _ = fs::remove_dir_all(root);
     }
